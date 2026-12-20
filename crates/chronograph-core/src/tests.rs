@@ -530,3 +530,120 @@ fn u64_distances_are_used_only_when_provably_safe() {
     assert_eq!(q.mode(), UpdateMode::Rebuild);
     assert_eq!(q.distance_to("c").unwrap(), Some(1 + u64::MAX as u128));
 }
+
+#[test]
+fn every_error_has_a_binding_class_and_a_specific_message() {
+    use crate::ErrorKind::{InvalidValue, NotFound, Overflow};
+    let cases = [
+        (Error::EmptyNodeId, InvalidValue, "nonempty"),
+        (
+            Error::NodeExists("a".into()),
+            InvalidValue,
+            "node \"a\" already exists",
+        ),
+        (
+            Error::EdgeExists("a".into(), "b".into()),
+            InvalidValue,
+            "edge (\"a\", \"b\") already exists",
+        ),
+        (
+            Error::NodeNotFound("a".into()),
+            NotFound,
+            "node \"a\" not found",
+        ),
+        (
+            Error::EdgeNotFound("a".into(), "b".into()),
+            NotFound,
+            "edge (\"a\", \"b\") not found",
+        ),
+        (
+            Error::DuplicateNode("a".into()),
+            InvalidValue,
+            "\"a\" appears more than once",
+        ),
+        (
+            Error::DuplicateEdge("a".into(), "b".into()),
+            InvalidValue,
+            "(\"a\", \"b\") appears more than once",
+        ),
+        (
+            Error::UnrelatedLineage,
+            InvalidValue,
+            "unrelated version lineages",
+        ),
+        (
+            Error::NotDescendant {
+                from: "1:3".into(),
+                to: "1:2".into(),
+            },
+            InvalidValue,
+            "version 1:2 is not a descendant of version 1:3",
+        ),
+        (Error::RequiresUndirected, InvalidValue, "undirected graphs"),
+        (
+            Error::SourceMissing("s".into()),
+            InvalidValue,
+            "source node \"s\" does not exist",
+        ),
+        (
+            Error::SourceMismatch {
+                left: "a".into(),
+                right: "b".into(),
+            },
+            InvalidValue,
+            "different sources (\"a\" vs \"b\")",
+        ),
+        (Error::Overflow("distance"), Overflow, "distance overflow"),
+        (
+            Error::CapacityExceeded,
+            Overflow,
+            "too many distinct node identifiers",
+        ),
+        (
+            Error::algorithm("bad state"),
+            InvalidValue,
+            "algorithm error: bad state",
+        ),
+    ];
+    for (err, kind, message) in cases {
+        assert_eq!(err.kind(), kind, "{err:?}");
+        assert!(err.to_string().contains(message), "{err}");
+        let dynamic: &dyn std::error::Error = &err;
+        assert!(dynamic.source().is_none());
+    }
+}
+
+#[test]
+fn components_expose_their_version_and_share_storage_only_when_incremental() {
+    let mut g = Graph::undirected();
+    let ids: Vec<String> = (0..3_000).map(|i| format!("n{i:05}")).collect();
+    g.add_nodes(ids.iter().map(String::as_str)).unwrap();
+    for pair in ids.chunks(2) {
+        g.add_edge(&pair[0], &pair[1], 1).unwrap();
+    }
+    let base = g.commit("pairs");
+    let comps = connectivity(&base).unwrap();
+    assert_eq!(comps.component_count(), 1_500);
+    assert_eq!(comps.version_id(), base.version_id());
+    assert!(comps.snapshot().same_version(&base));
+    assert!(format!("{comps:?}").contains("component_count: 1500"));
+
+    let mut grow = base.branch();
+    grow.add_edge("n00001", "n00002", 1).unwrap();
+    let merged = comps.at(&grow.commit("merge two pairs")).unwrap();
+    assert_eq!(merged.mode(), UpdateMode::Incremental);
+    assert_eq!(merged.component_count(), 1_499);
+    let shared = merged.storage_sharing(&comps);
+    assert!(
+        shared.leaves > 90 && shared.leaves - shared.shared_leaves <= 2,
+        "{shared:?}"
+    );
+    assert!(merged.stats().copied_blocks <= 6, "{:?}", merged.stats());
+
+    let mut cut = base.branch();
+    cut.remove_edge("n00000", "n00001").unwrap();
+    let rebuilt = comps.at(&cut.commit("split a pair")).unwrap();
+    assert_eq!(rebuilt.mode(), UpdateMode::Rebuild);
+    assert_eq!(rebuilt.component_count(), 1_501);
+    assert_eq!(rebuilt.storage_sharing(&comps).shared_leaves, 0);
+}

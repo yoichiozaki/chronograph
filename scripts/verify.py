@@ -802,20 +802,33 @@ def profile_full(r: Runner) -> None:
         )
         cov = None
     else:
+        # The extension API is exercised through its external consumer crate, as intended;
+        # only chronograph-core's own files are measured.
+        not_core = "chronograph-ext-example"
         cov = r.run(
-            "line coverage of chronograph-core (cargo-llvm-cov)",
+            "line coverage of chronograph-core (cargo-llvm-cov; core and external-consumer tests)",
             [
                 "cargo",
                 "llvm-cov",
                 "--locked",
                 "-p",
                 "chronograph-core",
+                "-p",
+                "chronograph-ext-example",
+                "--ignore-filename-regex",
+                not_core,
                 "--json",
                 "--summary-only",
                 "--output-path",
                 cov_json,
             ],
         )
+        if cov.status == "PASS":
+            r.run(
+                "uncovered core lines (report)",
+                ["cargo", "llvm-cov", "report", "--show-missing-lines", "--ignore-filename-regex", not_core],
+                mandatory=False,
+            )
     if cov is not None and cov.status == "PASS":
         r.check("core line coverage >= 90%", lambda: coverage_check(cov_json, 90.0))
     r.run("dependency advisories (cargo audit)", ["cargo", "audit", "--deny", "warnings"])
