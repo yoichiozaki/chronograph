@@ -58,8 +58,9 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     --locked` fail when installing from the sdist (observed in CI run 50627070631). Keeping the
     harness out of the root workspace keeps the shipped lockfile exact and `--locked` intact.
 16. **Dijkstra kernel optimization after the first standard run.** The standard run
-    (`standard-20261220`) showed a fresh build over the persistent structure (B) 1.4–2.8× slower than
-    plain adjacency arrays (A). A temporary attribution probe (50,000 vertices, 300,000 arcs) put
+    (`standard-20261220`) showed branch→probe with a fresh build over the persistent structure (B)
+    1.4–2.7× slower than with plain adjacency arrays (A) on the four connected workloads (paired A/B
+    0.37–0.72; the Dijkstra phase alone 2.7–2.9× slower on `ring`). A temporary attribution probe (50,000 vertices, 300,000 arcs) put
     ~50% of a build in the `(u128, &str)` heap key (string tie-breaks) and ~25% in `u128`
     arithmetic; trie lookups and the label-trie construction were minor. Fix: cached per-lineage
     ID ranks for ties and `u64` keys when `bound × weight_bound` proves them safe (see

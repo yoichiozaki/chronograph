@@ -25,7 +25,7 @@ Ratios are medians of per-scenario pairs over 5 process repetitions (500 pairs p
    (hub is the worst), while B is 2.9–4.1× faster when the source reaches only 10% of the graph
    (`components`), because A copies everything. For connectivity B is 1.8–2.8× faster than A.
 2. **Incremental updates (B vs C).** When edits cannot improve anything or improve at most 1% of
-   the distances, advancing the index is 9–223× faster than recomputing on the same branch
+   the distances, advancing the index is 8.9–223× faster than recomputing on the same branch
    (`nonimproving` 8.9–82×, `local` 10.9–223×, `decrease` 10–72× except `chain`); connectivity
    insertions 21–29×. The losses are equally real: when one edit improves most of the graph
    (`chain` global/decrease and `grid` global, a median of 97–100% of distances changed) the incremental
@@ -35,13 +35,14 @@ Ratios are medians of per-scenario pairs over 5 process repetitions (500 pairs p
    (1.2–56×).
 3. **Retention.** With all 100 siblings of a cohort alive, one sibling costs 99–734 KiB of live heap
    for C versus 6.0–6.1 MiB for an adjacency copy (88–98% less); peak RSS 73–154 MiB versus
-   714–736 MiB. A single version is the other way round: the persistent structure needs about twice
-   the live heap of plain adjacency arrays (15 MiB vs 7.6 MiB), so the memory advantage starts with
-   the first retained branch.
+   714–736 MiB. A single version is the other way round: for directed graphs the persistent structure needs
+   1.9–2.0× the live heap of plain adjacency arrays (14–15 MiB vs 7.4–7.6 MiB; 1.7× at 1M vertices),
+   for undirected graphs 1.0–1.2×, so the memory advantage starts with the first retained branch.
 4. **Whole workflow.** Including one-time setup and all six cohorts (600 scenarios, adverse ones
    included), C finishes 1.75–7.4× faster than A on `ring`, `grid`, `hub` and `components`, and
    ties on `chain` (1.02×), where most cohorts cascade through the whole graph. Ingesting into the
-   persistent structure is 15–20× slower than building adjacency arrays (83–115 ms vs 5–6 ms), which
+   persistent structure is 14.5–22× slower than building adjacency arrays for directed graphs
+   (83–115 ms vs 5.1–5.7 ms; 7–8× for undirected graphs), which
    C recovers after 15–22 scenarios (218 on `chain`).
 5. **Python, end to end.** Through the installed wheel on the same plans (ring), a branch plus
    probes costs 10.5 ms with a fresh index (B) and 0.17 ms incrementally (C, local edits), against
@@ -51,7 +52,7 @@ Ratios are medians of per-scenario pairs over 5 process repetitions (500 pairs p
    × 100 edits per cohort, 3 repetitions, sampled verification) local edits were 523× faster
    incrementally, a global improvement touching 59% of the distances 1.47× faster, deletions broke
    even; a retained sibling cost 5.2 MiB (C) versus 183 MiB (A); one version took 410 MiB versus
-   239 MiB and ingestion 6.0 s versus 0.17 s. See the target section.
+   239 MiB and ingestion 6.0 s versus 0.17 s (35×). See the target section.
 
 All predeclared tests pass on smoke, standard (both runs) and the reduced target run. The first standard run
 (`standard-20261220`) exposed the slow recomputation path; the fix is described in
@@ -61,8 +62,8 @@ All predeclared tests pass on smoke, standard (both runs) and the reduced target
 time while the host compiled tests (connectivity repetition 1 for all methods between 23:00:50
 and 23:02:57 local time, and `sssp/ring/stream/C` repetition 2). They remain in the data; the
 [min–max] ranges show them, and medians across 5 repetitions and paired medians are robust to one
-disturbed repetition. Method A, which does not use the library, changed by 0.89–1.01× between
-the two standard runs.
+disturbed repetition. Method A, which does not use the library, changed by 0.89–1.08× between
+the two standard runs (shortest paths 0.89–1.01×, connectivity 0.96–1.08×).
 
 ## Methodology
 

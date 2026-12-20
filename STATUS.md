@@ -209,14 +209,15 @@ Predeclared tests, `standard-20261220-opt` (50,000 vertices, 300,000 arcs, 100 b
 
 Adverse cases (reported, not hidden): incremental propagation through most of the graph is slower than a
 fresh build — B/C 0.43 (chain global), 0.47 (chain decrease), 0.63 (grid global), 0.87 (ring global);
-deletions/increases rebuild (B/C 0.97–1.05); ingestion into the persistent structure is 15–20× slower than
-building adjacency arrays (83–115 ms vs 5–6 ms). Whole workflow (all cohorts, 600 scenarios, incl. setup):
+deletions/increases rebuild (B/C 0.97–1.05); ingestion into the persistent structure is 14.5–22× slower than
+building adjacency arrays for directed graphs (83–115 ms vs 5.1–5.7 ms; 7–8× undirected). Whole workflow (all cohorts, 600 scenarios, incl. setup):
 C vs A 2.11× ring, 1.75× grid, 7.36× components, 2.99× hub, 1.02× chain; connectivity 3.7–5.1×.
 
 Kernel optimization (decision 16): attribution probe (temporary, not committed) on a 50,000/300,000 graph:
 `(u128, &str)` heap 31–34 ms → cached ID ranks + `u64` keys 13–17 ms, identical labels; rank table 0.2 ms
 (sorted interning) / 4.3 ms (shuffled). Before → after (`--compare`): method B geometric mean 0.55×
-(0.42–0.64), C 0.81×, A (control, unchanged code) 0.97× (0.89–1.01); A/B on connected workloads
+(0.42–0.64), C 0.81×, A (control, unchanged code) 0.97× (0.89–1.01) — shortest paths; connectivity: all methods 1.01–1.03×
+(A 0.96–1.08); A/B on connected workloads
 0.37–0.72 → 0.83–1.10. Run hygiene: 17 measured processes of `standard-20261220-opt` ran 1.5–2.5× longer
 while the host compiled tests (23:00:50–23:02:57); they remain in the data and are disclosed.
 
@@ -298,7 +299,8 @@ Windows 11, windows-gnu toolchain (selected automatically), CPython 3.11.18 / 3.
 ## Remaining risks
 - Deletions and weight increases always rebuild; edits that improve most of the graph run up to 2.3×
   slower incrementally than a fresh build (measured, documented).
-- Ingestion into the persistent structure is 15–20× slower than building plain adjacency arrays.
+- Ingestion into the persistent structure is 14.5–22× slower than building plain adjacency arrays for
+  directed graphs (35× at 1M vertices; 7–8× for undirected graphs).
 - Benchmarks come from one Windows workstation with the gnu toolchain; no MSVC-built or Linux numbers.
 - No serialization, compaction or merge (non-goals of 0.1); interned IDs of dropped branches stay in
   the lineage until it is dropped.
