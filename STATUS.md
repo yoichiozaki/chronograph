@@ -2,6 +2,104 @@
 Evidence-backed status. Superseded results are marked *stale*. Raw logs live under ignored `build/evidence/`
 and benchmark data under ignored `build/bench/`.
 
+## Current state: 0.2.0 (2026-12-21)
+
+The owner asked for commercial-grade quality, every reasonably expected feature, and thorough tests
+and documentation. 0.2.0 is **verified but not released**: there is no license (issue #1) and no
+public package name (issue #2), so nobody, commercial users included, may use or redistribute it yet.
+
+| Track | State | Evidence |
+|---|---|---|
+| Update policies: dynamic SSSP repair and dynamic connectivity (opt-in; default stays conservative) | PASS | 3dae79b; oracle tests; campaign (35,654 dynamic incremental updates); mutants 6, 7, 9; benchmarks below; issue #4 closed |
+| Reverse SSSP, weak connectivity, index exports, dense working labels | PASS | 3dae79b; Rust and Python tests; campaign; mutant 8 |
+| Structure algorithms (SCC, topological sort, minimum spanning forest), lineage queries | PASS | 4c60561; oracle tests |
+| Persistence: format v1, `to_bytes`/`from_bytes`, pickle, atomic `save`/`load` | PASS | 4c60561; frozen-bytes test; truncation, bit-flip, crafted and random-input tests |
+| Batch edits, faster ingestion | PASS | 7546a07, 9e836a3; ingestion 1.8–2.0× faster (standard), 6.0 → 2.8–3.0 s (1M nodes); issue #6 closed |
+| Three-way merges and change sets | PASS | a0b9ca5; 8 Rust + 7 Python tests (800 / 600 random merges vs a model); mutants 10, 11; campaign 30,842 merges, 7,514 conflicts |
+| Python API: exception hierarchy, interop, protocols, precise stubs | PASS | 2d578cb; `mypy.stubtest`; `mypy --strict` |
+| CPython 3.14 / 3.15 and free-threaded 3.14t / 3.15t (no GIL) | PASS | 9714b94; thread tests; local dist on 7 interpreters; 18 CI wheel legs |
+| Verification depth: campaign, mutation controls, coverage, docs examples and links | PASS | local + CI evidence below; coverage 96.47% |
+| Benchmarks on 0.2 (standard × 2 policies, reduced target, smoke, Python end to end) | PASS | all predeclared tests PASS, 0 mismatches, 0 process failures |
+| Documentation and repository hygiene | PASS | f435e5f, f3af638, 854b83e, 530cbed, 66d142b; Pages |
+| Release | NOT CLAIMED | license (#1) and public name (#2) are owner decisions |
+
+Readiness: **RELEASE_CANDIDATE_VERIFIED is not claimed** — every verification step passes with observed
+local and CI evidence, but a release needs a license and a public name.
+
+Next command (after the owner decisions): follow `docs/release-checklist.md`.
+Open issues: #1 license, #2 names, #3 local MSVC verification, #5 adverse cases when one edit improves
+almost every distance, #7 full target profile (BLOCKED locally: several hundred hours of runtime).
+Local limitations: MSVC C++ build tools absent (administrator rights needed), so local builds use the
+user-level windows-gnu toolchain, which has no profiler runtime; line coverage therefore comes from CI.
+
+### 0.2 evidence
+- Commits on `main`: 3dae79b, 4c60561, 9e836a3, 7546a07, 2d578cb, a0b9ca5, 0ecd89c, 9714b94, f435e5f,
+  f3af638, 854b83e, 530cbed, 7bfea21, 66d142b (benchmarks and docs) and this ledger update.
+- CI run 50658584318 (7bfea21, the 0.2 library code): **all 23 jobs green** — native checks on
+  ubuntu/windows (MSVC)/macos, MSRV 1.88.0, 18 wheel legs (ubuntu and windows × CPython 3.11–3.15,
+  3.14t, 3.15t; macos × 3.11, 3.15, 3.15t; ubuntu-24.04-arm × 3.15) and the full profile on Linux:
+  property campaign, mutation controls 11/11, FFI pass, smoke benchmark, `cargo audit`, license
+  inventory, line coverage **96.47% (3,631/3,764 core lines)**. CI run 50671897918 (66d142b, benchmark
+  docs and tooling on the same library code): all 23 jobs green again, full profile 32/32 PASS, the
+  same 96.47%. Pages run 50671897858 deployed the 0.2 docs, demo data (`source_commit` 66d142b) and
+  rustdoc; checked over HTTPS.
+- Local quick profile (Windows, windows-gnu): 11/11 PASS, `build/evidence/quick-20261220T194802Z/` —
+  fmt, clippy `-D warnings` (both workspaces), 143 native tests in 20 suites (2 ignored: stress child
+  entry points), benchmark-harness tests, Tokyo example, ruff, documentation links, acceptance oracle.
+- Local dist profile on clean HEAD 66d142b: **91/91 PASS**, `build/evidence/dist-20261220T195013Z/` —
+  wheel families `cp311-abi3`, `cp314-cp314t` and `cp315-abi3.abi3t`; fresh venvs under a path with
+  spaces for CPython 3.11.18, 3.12.16, 3.13.17, 3.14.11, 3.15.3, 3.14.11t and 3.15.3t: provenance,
+  acceptance 8/8 (`-I`, outside the checkout), Python suite 71 tests (the free-threading-only test is
+  skipped on GIL builds), `mypy.stubtest`, examples; `mypy --strict`; sdist install + acceptance;
+  external Cargo consumer; README Rust example.
+- Property campaign, full run with seed 20261221 (release build, Windows): 2,000 histories, 40,192
+  commits, 35,654 dynamic incremental updates (225 dynamic rebuilds), 30,842 merges and 7,514
+  conflicts, all equal to the model oracles (`docs/verification.md`).
+- Mutation controls, `build/evidence/mutation-controls-20261220T165943Z/`: baseline passes, all 11
+  mutants caught by their named tests; the campaign detects mutant 2 and writes a minimized report;
+  both promoted reductions fail on it.
+- Benchmarks (Windows 11, i7-12700K, windows-gnu; raw data under `build/bench/`):
+  `standard-20261221` (default policy, 360 processes, 11/11 predeclared tests PASS),
+  `standard-20261221-dynamic` (180 processes, 6/6 PASS), `target-20261221` (reduced, 24 processes,
+  3/3 PASS), `smoke-20261221` (11/11 PASS), `python-smoke-20261221`, `python-standard-20261221`,
+  `python-standard-20261221-dynamic`. Highlights: local edits 11.7–220× faster than a fresh index;
+  with the dynamic policy deletions 9.4–69× on four of five workloads; adverse cases 0.81–0.91×
+  (default) and 0.88× (dynamic, `chain` delete); ingestion 1.8–2.0× faster than 0.1. A dense-switch
+  threshold sweep kept the 0.1-era constant (decision 19). Full tables: `docs/performance.md`.
+- Issues: #4 and #6 closed with before/after evidence; #5, #7, #3 and #1 updated.
+
+### Platform matrix (0.2)
+| Platform | Scope | Status |
+|---|---|---|
+| Windows 11 x86-64, Rust `x86_64-pc-windows-gnu` + MinGW binutils, CPython 3.11–3.15, 3.14t, 3.15t | build, native tests, property campaign, mutation controls, wheels + sdist installed tests, benchmarks | VERIFIED_LOCAL (coverage UNAVAILABLE locally) |
+| Windows x86-64, MSVC (`windows-latest`), CPython 3.11–3.15, 3.14t, 3.15t | native checks, wheel + installed tests | CI only (issue #3) |
+| Linux x86-64 (`ubuntu-latest`), CPython 3.11–3.15, 3.14t, 3.15t | native checks, full profile (coverage, campaign, mutation controls, advisories), wheel + installed tests | CI only |
+| Linux arm64 (`ubuntu-24.04-arm`), CPython 3.15 | wheel + installed tests | CI only |
+| macOS arm64 (`macos-latest`), CPython 3.11, 3.15, 3.15t | native checks, wheel + installed tests | CI only |
+| MSRV Rust 1.88.0 (Linux) | `chronograph-core` build + lib tests | CI only |
+| PyPy, CPython ≤ 3.10, 32-bit targets, other operating systems | — | not supported / not tested |
+
+### Remaining risks (0.2)
+- No license and no public name: the code cannot be used commercially or published (issues #1, #2).
+- When one edit improves almost every distance, the incremental update is up to 1.23× slower than a
+  fresh build; under the dynamic policy a deletion that detaches most of the graph costs 12% more
+  than a rebuild (issue #5; measured and documented).
+- One directed version needs 1.9–2.0× the live heap of adjacency arrays, ingestion is 8–12× slower
+  (16–17× at 1M nodes) and a fresh Dijkstra about 1.5× slower; the persistent structure pays off from
+  the first retained branch and after 5–11 what-if scenarios.
+- All benchmark numbers come from one Windows workstation with the gnu toolchain (issue #7).
+- Free-threaded builds: calls on one `Graph` are serialized by a lock (no parallel speedup on a single
+  workspace; snapshots and indexes are immutable and shared freely). The `cp315-abi3.abi3t` wheel needs
+  installers that understand abi3t tags (pip ≥ 26.1).
+- Wheel builds are not bit-for-bit reproducible on the local gnu toolchain (observed in 0.1).
+- Interned IDs of dropped branches stay in the lineage until it is dropped (no compaction;
+  serializing and loading a snapshot starts a compact lineage).
+
+## 0.1 delivery (2026-12-20)
+
+The G0–G8 gates of the original delivery. Their platform matrix and risk list are kept below as
+*stale* where 0.2 superseded them.
+
 | Gate | State | Evidence | Next |
 |---|---|---|---|
 | G0 | PASS | See "G0 evidence" below | — |
@@ -14,14 +112,9 @@ and benchmark data under ignored `build/bench/`.
 | G7 | PASS | All predeclared tests pass on smoke and standard (before and after the kernel optimization); adverse cases reported; Python E2E vs NetworkX; reduced stretch run at 1M vertices | — |
 | G8 | PASS (verification) — release not claimed | verify quick/full/dist/bench; CI runs 50642800117 and 50643643684 green on all 12 jobs incl. the full profile (95.46% core line coverage); docs + demo on Pages; license and public name are owner decisions (issues #1, #2) | owner decisions |
 
-Readiness: **RELEASE_CANDIDATE_VERIFIED is not claimed** — every verification gate passes with observed
-CI evidence, but a release needs a license (none exists; issue #1) and a public package name (issue #2).
-Platform scope: see "Platform matrix" below.
-
-Next command (after owner decisions): follow `docs/release-checklist.md`.
-Outstanding blockers: none for verification. Local limitations: MSVC C++ build tools absent (admin needed),
-so local builds use the user-level windows-gnu toolchain; that toolchain cannot instrument for coverage,
-which therefore comes from CI (Linux).
+Readiness at 0.1 (*stale*, superseded by the 0.2 state above): RELEASE_CANDIDATE_VERIFIED was not
+claimed — every verification gate passed with observed CI evidence, but a release needs a license
+(issue #1) and a public package name (issue #2).
 
 ## Environment (captured 2026-12-20, `build/evidence/g0/environment.json`)
 - Windows 11 Home 10.0.26300, i7-12700K (20 logical CPUs), 31.7 GB RAM, ~213 GB free disk.
@@ -286,7 +379,7 @@ Windows 11, windows-gnu toolchain (selected automatically), CPython 3.11.18 / 3.
 - Benchmarks were run with the same scripts the `bench` profile calls (`scripts/bench.py`,
   `scripts/bench_report.py`); see G7 for run IDs and exact commands (`manifest.json` of each run).
 
-## Platform matrix
+## Platform matrix (0.1, *stale*: see the 0.2 matrix above)
 | Platform | Scope | Status |
 |---|---|---|
 | Windows 11 x86-64, Rust `x86_64-pc-windows-gnu` + MinGW binutils, CPython 3.11.18 / 3.12.16 / 3.13.17 | build, native tests, property campaign, stress, mutation controls, wheel + sdist installed tests, benchmarks | VERIFIED_LOCAL (coverage UNAVAILABLE locally) |
@@ -296,7 +389,7 @@ Windows 11, windows-gnu toolchain (selected automatically), CPython 3.11.18 / 3.
 | MSRV Rust 1.88.0 (Linux) | `chronograph-core` build + lib tests | PARTIAL — CI only |
 | Other platforms, free-threaded CPython, PyPy, CPython ≤ 3.10 | — | not supported / not tested |
 
-## Remaining risks
+## Remaining risks (0.1, *stale*: see the 0.2 list above)
 - Deletions and weight increases always rebuild; edits that improve most of the graph run up to 2.3×
   slower incrementally than a fresh build (measured, documented).
 - Ingestion into the persistent structure is 14.5–22× slower than building plain adjacency arrays for
