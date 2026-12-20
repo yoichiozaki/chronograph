@@ -13,7 +13,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 chronograph-core.workspace = true
-pyo3 = { version = "=0.30.1", features = ["abi3-py311"] }
+pyo3 = { version = "=0.30.1", features = ["abi3-py311", "abi3t-py315"] }
 
 [lints]
 workspace = true

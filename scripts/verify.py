@@ -39,7 +39,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 EVIDENCE_ROOT = ROOT / "build" / "evidence"
 PINNED_RUST = "1.100.1"
-PYTHONS = ("3.11", "3.12", "3.13")
+# Tested CPython versions: GIL-enabled 3.11-3.15 and the free-threaded builds 3.14t and 3.15t.
+PYTHONS = ("3.11", "3.12", "3.13", "3.14", "3.15", "3.14t", "3.15t")
 FINGERPRINT_INPUTS = (
     "Cargo.toml",
     "Cargo.lock",
@@ -434,12 +435,39 @@ def project_version() -> str:
     return str(tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"])
 
 
-def check_wheel(wheel: Path) -> tuple[bool, str]:
+# Interpreter used to build each wheel family: the oldest supported CPython for the classic
+# Stable ABI, free-threaded 3.15 for abi3t (one wheel for GIL-enabled and free-threaded 3.15+).
+FAMILY_BUILD_PYTHON = {"abi3": "3.11", "abi3t": "3.15t"}
+
+
+def wheel_family(version: str) -> str:
+    """The wheel an installer picks for CPython `version` ("3.13", "3.14t", ...) when every
+    family is published: `abi3` (cp311-abi3) for GIL-enabled 3.11-3.14, `abi3t`
+    (cp315-abi3.abi3t) for 3.15 and later, version-specific `cpXYt` for older free-threaded
+    builds, which have no Stable ABI."""
+    major, minor = (int(x) for x in version.rstrip("t").split(".")[:2])
+    if (major, minor) >= (3, 15):
+        return "abi3t"
+    return f"cp{major}{minor}t" if version.endswith("t") else "abi3"
+
+
+def wheel_tag(family: str) -> str:
+    if family == "abi3":
+        return "-cp311-abi3-"
+    if family == "abi3t":
+        return "-cp315-abi3.abi3t-"
+    digits = family[2:-1]
+    return f"-cp{digits}-cp{digits}t-"
+
+
+def check_wheel(wheel: Path, family: str = "abi3") -> tuple[bool, str]:
     with zipfile.ZipFile(wheel) as z:
         names = z.namelist()
         meta_name = next(n for n in names if n.endswith(".dist-info/METADATA"))
         meta = z.read(meta_name).decode()
     problems = []
+    if wheel_tag(family) not in wheel.name:
+        problems.append(f"wheel tag is not {wheel_tag(family)!r}")
     required = [
         "chronograph/__init__.py",
         "chronograph/_errors.py",
@@ -450,7 +478,7 @@ def check_wheel(wheel: Path) -> tuple[bool, str]:
     for req in required:
         if req not in names:
             problems.append(f"missing {req}")
-    if not any(re.match(r"chronograph/_native\.(pyd|.*\.so|abi3\.so)$", n) for n in names):
+    if not any(re.match(r"chronograph/_native\.[^/]*(pyd|so)$", n) for n in names):
         problems.append("missing native extension module")
     for n in names:
         if any(n.startswith(f) or n == f for f in FORBIDDEN_IN_WHEEL):
@@ -591,22 +619,32 @@ def _profile_dist(r: Runner, pythons: Sequence[str], tmp: Path) -> None:
     if uv is None:
         r.skip("dist", "uv is required for isolated builds (https://docs.astral.sh/uv/)", mandatory=True)
         return
-    r.run("uv build --wheel (isolated)", ["uv", "build", "--wheel", "--out-dir", dist])
+    wheels: dict[str, Path] = {}
+    for family in sorted({"abi3"} | {wheel_family(v) for v in pythons}):
+        interpreter = FAMILY_BUILD_PYTHON.get(family) or next(v for v in pythons if wheel_family(v) == family)
+        out = dist / family
+        step = r.run(
+            f"uv build --wheel ({family}, CPython {interpreter}, isolated)",
+            ["uv", "build", "--wheel", "--python", interpreter, "--out-dir", out],
+        )
+        built = sorted(out.glob("*.whl"))
+        if step.status == "PASS" and built:
+            wheels[family] = built[0]
+            r.check(f"wheel contents and metadata ({family})", lambda w=built[0], f=family: check_wheel(w, f))
     r.run("uv build --sdist (isolated)", ["uv", "build", "--sdist", "--out-dir", dist])
-    wheels = sorted(dist.glob("*.whl"))
     sdists = sorted(dist.glob("*.tar.gz"))
-    if not wheels or not sdists:
-        r.skip("dist artifacts", "wheel or sdist missing after build", mandatory=True)
+    if "abi3" not in wheels or not sdists:
+        r.skip("dist artifacts", "abi3 wheel or sdist missing after build", mandatory=True)
         return
-    wheel, sdist = wheels[0], sdists[0]
-    r.check("wheel contents and metadata", lambda: check_wheel(wheel))
+    sdist = sdists[0]
     r.check("sdist contents", lambda: check_sdist(sdist))
-    sums = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in (wheel, sdist)}
+    artifacts = [*wheels.values(), sdist]
+    sums = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in artifacts}
     (r.out_dir / "SHA256SUMS").write_text("".join(f"{h}  {n}\n" for n, h in sums.items()), encoding="utf-8")
-    r.extra["artifacts"] = {n: {"sha256": h, "bytes": (dist / n).stat().st_size} for n, h in sums.items()}
+    r.extra["artifacts"] = {p.name: {"sha256": sums[p.name], "bytes": p.stat().st_size} for p in artifacts}
     keep = ROOT / "build" / "dist"
     keep.mkdir(parents=True, exist_ok=True)
-    for p in (wheel, sdist):
+    for p in artifacts:
         shutil.copy2(p, keep / p.name)
     (keep / "SHA256SUMS").write_text("".join(f"{h}  {n}\n" for n, h in sums.items()), encoding="utf-8")
 
@@ -621,11 +659,15 @@ def _profile_dist(r: Runner, pythons: Sequence[str], tmp: Path) -> None:
                 f"CPython {version}", f"interpreter not available locally ({find.stderr.strip()[:120]})", mandatory=True
             )
             continue
+        wheel = wheels.get(wheel_family(version))
+        if wheel is None:
+            r.skip(f"CPython {version}", f"no {wheel_family(version)} wheel was built", mandatory=True)
+            continue
         venv = tmp / f"venv {version}"
         py = venv_python(venv)
         if r.run(f"[{version}] fresh venv", ["uv", "venv", "--python", version, venv]).status != "PASS":
             continue
-        if r.run(f"[{version}] install wheel", ["uv", "pip", "install", "--python", py, wheel]).status != "PASS":
+        if r.run(f"[{version}] install {wheel.name}", ["uv", "pip", "install", "--python", py, wheel]).status != "PASS":
             continue
         r.run(f"[{version}] provenance", [py, "-I", outside / "provenance.py"], cwd=outside)
         r.run(

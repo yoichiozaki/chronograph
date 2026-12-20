@@ -6,12 +6,13 @@
 //! native reference it needs has been cloned into owned values. Errors map to the exception
 //! hierarchy defined in pure Python in `chronograph._errors`.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use chronograph_core as core;
 use pyo3::buffer::PyBuffer;
-use pyo3::exceptions::PyTypeError;
+use pyo3::exceptions::{PyRuntimeError, PyTypeError};
 use pyo3::prelude::*;
+use pyo3::sync::MutexExt;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyInt, PyIterator, PyList, PyString, PyTuple};
 
 /// Exception classes of `chronograph._errors`, imported on first use.
@@ -253,10 +254,39 @@ fn py_bool(b: bool) -> &'static str {
 
 /// A mutable working branch. ``Graph(directed=True)`` starts a new lineage; ``Snapshot.branch()``
 /// starts a workspace at an existing version. Edits are staged until ``commit()``. ``len(g)`` is
-/// the number of nodes and ``id in g`` tests membership.
-#[pyclass(name = "Graph", module = "chronograph", weakref)]
+/// the number of nodes and ``id in g`` tests membership. Calls on one Graph from several threads
+/// are serialized (each call is atomic); prefer one Graph per thread and share Snapshots.
+#[pyclass(name = "Graph", module = "chronograph", frozen, weakref)]
 struct PyGraph {
-    inner: core::Graph,
+    /// Locked only while Rust code runs: never while Python code (iterators, conversions) runs,
+    /// so a call cannot deadlock against itself or the interpreter.
+    inner: Mutex<core::Graph>,
+}
+
+impl PyGraph {
+    fn wrap(graph: core::Graph) -> Self {
+        PyGraph {
+            inner: Mutex::new(graph),
+        }
+    }
+
+    /// Locks the workspace, detaching from the interpreter while waiting for another thread.
+    fn lock(&self, py: Python<'_>) -> PyResult<MutexGuard<'_, core::Graph>> {
+        self.inner.lock_py_attached(py).map_err(|_| {
+            PyRuntimeError::new_err("this Graph is unusable: an earlier operation panicked")
+        })
+    }
+
+    /// Runs `f` on the locked workspace with the interpreter detached (for batch edits).
+    fn detached<T: Send>(
+        &self,
+        py: Python<'_>,
+        f: impl FnOnce(&mut core::Graph) -> core::Result<T> + Send,
+    ) -> PyResult<T> {
+        let mut guard = self.lock(py)?;
+        let graph: &mut core::Graph = &mut guard;
+        py.detach(move || f(graph)).py()
+    }
 }
 
 #[pymethods]
@@ -264,149 +294,142 @@ impl PyGraph {
     #[new]
     #[pyo3(signature = (directed = true))]
     fn new(directed: bool) -> Self {
-        PyGraph {
-            inner: core::Graph::new(directed),
-        }
+        PyGraph::wrap(core::Graph::new(directed))
     }
 
     /// Whether edge orientation matters.
     #[getter]
-    fn directed(&self) -> bool {
-        self.inner.is_directed()
+    fn directed(&self, py: Python<'_>) -> PyResult<bool> {
+        Ok(self.lock(py)?.is_directed())
     }
 
     /// Number of nodes in the working state.
     #[getter]
-    fn node_count(&self) -> usize {
-        self.inner.node_count()
+    fn node_count(&self, py: Python<'_>) -> PyResult<usize> {
+        Ok(self.lock(py)?.node_count())
     }
 
     /// Number of logical edges in the working state (a self-loop counts once).
     #[getter]
-    fn edge_count(&self) -> usize {
-        self.inner.edge_count()
+    fn edge_count(&self, py: Python<'_>) -> PyResult<usize> {
+        Ok(self.lock(py)?.edge_count())
     }
 
     /// Version this workspace was branched from or last committed (None before the first commit).
     #[getter]
-    fn parent_id(&self) -> Option<String> {
-        self.inner.parent_id().map(|v| v.to_string())
+    fn parent_id(&self, py: Python<'_>) -> PyResult<Option<String>> {
+        Ok(self.lock(py)?.parent_id().map(|v| v.to_string()))
     }
 
     /// Whether any edit succeeded since the last commit.
     #[getter]
-    fn uncommitted(&self) -> bool {
-        self.inner.has_uncommitted_edits()
+    fn uncommitted(&self, py: Python<'_>) -> PyResult<bool> {
+        Ok(self.lock(py)?.has_uncommitted_edits())
     }
 
     /// Adds an isolated node. NodeExistsError if present, InvalidNodeIdError for "", TypeError
     /// for non-str IDs.
-    fn add_node(&mut self, id: &Bound<'_, PyAny>) -> PyResult<()> {
+    fn add_node(&self, py: Python<'_>, id: &Bound<'_, PyAny>) -> PyResult<()> {
         let id = check_id(id, "node id")?;
-        self.inner.add_node(&id).py()
+        self.lock(py)?.add_node(&id).py()
     }
 
     /// Removes a node and all incident edges. NodeNotFoundError if missing.
-    fn remove_node(&mut self, id: &Bound<'_, PyAny>) -> PyResult<()> {
+    fn remove_node(&self, py: Python<'_>, id: &Bound<'_, PyAny>) -> PyResult<()> {
         let id = check_id(id, "node id")?;
-        self.inner.remove_node(&id).py()
+        self.lock(py)?.remove_node(&id).py()
     }
 
     /// Adds an edge (default weight 1). NodeNotFoundError for missing endpoints, EdgeExistsError
     /// if it exists (either orientation if undirected).
     #[pyo3(signature = (u, v, weight = Weight(1)), text_signature = "(self, u, v, weight=1)")]
     fn add_edge(
-        &mut self,
+        &self,
+        py: Python<'_>,
         u: &Bound<'_, PyAny>,
         v: &Bound<'_, PyAny>,
         weight: Weight,
     ) -> PyResult<()> {
         let (u, v) = (check_id(u, "u")?, check_id(v, "v")?);
-        self.inner.add_edge(&u, &v, weight.0).py()
+        self.lock(py)?.add_edge(&u, &v, weight.0).py()
     }
 
     /// Removes an existing edge. NodeNotFoundError or EdgeNotFoundError if missing.
-    fn remove_edge(&mut self, u: &Bound<'_, PyAny>, v: &Bound<'_, PyAny>) -> PyResult<()> {
+    fn remove_edge(
+        &self,
+        py: Python<'_>,
+        u: &Bound<'_, PyAny>,
+        v: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
         let (u, v) = (check_id(u, "u")?, check_id(v, "v")?);
-        self.inner.remove_edge(&u, &v).py()
+        self.lock(py)?.remove_edge(&u, &v).py()
     }
 
     /// Changes the weight of an existing edge. NodeNotFoundError or EdgeNotFoundError if missing.
     fn set_weight(
-        &mut self,
+        &self,
+        py: Python<'_>,
         u: &Bound<'_, PyAny>,
         v: &Bound<'_, PyAny>,
         weight: Weight,
     ) -> PyResult<()> {
         let (u, v) = (check_id(u, "u")?, check_id(v, "v")?);
-        self.inner.set_weight(&u, &v, weight.0).py()
+        self.lock(py)?.set_weight(&u, &v, weight.0).py()
     }
 
     /// Adds every node from an iterable atomically. The iterable is consumed first, then the
     /// batch is validated (types, empty IDs, duplicates, existing nodes) and applied in one native
     /// call. Any error, including one raised by the iterable itself, leaves the graph unchanged;
     /// the reported error is the first one in input order.
-    fn add_nodes(slf: &Bound<'_, Self>, ids: &Bound<'_, PyAny>) -> PyResult<()> {
+    fn add_nodes(&self, py: Python<'_>, ids: &Bound<'_, PyAny>) -> PyResult<()> {
         let mut batch = Vec::new();
         for item in ids.try_iter()? {
             batch.push(check_id(&item?, "node id")?);
         }
-        slf.borrow_mut().inner.add_nodes(batch).py()
+        self.detached(py, move |g| g.add_nodes(batch))
     }
 
     /// Adds edges from an iterable of ``(u, v, weight)`` triples atomically (same rules as
     /// ``add_nodes``; for undirected graphs duplicates in either orientation are rejected).
     /// For very large imports pass bounded chunks, for example 1,000,000 edges per call.
-    fn add_edges(slf: &Bound<'_, Self>, edges: &Bound<'_, PyAny>) -> PyResult<()> {
-        let py = slf.py();
+    fn add_edges(&self, py: Python<'_>, edges: &Bound<'_, PyAny>) -> PyResult<()> {
         let mut batch = Vec::new();
         for item in edges.try_iter()? {
             batch.push(extract_triple(&item?)?);
         }
-        let mut guard = slf.borrow_mut();
-        let graph = &mut guard.inner;
-        py.detach(move || graph.add_edges(batch)).py()
+        self.detached(py, move |g| g.add_edges(batch))
     }
 
     /// Removes nodes (and all their incident edges) atomically: every ID must exist and appear
     /// once, otherwise nothing changes and the first error in input order is raised
     /// (NodeNotFoundError, DuplicateNodeError).
-    fn remove_nodes(slf: &Bound<'_, Self>, ids: &Bound<'_, PyAny>) -> PyResult<()> {
-        let py = slf.py();
+    fn remove_nodes(&self, py: Python<'_>, ids: &Bound<'_, PyAny>) -> PyResult<()> {
         let mut batch = Vec::new();
         for item in ids.try_iter()? {
             batch.push(check_id(&item?, "node id")?);
         }
-        let mut guard = slf.borrow_mut();
-        let graph = &mut guard.inner;
-        py.detach(move || graph.remove_nodes(batch)).py()
+        self.detached(py, move |g| g.remove_nodes(batch))
     }
 
     /// Removes edges given as ``(u, v)`` pairs atomically: every edge must exist and appear once
     /// (in either orientation if undirected), otherwise nothing changes and the first error in
     /// input order is raised (NodeNotFoundError, EdgeNotFoundError, DuplicateEdgeError).
-    fn remove_edges(slf: &Bound<'_, Self>, edges: &Bound<'_, PyAny>) -> PyResult<()> {
-        let py = slf.py();
+    fn remove_edges(&self, py: Python<'_>, edges: &Bound<'_, PyAny>) -> PyResult<()> {
         let mut batch = Vec::new();
         for item in edges.try_iter()? {
             batch.push(extract_pair(&item?)?);
         }
-        let mut guard = slf.borrow_mut();
-        let graph = &mut guard.inner;
-        py.detach(move || graph.remove_edges(batch)).py()
+        self.detached(py, move |g| g.remove_edges(batch))
     }
 
     /// Changes the weights of existing edges given as ``(u, v, weight)`` triples atomically
     /// (same rules as ``remove_edges``).
-    fn set_weights(slf: &Bound<'_, Self>, edges: &Bound<'_, PyAny>) -> PyResult<()> {
-        let py = slf.py();
+    fn set_weights(&self, py: Python<'_>, edges: &Bound<'_, PyAny>) -> PyResult<()> {
         let mut batch = Vec::new();
         for item in edges.try_iter()? {
             batch.push(extract_triple(&item?)?);
         }
-        let mut guard = slf.borrow_mut();
-        let graph = &mut guard.inner;
-        py.detach(move || graph.set_weights(batch)).py()
+        self.detached(py, move |g| g.set_weights(batch))
     }
 
     /// Applies a change set (a Diff, for example ``diff(a, b)``) with three-way semantics: per
@@ -414,61 +437,64 @@ impl PyGraph {
     /// its starting point is changed, anything else is a conflict; the result must also be a
     /// valid graph. All or nothing: MergeConflictError (with ``.conflicts``) leaves the
     /// workspace unchanged. Applying the same change set twice is a no-op the second time.
-    fn apply_diff(slf: &Bound<'_, Self>, changes: PyRef<'_, PyDiff>) -> PyResult<()> {
-        let py = slf.py();
+    fn apply_diff(&self, py: Python<'_>, changes: PyRef<'_, PyDiff>) -> PyResult<()> {
         let changes = changes.inner.clone();
-        let mut guard = slf.borrow_mut();
-        let graph = &mut guard.inner;
-        py.detach(move || graph.apply_diff(&changes)).py()
+        self.detached(py, move |g| g.apply_diff(&changes))
     }
 
     /// Whether the node exists in the working state.
-    fn has_node(&self, id: &Bound<'_, PyAny>) -> PyResult<bool> {
-        Ok(self.inner.has_node(&check_id(id, "node id")?))
+    fn has_node(&self, py: Python<'_>, id: &Bound<'_, PyAny>) -> PyResult<bool> {
+        let id = check_id(id, "node id")?;
+        Ok(self.lock(py)?.has_node(&id))
     }
 
     /// Whether the edge exists in the working state.
-    fn has_edge(&self, u: &Bound<'_, PyAny>, v: &Bound<'_, PyAny>) -> PyResult<bool> {
-        Ok(self.inner.has_edge(&check_id(u, "u")?, &check_id(v, "v")?))
+    fn has_edge(
+        &self,
+        py: Python<'_>,
+        u: &Bound<'_, PyAny>,
+        v: &Bound<'_, PyAny>,
+    ) -> PyResult<bool> {
+        let (u, v) = (check_id(u, "u")?, check_id(v, "v")?);
+        Ok(self.lock(py)?.has_edge(&u, &v))
     }
 
     /// Weight of an existing edge in the working state.
-    fn weight(&self, u: &Bound<'_, PyAny>, v: &Bound<'_, PyAny>) -> PyResult<u64> {
-        self.inner
-            .weight(&check_id(u, "u")?, &check_id(v, "v")?)
-            .py()
+    fn weight(&self, py: Python<'_>, u: &Bound<'_, PyAny>, v: &Bound<'_, PyAny>) -> PyResult<u64> {
+        let (u, v) = (check_id(u, "u")?, check_id(v, "v")?);
+        self.lock(py)?.weight(&u, &v).py()
     }
 
     /// Freezes the working state into a new immutable Snapshot (even if nothing changed).
     #[pyo3(signature = (message = ""))]
-    fn commit(&mut self, message: &str) -> PySnapshot {
-        PySnapshot {
-            inner: self.inner.commit(message),
-        }
+    fn commit(&self, py: Python<'_>, message: &str) -> PyResult<PySnapshot> {
+        let inner = self.lock(py)?.commit(message);
+        Ok(PySnapshot { inner })
     }
 
-    fn __len__(&self) -> usize {
-        self.inner.node_count()
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        Ok(self.lock(py)?.node_count())
     }
 
-    fn __contains__(&self, id: &Bound<'_, PyAny>) -> bool {
-        id.cast::<PyString>()
-            .ok()
-            .and_then(|s| s.to_str().ok().map(|s| self.inner.has_node(s)))
-            .unwrap_or(false)
+    fn __contains__(&self, py: Python<'_>, id: &Bound<'_, PyAny>) -> PyResult<bool> {
+        let Ok(id) = id.cast::<PyString>() else {
+            return Ok(false);
+        };
+        let id = id.to_str()?.to_owned();
+        Ok(self.lock(py)?.has_node(&id))
     }
 
-    fn __repr__(&self) -> String {
-        format!(
+    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+        let g = self.lock(py)?;
+        Ok(format!(
             "Graph(directed={}, nodes={}, edges={}, parent_id={}, uncommitted={})",
-            py_bool(self.inner.is_directed()),
-            self.inner.node_count(),
-            self.inner.edge_count(),
-            self.inner
-                .parent_id()
+            py_bool(g.is_directed()),
+            g.node_count(),
+            g.edge_count(),
+            g.parent_id()
                 .map_or("None".to_string(), |v| format!("'{v}'")),
-            py_bool(self.inner.has_uncommitted_edits()),
-        )
+            py_bool(g.has_uncommitted_edits()),
+        ))
     }
 }
 
@@ -588,9 +614,7 @@ impl PySnapshot {
 
     /// New independent mutable Graph starting at exactly this version (O(1), shares storage).
     fn branch(&self) -> PyGraph {
-        PyGraph {
-            inner: self.inner.branch(),
-        }
+        PyGraph::wrap(self.inner.branch())
     }
 
     /// The commits from the lineage root to this version as (version_id, message) pairs,
@@ -1359,7 +1383,11 @@ fn minimum_spanning_forest<'py>(
 
 /// Chronograph native extension: versioned graphs, structural and distance diffs, and persistent
 /// incremental shortest-path and connectivity indexes. Import ``chronograph`` instead.
-#[pymodule]
+///
+/// The module runs without the GIL on free-threaded CPython: snapshots, indexes and diffs are
+/// immutable, the core types are `Send + Sync`, and a `Graph` shared between threads is guarded
+/// by PyO3's borrow checking (a conflicting concurrent call raises instead of racing).
+#[pymodule(gil_used = false)]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", core::VERSION)?;
     m.add("SNAPSHOT_FORMAT_VERSION", core::SNAPSHOT_FORMAT_VERSION)?;
