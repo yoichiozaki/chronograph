@@ -100,6 +100,13 @@ def main() -> int:
     env, note = verify.toolchain_environment()
     runner = verify.Runner("mutation-controls", env, note)
     tmp = Path(tempfile.mkdtemp(prefix="chronograph mutants "))
+    try:
+        return run_mutants(runner, env, tmp)
+    finally:
+        verify.remove_temp(tmp)
+
+
+def run_mutants(runner: verify.Runner, env: dict[str, str], tmp: Path) -> int:
     copy_sources(tmp)
     runner.extra["disposable_copy"] = str(tmp)
     env = dict(env, CARGO_TARGET_DIR=str(tmp / "target"))

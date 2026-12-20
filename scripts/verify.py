@@ -502,8 +502,21 @@ fn main() -> Result<(), chronograph_core::Error> {
 """
 
 
+def remove_temp(path: Path) -> None:
+    """Deletes a scratch directory unless CHRONOGRAPH_KEEP_TEMP=1 (logs live in build/evidence)."""
+    if os.environ.get("CHRONOGRAPH_KEEP_TEMP") != "1":
+        shutil.rmtree(path, ignore_errors=True)
+
+
 def profile_dist(r: Runner, pythons: Sequence[str]) -> None:
     tmp = Path(tempfile.mkdtemp(prefix="chronograph dist "))
+    try:
+        _profile_dist(r, pythons, tmp)
+    finally:
+        remove_temp(tmp)
+
+
+def _profile_dist(r: Runner, pythons: Sequence[str], tmp: Path) -> None:
     r.extra["dist_tmp"] = str(tmp)
     dist = tmp / "dist"
     uv = shutil.which("uv", path=r.env.get("PATH"))
@@ -717,6 +730,13 @@ def license_inventory(r: Runner) -> tuple[bool, str]:
 
 def ffi_pass(r: Runner) -> None:
     tmp = Path(tempfile.mkdtemp(prefix="chronograph ffi "))
+    try:
+        _ffi_pass(r, tmp)
+    finally:
+        remove_temp(tmp)
+
+
+def _ffi_pass(r: Runner, tmp: Path) -> None:
     if r.run("FFI: build wheel (isolated)", ["uv", "build", "--wheel", "--out-dir", tmp / "dist"]).status != "PASS":
         return
     wheel = next((tmp / "dist").glob("*.whl"))

@@ -15,6 +15,11 @@ is missing; a missing tool is never reported as a pass.
 
 ## Profiles
 
+Scratch directories (fresh virtual environments, built artifacts, the disposable copy used by the
+mutation controls) are created under the system temporary directory with names containing spaces
+and are deleted when the profile ends; set `CHRONOGRAPH_KEEP_TEMP=1` to keep them for inspection.
+Logs and summaries always stay under `build/evidence/`.
+
 **quick** — `cargo fmt --check`; `cargo clippy --workspace --all-targets -D warnings`; native tests
 (`cargo test --locked`, including the quick property subset); the same fmt/clippy/test trio for the
 benchmark harness, which is a separate Cargo workspace (`crates/chronograph-bench`, own `Cargo.lock`,

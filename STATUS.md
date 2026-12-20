@@ -256,7 +256,7 @@ this host. Command for a dedicated host (memory is capped automatically by the p
 - Repository: <https://github.com/yoichiozaki/chronograph> (public, as authorized by the owner). Issues:
   #1 license decision, #2 public package names, #3 local MSVC verification. No package was published.
 
-## Local verification (final code, 2026-12-21 00:13–00:20 JST)
+## Local verification (final code, 2026-12-21 00:13–00:25 JST)
 Windows 11, windows-gnu toolchain (selected automatically), CPython 3.11.18 / 3.12.16 / 3.13.17.
 - `python scripts/verify.py --profile quick` → **PASS** (10/10): fmt, clippy `-D warnings` (workspace and
   benchmark workspace), 85 native tests passed (2 ignored: stress child entry points), 3 benchmark-harness
@@ -267,12 +267,15 @@ Windows 11, windows-gnu toolchain (selected automatically), CPython 3.11.18 / 3.
   identical to G6); mutation controls 5/5 caught; FFI pass (fresh wheel, API 23/23, acceptance 8/8);
   smoke benchmark + report (`build/bench/verify-smoke-full-20261220T151406Z`); `cargo audit` clean on
   both lockfiles; license inventory clean. Coverage evidence comes from CI (95.46%, run 50642800117).
-  `build/evidence/full-20261220T151406Z/`.
+  `build/evidence/full-20261220T151406Z/`; re-run after scratch-directory cleanup was added to the
+  scripts: identical result, `build/evidence/full-20261220T152352Z/`.
 - `python scripts/verify.py --profile dist` → **PASS** (33/33): isolated wheel and sdist (maturin 1.16.0),
   packed-file and metadata checks, CPython 3.11/3.12/3.13 fresh venvs under a temp path with spaces
   (provenance, acceptance 8/8 with `-I` from outside the checkout, API tests 23/23, examples, `mypy
   --strict`), sdist install from source + acceptance, external Cargo consumer.
-  `build/evidence/dist-20261220T151512Z/` (SHA-256 sums in `build/dist/SHA256SUMS`).
+  `build/evidence/dist-20261220T151512Z/` and, after the cleanup change, `build/evidence/dist-20261220T152444Z/`
+  (33/33 PASS; SHA-256 sums in `build/dist/SHA256SUMS`). Scratch directories are now deleted after each
+  profile (`CHRONOGRAPH_KEEP_TEMP=1` keeps them).
 - Benchmarks were run with the same scripts the `bench` profile calls (`scripts/bench.py`,
   `scripts/bench_report.py`); see G7 for run IDs and exact commands (`manifest.json` of each run).
 
