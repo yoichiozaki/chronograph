@@ -12,7 +12,7 @@ use std::sync::Arc;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 use crate::symbols::Handle;
-use crate::version::{VersionMeta, paths_from_lca};
+use crate::version::{VersionId, VersionMeta, lowest_common_ancestor, paths_from_lca};
 
 /// Net structural difference `old → new`. All lists are sorted by external IDs in UTF-8 byte
 /// order; undirected edges are reported with `u <= v`.
@@ -151,4 +151,28 @@ pub fn diff(old: &Snapshot, new: &Snapshot) -> Result<GraphDiff> {
     d.weight_changes
         .sort_unstable_by(|x, y| (&*x.0, &*x.1).cmp(&(&*y.0, &*y.1)));
     Ok(d)
+}
+
+/// The most recent version that is an ancestor of (or equal to) both snapshots: the branch point
+/// of two siblings, or the older version when one descends from the other. `UnrelatedLineage`
+/// for snapshots of different lineages. `O(depth(a) + depth(b))` at worst.
+///
+/// ```
+/// use chronograph_core::{Graph, common_ancestor};
+///
+/// let mut g = Graph::directed();
+/// let base = g.commit("base");
+/// let (mut x, mut y) = (base.branch(), base.branch());
+/// let (a, b) = (x.commit("a"), y.commit("b"));
+/// assert_eq!(common_ancestor(&a, &b)?, base.version_id());
+/// assert_eq!(common_ancestor(&a, &base)?, base.version_id());
+/// # Ok::<(), chronograph_core::Error>(())
+/// ```
+pub fn common_ancestor(a: &Snapshot, b: &Snapshot) -> Result<VersionId> {
+    if !a.same_lineage(b) {
+        return Err(Error::UnrelatedLineage);
+    }
+    lowest_common_ancestor(a.meta(), b.meta())
+        .map(VersionMeta::id)
+        .ok_or(Error::UnrelatedLineage)
 }

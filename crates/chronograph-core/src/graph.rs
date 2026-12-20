@@ -15,7 +15,9 @@ use std::sync::{Arc, OnceLock};
 use crate::error::{Error, Result};
 use crate::pvec::{CopyStats, PVec};
 use crate::symbols::{Handle, MAX_HANDLES, NamesView};
-use crate::version::{CommitDelta, EdgeChange, Lineage, NodeChange, VersionId, VersionMeta};
+use crate::version::{
+    CommitDelta, EdgeChange, Lineage, NodeChange, VersionId, VersionMeta, descendant_path,
+};
 
 /// Adjacency entry: neighbor handle plus weight, packed into 12 bytes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -802,6 +804,26 @@ impl Snapshot {
     /// Number of commits between the root and this version.
     pub fn depth(&self) -> u64 {
         self.inner.meta.depth
+    }
+
+    /// The versions from the root to this one as `(version_id, message)`, oldest first.
+    /// Metadata only: ancestor graph states are not retained, so this lists commits rather than
+    /// snapshots. `O(depth)`.
+    pub fn history(&self) -> Vec<(VersionId, &str)> {
+        let mut out = Vec::with_capacity(self.inner.meta.depth as usize + 1);
+        let mut cur = Some(&*self.inner.meta);
+        while let Some(meta) = cur {
+            out.push((meta.id(), &*meta.message));
+            cur = meta.parent.as_deref();
+        }
+        out.reverse();
+        out
+    }
+
+    /// Whether this version is `other` or one of its ancestors (always `false` across
+    /// lineages). `O(depth difference)`.
+    pub fn is_ancestor_of(&self, other: &Snapshot) -> bool {
+        self.same_lineage(other) && descendant_path(self.meta(), other.meta()).is_some()
     }
 
     /// Commit message.

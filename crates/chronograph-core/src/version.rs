@@ -166,3 +166,23 @@ pub(crate) fn paths_from_lca<'a>(
     pb.reverse();
     Ok((pa, pb))
 }
+
+/// The lowest common ancestor of `a` and `b` (either one itself when related), `None` for
+/// unrelated lineages. Cost: `O(depth(a) + depth(b) - 2 * depth(lca))`.
+pub(crate) fn lowest_common_ancestor<'a>(
+    a: &'a VersionMeta,
+    b: &'a VersionMeta,
+) -> Option<&'a VersionMeta> {
+    let (mut x, mut y) = (a, b);
+    while x.depth > y.depth {
+        x = x.parent.as_deref()?;
+    }
+    while y.depth > x.depth {
+        y = y.parent.as_deref()?;
+    }
+    while !std::ptr::eq(x, y) {
+        x = x.parent.as_deref()?;
+        y = y.parent.as_deref()?;
+    }
+    Some(x)
+}

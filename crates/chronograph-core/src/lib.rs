@@ -34,6 +34,7 @@
 #![warn(missing_docs)]
 
 mod algo;
+mod codec;
 mod connectivity;
 mod diff;
 mod error;
@@ -41,12 +42,14 @@ mod extension;
 mod graph;
 mod pvec;
 mod sssp;
+mod structure;
 mod symbols;
 mod version;
 
 pub use algo::{bfs, dfs, shortest_path};
+pub use codec::FORMAT_VERSION as SNAPSHOT_FORMAT_VERSION;
 pub use connectivity::{Components, ConnectivityOptions, ConnectivityStats, connectivity};
-pub use diff::{GraphDiff, diff};
+pub use diff::{GraphDiff, common_ancestor, diff};
 pub use error::{Error, ErrorKind, Result};
 pub use extension::{
     CommitChanges, DeltaPath, EdgeChange, IncrementalAlgorithm, Index, NodeChange, Updated,
@@ -55,6 +58,9 @@ pub use graph::{Graph, SharingReport, Snapshot, StorageStats};
 pub use sssp::{
     Direction, DistanceChange, ShortestPaths, SsspOptions, SsspStats, UpdateMode, UpdatePolicy,
     sssp,
+};
+pub use structure::{
+    WeightedEdge, minimum_spanning_forest, strongly_connected_components, topological_sort,
 };
 pub use version::VersionId;
 
