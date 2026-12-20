@@ -285,6 +285,71 @@ fn failed_edits_leave_state_and_pending_changes_untouched() {
 }
 
 #[test]
+fn batch_removals_and_reweights_are_atomic_and_report_the_first_error_in_input_order() {
+    let base = tokyo();
+    let mut g = base.branch();
+    let errs = [
+        g.remove_nodes(["Osaka", "Kyoto", "Osaka"]).unwrap_err(),
+        g.remove_nodes(["Osaka", "Osaka", "Kyoto"]).unwrap_err(),
+        g.remove_edges([("Tokyo", "Osaka"), ("Osaka", "Tokyo")])
+            .unwrap_err(),
+        g.remove_edges([("Tokyo", "Osaka"), ("Tokyo", "Osaka"), ("Kyoto", "Tokyo")])
+            .unwrap_err(),
+        g.set_weights([("Tokyo", "Osaka", 1), ("Tokyo", "Kyoto", 1)])
+            .unwrap_err(),
+        g.set_weights([("Tokyo", "Osaka", 1), ("Tokyo", "Osaka", 2)])
+            .unwrap_err(),
+    ];
+    assert_eq!(
+        errs,
+        [
+            Error::NodeNotFound("Kyoto".into()),
+            Error::DuplicateNode("Osaka".into()),
+            Error::EdgeNotFound("Osaka".into(), "Tokyo".into()),
+            Error::DuplicateEdge("Tokyo".into(), "Osaka".into()),
+            Error::NodeNotFound("Kyoto".into()),
+            Error::DuplicateEdge("Tokyo".into(), "Osaka".into()),
+        ]
+    );
+    let untouched = g.commit("failed batches only");
+    assert!(diff(&base, &untouched).unwrap().is_empty());
+    assert!(untouched.meta().delta.edges.is_empty() && untouched.meta().delta.nodes.is_empty());
+
+    g.set_weights([("Tokyo", "Osaka", 1), ("Nagoya", "Osaka", 5)])
+        .unwrap();
+    g.remove_edges([("Tokyo", "Nagoya")]).unwrap();
+    g.remove_nodes(["Fukuoka"]).unwrap();
+    let s = g.commit("batch edits");
+    assert_eq!((s.node_count(), s.edge_count()), (3, 2));
+    let d = diff(&base, &s).unwrap();
+    assert_eq!(d.removed_nodes, vec![Arc::<str>::from("Fukuoka")]);
+    assert_eq!(
+        d.removed_edges,
+        vec![
+            ("Osaka".into(), "Fukuoka".into(), 4),
+            ("Tokyo".into(), "Nagoya".into(), 3)
+        ]
+    );
+    assert_eq!(
+        d.weight_changes,
+        vec![
+            ("Nagoya".into(), "Osaka".into(), 2, 5),
+            ("Tokyo".into(), "Osaka".into(), 9, 1)
+        ]
+    );
+
+    let mut u = Graph::undirected();
+    u.add_nodes(["a", "b"]).unwrap();
+    u.add_edge("a", "b", 1).unwrap();
+    assert_eq!(
+        u.remove_edges([("a", "b"), ("b", "a")]).unwrap_err(),
+        Error::DuplicateEdge("b".into(), "a".into())
+    );
+    u.set_weights([("b", "a", 4)]).unwrap();
+    assert_eq!(u.commit("").weight("a", "b").unwrap(), 4);
+}
+
+#[test]
 fn undirected_edges_are_stored_once_logically_and_self_loops_count_once() {
     let mut g = Graph::undirected();
     g.add_nodes(["a", "b", "c"]).unwrap();

@@ -61,6 +61,9 @@ pub enum Op {
     SetWeight(u8, u8, u64),
     AddNodes(Vec<u8>),
     AddEdges(Vec<(u8, u8, u64)>),
+    RemoveNodes(Vec<u8>),
+    RemoveEdges(Vec<(u8, u8)>),
+    SetWeights(Vec<(u8, u8, u64)>),
 }
 
 /// A workspace branched from `versions[parent % versions.len()]` that commits `commits` in order.
@@ -147,6 +150,53 @@ fn model_apply(m: &mut Model, op: &Op) -> Option<ErrorKind> {
                 m.edges.insert(key, *w);
             }
         }
+        Op::RemoveNodes(ids) => {
+            let mut seen = BTreeSet::new();
+            for i in ids {
+                if !has(m, *i) {
+                    return Some(ErrorKind::NotFound);
+                }
+                if !seen.insert(*i) {
+                    return Some(ErrorKind::InvalidValue);
+                }
+            }
+            for i in ids {
+                let n = name(*i);
+                m.nodes.remove(&n);
+                m.edges.retain(|(a, b), _| a != &n && b != &n);
+            }
+        }
+        Op::RemoveEdges(pairs) => {
+            let mut keys = BTreeSet::new();
+            for (u, v) in pairs {
+                let key = m.key(&name(*u), &name(*v));
+                if !has(m, *u) || !has(m, *v) || !m.edges.contains_key(&key) {
+                    return Some(ErrorKind::NotFound);
+                }
+                if !keys.insert(key) {
+                    return Some(ErrorKind::InvalidValue);
+                }
+            }
+            for key in keys {
+                m.edges.remove(&key);
+            }
+        }
+        Op::SetWeights(triples) => {
+            let mut keys = BTreeSet::new();
+            for (u, v, _) in triples {
+                let key = m.key(&name(*u), &name(*v));
+                if !has(m, *u) || !has(m, *v) || !m.edges.contains_key(&key) {
+                    return Some(ErrorKind::NotFound);
+                }
+                if !keys.insert(key) {
+                    return Some(ErrorKind::InvalidValue);
+                }
+            }
+            for (u, v, w) in triples {
+                let key = m.key(&name(*u), &name(*v));
+                m.edges.insert(key, *w);
+            }
+        }
     }
     None
 }
@@ -184,6 +234,9 @@ fn op() -> impl Strategy<Value = Op> {
         4 => (node(), node(), weight()).prop_map(|(u, v, w)| Op::SetWeight(u, v, w)),
         1 => prop::collection::vec(node(), 1..4).prop_map(Op::AddNodes),
         2 => prop::collection::vec((node(), node(), weight()), 1..5).prop_map(Op::AddEdges),
+        1 => prop::collection::vec(node(), 1..3).prop_map(Op::RemoveNodes),
+        1 => prop::collection::vec((node(), node()), 1..4).prop_map(Op::RemoveEdges),
+        1 => prop::collection::vec((node(), node(), weight()), 1..4).prop_map(Op::SetWeights),
     ]
 }
 
@@ -213,6 +266,11 @@ fn graph_apply(g: &mut Graph, op: &Op) -> chronograph_core::Result<()> {
         Op::SetWeight(u, v, w) => g.set_weight(&name(*u), &name(*v), *w),
         Op::AddNodes(ids) => g.add_nodes(ids.iter().map(|i| name(*i))),
         Op::AddEdges(edges) => g.add_edges(edges.iter().map(|(u, v, w)| (name(*u), name(*v), *w))),
+        Op::RemoveNodes(ids) => g.remove_nodes(ids.iter().map(|i| name(*i))),
+        Op::RemoveEdges(pairs) => g.remove_edges(pairs.iter().map(|(u, v)| (name(*u), name(*v)))),
+        Op::SetWeights(triples) => {
+            g.set_weights(triples.iter().map(|(u, v, w)| (name(*u), name(*v), *w)))
+        }
     }
 }
 

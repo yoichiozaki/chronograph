@@ -599,6 +599,129 @@ impl Graph {
         Ok(())
     }
 
+    /// Removes nodes and all their incident edges atomically: every ID must exist and appear
+    /// once, otherwise nothing changes (first error in input order: `NodeNotFound`, then
+    /// `DuplicateNode`).
+    pub fn remove_nodes<I, S>(&mut self, ids: I) -> Result<()>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let ids: Vec<S> = ids.into_iter().collect();
+        let known = self
+            .lineage
+            .symbols
+            .lookup_many(ids.iter().map(AsRef::as_ref));
+        let mut handles = Vec::with_capacity(ids.len());
+        let mut first_error = None;
+        for (id, h) in ids.iter().zip(&known) {
+            match h.filter(|&h| self.state.contains(h)) {
+                Some(h) => handles.push(h),
+                None => {
+                    first_error = Some(Error::NodeNotFound(id.as_ref().into()));
+                    break;
+                }
+            }
+        }
+        if let Some(d) = first_duplicate(handles.iter().map(|&h| (h, 0))) {
+            return Err(Error::DuplicateNode(ids[d].as_ref().into()));
+        }
+        if let Some(e) = first_error {
+            return Err(e);
+        }
+        for id in &ids {
+            self.remove_node(id.as_ref())
+                .expect("validated node removal cannot fail");
+        }
+        Ok(())
+    }
+
+    /// Removes edges atomically: every edge must exist and appear once (for undirected graphs
+    /// in either orientation), otherwise nothing changes (first error in input order:
+    /// `NodeNotFound`, `EdgeNotFound`, then `DuplicateEdge`).
+    pub fn remove_edges<I, S>(&mut self, edges: I) -> Result<()>
+    where
+        I: IntoIterator<Item = (S, S)>,
+        S: AsRef<str>,
+    {
+        let edges: Vec<(S, S)> = edges.into_iter().collect();
+        let resolved =
+            self.resolve_existing_edges(edges.iter().map(|(u, v)| (u.as_ref(), v.as_ref())))?;
+        let names = self.lineage.symbols.view();
+        for (hu, hv, w) in resolved {
+            self.unlink(hu, hv, &names);
+            self.state.edge_count -= 1;
+            let key = self.key(hu, hv);
+            self.note_edge(key, Some(w), None);
+        }
+        Ok(())
+    }
+
+    /// Changes the weights of existing edges atomically: every edge must exist and appear once,
+    /// otherwise nothing changes (same error rules as [`Graph::remove_edges`]).
+    pub fn set_weights<I, S>(&mut self, edges: I) -> Result<()>
+    where
+        I: IntoIterator<Item = (S, S, u64)>,
+        S: AsRef<str>,
+    {
+        let edges: Vec<(S, S, u64)> = edges.into_iter().collect();
+        let resolved =
+            self.resolve_existing_edges(edges.iter().map(|(u, v, _)| (u.as_ref(), v.as_ref())))?;
+        let names = self.lineage.symbols.view();
+        for ((hu, hv, old), (_, _, weight)) in resolved.into_iter().zip(&edges) {
+            self.reweigh(hu, hv, *weight, &names);
+            let key = self.key(hu, hv);
+            self.note_edge(key, Some(old), Some(*weight));
+        }
+        Ok(())
+    }
+
+    /// Resolves a batch of existing edges to `(u, v, current weight)`, reporting the first
+    /// error in input order (unknown endpoint, missing edge, then a duplicate of an earlier
+    /// edge).
+    fn resolve_existing_edges<'a>(
+        &self,
+        edges: impl Iterator<Item = (&'a str, &'a str)> + Clone,
+    ) -> Result<Vec<(Handle, Handle, u64)>> {
+        let names = self.lineage.symbols.view();
+        let known = self
+            .lineage
+            .symbols
+            .lookup_many(edges.clone().flat_map(|(u, v)| [u, v]));
+        let present = |h: &Option<Handle>| h.filter(|&h| self.state.contains(h));
+        let mut resolved = Vec::new();
+        let mut first_error = None;
+        for (i, (u, v)) in edges.clone().enumerate() {
+            let (Some(hu), Some(hv)) = (present(&known[2 * i]), present(&known[2 * i + 1])) else {
+                let missing = if present(&known[2 * i]).is_none() {
+                    u
+                } else {
+                    v
+                };
+                first_error = Some(Error::NodeNotFound(missing.into()));
+                break;
+            };
+            match self.state.edge_weight(hu, hv, &names) {
+                Some(w) => resolved.push((hu, hv, w)),
+                None => {
+                    first_error = Some(Error::EdgeNotFound(u.into(), v.into()));
+                    break;
+                }
+            }
+        }
+        if let Some(d) = first_duplicate(resolved.iter().map(|&(u, v, _)| self.key(u, v))) {
+            let (u, v) = edges
+                .clone()
+                .nth(d)
+                .expect("duplicate position is in range");
+            return Err(Error::DuplicateEdge(u.into(), v.into()));
+        }
+        match first_error {
+            Some(e) => Err(e),
+            None => Ok(resolved),
+        }
+    }
+
     /// Removes a node and all incident edges. Re-adding the same ID later yields an isolated
     /// node; removed edges are never resurrected.
     pub fn remove_node(&mut self, id: &str) -> Result<()> {
@@ -854,16 +977,21 @@ impl Graph {
             .state
             .edge_weight(hu, hv, &names)
             .ok_or_else(|| Error::EdgeNotFound(u.into(), v.into()))?;
-        self.bucket_reweigh(hu, hv, weight, false, &names);
-        if self.lineage.directed {
-            self.bucket_reweigh(hv, hu, weight, true, &names);
-        } else if hu != hv {
-            self.bucket_reweigh(hv, hu, weight, false, &names);
-        }
-        self.state.weight_bound = self.state.weight_bound.max(weight);
+        self.reweigh(hu, hv, weight, &names);
         let key = self.key(hu, hv);
         self.note_edge(key, Some(old), Some(weight));
         Ok(())
+    }
+
+    /// Rewrites the weight of an existing edge in both adjacency directions.
+    fn reweigh(&mut self, hu: Handle, hv: Handle, weight: u64, names: &NamesView) {
+        self.bucket_reweigh(hu, hv, weight, false, names);
+        if self.lineage.directed {
+            self.bucket_reweigh(hv, hu, weight, true, names);
+        } else if hu != hv {
+            self.bucket_reweigh(hv, hu, weight, false, names);
+        }
+        self.state.weight_bound = self.state.weight_bound.max(weight);
     }
 
     /// Freezes the working state into a new immutable version and makes it this workspace's
