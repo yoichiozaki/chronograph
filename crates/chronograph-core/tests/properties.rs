@@ -2,8 +2,11 @@
 //!
 //! Every generated history is replayed against an independent plain-map model:
 //! * logical graph content vs the model after every commit (and atomicity of failing edits),
-//! * shortest paths vs Bellman-Ford on the model (witness validity included),
-//! * connectivity vs model traversal,
+//! * shortest paths vs Bellman-Ford on the model (witness validity included) for three indexes
+//!   advanced along every branch: conservative forward, dynamic forward and dynamic reverse,
+//! * connectivity vs model traversal (conservative undirected; dynamic, weak for directed graphs),
+//! * canonical serialization round trips of every version,
+//! * three-way merges of each branch tip with a retained version vs an independent model,
 //! * algebraic identities (monotonicity under insertions, no component splits under
 //!   insertions, inverse diffs, empty self diffs, commuting edits).
 //!
@@ -19,10 +22,11 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use chronograph_core::{
-    Components, Error, ErrorKind, Graph, GraphDiff, ShortestPaths, Snapshot, UpdateMode,
-    connectivity, diff, sssp,
+    Components, ConnectivityOptions, Direction, Error, ErrorKind, Graph, GraphDiff, ShortestPaths,
+    Snapshot, SsspOptions, UpdateMode, UpdatePolicy, common_ancestor, connectivity, diff, merge,
+    sssp,
 };
-use common::{Model, assert_witness, content, model_content};
+use common::{Model, assert_witness, content, model_content, three_way};
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngSeed, TestCaseError, TestError, TestRunner};
 
@@ -41,6 +45,10 @@ struct Counters {
     commits: Cell<u64>,
     incremental: Cell<u64>,
     rebuild: Cell<u64>,
+    dynamic_incremental: Cell<u64>,
+    dynamic_rebuild: Cell<u64>,
+    merges: Cell<u64>,
+    merge_conflicts: Cell<u64>,
     max_depth: Cell<u64>,
 }
 
@@ -301,8 +309,96 @@ fn apply(g: &mut Graph, m: &mut Model, op: &Op) -> Result<(), String> {
 struct Version {
     snap: Snapshot,
     model: Model,
+    /// Conservative policy, forward.
     paths: Option<ShortestPaths>,
+    /// Dynamic policy, forward.
+    dynamic: Option<ShortestPaths>,
+    /// Dynamic policy, reverse (distances to the source).
+    reverse: Option<ShortestPaths>,
+    /// Conservative connectivity (undirected lineages only).
     comps: Option<Components>,
+    /// Dynamic connectivity (weak for directed lineages).
+    dyn_comps: Option<Components>,
+}
+
+fn dynamic_options() -> SsspOptions {
+    SsspOptions::new().with_policy(UpdatePolicy::Dynamic)
+}
+
+fn reverse_options() -> SsspOptions {
+    dynamic_options().with_direction(Direction::Reverse)
+}
+
+fn check_paths(
+    what: &str,
+    label: &str,
+    model: &Model,
+    index: Option<&ShortestPaths>,
+    reverse: bool,
+) -> Result<(), String> {
+    let Some(p) = index else {
+        if model.nodes.contains(SOURCE) {
+            return Err(format!("{what}: source present but no {label} index"));
+        }
+        return Ok(());
+    };
+    let expected = if reverse {
+        model.distances_to(SOURCE)
+    } else {
+        model.distances(SOURCE)
+    };
+    for (node, d) in &expected {
+        let got = p
+            .distance_to(node)
+            .map_err(|e| format!("{what}: {label} distance_to({node}) failed: {e}"))?;
+        if got != *d {
+            return Err(format!(
+                "{what}: {label} distance to {node}: expected {d:?}, got {got:?} (mode {:?})",
+                p.mode()
+            ));
+        }
+        if let Some(d) = d {
+            let path = p
+                .path_to(node)
+                .map_err(|e| e.to_string())?
+                .ok_or(format!("{what}: {label}: no path to {node}"))?;
+            let (from, to) = if reverse {
+                (node.as_str(), SOURCE)
+            } else {
+                (SOURCE, node.as_str())
+            };
+            catch(&format!("{what}: {label} witness for {node}"), || {
+                assert_witness(model, from, to, &path, *d)
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn check_components(what: &str, label: &str, model: &Model, c: &Components) -> Result<(), String> {
+    let mut seen = BTreeSet::new();
+    let mut count = 0;
+    for a in &model.nodes {
+        let comp = model.component(a);
+        if seen.insert(comp.iter().next().cloned()) {
+            count += 1;
+        }
+        for b in &model.nodes {
+            if c.connected(a, b).map_err(|e| e.to_string())? != comp.contains(b) {
+                return Err(format!(
+                    "{what}: {label} connected({a}, {b}) should be {}",
+                    comp.contains(b)
+                ));
+            }
+        }
+    }
+    if c.component_count() != count {
+        return Err(format!(
+            "{what}: {label} component_count {} != {count}",
+            c.component_count()
+        ));
+    }
+    Ok(())
 }
 
 fn catch(what: &str, f: impl FnOnce()) -> Result<(), String> {
@@ -324,53 +420,22 @@ fn check_version(v: &Version, what: &str) -> Result<(), String> {
             model_content(&v.model)
         ));
     }
-    if let Some(p) = &v.paths {
-        for (node, d) in &v.model.distances(SOURCE) {
-            let got = p
-                .distance_to(node)
-                .map_err(|e| format!("{what}: distance_to({node}) failed: {e}"))?;
-            if got != *d {
-                return Err(format!(
-                    "{what}: distance to {node}: expected {d:?}, got {got:?} (mode {:?})",
-                    p.mode()
-                ));
-            }
-            if let Some(d) = d {
-                let path = p
-                    .path_to(node)
-                    .map_err(|e| e.to_string())?
-                    .ok_or(format!("{what}: no path to {node}"))?;
-                catch(&format!("{what}: witness for {node}"), || {
-                    assert_witness(&v.model, SOURCE, node, &path, *d)
-                })?;
-            }
-        }
-    } else if v.model.nodes.contains(SOURCE) {
-        return Err(format!("{what}: source present but no index"));
-    }
+    check_paths(what, "conservative", &v.model, v.paths.as_ref(), false)?;
+    check_paths(what, "dynamic", &v.model, v.dynamic.as_ref(), false)?;
+    check_paths(what, "dynamic reverse", &v.model, v.reverse.as_ref(), true)?;
     if let Some(c) = &v.comps {
-        let mut seen = BTreeSet::new();
-        let mut count = 0;
-        for a in &v.model.nodes {
-            let comp = v.model.component(a);
-            if seen.insert(comp.iter().next().cloned()) {
-                count += 1;
-            }
-            for b in &v.model.nodes {
-                if c.connected(a, b).map_err(|e| e.to_string())? != comp.contains(b) {
-                    return Err(format!(
-                        "{what}: connected({a}, {b}) should be {}",
-                        comp.contains(b)
-                    ));
-                }
-            }
-        }
-        if c.component_count() != count {
-            return Err(format!(
-                "{what}: component_count {} != {count}",
-                c.component_count()
-            ));
-        }
+        check_components(what, "conservative components", &v.model, c)?;
+    }
+    if let Some(c) = &v.dyn_comps {
+        check_components(what, "dynamic components", &v.model, c)?;
+    }
+    // Canonical serialization: decoding yields the same content, re-encoding the same bytes.
+    let bytes = v.snap.to_bytes();
+    let back = Snapshot::from_bytes(&bytes).map_err(|e| format!("{what}: from_bytes: {e}"))?;
+    if content(&back) != model_content(&v.model) || back.to_bytes() != bytes {
+        return Err(format!(
+            "{what}: serialization round trip changed the content"
+        ));
     }
     Ok(())
 }
@@ -403,6 +468,7 @@ fn advance_paths(
     prev: Option<&ShortestPaths>,
     snap: &Snapshot,
     model: &Model,
+    options: SsspOptions,
 ) -> Result<Option<ShortestPaths>, String> {
     match prev {
         Some(p) => match p.at(snap) {
@@ -410,11 +476,48 @@ fn advance_paths(
             Err(Error::SourceMissing(_)) if !model.nodes.contains(SOURCE) => Ok(None),
             Err(e) => Err(format!("paths.at failed: {e}")),
         },
-        None if model.nodes.contains(SOURCE) => {
-            sssp(snap, SOURCE).map(Some).map_err(|e| e.to_string())
-        }
+        None if model.nodes.contains(SOURCE) => ShortestPaths::build_with(snap, SOURCE, options)
+            .map(Some)
+            .map_err(|e| e.to_string()),
         None => Ok(None),
     }
+}
+
+/// Merges `ours` with `theirs` and compares the outcome with the three-way model.
+fn check_merge(versions: &[Version], ours: usize, theirs: usize, what: &str) -> Result<(), String> {
+    let (o, t) = (&versions[ours], &versions[theirs]);
+    let lca_id = common_ancestor(&o.snap, &t.snap).map_err(|e| e.to_string())?;
+    let lca = versions
+        .iter()
+        .find(|v| v.snap.version_id() == lca_id)
+        .ok_or(format!("{what}: common ancestor {lca_id} is not retained"))?;
+    let expected = three_way(&lca.model, &o.model, &t.model);
+    match (merge(&o.snap, &t.snap, "merge"), expected) {
+        (Ok(m), Some(model)) => {
+            bump(|c| &c.merges);
+            if content(&m) != model_content(&model) {
+                return Err(format!(
+                    "{what}: merge of versions {ours} and {theirs} differs from the model"
+                ));
+            }
+            if m.parent_id() != Some(o.snap.version_id()) {
+                return Err(format!("{what}: merge commit is not a child of ours"));
+            }
+        }
+        (Err(Error::MergeConflict(c)), None) if !c.is_empty() => bump(|c| &c.merge_conflicts),
+        (got, want) => {
+            return Err(format!(
+                "{what}: merge of versions {ours} and {theirs}: got {:?}, model expects {}",
+                got.map(|s| content(&s)),
+                if want.is_some() {
+                    "success"
+                } else {
+                    "a conflict"
+                }
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn check_identities(parent: &Version, child: &Version, what: &str) -> Result<(), String> {
@@ -466,16 +569,29 @@ pub fn run_history(directed: bool, h: &History) -> Result<(), String> {
     let model = base_model(directed);
     let root = model.build().commit("root");
     let paths = Some(sssp(&root, SOURCE).map_err(|e| e.to_string())?);
+    let dynamic = Some(
+        ShortestPaths::build_with(&root, SOURCE, dynamic_options()).map_err(|e| e.to_string())?,
+    );
+    let reverse = Some(
+        ShortestPaths::build_with(&root, SOURCE, reverse_options()).map_err(|e| e.to_string())?,
+    );
     let comps = if directed {
         None
     } else {
         Some(connectivity(&root).map_err(|e| e.to_string())?)
     };
+    let dyn_options = ConnectivityOptions::new()
+        .with_policy(UpdatePolicy::Dynamic)
+        .with_weak(directed);
+    let dyn_comps = Some(Components::build_with(&root, dyn_options).map_err(|e| e.to_string())?);
     let mut versions = vec![Version {
         snap: root,
         model,
         paths,
+        dynamic,
+        reverse,
         comps,
+        dyn_comps,
     }];
     for (bi, branch) in h.branches.iter().enumerate() {
         let start = branch.parent % versions.len();
@@ -491,13 +607,22 @@ pub fn run_history(directed: bool, h: &History) -> Result<(), String> {
             bump(|c| &c.commits);
             COUNTERS.with(|c| c.max_depth.set(c.max_depth.get().max(snap.depth())));
             let parent = &versions[prev];
-            let paths = advance_paths(parent.paths.as_ref(), &snap, &model)
+            let paths = advance_paths(parent.paths.as_ref(), &snap, &model, SsspOptions::new())
                 .map_err(|e| format!("{what}: {e}"))?;
             match paths.as_ref().map(ShortestPaths::mode) {
                 Some(UpdateMode::Incremental) => bump(|c| &c.incremental),
                 Some(UpdateMode::Rebuild) => bump(|c| &c.rebuild),
                 _ => {}
             }
+            let dynamic = advance_paths(parent.dynamic.as_ref(), &snap, &model, dynamic_options())
+                .map_err(|e| format!("{what}: dynamic: {e}"))?;
+            match dynamic.as_ref().map(ShortestPaths::mode) {
+                Some(UpdateMode::Incremental) => bump(|c| &c.dynamic_incremental),
+                Some(UpdateMode::Rebuild) => bump(|c| &c.dynamic_rebuild),
+                _ => {}
+            }
+            let reverse = advance_paths(parent.reverse.as_ref(), &snap, &model, reverse_options())
+                .map_err(|e| format!("{what}: reverse: {e}"))?;
             let comps = match &parent.comps {
                 Some(c) => Some(
                     c.at(&snap)
@@ -505,31 +630,63 @@ pub fn run_history(directed: bool, h: &History) -> Result<(), String> {
                 ),
                 None => None,
             };
+            let dyn_comps = match &parent.dyn_comps {
+                Some(c) => Some(
+                    c.at(&snap)
+                        .map_err(|e| format!("{what}: dynamic comps.at failed: {e}"))?,
+                ),
+                None => None,
+            };
             let v = Version {
                 snap,
                 model: model.clone(),
                 paths,
+                dynamic,
+                reverse,
                 comps,
+                dyn_comps,
             };
             check_version(&v, &what)?;
             check_identities(parent, &v, &what)?;
-            // Multi-commit jump from the root index straight to this version.
+            // Multi-commit jumps from the root indexes straight to this version.
+            let root = &versions[0];
             let jumped = Version {
                 snap: v.snap.clone(),
                 model: v.model.clone(),
-                paths: advance_paths(versions[0].paths.as_ref(), &v.snap, &v.model)?,
+                paths: advance_paths(root.paths.as_ref(), &v.snap, &v.model, SsspOptions::new())?,
+                dynamic: advance_paths(
+                    root.dynamic.as_ref(),
+                    &v.snap,
+                    &v.model,
+                    dynamic_options(),
+                )?,
+                reverse: advance_paths(
+                    root.reverse.as_ref(),
+                    &v.snap,
+                    &v.model,
+                    reverse_options(),
+                )?,
                 comps: None,
+                dyn_comps: match &root.dyn_comps {
+                    Some(c) => Some(c.at(&v.snap).map_err(|e| e.to_string())?),
+                    None => None,
+                },
             };
             check_version(&jumped, &format!("{what} (jump from root)"))?;
             versions.push(v);
             prev = versions.len() - 1;
         }
-        // Recheck a pseudo-randomly chosen retained ancestor or sibling.
+        // Recheck a pseudo-randomly chosen retained ancestor or sibling, and merge it with the
+        // branch tip in both directions.
         let k = branch.parent.wrapping_mul(31).wrapping_add(bi * 7) % versions.len();
         check_version(
             &versions[k],
             &format!("recheck of version {k} after branch {bi}"),
         )?;
+        let tip = versions.len() - 1;
+        let what = format!("after branch {bi}");
+        check_merge(&versions, tip, k, &what)?;
+        check_merge(&versions, k, tip, &what)?;
     }
     Ok(())
 }
@@ -591,14 +748,19 @@ fn campaign(test: &str, directed: bool, default_seed: u64) {
     COUNTERS.with(|c| {
         eprintln!(
             "[campaign] {test}: seed={seed} histories_run={} edits={} failing_edits={} commits={} \
-             sssp_incremental={} sssp_rebuild={} max_depth={}",
+             sssp_incremental={} sssp_rebuild={} max_depth={} dynamic_incremental={} \
+             dynamic_rebuild={} merges={} merge_conflicts={}",
             c.histories.get(),
             c.edits.get(),
             c.failed_edits.get(),
             c.commits.get(),
             c.incremental.get(),
             c.rebuild.get(),
-            c.max_depth.get()
+            c.max_depth.get(),
+            c.dynamic_incremental.get(),
+            c.dynamic_rebuild.get(),
+            c.merges.get(),
+            c.merge_conflicts.get()
         )
     });
     if let Err(e) = result {

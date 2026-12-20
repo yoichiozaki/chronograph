@@ -268,3 +268,48 @@ pub fn random_model(rng: &mut Rng, directed: bool, n: usize, m: usize, max_w: u6
     }
     model
 }
+
+/// The standard three-way merge of plain models: per key, a side that did not change the key
+/// yields the other side's value; equal values agree; anything else conflicts. The result must
+/// then be a valid graph.
+pub fn three_way(base: &Model, ours: &Model, theirs: &Model) -> Option<Model> {
+    fn pick<T: PartialEq + Clone>(b: T, o: T, t: T) -> Option<T> {
+        if o == b || o == t {
+            Some(t)
+        } else if t == b {
+            Some(o)
+        } else {
+            None
+        }
+    }
+    let mut out = Model::new(base.directed);
+    let nodes: BTreeSet<&String> = base
+        .nodes
+        .iter()
+        .chain(&ours.nodes)
+        .chain(&theirs.nodes)
+        .collect();
+    for n in nodes {
+        let present = |m: &Model| m.nodes.contains(n);
+        if pick(present(base), present(ours), present(theirs))? {
+            out.nodes.insert(n.clone());
+        }
+    }
+    let keys: BTreeSet<&(String, String)> = base
+        .edges
+        .keys()
+        .chain(ours.edges.keys())
+        .chain(theirs.edges.keys())
+        .collect();
+    for k in keys {
+        let value = |m: &Model| m.edges.get(k).copied();
+        if let Some(w) = pick(value(base), value(ours), value(theirs))? {
+            out.edges.insert(k.clone(), w);
+        }
+    }
+    let valid = out
+        .edges
+        .keys()
+        .all(|(u, v)| out.nodes.contains(u) && out.nodes.contains(v));
+    valid.then_some(out)
+}

@@ -1,17 +1,19 @@
 # Semantics
 
-This document is the behavioural contract of Chronograph 0.1. The Rust crate
-(`chronograph-core`) and the Python package (`chronograph`) implement the same semantics; the
-Python column of the error table shows the exception raised for each core error.
+This document is the behavioural contract of Chronograph 0.2. The Rust crate
+(`chronograph-core`) and the Python package (`chronograph`) implement the same semantics. Python
+names are used below; the [Python API reference](python-api.md) lists every member and the
+[Rust API docs](https://yoichiozaki.github.io/chronograph/rustdoc/chronograph_core/index.html) the
+Rust equivalents. The error table at the end maps every core error to its Python exception.
 
 ## Identifiers
 
 - Node IDs are nonempty strings (Python `str`, Rust UTF-8 `&str`). They are compared exactly,
   byte for byte: no Unicode normalization, case folding or locale rules (`"e\u0301"` and `"é"`
   are different nodes). Every sorted list is in UTF-8 byte order.
-- The empty string is not a valid ID (`add_node("")` raises `ValueError`); lookups of `""` behave
-  like any unknown ID (membership tests return `False`, lookups raise `KeyError`).
-- Nodes are never created implicitly: `add_edge` on a missing endpoint raises `KeyError`.
+- The empty string is not a valid ID (`add_node("")` raises `InvalidNodeIdError`); lookups of `""`
+  behave like any unknown ID (membership tests return `False`, lookups raise `NodeNotFoundError`).
+- Nodes are never created implicitly: `add_edge` on a missing endpoint raises `NodeNotFoundError`.
 - Internally every lineage interns IDs to dense handles. A handle always denotes the same ID in
   every version of the lineage (siblings included) and is never reused, so comparisons between
   versions are comparisons of external IDs. Handles are not exposed.
@@ -22,17 +24,22 @@ Python column of the error table shows the exception raised for each core error.
   fixed for the lineage.
 - Directed graphs: `(u, v)` and `(v, u)` are different edges. Undirected graphs: the unordered pair
   is one logical edge, reachable from either endpoint; output lists it once with `u <= v`.
-- Self-loops are allowed and count as one edge (`edge_count`, `edges()` and `neighbors()` list them
-  once). Parallel edges are not supported (adding an existing edge raises `ValueError`).
-- Weights are exact integers in `0..=2**64-1`. Distances are exact (computed with checked 128-bit
-  arithmetic and returned as Python `int`); unreachable is `None`, never a sentinel number.
-- Mutators: `add_node`, `remove_node` (also removes every incident edge), `add_edge(u, v, weight=1)`,
-  `remove_edge`, `set_weight`, and the atomic batches `add_nodes(iterable)` and
-  `add_edges(iterable_of_triples)`. They return `None`.
+- Self-loops are allowed and count as one edge (`edge_count`, `edges()`, `neighbors()` and the
+  degrees list them once). Parallel edges are not supported (adding an existing edge raises
+  `EdgeExistsError`).
+- Weights are exact integers in `0..=2**64-1`. Distances are exact (checked 128-bit arithmetic,
+  returned as Python `int`); unreachable is `None`, never a sentinel number.
+- Single edits: `add_node`, `remove_node` (also removes every incident edge),
+  `add_edge(u, v, weight=1)`, `remove_edge`, `set_weight`. Atomic batches: `add_nodes(ids)`,
+  `add_edges(triples)`, `remove_nodes(ids)`, `remove_edges(pairs)`, `set_weights(triples)` and
+  `apply_diff(diff)` (see [changes and merges](#changes-and-merges)). All return `None`.
 - **Atomicity.** Every failing call leaves the workspace and its pending change set exactly as
-  before. Batches are validated completely (including duplicates inside the batch, in either
-  orientation for undirected graphs) before any change is applied. In Python the iterable is
-  consumed first, so an exception raised by a generator midway also leaves the graph unchanged.
+  before. Batches are validated completely before anything is applied: every element must be
+  valid and appear once (for undirected graphs, once in either orientation), and the error
+  reported is the **first one in input order** (for example, in `remove_edges` the first pair whose
+  endpoint is missing, whose edge is missing, or that repeats an earlier pair). In Python the
+  iterable is consumed first, so an exception raised by a generator midway also leaves the graph
+  unchanged.
 - Re-adding a removed node creates an isolated node; removed edges are never resurrected.
 - `commit(message="")` freezes the workspace into an immutable **snapshot**, makes it the
   workspace's parent and returns it. Every commit, including an empty one, gets a new version ID.
@@ -40,47 +47,92 @@ Python column of the error table shows the exception raised for each core error.
   `O(1)` and shares all storage with the snapshot. Edits never leak into the parent or siblings.
 - Only snapshots are algorithm inputs; passing a `Graph` where a `Snapshot` is required raises
   `TypeError` (Python) or does not compile (Rust).
-- A snapshot stays fully readable after the workspace and every other Python or Rust handle are
-  dropped. Snapshots and indexes are immutable and thread-safe (`Send + Sync`).
+- A snapshot stays fully readable after the workspace and every other handle are dropped.
+  Snapshots, indexes and diffs are immutable and thread-safe.
 
-### Snapshot API
+### Reading a snapshot
 
 | Member | Meaning |
 |---|---|
-| `version_id` | Opaque string, unique within the lineage and within the process while the lineage lives. Derived from a process-local lineage counter and a per-lineage commit sequence, never from wall-clock time; not stable across processes; not persisted anywhere. |
-| `parent_id` | Version ID of the parent, `None` for the root. |
-| `message`, `directed`, `node_count`, `edge_count`, `depth` | As named; `depth` counts commits from the root. |
-| `has_node(id)`, `has_edge(u, v)` | `False` for unknown IDs. |
-| `weight(u, v)` | `KeyError` if a node or the edge is missing. |
-| `nodes()`, `edges()` | Sorted lists (`edges()` sorted by `(u, v)`). |
-| `neighbors(u)`, `predecessors(u)` | Outgoing / incoming `(id, weight)` pairs sorted by ID (both are incident edges for undirected graphs). |
+| `version_id` | Opaque string, unique within the lineage and within the process while the lineage lives. Derived from a process-local lineage counter and a per-lineage commit sequence, never from wall-clock time; not stable across processes and not serialized. |
+| `parent_id`, `message`, `directed`, `node_count`, `edge_count`, `depth` | As named; `parent_id` is `None` for a root, `depth` counts commits from the root. |
+| `has_node(id)`, `has_edge(u, v)`, `id in snapshot` | `False` for unknown IDs (and, for `in`, for non-`str` values). |
+| `weight(u, v)` | `NodeNotFoundError` / `EdgeNotFoundError` if missing. |
+| `nodes()`, `edges()`, `iter(snapshot)`, `len(snapshot)` | Sorted lists (`edges()` by `(u, v)`); iteration yields node IDs in that order; `len` is the node count. |
+| `neighbors(u)`, `predecessors(u)` | Outgoing / incoming `(id, weight)` pairs sorted by ID (both are the incident edges for undirected graphs). |
+| `out_degree(u)`, `in_degree(u)` | Number of outgoing / incoming arcs (both the number of incident edges if undirected). |
+
+A `Graph` workspace answers `has_node`, `has_edge`, `weight`, `node_count`, `edge_count`,
+`len(g)` and `id in g` for its working state; commit to read anything else.
 
 ## Lineage and version history
 
-- A commit has exactly one parent (or none for the root) and any number of children. There is no
-  merge. Commit order is discrete version history, **not** real-world event time.
+- A commit has exactly one parent (or none for the root) and any number of children: a lineage is
+  a tree. Merges (below) create ordinary single-parent commits. Commit order is discrete version
+  history, **not** real-world event time.
 - Each commit stores its **normalized delta** relative to its parent: for each touched node or
   edge, the state before the first edit and after the last edit of that commit. Net-zero edits
   (for example adding and removing the same edge, or setting a weight back) disappear.
 - Two snapshots are in the same lineage if they descend from the same root. Operations across
-  lineages raise `ValueError`.
+  lineages raise `LineageError`.
+- `snapshot.history()` lists `(version_id, message)` from the root to the snapshot, oldest first.
+  It is metadata only: ancestor graph states are not retained.
+- `a.is_ancestor_of(b)` is true when `a` is `b` or one of its ancestors (false across lineages).
+- `common_ancestor(a, b)` returns the version ID of the lowest common ancestor (one of the two if
+  one descends from the other).
 
 ## Structural diff
 
-`cg.diff(old, new)` works for any two snapshots of one lineage: ancestor → descendant, the
-reverse, siblings and distant cousins. It reports the **net** difference:
+`diff(old, new)` works for any two snapshots of one lineage: ancestor → descendant, the reverse,
+siblings and distant cousins. It reports the **net** difference:
 
 - `added_nodes`, `removed_nodes`: final membership only (removing and restoring an ID is no change).
 - `added_edges`, `removed_edges`: `(u, v, weight)` triples. Removing a node reports each incident
   edge once (no double counting).
 - `weight_changes`: `(u, v, old, new)` for edges present on both sides with different weights.
 - Lists are sorted by ID; undirected edges are reported with `u <= v`. `diff(a, a)` is empty and
-  `diff(b, a)` is the inverse of `diff(a, b)`.
+  `diff(b, a)` is the inverse of `diff(a, b)`. `len(d)` counts all entries; `d.is_empty` is
+  `len(d) == 0`.
 
 It is computed from the deltas on the two paths from the lowest common ancestor, never by
 scanning graphs; see [algorithms](algorithms.md#structural-diff) for the cost.
+`diff_since_common_ancestor(ours, theirs)` is the diff from the lowest common ancestor to
+`theirs`: exactly the changes a merge of `theirs` into `ours` applies.
 
-## Traversals and shortest paths
+## Changes and merges
+
+A `Diff` is also a **change set**. `Diff(added_nodes=…, removed_nodes=…, added_edges=…,
+removed_edges=…, weight_changes=…)` builds one from explicit lists (kept in the given order), and
+diffs pickle. Each entry gives a node's or edge's value *before* and *after* the change (absent or
+present for nodes; absent or a weight for edges: `added_edges` go from absent to `w`,
+`removed_edges` from `w` to absent, `weight_changes` from `old` to `new`).
+
+`graph.apply_diff(d)` replays a change set on a workspace with the standard **three-way rule**,
+per node and per edge:
+
+- the workspace already holds the *after* value: nothing to do;
+- the workspace holds the *before* value: the change is applied;
+- anything else is a conflict.
+
+The result must also be a valid graph: an edge that the change adds or keeps needs both endpoints
+(`missing_endpoint` conflict), and a node the change removes must not keep incident edges the
+change does not remove (`node_in_use` conflict). All conflicts are collected first; if there is any,
+`MergeConflictError` lists them (`.conflicts`, each a `Conflict` with `kind`, `edge`, `node`,
+`base`, `ours`, `theirs`, `edges`) and the workspace is unchanged. Otherwise every change is
+applied. Applying the same change set twice is a no-op the second time. A change set that names a
+node or an edge twice raises `DuplicateNodeError` / `DuplicateEdgeError`, an empty ID
+`InvalidNodeIdError`. Typical uses: cherry-picking (`apply_diff(diff(parent, commit))`) and
+reverting (`apply_diff(diff(commit, parent))`).
+
+`merge(ours, theirs, message="")` is a **three-way merge**: it applies
+`diff_since_common_ancestor(ours, theirs)` to a branch of `ours` and commits the result, a new
+snapshot whose only parent is `ours`. A node or edge changed on one side only takes that side's
+value; one changed identically on both sides is fine; one changed differently on both sides is a
+conflict, as is a combination that is not a valid graph. Merging an ancestor of `ours` changes
+nothing; merging a descendant yields the descendant's content. `merge(a, b)` and `merge(b, a)`
+have the same content when both succeed.
+
+## Traversals, shortest paths and structure
 
 Determinism policy shared by every algorithm:
 
@@ -88,106 +140,177 @@ Determinism policy shared by every algorithm:
 2. Priority-queue ties on equal distance are broken by ID.
 3. A distance label changes only on strict improvement.
 
-Consequently static results (BFS/DFS orders, distances and witness paths) do not depend on the
-order in which nodes and edges were inserted.
+Consequently static results (BFS/DFS orders, distances, witness paths, components, topological
+orders and spanning forests) do not depend on the order in which nodes and edges were inserted.
 
-- `cg.bfs(snapshot, source)`: reachable IDs in visit order, source first; nodes are marked when
+- `bfs(snapshot, source)`: reachable IDs in visit order, source first; nodes are marked when
   enqueued.
-- `cg.dfs(snapshot, source)`: preorder identical to a recursive DFS visiting neighbors in ID order,
-  implemented with an explicit stack (no recursion, safe on 100,000-vertex chains).
-- `cg.shortest_path(snapshot, source, target)`: one minimum-cost path as a list, `[source]` if
-  `source == target`, `None` if `target` exists but is unreachable; `KeyError` for unknown IDs.
-- `cg.sssp(snapshot, source)` returns an immutable `Paths` index (mode `"build"`):
-  `distance_to(node)` (exact `int` or `None`), `path_to(node)` (one witness or `None`), `source`,
-  `version_id`, `snapshot`, `mode`, `stats`, `at(target)` and `diff(other)`. Unknown nodes raise
-  `KeyError`.
-- Witnesses are simple paths whose edges exist with exactly the reported total cost.
-  Predecessor chains never contain cycles, even with zero-weight cycles in the graph.
+- `dfs(snapshot, source)`: preorder identical to a recursive DFS visiting neighbors in ID order,
+  implemented with an explicit stack (no recursion, safe on very long chains).
+- `shortest_path(snapshot, source, target)`: one minimum-cost path as a list, `[source]` if
+  `source == target`, `None` if `target` exists but is unreachable; `NodeNotFoundError` for
+  unknown IDs.
+- `strongly_connected_components(snapshot)`: lists of IDs, each sorted, ordered by their smallest
+  ID; on undirected graphs these are the connected components.
+- `topological_sort(snapshot)`: the **lexicographically smallest** topological order (among the
+  nodes currently without unprocessed predecessors, the smallest ID always comes first).
+  `NotAcyclicError` (with `.cycle`, a list `[a, …, a]` whose consecutive pairs are edges; a
+  self-loop is `[a, a]`) if a directed cycle exists; `GraphKindError` for undirected graphs.
+- `minimum_spanning_forest(snapshot)`: `(u, v, weight)` with `u <= v`, sorted by `(u, v)`. Edges of
+  equal weight are taken in `(u, v)` order, which makes the forest unique; self-loops never belong
+  to it. `GraphKindError` for directed graphs.
 
-### Advancing an index: `at(target)`
+### Shortest-path indexes
 
-`target` must be the same version or a strict descendant in the same lineage.
+`sssp(snapshot, source, *, policy="conservative", direction="forward")` returns an immutable
+`Paths` index (mode `"build"`). With `direction="reverse"` it indexes distances **to** `source`
+along arc direction (a single-target index; identical to forward on undirected graphs).
+
+- `distance_to(node)`: exact `int` or `None`; `path_to(node)`: one witness or `None`, in travel
+  order (`[source, …, node]`, reversed: `[node, …, source]`).
+- `distances()`: `{node: distance}` for every reachable node (root included), in ID order;
+  `reachable_count`: its size.
+- `tree()`: `{node: predecessor}` for every reachable node except the root (reversed: the next hop
+  towards the root), in ID order.
+- `source`, `direction`, `policy`, `version_id`, `snapshot`, `mode`, `stats`, `at(target)`,
+  `diff(other)`, `with_policy(policy)` (the same index with another policy for future `at`
+  calls; `O(1)`). Unknown nodes raise `NodeNotFoundError`.
+- Witnesses are simple paths whose edges exist with exactly the reported total cost. Predecessor
+  chains never contain cycles, even with zero-weight cycles in the graph.
+
+### Advancing an index: `at(target)` and update policies
+
+`target` must be the same version or a descendant in the same lineage.
 
 | Target | Result |
 |---|---|
-| same version | the same index (may be the same object), mode unchanged |
-| descendant, every commit on the path only adds nodes, inserts edges or keeps/lowers weights (empty commits included) | `mode == "incremental"` |
-| descendant, some commit on the path removes a node or an edge or raises a weight | `mode == "rebuild"` with `stats["reason"]` naming the first such change |
-| ancestor, sibling, other lineage | `ValueError`; the index is unchanged |
-| descendant without the source node (SSSP) | `ValueError` |
+| same version | the same index, mode unchanged |
+| descendant, only insertions, new nodes and kept or lowered weights on the way | `mode == "incremental"` (both policies) |
+| descendant with removals or weight increases on the way, `policy="conservative"` | `mode == "rebuild"`; `stats["reason"]` names the first such change |
+| the same, `policy="dynamic"` | `mode == "incremental"`, unless the labels that depend on removed or more expensive arcs exceed half of the reachable labels: then `"rebuild"` with that reason |
+| ancestor, sibling, other lineage | `LineageError`; the index is unchanged |
+| descendant without the root node | `SourceMissingError` |
 
-Eligibility is checked per commit on the path, conservatively: a weight raised in one commit and
-lowered back in the next still forces a rebuild. Net-zero edits inside one commit disappear and do
-not force rebuilds. Repeated `at` calls from the same index are independent. An incremental result
-may keep a different equal-cost witness than a fresh build; distances are always equal, and the
-same schedule always yields the same witnesses.
+- **Conservative** (the default, and the 0.1 contract) checks every commit on the path: a weight
+  raised in one commit and lowered back in the next still forces a rebuild. Net-zero edits inside
+  one commit disappear and do not.
+- **Dynamic** works on the **net** change between the two versions: it invalidates the labels
+  whose shortest-path-tree path uses a removed or more expensive arc, restarts them from their
+  incoming arcs and settles them together with any improvements (see
+  [algorithms](algorithms.md#dynamic-repair)).
+- Indexes derived with `at` inherit their policy and direction. Repeated `at` calls from the same
+  index are independent.
+- Distances are always identical to a fresh build. An incremental result may keep a different
+  equal-cost witness than a fresh build; the same schedule always yields the same witnesses.
 
-### `Paths.diff(other)`
+`Paths.diff(other)` requires the same root, direction and lineage (siblings are fine;
+`IndexMismatchError` or `LineageError` otherwise). It returns `{node: (old, new)}` sorted by ID for
+nodes present in both versions whose distance differs; `None` means unreachable. Witness-only
+changes are ignored. Use `diff` for added or removed nodes.
 
-Requires the same source and lineage (siblings are fine; `ValueError` otherwise). Returns
-`{node: (old, new)}` sorted by ID for nodes present in both versions whose distance differs;
-`None` means unreachable. Witness-only changes are ignored. Use `cg.diff` for added or removed
-nodes.
+### Connectivity indexes
+
+`connectivity(snapshot, *, policy="conservative", weak=False)` returns an immutable `Components`
+index. Undirected graphs only, unless `weak=True` (weakly connected components of a directed
+graph: orientation ignored); a directed graph without `weak=True` raises `GraphKindError` instead
+of guessing between weak and strong connectivity.
+
+- `connected(u, v)` (a node is connected to itself), `component_size(u)`, `components()` (each
+  sorted, ordered by smallest ID), `component_count` (isolated nodes count), `weak`, `policy`,
+  `mode`, `stats`, `version_id`, `snapshot`, `with_policy`, and `at(target)` with the same target
+  rules as `Paths.at`. Weights never matter.
+- Conservative: any node or edge removal on the way rebuilds with a reason.
+- Dynamic: a removed edge keeps the update incremental if its endpoints are still connected in the
+  target (verified by a bounded search), and a removed node does if it had no incident edges.
+  A removal that disconnects a component, a removed node with edges, or a search that exceeds its
+  budget rebuilds with a reason.
 
 ### Stats
 
 `stats` returns a new dict on every access (mutating it does not affect the index). Counters
-describe only the operation that produced that index version.
+describe only the operation that produced that index version and are exact (asserted on small
+graphs in the test suite).
 
 | Key | Meaning |
 |---|---|
 | `mode`, `reason` | How the index was produced; the rebuild reason or `None`. |
 | `version_steps` | Commits between the previous index version and this one (0 for a build). |
 | `changed_edges` | Distinct logical edges changed on those commits (any kind). |
-| `scanned_edges` | Adjacency entries examined while relaxing settled vertices (or BFS for connectivity builds). |
-| `successful_relaxations` | Strict label improvements. |
-| `changed_labels` | Distinct nodes whose label was written. |
-| `seed_checks` | Changed arcs examined as incremental seeds. |
-| `heap_pushes`, `heap_pops` | Priority-queue operations (pops include stale entries). |
-| `copied_blocks` | Shared label-trie nodes copied by path copying (incremental updates only). |
-| `added_nodes`, `unions`, `find_steps` | Connectivity only: singleton components added, successful unions, parent links followed. |
+| `scanned_edges` | Adjacency entries examined (relaxations, affected-region and re-seeding scans, reconnection searches, BFS of builds). |
+| `successful_relaxations` | Label writes with a finite distance (SSSP). |
+| `changed_labels` | Distinct nodes whose label was written or invalidated (SSSP). |
+| `seed_checks` | Changed arcs examined as improvement seeds (SSSP). |
+| `heap_pushes`, `heap_pops` | Priority-queue operations; pops include stale entries (SSSP). |
+| `copied_blocks` | Label- or union-find-trie nodes newly allocated by the update; every other block is shared with the previous index. |
+| `invalidated_labels`, `densified` | SSSP, dynamic policy: labels invalidated by removed or more expensive arcs; whether the update continued on a dense working array (results are identical either way). |
+| `added_nodes`, `removed_nodes`, `verified_removals`, `unions`, `find_steps` | Connectivity: singleton components added and removed, removed edges verified to keep their endpoints connected, successful unions, parent links followed. |
 
-Counters are exact (they are asserted on tiny graphs in `tests/incremental_sssp.rs`); allocation
-counts are not reported because they are not measured by the library.
+## Persistence
 
-## Connectivity
+- `snapshot.to_bytes()` returns the canonical encoding of the version's content (directedness,
+  commit message, nodes, edges and weights): equal content gives equal bytes. The
+  [format](format.md) is versioned, checksummed and documented.
+- `Snapshot.from_bytes(data)` (any bytes-like object) returns the root of a **new** lineage with
+  that content and message; malformed, truncated or corrupted input raises `SnapshotFormatError`.
+  Version IDs, history and indexes are not stored: build indexes again after loading.
+- `save(snapshot, path)` writes atomically (temporary file in the same directory, flushed and
+  synced, then renamed; on POSIX the directory is synced too), so readers never observe a partial
+  file. `load(path)` reads it back.
+- Snapshots pickle through the same encoding (same content and message, new lineage).
+  `copy.copy` and `copy.deepcopy` of snapshots, indexes and diffs return the same object
+  (they are immutable). `Graph`, `Paths` and `Components` cannot be pickled.
 
-`cg.connectivity(snapshot)` accepts only undirected snapshots (`ValueError` for directed ones,
-instead of guessing weak or strong connectivity). The `Components` index offers `connected(u, v)`
-(a node is connected to itself; `KeyError` for unknown IDs), `component_count` (isolated nodes
-count), `at(target)` with the same rules as `Paths.at` (weights never matter; any node or edge
-removal triggers a rebuild), `mode`, `stats`, `version_id` and `snapshot`.
+## Interoperability
+
+- `from_edges(edges, *, directed=True, nodes=(), default_weight=1, message="")` builds the root of
+  a new lineage from `(u, v)` pairs and `(u, v, weight)` triples.
+- `from_networkx(g, *, weight="weight", default_weight=1, node_id=None, message="")` converts a
+  NetworkX `Graph` or `DiGraph` (multigraphs are rejected); node IDs must be strings unless
+  `node_id` maps them (for example `node_id=str`; a mapping that is not one-to-one raises
+  `DuplicateNodeError`). Weights must be integers.
+- `to_networkx(snapshot, *, weight="weight")` returns a new `DiGraph` or `Graph`.
+- NetworkX is optional and imported only by these two functions.
 
 ## Errors
 
+Every error raised for an invalid operation is a `ChronographError` and also an instance of the
+built-in exception in parentheses, so code written against the built-ins keeps working.
+
 | Situation | Rust `Error` | Python |
 |---|---|---|
-| Empty ID on `add_node` | `EmptyNodeId` | `ValueError` |
-| Non-`str` ID, `bool` or non-`int` weight | (type system) | `TypeError` |
-| Negative weight | (type system: `u64`) | `ValueError` |
-| Weight above `2**64 - 1` | (type system) | `OverflowError` |
-| Existing node / edge | `NodeExists`, `EdgeExists` | `ValueError` |
-| Duplicate inside a batch | `DuplicateNode`, `DuplicateEdge` | `ValueError` |
-| Missing node / edge | `NodeNotFound`, `EdgeNotFound` | `KeyError(id)` / `KeyError((u, v))` |
-| Unrelated lineages | `UnrelatedLineage` | `ValueError` |
-| `at` to an ancestor or sibling | `NotDescendant` | `ValueError` |
-| `at` to a version without the source | `SourceMissing` | `ValueError` |
-| `Paths.diff` with another source | `SourceMismatch` | `ValueError` |
-| Connectivity on a directed graph | `RequiresUndirected` | `ValueError` |
-| Distance or size overflow | `Overflow` | `OverflowError` |
-| More than 2³² − 1 distinct IDs in a lineage | `CapacityExceeded` | `OverflowError` |
+| Non-`str` ID, `bool` or non-`int` weight, wrong tuple shape | (type system) | `TypeError` (built-in) |
+| Empty node ID | `EmptyNodeId` | `InvalidNodeIdError` (`ValueError`) |
+| Negative weight | (type system: `u64`) | `InvalidWeightError` (`ValueError`) |
+| Weight above `2**64 - 1` | (type system) | `LimitExceededError` (`OverflowError`) |
+| Existing node / edge | `NodeExists`, `EdgeExists` | `NodeExistsError`, `EdgeExistsError` (`ValueError`; `.node` / `.edge`) |
+| Duplicate inside a batch | `DuplicateNode`, `DuplicateEdge` | `DuplicateNodeError`, `DuplicateEdgeError` (`ValueError`) |
+| Missing node / edge | `NodeNotFound`, `EdgeNotFound` | `NodeNotFoundError`, `EdgeNotFoundError` (`KeyError`; `args[0]` is the ID or the `(u, v)` pair) |
+| Unrelated lineages, `at` to an ancestor or sibling | `UnrelatedLineage`, `NotDescendant` | `LineageError` (`ValueError`) |
+| `at` to a version without the root | `SourceMissing` | `SourceMissingError` (`ValueError`; `.node`) |
+| `Paths.diff` with another root or direction | `SourceMismatch`, `DirectionMismatch` | `IndexMismatchError` (`ValueError`) |
+| Operation for the other graph kind | `RequiresUndirected`, `RequiresDirected` | `GraphKindError` (`ValueError`) |
+| Directed cycle in `topological_sort` | `NotAcyclic { cycle }` | `NotAcyclicError` (`ValueError`; `.cycle`) |
+| Invalid serialized data | `InvalidFormat` | `SnapshotFormatError` (`ValueError`) |
+| Conflicting change set or merge | `MergeConflict(conflicts)` | `MergeConflictError` (`ValueError`; `.conflicts`) |
+| Unknown `policy` / `direction` value | (enums) | `InvalidValueError` (`ValueError`) |
+| Distance or size overflow | `Overflow` | `LimitExceededError` (`OverflowError`) |
+| More than 2³² − 1 distinct IDs in a lineage | `CapacityExceeded` | `LimitExceededError` (`OverflowError`) |
 | Error from a user algorithm | `Algorithm` | (Rust only) |
 
-Errors cross the FFI boundary as exceptions. Weight validation happens on the Python object before
-any numeric conversion.
+`NotFoundError` (`KeyError`) and `InvalidValueError` (`ValueError`) are the common bases of the
+not-found and invalid-value classes. Exceptions pickle and keep their details in `args`.
 
-## Threads and the GIL
+## Threads
 
-Snapshots, indexes and diffs are immutable and can be shared freely between threads. A `Graph`
-workspace is mutable: in Python, concurrent mutation of one `Graph` from several threads raises
-`RuntimeError` ("already borrowed") instead of racing. Long native operations (traversals, index
-builds and updates, diffs, bulk edge insertion) release the GIL after taking owned references to
-the data they need.
+- Snapshots, indexes and diffs are immutable and can be shared freely between threads.
+- Calls on one `Graph` from several threads are **serialized** by an internal lock: each call is
+  atomic, none fails because another is running. Batches are validated and applied under the lock,
+  but the input iterable is consumed before it is taken. For parallel edits, give each thread its
+  own `branch()` and combine the results with `merge`.
+- Long native operations (traversals, index builds and updates, diffs, batch edits, merges,
+  serialization) run with the interpreter detached, after taking owned references to their data.
+- On free-threaded CPython (3.14t, 3.15t) the extension runs without the GIL; the guarantees above
+  are unchanged and tested under contention.
 
 ## Memory retention
 
@@ -198,9 +321,11 @@ the data they need.
 - IDs introduced by dropped branches stay in the lineage symbol table until every object of the
   lineage is gone.
 - Dropping the last handle frees everything; long histories are released iteratively (no deep
-  recursion). There is no history compaction in 0.1.
+  recursion). There is no history compaction; to cut a long history, serialize a snapshot and load
+  it (a new lineage with the same content).
 
 ## Limits
 
 - At most 2³² − 1 distinct node IDs per lineage; distances below 2⁹⁶ (always true for valid inputs).
-- No durable storage, no persistence of version IDs, no multi-process sharing.
+- Version IDs are process-local; persistence covers snapshot content only. No multi-process
+  sharing of live objects.

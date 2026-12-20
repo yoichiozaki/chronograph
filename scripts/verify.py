@@ -743,13 +743,19 @@ def _profile_dist(r: Runner, pythons: Sequence[str], tmp: Path) -> None:
 
 def campaign_counts(output: str) -> dict[str, int]:
     counts = cargo_test_counts(output)
-    for m in re.finditer(
-        r"\[campaign\] (\w+): seed=\d+ histories_run=(\d+) edits=(\d+) failing_edits=(\d+) commits=(\d+)", output
-    ):
+    for m in re.finditer(r"\[campaign\] (\w+): seed=\d+ (.*)", output):
         prefix = "directed" if m.group(1).startswith("directed") else "undirected"
-        counts[f"{prefix}_histories"] = int(m.group(2))
-        counts[f"{prefix}_edits"] = int(m.group(3))
-        counts[f"{prefix}_commits"] = int(m.group(5))
+        fields = dict(re.findall(r"(\w+)=(\d+)", m.group(2)))
+        for key, name in (
+            ("histories_run", "histories"),
+            ("edits", "edits"),
+            ("commits", "commits"),
+            ("dynamic_incremental", "dynamic_incremental"),
+            ("merges", "merges"),
+            ("merge_conflicts", "merge_conflicts"),
+        ):
+            if key in fields:
+                counts[f"{prefix}_{name}"] = int(fields[key])
     return counts
 
 

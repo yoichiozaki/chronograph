@@ -21,9 +21,18 @@ and sorted by the neighbor's ID, so traversals see neighbors in ID order without
 - Incoming buckets make `remove_node` `O(Σ incident (h + d(neighbor)))` without scanning the
   graph; both buckets of an edge are updated in the same call (validation happens first, so the
   update cannot stop halfway).
-- **Bulk insertion** (`add_edges`) validates the whole batch, ranks the neighbor IDs once, sorts
-  the new entries with integer keys and merges each touched bucket once:
-  `O(k log k + Σ touched bucket sizes)` for `k` edges.
+- **Bulk insertion** (`add_edges`) resolves all endpoints under one read lock of the symbol
+  table, finds the first duplicate in input order with a stable LSD radix sort of the edge keys,
+  skips the existing-edge lookups when the version has no edges yet, orders neighbors by the cached
+  ID ranks (computed once when the batch is large), groups the new entries by bucket — with a
+  counting sort when the batch has at least a quarter as many entries as the handle bound,
+  otherwise with a comparison sort — and merges each touched bucket once:
+  `O(k log k + Σ touched bucket sizes)` for `k` edges, `O(k + N + Σ touched bucket sizes)` plus
+  per-bucket sorts for large batches. `add_nodes` into an empty version builds the node trie
+  bottom-up in one pass.
+- **Batch removals and reweights** (`remove_nodes`, `remove_edges`, `set_weights`) validate the
+  whole batch first (lookups, existence, duplicates by radix sort, first error in input order) and
+  then apply the single-edit procedure per element.
 - **Pending changes** are a hash map of first-before / last-after values per key; **commit**
   normalizes them into a sorted delta (`O(p log p)` for `p` touched keys) and freezes the trie in
   `O(1)`.
@@ -42,6 +51,8 @@ and sorted by the neighbor's ID, so traversals see neighbors in ID order without
 | `add_edge` / `remove_edge` / `set_weight` | `O(h + d(u) + d(v))` plus `O(log d)` comparisons |
 | `remove_node(x)` | `O(Σ over incident edges (h + d(neighbor)))` |
 | `add_edges` (`k` edges) | `O(k log k + Σ touched bucket sizes + touched nodes · h)` |
+| `remove_edges` / `set_weights` (`k` edges) | `O(k (h + d))` after `O(k)` validation |
+| `apply_diff` (`K` entries) | `O(K)` validation lookups + incident scans of removed nodes + the batch costs above |
 | `commit` | `O(p log p)` for `p` pending keys |
 | `branch` | `O(1)` |
 | ancestry check / delta path | `O(depth difference)` |
@@ -57,11 +68,56 @@ both paths and `K` the number of reported changes (sorting). No graph is scanned
 independent of graph size. A very long history that rewrites the same keys many times makes `P`
 larger than the net result; there is no compaction in 0.1.
 
+`diff_since_common_ancestor(ours, theirs)` composes only the `theirs` side of the same walk:
+`O(P_theirs + K log K)`.
+
+## Change sets and merges
+
+`apply_diff` evaluates the three-way rule per entry with hash lookups in the working state
+(`O(h + log d)` each), checks the incident edges of every node the change removes (`O(d)` per
+node) and only then applies the batches (`add_nodes`, `remove_edges`, `set_weights`, `add_edges`,
+`remove_nodes`) inside a transaction that restores the working state and pending change set if
+anything fails (nothing can fail after validation; the transaction makes the all-or-nothing
+guarantee independent of that argument). `merge` is `diff_since_common_ancestor` +
+`apply_diff` + `commit` on a branch of `ours`.
+
+**Correctness.** For every key the result is the standard three-way merge value: a key outside the
+change keeps `ours`; for a key in the change, `ours == theirs` keeps it, `ours == base` takes
+`theirs`, anything else is reported. Node presence cannot conflict on its own (it is boolean), so
+the only remaining failure is an invalid result: an edge with an absent endpoint. Such an edge
+either comes from the change (detected as `missing_endpoint` when the endpoint's merged presence is
+absent) or from `ours` (its endpoint is then removed by the change, detected as `node_in_use`).
+The randomized test in `tests/merge.rs` checks this characterization against an independent
+three-way model on 800 merges (both directions, moving lowest common ancestors) and
+`tests/python/test_merge.py` repeats it through the bindings.
+
+## Serialization
+
+`to_bytes` sorts the node IDs (`O(n log n)`), writes them, then writes every edge with the binary
+searched indexes of its endpoints (`O(m log n)`) and a table-driven CRC-32: `O(n log n + m log n +
+bytes)`. `from_bytes` checks the checksum first, then parses with every declared count bounded by
+the remaining input before allocation, and builds the graph through the bulk `add_nodes` /
+`add_edges` paths: `O(bytes + n + m)` plus graph construction. See [the format](format.md).
+
 ## Traversals
 
 - BFS marks on enqueue; DFS uses explicit `(vertex, next neighbor index)` frames, which reproduces
   the preorder of a recursive DFS that visits neighbors in ID order. Both are `O(N + n h + m)` time
   (dense visited array plus trie walks).
+
+## Structure algorithms
+
+- **Strongly connected components:** Tarjan's algorithm with an explicit frame stack (no
+  recursion; tested on a 200,000-node cycle followed by a 100,000-node chain), `O(N + n h + m)` plus `O(n log n)` to sort the
+  output. On undirected graphs every edge is traversed in both directions, giving connected
+  components.
+- **Topological order:** Kahn's algorithm with a min-heap keyed by ID rank, which yields the
+  lexicographically smallest order: `O((n + m) log n)`. If nodes remain, a cycle is extracted from
+  them by walking remaining predecessors until a node repeats (`O(n)`), so `NotAcyclic` always
+  carries a real cycle.
+- **Minimum spanning forest:** Kruskal on edges sorted by `(weight, rank(u), rank(v))` with a
+  temporary union-find (path halving), `O(m log m)` for the sort plus near-linear finds. The total
+  order on edges makes the forest unique; self-loops are skipped.
 
 ## Dijkstra (builds)
 
@@ -88,6 +144,9 @@ Two implementation details keep the heap cheap without changing any result:
 On a 50,000-vertex / 300,000-arc graph this halves the time of a fresh build compared with
 `(u128, &str)` heap keys (measured during development: about 31–34 ms → 13–17 ms, identical
 labels); see the before/after section of [performance](performance.md).
+
+**Reverse direction.** A reverse index runs the same algorithm on incoming buckets (directed
+graphs) — distances to the root along arc direction — without building a reversed graph.
 
 **No predecessor cycles.** In a build, a vertex's final predecessor was settled before the vertex
 itself, so predecessor chains strictly decrease in settle order. Zero-weight cycles cannot create
@@ -127,9 +186,54 @@ Insertions entirely inside an unreachable region cost `O(c log c)` and scan noth
 does the work of a full Dijkstra **plus** persistence overhead and can be slower than a fresh build
 (see the adverse cases in [performance](performance.md)).
 
-**Unsupported changes.** Removing a node or an edge or raising a weight on any commit of the path
+**Conservative policy.** Removing a node or an edge or raising a weight on any commit of the path
 triggers a full rebuild on the target (mode `rebuild`, with a reason). This is deliberately
 conservative: a raise followed by a lowering in a later commit still rebuilds.
+
+### Dynamic repair
+
+With `UpdatePolicy::Dynamic` the update works on the **net** change between the two versions
+(composed deltas: one before/after value per arc and node):
+
+1. **Raised arcs** are the removed and the more expensive arcs (including arcs of removed nodes).
+   The **affected region** `A` is the set of vertices whose tree path uses a raised tree arc: a
+   breadth-first walk from the heads of raised tree arcs along tree children, found through the
+   adjacency of the *old* version (a child `y` of `x` is an out-neighbor with `pred(y) = x`).
+   Removed nodes are dropped from the labels.
+2. If `|A|` exceeds half of the reachable labels, the update rebuilds instead (reason
+   `more than half of the N reachable labels depend on removed or more expensive arcs`): the
+   repair would cost about as much as a build, plus persistence overhead.
+3. Invalidate every label in `A`. For each `x ∈ A`, scan its incoming arcs in the target and seed
+   the best candidate `d(t) + w(t, x)` over tails `t ∉ A` with a label (on equal candidates the
+   smallest tail ID wins). Seed improvements of inserted or cheaper arcs as in the conservative
+   policy.
+4. Settle with Dijkstra from all seeds, relaxing every outgoing arc of each popped vertex.
+
+**Correctness.** A label outside `A` belongs to a tree path whose arcs all still exist at no
+larger cost, so it is an upper bound on the true distance, and labels in `A` restart from
+candidates that are costs of existing paths: no label is ever below the true distance. Suppose a
+vertex `z` ends with a label above its true distance; take one on a shortest target path whose
+predecessor `q` on that path has an exact label. If `q` was popped, it relaxed `q → z`. Otherwise
+`q` kept its old label, is outside `A` and its old distance is exact; then `q → z` is a seeded
+improvement, an unchanged or more expensive arc into `A` (a candidate of `z`), or an unchanged arc
+into a vertex outside `A`, whose old label already satisfied the triangle inequality. Each case
+contradicts the assumption. Predecessor chains stay acyclic because a label's last write happens
+after its predecessor's, and untouched labels keep untouched predecessors.
+
+**Cost.** `O(|A| + Σ_{x ∈ A} indeg(x) + (S + L) log Q + L h)` with the symbols of the insertion
+case; the threshold bounds it by about one build. Tests compare every version of random histories
+(4 configurations × directed/undirected × 260 steps, plus 1,000 + 1,000 campaign histories) with
+Bellman-Ford and check witnesses and determinism.
+
+### Dense working labels
+
+Path copying makes each label write cost `O(h)` trie nodes. When an update has touched
+`max(4096, bound / 16)` labels it converts its working labels to a dense array once (`O(bound)`)
+and continues there; at the end the array is converted back with `from_dense_sharing`, which
+**reuses every leaf and branch of the previous trie whose labels did not change** (pointer
+equality is preserved, so `copied_blocks` and `Paths.diff` still see the sharing). Both
+representations produce identical labels (tests force each one); `stats["densified"]` reports the
+switch.
 
 **Distance diff.** `Paths.diff` walks both label tries and skips subtrees shared by pointer, so its
 cost is proportional to the unshared label-trie nodes (32 labels each) plus sorting the output; for
@@ -142,9 +246,20 @@ compression** (queries never mutate shared state). Builds label components by BF
 tree has depth one (`O(N + n h + m)`). Union by size bounds every find by `⌊log₂ n⌋` parent links,
 each a trie read of `O(h)`, so `connected` costs `O(h log n)`; a union path-copies two trie paths.
 Incremental updates add new nodes as singletons and union inserted edges (weights never matter);
-self-loops and redundant unions change nothing. Any node or edge removal triggers a rebuild — a
-deletion can split a component, which a union-find cannot undo. No inverse-Ackermann bound is
-claimed because path compression is not used.
+self-loops and redundant unions change nothing. No inverse-Ackermann bound is claimed because path
+compression is not used. Weak connectivity of directed graphs ignores orientation (outgoing and
+incoming buckets are both followed).
+
+Removals cannot be undone in a union-find. The conservative policy rebuilds on any removal. The
+dynamic policy keeps the update incremental when it can prove the components are unchanged by the
+removals: every removed node must have been isolated, and for every removed edge a
+**bidirectional BFS** in the target version (expanding the smaller frontier, sharing one budget of
+`max(1024, (bound + m) / 4)` adjacency entries per update) must reconnect its endpoints.
+**Correctness:** if every removed edge's endpoints stay connected in the target, any old path can be
+rerouted around each removed edge, so every old component is still connected; inserted edges are
+then unioned as usual, and no target component can be larger than the old components merged by the
+inserted edges. A disconnecting removal, a removed node with edges or an exhausted budget rebuilds
+with a reason.
 
 ## Determinism
 

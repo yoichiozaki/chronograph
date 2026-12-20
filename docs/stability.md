@@ -1,0 +1,72 @@
+# Stability, compatibility and support
+
+## Release status and licensing
+
+Chronograph 0.2 is **unreleased**: nothing is published to PyPI or crates.io, and builds come
+from this repository. **No license has been granted yet** (the owner's decision is tracked in
+[issue #1](https://github.com/yoichiozaki/chronograph/issues/1)); until a license file exists,
+the code may be read but not used, copied or distributed, commercially or otherwise. Everything
+below describes the engineering policy that applies once releases are published.
+
+## Versioning
+
+Chronograph follows [Semantic Versioning](https://semver.org/). While the major version is 0,
+a **minor** release (0.2 → 0.3) may contain breaking changes, which the [changelog](../CHANGELOG.md)
+lists under "Breaking"; a **patch** release (0.2.0 → 0.2.1) never does. From 1.0 on, breaking
+changes require a new major version. The Rust crate and the Python package always share one
+version number.
+
+Deprecations warn first (`DeprecationWarning` in Python, `#[deprecated]` in Rust) and are removed
+no earlier than the next minor release (0.x) or major release (≥ 1.0).
+
+## What is covered
+
+The following are **public API** and follow the policy above:
+
+- Python: every name in `chronograph.__all__`, the documented members of the classes, the
+  exception classes and their bases, `Conflict`, the keys of `stats` dicts (new keys may be added
+  in a minor release; existing keys keep their meaning), keyword-argument names and literal values
+  (`"conservative"`, `"dynamic"`, `"forward"`, `"reverse"`, the modes).
+- Rust: every item exported from the `chronograph_core` crate root. Public enums and structs
+  marked `#[non_exhaustive]` (`Error`, `Conflict`, `SsspStats`, `ConnectivityStats`,
+  `SsspOptions`, `ConnectivityOptions`) may gain variants or fields in a minor release.
+- Results: values, the determinism rules (ID order, tie breaking, lexicographically smallest
+  topological order, unique spanning forest) and therefore every reported order, witness path and
+  component list for a given version and index history.
+- The [snapshot format](format.md): version 1 stays readable by every future release, and the
+  bytes produced for a given content never change within a format version.
+
+**Not covered** (may change in any release): `repr()` strings and `Display` texts of errors
+(match on exception classes and attributes, not on messages), the format of `version_id` strings
+(opaque; compare them only for equality within one process), the exact values of work counters in
+`stats` (their meaning is stable, but better algorithms do less work), performance
+characteristics, private modules (`chronograph._native`, `chronograph._errors`,
+`chronograph._interop` — import from `chronograph`), and anything marked internal.
+
+## Supported platforms
+
+| Component | Supported | Verified by |
+|---|---|---|
+| CPython (GIL) | 3.11, 3.12, 3.13, 3.14, 3.15 | CI `wheel + installed tests` on Linux x86_64 and Windows x86_64; 3.11 and 3.15 on macOS arm64; 3.15 on Linux arm64 |
+| CPython (free-threaded) | 3.14t, 3.15t | the same CI matrix (Linux, Windows; 3.15t on macOS) |
+| Wheels | `cp311-abi3` (GIL 3.11–3.14), `cp314-cp314t`, `cp315-abi3.abi3t` (GIL and free-threaded 3.15+) | built and installed in fresh environments per interpreter by `scripts/verify.py --profile dist` |
+| Rust (`chronograph-core`) | MSRV 1.88; development toolchain 1.100.1 | CI `MSRV` job and every native job |
+| Operating systems | Linux (glibc, x86_64 and aarch64), Windows (x86_64), macOS (arm64) | CI |
+
+PyPy, CPython ≤ 3.10 and 32-bit platforms are not supported. A version or platform counts as
+supported only after CI ran the full installed test suite on it; [STATUS.md](../STATUS.md)
+records the runs.
+
+Installers need to understand the `abi3t` wheel tag to pick the 3.15+ wheel (pip 26.1 or newer, or
+a current uv); older installers fall back to building from the source distribution, which needs a
+Rust toolchain.
+
+## Python and Rust minimum versions
+
+Raising the minimum CPython version or the Rust MSRV is a minor-release change, announced in the
+changelog. CPython versions are supported at least until their upstream end of life.
+
+## Security fixes
+
+Security fixes are made on `main` and, once releases exist, in the latest minor release. Report
+vulnerabilities privately as described in [SECURITY.md](../SECURITY.md).
