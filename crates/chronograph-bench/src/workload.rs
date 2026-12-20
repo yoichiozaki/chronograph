@@ -501,10 +501,11 @@ fn local_improvement(
         let p = t.parent[y as usize];
         if rng.below(2) == 0 {
             // Decrease the tree arc into y by one.
-            if let Some(w) = ov.weight(p, y) {
-                if w >= 1 && t.dist[p as usize].is_some_and(|dp| dp + w == dy) {
-                    return Some(Edit::Set(p, y, w - 1));
-                }
+            if let Some(w) = ov.weight(p, y)
+                && w >= 1
+                && t.dist[p as usize].is_some_and(|dp| dp + w == dy)
+            {
+                return Some(Edit::Set(p, y, w - 1));
             }
         }
         // Insert a slightly cheaper arc from an ancestor 2-4 levels up.
@@ -681,6 +682,7 @@ mod tests {
 
     #[test]
     fn generation_is_deterministic_and_unique() {
+        let _serial = crate::serial();
         for w in WORKLOADS {
             let a = generate(w, 500, 2500, 7, true);
             let b = generate(w, 500, 2500, 7, true);
@@ -698,6 +700,7 @@ mod tests {
 
     #[test]
     fn plans_are_valid_against_the_base_graph() {
+        let _serial = crate::serial();
         let g = generate("ring", 400, 2000, 3, true);
         let t = shortest_path_tree(&g);
         for cohort in SSSP_COHORTS {

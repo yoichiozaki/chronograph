@@ -1,15 +1,31 @@
 [package]
 name = "chronograph-bench"
 description = "Benchmark harness for chronograph-core (release-mode CLI)."
-version.workspace = true
-edition.workspace = true
-rust-version.workspace = true
-repository.workspace = true
-publish.workspace = true
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+repository = "https://github.com/yoichiozaki/chronograph"
+publish = false
+
+# Standalone workspace (see the root Cargo.toml): build with
+# `cargo build --release --locked --manifest-path crates/chronograph-bench/Cargo.toml --target-dir target`.
+[workspace]
 
 [dependencies]
-chronograph-core.workspace = true
+chronograph-core = { path = "../chronograph-core" }
 serde_json = "=1.0.157"
 
-[lints]
-workspace = true
+# Mirrors [workspace.lints] of the root workspace.
+[lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+
+# Profiles apply only at a workspace root; identical to the root workspace's release profile.
+[profile.release]
+debug = "line-tables-only"
+codegen-units = 1
+lto = "thin"

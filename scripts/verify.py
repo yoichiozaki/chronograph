@@ -151,6 +151,9 @@ class Runner:
             mandatory,
         )
         self._record(result)
+        if status != "PASS":
+            tail = output.strip().splitlines()[-40:]
+            print("\n".join(f"[verify]   | {line}" for line in tail), flush=True)
         return result
 
     def check(self, name: str, fn: Callable[[], tuple[bool, str]], *, mandatory: bool = True) -> bool:
@@ -367,6 +370,9 @@ def python_lint(r: Runner) -> None:
     r.run("ruff format --check", [py, "-m", "ruff", "format", "--check", *PY_LINT_PATHS])
 
 
+BENCH_MANIFEST = ROOT / "crates" / "chronograph-bench" / "Cargo.toml"
+
+
 def profile_quick(r: Runner) -> None:
     r.run("cargo fmt --check", ["cargo", "fmt", "--all", "--", "--check"])
     r.run(
@@ -374,6 +380,29 @@ def profile_quick(r: Runner) -> None:
         ["cargo", "clippy", "--workspace", "--all-targets", "--locked", "--", "-D", "warnings"],
     )
     r.run("cargo test (native crates)", ["cargo", "test", "--locked"], parse=cargo_test_counts)
+    # The benchmark harness is a separate workspace (own Cargo.lock); it shares the target directory.
+    bench = ["--manifest-path", BENCH_MANIFEST]
+    r.run("cargo fmt --check (benchmark workspace)", ["cargo", "fmt", *bench, "--all", "--", "--check"])
+    r.run(
+        "cargo clippy (benchmark workspace, -D warnings)",
+        [
+            "cargo",
+            "clippy",
+            *bench,
+            "--target-dir",
+            ROOT / "target",
+            "--all-targets",
+            "--locked",
+            "--",
+            "-D",
+            "warnings",
+        ],
+    )
+    r.run(
+        "cargo test (benchmark workspace)",
+        ["cargo", "test", *bench, "--target-dir", ROOT / "target", "--locked"],
+        parse=cargo_test_counts,
+    )
     r.run(
         "rust example what_if",
         ["cargo", "run", "--locked", "-q", "-p", "chronograph-core", "--example", "what_if"],
@@ -614,6 +643,52 @@ def coverage_check(path: Path, threshold: float) -> tuple[bool, str]:
 COPYLEFT = re.compile(r"\b(A?GPL|LGPL|SSPL|EUPL|MPL)\b")
 
 
+def license_ok(expr: str) -> bool:
+    """Whether an SPDX expression can be satisfied without a copyleft license.
+
+    ``A OR B`` needs one acceptable alternative, ``A AND B`` needs both; ``WITH`` exceptions are
+    skipped and the legacy ``A/B`` form means ``OR``.
+    """
+    tokens = re.findall(r"\(|\)|[^\s()]+", expr.replace("/", " OR "))
+    if not tokens or expr == "UNKNOWN":
+        return False
+    pos = 0
+
+    def atom() -> bool:
+        nonlocal pos
+        tok = tokens[pos]
+        pos += 1
+        if tok == "(":
+            ok = any_of()
+            pos += 1  # ")"
+            return ok
+        if pos < len(tokens) and tokens[pos] == "WITH":
+            pos += 2
+        return not COPYLEFT.search(tok)
+
+    def all_of() -> bool:
+        nonlocal pos
+        ok = atom()
+        while pos < len(tokens) and tokens[pos] == "AND":
+            pos += 1
+            ok = atom() and ok
+        return ok
+
+    def any_of() -> bool:
+        nonlocal pos
+        ok = all_of()
+        while pos < len(tokens) and tokens[pos] == "OR":
+            pos += 1
+            ok = all_of() or ok
+        return ok
+
+    try:
+        ok = any_of()
+    except IndexError:
+        return False
+    return ok and pos == len(tokens)
+
+
 def license_inventory(r: Runner) -> tuple[bool, str]:
     proc = subprocess.run(
         ["cargo", "metadata", "--format-version", "1", "--locked"],
@@ -630,9 +705,13 @@ def license_inventory(r: Runner) -> tuple[bool, str]:
         {(p["name"], p["version"], p.get("license") or "UNKNOWN") for p in meta["packages"] if p.get("source")}
     )
     (r.out_dir / "licenses-cargo.json").write_text(json.dumps(rows, indent=1), encoding="utf-8")
-    flagged = [row for row in rows if row[2] == "UNKNOWN" or COPYLEFT.search(row[2])]
+    flagged = [row for row in rows if not license_ok(row[2])]
+    optional = [f"{n} {v}" for n, v, lic in rows if license_ok(lic) and COPYLEFT.search(lic)]
     lines = [f"{n} {v}: {lic}" for n, v, lic in rows]
-    note = f"{len(rows)} third-party crates; flagged (unknown or copyleft): {flagged or 'none'}"
+    note = (
+        f"{len(rows)} third-party crates; flagged (unknown or copyleft-only): {flagged or 'none'}; "
+        f"copyleft offered only as an alternative: {optional or 'none'}"
+    )
     return not flagged, note + "\n" + "\n".join(lines)
 
 
@@ -712,23 +791,38 @@ def profile_full(r: Runner) -> None:
             [sys.executable, ROOT / "scripts" / "bench_report.py", ROOT / "build" / "bench" / run_id],
         )
     cov_json = r.out_dir / "coverage-core.json"
-    cov = r.run(
-        "line coverage of chronograph-core (cargo-llvm-cov)",
-        [
-            "cargo",
-            "llvm-cov",
-            "--locked",
-            "-p",
-            "chronograph-core",
-            "--json",
-            "--summary-only",
-            "--output-path",
-            cov_json,
-        ],
-    )
-    if cov.status == "PASS":
+    if r.env.get("RUSTUP_TOOLCHAIN", "").endswith("windows-gnu"):
+        # Observed: `error[E0463]: can't find crate for profiler_builtins` — the windows-gnu
+        # standard library ships no profiler runtime, so instrumented builds cannot link here.
+        r.skip(
+            "line coverage of chronograph-core (cargo-llvm-cov)",
+            "x86_64-pc-windows-gnu has no profiler runtime (profiler_builtins); run this profile on "
+            "Linux, macOS or Windows/MSVC (CI job `full profile`)",
+            mandatory=True,
+        )
+        cov = None
+    else:
+        cov = r.run(
+            "line coverage of chronograph-core (cargo-llvm-cov)",
+            [
+                "cargo",
+                "llvm-cov",
+                "--locked",
+                "-p",
+                "chronograph-core",
+                "--json",
+                "--summary-only",
+                "--output-path",
+                cov_json,
+            ],
+        )
+    if cov is not None and cov.status == "PASS":
         r.check("core line coverage >= 90%", lambda: coverage_check(cov_json, 90.0))
     r.run("dependency advisories (cargo audit)", ["cargo", "audit", "--deny", "warnings"])
+    r.run(
+        "dependency advisories, benchmark workspace (cargo audit)",
+        ["cargo", "audit", "--deny", "warnings", "--file", BENCH_MANIFEST.parent / "Cargo.lock"],
+    )
     r.check("dependency license inventory (no unknown/copyleft crates)", lambda: license_inventory(r))
 
 

@@ -3,16 +3,16 @@ resolver = "3"
 members = [
     "crates/chronograph-core",
     "crates/chronograph-python",
-    "crates/chronograph-bench",
     "crates/chronograph-ext-example",
 ]
+# The benchmark harness is a separate workspace with its own Cargo.lock, so its output-only
+# dependencies never enter the lockfile that ships in the source distribution.
+exclude = ["crates/chronograph-bench"]
 # The PyO3 extension crate is built by maturin; plain `cargo test` covers the native crates.
 default-members = [
     "crates/chronograph-core",
-    "crates/chronograph-bench",
     "crates/chronograph-ext-example",
 ]
-
 [workspace.package]
 version = "0.1.0"
 edition = "2024"

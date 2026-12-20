@@ -16,15 +16,24 @@ is missing; a missing tool is never reported as a pass.
 ## Profiles
 
 **quick** — `cargo fmt --check`; `cargo clippy --workspace --all-targets -D warnings`; native tests
-(`cargo test --locked`, including the quick property subset); the Rust Tokyo example; `ruff check`
-and `ruff format --check` (pinned in `requirements-dev.txt`); the acceptance oracle.
+(`cargo test --locked`, including the quick property subset); the same fmt/clippy/test trio for the
+benchmark harness, which is a separate Cargo workspace (`crates/chronograph-bench`, own `Cargo.lock`,
+so its output-only `serde_json` dependency never enters the lockfile shipped in the source
+distribution); the Rust Tokyo example; `ruff check` and `ruff format --check` (pinned in
+`requirements-dev.txt`); the acceptance oracle.
 
 **full** — quick plus: release-mode tests (deep-history and long-chain stress in subprocesses at
 full size); rustdoc with `-D warnings` and doc tests; the full property campaign (1,000 directed
 and 1,000 undirected histories); mutation controls (`scripts/mutation_controls.py`); an FFI pass
 (fresh wheel, installed API tests and acceptance); the smoke benchmark with report; line coverage
-of the core (cargo-llvm-cov, when installed); dependency advisories (cargo-audit / pip-audit, when
-installed) and the license inventory.
+of the core (`cargo llvm-cov`, threshold 90%); dependency advisories (`cargo audit --deny warnings`
+on both lockfiles) and the license inventory (an SPDX expression passes when it can be satisfied
+without a copyleft license, e.g. `MIT OR Apache-2.0 OR LGPL-2.1-or-later`). Coverage and
+advisories are mandatory steps: a missing tool is reported as UNAVAILABLE and fails the profile.
+The `x86_64-pc-windows-gnu` Rust toolchain ships no profiler runtime, so on a Windows host without
+the MSVC tools coverage is UNAVAILABLE and the profile cannot pass locally; the CI job `full
+profile` runs the whole profile on Linux. The wheel has no Python runtime dependencies, so there is
+no Python advisory scan; development tools are pinned in `requirements-dev.txt`.
 
 **dist** — builds the wheel and the source distribution in isolated environments (`uv build`,
 maturin 1.16.0), checks packed files and metadata (only `chronograph/` and the extension; no
@@ -99,8 +108,11 @@ writes minimized reports, and that the promoted reductions fail on that mutant.
 
 `.github/workflows/ci.yml` (read-only token, actions pinned by commit SHA) runs on every push and
 pull request: the quick profile, rustdoc and doc tests and release-mode tests on Ubuntu, Windows
-(MSVC) and macOS; an MSRV job (Rust 1.88.0, `chronograph-core`); and the dist profile on Ubuntu and
-Windows for CPython 3.11, 3.12 and 3.13 and on macOS for 3.13. Evidence directories are uploaded as
-workflow artifacts. The long benchmark study is not part of pull-request checks
-(`.github/workflows/bench.yml` runs only on manual dispatch). Observed runs are recorded in
-[`STATUS.md`](../STATUS.md); a platform is only reported as verified after a run was observed.
+(MSVC) and macOS; the complete full profile on Ubuntu (property campaign, mutation controls, FFI
+pass, smoke benchmark, line coverage, advisories; `cargo-llvm-cov` 0.9.4 and `cargo-audit` 0.23.0
+are installed from their release archives after a SHA-256 check); an MSRV job (Rust 1.88.0,
+`chronograph-core`); and the dist profile on Ubuntu and Windows for CPython 3.11, 3.12 and 3.13 and
+on macOS for 3.13. Evidence directories are uploaded as workflow artifacts. The long benchmark
+study is not part of pull-request checks (`.github/workflows/bench.yml` runs only on manual
+dispatch). Observed runs are recorded in [`STATUS.md`](../STATUS.md); a platform is only reported
+as verified after a run was observed.

@@ -86,9 +86,20 @@ pub(crate) struct GraphState {
     pub(crate) edge_count: usize,
     /// One past the largest handle ever stored (dense algorithm arrays use this length).
     pub(crate) bound: usize,
+    /// Upper bound on every edge weight stored in this version: the largest weight ever written
+    /// on its history. Like `bound`, it never decreases from an ancestor to a descendant.
+    pub(crate) weight_bound: u64,
 }
 
 impl GraphState {
+    /// Whether every distance a shortest-path computation on this version can produce fits in
+    /// `u64`: a tentative distance has at most `bound - 1` settled edges plus one more, each of
+    /// weight at most `weight_bound`. Because both bounds only grow along history, distances
+    /// of every ancestor version fit as well.
+    #[inline]
+    pub(crate) fn distances_fit_u64(&self) -> bool {
+        (self.bound as u128) * (self.weight_bound as u128) <= u64::MAX as u128
+    }
     #[inline]
     pub(crate) fn entry(&self, h: Handle) -> Option<&NodeEntry> {
         self.nodes.get(h as usize).and_then(Option::as_ref)
@@ -540,6 +551,7 @@ impl Graph {
         }
         self.link(hu, hv, weight, &names);
         self.state.edge_count += 1;
+        self.state.weight_bound = self.state.weight_bound.max(weight);
         let key = self.key(hu, hv);
         self.note_edge(key, None, Some(weight));
         Ok(())
@@ -572,6 +584,7 @@ impl Graph {
         self.bulk_link(&resolved, &names);
         self.state.edge_count += resolved.len();
         for &(hu, hv, w) in &resolved {
+            self.state.weight_bound = self.state.weight_bound.max(w);
             let key = self.key(hu, hv);
             self.note_edge(key, None, Some(w));
         }
@@ -668,6 +681,7 @@ impl Graph {
         } else if hu != hv {
             self.bucket_reweigh(hv, hu, weight, false, &names);
         }
+        self.state.weight_bound = self.state.weight_bound.max(weight);
         let key = self.key(hu, hv);
         self.note_edge(key, Some(old), Some(weight));
         Ok(())
@@ -742,6 +756,15 @@ impl Snapshot {
 
     pub(crate) fn names(&self) -> NamesView {
         self.inner.lineage.symbols.view()
+    }
+
+    /// The lineage's ID-order rank table if it covers this version; computed (and cached)
+    /// on request. See `SymbolTable::ranks`.
+    pub(crate) fn tie_ranks(&self, compute: bool) -> Option<Arc<[u32]>> {
+        self.inner
+            .lineage
+            .symbols
+            .ranks(self.inner.state.bound, compute)
     }
 
     pub(crate) fn find(&self, id: &str) -> Option<Handle> {

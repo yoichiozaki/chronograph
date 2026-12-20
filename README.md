@@ -147,6 +147,7 @@ incremental update was up to 1.45× *slower* than a fresh build, deletions and c
 back to a full rebuild (no gain), and a fresh Dijkstra over the persistent structure is slower than
 over a plain adjacency array except when most of the graph is unreachable. Standard-profile
 (50,000 vertices) results are in the performance document.
+
 ## Non-goals (0.1)
 
 Property bags, parallel edges, negative or floating weights, all-pairs queries, distributed

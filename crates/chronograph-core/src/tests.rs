@@ -348,3 +348,185 @@ fn snapshots_and_indexes_are_send_and_sync() {
     assert_send_sync::<Components>();
     assert_send_sync::<GraphDiff>();
 }
+
+fn splitmix(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// IDs whose UTF-8 order differs from both numeric order and interning order.
+fn scrambled_ids(n: usize) -> Vec<String> {
+    (0..n).map(|i| ((i * 7919) % 10_007).to_string()).collect()
+}
+
+/// Random graph with weights in `0..=2` (many equal distances and zero-weight cycles), plus a
+/// huge weight when `wide` so that `u64` distances are not provably safe.
+fn tie_heavy(
+    directed: bool,
+    n: usize,
+    m: usize,
+    wide: bool,
+    rng: &mut u64,
+) -> (Graph, Vec<String>) {
+    let ids = scrambled_ids(n);
+    let mut g = if directed {
+        Graph::directed()
+    } else {
+        Graph::undirected()
+    };
+    g.add_nodes(ids.iter().map(String::as_str)).unwrap();
+    for _ in 0..m {
+        let u = (splitmix(rng) % n as u64) as usize;
+        let v = (splitmix(rng) % n as u64) as usize;
+        if !g.has_edge(&ids[u], &ids[v]) {
+            g.add_edge(&ids[u], &ids[v], splitmix(rng) % 3).unwrap();
+        }
+    }
+    if wide && !g.has_edge(&ids[0], &ids[1]) {
+        g.add_edge(&ids[0], &ids[1], u64::MAX).unwrap();
+    }
+    (g, ids)
+}
+
+#[test]
+fn rank_and_name_tie_orders_and_both_distance_widths_give_identical_labels() {
+    use crate::algo::{ByName, ByRank, Work, dijkstra_with};
+    let mut rng = 11;
+    for round in 0..60 {
+        let n = 2 + (splitmix(&mut rng) % 70) as usize;
+        let (mut g, ids) = tie_heavy(round % 2 == 0, n, 3 * n, round % 5 == 0, &mut rng);
+        let snap = g.commit("random");
+        let state = snap.state();
+        let names = snap.names();
+        let ranks = snap.tie_ranks(true).unwrap();
+        for id in ids.iter().take(6) {
+            let h = handle(&snap, id);
+            let run = |labels: crate::Result<Vec<crate::algo::Label>>| labels.unwrap();
+            let reference = run(dijkstra_with::<u128, _>(
+                state,
+                &ByName(&names),
+                h,
+                None,
+                &mut Work::default(),
+            ));
+            let by_rank = run(dijkstra_with::<u128, _>(
+                state,
+                &ByRank(&ranks),
+                h,
+                None,
+                &mut Work::default(),
+            ));
+            assert_eq!(
+                reference, by_rank,
+                "round {round}: rank order must equal ID order"
+            );
+            if state.distances_fit_u64() {
+                for narrow in [
+                    run(dijkstra_with::<u64, _>(
+                        state,
+                        &ByRank(&ranks),
+                        h,
+                        None,
+                        &mut Work::default(),
+                    )),
+                    run(dijkstra_with::<u64, _>(
+                        state,
+                        &ByName(&names),
+                        h,
+                        None,
+                        &mut Work::default(),
+                    )),
+                ] {
+                    assert_eq!(
+                        reference, narrow,
+                        "round {round}: u64 arithmetic must be exact"
+                    );
+                }
+            } else {
+                assert!(round % 5 == 0, "only rounds with a huge weight need u128");
+            }
+        }
+    }
+}
+
+#[test]
+fn incremental_advance_is_identical_with_and_without_a_covering_rank_table() {
+    let mut rng = 5;
+    for round in 0..40 {
+        let n = 3 + (splitmix(&mut rng) % 50) as usize;
+        let (mut g, ids) = tie_heavy(round % 2 == 1, n, 2 * n, round % 4 == 0, &mut rng);
+        let base = g.commit("base");
+        let src = ids[(splitmix(&mut rng) % n as u64) as usize].clone();
+        let paths = ShortestPaths::build(&base, &src).unwrap();
+        // New identifiers make the cached table too short for the target, so the first
+        // advance compares names; a fresh build then caches a covering table.
+        let mut w = base.branch();
+        let fresh: Vec<String> = (0..3).map(|k| format!("~new{round}-{k}")).collect();
+        w.add_nodes(fresh.iter().map(String::as_str)).unwrap();
+        let all: Vec<&str> = ids.iter().chain(&fresh).map(String::as_str).collect();
+        for _ in 0..(n / 2 + 4) {
+            let u = all[(splitmix(&mut rng) % all.len() as u64) as usize];
+            let v = all[(splitmix(&mut rng) % all.len() as u64) as usize];
+            if !w.has_edge(u, v) {
+                w.add_edge(u, v, splitmix(&mut rng) % 3).unwrap();
+            }
+        }
+        let target = w.commit("insertions");
+        assert!(target.tie_ranks(false).is_none(), "round {round}");
+        let by_name = paths.at(&target).unwrap();
+        assert_eq!(by_name.mode(), UpdateMode::Incremental);
+        let rebuilt = ShortestPaths::build(&target, &src).unwrap();
+        assert!(target.tie_ranks(false).is_some(), "round {round}");
+        let by_rank = paths.at(&target).unwrap();
+        assert_eq!(
+            by_name.stats(),
+            by_rank.stats(),
+            "round {round}: same schedule, same work"
+        );
+        for id in &all {
+            assert_eq!(
+                by_name.distance_to(id).unwrap(),
+                by_rank.distance_to(id).unwrap()
+            );
+            assert_eq!(
+                by_name.distance_to(id).unwrap(),
+                rebuilt.distance_to(id).unwrap()
+            );
+            assert_eq!(
+                by_name.path_to(id).unwrap(),
+                by_rank.path_to(id).unwrap(),
+                "round {round}: {id}"
+            );
+        }
+    }
+}
+
+#[test]
+fn u64_distances_are_used_only_when_provably_safe() {
+    let third = u64::MAX / 3; // 3 * third == u64::MAX
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b", "c"]).unwrap();
+    g.add_edges([("a", "b", third), ("b", "c", third)]).unwrap();
+    let fits = g.commit("fits");
+    assert!(fits.state().distances_fit_u64());
+    let p = ShortestPaths::build(&fits, "a").unwrap();
+    assert_eq!(p.distance_to("c").unwrap(), Some(2 * third as u128));
+    g.set_weight("a", "b", third + 1).unwrap();
+    let wide = g.commit("wide");
+    assert!(!wide.state().distances_fit_u64());
+    g.set_weight("a", "b", 1).unwrap();
+    g.remove_edge("b", "c").unwrap();
+    let later = g.commit("smaller weights");
+    assert!(
+        !later.state().distances_fit_u64(),
+        "the weight bound never decreases along history"
+    );
+    let mut h = later.branch();
+    h.add_edge("b", "c", u64::MAX).unwrap();
+    let q = p.at(&h.commit("huge")).unwrap();
+    assert_eq!(q.mode(), UpdateMode::Rebuild);
+    assert_eq!(q.distance_to("c").unwrap(), Some(1 + u64::MAX as u128));
+}

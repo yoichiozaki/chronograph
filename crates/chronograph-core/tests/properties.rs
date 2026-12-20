@@ -485,12 +485,14 @@ fn config(default_seed: u64) -> (Config, u64) {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(default_seed);
-    let mut cfg = Config::default();
-    cfg.cases = cases;
-    cfg.rng_seed = RngSeed::Fixed(seed);
-    cfg.failure_persistence = None;
-    cfg.max_shrink_iters = 4096;
-    cfg.max_global_rejects = 100_000;
+    let cfg = Config {
+        cases,
+        rng_seed: RngSeed::Fixed(seed),
+        failure_persistence: None,
+        max_shrink_iters: 4096,
+        max_global_rejects: 100_000,
+        ..Config::default()
+    };
     (cfg, seed)
 }
 

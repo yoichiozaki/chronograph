@@ -57,6 +57,59 @@ jobs:
           path: build/evidence
           if-no-files-found: warn
 
+  full:
+    # The local development host (Windows, windows-gnu Rust) cannot instrument for coverage,
+    # so the complete `full` profile also runs here.
+    name: full profile (ubuntu-latest; campaign, mutation controls, coverage, advisories)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      LLVM_COV_VERSION: "0.9.4"
+      LLVM_COV_SHA256: d01fe75620737e7319bedcee93cd3a44d312ed0c0702cff6d4ea3e1a1f98b482
+      AUDIT_VERSION: "0.23.0"
+      AUDIT_SHA256: b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.14.0"
+          enable-cache: false
+      - name: Install pinned Rust toolchain (rust-toolchain.toml) with llvm-tools
+        run: rustup toolchain install && rustup component add llvm-tools && rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install cargo-llvm-cov and cargo-audit (release binaries, SHA-256 verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.cargo/bin" "$RUNNER_TEMP/tools"
+          cd "$RUNNER_TEMP/tools"
+          cov="cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz"
+          curl -fsSLO "https://github.com/taiki-e/cargo-llvm-cov/releases/download/v${LLVM_COV_VERSION}/${cov}"
+          echo "${LLVM_COV_SHA256}  ${cov}" | sha256sum -c -
+          tar -xzf "${cov}" -C "$HOME/.cargo/bin"
+          audit="cargo-audit-x86_64-unknown-linux-gnu-v${AUDIT_VERSION}"
+          curl -fsSLO "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v${AUDIT_VERSION}/${audit}.tgz"
+          echo "${AUDIT_SHA256}  ${audit}.tgz" | sha256sum -c -
+          tar -xzf "${audit}.tgz"
+          install -m 0755 "${audit}/cargo-audit" "$HOME/.cargo/bin/cargo-audit"
+          cargo llvm-cov --version
+          cargo audit --version
+      - name: Full profile
+        run: python scripts/verify.py --profile full
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: evidence-full-ubuntu-latest
+          path: |
+            build/evidence
+            build/bench
+          if-no-files-found: warn
+
   msrv:
     name: MSRV (Rust 1.88, chronograph-core)
     runs-on: ubuntu-latest

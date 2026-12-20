@@ -36,6 +36,8 @@ pub(crate) struct SymbolTable {
     /// Copy-on-write directory of fixed-size chunks; readers clone the `Arc` in `O(1)`.
     dir: RwLock<Arc<Vec<Chunk>>>,
     index: RwLock<HashMap<Arc<str>, Handle>>,
+    /// Cached positions of handles in external-ID order (see [`SymbolTable::ranks`]).
+    ranks: RwLock<Option<Arc<[u32]>>>,
 }
 
 /// Immutable, lock-free view of all handles interned when the view was taken.
@@ -57,6 +59,37 @@ impl SymbolTable {
         NamesView {
             dir: read(&self.dir).clone(),
         }
+    }
+
+    /// Position of every handle in the UTF-8 byte order of its identifier, covering at least
+    /// handles `0..needed`. Interning appends handles but never changes the relative order of
+    /// existing identifiers, so one table serves every version whose handles it covers,
+    /// including versions of sibling branches. The table is cached per lineage; when it is
+    /// missing or too short it is recomputed in `O(n log n)` if `compute` is set, and `None`
+    /// is returned otherwise.
+    pub(crate) fn ranks(&self, needed: usize, compute: bool) -> Option<Arc<[u32]>> {
+        if let Some(r) = read(&self.ranks).as_ref().filter(|r| r.len() >= needed) {
+            return Some(r.clone());
+        }
+        if !compute {
+            return None;
+        }
+        // `intern_many` publishes every handle below the index length before releasing the
+        // index lock, so the view taken afterwards resolves all of them.
+        let len = self.len();
+        let view = self.view();
+        let mut order: Vec<Handle> = (0..len as Handle).collect();
+        order.sort_unstable_by(|&a, &b| view.get(a).cmp(view.get(b)));
+        let mut ranks = vec![0u32; len];
+        for (pos, &h) in order.iter().enumerate() {
+            ranks[h as usize] = pos as u32;
+        }
+        let ranks: Arc<[u32]> = ranks.into();
+        let mut cached = write(&self.ranks);
+        if cached.as_ref().is_none_or(|cur| cur.len() < ranks.len()) {
+            *cached = Some(ranks.clone());
+        }
+        Some(ranks)
     }
 
     /// Interns all names (existing names keep their handle). Callers validate capacity first,
@@ -143,5 +176,25 @@ mod tests {
         assert_eq!(t.len(), 10_002);
         // Old views keep working for the handles they cover.
         assert_eq!(view.get(1), "a");
+    }
+
+    #[test]
+    fn ranks_follow_byte_order_and_are_cached_until_they_are_too_short() {
+        let t = SymbolTable::default();
+        assert!(t.ranks(0, false).is_none());
+        // Interning order differs from byte order; "Z" < "a" < "aa" < "b" < "é" in UTF-8 bytes.
+        t.intern_many(["b", "é", "a", "Z", "aa"]).unwrap();
+        assert!(t.ranks(5, false).is_none());
+        let r = t.ranks(5, true).unwrap();
+        assert_eq!(&r[..], &[3, 4, 1, 0, 2]);
+        let again = t.ranks(3, false).unwrap();
+        assert!(Arc::ptr_eq(&r, &again), "a covering table is reused");
+        t.intern_many(["ab"]).unwrap();
+        // The cached table still covers versions that use only the first five handles.
+        assert!(Arc::ptr_eq(&t.ranks(5, false).unwrap(), &r));
+        assert!(t.ranks(6, false).is_none());
+        let grown = t.ranks(6, true).unwrap();
+        assert_eq!(&grown[..], &[4, 5, 1, 0, 2, 3]);
+        assert!(Arc::ptr_eq(&t.ranks(6, false).unwrap(), &grown));
     }
 }

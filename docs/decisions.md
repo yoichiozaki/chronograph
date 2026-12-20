@@ -51,3 +51,20 @@ Short record of reversible decisions and their tradeoffs. Newest last.
 14. **Peak RSS measurement** is done by the Python runner per child process (`GetProcessMemoryInfo`
     via ctypes on Windows, `wait4` on POSIX) so the Rust side needs no OS FFI; live-heap accounting
     uses a counting allocator confined to the benchmark binary.
+15. **Benchmark harness as a separate Cargo workspace.** `crates/chronograph-bench` has its own
+    `[workspace]` and `Cargo.lock` and builds into the shared `target/` directory. maturin rewrites
+    the source distribution's workspace to the packaged crates only; with `locked = true`, any
+    registry package used only by an omitted member (here `serde_json`) made `cargo metadata
+    --locked` fail when installing from the sdist (observed in CI run 50627070631). Keeping the
+    harness out of the root workspace keeps the shipped lockfile exact and `--locked` intact.
+16. **Dijkstra kernel optimization after the first standard run.** The standard run
+    (`standard-20261220`) showed a fresh build over the persistent structure (B) 1.4–2.8× slower than
+    plain adjacency arrays (A). A temporary attribution probe (50,000 vertices, 300,000 arcs) put
+    ~50% of a build in the `(u128, &str)` heap key (string tie-breaks) and ~25% in `u128`
+    arithmetic; trie lookups and the label-trie construction were minor. Fix: cached per-lineage
+    ID ranks for ties and `u64` keys when `bound × weight_bound` proves them safe (see
+    `docs/algorithms.md`). The tie order and all results are unchanged; internal tests compare
+    both tie orders and both widths. The incremental path never computes a rank table, so an
+    incremental update gains no `O(n log n)` step. A per-update multiplicative hasher for the
+    `touched` set was measured (0.5 ms saved per 50,000 inserts) and rejected as not worth the code.
+    All methods were re-run with identical parameters; both runs are kept.

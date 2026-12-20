@@ -66,9 +66,28 @@ larger than the net result; there is no compaction in 0.1.
 ## Dijkstra (builds)
 
 Binary heap keyed by `(distance, ID)` with stale-entry rejection; labels change only on strict
-improvement and distances use checked `u128` additions (a sum that would not fit is an error, not a
-wrapped value). `O(m log n)` heap work plus `O(n h + N)` for trie walks and dense label arrays,
-followed by an `O(N)` bottom-up construction of the persistent label trie.
+improvement and additions are checked (a sum that would not fit is an error, not a wrapped value).
+`O(m log n)` heap work plus `O(n h + N)` for trie walks and dense label arrays, followed by an
+`O(N)` bottom-up construction of the persistent label trie.
+
+Two implementation details keep the heap cheap without changing any result:
+
+- **Tie order through ranks.** The lineage caches the position of every interned ID in UTF-8 byte
+  order (`O(n log n)` to compute; one `u32` per ID). Interning only appends, so the relative order
+  of existing IDs never changes and one table serves every version whose handles it covers,
+  including sibling branches. Builds compute the table when it is missing or too short; an
+  incremental update only uses a table that already covers its target and otherwise compares the
+  ID strings. Both orders are the same total order, so the pop sequence — and therefore every
+  label and witness — is identical (asserted by internal tests that run both).
+- **Distance width.** Each version keeps `weight_bound`, the largest weight ever written on its
+  history. If `bound × weight_bound ≤ 2⁶⁴ − 1` (`bound` = one past the largest handle), no
+  tentative distance can exceed `u64` (at most `bound − 1` settled edges plus one), so the heap uses
+  `u64` keys; otherwise `u128`. Both bounds only grow along history, so the labels of any ancestor
+  index fit as well. Labels always store the exact value.
+
+On a 50,000-vertex / 300,000-arc graph this halves the time of a fresh build compared with
+`(u128, &str)` heap keys (measured during development: about 31–34 ms → 13–17 ms, identical
+labels); see the before/after section of [performance](performance.md).
 
 **No predecessor cycles.** In a build, a vertex's final predecessor was settled before the vertex
 itself, so predecessor chains strictly decrease in settle order. Zero-weight cycles cannot create

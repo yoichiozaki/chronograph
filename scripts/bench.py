@@ -156,7 +156,19 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     env, toolchain = verify.toolchain_environment()
     build = subprocess.run(
-        ["cargo", "build", "--release", "--locked", "-p", "chronograph-bench"], cwd=ROOT, env=env, check=False
+        [
+            "cargo",
+            "build",
+            "--release",
+            "--locked",
+            "--manifest-path",
+            str(ROOT / "crates" / "chronograph-bench" / "Cargo.toml"),
+            "--target-dir",
+            str(ROOT / "target"),
+        ],
+        cwd=ROOT,
+        env=env,
+        check=False,
     )
     if build.returncode != 0:
         print("benchmark build failed", file=sys.stderr)
@@ -252,7 +264,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "python": sys.version,
         "toolchain": toolchain,
         "rustc": subprocess.run(["rustc", "-vV"], env=env, capture_output=True, text=True, check=False).stdout,
-        "release_profile": "codegen-units=1, lto=thin, debug=line-tables-only (Cargo.toml [profile.release])",
+        "release_profile": "codegen-units=1, lto=thin, debug=line-tables-only (crates/chronograph-bench/Cargo.toml)",
         "fingerprint": verify.source_fingerprint(),
         "command": [sys.executable, *sys.argv],
     }

@@ -77,10 +77,18 @@ mod tests {
     #[test]
     fn counts_allocations_and_frees() {
         // Only meaningful when the counting allocator is the global allocator (bench binary).
+        // Other tests are excluded by the lock; the slack absorbs the test harness's own small
+        // allocations on its reporting thread.
+        let _serial = crate::serial();
+        const MIB: usize = 1 << 20;
+        const SLACK: usize = 64 << 10;
         let before = super::live();
-        let v: Vec<u8> = Vec::with_capacity(1 << 20);
-        assert!(super::live() >= before + (1 << 20));
+        let v: Vec<u8> = Vec::with_capacity(MIB);
+        let during = super::live();
+        assert!(during + SLACK >= before + MIB, "{before} -> {during}");
+        assert!(super::peak() >= during);
         drop(v);
-        assert!(super::live() < before + (1 << 20));
+        let after = super::live();
+        assert!(after <= before + SLACK, "{before} -> {after}");
     }
 }

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import statistics
 import sys
 from collections import defaultdict
@@ -202,6 +203,34 @@ def analyze(manifest: dict[str, Any], docs: list[dict[str, Any]]) -> dict[str, A
             }
         )
     out["memory"] = mem
+    # Complete repeated workflow per process (stream family): one-time setup plus every scenario.
+    e2e = []
+    for (kind, workload, family, method), ds in sorted(proc.items()):
+        if family != "stream":
+            continue
+        totals, setups, per_scenario, counts = [], [], [], set()
+        for d in ds:
+            setup = d["setup"]["ingest_ns"] + d["setup"]["first_index_ns"]
+            records = [r for c in d["cohorts"] for r in c["records"]]
+            work = sum(r["branch_to_probe_ns"] + r.get("materialize_ns", 0) + r.get("drop_ns", 0) for r in records)
+            totals.append(setup + work)
+            setups.append(setup)
+            per_scenario.append(work / len(records) if records else 0.0)
+            counts.add(len(records))
+        e2e.append(
+            {
+                "kind": kind,
+                "workload": workload,
+                "method": method,
+                "scenarios": sorted(counts),
+                "total_median_ns": statistics.median(totals),
+                "total_min_ns": min(totals),
+                "total_max_ns": max(totals),
+                "setup_median_ns": statistics.median(setups),
+                "per_scenario_median_ns": statistics.median(per_scenario),
+            }
+        )
+    out["end_to_end"] = e2e
     return out
 
 
@@ -336,6 +365,50 @@ def markdown(manifest: dict[str, Any], a: dict[str, Any], hyps: list[dict[str, A
                 f"| {r['kind']} | {r['cohort']} | {r['method']} | " + " | ".join(fmt_us(ph[p]) for p in PHASES) + " |"
             )
     lines.append("")
+    lines.append(
+        "#### Complete repeated workflow (stream family; one process = ingest + first index + every "
+        "scenario's branch→probe, materialization and drop)\n"
+    )
+    lines.append(
+        "| Kind | Workload | Scenarios | A total ms [range] | B total ms [range] | C total ms [range] | "
+        "A/C | B/C | C one-time − A one-time ms | A − C per scenario µs | C ahead of A after |"
+    )
+    lines.append("|---|---|---|---|---|---|---|---|---|---|---|")
+    e2e = {(x["kind"], x["workload"], x["method"]): x for x in a.get("end_to_end", [])}
+
+    def fmt_ms(ns: float) -> str:
+        return f"{ns / 1e6:,.1f}"
+
+    for kind in m["kinds"]:
+        for workload in m["workloads"]:
+            ea, eb, ec = (e2e.get((kind, workload, meth)) for meth in ("A", "B", "C"))
+            if not (ea and eb and ec):
+                continue
+            cells = [
+                f"{fmt_ms(e['total_median_ns'])} [{fmt_ms(e['total_min_ns'])}–{fmt_ms(e['total_max_ns'])}]"
+                for e in (ea, eb, ec)
+            ]
+            extra = ec["setup_median_ns"] - ea["setup_median_ns"]
+            saving = ea["per_scenario_median_ns"] - ec["per_scenario_median_ns"]
+            if saving <= 0:
+                ahead = "never (C slower per scenario)"
+            elif extra <= 0:
+                ahead = "first scenario"
+            else:
+                ahead = f"{math.ceil(extra / saving):,} scenarios"
+            scen = ",".join(map(str, ec["scenarios"]))
+            lines.append(
+                f"| {kind} | {workload} | {scen} | {cells[0]} | {cells[1]} | {cells[2]} | "
+                f"{ea['total_median_ns'] / ec['total_median_ns']:.2f}× | "
+                f"{eb['total_median_ns'] / ec['total_median_ns']:.2f}× | {extra / 1e6:,.1f} | "
+                f"{saving / 1e3:,.1f} | {ahead} |"
+            )
+    lines.append("")
+    lines.append(
+        'The workflow mixes every cohort of the profile, including the adverse ones; "C ahead of A after" '
+        "divides C's extra one-time cost (ingestion into the persistent structure and the first index) by "
+        "its median per-scenario saving over A.\n"
+    )
     lines.append("#### One-time costs and memory (median across processes)\n")
     lines.append(
         "| Kind | Workload | Method | ingest µs | first index µs | base live bytes | stream peak RSS | "
@@ -370,13 +443,106 @@ def markdown(manifest: dict[str, Any], a: dict[str, Any], hyps: list[dict[str, A
     return "\n".join(lines)
 
 
+def compare_markdown(before_dir: Path, after_dir: Path) -> str:
+    """Before/after tables from two analysed runs of the same profile (summary.json of each)."""
+    before = json.loads((before_dir / "summary.json").read_text(encoding="utf-8"))["analysis"]
+    after = json.loads((after_dir / "summary.json").read_text(encoding="utf-8"))["analysis"]
+    if before["profile"] != after["profile"]:
+        raise SystemExit("compare: runs use different profiles")
+    key = ("kind", "workload", "family", "cohort", "method")
+    old = {tuple(r[k] for k in key): r for r in before["rows"]}
+    new = {tuple(r[k] for k in key): r for r in after["rows"]}
+    if set(old) != set(new):
+        raise SystemExit("compare: runs cover different configurations")
+    lines = [
+        f"### Before/after the kernel optimization: `{before['run_id']}` → `{after['run_id']}` "
+        f"(profile `{after['profile']}`)\n",
+        "Same generator, seeds, profile, harness flags and machine; only the library changed (see "
+        "`docs/decisions.md`, item 16). Method A does not use the library, so its ratio measures "
+        "run-to-run drift. Ratios are after/before of the median branch→probe time (lower is "
+        "faster); geometric mean and range over all workload × cohort cells of the stream family.\n",
+        "| Kind | Method | cells | geometric mean after/before | min | max |",
+        "|---|---|---|---|---|---|",
+    ]
+    for kind in sorted({k[0] for k in new}):
+        for method in ("A", "B", "C"):
+            ratios = [
+                new[k]["b2p_median_ns"] / old[k]["b2p_median_ns"]
+                for k in new
+                if k[0] == kind and k[2] == "stream" and k[4] == method
+            ]
+            if not ratios:
+                continue
+            gm = math.exp(sum(math.log(x) for x in ratios) / len(ratios))
+            lines.append(f"| {kind} | {method} | {len(ratios)} | {gm:.2f}× | {min(ratios):.2f}× | {max(ratios):.2f}× |")
+    lines += [
+        "",
+        "Shortest paths, median branch→probe µs before → after (stream family):\n",
+        "| Workload | Cohort | A | B | C | B/C paired before → after | A/B paired before → after |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    rat_old = {(r["kind"], r["workload"], r["cohort"]): r for r in before["ratios"] if r["versus"] == "B"}
+    rat_new = {(r["kind"], r["workload"], r["cohort"]): r for r in after["ratios"] if r["versus"] == "B"}
+    for k in sorted(k for k in new if k[0] == "sssp" and k[2] == "stream" and k[4] == "C"):
+        _, workload, _, cohort, _ = k
+        cells = []
+        for method in ("A", "B", "C"):
+            mk = ("sssp", workload, "stream", cohort, method)
+            cells.append(f"{fmt_us(old[mk]['b2p_median_ns'])} → {fmt_us(new[mk]['b2p_median_ns'])}")
+        ro, rn = rat_old.get(("sssp", workload, cohort)), rat_new.get(("sssp", workload, cohort))
+        bc = f"{ro['median_ratio_vs_C']:.2f}× → {rn['median_ratio_vs_C']:.2f}×" if ro and rn else "n/a"
+        ab = f"{ro['median_A_over_B']:.2f}× → {rn['median_A_over_B']:.2f}×" if ro and rn else "n/a"
+        lines.append(f"| {workload} | {cohort} | {cells[0]} | {cells[1]} | {cells[2]} | {bc} | {ab} |")
+    e_old = {(e["kind"], e["workload"], e["method"]): e for e in before.get("end_to_end", [])}
+    e_new = {(e["kind"], e["workload"], e["method"]): e for e in after.get("end_to_end", [])}
+    if e_old and e_new:
+        lines += [
+            "",
+            "Complete repeated workflow (stream family), median total ms before → after:\n",
+            "| Kind | Workload | A | B | C | A/C before → after |",
+            "|---|---|---|---|---|---|",
+        ]
+        for kind, workload, _ in sorted(k for k in e_new if k[2] == "C"):
+            cells = [
+                f"{e_old[(kind, workload, m)]['total_median_ns'] / 1e6:,.0f} → "
+                f"{e_new[(kind, workload, m)]['total_median_ns'] / 1e6:,.0f}"
+                for m in ("A", "B", "C")
+            ]
+            ac_old = e_old[(kind, workload, "A")]["total_median_ns"] / e_old[(kind, workload, "C")]["total_median_ns"]
+            ac_new = e_new[(kind, workload, "A")]["total_median_ns"] / e_new[(kind, workload, "C")]["total_median_ns"]
+            lines.append(f"| {kind} | {workload} | {' | '.join(cells)} | {ac_old:.2f}× → {ac_new:.2f}× |")
+    return "\n".join(lines) + "\n"
+
+
+def update_doc_section(name: str, md: str) -> None:
+    doc = ROOT / "docs" / "performance.md"
+    text = doc.read_text(encoding="utf-8")
+    marker_start = DOC_START.replace("BENCH", f"BENCH {name}")
+    marker_end = DOC_END.replace("BENCH", f"BENCH {name}")
+    if marker_start in text and marker_end in text:
+        head, rest = text.split(marker_start, 1)
+        _, tail = rest.split(marker_end, 1)
+        text = head + marker_start + "\n" + md + "\n" + marker_end + tail
+    else:
+        text += f"\n{marker_start}\n{md}\n{marker_end}\n"
+    doc.write_text(text, encoding="utf-8")
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("run", type=Path)
     ap.add_argument("--update-docs", action="store_true", help="replace the generated section of docs/performance.md")
+    ap.add_argument("--compare", type=Path, default=None, help="earlier run of the same profile: before/after tables")
     args = ap.parse_args(argv)
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
+    if args.compare:
+        md = compare_markdown(args.compare, args.run)
+        (args.run / "compare.md").write_text(md, encoding="utf-8")
+        print(md)
+        if args.update_docs:
+            update_doc_section("compare", md)
+        return 0
     manifest, docs, problems = load(args.run)
     if problems:
         print(
@@ -390,17 +556,7 @@ def main(argv: list[str] | None = None) -> int:
     (args.run / "summary.json").write_text(json.dumps({"analysis": a, "hypotheses": hyps}, indent=2), encoding="utf-8")
     print(md)
     if args.update_docs:
-        doc = ROOT / "docs" / "performance.md"
-        text = doc.read_text(encoding="utf-8")
-        marker_start = DOC_START.replace("BENCH", f"BENCH {manifest['profile']}")
-        marker_end = DOC_END.replace("BENCH", f"BENCH {manifest['profile']}")
-        if marker_start in text and marker_end in text:
-            head, rest = text.split(marker_start, 1)
-            _, tail = rest.split(marker_end, 1)
-            text = head + marker_start + "\n" + md + "\n" + marker_end + tail
-        else:
-            text += f"\n{marker_start}\n{md}\n{marker_end}\n"
-        doc.write_text(text, encoding="utf-8")
+        update_doc_section(manifest["profile"], md)
     return 0
 
 

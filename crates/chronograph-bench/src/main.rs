@@ -30,6 +30,15 @@ use workload::{BaseGraph, Edit, PROFILES, Profile, Rng, Scenario};
 #[global_allocator]
 static ALLOC: memory::Counting = memory::Counting;
 
+/// Tests in this binary run one at a time: the allocation counters are process-wide.
+#[cfg(test)]
+static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 const PROBES: usize = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

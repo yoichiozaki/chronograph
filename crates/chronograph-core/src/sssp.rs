@@ -26,11 +26,11 @@ use std::collections::{BTreeMap, BinaryHeap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
-use crate::algo::{Heap, Label, Work, dijkstra_dense};
+use crate::algo::{ByName, ByRank, Dist, Heap, Label, TieOrder, Work, dijkstra_dense};
 use crate::error::{Error, Result};
 use crate::graph::{SharingReport, Snapshot};
 use crate::pvec::{CopyStats, PVec};
-use crate::symbols::{Handle, NO_HANDLE, NamesView};
+use crate::symbols::{Handle, NO_HANDLE};
 use crate::version::{VersionId, VersionMeta, descendant_path};
 
 /// One changed distance reported by [`ShortestPaths::diff`]: `(node, old, new)`, where `None`
@@ -236,9 +236,8 @@ impl ShortestPaths {
     }
 
     fn full(snapshot: &Snapshot, source: Handle, mut stats: SsspStats) -> Result<Self> {
-        let names = snapshot.names();
         let mut work = Work::default();
-        let dense = dijkstra_dense(snapshot.state(), &names, source, None, &mut work)?;
+        let dense = dijkstra_dense(snapshot, source, None, true, &mut work)?;
         stats.absorb(&work);
         let labels = PVec::from_dense(&dense);
         stats.changed_labels = labels.len() as u64;
@@ -288,19 +287,50 @@ impl ShortestPaths {
         self.advance(target, &changes.arcs, stats)
     }
 
+    /// Incremental propagation. Ties use the lineage's rank table only when it already covers
+    /// `target`; computing one (`O(n log n)`) is never part of an incremental update. Both tie
+    /// orders and both distance widths produce identical labels.
     fn advance(
         &self,
         target: &Snapshot,
         arcs: &BTreeMap<(Handle, Handle), u64>,
-        mut stats: SsspStats,
+        stats: SsspStats,
     ) -> Result<Self> {
-        let names = target.names();
+        let narrow = target.state().distances_fit_u64();
+        match target.tie_ranks(false) {
+            Some(ranks) => {
+                let tie = ByRank(&ranks);
+                if narrow {
+                    self.advance_with::<u64, _>(target, arcs, stats, &tie)
+                } else {
+                    self.advance_with::<u128, _>(target, arcs, stats, &tie)
+                }
+            }
+            None => {
+                let names = target.names();
+                let tie = ByName(&names);
+                if narrow {
+                    self.advance_with::<u64, _>(target, arcs, stats, &tie)
+                } else {
+                    self.advance_with::<u128, _>(target, arcs, stats, &tie)
+                }
+            }
+        }
+    }
+
+    fn advance_with<D: Dist, T: TieOrder>(
+        &self,
+        target: &Snapshot,
+        arcs: &BTreeMap<(Handle, Handle), u64>,
+        mut stats: SsspStats,
+        tie: &T,
+    ) -> Result<Self> {
         let state = target.state();
         let directed = target.is_directed();
-        let mut cx = Relax {
+        let mut cx = Relax::<D, T> {
             labels: self.inner.labels.clone(),
             heap: BinaryHeap::new(),
-            names: &names,
+            tie,
             copies: CopyStats::default(),
             touched: HashSet::new(),
             work: Work::default(),
@@ -314,13 +344,13 @@ impl ShortestPaths {
             for &(a, b) in dirs {
                 stats.seed_checks += 1;
                 if let Some(da) = cx.labels.get(a as usize).map(Label::dist) {
-                    cx.relax(a, da, b, w)?;
+                    cx.relax(a, D::narrow(da), b, w)?;
                 }
             }
         }
         while let Some(Reverse((d, _, x))) = cx.heap.pop() {
             cx.work.heap_pops += 1;
-            if cx.labels.get(x as usize).map(Label::dist) != Some(d) {
+            if cx.labels.get(x as usize).map(Label::dist) != Some(d.wide()) {
                 continue;
             }
             let out = state.out(x);
@@ -449,27 +479,29 @@ pub fn sssp(snapshot: &Snapshot, source: &str) -> Result<ShortestPaths> {
 }
 
 /// Mutable state of one incremental propagation.
-struct Relax<'n> {
+struct Relax<'t, D: Dist, T: TieOrder> {
     labels: PVec<Label>,
-    heap: Heap<'n>,
-    names: &'n NamesView,
+    heap: Heap<D, T::Key>,
+    tie: &'t T,
     copies: CopyStats,
     touched: HashSet<Handle>,
     work: Work,
 }
 
-impl Relax<'_> {
+impl<D: Dist, T: TieOrder> Relax<'_, D, T> {
     /// Relaxes `from → to` with tail distance `d`; strict improvements only.
     #[inline]
-    fn relax(&mut self, from: Handle, d: u128, to: Handle, w: u64) -> Result<()> {
-        let nd = d
-            .checked_add(w as u128)
-            .ok_or(Error::Overflow("distance"))?;
-        if self.labels.get(to as usize).is_none_or(|l| nd < l.dist()) {
+    fn relax(&mut self, from: Handle, d: D, to: Handle, w: u64) -> Result<()> {
+        let nd = d.plus(w).ok_or(Error::Overflow("distance"))?;
+        if self
+            .labels
+            .get(to as usize)
+            .is_none_or(|l| nd.wide() < l.dist())
+        {
             self.labels
-                .set(to as usize, Label::new(nd, from)?, &mut self.copies);
+                .set(to as usize, Label::new(nd.wide(), from)?, &mut self.copies);
             self.touched.insert(to);
-            self.heap.push(Reverse((nd, self.names.get(to), to)));
+            self.heap.push(Reverse((nd, self.tie.key(to), to)));
             self.work.successful_relaxations += 1;
             self.work.heap_pushes += 1;
         }

@@ -132,24 +132,125 @@ pub(crate) struct Work {
     pub(crate) heap_pops: u64,
 }
 
-pub(crate) type Heap<'n> = BinaryHeap<Reverse<(u128, &'n str, Handle)>>;
+/// How the priority queue orders entries of equal distance: by external ID in UTF-8 byte
+/// order. Both implementations induce exactly the same order, so results never depend on
+/// which one a computation uses.
+pub(crate) trait TieOrder {
+    type Key: Ord + Copy;
+    fn key(&self, h: Handle) -> Self::Key;
+}
 
-/// Full Dijkstra over dense arrays. Stops early once `stop_at` is settled.
+/// Ties through the lineage's cached ID ranks (one array read per push).
+pub(crate) struct ByRank<'a>(pub(crate) &'a [u32]);
+
+/// Ties through string comparison (used when no rank table covers the version).
+pub(crate) struct ByName<'a>(pub(crate) &'a NamesView);
+
+impl TieOrder for ByRank<'_> {
+    type Key = u32;
+    #[inline]
+    fn key(&self, h: Handle) -> u32 {
+        self.0[h as usize]
+    }
+}
+
+impl<'a> TieOrder for ByName<'a> {
+    type Key = &'a str;
+    #[inline]
+    fn key(&self, h: Handle) -> &'a str {
+        self.0.get(h)
+    }
+}
+
+/// Distance arithmetic. `u64` is used only when `GraphState::distances_fit_u64` proves that
+/// no tentative distance can exceed it; `u128` otherwise. Labels always store the exact value.
+pub(crate) trait Dist: Copy + Ord {
+    fn narrow(d: u128) -> Self;
+    fn plus(self, w: u64) -> Option<Self>;
+    fn wide(self) -> u128;
+}
+
+impl Dist for u64 {
+    #[inline]
+    fn narrow(d: u128) -> u64 {
+        debug_assert!(d <= u64::MAX as u128, "distance bound violated");
+        d as u64
+    }
+    #[inline]
+    fn plus(self, w: u64) -> Option<u64> {
+        self.checked_add(w)
+    }
+    #[inline]
+    fn wide(self) -> u128 {
+        self as u128
+    }
+}
+
+impl Dist for u128 {
+    #[inline]
+    fn narrow(d: u128) -> u128 {
+        d
+    }
+    #[inline]
+    fn plus(self, w: u64) -> Option<u128> {
+        self.checked_add(w as u128)
+    }
+    #[inline]
+    fn wide(self) -> u128 {
+        self
+    }
+}
+
+pub(crate) type Heap<D, K> = BinaryHeap<Reverse<(D, K, Handle)>>;
+
+/// Full Dijkstra over dense arrays. Stops early once `stop_at` is settled. With
+/// `compute_ranks` the lineage's ID-rank table is built when missing (`O(n log n)`, cached);
+/// otherwise ties fall back to string comparison when no table covers the version.
 pub(crate) fn dijkstra_dense(
+    snapshot: &Snapshot,
+    source: Handle,
+    stop_at: Option<Handle>,
+    compute_ranks: bool,
+    work: &mut Work,
+) -> Result<Vec<Label>> {
+    let state = snapshot.state();
+    let narrow = state.distances_fit_u64();
+    match snapshot.tie_ranks(compute_ranks) {
+        Some(ranks) => {
+            let tie = ByRank(&ranks);
+            if narrow {
+                dijkstra_with::<u64, _>(state, &tie, source, stop_at, work)
+            } else {
+                dijkstra_with::<u128, _>(state, &tie, source, stop_at, work)
+            }
+        }
+        None => {
+            let names = snapshot.names();
+            let tie = ByName(&names);
+            if narrow {
+                dijkstra_with::<u64, _>(state, &tie, source, stop_at, work)
+            } else {
+                dijkstra_with::<u128, _>(state, &tie, source, stop_at, work)
+            }
+        }
+    }
+}
+
+pub(crate) fn dijkstra_with<D: Dist, T: TieOrder>(
     state: &GraphState,
-    names: &NamesView,
+    tie: &T,
     source: Handle,
     stop_at: Option<Handle>,
     work: &mut Work,
 ) -> Result<Vec<Label>> {
     let mut labels = vec![Label::vacant(); state.bound];
     labels[source as usize] = Label::new(0, NO_HANDLE)?;
-    let mut heap: Heap<'_> = BinaryHeap::new();
-    heap.push(Reverse((0, names.get(source), source)));
+    let mut heap: Heap<D, T::Key> = BinaryHeap::new();
+    heap.push(Reverse((D::narrow(0), tie.key(source), source)));
     work.heap_pushes += 1;
     while let Some(Reverse((d, _, x))) = heap.pop() {
         work.heap_pops += 1;
-        if labels[x as usize].dist() != d {
+        if labels[x as usize].dist() != d.wide() {
             continue; // stale entry: the label improved after this push
         }
         if stop_at == Some(x) {
@@ -158,14 +259,12 @@ pub(crate) fn dijkstra_dense(
         let out = state.out(x);
         work.scanned_edges += out.len() as u64;
         for a in out {
-            let nd = d
-                .checked_add(a.weight() as u128)
-                .ok_or(Error::Overflow("distance"))?;
+            let nd = d.plus(a.weight()).ok_or(Error::Overflow("distance"))?;
             let slot = &mut labels[a.node as usize];
-            if slot.is_vacant() || nd < slot.dist() {
-                *slot = Label::new(nd, x)?;
+            if slot.is_vacant() || nd.wide() < slot.dist() {
+                *slot = Label::new(nd.wide(), x)?;
                 work.successful_relaxations += 1;
-                heap.push(Reverse((nd, names.get(a.node), a.node)));
+                heap.push(Reverse((nd, tie.key(a.node), a.node)));
                 work.heap_pushes += 1;
             }
         }
@@ -183,7 +282,8 @@ pub fn shortest_path(
     let s = snapshot.resolve(source)?;
     let t = snapshot.resolve(target)?;
     let names = snapshot.names();
-    let labels = dijkstra_dense(snapshot.state(), &names, s, Some(t), &mut Work::default())?;
+    // A single-pair query may settle only a few nodes: never pay for a rank table here.
+    let labels = dijkstra_dense(snapshot, s, Some(t), false, &mut Work::default())?;
     if labels[t as usize].is_vacant() {
         return Ok(None);
     }
