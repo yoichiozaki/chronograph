@@ -53,6 +53,10 @@ extend-exclude = ["acceptance"]
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF"]
 
+[tool.ruff.lint.per-file-ignores]
+# Report generators emit typographic multiplication signs and en dashes on purpose.
+"scripts/bench_report.py" = ["RUF001"]
+
 [tool.mypy]
 strict = true
 python_version = "3.11"

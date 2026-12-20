@@ -1,0 +1,86 @@
+//! Counting global allocator for live/peak heap bytes in the benchmark process.
+//!
+//! This is the only `unsafe` code in the workspace. It is confined to the benchmark binary
+//! (never part of the library or the Python wheel), forwards every call unchanged to the
+//! system allocator and only updates atomic counters. Audit notes: the `GlobalAlloc` contract
+//! is upheld because all pointer/layout arguments are passed through verbatim to `System`,
+//! which implements the same contract; the counters never touch the allocated memory.
+#![allow(unsafe_code)]
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+pub struct Counting;
+
+static LIVE: AtomicUsize = AtomicUsize::new(0);
+static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+fn grow(bytes: usize) {
+    let now = LIVE.fetch_add(bytes, Relaxed) + bytes;
+    PEAK.fetch_max(now, Relaxed);
+}
+
+// SAFETY: every method delegates to `System` with the caller's arguments unchanged; see the
+// module documentation.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: forwarded verbatim; the caller upholds `GlobalAlloc::alloc`'s contract.
+        let p = unsafe { System.alloc(layout) };
+        if !p.is_null() {
+            grow(layout.size());
+        }
+        p
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: as above.
+        let p = unsafe { System.alloc_zeroed(layout) };
+        if !p.is_null() {
+            grow(layout.size());
+        }
+        p
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: `ptr` was returned by this allocator (i.e. by `System`) with `layout`.
+        unsafe { System.dealloc(ptr, layout) };
+        LIVE.fetch_sub(layout.size(), Relaxed);
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        // SAFETY: forwarded verbatim; the caller upholds `GlobalAlloc::realloc`'s contract.
+        let p = unsafe { System.realloc(ptr, layout, new_size) };
+        if !p.is_null() {
+            LIVE.fetch_sub(layout.size(), Relaxed);
+            grow(new_size);
+        }
+        p
+    }
+}
+
+/// Currently allocated heap bytes (requested sizes, excluding allocator overhead).
+pub fn live() -> usize {
+    LIVE.load(Relaxed)
+}
+
+/// Peak of [`live`] since the last [`reset_peak`].
+pub fn peak() -> usize {
+    PEAK.load(Relaxed)
+}
+
+pub fn reset_peak() {
+    PEAK.store(LIVE.load(Relaxed), Relaxed);
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn counts_allocations_and_frees() {
+        // Only meaningful when the counting allocator is the global allocator (bench binary).
+        let before = super::live();
+        let v: Vec<u8> = Vec::with_capacity(1 << 20);
+        assert!(super::live() >= before + (1 << 20));
+        drop(v);
+        assert!(super::live() < before + (1 << 20));
+    }
+}

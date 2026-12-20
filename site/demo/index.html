@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Chronograph demo — branches, diffs and incremental shortest paths</title>
+  <link rel="stylesheet" href="../assets/style.css">
+  <link rel="stylesheet" href="demo.css">
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="../index.html">Chronograph</a>
+  <nav><a href="../index.html">Overview</a><a href="../docs/semantics.html">Semantics</a><a href="../docs/algorithms.html">Algorithms</a><a href="../docs/performance.html">Performance</a><a href="../rustdoc/chronograph_core/index.html">Rust API</a><a href="https://github.com/yoichiozaki/chronograph">GitHub</a></nav>
+</header>
+<main class="demo">
+  <section class="intro">
+    <h1>Interactive demo</h1>
+    <p>Each scenario was computed by the real library when this site was built (see the footer).
+      Pick a version on the left: the graph shows distances from the source, nodes are coloured by
+      how their distance changed relative to the baseline, and the panel lists the index mode, its
+      work counters and the structural diff. Click a node to highlight its shortest path.</p>
+    <label>Scenario <select id="scenario"></select></label>
+  </section>
+  <section class="layout">
+    <aside class="versions"><h2>Versions</h2><ol id="versions"></ol>
+      <div class="legend">
+        <span><i class="dot better"></i>shorter than baseline</span>
+        <span><i class="dot worse"></i>longer / unreachable</span>
+        <span><i class="dot same"></i>unchanged</span>
+        <span><i class="line added"></i>added edge</span>
+        <span><i class="line removed"></i>removed edge</span>
+        <span><i class="line path"></i>selected path</span>
+      </div>
+    </aside>
+    <figure class="canvas"><svg id="graph" viewBox="0 0 1000 720" role="img" aria-label="graph"></svg>
+      <figcaption id="caption"></figcaption></figure>
+    <aside class="panel" id="panel"></aside>
+  </section>
+  <section id="connectivity"></section>
+</main>
+<footer class="foot" id="provenance"></footer>
+<script src="demo.js"></script>
+</body>
+</html>

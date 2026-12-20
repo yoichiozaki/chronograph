@@ -4,7 +4,6 @@
 # Local evidence, benchmark raw data, scratch builds
 /build/
 /dist/
-/site/
 
 # Python
 __pycache__/

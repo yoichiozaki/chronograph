@@ -589,6 +589,166 @@ def profile_dist(r: Runner, pythons: Sequence[str]) -> None:
     )
 
 
+def campaign_counts(output: str) -> dict[str, int]:
+    counts = cargo_test_counts(output)
+    for m in re.finditer(
+        r"\[campaign\] (\w+): seed=\d+ histories_run=(\d+) edits=(\d+) failing_edits=(\d+) commits=(\d+)", output
+    ):
+        prefix = "directed" if m.group(1).startswith("directed") else "undirected"
+        counts[f"{prefix}_histories"] = int(m.group(2))
+        counts[f"{prefix}_edits"] = int(m.group(3))
+        counts[f"{prefix}_commits"] = int(m.group(5))
+    return counts
+
+
+def coverage_check(path: Path, threshold: float) -> tuple[bool, str]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    totals = data["data"][0]["totals"]["lines"]
+    pct = float(totals["percent"])
+    return (
+        pct >= threshold,
+        f"line coverage {pct:.2f}% ({totals['covered']}/{totals['count']} lines), threshold {threshold}%",
+    )
+
+
+COPYLEFT = re.compile(r"\b(A?GPL|LGPL|SSPL|EUPL|MPL)\b")
+
+
+def license_inventory(r: Runner) -> tuple[bool, str]:
+    proc = subprocess.run(
+        ["cargo", "metadata", "--format-version", "1", "--locked"],
+        cwd=ROOT,
+        env=r.env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return False, proc.stderr
+    meta = json.loads(proc.stdout)
+    rows = sorted(
+        {(p["name"], p["version"], p.get("license") or "UNKNOWN") for p in meta["packages"] if p.get("source")}
+    )
+    (r.out_dir / "licenses-cargo.json").write_text(json.dumps(rows, indent=1), encoding="utf-8")
+    flagged = [row for row in rows if row[2] == "UNKNOWN" or COPYLEFT.search(row[2])]
+    lines = [f"{n} {v}: {lic}" for n, v, lic in rows]
+    note = f"{len(rows)} third-party crates; flagged (unknown or copyleft): {flagged or 'none'}"
+    return not flagged, note + "\n" + "\n".join(lines)
+
+
+def ffi_pass(r: Runner) -> None:
+    tmp = Path(tempfile.mkdtemp(prefix="chronograph ffi "))
+    if r.run("FFI: build wheel (isolated)", ["uv", "build", "--wheel", "--out-dir", tmp / "dist"]).status != "PASS":
+        return
+    wheel = next((tmp / "dist").glob("*.whl"))
+    venv = tmp / "venv"
+    py = venv_python(venv)
+    r.run("FFI: fresh venv", ["uv", "venv", "--python", f"{sys.version_info.major}.{sys.version_info.minor}", venv])
+    r.run("FFI: install wheel", ["uv", "pip", "install", "--python", py, wheel])
+    outside = tmp / "outside"
+    outside.mkdir()
+    r.run(
+        "FFI: API tests (installed)",
+        [py, "-I", ROOT / "tests" / "python" / "test_api.py"],
+        cwd=outside,
+        parse=unittest_counts,
+    )
+    r.run(
+        "FFI: acceptance (installed, -I)",
+        [py, "-I", ROOT / "acceptance" / "test_public.py"],
+        cwd=outside,
+        parse=unittest_counts,
+    )
+
+
+def profile_full(r: Runner) -> None:
+    profile_quick(r)
+    r.run(
+        "release-mode test suite (incl. full-size stress subprocesses)",
+        ["cargo", "test", "--release", "--locked"],
+        parse=cargo_test_counts,
+    )
+    doc_env = dict(r.env, RUSTDOCFLAGS="-D warnings")
+    r.run(
+        "rustdoc -D warnings",
+        ["cargo", "doc", "--no-deps", "--locked", "-p", "chronograph-core", "-p", "chronograph-ext-example"],
+        env=doc_env,
+    )
+    r.run(
+        "doc tests",
+        ["cargo", "test", "--doc", "--locked", "-p", "chronograph-core", "-p", "chronograph-ext-example"],
+        parse=cargo_test_counts,
+    )
+    camp_env = dict(r.env, CHRONOGRAPH_PROPTEST_CASES="1000", CHRONOGRAPH_PROPTEST_SEED="20261220")
+    r.run(
+        "property campaign (1,000 directed + 1,000 undirected histories)",
+        [
+            "cargo",
+            "test",
+            "--release",
+            "--locked",
+            "-p",
+            "chronograph-core",
+            "--test",
+            "properties",
+            "--",
+            "--nocapture",
+        ],
+        env=camp_env,
+        parse=campaign_counts,
+    )
+    r.run("mutation controls (disposable copy)", [sys.executable, ROOT / "scripts" / "mutation_controls.py"])
+    ffi_pass(r)
+    run_id = f"verify-smoke-{r.out_dir.name}"
+    if (
+        r.run(
+            "benchmark smoke (6 process repetitions)",
+            [sys.executable, ROOT / "scripts" / "bench.py", "--profile", "smoke", "--run-id", run_id],
+        ).status
+        == "PASS"
+    ):
+        r.run(
+            "benchmark smoke report",
+            [sys.executable, ROOT / "scripts" / "bench_report.py", ROOT / "build" / "bench" / run_id],
+        )
+    cov_json = r.out_dir / "coverage-core.json"
+    cov = r.run(
+        "line coverage of chronograph-core (cargo-llvm-cov)",
+        [
+            "cargo",
+            "llvm-cov",
+            "--locked",
+            "-p",
+            "chronograph-core",
+            "--json",
+            "--summary-only",
+            "--output-path",
+            cov_json,
+        ],
+    )
+    if cov.status == "PASS":
+        r.check("core line coverage >= 90%", lambda: coverage_check(cov_json, 90.0))
+    r.run("dependency advisories (cargo audit)", ["cargo", "audit", "--deny", "warnings"])
+    r.check("dependency license inventory (no unknown/copyleft crates)", lambda: license_inventory(r))
+
+
+def profile_bench(r: Runner, with_target: bool) -> None:
+    for profile in ("smoke", "standard", *(("target",) if with_target else ())):
+        run_id = f"{profile}-{r.out_dir.name}"
+        if (
+            r.run(
+                f"benchmark {profile}",
+                [sys.executable, ROOT / "scripts" / "bench.py", "--profile", profile, "--run-id", run_id],
+                timeout=8 * 3600,
+            ).status
+            == "PASS"
+        ):
+            r.run(
+                f"benchmark {profile} report",
+                [sys.executable, ROOT / "scripts" / "bench_report.py", ROOT / "build" / "bench" / run_id],
+            )
+
+
 PROFILES = ("quick", "full", "dist", "bench")
 
 
@@ -609,8 +769,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         profile_quick(runner)
     elif args.profile == "dist":
         profile_dist(runner, [p for p in args.pythons.split(",") if p])
+    elif args.profile == "full":
+        profile_full(runner)
     else:
-        runner.skip(args.profile, "profile not implemented yet", mandatory=True)
+        profile_bench(runner, args.with_target)
     return runner.finish()
 
 

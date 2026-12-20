@@ -1,3 +1,715 @@
+//! Release-mode benchmark harness for chronograph (one method per process).
+//!
+//! ```text
+//! chronograph-bench run --profile standard --workload ring --method C --family stream --rep 1
+//!        [--kind sssp|conn] [--seed N] [--scenarios K] [--retain-limit K] [--verify all|sample|none]
+//!        [--cohorts local,delete]
+//! chronograph-bench export --profile smoke --workload ring --kind sssp --out plan.json
+//! ```
+//!
+//! Methods: A = conventional independent adjacency copy + fresh Dijkstra/BFS; B = persistent
+//! branch + fresh index build; C = persistent branch + incremental `at()` (true rebuilds when
+//! unsupported). Families: `stream` (one live scenario at a time) and `retain` (all siblings of
+//! a cohort kept alive). Timed blocks contain no printing; every query result is consumed
+//! through `black_box`. Verification against an independent oracle runs outside timed blocks.
+//! Output: one JSON document on stdout (`schema = chronograph-bench/1`).
+
+mod conventional;
+mod memory;
+mod workload;
+
+use std::hint::black_box;
+use std::time::Instant;
+
+use chronograph_core::{Components, Graph, ShortestPaths, Snapshot};
+use serde_json::{Value, json};
+
+use conventional::{Conventional, Oracle, UNREACHABLE};
+use workload::{BaseGraph, Edit, PROFILES, Profile, Rng, Scenario};
+
+#[global_allocator]
+static ALLOC: memory::Counting = memory::Counting;
+
+const PROBES: usize = 64;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Family {
+    Stream,
+    Retain,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    Sssp,
+    Conn,
+}
+
+struct Args {
+    command: String,
+    profile: Profile,
+    workload: String,
+    method: char,
+    family: Family,
+    kind: Kind,
+    rep: u64,
+    seed: u64,
+    scenarios: Option<usize>,
+    retain_limit: Option<usize>,
+    verify: String,
+    cohorts: Option<Vec<String>>,
+    out: Option<String>,
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut it = std::env::args().skip(1);
+    let command = it.next().ok_or("missing command (run | export)")?;
+    let mut a = Args {
+        command,
+        profile: PROFILES[0],
+        workload: "ring".into(),
+        method: 'C',
+        family: Family::Stream,
+        kind: Kind::Sssp,
+        rep: 0,
+        seed: 20261220,
+        scenarios: None,
+        retain_limit: None,
+        verify: "all".into(),
+        cohorts: None,
+        out: None,
+    };
+    while let Some(flag) = it.next() {
+        let val = it.next().ok_or(format!("missing value for {flag}"))?;
+        match flag.as_str() {
+            "--profile" => {
+                a.profile = *PROFILES
+                    .iter()
+                    .find(|p| p.name == val)
+                    .ok_or(format!("unknown profile {val}"))?
+            }
+            "--workload" => {
+                if !workload::WORKLOADS.contains(&val.as_str()) {
+                    return Err(format!("unknown workload {val}"));
+                }
+                a.workload = val
+            }
+            "--method" => {
+                a.method = val
+                    .chars()
+                    .next()
+                    .filter(|c| "ABC".contains(*c))
+                    .ok_or("method must be A, B or C")?
+            }
+            "--family" => {
+                a.family = match val.as_str() {
+                    "stream" => Family::Stream,
+                    "retain" => Family::Retain,
+                    _ => return Err("family must be stream or retain".into()),
+                }
+            }
+            "--kind" => {
+                a.kind = match val.as_str() {
+                    "sssp" => Kind::Sssp,
+                    "conn" => Kind::Conn,
+                    _ => return Err("kind must be sssp or conn".into()),
+                }
+            }
+            "--rep" => a.rep = val.parse().map_err(|e| format!("--rep: {e}"))?,
+            "--seed" => a.seed = val.parse().map_err(|e| format!("--seed: {e}"))?,
+            "--scenarios" => {
+                a.scenarios = Some(val.parse().map_err(|e| format!("--scenarios: {e}"))?)
+            }
+            "--retain-limit" => {
+                a.retain_limit = Some(val.parse().map_err(|e| format!("--retain-limit: {e}"))?)
+            }
+            "--verify" => a.verify = val,
+            "--cohorts" => a.cohorts = Some(val.split(',').map(str::to_string).collect()),
+            "--out" => a.out = Some(val),
+            other => return Err(format!("unknown flag {other}")),
+        }
+    }
+    Ok(a)
+}
+
+fn ns(t: Instant) -> u64 {
+    t.elapsed().as_nanos() as u64
+}
+
+/// Names for the base graph and pre-resolved edit names (generated outside timed blocks).
+struct Named {
+    nodes: Vec<String>,
+}
+
+impl Named {
+    fn new(n: usize) -> Self {
+        Named {
+            nodes: (0..n as u32).map(workload::node_name).collect(),
+        }
+    }
+
+    fn of(&self, i: u32) -> &str {
+        &self.nodes[i as usize]
+    }
+}
+
+fn apply_lib(g: &mut Graph, names: &Named, e: &Edit) {
+    let r = match *e {
+        Edit::Add(u, v, w) => g.add_edge(names.of(u), names.of(v), w),
+        Edit::Remove(u, v) => g.remove_edge(names.of(u), names.of(v)),
+        Edit::Set(u, v, w) => g.set_weight(names.of(u), names.of(v), w),
+    };
+    r.expect("generated edits are valid");
+}
+
+fn probes(n: usize, seed: u64) -> Vec<u32> {
+    let mut rng = Rng::new(seed, 77, 0);
+    (0..PROBES).map(|_| rng.below(n as u64) as u32).collect()
+}
+
+fn verify_indices(n: usize, mode: &str, seed: u64, scenario: usize) -> Vec<u32> {
+    match mode {
+        "all" => (0..n as u32).collect(),
+        "sample" => {
+            let mut rng = Rng::new(seed, 555, scenario as u64);
+            (0..2000.min(n))
+                .map(|_| rng.below(n as u64) as u32)
+                .collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Setup shared by all methods for one process.
+struct Setup {
+    graph: BaseGraph,
+    oracle: Oracle,
+    names: Named,
+    probes: Vec<u32>,
+}
+
+enum Base {
+    A {
+        conv: Conventional,
+        dist: Vec<u64>,
+        labels: Vec<u32>,
+    },
+    Lib {
+        snap: Snapshot,
+        paths: Option<ShortestPaths>,
+        comps: Option<Components>,
+    },
+}
+
+fn build_base(a: &Args, s: &Setup) -> (Base, Value) {
+    let g = &s.graph;
+    let live0 = memory::live();
+    match a.method {
+        'A' => {
+            let t = Instant::now();
+            let conv = Conventional::from_base(g);
+            let ingest = ns(t);
+            let t = Instant::now();
+            let (dist, labels) = match a.kind {
+                Kind::Sssp => (conv.dijkstra(g.source), Vec::new()),
+                Kind::Conn => (Vec::new(), conv.components().0),
+            };
+            let first = ns(t);
+            let setup = json!({"ingest_ns": ingest, "first_index_ns": first, "base_live_bytes": memory::live() - live0});
+            (Base::A { conv, dist, labels }, setup)
+        }
+        _ => {
+            let edges: Vec<(&str, &str, u64)> = g
+                .edges
+                .iter()
+                .map(|&(u, v, w)| (s.names.of(u), s.names.of(v), w))
+                .collect();
+            let t = Instant::now();
+            let mut graph = Graph::new(g.directed);
+            graph.add_nodes(&s.names.nodes).expect("unique names");
+            let nodes_ns = ns(t);
+            let t = Instant::now();
+            graph.add_edges(edges).expect("unique edges");
+            let edges_ns = ns(t);
+            let t = Instant::now();
+            let snap = graph.commit("base");
+            let commit_ns = ns(t);
+            drop(graph);
+            let t = Instant::now();
+            let (paths, comps) = match a.kind {
+                Kind::Sssp => (
+                    Some(ShortestPaths::build(&snap, s.names.of(g.source)).unwrap()),
+                    None,
+                ),
+                Kind::Conn => (None, Some(Components::build(&snap).unwrap())),
+            };
+            let first = ns(t);
+            let setup = json!({
+                "ingest_ns": nodes_ns + edges_ns + commit_ns,
+                "ingest_nodes_ns": nodes_ns, "ingest_edges_ns": edges_ns, "ingest_commit_ns": commit_ns,
+                "first_index_ns": first,
+                "base_live_bytes": memory::live() - live0,
+            });
+            (Base::Lib { snap, paths, comps }, setup)
+        }
+    }
+}
+
+/// Live result of one scenario (kept for the retain family).
+enum Live {
+    /// The adjacency copy is held only so retained-memory measurements include it.
+    A {
+        _adjacency: Conventional,
+        dist: Vec<u64>,
+        labels: Vec<u32>,
+    },
+    Lib(Snapshot, Option<ShortestPaths>, Option<Components>),
+}
+
+struct Outcome {
+    live: Live,
+    record: serde_json::Map<String, Value>,
+}
+
+fn run_scenario(a: &Args, s: &Setup, base: &Base, sc: &Scenario) -> Outcome {
+    let mut rec = serde_json::Map::new();
+    let source = s.graph.source;
+    let (branch_ns, edit_ns, commit_ns, index_ns, probe_ns, mat_ns, live);
+    match base {
+        Base::A {
+            conv,
+            dist: base_dist,
+            labels: base_labels,
+        } => {
+            let t = Instant::now();
+            let mut c = conv.clone();
+            branch_ns = ns(t);
+            let t = Instant::now();
+            for e in sc.edits() {
+                c.apply(e);
+            }
+            edit_ns = ns(t);
+            commit_ns = 0;
+            let t = Instant::now();
+            let (dist, labels) = match a.kind {
+                Kind::Sssp => (c.dijkstra(source), Vec::new()),
+                Kind::Conn => (Vec::new(), c.components().0),
+            };
+            index_ns = ns(t);
+            let t = Instant::now();
+            let mut acc = 0u64;
+            for (i, &p) in s.probes.iter().enumerate() {
+                acc = acc.wrapping_add(match a.kind {
+                    Kind::Sssp => dist[p as usize],
+                    Kind::Conn => {
+                        let q = s.probes[(i + 1) % PROBES];
+                        (labels[p as usize] == labels[q as usize]) as u64
+                    }
+                });
+            }
+            black_box(acc);
+            probe_ns = ns(t);
+            let t = Instant::now();
+            let changed = match a.kind {
+                Kind::Sssp => dist.iter().zip(base_dist).filter(|(x, y)| x != y).count(),
+                Kind::Conn => labels
+                    .iter()
+                    .zip(base_labels)
+                    .filter(|(x, y)| x != y)
+                    .count(),
+            };
+            black_box(changed);
+            mat_ns = ns(t);
+            live = Live::A {
+                _adjacency: c,
+                dist,
+                labels,
+            };
+        }
+        Base::Lib {
+            snap: base_snap,
+            paths: base_paths,
+            comps: base_comps,
+        } => {
+            let t = Instant::now();
+            let mut g = base_snap.branch();
+            branch_ns = ns(t);
+            let (mut e_ns, mut c_ns) = (0u64, 0u64);
+            let mut snap = None;
+            for commit in &sc.commits {
+                let t = Instant::now();
+                for e in commit {
+                    apply_lib(&mut g, &s.names, e);
+                }
+                e_ns += ns(t);
+                let t = Instant::now();
+                snap = Some(g.commit(""));
+                c_ns += ns(t);
+            }
+            edit_ns = e_ns;
+            commit_ns = c_ns;
+            let snap = snap.unwrap_or_else(|| g.commit(""));
+            drop(g);
+            let t = Instant::now();
+            let (paths, comps) = match (a.kind, a.method) {
+                (Kind::Sssp, 'B') => (
+                    Some(ShortestPaths::build(&snap, s.names.of(source)).unwrap()),
+                    None,
+                ),
+                (Kind::Sssp, _) => (Some(base_paths.as_ref().unwrap().at(&snap).unwrap()), None),
+                (Kind::Conn, 'B') => (None, Some(Components::build(&snap).unwrap())),
+                (Kind::Conn, _) => (None, Some(base_comps.as_ref().unwrap().at(&snap).unwrap())),
+            };
+            index_ns = ns(t);
+            let t = Instant::now();
+            let mut acc = 0u128;
+            for (i, &p) in s.probes.iter().enumerate() {
+                acc = acc.wrapping_add(match (&paths, &comps) {
+                    (Some(pp), _) => pp.distance_to(s.names.of(p)).unwrap().unwrap_or(u128::MAX),
+                    (_, Some(cc)) => cc
+                        .connected(s.names.of(p), s.names.of(s.probes[(i + 1) % PROBES]))
+                        .unwrap() as u128,
+                    _ => unreachable!(),
+                });
+            }
+            black_box(acc);
+            probe_ns = ns(t);
+            let t = Instant::now();
+            let changed = match (&paths, &comps) {
+                (Some(pp), _) => pp.diff(base_paths.as_ref().unwrap()).unwrap().len(),
+                (_, Some(cc)) => cc.component_count(),
+                _ => unreachable!(),
+            };
+            black_box(changed);
+            mat_ns = ns(t);
+            if let Some(pp) = &paths {
+                let st = pp.stats();
+                rec.insert("mode".into(), json!(st.mode.as_str()));
+                rec.insert("reason".into(), json!(st.reason));
+                rec.insert("version_steps".into(), json!(st.version_steps));
+                rec.insert("changed_labels".into(), json!(st.changed_labels));
+                rec.insert("scanned_edges".into(), json!(st.scanned_edges));
+                rec.insert("heap_pushes".into(), json!(st.heap_pushes));
+                rec.insert("heap_pops".into(), json!(st.heap_pops));
+                rec.insert("copied_blocks".into(), json!(st.copied_blocks));
+            }
+            if let Some(cc) = &comps {
+                let st = cc.stats();
+                rec.insert("mode".into(), json!(st.mode.as_str()));
+                rec.insert("reason".into(), json!(st.reason));
+                rec.insert("unions".into(), json!(st.unions));
+                rec.insert("scanned_edges".into(), json!(st.scanned_edges));
+                rec.insert("copied_blocks".into(), json!(st.copied_blocks));
+            }
+            live = Live::Lib(snap, paths, comps);
+        }
+    }
+    for (k, v) in [
+        ("branch_ns", branch_ns),
+        ("edit_ns", edit_ns),
+        ("commit_ns", commit_ns),
+        ("index_ns", index_ns),
+        ("probe_ns", probe_ns),
+        ("materialize_ns", mat_ns),
+        (
+            "branch_to_probe_ns",
+            branch_ns + edit_ns + commit_ns + index_ns + probe_ns,
+        ),
+    ] {
+        rec.insert(k.into(), json!(v));
+    }
+    rec.insert("edits".into(), json!(sc.edits().count()));
+    rec.insert("commits".into(), json!(sc.commits.len()));
+    Outcome { live, record: rec }
+}
+
+/// Compares a scenario result with the oracle (outside timed blocks).
+fn verify(
+    a: &Args,
+    s: &Setup,
+    sc: &Scenario,
+    idx: usize,
+    live: &Live,
+    base_oracle: &[u64],
+    rec: &mut serde_json::Map<String, Value>,
+) {
+    let check = verify_indices(s.graph.n, &a.verify, a.seed, idx);
+    let mut mismatches = 0u64;
+    match a.kind {
+        Kind::Sssp => {
+            let expect = s.oracle.distances(sc, s.graph.source);
+            let improved = expect
+                .iter()
+                .zip(base_oracle)
+                .filter(|(x, y)| x < y)
+                .count();
+            let changed = expect
+                .iter()
+                .zip(base_oracle)
+                .filter(|(x, y)| x != y)
+                .count();
+            rec.insert("improved".into(), json!(improved));
+            rec.insert("changed".into(), json!(changed));
+            rec.insert(
+                "affected_fraction".into(),
+                json!(changed as f64 / s.graph.n as f64),
+            );
+            for &i in &check {
+                let want = expect[i as usize];
+                let got = match live {
+                    Live::A { dist, .. } => dist[i as usize],
+                    Live::Lib(_, Some(p), _) => match p.distance_to(s.names.of(i)).unwrap() {
+                        Some(d) => u64::try_from(d).unwrap_or(UNREACHABLE - 1),
+                        None => UNREACHABLE,
+                    },
+                    _ => unreachable!(),
+                };
+                mismatches += (got != want) as u64;
+            }
+        }
+        Kind::Conn => {
+            let (reps, count) = s.oracle.components(sc);
+            match live {
+                Live::A { labels, .. } => {
+                    mismatches += check
+                        .iter()
+                        .filter(|&&i| labels[i as usize] != reps[i as usize])
+                        .count() as u64;
+                }
+                Live::Lib(_, _, Some(c)) => {
+                    mismatches += (c.component_count() != count) as u64;
+                    for &i in &check {
+                        mismatches += (!c
+                            .connected(s.names.of(i), s.names.of(reps[i as usize]))
+                            .unwrap()) as u64;
+                    }
+                }
+                _ => unreachable!(),
+            }
+            rec.insert("components".into(), json!(count));
+        }
+    }
+    rec.insert("verified_vertices".into(), json!(check.len()));
+    rec.insert("mismatches".into(), json!(mismatches));
+}
+
+fn sharing(base: &Base, live: &Live) -> Value {
+    match (base, live) {
+        (Base::Lib { snap, paths, .. }, Live::Lib(s, p, _)) => {
+            let st = s.storage_sharing(snap);
+            let labels = match (p, paths) {
+                (Some(p), Some(bp)) => {
+                    let r = p.label_sharing(bp);
+                    json!({"leaves": r.leaves, "shared_leaves": r.shared_leaves})
+                }
+                _ => Value::Null,
+            };
+            json!({
+                "graph_leaves": st.leaves, "graph_shared_leaves": st.shared_leaves,
+                "buckets": st.buckets, "shared_buckets": st.shared_buckets, "labels": labels,
+            })
+        }
+        _ => Value::Null,
+    }
+}
+
+fn run(a: &Args) -> Value {
+    let p = a.profile;
+    let directed = a.kind == Kind::Sssp;
+    let t = Instant::now();
+    let graph = workload::generate(&a.workload, p.vertices, p.edges, a.seed, directed);
+    let tree = workload::shortest_path_tree(&graph);
+    let siblings = a.scenarios.unwrap_or(p.siblings);
+    let cohort_names: Vec<String> = a.cohorts.clone().unwrap_or_else(|| match a.kind {
+        Kind::Sssp => workload::SSSP_COHORTS
+            .iter()
+            .map(|c| c.to_string())
+            .collect(),
+        Kind::Conn => workload::CONN_COHORTS
+            .iter()
+            .map(|c| c.to_string())
+            .collect(),
+    });
+    let plans: Vec<(String, Vec<Scenario>)> = cohort_names
+        .iter()
+        .map(|c| {
+            let plan = match a.kind {
+                Kind::Sssp => workload::sssp_plan(&graph, &tree, c, siblings, p.edits, a.seed),
+                Kind::Conn => workload::conn_plan(&graph, c, siblings, p.edits, a.seed),
+            };
+            (c.clone(), plan)
+        })
+        .collect();
+    let reachable = tree.dist.iter().filter(|d| d.is_some()).count();
+    let setup_data = Setup {
+        oracle: Oracle::new(&graph),
+        names: Named::new(graph.n),
+        probes: probes(graph.n, a.seed),
+        graph,
+    };
+    let generation_ns = ns(t);
+    let base_oracle = match a.kind {
+        Kind::Sssp => setup_data
+            .oracle
+            .distances(&Scenario::default(), setup_data.graph.source),
+        Kind::Conn => Vec::new(),
+    };
+    let live_before_setup = memory::live();
+    let (base, setup) = build_base(a, &setup_data);
+    let live_after_setup = memory::live();
+    let mut cohorts = Vec::new();
+    let retain_cap = a.retain_limit.unwrap_or(usize::MAX);
+    for (name, plan) in &plans {
+        let mut records = Vec::new();
+        let live_before = memory::live();
+        memory::reset_peak();
+        let mut kept: Vec<Live> = Vec::new();
+        let mut sharing_samples = Vec::new();
+        for (i, sc) in plan.iter().enumerate() {
+            if a.family == Family::Retain && i >= retain_cap {
+                break;
+            }
+            let Outcome { live, mut record } = run_scenario(a, &setup_data, &base, sc);
+            verify(a, &setup_data, sc, i, &live, &base_oracle, &mut record);
+            match a.family {
+                Family::Stream => {
+                    let t = Instant::now();
+                    drop(live);
+                    record.insert("drop_ns".into(), json!(ns(t)));
+                }
+                Family::Retain => {
+                    if sharing_samples.len() < 3 {
+                        sharing_samples.push(sharing(&base, &live));
+                    }
+                    kept.push(live);
+                }
+            }
+            records.push(Value::Object(record));
+        }
+        let live_retained = memory::live();
+        let peak = memory::peak();
+        let retained = kept.len();
+        let t = Instant::now();
+        drop(kept);
+        let drop_all_ns = ns(t);
+        let live_after = memory::live();
+        cohorts.push(json!({
+            "cohort": name,
+            "scenarios": records.len(),
+            "records": records,
+            "memory": {
+                "live_before": live_before,
+                "peak_during": peak,
+                "peak_delta": peak - live_before,
+                "retained": retained,
+                "live_with_retained": live_retained,
+                "bytes_per_retained_sibling": if retained > 0 { (live_retained - live_before) as f64 / retained as f64 } else { 0.0 },
+                "drop_all_ns": drop_all_ns,
+                "live_after_drop": live_after,
+                "leaked_after_drop": live_after as i64 - live_before as i64,
+            },
+            "sharing_samples": sharing_samples,
+        }));
+    }
+    json!({
+        "schema": "chronograph-bench/1",
+        "generator": workload::GENERATOR_VERSION,
+        "chronograph_core": chronograph_core::VERSION,
+        "profile": p.name,
+        "workload": a.workload,
+        "kind": match a.kind { Kind::Sssp => "sssp", Kind::Conn => "conn" },
+        "method": a.method.to_string(),
+        "family": match a.family { Family::Stream => "stream", Family::Retain => "retain" },
+        "rep": a.rep,
+        "seed": a.seed,
+        "verify": a.verify,
+        "graph": {
+            "vertices": setup_data.graph.n,
+            "edges": setup_data.graph.edges.len(),
+            "directed": setup_data.graph.directed,
+            "reachable_from_source": reachable,
+            "edits_per_scenario": p.edits,
+            "siblings": siblings,
+        },
+        "generation_ns": generation_ns,
+        "setup": setup,
+        "memory": {
+            "live_before_setup": live_before_setup,
+            "live_after_setup": live_after_setup,
+            "process_live_peak": memory::peak(),
+        },
+        "cohorts": cohorts,
+        "unit_note": "times in nanoseconds; memory in bytes requested from the allocator (excludes allocator overhead)",
+    })
+}
+
+/// Writes the workload and plans as JSON (indices; node i is named `v` + 7-digit index).
+fn export(a: &Args) -> Value {
+    let p = a.profile;
+    let directed = a.kind == Kind::Sssp;
+    let graph = workload::generate(&a.workload, p.vertices, p.edges, a.seed, directed);
+    let tree = workload::shortest_path_tree(&graph);
+    let siblings = a.scenarios.unwrap_or(p.siblings);
+    let cohorts: Vec<String> = a
+        .cohorts
+        .clone()
+        .unwrap_or_else(|| vec!["local".into(), "delete".into()]);
+    let edit = |e: &Edit| match *e {
+        Edit::Add(u, v, w) => json!(["add", u, v, w]),
+        Edit::Remove(u, v) => json!(["remove", u, v, 0]),
+        Edit::Set(u, v, w) => json!(["set", u, v, w]),
+    };
+    let mut plans = serde_json::Map::new();
+    for c in &cohorts {
+        let plan = match a.kind {
+            Kind::Sssp => workload::sssp_plan(&graph, &tree, c, siblings, p.edits, a.seed),
+            Kind::Conn => workload::conn_plan(&graph, c, siblings, p.edits, a.seed),
+        };
+        let scenarios: Vec<Value> = plan
+            .iter()
+            .map(|sc| {
+                json!(
+                    sc.commits
+                        .iter()
+                        .map(|cm| cm.iter().map(edit).collect::<Vec<_>>())
+                        .collect::<Vec<_>>()
+                )
+            })
+            .collect();
+        plans.insert(c.clone(), json!(scenarios));
+    }
+    json!({
+        "schema": "chronograph-bench-plan/1",
+        "generator": workload::GENERATOR_VERSION,
+        "profile": p.name, "workload": a.workload, "seed": a.seed, "directed": directed,
+        "vertices": graph.n, "source": graph.source,
+        "edges": graph.edges.iter().map(|&(u, v, w)| json!([u, v, w])).collect::<Vec<_>>(),
+        "probes": probes(graph.n, a.seed),
+        "cohorts": plans,
+    })
+}
+
 fn main() {
-    println!("chronograph-bench {}", chronograph_core::VERSION);
+    let args = match parse_args() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("error: {e}\n{}", include_str!("usage.txt"));
+            std::process::exit(2);
+        }
+    };
+    let doc = match args.command.as_str() {
+        "run" => run(&args),
+        "export" => export(&args),
+        other => {
+            eprintln!(
+                "error: unknown command {other}\n{}",
+                include_str!("usage.txt")
+            );
+            std::process::exit(2);
+        }
+    };
+    let text = doc.to_string();
+    match &args.out {
+        Some(path) => std::fs::write(path, text).expect("write output"),
+        None => println!("{text}"),
+    }
 }

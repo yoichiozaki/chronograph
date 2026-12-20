@@ -1,0 +1,31 @@
+:root {
+  --bg: #f8fafc; --panel: #ffffff; --text: #0f172a; --muted: #64748b; --line: #e2e8f0;
+  --accent: #2563eb; --good: #16a34a; --bad: #dc2626; --node: #64748b; --edge: #94a3b8;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #0b1120; --panel: #111827; --text: #e5e7eb; --muted: #94a3b8; --line: #1f2937;
+          --accent: #60a5fa; --good: #22c55e; --bad: #f87171; --node: #6b7280; --edge: #4b5563; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.6 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+a { color: var(--accent); }
+.top { position: sticky; top: 0; z-index: 10; display: flex; gap: 1.5rem; align-items: center; padding: .7rem 1.5rem; background: color-mix(in srgb, var(--panel) 92%, transparent); backdrop-filter: blur(6px); border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+.top .brand { font-weight: 800; text-decoration: none; color: var(--text); letter-spacing: .01em; }
+.top nav { display: flex; gap: 1rem; flex-wrap: wrap; font-size: .92rem; }
+.top nav a { text-decoration: none; }
+main { max-width: 1240px; margin: 0 auto; padding: 1.5rem; }
+main.doc { max-width: 920px; }
+.doc h1, .doc h2, .doc h3 { line-height: 1.25; }
+.doc h2 { margin-top: 2.2rem; padding-bottom: .3rem; border-bottom: 1px solid var(--line); }
+pre { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: .9rem 1rem; overflow: auto; font-size: .86rem; }
+code { font-family: var(--mono); font-size: .92em; }
+:not(pre) > code { background: color-mix(in srgb, var(--accent) 10%, transparent); padding: .05rem .3rem; border-radius: 4px; }
+table { border-collapse: collapse; margin: 1rem 0; display: block; overflow-x: auto; font-size: .9rem; }
+th, td { border: 1px solid var(--line); padding: .35rem .6rem; text-align: left; vertical-align: top; }
+th { background: color-mix(in srgb, var(--accent) 6%, var(--panel)); }
+blockquote { margin: 1rem 0; padding: .6rem 1rem; border-left: 4px solid var(--accent); background: var(--panel); border-radius: 0 8px 8px 0; }
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 1rem; margin: 1.5rem 0; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 1rem; text-decoration: none; color: var(--text); }
+.card strong { display: block; margin-bottom: .3rem; color: var(--accent); }
+.foot { max-width: 1240px; margin: 2rem auto; padding: 0 1.5rem 2rem; color: var(--muted); font-size: .85rem; }

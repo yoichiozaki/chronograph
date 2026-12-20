@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import verify  # noqa: E402  (sibling script, stdlib only)
+import verify
 
 ROOT = verify.ROOT
 
