@@ -137,16 +137,19 @@ Run the Rust version of the Tokyo example: `cargo run -p chronograph-core --exam
 
 ## Performance in one paragraph
 
-Measured, not promised — [docs/performance.md](docs/performance.md) has the tables, methodology
-and adverse cases. On the smoke profile (1,000 vertices, 5,000 edges; Windows, i7-12700K),
-advancing an index into a branch whose edits cannot improve anything or improve ≤1% of distances
-was 2.3–46× faster (median, paired) than recomputing on the same persistent branch, and each
-retained sibling version cost 13–23 KiB of live heap versus 109–113 KiB for an independent
-adjacency copy. The losses are just as real: when one edit improves most of the graph the
-incremental update was up to 1.45× *slower* than a fresh build, deletions and cost increases fall
-back to a full rebuild (no gain), and a fresh Dijkstra over the persistent structure is slower than
-over a plain adjacency array except when most of the graph is unreachable. Standard-profile
-(50,000 vertices) results are in the performance document.
+Measured, not promised — [docs/performance.md](docs/performance.md) has the methodology, the
+tables and the adverse cases. On a 50,000-vertex, 300,000-arc graph (Windows 11, i7-12700K),
+advancing a shortest-path index into a branch whose edits improve nothing or at most 1% of the
+distances was 9–223× faster (median, paired) than recomputing on the same branch, and each retained
+sibling version cost 0.1–0.7 MiB of live heap versus about 6 MiB for an independent adjacency copy.
+The losses are just as real: when an edit improves almost every distance the incremental update is
+up to 2.3× *slower* than a fresh build, deletions and cost increases fall back to a full rebuild (no
+gain), a fresh Dijkstra over the persistent structure is about 1.5× slower than over plain arrays
+(cheap branching roughly offsets that per scenario), and ingesting a graph costs 15–20× more than
+building adjacency arrays — recovered after 15–22 what-if scenarios on most workloads, 218 on one
+where nearly every edit cascades. Through Python, one branch-edit-query cycle took 0.17 ms
+incrementally and 10.5 ms with a fresh index, against 450 ms for NetworkX copy + Dijkstra on the
+same plans. A 1,000,000-vertex stretch run is reported separately.
 
 ## Non-goals (0.1)
 

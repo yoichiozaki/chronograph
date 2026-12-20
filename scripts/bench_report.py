@@ -231,6 +231,34 @@ def analyze(manifest: dict[str, Any], docs: list[dict[str, Any]]) -> dict[str, A
             }
         )
     out["end_to_end"] = e2e
+    # Logical sharing with the baseline: pointer-identical trie leaves and adjacency buckets of the
+    # first three retained branches of every cohort (method A shares nothing by construction).
+    share: dict[tuple[str, str, str], dict[str, list[float]]] = defaultdict(
+        lambda: {"graph": [], "buckets": [], "index": []}
+    )
+    for d in measured:
+        if d["family"] != "retain" or d["method"] not in ("B", "C"):
+            continue
+        for c in d["cohorts"]:
+            for s in c.get("sharing_samples") or []:
+                if not s:
+                    continue
+                cell = share[(d["kind"], d["workload"], d["method"])]
+                cell["graph"].append(s["graph_shared_leaves"] / max(s["graph_leaves"], 1))
+                cell["buckets"].append(s["shared_buckets"] / max(s["buckets"], 1))
+                if s.get("labels"):
+                    cell["index"].append(s["labels"]["shared_leaves"] / max(s["labels"]["leaves"], 1))
+    out["sharing"] = [
+        {
+            "kind": k[0],
+            "workload": k[1],
+            "method": k[2],
+            **{f"{name}_median": statistics.median(v) if v else None for name, v in cell.items()},
+            **{f"{name}_min": min(v) if v else None for name, v in cell.items()},
+            "samples": len(cell["graph"]),
+        }
+        for k, cell in sorted(share.items())
+    ]
     return out
 
 
@@ -409,6 +437,29 @@ def markdown(manifest: dict[str, Any], a: dict[str, Any], hyps: list[dict[str, A
         "divides C's extra one-time cost (ingestion into the persistent structure and the first index) by "
         "its median per-scenario saving over A.\n"
     )
+    lines.append("#### Logical sharing with the baseline (retain family, first three branches of every cohort)\n")
+    lines.append(
+        "Share of a branch's persistent objects that are the very same allocation as in the baseline "
+        "version (pointer identity), so they are stored once. Method A copies everything. Index leaves "
+        "are the shortest-path label trie: B builds a new one for every branch, C shares all labels "
+        "that did not change.\n"
+    )
+    lines.append(
+        "| Kind | Workload | Method | samples | graph trie leaves (median / min) | adjacency buckets "
+        "(median / min) | index leaves (median / min) |"
+    )
+    lines.append("|---|---|---|---|---|---|---|")
+
+    def pct(med: float | None, low: float | None) -> str:
+        return "n/a" if med is None or low is None else f"{med:.1%} / {low:.1%}"
+
+    for s in a.get("sharing", []):
+        lines.append(
+            f"| {s['kind']} | {s['workload']} | {s['method']} | {s['samples']} | "
+            f"{pct(s['graph_median'], s['graph_min'])} | {pct(s['buckets_median'], s['buckets_min'])} | "
+            f"{pct(s['index_median'], s['index_min'])} |"
+        )
+    lines.append("")
     lines.append("#### One-time costs and memory (median across processes)\n")
     lines.append(
         "| Kind | Workload | Method | ingest µs | first index µs | base live bytes | stream peak RSS | "
@@ -525,7 +576,7 @@ def update_doc_section(name: str, md: str) -> None:
         text = head + marker_start + "\n" + md + "\n" + marker_end + tail
     else:
         text += f"\n{marker_start}\n{md}\n{marker_end}\n"
-    doc.write_text(text, encoding="utf-8")
+    doc.write_text(text, encoding="utf-8", newline="\n")
 
 
 def main(argv: list[str] | None = None) -> int:

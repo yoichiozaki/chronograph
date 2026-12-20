@@ -1,21 +1,27 @@
 # Chronograph delivery ledger
-Evidence-backed status. Superseded results are marked *stale*. Raw logs live under ignored `build/evidence/`.
+Evidence-backed status. Superseded results are marked *stale*. Raw logs live under ignored `build/evidence/`
+and benchmark data under ignored `build/bench/`.
 
 | Gate | State | Evidence | Next |
 |---|---|---|---|
 | G0 | PASS | See "G0 evidence" below | — |
-| G1 | PASS | Rust slice + persistent storage; 16 internal tests incl. sharing/drop/atomicity; `what_if` example 9/6/13 | — |
+| G1 | PASS | Rust slice + persistent storage; internal tests incl. sharing/drop/atomicity; `what_if` example 9/6/13 | — |
 | G2 | PASS | 14 static-algorithm + 9 diff integration tests vs independent oracles | — |
-| G3 | PASS | 12 incremental-SSSP tests vs Bellman-Ford + fresh Dijkstra; counters tested on tiny graphs | Python binding of counters in G5 |
-| G4 | PASS | 5 connectivity + 2 thread tests; public `IncrementalAlgorithm`/`Index`; external crate (2 tests); 5 doctests | — |
-| G5 | PASS (local Windows-gnu + CI run 50623216515: Ubuntu/Windows-MSVC 3.11–3.13, macOS 3.13) | abi3 wheel; acceptance 8/8 + API 23/23 in fresh venvs outside the checkout; sdist install; mypy --strict | — |
-| G6 | PASS | proptest campaign 1,000 directed + 1,000 undirected histories (≥20 successful edits each) vs model oracles; identities; stress subprocesses; 5/5 mutation controls caught | — |
-| G7 | PENDING | — | Resource-aware benchmarks |
-| G8 | PENDING | — | Packaging, CI and documentation |
+| G3 | PASS | 12 incremental-SSSP tests vs Bellman-Ford + fresh Dijkstra; counters tested on tiny graphs | — |
+| G4 | PASS | 5 connectivity + 2 thread tests; public `IncrementalAlgorithm`/`Index` (+2 extension-API tests); external crate (2 tests); doctests | — |
+| G5 | PASS | abi3 wheel; acceptance 8/8 + API 23/23 in fresh venvs outside the checkout; sdist install; mypy --strict — local Windows-gnu and CI (Ubuntu/Windows-MSVC 3.11–3.13, macOS 3.13) | — |
+| G6 | PASS | proptest campaign 1,000 + 1,000 histories vs model oracles; stress subprocesses; 5/5 mutation controls — re-run after the kernel optimization, locally and in CI | — |
+| G7 | PASS | All predeclared tests pass on smoke and standard (before and after the kernel optimization); adverse cases reported; Python E2E vs NetworkX; reduced stretch run at 1M vertices | — |
+| G8 | PASS (verification) — release not claimed | verify quick/full/dist/bench; CI run 50634311537 green on all 12 jobs incl. the full profile with 91.85% core line coverage; docs + demo on Pages; license and public name are owner decisions (issues #1, #2) | owner decisions |
 
-Next command: `python scripts/verify.py --profile dist`
-Outstanding blockers: MSVC C++ build tools absent locally (admin needed) — mitigated with the user-level
-windows-gnu toolchain; MSVC coverage must come from CI.
+Readiness: **RELEASE_CANDIDATE_VERIFIED is not claimed** — every verification gate passes with observed
+CI evidence, but a release needs a license (none exists; issue #1) and a public package name (issue #2).
+Platform scope: see "Platform matrix" below.
+
+Next command (after owner decisions): follow `docs/release-checklist.md`.
+Outstanding blockers: none for verification. Local limitations: MSVC C++ build tools absent (admin needed),
+so local builds use the user-level windows-gnu toolchain; that toolchain cannot instrument for coverage,
+which therefore comes from CI (Linux).
 
 ## Environment (captured 2026-12-20, `build/evidence/g0/environment.json`)
 - Windows 11 Home 10.0.26300, i7-12700K (20 logical CPUs), 31.7 GB RAM, ~213 GB free disk.
@@ -121,13 +127,31 @@ windows-gnu toolchain; MSVC coverage must come from CI.
 - Platform scope: Windows x86-64 with the windows-gnu Rust toolchain (MinGW-w64 binutils); MSVC, Linux and
   macOS builds are delegated to CI and are unverified until a run is observed.
 ## CI evidence
-- Run 50623216515 (commit 477bcc1, 2026-12-20): all 11 jobs succeeded — native checks (quick profile,
-  rustdoc `-D warnings`, doc tests, release-mode tests) on ubuntu-latest, windows-latest (MSVC) and
-  macos-latest; MSRV job with Rust 1.88.0 (`chronograph-core` build + 16 lib tests); dist profile on
-  ubuntu-latest and windows-latest × CPython 3.11/3.12/3.13 and macos-latest × 3.13 (each: isolated wheel
-  + sdist, fresh venv outside checkout, acceptance 8/8, API tests 23/23, examples, mypy --strict, sdist
-  install + acceptance, external Cargo consumer; 19/19 steps PASS). Logs inspected with
-  `gh run view --log --job <id>`. This run predates the G6 test files.
+Workflow `.github/workflows/ci.yml` (read-only token, actions pinned by SHA). Runs observed with
+`gh run view` and downloaded evidence artifacts:
+- 50623216515 (477bcc1): all 11 jobs green — native checks (quick profile, rustdoc `-D warnings`,
+  doc tests, release tests) on ubuntu/windows (MSVC)/macos; MSRV 1.88.0; dist profile ubuntu+windows ×
+  CPython 3.11/3.12/3.13 and macos × 3.13 (19/19 steps each).
+- 50624377616 (6381dac, G6 files): native checks FAILED — clippy `field_reassign_with_default` in
+  `tests/properties.rs`, ruff RUF100 in `scripts/mutation_controls.py`. Fixed in fbfeb07/ce6d980.
+- 50627070631 (fbfeb07): native checks FAILED (clippy `collapsible_if` in the bench crate) and every
+  dist job FAILED at the sdist install: `cannot update the lock file ... because --locked was passed`
+  (maturin trims the sdist workspace, leaving `serde_json` of the bench crate in `Cargo.lock`). Fixed
+  by making `crates/chronograph-bench` a separate workspace (decision 15).
+- 50632983721 (ce6d980): 11/12 green; the new `full profile` job FAILED only on coverage: 84.55%
+  (1899/2246 lines) — `extension.rs` was 0% because the extension API is tested from the external
+  consumer crate. The coverage step now runs core and external-consumer tests and measures core files
+  only (plus new extension-API, error and connectivity tests).
+- **50634311537 (a8bcf20): all 12 jobs green**, including `full profile (ubuntu-latest)`: 28 steps PASS,
+  property campaign 1,000 + 1,000 histories, mutation controls 5/5, FFI pass, smoke benchmark,
+  `cargo llvm-cov` line coverage **91.85% (2063/2246 core lines)**, `cargo audit` clean on both lockfiles,
+  license inventory clean. Uncovered lines are listed in the job's evidence
+  (`uncovered core lines (report)`), mostly accessors and `Debug` impls of the extension API (54% of
+  `extension.rs` lines; now exercised by `tests/extension_api.rs`), defensive overflow branches and
+  `unreachable!` arms.
+- Pages workflow: runs 50627070647 (fbfeb07) and later deploy the docs, demo and rustdoc to
+  <https://yoichiozaki.github.io/chronograph/> (checked: index, docs, `demo/data.json`, rustdoc pages
+  HTTP 200; the demo renders and responds in a browser).
 
 ## G6 evidence (2026-12-20)
 - `tests/properties.rs` (proptest 1.12.0, shrinkable `History { branches: [Branch { parent, commits:
@@ -156,3 +180,114 @@ windows-gnu toolchain; MSVC coverage must come from CI.
   minimized reports (seed, replay command, parent selectors, expected vs actual); both reductions are
   promoted as `regression_reduction_propagation_{directed,undirected}` and verified to fail on the mutant.
   The original checkout is never modified.
+
+## G7 evidence (2026-12-20)
+Harness: `crates/chronograph-bench` (separate workspace, release `codegen-units=1`, `lto=thin`),
+`scripts/bench.py` (one method per process, 1 warm-up + 5 measured repetitions, rotated order, peak RSS
+per child from the OS), `scripts/bench_report.py` (refuses incomplete/inconsistent inputs or any oracle
+mismatch; `--compare` for before/after). Every smoke and standard scenario is verified on all vertices
+against an independent oracle outside timed blocks: 0 mismatches in every run below. Tables and
+narrative: `docs/performance.md`.
+
+| Run (build/bench/…) | Library | Processes | Result |
+|---|---|---|---|
+| `smoke-pilot` | before optimization | 360, 0 failures | predeclared tests PASS (*stale for absolute numbers*) |
+| `standard-20261220` | before optimization | 360, 0 failures | predeclared tests PASS; exposed slow fresh recomputation (A/B 0.37–0.72) — *kept as "before"* |
+| `verify-smoke-full-20261220T133818Z` | optimized | 360, 0 failures | predeclared tests PASS |
+| `standard-20261220-opt` | optimized | 360, 0 failures | predeclared tests PASS (below) |
+| `python-smoke-20261220`, `python-standard-20261220` | optimized wheel | 18 + 18, 0 failures | Python E2E vs `networkx` 3.7 |
+| `target-20261220` | optimized | see "Target" below | reduced stretch run |
+
+Predeclared tests, `standard-20261220-opt` (50,000 vertices, 300,000 arcs, 100 branches × 30 edits):
+- `local` cohort qualifies: 2,500/2,500 scenarios improve ≥ 1 and ≤ 1% of distances — PASS.
+- Median paired branch→probe B/C ≥ 2.0 on `local`: ring 59.6×, grid 52.7×, components 10.9×, hub 61.7×,
+  chain 223× (500 pairs each) — PASS.
+- Retained bytes per sibling, C vs A (100 siblings each): 88.0–98.4% lower (C 99–734 KiB, A 6.0–6.1 MiB) — PASS.
+
+Adverse cases (reported, not hidden): incremental propagation through most of the graph is slower than a
+fresh build — B/C 0.43 (chain global), 0.47 (chain decrease), 0.63 (grid global), 0.87 (ring global);
+deletions/increases rebuild (B/C 0.97–1.05); ingestion into the persistent structure is 15–20× slower than
+building adjacency arrays (83–115 ms vs 5–6 ms). Whole workflow (all cohorts, 600 scenarios, incl. setup):
+C vs A 2.11× ring, 1.75× grid, 7.36× components, 2.99× hub, 1.02× chain; connectivity 3.7–5.1×.
+
+Kernel optimization (decision 16): attribution probe (temporary, not committed) on a 50,000/300,000 graph:
+`(u128, &str)` heap 31–34 ms → cached ID ranks + `u64` keys 13–17 ms, identical labels; rank table 0.2 ms
+(sorted interning) / 4.3 ms (shuffled). Before → after (`--compare`): method B geometric mean 0.55×
+(0.42–0.64), C 0.81×, A (control, unchanged code) 0.97× (0.89–1.01); A/B on connected workloads
+0.37–0.72 → 0.83–1.10. Run hygiene: 17 measured processes of `standard-20261220-opt` ran 1.5–2.5× longer
+while the host compiled tests (23:00:50–23:02:57); they remain in the data and are disclosed.
+
+Python E2E (installed wheel; one method per process; first 10 scenarios per cohort verified against
+NetworkX on all vertices): standard ring, matched first 10 scenarios per cohort — local: B 10.5 ms,
+C 0.17 ms, NetworkX 450 ms; delete: B 10.5 ms, C 10.6 ms, NetworkX 463 ms. Smoke: local B 123 µs,
+C 19.3 µs, NetworkX 4.22 ms.
+
+Target (stretch), `target-20261220`, reduced and labelled: 1,000,000 vertices / 10,000,000 arcs, ring,
+SSSP only, 10 branches × 100 edits per cohort, 1 warm-up + 3 measured repetitions, 24 processes, 0
+failures; sampled verification (2,000 seeded random vertices per scenario vs a full oracle Dijkstra, 0
+mismatches). Pilot estimate 3.8 GB peak for A's retained siblings vs a 5.7 GB cap (50% of available RAM)
+→ no retain limit; measured peaks 2.8 GiB (A), 2.0 GiB (B, C). Predeclared tests PASS: local 30/30
+qualify; B/C local 523×; retained bytes per sibling C 5.2 MiB vs A 183 MiB (97.2% lower). Other cohorts:
+nonimproving 839×, decrease 705×, global (59% affected) 1.47×, delete 1.00× (rebuild), mixed 1.08×;
+A/B 0.81–0.85; whole workflow C vs A 1.60×. The full target configuration is **BLOCKED** (time, not
+memory): 5 workloads × 2 kinds × 2 families × 3 methods × 6 repetitions = 360 processes with 6,000
+SSSP scenarios each at 0.6–1.5 s per scenario including sampled verification — several hundred hours on
+this host. Command for a dedicated host (memory is capped automatically by the pilot):
+`python scripts/bench.py --profile target --reps 5 --warmup 1`.
+
+## G8 evidence (2026-12-20)
+- `scripts/verify.py` profiles quick / full / dist / bench with machine-readable evidence
+  (`build/evidence/<profile>-<timestamp>/summary.json`, one log per step; failing steps print their
+  last 40 lines). Local results: see "Local verification" below.
+- CI: see "CI evidence"; run 50634311537 green on all 12 jobs (full profile on Linux included).
+- Tools: `cargo-llvm-cov` 0.9.4 and `cargo-audit` 0.23.0 installed from release archives after
+  checking the GitHub-published SHA-256 digests (locally into `~/.cargo/bin`; in CI with pinned digests);
+  `llvm-tools` component added to the gnu toolchain (coverage still impossible there, see FAQ).
+- `cargo audit --deny warnings`: 0 advisories (root lockfile 32 crates; benchmark lockfile 13 crates).
+  License inventory: 29 third-party crates, none copyleft-only (`r-efi`, a UEFI-only transitive
+  dev-dependency, offers `MIT OR Apache-2.0` besides LGPL).
+- Documentation: README (five-minute first branch with real output), `docs/{semantics, algorithms,
+  extension, performance, verification, faq, release-checklist, decisions}.md`, CONTRIBUTING,
+  SECURITY, CHANGELOG. GitHub Pages: <https://yoichiozaki.github.io/chronograph/> (docs, interactive demo
+  whose data is produced by the real library at build time, rustdoc).
+- Repository: <https://github.com/yoichiozaki/chronograph> (public, as authorized by the owner). Issues:
+  #1 license decision, #2 public package names, #3 local MSVC verification. No package was published.
+
+## Local verification (final code, 2026-12-21 00:13–00:20 JST)
+Windows 11, windows-gnu toolchain (selected automatically), CPython 3.11.18 / 3.12.16 / 3.13.17.
+- `python scripts/verify.py --profile quick` → **PASS** (10/10): fmt, clippy `-D warnings` (workspace and
+  benchmark workspace), 85 native tests passed (2 ignored: stress child entry points), 3 benchmark-harness
+  tests, Tokyo example, ruff check/format, acceptance oracle. `build/evidence/quick-20261220T151349Z/`.
+- `python scripts/verify.py --profile full` → 25 PASS + 1 **UNAVAILABLE** (line coverage: the windows-gnu
+  toolchain has no profiler runtime) → exit 1 by design. Release tests 85 passed; rustdoc `-D warnings`;
+  doc tests 5; property campaign 1,000 + 1,000 histories (70,459 / 70,277 edits, 19,614 / 19,575 commits,
+  identical to G6); mutation controls 5/5 caught; FFI pass (fresh wheel, API 23/23, acceptance 8/8);
+  smoke benchmark + report (`build/bench/verify-smoke-full-20261220T151406Z`); `cargo audit` clean on
+  both lockfiles; license inventory clean. Coverage evidence comes from CI (91.85%).
+  `build/evidence/full-20261220T151406Z/`.
+- `python scripts/verify.py --profile dist` → **PASS** (33/33): isolated wheel and sdist (maturin 1.16.0),
+  packed-file and metadata checks, CPython 3.11/3.12/3.13 fresh venvs under a temp path with spaces
+  (provenance, acceptance 8/8 with `-I` from outside the checkout, API tests 23/23, examples, `mypy
+  --strict`), sdist install from source + acceptance, external Cargo consumer.
+  `build/evidence/dist-20261220T151512Z/` (SHA-256 sums in `build/dist/SHA256SUMS`).
+- Benchmarks were run with the same scripts the `bench` profile calls (`scripts/bench.py`,
+  `scripts/bench_report.py`); see G7 for run IDs and exact commands (`manifest.json` of each run).
+
+## Platform matrix
+| Platform | Scope | Status |
+|---|---|---|
+| Windows 11 x86-64, Rust `x86_64-pc-windows-gnu` + MinGW binutils, CPython 3.11.18 / 3.12.16 / 3.13.17 | build, native tests, property campaign, stress, mutation controls, wheel + sdist installed tests, benchmarks | VERIFIED_LOCAL (coverage UNAVAILABLE locally) |
+| Windows x86-64, MSVC (GitHub `windows-latest`), CPython 3.11–3.13 | quick profile, release tests, dist profile | PARTIAL — CI only (issue #3) |
+| Linux x86-64 (GitHub `ubuntu-latest`), CPython 3.11–3.13 | quick, full (incl. coverage), dist | PARTIAL — CI only |
+| macOS arm64 (GitHub `macos-latest`), CPython 3.13 | quick, release tests, dist | PARTIAL — CI only |
+| MSRV Rust 1.88.0 (Linux) | `chronograph-core` build + lib tests | PARTIAL — CI only |
+| Other platforms, free-threaded CPython, PyPy, CPython ≤ 3.10 | — | not supported / not tested |
+
+## Remaining risks
+- Deletions and weight increases always rebuild; edits that improve most of the graph run up to 2.3×
+  slower incrementally than a fresh build (measured, documented).
+- Ingestion into the persistent structure is 15–20× slower than building plain adjacency arrays.
+- Benchmarks come from one Windows workstation with the gnu toolchain; no MSVC-built or Linux numbers.
+- No serialization, compaction or merge (non-goals of 0.1); interned IDs of dropped branches stay in
+  the lineage until it is dropped.
+- License and public name undecided (issues #1, #2).

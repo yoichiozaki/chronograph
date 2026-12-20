@@ -74,7 +74,16 @@ python scripts\verify.py --profile quick   # does all of the above automatically
 binutils in `CHRONOGRAPH_MINGW_BIN` or `~/.choosenim/toolchains/mingw64/bin`. Symptoms without
 binutils: `error calling dlltool 'dlltool.exe': program not found` or `dlltool ... CreateProcess`
 (no assembler). A harmless warning `corrupt .drectve at end of def file` may appear with older
-binutils.
+binutils. The gnu standard library ships no profiler runtime (`error[E0463]: can't find crate for
+profiler_builtins`), so line coverage cannot be measured with this toolchain; `verify.py --profile
+full` reports that step as UNAVAILABLE and CI measures coverage on Linux.
+
+### The benchmark harness is not part of `cargo test`
+
+`crates/chronograph-bench` is a separate Cargo workspace with its own `Cargo.lock`, so that its
+output-only dependency (`serde_json`) never enters the lockfile shipped in the source distribution.
+Build or test it with `--manifest-path crates/chronograph-bench/Cargo.toml --target-dir target`;
+`scripts/bench.py` and `scripts/verify.py` do this for you.
 
 ### `cargo test` fails to link Python symbols
 
