@@ -2,7 +2,95 @@
 Evidence-backed status. Superseded results are marked *stale*. Raw logs live under ignored `build/evidence/`
 and benchmark data under ignored `build/bench/`.
 
-## Current state: 0.2.0 (2026-12-21)
+## Current state: 0.3.0 (2026-12-21)
+
+The owner asked to survey recent graph research broadly and thoroughly and to incorporate what
+can be incorporated. 0.3.0 adds the features selected in [docs/research.md](docs/research.md)
+(47 references checked against their arXiv or publisher pages, with adopted, deferred and rejected
+tables). It is **verified but not released**: there is still no license (issue #1) and no public
+name (issue #2), so nobody, commercial users included, may use or redistribute it yet.
+
+| Track | State | Evidence |
+|---|---|---|
+| Research survey and selection criteria | PASS | docs/research.md; decisions 30–35 |
+| Strong components index (ordered searches, dynamic removals, budgets) | PASS | 8a17e68; `tests/strong_components.rs` vs mutual reachability; label-interval invariant test; campaign 19,891 incremental updates; mutants 12–13 |
+| Core numbers (order-based k-order of Zhang et al.) | PASS | 8a17e68; k-order invariant test after every step; `tests/triangles_cores.rs`; campaign 20,276; mutant 15; replaced a traversal version that rebuilt at about 12× a fresh build |
+| Triangles, clustering, transitivity | PASS | 8a17e68; campaign 20,276; mutant 14 |
+| Max flow and minimal minimum cut (warm start, cut reuse, repairs) | PASS | 8a17e68; Edmonds–Karp oracle; feasibility/maximality invariant test; campaign 32,197; mutants 16–17; two review findings fixed with regression tests |
+| Bridges, articulation points, dominators, PageRank, CDLP | PASS | 8a17e68; definition oracles, NetworkX, content-independence tests |
+| Change-set algebra, content diffs, SHA-256 digests, histories | PASS | 8a17e68; FIPS 180-4 vectors, `hashlib`; mutants 18–19 |
+| Python API and stubs | PASS | 961534a; 83 Python tests on 7 interpreters; `mypy.stubtest`; `mypy --strict` |
+| Benchmarks of the new indexes | PASS | d846d38; `indexes-standard-20261221`, `indexes-standard-flow-20261221b`: 180 processes, 36,000 verified scenarios, 0 failures; four adverse cells documented (issue #8) |
+| Documentation | PASS | 091dd82; research survey, API, semantics, algorithms, format, recipes (executed), performance |
+| Release | NOT CLAIMED | license (#1) and public name (#2) are owner decisions |
+
+Readiness: **RELEASE_CANDIDATE_VERIFIED is not claimed** — see the 0.2 notes below; the owner
+decisions are unchanged.
+
+Next command (after the owner decisions): follow `docs/release-checklist.md`.
+Open issues: #1 license, #2 names, #3 local MSVC verification, #5 SSSP adverse cases, #7 full target
+profile (BLOCKED locally), #8 adverse cases of the 0.3 indexes, #9 incremental MSF, #10 incremental
+dominators, #11 chunked persistent adjacency.
+
+### 0.3 evidence
+- Commits on `main`: 8a17e68 (core), 961534a (Python), d846d38 (benchmark), a302f05 (verification
+  tooling), 091dd82 (docs, version 0.3.0) and this ledger update.
+- CI run 50692973766 (091dd82, all 0.3 code and docs): **all 23 jobs green** — native checks on
+  ubuntu/windows (MSVC)/macos, MSRV 1.88.0, 18 wheel legs (ubuntu and windows × CPython 3.11–3.15,
+  3.14t, 3.15t; macos × 3.11, 3.15, 3.15t; ubuntu-24.04-arm × 3.15) and the full profile on Linux:
+  **32/32 PASS**, property campaign with the same counts as locally, mutation controls 19/19, FFI
+  pass, smoke benchmark, `cargo audit`, license inventory, line coverage **96.23% (6,660/6,921 core
+  lines)** (artifact `evidence-full-ubuntu-latest`). Pages run 50692973694 deployed the 0.3 site;
+  `docs/research.html`, the `analytics-indexes-03` section of `docs/performance.html` and the 0.3
+  status line were checked over HTTPS.
+- Local quick profile (Windows, windows-gnu): 11/11 PASS, `build/evidence/quick-20261220T230234Z/` —
+  212 native tests in 26 suites (2 ignored stress entry points), rustfmt, clippy `-D warnings`,
+  example, ruff, documentation links, acceptance oracle.
+- Local full profile: 27 PASS + line coverage UNAVAILABLE (no profiler runtime on windows-gnu; CI
+  measures it), `build/evidence/full-20261220T230305Z/` — release tests incl. stress, rustdoc,
+  31 doc tests, property campaign (seed 20261220: 2,000 histories, 40,182 commits, 35,720 dynamic
+  repairs, 19,891 strong-component, 20,276 triangle, 20,276 core-number and 32,197 max-flow updates,
+  30,688 merges, 7,456 conflicts, no discrepancy), mutation controls 19/19
+  (`build/evidence/mutation-controls-20261220T230434Z/`), FFI pass, smoke benchmark, `cargo audit`,
+  license inventory.
+- Local dist profile: **91/91 PASS**, `build/evidence/dist-20261220T230643Z/` — wheel families
+  `cp311-abi3`, `cp314-cp314t`, `cp315-abi3.abi3t` installed in fresh venvs for CPython 3.11, 3.12,
+  3.13, 3.14, 3.15, 3.14t and 3.15t: acceptance 8/8, Python suite 83 tests, stubtest, examples;
+  `mypy --strict`; sdist; external Cargo consumer.
+- Benchmarks (Windows 11, i7-12700K, windows-gnu; `build/bench/`): standard profile, 30-edit
+  branches, B = fresh build, C = `at()` with the dynamic policy, every C result compared with B:
+  triangles 177–957×, core numbers 17.6–88.8×, max-flow insertions 5,362–38,578× (cut reuse,
+  9–19 µs), strong-component insertions 482–713× on three workloads and deletions 2.4–850× on four;
+  adverse: strong components 0.64× (`ring` delete), 0.66× (`chain` insert), 0.77× (`components`
+  insert), max flow 0.89× (`components` insert). Full tables: `docs/performance.md`.
+- Review: an independent code review of the 0.3 diff found no incorrect results (it reported about
+  180,000 randomized updates checked against NetworkX and fresh builds) and two flow issues: repair
+  searches over cached adjacency lists were not charged to the budget (quadratic rerouting work),
+  and stats depended on hash order. Both are fixed with tests that fail without the fixes, and the
+  flow benchmark was rerun on the fixed code.
+- Benchmark findings that changed the design: on the smoke profile, traversal core maintenance
+  rebuilt every insertion at about 12× a fresh build (replaced by the k-order), unbudgeted SCC
+  insertion searches cost up to 3.6× a fresh build (budget added) and flow insertions gained only
+  about 2× (cut reuse added: 208–357× on four smoke workloads); on the standard profile, flow
+  insertions connecting disconnected terminals measured 0.60× while Dinic phases were budgeted
+  (now 0.89×).
+
+### Platform matrix (0.3)
+Unchanged from the 0.2 matrix below; CI run 50692973766 covered every CI row and the local
+profiles covered the Windows windows-gnu row (coverage UNAVAILABLE locally, 96.23% on CI).
+
+### Remaining risks (0.3)
+- No license and no public name: the code cannot be used commercially or published (issues #1, #2).
+- Four measured cells where an incremental update is slower than a fresh build (issue #8): strong
+  components when insertions close cycles through much of the graph (0.66–0.77×) or a deletion
+  cuts a ring (0.64×), and max-flow insertions that connect previously disconnected terminals
+  (0.89×). Results are exact in every case; only time is lost.
+- Deferred research items: certificate-based decremental SCC (#8), incremental minimum spanning
+  forest (#9), incremental dominators (#10), chunked persistent adjacency (#11).
+- The 0.3 benchmark numbers come from one Windows workstation with the gnu toolchain (issue #7).
+- Every 0.2 risk below still applies.
+
+## 0.2 delivery (2026-12-21)
 
 The owner asked for commercial-grade quality, every reasonably expected feature, and thorough tests
 and documentation. 0.2.0 is **verified but not released**: there is no license (issue #1) and no
