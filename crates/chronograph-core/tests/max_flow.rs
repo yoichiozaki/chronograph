@@ -1,0 +1,345 @@
+//! Maximum flows and minimal minimum cuts maintained across versions, checked against an
+//! Edmonds–Karp oracle on the map model.
+
+mod common;
+
+use chronograph_core::{Error, Graph, MaxFlow, Snapshot, UpdateMode, UpdatePolicy, max_flow};
+use common::{Model, Rng};
+
+fn check(m: &Model, index: &MaxFlow, s: &str, t: &str, ctx: &str) {
+    let (value, side) = m.max_flow(s, t);
+    assert_eq!(index.value(), value, "{ctx}: value");
+    let got: Vec<String> = index.source_side().iter().map(|x| x.to_string()).collect();
+    assert_eq!(got, side, "{ctx}: cut");
+    let cut: u128 = index.cut_edges().iter().map(|e| e.2 as u128).sum();
+    assert_eq!(cut, value, "{ctx}: cut capacity");
+    for n in &m.nodes {
+        assert_eq!(index.on_source_side(n).unwrap(), side.contains(n), "{ctx}");
+    }
+}
+
+#[test]
+fn classic_network_and_wide_capacities() {
+    // CLRS figure 26.1: maximum flow 23.
+    let mut g = Graph::directed();
+    g.add_nodes(["s", "v1", "v2", "v3", "v4", "t"]).unwrap();
+    g.add_edges([
+        ("s", "v1", 16),
+        ("s", "v2", 13),
+        ("v2", "v1", 4),
+        ("v1", "v3", 12),
+        ("v3", "v2", 9),
+        ("v2", "v4", 14),
+        ("v4", "v3", 7),
+        ("v3", "t", 20),
+        ("v4", "t", 4),
+    ])
+    .unwrap();
+    let f = max_flow(&g.commit(""), "s", "t").unwrap();
+    assert_eq!(f.value(), 23);
+    let side: Vec<String> = f.source_side().iter().map(|x| x.to_string()).collect();
+    assert_eq!(side, ["s", "v1", "v2", "v4"]);
+    // Two disjoint paths of capacity 2^64 - 1 carry more than u64 can hold.
+    let mut w = Graph::undirected();
+    w.add_nodes(["s", "a", "b", "t"]).unwrap();
+    w.add_edges([
+        ("s", "a", u64::MAX),
+        ("a", "t", u64::MAX),
+        ("s", "b", u64::MAX),
+        ("b", "t", u64::MAX),
+    ])
+    .unwrap();
+    let wide = max_flow(&w.commit(""), "t", "s").unwrap();
+    assert_eq!(wide.value(), 2 * u64::MAX as u128);
+}
+
+#[test]
+fn insertions_continue_from_the_previous_flow() {
+    let mut g = Graph::directed();
+    g.add_nodes(["s", "a", "b", "t"]).unwrap();
+    g.add_edges([("s", "a", 5), ("a", "t", 2), ("s", "b", 1), ("b", "t", 7)])
+        .unwrap();
+    let v1 = MaxFlow::build(&g.commit(""), "s", "t").unwrap();
+    assert_eq!(v1.value(), 3);
+    g.add_edge("a", "b", 4).unwrap();
+    let v2 = v1.at(&g.commit("bypass")).unwrap();
+    // The source's arcs (5 + 1) are now the bottleneck.
+    assert_eq!((v2.value(), v2.mode()), (6, UpdateMode::Incremental));
+    assert!(v2.stats().augmenting_paths >= 1);
+    g.set_weight("s", "a", 2).unwrap();
+    let conservative = v2.at(&g.commit("narrower")).unwrap();
+    assert_eq!(conservative.mode(), UpdateMode::Rebuild);
+    assert!(
+        conservative
+            .stats()
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("lowered")
+    );
+    assert_eq!(conservative.value(), 3);
+    let dynamic = v2
+        .with_policy(UpdatePolicy::Dynamic)
+        .at(conservative.snapshot())
+        .unwrap();
+    assert_eq!(
+        (dynamic.value(), dynamic.mode()),
+        (3, UpdateMode::Incremental)
+    );
+    assert_eq!(dynamic.stats().repaired_pairs, 1);
+}
+
+fn side(index: &MaxFlow) -> Vec<String> {
+    index.source_side().iter().map(|s| s.to_string()).collect()
+}
+
+#[test]
+fn repairs_that_reroute_many_paths_stay_within_the_budget() {
+    // All flow uses x -> y; closing it reroutes k units one path at a time through k parallel
+    // unit routes x -> a_i -> y. Every rerouting search expands x's k + 2 arcs, so the repairs
+    // exceed the budget and the update rebuilds instead of doing k^2 work.
+    let k = 2_000u64;
+    let mut g = Graph::directed();
+    g.add_nodes(["s", "p", "x", "y", "t"]).unwrap();
+    g.add_edges([("s", "p", k), ("p", "x", k), ("x", "y", k), ("y", "t", k)])
+        .unwrap();
+    let routes: Vec<String> = (0..k).map(|i| format!("a{i:04}")).collect();
+    g.add_nodes(routes.iter().map(String::as_str)).unwrap();
+    for a in &routes {
+        g.add_edges([("x", a.as_str(), 1), (a.as_str(), "y", 1)])
+            .unwrap();
+    }
+    let index = MaxFlow::build_with(&g.commit(""), "s", "t", UpdatePolicy::Dynamic).unwrap();
+    assert_eq!(index.value(), u128::from(k));
+    g.set_weight("x", "y", 0).unwrap();
+    let next = index.at(&g.commit("closed")).unwrap();
+    let s = next.stats();
+    assert_eq!(next.mode(), UpdateMode::Rebuild, "{s:?}");
+    assert!(s.reason.as_deref().unwrap().contains("repairs"), "{s:?}");
+    assert_eq!(next.value(), u128::from(k));
+}
+
+#[test]
+fn update_stats_do_not_depend_on_hash_order() {
+    // Two new routes leave the source; which one the cut-reuse search expands first decides
+    // whether x1's fifty arcs are scanned before the sink is found. Seeds are sorted, so every
+    // run of the same update reports the same work.
+    let mut g = Graph::directed();
+    g.add_nodes(["s", "t", "x0", "x1", "y0"]).unwrap();
+    let fan: Vec<String> = (0..50).map(|i| format!("f{i:02}")).collect();
+    g.add_nodes(fan.iter().map(String::as_str)).unwrap();
+    let index = MaxFlow::build(&g.commit("no edges"), "s", "t").unwrap();
+    g.add_edges([
+        ("s", "x0", 1),
+        ("x0", "x1", 1),
+        ("s", "y0", 1),
+        ("y0", "t", 1),
+    ])
+    .unwrap();
+    for f in &fan {
+        g.add_edge("x1", f, 1).unwrap();
+    }
+    let target = g.commit("routes");
+    let first = index.at(&target).unwrap();
+    assert_eq!(first.value(), 1);
+    for _ in 0..16 {
+        let again = index.at(&target).unwrap();
+        assert_eq!(again.stats(), first.stats());
+    }
+}
+
+#[test]
+fn insertions_that_miss_the_sink_reuse_the_cut() {
+    let mut g = Graph::directed();
+    g.add_nodes(["s", "a", "b", "c", "d", "t"]).unwrap();
+    g.add_edges([("s", "a", 5), ("a", "t", 1), ("s", "b", 2)])
+        .unwrap();
+    let v1 = MaxFlow::build(&g.commit(""), "s", "t").unwrap();
+    assert_eq!(
+        (v1.value(), side(&v1)),
+        (1, vec!["a".into(), "b".into(), "s".into()])
+    );
+    // b -> c leaves the source side: c joins it, the sink stays unreachable.
+    g.add_edge("b", "c", 3).unwrap();
+    let v2 = v1.at(&g.commit("b -> c")).unwrap();
+    let s2 = v2.stats();
+    assert!(s2.reused_cut && s2.phases == 0, "{s2:?}");
+    assert_eq!(v2.mode(), UpdateMode::Incremental);
+    assert_eq!(v2.value(), 1);
+    assert_eq!(side(&v2), ["a", "b", "c", "s"]);
+    // c -> t reaches the sink: Dinic continues from the previous flow.
+    g.add_edge("c", "t", 4).unwrap();
+    let v3 = v2.at(&g.commit("c -> t")).unwrap();
+    let s3 = v3.stats();
+    assert!(!s3.reused_cut && s3.augmenting_paths >= 1, "{s3:?}");
+    assert_eq!((v3.value(), side(&v3)), (3, vec!["a".into(), "s".into()]));
+    // An arc that does not leave the source side changes nothing and scans nothing.
+    g.add_edge("d", "t", 9).unwrap();
+    g.set_weight("c", "t", 6).unwrap();
+    let v4 = v3.at(&g.commit("away from the cut")).unwrap();
+    let s4 = v4.stats();
+    assert!(s4.reused_cut && s4.scanned_edges == 0, "{s4:?}");
+    assert_eq!((v4.value(), side(&v4)), (3, vec!["a".into(), "s".into()]));
+    let fresh = MaxFlow::build(v4.snapshot(), "s", "t").unwrap();
+    assert_eq!(
+        (fresh.value(), fresh.source_side()),
+        (v4.value(), v4.source_side())
+    );
+}
+
+#[test]
+fn errors_and_lineage_rules() {
+    let mut g = Graph::directed();
+    g.add_nodes(["s", "t", "x"]).unwrap();
+    g.add_edge("s", "t", 1).unwrap();
+    let base = g.commit("");
+    assert!(matches!(
+        max_flow(&base, "s", "s").unwrap_err(),
+        Error::InvalidArgument(_)
+    ));
+    assert!(matches!(
+        max_flow(&base, "s", "zz").unwrap_err(),
+        Error::NodeNotFound(_)
+    ));
+    let index = max_flow(&base, "s", "t").unwrap();
+    let mut no_sink = base.branch();
+    no_sink.remove_node("t").unwrap();
+    assert_eq!(
+        index.at(&no_sink.commit("")).unwrap_err(),
+        Error::SinkMissing("t".into())
+    );
+    let mut no_source = base.branch();
+    no_source.remove_node("s").unwrap();
+    assert_eq!(
+        index.at(&no_source.commit("")).unwrap_err(),
+        Error::SourceMissing("s".into())
+    );
+    let mut other = Graph::directed();
+    other.add_nodes(["s", "t"]).unwrap();
+    assert_eq!(
+        index.at(&other.commit("")).unwrap_err(),
+        Error::UnrelatedLineage
+    );
+    let mut sibling = base.branch();
+    sibling.add_node("y").unwrap();
+    let left = index.at(&sibling.commit("")).unwrap();
+    assert!(matches!(
+        left.at(&base).unwrap_err(),
+        Error::NotDescendant { .. }
+    ));
+    assert_eq!((&*index.source(), &*index.sink()), ("s", "t"));
+}
+
+fn random_edit(
+    rng: &mut Rng,
+    g: &mut Graph,
+    model: &mut Model,
+    keep: &[&str],
+    next_id: &mut usize,
+) {
+    let nodes: Vec<String> = model.nodes.iter().cloned().collect();
+    match rng.below(12) {
+        0 => {
+            let id = format!("n{next_id:03}");
+            *next_id += 1;
+            g.add_node(&id).unwrap();
+            model.nodes.insert(id);
+        }
+        1 => {
+            let id = rng.pick(&nodes).clone();
+            if !keep.contains(&id.as_str()) {
+                g.remove_node(&id).unwrap();
+                model.nodes.remove(&id);
+                model.edges.retain(|(u, v), _| u != &id && v != &id);
+            }
+        }
+        2 | 3 if !model.edges.is_empty() => {
+            let keys: Vec<(String, String)> = model.edges.keys().cloned().collect();
+            let (u, v) = rng.pick(&keys).clone();
+            g.remove_edge(&u, &v).unwrap();
+            model.edges.remove(&(u, v));
+        }
+        4..=6 if !model.edges.is_empty() => {
+            let keys: Vec<(String, String)> = model.edges.keys().cloned().collect();
+            let (u, v) = rng.pick(&keys).clone();
+            let w = rng.below(9);
+            g.set_weight(&u, &v, w).unwrap();
+            model.edges.insert((u, v), w);
+        }
+        _ => {
+            let (u, v) = (rng.pick(&nodes).clone(), rng.pick(&nodes).clone());
+            let k = model.key(&u, &v);
+            if let std::collections::btree_map::Entry::Vacant(e) = model.edges.entry(k) {
+                let w = rng.below(9);
+                g.add_edge(&u, &v, w).unwrap();
+                e.insert(w);
+            }
+        }
+    }
+}
+
+#[test]
+fn random_histories_match_edmonds_karp_under_both_policies() {
+    let mut totals = [0u64; 4];
+    for directed in [true, false] {
+        for seed in 0..50u64 {
+            let mut rng = Rng::new(0xF10 + seed + 1000 * u64::from(directed));
+            let mut model = common::random_model(&mut rng, directed, 9, 22, 8);
+            for n in ["s", "t"] {
+                model.nodes.insert(n.to_string());
+            }
+            for (u, v, w) in [
+                ("s", "v000", 6),
+                ("v001", "t", 6),
+                ("s", "v002", 4),
+                ("v003", "t", 4),
+            ] {
+                let k = model.key(u, v);
+                model.edges.insert(k, w);
+            }
+            let mut g = model.build();
+            let base = g.commit("base");
+            let mut indexes = [
+                MaxFlow::build(&base, "s", "t").unwrap(),
+                MaxFlow::build_with(&base, "s", "t", UpdatePolicy::Dynamic).unwrap(),
+            ];
+            let mut history: Vec<Snapshot> = vec![base];
+            let mut next_id = 0;
+            for step in 0..20 {
+                for _ in 0..1 + rng.below(3) {
+                    random_edit(&mut rng, &mut g, &mut model, &["s", "t"], &mut next_id);
+                }
+                let snap = g.commit(&format!("step {step}"));
+                for (i, index) in indexes.iter_mut().enumerate() {
+                    *index = index.at(&snap).unwrap();
+                    check(
+                        &model,
+                        index,
+                        "s",
+                        "t",
+                        &format!("{directed} seed {seed} step {step} {i}"),
+                    );
+                }
+                let old = &history[rng.below(history.len() as u64) as usize];
+                let jump = MaxFlow::build_with(old, "s", "t", UpdatePolicy::Dynamic)
+                    .unwrap()
+                    .at(&snap)
+                    .unwrap();
+                check(
+                    &model,
+                    &jump,
+                    "s",
+                    "t",
+                    &format!("{directed} seed {seed} step {step} jump"),
+                );
+                let dynamic = &indexes[1];
+                totals[0] += u64::from(dynamic.mode() == UpdateMode::Incremental);
+                totals[1] += dynamic.stats().repaired_pairs;
+                totals[2] += u64::from(indexes[0].mode() == UpdateMode::Incremental);
+                totals[3] += dynamic.stats().augmenting_paths;
+                history.push(snap);
+            }
+        }
+    }
+    assert!(totals.iter().all(|&x| x > 100), "{totals:?}");
+}

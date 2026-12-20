@@ -1,0 +1,377 @@
+//! Strongly connected components maintained across versions, checked against mutual
+//! reachability computed by plain traversal of a map model (no production algorithm involved).
+
+mod common;
+
+use chronograph_core::{
+    Error, Graph, Snapshot, StrongComponents, UpdateMode, UpdatePolicy, strong_components,
+};
+use common::{Model, Rng};
+
+fn ids(index: &StrongComponents) -> Vec<Vec<String>> {
+    index
+        .components()
+        .iter()
+        .map(|c| c.iter().map(|s| s.to_string()).collect())
+        .collect()
+}
+
+/// Every query of `index` against the model, all pairs included.
+fn check(model: &Model, index: &StrongComponents, ctx: &str) {
+    let expected = model.strong_components();
+    assert_eq!(ids(index), expected, "{ctx}: components");
+    assert_eq!(index.component_count(), expected.len(), "{ctx}: count");
+    assert_eq!(index.is_acyclic(), !model.has_cycle(), "{ctx}: acyclic");
+    for component in &expected {
+        for n in component {
+            assert_eq!(index.component_size(n).unwrap(), component.len(), "{ctx}");
+        }
+    }
+    let reach: Vec<(String, std::collections::BTreeSet<String>)> = model
+        .nodes
+        .iter()
+        .map(|n| (n.clone(), model.reachable(n)))
+        .collect();
+    for (u, from_u) in &reach {
+        for (v, from_v) in &reach {
+            assert_eq!(
+                index.reaches(u, v).unwrap(),
+                from_u.contains(v),
+                "{ctx}: reaches({u}, {v})"
+            );
+            assert_eq!(
+                index.strongly_connected(u, v).unwrap(),
+                from_u.contains(v) && from_v.contains(u),
+                "{ctx}: strongly_connected({u}, {v})"
+            );
+        }
+    }
+}
+
+fn chain(names: &[&str], extra_isolated: usize) -> Graph {
+    let mut g = Graph::directed();
+    g.add_nodes(names.iter().copied()).unwrap();
+    for i in 0..extra_isolated {
+        g.add_node(&format!("zz{i:03}")).unwrap();
+    }
+    for w in names.windows(2) {
+        g.add_edge(w[0], w[1], 1).unwrap();
+    }
+    g
+}
+
+#[test]
+fn cycle_closing_insertions_merge_components_incrementally() {
+    let mut g = chain(&["a", "b", "c", "d"], 0);
+    let v1 = strong_components(&g.commit("chain")).unwrap();
+    assert_eq!(v1.component_count(), 4);
+    assert!(v1.is_acyclic());
+    g.add_edge("d", "b", 1).unwrap();
+    let v2 = v1.at(&g.commit("loop b-c-d")).unwrap();
+    assert_eq!(v2.mode(), UpdateMode::Incremental);
+    assert_eq!(v2.stats().merged_components, 2);
+    assert_eq!(v2.stats().searched_insertions, 1);
+    assert_eq!(
+        ids(&v2),
+        vec![
+            vec!["a".to_string()],
+            vec!["b".to_string(), "c".to_string(), "d".to_string()]
+        ]
+    );
+    assert!(!v2.is_acyclic());
+    g.add_edge("d", "a", 1).unwrap();
+    let v3 = v2.at(&g.commit("loop a-...-d")).unwrap();
+    assert_eq!(v3.component_count(), 1);
+    assert_eq!(v3.stats().merged_components, 1);
+    // Older indexes are untouched.
+    assert_eq!((v1.component_count(), v2.component_count()), (4, 2));
+}
+
+#[test]
+fn insertions_that_respect_the_order_need_no_search() {
+    let mut g = chain(&["a", "b", "c"], 0);
+    let v1 = StrongComponents::build(&g.commit("chain")).unwrap();
+    g.add_edge("a", "c", 1).unwrap();
+    let v2 = v1.at(&g.commit("shortcut")).unwrap();
+    assert_eq!(v2.stats().ordered_insertions, 1);
+    assert_eq!(v2.stats().searched_insertions, 0);
+    assert_eq!(v2.component_count(), 3);
+}
+
+#[test]
+fn reordering_keeps_reachability_answers_exact() {
+    // Two chains; the new arc d -> a orders c-d before a-b.
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b", "c", "d"]).unwrap();
+    g.add_edges([("a", "b", 1), ("c", "d", 1)]).unwrap();
+    let mut model = Model::new(true);
+    for n in ["a", "b", "c", "d"] {
+        model.nodes.insert(n.into());
+    }
+    model.edges.insert(("a".into(), "b".into()), 1);
+    model.edges.insert(("c".into(), "d".into()), 1);
+    let v1 = StrongComponents::build(&g.commit("")).unwrap();
+    check(&model, &v1, "before");
+    for (u, v) in [("d", "a"), ("b", "c")] {
+        g.add_edge(u, v, 1).unwrap();
+        model.edges.insert((u.into(), v.into()), 1);
+        let next = v1.at(&g.commit(&format!("{u}->{v}"))).unwrap();
+        check(&model, &next, &format!("after {u}->{v}"));
+    }
+}
+
+#[test]
+fn conservative_policy_rebuilds_on_removals_with_a_reason() {
+    let mut g = chain(&["a", "b", "c"], 0);
+    g.add_edge("c", "a", 1).unwrap();
+    let v1 = StrongComponents::build(&g.commit("cycle")).unwrap();
+    g.remove_edge("b", "c").unwrap();
+    let v2 = v1.at(&g.commit("cut")).unwrap();
+    assert_eq!(v2.mode(), UpdateMode::Rebuild);
+    let reason = v2.stats().reason.clone().unwrap();
+    assert!(reason.contains("removed"), "{reason}");
+    assert_eq!(v2.component_count(), 3);
+}
+
+#[test]
+fn dynamic_removals_bypassed_inside_a_component_stay_incremental() {
+    let mut g = chain(&["a", "b", "c"], 4);
+    g.add_edges([("c", "a", 1), ("a", "c", 1)]).unwrap();
+    let v1 = StrongComponents::build_with(&g.commit("cycle"), UpdatePolicy::Dynamic).unwrap();
+    g.remove_edge("a", "c").unwrap();
+    let v2 = v1.at(&g.commit("drop chord")).unwrap();
+    assert_eq!(v2.mode(), UpdateMode::Incremental);
+    assert_eq!(v2.stats().verified_removals, 1);
+    assert_eq!(v2.stats().recomputed_components, 0);
+    assert_eq!(v2.component_size("b").unwrap(), 3);
+}
+
+#[test]
+fn dynamic_removals_that_split_a_component_recompute_it_locally() {
+    let mut g = chain(&["a", "b", "c"], 4);
+    g.add_edge("c", "a", 1).unwrap();
+    let v1 = StrongComponents::build_with(&g.commit("cycle"), UpdatePolicy::Dynamic).unwrap();
+    g.remove_edge("b", "c").unwrap();
+    let v2 = v1.at(&g.commit("cut")).unwrap();
+    assert_eq!(v2.mode(), UpdateMode::Incremental, "{:?}", v2.stats());
+    assert_eq!(v2.stats().recomputed_components, 1);
+    assert_eq!(v2.component_count(), 7);
+    assert!(v2.is_acyclic());
+    assert!(v2.reaches("c", "b").unwrap() && !v2.reaches("b", "c").unwrap());
+    // Removing a node of a multi-node component recomputes it as well.
+    let mut h = v1.snapshot().branch();
+    h.remove_node("b").unwrap();
+    let v3 = v1.at(&h.commit("without b")).unwrap();
+    assert_eq!(v3.mode(), UpdateMode::Incremental);
+    assert_eq!(v3.stats().removed_nodes, 1);
+    assert_eq!(v3.component_count(), 6);
+    assert!(v3.reaches("c", "a").unwrap() && !v3.reaches("a", "c").unwrap());
+}
+
+#[test]
+fn splitting_a_component_with_most_of_the_nodes_rebuilds() {
+    let mut g = chain(&["a", "b", "c", "d"], 1);
+    g.add_edge("d", "a", 1).unwrap();
+    let v1 = StrongComponents::build_with(&g.commit("cycle"), UpdatePolicy::Dynamic).unwrap();
+    g.remove_edge("a", "b").unwrap();
+    let v2 = v1.at(&g.commit("cut")).unwrap();
+    assert_eq!(v2.mode(), UpdateMode::Rebuild);
+    let reason = v2.stats().reason.clone().unwrap();
+    assert!(reason.contains("more than half"), "{reason}");
+    assert_eq!(v2.component_count(), 5);
+}
+
+#[test]
+fn cycles_through_most_of_the_graph_rebuild_with_a_reason() {
+    // Closing a 3,000-node chain into a cycle makes both ordered searches walk the whole chain:
+    // about twice the graph, over the budget of a quarter of the graph, so the index rebuilds.
+    let names: Vec<String> = (0..3_000).map(|i| format!("c{i:04}")).collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut g = chain(&refs, 0);
+    let v1 = StrongComponents::build(&g.commit("chain")).unwrap();
+    g.add_edge(refs[2_999], refs[0], 1).unwrap();
+    let v2 = v1.at(&g.commit("ring")).unwrap();
+    assert_eq!(v2.mode(), UpdateMode::Rebuild, "{:?}", v2.stats());
+    let reason = v2.stats().reason.clone().unwrap();
+    assert!(reason.contains("exceeded their budget"), "{reason}");
+    assert_eq!(v2.component_count(), 1);
+    // A short cycle in the same graph stays incremental.
+    let mut w = g.commit("").branch();
+    w.remove_edge(refs[2_999], refs[0]).unwrap();
+    let v3 = v1.at(&w.commit("chain again")).unwrap();
+    let mut w = w.commit("").branch();
+    w.add_edge(refs[20], refs[10], 1).unwrap();
+    let v4 = v3.at(&w.commit("short cycle")).unwrap();
+    assert_eq!(v4.mode(), UpdateMode::Incremental, "{:?}", v4.stats());
+    assert_eq!(v4.component_size(refs[15]).unwrap(), 11);
+}
+
+#[test]
+fn exhausted_label_intervals_rebuild_and_restart() {
+    // A bidirectional chain c00 <-> c01 <-> ... is one component. Removing c(k+1) -> c(k)
+    // peels c(k) off; the rest keeps half of the label interval each time, so the 33rd split
+    // cannot be placed and rebuilds; the next split is incremental again.
+    let names: Vec<String> = (0..40).map(|i| format!("c{i:02}")).collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut g = chain(&refs, 50);
+    for w in refs.windows(2) {
+        g.add_edge(w[1], w[0], 1).unwrap();
+    }
+    let mut index = StrongComponents::build_with(&g.commit(""), UpdatePolicy::Dynamic).unwrap();
+    for k in 0..34 {
+        g.remove_edge(refs[k + 1], refs[k]).unwrap();
+        index = index.at(&g.commit(&format!("peel {k}"))).unwrap();
+        let expected = if k == 32 {
+            UpdateMode::Rebuild
+        } else {
+            UpdateMode::Incremental
+        };
+        assert_eq!(index.mode(), expected, "step {k}: {:?}", index.stats());
+        assert_eq!(index.component_size(refs[39]).unwrap(), 39 - k, "step {k}");
+        assert_eq!(index.component_count(), 50 + k + 2, "step {k}");
+    }
+    let reason = index.stats().reason.clone();
+    assert_eq!(reason, None);
+}
+
+#[test]
+fn self_loops_make_a_graph_cyclic() {
+    let mut g = chain(&["a", "b"], 0);
+    let v1 = StrongComponents::build_with(&g.commit(""), UpdatePolicy::Dynamic).unwrap();
+    g.add_edge("b", "b", 0).unwrap();
+    let v2 = v1.at(&g.commit("loop")).unwrap();
+    assert!(v1.is_acyclic() && !v2.is_acyclic());
+    assert_eq!(v2.component_count(), 2);
+    g.remove_edge("b", "b").unwrap();
+    let v3 = v2.at(&g.commit("no loop")).unwrap();
+    assert!(v3.is_acyclic());
+    assert_eq!(v3.mode(), UpdateMode::Incremental);
+}
+
+#[test]
+fn errors_and_lineage_rules() {
+    let mut u = Graph::undirected();
+    u.add_node("a").unwrap();
+    assert_eq!(
+        StrongComponents::build(&u.commit("")).unwrap_err(),
+        Error::RequiresDirected
+    );
+    let mut g = chain(&["a", "b"], 0);
+    let base = g.commit("base");
+    let index = StrongComponents::build(&base).unwrap();
+    assert!(matches!(
+        index.strongly_connected("a", "zz").unwrap_err(),
+        Error::NodeNotFound(_)
+    ));
+    assert!(matches!(
+        index.reaches("zz", "a").unwrap_err(),
+        Error::NodeNotFound(_)
+    ));
+    let mut sibling = base.branch();
+    sibling.add_edge("b", "a", 1).unwrap();
+    let left = sibling.commit("left");
+    g.add_node("c").unwrap();
+    let right = g.commit("right");
+    let at_left = index.at(&left).unwrap();
+    assert!(matches!(
+        at_left.at(&right).unwrap_err(),
+        Error::NotDescendant { .. }
+    ));
+    assert!(matches!(
+        at_left.at(&base).unwrap_err(),
+        Error::NotDescendant { .. }
+    ));
+    let other = chain(&["a", "b"], 0).commit("");
+    assert_eq!(index.at(&other).unwrap_err(), Error::UnrelatedLineage);
+    assert_eq!(index.at(&base).unwrap().mode(), UpdateMode::Build);
+    let switched = index.with_policy(UpdatePolicy::Dynamic);
+    assert_eq!(
+        (index.policy(), switched.policy()),
+        (UpdatePolicy::Conservative, UpdatePolicy::Dynamic)
+    );
+    assert_eq!(switched.version_id(), index.version_id());
+}
+
+/// One random edit applied to both the workspace and the model.
+fn random_edit(rng: &mut Rng, g: &mut Graph, model: &mut Model, next_id: &mut usize) {
+    let nodes: Vec<String> = model.nodes.iter().cloned().collect();
+    match rng.below(10) {
+        0 => {
+            let id = format!("n{next_id:03}");
+            *next_id += 1;
+            g.add_node(&id).unwrap();
+            model.nodes.insert(id);
+        }
+        1 if nodes.len() > 2 => {
+            let id = rng.pick(&nodes).clone();
+            g.remove_node(&id).unwrap();
+            model.nodes.remove(&id);
+            model.edges.retain(|(u, v), _| u != &id && v != &id);
+        }
+        2..=4 if !model.edges.is_empty() => {
+            let keys: Vec<(String, String)> = model.edges.keys().cloned().collect();
+            let (u, v) = rng.pick(&keys).clone();
+            g.remove_edge(&u, &v).unwrap();
+            model.edges.remove(&(u, v));
+        }
+        _ if !nodes.is_empty() => {
+            let u = rng.pick(&nodes).clone();
+            let v = rng.pick(&nodes).clone();
+            if !model.edges.contains_key(&(u.clone(), v.clone())) {
+                g.add_edge(&u, &v, 1).unwrap();
+                model.edges.insert((u, v), 1);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn random_histories_match_mutual_reachability_under_both_policies() {
+    let mut totals = [0u64; 6];
+    for seed in 0..60u64 {
+        let mut rng = Rng::new(0x5CC0 + seed);
+        let mut model = common::random_model(&mut rng, true, 10, 20, 1);
+        for i in 0..12 {
+            model.nodes.insert(format!("iso{i:02}"));
+        }
+        let mut g = model.build();
+        let base = g.commit("base");
+        let mut conservative = StrongComponents::build(&base).unwrap();
+        let mut dynamic = StrongComponents::build_with(&base, UpdatePolicy::Dynamic).unwrap();
+        let mut history: Vec<(Snapshot, Model)> = vec![(base, model.clone())];
+        let mut next_id = 0;
+        for step in 0..24 {
+            for _ in 0..1 + rng.below(3) {
+                random_edit(&mut rng, &mut g, &mut model, &mut next_id);
+            }
+            let snap = g.commit(&format!("step {step}"));
+            let ctx = format!("seed {seed} step {step}");
+            conservative = conservative.at(&snap).unwrap();
+            dynamic = dynamic.at(&snap).unwrap();
+            check(&model, &conservative, &format!("{ctx} conservative"));
+            check(&model, &dynamic, &format!("{ctx} dynamic"));
+            assert_eq!(ids(&dynamic), ids(&StrongComponents::build(&snap).unwrap()));
+            // A multi-commit jump from a random ancestor.
+            let (old, _) = &history[rng.below(history.len() as u64) as usize];
+            let jump = StrongComponents::build_with(old, UpdatePolicy::Dynamic)
+                .unwrap()
+                .at(&snap)
+                .unwrap();
+            check(&model, &jump, &format!("{ctx} jump"));
+            let s = dynamic.stats();
+            totals[0] += u64::from(dynamic.mode() == UpdateMode::Incremental);
+            totals[1] += s.merged_components;
+            totals[2] += s.recomputed_components;
+            totals[3] += s.verified_removals;
+            totals[4] += s.searched_insertions;
+            totals[5] += s.removed_nodes;
+            history.push((snap, model.clone()));
+        }
+        // Every retained version still answers for its own content.
+        let (old, old_model) = &history[history.len() / 2];
+        check(old_model, &strong_components(old).unwrap(), "retained");
+    }
+    // The incremental machinery was exercised, not bypassed by rebuilds.
+    assert!(totals.iter().all(|&t| t > 20), "{totals:?}");
+}

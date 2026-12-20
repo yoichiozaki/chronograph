@@ -1,0 +1,970 @@
+//! Maximum `s`-`t` flow and the canonical minimum cut, maintained across versions.
+//!
+//! Edge weights are capacities. On a directed graph every arc carries flow in its direction; on
+//! an undirected graph an edge of capacity `c` carries up to `c` in either direction.
+//! Self-loops never carry flow. The index stores one maximum flow as *net* flows per node pair
+//! (persistent per-node buckets of nonzero values, [`crate::pvec`]), the flow value, and the
+//! source side of the **minimal minimum cut**: the nodes reachable from the source in the
+//! residual graph. That set is the same for every maximum flow, so it is canonical, and the
+//! arcs leaving it are saturated with a total capacity equal to the flow value.
+//!
+//! Builds run Dinic's algorithm (BFS levels, blocking flows by iterative DFS with current-arc
+//! pointers). Advancing to a descendant starts from the previous flow:
+//!
+//! * insertions and capacity increases keep the previous flow feasible and can only enlarge the
+//!   residual graph, so the previous source side `S` can only grow. When no removal or decrease
+//!   is pending, the index first searches only from the new residual arcs that leave `S`
+//!   (the idea of reusing the previous solution's search trees in dynamic graph cuts, Kohli and
+//!   Torr): if that search misses the sink, the previous flow is still maximum and `S` grows by
+//!   the nodes it reached, at a cost proportional to the growth instead of a search over the
+//!   whole source side ([`FlowStats::reused_cut`]). Otherwise Dinic continues from the previous
+//!   flow (often a few augmenting paths plus one residual search proving maximality);
+//! * under the `Conservative` policy (default) any removal or capacity decrease rebuilds with a
+//!   reason; under `Dynamic` the flow on every pair whose new capacity is too small is cut
+//!   back, the resulting excess is rerouted along residual paths (to the deficit, or back to the
+//!   source or sink) and Dinic then restores maximality.
+//!
+//! The flow value and the cut are unique, so every incremental result equals a fresh build.
+//! Repairs whose rerouting searches exceed four times the size of the graph rebuild with a
+//! reason. Dinic phases are not budgeted: continuing from a feasible flow does at most the work
+//! of a solve from zero plus the work already spent on the update.
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::fmt;
+use std::sync::Arc;
+
+use crate::diff::compose;
+use crate::error::{Error, Result};
+use crate::graph::{GraphState, Snapshot, bucket_find};
+use crate::pvec::{CopyStats, PVec};
+use crate::sssp::{UpdateMode, UpdatePolicy};
+use crate::symbols::{Handle, NamesView};
+use crate::version::{VersionId, VersionMeta, descendant_path};
+
+/// Net flows from one node to its neighbors, sorted by neighbor handle, all nonzero.
+type FlowBucket = Arc<[(Handle, i128)]>;
+
+/// Counters describing how one [`MaxFlow`] version was produced.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FlowStats {
+    /// Build, incremental or rebuild.
+    pub mode: UpdateMode,
+    /// Why a rebuild was necessary (`None` otherwise).
+    pub reason: Option<String>,
+    /// Commits between the previous index version and the target (0 for a build).
+    pub version_steps: u64,
+    /// Distinct logical edges changed on those commits (any kind).
+    pub changed_edges: u64,
+    /// Adjacency entries examined by residual searches.
+    pub scanned_edges: u64,
+    /// Dinic phases (BFS level graphs), including the final one that proves maximality.
+    pub phases: u64,
+    /// Augmenting paths along which flow was pushed (including rerouting paths).
+    pub augmenting_paths: u64,
+    /// Node pairs whose flow exceeded a reduced capacity and was cut back (dynamic policy).
+    pub repaired_pairs: u64,
+    /// Whether the previous minimum cut proved maximality after a local search from the new
+    /// residual arcs (insertions and capacity increases only; no Dinic phase ran).
+    pub reused_cut: bool,
+    /// Shared trie nodes copied by path copying (incremental only).
+    pub copied_blocks: u64,
+}
+
+impl FlowStats {
+    fn new(mode: UpdateMode) -> Self {
+        FlowStats {
+            mode,
+            reason: None,
+            version_steps: 0,
+            changed_edges: 0,
+            scanned_edges: 0,
+            phases: 0,
+            augmenting_paths: 0,
+            repaired_pairs: 0,
+            reused_cut: false,
+            copied_blocks: 0,
+        }
+    }
+}
+
+struct FlowInner {
+    snapshot: Snapshot,
+    policy: UpdatePolicy,
+    source: Handle,
+    sink: Handle,
+    flows: PVec<Option<FlowBucket>>,
+    value: u128,
+    /// Source side of the minimal minimum cut, sorted by handle.
+    side: Arc<[Handle]>,
+    stats: FlowStats,
+}
+
+/// Immutable maximum-flow index of one version, from one source to one sink. Cloning is
+/// `O(1)`.
+///
+/// ```
+/// use chronograph_core::{Graph, MaxFlow, UpdateMode};
+///
+/// let mut g = Graph::directed();
+/// g.add_nodes(["s", "a", "b", "t"])?;
+/// g.add_edges([("s", "a", 3), ("s", "b", 2), ("a", "t", 2), ("b", "t", 3), ("a", "b", 1)])?;
+/// let v1 = MaxFlow::build(&g.commit("network"), "s", "t")?;
+/// assert_eq!(v1.value(), 5);
+/// g.set_weight("a", "t", 4)?;
+/// let v2 = v1.at(&g.commit("wider link"))?;
+/// assert_eq!((v2.value(), v2.mode()), (5, UpdateMode::Incremental));
+/// let cut: Vec<String> = v2.source_side().iter().map(|s| s.to_string()).collect();
+/// assert_eq!(cut, ["s"]);
+/// # Ok::<(), chronograph_core::Error>(())
+/// ```
+#[derive(Clone)]
+pub struct MaxFlow {
+    inner: Arc<FlowInner>,
+}
+
+impl fmt::Debug for MaxFlow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MaxFlow")
+            .field("source", &self.source())
+            .field("sink", &self.sink())
+            .field("version_id", &self.version_id())
+            .field("value", &self.inner.value)
+            .field("mode", &self.inner.stats.mode)
+            .field("policy", &self.inner.policy)
+            .finish()
+    }
+}
+
+#[inline]
+fn canonical(x: Handle, y: Handle) -> ((Handle, Handle), i128) {
+    if x < y { ((x, y), 1) } else { ((y, x), -1) }
+}
+
+/// Net flows of one update: an overlay of changed pairs on the previous index's buckets.
+struct Flows<'a> {
+    base: &'a PVec<Option<FlowBucket>>,
+    overlay: HashMap<(Handle, Handle), i128>,
+}
+
+impl Flows<'_> {
+    /// Net flow from `x` to `y`.
+    fn get(&self, x: Handle, y: Handle) -> i128 {
+        let (key, sign) = canonical(x, y);
+        let v = match self.overlay.get(&key) {
+            Some(&v) => v,
+            None => self
+                .base
+                .get(key.0 as usize)
+                .and_then(Option::as_ref)
+                .and_then(|b| b.binary_search_by_key(&key.1, |e| e.0).ok().map(|i| b[i].1))
+                .unwrap_or(0),
+        };
+        sign * v
+    }
+
+    fn set(&mut self, x: Handle, y: Handle, v: i128) {
+        let (key, sign) = canonical(x, y);
+        self.overlay.insert(key, sign * v);
+    }
+
+    fn add(&mut self, x: Handle, y: Handle, delta: i128) {
+        let v = self.get(x, y) + delta;
+        self.set(x, y, v);
+    }
+
+    /// Writes every changed pair into persistent buckets (both endpoints), dropping zeros;
+    /// `removed` nodes lose their bucket.
+    fn commit(self, removed: &[Handle], copies: &mut CopyStats) -> PVec<Option<FlowBucket>> {
+        let mut per_node: BTreeMap<Handle, Vec<(Handle, i128)>> = BTreeMap::new();
+        for (&(a, b), &v) in &self.overlay {
+            per_node.entry(a).or_default().push((b, v));
+            per_node.entry(b).or_default().push((a, -v));
+        }
+        let mut out = self.base.clone();
+        for (node, mut changes) in per_node {
+            changes.sort_unstable();
+            let mut merged: BTreeMap<Handle, i128> = self
+                .base
+                .get(node as usize)
+                .and_then(Option::as_ref)
+                .map(|b| b.iter().copied().collect())
+                .unwrap_or_default();
+            for (other, v) in changes {
+                if v == 0 {
+                    merged.remove(&other);
+                } else {
+                    merged.insert(other, v);
+                }
+            }
+            let bucket =
+                (!merged.is_empty()).then(|| merged.into_iter().collect::<Vec<_>>().into());
+            out.set(node as usize, bucket, copies);
+        }
+        for &h in removed {
+            out.set(h as usize, None, copies);
+        }
+        out
+    }
+}
+
+/// Signals that an update exceeded its search budget.
+struct OverBudget;
+
+/// Residual-graph searches and Dinic phases over one version.
+struct Solver<'a> {
+    state: &'a GraphState,
+    names: NamesView,
+    directed: bool,
+    source: Handle,
+    sink: Handle,
+    flows: Flows<'a>,
+    /// Per node: neighbors with the capacity of the arc towards them, computed once.
+    forward: HashMap<Handle, Arc<[(Handle, u64)]>>,
+    /// Per node: neighbors with the capacity of the arc from them.
+    backward: HashMap<Handle, Arc<[(Handle, u64)]>>,
+    level: Vec<u32>,
+    /// Nodes removed by the update: their flows are cut and they need no conservation.
+    removed: HashSet<Handle>,
+    stats: FlowStats,
+    budget: u64,
+}
+
+const UNSEEN: u32 = u32::MAX;
+
+impl<'a> Solver<'a> {
+    fn new(
+        snapshot: &'a Snapshot,
+        (source, sink): (Handle, Handle),
+        base: &'a PVec<Option<FlowBucket>>,
+        removed: &[Handle],
+        stats: FlowStats,
+        budget: u64,
+    ) -> Self {
+        Solver {
+            state: snapshot.state(),
+            names: snapshot.names(),
+            directed: snapshot.is_directed(),
+            source,
+            sink,
+            flows: Flows {
+                base,
+                overlay: HashMap::new(),
+            },
+            forward: HashMap::new(),
+            backward: HashMap::new(),
+            level: Vec::new(),
+            removed: removed.iter().copied().collect(),
+            stats,
+            budget,
+        }
+    }
+
+    fn charge(&mut self, cost: usize) -> std::result::Result<(), OverBudget> {
+        self.stats.scanned_edges += cost as u64;
+        if self.stats.scanned_edges > self.budget {
+            Err(OverBudget)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// `(neighbor, capacity)` of the arcs leaving `x` (forward) or entering `x` (backward),
+    /// with zero capacity for neighbors linked only the other way (their flow can be undone).
+    fn arcs(
+        &mut self,
+        x: Handle,
+        forward: bool,
+    ) -> std::result::Result<Arc<[(Handle, u64)]>, OverBudget> {
+        let cache = if forward {
+            &self.forward
+        } else {
+            &self.backward
+        };
+        if let Some(a) = cache.get(&x) {
+            return Ok(a.clone());
+        }
+        let state = self.state;
+        let (same, other) = if !self.directed {
+            (state.out(x), &[][..])
+        } else if forward {
+            (state.out(x), state.inc(x))
+        } else {
+            (state.inc(x), state.out(x))
+        };
+        self.charge(same.len() + other.len())?;
+        let mut list: Vec<(Handle, u64)> = same
+            .iter()
+            .filter(|a| a.node != x)
+            .map(|a| (a.node, a.weight()))
+            .collect();
+        for a in other {
+            if a.node != x && bucket_find(same, a.node, &self.names).is_err() {
+                list.push((a.node, 0));
+            }
+        }
+        let list: Arc<[(Handle, u64)]> = list.into();
+        let cache = if forward {
+            &mut self.forward
+        } else {
+            &mut self.backward
+        };
+        cache.insert(x, list.clone());
+        Ok(list)
+    }
+
+    /// Residual capacity of `x → y` given the capacity of that arc.
+    #[inline]
+    fn residual(&self, x: Handle, y: Handle, cap: u64) -> i128 {
+        i128::from(cap) - self.flows.get(x, y)
+    }
+
+    /// BFS levels from the source; `true` if the sink is reachable. `touched` lists the nodes
+    /// whose level was set (the source side when the sink is unreachable).
+    fn levels(&mut self, touched: &mut Vec<Handle>) -> std::result::Result<bool, OverBudget> {
+        if self.level.is_empty() {
+            self.level = vec![UNSEEN; self.state.bound];
+        }
+        for &h in touched.iter() {
+            self.level[h as usize] = UNSEEN;
+        }
+        touched.clear();
+        self.stats.phases += 1;
+        self.level[self.source as usize] = 0;
+        touched.push(self.source);
+        let mut queue = VecDeque::from([self.source]);
+        while let Some(x) = queue.pop_front() {
+            let lx = self.level[x as usize];
+            let arcs = self.arcs(x, true)?;
+            self.charge(arcs.len())?;
+            for &(y, cap) in arcs.iter() {
+                if self.level[y as usize] == UNSEEN && self.residual(x, y, cap) > 0 {
+                    self.level[y as usize] = lx + 1;
+                    touched.push(y);
+                    queue.push_back(y);
+                }
+            }
+        }
+        Ok(self.level[self.sink as usize] != UNSEEN)
+    }
+
+    /// Pushes the bottleneck amount along `path` (forward orientation), at most `limit`.
+    fn augment(&mut self, path: &[(Handle, u64)], limit: i128) -> i128 {
+        let mut b = limit;
+        for w in path.windows(2) {
+            b = b.min(self.residual(w[0].0, w[1].0, w[1].1));
+        }
+        for w in path.windows(2) {
+            self.flows.add(w[0].0, w[1].0, b);
+        }
+        self.stats.augmenting_paths += 1;
+        b
+    }
+
+    /// One blocking flow on the current level graph (iterative DFS with current-arc pointers).
+    fn blocking_flow(&mut self) -> std::result::Result<(), OverBudget> {
+        let mut next: HashMap<Handle, usize> = HashMap::new();
+        // Path entries: (node, capacity of the arc into it from its predecessor).
+        let mut path: Vec<(Handle, u64)> = vec![(self.source, 0)];
+        while let Some(&(x, _)) = path.last() {
+            if x == self.sink {
+                self.augment(&path, i128::MAX);
+                path.truncate(1);
+                continue;
+            }
+            let arcs = self.arcs(x, true)?;
+            let i = next.entry(x).or_insert(0);
+            let mut advanced = false;
+            while *i < arcs.len() {
+                let (y, cap) = arcs[*i];
+                if self.level[y as usize] == self.level[x as usize].wrapping_add(1)
+                    && self.level[y as usize] != UNSEEN
+                    && self.residual(x, y, cap) > 0
+                {
+                    path.push((y, cap));
+                    advanced = true;
+                    break;
+                }
+                *i += 1;
+            }
+            if !advanced {
+                // Dead end: no augmenting path continues through x in this phase.
+                self.level[x as usize] = UNSEEN;
+                path.pop();
+                if let Some(&(p, _)) = path.last() {
+                    *next.entry(p).or_insert(0) += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Dinic until the sink is unreachable; returns the source side of the minimal cut.
+    fn maximize(&mut self) -> std::result::Result<Vec<Handle>, OverBudget> {
+        let mut touched = Vec::new();
+        while self.levels(&mut touched)? {
+            self.blocking_flow()?;
+        }
+        touched.sort_unstable();
+        Ok(touched)
+    }
+
+    /// BFS along residual arcs from `start` (forward) or against them (backward, finding a
+    /// residual path that ends at `start`) to the first node accepted by `goal`. Returns the
+    /// path in forward orientation with the capacity of each arc into the next node.
+    fn find_path(
+        &mut self,
+        start: Handle,
+        forward: bool,
+        goal: impl Fn(Handle) -> bool,
+    ) -> std::result::Result<Option<Vec<(Handle, u64)>>, OverBudget> {
+        let mut parent: HashMap<Handle, (Handle, u64)> = HashMap::new();
+        let mut seen = HashSet::from([start]);
+        let mut queue = VecDeque::from([start]);
+        let mut found = None;
+        'search: while let Some(x) = queue.pop_front() {
+            // Charge every expansion, cached lists included: repairs run one search per
+            // rerouted path and must stay within the update's budget.
+            let arcs = self.arcs(x, forward)?;
+            self.charge(arcs.len())?;
+            for &(y, cap) in arcs.iter() {
+                // Forward: arc x → y with capacity cap. Backward: arc y → x with capacity cap.
+                let r = if forward {
+                    self.residual(x, y, cap)
+                } else {
+                    self.residual(y, x, cap)
+                };
+                if r > 0 && seen.insert(y) {
+                    parent.insert(y, (x, cap));
+                    if goal(y) {
+                        found = Some(y);
+                        break 'search;
+                    }
+                    queue.push_back(y);
+                }
+            }
+        }
+        let Some(end) = found else {
+            return Ok(None);
+        };
+        // Walk back to `start`; `nodes[i]` reached `nodes[i + 1]` through an arc of `caps[i]`.
+        let mut nodes = vec![end];
+        let mut caps = Vec::new();
+        let mut cur = end;
+        while cur != start {
+            let (p, cap) = parent[&cur];
+            nodes.push(p);
+            caps.push(cap);
+            cur = p;
+        }
+        // Collected from `end` back to `start`: for a forward search that is the reversed path;
+        // for a backward search it is already in arc direction (end → ... → start).
+        let mut path: Vec<(Handle, u64)> = Vec::with_capacity(nodes.len());
+        if forward {
+            nodes.reverse();
+            caps.reverse();
+            path.push((nodes[0], 0));
+            for (i, &n) in nodes.iter().enumerate().skip(1) {
+                path.push((n, caps[i - 1]));
+            }
+        } else {
+            path.push((nodes[0], 0));
+            for (i, &n) in nodes.iter().enumerate().skip(1) {
+                path.push((n, caps[i - 1]));
+            }
+        }
+        Ok(Some(path))
+    }
+
+    /// Cuts the flow on `x → y` back to `cap` (the new capacity in that direction), then
+    /// restores conservation at `x` (surplus) and `y` (deficit) along residual paths.
+    fn repair(&mut self, x: Handle, y: Handle, cap: u64) -> std::result::Result<bool, OverBudget> {
+        let excess = self.flows.get(x, y) - i128::from(cap);
+        if excess <= 0 {
+            return Ok(true);
+        }
+        self.stats.repaired_pairs += 1;
+        self.flows.add(x, y, -excess);
+        let (s, t) = (self.source, self.sink);
+        // Terminals and removed nodes need no conservation.
+        let free = |h: Handle| h == s || h == t || self.removed.contains(&h);
+        let (x_free, y_free) = (free(x), free(y));
+        let mut surplus = if x_free { 0 } else { excess };
+        let mut deficit = if y_free { 0 } else { excess };
+        // Surplus at x: send it to y's deficit while one remains, otherwise to a terminal.
+        while surplus > 0 {
+            let want_y = deficit > 0;
+            let Some(path) = self.find_path(x, true, |h| (want_y && h == y) || h == s || h == t)?
+            else {
+                return Ok(false);
+            };
+            let end = path.last().expect("nonempty path").0;
+            let pushed = self.augment(&path, surplus);
+            surplus -= pushed;
+            if end == y && deficit > 0 {
+                deficit -= pushed;
+            }
+        }
+        // Remaining deficit at y: pull flow into it from a terminal.
+        while deficit > 0 {
+            let Some(path) = self.find_path(y, false, |h| h == s || h == t)? else {
+                return Ok(false);
+            };
+            deficit -= self.augment(&path, deficit);
+        }
+        Ok(true)
+    }
+
+    /// Net flow out of the source.
+    fn value(&mut self) -> u128 {
+        let s = self.source;
+        let mut total: i128 = 0;
+        let mut seen = HashSet::new();
+        for (&(a, b), &v) in &self.flows.overlay {
+            if a == s {
+                total += v;
+                seen.insert(b);
+            } else if b == s {
+                total -= v;
+                seen.insert(a);
+            }
+        }
+        if let Some(bucket) = self.flows.base.get(s as usize).and_then(Option::as_ref) {
+            for &(other, v) in bucket.iter() {
+                if !seen.contains(&other) {
+                    total += v;
+                }
+            }
+        }
+        u128::try_from(total).expect("a maximum flow leaves the source")
+    }
+}
+
+impl MaxFlow {
+    /// Builds the index (mode `Build`) with the conservative policy. `NodeNotFound` for an
+    /// unknown terminal, `InvalidArgument` if source and sink are the same node.
+    pub fn build(snapshot: &Snapshot, source: &str, sink: &str) -> Result<Self> {
+        Self::build_with(snapshot, source, sink, UpdatePolicy::default())
+    }
+
+    /// Builds the index (mode `Build`) with an explicit update policy.
+    pub fn build_with(
+        snapshot: &Snapshot,
+        source: &str,
+        sink: &str,
+        policy: UpdatePolicy,
+    ) -> Result<Self> {
+        let (s, t) = (snapshot.resolve(source)?, snapshot.resolve(sink)?);
+        if s == t {
+            return Err(Error::InvalidArgument(
+                "source and sink must be different nodes".into(),
+            ));
+        }
+        let empty = PVec::new();
+        let solver = Solver::new(
+            snapshot,
+            (s, t),
+            &empty,
+            &[],
+            FlowStats::new(UpdateMode::Build),
+            u64::MAX,
+        );
+        Ok(Self::finish(snapshot, policy, solver, &[]))
+    }
+
+    /// Runs Dinic to maximality from the solver's current flow (without a budget) and builds
+    /// the index; `removed` nodes lose their flow buckets.
+    fn finish(
+        snapshot: &Snapshot,
+        policy: UpdatePolicy,
+        mut solver: Solver<'_>,
+        removed: &[Handle],
+    ) -> Self {
+        solver.budget = u64::MAX;
+        let side = match solver.maximize() {
+            Ok(side) => side,
+            Err(OverBudget) => unreachable!("Dinic phases run without a budget"),
+        };
+        let value = solver.value();
+        let (s, t) = (solver.source, solver.sink);
+        let mut stats = solver.stats;
+        let mut copies = CopyStats::default();
+        let flows = solver.flows.commit(removed, &mut copies);
+        stats.copied_blocks = if stats.mode == UpdateMode::Incremental {
+            copies.copied
+        } else {
+            0
+        };
+        MaxFlow {
+            inner: Arc::new(FlowInner {
+                snapshot: snapshot.clone(),
+                policy,
+                source: s,
+                sink: t,
+                flows,
+                value,
+                side: side.into(),
+                stats,
+            }),
+        }
+    }
+
+    fn rebuild(&self, target: &Snapshot, mut stats: FlowStats, reason: String) -> Result<Self> {
+        stats.mode = UpdateMode::Rebuild;
+        stats.reason = Some(reason);
+        stats.scanned_edges = 0;
+        stats.phases = 0;
+        stats.augmenting_paths = 0;
+        stats.repaired_pairs = 0;
+        stats.reused_cut = false;
+        let empty = PVec::new();
+        let solver = Solver::new(
+            target,
+            (self.inner.source, self.inner.sink),
+            &empty,
+            &[],
+            stats,
+            u64::MAX,
+        );
+        Ok(Self::finish(target, self.inner.policy, solver, &[]))
+    }
+
+    /// Update policy (see [`UpdatePolicy`] and the module documentation).
+    pub fn policy(&self) -> UpdatePolicy {
+        self.inner.policy
+    }
+
+    /// The same index with another update policy for future [`MaxFlow::at`] calls. `O(1)`.
+    pub fn with_policy(&self, policy: UpdatePolicy) -> Self {
+        let inner = &self.inner;
+        MaxFlow {
+            inner: Arc::new(FlowInner {
+                snapshot: inner.snapshot.clone(),
+                policy,
+                source: inner.source,
+                sink: inner.sink,
+                flows: inner.flows.clone(),
+                value: inner.value,
+                side: inner.side.clone(),
+                stats: inner.stats.clone(),
+            }),
+        }
+    }
+
+    /// Insertions and capacity increases only (`increased` lists every arc whose residual
+    /// capacity grew, both directions for undirected edges): the previous flow stays feasible
+    /// and the previous source side `side` can only grow, by the nodes reachable from the new
+    /// residual arcs that leave it. Returns those nodes when the search misses the sink (no
+    /// augmenting path exists, so the previous flow is still maximum); `None` when it reaches
+    /// the sink.
+    fn extend(
+        solver: &mut Solver<'_>,
+        side: &[Handle],
+        increased: &[(Handle, Handle)],
+    ) -> Option<Vec<Handle>> {
+        let in_side = |h: Handle| side.binary_search(&h).is_ok();
+        let t = solver.sink;
+        // An arc from S to outside S had no residual capacity; after the increase it has.
+        let mut grown = Vec::new();
+        let mut seen = HashSet::new();
+        for &(x, y) in increased {
+            if in_side(x) && !in_side(y) && seen.insert(y) {
+                grown.push(y);
+            }
+        }
+        let mut i = 0;
+        while i < grown.len() {
+            let x = grown[i];
+            i += 1;
+            if x == t {
+                return None;
+            }
+            // Each node is expanded once, so the search stays within the (larger) budget.
+            let arcs = solver.arcs(x, true).ok()?;
+            solver.charge(arcs.len()).ok()?;
+            for &(y, cap) in arcs.iter() {
+                if !in_side(y) && !seen.contains(&y) && solver.residual(x, y, cap) > 0 {
+                    seen.insert(y);
+                    grown.push(y);
+                }
+            }
+        }
+        Some(grown)
+    }
+
+    /// First commit on `path` that removes something or lowers a capacity (conservative).
+    fn first_reduction(path: &[&VersionMeta], target: &Snapshot) -> Option<String> {
+        let names = target.names();
+        for meta in path {
+            if let Some(c) = meta.delta.nodes.iter().find(|c| c.before && !c.after) {
+                return Some(format!(
+                    "node {:?} removed in version {}",
+                    names.get(c.node),
+                    meta.id()
+                ));
+            }
+            for c in meta.delta.edges.iter() {
+                match (c.before, c.after) {
+                    (Some(_), None) => {
+                        return Some(format!(
+                            "edge ({:?}, {:?}) removed in version {}",
+                            names.get(c.u),
+                            names.get(c.v),
+                            meta.id()
+                        ));
+                    }
+                    (Some(b), Some(a)) if a < b => {
+                        return Some(format!(
+                            "capacity of edge ({:?}, {:?}) lowered from {b} to {a} in version {}",
+                            names.get(c.u),
+                            names.get(c.v),
+                            meta.id()
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        None
+    }
+
+    /// Index for `target` (same version or a strict descendant). Same error contract as
+    /// [`crate::ShortestPaths::at`], with `SourceMissing` / `SinkMissing` if a terminal was
+    /// removed; reductions are handled as described by the index's [`UpdatePolicy`].
+    pub fn at(&self, target: &Snapshot) -> Result<Self> {
+        let me = &self.inner.snapshot;
+        if !me.same_lineage(target) {
+            return Err(Error::UnrelatedLineage);
+        }
+        if me.same_version(target) {
+            return Ok(self.clone());
+        }
+        let path =
+            descendant_path(me.meta(), target.meta()).ok_or_else(|| Error::NotDescendant {
+                from: me.version_id().to_string(),
+                to: target.version_id().to_string(),
+            })?;
+        let state = target.state();
+        if !state.contains(self.inner.source) {
+            return Err(Error::SourceMissing(self.source().to_string()));
+        }
+        if !state.contains(self.inner.sink) {
+            return Err(Error::SinkMissing(self.sink().to_string()));
+        }
+        let mut stats = FlowStats::new(UpdateMode::Incremental);
+        stats.version_steps = path.len() as u64;
+        let (nodes, edges) = compose(&path);
+        stats.changed_edges = edges.len() as u64;
+        let directed = target.is_directed();
+        let mut increased = Vec::new();
+        for (&(u, v), &(b, a)) in &edges {
+            if u != v && a.unwrap_or(0) > b.unwrap_or(0) {
+                increased.push((u, v));
+                if !directed {
+                    increased.push((v, u));
+                }
+            }
+        }
+        // `edges` is a hash map: sort so the search, and therefore the stats, are deterministic.
+        increased.sort_unstable();
+        let mut repairs = Vec::new();
+        let mut removed = Vec::new();
+        match self.inner.policy {
+            UpdatePolicy::Conservative => {
+                if let Some(reason) = Self::first_reduction(&path, target) {
+                    return self.rebuild(target, stats, reason);
+                }
+            }
+            UpdatePolicy::Dynamic => {
+                removed = nodes
+                    .into_iter()
+                    .filter(|&(_, (before, after))| before && !after)
+                    .map(|(h, _)| h)
+                    .collect();
+                removed.sort_unstable();
+                let mut keys: Vec<_> = edges
+                    .into_iter()
+                    .filter(|&((u, v), (b, a))| u != v && a.unwrap_or(0) < b.unwrap_or(0))
+                    .map(|((u, v), (_, a))| (u, v, a.unwrap_or(0)))
+                    .collect();
+                keys.sort_unstable();
+                for (u, v, cap) in keys {
+                    repairs.push((u, v, cap));
+                    if !directed {
+                        repairs.push((v, u, cap));
+                    }
+                }
+            }
+        }
+        let budget = ((state.bound + 2 * state.edge_count) * 4).max(4096) as u64;
+        let inner = &self.inner;
+        let terminals = (inner.source, inner.sink);
+        let mut solver = Solver::new(
+            target,
+            terminals,
+            &inner.flows,
+            &removed,
+            stats.clone(),
+            budget,
+        );
+        if repairs.is_empty() && removed.is_empty() {
+            if let Some(grown) = Self::extend(&mut solver, &inner.side, &increased) {
+                let mut stats = solver.stats;
+                stats.reused_cut = true;
+                let side: Arc<[Handle]> = if grown.is_empty() {
+                    inner.side.clone()
+                } else {
+                    let mut all = inner.side.to_vec();
+                    all.extend(grown);
+                    all.sort_unstable();
+                    all.into()
+                };
+                return Ok(MaxFlow {
+                    inner: Arc::new(FlowInner {
+                        snapshot: target.clone(),
+                        policy: inner.policy,
+                        source: inner.source,
+                        sink: inner.sink,
+                        flows: inner.flows.clone(),
+                        value: inner.value,
+                        side,
+                        stats,
+                    }),
+                });
+            }
+            // The sink is reachable: Dinic continues from the previous flow, reusing the
+            // adjacency lists read so far.
+            return Ok(Self::finish(target, inner.policy, solver, &[]));
+        }
+        for &(x, y, cap) in &repairs {
+            match solver.repair(x, y, cap) {
+                Ok(true) => {}
+                Ok(false) | Err(OverBudget) => {
+                    return self.rebuild(
+                        target,
+                        stats,
+                        "flow repairs searched more than four times the graph".into(),
+                    );
+                }
+            }
+        }
+        Ok(Self::finish(target, inner.policy, solver, &removed))
+    }
+
+    /// Value of a maximum flow from the source to the sink.
+    pub fn value(&self) -> u128 {
+        self.inner.value
+    }
+
+    /// Source side of the minimal minimum cut (nodes reachable from the source in the residual
+    /// graph of a maximum flow), sorted by ID. The same for every maximum flow.
+    pub fn source_side(&self) -> Vec<Arc<str>> {
+        let names = self.inner.snapshot.names();
+        let mut out: Vec<Arc<str>> = self.inner.side.iter().map(|&h| names.arc(h)).collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// Whether `node` lies on the source side of the minimal minimum cut. `NodeNotFound` if
+    /// missing. `O(log n)`.
+    pub fn on_source_side(&self, node: &str) -> Result<bool> {
+        let h = self.inner.snapshot.resolve(node)?;
+        Ok(self.inner.side.binary_search(&h).is_ok())
+    }
+
+    /// Edges of the minimal minimum cut as `(source-side endpoint, sink-side endpoint,
+    /// capacity)`, sorted; their capacities add up to [`MaxFlow::value`]. On a directed graph
+    /// these are the arcs leaving the source side.
+    pub fn cut_edges(&self) -> Vec<(Arc<str>, Arc<str>, u64)> {
+        let names = self.inner.snapshot.names();
+        let state = self.inner.snapshot.state();
+        let side = &self.inner.side;
+        let mut out = Vec::new();
+        for &h in side.iter() {
+            for a in state.out(h) {
+                if a.node != h && side.binary_search(&a.node).is_err() {
+                    out.push((names.arc(h), names.arc(a.node), a.weight()));
+                }
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+
+    /// Source node ID.
+    pub fn source(&self) -> Arc<str> {
+        self.inner.snapshot.names().arc(self.inner.source)
+    }
+
+    /// Sink node ID.
+    pub fn sink(&self) -> Arc<str> {
+        self.inner.snapshot.names().arc(self.inner.sink)
+    }
+
+    /// Version this index describes.
+    pub fn version_id(&self) -> VersionId {
+        self.inner.snapshot.version_id()
+    }
+
+    /// Snapshot this index describes.
+    pub fn snapshot(&self) -> &Snapshot {
+        &self.inner.snapshot
+    }
+
+    /// How this index was produced.
+    pub fn mode(&self) -> UpdateMode {
+        self.inner.stats.mode
+    }
+
+    /// Work counters of the operation that produced this index.
+    pub fn stats(&self) -> &FlowStats {
+        &self.inner.stats
+    }
+
+    /// Checks that the stored flow is feasible, conserved and maximal for the indexed version
+    /// (tests).
+    #[cfg(test)]
+    pub(crate) fn check_flow(&self) -> std::result::Result<(), String> {
+        let snap = &self.inner.snapshot;
+        let state = snap.state();
+        let names = snap.names();
+        let mut net: HashMap<Handle, i128> = HashMap::new();
+        for (h, bucket) in self.inner.flows.iter() {
+            let h = h as Handle;
+            let Some(bucket) = bucket else { continue };
+            for &(y, f) in bucket.iter() {
+                if !state.contains(h) || !state.contains(y) {
+                    return Err(format!("flow on a missing node pair {h} {y}"));
+                }
+                let cap_xy = state.edge_weight(h, y, &names).map_or(0, i128::from);
+                let cap_yx = state.edge_weight(y, h, &names).map_or(0, i128::from);
+                if f > cap_xy || -f > cap_yx {
+                    return Err(format!("flow {f} on {h}->{y} exceeds capacity"));
+                }
+                *net.entry(h).or_default() += f;
+            }
+        }
+        for (&h, &f) in &net {
+            if h != self.inner.source && h != self.inner.sink && f != 0 {
+                return Err(format!("conservation violated at {h}: {f}"));
+            }
+        }
+        let out_of_source = net.get(&self.inner.source).copied().unwrap_or(0);
+        if out_of_source != self.inner.value as i128 {
+            return Err("stored value differs from the flow".into());
+        }
+        let cut: u128 = self.cut_edges().iter().map(|e| u128::from(e.2)).sum();
+        if cut != self.inner.value {
+            return Err(format!(
+                "cut capacity {cut} differs from value {}",
+                self.inner.value
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Builds a [`MaxFlow`] index with the conservative policy (same as [`MaxFlow::build`]).
+pub fn max_flow(snapshot: &Snapshot, source: &str, sink: &str) -> Result<MaxFlow> {
+    MaxFlow::build(snapshot, source, sink)
+}

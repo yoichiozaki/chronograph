@@ -14,6 +14,7 @@ use std::sync::{Arc, OnceLock};
 
 use crate::error::{Error, Result};
 use crate::pvec::{CopyStats, PVec};
+use crate::sha256::{Sha256, hex};
 use crate::symbols::{Handle, MAX_HANDLES, NamesView};
 use crate::version::{
     CommitDelta, EdgeChange, Lineage, NodeChange, VersionId, VersionMeta, descendant_path,
@@ -1041,6 +1042,7 @@ impl Graph {
                 lineage: self.lineage.clone(),
                 meta,
                 state: self.state.clone(),
+                digest: OnceLock::new(),
             }),
         }
     }
@@ -1050,6 +1052,8 @@ pub(crate) struct SnapshotInner {
     pub(crate) lineage: Arc<Lineage>,
     pub(crate) meta: Arc<VersionMeta>,
     pub(crate) state: GraphState,
+    /// Content digest, computed on first request.
+    digest: OnceLock<[u8; 32]>,
 }
 
 /// An immutable, committed version of a graph.
@@ -1144,6 +1148,150 @@ impl Snapshot {
         }
         out.reverse();
         out
+    }
+
+    /// Changes of node `id` along the history of this version, oldest first: one
+    /// `(version_id, present_before, present_after)` entry per commit that added or removed it.
+    /// Content present in the root version counts as added by the root commit. Empty when the
+    /// node never existed on this history. `O(depth · log k)` for commits of `k` changes.
+    ///
+    /// ```
+    /// use chronograph_core::Graph;
+    ///
+    /// let mut g = Graph::directed();
+    /// g.add_node("a")?;
+    /// let v1 = g.commit("add a");
+    /// g.remove_node("a")?;
+    /// g.commit("remove a");
+    /// g.add_node("a")?;
+    /// let v3 = g.commit("add a again");
+    /// let events: Vec<(bool, bool)> = v3.node_history("a").iter().map(|e| (e.1, e.2)).collect();
+    /// assert_eq!(events, [(false, true), (true, false), (false, true)]);
+    /// assert_eq!(v3.node_history("a")[0].0, v1.version_id());
+    /// # Ok::<(), chronograph_core::Error>(())
+    /// ```
+    pub fn node_history(&self, id: &str) -> Vec<(VersionId, bool, bool)> {
+        let Some(h) = self.inner.lineage.symbols.lookup(id) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut cur = Some(&*self.inner.meta);
+        let mut root = &*self.inner.meta;
+        while let Some(meta) = cur {
+            if let Ok(i) = meta.delta.nodes.binary_search_by_key(&h, |c| c.node) {
+                let c = meta.delta.nodes[i];
+                out.push((meta.id(), c.before, c.after));
+            }
+            root = meta;
+            cur = meta.parent.as_deref();
+        }
+        // The value at the root: before the oldest change, or the current one if none.
+        let at_root = out.last().map_or(self.inner.state.contains(h), |e| e.1);
+        if at_root {
+            out.push((root.id(), false, true));
+        }
+        out.reverse();
+        out
+    }
+
+    /// Changes of edge `(u, v)` along the history of this version, oldest first: one
+    /// `(version_id, weight_before, weight_after)` entry per commit that added, removed or
+    /// reweighted it (`None` = absent); an edge present in the root version counts as added by
+    /// the root commit. For undirected graphs `(u, v)` and `(v, u)` are the same edge. Empty
+    /// when the edge never existed on this history. `O(depth · log k)`.
+    ///
+    /// ```
+    /// use chronograph_core::Graph;
+    ///
+    /// let mut g = Graph::undirected();
+    /// g.add_nodes(["a", "b"])?;
+    /// g.add_edge("a", "b", 4)?;
+    /// g.commit("link");
+    /// g.set_weight("b", "a", 9)?;
+    /// let v2 = g.commit("slower");
+    /// let weights: Vec<_> = v2.edge_history("b", "a").iter().map(|e| (e.1, e.2)).collect();
+    /// assert_eq!(weights, [(None, Some(4)), (Some(4), Some(9))]);
+    /// # Ok::<(), chronograph_core::Error>(())
+    /// ```
+    pub fn edge_history(&self, u: &str, v: &str) -> Vec<(VersionId, Option<u64>, Option<u64>)> {
+        let symbols = &self.inner.lineage.symbols;
+        let (Some(hu), Some(hv)) = (symbols.lookup(u), symbols.lookup(v)) else {
+            return Vec::new();
+        };
+        let key = if self.is_directed() || hu <= hv {
+            (hu, hv)
+        } else {
+            (hv, hu)
+        };
+        let mut out = Vec::new();
+        let mut cur = Some(&*self.inner.meta);
+        let mut root = &*self.inner.meta;
+        while let Some(meta) = cur {
+            if let Ok(i) = meta.delta.edges.binary_search_by_key(&key, |c| (c.u, c.v)) {
+                let c = meta.delta.edges[i];
+                out.push((meta.id(), c.before, c.after));
+            }
+            root = meta;
+            cur = meta.parent.as_deref();
+        }
+        let at_root = match out.last() {
+            Some(e) => e.1,
+            None => self.inner.state.edge_weight(hu, hv, &self.names()),
+        };
+        if let Some(w) = at_root {
+            out.push((root.id(), None, Some(w)));
+        }
+        out.reverse();
+        out
+    }
+
+    /// SHA-256 digest of the logical content: directedness, node IDs and edges with weights in
+    /// a canonical encoding (documented in `docs/format.md`). The commit message, version IDs
+    /// and lineage are not part of it, so equal content gives equal digests across lineages
+    /// and processes, and different content gives different digests (barring a SHA-256
+    /// collision). Computed once per snapshot in `O(n log n + m)`, then cached.
+    ///
+    /// ```
+    /// use chronograph_core::{Graph, Snapshot};
+    ///
+    /// let mut g = Graph::undirected();
+    /// g.add_nodes(["a", "b"])?;
+    /// g.add_edge("a", "b", 1)?;
+    /// let v1 = g.commit("v1");
+    /// let copy = Snapshot::from_bytes(&v1.to_bytes())?;
+    /// assert_eq!(copy.content_digest(), v1.content_digest());
+    /// g.set_weight("a", "b", 2)?;
+    /// assert_ne!(g.commit("v2").content_digest(), v1.content_digest());
+    /// # Ok::<(), chronograph_core::Error>(())
+    /// ```
+    pub fn content_digest(&self) -> [u8; 32] {
+        *self.inner.digest.get_or_init(|| {
+            let mut h = Sha256::new();
+            h.update(b"chronograph-content-v1\0");
+            h.update(&[u8::from(self.is_directed())]);
+            let put = |h: &mut Sha256, bytes: &[u8]| {
+                h.update(&(bytes.len() as u64).to_le_bytes());
+                h.update(bytes);
+            };
+            let nodes = self.nodes();
+            h.update(&(nodes.len() as u64).to_le_bytes());
+            for n in &nodes {
+                put(&mut h, n.as_bytes());
+            }
+            let edges = self.edges();
+            h.update(&(edges.len() as u64).to_le_bytes());
+            for (u, v, w) in &edges {
+                put(&mut h, u.as_bytes());
+                put(&mut h, v.as_bytes());
+                h.update(&w.to_le_bytes());
+            }
+            h.finish()
+        })
+    }
+
+    /// [`Snapshot::content_digest`] as 64 lowercase hexadecimal characters.
+    pub fn content_digest_hex(&self) -> String {
+        hex(&self.content_digest())
     }
 
     /// Whether this version is `other` or one of its ancestors (always `false` across

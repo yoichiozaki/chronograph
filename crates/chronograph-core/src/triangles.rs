@@ -1,0 +1,502 @@
+//! Persistent triangle counts of an undirected graph, maintained across versions.
+//!
+//! The index stores the number of triangles at every node in a persistent trie
+//! ([`crate::pvec`]) plus the total. Self-loops never belong to a triangle and are ignored
+//! (they do not count towards degrees either). Builds use the degree-ordered "forward"
+//! algorithm: every edge is directed from the endpoint of smaller `(degree, handle)` to the
+//! larger one, and each triangle is found once from its smallest vertex by intersecting
+//! out-neighborhoods, `O(m^{3/2})` in total.
+//!
+//! Advancing to a descendant processes the changed edges one at a time, each against the graph
+//! "previous version, minus the removals processed so far, plus the insertions processed so
+//! far": inserting or removing edge `{u, v}` adds or removes exactly the triangles `{u, v, w}`
+//! for the common neighbors `w` of `u` and `v`. The common neighbors are found by walking the
+//! smaller neighborhood and binary-searching the larger one, so each edge costs
+//! `O(min(deg u, deg v) · log max(deg u, deg v))`; only nodes whose count changes are written.
+//! `Conservative` (default) rebuilds on any node or edge removal with a reason; `Dynamic`
+//! repairs removals the same way. An update whose adjacency scans exceed twice the size of the
+//! graph rebuilds with a reason instead.
+//!
+//! Counts are unique, so every incremental result equals a fresh build.
+
+use std::collections::{BTreeMap, HashSet};
+use std::fmt;
+use std::sync::Arc;
+
+use crate::diff::compose;
+use crate::error::{Error, Result};
+use crate::graph::{GraphState, Snapshot};
+use crate::pvec::{CopyStats, PVec};
+use crate::sssp::{UpdateMode, UpdatePolicy, classify};
+use crate::symbols::{Handle, NamesView};
+use crate::version::{VersionId, descendant_path};
+
+/// Counters describing how one [`Triangles`] version was produced.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TriangleStats {
+    /// Build, incremental or rebuild.
+    pub mode: UpdateMode,
+    /// Why a rebuild was necessary (`None` otherwise).
+    pub reason: Option<String>,
+    /// Commits between the previous index version and the target (0 for a build).
+    pub version_steps: u64,
+    /// Distinct logical edges changed on those commits (any kind).
+    pub changed_edges: u64,
+    /// Adjacency entries examined (intersections of builds and updates).
+    pub scanned_edges: u64,
+    /// Inserted edges processed (incremental only; self-loops excluded).
+    pub inserted_edges: u64,
+    /// Removed edges processed (dynamic policy only; self-loops excluded).
+    pub removed_edges: u64,
+    /// Triangles created plus triangles destroyed.
+    pub changed_triangles: u64,
+    /// Nodes whose triangle count changed.
+    pub changed_nodes: u64,
+    /// Shared trie nodes copied by path copying (incremental only).
+    pub copied_blocks: u64,
+}
+
+impl TriangleStats {
+    fn new(mode: UpdateMode) -> Self {
+        TriangleStats {
+            mode,
+            reason: None,
+            version_steps: 0,
+            changed_edges: 0,
+            scanned_edges: 0,
+            inserted_edges: 0,
+            removed_edges: 0,
+            changed_triangles: 0,
+            changed_nodes: 0,
+            copied_blocks: 0,
+        }
+    }
+}
+
+struct TrianglesInner {
+    snapshot: Snapshot,
+    policy: UpdatePolicy,
+    per_node: PVec<Option<u64>>,
+    total: u64,
+    stats: TriangleStats,
+}
+
+/// Immutable triangle-count index of one undirected version. Cloning is `O(1)`.
+///
+/// ```
+/// use chronograph_core::{Graph, Triangles, UpdateMode};
+///
+/// let mut g = Graph::undirected();
+/// g.add_nodes(["a", "b", "c", "d"])?;
+/// g.add_edges([("a", "b", 1), ("b", "c", 1), ("a", "c", 1), ("c", "d", 1)])?;
+/// let v1 = Triangles::build(&g.commit("one triangle"))?;
+/// assert_eq!(v1.triangle_count(), 1);
+/// assert_eq!(v1.clustering("c")?, 1.0 / 3.0);
+/// g.add_edge("b", "d", 1)?;
+/// let v2 = v1.at(&g.commit("second triangle"))?;
+/// assert_eq!((v2.triangle_count(), v2.triangles("b")?), (2, 2));
+/// assert_eq!(v2.mode(), UpdateMode::Incremental);
+/// # Ok::<(), chronograph_core::Error>(())
+/// ```
+#[derive(Clone)]
+pub struct Triangles {
+    inner: Arc<TrianglesInner>,
+}
+
+impl fmt::Debug for Triangles {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Triangles")
+            .field("version_id", &self.version_id())
+            .field("triangle_count", &self.inner.total)
+            .field("mode", &self.inner.stats.mode)
+            .field("policy", &self.inner.policy)
+            .finish()
+    }
+}
+
+#[inline]
+fn key(a: Handle, b: Handle) -> (Handle, Handle) {
+    if a <= b { (a, b) } else { (b, a) }
+}
+
+/// Whether edge `{a, b}` exists in `state` and is not hidden by `skip`.
+#[inline]
+fn present(
+    state: &GraphState,
+    names: &NamesView,
+    skip: &HashSet<(Handle, Handle)>,
+    a: Handle,
+    b: Handle,
+) -> bool {
+    !skip.contains(&key(a, b)) && state.edge_weight(a, b, names).is_some()
+}
+
+/// Common neighbors `w ∉ {u, v}` of `u` and `v` in `state` without the edges in `skip`.
+fn common_neighbors(
+    state: &GraphState,
+    names: &NamesView,
+    skip: &HashSet<(Handle, Handle)>,
+    u: Handle,
+    v: Handle,
+    scanned: &mut u64,
+) -> Vec<Handle> {
+    let (small, large) = if state.out(u).len() <= state.out(v).len() {
+        (u, v)
+    } else {
+        (v, u)
+    };
+    let adj = state.out(small);
+    *scanned += adj.len() as u64;
+    adj.iter()
+        .map(|a| a.node)
+        .filter(|&w| w != u && w != v)
+        .filter(|&w| !skip.contains(&key(small, w)) && present(state, names, skip, large, w))
+        .collect()
+}
+
+/// Degree without the self-loop, if any.
+fn simple_degree(state: &GraphState, h: Handle) -> u64 {
+    state.out(h).iter().filter(|a| a.node != h).count() as u64
+}
+
+impl Triangles {
+    /// Builds the index (mode `Build`) with the conservative policy. `RequiresUndirected` for
+    /// directed graphs.
+    pub fn build(snapshot: &Snapshot) -> Result<Self> {
+        Self::build_with(snapshot, UpdatePolicy::default())
+    }
+
+    /// Builds the index (mode `Build`) with an explicit update policy.
+    pub fn build_with(snapshot: &Snapshot, policy: UpdatePolicy) -> Result<Self> {
+        if snapshot.is_directed() {
+            return Err(Error::RequiresUndirected);
+        }
+        Self::full(snapshot, policy, TriangleStats::new(UpdateMode::Build))
+    }
+
+    fn full(snapshot: &Snapshot, policy: UpdatePolicy, mut stats: TriangleStats) -> Result<Self> {
+        let state = snapshot.state();
+        let n = state.bound;
+        let degree: Vec<usize> = (0..n).map(|h| state.out(h as Handle).len()).collect();
+        let higher = |a: Handle, b: Handle| (degree[a as usize], a) < (degree[b as usize], b);
+        let mut count = vec![0u64; n];
+        let mut stamp = vec![u32::MAX; n];
+        let mut total = 0u64;
+        for (u, _) in state.nodes.iter() {
+            let u = u as Handle;
+            let adj = state.out(u);
+            stats.scanned_edges += adj.len() as u64;
+            for a in adj {
+                if higher(u, a.node) {
+                    stamp[a.node as usize] = u;
+                }
+            }
+            for a in adj {
+                let v = a.node;
+                if !higher(u, v) {
+                    continue;
+                }
+                let next = state.out(v);
+                stats.scanned_edges += next.len() as u64;
+                for b in next {
+                    let x = b.node;
+                    if higher(v, x) && stamp[x as usize] == u {
+                        count[u as usize] += 1;
+                        count[v as usize] += 1;
+                        count[x as usize] += 1;
+                        total = total
+                            .checked_add(1)
+                            .ok_or(Error::Overflow("triangle count"))?;
+                    }
+                }
+            }
+        }
+        let dense: Vec<Option<u64>> = (0..n)
+            .map(|h| state.contains(h as Handle).then_some(count[h]))
+            .collect();
+        Ok(Triangles {
+            inner: Arc::new(TrianglesInner {
+                snapshot: snapshot.clone(),
+                policy,
+                per_node: PVec::from_dense(&dense),
+                total,
+                stats,
+            }),
+        })
+    }
+
+    fn rebuild(&self, target: &Snapshot, mut stats: TriangleStats, reason: String) -> Result<Self> {
+        stats.mode = UpdateMode::Rebuild;
+        stats.reason = Some(reason);
+        Self::full(target, self.inner.policy, stats)
+    }
+
+    /// Update policy (see [`UpdatePolicy`] and the module documentation).
+    pub fn policy(&self) -> UpdatePolicy {
+        self.inner.policy
+    }
+
+    /// The same index with another update policy for future [`Triangles::at`] calls. `O(1)`.
+    pub fn with_policy(&self, policy: UpdatePolicy) -> Self {
+        let inner = &self.inner;
+        Triangles {
+            inner: Arc::new(TrianglesInner {
+                snapshot: inner.snapshot.clone(),
+                policy,
+                per_node: inner.per_node.clone(),
+                total: inner.total,
+                stats: inner.stats.clone(),
+            }),
+        }
+    }
+
+    /// Index for `target` (same version or a strict descendant). Same error contract as
+    /// [`crate::ShortestPaths::at`]; removals are handled as described by the index's
+    /// [`UpdatePolicy`].
+    pub fn at(&self, target: &Snapshot) -> Result<Self> {
+        let me = &self.inner.snapshot;
+        if !me.same_lineage(target) {
+            return Err(Error::UnrelatedLineage);
+        }
+        if me.same_version(target) {
+            return Ok(self.clone());
+        }
+        let path =
+            descendant_path(me.meta(), target.meta()).ok_or_else(|| Error::NotDescendant {
+                from: me.version_id().to_string(),
+                to: target.version_id().to_string(),
+            })?;
+        let mut stats = TriangleStats::new(UpdateMode::Incremental);
+        stats.version_steps = path.len() as u64;
+        let (mut removed_nodes, mut added_nodes) = (Vec::new(), Vec::new());
+        let (mut removed, mut inserted) = (Vec::new(), Vec::new());
+        match self.inner.policy {
+            UpdatePolicy::Conservative => {
+                let changes = classify(&path, target, false);
+                stats.changed_edges = changes.changed_edges;
+                if let Some(reason) = changes.reason {
+                    return self.rebuild(target, stats, reason);
+                }
+                added_nodes = changes.added_nodes;
+                inserted = changes.arcs.keys().copied().collect();
+            }
+            UpdatePolicy::Dynamic => {
+                let (nodes, edges) = compose(&path);
+                stats.changed_edges = edges.len() as u64;
+                for (h, change) in nodes {
+                    match change {
+                        (true, false) => removed_nodes.push(h),
+                        (false, true) => added_nodes.push(h),
+                        _ => {}
+                    }
+                }
+                for (k, change) in edges {
+                    match change {
+                        (Some(_), None) => removed.push(k),
+                        (None, Some(_)) => inserted.push(k),
+                        _ => {}
+                    }
+                }
+                removed.sort_unstable();
+                inserted.sort_unstable();
+            }
+        }
+        let state = target.state();
+        let names = target.names();
+        let budget = ((state.bound + 2 * state.edge_count) * 2).max(4096) as u64;
+        let mut delta: BTreeMap<Handle, i64> = BTreeMap::new();
+        let mut total = i128::from(self.inner.total);
+        // Removals against the previous version minus the removals already processed.
+        let old = me.state();
+        let mut gone: HashSet<(Handle, Handle)> = HashSet::new();
+        for &(u, v) in &removed {
+            if u == v {
+                continue;
+            }
+            let common = common_neighbors(old, &names, &gone, u, v, &mut stats.scanned_edges);
+            gone.insert((u, v));
+            stats.removed_edges += 1;
+            stats.changed_triangles += common.len() as u64;
+            total -= common.len() as i128;
+            *delta.entry(u).or_default() -= common.len() as i64;
+            *delta.entry(v).or_default() -= common.len() as i64;
+            for w in common {
+                *delta.entry(w).or_default() -= 1;
+            }
+            if stats.scanned_edges > budget {
+                let reason = "triangle updates scanned more than twice the graph".to_string();
+                return self.rebuild(target, stats, reason);
+            }
+        }
+        // Insertions against the target minus the insertions not processed yet.
+        let mut pending: HashSet<(Handle, Handle)> =
+            inserted.iter().copied().filter(|&(u, v)| u != v).collect();
+        for &(u, v) in &inserted {
+            if u == v {
+                continue;
+            }
+            pending.remove(&(u, v));
+            let common = common_neighbors(state, &names, &pending, u, v, &mut stats.scanned_edges);
+            stats.inserted_edges += 1;
+            stats.changed_triangles += common.len() as u64;
+            total += common.len() as i128;
+            *delta.entry(u).or_default() += common.len() as i64;
+            *delta.entry(v).or_default() += common.len() as i64;
+            for w in common {
+                *delta.entry(w).or_default() += 1;
+            }
+            if stats.scanned_edges > budget {
+                let reason = "triangle updates scanned more than twice the graph".to_string();
+                return self.rebuild(target, stats, reason);
+            }
+        }
+        let mut per_node = self.inner.per_node.clone();
+        let mut copies = CopyStats::default();
+        for &h in &removed_nodes {
+            debug_assert_eq!(
+                delta.get(&h).copied().unwrap_or(0),
+                -(self.count_of(h) as i64)
+            );
+            delta.remove(&h);
+            per_node.set(h as usize, None, &mut copies);
+        }
+        for &h in &added_nodes {
+            per_node.set(h as usize, Some(0), &mut copies);
+        }
+        for (h, d) in delta {
+            if d == 0 {
+                continue;
+            }
+            let now = per_node.get(h as usize).copied().flatten().unwrap_or(0);
+            let next = u64::try_from(i128::from(now) + i128::from(d))
+                .map_err(|_| Error::Overflow("triangle count"))?;
+            per_node.set(h as usize, Some(next), &mut copies);
+            stats.changed_nodes += 1;
+        }
+        stats.copied_blocks = copies.copied;
+        let total = u64::try_from(total).map_err(|_| Error::Overflow("triangle count"))?;
+        Ok(Triangles {
+            inner: Arc::new(TrianglesInner {
+                snapshot: target.clone(),
+                policy: self.inner.policy,
+                per_node,
+                total,
+                stats,
+            }),
+        })
+    }
+
+    fn count_of(&self, h: Handle) -> u64 {
+        self.inner
+            .per_node
+            .get(h as usize)
+            .copied()
+            .flatten()
+            .unwrap_or(0)
+    }
+
+    /// Number of triangles in the version.
+    pub fn triangle_count(&self) -> u64 {
+        self.inner.total
+    }
+
+    /// Number of triangles containing `node`. `NodeNotFound` if missing.
+    pub fn triangles(&self, node: &str) -> Result<u64> {
+        let h = self.inner.snapshot.resolve(node)?;
+        Ok(self.count_of(h))
+    }
+
+    /// Local clustering coefficient of `node`: triangles at the node divided by the number of
+    /// pairs of its neighbors, `2t / (d (d - 1))` with `d` the number of neighbors other than
+    /// itself; `0.0` when `d < 2`. `NodeNotFound` if missing.
+    pub fn clustering(&self, node: &str) -> Result<f64> {
+        let h = self.inner.snapshot.resolve(node)?;
+        Ok(self.local(h))
+    }
+
+    fn local(&self, h: Handle) -> f64 {
+        let d = simple_degree(self.inner.snapshot.state(), h);
+        if d < 2 {
+            0.0
+        } else {
+            (2 * self.count_of(h)) as f64 / (d * (d - 1)) as f64
+        }
+    }
+
+    /// Mean local clustering coefficient over all nodes (nodes with fewer than two neighbors
+    /// count as `0.0`); `0.0` for a graph without nodes. `O(n)`.
+    pub fn average_clustering(&self) -> f64 {
+        let state = self.inner.snapshot.state();
+        let n = state.node_count();
+        if n == 0 {
+            return 0.0;
+        }
+        let names = self.inner.snapshot.names();
+        // Summing in ID order makes the floating-point result independent of handles.
+        let sum: f64 = self
+            .inner
+            .snapshot
+            .sorted_handles(&names)
+            .into_iter()
+            .map(|h| self.local(h))
+            .sum();
+        sum / n as f64
+    }
+
+    /// Transitivity (global clustering coefficient): three times the number of triangles
+    /// divided by the number of connected triples (pairs of neighbors at a common node);
+    /// `0.0` without triples. `O(n)`.
+    pub fn transitivity(&self) -> f64 {
+        let state = self.inner.snapshot.state();
+        let triples: u128 = state
+            .nodes
+            .iter()
+            .map(|(h, _)| {
+                let d = u128::from(simple_degree(state, h as Handle));
+                d * d.saturating_sub(1) / 2
+            })
+            .sum();
+        if triples == 0 {
+            0.0
+        } else {
+            (3 * u128::from(self.inner.total)) as f64 / triples as f64
+        }
+    }
+
+    /// Triangle count of every node, sorted by ID. `O(n log n)`.
+    pub fn node_triangles(&self) -> Vec<(Arc<str>, u64)> {
+        let names = self.inner.snapshot.names();
+        self.inner
+            .snapshot
+            .sorted_handles(&names)
+            .into_iter()
+            .map(|h| (names.arc(h), self.count_of(h)))
+            .collect()
+    }
+
+    /// Version this index describes.
+    pub fn version_id(&self) -> VersionId {
+        self.inner.snapshot.version_id()
+    }
+
+    /// Snapshot this index describes.
+    pub fn snapshot(&self) -> &Snapshot {
+        &self.inner.snapshot
+    }
+
+    /// How this index was produced.
+    pub fn mode(&self) -> UpdateMode {
+        self.inner.stats.mode
+    }
+
+    /// Work counters of the operation that produced this index.
+    pub fn stats(&self) -> &TriangleStats {
+        &self.inner.stats
+    }
+}
+
+/// Builds a [`Triangles`] index with the conservative policy (same as [`Triangles::build`]).
+pub fn triangles(snapshot: &Snapshot) -> Result<Triangles> {
+    Triangles::build(snapshot)
+}

@@ -902,3 +902,123 @@ fn densified_updates_keep_untouched_label_blocks_shared() {
         assert_eq!(p.diff(&q).unwrap().len(), 6_000);
     }
 }
+
+#[test]
+fn strong_components_keep_their_order_and_interval_invariants() {
+    let mut rng = 4242;
+    for policy in [UpdatePolicy::Conservative, UpdatePolicy::Dynamic] {
+        let (mut g, ids) = tie_heavy(true, 30, 45, false, &mut rng);
+        for i in 0..30 {
+            g.add_node(&format!("isolated{i}")).unwrap();
+        }
+        let base = g.commit("base");
+        let root = StrongComponents::build_with(&base, policy).unwrap();
+        root.check_invariants().unwrap();
+        let mut history = vec![(base, root)];
+        for step in 0..200 {
+            let pick = (splitmix(&mut rng) % history.len() as u64) as usize;
+            let (parent, prior) = history[pick].clone();
+            let mut w = parent.branch();
+            for _ in 0..1 + splitmix(&mut rng) % 4 {
+                random_edit(&mut rng, &mut w, &ids, "");
+            }
+            let v = w.commit("");
+            let next = prior.at(&v).unwrap();
+            let ctx = format!("{policy} step {step}: {:?}", next.stats());
+            next.check_invariants()
+                .unwrap_or_else(|e| panic!("{ctx}: {e}"));
+            let fresh = StrongComponents::build(&v).unwrap();
+            assert_eq!(next.components(), fresh.components(), "{ctx}");
+            assert_eq!(next.is_acyclic(), fresh.is_acyclic(), "{ctx}");
+            history.push((v, next));
+        }
+    }
+}
+
+#[test]
+fn core_numbers_keep_a_valid_k_order_across_updates() {
+    let mut rng = 7171;
+    let mut totals = (0, 0, 0, 0);
+    for policy in [UpdatePolicy::Conservative, UpdatePolicy::Dynamic] {
+        for (n, m) in [(12, 30), (40, 170), (60, 140)] {
+            let (mut g, ids) = tie_heavy(false, n, m, false, &mut rng);
+            let base = g.commit("base");
+            let root = CoreNumbers::build_with(&base, policy).unwrap();
+            root.check_invariants().unwrap();
+            let mut history = vec![(base, root)];
+            for step in 0..150 {
+                let pick = (splitmix(&mut rng) % history.len() as u64) as usize;
+                let (parent, prior) = history[pick].clone();
+                let mut w = parent.branch();
+                for _ in 0..1 + splitmix(&mut rng) % 6 {
+                    random_edit(&mut rng, &mut w, &ids, "");
+                }
+                let v = w.commit("");
+                let next = prior.at(&v).unwrap();
+                let s = next.stats();
+                let ctx = format!("{policy} n={n} step {step}: {s:?}");
+                next.check_invariants()
+                    .unwrap_or_else(|e| panic!("{ctx}: {e}"));
+                let fresh = CoreNumbers::build(&v).unwrap();
+                assert_eq!(next.core_numbers(), fresh.core_numbers(), "{ctx}");
+                assert_eq!(next.degeneracy(), fresh.degeneracy(), "{ctx}");
+                if s.mode == UpdateMode::Incremental {
+                    totals.0 += 1;
+                    totals.1 += s.candidates;
+                    totals.2 += s.promoted;
+                    totals.3 += s.demoted;
+                }
+                history.push((v, next));
+            }
+        }
+    }
+    // The histories exercise both directions of the order-based maintenance.
+    let (incremental, candidates, promoted, demoted) = totals;
+    assert!(
+        incremental > 300 && candidates > 100 && promoted > 50 && demoted > 50,
+        "{totals:?}"
+    );
+}
+
+#[test]
+fn max_flows_stay_feasible_conserved_and_maximal_across_updates() {
+    let mut rng = 9090;
+    let mut reused = 0;
+    for directed in [true, false] {
+        for policy in [UpdatePolicy::Conservative, UpdatePolicy::Dynamic] {
+            let (mut g, ids) = tie_heavy(directed, 24, 70, false, &mut rng);
+            for (i, id) in ids.iter().enumerate().take(6) {
+                let target = &ids[(i * 5 + 7) % ids.len()];
+                if !g.has_edge(id, target) && id != target {
+                    g.add_edge(id, target, 3).unwrap();
+                }
+            }
+            let (s, t) = (ids[0].clone(), ids[1].clone());
+            let base = g.commit("base");
+            let root = MaxFlow::build_with(&base, &s, &t, policy).unwrap();
+            root.check_flow().unwrap();
+            let mut history = vec![(base, root)];
+            for step in 0..150 {
+                let pick = (splitmix(&mut rng) % history.len() as u64) as usize;
+                let (parent, prior) = history[pick].clone();
+                let mut w = parent.branch();
+                for _ in 0..1 + splitmix(&mut rng) % 4 {
+                    random_edit(&mut rng, &mut w, &ids, &s);
+                }
+                if !w.has_node(&t) {
+                    w.add_node(&t).unwrap();
+                }
+                let v = w.commit("");
+                let next = prior.at(&v).unwrap();
+                let ctx = format!("{directed} {policy} step {step}: {:?}", next.stats());
+                next.check_flow().unwrap_or_else(|e| panic!("{ctx}: {e}"));
+                let fresh = MaxFlow::build(&v, &s, &t).unwrap();
+                assert_eq!(next.value(), fresh.value(), "{ctx}");
+                assert_eq!(next.source_side(), fresh.source_side(), "{ctx}");
+                reused += u32::from(next.stats().reused_cut);
+                history.push((v, next));
+            }
+        }
+    }
+    assert!(reused > 20, "the cut-reuse path ran {reused} times");
+}

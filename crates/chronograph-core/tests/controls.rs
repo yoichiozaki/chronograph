@@ -2,8 +2,9 @@
 //! (`scripts/mutation_controls.py`) must turn red. Each test pins one specific failure mode.
 
 use chronograph_core::{
-    Components, Conflict, ConnectivityOptions, Error, Graph, ShortestPaths, SsspOptions,
-    UpdateMode, UpdatePolicy, connectivity, merge, sssp,
+    Components, Conflict, ConnectivityOptions, CoreNumbers, Error, Graph, GraphDiff, MaxFlow,
+    ShortestPaths, SsspOptions, StrongComponents, Triangles, UpdateMode, UpdatePolicy,
+    connectivity, merge, sssp,
 };
 
 fn dynamic_paths(snapshot: &chronograph_core::Snapshot, root: &str) -> ShortestPaths {
@@ -247,4 +248,119 @@ fn merge_accepts_changes_already_present() {
     theirs.set_weight("b", "a", 7).unwrap();
     let merged = merge(&ours.commit("o"), &theirs.commit("t"), "").unwrap();
     assert_eq!(merged.weight("a", "b").unwrap(), 7);
+}
+
+/// An arc that closes a cycle must merge every component on the cycle.
+#[test]
+fn strong_components_merge_on_cycle_closing_insertions() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b", "c"]).unwrap();
+    g.add_edges([("a", "b", 1), ("b", "c", 1)]).unwrap();
+    let index = StrongComponents::build(&g.commit("")).unwrap();
+    g.add_edge("c", "a", 1).unwrap();
+    let next = index.at(&g.commit("")).unwrap();
+    assert_eq!(next.mode(), UpdateMode::Incremental);
+    assert_eq!(next.component_count(), 1);
+    assert!(next.strongly_connected("a", "c").unwrap() && !next.is_acyclic());
+}
+
+/// Removing an arc of a cycle without another path must split the component.
+#[test]
+fn strong_components_split_when_a_cycle_is_cut() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b", "c", "x", "y", "z", "w"]).unwrap();
+    g.add_edges([("a", "b", 1), ("b", "c", 1), ("c", "a", 1)])
+        .unwrap();
+    let index = StrongComponents::build_with(&g.commit(""), UpdatePolicy::Dynamic).unwrap();
+    g.remove_edge("b", "c").unwrap();
+    let next = index.at(&g.commit("")).unwrap();
+    assert_eq!(next.mode(), UpdateMode::Incremental);
+    assert_eq!(next.component_count(), 7);
+    assert!(next.is_acyclic());
+}
+
+/// A triangle whose three edges arrive in one commit is counted once.
+#[test]
+fn triangle_formed_in_one_commit_counts_once() {
+    let mut g = Graph::undirected();
+    g.add_nodes(["a", "b", "c"]).unwrap();
+    let index = Triangles::build(&g.commit("")).unwrap();
+    g.add_edges([("a", "b", 1), ("b", "c", 1), ("a", "c", 1)])
+        .unwrap();
+    let next = index.at(&g.commit("")).unwrap();
+    assert_eq!(next.mode(), UpdateMode::Incremental);
+    assert_eq!(
+        (next.triangle_count(), next.triangles("a").unwrap()),
+        (1, 1)
+    );
+}
+
+/// Candidates for a higher core number without enough support must be evicted: the graph
+/// stays a forest, so every core number stays 1.
+#[test]
+fn core_insertion_evicts_unsupported_candidates() {
+    let mut g = Graph::undirected();
+    g.add_nodes(["u", "v", "w", "x", "y"]).unwrap();
+    g.add_edges([("u", "x", 1), ("x", "y", 1), ("v", "w", 1)])
+        .unwrap();
+    let index = CoreNumbers::build(&g.commit("")).unwrap();
+    g.add_edge("u", "v", 1).unwrap();
+    let next = index.at(&g.commit("")).unwrap();
+    assert_eq!(next.mode(), UpdateMode::Incremental);
+    assert_eq!(next.degeneracy(), 1);
+    assert_eq!(next.stats().promoted, 0);
+}
+
+/// Lowering a capacity below the flow it carries must cut the flow back.
+#[test]
+fn flow_repairs_flow_above_a_lowered_capacity() {
+    let mut g = Graph::directed();
+    g.add_nodes(["s", "a", "t"]).unwrap();
+    g.add_edges([("s", "a", 5), ("a", "t", 5)]).unwrap();
+    let index = MaxFlow::build_with(&g.commit(""), "s", "t", UpdatePolicy::Dynamic).unwrap();
+    g.set_weight("s", "a", 2).unwrap();
+    let next = index.at(&g.commit("")).unwrap();
+    assert_eq!(next.mode(), UpdateMode::Incremental);
+    assert_eq!(next.value(), 2);
+    assert_eq!(next.cut_edges(), vec![("s".into(), "a".into(), 2)]);
+}
+
+/// Dinic must keep running phases until no augmenting path is left, whatever its length.
+#[test]
+fn max_flow_uses_augmenting_paths_of_every_length() {
+    let mut g = Graph::directed();
+    g.add_nodes(["s", "a", "b", "c", "t"]).unwrap();
+    g.add_edges([
+        ("s", "a", 1),
+        ("a", "t", 1),
+        ("s", "b", 1),
+        ("b", "c", 1),
+        ("c", "t", 1),
+    ])
+    .unwrap();
+    assert_eq!(MaxFlow::build(&g.commit(""), "s", "t").unwrap().value(), 2);
+}
+
+/// The content digest covers weights.
+#[test]
+fn content_digest_covers_weights() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b"]).unwrap();
+    g.add_edge("a", "b", 1).unwrap();
+    let before = g.commit("").content_digest();
+    g.set_weight("a", "b", 2).unwrap();
+    assert_ne!(g.commit("").content_digest(), before);
+}
+
+/// Composing change sets checks that the second starts where the first ends.
+#[test]
+fn composition_rejects_mismatched_boundaries() {
+    let add = GraphDiff {
+        added_nodes: vec!["a".into()],
+        ..Default::default()
+    };
+    assert!(matches!(
+        add.then(&add, true),
+        Err(Error::IncompatibleDiffs(_))
+    ));
 }

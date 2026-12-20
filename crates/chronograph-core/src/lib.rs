@@ -57,36 +57,48 @@
 #![warn(missing_docs)]
 
 mod algo;
+mod analytics;
 mod codec;
 mod connectivity;
+mod cores;
 mod diff;
 mod error;
 mod extension;
+mod flow;
 mod graph;
 mod merge;
 mod pvec;
+mod sha256;
 mod sssp;
+mod strong;
 mod structure;
 mod symbols;
+mod triangles;
 mod version;
 
 pub use algo::{bfs, dfs, shortest_path};
+pub use analytics::{LabelPropagation, PageRank, PageRankOptions, label_propagation, pagerank};
 pub use codec::FORMAT_VERSION as SNAPSHOT_FORMAT_VERSION;
 pub use connectivity::{Components, ConnectivityOptions, ConnectivityStats, connectivity};
-pub use diff::{GraphDiff, common_ancestor, diff, diff_since_common_ancestor};
+pub use cores::{CoreNumbers, CoreStats, core_numbers};
+pub use diff::{GraphDiff, common_ancestor, diff, diff_by_content, diff_since_common_ancestor};
 pub use error::{Error, ErrorKind, Result};
 pub use extension::{
     CommitChanges, DeltaPath, EdgeChange, IncrementalAlgorithm, Index, NodeChange, Updated,
 };
+pub use flow::{FlowStats, MaxFlow, max_flow};
 pub use graph::{Graph, SharingReport, Snapshot, StorageStats};
 pub use merge::{Conflict, merge};
 pub use sssp::{
     Direction, DistanceChange, ShortestPaths, SsspOptions, SsspStats, UpdateMode, UpdatePolicy,
     sssp,
 };
+pub use strong::{StrongComponents, StrongStats, strong_components};
 pub use structure::{
-    WeightedEdge, minimum_spanning_forest, strongly_connected_components, topological_sort,
+    WeightedEdge, articulation_points, bridges, dominator_tree, minimum_spanning_forest,
+    strongly_connected_components, topological_sort,
 };
+pub use triangles::{TriangleStats, Triangles, triangles};
 pub use version::VersionId;
 
 /// Crate version, shared with the Python package.

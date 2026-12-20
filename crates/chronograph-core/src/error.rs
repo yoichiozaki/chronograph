@@ -78,6 +78,16 @@ pub enum Error {
     /// A change set or merge could not be applied; nothing was changed. Lists every conflict
     /// (see [`crate::Graph::apply_diff`]).
     MergeConflict(Vec<Conflict>),
+    /// An algorithm parameter is outside its valid range (for example a damping factor that is
+    /// not in `[0, 1]`).
+    InvalidArgument(String),
+    /// Two change sets cannot be composed: the second does not start where the first ends (see
+    /// [`crate::GraphDiff::then`]).
+    IncompatibleDiffs(String),
+    /// The two graphs differ in directedness.
+    DirectednessMismatch,
+    /// The sink of a flow index does not exist in the target version.
+    SinkMissing(String),
 }
 
 impl Error {
@@ -145,6 +155,14 @@ impl fmt::Display for Error {
                 Ok(())
             }
             Error::InvalidFormat(msg) => write!(f, "invalid serialized snapshot: {msg}"),
+            Error::InvalidArgument(msg) => write!(f, "invalid argument: {msg}"),
+            Error::IncompatibleDiffs(msg) => write!(f, "change sets do not compose: {msg}"),
+            Error::DirectednessMismatch => {
+                write!(f, "one graph is directed and the other undirected")
+            }
+            Error::SinkMissing(s) => {
+                write!(f, "sink node {s:?} does not exist in the target version")
+            }
             Error::MergeConflict(conflicts) => {
                 write!(f, "{} merge conflict(s): ", conflicts.len())?;
                 for (i, c) in conflicts.iter().take(3).enumerate() {

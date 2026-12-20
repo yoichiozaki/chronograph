@@ -2,7 +2,7 @@
 //! Nothing here calls the production algorithms.
 #![allow(dead_code)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use chronograph_core::{Graph, Snapshot};
 
@@ -194,6 +194,188 @@ impl Model {
             }
         }
         seen
+    }
+
+    /// Nodes reachable from `root` along arcs (including `root`).
+    pub fn reachable(&self, root: &str) -> BTreeSet<String> {
+        let arcs = self.arcs();
+        let mut seen = BTreeSet::from([root.to_string()]);
+        let mut stack = vec![root.to_string()];
+        while let Some(x) = stack.pop() {
+            for (a, b, _) in &arcs {
+                if a == &x && seen.insert(b.clone()) {
+                    stack.push(b.clone());
+                }
+            }
+        }
+        seen
+    }
+
+    /// Strongly connected components by definition (mutual reachability), each sorted, ordered
+    /// by smallest member.
+    pub fn strong_components(&self) -> Vec<Vec<String>> {
+        let reach: BTreeMap<String, BTreeSet<String>> = self
+            .nodes
+            .iter()
+            .map(|n| (n.clone(), self.reachable(n)))
+            .collect();
+        let mut done = BTreeSet::new();
+        let mut out = Vec::new();
+        for n in &self.nodes {
+            if done.contains(n) {
+                continue;
+            }
+            let comp: Vec<String> = reach[n]
+                .iter()
+                .filter(|m| reach[*m].contains(n))
+                .cloned()
+                .collect();
+            done.extend(comp.iter().cloned());
+            out.push(comp);
+        }
+        out
+    }
+
+    /// Whether some directed cycle exists (self-loops count).
+    pub fn has_cycle(&self) -> bool {
+        self.edges.keys().any(|(u, v)| u == v)
+            || self
+                .strong_components()
+                .iter()
+                .any(|component| component.len() > 1)
+    }
+
+    /// Neighbors other than the node itself (undirected view).
+    pub fn simple_neighbors(&self, n: &str) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        for (u, v) in self.edges.keys() {
+            if u != v {
+                if u == n {
+                    out.insert(v.clone());
+                }
+                if v == n {
+                    out.insert(u.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// Triangles by enumerating every node triple: total and per node.
+    pub fn triangles(&self) -> (u64, BTreeMap<String, u64>) {
+        let nodes: Vec<&String> = self.nodes.iter().collect();
+        let adj: BTreeMap<&String, BTreeSet<String>> = nodes
+            .iter()
+            .map(|n| (*n, self.simple_neighbors(n)))
+            .collect();
+        let mut per: BTreeMap<String, u64> = nodes.iter().map(|n| ((*n).clone(), 0)).collect();
+        let mut total = 0;
+        for i in 0..nodes.len() {
+            for j in i + 1..nodes.len() {
+                for k in j + 1..nodes.len() {
+                    let (a, b, c) = (nodes[i], nodes[j], nodes[k]);
+                    if adj[a].contains(b) && adj[b].contains(c) && adj[a].contains(c) {
+                        total += 1;
+                        for x in [a, b, c] {
+                            *per.get_mut(x).unwrap() += 1;
+                        }
+                    }
+                }
+            }
+        }
+        (total, per)
+    }
+
+    /// Edmonds–Karp on plain maps: maximum flow value and the nodes reachable from `s` in the
+    /// final residual graph.
+    pub fn max_flow(&self, s: &str, t: &str) -> (u128, Vec<String>) {
+        let m = self;
+        let mut cap: BTreeMap<(String, String), u128> = BTreeMap::new();
+        for ((u, v), w) in &m.edges {
+            if u == v {
+                continue;
+            }
+            *cap.entry((u.clone(), v.clone())).or_default() += *w as u128;
+            if !m.directed {
+                *cap.entry((v.clone(), u.clone())).or_default() += *w as u128;
+            }
+        }
+        let mut flow: BTreeMap<(String, String), i128> = BTreeMap::new();
+        let residual = |cap: &BTreeMap<(String, String), u128>,
+                        flow: &BTreeMap<(String, String), i128>,
+                        a: &String,
+                        b: &String| {
+            let c = cap.get(&(a.clone(), b.clone())).copied().unwrap_or(0) as i128;
+            c - flow.get(&(a.clone(), b.clone())).copied().unwrap_or(0)
+        };
+        let mut value = 0u128;
+        loop {
+            let mut parent: BTreeMap<String, String> = BTreeMap::new();
+            let mut seen = BTreeSet::from([s.to_string()]);
+            let mut queue = VecDeque::from([s.to_string()]);
+            while let Some(x) = queue.pop_front() {
+                for y in &m.nodes {
+                    if !seen.contains(y) && residual(&cap, &flow, &x, y) > 0 {
+                        seen.insert(y.clone());
+                        parent.insert(y.clone(), x.clone());
+                        queue.push_back(y.clone());
+                    }
+                }
+            }
+            if !seen.contains(t) {
+                return (value, seen.into_iter().collect());
+            }
+            let mut path = vec![t.to_string()];
+            while path.last().unwrap() != s {
+                path.push(parent[path.last().unwrap()].clone());
+            }
+            path.reverse();
+            let b = path
+                .windows(2)
+                .map(|w| residual(&cap, &flow, &w[0], &w[1]))
+                .min()
+                .unwrap();
+            for w in path.windows(2) {
+                *flow.entry((w[0].clone(), w[1].clone())).or_default() += b;
+                *flow.entry((w[1].clone(), w[0].clone())).or_default() -= b;
+            }
+            value += b as u128;
+        }
+    }
+
+    /// Core numbers by definition: the `k`-core is what remains after repeatedly deleting nodes
+    /// with fewer than `k` neighbors; a node's core number is the largest `k` whose core keeps
+    /// it.
+    pub fn core_numbers(&self) -> BTreeMap<String, u32> {
+        let adj: BTreeMap<String, BTreeSet<String>> = self
+            .nodes
+            .iter()
+            .map(|n| (n.clone(), self.simple_neighbors(n)))
+            .collect();
+        let mut core: BTreeMap<String, u32> = self.nodes.iter().map(|n| (n.clone(), 0)).collect();
+        for k in 1.. {
+            let mut alive: BTreeSet<String> = self.nodes.clone();
+            loop {
+                let weak: Vec<String> = alive
+                    .iter()
+                    .filter(|n| adj[*n].iter().filter(|m| alive.contains(*m)).count() < k)
+                    .cloned()
+                    .collect();
+                if weak.is_empty() {
+                    break;
+                }
+                for n in weak {
+                    alive.remove(&n);
+                }
+            }
+            if alive.is_empty() {
+                break;
+            }
+            for n in alive {
+                core.insert(n, k as u32);
+            }
+        }
+        core
     }
 }
 

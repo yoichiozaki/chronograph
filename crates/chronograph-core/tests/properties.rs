@@ -5,6 +5,10 @@
 //! * shortest paths vs Bellman-Ford on the model (witness validity included) for three indexes
 //!   advanced along every branch: conservative forward, dynamic forward and dynamic reverse,
 //! * connectivity vs model traversal (conservative undirected; dynamic, weak for directed graphs),
+//! * the 0.3 indexes, all with the dynamic policy: strongly connected components and
+//!   acyclicity vs mutual reachability (directed), triangle counts vs triple enumeration and
+//!   core numbers vs the k-core definition (undirected), maximum flow value and minimal cut vs
+//!   Edmonds-Karp (both),
 //! * canonical serialization round trips of every version,
 //! * three-way merges of each branch tip with a retained version vs an independent model,
 //! * algebraic identities (monotonicity under insertions, no component splits under
@@ -22,9 +26,9 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use chronograph_core::{
-    Components, ConnectivityOptions, Direction, Error, ErrorKind, Graph, GraphDiff, ShortestPaths,
-    Snapshot, SsspOptions, UpdateMode, UpdatePolicy, common_ancestor, connectivity, diff, merge,
-    sssp,
+    Components, ConnectivityOptions, CoreNumbers, Direction, Error, ErrorKind, Graph, GraphDiff,
+    MaxFlow, ShortestPaths, Snapshot, SsspOptions, StrongComponents, Triangles, UpdateMode,
+    UpdatePolicy, common_ancestor, connectivity, diff, merge, sssp,
 };
 use common::{Model, assert_witness, content, model_content, three_way};
 use proptest::prelude::*;
@@ -33,6 +37,7 @@ use proptest::test_runner::{Config, RngSeed, TestCaseError, TestError, TestRunne
 const BASE_NODES: u8 = 8;
 const NAME_SPACE: u8 = 10;
 const SOURCE: &str = "n0";
+const SINK: &str = "n1";
 const MIN_SUCCESSFUL_EDITS: usize = 20;
 
 /// Per-test campaign counters (libtest runs each test on its own thread) so coverage is
@@ -50,6 +55,10 @@ struct Counters {
     merges: Cell<u64>,
     merge_conflicts: Cell<u64>,
     max_depth: Cell<u64>,
+    strong_incremental: Cell<u64>,
+    triangles_incremental: Cell<u64>,
+    cores_incremental: Cell<u64>,
+    flow_incremental: Cell<u64>,
 }
 
 thread_local! {
@@ -319,6 +328,14 @@ struct Version {
     comps: Option<Components>,
     /// Dynamic connectivity (weak for directed lineages).
     dyn_comps: Option<Components>,
+    /// Dynamic strongly connected components (directed lineages only).
+    strong: Option<StrongComponents>,
+    /// Dynamic triangle counts (undirected lineages only).
+    triangles: Option<Triangles>,
+    /// Dynamic core numbers (undirected lineages only).
+    cores: Option<CoreNumbers>,
+    /// Dynamic maximum flow from SOURCE to SINK while both exist.
+    flow: Option<MaxFlow>,
 }
 
 fn dynamic_options() -> SsspOptions {
@@ -401,6 +418,85 @@ fn check_components(what: &str, label: &str, model: &Model, c: &Components) -> R
     Ok(())
 }
 
+/// The 0.3 indexes of one version against the model.
+fn check_new_indexes(what: &str, v: &Version) -> Result<(), String> {
+    let m = &v.model;
+    if let Some(s) = &v.strong {
+        let got: Vec<Vec<String>> = s
+            .components()
+            .iter()
+            .map(|c| c.iter().map(|x| x.to_string()).collect())
+            .collect();
+        if got != m.strong_components() || s.is_acyclic() == m.has_cycle() {
+            return Err(format!(
+                "{what}: strong components {got:?} (acyclic {}) vs model {:?} (mode {:?})",
+                s.is_acyclic(),
+                m.strong_components(),
+                s.mode()
+            ));
+        }
+    }
+    if let Some(t) = &v.triangles {
+        let (total, per) = m.triangles();
+        let got: Vec<(String, u64)> = t
+            .node_triangles()
+            .into_iter()
+            .map(|(n, c)| (n.to_string(), c))
+            .collect();
+        if t.triangle_count() != total || got != per.into_iter().collect::<Vec<_>>() {
+            return Err(format!("{what}: triangles differ (mode {:?})", t.mode()));
+        }
+    }
+    if let Some(c) = &v.cores {
+        let got: Vec<(String, u32)> = c
+            .core_numbers()
+            .into_iter()
+            .map(|(n, k)| (n.to_string(), k))
+            .collect();
+        if got != m.core_numbers().into_iter().collect::<Vec<_>>() {
+            return Err(format!("{what}: core numbers differ (mode {:?})", c.mode()));
+        }
+    }
+    match &v.flow {
+        Some(f) => {
+            let (value, side) = m.max_flow(SOURCE, SINK);
+            let got: Vec<String> = f.source_side().iter().map(|x| x.to_string()).collect();
+            if f.value() != value || got != side {
+                return Err(format!(
+                    "{what}: max flow {} {got:?} vs model {value} {side:?} (mode {:?})",
+                    f.value(),
+                    f.mode()
+                ));
+            }
+        }
+        None if m.nodes.contains(SOURCE) && m.nodes.contains(SINK) => {
+            return Err(format!("{what}: terminals present but no flow index"));
+        }
+        None => {}
+    }
+    Ok(())
+}
+
+/// Advances (or, once both terminals exist again, rebuilds) the dynamic flow index.
+fn advance_flow(
+    prev: Option<&MaxFlow>,
+    snap: &Snapshot,
+    model: &Model,
+) -> Result<Option<MaxFlow>, String> {
+    let present = model.nodes.contains(SOURCE) && model.nodes.contains(SINK);
+    match prev {
+        Some(f) => match f.at(snap) {
+            Ok(x) => Ok(Some(x)),
+            Err(Error::SourceMissing(_) | Error::SinkMissing(_)) if !present => Ok(None),
+            Err(e) => Err(format!("flow.at failed: {e}")),
+        },
+        None if present => MaxFlow::build_with(snap, SOURCE, SINK, UpdatePolicy::Dynamic)
+            .map(Some)
+            .map_err(|e| e.to_string()),
+        None => Ok(None),
+    }
+}
+
 fn catch(what: &str, f: impl FnOnce()) -> Result<(), String> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|e| {
         let msg = e
@@ -429,6 +525,7 @@ fn check_version(v: &Version, what: &str) -> Result<(), String> {
     if let Some(c) = &v.dyn_comps {
         check_components(what, "dynamic components", &v.model, c)?;
     }
+    check_new_indexes(what, v)?;
     // Canonical serialization: decoding yields the same content, re-encoding the same bytes.
     let bytes = v.snap.to_bytes();
     let back = Snapshot::from_bytes(&bytes).map_err(|e| format!("{what}: from_bytes: {e}"))?;
@@ -584,6 +681,21 @@ pub fn run_history(directed: bool, h: &History) -> Result<(), String> {
         .with_policy(UpdatePolicy::Dynamic)
         .with_weak(directed);
     let dyn_comps = Some(Components::build_with(&root, dyn_options).map_err(|e| e.to_string())?);
+    let dynamic_policy = UpdatePolicy::Dynamic;
+    let strong = if directed {
+        Some(StrongComponents::build_with(&root, dynamic_policy).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+    let (triangles, cores) = if directed {
+        (None, None)
+    } else {
+        (
+            Some(Triangles::build_with(&root, dynamic_policy).map_err(|e| e.to_string())?),
+            Some(CoreNumbers::build_with(&root, dynamic_policy).map_err(|e| e.to_string())?),
+        )
+    };
+    let flow = advance_flow(None, &root, &model)?;
     let mut versions = vec![Version {
         snap: root,
         model,
@@ -592,6 +704,10 @@ pub fn run_history(directed: bool, h: &History) -> Result<(), String> {
         reverse,
         comps,
         dyn_comps,
+        strong,
+        triangles,
+        cores,
+        flow,
     }];
     for (bi, branch) in h.branches.iter().enumerate() {
         let start = branch.parent % versions.len();
@@ -637,6 +753,34 @@ pub fn run_history(directed: bool, h: &History) -> Result<(), String> {
                 ),
                 None => None,
             };
+            let at_err = |e: Error| format!("{what}: index.at failed: {e}");
+            let strong = match &parent.strong {
+                Some(x) => Some(x.at(&snap).map_err(at_err)?),
+                None => None,
+            };
+            let triangles = match &parent.triangles {
+                Some(x) => Some(x.at(&snap).map_err(at_err)?),
+                None => None,
+            };
+            let cores = match &parent.cores {
+                Some(x) => Some(x.at(&snap).map_err(at_err)?),
+                None => None,
+            };
+            let flow = advance_flow(parent.flow.as_ref(), &snap, &model)
+                .map_err(|e| format!("{what}: {e}"))?;
+            let incremental = |mode: Option<UpdateMode>| mode == Some(UpdateMode::Incremental);
+            if incremental(strong.as_ref().map(StrongComponents::mode)) {
+                bump(|c| &c.strong_incremental);
+            }
+            if incremental(triangles.as_ref().map(Triangles::mode)) {
+                bump(|c| &c.triangles_incremental);
+            }
+            if incremental(cores.as_ref().map(CoreNumbers::mode)) {
+                bump(|c| &c.cores_incremental);
+            }
+            if incremental(flow.as_ref().map(MaxFlow::mode)) {
+                bump(|c| &c.flow_incremental);
+            }
             let v = Version {
                 snap,
                 model: model.clone(),
@@ -645,6 +789,10 @@ pub fn run_history(directed: bool, h: &History) -> Result<(), String> {
                 reverse,
                 comps,
                 dyn_comps,
+                strong,
+                triangles,
+                cores,
+                flow,
             };
             check_version(&v, &what)?;
             check_identities(parent, &v, &what)?;
@@ -671,6 +819,19 @@ pub fn run_history(directed: bool, h: &History) -> Result<(), String> {
                     Some(c) => Some(c.at(&v.snap).map_err(|e| e.to_string())?),
                     None => None,
                 },
+                strong: match &root.strong {
+                    Some(x) => Some(x.at(&v.snap).map_err(|e| e.to_string())?),
+                    None => None,
+                },
+                triangles: match &root.triangles {
+                    Some(x) => Some(x.at(&v.snap).map_err(|e| e.to_string())?),
+                    None => None,
+                },
+                cores: match &root.cores {
+                    Some(x) => Some(x.at(&v.snap).map_err(|e| e.to_string())?),
+                    None => None,
+                },
+                flow: advance_flow(root.flow.as_ref(), &v.snap, &v.model)?,
             };
             check_version(&jumped, &format!("{what} (jump from root)"))?;
             versions.push(v);
@@ -749,7 +910,8 @@ fn campaign(test: &str, directed: bool, default_seed: u64) {
         eprintln!(
             "[campaign] {test}: seed={seed} histories_run={} edits={} failing_edits={} commits={} \
              sssp_incremental={} sssp_rebuild={} max_depth={} dynamic_incremental={} \
-             dynamic_rebuild={} merges={} merge_conflicts={}",
+             dynamic_rebuild={} merges={} merge_conflicts={} strong_incremental={} \
+             triangles_incremental={} cores_incremental={} flow_incremental={}",
             c.histories.get(),
             c.edits.get(),
             c.failed_edits.get(),
@@ -760,7 +922,11 @@ fn campaign(test: &str, directed: bool, default_seed: u64) {
             c.dynamic_incremental.get(),
             c.dynamic_rebuild.get(),
             c.merges.get(),
-            c.merge_conflicts.get()
+            c.merge_conflicts.get(),
+            c.strong_incremental.get(),
+            c.triangles_incremental.get(),
+            c.cores_incremental.get(),
+            c.flow_incremental.get()
         )
     });
     if let Err(e) = result {
