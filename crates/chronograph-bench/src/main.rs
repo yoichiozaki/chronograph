@@ -5,6 +5,8 @@
 //!        [--kind sssp|conn] [--seed N] [--scenarios K] [--retain-limit K] [--verify all|sample|none]
 //!        [--cohorts local,delete]
 //! chronograph-bench export --profile smoke --workload ring --kind sssp --out plan.json
+//! chronograph-bench indexes --profile standard --workload ring --index scc|triangles|cores|flow
+//!        [--rep N] [--seed N] [--scenarios K] [--verify all|none]
 //! ```
 //!
 //! Methods: A = conventional independent adjacency copy + fresh Dijkstra/BFS; B = persistent
@@ -15,6 +17,7 @@
 //! Output: one JSON document on stdout (`schema = chronograph-bench/1`).
 
 mod conventional;
+mod indexes;
 mod memory;
 mod workload;
 
@@ -71,6 +74,8 @@ struct Args {
     out: Option<String>,
     /// Update policy of method C's indexes (shortest paths and connectivity).
     policy: UpdatePolicy,
+    /// Index kind of the `indexes` command.
+    index: String,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -91,6 +96,7 @@ fn parse_args() -> Result<Args, String> {
         cohorts: None,
         out: None,
         policy: UpdatePolicy::Conservative,
+        index: "scc".into(),
     };
     while let Some(flag) = it.next() {
         let val = it.next().ok_or(format!("missing value for {flag}"))?;
@@ -139,6 +145,12 @@ fn parse_args() -> Result<Args, String> {
             "--verify" => a.verify = val,
             "--cohorts" => a.cohorts = Some(val.split(',').map(str::to_string).collect()),
             "--out" => a.out = Some(val),
+            "--index" => {
+                if !indexes::INDEXES.contains(&val.as_str()) {
+                    return Err(format!("unknown index {val}"));
+                }
+                a.index = val
+            }
             "--policy" => {
                 a.policy = match val.as_str() {
                     "conservative" => UpdatePolicy::Conservative,
@@ -739,6 +751,15 @@ fn main() {
     let doc = match args.command.as_str() {
         "run" => run(&args),
         "export" => export(&args),
+        "indexes" => indexes::run(
+            args.profile,
+            &args.workload,
+            &args.index,
+            args.rep,
+            args.seed,
+            args.scenarios,
+            args.verify != "none",
+        ),
         other => {
             eprintln!(
                 "error: unknown command {other}\n{}",
