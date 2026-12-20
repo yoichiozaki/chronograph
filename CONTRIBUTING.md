@@ -1,6 +1,8 @@
 # Contributing
 
-Thank you for helping. Code, comments, documentation and test names are in English.
+Thank you for helping. Code, comments, documentation and test names are in English. Participation
+follows the [code of conduct](CODE_OF_CONDUCT.md); report vulnerabilities as described in
+[SECURITY.md](SECURITY.md), never in a public issue.
 
 ## Setup
 

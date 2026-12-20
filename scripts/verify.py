@@ -371,6 +371,57 @@ def python_lint(r: Runner) -> None:
     r.run("ruff format --check", [py, "-m", "ruff", "format", "--check", *PY_LINT_PATHS])
 
 
+MARKDOWN_PAGES = (
+    "README.md",
+    "CHANGELOG.md",
+    "CONTRIBUTING.md",
+    "CODE_OF_CONDUCT.md",
+    "SECURITY.md",
+    "STATUS.md",
+    "docs",
+)
+
+
+def heading_slug(text: str) -> str:
+    """GitHub-style anchor of a Markdown heading (also what the site generator produces)."""
+    text = re.sub(r"`([^`]*)`", r"\1", text).strip().lower()
+    text = re.sub(r"[^\w\s-]", "", text)
+    return re.sub(r"\s", "-", text)
+
+
+def check_markdown_links() -> tuple[bool, str]:
+    """Every relative link in the documentation points to an existing file, and every anchor
+    into a Markdown file to an existing heading."""
+    pages: list[Path] = []
+    for entry in MARKDOWN_PAGES:
+        path = ROOT / entry
+        pages.extend(sorted(path.glob("*.md")) if path.is_dir() else [path])
+    anchors: dict[Path, set[str]] = {}
+
+    def anchors_of(path: Path) -> set[str]:
+        if path not in anchors:
+            text = re.sub(r"```.*?```", "", path.read_text(encoding="utf-8"), flags=re.DOTALL)
+            anchors[path] = {heading_slug(h) for h in re.findall(r"^#{1,6}\s+(.+?)\s*$", text, re.MULTILINE)}
+        return anchors[path]
+
+    problems = []
+    checked = 0
+    for page in pages:
+        text = re.sub(r"```.*?```", "", page.read_text(encoding="utf-8"), flags=re.DOTALL)
+        for target in re.findall(r"\]\(([^)\s]+)\)", text):
+            if re.match(r"^[a-z]+:", target):
+                continue
+            checked += 1
+            path_part, _, anchor = target.partition("#")
+            dest = (page.parent / path_part).resolve() if path_part else page
+            if not dest.exists():
+                problems.append(f"{page.relative_to(ROOT)}: missing {target}")
+            elif anchor and dest.suffix == ".md" and anchor not in anchors_of(dest):
+                problems.append(f"{page.relative_to(ROOT)}: no heading for #{anchor} in {dest.relative_to(ROOT)}")
+    summary = f"{checked} relative links in {len(pages)} pages"
+    return not problems, summary + ("\n" + "\n".join(problems) if problems else "")
+
+
 BENCH_MANIFEST = ROOT / "crates" / "chronograph-bench" / "Cargo.toml"
 
 
@@ -410,6 +461,7 @@ def profile_quick(r: Runner) -> None:
         expect=lambda out: None if "Some(13)" in out else "unexpected example output",
     )
     python_lint(r)
+    r.check("documentation links resolve (files and heading anchors)", check_markdown_links)
     r.run("acceptance oracle", [sys.executable, "acceptance/test_public.py", "--oracle-only"], parse=unittest_counts)
 
 

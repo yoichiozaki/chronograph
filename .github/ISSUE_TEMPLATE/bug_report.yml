@@ -1,0 +1,44 @@
+name: Bug report
+description: Something behaves differently from the documentation.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! Please do **not** report security vulnerabilities here; use the
+        private reporting described in SECURITY.md.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+      description: Quote the documented behaviour you expected if possible (docs/semantics.md).
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Minimal reproducer
+      description: A short Python or Rust program that shows the problem.
+      render: python
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Chronograph version or commit
+      placeholder: "0.2.0 / abc1234"
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS and architecture, CPython version (and whether free-threaded), Rust version.
+      placeholder: "Ubuntu 24.04 x86_64, CPython 3.15t, Rust 1.100.1"
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Output or traceback
+      render: text
