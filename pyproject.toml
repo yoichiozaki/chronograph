@@ -1,5 +1,5 @@
 [build-system]
-requires = ["maturin>=1.16,<1.17"]
+requires = ["maturin==1.16.0"]
 build-backend = "maturin"
 
 [project]
@@ -34,3 +34,25 @@ manifest-path = "crates/chronograph-python/Cargo.toml"
 python-source = "python"
 module-name = "chronograph._native"
 locked = true
+strip = true
+# Keep instruction files, benchmarks and evidence out of the sdist (the wheel only packs
+# python/chronograph and the extension module).
+exclude = [
+    { path = "CHRONOGRAPH.md", format = "sdist" },
+    { path = "START_HERE.md", format = "sdist" },
+    { path = "STATUS.md", format = "sdist" },
+    { path = ".github/**/*", format = "sdist" },
+    { path = "build/**/*", format = "sdist" },
+]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+extend-exclude = ["acceptance"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF"]
+
+[tool.mypy]
+strict = true
+python_version = "3.11"

@@ -1,12 +1,20 @@
 #!/usr/bin/env python3
 """Repository verification driver.
 
-Usage (POSIX):       python3 scripts/verify.py --profile quick
-Usage (PowerShell):  python scripts\\verify.py --profile quick
+POSIX:       python3 scripts/verify.py --profile quick
+PowerShell:  python scripts\\verify.py --profile quick
 
-Profiles: quick, full, dist, bench. Every profile writes machine-readable evidence to
-build/evidence/<profile>-<UTC timestamp>/summary.json and returns nonzero when a mandatory
-step fails or a mandatory input/tool is missing. Only the Python standard library is used.
+Profiles
+  quick  rustfmt, clippy (-D warnings), native tests, Rust example, Python lint, oracle.
+  full   quick + release-mode tests, doc tests/rustdoc, ignored long campaigns, FFI suite,
+         stress subprocesses, mutation controls, benchmark smoke.
+  dist   isolated wheel + sdist builds, packed-file/metadata checks, fresh-venv installs per
+         CPython version from outside the checkout (acceptance, API tests, examples, mypy
+         --strict typed consumer), sdist install, external Cargo consumer, SHA-256 sums.
+  bench  benchmark smoke + standard profiles (optional target) via scripts/bench.py.
+
+Every profile writes build/evidence/<profile>-<UTC timestamp>/summary.json and exits nonzero
+if a mandatory step fails, errors or cannot run. Only the Python standard library is used.
 """
 
 from __future__ import annotations
@@ -21,7 +29,9 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
+import zipfile
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -29,11 +39,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 EVIDENCE_ROOT = ROOT / "build" / "evidence"
 PINNED_RUST = "1.100.1"
+PYTHONS = ("3.11", "3.12", "3.13")
 FINGERPRINT_INPUTS = (
     "Cargo.toml",
     "Cargo.lock",
     "rust-toolchain.toml",
     "pyproject.toml",
+    "requirements-dev.txt",
     "crates",
     "python",
     "acceptance",
@@ -42,6 +54,7 @@ FINGERPRINT_INPUTS = (
     "tests",
 )
 SKIP_DIRS = {"target", "__pycache__", ".mypy_cache", ".ruff_cache", ".pytest_cache", ".venv"}
+PY_LINT_PATHS = ["python", "examples", "tests/python", "scripts"]
 
 
 @dataclass
@@ -49,12 +62,13 @@ class StepResult:
     name: str
     argv: list[str]
     cwd: str
-    status: str  # PASS / FAIL / ERROR / UNAVAILABLE
+    status: str  # PASS / FAIL / ERROR / UNAVAILABLE / SKIPPED
     exit_code: int | None
     seconds: float
     counts: dict[str, int] = field(default_factory=dict)
     log: str = ""
     note: str = ""
+    mandatory: bool = True
 
 
 class Runner:
@@ -66,33 +80,40 @@ class Runner:
         self.out_dir = EVIDENCE_ROOT / f"{profile}-{stamp}"
         self.out_dir.mkdir(parents=True, exist_ok=True)
         self.results: list[StepResult] = []
+        self.extra: dict[str, object] = {}
+
+    def _log_path(self, name: str) -> Path:
+        return self.out_dir / f"{len(self.results):02d}-{re.sub(r'[^A-Za-z0-9_.-]+', '_', name)[:80]}.log"
 
     def run(
         self,
         name: str,
-        argv: Sequence[str],
+        argv: Sequence[object],
         *,
         cwd: Path = ROOT,
         mandatory: bool = True,
         parse: Callable[[str], dict[str, int]] | None = None,
         env: dict[str, str] | None = None,
         timeout: float | None = None,
+        expect: Callable[[str], str | None] | None = None,
     ) -> StepResult:
-        argv = [str(a) for a in argv]
-        log_path = self.out_dir / f"{len(self.results):02d}-{re.sub(r'[^A-Za-z0-9_.-]+', '_', name)}.log"
-        exe = shutil.which(argv[0], path=(env or self.env).get("PATH"))
-        if exe is None:
-            result = StepResult(name, argv, str(cwd), "UNAVAILABLE", None, 0.0,
-                                note=f"tool not found: {argv[0]}")
-            self._record(result, mandatory)
+        args = [str(a) for a in argv]
+        env = env or self.env
+        exe = shutil.which(args[0], path=env.get("PATH")) if not os.path.isabs(args[0]) else args[0]
+        if exe is None or not Path(exe).exists():
+            result = StepResult(
+                name, args, str(cwd), "UNAVAILABLE", None, 0.0, note=f"tool not found: {args[0]}", mandatory=mandatory
+            )
+            self._record(result)
             return result
+        log_path = self._log_path(name)
+        print(f"[verify] {name}: {' '.join(args)}", flush=True)
         start = time.perf_counter()
-        print(f"[verify] {name}: {' '.join(argv)}", flush=True)
         try:
             proc = subprocess.run(
-                [exe, *argv[1:]],
+                [exe, *args[1:]],
                 cwd=cwd,
-                env=env or self.env,
+                env=env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
@@ -103,28 +124,80 @@ class Runner:
             )
             output, code = proc.stdout, proc.returncode
         except subprocess.TimeoutExpired as exc:
-            output = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
+            output = exc.stdout if isinstance(exc.stdout, str) else ""
             output += f"\n[verify] TIMEOUT after {timeout}s"
             code = None
         seconds = time.perf_counter() - start
         log_path.write_text(output, encoding="utf-8")
         counts = parse(output) if parse else {}
         status = "PASS" if code == 0 else ("ERROR" if code is None else "FAIL")
+        note = ""
         if status == "PASS" and counts.get("failed", 0):
             status = "FAIL"
-        result = StepResult(name, argv, str(cwd), status, code, round(seconds, 3), counts,
-                            str(log_path.relative_to(ROOT)))
-        self._record(result, mandatory)
+        if status == "PASS" and expect is not None:
+            problem = expect(output)
+            if problem:
+                status, note = "FAIL", problem
+        result = StepResult(
+            name,
+            args,
+            str(cwd),
+            status,
+            code,
+            round(seconds, 3),
+            counts,
+            str(log_path.relative_to(ROOT)),
+            note,
+            mandatory,
+        )
+        self._record(result)
         return result
 
-    def _record(self, result: StepResult, mandatory: bool) -> None:
-        result.note = (result.note + (" (mandatory)" if mandatory else " (optional)")).strip()
-        self.results.append(result)
-        mark = result.status if mandatory or result.status == "PASS" else f"{result.status} (optional)"
-        print(f"[verify]   -> {mark} in {result.seconds:.1f}s {result.counts or ''}", flush=True)
+    def check(self, name: str, fn: Callable[[], tuple[bool, str]], *, mandatory: bool = True) -> bool:
+        """Records an in-process check; `fn` returns (ok, details)."""
+        print(f"[verify] {name}", flush=True)
+        start = time.perf_counter()
+        try:
+            ok, details = fn()
+            status = "PASS" if ok else "FAIL"
+        except Exception as exc:  # recorded as an ERROR step
+            status, details = "ERROR", f"{type(exc).__name__}: {exc}"
+        log_path = self._log_path(name)
+        log_path.write_text(details, encoding="utf-8")
+        self._record(
+            StepResult(
+                name,
+                [],
+                str(ROOT),
+                status,
+                None,
+                round(time.perf_counter() - start, 3),
+                log=str(log_path.relative_to(ROOT)),
+                note=details[:300],
+                mandatory=mandatory,
+            )
+        )
+        return status == "PASS"
 
-    def finish(self, extra: dict[str, object] | None = None) -> int:
-        failed = [r for r in self.results if r.status != "PASS" and "(mandatory)" in r.note]
+    def skip(self, name: str, reason: str, *, mandatory: bool) -> None:
+        status = "UNAVAILABLE" if mandatory else "SKIPPED"
+        self._record(StepResult(name, [], str(ROOT), status, None, 0.0, note=reason, mandatory=mandatory))
+
+    def _record(self, result: StepResult) -> None:
+        self.results.append(result)
+        tag = "" if result.mandatory else " (optional)"
+        extra = f" {result.counts}" if result.counts else ""
+        note = f" - {result.note}" if result.note and result.status != "PASS" else ""
+        print(f"[verify]   -> {result.status}{tag} in {result.seconds:.1f}s{extra}{note}", flush=True)
+
+    def ok(self) -> bool:
+        return all(r.status == "PASS" for r in self.results if r.mandatory)
+
+    def finish(self) -> int:
+        failed = [r for r in self.results if r.mandatory and r.status != "PASS"]
+        by_status: dict[str, int] = {}
+        for r in self.results:
+            by_status[r.status] = by_status.get(r.status, 0) + 1
         summary = {
             "profile": self.profile,
             "finished_utc": _dt.datetime.now(_dt.UTC).isoformat(),
@@ -134,13 +207,14 @@ class Runner:
             "toolchain": self.toolchain_note,
             "fingerprint": source_fingerprint(),
             "result": "PASS" if not failed else "FAIL",
-            "failed_mandatory": [r.name for r in failed],
+            "status_counts": by_status,
+            "failed_mandatory": [f"{r.name}: {r.status}" for r in failed],
             "steps": [r.__dict__ for r in self.results],
-            **(extra or {}),
+            **self.extra,
         }
         path = self.out_dir / "summary.json"
         path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
-        print(f"[verify] summary: {path.relative_to(ROOT)} -> {summary['result']}")
+        print(f"[verify] summary: {path.relative_to(ROOT)} -> {summary['result']} {by_status}")
         return 0 if not failed else 1
 
 
@@ -163,8 +237,12 @@ def unittest_counts(output: str) -> dict[str, int]:
     if m:
         for part in m.group(1).split(","):
             key, _, value = part.strip().partition("=")
-            counts[key] = int(value)
+            if value.isdigit():
+                counts[key] = int(value)
         counts["failed"] = counts.get("failures", 0) + counts.get("errors", 0)
+    m = re.search(r"OK \(skipped=(\d+)\)", output)
+    if m:
+        counts["skipped"] = int(m.group(1))
     return counts
 
 
@@ -173,35 +251,46 @@ def source_fingerprint() -> dict[str, object]:
     files = 0
     for entry in FINGERPRINT_INPUTS:
         path = ROOT / entry
-        candidates = [path] if path.is_file() else sorted(
-            p for p in path.rglob("*") if p.is_file() and not SKIP_DIRS.intersection(p.parts)
-        ) if path.exists() else []
+        if path.is_file():
+            candidates = [path]
+        elif path.exists():
+            candidates = sorted(p for p in path.rglob("*") if p.is_file() and not SKIP_DIRS.intersection(p.parts))
+        else:
+            candidates = []
         for p in candidates:
-            rel = p.relative_to(ROOT).as_posix()
-            digest.update(rel.encode())
-            digest.update(b"\0")
-            digest.update(p.read_bytes().replace(b"\r\n", b"\n"))
-            digest.update(b"\0")
+            digest.update(p.relative_to(ROOT).as_posix().encode() + b"\0")
+            digest.update(p.read_bytes().replace(b"\r\n", b"\n") + b"\0")
             files += 1
     info: dict[str, object] = {"sha256": digest.hexdigest(), "files": files}
     git = shutil.which("git")
     if git and (ROOT / ".git").exists():
-        head = subprocess.run([git, "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True)
-        dirty = subprocess.run([git, "status", "--porcelain"], cwd=ROOT, capture_output=True, text=True)
+        head = subprocess.run([git, "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True, check=False)
+        dirty = subprocess.run([git, "status", "--porcelain"], cwd=ROOT, capture_output=True, text=True, check=False)
         info["git_head"] = head.stdout.strip() or None
         info["git_dirty_entries"] = len([line for line in dirty.stdout.splitlines() if line.strip()])
     return info
 
 
 def msvc_linker_available() -> bool:
-    vswhere = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / (
-        "Microsoft Visual Studio/Installer/vswhere.exe")
+    vswhere = Path(os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)")) / (
+        "Microsoft Visual Studio/Installer/vswhere.exe"
+    )
     if not vswhere.exists():
         return False
     proc = subprocess.run(
-        [str(vswhere), "-latest", "-products", "*", "-requires",
-         "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", "installationPath"],
-        capture_output=True, text=True, check=False,
+        [
+            str(vswhere),
+            "-latest",
+            "-products",
+            "*",
+            "-requires",
+            "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+            "-property",
+            "installationPath",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
     )
     return bool(proc.stdout.strip())
 
@@ -213,22 +302,22 @@ def find_mingw_bin() -> Path | None:
     for c in candidates:
         if (c / "dlltool.exe").exists() and (c / "as.exe").exists():
             return c
-    gcc = shutil.which("x86_64-w64-mingw32-gcc") or shutil.which("gcc")
-    if gcc:
-        parent = Path(gcc).parent
-        if (parent / "dlltool.exe").exists() and (parent / "as.exe").exists():
-            return parent
+    for name in ("x86_64-w64-mingw32-gcc", "gcc"):
+        gcc = shutil.which(name)
+        if gcc and (Path(gcc).parent / "dlltool.exe").exists() and (Path(gcc).parent / "as.exe").exists():
+            return Path(gcc).parent
     return None
 
 
 def toolchain_environment() -> tuple[dict[str, str], str]:
-    """Select the Rust toolchain. On Windows without the MSVC C++ tools, fall back to the
+    """Selects the Rust toolchain. On Windows without the MSVC C++ build tools, falls back to the
     user-level x86_64-pc-windows-gnu host toolchain plus MinGW-w64 binutils (dlltool/as are
     needed for PyO3 raw-dylib import libraries)."""
     env = os.environ.copy()
     env.setdefault("CARGO_TERM_COLOR", "never")
+    env["PYTHONUTF8"] = "1"
     if os.name != "nt" or env.get("CHRONOGRAPH_FORCE_MSVC") == "1":
-        return env, "default (rust-toolchain.toml)"
+        return env, "default host toolchain from rust-toolchain.toml"
     if env.get("CHRONOGRAPH_FORCE_GNU") != "1" and msvc_linker_available():
         return env, f"{PINNED_RUST}-x86_64-pc-windows-msvc (rust-toolchain.toml)"
     toolchain = env.get("CHRONOGRAPH_RUST_TOOLCHAIN", f"{PINNED_RUST}-x86_64-pc-windows-gnu")
@@ -243,29 +332,285 @@ def toolchain_environment() -> tuple[dict[str, str], str]:
     return env, note
 
 
+def venv_python(venv: Path) -> Path:
+    return venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+
+
+def tool_python(r: Runner) -> Path | None:
+    """Isolated environment with the pinned development tools (requirements-dev.txt)."""
+    venv = ROOT / "build" / "tools" / "venv"
+    py = venv_python(venv)
+    stamp = venv / "requirements.sha256"
+    wanted = hashlib.sha256((ROOT / "requirements-dev.txt").read_bytes()).hexdigest()
+    if py.exists() and stamp.exists() and stamp.read_text().strip() == wanted:
+        return py
+    if shutil.which("uv", path=r.env.get("PATH")):
+        if r.run("tool venv", ["uv", "venv", "--python", "3.13", "--allow-existing", venv]).status != "PASS":
+            return None
+        step = r.run("install pinned dev tools", ["uv", "pip", "install", "--python", py, "-r", "requirements-dev.txt"])
+    else:
+        if r.run("tool venv", [sys.executable, "-m", "venv", venv]).status != "PASS":
+            return None
+        step = r.run("install pinned dev tools", [py, "-m", "pip", "install", "-r", "requirements-dev.txt"])
+    if step.status != "PASS":
+        return None
+    stamp.write_text(wanted)
+    return py
+
+
+def python_lint(r: Runner) -> None:
+    py = tool_python(r)
+    if py is None:
+        r.skip("python lint", "pinned tool environment unavailable", mandatory=True)
+        return
+    r.run("ruff check", [py, "-m", "ruff", "check", *PY_LINT_PATHS])
+    r.run("ruff format --check", [py, "-m", "ruff", "format", "--check", *PY_LINT_PATHS])
+
+
 def profile_quick(r: Runner) -> None:
     r.run("cargo fmt --check", ["cargo", "fmt", "--all", "--", "--check"])
-    r.run("cargo clippy (workspace, all targets, -D warnings)",
-          ["cargo", "clippy", "--workspace", "--all-targets", "--locked", "--", "-D", "warnings"])
+    r.run(
+        "cargo clippy (workspace, all targets, -D warnings)",
+        ["cargo", "clippy", "--workspace", "--all-targets", "--locked", "--", "-D", "warnings"],
+    )
     r.run("cargo test (native crates)", ["cargo", "test", "--locked"], parse=cargo_test_counts)
-    if (ROOT / "crates/chronograph-core/examples/what_if.rs").exists():
-        r.run("rust example what_if", ["cargo", "run", "--locked", "-q", "-p", "chronograph-core",
-                                       "--example", "what_if"])
-    r.run("acceptance oracle", [sys.executable, "acceptance/test_public.py", "--oracle-only"],
-          parse=unittest_counts)
+    r.run(
+        "rust example what_if",
+        ["cargo", "run", "--locked", "-q", "-p", "chronograph-core", "--example", "what_if"],
+        expect=lambda out: None if "Some(13)" in out else "unexpected example output",
+    )
+    python_lint(r)
+    r.run("acceptance oracle", [sys.executable, "acceptance/test_public.py", "--oracle-only"], parse=unittest_counts)
 
 
-PROFILES: dict[str, Callable[[Runner], None]] = {"quick": profile_quick}
+# ---------------------------------------------------------------- dist
+
+FORBIDDEN_IN_WHEEL = (
+    "CHRONOGRAPH.md",
+    "START_HERE.md",
+    "STATUS.md",
+    "acceptance/",
+    "benches/",
+    "build/",
+    "crates/",
+    "tests/",
+    "examples/",
+    "scripts/",
+)
+
+
+def check_wheel(wheel: Path) -> tuple[bool, str]:
+    with zipfile.ZipFile(wheel) as z:
+        names = z.namelist()
+        meta_name = next(n for n in names if n.endswith(".dist-info/METADATA"))
+        meta = z.read(meta_name).decode()
+    problems = []
+    required = ["chronograph/__init__.py", "chronograph/_native.pyi", "chronograph/py.typed"]
+    for req in required:
+        if req not in names:
+            problems.append(f"missing {req}")
+    if not any(re.match(r"chronograph/_native\.(pyd|.*\.so|abi3\.so)$", n) for n in names):
+        problems.append("missing native extension module")
+    for n in names:
+        if any(n.startswith(f) or n == f for f in FORBIDDEN_IN_WHEEL):
+            problems.append(f"unexpected file {n}")
+    for field_ in ("Name: chronograph-vg", "Version: 0.1.0", "Requires-Python: >=3.11"):
+        if field_ not in meta:
+            problems.append(f"metadata lacks {field_!r}")
+    details = "files:\n  " + "\n  ".join(names) + "\nmetadata:\n" + meta
+    return (not problems, ("PROBLEMS: " + "; ".join(problems) + "\n" if problems else "") + details)
+
+
+def check_sdist(sdist: Path) -> tuple[bool, str]:
+    import tarfile
+
+    with tarfile.open(sdist) as t:
+        names = t.getnames()
+    problems = []
+    for req in (
+        "pyproject.toml",
+        "Cargo.lock",
+        "Cargo.toml",
+        "crates/chronograph-core/src/lib.rs",
+        "crates/chronograph-python/src/lib.rs",
+        "python/chronograph/__init__.py",
+        "python/chronograph/_native.pyi",
+        "python/chronograph/py.typed",
+        "README.md",
+    ):
+        if not any(n.endswith("/" + req) or n == req for n in names):
+            problems.append(f"missing {req}")
+    for n in names:
+        rel = n.split("/", 1)[1] if "/" in n else n
+        if rel.startswith(("target/", "build/", ".git/", "CHRONOGRAPH.md", "STATUS.md", "START_HERE.md")):
+            problems.append(f"unexpected {rel}")
+    return (not problems, ("PROBLEMS: " + "; ".join(problems) + "\n" if problems else "") + "\n".join(names))
+
+
+PROVENANCE = (
+    "import sys, chronograph, chronograph._native as n\n"
+    "assert n.__file__.startswith(sys.prefix), (n.__file__, sys.prefix)\n"
+    "assert chronograph.__file__.startswith(sys.prefix)\n"
+    "print('provenance ok', sys.version.split()[0], n.__file__)\n"
+)
+
+EXTERNAL_CONSUMER_MAIN = r"""
+use chronograph_core::{Graph, ShortestPaths, UpdateMode};
+
+fn main() -> Result<(), chronograph_core::Error> {
+    let mut g = Graph::directed();
+    g.add_nodes(["Tokyo", "Nagoya", "Osaka", "Fukuoka"])?;
+    g.add_edges([("Tokyo", "Nagoya", 3), ("Nagoya", "Osaka", 2), ("Tokyo", "Osaka", 9), ("Osaka", "Fukuoka", 4)])?;
+    let base = g.commit("baseline");
+    let paths = ShortestPaths::build(&base, "Tokyo")?;
+    let mut express = base.branch();
+    express.add_edge("Tokyo", "Fukuoka", 6)?;
+    let fast = paths.at(&express.commit("new link"))?;
+    assert_eq!(fast.mode(), UpdateMode::Incremental);
+    println!("external consumer: {:?} {:?}", paths.distance_to("Fukuoka")?, fast.distance_to("Fukuoka")?);
+    Ok(())
+}
+"""
+
+
+def profile_dist(r: Runner, pythons: Sequence[str]) -> None:
+    tmp = Path(tempfile.mkdtemp(prefix="chronograph dist "))
+    r.extra["dist_tmp"] = str(tmp)
+    dist = tmp / "dist"
+    uv = shutil.which("uv", path=r.env.get("PATH"))
+    if uv is None:
+        r.skip("dist", "uv is required for isolated builds (https://docs.astral.sh/uv/)", mandatory=True)
+        return
+    r.run("uv build --wheel (isolated)", ["uv", "build", "--wheel", "--out-dir", dist])
+    r.run("uv build --sdist (isolated)", ["uv", "build", "--sdist", "--out-dir", dist])
+    wheels = sorted(dist.glob("*.whl"))
+    sdists = sorted(dist.glob("*.tar.gz"))
+    if not wheels or not sdists:
+        r.skip("dist artifacts", "wheel or sdist missing after build", mandatory=True)
+        return
+    wheel, sdist = wheels[0], sdists[0]
+    r.check("wheel contents and metadata", lambda: check_wheel(wheel))
+    r.check("sdist contents", lambda: check_sdist(sdist))
+    sums = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in (wheel, sdist)}
+    (r.out_dir / "SHA256SUMS").write_text("".join(f"{h}  {n}\n" for n, h in sums.items()), encoding="utf-8")
+    r.extra["artifacts"] = {n: {"sha256": h, "bytes": (dist / n).stat().st_size} for n, h in sums.items()}
+    keep = ROOT / "build" / "dist"
+    keep.mkdir(parents=True, exist_ok=True)
+    for p in (wheel, sdist):
+        shutil.copy2(p, keep / p.name)
+    (keep / "SHA256SUMS").write_text("".join(f"{h}  {n}\n" for n, h in sums.items()), encoding="utf-8")
+
+    outside = tmp / "outside checkout"
+    outside.mkdir()
+    (outside / "provenance.py").write_text(PROVENANCE, encoding="utf-8")
+    typed_target = None
+    for version in pythons:
+        find = subprocess.run(["uv", "python", "find", version], capture_output=True, text=True, check=False)
+        if find.returncode != 0:
+            r.skip(
+                f"CPython {version}", f"interpreter not available locally ({find.stderr.strip()[:120]})", mandatory=True
+            )
+            continue
+        venv = tmp / f"venv {version}"
+        py = venv_python(venv)
+        if r.run(f"[{version}] fresh venv", ["uv", "venv", "--python", version, venv]).status != "PASS":
+            continue
+        if r.run(f"[{version}] install wheel", ["uv", "pip", "install", "--python", py, wheel]).status != "PASS":
+            continue
+        r.run(f"[{version}] provenance", [py, "-I", outside / "provenance.py"], cwd=outside)
+        r.run(
+            f"[{version}] acceptance (installed wheel, -I)",
+            [py, "-I", ROOT / "acceptance" / "test_public.py"],
+            cwd=outside,
+            parse=unittest_counts,
+        )
+        r.run(
+            f"[{version}] API tests",
+            [py, "-I", ROOT / "tests" / "python" / "test_api.py"],
+            cwd=outside,
+            parse=unittest_counts,
+        )
+        for ex in ("what_if.py", "quickstart.py", "typed_consumer.py"):
+            r.run(f"[{version}] example {ex}", [py, "-I", ROOT / "examples" / ex], cwd=outside)
+        typed_target = py
+    tools = tool_python(r)
+    if tools is not None and typed_target is not None:
+        r.run(
+            "mypy --strict typed consumer against installed wheel",
+            [
+                tools,
+                "-m",
+                "mypy",
+                "--strict",
+                "--python-executable",
+                typed_target,
+                "--no-incremental",
+                ROOT / "examples" / "typed_consumer.py",
+            ],
+            cwd=outside,
+        )
+    else:
+        r.skip("mypy --strict typed consumer", "tool environment or installed wheel unavailable", mandatory=True)
+    # Independent install from the source distribution (builds the extension from source).
+    version = pythons[-1] if pythons else "3.13"
+    venv = tmp / "venv sdist"
+    py = venv_python(venv)
+    if (
+        r.run("[sdist] fresh venv", ["uv", "venv", "--python", version, venv]).status == "PASS"
+        and r.run(
+            "[sdist] install from source distribution",
+            ["uv", "pip", "install", "--python", py, "--no-binary", "chronograph-vg", sdist],
+            timeout=1800,
+        ).status
+        == "PASS"
+    ):
+        r.run(
+            "[sdist] acceptance (-I)",
+            [py, "-I", ROOT / "acceptance" / "test_public.py"],
+            cwd=outside,
+            parse=unittest_counts,
+        )
+    # External Cargo consumer outside the workspace.
+    consumer = tmp / "cargo consumer"
+    (consumer / "src").mkdir(parents=True)
+    core_path = (ROOT / "crates" / "chronograph-core").as_posix()
+    (consumer / "Cargo.toml").write_text(
+        '[package]\nname = "external-consumer"\nversion = "0.0.0"\nedition = "2024"\npublish = false\n\n'
+        f'[dependencies]\nchronograph-core = {{ path = "{core_path}" }}\n\n[workspace]\n',
+        encoding="utf-8",
+    )
+    (consumer / "src" / "main.rs").write_text(EXTERNAL_CONSUMER_MAIN, encoding="utf-8")
+    shutil.copy2(ROOT / "rust-toolchain.toml", consumer / "rust-toolchain.toml")
+    r.run(
+        "external Cargo consumer",
+        ["cargo", "run", "--quiet", "--manifest-path", consumer / "Cargo.toml"],
+        cwd=consumer,
+        expect=lambda out: None if "Some(9) Some(6)" in out else "unexpected consumer output",
+    )
+
+
+PROFILES = ("quick", "full", "dist", "bench")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--profile", choices=sorted(PROFILES), required=True)
+    parser.add_argument("--profile", choices=PROFILES, required=True)
+    parser.add_argument(
+        "--pythons",
+        default=",".join(PYTHONS),
+        help="comma-separated CPython versions for the dist profile (default: %(default)s)",
+    )
+    parser.add_argument("--with-target", action="store_true", help="bench: also run the target profile")
     args = parser.parse_args(argv)
     env, note = toolchain_environment()
     print(f"[verify] toolchain: {note}")
     runner = Runner(args.profile, env, note)
-    PROFILES[args.profile](runner)
+    if args.profile == "quick":
+        profile_quick(runner)
+    elif args.profile == "dist":
+        profile_dist(runner, [p for p in args.pythons.split(",") if p])
+    else:
+        runner.skip(args.profile, "profile not implemented yet", mandatory=True)
     return runner.finish()
 
 

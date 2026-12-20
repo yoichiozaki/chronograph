@@ -8,12 +8,12 @@ Evidence-backed status. Superseded results are marked *stale*. Raw logs live und
 | G2 | PASS | 14 static-algorithm + 9 diff integration tests vs independent oracles | — |
 | G3 | PASS | 12 incremental-SSSP tests vs Bellman-Ford + fresh Dijkstra; counters tested on tiny graphs | Python binding of counters in G5 |
 | G4 | PASS | 5 connectivity + 2 thread tests; public `IncrementalAlgorithm`/`Index`; external crate (2 tests); 5 doctests | — |
-| G5 | PENDING | — | Python wheel |
+| G5 | PASS (local, Windows gnu toolchain) | abi3 wheel; acceptance 8/8 + API 23/23 on CPython 3.11/3.12/3.13 fresh venvs outside the checkout; sdist install; mypy --strict | MSVC/Linux/macOS wheels via CI |
 | G6 | PENDING | — | Differential testing and regression |
 | G7 | PENDING | — | Resource-aware benchmarks |
 | G8 | PENDING | — | Packaging, CI and documentation |
 
-Next command: `python scripts/verify.py --profile quick` then G5 wheel build (`uv build --wheel`)
+Next command: `python scripts/verify.py --profile dist`
 Outstanding blockers: MSVC C++ build tools absent locally (admin needed) — mitigated with the user-level
 windows-gnu toolchain; MSVC coverage must come from CI.
 
@@ -101,3 +101,22 @@ windows-gnu toolchain; MSVC coverage must come from CI.
   two branches and deletions against fresh builds, plus a user algorithm whose error leaves graph,
   snapshots and the previous index intact, and an explicit rebuild request.
 - `RUSTDOCFLAGS=-D warnings cargo doc --no-deps` clean; 5 doctests pass.
+## G5 evidence (2026-12-20)
+- Bindings: `crates/chronograph-python/src/lib.rs` (PyO3 0.30.1, `abi3-py311`); package `python/chronograph`
+  with `__init__.py` docstring/re-exports, `_native.pyi` stubs (TypedDict stats), `py.typed`.
+  Weight validation on the Python object before numeric extraction (bool/non-int → TypeError, negative →
+  ValueError, > 2^64−1 → OverflowError); KeyError(id) / KeyError((u, v)); batches consumed before the graph is
+  borrowed (generator errors and re-entrant generators cannot corrupt state); interpreter detached for
+  traversals, SSSP/connectivity builds and `at`, diffs and bulk edge application after cloning native handles.
+- `python scripts/verify.py --profile dist` → PASS (33 steps):
+  `build/evidence/dist-20261220T120638Z/summary.json`. Isolated `uv build` (maturin 1.16.0) wheel
+  `chronograph_vg-0.1.0-cp311-abi3-win_amd64.whl` and sdist; wheel contains only `chronograph/{__init__.py,
+  _native.pyd,_native.pyi,py.typed}` + metadata (checked); for CPython 3.11.18, 3.12.16, 3.13.17: fresh venv
+  under a temp path with spaces, provenance (`_native.__file__` inside `sys.prefix`), `python -I
+  <abs>/acceptance/test_public.py` from outside the checkout → 8/8 OK, `tests/python/test_api.py` → 23/23 OK
+  (incl. GIL-release proof, gc lifetimes, weakrefs, atomic batches, error mapping, repr, threads), examples
+  `what_if.py` / `quickstart.py` / `typed_consumer.py`; `mypy --strict` on the typed consumer against the
+  installed wheel → "Success: no issues found"; sdist installed from source → acceptance 8/8; external Cargo
+  consumer outside the workspace → `Some(9) Some(6)`. SHA-256 sums in the evidence dir and `build/dist/SHA256SUMS`.
+- Platform scope: Windows x86-64 with the windows-gnu Rust toolchain (MinGW-w64 binutils); MSVC, Linux and
+  macOS builds are delegated to CI and are unverified until a run is observed.
