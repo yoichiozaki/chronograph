@@ -14,6 +14,8 @@ behind it.
 3. **Retention** — how much memory does each retained sibling version cost?
 4. **Policies** — what does the opt-in dynamic policy gain on deletions and weight increases, and
    what does it cost where it cannot help?
+5. **Analytics indexes (0.3)** — how do strong components, triangles, core numbers and maximum flow
+   advanced with `at()` compare with fresh builds, and where do they lose?
 
 ## Findings
 
@@ -77,6 +79,15 @@ independent oracle (0 mismatches).
    deletions broke even under the default policy; a retained sibling cost 5.2 MiB (C) versus
    183 MiB (A); one version took 410 MiB versus 239 MiB, and ingestion 2.8–3.0 s versus 0.17 s
    (6.0 s in 0.1). See the target section.
+
+8. **Analytics indexes (0.3).** On the standard profile with 30-edit branches, advancing an index
+   was 177–957× faster than a fresh build for triangles, 17.6–88.8× for core numbers, up to
+   38,578× for maximum-flow insertions proved by cut reuse, 482–713× for strong-component
+   insertions on three workloads and 2.4–850× for their deletions on four. Four cells are slower
+   than a fresh build, all measured: strong components when insertions close cycles through much
+   of the graph (0.66–0.77×) or a deletion cuts a ring (0.64×), and flow insertions that connect a
+   source and sink that were disconnected (0.89×). See
+   [Analytics indexes (0.3)](#analytics-indexes-03).
 
 All predeclared tests pass on smoke, standard (every run) and the reduced target runs. The first
 standard run of 0.1 (`standard-20261220`) exposed the slow recomputation path; the fix is described
@@ -1111,6 +1122,99 @@ Live bytes are allocator-requested sizes from a counting allocator in the benchm
 
 <!-- BENCH smoke:END -->
 
+## Analytics indexes (0.3)
+
+Runs `indexes-standard-20261221` (strong components, triangles, core numbers) and
+`indexes-standard-flow-20261221b` (maximum flow). Profile `standard`: 50,000 vertices and about
+300,000 edges (directed for strong components and flows, undirected for triangles and cores), 100
+scenarios per cohort with 30 random edge insertions (`insert`) or deletions (`delete`) each, seed
+20261220, 1 warm-up and 5 measured process repetitions; Windows 11, i7-12700K (20 threads),
+`x86_64-pc-windows-gnu`. The source of `max flow` is the workload's source vertex and the sink the
+vertex `n/2` positions further on. The flow results of the first run were superseded twice: by
+`indexes-standard-flow-20261221` after Dinic phases stopped counting against the update budget,
+then by `indexes-standard-flow-20261221b` after a review found that repair searches over cached
+adjacency lists were not charged to the budget and that the cut-reuse search order depended on
+hash order (both fixed and covered by tests); the last two runs agree within run-to-run noise.
+
+Method: each process (`chronograph-bench indexes`) builds the base version and its index once;
+per scenario it branches the base, applies the edits, commits, then times a fresh build on the
+target (B) and `base_index.at(target)` with the dynamic policy (C) back to back, alternating which
+runs first. Outside the timed blocks every C result is compared with the B result (component
+partition, per-node triangle counts, core numbers, flow value and minimal cut) and a difference
+aborts the process: all 180 processes of the three runs (36,000 scenarios, warm-ups included)
+finished without one. Speedup = sum of B / sum of C over the cohort's 100 scenarios in one
+process, median (min–max) over the 5 repetitions; B and C columns are per-scenario percentiles
+pooled over the repetitions; *incremental* is the share of scenarios C completed without a rebuild.
+
+| index | workload | cohort | speedup B/C | B p50 (µs) | C p50 (µs) | C p95 (µs) | incremental |
+|---|---|---|---:|---:|---:|---:|---:|
+| strong components | ring | insert | 494 (475–542) | 7,816 | 15 | 24 | 100% |
+| strong components | ring | delete | 0.64 (0.64–0.66) | 7,241 | 11,197 | 13,612 | 0% |
+| strong components | grid | insert | 482 (401–494) | 8,073 | 17 | 27 | 100% |
+| strong components | grid | delete | 117 (108–119) | 8,110 | 68 | 111 | 100% |
+| strong components | components | insert | 0.77 (0.76–0.80) | 8,486 | 10,961 | 14,706 | 0% |
+| strong components | components | delete | 8.36 (8.24–8.66) | 7,256 | 524 | 3,330 | 100% |
+| strong components | hub | insert | 713 (608–773) | 12,027 | 18 | 28 | 100% |
+| strong components | hub | delete | 2.43 (2.36–2.46) | 12,012 | 3,710 | 14,606 | 86% |
+| strong components | chain | insert | 0.66 (0.65–0.67) | 6,461 | 9,945 | 12,217 | 0% |
+| strong components | chain | delete | 850 (846–878) | 10,424 | 12 | 17 | 100% |
+| triangles | ring | insert | 367 (359–408) | 25,215 | 83 | 109 | 100% |
+| triangles | ring | delete | 305 (301–336) | 24,444 | 96 | 125 | 100% |
+| triangles | grid | insert | 281 (260–302) | 11,714 | 38 | 71 | 100% |
+| triangles | grid | delete | 177 (170–183) | 11,569 | 63 | 102 | 100% |
+| triangles | components | insert | 359 (355–361) | 23,070 | 81 | 104 | 100% |
+| triangles | components | delete | 284 (277–287) | 22,946 | 99 | 130 | 100% |
+| triangles | hub | insert | 957 (940–985) | 61,679 | 78 | 107 | 100% |
+| triangles | hub | delete | 713 (693–745) | 61,765 | 102 | 152 | 100% |
+| triangles | chain | insert | 419 (417–426) | 19,887 | 54 | 72 | 100% |
+| triangles | chain | delete | 267 (261–271) | 19,730 | 79 | 102 | 100% |
+| core numbers | ring | insert | 88.8 (85.6–89.6) | 7,442 | 83 | 131 | 100% |
+| core numbers | ring | delete | 48.8 (47.3–50.0) | 7,219 | 145 | 228 | 100% |
+| core numbers | grid | insert | 70.2 (68.0–71.2) | 5,999 | 81 | 153 | 100% |
+| core numbers | grid | delete | 59.3 (57.7–60.1) | 5,712 | 90 | 181 | 100% |
+| core numbers | components | insert | 77.7 (74.9–78.0) | 7,732 | 95 | 163 | 100% |
+| core numbers | components | delete | 53.6 (53.0–54.5) | 7,389 | 138 | 202 | 100% |
+| core numbers | hub | insert | 17.6 (17.3–18.1) | 8,653 | 496 | 798 | 100% |
+| core numbers | hub | delete | 18.3 (17.5–18.4) | 8,474 | 461 | 816 | 100% |
+| core numbers | chain | insert | 26.1 (25.8–26.9) | 6,047 | 68 | 2,147 | 100% |
+| core numbers | chain | delete | 26.5 (26.2–26.7) | 5,987 | 96 | 322 | 100% |
+| max flow | ring | insert | 9,200 (8,834–9,372) | 77,555 | 10 | 16 | 100% |
+| max flow | ring | delete | 64.1 (54.0–65.5) | 70,923 | 20 | 2,810 | 100% |
+| max flow | grid | insert | 9,739 (9,219–10,224) | 86,070 | 9 | 17 | 100% |
+| max flow | grid | delete | 1,790 (1,588–1,954) | 46,295 | 19 | 72 | 100% |
+| max flow | components | insert | 0.89 (0.87–0.90) | 53,766 | 61,543 | 101,209 | 100% |
+| max flow | components | delete | 1.00 (0.97–1.01) | 2,378 | 2,378 | 3,601 | 100% |
+| max flow | hub | insert | 5,362 (5,057–5,489) | 89,527 | 19 | 28 | 100% |
+| max flow | hub | delete | 2.22 (2.18–2.28) | 86,565 | 38,523 | 51,660 | 100% |
+| max flow | chain | insert | 38,578 (36,782–40,602) | 349,739 | 10 | 16 | 100% |
+| max flow | chain | delete | 2,655 (2,444–2,763) | 211,064 | 29 | 317 | 100% |
+
+Reading the table:
+
+- **Triangles** (177–957×) and **core numbers** (17.6–88.8×) were incremental in every scenario.
+  Core maintenance gains least on `hub`, where every visit of a hub scans its large neighborhood.
+- **Maximum flow.** Insertions on `ring`, `grid`, `hub` and `chain` were proved by cut reuse in
+  9–19 µs (median) against 78–350 ms for a fresh Dinic (5,362–38,578×); deletions were
+  repaired 64.1–2,655× faster on `ring`, `grid` and `chain` and 2.22× on `hub`. On `components`
+  the source and the sink start in different components, so the flow is 0: insertions that
+  connect them leave no flow to reuse and the update is 0.89× of a fresh build; deletions
+  break even (1.00×). In the first run, which still charged Dinic phases to the update budget,
+  29% of those insertions rebuilt after most of a solve and the cell measured 0.60×.
+- **Strong components.** Insertions on `ring`, `grid` and `hub` were 482–713× faster, deletions
+  850× (`chain`), 117× (`grid`), 8.4× (`components`) and 2.4× (`hub`, where 14% of the scenarios
+  rebuild). Three cells lose, each with a recorded reason: on `chain` and `components` random back
+  arcs close cycles through much of the graph, the ordered searches exceed their budget and every
+  scenario rebuilds (0.66× and 0.77×); on `ring` a deleted ring arc forces a bypass search around
+  the whole ring (0.64×). These are the cases that certificate-based decremental SCC maintenance
+  would address ([research](research.md)).
+
+Rebuild reasons over the 500 measured scenarios of each cell (node names elided):
+
+- strong components / chain / insert: 500× ordered searches for inserted arcs exceeded their budget (a quarter of the graph)
+- strong components / components / insert: 500× ordered searches for inserted arcs exceeded their budget (a quarter of the graph)
+- strong components / hub / delete: 60× removals split strongly connected components holding … nodes (more than half of the graph); 10× search for another path from … to … exceeded its budget
+- strong components / ring / delete: 490× search for another path from … to … exceeded its budget; 10× removals split strongly connected components holding … nodes (more than half of the graph)
+
 ## Reproduce
 
 ```bash
@@ -1126,6 +1230,9 @@ python scripts/bench_python.py --driver --profile standard --methods B,C,D --rep
 python scripts/bench_python.py --driver --profile standard --methods B,C --reps 5 --policy dynamic
 # Stretch profile, reduced as reported above:
 python scripts/bench.py --profile target --workloads ring --kinds sssp --scenarios 10 --reps 3 --warmup 1
+# Analytics indexes (0.3): fresh build vs incremental at(), every result verified:
+python scripts/bench_indexes.py --profile standard
+python scripts/bench_indexes.py --profile standard --indexes flow --run-id my-flow
 ```
 
 PowerShell: use `python scripts\bench.py ...` and `build\bench\...` paths. `bench_report.py

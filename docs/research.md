@@ -1,0 +1,216 @@
+# Research survey and decisions
+
+Before 0.3 we surveyed recent graph research (mostly 2019–2026, plus the classic results it
+builds on) for features that fit Chronograph. This page records what was examined, what was
+adopted and why the rest was deferred or rejected. Every reference below was checked against its
+arXiv or publisher page; the selection was made against the library's contract, not against
+novelty.
+
+## Selection criteria
+
+A result was adopted only if it allows all of the following:
+
+1. **Exact answers.** An incremental result must equal a fresh build on the same version (the
+   property campaign and the oracle tests check exactly that). Approximation algorithms, however
+   good, would break that contract.
+2. **Versioned and persistent.** Index state must live in persistent structures shared between
+   versions, updates must cost in proportion to the change, and every update needs an honest
+   fallback: a rebuild with a recorded reason when the incremental work would cost more.
+3. **Deterministic.** Results depend only on content (and, for incremental internals, on the
+   sequence of versions), never on hash order, threads or randomness.
+4. **Practical constants on one machine,** in safe Rust without new dependencies, and testable
+   against independent oracles (definitions on map models, Edmonds–Karp, NetworkX).
+
+## Adopted in 0.3
+
+| Feature | Research basis | How it is used here | Evidence |
+|---|---|---|---|
+| Incremental strongly connected components (`StrongComponents`) | Ordered two-way search for incremental cycle detection and strong components: Pearce–Kelly [1], Haeupler et al. [2]; asymptotically better methods surveyed [3–6] | Tarjan's algorithm [21] for builds; topological label intervals on a persistent union-find; label pooling keeps the order valid; dynamic removals by bounded bypass searches and local Tarjan with sub-intervals; budgets with rebuild reasons | `tests/strong_components.rs`, invariant test in `src/tests.rs`, property campaign, mutation controls 12–13, [benchmark](performance.md#analytics-indexes-03) |
+| Order-based core maintenance (`CoreNumbers`) | k-order with OrderInsert / OrderRemoval of Zhang, Yu, Zhang and Qin [8]; "only level-`K` nodes change by one" and traversal removal of Sarıyüce et al. [9, 10] and Li, Yu and Mao [11]; smallest-last peeling [12] for the "small `deg⁺` first" order | Persistent k-order (per-level linked lists with gap labels, `deg⁺` per node); insertions jump through the order with a heap, removals move dropped nodes to the end of the lower level | k-order invariant test after every step of random histories, `tests/triangles_cores.rs`, property campaign, mutation control 15, benchmark |
+| Incremental triangle counts and clustering (`Triangles`) | Degree-ordered forward algorithm [14, 15] for builds; per-edge common-neighbor updates, the exact baseline of the dynamic counting literature [16, 17] | Batches processed one edge at a time against the intermediate graph, so triangles formed by several new edges count once | `tests/triangles_cores.rs`, property campaign, mutation control 14, benchmark |
+| Incremental maximum flow and minimal minimum cut (`MaxFlow`) | Dinic's algorithm [18]; reuse of the previous solution's search trees in dynamic graph cuts, Kohli and Torr [19]; incremental BFS flow (IBFS) surveyed [20] | Warm start from the previous flow; insertions that do not cross the old cut are proved locally (`reused_cut`); dynamic repairs of lowered capacities | flow invariant test in `src/tests.rs`, `tests/max_flow.rs` (Edmonds–Karp oracle), mutation controls 16–17, benchmark |
+| Bridges, articulation points, dominator trees | Hopcroft–Tarjan low links [22]; Lengauer–Tarjan [23] | Static, iterative (no recursion), deterministic | `tests/resilience.rs` against the definitions |
+| PageRank and label propagation (CDLP) | LDBC Graphalytics definitions [24], following Page et al. [25] and Raghavan et al. [26] | Batch computations with a fixed summation order: bit-identical results for identical content | `tests/analytics.rs`, `tests/python/test_research.py` (formula oracles, NetworkX) |
+| Change-set algebra, content diffs, content digests, element histories | Changes as first-class algebraic objects with inverses and composition, as in DBSP [27]; content addressing as in versioned stores | `Diff.inverse`, `Diff.then`, `diff_by_content`, `content_digest` (SHA-256 of a canonical encoding), `node_history` / `edge_history` | `tests/change_sets.rs`, `tests/python/test_change_sets.py` (digest recomputed with `hashlib`), mutation controls 18–19 |
+
+## Evaluated and deferred
+
+These fit the contract but need more design than one release allows; they are candidates for
+later versions.
+
+| Idea | Why it is attractive | Why not yet |
+|---|---|---|
+| Certificate-based decremental SCC (in/out search trees per component; near-linear total time [7]) | Would turn the adverse removal cases (bypass searches through hubs, cycles cut along a ring) into local tree repairs | Needs persistent in/out trees per component and a replacement-parent search; the current bounded searches are correct and fall back honestly |
+| Batch-dynamic minimum spanning forest [28] | Incremental `minimum_spanning_forest` | Requires persistent dynamic trees (link-cut or Euler-tour trees) |
+| Dynamic dominators [29] | Incremental `dominator_tree` | The incremental algorithm keeps auxiliary structure (derived graph, preorder) that has no persistent design yet |
+| Distance labelings (pruned landmark labeling [30], batch-dynamic hub labels [31]) | Fast exact point-to-point queries | Preprocessing per version and label sizes that conflict with cheap branching |
+| Chunked persistent adjacency (C-trees in Aspen [32], PaC-trees [33]; containers compared by BYO [34]; RadixGraph [35]; LiveGraph [36]) | Less memory per version, faster scans | A storage-layer rewrite; the 0.2 measurements of the current buckets and radix trie are adequate for the target sizes |
+| Durable, queryable version archives (temporal graph databases such as AeonG [37]) | Persist whole lineages, not just snapshots | Lineages are process-local by design; the snapshot format stores content only |
+
+## Rejected for this library
+
+| Idea | Reason |
+|---|---|
+| SSSP beyond Dijkstra's sorting bound (Duan et al. [38]) and universally optimal Dijkstra (Haeupler et al. [39]) | Improve worst-case or instance-optimal heap costs; at our sizes a fresh Dijkstra is dominated by reads of persistent structures, and the incremental updates already avoid most work. Complexity and constants outweigh the gain. |
+| Almost-linear-time maximum flow [40] and incremental min-cost flow [6] | Landmark theory with impractical constants; Dinic with warm starts and cut reuse is exact and fast here. |
+| Approximate dynamic PageRank and personalized PageRank [41, 42, 43] | Approximate, so an incremental result would differ from a fresh build; PageRank is offered as a deterministic batch computation instead. |
+| Leiden and dynamic Louvain / Leiden community detection [44] | Heuristics whose output depends on processing order and randomization: there is no unique answer to maintain. CDLP is offered with the deterministic LDBC rule. |
+| Approximate batch-dynamic k-cores [13] | Approximate; the exact order-based maintenance was adopted instead. |
+| Homomorphic (additive) hashing for incremental digests (LtHash [45]) | Would update a digest in `O(changes)`, but a home-made additive construction is hard to audit; a standard hash over a canonical encoding, computed once per snapshot and cached, is simpler and verifiable with any SHA-256 implementation. |
+| Graph query languages (ISO GQL [46], SQL/PGQ [47]) and GPU back ends | Chronograph is an embedded computation library, not a database or accelerator; out of scope. |
+
+## Survey notes
+
+**Shortest paths.** Duan et al. [38] broke the `O(m + n log n)` sorting barrier for directed SSSP
+with a deterministic `O(m log^{2/3} n)` algorithm, and Haeupler et al. [39] showed Dijkstra with a
+suitable heap is universally optimal. Both concern a single solve. Chronograph's problem is
+answering many related versions, where reusing the previous tree (0.2) dominates. Exact distance
+labelings [30, 31] were considered for point-to-point queries and deferred.
+
+**Incremental cycle detection and strong components.** The ordered two-way search of Pearce and
+Kelly [1] and the analysis of Haeupler et al. [2] remain the practical choice; Bender et al. [3]
+and Bernstein and Chechik [4] improved the total update time, Chen et al. [6] reached almost-linear
+total time for incremental SCCs, and McCauley et al. [5] used predictions of the final order.
+Chronograph adopts the ordered search with label intervals, which fits persistent storage
+(relabeling touches only the components in the searched region), and adds budgets because single
+updates can still be expensive.
+
+**Decremental strong components.** Bernstein, Probst and Wulff-Nilsen [7] maintain SCCs under
+deletions in near-linear total time with certificates (in/out trees). Chronograph currently uses
+bounded bypass searches plus local recomputation; certificate maintenance is the most promising
+upgrade for the adverse removal cases measured in [performance](performance.md#analytics-indexes-03).
+
+**Core decomposition.** Sarıyüce et al. [9, 10] and Li, Yu and Mao [11] established that an edge
+update changes only nodes with the smaller endpoint's core number, by one, and gave traversal
+algorithms whose candidate sets can cover the whole "subcore" in graphs where most nodes share a
+core number. The order-based algorithm of Zhang et al. [8] bounds the search by the order core and
+measured candidate sets a small multiple of the actual changes. The first 0.3 development version
+used the traversal approach; its benchmark showed every insertion on the five workloads falling
+back to a rebuild at about 12× the cost of a fresh build, which motivated switching to the
+order-based algorithm (now 3.5–7.8× faster than a fresh build on the smoke profile; see the
+benchmark for the standard profile). Liu et al. [13] give parallel batch-dynamic *approximate*
+cores.
+
+**Subgraph counting.** Exact triangle maintenance per edge is the baseline of the dynamic
+counting literature; Dhulipala et al. [16] parallelize batch-dynamic k-clique counting and
+Hanauer et al. [17] study fully dynamic triangle and 4-vertex counting in practice. Chronograph
+counts triangles per node exactly, which also yields clustering coefficients and transitivity.
+
+**Flows and cuts.** Chen et al. [40] solved maximum flow in almost-linear time; Kohli and Torr [19]
+and the IBFS algorithm of Goldberg et al. [20] show that reusing search structure across related
+instances is what pays in practice. Chronograph keeps the previous flow and, when an update only
+adds capacity, proves maximality by searching from the new residual arcs that leave the old cut.
+
+**Dominators and resilience.** Lengauer–Tarjan [23] remains the reference for dominator trees;
+Georgiadis et al. [29] studied dynamic dominators experimentally. Bridges and articulation points
+use Hopcroft–Tarjan low links [22].
+
+**Analytics standards.** LDBC Graphalytics [24] fixes precise definitions (BFS, PageRank, WCC,
+CDLP, LCC, SSSP) used across graph systems. Chronograph follows its PageRank and CDLP definitions
+and adds a deterministic summation order, so results can be compared across runs and platforms.
+
+**Storage and versioning systems.** Purely functional trees (Aspen [32], PaC-trees [33]) and the
+container comparison of BYO [34], together with newer dynamic stores (RadixGraph [35], LiveGraph
+[36]) and temporal graph databases (AeonG [37]), confirm the persistent-tree design and point to
+chunked adjacency as the main storage improvement left. DBSP [27] treats changes as algebraic
+objects (Z-sets with negation and composition), which motivated the change-set algebra.
+
+## References
+
+1. D. J. Pearce, P. H. J. Kelly. A dynamic topological sort algorithm for directed acyclic graphs.
+   ACM Journal of Experimental Algorithmics 11, 2007.
+2. B. Haeupler, T. Kavitha, R. Mathew, S. Sen, R. E. Tarjan. Incremental cycle detection,
+   topological ordering, and strong component maintenance. ACM Transactions on Algorithms 8(1),
+   2012. arXiv:1105.2397.
+3. M. A. Bender, J. T. Fineman, S. Gilbert, R. E. Tarjan. A new approach to incremental cycle
+   detection and related problems. ACM Transactions on Algorithms 12(2), 2016. arXiv:1112.0784.
+4. A. Bernstein, S. Chechik. Incremental topological sort and cycle detection in `Õ(m√n)` expected
+   total time. SODA 2018.
+5. S. McCauley, B. Moseley, A. Niaparast, S. Singh. Incremental topological ordering and cycle
+   detection with predictions. ICML 2024.
+6. L. Chen, R. Kyng, Y. P. Liu, S. Meierhans, M. Probst Gutenberg. Almost-linear time algorithms
+   for incremental graphs: cycle detection, SCCs, s-t shortest path, and minimum-cost flow.
+   STOC 2024. arXiv:2311.18295.
+7. A. Bernstein, M. Probst, C. Wulff-Nilsen. Decremental strongly-connected components and
+   single-source reachability in near-linear time. STOC 2019. arXiv:1901.03615.
+8. Y. Zhang, J. X. Yu, Y. Zhang, L. Qin. A fast order-based approach for core maintenance.
+   ICDE 2017. arXiv:1606.00200.
+9. A. E. Sarıyüce, B. Gedik, G. Jacques-Silva, K.-L. Wu, Ü. V. Çatalyürek. Streaming algorithms
+   for k-core decomposition. PVLDB 6(6), 2013.
+10. A. E. Sarıyüce, B. Gedik, G. Jacques-Silva, K.-L. Wu, Ü. V. Çatalyürek. Incremental k-core
+    decomposition: algorithms and evaluation. The VLDB Journal 25(3), 2016.
+11. R.-H. Li, J. X. Yu, R. Mao. Efficient core maintenance in large dynamic graphs. IEEE TKDE
+    26(10), 2014.
+12. D. W. Matula, L. L. Beck. Smallest-last ordering and clustering and graph coloring
+    algorithms. Journal of the ACM 30(3), 1983. (The bucket variant of Batagelj and Zaversnik,
+    arXiv:cs/0310049, computes the same core numbers.)
+13. Q. C. Liu, J. Shi, S. Yu, L. Dhulipala, J. Shun. Parallel batch-dynamic algorithms for k-core
+    decomposition and related graph problems. SPAA 2022.
+14. T. Schank, D. Wagner. Finding, counting and listing all triangles in large graphs, an
+    experimental study. WEA 2005.
+15. M. Latapy. Main-memory triangle computations for very large (sparse (power-law)) graphs.
+    Theoretical Computer Science 407, 2008.
+16. L. Dhulipala, Q. C. Liu, J. Shun, S. Yu. Parallel batch-dynamic k-clique counting. APOCS 2021.
+    arXiv:2003.13585.
+17. K. Hanauer, S. Heck, M. Henzinger, L. Sidl. Fully dynamic triangle and 4-vertex subgraph
+    counting: from theory to practice and back again. arXiv:2610.29776, 2026.
+18. E. A. Dinic. Algorithm for solution of a problem of maximum flow in networks with power
+    estimation. Soviet Mathematics Doklady 11, 1970.
+19. P. Kohli, P. H. S. Torr. Dynamic graph cuts for efficient inference in Markov random fields.
+    IEEE TPAMI 29(12), 2007.
+20. A. V. Goldberg, S. Hed, H. Kaplan, R. E. Tarjan, R. F. Werneck. Maximum flows by incremental
+    breadth-first search. ESA 2011.
+21. R. E. Tarjan. Depth-first search and linear graph algorithms. SIAM Journal on Computing 1(2),
+    1972.
+22. J. Hopcroft, R. Tarjan. Algorithm 447: efficient algorithms for graph manipulation.
+    Communications of the ACM 16(6), 1973.
+23. T. Lengauer, R. E. Tarjan. A fast algorithm for finding dominators in a flowgraph. ACM TOPLAS
+    1(1), 1979.
+24. A. Iosup et al. LDBC Graphalytics: a benchmark for large-scale graph analysis on parallel and
+    distributed platforms. PVLDB 9(13), 2016.
+25. L. Page, S. Brin, R. Motwani, T. Winograd. The PageRank citation ranking: bringing order to
+    the web. Stanford technical report, 1999.
+26. U. N. Raghavan, R. Albert, S. Kumara. Near linear time algorithm to detect community
+    structures in large-scale networks. Physical Review E 76, 2007.
+27. M. Budiu, F. McSherry, L. Ryzhyk, V. Tannen. DBSP: automatic incremental view maintenance for
+    rich query languages. PVLDB 16(7), 2023. arXiv:2203.16684.
+28. T. Tseng, L. Dhulipala, J. Shun. Parallel batch-dynamic minimum spanning forest and the
+    efficiency of dynamic agglomerative graph clustering. SPAA 2022. arXiv:2205.04956.
+29. L. Georgiadis, G. F. Italiano, L. Laura, F. Santaroni. An experimental study of dynamic
+    dominators. arXiv:1604.02711, 2016.
+30. T. Akiba, Y. Iwata, Y. Yoshida. Fast exact shortest-path distance queries on large networks
+    by pruned landmark labeling. SIGMOD 2013.
+31. M. Farhan, Q. Wang, H. Koehler. BatchHL: answering distance queries on batch-dynamic networks
+    at scale. SIGMOD 2022.
+32. L. Dhulipala, J. Shun, G. Blelloch. Low-latency graph streaming using compressed
+    purely-functional trees. PLDI 2019. arXiv:1904.08380.
+33. L. Dhulipala, G. E. Blelloch, Y. Gu, Y. Sun. PaC-trees: supporting parallel and compressed
+    purely-functional collections. PLDI 2022. arXiv:2204.06077.
+34. B. Wheatman, X. Dong, Z. Shen, L. Dhulipala, J. Łącki, P. Pandey, H. Xu. BYO: a unified
+    framework for benchmarking large-scale graph containers. arXiv:2405.11671, 2024.
+35. H. Xie, J. Liu, S. Luo, K. Wang. RadixGraph: a fast, space-optimized data structure for
+    dynamic graph storage. arXiv:2601.01444, 2026.
+36. X. Zhu, G. Feng, M. Serafini, X. Ma, J. Yu, L. Xie, A. Aboulnaga, W. Chen. LiveGraph: a
+    transactional graph storage system with purely sequential adjacency list scans. PVLDB 13(7),
+    2020. arXiv:1910.05773.
+37. J. Hou, Z. Zhao, Z. Wang, W. Lu, G. Jin, D. Wen, X. Du. AeonG: an efficient built-in temporal
+    support in graph databases. PVLDB 17, 2024. arXiv:2304.12212.
+38. R. Duan, J. Mao, X. Mao, X. Shu, L. Yin. Breaking the sorting barrier for directed
+    single-source shortest paths. STOC 2025. arXiv:2504.17033.
+39. B. Haeupler, R. Hladík, V. Rozhoň, R. E. Tarjan, J. Tětek. Universal optimality of Dijkstra
+    via beyond-worst-case heaps. FOCS 2024. arXiv:2311.11793.
+40. L. Chen, R. Kyng, Y. P. Liu, R. Peng, M. Probst Gutenberg, S. Sachdeva. Maximum flow and
+    minimum-cost flow in almost-linear time. FOCS 2022. arXiv:2203.00671.
+41. H. Zhang, P. Lofgren, A. Goel. Approximate personalized PageRank on dynamic graphs. KDD 2016.
+    arXiv:1603.07796.
+42. R. Jayaram, J. Łącki, S. Mitrović, K. Onak, P. Sankowski. Dynamic PageRank: algorithms and
+    lower bounds. ICALP 2024.
+43. S. Sahu. DF* PageRank: improved incrementally expanding approaches for updating PageRank on
+    dynamic graphs. arXiv:2401.15870, 2024.
+44. V. A. Traag, L. Waltman, N. J. van Eck. From Louvain to Leiden: guaranteeing well-connected
+    communities. Scientific Reports 9, 2019. arXiv:1810.08473.
+45. K. Lewi, W. Kim, I. Maykov, S. Weis. Securing update propagation with homomorphic hashing.
+    IACR Cryptology ePrint Archive 2019/227.
+46. ISO/IEC 39075:2024, Information technology — Database languages — GQL.
+47. ISO/IEC 9075-16:2023, Information technology — Database languages SQL — Part 16: Property
+    Graph Queries (SQL/PGQ).

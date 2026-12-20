@@ -74,6 +74,27 @@ every single-bit flip of sample encodings, crafted adversarial headers and 20,00
 The checksum detects accidental corruption, not tampering: it is not a cryptographic signature.
 Authenticate data from untrusted sources separately (for example with an HMAC over the bytes).
 
+## Content digest
+
+`Snapshot.content_digest()` (Rust: `Snapshot::content_digest` / `content_digest_hex`) is the
+SHA-256 of a second canonical encoding that covers the **graph content only**: unlike the
+snapshot format it leaves out the commit message, so a version and a copy with a different
+message have the same digest. All integers are little-endian `u64`; a *string* is its UTF-8 byte
+length as `u64` followed by the bytes.
+
+| Field | Encoding |
+|---|---|
+| domain tag | the 22 bytes `chronograph-content-v1` followed by one zero byte |
+| kind | 1 byte: `1` directed, `0` undirected |
+| nodes | `u64` count, then every node ID as a string, in UTF-8 byte order |
+| edges | `u64` count, then per edge: `u` as a string, `v` as a string, the weight as `u64`; sorted by `(u, v)`, undirected edges with `u <= v` |
+
+The result is shown as 64 lowercase hex digits. `tests/python/test_change_sets.py` recomputes it
+with Python's `hashlib` from `nodes()` and `edges()`, and the Rust implementation is checked
+against the FIPS 180-4 test vectors. Equal content always gives equal digests in every lineage,
+process and release; a different encoding would get a new domain tag. Like the checksum, the
+digest identifies content but authenticates nothing.
+
 ## Compatibility
 
 - This version of Chronograph writes and reads format version 1

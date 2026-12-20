@@ -60,6 +60,8 @@ assert list(base) == base.nodes() and len(base) == 4 and base.weight("Tokyo", "O
 | `branch()` | New independent `Graph` workspace at this version, `O(1)`. |
 | `history()` | `[(version_id, message), …]` from the root, oldest first. |
 | `is_ancestor_of(other)` | `True` for the same version or an ancestor. |
+| `content_digest()` | SHA-256 (hex) of the canonical content: directedness, nodes, weighted edges. Equal content gives equal digests in any lineage or process ([format](format.md#content-digest)). |
+| `node_history(id)`, `edge_history(u, v)` | Every change of one node, `(version_id, was_present, is_present)`, or edge, `(version_id, old_weight, new_weight)` with `None` for absent, from the root to this version, oldest first. |
 | `to_bytes()`, `Snapshot.from_bytes(data)` | Canonical serialization ([format](format.md)); loading starts a new lineage. |
 | `==`, `hash()` | Version identity (not content equality; compare `to_bytes()` for content). |
 
@@ -82,8 +84,22 @@ assert [message for _, message in slow.history()] == ["baseline", "closure"]
 ```
 
 `Diff` members: `added_nodes`, `removed_nodes`, `added_edges`, `removed_edges`,
-`weight_changes` (`(u, v, old, new)`), `is_empty`, `len()`, `==`. `Diff(...)` builds a change set
-from explicit lists; diffs pickle.
+`weight_changes` (`(u, v, old, new)`), `is_empty`, `len()`, `==`, `inverse()`, `then(other, *,
+directed)`. `Diff(...)` builds a change set from explicit lists; diffs pickle.
+
+```python
+undo = d.inverse()                                   # the change set that reverts d
+assert undo == cg.diff(slow, fast)
+assert d.then(undo, directed=True).is_empty          # d followed by its inverse: no change
+copy = cg.Snapshot.from_bytes(fast.to_bytes())       # same content, new lineage
+assert cg.diff_by_content(copy, fast).is_empty       # content diffs work across lineages
+assert copy.content_digest() == fast.content_digest() != slow.content_digest()
+assert slow.edge_history("Nagoya", "Osaka") == [(base.version_id, None, 2), (slow.version_id, 2, None)]
+```
+
+`a.then(b, directed=...)` composes two change sets (`b` must start where `a` ends, otherwise
+`InvalidValueError`); `diff_by_content(old, new)` compares the contents of any two snapshots of
+the same graph kind, even across lineages, in `O(n + m)`.
 
 ## Merging: `merge`, `apply_diff`, `diff_since_common_ancestor`
 
@@ -167,6 +183,75 @@ assert cg.dfs(base, "Tokyo") == ["Tokyo", "Nagoya", "Osaka", "Fukuoka"]
 `Components` members: `connected(u, v)`, `component_size(u)`, `components()`, `component_count`,
 `weak`, `policy`, `mode`, `stats`, `version_id`, `snapshot`, `at(target)`, `with_policy(policy)`.
 
+```python
+ring = cg.from_edges([("a", "b"), ("b", "c"), ("c", "a"), ("c", "d")], directed=False)
+assert cg.bridges(ring) == [("c", "d")] and cg.articulation_points(ring) == ["c"]
+calls = cg.from_edges([("main", "parse"), ("main", "load"), ("parse", "emit"), ("load", "emit")])
+assert cg.dominator_tree(calls, "main") == {"emit": "main", "load": "main", "parse": "main"}
+
+ranks = cg.pagerank(ring)                       # LDBC Graphalytics PageRank, deterministic
+assert ranks.converged and abs(sum(ranks.scores.values()) - 1) < 1e-9
+assert max(ranks.scores, key=ranks.scores.__getitem__) == "c"
+communities = cg.label_propagation(ring)        # LDBC Graphalytics CDLP
+assert communities.communities() == [["a", "b", "c", "d"]] and communities.converged
+```
+
+`bridges` / `articulation_points` (undirected graphs), `dominator_tree(snapshot, root)` (`{node:
+immediate dominator}` for nodes reachable from `root`, root excluded),
+`pagerank(snapshot, *, damping=0.85, max_iterations=100, tolerance=1e-10)` (a frozen
+`PageRankResult` with `scores`, `iterations`, `converged`, `score(node)`) and
+`label_propagation(snapshot, *, max_iterations=10)` (a `LabelPropagationResult` with `labels`,
+`iterations`, `converged`, `communities()`) depend only on the content: the same content in
+another lineage or process gives identical results, bit for bit.
+
+## Incremental analytics: strong components, triangles, cores, flows
+
+Four more persistent indexes follow the `at()` contract of `Paths` and `Components` (same
+`policy` argument, `mode`, `stats`, `with_policy`, `version_id`, `snapshot`). Their results always
+equal a fresh build on the target version.
+
+```python
+deps = cg.Graph(directed=True)
+deps.add_nodes(["app", "lib", "util", "log"])
+deps.add_edges([("app", "lib", 1), ("lib", "util", 1), ("util", "log", 1)])
+v1 = deps.commit("acyclic")
+scc = cg.strong_components(v1)
+assert scc.is_acyclic() and scc.reaches("app", "log") and not scc.reaches("log", "app")
+deps.add_edge("log", "lib")                     # closes a cycle
+cyc = scc.at(deps.commit("cycle"))
+assert (cyc.mode, cyc.is_acyclic(), cyc.components()) == ("incremental", False, [["app"], ["lib", "log", "util"]])
+
+social = cg.from_edges([("ann", "bob"), ("bob", "cat"), ("cat", "ann"), ("cat", "dan")], directed=False)
+tri, cores = cg.triangles(social), cg.core_numbers(social)
+assert (tri.triangle_count, tri.triangles("cat"), tri.clustering("cat")) == (1, 1, 1 / 3)
+assert cores.core_numbers() == {"ann": 2, "bob": 2, "cat": 2, "dan": 1} and cores.degeneracy == 2
+clique = social.branch()
+clique.add_edges([("dan", "ann", 1), ("dan", "bob", 1)])
+k4 = clique.commit("clique")
+assert (tri.at(k4).triangle_count, cores.at(k4).degeneracy, cores.at(k4).mode) == (4, 3, "incremental")
+
+net = cg.from_edges([("s", "a", 3), ("s", "b", 2), ("a", "t", 2), ("b", "t", 3), ("a", "b", 1)])
+flow = cg.max_flow(net, "s", "t")
+assert (flow.value, flow.source_side(), flow.cut_edges()) == (5, ["s"], [("s", "a", 3), ("s", "b", 2)])
+spur = net.branch()
+spur.add_node("c")
+spur.add_edge("b", "c", 4)                      # away from the cut: proved locally
+wider = flow.at(spur.commit("spur"))
+assert (wider.mode, wider.value, wider.stats["reused_cut"]) == ("incremental", 5, True)
+```
+
+| Index | Graphs | Queries |
+|---|---|---|
+| `strong_components(s)` → `StrongComponents` | directed | `strongly_connected(u, v)`, `component_size(u)`, `reaches(u, v)`, `is_acyclic()`, `components()`, `component_count` |
+| `triangles(s)` → `Triangles` | undirected | `triangle_count`, `triangles(node)`, `clustering(node)`, `average_clustering()`, `transitivity()`, `node_triangles()` |
+| `core_numbers(s)` → `CoreNumbers` | undirected | `core_number(node)`, `degeneracy`, `k_core(k)`, `k_core_size(k)`, `core_numbers()` |
+| `max_flow(s, source, sink)` → `MaxFlow` | both | `value`, `source_side()` (minimal minimum cut), `on_source_side(node)`, `cut_edges()`, `source`, `sink` |
+
+Insertions are incremental under both policies; with `policy="dynamic"` removals (and, for flows,
+capacity decreases) are repaired too. Weights are ignored except by `max_flow`, where they are
+capacities (an undirected edge carries flow either way). See
+[semantics](semantics.md#analytics-indexes) for the exact rules and rebuild conditions.
+
 ## Persistence and interoperability
 
 ```python
@@ -202,15 +287,16 @@ matching built-in exception:
 | `NotFoundError` | `KeyError` | base of the two below | |
 | `NodeNotFoundError` | `KeyError` | unknown node | `.node`, `args[0]` |
 | `EdgeNotFoundError` | `KeyError` | unknown edge | `.edge`, `args[0]` |
-| `InvalidValueError` | `ValueError` | base of the classes below; invalid `policy` / `direction` | |
+| `InvalidValueError` | `ValueError` | base of the classes below; invalid `policy` / `direction`, PageRank parameters, change sets that do not compose, `source == sink` | |
 | `InvalidNodeIdError` | `ValueError` | empty node ID | |
 | `InvalidWeightError` | `ValueError` | negative weight | |
 | `NodeExistsError`, `EdgeExistsError` | `ValueError` | adding an existing node / edge | `.node` / `.edge` |
 | `DuplicateNodeError`, `DuplicateEdgeError` | `ValueError` | repeated element in a batch or change set | `.node` / `.edge` |
 | `LineageError` | `ValueError` | unrelated lineages; `at` to an ancestor or sibling | |
 | `SourceMissingError` | `ValueError` | `at` to a version without the index root | `.node` |
+| `SinkMissingError` | `ValueError` | `MaxFlow.at` to a version without the sink | `.node` |
 | `IndexMismatchError` | `ValueError` | `Paths.diff` with another root or direction | |
-| `GraphKindError` | `ValueError` | operation defined only for the other graph kind | |
+| `GraphKindError` | `ValueError` | operation defined only for the other graph kind; `diff_by_content` across kinds | |
 | `NotAcyclicError` | `ValueError` | cycle in `topological_sort` | `.cycle` |
 | `SnapshotFormatError` | `ValueError` | invalid serialized data | |
 | `MergeConflictError` | `ValueError` | conflicting change set or merge | `.conflicts` |

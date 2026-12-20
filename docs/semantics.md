@@ -80,6 +80,16 @@ A `Graph` workspace answers `has_node`, `has_edge`, `weight`, `node_count`, `edg
 - `a.is_ancestor_of(b)` is true when `a` is `b` or one of its ancestors (false across lineages).
 - `common_ancestor(a, b)` returns the version ID of the lowest common ancestor (one of the two if
   one descends from the other).
+- `snapshot.node_history(id)` lists every change of one node on the path from the root to the
+  snapshot as `(version_id, was_present, is_present)`, oldest first; `edge_history(u, v)` does
+  the same for one edge with weights, `(version_id, old, new)`, `None` meaning absent (`(v, u)`
+  names the same undirected edge). A node or edge present in the root version appears as a root
+  entry `(root_id, False, True)` / `(root_id, None, w)`. Unknown IDs give `[]`. Both read the
+  stored deltas only: `O(depth + changes)`.
+- `snapshot.content_digest()` is the SHA-256 (64 lowercase hex digits) of the canonical content
+  encoding ([format](format.md#content-digest)): directedness, sorted node IDs and sorted weighted
+  edges. It depends only on content, so equal graphs in different lineages or processes have equal
+  digests, and it is computed once per snapshot. It does not cover the commit message or history.
 
 ## Structural diff
 
@@ -98,6 +108,11 @@ It is computed from the deltas on the two paths from the lowest common ancestor,
 scanning graphs; see [algorithms](algorithms.md#structural-diff) for the cost.
 `diff_since_common_ancestor(ours, theirs)` is the diff from the lowest common ancestor to
 `theirs`: exactly the changes a merge of `theirs` into `ours` applies.
+
+`diff_by_content(old, new)` compares the contents of any two snapshots of the same graph kind,
+even from different lineages (for example a snapshot and its reloaded copy), by merging their
+sorted node and edge lists in `O(n + m)`. Within one lineage it equals `diff(old, new)`;
+`GraphKindError` if one graph is directed and the other is not.
 
 ## Changes and merges
 
@@ -123,6 +138,16 @@ applied. Applying the same change set twice is a no-op the second time. A change
 node or an edge twice raises `DuplicateNodeError` / `DuplicateEdgeError`, an empty ID
 `InvalidNodeIdError`. Typical uses: cherry-picking (`apply_diff(diff(parent, commit))`) and
 reverting (`apply_diff(diff(commit, parent))`).
+
+Change sets form an algebra over their *before* and *after* values:
+
+- `d.inverse()` swaps them: applying `d` and then `d.inverse()` restores the starting content,
+  and `diff(a, b).inverse() == diff(b, a)`.
+- `a.then(b, *, directed)` is the single change set equivalent to applying `a` and then `b`.
+  Wherever both touch the same node or edge, `b` must start from the value `a` ends with
+  (otherwise `InvalidValueError` names the element); entries that end where they started cancel.
+  `directed` states how edges are keyed (`(v, u)` is the edge `(u, v)` when undirected).
+  Composition is associative and `diff(a, b).then(diff(b, c), directed=…) == diff(a, c)`.
 
 `merge(ours, theirs, message="")` is a **three-way merge**: it applies
 `diff_since_common_ancestor(ours, theirs)` to a branch of `ours` and commits the result, a new
@@ -159,6 +184,21 @@ orders and spanning forests) do not depend on the order in which nodes and edges
 - `minimum_spanning_forest(snapshot)`: `(u, v, weight)` with `u <= v`, sorted by `(u, v)`. Edges of
   equal weight are taken in `(u, v)` order, which makes the forest unique; self-loops never belong
   to it. `GraphKindError` for directed graphs.
+- `bridges(snapshot)`: edges whose removal increases the number of connected components, as
+  `(u, v)` with `u <= v`, sorted; `articulation_points(snapshot)`: nodes whose removal does, sorted.
+  Self-loops are never bridges. Undirected graphs only (`GraphKindError`).
+- `dominator_tree(snapshot, root)`: `{node: immediate dominator}` for every node reachable from
+  `root` except `root` itself, in ID order. `d` dominates `v` when every path from `root` to `v`
+  passes through `d`; the immediate dominator is the closest strict one, so the pairs form the
+  unique dominator tree. Arcs are followed in their direction (both ways on undirected graphs).
+- `pagerank(snapshot, *, damping=0.85, max_iterations=100, tolerance=1e-10)` and
+  `label_propagation(snapshot, *, max_iterations=10)` follow the LDBC Graphalytics definitions
+  (PageRank with dangling mass spread uniformly; CDLP with synchronous updates, the most frequent
+  neighbor label winning and ties going to the smallest label). Weights are ignored; on directed
+  graphs CDLP counts both in- and out-neighbors. Nodes are processed in ID order and sums run in a
+  fixed order, so the results depend only on the content and are bit-identical across lineages,
+  runs and platforms with IEEE-754 doubles. `tolerance` bounds the L1 change of an iteration;
+  `converged` reports whether the last iteration stayed within it (for CDLP: changed no label).
 
 ### Shortest-path indexes
 
@@ -225,6 +265,54 @@ of guessing between weak and strong connectivity.
   A removal that disconnects a component, a removed node with edges, or a search that exceeds its
   budget rebuilds with a reason.
 
+### Analytics indexes
+
+`strong_components(snapshot, *, policy="conservative")`, `triangles(…)`, `core_numbers(…)` and
+`max_flow(snapshot, source, sink, *, policy=…)` return immutable indexes with the same members and
+`at(target)` rules as `Components` (`mode`, `policy`, `stats`, `version_id`, `snapshot`,
+`with_policy`). Every answer they give is unique (a partition, counts, core numbers, a flow value
+and the minimal minimum cut), so an incremental result always equals a fresh build on the target.
+Their internal certificates (topological labels, the k-order, the flow itself) may differ from a
+fresh build's and are not exposed.
+
+- **`StrongComponents`** (directed graphs; `GraphKindError` otherwise): `strongly_connected(u, v)`
+  (every node is strongly connected to itself), `component_size(u)`, `components()` (each sorted,
+  ordered by smallest ID), `component_count`, `is_acyclic()` (every component is a single node and
+  no node has a self-loop) and `reaches(u, v)` (an exact directed reachability test; every node
+  reaches itself). Arc insertions are incremental under both policies. Conservative: any removal
+  rebuilds with a reason. Dynamic: removing an arc between components changes nothing; removing
+  one inside a component triggers a bounded bidirectional search for a bypass, and the component is
+  recomputed locally if none exists. The index rebuilds with a reason when the ordered searches of
+  inserted arcs or the bypass searches of one update exceed a quarter of the graph, when the
+  recomputed components hold more than half of the nodes, or when a component's label interval is
+  exhausted.
+- **`Triangles`** (undirected graphs): `triangle_count`, `triangles(node)`, `node_triangles()`,
+  `clustering(node)` = `2t / (d (d - 1))` with `d` the number of neighbors other than the node
+  itself (`0.0` when `d < 2`), `average_clustering()` (mean over all nodes, `0.0` without nodes)
+  and `transitivity()` (three times the triangles divided by the connected triples, `0.0` without
+  triples). Self-loops and weights are ignored. Insertions are incremental under both policies and
+  removals under `"dynamic"`; an update whose adjacency scans exceed twice the size of the graph
+  rebuilds with a reason.
+- **`CoreNumbers`** (undirected graphs): the core number of a node is the largest `k` such that it
+  belongs to a subgraph in which every node has at least `k` neighbors (self-loops and weights
+  ignored; isolated nodes have `0`). `core_number(node)`, `degeneracy` (largest core number, `0`
+  without edges), `k_core(k)` (sorted IDs with core number at least `k`), `k_core_size(k)` and
+  `core_numbers()`. Insertions are incremental under both policies and removals under
+  `"dynamic"`; an update whose work (adjacency entries scanned plus k-order positions reassigned)
+  exceeds the size of the graph rebuilds with a reason.
+- **`MaxFlow`** (both graph kinds): weights are capacities; an undirected edge carries up to its
+  capacity in either direction; self-loops carry nothing. `value` (an `int`), `source_side()` (the
+  source side of the **minimal** minimum cut: the nodes reachable from the source in the residual
+  graph of any maximum flow, sorted), `on_source_side(node)`, `cut_edges()` (`(source-side
+  endpoint, sink-side endpoint, capacity)` for the edges leaving the source side; the capacities
+  add up to `value`), `source`, `sink`. `source == sink` raises `InvalidValueError`; `at` to a
+  version without the source or the sink raises `SourceMissingError` / `SinkMissingError`.
+  Insertions and capacity increases are incremental under both policies (`stats["reused_cut"]` is
+  `True` when the previous cut was proved still minimal by a local search); conservative rebuilds
+  on any removal or capacity decrease, dynamic repairs them by cutting the flow back and rerouting
+  it. Repairs whose rerouting searches exceed four times the size of the graph rebuild with a
+  reason; the Dinic phases that follow are not budgeted.
+
 ### Stats
 
 `stats` returns a new dict on every access (mutating it does not affect the index). Counters
@@ -244,6 +332,10 @@ graphs in the test suite).
 | `copied_blocks` | Label- or union-find-trie nodes newly allocated by the update; every other block is shared with the previous index. |
 | `invalidated_labels`, `densified` | SSSP, dynamic policy: labels invalidated by removed or more expensive arcs; whether the update continued on a dense working array (results are identical either way). |
 | `added_nodes`, `removed_nodes`, `verified_removals`, `unions`, `find_steps` | Connectivity: singleton components added and removed, removed edges verified to keep their endpoints connected, successful unions, parent links followed. |
+| `ordered_insertions`, `searched_insertions`, `merged_components`, `relabelled_components`, `recomputed_components` | Strong components: inserted arcs that respected the topological order or needed searches, components absorbed by cycles, components whose topological label moved, components recomputed after removals (also `added_nodes`, `removed_nodes`, `verified_removals`, `find_steps`). |
+| `inserted_edges`, `removed_edges`, `changed_triangles`, `changed_nodes` | Triangles: edges processed, triangles created or destroyed, nodes whose count changed. |
+| `candidates`, `promoted`, `demoted`, `relabeled_nodes` | Core numbers: nodes that became candidates for a higher core number, core numbers raised and lowered by one, k-order positions reassigned. |
+| `phases`, `augmenting_paths`, `repaired_pairs`, `reused_cut` | Max flow: Dinic phases (including the one proving maximality), augmenting and rerouting paths, node pairs whose flow exceeded a reduced capacity, whether the previous cut was reused. |
 
 ## Persistence
 

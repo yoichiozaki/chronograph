@@ -64,25 +64,31 @@ extension) followed by acceptance, and an external Cargo project that depends on
 
 | Layer | Location | What it proves |
 |---|---|---|
-| Internal unit tests | `crates/chronograph-core/src/{pvec,symbols,graph,tests}.rs` | trie path copying, dense conversion with sharing, interning, radix-sort duplicate detection, sibling isolation, O(1) branching, drop of long histories, atomic failed edits and batches, dense-vs-sparse label equivalence, every error's class and message |
+| Internal unit tests | `crates/chronograph-core/src/{pvec,symbols,graph,sha256,cores,tests}.rs` | trie path copying, dense conversion with sharing, interning, radix-sort duplicate detection, sibling isolation, O(1) branching, drop of long histories, atomic failed edits and batches, dense-vs-sparse label equivalence, every error's class and message, SHA-256 against the FIPS 180-4 vectors, k-order relabeling and label exhaustion; after every step of random histories under both policies: the SCC label/interval invariants, the whole k-order (levels, links, labels, every `deg⁺`) and flow capacity, conservation and maximality, each against a fresh build |
 | Static algorithms | `tests/static_algorithms.rs` | BFS/DFS/Dijkstra vs Bellman-Ford and reference traversals on plain maps; tie policy; Unicode; insertion-order independence; 100,000-node chain |
 | Structure | `tests/structure.rs` | SCCs vs mutual reachability, smallest topological orders or real cycles, spanning forests vs Prim's total weight and uniqueness; SCCs of a 300,000-node graph without recursion |
 | Diffs and lineage | `tests/diffs.rs`, `tests/lineage.rs` | sibling/ancestor/reverse diffs, net-zero edits, target reconstruction from diffs, distance diffs, history, ancestry, common ancestors |
 | Incremental SSSP | `tests/incremental_sssp.rs` | counters on tiny graphs, every scenario of the build contract, 12,000-node unreachable-component case (no scan, no rebuild), random histories |
 | Dynamic SSSP | `tests/dynamic_sssp.rs` | exact dynamic counters for a closure, raised non-tree arcs, the rebuild threshold, root removal, reverse indexes, disconnection, long chains of updates, random version trees (4 configurations × directed/undirected × 260 steps) vs Bellman-Ford with witnesses and determinism |
 | Connectivity | `tests/connectivity.rs`, `tests/dynamic_connectivity.rs` | union-find vs traversal, sibling chains, weak connectivity, verified removals, disconnecting removals, budgets |
+| Strong components | `tests/strong_components.rs` | components, acyclicity and every `reaches` / `strongly_connected` pair vs mutual reachability on a map model over random histories (both policies); merges, splits, label-interval exhaustion and the search budgets |
+| Triangles and cores | `tests/triangles_cores.rs` | per-node triangles, clustering and transitivity vs common-neighbor counting; core numbers vs iterative peeling; flat core structures, dense batches, budgets |
+| Maximum flow | `tests/max_flow.rs` | value and minimal cut vs Edmonds–Karp on a map model over random histories (both policies, both graph kinds), warm starts, cut reuse, repairs, terminals |
+| Resilience and analytics | `tests/resilience.rs`, `tests/analytics.rs` | bridges and articulation points by deleting and recounting components, dominators by deleting candidates and retesting reachability; PageRank vs its formula, CDLP vs its rule, content independence |
+| Change sets | `tests/change_sets.rs` | inverse and composition vs direct diffs (with associativity), boundary checks, content diffs across lineages, digests identify content not history, element histories |
 | Merges | `tests/merge.rs` | every conflict kind, atomicity, idempotence, cherry-pick and revert, malformed change sets, 800 random merges vs an independent three-way model |
 | Serialization | `tests/serialization.rs` | the CRC-32 test vector, random round trips, canonical bytes, every truncation and single-bit flip, crafted inputs with valid checksums, 20,000 random inputs (no panic, no unbounded allocation) |
 | Threads | `tests/threads.rs` | concurrent branches and queries, `Send + Sync` |
 | Properties | `tests/properties.rs` | proptest version trees vs model oracles (see below); quick subset in every run, 1,000 + 1,000 histories in `full` |
-| Controls | `tests/controls.rs` + `scripts/mutation_controls.py` | eleven deliberate mutants, each caught by a named test |
+| Controls | `tests/controls.rs` + `scripts/mutation_controls.py` | nineteen deliberate mutants, each caught by a named test |
 | Stress | `tests/stress.rs` | 1,000,000-commit drop and 100,000-vertex chain traversals on 256 KiB stacks in child processes |
 | External algorithm | `crates/chronograph-ext-example/tests` | public extension API on branches and deletions; failing user algorithm |
-| Python | `tests/python/test_*.py`, `acceptance/test_public.py` | the installed package: API and validation, exception classes and pickling, policies and directions with a pure-Python Dijkstra and union-find oracle over random histories, merges with a pure-Python three-way oracle, persistence and corruption, NetworkX interop with NetworkX as an independent oracle, threads (also free-threaded), every documentation example; the independent acceptance contract |
+| Python | `tests/python/test_*.py`, `acceptance/test_public.py` | the installed package: API and validation, exception classes and pickling, policies and directions with a pure-Python Dijkstra and union-find oracle over random histories, merges with a pure-Python three-way oracle, the 0.3 indexes and algorithms against pure-Python definitions and NetworkX, content digests recomputed with `hashlib`, persistence and corruption, NetworkX interop with NetworkX as an independent oracle, threads (also free-threaded), every documentation example; the independent acceptance contract |
 
-No test compares the library only with itself: oracles are Bellman-Ford, plain-map models,
-reference traversals, an independent union-find, independent three-way merge models and NetworkX,
-all in test code.
+No test compares the library only with itself: oracles are Bellman-Ford, Edmonds–Karp, plain-map
+models, reference traversals, definitions evaluated by brute force (deleting elements and
+recounting), an independent union-find, independent three-way merge models, Python's `hashlib`
+and NetworkX, all in test code.
 
 ## Property campaign
 
@@ -96,6 +102,8 @@ edits. After every commit the campaign checks:
 - distances and witnesses of three indexes advanced along the branch — conservative forward,
   dynamic forward, dynamic reverse — and of the same three jumped directly from the root;
 - connectivity (conservative for undirected lineages; dynamic, weak for directed ones);
+- strong components and a maximum flow (directed lineages) or triangles, core numbers and a
+  maximum flow (undirected lineages), all with the dynamic policy, against the model;
 - a canonical serialization round trip;
 - `A diff A = ∅`, inverse diffs, monotonicity under insertions and the absence of component splits.
 
@@ -108,9 +116,12 @@ CHRONOGRAPH_PROPTEST_CASES=1000 CHRONOGRAPH_PROPTEST_SEED=20261221 \
   cargo test --release -p chronograph-core --test properties -- --nocapture         # full campaign
 ```
 
-A run of the full campaign with seed 20261221 (release build, Windows) checked 2,000
-histories with 40,192 commits, 35,654 dynamic incremental repairs (225 dynamic rebuilds), 30,842
-merges and 7,514 merge conflicts without a discrepancy. A failure writes the seed, a replay
+The 0.3 run of the full campaign (`scripts/verify.py --profile full`, seed 20261220, release
+build, Windows; `build/evidence/full-20261220T230305Z/`) checked 2,000 histories with 40,182
+commits: 35,720 dynamic incremental repairs (217 dynamic rebuilds), 19,891
+incremental strong-component updates, 20,276 triangle and 20,276 core-number updates, 32,197
+max-flow updates, 30,688 merges and 7,456 merge conflicts, without a discrepancy. (The 0.2 run with
+seed 20261221 checked 40,192 commits.) A failure writes the seed, a replay
 command, the minimized history (with parent selectors) and the expected/actual discrepancy to
 `build/evidence/proptest-failures/` (ignored by git). Reductions found against a mutant are
 promoted as `regression_reduction_*` tests.
@@ -134,6 +145,14 @@ named test to fail:
 | dynamic connectivity trusts every removal (no reconnection search) | `dynamic_connectivity_detects_a_disconnecting_removal` |
 | merge drops edges left dangling by a removed node | `merge_detects_edges_left_dangling_by_a_removed_node` |
 | merge treats changes already present as conflicts | `merge_accepts_changes_already_present` |
+| cycle-closing insertion never merges strong components | `strong_components_merge_on_cycle_closing_insertions` |
+| removal inside a strong component trusted without a bypass | `strong_components_split_when_a_cycle_is_cut` |
+| triangle insertions see edges of the same batch not processed yet | `triangle_formed_in_one_commit_counts_once` |
+| core insertion never evicts a candidate that loses support | `core_insertion_evicts_unsupported_candidates` |
+| flow above a lowered capacity is kept (no repair) | `flow_repairs_flow_above_a_lowered_capacity` |
+| Dinic stops after one phase | `max_flow_uses_augmenting_paths_of_every_length` |
+| content digest ignores weights | `content_digest_covers_weights` |
+| change-set composition skips the boundary check | `composition_rejects_mismatched_boundaries` |
 
 It also runs the quick property campaign against one mutant and checks that the campaign fails and
 writes minimized reports, and that the promoted reductions fail on that mutant.

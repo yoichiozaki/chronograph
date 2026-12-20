@@ -1,11 +1,12 @@
 # Chronograph
 
 Versioned graph computation for "what if" questions. Build a weighted graph, freeze immutable
-versions, branch cheaply from any version, compare and merge versions, and keep shortest-path and
-connectivity indexes up to date **incrementally** as branches add, remove or reweight links.
-A Rust core with Python bindings; no service, credentials or network needed.
+versions, branch cheaply from any version, compare and merge versions, and keep shortest-path,
+connectivity, strong-component, triangle, k-core and maximum-flow indexes up to date
+**incrementally** as branches add, remove or reweight links. A Rust core with Python bindings; no
+service, credentials or network needed.
 
-> **Status: 0.2, unreleased.** Not published to PyPI or crates.io (install from a locally built
+> **Status: 0.3, unreleased.** Not published to PyPI or crates.io (install from a locally built
 > wheel). **No license has been granted yet**, so the code may not be used, copied or distributed
 > until the owner chooses one ([issue #1](https://github.com/yoichiozaki/chronograph/issues/1)).
 > Verified platforms and evidence: [`STATUS.md`](STATUS.md). Documentation and a demo:
@@ -46,9 +47,9 @@ assert live.at(outage.commit("closure, again")).mode == "incremental"
 |---|---|
 | Graphs | Directed or undirected simple graphs, isolated nodes, self-loops, exact integer weights `0..=2**64-1`, string IDs compared byte-wise (no normalization). |
 | Versions | `Graph` is a mutable workspace; `commit()` returns an immutable `Snapshot`; `Snapshot.branch()` starts an independent workspace in O(1). History, ancestry and common-ancestor queries. |
-| Diffs and merges | `diff(a, b)` between any two versions of a lineage (net added/removed nodes and edges and weight changes); three-way `merge(ours, theirs)` and `Graph.apply_diff` (cherry-pick, revert) with every conflict reported and nothing changed on failure. |
-| Incremental indexes | Persistent shortest paths (`sssp`, from a source or, reversed, to a target) and connectivity (undirected or weak) that move to descendant versions with `at()`. The default *conservative* policy updates incrementally on insertions and cost decreases and rebuilds otherwise; the *dynamic* policy also repairs removals and cost increases. `stats` record the work and every rebuild reason. |
-| Algorithms | BFS, iterative DFS, single-pair shortest paths, strongly connected components, lexicographically smallest topological order (with a cycle witness), unique minimum spanning forest. All results are deterministic. |
+| Diffs and merges | `diff(a, b)` between any two versions of a lineage (net added/removed nodes and edges and weight changes); three-way `merge(ours, theirs)` and `Graph.apply_diff` (cherry-pick, revert) with every conflict reported and nothing changed on failure; change-set algebra (`inverse`, checked composition `then`), `diff_by_content` across lineages, SHA-256 `content_digest`, per-node and per-edge histories. |
+| Incremental indexes | Persistent shortest paths (`sssp`, from a source or, reversed, to a target), connectivity (undirected or weak), strongly connected components with exact reachability, triangle counts and clustering, core numbers (k-cores) and maximum flow with the canonical minimum cut, all moving to descendant versions with `at()`. The default *conservative* policy updates incrementally on insertions (and cost decreases) and rebuilds otherwise; the *dynamic* policy also repairs removals. Results always equal a fresh build; `stats` record the work and every rebuild reason. |
+| Algorithms | BFS, iterative DFS, single-pair shortest paths, strongly connected components, lexicographically smallest topological order (with a cycle witness), unique minimum spanning forest, bridges, articulation points, dominator trees, PageRank and label propagation (LDBC Graphalytics definitions). All results are deterministic. |
 | Persistence and interop | Canonical, versioned, checksummed [snapshot format](docs/format.md); atomic `save`/`load`; pickling; `from_edges`, `from_networkx`, `to_networkx`. |
 | Python | Typed (`py.typed`, stubs verified with `mypy.stubtest`), exception classes that also subclass the built-ins, GIL released during native work, thread-safe workspaces; CPython 3.11–3.15 and free-threaded 3.14t/3.15t. |
 | Rust | `chronograph-core` crate: the same API plus `IncrementalAlgorithm` / `Index` to add your own versioned algorithms without touching storage. |
@@ -59,7 +60,8 @@ version and never across snapshots.
 Read next: [Python API](docs/python-api.md) · [recipes](docs/recipes.md) ·
 [semantics](docs/semantics.md) · [algorithms and complexity](docs/algorithms.md) ·
 [snapshot format](docs/format.md) · [extension API](docs/extension.md) ·
-[performance](docs/performance.md) · [verification](docs/verification.md) ·
+[performance](docs/performance.md) · [research survey](docs/research.md) ·
+[verification](docs/verification.md) ·
 [stability and support](docs/stability.md) · [FAQ](docs/faq.md) ·
 [decision log](docs/decisions.md) · [changelog](CHANGELOG.md).
 
@@ -71,7 +73,7 @@ CPython 3.11–3.15 and [uv](https://docs.astral.sh/uv/) (or `pip` + `maturin==1
 ```bash
 git clone https://github.com/yoichiozaki/chronograph && cd chronograph
 uv build --wheel --out-dir dist                     # isolated build with maturin 1.16.0
-uv venv .venv && uv pip install --python .venv dist/chronograph_vg-0.2.0-*.whl
+uv venv .venv && uv pip install --python .venv dist/chronograph_vg-0.3.0-*.whl
 .venv/bin/python examples/quickstart.py
 ```
 
@@ -181,13 +183,21 @@ default policy), a fresh Dijkstra over the persistent structure is about 1.5× s
 arrays (cheap branching roughly offsets that per scenario), and ingesting a directed graph costs
 8–12× more than building adjacency arrays (16–17× at 1M vertices) — recovered after 5–11 what-if
 scenarios. Through Python, one branch-edit-query cycle took 0.15 ms incrementally and 10.3 ms with a
-fresh index, against 443 ms for NetworkX copy + Dijkstra on the same plans.
+fresh index, against 443 ms for NetworkX copy + Dijkstra on the same plans. The 0.3 analytics
+indexes on the same graph size with 30-edit branches: triangles 177–957× and core numbers
+17.6–88.8× faster than a fresh build in every cell, maximum-flow insertions proved by cut reuse in
+9–19 µs (up to 38,578×), strong components 482–713× for insertions on three workloads and
+2.4–850× for deletions on four — and 0.64–0.89× in the four measured cells where incremental work
+does not pay (cycles closed through much of the graph, a ring cut, a flow connecting previously
+disconnected terminals).
 
 ## Non-goals
 
 Property bags, parallel edges, negative or floating weights, all-pairs queries, distributed
-storage, multi-process transactions, time windows, arbitrary historical corrections, PageRank,
-temporal (time-respecting) paths, GPU, GUI and WASM. Version IDs are opaque and process-local;
+storage, multi-process transactions, time windows, arbitrary historical corrections, approximate
+or incremental PageRank (PageRank is a deterministic batch computation), randomized community
+detection, temporal (time-respecting) paths, graph query languages, GPU, GUI and WASM. The
+[research survey](docs/research.md) explains what was deferred and why. Version IDs are opaque and process-local;
 persistence stores snapshot content, not lineages. See the [FAQ](docs/faq.md) for support limits.
 
 ## Development

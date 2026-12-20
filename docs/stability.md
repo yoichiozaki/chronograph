@@ -2,7 +2,7 @@
 
 ## Release status and licensing
 
-Chronograph 0.2 is **unreleased**: nothing is published to PyPI or crates.io, and builds come
+Chronograph 0.3 is **unreleased**: nothing is published to PyPI or crates.io, and builds come
 from this repository. **No license has been granted yet** (the owner's decision is tracked in
 [issue #1](https://github.com/yoichiozaki/chronograph/issues/1)); until a license file exists,
 the code may be read but not used, copied or distributed, commercially or otherwise. Everything
@@ -11,8 +11,8 @@ below describes the engineering policy that applies once releases are published.
 ## Versioning
 
 Chronograph follows [Semantic Versioning](https://semver.org/). While the major version is 0,
-a **minor** release (0.2 → 0.3) may contain breaking changes, which the [changelog](../CHANGELOG.md)
-lists under "Breaking"; a **patch** release (0.2.0 → 0.2.1) never does. From 1.0 on, breaking
+a **minor** release (0.3 → 0.4) may contain breaking changes, which the [changelog](../CHANGELOG.md)
+lists under "Breaking"; a **patch** release (0.3.0 → 0.3.1) never does. From 1.0 on, breaking
 changes require a new major version. The Rust crate and the Python package always share one
 version number.
 
@@ -29,7 +29,8 @@ The following are **public API** and follow the policy above:
   (`"conservative"`, `"dynamic"`, `"forward"`, `"reverse"`, the modes).
 - Rust: every item exported from the `chronograph_core` crate root. Public enums and structs
   marked `#[non_exhaustive]` (`Error`, `Conflict`, `SsspStats`, `ConnectivityStats`,
-  `SsspOptions`, `ConnectivityOptions`) may gain variants or fields in a minor release.
+  `StrongStats`, `TriangleStats`, `CoreStats`, `FlowStats`, `SsspOptions`, `ConnectivityOptions`,
+  `PageRankOptions`) may gain variants or fields in a minor release.
 - Results: values, the determinism rules (ID order, tie breaking, lexicographically smallest
   topological order, unique spanning forest) and therefore every reported order, witness path and
   component list for a given version and index history.

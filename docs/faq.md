@@ -25,6 +25,25 @@ When several shortest paths have the same cost, an incremental update may keep a
 witness than a fresh build. The same sequence of versions always produces the same witnesses, on
 every platform.
 
+**Which analytics are incremental, and which are batch computations?** Shortest paths,
+connectivity, strong components, triangles, core numbers and maximum flow are persistent indexes
+that move to descendant versions with `at()`; their results always equal a fresh build. Bridges,
+articulation points, dominator trees, spanning forests, topological orders, PageRank and label
+propagation are computed per snapshot (deterministic, but recomputed for each version). Exact
+incremental PageRank or community detection is not offered: the known dynamic algorithms are
+approximate or order-dependent; see the [research survey](research.md).
+
+**Why does `stats["reason"]` mention a budget?** Each incremental update counts the adjacency
+entries it examines. When that work would cost more than a fresh build — for example an insertion
+that closes a cycle through most of the graph, or removals whose bypass searches cross hubs — the
+index stops and rebuilds instead. Budgets only change speed, never results; the adverse cases are
+measured in [performance](performance.md#analytics-indexes-03).
+
+**What is `reused_cut` in max-flow stats?** When an update only inserts edges or raises
+capacities, the index first searches from the new residual arcs leaving the previous minimum cut.
+If that search cannot reach the sink, the flow is still maximum and no search from the source is
+needed: `reused_cut` is `True`.
+
 **Can I move an index to a sibling or an ancestor?** No (`LineageError`). Keep the index of the
 common ancestor (`common_ancestor(a, b)` tells you which version that is) and call `at()` from
 there, or build a new index. To bring a sibling's changes into your branch, `merge` it.

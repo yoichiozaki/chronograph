@@ -231,6 +231,102 @@ assert sum(w for _, _, w in backbone) == 18
 assert len(backbone) == base.node_count - 1                # connected: a spanning tree
 ```
 
+## Find single points of failure
+
+Bridges and articulation points name the links and places whose loss splits the network; the
+dominator tree says which places every route from a start must pass; core numbers find the
+densely connected backbone.
+
+```python
+spur = base.branch()
+spur.add_node("island")
+spur.add_edge("harbor", "island", 7)
+ferry = spur.commit("ferry to the island")
+assert cg.bridges(base) == [] and cg.articulation_points(base) == []
+assert cg.bridges(ferry) == [("harbor", "island")] and cg.articulation_points(ferry) == ["harbor"]
+routes = cg.dominator_tree(ferry, "depot")
+assert routes["island"] == "harbor" and all(d == "depot" for n, d in routes.items() if n != "island")
+
+cores = cg.core_numbers(base)
+assert cores.degeneracy == 2 and cores.k_core_size(2) == base.node_count
+assert cores.at(ferry).core_number("island") == 1
+```
+
+## Watch for dependency cycles as branches evolve
+
+A strong-components index answers "is it still acyclic?" and "what depends on what?" for every
+branch, updating incrementally as references are added and, with the dynamic policy, removed.
+
+```python
+modules = cg.from_edges([
+    ("app", "api"), ("api", "db"), ("api", "auth"), ("auth", "db"),
+    ("app", "ui"), ("ui", "theme"), ("app", "cli"), ("cli", "config"),
+])
+scc = cg.strong_components(modules, policy="dynamic")
+assert scc.is_acyclic() and scc.reaches("app", "db") and not scc.reaches("db", "app")
+change = modules.branch()
+change.add_edge("db", "api")                                # a back reference
+tangled = scc.at(change.commit("db calls api"))
+assert tangled.mode == "incremental" and not tangled.is_acyclic()
+assert [c for c in tangled.components() if len(c) > 1] == [["api", "auth", "db"]]
+undo = tangled.snapshot.branch()
+undo.remove_edge("db", "api")
+clean = tangled.at(undo.commit("revert"))
+assert (clean.mode, clean.is_acyclic()) == ("incremental", True)
+```
+
+## Find the bottleneck and rank capacity upgrades
+
+Edge weights become capacities. The minimal minimum cut names the bottleneck links; advancing the
+flow index into one branch per upgrade ranks them. Upgrades away from the cut are proved useless by
+a local search (`stats["reused_cut"]`), and with the dynamic policy closures are repaired.
+
+```python
+supply = cg.from_edges([
+    ("plant", "hub_a", 10), ("plant", "hub_b", 5), ("hub_a", "city", 4),
+    ("hub_b", "city", 8), ("hub_a", "hub_b", 6),
+])
+flow = cg.max_flow(supply, "plant", "city", policy="dynamic")
+assert flow.value == 12
+assert flow.cut_edges() == [("hub_a", "city", 4), ("hub_b", "city", 8)]
+
+upgrades = {
+    "wider hub_a-city": ("hub_a", "city", 6),
+    "wider hub_b-city": ("hub_b", "city", 10),
+    "wider plant-hub_b": ("plant", "hub_b", 9),
+}
+gains = {}
+for name, (u, v, capacity) in upgrades.items():
+    work = supply.branch()
+    work.set_weight(u, v, capacity)
+    after = flow.at(work.commit(name))
+    gains[name] = (after.value - flow.value, after.stats["reused_cut"])
+assert gains == {
+    "wider hub_a-city": (2, False),
+    "wider hub_b-city": (2, False),
+    "wider plant-hub_b": (0, True),                         # not on the cut: no search from the plant
+}
+closure = supply.branch()
+closure.remove_edge("hub_a", "hub_b")
+repaired = flow.at(closure.commit("link closed"))
+assert (repaired.mode, repaired.value) == ("incremental", 9)
+```
+
+## Compare graphs from different sources
+
+Content digests and content diffs work across lineages, for example between a graph loaded from
+disk and one rebuilt from another system.
+
+```python
+exported = cg.Snapshot.from_bytes(base.to_bytes())         # a separate lineage
+assert exported.content_digest() == base.content_digest()
+retimed = exported.branch()
+retimed.set_weight("depot", "north", 5)
+changed = retimed.commit("retimed")
+assert changed.content_digest() != base.content_digest()
+assert cg.diff_by_content(base, changed).weight_changes == [("depot", "north", 4, 5)]
+```
+
 ## Work with NetworkX
 
 Convert in either direction; use Chronograph for versioning and incremental indexes and NetworkX

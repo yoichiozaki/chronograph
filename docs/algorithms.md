@@ -91,6 +91,23 @@ The randomized test in `tests/merge.rs` checks this characterization against an 
 three-way model on 800 merges (both directions, moving lowest common ancestors) and
 `tests/python/test_merge.py` repeats it through the bindings.
 
+**Change-set algebra.** `inverse` swaps the before and after value of every entry (`O(K)`).
+`then` merges the two sorted entry lists of `a` and `b` (undirected edge keys normalized to
+`u <= v` first): a key in one list keeps its entry; a key in both must satisfy `a.after ==
+b.before` (otherwise `IncompatibleDiffs` names it) and becomes `(a.before, b.after)`, dropped when
+the two are equal. `O(K_a + K_b)` after sorting. Applying `a` and then `b` moves every key from its
+first before value to its last after value, which is exactly the composed entry; because every key
+is resolved independently, composition is associative (checked on random diff triples in
+`tests/change_sets.rs`). `diff_by_content` merges the sorted node lists and the sorted edge lists
+of the two snapshots, `O(n + m)`, so it needs no common history.
+
+**Histories and digests.** `node_history` / `edge_history` walk the metadata chain from the
+snapshot to the root and binary-search each commit's sorted delta: `O(depth · log k)` for deltas of
+`k` entries. The value at the root comes from the oldest change's *before* value (or from the
+current state if nothing changed). `content_digest` feeds the canonical encoding of
+[format](format.md#content-digest) to a dependency-free SHA-256 (checked against the FIPS 180-4
+vectors) and caches the 32 bytes in the snapshot: `O(n + m)` once, then `O(1)`.
+
 ## Serialization
 
 `to_bytes` sorts the node IDs (`O(n log n)`), writes them, then writes every edge with the binary
@@ -118,6 +135,24 @@ the remaining input before allocation, and builds the graph through the bulk `ad
 - **Minimum spanning forest:** Kruskal on edges sorted by `(weight, rank(u), rank(v))` with a
   temporary union-find (path halving), `O(m log m)` for the sort plus near-linear finds. The total
   order on edges makes the forest unique; self-loops are skipped.
+- **Bridges and articulation points:** Hopcroft–Tarjan low links in one iterative DFS (the same
+  frame stack as Tarjan's algorithm). A tree edge `p → c` is a bridge when `low(c) > pre(p)`; the
+  parent edge is skipped once by edge identity, so a self-loop never counts. A non-root `p` is an
+  articulation point when some child has `low(c) >= pre(p)`; the root is one when it has two or
+  more DFS children. `O(N + n h + m)` plus sorting.
+- **Dominator tree:** Lengauer–Tarjan with path compression ("simple" version, iterative DFS and
+  iterative `eval`): semidominators in reverse preorder, then immediate dominators in preorder.
+  `O(m log n)`. The immediate dominator of a reachable node is unique, so the result is canonical;
+  `tests/resilience.rs` compares it with the definition (removing each candidate and re-running a
+  reachability search) on random graphs.
+- **PageRank and label propagation:** synchronous iterations over arrays indexed by node rank
+  (nodes in ID order). PageRank keeps every node's incoming neighbors in rank order and adds the
+  contributions in that order, plus the dangling mass, so the floating-point sum, and therefore
+  every score, is the same for the same content; each iteration is `O(n + m)`. CDLP counts the
+  labels of all neighbors (both arc directions on directed graphs) in a sorted buffer per node and
+  takes the most frequent, smallest label on ties: `O(n + m log d)` per iteration. Both are batch
+  computations over one snapshot; no incremental PageRank is offered because the known dynamic
+  algorithms are approximate (see [research](research.md)).
 
 ## Dijkstra (builds)
 
@@ -260,6 +295,131 @@ rerouted around each removed edge, so every old component is still connected; in
 then unioned as usual, and no target component can be larger than the old components merged by the
 inserted edges. A disconnecting removal, a removed node with edges or an exhausted budget rebuilds
 with a reason.
+
+## Strongly connected components (incremental)
+
+A persistent disjoint-set forest (union by size, no path compression) whose roots store a
+*topological label* and a label *span*: every arc between two components goes from a smaller to a
+larger label, and each component owns the interval `[label, label + span)`. Builds run Tarjan's
+algorithm and space components `2^32` apart.
+
+**Insertions** follow the ordered searches of Pearce and Kelly (JEA 2007) and Haeupler et al.
+(TALG 2012). For a new arc `x → y` between components `X` and `Y` with `label(X) < label(Y)` the
+order stays valid: `O(log n)` finds and nothing else. Otherwise the index collects `F`, the
+components reachable from `y` through labels at most `label(X)`, and `B`, the components reaching
+`x` through labels at least `label(Y)`. Every component on a path `Y ⇝ X` lies in that label range,
+so the arc closes a cycle exactly when `X ∈ F`, and the components that merge are `F ∩ B`. The
+label/span pairs of `F ∪ B` are pooled, sorted and handed out in the order `B \ M`, the merged
+component, then `F \ M`, each side keeping its relative order. Members of `B` never move up
+(the `i`-th smallest member of `B \ M` receives the `i`-th smallest pooled label, which is at most
+its own) and members of `F` never move down, so every arc to or from the rest of the graph stays
+correctly ordered, and arcs inside `F ∪ B` go from `B` to `F` or into the merged component. Cost: the nodes and arcs
+of `F ∪ B`. The searches of one update share a budget of `max(1024, (bound + m) / 4)` adjacency
+entries; a search step costs a few times a step of Tarjan's algorithm, so past that point a rebuild
+is cheaper, and the index rebuilds with a reason.
+
+**Removals** (dynamic policy). An arc between two components never changes the partition and keeps
+the order valid. For an arc `x → y` removed inside component `C`, a bidirectional BFS restricted to
+`C` (sharing the same kind of budget) looks for another path `x ⇝ y`; if every removed arc of `C`
+has one, `C` is still strongly connected, because any path through a removed arc can be rerouted.
+Otherwise (and when a member node is removed) Tarjan's algorithm runs on `C`'s surviving members
+only; the pieces, in topological order, receive consecutive sub-intervals of `C`'s interval, so
+arcs between pieces and to the rest of the graph stay ordered. Recomputing components that hold
+more than half of the nodes, or an interval too small to split, rebuilds with a reason.
+`reaches(u, v)` answers `false` in `O(log n)` when `label(u's component) > label(v's)`, and
+otherwise searches forward from `u` through components whose labels lie between the two.
+
+## Triangles (incremental)
+
+Builds use the degree-ordered "forward" algorithm (each triangle found once from its smallest
+vertex by intersecting out-neighborhoods after orienting edges from smaller to larger `(degree,
+handle)`): `O(m^{3/2})`. Inserting or removing an edge `{u, v}` creates or destroys exactly the
+triangles `{u, v, w}` for the common neighbors `w` of `u` and `v` in the graph "previous version,
+minus the removals processed so far, plus the insertions processed so far"; edges of one batch are
+processed one at a time against that graph, so a triangle formed by several new edges is counted
+once (by the last of them). Common neighbors come from walking the smaller neighborhood and binary
+searching the larger: `O(min(d_u, d_v) · log max(d_u, d_v))` per edge. Only the nodes whose count
+changes are written. An update scanning more than `max(4096, 2 (bound + 2m))` entries rebuilds.
+
+## Core numbers (incremental)
+
+The index keeps a **k-order** (Zhang, Yu, Zhang and Qin, ICDE 2017): a total order of the nodes
+listing every node with core number `k` (level `O_k`) before every node with core number `k + 1`,
+such that every node has at most `core` neighbors after it. Lemma 5.1 of that paper: an order with
+`O_0 O_1 …` blocks is a k-order of the graph if and only if `deg⁺(v) <= core(v)` for every `v`, where
+`deg⁺(v)` counts the neighbors after `v`. Builds peel a node of minimum remaining degree at every
+step (smallest-last order, which is the paper's "small `deg⁺` first" heuristic): the running
+maximum of the removed degrees is the core number, the removal order is a k-order and each node's
+remaining degree when removed is its `deg⁺`. `O(n + m)` with a bucket queue.
+
+Each node's entry (core number, `deg⁺`, a `u64` position label inside its level, and the previous
+and next node of its level) lives in a persistent trie; each level is a doubly linked list whose
+endpoints and size live in a small map. Labels start `2^20` apart; inserting after a node whose
+gap is exhausted spreads the following nodes of the level out again until the stretch averages at
+least `2^12` per node (or the level ends). Exhausting the `u64` range at a level's end rebuilds.
+
+**Insertion** of `{u, v}` (both policies; Algorithm OrderInsert of the paper). Let `r` be the
+endpoint that comes first and `K = core(r)`. Only nodes of `O_K` can change, by one (Theorem 3.2,
+Sarıyüce et al. and Li, Yu and Mao). `deg⁺(r)` grows by one; if it is still at most `K` the order is
+valid and nothing changes (Lemma 5.2) — the common case, `O(log n)`. Otherwise the nodes of `O_K`
+are visited in order from `r`, jumping through a min-heap of labels to the nodes with a candidate
+neighbor before them (nodes before `r` cannot change, Lemma 5.3): a visited node `w` with
+`deg*(w) + deg⁺(w) > K` (`deg*` = candidate neighbors before it) becomes a candidate and gives its
+later neighbors in `O_K` one more `deg*`; a node with `deg*(w) > 0` that does not qualify stays in
+`O_K` with `deg⁺(w) += deg*(w)` and evicts the candidates whose support drops to `K` or less, in
+cascade (Algorithm RemoveCandidates). At the end the surviving candidates are exactly the nodes
+whose core number becomes `K + 1` (their support counts the neighbors in the new `(K+1)`-core);
+they move to the front of `O_{K+1}` in their old order, and evicted candidates are re-linked right
+after the node that evicted them, which keeps `deg⁺ <= core` everywhere (Theorem 5.1). Cost:
+`O(Σ_{w ∈ V⁺} deg(w) · log n)` for the visited set `V⁺`, which the paper bounds by the *order
+core* of `r` and measures to be a small multiple of the nodes that actually change.
+
+**Removal** (dynamic policy; Algorithm OrderRemoval). The endpoint that comes first loses one
+`deg⁺`. The nodes whose core number drops from `K` to `K - 1` are found by the traversal of
+Sarıyüce et al.: a node with core `K` drops when fewer than `K` of its neighbors have core at least
+`K`, which can make neighbors drop (counts are computed lazily and decremented as nodes drop).
+Then, in drop order, each dropped node moves to the end of `O_{K-1}` with `deg⁺` = its neighbors
+of core at least `K` plus the dropped nodes not moved yet, and its neighbors left in `O_K` before
+it lose one `deg⁺`. A node's new `deg⁺` is at most the count that made it drop, so it is below `K`
+and the order stays valid. Cost: `O(Σ_{w ∈ V*} deg(w))` plus the lazy counts of their neighbors.
+
+Every update processes its edges one at a time (removals against the previous version, then
+insertions against the target) and stops with a reason once its work — adjacency entries scanned
+plus labels reassigned — exceeds `max(4096, bound + 2m)`. `src/tests.rs` checks the whole k-order
+(levels, links, labels, every `deg⁺`) and the core numbers against a fresh decomposition after
+every step of random histories under both policies.
+
+## Maximum flow and minimum cut (incremental)
+
+The index stores one maximum flow as net flows per node pair (persistent per-node buckets of the
+nonzero values), its value and the source side `S` of the **minimal minimum cut**: the nodes
+reachable from the source in the residual graph. `S` is the same for every maximum flow (it is the
+intersection of all minimum cuts' source sides), so it is canonical, and the arcs leaving it are
+saturated with total capacity equal to the value. Builds run Dinic's algorithm (BFS level graphs,
+blocking flows by iterative DFS with current-arc pointers).
+
+- **Insertions and capacity increases** keep the previous flow feasible and only add residual
+  capacity, so the new `S` contains the old one. When nothing was removed or lowered, the index
+  searches only from the residual arcs that the update created from `S` to outside `S` (before
+  the update such an arc had no residual capacity, otherwise its head would have been in `S`). If
+  that search misses the sink, no augmenting path exists: the previous flow is still maximum and
+  `S` grows by the nodes found. The cost is proportional to the growth instead of a search over
+  the whole source side; this is the reuse of the previous solution's search trees that Kohli and
+  Torr use for dynamic graph cuts. If the search reaches the sink, Dinic continues from the previous
+  flow.
+- **Removals and capacity decreases** rebuild under the conservative policy. Under the dynamic
+  policy the flow on every pair whose new capacity is too small is cut back; the excess this
+  creates at the tail and the deficit at the head are rerouted along residual paths (surplus to the
+  deficit or to a terminal, deficit from a terminal; removed nodes need no conservation). A positive
+  excess always has a residual path to a deficit or a terminal (flow decomposition), so the repair
+  succeeds and leaves a feasible flow; Dinic then restores maximality.
+
+The value is recomputed as the net flow out of the source, and `src/tests.rs` checks capacity,
+conservation, maximality (no residual source–sink path) and the cut against fresh builds after
+every step of random histories. Repairs whose rerouting searches exceed
+`max(4096, 4 (bound + 2m))` adjacency entries rebuild with a reason. Dinic phases are not budgeted:
+continuing from a feasible flow costs at most what a solve from zero costs, plus the work already
+spent on the update (the cut-reuse search hands its adjacency lists to Dinic).
 
 ## Determinism
 

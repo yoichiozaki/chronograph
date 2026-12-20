@@ -3,6 +3,47 @@
 All notable changes. The project follows [Semantic Versioning](https://semver.org/) as described
 in [docs/stability.md](docs/stability.md).
 
+## 0.3.0 — unreleased
+
+Features selected from a survey of recent graph research; see [docs/research.md](docs/research.md)
+for the sources and for what was deferred or rejected.
+
+### Added
+
+- **Strongly connected components index** (`StrongComponents`, Python `strong_components`):
+  persistent, maintained across versions with the ordered searches of Pearce–Kelly / Haeupler et
+  al. (topological label intervals, label pooling) for insertions and bounded bypass searches plus
+  local Tarjan for removals (dynamic policy). Queries: `strongly_connected`, `component_size`,
+  `reaches` (exact reachability), `is_acyclic`, `components`, `component_count`.
+- **Triangle index** (`Triangles`, `triangles`): per-node triangle counts, `clustering`,
+  `average_clustering`, `transitivity`; exact per-edge updates.
+- **Core-number index** (`CoreNumbers`, `core_numbers`): k-core decomposition maintained with the
+  order-based algorithm of Zhang et al. (ICDE 2017) over a persistent k-order; `core_number`,
+  `degeneracy`, `k_core`, `k_core_size`.
+- **Maximum-flow index** (`MaxFlow`, `max_flow`): flow value and the canonical (minimal) minimum
+  cut, warm-started from the previous flow, with cut reuse for insertions and flow repair for
+  lowered capacities (dynamic policy); `SinkMissingError` (Rust `Error::SinkMissing`).
+- **Static algorithms:** `bridges`, `articulation_points`, `dominator_tree` (Lengauer–Tarjan);
+  `pagerank` and `label_propagation` with the LDBC Graphalytics definitions and bit-identical
+  results for identical content.
+- **Change-set algebra and content identity:** `Diff.inverse()`, `Diff.then(other, *, directed)`
+  (checked composition), `diff_by_content` (any two snapshots of one graph kind, across lineages),
+  `Snapshot.content_digest()` (SHA-256 of a documented canonical encoding,
+  [format](docs/format.md#content-digest)), `Snapshot.node_history` / `edge_history`.
+- Rust errors `InvalidArgument`, `IncompatibleDiffs`, `DirectednessMismatch`, `SinkMissing`.
+- Benchmark command `chronograph-bench indexes` and `scripts/bench_indexes.py`: fresh build against
+  incremental `at()` for the four new indexes, every incremental result verified.
+- Measured on the standard profile (50,000 vertices, about 300,000 edges, 30-edit branches;
+  runs `indexes-standard-20261221` and `indexes-standard-flow-20261221b` in
+  [docs/performance.md](docs/performance.md#analytics-indexes-03)): advancing an index was 177–957×
+  faster than a fresh build for triangles, 17.6–88.8× for core numbers, 5,362–38,578× for
+  maximum-flow insertions on four workloads, 482–713× for strong-component insertions on three
+  workloads and 2.4–850× for their deletions on four; four adverse cells measure 0.64–0.89×.
+- Verification: oracles for every new feature (definitions on map models, Edmonds–Karp,
+  NetworkX), invariant tests of the SCC labels, the k-order and flow feasibility after every step
+  of random histories, the property campaign extended to the new indexes, 19 mutation controls
+  (11 in 0.2).
+
 ## 0.2.0 — unreleased
 
 ### Added

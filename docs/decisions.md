@@ -137,4 +137,33 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     the first CI run with 3.11 exposed). It is not a runtime dependency of the package.
 29. **Executable documentation.** Every `python` block in the README and `docs/*.md` runs in the
     test suite (`tests/python/test_docs.py`), so examples cannot drift from the API.
-
+30. **Research-driven scope (0.3).** New features were taken from a survey of recent graph
+    research ([research](research.md)) only when they give exact, deterministic answers that an
+    incremental update can reproduce exactly, with a rebuild fallback. Approximate dynamic
+    algorithms (PageRank, k-cores) and order-dependent heuristics (Leiden) were rejected even when
+    faster; PageRank and CDLP are deterministic batch computations instead.
+31. **Order-based core maintenance.** The first 0.3 implementation used the traversal algorithm of
+    Sarıyüce et al.; the index benchmark showed every insertion on the five workloads falling back
+    to a rebuild at about 12× a fresh build, because most nodes shared one core number. It was
+    replaced by the k-order of Zhang et al. (ICDE 2017), kept persistent as per-level doubly linked
+    lists with `u64` gap labels. Tradeoff: 32-byte trie slots per node instead of 8 and more code, for
+    `O(1)` updates in the common case. The k-order is an internal certificate, not an API.
+32. **Budgets calibrated to measured costs.** Incremental work is charged in adjacency entries and
+    compared with the size of the graph. Steps over persistent structures cost a few times a step
+    of a fresh build over dense arrays (measured on the smoke profile), so SCC searches give up at a
+    quarter of the graph, core maintenance at the size of the graph, triangles at twice and flow
+    repairs at four times; past the budget the index rebuilds with a reason. Dinic phases are not
+    budgeted: an early version charged them too, and the benchmark showed updates that rebuilt
+    after doing most of the work of a solve. Budgets change performance, never results.
+33. **Cut reuse in max flow.** Insertion-only updates first search from the new residual arcs that
+    leave the previous minimal cut. This keeps the previous flow (it stays maximum when the search
+    misses the sink) instead of rerunning a residual search over the whole source side; the minimal
+    cut is unique, so the result is still identical to a fresh build.
+34. **Content digest.** SHA-256 over a canonical, domain-separated encoding that excludes the commit
+    message, implemented without dependencies and verified against FIPS 180-4 vectors and Python's
+    `hashlib`. A homomorphic hash that could be updated per change was rejected as harder to audit;
+    the digest is computed once per snapshot and cached.
+35. **Change-set composition is checked.** `Diff.then` refuses change sets that do not meet (an
+    entry whose *before* differs from the previous *after*) instead of guessing, so composing
+    unrelated diffs fails loudly; `directed` must be passed explicitly because change sets do not
+    record the graph kind.
