@@ -5,3 +5,7 @@ chronograph._native.Policy
 chronograph._native.Direction
 chronograph._native.PathsStats
 chronograph._native.ComponentsStats
+chronograph._native.StrongStats
+chronograph._native.TriangleStats
+chronograph._native.CoreStats
+chronograph._native.FlowStats

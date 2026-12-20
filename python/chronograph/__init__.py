@@ -2,10 +2,12 @@
 
 Build a weighted graph in a mutable :class:`Graph`, freeze versions with :meth:`Graph.commit`,
 branch cheaply from any :class:`Snapshot`, compare versions with :func:`diff`, combine branches
-with :func:`merge`, and keep shortest-path (:func:`sssp`) and connectivity (:func:`connectivity`)
-indexes current with ``index.at(descendant)``, which updates incrementally when the changes allow
-it and rebuilds otherwise (see ``index.mode`` and ``index.stats``). With ``policy="dynamic"``
-removals and cost increases are repaired incrementally too.
+with :func:`merge`, and keep indexes current with ``index.at(descendant)``, which updates
+incrementally when the changes allow it and rebuilds otherwise (see ``index.mode`` and
+``index.stats``): shortest paths (:func:`sssp`), connectivity (:func:`connectivity`), strongly
+connected components (:func:`strong_components`), triangles and clustering (:func:`triangles`),
+core numbers (:func:`core_numbers`) and maximum flows (:func:`max_flow`). With
+``policy="dynamic"`` removals and unfavourable weight changes are repaired incrementally too.
 
 Example::
 
@@ -26,6 +28,7 @@ invalid operation is a :class:`ChronographError` (see ``chronograph._errors`` fo
 hierarchy) and leaves all objects unchanged.
 """
 
+from chronograph._analytics import LabelPropagationResult, PageRankResult, label_propagation, pagerank
 from chronograph._errors import (
     ChronographError,
     Conflict,
@@ -45,6 +48,7 @@ from chronograph._errors import (
     NodeNotFoundError,
     NotAcyclicError,
     NotFoundError,
+    SinkMissingError,
     SnapshotFormatError,
     SourceMissingError,
 )
@@ -52,23 +56,35 @@ from chronograph._interop import from_edges, from_networkx, load, save, to_netwo
 from chronograph._native import (
     SNAPSHOT_FORMAT_VERSION,
     Components,
+    CoreNumbers,
     Diff,
     Graph,
+    MaxFlow,
     Paths,
     Snapshot,
+    StrongComponents,
+    Triangles,
     __version__,
+    articulation_points,
     bfs,
+    bridges,
     common_ancestor,
     connectivity,
+    core_numbers,
     dfs,
     diff,
+    diff_by_content,
     diff_since_common_ancestor,
+    dominator_tree,
+    max_flow,
     merge,
     minimum_spanning_forest,
     shortest_path,
     sssp,
+    strong_components,
     strongly_connected_components,
     topological_sort,
+    triangles,
 )
 
 __all__ = [
@@ -76,6 +92,7 @@ __all__ = [
     "ChronographError",
     "Components",
     "Conflict",
+    "CoreNumbers",
     "Diff",
     "DuplicateEdgeError",
     "DuplicateNodeError",
@@ -87,33 +104,49 @@ __all__ = [
     "InvalidNodeIdError",
     "InvalidValueError",
     "InvalidWeightError",
+    "LabelPropagationResult",
     "LimitExceededError",
     "LineageError",
+    "MaxFlow",
     "MergeConflictError",
     "NodeExistsError",
     "NodeNotFoundError",
     "NotAcyclicError",
     "NotFoundError",
+    "PageRankResult",
     "Paths",
+    "SinkMissingError",
     "Snapshot",
     "SnapshotFormatError",
     "SourceMissingError",
+    "StrongComponents",
+    "Triangles",
     "__version__",
+    "articulation_points",
     "bfs",
+    "bridges",
     "common_ancestor",
     "connectivity",
+    "core_numbers",
     "dfs",
     "diff",
+    "diff_by_content",
     "diff_since_common_ancestor",
+    "dominator_tree",
     "from_edges",
     "from_networkx",
+    "label_propagation",
     "load",
+    "max_flow",
     "merge",
     "minimum_spanning_forest",
+    "pagerank",
     "save",
     "shortest_path",
     "sssp",
+    "strong_components",
     "strongly_connected_components",
     "to_networkx",
     "topological_sort",
+    "triangles",
 ]

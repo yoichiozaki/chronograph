@@ -40,6 +40,7 @@ __all__ = [
     "NodeNotFoundError",
     "NotAcyclicError",
     "NotFoundError",
+    "SinkMissingError",
     "SnapshotFormatError",
     "SourceMissingError",
 ]
@@ -139,6 +140,11 @@ class LineageError(InvalidValueError):
 
 class SourceMissingError(_NodeDetail):
     """The root node of a shortest-path index does not exist in the target version (see
+    :attr:`node`)."""
+
+
+class SinkMissingError(_NodeDetail):
+    """The sink of a maximum-flow index does not exist in the target version (see
     :attr:`node`)."""
 
 

@@ -41,6 +41,7 @@ class Hierarchy(unittest.TestCase):
             cg.DuplicateEdgeError: ValueError,
             cg.LineageError: ValueError,
             cg.SourceMissingError: ValueError,
+            cg.SinkMissingError: ValueError,
             cg.IndexMismatchError: ValueError,
             cg.GraphKindError: ValueError,
             cg.NotAcyclicError: ValueError,
