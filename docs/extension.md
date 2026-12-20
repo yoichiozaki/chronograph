@@ -56,9 +56,10 @@ println!("{} self-loops ({:?})", next.state(), next.mode());
 ## Read interface
 
 `Snapshot` is the immutable view: `node_count`, `edge_count`, `is_directed`, `has_node`,
-`has_edge`, `weight`, `nodes`, `edges`, `neighbors`, `predecessors`, `out_degree`, and the
-allocation-free visitors `for_each_node(|id| …)` and `for_each_edge(|u, v, w| …)` (unspecified
-order, each undirected edge once).
+`has_edge`, `weight`, `nodes`, `edges`, `neighbors`, `predecessors`, `out_degree`, `in_degree`,
+lineage queries (`history`, `is_ancestor_of`, `depth`, `version_id`), and the allocation-free
+visitors `for_each_node(|id| …)` and `for_each_edge(|u, v, w| …)` (unspecified order, each
+undirected edge once).
 
 `DeltaPath` describes the commits between the index version and the target:
 
@@ -70,8 +71,9 @@ order, each undirected edge once).
 | `net_nodes()` / `net_edges()` | net `NodeChange { id, before, after }` / `EdgeChange { u, v, before, after }` from the index version to the target; intermediate states that cancel out are dropped |
 
 Per-commit changes let an algorithm be conservative about intermediate states (as the built-in
-shortest paths are); net changes suit algorithms that only care about the endpoints (such as the
-self-loop counter, which handles deletions incrementally).
+indexes are under `UpdatePolicy::Conservative`); net changes suit algorithms that only care about
+the endpoints (such as the self-loop counter, which handles deletions incrementally, or the
+built-in indexes under `UpdatePolicy::Dynamic`).
 
 ## Example crate
 

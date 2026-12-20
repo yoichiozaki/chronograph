@@ -6,17 +6,31 @@ Thank you for helping. Code, comments, documentation and test names are in Engli
 
 - Rust via `rustup` (the toolchain is pinned in `rust-toolchain.toml`; MSRV of `chronograph-core`
   is 1.88). On Windows without the MSVC build tools see [the FAQ](docs/faq.md#windows-without-visual-studio-c-build-tools).
-- CPython 3.11–3.13 and [uv](https://docs.astral.sh/uv/). Development tools are pinned in
-  `requirements-dev.txt` and installed automatically into `build/tools/venv` by `scripts/verify.py`.
+- CPython 3.11–3.15 (and optionally the free-threaded 3.14t / 3.15t builds) and
+  [uv](https://docs.astral.sh/uv/) (`uv python install 3.11 3.15 3.15t` fetches interpreters).
+  Development tools are pinned in `requirements-dev.txt` and installed automatically into
+  `build/tools/venv` by `scripts/verify.py`; test-only dependencies (NetworkX) are pinned in
+  `requirements-test.txt`.
 
 ## Workflow
 
 1. Write a failing test first (Rust tests in `crates/*/tests`, Python tests in `tests/python`).
 2. Make the smallest change that passes; keep semantics explicit and documented in
-   `docs/semantics.md`.
+   `docs/semantics.md` (and the [Python API reference](docs/python-api.md) for API changes).
 3. Run `python scripts/verify.py --profile quick` (fmt, clippy `-D warnings`, tests, Python lint).
-4. For changes to storage, algorithms or bindings also run `--profile full` and `--profile dist`.
-5. Update `CHANGELOG.md` and, if behaviour or evidence changes, `STATUS.md`.
+4. For changes to storage, algorithms or bindings also run `--profile full` and `--profile dist`
+   (`--pythons 3.11,3.15t` narrows the interpreters for a faster local run).
+5. Python API changes: update `python/chronograph/_native.pyi` (the dist profile runs
+   `mypy.stubtest` and `mypy --strict` over the tests and examples).
+6. Update `CHANGELOG.md` and, if behaviour or evidence changes, `STATUS.md`.
+
+A quick local loop for the Python package:
+
+```bash
+uv build --wheel --out-dir build/devwheel
+uv venv build/devvenv && uv pip install --python build/devvenv build/devwheel/*.whl -r requirements-test.txt
+build/devvenv/bin/python -m unittest discover -s tests/python -t tests/python
+```
 
 ## Rules
 
@@ -25,6 +39,8 @@ Thank you for helping. Code, comments, documentation and test names are in Engli
   something reported as incremental.
 - No `unsafe` in the library or bindings (`#![forbid(unsafe_code)]` in the core).
 - Tests compare against independent oracles, never only against the production code.
+- Every `python` block in the README and `docs/*.md` must run (`tests/python/test_docs.py`); use a
+  `text` block for output or pseudo-code.
 - Benchmarks: never edit raw results; regenerate tables with `scripts/bench_report.py`; report
   adverse cases.
 - Keep pull requests focused; CI must be green on all matrix entries.

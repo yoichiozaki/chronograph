@@ -24,26 +24,41 @@ REPO = "https://github.com/yoichiozaki/chronograph"
 NAV = [
     ("Overview", "index.html"),
     ("Demo", "demo/index.html"),
+    ("Python API", "docs/python-api.html"),
+    ("Recipes", "docs/recipes.html"),
     ("Semantics", "docs/semantics.html"),
     ("Algorithms", "docs/algorithms.html"),
+    ("Format", "docs/format.html"),
     ("Extension API", "docs/extension.html"),
     ("Performance", "docs/performance.html"),
     ("Verification", "docs/verification.html"),
+    ("Stability", "docs/stability.html"),
     ("FAQ", "docs/faq.html"),
     ("Rust API", "rustdoc/chronograph_core/index.html"),
     ("GitHub", REPO),
 ]
 PAGES = {
     "README.md": "index.html",
+    "CHANGELOG.md": "changelog.html",
+    "docs/python-api.md": "docs/python-api.html",
+    "docs/recipes.md": "docs/recipes.html",
     "docs/semantics.md": "docs/semantics.html",
     "docs/algorithms.md": "docs/algorithms.html",
+    "docs/format.md": "docs/format.html",
     "docs/extension.md": "docs/extension.html",
     "docs/performance.md": "docs/performance.html",
     "docs/verification.md": "docs/verification.html",
+    "docs/stability.md": "docs/stability.html",
     "docs/faq.md": "docs/faq.html",
     "docs/decisions.md": "docs/decisions.html",
     "docs/release-checklist.md": "docs/release-checklist.html",
 }
+
+
+def project_version() -> str:
+    import tomllib
+
+    return str(tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"])
 
 
 def rewrite_link(target: str, source: str) -> str:
@@ -75,13 +90,14 @@ def render(source: str, out_root: Path) -> None:
         f'<a href="{href if href.startswith("http") else up + href}">{html.escape(name)}</a>' for name, href in NAV
     )
     title = re.search(r"^#\s+(.+)$", text, re.M)
+    version = project_version()
     page = f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{html.escape(title.group(1) if title else "Chronograph")} — Chronograph</title>
 <link rel="stylesheet" href="{up}assets/style.css"></head>
 <body><header class="top"><a class="brand" href="{up}index.html">Chronograph</a><nav>{nav}</nav></header>
 <main class="doc">{body}</main>
-<footer class="foot">Chronograph 0.1 (unreleased). Source: <a href="{REPO}/blob/main/{source}">{source}</a>.</footer>
+<footer class="foot">Chronograph {version} (unreleased). Source: <a href="{REPO}/blob/main/{source}">{source}</a>.</footer>
 </body></html>"""
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(page, encoding="utf-8")

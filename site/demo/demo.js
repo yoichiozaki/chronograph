@@ -135,6 +135,13 @@ function drawPanel(sc, ver) {
       ["scanned edges", st.scanned_edges], ["successful relaxations", st.successful_relaxations],
       ["heap pushes / pops", `${st.heap_pushes} / ${st.heap_pops}`], ["copied label blocks", st.copied_blocks],
     ]));
+    if (ver.dynamic && ver.dynamic.stats.version_steps > 0) {
+      const ds = ver.dynamic.stats;
+      panel.append(h("p", {}, "Same update with policy=\"dynamic\": ",
+        h("span", { class: `mode ${ver.dynamic.mode}` }, ver.dynamic.mode),
+        ` — ${ds.scanned_edges} edges scanned, ${ds.changed_labels} labels changed, ${ds.invalidated_labels} invalidated`,
+        ds.reason ? h("span", { class: "reason" }, ` — ${ds.reason}`) : ""));
+    }
   }
   const dd = ver.distance_diff_from_baseline;
   if (dd) {

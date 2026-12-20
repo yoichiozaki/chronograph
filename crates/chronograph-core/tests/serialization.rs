@@ -281,3 +281,52 @@ fn random_garbage_never_panics() {
         }
     }
 }
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Format version 1 is frozen: these encodings (one is the example in `docs/format.md`) must
+/// never change. A deliberate format change needs a new `SNAPSHOT_FORMAT_VERSION` and must keep
+/// reading these bytes.
+#[test]
+fn format_version_1_bytes_are_frozen() {
+    assert_eq!(SNAPSHOT_FORMAT_VERSION, 1);
+    let mut g = Graph::undirected();
+    g.add_nodes(["a", "b"]).unwrap();
+    g.add_edge("a", "b", 300).unwrap();
+    let doc_example =
+        "43485247524150480100000001".to_string() + "6d020161016201" + "0001ac02" + "e8a9ea30";
+    assert_eq!(hex(&g.commit("m").to_bytes()), doc_example);
+
+    let mut d = Graph::directed();
+    d.add_nodes(["東京", "b", "lonely"]).unwrap();
+    d.add_edges([
+        ("b", "東京", u64::MAX),
+        ("東京", "東京", 0),
+        ("b", "b", 127),
+        ("東京", "b", 128),
+    ])
+    .unwrap();
+    let snap = d.commit("v1 ✓");
+    let frozen = concat!(
+        "4348524752415048", // magic
+        "0100",             // version 1
+        "0100",             // directed
+        "06763120e29c93",   // message "v1 ✓"
+        "03",               // three nodes, in UTF-8 byte order
+        "0162",
+        "066c6f6e656c79",
+        "06e69db1e4baac",
+        "04",                       // four edges, in (u, v) order
+        "00007f",                   // b -> b, 127
+        "0002ffffffffffffffffff01", // b -> 東京, 2^64 - 1 (ten-byte varint)
+        "02008001",                 // 東京 -> b, 128
+        "020200",                   // 東京 -> 東京, 0
+        "cbaa564f",                 // CRC-32
+    );
+    assert_eq!(hex(&snap.to_bytes()), frozen);
+    let back = Snapshot::from_bytes(&snap.to_bytes()).unwrap();
+    assert_eq!(content(&back), content(&snap));
+    assert_eq!(back.message(), "v1 ✓");
+}

@@ -739,6 +739,25 @@ def _profile_dist(r: Runner, pythons: Sequence[str], tmp: Path) -> None:
         cwd=consumer,
         expect=lambda out: None if "Some(9) Some(6)" in out else "unexpected consumer output",
     )
+    # The Rust example of the README, compiled and run as an external project.
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    snippet = re.search(r"```rust\n(.*?)```", readme, re.DOTALL)
+    if snippet is None:
+        r.skip("README Rust example", "no rust block in README.md", mandatory=True)
+        return
+    example = tmp / "readme example"
+    (example / "src").mkdir(parents=True)
+    (example / "Cargo.toml").write_text(
+        (consumer / "Cargo.toml").read_text(encoding="utf-8").replace("external-consumer", "readme-example"),
+        encoding="utf-8",
+    )
+    (example / "src" / "main.rs").write_text(snippet.group(1), encoding="utf-8")
+    shutil.copy2(ROOT / "rust-toolchain.toml", example / "rust-toolchain.toml")
+    r.run(
+        "README Rust example (external Cargo project, assertions run)",
+        ["cargo", "run", "--quiet", "--manifest-path", example / "Cargo.toml"],
+        cwd=example,
+    )
 
 
 def campaign_counts(output: str) -> dict[str, int]:

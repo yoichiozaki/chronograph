@@ -9,7 +9,8 @@ Short record of reversible decisions and their tradeoffs. Newest last.
    `publish = false`). A public name is still an open owner decision.
 2. **Toolchain.** Rust pinned to 1.100.1 via `rust-toolchain.toml`. MSRV of `chronograph-core` is
    1.88 (let-chains); it was first declared as 1.85 and corrected before CI verified it. PyO3 0.30.1
-   with `abi3-py311` produces one wheel per platform for CPython 3.11–3.13. maturin 1.16.0 sets
+   with `abi3-py311` produces one wheel per platform for GIL-enabled CPython 3.11 and later (see 27
+   for the 0.2 wheel families). maturin 1.16.0 sets
    `PYO3_BUILD_EXTENSION_MODULE`, so native `cargo test` builds link normally and no
    `extension-module` feature is needed.
 3. **Windows without MSVC.** This workstation has Visual Studio Build Tools 2026 without the VC++
@@ -42,7 +43,8 @@ Short record of reversible decisions and their tradeoffs. Newest last.
 11. **Connectivity without path compression.** Persistent union-find with union by size only, so
     queries never mutate shared structure; finds cost `O(log n)` links.
 12. **Diff by delta composition.** Diffs never scan graphs; cost grows with the history between the
-    two versions instead (no compaction in 0.1).
+    two versions instead (no history compaction; serializing and reloading a snapshot starts a fresh
+    lineage when a long history must be cut).
 13. **Benchmark cohort definition.** The first `local` generator bounded tree subtrees only and
     realized ~6% affected distances on smoke because equal-cost ties spread improvements. The
     generator was changed (before any official run) to bound the *tight region* — the exact set of
@@ -69,3 +71,64 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     incremental update gains no `O(n log n)` step. A per-update multiplicative hasher for the
     `touched` set was measured (0.5 ms saved per 50,000 inserts) and rejected as not worth the code.
     All methods were re-run with identical parameters; both runs are kept.
+17. **Dynamic updates are opt-in (0.2).** The independent acceptance contract requires deletions to
+    report mode `rebuild` under the default settings, so the default `UpdatePolicy::Conservative`
+    keeps the 0.1 behaviour exactly and `UpdatePolicy::Dynamic` (Python `policy="dynamic"`) enables
+    incremental repair of removals and cost increases. Indexes inherit their policy through `at`;
+    `with_policy` switches it in `O(1)`.
+18. **Dynamic SSSP rebuild threshold.** The repair invalidates the shortest-path-tree region below
+    raised arcs. When that region exceeds half of the reachable labels the update rebuilds (with a
+    reason) because repairing would cost about a build plus persistence overhead. Small graphs in
+    tests therefore need extra leaves to stay below half; the threshold is a constant, not a
+    tuning knob.
+19. **Dense working labels.** Updates that touch more than `max(4096, bound / 16)` labels continue on
+    a dense array and convert back with `from_dense_sharing`, which reuses every unchanged trie
+    leaf and branch. The threshold balances one `O(bound)` conversion against `O(h)` path copies per
+    write; results are identical either way (tests force both representations).
+20. **Dynamic connectivity by bounded reconnection search** instead of a fully dynamic structure
+    (Holm–de Lichtenberg–Thorup): a persistent HDT forest would multiply memory per version and
+    code size. A bidirectional BFS per removed edge with a shared budget of `max(1024, (bound + m)
+    / 4)` adjacency entries keeps redundant-edge removals incremental and falls back to a rebuild
+    (with a reason) when a removal disconnects a component or the search is too expensive.
+21. **Python exception hierarchy in pure Python.** `chronograph._errors` defines `ChronographError`
+    subclasses that also inherit the 0.1 built-in classes (`KeyError`, `ValueError`,
+    `OverflowError`), so existing `except` clauses and the acceptance tests keep working. Details
+    live in `args` (properties derive from them) so exceptions pickle and copy like built-ins; the
+    extension imports the classes with `pyo3::import_exception!`. `TypeError` stays built-in.
+22. **Content-only canonical serialization.** `to_bytes` stores directedness, message, nodes, edges
+    and weights in a canonical, minimal-varint, CRC-32-checked layout ([format](format.md)); loading
+    creates a new lineage because version IDs are process-local and ancestor states are not
+    retained. Unknown format versions are rejected instead of guessed. CRC-32 detects accidents,
+    not tampering. Snapshots pickle through this encoding; `Graph` and indexes do not pickle
+    (indexes are cheap to rebuild and their sharing cannot be serialized meaningfully).
+23. **Merges keep lineages trees.** `merge(ours, theirs)` commits theirs' changes since the lowest
+    common ancestor as an ordinary child of `ours` (single parent). A DAG of versions would break
+    the descendant paths that `at()` and `diff` rely on; with single-parent merge commits, indexes
+    on `ours` advance into merges incrementally. Conflicts follow the standard per-key three-way
+    rule plus graph validity (dangling edges), are all reported at once, and nothing changes on
+    failure.
+24. **Batch error precedence.** Batches report the first problem in input order (for example, in
+    `remove_edges` a missing endpoint, a missing edge or a repeat of an earlier pair, whichever
+    occurs first). Duplicate detection uses a stable radix sort, so the rule costs no extra pass.
+25. **Thread-safe `Graph` in Python.** In 0.1 a `Graph` was guarded only by PyO3's runtime borrow
+    flags; on free-threaded CPython 3.14t, eight threads adding nodes to one `Graph` saw about 72%
+    of the calls fail with `RuntimeError: Already borrowed` (measured before the change). 0.2 makes
+    `Graph` a frozen pyclass around a mutex acquired with `lock_py_attached` (which detaches while
+    waiting, so it cannot deadlock against the interpreter or a stop-the-world pause). The lock is
+    never held while Python code runs (iterables are consumed first), so re-entrant reads from a
+    generator still work.
+26. **Free-threading support level.** The extension declares `gil_used = false` and the package
+    uses the classifier `Free Threading :: 3 - Stable`: supported for production use, multithreaded
+    use tested in CI, guarantees documented. `4 - Resilient` is not claimed: no ThreadSanitizer run
+    exists.
+27. **Wheel families (0.2).** `cp311-abi3` (built with CPython 3.11) serves GIL-enabled 3.11–3.14;
+    free-threaded 3.14 has no Stable ABI and gets a version-specific `cp314-cp314t` wheel; PyO3's
+    `abi3t-py315` feature produces one `cp315-abi3.abi3t` wheel for GIL-enabled and free-threaded
+    3.15 and later. `scripts/verify.py` builds the family an installer would pick for each tested
+    interpreter and runs the whole installed test suite with it.
+28. **Pinned test-only dependency.** NetworkX is an independent oracle in the Python tests, pinned in
+    `requirements-test.txt`: 3.7 for CPython ≥ 3.12 and 3.6.1 for 3.11 (3.7 requires 3.12, which
+    the first CI run with 3.11 exposed). It is not a runtime dependency of the package.
+29. **Executable documentation.** Every `python` block in the README and `docs/*.md` runs in the
+    test suite (`tests/python/test_docs.py`), so examples cannot drift from the API.
+

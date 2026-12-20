@@ -39,6 +39,11 @@ def paths_view(p: cg.Paths, s: cg.Snapshot) -> dict[str, Any]:
     }
 
 
+def dynamic_view(p: cg.Paths) -> dict[str, Any]:
+    """How the same index version is produced under the dynamic policy."""
+    return {"mode": p.mode, "stats": p.stats}
+
+
 def diff_view(d: cg.Diff) -> dict[str, Any]:
     return {
         "added_nodes": d.added_nodes,
@@ -60,6 +65,7 @@ def tokyo() -> dict[str, Any]:
     g.add_edge("Osaka", "Fukuoka", 4)
     base = g.commit("baseline")
     paths = cg.sssp(base, "Tokyo")
+    live = paths.with_policy("dynamic")
     express = base.branch()
     express.add_edge("Tokyo", "Fukuoka", 6)
     e = express.commit("new link Tokyo-Fukuoka")
@@ -72,6 +78,7 @@ def tokyo() -> dict[str, Any]:
             {
                 **snapshot_view(snap),
                 "index": paths_view(idx, snap),
+                "dynamic": dynamic_view(live.at(snap)),
                 "distance_diff_from_baseline": paths.diff(idx),
                 "diff_from_baseline": diff_view(cg.diff(base, snap)),
             }
@@ -103,6 +110,7 @@ def grid() -> dict[str, Any]:
     g.add_edges(edges)
     base = g.commit("city grid")
     paths = cg.sssp(base, "r0c0")
+    live = paths.with_policy("dynamic")
     scenarios = []
     b1 = base.branch()
     b1.add_edge("r0c0", "r4c4", 3)
@@ -123,6 +131,7 @@ def grid() -> dict[str, Any]:
             {
                 **snapshot_view(snap),
                 "index": paths_view(idx, snap),
+                "dynamic": dynamic_view(live.at(snap)),
                 "distance_diff_from_baseline": paths.diff(idx),
                 "diff_from_parent": diff_view(cg.diff(parent, snap)),
             }

@@ -1,13 +1,15 @@
 # Chronograph
 
 Versioned graph computation for "what if" questions. Build a weighted graph, freeze immutable
-versions, branch cheaply from any version, compare versions, and keep shortest-path and
-connectivity indexes up to date **incrementally** when a branch only adds links or lowers costs.
-A Rust core with Python bindings; no service, files, credentials or network needed.
+versions, branch cheaply from any version, compare and merge versions, and keep shortest-path and
+connectivity indexes up to date **incrementally** as branches add, remove or reweight links.
+A Rust core with Python bindings; no service, credentials or network needed.
 
-> **Status: 0.1, unreleased.** Not published to PyPI or crates.io (install from a locally built
-> wheel). The license is not decided yet. Verified platforms and evidence:
-> [`STATUS.md`](STATUS.md). Documentation and a demo: <https://yoichiozaki.github.io/chronograph/>.
+> **Status: 0.2, unreleased.** Not published to PyPI or crates.io (install from a locally built
+> wheel). **No license has been granted yet**, so the code may not be used, copied or distributed
+> until the owner chooses one ([issue #1](https://github.com/yoichiozaki/chronograph/issues/1)).
+> Verified platforms and evidence: [`STATUS.md`](STATUS.md). Documentation and a demo:
+> <https://yoichiozaki.github.io/chronograph/>.
 
 ```python
 import chronograph as cg
@@ -28,22 +30,48 @@ fast = paths.at(express.commit("new link"))     # incremental: only the new arc 
 
 outage = base.branch()
 outage.remove_edge("Nagoya", "Osaka")
-slow = paths.at(outage.commit("closure"))       # deletion: a true rebuild, never a stale answer
+slow = paths.at(outage.commit("closure"))       # default policy: a true rebuild, never a stale answer
 
 assert (paths.distance_to("Fukuoka"), fast.distance_to("Fukuoka"), slow.distance_to("Fukuoka")) == (9, 6, 13)
 assert (fast.mode, slow.mode) == ("incremental", "rebuild")
 assert paths.diff(slow) == {"Osaka": (5, 9), "Fukuoka": (9, 13)}
+
+live = cg.sssp(base, "Tokyo", policy="dynamic")  # repairs closures and slowdowns incrementally
+assert live.at(outage.commit("closure, again")).mode == "incremental"
 ```
+
+## What you get
+
+| | |
+|---|---|
+| Graphs | Directed or undirected simple graphs, isolated nodes, self-loops, exact integer weights `0..=2**64-1`, string IDs compared byte-wise (no normalization). |
+| Versions | `Graph` is a mutable workspace; `commit()` returns an immutable `Snapshot`; `Snapshot.branch()` starts an independent workspace in O(1). History, ancestry and common-ancestor queries. |
+| Diffs and merges | `diff(a, b)` between any two versions of a lineage (net added/removed nodes and edges and weight changes); three-way `merge(ours, theirs)` and `Graph.apply_diff` (cherry-pick, revert) with every conflict reported and nothing changed on failure. |
+| Incremental indexes | Persistent shortest paths (`sssp`, from a source or, reversed, to a target) and connectivity (undirected or weak) that move to descendant versions with `at()`. The default *conservative* policy updates incrementally on insertions and cost decreases and rebuilds otherwise; the *dynamic* policy also repairs removals and cost increases. `stats` record the work and every rebuild reason. |
+| Algorithms | BFS, iterative DFS, single-pair shortest paths, strongly connected components, lexicographically smallest topological order (with a cycle witness), unique minimum spanning forest. All results are deterministic. |
+| Persistence and interop | Canonical, versioned, checksummed [snapshot format](docs/format.md); atomic `save`/`load`; pickling; `from_edges`, `from_networkx`, `to_networkx`. |
+| Python | Typed (`py.typed`, stubs verified with `mypy.stubtest`), exception classes that also subclass the built-ins, GIL released during native work, thread-safe workspaces; CPython 3.11–3.15 and free-threaded 3.14t/3.15t. |
+| Rust | `chronograph-core` crate: the same API plus `IncrementalAlgorithm` / `Index` to add your own versioned algorithms without touching storage. |
+
+Commit order is discrete version history, **not** real-world time; paths are computed inside one
+version and never across snapshots.
+
+Read next: [Python API](docs/python-api.md) · [recipes](docs/recipes.md) ·
+[semantics](docs/semantics.md) · [algorithms and complexity](docs/algorithms.md) ·
+[snapshot format](docs/format.md) · [extension API](docs/extension.md) ·
+[performance](docs/performance.md) · [verification](docs/verification.md) ·
+[stability and support](docs/stability.md) · [FAQ](docs/faq.md) ·
+[decision log](docs/decisions.md) · [changelog](CHANGELOG.md).
 
 ## Install locally (five minutes)
 
 Requirements: Rust (the repository pins 1.100.1 in `rust-toolchain.toml`; `rustup` installs it),
-CPython 3.11–3.13 and [uv](https://docs.astral.sh/uv/) (or `pip` + `maturin==1.16.0`).
+CPython 3.11–3.15 and [uv](https://docs.astral.sh/uv/) (or `pip` + `maturin==1.16.0`).
 
 ```bash
 git clone https://github.com/yoichiozaki/chronograph && cd chronograph
 uv build --wheel --out-dir dist                     # isolated build with maturin 1.16.0
-uv venv .venv && uv pip install --python .venv dist/chronograph_vg-0.1.0-*.whl
+uv venv .venv && uv pip install --python .venv dist/chronograph_vg-0.2.0-*.whl
 .venv/bin/python examples/quickstart.py
 ```
 
@@ -58,13 +86,17 @@ uv pip install --python .venv (Get-ChildItem dist\*.whl).FullName
 ```
 
 The distribution is named `chronograph-vg` (the PyPI name `chronograph` belongs to an unrelated
-project); the import name is `chronograph`. One abi3 wheel per platform serves CPython 3.11–3.13.
-On Windows without the Visual C++ build tools, see [troubleshooting](docs/faq.md#windows-without-visual-studio-c-build-tools).
+project); the import name is `chronograph`. `uv build --wheel --python 3.11` produces the
+`cp311-abi3` wheel for GIL-enabled CPython 3.11–3.14; building with free-threaded 3.14 gives a
+`cp314-cp314t` wheel and with CPython 3.15 (either build) a `cp315-abi3.abi3t` wheel — see
+[stability](docs/stability.md#supported-platforms). On Windows without the Visual C++ build tools,
+see [troubleshooting](docs/faq.md#windows-without-visual-studio-c-build-tools).
 
 ## Your first branch
 
 [`examples/quickstart.py`](examples/quickstart.py) builds a small road network, branches twice,
-advances an index into each branch and diffs the two branches:
+advances an index into each branch, diffs the two branches, then shows the dynamic policy, a
+reverse index and serialization:
 
 ```python
 g = cg.Graph(directed=False)
@@ -103,42 +135,31 @@ structural diff bridge->works:
   weight changes: [('depot', 'north', 4, 9)]
 components: 1 | depot~harbor: True
 the baseline is untouched: [('depot', 'north', 4), ('depot', 'south', 6), ('harbor', 'north', 5), ('harbor', 'south', 2)]
+works (dynamic policy): incremental 8 1
+distances to the harbor: {'depot': 8, 'harbor': 0, 'north': 5, 'south': 2}
+restored: new bridge 5 nodes, 6 edges
+history of scenario A: ['baseline network', 'new bridge']
 ```
-
-## What you get
-
-| | |
-|---|---|
-| Graphs | Directed or undirected simple graphs, isolated nodes, self-loops, exact integer weights `0..=2**64-1`, string IDs compared byte-wise (no normalization). |
-| Versions | `Graph` is a mutable workspace; `commit()` returns an immutable `Snapshot`; `Snapshot.branch()` starts an independent workspace in O(1). Single parent per commit, no merge. |
-| Diffs | `cg.diff(a, b)` between any two versions of a lineage (ancestors, descendants, siblings): added/removed nodes and edges and weight changes, net of intermediate edits. |
-| Algorithms | `bfs`, iterative `dfs`, `shortest_path`, persistent `sssp` (Dijkstra) with `at(descendant)`, `diff`, `path_to`; `connectivity` for undirected graphs with `at`. |
-| Incremental rules | Insertions, new nodes and non-increasing weights update incrementally; any deletion or weight increase on the way triggers a full rebuild with a recorded `reason`. `stats` expose the work done. |
-| Rust | `chronograph-core` crate: the same API plus `IncrementalAlgorithm` / `Index` to add your own versioned algorithms without touching storage. |
-
-Commit order is discrete version history, **not** real-world time; paths are computed inside one
-version and never across snapshots.
-
-Read next: [semantics](docs/semantics.md) · [algorithms and complexity](docs/algorithms.md) ·
-[extension API](docs/extension.md) · [performance](docs/performance.md) ·
-[verification](docs/verification.md) · [FAQ and troubleshooting](docs/faq.md) ·
-[decision log](docs/decisions.md) · [changelog](CHANGELOG.md).
 
 ## Rust
 
 ```rust
-use chronograph_core::{Error, Graph, ShortestPaths, UpdateMode};
+use chronograph_core::{Error, Graph, ShortestPaths, SsspOptions, UpdateMode, UpdatePolicy, merge};
 
 fn main() -> Result<(), Error> {
     let mut g = Graph::directed();
     g.add_nodes(["a", "b", "c"])?;
     g.add_edges([("a", "b", 2), ("b", "c", 2)])?;
     let v1 = g.commit("v1");
-    let p = ShortestPaths::build(&v1, "a")?;
+    let p = ShortestPaths::build_with(&v1, "a", SsspOptions::new().with_policy(UpdatePolicy::Dynamic))?;
     let mut w = v1.branch();
     w.add_edge("a", "c", 1)?;
     let p2 = p.at(&w.commit("shortcut"))?;
     assert_eq!((p2.distance_to("c")?, p2.mode()), (Some(1), UpdateMode::Incremental));
+    let mut other = v1.branch();
+    other.remove_edge("b", "c")?;
+    let merged = merge(p2.snapshot(), &other.commit("closure"), "merge")?;
+    assert_eq!(p2.at(&merged)?.distance_to("c")?, Some(1));
     Ok(())
 }
 ```
@@ -153,28 +174,28 @@ shortest-path index into a branch whose edits improve nothing or at most 1% of t
 8.9–223× faster (median, paired) than recomputing on the same branch, and each retained sibling
 version cost 0.1–0.7 MiB of live heap versus about 6 MiB for an independent adjacency copy. The
 losses are just as real: when an edit improves almost every distance the incremental update is up to
-2.3× *slower* than a fresh build, deletions and cost increases fall back to a full rebuild (no
-gain), a fresh Dijkstra over the persistent structure is about 1.5× slower than over plain arrays
-(cheap branching roughly offsets that per scenario), and ingesting a directed graph costs 15–22×
-more (35× at 1M vertices) than building adjacency arrays — recovered after 15–22 what-if scenarios
-on most workloads, 218 on one where nearly every edit cascades. Through Python, one
-branch-edit-query cycle took 0.17 ms incrementally and 10.5 ms with a fresh index, against 450 ms
-for NetworkX copy + Dijkstra on the same plans. A 1,000,000-vertex stretch run is reported
-separately.
+2.3× *slower* than a fresh build, deletions and cost increases fall back to a full rebuild under the
+conservative policy, a fresh Dijkstra over the persistent structure is about 1.5× slower than over
+plain arrays (cheap branching roughly offsets that per scenario), and ingesting a directed graph
+costs 15–22× more (35× at 1M vertices) than building adjacency arrays — recovered after 15–22
+what-if scenarios on most workloads, 218 on one where nearly every edit cascades. Through Python,
+one branch-edit-query cycle took 0.17 ms incrementally and 10.5 ms with a fresh index, against
+450 ms for NetworkX copy + Dijkstra on the same plans. These figures were measured on 0.1; the
+dynamic policy's results are in the performance document.
 
-## Non-goals (0.1)
+## Non-goals
 
 Property bags, parallel edges, negative or floating weights, all-pairs queries, distributed
-storage, multi-process transactions, merges, time windows, arbitrary historical corrections,
-PageRank, temporal (time-respecting) paths, GPU, GUI and WASM. Version IDs are opaque, process-local
-and not persisted. See the [FAQ](docs/faq.md) for support limits.
+storage, multi-process transactions, time windows, arbitrary historical corrections, PageRank,
+temporal (time-respecting) paths, GPU, GUI and WASM. Version IDs are opaque and process-local;
+persistence stores snapshot content, not lineages. See the [FAQ](docs/faq.md) for support limits.
 
 ## Development
 
 ```bash
 python scripts/verify.py --profile quick   # fmt, clippy -D warnings, tests, example, Python lint
 python scripts/verify.py --profile full    # + release tests, property campaign, stress, mutation controls, bench smoke
-python scripts/verify.py --profile dist    # wheel + sdist, fresh-venv installed tests, mypy --strict, external Cargo consumer
+python scripts/verify.py --profile dist    # wheels per interpreter, installed tests, stubtest, mypy --strict, sdist, Cargo consumer
 python scripts/verify.py --profile bench   # smoke + standard benchmarks (long)
 ```
 

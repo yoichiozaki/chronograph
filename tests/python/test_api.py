@@ -413,10 +413,14 @@ class Interpreter(unittest.TestCase):
         g.add_edges((f"c{i - 1:06}", f"c{i:06}", 1) for i in range(1, n))
         snap = g.commit()
         windows: list[tuple[int, int]] = []
+        stamping = threading.Event()
         done = threading.Event()
 
         def native() -> None:
-            for _ in range(4):
+            # Start only once the main thread is stamping, so the measurement cannot miss the
+            # calls because of thread scheduling.
+            stamping.wait()
+            for _ in range(6):
                 start = time.perf_counter_ns()
                 cg.sssp(snap, "c000000")
                 windows.append((start, time.perf_counter_ns()))
@@ -427,6 +431,7 @@ class Interpreter(unittest.TestCase):
         worker.start()
         while not done.is_set():
             stamps.append(time.perf_counter_ns())
+            stamping.set()
         worker.join()
         inside = sum(1 for t in stamps for a, b in windows if a < t < b)
         # With the interpreter held during native work no main-thread stamp could fall inside a

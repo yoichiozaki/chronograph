@@ -1,5 +1,59 @@
 # Changelog
 
+All notable changes. The project follows [Semantic Versioning](https://semver.org/) as described
+in [docs/stability.md](docs/stability.md).
+
+## 0.2.0 — unreleased
+
+### Added
+
+- **Update policies.** `UpdatePolicy::Dynamic` (Python `policy="dynamic"`) repairs node and edge
+  removals and weight increases incrementally for shortest paths (affected-region invalidation
+  and re-seeding, rebuild with a reason when more than half of the reachable labels are affected)
+  and for connectivity (bounded bidirectional reconnection search). The default stays
+  `Conservative` (the 0.1 behaviour); `with_policy` switches an index in `O(1)`.
+- **Reverse shortest paths** (`Direction::Reverse`, `direction="reverse"`): distances to a target.
+- **Weak connectivity** of directed graphs (`weak=True`); `components()`, `component_size()`.
+- Index exports: `distances()`, `tree()`, `reachable_count`; new stats `invalidated_labels`,
+  `densified`, `removed_nodes`, `verified_removals`.
+- **Merges and change sets:** `merge(ours, theirs)`, `Graph.apply_diff(diff)` (cherry-pick,
+  revert) with three-way conflict detection (`MergeConflictError.conflicts`, Rust
+  `Error::MergeConflict(Vec<Conflict>)`), `diff_since_common_ancestor`, a `Diff` constructor.
+- **Lineage queries:** `Snapshot.history()`, `is_ancestor_of`, `common_ancestor`.
+- **Structure algorithms:** `strongly_connected_components`, `topological_sort` (lexicographically
+  smallest; `NotAcyclicError.cycle`), `minimum_spanning_forest` (unique by tie order).
+- **Persistence:** canonical, versioned, checksummed snapshot encoding (`to_bytes`, `from_bytes`,
+  [format v1](docs/format.md)), atomic `save` / `load`, pickling of snapshots and diffs,
+  `copy` / `deepcopy` of immutable objects.
+- **Batch edits:** `remove_nodes`, `remove_edges`, `set_weights` (atomic, first error in input
+  order); `Snapshot.in_degree`.
+- **Python:** exception hierarchy (`ChronographError` plus specific subclasses that keep the 0.1
+  built-in bases), `from_edges`, `from_networkx`, `to_networkx`, `len()` / `in` / iteration on
+  graphs and snapshots, precise stubs checked with `mypy.stubtest`.
+- **Platforms:** CPython 3.14 and 3.15, free-threaded CPython 3.14t and 3.15t (the extension runs
+  without the GIL), Linux arm64; wheel families `cp311-abi3`, `cp314-cp314t`, `cp315-abi3.abi3t`.
+- Documentation: Python API reference, recipes, format specification, stability policy; every
+  documentation example runs in the test suite.
+
+### Changed
+
+- `Graph` methods are serialized by an internal lock: concurrent calls from several threads no
+  longer raise `RuntimeError: Already borrowed`.
+- Faster bulk ingestion (single-lock ID resolution, radix-sort duplicate detection, counting-sort
+  bucket planning): `add_edges` of 300,000 edges into a 50,000-node graph went from about 88 ms to
+  54–59 ms in a development measurement.
+- Large index updates continue on a dense working array and re-share unchanged label blocks.
+- Error messages: `RequiresUndirected` no longer mentions connectivity only; `NodeNotFoundError`
+  and `EdgeNotFoundError` print `node 'x' not found` instead of the bare key.
+
+### Breaking
+
+- Rust: `SsspStats` and `ConnectivityStats` are `#[non_exhaustive]` (they gained fields);
+  `Error` gained variants (it already was `#[non_exhaustive]`).
+- Python: exceptions are now subclasses of the 0.1 built-in classes (code catching `KeyError`,
+  `ValueError` or `OverflowError` is unaffected); `repr()` of `Paths` and `Components` shows the
+  policy and direction.
+
 ## 0.1.0 — unreleased
 
 First implementation (not published to any package index).
