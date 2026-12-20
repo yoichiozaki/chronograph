@@ -9,6 +9,7 @@ version and source commit are embedded). Usage:
 
 from __future__ import annotations
 
+import argparse
 import json
 import subprocess
 import sys
@@ -179,8 +180,16 @@ def grid() -> dict[str, Any]:
     }
 
 
-def main(argv: list[str]) -> int:
-    out = Path(argv[1]) if len(argv) > 1 else ROOT / "build" / "site" / "demo" / "data.json"
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument(
+        "out",
+        nargs="?",
+        type=Path,
+        default=ROOT / "build" / "site" / "demo" / "data.json",
+        help="output JSON file (default: build/site/demo/data.json)",
+    )
+    out: Path = ap.parse_args(argv).out
     out.parent.mkdir(parents=True, exist_ok=True)
     commit = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=ROOT, capture_output=True, text=True)
     import chronograph._native as native
@@ -198,4 +207,4 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv))
+    sys.exit(main())

@@ -495,7 +495,18 @@ def markdown(manifest: dict[str, Any], a: dict[str, Any], hyps: list[dict[str, A
     return "\n".join(lines)
 
 
-def compare_markdown(before_dir: Path, after_dir: Path) -> str:
+KERNEL_NOTE = (
+    "Same generator, seeds, profile, harness flags and machine; only the library changed (see "
+    "`docs/decisions.md`, item 16)."
+)
+
+
+def compare_markdown(
+    before_dir: Path,
+    after_dir: Path,
+    title: str = "Before/after the kernel optimization",
+    note: str = KERNEL_NOTE,
+) -> str:
     """Before/after tables from two analysed runs of the same profile (summary.json of each)."""
     before = json.loads((before_dir / "summary.json").read_text(encoding="utf-8"))["analysis"]
     after = json.loads((after_dir / "summary.json").read_text(encoding="utf-8"))["analysis"]
@@ -507,12 +518,10 @@ def compare_markdown(before_dir: Path, after_dir: Path) -> str:
     if set(old) != set(new):
         raise SystemExit("compare: runs cover different configurations")
     lines = [
-        f"### Before/after the kernel optimization: `{before['run_id']}` → `{after['run_id']}` "
-        f"(profile `{after['profile']}`)\n",
-        "Same generator, seeds, profile, harness flags and machine; only the library changed (see "
-        "`docs/decisions.md`, item 16). Method A does not use the library, so its ratio measures "
-        "run-to-run drift. Ratios are after/before of the median branch→probe time (lower is "
-        "faster); geometric mean and range over all workload × cohort cells of the stream family.\n",
+        f"### {title}: `{before['run_id']}` → `{after['run_id']}` (profile `{after['profile']}`)\n",
+        f"{note} Method A does not use the library, so its ratio measures run-to-run drift. Ratios are "
+        "after/before of the median branch→probe time (lower is faster); geometric mean and range over "
+        "all workload × cohort cells of the stream family.\n",
         "| Kind | Method | cells | geometric mean after/before | min | max |",
         "|---|---|---|---|---|---|",
     ]
@@ -563,6 +572,23 @@ def compare_markdown(before_dir: Path, after_dir: Path) -> str:
             ac_old = e_old[(kind, workload, "A")]["total_median_ns"] / e_old[(kind, workload, "C")]["total_median_ns"]
             ac_new = e_new[(kind, workload, "A")]["total_median_ns"] / e_new[(kind, workload, "C")]["total_median_ns"]
             lines.append(f"| {kind} | {workload} | {' | '.join(cells)} | {ac_old:.2f}× → {ac_new:.2f}× |")
+    m_old = {(m["kind"], m["workload"], m["method"]): m for m in before["memory"] if m["family"] == "stream"}
+    m_new = {(m["kind"], m["workload"], m["method"]): m for m in after["memory"] if m["family"] == "stream"}
+    if m_old and m_new:
+        lines += [
+            "",
+            "One-time costs (stream family), median before → after:\n",
+            "| Kind | Workload | Method | ingest ms | after/before | first index ms | base live bytes |",
+            "|---|---|---|---|---|---|---|",
+        ]
+        for key in sorted(k for k in m_new if k in m_old):
+            o, n = m_old[key], m_new[key]
+            lines.append(
+                f"| {key[0]} | {key[1]} | {key[2]} | {o['ingest_ns_median'] / 1e6:,.1f} → "
+                f"{n['ingest_ns_median'] / 1e6:,.1f} | {n['ingest_ns_median'] / o['ingest_ns_median']:.2f}× | "
+                f"{o['first_index_ns_median'] / 1e6:,.1f} → {n['first_index_ns_median'] / 1e6:,.1f} | "
+                f"{fmt_bytes(o['base_live_bytes'])} → {fmt_bytes(n['base_live_bytes'])} |"
+            )
     return "\n".join(lines) + "\n"
 
 
@@ -585,15 +611,23 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("run", type=Path)
     ap.add_argument("--update-docs", action="store_true", help="replace the generated section of docs/performance.md")
     ap.add_argument("--compare", type=Path, default=None, help="earlier run of the same profile: before/after tables")
+    ap.add_argument("--section", default=None, help="docs section name to update (default: derived from the run)")
+    ap.add_argument("--title", default=None, help="heading of a --compare report")
+    ap.add_argument("--note", default=None, help="explanation sentence of a --compare report")
     args = ap.parse_args(argv)
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     if args.compare:
-        md = compare_markdown(args.compare, args.run)
+        md = compare_markdown(
+            args.compare,
+            args.run,
+            title=args.title or "Before/after the kernel optimization",
+            note=args.note or KERNEL_NOTE,
+        )
         (args.run / "compare.md").write_text(md, encoding="utf-8")
         print(md)
         if args.update_docs:
-            update_doc_section("compare", md)
+            update_doc_section(args.section or "compare", md)
         return 0
     manifest, docs, problems = load(args.run)
     if problems:
@@ -609,7 +643,8 @@ def main(argv: list[str] | None = None) -> int:
     print(md)
     if args.update_docs:
         policy = manifest.get("policy", "conservative")
-        update_doc_section(manifest["profile"] + ("" if policy == "conservative" else f"-{policy}"), md)
+        default = manifest["profile"] + ("" if policy == "conservative" else f"-{policy}")
+        update_doc_section(args.section or default, md)
     return 0
 
 

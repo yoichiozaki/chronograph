@@ -34,15 +34,24 @@ in [docs/stability.md](docs/stability.md).
   without the GIL), Linux arm64; wheel families `cp311-abi3`, `cp314-cp314t`, `cp315-abi3.abi3t`.
 - Documentation: Python API reference, recipes, format specification, stability policy; every
   documentation example runs in the test suite.
+- Verification and tooling: the property campaign covers dynamic updates, reverse indexes, weak
+  connectivity, serialization and merges; 11 mutation controls (5 in 0.1); `mypy.stubtest` of the
+  extension module; documentation examples and links are tested. Benchmarks take `--policy`
+  (`scripts/bench.py`, `scripts/bench_python.py`), Python reports print a matched NetworkX
+  comparison, and `bench_report.py --compare` adds before/after one-time costs.
 
 ### Changed
 
 - `Graph` methods are serialized by an internal lock: concurrent calls from several threads no
   longer raise `RuntimeError: Already borrowed`.
 - Faster bulk ingestion (single-lock ID resolution, radix-sort duplicate detection, counting-sort
-  bucket planning): `add_edges` of 300,000 edges into a 50,000-node graph went from about 88 ms to
-  54–59 ms in a development measurement.
-- Large index updates continue on a dense working array and re-share unchanged label blocks.
+  bucket planning): ingesting the standard benchmark graphs (50,000 nodes, 300,000 arcs) is
+  1.8–2.0× faster than in 0.1 (directed `ring`: 93.7 → 46.9 ms; runs `standard-20261220-opt` →
+  `standard-20261221` in [docs/performance.md](docs/performance.md)); through Python 142–145 →
+  98 ms; at 1,000,000 nodes and 10,000,000 arcs 6.0 → 2.8–3.0 s.
+- Large index updates continue on a dense working array and re-share unchanged label blocks: on
+  the cohorts where one edit improves almost every distance, the incremental update went from
+  1.6–2.3× to 1.1–1.2× slower than a fresh build (B/C 0.43–0.63 → 0.81–0.91).
 - Error messages: `RequiresUndirected` no longer mentions connectivity only; `NodeNotFoundError`
   and `EdgeNotFoundError` print `node 'x' not found` instead of the bare key.
 

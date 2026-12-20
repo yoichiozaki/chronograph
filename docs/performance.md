@@ -1,8 +1,9 @@
 # Performance
 
 All numbers on this page were measured on the hardware named in each run header and generated from
-saved raw data by `scripts/bench_report.py`; nothing is extrapolated. If a section says "not run",
-there is no measurement behind it.
+saved raw data by `scripts/bench_report.py` (Rust harness) and `scripts/bench_python.py --report`
+(Python end to end); nothing is extrapolated. If a section says "not run", there is no measurement
+behind it.
 
 ## Questions
 
@@ -11,59 +12,83 @@ there is no measurement behind it.
 2. **Incremental impact** — is advancing an index into a branch (C) faster than recomputing on the
    same persistent branch (B), and where does it lose?
 3. **Retention** — how much memory does each retained sibling version cost?
+4. **Policies** — what does the opt-in dynamic policy gain on deletions and weight increases, and
+   what does it cost where it cannot help?
 
 ## Findings
 
-Standard profile (50,000 vertices, 300,000 arcs, 100 branches × 30 edits per cohort), run
-`standard-20261220-opt` after the kernel optimization described below; Windows 11, i7-12700K.
-Ratios are medians of per-scenario pairs over 5 process repetitions (500 pairs per cell).
+Standard profile (50,000 vertices, 300,000 arcs, 100 branches × 30 edits per cohort) with 0.2.0:
+run `standard-20261221` (method C with the default `conservative` policy) and
+`standard-20261221-dynamic` (method C with `policy="dynamic"`, stream family); Windows 11,
+i7-12700K, `x86_64-pc-windows-gnu` toolchain. Ratios are medians of per-scenario pairs over 5
+process repetitions (500 pairs per cell); every scenario was compared on all vertices with an
+independent oracle (0 mismatches).
 
-1. **Storage (A vs B).** Branching is `O(1)` (about 1.5 µs) instead of a 2.4–3.3 ms deep copy, and
-   dropping a branch costs about 0.13 ms instead of 1.3–1.7 ms. A fresh Dijkstra over the persistent
-   structure is still about 1.5× slower than over plain adjacency arrays (ring: 10.3 ms vs 7.0 ms),
-   so per recomputed scenario A and B end up close: A/B = 0.83–1.10 on the four connected workloads
-   (hub is the worst), while B is 2.9–4.1× faster when the source reaches only 10% of the graph
-   (`components`), because A copies everything. For connectivity B is 1.8–2.8× faster than A.
-2. **Incremental updates (B vs C).** When edits cannot improve anything or improve at most 1% of
-   the distances, advancing the index is 8.9–223× faster than recomputing on the same branch
-   (`nonimproving` 8.9–82×, `local` 10.9–223×, `decrease` 10–72× except `chain`); connectivity
-   insertions 21–29×. The losses are equally real: when one edit improves most of the graph
-   (`chain` global/decrease and `grid` global, a median of 97–100% of distances changed) the incremental
-   propagation is 1.6–2.3× slower than a fresh build (B/C = 0.43–0.63; `ring` global 0.87).
-   Deletions and weight increases are rebuilds: B/C = 0.97–1.05, no gain and no measurable
-   penalty. Mixed histories (a weight increase in about half of the scenarios) land in between
-   (1.2–56×).
-3. **Retention.** With all 100 siblings of a cohort alive, one sibling costs 99–734 KiB of live heap
-   for C versus 6.0–6.1 MiB for an adjacency copy (88–98% less); peak RSS 73–154 MiB versus
-   714–736 MiB. A single version is the other way round: for directed graphs the persistent structure needs
-   1.9–2.0× the live heap of plain adjacency arrays (14–15 MiB vs 7.4–7.6 MiB; 1.7× at 1M vertices),
-   for undirected graphs 1.0–1.2×, so the memory advantage starts with the first retained branch.
-4. **Whole workflow.** Including one-time setup and all six cohorts (600 scenarios, adverse ones
-   included), C finishes 1.75–7.4× faster than A on `ring`, `grid`, `hub` and `components`, and
-   ties on `chain` (1.02×), where most cohorts cascade through the whole graph. Ingesting into the
-   persistent structure is 14.5–22× slower than building adjacency arrays for directed graphs
-   (83–115 ms vs 5.1–5.7 ms; 7–8× for undirected graphs), which
-   C recovers after 15–22 scenarios (218 on `chain`).
-5. **Python, end to end.** Through the installed wheel on the same plans (ring), a branch plus
-   probes costs 10.5 ms with a fresh index (B) and 0.17 ms incrementally (C, local edits), against
-   450–463 ms for `networkx` 3.7 (`graph.copy()` plus `single_source_dijkstra_path_length`, which
-   computes distances only) — 43× and 2,600× on the matched first 10 scenarios per cohort.
-6. **Scale (stretch, reduced subset).** At 1,000,000 vertices and 10,000,000 arcs (ring, 10 branches
-   × 100 edits per cohort, 3 repetitions, sampled verification) local edits were 523× faster
-   incrementally, a global improvement touching 59% of the distances 1.47× faster, deletions broke
-   even; a retained sibling cost 5.2 MiB (C) versus 183 MiB (A); one version took 410 MiB versus
-   239 MiB and ingestion 6.0 s versus 0.17 s (35×). See the target section.
+1. **Storage (A vs B).** Branching is `O(1)` (1.3–1.5 µs) instead of a deep copy (ring: 2.4–3.3 ms
+   for shortest paths, 4.6–4.8 ms for connectivity), and dropping a branch costs 0.06–0.14 ms
+   instead of 1.2–2.0 ms. A fresh Dijkstra over the persistent structure is still about 1.5× slower
+   than over plain adjacency arrays (ring: 10.8 ms vs 7.0 ms), so per recomputed scenario A and B
+   end up close: A/B = 0.84–1.09 on the four connected workloads (grid and hub are the worst),
+   while B is 2.9–4.2× faster when the source reaches only 10% of the graph (`components`), because
+   A copies everything. For connectivity B is 1.8–2.7× faster than A.
+2. **Incremental updates (B vs C), default policy.** When edits improve nothing or at most 1% of
+   the distances, advancing the index is 9.8–220× faster than recomputing on the same branch
+   (`nonimproving` 9.8–79×, `local` 11.7–220×, `decrease` 9.9–71× except `chain`); connectivity
+   insertions 22–29×. A global improvement is still faster incrementally on `ring` (1.36×, 72% of
+   the distances change), `components` (2.0×) and `hub` (4.9×). The losses are equally real: when
+   one edit improves almost every distance (`chain` global and decrease, `grid` global; a median of
+   97–100% of the distances change) the update is 1.1–1.2× slower than a fresh build (B/C =
+   0.81–0.91, up from 0.43–0.63 in 0.1 thanks to the dense working array). Deletions and weight
+   increases are rebuilds under the default policy: B/C = 0.99–1.04, no gain and no measurable
+   penalty.
+3. **Dynamic policy.** With `policy="dynamic"` deletions are repaired incrementally: the `delete`
+   cohorts become 55–69× faster than a fresh build on `ring`, `grid` and `hub` and 9.4× on
+   `components`; `mixed` histories (a weight increase in about half of the scenarios) 5.4–65×
+   instead of 1.2–53×; connectivity deletions 1.9–17.6× instead of about 1.0×. The policy's bound
+   shows on `chain`, where removing a tree arc detaches most of the graph: 485 of 500 scenarios
+   exceed the half-of-the-labels limit and rebuild after the bounded region search, which makes them
+   0.88× of a fresh build (12% slower) instead of 0.99×. Cohorts without removals or increases stay
+   within ±5% of the default-policy run. Over the whole workflow (setup plus all six cohorts), C with
+   the dynamic policy finishes 3.7–13.8× faster than A on `ring`, `grid`, `components` and `hub`
+   (1.54× on `chain`; 2.1–8.2× and 1.45× with the default policy) and 6.7–21× for connectivity
+   (4.0–5.7×).
+4. **Retention.** With all 100 siblings of a cohort alive, one sibling costs 99.6–734.6 KiB of live
+   heap for C versus 6.0–6.1 MiB for an adjacency copy (88–98% less); peak RSS 74–155 MiB versus
+   714–735 MiB (shortest paths). A single version is the other way round: for directed graphs the
+   persistent structure needs 1.9–2.0× the live heap of plain adjacency arrays (14.3–15.1 MiB vs
+   7.4–7.6 MiB), for undirected graphs 1.0–1.2×, so the memory advantage starts with the first
+   retained branch.
+5. **Ingestion and the whole workflow.** Bulk ingestion into the persistent structure is 1.8–2.0×
+   faster than in 0.1 (directed ring: 93.7 → 46.9 ms) but still 8–12× slower than building adjacency
+   arrays for directed graphs (42–59 ms vs 5.0–5.4 ms) and 3.9–4.4× for undirected graphs.
+   Including that one-time setup and all six cohorts (600 scenarios, adverse ones included), C
+   finishes 2.1–8.2× faster than A on `ring`, `grid`, `hub` and `components` and 1.45× on `chain`
+   (1.02× in 0.1); it recovers its extra setup after 5–11 scenarios (15–22, and 218 on `chain`, in
+   0.1).
+6. **Python, end to end.** Through the installed wheel on the same plans (ring), a branch plus
+   probes costs 10.5 ms with a fresh index (B) and 0.14–0.15 ms incrementally (C: local edits, and
+   with the dynamic policy also deletions), against 443–461 ms for `networkx` 3.7 (`graph.copy()`
+   plus `single_source_dijkstra_path_length`, which computes distances only) — 43× and 2,900× on
+   the matched first 10 scenarios per cohort. Ingesting through Python takes 98 ms (142–145 ms in
+   0.1) versus 264 ms for NetworkX.
+7. **Scale (stretch, reduced subset).** At 1,000,000 vertices and 10,000,000 arcs (ring, 10 branches
+   × 100 edits per cohort, 3 repetitions, sampled verification) local edits were 540× faster
+   incrementally, a global improvement touching 59% of the distances 2.03× faster (1.47× in 0.1),
+   deletions broke even under the default policy; a retained sibling cost 5.2 MiB (C) versus
+   183 MiB (A); one version took 410 MiB versus 239 MiB, and ingestion 2.8–3.0 s versus 0.17 s
+   (6.0 s in 0.1). See the target section.
 
-All predeclared tests pass on smoke, standard (both runs) and the reduced target run. The first standard run
-(`standard-20261220`) exposed the slow recomputation path; the fix is described in
-[decisions](decisions.md) (item 16) and the before/after tables below keep both runs.
+All predeclared tests pass on smoke, standard (every run) and the reduced target runs. The first
+standard run of 0.1 (`standard-20261220`) exposed the slow recomputation path; the fix is described
+in [decisions](decisions.md) (item 16) and the before/after tables below keep both comparisons.
 
-**Run hygiene.** In `standard-20261220-opt`, 17 measured processes ran 1.5–2.5× longer in wall
-time while the host compiled tests (connectivity repetition 1 for all methods between 23:00:50
-and 23:02:57 local time, and `sssp/ring/stream/C` repetition 2). They remain in the data; the
-[min–max] ranges show them, and medians across 5 repetitions and paired medians are robust to one
-disturbed repetition. Method A, which does not use the library, changed by 0.89–1.08× between
-the two standard runs (shortest paths 0.89–1.01×, connectivity 0.96–1.08×).
+**Run hygiene.** `standard-20261221` and `standard-20261221-dynamic` ran back to back with no
+builds or tests on the host. Method A, which does not use the library, changed by 0.96–1.04×
+between `standard-20261220-opt` and `standard-20261221` (geometric means 0.99–1.00×), which bounds
+the run-to-run drift of the 0.1 → 0.2 comparison. In `standard-20261220-opt`, 17 measured
+processes ran 1.5–2.5× longer in wall time while the host compiled tests (connectivity repetition 1
+for all methods and `sssp/ring/stream/C` repetition 2); they remain in the data, and the [min–max]
+ranges show them.
 
 ## Methodology
 
@@ -104,6 +129,9 @@ the two standard runs (shortest paths 0.89–1.01×, connectivity 0.96–1.08×)
   is read from the OS by the runner. Live bytes and RSS are different quantities.
 - **One-time vs per-scenario**: ingestion and the first index are reported separately from
   per-scenario costs.
+- **Policy**: method C advances with the default `conservative` policy unless a run header says
+  `policy dynamic` (`scripts/bench.py --policy dynamic`, stream family). Methods A and B do not
+  depend on the policy and are measured again in every run.
 
 Hypotheses declared before measuring (not facts): on the standard `local` cohort at least 90% of
 scenarios improve at least one and at most 1% of distances; median paired branch→probe B/C ≥ 2.0;
@@ -112,7 +140,7 @@ C needs at least 50% less retained memory per sibling than A.
 ## Results
 
 <!-- BENCH standard:START -->
-### Run `standard-20261220-opt` — profile `standard`
+### Run `standard-20261221` — profile `standard`, method C policy `conservative`
 
 - Platform: Windows-11-10.0.26300-SP0, Intel64 Family 6 Model 151 Stepping 2, GenuineIntel, 20 logical CPUs; toolchain: 1.100.1-x86_64-pc-windows-gnu (MSVC C++ build tools unavailable); MinGW binutils: C:\Users\oaz77\.choosenim\toolchains\mingw64\bin; generator seed 20261220; release profile: codegen-units=1, lto=thin, debug=line-tables-only (crates/chronograph-bench/Cargo.toml).
 - Processes: 360 (1 warm-up + 5 measured repetitions × methods A/B/C × workloads × families × kinds), method order rotated per repetition. Verification: `all` vertices per scenario against an independent oracle, outside timed blocks (0 mismatches required). Peak RSS: PeakWorkingSetSize (K32GetProcessMemoryInfo on the child handle after exit).
@@ -123,122 +151,120 @@ C needs at least 50% less retained memory per sibling than A.
 | Test | Measured | Result |
 |---|---|---|
 | local cohort qualifies (>=90% of scenarios improve >=1 and <=1% of distances) | 2500/2500 = 100.0% | PASS |
-| median paired branch-to-probe B/C >= 2.0 (ring, local) | 59.55 over 500 pairs | PASS |
-| median paired branch-to-probe B/C >= 2.0 (grid, local) | 52.71 over 500 pairs | PASS |
-| median paired branch-to-probe B/C >= 2.0 (components, local) | 10.93 over 500 pairs | PASS |
-| median paired branch-to-probe B/C >= 2.0 (hub, local) | 61.72 over 500 pairs | PASS |
-| median paired branch-to-probe B/C >= 2.0 (chain, local) | 223.07 over 500 pairs | PASS |
-| retained bytes/sibling C at least 50% below A (chain) | C 734.0 KiB vs A 6.0 MiB (88.0% lower) | PASS |
-| retained bytes/sibling C at least 50% below A (components) | C 99.0 KiB vs A 6.1 MiB (98.4% lower) | PASS |
-| retained bytes/sibling C at least 50% below A (grid) | C 291.1 KiB vs A 6.0 MiB (95.3% lower) | PASS |
-| retained bytes/sibling C at least 50% below A (hub) | C 407.4 KiB vs A 6.1 MiB (93.5% lower) | PASS |
-| retained bytes/sibling C at least 50% below A (ring) | C 317.3 KiB vs A 6.1 MiB (94.9% lower) | PASS |
+| median paired branch-to-probe B/C >= 2.0 (ring, local) | 64.06 over 500 pairs | PASS |
+| median paired branch-to-probe B/C >= 2.0 (grid, local) | 56.10 over 500 pairs | PASS |
+| median paired branch-to-probe B/C >= 2.0 (components, local) | 11.66 over 500 pairs | PASS |
+| median paired branch-to-probe B/C >= 2.0 (hub, local) | 60.06 over 500 pairs | PASS |
+| median paired branch-to-probe B/C >= 2.0 (chain, local) | 219.63 over 500 pairs | PASS |
+| retained bytes/sibling C at least 50% below A (chain) | C 734.6 KiB vs A 6.0 MiB (88.0% lower) | PASS |
+| retained bytes/sibling C at least 50% below A (components) | C 99.6 KiB vs A 6.1 MiB (98.4% lower) | PASS |
+| retained bytes/sibling C at least 50% below A (grid) | C 291.7 KiB vs A 6.0 MiB (95.3% lower) | PASS |
+| retained bytes/sibling C at least 50% below A (hub) | C 408.1 KiB vs A 6.1 MiB (93.5% lower) | PASS |
+| retained bytes/sibling C at least 50% below A (ring) | C 318.0 KiB vs A 6.1 MiB (94.9% lower) | PASS |
 
 #### Shortest paths (directed): branch→probe per scenario (stream family)
 
 | Workload | Cohort | Affected (median / max) | A median [range] | B median [range] | C median [range] | C p95 (n) | C modes | B/C paired | A/B paired |
 |---|---|---|---|---|---|---|---|---|---|
-| ring | decrease | 0.118% / 21.406% | 9,444 [9,330–9,604] | 10,461 [10,371–10,485] | 165 [152–278] | 729 (500) | incremental 500 | 61.49× | 0.90× |
-| ring | delete | 0.051% / 19.846% | 9,459 [9,357–9,631] | 10,459 [10,414–10,606] | 10,551 [10,369–20,584] | 29,618 (500) | rebuild 500 | 0.98× | 0.90× |
-| ring | global | 71.998% / 92.692% | 10,457 [10,276–10,564] | 11,252 [11,216–11,404] | 12,221 [11,910–24,132] | 31,936 (500) | incremental 500 | 0.87× | 0.92× |
-| ring | local | 0.191% / 0.314% | 10,372 [10,214–10,776] | 10,582 [10,419–10,817] | 173 [170–252] | 289 (500) | incremental 500 | 59.55× | 0.98× |
-| ring | mixed | 0.077% / 2.720% | 9,553 [9,396–10,259] | 10,458 [10,413–10,644] | 9,952 [9,925–17,634] | 25,664 (500) | incremental 240, rebuild 260 | 1.18× | 0.91× |
-| ring | nonimproving | 0.000% / 0.000% | 10,487 [10,387–17,258] | 10,551 [10,415–10,965] | 139 [133–228] | 247 (500) | incremental 500 | 74.83× | 1.00× |
-| grid | decrease | 0.257% / 42.530% | 7,288 [7,262–7,730] | 8,220 [8,213–8,514] | 148 [145–150] | 1,387 (500) | incremental 500 | 57.66× | 0.89× |
-| grid | delete | 0.080% / 70.954% | 7,338 [7,293–7,732] | 8,268 [8,213–8,335] | 8,474 [8,241–8,667] | 11,055 (500) | rebuild 500 | 0.98× | 0.90× |
-| grid | global | 97.824% / 99.992% | 8,234 [8,164–8,766] | 8,570 [8,493–8,690] | 13,681 [13,547–13,771] | 16,278 (500) | incremental 500 | 0.63× | 0.97× |
-| grid | local | 0.194% / 0.296% | 8,331 [8,192–8,722] | 8,227 [8,137–8,532] | 159 [153–169] | 231 (500) | incremental 500 | 52.71× | 1.01× |
-| grid | mixed | 0.082% / 11.342% | 7,515 [7,365–7,586] | 8,217 [8,183–8,452] | 219 [212–250] | 9,742 (500) | incremental 260, rebuild 240 | 35.98× | 0.90× |
-| grid | nonimproving | 0.000% / 0.000% | 8,439 [8,318–9,376] | 8,197 [8,171–8,738] | 124 [122–131] | 167 (500) | incremental 500 | 66.67× | 1.02× |
-| components | decrease | 0.002% / 0.640% | 2,886 [2,842–3,017] | 962 [927–1,208] | 98.3 [92.4–106] | 147 (500) | incremental 500 | 10.12× | 2.93× |
-| components | delete | 0.008% / 2.466% | 2,950 [2,768–3,024] | 990 [912–1,054] | 964 [941–977] | 1,202 (500) | rebuild 500 | 1.01× | 3.00× |
-| components | global | 3.792% / 5.480% | 3,090 [2,974–3,164] | 990 [937–1,118] | 484 [464–510] | 699 (500) | incremental 500 | 2.13× | 3.12× |
-| components | local | 0.189% / 0.298% | 3,756 [3,650–3,893] | 918 [889–951] | 80.0 [77.6–125] | 171 (500) | incremental 500 | 10.93× | 4.08× |
-| components | mixed | 0.064% / 0.114% | 2,930 [2,833–3,034] | 971 [902–1,013] | 168 [153–212] | 1,111 (500) | incremental 255, rebuild 245 | 5.23× | 3.09× |
-| components | nonimproving | 0.000% / 0.000% | 3,871 [3,805–3,937] | 968 [955–1,102] | 109 [101–142] | 172 (500) | incremental 500 | 8.92× | 3.86× |
-| hub | decrease | 0.012% / 5.858% | 9,018 [8,788–9,671] | 10,791 [10,604–11,624] | 151 [143–158] | 217 (500) | incremental 500 | 72.07× | 0.83× |
-| hub | delete | 0.012% / 1.822% | 9,026 [8,783–10,367] | 11,070 [10,639–11,531] | 10,867 [10,641–11,818] | 14,255 (500) | rebuild 500 | 1.00× | 0.83× |
-| hub | global | 10.109% / 52.952% | 9,072 [9,056–9,369] | 10,940 [10,591–11,524] | 1,946 [1,752–2,036] | 6,913 (500) | incremental 500 | 5.71× | 0.84× |
-| hub | local | 0.064% / 0.074% | 9,581 [9,203–9,813] | 10,887 [10,704–11,636] | 179 [172–186] | 226 (500) | incremental 500 | 61.72× | 0.85× |
-| hub | mixed | 0.024% / 0.032% | 9,030 [8,863–9,682] | 10,716 [10,542–12,295] | 190 [182–207] | 12,349 (500) | incremental 285, rebuild 215 | 55.48× | 0.84× |
-| hub | nonimproving | 0.000% / 0.000% | 10,117 [10,025–10,308] | 11,207 [10,952–11,777] | 136 [130–141] | 164 (500) | incremental 500 | 81.80× | 0.91× |
-| chain | decrease | 97.282% / 99.974% | 9,941 [9,846–10,081] | 9,780 [9,726–9,985] | 21,017 [20,845–21,453] | 23,383 (500) | incremental 500 | 0.47× | 1.01× |
-| chain | delete | 90.654% / 99.956% | 9,920 [9,830–9,990] | 9,761 [9,696–10,027] | 9,882 [9,715–9,899] | 10,840 (500) | rebuild 500 | 1.00× | 1.01× |
-| chain | global | 99.674% / 99.996% | 10,452 [10,417–10,534] | 10,020 [9,945–10,202] | 23,526 [23,458–23,795] | 25,266 (500) | incremental 500 | 0.43× | 1.03× |
-| chain | local | 0.032% / 0.032% | 10,736 [10,712–10,840] | 9,782 [9,602–9,918] | 44.2 [43.0–44.6] | 51.5 (500) | incremental 500 | 223.07× | 1.10× |
-| chain | mixed | 38.222% / 98.948% | 10,059 [10,014–10,136] | 9,814 [9,743–9,930] | 6,158 [5,997–6,203] | 10,589 (500) | incremental 265, rebuild 235 | 1.63× | 1.02× |
-| chain | nonimproving | 0.000% / 0.000% | 11,041 [11,010–11,096] | 9,941 [9,868–10,273] | 133 [130–135] | 169 (500) | incremental 500 | 75.76× | 1.10× |
+| ring | decrease | 0.118% / 21.406% | 9,505 [9,338–9,695] | 10,864 [10,568–11,317] | 160 [157–179] | 549 (500) | incremental 500 | 67.27× | 0.87× |
+| ring | delete | 0.051% / 19.846% | 9,576 [9,367–9,610] | 10,799 [10,483–11,169] | 10,692 [10,590–11,206] | 12,656 (500) | rebuild 500 | 1.01× | 0.87× |
+| ring | global | 71.998% / 92.692% | 10,292 [10,223–10,374] | 11,432 [11,290–12,055] | 8,725 [8,622–9,348] | 10,968 (500) | incremental 500 | 1.36× | 0.88× |
+| ring | local | 0.191% / 0.314% | 10,415 [10,380–10,552] | 10,759 [10,625–11,477] | 169 [167–191] | 209 (500) | incremental 500 | 64.06× | 0.94× |
+| ring | mixed | 0.077% / 2.720% | 9,501 [9,374–9,623] | 10,743 [10,497–11,318] | 10,231 [10,135–10,745] | 12,070 (500) | incremental 240, rebuild 260 | 1.19× | 0.87× |
+| ring | nonimproving | 0.000% / 0.000% | 10,536 [10,448–10,563] | 10,701 [10,558–11,679] | 137 [135–152] | 182 (500) | incremental 500 | 78.72× | 0.96× |
+| grid | decrease | 0.257% / 42.530% | 7,454 [7,238–7,733] | 8,323 [8,252–9,035] | 145 [144–148] | 1,546 (500) | incremental 500 | 59.38× | 0.88× |
+| grid | delete | 0.080% / 70.954% | 7,272 [7,148–7,387] | 8,460 [8,150–9,174] | 8,323 [8,188–8,811] | 10,127 (500) | rebuild 500 | 1.03× | 0.85× |
+| grid | global | 97.824% / 99.992% | 8,411 [8,346–8,510] | 8,580 [8,477–9,600] | 9,850 [9,790–9,966] | 11,458 (500) | incremental 500 | 0.90× | 0.94× |
+| grid | local | 0.194% / 0.296% | 8,302 [8,173–8,361] | 8,399 [8,177–9,130] | 154 [153–157] | 189 (500) | incremental 500 | 56.10× | 0.96× |
+| grid | mixed | 0.082% / 11.342% | 7,238 [7,048–7,401] | 8,447 [8,231–9,030] | 208 [200–246] | 9,200 (500) | incremental 260, rebuild 240 | 39.98× | 0.84× |
+| grid | nonimproving | 0.000% / 0.000% | 8,309 [8,234–8,636] | 8,436 [8,240–9,166] | 126 [124–129] | 149 (500) | incremental 500 | 68.53× | 0.97× |
+| components | decrease | 0.002% / 0.640% | 2,921 [2,812–2,930] | 981 [918–1,003] | 98.0 [93.5–110] | 138 (500) | incremental 500 | 9.88× | 2.99× |
+| components | delete | 0.008% / 2.466% | 2,928 [2,837–2,942] | 984 [960–993] | 971 [940–1,058] | 1,225 (500) | rebuild 500 | 1.00× | 2.97× |
+| components | global | 3.792% / 5.480% | 3,129 [3,096–3,255] | 968 [958–1,016] | 500 [487–542] | 681 (500) | incremental 500 | 2.01× | 3.24× |
+| components | local | 0.189% / 0.298% | 3,899 [3,812–3,971] | 904 [864–1,084] | 79.2 [76.2–88.5] | 116 (500) | incremental 500 | 11.66× | 4.15× |
+| components | mixed | 0.064% / 0.114% | 2,847 [2,832–2,914] | 962 [946–1,068] | 161 [143–203] | 1,167 (500) | incremental 255, rebuild 245 | 5.57× | 2.92× |
+| components | nonimproving | 0.000% / 0.000% | 3,888 [3,839–3,925] | 988 [982–1,083] | 102 [101–107] | 141 (500) | incremental 500 | 9.76× | 3.83× |
+| hub | decrease | 0.012% / 5.858% | 9,146 [9,052–9,239] | 10,532 [10,359–10,833] | 148 [146–162] | 193 (500) | incremental 500 | 70.67× | 0.86× |
+| hub | delete | 0.012% / 1.822% | 9,071 [9,000–9,223] | 10,564 [10,440–10,868] | 10,628 [10,429–11,436] | 13,115 (500) | rebuild 500 | 1.00× | 0.85× |
+| hub | global | 10.109% / 52.952% | 9,145 [8,954–9,170] | 10,560 [10,441–10,674] | 2,153 [2,103–2,231] | 6,037 (500) | incremental 500 | 4.94× | 0.86× |
+| hub | local | 0.064% / 0.074% | 9,358 [9,099–9,763] | 10,625 [10,384–10,856] | 175 [173–194] | 216 (500) | incremental 500 | 60.06× | 0.88× |
+| hub | mixed | 0.024% / 0.032% | 9,100 [8,935–9,151] | 10,606 [10,557–10,768] | 189 [181–228] | 12,173 (500) | incremental 285, rebuild 215 | 52.79× | 0.85× |
+| hub | nonimproving | 0.000% / 0.000% | 10,197 [10,005–10,426] | 10,786 [10,656–10,849] | 134 [131–154] | 176 (500) | incremental 500 | 78.35× | 0.94× |
+| chain | decrease | 97.282% / 99.974% | 9,883 [9,816–9,974] | 9,964 [9,927–10,072] | 10,966 [10,872–10,972] | 12,372 (500) | incremental 500 | 0.91× | 0.99× |
+| chain | delete | 90.654% / 99.956% | 9,871 [9,788–9,998] | 9,939 [9,861–10,018] | 10,004 [9,923–10,125] | 10,810 (500) | rebuild 500 | 0.99× | 0.99× |
+| chain | global | 99.674% / 99.996% | 10,355 [10,088–10,633] | 10,253 [10,002–10,394] | 12,632 [12,579–12,693] | 13,483 (500) | incremental 500 | 0.81× | 1.01× |
+| chain | local | 0.032% / 0.032% | 10,673 [10,610–10,861] | 9,892 [9,777–9,990] | 45.0 [44.4–45.8] | 56.3 (500) | incremental 500 | 219.63× | 1.08× |
+| chain | mixed | 38.222% / 98.948% | 9,927 [9,922–10,044] | 9,968 [9,921–10,067] | 3,305 [3,137–3,415] | 10,585 (500) | incremental 265, rebuild 235 | 3.03× | 1.00× |
+| chain | nonimproving | 0.000% / 0.000% | 11,102 [10,975–11,140] | 10,147 [10,019–10,253] | 133 [131–133] | 161 (500) | incremental 500 | 77.25× | 1.09× |
 
 #### Connectivity (undirected): branch→probe per scenario (stream family)
 
 | Workload | Cohort | Affected (median / max) | A median [range] | B median [range] | C median [range] | C p95 (n) | C modes | B/C paired | A/B paired |
 |---|---|---|---|---|---|---|---|---|---|
-| ring | delete | n/a | 6,959 [6,717–7,143] | 2,900 [2,845–3,118] | 2,904 [2,776–3,016] | 3,553 (500) | rebuild 500 | 1.02× | 2.30× |
-| ring | insert | n/a | 7,086 [6,903–7,289] | 3,063 [2,996–3,276] | 126 [119–130] | 157 (500) | incremental 500 | 24.86× | 2.30× |
-| grid | delete | n/a | 5,232 [5,082–5,421] | 2,350 [2,201–2,396] | 2,302 [2,223–2,548] | 2,981 (500) | rebuild 500 | 0.99× | 2.24× |
-| grid | insert | n/a | 5,516 [5,393–5,664] | 2,518 [2,434–2,704] | 120 [110–122] | 153 (500) | incremental 500 | 22.24× | 2.16× |
-| components | delete | n/a | 6,988 [6,545–12,354] | 2,865 [2,576–3,331] | 2,887 [2,831–3,315] | 3,794 (500) | rebuild 500 | 0.97× | 2.47× |
-| components | insert | n/a | 7,376 [7,005–7,912] | 3,154 [2,807–3,333] | 135 [125–140] | 166 (500) | incremental 500 | 23.23× | 2.38× |
-| hub | delete | n/a | 6,699 [6,310–13,430] | 3,768 [3,190–7,320] | 3,420 [3,047–7,483] | 8,782 (500) | rebuild 500 | 1.05× | 1.81× |
-| hub | insert | n/a | 7,466 [7,134–13,707] | 3,641 [3,052–7,534] | 130 [118–214] | 239 (500) | incremental 500 | 28.66× | 2.02× |
-| chain | delete | n/a | 5,825 [5,814–11,060] | 2,082 [2,055–3,722] | 2,037 [2,030–3,650] | 4,479 (500) | rebuild 500 | 1.01× | 2.81× |
-| chain | insert | n/a | 6,432 [6,346–12,173] | 2,508 [2,431–4,413] | 119 [116–225] | 246 (500) | incremental 500 | 21.16× | 2.59× |
+| ring | delete | n/a | 6,650 [5,653–7,115] | 3,139 [2,831–3,510] | 2,975 [2,956–3,448] | 3,873 (500) | rebuild 500 | 1.01× | 2.05× |
+| ring | insert | n/a | 7,013 [6,861–7,559] | 3,116 [3,046–3,544] | 125 [120–131] | 163 (500) | incremental 500 | 26.38× | 2.17× |
+| grid | delete | n/a | 5,341 [5,045–5,395] | 2,352 [2,305–2,692] | 2,450 [2,296–2,642] | 2,962 (500) | rebuild 500 | 1.00× | 2.13× |
+| grid | insert | n/a | 5,524 [5,338–5,553] | 2,567 [2,493–2,801] | 114 [106–119] | 146 (500) | incremental 500 | 23.44× | 2.06× |
+| components | delete | n/a | 6,753 [6,632–6,960] | 3,453 [2,744–3,612] | 2,945 [2,813–3,499] | 3,899 (500) | rebuild 500 | 1.04× | 1.99× |
+| components | insert | n/a | 7,168 [7,040–7,380] | 3,505 [3,008–3,625] | 126 [125–135] | 166 (500) | incremental 500 | 26.39× | 2.10× |
+| hub | delete | n/a | 6,398 [5,888–6,538] | 3,299 [3,090–3,895] | 3,252 [3,100–3,900] | 4,441 (500) | rebuild 500 | 0.99× | 1.84× |
+| hub | insert | n/a | 7,360 [7,050–7,482] | 3,605 [3,194–3,776] | 124 [116–131] | 171 (500) | incremental 500 | 29.23× | 2.06× |
+| chain | delete | n/a | 5,922 [5,802–5,954] | 2,145 [2,093–2,188] | 2,150 [2,133–2,184] | 2,409 (500) | rebuild 500 | 0.99× | 2.73× |
+| chain | insert | n/a | 6,470 [6,384–6,734] | 2,765 [2,565–2,823] | 126 [115–132] | 159 (500) | incremental 500 | 22.07× | 2.40× |
 
 #### Adverse cases (C slower than a fresh build B, median paired ratio < 1)
 
-- sssp / chain / global: B/C = 0.43× (500 pairs)
-- sssp / chain / decrease: B/C = 0.47× (500 pairs)
-- sssp / grid / global: B/C = 0.63× (500 pairs)
-- sssp / ring / global: B/C = 0.87× (500 pairs)
-- conn / components / delete: B/C = 0.97× (500 pairs)
-- sssp / ring / delete: B/C = 0.98× (500 pairs)
-- sssp / grid / delete: B/C = 0.98× (500 pairs)
-- conn / grid / delete: B/C = 0.99× (500 pairs)
-- sssp / chain / delete: B/C = 1.00× (500 pairs)
+- sssp / chain / global: B/C = 0.81× (500 pairs)
+- sssp / grid / global: B/C = 0.90× (500 pairs)
+- sssp / chain / decrease: B/C = 0.91× (500 pairs)
+- conn / hub / delete: B/C = 0.99× (500 pairs)
+- sssp / chain / delete: B/C = 0.99× (500 pairs)
+- conn / chain / delete: B/C = 0.99× (500 pairs)
+- sssp / hub / delete: B/C = 1.00× (500 pairs)
 
 #### Phase breakdown (stream family, median µs per scenario, `ring` workload)
 
 | Kind | Cohort | Method | branch | edits | commit | index | probes | materialize | drop |
 |---|---|---|---|---|---|---|---|---|---|
-| conn | delete | A | 4,734 | 3.60 | 0.00 | 2,213 | 0.40 | 14.2 | 1,992 |
-| conn | delete | B | 1.30 | 89.5 | 4.60 | 2,830 | 23.2 | 0.00 | 100 |
-| conn | delete | C | 1.40 | 88.3 | 4.80 | 2,774 | 21.5 | 0.00 | 99.2 |
-| conn | insert | A | 4,791 | 20.2 | 0.00 | 2,296 | 0.40 | 14.1 | 2,159 |
-| conn | insert | B | 1.40 | 99.3 | 4.80 | 2,958 | 24.7 | 0.10 | 106 |
-| conn | insert | C | 1.40 | 97.2 | 4.70 | 7.40 | 15.4 | 0.00 | 56.2 |
-| sssp | decrease | A | 2,447 | 2.30 | 0.00 | 6,981 | 0.50 | 27.1 | 1,265 |
-| sssp | decrease | B | 1.50 | 104 | 4.60 | 10,317 | 22.2 | 161 | 129 |
-| sssp | decrease | C | 1.60 | 105 | 4.60 | 40.8 | 10.9 | 12.2 | 85.5 |
-| sssp | delete | A | 2,446 | 1.50 | 0.00 | 6,989 | 0.50 | 27.4 | 1,263 |
-| sssp | delete | B | 1.40 | 106 | 4.60 | 10,357 | 22.1 | 152 | 129 |
-| sssp | delete | C | 1.60 | 107 | 4.50 | 10,529 | 22.6 | 158 | 134 |
-| sssp | global | A | 2,591 | 7.70 | 0.00 | 7,619 | 0.50 | 27.1 | 1,336 |
-| sssp | global | B | 1.40 | 115 | 4.60 | 11,139 | 22.2 | 2,155 | 140 |
-| sssp | global | C | 1.50 | 117 | 4.60 | 12,761 | 23.1 | 2,204 | 134 |
-| sssp | local | A | 3,199 | 6.50 | 0.00 | 7,200 | 0.60 | 28.7 | 1,691 |
-| sssp | local | B | 1.50 | 104 | 4.50 | 10,448 | 22.4 | 164 | 128 |
-| sssp | local | C | 1.60 | 106 | 4.60 | 54.9 | 10.8 | 18.1 | 85.2 |
-| sssp | mixed | A | 2,492 | 5.70 | 0.00 | 7,082 | 0.50 | 27.6 | 1,277 |
-| sssp | mixed | B | 1.50 | 113 | 8.70 | 10,329 | 22.1 | 154 | 130 |
-| sssp | mixed | C | 1.60 | 115 | 9.00 | 9,861 | 18.9 | 143 | 128 |
-| sssp | nonimproving | A | 3,336 | 9.10 | 0.00 | 7,271 | 0.60 | 30.3 | 1,749 |
-| sssp | nonimproving | B | 1.50 | 116 | 4.70 | 10,433 | 22.3 | 145 | 141 |
-| sssp | nonimproving | C | 1.60 | 116 | 5.10 | 8.10 | 10.7 | 0.40 | 84.5 |
+| conn | delete | A | 4,633 | 3.70 | 0.00 | 2,169 | 0.30 | 14.2 | 1,837 |
+| conn | delete | B | 1.30 | 88.8 | 4.40 | 3,088 | 22.8 | 0.00 | 95.4 |
+| conn | delete | C | 1.30 | 88.5 | 4.80 | 3,064 | 22.1 | 0.00 | 97.2 |
+| conn | insert | A | 4,761 | 20.3 | 0.00 | 2,265 | 0.40 | 13.9 | 2,025 |
+| conn | insert | B | 1.30 | 99.2 | 4.60 | 3,164 | 23.6 | 0.00 | 101 |
+| conn | insert | C | 1.40 | 95.9 | 4.50 | 7.70 | 14.6 | 0.00 | 54.9 |
+| sssp | decrease | A | 2,454 | 2.30 | 0.00 | 7,028 | 0.50 | 27.0 | 1,231 |
+| sssp | decrease | B | 1.50 | 105 | 4.40 | 10,801 | 21.0 | 161 | 131 |
+| sssp | decrease | C | 1.40 | 101 | 4.50 | 40.5 | 10.6 | 11.6 | 81.3 |
+| sssp | delete | A | 2,439 | 1.50 | 0.00 | 7,038 | 0.50 | 27.1 | 1,236 |
+| sssp | delete | B | 1.50 | 106 | 4.50 | 10,753 | 20.8 | 152 | 130 |
+| sssp | delete | C | 1.50 | 104 | 4.60 | 10,656 | 20.6 | 152 | 130 |
+| sssp | global | A | 2,470 | 7.40 | 0.00 | 7,729 | 0.40 | 26.5 | 1,272 |
+| sssp | global | B | 1.40 | 118 | 4.50 | 11,440 | 20.9 | 2,130 | 142 |
+| sssp | global | C | 1.40 | 114 | 4.60 | 8,686 | 20.5 | 2,063 | 129 |
+| sssp | local | A | 3,186 | 6.50 | 0.00 | 7,231 | 0.50 | 28.1 | 1,656 |
+| sssp | local | B | 1.50 | 105 | 4.40 | 10,912 | 21.1 | 164 | 128 |
+| sssp | local | C | 1.50 | 101 | 4.30 | 54.4 | 10.4 | 16.5 | 80.2 |
+| sssp | mixed | A | 2,426 | 5.40 | 0.00 | 7,069 | 0.40 | 26.7 | 1,230 |
+| sssp | mixed | B | 1.50 | 114 | 8.60 | 10,773 | 20.9 | 155 | 132 |
+| sssp | mixed | C | 1.50 | 110 | 8.70 | 10,057 | 16.1 | 145 | 120 |
+| sssp | nonimproving | A | 3,282 | 8.50 | 0.00 | 7,240 | 0.50 | 27.8 | 1,690 |
+| sssp | nonimproving | B | 1.50 | 117 | 4.80 | 10,893 | 21.1 | 145 | 137 |
+| sssp | nonimproving | C | 1.50 | 111 | 4.90 | 10.2 | 10.7 | 0.40 | 80.4 |
 
 #### Complete repeated workflow (stream family; one process = ingest + first index + every scenario's branch→probe, materialization and drop)
 
 | Kind | Workload | Scenarios | A total ms [range] | B total ms [range] | C total ms [range] | A/C | B/C | C one-time − A one-time ms | A − C per scenario µs | C ahead of A after |
 |---|---|---|---|---|---|---|---|---|---|---|
-| sssp | ring | 600 | 6,912.1 [6,906.2–8,206.4] | 6,982.7 [6,896.3–7,081.7] | 3,272.2 [3,237.5–8,094.9] | 2.11× | 2.13× | 92.0 | 6,216.1 | 15 scenarios |
-| sssp | grid | 600 | 5,647.0 [5,598.1–6,186.2] | 5,608.1 [5,587.1–5,763.6] | 3,223.6 [3,129.2–3,298.4] | 1.75× | 1.74× | 87.4 | 4,185.0 | 21 scenarios |
-| sssp | components | 600 | 2,730.7 [2,707.9–2,748.7] | 788.7 [723.8–819.2] | 371.1 [366.6–391.4] | 7.36× | 2.13× | 86.2 | 4,079.7 | 22 scenarios |
-| sssp | hub | 600 | 6,528.9 [6,394.2–7,016.5] | 7,014.3 [6,927.0–7,523.0] | 2,182.8 [2,118.6–2,359.8] | 2.99× | 3.21× | 117.4 | 7,454.5 | 16 scenarios |
-| sssp | chain | 600 | 7,155.7 [7,128.9–7,200.9] | 7,045.3 [6,968.9–7,179.9] | 7,018.7 [6,997.9–7,187.0] | 1.02× | 1.00× | 81.1 | 372.9 | 218 scenarios |
-| conn | ring | 200 | 1,844.7 [1,773.8–1,924.3] | 722.7 [711.7–772.4] | 410.4 [393.9–436.0] | 4.50× | 1.76× | 72.2 | 7,526.2 | 10 scenarios |
-| conn | grid | 200 | 1,425.7 [1,373.6–1,453.6] | 576.4 [540.0–606.8] | 321.0 [311.7–351.7] | 4.44× | 1.80× | 49.2 | 5,786.7 | 9 scenarios |
-| conn | components | 200 | 1,869.7 [1,760.8–2,871.0] | 729.7 [648.5–806.4] | 413.5 [411.8–469.6] | 4.52× | 1.76× | 74.6 | 7,646.6 | 10 scenarios |
-| conn | hub | 200 | 1,792.7 [1,717.9–3,875.9] | 873.4 [730.4–1,906.1] | 483.5 [434.4–1,187.1] | 3.71× | 1.81× | 85.8 | 6,991.1 | 13 scenarios |
-| conn | chain | 200 | 1,635.2 [1,600.9–3,514.4] | 562.1 [552.1–1,128.7] | 317.9 [312.4–621.0] | 5.14× | 1.77× | 68.8 | 6,920.2 | 10 scenarios |
+| sssp | ring | 600 | 6,942.5 [6,872.3–6,959.5] | 7,049.2 [6,965.5–7,396.4] | 2,914.7 [2,903.9–3,059.1] | 2.38× | 2.42× | 45.2 | 6,795.1 | 7 scenarios |
+| sssp | grid | 600 | 5,638.6 [5,588.0–5,780.2] | 5,667.2 [5,561.9–6,091.1] | 2,720.6 [2,713.1–2,800.2] | 2.07× | 2.08× | 42.8 | 4,937.6 | 9 scenarios |
+| sssp | components | 600 | 2,716.4 [2,673.6–2,761.2] | 688.1 [680.6–739.8] | 330.4 [325.5–346.1] | 8.22× | 2.08× | 43.7 | 4,049.7 | 11 scenarios |
+| sssp | hub | 600 | 6,559.1 [6,494.3–6,615.3] | 6,855.6 [6,803.7–6,928.3] | 2,077.0 [2,052.7–2,225.6] | 3.16× | 3.30× | 58.8 | 7,569.0 | 8 scenarios |
+| sssp | chain | 600 | 7,131.8 [7,098.3–7,181.0] | 7,105.3 [6,985.9–7,269.6] | 4,901.8 [4,842.4–4,926.8] | 1.45× | 1.45× | 39.5 | 3,781.8 | 11 scenarios |
+| conn | ring | 200 | 1,733.6 [1,674.7–1,915.5] | 706.0 [657.4–779.6] | 375.5 [372.8–432.6] | 4.62× | 1.88× | 33.5 | 6,962.6 | 5 scenarios |
+| conn | grid | 200 | 1,398.4 [1,360.1–1,414.7] | 553.8 [535.7–611.5] | 308.3 [287.0–329.6] | 4.54× | 1.80× | 25.4 | 5,577.2 | 5 scenarios |
+| conn | components | 200 | 1,797.8 [1,786.7–1,863.0] | 781.2 [653.1–808.5] | 374.3 [360.6–438.9] | 4.80× | 2.09× | 35.5 | 7,285.5 | 5 scenarios |
+| conn | hub | 200 | 1,780.3 [1,653.7–1,791.4] | 796.5 [709.1–851.6] | 442.8 [387.8–478.5] | 4.02× | 1.80× | 37.9 | 6,988.7 | 6 scenarios |
+| conn | chain | 200 | 1,642.3 [1,613.9–1,651.6] | 563.7 [536.3–566.9] | 289.0 [281.3–291.0] | 5.68× | 1.95× | 30.1 | 6,921.6 | 5 scenarios |
 
 The workflow mixes every cohort of the profile, including the adverse ones; "C ahead of A after" divides C's extra one-time cost (ingestion into the persistent structure and the first index) by its median per-scenario saving over A.
 
@@ -273,40 +299,314 @@ Share of a branch's persistent objects that are the very same allocation as in t
 
 | Kind | Workload | Method | ingest µs | first index µs | base live bytes | stream peak RSS | retain peak RSS | retained bytes/sibling (siblings) | max live bytes left after drop |
 |---|---|---|---|---|---|---|---|---|---|
-| sssp | ring | A | 5,521 | 7,676 | 7.6 MiB | 46.2 MiB | 730.7 MiB | 6.1 MiB (100) | 213.3 KiB |
-| sssp | ring | B | 92,759 | 12,135 | 15.1 MiB | 72.7 MiB | 144.7 MiB | 894.3 KiB (100) | 283.6 KiB |
-| sssp | ring | C | 93,734 | 11,519 | 15.1 MiB | 72.7 MiB | 141.9 MiB | 317.3 KiB (100) | 289.1 KiB |
-| sssp | grid | A | 5,221 | 5,046 | 7.4 MiB | 45.2 MiB | 718.9 MiB | 6.0 MiB (100) | 213.3 KiB |
-| sssp | grid | B | 85,355 | 9,248 | 14.9 MiB | 71.3 MiB | 146.4 MiB | 890.4 KiB (100) | 283.6 KiB |
-| sssp | grid | C | 86,688 | 8,919 | 14.9 MiB | 71.3 MiB | 145.1 MiB | 291.1 KiB (100) | 289.1 KiB |
-| sssp | components | A | 5,444 | 711 | 7.6 MiB | 46.2 MiB | 730.5 MiB | 6.1 MiB (100) | 213.3 KiB |
-| sssp | components | B | 100,132 | 1,614 | 14.3 MiB | 72.7 MiB | 72.7 MiB | 156.2 KiB (100) | 283.6 KiB |
-| sssp | components | C | 90,676 | 1,488 | 14.3 MiB | 72.7 MiB | 72.7 MiB | 99.0 KiB (100) | 289.1 KiB |
-| sssp | hub | A | 5,143 | 7,411 | 7.6 MiB | 47.6 MiB | 735.5 MiB | 6.1 MiB (100) | 213.3 KiB |
-| sssp | hub | B | 105,774 | 11,739 | 15.1 MiB | 72.5 MiB | 159.3 MiB | 996.0 KiB (100) | 283.6 KiB |
-| sssp | hub | C | 115,173 | 12,587 | 15.1 MiB | 72.5 MiB | 154.1 MiB | 407.4 KiB (100) | 289.1 KiB |
-| sssp | chain | A | 5,689 | 7,564 | 7.4 MiB | 44.3 MiB | 714.1 MiB | 6.0 MiB (100) | 213.3 KiB |
-| sssp | chain | B | 82,740 | 10,642 | 14.8 MiB | 70.9 MiB | 144.2 MiB | 880.5 KiB (100) | 283.6 KiB |
-| sssp | chain | C | 83,752 | 10,379 | 14.8 MiB | 70.9 MiB | 146.9 MiB | 734.0 KiB (100) | 289.1 KiB |
-| conn | ring | A | 11,436 | 2,380 | 13.8 MiB | 66.1 MiB | 1.2 GiB | 10.5 MiB (100) | 211.1 KiB |
-| conn | ring | B | 85,654 | 3,459 | 13.6 MiB | 82.4 MiB | 109.7 MiB | 510.0 KiB (100) | 217.2 KiB |
-| conn | ring | C | 82,108 | 3,301 | 13.6 MiB | 82.5 MiB | 109.1 MiB | 295.4 KiB (100) | 222.7 KiB |
-| conn | grid | A | 7,470 | 1,809 | 9.2 MiB | 48.8 MiB | 838.1 MiB | 7.2 MiB (100) | 211.1 KiB |
-| conn | grid | B | 57,479 | 2,596 | 11.1 MiB | 60.2 MiB | 98.1 MiB | 504.2 KiB (100) | 217.2 KiB |
-| conn | grid | C | 56,044 | 2,480 | 11.1 MiB | 60.2 MiB | 97.7 MiB | 289.6 KiB (100) | 222.7 KiB |
-| conn | components | A | 12,133 | 2,471 | 13.8 MiB | 65.2 MiB | 1.2 GiB | 10.5 MiB (100) | 211.1 KiB |
-| conn | components | B | 89,205 | 3,649 | 13.6 MiB | 82.3 MiB | 109.5 MiB | 510.2 KiB (100) | 217.2 KiB |
-| conn | components | C | 86,044 | 3,226 | 13.6 MiB | 82.3 MiB | 109.1 MiB | 298.6 KiB (100) | 222.7 KiB |
-| conn | hub | A | 12,016 | 2,413 | 11.9 MiB | 63.0 MiB | 1.0 GiB | 9.2 MiB (100) | 211.1 KiB |
-| conn | hub | B | 85,947 | 4,102 | 12.6 MiB | 76.5 MiB | 112.6 MiB | 540.6 KiB (100) | 217.2 KiB |
-| conn | hub | C | 95,684 | 4,797 | 12.6 MiB | 76.5 MiB | 112.7 MiB | 326.0 KiB (100) | 222.7 KiB |
-| conn | chain | A | 10,660 | 1,671 | 13.3 MiB | 64.1 MiB | 1.1 GiB | 10.2 MiB (100) | 211.1 KiB |
-| conn | chain | B | 75,589 | 2,115 | 13.4 MiB | 79.7 MiB | 108.6 MiB | 503.9 KiB (100) | 217.2 KiB |
-| conn | chain | C | 78,887 | 2,274 | 13.4 MiB | 79.7 MiB | 106.5 MiB | 289.3 KiB (100) | 222.7 KiB |
+| sssp | ring | A | 5,395 | 7,404 | 7.6 MiB | 46.2 MiB | 730.8 MiB | 6.1 MiB (100) | 213.3 KiB |
+| sssp | ring | B | 47,785 | 11,496 | 15.1 MiB | 74.2 MiB | 145.6 MiB | 894.9 KiB (100) | 347.9 KiB |
+| sssp | ring | C | 46,867 | 11,351 | 15.1 MiB | 74.2 MiB | 141.5 MiB | 318.0 KiB (100) | 353.4 KiB |
+| sssp | grid | A | 5,197 | 5,087 | 7.4 MiB | 45.0 MiB | 718.9 MiB | 6.0 MiB (100) | 213.3 KiB |
+| sssp | grid | B | 45,545 | 9,147 | 14.9 MiB | 72.5 MiB | 144.9 MiB | 891.0 KiB (100) | 347.9 KiB |
+| sssp | grid | C | 44,385 | 8,695 | 14.9 MiB | 72.5 MiB | 145.7 MiB | 291.7 KiB (100) | 353.4 KiB |
+| sssp | components | A | 5,354 | 692 | 7.6 MiB | 45.9 MiB | 730.8 MiB | 6.1 MiB (100) | 213.3 KiB |
+| sssp | components | B | 49,928 | 1,359 | 14.3 MiB | 74.3 MiB | 74.3 MiB | 156.8 KiB (100) | 347.9 KiB |
+| sssp | components | C | 48,392 | 1,256 | 14.3 MiB | 74.2 MiB | 74.3 MiB | 99.6 KiB (100) | 353.4 KiB |
+| sssp | hub | A | 4,968 | 7,457 | 7.6 MiB | 47.3 MiB | 735.4 MiB | 6.1 MiB (100) | 213.3 KiB |
+| sssp | hub | B | 53,918 | 10,460 | 15.1 MiB | 74.4 MiB | 159.5 MiB | 996.6 KiB (100) | 347.9 KiB |
+| sssp | hub | C | 59,000 | 12,151 | 15.1 MiB | 74.2 MiB | 155.2 MiB | 408.1 KiB (100) | 353.4 KiB |
+| sssp | chain | A | 5,436 | 7,609 | 7.4 MiB | 44.5 MiB | 713.7 MiB | 6.0 MiB (100) | 213.3 KiB |
+| sssp | chain | B | 43,558 | 10,280 | 14.8 MiB | 71.9 MiB | 145.3 MiB | 881.2 KiB (100) | 347.9 KiB |
+| sssp | chain | C | 42,426 | 10,140 | 14.8 MiB | 72.1 MiB | 147.8 MiB | 734.6 KiB (100) | 353.4 KiB |
+| conn | ring | A | 11,508 | 2,454 | 13.8 MiB | 65.9 MiB | 1.2 GiB | 10.5 MiB (100) | 211.1 KiB |
+| conn | ring | B | 44,609 | 3,334 | 13.8 MiB | 85.1 MiB | 109.8 MiB | 510.1 KiB (100) | 217.2 KiB |
+| conn | ring | C | 44,407 | 3,214 | 13.8 MiB | 85.1 MiB | 109.5 MiB | 295.4 KiB (100) | 222.7 KiB |
+| conn | grid | A | 7,402 | 1,776 | 9.2 MiB | 48.6 MiB | 838.0 MiB | 7.2 MiB (100) | 211.1 KiB |
+| conn | grid | B | 32,293 | 2,898 | 11.3 MiB | 62.5 MiB | 98.6 MiB | 504.2 KiB (100) | 217.2 KiB |
+| conn | grid | C | 31,449 | 2,774 | 11.3 MiB | 62.5 MiB | 97.5 MiB | 289.6 KiB (100) | 222.7 KiB |
+| conn | components | A | 11,031 | 2,366 | 13.8 MiB | 65.5 MiB | 1.2 GiB | 10.5 MiB (100) | 211.1 KiB |
+| conn | components | B | 47,824 | 3,836 | 13.8 MiB | 85.2 MiB | 110.1 MiB | 510.2 KiB (100) | 217.2 KiB |
+| conn | components | C | 44,926 | 3,310 | 13.8 MiB | 85.2 MiB | 109.6 MiB | 298.7 KiB (100) | 222.7 KiB |
+| conn | hub | A | 11,955 | 2,463 | 11.9 MiB | 62.3 MiB | 1.0 GiB | 9.2 MiB (100) | 211.1 KiB |
+| conn | hub | B | 46,564 | 4,168 | 12.8 MiB | 79.5 MiB | 112.7 MiB | 540.7 KiB (100) | 217.2 KiB |
+| conn | hub | C | 48,373 | 3,834 | 12.8 MiB | 79.5 MiB | 112.5 MiB | 326.0 KiB (100) | 222.7 KiB |
+| conn | chain | A | 10,000 | 1,540 | 13.3 MiB | 64.4 MiB | 1.1 GiB | 10.2 MiB (100) | 211.1 KiB |
+| conn | chain | B | 38,978 | 2,340 | 13.6 MiB | 82.3 MiB | 108.7 MiB | 503.9 KiB (100) | 217.2 KiB |
+| conn | chain | C | 39,366 | 2,286 | 13.6 MiB | 82.3 MiB | 107.1 MiB | 289.3 KiB (100) | 222.7 KiB |
 
 Live bytes are allocator-requested sizes from a counting allocator in the benchmark binary (allocator overhead and caching excluded); peak RSS is physical memory reported by the OS and includes allocator caches, so the two are not interchangeable.
 
 <!-- BENCH standard:END -->
+
+The dynamic-policy run repeats the stream family with method C advancing under
+`policy="dynamic"`; methods A and B do not depend on the policy and were measured again in the
+same run, so the ratios are paired as above.
+
+<!-- BENCH standard-dynamic:START -->
+### Run `standard-20261221-dynamic` — profile `standard`, method C policy `dynamic`
+
+- Platform: Windows-11-10.0.26300-SP0, Intel64 Family 6 Model 151 Stepping 2, GenuineIntel, 20 logical CPUs; toolchain: 1.100.1-x86_64-pc-windows-gnu (MSVC C++ build tools unavailable); MinGW binutils: C:\Users\oaz77\.choosenim\toolchains\mingw64\bin; generator seed 20261220; release profile: codegen-units=1, lto=thin, debug=line-tables-only (crates/chronograph-bench/Cargo.toml).
+- Processes: 180 (1 warm-up + 5 measured repetitions × methods A/B/C × workloads × families × kinds), method order rotated per repetition. Verification: `all` vertices per scenario against an independent oracle, outside timed blocks (0 mismatches required). Peak RSS: PeakWorkingSetSize (K32GetProcessMemoryInfo on the child handle after exit).
+- Times are microseconds (median across process repetitions, [min–max] of the per-process medians); p95 pools all measured scenarios (n). branch→probe = branch + edits + commit(s) + index + 64 probe queries.
+
+#### Predeclared tests
+
+| Test | Measured | Result |
+|---|---|---|
+| local cohort qualifies (>=90% of scenarios improve >=1 and <=1% of distances) | 2500/2500 = 100.0% | PASS |
+| median paired branch-to-probe B/C >= 2.0 (ring, local) | 63.12 over 500 pairs | PASS |
+| median paired branch-to-probe B/C >= 2.0 (grid, local) | 54.44 over 500 pairs | PASS |
+| median paired branch-to-probe B/C >= 2.0 (components, local) | 11.60 over 500 pairs | PASS |
+| median paired branch-to-probe B/C >= 2.0 (hub, local) | 60.65 over 500 pairs | PASS |
+| median paired branch-to-probe B/C >= 2.0 (chain, local) | 227.38 over 500 pairs | PASS |
+
+#### Shortest paths (directed): branch→probe per scenario (stream family)
+
+| Workload | Cohort | Affected (median / max) | A median [range] | B median [range] | C median [range] | C p95 (n) | C modes | B/C paired | A/B paired |
+|---|---|---|---|---|---|---|---|---|---|
+| ring | decrease | 0.118% / 21.406% | 9,496 [9,451–9,562] | 10,709 [10,628–10,840] | 160 [157–171] | 521 (500) | incremental 500 | 66.48× | 0.89× |
+| ring | delete | 0.051% / 19.846% | 9,469 [9,367–9,582] | 10,642 [10,489–10,923] | 159 [156–168] | 305 (500) | incremental 500 | 67.23× | 0.88× |
+| ring | global | 71.998% / 92.692% | 10,400 [10,316–10,503] | 11,413 [11,282–11,706] | 8,750 [8,686–9,182] | 10,992 (500) | incremental 500 | 1.33× | 0.90× |
+| ring | local | 0.191% / 0.314% | 10,418 [10,324–10,661] | 10,716 [10,629–10,948] | 171 [167–194] | 227 (500) | incremental 500 | 63.12× | 0.97× |
+| ring | mixed | 0.077% / 2.720% | 9,461 [9,408–9,597] | 10,628 [10,573–10,908] | 164 [161–175] | 208 (500) | incremental 500 | 65.40× | 0.88× |
+| ring | nonimproving | 0.000% / 0.000% | 10,533 [10,429–10,750] | 10,720 [10,678–10,866] | 137 [136–151] | 164 (500) | incremental 500 | 77.79× | 0.98× |
+| grid | decrease | 0.257% / 42.530% | 7,318 [7,198–7,521] | 8,321 [8,167–8,471] | 152 [143–156] | 1,466 (500) | incremental 500 | 56.56× | 0.88× |
+| grid | delete | 0.080% / 70.954% | 7,217 [7,215–7,300] | 8,325 [8,209–8,567] | 150 [144–160] | 2,796 (500) | incremental 490, rebuild 10 | 54.51× | 0.87× |
+| grid | global | 97.824% / 99.992% | 8,278 [8,261–8,449] | 8,512 [8,491–8,686] | 9,926 [9,797–10,065] | 11,584 (500) | incremental 500 | 0.86× | 0.97× |
+| grid | local | 0.194% / 0.296% | 8,227 [8,178–8,264] | 8,277 [8,146–8,405] | 154 [151–154] | 183 (500) | incremental 500 | 54.44× | 0.99× |
+| grid | mixed | 0.082% / 11.342% | 7,300 [7,253–7,420] | 8,296 [8,241–8,357] | 142 [140–145] | 255 (500) | incremental 500 | 58.60× | 0.89× |
+| grid | nonimproving | 0.000% / 0.000% | 8,334 [8,257–8,558] | 8,269 [8,222–8,364] | 127 [124–128] | 150 (500) | incremental 500 | 66.16× | 1.01× |
+| components | decrease | 0.002% / 0.640% | 2,863 [2,844–2,948] | 927 [919–989] | 96.9 [94.0–102] | 132 (500) | incremental 500 | 9.78× | 3.03× |
+| components | delete | 0.008% / 2.466% | 2,879 [2,834–2,906] | 935 [926–960] | 99.4 [98.0–108] | 151 (500) | incremental 500 | 9.42× | 3.07× |
+| components | global | 3.792% / 5.480% | 3,297 [2,998–3,574] | 972 [933–996] | 521 [483–528] | 715 (500) | incremental 500 | 1.91× | 3.22× |
+| components | local | 0.189% / 0.298% | 3,709 [3,685–3,863] | 898 [880–976] | 78.0 [74.8–88.2] | 124 (500) | incremental 500 | 11.60× | 4.18× |
+| components | mixed | 0.064% / 0.114% | 2,892 [2,827–3,213] | 955 [920–972] | 107 [105–115] | 146 (500) | incremental 500 | 8.71× | 3.10× |
+| components | nonimproving | 0.000% / 0.000% | 3,817 [3,785–3,881] | 953 [940–1,075] | 105 [101–110] | 139 (500) | incremental 500 | 9.31× | 3.93× |
+| hub | decrease | 0.012% / 5.858% | 9,029 [8,949–9,088] | 10,567 [10,471–10,613] | 147 [146–150] | 187 (500) | incremental 500 | 71.52× | 0.86× |
+| hub | delete | 0.012% / 1.822% | 9,048 [8,922–9,090] | 10,630 [10,306–10,962] | 153 [152–158] | 188 (500) | incremental 500 | 68.67× | 0.86× |
+| hub | global | 10.109% / 52.952% | 9,158 [9,066–9,475] | 10,739 [10,637–10,818] | 2,209 [2,119–2,258] | 5,722 (500) | incremental 500 | 5.03× | 0.86× |
+| hub | local | 0.064% / 0.074% | 9,368 [9,003–9,531] | 10,657 [10,312–10,749] | 174 [173–175] | 205 (500) | incremental 500 | 60.65× | 0.88× |
+| hub | mixed | 0.024% / 0.032% | 8,981 [8,934–9,152] | 10,642 [10,282–10,884] | 169 [166–170] | 196 (500) | incremental 500 | 63.04× | 0.85× |
+| hub | nonimproving | 0.000% / 0.000% | 10,147 [10,059–10,189] | 10,661 [10,636–10,858] | 134 [133–136] | 155 (500) | incremental 500 | 79.93× | 0.95× |
+| chain | decrease | 97.282% / 99.974% | 10,017 [9,902–10,114] | 10,016 [9,858–10,112] | 10,972 [10,933–11,082] | 12,426 (500) | incremental 500 | 0.91× | 1.00× |
+| chain | delete | 90.654% / 99.956% | 9,915 [9,760–10,034] | 9,955 [9,872–10,048] | 11,283 [11,242–11,319] | 12,432 (500) | incremental 15, rebuild 485 | 0.88× | 0.99× |
+| chain | global | 99.674% / 99.996% | 10,329 [10,308–10,573] | 10,124 [10,110–10,196] | 12,607 [12,569–12,650] | 13,495 (500) | incremental 500 | 0.81× | 1.01× |
+| chain | local | 0.032% / 0.032% | 10,752 [10,703–10,780] | 9,859 [9,819–9,980] | 43.4 [42.5–44.2] | 53.3 (500) | incremental 500 | 227.38× | 1.09× |
+| chain | mixed | 38.222% / 98.948% | 10,036 [9,938–10,120] | 9,995 [9,943–10,092] | 1,900 [1,811–1,919] | 7,091 (500) | incremental 480, rebuild 20 | 5.41× | 1.00× |
+| chain | nonimproving | 0.000% / 0.000% | 11,108 [11,025–11,141] | 10,165 [10,073–10,420] | 129 [129–132] | 153 (500) | incremental 500 | 78.25× | 1.09× |
+
+#### Connectivity (undirected): branch→probe per scenario (stream family)
+
+| Workload | Cohort | Affected (median / max) | A median [range] | B median [range] | C median [range] | C p95 (n) | C modes | B/C paired | A/B paired |
+|---|---|---|---|---|---|---|---|---|---|
+| ring | delete | n/a | 6,657 [6,640–6,829] | 2,999 [2,856–3,080] | 402 [397–408] | 498 (500) | incremental 500 | 7.44× | 2.18× |
+| ring | insert | n/a | 7,019 [6,805–7,144] | 3,164 [3,091–3,227] | 120 [119–125] | 159 (500) | incremental 500 | 26.22× | 2.18× |
+| grid | delete | n/a | 5,142 [4,967–5,220] | 2,334 [2,283–2,374] | 133 [130–137] | 163 (500) | incremental 500 | 17.55× | 2.22× |
+| grid | insert | n/a | 5,229 [5,172–5,303] | 2,482 [2,364–2,560] | 110 [101–113] | 156 (500) | incremental 500 | 22.90× | 2.13× |
+| components | delete | n/a | 6,570 [6,499–6,716] | 2,838 [2,734–2,977] | 358 [351–370] | 422 (500) | incremental 500 | 8.01× | 2.21× |
+| components | insert | n/a | 7,058 [6,862–7,179] | 2,985 [2,893–3,033] | 129 [122–129] | 163 (500) | incremental 500 | 23.62× | 2.35× |
+| hub | delete | n/a | 6,148 [5,736–6,511] | 3,403 [3,079–3,493] | 1,765 [1,753–1,792] | 2,031 (500) | incremental 500 | 1.90× | 1.84× |
+| hub | insert | n/a | 7,032 [6,927–7,264] | 3,353 [3,189–3,405] | 124 [117–131] | 151 (500) | incremental 500 | 27.00× | 2.13× |
+| chain | delete | n/a | 5,934 [5,762–6,034] | 2,108 [2,076–2,156] | 143 [139–144] | 172 (500) | incremental 500 | 15.00× | 2.78× |
+| chain | insert | n/a | 6,345 [6,241–6,569] | 2,587 [2,528–2,606] | 116 [112–124] | 154 (500) | incremental 500 | 22.52× | 2.42× |
+
+#### Adverse cases (C slower than a fresh build B, median paired ratio < 1)
+
+- sssp / chain / global: B/C = 0.81× (500 pairs)
+- sssp / grid / global: B/C = 0.86× (500 pairs)
+- sssp / chain / delete: B/C = 0.88× (500 pairs)
+- sssp / chain / decrease: B/C = 0.91× (500 pairs)
+
+#### Phase breakdown (stream family, median µs per scenario, `ring` workload)
+
+| Kind | Cohort | Method | branch | edits | commit | index | probes | materialize | drop |
+|---|---|---|---|---|---|---|---|---|---|
+| conn | delete | A | 4,574 | 3.50 | 0.00 | 2,090 | 0.35 | 14.0 | 1,820 |
+| conn | delete | B | 1.30 | 85.4 | 4.40 | 2,874 | 21.3 | 0.00 | 92.3 |
+| conn | delete | C | 1.30 | 84.0 | 4.10 | 301 | 14.0 | 0.00 | 49.0 |
+| conn | insert | A | 4,720 | 19.4 | 0.00 | 2,179 | 0.40 | 13.9 | 2,034 |
+| conn | insert | B | 1.40 | 96.6 | 4.60 | 3,030 | 23.6 | 0.00 | 99.5 |
+| conn | insert | C | 1.40 | 93.5 | 4.40 | 8.20 | 13.6 | 0.00 | 53.5 |
+| sssp | decrease | A | 2,435 | 2.20 | 0.00 | 7,018 | 0.40 | 26.8 | 1,232 |
+| sssp | decrease | B | 1.50 | 102 | 4.50 | 10,581 | 21.0 | 160 | 130 |
+| sssp | decrease | C | 1.50 | 102 | 4.70 | 39.6 | 10.8 | 10.8 | 81.1 |
+| sssp | delete | A | 2,425 | 1.50 | 0.00 | 7,007 | 0.40 | 26.8 | 1,229 |
+| sssp | delete | B | 1.50 | 102 | 4.50 | 10,554 | 20.6 | 152 | 128 |
+| sssp | delete | C | 1.50 | 102 | 4.70 | 38.0 | 10.7 | 5.80 | 79.0 |
+| sssp | global | A | 2,534 | 7.60 | 0.00 | 7,740 | 0.40 | 26.4 | 1,290 |
+| sssp | global | B | 1.50 | 113 | 4.50 | 11,310 | 20.7 | 2,130 | 139 |
+| sssp | global | C | 1.50 | 114 | 4.80 | 8,675 | 20.9 | 2,055 | 130 |
+| sssp | local | A | 3,170 | 6.50 | 0.00 | 7,272 | 0.50 | 27.9 | 1,649 |
+| sssp | local | B | 1.50 | 101 | 4.40 | 10,632 | 20.7 | 165 | 125 |
+| sssp | local | C | 1.50 | 101 | 4.40 | 54.5 | 10.6 | 16.0 | 80.9 |
+| sssp | mixed | A | 2,420 | 5.50 | 0.00 | 7,019 | 0.40 | 26.6 | 1,232 |
+| sssp | mixed | B | 1.50 | 110 | 8.30 | 10,577 | 20.9 | 154 | 130 |
+| sssp | mixed | C | 1.50 | 110 | 8.70 | 32.8 | 10.7 | 8.50 | 81.2 |
+| sssp | nonimproving | A | 3,251 | 8.30 | 0.00 | 7,252 | 0.50 | 27.7 | 1,684 |
+| sssp | nonimproving | B | 1.50 | 112 | 4.90 | 10,597 | 20.7 | 144 | 134 |
+| sssp | nonimproving | C | 1.50 | 111 | 4.70 | 9.90 | 10.8 | 0.40 | 80.8 |
+
+#### Complete repeated workflow (stream family; one process = ingest + first index + every scenario's branch→probe, materialization and drop)
+
+| Kind | Workload | Scenarios | A total ms [range] | B total ms [range] | C total ms [range] | A/C | B/C | C one-time − A one-time ms | A − C per scenario µs | C ahead of A after |
+|---|---|---|---|---|---|---|---|---|---|---|
+| sssp | ring | 600 | 6,923.4 [6,909.2–6,951.9] | 7,025.6 [6,974.6–7,103.5] | 1,259.1 [1,248.9–1,366.3] | 5.50× | 5.58× | 44.1 | 9,514.5 | 5 scenarios |
+| sssp | grid | 600 | 5,624.1 [5,557.3–5,656.5] | 5,614.7 [5,558.6–5,620.6] | 1,513.3 [1,507.5–1,533.9] | 3.72× | 3.71× | 44.4 | 6,920.6 | 7 scenarios |
+| sssp | components | 600 | 2,687.8 [2,661.6–2,758.5] | 681.9 [677.7–694.6] | 195.4 [193.7–203.3] | 13.76× | 3.49× | 42.5 | 4,224.5 | 11 scenarios |
+| sssp | hub | 600 | 6,502.4 [6,450.1–6,583.9] | 6,790.0 [6,736.9–6,903.0] | 515.3 [510.9–522.1] | 12.62× | 13.18× | 54.2 | 10,069.7 | 6 scenarios |
+| sssp | chain | 600 | 7,148.7 [7,129.3–7,194.3] | 7,063.5 [7,048.1–7,158.9] | 4,643.2 [4,602.2–4,735.7] | 1.54× | 1.52× | 40.0 | 4,242.5 | 10 scenarios |
+| conn | ring | 200 | 1,765.8 [1,718.2–1,793.6] | 693.7 [671.8–698.6] | 113.1 [108.3–114.0] | 15.61× | 6.13× | 33.1 | 8,441.4 | 4 scenarios |
+| conn | grid | 200 | 1,351.5 [1,319.7–1,396.0] | 540.6 [522.4–550.6] | 67.2 [66.5–70.0] | 20.11× | 8.04× | 23.9 | 6,539.6 | 4 scenarios |
+| conn | components | 200 | 1,762.5 [1,717.7–1,784.3] | 671.6 [639.3–682.9] | 107.3 [104.1–115.8] | 16.42× | 6.26× | 33.5 | 8,441.8 | 4 scenarios |
+| conn | hub | 200 | 1,667.1 [1,637.4–1,784.0] | 766.6 [703.8–774.5] | 250.6 [245.6–252.5] | 6.65× | 3.06× | 35.2 | 7,265.6 | 5 scenarios |
+| conn | chain | 200 | 1,622.2 [1,559.3–1,668.2] | 543.9 [532.7–547.2] | 77.3 [75.3–96.0] | 20.99× | 7.04× | 30.1 | 7,873.4 | 4 scenarios |
+
+The workflow mixes every cohort of the profile, including the adverse ones; "C ahead of A after" divides C's extra one-time cost (ingestion into the persistent structure and the first index) by its median per-scenario saving over A.
+
+#### Logical sharing with the baseline (retain family, first three branches of every cohort)
+
+Share of a branch's persistent objects that are the very same allocation as in the baseline version (pointer identity), so they are stored once. Method A copies everything. Index leaves are the shortest-path label trie: B builds a new one for every branch, C shares all labels that did not change.
+
+| Kind | Workload | Method | samples | graph trie leaves (median / min) | adjacency buckets (median / min) | index leaves (median / min) |
+|---|---|---|---|---|---|---|
+
+#### One-time costs and memory (median across processes)
+
+| Kind | Workload | Method | ingest µs | first index µs | base live bytes | stream peak RSS | retain peak RSS | retained bytes/sibling (siblings) | max live bytes left after drop |
+|---|---|---|---|---|---|---|---|---|---|
+| sssp | ring | A | 5,445 | 7,714 | 7.6 MiB | 45.9 MiB | n/a | n/a | 213.3 KiB |
+| sssp | ring | B | 49,242 | 11,230 | 15.1 MiB | 74.2 MiB | n/a | n/a | 347.9 KiB |
+| sssp | ring | C | 46,482 | 10,911 | 15.1 MiB | 74.2 MiB | n/a | n/a | 348.5 KiB |
+| sssp | grid | A | 5,307 | 5,080 | 7.4 MiB | 45.1 MiB | n/a | n/a | 213.3 KiB |
+| sssp | grid | B | 45,938 | 9,387 | 14.9 MiB | 72.5 MiB | n/a | n/a | 347.9 KiB |
+| sssp | grid | C | 46,380 | 8,565 | 14.9 MiB | 72.5 MiB | n/a | n/a | 348.7 KiB |
+| sssp | components | A | 5,574 | 747 | 7.6 MiB | 46.4 MiB | n/a | n/a | 213.3 KiB |
+| sssp | components | B | 48,128 | 1,171 | 14.3 MiB | 74.3 MiB | n/a | n/a | 347.9 KiB |
+| sssp | components | C | 47,652 | 1,169 | 14.3 MiB | 74.3 MiB | n/a | n/a | 348.5 KiB |
+| sssp | hub | A | 4,980 | 7,361 | 7.6 MiB | 47.5 MiB | n/a | n/a | 213.3 KiB |
+| sssp | hub | B | 54,210 | 10,399 | 15.1 MiB | 74.4 MiB | n/a | n/a | 347.9 KiB |
+| sssp | hub | C | 55,848 | 10,870 | 15.1 MiB | 74.3 MiB | n/a | n/a | 348.5 KiB |
+| sssp | chain | A | 5,478 | 7,712 | 7.4 MiB | 44.1 MiB | n/a | n/a | 213.3 KiB |
+| sssp | chain | B | 42,402 | 10,197 | 14.8 MiB | 72.2 MiB | n/a | n/a | 347.9 KiB |
+| sssp | chain | C | 42,952 | 10,213 | 14.8 MiB | 71.9 MiB | n/a | n/a | 356.2 KiB |
+| conn | ring | A | 11,132 | 2,465 | 13.8 MiB | 65.9 MiB | n/a | n/a | 211.1 KiB |
+| conn | ring | B | 42,610 | 3,301 | 13.8 MiB | 85.1 MiB | n/a | n/a | 215.7 KiB |
+| conn | ring | C | 43,148 | 3,436 | 13.8 MiB | 85.1 MiB | n/a | n/a | 216.3 KiB |
+| conn | grid | A | 7,509 | 1,764 | 9.2 MiB | 48.7 MiB | n/a | n/a | 211.1 KiB |
+| conn | grid | B | 31,131 | 2,614 | 11.3 MiB | 62.5 MiB | n/a | n/a | 215.7 KiB |
+| conn | grid | C | 30,784 | 2,572 | 11.3 MiB | 62.5 MiB | n/a | n/a | 216.3 KiB |
+| conn | components | A | 11,655 | 2,350 | 13.8 MiB | 65.9 MiB | n/a | n/a | 211.1 KiB |
+| conn | components | B | 42,764 | 3,248 | 13.8 MiB | 85.2 MiB | n/a | n/a | 215.7 KiB |
+| conn | components | C | 44,242 | 3,260 | 13.8 MiB | 85.2 MiB | n/a | n/a | 216.3 KiB |
+| conn | hub | A | 11,937 | 2,444 | 11.9 MiB | 62.4 MiB | n/a | n/a | 211.1 KiB |
+| conn | hub | B | 45,119 | 3,580 | 12.8 MiB | 79.6 MiB | n/a | n/a | 215.7 KiB |
+| conn | hub | C | 46,092 | 3,598 | 12.8 MiB | 79.6 MiB | n/a | n/a | 216.3 KiB |
+| conn | chain | A | 10,290 | 1,779 | 13.3 MiB | 64.4 MiB | n/a | n/a | 211.1 KiB |
+| conn | chain | B | 38,363 | 2,348 | 13.6 MiB | 82.3 MiB | n/a | n/a | 215.7 KiB |
+| conn | chain | C | 39,791 | 2,375 | 13.6 MiB | 82.3 MiB | n/a | n/a | 216.3 KiB |
+
+Live bytes are allocator-requested sizes from a counting allocator in the benchmark binary (allocator overhead and caching excluded); peak RSS is physical memory reported by the OS and includes allocator caches, so the two are not interchangeable.
+
+<!-- BENCH standard-dynamic:END -->
+
+<!-- BENCH compare-0.2:START -->
+### 0.1 → 0.2: `standard-20261220-opt` → `standard-20261221` (profile `standard`)
+
+Same generator, seeds, profile, harness flags and machine; the library changed from 0.1 after the kernel optimization to 0.2.0 with the default conservative policy. Method A does not use the library, so its ratio measures run-to-run drift. Ratios are after/before of the median branch→probe time (lower is faster); geometric mean and range over all workload × cohort cells of the stream family.
+
+| Kind | Method | cells | geometric mean after/before | min | max |
+|---|---|---|---|---|---|
+| conn | A | 10 | 0.99× | 0.96× | 1.02× |
+| conn | B | 10 | 1.04× | 0.88× | 1.21× |
+| conn | C | 10 | 1.00× | 0.93× | 1.06× |
+| sssp | A | 30 | 1.00× | 0.96× | 1.04× |
+| sssp | B | 30 | 1.01× | 0.95× | 1.04× |
+| sssp | C | 30 | 0.91× | 0.52× | 1.11× |
+
+Shortest paths, median branch→probe µs before → after (stream family):
+
+| Workload | Cohort | A | B | C | B/C paired before → after | A/B paired before → after |
+|---|---|---|---|---|---|---|
+| chain | decrease | 9,941 → 9,883 | 9,780 → 9,964 | 21,017 → 10,966 | 0.47× → 0.91× | 1.01× → 0.99× |
+| chain | delete | 9,920 → 9,871 | 9,761 → 9,939 | 9,882 → 10,004 | 1.00× → 0.99× | 1.01× → 0.99× |
+| chain | global | 10,452 → 10,355 | 10,020 → 10,253 | 23,526 → 12,632 | 0.43× → 0.81× | 1.03× → 1.01× |
+| chain | local | 10,736 → 10,673 | 9,782 → 9,892 | 44.2 → 45.0 | 223.07× → 219.63× | 1.10× → 1.08× |
+| chain | mixed | 10,059 → 9,927 | 9,814 → 9,968 | 6,158 → 3,305 | 1.63× → 3.03× | 1.02× → 1.00× |
+| chain | nonimproving | 11,041 → 11,102 | 9,941 → 10,147 | 133 → 133 | 75.76× → 77.25× | 1.10× → 1.09× |
+| components | decrease | 2,886 → 2,921 | 962 → 981 | 98.3 → 98.0 | 10.12× → 9.88× | 2.93× → 2.99× |
+| components | delete | 2,950 → 2,928 | 990 → 984 | 964 → 971 | 1.01× → 1.00× | 3.00× → 2.97× |
+| components | global | 3,090 → 3,129 | 990 → 968 | 484 → 500 | 2.13× → 2.01× | 3.12× → 3.24× |
+| components | local | 3,756 → 3,899 | 918 → 904 | 80.0 → 79.2 | 10.93× → 11.66× | 4.08× → 4.15× |
+| components | mixed | 2,930 → 2,847 | 971 → 962 | 168 → 161 | 5.23× → 5.57× | 3.09× → 2.92× |
+| components | nonimproving | 3,871 → 3,888 | 968 → 988 | 109 → 102 | 8.92× → 9.76× | 3.86× → 3.83× |
+| grid | decrease | 7,288 → 7,454 | 8,220 → 8,323 | 148 → 145 | 57.66× → 59.38× | 0.89× → 0.88× |
+| grid | delete | 7,338 → 7,272 | 8,268 → 8,460 | 8,474 → 8,323 | 0.98× → 1.03× | 0.90× → 0.85× |
+| grid | global | 8,234 → 8,411 | 8,570 → 8,580 | 13,681 → 9,850 | 0.63× → 0.90× | 0.97× → 0.94× |
+| grid | local | 8,331 → 8,302 | 8,227 → 8,399 | 159 → 154 | 52.71× → 56.10× | 1.01× → 0.96× |
+| grid | mixed | 7,515 → 7,238 | 8,217 → 8,447 | 219 → 208 | 35.98× → 39.98× | 0.90× → 0.84× |
+| grid | nonimproving | 8,439 → 8,309 | 8,197 → 8,436 | 124 → 126 | 66.67× → 68.53× | 1.02× → 0.97× |
+| hub | decrease | 9,018 → 9,146 | 10,791 → 10,532 | 151 → 148 | 72.07× → 70.67× | 0.83× → 0.86× |
+| hub | delete | 9,026 → 9,071 | 11,070 → 10,564 | 10,867 → 10,628 | 1.00× → 1.00× | 0.83× → 0.85× |
+| hub | global | 9,072 → 9,145 | 10,940 → 10,560 | 1,946 → 2,153 | 5.71× → 4.94× | 0.84× → 0.86× |
+| hub | local | 9,581 → 9,358 | 10,887 → 10,625 | 179 → 175 | 61.72× → 60.06× | 0.85× → 0.88× |
+| hub | mixed | 9,030 → 9,100 | 10,716 → 10,606 | 190 → 189 | 55.48× → 52.79× | 0.84× → 0.85× |
+| hub | nonimproving | 10,117 → 10,197 | 11,207 → 10,786 | 136 → 134 | 81.80× → 78.35× | 0.91× → 0.94× |
+| ring | decrease | 9,444 → 9,505 | 10,461 → 10,864 | 165 → 160 | 61.49× → 67.27× | 0.90× → 0.87× |
+| ring | delete | 9,459 → 9,576 | 10,459 → 10,799 | 10,551 → 10,692 | 0.98× → 1.01× | 0.90× → 0.87× |
+| ring | global | 10,457 → 10,292 | 11,252 → 11,432 | 12,221 → 8,725 | 0.87× → 1.36× | 0.92× → 0.88× |
+| ring | local | 10,372 → 10,415 | 10,582 → 10,759 | 173 → 169 | 59.55× → 64.06× | 0.98× → 0.94× |
+| ring | mixed | 9,553 → 9,501 | 10,458 → 10,743 | 9,952 → 10,231 | 1.18× → 1.19× | 0.91× → 0.87× |
+| ring | nonimproving | 10,487 → 10,536 | 10,551 → 10,701 | 139 → 137 | 74.83× → 78.72× | 1.00× → 0.96× |
+
+Complete repeated workflow (stream family), median total ms before → after:
+
+| Kind | Workload | A | B | C | A/C before → after |
+|---|---|---|---|---|---|
+| conn | chain | 1,635 → 1,642 | 562 → 564 | 318 → 289 | 5.14× → 5.68× |
+| conn | components | 1,870 → 1,798 | 730 → 781 | 413 → 374 | 4.52× → 4.80× |
+| conn | grid | 1,426 → 1,398 | 576 → 554 | 321 → 308 | 4.44× → 4.54× |
+| conn | hub | 1,793 → 1,780 | 873 → 796 | 484 → 443 | 3.71× → 4.02× |
+| conn | ring | 1,845 → 1,734 | 723 → 706 | 410 → 376 | 4.50× → 4.62× |
+| sssp | chain | 7,156 → 7,132 | 7,045 → 7,105 | 7,019 → 4,902 | 1.02× → 1.45× |
+| sssp | components | 2,731 → 2,716 | 789 → 688 | 371 → 330 | 7.36× → 8.22× |
+| sssp | grid | 5,647 → 5,639 | 5,608 → 5,667 | 3,224 → 2,721 | 1.75× → 2.07× |
+| sssp | hub | 6,529 → 6,559 | 7,014 → 6,856 | 2,183 → 2,077 | 2.99× → 3.16× |
+| sssp | ring | 6,912 → 6,943 | 6,983 → 7,049 | 3,272 → 2,915 | 2.11× → 2.38× |
+
+One-time costs (stream family), median before → after:
+
+| Kind | Workload | Method | ingest ms | after/before | first index ms | base live bytes |
+|---|---|---|---|---|---|---|
+| conn | chain | A | 10.7 → 10.0 | 0.94× | 1.7 → 1.5 | 13.3 MiB → 13.3 MiB |
+| conn | chain | B | 75.6 → 39.0 | 0.52× | 2.1 → 2.3 | 13.4 MiB → 13.6 MiB |
+| conn | chain | C | 78.9 → 39.4 | 0.50× | 2.3 → 2.3 | 13.4 MiB → 13.6 MiB |
+| conn | components | A | 12.1 → 11.0 | 0.91× | 2.5 → 2.4 | 13.8 MiB → 13.8 MiB |
+| conn | components | B | 89.2 → 47.8 | 0.54× | 3.6 → 3.8 | 13.6 MiB → 13.8 MiB |
+| conn | components | C | 86.0 → 44.9 | 0.52× | 3.2 → 3.3 | 13.6 MiB → 13.8 MiB |
+| conn | grid | A | 7.5 → 7.4 | 0.99× | 1.8 → 1.8 | 9.2 MiB → 9.2 MiB |
+| conn | grid | B | 57.5 → 32.3 | 0.56× | 2.6 → 2.9 | 11.1 MiB → 11.3 MiB |
+| conn | grid | C | 56.0 → 31.4 | 0.56× | 2.5 → 2.8 | 11.1 MiB → 11.3 MiB |
+| conn | hub | A | 12.0 → 12.0 | 0.99× | 2.4 → 2.5 | 11.9 MiB → 11.9 MiB |
+| conn | hub | B | 85.9 → 46.6 | 0.54× | 4.1 → 4.2 | 12.6 MiB → 12.8 MiB |
+| conn | hub | C | 95.7 → 48.4 | 0.51× | 4.8 → 3.8 | 12.6 MiB → 12.8 MiB |
+| conn | ring | A | 11.4 → 11.5 | 1.01× | 2.4 → 2.5 | 13.8 MiB → 13.8 MiB |
+| conn | ring | B | 85.7 → 44.6 | 0.52× | 3.5 → 3.3 | 13.6 MiB → 13.8 MiB |
+| conn | ring | C | 82.1 → 44.4 | 0.54× | 3.3 → 3.2 | 13.6 MiB → 13.8 MiB |
+| sssp | chain | A | 5.7 → 5.4 | 0.96× | 7.6 → 7.6 | 7.4 MiB → 7.4 MiB |
+| sssp | chain | B | 82.7 → 43.6 | 0.53× | 10.6 → 10.3 | 14.8 MiB → 14.8 MiB |
+| sssp | chain | C | 83.8 → 42.4 | 0.51× | 10.4 → 10.1 | 14.8 MiB → 14.8 MiB |
+| sssp | components | A | 5.4 → 5.4 | 0.98× | 0.7 → 0.7 | 7.6 MiB → 7.6 MiB |
+| sssp | components | B | 100.1 → 49.9 | 0.50× | 1.6 → 1.4 | 14.3 MiB → 14.3 MiB |
+| sssp | components | C | 90.7 → 48.4 | 0.53× | 1.5 → 1.3 | 14.3 MiB → 14.3 MiB |
+| sssp | grid | A | 5.2 → 5.2 | 1.00× | 5.0 → 5.1 | 7.4 MiB → 7.4 MiB |
+| sssp | grid | B | 85.4 → 45.5 | 0.53× | 9.2 → 9.1 | 14.9 MiB → 14.9 MiB |
+| sssp | grid | C | 86.7 → 44.4 | 0.51× | 8.9 → 8.7 | 14.9 MiB → 14.9 MiB |
+| sssp | hub | A | 5.1 → 5.0 | 0.97× | 7.4 → 7.5 | 7.6 MiB → 7.6 MiB |
+| sssp | hub | B | 105.8 → 53.9 | 0.51× | 11.7 → 10.5 | 15.1 MiB → 15.1 MiB |
+| sssp | hub | C | 115.2 → 59.0 | 0.51× | 12.6 → 12.2 | 15.1 MiB → 15.1 MiB |
+| sssp | ring | A | 5.5 → 5.4 | 0.98× | 7.7 → 7.4 | 7.6 MiB → 7.6 MiB |
+| sssp | ring | B | 92.8 → 47.8 | 0.52× | 12.1 → 11.5 | 15.1 MiB → 15.1 MiB |
+| sssp | ring | C | 93.7 → 46.9 | 0.50× | 11.5 → 11.4 | 15.1 MiB → 15.1 MiB |
+
+<!-- BENCH compare-0.2:END -->
+
+The 0.1 kernel optimization that the first standard run prompted, kept for reference:
 
 <!-- BENCH compare:START -->
 ### Before/after the kernel optimization: `standard-20261220` → `standard-20261220-opt` (profile `standard`)
@@ -376,23 +676,26 @@ Complete repeated workflow (stream family), median total ms before → after:
 
 ## Target profile (stretch, reduced)
 
-Run `target-20261220`: 1,000,000 vertices and 10,000,000 arcs, **reduced and labelled**: `ring`
+Run `target-20261221` (0.2.0; the 0.1 run `target-20261220` used the identical configuration and
+is compared below): 1,000,000 vertices and 10,000,000 arcs, **reduced and labelled**: `ring`
 workload and shortest paths only, 10 branches × 100 edits per cohort (instead of 1,000), 1 warm-up + 3
 measured process repetitions, all three methods on identical plans. A pilot (3 branches per method,
-no verification) estimated the retained-sibling peak at 3.8 GB for A against a cap of 5.7 GB (50% of
-the available RAM), so no retain limit was needed; measured peaks were 2.8 GiB (A) and 2.0 GiB (B, C).
+no verification) estimated the retained-sibling peak at 4.0 GB for A against a cap of 4.7 GB (50% of
+the available RAM), so no retain limit was needed; measured peaks were 2.8 GiB (A) and 2.1 GiB (B, C).
 Verification is **sampled**: in every scenario 2,000 vertices drawn with a seeded generator are
 compared with a full oracle Dijkstra outside the timed blocks (0 mismatches). Results at this scale are
-measured, not extrapolated, and cover only this subset: local edits 523× faster incrementally (B/C),
-a global improvement touching 59% of the distances 1.47× faster, deletions break even (rebuild); one
-version takes 410 MiB of live heap in the persistent structure versus 239 MiB as adjacency arrays,
-while each retained sibling costs 5.2 MiB (C) versus 183 MiB (A); ingestion takes 6.0 s versus 0.17 s.
+measured, not extrapolated, and cover only this subset: local edits 540× faster incrementally (B/C),
+a global improvement touching 59% of the distances 2.03× faster (1.47× in 0.1), deletions break even
+(rebuild under the default policy); one version takes 410 MiB of live heap in the persistent
+structure versus 239 MiB as adjacency arrays, while each retained sibling costs 5.2 MiB (C) versus
+183 MiB (A); ingestion takes 2.8–3.0 s versus 0.17 s (6.0 s in 0.1).
 The full target configuration (5 workloads, both kinds, 1,000 branches per cohort, 5 repetitions) was
 not run: 360 processes with 6,000 shortest-path scenarios each, at 0.6–1.5 s per scenario including
-sampled verification, would take several hundred hours on this machine.
+sampled verification, would take several hundred hours on this machine
+([issue #7](https://github.com/yoichiozaki/chronograph/issues/7)).
 
 <!-- BENCH target:START -->
-### Run `target-20261220` — profile `target`
+### Run `target-20261221` — profile `target`, method C policy `conservative`
 
 - Platform: Windows-11-10.0.26300-SP0, Intel64 Family 6 Model 151 Stepping 2, GenuineIntel, 20 logical CPUs; toolchain: 1.100.1-x86_64-pc-windows-gnu (MSVC C++ build tools unavailable); MinGW binutils: C:\Users\oaz77\.choosenim\toolchains\mingw64\bin; generator seed 20261220; release profile: codegen-units=1, lto=thin, debug=line-tables-only (crates/chronograph-bench/Cargo.toml).
 - Processes: 24 (1 warm-up + 3 measured repetitions × methods A/B/C × workloads × families × kinds), method order rotated per repetition. Verification: `sample` vertices per scenario against an independent oracle, outside timed blocks (0 mismatches required). Peak RSS: PeakWorkingSetSize (K32GetProcessMemoryInfo on the child handle after exit).
@@ -404,52 +707,52 @@ sampled verification, would take several hundred hours on this machine.
 | Test | Measured | Result |
 |---|---|---|
 | local cohort qualifies (>=90% of scenarios improve >=1 and <=1% of distances) | 30/30 = 100.0% | PASS |
-| median paired branch-to-probe B/C >= 2.0 (ring, local) | 522.54 over 30 pairs | PASS |
+| median paired branch-to-probe B/C >= 2.0 (ring, local) | 540.14 over 30 pairs | PASS |
 | retained bytes/sibling C at least 50% below A (ring) | C 5.2 MiB vs A 183.1 MiB (97.2% lower) | PASS |
 
 #### Shortest paths (directed): branch→probe per scenario (stream family)
 
 | Workload | Cohort | Affected (median / max) | A median [range] | B median [range] | C median [range] | C p95 (n) | C modes | B/C paired | A/B paired |
 |---|---|---|---|---|---|---|---|---|---|
-| ring | decrease | 0.016% / 0.195% | 497,695 [497,636–501,120] | 614,644 [608,341–615,420] | 873 [865–897] | 2,475 (30) | incremental 30 | 704.73× | 0.82× |
-| ring | delete | 0.003% / 0.038% | 506,194 [503,166–506,597] | 602,355 [601,923–614,388] | 595,881 [590,353–596,266] | 672,125 (30) | rebuild 30 | 1.00× | 0.85× |
-| ring | global | 58.981% / 74.031% | 603,192 [602,527–607,397] | 727,111 [712,148–737,200] | 530,264 [528,623–535,377] | 690,951 (30) | incremental 30 | 1.47× | 0.83× |
-| ring | local | 0.050% / 0.077% | 513,830 [498,192–516,074] | 605,363 [600,820–679,837] | 1,175 [1,174–1,224] | 1,417 (30) | incremental 30 | 522.54× | 0.82× |
-| ring | mixed | 0.015% / 0.030% | 496,438 [493,552–506,453] | 609,926 [608,393–617,817] | 584,268 [568,515–587,944] | 655,807 (30) | incremental 12, rebuild 18 | 1.08× | 0.81× |
-| ring | nonimproving | 0.000% / 0.000% | 534,242 [525,179–537,686] | 610,564 [608,645–643,251] | 744 [735–758] | 939 (30) | incremental 30 | 838.83× | 0.84× |
+| ring | decrease | 0.016% / 0.195% | 516,390 [514,766–517,944] | 629,321 [622,348–662,653] | 889 [832–964] | 2,248 (30) | incremental 30 | 729.10× | 0.81× |
+| ring | delete | 0.003% / 0.038% | 513,699 [513,668–524,323] | 623,090 [609,891–654,745] | 628,566 [625,261–673,502] | 833,877 (30) | rebuild 30 | 0.98× | 0.81× |
+| ring | global | 58.981% / 74.031% | 616,105 [610,013–630,107] | 753,817 [745,754–794,369] | 410,363 [404,150–423,075] | 518,342 (30) | incremental 30 | 2.03× | 0.80× |
+| ring | local | 0.050% / 0.077% | 514,745 [503,378–523,734] | 631,582 [618,843–691,180] | 1,210 [1,180–1,215] | 1,374 (30) | incremental 30 | 540.14× | 0.80× |
+| ring | mixed | 0.015% / 0.030% | 506,530 [499,242–511,103] | 628,399 [621,274–630,866] | 602,424 [587,367–631,529] | 789,822 (30) | incremental 12, rebuild 18 | 1.12× | 0.81× |
+| ring | nonimproving | 0.000% / 0.000% | 537,150 [522,183–538,252] | 624,994 [624,209–679,470] | 725 [720–747] | 939 (30) | incremental 30 | 878.71× | 0.83× |
 
 #### Adverse cases (C slower than a fresh build B, median paired ratio < 1)
 
-- sssp / ring / delete: B/C = 1.00× (30 pairs)
+- sssp / ring / delete: B/C = 0.98× (30 pairs)
 
 #### Phase breakdown (stream family, median µs per scenario, `ring` workload)
 
 | Kind | Cohort | Method | branch | edits | commit | index | probes | materialize | drop |
 |---|---|---|---|---|---|---|---|---|---|
-| sssp | decrease | A | 60,879 | 29.0 | 0.00 | 439,028 | 1.40 | 640 | 29,791 |
-| sssp | decrease | B | 1.60 | 636 | 9.60 | 608,694 | 39.0 | 3,187 | 1,661 |
-| sssp | decrease | C | 1.75 | 635 | 10.0 | 205 | 30.4 | 53.6 | 450 |
-| sssp | delete | A | 60,459 | 10.2 | 0.00 | 445,693 | 1.40 | 658 | 29,815 |
-| sssp | delete | B | 1.60 | 620 | 9.55 | 603,341 | 38.1 | 3,085 | 1,653 |
-| sssp | delete | C | 1.75 | 657 | 10.4 | 593,274 | 39.1 | 3,073 | 1,664 |
-| sssp | global | A | 60,818 | 65.3 | 0.00 | 544,390 | 1.40 | 654 | 30,146 |
-| sssp | global | B | 1.60 | 654 | 9.55 | 723,262 | 40.6 | 37,443 | 1,650 |
-| sssp | global | C | 1.70 | 670 | 9.65 | 533,145 | 40.1 | 37,179 | 1,593 |
-| sssp | local | A | 61,359 | 52.6 | 0.00 | 439,019 | 1.40 | 642 | 30,089 |
-| sssp | local | B | 1.50 | 613 | 9.45 | 610,205 | 38.6 | 3,266 | 1,648 |
-| sssp | local | C | 2.00 | 634 | 9.75 | 513 | 28.8 | 143 | 524 |
-| sssp | mixed | A | 60,243 | 50.2 | 0.00 | 436,656 | 1.40 | 640 | 29,855 |
-| sssp | mixed | B | 1.55 | 642 | 25.9 | 608,179 | 40.6 | 3,139 | 1,637 |
-| sssp | mixed | C | 1.70 | 661 | 34.3 | 574,530 | 38.0 | 3,108 | 1,595 |
-| sssp | nonimproving | A | 83,921 | 67.4 | 0.00 | 445,823 | 1.50 | 675 | 41,866 |
-| sssp | nonimproving | B | 1.60 | 660 | 8.35 | 621,208 | 40.0 | 3,142 | 1,707 |
-| sssp | nonimproving | C | 1.70 | 675 | 8.60 | 22.2 | 29.5 | 0.35 | 410 |
+| sssp | decrease | A | 62,067 | 27.9 | 0.00 | 454,194 | 1.50 | 665 | 30,367 |
+| sssp | decrease | B | 1.80 | 604 | 8.80 | 635,982 | 38.1 | 3,177 | 1,630 |
+| sssp | decrease | C | 2.10 | 630 | 11.1 | 213 | 28.0 | 52.8 | 432 |
+| sssp | delete | A | 61,940 | 10.8 | 0.00 | 455,867 | 1.50 | 674 | 30,286 |
+| sssp | delete | B | 1.70 | 616 | 9.00 | 634,036 | 38.0 | 3,196 | 1,658 |
+| sssp | delete | C | 1.80 | 617 | 9.40 | 643,433 | 37.1 | 3,159 | 1,662 |
+| sssp | global | A | 61,784 | 66.5 | 0.00 | 553,700 | 1.40 | 668 | 31,192 |
+| sssp | global | B | 1.80 | 649 | 9.30 | 760,535 | 38.8 | 38,478 | 1,692 |
+| sssp | global | C | 1.80 | 651 | 9.85 | 408,790 | 39.4 | 37,511 | 1,304 |
+| sssp | local | A | 62,442 | 54.2 | 0.00 | 449,482 | 1.55 | 660 | 30,275 |
+| sssp | local | B | 1.60 | 591 | 9.10 | 658,557 | 38.8 | 3,334 | 1,619 |
+| sssp | local | C | 2.00 | 613 | 10.1 | 549 | 27.4 | 156 | 503 |
+| sssp | mixed | A | 61,665 | 48.5 | 0.00 | 443,680 | 1.50 | 672 | 29,965 |
+| sssp | mixed | B | 1.70 | 634 | 26.5 | 621,942 | 37.4 | 3,239 | 1,677 |
+| sssp | mixed | C | 1.90 | 648 | 27.6 | 597,685 | 34.9 | 3,131 | 1,627 |
+| sssp | nonimproving | A | 84,029 | 67.5 | 0.00 | 446,585 | 1.50 | 661 | 41,101 |
+| sssp | nonimproving | B | 1.80 | 636 | 9.10 | 636,238 | 38.5 | 3,202 | 1,673 |
+| sssp | nonimproving | C | 1.90 | 665 | 9.00 | 25.9 | 28.8 | 0.50 | 390 |
 
 #### Complete repeated workflow (stream family; one process = ingest + first index + every scenario's branch→probe, materialization and drop)
 
 | Kind | Workload | Scenarios | A total ms [range] | B total ms [range] | C total ms [range] | A/C | B/C | C one-time − A one-time ms | A − C per scenario µs | C ahead of A after |
 |---|---|---|---|---|---|---|---|---|---|---|
-| sssp | ring | 60 | 34,345.0 [34,336.9–34,431.6] | 45,196.5 [45,094.8–46,697.5] | 21,521.1 [21,445.4–21,823.8] | 1.60× | 2.10× | 5,982.2 | 313,649.0 | 20 scenarios |
+| sssp | ring | 60 | 34,826.1 [34,712.9–34,985.6] | 43,064.4 [42,922.8–46,257.4] | 17,968.0 [17,781.7–19,464.4] | 1.94× | 2.40× | 3,079.0 | 330,226.9 | 10 scenarios |
 
 The workflow mixes every cohort of the profile, including the adverse ones; "C ahead of A after" divides C's extra one-time cost (ingestion into the persistent structure and the first index) by its median per-scenario saving over A.
 
@@ -466,13 +769,51 @@ Share of a branch's persistent objects that are the very same allocation as in t
 
 | Kind | Workload | Method | ingest µs | first index µs | base live bytes | stream peak RSS | retain peak RSS | retained bytes/sibling (siblings) | max live bytes left after drop |
 |---|---|---|---|---|---|---|---|---|---|
-| sssp | ring | A | 171,738 | 452,174 | 239.2 MiB | 1.1 GiB | 2.8 GiB | 183.1 MiB (10) | 21.5 KiB |
-| sssp | ring | B | 5,991,512 | 695,953 | 410.2 MiB | 2.0 GiB | 2.0 GiB | 16.3 MiB (10) | 28.5 KiB |
-| sssp | ring | C | 6,007,557 | 623,202 | 410.2 MiB | 2.0 GiB | 2.0 GiB | 5.2 MiB (10) | 29.0 KiB |
+| sssp | ring | A | 172,507 | 464,888 | 239.2 MiB | 1.1 GiB | 2.8 GiB | 183.1 MiB (10) | 21.5 KiB |
+| sssp | ring | B | 2,775,452 | 625,882 | 410.2 MiB | 2.1 GiB | 2.1 GiB | 16.3 MiB (10) | 34.9 KiB |
+| sssp | ring | C | 3,012,229 | 704,145 | 410.2 MiB | 2.1 GiB | 2.1 GiB | 5.2 MiB (10) | 35.4 KiB |
 
 Live bytes are allocator-requested sizes from a counting allocator in the benchmark binary (allocator overhead and caching excluded); peak RSS is physical memory reported by the OS and includes allocator caches, so the two are not interchangeable.
 
 <!-- BENCH target:END -->
+
+<!-- BENCH compare-target-0.2:START -->
+### 0.1 → 0.2 at 1M vertices: `target-20261220` → `target-20261221` (profile `target`)
+
+Same reduced target configuration, generator, seeds, harness flags and machine; the library changed from 0.1 to 0.2.0 with the default conservative policy. Method A does not use the library, so its ratio measures run-to-run drift. Ratios are after/before of the median branch→probe time (lower is faster); geometric mean and range over all workload × cohort cells of the stream family.
+
+| Kind | Method | cells | geometric mean after/before | min | max |
+|---|---|---|---|---|---|
+| sssp | A | 6 | 1.02× | 1.00× | 1.04× |
+| sssp | B | 6 | 1.03× | 1.02× | 1.04× |
+| sssp | C | 6 | 0.98× | 0.77× | 1.05× |
+
+Shortest paths, median branch→probe µs before → after (stream family):
+
+| Workload | Cohort | A | B | C | B/C paired before → after | A/B paired before → after |
+|---|---|---|---|---|---|---|
+| ring | decrease | 497,695 → 516,390 | 614,644 → 629,321 | 873 → 889 | 704.73× → 729.10× | 0.82× → 0.81× |
+| ring | delete | 506,194 → 513,699 | 602,355 → 623,090 | 595,881 → 628,566 | 1.00× → 0.98× | 0.85× → 0.81× |
+| ring | global | 603,192 → 616,105 | 727,111 → 753,817 | 530,264 → 410,363 | 1.47× → 2.03× | 0.83× → 0.80× |
+| ring | local | 513,830 → 514,745 | 605,363 → 631,582 | 1,175 → 1,210 | 522.54× → 540.14× | 0.82× → 0.80× |
+| ring | mixed | 496,438 → 506,530 | 609,926 → 628,399 | 584,268 → 602,424 | 1.08× → 1.12× | 0.81× → 0.81× |
+| ring | nonimproving | 534,242 → 537,150 | 610,564 → 624,994 | 744 → 725 | 838.83× → 878.71× | 0.84× → 0.83× |
+
+Complete repeated workflow (stream family), median total ms before → after:
+
+| Kind | Workload | A | B | C | A/C before → after |
+|---|---|---|---|---|---|
+| sssp | ring | 34,345 → 34,826 | 45,196 → 43,064 | 21,521 → 17,968 | 1.60× → 1.94× |
+
+One-time costs (stream family), median before → after:
+
+| Kind | Workload | Method | ingest ms | after/before | first index ms | base live bytes |
+|---|---|---|---|---|---|---|
+| sssp | ring | A | 171.7 → 172.5 | 1.00× | 452.2 → 464.9 | 239.2 MiB → 239.2 MiB |
+| sssp | ring | B | 5,991.5 → 2,775.5 | 0.46× | 696.0 → 625.9 | 410.2 MiB → 410.2 MiB |
+| sssp | ring | C | 6,007.6 → 3,012.2 | 0.50× | 623.2 → 704.1 | 410.2 MiB → 410.2 MiB |
+
+<!-- BENCH compare-target-0.2:END -->
 
 ## Python end to end, with NetworkX
 
@@ -482,61 +823,95 @@ workload, `local` and `delete` cohorts) through the **installed wheel** (methods
 method per process, 1 warm-up + 5 measured processes, rotated order. Every process compares its
 first 10 scenarios per cohort with a NetworkX recomputation on all vertices outside the timed
 blocks (0 mismatches). NetworkX returns distances only, while B and C also keep predecessors for
-path witnesses. On the standard profile NetworkX ran only the first 10 scenarios per cohort; the
-matched comparison below uses exactly those scenarios for all three methods.
+path witnesses. On the standard profile NetworkX runs only the first 10 scenarios per cohort; the
+matched comparison uses exactly those scenarios for all three methods (each run's report prints
+it).
 
 | Profile | Cohort | B (fresh index) | C (incremental) | D (NetworkX) | D/B | D/C |
 |---|---|---|---|---|---|---|
-| smoke (all 10 per cohort) | local | 123 µs | 19.3 µs | 4.22 ms | 34× | 219× |
-| smoke (all 10 per cohort) | delete | 128 µs | 134 µs | 4.22 ms | 33× | 31× |
-| standard (first 10 per cohort) | local | 10.5 ms | 0.17 ms | 450 ms | 43× | 2,610× |
-| standard (first 10 per cohort) | delete | 10.5 ms | 10.6 ms | 463 ms | 44× | 44× |
+| smoke (all 10 per cohort) | local | 128 µs | 18.4 µs | 4.21 ms | 33× | 229× |
+| smoke (all 10 per cohort) | delete | 127 µs | 124 µs | 4.22 ms | 33× | 34× |
+| standard (first 10 per cohort) | local | 10.3 ms | 0.15 ms | 443 ms | 43× | 2,893× |
+| standard (first 10 per cohort) | delete | 10.3 ms | 11.0 ms | 461 ms | 45× | 42× |
 
 Medians of branch→probe per scenario (branch, edits, commit, index, 64 probes) over the measured
-processes. These are measurements of this workload on this machine, not a general ranking of the
-two libraries: NetworkX is a general-purpose pure-Python library and copies the whole graph per
-scenario here because it has no cheap branching.
+processes, runs `python-smoke-20261221` and `python-standard-20261221` (0.2.0, default policy). With
+`policy="dynamic"` (run `python-standard-20261221-dynamic`, methods B and C on the same plan) the
+`delete` cohort advances incrementally in all 500 scenarios: 0.14 ms per branch→probe against
+10.4 ms with a fresh index. These are measurements of this workload on this machine, not a general
+ranking of the two libraries: NetworkX is a general-purpose pure-Python library and copies the whole
+graph per scenario here because it has no cheap branching.
 
-### Python end-to-end — `python-standard-20261220` (standard, workload ring)
+### Python end-to-end — `python-standard-20261221` (standard, workload ring, method C policy `conservative`)
 
 - 3.13.17 on Windows-11-10.0.26300-SP0; 1 warm-up + 5 measured processes per method; scenario limits {'B': None, 'C': None, 'D': 10}; each process verified its first 10 scenarios per cohort against NetworkX on all vertices (outside timing).
 
 | Method | ingest ms | first index ms |
 |---|---|---|
-| B | 141.7 | 11.2 |
-| C | 145.2 | 11.7 |
-| D | 266.0 | 132.5 |
+| B | 97.7 | 10.7 |
+| C | 98.2 | 11.1 |
+| D | 264.3 | 138.6 |
 
 | Cohort | Method | scenarios | branch→probe median µs | p95 µs | index median µs | modes |
 |---|---|---|---|---|---|---|
-| delete | B | 500 | 10,567.2 | 12,344.4 | 10,391.6 | build 500 |
-| delete | C | 500 | 10,720.1 | 12,624.8 | 10,536.2 | rebuild 500 |
-| delete | D | 50 | 463,258.5 | 559,377.7 | 150,067.8 | n/a 50 |
-| local | B | 500 | 10,451.9 | 12,190.3 | 10,283.8 | build 500 |
-| local | C | 500 | 156.2 | 256.1 | 37.8 | incremental 500 |
-| local | D | 50 | 449,588.3 | 483,348.0 | 147,605.4 | n/a 50 |
+| delete | B | 500 | 10,477.0 | 11,850.5 | 10,318.4 | build 500 |
+| delete | C | 500 | 10,774.8 | 12,721.0 | 10,618.6 | rebuild 500 |
+| delete | D | 50 | 460,677.5 | 485,093.5 | 148,239.9 | n/a 50 |
+| local | B | 500 | 10,478.8 | 11,548.9 | 10,317.4 | build 500 |
+| local | C | 500 | 144.8 | 220.3 | 36.6 | incremental 500 |
+| local | D | 50 | 443,141.8 | 471,796.0 | 146,725.4 | n/a 50 |
 
-### Python end-to-end — `python-smoke-20261220` (smoke, workload ring)
+Matched comparison: median branch→probe µs over the scenarios that all three methods ran (the first k of each cohort in every measured process).
+
+| Cohort | k | B | C | D (NetworkX) | D/B | D/C |
+|---|---|---|---|---|---|---|
+| delete | 10 | 10,277.5 | 10,979.3 | 460,677.5 | 45× | 42× |
+| local | 10 | 10,348.0 | 153.2 | 443,141.8 | 43× | 2,893× |
+
+### Python end-to-end — `python-standard-20261221-dynamic` (standard, workload ring, method C policy `dynamic`)
+
+- 3.13.17 on Windows-11-10.0.26300-SP0; 1 warm-up + 5 measured processes per method; scenario limits {'B': None, 'C': None}; each process verified its first 10 scenarios per cohort against NetworkX on all vertices (outside timing).
+
+| Method | ingest ms | first index ms |
+|---|---|---|
+| B | 98.5 | 10.7 |
+| C | 98.8 | 10.9 |
+
+| Cohort | Method | scenarios | branch→probe median µs | p95 µs | index median µs | modes |
+|---|---|---|---|---|---|---|
+| delete | B | 500 | 10,398.6 | 11,266.8 | 10,245.2 | build 500 |
+| delete | C | 500 | 139.3 | 289.1 | 25.5 | incremental 500 |
+| local | B | 500 | 10,425.9 | 12,041.6 | 10,276.6 | build 500 |
+| local | C | 500 | 149.5 | 218.1 | 36.2 | incremental 500 |
+
+### Python end-to-end — `python-smoke-20261221` (smoke, workload ring, method C policy `conservative`)
 
 - 3.13.17 on Windows-11-10.0.26300-SP0; 1 warm-up + 5 measured processes per method; scenario limits {'B': None, 'C': None, 'D': None}; each process verified its first 10 scenarios per cohort against NetworkX on all vertices (outside timing).
 
 | Method | ingest ms | first index ms |
 |---|---|---|
-| B | 2.0 | 0.2 |
-| C | 2.1 | 0.1 |
+| B | 1.7 | 0.1 |
+| C | 1.6 | 0.1 |
 | D | 3.2 | 1.8 |
 
 | Cohort | Method | scenarios | branch→probe median µs | p95 µs | index median µs | modes |
 |---|---|---|---|---|---|---|
-| delete | B | 50 | 128.4 | 151.7 | 109.3 | build 50 |
-| delete | C | 50 | 134.4 | 212.7 | 114.8 | rebuild 50 |
-| delete | D | 50 | 4,219.8 | 5,854.0 | 1,385.1 | n/a 50 |
-| local | B | 50 | 123.3 | 140.4 | 105.0 | build 50 |
-| local | C | 50 | 19.3 | 25.8 | 2.1 | incremental 50 |
-| local | D | 50 | 4,218.9 | 4,633.3 | 1,391.7 | n/a 50 |
+| delete | B | 50 | 126.8 | 193.5 | 107.2 | build 50 |
+| delete | C | 50 | 123.8 | 152.8 | 108.0 | rebuild 50 |
+| delete | D | 50 | 4,216.2 | 5,824.3 | 1,386.1 | n/a 50 |
+| local | B | 50 | 127.5 | 202.6 | 107.1 | build 50 |
+| local | C | 50 | 18.4 | 28.8 | 2.4 | incremental 50 |
+| local | D | 50 | 4,207.4 | 4,610.2 | 1,395.0 | n/a 50 |
+
+Matched comparison: median branch→probe µs over the scenarios that all three methods ran (the first k of each cohort in every measured process).
+
+| Cohort | k | B | C | D (NetworkX) | D/B | D/C |
+|---|---|---|---|---|---|---|
+| delete | 10 | 126.8 | 123.8 | 4,216.2 | 33× | 34× |
+| local | 10 | 127.5 | 18.4 | 4,207.4 | 33× | 229× |
 
 <!-- BENCH smoke:START -->
-### Run `verify-smoke-full-20261220T133818Z` — profile `smoke`
+### Run `smoke-20261221` — profile `smoke`, method C policy `conservative`
 
 - Platform: Windows-11-10.0.26300-SP0, Intel64 Family 6 Model 151 Stepping 2, GenuineIntel, 20 logical CPUs; toolchain: 1.100.1-x86_64-pc-windows-gnu (MSVC C++ build tools unavailable); MinGW binutils: C:\Users\oaz77\.choosenim\toolchains\mingw64\bin; generator seed 20261220; release profile: codegen-units=1, lto=thin, debug=line-tables-only (crates/chronograph-bench/Cargo.toml).
 - Processes: 360 (1 warm-up + 5 measured repetitions × methods A/B/C × workloads × families × kinds), method order rotated per repetition. Verification: `all` vertices per scenario against an independent oracle, outside timed blocks (0 mismatches required). Peak RSS: PeakWorkingSetSize (K32GetProcessMemoryInfo on the child handle after exit).
@@ -547,127 +922,126 @@ scenario here because it has no cheap branching.
 | Test | Measured | Result |
 |---|---|---|
 | local cohort qualifies (>=90% of scenarios improve >=1 and <=1% of distances) | 250/250 = 100.0% | PASS |
-| median paired branch-to-probe B/C >= 2.0 (ring, local) | 11.60 over 50 pairs | PASS |
-| median paired branch-to-probe B/C >= 2.0 (grid, local) | 10.31 over 50 pairs | PASS |
-| median paired branch-to-probe B/C >= 2.0 (components, local) | 2.07 over 50 pairs | PASS |
-| median paired branch-to-probe B/C >= 2.0 (hub, local) | 8.03 over 50 pairs | PASS |
-| median paired branch-to-probe B/C >= 2.0 (chain, local) | 25.38 over 50 pairs | PASS |
-| retained bytes/sibling C at least 50% below A (chain) | C 22.0 KiB vs A 109.2 KiB (79.9% lower) | PASS |
-| retained bytes/sibling C at least 50% below A (components) | C 13.1 KiB vs A 110.6 KiB (88.2% lower) | PASS |
-| retained bytes/sibling C at least 50% below A (grid) | C 18.7 KiB vs A 111.4 KiB (83.2% lower) | PASS |
-| retained bytes/sibling C at least 50% below A (hub) | C 22.7 KiB vs A 112.7 KiB (79.8% lower) | PASS |
-| retained bytes/sibling C at least 50% below A (ring) | C 19.4 KiB vs A 111.0 KiB (82.5% lower) | PASS |
+| median paired branch-to-probe B/C >= 2.0 (ring, local) | 12.41 over 50 pairs | PASS |
+| median paired branch-to-probe B/C >= 2.0 (grid, local) | 11.20 over 50 pairs | PASS |
+| median paired branch-to-probe B/C >= 2.0 (components, local) | 2.18 over 50 pairs | PASS |
+| median paired branch-to-probe B/C >= 2.0 (hub, local) | 7.81 over 50 pairs | PASS |
+| median paired branch-to-probe B/C >= 2.0 (chain, local) | 28.05 over 50 pairs | PASS |
+| retained bytes/sibling C at least 50% below A (chain) | C 22.7 KiB vs A 109.2 KiB (79.3% lower) | PASS |
+| retained bytes/sibling C at least 50% below A (components) | C 13.7 KiB vs A 110.6 KiB (87.6% lower) | PASS |
+| retained bytes/sibling C at least 50% below A (grid) | C 19.4 KiB vs A 111.4 KiB (82.6% lower) | PASS |
+| retained bytes/sibling C at least 50% below A (hub) | C 23.4 KiB vs A 112.7 KiB (79.2% lower) | PASS |
+| retained bytes/sibling C at least 50% below A (ring) | C 20.1 KiB vs A 111.0 KiB (81.9% lower) | PASS |
 
 #### Shortest paths (directed): branch→probe per scenario (stream family)
 
 | Workload | Cohort | Affected (median / max) | A median [range] | B median [range] | C median [range] | C p95 (n) | C modes | B/C paired | A/B paired |
 |---|---|---|---|---|---|---|---|---|---|
-| ring | decrease | 0.350% / 89.800% | 123 [120–127] | 112 [111–115] | 8.60 [8.05–13.1] | 133 (50) | incremental 50 | 13.26× | 1.08× |
-| ring | delete | 0.800% / 2.400% | 122 [118–129] | 111 [110–117] | 115 [113–166] | 179 (50) | rebuild 50 | 0.96× | 1.09× |
-| ring | global | 94.550% / 96.100% | 126 [122–129] | 118 [116–127] | 153 [149–268] | 272 (50) | incremental 50 | 0.78× | 1.06× |
-| ring | local | 0.600% / 0.700% | 124 [123–127] | 115 [114–117] | 9.75 [9.40–15.8] | 24.2 (50) | incremental 50 | 11.60× | 1.08× |
-| ring | mixed | 0.150% / 6.300% | 120 [118–124] | 116 [113–185] | 114 [113–163] | 196 (50) | incremental 15, rebuild 35 | 1.00× | 1.04× |
-| ring | nonimproving | 0.000% / 0.000% | 127 [121–198] | 122 [116–130] | 9.35 [8.75–23.4] | 34.1 (50) | incremental 50 | 11.13× | 1.04× |
-| grid | decrease | 0.200% / 36.300% | 152 [109–188] | 96.2 [92.5–126] | 7.25 [6.90–12.4] | 49.1 (50) | incremental 50 | 13.39× | 1.39× |
-| grid | delete | 1.500% / 62.700% | 141 [105–164] | 96.2 [94.7–103] | 101 [97.0–146] | 147 (50) | rebuild 50 | 0.97× | 1.39× |
-| grid | global | 98.400% / 99.300% | 116 [111–166] | 103 [100–143] | 167 [162–213] | 258 (50) | incremental 50 | 0.63× | 1.12× |
-| grid | local | 0.650% / 0.900% | 115 [110–140] | 99.7 [96.3–127] | 9.70 [8.65–15.7] | 17.5 (50) | incremental 50 | 10.31× | 1.12× |
-| grid | mixed | 0.200% / 13.500% | 140 [108–159] | 98.4 [95.6–103] | 107 [99.3–145] | 149 (50) | incremental 20, rebuild 30 | 0.95× | 1.17× |
-| grid | nonimproving | 0.000% / 0.000% | 118 [110–145] | 105 [98.3–133] | 8.55 [8.45–13.4] | 24.6 (50) | incremental 50 | 11.98× | 1.15× |
-| components | decrease | 0.000% / 0.400% | 47.2 [44.6–56.3] | 14.0 [13.2–21.6] | 7.25 [6.80–10.7] | 11.1 (50) | incremental 50 | 2.04× | 3.21× |
-| components | delete | 0.250% / 1.700% | 49.5 [45.5–56.1] | 16.1 [15.1–24.7] | 17.6 [17.2–25.6] | 31.8 (50) | rebuild 50 | 0.91× | 2.85× |
-| components | global | 4.500% / 4.500% | 50.5 [48.3–55.9] | 15.8 [13.3–21.9] | 12.3 [12.1–18.8] | 19.5 (50) | incremental 50 | 1.23× | 3.14× |
-| components | local | 0.700% / 0.800% | 50.6 [49.5–57.2] | 16.4 [15.6–17.9] | 8.00 [7.30–11.6] | 12.4 (50) | incremental 50 | 2.07× | 3.09× |
-| components | mixed | 0.200% / 0.200% | 50.5 [46.1–53.4] | 18.2 [17.2–28.2] | 9.70 [9.10–13.7] | 29.9 (50) | incremental 35, rebuild 15 | 1.81× | 2.59× |
-| components | nonimproving | 0.000% / 0.000% | 52.9 [49.6–57.1] | 15.2 [14.7–19.4] | 8.20 [7.95–12.2] | 26.3 (50) | incremental 50 | 1.75× | 3.19× |
-| hub | decrease | 0.100% / 0.300% | 91.9 [89.0–136] | 82.0 [76.7–118] | 8.70 [8.60–9.45] | 13.0 (50) | incremental 50 | 9.58× | 1.17× |
-| hub | delete | 0.200% / 0.300% | 94.5 [91.5–134] | 86.2 [79.3–131] | 87.5 [81.8–98.7] | 142 (50) | rebuild 50 | 0.98× | 1.11× |
-| hub | global | 0.150% / 0.200% | 110 [102–153] | 85.2 [80.3–135] | 9.40 [8.95–9.60] | 11.4 (50) | incremental 50 | 9.13× | 1.25× |
-| hub | local | 0.500% / 0.500% | 112 [105–143] | 85.2 [81.2–106] | 10.9 [10.2–11.3] | 15.5 (50) | incremental 50 | 8.03× | 1.22× |
-| hub | mixed | 0.150% / 0.300% | 96.2 [88.7–123] | 85.0 [80.0–131] | 86.0 [80.6–89.0] | 111 (50) | incremental 15, rebuild 35 | 1.24× | 1.17× |
-| hub | nonimproving | 0.000% / 0.000% | 101 [98.8–119] | 81.3 [75.1–129] | 8.65 [8.55–9.00] | 26.8 (50) | incremental 50 | 9.50× | 1.25× |
-| chain | decrease | 80.700% / 99.300% | 179 [165–240] | 160 [157–252] | 150 [145–222] | 294 (50) | incremental 50 | 1.04× | 1.07× |
-| chain | delete | 69.500% / 92.900% | 170 [165–172] | 162 [158–181] | 172 [159–251] | 262 (50) | rebuild 50 | 0.95× | 1.04× |
-| chain | global | 99.650% / 99.800% | 184 [167–243] | 163 [158–252] | 98.7 [97.0–162] | 266 (50) | incremental 50 | 1.60× | 1.07× |
-| chain | local | 0.200% / 0.200% | 168 [165–186] | 160 [155–168] | 6.45 [5.50–7.20] | 13.5 (50) | incremental 50 | 25.38× | 1.05× |
-| chain | mixed | 0.200% / 91.400% | 168 [162–176] | 163 [158–246] | 41.1 [39.4–46.6] | 173 (50) | incremental 35, rebuild 15 | 6.45× | 1.04× |
-| chain | nonimproving | 0.000% / 0.000% | 171 [167–280] | 169 [165–262] | 9.25 [9.10–9.70] | 27.0 (50) | incremental 50 | 18.91× | 1.01× |
+| ring | decrease | 0.350% / 89.800% | 123 [121–128] | 116 [113–116] | 7.85 [7.45–7.90] | 134 (50) | incremental 50 | 15.15× | 1.08× |
+| ring | delete | 0.800% / 2.400% | 124 [121–128] | 114 [112–116] | 116 [111–117] | 132 (50) | rebuild 50 | 0.98× | 1.08× |
+| ring | global | 94.550% / 96.100% | 126 [123–132] | 118 [116–122] | 160 [152–164] | 180 (50) | incremental 50 | 0.76× | 1.07× |
+| ring | local | 0.600% / 0.700% | 122 [119–126] | 116 [114–118] | 9.05 [8.90–10.4] | 12.6 (50) | incremental 50 | 12.41× | 1.07× |
+| ring | mixed | 0.150% / 6.300% | 122 [120–126] | 117 [115–119] | 115 [114–118] | 126 (50) | incremental 15, rebuild 35 | 1.01× | 1.05× |
+| ring | nonimproving | 0.000% / 0.000% | 124 [123–130] | 119 [115–122] | 9.40 [8.85–9.60] | 36.8 (50) | incremental 50 | 13.19× | 1.06× |
+| grid | decrease | 0.200% / 36.300% | 109 [105–112] | 97.3 [94.0–98.0] | 7.20 [6.95–13.8] | 49.7 (50) | incremental 50 | 12.98× | 1.12× |
+| grid | delete | 1.500% / 62.700% | 109 [106–111] | 98.4 [97.0–99.7] | 103 [101–149] | 159 (50) | rebuild 50 | 0.95× | 1.09× |
+| grid | global | 98.400% / 99.300% | 115 [112–121] | 102 [99.2–102] | 170 [169–172] | 186 (50) | incremental 50 | 0.60× | 1.12× |
+| grid | local | 0.650% / 0.900% | 118 [110–120] | 100 [97.4–149] | 8.85 [8.75–9.35] | 12.1 (50) | incremental 50 | 11.20× | 1.11× |
+| grid | mixed | 0.200% / 13.500% | 112 [110–113] | 100 [97.8–101] | 104 [101–106] | 150 (50) | incremental 20, rebuild 30 | 1.00× | 1.12× |
+| grid | nonimproving | 0.000% / 0.000% | 127 [124–128] | 102 [101–105] | 8.70 [8.50–17.8] | 30.2 (50) | incremental 50 | 11.90× | 1.22× |
+| components | decrease | 0.000% / 0.400% | 46.9 [43.6–54.3] | 13.2 [12.8–16.9] | 7.10 [7.00–7.30] | 8.30 (50) | incremental 50 | 1.95× | 3.35× |
+| components | delete | 0.250% / 1.700% | 46.5 [44.5–51.9] | 15.5 [14.8–16.1] | 17.2 [16.4–17.9] | 29.4 (50) | rebuild 50 | 0.90× | 3.03× |
+| components | global | 4.500% / 4.500% | 49.8 [46.1–57.0] | 14.6 [13.8–18.1] | 12.7 [12.2–13.3] | 16.9 (50) | incremental 50 | 1.14× | 3.28× |
+| components | local | 0.700% / 0.800% | 53.9 [47.2–55.3] | 16.1 [15.8–16.4] | 7.40 [7.20–8.00] | 10.1 (50) | incremental 50 | 2.18× | 3.15× |
+| components | mixed | 0.200% / 0.200% | 47.5 [44.1–51.1] | 17.2 [16.2–19.6] | 9.50 [8.85–10.1] | 20.9 (50) | incremental 35, rebuild 15 | 1.84× | 2.70× |
+| components | nonimproving | 0.000% / 0.000% | 50.5 [45.0–58.5] | 15.8 [15.1–16.5] | 7.80 [7.65–8.20] | 32.0 (50) | incremental 50 | 1.88× | 3.12× |
+| hub | decrease | 0.100% / 0.300% | 93.2 [89.8–97.0] | 80.9 [78.9–82.0] | 8.80 [8.55–8.95] | 11.8 (50) | incremental 50 | 9.41× | 1.14× |
+| hub | delete | 0.200% / 0.300% | 93.0 [90.5–96.8] | 82.8 [81.9–84.0] | 88.6 [84.1–93.0] | 114 (50) | rebuild 50 | 0.94× | 1.12× |
+| hub | global | 0.150% / 0.200% | 111 [105–122] | 83.2 [81.0–83.7] | 9.25 [8.95–20.1] | 20.9 (50) | incremental 50 | 9.01× | 1.35× |
+| hub | local | 0.500% / 0.500% | 108 [97.9–120] | 83.2 [82.0–84.2] | 10.6 [10.4–10.9] | 13.3 (50) | incremental 50 | 7.81× | 1.26× |
+| hub | mixed | 0.150% / 0.300% | 99.0 [93.7–103] | 84.2 [81.5–85.3] | 84.5 [83.6–86.2] | 102 (50) | incremental 15, rebuild 35 | 1.00× | 1.19× |
+| hub | nonimproving | 0.000% / 0.000% | 97.9 [90.8–104] | 82.1 [80.0–89.9] | 8.50 [8.25–8.65] | 29.8 (50) | incremental 50 | 9.86× | 1.16× |
+| chain | decrease | 80.700% / 99.300% | 172 [164–179] | 160 [160–164] | 151 [147–184] | 238 (50) | incremental 50 | 1.10× | 1.06× |
+| chain | delete | 69.500% / 92.900% | 171 [162–174] | 159 [158–166] | 159 [158–161] | 181 (50) | rebuild 50 | 1.00× | 1.07× |
+| chain | global | 99.650% / 99.800% | 173 [163–175] | 163 [162–168] | 99.2 [95.7–189] | 259 (50) | incremental 50 | 1.59× | 1.05× |
+| chain | local | 0.200% / 0.200% | 168 [159–174] | 156 [155–175] | 5.60 [5.35–6.55] | 9.40 (50) | incremental 50 | 28.05× | 1.05× |
+| chain | mixed | 0.200% / 91.400% | 169 [162–178] | 161 [158–165] | 41.8 [39.7–42.6] | 168 (50) | incremental 35, rebuild 15 | 7.55× | 1.05× |
+| chain | nonimproving | 0.000% / 0.000% | 177 [167–194] | 168 [164–170] | 8.55 [8.10–9.40] | 32.0 (50) | incremental 50 | 19.93× | 1.06× |
 
 #### Connectivity (undirected): branch→probe per scenario (stream family)
 
 | Workload | Cohort | Affected (median / max) | A median [range] | B median [range] | C median [range] | C p95 (n) | C modes | B/C paired | A/B paired |
 |---|---|---|---|---|---|---|---|---|---|
-| ring | delete | n/a | 110 [80.5–114] | 30.0 [27.1–34.3] | 30.6 [29.1–33.1] | 50.7 (50) | rebuild 50 | 0.98× | 3.23× |
-| ring | insert | n/a | 111 [84.4–117] | 38.2 [36.8–44.0] | 9.50 [9.00–9.70] | 25.4 (50) | incremental 50 | 4.09× | 2.82× |
-| grid | delete | n/a | 98.9 [60.8–120] | 26.6 [24.1–46.9] | 28.4 [26.7–31.1] | 45.9 (50) | rebuild 50 | 0.94× | 2.66× |
-| grid | insert | n/a | 70.7 [67.7–130] | 34.0 [32.4–35.0] | 8.95 [8.70–9.25] | 21.9 (50) | incremental 50 | 3.71× | 2.13× |
-| components | delete | n/a | 69.8 [65.5–83.3] | 31.9 [26.1–45.4] | 32.0 [26.6–40.2] | 64.1 (50) | rebuild 50 | 0.93× | 2.26× |
-| components | insert | n/a | 84.7 [77.3–103] | 34.5 [33.7–36.3] | 10.7 [9.95–22.2] | 29.0 (50) | incremental 50 | 3.23× | 2.42× |
-| hub | delete | n/a | 63.1 [59.7–74.8] | 25.2 [23.1–43.5] | 28.2 [25.4–45.8] | 59.6 (50) | rebuild 50 | 0.87× | 2.47× |
-| hub | insert | n/a | 65.4 [63.1–75.8] | 26.9 [25.6–42.2] | 9.35 [8.95–15.7] | 23.2 (50) | incremental 50 | 2.79× | 2.42× |
-| chain | delete | n/a | 71.0 [65.5–103] | 31.1 [28.0–48.9] | 29.1 [28.1–51.3] | 54.4 (50) | rebuild 50 | 0.98× | 2.34× |
-| chain | insert | n/a | 80.5 [72.5–115] | 37.9 [36.5–55.4] | 9.35 [9.05–14.8] | 26.9 (50) | incremental 50 | 3.91× | 2.11× |
+| ring | delete | n/a | 77.5 [67.2–81.4] | 32.5 [31.4–33.8] | 35.5 [33.4–35.7] | 49.1 (50) | rebuild 50 | 0.88× | 2.32× |
+| ring | insert | n/a | 81.6 [75.2–89.8] | 37.5 [37.0–38.5] | 9.15 [8.75–9.30] | 30.4 (50) | incremental 50 | 4.14× | 2.14× |
+| grid | delete | n/a | 63.6 [60.2–65.2] | 27.6 [27.0–31.7] | 29.9 [28.8–30.1] | 43.5 (50) | rebuild 50 | 0.94× | 2.22× |
+| grid | insert | n/a | 70.3 [67.8–123] | 34.6 [34.0–39.5] | 9.05 [8.90–9.40] | 23.7 (50) | incremental 50 | 3.84× | 1.98× |
+| components | delete | n/a | 71.0 [65.0–76.0] | 29.1 [27.9–31.6] | 32.6 [31.6–33.3] | 50.8 (50) | rebuild 50 | 0.91× | 2.34× |
+| components | insert | n/a | 87.0 [77.2–89.8] | 35.5 [34.0–38.6] | 10.8 [10.5–11.2] | 30.8 (50) | incremental 50 | 3.35× | 2.35× |
+| hub | delete | n/a | 60.6 [59.6–62.3] | 26.4 [25.5–26.8] | 28.8 [26.9–30.2] | 38.9 (50) | rebuild 50 | 0.90× | 2.25× |
+| hub | insert | n/a | 58.4 [57.5–60.1] | 29.2 [27.2–30.2] | 9.20 [8.75–9.45] | 23.6 (50) | incremental 50 | 3.11× | 2.10× |
+| chain | delete | n/a | 72.1 [66.3–72.6] | 31.9 [30.8–33.8] | 33.4 [32.5–35.8] | 45.3 (50) | rebuild 50 | 0.93× | 2.24× |
+| chain | insert | n/a | 75.2 [74.2–85.0] | 38.5 [37.1–40.1] | 9.00 [8.70–9.60] | 28.3 (50) | incremental 50 | 4.23× | 1.99× |
 
 #### Adverse cases (C slower than a fresh build B, median paired ratio < 1)
 
-- sssp / grid / global: B/C = 0.63× (50 pairs)
-- sssp / ring / global: B/C = 0.78× (50 pairs)
-- conn / hub / delete: B/C = 0.87× (50 pairs)
-- sssp / components / delete: B/C = 0.91× (50 pairs)
-- conn / components / delete: B/C = 0.93× (50 pairs)
+- sssp / grid / global: B/C = 0.60× (50 pairs)
+- sssp / ring / global: B/C = 0.76× (50 pairs)
+- conn / ring / delete: B/C = 0.88× (50 pairs)
+- sssp / components / delete: B/C = 0.90× (50 pairs)
+- conn / hub / delete: B/C = 0.90× (50 pairs)
+- conn / components / delete: B/C = 0.91× (50 pairs)
+- conn / chain / delete: B/C = 0.93× (50 pairs)
+- sssp / hub / delete: B/C = 0.94× (50 pairs)
 - conn / grid / delete: B/C = 0.94× (50 pairs)
-- sssp / grid / mixed: B/C = 0.95× (50 pairs)
-- sssp / chain / delete: B/C = 0.95× (50 pairs)
-- sssp / ring / delete: B/C = 0.96× (50 pairs)
-- sssp / grid / delete: B/C = 0.97× (50 pairs)
-- conn / chain / delete: B/C = 0.98× (50 pairs)
-- conn / ring / delete: B/C = 0.98× (50 pairs)
-- sssp / hub / delete: B/C = 0.98× (50 pairs)
-- sssp / ring / mixed: B/C = 1.00× (50 pairs)
+- sssp / grid / delete: B/C = 0.95× (50 pairs)
+- sssp / ring / delete: B/C = 0.98× (50 pairs)
+- sssp / hub / mixed: B/C = 1.00× (50 pairs)
+- sssp / chain / delete: B/C = 1.00× (50 pairs)
 
 #### Phase breakdown (stream family, median µs per scenario, `ring` workload)
 
 | Kind | Cohort | Method | branch | edits | commit | index | probes | materialize | drop |
 |---|---|---|---|---|---|---|---|---|---|
-| conn | delete | A | 75.6 | 0.30 | 0.00 | 28.2 | 0.10 | 0.30 | 42.5 |
-| conn | delete | B | 0.10 | 4.95 | 0.60 | 22.1 | 2.80 | 0.00 | 3.90 |
-| conn | delete | C | 0.10 | 5.05 | 0.60 | 21.9 | 2.80 | 0.00 | 3.95 |
-| conn | insert | A | 75.8 | 2.50 | 0.00 | 30.3 | 0.10 | 0.30 | 44.2 |
-| conn | insert | B | 0.10 | 5.40 | 0.60 | 29.3 | 2.80 | 0.00 | 4.20 |
-| conn | insert | C | 0.10 | 5.35 | 0.70 | 0.50 | 2.75 | 0.00 | 3.30 |
-| sssp | decrease | A | 44.3 | 0.20 | 0.00 | 78.2 | 0.10 | 0.30 | 22.8 |
-| sssp | decrease | B | 0.10 | 4.50 | 0.50 | 106 | 1.70 | 2.30 | 3.60 |
-| sssp | decrease | C | 0.10 | 4.65 | 0.50 | 1.60 | 1.70 | 0.50 | 3.00 |
-| sssp | delete | A | 43.8 | 0.10 | 0.00 | 77.3 | 0.10 | 0.20 | 22.8 |
-| sssp | delete | B | 0.10 | 4.70 | 0.50 | 104 | 1.70 | 2.70 | 3.70 |
-| sssp | delete | C | 0.10 | 4.95 | 0.60 | 109 | 1.80 | 3.00 | 3.80 |
-| sssp | global | A | 44.9 | 0.70 | 0.00 | 79.0 | 0.10 | 0.30 | 23.0 |
-| sssp | global | B | 0.10 | 5.60 | 0.60 | 110 | 1.75 | 22.5 | 4.20 |
-| sssp | global | C | 0.10 | 5.90 | 0.60 | 147 | 1.80 | 26.6 | 4.20 |
-| sssp | local | A | 45.5 | 0.40 | 0.00 | 76.7 | 0.10 | 0.30 | 23.4 |
-| sssp | local | B | 0.10 | 5.35 | 0.70 | 107 | 1.75 | 2.80 | 3.80 |
-| sssp | local | C | 0.10 | 5.35 | 0.70 | 2.20 | 1.70 | 1.10 | 3.10 |
-| sssp | mixed | A | 43.2 | 0.40 | 0.00 | 77.5 | 0.10 | 0.25 | 21.6 |
-| sssp | mixed | B | 0.10 | 5.60 | 1.80 | 107 | 1.70 | 2.30 | 4.10 |
-| sssp | mixed | C | 0.10 | 5.50 | 1.65 | 106 | 1.80 | 2.30 | 3.70 |
-| sssp | nonimproving | A | 46.2 | 0.90 | 0.00 | 78.8 | 0.10 | 0.30 | 23.1 |
-| sssp | nonimproving | B | 0.10 | 5.95 | 0.80 | 113 | 1.80 | 2.20 | 4.50 |
-| sssp | nonimproving | C | 0.10 | 6.60 | 1.15 | 1.30 | 1.90 | 0.10 | 3.90 |
+| conn | delete | A | 57.7 | 0.20 | 0.00 | 18.1 | 0.10 | 0.20 | 26.6 |
+| conn | delete | B | 0.10 | 4.60 | 0.50 | 24.4 | 2.75 | 0.00 | 3.70 |
+| conn | delete | C | 0.10 | 4.70 | 0.50 | 27.2 | 2.70 | 0.00 | 3.75 |
+| conn | insert | A | 57.8 | 1.60 | 0.00 | 22.9 | 0.10 | 0.20 | 27.1 |
+| conn | insert | B | 0.10 | 5.20 | 0.60 | 28.9 | 2.80 | 0.00 | 4.15 |
+| conn | insert | C | 0.10 | 5.15 | 0.60 | 0.50 | 2.70 | 0.00 | 3.15 |
+| sssp | decrease | A | 46.1 | 0.20 | 0.00 | 77.5 | 0.10 | 0.20 | 22.6 |
+| sssp | decrease | B | 0.10 | 4.60 | 0.60 | 108 | 1.40 | 2.60 | 3.70 |
+| sssp | decrease | C | 0.10 | 4.35 | 0.50 | 1.55 | 1.40 | 0.50 | 2.90 |
+| sssp | delete | A | 45.7 | 0.10 | 0.00 | 76.4 | 0.10 | 0.20 | 22.4 |
+| sssp | delete | B | 0.10 | 4.45 | 0.60 | 107 | 1.40 | 2.80 | 3.50 |
+| sssp | delete | C | 0.10 | 4.50 | 0.50 | 109 | 1.40 | 2.75 | 3.55 |
+| sssp | global | A | 45.5 | 0.70 | 0.00 | 80.0 | 0.10 | 0.30 | 23.4 |
+| sssp | global | B | 0.10 | 5.40 | 0.60 | 110 | 1.40 | 19.4 | 4.10 |
+| sssp | global | C | 0.10 | 5.40 | 0.60 | 150 | 1.40 | 21.3 | 4.10 |
+| sssp | local | A | 44.8 | 0.45 | 0.00 | 77.1 | 0.10 | 0.30 | 23.1 |
+| sssp | local | B | 0.10 | 4.80 | 0.60 | 108 | 1.40 | 2.80 | 3.65 |
+| sssp | local | C | 0.10 | 4.80 | 0.70 | 2.25 | 1.40 | 1.00 | 3.05 |
+| sssp | mixed | A | 44.2 | 0.40 | 0.00 | 77.2 | 0.10 | 0.20 | 22.6 |
+| sssp | mixed | B | 0.10 | 5.50 | 1.80 | 108 | 1.40 | 2.40 | 4.00 |
+| sssp | mixed | C | 0.10 | 5.25 | 1.60 | 107 | 1.40 | 2.30 | 3.60 |
+| sssp | nonimproving | A | 45.2 | 0.70 | 0.00 | 80.4 | 0.10 | 0.30 | 23.4 |
+| sssp | nonimproving | B | 0.10 | 5.70 | 0.85 | 111 | 1.40 | 2.20 | 4.45 |
+| sssp | nonimproving | C | 0.10 | 5.50 | 0.95 | 1.00 | 1.40 | 0.10 | 3.40 |
 
 #### Complete repeated workflow (stream family; one process = ingest + first index + every scenario's branch→probe, materialization and drop)
 
 | Kind | Workload | Scenarios | A total ms [range] | B total ms [range] | C total ms [range] | A/C | B/C | C one-time − A one-time ms | A − C per scenario µs | C ahead of A after |
 |---|---|---|---|---|---|---|---|---|---|---|
-| sssp | ring | 60 | 9.3 [9.0–10.1] | 9.5 [9.2–11.0] | 6.2 [6.1–9.1] | 1.51× | 1.54× | 1.4 | 73.7 | 19 scenarios |
-| sssp | grid | 60 | 10.4 [8.5–11.7] | 8.3 [8.2–9.9] | 5.9 [5.8–7.4] | 1.76× | 1.42× | 1.3 | 96.0 | 14 scenarios |
-| sssp | components | 60 | 4.5 [4.4–5.1] | 2.7 [2.6–3.5] | 2.3 [2.3–3.4] | 1.97× | 1.17× | 1.3 | 57.9 | 22 scenarios |
-| sssp | hub | 60 | 8.1 [8.0–10.7] | 8.2 [6.8–10.4] | 3.7 [3.6–4.1] | 2.16× | 2.19× | 1.3 | 94.1 | 14 scenarios |
-| sssp | chain | 60 | 12.7 [11.9–15.5] | 13.4 [12.1–14.5] | 8.1 [7.6–9.9] | 1.57× | 1.65× | 1.3 | 98.7 | 14 scenarios |
-| conn | ring | 20 | 3.7 [2.6–3.8] | 2.1 [2.0–3.2] | 1.8 [1.7–2.0] | 2.09× | 1.19× | 0.9 | 140.0 | 7 scenarios |
-| conn | grid | 20 | 2.6 [2.0–3.8] | 1.7 [1.5–2.3] | 1.4 [1.4–1.4] | 1.83× | 1.19× | 0.7 | 95.0 | 8 scenarios |
-| conn | components | 20 | 2.4 [2.3–2.7] | 2.0 [1.9–2.2] | 1.9 [1.6–1.9] | 1.28× | 1.08× | 1.0 | 76.1 | 13 scenarios |
-| conn | hub | 20 | 2.0 [2.0–2.4] | 1.8 [1.7–2.7] | 1.8 [1.5–2.0] | 1.13× | 0.98× | 0.9 | 67.1 | 14 scenarios |
-| conn | chain | 20 | 2.4 [2.4–3.6] | 2.0 [2.0–2.7] | 1.8 [1.7–2.7] | 1.33× | 1.12× | 1.0 | 84.3 | 13 scenarios |
+| sssp | ring | 60 | 9.2 [9.0–9.6] | 8.9 [8.7–9.1] | 5.9 [5.6–6.1] | 1.57× | 1.51× | 1.0 | 71.5 | 14 scenarios |
+| sssp | grid | 60 | 8.8 [8.5–9.0] | 7.9 [7.7–8.3] | 5.6 [5.4–6.7] | 1.57× | 1.41× | 1.0 | 69.7 | 15 scenarios |
+| sssp | components | 60 | 4.9 [4.3–4.9] | 2.6 [2.2–2.6] | 2.0 [1.9–2.3] | 2.47× | 1.29× | 1.0 | 63.9 | 15 scenarios |
+| sssp | hub | 60 | 8.1 [7.6–8.4] | 6.6 [6.4–7.1] | 3.4 [3.3–3.6] | 2.40× | 1.95× | 1.0 | 95.4 | 10 scenarios |
+| sssp | chain | 60 | 12.5 [11.4–12.8] | 12.5 [11.7–13.1] | 7.3 [7.2–8.9] | 1.72× | 1.71× | 0.9 | 102.2 | 10 scenarios |
+| conn | ring | 20 | 2.5 [2.3–2.9] | 1.8 [1.7–1.8] | 1.5 [1.5–1.6] | 1.61× | 1.16× | 0.7 | 83.8 | 9 scenarios |
+| conn | grid | 20 | 2.0 [2.0–2.6] | 1.4 [1.3–1.5] | 1.1 [1.1–1.1] | 1.85× | 1.23× | 0.4 | 69.7 | 7 scenarios |
+| conn | components | 20 | 2.4 [2.4–2.6] | 1.7 [1.7–1.8] | 1.5 [1.5–1.6] | 1.59× | 1.14× | 0.8 | 83.5 | 10 scenarios |
+| conn | hub | 20 | 2.0 [1.9–2.0] | 1.4 [1.3–1.4] | 1.2 [1.1–1.2] | 1.69× | 1.17× | 0.5 | 65.1 | 8 scenarios |
+| conn | chain | 20 | 2.4 [2.3–2.4] | 1.8 [1.8–1.9] | 1.5 [1.5–1.5] | 1.56× | 1.21× | 0.8 | 80.1 | 10 scenarios |
 
 The workflow mixes every cohort of the profile, including the adverse ones; "C ahead of A after" divides C's extra one-time cost (ingestion into the persistent structure and the first index) by its median per-scenario saving over A.
 
@@ -702,36 +1076,36 @@ Share of a branch's persistent objects that are the very same allocation as in t
 
 | Kind | Workload | Method | ingest µs | first index µs | base live bytes | stream peak RSS | retain peak RSS | retained bytes/sibling (siblings) | max live bytes left after drop |
 |---|---|---|---|---|---|---|---|---|---|
-| sssp | ring | A | 106 | 84.7 | 133.9 KiB | 5.6 MiB | 6.6 MiB | 111.0 KiB (10) | 21.5 KiB |
-| sssp | ring | B | 1,383 | 143 | 375.3 KiB | 6.2 MiB | 6.2 MiB | 28.5 KiB (10) | 28.5 KiB |
-| sssp | ring | C | 1,397 | 151 | 375.3 KiB | 6.2 MiB | 6.2 MiB | 19.4 KiB (10) | 29.0 KiB |
-| sssp | grid | A | 105 | 71.7 | 134.1 KiB | 5.4 MiB | 6.6 MiB | 111.4 KiB (10) | 21.5 KiB |
-| sssp | grid | B | 1,391 | 136 | 375.6 KiB | 6.2 MiB | 6.4 MiB | 28.9 KiB (10) | 28.5 KiB |
-| sssp | grid | C | 1,338 | 131 | 375.6 KiB | 6.1 MiB | 6.3 MiB | 18.7 KiB (10) | 29.0 KiB |
-| sssp | components | A | 110 | 11.9 | 133.0 KiB | 5.5 MiB | 6.6 MiB | 110.6 KiB (10) | 21.5 KiB |
-| sssp | components | B | 1,354 | 39.6 | 360.2 KiB | 6.0 MiB | 6.0 MiB | 14.1 KiB (10) | 28.5 KiB |
-| sssp | components | C | 1,347 | 36.8 | 360.2 KiB | 6.0 MiB | 6.1 MiB | 13.1 KiB (10) | 29.0 KiB |
-| sssp | hub | A | 90.1 | 60.3 | 142.2 KiB | 5.8 MiB | 6.9 MiB | 112.7 KiB (10) | 21.5 KiB |
-| sssp | hub | B | 1,358 | 105 | 376.5 KiB | 6.2 MiB | 6.5 MiB | 37.8 KiB (10) | 28.5 KiB |
-| sssp | hub | C | 1,336 | 108 | 376.5 KiB | 6.3 MiB | 6.4 MiB | 22.7 KiB (10) | 29.0 KiB |
-| sssp | chain | A | 101 | 132 | 132.3 KiB | 5.5 MiB | 6.6 MiB | 109.2 KiB (10) | 21.5 KiB |
-| sssp | chain | B | 1,417 | 195 | 372.8 KiB | 6.0 MiB | 6.4 MiB | 28.0 KiB (10) | 28.5 KiB |
-| sssp | chain | C | 1,325 | 195 | 372.8 KiB | 6.1 MiB | 6.4 MiB | 22.0 KiB (10) | 29.0 KiB |
-| conn | ring | A | 322 | 41.7 | 240.0 KiB | 5.7 MiB | 7.5 MiB | 185.0 KiB (10) | 21.3 KiB |
-| conn | ring | B | 1,252 | 49.3 | 345.8 KiB | 5.9 MiB | 5.9 MiB | 21.7 KiB (10) | 23.8 KiB |
-| conn | ring | C | 1,203 | 45.7 | 345.8 KiB | 5.9 MiB | 6.0 MiB | 17.3 KiB (10) | 24.3 KiB |
-| conn | grid | A | 140 | 27.8 | 149.6 KiB | 5.3 MiB | 6.6 MiB | 124.4 KiB (10) | 21.3 KiB |
-| conn | grid | B | 926 | 44.6 | 300.6 KiB | 5.5 MiB | 5.6 MiB | 21.1 KiB (10) | 23.8 KiB |
-| conn | grid | C | 874 | 43.1 | 300.6 KiB | 5.6 MiB | 5.6 MiB | 16.8 KiB (10) | 24.3 KiB |
-| conn | components | A | 196 | 26.4 | 234.4 KiB | 5.6 MiB | 7.5 MiB | 180.4 KiB (10) | 21.3 KiB |
-| conn | components | B | 1,172 | 42.1 | 342.3 KiB | 5.9 MiB | 5.9 MiB | 21.2 KiB (10) | 23.8 KiB |
-| conn | components | C | 1,163 | 43.2 | 342.3 KiB | 5.9 MiB | 5.9 MiB | 17.8 KiB (10) | 24.3 KiB |
-| conn | hub | A | 179 | 20.3 | 203.6 KiB | 5.5 MiB | 7.1 MiB | 158.0 KiB (10) | 21.3 KiB |
-| conn | hub | B | 1,065 | 40.9 | 325.7 KiB | 5.8 MiB | 5.9 MiB | 24.2 KiB (10) | 23.8 KiB |
-| conn | hub | C | 1,047 | 40.5 | 325.7 KiB | 5.8 MiB | 5.9 MiB | 19.8 KiB (10) | 24.3 KiB |
-| conn | chain | A | 236 | 31.1 | 235.7 KiB | 5.6 MiB | 7.5 MiB | 181.6 KiB (10) | 21.3 KiB |
-| conn | chain | B | 1,204 | 45.6 | 343.3 KiB | 5.9 MiB | 5.9 MiB | 21.3 KiB (10) | 23.8 KiB |
-| conn | chain | C | 1,227 | 47.0 | 343.3 KiB | 5.9 MiB | 5.9 MiB | 17.0 KiB (10) | 24.3 KiB |
+| sssp | ring | A | 104 | 89.5 | 133.9 KiB | 5.5 MiB | 6.6 MiB | 111.0 KiB (10) | 21.5 KiB |
+| sssp | ring | B | 1,022 | 135 | 375.3 KiB | 6.1 MiB | 6.4 MiB | 29.1 KiB (10) | 34.9 KiB |
+| sssp | ring | C | 1,023 | 137 | 375.3 KiB | 6.2 MiB | 6.3 MiB | 20.1 KiB (10) | 35.5 KiB |
+| sssp | grid | A | 103 | 74.6 | 134.1 KiB | 5.5 MiB | 6.7 MiB | 111.4 KiB (10) | 21.5 KiB |
+| sssp | grid | B | 1,002 | 116 | 375.6 KiB | 6.1 MiB | 6.4 MiB | 29.6 KiB (10) | 34.9 KiB |
+| sssp | grid | C | 1,059 | 120 | 375.6 KiB | 6.2 MiB | 6.4 MiB | 19.4 KiB (10) | 35.4 KiB |
+| sssp | components | A | 105 | 13.1 | 133.0 KiB | 5.5 MiB | 6.6 MiB | 110.6 KiB (10) | 21.5 KiB |
+| sssp | components | B | 1,074 | 30.8 | 360.3 KiB | 6.1 MiB | 6.1 MiB | 14.7 KiB (10) | 34.9 KiB |
+| sssp | components | C | 1,040 | 29.6 | 360.3 KiB | 6.1 MiB | 6.1 MiB | 13.7 KiB (10) | 35.4 KiB |
+| sssp | hub | A | 97.4 | 64.8 | 142.2 KiB | 5.8 MiB | 7.0 MiB | 112.7 KiB (10) | 21.5 KiB |
+| sssp | hub | B | 1,049 | 101 | 376.5 KiB | 6.3 MiB | 6.5 MiB | 38.5 KiB (10) | 34.9 KiB |
+| sssp | hub | C | 1,012 | 99.7 | 376.5 KiB | 6.3 MiB | 6.5 MiB | 23.4 KiB (10) | 35.5 KiB |
+| sssp | chain | A | 114 | 135 | 132.3 KiB | 5.5 MiB | 6.6 MiB | 109.2 KiB (10) | 21.5 KiB |
+| sssp | chain | B | 994 | 185 | 372.9 KiB | 6.2 MiB | 6.5 MiB | 28.6 KiB (10) | 34.9 KiB |
+| sssp | chain | C | 1,025 | 183 | 372.9 KiB | 6.2 MiB | 6.4 MiB | 22.7 KiB (10) | 35.4 KiB |
+| conn | ring | A | 218 | 28.1 | 240.0 KiB | 5.7 MiB | 7.5 MiB | 185.0 KiB (10) | 21.3 KiB |
+| conn | ring | B | 928 | 48.7 | 349.8 KiB | 6.3 MiB | 6.3 MiB | 21.7 KiB (10) | 23.8 KiB |
+| conn | ring | C | 942 | 46.0 | 349.8 KiB | 6.3 MiB | 6.3 MiB | 17.3 KiB (10) | 24.3 KiB |
+| conn | grid | A | 137 | 26.3 | 149.6 KiB | 5.3 MiB | 6.7 MiB | 124.4 KiB (10) | 21.3 KiB |
+| conn | grid | B | 561 | 43.4 | 304.5 KiB | 5.7 MiB | 5.7 MiB | 21.1 KiB (10) | 23.8 KiB |
+| conn | grid | C | 572 | 42.7 | 304.5 KiB | 5.6 MiB | 5.7 MiB | 16.8 KiB (10) | 24.3 KiB |
+| conn | components | A | 198 | 25.3 | 234.4 KiB | 5.6 MiB | 7.5 MiB | 180.4 KiB (10) | 21.3 KiB |
+| conn | components | B | 950 | 45.8 | 346.3 KiB | 6.2 MiB | 6.3 MiB | 21.2 KiB (10) | 23.8 KiB |
+| conn | components | C | 962 | 43.4 | 346.3 KiB | 6.3 MiB | 6.3 MiB | 17.8 KiB (10) | 24.3 KiB |
+| conn | hub | A | 168 | 19.1 | 203.6 KiB | 5.7 MiB | 7.1 MiB | 158.0 KiB (10) | 21.3 KiB |
+| conn | hub | B | 658 | 39.9 | 329.7 KiB | 5.9 MiB | 6.0 MiB | 24.2 KiB (10) | 23.8 KiB |
+| conn | hub | C | 650 | 38.0 | 329.7 KiB | 5.9 MiB | 6.0 MiB | 19.8 KiB (10) | 24.3 KiB |
+| conn | chain | A | 193 | 26.3 | 235.7 KiB | 5.6 MiB | 7.5 MiB | 181.6 KiB (10) | 21.3 KiB |
+| conn | chain | B | 964 | 46.0 | 347.2 KiB | 6.2 MiB | 6.2 MiB | 21.3 KiB (10) | 23.8 KiB |
+| conn | chain | C | 940 | 45.0 | 347.2 KiB | 6.2 MiB | 6.2 MiB | 17.0 KiB (10) | 24.3 KiB |
 
 Live bytes are allocator-requested sizes from a counting allocator in the benchmark binary (allocator overhead and caching excluded); peak RSS is physical memory reported by the OS and includes allocator caches, so the two are not interchangeable.
 
@@ -742,16 +1116,22 @@ Live bytes are allocator-requested sizes from a counting allocator in the benchm
 ```bash
 python scripts/bench.py --profile smoke --run-id my-smoke && python scripts/bench_report.py build/bench/my-smoke
 python scripts/bench.py --profile standard --run-id my-standard && python scripts/bench_report.py build/bench/my-standard
+# Method C with the dynamic policy (A and B are measured again in the same run):
+python scripts/bench.py --profile standard --families stream --policy dynamic --run-id my-dynamic
 python scripts/bench_report.py build/bench/my-standard --compare build/bench/<earlier-standard-run>
 python scripts/verify.py --profile bench          # smoke + standard with reports
 # Python end to end (installed wheel + networkx==3.7 in the same environment):
 python scripts/bench_python.py --driver --profile smoke --methods B,C,D --reps 5
 python scripts/bench_python.py --driver --profile standard --methods B,C,D --reps 5 --nx-limit 10
+python scripts/bench_python.py --driver --profile standard --methods B,C --reps 5 --policy dynamic
 # Stretch profile, reduced as reported above:
 python scripts/bench.py --profile target --workloads ring --kinds sssp --scenarios 10 --reps 3 --warmup 1
 ```
 
-PowerShell: use `python scripts\bench.py ...` and `build\bench\...` paths. The runs quoted on this
-page are `smoke-pilot` (before the kernel optimization), `verify-smoke-full-20261220T133818Z`,
-`standard-20261220` (before), `standard-20261220-opt`, `python-smoke-20261220`,
-`python-standard-20261220` and `target-20261220`, all under the ignored `build/bench/`.
+PowerShell: use `python scripts\bench.py ...` and `build\bench\...` paths. `bench_report.py
+--update-docs` rewrites the matching generated section of this page (`--section` and, for
+`--compare`, `--title` / `--note` name it). The 0.2 runs quoted on this page are
+`smoke-20261221`, `standard-20261221`, `standard-20261221-dynamic`, `target-20261221`,
+`python-smoke-20261221`, `python-standard-20261221` and `python-standard-20261221-dynamic`; the 0.1
+comparisons use `standard-20261220`, `standard-20261220-opt` and `target-20261220`. All of them live
+under the ignored `build/bench/`.

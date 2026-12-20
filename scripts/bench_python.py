@@ -35,7 +35,7 @@ def load_plan(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def run_chronograph(plan: dict[str, Any], method: str, limit: int | None) -> dict[str, Any]:
+def run_chronograph(plan: dict[str, Any], method: str, limit: int | None, policy: str) -> dict[str, Any]:
     import chronograph as cg
 
     n = plan["vertices"]
@@ -50,7 +50,7 @@ def run_chronograph(plan: dict[str, Any], method: str, limit: int | None) -> dic
     del g
     src = name(plan["source"])
     t = time.perf_counter_ns()
-    base_paths = cg.sssp(base, src)
+    base_paths = cg.sssp(base, src, policy=policy)  # type: ignore[arg-type]
     first = time.perf_counter_ns() - t
     probes = [names[p] for p in plan["probes"]]
     cohorts = []
@@ -205,7 +205,11 @@ def verify_against_networkx(
 def child(args: argparse.Namespace) -> int:
     plan = load_plan(Path(args.plan))
     gc.collect()
-    result = run_networkx(plan, args.limit) if args.method == "D" else run_chronograph(plan, args.method, args.limit)
+    result = (
+        run_networkx(plan, args.limit)
+        if args.method == "D"
+        else run_chronograph(plan, args.method, args.limit, args.policy)
+    )
     mismatches = verify_against_networkx(plan, result, args.method, args.limit, args.verify_limit)
     for c in result["cohorts"]:
         for r in c["records"]:
@@ -227,6 +231,7 @@ def child(args: argparse.Namespace) -> int:
         networkx=nx_version,
         limit=args.limit,
         verify_limit=args.verify_limit,
+        policy=args.policy,
     )
     print(json.dumps(result))
     return 0 if mismatches == 0 else 1
@@ -262,6 +267,7 @@ def driver(args: argparse.Namespace) -> int:
         "workload": args.workload,
         "cohorts": args.cohorts,
         "methods": methods,
+        "policy": args.policy,
         "reps": args.reps,
         "warmup": args.warmup,
         "python": sys.version,
@@ -285,6 +291,8 @@ def driver(args: argparse.Namespace) -> int:
                 method,
                 "--verify-limit",
                 str(args.verify_limit),
+                "--policy",
+                args.policy,
             ] + (["--limit", str(limit)] if limit else [])
             t = time.perf_counter()
             proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
@@ -310,9 +318,34 @@ def driver(args: argparse.Namespace) -> int:
     return 0 if failures == 0 else 1
 
 
+def matched_table(rows: dict[tuple[str, str], list[tuple[int, int, dict[str, Any]]]]) -> list[str]:
+    """B, C and NetworkX (D) on exactly the scenarios that every method ran (D may be limited)."""
+    methods = {m for _, m in rows}
+    if not {"B", "C", "D"} <= methods:
+        return []
+    out = [
+        "",
+        "Matched comparison: median branch→probe µs over the scenarios that all three methods ran "
+        "(the first k of each cohort in every measured process).\n",
+        "| Cohort | k | B | C | D (NetworkX) | D/B | D/C |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    for cohort in sorted({c for c, _ in rows}):
+        k = min(1 + max(index for _, index, _ in rows[(cohort, m)]) for m in ("B", "C", "D"))
+        med = {
+            m: statistics.median(r["branch_to_probe_ns"] for _, index, r in rows[(cohort, m)] if index < k)
+            for m in ("B", "C", "D")
+        }
+        out.append(
+            f"| {cohort} | {k} | {med['B'] / 1e3:,.1f} | {med['C'] / 1e3:,.1f} | {med['D'] / 1e3:,.1f} | "
+            f"{med['D'] / med['B']:,.0f}× | {med['D'] / med['C']:,.0f}× |"
+        )
+    return out
+
+
 def report(out: Path) -> None:
     manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
-    rows: dict[tuple[str, str], list[tuple[int, dict[str, Any]]]] = {}
+    rows: dict[tuple[str, str], list[tuple[int, int, dict[str, Any]]]] = {}
     setup: dict[str, list[tuple[int, int]]] = {}
     for meta_path in sorted((out / "raw").glob("*.meta.json")):
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -322,10 +355,11 @@ def report(out: Path) -> None:
         rep = int(meta_path.name.split("rep")[1].split(".")[0])
         setup.setdefault(doc["method"], []).append((doc["ingest_ns"], doc["first_index_ns"]))
         for c in doc["cohorts"]:
-            for r in c["records"]:
-                rows.setdefault((c["cohort"], doc["method"]), []).append((rep, r))
+            for index, r in enumerate(c["records"]):
+                rows.setdefault((c["cohort"], doc["method"]), []).append((rep, index, r))
     lines = [
-        f"### Python end-to-end — `{manifest['run_id']}` ({manifest['profile']}, workload {manifest['workload']})\n",
+        f"### Python end-to-end — `{manifest['run_id']}` ({manifest['profile']}, workload {manifest['workload']}, "
+        f"method C policy `{manifest.get('policy', 'conservative')}`)\n",
         f"- {manifest['python'].split()[0]} on {manifest['platform']}; {manifest['warmup']} warm-up + "
         f"{manifest['reps']} measured processes per method; scenario limits {manifest['limit_by_method']}; "
         f"each process verified its first {manifest['verify_limit']} scenarios per cohort against NetworkX "
@@ -333,10 +367,10 @@ def report(out: Path) -> None:
         "| Method | ingest ms | first index ms |",
         "|---|---|---|",
     ]
-    for m, vals in sorted(setup.items()):
+    for m, costs in sorted(setup.items()):
         lines.append(
-            f"| {m} | {statistics.median(v[0] for v in vals) / 1e6:,.1f} | "
-            f"{statistics.median(v[1] for v in vals) / 1e6:,.1f} |"
+            f"| {m} | {statistics.median(v[0] for v in costs) / 1e6:,.1f} | "
+            f"{statistics.median(v[1] for v in costs) / 1e6:,.1f} |"
         )
     lines += [
         "",
@@ -344,16 +378,17 @@ def report(out: Path) -> None:
         "|---|---|---|---|---|---|---|",
     ]
     for (cohort, m), items in sorted(rows.items()):
-        vals = sorted(r["branch_to_probe_ns"] for _, r in items)
+        vals = sorted(r["branch_to_probe_ns"] for _, _, r in items)
         p95 = vals[min(len(vals) - 1, round(0.95 * (len(vals) - 1)))]
         modes: dict[str, int] = {}
-        for _, r in items:
+        for _, _, r in items:
             modes[r.get("mode", "n/a")] = modes.get(r.get("mode", "n/a"), 0) + 1
         lines.append(
             f"| {cohort} | {m} | {len(items)} | {statistics.median(vals) / 1e3:,.1f} | {p95 / 1e3:,.1f} | "
-            f"{statistics.median(r['index_ns'] for _, r in items) / 1e3:,.1f} | "
+            f"{statistics.median(r['index_ns'] for _, _, r in items) / 1e3:,.1f} | "
             f"{', '.join(f'{k} {v}' for k, v in sorted(modes.items()))} |"
         )
+    lines += matched_table(rows)
     (out / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -376,6 +411,12 @@ def main() -> int:
     ap.add_argument("--run-id", default=None)
     ap.add_argument("--plan", default=None)
     ap.add_argument("--method", default=None)
+    ap.add_argument(
+        "--policy",
+        choices=("conservative", "dynamic"),
+        default="conservative",
+        help="update policy of method C's index",
+    )
     args = ap.parse_args()
     if args.report:
         report(args.report)

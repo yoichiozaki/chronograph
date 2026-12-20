@@ -84,7 +84,13 @@ Short record of reversible decisions and their tradeoffs. Newest last.
 19. **Dense working labels.** Updates that touch more than `max(4096, bound / 16)` labels continue on
     a dense array and convert back with `from_dense_sharing`, which reuses every unchanged trie
     leaf and branch. The threshold balances one `O(bound)` conversion against `O(h)` path copies per
-    write; results are identical either way (tests force both representations).
+    write; results are identical either way (tests force both representations). A sweep on the
+    standard profile (method C, cohorts global/decrease/mixed, 3 processes per variant, divisors
+    16, 8, 5 and 4, i.e. 4,096 to 12,500 labels) kept 16: larger thresholds shorten mid-sized
+    updates (`hub` global, a median of 5,000 changed labels: 9–11% less index time) but lengthen the
+    updates that change almost every label, which are already slower than a fresh build (`chain`
+    global +4% / +12% / +17%, `grid` global +3% / +7% / +10%). The price is visible against 0.1,
+    which had no dense switch: `hub` global went from B/C 5.7× to 4.9×.
 20. **Dynamic connectivity by bounded reconnection search** instead of a fully dynamic structure
     (Holm–de Lichtenberg–Thorup): a persistent HDT forest would multiply memory per version and
     code size. A bidirectional BFS per removed edge with a shared budget of `max(1024, (bound + m)
