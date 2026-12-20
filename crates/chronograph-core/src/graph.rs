@@ -43,6 +43,64 @@ impl Adj {
 
 pub(crate) type Bucket = Arc<[Adj]>;
 
+/// Neighbor order used while merging a batch of edges into buckets (UTF-8 order of IDs, either
+/// through the lineage's rank table or by direct comparison).
+enum NeighborOrder {
+    Ranks(Arc<[u32]>),
+    Names,
+}
+
+/// Position (in input order) of the first key equal to an earlier key, if any. Sorting instead
+/// of hashing keeps this linear (radix sort) with no input-dependent hash collisions.
+fn first_duplicate(keys: impl Iterator<Item = (Handle, Handle)>) -> Option<usize> {
+    let mut tagged: Vec<(u64, u32)> = keys
+        .enumerate()
+        .map(|(i, (a, b))| ((u64::from(a) << 32) | u64::from(b), i as u32))
+        .collect();
+    radix_sort(&mut tagged);
+    tagged
+        .windows(2)
+        .filter(|w| w[0].0 == w[1].0)
+        .map(|w| w[1].1 as usize)
+        .min()
+}
+
+/// Stable LSD radix sort by the `u64` key (16-bit digits; digits equal across all keys are
+/// skipped). Small inputs use a comparison sort. Equal keys keep their input order.
+fn radix_sort(items: &mut Vec<(u64, u32)>) {
+    if items.len() < 4096 {
+        items.sort_unstable();
+        return;
+    }
+    let mut buffer = vec![(0u64, 0u32); items.len()];
+    let (mut low, mut high) = (u64::MAX, 0u64);
+    for &(k, _) in items.iter() {
+        low &= k;
+        high |= k;
+    }
+    for shift in (0..64).step_by(16) {
+        if (low >> shift) & 0xFFFF == (high >> shift) & 0xFFFF {
+            continue; // every key has the same digit here
+        }
+        let mut counts = vec![0usize; 1 << 16];
+        for &(k, _) in items.iter() {
+            counts[((k >> shift) & 0xFFFF) as usize] += 1;
+        }
+        let mut sum = 0;
+        for c in counts.iter_mut() {
+            let n = *c;
+            *c = sum;
+            sum += n;
+        }
+        for &item in items.iter() {
+            let d = ((item.0 >> shift) & 0xFFFF) as usize;
+            buffer[counts[d]] = item;
+            counts[d] += 1;
+        }
+        std::mem::swap(items, &mut buffer);
+    }
+}
+
 fn empty_bucket() -> Bucket {
     static EMPTY: OnceLock<Bucket> = OnceLock::new();
     EMPTY.get_or_init(|| Arc::from(Vec::new())).clone()
@@ -481,8 +539,10 @@ impl Graph {
         S: AsRef<str>,
     {
         let ids: Vec<S> = ids.into_iter().collect();
+        if ids.is_empty() {
+            return Ok(());
+        }
         let mut seen: HashSet<&str> = HashSet::with_capacity(ids.len());
-        let mut fresh = 0usize;
         for id in &ids {
             let id = id.as_ref();
             if id.is_empty() {
@@ -491,8 +551,18 @@ impl Graph {
             if !seen.insert(id) {
                 return Err(Error::DuplicateNode(id.into()));
             }
-            match self.lineage.symbols.lookup(id) {
-                Some(h) if self.state.contains(h) => return Err(Error::NodeExists(id.into())),
+        }
+        drop(seen);
+        let known = self
+            .lineage
+            .symbols
+            .lookup_many(ids.iter().map(AsRef::as_ref));
+        let mut fresh = 0usize;
+        for (id, h) in ids.iter().zip(&known) {
+            match h {
+                Some(h) if self.state.contains(*h) => {
+                    return Err(Error::NodeExists(id.as_ref().into()));
+                }
                 Some(_) => {}
                 None => fresh += 1,
             }
@@ -504,9 +574,27 @@ impl Graph {
             .lineage
             .symbols
             .intern_many(ids.iter().map(AsRef::as_ref))?;
-        for h in handles {
-            self.put_node(h);
-            self.note_node(h, false, true);
+        if self.state.nodes.len() == 0 {
+            // Bulk load into an empty version: build the trie bottom-up in one pass.
+            let bound = self
+                .state
+                .bound
+                .max(handles.iter().map(|&h| h as usize + 1).max().unwrap_or(0));
+            let mut dense: Vec<Option<NodeEntry>> = vec![None; bound];
+            for &h in &handles {
+                dense[h as usize] = Some(NodeEntry::empty());
+            }
+            self.state.nodes = PVec::from_dense(&dense);
+            self.state.bound = bound;
+            self.storage.trie_nodes_created += self.state.nodes.node_count();
+            for &h in &handles {
+                self.note_node(h, false, true);
+            }
+        } else {
+            for h in handles {
+                self.put_node(h);
+                self.note_node(h, false, true);
+            }
         }
         Ok(())
     }
@@ -560,30 +648,56 @@ impl Graph {
     }
 
     /// Adds edges atomically. Endpoints must exist; existing edges and duplicates within the
-    /// batch (either orientation for undirected graphs) are rejected before any change.
-    /// Buckets touched by the batch are rebuilt once per node.
+    /// batch (either orientation for undirected graphs) are rejected before any change: unknown
+    /// endpoints and existing edges are reported in input order, then duplicates. Buckets touched
+    /// by the batch are rebuilt once per node.
     pub fn add_edges<I, S>(&mut self, edges: I) -> Result<()>
     where
         I: IntoIterator<Item = (S, S, u64)>,
         S: AsRef<str>,
     {
         let edges: Vec<(S, S, u64)> = edges.into_iter().collect();
+        if edges.is_empty() {
+            return Ok(());
+        }
         let names = self.lineage.symbols.view();
-        let mut keys: HashSet<(Handle, Handle)> = HashSet::with_capacity(edges.len());
+        let known = self
+            .lineage
+            .symbols
+            .lookup_many(edges.iter().flat_map(|(u, v, _)| [u.as_ref(), v.as_ref()]));
+        let present = |h: &Option<Handle>| h.filter(|&h| self.state.contains(h));
+        // Without any edge in the version, no edge can already exist.
+        let check_existing = self.state.edge_count > 0;
         let mut resolved: Vec<(Handle, Handle, u64)> = Vec::with_capacity(edges.len());
-        for (u, v, w) in &edges {
-            let (u, v) = (u.as_ref(), v.as_ref());
-            let (hu, hv) = (self.resolve(u)?, self.resolve(v)?);
-            if self.state.edge_weight(hu, hv, &names).is_some() {
-                return Err(Error::EdgeExists(u.into(), v.into()));
-            }
-            if !keys.insert(self.key(hu, hv)) {
-                return Err(Error::DuplicateEdge(u.into(), v.into()));
+        let mut first_error = None;
+        for (i, (u, v, w)) in edges.iter().enumerate() {
+            let (Some(hu), Some(hv)) = (present(&known[2 * i]), present(&known[2 * i + 1])) else {
+                let missing = if present(&known[2 * i]).is_none() {
+                    u
+                } else {
+                    v
+                };
+                first_error = Some(Error::NodeNotFound(missing.as_ref().into()));
+                break;
+            };
+            if check_existing && self.state.edge_weight(hu, hv, &names).is_some() {
+                first_error = Some(Error::EdgeExists(u.as_ref().into(), v.as_ref().into()));
+                break;
             }
             resolved.push((hu, hv, *w));
         }
-        drop(keys);
-        self.bulk_link(&resolved, &names);
+        drop(known);
+        // A duplicate among the edges before the first other error comes earlier in input order.
+        if let Some(d) = first_duplicate(resolved.iter().map(|&(u, v, _)| self.key(u, v))) {
+            let (u, v, _) = &edges[d];
+            return Err(Error::DuplicateEdge(u.as_ref().into(), v.as_ref().into()));
+        }
+        if let Some(e) = first_error {
+            return Err(e);
+        }
+        let order = self.neighbor_order(resolved.len());
+        let plan = self.plan_links(&resolved, &order, &names);
+        self.apply_links(&plan, &order, &names);
         self.state.edge_count += resolved.len();
         for &(hu, hv, w) in &resolved {
             self.state.weight_bound = self.state.weight_bound.max(w);
@@ -593,57 +707,120 @@ impl Graph {
         Ok(())
     }
 
-    fn bulk_link(&mut self, edges: &[(Handle, Handle, u64)], names: &NamesView) {
-        if edges.is_empty() {
-            return;
+    /// How a batch of `k` edges orders neighbors: the lineage's ID-rank table when it already
+    /// covers this version or the batch is large enough to amortize computing it (`O(n log n)`,
+    /// cached), otherwise direct ID comparison.
+    fn neighbor_order(&self, k: usize) -> NeighborOrder {
+        let compute = k.saturating_mul(4) >= self.state.bound;
+        match self.lineage.symbols.ranks(self.state.bound, compute) {
+            Some(ranks) => NeighborOrder::Ranks(ranks),
+            None => NeighborOrder::Names,
         }
-        // (owner, incoming bucket?, entry)
-        let mut adds: Vec<(Handle, bool, Adj)> = Vec::with_capacity(edges.len() * 2);
+    }
+
+    /// Bucket entries `(owner, incoming bucket?, entry)` for `edges` (free of duplicates),
+    /// grouped by bucket and sorted by neighbor ID within each group.
+    fn plan_links(
+        &self,
+        edges: &[(Handle, Handle, u64)],
+        order: &NeighborOrder,
+        names: &NamesView,
+    ) -> Vec<(Handle, bool, Adj)> {
+        let directed = self.lineage.directed;
+        let mut entries: Vec<(Handle, bool, Adj)> = Vec::with_capacity(edges.len() * 2);
         for &(u, v, w) in edges {
-            adds.push((u, false, Adj::new(v, w)));
-            if self.lineage.directed {
-                adds.push((v, true, Adj::new(u, w)));
+            entries.push((u, false, Adj::new(v, w)));
+            if directed {
+                entries.push((v, true, Adj::new(u, w)));
             } else if u != v {
-                adds.push((v, false, Adj::new(u, w)));
+                entries.push((v, false, Adj::new(u, w)));
             }
         }
-        // Rank neighbors by external ID once, then sort entries by integer keys.
-        let mut uniq: Vec<Handle> = adds.iter().map(|a| a.2.node).collect();
-        uniq.sort_unstable();
-        uniq.dedup();
-        uniq.sort_unstable_by(|&a, &b| names.get(a).cmp(names.get(b)));
-        let max = uniq.iter().copied().max().unwrap_or(0) as usize;
-        let mut rank = vec![0u32; max + 1];
-        for (r, &h) in uniq.iter().enumerate() {
-            rank[h as usize] = r as u32;
+        match order {
+            NeighborOrder::Ranks(ranks) if entries.len() * 4 >= self.state.bound => {
+                // Counting sort by bucket, then a small sort inside each bucket.
+                let slot = |o: Handle, incoming: bool| 2 * o as usize + usize::from(incoming);
+                let mut starts = vec![0usize; 2 * self.state.bound + 1];
+                for &(o, incoming, _) in &entries {
+                    starts[slot(o, incoming) + 1] += 1;
+                }
+                for i in 1..starts.len() {
+                    starts[i] += starts[i - 1];
+                }
+                let mut next = starts.clone();
+                let mut sorted = vec![(0, false, Adj::new(0, 0)); entries.len()];
+                for e in entries {
+                    let s = slot(e.0, e.1);
+                    sorted[next[s]] = e;
+                    next[s] += 1;
+                }
+                for s in 0..starts.len() - 1 {
+                    if starts[s + 1] - starts[s] > 1 {
+                        sorted[starts[s]..starts[s + 1]]
+                            .sort_unstable_by_key(|e| ranks[e.2.node as usize]);
+                    }
+                }
+                entries = sorted;
+            }
+            NeighborOrder::Ranks(ranks) => {
+                entries.sort_unstable_by_key(|&(o, incoming, a)| {
+                    (o, incoming, ranks[a.node as usize])
+                });
+            }
+            NeighborOrder::Names => {
+                entries.sort_unstable_by(|x, y| {
+                    (x.0, x.1)
+                        .cmp(&(y.0, y.1))
+                        .then_with(|| names.get(x.2.node).cmp(names.get(y.2.node)))
+                });
+            }
         }
-        adds.sort_unstable_by_key(|&(owner, incoming, a)| (owner, incoming, rank[a.node as usize]));
+        debug_assert!(
+            entries
+                .windows(2)
+                .all(|p| (p[0].0, p[0].1, p[0].2.node) != (p[1].0, p[1].1, p[1].2.node)),
+            "duplicates are rejected before planning"
+        );
+        entries
+    }
+
+    /// Merges planned entries into their buckets, one rebuild per touched bucket.
+    fn apply_links(
+        &mut self,
+        plan: &[(Handle, bool, Adj)],
+        order: &NeighborOrder,
+        names: &NamesView,
+    ) {
+        let before = |x: Handle, y: Handle| match order {
+            NeighborOrder::Ranks(ranks) => ranks[x as usize] < ranks[y as usize],
+            NeighborOrder::Names => names.get(x) < names.get(y),
+        };
         let mut i = 0;
-        while i < adds.len() {
-            let (owner, incoming) = (adds[i].0, adds[i].1);
-            let mut j = i;
-            while j < adds.len() && adds[j].0 == owner && adds[j].1 == incoming {
+        while i < plan.len() {
+            let (owner, incoming) = (plan[i].0, plan[i].1);
+            let mut j = i + 1;
+            while j < plan.len() && plan[j].0 == owner && plan[j].1 == incoming {
                 j += 1;
             }
-            let fresh: Vec<Adj> = adds[i..j].iter().map(|a| a.2).collect();
+            let fresh = &plan[i..j];
             self.update_entry(owner, |e, st| {
                 let b = if incoming { &mut e.inc } else { &mut e.out };
                 let merged: Bucket = if b.is_empty() {
-                    Arc::from(fresh)
+                    fresh.iter().map(|f| f.2).collect()
                 } else {
                     let mut out = Vec::with_capacity(b.len() + fresh.len());
                     let (mut x, mut y) = (0, 0);
                     while x < b.len() && y < fresh.len() {
-                        if names.get(b[x].node) < names.get(fresh[y].node) {
+                        if before(b[x].node, fresh[y].2.node) {
                             out.push(b[x]);
                             x += 1;
                         } else {
-                            out.push(fresh[y]);
+                            out.push(fresh[y].2);
                             y += 1;
                         }
                     }
                     out.extend_from_slice(&b[x..]);
-                    out.extend_from_slice(&fresh[y..]);
+                    out.extend(fresh[y..].iter().map(|f| f.2));
                     Arc::from(out)
                 };
                 st.buckets_rebuilt += 1;
@@ -1030,4 +1207,51 @@ pub struct SharingReport {
     pub shared_buckets: u64,
     /// Total trie nodes (branches and leaves) of the left-hand structure.
     pub trie_nodes: u64,
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::{first_duplicate, radix_sort};
+
+    #[test]
+    fn radix_sort_matches_a_stable_comparison_sort() {
+        let mut s = 7u64;
+        let mut next = || {
+            s = s
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            s
+        };
+        for (n, mask) in [
+            (10, u64::MAX),
+            (5_000, u64::MAX),
+            (20_000, 0xFFFF_0000_FFFF),
+            (9_000, 0xFF),
+        ] {
+            let mut items: Vec<(u64, u32)> = (0..n).map(|i| (next() & mask, i as u32)).collect();
+            let mut expected = items.clone();
+            expected.sort_by_key(|&(k, _)| k); // stable: equal keys keep input order
+            radix_sort(&mut items);
+            assert_eq!(items, expected, "n = {n}");
+        }
+    }
+
+    #[test]
+    fn first_duplicate_reports_the_earliest_repeat() {
+        assert_eq!(first_duplicate([(1, 2), (3, 4)].into_iter()), None);
+        assert_eq!(
+            first_duplicate([(1, 2), (3, 4), (1, 2), (3, 4)].into_iter()),
+            Some(2)
+        );
+        assert_eq!(
+            first_duplicate([(5, 5), (1, 2), (1, 2), (5, 5)].into_iter()),
+            Some(2)
+        );
+        let many: Vec<(u32, u32)> = (0..10_000).map(|i| (i % 7_000, i / 7_000)).collect();
+        assert_eq!(first_duplicate(many.iter().copied()), None);
+        let mut repeated = many.clone();
+        repeated.push(many[123]);
+        repeated.push(many[5]);
+        assert_eq!(first_duplicate(repeated.into_iter()), Some(10_000));
+    }
 }

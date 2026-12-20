@@ -51,6 +51,15 @@ impl SymbolTable {
         read(&self.index).get(name).copied()
     }
 
+    /// [`SymbolTable::lookup`] for many names under one read lock.
+    pub(crate) fn lookup_many<'a>(
+        &self,
+        names: impl IntoIterator<Item = &'a str>,
+    ) -> Vec<Option<Handle>> {
+        let index = read(&self.index);
+        names.into_iter().map(|n| index.get(n).copied()).collect()
+    }
+
     pub(crate) fn len(&self) -> usize {
         read(&self.index).len()
     }
@@ -93,13 +102,15 @@ impl SymbolTable {
     }
 
     /// Interns all names (existing names keep their handle). Callers validate capacity first,
-    /// so the error path only guards against pathological growth.
+    /// so the error path only guards against pathological growth. Each name is hashed once
+    /// when it is new; the chunk directory is grown at most once per chunk.
     pub(crate) fn intern_many<'a, I>(&self, names: I) -> Result<Vec<Handle>>
     where
         I: IntoIterator<Item = &'a str>,
     {
         let mut index = write(&self.index);
         let mut out = Vec::new();
+        let mut dir: Option<Arc<Vec<Chunk>>> = None;
         for name in names {
             if let Some(&h) = index.get(name) {
                 out.push(h);
@@ -109,29 +120,38 @@ impl SymbolTable {
             if n >= MAX_HANDLES {
                 return Err(Error::CapacityExceeded);
             }
-            let h = n as Handle;
+            let chunk = n >> CHUNK_BITS;
+            if dir.as_ref().is_none_or(|d| d.len() <= chunk) {
+                dir = Some(self.directory_covering(chunk));
+            }
             let arc: Arc<str> = Arc::from(name);
-            self.publish(h, arc.clone());
-            index.insert(arc, h);
-            out.push(h);
+            let slots = &dir.as_ref().expect("directory covers the chunk")[chunk];
+            let fresh = slots[n & (CHUNK - 1)].set(arc.clone()).is_ok();
+            debug_assert!(fresh, "handle published twice");
+            index.insert(arc, n as Handle);
+            out.push(n as Handle);
         }
         Ok(out)
     }
 
-    fn publish(&self, h: Handle, name: Arc<str>) {
-        let chunk = h as usize >> CHUNK_BITS;
-        if read(&self.dir).len() <= chunk {
-            let mut dir = write(&self.dir);
-            if dir.len() <= chunk {
-                let mut grown = Vec::with_capacity(dir.len() + 1);
-                grown.extend(dir.iter().cloned());
-                grown.push((0..CHUNK).map(|_| OnceLock::new()).collect());
-                *dir = Arc::new(grown);
+    /// The current chunk directory, grown (copy-on-write) to cover `chunk` if necessary.
+    fn directory_covering(&self, chunk: usize) -> Arc<Vec<Chunk>> {
+        {
+            let dir = read(&self.dir);
+            if dir.len() > chunk {
+                return dir.clone();
             }
         }
-        let dir = read(&self.dir).clone();
-        let fresh = dir[chunk][h as usize & (CHUNK - 1)].set(name).is_ok();
-        debug_assert!(fresh, "handle published twice");
+        let mut dir = write(&self.dir);
+        if dir.len() <= chunk {
+            let mut grown = Vec::with_capacity(chunk + 1);
+            grown.extend(dir.iter().cloned());
+            while grown.len() <= chunk {
+                grown.push((0..CHUNK).map(|_| OnceLock::new()).collect());
+            }
+            *dir = Arc::new(grown);
+        }
+        dir.clone()
     }
 }
 
