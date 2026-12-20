@@ -1,4 +1,4 @@
-"""Black-box tests of the installed ``chronograph`` package (stdlib only)."""
+"""Black-box tests of the installed ``chronograph`` package: core API (stdlib only)."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import threading
 import time
 import unittest
 import weakref
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 
 import chronograph as cg
 
@@ -22,23 +22,28 @@ def tokyo() -> cg.Snapshot:
 
 class Provenance(unittest.TestCase):
     def test_native_module_belongs_to_this_interpreter(self) -> None:
+        import importlib.metadata
+
         import chronograph._native as native
 
         self.assertTrue(native.__file__.startswith(sys.prefix), (native.__file__, sys.prefix))
-        self.assertEqual(cg.__version__, "0.1.0")
+        self.assertEqual(cg.__version__, importlib.metadata.version("chronograph-vg"))
         self.assertIsNotNone(cg.__doc__)
+        self.assertEqual(sorted(cg.__all__), sorted(set(cg.__all__)))
+        for name in cg.__all__:
+            self.assertTrue(hasattr(cg, name), name)
 
 
 class Validation(unittest.TestCase):
     def test_mutators_return_none(self) -> None:
         g = cg.Graph()
-        self.assertIsNone(g.add_node("a"))
-        self.assertIsNone(g.add_nodes(["b", "c"]))
-        self.assertIsNone(g.add_edge("a", "b"))
-        self.assertIsNone(g.add_edges([("b", "c", 2)]))
-        self.assertIsNone(g.set_weight("a", "b", 5))
-        self.assertIsNone(g.remove_edge("a", "b"))
-        self.assertIsNone(g.remove_node("c"))
+        self.assertIsNone(g.add_node("a"))  # type: ignore[func-returns-value]
+        self.assertIsNone(g.add_nodes(["b", "c"]))  # type: ignore[func-returns-value]
+        self.assertIsNone(g.add_edge("a", "b"))  # type: ignore[func-returns-value]
+        self.assertIsNone(g.add_edges([("b", "c", 2)]))  # type: ignore[func-returns-value]
+        self.assertIsNone(g.set_weight("a", "b", 5))  # type: ignore[func-returns-value]
+        self.assertIsNone(g.remove_edge("a", "b"))  # type: ignore[func-returns-value]
+        self.assertIsNone(g.remove_node("c"))  # type: ignore[func-returns-value]
         self.assertEqual(g.commit().edge_count, 0)
 
     def test_id_types(self) -> None:
@@ -108,7 +113,7 @@ class Validation(unittest.TestCase):
         base = tokyo()
         g = base.branch()
         g.set_weight("Tokyo", "Osaka", 7)
-        failures = [
+        failures: list[Callable[[], object]] = [
             lambda: g.add_node("Tokyo"),
             lambda: g.add_edge("Tokyo", "Kyoto", 1),
             lambda: g.remove_edge("Osaka", "Tokyo"),
@@ -230,12 +235,12 @@ class Versions(unittest.TestCase):
         base = tokyo()
         g = base.branch()
         for call in (
-            lambda: cg.sssp(g, "Tokyo"),
-            lambda: cg.diff(g, base),
+            lambda: cg.sssp(g, "Tokyo"),  # type: ignore[arg-type]
+            lambda: cg.diff(g, base),  # type: ignore[arg-type]
             lambda: cg.bfs(g, "Tokyo"),  # type: ignore[arg-type]
-            lambda: cg.sssp(base, "Tokyo").at(g),
-            lambda: cg.connectivity(g),
-        ):  # type: ignore[arg-type]
+            lambda: cg.sssp(base, "Tokyo").at(g),  # type: ignore[arg-type]
+            lambda: cg.connectivity(g),  # type: ignore[arg-type]
+        ):
             with self.assertRaises(TypeError):
                 call()
         other = tokyo()
@@ -282,6 +287,8 @@ class Algorithms(unittest.TestCase):
                 "heap_pushes",
                 "heap_pops",
                 "copied_blocks",
+                "invalidated_labels",
+                "densified",
             },
         )
         empty = base.branch()
@@ -387,7 +394,7 @@ class Interpreter(unittest.TestCase):
         import inspect
 
         g = cg.Graph(directed=False)
-        g.add_nodes(ids=["a", "b"])  # type: ignore[call-arg]
+        g.add_nodes(ids=["a", "b"])
         g.add_edge(u="a", v="b", weight=3)
         g.set_weight("a", "b", weight=4)
         s = g.commit(message="kw")

@@ -1,0 +1,179 @@
+"""Black-box tests of the exception hierarchy of the installed ``chronograph`` package."""
+
+from __future__ import annotations
+
+import copy
+import itertools
+import pickle
+import unittest
+from collections.abc import Callable
+
+import chronograph as cg
+
+
+def tokyo() -> cg.Snapshot:
+    g = cg.Graph(directed=True)
+    g.add_nodes(["Tokyo", "Nagoya", "Osaka", "Fukuoka"])
+    g.add_edges([("Tokyo", "Nagoya", 3), ("Nagoya", "Osaka", 2), ("Tokyo", "Osaka", 9), ("Osaka", "Fukuoka", 4)])
+    return g.commit("baseline")
+
+
+def raised(call: Callable[[], object]) -> BaseException:
+    try:
+        call()
+    except BaseException as exc:
+        return exc
+    raise AssertionError("expected an exception")
+
+
+class Hierarchy(unittest.TestCase):
+    def test_every_public_error_is_a_chronograph_error_and_a_builtin(self) -> None:
+        builtin = {
+            cg.NotFoundError: KeyError,
+            cg.NodeNotFoundError: KeyError,
+            cg.EdgeNotFoundError: KeyError,
+            cg.InvalidValueError: ValueError,
+            cg.InvalidNodeIdError: ValueError,
+            cg.InvalidWeightError: ValueError,
+            cg.NodeExistsError: ValueError,
+            cg.EdgeExistsError: ValueError,
+            cg.DuplicateNodeError: ValueError,
+            cg.DuplicateEdgeError: ValueError,
+            cg.LineageError: ValueError,
+            cg.SourceMissingError: ValueError,
+            cg.IndexMismatchError: ValueError,
+            cg.GraphKindError: ValueError,
+            cg.NotAcyclicError: ValueError,
+            cg.SnapshotFormatError: ValueError,
+            cg.LimitExceededError: OverflowError,
+        }
+        exported = {getattr(cg, n) for n in cg.__all__ if n.endswith("Error")} - {cg.ChronographError}
+        self.assertEqual(exported, set(builtin))
+        for cls, base in builtin.items():
+            with self.subTest(cls=cls.__name__):
+                self.assertTrue(issubclass(cls, cg.ChronographError))
+                self.assertTrue(issubclass(cls, base))
+                self.assertEqual(cls.__module__, "chronograph._errors")
+
+    def test_each_failure_raises_its_precise_class_with_details(self) -> None:
+        base = tokyo()
+        g = base.branch()
+        cases: list[tuple[Callable[[], object], type[BaseException], dict[str, object]]] = [
+            (lambda: g.add_node(""), cg.InvalidNodeIdError, {}),
+            (lambda: g.add_node("Tokyo"), cg.NodeExistsError, {"node": "Tokyo"}),
+            (lambda: g.add_edge("Tokyo", "Nagoya", 1), cg.EdgeExistsError, {"edge": ("Tokyo", "Nagoya")}),
+            (lambda: g.add_edge("Tokyo", "Kyoto", 1), cg.NodeNotFoundError, {"node": "Kyoto"}),
+            (lambda: g.remove_edge("Osaka", "Tokyo"), cg.EdgeNotFoundError, {"edge": ("Osaka", "Tokyo")}),
+            (lambda: g.add_nodes(["Kyoto", "Kyoto"]), cg.DuplicateNodeError, {"node": "Kyoto"}),
+            (
+                lambda: g.add_edges([("Tokyo", "Fukuoka", 1), ("Tokyo", "Fukuoka", 2)]),
+                cg.DuplicateEdgeError,
+                {"edge": ("Tokyo", "Fukuoka")},
+            ),
+            (lambda: g.set_weight("Tokyo", "Osaka", -1), cg.InvalidWeightError, {}),
+            (lambda: g.set_weight("Tokyo", "Osaka", 2**64), cg.LimitExceededError, {}),
+            (lambda: cg.diff(base, tokyo()), cg.LineageError, {}),
+            (lambda: cg.connectivity(base), cg.GraphKindError, {}),
+            (lambda: cg.topological_sort(cg.Graph(directed=False).commit()), cg.GraphKindError, {}),
+            (lambda: cg.minimum_spanning_forest(base), cg.GraphKindError, {}),
+            (lambda: cg.sssp(base, "Tokyo").diff(cg.sssp(base, "Osaka")), cg.IndexMismatchError, {}),
+            (
+                lambda: cg.sssp(base, "Tokyo").diff(cg.sssp(base, "Tokyo", direction="reverse")),
+                cg.IndexMismatchError,
+                {},
+            ),
+            (lambda: cg.Snapshot.from_bytes(b"not a snapshot"), cg.SnapshotFormatError, {}),
+            (lambda: cg.sssp(base, "Tokyo", policy="eager"), cg.InvalidValueError, {}),  # type: ignore[arg-type]
+            (lambda: cg.sssp(base, "Tokyo", direction="up"), cg.InvalidValueError, {}),  # type: ignore[arg-type]
+        ]
+        for call, cls, details in cases:
+            exc = raised(call)
+            with self.subTest(cls=cls.__name__, exc=repr(exc)):
+                self.assertIs(type(exc), cls)
+                for attr, value in details.items():
+                    self.assertEqual(getattr(exc, attr), value)
+                self.assertTrue(str(exc))
+        self.assertTrue(cg.diff(base, g.commit()).is_empty)
+
+    def test_source_missing_and_lineage_errors_from_index_moves(self) -> None:
+        base = tokyo()
+        paths = cg.sssp(base, "Tokyo")
+        g = base.branch()
+        g.remove_node("Tokyo")
+        missing = raised(lambda: paths.at(g.commit()))
+        self.assertIsInstance(missing, cg.SourceMissingError)
+        assert isinstance(missing, cg.SourceMissingError)
+        self.assertEqual(missing.node, "Tokyo")
+        child = base.branch().commit("child")
+        later = paths.at(child)
+        self.assertIsInstance(raised(lambda: later.at(base)), cg.LineageError)
+        self.assertIsInstance(raised(lambda: cg.common_ancestor(base, tokyo())), cg.LineageError)
+
+    def test_not_acyclic_error_reports_a_real_cycle(self) -> None:
+        g = cg.Graph()
+        g.add_nodes(["a", "b", "c", "d"])
+        g.add_edges([("a", "b", 1), ("b", "c", 1), ("c", "a", 1), ("c", "d", 1)])
+        exc = raised(lambda: cg.topological_sort(g.commit()))
+        assert isinstance(exc, cg.NotAcyclicError)
+        cycle = exc.cycle
+        self.assertEqual(cycle[0], cycle[-1])
+        self.assertGreaterEqual(len(cycle), 2)
+        snap = g.commit()
+        for u, v in itertools.pairwise(cycle):
+            self.assertTrue(snap.has_edge(u, v), (u, v))
+        self.assertIn("cycle", str(exc))
+
+    def test_messages_keep_the_identifiers(self) -> None:
+        g = cg.Graph()
+        g.add_node("a")
+        self.assertEqual(str(raised(lambda: g.remove_node("ghost"))), "node 'ghost' not found")
+        self.assertEqual(str(raised(lambda: g.remove_edge("a", "b"))), "node 'b' not found")
+        g.add_node("b")
+        self.assertEqual(str(raised(lambda: g.remove_edge("a", "b"))), "edge ('a', 'b') not found")
+        self.assertIn('"a"', str(raised(lambda: g.add_node("a"))))
+        exc = raised(lambda: g.set_weight("a", "b", -3))
+        self.assertIn("-3", str(exc))
+
+    def test_key_errors_keep_the_0_1_args_contract(self) -> None:
+        g = cg.Graph()
+        g.add_nodes(["a", "c"])
+        self.assertEqual(raised(lambda: g.add_edge("a", "zz", 1)).args, ("zz",))
+        self.assertEqual(raised(lambda: g.remove_edge("a", "c")).args, (("a", "c"),))
+
+    def test_errors_pickle_copy_and_compare_like_builtins(self) -> None:
+        g = cg.Graph()
+        g.add_nodes(["a", "b"])
+        g.add_edge("a", "b", 1)
+        samples = [
+            raised(lambda: g.remove_node("x")),
+            raised(lambda: g.remove_edge("b", "a")),
+            raised(lambda: g.add_node("a")),
+            raised(lambda: g.add_edges([("a", "b", 1)])),
+            raised(lambda: g.add_nodes(["c", "c"])),
+            raised(lambda: g.set_weight("a", "b", 2**70)),
+        ]
+        g.add_edge("b", "a", 1)
+        samples.append(raised(lambda: cg.topological_sort(g.commit())))
+        for exc in samples:
+            with self.subTest(exc=repr(exc)):
+                for clone in (pickle.loads(pickle.dumps(exc)), copy.copy(exc), copy.deepcopy(exc)):
+                    self.assertIs(type(clone), type(exc))
+                    self.assertEqual(clone.args, exc.args)
+                    self.assertEqual(str(clone), str(exc))
+
+    def test_type_errors_stay_builtin(self) -> None:
+        g = cg.Graph()
+        for call in (
+            lambda: g.add_node(1),  # type: ignore[arg-type]
+            lambda: g.add_edges([("a", "b")]),  # type: ignore[list-item]
+            lambda: g.remove_edges([("a", "b", 1)]),  # type: ignore[list-item]
+            lambda: cg.Snapshot.from_bytes("text"),  # type: ignore[arg-type]
+            lambda: cg.sssp(g.commit(), "a", policy=1),  # type: ignore[arg-type]
+        ):
+            exc = raised(call)
+            with self.subTest(exc=repr(exc)):
+                self.assertIs(type(exc), TypeError)
+
+
+if __name__ == "__main__":
+    unittest.main()

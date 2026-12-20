@@ -1,0 +1,3 @@
+# Test-only dependencies of the Python test suite (tests/python), installed next to the wheel by
+# scripts/verify.py and CI. NetworkX serves as an independent oracle in tests/python/test_interop.py.
+networkx==3.7

@@ -60,3 +60,9 @@ select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF"]
 [tool.mypy]
 strict = true
 python_version = "3.11"
+
+# NetworkX is an optional dependency without inline types (only used by the interop helpers
+# and their tests).
+[[tool.mypy.overrides]]
+module = ["networkx", "networkx.*"]
+ignore_missing_imports = true

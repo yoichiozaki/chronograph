@@ -2,24 +2,61 @@
 //!
 //! The extension only converts arguments and results; all graph semantics live in the core
 //! crate. Pure-Rust work that can take noticeable time (traversals, shortest paths, index
-//! updates, diffs, bulk edge insertion) runs with the interpreter detached, after every native
-//! reference it needs has been cloned into owned values.
+//! updates, diffs, batch edits, serialization) runs with the interpreter detached, after every
+//! native reference it needs has been cloned into owned values. Errors map to the exception
+//! hierarchy defined in pure Python in `chronograph._errors`.
 
 use std::sync::Arc;
 
 use chronograph_core as core;
-use pyo3::exceptions::{PyKeyError, PyOverflowError, PyTypeError, PyValueError};
+use pyo3::buffer::PyBuffer;
+use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyInt, PyList, PyString, PyTuple};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyInt, PyIterator, PyList, PyString, PyTuple};
+
+/// Exception classes of `chronograph._errors`, imported on first use.
+mod exc {
+    pyo3::import_exception!(chronograph._errors, NotFoundError);
+    pyo3::import_exception!(chronograph._errors, NodeNotFoundError);
+    pyo3::import_exception!(chronograph._errors, EdgeNotFoundError);
+    pyo3::import_exception!(chronograph._errors, InvalidValueError);
+    pyo3::import_exception!(chronograph._errors, InvalidNodeIdError);
+    pyo3::import_exception!(chronograph._errors, InvalidWeightError);
+    pyo3::import_exception!(chronograph._errors, NodeExistsError);
+    pyo3::import_exception!(chronograph._errors, EdgeExistsError);
+    pyo3::import_exception!(chronograph._errors, DuplicateNodeError);
+    pyo3::import_exception!(chronograph._errors, DuplicateEdgeError);
+    pyo3::import_exception!(chronograph._errors, LineageError);
+    pyo3::import_exception!(chronograph._errors, SourceMissingError);
+    pyo3::import_exception!(chronograph._errors, IndexMismatchError);
+    pyo3::import_exception!(chronograph._errors, GraphKindError);
+    pyo3::import_exception!(chronograph._errors, NotAcyclicError);
+    pyo3::import_exception!(chronograph._errors, SnapshotFormatError);
+    pyo3::import_exception!(chronograph._errors, LimitExceededError);
+}
 
 fn to_py_err(e: core::Error) -> PyErr {
+    use core::Error as E;
+    let msg = e.to_string();
     match e {
-        core::Error::NodeNotFound(id) => PyKeyError::new_err(id),
-        core::Error::EdgeNotFound(u, v) => PyKeyError::new_err(((u, v),)),
+        E::NodeNotFound(id) => exc::NodeNotFoundError::new_err((id,)),
+        E::EdgeNotFound(u, v) => exc::EdgeNotFoundError::new_err(((u, v),)),
+        E::EmptyNodeId => exc::InvalidNodeIdError::new_err((msg,)),
+        E::NodeExists(n) => exc::NodeExistsError::new_err((msg, n)),
+        E::EdgeExists(u, v) => exc::EdgeExistsError::new_err((msg, (u, v))),
+        E::DuplicateNode(n) => exc::DuplicateNodeError::new_err((msg, n)),
+        E::DuplicateEdge(u, v) => exc::DuplicateEdgeError::new_err((msg, (u, v))),
+        E::UnrelatedLineage | E::NotDescendant { .. } => exc::LineageError::new_err((msg,)),
+        E::SourceMissing(s) => exc::SourceMissingError::new_err((msg, s)),
+        E::SourceMismatch { .. } | E::DirectionMismatch => exc::IndexMismatchError::new_err((msg,)),
+        E::RequiresUndirected | E::RequiresDirected => exc::GraphKindError::new_err((msg,)),
+        E::NotAcyclic { cycle } => exc::NotAcyclicError::new_err((msg, cycle)),
+        E::InvalidFormat(_) => exc::SnapshotFormatError::new_err((msg,)),
+        E::Overflow(_) | E::CapacityExceeded => exc::LimitExceededError::new_err((msg,)),
         other => match other.kind() {
-            core::ErrorKind::NotFound => PyKeyError::new_err(other.to_string()),
-            core::ErrorKind::Overflow => PyOverflowError::new_err(other.to_string()),
-            _ => PyValueError::new_err(other.to_string()),
+            core::ErrorKind::NotFound => exc::NotFoundError::new_err((msg,)),
+            core::ErrorKind::Overflow => exc::LimitExceededError::new_err((msg,)),
+            _ => exc::InvalidValueError::new_err((msg,)),
         },
     }
 }
@@ -61,10 +98,15 @@ fn check_weight(obj: &Bound<'_, PyAny>) -> PyResult<u64> {
         )));
     }
     if obj.lt(0)? {
-        return Err(PyValueError::new_err("weight must be nonnegative"));
+        return Err(exc::InvalidWeightError::new_err((format!(
+            "weight must be nonnegative, got {}",
+            obj.repr()?
+        ),)));
     }
     if obj.gt(u64::MAX)? {
-        return Err(PyOverflowError::new_err("weight must be at most 2**64 - 1"));
+        return Err(exc::LimitExceededError::new_err((
+            "weight must be at most 2**64 - 1",
+        )));
     }
     obj.extract::<u64>()
 }
@@ -79,8 +121,81 @@ fn check_id(obj: &Bound<'_, PyAny>, what: &str) -> PyResult<String> {
     }
 }
 
-fn names_to_list<'py>(py: Python<'py>, names: Vec<Arc<str>>) -> PyResult<Bound<'py, PyList>> {
+/// Checks that a batch item is a tuple or list of exactly `n` elements.
+fn check_arity(item: &Bound<'_, PyAny>, n: usize, expected: &str) -> PyResult<()> {
+    let sequence = item.is_instance_of::<PyTuple>() || item.is_instance_of::<PyList>();
+    if sequence && item.len()? == n {
+        return Ok(());
+    }
+    let got = if sequence {
+        format!("a {} of length {}", type_name(item), item.len()?)
+    } else {
+        type_name(item)
+    };
+    Err(PyTypeError::new_err(format!("{expected}, got {got}")))
+}
+
+fn extract_pair(item: &Bound<'_, PyAny>) -> PyResult<(String, String)> {
+    check_arity(item, 2, "edges must be (u, v) pairs")?;
+    Ok((
+        check_id(&item.get_item(0)?, "u")?,
+        check_id(&item.get_item(1)?, "v")?,
+    ))
+}
+
+fn extract_triple(item: &Bound<'_, PyAny>) -> PyResult<(String, String, u64)> {
+    check_arity(item, 3, "edges must be (u, v, weight) triples")?;
+    Ok((
+        check_id(&item.get_item(0)?, "u")?,
+        check_id(&item.get_item(1)?, "v")?,
+        check_weight(&item.get_item(2)?)?,
+    ))
+}
+
+/// Python-style quoting for argument values in error messages.
+fn quoted(s: &str) -> String {
+    format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"))
+}
+
+fn parse_policy(policy: &str) -> PyResult<core::UpdatePolicy> {
+    match policy {
+        "conservative" => Ok(core::UpdatePolicy::Conservative),
+        "dynamic" => Ok(core::UpdatePolicy::Dynamic),
+        other => Err(exc::InvalidValueError::new_err((format!(
+            "policy must be 'conservative' or 'dynamic', not {}",
+            quoted(other)
+        ),))),
+    }
+}
+
+fn parse_direction(direction: &str) -> PyResult<core::Direction> {
+    match direction {
+        "forward" => Ok(core::Direction::Forward),
+        "reverse" => Ok(core::Direction::Reverse),
+        other => Err(exc::InvalidValueError::new_err((format!(
+            "direction must be 'forward' or 'reverse', not {}",
+            quoted(other)
+        ),))),
+    }
+}
+
+fn names_to_list<'py>(py: Python<'py>, names: &[Arc<str>]) -> PyResult<Bound<'py, PyList>> {
     PyList::new(py, names.iter().map(|n| &**n))
+}
+
+fn groups_to_list<'py>(py: Python<'py>, groups: &[Vec<Arc<str>>]) -> PyResult<Bound<'py, PyList>> {
+    let out = PyList::empty(py);
+    for g in groups {
+        out.append(names_to_list(py, g)?)?;
+    }
+    Ok(out)
+}
+
+fn edges_to_list<'py>(
+    py: Python<'py>,
+    edges: &[(Arc<str>, Arc<str>, u64)],
+) -> PyResult<Bound<'py, PyList>> {
+    PyList::new(py, edges.iter().map(|(u, v, w)| (&**u, &**v, *w)))
 }
 
 fn py_bool(b: bool) -> &'static str {
@@ -88,7 +203,8 @@ fn py_bool(b: bool) -> &'static str {
 }
 
 /// A mutable working branch. ``Graph(directed=True)`` starts a new lineage; ``Snapshot.branch()``
-/// starts a workspace at an existing version. Edits are staged until ``commit()``.
+/// starts a workspace at an existing version. Edits are staged until ``commit()``. ``len(g)`` is
+/// the number of nodes and ``id in g`` tests membership.
 #[pyclass(name = "Graph", module = "chronograph", weakref)]
 struct PyGraph {
     inner: core::Graph,
@@ -134,20 +250,22 @@ impl PyGraph {
         self.inner.has_uncommitted_edits()
     }
 
-    /// Adds an isolated node. ValueError for an empty or existing ID, TypeError for non-str IDs.
+    /// Adds an isolated node. NodeExistsError if present, InvalidNodeIdError for "", TypeError
+    /// for non-str IDs.
     fn add_node(&mut self, id: &Bound<'_, PyAny>) -> PyResult<()> {
         let id = check_id(id, "node id")?;
         self.inner.add_node(&id).py()
     }
 
-    /// Removes a node and all incident edges. KeyError if missing.
+    /// Removes a node and all incident edges. NodeNotFoundError if missing.
     fn remove_node(&mut self, id: &Bound<'_, PyAny>) -> PyResult<()> {
         let id = check_id(id, "node id")?;
         self.inner.remove_node(&id).py()
     }
 
-    /// Adds an edge (default weight 1). KeyError for missing endpoints, ValueError if it exists.
-    #[pyo3(signature = (u, v, weight = Weight(1)))]
+    /// Adds an edge (default weight 1). NodeNotFoundError for missing endpoints, EdgeExistsError
+    /// if it exists (either orientation if undirected).
+    #[pyo3(signature = (u, v, weight = Weight(1)), text_signature = "(self, u, v, weight=1)")]
     fn add_edge(
         &mut self,
         u: &Bound<'_, PyAny>,
@@ -158,13 +276,13 @@ impl PyGraph {
         self.inner.add_edge(&u, &v, weight.0).py()
     }
 
-    /// Removes an existing edge. KeyError if missing.
+    /// Removes an existing edge. NodeNotFoundError or EdgeNotFoundError if missing.
     fn remove_edge(&mut self, u: &Bound<'_, PyAny>, v: &Bound<'_, PyAny>) -> PyResult<()> {
         let (u, v) = (check_id(u, "u")?, check_id(v, "v")?);
         self.inner.remove_edge(&u, &v).py()
     }
 
-    /// Changes the weight of an existing edge. KeyError if missing.
+    /// Changes the weight of an existing edge. NodeNotFoundError or EdgeNotFoundError if missing.
     fn set_weight(
         &mut self,
         u: &Bound<'_, PyAny>,
@@ -177,7 +295,8 @@ impl PyGraph {
 
     /// Adds every node from an iterable atomically. The iterable is consumed first, then the
     /// batch is validated (types, empty IDs, duplicates, existing nodes) and applied in one native
-    /// call. Any error, including one raised by the iterable itself, leaves the graph unchanged.
+    /// call. Any error, including one raised by the iterable itself, leaves the graph unchanged;
+    /// the reported error is the first one in input order.
     fn add_nodes(slf: &Bound<'_, Self>, ids: &Bound<'_, PyAny>) -> PyResult<()> {
         let mut batch = Vec::new();
         for item in ids.try_iter()? {
@@ -191,25 +310,54 @@ impl PyGraph {
     /// For very large imports pass bounded chunks, for example 1,000,000 edges per call.
     fn add_edges(slf: &Bound<'_, Self>, edges: &Bound<'_, PyAny>) -> PyResult<()> {
         let py = slf.py();
-        let mut batch: Vec<(String, String, u64)> = Vec::new();
+        let mut batch = Vec::new();
         for item in edges.try_iter()? {
-            let item = item?;
-            if !(item.is_instance_of::<PyTuple>() || item.is_instance_of::<PyList>())
-                || item.len()? != 3
-            {
-                return Err(PyTypeError::new_err(format!(
-                    "edges must be (u, v, weight) triples, got {}",
-                    type_name(&item)
-                )));
-            }
-            let u = check_id(&item.get_item(0)?, "u")?;
-            let v = check_id(&item.get_item(1)?, "v")?;
-            let w = check_weight(&item.get_item(2)?)?;
-            batch.push((u, v, w));
+            batch.push(extract_triple(&item?)?);
         }
         let mut guard = slf.borrow_mut();
         let graph = &mut guard.inner;
         py.detach(move || graph.add_edges(batch)).py()
+    }
+
+    /// Removes nodes (and all their incident edges) atomically: every ID must exist and appear
+    /// once, otherwise nothing changes and the first error in input order is raised
+    /// (NodeNotFoundError, DuplicateNodeError).
+    fn remove_nodes(slf: &Bound<'_, Self>, ids: &Bound<'_, PyAny>) -> PyResult<()> {
+        let py = slf.py();
+        let mut batch = Vec::new();
+        for item in ids.try_iter()? {
+            batch.push(check_id(&item?, "node id")?);
+        }
+        let mut guard = slf.borrow_mut();
+        let graph = &mut guard.inner;
+        py.detach(move || graph.remove_nodes(batch)).py()
+    }
+
+    /// Removes edges given as ``(u, v)`` pairs atomically: every edge must exist and appear once
+    /// (in either orientation if undirected), otherwise nothing changes and the first error in
+    /// input order is raised (NodeNotFoundError, EdgeNotFoundError, DuplicateEdgeError).
+    fn remove_edges(slf: &Bound<'_, Self>, edges: &Bound<'_, PyAny>) -> PyResult<()> {
+        let py = slf.py();
+        let mut batch = Vec::new();
+        for item in edges.try_iter()? {
+            batch.push(extract_pair(&item?)?);
+        }
+        let mut guard = slf.borrow_mut();
+        let graph = &mut guard.inner;
+        py.detach(move || graph.remove_edges(batch)).py()
+    }
+
+    /// Changes the weights of existing edges given as ``(u, v, weight)`` triples atomically
+    /// (same rules as ``remove_edges``).
+    fn set_weights(slf: &Bound<'_, Self>, edges: &Bound<'_, PyAny>) -> PyResult<()> {
+        let py = slf.py();
+        let mut batch = Vec::new();
+        for item in edges.try_iter()? {
+            batch.push(extract_triple(&item?)?);
+        }
+        let mut guard = slf.borrow_mut();
+        let graph = &mut guard.inner;
+        py.detach(move || graph.set_weights(batch)).py()
     }
 
     /// Whether the node exists in the working state.
@@ -237,6 +385,17 @@ impl PyGraph {
         }
     }
 
+    fn __len__(&self) -> usize {
+        self.inner.node_count()
+    }
+
+    fn __contains__(&self, id: &Bound<'_, PyAny>) -> bool {
+        id.cast::<PyString>()
+            .ok()
+            .and_then(|s| s.to_str().ok().map(|s| self.inner.has_node(s)))
+            .unwrap_or(false)
+    }
+
     fn __repr__(&self) -> String {
         format!(
             "Graph(directed={}, nodes={}, edges={}, parent_id={}, uncommitted={})",
@@ -252,7 +411,9 @@ impl PyGraph {
 }
 
 /// An immutable committed version. Only snapshots are algorithm inputs. A snapshot stays valid
-/// after the workspace that produced it is gone.
+/// after the workspace that produced it is gone. ``len(s)`` is the number of nodes, ``id in s``
+/// tests membership and iterating yields node IDs in sorted order. Snapshots pickle through
+/// ``to_bytes()``: the copy has the same content and message but starts a new lineage.
 #[pyclass(name = "Snapshot", module = "chronograph", frozen, weakref)]
 struct PySnapshot {
     inner: core::Snapshot,
@@ -312,7 +473,7 @@ impl PySnapshot {
         Ok(self.inner.has_edge(&check_id(u, "u")?, &check_id(v, "v")?))
     }
 
-    /// Weight of an existing edge; KeyError if a node or the edge is missing.
+    /// Weight of an existing edge; NodeNotFoundError or EdgeNotFoundError if missing.
     fn weight(&self, u: &Bound<'_, PyAny>, v: &Bound<'_, PyAny>) -> PyResult<u64> {
         self.inner
             .weight(&check_id(u, "u")?, &check_id(v, "v")?)
@@ -323,14 +484,14 @@ impl PySnapshot {
     fn nodes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         let snap = self.inner.clone();
         let nodes = py.detach(move || snap.nodes());
-        names_to_list(py, nodes)
+        names_to_list(py, &nodes)
     }
 
     /// (u, v, weight) triples sorted by (u, v); undirected edges once with u <= v.
     fn edges<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         let snap = self.inner.clone();
         let edges = py.detach(move || snap.edges());
-        PyList::new(py, edges.iter().map(|(u, v, w)| (&**u, &**v, *w)))
+        edges_to_list(py, &edges)
     }
 
     /// Outgoing (neighbor, weight) pairs (incident edges if undirected), sorted by ID.
@@ -353,11 +514,88 @@ impl PySnapshot {
         PyList::new(py, n.iter().map(|(v, w)| (&**v, *w)))
     }
 
+    /// Number of outgoing arcs (incident edges if undirected; a self-loop counts once).
+    fn out_degree(&self, u: &Bound<'_, PyAny>) -> PyResult<usize> {
+        self.inner.out_degree(&check_id(u, "u")?).py()
+    }
+
+    /// Number of incoming arcs (same as out_degree if undirected; a self-loop counts once).
+    fn in_degree(&self, u: &Bound<'_, PyAny>) -> PyResult<usize> {
+        self.inner.in_degree(&check_id(u, "u")?).py()
+    }
+
     /// New independent mutable Graph starting at exactly this version (O(1), shares storage).
     fn branch(&self) -> PyGraph {
         PyGraph {
             inner: self.inner.branch(),
         }
+    }
+
+    /// The commits from the lineage root to this version as (version_id, message) pairs,
+    /// oldest first. Metadata only: ancestor graph states are not retained.
+    fn history<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let history = self.inner.history();
+        PyList::new(
+            py,
+            history
+                .iter()
+                .map(|(id, message)| (id.to_string(), *message)),
+        )
+    }
+
+    /// Whether this version is ``other`` or one of its ancestors (False across lineages).
+    fn is_ancestor_of(&self, other: PyRef<'_, PySnapshot>) -> bool {
+        self.inner.is_ancestor_of(&other.inner)
+    }
+
+    /// Canonical binary encoding of this version's content (direction, commit message, nodes,
+    /// edges and weights; not the lineage). Equal content always gives equal bytes. See the
+    /// format specification in the documentation.
+    fn to_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        let snap = self.inner.clone();
+        let data = py.detach(move || snap.to_bytes());
+        PyBytes::new(py, &data)
+    }
+
+    /// Decodes ``to_bytes()`` output (any bytes-like object) into a snapshot that is the root
+    /// of a new lineage, carrying the stored commit message. SnapshotFormatError for malformed,
+    /// truncated or corrupted input or an unsupported format version.
+    #[staticmethod]
+    fn from_bytes(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<PySnapshot> {
+        snapshot_from_bytes(py, data)
+    }
+
+    fn __len__(&self) -> usize {
+        self.inner.node_count()
+    }
+
+    fn __contains__(&self, id: &Bound<'_, PyAny>) -> bool {
+        id.cast::<PyString>()
+            .ok()
+            .and_then(|s| s.to_str().ok().map(|s| self.inner.has_node(s)))
+            .unwrap_or(false)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        self.nodes(py)?.try_iter()
+    }
+
+    fn __reduce__<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> PyResult<(Bound<'py, PyAny>, (Bound<'py, PyBytes>,))> {
+        let restore = py
+            .import("chronograph._native")?
+            .getattr("_snapshot_from_bytes")?;
+        Ok((restore, (self.to_bytes(py),)))
+    }
+
+    fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __deepcopy__<'a>(slf: PyRef<'a, Self>, _memo: &Bound<'_, PyAny>) -> PyRef<'a, Self> {
+        slf
     }
 
     fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
@@ -388,6 +626,29 @@ impl PySnapshot {
     }
 }
 
+fn snapshot_from_bytes(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<PySnapshot> {
+    let bytes = match data.cast::<PyBytes>() {
+        Ok(b) => b.as_bytes().to_vec(),
+        Err(_) => match PyBuffer::<u8>::get(data) {
+            Ok(buffer) => buffer.to_vec(py)?,
+            Err(_) => {
+                return Err(PyTypeError::new_err(format!(
+                    "data must be a bytes-like object, not {}",
+                    type_name(data)
+                )));
+            }
+        },
+    };
+    let inner = py.detach(move || core::Snapshot::from_bytes(&bytes)).py()?;
+    Ok(PySnapshot { inner })
+}
+
+/// Pickle support for Snapshot (``Snapshot.from_bytes``).
+#[pyfunction]
+fn _snapshot_from_bytes(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<PySnapshot> {
+    snapshot_from_bytes(py, data)
+}
+
 fn sssp_stats<'py>(py: Python<'py>, s: &core::SsspStats) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
     d.set_item("mode", s.mode.as_str())?;
@@ -401,10 +662,13 @@ fn sssp_stats<'py>(py: Python<'py>, s: &core::SsspStats) -> PyResult<Bound<'py, 
     d.set_item("heap_pushes", s.heap_pushes)?;
     d.set_item("heap_pops", s.heap_pops)?;
     d.set_item("copied_blocks", s.copied_blocks)?;
+    d.set_item("invalidated_labels", s.invalidated_labels)?;
+    d.set_item("densified", s.densified)?;
     Ok(d)
 }
 
-/// Immutable single-source shortest-path index for one version (see sssp()).
+/// Immutable shortest-path index for one version (see sssp()). With direction "forward" it holds
+/// distances from the root (the source); with "reverse", distances to the root (the target).
 #[pyclass(name = "Paths", module = "chronograph", frozen, weakref)]
 struct PyPaths {
     inner: core::ShortestPaths,
@@ -412,7 +676,7 @@ struct PyPaths {
 
 #[pymethods]
 impl PyPaths {
-    /// Source node ID.
+    /// Root node ID: the source, or with direction "reverse" the target of every path.
     #[getter]
     fn source(&self) -> String {
         self.inner.source().to_string()
@@ -438,40 +702,93 @@ impl PyPaths {
         self.inner.mode().as_str()
     }
 
+    /// Update policy used by at(): "conservative" or "dynamic".
+    #[getter]
+    fn policy(&self) -> &'static str {
+        self.inner.policy().as_str()
+    }
+
+    /// "forward" (distances from the root) or "reverse" (distances to the root).
+    #[getter]
+    fn direction(&self) -> &'static str {
+        self.inner.direction().as_str()
+    }
+
+    /// Number of nodes with a finite distance, the root included.
+    #[getter]
+    fn reachable_count(&self) -> usize {
+        self.inner.reachable_count()
+    }
+
     /// Work counters of the operation that produced this index (a new dict on every access).
     #[getter]
     fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         sssp_stats(py, self.inner.stats())
     }
 
-    /// Exact distance as int, None if unreachable; KeyError if the node is not in this version.
+    /// Exact distance as int, None if unreachable; NodeNotFoundError if the node is not in this
+    /// version.
     fn distance_to(&self, node: &Bound<'_, PyAny>) -> PyResult<Option<u128>> {
         self.inner.distance_to(&check_id(node, "node")?).py()
     }
 
-    /// One minimum-cost path [source, ..., node]; None if unreachable.
+    /// One minimum-cost path in travel order, None if unreachable: [source, ..., node], or with
+    /// direction "reverse" [node, ..., target].
     fn path_to<'py>(
         &self,
         py: Python<'py>,
         node: &Bound<'_, PyAny>,
     ) -> PyResult<Option<Bound<'py, PyList>>> {
         match self.inner.path_to(&check_id(node, "node")?).py()? {
-            Some(p) => Ok(Some(names_to_list(py, p)?)),
+            Some(p) => Ok(Some(names_to_list(py, &p)?)),
             None => Ok(None),
         }
     }
 
-    /// Index for a descendant snapshot (or the same version). Incremental when every commit on
-    /// the way only inserts or lowers costs, otherwise a full rebuild with a recorded reason.
-    /// ValueError for ancestors, siblings, other lineages or a target without the source.
+    /// Every finite distance as {node: distance}, in node ID order.
+    fn distances<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let me = self.inner.clone();
+        let distances = py.detach(move || me.distances());
+        let d = PyDict::new(py);
+        for (node, dist) in distances {
+            d.set_item(&*node, dist)?;
+        }
+        Ok(d)
+    }
+
+    /// The shortest-path tree as {node: predecessor} for every reachable node except the root,
+    /// in node ID order. With direction "reverse" the value is the next hop towards the target.
+    fn tree<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let me = self.inner.clone();
+        let tree = py.detach(move || me.tree());
+        let d = PyDict::new(py);
+        for (node, pred) in tree {
+            d.set_item(&*node, &*pred)?;
+        }
+        Ok(d)
+    }
+
+    /// The same index (same labels, version and stats) with another update policy for future
+    /// at() calls. O(1).
+    fn with_policy(&self, policy: &str) -> PyResult<PyPaths> {
+        Ok(PyPaths {
+            inner: self.inner.with_policy(parse_policy(policy)?),
+        })
+    }
+
+    /// Index for a descendant snapshot (or the same version). Under the "conservative" policy
+    /// the update is incremental when every commit on the way only inserts or lowers costs and a
+    /// full rebuild with a recorded reason otherwise; the "dynamic" policy also repairs removals
+    /// and weight increases incrementally. LineageError for ancestors, siblings or other
+    /// lineages; SourceMissingError if the target lacks the root.
     fn at(&self, py: Python<'_>, target: PyRef<'_, PySnapshot>) -> PyResult<PyPaths> {
         let (me, snap) = (self.inner.clone(), target.inner.clone());
         let inner = py.detach(move || me.at(&snap)).py()?;
         Ok(PyPaths { inner })
     }
 
-    /// Changed distances {node: (old, new)} versus another index with the same source and
-    /// lineage (siblings allowed), for nodes present in both versions, sorted by node ID.
+    /// Changed distances {node: (old, new)} versus another index with the same root, direction
+    /// and lineage (siblings allowed), for nodes present in both versions, sorted by node ID.
     fn diff<'py>(
         &self,
         py: Python<'py>,
@@ -486,17 +803,27 @@ impl PyPaths {
         Ok(d)
     }
 
+    fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __deepcopy__<'a>(slf: PyRef<'a, Self>, _memo: &Bound<'_, PyAny>) -> PyRef<'a, Self> {
+        slf
+    }
+
     fn __repr__(&self) -> String {
         format!(
-            "Paths(source={:?}, version_id='{}', mode='{}')",
+            "Paths(source={:?}, direction='{}', policy='{}', version_id='{}', mode='{}')",
             &*self.inner.source(),
+            self.inner.direction().as_str(),
+            self.inner.policy().as_str(),
             self.inner.version_id(),
             self.inner.mode().as_str()
         )
     }
 }
 
-/// Immutable connected-components index of an undirected version (see connectivity()).
+/// Immutable connected-components index of one version (see connectivity()).
 #[pyclass(name = "Components", module = "chronograph", frozen, weakref)]
 struct PyComponents {
     inner: core::Components,
@@ -530,6 +857,18 @@ impl PyComponents {
         self.inner.mode().as_str()
     }
 
+    /// Update policy used by at(): "conservative" or "dynamic".
+    #[getter]
+    fn policy(&self) -> &'static str {
+        self.inner.policy().as_str()
+    }
+
+    /// Whether arc orientation is ignored (weakly connected components).
+    #[getter]
+    fn weak(&self) -> bool {
+        self.inner.options().weak
+    }
+
     /// Work counters of the operation that produced this index (a new dict on every access).
     #[getter]
     fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
@@ -541,31 +880,65 @@ impl PyComponents {
         d.set_item("changed_edges", s.changed_edges)?;
         d.set_item("scanned_edges", s.scanned_edges)?;
         d.set_item("added_nodes", s.added_nodes)?;
+        d.set_item("removed_nodes", s.removed_nodes)?;
+        d.set_item("verified_removals", s.verified_removals)?;
         d.set_item("unions", s.unions)?;
         d.set_item("find_steps", s.find_steps)?;
         d.set_item("copied_blocks", s.copied_blocks)?;
         Ok(d)
     }
 
-    /// Whether u and v are connected (a node is connected to itself). KeyError if missing.
+    /// Whether u and v are connected (a node is connected to itself). NodeNotFoundError if
+    /// missing.
     fn connected(&self, u: &Bound<'_, PyAny>, v: &Bound<'_, PyAny>) -> PyResult<bool> {
         self.inner
             .connected(&check_id(u, "u")?, &check_id(v, "v")?)
             .py()
     }
 
-    /// Index for a descendant snapshot (or the same version); same rules as Paths.at().
+    /// Number of nodes in u's component. NodeNotFoundError if missing.
+    fn component_size(&self, u: &Bound<'_, PyAny>) -> PyResult<usize> {
+        self.inner.component_size(&check_id(u, "u")?).py()
+    }
+
+    /// Every component as a sorted list of node IDs; components are ordered by their smallest ID.
+    fn components<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let me = self.inner.clone();
+        let groups = py.detach(move || me.components());
+        groups_to_list(py, &groups)
+    }
+
+    /// The same index with another update policy for future at() calls. O(1).
+    fn with_policy(&self, policy: &str) -> PyResult<PyComponents> {
+        Ok(PyComponents {
+            inner: self.inner.with_policy(parse_policy(policy)?),
+        })
+    }
+
+    /// Index for a descendant snapshot (or the same version); same rules as Paths.at(). Under the
+    /// "dynamic" policy edge removals that keep their endpoints connected, and removals of
+    /// isolated nodes, are incremental too.
     fn at(&self, py: Python<'_>, target: PyRef<'_, PySnapshot>) -> PyResult<PyComponents> {
         let (me, snap) = (self.inner.clone(), target.inner.clone());
         let inner = py.detach(move || me.at(&snap)).py()?;
         Ok(PyComponents { inner })
     }
 
+    fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __deepcopy__<'a>(slf: PyRef<'a, Self>, _memo: &Bound<'_, PyAny>) -> PyRef<'a, Self> {
+        slf
+    }
+
     fn __repr__(&self) -> String {
         format!(
-            "Components(version_id='{}', component_count={}, mode='{}')",
+            "Components(version_id='{}', component_count={}, weak={}, policy='{}', mode='{}')",
             self.inner.version_id(),
             self.inner.component_count(),
+            py_bool(self.inner.options().weak),
+            self.inner.policy().as_str(),
             self.inner.mode().as_str()
         )
     }
@@ -583,37 +956,25 @@ impl PyDiff {
     /// Nodes present only in the new snapshot.
     #[getter]
     fn added_nodes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        PyList::new(py, self.inner.added_nodes.iter().map(|n| &**n))
+        names_to_list(py, &self.inner.added_nodes)
     }
 
     /// Nodes present only in the old snapshot.
     #[getter]
     fn removed_nodes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        PyList::new(py, self.inner.removed_nodes.iter().map(|n| &**n))
+        names_to_list(py, &self.inner.removed_nodes)
     }
 
     /// (u, v, weight) edges present only in the new snapshot.
     #[getter]
     fn added_edges<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        PyList::new(
-            py,
-            self.inner
-                .added_edges
-                .iter()
-                .map(|(u, v, w)| (&**u, &**v, *w)),
-        )
+        edges_to_list(py, &self.inner.added_edges)
     }
 
     /// (u, v, weight) edges present only in the old snapshot.
     #[getter]
     fn removed_edges<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        PyList::new(
-            py,
-            self.inner
-                .removed_edges
-                .iter()
-                .map(|(u, v, w)| (&**u, &**v, *w)),
-        )
+        edges_to_list(py, &self.inner.removed_edges)
     }
 
     /// (u, v, old_weight, new_weight) for edges present in both with different weights.
@@ -644,6 +1005,14 @@ impl PyDiff {
             .is_ok_and(|o| o.get().inner == self.inner)
     }
 
+    fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __deepcopy__<'a>(slf: PyRef<'a, Self>, _memo: &Bound<'_, PyAny>) -> PyRef<'a, Self> {
+        slf
+    }
+
     fn __repr__(&self) -> String {
         let d = &self.inner;
         format!(
@@ -658,7 +1027,7 @@ impl PyDiff {
 }
 
 /// Structural diff old -> new for two snapshots of the same lineage (any relation, including
-/// siblings and reverse direction). ValueError for unrelated lineages.
+/// siblings and reverse direction). LineageError for unrelated lineages.
 #[pyfunction]
 fn diff(
     py: Python<'_>,
@@ -670,6 +1039,13 @@ fn diff(
     Ok(PyDiff { inner })
 }
 
+/// Version ID of the lowest common ancestor of two snapshots of one lineage (one of them if it
+/// is an ancestor of the other). LineageError for unrelated lineages.
+#[pyfunction]
+fn common_ancestor(a: PyRef<'_, PySnapshot>, b: PyRef<'_, PySnapshot>) -> PyResult<String> {
+    Ok(core::common_ancestor(&a.inner, &b.inner).py()?.to_string())
+}
+
 /// Breadth-first visit order from source (source first, neighbors in ID order).
 #[pyfunction]
 fn bfs<'py>(
@@ -679,7 +1055,7 @@ fn bfs<'py>(
 ) -> PyResult<Bound<'py, PyList>> {
     let (snap, s) = (snapshot.inner.clone(), check_id(source, "source")?);
     let order = py.detach(move || core::bfs(&snap, &s)).py()?;
-    names_to_list(py, order)
+    names_to_list(py, &order)
 }
 
 /// Depth-first preorder from source (iterative; neighbors in ID order).
@@ -691,7 +1067,7 @@ fn dfs<'py>(
 ) -> PyResult<Bound<'py, PyList>> {
     let (snap, s) = (snapshot.inner.clone(), check_id(source, "source")?);
     let order = py.detach(move || core::dfs(&snap, &s)).py()?;
-    names_to_list(py, order)
+    names_to_list(py, &order)
 }
 
 /// One minimum-cost path as a list ([source] if equal), None if target is unreachable.
@@ -705,29 +1081,92 @@ fn shortest_path<'py>(
     let snap = snapshot.inner.clone();
     let (s, t) = (check_id(source, "source")?, check_id(target, "target")?);
     match py.detach(move || core::shortest_path(&snap, &s, &t)).py()? {
-        Some(p) => Ok(Some(names_to_list(py, p)?)),
+        Some(p) => Ok(Some(names_to_list(py, &p)?)),
         None => Ok(None),
     }
 }
 
-/// Builds a persistent single-source shortest-path index (Dijkstra, mode "build").
+/// Builds a persistent shortest-path index (Dijkstra, mode "build"). ``policy`` selects which
+/// changes later at() calls repair incrementally ("conservative": insertions and cost decreases;
+/// "dynamic": removals and cost increases too). ``direction="reverse"`` indexes distances *to*
+/// ``source`` instead of from it.
 #[pyfunction]
+#[pyo3(signature = (snapshot, source, *, policy = "conservative", direction = "forward"))]
 fn sssp(
     py: Python<'_>,
     snapshot: PyRef<'_, PySnapshot>,
     source: &Bound<'_, PyAny>,
+    policy: &str,
+    direction: &str,
 ) -> PyResult<PyPaths> {
+    let options = core::SsspOptions::new()
+        .with_policy(parse_policy(policy)?)
+        .with_direction(parse_direction(direction)?);
     let (snap, s) = (snapshot.inner.clone(), check_id(source, "source")?);
-    let inner = py.detach(move || core::sssp(&snap, &s)).py()?;
+    let inner = py
+        .detach(move || core::ShortestPaths::build_with(&snap, &s, options))
+        .py()?;
     Ok(PyPaths { inner })
 }
 
-/// Builds a connectivity index for an undirected snapshot (ValueError for directed graphs).
+/// Builds a connectivity index. Directed graphs require ``weak=True`` (weakly connected
+/// components; GraphKindError otherwise). ``policy`` works as for sssp().
 #[pyfunction]
-fn connectivity(py: Python<'_>, snapshot: PyRef<'_, PySnapshot>) -> PyResult<PyComponents> {
+#[pyo3(signature = (snapshot, *, policy = "conservative", weak = false))]
+fn connectivity(
+    py: Python<'_>,
+    snapshot: PyRef<'_, PySnapshot>,
+    policy: &str,
+    weak: bool,
+) -> PyResult<PyComponents> {
+    let options = core::ConnectivityOptions::new()
+        .with_policy(parse_policy(policy)?)
+        .with_weak(weak);
     let snap = snapshot.inner.clone();
-    let inner = py.detach(move || core::connectivity(&snap)).py()?;
+    let inner = py
+        .detach(move || core::Components::build_with(&snap, options))
+        .py()?;
     Ok(PyComponents { inner })
+}
+
+/// Strongly connected components (connected components if undirected), each sorted by ID and
+/// ordered by their smallest ID.
+#[pyfunction]
+fn strongly_connected_components<'py>(
+    py: Python<'py>,
+    snapshot: PyRef<'_, PySnapshot>,
+) -> PyResult<Bound<'py, PyList>> {
+    let snap = snapshot.inner.clone();
+    let groups = py.detach(move || core::strongly_connected_components(&snap));
+    groups_to_list(py, &groups)
+}
+
+/// The lexicographically smallest topological order of a directed acyclic graph.
+/// NotAcyclicError (with ``.cycle``) if the graph has a directed cycle; GraphKindError for
+/// undirected graphs.
+#[pyfunction]
+fn topological_sort<'py>(
+    py: Python<'py>,
+    snapshot: PyRef<'_, PySnapshot>,
+) -> PyResult<Bound<'py, PyList>> {
+    let snap = snapshot.inner.clone();
+    let order = py.detach(move || core::topological_sort(&snap)).py()?;
+    names_to_list(py, &order)
+}
+
+/// Minimum spanning forest of an undirected graph as (u, v, weight) with u <= v, sorted by
+/// (u, v). Ties are broken by (u, v) ID order, so the forest is unique. GraphKindError for
+/// directed graphs.
+#[pyfunction]
+fn minimum_spanning_forest<'py>(
+    py: Python<'py>,
+    snapshot: PyRef<'_, PySnapshot>,
+) -> PyResult<Bound<'py, PyList>> {
+    let snap = snapshot.inner.clone();
+    let forest = py
+        .detach(move || core::minimum_spanning_forest(&snap))
+        .py()?;
+    edges_to_list(py, &forest)
 }
 
 /// Chronograph native extension: versioned graphs, structural and distance diffs, and persistent
@@ -735,16 +1174,22 @@ fn connectivity(py: Python<'_>, snapshot: PyRef<'_, PySnapshot>) -> PyResult<PyC
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", core::VERSION)?;
+    m.add("SNAPSHOT_FORMAT_VERSION", core::SNAPSHOT_FORMAT_VERSION)?;
     m.add_class::<PyGraph>()?;
     m.add_class::<PySnapshot>()?;
     m.add_class::<PyPaths>()?;
     m.add_class::<PyComponents>()?;
     m.add_class::<PyDiff>()?;
     m.add_function(wrap_pyfunction!(diff, m)?)?;
+    m.add_function(wrap_pyfunction!(common_ancestor, m)?)?;
     m.add_function(wrap_pyfunction!(bfs, m)?)?;
     m.add_function(wrap_pyfunction!(dfs, m)?)?;
     m.add_function(wrap_pyfunction!(shortest_path, m)?)?;
     m.add_function(wrap_pyfunction!(sssp, m)?)?;
     m.add_function(wrap_pyfunction!(connectivity, m)?)?;
+    m.add_function(wrap_pyfunction!(strongly_connected_components, m)?)?;
+    m.add_function(wrap_pyfunction!(topological_sort, m)?)?;
+    m.add_function(wrap_pyfunction!(minimum_spanning_forest, m)?)?;
+    m.add_function(wrap_pyfunction!(_snapshot_from_bytes, m)?)?;
     Ok(())
 }

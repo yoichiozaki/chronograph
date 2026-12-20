@@ -1,0 +1,147 @@
+"""Black-box tests of snapshot serialization, pickling, copying and files (installed package)."""
+
+from __future__ import annotations
+
+import copy
+import os
+import pickle
+import tempfile
+import unittest
+from pathlib import Path
+
+import chronograph as cg
+
+
+def sample(directed: bool = True) -> cg.Snapshot:
+    g = cg.Graph(directed=directed)
+    g.add_nodes(["東京", "b", "a", "isolated"])
+    g.add_edges([("a", "b", 2**64 - 1), ("b", "東京", 0), ("a", "a", 7)])
+    return g.commit("snapshot ✓")
+
+
+class Bytes(unittest.TestCase):
+    def test_round_trip_preserves_content_and_message_and_starts_a_new_lineage(self) -> None:
+        for directed in (True, False):
+            with self.subTest(directed=directed):
+                s = sample(directed)
+                data = s.to_bytes()
+                self.assertIsInstance(data, bytes)
+                self.assertEqual(data[:8], b"CHRGRAPH")
+                t = cg.Snapshot.from_bytes(data)
+                self.assertEqual(
+                    (t.directed, t.nodes(), t.edges(), t.message),
+                    (s.directed, s.nodes(), s.edges(), s.message),
+                )
+                self.assertIsNone(t.parent_id)
+                self.assertEqual(t.depth, 0)
+                self.assertNotEqual(t, s)
+                with self.assertRaises(cg.LineageError):
+                    cg.diff(s, t)
+                self.assertEqual(t.to_bytes(), data)
+
+    def test_equal_content_gives_equal_bytes(self) -> None:
+        g = cg.Graph()
+        g.add_nodes(["a", "b", "isolated", "東京"])
+        g.add_edge("a", "a", 7)
+        g.add_edge("b", "東京", 0)
+        g.add_edge("a", "b", 2**64 - 1)
+        self.assertEqual(g.commit("snapshot ✓").to_bytes(), sample().to_bytes())
+
+    def test_bytes_like_inputs(self) -> None:
+        data = sample().to_bytes()
+        for view in (bytearray(data), memoryview(data)):
+            with self.subTest(kind=type(view).__name__):
+                self.assertEqual(cg.Snapshot.from_bytes(view).edges(), sample().edges())
+
+    def test_corruption_is_detected(self) -> None:
+        data = sample().to_bytes()
+        for cut in (0, 1, 8, 12, len(data) // 2, len(data) - 1):
+            with self.subTest(truncated=cut), self.assertRaises(cg.SnapshotFormatError):
+                cg.Snapshot.from_bytes(data[:cut])
+        for i in range(len(data)):
+            for bit in (0, 7):
+                flipped = bytearray(data)
+                flipped[i] ^= 1 << bit
+                with self.subTest(byte=i, bit=bit), self.assertRaises(cg.SnapshotFormatError):
+                    cg.Snapshot.from_bytes(bytes(flipped))
+        with self.assertRaises(cg.SnapshotFormatError):
+            cg.Snapshot.from_bytes(data + b"\x00")
+        self.assertEqual(cg.SNAPSHOT_FORMAT_VERSION, 1)
+
+
+class Pickling(unittest.TestCase):
+    def test_pickle_round_trip_for_every_protocol(self) -> None:
+        s = sample()
+        for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+            with self.subTest(protocol=protocol):
+                t = pickle.loads(pickle.dumps(s, protocol=protocol))
+                self.assertIsInstance(t, cg.Snapshot)
+                self.assertEqual((t.nodes(), t.edges(), t.message), (s.nodes(), s.edges(), s.message))
+
+    def test_immutable_objects_copy_to_themselves(self) -> None:
+        s = sample(directed=False)
+        objects: list[object] = [s, cg.sssp(s, "a"), cg.connectivity(s), cg.diff(s, s)]
+        for obj in objects:
+            with self.subTest(kind=type(obj).__name__):
+                self.assertIs(copy.copy(obj), obj)
+                self.assertIs(copy.deepcopy(obj), obj)
+                self.assertIs(copy.deepcopy([obj])[0], obj)
+
+    def test_indexes_and_graphs_do_not_pickle(self) -> None:
+        s = sample()
+        for obj in (cg.Graph(), cg.sssp(s, "a")):
+            with self.subTest(kind=type(obj).__name__), self.assertRaises(TypeError):
+                pickle.dumps(obj)
+
+
+class Files(unittest.TestCase):
+    def test_save_and_load(self) -> None:
+        s = sample()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "graph.chrono"
+            cg.save(s, path)
+            self.assertEqual(path.read_bytes(), s.to_bytes())
+            t = cg.load(str(path))
+            self.assertEqual(t.edges(), s.edges())
+            g = t.branch()
+            g.remove_node("isolated")
+            cg.save(g.commit("next"), path)
+            self.assertEqual(cg.load(path).message, "next")
+            self.assertEqual(sorted(os.listdir(tmp)), ["graph.chrono"])
+
+    def test_failed_save_leaves_the_old_file_and_no_temporary(self) -> None:
+        s = sample()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "graph.chrono"
+            cg.save(s, path)
+            before = path.read_bytes()
+
+            class Exploding(Exception):
+                pass
+
+            real_replace = os.replace
+
+            def boom(src: object, dst: object) -> None:
+                raise Exploding
+
+            os.replace = boom  # type: ignore[assignment]
+            try:
+                with self.assertRaises(Exploding):
+                    cg.save(cg.Graph().commit("other"), path)
+            finally:
+                os.replace = real_replace
+            self.assertEqual(path.read_bytes(), before)
+            self.assertEqual(sorted(os.listdir(tmp)), ["graph.chrono"])
+
+    def test_load_rejects_other_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "notes.txt"
+            path.write_text("hello", encoding="utf-8")
+            with self.assertRaises(cg.SnapshotFormatError):
+                cg.load(path)
+            with self.assertRaises(FileNotFoundError):
+                cg.load(Path(tmp) / "missing")
+
+
+if __name__ == "__main__":
+    unittest.main()

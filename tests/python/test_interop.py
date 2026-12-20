@@ -1,0 +1,144 @@
+"""Black-box tests of the interoperability helpers of the installed package.
+
+The NetworkX tests also use NetworkX as an independent oracle for shortest paths, components,
+topological order and spanning-forest weight. They are skipped when NetworkX is not installed,
+unless ``CHRONOGRAPH_REQUIRE_NETWORKX=1`` (set by ``scripts/verify.py`` and CI) turns the
+absence into a failure.
+"""
+
+from __future__ import annotations
+
+import os
+import random
+import unittest
+from typing import Any
+
+import chronograph as cg
+
+try:
+    import networkx as nx
+except ImportError:  # pragma: no cover - depends on the environment
+    nx = None
+
+REQUIRE_NETWORKX = os.environ.get("CHRONOGRAPH_REQUIRE_NETWORKX") == "1"
+
+
+class EdgeLists(unittest.TestCase):
+    def test_from_edges_with_pairs_triples_and_extra_nodes(self) -> None:
+        s = cg.from_edges([("a", "b", 2), ("b", "c"), ["c", "a", 0]], nodes=["z"], default_weight=5, message="m")
+        self.assertEqual(s.nodes(), ["a", "b", "c", "z"])
+        self.assertEqual(s.edges(), [("a", "b", 2), ("b", "c", 5), ("c", "a", 0)])
+        self.assertEqual((s.message, s.directed, s.parent_id), ("m", True, None))
+        u = cg.from_edges([("b", "a", 1)], directed=False)
+        self.assertEqual(u.edges(), [("a", "b", 1)])
+
+    def test_from_edges_validation(self) -> None:
+        with self.assertRaises(cg.DuplicateEdgeError):
+            cg.from_edges([("a", "b"), ("b", "a")], directed=False)
+        with self.assertRaises(TypeError):
+            cg.from_edges([("a", "b", 1, 2)])
+        with self.assertRaises(TypeError):
+            cg.from_edges([("a", 1)])
+        with self.assertRaises(TypeError):
+            cg.from_edges([], nodes=[1])  # type: ignore[list-item]
+        with self.assertRaises(cg.InvalidWeightError):
+            cg.from_edges([("a", "b", -1)])
+        self.assertEqual(cg.from_edges([]).node_count, 0)
+
+
+@unittest.skipUnless(nx is not None or REQUIRE_NETWORKX, "networkx is not installed")
+class NetworkX(unittest.TestCase):
+    def setUp(self) -> None:
+        if nx is None:
+            self.fail("networkx is required (CHRONOGRAPH_REQUIRE_NETWORKX=1) but not installed")
+
+    def random_graph(self, seed: int, directed: bool) -> Any:
+        rng = random.Random(seed)
+        g = nx.DiGraph() if directed else nx.Graph()
+        g.add_nodes_from(f"v{i:03}" for i in range(60))
+        for _ in range(150):
+            u, v = f"v{rng.randrange(60):03}", f"v{rng.randrange(60):03}"
+            g.add_edge(u, v, weight=rng.randint(0, 20))
+        return g
+
+    def test_round_trip(self) -> None:
+        def canonical(graph: Any) -> set[tuple[str, str, int]]:
+            edges = set()
+            for u, v, w in graph.edges(data="weight"):
+                if not graph.is_directed() and v < u:
+                    u, v = v, u
+                edges.add((u, v, w))
+            return edges
+
+        for directed in (True, False):
+            with self.subTest(directed=directed):
+                g = self.random_graph(7, directed)
+                s = cg.from_networkx(g, message="from nx")
+                self.assertEqual((s.directed, s.node_count, s.edge_count), (directed, len(g), g.number_of_edges()))
+                self.assertEqual(s.message, "from nx")
+                back = cg.to_networkx(s)
+                self.assertEqual(back.is_directed(), directed)
+                self.assertEqual(set(back.nodes), set(g.nodes))
+                self.assertEqual(canonical(back), canonical(g))
+
+    def test_options_and_rejections(self) -> None:
+        g = nx.Graph()
+        g.add_edge(1, 2)
+        g.add_edge(2, 3, cost=4)
+        with self.assertRaises(TypeError):
+            cg.from_networkx(g)
+        s = cg.from_networkx(g, node_id=str, weight="cost", default_weight=9)
+        self.assertEqual(s.edges(), [("1", "2", 9), ("2", "3", 4)])
+        self.assertEqual(cg.from_networkx(g, node_id=str, weight=None).edges(), [("1", "2", 1), ("2", "3", 1)])
+        with self.assertRaises(cg.DuplicateNodeError):
+            cg.from_networkx(g, node_id=lambda n: "same")
+        with self.assertRaises(TypeError):
+            cg.from_networkx(nx.MultiGraph())
+        floats = nx.DiGraph()
+        floats.add_edge("a", "b", weight=1.5)
+        with self.assertRaises(TypeError):
+            cg.from_networkx(floats)
+        self.assertEqual(cg.to_networkx(s, weight="w")["1"]["2"], {"w": 9})
+
+    def test_algorithms_agree_with_networkx(self) -> None:
+        for seed in range(6):
+            for directed in (True, False):
+                with self.subTest(seed=seed, directed=directed):
+                    g = self.random_graph(seed, directed)
+                    s = cg.from_networkx(g)
+                    for source in ("v000", "v017"):
+                        expected = nx.single_source_dijkstra_path_length(g, source)
+                        self.assertEqual(cg.sssp(s, source).distances(), expected)
+                        if directed:
+                            towards = nx.single_source_dijkstra_path_length(g.reverse(copy=False), source)
+                            self.assertEqual(cg.sssp(s, source, direction="reverse").distances(), towards)
+                    if directed:
+                        scc = sorted(sorted(c) for c in nx.strongly_connected_components(g))
+                        self.assertEqual(cg.strongly_connected_components(s), scc)
+                        weak = sorted(sorted(c) for c in nx.weakly_connected_components(g))
+                        self.assertEqual(cg.connectivity(s, weak=True).components(), weak)
+                    else:
+                        comps = sorted(sorted(c) for c in nx.connected_components(g))
+                        self.assertEqual(cg.connectivity(s).components(), comps)
+                        forest = cg.minimum_spanning_forest(s)
+                        expected_weight = sum(d["weight"] for _, _, d in nx.minimum_spanning_edges(g, data=True))
+                        self.assertEqual(sum(w for _, _, w in forest), expected_weight)
+                        self.assertEqual(len(forest), len(g) - nx.number_connected_components(g))
+
+    def test_topological_sort_matches_networkx_lexicographic_order(self) -> None:
+        rng = random.Random(3)
+        dag = nx.DiGraph()
+        names = [f"t{i:02}" for i in range(40)]
+        dag.add_nodes_from(names)
+        for _ in range(80):
+            a, b = sorted(rng.sample(range(40), 2))
+            dag.add_edge(names[a], names[b], weight=1)
+        s = cg.from_networkx(dag)
+        self.assertEqual(cg.topological_sort(s), list(nx.lexicographical_topological_sort(dag)))
+        dag.add_edge("t39", "t00", weight=1)
+        with self.assertRaises(cg.NotAcyclicError):
+            cg.topological_sort(cg.from_networkx(dag))
+
+
+if __name__ == "__main__":
+    unittest.main()

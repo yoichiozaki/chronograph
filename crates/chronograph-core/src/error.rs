@@ -107,9 +107,11 @@ impl fmt::Display for Error {
             Error::NotDescendant { from, to } => {
                 write!(f, "version {to} is not a descendant of version {from}")
             }
-            Error::RequiresUndirected => {
-                write!(f, "connectivity is only defined here for undirected graphs")
-            }
+            Error::RequiresUndirected => write!(
+                f,
+                "this operation is only defined for undirected graphs \
+                 (for connectivity of a directed graph, request weak connectivity)"
+            ),
             Error::SourceMissing(s) => {
                 write!(f, "source node {s:?} does not exist in the target version")
             }

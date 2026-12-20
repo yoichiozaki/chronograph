@@ -372,6 +372,21 @@ fn undirected_edges_are_stored_once_logically_and_self_loops_count_once() {
     );
     assert_eq!(s.neighbors("c").unwrap(), vec![("c".into(), 0)]);
     assert_eq!(s.neighbors("b").unwrap(), vec![("a".into(), 2)]);
+    let degrees = |s: &Snapshot, n: &str| (s.out_degree(n).unwrap(), s.in_degree(n).unwrap());
+    assert_eq!([degrees(&s, "a"), degrees(&s, "c")], [(1, 1), (1, 1)]);
+    let t = tokyo();
+    assert_eq!(
+        [
+            degrees(&t, "Tokyo"),
+            degrees(&t, "Osaka"),
+            degrees(&t, "Fukuoka")
+        ],
+        [(2, 0), (1, 2), (0, 1)]
+    );
+    assert_eq!(
+        t.in_degree("Kyoto"),
+        Err(Error::NodeNotFound("Kyoto".into()))
+    );
     let mut g = s.branch();
     g.remove_node("c").unwrap();
     assert_eq!(g.edge_count(), 1);

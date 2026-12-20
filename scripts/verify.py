@@ -428,13 +428,25 @@ FORBIDDEN_IN_WHEEL = (
 )
 
 
+def project_version() -> str:
+    import tomllib
+
+    return str(tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"])
+
+
 def check_wheel(wheel: Path) -> tuple[bool, str]:
     with zipfile.ZipFile(wheel) as z:
         names = z.namelist()
         meta_name = next(n for n in names if n.endswith(".dist-info/METADATA"))
         meta = z.read(meta_name).decode()
     problems = []
-    required = ["chronograph/__init__.py", "chronograph/_native.pyi", "chronograph/py.typed"]
+    required = [
+        "chronograph/__init__.py",
+        "chronograph/_errors.py",
+        "chronograph/_interop.py",
+        "chronograph/_native.pyi",
+        "chronograph/py.typed",
+    ]
     for req in required:
         if req not in names:
             problems.append(f"missing {req}")
@@ -443,7 +455,7 @@ def check_wheel(wheel: Path) -> tuple[bool, str]:
     for n in names:
         if any(n.startswith(f) or n == f for f in FORBIDDEN_IN_WHEEL):
             problems.append(f"unexpected file {n}")
-    for field_ in ("Name: chronograph-vg", "Version: 0.1.0", "Requires-Python: >=3.11"):
+    for field_ in ("Name: chronograph-vg", f"Version: {project_version()}", "Requires-Python: >=3.11"):
         if field_ not in meta:
             problems.append(f"metadata lacks {field_!r}")
     details = "files:\n  " + "\n  ".join(names) + "\nmetadata:\n" + meta
@@ -463,6 +475,8 @@ def check_sdist(sdist: Path) -> tuple[bool, str]:
         "crates/chronograph-core/src/lib.rs",
         "crates/chronograph-python/src/lib.rs",
         "python/chronograph/__init__.py",
+        "python/chronograph/_errors.py",
+        "python/chronograph/_interop.py",
         "python/chronograph/_native.pyi",
         "python/chronograph/py.typed",
         "README.md",
@@ -506,6 +520,60 @@ def remove_temp(path: Path) -> None:
     """Deletes a scratch directory unless CHRONOGRAPH_KEEP_TEMP=1 (logs live in build/evidence)."""
     if os.environ.get("CHRONOGRAPH_KEEP_TEMP") != "1":
         shutil.rmtree(path, ignore_errors=True)
+
+
+PY_TESTS = ROOT / "tests" / "python"
+
+
+def pinned(name: str) -> str:
+    """The `name==version` line of requirements-dev.txt."""
+    for line in (ROOT / "requirements-dev.txt").read_text(encoding="utf-8").splitlines():
+        if line.split("==")[0].strip() == name:
+            return line.strip()
+    raise KeyError(f"{name} is not pinned in requirements-dev.txt")
+
+
+def install_test_requirements(r: Runner, py: Path, label: str) -> bool:
+    return (
+        r.run(
+            f"{label}install test requirements (requirements-test.txt)",
+            ["uv", "pip", "install", "--python", py, "-r", ROOT / "requirements-test.txt"],
+        ).status
+        == "PASS"
+    )
+
+
+def python_tests(r: Runner, py: Path, cwd: Path, label: str) -> None:
+    """Runs every tests/python module against the installed package; NetworkX must be present
+    (CHRONOGRAPH_REQUIRE_NETWORKX=1 turns a missing oracle into a failure instead of a skip)."""
+    r.run(
+        f"{label}Python test suite (installed wheel, -I, unittest discover)",
+        [py, "-I", "-m", "unittest", "discover", "-s", PY_TESTS, "-t", PY_TESTS],
+        cwd=cwd,
+        env=dict(r.env, CHRONOGRAPH_REQUIRE_NETWORKX="1"),
+        parse=unittest_counts,
+    )
+
+
+def stubtest(r: Runner, py: Path, cwd: Path, label: str) -> None:
+    """Compares python/chronograph/_native.pyi with the installed extension module (run after
+    the tests, because it installs the pinned mypy into the same environment)."""
+    mypy = pinned("mypy")
+    if r.run(f"{label}install {mypy} for stubtest", ["uv", "pip", "install", "--python", py, mypy]).status != "PASS":
+        return
+    r.run(
+        f"{label}stubtest chronograph._native (stubs match the runtime module)",
+        [
+            py,
+            "-I",
+            "-m",
+            "mypy.stubtest",
+            "chronograph._native",
+            "--allowlist",
+            ROOT / "scripts" / "stubtest-allowlist.txt",
+        ],
+        cwd=cwd,
+    )
 
 
 def profile_dist(r: Runner, pythons: Sequence[str]) -> None:
@@ -566,19 +634,16 @@ def _profile_dist(r: Runner, pythons: Sequence[str], tmp: Path) -> None:
             cwd=outside,
             parse=unittest_counts,
         )
-        r.run(
-            f"[{version}] API tests",
-            [py, "-I", ROOT / "tests" / "python" / "test_api.py"],
-            cwd=outside,
-            parse=unittest_counts,
-        )
         for ex in ("what_if.py", "quickstart.py", "typed_consumer.py"):
             r.run(f"[{version}] example {ex}", [py, "-I", ROOT / "examples" / ex], cwd=outside)
+        if install_test_requirements(r, py, f"[{version}] "):
+            python_tests(r, py, outside, f"[{version}] ")
+        stubtest(r, py, outside, f"[{version}] ")
         typed_target = py
     tools = tool_python(r)
     if tools is not None and typed_target is not None:
         r.run(
-            "mypy --strict typed consumer against installed wheel",
+            "mypy --strict: typed consumer, examples and Python tests against the installed wheel",
             [
                 tools,
                 "-m",
@@ -587,7 +652,10 @@ def _profile_dist(r: Runner, pythons: Sequence[str], tmp: Path) -> None:
                 "--python-executable",
                 typed_target,
                 "--no-incremental",
-                ROOT / "examples" / "typed_consumer.py",
+                "--config-file",
+                ROOT / "pyproject.toml",
+                ROOT / "examples",
+                ROOT / "tests" / "python",
             ],
             cwd=outside,
         )
@@ -747,17 +815,13 @@ def _ffi_pass(r: Runner, tmp: Path) -> None:
     outside = tmp / "outside"
     outside.mkdir()
     r.run(
-        "FFI: API tests (installed)",
-        [py, "-I", ROOT / "tests" / "python" / "test_api.py"],
-        cwd=outside,
-        parse=unittest_counts,
-    )
-    r.run(
         "FFI: acceptance (installed, -I)",
         [py, "-I", ROOT / "acceptance" / "test_public.py"],
         cwd=outside,
         parse=unittest_counts,
     )
+    if install_test_requirements(r, py, "FFI: "):
+        python_tests(r, py, outside, "FFI: ")
 
 
 def profile_full(r: Runner) -> None:

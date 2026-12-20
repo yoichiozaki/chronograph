@@ -1250,6 +1250,17 @@ impl Snapshot {
         Ok(self.inner.state.out(self.resolve(u)?).len())
     }
 
+    /// Number of incoming arcs (same as [`Snapshot::out_degree`] if undirected; a self-loop
+    /// counts once).
+    pub fn in_degree(&self, u: &str) -> Result<usize> {
+        let h = self.resolve(u)?;
+        Ok(if self.is_directed() {
+            self.inner.state.inc(h).len()
+        } else {
+            self.inner.state.out(h).len()
+        })
+    }
+
     /// Visits every node once, in unspecified order, without allocating. `O(n)`.
     pub fn for_each_node(&self, mut f: impl FnMut(&str)) {
         let names = self.names();

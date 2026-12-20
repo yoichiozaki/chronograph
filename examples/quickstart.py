@@ -39,3 +39,17 @@ print("  weight changes:", d.weight_changes)
 comps = cg.connectivity(base)
 print("components:", comps.component_count, "| depot~harbor:", comps.connected("depot", "harbor"))
 print("the baseline is untouched:", base.edges())
+
+# The dynamic policy repairs removals and cost increases incrementally as well.
+live = cg.sssp(base, "depot", policy="dynamic")
+pb_live = live.at(b)
+print("works (dynamic policy):", pb_live.mode, pb_live.distance_to("harbor"), pb_live.stats["invalidated_labels"])
+
+# Distances *to* a node: a reverse index (on undirected graphs the same as forward).
+to_harbor = cg.sssp(base, "harbor", direction="reverse")
+print("distances to the harbor:", to_harbor.distances())
+
+# Snapshots serialize canonically and pickle; a decoded snapshot starts a new lineage.
+restored = cg.Snapshot.from_bytes(a.to_bytes())
+print("restored:", restored.message, restored.node_count, "nodes,", restored.edge_count, "edges")
+print("history of scenario A:", [message for _, message in a.history()])

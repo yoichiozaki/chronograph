@@ -1,0 +1,7 @@
+# Typing-only names defined in python/chronograph/_native.pyi without a runtime counterpart
+# (used by `mypy.stubtest`, see scripts/verify.py).
+chronograph._native.Mode
+chronograph._native.Policy
+chronograph._native.Direction
+chronograph._native.PathsStats
+chronograph._native.ComponentsStats
