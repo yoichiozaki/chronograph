@@ -6,14 +6,14 @@ Evidence-backed status. Superseded results are marked *stale*. Raw logs live und
 | G0 | PASS | See "G0 evidence" below | — |
 | G1 | PASS | Rust slice + persistent storage; 16 internal tests incl. sharing/drop/atomicity; `what_if` example 9/6/13 | — |
 | G2 | PASS | 14 static-algorithm + 9 diff integration tests vs independent oracles | — |
-| G3 | PENDING | — | Incremental shortest paths |
-| G4 | PENDING | — | Connectivity and extension API |
+| G3 | PASS | 12 incremental-SSSP tests vs Bellman-Ford + fresh Dijkstra; counters tested on tiny graphs | Python binding of counters in G5 |
+| G4 | PASS | 5 connectivity + 2 thread tests; public `IncrementalAlgorithm`/`Index`; external crate (2 tests); 5 doctests | — |
 | G5 | PENDING | — | Python wheel |
 | G6 | PENDING | — | Differential testing and regression |
 | G7 | PENDING | — | Resource-aware benchmarks |
 | G8 | PENDING | — | Packaging, CI and documentation |
 
-Next command: `cargo test -p chronograph-core --locked` (G3 incremental SSSP campaign)
+Next command: `python scripts/verify.py --profile quick` then G5 wheel build (`uv build --wheel`)
 Outstanding blockers: MSVC C++ build tools absent locally (admin needed) — mitigated with the user-level
 windows-gnu toolchain; MSVC coverage must come from CI.
 
@@ -71,3 +71,33 @@ windows-gnu toolchain; MSVC coverage must come from CI.
   `build/evidence/quick-20261220T114919Z/summary.json`.
 - Diff complexity: `O(P + K log K)` (P = delta entries on both paths from the LCA, K = reported changes);
   no graph scan.
+## G3 evidence (2026-12-20)
+- `crates/chronograph-core/src/sssp.rs`: persistent labels `(distance, predecessor)` in a trie; incremental
+  advance for insertion/decrease-only paths (seeding on strict improvement, propagation by relaxing all
+  outgoing arcs in the target), rebuild with reason otherwise; correctness argument in the module docs.
+- `cargo test -p chronograph-core --test incremental_sssp` → 12 passed:
+  counters on tiny graphs (build/incremental/empty-commit/rebuild values asserted exactly), invalid targets
+  (ancestor, sibling, foreign) without corruption and independent repeated `at`, a sibling pair kept alive
+  across 100 generations (mixed incremental/rebuild, each vs Bellman-Ford), a 51-step jump with added
+  nodes, reversed chain of new arcs, complete cascade (200 labels), non-improving shortcut and unreachable
+  change (0 labels/scans/copies), near-global hub improvement, growth from unreachable with new zero-cost
+  cycles (directed+undirected), non-monotone intermediate commit (conservative rebuild), source deletion
+  (`SourceMissing`) and re-insertion (rebuild), **12,000-node graph with 201 edits inside an unreachable
+  component: mode Incremental, scanned_edges=0, heap ops=0, copied_blocks=0, label trie fully shared**,
+  local shortcut on a 20,000-node path (≤3 labels, ≤2 unshared leaves), 600 random history steps (directed
+  and undirected) vs Bellman-Ford with witness validation and identical witnesses on replay.
+
+## G4 evidence (2026-12-20)
+- `connectivity.rs`: persistent union-find (union by size, no path compression; find `O(log n)` links ×
+  `O(log_32 n)` trie reads), BFS-labelled builds, rebuild on removals.
+- `tests/connectivity.rs` (5): acceptance-style modes/errors, loops/weights/isolated/redundant unions, 400
+  random history steps vs model traversal (with incremental and rebuild steps), a 60-level chain of sibling
+  branches with diverging unions, 4,096-node merge tree with find depth ≤ 12.
+- `tests/threads.rs` (2): `Send + Sync` assertions; 8 threads branching from one snapshot, editing,
+  advancing shared indexes and querying the shared parent concurrently; parent and siblings unchanged.
+- Extension API (`extension.rs`): `IncrementalAlgorithm { build, advance }`, `Updated`, `DeltaPath`
+  (per-commit and net changes), generic `Index<A>` with library-side lineage validation.
+  `crates/chronograph-ext-example` (public API only): `SelfLoopCount` and `OutDegreeHistogram`, verified on
+  two branches and deletions against fresh builds, plus a user algorithm whose error leaves graph,
+  snapshots and the previous index intact, and an explicit rebuild request.
+- `RUSTDOCFLAGS=-D warnings cargo doc --no-deps` clean; 5 doctests pass.

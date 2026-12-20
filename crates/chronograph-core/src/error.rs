@@ -60,11 +60,16 @@ pub enum Error {
     Overflow(&'static str),
     /// More distinct node identifiers than handles available in one lineage.
     CapacityExceeded,
-    /// A user-provided algorithm reported an error (see [`crate::extension`]).
+    /// A user-provided algorithm reported an error (see [`crate::IncrementalAlgorithm`]).
     Algorithm(String),
 }
 
 impl Error {
+    /// Error for user algorithms (see [`crate::IncrementalAlgorithm`]).
+    pub fn algorithm(message: impl Into<String>) -> Self {
+        Error::Algorithm(message.into())
+    }
+
     /// Classification used by bindings.
     pub fn kind(&self) -> ErrorKind {
         match self {

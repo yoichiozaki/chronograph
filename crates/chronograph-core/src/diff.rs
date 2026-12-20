@@ -96,6 +96,23 @@ where
 
 /// Structural diff `old → new` for any two snapshots of the same lineage (ancestors,
 /// descendants, siblings or distant cousins). `diff(a, a)` is empty.
+///
+/// ```
+/// use chronograph_core::{Graph, diff};
+///
+/// let mut g = Graph::directed();
+/// g.add_nodes(["a", "b", "c"])?;
+/// g.add_edge("a", "b", 1)?;
+/// let base = g.commit("base");
+/// let mut left = base.branch();
+/// left.add_edge("b", "c", 2)?;
+/// let mut right = base.branch();
+/// right.set_weight("a", "b", 5)?;
+/// let d = diff(&left.commit("l"), &right.commit("r"))?;
+/// assert_eq!(d.removed_edges, vec![("b".into(), "c".into(), 2)]);
+/// assert_eq!(d.weight_changes, vec![("a".into(), "b".into(), 1, 5)]);
+/// # Ok::<(), chronograph_core::Error>(())
+/// ```
 pub fn diff(old: &Snapshot, new: &Snapshot) -> Result<GraphDiff> {
     if !old.same_lineage(new) {
         return Err(Error::UnrelatedLineage);

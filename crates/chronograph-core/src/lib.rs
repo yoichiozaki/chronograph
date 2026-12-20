@@ -37,6 +37,7 @@ mod algo;
 mod connectivity;
 mod diff;
 mod error;
+mod extension;
 mod graph;
 mod pvec;
 mod sssp;
@@ -47,6 +48,9 @@ pub use algo::{bfs, dfs, shortest_path};
 pub use connectivity::{Components, ConnectivityStats, connectivity};
 pub use diff::{GraphDiff, diff};
 pub use error::{Error, ErrorKind, Result};
+pub use extension::{
+    CommitChanges, DeltaPath, EdgeChange, IncrementalAlgorithm, Index, NodeChange, Updated,
+};
 pub use graph::{Graph, SharingReport, Snapshot, StorageStats};
 pub use sssp::{DistanceChange, ShortestPaths, SsspStats, UpdateMode, sssp};
 pub use version::VersionId;

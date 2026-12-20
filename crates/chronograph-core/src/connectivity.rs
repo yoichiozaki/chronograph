@@ -89,6 +89,21 @@ struct ComponentsInner {
 }
 
 /// Immutable connected-components index of an undirected version. Cloning is `O(1)`.
+///
+/// ```
+/// use chronograph_core::{Graph, UpdateMode, connectivity};
+///
+/// let mut g = Graph::undirected();
+/// g.add_nodes(["a", "b", "c"])?;
+/// g.add_edge("a", "b", 1)?;
+/// let c = connectivity(&g.commit("v1"))?;
+/// g.add_edge("c", "b", 1)?;
+/// let next = c.at(&g.commit("v2"))?;
+/// assert_eq!((c.component_count(), next.component_count()), (2, 1));
+/// assert!(next.connected("a", "c")? && !c.connected("a", "c")?);
+/// assert_eq!(next.mode(), UpdateMode::Incremental);
+/// # Ok::<(), chronograph_core::Error>(())
+/// ```
 #[derive(Clone)]
 pub struct Components {
     inner: Arc<ComponentsInner>,

@@ -192,6 +192,23 @@ impl Pending {
 /// [`Snapshot`]. Every failed edit leaves the workspace state and its pending change set
 /// untouched. Node IDs are nonempty UTF-8 strings compared byte-wise; nodes are never created
 /// implicitly.
+///
+/// ```
+/// use chronograph_core::{Error, Graph};
+///
+/// let mut g = Graph::undirected();
+/// g.add_nodes(["x", "y"])?;
+/// g.add_edge("x", "y", 7)?;
+/// assert_eq!(g.add_edge("y", "x", 1), Err(Error::EdgeExists("y".into(), "x".into())));
+/// assert_eq!(g.add_edge("x", "z", 1), Err(Error::NodeNotFound("z".into())));
+/// let v1 = g.commit("first");
+/// let mut branch = v1.branch(); // O(1): shares all storage with v1
+/// branch.remove_node("y")?;
+/// let v2 = branch.commit("without y");
+/// assert_eq!((v1.edge_count(), v2.edge_count()), (1, 0));
+/// assert_eq!(v2.parent_id(), Some(v1.version_id()));
+/// # Ok::<(), chronograph_core::Error>(())
+/// ```
 pub struct Graph {
     lineage: Arc<Lineage>,
     parent: Option<Arc<VersionMeta>>,
@@ -876,6 +893,36 @@ impl Snapshot {
             self.inner.state.out(h)
         };
         Ok(b.iter().map(|a| (names.arc(a.node), a.weight())).collect())
+    }
+
+    /// Number of outgoing arcs (incident edges if undirected; a self-loop counts once).
+    pub fn out_degree(&self, u: &str) -> Result<usize> {
+        Ok(self.inner.state.out(self.resolve(u)?).len())
+    }
+
+    /// Visits every node once, in unspecified order, without allocating. `O(n)`.
+    pub fn for_each_node(&self, mut f: impl FnMut(&str)) {
+        let names = self.names();
+        for (h, _) in self.inner.state.nodes.iter() {
+            f(names.get(h as Handle));
+        }
+    }
+
+    /// Visits every logical edge once as `(u, v, weight)`, in unspecified order, without
+    /// allocating. Undirected edges are visited once. `O(n + m)`.
+    pub fn for_each_edge(&self, mut f: impl FnMut(&str, &str, u64)) {
+        let names = self.names();
+        let directed = self.is_directed();
+        for (h, entry) in self.inner.state.nodes.iter() {
+            let h = h as Handle;
+            if let Some(entry) = entry {
+                for a in entry.out.iter() {
+                    if directed || h <= a.node {
+                        f(names.get(h), names.get(a.node), a.weight());
+                    }
+                }
+            }
+        }
     }
 
     /// Starts an independent workspace at exactly this version (`O(1)`, no copying).
