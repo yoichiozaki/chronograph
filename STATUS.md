@@ -12,7 +12,7 @@ and benchmark data under ignored `build/bench/`.
 | G5 | PASS | abi3 wheel; acceptance 8/8 + API 23/23 in fresh venvs outside the checkout; sdist install; mypy --strict — local Windows-gnu and CI (Ubuntu/Windows-MSVC 3.11–3.13, macOS 3.13) | — |
 | G6 | PASS | proptest campaign 1,000 + 1,000 histories vs model oracles; stress subprocesses; 5/5 mutation controls — re-run after the kernel optimization, locally and in CI | — |
 | G7 | PASS | All predeclared tests pass on smoke and standard (before and after the kernel optimization); adverse cases reported; Python E2E vs NetworkX; reduced stretch run at 1M vertices | — |
-| G8 | PASS (verification) — release not claimed | verify quick/full/dist/bench; CI run 50634311537 green on all 12 jobs incl. the full profile with 91.85% core line coverage; docs + demo on Pages; license and public name are owner decisions (issues #1, #2) | owner decisions |
+| G8 | PASS (verification) — release not claimed | verify quick/full/dist/bench; CI run 50642800117 green on all 12 jobs incl. the full profile with 95.46% core line coverage; docs + demo on Pages; license and public name are owner decisions (issues #1, #2) | owner decisions |
 
 Readiness: **RELEASE_CANDIDATE_VERIFIED is not claimed** — every verification gate passes with observed
 CI evidence, but a release needs a license (none exists; issue #1) and a public package name (issue #2).
@@ -149,7 +149,10 @@ Workflow `.github/workflows/ci.yml` (read-only token, actions pinned by SHA). Ru
   (`uncovered core lines (report)`), mostly accessors and `Debug` impls of the extension API (54% of
   `extension.rs` lines; now exercised by `tests/extension_api.rs`), defensive overflow branches and
   `unreachable!` arms.
-- Pages workflow: runs 50627070647 (fbfeb07) and later deploy the docs, demo and rustdoc to
+- **50642800117 (1d37bf5, final code): all 12 jobs green**; full profile 30/30 PASS; line coverage
+  **95.46% (2144/2246 core lines)**, `extension.rs` 99.4% after `tests/extension_api.rs`. Later commits
+  only touch `STATUS.md`.
+- Pages workflow: runs 50627070647 (fbfeb07) through 50642800206 (1d37bf5) deploy the docs, demo and rustdoc to
   <https://yoichiozaki.github.io/chronograph/> (checked: index, docs, `demo/data.json`, rustdoc pages
   HTTP 200; the demo renders and responds in a browser).
 
@@ -239,7 +242,7 @@ this host. Command for a dedicated host (memory is capped automatically by the p
 - `scripts/verify.py` profiles quick / full / dist / bench with machine-readable evidence
   (`build/evidence/<profile>-<timestamp>/summary.json`, one log per step; failing steps print their
   last 40 lines). Local results: see "Local verification" below.
-- CI: see "CI evidence"; run 50634311537 green on all 12 jobs (full profile on Linux included).
+- CI: see "CI evidence"; final run 50642800117 green on all 12 jobs (full profile on Linux included).
 - Tools: `cargo-llvm-cov` 0.9.4 and `cargo-audit` 0.23.0 installed from release archives after
   checking the GitHub-published SHA-256 digests (locally into `~/.cargo/bin`; in CI with pinned digests);
   `llvm-tools` component added to the gnu toolchain (coverage still impossible there, see FAQ).
@@ -263,7 +266,7 @@ Windows 11, windows-gnu toolchain (selected automatically), CPython 3.11.18 / 3.
   doc tests 5; property campaign 1,000 + 1,000 histories (70,459 / 70,277 edits, 19,614 / 19,575 commits,
   identical to G6); mutation controls 5/5 caught; FFI pass (fresh wheel, API 23/23, acceptance 8/8);
   smoke benchmark + report (`build/bench/verify-smoke-full-20261220T151406Z`); `cargo audit` clean on
-  both lockfiles; license inventory clean. Coverage evidence comes from CI (91.85%).
+  both lockfiles; license inventory clean. Coverage evidence comes from CI (95.46%, run 50642800117).
   `build/evidence/full-20261220T151406Z/`.
 - `python scripts/verify.py --profile dist` → **PASS** (33/33): isolated wheel and sdist (maturin 1.16.0),
   packed-file and metadata checks, CPython 3.11/3.12/3.13 fresh venvs under a temp path with spaces
