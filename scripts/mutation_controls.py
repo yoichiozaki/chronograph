@@ -36,6 +36,12 @@ class Mutation:
 SSSP = "crates/chronograph-core/src/sssp.rs"
 CONN = "crates/chronograph-core/src/connectivity.rs"
 MERGE = "crates/chronograph-core/src/merge.rs"
+STRONG = "crates/chronograph-core/src/strong.rs"
+TRIANGLES = "crates/chronograph-core/src/triangles.rs"
+CORES = "crates/chronograph-core/src/cores.rs"
+FLOW = "crates/chronograph-core/src/flow.rs"
+GRAPH = "crates/chronograph-core/src/graph.rs"
+DIFF = "crates/chronograph-core/src/diff.rs"
 
 MUTATIONS = [
     Mutation(
@@ -127,6 +133,62 @@ MUTATIONS = [
         "            if ours != after && ours != before {",
         "            if ours != before {",
         "merge_accepts_changes_already_present",
+    ),
+    Mutation(
+        "cycle-closing insertion never merges strong components",
+        STRONG,
+        "        let cycle = forward.contains_key(&rx);",
+        "        let cycle = false && forward.contains_key(&rx);",
+        "strong_components_merge_on_cycle_closing_insertions",
+    ),
+    Mutation(
+        "removal inside a strong component trusted without a bypass",
+        STRONG,
+        "                Reach::Disconnected => {\n                    recompute.insert(root);\n                }",
+        "                Reach::Disconnected => self.stats.verified_removals += 1,",
+        "strong_components_split_when_a_cycle_is_cut",
+    ),
+    Mutation(
+        "triangle insertions see edges of the same batch not processed yet",
+        TRIANGLES,
+        "            let common = common_neighbors(state, &names, &pending, u, v, &mut stats.scanned_edges);",
+        "            let common = common_neighbors(state, &names, &HashSet::new(), u, v, &mut stats.scanned_edges);",
+        "triangle_formed_in_one_commit_counts_once",
+    ),
+    Mutation(
+        "core insertion never evicts a candidate that loses support",
+        CORES,
+        "                if e.after + star.get(&w).copied().unwrap_or(0) <= k && queued.insert(w) {",
+        "                if false && e.after + star.get(&w).copied().unwrap_or(0) <= k && queued.insert(w) {",
+        "core_insertion_evicts_unsupported_candidates",
+    ),
+    Mutation(
+        "flow above a lowered capacity is kept (no repair)",
+        FLOW,
+        "        if excess <= 0 {",
+        "        if excess <= 0 || true {",
+        "flow_repairs_flow_above_a_lowered_capacity",
+    ),
+    Mutation(
+        "Dinic stops after one phase",
+        FLOW,
+        "        while self.levels(&mut touched)? {",
+        "        if self.levels(&mut touched)? {",
+        "max_flow_uses_augmenting_paths_of_every_length",
+    ),
+    Mutation(
+        "content digest ignores weights",
+        GRAPH,
+        "                h.update(&w.to_le_bytes());",
+        "                let _ = w;",
+        "content_digest_covers_weights",
+    ),
+    Mutation(
+        "change-set composition skips the boundary check",
+        DIFF,
+        "                Some(state) if state.1 != before => {\n                    let what",
+        "                Some(state) if false && state.1 != before => {\n                    let what",
+        "composition_rejects_mismatched_boundaries",
     ),
 ]
 

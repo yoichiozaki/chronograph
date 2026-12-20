@@ -824,6 +824,10 @@ def campaign_counts(output: str) -> dict[str, int]:
             ("dynamic_incremental", "dynamic_incremental"),
             ("merges", "merges"),
             ("merge_conflicts", "merge_conflicts"),
+            ("strong_incremental", "strong_incremental"),
+            ("triangles_incremental", "triangles_incremental"),
+            ("cores_incremental", "cores_incremental"),
+            ("flow_incremental", "flow_incremental"),
         ):
             if key in fields:
                 counts[f"{prefix}_{name}"] = int(fields[key])
@@ -924,12 +928,16 @@ def ffi_pass(r: Runner) -> None:
 
 
 def _ffi_pass(r: Runner, tmp: Path) -> None:
-    if r.run("FFI: build wheel (isolated)", ["uv", "build", "--wheel", "--out-dir", tmp / "dist"]).status != "PASS":
+    # Build for the interpreter of the venv below: without `--python`, uv may pick another
+    # installed CPython (for example 3.15) and produce a wheel the venv cannot install.
+    version = f"{sys.version_info.major}.{sys.version_info.minor}"
+    build = ["uv", "build", "--wheel", "--python", version, "--out-dir", tmp / "dist"]
+    if r.run("FFI: build wheel (isolated)", build).status != "PASS":
         return
     wheel = next((tmp / "dist").glob("*.whl"))
     venv = tmp / "venv"
     py = venv_python(venv)
-    r.run("FFI: fresh venv", ["uv", "venv", "--python", f"{sys.version_info.major}.{sys.version_info.minor}", venv])
+    r.run("FFI: fresh venv", ["uv", "venv", "--python", version, venv])
     r.run("FFI: install wheel", ["uv", "pip", "install", "--python", py, wheel])
     outside = tmp / "outside"
     outside.mkdir()
