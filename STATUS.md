@@ -8,8 +8,8 @@ Evidence-backed status. Superseded results are marked *stale*. Raw logs live und
 | G2 | PASS | 14 static-algorithm + 9 diff integration tests vs independent oracles | — |
 | G3 | PASS | 12 incremental-SSSP tests vs Bellman-Ford + fresh Dijkstra; counters tested on tiny graphs | Python binding of counters in G5 |
 | G4 | PASS | 5 connectivity + 2 thread tests; public `IncrementalAlgorithm`/`Index`; external crate (2 tests); 5 doctests | — |
-| G5 | PASS (local, Windows gnu toolchain) | abi3 wheel; acceptance 8/8 + API 23/23 on CPython 3.11/3.12/3.13 fresh venvs outside the checkout; sdist install; mypy --strict | MSVC/Linux/macOS wheels via CI |
-| G6 | PENDING | — | Differential testing and regression |
+| G5 | PASS (local Windows-gnu + CI run 50623216515: Ubuntu/Windows-MSVC 3.11–3.13, macOS 3.13) | abi3 wheel; acceptance 8/8 + API 23/23 in fresh venvs outside the checkout; sdist install; mypy --strict | — |
+| G6 | PASS | proptest campaign 1,000 directed + 1,000 undirected histories (≥20 successful edits each) vs model oracles; identities; stress subprocesses; 5/5 mutation controls caught | — |
 | G7 | PENDING | — | Resource-aware benchmarks |
 | G8 | PENDING | — | Packaging, CI and documentation |
 
@@ -120,3 +120,39 @@ windows-gnu toolchain; MSVC coverage must come from CI.
   consumer outside the workspace → `Some(9) Some(6)`. SHA-256 sums in the evidence dir and `build/dist/SHA256SUMS`.
 - Platform scope: Windows x86-64 with the windows-gnu Rust toolchain (MinGW-w64 binutils); MSVC, Linux and
   macOS builds are delegated to CI and are unverified until a run is observed.
+## CI evidence
+- Run 50623216515 (commit 477bcc1, 2026-12-20): all 11 jobs succeeded — native checks (quick profile,
+  rustdoc `-D warnings`, doc tests, release-mode tests) on ubuntu-latest, windows-latest (MSVC) and
+  macos-latest; MSRV job with Rust 1.88.0 (`chronograph-core` build + 16 lib tests); dist profile on
+  ubuntu-latest and windows-latest × CPython 3.11/3.12/3.13 and macos-latest × 3.13 (each: isolated wheel
+  + sdist, fresh venv outside checkout, acceptance 8/8, API tests 23/23, examples, mypy --strict, sdist
+  install + acceptance, external Cargo consumer; 19/19 steps PASS). Logs inspected with
+  `gh run view --log --job <id>`. This run predates the G6 test files.
+
+## G6 evidence (2026-12-20)
+- `tests/properties.rs` (proptest 1.12.0, shrinkable `History { branches: [Branch { parent, commits:
+  [[Op]] }] }`, 7 op kinds incl. batches, weights 0..9 and 2^64−1, a 10-name space over 8 base nodes so
+  many edits must fail). A model-only simulator decides every expected outcome; histories are filtered to
+  ≥20 *successful* edits. Checks after every commit: content vs plain maps, failing-edit atomicity,
+  SSSP vs Bellman-Ford (+ witness validity) advanced from the parent and jumped from the root,
+  connectivity vs traversal, `A diff A` empty, reverse diff = inverse, insertion-only monotonicity and
+  no component split; a pseudo-random retained ancestor/sibling is rechecked after each branch.
+- Quick (PR) subset: 64 histories per test, fixed seeds 0xC0FFEE / 0xBEEF (part of `cargo test`).
+- Full campaign: `CHRONOGRAPH_PROPTEST_CASES=1000 CHRONOGRAPH_PROPTEST_SEED=20261220 cargo test --release
+  -p chronograph-core --test properties -- --nocapture` → PASS; directed: 1,000 histories, 70,459 edits
+  (45,371 expected failures), 19,614 commits, 15,652 incremental + 2,695 rebuild advances; undirected:
+  1,000 histories, 70,277 edits (45,676 expected failures), 19,575 commits, 15,424 incremental + 2,943
+  rebuild advances; max depth 15 (log: `build/evidence/g6-full-campaign.log`).
+- `commuting_edits_yield_equal_content` (disjoint edit sets in either order / commit split → equal content).
+- `tests/stress.rs`: the test binary re-executes itself; release run: `CHILD OK 1000000 commits`
+  (deep-history drop on a 256 KiB stack) and `CHILD OK 100000-vertex chain` (DFS/BFS/witness on a 256 KiB
+  stack).
+- `python scripts/mutation_controls.py` → PASS (`build/evidence/mutation-controls-20261220T121923Z/`):
+  in a disposable copy, 5/5 mutants caught by their named tests in `tests/controls.rs` — wrong undirected
+  orientation → `undirected_insertion_seeds_both_orientations`; skipped decrease propagation →
+  `weight_decrease_propagates_to_descendants`; misreported rebuild → `deletion_is_reported_as_rebuild`;
+  shared sibling state (depth-keyed cache) → `sibling_results_are_independent`; stale union after deletion
+  → `edge_deletion_rebuilds_components`. The quick property campaign also failed on mutant 2 and wrote
+  minimized reports (seed, replay command, parent selectors, expected vs actual); both reductions are
+  promoted as `regression_reduction_propagation_{directed,undirected}` and verified to fail on the mutant.
+  The original checkout is never modified.

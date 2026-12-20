@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""Deliberate mutation controls, run in a disposable copy of the sources.
+
+Each mutation re-introduces one realistic defect and must be caught by one specific named test
+(``crates/chronograph-core/tests/controls.rs``). The original checkout is never modified. The
+script also runs the quick property campaign against one mutant to show that the campaign
+detects it and writes a minimized failure report.
+
+POSIX:       python3 scripts/mutation_controls.py
+PowerShell:  python scripts\\mutation_controls.py
+"""
+
+from __future__ import annotations
+
+import shutil
+import sys
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import verify  # noqa: E402  (sibling script, stdlib only)
+
+ROOT = verify.ROOT
+
+
+@dataclass(frozen=True)
+class Mutation:
+    name: str
+    file: str
+    old: str
+    new: str
+    test: str
+
+
+SSSP = "crates/chronograph-core/src/sssp.rs"
+CONN = "crates/chronograph-core/src/connectivity.rs"
+
+MUTATIONS = [
+    Mutation(
+        "wrong undirected orientation (seed only the stored key direction)",
+        SSSP,
+        "let dirs: &[(Handle, Handle)] = if directed || u == v {",
+        "let dirs: &[(Handle, Handle)] = if true || directed || u == v {",
+        "undirected_insertion_seeds_both_orientations",
+    ),
+    Mutation(
+        "skipped decrease propagation (settled vertices do not relax their arcs)",
+        SSSP,
+        "            for adj in out {\n                cx.relax(x, d, adj.node, adj.weight())?;",
+        "            for adj in out.iter().take(0) {\n                cx.relax(x, d, adj.node, adj.weight())?;",
+        "weight_decrease_propagates_to_descendants",
+    ),
+    Mutation(
+        "misreported rebuild (full recomputation labelled incremental)",
+        SSSP,
+        "            let mut stats = SsspStats::new(UpdateMode::Rebuild);",
+        "            let mut stats = SsspStats::new(UpdateMode::Incremental);",
+        "deletion_is_reported_as_rebuild",
+    ),
+    Mutation(
+        "shared sibling state (results cached by version depth only)",
+        SSSP,
+        "    pub fn at(&self, target: &Snapshot) -> Result<Self> {\n",
+        "    pub fn at(&self, target: &Snapshot) -> Result<Self> {\n"
+        "        static SHARED: std::sync::Mutex<Vec<(u64, ShortestPaths)>> = std::sync::Mutex::new(Vec::new());\n"
+        "        if let Some((_, hit)) = SHARED.lock().unwrap().iter().find(|(d, _)| *d == target.depth()) {\n"
+        "            return Ok(hit.clone());\n"
+        "        }\n"
+        "        let out = self.at_uncached(target)?;\n"
+        "        SHARED.lock().unwrap().push((target.depth(), out.clone()));\n"
+        "        Ok(out)\n"
+        "    }\n\n"
+        "    fn at_uncached(&self, target: &Snapshot) -> Result<Self> {\n",
+        "sibling_results_are_independent",
+    ),
+    Mutation(
+        "stale union after deletion (removals do not trigger a rebuild)",
+        CONN,
+        "            stats.reason = Some(reason);\n            return Ok(Self::full(target, stats));",
+        "            stats.reason = Some(reason);",
+        "edge_deletion_rebuilds_components",
+    ),
+]
+
+CAMPAIGN_MUTANT = 1  # skipped decrease propagation
+
+
+def copy_sources(dest: Path) -> None:
+    for name in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml"):
+        shutil.copy2(ROOT / name, dest / name)
+    shutil.copytree(ROOT / "crates", dest / "crates", ignore=shutil.ignore_patterns("target", "__pycache__"))
+
+
+def failed(output: str, test: str) -> bool:
+    return f"test {test} ... FAILED" in output
+
+
+def main() -> int:
+    env, note = verify.toolchain_environment()
+    runner = verify.Runner("mutation-controls", env, note)
+    tmp = Path(tempfile.mkdtemp(prefix="chronograph mutants "))
+    copy_sources(tmp)
+    runner.extra["disposable_copy"] = str(tmp)
+    env = dict(env, CARGO_TARGET_DIR=str(tmp / "target"))
+    base = runner.run(
+        "baseline: control tests pass on the unmodified copy",
+        ["cargo", "test", "--locked", "-p", "chronograph-core", "--test", "controls"],
+        cwd=tmp,
+        env=env,
+        parse=verify.cargo_test_counts,
+    )
+    results = []
+    for i, m in enumerate(MUTATIONS):
+        path = tmp / m.file
+        original = path.read_text(encoding="utf-8").replace("\r\n", "\n")
+        if original.count(m.old) != 1:
+            runner.check(f"mutation {m.name}", lambda m=m: (False, f"anchor not found exactly once in {m.file}"))
+            continue
+        path.write_text(original.replace(m.old, m.new), encoding="utf-8")
+        try:
+            step = runner.run(
+                f"mutant {i + 1}: {m.name} -> expect {m.test} to FAIL",
+                ["cargo", "test", "--locked", "-p", "chronograph-core", "--test", "controls", "--", "--exact", m.test],
+                cwd=tmp,
+                env=env,
+                mandatory=False,
+            )
+            log = (ROOT / step.log).read_text(encoding="utf-8") if step.log else ""
+            caught = step.status == "FAIL" and failed(log, m.test)
+            runner.check(f"caught by {m.test}", lambda c=caught, s=step: (c, f"exit={s.exit_code} log={s.log}"))
+            results.append({"mutation": m.name, "file": m.file, "test": m.test, "caught": caught, "log": step.log})
+            if i == CAMPAIGN_MUTANT:
+                camp = runner.run(
+                    "property campaign against the same mutant (expect failure + minimized report)",
+                    ["cargo", "test", "--locked", "-p", "chronograph-core", "--test", "properties"],
+                    cwd=tmp,
+                    env=env,
+                    mandatory=False,
+                )
+                reports = sorted((tmp / "build" / "evidence" / "proptest-failures").glob("*.txt"))
+                for r in reports:
+                    shutil.copy2(r, runner.out_dir / f"campaign-{r.name}")
+                runner.check(
+                    "campaign detected the mutant and wrote a minimized report",
+                    lambda c=camp, rs=reports: (c.status == "FAIL" and bool(rs), "\n".join(str(r) for r in rs)),
+                )
+                reg = runner.run(
+                    "promoted campaign reductions against the same mutant (expect FAIL)",
+                    ["cargo", "test", "--locked", "-p", "chronograph-core", "--test", "properties", "regression_"],
+                    cwd=tmp,
+                    env=env,
+                    mandatory=False,
+                )
+                reg_log = (ROOT / reg.log).read_text(encoding="utf-8") if reg.log else ""
+                runner.check(
+                    "both promoted reductions fail on the mutant",
+                    lambda log=reg_log: (
+                        failed(log, "regression_reduction_propagation_directed")
+                        and failed(log, "regression_reduction_propagation_undirected"),
+                        "see log",
+                    ),
+                )
+        finally:
+            path.write_text(original, encoding="utf-8")
+    runner.extra["mutations"] = results
+    runner.extra["baseline"] = base.status
+    return runner.finish()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
