@@ -40,8 +40,8 @@ MUTATIONS = [
     Mutation(
         "wrong undirected orientation (seed only the stored key direction)",
         SSSP,
-        "let dirs: &[(Handle, Handle)] = if directed || u == v {",
-        "let dirs: &[(Handle, Handle)] = if true || directed || u == v {",
+        "let (first, second) = if !self.directed && u != v {",
+        "let (first, second) = if false && !self.directed && u != v {",
         "undirected_insertion_seeds_both_orientations",
     ),
     Mutation(
@@ -54,8 +54,8 @@ MUTATIONS = [
     Mutation(
         "misreported rebuild (full recomputation labelled incremental)",
         SSSP,
-        "            let mut stats = SsspStats::new(UpdateMode::Rebuild);",
-        "            let mut stats = SsspStats::new(UpdateMode::Incremental);",
+        "        stats.mode = UpdateMode::Rebuild;",
+        "        stats.mode = UpdateMode::Incremental;",
         "deletion_is_reported_as_rebuild",
     ),
     Mutation(
@@ -77,9 +77,41 @@ MUTATIONS = [
     Mutation(
         "stale union after deletion (removals do not trigger a rebuild)",
         CONN,
-        "            stats.reason = Some(reason);\n            return Ok(Self::full(target, stats));",
-        "            stats.reason = Some(reason);",
+        "                if let Some(reason) = changes.reason {\n"
+        "                    return Ok(self.rebuild(target, stats, reason));",
+        "                if let Some(reason) = changes.reason {\n                    let _ = reason;",
         "edge_deletion_rebuilds_components",
+    ),
+    Mutation(
+        "closure repairs only the head of a closed tree arc (subtree not invalidated)",
+        SSSP,
+        "                if is_child(y, adj.node) && seen.insert(adj.node) {",
+        "                if false && is_child(y, adj.node) && seen.insert(adj.node) {",
+        "closure_invalidates_the_whole_subtree",
+    ),
+    Mutation(
+        "invalidated labels never restart from incoming arcs",
+        SSSP,
+        "            if let Some(b) = best {\n                restart.push((x, b));",
+        "            if let Some(b) = best.filter(|_| false) {\n                restart.push((x, b));",
+        "invalidated_labels_restart_from_incoming_arcs",
+    ),
+    Mutation(
+        "dense switch starts from an empty array (untouched labels lost)",
+        SSSP,
+        "        self.dense = Some(self.trie.to_dense(self.bound));",
+        "        self.dense = Some(vec![Label::vacant(); self.bound]);",
+        "dense_switch_keeps_untouched_labels",
+    ),
+    Mutation(
+        "dynamic connectivity trusts every removal (no reconnection search)",
+        CONN,
+        "                                Reach::Connected => stats.verified_removals += 1,\n"
+        "                                Reach::Disconnected => {",
+        "                                Reach::Connected | Reach::Disconnected => stats.verified_removals += 1,\n"
+        "                                #[allow(unreachable_patterns)]\n"
+        "                                Reach::Disconnected => {",
+        "dynamic_connectivity_detects_a_disconnecting_removal",
     ),
 ]
 

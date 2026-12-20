@@ -126,6 +126,27 @@ impl Model {
         self.edges.get(&self.key(u, v)).copied()
     }
 
+    /// The same graph with every arc reversed (undirected graphs are unchanged).
+    pub fn reversed(&self) -> Model {
+        if !self.directed {
+            return self.clone();
+        }
+        Model {
+            directed: true,
+            nodes: self.nodes.clone(),
+            edges: self
+                .edges
+                .iter()
+                .map(|((u, v), w)| ((v.clone(), u.clone()), *w))
+                .collect(),
+        }
+    }
+
+    /// Bellman-Ford distances *to* `target` along arc direction.
+    pub fn distances_to(&self, target: &str) -> BTreeMap<String, Option<u128>> {
+        self.reversed().distances(target)
+    }
+
     /// Reference BFS with sorted neighbors.
     pub fn bfs(&self, s: &str) -> Vec<String> {
         let mut seen = BTreeSet::from([s.to_string()]);

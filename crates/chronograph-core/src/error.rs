@@ -62,6 +62,17 @@ pub enum Error {
     CapacityExceeded,
     /// A user-provided algorithm reported an error (see [`crate::IncrementalAlgorithm`]).
     Algorithm(String),
+    /// Two shortest-path indexes have different directions (see [`crate::Direction`]).
+    DirectionMismatch,
+    /// The operation is only defined for directed graphs.
+    RequiresDirected,
+    /// The graph has a directed cycle; `cycle` lists one, starting and ending at the same node.
+    NotAcyclic {
+        /// Node IDs of one cycle (`[a, b, ..., a]`; a self-loop is `[a, a]`).
+        cycle: Vec<String>,
+    },
+    /// Serialized input is malformed, truncated, corrupted or of an unsupported version.
+    InvalidFormat(String),
 }
 
 impl Error {
@@ -110,6 +121,23 @@ impl fmt::Display for Error {
                 write!(f, "too many distinct node identifiers in one lineage")
             }
             Error::Algorithm(msg) => write!(f, "algorithm error: {msg}"),
+            Error::DirectionMismatch => {
+                write!(f, "indexes have different directions (forward vs reverse)")
+            }
+            Error::RequiresDirected => {
+                write!(f, "this operation is only defined for directed graphs")
+            }
+            Error::NotAcyclic { cycle } => {
+                write!(f, "graph has a directed cycle: ")?;
+                for (i, n) in cycle.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, " -> ")?;
+                    }
+                    write!(f, "{n:?}")?;
+                }
+                Ok(())
+            }
+            Error::InvalidFormat(msg) => write!(f, "invalid serialized snapshot: {msg}"),
         }
     }
 }

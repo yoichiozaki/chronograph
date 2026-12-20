@@ -205,39 +205,45 @@ pub(crate) type Heap<D, K> = BinaryHeap<Reverse<(D, K, Handle)>>;
 
 /// Full Dijkstra over dense arrays. Stops early once `stop_at` is settled. With
 /// `compute_ranks` the lineage's ID-rank table is built when missing (`O(n log n)`, cached);
-/// otherwise ties fall back to string comparison when no table covers the version.
+/// otherwise ties fall back to string comparison when no table covers the version. With
+/// `reverse` a directed graph is searched against arc direction (distances *to* `source`).
 pub(crate) fn dijkstra_dense(
     snapshot: &Snapshot,
     source: Handle,
     stop_at: Option<Handle>,
     compute_ranks: bool,
+    reverse: bool,
     work: &mut Work,
 ) -> Result<Vec<Label>> {
     let state = snapshot.state();
+    let incoming = reverse && snapshot.is_directed();
     let narrow = state.distances_fit_u64();
     match snapshot.tie_ranks(compute_ranks) {
         Some(ranks) => {
             let tie = ByRank(&ranks);
             if narrow {
-                dijkstra_with::<u64, _>(state, &tie, source, stop_at, work)
+                dijkstra_with::<u64, _>(state, incoming, &tie, source, stop_at, work)
             } else {
-                dijkstra_with::<u128, _>(state, &tie, source, stop_at, work)
+                dijkstra_with::<u128, _>(state, incoming, &tie, source, stop_at, work)
             }
         }
         None => {
             let names = snapshot.names();
             let tie = ByName(&names);
             if narrow {
-                dijkstra_with::<u64, _>(state, &tie, source, stop_at, work)
+                dijkstra_with::<u64, _>(state, incoming, &tie, source, stop_at, work)
             } else {
-                dijkstra_with::<u128, _>(state, &tie, source, stop_at, work)
+                dijkstra_with::<u128, _>(state, incoming, &tie, source, stop_at, work)
             }
         }
     }
 }
 
+/// Dijkstra worker. `incoming` relaxes incoming instead of outgoing adjacency (reverse search
+/// on a directed graph).
 pub(crate) fn dijkstra_with<D: Dist, T: TieOrder>(
     state: &GraphState,
+    incoming: bool,
     tie: &T,
     source: Handle,
     stop_at: Option<Handle>,
@@ -256,7 +262,7 @@ pub(crate) fn dijkstra_with<D: Dist, T: TieOrder>(
         if stop_at == Some(x) {
             break;
         }
-        let out = state.out(x);
+        let out = if incoming { state.inc(x) } else { state.out(x) };
         work.scanned_edges += out.len() as u64;
         for a in out {
             let nd = d.plus(a.weight()).ok_or(Error::Overflow("distance"))?;
@@ -283,7 +289,7 @@ pub fn shortest_path(
     let t = snapshot.resolve(target)?;
     let names = snapshot.names();
     // A single-pair query may settle only a few nodes: never pay for a rank table here.
-    let labels = dijkstra_dense(snapshot, s, Some(t), false, &mut Work::default())?;
+    let labels = dijkstra_dense(snapshot, s, Some(t), false, false, &mut Work::default())?;
     if labels[t as usize].is_vacant() {
         return Ok(None);
     }

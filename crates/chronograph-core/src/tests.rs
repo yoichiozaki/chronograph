@@ -407,6 +407,7 @@ fn rank_and_name_tie_orders_and_both_distance_widths_give_identical_labels() {
             let run = |labels: crate::Result<Vec<crate::algo::Label>>| labels.unwrap();
             let reference = run(dijkstra_with::<u128, _>(
                 state,
+                false,
                 &ByName(&names),
                 h,
                 None,
@@ -414,6 +415,7 @@ fn rank_and_name_tie_orders_and_both_distance_widths_give_identical_labels() {
             ));
             let by_rank = run(dijkstra_with::<u128, _>(
                 state,
+                false,
                 &ByRank(&ranks),
                 h,
                 None,
@@ -427,6 +429,7 @@ fn rank_and_name_tie_orders_and_both_distance_widths_give_identical_labels() {
                 for narrow in [
                     run(dijkstra_with::<u64, _>(
                         state,
+                        false,
                         &ByRank(&ranks),
                         h,
                         None,
@@ -434,6 +437,7 @@ fn rank_and_name_tie_orders_and_both_distance_widths_give_identical_labels() {
                     )),
                     run(dijkstra_with::<u64, _>(
                         state,
+                        false,
                         &ByName(&names),
                         h,
                         None,
@@ -646,4 +650,142 @@ fn components_expose_their_version_and_share_storage_only_when_incremental() {
     assert_eq!(rebuilt.mode(), UpdateMode::Rebuild);
     assert_eq!(rebuilt.component_count(), 1_501);
     assert_eq!(rebuilt.storage_sharing(&comps).shared_leaves, 0);
+}
+
+/// Applies one random valid edit (never removing `keep`); weights 0..=3 create many ties.
+fn random_edit(rng: &mut u64, g: &mut Graph, ids: &[String], keep: &str) {
+    loop {
+        let u = &ids[(splitmix(rng) % ids.len() as u64) as usize];
+        let v = &ids[(splitmix(rng) % ids.len() as u64) as usize];
+        let ok = match splitmix(rng) % 8 {
+            0 if u != keep && g.has_node(u) => g.remove_node(u).is_ok(),
+            1 if !g.has_node(u) => g.add_node(u).is_ok(),
+            2 | 3 if g.has_edge(u, v) => g.remove_edge(u, v).is_ok(),
+            4 | 5 if g.has_edge(u, v) => g.set_weight(u, v, splitmix(rng) % 4).is_ok(),
+            _ if g.has_node(u) && g.has_node(v) && !g.has_edge(u, v) => {
+                g.add_edge(u, v, splitmix(rng) % 4).is_ok()
+            }
+            _ => false,
+        };
+        if ok {
+            return;
+        }
+    }
+}
+
+fn assert_same_index(a: &ShortestPaths, b: &ShortestPaths, ids: &[String], ctx: &str) {
+    for id in ids {
+        assert_eq!(a.distance_to(id).ok(), b.distance_to(id).ok(), "{ctx} {id}");
+        assert_eq!(a.path_to(id).ok(), b.path_to(id).ok(), "{ctx} {id}");
+    }
+    let (x, y) = (a.stats(), b.stats());
+    assert_eq!(
+        (
+            x.mode,
+            &x.reason,
+            x.scanned_edges,
+            x.successful_relaxations,
+            x.changed_labels,
+            x.seed_checks,
+            x.heap_pushes,
+            x.heap_pops,
+            x.invalidated_labels
+        ),
+        (
+            y.mode,
+            &y.reason,
+            y.scanned_edges,
+            y.successful_relaxations,
+            y.changed_labels,
+            y.seed_checks,
+            y.heap_pushes,
+            y.heap_pops,
+            y.invalidated_labels
+        ),
+        "{ctx}"
+    );
+}
+
+#[test]
+fn dense_and_path_copied_updates_are_identical() {
+    let mut rng = 77;
+    for directed in [true, false] {
+        for policy in [UpdatePolicy::Conservative, UpdatePolicy::Dynamic] {
+            for direction in [Direction::Forward, Direction::Reverse] {
+                let opts = SsspOptions::new()
+                    .with_policy(policy)
+                    .with_direction(direction);
+                let (mut g, ids) = tie_heavy(directed, 40, 90, false, &mut rng);
+                let keep = ids[0].clone();
+                let base = g.commit("base");
+                let root = ShortestPaths::build_with(&base, &keep, opts).unwrap();
+                let mut history = vec![(base, root)];
+                for step in 0..120 {
+                    let pick = (splitmix(&mut rng) % history.len() as u64) as usize;
+                    let (parent, prior) = history[pick].clone();
+                    let mut w = parent.branch();
+                    for _ in 0..1 + splitmix(&mut rng) % 3 {
+                        random_edit(&mut rng, &mut w, &ids, &keep);
+                    }
+                    let v = w.commit("");
+                    let sparse = prior.at_with_threshold(&v, usize::MAX).unwrap();
+                    let dense = prior.at_with_threshold(&v, 0).unwrap();
+                    let ctx = format!("{directed} {policy} {direction} step {step}");
+                    assert_same_index(&sparse, &dense, &ids, &ctx);
+                    assert!(!sparse.stats().densified, "{ctx}");
+                    if sparse.mode() == UpdateMode::Incremental {
+                        assert!(dense.stats().densified, "{ctx}");
+                        // Dense results re-share every unchanged block, so never less sharing.
+                        let (s, d) = (sparse.label_sharing(&prior), dense.label_sharing(&prior));
+                        assert!(d.shared_leaves >= s.shared_leaves, "{ctx}: {s:?} vs {d:?}");
+                    }
+                    assert_eq!(sparse.at(&v).unwrap().distances(), dense.distances());
+                    history.push((v, sparse));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn densified_updates_keep_untouched_label_blocks_shared() {
+    // Two 6,000-node chains from the root; a cheaper first arc improves every label of the first
+    // chain (more than the 4,096-label dense threshold) and none of the second.
+    let mut g = Graph::directed();
+    let a: Vec<String> = (0..6_000).map(|i| format!("a{i:05}")).collect();
+    let b: Vec<String> = (0..6_000).map(|i| format!("b{i:05}")).collect();
+    g.add_node("root").unwrap();
+    g.add_nodes(a.iter().chain(&b).map(String::as_str)).unwrap();
+    let mut edges = vec![
+        ("root".to_string(), a[0].clone(), 10),
+        ("root".to_string(), b[0].clone(), 1),
+    ];
+    for chain in [&a, &b] {
+        edges.extend(chain.windows(2).map(|p| (p[0].clone(), p[1].clone(), 1)));
+    }
+    g.add_edges(edges.iter().map(|(u, v, w)| (u.as_str(), v.as_str(), *w)))
+        .unwrap();
+    let base = g.commit("two chains");
+    for policy in [UpdatePolicy::Conservative, UpdatePolicy::Dynamic] {
+        let p = ShortestPaths::build_with(&base, "root", SsspOptions::new().with_policy(policy))
+            .unwrap();
+        let mut w = base.branch();
+        w.set_weight("root", &a[0], 2).unwrap();
+        let q = p.at(&w.commit("cheaper")).unwrap();
+        let s = q.stats();
+        assert_eq!(s.mode, UpdateMode::Incremental);
+        assert!(s.densified, "{s:?}");
+        assert_eq!(s.changed_labels, 6_000);
+        assert_eq!(q.distance_to(&a[5_999]).unwrap(), Some(2 + 5_999));
+        assert_eq!(q.distance_to(&b[5_999]).unwrap(), Some(1 + 5_999));
+        // Handles of the b chain were interned after the a chain: its leaves are untouched.
+        let sharing = q.label_sharing(&p);
+        let b_leaves = 6_000 / 32;
+        assert!(sharing.shared_leaves >= b_leaves, "{sharing:?}");
+        assert!(
+            sharing.leaves - sharing.shared_leaves <= 6_000 / 32 + 2,
+            "{sharing:?}"
+        );
+        assert_eq!(p.diff(&q).unwrap().len(), 6_000);
+    }
 }

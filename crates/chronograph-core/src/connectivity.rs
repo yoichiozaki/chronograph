@@ -1,4 +1,5 @@
-//! Persistent connectivity for undirected graphs (insertion-only incremental).
+//! Persistent connectivity: undirected components, or weakly connected components of a
+//! directed graph when requested explicitly.
 //!
 //! The index is a persistent disjoint-set forest stored in a persistent trie
 //! ([`crate::pvec`]): one `(parent, size)` entry per node, union by size, and **no path
@@ -8,16 +9,26 @@
 //! Builds label components by BFS so every initial tree has depth one.
 //!
 //! Advancing to a descendant adds new nodes as singletons and unions inserted edges; weight
-//! changes are ignored; any node or edge removal triggers a full rebuild with a reason.
+//! changes are ignored. Removals depend on the [`UpdatePolicy`]:
+//!
+//! * `Conservative` (default, the 0.1 contract): any node or edge removal rebuilds with a reason.
+//! * `Dynamic`: for every removed edge the index searches the target version (bidirectional BFS,
+//!   alternately growing the smaller frontier) for another connection between its endpoints;
+//!   removed nodes must have been isolated. If every removed edge's endpoints stay connected, the
+//!   components of the target are exactly the old components merged by the inserted edges (any
+//!   old path can be rerouted around each removed edge), so the update stays incremental.
+//!   A removal that disconnects a component, a removed node with incident edges, or a search
+//!   exceeding its budget (a quarter of the target's nodes plus edges) rebuilds with a reason.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 
+use crate::diff::compose;
 use crate::error::{Error, Result};
-use crate::graph::{SharingReport, Snapshot};
+use crate::graph::{GraphState, SharingReport, Snapshot};
 use crate::pvec::{CopyStats, PVec, Slot};
-use crate::sssp::{UpdateMode, classify};
+use crate::sssp::{UpdateMode, UpdatePolicy, classify};
 use crate::symbols::{Handle, NO_HANDLE};
 use crate::version::{VersionId, descendant_path};
 
@@ -42,8 +53,46 @@ impl Slot for DsuEntry {
     }
 }
 
+/// Options of a [`Components`] index. Every index derived with [`Components::at`] inherits them.
+///
+/// ```
+/// use chronograph_core::{ConnectivityOptions, UpdatePolicy};
+///
+/// let opts = ConnectivityOptions::new().with_policy(UpdatePolicy::Dynamic).with_weak(true);
+/// assert!(opts.weak);
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct ConnectivityOptions {
+    /// Which removals are handled incrementally (see the module documentation).
+    pub policy: UpdatePolicy,
+    /// Weakly connected components: arc orientation is ignored. Required for directed graphs,
+    /// which are otherwise rejected rather than guessing weak or strong connectivity.
+    pub weak: bool,
+}
+
+impl ConnectivityOptions {
+    /// Default options: conservative policy, undirected graphs only.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns these options with `policy`.
+    pub fn with_policy(mut self, policy: UpdatePolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    /// Returns these options with weak connectivity enabled or disabled.
+    pub fn with_weak(mut self, weak: bool) -> Self {
+        self.weak = weak;
+        self
+    }
+}
+
 /// Counters describing how one [`Components`] version was produced.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ConnectivityStats {
     /// Build, incremental or rebuild.
     pub mode: UpdateMode,
@@ -53,10 +102,15 @@ pub struct ConnectivityStats {
     pub version_steps: u64,
     /// Distinct logical edges changed on those commits (any kind).
     pub changed_edges: u64,
-    /// Adjacency entries examined (builds and rebuilds only; 0 for incremental updates).
+    /// Adjacency entries examined: BFS labelling of builds and rebuilds, plus the reconnection
+    /// searches of a dynamic update.
     pub scanned_edges: u64,
     /// Nodes added as singleton components (incremental only).
     pub added_nodes: u64,
+    /// Isolated nodes removed together with their singleton component (dynamic policy only).
+    pub removed_nodes: u64,
+    /// Removed edges whose endpoints were verified to stay connected (dynamic policy only).
+    pub verified_removals: u64,
     /// Unions that merged two different components.
     pub unions: u64,
     /// Parent links followed by finds during the update.
@@ -74,6 +128,8 @@ impl ConnectivityStats {
             changed_edges: 0,
             scanned_edges: 0,
             added_nodes: 0,
+            removed_nodes: 0,
+            verified_removals: 0,
             unions: 0,
             find_steps: 0,
             copied_blocks: 0,
@@ -83,12 +139,13 @@ impl ConnectivityStats {
 
 struct ComponentsInner {
     snapshot: Snapshot,
+    options: ConnectivityOptions,
     dsu: PVec<DsuEntry>,
     count: usize,
     stats: ConnectivityStats,
 }
 
-/// Immutable connected-components index of an undirected version. Cloning is `O(1)`.
+/// Immutable connected-components index of one version. Cloning is `O(1)`.
 ///
 /// ```
 /// use chronograph_core::{Graph, UpdateMode, connectivity};
@@ -115,6 +172,8 @@ impl fmt::Debug for Components {
             .field("version_id", &self.version_id())
             .field("component_count", &self.inner.count)
             .field("mode", &self.inner.stats.mode)
+            .field("policy", &self.inner.options.policy)
+            .field("weak", &self.inner.options.weak)
             .finish()
     }
 }
@@ -130,21 +189,107 @@ fn find(dsu: &PVec<DsuEntry>, mut x: Handle, steps: &mut u64) -> Handle {
     }
 }
 
+/// Neighbors of `x` ignoring orientation (for directed graphs both adjacency directions).
+fn for_each_neighbor(
+    state: &GraphState,
+    directed: bool,
+    x: Handle,
+    mut f: impl FnMut(Handle),
+) -> u64 {
+    let out = state.out(x);
+    for a in out {
+        f(a.node);
+    }
+    if directed {
+        let inc = state.inc(x);
+        for a in inc {
+            f(a.node);
+        }
+        (out.len() + inc.len()) as u64
+    } else {
+        out.len() as u64
+    }
+}
+
+/// Outcome of a bounded reconnection search.
+enum Reach {
+    Connected,
+    Disconnected,
+    OverBudget,
+}
+
+/// Whether `u` and `v` are connected in `state` (orientation ignored), growing the smaller of
+/// two BFS frontiers one level at a time. Every adjacency entry examined costs one unit of
+/// `budget`.
+fn reconnects(
+    state: &GraphState,
+    directed: bool,
+    u: Handle,
+    v: Handle,
+    budget: &mut u64,
+    scanned: &mut u64,
+) -> Reach {
+    if u == v {
+        return Reach::Connected;
+    }
+    let mut seen = [HashSet::from([u]), HashSet::from([v])];
+    let mut frontier = [vec![u], vec![v]];
+    loop {
+        let side = usize::from(frontier[1].len() < frontier[0].len());
+        if frontier[side].is_empty() {
+            return Reach::Disconnected;
+        }
+        let mut next = Vec::new();
+        let mut met = false;
+        for x in std::mem::take(&mut frontier[side]) {
+            let cost = for_each_neighbor(state, directed, x, |y| {
+                if seen[1 - side].contains(&y) {
+                    met = true;
+                } else if seen[side].insert(y) {
+                    next.push(y);
+                }
+            });
+            *scanned += cost;
+            if met {
+                return Reach::Connected;
+            }
+            if cost > *budget {
+                return Reach::OverBudget;
+            }
+            *budget -= cost;
+        }
+        frontier[side] = next;
+    }
+}
+
 impl Components {
-    /// Builds the index (mode `Build`). Directed graphs are rejected with
-    /// `RequiresUndirected` rather than guessing weak or strong connectivity.
+    /// Builds the index (mode `Build`) with default options. Directed graphs are rejected with
+    /// `RequiresUndirected` rather than guessing weak or strong connectivity (see
+    /// [`Components::build_with`]).
     pub fn build(snapshot: &Snapshot) -> Result<Self> {
-        if snapshot.is_directed() {
+        Self::build_with(snapshot, ConnectivityOptions::default())
+    }
+
+    /// Builds the index (mode `Build`). Directed graphs require
+    /// [`ConnectivityOptions::weak`].
+    pub fn build_with(snapshot: &Snapshot, options: ConnectivityOptions) -> Result<Self> {
+        if snapshot.is_directed() && !options.weak {
             return Err(Error::RequiresUndirected);
         }
         Ok(Self::full(
             snapshot,
+            options,
             ConnectivityStats::new(UpdateMode::Build),
         ))
     }
 
-    fn full(snapshot: &Snapshot, mut stats: ConnectivityStats) -> Self {
+    fn full(
+        snapshot: &Snapshot,
+        options: ConnectivityOptions,
+        mut stats: ConnectivityStats,
+    ) -> Self {
         let state = snapshot.state();
+        let directed = snapshot.is_directed();
         let mut dense = vec![DsuEntry::vacant(); state.bound];
         let mut count = 0usize;
         let mut queue = VecDeque::new();
@@ -161,25 +306,24 @@ impl Components {
             let mut size = 1u32;
             queue.push_back(root);
             while let Some(x) = queue.pop_front() {
-                let out = state.out(x);
-                stats.scanned_edges += out.len() as u64;
-                for a in out {
-                    let slot = &mut dense[a.node as usize];
+                stats.scanned_edges += for_each_neighbor(state, directed, x, |y| {
+                    let slot = &mut dense[y as usize];
                     if slot.is_vacant() {
                         *slot = DsuEntry {
                             parent: root,
                             size: 0,
                         };
                         size += 1;
-                        queue.push_back(a.node);
+                        queue.push_back(y);
                     }
-                }
+                });
             }
             dense[h].size = size;
         }
         Components {
             inner: Arc::new(ComponentsInner {
                 snapshot: snapshot.clone(),
+                options,
                 dsu: PVec::from_dense(&dense),
                 count,
                 stats,
@@ -187,8 +331,39 @@ impl Components {
         }
     }
 
+    fn rebuild(&self, target: &Snapshot, mut stats: ConnectivityStats, reason: String) -> Self {
+        stats.mode = UpdateMode::Rebuild;
+        stats.reason = Some(reason);
+        Self::full(target, self.inner.options, stats)
+    }
+
+    /// Options this index was built with (inherited by [`Components::at`]).
+    pub fn options(&self) -> ConnectivityOptions {
+        self.inner.options
+    }
+
+    /// Update policy (see [`UpdatePolicy`]).
+    pub fn policy(&self) -> UpdatePolicy {
+        self.inner.options.policy
+    }
+
+    /// The same index with another update policy for future [`Components::at`] calls. `O(1)`.
+    pub fn with_policy(&self, policy: UpdatePolicy) -> Self {
+        let inner = &self.inner;
+        Components {
+            inner: Arc::new(ComponentsInner {
+                snapshot: inner.snapshot.clone(),
+                options: inner.options.with_policy(policy),
+                dsu: inner.dsu.clone(),
+                count: inner.count,
+                stats: inner.stats.clone(),
+            }),
+        }
+    }
+
     /// Index for `target` (same version or a strict descendant). Same error contract as
-    /// [`crate::ShortestPaths::at`].
+    /// [`crate::ShortestPaths::at`]; removals are handled as described by the index's
+    /// [`UpdatePolicy`].
     pub fn at(&self, target: &Snapshot) -> Result<Self> {
         let me = &self.inner.snapshot;
         if !me.same_lineage(target) {
@@ -202,24 +377,115 @@ impl Components {
                 from: me.version_id().to_string(),
                 to: target.version_id().to_string(),
             })?;
-        let changes = classify(&path, target, false);
-        let mut stats = ConnectivityStats::new(UpdateMode::Rebuild);
+        let mut stats = ConnectivityStats::new(UpdateMode::Incremental);
         stats.version_steps = path.len() as u64;
-        stats.changed_edges = changes.changed_edges;
-        if let Some(reason) = changes.reason {
-            stats.reason = Some(reason);
-            return Ok(Self::full(target, stats));
+        match self.policy() {
+            UpdatePolicy::Conservative => {
+                let changes = classify(&path, target, false);
+                stats.changed_edges = changes.changed_edges;
+                if let Some(reason) = changes.reason {
+                    return Ok(self.rebuild(target, stats, reason));
+                }
+                self.advance(
+                    target,
+                    &changes.added_nodes,
+                    &[],
+                    changes.arcs.keys().copied(),
+                    stats,
+                )
+            }
+            UpdatePolicy::Dynamic => {
+                let (nodes, edges) = compose(&path);
+                stats.changed_edges = edges.len() as u64;
+                let names = target.names();
+                let old = me.state();
+                let directed = me.is_directed();
+                let mut nodes: Vec<_> = nodes.into_iter().collect();
+                nodes.sort_unstable_by_key(|&(h, _)| h);
+                let (mut added, mut removed) = (Vec::new(), Vec::new());
+                for (h, (before, after)) in nodes {
+                    if before && !after {
+                        // A self-loop alone keeps a node isolated.
+                        let mut linked = false;
+                        for_each_neighbor(old, directed, h, |y| linked |= y != h);
+                        if linked {
+                            let reason =
+                                format!("node {:?} with incident edges removed", names.get(h));
+                            return Ok(self.rebuild(target, stats, reason));
+                        }
+                        removed.push(h);
+                    } else if !before && after {
+                        added.push(h);
+                    }
+                }
+                let mut edges: Vec<_> = edges.into_iter().collect();
+                edges.sort_unstable_by_key(|&(k, _)| k);
+                let state = target.state();
+                let mut budget = ((state.bound + state.edge_count) / 4).max(1024) as u64;
+                let mut unions = Vec::new();
+                for ((u, v), (before, after)) in edges {
+                    match (before, after) {
+                        (None, Some(_)) => unions.push((u, v)),
+                        (Some(_), None) if u != v => {
+                            match reconnects(
+                                state,
+                                directed,
+                                u,
+                                v,
+                                &mut budget,
+                                &mut stats.scanned_edges,
+                            ) {
+                                Reach::Connected => stats.verified_removals += 1,
+                                Reach::Disconnected => {
+                                    let reason = format!(
+                                        "removing edge ({:?}, {:?}) disconnected its component",
+                                        names.get(u),
+                                        names.get(v)
+                                    );
+                                    return Ok(self.rebuild(target, stats, reason));
+                                }
+                                Reach::OverBudget => {
+                                    let reason = format!(
+                                        "reconnection search for edge ({:?}, {:?}) exceeded its \
+                                         budget",
+                                        names.get(u),
+                                        names.get(v)
+                                    );
+                                    return Ok(self.rebuild(target, stats, reason));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                self.advance(target, &added, &removed, unions.into_iter(), stats)
+            }
         }
-        stats.mode = UpdateMode::Incremental;
+    }
+
+    fn advance(
+        &self,
+        target: &Snapshot,
+        added: &[Handle],
+        removed: &[Handle],
+        unions: impl Iterator<Item = (Handle, Handle)>,
+        mut stats: ConnectivityStats,
+    ) -> Result<Self> {
         let mut dsu = self.inner.dsu.clone();
         let mut count = self.inner.count;
         let mut copies = CopyStats::default();
-        for &h in &changes.added_nodes {
+        for &h in removed {
+            // An isolated node is the root of its own singleton set; nothing points to it.
+            dsu.set(h as usize, DsuEntry::vacant(), &mut copies);
+            count -= 1;
+            stats.removed_nodes += 1;
+        }
+        for &h in added {
             dsu.set(h as usize, DsuEntry { parent: h, size: 1 }, &mut copies);
             count += 1;
             stats.added_nodes += 1;
         }
-        for &(u, v) in changes.arcs.keys() {
+        for (u, v) in unions {
             let ru = find(&dsu, u, &mut stats.find_steps);
             let rv = find(&dsu, v, &mut stats.find_steps);
             if ru == rv {
@@ -260,6 +526,7 @@ impl Components {
         Ok(Components {
             inner: Arc::new(ComponentsInner {
                 snapshot: target.clone(),
+                options: self.inner.options,
                 dsu,
                 count,
                 stats,
@@ -274,6 +541,42 @@ impl Components {
         let (hu, hv) = (snap.resolve(u)?, snap.resolve(v)?);
         let mut steps = 0;
         Ok(find(&self.inner.dsu, hu, &mut steps) == find(&self.inner.dsu, hv, &mut steps))
+    }
+
+    /// Number of nodes in `u`'s component. `NodeNotFound` if `u` is not in this version.
+    pub fn component_size(&self, u: &str) -> Result<usize> {
+        let h = self.inner.snapshot.resolve(u)?;
+        let root = find(&self.inner.dsu, h, &mut 0);
+        Ok(self
+            .inner
+            .dsu
+            .get(root as usize)
+            .map_or(0, |e| e.size as usize))
+    }
+
+    /// Every component as a sorted list of node IDs; components are ordered by their smallest
+    /// ID. `O(n log n)`.
+    pub fn components(&self) -> Vec<Vec<Arc<str>>> {
+        let names = self.inner.snapshot.names();
+        let state = self.inner.snapshot.state();
+        let mut groups: std::collections::HashMap<Handle, Vec<Arc<str>>> =
+            std::collections::HashMap::new();
+        for (h, _) in self.inner.dsu.iter() {
+            let h = h as Handle;
+            if state.contains(h) {
+                let root = find(&self.inner.dsu, h, &mut 0);
+                groups.entry(root).or_default().push(names.arc(h));
+            }
+        }
+        let mut out: Vec<Vec<Arc<str>>> = groups
+            .into_values()
+            .map(|mut g| {
+                g.sort_unstable();
+                g
+            })
+            .collect();
+        out.sort_unstable_by(|a, b| a[0].cmp(&b[0]));
+        out
     }
 
     /// Number of connected components (isolated nodes count as components).
@@ -314,7 +617,7 @@ impl Components {
     }
 }
 
-/// Builds a connectivity index (alias of [`Components::build`]).
+/// Builds a connectivity index with default options (alias of [`Components::build`]).
 pub fn connectivity(snapshot: &Snapshot) -> Result<Components> {
     Components::build(snapshot)
 }

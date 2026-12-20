@@ -255,6 +255,42 @@ impl<S: Slot> PVec<S> {
         }
     }
 
+    /// Dense copy of slots `0..n`. Every non-vacant slot must lie below `n`. `O(n)` plus one walk
+    /// over the trie's leaves.
+    pub(crate) fn to_dense(&self, n: usize) -> Vec<S> {
+        let mut out = vec![S::vacant(); n];
+        self.for_each_leaf(&mut |base, leaf| {
+            for (j, s) in leaf.slots.iter().enumerate() {
+                if let Some(slot) = out.get_mut(base + j) {
+                    *slot = s.clone();
+                } else {
+                    debug_assert!(s.is_vacant(), "non-vacant slot beyond the dense length");
+                }
+            }
+        });
+        out
+    }
+
+    /// Builds a trie holding exactly `dense` (vacant beyond its end) that reuses every leaf and
+    /// branch of `base` whose contents are unchanged, so the result shares untouched regions with
+    /// `base` exactly as path copying would. `base` must not hold non-vacant slots at or beyond
+    /// `dense.len()`. `O(dense.len())`. Newly allocated trie nodes are counted in `stats.copied`.
+    pub(crate) fn from_dense_sharing(dense: &[S], base: &Self, stats: &mut CopyStats) -> Self
+    where
+        S: PartialEq,
+    {
+        let mut base = base.clone();
+        base.grow_to(dense.len().saturating_sub(1));
+        let len = dense.iter().filter(|s| !s.is_vacant()).count();
+        let root = build_sharing(dense, Some(&base.root), base.height, 0, stats)
+            .unwrap_or_else(|| Arc::new(Branch::empty(base.height)));
+        PVec {
+            root,
+            height: base.height,
+            len,
+        }
+    }
+
     /// Calls `f(index, old, new)` for every index whose slots may differ between `self` (old)
     /// and `other` (new), in no particular order. Subtrees shared by pointer are skipped, so
     /// the cost is proportional to the number of unshared trie nodes. Indices where both sides
@@ -371,6 +407,92 @@ impl<S: Slot> PVec<S> {
             }
         }
         go(&self.root)
+    }
+}
+
+/// Recursive worker of [`PVec::from_dense_sharing`]: the subtree at `level` covering indices
+/// from `start`, reusing `base` (the node at the same position) when nothing below changed.
+fn build_sharing<S: Slot + PartialEq>(
+    dense: &[S],
+    base: Option<&Arc<Branch<S>>>,
+    level: u32,
+    start: usize,
+    stats: &mut CopyStats,
+) -> Option<Arc<Branch<S>>> {
+    if start >= dense.len() {
+        // Nothing below is populated; a base subtree here can only hold vacant slots.
+        return None;
+    }
+    let span = 1usize << (BITS * level);
+    let mut same = true;
+    let built = match base.map(|b| &**b) {
+        Some(Branch::Inner(kids)) => {
+            let kids: [Option<Arc<Branch<S>>>; FANOUT] = std::array::from_fn(|k| {
+                let child =
+                    build_sharing(dense, kids[k].as_ref(), level - 1, start + k * span, stats);
+                same &= ptr_eq_opt(&child, &kids[k]);
+                child
+            });
+            Branch::Inner(kids)
+        }
+        Some(Branch::Leaves(kids)) => {
+            let kids: [Option<Arc<Leaf<S>>>; FANOUT] = std::array::from_fn(|k| {
+                let child = share_leaf(dense, kids[k].as_ref(), start + k * FANOUT, stats);
+                same &= ptr_eq_opt(&child, &kids[k]);
+                child
+            });
+            Branch::Leaves(kids)
+        }
+        None if level == 1 => Branch::Leaves(std::array::from_fn(|k| {
+            share_leaf(dense, None, start + k * FANOUT, stats)
+        })),
+        None => Branch::Inner(std::array::from_fn(|k| {
+            build_sharing(dense, None, level - 1, start + k * span, stats)
+        })),
+    };
+    if let (true, Some(b)) = (same, base) {
+        return Some(b.clone());
+    }
+    let empty = match &built {
+        Branch::Inner(kids) => kids.iter().all(Option::is_none),
+        Branch::Leaves(kids) => kids.iter().all(Option::is_none),
+    };
+    if empty {
+        return None;
+    }
+    stats.copied += 1;
+    Some(Arc::new(built))
+}
+
+fn share_leaf<S: Slot + PartialEq>(
+    dense: &[S],
+    base: Option<&Arc<Leaf<S>>>,
+    start: usize,
+    stats: &mut CopyStats,
+) -> Option<Arc<Leaf<S>>> {
+    let chunk = dense
+        .get(start..)
+        .map_or(&[][..], |rest| &rest[..rest.len().min(FANOUT)]);
+    let slot = |j: usize| chunk.get(j).cloned().unwrap_or_else(S::vacant);
+    if let Some(b) = base
+        && (0..FANOUT).all(|j| b.slots[j] == slot(j))
+    {
+        return Some(b.clone());
+    }
+    if chunk.iter().all(Slot::is_vacant) {
+        return None;
+    }
+    stats.copied += 1;
+    Some(Arc::new(Leaf {
+        slots: std::array::from_fn(slot),
+    }))
+}
+
+fn ptr_eq_opt<T>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+        _ => false,
     }
 }
 
@@ -590,5 +712,81 @@ mod tests {
             assert_eq!(a.len(), b.len());
             assert!(a.iter().eq(b.iter()));
         }
+    }
+
+    #[test]
+    fn to_dense_round_trips() {
+        let dense: Vec<Option<u32>> = (0..70_000u32).map(|i| (i % 5 != 0).then_some(i)).collect();
+        let v = PVec::from_dense(&dense);
+        assert_eq!(v.to_dense(dense.len()), dense);
+        let mut longer = v.to_dense(dense.len() + 100);
+        assert!(longer[dense.len()..].iter().all(Option::is_none));
+        longer.truncate(dense.len());
+        assert_eq!(longer, dense);
+        assert!(
+            PVec::<Option<u32>>::new()
+                .to_dense(3)
+                .iter()
+                .all(Option::is_none)
+        );
+    }
+
+    #[test]
+    fn from_dense_sharing_reuses_every_unchanged_block() {
+        let dense: Vec<Option<u32>> = (0..40_000u32).map(Some).collect();
+        let base = PVec::from_dense(&dense);
+        // Unchanged contents: the very same trie, nothing allocated.
+        let mut st = CopyStats::default();
+        let same = PVec::from_dense_sharing(&dense, &base, &mut st);
+        assert!(same.ptr_eq(&base));
+        assert_eq!(st.copied, 0);
+        // Two changes in different leaves: exactly those leaves and their paths are new.
+        let mut edited = dense.clone();
+        edited[7] = Some(1);
+        edited[39_000] = None;
+        let mut st = CopyStats::default();
+        let v = PVec::from_dense_sharing(&edited, &base, &mut st);
+        assert_eq!(v.to_dense(edited.len()), edited);
+        assert_eq!(v.len(), 39_999);
+        let (leaves, shared) = v.leaf_sharing(&base);
+        assert_eq!(leaves - shared, 2);
+        // 2 leaves + their level-1 branches (2) + level-2 branches (2) + the root.
+        assert_eq!(st.copied, 7);
+        // Same result as path copying.
+        let mut path_copied = base.clone();
+        let mut pc = CopyStats::default();
+        path_copied.set(7, Some(1), &mut pc);
+        path_copied.set(39_000, None, &mut pc);
+        assert!(v.iter().eq(path_copied.iter()));
+        let mut changes = Vec::new();
+        base.diff_with(&v, |i, x, y| {
+            if x != y {
+                changes.push(i);
+            }
+        });
+        changes.sort_unstable();
+        assert_eq!(changes, vec![7, 39_000]);
+    }
+
+    #[test]
+    fn from_dense_sharing_grows_and_clears() {
+        let base = PVec::from_dense(&(0..100u32).map(Some).collect::<Vec<_>>());
+        // Longer than the base's capacity: the trie grows, old leaves stay shared.
+        let mut dense = base.to_dense(100);
+        dense.resize(5_000, None);
+        dense[4_999] = Some(9);
+        let mut st = CopyStats::default();
+        let grown = PVec::from_dense_sharing(&dense, &base, &mut st);
+        assert_eq!(grown.to_dense(5_000), dense);
+        assert_eq!(grown.leaf_identity(0), base.leaf_identity(0));
+        // All vacant: an empty trie.
+        let empty = PVec::from_dense_sharing(&vec![None; 100], &base, &mut CopyStats::default());
+        assert_eq!(empty.len(), 0);
+        assert_eq!(empty.iter().count(), 0);
+        let none: Vec<Option<u32>> = Vec::new();
+        assert_eq!(
+            PVec::from_dense_sharing(&none, &PVec::new(), &mut st).len(),
+            0
+        );
     }
 }

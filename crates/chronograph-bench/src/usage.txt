@@ -2,6 +2,6 @@ usage:
   chronograph-bench run --profile smoke|standard|target --workload ring|grid|components|hub|chain
                         --method A|B|C --family stream|retain [--kind sssp|conn] [--rep N]
                         [--seed N] [--scenarios K] [--retain-limit K] [--verify all|sample|none]
-                        [--cohorts c1,c2] [--out FILE]
+                        [--cohorts c1,c2] [--policy conservative|dynamic] [--out FILE]
   chronograph-bench export --profile P --workload W [--kind sssp|conn] [--cohorts c1,c2]
                         [--scenarios K] [--seed N] --out FILE

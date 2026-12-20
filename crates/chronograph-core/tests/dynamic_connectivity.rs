@@ -1,0 +1,242 @@
+//! Weak connectivity of directed graphs and the dynamic update policy for connectivity, checked
+//! against plain traversals of the model (`tests/common`).
+
+mod common;
+
+use std::collections::BTreeSet;
+
+use chronograph_core::{
+    Components, ConnectivityOptions, Error, Graph, Snapshot, UpdateMode, UpdatePolicy,
+};
+use common::{Model, Rng};
+
+fn opts(policy: UpdatePolicy, weak: bool) -> ConnectivityOptions {
+    ConnectivityOptions::new()
+        .with_policy(policy)
+        .with_weak(weak)
+}
+
+/// Every pair of nodes, the component sizes and the exported component lists against the model.
+fn check(m: &Model, c: &Components) {
+    let mut expected: Vec<Vec<String>> = Vec::new();
+    let mut seen = BTreeSet::new();
+    for n in &m.nodes {
+        if seen.contains(n) {
+            continue;
+        }
+        let comp = m.component(n);
+        seen.extend(comp.iter().cloned());
+        expected.push(comp.into_iter().collect());
+    }
+    expected.sort();
+    let got: Vec<Vec<String>> = c
+        .components()
+        .into_iter()
+        .map(|g| g.iter().map(|s| s.to_string()).collect())
+        .collect();
+    assert_eq!(got, expected, "components()");
+    assert_eq!(c.component_count(), expected.len());
+    for comp in &expected {
+        for a in comp {
+            assert_eq!(c.component_size(a).unwrap(), comp.len());
+            for b in &m.nodes {
+                assert_eq!(c.connected(a, b).unwrap(), comp.contains(b), "{a} {b}");
+            }
+        }
+    }
+}
+
+fn ring(n: usize, directed: bool) -> (Snapshot, Model) {
+    let mut m = Model::new(directed);
+    let id = |i: usize| format!("n{i:05}");
+    for i in 0..n {
+        m.nodes.insert(id(i));
+        let key = m.key(&id(i), &id((i + 1) % n));
+        m.edges.insert(key, 1);
+    }
+    (m.build().commit("ring"), m)
+}
+
+#[test]
+fn directed_graphs_need_an_explicit_weak_request() {
+    let (snap, m) = ring(6, true);
+    assert!(matches!(
+        Components::build(&snap),
+        Err(Error::RequiresUndirected)
+    ));
+    let c = Components::build_with(&snap, opts(UpdatePolicy::Conservative, true)).unwrap();
+    assert!(c.options().weak);
+    check(&m, &c);
+    // One arc pointing "backwards" still joins weakly.
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b", "c"]).unwrap();
+    g.add_edge("b", "a", 1).unwrap();
+    let c = Components::build_with(&g.commit(""), opts(UpdatePolicy::Conservative, true)).unwrap();
+    assert!(c.connected("a", "b").unwrap() && !c.connected("a", "c").unwrap());
+}
+
+#[test]
+fn redundant_edge_removal_stays_incremental() {
+    let (snap, mut m) = ring(8, false);
+    let c = Components::build_with(&snap, opts(UpdatePolicy::Dynamic, false)).unwrap();
+    let mut g = snap.branch();
+    g.remove_edge("n00002", "n00003").unwrap();
+    let next = c.at(&g.commit("cut one ring edge")).unwrap();
+    m.edges.remove(&("n00002".into(), "n00003".into()));
+    check(&m, &next);
+    let s = next.stats();
+    assert_eq!(s.mode, UpdateMode::Incremental);
+    assert_eq!(s.reason, None);
+    assert_eq!((s.verified_removals, s.unions, s.copied_blocks), (1, 0, 0));
+    // The two endpoints reach each other around the rest of the ring (7 edges).
+    assert!(s.scanned_edges >= 7, "{s:?}");
+    // The conservative policy rebuilds the same change.
+    let conservative = c
+        .with_policy(UpdatePolicy::Conservative)
+        .at(next.snapshot())
+        .unwrap();
+    assert_eq!(conservative.mode(), UpdateMode::Rebuild);
+}
+
+#[test]
+fn bridges_isolated_nodes_and_budgets() {
+    // Path a - b - c plus isolated d and a self-looped e.
+    let mut g = Graph::undirected();
+    g.add_nodes(["a", "b", "c", "d", "e"]).unwrap();
+    g.add_edges([("a", "b", 1), ("b", "c", 1), ("e", "e", 1)])
+        .unwrap();
+    let base = g.commit("");
+    let c = Components::build_with(&base, opts(UpdatePolicy::Dynamic, false)).unwrap();
+    assert_eq!(c.component_count(), 3);
+
+    let mut w = base.branch();
+    w.remove_edge("a", "b").unwrap();
+    let cut = c.at(&w.commit("bridge")).unwrap();
+    assert_eq!(cut.mode(), UpdateMode::Rebuild);
+    assert!(
+        cut.stats()
+            .reason
+            .as_ref()
+            .unwrap()
+            .contains("disconnected")
+    );
+    assert!(!cut.connected("a", "b").unwrap());
+
+    let mut w = base.branch();
+    w.remove_node("d").unwrap();
+    w.remove_node("e").unwrap();
+    let gone = c.at(&w.commit("isolated nodes")).unwrap();
+    assert_eq!(gone.mode(), UpdateMode::Incremental);
+    assert_eq!(gone.stats().removed_nodes, 2);
+    assert_eq!(gone.component_count(), 1);
+    assert!(matches!(
+        gone.connected("d", "a"),
+        Err(Error::NodeNotFound(_))
+    ));
+    // Re-adding a removed isolated node starts a fresh singleton.
+    w.add_node("d").unwrap();
+    let back = gone.at(&w.commit("d again")).unwrap();
+    assert_eq!(
+        (back.mode(), back.component_count()),
+        (UpdateMode::Incremental, 2)
+    );
+
+    let mut w = base.branch();
+    w.remove_node("b").unwrap();
+    let hub = c.at(&w.commit("hub gone")).unwrap();
+    assert_eq!(hub.mode(), UpdateMode::Rebuild);
+    assert!(
+        hub.stats()
+            .reason
+            .as_ref()
+            .unwrap()
+            .contains("incident edges")
+    );
+    assert_eq!(hub.component_count(), 4);
+
+    // A huge ring: the endpoints of a removed edge are connected only the long way round,
+    // which exceeds the search budget (a quarter of nodes plus edges).
+    let (big, _) = ring(10_000, false);
+    let c = Components::build_with(&big, opts(UpdatePolicy::Dynamic, false)).unwrap();
+    let mut w = big.branch();
+    w.remove_edge("n00000", "n00001").unwrap();
+    let r = c.at(&w.commit("")).unwrap();
+    assert_eq!(r.mode(), UpdateMode::Rebuild);
+    assert!(
+        r.stats().reason.as_ref().unwrap().contains("budget"),
+        "{:?}",
+        r.stats()
+    );
+    assert_eq!(r.component_count(), 1);
+}
+
+#[test]
+fn random_version_trees_match_traversal_for_every_policy() {
+    let pool: Vec<String> = (0..14).map(|i| format!("v{i:03}")).collect();
+    let mut incremental_removals = 0;
+    for (directed, seed) in [(false, 5u64), (true, 6)] {
+        let mut rng = Rng::new(seed);
+        let mut m = common::random_model(&mut rng, directed, 10, 12, 3);
+        let snap = m.build().commit("root");
+        let configs = [UpdatePolicy::Conservative, UpdatePolicy::Dynamic];
+        let first: Vec<Components> = configs
+            .iter()
+            .map(|&p| Components::build_with(&snap, opts(p, directed)).unwrap())
+            .collect();
+        let mut history = vec![(snap, m.clone(), first)];
+        for step in 0..300 {
+            let (parent, pm, prior) = history[rng.below(history.len() as u64) as usize].clone();
+            m = pm;
+            let mut w = parent.branch();
+            for _ in 0..1 + rng.below(3) {
+                let nodes: Vec<String> = m.nodes.iter().cloned().collect();
+                match rng.below(8) {
+                    0 => {
+                        let n = rng.pick(&pool).clone();
+                        if m.nodes.insert(n.clone()) {
+                            w.add_node(&n).unwrap();
+                        }
+                    }
+                    1 if !nodes.is_empty() => {
+                        let n = rng.pick(&nodes).clone();
+                        w.remove_node(&n).unwrap();
+                        m.nodes.remove(&n);
+                        m.edges.retain(|(u, v), _| *u != n && *v != n);
+                    }
+                    2..=4 if !m.edges.is_empty() => {
+                        let keys: Vec<(String, String)> = m.edges.keys().cloned().collect();
+                        let (u, v) = rng.pick(&keys).clone();
+                        w.remove_edge(&u, &v).unwrap();
+                        m.edges.remove(&(u, v));
+                    }
+                    _ if !nodes.is_empty() => {
+                        let (u, v) = (rng.pick(&nodes).clone(), rng.pick(&nodes).clone());
+                        if let std::collections::btree_map::Entry::Vacant(slot) =
+                            m.edges.entry(m.key(&u, &v))
+                        {
+                            w.add_edge(&u, &v, 1).unwrap();
+                            slot.insert(1);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let v = w.commit(&format!("step {step}"));
+            let mut next = Vec::new();
+            for (idx, &policy) in prior.iter().zip(&configs) {
+                let c = idx.at(&v).unwrap();
+                check(&m, &c);
+                assert_eq!(c.policy(), policy);
+                if policy == UpdatePolicy::Dynamic
+                    && c.mode() == UpdateMode::Incremental
+                    && c.stats().verified_removals > 0
+                {
+                    incremental_removals += 1;
+                }
+                next.push(c);
+            }
+            history.push((v, m.clone(), next));
+        }
+    }
+    assert!(incremental_removals > 50, "{incremental_removals}");
+}

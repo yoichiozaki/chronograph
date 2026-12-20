@@ -21,7 +21,7 @@ mod workload;
 use std::hint::black_box;
 use std::time::Instant;
 
-use chronograph_core::{Components, Graph, ShortestPaths, Snapshot};
+use chronograph_core::{Components, Graph, ShortestPaths, Snapshot, SsspOptions, UpdatePolicy};
 use serde_json::{Value, json};
 
 use conventional::{Conventional, Oracle, UNREACHABLE};
@@ -67,6 +67,8 @@ struct Args {
     verify: String,
     cohorts: Option<Vec<String>>,
     out: Option<String>,
+    /// Update policy of method C's indexes.
+    policy: UpdatePolicy,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -86,6 +88,7 @@ fn parse_args() -> Result<Args, String> {
         verify: "all".into(),
         cohorts: None,
         out: None,
+        policy: UpdatePolicy::Conservative,
     };
     while let Some(flag) = it.next() {
         let val = it.next().ok_or(format!("missing value for {flag}"))?;
@@ -134,6 +137,13 @@ fn parse_args() -> Result<Args, String> {
             "--verify" => a.verify = val,
             "--cohorts" => a.cohorts = Some(val.split(',').map(str::to_string).collect()),
             "--out" => a.out = Some(val),
+            "--policy" => {
+                a.policy = match val.as_str() {
+                    "conservative" => UpdatePolicy::Conservative,
+                    "dynamic" => UpdatePolicy::Dynamic,
+                    _ => return Err("policy must be conservative or dynamic".into()),
+                }
+            }
             other => return Err(format!("unknown flag {other}")),
         }
     }
@@ -246,7 +256,14 @@ fn build_base(a: &Args, s: &Setup) -> (Base, Value) {
             let t = Instant::now();
             let (paths, comps) = match a.kind {
                 Kind::Sssp => (
-                    Some(ShortestPaths::build(&snap, s.names.of(g.source)).unwrap()),
+                    Some(
+                        ShortestPaths::build_with(
+                            &snap,
+                            s.names.of(g.source),
+                            SsspOptions::new().with_policy(a.policy),
+                        )
+                        .unwrap(),
+                    ),
                     None,
                 ),
                 Kind::Conn => (None, Some(Components::build(&snap).unwrap())),
@@ -400,6 +417,8 @@ fn run_scenario(a: &Args, s: &Setup, base: &Base, sc: &Scenario) -> Outcome {
                 rec.insert("heap_pushes".into(), json!(st.heap_pushes));
                 rec.insert("heap_pops".into(), json!(st.heap_pops));
                 rec.insert("copied_blocks".into(), json!(st.copied_blocks));
+                rec.insert("invalidated_labels".into(), json!(st.invalidated_labels));
+                rec.insert("densified".into(), json!(st.densified));
             }
             if let Some(cc) = &comps {
                 let st = cc.stats();
@@ -627,6 +646,7 @@ fn run(a: &Args) -> Value {
         "workload": a.workload,
         "kind": match a.kind { Kind::Sssp => "sssp", Kind::Conn => "conn" },
         "method": a.method.to_string(),
+        "policy": a.policy.as_str(),
         "family": match a.family { Family::Stream => "stream", Family::Retain => "retain" },
         "rep": a.rep,
         "seed": a.seed,

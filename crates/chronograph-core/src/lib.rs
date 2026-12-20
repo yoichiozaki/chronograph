@@ -45,14 +45,17 @@ mod symbols;
 mod version;
 
 pub use algo::{bfs, dfs, shortest_path};
-pub use connectivity::{Components, ConnectivityStats, connectivity};
+pub use connectivity::{Components, ConnectivityOptions, ConnectivityStats, connectivity};
 pub use diff::{GraphDiff, diff};
 pub use error::{Error, ErrorKind, Result};
 pub use extension::{
     CommitChanges, DeltaPath, EdgeChange, IncrementalAlgorithm, Index, NodeChange, Updated,
 };
 pub use graph::{Graph, SharingReport, Snapshot, StorageStats};
-pub use sssp::{DistanceChange, ShortestPaths, SsspStats, UpdateMode, sssp};
+pub use sssp::{
+    Direction, DistanceChange, ShortestPaths, SsspOptions, SsspStats, UpdateMode, UpdatePolicy,
+    sssp,
+};
 pub use version::VersionId;
 
 /// Crate version, shared with the Python package.
