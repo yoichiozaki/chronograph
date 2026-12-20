@@ -1,0 +1,30 @@
+# Rust build output
+/target/
+
+# Local evidence, benchmark raw data, scratch builds
+/build/
+/dist/
+/site/
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyd
+*.so
+*.egg-info/
+.venv/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Property-test failure persistence and local failure reports
+*.proptest-regressions.local
+/proptest-regressions/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

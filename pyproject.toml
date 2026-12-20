@@ -1,0 +1,36 @@
+[build-system]
+requires = ["maturin>=1.16,<1.17"]
+build-backend = "maturin"
+
+[project]
+# The import name is `chronograph`. The distribution name differs because the PyPI name
+# `chronograph` belongs to an unrelated project (see docs/decisions.md).
+name = "chronograph-vg"
+version = "0.1.0"
+description = "Versioned graphs with cheap branches, structural and distance diffs, and persistent incremental shortest paths and connectivity."
+readme = "README.md"
+requires-python = ">=3.11"
+keywords = ["graph", "versioning", "persistent", "dijkstra", "incremental", "what-if"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Programming Language :: Rust",
+    "Topic :: Scientific/Engineering :: Mathematics",
+    "Typing :: Typed",
+]
+
+[project.urls]
+Source = "https://github.com/yoichiozaki/chronograph"
+Documentation = "https://yoichiozaki.github.io/chronograph/"
+
+[tool.maturin]
+manifest-path = "crates/chronograph-python/Cargo.toml"
+python-source = "python"
+module-name = "chronograph._native"
+locked = true

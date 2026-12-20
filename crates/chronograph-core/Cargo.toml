@@ -1,0 +1,20 @@
+[package]
+name = "chronograph-core"
+description = "Versioned graph storage with cheap branches, structural diffs and persistent incremental indexes."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+keywords = ["graph", "persistent", "versioning", "dijkstra", "incremental"]
+categories = ["data-structures", "algorithms"]
+
+[lib]
+name = "chronograph_core"
+
+[dependencies]
+
+[dev-dependencies]
+
+[lints]
+workspace = true

@@ -1,0 +1,5 @@
+[toolchain]
+# Pinned stable toolchain verified locally (rustc 1.100.1, 2026-11-25).
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

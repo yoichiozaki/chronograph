@@ -1,0 +1,41 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/chronograph-core",
+    "crates/chronograph-python",
+    "crates/chronograph-bench",
+    "crates/chronograph-ext-example",
+]
+# The PyO3 extension crate is built by maturin; plain `cargo test` covers the native crates.
+default-members = [
+    "crates/chronograph-core",
+    "crates/chronograph-bench",
+    "crates/chronograph-ext-example",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+repository = "https://github.com/yoichiozaki/chronograph"
+publish = false
+
+[workspace.dependencies]
+chronograph-core = { path = "crates/chronograph-core", version = "0.1.0" }
+
+[workspace.lints.rust]
+# Crates that need no unsafe code additionally declare `#![forbid(unsafe_code)]`.
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+
+[profile.release]
+debug = "line-tables-only"
+codegen-units = 1
+lto = "thin"
+
+[profile.bench]
+inherits = "release"
