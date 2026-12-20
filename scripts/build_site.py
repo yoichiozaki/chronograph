@@ -91,13 +91,14 @@ def render(source: str, out_root: Path) -> None:
     )
     title = re.search(r"^#\s+(.+)$", text, re.M)
     version = project_version()
+    source_link = f'<a href="{REPO}/blob/main/{source}">{source}</a>'
     page = f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{html.escape(title.group(1) if title else "Chronograph")} — Chronograph</title>
 <link rel="stylesheet" href="{up}assets/style.css"></head>
 <body><header class="top"><a class="brand" href="{up}index.html">Chronograph</a><nav>{nav}</nav></header>
 <main class="doc">{body}</main>
-<footer class="foot">Chronograph {version} (unreleased). Source: <a href="{REPO}/blob/main/{source}">{source}</a>.</footer>
+<footer class="foot">Chronograph {version} (unreleased). Source: {source_link}.</footer>
 </body></html>"""
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(page, encoding="utf-8")
