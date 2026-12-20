@@ -276,6 +276,12 @@ Windows 11, windows-gnu toolchain (selected automatically), CPython 3.11.18 / 3.
   `build/evidence/dist-20261220T151512Z/` and, after the cleanup change, `build/evidence/dist-20261220T152444Z/`
   (33/33 PASS; SHA-256 sums in `build/dist/SHA256SUMS`). Scratch directories are now deleted after each
   profile (`CHRONOGRAPH_KEEP_TEMP=1` keeps them).
+- Fresh-clone check (2026-12-21 00:32 JST): `git clone https://github.com/yoichiozaki/chronograph` (HEAD
+  4ff7a05) into `%TEMP%\chronograph clean check\`, then exactly the commands of the final report: `uv build
+  --wheel`, `uv venv .venv` (CPython 3.12.16), `uv pip install --python .venv <wheel>`, `examples\what_if.py`
+  (exit 0), `python -I acceptance\test_public.py` → 8/8 OK, `cargo run -p chronograph-core --example
+  what_if`, `scripts\verify.py --profile quick` → 12/12 PASS, `scripts\bench.py --profile smoke` → 0
+  failures and `bench_report.py` predeclared tests PASS — 82 s in total. The clone was deleted afterwards.
 - Benchmarks were run with the same scripts the `bench` profile calls (`scripts/bench.py`,
   `scripts/bench_report.py`); see G7 for run IDs and exact commands (`manifest.json` of each run).
 
