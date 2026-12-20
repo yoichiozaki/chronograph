@@ -44,7 +44,17 @@ CPython 3.11–3.13 and [uv](https://docs.astral.sh/uv/) (or `pip` + `maturin==1
 git clone https://github.com/yoichiozaki/chronograph && cd chronograph
 uv build --wheel --out-dir dist                     # isolated build with maturin 1.16.0
 uv venv .venv && uv pip install --python .venv dist/chronograph_vg-0.1.0-*.whl
-.venv/bin/python examples/quickstart.py             # Windows: .venv\Scripts\python examples\quickstart.py
+.venv/bin/python examples/quickstart.py
+```
+
+PowerShell (Windows; native commands do not expand `*`, so pass the wheel path explicitly):
+
+```powershell
+git clone https://github.com/yoichiozaki/chronograph; cd chronograph
+uv build --wheel --out-dir dist
+uv venv .venv
+uv pip install --python .venv (Get-ChildItem dist\*.whl).FullName
+.venv\Scripts\python examples\quickstart.py
 ```
 
 The distribution is named `chronograph-vg` (the PyPI name `chronograph` belongs to an unrelated
