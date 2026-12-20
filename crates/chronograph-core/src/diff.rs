@@ -52,6 +52,8 @@ impl GraphDiff {
 
 type NodeSide = HashMap<Handle, (bool, bool)>;
 type EdgeSide = HashMap<(Handle, Handle), (Option<u64>, Option<u64>)>;
+/// Net change of one edge: `((u, v), before, after)`.
+type EdgeNet = ((Handle, Handle), Option<u64>, Option<u64>);
 
 /// Composes commit deltas along a path into first-before / last-after pairs per key.
 pub(crate) fn compose(path: &[&VersionMeta]) -> (NodeSide, EdgeSide) {
@@ -120,17 +122,69 @@ pub fn diff(old: &Snapshot, new: &Snapshot) -> Result<GraphDiff> {
     let (path_old, path_new) = paths_from_lca(old.meta(), new.meta())?;
     let (nodes_old, edges_old) = compose(&path_old);
     let (nodes_new, edges_new) = compose(&path_new);
-    let names = old.names();
-    let directed = old.is_directed();
+    Ok(assemble(
+        old,
+        resolve_sides(&nodes_old, &nodes_new),
+        resolve_sides(&edges_old, &edges_new),
+    ))
+}
+
+/// Net changes made on the `theirs` side since its lowest common ancestor with `ours`, that is
+/// `diff(ancestor, theirs)` without the ancestor's state being retained: exactly what a merge of
+/// `theirs` into `ours` has to apply (see [`crate::merge`] and [`Graph::apply_diff`]).
+/// `UnrelatedLineage` for snapshots of different lineages.
+///
+/// ```
+/// use chronograph_core::{Graph, diff_since_common_ancestor};
+///
+/// let mut g = Graph::directed();
+/// g.add_nodes(["a", "b"])?;
+/// let base = g.commit("base");
+/// let mut ours = base.branch();
+/// ours.add_node("mine")?;
+/// let mut theirs = base.branch();
+/// theirs.add_edge("a", "b", 4)?;
+/// let d = diff_since_common_ancestor(&ours.commit("o"), &theirs.commit("t"))?;
+/// assert!(d.added_nodes.is_empty());
+/// assert_eq!(d.added_edges, vec![("a".into(), "b".into(), 4)]);
+/// # Ok::<(), chronograph_core::Error>(())
+/// ```
+///
+/// [`Graph::apply_diff`]: crate::Graph::apply_diff
+pub fn diff_since_common_ancestor(ours: &Snapshot, theirs: &Snapshot) -> Result<GraphDiff> {
+    if !ours.same_lineage(theirs) {
+        return Err(Error::UnrelatedLineage);
+    }
+    let (_, path_theirs) = paths_from_lca(ours.meta(), theirs.meta())?;
+    let (nodes, edges) = compose(&path_theirs);
+    Ok(assemble(theirs, net_changes(nodes), net_changes(edges)))
+}
+
+/// The entries of a composed side whose value differs at the end, as `(key, before, after)`.
+fn net_changes<K, V: PartialEq>(side: HashMap<K, (V, V)>) -> Vec<(K, V, V)> {
+    side.into_iter()
+        .filter(|(_, (before, after))| before != after)
+        .map(|(k, (before, after))| (k, before, after))
+        .collect()
+}
+
+/// Builds a sorted [`GraphDiff`] from net per-key changes `(key, before, after)`.
+fn assemble(
+    snapshot: &Snapshot,
+    nodes: Vec<(Handle, bool, bool)>,
+    edges: Vec<EdgeNet>,
+) -> GraphDiff {
+    let names = snapshot.names();
+    let directed = snapshot.is_directed();
     let mut d = GraphDiff::default();
-    for (h, was, is) in resolve_sides(&nodes_old, &nodes_new) {
+    for (h, was, is) in nodes {
         match (was, is) {
             (false, true) => d.added_nodes.push(names.arc(h)),
             (true, false) => d.removed_nodes.push(names.arc(h)),
             _ => {}
         }
     }
-    for ((u, v), was, is) in resolve_sides(&edges_old, &edges_new) {
+    for ((u, v), was, is) in edges {
         let (mut a, mut b) = (names.arc(u), names.arc(v));
         if !directed && a > b {
             std::mem::swap(&mut a, &mut b);
@@ -150,7 +204,7 @@ pub fn diff(old: &Snapshot, new: &Snapshot) -> Result<GraphDiff> {
         .sort_unstable_by(|x, y| (&*x.0, &*x.1).cmp(&(&*y.0, &*y.1)));
     d.weight_changes
         .sort_unstable_by(|x, y| (&*x.0, &*x.1).cmp(&(&*y.0, &*y.1)));
-    Ok(d)
+    d
 }
 
 /// The most recent version that is an ancestor of (or equal to) both snapshots: the branch point

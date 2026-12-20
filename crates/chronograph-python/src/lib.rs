@@ -32,6 +32,7 @@ mod exc {
     pyo3::import_exception!(chronograph._errors, GraphKindError);
     pyo3::import_exception!(chronograph._errors, NotAcyclicError);
     pyo3::import_exception!(chronograph._errors, SnapshotFormatError);
+    pyo3::import_exception!(chronograph._errors, MergeConflictError);
     pyo3::import_exception!(chronograph._errors, LimitExceededError);
 }
 
@@ -53,11 +54,59 @@ fn to_py_err(e: core::Error) -> PyErr {
         E::NotAcyclic { cycle } => exc::NotAcyclicError::new_err((msg, cycle)),
         E::InvalidFormat(_) => exc::SnapshotFormatError::new_err((msg,)),
         E::Overflow(_) | E::CapacityExceeded => exc::LimitExceededError::new_err((msg,)),
+        E::MergeConflict(conflicts) => {
+            let details: Vec<ConflictTuple> = conflicts.into_iter().map(conflict_tuple).collect();
+            exc::MergeConflictError::new_err((msg, details))
+        }
         other => match other.kind() {
             core::ErrorKind::NotFound => exc::NotFoundError::new_err((msg,)),
             core::ErrorKind::Overflow => exc::LimitExceededError::new_err((msg,)),
             _ => exc::InvalidValueError::new_err((msg,)),
         },
+    }
+}
+
+/// `(kind, edge, node, base, ours, theirs, edges)`, decoded by `MergeConflictError.conflicts`.
+type ConflictTuple = (
+    &'static str,
+    Option<(String, String)>,
+    Option<String>,
+    Option<u64>,
+    Option<u64>,
+    Option<u64>,
+    Vec<(String, String)>,
+);
+
+fn conflict_tuple(c: core::Conflict) -> ConflictTuple {
+    match c {
+        core::Conflict::Edge {
+            u,
+            v,
+            base,
+            ours,
+            theirs,
+        } => ("edge", Some((u, v)), None, base, ours, theirs, Vec::new()),
+        core::Conflict::NodeInUse { node, edges } => {
+            ("node_in_use", None, Some(node), None, None, None, edges)
+        }
+        core::Conflict::MissingEndpoint { u, v, node } => (
+            "missing_endpoint",
+            Some((u, v)),
+            Some(node),
+            None,
+            None,
+            None,
+            Vec::new(),
+        ),
+        other => (
+            "other",
+            None,
+            Some(other.to_string()),
+            None,
+            None,
+            None,
+            Vec::new(),
+        ),
     }
 }
 
@@ -358,6 +407,19 @@ impl PyGraph {
         let mut guard = slf.borrow_mut();
         let graph = &mut guard.inner;
         py.detach(move || graph.set_weights(batch)).py()
+    }
+
+    /// Applies a change set (a Diff, for example ``diff(a, b)``) with three-way semantics: per
+    /// node and edge, a value that already equals the change's result is kept, a value equal to
+    /// its starting point is changed, anything else is a conflict; the result must also be a
+    /// valid graph. All or nothing: MergeConflictError (with ``.conflicts``) leaves the
+    /// workspace unchanged. Applying the same change set twice is a no-op the second time.
+    fn apply_diff(slf: &Bound<'_, Self>, changes: PyRef<'_, PyDiff>) -> PyResult<()> {
+        let py = slf.py();
+        let changes = changes.inner.clone();
+        let mut guard = slf.borrow_mut();
+        let graph = &mut guard.inner;
+        py.detach(move || graph.apply_diff(&changes)).py()
     }
 
     /// Whether the node exists in the working state.
@@ -944,15 +1006,104 @@ impl PyComponents {
     }
 }
 
-/// Net structural difference between two snapshots of one lineage (see diff()). All lists are
-/// sorted by node IDs; undirected edges are reported with u <= v.
+/// Net structural difference between two snapshots of one lineage (see diff()), usable as a
+/// change set for Graph.apply_diff(). Lists produced by diff() are sorted by node IDs, with
+/// undirected edges reported as u <= v; a Diff constructed directly keeps the given order.
 #[pyclass(name = "Diff", module = "chronograph", frozen)]
 struct PyDiff {
     inner: core::GraphDiff,
 }
 
+/// The five lists of a Diff, in constructor order (pickling).
+type DiffLists<'py> = (
+    Bound<'py, PyList>,
+    Bound<'py, PyList>,
+    Bound<'py, PyList>,
+    Bound<'py, PyList>,
+    Bound<'py, PyList>,
+);
+
+fn extract_names(items: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<Arc<str>>> {
+    let mut out = Vec::new();
+    if let Some(items) = items {
+        for item in items.try_iter()? {
+            out.push(check_id(&item?, "node id")?.into());
+        }
+    }
+    Ok(out)
+}
+
+fn extract_weighted(items: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<core::WeightedEdge>> {
+    let mut out = Vec::new();
+    if let Some(items) = items {
+        for item in items.try_iter()? {
+            let (u, v, w) = extract_triple(&item?)?;
+            out.push((u.into(), v.into(), w));
+        }
+    }
+    Ok(out)
+}
+
 #[pymethods]
 impl PyDiff {
+    /// A change set from explicit lists: node IDs, ``(u, v, weight)`` triples and
+    /// ``(u, v, old_weight, new_weight)`` quadruples. Validation of the content (duplicates,
+    /// conflicts) happens when it is applied.
+    #[new]
+    #[pyo3(
+        signature = (added_nodes = None, removed_nodes = None, added_edges = None, removed_edges = None, weight_changes = None),
+        text_signature = "(added_nodes=(), removed_nodes=(), added_edges=(), removed_edges=(), weight_changes=())"
+    )]
+    fn new(
+        added_nodes: Option<&Bound<'_, PyAny>>,
+        removed_nodes: Option<&Bound<'_, PyAny>>,
+        added_edges: Option<&Bound<'_, PyAny>>,
+        removed_edges: Option<&Bound<'_, PyAny>>,
+        weight_changes: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let mut changes = Vec::new();
+        if let Some(items) = weight_changes {
+            for item in items.try_iter()? {
+                let item = item?;
+                check_arity(
+                    &item,
+                    4,
+                    "weight changes must be (u, v, old_weight, new_weight)",
+                )?;
+                changes.push((
+                    check_id(&item.get_item(0)?, "u")?.into(),
+                    check_id(&item.get_item(1)?, "v")?.into(),
+                    check_weight(&item.get_item(2)?)?,
+                    check_weight(&item.get_item(3)?)?,
+                ));
+            }
+        }
+        Ok(PyDiff {
+            inner: core::GraphDiff {
+                added_nodes: extract_names(added_nodes)?,
+                removed_nodes: extract_names(removed_nodes)?,
+                added_edges: extract_weighted(added_edges)?,
+                removed_edges: extract_weighted(removed_edges)?,
+                weight_changes: changes,
+            },
+        })
+    }
+
+    fn __reduce__<'py>(slf: &Bound<'py, Self>) -> PyResult<(Bound<'py, PyAny>, DiffLists<'py>)> {
+        let me = slf.get();
+        let py = slf.py();
+        Ok((
+            slf.get_type().into_any(),
+            (
+                me.added_nodes(py)?,
+                me.removed_nodes(py)?,
+                me.added_edges(py)?,
+                me.removed_edges(py)?,
+                me.weight_changes(py)?,
+            ),
+        ))
+    }
+
     /// Nodes present only in the new snapshot.
     #[getter]
     fn added_nodes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
@@ -1037,6 +1188,43 @@ fn diff(
     let (a, b) = (old.inner.clone(), new.inner.clone());
     let inner = py.detach(move || core::diff(&a, &b)).py()?;
     Ok(PyDiff { inner })
+}
+
+/// Net changes made on ``theirs`` since its lowest common ancestor with ``ours``: the change set a
+/// merge of ``theirs`` into ``ours`` applies. LineageError for unrelated lineages.
+#[pyfunction]
+fn diff_since_common_ancestor(
+    py: Python<'_>,
+    ours: PyRef<'_, PySnapshot>,
+    theirs: PyRef<'_, PySnapshot>,
+) -> PyResult<PyDiff> {
+    let (a, b) = (ours.inner.clone(), theirs.inner.clone());
+    let inner = py
+        .detach(move || core::diff_since_common_ancestor(&a, &b))
+        .py()?;
+    Ok(PyDiff { inner })
+}
+
+/// Three-way merge: a new snapshot whose only parent is ``ours`` and which also contains the
+/// changes made on ``theirs`` since their lowest common ancestor. A node or edge changed on one
+/// side takes that side's value; identical changes agree; different changes on both sides, or a
+/// combination that is not a valid graph, raise MergeConflictError (with ``.conflicts``).
+/// LineageError for unrelated lineages.
+#[pyfunction]
+#[pyo3(signature = (ours, theirs, message = ""))]
+fn merge(
+    py: Python<'_>,
+    ours: PyRef<'_, PySnapshot>,
+    theirs: PyRef<'_, PySnapshot>,
+    message: &str,
+) -> PyResult<PySnapshot> {
+    let (a, b, message) = (
+        ours.inner.clone(),
+        theirs.inner.clone(),
+        message.to_string(),
+    );
+    let inner = py.detach(move || core::merge(&a, &b, &message)).py()?;
+    Ok(PySnapshot { inner })
 }
 
 /// Version ID of the lowest common ancestor of two snapshots of one lineage (one of them if it
@@ -1182,6 +1370,8 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyDiff>()?;
     m.add_function(wrap_pyfunction!(diff, m)?)?;
     m.add_function(wrap_pyfunction!(common_ancestor, m)?)?;
+    m.add_function(wrap_pyfunction!(diff_since_common_ancestor, m)?)?;
+    m.add_function(wrap_pyfunction!(merge, m)?)?;
     m.add_function(wrap_pyfunction!(bfs, m)?)?;
     m.add_function(wrap_pyfunction!(dfs, m)?)?;
     m.add_function(wrap_pyfunction!(shortest_path, m)?)?;

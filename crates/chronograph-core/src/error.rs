@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use crate::merge::Conflict;
+
 /// Result alias used throughout the crate.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
@@ -73,6 +75,9 @@ pub enum Error {
     },
     /// Serialized input is malformed, truncated, corrupted or of an unsupported version.
     InvalidFormat(String),
+    /// A change set or merge could not be applied; nothing was changed. Lists every conflict
+    /// (see [`crate::Graph::apply_diff`]).
+    MergeConflict(Vec<Conflict>),
 }
 
 impl Error {
@@ -140,6 +145,19 @@ impl fmt::Display for Error {
                 Ok(())
             }
             Error::InvalidFormat(msg) => write!(f, "invalid serialized snapshot: {msg}"),
+            Error::MergeConflict(conflicts) => {
+                write!(f, "{} merge conflict(s): ", conflicts.len())?;
+                for (i, c) in conflicts.iter().take(3).enumerate() {
+                    if i > 0 {
+                        write!(f, "; ")?;
+                    }
+                    write!(f, "{c}")?;
+                }
+                if conflicts.len() > 3 {
+                    write!(f, "; and {} more", conflicts.len() - 3)?;
+                }
+                Ok(())
+            }
         }
     }
 }

@@ -45,6 +45,7 @@ class Hierarchy(unittest.TestCase):
             cg.GraphKindError: ValueError,
             cg.NotAcyclicError: ValueError,
             cg.SnapshotFormatError: ValueError,
+            cg.MergeConflictError: ValueError,
             cg.LimitExceededError: OverflowError,
         }
         exported = {getattr(cg, n) for n in cg.__all__ if n.endswith("Error")} - {cg.ChronographError}

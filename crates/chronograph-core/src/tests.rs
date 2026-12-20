@@ -688,6 +688,39 @@ fn every_error_has_a_binding_class_and_a_specific_message() {
             InvalidValue,
             "algorithm error: bad state",
         ),
+        (
+            Error::DirectionMismatch,
+            InvalidValue,
+            "different directions",
+        ),
+        (Error::RequiresDirected, InvalidValue, "directed graphs"),
+        (
+            Error::NotAcyclic {
+                cycle: vec!["a".into(), "b".into(), "a".into()],
+            },
+            InvalidValue,
+            "directed cycle: \"a\" -> \"b\" -> \"a\"",
+        ),
+        (
+            Error::InvalidFormat("truncated".into()),
+            InvalidValue,
+            "invalid serialized snapshot: truncated",
+        ),
+        (
+            Error::MergeConflict(vec![
+                crate::Conflict::Edge {
+                    u: "a".into(),
+                    v: "b".into(),
+                    base: Some(1),
+                    ours: Some(2),
+                    theirs: None,
+                };
+                5
+            ]),
+            InvalidValue,
+            "5 merge conflict(s): edge (\"a\", \"b\") is 2 here, but the change goes from 1 to \
+             absent; edge",
+        ),
     ];
     for (err, kind, message) in cases {
         assert_eq!(err.kind(), kind, "{err:?}");

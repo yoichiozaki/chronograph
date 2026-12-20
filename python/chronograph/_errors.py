@@ -18,8 +18,12 @@ All details live in ``args``, so every exception pickles and compares like a bui
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from typing import Literal
+
 __all__ = [
     "ChronographError",
+    "Conflict",
     "DuplicateEdgeError",
     "DuplicateNodeError",
     "EdgeExistsError",
@@ -31,6 +35,7 @@ __all__ = [
     "InvalidWeightError",
     "LimitExceededError",
     "LineageError",
+    "MergeConflictError",
     "NodeExistsError",
     "NodeNotFoundError",
     "NotAcyclicError",
@@ -158,6 +163,53 @@ class NotAcyclicError(InvalidValueError):
 class SnapshotFormatError(InvalidValueError):
     """Serialized snapshot data is malformed, truncated, corrupted or of an unsupported
     format version."""
+
+
+@dataclass(frozen=True)
+class Conflict:
+    """One reason a change set or merge cannot be applied (see :class:`MergeConflictError`).
+
+    ``kind`` is one of:
+
+    * ``"edge"``: the workspace holds a value for :attr:`edge` that is neither the change's
+      starting value (:attr:`base`) nor its result (:attr:`theirs`); :attr:`ours` is the value
+      found. Weights are ``None`` when the edge is absent.
+    * ``"node_in_use"``: the change removes :attr:`node`, but the workspace has incident
+      :attr:`edges` the change keeps.
+    * ``"missing_endpoint"``: the change adds or keeps :attr:`edge`, but its endpoint
+      :attr:`node` would not exist.
+    """
+
+    kind: Literal["edge", "node_in_use", "missing_endpoint"]
+    edge: tuple[str, str] | None = None
+    node: str | None = None
+    base: int | None = None
+    ours: int | None = None
+    theirs: int | None = None
+    edges: tuple[tuple[str, str], ...] = ()
+
+
+class MergeConflictError(InvalidValueError):
+    """A change set (``Graph.apply_diff``) or merge (``merge``) could not be applied; nothing
+    was changed. :attr:`conflicts` lists every conflict."""
+
+    @property
+    def conflicts(self) -> list[Conflict]:
+        """Every conflict found, in change-set order."""
+        out = []
+        for kind, edge, node, base, ours, theirs, edges in self.args[1]:
+            out.append(
+                Conflict(
+                    kind=kind,
+                    edge=None if edge is None else (str(edge[0]), str(edge[1])),
+                    node=node,
+                    base=base,
+                    ours=ours,
+                    theirs=theirs,
+                    edges=tuple((str(u), str(v)) for u, v in edges),
+                )
+            )
+        return out
 
 
 class LimitExceededError(ChronographError, OverflowError):

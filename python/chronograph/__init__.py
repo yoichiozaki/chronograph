@@ -1,11 +1,11 @@
 """Chronograph: versioned graphs with cheap branches, diffs and incremental indexes.
 
 Build a weighted graph in a mutable :class:`Graph`, freeze versions with :meth:`Graph.commit`,
-branch cheaply from any :class:`Snapshot`, compare versions with :func:`diff`, and keep
-shortest-path (:func:`sssp`) and connectivity (:func:`connectivity`) indexes current with
-``index.at(descendant)``, which updates incrementally when the changes allow it and rebuilds
-otherwise (see ``index.mode`` and ``index.stats``). With ``policy="dynamic"`` removals and cost
-increases are repaired incrementally too.
+branch cheaply from any :class:`Snapshot`, compare versions with :func:`diff`, combine branches
+with :func:`merge`, and keep shortest-path (:func:`sssp`) and connectivity (:func:`connectivity`)
+indexes current with ``index.at(descendant)``, which updates incrementally when the changes allow
+it and rebuilds otherwise (see ``index.mode`` and ``index.stats``). With ``policy="dynamic"``
+removals and cost increases are repaired incrementally too.
 
 Example::
 
@@ -28,6 +28,7 @@ hierarchy) and leaves all objects unchanged.
 
 from chronograph._errors import (
     ChronographError,
+    Conflict,
     DuplicateEdgeError,
     DuplicateNodeError,
     EdgeExistsError,
@@ -39,6 +40,7 @@ from chronograph._errors import (
     InvalidWeightError,
     LimitExceededError,
     LineageError,
+    MergeConflictError,
     NodeExistsError,
     NodeNotFoundError,
     NotAcyclicError,
@@ -60,6 +62,8 @@ from chronograph._native import (
     connectivity,
     dfs,
     diff,
+    diff_since_common_ancestor,
+    merge,
     minimum_spanning_forest,
     shortest_path,
     sssp,
@@ -71,6 +75,7 @@ __all__ = [
     "SNAPSHOT_FORMAT_VERSION",
     "ChronographError",
     "Components",
+    "Conflict",
     "Diff",
     "DuplicateEdgeError",
     "DuplicateNodeError",
@@ -84,6 +89,7 @@ __all__ = [
     "InvalidWeightError",
     "LimitExceededError",
     "LineageError",
+    "MergeConflictError",
     "NodeExistsError",
     "NodeNotFoundError",
     "NotAcyclicError",
@@ -98,9 +104,11 @@ __all__ = [
     "connectivity",
     "dfs",
     "diff",
+    "diff_since_common_ancestor",
     "from_edges",
     "from_networkx",
     "load",
+    "merge",
     "minimum_spanning_forest",
     "save",
     "shortest_path",

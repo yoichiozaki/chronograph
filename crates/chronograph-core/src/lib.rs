@@ -1,8 +1,31 @@
 //! # Chronograph core
 //!
 //! Versioned graph computation: build a weighted graph, commit immutable [`Snapshot`]s,
-//! branch cheaply, compare versions with [`diff`], and keep shortest-path
-//! ([`ShortestPaths`]) and connectivity ([`Components`]) indexes up to date incrementally.
+//! branch cheaply, compare versions with [`diff`], combine branches with [`merge()`], and keep
+//! shortest-path ([`ShortestPaths`]) and connectivity ([`Components`]) indexes up to date
+//! incrementally.
+//!
+//! * **Versions**: [`Graph`] is a mutable workspace; [`Graph::commit`] freezes it into an
+//!   immutable [`Snapshot`] in `O(changes)`, sharing all unchanged storage. Any snapshot can be
+//!   branched in `O(1)`. Lineage queries: [`Snapshot::history`], [`Snapshot::is_ancestor_of`],
+//!   [`common_ancestor`].
+//! * **Changes**: [`diff`] (net structural difference of any two versions),
+//!   [`Graph::apply_diff`] (replay a change set with three-way conflict detection), [`merge()`].
+//! * **Incremental indexes**: [`ShortestPaths`] (single source, or single target with
+//!   [`Direction::Reverse`]) and [`Components`] (undirected or weak connectivity) move to
+//!   descendant versions with `at()`. [`UpdatePolicy::Conservative`] (default) repairs
+//!   insertions and cost decreases incrementally and rebuilds otherwise;
+//!   [`UpdatePolicy::Dynamic`] repairs removals and cost increases too. Every result records
+//!   how it was produced ([`UpdateMode`], stats with work counters and rebuild reasons).
+//! * **Algorithms** on snapshots: [`bfs`], [`dfs`], [`shortest_path`],
+//!   [`strongly_connected_components`], [`topological_sort`], [`minimum_spanning_forest`].
+//! * **Persistence**: [`Snapshot::to_bytes`] / [`Snapshot::from_bytes`], a canonical,
+//!   checksummed binary format ([`SNAPSHOT_FORMAT_VERSION`]).
+//! * **Extensions**: [`IncrementalAlgorithm`] and [`Index`] let user code maintain its own
+//!   per-version state from commit deltas.
+//!
+//! Every fallible operation returns [`Error`] and leaves all graphs, snapshots and indexes
+//! unchanged on failure. Snapshots and indexes are immutable, `Send + Sync`, and cheap to clone.
 //!
 //! ```
 //! use chronograph_core::{Graph, ShortestPaths, UpdateMode};
@@ -40,6 +63,7 @@ mod diff;
 mod error;
 mod extension;
 mod graph;
+mod merge;
 mod pvec;
 mod sssp;
 mod structure;
@@ -49,12 +73,13 @@ mod version;
 pub use algo::{bfs, dfs, shortest_path};
 pub use codec::FORMAT_VERSION as SNAPSHOT_FORMAT_VERSION;
 pub use connectivity::{Components, ConnectivityOptions, ConnectivityStats, connectivity};
-pub use diff::{GraphDiff, common_ancestor, diff};
+pub use diff::{GraphDiff, common_ancestor, diff, diff_since_common_ancestor};
 pub use error::{Error, ErrorKind, Result};
 pub use extension::{
     CommitChanges, DeltaPath, EdgeChange, IncrementalAlgorithm, Index, NodeChange, Updated,
 };
 pub use graph::{Graph, SharingReport, Snapshot, StorageStats};
+pub use merge::{Conflict, merge};
 pub use sssp::{
     Direction, DistanceChange, ShortestPaths, SsspOptions, SsspStats, UpdateMode, UpdatePolicy,
     sssp,

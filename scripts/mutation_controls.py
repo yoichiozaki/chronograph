@@ -35,6 +35,7 @@ class Mutation:
 
 SSSP = "crates/chronograph-core/src/sssp.rs"
 CONN = "crates/chronograph-core/src/connectivity.rs"
+MERGE = "crates/chronograph-core/src/merge.rs"
 
 MUTATIONS = [
     Mutation(
@@ -112,6 +113,20 @@ MUTATIONS = [
         "                                #[allow(unreachable_patterns)]\n"
         "                                Reach::Disconnected => {",
         "dynamic_connectivity_detects_a_disconnecting_removal",
+    ),
+    Mutation(
+        "merge drops edges left dangling by a removed node (no node-in-use check)",
+        MERGE,
+        "            if remaining.is_empty() {",
+        "            if true || remaining.is_empty() {",
+        "merge_detects_edges_left_dangling_by_a_removed_node",
+    ),
+    Mutation(
+        "merge treats changes already present as conflicts",
+        MERGE,
+        "            if ours != after && ours != before {",
+        "            if ours != before {",
+        "merge_accepts_changes_already_present",
     ),
 ]
 

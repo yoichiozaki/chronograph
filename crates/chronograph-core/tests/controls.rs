@@ -2,8 +2,8 @@
 //! (`scripts/mutation_controls.py`) must turn red. Each test pins one specific failure mode.
 
 use chronograph_core::{
-    Components, ConnectivityOptions, Graph, ShortestPaths, SsspOptions, UpdateMode, UpdatePolicy,
-    connectivity, sssp,
+    Components, Conflict, ConnectivityOptions, Error, Graph, ShortestPaths, SsspOptions,
+    UpdateMode, UpdatePolicy, connectivity, merge, sssp,
 };
 
 fn dynamic_paths(snapshot: &chronograph_core::Snapshot, root: &str) -> ShortestPaths {
@@ -213,4 +213,38 @@ fn dynamic_connectivity_detects_a_disconnecting_removal() {
     assert_eq!(d.mode(), UpdateMode::Rebuild);
     assert!(!d.connected("a", "d").unwrap());
     assert_eq!(d.component_count(), 2);
+}
+
+/// A merge whose other side removed a node must not silently drop edges this side added to it.
+#[test]
+fn merge_detects_edges_left_dangling_by_a_removed_node() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "d"]).unwrap();
+    let base = g.commit("base");
+    let mut ours = base.branch();
+    ours.add_edge("d", "a", 1).unwrap();
+    let mut theirs = base.branch();
+    theirs.remove_node("d").unwrap();
+    let err = merge(&ours.commit("o"), &theirs.commit("t"), "").unwrap_err();
+    assert_eq!(
+        err,
+        Error::MergeConflict(vec![Conflict::NodeInUse {
+            node: "d".into(),
+            edges: vec![("d".into(), "a".into())],
+        }])
+    );
+}
+
+/// A change both sides made identically is already applied, not a conflict.
+#[test]
+fn merge_accepts_changes_already_present() {
+    let mut g = Graph::undirected();
+    g.add_nodes(["a", "b"]).unwrap();
+    g.add_edge("a", "b", 1).unwrap();
+    let base = g.commit("base");
+    let (mut ours, mut theirs) = (base.branch(), base.branch());
+    ours.set_weight("a", "b", 7).unwrap();
+    theirs.set_weight("b", "a", 7).unwrap();
+    let merged = merge(&ours.commit("o"), &theirs.commit("t"), "").unwrap();
+    assert_eq!(merged.weight("a", "b").unwrap(), 7);
 }

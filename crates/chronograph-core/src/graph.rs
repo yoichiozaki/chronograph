@@ -382,11 +382,32 @@ impl Graph {
             .ok_or_else(|| Error::EdgeNotFound(u.into(), v.into()))
     }
 
-    fn find(&self, id: &str) -> Option<Handle> {
+    pub(crate) fn find(&self, id: &str) -> Option<Handle> {
         self.lineage
             .symbols
             .lookup(id)
             .filter(|&h| self.state.contains(h))
+    }
+
+    pub(crate) fn names_view(&self) -> NamesView {
+        self.lineage.symbols.view()
+    }
+
+    /// Runs `f`; if it fails, the working state, pending changes and counters are restored to
+    /// what they were before (an all-or-nothing composite edit). Costs one clone of the pending
+    /// change set; the persistent graph state itself is shared, not copied.
+    pub(crate) fn transaction<T>(&mut self, f: impl FnOnce(&mut Graph) -> Result<T>) -> Result<T> {
+        let saved = (
+            self.state.clone(),
+            self.pending.clone(),
+            self.dirty,
+            self.storage,
+        );
+        let out = f(self);
+        if out.is_err() {
+            (self.state, self.pending, self.dirty, self.storage) = saved;
+        }
+        out
     }
 
     fn resolve(&self, id: &str) -> Result<Handle> {
