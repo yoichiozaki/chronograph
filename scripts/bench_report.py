@@ -310,7 +310,8 @@ def hypotheses(a: dict[str, Any]) -> list[dict[str, Any]]:
 def markdown(manifest: dict[str, Any], a: dict[str, Any], hyps: list[dict[str, Any]]) -> str:
     lines = []
     m = manifest
-    lines.append(f"### Run `{m['run_id']}` — profile `{m['profile']}`\n")
+    policy = m.get("policy", "conservative")
+    lines.append(f"### Run `{m['run_id']}` — profile `{m['profile']}`, method C policy `{policy}`\n")
     lines.append(
         f"- Platform: {m['platform']}, {m['processor'] or m['machine']}, {m['cpu_count']} logical CPUs; "
         f"toolchain: {m['toolchain']}; generator seed {m['seed']}; release profile: {m['release_profile']}."
@@ -607,7 +608,8 @@ def main(argv: list[str] | None = None) -> int:
     (args.run / "summary.json").write_text(json.dumps({"analysis": a, "hypotheses": hyps}, indent=2), encoding="utf-8")
     print(md)
     if args.update_docs:
-        update_doc_section(manifest["profile"], md)
+        policy = manifest.get("policy", "conservative")
+        update_doc_section(manifest["profile"] + ("" if policy == "conservative" else f"-{policy}"), md)
     return 0
 
 

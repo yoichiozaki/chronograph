@@ -152,6 +152,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--verify", default=None, help="all|sample|none (default: all, sample for target)")
     ap.add_argument("--timeout", type=float, default=3600.0)
     ap.add_argument("--run-id", default=None)
+    ap.add_argument(
+        "--policy",
+        choices=("conservative", "dynamic"),
+        default="conservative",
+        help="update policy of method C's indexes (default conservative)",
+    )
     args = ap.parse_args(argv)
 
     env, toolchain = verify.toolchain_environment()
@@ -213,6 +219,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     str(args.seed),
                     "--cohorts",
                     "local" if kind == "sssp" else "insert",
+                    "--policy",
+                    args.policy,
                 ]
                 code, wall, peak, out, err = measure(cmd, args.timeout)
                 if code != 0:
@@ -251,6 +259,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "kinds": kinds,
         "families": families,
         "methods": list(METHODS),
+        "policy": args.policy,
         "verify": verify_mode,
         "scenario_override": args.scenarios,
         "retain_limit": retain_limit,
@@ -298,6 +307,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                             str(args.seed),
                             "--verify",
                             verify_mode,
+                            "--policy",
+                            args.policy,
                         ]
                         if args.scenarios:
                             cmd += ["--scenarios", str(args.scenarios)]

@@ -21,7 +21,9 @@ mod workload;
 use std::hint::black_box;
 use std::time::Instant;
 
-use chronograph_core::{Components, Graph, ShortestPaths, Snapshot, SsspOptions, UpdatePolicy};
+use chronograph_core::{
+    Components, ConnectivityOptions, Graph, ShortestPaths, Snapshot, SsspOptions, UpdatePolicy,
+};
 use serde_json::{Value, json};
 
 use conventional::{Conventional, Oracle, UNREACHABLE};
@@ -67,7 +69,7 @@ struct Args {
     verify: String,
     cohorts: Option<Vec<String>>,
     out: Option<String>,
-    /// Update policy of method C's indexes.
+    /// Update policy of method C's indexes (shortest paths and connectivity).
     policy: UpdatePolicy,
 }
 
@@ -266,7 +268,16 @@ fn build_base(a: &Args, s: &Setup) -> (Base, Value) {
                     ),
                     None,
                 ),
-                Kind::Conn => (None, Some(Components::build(&snap).unwrap())),
+                Kind::Conn => (
+                    None,
+                    Some(
+                        Components::build_with(
+                            &snap,
+                            ConnectivityOptions::new().with_policy(a.policy),
+                        )
+                        .unwrap(),
+                    ),
+                ),
             };
             let first = ns(t);
             let setup = json!({
