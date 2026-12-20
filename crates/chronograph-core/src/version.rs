@@ -1,0 +1,168 @@
+//! Lineage metadata: version identifiers, normalized commit deltas and ancestry queries.
+//!
+//! Every commit allocates one [`VersionMeta`] holding its parent link and the normalized
+//! delta from its parent. Metadata never references a graph state, so a retained descendant
+//! keeps the chain of deltas back to the root alive but not the ancestors' materialized
+//! graphs. Parent links point upward only (no cycles), and dropping a long chain is iterative.
+
+use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::error::{Error, Result};
+use crate::symbols::{Handle, SymbolTable};
+
+static NEXT_LINEAGE: AtomicU64 = AtomicU64::new(1);
+
+/// Shared by every workspace, snapshot and index of one lineage.
+pub(crate) struct Lineage {
+    pub(crate) id: u64,
+    pub(crate) directed: bool,
+    pub(crate) symbols: SymbolTable,
+    next_seq: AtomicU64,
+}
+
+impl Lineage {
+    pub(crate) fn new(directed: bool) -> Arc<Self> {
+        Arc::new(Lineage {
+            id: NEXT_LINEAGE.fetch_add(1, Ordering::Relaxed),
+            directed,
+            symbols: SymbolTable::default(),
+            next_seq: AtomicU64::new(0),
+        })
+    }
+
+    pub(crate) fn next_seq(&self) -> u64 {
+        self.next_seq.fetch_add(1, Ordering::Relaxed)
+    }
+}
+
+/// Opaque version identifier.
+///
+/// Unique within its lineage for every commit (including empty commits) and unique within the
+/// process while the lineage is alive. It is derived from a process-local lineage counter and a
+/// per-lineage commit sequence, never from wall-clock time. It is not stable across processes
+/// and is not backed by durable storage.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct VersionId {
+    lineage: u64,
+    seq: u64,
+}
+
+impl fmt::Display for VersionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.lineage, self.seq)
+    }
+}
+
+impl fmt::Debug for VersionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "VersionId({self})")
+    }
+}
+
+/// Node membership change (`before != after`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NodeChange {
+    pub(crate) node: Handle,
+    pub(crate) before: bool,
+    pub(crate) after: bool,
+}
+
+/// Edge change keyed by `(u, v)`; undirected keys are canonical (`u <= v` by handle).
+/// `before != after`; `None` means absent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EdgeChange {
+    pub(crate) u: Handle,
+    pub(crate) v: Handle,
+    pub(crate) before: Option<u64>,
+    pub(crate) after: Option<u64>,
+}
+
+/// Net effect of one commit relative to its parent, sorted by key.
+#[derive(Default)]
+pub(crate) struct CommitDelta {
+    pub(crate) nodes: Box<[NodeChange]>,
+    pub(crate) edges: Box<[EdgeChange]>,
+}
+
+pub(crate) struct VersionMeta {
+    pub(crate) lineage_id: u64,
+    pub(crate) seq: u64,
+    pub(crate) depth: u64,
+    pub(crate) parent: Option<Arc<VersionMeta>>,
+    pub(crate) message: Box<str>,
+    pub(crate) delta: CommitDelta,
+}
+
+impl VersionMeta {
+    pub(crate) fn id(&self) -> VersionId {
+        VersionId {
+            lineage: self.lineage_id,
+            seq: self.seq,
+        }
+    }
+}
+
+impl Drop for VersionMeta {
+    /// Unlinks uniquely owned ancestors one at a time so that dropping a long history does
+    /// not recurse once per commit.
+    fn drop(&mut self) {
+        let mut next = self.parent.take();
+        while let Some(parent) = next {
+            match Arc::into_inner(parent) {
+                Some(mut meta) => next = meta.parent.take(),
+                None => break,
+            }
+        }
+    }
+}
+
+/// Commits strictly after `from`, up to and including `to`, oldest first; `None` if `to` is
+/// not `from` or a descendant of it. Cost: `O(depth(to) - depth(from))`.
+pub(crate) fn descendant_path<'a>(
+    from: &VersionMeta,
+    to: &'a VersionMeta,
+) -> Option<Vec<&'a VersionMeta>> {
+    if to.depth < from.depth {
+        return None;
+    }
+    let mut path = Vec::with_capacity((to.depth - from.depth) as usize);
+    let mut cur = to;
+    while cur.depth > from.depth {
+        path.push(cur);
+        cur = cur.parent.as_deref()?;
+    }
+    if !std::ptr::eq(cur, from) {
+        return None;
+    }
+    path.reverse();
+    Some(path)
+}
+
+/// Paths from the lowest common ancestor down to `a` and to `b` (LCA excluded, oldest first).
+/// Cost: `O(depth(a) + depth(b) - 2 * depth(lca))`.
+pub(crate) fn paths_from_lca<'a>(
+    a: &'a VersionMeta,
+    b: &'a VersionMeta,
+) -> Result<(Vec<&'a VersionMeta>, Vec<&'a VersionMeta>)> {
+    let (mut x, mut y) = (a, b);
+    let (mut pa, mut pb) = (Vec::new(), Vec::new());
+    while x.depth > y.depth {
+        pa.push(x);
+        x = x.parent.as_deref().ok_or(Error::UnrelatedLineage)?;
+    }
+    while y.depth > x.depth {
+        pb.push(y);
+        y = y.parent.as_deref().ok_or(Error::UnrelatedLineage)?;
+    }
+    while !std::ptr::eq(x, y) {
+        pa.push(x);
+        pb.push(y);
+        x = x.parent.as_deref().ok_or(Error::UnrelatedLineage)?;
+        y = y.parent.as_deref().ok_or(Error::UnrelatedLineage)?;
+    }
+    pa.reverse();
+    pb.reverse();
+    Ok((pa, pb))
+}

@@ -1,0 +1,112 @@
+//! Error type shared by all chronograph operations.
+
+use std::fmt;
+
+/// Result alias used throughout the crate.
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// Broad error classes. Bindings map them to host exceptions
+/// (`InvalidValue` → `ValueError`, `NotFound` → `KeyError`, `Overflow` → `OverflowError`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ErrorKind {
+    /// Invalid argument, duplicate entity or invalid version relationship.
+    InvalidValue,
+    /// A referenced node or edge does not exist in the addressed version.
+    NotFound,
+    /// A numeric limit would be exceeded.
+    Overflow,
+}
+
+/// Every failing operation returns one of these and leaves all graphs, snapshots, pending
+/// change sets and indexes exactly as they were before the call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Error {
+    /// A node identifier was the empty string.
+    EmptyNodeId,
+    /// `add_node` for an identifier that is already present.
+    NodeExists(String),
+    /// `add_edge` for an edge that is already present (either orientation if undirected).
+    EdgeExists(String, String),
+    /// A referenced node is not present in the addressed version.
+    NodeNotFound(String),
+    /// A referenced edge is not present in the addressed version.
+    EdgeNotFound(String, String),
+    /// A batch listed the same node twice.
+    DuplicateNode(String),
+    /// A batch listed the same edge twice (for undirected graphs: in either orientation).
+    DuplicateEdge(String, String),
+    /// The two objects belong to unrelated lineages (different roots).
+    UnrelatedLineage,
+    /// The target version is not the same version or a descendant of the index version.
+    NotDescendant {
+        /// Version of the index.
+        from: String,
+        /// Requested target version.
+        to: String,
+    },
+    /// The operation is only defined for undirected graphs.
+    RequiresUndirected,
+    /// The index source node does not exist in the target version.
+    SourceMissing(String),
+    /// Two shortest-path indexes were built from different sources.
+    SourceMismatch {
+        /// Source of the left-hand index.
+        left: String,
+        /// Source of the right-hand index.
+        right: String,
+    },
+    /// A distance or count exceeded the supported range.
+    Overflow(&'static str),
+    /// More distinct node identifiers than handles available in one lineage.
+    CapacityExceeded,
+    /// A user-provided algorithm reported an error (see [`crate::extension`]).
+    Algorithm(String),
+}
+
+impl Error {
+    /// Classification used by bindings.
+    pub fn kind(&self) -> ErrorKind {
+        match self {
+            Error::NodeNotFound(_) | Error::EdgeNotFound(..) => ErrorKind::NotFound,
+            Error::Overflow(_) | Error::CapacityExceeded => ErrorKind::Overflow,
+            _ => ErrorKind::InvalidValue,
+        }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::EmptyNodeId => write!(f, "node identifiers must be nonempty strings"),
+            Error::NodeExists(n) => write!(f, "node {n:?} already exists"),
+            Error::EdgeExists(u, v) => write!(f, "edge ({u:?}, {v:?}) already exists"),
+            Error::NodeNotFound(n) => write!(f, "node {n:?} not found"),
+            Error::EdgeNotFound(u, v) => write!(f, "edge ({u:?}, {v:?}) not found"),
+            Error::DuplicateNode(n) => write!(f, "node {n:?} appears more than once in the batch"),
+            Error::DuplicateEdge(u, v) => {
+                write!(f, "edge ({u:?}, {v:?}) appears more than once in the batch")
+            }
+            Error::UnrelatedLineage => write!(f, "objects belong to unrelated version lineages"),
+            Error::NotDescendant { from, to } => {
+                write!(f, "version {to} is not a descendant of version {from}")
+            }
+            Error::RequiresUndirected => {
+                write!(f, "connectivity is only defined here for undirected graphs")
+            }
+            Error::SourceMissing(s) => {
+                write!(f, "source node {s:?} does not exist in the target version")
+            }
+            Error::SourceMismatch { left, right } => {
+                write!(f, "indexes have different sources ({left:?} vs {right:?})")
+            }
+            Error::Overflow(what) => write!(f, "{what} overflow"),
+            Error::CapacityExceeded => {
+                write!(f, "too many distinct node identifiers in one lineage")
+            }
+            Error::Algorithm(msg) => write!(f, "algorithm error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
