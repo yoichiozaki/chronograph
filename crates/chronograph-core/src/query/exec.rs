@@ -70,17 +70,30 @@ impl V {
     }
 }
 
+/// `2^63` as a float: the floats whose integer part is an `i64` are exactly those in
+/// `[-2^63, 2^63)`.
+const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
+
+/// The integer part of `f` if it is an `i64`; `None` for NaN, infinities and values outside
+/// `[-2^63, 2^63)`.
+fn float_to_int(f: f64) -> Option<i64> {
+    (-TWO_POW_63..TWO_POW_63)
+        .contains(&f)
+        .then(|| f.trunc() as i64)
+}
+
 /// Exact order of an integer and a float (NaN after every number).
 fn cmp_int_float(i: i64, f: f64) -> Ordering {
     if f.is_nan() {
         return Ordering::Less;
     }
-    if f >= 9.3e18 {
+    if f >= TWO_POW_63 {
         return Ordering::Less;
     }
-    if f <= -9.3e18 {
+    if f < -TWO_POW_63 {
         return Ordering::Greater;
     }
+    // Exact: `f` lies in [-2^63, 2^63), so its integer part is an i64.
     let t = f.trunc();
     match i.cmp(&(t as i64)) {
         Ordering::Equal if f > t => Ordering::Less,
@@ -828,14 +841,14 @@ impl<'a> Cx<'a> {
             }
             "tointeger" => match x {
                 V::Int(_) => x.clone(),
-                V::Float(f) if f.is_finite() && f.abs() < 9.2e18 => V::Int(f.trunc() as i64),
+                V::Float(f) => float_to_int(*f).map_or(V::Null, V::Int),
                 V::Str(s) => s.trim().parse::<i64>().map_or_else(
                     |_| {
                         s.trim()
                             .parse::<f64>()
                             .ok()
-                            .filter(|f| f.is_finite() && f.abs() < 9.2e18)
-                            .map_or(V::Null, |f| V::Int(f.trunc() as i64))
+                            .and_then(float_to_int)
+                            .map_or(V::Null, V::Int)
                     },
                     V::Int,
                 ),

@@ -112,5 +112,34 @@ class Basics(unittest.TestCase):
                 cg.query(self.v2, text)
 
 
+class Semantics(unittest.TestCase):
+    """Regression tests of expression and result semantics."""
+
+    def setUp(self) -> None:
+        self.empty = cg.Graph().commit()
+
+    def rows(self, text: str, params: dict[str, Any] | None = None) -> tuple[tuple[Any, ...], ...]:
+        return cg.query(self.empty, text, params).rows
+
+    def test_numbers_compare_exactly_at_the_64_bit_limits(self) -> None:
+        self.assertEqual(
+            self.rows(
+                "RETURN 9223372036854775807 = 9223372036854775808.0, 9223372036854775807 < 9223372036854775808.0, "
+                "9223372036854775808.0 > 9223372036854775807, -9223372036854775808 = -9223372036854775808.0"
+            ),
+            ((False, True, True, True),),
+        )
+        self.assertEqual(
+            self.rows("RETURN toInteger(9.2e18), toInteger(-9223372036854775808.0), toInteger(9223372036854775808.0)"),
+            ((9_200_000_000_000_000_000, -(2**63), None),),
+        )
+        g = cg.Graph()
+        for n, x in [("a", 2**63 - 1), ("b", float(2**63)), ("c", float(2**63 + 2048))]:
+            g.add_node(n, {"x": x})
+        s = g.commit()
+        self.assertEqual(cg.query(s, "MATCH (n) RETURN count(DISTINCT n.x)").value(), 3)
+        self.assertEqual(cg.query(s, "MATCH (n) RETURN n ORDER BY n.x DESC").column("n"), ["c", "b", "a"])
+
+
 if __name__ == "__main__":
     unittest.main()

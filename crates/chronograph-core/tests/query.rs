@@ -284,6 +284,114 @@ fn expressions_follow_cypher() {
 }
 
 #[test]
+fn integers_and_floats_compare_exactly_at_the_64_bit_limits() {
+    let snap = Graph::directed().commit("");
+    // 2^63 - 1 against 2^63 and the floats next to both limits, in both operand orders
+    // (9223372036854774784.0 is the float below 2^63, -9223372036854777856.0 the one below
+    // -2^63).
+    let r = run(
+        &snap,
+        "RETURN 9223372036854775807 = 9223372036854775808.0, \
+         9223372036854775807 < 9223372036854775808.0, \
+         9223372036854775808.0 = 9223372036854775807, \
+         9223372036854775808.0 > 9223372036854775807, \
+         9223372036854774784.0 < 9223372036854775807, \
+         9223372036854775807 > 9223372036854774784.0, \
+         -9223372036854775808 = -9223372036854775808.0, \
+         -9223372036854775808.0 = -9223372036854775808, \
+         -9223372036854777856.0 < -9223372036854775808, \
+         -9223372036854775808 > -9223372036854777856.0, \
+         -9223372036854775808 = -9223372036854777856.0",
+    );
+    let t = Value::Bool(true);
+    let f = Value::Bool(false);
+    assert_eq!(
+        r.rows,
+        [vec![
+            f.clone(),
+            t.clone(),
+            f.clone(),
+            t.clone(),
+            t.clone(),
+            t.clone(),
+            t.clone(),
+            t.clone(),
+            t.clone(),
+            t,
+            f
+        ]]
+    );
+    let r = run(
+        &snap,
+        "RETURN toInteger(9.2e18), toInteger(-9223372036854775808.0), \
+         toInteger(9223372036854774784.0), toInteger(9223372036854775808.0), \
+         toInteger(-9223372036854777856.0), toInteger('-9223372036854775808.0'), \
+         toInteger('9223372036854775808.0'), toInteger(' 9.2e18 ')",
+    );
+    assert_eq!(
+        r.rows,
+        [vec![
+            Value::Int(9_200_000_000_000_000_000),
+            Value::Int(i64::MIN),
+            Value::Int(9_223_372_036_854_774_784),
+            Value::Null,
+            Value::Null,
+            Value::Int(i64::MIN),
+            Value::Null,
+            Value::Int(9_200_000_000_000_000_000),
+        ]]
+    );
+    // Grouping, DISTINCT, ORDER BY, min and max agree on the same exact order.
+    let mut g = Graph::directed();
+    let two63 = 9_223_372_036_854_775_808.0;
+    let values = [
+        ("a", Value::Int(i64::MAX)),
+        ("b", Value::Float(two63)),
+        ("c", Value::Float(two63 + 2048.0)),
+        ("d", Value::Int(i64::MIN)),
+        ("e", Value::Float(-two63)),
+        ("f", Value::Float(-two63 - 2048.0)),
+    ];
+    for (id, x) in &values {
+        g.add_node_with_attrs(id, [("x", x.clone())]).unwrap();
+    }
+    let snap = g.commit("limits");
+    assert_eq!(
+        run(&snap, "MATCH (n) RETURN count(DISTINCT n.x)").rows,
+        [vec![Value::Int(5)]]
+    );
+    assert_eq!(
+        run(&snap, "MATCH (n) RETURN n.x AS x, count(*) AS c ORDER BY x").rows,
+        [
+            vec![Value::Float(-two63 - 2048.0), Value::Int(1)],
+            vec![Value::Int(i64::MIN), Value::Int(2)],
+            vec![Value::Int(i64::MAX), Value::Int(1)],
+            vec![Value::Float(two63), Value::Int(1)],
+            vec![Value::Float(two63 + 2048.0), Value::Int(1)],
+        ]
+    );
+    assert_eq!(
+        run(&snap, "MATCH (n) RETURN n ORDER BY n.x DESC, n").rows,
+        [
+            vec![s("c")],
+            vec![s("b")],
+            vec![s("a")],
+            vec![s("d")],
+            vec![s("e")],
+            vec![s("f")],
+        ]
+    );
+    assert_eq!(
+        run(
+            &snap,
+            "MATCH (n) WHERE id(n) < 'd' RETURN min(n.x), max(n.x)"
+        )
+        .rows,
+        [vec![Value::Int(i64::MAX), Value::Float(two63 + 2048.0)]]
+    );
+}
+
+#[test]
 fn labels_types_properties_ordering_and_paging() {
     let mut g = Graph::directed();
     g.add_node_with_attrs("tokyo", [("label", s("City")), ("pop", Value::Int(37))])

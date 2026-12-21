@@ -86,8 +86,9 @@ assert before is not None and cg.query(before, "MATCH (n:Port) RETURN n").value(
   (with numbers and booleans as text) and lists.
 - **Null and logic**: comparisons involving `null` are `null`, `AND`/`OR`/`XOR`/`NOT` use
   three-valued logic, `x IN list` is `null` if `x` is not found but the list contains `null`, and
-  `WHERE` keeps only `true`. Numbers compare by value across integers and floats (`1 = 1.0`);
-  values of different types are unequal and unordered (`null` for `<`).
+  `WHERE` keeps only `true`. Numbers compare by their exact values across integers and floats
+  (`1 = 1.0`, `9223372036854775807 < 9223372036854775808.0`); values of different types are
+  unequal and unordered (`null` for `<`).
 - **Ordering** (`ORDER BY`, `min`, `max`, grouping, `DISTINCT`): maps, nodes, edges, lists,
   strings (UTF-8 byte order), booleans, numbers, then `null`; descending reverses it.
 
