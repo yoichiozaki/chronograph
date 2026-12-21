@@ -14,6 +14,7 @@ and 37 in [docs/decisions.md](docs/decisions.md) record the reasoning.
 | Third-party notices for the compiled extension | PASS | `THIRD-PARTY-NOTICES.txt` from `scripts/third_party_notices.py` (Cargo.lock: Rust standard library, `libc`, `once_cell`, `portable-atomic`, `pyo3`, `pyo3-ffi`, all MIT OR Apache-2.0, redistributed under MIT); the quick profile fails when it is stale |
 | Registry names | PASS | PyPI `chronograph-vg` and crates.io `chronograph-core` were free on 2026-12-21 (registry APIs: 404); import name `chronograph` unchanged (acceptance contract); the clash with the PyPI stopwatch `chronograph` (same top-level module) is documented in the README and FAQ |
 | Publication | NOT DONE | not authorized; `publish = false` stays on every crate; `docs/release-checklist.md` item 1 lists the steps (re-check names, enable `publish` for `chronograph-core` only, license files in the crate package) |
+| CI evidence | PASS | run 50704901526 (e6798d9): 23/23 jobs, details below |
 
 - Local quick profile: **13/13 PASS**, `build/evidence/quick-20261221T005924Z/` (adds "license
   metadata" and "third-party notices match Cargo.lock"). Negative controls: appending a line to
@@ -23,6 +24,21 @@ and 37 in [docs/decisions.md](docs/decisions.md) record the reasoning.
   the three families (`cp311-abi3`, `cp315-abi3.abi3t`, `cp314-cp314t`) now require
   `License-Expression: MIT OR Apache-2.0` and the three license files, the sdist check the same
   files; installed tests, stubtest and `mypy --strict` unchanged and green on 7 interpreters.
+- CI run 50704901526 (e6798d9): **all 23 jobs green**. The native checks ran the new quick steps
+  (ubuntu: quick 15/15, including the license metadata and the notices check), every wheel leg's
+  dist profile checked the wheel and sdist license metadata and files (for example ubuntu ×
+  CPython 3.13: dist 23/23), and the full profile passed 34/34: core line coverage **96.23%**
+  (6,660/6,921 lines), mutation controls, the property campaign with the same counts as before,
+  `cargo audit` on both lockfiles, license inventory (29 third-party crates, none flagged). Pages
+  run 50704901433 deployed the site with the license in the footer; issues #1 and #2 are closed
+  with comments that record the decisions.
+
+Readiness: **RELEASE_CANDIDATE_VERIFIED** for 0.3.0 at e6798d9. Every mandatory gate (G0–G8 and
+the 0.2 and 0.3 tracks below) passes with observed local and CI evidence, and the two owner
+decisions that withheld the label until now are made. It is **not released**: publication is not
+authorized, and the remaining steps (re-check the names, tag, date the changelog, upload) are in
+`docs/release-checklist.md`. Limitations that remain: no local MSVC build (#3; CI covers MSVC),
+adverse benchmark cases (#5, #8), and the optional target benchmark profile, BLOCKED locally (#7).
 
 ## Showcase application: Resilience Lab (2026-12-21)
 
@@ -105,7 +121,8 @@ tables). It is **verified but not released**: publishing is not authorized. The 
 | Documentation | PASS | 091dd82; research survey, API, semantics, algorithms, format, recipes (executed), performance |
 | Release | NOT CLAIMED | publishing is not authorized; license and names decided (decisions 36, 37) |
 
-Readiness: see the license section at the top (evaluated after the CI run of that change).
+Readiness: **RELEASE_CANDIDATE_VERIFIED** at e6798d9 (CI run 50704901526); see the license section
+at the top.
 
 Next command when publication is authorized: follow `docs/release-checklist.md`.
 Open issues: #3 local MSVC verification, #5 SSSP adverse cases, #7 full target profile (BLOCKED
