@@ -430,29 +430,42 @@ fn appr(g: &Frozen, seeds: &[&str], alpha: f64, epsilon: f64, weighted: bool) ->
 
 /// The best prefix of `order` by conductance (volume with self-loops counted twice, as
 /// [`super::conductance`]), ties to the shortest prefix; `None` if no prefix has a positive
-/// volume on both sides.
+/// volume on both sides. Volumes and cuts are exact integers, and each prefix's conductance
+/// is the float ratio [`super::conductance`] reports for it.
 fn sweep(g: &Frozen, order: &[usize], weighted: bool) -> Option<(f64, Vec<usize>)> {
-    let (rows, degree) = walk_rows(g, weighted);
-    let total: f64 = degree.iter().sum();
+    let w = |x: u64| if weighted { u128::from(x) } else { 1 };
+    let degree: Vec<u128> = (0..g.n())
+        .map(|v| {
+            let loops = if g.has_self_loop(v) {
+                g.weight(v, v).map_or(0, w)
+            } else {
+                0
+            };
+            g.out_w(v).iter().map(|&x| w(x)).sum::<u128>() + loops
+        })
+        .collect();
+    let total: u128 = degree.iter().sum();
     let mut inside = vec![false; g.n()];
-    let (mut vol, mut cut) = (0.0f64, 0.0f64);
+    let (mut vol, mut cut) = (0u128, 0u128);
     let mut best: Option<(f64, usize)> = None;
     for (i, &v) in order.iter().enumerate() {
         inside[v] = true;
         vol += degree[v];
-        for &(u, w) in &rows[v] {
+        for (&u, &x) in g.out(v).iter().zip(g.out_w(v)) {
+            let u = u as usize;
             if u == v {
                 continue;
             }
+            // An edge to the prefix joined the cut when its other end did.
             if inside[u] {
-                cut -= w;
+                cut -= w(x);
             } else {
-                cut += w;
+                cut += w(x);
             }
         }
         let denominator = vol.min(total - vol);
-        if denominator > 0.0 {
-            let phi = cut / denominator;
+        if denominator > 0 {
+            let phi = cut as f64 / denominator as f64;
             if best.is_none_or(|(b, _)| phi < b) {
                 best = Some((phi, i + 1));
             }
@@ -518,6 +531,7 @@ pub fn pagerank_nibble(
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
+    use std::sync::Arc;
 
     use super::*;
     use crate::graph::Graph;
@@ -607,6 +621,69 @@ mod tests {
         assert_eq!(pick(&[0.0, 2.0, 2.0], 2.0), 1);
         assert_eq!(pick(&[0.0, 2.0, 2.0], 1.5), 1);
         assert_eq!(pick(&[1.0, 1.0, 3.0], 0.5), 0);
+    }
+
+    #[test]
+    fn sweeps_use_exact_volumes() {
+        let s = snapshot(
+            false,
+            &[],
+            &[("a", "b", 1 << 54), ("b", "c", 1), ("c", "d", 1)],
+        );
+        let (phi, nodes) = sweep_cut(&s, &[("a", 2.0), ("b", 1.0)], true).unwrap();
+        assert_eq!(phi, 1.0 / 3.0);
+        assert_eq!(nodes, [Arc::from("a"), Arc::from("b")]);
+        // Every sweep reports the best prefix conductance, ties to the shortest prefix.
+        let mut rng = super::super::rng::Rng::new(66);
+        for _ in 0..200 {
+            let n = 2 + rng.below(6) as usize;
+            let names: Vec<String> = (0..n).map(|i| format!("v{i}")).collect();
+            let mut edges = Vec::new();
+            for u in 0..n {
+                for v in u..n {
+                    if rng.below(3) == 0 {
+                        let w = match rng.below(4) {
+                            0 => 0,
+                            1 => u64::MAX - rng.below(3),
+                            _ => 1 + rng.below(3),
+                        };
+                        edges.push((names[u].as_str(), names[v].as_str(), w));
+                    }
+                }
+            }
+            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+            let s = snapshot(false, &refs, &edges);
+            let scores: Vec<(&str, f64)> = refs
+                .iter()
+                .map(|&v| (v, 1.0 + rng.below(4) as f64))
+                .collect();
+            let mut order: Vec<&str> = refs.clone();
+            order.sort_by(|a, b| {
+                let (x, y) = (
+                    scores.iter().find(|p| p.0 == *a),
+                    scores.iter().find(|p| p.0 == *b),
+                );
+                y.unwrap().1.total_cmp(&x.unwrap().1).then(a.cmp(b))
+            });
+            let mut best: Option<(f64, usize)> = None;
+            for len in 1..=n {
+                if let Ok(phi) = super::super::conductance(&s, &order[..len], None, true)
+                    && best.is_none_or(|(b, _)| phi < b)
+                {
+                    best = Some((phi, len));
+                }
+            }
+            match (sweep_cut(&s, &scores, true), best) {
+                (Ok((phi, nodes)), Some((want, len))) => {
+                    let mut prefix: Vec<&str> = order[..len].to_vec();
+                    prefix.sort_unstable();
+                    assert_eq!(phi, want);
+                    assert_eq!(nodes.iter().map(|x| &**x).collect::<Vec<_>>(), prefix);
+                }
+                (Err(_), None) => {}
+                (got, want) => panic!("{edges:?}: {got:?} vs {want:?}"),
+            }
+        }
     }
 
     #[test]
