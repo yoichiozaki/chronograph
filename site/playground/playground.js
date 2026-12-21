@@ -1068,7 +1068,8 @@ function template(name) {
     case "dijkstra_path": case "dijkstra_path_length": case "bellman_ford_path":
       return { source: a, target: b };
     case "k_shortest_paths": return { source: a, target: b, k: 3 };
-    case "single_source_shortest_path_length": case "bfs": case "dfs": case "bfs_edges": return { source: a };
+    case "single_source_shortest_path_length": return { node: a };
+    case "bfs": case "dfs": case "bfs_edges": return { source: a };
     case "descendants": case "ancestors": return { node: a };
     case "dominator_tree": return { root: a };
     case "bfs_layers": return { sources: [a] };

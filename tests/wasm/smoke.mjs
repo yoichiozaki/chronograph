@@ -241,15 +241,30 @@ check("layouts and operators", () => {
   assert.equal(ego.nodes, 4);
 });
 
+check("Python's optional arguments and names reach the algorithms", () => {
+  const pr = new Map(cg.run(base.snapshot, "personalized_pagerank", { personalization: { a: 1 }, nstart: { a: 0.5, f: 0.5 }, dangling: { a: 1 } }));
+  assert.equal(pr.size, 6);
+  const sampled = cg.run(base.snapshot, "betweenness_centrality", { k: 3, seed: 7 });
+  assert.deepEqual(sampled, cg.run(base.snapshot, "betweenness_centrality", { k: 3, seed: 7 }), "seeded sampling is deterministic");
+  assert.ok(sampled.every(([, x]) => Number.isFinite(x)));
+  const all = new Map(cg.run(base.snapshot, "eccentricity"));
+  assert.equal(cg.run(base.snapshot, "eccentricity", { v: "c" }), all.get("c"));
+  assert.throws(() => cg.run(base.snapshot, "eccentricity", { v: "zz" }), (e) => e.name === "NodeNotFoundError");
+  assert.deepEqual(new Map(cg.run(base.snapshot, "single_source_shortest_path_length", { node: "a", cutoff: 1 })), new Map([["a", 0], ["b", 1]]));
+  const hh = cg.call("generate", { generator: "havel_hakimi_graph", args: { degree_sequence: [2, 2, 2] } });
+  assert.deepEqual([hh.nodes, hh.edges], [3, 3]);
+  cg.release([hh.snapshot]);
+});
+
 check("distance bounds take any unsigned 128-bit BigInt", () => {
   const cycle = cg.create({ edits: [{ op: "add_node", id: "a" }, { op: "add_node", id: "b" },
     { op: "add_edge", u: "a", v: "b", weight: 1 }, { op: "add_edge", u: "b", v: "a", weight: 1 }] });
   for (const bound of [2n ** 127n - 1n, 2n ** 127n, 2n ** 128n - 1n]) {
-    assert.deepEqual(cg.run(cycle.snapshot, "single_source_shortest_path_length", { source: "a", cutoff: bound }), [["a", 0], ["b", 1]]);
+    assert.deepEqual(cg.run(cycle.snapshot, "single_source_shortest_path_length", { node: "a", cutoff: bound }), [["a", 0], ["b", 1]]);
     assert.equal(cg.run(cycle.snapshot, "ego_graph", { n: "a", radius: bound }).nodes, 2);
   }
   for (const bad of [-1n, -1, 2n ** 128n]) {
-    assert.throws(() => cg.run(cycle.snapshot, "single_source_shortest_path_length", { source: "a", cutoff: bad }), (e) => e.name === "RequestError");
+    assert.throws(() => cg.run(cycle.snapshot, "single_source_shortest_path_length", { node: "a", cutoff: bad }), (e) => e.name === "RequestError");
     assert.throws(() => cg.run(cycle.snapshot, "ego_graph", { n: "a", radius: bad }), (e) => e.name === "RequestError");
   }
   cg.release([cycle.snapshot]);

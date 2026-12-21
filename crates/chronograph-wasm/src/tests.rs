@@ -948,9 +948,8 @@ fn algorithm_cases(other: i128) -> Vec<(&'static str, bool, String)> {
             "negative_edge_cycle" | "minimum_spanning_edges" | "maximum_spanning_edges" => {
                 r#"{"weight":"cost"}"#.into()
             }
-            "single_source_shortest_path_length" | "bfs" | "dfs" | "bfs_edges" => {
-                r#"{"source":"a"}"#.into()
-            }
+            "single_source_shortest_path_length" => r#"{"node":"a"}"#.into(),
+            "bfs" | "dfs" | "bfs_edges" => r#"{"source":"a"}"#.into(),
             "voronoi_cells" => r#"{"centers":["a","f"]}"#.into(),
             "bfs_layers" => r#"{"sources":["a"]}"#.into(),
             "random_walks" => r#"{"walk_length":3,"seed":7}"#.into(),
@@ -1155,7 +1154,7 @@ fn distance_bounds_accept_the_whole_u128_range() {
         let lengths = run(
             &mut s,
             "single_source_shortest_path_length",
-            format!(r#"{{"source":"a","cutoff":{tagged}}}"#),
+            format!(r#"{{"node":"a","cutoff":{tagged}}}"#),
         );
         assert_eq!(lengths, r#"{"ok":[["a",0],["b",1]]}"#, "cutoff {bound}");
         let ego = run(
@@ -1169,7 +1168,7 @@ fn distance_bounds_accept_the_whole_u128_range() {
         run(
             &mut s,
             "single_source_shortest_path_length",
-            r#"{"source":"a","cutoff":0}"#.into()
+            r#"{"node":"a","cutoff":0}"#.into()
         ),
         r#"{"ok":[["a",0]]}"#
     );
@@ -1185,7 +1184,7 @@ fn distance_bounds_accept_the_whole_u128_range() {
             ("single_source_shortest_path_length", "cutoff"),
             ("ego_graph", "radius"),
         ] {
-            let node = if field == "cutoff" { "source" } else { "n" };
+            let node = if field == "cutoff" { "node" } else { "n" };
             let reply = run(
                 &mut s,
                 algorithm,
@@ -1214,47 +1213,162 @@ fn version_lists_every_algorithm_once() {
     assert_eq!(listed.len(), NAMES.len(), "duplicate algorithm names");
 }
 
+/// Valid arguments for every generator.
+fn generator_args(name: &str) -> &'static str {
+    match name {
+        "empty_graph" | "star_graph" | "path_graph" => r#"{"n":4}"#,
+        "complete_graph" => r#"{"n":4,"directed":true}"#,
+        "cycle_graph" | "wheel_graph" => r#"{"n":5}"#,
+        "complete_bipartite_graph" => r#"{"n1":2,"n2":3}"#,
+        "complete_multipartite_graph" => r#"{"sizes":[1,2,3]}"#,
+        "turan_graph" => r#"{"n":6,"r":2}"#,
+        "circulant_graph" => r#"{"n":6,"offsets":[1,2]}"#,
+        "grid_2d_graph" => r#"{"m":2,"n":3}"#,
+        "hypercube_graph" | "ladder_graph" | "circular_ladder_graph" | "binomial_tree" => {
+            r#"{"n":3}"#
+        }
+        "barbell_graph" => r#"{"m1":3,"m2":1}"#,
+        "lollipop_graph" => r#"{"m":3,"n":2}"#,
+        "balanced_tree" => r#"{"r":2,"h":2}"#,
+        "full_rary_tree" => r#"{"r":2,"n":7}"#,
+        "karate_club_graph" => r#"{"weighted":true}"#,
+        "caveman_graph" | "connected_caveman_graph" => r#"{"l":2,"k":3}"#,
+        "gnp_random_graph" => r#"{"n":10,"p":0.3,"seed":4}"#,
+        "gnm_random_graph" => r#"{"n":10,"m":15,"directed":true}"#,
+        "barabasi_albert_graph" => r#"{"n":10,"m":2}"#,
+        "powerlaw_cluster_graph" => r#"{"n":10,"m":2,"p":0.3}"#,
+        "watts_strogatz_graph" | "newman_watts_strogatz_graph" => r#"{"n":10,"k":4,"p":0.2}"#,
+        "random_regular_graph" => r#"{"d":3,"n":6}"#,
+        "stochastic_block_model" => r#"{"sizes":[3,3],"p":[[0.9,0.1],[0.1,0.9]]}"#,
+        "planted_partition_graph" => r#"{"l":2,"k":3,"p_in":0.9,"p_out":0.1}"#,
+        "random_geometric_graph" => r#"{"n":10,"radius":0.4}"#,
+        "random_tournament" => r#"{"n":5}"#,
+        "random_labeled_tree" => r#"{"n":6}"#,
+        "havel_hakimi_graph" => r#"{"degree_sequence":[2,2,2]}"#,
+        _ => "{}",
+    }
+}
+
+/// The parameter names of the module-level function `name` in Python source or stubs (every
+/// overload), in order, with `*` and `**` removed from variadic names.
+fn python_parameters(source: &str, name: &str) -> Option<Vec<String>> {
+    let pattern = format!("\ndef {name}(");
+    let mut names: Vec<String> = Vec::new();
+    let mut found = false;
+    let mut rest = source;
+    while let Some(start) = rest.find(&pattern) {
+        let after = &rest[start + pattern.len()..];
+        let (mut depth, mut item, mut end) = (0i32, String::new(), after.len());
+        let mut items = Vec::new();
+        for (i, c) in after.char_indices() {
+            match c {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' if depth == 0 => {
+                    end = i;
+                    break;
+                }
+                ')' | ']' | '}' => depth -= 1,
+                ',' if depth == 0 => {
+                    items.push(std::mem::take(&mut item));
+                    continue;
+                }
+                _ => {}
+            }
+            item.push(c);
+        }
+        items.push(item);
+        for item in items {
+            let param = item.split([':', '=']).next().unwrap().trim();
+            let param = param.trim_start_matches('*');
+            if !param.is_empty() && param != "/" && !names.iter().any(|n| n == param) {
+                names.push(param.to_string());
+            }
+        }
+        found = true;
+        rest = &after[end..];
+    }
+    found.then_some(names)
+}
+
+#[test]
+fn algorithms_and_generators_take_the_python_argument_names() {
+    let stubs = include_str!("../../../python/chronograph/_native.pyi");
+    let analytics = include_str!("../../../python/chronograph/_analytics.py");
+    // Documented differences (docs/wasm.md): the graph argument is the request's `snapshot`;
+    // `kernighan_lin_bisection` takes one `side` instead of the `partition` pair, and
+    // `is_isomorphic` the second graph as the handle `other` instead of `b`.
+    let renamed = ["partition", "b"];
+    let mut s = Session::new();
+    let u = create(&mut s, false, &EDGES);
+    let d = create(&mut s, true, &DAG);
+    let mut checked = 0;
+    for (algorithm, directed, args) in algorithm_cases(u) {
+        let python = match algorithm {
+            "triangles" => "_static_triangles",
+            other => other,
+        };
+        let params = python_parameters(stubs, python)
+            .or_else(|| python_parameters(analytics, python))
+            .unwrap_or_else(|| panic!("{algorithm} is not in the Python stubs"));
+        let Json::Obj(given) = parse(&args).unwrap() else {
+            panic!()
+        };
+        let h = if directed { d } else { u };
+        for param in params.iter().skip(1) {
+            if renamed.contains(&param.as_str()) || given.iter().any(|(k, _)| k == param) {
+                continue;
+            }
+            // `null` counts as an absent optional argument, so only an unknown name fails.
+            let mut entries = given.clone();
+            entries.push((param.clone(), Json::Null));
+            let request = format!(
+                r#"{{"op":"run","snapshot":{h},"algorithm":"{algorithm}","args":{}}}"#,
+                Json::Obj(entries).to_text()
+            );
+            let reply = s.handle(&request);
+            assert!(
+                !reply.contains("unknown field request.args."),
+                "{algorithm}: Python argument {param:?} is not accepted: {reply}"
+            );
+            checked += 1;
+        }
+    }
+    for name in crate::library::GENERATORS {
+        let params = python_parameters(stubs, name)
+            .unwrap_or_else(|| panic!("{name} is not in the Python stubs"));
+        let Json::Obj(given) = parse(generator_args(name)).unwrap() else {
+            panic!()
+        };
+        for param in &params {
+            if given.iter().any(|(k, _)| k == param) {
+                continue;
+            }
+            let mut entries = given.clone();
+            entries.push((param.clone(), Json::Null));
+            let reply = s.handle(&format!(
+                r#"{{"op":"generate","generator":"{name}","args":{}}}"#,
+                Json::Obj(entries).to_text()
+            ));
+            assert!(
+                !reply.contains("unknown field request.args."),
+                "{name}: Python argument {param:?} is not accepted: {reply}"
+            );
+            checked += 1;
+        }
+    }
+    assert!(
+        checked > 150,
+        "only {checked} optional arguments were probed"
+    );
+}
+
 #[test]
 fn every_generator_builds_a_graph() {
     let mut s = Session::new();
-    let args = |name: &str| -> &'static str {
-        match name {
-            "empty_graph" | "star_graph" | "path_graph" => r#"{"n":4}"#,
-            "complete_graph" => r#"{"n":4,"directed":true}"#,
-            "cycle_graph" | "wheel_graph" => r#"{"n":5}"#,
-            "complete_bipartite_graph" => r#"{"n1":2,"n2":3}"#,
-            "complete_multipartite_graph" => r#"{"sizes":[1,2,3]}"#,
-            "turan_graph" => r#"{"n":6,"r":2}"#,
-            "circulant_graph" => r#"{"n":6,"offsets":[1,2]}"#,
-            "grid_2d_graph" => r#"{"m":2,"n":3}"#,
-            "hypercube_graph" | "ladder_graph" | "circular_ladder_graph" | "binomial_tree" => {
-                r#"{"n":3}"#
-            }
-            "barbell_graph" => r#"{"m1":3,"m2":1}"#,
-            "lollipop_graph" => r#"{"m":3,"n":2}"#,
-            "balanced_tree" => r#"{"r":2,"h":2}"#,
-            "full_rary_tree" => r#"{"r":2,"n":7}"#,
-            "karate_club_graph" => r#"{"weighted":true}"#,
-            "caveman_graph" | "connected_caveman_graph" => r#"{"l":2,"k":3}"#,
-            "gnp_random_graph" => r#"{"n":10,"p":0.3,"seed":4}"#,
-            "gnm_random_graph" => r#"{"n":10,"m":15,"directed":true}"#,
-            "barabasi_albert_graph" => r#"{"n":10,"m":2}"#,
-            "powerlaw_cluster_graph" => r#"{"n":10,"m":2,"p":0.3}"#,
-            "watts_strogatz_graph" | "newman_watts_strogatz_graph" => r#"{"n":10,"k":4,"p":0.2}"#,
-            "random_regular_graph" => r#"{"d":3,"n":6}"#,
-            "stochastic_block_model" => r#"{"sizes":[3,3],"p":[[0.9,0.1],[0.1,0.9]]}"#,
-            "planted_partition_graph" => r#"{"l":2,"k":3,"p_in":0.9,"p_out":0.1}"#,
-            "random_geometric_graph" => r#"{"n":10,"radius":0.4}"#,
-            "random_tournament" => r#"{"n":5}"#,
-            "random_labeled_tree" => r#"{"n":6}"#,
-            "havel_hakimi_graph" => r#"{"degrees":[2,2,2]}"#,
-            _ => "{}",
-        }
-    };
     for name in crate::library::GENERATORS {
         let request = format!(
             r#"{{"op":"generate","generator":"{name}","args":{}}}"#,
-            args(name)
+            generator_args(name)
         );
         let created = ok(&mut s, &request);
         assert!(int(created.at("nodes")) > 0, "{name}");

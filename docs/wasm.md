@@ -168,11 +168,12 @@ everywhere else integral floats are plain numbers.
 ## Algorithms and generators
 
 `run` exposes 162 functions of the [algorithm library](library.md) with the argument names and
-defaults of the Python bindings (`version` lists them): centralities and PageRank, components and
-structure, communities (Louvain, Leiden, label propagation, Girvan–Newman, …), clustering and
-cores, cliques, coloring and covers, shortest paths (integer weights, or Dijkstra and
-Bellman–Ford on an attribute), distances, traversals and random walks, cycles and DAGs, flows and
-cuts, spanning trees, matchings and tours, spectral measures, statistics and link prediction,
+defaults of the Python bindings (`version` lists the names, not their signatures; the
+[Python API](python-api.md) and its stubs give the arguments): centralities and PageRank,
+components and structure, communities (Louvain, Leiden, label propagation, Girvan–Newman, …),
+clustering and cores, cliques, coloring and covers, shortest paths (integer weights, or Dijkstra
+and Bellman–Ford on an attribute), distances, traversals and random walks, cycles and DAGs, flows
+and cuts, spanning trees, matchings and tours, spectral measures, statistics and link prediction,
 isomorphism and hashing, time-respecting paths, the layouts, and the operators that build a new
 graph (`subgraph`, `ego_graph`, `complement`, `reverse`, `line_graph`, `transitive_closure`,
 `transitive_reduction`). Required arguments:
@@ -181,7 +182,8 @@ graph (`subgraph`, `ego_graph`, `complement`, `reverse`, `line_graph`, `transiti
 |---|---|
 | `shortest_path`, `shortest_path_length`, `all_shortest_paths`, `bidirectional_dijkstra`, `has_path`, `dijkstra_path`, `dijkstra_path_length`, `bellman_ford_path` | `source`, `target` |
 | `k_shortest_paths` | `source`, `target`, `k` |
-| `single_source_shortest_path_length`, `bfs`, `dfs`, `bfs_edges` | `source` |
+| `bfs`, `dfs`, `bfs_edges` | `source` |
+| `single_source_shortest_path_length` | `node` |
 | `bfs_layers` | `sources` |
 | `descendants`, `ancestors` | `node` |
 | `dominator_tree` | `root` |
@@ -199,13 +201,19 @@ graph (`subgraph`, `ego_graph`, `complement`, `reverse`, `line_graph`, `transiti
 | `subgraph` | `nodes` |
 | `ego_graph` | `n` |
 
+Every optional Python argument is accepted under its Python name (for example `nstart` and
+`dangling` of `personalized_pagerank`, the sampled `k` and `seed` of `betweenness_centrality`,
+`v` of `eccentricity`), and the native test suite checks this against the Python stubs. The
+differences are structural: the graph argument is the request's `snapshot`;
+`is_isomorphic` takes the second graph as the snapshot handle `other` (Python's `b`);
 `kernighan_lin_bisection` takes the optional initial `side` (one half) instead of Python's
-`partition` pair. `transitive_closure` takes `reflexive` as in Python: `false` by default
-(self-loops at the nodes on cycles), `true` (at every node) or `null` (none); it is the one
-argument where an explicit `null` differs from a missing field (elsewhere `null` counts as
+`partition` pair; `generate`'s `complete_multipartite_graph` takes the list `sizes` instead of
+Python's positional sizes. `transitive_closure` takes `reflexive` as in Python: `false` by
+default (self-loops at the nodes on cycles), `true` (at every node) or `null` (none); it is the
+one argument where an explicit `null` differs from a missing field (elsewhere `null` counts as
 absent). `generate` builds the 38 graphs of the generator module (`karate_club_graph`,
-`barabasi_albert_graph`, `stochastic_block_model`, …) with the Python argument names; generated
-graphs are root snapshots of new lineages.
+`barabasi_albert_graph`, `stochastic_block_model`, `havel_hakimi_graph` with `degree_sequence`,
+…) with the Python argument names; generated graphs are root snapshots of new lineages.
 
 ## Limits
 
