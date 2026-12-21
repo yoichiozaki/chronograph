@@ -87,6 +87,8 @@ class Pickling(unittest.TestCase):
     def test_immutable_objects_copy_to_themselves(self) -> None:
         s = sample(directed=False)
         objects: list[object] = [s, cg.sssp(s, "a"), cg.connectivity(s), cg.diff(s, s)]
+        objects += [cg.strong_components(sample()), cg.triangles(s), cg.core_numbers(s), cg.max_flow(s, "a", "b")]
+        objects += [cg.pagerank_index(s), cg.local_index(s, lambda snapshot, node: len(node))]
         for obj in objects:
             with self.subTest(kind=type(obj).__name__):
                 self.assertIs(copy.copy(obj), obj)

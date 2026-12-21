@@ -253,6 +253,14 @@ impl PyLocalIndex {
         }
     }
 
+    fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __deepcopy__<'a>(slf: PyRef<'a, Self>, _memo: &Bound<'_, PyAny>) -> PyRef<'a, Self> {
+        slf
+    }
+
     fn __repr__(&self) -> String {
         format!(
             "LocalIndex(version_id='{}', radius={}, mode={:?})",
