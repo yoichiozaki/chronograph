@@ -170,6 +170,43 @@ class RunnerGate(unittest.TestCase):
         self.assertEqual(self.run_step(output, parse=verify.unittest_counts).status, "FAIL")
 
 
+class SiteTests(unittest.TestCase):
+    """The quick profile runs tests/site with the tool environment, gated like every unittest suite."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.tests = root / "tests" / "site" / "test_build_site.py"
+        for name, value in (("ROOT", root), ("EVIDENCE_ROOT", root / "evidence"), ("SITE_TESTS", self.tests)):
+            patcher = mock.patch.object(verify, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.runner = verify.Runner("selftest", dict(os.environ), "fixture")
+
+    def site_tests(self, body: str | None = None) -> verify.StepResult:
+        if body is not None:
+            self.tests.parent.mkdir(parents=True, exist_ok=True)
+            self.tests.write_text(f"import unittest\n\n\nclass T(unittest.TestCase):\n{body}", encoding="utf-8")
+        tools = mock.patch.object(verify, "tool_python", return_value=Path(sys.executable))
+        with tools, contextlib.redirect_stdout(io.StringIO()):
+            verify.site_tests(self.runner)
+        return self.runner.results[-1]
+
+    def test_absent_tests_are_skipped_with_the_reason(self) -> None:
+        step = self.site_tests()
+        self.assertEqual((step.status, step.mandatory), ("SKIPPED", False))
+        self.assertEqual(step.note, "tests/site/test_build_site.py does not exist in this checkout")
+
+    def test_tests_run_and_need_evidence(self) -> None:
+        step = self.site_tests("    def test_page(self) -> None:\n        pass\n")
+        self.assertEqual((step.status, step.counts.get("ran")), ("PASS", 1))
+        skipped = "    @unittest.skip('markdown is not installed')\n    def test_page(self) -> None:\n        pass\n"
+        self.assertEqual(self.site_tests(skipped).status, "INCOMPLETE")
+        failing = "    def test_page(self) -> None:\n        self.fail()\n"
+        self.assertEqual(self.site_tests(failing).status, "FAIL")
+
+
 REAL_ROOT = Path(__file__).resolve().parents[2]
 
 

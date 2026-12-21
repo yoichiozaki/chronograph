@@ -64,6 +64,9 @@ SKIP_DIRS = {"target", "__pycache__", ".mypy_cache", ".ruff_cache", ".pytest_cac
 PY_LINT_PATHS = ["python", "examples", "tests/python", "tests/scripts", "scripts"]
 # Self-tests of the verification and benchmark scripts (standard library only, no build needed).
 SCRIPT_TESTS = ROOT / "tests" / "scripts"
+# Tests of the documentation site generator (scripts/build_site.py); they need `markdown`, which
+# the pinned tool environment provides.
+SITE_TESTS = ROOT / "tests" / "site" / "test_build_site.py"
 
 
 @dataclass
@@ -491,6 +494,36 @@ def python_lint(r: Runner) -> None:
     r.run("ruff format --check", [py, "-m", "ruff", "format", "--check", *PY_LINT_PATHS])
 
 
+def site_tests(r: Runner) -> None:
+    """Runs the site generator's tests with the pinned tool environment (they need `markdown`)."""
+    name = "site build tests (tests/site, pinned tool environment)"
+    if not SITE_TESTS.exists():
+        r.skip(name, f"{SITE_TESTS.relative_to(ROOT).as_posix()} does not exist in this checkout", mandatory=False)
+        return
+    py = tool_python(r)
+    if py is None:
+        r.skip(name, "pinned tool environment unavailable", mandatory=True)
+        return
+    r.run(
+        name,
+        [
+            py,
+            "-I",
+            "-m",
+            "unittest",
+            "discover",
+            "-v",
+            "-s",
+            SITE_TESTS.parent,
+            "-t",
+            SITE_TESTS.parent,
+            "-p",
+            SITE_TESTS.name,
+        ],
+        parse=unittest_counts,
+    )
+
+
 MARKDOWN_PAGES = (
     "README.md",
     "CHANGELOG.md",
@@ -614,6 +647,7 @@ def profile_quick(r: Runner) -> None:
         expect=lambda out: None if "Some(13)" in out else "unexpected example output",
     )
     python_lint(r)
+    site_tests(r)
     r.run(
         "script self-tests (tests/scripts: benchmark reports, verification gates)",
         [sys.executable, "-I", "-m", "unittest", "discover", "-s", SCRIPT_TESTS, "-t", SCRIPT_TESTS],

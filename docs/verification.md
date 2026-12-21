@@ -36,7 +36,9 @@ so its output-only `serde_json` dependency never enters the lockfile shipped in 
 distribution) and for the GPU kernels, a third workspace (`crates/chronograph-gpu`, own
 `Cargo.lock`; its tests name the adapter they ran on or skip without one); the Rust Tokyo example; `ruff check` and `ruff format --check` (pinned in
 `requirements-dev.txt`); the self-tests of the benchmark and verification scripts
-(`tests/scripts`, standard library only); documentation links; the license metadata (MIT OR
+(`tests/scripts`, standard library only); the tests of the documentation site generator
+(`tests/site/test_build_site.py`, run with the pinned tool environment because they need
+`markdown`); documentation links; the license metadata (MIT OR
 Apache-2.0 in every Cargo manifest and in `pyproject.toml`, license files present);
 `THIRD-PARTY-NOTICES.txt` against Cargo.lock (`scripts/third_party_notices.py --check`); the
 acceptance oracle.
