@@ -171,17 +171,18 @@ impl Graph {
     /// * anything else: [`Conflict::Edge`].
     ///
     /// The result must also be a valid graph: an edge the change adds or keeps needs both
-    /// endpoints ([`Conflict::MissingEndpoint`]), and a node the change removes must not keep
-    /// edges the change does not remove ([`Conflict::NodeInUse`]). Attribute changes follow the
-    /// same rule per attribute ([`Conflict::Attribute`]); an attribute the change sets needs its
-    /// node or edge to exist afterwards ([`Conflict::MissingAttributeTarget`]), and a node or
-    /// edge the change removes must not lose attributes the change does not remove
-    /// ([`Conflict::AttributesInUse`]: one side edited what the other deleted). Every conflict
-    /// is collected before anything is modified: either every change is applied or, with any
-    /// conflict, nothing is and [`Error::MergeConflict`] lists all conflicts. Applying the same
-    /// change set twice is a no-op the second time. A change set that names a node, an edge or
-    /// an attribute twice fails with `DuplicateNode` / `DuplicateEdge` / `DuplicateAttribute`,
-    /// an empty node ID with `EmptyNodeId`.
+    /// endpoints (one [`Conflict::MissingEndpoint`] per missing endpoint), and a node the change
+    /// removes must not keep edges the change does not remove ([`Conflict::NodeInUse`]).
+    /// Attribute changes follow the same rule per attribute ([`Conflict::Attribute`]); an
+    /// attribute the change sets needs its node or edge to exist afterwards
+    /// ([`Conflict::MissingAttributeTarget`]), and a node or edge the change removes must not lose
+    /// attributes the change does not remove ([`Conflict::AttributesInUse`]: one side edited what
+    /// the other deleted; a node can be in use both ways). Every conflict is collected before
+    /// anything is modified: either every change is applied or, with any conflict, nothing is and
+    /// [`Error::MergeConflict`] lists all conflicts. Applying the same change set twice is a
+    /// no-op the second time. A change set that names a node, an edge or an attribute twice
+    /// fails with `DuplicateNode` / `DuplicateEdge` / `DuplicateAttribute`, an empty node ID with
+    /// `EmptyNodeId`.
     ///
     /// ```
     /// use chronograph_core::{Graph, diff};
@@ -319,12 +320,18 @@ impl Graph {
             }
             if after.is_some() {
                 kept.insert(key(u, v));
-                if let Some(node) = [u, v].into_iter().find(|n| !exists_after(n)) {
+                // Every distinct missing endpoint is its own conflict (a self-loop's once).
+                let ends: &[&str] = if u == v { &[u] } else { &[u, v] };
+                let mut missing = false;
+                for &node in ends.iter().filter(|n| !exists_after(n)) {
                     conflicts.push(Conflict::MissingEndpoint {
                         u: u.to_string(),
                         v: v.to_string(),
                         node: node.to_string(),
                     });
+                    missing = true;
+                }
+                if missing {
                     continue;
                 }
             }
@@ -485,19 +492,23 @@ impl Graph {
                         .collect()
                 })
                 .unwrap_or_default();
+            // Incident edges and attributes the change keeps are independent reasons not to remove
+            // the node; each is reported.
+            if remaining.is_empty() && lost.is_empty() {
+                remove_nodes.push(&**n);
+            }
             if !remaining.is_empty() {
                 conflicts.push(Conflict::NodeInUse {
                     node: n.to_string(),
                     edges: remaining.into_iter().collect(),
                 });
-            } else if !lost.is_empty() {
+            }
+            if !lost.is_empty() {
                 conflicts.push(Conflict::AttributesInUse {
                     u: n.to_string(),
                     v: None,
                     keys: lost,
                 });
-            } else {
-                remove_nodes.push(&**n);
             }
         }
         if !conflicts.is_empty() {

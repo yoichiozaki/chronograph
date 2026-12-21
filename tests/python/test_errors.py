@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import functools
 import itertools
 import pickle
 import unittest
@@ -111,6 +112,23 @@ class Hierarchy(unittest.TestCase):
                     self.assertEqual(getattr(exc, attr), value)
                 self.assertTrue(str(exc))
         self.assertTrue(cg.diff(base, g.commit()).is_empty)
+
+    def test_node_batches_report_the_first_invalid_id_in_input_order(self) -> None:
+        g = cg.Graph()
+        g.add_node("x")
+        base = g.commit()
+        g.add_node("pending")
+        cases: list[tuple[list[str], type[BaseException]]] = [
+            (["x", ""], cg.NodeExistsError),
+            (["x", "a", "a"], cg.NodeExistsError),
+            (["x", "x"], cg.NodeExistsError),
+            (["a", "a", "x"], cg.DuplicateNodeError),
+            (["a", "", "a"], cg.InvalidNodeIdError),
+        ]
+        for ids, cls in cases:
+            with self.subTest(ids=ids):
+                self.assertIs(type(raised(functools.partial(g.add_nodes, ids))), cls)
+        self.assertEqual(cg.diff(base, g.commit()).added_nodes, ["pending"])
 
     def test_source_missing_and_lineage_errors_from_index_moves(self) -> None:
         base = tokyo()

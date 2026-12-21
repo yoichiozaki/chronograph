@@ -2,7 +2,7 @@
 
 ## Release status and licensing
 
-Chronograph 0.3 is **unreleased**: nothing is published to PyPI or crates.io yet, and builds come
+Chronograph 0.4 is **unreleased**: nothing is published to PyPI or crates.io yet, and builds come
 from this repository. It is licensed under **MIT OR Apache-2.0** at your option
 ([LICENSE-MIT](../LICENSE-MIT), [LICENSE-APACHE](../LICENSE-APACHE)), commercial use included; the
 wheels also carry the notices of the Rust code compiled into them
@@ -31,14 +31,16 @@ The following are **public API** and follow the policy above:
   in a minor release; existing keys keep their meaning), keyword-argument names and literal values
   (`"conservative"`, `"dynamic"`, `"forward"`, `"reverse"`, the modes).
 - Rust: every item exported from the `chronograph_core` crate root. Public enums and structs
-  marked `#[non_exhaustive]` (`Error`, `Conflict`, `SsspStats`, `ConnectivityStats`,
-  `StrongStats`, `TriangleStats`, `CoreStats`, `FlowStats`, `SsspOptions`, `ConnectivityOptions`,
-  `PageRankOptions`) may gain variants or fields in a minor release.
+  marked `#[non_exhaustive]` may gain variants or fields in a minor release; the attribute in the
+  [API docs](https://yoichiozaki.github.io/chronograph/rustdoc/chronograph_core/index.html) is
+  the reference. At 0.4 these are `Error`, `ErrorKind`, `AttrTarget`, `Conflict`, `SsspStats`,
+  `ConnectivityStats`, `StrongStats`, `TriangleStats`, `CoreStats`, `FlowStats`,
+  `PageRankStats`, `LocalStats`, `SsspOptions`, `ConnectivityOptions` and `PageRankOptions`.
 - Results: values, the determinism rules (ID order, tie breaking, lexicographically smallest
   topological order, unique spanning forest) and therefore every reported order, witness path and
   component list for a given version and index history.
-- The [snapshot format](format.md): version 1 stays readable by every future release, and the
-  bytes produced for a given content never change within a format version.
+- The [snapshot format](format.md): versions 1 and 2 stay readable by every future release, and
+  the bytes produced for a given content never change within a format version.
 
 **Not covered** (may change in any release): `repr()` strings and `Display` texts of errors
 (match on exception classes and attributes, not on messages), the format of `version_id` strings

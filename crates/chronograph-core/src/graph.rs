@@ -20,7 +20,7 @@ use crate::sha256::{Sha256, hex};
 use crate::symbols::{Handle, MAX_HANDLES, NamesView};
 use crate::version::{
     CommitDelta, EdgeAttrChange, EdgeChange, Lineage, NodeAttrChange, NodeChange, VersionId,
-    VersionMeta, descendant_path,
+    VersionMeta, is_descendant,
 };
 
 /// Adjacency entry: neighbor handle plus weight, packed into 12 bytes.
@@ -57,26 +57,36 @@ enum NeighborOrder {
 /// Position (in input order) of the first key equal to an earlier key, if any. Sorting instead
 /// of hashing keeps this linear (radix sort) with no input-dependent hash collisions.
 fn first_duplicate(keys: impl Iterator<Item = (Handle, Handle)>) -> Option<usize> {
-    let mut tagged: Vec<(u64, u32)> = keys
-        .enumerate()
-        .map(|(i, (a, b))| ((u64::from(a) << 32) | u64::from(b), i as u32))
-        .collect();
+    let mut tagged = tag_positions(keys.enumerate());
     radix_sort(&mut tagged);
-    tagged
+    earliest_repeat(&tagged)
+}
+
+/// Each key packed into a `u64`, tagged with its input position. Positions are full `usize`s:
+/// a batch can hold more than 2^32 edges.
+fn tag_positions(keys: impl Iterator<Item = (usize, (Handle, Handle))>) -> Vec<(u64, usize)> {
+    keys.map(|(i, (a, b))| ((u64::from(a) << 32) | u64::from(b), i))
+        .collect()
+}
+
+/// The position of the earliest repeat in tagged keys sorted by key, with equal keys in
+/// position order.
+fn earliest_repeat(sorted: &[(u64, usize)]) -> Option<usize> {
+    sorted
         .windows(2)
         .filter(|w| w[0].0 == w[1].0)
-        .map(|w| w[1].1 as usize)
+        .map(|w| w[1].1)
         .min()
 }
 
 /// Stable LSD radix sort by the `u64` key (16-bit digits; digits equal across all keys are
 /// skipped). Small inputs use a comparison sort. Equal keys keep their input order.
-fn radix_sort(items: &mut Vec<(u64, u32)>) {
+fn radix_sort(items: &mut Vec<(u64, usize)>) {
     if items.len() < 4096 {
         items.sort_unstable();
         return;
     }
-    let mut buffer = vec![(0u64, 0u32); items.len()];
+    let mut buffer = vec![(0u64, 0usize); items.len()];
     let (mut low, mut high) = (u64::MAX, 0u64);
     for &(k, _) in items.iter() {
         low &= k;
@@ -108,6 +118,22 @@ fn radix_sort(items: &mut Vec<(u64, u32)>) {
 fn empty_bucket() -> Bucket {
     static EMPTY: OnceLock<Bucket> = OnceLock::new();
     EMPTY.get_or_init(|| Arc::from(Vec::new())).clone()
+}
+
+/// New nodes of an empty version are built bottom-up in one dense pass only when their largest
+/// handle is below `DENSE_BUILD_FACTOR` times their number, so the pass stays proportional to the
+/// batch; sparser batches are inserted by path copying.
+const DENSE_BUILD_FACTOR: usize = 4;
+
+/// Most nodes one version can hold. A lineage interns up to `MAX_HANDLES` (`2^32 − 1`) distinct
+/// IDs, but the snapshot format stores fewer than `2^32 − 1` nodes, so that every version can be
+/// serialized and read back.
+pub(crate) const MAX_LIVE_NODES: usize = MAX_HANDLES - 1;
+
+/// Whether a version holding `live` nodes can take `more` (the limit shared by edits and the
+/// snapshot decoder).
+pub(crate) fn live_nodes_fit(live: usize, more: usize) -> bool {
+    live.checked_add(more).is_some_and(|n| n <= MAX_LIVE_NODES)
 }
 
 /// Per-node storage. `inc` is unused (always empty) for undirected graphs.
@@ -229,12 +255,46 @@ impl GraphState {
 pub struct StorageStats {
     /// Shared trie nodes copied by path copying.
     pub trie_nodes_copied: u64,
-    /// Trie nodes allocated for previously empty regions.
+    /// Trie nodes allocated for previously empty regions, including the new roots of a trie
+    /// that grows a level.
     pub trie_nodes_created: u64,
     /// Adjacency buckets rebuilt (each rebuild allocates one bucket of the node's degree).
     pub buckets_rebuilt: u64,
     /// Adjacency entries written into rebuilt buckets.
     pub bucket_entries_written: u64,
+}
+
+/// Work counters for internal tests, per thread (so concurrently running tests do not mix).
+#[cfg(test)]
+pub(crate) mod work {
+    use std::cell::Cell;
+    use std::thread::LocalKey;
+
+    thread_local! {
+        /// Entries written into rebuilt edge-attribute buckets.
+        pub(crate) static EDGE_ATTR_ENTRIES_WRITTEN: Cell<usize> = const { Cell::new(0) };
+        /// Slots of the dense arrays that bulk node insertions build tries from.
+        pub(crate) static DENSE_NODE_SLOTS: Cell<usize> = const { Cell::new(0) };
+        /// Pending-change entries a transaction moved into its workspace's pending set.
+        pub(crate) static PENDING_ENTRIES_MOVED: Cell<usize> = const { Cell::new(0) };
+        /// Sorted node lists built for reads (`Snapshot::sorted_handles`).
+        pub(crate) static SORTED_NODE_LISTS: Cell<usize> = const { Cell::new(0) };
+        /// Parallel-edge records decoded.
+        pub(crate) static RECORD_DECODES: Cell<usize> = const { Cell::new(0) };
+        /// Version metadata collected into history paths.
+        pub(crate) static PATH_ENTRIES: Cell<usize> = const { Cell::new(0) };
+        /// Persistent-vector iterators created (each allocates its traversal stack).
+        pub(crate) static PVEC_ITERATORS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn add(counter: &'static LocalKey<Cell<usize>>, n: usize) {
+        counter.with(|c| c.set(c.get() + n));
+    }
+
+    /// The counter's value since the last call, resetting it.
+    pub(crate) fn take(counter: &'static LocalKey<Cell<usize>>) -> usize {
+        counter.with(|c| c.replace(0))
+    }
 }
 
 /// Key of a node attribute change.
@@ -245,7 +305,7 @@ type EdgeAttrKey = ((Handle, Handle), Arc<str>);
 type AttrSpan = (Option<Value>, Option<Value>);
 
 /// Normalized pending changes: first `before`, last `after` per key.
-#[derive(Default, Clone)]
+#[derive(Default)]
 struct Pending {
     nodes: HashMap<Handle, (bool, bool)>,
     edges: HashMap<(Handle, Handle), (Option<u64>, Option<u64>)>,
@@ -283,6 +343,28 @@ impl Pending {
             None => {
                 self.edge_attrs.insert(key, (before, after));
             }
+        }
+    }
+
+    /// Records the changes of `later`, which were made after the ones recorded here (first
+    /// `before`, last `after` per key). `O(entries of later)`.
+    fn absorb(&mut self, later: Pending) {
+        #[cfg(test)]
+        work::add(
+            &work::PENDING_ENTRIES_MOVED,
+            later.nodes.len() + later.edges.len() + later.node_attrs.len() + later.edge_attrs.len(),
+        );
+        for (h, (before, after)) in later.nodes {
+            self.node(h, before, after);
+        }
+        for (key, (before, after)) in later.edges {
+            self.edge(key, before, after);
+        }
+        for (key, (before, after)) in later.node_attrs {
+            self.node_attr(key, before, after);
+        }
+        for (key, (before, after)) in later.edge_attrs {
+            self.edge_attr(key, before, after);
         }
     }
 
@@ -535,18 +617,21 @@ impl Graph {
     }
 
     /// Runs `f`; if it fails, the working state, pending changes and counters are restored to
-    /// what they were before (an all-or-nothing composite edit). Costs one clone of the pending
-    /// change set; the persistent graph state itself is shared, not copied.
+    /// what they were before (an all-or-nothing composite edit). The persistent graph state is
+    /// shared, not copied, and `f` records its changes into a fresh pending set that is merged
+    /// into the workspace's on success, so the cost is proportional to the keys `f` touches,
+    /// not to the pending changes accumulated before.
     pub(crate) fn transaction<T>(&mut self, f: impl FnOnce(&mut Graph) -> Result<T>) -> Result<T> {
-        let saved = (
-            self.state.clone(),
-            self.pending.clone(),
-            self.dirty,
-            self.storage,
-        );
+        let saved = (self.state.clone(), self.dirty, self.storage);
+        let outer = self.pending.as_mut().map(std::mem::take);
         let out = f(self);
         if out.is_err() {
-            (self.state, self.pending, self.dirty, self.storage) = saved;
+            (self.state, self.dirty, self.storage) = saved;
+            self.pending = outer;
+        } else if let Some(mut outer) = outer {
+            let inner = self.pending.take().expect("edits keep the pending set");
+            outer.absorb(inner);
+            self.pending = Some(outer);
         }
         out
     }
@@ -613,29 +698,47 @@ impl Graph {
         self.storage.trie_nodes_created += copies.created;
     }
 
-    /// Stores the attributes of the edge with canonical key `edge` (an empty map or `None`
-    /// removes the entry). Rebuilds the owner's attribute bucket (`O(entries of the owner)`).
-    fn write_edge_attrs(&mut self, edge: (Handle, Handle), attrs: Option<Arc<Attrs>>) {
-        let attrs = attrs.filter(|a| !a.is_empty());
-        let mut entries: Vec<(Handle, Arc<Attrs>)> = self
+    /// Stores the attributes of edges whose canonical keys start with `owner`: `changes` holds
+    /// `(second handle, attributes)` sorted by handle, an empty map or `None` removing the
+    /// entry. The owner's attribute bucket is rebuilt at most once, in `O(entries of the owner +
+    /// changes)`, and every untouched map stays shared.
+    fn write_edge_attrs_of(&mut self, owner: Handle, changes: &[(Handle, Option<Arc<Attrs>>)]) {
+        debug_assert!(changes.windows(2).all(|w| w[0].0 < w[1].0));
+        let mut rest: &[(Handle, Arc<Attrs>)] = self
             .state
             .edge_attrs
-            .get(edge.0 as usize)
+            .get(owner as usize)
             .and_then(Option::as_ref)
-            .map_or_else(Vec::new, |b| b.to_vec());
-        match (entries.binary_search_by_key(&edge.1, |e| e.0), attrs) {
-            (Ok(i), Some(a)) => entries[i].1 = a,
-            (Ok(i), None) => {
-                entries.remove(i);
+            .map_or(&[], |b| b);
+        let mut merged: Vec<(Handle, Arc<Attrs>)> = Vec::with_capacity(rest.len() + changes.len());
+        let mut changed = false;
+        for (second, attrs) in changes {
+            let before = rest.partition_point(|e| e.0 < *second);
+            merged.extend_from_slice(&rest[..before]);
+            rest = &rest[before..];
+            let present = rest.first().is_some_and(|e| e.0 == *second);
+            if present {
+                rest = &rest[1..];
             }
-            (Err(i), Some(a)) => entries.insert(i, (edge.1, a)),
-            (Err(_), None) => return,
+            match attrs.as_ref().filter(|a| !a.is_empty()) {
+                Some(a) => {
+                    merged.push((*second, a.clone()));
+                    changed = true;
+                }
+                None => changed |= present,
+            }
         }
-        let bucket = (!entries.is_empty()).then(|| EdgeAttrBucket::from(entries));
+        if !changed {
+            return;
+        }
+        merged.extend_from_slice(rest);
+        #[cfg(test)]
+        work::add(&work::EDGE_ATTR_ENTRIES_WRITTEN, merged.len());
+        let bucket = (!merged.is_empty()).then(|| EdgeAttrBucket::from(merged));
         let mut copies = CopyStats::default();
         self.state
             .edge_attrs
-            .set(edge.0 as usize, bucket, &mut copies);
+            .set(owner as usize, bucket, &mut copies);
         self.storage.trie_nodes_copied += copies.copied;
         self.storage.trie_nodes_created += copies.created;
     }
@@ -650,13 +753,26 @@ impl Graph {
         }
     }
 
-    /// Removes every attribute of the edge with canonical key `edge`, recording each removal.
-    fn drop_edge_attrs(&mut self, edge: (Handle, Handle)) {
-        if let Some(map) = self.state.edge_attr_map(edge).cloned() {
+    /// Removes every attribute of the edges with the (distinct) canonical keys `edges`,
+    /// recording each removal. Each owner's attribute bucket is rebuilt once.
+    fn drop_edge_attrs(&mut self, edges: impl IntoIterator<Item = (Handle, Handle)>) {
+        if self.state.edge_attrs.len() == 0 {
+            return;
+        }
+        let mut doomed: Vec<((Handle, Handle), Arc<Attrs>)> = edges
+            .into_iter()
+            .filter_map(|e| Some((e, self.state.edge_attr_map(e)?.clone())))
+            .collect();
+        doomed.sort_unstable_by_key(|d| d.0);
+        for (edge, map) in &doomed {
             for (k, v) in map.iter() {
-                self.note_edge_attr(edge, k.clone(), Some(v.clone()), None);
+                self.note_edge_attr(*edge, k.clone(), Some(v.clone()), None);
             }
-            self.write_edge_attrs(edge, None);
+        }
+        for group in doomed.chunk_by(|a, b| a.0.0 == b.0.0) {
+            let removals: Vec<(Handle, Option<Arc<Attrs>>)> =
+                group.iter().map(|(e, _)| (e.1, None)).collect();
+            self.write_edge_attrs_of(group[0].0.0, &removals);
         }
     }
 
@@ -788,61 +904,61 @@ impl Graph {
         self.add_nodes([id])
     }
 
-    /// Adds nodes atomically: either every node is added or none is (duplicates within the
-    /// batch, empty IDs and existing nodes are rejected before any change).
+    /// Adds nodes atomically: either every node is added or none is. Empty IDs, existing nodes
+    /// and repeats of an earlier ID of the batch are rejected before any change; the error
+    /// reported is the first one in input order (`EmptyNodeId`, `NodeExists`, `DuplicateNode`).
+    ///
+    /// Like every batch method, it converts each ID with `AsRef::as_ref` exactly once, before
+    /// the lineage's symbol table is locked, so a conversion may read snapshots of the lineage.
     pub fn add_nodes<I, S>(&mut self, ids: I) -> Result<()>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        let ids: Vec<S> = ids.into_iter().collect();
+        let owned: Vec<S> = ids.into_iter().collect();
+        // Every ID is converted once, before the symbol table is locked (a conversion may read
+        // snapshots of this lineage), and that one result is validated and interned.
+        let ids: Vec<&str> = owned.iter().map(AsRef::as_ref).collect();
         if ids.is_empty() {
             return Ok(());
         }
+        let known = self.lineage.symbols.lookup_many(&ids);
+        // One pass in input order, so the first invalid ID decides the error.
         let mut seen: HashSet<&str> = HashSet::with_capacity(ids.len());
-        for id in &ids {
-            let id = id.as_ref();
+        let mut fresh = 0usize;
+        for (&id, h) in ids.iter().zip(&known) {
             if id.is_empty() {
                 return Err(Error::EmptyNodeId);
+            }
+            if h.is_some_and(|h| self.state.contains(h)) {
+                return Err(Error::NodeExists(id.into()));
             }
             if !seen.insert(id) {
                 return Err(Error::DuplicateNode(id.into()));
             }
+            fresh += usize::from(h.is_none());
         }
         drop(seen);
-        let known = self
-            .lineage
-            .symbols
-            .lookup_many(ids.iter().map(AsRef::as_ref));
-        let mut fresh = 0usize;
-        for (id, h) in ids.iter().zip(&known) {
-            match h {
-                Some(h) if self.state.contains(*h) => {
-                    return Err(Error::NodeExists(id.as_ref().into()));
-                }
-                Some(_) => {}
-                None => fresh += 1,
-            }
-        }
-        if self.lineage.symbols.len().saturating_add(fresh) > MAX_HANDLES {
+        if !live_nodes_fit(self.state.nodes.len(), ids.len())
+            || self.lineage.symbols.len().saturating_add(fresh) > MAX_HANDLES
+        {
             return Err(Error::CapacityExceeded);
         }
-        let handles = self
-            .lineage
-            .symbols
-            .intern_many(ids.iter().map(AsRef::as_ref))?;
-        if self.state.nodes.len() == 0 {
+        let handles = self.lineage.symbols.intern_many(&ids)?;
+        // Slots a bottom-up build would cover: up to the largest new handle. Handles are
+        // lineage-wide, so a few new nodes can have large handles (for example on a branch of an
+        // empty root after siblings interned many IDs); those are inserted by path copying.
+        let span = handles.iter().map(|&h| h as usize + 1).max().unwrap_or(0);
+        if self.state.nodes.len() == 0 && handles.len().saturating_mul(DENSE_BUILD_FACTOR) >= span {
             // Bulk load into an empty version: build the trie bottom-up in one pass.
-            let bound = self
-                .state
-                .bound
-                .max(handles.iter().map(|&h| h as usize + 1).max().unwrap_or(0));
-            let mut dense: Vec<Option<NodeEntry>> = vec![None; bound];
+            let mut dense: Vec<Option<NodeEntry>> = vec![None; span];
+            #[cfg(test)]
+            work::add(&work::DENSE_NODE_SLOTS, span);
             for &h in &handles {
                 dense[h as usize] = Some(NodeEntry::empty());
             }
             self.state.nodes = PVec::from_dense(&dense);
-            self.state.bound = bound;
+            self.state.bound = self.state.bound.max(span);
             self.storage.trie_nodes_created += self.state.nodes.node_count();
             for &h in &handles {
                 self.note_node(h, false, true);
@@ -864,30 +980,28 @@ impl Graph {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        let ids: Vec<S> = ids.into_iter().collect();
-        let known = self
-            .lineage
-            .symbols
-            .lookup_many(ids.iter().map(AsRef::as_ref));
+        let owned: Vec<S> = ids.into_iter().collect();
+        let ids: Vec<&str> = owned.iter().map(AsRef::as_ref).collect();
+        let known = self.lineage.symbols.lookup_many(&ids);
         let mut handles = Vec::with_capacity(ids.len());
         let mut first_error = None;
-        for (id, h) in ids.iter().zip(&known) {
+        for (&id, h) in ids.iter().zip(&known) {
             match h.filter(|&h| self.state.contains(h)) {
                 Some(h) => handles.push(h),
                 None => {
-                    first_error = Some(Error::NodeNotFound(id.as_ref().into()));
+                    first_error = Some(Error::NodeNotFound(id.into()));
                     break;
                 }
             }
         }
         if let Some(d) = first_duplicate(handles.iter().map(|&h| (h, 0))) {
-            return Err(Error::DuplicateNode(ids[d].as_ref().into()));
+            return Err(Error::DuplicateNode(ids[d].into()));
         }
         if let Some(e) = first_error {
             return Err(e);
         }
-        for id in &ids {
-            self.remove_node(id.as_ref())
+        for id in ids {
+            self.remove_node(id)
                 .expect("validated node removal cannot fail");
         }
         Ok(())
@@ -902,17 +1016,22 @@ impl Graph {
         S: AsRef<str>,
     {
         self.require_simple()?;
-        let edges: Vec<(S, S)> = edges.into_iter().collect();
-        let resolved =
-            self.resolve_existing_edges(edges.iter().map(|(u, v)| (u.as_ref(), v.as_ref())))?;
+        let owned: Vec<(S, S)> = edges.into_iter().collect();
+        let edges: Vec<(&str, &str)> = owned
+            .iter()
+            .map(|(u, v)| (u.as_ref(), v.as_ref()))
+            .collect();
+        let resolved = self.resolve_existing_edges(&edges)?;
         let names = self.lineage.symbols.view();
+        let mut keys = Vec::with_capacity(resolved.len());
         for (hu, hv, w) in resolved {
             self.unlink(hu, hv, &names);
             self.state.edge_count -= 1;
             let key = self.key(hu, hv);
-            self.drop_edge_attrs(key);
             self.note_edge(key, Some(w), None);
+            keys.push(key);
         }
+        self.drop_edge_attrs(keys);
         Ok(())
     }
 
@@ -924,11 +1043,14 @@ impl Graph {
         S: AsRef<str>,
     {
         self.require_simple()?;
-        let edges: Vec<(S, S, u64)> = edges.into_iter().collect();
-        let resolved =
-            self.resolve_existing_edges(edges.iter().map(|(u, v, _)| (u.as_ref(), v.as_ref())))?;
+        let owned: Vec<(S, S, u64)> = edges.into_iter().collect();
+        let edges: Vec<(&str, &str)> = owned
+            .iter()
+            .map(|(u, v, _)| (u.as_ref(), v.as_ref()))
+            .collect();
+        let resolved = self.resolve_existing_edges(&edges)?;
         let names = self.lineage.symbols.view();
-        for ((hu, hv, old), (_, _, weight)) in resolved.into_iter().zip(&edges) {
+        for ((hu, hv, old), (_, _, weight)) in resolved.into_iter().zip(&owned) {
             self.reweigh(hu, hv, *weight, &names);
             let key = self.key(hu, hv);
             self.note_edge(key, Some(old), Some(*weight));
@@ -939,19 +1061,14 @@ impl Graph {
     /// Resolves a batch of existing edges to `(u, v, current weight)`, reporting the first
     /// error in input order (unknown endpoint, missing edge, then a duplicate of an earlier
     /// edge).
-    fn resolve_existing_edges<'a>(
-        &self,
-        edges: impl Iterator<Item = (&'a str, &'a str)> + Clone,
-    ) -> Result<Vec<(Handle, Handle, u64)>> {
+    fn resolve_existing_edges(&self, edges: &[(&str, &str)]) -> Result<Vec<(Handle, Handle, u64)>> {
         let names = self.lineage.symbols.view();
-        let known = self
-            .lineage
-            .symbols
-            .lookup_many(edges.clone().flat_map(|(u, v)| [u, v]));
+        let ends: Vec<&str> = edges.iter().flat_map(|&(u, v)| [u, v]).collect();
+        let known = self.lineage.symbols.lookup_many(&ends);
         let present = |h: &Option<Handle>| h.filter(|&h| self.state.contains(h));
         let mut resolved = Vec::new();
         let mut first_error = None;
-        for (i, (u, v)) in edges.clone().enumerate() {
+        for (i, &(u, v)) in edges.iter().enumerate() {
             let (Some(hu), Some(hv)) = (present(&known[2 * i]), present(&known[2 * i + 1])) else {
                 let missing = if present(&known[2 * i]).is_none() {
                     u
@@ -970,10 +1087,7 @@ impl Graph {
             }
         }
         if let Some(d) = first_duplicate(resolved.iter().map(|&(u, v, _)| self.key(u, v))) {
-            let (u, v) = edges
-                .clone()
-                .nth(d)
-                .expect("duplicate position is in range");
+            let (u, v) = edges[d];
             return Err(Error::DuplicateEdge(u.into(), v.into()));
         }
         match first_error {
@@ -988,27 +1102,27 @@ impl Graph {
         let h = self.resolve(id)?;
         let names = self.lineage.symbols.view();
         let entry = self.state.entry(h).cloned().expect("resolved node present");
-        let mut removed = 0usize;
+        let mut keys = Vec::with_capacity(entry.out.len() + entry.inc.len());
         for a in entry.out.iter() {
             if a.node != h {
                 let incoming = self.lineage.directed;
                 self.bucket_remove(a.node, h, incoming, &names);
             }
             let key = self.key(h, a.node);
-            self.drop_edge_attrs(key);
             self.note_edge(key, Some(a.weight()), None);
-            removed += 1;
+            keys.push(key);
         }
         if self.lineage.directed {
             for a in entry.inc.iter() {
                 if a.node != h {
                     self.bucket_remove(a.node, h, false, &names);
-                    self.drop_edge_attrs((a.node, h));
                     self.note_edge((a.node, h), Some(a.weight()), None);
-                    removed += 1;
+                    keys.push((a.node, h));
                 }
             }
         }
+        let removed = keys.len();
+        self.drop_edge_attrs(keys);
         self.drop_node_attrs(h);
         let mut copies = CopyStats::default();
         self.state.nodes.set(h as usize, None, &mut copies);
@@ -1044,41 +1158,44 @@ impl Graph {
         S: AsRef<str>,
     {
         self.require_simple()?;
-        let edges: Vec<(S, S, u64)> = edges.into_iter().collect();
-        if edges.is_empty() {
+        let owned: Vec<(S, S, u64)> = edges.into_iter().collect();
+        if owned.is_empty() {
             return Ok(());
         }
+        // Endpoints are converted once, before the symbol table is locked.
+        let edges: Vec<(&str, &str, u64)> = owned
+            .iter()
+            .map(|(u, v, w)| (u.as_ref(), v.as_ref(), *w))
+            .collect();
         let names = self.lineage.symbols.view();
-        let known = self
-            .lineage
-            .symbols
-            .lookup_many(edges.iter().flat_map(|(u, v, _)| [u.as_ref(), v.as_ref()]));
+        let ends: Vec<&str> = edges.iter().flat_map(|&(u, v, _)| [u, v]).collect();
+        let known = self.lineage.symbols.lookup_many(&ends);
         let present = |h: &Option<Handle>| h.filter(|&h| self.state.contains(h));
         // Without any edge in the version, no edge can already exist.
         let check_existing = self.state.edge_count > 0;
         let mut resolved: Vec<(Handle, Handle, u64)> = Vec::with_capacity(edges.len());
         let mut first_error = None;
-        for (i, (u, v, w)) in edges.iter().enumerate() {
+        for (i, &(u, v, w)) in edges.iter().enumerate() {
             let (Some(hu), Some(hv)) = (present(&known[2 * i]), present(&known[2 * i + 1])) else {
                 let missing = if present(&known[2 * i]).is_none() {
                     u
                 } else {
                     v
                 };
-                first_error = Some(Error::NodeNotFound(missing.as_ref().into()));
+                first_error = Some(Error::NodeNotFound(missing.into()));
                 break;
             };
             if check_existing && self.state.edge_weight(hu, hv, &names).is_some() {
-                first_error = Some(Error::EdgeExists(u.as_ref().into(), v.as_ref().into()));
+                first_error = Some(Error::EdgeExists(u.into(), v.into()));
                 break;
             }
-            resolved.push((hu, hv, *w));
+            resolved.push((hu, hv, w));
         }
         drop(known);
         // A duplicate among the edges before the first other error comes earlier in input order.
         if let Some(d) = first_duplicate(resolved.iter().map(|&(u, v, _)| self.key(u, v))) {
-            let (u, v, _) = &edges[d];
-            return Err(Error::DuplicateEdge(u.as_ref().into(), v.as_ref().into()));
+            let (u, v, _) = edges[d];
+            return Err(Error::DuplicateEdge(u.into(), v.into()));
         }
         if let Some(e) = first_error {
             return Err(e);
@@ -1231,7 +1348,7 @@ impl Graph {
         self.unlink(hu, hv, &names);
         self.state.edge_count -= 1;
         let key = self.key(hu, hv);
-        self.drop_edge_attrs(key);
+        self.drop_edge_attrs([key]);
         self.note_edge(key, Some(w), None);
         Ok(())
     }
@@ -1263,16 +1380,34 @@ impl Graph {
     }
 
     /// Adds an isolated node with attributes, atomically (the rules of [`Graph::add_node`] and
-    /// [`Graph::set_node_attrs`]).
+    /// [`Graph::set_node_attrs`]). The ID and the attributes are validated before the ID is
+    /// interned, so a rejected node takes up no handle in the lineage.
     pub fn add_node_with_attrs<I, K>(&mut self, id: &str, attrs: I) -> Result<()>
     where
         I: IntoIterator<Item = (K, Value)>,
         K: AsRef<str>,
     {
-        let attrs: Vec<(K, Value)> = attrs.into_iter().collect();
+        let owned: Vec<(K, Value)> = attrs.into_iter().collect();
+        let attrs: Vec<(&str, &Value)> = owned.iter().map(|(k, v)| (k.as_ref(), v)).collect();
+        if id.is_empty() {
+            return Err(Error::EmptyNodeId);
+        }
+        if self.has_node(id) {
+            return Err(Error::NodeExists(id.into()));
+        }
+        let mut seen: HashSet<&str> = HashSet::with_capacity(attrs.len());
+        for &(key, value) in &attrs {
+            check_value(value)?;
+            if !seen.insert(key) {
+                return Err(Error::DuplicateAttribute {
+                    target: node_target(id),
+                    key: key.into(),
+                });
+            }
+        }
         self.transaction(|g| {
             g.add_node(id)?;
-            g.set_node_attrs(attrs.iter().map(|(k, v)| (id, k.as_ref(), v.clone())))
+            g.set_node_attrs(attrs.iter().map(|&(k, v)| (id, k, v.clone())))
         })
     }
 
@@ -1320,7 +1455,7 @@ impl Graph {
     /// every `(node, key)` pair may appear once (`DuplicateAttribute`), and no value may be
     /// [`Value::Null`] or nest deeper than [`crate::MAX_VALUE_DEPTH`] (`InvalidArgument`);
     /// otherwise nothing changes. The first error in input order is reported. Setting an
-    /// attribute to its current value is a net-zero edit.
+    /// attribute to its current value is a net-zero edit that keeps the stored map shared.
     pub fn set_node_attrs<I, S, K>(&mut self, items: I) -> Result<()>
     where
         I: IntoIterator<Item = (S, K, Value)>,
@@ -1344,10 +1479,15 @@ impl Graph {
         }
         drop(seen);
         for (h, sets) in plan {
-            let mut map = self
-                .state
-                .node_attr_map(h)
-                .map_or_else(Attrs::new, |m| (**m).clone());
+            let current = self.state.node_attr_map(h).cloned();
+            if holds_all(current.as_deref(), &sets) {
+                // Same values: a net-zero edit that keeps the stored map shared.
+                for (key, value) in sets {
+                    self.note_node_attr(h, key, Some(value.clone()), Some(value));
+                }
+                continue;
+            }
+            let mut map = current.map_or_else(Attrs::new, |m| (*m).clone());
             for (key, value) in sets {
                 let before = map.insert(key.clone(), value.clone());
                 self.note_node_attr(h, key, before, Some(value));
@@ -1448,16 +1588,29 @@ impl Graph {
                 .push((key.into(), value.clone()));
         }
         drop(seen);
-        for (edge, sets) in plan {
-            let mut map = self
-                .state
-                .edge_attr_map(edge)
-                .map_or_else(Attrs::new, |m| (**m).clone());
-            for (key, value) in sets {
-                let before = map.insert(key.clone(), value.clone());
-                self.note_edge_attr(edge, key, before, Some(value));
+        // The plan is ordered by canonical key, so the edges of one owner are adjacent: each
+        // owner's attribute bucket is rebuilt once for the whole batch.
+        let plan: Vec<_> = plan.into_iter().collect();
+        for group in plan.chunk_by(|a, b| a.0.0 == b.0.0) {
+            let mut maps = Vec::with_capacity(group.len());
+            for (edge, sets) in group {
+                let current = self.state.edge_attr_map(*edge).cloned();
+                if holds_all(current.as_deref(), sets) {
+                    // Same values: a net-zero edit that keeps the stored map shared.
+                    for (key, value) in sets {
+                        let value = Some(value.clone());
+                        self.note_edge_attr(*edge, key.clone(), value.clone(), value);
+                    }
+                    continue;
+                }
+                let mut map = current.map_or_else(Attrs::new, |m| (*m).clone());
+                for (key, value) in sets {
+                    let before = map.insert(key.clone(), value.clone());
+                    self.note_edge_attr(*edge, key.clone(), before, Some(value.clone()));
+                }
+                maps.push((edge.1, Some(Arc::new(map))));
             }
-            self.write_edge_attrs(edge, Some(Arc::new(map)));
+            self.write_edge_attrs_of(group[0].0.0, &maps);
         }
         Ok(())
     }
@@ -1501,16 +1654,21 @@ impl Graph {
             plan.entry(edge).or_default().push(key.into());
         }
         drop(seen);
-        for (edge, keys) in plan {
-            let mut map = self
-                .state
-                .edge_attr_map(edge)
-                .map_or_else(Attrs::new, |m| (**m).clone());
-            for key in keys {
-                let before = map.remove(&key);
-                self.note_edge_attr(edge, key, before, None);
+        let plan: Vec<_> = plan.into_iter().collect();
+        for group in plan.chunk_by(|a, b| a.0.0 == b.0.0) {
+            let mut maps = Vec::with_capacity(group.len());
+            for (edge, keys) in group {
+                let mut map = self
+                    .state
+                    .edge_attr_map(*edge)
+                    .map_or_else(Attrs::new, |m| (**m).clone());
+                for key in keys {
+                    let before = map.remove(key);
+                    self.note_edge_attr(*edge, key.clone(), before, None);
+                }
+                maps.push((edge.1, Some(Arc::new(map))));
             }
-            self.write_edge_attrs(edge, Some(Arc::new(map)));
+            self.write_edge_attrs_of(group[0].0.0, &maps);
         }
         Ok(())
     }
@@ -1536,7 +1694,9 @@ impl Graph {
     }
 
     /// Freezes the working state into a new immutable version and makes it this workspace's
-    /// parent. Every commit, including an empty one, receives a new version ID.
+    /// parent. Every commit, including an empty one, receives a new version ID. The state is
+    /// shared, not copied (`O(1)`); normalizing the `p` keys touched since the last commit into
+    /// the version's sorted delta costs `O(p log p)`.
     pub fn commit(&mut self, message: &str) -> Snapshot {
         self.seal(message, None)
     }
@@ -1576,6 +1736,8 @@ impl Graph {
             delta,
             timestamp,
             time,
+            bound: self.state.bound,
+            weight_bound: self.state.weight_bound,
             commit_id: OnceLock::new(),
         });
         self.parent = Some(meta.clone());
@@ -1595,25 +1757,36 @@ impl Graph {
     /// Undoes one commit on the working state, without recording changes: afterwards the state
     /// equals the commit's parent. Deltas are complete (every attribute of an added or removed
     /// node or edge is listed), so restoring removed nodes, then edges, then attributes, and
-    /// finally dropping the nodes the commit added reproduces the parent exactly.
+    /// finally dropping the nodes the commit added reproduces the parent exactly. Every touched
+    /// adjacency bucket and edge-attribute bucket is rebuilt once: `O(changes · log changes +
+    /// sizes of the touched buckets)`.
     fn undo(&mut self, delta: &CommitDelta, names: &NamesView) {
         for c in delta.nodes.iter().filter(|c| c.before && !c.after) {
             self.put_node(c.node);
         }
+        let directed = self.lineage.directed;
+        let mut ops = Vec::with_capacity(2 * delta.edges.len());
         for c in delta.edges.iter() {
-            match (c.before, c.after) {
+            let op = match (c.before, c.after) {
                 (Some(w), None) => {
-                    self.link(c.u, c.v, w, names);
                     self.state.edge_count += 1;
+                    BucketOp::Insert(w)
                 }
                 (None, Some(_)) => {
-                    self.unlink(c.u, c.v, names);
                     self.state.edge_count -= 1;
+                    BucketOp::Remove
                 }
-                (Some(w), Some(_)) => self.reweigh(c.u, c.v, w, names),
-                (None, None) => {}
+                (Some(w), Some(_)) => BucketOp::Reweigh(w),
+                (None, None) => continue,
+            };
+            ops.push((c.u, false, c.v, op));
+            if directed {
+                ops.push((c.v, true, c.u, op));
+            } else if c.u != c.v {
+                ops.push((c.v, false, c.u, op));
             }
         }
+        self.apply_bucket_ops(ops, names);
         for group in delta.node_attrs.chunk_by(|a, b| a.node == b.node) {
             let h = group[0].node;
             let mut map: Attrs = self
@@ -1626,17 +1799,22 @@ impl Graph {
             }
             self.write_node_attrs(h, Some(Arc::new(map)));
         }
-        for group in delta.edge_attrs.chunk_by(|a, b| (a.u, a.v) == (b.u, b.v)) {
-            let edge = (group[0].u, group[0].v);
-            let mut map: Attrs = self
-                .state
-                .edge_attr_map(edge)
-                .map(|m| (**m).clone())
-                .unwrap_or_default();
-            for c in group {
-                restore(&mut map, &c.key, &c.before);
+        // Sorted by (u, v, key): the edges of one owner are adjacent.
+        for owner in delta.edge_attrs.chunk_by(|a, b| a.u == b.u) {
+            let mut maps = Vec::new();
+            for group in owner.chunk_by(|a, b| a.v == b.v) {
+                let edge = (group[0].u, group[0].v);
+                let mut map: Attrs = self
+                    .state
+                    .edge_attr_map(edge)
+                    .map(|m| (**m).clone())
+                    .unwrap_or_default();
+                for c in group {
+                    restore(&mut map, &c.key, &c.before);
+                }
+                maps.push((edge.1, Some(Arc::new(map))));
             }
-            self.write_edge_attrs(edge, Some(Arc::new(map)));
+            self.write_edge_attrs_of(owner[0].u, &maps);
         }
         for c in delta.nodes.iter().filter(|c| !c.before && c.after) {
             debug_assert!(
@@ -1647,8 +1825,78 @@ impl Graph {
             );
             let mut copies = CopyStats::default();
             self.state.nodes.set(c.node as usize, None, &mut copies);
+            self.storage.trie_nodes_copied += copies.copied;
         }
     }
+
+    /// Applies insertions, removals and reweights to adjacency buckets, rebuilding each touched
+    /// bucket once. `ops` holds `(owner, incoming bucket?, neighbor, operation)` in any order and
+    /// at most once per bucket and neighbor; removals and reweights name present entries,
+    /// insertions absent ones.
+    fn apply_bucket_ops(
+        &mut self,
+        mut ops: Vec<(Handle, bool, Handle, BucketOp)>,
+        names: &NamesView,
+    ) {
+        if ops.is_empty() {
+            return;
+        }
+        let order = self.neighbor_order(ops.len());
+        match &order {
+            NeighborOrder::Ranks(ranks) => {
+                ops.sort_unstable_by_key(|&(o, incoming, n, _)| (o, incoming, ranks[n as usize]));
+            }
+            NeighborOrder::Names => ops.sort_unstable_by(|x, y| {
+                (x.0, x.1)
+                    .cmp(&(y.0, y.1))
+                    .then_with(|| names.get(x.2).cmp(names.get(y.2)))
+            }),
+        }
+        let before = |x: Handle, y: Handle| match &order {
+            NeighborOrder::Ranks(ranks) => ranks[x as usize] < ranks[y as usize],
+            NeighborOrder::Names => names.get(x) < names.get(y),
+        };
+        for group in ops.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+            let (owner, incoming) = (group[0].0, group[0].1);
+            self.update_entry(owner, |e, st| {
+                let b = if incoming { &mut e.inc } else { &mut e.out };
+                let mut out = Vec::with_capacity(b.len() + group.len());
+                let mut x = 0;
+                for &(_, _, n, op) in group {
+                    while x < b.len() && before(b[x].node, n) {
+                        out.push(b[x]);
+                        x += 1;
+                    }
+                    let present = b.get(x).is_some_and(|a| a.node == n);
+                    debug_assert_eq!(present, !matches!(op, BucketOp::Insert(_)));
+                    match op {
+                        BucketOp::Insert(w) | BucketOp::Reweigh(w) => out.push(Adj::new(n, w)),
+                        BucketOp::Remove => {}
+                    }
+                    x += usize::from(present);
+                }
+                out.extend_from_slice(&b[x..]);
+                st.buckets_rebuilt += 1;
+                st.bucket_entries_written += out.len() as u64;
+                *b = if out.is_empty() {
+                    empty_bucket()
+                } else {
+                    Arc::from(out)
+                };
+            });
+        }
+    }
+}
+
+/// One change to an adjacency bucket entry (see [`Graph::apply_bucket_ops`]).
+#[derive(Clone, Copy)]
+enum BucketOp {
+    /// Add an entry with this weight.
+    Insert(u64),
+    /// Remove the entry.
+    Remove,
+    /// Give the entry this weight.
+    Reweigh(u64),
 }
 
 /// Sets `key` in `map` to `value`, or removes it for `None`.
@@ -1663,13 +1911,25 @@ fn restore(map: &mut Attrs, key: &Arc<str>, value: &Option<Value>) {
     }
 }
 
+/// Whether `map` already holds every assignment of `sets` (exact value equality).
+fn holds_all(map: Option<&Attrs>, sets: &[AttrWrite]) -> bool {
+    sets.iter()
+        .all(|(key, value)| map.and_then(|m| m.get(key)) == Some(value))
+}
+
 impl Snapshot {
     /// The version `target` of this snapshot's history, rebuilt by undoing the commits after it,
-    /// newest first: `O(changes)` over those commits, sharing all untouched storage with this
-    /// snapshot. `target` must be this version or one of its ancestors.
+    /// newest first, sharing all untouched storage with this snapshot: per commit
+    /// `O(changes · log changes)` plus the sizes of the buckets it touches, each rebuilt once.
+    /// `target` must be this version or one of its ancestors.
     pub(crate) fn rewind(&self, target: &Arc<VersionMeta>) -> Snapshot {
+        self.rewind_counted(target).0
+    }
+
+    /// [`Snapshot::rewind`] with the copy-on-write counters of the rebuild.
+    pub(crate) fn rewind_counted(&self, target: &Arc<VersionMeta>) -> (Snapshot, StorageStats) {
         if Arc::ptr_eq(target, &self.inner.meta) {
-            return self.clone();
+            return (self.clone(), StorageStats::default());
         }
         let lineage = self.inner.lineage.clone();
         let names = lineage.symbols.view();
@@ -1690,7 +1950,10 @@ impl Snapshot {
                 .as_ref()
                 .expect("the target version is an ancestor");
         }
-        Snapshot {
+        // Undoing restores the content; the bounds are those the version had when committed.
+        g.state.bound = target.bound;
+        g.state.weight_bound = target.weight_bound;
+        let snapshot = Snapshot {
             inner: Arc::new(SnapshotInner {
                 lineage,
                 meta: target.clone(),
@@ -1698,7 +1961,8 @@ impl Snapshot {
                 digest: OnceLock::new(),
                 frozen: OnceLock::new(),
             }),
-        }
+        };
+        (snapshot, g.storage)
     }
 }
 
@@ -1818,7 +2082,9 @@ impl Snapshot {
     /// Changes of node `id` along the history of this version, oldest first: one
     /// `(version_id, present_before, present_after)` entry per commit that added or removed it.
     /// Content present in the root version counts as added by the root commit. Empty when the
-    /// node never existed on this history. `O(depth · log k)` for commits of `k` changes.
+    /// node never existed on this history. `O(depth · log k)` for commits of `k` changes (a
+    /// binary search per commit), plus one lookup in this version for the value at the root
+    /// when no commit changed the node.
     ///
     /// ```
     /// use chronograph_core::Graph;
@@ -1863,7 +2129,8 @@ impl Snapshot {
     /// `(version_id, weight_before, weight_after)` entry per commit that added, removed or
     /// reweighted it (`None` = absent); an edge present in the root version counts as added by
     /// the root commit. For undirected graphs `(u, v)` and `(v, u)` are the same edge. Empty
-    /// when the edge never existed on this history. `O(depth · log k)`.
+    /// when the edge never existed on this history. `O(depth · log k)`, plus one edge lookup in
+    /// this version when no commit changed the edge (see [`Snapshot::node_history`]).
     ///
     /// ```
     /// use chronograph_core::Graph;
@@ -2071,7 +2338,8 @@ impl Snapshot {
     /// Changes of attribute `key` of node `id` along the history of this version, oldest first:
     /// one `(version_id, before, after)` entry per commit that set, changed or removed it
     /// (`None` = not set; removing the node removes its attributes). A value present in the
-    /// root version counts as set by the root commit. `O(depth · log k)`.
+    /// root version counts as set by the root commit. `O(depth · log k)`, plus one attribute
+    /// lookup in this version when no commit changed it.
     ///
     /// ```
     /// use chronograph_core::{Graph, Value};
@@ -2171,9 +2439,9 @@ impl Snapshot {
     }
 
     /// Whether this version is `other` or one of its ancestors (always `false` across
-    /// lineages). `O(depth difference)`.
+    /// lineages). `O(depth difference)` time, constant space.
     pub fn is_ancestor_of(&self, other: &Snapshot) -> bool {
-        self.same_lineage(other) && descendant_path(self.meta(), other.meta()).is_some()
+        self.same_lineage(other) && is_descendant(self.meta(), other.meta())
     }
 
     /// Commit message.
@@ -2237,6 +2505,8 @@ impl Snapshot {
     }
 
     pub(crate) fn sorted_handles(&self, names: &NamesView) -> Vec<Handle> {
+        #[cfg(test)]
+        work::add(&work::SORTED_NODE_LISTS, 1);
         let mut hs: Vec<Handle> = self
             .inner
             .state
@@ -2306,12 +2576,14 @@ impl Snapshot {
         })
     }
 
-    /// Visits every node once, in unspecified order, without allocating. `O(n)`.
+    /// Visits every node once, in unspecified order, without allocating (no result list, and
+    /// the traversal state lives on the stack). `O(n)`.
     pub fn for_each_node(&self, mut f: impl FnMut(&str)) {
         let names = self.names();
-        for (h, _) in self.inner.state.nodes.iter() {
-            f(names.get(h as Handle));
-        }
+        self.inner
+            .state
+            .nodes
+            .for_each(|h, _| f(names.get(h as Handle)));
     }
 
     /// Visits every logical edge once as `(u, v, weight)`, in unspecified order, without
@@ -2319,7 +2591,7 @@ impl Snapshot {
     pub fn for_each_edge(&self, mut f: impl FnMut(&str, &str, u64)) {
         let names = self.names();
         let directed = self.is_directed();
-        for (h, entry) in self.inner.state.nodes.iter() {
+        self.inner.state.nodes.for_each(|h, entry| {
             let h = h as Handle;
             if let Some(entry) = entry {
                 for a in entry.out.iter() {
@@ -2328,7 +2600,7 @@ impl Snapshot {
                     }
                 }
             }
-        }
+        });
     }
 
     /// Starts an independent workspace at exactly this version (`O(1)`, no copying).
@@ -2396,7 +2668,7 @@ pub struct SharingReport {
 
 #[cfg(test)]
 mod batch_tests {
-    use super::{first_duplicate, radix_sort};
+    use super::{earliest_repeat, first_duplicate, radix_sort, tag_positions};
 
     #[test]
     fn radix_sort_matches_a_stable_comparison_sort() {
@@ -2413,11 +2685,30 @@ mod batch_tests {
             (20_000, 0xFFFF_0000_FFFF),
             (9_000, 0xFF),
         ] {
-            let mut items: Vec<(u64, u32)> = (0..n).map(|i| (next() & mask, i as u32)).collect();
+            let mut items: Vec<(u64, usize)> = (0..n).map(|i| (next() & mask, i)).collect();
             let mut expected = items.clone();
             expected.sort_by_key(|&(k, _)| k); // stable: equal keys keep input order
             radix_sort(&mut items);
             assert_eq!(items, expected, "n = {n}");
+        }
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn duplicate_positions_beyond_32_bits_are_kept() {
+        // Sparse positions of a batch of more than 2^32 pairs: (0, 1) at 1 and again at 2^32,
+        // where a 32-bit position would wrap to 0, the position of the distinct pair (0, 0).
+        let far = 1usize << 32;
+        for filler in [0usize, 5_000] {
+            // With enough other keys the radix sort runs instead of the comparison sort.
+            let others = (0..filler).map(|i| (2 + i, (1, i as u32)));
+            let keys = [(0, (0, 0)), (1, (0, 1))]
+                .into_iter()
+                .chain(others)
+                .chain([(far, (0, 1)), (far + 1, (0, 0))]);
+            let mut tagged = tag_positions(keys);
+            radix_sort(&mut tagged);
+            assert_eq!(earliest_repeat(&tagged), Some(far), "{filler} other keys");
         }
     }
 

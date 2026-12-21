@@ -99,7 +99,9 @@ graph (diffs, merges, histories, serialization and digests include them).
   `NodeNotFoundError` / `EdgeNotFoundError`.
 - **Storage.** Attribute maps are immutable and shared between versions: an edit replaces the map
   of the edited node (or the edge-attribute bucket of one endpoint) and shares everything else, so
-  branching stays `O(1)` and unchanged maps are never copied.
+  branching stays `O(1)` and unchanged maps are never copied. A batch (including removing a node,
+  its edges and their attributes, and loading a snapshot) rebuilds each touched edge-attribute
+  bucket once.
 - Weights stay separate from attributes: weights are the exact integers the indexes use;
   attributes hold free-form data such as labels, float costs or timestamps.
 
@@ -139,8 +141,8 @@ its own attributes. Multigraph-ness is fixed for the lineage like directedness.
   different sides therefore merge cleanly; different changes to the same parallel edge conflict
   (`"attribute"` conflicts naming the edge and key), as does a new parallel edge at a node the
   other side removed (`"node_in_use"`). A change set whose edge changes are not accompanied by
-  record changes of the same pair, or whose edge attributes are not records, raises
-  `InvalidValueError`.
+  record changes of the same pair, or whose edge attributes are not records (a record's own
+  attributes follow the attribute rules, so none of them is `None`), raises `InvalidValueError`.
 - NetworkX `MultiGraph` / `MultiDiGraph` convert both ways (keys become strings), and
   `from_edges(..., multigraph=True)` turns every item into a parallel edge.
 
@@ -152,11 +154,13 @@ its own attributes. Multigraph-ness is fixed for the lineage like directedness.
   (below).
 - Each commit stores its **normalized delta** relative to its parent: for each touched node or
   edge, the state before the first edit and after the last edit of that commit. Net-zero edits
-  (for example adding and removing the same edge, or setting a weight back) disappear.
+  (for example adding and removing the same edge, or setting a weight back) disappear. Freezing
+  the state is `O(1)`; normalizing the `p` keys touched since the last commit (net-zero ones
+  included) into the sorted delta is `O(p log p)`.
 - Two snapshots are in the same lineage if they descend from the same root. Operations across
   lineages raise `LineageError`.
 - `snapshot.history()` lists `(version_id, message)` from the root to the snapshot, oldest first.
-  It is metadata only: ancestor graph states are not retained, but ncestor rebuilds them (below).
+  It is metadata only: ancestor graph states are not retained, but `ancestor` rebuilds them (below).
 - `a.is_ancestor_of(b)` is true when `a` is `b` or one of its ancestors (false across lineages).
 - `common_ancestor(a, b)` returns the version ID of the lowest common ancestor (one of the two if
   one descends from the other).
@@ -164,8 +168,10 @@ its own attributes. Multigraph-ness is fixed for the lineage like directedness.
   snapshot as `(version_id, was_present, is_present)`, oldest first; `edge_history(u, v)` does
   the same for one edge with weights, `(version_id, old, new)`, `None` meaning absent (`(v, u)`
   names the same undirected edge). A node or edge present in the root version appears as a root
-  entry `(root_id, False, True)` / `(root_id, None, w)`. Unknown IDs give `[]`. Both read the
-  stored deltas only: `O(depth + changes)`. `node_attr_history(id, key)` and
+  entry `(root_id, False, True)` / `(root_id, None, w)`. Unknown IDs give `[]`. Both
+  binary-search the sorted delta of every commit on the path, `O(depth · log k)` for deltas of `k`
+  entries, and when no commit changed the element they read its value at the root from this
+  version (one lookup, no scan). `node_attr_history(id, key)` and
   `edge_attr_history(u, v, key)` do the same for one attribute, `(version_id, old, new)` with
   `None` meaning not set.
 - `snapshot.content_digest()` is the SHA-256 (64 lowercase hex digits) of the canonical content
@@ -187,9 +193,11 @@ its own attributes. Multigraph-ness is fixed for the lineage like directedness.
   the version `version_id` of this history (itself or an ancestor) as a snapshot of **that same
   version** (same ID and lineage, equal content, bytes and digest): it diffs, merges, branches
   and moves indexes forward like the original. `snapshot.parent()` is the parent version (`None`
-  for a root). Rebuilding undoes the commits after the target, newest first, in time proportional
-  to the changes undone, sharing all untouched storage. A version of another lineage or one not on
-  this history (a sibling) raises `LineageError`.
+  for a root). Rebuilding undoes the commits after the target, newest first, sharing all
+  untouched storage: per commit it sorts the changes undone (`O(k log k)` for `k` changes) and
+  rebuilds every adjacency and edge-attribute bucket they touch once, so the cost also includes
+  the sizes of those buckets and the trie paths to the touched nodes. A version of another lineage
+  or one not on this history (a sibling) raises `LineageError`.
 - `snapshot.as_of(t)` is the newest version of this history whose time is at most `t` (versions
   with no timestamp on their history count as earliest), or `None` if every version is later.
   `snapshot.timeline()` lists `(version_id, timestamp, message)` from the root, oldest first.
@@ -259,27 +267,58 @@ per node, per edge and per attribute:
 - anything else is a conflict.
 
 The result must also be a valid graph: an edge that the change adds or keeps needs both endpoints
-(`missing_endpoint` conflict), a node the change removes must not keep incident edges the
-change does not remove (`node_in_use` conflict), an attribute the change sets needs its node or
-edge (`missing_attribute_target`), and a node or edge the change removes must not keep attributes
-the change does not remove (`attributes_in_use`: one side changed the element, the other deleted
-it). All conflicts are collected first; if there is any, `MergeConflictError` lists them
-(`.conflicts`, each a `Conflict` with `kind`, `edge`, `node`, `base`, `ours`, `theirs`, `edges`,
-`key`, `keys`) and the workspace is unchanged. Otherwise every change is applied. Applying the same
-change set twice is a no-op the second time. A change set that names a node, an edge or an
-attribute twice raises `DuplicateNodeError` / `DuplicateEdgeError` / `DuplicateAttributeError`, an
-empty ID `InvalidNodeIdError`. Typical uses: cherry-picking (`apply_diff(diff(parent, commit))`)
-and reverting (`apply_diff(diff(commit, parent))`).
+(one `missing_endpoint` conflict per missing endpoint), a node the change removes must not keep
+incident edges the change does not remove (`node_in_use` conflict), an attribute the change sets
+needs its node or edge (`missing_attribute_target`), and a node or edge the change removes must not
+keep attributes the change does not remove (`attributes_in_use`: one side changed the element, the
+other deleted it). All conflicts are collected first, including independent conflicts of one
+element (a removed node can be both `node_in_use` and `attributes_in_use`); if there is any,
+`MergeConflictError` lists them (`.conflicts`, each a `Conflict` with `kind`, `edge`, `node`,
+`base`, `ours`, `theirs`, `edges`, `key`, `keys`) and the workspace is unchanged. Otherwise every
+change is applied. Applying the same change set twice is a no-op the second time. A change set that
+names a node, an edge or an attribute twice raises `DuplicateNodeError` / `DuplicateEdgeError` /
+`DuplicateAttributeError`, an empty ID `InvalidNodeIdError`. Typical uses: cherry-picking
+(`apply_diff(diff(parent, commit))`) and reverting (`apply_diff(diff(commit, parent))`).
 
-Change sets form an algebra over their *before* and *after* values:
+Change sets form an algebra over their *before* and *after* values, that is over state
+transitions:
 
-- `d.inverse()` swaps them: applying `d` and then `d.inverse()` restores the starting content,
-  and `diff(a, b).inverse() == diff(b, a)`.
-- `a.then(b, *, directed)` is the single change set equivalent to applying `a` and then `b`.
-  Wherever both touch the same node or edge, `b` must start from the value `a` ends with
+- `d.inverse()` swaps them, and `diff(a, b).inverse() == diff(b, a)`.
+- `a.then(b, *, directed)` is the single transition equivalent to `a` followed by `b`. Wherever
+  both touch the same node, edge or attribute, `b` must start from the value `a` ends with
   (otherwise `InvalidValueError` names the element); entries that end where they started cancel.
   `directed` states how edges are keyed (`(v, u)` is the edge `(u, v)` when undirected).
-  Composition is associative and `diff(a, b).then(diff(b, c), directed=…) == diff(a, c)`.
+  `diff(a, b).then(diff(b, c), directed=…) == diff(a, c)`, and whenever both
+  `x.then(y).then(z)` and `x.then(y.then(z))` are defined they are equal. A cancelled entry no
+  longer constrains what follows it, so the first can be defined when the second is not.
+
+These identities hold for applications that start from every entry's *before* value, such as
+`diff(a, b)` applied to `a`: then applying `d` and then `d.inverse()` restores the starting
+content, and applying `x.then(y)` equals applying `x` and then `y`. Three-way application to
+another workspace skips the entries that already hold their *after* value, so the inverse of the
+applied change set can remove content that the application did not create, and a cancelled
+entry no longer checks its *before* value. To undo an application on any workspace, keep the
+version from before it and apply the inverse of the **actual** change, `diff(before, after)`:
+
+```python
+import chronograph as cg
+
+g = cg.Graph()
+g.add_node("x")
+start = g.commit("start")
+patch = cg.Diff(added_nodes=["x", "y"])  # "x" is already present, "y" is not
+w = start.branch()
+w.apply_diff(patch)  # adds "y" only
+applied = w.commit("applied")
+
+undo = applied.branch()
+undo.apply_diff(patch.inverse())  # removes "y" and the "x" that was there before
+assert undo.commit().nodes() == []
+
+undo = applied.branch()
+undo.apply_diff(cg.diff(start, applied).inverse())  # the actual change: "y" only
+assert undo.commit().nodes() == start.nodes() == ["x"]
+```
 
 `merge(ours, theirs, message="")` is a **three-way merge**: it applies
 `diff_since_common_ancestor(ours, theirs)` to a branch of `ours` and commits the result, a new
@@ -499,9 +538,10 @@ graphs in the test suite).
 ## Persistence
 
 - `snapshot.to_bytes()` returns the canonical encoding of the version's content (directedness,
-  commit message, nodes, edges, weights and attributes): equal content gives equal bytes. The
-  [format](format.md) is versioned, checksummed and documented; content without attributes keeps
-  the version-1 encoding of earlier releases.
+  graph kind, commit message, timestamp, nodes, edges, weights and attributes): equal content
+  gives equal bytes. The [format](format.md) is versioned, checksummed and documented; a simple
+  graph without attributes or timestamp keeps the version-1 encoding of earlier releases, and
+  everything else (attributes, a timestamp or a multigraph) uses version 2.
 - `Snapshot.from_bytes(data)` (any bytes-like object) returns the root of a **new** lineage with
   that content and message; malformed, truncated or corrupted input raises `SnapshotFormatError`.
   Version IDs, history and indexes are not stored: build indexes again after loading.
@@ -638,17 +678,21 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
 
 ## Errors
 
-Every error raised for an invalid operation is a `ChronographError` and also an instance of the
-built-in exception in parentheses, so code written against the built-ins keeps working.
+Every error Chronograph reports for an invalid operation, that is every core error in the table
+below, is a `ChronographError` and also an instance of the built-in exception in parentheses, so
+code written against the built-ins keeps working. Two kinds of exceptions are not
+`ChronographError`s: arguments of the wrong type raise the built-in `TypeError` (the first rows),
+and exceptions raised by your own code that Chronograph runs (an iterable being consumed, the
+function of `local_index`, the `edit` function of `Repository.update`) propagate unchanged.
 
 | Situation | Rust `Error` | Python |
 |---|---|---|
 | Non-`str` ID, `bool` or non-`int` weight, wrong tuple shape | (type system) | `TypeError` (built-in) |
 | Unsupported attribute value or non-`str` attribute key | (type system) | `TypeError` (built-in) |
-| Empty node ID | `EmptyNodeId` | `InvalidNodeIdError` (`ValueError`) |
+| Empty node ID where a node is created or named by a change set (lookups treat `""` as an unknown ID) | `EmptyNodeId` | `InvalidNodeIdError` (`ValueError`) |
 | Negative weight | (type system: `u64`) | `InvalidWeightError` (`ValueError`) |
 | Weight above `2**64 - 1`, attribute integer outside 64 bits | (type system) | `LimitExceededError` (`OverflowError`) |
-| Null attribute, attribute value nested more than 32 levels | `InvalidArgument` | `InvalidValueError` (`ValueError`) |
+| Null attribute, attribute value nested more than 32 levels, other invalid argument values (for example a decreasing timestamp or a parameter outside its range) | `InvalidArgument` | `InvalidValueError` (`ValueError`) |
 | Existing node / edge | `NodeExists`, `EdgeExists` | `NodeExistsError`, `EdgeExistsError` (`ValueError`; `.node` / `.edge`) |
 | Existing parallel edge key | `ParallelEdgeExists { u, v, key }` | `ParallelEdgeExistsError` (`EdgeExistsError`; `.edge`, `.key`) |
 | Duplicate inside a batch | `DuplicateNode`, `DuplicateEdge`, `DuplicateAttribute` | `DuplicateNodeError`, `DuplicateEdgeError`, `DuplicateAttributeError` (`ValueError`) |
@@ -657,13 +701,15 @@ built-in exception in parentheses, so code written against the built-ins keeps w
 | Removing an attribute that is not set | `AttributeNotFound` | `AttributeNotFoundError` (`KeyError`; `.node` or `.edge`, `.key`) |
 | Unrelated lineages, `at` to an ancestor or sibling | `UnrelatedLineage`, `NotDescendant` | `LineageError` (`ValueError`) |
 | `at` to a version without the root | `SourceMissing` | `SourceMissingError` (`ValueError`; `.node`) |
+| `MaxFlow.at` to a version without the sink | `SinkMissing` | `SinkMissingError` (`ValueError`; `.node`) |
 | `Paths.diff` with another root or direction | `SourceMismatch`, `DirectionMismatch` | `IndexMismatchError` (`ValueError`) |
-| Operation for the other graph kind | `RequiresUndirected`, `RequiresDirected`, `RequiresSimpleGraph`, `RequiresMultigraph` | `GraphKindError` (`ValueError`) |
+| Operation for the other graph kind, or two graphs of different kinds compared (`diff_by_content`) | `RequiresUndirected`, `RequiresDirected`, `RequiresSimpleGraph`, `RequiresMultigraph`, `DirectednessMismatch` | `GraphKindError` (`ValueError`) |
 | Directed cycle in `topological_sort` | `NotAcyclic { cycle }` | `NotAcyclicError` (`ValueError`; `.cycle`) |
 | Cycle of negative cost under real-valued costs | `NegativeCycle(cycle)` | `NegativeCycleError` (`ValueError`; `.cycle`) |
 | Invalid serialized data, corrupted repository object or ref | `InvalidFormat` | `SnapshotFormatError` (`ValueError`) |
 | Malformed [query](query.md) text | `QuerySyntax { message, position }` | `QuerySyntaxError` (`ValueError`; `.position`) |
 | Conflicting change set or merge | `MergeConflict(conflicts)` | `MergeConflictError` (`ValueError`; `.conflicts`) |
+| Change sets that do not compose (`Diff.then`) | `IncompatibleDiffs` | `InvalidValueError` (`ValueError`) |
 | Commit that does not apply during `rebase` or `amend` | `ReplayConflict { version, conflicts }` | `ReplayConflictError` (`MergeConflictError`; `.version_id`, `.conflicts`) |
 | Path that is not a repository, file-system failure, unreachable remote, wrong token | `Io { path, message }` | `RepositoryError` (`OSError`) |
 | Ref lock held longer than `lock_timeout` | `Locked(path)` | `RepositoryLockedError` (`RepositoryError`, `TimeoutError`) |
@@ -675,7 +721,7 @@ built-in exception in parentheses, so code written against the built-ins keeps w
 | Algorithm-library measure on a disconnected graph | `NotConnected` | `NotConnectedError` (`InvalidValueError`, `ValueError`) |
 | Iteration without convergence | `NoConvergence(iterations)` | `ConvergenceError` (`RuntimeError`; `.iterations`) |
 | Distance or size overflow | `Overflow` | `LimitExceededError` (`OverflowError`) |
-| More than 2³² − 1 distinct IDs in a lineage | `CapacityExceeded` | `LimitExceededError` (`OverflowError`) |
+| More than 2³² − 1 distinct IDs in a lineage, or more than 2³² − 2 nodes in one version (the most a snapshot stores) | `CapacityExceeded` | `LimitExceededError` (`OverflowError`) |
 | Error from a user algorithm | `Algorithm` | (Rust only) |
 
 `NotFoundError` (`KeyError`) and `InvalidValueError` (`ValueError`) are the common bases of the
@@ -720,16 +766,20 @@ serialization never stores it.
 - A snapshot keeps its graph state (shared with other versions), the chain of commit deltas and
   messages back to the root, and the lineage symbol table alive — but not the materialized graphs of
   its ancestors.
+- A version's own storage follows its live nodes, edges and attributes: removing them frees the
+  storage pages they leave empty, which earlier versions keep only while they are alive.
 - An index keeps its snapshot. A workspace keeps its parent version's metadata.
 - IDs introduced by dropped branches stay in the lineage symbol table until every object of the
-  lineage is gone.
+  lineage is gone. A failed edit interns no ID.
 - Dropping the last handle frees everything; long histories are released iteratively (no deep
   recursion). There is no history compaction; to cut a long history, serialize a snapshot and load
   it (a new lineage with the same content).
 
 ## Limits
 
-- At most 2³² − 1 distinct node IDs per lineage; distances below 2⁹⁶ (always true for valid inputs).
+- At most 2³² − 1 distinct node IDs per lineage and 2³² − 2 nodes per version (the most the
+  [snapshot format](format.md) stores, so every version can be serialized and read back);
+  distances below 2⁹⁶ (always true for valid inputs).
 - Version IDs are process-local; commit IDs (`Snapshot.commit_id`) are stable everywhere. Live
   objects are not shared between processes; processes share histories through a
   [repository](#repositories).

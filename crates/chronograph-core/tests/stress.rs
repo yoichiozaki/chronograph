@@ -5,7 +5,7 @@
 use std::process::Command;
 use std::thread;
 
-use chronograph_core::{Graph, bfs, dfs, sssp};
+use chronograph_core::{Attrs, Error, Graph, GraphDiff, Value, bfs, dfs, diff, sssp};
 
 const CHILD: &str = "CHRONOGRAPH_STRESS_CHILD";
 const SMALL_STACK: usize = 256 * 1024;
@@ -126,4 +126,82 @@ fn child_chain_traversals_on_small_stack() {
         .join()
         .expect("chain traversals completed on a small stack");
     println!("CHILD OK {n}-vertex chain");
+}
+
+/// A list (`map == false`) or map nested `levels` deep, built without recursion.
+fn nested(levels: usize, map: bool) -> Value {
+    let mut v = Value::Int(0);
+    for _ in 0..levels {
+        v = if map {
+            let mut m = Attrs::new();
+            m.insert("k".into(), v);
+            Value::from(m)
+        } else {
+            Value::from(vec![v])
+        };
+    }
+    v
+}
+
+#[test]
+fn deep_attribute_values_in_subprocess() {
+    run_child("child_deep_attribute_values_on_small_stack");
+}
+
+#[test]
+#[ignore = "executed as a child process by deep_attribute_values_in_subprocess"]
+fn child_deep_attribute_values_on_small_stack() {
+    if std::env::var(CHILD).is_err() {
+        return;
+    }
+    let levels = 200_000usize;
+    let worker = thread::Builder::new()
+        .stack_size(SMALL_STACK)
+        .spawn(move || {
+            let invalid = |r: Result<(), Error>| matches!(r, Err(Error::InvalidArgument(_)));
+            let mut g = Graph::directed();
+            g.add_nodes(["a", "b"]).unwrap();
+            g.add_edge("a", "b", 1).unwrap();
+            let base = g.commit("base");
+            let mut w = base.branch();
+            w.set_node_attr("a", "kept", 1).unwrap();
+            for map in [false, true] {
+                let deep = nested(levels, map);
+                assert_eq!(deep.depth(), levels);
+                assert!(invalid(w.set_node_attr("a", "deep", deep.clone())));
+                assert!(invalid(w.set_edge_attr("a", "b", "deep", deep.clone())));
+                assert!(invalid(
+                    w.add_node_with_attrs("c", [("deep", deep.clone())])
+                ));
+                assert!(invalid(w.add_edge_with_attrs(
+                    "b",
+                    "a",
+                    2,
+                    [("deep", deep.clone())]
+                )));
+                let change = GraphDiff {
+                    node_attr_changes: vec![("a".into(), "deep".into(), None, Some(deep.clone()))],
+                    ..GraphDiff::default()
+                };
+                assert!(invalid(w.apply_diff(&change)));
+                // A rejected value the call owns alone is dropped inside the call.
+                assert!(invalid(w.set_node_attr("a", "deep", nested(levels, map))));
+                let mut multi = Graph::new_multi(true);
+                multi.add_nodes(["a", "b"]).unwrap();
+                let attrs = [("deep", nested(levels, map))];
+                assert!(multi.add_parallel_edge("a", "b", None, 1, attrs).is_err());
+                assert_eq!(multi.commit("multi").edge_count(), 0);
+                drop(change);
+                drop(deep); // the last owner: dismantled level by level
+            }
+            assert!(w.has_uncommitted_edits() && !w.has_node("c"));
+            let d = diff(&base, &w.commit("tip")).unwrap();
+            let kept = ("a".into(), "kept".into(), None, Some(Value::Int(1)));
+            assert_eq!((d.len(), d.node_attr_changes), (1, vec![kept]));
+        })
+        .unwrap();
+    worker
+        .join()
+        .expect("deep values measured, rejected and dropped without overflow");
+    println!("CHILD OK {levels}-level values");
 }

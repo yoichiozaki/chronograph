@@ -64,7 +64,8 @@ pub enum Error {
     },
     /// A distance or count exceeded the supported range.
     Overflow(&'static str),
-    /// More distinct node identifiers than handles available in one lineage.
+    /// More distinct node identifiers than handles available in one lineage (`2^32 − 1`), or
+    /// more nodes than one version can hold (`2^32 − 2`, the most a snapshot stores).
     CapacityExceeded,
     /// A user-provided algorithm reported an error (see [`crate::IncrementalAlgorithm`]).
     Algorithm(String),
@@ -254,9 +255,11 @@ impl fmt::Display for Error {
                 write!(f, "indexes have different sources ({left:?} vs {right:?})")
             }
             Error::Overflow(what) => write!(f, "{what} overflow"),
-            Error::CapacityExceeded => {
-                write!(f, "too many distinct node identifiers in one lineage")
-            }
+            Error::CapacityExceeded => write!(
+                f,
+                "too many distinct node identifiers in one lineage (at most 4294967295) or \
+                 nodes in one version (at most 4294967294)"
+            ),
             Error::Algorithm(msg) => write!(f, "algorithm error: {msg}"),
             Error::DirectionMismatch => {
                 write!(f, "indexes have different directions (forward vs reverse)")

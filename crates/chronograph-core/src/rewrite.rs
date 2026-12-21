@@ -8,7 +8,7 @@
 use crate::diff::{GraphDiff, commit_diff};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
-use crate::version::{VersionId, paths_from_lca};
+use crate::version::{VersionId, path_from_lca};
 
 /// Replays the commits made on `snapshot` since its lowest common ancestor with `onto` on top of
 /// `onto`, oldest first. Each commit's own changes are applied with the three-way rule of
@@ -39,7 +39,7 @@ pub fn rebase(snapshot: &Snapshot, onto: &Snapshot) -> Result<Snapshot> {
     if !snapshot.same_lineage(onto) {
         return Err(Error::UnrelatedLineage);
     }
-    let (_, path) = paths_from_lca(onto.meta(), snapshot.meta())?;
+    let path = path_from_lca(onto.meta(), snapshot.meta())?;
     let mut tip = onto.clone();
     for meta in path {
         let changes = commit_diff(snapshot, meta);

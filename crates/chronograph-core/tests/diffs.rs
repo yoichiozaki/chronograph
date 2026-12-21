@@ -198,7 +198,14 @@ fn snapshots_are_read_only_views_of_their_version() {
 /// Random version trees: every diff reconstructs its target and matches the model.
 #[test]
 fn random_version_trees_reconstruct_targets_from_diffs() {
-    let mut rng = Rng::new(2024);
+    // Seed 71 reweights an arc whose reverse arc exists too.
+    for seed in [2024, 71] {
+        random_version_tree(seed);
+    }
+}
+
+fn random_version_tree(seed: u64) {
+    let mut rng = Rng::new(seed);
     for directed in [true, false] {
         let mut m = Model::new(directed);
         for i in 0..8 {
@@ -248,9 +255,10 @@ fn random_version_trees_reconstruct_targets_from_diffs() {
                         let key = model.key(&u, &v);
                         if model.edges.contains_key(&key) {
                             let w = rng.below(9);
-                            g.set_weight(&v, &u, w)
-                                .or_else(|_| g.set_weight(&u, &v, w))
-                                .unwrap();
+                            // The model's arc on directed graphs; undirected edges are named
+                            // in the other orientation on purpose.
+                            let (a, b) = if directed { (&u, &v) } else { (&v, &u) };
+                            g.set_weight(a, b, w).unwrap();
                             model.edges.insert(key, w);
                         }
                     }

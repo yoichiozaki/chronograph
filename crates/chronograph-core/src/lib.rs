@@ -6,7 +6,8 @@
 //! incrementally.
 //!
 //! * **Versions**: [`Graph`] is a mutable workspace; [`Graph::commit`] freezes it into an
-//!   immutable [`Snapshot`] in `O(changes)`, sharing all unchanged storage. Any snapshot can be
+//!   immutable [`Snapshot`] that shares all storage (`O(1)`), after normalizing the `p` keys
+//!   touched since the last commit into its sorted delta (`O(p log p)`). Any snapshot can be
 //!   branched in `O(1)`. Lineage queries: [`Snapshot::history`], [`Snapshot::is_ancestor_of`],
 //!   [`common_ancestor`].
 //! * **Changes**: [`diff`] (net structural difference of any two versions),

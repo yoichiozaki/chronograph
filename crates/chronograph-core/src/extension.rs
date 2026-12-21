@@ -77,7 +77,8 @@ pub struct EdgeChange<'a> {
 }
 
 /// An attribute change of a node (`v` is `None`) or an edge: `None` values mean not set.
-/// Undirected edges appear once with an arbitrary but fixed endpoint order.
+/// Undirected edges appear once with an arbitrary but fixed endpoint order, except in
+/// [`CommitChanges::attrs`], which lists them with the smaller ID first.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AttrChange<'a> {
     /// The node, or the tail (one endpoint if undirected) of the edge.
@@ -97,6 +98,7 @@ pub struct AttrChange<'a> {
 pub struct CommitChanges<'a> {
     meta: &'a VersionMeta,
     names: &'a NamesView,
+    directed: bool,
 }
 
 impl fmt::Debug for CommitChanges<'_> {
@@ -120,7 +122,7 @@ impl<'a> CommitChanges<'a> {
         &self.meta.message
     }
 
-    /// Node membership changes (net effect of the commit).
+    /// Node membership changes (net effect of the commit), in unspecified order.
     pub fn nodes(&self) -> impl Iterator<Item = NodeChange<'a>> + 'a {
         let names = self.names;
         self.meta.delta.nodes.iter().map(move |c| NodeChange {
@@ -130,7 +132,7 @@ impl<'a> CommitChanges<'a> {
         })
     }
 
-    /// Edge changes (net effect of the commit).
+    /// Edge changes (net effect of the commit), in unspecified order.
     pub fn edges(&self) -> impl Iterator<Item = EdgeChange<'a>> + 'a {
         let names = self.names;
         self.meta.delta.edges.iter().map(move |c| EdgeChange {
@@ -142,25 +144,42 @@ impl<'a> CommitChanges<'a> {
     }
 
     /// Attribute changes (net effect of the commit): node attributes first (`v` is `None`),
-    /// then edge attributes, each sorted by element and key.
+    /// sorted by node ID and key, then edge attributes, sorted by `(u, v)` and key, with IDs in
+    /// UTF-8 byte order and undirected edges listed with `u <= v`. So the sequence depends only
+    /// on the changes, not on the order in which IDs were first used. `O(k log k)` for `k`
+    /// changes.
     pub fn attrs(&self) -> impl Iterator<Item = AttrChange<'a>> + 'a {
-        let names = self.names;
+        let (names, directed) = (self.names, self.directed);
         let delta = &self.meta.delta;
-        let nodes = delta.node_attrs.iter().map(move |c| AttrChange {
-            u: names.get(c.node),
-            v: None,
-            key: c.key.clone(),
-            before: c.before.clone(),
-            after: c.after.clone(),
-        });
-        let edges = delta.edge_attrs.iter().map(move |c| AttrChange {
-            u: names.get(c.u),
-            v: Some(names.get(c.v)),
-            key: c.key.clone(),
-            before: c.before.clone(),
-            after: c.after.clone(),
-        });
-        nodes.chain(edges)
+        let mut nodes: Vec<AttrChange<'a>> = delta
+            .node_attrs
+            .iter()
+            .map(|c| AttrChange {
+                u: names.get(c.node),
+                v: None,
+                key: c.key.clone(),
+                before: c.before.clone(),
+                after: c.after.clone(),
+            })
+            .collect();
+        nodes.sort_unstable_by(|x, y| (x.u, &x.key).cmp(&(y.u, &y.key)));
+        let mut edges: Vec<AttrChange<'a>> = delta
+            .edge_attrs
+            .iter()
+            .map(|c| {
+                let (u, v) = (names.get(c.u), names.get(c.v));
+                let (u, v) = if directed || u <= v { (u, v) } else { (v, u) };
+                AttrChange {
+                    u,
+                    v: Some(v),
+                    key: c.key.clone(),
+                    before: c.before.clone(),
+                    after: c.after.clone(),
+                }
+            })
+            .collect();
+        edges.sort_unstable_by(|x, y| (x.u, x.v, &x.key).cmp(&(y.u, y.v, &y.key)));
+        nodes.into_iter().chain(edges)
     }
 }
 
@@ -197,6 +216,7 @@ impl DeltaPath<'_> {
         self.steps.iter().map(move |meta| CommitChanges {
             meta,
             names: &self.names,
+            directed: self.directed,
         })
     }
 

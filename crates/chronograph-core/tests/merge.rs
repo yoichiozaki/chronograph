@@ -162,6 +162,82 @@ fn missing_endpoints_are_conflicts() {
 }
 
 #[test]
+fn independent_conflicts_of_one_element_are_all_reported() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b"]).unwrap();
+    let base = g.commit("base");
+    let mut x = base.branch();
+    x.set_node_attr("a", "x", 1).unwrap();
+    x.add_edge("a", "b", 1).unwrap();
+    let x = x.commit("x");
+    let mut y = base.branch();
+    y.remove_node("a").unwrap();
+    let y = y.commit("y");
+    // Removing `a` would drop a new incident edge and a new attribute: two conflicts.
+    let mut w = x.branch();
+    w.add_node("pending").unwrap();
+    let change = diff_since_common_ancestor(&x, &y).unwrap();
+    let found = conflicts(w.apply_diff(&change).unwrap_err());
+    assert_eq!(
+        found,
+        vec![
+            Conflict::NodeInUse {
+                node: "a".into(),
+                edges: vec![("a".into(), "b".into())]
+            },
+            Conflict::AttributesInUse {
+                u: "a".into(),
+                v: None,
+                keys: vec!["x".into()]
+            },
+        ]
+    );
+    let after = diff(&x, &w.commit("after")).unwrap();
+    assert_eq!(
+        (after.len(), after.added_nodes),
+        (1, vec!["pending".into()])
+    );
+    assert_eq!(merge(&x, &y, "").unwrap_err(), Error::MergeConflict(found));
+    assert_eq!(
+        conflicts(merge(&y, &x, "").unwrap_err()),
+        vec![
+            Conflict::MissingEndpoint {
+                u: "a".into(),
+                v: "b".into(),
+                node: "a".into()
+            },
+            Conflict::MissingAttributeTarget {
+                u: "a".into(),
+                v: None,
+                key: "x".into()
+            },
+        ]
+    );
+    // Every missing endpoint of an edge is a conflict; a self-loop's endpoint counts once.
+    for directed in [true, false] {
+        let mut empty = Graph::new(directed);
+        let change = GraphDiff {
+            added_edges: vec![("p".into(), "q".into(), 1), ("s".into(), "s".into(), 2)],
+            ..GraphDiff::default()
+        };
+        let missing = |u: &str, v: &str, node: &str| Conflict::MissingEndpoint {
+            u: u.into(),
+            v: v.into(),
+            node: node.into(),
+        };
+        assert_eq!(
+            conflicts(empty.apply_diff(&change).unwrap_err()),
+            vec![
+                missing("p", "q", "p"),
+                missing("p", "q", "q"),
+                missing("s", "s", "s")
+            ]
+        );
+        assert!(!empty.has_uncommitted_edits() && empty.node_count() == 0);
+    }
+}
+
+#[test]
 fn ancestors_descendants_and_repeated_application() {
     let base = base();
     let mut g = base.branch();

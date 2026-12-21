@@ -7,9 +7,9 @@
 //!
 //! ```text
 //! magic      8 bytes   "CHRGRAPH"
-//! version    u16       1 without attributes and timestamp, 2 otherwise
-//! flags      u16       bit 0: directed; version 2 only: bit 1: timestamp, bit 2: attributes
-//!                      (at least one of them set); every other bit must be 0
+//! version    u16       1 for a simple graph without attributes and timestamp, 2 otherwise
+//! flags      u16       bit 0: directed; version 2 only: bit 1: timestamp, bit 2: attributes,
+//!                      bit 3: multigraph (at least one of them set); every other bit must be 0
 //! message    varint byte length, UTF-8 bytes
 //! timestamp  (flag bit 1) zigzag varint
 //! nodes      varint N, then N × (varint byte length, UTF-8 bytes), non-empty IDs in strictly
@@ -43,10 +43,10 @@ use crate::graph::{Graph, Snapshot};
 use crate::version::Lineage;
 
 const MAGIC: &[u8; 8] = b"CHRGRAPH";
-/// Newest format version written by this build; it reads versions 1 and 2. Snapshots without
+/// Newest format version written by this build; it reads versions 1 and 2. Simple graphs without
 /// attributes and timestamp are written as version 1, so older builds can still read them.
 pub const FORMAT_VERSION: u16 = 2;
-/// Format version of snapshots without attributes and timestamp.
+/// Format version of simple graphs without attributes and timestamp.
 const FORMAT_PLAIN: u16 = 1;
 const FLAG_DIRECTED: u16 = 1;
 /// Version 2: a timestamp follows the message.
@@ -450,7 +450,7 @@ pub(crate) fn decode(data: &[u8]) -> Result<Decoded> {
     };
     // A node needs at least two bytes (length and one byte of ID), an edge at least three.
     let n = r.count("node count", 2)?;
-    if n >= u32::MAX as usize {
+    if !crate::graph::live_nodes_fit(0, n) {
         return Err(Error::CapacityExceeded);
     }
     let mut nodes: Vec<&str> = Vec::with_capacity(n);

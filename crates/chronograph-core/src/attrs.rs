@@ -85,14 +85,68 @@ impl PartialEq for Value {
 
 impl Eq for Value {}
 
+/// Dismantles uniquely owned nested lists and maps iteratively, so that dropping a value of any
+/// depth uses a bounded amount of stack (the default drop would recurse once per level).
+impl Drop for Value {
+    fn drop(&mut self) {
+        let mut stack = Vec::new();
+        detach_containers(self, &mut stack);
+        while let Some(mut value) = stack.pop() {
+            detach_containers(&mut value, &mut stack);
+        }
+    }
+}
+
+/// Moves the lists and maps nested directly in `value` onto `stack` (leaving nulls behind) when
+/// `value` is their only owner, so that dropping `value` afterwards does not descend into them.
+fn detach_containers(value: &mut Value, stack: &mut Vec<Value>) {
+    match value {
+        Value::List(items) => {
+            if let Some(items) = Arc::get_mut(items) {
+                for item in items.iter_mut().filter(|v| v.is_container()) {
+                    stack.push(std::mem::replace(item, Value::Null));
+                }
+            }
+        }
+        Value::Map(map) => {
+            if let Some(map) = Arc::get_mut(map) {
+                for item in map.values_mut().filter(|v| v.is_container()) {
+                    stack.push(std::mem::replace(item, Value::Null));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Pushes the lists and maps nested directly in `value` onto `stack` with nesting level `level`.
+fn push_containers<'a>(value: &'a Value, level: usize, stack: &mut Vec<(&'a Value, usize)>) {
+    let containers = |v: &&'a Value| v.is_container();
+    match value {
+        Value::List(items) => stack.extend(items.iter().filter(containers).map(|v| (v, level))),
+        Value::Map(map) => stack.extend(map.values().filter(containers).map(|v| (v, level))),
+        _ => {}
+    }
+}
+
 impl Value {
     /// Nesting depth: 0 for scalars, one more than the deepest element for lists and maps.
+    /// Computed without recursion, so values of any depth can be measured.
     pub fn depth(&self) -> usize {
-        match self {
-            Value::List(items) => 1 + items.iter().map(Value::depth).max().unwrap_or(0),
-            Value::Map(map) => 1 + map.values().map(Value::depth).max().unwrap_or(0),
-            _ => 0,
+        let mut deepest = 0;
+        let mut stack = Vec::new();
+        if self.is_container() {
+            stack.push((self, 1));
         }
+        while let Some((value, level)) = stack.pop() {
+            deepest = deepest.max(level);
+            push_containers(value, level + 1, &mut stack);
+        }
+        deepest
+    }
+
+    fn is_container(&self) -> bool {
+        matches!(self, Value::List(_) | Value::Map(_))
     }
 
     /// The type name used in messages: `null`, `bool`, `int`, `float`, `str`, `list` or `map`.
@@ -273,12 +327,22 @@ pub(crate) fn check_value(value: &Value) -> crate::Result<()> {
             "an attribute cannot be set to null; remove it instead".into(),
         ));
     }
-    if value.depth() > MAX_VALUE_DEPTH {
+    if !fits_depth(value, MAX_VALUE_DEPTH) {
         return Err(crate::Error::InvalidArgument(format!(
             "attribute values may nest at most {MAX_VALUE_DEPTH} levels deep"
         )));
     }
     Ok(())
+}
+
+/// Whether `value` nests at most `levels` levels deep. It never descends below that bound, so
+/// the check recurses at most `levels + 1` calls deep however deep the value is.
+fn fits_depth(value: &Value, levels: usize) -> bool {
+    match value {
+        Value::List(items) => levels > 0 && items.iter().all(|v| fits_depth(v, levels - 1)),
+        Value::Map(map) => levels > 0 && map.values().all(|v| fits_depth(v, levels - 1)),
+        _ => true,
+    }
 }
 
 #[cfg(test)]
@@ -322,6 +386,18 @@ mod tests {
         // Null only inside containers.
         assert!(check_value(&Value::Null).is_err());
         assert!(check_value(&Value::from(vec![Value::Null])).is_ok());
+        // The deepest branch counts, wherever it is: [1, {"a": [[2]], "b": 3}, []] has depth 4.
+        let mut map = Attrs::new();
+        map.insert(
+            "a".into(),
+            Value::from(vec![Value::from(vec![Value::Int(2)])]),
+        );
+        map.insert("b".into(), Value::Int(3));
+        let mixed = Value::from(vec![Value::Int(1), Value::from(map), Value::from(vec![])]);
+        assert_eq!(mixed.depth(), 4);
+        assert_eq!(Value::from(vec![]).depth(), 1);
+        assert_eq!(Value::from(Attrs::new()).depth(), 1);
+        assert!(fits_depth(&mixed, 4) && !fits_depth(&mixed, 3));
     }
 
     #[test]

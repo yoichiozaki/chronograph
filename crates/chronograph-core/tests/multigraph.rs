@@ -415,6 +415,73 @@ fn record(weight: u64, tag: i64) -> Value {
     Value::Map(Arc::new(m))
 }
 
+/// A record of weight 1 whose only attribute is `x`.
+fn record_of(x: Value) -> Value {
+    let mut inner = Attrs::new();
+    inner.insert("x".into(), x);
+    let mut m = Attrs::new();
+    m.insert("attrs".into(), Value::from(inner));
+    m.insert("weight".into(), Value::Int(1));
+    Value::from(m)
+}
+
+#[test]
+fn parallel_edge_attributes_are_never_null() {
+    let mut g = Graph::new_multi(true);
+    g.add_nodes(["a", "b"]).unwrap();
+    let base = g.commit("base");
+    let mut w = base.branch();
+    w.add_parallel_edge("a", "b", Some("k"), 1, attrs(0))
+        .unwrap();
+    let invalid = |r: Result<(), Error>| matches!(r, Err(Error::InvalidArgument(_)));
+    assert!(invalid(
+        w.add_parallel_edge("a", "b", Some("n"), 1, [("x", Value::Null)])
+            .map(drop)
+    ));
+    // Change sets: a null attribute in the record before or after a change.
+    let null = record_of(Value::Null);
+    for (before, after) in [(None, Some(null.clone())), (Some(null.clone()), None)] {
+        let change = GraphDiff {
+            edge_attr_changes: vec![("a".into(), "b".into(), "n".into(), before, after)],
+            ..GraphDiff::default()
+        };
+        assert!(invalid(w.apply_diff(&change)));
+    }
+    let tip = w.commit("tip");
+    assert_eq!(tip.parallel_edge_count().unwrap(), 1);
+    assert!(diff(&base, &tip).unwrap().edge_attr_changes.len() == 1);
+    // Snapshot decoding: the same record in a version-2 multigraph snapshot.
+    let forge = |record: Value| {
+        let mut s = Graph::directed();
+        s.add_nodes(["a", "b"]).unwrap();
+        s.add_edge("a", "b", 1).unwrap();
+        s.set_edge_attr("a", "b", "k", record).unwrap();
+        as_multigraph(&s.commit("").to_bytes())
+    };
+    assert!(matches!(
+        Snapshot::from_bytes(&forge(null)),
+        Err(Error::InvalidFormat(_))
+    ));
+    // Nulls inside a list or map attribute are values like any other.
+    let mut map = Attrs::new();
+    map.insert("inner".into(), Value::Null);
+    for x in [Value::from(vec![Value::Null]), Value::from(map)] {
+        let bytes = forge(record_of(x.clone()));
+        let loaded = Snapshot::from_bytes(&bytes).unwrap();
+        assert_eq!(loaded.to_bytes(), bytes);
+        assert_eq!(loaded.parallel_edge("a", "b", "k").unwrap().attrs["x"], x);
+        let mut w = base.branch();
+        w.add_parallel_edge("a", "b", Some("k"), 1, [("x", x.clone())])
+            .unwrap();
+        let change = GraphDiff {
+            edge_attr_changes: vec![("a".into(), "b".into(), "j".into(), None, Some(record_of(x)))],
+            ..GraphDiff::default()
+        };
+        w.apply_diff(&change).unwrap();
+        assert_eq!(w.commit("").parallel_edge_count().unwrap(), 2);
+    }
+}
+
 fn crc32(data: &[u8]) -> u32 {
     let mut c = u32::MAX;
     for &b in data {

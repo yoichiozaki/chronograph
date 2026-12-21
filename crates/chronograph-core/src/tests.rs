@@ -350,6 +350,588 @@ fn batch_removals_and_reweights_are_atomic_and_report_the_first_error_in_input_o
 }
 
 #[test]
+fn rejected_attributed_nodes_take_no_handle() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b"]).unwrap();
+    let base = g.commit("base");
+    let mut w = base.branch();
+    w.set_node_attr("a", "kept", 1).unwrap();
+    let interned = w.lineage.symbols.len();
+    let mut deep = Value::Int(0);
+    for _ in 0..=MAX_VALUE_DEPTH {
+        deep = Value::from(vec![deep]);
+    }
+    let one = Value::Int(1);
+    let invalid = |r: Result<()>| matches!(r, Err(Error::InvalidArgument(_)));
+    assert!(invalid(w.add_node_with_attrs("n1", [("x", Value::Null)])));
+    assert!(invalid(w.add_node_with_attrs("n2", [("x", deep)])));
+    assert_eq!(
+        w.add_node_with_attrs("n3", [("k", one.clone()), ("k", Value::Int(2))]),
+        Err(Error::DuplicateAttribute {
+            target: AttrTarget::Node("n3".into()),
+            key: "k".into()
+        })
+    );
+    assert_eq!(
+        w.add_node_with_attrs("", [("k", one.clone())]),
+        Err(Error::EmptyNodeId)
+    );
+    assert_eq!(
+        w.add_node_with_attrs("a", [("k", one.clone())]),
+        Err(Error::NodeExists("a".into()))
+    );
+    assert_eq!(w.lineage.symbols.len(), interned);
+    assert!(
+        ["n1", "n2", "n3"]
+            .iter()
+            .all(|n| w.lineage.symbols.lookup(n).is_none())
+    );
+    w.add_node_with_attrs("ok", [("k", one)]).unwrap();
+    assert_eq!(w.lineage.symbols.lookup("ok"), Some(interned as Handle));
+    let tip = w.commit("tip");
+    assert_eq!((tip.state().bound, tip.node_count()), (3, 3));
+    assert_eq!(diff(&base, &tip).unwrap().len(), 3);
+}
+
+#[test]
+fn edge_attribute_batches_rebuild_each_owner_bucket_once() {
+    use crate::graph::work::{EDGE_ATTR_ENTRIES_WRITTEN as WRITTEN, take};
+    let k = 300usize;
+    for directed in [true, false] {
+        // The hub is interned first, so it owns every edge (smallest handle) though its ID sorts
+        // last, and the leaves are interned in reverse ID order.
+        let leaves: Vec<String> = (0..k).rev().map(|i| format!("leaf{i:03}")).collect();
+        let mut g = Graph::new(directed);
+        g.add_node("zhub").unwrap();
+        g.add_nodes(&leaves).unwrap();
+        g.add_edges(leaves.iter().map(|l| ("zhub", l.as_str(), 1)))
+            .unwrap();
+        let base = g.commit("star");
+        take(&WRITTEN);
+        let mut w = base.branch();
+        w.set_edge_attrs(
+            leaves
+                .iter()
+                .enumerate()
+                .map(|(i, l)| ("zhub", l.as_str(), "k", Value::Int(i as i64))),
+        )
+        .unwrap();
+        assert_eq!(take(&WRITTEN), k, "one rebuild of the hub's bucket");
+        let a = w.commit("attributed");
+        assert_eq!(diff(&base, &a).unwrap().edge_attr_changes.len(), k);
+        let bytes = a.to_bytes();
+        let decoded = Snapshot::from_bytes(&bytes).unwrap();
+        assert_eq!(take(&WRITTEN), k, "decoding rebuilds it once too");
+        assert_eq!(decoded.to_bytes(), bytes);
+        // Changing half of the maps rebuilds the bucket once and shares the other maps.
+        let mut w = a.branch();
+        fn named(directed: bool, l: &str) -> (&str, &str) {
+            if directed { ("zhub", l) } else { (l, "zhub") }
+        }
+        w.set_edge_attrs(leaves.iter().step_by(2).map(|l| {
+            let (p, q) = named(directed, l);
+            (p, q, "k", Value::Int(-1))
+        }))
+        .unwrap();
+        assert_eq!(take(&WRITTEN), k);
+        let b = w.commit("half");
+        assert_eq!(diff(&a, &b).unwrap().edge_attr_changes.len(), k / 2);
+        let (x, y) = (&leaves[0], &leaves[1]);
+        assert!(!Arc::ptr_eq(
+            &a.edge_attrs("zhub", x).unwrap(),
+            &b.edge_attrs("zhub", x).unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            &a.edge_attrs("zhub", y).unwrap(),
+            &b.edge_attrs("zhub", y).unwrap()
+        ));
+        // Removing every attribute, every edge or the hub empties the bucket in one step.
+        let mut w = a.branch();
+        w.remove_edge_attrs(leaves.iter().map(|l| ("zhub", l.as_str(), "k")))
+            .unwrap();
+        let mut v = a.branch();
+        v.remove_edges(leaves.iter().map(|l| ("zhub", l.as_str())))
+            .unwrap();
+        let mut u = a.branch();
+        u.remove_node("zhub").unwrap();
+        assert_eq!(take(&WRITTEN), 0);
+        for s in [w.commit(""), v.commit(""), u.commit("")] {
+            assert!(!s.has_attributes());
+            assert_eq!(diff(&a, &s).unwrap().edge_attr_changes.len(), k);
+        }
+        assert_eq!(diff(&a, &u.head().unwrap()).unwrap().removed_edges.len(), k);
+    }
+}
+
+#[test]
+fn rebuilding_an_ancestor_rebuilds_each_bucket_once() {
+    use crate::graph::work::{EDGE_ATTR_ENTRIES_WRITTEN as WRITTEN, take};
+    let k = 200usize;
+    for directed in [true, false] {
+        let leaves: Vec<String> = (0..k).map(|i| format!("leaf{i:03}")).collect();
+        let mut g = Graph::new(directed);
+        g.add_nodes(["hub", "x", "y"]).unwrap();
+        g.add_nodes(&leaves).unwrap();
+        g.add_edges(leaves.iter().map(|l| ("hub", l.as_str(), 1)))
+            .unwrap();
+        g.add_edges([("hub", "hub", 7), ("x", "y", 2)]).unwrap();
+        g.set_edge_attrs(
+            leaves
+                .iter()
+                .map(|l| ("hub", l.as_str(), "k", Value::Int(1))),
+        )
+        .unwrap();
+        let base = g.commit("attributed star");
+        let mut w = base.branch();
+        w.remove_node("hub").unwrap();
+        let tip = w.commit("hub removed");
+        take(&WRITTEN);
+        let (rebuilt, stats) = tip.rewind_counted(&base.inner.meta);
+        // The hub's out bucket (and in bucket, for the directed loop) once each, plus one
+        // insertion into every leaf's bucket; the hub's attribute bucket once.
+        let (rebuilds, written) = if directed {
+            (k + 2, 2 * k + 2)
+        } else {
+            (k + 1, 2 * k + 1)
+        };
+        assert_eq!(
+            (stats.buckets_rebuilt, stats.bucket_entries_written),
+            (rebuilds as u64, written as u64)
+        );
+        assert_eq!(take(&WRITTEN), k);
+        assert_eq!(rebuilt.to_bytes(), base.to_bytes());
+        assert!(rebuilt.same_version(&base));
+        // Buckets the commit did not touch stay shared with the descendant.
+        let x = handle(&tip, "x");
+        let out = |s: &Snapshot| s.state().entry(x).unwrap().out.clone();
+        assert!(Arc::ptr_eq(&out(&rebuilt), &out(&tip)));
+        // One reweighted edge at the hub: its two buckets, once each.
+        let mut w = base.branch();
+        w.set_weight("hub", "leaf000", 9).unwrap();
+        let tip = w.commit("reweighted");
+        let (rebuilt, stats) = tip.rewind_counted(&base.inner.meta);
+        assert_eq!(stats.buckets_rebuilt, 2);
+        assert_eq!(rebuilt.to_bytes(), base.to_bytes());
+    }
+}
+
+#[test]
+fn sparse_node_insertions_into_an_empty_version_build_no_dense_array() {
+    use crate::graph::work::{DENSE_NODE_SLOTS as SLOTS, take};
+    let n = 50_000usize;
+    let ids: Vec<String> = (0..n).map(|i| format!("n{i:05}")).collect();
+    let root = Graph::directed().commit("empty");
+    take(&SLOTS);
+    // A dense initial import keeps the bottom-up build.
+    let mut sibling = root.branch();
+    sibling.add_nodes(&ids).unwrap();
+    assert_eq!(take(&SLOTS), n);
+    let full = sibling.commit("full");
+    // A sibling adding one node gets handle `n`: path copying, no `n`-slot array.
+    let mut w = root.branch();
+    w.add_node("one").unwrap();
+    assert_eq!(take(&SLOTS), 0);
+    assert!(w.storage_stats().trie_nodes_created <= 8);
+    let one = w.commit("one");
+    assert_eq!((one.node_count(), one.state().bound), (1, n + 1));
+    assert!(one.has_node("one") && !one.has_node(&ids[0]));
+    // Removing every node and adding one back builds a one-slot array, not a bound-sized one.
+    let mut w = full.branch();
+    w.remove_nodes(&ids).unwrap();
+    w.add_node(&ids[0]).unwrap();
+    assert_eq!(take(&SLOTS), 1);
+    w.add_node(&ids[n - 1]).unwrap();
+    assert_eq!(take(&SLOTS), 0);
+    let two = w.commit("two");
+    assert_eq!(
+        two.nodes(),
+        [&ids[0], &ids[n - 1]].map(|s| Arc::<str>::from(s.as_str()))
+    );
+    assert_eq!(diff(&full, &two).unwrap().removed_nodes.len(), n - 2);
+}
+
+#[test]
+fn composite_edits_move_only_the_keys_they_touch_into_the_pending_set() {
+    use crate::graph::work::{PENDING_ENTRIES_MOVED as MOVED, take};
+    // Each edit touches two keys (a node or an edge, and one attribute); the work stays linear
+    // in the number of edits however many changes are pending already.
+    for k in [100usize, 200] {
+        let mut g = Graph::directed();
+        g.add_node("seed").unwrap();
+        let base = g.commit("base");
+        let mut w = base.branch();
+        take(&MOVED);
+        for i in 0..k {
+            w.add_node_with_attrs(&format!("x{i}"), [("k", Value::Int(i as i64))])
+                .unwrap();
+        }
+        assert_eq!(take(&MOVED), 2 * k);
+        let d = diff(&base, &w.commit("nodes")).unwrap();
+        assert_eq!((d.len(), d.added_nodes.len()), (2 * k, k));
+
+        let mut m = Graph::new_multi(true);
+        m.add_nodes((0..k).map(|i| i.to_string())).unwrap();
+        let mbase = m.commit("nodes");
+        let mut w = mbase.branch();
+        take(&MOVED);
+        for i in 0..k {
+            let n = i.to_string();
+            w.add_parallel_edge(&n, &n, Some("x"), 1, Vec::<(&str, Value)>::new())
+                .unwrap();
+        }
+        assert_eq!(take(&MOVED), 2 * k);
+        let tip = w.commit("loops");
+        let d = diff(&mbase, &tip).unwrap();
+        assert_eq!(tip.parallel_edge_count().unwrap(), k);
+        assert_eq!((d.added_edges.len(), d.edge_attr_changes.len()), (k, k));
+    }
+}
+
+#[test]
+fn transactions_merge_into_or_restore_the_pending_set() {
+    let mut g = Graph::directed();
+    g.add_node("a").unwrap();
+    let base = g.commit("base");
+    let mut w = base.branch();
+    w.add_node("x").unwrap();
+    w.set_node_attr("x", "k", 1).unwrap();
+    // A composite edit of a pending key keeps its first before and takes the last after.
+    let raise = GraphDiff {
+        node_attr_changes: vec![(
+            "x".into(),
+            "k".into(),
+            Some(Value::Int(1)),
+            Some(Value::Int(2)),
+        )],
+        ..GraphDiff::default()
+    };
+    w.apply_diff(&raise).unwrap();
+    // A failing one restores the state and the pending set.
+    let failed = w.transaction(|g| {
+        g.remove_node("x")?;
+        g.add_node("a")
+    });
+    assert_eq!(failed, Err(Error::NodeExists("a".into())));
+    assert!(w.has_node("x"));
+    let tip = w.commit("tip");
+    let d = diff(&base, &tip).unwrap();
+    assert_eq!(d.added_nodes, vec![Arc::<str>::from("x")]);
+    assert_eq!(
+        d.node_attr_changes,
+        vec![("x".into(), "k".into(), None, Some(Value::Int(2)))]
+    );
+    assert_eq!(d.len(), 2);
+    assert_eq!(
+        (
+            tip.meta().delta.nodes.len(),
+            tip.meta().delta.node_attrs.len()
+        ),
+        (1, 1)
+    );
+    assert!(base.has_node("a") && !base.has_node("x"));
+}
+
+#[test]
+fn parallel_edge_reads_decode_and_sort_only_what_they_return() {
+    use crate::graph::work::{RECORD_DECODES, SORTED_NODE_LISTS, take};
+    let isolated: Vec<String> = (0..500).map(|i| format!("iso{i:03}")).collect();
+    let k = 100usize;
+    for directed in [true, false] {
+        let mut g = Graph::new_multi(directed);
+        g.add_nodes(["a", "b"]).unwrap();
+        g.add_nodes(&isolated).unwrap();
+        let empty = g.commit("isolated nodes");
+        take(&SORTED_NODE_LISTS);
+        assert_eq!(empty.parallel_edge_count().unwrap(), 0);
+        assert_eq!(take(&SORTED_NODE_LISTS), 0);
+        for i in 0..k {
+            let key = format!("k{i:03}");
+            let attrs = [("i", Value::Int(i as i64))];
+            g.add_parallel_edge("b", "a", Some(&key), i as u64, attrs)
+                .unwrap();
+        }
+        let s = g.commit("keys");
+        take(&RECORD_DECODES);
+        assert_eq!(s.parallel_edge_count().unwrap(), k);
+        let e = s.parallel_edge("b", "a", "k042").unwrap();
+        assert_eq!((take(&RECORD_DECODES), take(&SORTED_NODE_LISTS)), (1, 0));
+        let (u, v) = if directed { ("b", "a") } else { ("a", "b") };
+        assert_eq!((&*e.u, &*e.v, &*e.key, e.weight), (u, v, "k042", 42));
+        assert_eq!(e.attrs.get("i"), Some(&Value::Int(42)));
+        assert_eq!(s.parallel_edge("a", "b", "k042").is_ok(), !directed);
+        let not_found = |key: &str| Error::ParallelEdgeNotFound {
+            u: "b".into(),
+            v: "a".into(),
+            key: key.into(),
+        };
+        assert_eq!(
+            s.parallel_edge("b", "a", "absent"),
+            Err(not_found("absent"))
+        );
+        assert_eq!(
+            s.parallel_edge("b", "zz", "k000"),
+            Err(Error::NodeNotFound("zz".into()))
+        );
+        // Counts agree with the full listing after removal, merge, time travel and decoding.
+        let count = |s: &Snapshot| {
+            let n = s.parallel_edge_count().unwrap();
+            assert_eq!(n, s.parallel_edges().unwrap().len());
+            n
+        };
+        let mut w = s.branch();
+        w.remove_node("a").unwrap();
+        assert_eq!(count(&w.commit("removed")), 0);
+        let (mut x, mut y) = (s.branch(), s.branch());
+        x.add_parallel_edge("a", "b", Some("x"), 1, Vec::<(&str, Value)>::new())
+            .unwrap();
+        y.remove_parallel_edge("b", "a", "k000").unwrap();
+        let merged = merge(&x.commit("x"), &y.commit("y"), "merged").unwrap();
+        assert_eq!(count(&merged), k);
+        assert_eq!(count(&merged.parent().unwrap()), k + 1);
+        assert_eq!(count(&Snapshot::from_bytes(&merged.to_bytes()).unwrap()), k);
+    }
+}
+
+#[test]
+fn versions_hold_no_more_nodes_than_a_snapshot_stores() {
+    use crate::graph::{MAX_LIVE_NODES, live_nodes_fit};
+    let max = u32::MAX as usize;
+    // The format stores fewer than 2^32 - 1 nodes; edits and the decoder share this limit, one
+    // below the number of distinct IDs a lineage can intern.
+    assert_eq!(MAX_LIVE_NODES, max - 1);
+    assert!(live_nodes_fit(0, max - 1) && live_nodes_fit(max - 2, 1));
+    assert!(!live_nodes_fit(0, max) && !live_nodes_fit(max - 1, 1));
+    assert!(!live_nodes_fit(max, 0) && !live_nodes_fit(usize::MAX, 1));
+    #[cfg(target_pointer_width = "64")]
+    assert!(!live_nodes_fit(0, max + 1));
+    assert_eq!(MAX_LIVE_NODES + 1, crate::symbols::MAX_HANDLES);
+}
+
+#[test]
+fn removed_nodes_leave_no_vacant_trie_leaves() {
+    let ids: Vec<String> = (0..1024).map(|i| format!("n{i:04}")).collect();
+    let mut g = Graph::directed();
+    g.add_nodes(&ids).unwrap();
+    g.set_node_attrs(ids.iter().map(|n| (n.as_str(), "k", Value::Int(1))))
+        .unwrap();
+    let base = g.commit("full");
+    let leaves = |s: &Snapshot| s.storage_sharing(s).leaves;
+    assert_eq!(leaves(&base), 32);
+    let mut half = base.branch();
+    half.remove_nodes(&ids[..512]).unwrap();
+    let half = half.commit("half");
+    let mut none = base.branch();
+    none.remove_nodes(&ids).unwrap();
+    let none = none.commit("none");
+    assert_eq!((leaves(&half), leaves(&none)), (16, 0));
+    assert_eq!(none.state().nodes.node_count(), 1);
+    assert_eq!(none.state().node_attrs.node_count(), 1);
+    assert_eq!(none.to_bytes(), Graph::directed().commit("none").to_bytes());
+    // The original and the partly retained sibling are intact.
+    assert_eq!(
+        (leaves(&base), base.node_count(), half.node_count()),
+        (32, 1024, 512)
+    );
+    assert_eq!(half.node_attr(&ids[600], "k").unwrap(), Some(Value::Int(1)));
+    // Rebuilding the full version from the empty one restores its storage.
+    let back = none.parent().unwrap();
+    assert_eq!((leaves(&back), back.to_bytes()), (32, base.to_bytes()));
+}
+
+#[test]
+fn ancestry_checks_and_one_sided_walks_collect_only_the_paths_they_use() {
+    use crate::graph::work::{PATH_ENTRIES, take};
+    let mut g = Graph::directed();
+    g.add_node("x").unwrap();
+    let root = g.commit("root");
+    let mut tip = root.clone();
+    for i in 0..300 {
+        tip = g.commit(&i.to_string());
+    }
+    let mut side = root.branch();
+    side.add_node("s").unwrap();
+    let sibling = side.commit("sibling");
+    let other = Graph::directed().commit("another lineage");
+    take(&PATH_ENTRIES);
+    // Ancestry predicates walk parent links in constant space.
+    assert!(root.is_ancestor_of(&tip) && tip.is_ancestor_of(&tip));
+    assert!(!tip.is_ancestor_of(&root) && !root.is_ancestor_of(&other));
+    assert!(!sibling.is_ancestor_of(&tip) && !tip.is_ancestor_of(&sibling));
+    let rebuilt = tip.parent().unwrap();
+    assert!(rebuilt.is_ancestor_of(&tip) && !tip.is_ancestor_of(&rebuilt));
+    assert_eq!(take(&PATH_ENTRIES), 0);
+    // One-sided operations collect only the side they replay: nothing when it is empty.
+    assert!(diff_since_common_ancestor(&tip, &root).unwrap().is_empty());
+    assert!(rebase(&root, &tip).unwrap().same_version(&tip));
+    assert_eq!(take(&PATH_ENTRIES), 0);
+    let added: Vec<Arc<str>> = vec!["s".into()];
+    assert_eq!(
+        diff_since_common_ancestor(&tip, &sibling)
+            .unwrap()
+            .added_nodes,
+        added
+    );
+    assert_eq!(take(&PATH_ENTRIES), 1);
+    let moved = rebase(&sibling, &tip).unwrap();
+    assert_eq!(take(&PATH_ENTRIES), 1);
+    assert!(moved.has_node("s") && moved.depth() == tip.depth() + 1);
+    // A diff uses both sides.
+    assert_eq!(diff(&tip, &sibling).unwrap().added_nodes, added);
+    assert_eq!(take(&PATH_ENTRIES), 301);
+}
+
+#[test]
+fn new_trie_roots_count_as_created_nodes() {
+    let added = |base: &Snapshot, next: &Snapshot| {
+        next.storage_sharing(next).trie_nodes - base.storage_sharing(base).trie_nodes
+    };
+    // One node past a full trie of 1024 (height 1) or 32768 nodes (height 2): a new root, the
+    // branches below it and a leaf.
+    for (n, created) in [(1024usize, 3u64), (32_768, 4)] {
+        let mut g = Graph::directed();
+        g.add_nodes((0..n).map(|i| i.to_string())).unwrap();
+        let base = g.commit("full");
+        let mut child = base.branch();
+        child.add_node("new").unwrap();
+        let st = child.storage_stats();
+        let next = child.commit("grown");
+        assert_eq!((st.trie_nodes_created, st.trie_nodes_copied), (created, 0));
+        assert_eq!(added(&base, &next), created);
+    }
+    // A sparse insertion that adds two levels at once (handle 40000 into an empty trie).
+    let root = Graph::directed().commit("empty");
+    let mut sibling = root.branch();
+    sibling
+        .add_nodes((0..40_000).map(|i| format!("s{i}")))
+        .unwrap();
+    let mut w = root.branch();
+    w.add_node("far").unwrap();
+    let st = w.storage_stats();
+    let far = w.commit("far");
+    assert_eq!(st.trie_nodes_created, 5);
+    assert_eq!(added(&root, &far), 5);
+}
+
+#[test]
+fn visitors_keep_no_iterator_stack() {
+    use crate::graph::work::{PVEC_ITERATORS, take};
+    let chain: Vec<String> = (0..2000).map(|i| format!("v{i:04}")).collect();
+    for directed in [true, false] {
+        let empty = Graph::new(directed).commit("empty");
+        let mut g = Graph::new(directed);
+        g.add_nodes(["a", "b", "c"]).unwrap();
+        g.add_edges([("a", "b", 1), ("b", "c", 2), ("c", "c", 3)])
+            .unwrap();
+        let one_leaf = g.commit("one leaf");
+        let mut g = Graph::new(directed);
+        g.add_nodes(&chain).unwrap();
+        g.add_edges(chain.windows(2).map(|w| (w[0].as_str(), w[1].as_str(), 1)))
+            .unwrap();
+        g.add_edge(&chain[0], &chain[0], 5).unwrap();
+        let levels = g.commit("several levels");
+        for s in [&empty, &one_leaf, &levels] {
+            take(&PVEC_ITERATORS);
+            let (mut nodes, mut edges, mut loops) = (0, 0, 0);
+            s.for_each_node(|_| nodes += 1);
+            s.for_each_edge(|u, v, _| {
+                edges += 1;
+                loops += usize::from(u == v);
+            });
+            assert_eq!(take(&PVEC_ITERATORS), 0);
+            assert_eq!((nodes, edges), (s.node_count(), s.edge_count()));
+            assert_eq!(loops, usize::from(s.node_count() > 0));
+            let mut seen = Vec::new();
+            s.for_each_edge(|u, v, w| seen.push((Arc::from(u), Arc::from(v), w)));
+            seen.sort();
+            let mut listed = s.edges();
+            if !directed {
+                // `edges()` lists undirected edges smaller ID first; visitors in either order.
+                for e in &mut seen {
+                    if e.0 > e.1 {
+                        std::mem::swap(&mut e.0, &mut e.1);
+                    }
+                }
+                seen.sort();
+            }
+            listed.sort();
+            assert_eq!(seen, listed);
+        }
+    }
+}
+
+#[test]
+fn node_batches_report_the_first_invalid_id_in_input_order() {
+    let mut g = Graph::directed();
+    g.add_node("x").unwrap();
+    let base = g.commit("x");
+    let mut g = base.branch();
+    g.add_node("pending").unwrap();
+    let cases: [(&[&str], Error); 7] = [
+        (&["x", ""], Error::NodeExists("x".into())),
+        (&["x", "a", "a"], Error::NodeExists("x".into())),
+        (&["x", "x"], Error::NodeExists("x".into())),
+        (&["a", "a", "x"], Error::DuplicateNode("a".into())),
+        (&["a", "", "a"], Error::EmptyNodeId),
+        (&["a", "pending", ""], Error::NodeExists("pending".into())),
+        (&["a", "b", "b", "x", ""], Error::DuplicateNode("b".into())),
+    ];
+    for (ids, expected) in cases {
+        assert_eq!(g.add_nodes(ids.iter().copied()), Err(expected), "{ids:?}");
+    }
+    let tip = g.commit("only the pending node");
+    let added: Vec<Arc<str>> = vec!["pending".into()];
+    assert_eq!(diff(&base, &tip).unwrap().added_nodes, added);
+    assert_eq!(tip.meta().delta.nodes.len(), 1);
+}
+
+#[test]
+fn rebuilt_ancestors_keep_their_own_storage_bounds() {
+    let bounds = |s: &Snapshot| (s.state().bound, s.state().weight_bound);
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b", "c"]).unwrap();
+    g.add_edges([("a", "b", 1), ("b", "c", 1), ("c", "a", 1)])
+        .unwrap();
+    let base = g.commit_at("base", 10).unwrap();
+    g.remove_edge("c", "a").unwrap();
+    let split = g.commit_at("split", 20).unwrap();
+    g.add_nodes((0..10).map(|i| i.to_string())).unwrap();
+    let extra = g.commit_at("extra", 30).unwrap();
+    // A net-zero commit that still raises both high-water marks.
+    g.add_node("temp").unwrap();
+    g.add_edge("a", "temp", u64::MAX).unwrap();
+    g.remove_node("temp").unwrap();
+    let tip = g.commit_at("net zero", 40).unwrap();
+    assert!(tip.meta().delta.nodes.is_empty() && tip.meta().delta.edges.is_empty());
+    assert_eq!(
+        [bounds(&split), bounds(&extra), bounds(&tip)],
+        [(3, 1), (13, 1), (14, u64::MAX)]
+    );
+    let rebuilt = [
+        (tip.parent().unwrap(), &extra),
+        (tip.ancestor(split.version_id()).unwrap(), &split),
+        (tip.as_of(25).unwrap(), &split),
+        (extra.parent().unwrap(), &split),
+    ];
+    for (copy, original) in &rebuilt {
+        assert!(copy.same_version(original));
+        assert_eq!(bounds(copy), bounds(original));
+        assert_eq!(copy.to_bytes(), original.to_bytes());
+        assert_eq!(copy.content_digest(), original.content_digest());
+    }
+    // So an index takes the same decisions for every handle of one version.
+    let index = StrongComponents::build_with(&base, UpdatePolicy::Dynamic).unwrap();
+    let moved = index.at(&split).unwrap();
+    for (copy, _) in &rebuilt[1..] {
+        let other = index.at(copy).unwrap();
+        assert_eq!(
+            (other.mode(), &other.stats().reason),
+            (moved.mode(), &moved.stats().reason)
+        );
+        assert_eq!(other.components(), moved.components());
+    }
+}
+
+#[test]
 fn undirected_edges_are_stored_once_logically_and_self_loops_count_once() {
     let mut g = Graph::undirected();
     g.add_nodes(["a", "b", "c"]).unwrap();

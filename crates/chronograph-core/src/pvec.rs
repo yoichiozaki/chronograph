@@ -4,7 +4,9 @@
 //! the path from the root to the touched leaf (`O(log_32 n)` nodes, each at most 32 entries);
 //! all other subtrees stay shared with every version that still references them. Updates on a
 //! uniquely owned path mutate in place (`Arc::make_mut`), so a workspace applying many edits
-//! before a commit pays for copies only once per touched path.
+//! before a commit pays for copies only once per touched path. A leaf whose last occupied slot
+//! is vacated is dropped together with the branches it leaves empty, so the trie only holds
+//! regions with occupied slots (plus the root).
 
 use std::sync::Arc;
 
@@ -64,7 +66,7 @@ impl<S> Branch<S> {
 pub(crate) struct CopyStats {
     /// Shared trie nodes (branches and leaves) that had to be copied.
     pub copied: u64,
-    /// Trie nodes newly allocated because the path did not exist yet.
+    /// Trie nodes newly allocated because the path did not exist yet (new roots included).
     pub created: u64,
 }
 
@@ -126,25 +128,29 @@ impl<S: Slot> PVec<S> {
         }
     }
 
-    fn grow_to(&mut self, i: usize) {
+    /// Adds root levels until index `i` fits; returns the number of roots allocated.
+    fn grow_to(&mut self, i: usize) -> u64 {
+        let mut grown = 0;
         while (i >> self.capacity_bits()) != 0 {
             let old = std::mem::replace(&mut self.root, Arc::new(Branch::empty(self.height + 1)));
             self.height += 1;
             if let Some(Branch::Inner(kids)) = Arc::get_mut(&mut self.root) {
                 kids[0] = Some(old);
             }
+            grown += 1;
         }
+        grown
     }
 
-    /// Path-copies down to slot `i` (creating missing nodes), applies `f` and keeps `len`
-    /// consistent. Copies are reported in `stats`.
+    /// Path-copies down to slot `i` (creating missing nodes, including new roots), applies `f`
+    /// and keeps `len` consistent. Copies are reported in `stats`.
     pub(crate) fn update<R>(
         &mut self,
         i: usize,
         stats: &mut CopyStats,
         f: impl FnOnce(&mut S) -> R,
     ) -> R {
-        self.grow_to(i);
+        stats.created += self.grow_to(i);
         let mut level = self.height;
         if Arc::get_mut(&mut self.root).is_none() {
             stats.copied += 1;
@@ -181,10 +187,44 @@ impl<S: Slot> PVec<S> {
         };
         match (was_vacant, now_vacant) {
             (true, false) => self.len += 1,
-            (false, true) => self.len -= 1,
+            (false, true) => {
+                self.len -= 1;
+                self.prune(i);
+            }
             _ => {}
         }
         out
+    }
+
+    /// After slot `i` became vacant: removes its leaf if every slot of it is vacant, and every
+    /// branch below the root left without children, so vacant regions keep no trie nodes and
+    /// iteration does not visit them. The path to `i` was just made unique by `update`, so
+    /// nothing is copied.
+    fn prune(&mut self, i: usize) {
+        fn go<S: Slot>(node: &mut Branch<S>, i: usize, level: u32) -> bool {
+            let k = (i >> (BITS * level)) & MASK;
+            match node {
+                Branch::Inner(kids) => {
+                    let Some(child) = kids[k].as_mut() else {
+                        return false;
+                    };
+                    if go(Arc::make_mut(child), i, level - 1) {
+                        kids[k] = None;
+                    }
+                    kids.iter().all(Option::is_none)
+                }
+                Branch::Leaves(kids) => {
+                    if kids[k]
+                        .as_ref()
+                        .is_some_and(|leaf| leaf.slots.iter().all(Slot::is_vacant))
+                    {
+                        kids[k] = None;
+                    }
+                    kids.iter().all(Option::is_none)
+                }
+            }
+        }
+        go(Arc::make_mut(&mut self.root), i, self.height);
     }
 
     /// Stores `value` at `i`, returning the previous slot value (vacant if none).
@@ -249,10 +289,24 @@ impl<S: Slot> PVec<S> {
 
     /// Iterates non-vacant slots in index order.
     pub(crate) fn iter(&self) -> Iter<'_, S> {
+        #[cfg(test)]
+        crate::graph::work::add(&crate::graph::work::PVEC_ITERATORS, 1);
         Iter {
             stack: vec![(&*self.root, 0, 0, self.height)],
             leaf: None,
         }
+    }
+
+    /// Calls `f` for every non-vacant slot in index order without allocating: unlike
+    /// [`PVec::iter`] it keeps no heap stack, recursing once per trie level instead.
+    pub(crate) fn for_each(&self, mut f: impl FnMut(usize, &S)) {
+        self.for_each_leaf(&mut |base, leaf| {
+            for (j, s) in leaf.slots.iter().enumerate() {
+                if !s.is_vacant() {
+                    f(base + j, s);
+                }
+            }
+        });
     }
 
     /// Dense copy of slots `0..n`. Every non-vacant slot must lie below `n`. `O(n)` plus one walk
@@ -766,6 +820,37 @@ mod tests {
         });
         changes.sort_unstable();
         assert_eq!(changes, vec![7, 39_000]);
+    }
+
+    #[test]
+    fn vacated_leaves_and_empty_branches_are_dropped() {
+        let full: Vec<Option<u32>> = (0..2048u32).map(Some).collect();
+        let base = PVec::from_dense(&full);
+        assert_eq!(base.leaf_sharing(&base).0, 64);
+        // Vacating one whole leaf drops it; the same contents built densely look alike.
+        let mut v = base.clone();
+        let mut st = CopyStats::default();
+        for i in 32..64 {
+            v.set(i, None, &mut st);
+        }
+        let mut dense = full.clone();
+        dense[32..64].fill(None);
+        let expected = PVec::from_dense(&dense);
+        assert_eq!(v.len(), 2016);
+        assert!(v.iter().eq(expected.iter()));
+        assert_eq!(v.leaf_sharing(&v).0, expected.leaf_sharing(&expected).0);
+        assert_eq!(v.node_count(), expected.node_count());
+        // Vacating every slot leaves the bare root; the original keeps all of its leaves.
+        let mut empty = base.clone();
+        for i in 0..2048 {
+            empty.set(i, None, &mut st);
+        }
+        assert_eq!((empty.len(), empty.node_count()), (0, 1));
+        assert_eq!(empty.iter().count(), 0);
+        assert_eq!((base.len(), base.leaf_sharing(&base).0), (2048, 64));
+        // The pruned trie grows back as usual.
+        empty.set(1500, Some(7), &mut st);
+        assert_eq!(empty.iter().collect::<Vec<_>>(), [(1500, &Some(7))]);
     }
 
     #[test]

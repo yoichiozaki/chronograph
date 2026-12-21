@@ -51,13 +51,11 @@ impl SymbolTable {
         read(&self.index).get(name).copied()
     }
 
-    /// [`SymbolTable::lookup`] for many names under one read lock.
-    pub(crate) fn lookup_many<'a>(
-        &self,
-        names: impl IntoIterator<Item = &'a str>,
-    ) -> Vec<Option<Handle>> {
+    /// [`SymbolTable::lookup`] for many names under one read lock. The names are resolved
+    /// `&str`s, so no caller code runs while the lock is held.
+    pub(crate) fn lookup_many(&self, names: &[&str]) -> Vec<Option<Handle>> {
         let index = read(&self.index);
-        names.into_iter().map(|n| index.get(n).copied()).collect()
+        names.iter().map(|&n| index.get(n).copied()).collect()
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -103,15 +101,13 @@ impl SymbolTable {
 
     /// Interns all names (existing names keep their handle). Callers validate capacity first,
     /// so the error path only guards against pathological growth. Each name is hashed once
-    /// when it is new; the chunk directory is grown at most once per chunk.
-    pub(crate) fn intern_many<'a, I>(&self, names: I) -> Result<Vec<Handle>>
-    where
-        I: IntoIterator<Item = &'a str>,
-    {
+    /// when it is new; the chunk directory is grown at most once per chunk. The names are
+    /// resolved `&str`s, so no caller code runs while the index is locked.
+    pub(crate) fn intern_many(&self, names: &[&str]) -> Result<Vec<Handle>> {
         let mut index = write(&self.index);
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(names.len());
         let mut dir: Option<Arc<Vec<Chunk>>> = None;
-        for name in names {
+        for &name in names {
             if let Some(&h) = index.get(name) {
                 out.push(h);
                 continue;
@@ -182,12 +178,13 @@ mod tests {
     #[test]
     fn interning_is_stable_and_views_are_snapshots() {
         let t = SymbolTable::default();
-        let hs = t.intern_many(["b", "a", "b"]).unwrap();
+        let hs = t.intern_many(&["b", "a", "b"]).unwrap();
         assert_eq!(hs, vec![0, 1, 0]);
         let view = t.view();
         assert_eq!(view.get(0), "b");
         let many: Vec<String> = (0..10_000).map(|i| format!("n{i}")).collect();
-        let handles = t.intern_many(many.iter().map(String::as_str)).unwrap();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        let handles = t.intern_many(&many).unwrap();
         assert_eq!(handles[9_999], 10_001);
         let view2 = t.view();
         assert_eq!(view2.get(10_001), "n9999");
@@ -203,13 +200,13 @@ mod tests {
         let t = SymbolTable::default();
         assert!(t.ranks(0, false).is_none());
         // Interning order differs from byte order; "Z" < "a" < "aa" < "b" < "é" in UTF-8 bytes.
-        t.intern_many(["b", "é", "a", "Z", "aa"]).unwrap();
+        t.intern_many(&["b", "é", "a", "Z", "aa"]).unwrap();
         assert!(t.ranks(5, false).is_none());
         let r = t.ranks(5, true).unwrap();
         assert_eq!(&r[..], &[3, 4, 1, 0, 2]);
         let again = t.ranks(3, false).unwrap();
         assert!(Arc::ptr_eq(&r, &again), "a covering table is reused");
-        t.intern_many(["ab"]).unwrap();
+        t.intern_many(&["ab"]).unwrap();
         // The cached table still covers versions that use only the first five handles.
         assert!(Arc::ptr_eq(&t.ranks(5, false).unwrap(), &r));
         assert!(t.ranks(6, false).is_none());

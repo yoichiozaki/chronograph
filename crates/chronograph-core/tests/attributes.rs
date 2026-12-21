@@ -388,6 +388,53 @@ fn unchanged_attribute_maps_are_shared_between_versions() {
 }
 
 #[test]
+fn same_value_writes_keep_the_stored_maps() {
+    let nan = Value::Float(f64::from_bits(0x7ff8_0000_0000_1234));
+    let nested = || Value::from(vec![Value::from("a"), Value::Float(f64::NAN)]);
+    let mut g = Graph::undirected();
+    g.add_nodes(["x", "y", "z"]).unwrap();
+    g.add_edges([("x", "y", 1), ("y", "z", 1)]).unwrap();
+    g.set_node_attrs([
+        ("x", "f", nan.clone()),
+        ("y", "f", nested()),
+        ("z", "f", Value::Float(-0.0)),
+    ])
+    .unwrap();
+    g.set_edge_attrs([("x", "y", "f", nan.clone()), ("y", "z", "f", nested())])
+        .unwrap();
+    let base = g.commit("base");
+    let mut w = base.branch();
+    // A bit-identical NaN and an equal (separately built) nested value are no change; -0.0 to
+    // 0.0 is one.
+    w.set_node_attrs([
+        ("x", "f", nan.clone()),
+        ("y", "f", nested()),
+        ("z", "f", Value::Float(0.0)),
+    ])
+    .unwrap();
+    w.set_edge_attrs([("y", "x", "f", nan), ("z", "y", "f", nested())])
+        .unwrap();
+    assert!(w.has_uncommitted_edits());
+    let next = w.commit("rewritten");
+    let shared = |a: Arc<Attrs>, b: Arc<Attrs>| Arc::ptr_eq(&a, &b);
+    let node = |s: &Snapshot, n: &str| s.node_attrs(n).unwrap();
+    let edge = |s: &Snapshot, u: &str, v: &str| s.edge_attrs(u, v).unwrap();
+    assert!(shared(node(&base, "x"), node(&next, "x")));
+    assert!(shared(node(&base, "y"), node(&next, "y")));
+    assert!(!shared(node(&base, "z"), node(&next, "z")));
+    assert!(shared(edge(&base, "x", "y"), edge(&next, "x", "y")));
+    assert!(shared(edge(&base, "y", "z"), edge(&next, "y", "z")));
+    let d = diff(&base, &next).unwrap();
+    let flip = (
+        "z".into(),
+        "f".into(),
+        Some(Value::Float(-0.0)),
+        Some(Value::Float(0.0)),
+    );
+    assert_eq!((d.len(), d.node_attr_changes), (1, vec![flip]));
+}
+
+#[test]
 fn apply_diff_and_merge_follow_the_three_way_rule_for_attributes() {
     let mut g = Graph::undirected();
     g.add_nodes(["a", "b", "c"]).unwrap();
