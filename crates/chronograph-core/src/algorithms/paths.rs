@@ -7,7 +7,7 @@
 //! (by node ID), which may select a different one of several shortest paths than NetworkX.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, BinaryHeap, HashSet};
+use std::collections::{BTreeSet, BinaryHeap, HashSet, VecDeque};
 
 use super::frozen::{Frozen, NONE};
 use super::search::{INF, search, step};
@@ -122,33 +122,93 @@ pub fn multi_source_shortest_path_length(
     ))
 }
 
-/// Graph Voronoi cells: every node reached from `centers` is assigned to its nearest center
-/// (ties by the deterministic search order). Returns the cells, each center's list sorted and
-/// including the center, and the sorted list of nodes no center reaches.
+/// Multi-source search labelling every reached node with `(distance, owner)`: its distance to
+/// the nearest of `starts` (sorted, deduplicated) and the smallest such start. Labels compare
+/// lexicographically, which adding a nonnegative step preserves, so Dijkstra on the pair is
+/// exact even with zero weights. `NONE` marks unreached nodes.
+fn nearest_starts(g: &Frozen, starts: &[usize], weighted: bool) -> (Vec<u128>, Vec<u32>) {
+    let n = g.n();
+    let mut dist = vec![INF; n];
+    let mut owner = vec![NONE; n];
+    if !weighted {
+        // Starts enter in index order, so every level is dequeued in order of owners and a
+        // node is first discovered from its smallest nearest start.
+        let mut queue = VecDeque::new();
+        for &c in starts {
+            dist[c] = 0;
+            owner[c] = c as u32;
+            queue.push_back(c);
+        }
+        while let Some(x) = queue.pop_front() {
+            for &y in g.adj(x, false).0 {
+                let y = y as usize;
+                if dist[y] == INF {
+                    dist[y] = dist[x] + 1;
+                    owner[y] = owner[x];
+                    queue.push_back(y);
+                }
+            }
+        }
+        return (dist, owner);
+    }
+    let mut heap = BinaryHeap::new();
+    for &c in starts {
+        dist[c] = 0;
+        owner[c] = c as u32;
+        heap.push(Reverse((0u128, c as u32, c as u32)));
+    }
+    while let Some(Reverse((d, o, x))) = heap.pop() {
+        let x = x as usize;
+        if (d, o) != (dist[x], owner[x]) {
+            continue;
+        }
+        let (to, ws) = g.adj(x, false);
+        for (&y, &w) in to.iter().zip(ws) {
+            let y = y as usize;
+            let nd = d + u128::from(w);
+            if (nd, o) < (dist[y], owner[y]) {
+                dist[y] = nd;
+                owner[y] = o;
+                heap.push(Reverse((nd, o, y as u32)));
+            }
+        }
+    }
+    (dist, owner)
+}
+
+/// Graph Voronoi cells: every reached node other than a center is assigned to the center with
+/// the smallest `(distance, ID)`, so ties go to the smaller center ID; every center keeps its
+/// own cell. Returns the cells, each center's list sorted and including the center, and the
+/// sorted list of nodes no center reaches.
 pub fn voronoi_cells(
     snapshot: &Snapshot,
     centers: &[&str],
     weighted: bool,
 ) -> Result<(NodeMap<Nodes>, Nodes)> {
     let g = snapshot.frozen();
-    let starts = g.indexes(centers)?;
+    let mut starts = g.indexes(centers)?;
     if starts.is_empty() {
         return Err(Error::InvalidArgument("centers must not be empty".into()));
     }
-    let tree = search(&g, &starts, weighted, false, None, None);
+    starts.sort_unstable();
+    starts.dedup();
+    let (dist, owner) = nearest_starts(&g, &starts, weighted);
+    let mut is_center = vec![false; g.n()];
+    for &c in &starts {
+        is_center[c] = true;
+    }
     let mut cells: Vec<Vec<usize>> = vec![Vec::new(); g.n()];
     let mut unreachable = Vec::new();
     for v in 0..g.n() {
-        if tree.dist[v] == INF {
+        if dist[v] == INF {
             unreachable.push(v);
+        } else if is_center[v] {
+            cells[v].push(v);
         } else {
-            cells[tree.path(v)[0]].push(v);
+            cells[owner[v] as usize].push(v);
         }
     }
     let mut out = NodeMap::new();
-    let mut starts = starts;
-    starts.sort_unstable();
-    starts.dedup();
     for c in starts {
         out.insert(g.id(c), to_ids(&g, std::mem::take(&mut cells[c])));
     }
@@ -563,4 +623,146 @@ pub fn k_shortest_paths(
         .into_iter()
         .map(|(c, p)| (c, ids_path(&g, &p)))
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use super::super::rng::Rng;
+    use super::*;
+    use crate::graph::Graph;
+
+    fn snapshot(directed: bool, nodes: &[&str], edges: &[(&str, &str, u64)]) -> Snapshot {
+        let mut names: BTreeSet<&str> = nodes.iter().copied().collect();
+        for &(u, v, _) in edges {
+            names.extend([u, v]);
+        }
+        let mut g = Graph::new(directed);
+        g.add_nodes(names).unwrap();
+        g.add_edges(edges.iter().copied()).unwrap();
+        g.commit("test")
+    }
+
+    fn strs(nodes: &[std::sync::Arc<str>]) -> Vec<&str> {
+        nodes.iter().map(|s| &**s).collect()
+    }
+
+    /// A random graph on `n` nodes `"0"`, `"1"`, ... with weights in `0..=wmax`.
+    fn random_snapshot(
+        rng: &mut Rng,
+        directed: bool,
+        n: usize,
+        m: usize,
+        wmax: u64,
+    ) -> (Snapshot, Vec<(usize, usize, u64)>) {
+        let names: Vec<String> = (0..n).map(|i| format!("{i:02}")).collect();
+        let mut seen = BTreeSet::new();
+        let mut edges = Vec::new();
+        for _ in 0..m {
+            let (u, v) = (rng.below(n as u64) as usize, rng.below(n as u64) as usize);
+            let key = if directed {
+                (u, v)
+            } else {
+                (u.min(v), u.max(v))
+            };
+            if u != v && seen.insert(key) {
+                edges.push((u, v, rng.below(wmax + 1)));
+            }
+        }
+        let refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+        let named: Vec<(&str, &str, u64)> = edges
+            .iter()
+            .map(|&(u, v, w)| (refs[u], refs[v], w))
+            .collect();
+        (snapshot(directed, &refs, &named), edges)
+    }
+
+    /// All-pairs distances by Floyd–Warshall (`None` if unreachable).
+    fn all_pairs(
+        n: usize,
+        directed: bool,
+        edges: &[(usize, usize, u64)],
+        weighted: bool,
+    ) -> Vec<Vec<Option<u128>>> {
+        let mut d = vec![vec![None; n]; n];
+        for (v, row) in d.iter_mut().enumerate() {
+            row[v] = Some(0);
+        }
+        for &(u, v, w) in edges {
+            let w = if weighted { u128::from(w) } else { 1 };
+            for (a, b) in [(u, v), (v, u)]
+                .into_iter()
+                .take(if directed { 1 } else { 2 })
+            {
+                if d[a][b].is_none_or(|x| w < x) {
+                    d[a][b] = Some(w);
+                }
+            }
+        }
+        for k in 0..n {
+            for i in 0..n {
+                for j in 0..n {
+                    if let (Some(a), Some(b)) = (d[i][k], d[k][j])
+                        && d[i][j].is_none_or(|x| a + b < x)
+                    {
+                        d[i][j] = Some(a + b);
+                    }
+                }
+            }
+        }
+        d
+    }
+
+    #[test]
+    fn voronoi_ties_go_to_the_smaller_center() {
+        let s = snapshot(true, &[], &[("a", "x", 1), ("x", "t", 1), ("b", "t", 2)]);
+        for centers in [["a", "b"], ["b", "a"]] {
+            let (cells, unreachable) = voronoi_cells(&s, &centers, true).unwrap();
+            assert_eq!(strs(&cells["a"]), ["a", "t", "x"]);
+            assert_eq!(strs(&cells["b"]), ["b"]);
+            assert!(unreachable.is_empty());
+        }
+        // A zero-cost arc between centers keeps both cells; `y` is equally far from both.
+        let s = snapshot(true, &[], &[("a", "b", 0), ("b", "y", 1)]);
+        let (cells, _) = voronoi_cells(&s, &["b", "a"], true).unwrap();
+        assert_eq!(strs(&cells["a"]), ["a", "y"]);
+        assert_eq!(strs(&cells["b"]), ["b"]);
+    }
+
+    #[test]
+    fn voronoi_cells_match_the_smallest_distance_and_center() {
+        let mut rng = Rng::new(13);
+        for round in 0..300 {
+            let directed = round % 2 == 0;
+            let weighted = round % 3 != 0;
+            let n = 2 + rng.below(9) as usize;
+            let (s, edges) = random_snapshot(&mut rng, directed, n, 2 * n, 3);
+            let d = all_pairs(n, directed, &edges, weighted);
+            let k = 1 + rng.below(3) as usize;
+            let mut centers = rng.sample(n, k);
+            rng.shuffle(&mut centers);
+            let ids: Vec<String> = centers.iter().map(|c| format!("{c:02}")).collect();
+            let refs: Vec<&str> = ids.iter().map(|s| s.as_str()).collect();
+            let (cells, unreachable) = voronoi_cells(&s, &refs, weighted).unwrap();
+            let mut owner = BTreeMap::new();
+            for (c, members) in &cells {
+                for v in members {
+                    assert!(owner.insert(v.to_string(), c.to_string()).is_none());
+                }
+            }
+            for v in 0..n {
+                let best = centers
+                    .iter()
+                    .filter_map(|&c| d[c][v].map(|x| (x, c)))
+                    .min()
+                    .map(|(_, c)| if centers.contains(&v) { v } else { c });
+                let id = format!("{v:02}");
+                match best {
+                    Some(c) => assert_eq!(owner[&id], format!("{c:02}"), "round {round} node {v}"),
+                    None => assert!(unreachable.iter().any(|u| **u == *id)),
+                }
+            }
+        }
+    }
 }
