@@ -788,8 +788,9 @@ impl Graph {
         self.add_nodes([id])
     }
 
-    /// Adds nodes atomically: either every node is added or none is (duplicates within the
-    /// batch, empty IDs and existing nodes are rejected before any change).
+    /// Adds nodes atomically: either every node is added or none is. Empty IDs, existing nodes
+    /// and repeats of an earlier ID of the batch are rejected before any change; the error
+    /// reported is the first one in input order (`EmptyNodeId`, `NodeExists`, `DuplicateNode`).
     ///
     /// Like every batch method, it converts each ID with `AsRef::as_ref` exactly once, before
     /// the lineage's symbol table is locked, so a conversion may read snapshots of the lineage.
@@ -805,27 +806,23 @@ impl Graph {
         if ids.is_empty() {
             return Ok(());
         }
+        let known = self.lineage.symbols.lookup_many(&ids);
+        // One pass in input order, so the first invalid ID decides the error.
         let mut seen: HashSet<&str> = HashSet::with_capacity(ids.len());
-        for &id in &ids {
+        let mut fresh = 0usize;
+        for (&id, h) in ids.iter().zip(&known) {
             if id.is_empty() {
                 return Err(Error::EmptyNodeId);
+            }
+            if h.is_some_and(|h| self.state.contains(h)) {
+                return Err(Error::NodeExists(id.into()));
             }
             if !seen.insert(id) {
                 return Err(Error::DuplicateNode(id.into()));
             }
+            fresh += usize::from(h.is_none());
         }
         drop(seen);
-        let known = self.lineage.symbols.lookup_many(&ids);
-        let mut fresh = 0usize;
-        for (&id, h) in ids.iter().zip(&known) {
-            match h {
-                Some(h) if self.state.contains(*h) => {
-                    return Err(Error::NodeExists(id.into()));
-                }
-                Some(_) => {}
-                None => fresh += 1,
-            }
-        }
         if self.lineage.symbols.len().saturating_add(fresh) > MAX_HANDLES {
             return Err(Error::CapacityExceeded);
         }

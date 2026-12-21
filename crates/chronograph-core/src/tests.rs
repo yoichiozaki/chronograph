@@ -350,6 +350,31 @@ fn batch_removals_and_reweights_are_atomic_and_report_the_first_error_in_input_o
 }
 
 #[test]
+fn node_batches_report_the_first_invalid_id_in_input_order() {
+    let mut g = Graph::directed();
+    g.add_node("x").unwrap();
+    let base = g.commit("x");
+    let mut g = base.branch();
+    g.add_node("pending").unwrap();
+    let cases: [(&[&str], Error); 7] = [
+        (&["x", ""], Error::NodeExists("x".into())),
+        (&["x", "a", "a"], Error::NodeExists("x".into())),
+        (&["x", "x"], Error::NodeExists("x".into())),
+        (&["a", "a", "x"], Error::DuplicateNode("a".into())),
+        (&["a", "", "a"], Error::EmptyNodeId),
+        (&["a", "pending", ""], Error::NodeExists("pending".into())),
+        (&["a", "b", "b", "x", ""], Error::DuplicateNode("b".into())),
+    ];
+    for (ids, expected) in cases {
+        assert_eq!(g.add_nodes(ids.iter().copied()), Err(expected), "{ids:?}");
+    }
+    let tip = g.commit("only the pending node");
+    let added: Vec<Arc<str>> = vec!["pending".into()];
+    assert_eq!(diff(&base, &tip).unwrap().added_nodes, added);
+    assert_eq!(tip.meta().delta.nodes.len(), 1);
+}
+
+#[test]
 fn undirected_edges_are_stored_once_logically_and_self_loops_count_once() {
     let mut g = Graph::undirected();
     g.add_nodes(["a", "b", "c"]).unwrap();
