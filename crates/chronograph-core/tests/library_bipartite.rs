@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use chronograph_core::algorithms::{bipartite_vertex_cover, hopcroft_karp_matching};
+use chronograph_core::algorithms::{
+    bipartite_density, bipartite_vertex_cover, hopcroft_karp_matching,
+};
 use chronograph_core::{Error, Graph, Snapshot};
 
 fn graph(directed: bool, nodes: &[&str], edges: &[(&str, &str)]) -> Snapshot {
@@ -66,5 +68,28 @@ fn vertex_covers_need_a_valid_maximum_matching() {
                 "{u} {v}"
             );
         }
+    }
+}
+
+/// Sides that are not one side of a bipartition once divided by zero (empty or full sides) or
+/// gave plausible densities (a side containing a whole edge).
+#[test]
+fn bipartite_density_needs_one_side_of_a_bipartition() {
+    for directed in [false, true] {
+        let s = graph(directed, &["a", "b", "c"], &[("a", "b"), ("a", "c")]);
+        for side in [&[][..], &["a", "b"], &["a", "b", "c"], &["b"]] {
+            assert!(invalid(bipartite_density(&s, side)), "{side:?}");
+        }
+        let want = if directed { 0.5 } else { 1.0 };
+        assert_eq!(bipartite_density(&s, &["a"]).unwrap(), want);
+        assert_eq!(bipartite_density(&s, &["b", "c", "b"]).unwrap(), want);
+        assert_eq!(
+            bipartite_density(&s, &["missing"]).unwrap_err(),
+            Error::NodeNotFound("missing".into())
+        );
+    }
+    let edgeless = graph(false, &["a", "b", "c"], &[]);
+    for side in [&[][..], &["a"], &["a", "b", "c"]] {
+        assert_eq!(bipartite_density(&edgeless, side).unwrap(), 0.0);
     }
 }

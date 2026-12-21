@@ -473,6 +473,10 @@ inputs with a sensible answer, or has a bug:
 - `contracted_nodes` and `to_undirected` keep the smaller weight on collisions; `quotient_graph`
   weighs a directed block arc by the arcs in its own direction and raises `LimitExceededError`
   when a block's total weight exceeds the largest edge weight, `2**64 - 1`.
+- `bipartite_density` raises `InvalidValueError` unless `nodes` is one side of a bipartition
+  (NetworkX divides by zero for an empty or full side and returns a number for sides that
+  contain an edge); `bipartite_vertex_cover` likewise rejects a matching that is not a maximum
+  matching of the graph.
 - `complete_to_chordal_graph` always returns the MCS-M elimination order (NetworkX returns zeros
   for chordal input); `communicability_betweenness_centrality` gives 0, not NaN, to pairs in
   different components; Kamada–Kawai uses stress majorization and the largest distance plus one

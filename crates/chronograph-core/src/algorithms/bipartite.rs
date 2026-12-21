@@ -426,17 +426,26 @@ pub fn bipartite_projected_graph(
 }
 
 /// Density of a bipartite graph with one side `nodes`: `m / (|top| |bottom|)` (halved if
-/// directed); 0 without edges.
+/// directed); 0 without edges. `InvalidArgument` if an edge joins two nodes of `nodes` or two
+/// of the others (`nodes` is then not one side of a bipartition, and the ratio means nothing or
+/// divides by zero).
 pub fn bipartite_density(snapshot: &Snapshot, nodes: &[&str]) -> Result<f64> {
     let g = snapshot.frozen();
-    let mut side = g.indexes(nodes)?;
-    side.sort_unstable();
-    side.dedup();
-    let (nb, nt) = (side.len() as f64, (g.n() - side.len()) as f64);
+    let inside = side_of(&g, nodes)?;
     let m = g.edges as f64;
     if m == 0.0 {
         return Ok(0.0);
     }
+    if g.edge_list()
+        .into_iter()
+        .any(|(u, v, _)| inside[u] == inside[v])
+    {
+        return Err(Error::InvalidArgument(
+            "nodes is not one side of a bipartition".into(),
+        ));
+    }
+    let nb = inside.iter().filter(|&&x| x).count();
+    let (nb, nt) = (nb as f64, (g.n() - nb) as f64);
     Ok(if g.directed {
         m / (2.0 * nb * nt)
     } else {
