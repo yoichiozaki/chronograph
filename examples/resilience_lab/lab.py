@@ -66,6 +66,10 @@ class Candidate:
 
 @dataclass(frozen=True)
 class Params:
+    """Parameters of a run. The quarterly assessments and the planner use the first
+    ``quarter_events`` and ``plan_events`` events of the sample; both are capped at ``events``
+    on construction, so the parameters (and the report) state the counts actually used."""
+
     seed: int = 7
     density: float = 1.0
     events: int = 2000
@@ -74,6 +78,10 @@ class Params:
     budget: int = 150
     check_every: int = 10
     top_events: int = 40
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "quarter_events", min(self.quarter_events, self.events))
+        object.__setattr__(self, "plan_events", min(self.plan_events, self.events))
 
 
 def _percentile(values: list[int], q: float) -> float:
@@ -282,7 +290,7 @@ class Lab:
             },
             "plan": {
                 "budget": p.budget,
-                "plan_events": p.plan_events,
+                "plan_events": len(plan_events),
                 "baseline": {"kpi": now.kpi.as_dict(), "risk": summarize(base_outcomes, now.kpi.demand)},
                 "projects": [
                     {

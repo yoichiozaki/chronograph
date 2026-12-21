@@ -27,8 +27,8 @@ def main(argv: list[str] | None = None) -> int:
         seed=args.seed,
         density=args.density,
         events=args.events,
-        quarter_events=min(args.quarter_events, args.events),
-        plan_events=min(args.plan_events, args.events),
+        quarter_events=args.quarter_events,
+        plan_events=args.plan_events,
         budget=args.budget,
         check_every=args.check_every,
     )

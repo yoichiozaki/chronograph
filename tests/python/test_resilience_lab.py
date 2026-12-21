@@ -68,6 +68,23 @@ class ResilienceLab(unittest.TestCase):
     def test_runs_are_reproducible(self) -> None:
         self.assertEqual(comparable(lab.run(SMALL)), comparable(self.report))
 
+    def test_reported_sample_sizes_are_the_ones_used(self) -> None:
+        # Samples larger than the whole sample are capped at it for Python callers too, and the
+        # report states the counts used, not the requested ones.
+        params = lab.Params(events=1, density=0.1)
+        self.assertEqual((params.events, params.quarter_events, params.plan_events), (1, 1, 1))
+        small = lab.run(params)
+        self.assertEqual(small["plan"]["plan_events"], 1)
+        self.assertEqual((small["meta"]["params"]["quarter_events"], small["meta"]["params"]["plan_events"]), (1, 1))
+        self.assertEqual(small["plan"]["baseline"]["risk"]["events"], 1)
+        self.assertTrue(all(p["risk"]["events"] == 1 for p in small["plan"]["projects"]))
+        self.assertTrue(all(q["risk"]["events"] == 1 for q in small["quarters"]))
+        # Smaller requested samples are kept.
+        plan = self.report["plan"]
+        self.assertEqual((plan["plan_events"], plan["baseline"]["risk"]["events"]), (12, 12))
+        self.assertTrue(all(p["risk"]["events"] == 12 for p in plan["projects"]))
+        self.assertTrue(all(q["risk"]["events"] == 10 for q in self.report["quarters"]))
+
     def test_the_portfolio_never_makes_an_event_worse(self) -> None:
         # Projects only add lanes, capacity or supply, so neither the maximum flow nor
         # reachability can drop under any event.
