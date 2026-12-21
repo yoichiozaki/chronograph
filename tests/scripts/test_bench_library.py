@@ -53,5 +53,62 @@ class Scores(unittest.TestCase):
                 bench_library.close(tol)
 
 
+Mismatch = bench_library.Mismatch
+
+
+class Structures(unittest.TestCase):
+    """Structural results must be feasible on the graph before their scores are compared; valid
+    alternatives of equal optimal weight pass."""
+
+    def test_topological_orders_are_permutations_with_forward_edges(self) -> None:
+        order = bench_library.topological_order
+        self.assertEqual(order(["a", "b", "c"], "abc", [("a", "c"), ("b", "c")]), "valid order (orders differ)")
+        order(["b", "a", "c"], "abc", [("a", "c"), ("b", "c")])
+        for bad in (["a", "a", "b"], ["b", "a"], ["a"], ["a", "b", "x"], []):
+            with self.subTest(bad=bad), self.assertRaises(Mismatch):
+                order(bad, "ab", [("a", "b")])
+
+    def test_spanning_forests_use_graph_edges_once_and_span_every_component(self) -> None:
+        triangle = [("a", "b", 1), ("b", "c", 1), ("a", "c", 1)]
+        forest = bench_library.spanning_forest
+        for alternative in ([("a", "b", 1), ("b", "c", 1)], [("c", "a", 1), ("b", "a", 1)]):
+            self.assertEqual(forest(alternative, "abc", triangle), 2)
+        two_parts = [("a", "b", 3), ("c", "d", 4)]
+        self.assertEqual(forest([("d", "c", 4), ("a", "b", 3)], "abcd", two_parts), 7)
+        for bad in (
+            [("a", "b", 1), ("a", "b", 1)],  # repeated edge, c not spanned
+            [("a", "b", 1), ("b", "a", 1)],
+            [("a", "b", 1)],  # does not span c
+            [("a", "b", 1), ("b", "c", 1), ("a", "c", 1)],  # cycle
+            [("a", "b", 1), ("b", "c", 0)],  # wrong weight
+            [("a", "b", 1), ("b", "d", 1)],  # not an edge
+        ):
+            with self.subTest(bad=bad), self.assertRaises(Mismatch):
+                forest(bad, "abc", triangle)
+        with self.assertRaises(Mismatch):
+            forest([("a", "b", 3)], "abcd", two_parts)
+
+    def test_matchings_are_disjoint_graph_edges(self) -> None:
+        square = bench_library.edge_weights([("a", "b", 1), ("a", "c", 1), ("c", "d", 1), ("b", "d", 1)])
+        total = bench_library.matching_total
+        self.assertEqual(total([("a", "b"), ("d", "c")], square, "x"), 2)
+        self.assertEqual(total({("a", "c"), ("b", "d")}, square, "x"), 2)
+        for bad in ([("a", "b"), ("a", "c")], [("a", "d")], [("a", "a")], [("a", "b"), ("b", "a")]):
+            with self.subTest(bad=bad), self.assertRaises(Mismatch):
+                total(bad, square, "x")
+
+    def test_groups_keep_their_multiplicity(self) -> None:
+        same = bench_library.same_groups
+        self.assertEqual(same([["a", "b"], ["b", "c"]], [{"c", "b"}, {"b", "a"}]), "equal (2 groups)")
+        for ours, theirs in (
+            ([["a"], ["a"], ["b"]], [["a"], ["b"]]),
+            ([["a"], ["b"]], [["a"], ["a"], ["b"]]),
+            ([["a", "a"], ["b"]], [["a"], ["b"]]),
+            ([["a", "b"]], [["a"], ["b"]]),
+        ):
+            with self.subTest(ours=ours, theirs=theirs), self.assertRaises(Mismatch):
+                same(ours, theirs)
+
+
 if __name__ == "__main__":
     unittest.main()

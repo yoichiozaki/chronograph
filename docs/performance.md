@@ -1367,12 +1367,18 @@ copies with weights drawn uniformly from 1–100 (`ba-w`, `flow`, `ba-match`). B
 timed, both results are compared: exactly, within the stated tolerance where floating-point sums
 differ (every score on both sides must be a finite number; a NaN or infinite score is a
 mismatch), or by validity and quality where the methods legitimately differ (topological orders;
-Louvain with different random streams). A mismatch aborts the run, and the chronograph results of
+Louvain with different random streams). Structural results must first be feasible on the graph:
+a topological order lists every node exactly once with every arc pointing forward, a spanning
+forest uses graph edges with their weights once each, closes no cycle and spans every component,
+a matching uses graph edges that share no endpoint, and groups (components, communities, cliques)
+are compared with their multiplicities and never list a member twice; only then are weights or
+groups compared. A mismatch aborts the run, and the chronograph results of
 the default and the single-thread process must be identical. NetworkX runs its default code paths:
 `pagerank` uses SciPy, everything else in the table is pure Python. The compressed adjacency view
 of every snapshot is built before timing; its one-time cost is the last line. The run below was
 checked by the earlier version of these comparisons, whose tolerance check could miss a NaN score
-depending on the order of the keys; it has not been rerun since.
+depending on the order of the keys and whose structural checks compared only weights or sets of
+groups (a repeated vertex, edge or group could pass); it has not been rerun since.
 
 ### Run `library-standard-20261221` — profile `standard`, commit `277e3c5`
 
