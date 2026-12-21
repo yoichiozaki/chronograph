@@ -11,7 +11,8 @@ use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
 /// A maximal independent set extending `nodes` (which must be independent): further nodes are
-/// added in a random order drawn from `seed` until none can be added. Sorted.
+/// added in a random order drawn from `seed` until none can be added. A node with a self-loop
+/// is never independent, so it is never added (and rejected in `nodes`). Sorted.
 pub fn maximal_independent_set(
     snapshot: &Snapshot,
     nodes: &[&str],
@@ -22,10 +23,11 @@ pub fn maximal_independent_set(
     let n = g.n();
     let mut rng = Rng::new(seed);
     let mut start = g.indexes(nodes)?;
-    if start.is_empty() && n > 0 {
-        start.push(rng.below(n as u64) as usize);
+    let loopless: Vec<usize> = (0..n).filter(|&v| !g.has_self_loop(v)).collect();
+    if start.is_empty() && !loopless.is_empty() {
+        start.push(loopless[rng.below(loopless.len() as u64) as usize]);
     }
-    let mut blocked = vec![false; n];
+    let mut blocked: Vec<bool> = (0..n).map(|v| g.has_self_loop(v)).collect();
     let mut chosen = vec![false; n];
     for &v in &start {
         chosen[v] = true;
@@ -220,4 +222,77 @@ pub fn approximate_dominating_set(snapshot: &Snapshot) -> Result<Vec<Arc<str>>> 
         }
     }
     Ok(to_ids(&g, (0..n).filter(|&v| in_set[v])))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+    use crate::graph::Graph;
+
+    fn snapshot(nodes: &[&str], edges: &[(&str, &str)]) -> Snapshot {
+        let mut names: BTreeSet<&str> = nodes.iter().copied().collect();
+        for &(u, v) in edges {
+            names.extend([u, v]);
+        }
+        let mut g = Graph::undirected();
+        g.add_nodes(names).unwrap();
+        g.add_edges(edges.iter().map(|&(u, v)| (u, v, 1))).unwrap();
+        g.commit("test")
+    }
+
+    fn strs(nodes: &[Arc<str>]) -> Vec<&str> {
+        nodes.iter().map(|s| &**s).collect()
+    }
+
+    #[test]
+    fn maximal_independent_sets_skip_nodes_with_self_loops() {
+        let s = snapshot(&["b"], &[("a", "a")]);
+        for seed in 0..32 {
+            assert_eq!(
+                strs(&maximal_independent_set(&s, &[], seed).unwrap()),
+                ["b"]
+            );
+            assert_eq!(
+                strs(&maximal_independent_set(&s, &["b"], seed).unwrap()),
+                ["b"]
+            );
+            assert!(matches!(
+                maximal_independent_set(&s, &["a"], seed),
+                Err(Error::InvalidArgument(_))
+            ));
+        }
+        let loops = snapshot(&[], &[("a", "a"), ("b", "b"), ("a", "b")]);
+        assert!(maximal_independent_set(&loops, &[], 3).unwrap().is_empty());
+        // Independent and maximal on random graphs with self-loops.
+        let mut rng = Rng::new(104);
+        for _ in 0..200 {
+            let n = 1 + rng.below(7) as usize;
+            let names: Vec<String> = (0..n).map(|i| format!("v{i}")).collect();
+            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+            let mut edges = Vec::new();
+            for u in 0..n {
+                for v in u..n {
+                    if rng.below(3) == 0 {
+                        edges.push((refs[u], refs[v]));
+                    }
+                }
+            }
+            let s = snapshot(&refs, &edges);
+            let set = maximal_independent_set(&s, &[], rng.next_u64()).unwrap();
+            let set = strs(&set);
+            assert!(is_independent_set(&s, &set).unwrap());
+            for &v in &refs {
+                let looped = edges.contains(&(v, v));
+                let touches = edges
+                    .iter()
+                    .any(|&(a, b)| (a == v && set.contains(&b)) || (b == v && set.contains(&a)));
+                assert!(
+                    set.contains(&v) || looped || touches,
+                    "{edges:?} {set:?} {v}"
+                );
+            }
+        }
+    }
 }
