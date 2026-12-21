@@ -571,6 +571,104 @@ fn column_names_are_unique() {
     assert_eq!(r.columns, ["n", "x", "n.x"]);
 }
 
+#[test]
+fn grouped_and_distinct_results_read_only_what_they_determine() {
+    let mut graphs = Vec::new();
+    for xs in [[3, 2, 1], [1, 2, 3]] {
+        let mut g = Graph::directed();
+        for (n, x) in ["a", "b", "c"].into_iter().zip(xs) {
+            g.add_node_with_attrs(n, [("x", Value::Int(x))]).unwrap();
+        }
+        graphs.push(g.commit(""));
+    }
+    graphs.push(Graph::directed().commit("no rows"));
+    // Values that differ between the rows of a group (or of equal DISTINCT rows), whatever the
+    // number of rows.
+    let rejected = [
+        "MATCH (n) RETURN n.x + count(*)",
+        "MATCH (n) RETURN [n.x, count(*)]",
+        "MATCH (n) RETURN n.x % 2 AS p, n.x + count(*)",
+        "MATCH (n) RETURN DISTINCT n.x % 2 AS p ORDER BY n.x",
+        "MATCH (n) RETURN n.x % 2 AS p, count(*) ORDER BY n.x",
+        "MATCH (n) RETURN count(*) ORDER BY n",
+        "MATCH (n) RETURN n ORDER BY count(*)",
+        "MATCH (n) RETURN DISTINCT n.x AS x ORDER BY count(*)",
+    ];
+    for snap in &graphs {
+        for text in rejected {
+            assert!(
+                matches!(
+                    query(snap, text, &BTreeMap::new()),
+                    Err(Error::InvalidArgument(_))
+                ),
+                "{text} on {:?}",
+                snap.message()
+            );
+        }
+    }
+    let snap = &graphs[0];
+    let ints = |rows: &[&[i64]]| -> Vec<Vec<Value>> {
+        rows.iter()
+            .map(|r| r.iter().map(|&x| Value::Int(x)).collect())
+            .collect()
+    };
+    // Grouping keys may appear next to aggregates (also inside other expressions), and sorting
+    // may use the columns, expressions equal to RETURN items and aggregates of the groups.
+    assert_eq!(
+        run(snap, "MATCH (n) RETURN n.x, n.x + count(*)").rows,
+        ints(&[&[3, 4], &[2, 3], &[1, 2]])
+    );
+    assert_eq!(
+        run(snap, "MATCH (n) RETURN n, n.x + count(*) AS y ORDER BY y").rows,
+        [
+            vec![s("c"), Value::Int(2)],
+            vec![s("b"), Value::Int(3)],
+            vec![s("a"), Value::Int(4)],
+        ]
+    );
+    assert_eq!(
+        run(snap, "MATCH (n) RETURN DISTINCT n.x % 2 AS p ORDER BY p").rows,
+        ints(&[&[0], &[1]])
+    );
+    assert_eq!(
+        run(
+            snap,
+            "MATCH (n) RETURN DISTINCT n.x % 2 ORDER BY n.x % 2 DESC"
+        )
+        .rows,
+        ints(&[&[1], &[0]])
+    );
+    assert_eq!(
+        run(snap, "MATCH (n) RETURN DISTINCT n ORDER BY n.x").rows,
+        [vec![s("c")], vec![s("b")], vec![s("a")]]
+    );
+    assert_eq!(
+        run(
+            snap,
+            "MATCH (n) RETURN n.x % 2 AS p, count(*) AS c ORDER BY c DESC, p"
+        )
+        .rows,
+        ints(&[&[1, 2], &[0, 1]])
+    );
+    assert_eq!(
+        run(
+            snap,
+            "MATCH (n) RETURN n.x % 2 AS p, count(*) ORDER BY sum(n.x), count(*)"
+        )
+        .rows,
+        ints(&[&[0, 1], &[1, 2]])
+    );
+    assert_eq!(
+        run(snap, "MATCH (n) RETURN count(*) ORDER BY count(*)").rows,
+        ints(&[&[3]])
+    );
+    // Without aggregation or DISTINCT, sorting may read any variable of the row.
+    assert_eq!(
+        run(snap, "MATCH (n) RETURN n.x % 2 AS p ORDER BY n.x").rows,
+        ints(&[&[1], &[0], &[1]])
+    );
+}
+
 /// The same expectations as the wasm32 smoke test (tests/wasm/smoke.mjs), where `usize` has 32
 /// bits: counts and bounds at and beyond `2^32` must not wrap.
 #[test]

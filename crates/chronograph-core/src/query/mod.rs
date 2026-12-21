@@ -34,13 +34,15 @@
 //!   `range`, `coalesce`, `abs`, `sign`, `ceil`, `floor`, `round`, `sqrt`, `exp`, `log`,
 //!   `toInteger`, `toFloat`, `toString`, `toLower`, `toUpper`, `trim` (names are
 //!   case-insensitive), and the aggregates `count(*)`, `count`, `sum`, `avg`, `min`, `max` and
-//!   `collect`, optionally with `DISTINCT`. Items of `RETURN` without aggregates group the rows.
+//!   `collect`, optionally with `DISTINCT`. Items of `RETURN` without aggregates group the rows,
+//!   and outside its aggregates an item that aggregates may read only these grouping keys.
 //! * **Results.** `RETURN` items are named by their `AS` alias or their text (the names must be
 //!   distinct); `RETURN *` returns every variable. Nodes are returned as their IDs, edges as
 //!   `[u, v]` lists (`u` the tail; the smaller ID first if undirected), variable-length
 //!   relationships as lists of edges. Without `ORDER BY` the order is deterministic: nodes and
 //!   neighbors in ID order, groups in order of first appearance. `ORDER BY` sorts maps, lists,
-//!   strings, booleans, numbers, then `null`.
+//!   strings, booleans, numbers, then `null`; after aggregation or `DISTINCT` it reads only the
+//!   returned columns (by name, or as expressions equal to `RETURN` items) and aggregates.
 //!
 //! Queries are read-only: `CREATE`, `SET`, `DELETE`, `MERGE`, `WITH`, `UNWIND` and
 //! `OPTIONAL MATCH` are rejected with a syntax error. Syntax errors are

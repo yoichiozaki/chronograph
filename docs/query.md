@@ -41,10 +41,15 @@ RETURN [DISTINCT] item [AS name], ... | *
 - Each `MATCH` finds every way to bind its patterns; variables shared between patterns or
   clauses join them, and `WHERE` keeps only the bindings for which the condition is `true`
   (its conjuncts are checked as soon as their variables are bound).
-- `RETURN` items without aggregates group the rows when any item aggregates; `DISTINCT` removes
-  duplicate rows; `ORDER BY` may use the column names; `SKIP` and `LIMIT` take nonnegative
-  integers (literals or parameters; like variable-length bounds they are 64-bit on every
-  platform, WebAssembly included). Without `MATCH`, `RETURN` evaluates once (`RETURN 1 + 2`).
+- `RETURN` items without aggregates group the rows when any item aggregates; outside its
+  aggregates, an item that aggregates may read only these grouping keys
+  (`RETURN n.x, n.x + count(*)` is allowed, `RETURN n.x + count(*)` is an error). `DISTINCT`
+  removes duplicate rows. `ORDER BY` may use the column names and the variables of the row;
+  after aggregation or `DISTINCT` only the columns are left, so it may use the column names,
+  expressions equal to `RETURN` items (`RETURN DISTINCT n ORDER BY n.pop`) and, after
+  aggregation, aggregates. `SKIP` and `LIMIT` take nonnegative integers (literals or parameters;
+  like variable-length bounds they are 64-bit on every platform, WebAssembly included). Without
+  `MATCH`, `RETURN` evaluates once (`RETURN 1 + 2`).
 - Queries are read-only: `CREATE`, `SET`, `DELETE`, `MERGE`, `WITH`, `UNWIND` and
   `OPTIONAL MATCH` are rejected. `//` and `/* */` comments are allowed.
 

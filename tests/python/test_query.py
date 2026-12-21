@@ -170,6 +170,20 @@ class Semantics(unittest.TestCase):
         for name in r.columns:
             self.assertEqual(r.column(name), [row[name] for row in r])
 
+    def test_grouped_results_read_only_grouping_keys(self) -> None:
+        for xs in ([3, 2, 1], [1, 2, 3]):
+            g = cg.Graph()
+            for n, x in zip("abc", xs, strict=True):
+                g.add_node(n, {"x": x})
+            s = g.commit()
+            for text in ("MATCH (n) RETURN n.x + count(*)", "MATCH (n) RETURN DISTINCT n.x % 2 AS p ORDER BY n.x"):
+                with self.subTest(xs=xs, text=text), self.assertRaises(cg.InvalidValueError):
+                    cg.query(s, text)
+            grouped = cg.query(s, "MATCH (n) RETURN n.x AS x, n.x + count(*) AS y ORDER BY x")
+            self.assertEqual(grouped.rows, ((1, 2), (2, 3), (3, 4)))
+            parity = cg.query(s, "MATCH (n) RETURN DISTINCT n.x % 2 AS p ORDER BY p")
+            self.assertEqual(parity.column("p"), [0, 1])
+
 
 if __name__ == "__main__":
     unittest.main()

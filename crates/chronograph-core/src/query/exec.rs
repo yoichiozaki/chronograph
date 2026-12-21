@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use super::QueryResult;
-use super::syntax::{BinOp, Dir, Expr, NodePat, Query, RelPat};
+use super::syntax::{BinOp, Dir, Expr, NodePat, Query, RelPat, Return};
 use crate::algorithms::frozen::Frozen;
 use crate::attrs::{Attrs, Value};
 use crate::error::{Error, Result};
@@ -378,6 +378,67 @@ fn variables<'e>(e: &'e Expr, out: &mut Vec<&'e str>) {
         Expr::List(items) => items.iter().for_each(|x| variables(x, out)),
         Expr::Map(items) => items.iter().for_each(|(_, x)| variables(x, out)),
         Expr::Lit(_) | Expr::Null | Expr::Param(_) => {}
+    }
+}
+
+/// The first variable that `e` reads outside aggregate calls, outside the subexpressions equal
+/// to one of `keys`, and for which `allowed` is false: a value that one result row cannot
+/// determine after aggregation or `DISTINCT`.
+fn ungrouped<'e>(e: &'e Expr, keys: &[&Expr], allowed: &dyn Fn(&str) -> bool) -> Option<&'e str> {
+    if keys.contains(&e) {
+        return None;
+    }
+    let sub = |x: &'e Expr| ungrouped(x, keys, allowed);
+    match e {
+        Expr::Var(v) => (!allowed(v)).then_some(v.as_str()),
+        Expr::Call { name, args, .. } => {
+            if is_aggregate(name) {
+                None
+            } else {
+                args.iter().find_map(sub)
+            }
+        }
+        Expr::Prop(x, _) | Expr::Neg(x) | Expr::Not(x) | Expr::IsNull(x, _) => sub(x),
+        Expr::Index(a, b) | Expr::Binary(_, a, b) => sub(a).or_else(|| sub(b)),
+        Expr::List(items) => items.iter().find_map(sub),
+        Expr::Map(items) => items.iter().find_map(|(_, x)| sub(x)),
+        Expr::Lit(_) | Expr::Null | Expr::Param(_) => None,
+    }
+}
+
+/// `e` with every subexpression (outside aggregate calls) that equals the expression of a
+/// `RETURN` item replaced by a reference to that item's column, so that `ORDER BY` after
+/// aggregation or `DISTINCT` reads the returned value.
+fn to_columns(e: &Expr, items: &[(Expr, String)]) -> Expr {
+    if let Some((_, column)) = items.iter().find(|(x, _)| x == e) {
+        return Expr::Var(column.clone());
+    }
+    let sub = |x: &Expr| Box::new(to_columns(x, items));
+    match e {
+        Expr::Call {
+            name,
+            distinct,
+            star,
+            args,
+        } if !is_aggregate(name) => Expr::Call {
+            name: name.clone(),
+            distinct: *distinct,
+            star: *star,
+            args: args.iter().map(|a| to_columns(a, items)).collect(),
+        },
+        Expr::Prop(x, key) => Expr::Prop(sub(x), key.clone()),
+        Expr::Index(a, b) => Expr::Index(sub(a), sub(b)),
+        Expr::List(xs) => Expr::List(xs.iter().map(|x| to_columns(x, items)).collect()),
+        Expr::Map(xs) => Expr::Map(
+            xs.iter()
+                .map(|(k, x)| (k.clone(), to_columns(x, items)))
+                .collect(),
+        ),
+        Expr::Neg(x) => Expr::Neg(sub(x)),
+        Expr::Not(x) => Expr::Not(sub(x)),
+        Expr::Binary(op, a, b) => Expr::Binary(*op, sub(a), sub(b)),
+        Expr::IsNull(x, negated) => Expr::IsNull(sub(x), *negated),
+        Expr::Call { .. } | Expr::Lit(_) | Expr::Null | Expr::Param(_) | Expr::Var(_) => e.clone(),
     }
 }
 
@@ -1534,6 +1595,54 @@ pub(crate) fn run(
     project(&cx, q, &names, rows)
 }
 
+/// The `ORDER BY` expressions, checked before any row is evaluated. Without aggregation or
+/// `DISTINCT` they may read the pattern variables and the columns. After aggregation or
+/// `DISTINCT` only the returned values are left: subexpressions equal to a `RETURN` item are
+/// rewritten to read its column, and any other variable outside an aggregate is an error.
+fn sort_keys(
+    cx: &Cx<'_>,
+    ret: &Return,
+    items: &[(Expr, String)],
+    columns: &[String],
+    aggregating: bool,
+) -> Result<Vec<Expr>> {
+    let column = |v: &str| columns.iter().any(|c| c == v);
+    let mut out = Vec::with_capacity(ret.order.len());
+    for (e, _) in &ret.order {
+        let mut vars = Vec::new();
+        variables(e, &mut vars);
+        if let Some(v) = vars
+            .iter()
+            .find(|v| !cx.slots.contains_key(**v) && !column(v))
+        {
+            return Err(err(format!("unknown variable `{v}`")));
+        }
+        if !aggregating && has_aggregate(e) {
+            return Err(err(
+                "ORDER BY can use aggregates only when a RETURN item aggregates",
+            ));
+        }
+        if !aggregating && !ret.distinct {
+            out.push(e.clone());
+            continue;
+        }
+        let e = to_columns(e, items);
+        if let Some(v) = ungrouped(&e, &[], &column) {
+            return Err(err(format!(
+                "after {} ORDER BY can only use the returned columns (or expressions equal to \
+                 RETURN items), and `{v}` is not one",
+                if aggregating {
+                    "aggregation"
+                } else {
+                    "RETURN DISTINCT"
+                }
+            )));
+        }
+        out.push(e);
+    }
+    Ok(out)
+}
+
 fn project(cx: &Cx<'_>, q: &Query, names: &[String], rows: Vec<Row>) -> Result<QueryResult> {
     let ret = &q.ret;
     let star_items: Vec<(Expr, String)>;
@@ -1565,6 +1674,24 @@ fn project(cx: &Cx<'_>, q: &Query, names: &[String], rows: Vec<Row>) -> Result<Q
         }
     }
     let aggregating = items.iter().any(|(e, _)| has_aggregate(e));
+    if aggregating {
+        // Outside its aggregates, an aggregating item may only read the grouping keys (the items
+        // without aggregates): anything else differs between the rows of a group.
+        let keys: Vec<&Expr> = items
+            .iter()
+            .filter(|(e, _)| !has_aggregate(e))
+            .map(|(e, _)| e)
+            .collect();
+        for (e, column) in items.iter().filter(|(e, _)| has_aggregate(e)) {
+            if let Some(v) = ungrouped(e, &keys, &|_| false) {
+                return Err(err(format!(
+                    "RETURN item `{column}` reads `{v}` outside its aggregates, but `{v}` is not \
+                     a grouping key; return it as an item of its own, or aggregate it"
+                )));
+            }
+        }
+    }
+    let order = sort_keys(cx, ret, items, &columns, aggregating)?;
     let empty: Row = vec![None; names.len()];
     // Projected rows with the source rows they came from.
     let mut projected: Vec<(Vec<V>, Vec<usize>)> = Vec::new();
@@ -1616,7 +1743,10 @@ fn project(cx: &Cx<'_>, q: &Query, names: &[String], rows: Vec<Row>) -> Result<Q
         let mut seen = BTreeSet::new();
         projected.retain(|(values, _)| seen.insert(Key(values.clone())));
     }
-    if !ret.order.is_empty() {
+    if !order.is_empty() {
+        // After aggregation or DISTINCT the sort keys read only the returned columns (and the
+        // aggregates of each group); otherwise they read the row as well.
+        let projection_only = aggregating || ret.distinct;
         let mut keyed = Vec::with_capacity(projected.len());
         for (values, sources) in projected {
             let aliases: HashMap<String, V> = columns
@@ -1625,25 +1755,17 @@ fn project(cx: &Cx<'_>, q: &Query, names: &[String], rows: Vec<Row>) -> Result<Q
                 .zip(values.iter().cloned())
                 .collect();
             let group: Vec<&Row> = sources.iter().map(|&r| &rows[r]).collect();
-            let first = group.first().copied().unwrap_or(&empty);
+            let row = match group.first() {
+                Some(&first) if !projection_only => first,
+                _ => &empty,
+            };
             let scope = Scope {
-                row: first,
+                row,
                 aliases: Some(&aliases),
             };
-            let keys = ret
-                .order
+            let keys = order
                 .iter()
-                .map(|(e, _)| {
-                    let mut vars = Vec::new();
-                    variables(e, &mut vars);
-                    if let Some(v) = vars
-                        .iter()
-                        .find(|v| !cx.slots.contains_key(**v) && !aliases.contains_key(**v))
-                    {
-                        return Err(err(format!("unknown variable `{v}`")));
-                    }
-                    cx.eval(e, &scope, aggregating.then_some(&group[..]))
-                })
+                .map(|e| cx.eval(e, &scope, aggregating.then_some(&group[..])))
                 .collect::<Result<Vec<_>>>()?;
             keyed.push((keys, values, sources));
         }

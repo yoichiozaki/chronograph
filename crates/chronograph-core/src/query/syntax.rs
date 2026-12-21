@@ -84,7 +84,7 @@ pub(crate) enum BinOp {
     Mod,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Expr {
     Lit(Value),
     Null,
