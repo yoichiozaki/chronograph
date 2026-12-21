@@ -26,6 +26,7 @@ import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -874,13 +875,154 @@ def campaign_counts(output: str) -> dict[str, int]:
 
 
 def coverage_check(path: Path, threshold: float) -> tuple[bool, str]:
-    data = json.loads(path.read_text(encoding="utf-8"))
-    totals = data["data"][0]["totals"]["lines"]
+    data = json.loads(path.read_text(encoding="utf-8"))["data"][0]
+    totals = data["totals"]["lines"]
     pct = float(totals["percent"])
+    parts: dict[str, list[int]] = {"versioned core": [0, 0], "algorithm library": [0, 0]}
+    for entry in data.get("files", []):
+        part = (
+            "algorithm library" if re.search(r"[\\/]src[\\/]algorithms[\\/]", entry["filename"]) else "versioned core"
+        )
+        lines = entry["summary"]["lines"]
+        parts[part][0] += lines["covered"]
+        parts[part][1] += lines["count"]
+    detail = "; ".join(f"{name} {c / n * 100:.2f}% ({c}/{n})" for name, (c, n) in parts.items() if n)
     return (
         pct >= threshold,
-        f"line coverage {pct:.2f}% ({totals['covered']}/{totals['count']} lines), threshold {threshold}%",
+        f"line coverage {pct:.2f}% ({totals['covered']}/{totals['count']} lines), threshold {threshold}%; {detail}",
     )
+
+
+# Sources outside chronograph-core: the external consumer (it exercises the extension API) and
+# the Python bindings (exercised by the Python suite).
+NOT_CORE = "chronograph-ext-example|chronograph-python"
+
+
+def coverage_env(r: Runner) -> dict[str, str]:
+    """`r.env` plus the variables `cargo llvm-cov show-env` sets for instrumented builds."""
+    for flag in ("--sh", "--export-prefix"):
+        proc = subprocess.run(
+            ["cargo", "llvm-cov", "show-env", flag], cwd=ROOT, env=r.env, capture_output=True, text=True, check=False
+        )
+        if proc.returncode == 0:
+            break
+    else:
+        raise RuntimeError(f"cargo llvm-cov show-env failed: {proc.stderr.strip()[:500]}")
+    env = dict(r.env)
+    for raw in proc.stdout.splitlines():
+        key, sep, value = raw.strip().removeprefix("export ").partition("=")
+        if sep and key.isidentifier():
+            env[key] = "".join(shlex.split(value))
+    if "CARGO_LLVM_COV_TARGET_DIR" in env:
+        env["CARGO_TARGET_DIR"] = env["CARGO_LLVM_COV_TARGET_DIR"]
+    return env
+
+
+def coverage_pass(r: Runner, cov_json: Path) -> bool:
+    """Line coverage of chronograph-core from one set of instrumented binaries: its Rust tests,
+    the external consumer's tests and the Python test suite run against an instrumented
+    extension module (the algorithm library is verified mainly by the Python oracles)."""
+    box: dict[str, dict[str, str]] = {}
+
+    def setup() -> tuple[bool, str]:
+        box["env"] = coverage_env(r)
+        changed = sorted(k for k, v in box["env"].items() if r.env.get(k) != v)
+        return True, "set " + ", ".join(changed)
+
+    if not r.check("coverage: environment (cargo llvm-cov show-env)", setup):
+        return False
+    env = box["env"]
+    if (
+        r.run(
+            "coverage: remove stale instrumented artifacts", ["cargo", "llvm-cov", "clean", "--workspace"], env=env
+        ).status
+        != "PASS"
+    ):
+        return False
+    rust = r.run(
+        "coverage: instrumented Rust tests (chronograph-core, external consumer)",
+        ["cargo", "test", "--locked", "-p", "chronograph-core", "-p", "chronograph-ext-example"],
+        env=env,
+        parse=cargo_test_counts,
+    )
+    # As maturin does: no libpython link for an extension module (PyO3 0.26+).
+    ext_env = dict(env, PYO3_BUILD_EXTENSION_MODULE="1", PYO3_PYTHON=sys.executable)
+    build = r.run(
+        "coverage: instrumented extension module (cargo build --release -p chronograph-python)",
+        ["cargo", "build", "--release", "--locked", "-p", "chronograph-python"],
+        env=ext_env,
+    )
+    if rust.status != "PASS" or build.status != "PASS":
+        return False
+    release = Path(env.get("CARGO_TARGET_DIR", ROOT / "target")) / "release"
+    library = next(
+        (release / f for f in ("lib_native.so", "lib_native.dylib", "_native.dll") if (release / f).exists()), None
+    )
+    if library is None:
+        r.check("coverage: instrumented extension module present", lambda: (False, f"no lib_native.* in {release}"))
+        return False
+    tmp = Path(tempfile.mkdtemp(prefix="chronograph coverage "))
+    try:
+        venv = tmp / "venv"
+        py = venv_python(venv)
+        if r.run("coverage: fresh venv", ["uv", "venv", "--python", sys.executable, venv]).status != "PASS":
+            return False
+        if not install_test_requirements(r, py, "coverage: "):
+            return False
+
+        def install() -> tuple[bool, str]:
+            purelib = subprocess.run(
+                [py, "-c", "import sysconfig; print(sysconfig.get_paths()['purelib'])"],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+            package = Path(purelib) / "chronograph"
+            shutil.copytree(ROOT / "python" / "chronograph", package, ignore=shutil.ignore_patterns("__pycache__"))
+            module = package / ("_native.pyd" if os.name == "nt" else "_native.abi3.so")
+            shutil.copy2(library, module)
+            # Importing proves the instrumented module loads; the tests compare the version with
+            # the distribution metadata a wheel install would have written.
+            version = subprocess.run(
+                [py, "-I", "-c", "import chronograph; print(chronograph.__version__)"],
+                capture_output=True,
+                text=True,
+                check=True,
+                env=env,
+            ).stdout.strip()
+            info = Path(purelib) / f"chronograph_vg-{version}.dist-info"
+            info.mkdir()
+            (info / "METADATA").write_text(
+                f"Metadata-Version: 2.4\nName: chronograph-vg\nVersion: {version}\n", encoding="utf-8"
+            )
+            (info / "INSTALLER").write_text("verify.py\n", encoding="utf-8")
+            (info / "RECORD").write_text("", encoding="utf-8")
+            return True, f"{library} -> {module}; chronograph-vg {version}"
+
+        if not r.check("coverage: install the package with the instrumented extension", install):
+            return False
+        outside = tmp / "outside"
+        outside.mkdir()
+        python = r.run(
+            "coverage: Python test suite on the instrumented extension (-I, unittest discover)",
+            [py, "-I", "-m", "unittest", "discover", "-s", PY_TESTS, "-t", PY_TESTS],
+            cwd=outside,
+            env=dict(env, CHRONOGRAPH_REQUIRE_NETWORKX="1"),
+            parse=unittest_counts,
+        )
+        if python.status != "PASS":
+            return False
+    finally:
+        remove_temp(tmp)
+    report = ["cargo", "llvm-cov", "report", "--object", library, "--ignore-filename-regex", NOT_CORE]
+    measured = r.run(
+        "line coverage of chronograph-core (Rust tests, external consumer, Python suite)",
+        [*report, "--json", "--summary-only", "--output-path", cov_json],
+        env=env,
+    )
+    if measured.status == "PASS":
+        r.run("uncovered core lines (report)", [*report, "--show-missing-lines"], env=env, mandatory=False)
+    return measured.status == "PASS"
 
 
 COPYLEFT = re.compile(r"\b(A?GPL|LGPL|SSPL|EUPL|MPL)\b")
@@ -1050,36 +1192,10 @@ def profile_full(r: Runner) -> None:
             "Linux, macOS or Windows/MSVC (CI job `full profile`)",
             mandatory=True,
         )
-        cov = None
+        measured = False
     else:
-        # The extension API is exercised through its external consumer crate, as intended;
-        # only chronograph-core's own files are measured.
-        not_core = "chronograph-ext-example"
-        cov = r.run(
-            "line coverage of chronograph-core (cargo-llvm-cov; core and external-consumer tests)",
-            [
-                "cargo",
-                "llvm-cov",
-                "--locked",
-                "-p",
-                "chronograph-core",
-                "-p",
-                "chronograph-ext-example",
-                "--ignore-filename-regex",
-                not_core,
-                "--json",
-                "--summary-only",
-                "--output-path",
-                cov_json,
-            ],
-        )
-        if cov.status == "PASS":
-            r.run(
-                "uncovered core lines (report)",
-                ["cargo", "llvm-cov", "report", "--show-missing-lines", "--ignore-filename-regex", not_core],
-                mandatory=False,
-            )
-    if cov is not None and cov.status == "PASS":
+        measured = coverage_pass(r, cov_json)
+    if measured:
         r.check("core line coverage >= 90%", lambda: coverage_check(cov_json, 90.0))
     r.run("dependency advisories (cargo audit)", ["cargo", "audit", "--deny", "warnings"])
     r.run(

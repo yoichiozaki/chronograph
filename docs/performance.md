@@ -1,9 +1,9 @@
 # Performance
 
 All numbers on this page were measured on the hardware named in each run header and generated from
-saved raw data by `scripts/bench_report.py` (Rust harness) and `scripts/bench_python.py --report`
-(Python end to end); nothing is extrapolated. If a section says "not run", there is no measurement
-behind it.
+saved raw data by `scripts/bench_report.py` (Rust harness), `scripts/bench_python.py --report`
+(Python end to end) and `scripts/bench_library.py --report` (algorithm library); nothing is
+extrapolated. If a section says "not run", there is no measurement behind it.
 
 ## Questions
 
@@ -16,6 +16,8 @@ behind it.
    what does it cost where it cannot help?
 5. **Analytics indexes (0.3)** — how do strong components, triangles, core numbers and maximum flow
    advanced with `at()` compare with fresh builds, and where do they lose?
+6. **Algorithm library (0.3)** — how does `chronograph.algorithms` compare with NetworkX on the
+   same graphs, and where is the gap small?
 
 ## Findings
 
@@ -88,6 +90,11 @@ independent oracle (0 mismatches).
    of the graph (0.66–0.77×) or a deletion cuts a ring (0.64×), and flow insertions that connect a
    source and sink that were disconnected (0.89×). See
    [Analytics indexes (0.3)](#analytics-indexes-03).
+9. **Algorithm library (0.3).** On 22 functions with NetworkX 3.7 counterparts (graphs of 1,000 to
+   20,000 nodes and up to 80,000 edges), `chronograph.algorithms` returned the same results
+   (equal, within `1e-9`, or equally valid) 3.1–152× faster; the smallest gaps are maximal cliques
+   (3.1×, large outputs) and Weisfeiler–Lehman hashing (3.6×, BLAKE2b on both sides). See
+   [Algorithm library against NetworkX](#algorithm-library-against-networkx-03).
 
 All predeclared tests pass on smoke, standard (every run) and the reduced target runs. The first
 standard run of 0.1 (`standard-20261220`) exposed the slow recomputation path; the fix is described
@@ -1215,6 +1222,73 @@ Rebuild reasons over the 500 measured scenarios of each cell (node names elided)
 - strong components / hub / delete: 60× removals split strongly connected components holding … nodes (more than half of the graph); 10× search for another path from … to … exceeded its budget
 - strong components / ring / delete: 490× search for another path from … to … exceeded its budget; 10× removals split strongly connected components holding … nodes (more than half of the graph)
 
+## Algorithm library against NetworkX (0.3)
+
+Run `library-standard-20261221` (`scripts/bench_library.py --profile standard`). Every case runs a
+function of `chronograph.algorithms` and its NetworkX counterpart on the same graph (the
+snapshot converted with `chronograph.to_networkx`): seeded Barabási–Albert graphs (`ba`,
+`ba-small`, `ba-match`; 4, 4 and 3 edges per new node), a seeded directed `G(n, m)` (`gnm-d`), the
+DAG that orients its arcs from lower to higher node number (`dag`), a 100 × 100 grid (`grid`), and
+copies with weights drawn uniformly from 1–100 (`ba-w`, `flow`, `ba-match`). Before anything is
+timed, both results are compared: exactly, within the stated tolerance where floating-point sums
+differ, or by validity and quality where the methods legitimately differ (topological orders;
+Louvain with different random streams). A mismatch aborts the run, and the chronograph results of
+the default and the single-thread process must be identical. NetworkX runs its default code paths:
+`pagerank` uses SciPy, everything else in the table is pure Python. The compressed adjacency view
+of every snapshot is built before timing; its one-time cost is the last line.
+
+### Run `library-standard-20261221` — profile `standard`, commit `277e3c5`
+
+Windows-11-10.0.26300-SP0, Intel64 Family 6 Model 151 Stepping 2, GenuineIntel, 20 hardware threads; CPython 3.13.17, chronograph 0.3.0, NetworkX 3.7 (NumPy 2.5.5, SciPy 1.18.1); seed 20261221; median of 5 repetitions per side in one process, sides alternating, garbage collector off inside timed calls; the 1-thread column is a separate process with `CHRONOGRAPH_NUM_THREADS=1` (identical results).
+
+| algorithm | graph (n, m) | chronograph ms | 1 thread ms | NetworkX ms | NetworkX / chronograph | check |
+|---|---|---:|---:|---:|---:|---|
+| BFS distances from one node | `ba` (20,000, 79,984) | 2.79 | 2.78 | 17.5 | 6.3× | equal |
+| Dijkstra distances from one node | `ba-w` (20,000, 79,984) | 6.63 | 7.06 | 86.7 | 13.1× | equal |
+| connected components | `ba` (20,000, 79,984) | 1.15 | 1.11 | 16.6 | 14.4× | equal (1 groups) |
+| strongly connected components | `gnm-d` (20,000, 80,000) | 5.04 | 4.89 | 31.9 | 6.3× | equal (761 groups) |
+| topological sort | `dag` (20,000, 79,993) | 2.37 | 2.10 | 21.1 | 8.9× | valid order (orders differ) |
+| PageRank (NetworkX semantics) | `gnm-d` (20,000, 80,000) | 4.42 | 4.41 | 38.1 | 8.6× | max abs diff 1.1e-19 |
+| eigenvector centrality | `ba` (20,000, 79,984) | 7.38 | 7.16 | 785 | 106.3× | max abs diff 4.4e-16 |
+| triangles per node | `ba` (20,000, 79,984) | 4.87 | 5.00 | 74.3 | 15.3× | equal |
+| clustering coefficients | `ba` (20,000, 79,984) | 5.58 | 5.56 | 437 | 78.3× | max abs diff 0.0e+00 |
+| core numbers | `ba` (20,000, 79,984) | 3.59 | 3.59 | 75.5 | 21.0× | equal |
+| label propagation communities | `ba` (20,000, 79,984) | 15.7 | 15.7 | 804 | 51.2× | equal (1 groups) |
+| Louvain communities (seed 1) | `ba` (20,000, 79,984) | 348 | 349 | 12,542 | 36.0× | modularity 0.3014 vs 0.3003 |
+| Weisfeiler-Lehman graph hash | `ba` (20,000, 79,984) | 32.8 | 32.0 | 117 | 3.6× | equal |
+| minimum spanning tree | `ba-w` (20,000, 79,984) | 7.55 | 7.62 | 134 | 17.7× | equal weight (341070) |
+| maximum flow value | `flow` (20,000, 80,000) | 20.6 | 20.0 | 551 | 26.7× | equal |
+| planarity test | `grid` (10,000, 19,800) | 11.0 | 11.6 | 211 | 19.2× | equal |
+| betweenness centrality | `ba-small` (1,000, 3,984) | 9.93 | 75.3 | 1,514 | 152.5× (20.1× on 1 thread) | max abs diff 9.7e-17 |
+| closeness centrality | `ba-small` (1,000, 3,984) | 4.30 | 22.4 | 314 | 72.9× (14.0× on 1 thread) | max abs diff 0.0e+00 |
+| diameter | `ba-small` (1,000, 3,984) | 3.03 | 3.04 | 315 | 104.1× | equal |
+| maximal cliques | `ba-small` (1,000, 3,984) | 1.77 | 1.70 | 5.51 | 3.1× | equal (3487 groups) |
+| greedy modularity communities | `ba-small` (1,000, 3,984) | 30.9 | 30.6 | 673 | 21.8× | equal (11 groups) |
+| maximum weight matching | `ba-match` (200, 591) | 1.39 | 1.29 | 41.3 | 29.8× | equal weight (6583) |
+
+One-time compressed adjacency view on `ba` (20,000 nodes, 79,984 edges): first library call on a fresh snapshot 1.92 ms, later calls 0.13 ms (median).
+
+Reading the table:
+
+- All 22 results agree with NetworkX: equal (including the Weisfeiler–Lehman hash, label
+  propagation, the greedy modularity partition and the maximal cliques), within `1e-9` (PageRank,
+  eigenvector centrality) or `1e-12` (clustering, betweenness, closeness), or equally valid
+  (topological order; Louvain modularity 0.3014 against NetworkX's 0.3003). The single-thread
+  process returned bit-identical results.
+- The library was 3.1–152× faster here. The gap is smallest where both sides do the same expensive
+  primitive or build large outputs: maximal cliques (3.1×) return 3,487 lists, and the
+  Weisfeiler–Lehman hash (3.6×) spends most of its time in BLAKE2b on both sides. For linear-time
+  functions that return one entry per node (BFS, Dijkstra, components, topological sort,
+  PageRank: 6.3–14×), creating the Python result — a `str` and a number per node — is a large part
+  of the 1–7 ms.
+- Only closeness, harmonic and betweenness centrality (and Girvan–Newman) use several threads:
+  betweenness took 9.9 ms with the default cap (its 16 chunks on 20 hardware threads) and 75 ms on
+  one thread (152× and 20× NetworkX). Every other row runs on the calling thread, so its two
+  columns differ only by noise.
+- Louvain is 36× faster than NetworkX but still the slowest row: its local moving phase, like
+  NetworkX's, sweeps all nodes until none moves, and on this graph the first level needed 285
+  sweeps.
+
 ## Reproduce
 
 ```bash
@@ -1233,6 +1307,10 @@ python scripts/bench.py --profile target --workloads ring --kinds sssp --scenari
 # Analytics indexes (0.3): fresh build vs incremental at(), every result verified:
 python scripts/bench_indexes.py --profile standard
 python scripts/bench_indexes.py --profile standard --indexes flow --run-id my-flow
+# Algorithm library vs NetworkX (installed wheel + networkx==3.7 and SciPy in the same environment):
+python scripts/bench_library.py --profile smoke
+python scripts/bench_library.py --profile standard --run-id my-library
+python scripts/bench_library.py --report build/bench/my-library
 ```
 
 PowerShell: use `python scripts\bench.py ...` and `build\bench\...` paths. `bench_report.py

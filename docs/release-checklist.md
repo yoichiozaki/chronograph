@@ -13,12 +13,14 @@ Chronograph is unreleased. Before any public package release:
    `full profile` must then be green for the release commit).
 3. CI is green on every matrix entry for the release commit; record the run ID in `STATUS.md`.
 4. Benchmarks rerun with `python scripts/verify.py --profile bench` on documented hardware; tables in
-   `docs/performance.md` regenerated with `scripts/bench_report.py --update-docs`; adverse cases kept.
+   `docs/performance.md` regenerated with `scripts/bench_report.py --update-docs`; adverse cases kept;
+   the algorithm library compared with NetworkX again (`scripts/bench_library.py`).
 5. `cargo audit` shows no unreviewed advisories for both lockfiles (the wheel has no Python runtime
    dependencies); dependency licenses reviewed (`build/evidence/*/licenses*`);
    `THIRD-PARTY-NOTICES.txt` current (`python scripts/third_party_notices.py --check`, part of the
    quick profile).
-6. Line coverage of `chronograph-core` ≥ 90% (cargo-llvm-cov) and uncovered branches reviewed.
+6. Line coverage of `chronograph-core` ≥ 90% (cargo-llvm-cov over the Rust tests and the Python
+   suite on an instrumented extension, full profile) and uncovered branches reviewed.
 7. Version bumped consistently in `Cargo.toml` (workspace) and `pyproject.toml`; `CHANGELOG.md`
    dated.
 8. Wheels for every supported platform built by CI from the tagged commit — `cp311-abi3`,

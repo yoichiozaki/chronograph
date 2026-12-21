@@ -6,7 +6,9 @@ algorithms in the spirit of NetworkX: more than 300 functions over any
 planarity, tree decompositions and layouts. `chronograph.generators` adds 40 classic, named and
 seeded random graphs. Where the [incremental indexes](algorithms.md) keep a few answers up to date
 across versions, this library answers any question about one version: every call recomputes from
-the snapshot, which never changes.
+the snapshot, which never changes. On 22 functions measured against NetworkX 3.7 on the same
+graphs it returned the same results 3.1–152× faster
+([performance](performance.md#algorithm-library-against-networkx-03)).
 
 ```python
 import chronograph as cg

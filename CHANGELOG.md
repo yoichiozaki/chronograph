@@ -73,6 +73,10 @@ for the sources and for what was deferred or rejected.
   faster than a fresh build for triangles, 17.6–88.8× for core numbers, 5,362–38,578× for
   maximum-flow insertions on four workloads, 482–713× for strong-component insertions on three
   workloads and 2.4–850× for their deletions on four; four adverse cells measure 0.64–0.89×.
+- `scripts/bench_library.py`: 22 algorithm-library functions against NetworkX on the same graphs,
+  results verified before timing, default and single-thread runs. Run `library-standard-20261221`
+  ([docs/performance.md](docs/performance.md#algorithm-library-against-networkx-03)): 3.1–152×
+  faster than NetworkX 3.7 on graphs of 1,000–20,000 nodes.
 - Verification: oracles for every new feature (definitions on map models, Edmonds–Karp,
   NetworkX), invariant tests of the SCC labels, the k-order and flow feasibility after every step
   of random histories, the property campaign extended to the new indexes, 19 mutation controls

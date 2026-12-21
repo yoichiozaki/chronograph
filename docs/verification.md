@@ -33,7 +33,12 @@ Cargo.lock (`scripts/third_party_notices.py --check`); the acceptance oracle.
 full size); rustdoc with `-D warnings` and doc tests; the full property campaign (1,000 directed
 and 1,000 undirected histories); mutation controls (`scripts/mutation_controls.py`); an FFI pass
 (fresh wheel, installed acceptance and the whole Python test suite); the smoke benchmark with
-report; line coverage of the core (`cargo llvm-cov`, threshold 90%); dependency advisories
+report; line coverage of `chronograph-core` (threshold 90%) from one set of instrumented binaries —
+its Rust tests, the external consumer's tests, and the whole Python test suite run against an
+instrumented build of the extension module (`cargo llvm-cov show-env`, then
+`cargo llvm-cov report --object`), because the algorithm library is verified mainly by the Python
+oracles; the step also reports the versioned core and the algorithm library separately;
+dependency advisories
 (`cargo audit --deny warnings` on both lockfiles) and the license inventory (an SPDX expression
 passes when it can be satisfied without a copyleft license, e.g. `MIT OR Apache-2.0 OR
 LGPL-2.1-or-later`). Coverage and advisories are mandatory steps: a missing tool is reported as
