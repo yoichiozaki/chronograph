@@ -219,6 +219,9 @@ def to_networkx(snapshot: Snapshot, *, weight: str | None = "weight") -> nx.Grap
     if snapshot.multigraph:
         multi: nx.MultiGraph[str] = nx.MultiDiGraph() if snapshot.directed else nx.MultiGraph()
         multi.add_nodes_from(snapshot.nodes(data=True))
+        # (u, v, key, data) records: attribute names such as "key" or "self" must not become
+        # keyword arguments of add_edge.
+        records: list[tuple[str, str, str, dict[str, Any]]] = []
         for u, v, key, w, attrs in snapshot.parallel_edges(data=True):
             values: dict[str, Any] = dict(attrs)
             if weight is not None:
@@ -228,7 +231,8 @@ def to_networkx(snapshot: Snapshot, *, weight: str | None = "weight") -> nx.Grap
                         "also the weight attribute name; pass weight=None or another name"
                     )
                 values[weight] = w
-            multi.add_edge(u, v, key=key, **values)
+            records.append((u, v, key, values))
+        multi.add_edges_from(records)
         return multi
     out: nx.Graph[str] = nx.DiGraph() if snapshot.directed else nx.Graph()
     if not snapshot.has_attributes:

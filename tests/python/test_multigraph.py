@@ -82,6 +82,27 @@ class AgainstNetworkX(unittest.TestCase):
                 self.assertEqual(paths.distances(), expected)
                 self.assertEqual(alg.single_source_dijkstra_path_length(s, "a"), expected)
 
+    def test_attributes_named_like_add_edge_parameters_round_trip(self) -> None:
+        for directed in (True, False):
+            for name in ("key", "self", "u_for_edge", "v_for_edge", "attr"):
+                with self.subTest(directed=directed, name=name):
+                    edges = [("x", "y", 2, {name: 3}), ("y", "x", 4, {name: 5})]
+                    s = cg.from_edges(edges, directed=directed, multigraph=True)
+                    back = cg.to_networkx(s)
+                    self.assertEqual(
+                        sorted((d[name], d["weight"]) for _, _, d in back.edges(data=True)), [(3, 2), (5, 4)]
+                    )
+                    again = cg.from_networkx(back, attributes=True)
+                    self.assertEqual(again.parallel_edges(data=True), s.parallel_edges(data=True))
+        # A weight attribute named "key" is independent of the edge keys too.
+        s = cg.from_edges([("x", "y", 2, {"a": 1})], multigraph=True)
+        back = cg.to_networkx(s, weight="key")
+        self.assertEqual(list(back.edges(keys=True, data=True)), [("x", "y", "0", {"a": 1, "key": 2})])
+        again = cg.from_networkx(back, weight="key", attributes=True)
+        self.assertEqual(again.parallel_edges(data=True), s.parallel_edges(data=True))
+        with self.assertRaises(cg.InvalidValueError):
+            cg.to_networkx(cg.from_edges([("x", "y", 2, {"key": 1})], multigraph=True), weight="key")
+
 
 class Basics(unittest.TestCase):
     def test_editing_and_errors(self) -> None:
