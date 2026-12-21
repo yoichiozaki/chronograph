@@ -1,0 +1,106 @@
+//! Layouts of the algorithm library: force inputs, degenerate parameters and shell selection.
+
+use chronograph_core::algorithms::{Point, random_layout, spring_layout};
+use chronograph_core::{Graph, Snapshot};
+
+fn graph(directed: bool, edges: &[(&str, &str, u64)]) -> Snapshot {
+    let mut g = Graph::new(directed);
+    for &(u, v, w) in edges {
+        for id in [u, v] {
+            if !g.has_node(id) {
+                g.add_node(id).unwrap();
+            }
+        }
+        g.add_edge(u, v, w).unwrap();
+    }
+    g.commit("input")
+}
+
+/// One Fruchterman–Reingold step from `start` (node order), with `adj[i][j]` the weight of the
+/// arc `i -> j` (NetworkX's adjacency matrix rows), then NetworkX's `rescale_layout`.
+fn one_step(start: &[Point], adj: &[Vec<f64>], k: f64) -> Vec<Point> {
+    let n = start.len();
+    let (xs, ys): (Vec<f64>, Vec<f64>) = start.iter().copied().unzip();
+    let span = |v: &[f64]| {
+        v.iter().copied().fold(f64::MIN, f64::max) - v.iter().copied().fold(f64::MAX, f64::min)
+    };
+    let t = span(&xs).max(span(&ys)) * 0.1;
+    let mut pos = start.to_vec();
+    for i in 0..n {
+        let (mut fx, mut fy) = (0.0, 0.0);
+        for j in 0..n {
+            if i != j {
+                let (dx, dy) = (start[i].0 - start[j].0, start[i].1 - start[j].1);
+                let d = (dx * dx + dy * dy).sqrt().max(0.01);
+                let f = k * k / (d * d) - adj[i][j] * d / k;
+                fx += dx * f;
+                fy += dy * f;
+            }
+        }
+        let len = (fx * fx + fy * fy).sqrt();
+        let len = if len < 0.01 { 0.1 } else { len };
+        pos[i] = (start[i].0 + fx * t / len, start[i].1 + fy * t / len);
+    }
+    let (mx, my) = pos.iter().fold((0.0, 0.0), |(a, b), p| (a + p.0, b + p.1));
+    let (mx, my) = (mx / n as f64, my / n as f64);
+    let lim = pos
+        .iter()
+        .map(|p| (p.0 - mx).abs().max((p.1 - my).abs()))
+        .fold(0.0, f64::max);
+    pos.iter()
+        .map(|p| ((p.0 - mx) / lim, (p.1 - my) / lim))
+        .collect()
+}
+
+/// Two opposite arcs once shared one strength, the later one in ID order overwriting the other
+/// in both directions.
+#[test]
+fn spring_layout_pulls_each_node_along_its_own_arcs() {
+    let mut layouts = Vec::new();
+    for (x, y) in [(1, 1), (100, 1), (1, 100)] {
+        let s = graph(true, &[("a", "b", x), ("b", "a", y), ("b", "c", 1)]);
+        let start: Vec<Point> = random_layout(&s, (0.0, 0.0), 0)
+            .unwrap()
+            .into_values()
+            .collect();
+        let adj = vec![
+            vec![0.0, x as f64, 0.0],
+            vec![y as f64, 0.0, 1.0],
+            vec![0.0, 0.0, 0.0],
+        ];
+        let want = one_step(&start, &adj, (1.0f64 / 3.0).sqrt());
+        let got: Vec<Point> = spring_layout(&s, None, 1, 1e-4, true, 1.0, (0.0, 0.0), 0)
+            .unwrap()
+            .into_values()
+            .collect();
+        for (p, q) in got.iter().zip(&want) {
+            assert!(
+                (p.0 - q.0).abs() < 1e-12 && (p.1 - q.1).abs() < 1e-12,
+                "{got:?} != {want:?}"
+            );
+        }
+        layouts.push(got);
+    }
+    assert_ne!(layouts[0], layouts[1]);
+    assert_ne!(layouts[0], layouts[2]);
+    assert_ne!(layouts[1], layouts[2]);
+    // An undirected edge pulls both of its ends.
+    let s = graph(false, &[("a", "b", 5), ("b", "c", 1)]);
+    let start: Vec<Point> = random_layout(&s, (0.0, 0.0), 3)
+        .unwrap()
+        .into_values()
+        .collect();
+    let adj = vec![
+        vec![0.0, 5.0, 0.0],
+        vec![5.0, 0.0, 1.0],
+        vec![0.0, 1.0, 0.0],
+    ];
+    let want = one_step(&start, &adj, (1.0f64 / 3.0).sqrt());
+    let got: Vec<Point> = spring_layout(&s, None, 1, 1e-4, true, 1.0, (0.0, 0.0), 3)
+        .unwrap()
+        .into_values()
+        .collect();
+    for (p, q) in got.iter().zip(&want) {
+        assert!((p.0 - q.0).abs() < 1e-12 && (p.1 - q.1).abs() < 1e-12);
+    }
+}

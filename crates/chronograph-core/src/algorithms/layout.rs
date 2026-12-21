@@ -143,8 +143,10 @@ fn weights(g: &Frozen, weighted: bool) -> Vec<Vec<(usize, f64)>> {
 /// Spring layout by Fruchterman and Reingold's force-directed algorithm, as NetworkX's
 /// `spring_layout` (dense variant): random initial positions (seeded), optimal distance
 /// `k = 1 / sqrt(n)` by default, attraction along edges (weights as strengths when
-/// `weighted`), repulsion between all pairs, a temperature cooling linearly over `iterations`
-/// steps, stopping early once the mean displacement is below `threshold`; rescaled.
+/// `weighted`; in a directed graph each node is pulled along its outgoing arcs, as NetworkX's
+/// adjacency matrix rows do), repulsion between all pairs, a temperature cooling linearly over
+/// `iterations` steps, stopping early once the mean displacement is below `threshold`;
+/// rescaled.
 #[allow(clippy::too_many_arguments)]
 pub fn spring_layout(
     snapshot: &Snapshot,
@@ -171,11 +173,15 @@ pub fn spring_layout(
     let k = k.unwrap_or_else(|| (1.0 / n as f64).sqrt());
     let mut rng = Rng::new(seed);
     let mut pos: Vec<Point> = (0..n).map(|_| (rng.unit(), rng.unit())).collect();
-    let rows = weights(&g, weighted);
+    // The adjacency matrix as NetworkX's `to_numpy_array` builds it: row `u` holds the arcs
+    // leaving `u` (both directions of an undirected edge), so each of two opposite arcs pulls
+    // its own tail with its own weight. Self-loops exert no force.
     let mut adj = vec![0.0f64; n * n];
-    for (u, row) in rows.iter().enumerate() {
-        for &(v, w) in row {
-            adj[u * n + v] = w;
+    for (u, v, w) in g.edge_list() {
+        let x = if weighted { w as f64 } else { 1.0 };
+        adj[u * n + v] = x;
+        if !g.directed {
+            adj[v * n + u] = x;
         }
     }
     let span = |p: &[Point]| {

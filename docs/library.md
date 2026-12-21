@@ -355,7 +355,7 @@ A non-finite `resolution` (and Louvain's `threshold`) raises `InvalidValueError`
 |---|---|---|
 | `is_planar`, `check_planarity` | Left-right planarity (port of NetworkX's non-recursive `LRPlanarity`): clockwise embedding equal to NetworkX's `get_data()`, or a Kuratowski subgraph equal to NetworkX's `get_counterexample` | `O(n + m)`; counterexample `O(m (n + m))` |
 | `circular_layout`, `shell_layout`, `random_layout`, `bipartite_layout`, `multipartite_layout`, `spiral_layout` | NetworkX's closed forms and `rescale_layout` | `O(n)` |
-| `spring_layout` | Fruchterman–Reingold (dense, seeded) | `O(iterations · n^2)` |
+| `spring_layout` | Fruchterman–Reingold (dense, seeded); in a directed graph each node is pulled along its outgoing arcs, as NetworkX's adjacency rows do | `O(iterations · n^2)` |
 | `kamada_kawai_layout` | Kamada–Kawai energy minimized by stress majorization | `O(n m + iterations · n^2)` |
 | `spectral_layout` | Second and third Laplacian eigenvectors | `O(n^3)` |
 
