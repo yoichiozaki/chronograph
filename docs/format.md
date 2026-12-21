@@ -1,14 +1,18 @@
-# Snapshot format, version 1
+# Snapshot format, versions 1 and 2
 
 `Snapshot.to_bytes()` (Rust: `Snapshot::to_bytes`) encodes the **content** of one version: its
-directedness, commit message, node IDs, edges and weights. It does not encode version IDs,
-parents, history, indexes or the lineage. `Snapshot.from_bytes(data)` decodes such bytes into the
-root snapshot of a **new** lineage that carries the stored commit message; `chronograph.save` /
-`chronograph.load` do the same through files, and pickling a snapshot uses the same encoding.
+directedness, commit message, node IDs, edges, weights and attributes. It does not encode version
+IDs, parents, history, indexes or the lineage. `Snapshot.from_bytes(data)` decodes such bytes into
+the root snapshot of a **new** lineage that carries the stored commit message; `chronograph.save`
+/ `chronograph.load` do the same through files, and pickling a snapshot uses the same encoding.
 
 The encoding is **canonical**: it depends only on the logical content, never on insertion order,
 history or the process, so equal content always produces identical bytes (byte-for-byte equality
 is content equality, and the bytes are suitable for hashing or deduplication).
+
+Content without attributes is written as **version 1**, exactly as Chronograph 0.1–0.3 wrote it;
+content with at least one node or edge attribute is written as **version 2**, which appends two
+attribute sections. Every release from 0.4 reads both versions.
 
 ## Layout
 
@@ -18,26 +22,45 @@ All fixed-width integers are little-endian. A *varint* is an unsigned LEB128 int
 | Field | Encoding | Constraints |
 |---|---|---|
 | magic | 8 bytes | ASCII `CHRGRAPH` |
-| version | `u16` | `1` |
+| version | `u16` | `1` without attributes, `2` with at least one attribute |
 | flags | `u16` | bit 0 = directed; all other bits 0 |
 | message | varint length `L`, then `L` bytes | valid UTF-8 (may be empty) |
 | node count | varint `N` | `N < 2^32 − 1` |
 | nodes | `N` × (varint length, bytes) | valid UTF-8, nonempty, strictly increasing in UTF-8 byte order (so no duplicates) |
 | edge count | varint `M` | |
 | edges | `M` × (varint `u`, varint `v`, varint `w`) | `u, v < N` are indexes into the node list; `(u, v)` strictly increasing; undirected edges have `u <= v`; `w` is the weight (`0..=2^64−1`) |
+| node attributes (v2 only) | varint `K`, then `K` × (varint node index, *attributes*) | node indexes `< N`, strictly increasing |
+| edge attributes (v2 only) | varint `E`, then `E` × (varint edge index, *attributes*) | indexes into the edge list (`< M`), strictly increasing; `K + E ≥ 1` |
 | checksum | `u32` | CRC-32 (IEEE 802.3: reflected, polynomial `0xEDB88320`, initial value and final XOR `0xFFFFFFFF`) of every preceding byte |
 
 Self-loops are edges with `u == v`. Isolated nodes appear in the node list only. Varints must be
 **minimal** (no redundant trailing zero groups), and the tenth byte of a varint may only be `0` or
 `1`, so every value has exactly one encoding.
 
+*Attributes* is a varint count `A ≥ 1` followed by `A` × (*key*, *value*): a key is a varint
+length and UTF-8 bytes, keys strictly increasing in UTF-8 byte order. Nodes and edges without
+attributes are simply not listed. A *value* is one tag byte followed by its payload:
+
+| Tag | Value | Payload |
+|---|---|---|
+| `0` | null | none (only inside lists and maps) |
+| `1` / `2` | false / true | none |
+| `3` | integer (`i64`) | zigzag-encoded varint: `n ≥ 0` as `2n`, `n < 0` as `−2n − 1` |
+| `4` | float (`f64`) | 8 bytes: the IEEE 754 bit pattern, little-endian (NaN payloads and `−0.0` are kept) |
+| `5` | string | varint length, UTF-8 bytes |
+| `6` | list | varint count, then that many values |
+| `7` | map | varint count (may be 0), then (key, value) pairs with strictly increasing keys |
+
+Values nest at most 32 levels (a scalar has depth 0, a list of scalars depth 1).
+
 Size: 16 bytes of fixed framing (magic, version, flags, checksum), the message with its length,
-two count varints, per node its UTF-8 bytes plus a 1–5 byte length prefix, and per edge 3–30 bytes
-(typically 4–8: small indexes and weights take one or two bytes each).
+two count varints (four in version 2), per node its UTF-8 bytes plus a 1–5 byte length prefix,
+per edge 3–30 bytes (typically 4–8: small indexes and weights take one or two bytes each), and in
+version 2 the attributes of each attributed node or edge.
 
 ### Example
 
-An undirected graph with message `m`, nodes `a`, `b` and the edge `a–b` of weight 300:
+An undirected graph with message `m`, nodes `a`, `b` and the edge `a–b` of weight 300 (version 1):
 
 ```text
 43 48 52 47 52 41 50 48   magic "CHRGRAPH"
@@ -52,6 +75,24 @@ An undirected graph with message `m`, nodes `a`, `b` and the edge `a–b` of wei
 e8 a9 ea 30               CRC-32 of the 24 bytes above (equals Python's zlib.crc32)
 ```
 
+A directed graph with message `m`, the edge `a → b` of weight 3, node `a` with the attribute
+`n = -2` and the edge with `f = 1.5` (version 2):
+
+```text
+43 48 52 47 52 41 50 48   magic "CHRGRAPH"
+02 00                     version 2
+01 00                     flags: directed
+01 6d                     message: length 1, "m"
+02 01 61 01 62            2 nodes: "a", "b"
+01 00 01 03               1 edge: u = 0, v = 1, w = 3
+01                        1 node with attributes
+00 01 01 6e 03 03         node 0 ("a"): 1 attribute, key "n", int tag 3, zigzag 3 = -2
+01                        1 edge with attributes
+00 01 01 66 04            edge 0: 1 attribute, key "f", float tag 4
+00 00 00 00 00 00 f8 3f   1.5 as IEEE 754 bits, little-endian
+e9 bb 98 e8               CRC-32 of the 44 bytes above
+```
+
 ## Decoding rules
 
 A decoder must reject (Rust `Error::InvalidFormat`, Python `SnapshotFormatError`):
@@ -63,13 +104,18 @@ A decoder must reject (Rust `Error::InvalidFormat`, Python `SnapshotFormatError`
   count is checked against the remaining input **before** anything is allocated);
 - invalid UTF-8, empty or unordered node IDs, out-of-range edge indexes, unordered or duplicate
   edges, undirected edges with `u > v`;
-- trailing bytes after the edge list.
+- in version 2: out-of-range or non-increasing node and edge indexes, empty attribute lists,
+  unordered or duplicate keys, unknown value tags, a null attribute value outside a list or map,
+  values nested more than 32 levels, and a version-2 encoding without any attribute (that content
+  must be written as version 1);
+- trailing bytes after the last section.
 
 More than `2^32 − 2` nodes is reported as a capacity error (`CapacityExceeded` /
 `LimitExceededError`). Decoding allocates memory proportional to the input size only, never to
 declared counts, and never panics on malformed input; this is tested with every truncation and
-every single-bit flip of sample encodings, crafted adversarial headers and 20,000 random inputs
-(`crates/chronograph-core/tests/serialization.rs`).
+every single-bit flip of sample encodings of both versions, crafted adversarial headers and
+20,000 random inputs (`crates/chronograph-core/tests/serialization.rs` and
+`crates/chronograph-core/tests/attributes.rs`).
 
 The checksum detects accidental corruption, not tampering: it is not a cryptographic signature.
 Authenticate data from untrusted sources separately (for example with an HMAC over the bytes).
@@ -88,18 +134,23 @@ length as `u64` followed by the bytes.
 | kind | 1 byte: `1` directed, `0` undirected |
 | nodes | `u64` count, then every node ID as a string, in UTF-8 byte order |
 | edges | `u64` count, then per edge: `u` as a string, `v` as a string, the weight as `u64`; sorted by `(u, v)`, undirected edges with `u <= v` |
+| attributes (only if any) | the 11 bytes `attributes` followed by one zero byte, then the node-attribute and edge-attribute sections exactly as in format version 2 |
 
-The result is shown as 64 lowercase hex digits. `tests/python/test_change_sets.py` recomputes it
-with Python's `hashlib` from `nodes()` and `edges()`, and the Rust implementation is checked
-against the FIPS 180-4 test vectors. Equal content always gives equal digests in every lineage,
-process and release; a different encoding would get a new domain tag. Like the checksum, the
-digest identifies content but authenticates nothing.
+The result is shown as 64 lowercase hex digits. Content without attributes has the digest it had
+in every earlier release. `tests/python/test_change_sets.py` recomputes it with Python's
+`hashlib` from `nodes()` and `edges()`, and the Rust implementation is checked against the
+FIPS 180-4 test vectors. Equal content always gives equal digests in every lineage, process and
+release; a different encoding would get a new domain tag. Like the checksum, the digest
+identifies content but authenticates nothing.
 
 ## Compatibility
 
-- This version of Chronograph writes and reads format version 1
-  (`chronograph.SNAPSHOT_FORMAT_VERSION`, Rust `SNAPSHOT_FORMAT_VERSION`).
-- Future releases keep **reading** version 1. A future format change gets a new version number;
-  readers reject versions they do not know instead of guessing.
+- This version of Chronograph writes format version 1 for content without attributes and
+  version 2 otherwise, and reads both (`chronograph.SNAPSHOT_FORMAT_VERSION`, Rust
+  `SNAPSHOT_FORMAT_VERSION`, is the newest version, 2).
+- Releases before 0.4 read only version 1, so they can read snapshots without attributes written
+  by 0.4 and reject snapshots with attributes as an unknown version.
+- Future releases keep **reading** versions 1 and 2. A future format change gets a new version
+  number; readers reject versions they do not know instead of guessing.
 - The encoding of a given content never changes within a format version, so stored bytes,
   hashes and deduplication keys stay valid across releases.

@@ -22,6 +22,7 @@ fn inverse(d: &GraphDiff) -> GraphDiff {
             .iter()
             .map(|(u, v, a, b)| (u.clone(), v.clone(), *b, *a))
             .collect(),
+        ..GraphDiff::default()
     }
 }
 

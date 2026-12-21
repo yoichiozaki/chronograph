@@ -43,7 +43,8 @@
 use std::fmt;
 use std::sync::Arc;
 
-use crate::diff::compose;
+use crate::attrs::Value;
+use crate::diff::{compose, compose_all};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 use crate::sssp::UpdateMode;
@@ -73,6 +74,22 @@ pub struct EdgeChange<'a> {
     pub before: Option<u64>,
     /// Weight after the change.
     pub after: Option<u64>,
+}
+
+/// An attribute change of a node (`v` is `None`) or an edge: `None` values mean not set.
+/// Undirected edges appear once with an arbitrary but fixed endpoint order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttrChange<'a> {
+    /// The node, or the tail (one endpoint if undirected) of the edge.
+    pub u: &'a str,
+    /// The head (or other endpoint) for an edge attribute, `None` for a node attribute.
+    pub v: Option<&'a str>,
+    /// Attribute key.
+    pub key: Arc<str>,
+    /// Value before the change.
+    pub before: Option<Value>,
+    /// Value after the change.
+    pub after: Option<Value>,
 }
 
 /// Normalized changes of one commit.
@@ -123,6 +140,28 @@ impl<'a> CommitChanges<'a> {
             after: c.after,
         })
     }
+
+    /// Attribute changes (net effect of the commit): node attributes first (`v` is `None`),
+    /// then edge attributes, each sorted by element and key.
+    pub fn attrs(&self) -> impl Iterator<Item = AttrChange<'a>> + 'a {
+        let names = self.names;
+        let delta = &self.meta.delta;
+        let nodes = delta.node_attrs.iter().map(move |c| AttrChange {
+            u: names.get(c.node),
+            v: None,
+            key: c.key.clone(),
+            before: c.before.clone(),
+            after: c.after.clone(),
+        });
+        let edges = delta.edge_attrs.iter().map(move |c| AttrChange {
+            u: names.get(c.u),
+            v: Some(names.get(c.v)),
+            key: c.key.clone(),
+            before: c.before.clone(),
+            after: c.after.clone(),
+        });
+        nodes.chain(edges)
+    }
 }
 
 /// Changes between an index version and a descendant target, as normalized per commit.
@@ -164,8 +203,8 @@ impl DeltaPath<'_> {
     /// Net node changes from the index version to the target (intermediate states that cancel
     /// out are dropped), in unspecified order.
     pub fn net_nodes(&self) -> Vec<NodeChange<'_>> {
-        let (nodes, _) = compose(&self.steps);
-        nodes
+        compose(&self.steps)
+            .0
             .into_iter()
             .filter(|(_, (b, a))| b != a)
             .map(|(h, (before, after))| NodeChange {
@@ -178,8 +217,8 @@ impl DeltaPath<'_> {
 
     /// Net edge changes from the index version to the target, in unspecified order.
     pub fn net_edges(&self) -> Vec<EdgeChange<'_>> {
-        let (_, edges) = compose(&self.steps);
-        edges
+        compose(&self.steps)
+            .1
             .into_iter()
             .filter(|(_, (b, a))| b != a)
             .map(|((u, v), (before, after))| EdgeChange {
@@ -189,6 +228,35 @@ impl DeltaPath<'_> {
                 after,
             })
             .collect()
+    }
+
+    /// Net attribute changes from the index version to the target (node attributes have `v:
+    /// None`), in unspecified order.
+    pub fn net_attrs(&self) -> Vec<AttrChange<'_>> {
+        let composed = compose_all(&self.steps);
+        let nodes = composed
+            .node_attrs
+            .into_iter()
+            .filter(|(_, (b, a))| b != a)
+            .map(|((h, key), (before, after))| AttrChange {
+                u: self.names.get(h),
+                v: None,
+                key,
+                before,
+                after,
+            });
+        let edges = composed
+            .edge_attrs
+            .into_iter()
+            .filter(|(_, (b, a))| b != a)
+            .map(|(((u, v), key), (before, after))| AttrChange {
+                u: self.names.get(u),
+                v: Some(self.names.get(v)),
+                key,
+                before,
+                after,
+            });
+        nodes.chain(edges).collect()
     }
 }
 

@@ -23,17 +23,21 @@ Example::
     fast = paths.at(express.commit("new link"))
     assert (paths.distance_to("Fukuoka"), fast.distance_to("Fukuoka")) == (9, 6)
 
-Commit order is discrete version history, not real-world time. Every error raised for an
-invalid operation is a :class:`ChronographError` (see ``chronograph._errors`` for the
-hierarchy) and leaves all objects unchanged.
+Commit order is discrete version history, not real-world time. Nodes and edges can carry
+versioned attributes (``g.add_node("a", {"kind": "user"})``, ``snapshot.node_attrs("a")``)
+that diffs, merges, histories and serialization include. Every error raised for an invalid
+operation is a :class:`ChronographError` (see ``chronograph._errors`` for the hierarchy) and
+leaves all objects unchanged.
 """
 
 from chronograph import algorithms, generators
 from chronograph._analytics import LabelPropagationResult, PageRankResult, label_propagation, pagerank
 from chronograph._errors import (
+    AttributeNotFoundError,
     ChronographError,
     Conflict,
     ConvergenceError,
+    DuplicateAttributeError,
     DuplicateEdgeError,
     DuplicateNodeError,
     EdgeExistsError,
@@ -89,15 +93,20 @@ from chronograph._native import (
     topological_sort,
     triangles,
 )
+from chronograph._types import AttrInput, AttrValue
 
 __all__ = [
     "SNAPSHOT_FORMAT_VERSION",
+    "AttrInput",
+    "AttrValue",
+    "AttributeNotFoundError",
     "ChronographError",
     "Components",
     "Conflict",
     "ConvergenceError",
     "CoreNumbers",
     "Diff",
+    "DuplicateAttributeError",
     "DuplicateEdgeError",
     "DuplicateNodeError",
     "EdgeExistsError",

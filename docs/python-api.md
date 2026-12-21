@@ -28,11 +28,13 @@ assert (g.parent_id, g.uncommitted) == (base.version_id, False)
 | Member | Description |
 |---|---|
 | `directed`, `node_count`, `edge_count`, `parent_id`, `uncommitted` | Properties of the working state. |
-| `add_node(id)`, `remove_node(id)` | Single node edits (removal drops incident edges). |
-| `add_edge(u, v, weight=1)`, `remove_edge(u, v)`, `set_weight(u, v, weight)` | Single edge edits. |
+| `add_node(id, attrs=None)`, `remove_node(id)` | Single node edits; `attrs` is an optional mapping of [attributes](#attributes) (removal drops incident edges and attributes). |
+| `add_edge(u, v, weight=1, attrs=None)`, `remove_edge(u, v)`, `set_weight(u, v, weight)` | Single edge edits. |
 | `add_nodes(ids)`, `remove_nodes(ids)` | Atomic batches of node IDs. |
 | `add_edges(triples)`, `set_weights(triples)` | Atomic batches of `(u, v, weight)`. |
 | `remove_edges(pairs)` | Atomic batch of `(u, v)`. |
+| `set_node_attr(id, key, value)`, `del_node_attr(id, key)`, `update_node_attrs(id, attrs)`, `set_node_attributes({id: attrs})`, `node_attrs(id)` | Node attributes: set one, remove one, set several of one node, atomic batch over many nodes, read. |
+| `set_edge_attr(u, v, key, value)`, `del_edge_attr(u, v, key)`, `update_edge_attrs(u, v, attrs)`, `set_edge_attributes({(u, v): attrs})`, `edge_attrs(u, v)` | The same for edges. |
 | `apply_diff(diff)` | Replays a change set with three-way conflict detection (see below). |
 | `has_node(id)`, `has_edge(u, v)`, `weight(u, v)`, `len(g)`, `id in g` | Reads of the working state. |
 | `commit(message="")` | Freezes the working state into a new `Snapshot` (also when nothing changed). |
@@ -56,14 +58,52 @@ assert list(base) == base.nodes() and len(base) == 4 and base.weight("Tokyo", "O
 |---|---|
 | `version_id`, `parent_id`, `message`, `directed`, `node_count`, `edge_count`, `depth` | Version metadata and sizes. |
 | `has_node`, `has_edge`, `weight`, `nodes()`, `edges()`, `neighbors(u)`, `predecessors(u)`, `out_degree(u)`, `in_degree(u)` | Reads; lists are sorted by ID. |
+| `nodes(data=True)`, `edges(data=True)` | `(id, attrs)` pairs and `(u, v, weight, attrs)` quadruples. |
+| `has_attributes`, `node_attrs(id)`, `node_attr(id, key, default=None)`, `edge_attrs(u, v)`, `edge_attr(u, v, key, default=None)` | [Attribute](#attributes) reads; dicts are new on every call. |
 | `len(s)`, `id in s`, `iter(s)` | Node count, membership, sorted node IDs. |
 | `branch()` | New independent `Graph` workspace at this version, `O(1)`. |
 | `history()` | `[(version_id, message), …]` from the root, oldest first. |
 | `is_ancestor_of(other)` | `True` for the same version or an ancestor. |
-| `content_digest()` | SHA-256 (hex) of the canonical content: directedness, nodes, weighted edges. Equal content gives equal digests in any lineage or process ([format](format.md#content-digest)). |
+| `content_digest()` | SHA-256 (hex) of the canonical content: directedness, nodes, weighted edges, attributes. Equal content gives equal digests in any lineage or process ([format](format.md#content-digest)). |
 | `node_history(id)`, `edge_history(u, v)` | Every change of one node, `(version_id, was_present, is_present)`, or edge, `(version_id, old_weight, new_weight)` with `None` for absent, from the root to this version, oldest first. |
+| `node_attr_history(id, key)`, `edge_attr_history(u, v, key)` | Every change of one attribute, `(version_id, old, new)` with `None` for not set. |
 | `to_bytes()`, `Snapshot.from_bytes(data)` | Canonical serialization ([format](format.md)); loading starts a new lineage. |
 | `==`, `hash()` | Version identity (not content equality; compare `to_bytes()` for content). |
+
+## Attributes
+
+Nodes and edges carry versioned attributes: `bool`, 64-bit `int`, `float`, `str`, lists and
+dicts with `str` keys, nested at most 32 levels ([semantics](semantics.md#attributes)). An
+attribute is never `None` (remove it instead), so `None` always means *not set*; it is allowed
+inside lists and dicts.
+
+```python
+tagged = base.branch()
+tagged.set_node_attr("Tokyo", "population", 14_000_000)
+tagged.update_node_attrs("Osaka", {"population": 2_700_000, "port": True})
+tagged.add_node("Sapporo", {"population": 1_960_000, "aliases": ("札幌",)})
+tagged.set_edge_attr("Tokyo", "Nagoya", "line", "Tokaido")
+tagged.set_edge_attributes({("Nagoya", "Osaka"): {"line": "Tokaido", "km": 186.6}})
+census = tagged.commit("census")
+assert census.node_attrs("Sapporo") == {"aliases": ["札幌"], "population": 1_960_000}
+assert census.node_attr("Fukuoka", "population", 0) == 0           # default when not set
+assert census.edges(data=True)[0] == ("Nagoya", "Osaka", 2, {"km": 186.6, "line": "Tokaido"})
+assert cg.diff(base, census).node_attr_changes[0] == ("Osaka", "population", None, 2_700_000)
+
+revised = census.branch()
+revised.set_node_attr("Tokyo", "population", 14_100_000)
+revised.del_node_attr("Osaka", "port")
+history = revised.commit("revision").node_attr_history("Tokyo", "population")
+assert [(old, new) for _, old, new in history] == [(None, 14_000_000), (14_000_000, 14_100_000)]
+try:
+    revised.del_node_attr("Fukuoka", "population")
+    raise AssertionError("expected AttributeNotFoundError")
+except cg.AttributeNotFoundError as exc:
+    assert (exc.node, exc.key) == ("Fukuoka", "population")
+```
+
+Removing a node or edge removes its attributes. Weights stay separate from attributes: they are
+the exact integers the indexes use, while attributes hold free-form data.
 
 ## Comparing versions: `diff`
 
@@ -84,8 +124,10 @@ assert [message for _, message in slow.history()] == ["baseline", "closure"]
 ```
 
 `Diff` members: `added_nodes`, `removed_nodes`, `added_edges`, `removed_edges`,
-`weight_changes` (`(u, v, old, new)`), `is_empty`, `len()`, `==`, `inverse()`, `then(other, *,
-directed)`. `Diff(...)` builds a change set from explicit lists; diffs pickle.
+`weight_changes` (`(u, v, old, new)`), `node_attr_changes` (`(node, key, old, new)`),
+`edge_attr_changes` (`(u, v, key, old, new)`; `None` = not set), `is_empty`, `len()`, `==`,
+`inverse()`, `then(other, *, directed)`. `Diff(...)` builds a change set from explicit lists;
+diffs pickle.
 
 ```python
 undo = d.inverse()                                   # the change set that reverts d
@@ -127,7 +169,11 @@ assert picked.commit("picked").weight("Tokyo", "Fukuoka") == 6
 
 `Conflict.kind` is `"edge"` (both sides changed the edge differently: `base`, `ours`, `theirs`
 weights, `None` = absent), `"node_in_use"` (the change removes `node` but other `edges` still use
-it) or `"missing_endpoint"` (the change needs `node`, which would not exist, for `edge`).
+it), `"missing_endpoint"` (the change needs `node`, which would not exist, for `edge`),
+`"attribute"` (both sides changed attribute `key` of `node` or `edge` differently: `base`, `ours`,
+`theirs` values, `None` = not set), `"missing_attribute_target"` (the change sets attribute `key`
+of a `node` or `edge` that would not exist) or `"attributes_in_use"` (the change removes a `node`
+or `edge` that the other side gave the attributes `keys`).
 
 ## Shortest paths: `sssp` and `Paths`
 
@@ -297,11 +343,16 @@ with tempfile.TemporaryDirectory() as tmp:
 
 snap = cg.from_edges([("x", "y", 2), ("y", "z")], nodes=["lonely"], message="import")
 assert snap.edges() == [("x", "y", 2), ("y", "z", 1)] and "lonely" in snap
+roads = cg.from_edges([("x", "y", 2, {"surface": "gravel"})])   # (u, v, weight, attrs)
+assert roads.edge_attrs("x", "y") == {"surface": "gravel"}
 ```
 
-With NetworkX installed, `cg.from_networkx(nx_graph, weight="weight", node_id=None)` and
-`cg.to_networkx(snapshot, weight="weight")` convert in both directions (integer weights; multigraphs
-are rejected; `node_id=str` converts non-string node labels).
+With NetworkX installed, `cg.from_networkx(nx_graph, weight="weight", node_id=None,
+attributes=False)` and `cg.to_networkx(snapshot, weight="weight")` convert in both directions
+(integer weights; multigraphs are rejected; `node_id=str` converts non-string node labels).
+`attributes=True` copies the other node and edge attributes (NumPy values become built-in values,
+`None` values are skipped); `to_networkx` always includes attributes, and `weight=None` leaves the
+weights out, for example when a float `weight` attribute travels as an attribute.
 
 ## Errors
 
@@ -310,14 +361,16 @@ matching built-in exception:
 
 | Class | Built-in base | Raised for | Details |
 |---|---|---|---|
-| `NotFoundError` | `KeyError` | base of the two below | |
+| `NotFoundError` | `KeyError` | base of the three below | |
 | `NodeNotFoundError` | `KeyError` | unknown node | `.node`, `args[0]` |
 | `EdgeNotFoundError` | `KeyError` | unknown edge | `.edge`, `args[0]` |
-| `InvalidValueError` | `ValueError` | base of the classes below; invalid `policy` / `direction`, PageRank parameters, change sets that do not compose, `source == sink` | |
+| `AttributeNotFoundError` | `KeyError` | removing an attribute that is not set | `.node` or `.edge`, `.key` |
+| `InvalidValueError` | `ValueError` | base of the classes below; invalid `policy` / `direction`, PageRank parameters, change sets that do not compose, `source == sink`, a `None` attribute, attribute values nested more than 32 levels | |
 | `InvalidNodeIdError` | `ValueError` | empty node ID | |
 | `InvalidWeightError` | `ValueError` | negative weight | |
 | `NodeExistsError`, `EdgeExistsError` | `ValueError` | adding an existing node / edge | `.node` / `.edge` |
 | `DuplicateNodeError`, `DuplicateEdgeError` | `ValueError` | repeated element in a batch or change set | `.node` / `.edge` |
+| `DuplicateAttributeError` | `ValueError` | repeated attribute of one element in a batch or change set | `.node` or `.edge`, `.key` |
 | `LineageError` | `ValueError` | unrelated lineages; `at` to an ancestor or sibling | |
 | `SourceMissingError` | `ValueError` | `at` to a version without the index root | `.node` |
 | `SinkMissingError` | `ValueError` | `MaxFlow.at` to a version without the sink | `.node` |
@@ -328,9 +381,10 @@ matching built-in exception:
 | `MergeConflictError` | `ValueError` | conflicting change set or merge | `.conflicts` |
 | `NotConnectedError` | `ValueError` | an algorithm-library measure that needs a connected (strongly connected) graph | |
 | `ConvergenceError` | `RuntimeError` | an iteration of the algorithm library that misses its tolerance within `max_iter` | `.iterations` |
-| `LimitExceededError` | `OverflowError` | weight above `2**64 - 1`, distance or size overflow, too many IDs | |
+| `LimitExceededError` | `OverflowError` | weight above `2**64 - 1`, attribute integer outside 64 bits, distance or size overflow, too many IDs | |
 
-Wrong argument types raise the built-in `TypeError`. A failed call never changes anything.
+Wrong argument types (including unsupported attribute values and non-`str` attribute keys) raise
+the built-in `TypeError`. A failed call never changes anything.
 
 ```python
 try:
@@ -342,13 +396,18 @@ except cg.NodeNotFoundError as exc:
 
 ## Typing
 
-The stubs describe every member precisely; literal types are available for static checking:
+The stubs describe every member precisely; literal types are available for static checking, and
+`cg.AttrValue` / `cg.AttrInput` describe attribute values as returned and as accepted:
 
 ```python
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from chronograph._native import Direction, Mode, PathsStats, Policy
+
+
+def label(snapshot: cg.Snapshot, node: str) -> cg.AttrValue | None:
+    return snapshot.node_attr(node, "label")
 ```
 
 `examples/typed_consumer.py` is checked with `mypy --strict` against the installed wheel in CI,

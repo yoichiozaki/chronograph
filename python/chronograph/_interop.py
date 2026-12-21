@@ -8,11 +8,11 @@ from __future__ import annotations
 
 import os
 import secrets
-from collections.abc import Callable, Hashable, Iterable, Sequence
+from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from chronograph._errors import DuplicateNodeError
+from chronograph._errors import DuplicateNodeError, InvalidValueError
 from chronograph._native import Graph, Snapshot
 
 if TYPE_CHECKING:
@@ -34,6 +34,32 @@ def _chunks(items: Iterable[Any], size: int = _CHUNK) -> Iterable[list[Any]]:
         yield batch
 
 
+def _plain(value: Any) -> Any:
+    """Converts NumPy scalars and arrays (common in NetworkX graphs built from pandas) to
+    built-in values, recursively inside lists, tuples and dicts."""
+    kind = type(value)
+    if kind is int or kind is str or kind is float or kind is bool:
+        return value
+    if kind.__module__ == "numpy" and hasattr(value, "tolist"):
+        return value.tolist()
+    if isinstance(value, (list, tuple)):
+        return [_plain(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _plain(item) for key, item in value.items()}
+    return value
+
+
+def _imported_attrs(data: Mapping[Any, Any], skip: str | None) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in data.items():
+        if key == skip or value is None:
+            continue
+        if not isinstance(key, str):
+            raise TypeError(f"attribute keys must be str, not {type(key).__name__}")
+        out[key] = _plain(value)
+    return out
+
+
 def from_edges(
     edges: Iterable[Sequence[Any]],
     *,
@@ -44,7 +70,8 @@ def from_edges(
 ) -> Snapshot:
     """Builds the root snapshot of a new lineage from an edge list.
 
-    ``edges`` yields ``(u, v)`` pairs (weight ``default_weight``) or ``(u, v, weight)`` triples.
+    ``edges`` yields ``(u, v)`` pairs (weight ``default_weight``), ``(u, v, weight)`` triples or
+    ``(u, v, weight, attrs)`` quadruples whose ``attrs`` mapping becomes the edge's attributes.
     Every endpoint becomes a node; ``nodes`` adds further (for example isolated) nodes. Node IDs
     must be strings and weights integers in ``0..=2**64 - 1``. A repeated edge raises
     :class:`~chronograph.DuplicateEdgeError` (for undirected graphs in either orientation).
@@ -67,20 +94,30 @@ def from_edges(
             raise TypeError(f"node id must be a str, not {type(node).__name__}")
         note(node)
     triples: list[tuple[Any, Any, Any]] = []
+    attributes: dict[tuple[Any, Any], Any] = {}
     for edge in edges:
         if len(edge) == 2:
             u, v = edge
             w: Any = default_weight
         elif len(edge) == 3:
             u, v, w = edge
+        elif len(edge) == 4:
+            u, v, w, attrs = edge
+            if attrs:
+                attributes[(u, v)] = attrs
         else:
-            raise TypeError(f"edges must be (u, v) pairs or (u, v, weight) triples, got length {len(edge)}")
+            raise TypeError(
+                f"edges must be (u, v) pairs, (u, v, weight) triples or (u, v, weight, attrs) "
+                f"quadruples, got length {len(edge)}"
+            )
         note(u)
         note(v)
         triples.append((u, v, w))
     graph.add_nodes(pending)
     for chunk in _chunks(triples):
         graph.add_edges(chunk)
+    if attributes:
+        graph.set_edge_attributes(attributes)
     return graph.commit(message)
 
 
@@ -90,13 +127,17 @@ def from_networkx(
     weight: str | None = "weight",
     default_weight: int = 1,
     node_id: Callable[[Hashable], str] | None = None,
+    attributes: bool = False,
     message: str = "",
 ) -> Snapshot:
     """Builds the root snapshot of a new lineage from a NetworkX ``Graph`` or ``DiGraph``.
 
     Edge weights are read from the ``weight`` attribute (``default_weight`` where it is absent;
-    ``weight=None`` ignores attributes) and must be integers in ``0..=2**64 - 1``. Node IDs must
-    be strings unless ``node_id`` maps each node to a unique string (for example ``node_id=str``).
+    ``weight=None`` ignores it) and must be integers in ``0..=2**64 - 1``. Node IDs must be
+    strings unless ``node_id`` maps each node to a unique string (for example ``node_id=str``).
+    With ``attributes=True`` every other node and edge attribute is copied too: keys must be
+    strings, values supported attribute values (NumPy scalars and arrays are converted to
+    built-in values), and ``None`` values are skipped. Graph-level attributes are not copied.
     Multigraphs are rejected because chronograph stores at most one edge per node pair.
     """
     if graph.is_multigraph():
@@ -117,24 +158,55 @@ def from_networkx(
 
     def triples() -> Iterable[tuple[Any, Any, Any]]:
         for u, v, data in graph.edges(data=True):
-            w = default_weight if weight is None else data.get(weight, default_weight)
+            w = default_weight if weight is None else _plain(data.get(weight, default_weight))
             yield (ids[u], ids[v], w)
 
     for chunk in _chunks(triples()):
         snapshot_graph.add_edges(chunk)
+    if attributes:
+        node_attrs = {}
+        for node, data in graph.nodes(data=True):
+            if values := _imported_attrs(data, None):
+                node_attrs[ids[node]] = values
+        snapshot_graph.set_node_attributes(node_attrs)
+        edge_attrs = {}
+        for u, v, data in graph.edges(data=True):
+            if values := _imported_attrs(data, weight):
+                edge_attrs[(ids[u], ids[v])] = values
+        snapshot_graph.set_edge_attributes(edge_attrs)
     return snapshot_graph.commit(message)
 
 
-def to_networkx(snapshot: Snapshot, *, weight: str = "weight") -> nx.Graph[str]:
-    """Returns a new NetworkX ``DiGraph`` (or ``Graph`` if undirected) with the snapshot's nodes
-    and edges; weights are stored in the ``weight`` edge attribute. Requires ``networkx``."""
+def to_networkx(snapshot: Snapshot, *, weight: str | None = "weight") -> nx.Graph[str]:
+    """Returns a new NetworkX ``DiGraph`` (or ``Graph`` if undirected) with the snapshot's nodes,
+    edges and attributes; weights are stored in the ``weight`` edge attribute (``weight=None``
+    leaves them out). :class:`~chronograph.InvalidValueError` if an edge has an attribute with
+    the same name as ``weight``. Requires ``networkx``."""
     try:
         import networkx as nx
     except ImportError as exc:  # pragma: no cover - exercised only without networkx
         raise ImportError("to_networkx requires networkx (pip install networkx)") from exc
     out: nx.Graph[str] = nx.DiGraph() if snapshot.directed else nx.Graph()
-    out.add_nodes_from(snapshot.nodes())
-    out.add_weighted_edges_from(snapshot.edges(), weight=weight)
+    if not snapshot.has_attributes:
+        out.add_nodes_from(snapshot.nodes())
+        if weight is None:
+            out.add_edges_from((u, v) for u, v, _ in snapshot.edges())
+        else:
+            out.add_weighted_edges_from(snapshot.edges(), weight=weight)
+        return out
+    out.add_nodes_from(snapshot.nodes(data=True))
+    edges: list[tuple[str, str, dict[str, Any]]] = []
+    for u, v, w, attrs in snapshot.edges(data=True):
+        data: dict[str, Any] = dict(attrs)
+        if weight is not None:
+            if weight in data:
+                raise InvalidValueError(
+                    f"edge ({u!r}, {v!r}) has an attribute {weight!r}, which is also the weight "
+                    "attribute name; pass weight=None or another name"
+                )
+            data[weight] = w
+        edges.append((u, v, data))
+    out.add_edges_from(edges)
     return out
 
 

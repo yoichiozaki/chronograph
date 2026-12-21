@@ -7,15 +7,26 @@
 //! both paths and `K` the number of reported changes (output sorting). No graph is scanned.
 
 use std::collections::{BTreeMap, HashMap};
+use std::hash::Hash;
 use std::sync::Arc;
 
+use crate::attrs::{Attrs, Value};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 use crate::symbols::Handle;
 use crate::version::{VersionId, VersionMeta, lowest_common_ancestor, paths_from_lca};
 
+/// A node attribute change in a [`GraphDiff`]: `(node, key, old, new)`, `None` = not set.
+pub type NodeAttrDiff = (Arc<str>, Arc<str>, Option<Value>, Option<Value>);
+/// An edge attribute change in a [`GraphDiff`]: `(u, v, key, old, new)`, `None` = not set.
+pub type EdgeAttrDiff = (Arc<str>, Arc<str>, Arc<str>, Option<Value>, Option<Value>);
+
 /// Net structural difference `old → new`. All lists are sorted by external IDs in UTF-8 byte
-/// order; undirected edges are reported with `u <= v`.
+/// order (attribute changes then by key); undirected edges are reported with `u <= v`.
+///
+/// Attribute changes are complete: a node or edge that is added or removed also lists every
+/// attribute it gains or loses, so a change set can recreate (and [`GraphDiff::inverse`] can
+/// restore) attributes, not just structure.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GraphDiff {
     /// Nodes present in `new` but not in `old`.
@@ -28,6 +39,10 @@ pub struct GraphDiff {
     pub removed_edges: Vec<(Arc<str>, Arc<str>, u64)>,
     /// Edges present in both with different weights: `(u, v, old, new)`.
     pub weight_changes: Vec<(Arc<str>, Arc<str>, u64, u64)>,
+    /// Node attributes that differ: `(node, key, old, new)`.
+    pub node_attr_changes: Vec<NodeAttrDiff>,
+    /// Edge attributes that differ: `(u, v, key, old, new)`.
+    pub edge_attr_changes: Vec<EdgeAttrDiff>,
 }
 
 impl GraphDiff {
@@ -38,6 +53,8 @@ impl GraphDiff {
             && self.added_edges.is_empty()
             && self.removed_edges.is_empty()
             && self.weight_changes.is_empty()
+            && self.node_attr_changes.is_empty()
+            && self.edge_attr_changes.is_empty()
     }
 
     /// Total number of reported changes.
@@ -47,10 +64,13 @@ impl GraphDiff {
             + self.added_edges.len()
             + self.removed_edges.len()
             + self.weight_changes.len()
+            + self.node_attr_changes.len()
+            + self.edge_attr_changes.len()
     }
 
     /// The change set that undoes this one: `diff(new, old)` for `diff(old, new)`. Added and
-    /// removed entries swap and weight changes run backwards; nothing else changes. `O(k)`.
+    /// removed entries swap and weight and attribute changes run backwards; nothing else
+    /// changes. `O(k)`.
     ///
     /// ```
     /// use chronograph_core::{Graph, diff};
@@ -73,6 +93,18 @@ impl GraphDiff {
                 .weight_changes
                 .iter()
                 .map(|(u, v, old, new)| (u.clone(), v.clone(), *new, *old))
+                .collect(),
+            node_attr_changes: self
+                .node_attr_changes
+                .iter()
+                .map(|(n, k, old, new)| (n.clone(), k.clone(), new.clone(), old.clone()))
+                .collect(),
+            edge_attr_changes: self
+                .edge_attr_changes
+                .iter()
+                .map(|(u, v, k, old, new)| {
+                    (u.clone(), v.clone(), k.clone(), new.clone(), old.clone())
+                })
                 .collect(),
         }
     }
@@ -104,10 +136,10 @@ impl GraphDiff {
     /// # Ok::<(), chronograph_core::Error>(())
     /// ```
     pub fn then(&self, next: &GraphDiff, directed: bool) -> Result<GraphDiff> {
-        let (mut nodes, mut edges) = entries(self, directed)?;
-        let (next_nodes, next_edges) = entries(next, directed)?;
-        for (n, (before, after)) in next_nodes {
-            match nodes.get_mut(&n) {
+        let mut first = entries(self, directed)?;
+        let second = entries(next, directed)?;
+        for (n, (before, after)) in second.nodes {
+            match first.nodes.get_mut(&n) {
                 Some(state) if state.1 != before => {
                     let what = if after { "adds" } else { "removes" };
                     return Err(Error::IncompatibleDiffs(format!(
@@ -117,12 +149,12 @@ impl GraphDiff {
                 }
                 Some(state) => state.1 = after,
                 None => {
-                    nodes.insert(n, (before, after));
+                    first.nodes.insert(n, (before, after));
                 }
             }
         }
-        for (k, (before, after)) in next_edges {
-            match edges.get_mut(&k) {
+        for (k, (before, after)) in second.edges {
+            match first.edges.get_mut(&k) {
                 Some(state) if state.1 != before => {
                     return Err(Error::IncompatibleDiffs(format!(
                         "edge ({:?}, {:?}) is {} after the first change set but the second \
@@ -135,19 +167,25 @@ impl GraphDiff {
                 }
                 Some(state) => state.1 = after,
                 None => {
-                    edges.insert(k, (before, after));
+                    first.edges.insert(k, (before, after));
                 }
             }
         }
+        compose_attrs(&mut first.node_attrs, second.node_attrs, |(n, k)| {
+            format!("attribute {k:?} of node {n:?}")
+        })?;
+        compose_attrs(&mut first.edge_attrs, second.edge_attrs, |(u, v, k)| {
+            format!("attribute {k:?} of edge ({u:?}, {v:?})")
+        })?;
         let mut out = GraphDiff::default();
-        for (n, (before, after)) in nodes {
+        for (n, (before, after)) in first.nodes {
             match (before, after) {
                 (false, true) => out.added_nodes.push(n),
                 (true, false) => out.removed_nodes.push(n),
                 _ => {}
             }
         }
-        for ((u, v), change) in edges {
+        for ((u, v), change) in first.edges {
             match change {
                 (None, Some(w)) => out.added_edges.push((u, v, w)),
                 (Some(w), None) => out.removed_edges.push((u, v, w)),
@@ -155,8 +193,43 @@ impl GraphDiff {
                 _ => {}
             }
         }
+        for ((n, k), (before, after)) in first.node_attrs {
+            if before != after {
+                out.node_attr_changes.push((n, k, before, after));
+            }
+        }
+        for ((u, v, k), (before, after)) in first.edge_attrs {
+            if before != after {
+                out.edge_attr_changes.push((u, v, k, before, after));
+            }
+        }
         Ok(out)
     }
+}
+
+/// Composes per-key attribute changes of a second change set onto a first one.
+fn compose_attrs<K: Ord>(
+    first: &mut BTreeMap<K, AttrSpan>,
+    second: BTreeMap<K, AttrSpan>,
+    name: impl Fn(&K) -> String,
+) -> Result<()> {
+    for (k, (before, after)) in second {
+        match first.get_mut(&k) {
+            Some(state) if state.1 != before => {
+                return Err(Error::IncompatibleDiffs(format!(
+                    "{} is {} after the first change set but the second expects {}",
+                    name(&k),
+                    describe_value(&state.1),
+                    describe_value(&before)
+                )));
+            }
+            Some(state) => state.1 = after,
+            None => {
+                first.insert(k, (before, after));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn describe(w: Option<u64>) -> String {
@@ -166,11 +239,34 @@ fn describe(w: Option<u64>) -> String {
     }
 }
 
+fn describe_value(v: &Option<Value>) -> String {
+    match v {
+        Some(v) => format!("set to {v}"),
+        None => "not set".to_string(),
+    }
+}
+
+/// `(before, after)` of one attribute; `None` = not set.
+type AttrSpan = (Option<Value>, Option<Value>);
+/// `(u, v, key)` of an edge attribute by external IDs.
+type EdgeAttrName = (Arc<str>, Arc<str>, Arc<str>);
+/// Net change of one node attribute: `((node, key), before, after)`.
+type NodeAttrNet = ((Handle, Arc<str>), Option<Value>, Option<Value>);
+/// Net change of one edge attribute: `(((u, v), key), before, after)`.
+type EdgeAttrNet = (((Handle, Handle), Arc<str>), Option<Value>, Option<Value>);
 type NodeEntries = BTreeMap<Arc<str>, (bool, bool)>;
 type EdgeEntries = BTreeMap<(Arc<str>, Arc<str>), (Option<u64>, Option<u64>)>;
 
+/// Per-key view of a change set; undirected keys are ordered `u <= v`.
+struct Entries {
+    nodes: NodeEntries,
+    edges: EdgeEntries,
+    node_attrs: BTreeMap<(Arc<str>, Arc<str>), AttrSpan>,
+    edge_attrs: BTreeMap<EdgeAttrName, AttrSpan>,
+}
+
 /// Per-key `(before, after)` view of a change set; undirected keys are ordered `u <= v`.
-fn entries(d: &GraphDiff, directed: bool) -> Result<(NodeEntries, EdgeEntries)> {
+fn entries(d: &GraphDiff, directed: bool) -> Result<Entries> {
     let mut nodes = NodeEntries::new();
     for (list, change) in [
         (&d.added_nodes, (false, true)),
@@ -184,19 +280,19 @@ fn entries(d: &GraphDiff, directed: bool) -> Result<(NodeEntries, EdgeEntries)> 
             }
         }
     }
-    let mut edges = EdgeEntries::new();
-    let mut put = |u: &Arc<str>, v: &Arc<str>, change| {
-        let k = if directed || u <= v {
+    let ordered = |u: &Arc<str>, v: &Arc<str>| {
+        if directed || u <= v {
             (u.clone(), v.clone())
         } else {
             (v.clone(), u.clone())
-        };
-        match edges.insert(k, change) {
-            None => Ok(()),
-            Some(_) => Err(Error::IncompatibleDiffs(format!(
-                "edge ({u:?}, {v:?}) appears twice in one change set"
-            ))),
         }
+    };
+    let mut edges = EdgeEntries::new();
+    let mut put = |u: &Arc<str>, v: &Arc<str>, change| match edges.insert(ordered(u, v), change) {
+        None => Ok(()),
+        Some(_) => Err(Error::IncompatibleDiffs(format!(
+            "edge ({u:?}, {v:?}) appears twice in one change set"
+        ))),
     };
     for (u, v, w) in &d.added_edges {
         put(u, v, (None, Some(*w)))?;
@@ -207,50 +303,123 @@ fn entries(d: &GraphDiff, directed: bool) -> Result<(NodeEntries, EdgeEntries)> 
     for (u, v, old, new) in &d.weight_changes {
         put(u, v, (Some(*old), Some(*new)))?;
     }
-    Ok((nodes, edges))
+    let mut node_attrs = BTreeMap::new();
+    for (n, k, old, new) in &d.node_attr_changes {
+        if node_attrs
+            .insert((n.clone(), k.clone()), (old.clone(), new.clone()))
+            .is_some()
+        {
+            return Err(Error::IncompatibleDiffs(format!(
+                "attribute {k:?} of node {n:?} appears twice in one change set"
+            )));
+        }
+    }
+    let mut edge_attrs = BTreeMap::new();
+    for (u, v, k, old, new) in &d.edge_attr_changes {
+        let (a, b) = ordered(u, v);
+        if edge_attrs
+            .insert((a, b, k.clone()), (old.clone(), new.clone()))
+            .is_some()
+        {
+            return Err(Error::IncompatibleDiffs(format!(
+                "attribute {k:?} of edge ({u:?}, {v:?}) appears twice in one change set"
+            )));
+        }
+    }
+    Ok(Entries {
+        nodes,
+        edges,
+        node_attrs,
+        edge_attrs,
+    })
 }
 
 type NodeSide = HashMap<Handle, (bool, bool)>;
 type EdgeSide = HashMap<(Handle, Handle), (Option<u64>, Option<u64>)>;
+type NodeAttrSide = HashMap<(Handle, Arc<str>), AttrSpan>;
+type EdgeAttrSide = HashMap<((Handle, Handle), Arc<str>), AttrSpan>;
 /// Net change of one edge: `((u, v), before, after)`.
 type EdgeNet = ((Handle, Handle), Option<u64>, Option<u64>);
 
-/// Composes commit deltas along a path into first-before / last-after pairs per key.
+/// First-before / last-after pairs per key along a path of commits.
+#[derive(Default)]
+pub(crate) struct Composed {
+    pub(crate) nodes: NodeSide,
+    pub(crate) edges: EdgeSide,
+    pub(crate) node_attrs: NodeAttrSide,
+    pub(crate) edge_attrs: EdgeAttrSide,
+}
+
+/// Composes commit deltas along a path into first-before / last-after pairs per node and edge
+/// (the structural part, which the incremental indexes need).
 pub(crate) fn compose(path: &[&VersionMeta]) -> (NodeSide, EdgeSide) {
-    let mut nodes = NodeSide::new();
-    let mut edges = EdgeSide::new();
+    let c = compose_parts(path, false);
+    (c.nodes, c.edges)
+}
+
+/// [`compose`] including attribute changes.
+pub(crate) fn compose_all(path: &[&VersionMeta]) -> Composed {
+    compose_parts(path, true)
+}
+
+fn compose_parts(path: &[&VersionMeta], attributes: bool) -> Composed {
+    let mut out = Composed::default();
     for meta in path {
         for c in meta.delta.nodes.iter() {
-            nodes
+            out.nodes
                 .entry(c.node)
                 .and_modify(|e| e.1 = c.after)
                 .or_insert((c.before, c.after));
         }
         for c in meta.delta.edges.iter() {
-            edges
+            out.edges
                 .entry((c.u, c.v))
                 .and_modify(|e| e.1 = c.after)
                 .or_insert((c.before, c.after));
         }
-    }
-    (nodes, edges)
-}
-
-fn resolve_sides<K, V>(old: &HashMap<K, (V, V)>, new: &HashMap<K, (V, V)>) -> Vec<(K, V, V)>
-where
-    K: Copy + Eq + std::hash::Hash,
-    V: Copy + PartialEq,
-{
-    let mut out = Vec::new();
-    for (k, &(base, after_old)) in old {
-        let at_new = new.get(k).map_or(base, |e| e.1);
-        if after_old != at_new {
-            out.push((*k, after_old, at_new));
+        if !attributes {
+            continue;
+        }
+        for c in meta.delta.node_attrs.iter() {
+            match out.node_attrs.get_mut(&(c.node, c.key.clone())) {
+                Some(e) => e.1 = c.after.clone(),
+                None => {
+                    out.node_attrs
+                        .insert((c.node, c.key.clone()), (c.before.clone(), c.after.clone()));
+                }
+            }
+        }
+        for c in meta.delta.edge_attrs.iter() {
+            let key = ((c.u, c.v), c.key.clone());
+            match out.edge_attrs.get_mut(&key) {
+                Some(e) => e.1 = c.after.clone(),
+                None => {
+                    out.edge_attrs
+                        .insert(key, (c.before.clone(), c.after.clone()));
+                }
+            }
         }
     }
-    for (k, &(base, after_new)) in new {
+    out
+}
+
+/// Keys whose values differ between two sides composed from a common ancestor, as
+/// `(key, value on the old side, value on the new side)`.
+fn resolve_sides<K, V>(old: &HashMap<K, (V, V)>, new: &HashMap<K, (V, V)>) -> Vec<(K, V, V)>
+where
+    K: Clone + Eq + Hash,
+    V: Clone + PartialEq,
+{
+    let mut out = Vec::new();
+    for (k, (base, after_old)) in old {
+        let at_new = new.get(k).map_or(base, |e| &e.1);
+        if after_old != at_new {
+            out.push((k.clone(), after_old.clone(), at_new.clone()));
+        }
+    }
+    for (k, (base, after_new)) in new {
         if !old.contains_key(k) && base != after_new {
-            out.push((*k, base, after_new));
+            out.push((k.clone(), base.clone(), after_new.clone()));
         }
     }
     out
@@ -280,12 +449,16 @@ pub fn diff(old: &Snapshot, new: &Snapshot) -> Result<GraphDiff> {
         return Err(Error::UnrelatedLineage);
     }
     let (path_old, path_new) = paths_from_lca(old.meta(), new.meta())?;
-    let (nodes_old, edges_old) = compose(&path_old);
-    let (nodes_new, edges_new) = compose(&path_new);
+    let a = compose_all(&path_old);
+    let b = compose_all(&path_new);
     Ok(assemble(
         old,
-        resolve_sides(&nodes_old, &nodes_new),
-        resolve_sides(&edges_old, &edges_new),
+        Nets {
+            nodes: resolve_sides(&a.nodes, &b.nodes),
+            edges: resolve_sides(&a.edges, &b.edges),
+            node_attrs: resolve_sides(&a.node_attrs, &b.node_attrs),
+            edge_attrs: resolve_sides(&a.edge_attrs, &b.edge_attrs),
+        },
     ))
 }
 
@@ -362,7 +535,97 @@ pub fn diff_by_content(old: &Snapshot, new: &Snapshot) -> Result<GraphDiff> {
             (None, None) => unreachable!("loop condition"),
         }
     }
+    if old.has_attributes() || new.has_attributes() {
+        // Both lists are sorted by node, so a merge walk pairs them up.
+        let (a, b) = (old.nodes_with_attrs(), new.nodes_with_attrs());
+        let empty = Attrs::new();
+        let (mut i, mut j) = (0, 0);
+        while i < a.len() || j < b.len() {
+            let (node, before, after) = match (a.get(i), b.get(j)) {
+                (Some(x), Some(y)) if x.0 == y.0 => {
+                    i += 1;
+                    j += 1;
+                    (&x.0, &*x.1, &*y.1)
+                }
+                (Some(x), Some(y)) if x.0 < y.0 => {
+                    i += 1;
+                    (&x.0, &*x.1, &empty)
+                }
+                (Some(x), None) => {
+                    i += 1;
+                    (&x.0, &*x.1, &empty)
+                }
+                (_, Some(y)) => {
+                    j += 1;
+                    (&y.0, &empty, &*y.1)
+                }
+                (None, None) => unreachable!("loop condition"),
+            };
+            for (k, x, y) in map_changes(before, after) {
+                d.node_attr_changes.push((node.clone(), k, x, y));
+            }
+        }
+        let (a, b) = (old.edges_with_attrs(), new.edges_with_attrs());
+        let (mut i, mut j) = (0, 0);
+        while i < a.len() || j < b.len() {
+            let key = |e: &crate::graph::AttributedEdge| (e.0.clone(), e.1.clone());
+            let (edge, before, after) = match (a.get(i), b.get(j)) {
+                (Some(x), Some(y)) if key(x) == key(y) => {
+                    i += 1;
+                    j += 1;
+                    (key(x), &*x.3, &*y.3)
+                }
+                (Some(x), Some(y)) if key(x) < key(y) => {
+                    i += 1;
+                    (key(x), &*x.3, &empty)
+                }
+                (Some(x), None) => {
+                    i += 1;
+                    (key(x), &*x.3, &empty)
+                }
+                (_, Some(y)) => {
+                    j += 1;
+                    (key(y), &empty, &*y.3)
+                }
+                (None, None) => unreachable!("loop condition"),
+            };
+            for (k, x, y) in map_changes(before, after) {
+                d.edge_attr_changes
+                    .push((edge.0.clone(), edge.1.clone(), k, x, y));
+            }
+        }
+    }
     Ok(d)
+}
+
+/// The keys whose values differ between two attribute maps, in key order.
+fn map_changes(a: &Attrs, b: &Attrs) -> Vec<(Arc<str>, Option<Value>, Option<Value>)> {
+    let mut out = Vec::new();
+    let (mut x, mut y) = (a.iter().peekable(), b.iter().peekable());
+    loop {
+        match (x.peek(), y.peek()) {
+            (Some((ka, va)), Some((kb, vb))) if ka == kb => {
+                if va != vb {
+                    out.push(((*ka).clone(), Some((*va).clone()), Some((*vb).clone())));
+                }
+                x.next();
+                y.next();
+            }
+            (Some((ka, va)), Some((kb, _))) if ka < kb => {
+                out.push(((*ka).clone(), Some((*va).clone()), None));
+                x.next();
+            }
+            (Some((ka, va)), None) => {
+                out.push(((*ka).clone(), Some((*va).clone()), None));
+                x.next();
+            }
+            (_, Some((kb, vb))) => {
+                out.push(((*kb).clone(), None, Some((*vb).clone())));
+                y.next();
+            }
+            (None, None) => return out,
+        }
+    }
 }
 
 /// Net changes made on the `theirs` side since its lowest common ancestor with `ours`, that is
@@ -392,8 +655,16 @@ pub fn diff_since_common_ancestor(ours: &Snapshot, theirs: &Snapshot) -> Result<
         return Err(Error::UnrelatedLineage);
     }
     let (_, path_theirs) = paths_from_lca(ours.meta(), theirs.meta())?;
-    let (nodes, edges) = compose(&path_theirs);
-    Ok(assemble(theirs, net_changes(nodes), net_changes(edges)))
+    let side = compose_all(&path_theirs);
+    Ok(assemble(
+        theirs,
+        Nets {
+            nodes: net_changes(side.nodes),
+            edges: net_changes(side.edges),
+            node_attrs: net_changes(side.node_attrs),
+            edge_attrs: net_changes(side.edge_attrs),
+        },
+    ))
 }
 
 /// The entries of a composed side whose value differs at the end, as `(key, before, after)`.
@@ -404,33 +675,45 @@ fn net_changes<K, V: PartialEq>(side: HashMap<K, (V, V)>) -> Vec<(K, V, V)> {
         .collect()
 }
 
-/// Builds a sorted [`GraphDiff`] from net per-key changes `(key, before, after)`.
-fn assemble(
-    snapshot: &Snapshot,
+/// Net per-key changes `(key, before, after)` of every kind.
+struct Nets {
     nodes: Vec<(Handle, bool, bool)>,
     edges: Vec<EdgeNet>,
-) -> GraphDiff {
+    node_attrs: Vec<NodeAttrNet>,
+    edge_attrs: Vec<EdgeAttrNet>,
+}
+
+/// Builds a sorted [`GraphDiff`] from net per-key changes.
+fn assemble(snapshot: &Snapshot, nets: Nets) -> GraphDiff {
     let names = snapshot.names();
     let directed = snapshot.is_directed();
     let mut d = GraphDiff::default();
-    for (h, was, is) in nodes {
+    for (h, was, is) in nets.nodes {
         match (was, is) {
             (false, true) => d.added_nodes.push(names.arc(h)),
             (true, false) => d.removed_nodes.push(names.arc(h)),
             _ => {}
         }
     }
-    for ((u, v), was, is) in edges {
-        let (mut a, mut b) = (names.arc(u), names.arc(v));
-        if !directed && a > b {
-            std::mem::swap(&mut a, &mut b);
-        }
+    let ordered = |u: Handle, v: Handle| {
+        let (a, b) = (names.arc(u), names.arc(v));
+        if !directed && a > b { (b, a) } else { (a, b) }
+    };
+    for ((u, v), was, is) in nets.edges {
+        let (a, b) = ordered(u, v);
         match (was, is) {
             (None, Some(w)) => d.added_edges.push((a, b, w)),
             (Some(w), None) => d.removed_edges.push((a, b, w)),
             (Some(x), Some(y)) => d.weight_changes.push((a, b, x, y)),
             (None, None) => {}
         }
+    }
+    for ((h, key), was, is) in nets.node_attrs {
+        d.node_attr_changes.push((names.arc(h), key, was, is));
+    }
+    for (((u, v), key), was, is) in nets.edge_attrs {
+        let (a, b) = ordered(u, v);
+        d.edge_attr_changes.push((a, b, key, was, is));
     }
     d.added_nodes.sort_unstable();
     d.removed_nodes.sort_unstable();
@@ -440,6 +723,10 @@ fn assemble(
         .sort_unstable_by(|x, y| (&*x.0, &*x.1).cmp(&(&*y.0, &*y.1)));
     d.weight_changes
         .sort_unstable_by(|x, y| (&*x.0, &*x.1).cmp(&(&*y.0, &*y.1)));
+    d.node_attr_changes
+        .sort_unstable_by(|x, y| (&*x.0, &*x.1).cmp(&(&*y.0, &*y.1)));
+    d.edge_attr_changes
+        .sort_unstable_by(|x, y| (&*x.0, &*x.1, &*x.2).cmp(&(&*y.0, &*y.1, &*y.2)));
     d
 }
 

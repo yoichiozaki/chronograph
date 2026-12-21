@@ -361,7 +361,10 @@ class Lifetimes(unittest.TestCase):
         self.assertIn('message="m"', repr(s))
         self.assertIn("mode='build'", repr(cg.sssp(s, "x")))
         self.assertIn("component_count=1", repr(cg.connectivity(s)))
-        expected = "Diff(added_nodes=0, removed_nodes=0, added_edges=0, removed_edges=0, weight_changes=0)"
+        expected = (
+            "Diff(added_nodes=0, removed_nodes=0, added_edges=0, removed_edges=0, weight_changes=0, "
+            "node_attr_changes=0, edge_attr_changes=0)"
+        )
         self.assertEqual(repr(cg.diff(s, s)), expected)
 
     def test_threads_share_snapshots(self) -> None:
@@ -402,7 +405,7 @@ class Interpreter(unittest.TestCase):
         p = cg.sssp(snapshot=s, source="a")
         self.assertEqual(p.distance_to(node="b"), 4)
         params = list(inspect.signature(cg.Graph.add_edge).parameters)
-        self.assertEqual(params, ["self", "u", "v", "weight"])
+        self.assertEqual(params, ["self", "u", "v", "weight", "attrs"])
         sig = inspect.signature(cg.shortest_path)
         self.assertEqual(list(sig.parameters), ["snapshot", "source", "target", "weighted"])
         self.assertEqual(sig.parameters["weighted"].kind, inspect.Parameter.KEYWORD_ONLY)

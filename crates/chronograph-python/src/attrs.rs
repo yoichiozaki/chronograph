@@ -1,0 +1,227 @@
+//! Conversions between Python objects and attribute values (`chronograph_core::Value`).
+//!
+//! Python → Value: `bool`, `int` (64-bit signed), `float`, `str`, sequences (`list`, `tuple` or
+//! any other `Sequence` except bytes-like objects; stored as lists), mappings with `str` keys,
+//! and `None` inside sequences and mappings. Value → Python gives `list` and `dict`.
+//! Conversions recurse at most one level beyond `MAX_VALUE_DEPTH`, so self-referencing
+//! containers fail cleanly; the core reports values that nest too deeply or are `None` at the
+//! top level.
+
+use std::sync::Arc;
+
+use chronograph_core as core;
+use pyo3::exceptions::PyTypeError;
+use pyo3::prelude::*;
+use pyo3::types::{
+    PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyMapping, PyMemoryView,
+    PySequence, PyString, PyTuple,
+};
+
+use crate::{exc, type_name};
+
+/// Converts a Python object to an attribute value (see the module documentation).
+pub(crate) fn to_value(obj: &Bound<'_, PyAny>, depth: usize) -> PyResult<core::Value> {
+    if depth > core::MAX_VALUE_DEPTH + 1 {
+        return Err(exc::InvalidValueError::new_err((format!(
+            "invalid argument: attribute values may nest at most {} levels deep",
+            core::MAX_VALUE_DEPTH
+        ),)));
+    }
+    if obj.is_none() {
+        return Ok(core::Value::Null);
+    }
+    if let Ok(b) = obj.cast::<PyBool>() {
+        return Ok(core::Value::Bool(b.is_true()));
+    }
+    if obj.is_instance_of::<PyInt>() {
+        return obj.extract::<i64>().map(core::Value::Int).map_err(|_| {
+            exc::LimitExceededError::new_err((
+                "integer attribute values must be between -2**63 and 2**63 - 1",
+            ))
+        });
+    }
+    if obj.is_instance_of::<PyFloat>() {
+        return Ok(core::Value::Float(obj.extract::<f64>()?));
+    }
+    if let Ok(s) = obj.cast::<PyString>() {
+        return Ok(core::Value::Str(Arc::from(s.to_str()?)));
+    }
+    if let Ok(d) = obj.cast::<PyDict>() {
+        return map_value(d.items(), depth);
+    }
+    if obj.is_instance_of::<PyList>() || obj.is_instance_of::<PyTuple>() {
+        return list_value(obj, depth);
+    }
+    let bytes_like = obj.is_instance_of::<PyBytes>()
+        || obj.is_instance_of::<PyByteArray>()
+        || obj.is_instance_of::<PyMemoryView>();
+    if !bytes_like {
+        if let Ok(m) = obj.cast::<PyMapping>() {
+            return map_value(m.items()?, depth);
+        }
+        if obj.cast::<PySequence>().is_ok() {
+            return list_value(obj, depth);
+        }
+    }
+    Err(PyTypeError::new_err(format!(
+        "attribute values must be bool, int, float, str, a sequence (list, tuple, ...) or a \
+         mapping with str keys (None only inside a sequence or mapping), not {}",
+        type_name(obj)
+    )))
+}
+
+fn list_value(obj: &Bound<'_, PyAny>, depth: usize) -> PyResult<core::Value> {
+    let mut items = Vec::new();
+    for item in obj.try_iter()? {
+        items.push(to_value(&item?, depth + 1)?);
+    }
+    Ok(core::Value::List(items.into()))
+}
+
+fn map_value(items: Bound<'_, PyList>, depth: usize) -> PyResult<core::Value> {
+    let mut map = core::Attrs::new();
+    for item in items.iter() {
+        let (k, v) = item.extract::<(Bound<'_, PyAny>, Bound<'_, PyAny>)>()?;
+        map.insert(Arc::from(check_key(&k)?), to_value(&v, depth + 1)?);
+    }
+    Ok(core::Value::Map(Arc::new(map)))
+}
+
+/// An attribute key: any `str`.
+pub(crate) fn check_key(obj: &Bound<'_, PyAny>) -> PyResult<String> {
+    match obj.cast::<PyString>() {
+        Ok(s) => Ok(s.to_str()?.to_owned()),
+        Err(_) => Err(PyTypeError::new_err(format!(
+            "attribute keys must be str, not {}",
+            type_name(obj)
+        ))),
+    }
+}
+
+/// Attribute items extracted from a mapping, in iteration order.
+pub(crate) type AttrItems = Vec<(String, core::Value)>;
+
+/// The items of a mapping of attribute keys to values (a `dict` or any `Mapping`).
+pub(crate) fn extract_attrs(obj: &Bound<'_, PyAny>) -> PyResult<AttrItems> {
+    let items = if let Ok(d) = obj.cast::<PyDict>() {
+        d.items()
+    } else if let Ok(m) = obj.cast::<PyMapping>() {
+        m.items()?
+    } else {
+        return Err(PyTypeError::new_err(format!(
+            "attributes must be a mapping of str keys to values, not {}",
+            type_name(obj)
+        )));
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items.iter() {
+        let (k, v) = item.extract::<(Bound<'_, PyAny>, Bound<'_, PyAny>)>()?;
+        out.push((check_key(&k)?, to_value(&v, 0)?));
+    }
+    Ok(out)
+}
+
+/// The items of a mapping whose values are attribute mappings: `{element: {key: value}}`.
+pub(crate) fn extract_nested<'py>(
+    obj: &Bound<'py, PyAny>,
+) -> PyResult<Vec<(Bound<'py, PyAny>, AttrItems)>> {
+    let items = if let Ok(d) = obj.cast::<PyDict>() {
+        d.items()
+    } else if let Ok(m) = obj.cast::<PyMapping>() {
+        m.items()?
+    } else {
+        return Err(PyTypeError::new_err(format!(
+            "expected a mapping of elements to attribute mappings, not {}",
+            type_name(obj)
+        )));
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items.iter() {
+        let (element, attrs) = item.extract::<(Bound<'py, PyAny>, Bound<'py, PyAny>)>()?;
+        out.push((element, extract_attrs(&attrs)?));
+    }
+    Ok(out)
+}
+
+/// Converts an attribute value to a new Python object.
+pub(crate) fn value_to_py<'py>(
+    py: Python<'py>,
+    value: &core::Value,
+) -> PyResult<Bound<'py, PyAny>> {
+    Ok(match value {
+        core::Value::Null => py.None().into_bound(py),
+        core::Value::Bool(b) => PyBool::new(py, *b).to_owned().into_any(),
+        core::Value::Int(i) => i.into_pyobject(py)?.into_any(),
+        core::Value::Float(x) => PyFloat::new(py, *x).into_any(),
+        core::Value::Str(s) => PyString::new(py, s).into_any(),
+        core::Value::List(items) => {
+            let list = PyList::empty(py);
+            for item in items.iter() {
+                list.append(value_to_py(py, item)?)?;
+            }
+            list.into_any()
+        }
+        core::Value::Map(map) => attrs_to_dict(py, map)?.into_any(),
+    })
+}
+
+/// An optional value as a Python object (`None` for "not set").
+pub(crate) fn option_to_py<'py>(
+    py: Python<'py>,
+    value: &Option<core::Value>,
+) -> PyResult<Bound<'py, PyAny>> {
+    match value {
+        Some(v) => value_to_py(py, v),
+        None => Ok(py.None().into_bound(py)),
+    }
+}
+
+/// An attribute map as a new `dict` (keys in UTF-8 byte order).
+pub(crate) fn attrs_to_dict<'py>(
+    py: Python<'py>,
+    attrs: &core::Attrs,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dict = PyDict::new(py);
+    for (k, v) in attrs {
+        dict.set_item(&**k, value_to_py(py, v)?)?;
+    }
+    Ok(dict)
+}
+
+/// A weight or an attribute value carried in exception arguments, converted to Python when the
+/// exception is raised (`None` for absent or not set).
+pub(crate) enum Slot {
+    Weight(Option<u64>),
+    Value(Option<core::Value>),
+}
+
+/// The node (a `str`) or edge (a `(u, v)` tuple) of an attribute error, for exception arguments.
+pub(crate) struct Target(pub(crate) core::AttrTarget);
+
+impl<'py> IntoPyObject<'py> for Target {
+    type Target = PyAny;
+    type Output = Bound<'py, PyAny>;
+    type Error = PyErr;
+
+    fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
+        match self.0 {
+            core::AttrTarget::Node(n) => Ok(PyString::new(py, &n).into_any()),
+            core::AttrTarget::Edge(u, v) => Ok((u, v).into_pyobject(py)?.into_any()),
+            other => Ok(PyString::new(py, &other.to_string()).into_any()),
+        }
+    }
+}
+
+impl<'py> IntoPyObject<'py> for Slot {
+    type Target = PyAny;
+    type Output = Bound<'py, PyAny>;
+    type Error = PyErr;
+
+    fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
+        match self {
+            Slot::Weight(Some(w)) => Ok(w.into_pyobject(py)?.into_any()),
+            Slot::Weight(None) => Ok(py.None().into_bound(py)),
+            Slot::Value(v) => option_to_py(py, &v),
+        }
+    }
+}

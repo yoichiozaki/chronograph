@@ -14,7 +14,7 @@ default-members = [
     "crates/chronograph-ext-example",
 ]
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
@@ -22,7 +22,7 @@ repository = "https://github.com/yoichiozaki/chronograph"
 publish = false
 
 [workspace.dependencies]
-chronograph-core = { path = "crates/chronograph-core", version = "0.3.0" }
+chronograph-core = { path = "crates/chronograph-core", version = "0.4.0" }
 
 [workspace.lints.rust]
 # Crates that need no unsafe code additionally declare `#![forbid(unsafe_code)]`.

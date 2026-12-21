@@ -3,6 +3,45 @@
 All notable changes. The project follows [Semantic Versioning](https://semver.org/) as described
 in [docs/stability.md](docs/stability.md).
 
+## 0.4.0 — unreleased
+
+The former non-goals, implemented where feasible ([decision 42](docs/decisions.md)); the README
+lists the remaining limits and their reasons.
+
+### Added
+
+- **Node and edge attributes** ([semantics](docs/semantics.md#attributes);
+  [decisions 43–45](docs/decisions.md)): typed property bags (`bool`, 64-bit `int`, `float`,
+  `str`, lists, maps) versioned with the graph and shared between versions. Python:
+  `add_node(id, attrs)`, `add_edge(u, v, weight, attrs)`, `set_node_attr` / `del_node_attr` /
+  `update_node_attrs` / `set_node_attributes` and the edge equivalents; snapshot reads
+  `node_attrs`, `node_attr`, `edge_attrs`, `edge_attr`, `nodes(data=True)`, `edges(data=True)`,
+  `has_attributes`, `node_attr_history`, `edge_attr_history`; type aliases `cg.AttrValue` and
+  `cg.AttrInput`. Rust: `Value`, `Attrs`, `Graph::set_node_attr(s)` and friends,
+  `Snapshot::node_attrs` and friends, `AttributedEdge`, `AttrTarget`.
+- Diffs carry `node_attr_changes` and `edge_attr_changes` (complete: attributes of added and
+  removed elements are listed), so `inverse`, `then`, `apply_diff`, `merge` and `diff_by_content`
+  cover attributes; merges combine attributes key by key. New conflict kinds `attribute`,
+  `missing_attribute_target` and `attributes_in_use`, with `Conflict.key` and `Conflict.keys`.
+- `AttributeNotFoundError` (`NotFoundError`, `KeyError`) and `DuplicateAttributeError`
+  (`InvalidValueError`, `ValueError`); Rust `Error::AttributeNotFound` and
+  `Error::DuplicateAttribute`.
+- Snapshot format version 2 ([format](docs/format.md)) stores attributes; content without
+  attributes is still written as version 1 with an unchanged content digest.
+- `from_edges` accepts `(u, v, weight, attrs)`; `from_networkx(..., attributes=True)` copies
+  NetworkX attributes (NumPy values converted); `to_networkx` exports attributes and accepts
+  `weight=None`.
+
+### Changed
+
+- `SNAPSHOT_FORMAT_VERSION` is 2 (the newest version read and written; version 1 is still read
+  and written for attribute-free content).
+- Rust: `GraphDiff` has two more public fields, so struct literals need `..GraphDiff::default()`;
+  `Conflict` and `Error` gained variants (both are `#[non_exhaustive]`).
+- Python: `Diff(...)` accepts `node_attr_changes` and `edge_attr_changes`, its pickled form has
+  seven lists, and `repr` lists the two new counts. `Conflict.base`, `ours` and `theirs` are typed
+  `AttrValue | None` (they hold weights for edge conflicts as before).
+
 ## 0.3.0 — unreleased
 
 Features selected from a survey of recent graph research; see [docs/research.md](docs/research.md)

@@ -1,19 +1,30 @@
-//! Canonical binary serialization of one snapshot's content (format version 1).
+//! Canonical binary serialization of one snapshot's content (format versions 1 and 2).
 //!
 //! The encoding depends only on the logical content (directedness, commit message, node IDs,
-//! edges and weights), never on insertion order or history, so equal content always produces
-//! identical bytes. Layout (all integers little-endian or unsigned LEB128 "varints"):
+//! edges, weights and attributes), never on insertion order or history, so equal content always
+//! produces identical bytes. Layout (all integers little-endian or unsigned LEB128 "varints"):
 //!
 //! ```text
 //! magic      8 bytes   "CHRGRAPH"
-//! version    u16       1
+//! version    u16       1 without attributes, 2 with at least one attribute
 //! flags      u16       bit 0: directed; every other bit must be 0
 //! message    varint byte length, UTF-8 bytes
 //! nodes      varint N, then N × (varint byte length, UTF-8 bytes), non-empty IDs in strictly
 //!            increasing UTF-8 byte order
 //! edges      varint M, then M × (varint u, varint v, varint weight) with node indices u, v < N,
 //!            strictly increasing (u, v); undirected edges have u <= v
+//! version 2 only:
+//! node attrs varint K ≥ 0, then K × (varint node index, attrs) with strictly increasing indices
+//! edge attrs varint L ≥ 0, then L × (varint edge index, attrs) with strictly increasing indices
+//!            into the edge list; K + L ≥ 1
 //! checksum   u32       CRC-32 (IEEE 802.3) of every preceding byte
+//!
+//! attrs      varint A ≥ 1, then A × (key, value) with keys (varint byte length, UTF-8 bytes) in
+//!            strictly increasing UTF-8 byte order
+//! value      tag byte, then: 0 null | 1 false | 2 true | 3 int: zigzag varint | 4 float: 8 bytes
+//!            IEEE 754 bits | 5 str: varint length, UTF-8 | 6 list: varint n, n values |
+//!            7 map: varint n ≥ 0, n × (key, value), keys strictly increasing; nesting at most
+//!            `MAX_VALUE_DEPTH` levels
 //! ```
 //!
 //! Varints must be minimal (no redundant trailing groups) so that every content has exactly one
@@ -23,12 +34,16 @@
 
 use std::sync::Arc;
 
+use crate::attrs::{Attrs, MAX_VALUE_DEPTH, Value};
 use crate::error::{Error, Result};
 use crate::graph::{Graph, Snapshot};
 
 const MAGIC: &[u8; 8] = b"CHRGRAPH";
-/// Format version written by this build (and the only one it reads).
-pub const FORMAT_VERSION: u16 = 1;
+/// Newest format version written by this build; it reads versions 1 and 2. Snapshots without
+/// attributes are written as version 1, so older builds can still read them.
+pub const FORMAT_VERSION: u16 = 2;
+/// Format version of snapshots without attributes.
+const FORMAT_PLAIN: u16 = 1;
 const FLAG_DIRECTED: u16 = 1;
 const HEADER: usize = 12;
 const CHECKSUM: usize = 4;
@@ -77,6 +92,70 @@ fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(bytes);
 }
 
+/// Canonical encoding of one value (see the module documentation).
+pub(crate) fn put_value(out: &mut Vec<u8>, value: &Value) {
+    match value {
+        Value::Null => out.push(0),
+        Value::Bool(false) => out.push(1),
+        Value::Bool(true) => out.push(2),
+        Value::Int(i) => {
+            out.push(3);
+            put_varint(out, ((*i << 1) ^ (*i >> 63)) as u64);
+        }
+        Value::Float(x) => {
+            out.push(4);
+            out.extend_from_slice(&x.to_bits().to_le_bytes());
+        }
+        Value::Str(s) => {
+            out.push(5);
+            put_bytes(out, s.as_bytes());
+        }
+        Value::List(items) => {
+            out.push(6);
+            put_varint(out, items.len() as u64);
+            for item in items.iter() {
+                put_value(out, item);
+            }
+        }
+        Value::Map(map) => {
+            out.push(7);
+            put_attrs(out, map);
+        }
+    }
+}
+
+/// Canonical encoding of an attribute map: count, then keys in byte order with their values.
+pub(crate) fn put_attrs(out: &mut Vec<u8>, attrs: &Attrs) {
+    put_varint(out, attrs.len() as u64);
+    for (key, value) in attrs {
+        put_bytes(out, key.as_bytes());
+        put_value(out, value);
+    }
+}
+
+/// The two attribute sections of format version 2 (also hashed by the content digest): nodes
+/// and edges with attributes, by their index in the sorted node and edge lists.
+pub(crate) fn encode_attribute_sections(snapshot: &Snapshot, out: &mut Vec<u8>) {
+    let nodes = snapshot.nodes_with_attrs();
+    let with = nodes.iter().filter(|(_, a)| !a.is_empty()).count();
+    put_varint(out, with as u64);
+    for (i, (_, attrs)) in nodes.iter().enumerate() {
+        if !attrs.is_empty() {
+            put_varint(out, i as u64);
+            put_attrs(out, attrs);
+        }
+    }
+    let edges = snapshot.edges_with_attrs();
+    let with = edges.iter().filter(|e| !e.3.is_empty()).count();
+    put_varint(out, with as u64);
+    for (i, (.., attrs)) in edges.iter().enumerate() {
+        if !attrs.is_empty() {
+            put_varint(out, i as u64);
+            put_attrs(out, attrs);
+        }
+    }
+}
+
 fn invalid(msg: impl Into<String>) -> Error {
     Error::InvalidFormat(msg.into())
 }
@@ -85,9 +164,15 @@ fn invalid(msg: impl Into<String>) -> Error {
 pub(crate) fn encode(snapshot: &Snapshot) -> Vec<u8> {
     let nodes = snapshot.nodes();
     let edges = snapshot.edges();
+    let attributed = snapshot.has_attributes();
     let mut out = Vec::with_capacity(HEADER + CHECKSUM + nodes.len() * 8 + edges.len() * 6);
     out.extend_from_slice(MAGIC);
-    out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+    let version = if attributed {
+        FORMAT_VERSION
+    } else {
+        FORMAT_PLAIN
+    };
+    out.extend_from_slice(&version.to_le_bytes());
     let flags = if snapshot.is_directed() {
         FLAG_DIRECTED
     } else {
@@ -109,6 +194,9 @@ pub(crate) fn encode(snapshot: &Snapshot) -> Vec<u8> {
         put_varint(&mut out, index(u));
         put_varint(&mut out, index(v));
         put_varint(&mut out, *w);
+    }
+    if attributed {
+        encode_attribute_sections(snapshot, &mut out);
     }
     let crc = crc32(&out);
     out.extend_from_slice(&crc.to_le_bytes());
@@ -171,6 +259,98 @@ impl<'a> Reader<'a> {
         let bytes = self.bytes(what)?;
         std::str::from_utf8(bytes).map_err(|_| invalid(format!("{what} is not valid UTF-8")))
     }
+
+    fn byte(&mut self, what: &str) -> Result<u8> {
+        let Some(&b) = self.data.get(self.pos) else {
+            return Err(invalid(format!("truncated {what}")));
+        };
+        self.pos += 1;
+        Ok(b)
+    }
+
+    /// An attribute map; `nonempty` for the maps of nodes and edges (empty maps are not stored).
+    fn attrs(&mut self, depth: usize, nonempty: bool) -> Result<Attrs> {
+        // An entry needs at least two bytes: a key length and a value tag.
+        let n = self.count("attribute count", 2)?;
+        if nonempty && n == 0 {
+            return Err(invalid("a node or edge lists an empty attribute map"));
+        }
+        let mut map = Attrs::new();
+        let mut previous: Option<&str> = None;
+        for _ in 0..n {
+            let key = self.text("attribute key")?;
+            if previous.is_some_and(|p| p.as_bytes() >= key.as_bytes()) {
+                return Err(invalid(
+                    "attribute keys are not in strictly increasing order",
+                ));
+            }
+            previous = Some(key);
+            let value = self.value(depth)?;
+            if nonempty && value.is_null() {
+                return Err(invalid("a node or edge attribute is null"));
+            }
+            map.insert(Arc::from(key), value);
+        }
+        Ok(map)
+    }
+
+    fn value(&mut self, depth: usize) -> Result<Value> {
+        Ok(match self.byte("attribute value")? {
+            0 => Value::Null,
+            1 => Value::Bool(false),
+            2 => Value::Bool(true),
+            3 => {
+                let z = self.varint("integer attribute")?;
+                Value::Int(((z >> 1) as i64) ^ -((z & 1) as i64))
+            }
+            4 => {
+                if self.remaining() < 8 {
+                    return Err(invalid("truncated float attribute"));
+                }
+                let mut bits = [0u8; 8];
+                bits.copy_from_slice(&self.data[self.pos..self.pos + 8]);
+                self.pos += 8;
+                Value::Float(f64::from_bits(u64::from_le_bytes(bits)))
+            }
+            5 => Value::Str(Arc::from(self.text("string attribute")?)),
+            6 | 7 if depth >= MAX_VALUE_DEPTH => {
+                return Err(invalid(format!(
+                    "attribute values nest deeper than {MAX_VALUE_DEPTH} levels"
+                )));
+            }
+            6 => {
+                let n = self.count("list length", 1)?;
+                let mut items = Vec::with_capacity(n);
+                for _ in 0..n {
+                    items.push(self.value(depth + 1)?);
+                }
+                Value::List(items.into())
+            }
+            7 => Value::Map(Arc::new(self.attrs(depth + 1, false)?)),
+            tag => return Err(invalid(format!("unknown attribute value tag {tag}"))),
+        })
+    }
+
+    /// One attribute section: `(index, attributes)` with strictly increasing indices `< limit`.
+    fn section(&mut self, what: &str, limit: usize) -> Result<Vec<(usize, Attrs)>> {
+        // An entry needs at least four bytes: index, count, key length and value tag.
+        let k = self.count(what, 4)?;
+        let mut out: Vec<(usize, Attrs)> = Vec::with_capacity(k);
+        for _ in 0..k {
+            let i = self.varint(what)?;
+            if i >= limit as u64 {
+                return Err(invalid(format!("{what} refers to an index out of range")));
+            }
+            let i = i as usize;
+            if out.last().is_some_and(|(p, _)| *p >= i) {
+                return Err(invalid(format!(
+                    "{what} indices are not strictly increasing"
+                )));
+            }
+            out.push((i, self.attrs(0, true)?));
+        }
+        Ok(out)
+    }
 }
 
 /// Decodes and validates `data`, producing a new graph workspace and the stored message.
@@ -182,9 +362,10 @@ pub(crate) fn decode(data: &[u8]) -> Result<(Graph, String)> {
         return Err(invalid("not a chronograph snapshot (bad magic)"));
     }
     let version = u16::from_le_bytes([data[8], data[9]]);
-    if version != FORMAT_VERSION {
+    if version != FORMAT_PLAIN && version != FORMAT_VERSION {
         return Err(invalid(format!(
-            "unsupported format version {version} (this build reads version {FORMAT_VERSION})"
+            "unsupported format version {version} (this build reads versions {FORMAT_PLAIN} \
+             and {FORMAT_VERSION})"
         )));
     }
     let flags = u16::from_le_bytes([data[10], data[11]]);
@@ -240,15 +421,35 @@ pub(crate) fn decode(data: &[u8]) -> Result<(Graph, String)> {
         previous = Some((u, v));
         edges.push((nodes[u as usize], nodes[v as usize], w));
     }
+    let (node_attrs, edge_attrs) = if version == FORMAT_VERSION {
+        let node_attrs = r.section("node attribute section", n)?;
+        let edge_attrs = r.section("edge attribute section", m)?;
+        if node_attrs.is_empty() && edge_attrs.is_empty() {
+            return Err(invalid(format!(
+                "content without attributes must use format version {FORMAT_PLAIN}"
+            )));
+        }
+        (node_attrs, edge_attrs)
+    } else {
+        (Vec::new(), Vec::new())
+    };
     if r.remaining() != 0 {
         return Err(invalid(format!(
-            "{} unexpected bytes after the edge list",
+            "{} unexpected bytes after the last section",
             r.remaining()
         )));
     }
     let mut g = Graph::new(directed);
-    g.add_nodes(nodes)?;
-    g.add_edges(edges)?;
+    g.add_nodes(nodes.iter().copied())?;
+    g.add_edges(edges.iter().copied())?;
+    g.set_node_attrs(node_attrs.into_iter().flat_map(|(i, attrs)| {
+        let id = nodes[i];
+        attrs.into_iter().map(move |(k, v)| (id, k, v))
+    }))?;
+    g.set_edge_attrs(edge_attrs.into_iter().flat_map(|(i, attrs)| {
+        let (u, v, _) = edges[i];
+        attrs.into_iter().map(move |(k, value)| (u, v, k, value))
+    }))?;
     Ok((g, message))
 }
 

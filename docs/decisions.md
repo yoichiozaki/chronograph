@@ -216,4 +216,31 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     non-goals of the incremental layer. The static library now offers all-pairs shortest paths and
     seeded (reproducible) Louvain, Leiden and label propagation; none of them is maintained
     incrementally, and incremental versions remain out of scope.
+42. **Non-goals are scope, not impossibility (0.4).** The README's non-goals came from the 0.1
+    mandate ("record as future ideas, do not delay G8"). The owner asked to implement whatever is
+    feasible, so 0.4 adds them as opt-in features in dependency order, and the README now lists
+    only real limits with their reasons. Every addition keeps the existing contracts (exact `u64`
+    weights, no implicit parallel edges, 0.1 acceptance suite) intact.
+43. **Attributes are a separate, typed property bag.** Nodes and edges get maps from string keys
+    to JSON-like values (`bool`, `i64`, `f64`, string, list, map; at most 32 levels), stored as
+    immutable shared maps beside the graph structure: a node's map in a second persistent trie,
+    an edge's map in a per-endpoint bucket keyed like the adjacency. Weights stay exact integers
+    and separate, so every index, bound and acceptance rule is unchanged; float or negative costs
+    live in attributes. Equality is exact (floats by bit pattern; `1`, `1.0` and `true` differ)
+    so diffs, merges and digests are deterministic. Rejected: arbitrary Python objects (not
+    serializable, not comparable across processes) and making weights a variant of the attribute
+    type (would weaken every index contract).
+44. **No null attributes; diffs are complete.** Like property graphs (Neo4j, GQL), an attribute
+    is either set to a non-null value or absent, so `None` in a diff, conflict or history always
+    means *not set* and there is no third state; null stays allowed inside lists and maps.
+    Removing a node or edge records the removal of each of its attributes, so `inverse()` and
+    `apply_diff` restore attributes and merges detect modify/delete conflicts
+    (`attributes_in_use`). Rejected: setting null to remove (silent removal on a typo) and diffs
+    that omit attributes of removed elements (lossy inverses).
+45. **Format version 2 only when needed.** Snapshots without attributes are still written as
+    version 1, byte for byte, and their content digest is unchanged; version 2 appends two
+    attribute sections and is written only when an attribute exists, and a version-2 file without
+    attributes is invalid. So encodings stay canonical (one encoding per content), files of
+    attribute-free graphs remain readable by 0.1–0.3, and `SNAPSHOT_FORMAT_VERSION` names the
+    newest version the build reads and writes.
 

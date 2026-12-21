@@ -93,6 +93,39 @@ pub enum Error {
     NotConnected(String),
     /// An iterative method did not reach its tolerance within the given number of iterations.
     NoConvergence(u32),
+    /// A referenced attribute is not set.
+    AttributeNotFound {
+        /// The node or edge.
+        target: AttrTarget,
+        /// The attribute key.
+        key: String,
+    },
+    /// A batch listed the same attribute of the same node or edge twice.
+    DuplicateAttribute {
+        /// The node or edge.
+        target: AttrTarget,
+        /// The attribute key.
+        key: String,
+    },
+}
+
+/// The node or edge an attribute error refers to (edges as given by the caller).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum AttrTarget {
+    /// A node, by ID.
+    Node(String),
+    /// An edge `(u, v)`.
+    Edge(String, String),
+}
+
+impl fmt::Display for AttrTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AttrTarget::Node(n) => write!(f, "node {n:?}"),
+            AttrTarget::Edge(u, v) => write!(f, "edge ({u:?}, {v:?})"),
+        }
+    }
 }
 
 impl Error {
@@ -104,7 +137,9 @@ impl Error {
     /// Classification used by bindings.
     pub fn kind(&self) -> ErrorKind {
         match self {
-            Error::NodeNotFound(_) | Error::EdgeNotFound(..) => ErrorKind::NotFound,
+            Error::NodeNotFound(_) | Error::EdgeNotFound(..) | Error::AttributeNotFound { .. } => {
+                ErrorKind::NotFound
+            }
             Error::Overflow(_) | Error::CapacityExceeded => ErrorKind::Overflow,
             _ => ErrorKind::InvalidValue,
         }
@@ -172,6 +207,13 @@ impl fmt::Display for Error {
             Error::NoConvergence(n) => {
                 write!(f, "the iteration did not converge within {n} iterations")
             }
+            Error::AttributeNotFound { target, key } => {
+                write!(f, "{target} has no attribute {key:?}")
+            }
+            Error::DuplicateAttribute { target, key } => write!(
+                f,
+                "attribute {key:?} of {target} appears more than once in the batch"
+            ),
             Error::MergeConflict(conflicts) => {
                 write!(f, "{} merge conflict(s): ", conflicts.len())?;
                 for (i, c) in conflicts.iter().take(3).enumerate() {

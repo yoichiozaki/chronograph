@@ -63,7 +63,8 @@ fn checksum_matches_the_standard_test_vector() {
         (0, false, "")
     );
     assert_eq!(snap.to_bytes(), craft(0, &body));
-    assert_eq!(SNAPSHOT_FORMAT_VERSION, 1);
+    // The newest version is 2; content without attributes is still written as version 1.
+    assert_eq!(SNAPSHOT_FORMAT_VERSION, 2);
 }
 
 #[test]
@@ -180,7 +181,7 @@ fn crafted_inputs_with_valid_checksums_are_validated() {
         }),
         ("version", {
             let mut d = b"CHRGRAPH".to_vec();
-            d.extend_from_slice(&2u16.to_le_bytes());
+            d.extend_from_slice(&3u16.to_le_bytes());
             d.extend_from_slice(&0u16.to_le_bytes());
             d.extend_from_slice(&[0, 0, 0]);
             let crc = crc32(&d);
@@ -291,7 +292,7 @@ fn hex(bytes: &[u8]) -> String {
 /// reading these bytes.
 #[test]
 fn format_version_1_bytes_are_frozen() {
-    assert_eq!(SNAPSHOT_FORMAT_VERSION, 1);
+    assert_eq!(SNAPSHOT_FORMAT_VERSION, 2);
     let mut g = Graph::undirected();
     g.add_nodes(["a", "b"]).unwrap();
     g.add_edge("a", "b", 300).unwrap();

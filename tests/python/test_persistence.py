@@ -54,7 +54,14 @@ class Bytes(unittest.TestCase):
                 self.assertEqual(cg.Snapshot.from_bytes(view).edges(), sample().edges())
 
     def test_corruption_is_detected(self) -> None:
-        data = sample().to_bytes()
+        tagged = sample().branch()
+        tagged.set_node_attr("a", "tags", ["x", {"y": None}])
+        tagged.set_edge_attr("a", "b", "w", 0.5)
+        for snapshot in (sample(), tagged.commit()):
+            self.check_corruption(snapshot.to_bytes())
+        self.assertEqual(cg.SNAPSHOT_FORMAT_VERSION, 2)
+
+    def check_corruption(self, data: bytes) -> None:
         for cut in (0, 1, 8, 12, len(data) // 2, len(data) - 1):
             with self.subTest(truncated=cut), self.assertRaises(cg.SnapshotFormatError):
                 cg.Snapshot.from_bytes(data[:cut])
@@ -66,7 +73,6 @@ class Bytes(unittest.TestCase):
                     cg.Snapshot.from_bytes(bytes(flipped))
         with self.assertRaises(cg.SnapshotFormatError):
             cg.Snapshot.from_bytes(data + b"\x00")
-        self.assertEqual(cg.SNAPSHOT_FORMAT_VERSION, 1)
 
 
 class Pickling(unittest.TestCase):

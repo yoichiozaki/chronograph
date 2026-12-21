@@ -1,6 +1,6 @@
 # Semantics
 
-This document is the behavioural contract of Chronograph 0.2. The Rust crate
+This document is the behavioural contract of Chronograph 0.4. The Rust crate
 (`chronograph-core`) and the Python package (`chronograph`) implement the same semantics. Python
 names are used below; the [Python API reference](python-api.md) lists every member and the
 [Rust API docs](https://yoichiozaki.github.io/chronograph/rustdoc/chronograph_core/index.html) the
@@ -65,6 +65,43 @@ Rust equivalents. The error table at the end maps every core error to its Python
 A `Graph` workspace answers `has_node`, `has_edge`, `weight`, `node_count`, `edge_count`,
 `len(g)` and `id in g` for its working state; commit to read anything else.
 
+## Attributes
+
+Nodes and edges can carry **attributes**: maps from string keys to values, versioned with the
+graph (diffs, merges, histories, serialization and digests include them).
+
+- **Values** are `bool`, `int` (64-bit signed: `-2**63..=2**63-1`, otherwise
+  `LimitExceededError`), `float` (64-bit), `str`, lists and maps with `str` keys, nested at most
+  32 levels (a scalar has depth 0). In Python, sequences (`list`, `tuple`, `range`, ...; not
+  bytes-like objects) are stored as lists and mappings as dicts; reads return `list` and `dict`.
+  Other types raise `TypeError`. Rust: `Value` and `Attrs`.
+- **No null attributes.** `None` may appear inside lists and maps, but an attribute itself is
+  never null: setting one to `None` raises `InvalidValueError` (remove it with `del_node_attr`
+  instead). So wherever attributes appear as before/after pairs (diffs, conflicts, histories),
+  `None` means *not set*.
+- **Exact, typed equality.** `1`, `1.0` and `True` are three different values, and floats compare
+  by bit pattern (`NaN` equals itself, `0.0` differs from `-0.0`); both round-trip exactly. Setting
+  an attribute to its current value is no change.
+- **Editing a workspace.** `add_node(id, attrs)` and `add_edge(u, v, weight, attrs)` create an
+  element with attributes atomically. `set_node_attr(id, key, value)`, `del_node_attr(id, key)`
+  (`AttributeNotFoundError` if it is not set), `update_node_attrs(id, mapping)` and the batch
+  `set_node_attributes({id: {key: value}})` edit nodes; `set_edge_attr(u, v, key, value)`,
+  `del_edge_attr`, `update_edge_attrs` and `set_edge_attributes({(u, v): {key: value}})` edit
+  edges (`(v, u)` names the same undirected edge). Batches are atomic and report the first error in
+  input order; naming the same attribute of the same element twice raises
+  `DuplicateAttributeError`. `node_attrs(id)` and `edge_attrs(u, v)` read the working state.
+- Removing a node or an edge removes its attributes; re-adding it starts without any.
+- **Reading a snapshot.** `node_attrs(id)` / `edge_attrs(u, v)` return a new dict (empty if none);
+  `node_attr(id, key, default=None)` / `edge_attr(u, v, key, default=None)` return one value;
+  `nodes(data=True)` / `edges(data=True)` return `(id, attrs)` pairs / `(u, v, weight, attrs)`
+  quadruples; `has_attributes` tells whether any node or edge has one. Missing elements raise
+  `NodeNotFoundError` / `EdgeNotFoundError`.
+- **Storage.** Attribute maps are immutable and shared between versions: an edit replaces the map
+  of the edited node (or the edge-attribute bucket of one endpoint) and shares everything else, so
+  branching stays `O(1)` and unchanged maps are never copied.
+- Weights stay separate from attributes: weights are the exact integers the indexes use;
+  attributes hold free-form data such as labels, float costs or timestamps.
+
 ## Lineage and version history
 
 - A commit has exactly one parent (or none for the root) and any number of children: a lineage is
@@ -85,11 +122,14 @@ A `Graph` workspace answers `has_node`, `has_edge`, `weight`, `node_count`, `edg
   the same for one edge with weights, `(version_id, old, new)`, `None` meaning absent (`(v, u)`
   names the same undirected edge). A node or edge present in the root version appears as a root
   entry `(root_id, False, True)` / `(root_id, None, w)`. Unknown IDs give `[]`. Both read the
-  stored deltas only: `O(depth + changes)`.
+  stored deltas only: `O(depth + changes)`. `node_attr_history(id, key)` and
+  `edge_attr_history(u, v, key)` do the same for one attribute, `(version_id, old, new)` with
+  `None` meaning not set.
 - `snapshot.content_digest()` is the SHA-256 (64 lowercase hex digits) of the canonical content
-  encoding ([format](format.md#content-digest)): directedness, sorted node IDs and sorted weighted
-  edges. It depends only on content, so equal graphs in different lineages or processes have equal
-  digests, and it is computed once per snapshot. It does not cover the commit message or history.
+  encoding ([format](format.md#content-digest)): directedness, sorted node IDs, sorted weighted
+  edges and attributes. It depends only on content, so equal graphs in different lineages or
+  processes have equal digests, and it is computed once per snapshot. It does not cover the commit
+  message or history.
 
 ## Structural diff
 
@@ -100,9 +140,12 @@ siblings and distant cousins. It reports the **net** difference:
 - `added_edges`, `removed_edges`: `(u, v, weight)` triples. Removing a node reports each incident
   edge once (no double counting).
 - `weight_changes`: `(u, v, old, new)` for edges present on both sides with different weights.
-- Lists are sorted by ID; undirected edges are reported with `u <= v`. `diff(a, a)` is empty and
-  `diff(b, a)` is the inverse of `diff(a, b)`. `len(d)` counts all entries; `d.is_empty` is
-  `len(d) == 0`.
+- `node_attr_changes`: `(node, key, old, new)` and `edge_attr_changes`: `(u, v, key, old, new)`
+  for attributes that differ, `None` meaning not set. They are complete: the attributes of added
+  and removed nodes and edges are listed too, so a diff restores them when applied or inverted.
+- Lists are sorted by ID (attribute changes then by key); undirected edges are reported with
+  `u <= v`. `diff(a, a)` is empty and `diff(b, a)` is the inverse of `diff(a, b)`. `len(d)`
+  counts all entries; `d.is_empty` is `len(d) == 0`.
 
 It is computed from the deltas on the two paths from the lowest common ancestor, never by
 scanning graphs; see [algorithms](algorithms.md#structural-diff) for the cost.
@@ -117,27 +160,31 @@ sorted node and edge lists in `O(n + m)`. Within one lineage it equals `diff(old
 ## Changes and merges
 
 A `Diff` is also a **change set**. `Diff(added_nodes=…, removed_nodes=…, added_edges=…,
-removed_edges=…, weight_changes=…)` builds one from explicit lists (kept in the given order), and
-diffs pickle. Each entry gives a node's or edge's value *before* and *after* the change (absent or
-present for nodes; absent or a weight for edges: `added_edges` go from absent to `w`,
-`removed_edges` from `w` to absent, `weight_changes` from `old` to `new`).
+removed_edges=…, weight_changes=…, node_attr_changes=…, edge_attr_changes=…)` builds one from
+explicit lists (kept in the given order), and diffs pickle. Each entry gives a node's, edge's or
+attribute's value *before* and *after* the change (absent or present for nodes; absent or a weight
+for edges: `added_edges` go from absent to `w`, `removed_edges` from `w` to absent,
+`weight_changes` from `old` to `new`; not set (`None`) or a value for attributes).
 
 `graph.apply_diff(d)` replays a change set on a workspace with the standard **three-way rule**,
-per node and per edge:
+per node, per edge and per attribute:
 
 - the workspace already holds the *after* value: nothing to do;
 - the workspace holds the *before* value: the change is applied;
 - anything else is a conflict.
 
 The result must also be a valid graph: an edge that the change adds or keeps needs both endpoints
-(`missing_endpoint` conflict), and a node the change removes must not keep incident edges the
-change does not remove (`node_in_use` conflict). All conflicts are collected first; if there is any,
-`MergeConflictError` lists them (`.conflicts`, each a `Conflict` with `kind`, `edge`, `node`,
-`base`, `ours`, `theirs`, `edges`) and the workspace is unchanged. Otherwise every change is
-applied. Applying the same change set twice is a no-op the second time. A change set that names a
-node or an edge twice raises `DuplicateNodeError` / `DuplicateEdgeError`, an empty ID
-`InvalidNodeIdError`. Typical uses: cherry-picking (`apply_diff(diff(parent, commit))`) and
-reverting (`apply_diff(diff(commit, parent))`).
+(`missing_endpoint` conflict), a node the change removes must not keep incident edges the
+change does not remove (`node_in_use` conflict), an attribute the change sets needs its node or
+edge (`missing_attribute_target`), and a node or edge the change removes must not keep attributes
+the change does not remove (`attributes_in_use`: one side changed the element, the other deleted
+it). All conflicts are collected first; if there is any, `MergeConflictError` lists them
+(`.conflicts`, each a `Conflict` with `kind`, `edge`, `node`, `base`, `ours`, `theirs`, `edges`,
+`key`, `keys`) and the workspace is unchanged. Otherwise every change is applied. Applying the same
+change set twice is a no-op the second time. A change set that names a node, an edge or an
+attribute twice raises `DuplicateNodeError` / `DuplicateEdgeError` / `DuplicateAttributeError`, an
+empty ID `InvalidNodeIdError`. Typical uses: cherry-picking (`apply_diff(diff(parent, commit))`)
+and reverting (`apply_diff(diff(commit, parent))`).
 
 Change sets form an algebra over their *before* and *after* values:
 
@@ -151,11 +198,12 @@ Change sets form an algebra over their *before* and *after* values:
 
 `merge(ours, theirs, message="")` is a **three-way merge**: it applies
 `diff_since_common_ancestor(ours, theirs)` to a branch of `ours` and commits the result, a new
-snapshot whose only parent is `ours`. A node or edge changed on one side only takes that side's
-value; one changed identically on both sides is fine; one changed differently on both sides is a
-conflict, as is a combination that is not a valid graph. Merging an ancestor of `ours` changes
-nothing; merging a descendant yields the descendant's content. `merge(a, b)` and `merge(b, a)`
-have the same content when both succeed.
+snapshot whose only parent is `ours`. A node, edge or attribute changed on one side only takes
+that side's value; one changed identically on both sides is fine; one changed differently on both
+sides is a conflict, as is a combination that is not a valid graph. Attributes merge key by key,
+so different keys of one element changed on the two sides combine. Merging an ancestor of `ours`
+changes nothing; merging a descendant yields the descendant's content. `merge(a, b)` and
+`merge(b, a)` have the same content when both succeed.
 
 ## Traversals, shortest paths and structure
 
@@ -340,8 +388,9 @@ graphs in the test suite).
 ## Persistence
 
 - `snapshot.to_bytes()` returns the canonical encoding of the version's content (directedness,
-  commit message, nodes, edges and weights): equal content gives equal bytes. The
-  [format](format.md) is versioned, checksummed and documented.
+  commit message, nodes, edges, weights and attributes): equal content gives equal bytes. The
+  [format](format.md) is versioned, checksummed and documented; content without attributes keeps
+  the version-1 encoding of earlier releases.
 - `Snapshot.from_bytes(data)` (any bytes-like object) returns the root of a **new** lineage with
   that content and message; malformed, truncated or corrupted input raises `SnapshotFormatError`.
   Version IDs, history and indexes are not stored: build indexes again after loading.
@@ -355,12 +404,17 @@ graphs in the test suite).
 ## Interoperability
 
 - `from_edges(edges, *, directed=True, nodes=(), default_weight=1, message="")` builds the root of
-  a new lineage from `(u, v)` pairs and `(u, v, weight)` triples.
-- `from_networkx(g, *, weight="weight", default_weight=1, node_id=None, message="")` converts a
-  NetworkX `Graph` or `DiGraph` (multigraphs are rejected); node IDs must be strings unless
-  `node_id` maps them (for example `node_id=str`; a mapping that is not one-to-one raises
-  `DuplicateNodeError`). Weights must be integers.
-- `to_networkx(snapshot, *, weight="weight")` returns a new `DiGraph` or `Graph`.
+  a new lineage from `(u, v)` pairs, `(u, v, weight)` triples and `(u, v, weight, attrs)`
+  quadruples.
+- `from_networkx(g, *, weight="weight", default_weight=1, node_id=None, attributes=False,
+  message="")` converts a NetworkX `Graph` or `DiGraph` (multigraphs are rejected); node IDs must
+  be strings unless `node_id` maps them (for example `node_id=str`; a mapping that is not
+  one-to-one raises `DuplicateNodeError`). Weights must be integers. With `attributes=True` every
+  other node and edge attribute is copied (NumPy scalars and arrays become built-in values; `None`
+  values are skipped; graph-level attributes are not copied).
+- `to_networkx(snapshot, *, weight="weight")` returns a new `DiGraph` or `Graph` with all
+  attributes; weights go to the `weight` edge attribute (`weight=None` leaves them out, and an edge
+  attribute with the same name raises `InvalidValueError`).
 - NetworkX is optional and imported only by these two functions.
 
 ## Errors
@@ -371,12 +425,15 @@ built-in exception in parentheses, so code written against the built-ins keeps w
 | Situation | Rust `Error` | Python |
 |---|---|---|
 | Non-`str` ID, `bool` or non-`int` weight, wrong tuple shape | (type system) | `TypeError` (built-in) |
+| Unsupported attribute value or non-`str` attribute key | (type system) | `TypeError` (built-in) |
 | Empty node ID | `EmptyNodeId` | `InvalidNodeIdError` (`ValueError`) |
 | Negative weight | (type system: `u64`) | `InvalidWeightError` (`ValueError`) |
-| Weight above `2**64 - 1` | (type system) | `LimitExceededError` (`OverflowError`) |
+| Weight above `2**64 - 1`, attribute integer outside 64 bits | (type system) | `LimitExceededError` (`OverflowError`) |
+| Null attribute, attribute value nested more than 32 levels | `InvalidArgument` | `InvalidValueError` (`ValueError`) |
 | Existing node / edge | `NodeExists`, `EdgeExists` | `NodeExistsError`, `EdgeExistsError` (`ValueError`; `.node` / `.edge`) |
-| Duplicate inside a batch | `DuplicateNode`, `DuplicateEdge` | `DuplicateNodeError`, `DuplicateEdgeError` (`ValueError`) |
+| Duplicate inside a batch | `DuplicateNode`, `DuplicateEdge`, `DuplicateAttribute` | `DuplicateNodeError`, `DuplicateEdgeError`, `DuplicateAttributeError` (`ValueError`) |
 | Missing node / edge | `NodeNotFound`, `EdgeNotFound` | `NodeNotFoundError`, `EdgeNotFoundError` (`KeyError`; `args[0]` is the ID or the `(u, v)` pair) |
+| Removing an attribute that is not set | `AttributeNotFound` | `AttributeNotFoundError` (`KeyError`; `.node` or `.edge`, `.key`) |
 | Unrelated lineages, `at` to an ancestor or sibling | `UnrelatedLineage`, `NotDescendant` | `LineageError` (`ValueError`) |
 | `at` to a version without the root | `SourceMissing` | `SourceMissingError` (`ValueError`; `.node`) |
 | `Paths.diff` with another root or direction | `SourceMismatch`, `DirectionMismatch` | `IndexMismatchError` (`ValueError`) |

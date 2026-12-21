@@ -8,17 +8,19 @@
 //! node entry and bucket stays shared with the parent version.
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
 use crate::algorithms::frozen::Frozen;
-use crate::error::{Error, Result};
+use crate::attrs::{Attrs, Value, check_value, empty_attrs};
+use crate::error::{AttrTarget, Error, Result};
 use crate::pvec::{CopyStats, PVec};
 use crate::sha256::{Sha256, hex};
 use crate::symbols::{Handle, MAX_HANDLES, NamesView};
 use crate::version::{
-    CommitDelta, EdgeChange, Lineage, NodeChange, VersionId, VersionMeta, descendant_path,
+    CommitDelta, EdgeAttrChange, EdgeChange, Lineage, NodeAttrChange, NodeChange, VersionId,
+    VersionMeta, descendant_path,
 };
 
 /// Adjacency entry: neighbor handle plus weight, packed into 12 bytes.
@@ -141,6 +143,10 @@ pub(crate) fn bucket_find(
     })
 }
 
+/// Attributes of the edges whose canonical key starts with one handle: `(second handle,
+/// attributes)` sorted by handle. Rebuilt on change and shared otherwise, like adjacency buckets.
+pub(crate) type EdgeAttrBucket = Arc<[(Handle, Arc<Attrs>)]>;
+
 /// Logical graph content of one version.
 #[derive(Clone, Default)]
 pub(crate) struct GraphState {
@@ -151,9 +157,34 @@ pub(crate) struct GraphState {
     /// Upper bound on every edge weight stored in this version: the largest weight ever written
     /// on its history. Like `bound`, it never decreases from an ancestor to a descendant.
     pub(crate) weight_bound: u64,
+    /// Node attributes by handle; nodes without attributes have no entry (never an empty map).
+    pub(crate) node_attrs: PVec<Option<Arc<Attrs>>>,
+    /// Edge attributes by the first handle of the canonical edge key; owners without any edge
+    /// attributes have no entry.
+    pub(crate) edge_attrs: PVec<Option<EdgeAttrBucket>>,
 }
 
 impl GraphState {
+    /// Attributes of node `h`, if it has any.
+    #[inline]
+    pub(crate) fn node_attr_map(&self, h: Handle) -> Option<&Arc<Attrs>> {
+        self.node_attrs.get(h as usize).and_then(Option::as_ref)
+    }
+
+    /// Attributes of the edge with canonical key `key`, if it has any.
+    pub(crate) fn edge_attr_map(&self, key: (Handle, Handle)) -> Option<&Arc<Attrs>> {
+        let bucket = self.edge_attrs.get(key.0 as usize)?.as_ref()?;
+        bucket
+            .binary_search_by_key(&key.1, |e| e.0)
+            .ok()
+            .map(|i| &bucket[i].1)
+    }
+
+    /// Whether any node or edge of this version has an attribute.
+    #[inline]
+    pub(crate) fn has_attributes(&self) -> bool {
+        self.node_attrs.len() > 0 || self.edge_attrs.len() > 0
+    }
     /// Whether every distance a shortest-path computation on this version can produce fits in
     /// `u64`: a tentative distance has at most `bound - 1` settled edges plus one more, each of
     /// weight at most `weight_bound`. Because both bounds only grow along history, distances
@@ -206,11 +237,20 @@ pub struct StorageStats {
     pub bucket_entries_written: u64,
 }
 
+/// Key of a node attribute change.
+type NodeAttrKey = (Handle, Arc<str>);
+/// Key of an edge attribute change: canonical edge key and attribute key.
+type EdgeAttrKey = ((Handle, Handle), Arc<str>);
+/// First `before` and last `after` of one attribute (`None` = unset).
+type AttrSpan = (Option<Value>, Option<Value>);
+
 /// Normalized pending changes: first `before`, last `after` per key.
 #[derive(Default, Clone)]
 struct Pending {
     nodes: HashMap<Handle, (bool, bool)>,
     edges: HashMap<(Handle, Handle), (Option<u64>, Option<u64>)>,
+    node_attrs: HashMap<NodeAttrKey, AttrSpan>,
+    edge_attrs: HashMap<EdgeAttrKey, AttrSpan>,
 }
 
 impl Pending {
@@ -226,6 +266,24 @@ impl Pending {
             .entry(key)
             .and_modify(|e| e.1 = after)
             .or_insert((before, after));
+    }
+
+    fn node_attr(&mut self, key: NodeAttrKey, before: Option<Value>, after: Option<Value>) {
+        match self.node_attrs.get_mut(&key) {
+            Some(e) => e.1 = after,
+            None => {
+                self.node_attrs.insert(key, (before, after));
+            }
+        }
+    }
+
+    fn edge_attr(&mut self, key: EdgeAttrKey, before: Option<Value>, after: Option<Value>) {
+        match self.edge_attrs.get_mut(&key) {
+            Some(e) => e.1 = after,
+            None => {
+                self.edge_attrs.insert(key, (before, after));
+            }
+        }
     }
 
     fn into_delta(self) -> CommitDelta {
@@ -252,11 +310,54 @@ impl Pending {
             })
             .collect();
         edges.sort_unstable_by_key(|c| (c.u, c.v));
+        let mut node_attrs: Vec<NodeAttrChange> = self
+            .node_attrs
+            .into_iter()
+            .filter(|(_, (b, a))| b != a)
+            .map(|((node, key), (before, after))| NodeAttrChange {
+                node,
+                key,
+                before,
+                after,
+            })
+            .collect();
+        node_attrs.sort_unstable_by(|x, y| (x.node, &x.key).cmp(&(y.node, &y.key)));
+        let mut edge_attrs: Vec<EdgeAttrChange> = self
+            .edge_attrs
+            .into_iter()
+            .filter(|(_, (b, a))| b != a)
+            .map(|(((u, v), key), (before, after))| EdgeAttrChange {
+                u,
+                v,
+                key,
+                before,
+                after,
+            })
+            .collect();
+        edge_attrs.sort_unstable_by(|x, y| (x.u, x.v, &x.key).cmp(&(y.u, y.v, &y.key)));
         CommitDelta {
             nodes: nodes.into(),
             edges: edges.into(),
+            node_attrs: node_attrs.into(),
+            edge_attrs: edge_attrs.into(),
         }
     }
+}
+
+/// One attribute assignment of a batch: key and new value.
+type AttrWrite = (Arc<str>, Value);
+
+/// An edge with its weight and attributes: (u, v, weight, attributes).
+pub type AttributedEdge = (Arc<str>, Arc<str>, u64, Arc<Attrs>);
+
+/// How an error names a node.
+pub(crate) fn node_target(id: &str) -> AttrTarget {
+    AttrTarget::Node(id.to_string())
+}
+
+/// How an error names an edge.
+pub(crate) fn edge_target(u: &str, v: &str) -> AttrTarget {
+    AttrTarget::Edge(u.to_string(), v.to_string())
 }
 
 /// A mutable working branch.
@@ -417,7 +518,7 @@ impl Graph {
     }
 
     #[inline]
-    fn key(&self, u: Handle, v: Handle) -> (Handle, Handle) {
+    pub(crate) fn key(&self, u: Handle, v: Handle) -> (Handle, Handle) {
         if self.lineage.directed || u <= v {
             (u, v)
         } else {
@@ -437,6 +538,101 @@ impl Graph {
         if let Some(p) = &mut self.pending {
             p.edge(key, before, after);
         }
+    }
+
+    fn note_node_attr(
+        &mut self,
+        h: Handle,
+        key: Arc<str>,
+        before: Option<Value>,
+        after: Option<Value>,
+    ) {
+        self.dirty = true;
+        if let Some(p) = &mut self.pending {
+            p.node_attr((h, key), before, after);
+        }
+    }
+
+    fn note_edge_attr(
+        &mut self,
+        edge: (Handle, Handle),
+        key: Arc<str>,
+        before: Option<Value>,
+        after: Option<Value>,
+    ) {
+        self.dirty = true;
+        if let Some(p) = &mut self.pending {
+            p.edge_attr((edge, key), before, after);
+        }
+    }
+
+    /// Stores the attributes of node `h` (an empty map or `None` removes the entry).
+    fn write_node_attrs(&mut self, h: Handle, attrs: Option<Arc<Attrs>>) {
+        let mut copies = CopyStats::default();
+        let attrs = attrs.filter(|a| !a.is_empty());
+        self.state.node_attrs.set(h as usize, attrs, &mut copies);
+        self.storage.trie_nodes_copied += copies.copied;
+        self.storage.trie_nodes_created += copies.created;
+    }
+
+    /// Stores the attributes of the edge with canonical key `edge` (an empty map or `None`
+    /// removes the entry). Rebuilds the owner's attribute bucket (`O(entries of the owner)`).
+    fn write_edge_attrs(&mut self, edge: (Handle, Handle), attrs: Option<Arc<Attrs>>) {
+        let attrs = attrs.filter(|a| !a.is_empty());
+        let mut entries: Vec<(Handle, Arc<Attrs>)> = self
+            .state
+            .edge_attrs
+            .get(edge.0 as usize)
+            .and_then(Option::as_ref)
+            .map_or_else(Vec::new, |b| b.to_vec());
+        match (entries.binary_search_by_key(&edge.1, |e| e.0), attrs) {
+            (Ok(i), Some(a)) => entries[i].1 = a,
+            (Ok(i), None) => {
+                entries.remove(i);
+            }
+            (Err(i), Some(a)) => entries.insert(i, (edge.1, a)),
+            (Err(_), None) => return,
+        }
+        let bucket = (!entries.is_empty()).then(|| EdgeAttrBucket::from(entries));
+        let mut copies = CopyStats::default();
+        self.state
+            .edge_attrs
+            .set(edge.0 as usize, bucket, &mut copies);
+        self.storage.trie_nodes_copied += copies.copied;
+        self.storage.trie_nodes_created += copies.created;
+    }
+
+    /// Removes every attribute of node `h`, recording each removal.
+    fn drop_node_attrs(&mut self, h: Handle) {
+        if let Some(map) = self.state.node_attr_map(h).cloned() {
+            for (k, v) in map.iter() {
+                self.note_node_attr(h, k.clone(), Some(v.clone()), None);
+            }
+            self.write_node_attrs(h, None);
+        }
+    }
+
+    /// Removes every attribute of the edge with canonical key `edge`, recording each removal.
+    fn drop_edge_attrs(&mut self, edge: (Handle, Handle)) {
+        if let Some(map) = self.state.edge_attr_map(edge).cloned() {
+            for (k, v) in map.iter() {
+                self.note_edge_attr(edge, k.clone(), Some(v.clone()), None);
+            }
+            self.write_edge_attrs(edge, None);
+        }
+    }
+
+    /// Resolves an existing edge to its canonical key.
+    fn resolve_edge(&self, u: &str, v: &str) -> Result<(Handle, Handle)> {
+        let (hu, hv) = (self.resolve(u)?, self.resolve(v)?);
+        if self
+            .state
+            .edge_weight(hu, hv, &self.lineage.symbols.view())
+            .is_none()
+        {
+            return Err(Error::EdgeNotFound(u.into(), v.into()));
+        }
+        Ok(self.key(hu, hv))
     }
 
     fn update_entry(&mut self, h: Handle, f: impl FnOnce(&mut NodeEntry, &mut StorageStats)) {
@@ -675,6 +871,7 @@ impl Graph {
             self.unlink(hu, hv, &names);
             self.state.edge_count -= 1;
             let key = self.key(hu, hv);
+            self.drop_edge_attrs(key);
             self.note_edge(key, Some(w), None);
         }
         Ok(())
@@ -745,8 +942,8 @@ impl Graph {
         }
     }
 
-    /// Removes a node and all incident edges. Re-adding the same ID later yields an isolated
-    /// node; removed edges are never resurrected.
+    /// Removes a node, all incident edges and their attributes. Re-adding the same ID later
+    /// yields an isolated node without attributes; removed edges are never resurrected.
     pub fn remove_node(&mut self, id: &str) -> Result<()> {
         let h = self.resolve(id)?;
         let names = self.lineage.symbols.view();
@@ -758,6 +955,7 @@ impl Graph {
                 self.bucket_remove(a.node, h, incoming, &names);
             }
             let key = self.key(h, a.node);
+            self.drop_edge_attrs(key);
             self.note_edge(key, Some(a.weight()), None);
             removed += 1;
         }
@@ -765,11 +963,13 @@ impl Graph {
             for a in entry.inc.iter() {
                 if a.node != h {
                     self.bucket_remove(a.node, h, false, &names);
+                    self.drop_edge_attrs((a.node, h));
                     self.note_edge((a.node, h), Some(a.weight()), None);
                     removed += 1;
                 }
             }
         }
+        self.drop_node_attrs(h);
         let mut copies = CopyStats::default();
         self.state.nodes.set(h as usize, None, &mut copies);
         self.storage.trie_nodes_copied += copies.copied;
@@ -977,7 +1177,7 @@ impl Graph {
         }
     }
 
-    /// Removes an existing edge.
+    /// Removes an existing edge and its attributes.
     pub fn remove_edge(&mut self, u: &str, v: &str) -> Result<()> {
         let (hu, hv) = (self.resolve(u)?, self.resolve(v)?);
         let names = self.lineage.symbols.view();
@@ -988,6 +1188,7 @@ impl Graph {
         self.unlink(hu, hv, &names);
         self.state.edge_count -= 1;
         let key = self.key(hu, hv);
+        self.drop_edge_attrs(key);
         self.note_edge(key, Some(w), None);
         Ok(())
     }
@@ -1015,6 +1216,277 @@ impl Graph {
             self.bucket_reweigh(hv, hu, weight, false, names);
         }
         self.state.weight_bound = self.state.weight_bound.max(weight);
+    }
+
+    /// Adds an isolated node with attributes, atomically (the rules of [`Graph::add_node`] and
+    /// [`Graph::set_node_attrs`]).
+    pub fn add_node_with_attrs<I, K>(&mut self, id: &str, attrs: I) -> Result<()>
+    where
+        I: IntoIterator<Item = (K, Value)>,
+        K: AsRef<str>,
+    {
+        let attrs: Vec<(K, Value)> = attrs.into_iter().collect();
+        self.transaction(|g| {
+            g.add_node(id)?;
+            g.set_node_attrs(attrs.iter().map(|(k, v)| (id, k.as_ref(), v.clone())))
+        })
+    }
+
+    /// Adds an edge with attributes, atomically (the rules of [`Graph::add_edge`] and
+    /// [`Graph::set_edge_attrs`]).
+    pub fn add_edge_with_attrs<I, K>(
+        &mut self,
+        u: &str,
+        v: &str,
+        weight: u64,
+        attrs: I,
+    ) -> Result<()>
+    where
+        I: IntoIterator<Item = (K, Value)>,
+        K: AsRef<str>,
+    {
+        let attrs: Vec<(K, Value)> = attrs.into_iter().collect();
+        self.transaction(|g| {
+            g.add_edge(u, v, weight)?;
+            g.set_edge_attrs(attrs.iter().map(|(k, x)| (u, v, k.as_ref(), x.clone())))
+        })
+    }
+
+    /// Sets attribute `key` of node `id` to `value`, adding or replacing it (see
+    /// [`Graph::set_node_attrs`]).
+    ///
+    /// ```
+    /// use chronograph_core::{Graph, Value};
+    ///
+    /// let mut g = Graph::undirected();
+    /// g.add_node("a")?;
+    /// g.set_node_attr("a", "population", 120_000)?;
+    /// g.set_node_attr("a", "tags", vec![Value::from("port"), Value::from("hub")])?;
+    /// let v1 = g.commit("v1");
+    /// assert_eq!(v1.node_attr("a", "population")?, Some(Value::Int(120_000)));
+    /// g.remove_node_attr("a", "tags")?;
+    /// assert_eq!(g.node_attrs("a")?.len(), 1);
+    /// # Ok::<(), chronograph_core::Error>(())
+    /// ```
+    pub fn set_node_attr(&mut self, id: &str, key: &str, value: impl Into<Value>) -> Result<()> {
+        self.set_node_attrs([(id, key, value.into())])
+    }
+
+    /// Sets node attributes atomically from `(node, key, value)` triples: every node must exist,
+    /// every `(node, key)` pair may appear once (`DuplicateAttribute`), and no value may be
+    /// [`Value::Null`] or nest deeper than [`crate::MAX_VALUE_DEPTH`] (`InvalidArgument`);
+    /// otherwise nothing changes. The first error in input order is reported. Setting an
+    /// attribute to its current value is a net-zero edit.
+    pub fn set_node_attrs<I, S, K>(&mut self, items: I) -> Result<()>
+    where
+        I: IntoIterator<Item = (S, K, Value)>,
+        S: AsRef<str>,
+        K: AsRef<str>,
+    {
+        let items: Vec<(S, K, Value)> = items.into_iter().collect();
+        let mut plan: BTreeMap<Handle, Vec<(Arc<str>, Value)>> = BTreeMap::new();
+        let mut seen: HashSet<(Handle, &str)> = HashSet::with_capacity(items.len());
+        for (id, key, value) in &items {
+            let (id, key) = (id.as_ref(), key.as_ref());
+            let h = self.resolve(id)?;
+            check_value(value)?;
+            if !seen.insert((h, key)) {
+                return Err(Error::DuplicateAttribute {
+                    target: node_target(id),
+                    key: key.into(),
+                });
+            }
+            plan.entry(h).or_default().push((key.into(), value.clone()));
+        }
+        drop(seen);
+        for (h, sets) in plan {
+            let mut map = self
+                .state
+                .node_attr_map(h)
+                .map_or_else(Attrs::new, |m| (**m).clone());
+            for (key, value) in sets {
+                let before = map.insert(key.clone(), value.clone());
+                self.note_node_attr(h, key, before, Some(value));
+            }
+            self.write_node_attrs(h, Some(Arc::new(map)));
+        }
+        Ok(())
+    }
+
+    /// Removes attribute `key` of node `id` (`AttributeNotFound` if it is not set).
+    pub fn remove_node_attr(&mut self, id: &str, key: &str) -> Result<()> {
+        self.remove_node_attrs([(id, key)])
+    }
+
+    /// Removes node attributes atomically from `(node, key)` pairs: every attribute must be set
+    /// and appear once; otherwise nothing changes (first error in input order).
+    pub fn remove_node_attrs<I, S, K>(&mut self, items: I) -> Result<()>
+    where
+        I: IntoIterator<Item = (S, K)>,
+        S: AsRef<str>,
+        K: AsRef<str>,
+    {
+        let items: Vec<(S, K)> = items.into_iter().collect();
+        let mut plan: BTreeMap<Handle, Vec<Arc<str>>> = BTreeMap::new();
+        let mut seen: HashSet<(Handle, &str)> = HashSet::with_capacity(items.len());
+        for (id, key) in &items {
+            let (id, key) = (id.as_ref(), key.as_ref());
+            let h = self.resolve(id)?;
+            if !self
+                .state
+                .node_attr_map(h)
+                .is_some_and(|m| m.contains_key(key))
+            {
+                return Err(Error::AttributeNotFound {
+                    target: node_target(id),
+                    key: key.into(),
+                });
+            }
+            if !seen.insert((h, key)) {
+                return Err(Error::DuplicateAttribute {
+                    target: node_target(id),
+                    key: key.into(),
+                });
+            }
+            plan.entry(h).or_default().push(key.into());
+        }
+        drop(seen);
+        for (h, keys) in plan {
+            let mut map = self
+                .state
+                .node_attr_map(h)
+                .map_or_else(Attrs::new, |m| (**m).clone());
+            for key in keys {
+                let before = map.remove(&key);
+                self.note_node_attr(h, key, before, None);
+            }
+            self.write_node_attrs(h, Some(Arc::new(map)));
+        }
+        Ok(())
+    }
+
+    /// Sets attribute `key` of edge `(u, v)` to `value` (see [`Graph::set_edge_attrs`]).
+    pub fn set_edge_attr(
+        &mut self,
+        u: &str,
+        v: &str,
+        key: &str,
+        value: impl Into<Value>,
+    ) -> Result<()> {
+        self.set_edge_attrs([(u, v, key, value.into())])
+    }
+
+    /// Sets edge attributes atomically from `(u, v, key, value)` tuples, with the rules of
+    /// [`Graph::set_node_attrs`]: every edge must exist (either orientation if undirected; the
+    /// two orientations name the same edge) and every `(edge, key)` pair may appear once.
+    pub fn set_edge_attrs<I, S, K>(&mut self, items: I) -> Result<()>
+    where
+        I: IntoIterator<Item = (S, S, K, Value)>,
+        S: AsRef<str>,
+        K: AsRef<str>,
+    {
+        let items: Vec<(S, S, K, Value)> = items.into_iter().collect();
+        let mut plan: BTreeMap<(Handle, Handle), Vec<AttrWrite>> = BTreeMap::new();
+        let mut seen: HashSet<((Handle, Handle), &str)> = HashSet::with_capacity(items.len());
+        for (u, v, key, value) in &items {
+            let (u, v, key) = (u.as_ref(), v.as_ref(), key.as_ref());
+            let edge = self.resolve_edge(u, v)?;
+            check_value(value)?;
+            if !seen.insert((edge, key)) {
+                return Err(Error::DuplicateAttribute {
+                    target: edge_target(u, v),
+                    key: key.into(),
+                });
+            }
+            plan.entry(edge)
+                .or_default()
+                .push((key.into(), value.clone()));
+        }
+        drop(seen);
+        for (edge, sets) in plan {
+            let mut map = self
+                .state
+                .edge_attr_map(edge)
+                .map_or_else(Attrs::new, |m| (**m).clone());
+            for (key, value) in sets {
+                let before = map.insert(key.clone(), value.clone());
+                self.note_edge_attr(edge, key, before, Some(value));
+            }
+            self.write_edge_attrs(edge, Some(Arc::new(map)));
+        }
+        Ok(())
+    }
+
+    /// Removes attribute `key` of edge `(u, v)` (`AttributeNotFound` if it is not set).
+    pub fn remove_edge_attr(&mut self, u: &str, v: &str, key: &str) -> Result<()> {
+        self.remove_edge_attrs([(u, v, key)])
+    }
+
+    /// Removes edge attributes atomically from `(u, v, key)` triples (rules of
+    /// [`Graph::remove_node_attrs`]).
+    pub fn remove_edge_attrs<I, S, K>(&mut self, items: I) -> Result<()>
+    where
+        I: IntoIterator<Item = (S, S, K)>,
+        S: AsRef<str>,
+        K: AsRef<str>,
+    {
+        let items: Vec<(S, S, K)> = items.into_iter().collect();
+        let mut plan: BTreeMap<(Handle, Handle), Vec<Arc<str>>> = BTreeMap::new();
+        let mut seen: HashSet<((Handle, Handle), &str)> = HashSet::with_capacity(items.len());
+        for (u, v, key) in &items {
+            let (u, v, key) = (u.as_ref(), v.as_ref(), key.as_ref());
+            let edge = self.resolve_edge(u, v)?;
+            if !self
+                .state
+                .edge_attr_map(edge)
+                .is_some_and(|m| m.contains_key(key))
+            {
+                return Err(Error::AttributeNotFound {
+                    target: edge_target(u, v),
+                    key: key.into(),
+                });
+            }
+            if !seen.insert((edge, key)) {
+                return Err(Error::DuplicateAttribute {
+                    target: edge_target(u, v),
+                    key: key.into(),
+                });
+            }
+            plan.entry(edge).or_default().push(key.into());
+        }
+        drop(seen);
+        for (edge, keys) in plan {
+            let mut map = self
+                .state
+                .edge_attr_map(edge)
+                .map_or_else(Attrs::new, |m| (**m).clone());
+            for key in keys {
+                let before = map.remove(&key);
+                self.note_edge_attr(edge, key, before, None);
+            }
+            self.write_edge_attrs(edge, Some(Arc::new(map)));
+        }
+        Ok(())
+    }
+
+    /// Attributes of node `id` in the working state (an empty map if it has none).
+    pub fn node_attrs(&self, id: &str) -> Result<Arc<Attrs>> {
+        let h = self.resolve(id)?;
+        Ok(self
+            .state
+            .node_attr_map(h)
+            .cloned()
+            .unwrap_or_else(empty_attrs))
+    }
+
+    /// Attributes of edge `(u, v)` in the working state (an empty map if it has none).
+    pub fn edge_attrs(&self, u: &str, v: &str) -> Result<Arc<Attrs>> {
+        let edge = self.resolve_edge(u, v)?;
+        Ok(self
+            .state
+            .edge_attr_map(edge)
+            .cloned()
+            .unwrap_or_else(empty_attrs))
     }
 
     /// Freezes the working state into a new immutable version and makes it this workspace's
@@ -1298,6 +1770,15 @@ impl Snapshot {
                 put(&mut h, v.as_bytes());
                 h.update(&w.to_le_bytes());
             }
+            // Attributes extend the encoding only when present, so attribute-free content keeps
+            // the digest it always had. The edge list above is self-delimiting, so no content
+            // without attributes can encode like content with them.
+            if self.inner.state.has_attributes() {
+                h.update(b"attributes\0");
+                let mut sections = Vec::new();
+                crate::codec::encode_attribute_sections(self, &mut sections);
+                h.update(&sections);
+            }
             h.finish()
         })
     }
@@ -1305,6 +1786,203 @@ impl Snapshot {
     /// [`Snapshot::content_digest`] as 64 lowercase hexadecimal characters.
     pub fn content_digest_hex(&self) -> String {
         hex(&self.content_digest())
+    }
+
+    /// Canonical key of the edge between handles `hu` and `hv` (undirected: smaller handle first).
+    #[inline]
+    pub(crate) fn edge_key(&self, hu: Handle, hv: Handle) -> (Handle, Handle) {
+        if self.is_directed() || hu <= hv {
+            (hu, hv)
+        } else {
+            (hv, hu)
+        }
+    }
+
+    /// Whether any node or edge of this version has an attribute.
+    pub fn has_attributes(&self) -> bool {
+        self.inner.state.has_attributes()
+    }
+
+    /// Attributes of node `id` (an empty map if it has none; `NodeNotFound` for unknown nodes).
+    pub fn node_attrs(&self, id: &str) -> Result<Arc<Attrs>> {
+        let h = self.resolve(id)?;
+        Ok(self
+            .inner
+            .state
+            .node_attr_map(h)
+            .cloned()
+            .unwrap_or_else(empty_attrs))
+    }
+
+    /// Attribute `key` of node `id`, `None` if it is not set.
+    pub fn node_attr(&self, id: &str, key: &str) -> Result<Option<Value>> {
+        Ok(self.node_attrs(id)?.get(key).cloned())
+    }
+
+    fn resolve_edge(&self, u: &str, v: &str) -> Result<(Handle, Handle)> {
+        let (hu, hv) = (self.resolve(u)?, self.resolve(v)?);
+        if self
+            .inner
+            .state
+            .edge_weight(hu, hv, &self.names())
+            .is_none()
+        {
+            return Err(Error::EdgeNotFound(u.into(), v.into()));
+        }
+        Ok(self.edge_key(hu, hv))
+    }
+
+    /// Attributes of edge `(u, v)` (an empty map if it has none; for undirected graphs either
+    /// orientation). `NodeNotFound` / `EdgeNotFound` otherwise.
+    pub fn edge_attrs(&self, u: &str, v: &str) -> Result<Arc<Attrs>> {
+        let edge = self.resolve_edge(u, v)?;
+        Ok(self
+            .inner
+            .state
+            .edge_attr_map(edge)
+            .cloned()
+            .unwrap_or_else(empty_attrs))
+    }
+
+    /// Attribute `key` of edge `(u, v)`, `None` if it is not set.
+    pub fn edge_attr(&self, u: &str, v: &str, key: &str) -> Result<Option<Value>> {
+        Ok(self.edge_attrs(u, v)?.get(key).cloned())
+    }
+
+    /// Every node with its attributes, sorted like [`Snapshot::nodes`]. `O(n log n)`.
+    pub fn nodes_with_attrs(&self) -> Vec<(Arc<str>, Arc<Attrs>)> {
+        let names = self.names();
+        let state = &self.inner.state;
+        self.sorted_handles(&names)
+            .into_iter()
+            .map(|h| {
+                let attrs = state.node_attr_map(h).cloned().unwrap_or_else(empty_attrs);
+                (names.arc(h), attrs)
+            })
+            .collect()
+    }
+
+    /// Every edge as `(u, v, weight, attributes)`, sorted like [`Snapshot::edges`].
+    /// `O(n log n + m log d)`.
+    pub fn edges_with_attrs(&self) -> Vec<AttributedEdge> {
+        let names = self.names();
+        let state = &self.inner.state;
+        let mut out = Vec::with_capacity(self.edge_count());
+        for h in self.sorted_handles(&names) {
+            let hn = names.get(h);
+            for a in state.out(h) {
+                if self.is_directed() || hn <= names.get(a.node) {
+                    let attrs = state
+                        .edge_attr_map(self.edge_key(h, a.node))
+                        .cloned()
+                        .unwrap_or_else(empty_attrs);
+                    out.push((names.arc(h), names.arc(a.node), a.weight(), attrs));
+                }
+            }
+        }
+        out
+    }
+
+    /// Changes of attribute `key` of node `id` along the history of this version, oldest first:
+    /// one `(version_id, before, after)` entry per commit that set, changed or removed it
+    /// (`None` = not set; removing the node removes its attributes). A value present in the
+    /// root version counts as set by the root commit. `O(depth · log k)`.
+    ///
+    /// ```
+    /// use chronograph_core::{Graph, Value};
+    ///
+    /// let mut g = Graph::directed();
+    /// g.add_node("a")?;
+    /// g.set_node_attr("a", "level", 1)?;
+    /// g.commit("v1");
+    /// g.set_node_attr("a", "level", 2)?;
+    /// let v2 = g.commit("v2");
+    /// let changes: Vec<_> = v2.node_attr_history("a", "level").into_iter().map(|e| (e.1, e.2)).collect();
+    /// assert_eq!(changes, [(None, Some(Value::Int(1))), (Some(Value::Int(1)), Some(Value::Int(2)))]);
+    /// # Ok::<(), chronograph_core::Error>(())
+    /// ```
+    pub fn node_attr_history(
+        &self,
+        id: &str,
+        key: &str,
+    ) -> Vec<(VersionId, Option<Value>, Option<Value>)> {
+        let Some(h) = self.inner.lineage.symbols.lookup(id) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut cur = Some(&*self.inner.meta);
+        let mut root = &*self.inner.meta;
+        while let Some(meta) = cur {
+            let changes = &meta.delta.node_attrs;
+            if let Ok(i) = changes.binary_search_by(|c| (c.node, &*c.key).cmp(&(h, key))) {
+                out.push((
+                    meta.id(),
+                    changes[i].before.clone(),
+                    changes[i].after.clone(),
+                ));
+            }
+            root = meta;
+            cur = meta.parent.as_deref();
+        }
+        let at_root = match out.last() {
+            Some(e) => e.1.clone(),
+            None => self
+                .inner
+                .state
+                .node_attr_map(h)
+                .and_then(|m| m.get(key).cloned()),
+        };
+        if let Some(value) = at_root {
+            out.push((root.id(), None, Some(value)));
+        }
+        out.reverse();
+        out
+    }
+
+    /// Changes of attribute `key` of edge `(u, v)` along the history of this version, like
+    /// [`Snapshot::node_attr_history`] (removing the edge removes its attributes; for undirected
+    /// graphs either orientation).
+    pub fn edge_attr_history(
+        &self,
+        u: &str,
+        v: &str,
+        key: &str,
+    ) -> Vec<(VersionId, Option<Value>, Option<Value>)> {
+        let symbols = &self.inner.lineage.symbols;
+        let (Some(hu), Some(hv)) = (symbols.lookup(u), symbols.lookup(v)) else {
+            return Vec::new();
+        };
+        let edge = self.edge_key(hu, hv);
+        let mut out = Vec::new();
+        let mut cur = Some(&*self.inner.meta);
+        let mut root = &*self.inner.meta;
+        while let Some(meta) = cur {
+            let changes = &meta.delta.edge_attrs;
+            if let Ok(i) =
+                changes.binary_search_by(|c| (c.u, c.v, &*c.key).cmp(&(edge.0, edge.1, key)))
+            {
+                out.push((
+                    meta.id(),
+                    changes[i].before.clone(),
+                    changes[i].after.clone(),
+                ));
+            }
+            root = meta;
+            cur = meta.parent.as_deref();
+        }
+        let at_root = match out.last() {
+            Some(e) => e.1.clone(),
+            None => self
+                .inner
+                .state
+                .edge_attr_map(edge)
+                .and_then(|m| m.get(key).cloned()),
+        };
+        if let Some(value) = at_root {
+            out.push((root.id(), None, Some(value)));
+        }
+        out.reverse();
+        out
     }
 
     /// Whether this version is `other` or one of its ancestors (always `false` across

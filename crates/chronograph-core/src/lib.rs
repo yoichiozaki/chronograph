@@ -59,6 +59,7 @@
 mod algo;
 pub mod algorithms;
 mod analytics;
+mod attrs;
 mod codec;
 mod connectivity;
 mod cores;
@@ -79,16 +80,21 @@ mod version;
 
 pub use algo::{bfs, dfs, shortest_path};
 pub use analytics::{LabelPropagation, PageRank, PageRankOptions, label_propagation, pagerank};
+pub use attrs::{Attrs, MAX_VALUE_DEPTH, Value};
 pub use codec::FORMAT_VERSION as SNAPSHOT_FORMAT_VERSION;
 pub use connectivity::{Components, ConnectivityOptions, ConnectivityStats, connectivity};
 pub use cores::{CoreNumbers, CoreStats, core_numbers};
-pub use diff::{GraphDiff, common_ancestor, diff, diff_by_content, diff_since_common_ancestor};
-pub use error::{Error, ErrorKind, Result};
+pub use diff::{
+    EdgeAttrDiff, GraphDiff, NodeAttrDiff, common_ancestor, diff, diff_by_content,
+    diff_since_common_ancestor,
+};
+pub use error::{AttrTarget, Error, ErrorKind, Result};
 pub use extension::{
-    CommitChanges, DeltaPath, EdgeChange, IncrementalAlgorithm, Index, NodeChange, Updated,
+    AttrChange, CommitChanges, DeltaPath, EdgeChange, IncrementalAlgorithm, Index, NodeChange,
+    Updated,
 };
 pub use flow::{FlowStats, MaxFlow, max_flow};
-pub use graph::{Graph, SharingReport, Snapshot, StorageStats};
+pub use graph::{AttributedEdge, Graph, SharingReport, Snapshot, StorageStats};
 pub use merge::{Conflict, merge};
 pub use sssp::{
     Direction, DistanceChange, ShortestPaths, SsspOptions, SsspStats, UpdateMode, UpdatePolicy,

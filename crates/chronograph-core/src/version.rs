@@ -9,6 +9,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::attrs::Value;
 use crate::error::{Error, Result};
 use crate::symbols::{Handle, SymbolTable};
 
@@ -79,11 +80,34 @@ pub(crate) struct EdgeChange {
     pub(crate) after: Option<u64>,
 }
 
+/// Change of one node attribute (`before != after`; `None` means unset).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NodeAttrChange {
+    pub(crate) node: Handle,
+    pub(crate) key: Arc<str>,
+    pub(crate) before: Option<Value>,
+    pub(crate) after: Option<Value>,
+}
+
+/// Change of one edge attribute; `(u, v)` is the canonical edge key (as in [`EdgeChange`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EdgeAttrChange {
+    pub(crate) u: Handle,
+    pub(crate) v: Handle,
+    pub(crate) key: Arc<str>,
+    pub(crate) before: Option<Value>,
+    pub(crate) after: Option<Value>,
+}
+
 /// Net effect of one commit relative to its parent, sorted by key.
 #[derive(Default)]
 pub(crate) struct CommitDelta {
     pub(crate) nodes: Box<[NodeChange]>,
     pub(crate) edges: Box<[EdgeChange]>,
+    /// Sorted by `(node, key)`.
+    pub(crate) node_attrs: Box<[NodeAttrChange]>,
+    /// Sorted by `(u, v, key)`.
+    pub(crate) edge_attrs: Box<[EdgeAttrChange]>,
 }
 
 pub(crate) struct VersionMeta {

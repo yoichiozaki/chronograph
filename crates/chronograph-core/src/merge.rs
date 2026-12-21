@@ -4,9 +4,10 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 
+use crate::attrs::{Value, check_value};
 use crate::diff::{GraphDiff, diff_since_common_ancestor};
-use crate::error::{Error, Result};
-use crate::graph::{Graph, Snapshot};
+use crate::error::{AttrTarget, Error, Result};
+use crate::graph::{Graph, Snapshot, edge_target, node_target};
 
 /// One reason a change set cannot be applied (see [`Graph::apply_diff`] and [`merge()`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,10 +44,60 @@ pub enum Conflict {
         /// The missing endpoint.
         node: String,
     },
+    /// The workspace holds a value for the attribute that is neither the change's starting value
+    /// (`base`) nor its result (`theirs`). `v` is `None` for a node attribute; `None` values
+    /// mean not set.
+    Attribute {
+        /// The node, or the first endpoint of the edge, as listed in the change set.
+        u: String,
+        /// The second endpoint for an edge attribute, `None` for a node attribute.
+        v: Option<String>,
+        /// Attribute key.
+        key: String,
+        /// Value the change starts from.
+        base: Option<Value>,
+        /// Value found in the workspace.
+        ours: Option<Value>,
+        /// Value the change would set.
+        theirs: Option<Value>,
+    },
+    /// The change sets an attribute of a node or edge (`v` is `None` for a node) that would not
+    /// exist.
+    MissingAttributeTarget {
+        /// The node, or the first endpoint of the edge.
+        u: String,
+        /// The second endpoint for an edge attribute, `None` for a node attribute.
+        v: Option<String>,
+        /// Attribute key.
+        key: String,
+    },
+    /// The change removes a node or edge (`v` is `None` for a node) whose attributes in the
+    /// workspace include some the change does not remove: one side changed the element while the
+    /// other deleted it.
+    AttributesInUse {
+        /// The node, or the first endpoint of the edge.
+        u: String,
+        /// The second endpoint for an edge, `None` for a node.
+        v: Option<String>,
+        /// The attributes that would be lost, sorted.
+        keys: Vec<String>,
+    },
 }
 
 fn weight(w: Option<u64>) -> String {
     w.map_or_else(|| "absent".to_string(), |w| w.to_string())
+}
+
+fn value(v: &Option<Value>) -> String {
+    v.as_ref()
+        .map_or_else(|| "not set".to_string(), Value::to_string)
+}
+
+fn element(u: &str, v: &Option<String>) -> AttrTarget {
+    match v {
+        Some(v) => edge_target(u, v),
+        None => node_target(u),
+    }
 }
 
 impl fmt::Display for Conflict {
@@ -76,6 +127,32 @@ impl fmt::Display for Conflict {
                     "edge ({u:?}, {v:?}) needs node {node:?}, which would not exist"
                 )
             }
+            Conflict::Attribute {
+                u,
+                v,
+                key,
+                base,
+                ours,
+                theirs,
+            } => write!(
+                f,
+                "attribute {key:?} of {} is {} here, but the change goes from {} to {}",
+                element(u, v),
+                value(ours),
+                value(base),
+                value(theirs)
+            ),
+            Conflict::MissingAttributeTarget { u, v, key } => write!(
+                f,
+                "attribute {key:?} needs {}, which would not exist",
+                element(u, v)
+            ),
+            Conflict::AttributesInUse { u, v, keys } => write!(
+                f,
+                "{} cannot be removed: {} attribute(s) the change does not remove would be lost",
+                element(u, v),
+                keys.len()
+            ),
         }
     }
 }
@@ -95,11 +172,16 @@ impl Graph {
     ///
     /// The result must also be a valid graph: an edge the change adds or keeps needs both
     /// endpoints ([`Conflict::MissingEndpoint`]), and a node the change removes must not keep
-    /// edges the change does not remove ([`Conflict::NodeInUse`]). Every conflict is collected
-    /// before anything is modified: either every change is applied or, with any conflict,
-    /// nothing is and [`Error::MergeConflict`] lists all conflicts. Applying the same change set
-    /// twice is a no-op the second time. A change set that names a node or an edge twice fails
-    /// with `DuplicateNode` / `DuplicateEdge`, an empty node ID with `EmptyNodeId`.
+    /// edges the change does not remove ([`Conflict::NodeInUse`]). Attribute changes follow the
+    /// same rule per attribute ([`Conflict::Attribute`]); an attribute the change sets needs its
+    /// node or edge to exist afterwards ([`Conflict::MissingAttributeTarget`]), and a node or
+    /// edge the change removes must not lose attributes the change does not remove
+    /// ([`Conflict::AttributesInUse`]: one side edited what the other deleted). Every conflict
+    /// is collected before anything is modified: either every change is applied or, with any
+    /// conflict, nothing is and [`Error::MergeConflict`] lists all conflicts. Applying the same
+    /// change set twice is a no-op the second time. A change set that names a node, an edge or
+    /// an attribute twice fails with `DuplicateNode` / `DuplicateEdge` / `DuplicateAttribute`,
+    /// an empty node ID with `EmptyNodeId`.
     ///
     /// ```
     /// use chronograph_core::{Graph, diff};
@@ -169,6 +251,37 @@ impl Graph {
                 return Err(Error::DuplicateEdge(u.to_string(), v.to_string()));
             }
         }
+        // Attribute changes: every attribute at most once, values within the nesting limit.
+        let mut node_attr_keys: HashSet<(&str, &str)> = HashSet::new();
+        for (n, k, before, after) in &changes.node_attr_changes {
+            if n.is_empty() {
+                return Err(Error::EmptyNodeId);
+            }
+            for value in [before, after].into_iter().flatten() {
+                check_value(value)?;
+            }
+            if !node_attr_keys.insert((n, k)) {
+                return Err(Error::DuplicateAttribute {
+                    target: node_target(n),
+                    key: k.to_string(),
+                });
+            }
+        }
+        let mut edge_attr_keys: HashSet<((String, String), &str)> = HashSet::new();
+        for (u, v, k, before, after) in &changes.edge_attr_changes {
+            if u.is_empty() || v.is_empty() {
+                return Err(Error::EmptyNodeId);
+            }
+            for value in [before, after].into_iter().flatten() {
+                check_value(value)?;
+            }
+            if !edge_attr_keys.insert((key(u, v), k)) {
+                return Err(Error::DuplicateAttribute {
+                    target: edge_target(u, v),
+                    key: k.to_string(),
+                });
+            }
+        }
 
         // Compare with the workspace and plan.
         let names = self.names_view();
@@ -220,6 +333,120 @@ impl Graph {
                 (None, None) => {}
             }
         }
+
+        // Attributes follow the same three-way rule; a node or edge the change removes takes its
+        // attributes with it, so their removal needs no separate step.
+        let edge_after: HashMap<(String, String), bool> = edges
+            .iter()
+            .map(|&(u, v, _, after)| (key(u, v), after.is_some()))
+            .collect();
+        let edge_exists_after = |u: &str, v: &str| {
+            edge_after
+                .get(&key(u, v))
+                .copied()
+                .unwrap_or_else(|| current(u, v).is_some())
+        };
+        let node_attrs_now = |n: &str| self.find(n).and_then(|h| self.state.node_attr_map(h));
+        let edge_attrs_now = |u: &str, v: &str| match (self.find(u), self.find(v)) {
+            (Some(hu), Some(hv)) if self.state.edge_weight(hu, hv, &names).is_some() => {
+                self.state.edge_attr_map(self.key(hu, hv))
+            }
+            _ => None,
+        };
+        let mut node_sets: Vec<(&str, &str, Value)> = Vec::new();
+        let mut node_unsets: Vec<(&str, &str)> = Vec::new();
+        // Keys whose removal the change accounts for (removed, or conflicting and reported).
+        let mut node_keys_handled: HashSet<(&str, &str)> = HashSet::new();
+        for (n, k, before, after) in &changes.node_attr_changes {
+            let ours = node_attrs_now(n).and_then(|m| m.get(&**k).cloned());
+            if ours != *after && ours != *before {
+                node_keys_handled.insert((n, k));
+                conflicts.push(Conflict::Attribute {
+                    u: n.to_string(),
+                    v: None,
+                    key: k.to_string(),
+                    base: before.clone(),
+                    ours,
+                    theirs: after.clone(),
+                });
+                continue;
+            }
+            match after {
+                Some(_) if !exists_after(n) => {
+                    conflicts.push(Conflict::MissingAttributeTarget {
+                        u: n.to_string(),
+                        v: None,
+                        key: k.to_string(),
+                    });
+                }
+                Some(value) if ours.as_ref() != Some(value) => {
+                    node_sets.push((n, k, value.clone()));
+                }
+                Some(_) => {}
+                None => {
+                    node_keys_handled.insert((n, k));
+                    if ours.is_some() && exists_after(n) {
+                        node_unsets.push((n, k));
+                    }
+                }
+            }
+        }
+        let mut edge_sets: Vec<(&str, &str, &str, Value)> = Vec::new();
+        let mut edge_unsets: Vec<(&str, &str, &str)> = Vec::new();
+        let mut edge_keys_handled: HashSet<((String, String), &str)> = HashSet::new();
+        for (u, v, k, before, after) in &changes.edge_attr_changes {
+            let ours = edge_attrs_now(u, v).and_then(|m| m.get(&**k).cloned());
+            if ours != *after && ours != *before {
+                edge_keys_handled.insert((key(u, v), k));
+                conflicts.push(Conflict::Attribute {
+                    u: u.to_string(),
+                    v: Some(v.to_string()),
+                    key: k.to_string(),
+                    base: before.clone(),
+                    ours,
+                    theirs: after.clone(),
+                });
+                continue;
+            }
+            match after {
+                Some(_) if !edge_exists_after(u, v) => {
+                    conflicts.push(Conflict::MissingAttributeTarget {
+                        u: u.to_string(),
+                        v: Some(v.to_string()),
+                        key: k.to_string(),
+                    });
+                }
+                Some(value) if ours.as_ref() != Some(value) => {
+                    edge_sets.push((u, v, k, value.clone()));
+                }
+                Some(_) => {}
+                None => {
+                    edge_keys_handled.insert((key(u, v), k));
+                    if ours.is_some() && edge_exists_after(u, v) {
+                        edge_unsets.push((u, v, k));
+                    }
+                }
+            }
+        }
+        // Removing an edge must not silently drop attributes the change does not remove.
+        for &(u, v) in &remove {
+            let lost: Vec<String> = edge_attrs_now(u, v)
+                .map(|m| {
+                    m.keys()
+                        .filter(|k| !edge_keys_handled.contains(&(key(u, v), &***k)))
+                        .map(|k| k.to_string())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !lost.is_empty() {
+                conflicts.push(Conflict::AttributesInUse {
+                    u: u.to_string(),
+                    v: Some(v.to_string()),
+                    keys: lost,
+                });
+            }
+        }
+
         let mut add_nodes = Vec::new();
         let mut remove_nodes = Vec::new();
         for n in &changes.added_nodes {
@@ -243,13 +470,29 @@ impl Graph {
                 .map(|(a, b)| key(names.get(a), names.get(b)))
                 .filter(|k| !conflicting.contains(k) && (!touched.contains(k) || kept.contains(k)))
                 .collect();
-            if remaining.is_empty() {
-                remove_nodes.push(&**n);
-            } else {
+            let lost: Vec<String> = self
+                .state
+                .node_attr_map(h)
+                .map(|m| {
+                    m.keys()
+                        .filter(|k| !node_keys_handled.contains(&(&**n, &***k)))
+                        .map(|k| k.to_string())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !remaining.is_empty() {
                 conflicts.push(Conflict::NodeInUse {
                     node: n.to_string(),
                     edges: remaining.into_iter().collect(),
                 });
+            } else if !lost.is_empty() {
+                conflicts.push(Conflict::AttributesInUse {
+                    u: n.to_string(),
+                    v: None,
+                    keys: lost,
+                });
+            } else {
+                remove_nodes.push(&**n);
             }
         }
         if !conflicts.is_empty() {
@@ -263,6 +506,10 @@ impl Graph {
             g.remove_edges(remove)?;
             g.set_weights(reweight)?;
             g.add_edges(add)?;
+            g.set_node_attrs(node_sets)?;
+            g.remove_node_attrs(node_unsets)?;
+            g.set_edge_attrs(edge_sets)?;
+            g.remove_edge_attrs(edge_unsets)?;
             g.remove_nodes(remove_nodes)
         })
     }

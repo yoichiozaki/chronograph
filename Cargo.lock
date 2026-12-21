@@ -33,21 +33,21 @@ dependencies = [
 
 [[package]]
 name = "chronograph-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "proptest",
 ]
 
 [[package]]
 name = "chronograph-ext-example"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chronograph-core",
 ]
 
 [[package]]
 name = "chronograph-python"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chronograph-core",
  "pyo3",

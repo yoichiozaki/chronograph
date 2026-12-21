@@ -16,12 +16,18 @@ use pyo3::sync::MutexExt;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyInt, PyIterator, PyList, PyString, PyTuple};
 
 mod algorithms;
+mod attrs;
+
+use attrs::{
+    Slot, Target, attrs_to_dict, check_key, extract_attrs, extract_nested, option_to_py, to_value,
+};
 
 /// Exception classes of `chronograph._errors`, imported on first use.
 mod exc {
     pyo3::import_exception!(chronograph._errors, NotFoundError);
     pyo3::import_exception!(chronograph._errors, NodeNotFoundError);
     pyo3::import_exception!(chronograph._errors, EdgeNotFoundError);
+    pyo3::import_exception!(chronograph._errors, AttributeNotFoundError);
     pyo3::import_exception!(chronograph._errors, InvalidValueError);
     pyo3::import_exception!(chronograph._errors, InvalidNodeIdError);
     pyo3::import_exception!(chronograph._errors, InvalidWeightError);
@@ -29,6 +35,7 @@ mod exc {
     pyo3::import_exception!(chronograph._errors, EdgeExistsError);
     pyo3::import_exception!(chronograph._errors, DuplicateNodeError);
     pyo3::import_exception!(chronograph._errors, DuplicateEdgeError);
+    pyo3::import_exception!(chronograph._errors, DuplicateAttributeError);
     pyo3::import_exception!(chronograph._errors, LineageError);
     pyo3::import_exception!(chronograph._errors, SourceMissingError);
     pyo3::import_exception!(chronograph._errors, SinkMissingError);
@@ -65,6 +72,12 @@ fn to_py_err(e: core::Error) -> PyErr {
         E::Overflow(_) | E::CapacityExceeded => exc::LimitExceededError::new_err((msg,)),
         E::NotConnected(_) => exc::NotConnectedError::new_err((msg,)),
         E::NoConvergence(n) => exc::ConvergenceError::new_err((msg, n)),
+        E::AttributeNotFound { target, key } => {
+            exc::AttributeNotFoundError::new_err((msg, Target(target), key))
+        }
+        E::DuplicateAttribute { target, key } => {
+            exc::DuplicateAttributeError::new_err((msg, Target(target), key))
+        }
         E::MergeConflict(conflicts) => {
             let details: Vec<ConflictTuple> = conflicts.into_iter().map(conflict_tuple).collect();
             exc::MergeConflictError::new_err((msg, details))
@@ -77,18 +90,30 @@ fn to_py_err(e: core::Error) -> PyErr {
     }
 }
 
-/// `(kind, edge, node, base, ours, theirs, edges)`, decoded by `MergeConflictError.conflicts`.
+/// `(kind, edge, node, base, ours, theirs, edges, key, keys)`, decoded by
+/// `MergeConflictError.conflicts`.
 type ConflictTuple = (
     &'static str,
     Option<(String, String)>,
     Option<String>,
-    Option<u64>,
-    Option<u64>,
-    Option<u64>,
+    Slot,
+    Slot,
+    Slot,
     Vec<(String, String)>,
+    Option<String>,
+    Vec<String>,
 );
 
+/// The `(edge, node)` fields of a conflict about a node (`v` is `None`) or an edge.
+fn element(u: String, v: Option<String>) -> (Option<(String, String)>, Option<String>) {
+    match v {
+        Some(v) => (Some((u, v)), None),
+        None => (None, Some(u)),
+    }
+}
+
 fn conflict_tuple(c: core::Conflict) -> ConflictTuple {
+    let none = || Slot::Weight(None);
     match c {
         core::Conflict::Edge {
             u,
@@ -96,25 +121,96 @@ fn conflict_tuple(c: core::Conflict) -> ConflictTuple {
             base,
             ours,
             theirs,
-        } => ("edge", Some((u, v)), None, base, ours, theirs, Vec::new()),
-        core::Conflict::NodeInUse { node, edges } => {
-            ("node_in_use", None, Some(node), None, None, None, edges)
-        }
+        } => (
+            "edge",
+            Some((u, v)),
+            None,
+            Slot::Weight(base),
+            Slot::Weight(ours),
+            Slot::Weight(theirs),
+            Vec::new(),
+            None,
+            Vec::new(),
+        ),
+        core::Conflict::NodeInUse { node, edges } => (
+            "node_in_use",
+            None,
+            Some(node),
+            none(),
+            none(),
+            none(),
+            edges,
+            None,
+            Vec::new(),
+        ),
         core::Conflict::MissingEndpoint { u, v, node } => (
             "missing_endpoint",
             Some((u, v)),
             Some(node),
-            None,
-            None,
+            none(),
+            none(),
+            none(),
+            Vec::new(),
             None,
             Vec::new(),
         ),
+        core::Conflict::Attribute {
+            u,
+            v,
+            key,
+            base,
+            ours,
+            theirs,
+        } => {
+            let (edge, node) = element(u, v);
+            (
+                "attribute",
+                edge,
+                node,
+                Slot::Value(base),
+                Slot::Value(ours),
+                Slot::Value(theirs),
+                Vec::new(),
+                Some(key),
+                Vec::new(),
+            )
+        }
+        core::Conflict::MissingAttributeTarget { u, v, key } => {
+            let (edge, node) = element(u, v);
+            (
+                "missing_attribute_target",
+                edge,
+                node,
+                none(),
+                none(),
+                none(),
+                Vec::new(),
+                Some(key),
+                Vec::new(),
+            )
+        }
+        core::Conflict::AttributesInUse { u, v, keys } => {
+            let (edge, node) = element(u, v);
+            (
+                "attributes_in_use",
+                edge,
+                node,
+                none(),
+                none(),
+                none(),
+                Vec::new(),
+                None,
+                keys,
+            )
+        }
         other => (
             "other",
             None,
             Some(other.to_string()),
-            None,
-            None,
+            none(),
+            none(),
+            none(),
+            Vec::new(),
             None,
             Vec::new(),
         ),
@@ -262,6 +358,22 @@ fn py_bool(b: bool) -> &'static str {
     if b { "True" } else { "False" }
 }
 
+/// Attribute history events as a list of ``(version_id, before, after)``.
+fn history_to_list<'py>(
+    py: Python<'py>,
+    events: &[(core::VersionId, Option<core::Value>, Option<core::Value>)],
+) -> PyResult<Bound<'py, PyList>> {
+    let out = PyList::empty(py);
+    for (id, before, after) in events {
+        out.append((
+            id.to_string(),
+            option_to_py(py, before)?,
+            option_to_py(py, after)?,
+        ))?;
+    }
+    Ok(out)
+}
+
 /// A mutable working branch. ``Graph(directed=True)`` starts a new lineage; ``Snapshot.branch()``
 /// starts a workspace at an existing version. Edits are staged until ``commit()``. ``len(g)`` is
 /// the number of nodes and ``id in g`` tests membership. Calls on one Graph from several threads
@@ -337,31 +449,57 @@ impl PyGraph {
         Ok(self.lock(py)?.has_uncommitted_edits())
     }
 
-    /// Adds an isolated node. NodeExistsError if present, InvalidNodeIdError for "", TypeError
-    /// for non-str IDs.
-    fn add_node(&self, py: Python<'_>, id: &Bound<'_, PyAny>) -> PyResult<()> {
+    /// Adds an isolated node, optionally with attributes (a mapping of str keys to values),
+    /// atomically. NodeExistsError if present, InvalidNodeIdError for "", TypeError for non-str
+    /// IDs or unsupported attribute values.
+    #[pyo3(signature = (id, attrs = None))]
+    fn add_node(
+        &self,
+        py: Python<'_>,
+        id: &Bound<'_, PyAny>,
+        attrs: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
         let id = check_id(id, "node id")?;
-        self.lock(py)?.add_node(&id).py()
+        match attrs {
+            None => self.lock(py)?.add_node(&id).py(),
+            Some(attrs) => {
+                let attrs = extract_attrs(attrs)?;
+                self.lock(py)?.add_node_with_attrs(&id, attrs).py()
+            }
+        }
     }
 
-    /// Removes a node and all incident edges. NodeNotFoundError if missing.
+    /// Removes a node, all incident edges and their attributes. NodeNotFoundError if missing.
     fn remove_node(&self, py: Python<'_>, id: &Bound<'_, PyAny>) -> PyResult<()> {
         let id = check_id(id, "node id")?;
         self.lock(py)?.remove_node(&id).py()
     }
 
-    /// Adds an edge (default weight 1). NodeNotFoundError for missing endpoints, EdgeExistsError
-    /// if it exists (either orientation if undirected).
-    #[pyo3(signature = (u, v, weight = Weight(1)), text_signature = "(self, u, v, weight=1)")]
+    /// Adds an edge (default weight 1), optionally with attributes, atomically.
+    /// NodeNotFoundError for missing endpoints, EdgeExistsError if it exists (either
+    /// orientation if undirected).
+    #[pyo3(
+        signature = (u, v, weight = Weight(1), attrs = None),
+        text_signature = "(self, u, v, weight=1, attrs=None)"
+    )]
     fn add_edge(
         &self,
         py: Python<'_>,
         u: &Bound<'_, PyAny>,
         v: &Bound<'_, PyAny>,
         weight: Weight,
+        attrs: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<()> {
         let (u, v) = (check_id(u, "u")?, check_id(v, "v")?);
-        self.lock(py)?.add_edge(&u, &v, weight.0).py()
+        match attrs {
+            None => self.lock(py)?.add_edge(&u, &v, weight.0).py(),
+            Some(attrs) => {
+                let attrs = extract_attrs(attrs)?;
+                self.lock(py)?
+                    .add_edge_with_attrs(&u, &v, weight.0, attrs)
+                    .py()
+            }
+        }
     }
 
     /// Removes an existing edge. NodeNotFoundError or EdgeNotFoundError if missing.
@@ -443,9 +581,9 @@ impl PyGraph {
     }
 
     /// Applies a change set (a Diff, for example ``diff(a, b)``) with three-way semantics: per
-    /// node and edge, a value that already equals the change's result is kept, a value equal to
-    /// its starting point is changed, anything else is a conflict; the result must also be a
-    /// valid graph. All or nothing: MergeConflictError (with ``.conflicts``) leaves the
+    /// node, edge and attribute, a value that already equals the change's result is kept, a
+    /// value equal to its starting point is changed, anything else is a conflict; the result must
+    /// also be a valid graph. All or nothing: MergeConflictError (with ``.conflicts``) leaves the
     /// workspace unchanged. Applying the same change set twice is a no-op the second time.
     fn apply_diff(&self, py: Python<'_>, changes: PyRef<'_, PyDiff>) -> PyResult<()> {
         let changes = changes.inner.clone();
@@ -473,6 +611,136 @@ impl PyGraph {
     fn weight(&self, py: Python<'_>, u: &Bound<'_, PyAny>, v: &Bound<'_, PyAny>) -> PyResult<u64> {
         let (u, v) = (check_id(u, "u")?, check_id(v, "v")?);
         self.lock(py)?.weight(&u, &v).py()
+    }
+
+    /// Sets attribute ``key`` of node ``id`` (adding or replacing it). Values are bool, int
+    /// (64-bit), float, str, sequences (stored as lists) and mappings with str keys (stored as
+    /// dicts), nested at most 32 levels; None is allowed only inside sequences and mappings (to
+    /// unset an attribute, use ``del_node_attr``).
+    fn set_node_attr(
+        &self,
+        py: Python<'_>,
+        id: &Bound<'_, PyAny>,
+        key: &Bound<'_, PyAny>,
+        value: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let (id, key) = (check_id(id, "node id")?, check_key(key)?);
+        let value = to_value(value, 0)?;
+        self.lock(py)?.set_node_attr(&id, &key, value).py()
+    }
+
+    /// Removes attribute ``key`` of node ``id``; AttributeNotFoundError if it is not set.
+    fn del_node_attr(
+        &self,
+        py: Python<'_>,
+        id: &Bound<'_, PyAny>,
+        key: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let (id, key) = (check_id(id, "node id")?, check_key(key)?);
+        self.lock(py)?.remove_node_attr(&id, &key).py()
+    }
+
+    /// Sets several attributes of node ``id`` from a mapping, atomically.
+    fn update_node_attrs(
+        &self,
+        py: Python<'_>,
+        id: &Bound<'_, PyAny>,
+        attrs: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let id = check_id(id, "node id")?;
+        let attrs = extract_attrs(attrs)?;
+        self.detached(py, move |g| {
+            g.set_node_attrs(attrs.into_iter().map(|(k, v)| (id.as_str(), k, v)))
+        })
+    }
+
+    /// Sets attributes of many nodes from ``{node: {key: value}}``, atomically.
+    fn set_node_attributes(&self, py: Python<'_>, values: &Bound<'_, PyAny>) -> PyResult<()> {
+        let mut batch = Vec::new();
+        for (node, attrs) in extract_nested(values)? {
+            let node = check_id(&node, "node id")?;
+            batch.extend(attrs.into_iter().map(|(k, v)| (node.clone(), k, v)));
+        }
+        self.detached(py, move |g| g.set_node_attrs(batch))
+    }
+
+    /// Attributes of node ``id`` in the working state, as a new dict.
+    fn node_attrs<'py>(
+        &self,
+        py: Python<'py>,
+        id: &Bound<'_, PyAny>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let id = check_id(id, "node id")?;
+        let attrs = self.lock(py)?.node_attrs(&id).py()?;
+        attrs_to_dict(py, &attrs)
+    }
+
+    /// Sets attribute ``key`` of edge (u, v) (either orientation if undirected); the value rules
+    /// of ``set_node_attr`` apply.
+    fn set_edge_attr(
+        &self,
+        py: Python<'_>,
+        u: &Bound<'_, PyAny>,
+        v: &Bound<'_, PyAny>,
+        key: &Bound<'_, PyAny>,
+        value: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let (u, v, key) = (check_id(u, "u")?, check_id(v, "v")?, check_key(key)?);
+        let value = to_value(value, 0)?;
+        self.lock(py)?.set_edge_attr(&u, &v, &key, value).py()
+    }
+
+    /// Removes attribute ``key`` of edge (u, v); AttributeNotFoundError if it is not set.
+    fn del_edge_attr(
+        &self,
+        py: Python<'_>,
+        u: &Bound<'_, PyAny>,
+        v: &Bound<'_, PyAny>,
+        key: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let (u, v, key) = (check_id(u, "u")?, check_id(v, "v")?, check_key(key)?);
+        self.lock(py)?.remove_edge_attr(&u, &v, &key).py()
+    }
+
+    /// Sets several attributes of edge (u, v) from a mapping, atomically.
+    fn update_edge_attrs(
+        &self,
+        py: Python<'_>,
+        u: &Bound<'_, PyAny>,
+        v: &Bound<'_, PyAny>,
+        attrs: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let (u, v) = (check_id(u, "u")?, check_id(v, "v")?);
+        let attrs = extract_attrs(attrs)?;
+        self.detached(py, move |g| {
+            g.set_edge_attrs(
+                attrs
+                    .into_iter()
+                    .map(|(k, x)| (u.as_str(), v.as_str(), k, x)),
+            )
+        })
+    }
+
+    /// Sets attributes of many edges from ``{(u, v): {key: value}}``, atomically.
+    fn set_edge_attributes(&self, py: Python<'_>, values: &Bound<'_, PyAny>) -> PyResult<()> {
+        let mut batch = Vec::new();
+        for (edge, attrs) in extract_nested(values)? {
+            let (u, v) = extract_pair(&edge)?;
+            batch.extend(attrs.into_iter().map(|(k, x)| (u.clone(), v.clone(), k, x)));
+        }
+        self.detached(py, move |g| g.set_edge_attrs(batch))
+    }
+
+    /// Attributes of edge (u, v) in the working state, as a new dict.
+    fn edge_attrs<'py>(
+        &self,
+        py: Python<'py>,
+        u: &Bound<'_, PyAny>,
+        v: &Bound<'_, PyAny>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let (u, v) = (check_id(u, "u")?, check_id(v, "v")?);
+        let attrs = self.lock(py)?.edge_attrs(&u, &v).py()?;
+        attrs_to_dict(py, &attrs)
     }
 
     /// Freezes the working state into a new immutable Snapshot (even if nothing changed).
@@ -578,18 +846,139 @@ impl PySnapshot {
             .py()
     }
 
-    /// Node IDs sorted by UTF-8 byte order.
-    fn nodes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+    /// Node IDs sorted by UTF-8 byte order; with ``data=True``, ``(id, attrs)`` pairs.
+    #[pyo3(signature = (data = false))]
+    fn nodes<'py>(&self, py: Python<'py>, data: bool) -> PyResult<Bound<'py, PyList>> {
         let snap = self.inner.clone();
-        let nodes = py.detach(move || snap.nodes());
-        names_to_list(py, &nodes)
+        if !data {
+            let nodes = py.detach(move || snap.nodes());
+            return names_to_list(py, &nodes);
+        }
+        let nodes = py.detach(move || snap.nodes_with_attrs());
+        let out = PyList::empty(py);
+        for (id, attrs) in &nodes {
+            out.append((&**id, attrs_to_dict(py, attrs)?))?;
+        }
+        Ok(out)
     }
 
-    /// (u, v, weight) triples sorted by (u, v); undirected edges once with u <= v.
-    fn edges<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+    /// (u, v, weight) triples sorted by (u, v); undirected edges once with u <= v. With
+    /// ``data=True``, ``(u, v, weight, attrs)``.
+    #[pyo3(signature = (data = false))]
+    fn edges<'py>(&self, py: Python<'py>, data: bool) -> PyResult<Bound<'py, PyList>> {
         let snap = self.inner.clone();
-        let edges = py.detach(move || snap.edges());
-        edges_to_list(py, &edges)
+        if !data {
+            let edges = py.detach(move || snap.edges());
+            return edges_to_list(py, &edges);
+        }
+        let edges = py.detach(move || snap.edges_with_attrs());
+        let out = PyList::empty(py);
+        for (u, v, w, attrs) in &edges {
+            out.append((&**u, &**v, *w, attrs_to_dict(py, attrs)?))?;
+        }
+        Ok(out)
+    }
+
+    /// Whether any node or edge has an attribute.
+    #[getter]
+    fn has_attributes(&self) -> bool {
+        self.inner.has_attributes()
+    }
+
+    /// Attributes of node ``id`` as a new dict (empty if it has none).
+    fn node_attrs<'py>(
+        &self,
+        py: Python<'py>,
+        id: &Bound<'_, PyAny>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let attrs = self.inner.node_attrs(&check_id(id, "node id")?).py()?;
+        attrs_to_dict(py, &attrs)
+    }
+
+    /// Attribute ``key`` of node ``id``, or ``default`` if it is not set.
+    #[pyo3(signature = (id, key, default = None))]
+    fn node_attr<'py>(
+        &self,
+        py: Python<'py>,
+        id: &Bound<'_, PyAny>,
+        key: &Bound<'_, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let value = self
+            .inner
+            .node_attr(&check_id(id, "node id")?, &check_key(key)?)
+            .py()?;
+        match (value, default) {
+            (Some(v), _) => attrs::value_to_py(py, &v),
+            (None, Some(d)) => Ok(d),
+            (None, None) => Ok(py.None().into_bound(py)),
+        }
+    }
+
+    /// Attributes of edge (u, v) as a new dict (empty if it has none; either orientation if
+    /// undirected).
+    fn edge_attrs<'py>(
+        &self,
+        py: Python<'py>,
+        u: &Bound<'_, PyAny>,
+        v: &Bound<'_, PyAny>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let attrs = self
+            .inner
+            .edge_attrs(&check_id(u, "u")?, &check_id(v, "v")?)
+            .py()?;
+        attrs_to_dict(py, &attrs)
+    }
+
+    /// Attribute ``key`` of edge (u, v), or ``default`` if it is not set.
+    #[pyo3(signature = (u, v, key, default = None))]
+    fn edge_attr<'py>(
+        &self,
+        py: Python<'py>,
+        u: &Bound<'_, PyAny>,
+        v: &Bound<'_, PyAny>,
+        key: &Bound<'_, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let value = self
+            .inner
+            .edge_attr(&check_id(u, "u")?, &check_id(v, "v")?, &check_key(key)?)
+            .py()?;
+        match (value, default) {
+            (Some(x), _) => attrs::value_to_py(py, &x),
+            (None, Some(d)) => Ok(d),
+            (None, None) => Ok(py.None().into_bound(py)),
+        }
+    }
+
+    /// Every commit on this version's history that set, changed or removed attribute ``key`` of
+    /// node ``id``, oldest first, as (version_id, before, after) with None for not set; a value
+    /// of the root version counts as set by the root commit.
+    fn node_attr_history<'py>(
+        &self,
+        py: Python<'py>,
+        id: &Bound<'_, PyAny>,
+        key: &Bound<'_, PyAny>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let events = self
+            .inner
+            .node_attr_history(&check_id(id, "id")?, &check_key(key)?);
+        history_to_list(py, &events)
+    }
+
+    /// Like ``node_attr_history`` for attribute ``key`` of edge (u, v) (either orientation if
+    /// undirected).
+    fn edge_attr_history<'py>(
+        &self,
+        py: Python<'py>,
+        u: &Bound<'_, PyAny>,
+        v: &Bound<'_, PyAny>,
+        key: &Bound<'_, PyAny>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let events =
+            self.inner
+                .edge_attr_history(&check_id(u, "u")?, &check_id(v, "v")?, &check_key(key)?);
+        history_to_list(py, &events)
     }
 
     /// Outgoing (neighbor, weight) pairs (incident edges if undirected), sorted by ID.
@@ -644,9 +1033,10 @@ impl PySnapshot {
         self.inner.is_ancestor_of(&other.inner)
     }
 
-    /// SHA-256 digest (64 hex characters) of the logical content: directedness, node IDs and
-    /// weighted edges in a canonical encoding. Messages, version IDs and lineages are not part
-    /// of it, so equal content gives equal digests everywhere. Computed once, then cached.
+    /// SHA-256 digest (64 hex characters) of the logical content: directedness, node IDs,
+    /// weighted edges and attributes in a canonical encoding. Messages, version IDs and lineages
+    /// are not part of it, so equal content gives equal digests everywhere. Computed once, then
+    /// cached.
     fn content_digest(&self, py: Python<'_>) -> String {
         let snap = self.inner.clone();
         py.detach(move || snap.content_digest_hex())
@@ -681,8 +1071,8 @@ impl PySnapshot {
     }
 
     /// Canonical binary encoding of this version's content (direction, commit message, nodes,
-    /// edges and weights; not the lineage). Equal content always gives equal bytes. See the
-    /// format specification in the documentation.
+    /// edges, weights and attributes; not the lineage). Equal content always gives equal bytes.
+    /// See the format specification in the documentation.
     fn to_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
         let snap = self.inner.clone();
         let data = py.detach(move || snap.to_bytes());
@@ -709,7 +1099,7 @@ impl PySnapshot {
     }
 
     fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
-        self.nodes(py)?.try_iter()
+        self.nodes(py, false)?.try_iter()
     }
 
     fn __reduce__<'py>(
@@ -1076,16 +1466,19 @@ impl PyComponents {
     }
 }
 
-/// Net structural difference between two snapshots of one lineage (see diff()), usable as a
-/// change set for Graph.apply_diff(). Lists produced by diff() are sorted by node IDs, with
-/// undirected edges reported as u <= v; a Diff constructed directly keeps the given order.
+/// Net difference between two snapshots of one lineage (see diff()): nodes, edges, weights and
+/// attributes. Usable as a change set for Graph.apply_diff(). Lists produced by diff() are sorted
+/// by node IDs (attribute changes then by key), with undirected edges reported as u <= v; a Diff
+/// constructed directly keeps the given order.
 #[pyclass(name = "Diff", module = "chronograph", frozen)]
 struct PyDiff {
     inner: core::GraphDiff,
 }
 
-/// The five lists of a Diff, in constructor order (pickling).
+/// The seven lists of a Diff, in constructor order (pickling).
 type DiffLists<'py> = (
+    Bound<'py, PyList>,
+    Bound<'py, PyList>,
     Bound<'py, PyList>,
     Bound<'py, PyList>,
     Bound<'py, PyList>,
@@ -1114,15 +1507,72 @@ fn extract_weighted(items: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<core::Weig
     Ok(out)
 }
 
+/// An attribute value of a change entry: None means "not set".
+fn extract_slot(obj: &Bound<'_, PyAny>) -> PyResult<Option<core::Value>> {
+    if obj.is_none() {
+        Ok(None)
+    } else {
+        to_value(obj, 0).map(Some)
+    }
+}
+
+fn extract_node_attr_changes(
+    items: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Vec<core::NodeAttrDiff>> {
+    let mut out = Vec::new();
+    if let Some(items) = items {
+        for item in items.try_iter()? {
+            let item = item?;
+            check_arity(
+                &item,
+                4,
+                "node attribute changes must be (node, key, old, new)",
+            )?;
+            out.push((
+                check_id(&item.get_item(0)?, "node id")?.into(),
+                check_key(&item.get_item(1)?)?.into(),
+                extract_slot(&item.get_item(2)?)?,
+                extract_slot(&item.get_item(3)?)?,
+            ));
+        }
+    }
+    Ok(out)
+}
+
+fn extract_edge_attr_changes(
+    items: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Vec<core::EdgeAttrDiff>> {
+    let mut out = Vec::new();
+    if let Some(items) = items {
+        for item in items.try_iter()? {
+            let item = item?;
+            check_arity(
+                &item,
+                5,
+                "edge attribute changes must be (u, v, key, old, new)",
+            )?;
+            out.push((
+                check_id(&item.get_item(0)?, "u")?.into(),
+                check_id(&item.get_item(1)?, "v")?.into(),
+                check_key(&item.get_item(2)?)?.into(),
+                extract_slot(&item.get_item(3)?)?,
+                extract_slot(&item.get_item(4)?)?,
+            ));
+        }
+    }
+    Ok(out)
+}
+
 #[pymethods]
 impl PyDiff {
-    /// A change set from explicit lists: node IDs, ``(u, v, weight)`` triples and
-    /// ``(u, v, old_weight, new_weight)`` quadruples. Validation of the content (duplicates,
-    /// conflicts) happens when it is applied.
+    /// A change set from explicit lists: node IDs, ``(u, v, weight)`` triples,
+    /// ``(u, v, old_weight, new_weight)`` quadruples, ``(node, key, old, new)`` node attribute
+    /// changes and ``(u, v, key, old, new)`` edge attribute changes (None = not set). Validation
+    /// of the content (duplicates, conflicts) happens when it is applied.
     #[new]
     #[pyo3(
-        signature = (added_nodes = None, removed_nodes = None, added_edges = None, removed_edges = None, weight_changes = None),
-        text_signature = "(added_nodes=(), removed_nodes=(), added_edges=(), removed_edges=(), weight_changes=())"
+        signature = (added_nodes = None, removed_nodes = None, added_edges = None, removed_edges = None, weight_changes = None, node_attr_changes = None, edge_attr_changes = None),
+        text_signature = "(added_nodes=(), removed_nodes=(), added_edges=(), removed_edges=(), weight_changes=(), node_attr_changes=(), edge_attr_changes=())"
     )]
     fn new(
         added_nodes: Option<&Bound<'_, PyAny>>,
@@ -1130,6 +1580,8 @@ impl PyDiff {
         added_edges: Option<&Bound<'_, PyAny>>,
         removed_edges: Option<&Bound<'_, PyAny>>,
         weight_changes: Option<&Bound<'_, PyAny>>,
+        node_attr_changes: Option<&Bound<'_, PyAny>>,
+        edge_attr_changes: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let mut changes = Vec::new();
         if let Some(items) = weight_changes {
@@ -1155,6 +1607,8 @@ impl PyDiff {
                 added_edges: extract_weighted(added_edges)?,
                 removed_edges: extract_weighted(removed_edges)?,
                 weight_changes: changes,
+                node_attr_changes: extract_node_attr_changes(node_attr_changes)?,
+                edge_attr_changes: extract_edge_attr_changes(edge_attr_changes)?,
             },
         })
     }
@@ -1170,6 +1624,8 @@ impl PyDiff {
                 me.added_edges(py)?,
                 me.removed_edges(py)?,
                 me.weight_changes(py)?,
+                me.node_attr_changes(py)?,
+                me.edge_attr_changes(py)?,
             ),
         ))
     }
@@ -1208,6 +1664,39 @@ impl PyDiff {
                 .iter()
                 .map(|(u, v, a, b)| (&**u, &**v, *a, *b)),
         )
+    }
+
+    /// (node, key, old, new) for node attributes that differ; None means not set (attributes
+    /// of added or removed nodes are listed too).
+    #[getter]
+    fn node_attr_changes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let out = PyList::empty(py);
+        for (node, key, old, new) in &self.inner.node_attr_changes {
+            out.append((
+                &**node,
+                &**key,
+                option_to_py(py, old)?,
+                option_to_py(py, new)?,
+            ))?;
+        }
+        Ok(out)
+    }
+
+    /// (u, v, key, old, new) for edge attributes that differ; None means not set (attributes
+    /// of added or removed edges are listed too).
+    #[getter]
+    fn edge_attr_changes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let out = PyList::empty(py);
+        for (u, v, key, old, new) in &self.inner.edge_attr_changes {
+            out.append((
+                &**u,
+                &**v,
+                &**key,
+                option_to_py(py, old)?,
+                option_to_py(py, new)?,
+            ))?;
+        }
+        Ok(out)
     }
 
     /// Whether both snapshots have identical logical content.
@@ -1255,12 +1744,14 @@ impl PyDiff {
     fn __repr__(&self) -> String {
         let d = &self.inner;
         format!(
-            "Diff(added_nodes={}, removed_nodes={}, added_edges={}, removed_edges={}, weight_changes={})",
+            "Diff(added_nodes={}, removed_nodes={}, added_edges={}, removed_edges={}, weight_changes={}, node_attr_changes={}, edge_attr_changes={})",
             d.added_nodes.len(),
             d.removed_nodes.len(),
             d.added_edges.len(),
             d.removed_edges.len(),
-            d.weight_changes.len()
+            d.weight_changes.len(),
+            d.node_attr_changes.len(),
+            d.edge_attr_changes.len()
         )
     }
 }
@@ -1294,9 +1785,9 @@ fn diff_since_common_ancestor(
 }
 
 /// Three-way merge: a new snapshot whose only parent is ``ours`` and which also contains the
-/// changes made on ``theirs`` since their lowest common ancestor. A node or edge changed on one
-/// side takes that side's value; identical changes agree; different changes on both sides, or a
-/// combination that is not a valid graph, raise MergeConflictError (with ``.conflicts``).
+/// changes made on ``theirs`` since their lowest common ancestor. A node, edge or attribute changed
+/// on one side takes that side's value; identical changes agree; different changes on both sides,
+/// or a combination that is not a valid graph, raise MergeConflictError (with ``.conflicts``).
 /// LineageError for unrelated lineages.
 #[pyfunction]
 #[pyo3(signature = (ours, theirs, message = ""))]

@@ -6,7 +6,7 @@ build-backend = "maturin"
 # The import name is `chronograph`. The distribution name differs because the PyPI name
 # `chronograph` belongs to an unrelated project (see docs/decisions.md).
 name = "chronograph-vg"
-version = "0.3.0"
+version = "0.4.0"
 description = "Versioned graphs with cheap branches, structural and distance diffs, and persistent incremental shortest paths and connectivity."
 readme = "README.md"
 license = "MIT OR Apache-2.0"
@@ -72,8 +72,8 @@ select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF"]
 strict = true
 python_version = "3.11"
 
-# NetworkX is an optional dependency without inline types (only used by the interop helpers
-# and their tests).
+# NetworkX and NumPy are optional dependencies (only used by the interop helpers and their
+# tests); NetworkX has no inline types.
 [[tool.mypy.overrides]]
-module = ["networkx", "networkx.*"]
+module = ["networkx", "networkx.*", "numpy", "numpy.*"]
 ignore_missing_imports = true

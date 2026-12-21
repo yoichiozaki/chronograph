@@ -4,8 +4,8 @@ Every error chronograph raises for an invalid operation is a :class:`Chronograph
 also an instance of the built-in exception that describes its category, so code written
 against the built-ins keeps working:
 
-* :class:`NotFoundError` (a :class:`KeyError`): a node or edge does not exist in the addressed
-  version.
+* :class:`NotFoundError` (a :class:`KeyError`): a node, edge or attribute does not exist in the
+  addressed version.
 * :class:`InvalidValueError` (a :class:`ValueError`): invalid arguments, duplicates and
   invalid version relationships. :class:`NotConnectedError` is the subclass for measures that
   need a connected graph.
@@ -21,12 +21,17 @@ All details live in ``args``, so every exception pickles and compares like a bui
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
+
+if TYPE_CHECKING:
+    from chronograph._types import AttrValue
 
 __all__ = [
+    "AttributeNotFoundError",
     "ChronographError",
     "Conflict",
     "ConvergenceError",
+    "DuplicateAttributeError",
     "DuplicateEdgeError",
     "DuplicateNodeError",
     "EdgeExistsError",
@@ -55,12 +60,23 @@ class ChronographError(Exception):
 
 
 class NotFoundError(ChronographError, KeyError):
-    """A referenced node or edge does not exist in the addressed version."""
+    """A referenced node, edge or attribute does not exist in the addressed version."""
 
     def __str__(self) -> str:
         if len(self.args) == 1 and isinstance(self.args[0], str):
             return self.args[0]
         return super().__str__()
+
+
+def _node_of(target: object) -> str | None:
+    return target if isinstance(target, str) else None
+
+
+def _edge_of(target: object) -> tuple[str, str] | None:
+    if isinstance(target, tuple):
+        u, v = target
+        return (str(u), str(v))
+    return None
 
 
 class NodeNotFoundError(NotFoundError):
@@ -87,6 +103,30 @@ class EdgeNotFoundError(NotFoundError):
     def __str__(self) -> str:
         u, v = self.args[0]
         return f"edge ({u!r}, {v!r}) not found"
+
+
+class AttributeNotFoundError(NotFoundError):
+    """An attribute is not set: :attr:`key` of :attr:`node`, or of :attr:`edge` (the other one
+    is ``None``)."""
+
+    def __str__(self) -> str:
+        return str(self.args[0])
+
+    @property
+    def node(self) -> str | None:
+        """The node whose attribute is missing (``None`` for an edge attribute)."""
+        return _node_of(self.args[1])
+
+    @property
+    def edge(self) -> tuple[str, str] | None:
+        """The edge ``(u, v)`` as given whose attribute is missing (``None`` for a node
+        attribute)."""
+        return _edge_of(self.args[1])
+
+    @property
+    def key(self) -> str:
+        """The attribute key."""
+        return str(self.args[2])
 
 
 class InvalidValueError(ChronographError, ValueError):
@@ -135,6 +175,27 @@ class DuplicateNodeError(_NodeDetail):
 class DuplicateEdgeError(_EdgeDetail):
     """A batch listed the same edge twice, in either orientation if undirected (see
     :attr:`edge`)."""
+
+
+class DuplicateAttributeError(InvalidValueError):
+    """A batch listed the same attribute (:attr:`key`) of the same :attr:`node` or :attr:`edge`
+    twice (the other one is ``None``)."""
+
+    @property
+    def node(self) -> str | None:
+        """The node of the repeated attribute (``None`` for an edge attribute)."""
+        return _node_of(self.args[1])
+
+    @property
+    def edge(self) -> tuple[str, str] | None:
+        """The edge ``(u, v)`` of the repeated attribute, as given (``None`` for a node
+        attribute)."""
+        return _edge_of(self.args[1])
+
+    @property
+    def key(self) -> str:
+        """The attribute key."""
+        return str(self.args[2])
 
 
 class LineageError(InvalidValueError):
@@ -188,15 +249,32 @@ class Conflict:
       :attr:`edges` the change keeps.
     * ``"missing_endpoint"``: the change adds or keeps :attr:`edge`, but its endpoint
       :attr:`node` would not exist.
+    * ``"attribute"``: attribute :attr:`key` of :attr:`node` (or of :attr:`edge`) holds a value
+      (:attr:`ours`) that is neither the change's starting value (:attr:`base`) nor its result
+      (:attr:`theirs`). Values are ``None`` when the attribute is not set.
+    * ``"missing_attribute_target"``: the change sets attribute :attr:`key` of :attr:`node` (or
+      of :attr:`edge`), which would not exist.
+    * ``"attributes_in_use"``: the change removes :attr:`node` (or :attr:`edge`), but the
+      workspace has attributes on it, listed in :attr:`keys`, that the change does not remove:
+      one side changed the element while the other deleted it.
     """
 
-    kind: Literal["edge", "node_in_use", "missing_endpoint"]
+    kind: Literal[
+        "edge",
+        "node_in_use",
+        "missing_endpoint",
+        "attribute",
+        "missing_attribute_target",
+        "attributes_in_use",
+    ]
     edge: tuple[str, str] | None = None
     node: str | None = None
-    base: int | None = None
-    ours: int | None = None
-    theirs: int | None = None
+    base: AttrValue | None = None
+    ours: AttrValue | None = None
+    theirs: AttrValue | None = None
     edges: tuple[tuple[str, str], ...] = ()
+    key: str | None = None
+    keys: tuple[str, ...] = ()
 
 
 class MergeConflictError(InvalidValueError):
@@ -207,7 +285,7 @@ class MergeConflictError(InvalidValueError):
     def conflicts(self) -> list[Conflict]:
         """Every conflict found, in change-set order."""
         out = []
-        for kind, edge, node, base, ours, theirs, edges in self.args[1]:
+        for kind, edge, node, base, ours, theirs, edges, key, keys in self.args[1]:
             out.append(
                 Conflict(
                     kind=kind,
@@ -217,6 +295,8 @@ class MergeConflictError(InvalidValueError):
                     ours=ours,
                     theirs=theirs,
                     edges=tuple((str(u), str(v)) for u, v in edges),
+                    key=key,
+                    keys=tuple(str(k) for k in keys),
                 )
             )
         return out
