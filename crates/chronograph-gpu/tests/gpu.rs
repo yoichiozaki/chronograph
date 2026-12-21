@@ -181,6 +181,42 @@ fn pagerank_matches_the_cpu_within_f32_precision() {
 }
 
 #[test]
+fn pagerank_keeps_the_mass_of_a_high_in_degree_hub() {
+    // Every vertex, the hub "0" included, has one arc to the hub: a sequential f32 sum over the
+    // 20,000 incoming arcs of the hub drifts by about 1e-4 in a single iteration.
+    let n = 20_000;
+    let mut g = Graph::directed();
+    let ids: Vec<String> = (0..n).map(|i| i.to_string()).collect();
+    g.add_nodes(ids.iter().map(String::as_str)).unwrap();
+    g.add_edges(ids.iter().map(|id| (id.as_str(), "0", 1)))
+        .unwrap();
+    let s = g.commit("star");
+    with_gpu(|gpu| {
+        for iterations in [1, 2, 10, 40] {
+            let options = PageRankOptions::default()
+                .with_tolerance(0.0)
+                .with_max_iterations(iterations);
+            let cpu = chronograph_core::pagerank(&s, options).unwrap();
+            let got = gpu.pagerank(&s, options).unwrap();
+            assert_eq!(got.scores.len(), n);
+            let (mut l1, mut total) = (0.0, 0.0);
+            for ((id, x), (cpu_id, y)) in got.scores.iter().zip(cpu.scores()) {
+                assert_eq!(id, cpu_id);
+                l1 += (x - y).abs();
+                total += x;
+            }
+            let hub = (got.scores[0].1 - cpu.scores()[0].1).abs();
+            assert!(l1 <= 1e-5, "{iterations} iterations: L1 {l1}");
+            assert!(
+                (total - 1.0).abs() <= 1e-5,
+                "{iterations} iterations: mass {total}"
+            );
+            assert!(hub <= 1e-6, "{iterations} iterations: hub off by {hub}");
+        }
+    });
+}
+
+#[test]
 fn errors_match_the_cpu_and_limits_are_checked() {
     with_gpu(|gpu| {
         let s = random_graph(3, false, 20, 30, 4);

@@ -30,7 +30,7 @@ let ranks = graph.pagerank(PageRankOptions::default().with_tolerance(1e-6))?;
 | `bfs_levels(source)` | `algorithms::single_source_shortest_path_length(s, source, false, None)` | exact hop counts |
 | `shortest_path_lengths(source)` | `algorithms::single_source_shortest_path_length(s, source, true, None)` | exact integer distances |
 | `connected_components()` | `algorithms::connected_components` (undirected) or `weakly_connected_components` (directed) | exact, same order |
-| `pagerank(options)` | `pagerank(s, options)` | `f32`: L1 within about `1e-6` of the CPU's `f64` scores |
+| `pagerank(options)` | `pagerank(s, options)` | `f32` with exact incoming sums: L1 within `1e-5` of the CPU's `f64` scores in the tests (observed about `2e-7`) |
 
 `Gpu` has the same four methods taking a snapshot, for one-off calls that upload and run at
 once. Methods return `GpuError::Core` with the CPU library's errors (`NodeNotFound`,
@@ -50,10 +50,17 @@ once. Methods return `GpuError::Core` with the CPU library's errors (`NodeNotFou
   components.
 - **PageRank** follows the CPU definition (LDBC Graphalytics: uniform start, teleport, dangling
   mass spread evenly) and its stopping rule (`max_iterations`, or an L1 change at most
-  `tolerance`), pulling over incoming arcs in ID order like the CPU, in four passes per
-  iteration (contributions, dangling total, new ranks, L1 change) with workgroup tree
-  reductions. Scores are `f32`: tolerances below about `1e-6` are not reached, so the run then
-  ends at `max_iterations` with `converged == false` (or earlier, at an exact `f32` fixed point).
+  `tolerance`), pulling over incoming arcs, in four passes per iteration (contributions,
+  dangling total, new ranks, L1 change) with workgroup tree reductions. Ranks and
+  contributions are `f32`, but each vertex sums its incoming contributions in 64-bit fixed point
+  (60 fractional bits): integer addition is exact and order-independent on every backend, so a
+  hub with thousands of incoming arcs is as accurate as any other vertex (a sequential `f32` sum
+  would drift by about `n · 2^-24` of its value over `n` arcs; terms below `2^-61` round to
+  zero). The tests require an L1 difference of at most `1e-5` from the CPU's `f64` scores and
+  observe about `2e-7` on random graphs of up to 1,500 nodes and `4e-8` on a 20,000-node star
+  whose hub receives every arc, after 1 to 40 iterations. Tolerances below about `1e-6` are not
+  reached, so the run then ends at `max_iterations` with `converged == false` (or earlier, at an
+  exact `f32` fixed point).
 
 Graphs upload the snapshot's cached compressed adjacency
 ([`algorithms::compressed_adjacency`](library.md#compressed-adjacency-rust)), the same arrays the
