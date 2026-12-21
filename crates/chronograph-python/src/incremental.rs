@@ -148,7 +148,8 @@ fn raise(f: Failure) -> PyErr {
     }
 }
 
-/// Calls ``function(snapshot, node)`` and converts the result to an attribute value.
+/// Calls ``function(snapshot, node)`` and converts the result to an attribute value (or `Null`
+/// for None), nested at most as deep as an attribute value may be (InvalidValueError).
 fn call(
     py: Python<'_>,
     function: &Py<PyAny>,
@@ -159,7 +160,14 @@ fn call(
         .bind(py)
         .call1((snapshot.clone_ref(py), node))
         .map_err(Failure::Python)?;
-    to_value(&out, 0).map_err(Failure::Python)
+    let value = to_value(&out, 0).map_err(Failure::Python)?;
+    if value.depth() > core::MAX_VALUE_DEPTH {
+        return Err(Failure::Python(exc::InvalidValueError::new_err((format!(
+            "invalid argument: attribute values may nest at most {} levels deep",
+            core::MAX_VALUE_DEPTH
+        ),))));
+    }
+    Ok(value)
 }
 
 /// One value per node of a local function, maintained along versions (see ``local_index``).
