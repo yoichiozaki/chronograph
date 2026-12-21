@@ -2,7 +2,7 @@
 // Everything here talks to the engine through chronograph.js; see docs/wasm.md for the protocol.
 
 import { ChronographError, load } from "./chronograph.js";
-import { compareValues, edgeKey, formatNumber, formatValue, parseInteger, parseJson, parseWeight, toNumber } from "./values.js";
+import { compareValues, edgeKey, formatId, formatNumber, formatValue, parseInteger, parseJson, parseWeight, toNumber } from "./values.js";
 
 const $ = (id) => document.getElementById(id);
 const NS = "http://www.w3.org/2000/svg";
@@ -531,16 +531,17 @@ function stage(edit) {
 
 function describeEdit(e) {
   const attrs = e.attrs && Object.keys(e.attrs).length ? ` ${formatValue(e.attrs)}` : "";
+  const [id, u, v, key] = [e.id, e.u, e.v, e.key].map((x) => (x === undefined ? x : formatId(x)));
   switch (e.op) {
-    case "add_node": return `+ node ${e.id}${attrs}`;
-    case "remove_node": return `− node ${e.id}`;
-    case "add_edge": return `+ edge ${e.u} → ${e.v} (${e.weight})${attrs}`;
-    case "set_weight": return `~ weight ${e.u} → ${e.v} = ${e.weight}`;
-    case "remove_edge": return `− edge ${e.u} → ${e.v}`;
-    case "set_node_attr": return `~ ${e.id}.${e.key} = ${formatValue(e.value)}`;
-    case "remove_node_attr": return `− ${e.id}.${e.key}`;
-    case "set_edge_attr": return `~ (${e.u} → ${e.v}).${e.key} = ${formatValue(e.value)}`;
-    case "remove_edge_attr": return `− (${e.u} → ${e.v}).${e.key}`;
+    case "add_node": return `+ node ${id}${attrs}`;
+    case "remove_node": return `− node ${id}`;
+    case "add_edge": return `+ edge ${u} → ${v} (${e.weight})${attrs}`;
+    case "set_weight": return `~ weight ${u} → ${v} = ${e.weight}`;
+    case "remove_edge": return `− edge ${u} → ${v}`;
+    case "set_node_attr": return `~ node ${id}.${key} = ${formatValue(e.value)}`;
+    case "remove_node_attr": return `− node ${id}.${key}`;
+    case "set_edge_attr": return `~ edge (${u} → ${v}).${key} = ${formatValue(e.value)}`;
+    case "remove_edge_attr": return `− edge (${u} → ${v}).${key}`;
     default: return formatValue(e);
   }
 }
@@ -916,15 +917,29 @@ function select(id, add) {
   const node = $("form-node");
   const edge = $("form-edge");
   const attr = $("form-attr");
-  if (a) { field(node, "node").value = a; field(edge, "u").value = a; field(attr, "element").value = a; }
-  if (b) {
+  // IDs are copied exactly (whitespace and "->" included): the forms never parse them.
+  if (a !== undefined) {
+    field(node, "node").value = a;
+    field(edge, "u").value = a;
+    field(attr, "node").value = a;
+    field(attr, "u").value = a;
+    setAttrKind(b === undefined ? "node" : "edge");
+  }
+  if (b !== undefined) {
     field(edge, "v").value = b;
-    field(attr, "element").value = `${a} -> ${b}`;
+    field(attr, "v").value = b;
     const e = findEdge(a, b);
     if (e) field(edge, "weight").value = String(e.weight);
   }
   render();
   renderInspector();
+}
+
+/** Shows the fields of the attribute form for a node or an edge attribute. */
+function setAttrKind(kind) {
+  const form = $("form-attr");
+  for (const radio of form.querySelectorAll('input[name="kind"]')) radio.checked = radio.value === kind;
+  for (const part of form.querySelectorAll("[data-kind]")) part.hidden = part.dataset.kind !== kind;
 }
 
 function findEdge(u, v) {
@@ -1296,7 +1311,8 @@ function setupForms() {
     event.preventDefault();
     const f = event.target;
     try {
-      const id = field(f, "node").value.trim();
+      // IDs are exact: no trimming, so IDs with surrounding whitespace stay addressable.
+      const id = field(f, "node").value;
       if (button(event) === "remove") stage({ op: "remove_node", id });
       else stage({ op: "add_node", id, attrs: jsonInput(field(f, "attrs").value, "Attributes") });
     } catch (e) { formError(e); }
@@ -1305,23 +1321,26 @@ function setupForms() {
     event.preventDefault();
     const f = event.target;
     try {
-      const [u, v] = [field(f, "u").value.trim(), field(f, "v").value.trim()];
+      const [u, v] = [field(f, "u").value, field(f, "v").value];
       const which = button(event);
       if (which === "remove") stage({ op: "remove_edge", u, v });
       else stage({ op: which === "set" ? "set_weight" : "add_edge", u, v, weight: parseWeight(field(f, "weight").value) });
     } catch (e) { formError(e); }
   });
+  for (const radio of $("form-attr").querySelectorAll('input[name="kind"]')) radio.addEventListener("change", () => setAttrKind(radio.value));
   $("form-attr").addEventListener("submit", (event) => {
     event.preventDefault();
     const f = event.target;
     try {
-      const target = field(f, "element").value.split("->").map((s) => s.trim());
+      const edge = field(f, "kind").value === "edge";
+      const [id, u, v] = [field(f, "node").value, field(f, "u").value, field(f, "v").value];
+      if (edge ? !u || !v : !id) throw new Error(edge ? "enter both endpoints of the edge" : "enter the node ID");
       const key = field(f, "key").value.trim();
       const remove = button(event) === "remove";
       const value = remove ? undefined : jsonInput(field(f, "value").value, "Value");
       if (!remove && value === undefined) throw new Error("enter a JSON value, for example \"blue\" or 3");
-      if (target.length === 2) stage(remove ? { op: "remove_edge_attr", u: target[0], v: target[1], key } : { op: "set_edge_attr", u: target[0], v: target[1], key, value });
-      else stage(remove ? { op: "remove_node_attr", id: target[0], key } : { op: "set_node_attr", id: target[0], key, value });
+      if (edge) stage(remove ? { op: "remove_edge_attr", u, v, key } : { op: "set_edge_attr", u, v, key, value });
+      else stage(remove ? { op: "remove_node_attr", id, key } : { op: "set_node_attr", id, key, value });
     } catch (e) { formError(e); }
   });
   $("form-commit").addEventListener("submit", (event) => {

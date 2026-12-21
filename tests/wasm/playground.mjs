@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { float, Float64, load } from "../../site/playground/chronograph.js";
-import { compareValues, edgeKey, formatNumber, formatValue, parseInteger, parseJson, parseWeight, toNumber } from "../../site/playground/values.js";
+import { compareValues, edgeKey, formatId, formatNumber, formatValue, parseInteger, parseJson, parseWeight, toNumber } from "../../site/playground/values.js";
 
 const path = process.argv[2] ?? "target/wasm32-unknown-unknown/wasm/chronograph_wasm.wasm";
 const cg = await load(await readFile(path));
@@ -148,5 +148,15 @@ check("edge keys never collide, whatever the node IDs contain", () => {
   const edges = cg.content(s.snapshot).edges;
   assert.equal(new Map(edges.map((e) => [edgeKey(e.u, e.v, true), e.weight])).size, 2);
   cg.release([s.snapshot]);
+});
+check("IDs in edit descriptions stay visible and never read as edges", () => {
+  assert.equal(formatId("Tokyo"), "Tokyo");
+  assert.equal(formatId("Shin-Osaka"), "Shin-Osaka");
+  assert.equal(formatId("n1"), "n1");
+  assert.equal(formatId("a->b"), '"a->b"');
+  assert.equal(formatId(" a -> b -> c "), '" a -> b -> c "');
+  assert.equal(formatId("b\0c"), '"b\\u0000c"');
+  assert.equal(formatId(""), '""');
+  assert.equal(formatId("東京"), "東京");
 });
 console.log(`${checks} playground checks passed`);

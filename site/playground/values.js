@@ -70,6 +70,13 @@ export function edgeKey(u, v, directed) {
   return JSON.stringify(directed || u <= v ? [u, v] : [v, u]);
 }
 
+/** A node ID or attribute key for descriptions such as the staged edits: a plain word as is,
+ * anything else (whitespace, arrows, quotes, control characters, the empty string) as a JSON
+ * string, so that every character stays visible and an ID never reads as an edge. */
+export function formatId(id) {
+  return /^[\p{L}\p{N}_.:-]+$/u.test(id) && !id.includes("->") ? id : JSON.stringify(id);
+}
+
 /** A number for scales and colors only (BigInt beyond 2^53 rounds): never show or compare it. */
 export function toNumber(value) {
   return Number(plain(value));

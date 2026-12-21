@@ -92,6 +92,9 @@ label { display: block; font-size: .82rem; color: var(--muted); margin: .35rem 0
 .pg-tabs button { border: none; background: none; padding: .3rem .55rem; border-radius: 6px; color: var(--muted); }
 .pg-tabs button.active { background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent); font-weight: 600; }
 .pg-form { border-bottom: 1px dashed var(--line); padding-bottom: .5rem; margin-bottom: .5rem; }
+.pg-form [hidden] { display: none; }
+.pg-choice label { flex: 0 0 auto; min-width: 0; display: inline-flex; gap: .3rem; align-items: center; color: var(--text); }
+.pg-choice input { width: auto; }
 .pg-pending ol { margin: .2rem 0 .5rem; padding-left: 1.3rem; font-family: var(--mono); font-size: .78rem; max-height: 9rem; overflow: auto; }
 .pg-pending li { margin: .1rem 0; }
 .pg-pending li.failed { color: var(--bad); font-weight: 700; }

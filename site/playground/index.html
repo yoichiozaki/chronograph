@@ -98,7 +98,12 @@
         </form>
         <form id="form-attr" class="pg-form">
           <h3>Attribute</h3>
-          <label>Node ID, or edge as <code>u -&gt; v</code> <input name="element" required></label>
+          <div class="row pg-choice" role="radiogroup" aria-label="Attribute of">
+            <label><input type="radio" name="kind" value="node" checked> of a node</label>
+            <label><input type="radio" name="kind" value="edge"> of an edge</label>
+          </div>
+          <label data-kind="node">Node ID <input name="node"></label>
+          <div class="row" data-kind="edge" hidden><label>From <input name="u"></label><label>To <input name="v"></label></div>
           <div class="row"><label>Key <input name="key" required></label><label>Value (JSON) <input name="value" placeholder='"blue"'></label></div>
           <div class="row"><button name="set">Set</button><button name="remove" class="danger">Remove</button></div>
         </form>
