@@ -130,9 +130,19 @@ fn complete_multipartite_graph(py: Python<'_>, sizes: &Bound<'_, PyTuple>) -> Py
     ))
 }
 
+/// The items of a Python iterable, consumed once, each converted by `f`; an exception raised
+/// by the iterable propagates.
+fn collect<'py, T>(
+    obj: &Bound<'py, PyAny>,
+    f: impl Fn(&Bound<'py, PyAny>) -> PyResult<T>,
+) -> PyResult<Vec<T>> {
+    obj.try_iter()?.map(|item| f(&item?)).collect()
+}
+
 /// The circulant graph joining ``i`` to ``i +- o (mod n)`` for every offset ``o``.
 #[pyfunction]
-fn circulant_graph(py: Python<'_>, n: usize, offsets: Vec<usize>) -> PyResult<PySnapshot> {
+fn circulant_graph(py: Python<'_>, n: usize, offsets: &Bound<'_, PyAny>) -> PyResult<PySnapshot> {
+    let offsets: Vec<usize> = collect(offsets, |x| x.extract())?;
     Ok(snapshot_result(
         py.detach(move || make::circulant_graph(n, &offsets)).py()?,
     ))
@@ -258,11 +268,13 @@ fn random_regular_graph(py: Python<'_>, d: usize, n: usize, seed: u64) -> PyResu
 #[pyo3(signature = (sizes, p, *, seed = 0, directed = false))]
 fn stochastic_block_model(
     py: Python<'_>,
-    sizes: Vec<usize>,
-    p: Vec<Vec<f64>>,
+    sizes: &Bound<'_, PyAny>,
+    p: &Bound<'_, PyAny>,
     seed: u64,
     directed: bool,
 ) -> PyResult<PySnapshot> {
+    let sizes: Vec<usize> = collect(sizes, |x| x.extract())?;
+    let p: Vec<Vec<f64>> = collect(p, |row| collect(row, |x| x.extract()))?;
     Ok(snapshot_result(
         py.detach(move || make::stochastic_block_model(&sizes, &p, seed, directed))
             .py()?,
@@ -329,8 +341,8 @@ fn degrees(sequence: Vec<i64>) -> Option<Vec<usize>> {
 
 /// A graph with the given degree sequence (Havel-Hakimi).
 #[pyfunction]
-fn havel_hakimi_graph(py: Python<'_>, degree_sequence: Vec<i64>) -> PyResult<PySnapshot> {
-    let degrees = degrees(degree_sequence)
+fn havel_hakimi_graph(py: Python<'_>, degree_sequence: &Bound<'_, PyAny>) -> PyResult<PySnapshot> {
+    let degrees = degrees(collect(degree_sequence, |x| x.extract())?)
         .ok_or_else(|| core::Error::InvalidArgument("the degree sequence is not graphical".into()));
     let degrees = degrees.py()?;
     Ok(snapshot_result(
@@ -340,11 +352,11 @@ fn havel_hakimi_graph(py: Python<'_>, degree_sequence: Vec<i64>) -> PyResult<PyS
 
 /// Whether a degree sequence is realizable by a simple graph (Erdos-Gallai).
 #[pyfunction]
-fn is_graphical(py: Python<'_>, sequence: Vec<i64>) -> bool {
-    match degrees(sequence) {
+fn is_graphical(py: Python<'_>, sequence: &Bound<'_, PyAny>) -> PyResult<bool> {
+    Ok(match degrees(collect(sequence, |x| x.extract())?) {
         Some(d) => py.detach(move || make::is_graphical(&d)),
         None => false,
-    }
+    })
 }
 
 /// Registers the functions of this module.

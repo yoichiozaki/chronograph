@@ -13,7 +13,7 @@ import math
 import random
 import unittest
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from fractions import Fraction
 from types import MappingProxyType
 from typing import Any
@@ -1030,6 +1030,40 @@ class MappingArgumentTests(unittest.TestCase):
         for f in not_mappings:
             with self.assertRaises(TypeError):
                 f(s, [("a", 1)])
+
+
+class IterableArgumentTests(unittest.TestCase):
+    def test_iterable_arguments_are_consumed_once(self) -> None:
+        # The stubs take any Iterable: one-shot iterators give the list result, and an
+        # exception raised while iterating propagates.
+        def same(a: cg.Snapshot, b: cg.Snapshot) -> None:
+            self.assertEqual((sorted(a.nodes()), sorted(a.edges())), (sorted(b.nodes()), sorted(b.edges())))
+
+        same(gen.circulant_graph(7, iter([1, 3])), gen.circulant_graph(7, [1, 3]))
+        same(gen.circulant_graph(7, (o for o in (1, 3))), gen.circulant_graph(7, [1, 3]))
+        p = [[0.9, 0.1], [0.1, 0.8]]
+        want = gen.stochastic_block_model([3, 4], p, seed=5)
+        same(gen.stochastic_block_model(iter([3, 4]), iter([iter(row) for row in p]), seed=5), want)
+        same(gen.stochastic_block_model((3, 4), (tuple(row) for row in p), seed=5), want)
+        same(gen.havel_hakimi_graph(iter([2, 2, 2])), gen.havel_hakimi_graph([2, 2, 2]))
+        self.assertTrue(gen.is_graphical(d for d in [1, 1]))
+        self.assertFalse(gen.is_graphical(iter([1, -1])))
+
+        def failing() -> Iterator[int]:
+            yield 1
+            raise LookupError("mid-iteration")
+
+        for call in (
+            lambda: gen.circulant_graph(5, failing()),
+            lambda: gen.stochastic_block_model(failing(), [[0.5]]),
+            lambda: gen.stochastic_block_model([1], [failing()]),
+            lambda: gen.havel_hakimi_graph(failing()),
+            lambda: gen.is_graphical(failing()),
+        ):
+            with self.assertRaisesRegex(LookupError, "mid-iteration"):
+                call()
+        with self.assertRaises(TypeError):
+            gen.is_graphical(3)  # type: ignore[arg-type]
 
 
 if __name__ == "__main__":
