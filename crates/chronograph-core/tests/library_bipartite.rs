@@ -1,0 +1,70 @@
+//! Bipartite algorithms of the algorithm library: validated sides and matchings.
+
+use std::sync::Arc;
+
+use chronograph_core::algorithms::{bipartite_vertex_cover, hopcroft_karp_matching};
+use chronograph_core::{Error, Graph, Snapshot};
+
+fn graph(directed: bool, nodes: &[&str], edges: &[(&str, &str)]) -> Snapshot {
+    let mut g = Graph::new(directed);
+    g.add_nodes(nodes.iter().copied()).unwrap();
+    g.add_edges(edges.iter().map(|&(u, v)| (u, v, 1))).unwrap();
+    g.commit("input")
+}
+
+fn invalid<T: std::fmt::Debug>(result: Result<T, Error>) -> bool {
+    matches!(result, Err(Error::InvalidArgument(_)))
+}
+
+/// A matching that is not maximum, contains a non-edge or reuses an endpoint once gave a
+/// cover twice as large as necessary on a three-node star.
+#[test]
+fn vertex_covers_need_a_valid_maximum_matching() {
+    let star = graph(false, &["a", "b", "c"], &[("a", "b"), ("a", "c")]);
+    let top: &[&str] = &["a"];
+    for matching in [vec![], vec![("b", "c")], vec![("a", "b"), ("a", "c")]] {
+        let result = bipartite_vertex_cover(&star, &matching, Some(top));
+        assert!(invalid(result), "{matching:?}");
+    }
+    let cover = bipartite_vertex_cover(&star, &[("a", "b")], Some(top)).unwrap();
+    assert_eq!(cover, [Arc::from("a")]);
+    assert!(invalid(bipartite_vertex_cover(&star, &[("c", "b")], None)));
+    // Hopcroft-Karp matchings give covers of their size on random bipartite graphs.
+    let mut state = 11u64;
+    let mut next = move |k: u64| {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 33) % k
+    };
+    for _ in 0..30 {
+        let left: Vec<String> = (0..6).map(|i| format!("l{i}")).collect();
+        let right: Vec<String> = (0..5).map(|i| format!("r{i}")).collect();
+        let mut g = Graph::undirected();
+        g.add_nodes(left.iter().chain(&right).map(String::as_str))
+            .unwrap();
+        for l in &left {
+            for r in &right {
+                if next(3) == 0 {
+                    g.add_edge(l, r, 1).unwrap();
+                }
+            }
+        }
+        let s = g.commit("random");
+        let top: Vec<&str> = left.iter().map(String::as_str).collect();
+        let matching = hopcroft_karp_matching(&s, Some(&top)).unwrap();
+        let pairs: Vec<(&str, &str)> = matching.iter().map(|(u, v)| (&**u, &**v)).collect();
+        let cover = bipartite_vertex_cover(&s, &pairs, Some(&top)).unwrap();
+        assert_eq!(cover.len(), matching.len());
+        for (u, v, _) in s.edges() {
+            assert!(cover.contains(&u) || cover.contains(&v));
+        }
+        if let Some((u, v)) = pairs.first() {
+            // Dropping a pair of a maximum matching leaves an augmenting path.
+            assert!(
+                invalid(bipartite_vertex_cover(&s, &pairs[1..], Some(&top))),
+                "{u} {v}"
+            );
+        }
+    }
+}
