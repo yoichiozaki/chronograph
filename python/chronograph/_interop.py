@@ -256,9 +256,10 @@ def from_networkx(
     """Builds the root snapshot of a new lineage from a NetworkX ``Graph`` or ``DiGraph``.
 
     Edge weights are read from the ``weight`` attribute (``default_weight`` where it is absent;
-    ``weight=None`` ignores it) and must be integers in ``0..=2**64 - 1``. Node IDs must be
-    strings unless ``node_id`` maps each node of ``graph`` to a unique string (for example
-    ``node_id=str``, or a function of the graph's node type).
+    ``weight=None`` ignores it and uses ``default_weight`` for every edge) and must be integers in
+    ``0..=2**64 - 1`` (NumPy integers are converted, whichever of the two supplies the weight).
+    Node IDs must be strings unless ``node_id`` maps each node of ``graph`` to a unique string
+    (for example ``node_id=str``, or a function of the graph's node type).
     With ``attributes=True`` every other node and edge attribute is copied too: keys must be
     strings, values supported attribute values (NumPy scalars and arrays are converted to
     built-in values), and ``None`` values are skipped. Graph-level attributes are not copied. A
@@ -285,14 +286,14 @@ def from_networkx(
                 {ids[node]: values for node, data in graph.nodes(data=True) if (values := _imported_attrs(data, None))}
             )
         for u, v, key, data in graph.edges(keys=True, data=True):  # type: ignore[call-overload]
-            w = default_weight if weight is None else _plain(data.get(weight, default_weight))
+            w = _plain(default_weight if weight is None else data.get(weight, default_weight))
             extra = _imported_attrs(data, weight) if attributes else None
             snapshot_graph.add_parallel_edge(ids[u], ids[v], w, extra, key=str(key))
         return snapshot_graph.commit(message)
 
     def triples() -> Iterable[tuple[Any, Any, Any]]:
         for u, v, data in graph.edges(data=True):
-            w = default_weight if weight is None else _plain(data.get(weight, default_weight))
+            w = _plain(default_weight if weight is None else data.get(weight, default_weight))
             yield (ids[u], ids[v], w)
 
     for chunk in _chunks(triples()):

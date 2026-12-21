@@ -25,6 +25,8 @@ except ImportError:  # pragma: no cover - depends on the environment
     nx = None
 
 REQUIRE_NETWORKX = os.environ.get("CHRONOGRAPH_REQUIRE_NETWORKX") == "1"
+# Set by scripts/verify.py on the interpreter where requirements-test.txt installs NumPy.
+REQUIRE_NUMPY = os.environ.get("CHRONOGRAPH_REQUIRE_NUMPY") == "1"
 
 
 class Folded(str):
@@ -276,6 +278,37 @@ class NetworkX(unittest.TestCase):
         g.add_edges_from([(1, 2), (2, 3)])
         self.assertEqual(cg.from_networkx(g, node_id=name).nodes(), ["n1", "n2", "n3"])
         self.assertEqual(cg.from_networkx(g, node_id=str).nodes(), ["1", "2", "3"])
+
+    def test_numpy_default_weights_are_converted_with_and_without_a_weight_attribute(self) -> None:
+        try:
+            import numpy as np
+        except ImportError:
+            if REQUIRE_NUMPY:
+                self.fail("numpy is required (CHRONOGRAPH_REQUIRE_NUMPY=1) but not installed")
+            self.skipTest("numpy is not installed")
+        # NumPy integers are accepted at run time (default_weight is typed int).
+        valid: list[tuple[Any, int]] = [(np.int64(7), 7), (np.uint64(2**64 - 1), 2**64 - 1), (np.uint8(0), 0)]
+        invalid: list[tuple[Any, type[Exception]]] = [
+            (np.int64(-1), cg.InvalidWeightError),
+            (np.bool_(True), TypeError),
+            (np.float64(7.0), TypeError),
+            (2**64, cg.LimitExceededError),
+            (True, TypeError),
+        ]
+        for kind in (nx.Graph, nx.MultiDiGraph):
+            g = kind()
+            g.add_edge("a", "b")
+            for weight in ("weight", None):
+                with self.subTest(kind=kind.__name__, weight=weight):
+                    for default, expected in valid:
+                        s = cg.from_networkx(g, weight=weight, default_weight=default)
+                        self.assertEqual(s.edges(), [("a", "b", expected)])
+                    for bad, error in invalid:
+                        with self.assertRaises(error):
+                            cg.from_networkx(g, weight=weight, default_weight=bad)
+                    # A default that no edge uses is not checked.
+                    unused: Any = np.int64(-1)
+                    self.assertEqual(cg.from_networkx(kind(), weight=weight, default_weight=unused).edge_count, 0)
 
     def test_node_id_results_keep_their_identity(self) -> None:
         labels: dict[Any, str] = {1: Folded("A"), 2: Folded("a"), 3: "b"}
