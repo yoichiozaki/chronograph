@@ -529,9 +529,29 @@ function compareWithHead() {
   const from = S.view.version;
   const to = S.branches.get(S.branch);
   if (from === to) return setStatus("Select an older version first; the diff goes from it to the head.", true);
+  // Compute the comparison before changing the view, so that a failure leaves the view as it was.
+  const [old, current] = [S.commits.get(from), S.commits.get(to)];
+  let changes;
+  let byContent = false;
+  try {
+    changes = cg.diff(old.snapshot, current.snapshot);
+  } catch (e) {
+    if (!(e instanceof ChronographError && e.name === "LineageError")) return setStatus(`Cannot compare: ${describe(e)}`, true);
+    // Unrelated lineages (a branch started from a derived graph): compare the contents instead.
+    try {
+      changes = cg.call("diff_by_content", { old: old.snapshot, new: current.snapshot });
+      byContent = true;
+    } catch (inner) {
+      return setStatus(`These versions belong to unrelated lineages and cannot be compared by content either: ${describe(inner)}`, true);
+    }
+  }
+  S.diffs.set(`${from}->${to}`, changes);
   S.view = { version: to };
   S.compare = from;
   refreshView();
+  setStatus(byContent
+    ? `v${from} and v${to} belong to unrelated lineages, so the diff compares their contents.`
+    : `Showing the changes from v${from} to v${to}.`);
 }
 
 // ---------------------------------------------------------------- staging and committing
@@ -673,10 +693,10 @@ function model() {
   const directed = rec.directed;
   const nodes = new Map(data.nodes.map((n) => [n.id, { id: n.id, attrs: n.attrs, state: "" }]));
   const edges = new Map(data.edges.map((e) => [edgeKey(e.u, e.v, directed), { ...e, state: "", label: String(e.weight) }]));
-  if (S.compare) {
-    const key = `${S.compare}->${rec.version}`;
-    if (!S.diffs.has(key)) S.diffs.set(key, cg.diff(S.commits.get(S.compare).snapshot, rec.snapshot));
-    const d = S.diffs.get(key);
+  // The comparison was computed (and checked) by compareWithHead; drawing never calls the engine
+  // for it, so a redraw cannot fail on it.
+  const d = S.compare ? S.diffs.get(`${S.compare}->${rec.version}`) : undefined;
+  if (d) {
     for (const id of d.added_nodes) if (nodes.has(id)) nodes.get(id).state = "added";
     for (const id of d.removed_nodes) nodes.set(id, { id, attrs: {}, state: "removed" });
     for (const [u, v, w] of d.added_edges) { const e = edges.get(edgeKey(u, v, directed)); if (e) e.state = "added"; }
