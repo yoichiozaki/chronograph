@@ -5,10 +5,13 @@ is internally consistent."""
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import re
 import statistics
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
@@ -67,6 +70,29 @@ class ResilienceLab(unittest.TestCase):
 
     def test_runs_are_reproducible(self) -> None:
         self.assertEqual(comparable(lab.run(SMALL)), comparable(self.report))
+
+    def test_counts_must_be_positive(self) -> None:
+        from resilience_lab.__main__ import main
+
+        for option in ("--events", "--quarter-events", "--plan-events", "--check-every"):
+            name = option.removeprefix("--").replace("-", "_")
+            for bad in ("0", "-3"):
+                with self.subTest(option=option, value=bad):
+                    err = io.StringIO()
+                    with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as stopped:
+                        main(["--density", "0.1", "--events", "1", option, bad])
+                    self.assertEqual(stopped.exception.code, 2)
+                    self.assertIn(f"argument {option}: must be at least 1, got {bad}", err.getvalue())
+                    with self.assertRaisesRegex(ValueError, f"^{name} must be at least 1"):
+                        lab.Params(**{name: int(bad)})
+        # The lower valid boundary runs.
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "report.json"
+            ones = ["--events", "1", "--quarter-events", "1", "--plan-events", "1", "--check-every", "1"]
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main(["--density", "0.1", *ones, "--out", str(out)]), 0)
+            report = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual(report["meta"]["params"]["events"], 1)
 
     def test_reported_sample_sizes_are_the_ones_used(self) -> None:
         # Samples larger than the whole sample are capped at it for Python callers too, and the

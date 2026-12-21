@@ -68,7 +68,8 @@ class Candidate:
 class Params:
     """Parameters of a run. The quarterly assessments and the planner use the first
     ``quarter_events`` and ``plan_events`` events of the sample; both are capped at ``events``
-    on construction, so the parameters (and the report) state the counts actually used."""
+    on construction, so the parameters (and the report) state the counts actually used. The
+    event counts and ``check_every`` must be at least 1 (``ValueError``)."""
 
     seed: int = 7
     density: float = 1.0
@@ -80,8 +81,17 @@ class Params:
     top_events: int = 40
 
     def __post_init__(self) -> None:
+        for name in POSITIVE:
+            value = getattr(self, name)
+            if value < 1:
+                raise ValueError(f"{name} must be at least 1, got {value}")
         object.__setattr__(self, "quarter_events", min(self.quarter_events, self.events))
         object.__setattr__(self, "plan_events", min(self.plan_events, self.events))
+
+
+#: The parameters that must be at least 1: every assessment needs an event, and the
+#: recomputation interval divides the evaluation count.
+POSITIVE = ("events", "quarter_events", "plan_events", "check_every")
 
 
 def _percentile(values: list[int], q: float) -> float:
