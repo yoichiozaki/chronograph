@@ -80,6 +80,8 @@ pub(crate) fn record(weight: u64, attrs: Arc<Attrs>) -> Value {
 /// Weight and attributes of a record in canonical form, `None` for any other value. The
 /// attributes follow the rules of every attribute: none of them is null.
 pub(crate) fn decode_record(value: &Value) -> Option<(u64, Arc<Attrs>)> {
+    #[cfg(test)]
+    crate::graph::work::add(&crate::graph::work::RECORD_DECODES, 1);
     let Value::Map(map) = value else {
         return None;
     };
@@ -462,25 +464,47 @@ impl Snapshot {
         Ok(expand(u, v, self.is_directed(), &*self.edge_attrs(u, v)?))
     }
 
-    /// The parallel edge between `u` and `v` with `key` (`ParallelEdgeNotFound` if none).
+    /// The parallel edge between `u` and `v` with `key` (`ParallelEdgeNotFound` if none;
+    /// `NodeNotFound` for a missing endpoint). Decodes only that parallel edge's record.
     pub fn parallel_edge(&self, u: &str, v: &str, key: &str) -> Result<ParallelEdge> {
-        self.parallel_edges_between(u, v)?
-            .into_iter()
-            .find(|e| &*e.key == key)
-            .ok_or_else(|| Error::ParallelEdgeNotFound {
-                u: u.into(),
-                v: v.into(),
-                key: key.into(),
-            })
+        self.require_multi()?;
+        let (hu, hv) = (self.resolve(u)?, self.resolve(v)?);
+        let missing = || Error::ParallelEdgeNotFound {
+            u: u.into(),
+            v: v.into(),
+            key: key.into(),
+        };
+        // The edge's attributes are its parallel edges; an absent edge has none.
+        let records = self
+            .state()
+            .edge_attr_map(self.edge_key(hu, hv))
+            .ok_or_else(missing)?;
+        let (key, record) = records.get_key_value(key).ok_or_else(missing)?;
+        let (weight, attrs) = decode_record(record).ok_or_else(missing)?;
+        let (u, v) = if self.is_directed() || u <= v {
+            (u, v)
+        } else {
+            (v, u)
+        };
+        Ok(ParallelEdge {
+            u: u.into(),
+            v: v.into(),
+            key: key.clone(),
+            weight,
+            attrs,
+        })
     }
 
-    /// Number of parallel edges. `O(m)`.
+    /// Number of parallel edges, counted from the stored records without decoding or sorting
+    /// anything: `O(n + m)`.
     pub fn parallel_edge_count(&self) -> Result<usize> {
         self.require_multi()?;
         Ok(self
-            .edges_with_attrs()
+            .state()
+            .edge_attrs
             .iter()
-            .map(|(.., records)| records.len())
+            .flat_map(|(_, bucket)| bucket.iter().flat_map(|b| b.iter()))
+            .map(|(_, records)| records.len())
             .sum())
     }
 

@@ -632,6 +632,67 @@ fn transactions_merge_into_or_restore_the_pending_set() {
 }
 
 #[test]
+fn parallel_edge_reads_decode_and_sort_only_what_they_return() {
+    use crate::graph::work::{RECORD_DECODES, SORTED_NODE_LISTS, take};
+    let isolated: Vec<String> = (0..500).map(|i| format!("iso{i:03}")).collect();
+    let k = 100usize;
+    for directed in [true, false] {
+        let mut g = Graph::new_multi(directed);
+        g.add_nodes(["a", "b"]).unwrap();
+        g.add_nodes(&isolated).unwrap();
+        let empty = g.commit("isolated nodes");
+        take(&SORTED_NODE_LISTS);
+        assert_eq!(empty.parallel_edge_count().unwrap(), 0);
+        assert_eq!(take(&SORTED_NODE_LISTS), 0);
+        for i in 0..k {
+            let key = format!("k{i:03}");
+            let attrs = [("i", Value::Int(i as i64))];
+            g.add_parallel_edge("b", "a", Some(&key), i as u64, attrs)
+                .unwrap();
+        }
+        let s = g.commit("keys");
+        take(&RECORD_DECODES);
+        assert_eq!(s.parallel_edge_count().unwrap(), k);
+        let e = s.parallel_edge("b", "a", "k042").unwrap();
+        assert_eq!((take(&RECORD_DECODES), take(&SORTED_NODE_LISTS)), (1, 0));
+        let (u, v) = if directed { ("b", "a") } else { ("a", "b") };
+        assert_eq!((&*e.u, &*e.v, &*e.key, e.weight), (u, v, "k042", 42));
+        assert_eq!(e.attrs.get("i"), Some(&Value::Int(42)));
+        assert_eq!(s.parallel_edge("a", "b", "k042").is_ok(), !directed);
+        let not_found = |key: &str| Error::ParallelEdgeNotFound {
+            u: "b".into(),
+            v: "a".into(),
+            key: key.into(),
+        };
+        assert_eq!(
+            s.parallel_edge("b", "a", "absent"),
+            Err(not_found("absent"))
+        );
+        assert_eq!(
+            s.parallel_edge("b", "zz", "k000"),
+            Err(Error::NodeNotFound("zz".into()))
+        );
+        // Counts agree with the full listing after removal, merge, time travel and decoding.
+        let count = |s: &Snapshot| {
+            let n = s.parallel_edge_count().unwrap();
+            assert_eq!(n, s.parallel_edges().unwrap().len());
+            n
+        };
+        let mut w = s.branch();
+        w.remove_node("a").unwrap();
+        assert_eq!(count(&w.commit("removed")), 0);
+        let (mut x, mut y) = (s.branch(), s.branch());
+        x.add_parallel_edge("a", "b", Some("x"), 1, Vec::<(&str, Value)>::new())
+            .unwrap();
+        y.remove_parallel_edge("b", "a", "k000").unwrap();
+        let merged = merge(&x.commit("x"), &y.commit("y"), "merged").unwrap();
+        assert_eq!(count(&merged), k);
+        assert_eq!(count(&merged.parent().unwrap()), k + 1);
+        assert_eq!(count(&Snapshot::from_bytes(&merged.to_bytes()).unwrap()), k);
+    }
+}
+
+#[test]
 fn node_batches_report_the_first_invalid_id_in_input_order() {
     let mut g = Graph::directed();
     g.add_node("x").unwrap();

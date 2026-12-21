@@ -255,6 +255,10 @@ pub(crate) mod work {
         pub(crate) static DENSE_NODE_SLOTS: Cell<usize> = const { Cell::new(0) };
         /// Pending-change entries a transaction moved into its workspace's pending set.
         pub(crate) static PENDING_ENTRIES_MOVED: Cell<usize> = const { Cell::new(0) };
+        /// Sorted node lists built for reads (`Snapshot::sorted_handles`).
+        pub(crate) static SORTED_NODE_LISTS: Cell<usize> = const { Cell::new(0) };
+        /// Parallel-edge records decoded.
+        pub(crate) static RECORD_DECODES: Cell<usize> = const { Cell::new(0) };
     }
 
     pub(crate) fn add(counter: &'static LocalKey<Cell<usize>>, n: usize) {
@@ -2450,6 +2454,8 @@ impl Snapshot {
     }
 
     pub(crate) fn sorted_handles(&self, names: &NamesView) -> Vec<Handle> {
+        #[cfg(test)]
+        work::add(&work::SORTED_NODE_LISTS, 1);
         let mut hs: Vec<Handle> = self
             .inner
             .state
