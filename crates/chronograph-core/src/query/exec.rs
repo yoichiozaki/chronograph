@@ -1274,8 +1274,9 @@ struct Matcher<'c, 'a, 'q> {
     cx: &'c Cx<'a>,
     plan: &'c ClausePlan<'q>,
     out: Vec<Row>,
-    /// Edges bound in this clause (relationship uniqueness).
-    used: Vec<(u32, u32)>,
+    /// Edges bound in this clause so far, the edges of the variable-length trail being
+    /// extended included (relationship uniqueness): `O(1)` to test, add and remove.
+    used: HashSet<(u32, u32)>,
 }
 
 impl Matcher<'_, '_, '_> {
@@ -1424,10 +1425,10 @@ impl Matcher<'_, '_, '_> {
                         let Some(previous) = Self::bind(row, rel_slot, V::Edge(tail, head)) else {
                             continue;
                         };
-                        self.used.push((tail, head));
+                        self.used.insert((tail, head));
                         let node_slot = self.slot(&pat.var);
                         let outcome = self.try_node(i, pat, node_slot, next, row);
-                        self.used.pop();
+                        self.used.remove(&(tail, head));
                         if let (Some(s), None) = (rel_slot, previous) {
                             row[s] = None;
                         }
@@ -1490,16 +1491,25 @@ impl Matcher<'_, '_, '_> {
         let node_slot = self.slot(&pat.var);
         // (node, its neighbors, next neighbor to try)
         let mut stack: Vec<Frame> = Vec::new();
+        // The trail being extended. Its edges are in `self.used` too while they are on it, so
+        // that testing an edge against both the trail and the rest of the clause is `O(1)`, and
+        // the steps after this one see them without a copy.
         let mut path: Vec<(u32, u32)> = Vec::new();
         let visit = |me: &mut Self, path: &[(u32, u32)], end: u32, row: &mut Row| -> Result<()> {
-            let edges = V::List(path.iter().map(|&(a, b)| V::Edge(a, b)).collect());
-            let Some(previous) = Self::bind(row, rel_slot, edges) else {
-                return Ok(());
+            // Only a relationship variable needs the trail as a value.
+            let previous = match rel_slot {
+                Some(_) => {
+                    #[cfg(test)]
+                    tests::count_materialized(path.len());
+                    let edges = V::List(path.iter().map(|&(a, b)| V::Edge(a, b)).collect());
+                    let Some(previous) = Self::bind(row, rel_slot, edges) else {
+                        return Ok(());
+                    };
+                    previous
+                }
+                None => None,
             };
-            let mark = me.used.len();
-            me.used.extend_from_slice(path);
             let outcome = me.try_node(i, pat, node_slot, end, row);
-            me.used.truncate(mark);
             if let (Some(s), None) = (rel_slot, previous) {
                 row[s] = None;
             }
@@ -1516,18 +1526,18 @@ impl Matcher<'_, '_, '_> {
             let (_, ref neighbors, ref mut k) = *top;
             if *k == neighbors.len() {
                 stack.pop();
-                path.pop();
+                if let Some(edge) = path.pop() {
+                    self.used.remove(&edge);
+                }
                 continue;
             }
             let (next, edge) = neighbors[*k];
             *k += 1;
-            if path.contains(&edge)
-                || self.used.contains(&edge)
-                || !self.edge_fits(rel, edge.0, edge.1, row)?
-            {
+            if self.used.contains(&edge) || !self.edge_fits(rel, edge.0, edge.1, row)? {
                 continue;
             }
             path.push(edge);
+            self.used.insert(edge);
             let len = path.len() as u64;
             if len >= min {
                 visit(self, &path, next, row)?;
@@ -1537,6 +1547,7 @@ impl Matcher<'_, '_, '_> {
                 stack.push((next, around, 0));
             } else {
                 path.pop();
+                self.used.remove(&edge);
             }
         }
         Ok(())
@@ -1696,7 +1707,7 @@ pub(crate) fn run(
             cx: &cx,
             plan: &plan,
             out: Vec::new(),
-            used: Vec::new(),
+            used: HashSet::new(),
         };
         for mut row in rows {
             if matcher.holds(&plan.before, &row)? {
@@ -1922,4 +1933,47 @@ fn project(cx: &Cx<'_>, q: &Query, names: &[String], rows: Vec<Row>) -> Result<Q
         .map(|(values, _)| values.iter().map(|v| cx.to_value(v)).collect())
         .collect();
     Ok(QueryResult { columns, rows })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::collections::BTreeMap;
+
+    use crate::graph::Graph;
+
+    thread_local! {
+        static MATERIALIZED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Counts the trail edges copied into relationship values.
+    pub(super) fn count_materialized(edges: usize) {
+        MATERIALIZED.with(|m| m.set(m.get() + edges));
+    }
+
+    #[test]
+    fn anonymous_trails_copy_no_prefix() {
+        let n = 300;
+        let ids: Vec<String> = (0..=n).map(|i| format!("v{i:04}")).collect();
+        let mut g = Graph::directed();
+        g.add_nodes(&ids).unwrap();
+        for pair in ids.windows(2) {
+            g.add_edge(&pair[0], &pair[1], 1).unwrap();
+        }
+        let snap = g.commit("chain");
+        let run = |text: String| {
+            MATERIALIZED.with(|m| m.set(0));
+            let rows = crate::query::query(&snap, &text, &BTreeMap::new())
+                .unwrap()
+                .rows
+                .len();
+            (rows, MATERIALIZED.with(Cell::get))
+        };
+        // n trails, one per length; an anonymous pattern needs none of them as a value.
+        let anonymous = format!("MATCH (s)-[*1..{n}]->(t) WHERE id(s) = 'v0000' RETURN t");
+        assert_eq!(run(anonymous), (n, 0));
+        // A relationship variable needs each trail: 1 + 2 + ... + n edges.
+        let named = format!("MATCH (s)-[p*1..{n}]->(t) WHERE id(s) = 'v0000' RETURN t");
+        assert_eq!(run(named), (n, n * (n + 1) / 2));
+    }
 }

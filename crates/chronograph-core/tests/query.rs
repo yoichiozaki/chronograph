@@ -171,6 +171,81 @@ fn variable_length_patterns_enumerate_trails() {
     }
 }
 
+/// Every trail of `lo..=hi` arcs from `start` avoiding the edges in `used`, as its end node and
+/// edge keys.
+fn trails(
+    snap: &Snapshot,
+    start: &str,
+    lo: usize,
+    hi: usize,
+    used: &[(String, String)],
+) -> Vec<(String, Vec<(String, String)>)> {
+    fn walk(
+        snap: &Snapshot,
+        arcs: &[(String, String, u64)],
+        at: &str,
+        (lo, hi): (usize, usize),
+        used: &mut Vec<(String, String)>,
+        fixed: usize,
+        out: &mut Vec<(String, Vec<(String, String)>)>,
+    ) {
+        let len = used.len() - fixed;
+        if len >= lo {
+            out.push((at.to_string(), used[fixed..].to_vec()));
+        }
+        if len == hi {
+            return;
+        }
+        for (a, b, _) in arcs {
+            let key = edge_key(snap, a, b);
+            if a == at && !used.contains(&key) {
+                used.push(key);
+                walk(snap, arcs, b, (lo, hi), used, fixed, out);
+                used.pop();
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut used = used.to_vec();
+    let fixed = used.len();
+    walk(
+        snap,
+        &arcs(snap),
+        start,
+        (lo, hi),
+        &mut used,
+        fixed,
+        &mut out,
+    );
+    out
+}
+
+#[test]
+fn consecutive_variable_length_steps_share_no_edge() {
+    for seed in 0..60 {
+        let snap = random_graph(600 + seed);
+        let got = run(
+            &snap,
+            "MATCH (s)-[*1..2]->(m)-[*0..2]->(t) WHERE id(s) = 'n0' RETURN count(*)",
+        );
+        let mut expected = 0;
+        for (m, first) in trails(&snap, "n0", 1, 2, &[]) {
+            expected += trails(&snap, &m, 0, 2, &first).len();
+        }
+        assert_eq!(got.rows, [vec![Value::Int(expected as i64)]], "seed {seed}");
+        // A cycle back to the start may not reuse an edge either.
+        let back = run(
+            &snap,
+            "MATCH (s)-[*1..3]->(s) WHERE id(s) = 'n0' RETURN count(*)",
+        );
+        let cycles = trails(&snap, "n0", 1, 3, &[])
+            .into_iter()
+            .filter(|(end, _)| end == "n0")
+            .count();
+        assert_eq!(back.rows, [vec![Value::Int(cycles as i64)]], "seed {seed}");
+    }
+}
+
 #[test]
 fn aggregation_groups_like_brute_force() {
     for seed in 0..60 {

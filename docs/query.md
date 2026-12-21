@@ -157,4 +157,6 @@ empty snapshot is valid; type errors and overflow are found when a row reaches t
 Evaluation enumerates matches depth first from each candidate start node over the snapshot's
 cached adjacency, so cost grows with the number of partial matches: anchor patterns with
 selective labels, properties or `WHERE` conditions on early variables, and bound variable-length
-patterns.
+patterns. Extending a variable-length trail by one edge takes constant time; a relationship
+variable on it (`[p*1..5]`) also copies the trail into `p` at every match, so leave it out when
+only the end nodes matter.
