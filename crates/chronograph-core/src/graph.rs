@@ -57,26 +57,36 @@ enum NeighborOrder {
 /// Position (in input order) of the first key equal to an earlier key, if any. Sorting instead
 /// of hashing keeps this linear (radix sort) with no input-dependent hash collisions.
 fn first_duplicate(keys: impl Iterator<Item = (Handle, Handle)>) -> Option<usize> {
-    let mut tagged: Vec<(u64, u32)> = keys
-        .enumerate()
-        .map(|(i, (a, b))| ((u64::from(a) << 32) | u64::from(b), i as u32))
-        .collect();
+    let mut tagged = tag_positions(keys.enumerate());
     radix_sort(&mut tagged);
-    tagged
+    earliest_repeat(&tagged)
+}
+
+/// Each key packed into a `u64`, tagged with its input position. Positions are full `usize`s:
+/// a batch can hold more than 2^32 edges.
+fn tag_positions(keys: impl Iterator<Item = (usize, (Handle, Handle))>) -> Vec<(u64, usize)> {
+    keys.map(|(i, (a, b))| ((u64::from(a) << 32) | u64::from(b), i))
+        .collect()
+}
+
+/// The position of the earliest repeat in tagged keys sorted by key, with equal keys in
+/// position order.
+fn earliest_repeat(sorted: &[(u64, usize)]) -> Option<usize> {
+    sorted
         .windows(2)
         .filter(|w| w[0].0 == w[1].0)
-        .map(|w| w[1].1 as usize)
+        .map(|w| w[1].1)
         .min()
 }
 
 /// Stable LSD radix sort by the `u64` key (16-bit digits; digits equal across all keys are
 /// skipped). Small inputs use a comparison sort. Equal keys keep their input order.
-fn radix_sort(items: &mut Vec<(u64, u32)>) {
+fn radix_sort(items: &mut Vec<(u64, usize)>) {
     if items.len() < 4096 {
         items.sort_unstable();
         return;
     }
-    let mut buffer = vec![(0u64, 0u32); items.len()];
+    let mut buffer = vec![(0u64, 0usize); items.len()];
     let (mut low, mut high) = (u64::MAX, 0u64);
     for &(k, _) in items.iter() {
         low &= k;
@@ -2647,7 +2657,7 @@ pub struct SharingReport {
 
 #[cfg(test)]
 mod batch_tests {
-    use super::{first_duplicate, radix_sort};
+    use super::{earliest_repeat, first_duplicate, radix_sort, tag_positions};
 
     #[test]
     fn radix_sort_matches_a_stable_comparison_sort() {
@@ -2664,11 +2674,30 @@ mod batch_tests {
             (20_000, 0xFFFF_0000_FFFF),
             (9_000, 0xFF),
         ] {
-            let mut items: Vec<(u64, u32)> = (0..n).map(|i| (next() & mask, i as u32)).collect();
+            let mut items: Vec<(u64, usize)> = (0..n).map(|i| (next() & mask, i)).collect();
             let mut expected = items.clone();
             expected.sort_by_key(|&(k, _)| k); // stable: equal keys keep input order
             radix_sort(&mut items);
             assert_eq!(items, expected, "n = {n}");
+        }
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn duplicate_positions_beyond_32_bits_are_kept() {
+        // Sparse positions of a batch of more than 2^32 pairs: (0, 1) at 1 and again at 2^32,
+        // where a 32-bit position would wrap to 0, the position of the distinct pair (0, 0).
+        let far = 1usize << 32;
+        for filler in [0usize, 5_000] {
+            // With enough other keys the radix sort runs instead of the comparison sort.
+            let others = (0..filler).map(|i| (2 + i, (1, i as u32)));
+            let keys = [(0, (0, 0)), (1, (0, 1))]
+                .into_iter()
+                .chain(others)
+                .chain([(far, (0, 1)), (far + 1, (0, 0))]);
+            let mut tagged = tag_positions(keys);
+            radix_sort(&mut tagged);
+            assert_eq!(earliest_repeat(&tagged), Some(far), "{filler} other keys");
         }
     }
 
