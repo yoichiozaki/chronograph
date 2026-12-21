@@ -106,6 +106,7 @@ class Run:
                 )
                 if schema >= 2:
                     r["scenario_digest"] = f"{cohort}-{i:04d}"
+                    r.update(materialized_changes=1 + i, materialized_verified=True)
                 if family == "retain":
                     del r["drop_ns"]
                 if kind == "sssp":
@@ -267,6 +268,39 @@ class Verification(ReportTestCase):
 
 
 C_DOC = "smoke-sssp-ring-stream-C-rep0"
+
+
+class Materialization(ReportTestCase):
+    @staticmethod
+    def historical(run: Run) -> Run:
+        for r in run.records():
+            del r["materialized_changes"], r["materialized_verified"]
+        return run
+
+    def test_matched_materialization_is_described(self) -> None:
+        text = self.report(Run())
+        self.assertIn(bench_report.MATERIALIZE_TEXT, text)
+        self.assertNotIn("Not matched across methods", text)
+        self.assertNotIn("Not a like-for-like total", text)
+
+    def test_historical_materialization_is_labelled(self) -> None:
+        for run in (Run(schema=1), self.historical(Run())):
+            text = self.report(run)
+            self.assertNotIn(bench_report.MATERIALIZE_TEXT, text)
+            self.assertIn("**Not matched across methods in this run**", text)
+            self.assertIn("Not a like-for-like total", text)
+
+    def test_unverified_materialization_is_refused(self) -> None:
+        run = Run()
+        run.records(C_DOC)[1]["materialized_verified"] = False
+        self.assertRefused(run, "1 records whose materialized changes were not compared with the oracle")
+
+    def test_mixed_harness_versions_are_refused(self) -> None:
+        run = Run()
+        for c in run.docs[C_DOC]["cohorts"]:
+            for r in c["records"]:
+                del r["materialized_changes"]
+        self.assertRefused(run, "raw data of two harness versions")
 
 
 class RetainedMemory(ReportTestCase):
@@ -450,6 +484,14 @@ class Compare(ReportTestCase):
         self.assertEqual(code, 0, err)
         text = (self.dir / "compare.md").read_text(encoding="utf-8")
         self.assertIn("| sssp | C | 2 | 0.5", text)
+        # The schema-1 run did different materialization work per method: no workflow totals.
+        self.assertIn("Complete repeated workflow: not compared", text)
+        self.assertNotIn("| A/C before → after |", text)
+        code, err = self.compare(Run(), Run())
+        self.assertEqual(code, 0, err)
+        text = (self.dir / "compare.md").read_text(encoding="utf-8")
+        self.assertIn("Complete repeated workflow (stream family), median total ms before → after:", text)
+        self.assertIn("| A/C before → after |", text)
         code, err = self.compare(Run(schema=1), Run())
         self.assertIn("generator differs", err)
 

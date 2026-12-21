@@ -27,7 +27,8 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use chronograph_core::{
-    Components, ConnectivityOptions, Graph, ShortestPaths, Snapshot, SsspOptions, UpdatePolicy,
+    Components, ConnectivityOptions, DistanceChange, Graph, ShortestPaths, Snapshot, SsspOptions,
+    UpdatePolicy,
 };
 use serde_json::{Value, json};
 
@@ -263,6 +264,66 @@ struct Setup {
     oracle: Oracle,
     names: Named,
     probes: Vec<u32>,
+    /// Canonical component label (smallest member index) of every vertex of the base version,
+    /// from the oracle (connectivity only): what the connectivity materialization compares with.
+    base_components: Vec<u32>,
+}
+
+/// The output of the timed materialization phase, the same observable result for every method:
+/// the vertices whose shortest-path distance, or whose canonical component label (smallest member
+/// index), differs from the base version, with the base and the scenario value, in vertex order
+/// (`None` = unreachable). It is compared with the oracle and dropped outside the timed blocks.
+#[derive(Debug, PartialEq)]
+enum Materialized {
+    /// Method A's distance changes.
+    Distances(Vec<(u32, Option<u64>, Option<u64>)>),
+    /// `ShortestPaths::diff` of the base and the scenario index (by node ID, `u128` costs).
+    PathDiff(Vec<DistanceChange>),
+    /// Component label changes (every method).
+    Components(Vec<(u32, u32, u32)>),
+}
+
+impl Materialized {
+    fn len(&self) -> usize {
+        match self {
+            Materialized::Distances(v) => v.len(),
+            Materialized::PathDiff(v) => v.len(),
+            Materialized::Components(v) => v.len(),
+        }
+    }
+
+    /// The changes in method A's representation, for comparison with the oracle.
+    fn normalized(self) -> Materialized {
+        match self {
+            Materialized::PathDiff(v) => Materialized::Distances(
+                v.into_iter()
+                    .map(|(node, old, new)| {
+                        let to_u64 = |d: Option<u128>| {
+                            d.map(|d| u64::try_from(d).unwrap_or(UNREACHABLE - 1))
+                        };
+                        (node_index(&node), to_u64(old), to_u64(new))
+                    })
+                    .collect(),
+            ),
+            other => other,
+        }
+    }
+}
+
+/// Index of a generated node ID (`v` followed by the zero-padded index; every profile has at
+/// most 10^7 vertices, so ID order is index order).
+fn node_index(name: &str) -> u32 {
+    name[1..].parse().expect("generated node IDs")
+}
+
+/// Canonical label changes from per-vertex labels (each the smallest index of its component).
+fn label_changes(base: &[u32], labels: impl Iterator<Item = (u32, u32)>) -> Vec<(u32, u32, u32)> {
+    let mut out: Vec<(u32, u32, u32)> = labels
+        .filter(|&(v, label)| base[v as usize] != label)
+        .map(|(v, label)| (v, base[v as usize], label))
+        .collect();
+    out.sort_unstable();
+    out
 }
 
 enum Base {
@@ -362,12 +423,13 @@ enum Live {
 struct Outcome {
     live: Live,
     record: serde_json::Map<String, Value>,
+    materialized: Materialized,
 }
 
 fn run_scenario(a: &Args, s: &Setup, base: &Base, sc: &Scenario) -> Outcome {
     let mut rec = serde_json::Map::new();
     let source = s.graph.source;
-    let (branch_ns, edit_ns, commit_ns, index_ns, probe_ns, mat_ns, live);
+    let (branch_ns, edit_ns, commit_ns, index_ns, probe_ns, mat_ns, live, materialized);
     match base {
         Base::A {
             conv,
@@ -403,15 +465,23 @@ fn run_scenario(a: &Args, s: &Setup, base: &Base, sc: &Scenario) -> Outcome {
             black_box(acc);
             probe_ns = ns(t);
             let t = Instant::now();
-            let changed = match a.kind {
-                Kind::Sssp => dist.iter().zip(base_dist).filter(|(x, y)| x != y).count(),
-                Kind::Conn => labels
-                    .iter()
-                    .zip(base_labels)
-                    .filter(|(x, y)| x != y)
-                    .count(),
+            let reach = |d: u64| (d != UNREACHABLE).then_some(d);
+            materialized = match a.kind {
+                Kind::Sssp => Materialized::Distances(
+                    dist.iter()
+                        .zip(base_dist)
+                        .enumerate()
+                        .filter(|(_, (x, y))| x != y)
+                        .map(|(v, (&x, &y))| (v as u32, reach(y), reach(x)))
+                        .collect(),
+                ),
+                // BFS labels are canonical: every component is labelled by its smallest index.
+                Kind::Conn => Materialized::Components(label_changes(
+                    base_labels,
+                    labels.iter().enumerate().map(|(v, &l)| (v as u32, l)),
+                )),
             };
-            black_box(changed);
+            black_box(materialized.len());
             mat_ns = ns(t);
             live = Live::A {
                 _adjacency: c,
@@ -468,12 +538,22 @@ fn run_scenario(a: &Args, s: &Setup, base: &Base, sc: &Scenario) -> Outcome {
             black_box(acc);
             probe_ns = ns(t);
             let t = Instant::now();
-            let changed = match (&paths, &comps) {
-                (Some(pp), _) => pp.diff(base_paths.as_ref().unwrap()).unwrap().len(),
-                (_, Some(cc)) => cc.component_count(),
+            materialized = match (&paths, &comps) {
+                (Some(pp), _) => {
+                    Materialized::PathDiff(base_paths.as_ref().unwrap().diff(pp).unwrap())
+                }
+                // Components are sorted and ordered by their smallest ID, which is the canonical
+                // label of every member (IDs order like their indices).
+                (_, Some(cc)) => Materialized::Components(label_changes(
+                    &s.base_components,
+                    cc.components().iter().flat_map(|members| {
+                        let label = node_index(&members[0]);
+                        members.iter().map(move |m| (node_index(m), label))
+                    }),
+                )),
                 _ => unreachable!(),
             };
-            black_box(changed);
+            black_box(materialized.len());
             mat_ns = ns(t);
             if let Some(pp) = &paths {
                 let st = pp.stats();
@@ -515,10 +595,17 @@ fn run_scenario(a: &Args, s: &Setup, base: &Base, sc: &Scenario) -> Outcome {
     }
     rec.insert("edits".into(), json!(sc.edits().count()));
     rec.insert("commits".into(), json!(sc.commits.len()));
-    Outcome { live, record: rec }
+    rec.insert("materialized_changes".into(), json!(materialized.len()));
+    Outcome {
+        live,
+        record: rec,
+        materialized,
+    }
 }
 
-/// Compares a scenario result with the oracle (outside timed blocks).
+/// Compares a scenario result and its materialized changes with the oracle (outside timed
+/// blocks); any difference counts as a mismatch.
+#[allow(clippy::too_many_arguments)]
 fn verify(
     a: &Args,
     s: &Setup,
@@ -526,10 +613,12 @@ fn verify(
     idx: usize,
     live: &Live,
     base_oracle: &[u64],
+    materialized: Materialized,
     rec: &mut serde_json::Map<String, Value>,
 ) {
     let check = verify_indices(s.graph.n, a.verify, a.seed, idx);
     let mut mismatches = 0u64;
+    let full = a.verify != Verify::None;
     match a.kind {
         Kind::Sssp => {
             let expect = s.oracle.distances(sc, s.graph.source);
@@ -561,6 +650,20 @@ fn verify(
                 };
                 mismatches += (got != want) as u64;
             }
+            if full {
+                let reach = |d: u64| (d != UNREACHABLE).then_some(d);
+                let want: Vec<_> = expect
+                    .iter()
+                    .zip(base_oracle)
+                    .enumerate()
+                    .filter(|(_, (x, y))| x != y)
+                    .map(|(v, (&x, &y))| (v as u32, reach(y), reach(x)))
+                    .collect();
+                match materialized.normalized() {
+                    Materialized::Distances(got) => mismatches += (got != want) as u64,
+                    _ => unreachable!(),
+                }
+            }
         }
         Kind::Conn => {
             let (reps, count) = s.oracle.components(sc);
@@ -581,10 +684,21 @@ fn verify(
                 }
                 _ => unreachable!(),
             }
+            if full {
+                let want = label_changes(
+                    &s.base_components,
+                    reps.iter().enumerate().map(|(v, &r)| (v as u32, r)),
+                );
+                match materialized {
+                    Materialized::Components(got) => mismatches += (got != want) as u64,
+                    _ => unreachable!(),
+                }
+            }
             rec.insert("components".into(), json!(count));
         }
     }
     rec.insert("verified_vertices".into(), json!(check.len()));
+    rec.insert("materialized_verified".into(), json!(full));
     rec.insert("mismatches".into(), json!(mismatches));
 }
 
@@ -691,13 +805,17 @@ fn run(a: &Args) -> Value {
         })
         .collect();
     let reachable = tree.dist.iter().filter(|d| d.is_some()).count();
-    let setup_data = Setup {
+    let mut setup_data = Setup {
         oracle: Oracle::new(&graph),
         names: Named::new(graph.n),
         probes: probes(graph.n, a.seed),
+        base_components: Vec::new(),
         graph,
     };
     let generation_ns = ns(t);
+    if a.kind == Kind::Conn {
+        setup_data.base_components = setup_data.oracle.components(&Scenario::default()).0;
+    }
     let plan_digest = workload::plan_digest(&setup_data.graph, &setup_data.probes, &plans);
     let base_oracle = match a.kind {
         Kind::Sssp => setup_data
@@ -720,8 +838,21 @@ fn run(a: &Args) -> Value {
             if a.family == Family::Retain && i >= retain_cap {
                 break;
             }
-            let Outcome { live, mut record } = run_scenario(a, &setup_data, &base, sc);
-            verify(a, &setup_data, sc, i, &live, &base_oracle, &mut record);
+            let Outcome {
+                live,
+                mut record,
+                materialized,
+            } = run_scenario(a, &setup_data, &base, sc);
+            verify(
+                a,
+                &setup_data,
+                sc,
+                i,
+                &live,
+                &base_oracle,
+                materialized,
+                &mut record,
+            );
             record.insert("scenario_digest".into(), json!(sc.digest()));
             record.insert("edits_requested".into(), json!(sc.requested));
             // Requested edits the generator found no candidate for (infeasible under gen-v2).
@@ -1015,5 +1146,100 @@ mod tests {
             digest
         );
         assert_ne!(&smoke_run(&["--cohorts", "local"])["plan_digest"], digest);
+    }
+
+    /// Materialized changes of methods A, B and C for one scenario (normalized to A's form),
+    /// each with the mismatches its verification found.
+    fn materialize_all(kind: &str, graph: BaseGraph, sc: &Scenario) -> Vec<(Materialized, u64)> {
+        let mut s = Setup {
+            oracle: Oracle::new(&graph),
+            names: Named::new(graph.n),
+            probes: probes(graph.n, 1),
+            base_components: Vec::new(),
+            graph,
+        };
+        if kind == "conn" {
+            s.base_components = s.oracle.components(&Scenario::default()).0;
+        }
+        let base_oracle = s.oracle.distances(&Scenario::default(), s.graph.source);
+        ["A", "B", "C"]
+            .iter()
+            .map(|m| {
+                let a = args(&["run", "--kind", kind, "--method", m]).unwrap();
+                let (base, _) = build_base(&a, &s);
+                let out = run_scenario(&a, &s, &base, sc);
+                assert_eq!(out.record["materialized_changes"], out.materialized.len());
+                let mut rec = out.record;
+                let got = out.materialized.normalized();
+                let copy = match &got {
+                    Materialized::Distances(v) => Materialized::Distances(v.clone()),
+                    Materialized::Components(v) => Materialized::Components(v.clone()),
+                    Materialized::PathDiff(_) => unreachable!(),
+                };
+                verify(&a, &s, sc, 0, &out.live, &base_oracle, copy, &mut rec);
+                assert_eq!(rec["materialized_verified"], true);
+                (got, rec["mismatches"].as_u64().unwrap())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_method_materializes_the_same_changes() {
+        let _serial = serial();
+        // Directed, source 0: 2 improves, 4 and 5 become unreachable, 6 becomes reachable,
+        // 1 and 3 keep their distance.
+        let graph = BaseGraph {
+            n: 7,
+            directed: true,
+            source: 0,
+            edges: vec![(0, 1, 5), (1, 2, 1), (0, 3, 2), (3, 4, 2), (4, 5, 1)],
+        };
+        let sc = Scenario {
+            commits: vec![
+                vec![Edit::Add(0, 2, 1), Edit::Remove(3, 4)],
+                vec![Edit::Add(3, 6, 3)],
+            ],
+            requested: 3,
+        };
+        let want = Materialized::Distances(vec![
+            (2, Some(6), Some(1)),
+            (4, Some(4), None),
+            (5, Some(5), None),
+            (6, None, Some(5)),
+        ]);
+        for (got, mismatches) in materialize_all("sssp", graph, &sc) {
+            assert_eq!((&got, mismatches), (&want, 0));
+        }
+        // Undirected: {0,1,2} and {3,4} merge, {5,6,7} splits into {5} and {6,7}, {8} stays.
+        let graph = BaseGraph {
+            n: 9,
+            directed: false,
+            source: 0,
+            edges: vec![(0, 1, 1), (1, 2, 1), (3, 4, 1), (5, 6, 1), (6, 7, 1)],
+        };
+        let sc = Scenario {
+            commits: vec![vec![Edit::Add(2, 3, 1), Edit::Remove(5, 6)]],
+            requested: 2,
+        };
+        let want = Materialized::Components(vec![(3, 3, 0), (4, 3, 0), (6, 5, 6), (7, 5, 6)]);
+        for (got, mismatches) in materialize_all("conn", graph.clone(), &sc) {
+            assert_eq!((&got, mismatches), (&want, 0));
+        }
+        // A wrong materialization is a mismatch even when every probed vertex agrees.
+        let a = args(&["run", "--kind", "conn", "--method", "A"]).unwrap();
+        let mut s = Setup {
+            oracle: Oracle::new(&graph),
+            names: Named::new(graph.n),
+            probes: probes(graph.n, 1),
+            base_components: Vec::new(),
+            graph,
+        };
+        s.base_components = s.oracle.components(&Scenario::default()).0;
+        let (base, _) = build_base(&a, &s);
+        let out = run_scenario(&a, &s, &base, &sc);
+        let mut rec = out.record;
+        let wrong = Materialized::Components(vec![(3, 3, 0), (4, 3, 0)]);
+        verify(&a, &s, &sc, 0, &out.live, &[], wrong, &mut rec);
+        assert_eq!(rec["mismatches"], 1);
     }
 }

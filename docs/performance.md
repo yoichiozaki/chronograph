@@ -59,7 +59,7 @@ independent oracle (0 mismatches).
    within ±5% of the default-policy run. Over the whole workflow (setup plus all six cohorts), C with
    the dynamic policy finishes 3.7–13.8× faster than A on `ring`, `grid`, `components` and `hub`
    (1.54× on `chain`; 2.1–8.2× and 1.45× with the default policy) and 6.7–21× for connectivity
-   (4.0–5.7×).
+   (4.0–5.7×). These workflow totals predate matched materialization (see item 5).
 4. **Retention.** With all 100 siblings of a cohort alive, one sibling costs 99.6–734.6 KiB of live
    heap for C versus 6.0–6.1 MiB for an adjacency copy (88–98% less; both figures include about
    2–3 KB of the harness's own records per sibling, see [memory](#methodology)); peak RSS 74–155 MiB
@@ -73,7 +73,13 @@ independent oracle (0 mismatches).
    Including that one-time setup and all six cohorts (600 scenarios, adverse ones included), C
    finishes 2.1–8.2× faster than A on `ring`, `grid`, `hub` and `components` and 1.45× on `chain`
    (1.02× in 0.1); it recovers its extra setup after 5–11 scenarios (15–22, and 218 on `chain`, in
-   0.1).
+   0.1). These totals were measured before every method materialized the same output (see the
+   timed phases in the [methodology](#methodology)), so they are not like-for-like in either
+   direction: in shortest paths B and C built the full list of changed distances (up to 2.1 ms per
+   scenario on `ring`) while A only counted them (about 27 µs); in connectivity A compared all its
+   labels (about 14 µs) while B and C read only the component count, and listing every changed
+   component label will cost B and C a pass over all components that these totals do not include.
+   No run with matched materialization has been published yet.
 6. **Python, end to end.** Through the installed wheel on the same plans (ring), a branch plus
    probes costs 10.5 ms with a fresh index (B) and 0.14–0.15 ms incrementally (C: local edits, and
    with the dynamic policy also deletions), against 443–461 ms for `networkx` 3.7 (`graph.copy()`
@@ -157,9 +163,15 @@ ranges show them.
   build; **C** persistent branch + incremental `at()` (with true rebuilds where required); **D**
   NetworkX (Python end-to-end only).
 - **Timed phases per scenario**: branch (A: deep copy), edits, commit(s), index (Dijkstra / build /
-  `at`), 64 probe queries, materialization (full distance diff against the baseline: A compares
-  arrays, B/C call `Paths.diff`), drop. *branch→probe* = branch + edits + commits + index + probes.
-  Timed blocks contain no I/O; results are consumed through `black_box`.
+  `at`), 64 probe queries, materialization, drop. *branch→probe* = branch + edits + commits + index +
+  probes. Materialization produces the same list for every method: each vertex whose distance (or
+  canonical component label, the smallest member index) differs from the base version, with both
+  values (A scans its arrays, B and C call `ShortestPaths::diff` or list `Components::components()`);
+  with verification on, the list is compared with the oracle outside the timed blocks. The published
+  runs below predate this: there A only counted the changed distances or labels, B and C built the
+  shortest-path diff but only read the component count, so their materialize column and complete-
+  workflow totals are labelled as not matched (branch→probe is unaffected). Timed blocks contain no
+  I/O; results are consumed through `black_box`.
 - **Verification**: every scenario of smoke and standard is compared on **all vertices** (unreachable
   included) with an independent oracle (CSR + ordered-set Dijkstra; union-find for connectivity)
   outside the timed blocks. Any mismatch makes `bench_report.py` refuse to produce tables, and so
@@ -335,6 +347,8 @@ C needs at least 50% less retained memory per sibling than A.
 
 #### Phase breakdown (stream family, median µs per scenario, `ring` workload)
 
+Materialization: **Not matched across methods in this run** (raw data from before the harness materialized the same output for every method): method A compared every distance or component label with the base version, B and C built the index diff (shortest paths) or only read the component count (connectivity). The materialize column and the workflow totals below therefore do not measure equal work; branch→probe is unaffected.
+
 | Kind | Cohort | Method | branch | edits | commit | index | probes | materialize | drop |
 |---|---|---|---|---|---|---|---|---|---|
 | conn | delete | A | 4,633 | 3.70 | 0.00 | 2,169 | 0.30 | 14.2 | 1,837 |
@@ -363,6 +377,8 @@ C needs at least 50% less retained memory per sibling than A.
 | sssp | nonimproving | C | 1.50 | 111 | 4.90 | 10.2 | 10.7 | 0.40 | 80.4 |
 
 #### Complete repeated workflow (stream family; one process = ingest + first index + every scenario's branch→probe, materialization and drop)
+
+Not a like-for-like total: the materialization of this run's raw data differs per method (see the phase breakdown).
 
 | Kind | Workload | Scenarios | A total ms [range] | B total ms [range] | C total ms [range] | A/C | B/C | C one-time − A one-time ms | A − C per scenario µs | C ahead of A after |
 |---|---|---|---|---|---|---|---|---|---|---|
@@ -526,6 +542,8 @@ same run, so the ratios are paired as above.
 
 #### Phase breakdown (stream family, median µs per scenario, `ring` workload)
 
+Materialization: **Not matched across methods in this run** (raw data from before the harness materialized the same output for every method): method A compared every distance or component label with the base version, B and C built the index diff (shortest paths) or only read the component count (connectivity). The materialize column and the workflow totals below therefore do not measure equal work; branch→probe is unaffected.
+
 | Kind | Cohort | Method | branch | edits | commit | index | probes | materialize | drop |
 |---|---|---|---|---|---|---|---|---|---|
 | conn | delete | A | 4,574 | 3.50 | 0.00 | 2,090 | 0.35 | 14.0 | 1,820 |
@@ -554,6 +572,8 @@ same run, so the ratios are paired as above.
 | sssp | nonimproving | C | 1.50 | 111 | 4.70 | 9.90 | 10.8 | 0.40 | 80.8 |
 
 #### Complete repeated workflow (stream family; one process = ingest + first index + every scenario's branch→probe, materialization and drop)
+
+Not a like-for-like total: the materialization of this run's raw data differs per method (see the phase breakdown).
 
 | Kind | Workload | Scenarios | A total ms [range] | B total ms [range] | C total ms [range] | A/C | B/C | C one-time − A one-time ms | A − C per scenario µs | C ahead of A after |
 |---|---|---|---|---|---|---|---|---|---|---|
@@ -665,7 +685,7 @@ Shortest paths, median branch→probe µs before → after (stream family):
 | ring | mixed | 9,553 → 9,501 | 10,458 → 10,743 | 9,952 → 10,231 | 1.18× → 1.19× | 0.91× → 0.87× |
 | ring | nonimproving | 10,487 → 10,536 | 10,551 → 10,701 | 139 → 137 | 74.83× → 78.72× | 1.00× → 0.96× |
 
-Complete repeated workflow (stream family), median total ms before → after:
+Complete repeated workflow (stream family), median total ms before → after (materialization not matched across methods in either run, so A/C is not like-for-like):
 
 | Kind | Workload | A | B | C | A/C before → after |
 |---|---|---|---|---|---|
@@ -768,7 +788,7 @@ Shortest paths, median branch→probe µs before → after (stream family):
 | ring | mixed | 9,722 → 9,553 | 20,470 → 10,458 | 19,684 → 9,952 | 1.13× → 1.18× | 0.48× → 0.91× |
 | ring | nonimproving | 10,818 → 10,487 | 20,285 → 10,551 | 141 → 139 | 146.25× → 74.83× | 0.53× → 1.00× |
 
-Complete repeated workflow (stream family), median total ms before → after:
+Complete repeated workflow (stream family), median total ms before → after (materialization not matched across methods in either run, so A/C is not like-for-like):
 
 | Kind | Workload | A | B | C | A/C before → after |
 |---|---|---|---|---|---|
@@ -838,6 +858,8 @@ sampled verification, would take several hundred hours on this machine
 
 #### Phase breakdown (stream family, median µs per scenario, `ring` workload)
 
+Materialization: **Not matched across methods in this run** (raw data from before the harness materialized the same output for every method): method A compared every distance or component label with the base version, B and C built the index diff (shortest paths) or only read the component count (connectivity). The materialize column and the workflow totals below therefore do not measure equal work; branch→probe is unaffected.
+
 | Kind | Cohort | Method | branch | edits | commit | index | probes | materialize | drop |
 |---|---|---|---|---|---|---|---|---|---|
 | sssp | decrease | A | 62,067 | 27.9 | 0.00 | 454,194 | 1.50 | 665 | 30,367 |
@@ -860,6 +882,8 @@ sampled verification, would take several hundred hours on this machine
 | sssp | nonimproving | C | 1.90 | 665 | 9.00 | 25.9 | 28.8 | 0.50 | 390 |
 
 #### Complete repeated workflow (stream family; one process = ingest + first index + every scenario's branch→probe, materialization and drop)
+
+Not a like-for-like total: the materialization of this run's raw data differs per method (see the phase breakdown).
 
 | Kind | Workload | Scenarios | A total ms [range] | B total ms [range] | C total ms [range] | A/C | B/C | C one-time − A one-time ms | A − C per scenario µs | C ahead of A after |
 |---|---|---|---|---|---|---|---|---|---|---|
@@ -910,7 +934,7 @@ Shortest paths, median branch→probe µs before → after (stream family):
 | ring | mixed | 496,438 → 506,530 | 609,926 → 628,399 | 584,268 → 602,424 | 1.08× → 1.12× | 0.81× → 0.81× |
 | ring | nonimproving | 534,242 → 537,150 | 610,564 → 624,994 | 744 → 725 | 838.83× → 878.71× | 0.84× → 0.83× |
 
-Complete repeated workflow (stream family), median total ms before → after:
+Complete repeated workflow (stream family), median total ms before → after (materialization not matched across methods in either run, so A/C is not like-for-like):
 
 | Kind | Workload | A | B | C | A/C before → after |
 |---|---|---|---|---|---|
@@ -1115,6 +1139,8 @@ Matched comparison: median branch→probe µs over the scenarios that all three 
 
 #### Phase breakdown (stream family, median µs per scenario, `ring` workload)
 
+Materialization: **Not matched across methods in this run** (raw data from before the harness materialized the same output for every method): method A compared every distance or component label with the base version, B and C built the index diff (shortest paths) or only read the component count (connectivity). The materialize column and the workflow totals below therefore do not measure equal work; branch→probe is unaffected.
+
 | Kind | Cohort | Method | branch | edits | commit | index | probes | materialize | drop |
 |---|---|---|---|---|---|---|---|---|---|
 | conn | delete | A | 57.7 | 0.20 | 0.00 | 18.1 | 0.10 | 0.20 | 26.6 |
@@ -1143,6 +1169,8 @@ Matched comparison: median branch→probe µs over the scenarios that all three 
 | sssp | nonimproving | C | 0.10 | 5.50 | 0.95 | 1.00 | 1.40 | 0.10 | 3.40 |
 
 #### Complete repeated workflow (stream family; one process = ingest + first index + every scenario's branch→probe, materialization and drop)
+
+Not a like-for-like total: the materialization of this run's raw data differs per method (see the phase breakdown).
 
 | Kind | Workload | Scenarios | A total ms [range] | B total ms [range] | C total ms [range] | A/C | B/C | C one-time − A one-time ms | A − C per scenario µs | C ahead of A after |
 |---|---|---|---|---|---|---|---|---|---|---|

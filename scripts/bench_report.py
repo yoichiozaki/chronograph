@@ -41,6 +41,21 @@ VERIFY_TEXT = {
     "all": "every vertex of every scenario (unreachable included)",
     "sample": "a seeded sample of min(2,000, n) vertex draws per scenario (with replacement)",
 }
+# What the materialize phase produces. Records with `materialized_changes` come from a harness in
+# which every method materializes the same output and the oracle verifies it; earlier raw data did
+# different work per method.
+MATERIALIZE_TEXT = (
+    "materialize = the list of vertices whose distance or canonical component label changed "
+    "against the base version, with both values; the same list for every method, compared with "
+    "the oracle outside timed blocks"
+)
+MATERIALIZE_HISTORICAL = (
+    "**Not matched across methods in this run** (raw data from before the harness materialized the "
+    "same output for every method): method A compared every distance or component label with the base "
+    "version, B and C built the index diff (shortest paths) or only read the component count "
+    "(connectivity). The materialize column and the workflow totals below therefore do not measure "
+    "equal work; branch→probe is unaffected."
+)
 
 
 def p95(values: list[float]) -> float:
@@ -240,8 +255,10 @@ def expected_verified(mode: str, vertices: int) -> int:
 
 def verification_problems(manifest: dict[str, Any], docs: list[dict[str, Any]]) -> list[str]:
     """Every record must carry its oracle comparison, cover the vertices its mode promises and
-    agree with the oracle; unverified (`none`) or unknown modes are never reportable."""
+    agree with the oracle (including its materialized changes, when the harness records them);
+    unverified (`none`) or unknown modes are never reportable."""
     problems = []
+    matched = {True: 0, False: 0}
     mode = manifest.get("verify")
     if mode not in VERIFY_TEXT:
         problems.append(
@@ -256,8 +273,10 @@ def verification_problems(manifest: dict[str, Any], docs: list[dict[str, Any]]) 
             problems.append(f"{tag}: verification mode {d.get('verify')!r} differs from the manifest's {mode!r}")
         want = expected_verified(mode, d["graph"]["vertices"]) if mode in VERIFY_TEXT else None
         for c in d["cohorts"]:
-            missing = uncovered = mismatches = 0
+            missing = uncovered = mismatches = unchecked = 0
             for r in c["records"]:
+                matched[("materialized_changes" in r)] += 1
+                unchecked += "materialized_changes" in r and r.get("materialized_verified") is not True
                 if not isinstance(r.get("mismatches"), int) or not isinstance(r.get("verified_vertices"), int):
                     missing += 1
                     continue
@@ -268,8 +287,17 @@ def verification_problems(manifest: dict[str, Any], docs: list[dict[str, Any]]) 
                 problems.append(f"{where}: {missing} records without an oracle result (mismatches, verified_vertices)")
             if uncovered:
                 problems.append(f"{where}: {uncovered} records not compared with the oracle on {want} vertices")
+            if unchecked:
+                problems.append(
+                    f"{where}: {unchecked} records whose materialized changes were not compared with the oracle"
+                )
             if mismatches:
                 problems.append(f"{where}: {mismatches} oracle mismatches")
+    if matched[True] and matched[False]:
+        problems.append(
+            f"{matched[True]} records materialize the same output for every method and {matched[False]} "
+            "do not: raw data of two harness versions"
+        )
     return problems
 
 
@@ -288,6 +316,10 @@ def analyze(manifest: dict[str, Any], docs: list[dict[str, Any]]) -> dict[str, A
     graph_n = {(d["kind"], d["workload"]): d["graph"]["vertices"] for d in measured}
     declared_edits = {(d["kind"], d["workload"]): d["graph"]["edits_per_scenario"] for d in measured}
     out["generator"] = sorted({str(d.get("generator")) for d in measured})
+    all_records = [r for d in measured for c in d["cohorts"] for r in c["records"]]
+    out["materialization"] = (
+        "matched" if all_records and all("materialized_changes" in r for r in all_records) else "historical"
+    )
     out["graphs"] = [
         {
             "kind": kind,
@@ -598,7 +630,7 @@ def markdown(manifest: dict[str, Any], a: dict[str, Any], hyps: list[dict[str, A
     lines.append(
         "- Times are microseconds (median across process repetitions, [min–max] of the per-process medians); "
         "p95 pools all measured scenarios (n). branch→probe = branch + edits + commit(s) + index + "
-        f"{64} probe queries.\n"
+        f"{64} probe queries" + (f"; {MATERIALIZE_TEXT}" if a.get("materialization") == "matched" else "") + ".\n"
     )
     lines.append("#### Predeclared tests\n")
     lines.append("| Test | Measured | Result |\n|---|---|---|")
@@ -653,6 +685,8 @@ def markdown(manifest: dict[str, Any], a: dict[str, Any], hyps: list[dict[str, A
         lines.append("- none in this run")
     lines.append("")
     lines.append("#### Phase breakdown (stream family, median µs per scenario, `ring` workload)\n")
+    if a.get("materialization") != "matched":
+        lines.append(f"Materialization: {MATERIALIZE_HISTORICAL}\n")
     lines.append("| Kind | Cohort | Method | branch | edits | commit | index | probes | materialize | drop |")
     lines.append("|---|---|---|---|---|---|---|---|---|---|")
     for r in a["rows"]:
@@ -666,6 +700,11 @@ def markdown(manifest: dict[str, Any], a: dict[str, Any], hyps: list[dict[str, A
         "#### Complete repeated workflow (stream family; one process = ingest + first index + every "
         "scenario's branch→probe, materialization and drop)\n"
     )
+    if a.get("materialization") != "matched":
+        lines.append(
+            "Not a like-for-like total: the materialization of this run's raw data differs per method "
+            "(see the phase breakdown).\n"
+        )
     lines.append(
         "| Kind | Workload | Scenarios | A total ms [range] | B total ms [range] | C total ms [range] | "
         "A/C | B/C | C one-time − A one-time ms | A − C per scenario µs | C ahead of A after |"
@@ -928,10 +967,22 @@ def compare_markdown(
         lines.append(f"| {workload} | {cohort} | {cells[0]} | {cells[1]} | {cells[2]} | {bc} | {ab} |")
     e_old = {(e["kind"], e["workload"], e["method"]): e for e in before.get("end_to_end", [])}
     e_new = {(e["kind"], e["workload"], e["method"]): e for e in after.get("end_to_end", [])}
-    if e_old and e_new:
+    if e_old and e_new and before["materialization"] != after["materialization"]:
         lines += [
             "",
-            "Complete repeated workflow (stream family), median total ms before → after:\n",
+            "Complete repeated workflow: not compared, the runs materialize different outputs "
+            f"(before: {before['materialization']}, after: {after['materialization']}).",
+        ]
+    elif e_old and e_new:
+        lines += [
+            "",
+            "Complete repeated workflow (stream family), median total ms before → after"
+            + (
+                " (materialization not matched across methods in either run, so A/C is not like-for-like)"
+                if after["materialization"] != "matched"
+                else ""
+            )
+            + ":\n",
             "| Kind | Workload | A | B | C | A/C before → after |",
             "|---|---|---|---|---|---|",
         ]
