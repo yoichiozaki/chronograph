@@ -335,6 +335,20 @@ class Cycles(OracleCase):
                 self.assertEqual(alg.girth(s), None if girth == math.inf else girth)
 
     def test_euler(self) -> None:
+        def valid(g: Any, walk: list[tuple[str, str]], closed: bool) -> bool:
+            # Edges as ordered pairs if directed, so a walk against the arcs is rejected.
+            def key(e: tuple[str, str]) -> tuple[str, ...]:
+                return tuple(e) if g.is_directed() else tuple(sorted(e))
+
+            return (
+                sorted(map(key, walk)) == sorted(map(key, g.edges()))
+                and all(b == c for (_, b), (c, _) in itertools.pairwise(walk))
+                and (not closed or walk[0][0] == walk[-1][1])
+            )
+
+        def reverse(walk: list[tuple[str, str]]) -> list[tuple[str, str]]:
+            return [(b, a) for a, b in reversed(walk)]
+
         cases = [
             nx.cycle_graph(6),
             nx.complete_graph(5),
@@ -354,7 +368,8 @@ class Cycles(OracleCase):
                 self.assertEqual(alg.has_eulerian_path(s, v), nx.has_eulerian_path(g, v), v)
             if nx.is_eulerian(g):
                 walk = alg.eulerian_circuit(s)
-                self.assertEqual(walk[0][0], walk[-1][1])
+                self.assertTrue(valid(g, walk, closed=True))
+                self.assertEqual(valid(g, reverse(walk), closed=True), not g.is_directed())
             if nx.has_eulerian_path(g):
                 walk = alg.eulerian_path(s)
             else:
@@ -362,11 +377,8 @@ class Cycles(OracleCase):
                     alg.eulerian_path(s)
                 continue
             self.assertEqual(len(walk), g.number_of_edges())
-            used = [frozenset(e) if not g.is_directed() else e for e in walk]
-            expected = [frozenset(e) if not g.is_directed() else e for e in g.edges()]
-            self.assertEqual(sorted(map(sorted, used)), sorted(map(sorted, expected)))
-            for (_, b), (c, _) in itertools.pairwise(walk):
-                self.assertEqual(b, c)
+            self.assertTrue(valid(g, walk, closed=False))
+            self.assertEqual(valid(g, reverse(walk), closed=False), not g.is_directed())
 
     def test_simple_paths(self) -> None:
         for seed, directed in itertools.product(SEEDS, (False, True)):
