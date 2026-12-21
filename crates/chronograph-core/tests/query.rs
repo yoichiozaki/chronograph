@@ -315,6 +315,96 @@ fn clauses_join_on_shared_variables() {
 }
 
 #[test]
+fn unsorted_pages_are_slices_of_the_whole_result() {
+    let queries = [
+        "MATCH (a)-[e]->(b) RETURN a, b, weight(e)",
+        "MATCH (a)-[*1..3]-(b) RETURN a, b",
+        "MATCH (a)-[p*0..2]->(b) RETURN p",
+        "MATCH (a)-->(b)-->(c)-->(a) RETURN a, b, c",
+        "MATCH (a), (b) WHERE a <> b RETURN a, b",
+        "MATCH (a)-->(b) MATCH (b)-[r]-(c) WHERE a <> c RETURN a, r, c",
+        "MATCH (a) WHERE id(a) <> 'n1' MATCH (a)-[*0..1]->(b) RETURN *",
+        "RETURN 1 AS one",
+    ];
+    for seed in 0..30 {
+        let snap = random_graph(700 + seed);
+        for text in queries {
+            let whole = run(&snap, text).rows;
+            let len = whole.len();
+            let counts = [0, 1, 2, len / 2, len.saturating_sub(1), len, len + 1];
+            for skip in counts {
+                let rest = &whole[skip.min(len)..];
+                let skipped = format!("{text} SKIP {skip}");
+                assert_eq!(run(&snap, &skipped).rows, rest, "{skipped}, seed {seed}");
+                for limit in counts {
+                    let paged = format!("{text} SKIP {skip} LIMIT {limit}");
+                    let page = &rest[..limit.min(rest.len())];
+                    assert_eq!(run(&snap, &paged).rows, page, "{paged}, seed {seed}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn unsorted_pages_evaluate_only_their_rows() {
+    let mut g = Graph::directed();
+    for (id, d) in [("a", 1), ("b", 0), ("c", 1)] {
+        g.add_node_with_attrs(id, [("d", Value::Int(d))]).unwrap();
+    }
+    let snap = g.commit("");
+    let one = [vec![Value::Int(1)]];
+    // `b` divides by zero, but only the rows of the page reach RETURN, and the search stops
+    // once the page is complete.
+    assert_eq!(run(&snap, "MATCH (n) RETURN 1 / n.d LIMIT 1").rows, one);
+    assert_eq!(run(&snap, "MATCH (n) RETURN 1 / n.d SKIP 2").rows, one);
+    assert!(
+        run(&snap, "MATCH (n) RETURN 1 / n.d LIMIT 0")
+            .rows
+            .is_empty()
+    );
+    assert!(run(&snap, "RETURN 1 / 0 LIMIT 0").rows.is_empty());
+    assert_eq!(
+        run(&snap, "MATCH (n) WHERE 1 / n.d > 0 RETURN n LIMIT 1").rows,
+        [vec![s("a")]]
+    );
+    let fails = |text: &str| {
+        matches!(
+            query(&snap, text, &BTreeMap::new()),
+            Err(Error::InvalidArgument(_))
+        )
+    };
+    for text in [
+        // The page reaches `b`.
+        "MATCH (n) RETURN 1 / n.d",
+        "MATCH (n) RETURN 1 / n.d SKIP 1 LIMIT 1",
+        // WHERE decides which rows the page skips.
+        "MATCH (n) WHERE 1 / n.d > 0 RETURN n SKIP 2",
+        // Sorting, removing duplicates and aggregating evaluate every row first.
+        "MATCH (n) RETURN 1 / n.d AS x ORDER BY n LIMIT 1",
+        "MATCH (n) RETURN DISTINCT 1 / n.d AS x LIMIT 1",
+        "MATCH (n) RETURN sum(1 / n.d) LIMIT 1",
+    ] {
+        assert!(fails(text), "{text}");
+    }
+    // Page counts are checked before matching, even when nothing matches.
+    let empty = Graph::directed().commit("");
+    for text in [
+        "MATCH (n) RETURN n LIMIT -1",
+        "MATCH (n) RETURN n SKIP 'x'",
+        "MATCH (n) RETURN n LIMIT n",
+    ] {
+        assert!(
+            matches!(
+                query(&empty, text, &BTreeMap::new()),
+                Err(Error::InvalidArgument(_))
+            ),
+            "{text}"
+        );
+    }
+}
+
+#[test]
 fn expressions_follow_cypher() {
     let snap = Graph::directed().commit("");
     let r = run(

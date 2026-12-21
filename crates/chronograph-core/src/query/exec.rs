@@ -1270,18 +1270,52 @@ fn conjuncts<'q>(e: &'q Expr, out: &mut Vec<&'q Expr>) {
     }
 }
 
+/// Finds the matches of every `MATCH` clause in one depth-first search: a row that completes a
+/// clause continues into the next, so no clause's matches are collected in between.
 struct Matcher<'c, 'a, 'q> {
     cx: &'c Cx<'a>,
-    plan: &'c ClausePlan<'q>,
+    plans: &'c [ClausePlan<'q>],
+    /// The complete rows kept.
     out: Vec<Row>,
-    /// Edges bound in this clause so far, the edges of the variable-length trail being
+    /// Per clause, the edges bound in it so far, the edges of the variable-length trail being
     /// extended included (relationship uniqueness): `O(1)` to test, add and remove.
-    used: HashSet<(u32, u32)>,
+    used: Vec<HashSet<(u32, u32)>>,
+    /// Complete rows still to drop before `out` keeps any (a streamed `SKIP`).
+    skip: usize,
+    /// Complete rows to keep at most (a streamed `LIMIT`): the search stops once `out` has them.
+    limit: Option<usize>,
 }
 
 impl Matcher<'_, '_, '_> {
     fn slot(&self, var: &Option<String>) -> Option<usize> {
         var.as_ref().map(|v| self.cx.slots[v])
+    }
+
+    /// Whether every row wanted has been found.
+    fn done(&self) -> bool {
+        self.limit.is_some_and(|l| self.out.len() >= l)
+    }
+
+    /// Starts clause `c` on `row`, or keeps `row` after the last clause.
+    fn enter(&mut self, c: usize, row: &mut Row) -> Result<()> {
+        let plans = self.plans;
+        match plans.get(c) {
+            Some(plan) => {
+                if self.holds(&plan.before, row)? {
+                    self.step(c, 0, 0, row)?;
+                }
+            }
+            None => {
+                if self.skip > 0 {
+                    self.skip -= 1;
+                } else {
+                    #[cfg(test)]
+                    tests::count_kept();
+                    self.out.push(row.clone());
+                }
+            }
+        }
+        Ok(())
     }
 
     fn holds(&self, conditions: &[&Expr], row: &Row) -> Result<bool> {
@@ -1388,17 +1422,19 @@ impl Matcher<'_, '_, '_> {
         }
     }
 
-    fn step(&mut self, i: usize, cur: u32, row: &mut Row) -> Result<()> {
-        if i == self.plan.steps.len() {
-            self.out.push(row.clone());
-            return Ok(());
+    /// Continues clause `c` on `row` at step `i` (`cur` is the node the previous step reached);
+    /// past the clause's last step, the next clause starts.
+    fn step(&mut self, c: usize, i: usize, cur: u32, row: &mut Row) -> Result<()> {
+        let plans = self.plans;
+        let plan = &plans[c];
+        if i == plan.steps.len() {
+            return self.enter(c + 1, row);
         }
-        let plan = self.plan;
         match &plan.steps[i] {
             Step::Start(pat) => {
                 let slot = self.slot(&pat.var);
-                let candidates: Vec<u32> = match slot.and_then(|s| row[s].clone()) {
-                    Some(V::Node(n)) => vec![n],
+                let candidates = match slot.and_then(|s| row[s].clone()) {
+                    Some(V::Node(n)) => n as usize..n as usize + 1,
                     Some(other) => {
                         return Err(err(format!(
                             "variable `{}` is a {}, not a node",
@@ -1406,17 +1442,23 @@ impl Matcher<'_, '_, '_> {
                             other.type_name()
                         )));
                     }
-                    None => (0..self.cx.g.n() as u32).collect(),
+                    None => 0..self.cx.g.n(),
                 };
                 for v in candidates {
-                    self.try_node(i, pat, slot, v, row)?;
+                    if self.done() {
+                        break;
+                    }
+                    self.try_node(c, i, pat, slot, v as u32, row)?;
                 }
                 Ok(())
             }
             Step::Expand(rel, pat) => match rel.hops {
                 None => {
                     for (next, (tail, head)) in self.neighbors(cur, rel.dir) {
-                        if self.used.contains(&(tail, head))
+                        if self.done() {
+                            break;
+                        }
+                        if self.used[c].contains(&(tail, head))
                             || !self.edge_fits(rel, tail, head, row)?
                         {
                             continue;
@@ -1425,10 +1467,10 @@ impl Matcher<'_, '_, '_> {
                         let Some(previous) = Self::bind(row, rel_slot, V::Edge(tail, head)) else {
                             continue;
                         };
-                        self.used.insert((tail, head));
+                        self.used[c].insert((tail, head));
                         let node_slot = self.slot(&pat.var);
-                        let outcome = self.try_node(i, pat, node_slot, next, row);
-                        self.used.remove(&(tail, head));
+                        let outcome = self.try_node(c, i, pat, node_slot, next, row);
+                        self.used[c].remove(&(tail, head));
                         if let (Some(s), None) = (rel_slot, previous) {
                             row[s] = None;
                         }
@@ -1436,30 +1478,33 @@ impl Matcher<'_, '_, '_> {
                     }
                     Ok(())
                 }
-                Some((min, max)) => self.expand_variable(i, rel, pat, cur, min, max, row),
+                Some((min, max)) => self.expand_variable(c, i, rel, pat, cur, min, max, row),
             },
         }
     }
 
-    /// Checks node `v` against the pattern, binds it, checks the conditions of step `i` and
-    /// continues with the next step.
+    /// Checks node `v` against the pattern, binds it, checks the conditions of step `i` of
+    /// clause `c` and continues with the next step.
     fn try_node(
         &mut self,
+        c: usize,
         i: usize,
         pat: &NodePat,
         slot: Option<usize>,
         v: u32,
         row: &mut Row,
     ) -> Result<()> {
+        #[cfg(test)]
+        tests::count_tried();
         if !self.node_fits(pat, v, row)? {
             return Ok(());
         }
         let Some(previous) = Self::bind(row, slot, V::Node(v)) else {
             return Ok(());
         };
-        let plan = self.plan;
-        let outcome = if self.holds(&plan.after[i], row)? {
-            self.step(i + 1, v, row)
+        let plans = self.plans;
+        let outcome = if self.holds(&plans[c].after[i], row)? {
+            self.step(c, i + 1, v, row)
         } else {
             Ok(())
         };
@@ -1469,13 +1514,14 @@ impl Matcher<'_, '_, '_> {
         outcome
     }
 
-    /// Trails of `min..=max` edges from `start` (no edge twice, none bound elsewhere in the
-    /// clause), depth first with an explicit stack. The bounds stay 64-bit: a trail uses each
+    /// Trails of `min..=max` edges from `start` (no edge twice, none bound elsewhere in clause
+    /// `c`), depth first with an explicit stack. The bounds stay 64-bit: a trail uses each
     /// edge at most once, so a minimum above the number of edges matches nothing and a larger
     /// maximum changes nothing.
     #[allow(clippy::too_many_arguments)]
     fn expand_variable(
         &mut self,
+        c: usize,
         i: usize,
         rel: &RelPat,
         pat: &NodePat,
@@ -1491,7 +1537,7 @@ impl Matcher<'_, '_, '_> {
         let node_slot = self.slot(&pat.var);
         // (node, its neighbors, next neighbor to try)
         let mut stack: Vec<Frame> = Vec::new();
-        // The trail being extended. Its edges are in `self.used` too while they are on it, so
+        // The trail being extended. Its edges are in `self.used[c]` too while they are on it, so
         // that testing an edge against both the trail and the rest of the clause is `O(1)`, and
         // the steps after this one see them without a copy.
         let mut path: Vec<(u32, u32)> = Vec::new();
@@ -1509,7 +1555,7 @@ impl Matcher<'_, '_, '_> {
                 }
                 None => None,
             };
-            let outcome = me.try_node(i, pat, node_slot, end, row);
+            let outcome = me.try_node(c, i, pat, node_slot, end, row);
             if let (Some(s), None) = (rel_slot, previous) {
                 row[s] = None;
             }
@@ -1523,21 +1569,28 @@ impl Matcher<'_, '_, '_> {
         }
         stack.push((start, self.neighbors(start, rel.dir), 0));
         while let Some(top) = stack.last_mut() {
+            if self.done() {
+                // Every row wanted is found: leave the clause's edges as they were.
+                for edge in &path {
+                    self.used[c].remove(edge);
+                }
+                break;
+            }
             let (_, ref neighbors, ref mut k) = *top;
             if *k == neighbors.len() {
                 stack.pop();
                 if let Some(edge) = path.pop() {
-                    self.used.remove(&edge);
+                    self.used[c].remove(&edge);
                 }
                 continue;
             }
             let (next, edge) = neighbors[*k];
             *k += 1;
-            if self.used.contains(&edge) || !self.edge_fits(rel, edge.0, edge.1, row)? {
+            if self.used[c].contains(&edge) || !self.edge_fits(rel, edge.0, edge.1, row)? {
                 continue;
             }
             path.push(edge);
-            self.used.insert(edge);
+            self.used[c].insert(edge);
             let len = path.len() as u64;
             if len >= min {
                 visit(self, &path, next, row)?;
@@ -1547,7 +1600,7 @@ impl Matcher<'_, '_, '_> {
                 stack.push((next, around, 0));
             } else {
                 path.pop();
-                self.used.remove(&edge);
+                self.used[c].remove(&edge);
             }
         }
         Ok(())
@@ -1619,6 +1672,7 @@ pub(crate) fn run(
         params,
         slots,
     };
+    let empty: Row = vec![None; names.len()];
     // Unknown variables are errors before anything runs.
     let check = |e: &Expr, extra: &[&str]| -> Result<()> {
         check_functions(e)?;
@@ -1632,7 +1686,7 @@ pub(crate) fn run(
             None => Ok(()),
         }
     };
-    let mut rows: Vec<Row> = vec![vec![None; names.len()]];
+    let mut plans: Vec<ClausePlan<'_>> = Vec::with_capacity(q.matches.len());
     let mut bound: BTreeSet<usize> = BTreeSet::new();
     for clause in &q.matches {
         let mut steps = Vec::new();
@@ -1698,25 +1752,59 @@ pub(crate) fn run(
             }
         }
         bound = known;
-        let plan = ClausePlan {
+        plans.push(ClausePlan {
             steps,
             before,
             after,
-        };
-        let mut matcher = Matcher {
-            cx: &cx,
-            plan: &plan,
-            out: Vec::new(),
-            used: HashSet::new(),
-        };
-        for mut row in rows {
-            if matcher.holds(&plan.before, &row)? {
-                matcher.step(0, 0, &mut row)?;
-            }
-        }
-        rows = matcher.out;
+        });
     }
-    project(&cx, q, &names, rows)
+    // The page is known before anything is matched. Without ORDER BY, DISTINCT or aggregation,
+    // which need every row, the matcher keeps only the rows of the page and stops once it has
+    // them; otherwise it keeps every row and the page is taken after sorting or grouping.
+    let page = (
+        page_count(&cx, &q.ret.skip, "SKIP", &empty)?.unwrap_or(0),
+        page_count(&cx, &q.ret.limit, "LIMIT", &empty)?,
+    );
+    let streamed = !q.ret.distinct
+        && q.ret.order.is_empty()
+        && !q.ret.items.iter().any(|(e, _)| has_aggregate(e));
+    let (skip, limit) = if streamed { page } else { (0, None) };
+    let mut matcher = Matcher {
+        cx: &cx,
+        plans: &plans,
+        out: Vec::new(),
+        used: vec![HashSet::new(); plans.len()],
+        skip,
+        limit,
+    };
+    let mut row = empty.clone();
+    if !matcher.done() {
+        matcher.enter(0, &mut row)?;
+    }
+    let rows = matcher.out;
+    let page = if streamed { (0, None) } else { page };
+    project(&cx, q, &names, rows, page)
+}
+
+/// The value of `SKIP` or `LIMIT` (`None` without one): a nonnegative integer.
+fn page_count(cx: &Cx<'_>, e: &Option<Expr>, what: &str, empty: &Row) -> Result<Option<usize>> {
+    let Some(e) = e else { return Ok(None) };
+    let scope = Scope {
+        row: empty,
+        aliases: None,
+    };
+    match cx.eval(e, &scope, None)? {
+        // No result has more than `usize::MAX` rows, so a larger count (possible where `usize`
+        // has 32 bits) means the same as `usize::MAX`.
+        V::Int(n) if n >= 0 => Ok(Some(usize::try_from(n).unwrap_or(usize::MAX))),
+        other => Err(err(format!(
+            "{what} needs a nonnegative integer, got {}",
+            match other {
+                V::Int(n) => n.to_string(),
+                other => format!("a {}", other.type_name()),
+            }
+        ))),
+    }
 }
 
 /// The `ORDER BY` expressions, checked before any row is evaluated. Without aggregation or
@@ -1767,7 +1855,15 @@ fn sort_keys(
     Ok(out)
 }
 
-fn project(cx: &Cx<'_>, q: &Query, names: &[String], rows: Vec<Row>) -> Result<QueryResult> {
+/// Evaluates the `RETURN` items over `rows`, then sorts, removes duplicates and takes the page
+/// `(skip, limit)`.
+fn project(
+    cx: &Cx<'_>,
+    q: &Query,
+    names: &[String],
+    rows: Vec<Row>,
+    (skip, limit): (usize, Option<usize>),
+) -> Result<QueryResult> {
     let ret = &q.ret;
     let star_items: Vec<(Expr, String)>;
     let items: &[(Expr, String)] = if ret.star {
@@ -1905,27 +2001,6 @@ fn project(cx: &Cx<'_>, q: &Query, names: &[String], rows: Vec<Row>) -> Result<Q
         });
         projected = keyed.into_iter().map(|(_, v, s)| (v, s)).collect();
     }
-    let count = |e: &Option<Expr>, what: &str| -> Result<Option<usize>> {
-        let Some(e) = e else { return Ok(None) };
-        let scope = Scope {
-            row: &empty,
-            aliases: None,
-        };
-        match cx.eval(e, &scope, None)? {
-            // No result has more than `usize::MAX` rows, so a larger count (possible where
-            // `usize` has 32 bits) means the same as `usize::MAX`.
-            V::Int(n) if n >= 0 => Ok(Some(usize::try_from(n).unwrap_or(usize::MAX))),
-            other => Err(err(format!(
-                "{what} needs a nonnegative integer, got {}",
-                match other {
-                    V::Int(n) => n.to_string(),
-                    other => format!("a {}", other.type_name()),
-                }
-            ))),
-        }
-    };
-    let skip = count(&ret.skip, "SKIP")?.unwrap_or(0);
-    let limit = count(&ret.limit, "LIMIT")?;
     let rows = projected
         .into_iter()
         .skip(skip)
@@ -1944,11 +2019,63 @@ mod tests {
 
     thread_local! {
         static MATERIALIZED: Cell<usize> = const { Cell::new(0) };
+        static TRIED: Cell<usize> = const { Cell::new(0) };
+        static KEPT: Cell<usize> = const { Cell::new(0) };
     }
 
     /// Counts the trail edges copied into relationship values.
     pub(super) fn count_materialized(edges: usize) {
         MATERIALIZED.with(|m| m.set(m.get() + edges));
+    }
+
+    /// Counts the candidate nodes that pattern steps try.
+    pub(super) fn count_tried() {
+        TRIED.with(|t| t.set(t.get() + 1));
+    }
+
+    /// Counts the complete rows kept for `RETURN`.
+    pub(super) fn count_kept() {
+        KEPT.with(|k| k.set(k.get() + 1));
+    }
+
+    #[test]
+    fn a_page_stops_the_search_once_complete() {
+        let n = 100;
+        let ids: Vec<String> = (0..n).map(|i| format!("v{i:03}")).collect();
+        let mut g = Graph::directed();
+        g.add_nodes(&ids).unwrap();
+        for pair in ids.windows(2) {
+            g.add_edge(&pair[0], &pair[1], 1).unwrap();
+        }
+        let snap = g.commit("chain");
+        // (rows returned, nodes tried, rows kept for RETURN)
+        let run = |text: &str| {
+            TRIED.with(|t| t.set(0));
+            KEPT.with(|k| k.set(0));
+            let params = BTreeMap::from([("k".to_string(), crate::attrs::Value::Int(3))]);
+            let rows = crate::query::query(&snap, text, &params)
+                .unwrap()
+                .rows
+                .len();
+            (rows, TRIED.with(Cell::get), KEPT.with(Cell::get))
+        };
+        assert_eq!(run("MATCH (n) RETURN n"), (n, n, n));
+        assert_eq!(run("MATCH (n) RETURN n LIMIT 1"), (1, 1, 1));
+        assert_eq!(run("MATCH (n) RETURN n LIMIT 0"), (0, 0, 0));
+        assert_eq!(run("MATCH (n) RETURN n LIMIT $k"), (3, 3, 3));
+        // Skipped rows are found but not kept.
+        assert_eq!(run("MATCH (n) RETURN n SKIP 5 LIMIT 2"), (2, 7, 2));
+        assert_eq!(run("MATCH (n) RETURN n SKIP 98"), (2, n, 2));
+        assert_eq!(run("MATCH (n) RETURN n SKIP 200 LIMIT 1"), (0, n, 0));
+        // Later clauses continue each row of earlier ones instead of waiting for all of them.
+        assert_eq!(run("MATCH (a) MATCH (b) RETURN a, b LIMIT 1"), (1, 2, 1));
+        assert_eq!(run("MATCH (a), (b) RETURN a, b LIMIT 1"), (1, 2, 1));
+        assert_eq!(run("MATCH (a)-[*]->(b) RETURN a, b LIMIT 1"), (1, 2, 1));
+        assert_eq!(run("MATCH (a)-->(b) RETURN a, b LIMIT 1"), (1, 2, 1));
+        // Sorting, removing duplicates and aggregating need every row.
+        assert_eq!(run("MATCH (n) RETURN n ORDER BY n LIMIT 1"), (1, n, n));
+        assert_eq!(run("MATCH (n) RETURN DISTINCT n LIMIT 1"), (1, n, n));
+        assert_eq!(run("MATCH (n) RETURN count(*) LIMIT 1"), (1, n, n));
     }
 
     #[test]

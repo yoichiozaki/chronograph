@@ -43,6 +43,9 @@
 //!   neighbors in ID order, groups in order of first appearance. `ORDER BY` sorts maps, lists,
 //!   strings, booleans, numbers, then `null`; after aggregation or `DISTINCT` it reads only the
 //!   returned columns (by name, or as expressions equal to `RETURN` items) and aggregates.
+//!   `SKIP` and `LIMIT` are evaluated before matching; without `ORDER BY`, `DISTINCT` or
+//!   aggregates the search stops once the page is complete, and only the rows of the page are
+//!   kept and evaluated by `RETURN`.
 //!
 //! Queries are read-only: `CREATE`, `SET`, `DELETE`, `MERGE`, `WITH`, `UNWIND` and
 //! `OPTIONAL MATCH` are rejected with a syntax error. Syntax errors are

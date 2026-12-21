@@ -154,9 +154,19 @@ misplaced aggregates are reported whether or not any row matches, so a query tha
 empty snapshot is valid; type errors and overflow are found when a row reaches the expression. Rust returns `Error::QuerySyntax { message, position }` (a byte offset) and
 `Error::InvalidArgument`.
 
+`SKIP` and `LIMIT` are evaluated before matching. Without `ORDER BY`, `DISTINCT` or aggregates,
+only the rows of the page reach `RETURN` and the search stops once the page is complete: the
+skipped rows are found (their `WHERE` conditions are checked) but not kept or evaluated by
+`RETURN`, and the rows after the page are not looked for. So `MATCH (n) RETURN 1 / n.d LIMIT 1`
+returns the first node's value even if a later node has `d = 0`, and its cost does not grow with
+the number of matches after the page. `ORDER BY`, `DISTINCT` and aggregates need every row, so
+with them every row is found and evaluated before the page is taken.
+
 Evaluation enumerates matches depth first from each candidate start node over the snapshot's
 cached adjacency, so cost grows with the number of partial matches: anchor patterns with
 selective labels, properties or `WHERE` conditions on early variables, and bound variable-length
-patterns. Extending a variable-length trail by one edge takes constant time; a relationship
+patterns. Each row that completes a `MATCH` continues straight into the next one, so only
+complete rows are kept, and without `ORDER BY`, `DISTINCT` or aggregates only those of the page.
+Extending a variable-length trail by one edge takes constant time; a relationship
 variable on it (`[p*1..5]`) also copies the trail into `p` at every match, so leave it out when
 only the end nodes matter.
