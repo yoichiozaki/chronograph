@@ -146,7 +146,8 @@ fn weights(g: &Frozen, weighted: bool) -> Vec<Vec<(usize, f64)>> {
 /// `weighted`; in a directed graph each node is pulled along its outgoing arcs, as NetworkX's
 /// adjacency matrix rows do), repulsion between all pairs, a temperature cooling linearly over
 /// `iterations` steps, stopping early once the mean displacement is below `threshold`;
-/// rescaled.
+/// rescaled. `InvalidArgument` unless `k` is positive and finite (whatever the graph), or if
+/// `k` is so large or small that the forces overflow and no finite position results.
 #[allow(clippy::too_many_arguments)]
 pub fn spring_layout(
     snapshot: &Snapshot,
@@ -159,6 +160,9 @@ pub fn spring_layout(
     seed: u64,
 ) -> Result<NodeMap<Point>> {
     let g = snapshot.frozen();
+    if let Some(k) = k {
+        check_positive("k", k)?;
+    }
     let n = g.n();
     let nodes: Vec<usize> = (0..n).collect();
     if n == 0 {
@@ -166,9 +170,6 @@ pub fn spring_layout(
     }
     if n == 1 {
         return Ok(shifted(&g, &nodes, vec![(0.0, 0.0)], center));
-    }
-    if let Some(k) = k {
-        check_positive("k", k)?;
     }
     let k = k.unwrap_or_else(|| (1.0 / n as f64).sqrt());
     let mut rng = Rng::new(seed);
@@ -210,7 +211,7 @@ pub fn spring_layout(
                 fx += dx * f;
                 fy += dy * f;
             }
-            let len = (fx * fx + fy * fy).sqrt();
+            let len = fx.hypot(fy);
             let len = if len < 0.01 { 0.1 } else { len };
             moves[i] = (fx * t / len, fy * t / len);
         }
@@ -224,6 +225,11 @@ pub fn spring_layout(
         if norm.sqrt() / (n as f64) < threshold {
             break;
         }
+    }
+    if pos.iter().any(|p| !(p.0.is_finite() && p.1.is_finite())) {
+        return Err(Error::InvalidArgument(format!(
+            "k = {k} makes the spring forces overflow"
+        )));
     }
     rescale(&mut pos, scale);
     Ok(shifted(&g, &nodes, pos, center))

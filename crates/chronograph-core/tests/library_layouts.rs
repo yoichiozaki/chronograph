@@ -1,7 +1,8 @@
 //! Layouts of the algorithm library: force inputs, degenerate parameters and shell selection.
 
+use chronograph_core::algorithms::generators::empty_graph;
 use chronograph_core::algorithms::{Point, random_layout, spring_layout};
-use chronograph_core::{Graph, Snapshot};
+use chronograph_core::{Error, Graph, Snapshot};
 
 fn graph(directed: bool, edges: &[(&str, &str, u64)]) -> Snapshot {
     let mut g = Graph::new(directed);
@@ -102,5 +103,38 @@ fn spring_layout_pulls_each_node_along_its_own_arcs() {
         .collect();
     for (p, q) in got.iter().zip(&want) {
         assert!((p.0 - q.0).abs() < 1e-12 && (p.1 - q.1).abs() < 1e-12);
+    }
+}
+
+fn finite(layout: &std::collections::BTreeMap<std::sync::Arc<str>, Point>) -> bool {
+    layout.values().all(|p| p.0.is_finite() && p.1.is_finite())
+}
+
+/// Forces of `k = 1e200` or `1e-310` overflow and once gave only NaN coordinates; `k = 0` was
+/// accepted on graphs of at most one node.
+#[test]
+fn spring_layout_rejects_k_without_finite_forces() {
+    let path = graph(false, &[("a", "b", 1)]);
+    for k in [1e200, 1e-310, 1e-320] {
+        let result = spring_layout(&path, Some(k), 50, 1e-4, false, 1.0, (0.0, 0.0), 0);
+        assert!(
+            matches!(result, Err(Error::InvalidArgument(_))),
+            "{k}: {result:?}"
+        );
+    }
+    for n in 0..3 {
+        let s = empty_graph(n, false).unwrap();
+        for k in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let result = spring_layout(&s, Some(k), 50, 1e-4, false, 1.0, (0.0, 0.0), 0);
+            assert!(matches!(result, Err(Error::InvalidArgument(_))), "{n} {k}");
+        }
+        let layout = spring_layout(&s, Some(0.5), 50, 1e-4, false, 1.0, (0.0, 0.0), 0).unwrap();
+        assert_eq!(layout.len(), n);
+        assert!(finite(&layout));
+    }
+    // Large but representable forces still give a layout.
+    for k in [1e100, 1e-100, 0.3] {
+        let layout = spring_layout(&path, Some(k), 50, 1e-4, false, 1.0, (0.0, 0.0), 0).unwrap();
+        assert!(finite(&layout), "{k}: {layout:?}");
     }
 }
