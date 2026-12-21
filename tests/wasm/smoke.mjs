@@ -1,5 +1,7 @@
-// Smoke test of the real WebAssembly module through the JavaScript wrapper (run by CI and by
-// `python scripts/verify.py`): node tests/wasm/smoke.mjs [path/to/chronograph_wasm.wasm]
+// Smoke test of the real WebAssembly module through the JavaScript wrapper. CI's `wasm` job runs
+// it; no `scripts/verify.py` profile does (see docs/verification.md). By hand:
+//   cargo build --locked --profile wasm --target wasm32-unknown-unknown -p chronograph-wasm
+//   node tests/wasm/smoke.mjs [path/to/chronograph_wasm.wasm]
 //
 // It exercises what only the wasm32 build can get wrong: the exports and memory protocol,
 // memory growth during a request, the single-threaded fallback of the parallel algorithms,

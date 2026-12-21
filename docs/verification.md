@@ -30,11 +30,12 @@ and are deleted when the profile ends; set `CHRONOGRAPH_KEEP_TEMP=1` to keep the
 Logs and summaries always stay under `build/evidence/`.
 
 **quick** — `cargo fmt --check`; `cargo clippy --workspace --all-targets -D warnings`; native tests
-(`cargo test --locked`, including the quick property subset); the same fmt/clippy/test trio for the
-benchmark harness, which is a separate Cargo workspace (`crates/chronograph-bench`, own `Cargo.lock`,
-so its output-only `serde_json` dependency never enters the lockfile shipped in the source
-distribution) and for the GPU kernels, a third workspace (`crates/chronograph-gpu`, own
-`Cargo.lock`; its tests name the adapter they ran on or skip without one); the Rust Tokyo example; `ruff check` and `ruff format --check` (pinned in
+(`cargo test --locked`, including the quick property subset and the WebAssembly protocol tests,
+which run natively); the same fmt/clippy/test trio for the benchmark harness, which is a separate
+Cargo workspace (`crates/chronograph-bench`, own `Cargo.lock`, so its output-only `serde_json`
+dependency never enters the lockfile shipped in the source distribution) and for the GPU kernels,
+a third workspace (`crates/chronograph-gpu`, own `Cargo.lock`; its tests name the adapter they ran
+on or skip without one); the Rust Tokyo example; `ruff check` and `ruff format --check` (pinned in
 `requirements-dev.txt`); the self-tests of the benchmark and verification scripts
 (`tests/scripts`, standard library only); the tests of the documentation site generator
 (`tests/site/test_build_site.py`, run with the pinned tool environment because they need
@@ -61,8 +62,9 @@ policy is an explicit list of reviewed licenses in `scripts/verify.py` — MIT, 
 the LLVM exception), BSD-2-Clause, ISC, Zlib and Unicode-3.0: an SPDX expression passes when one of
 its alternatives uses these alone, so `MIT OR Apache-2.0 OR LGPL-2.1-or-later` passes and
 `MIT AND EPL-2.0` does not; any other identifier (copyleft or not, `LicenseRef-…` included), any
-other exception and any malformed expression fail the step until the license is reviewed. Coverage and advisories are mandatory steps: a missing tool is reported as
-UNAVAILABLE and fails the profile. The `x86_64-pc-windows-gnu` Rust toolchain ships no profiler
+other exception and any malformed expression fail the step until the license is reviewed. Coverage
+and advisories are mandatory steps: a missing tool is reported as UNAVAILABLE and fails the
+profile. The `x86_64-pc-windows-gnu` Rust toolchain ships no profiler
 runtime, so on a Windows host without the MSVC tools coverage is UNAVAILABLE and the profile cannot
 pass locally; the CI job `full profile` runs the whole profile on Linux. The wheel has no Python
 runtime dependencies, so there is no Python advisory scan; development and test tools are pinned in
@@ -88,6 +90,18 @@ extension) followed by acceptance, and an external Cargo project that depends on
 
 **bench** — the smoke and standard benchmark profiles (`scripts/bench.py`) and their reports
 (`scripts/bench_report.py`); `--with-target` adds the stretch profile when resources allow.
+
+**Outside the profiles: the real WebAssembly module.** No profile builds the `wasm32` module or
+runs the JavaScript wrapper; the profiles check the WebAssembly protocol natively only. The smoke
+test of the real module through the wrapper (`tests/wasm/smoke.mjs`) runs in the CI job `wasm` (see
+[below](#continuous-integration)) or by hand, with the `wasm32-unknown-unknown` Rust target and
+Node.js installed:
+
+```bash
+rustup target add wasm32-unknown-unknown
+cargo build --locked --profile wasm --target wasm32-unknown-unknown -p chronograph-wasm
+node tests/wasm/smoke.mjs   # or: node tests/wasm/smoke.mjs path/to/chronograph_wasm.wasm
+```
 
 ## Test inventory
 
@@ -233,12 +247,16 @@ writes minimized reports, and that the promoted reductions fail on that mutant.
 
 ## Continuous integration
 
-`.github/workflows/ci.yml` (read-only token, actions pinned by commit SHA) runs on every push and
-pull request: the quick profile, rustdoc and doc tests and release-mode tests on Ubuntu, Windows
-(MSVC) and macOS; the complete full profile on Ubuntu (property campaign, mutation controls, FFI
-pass, smoke benchmark, line coverage, advisories; `cargo-llvm-cov` 0.9.4 and `cargo-audit` 0.23.0
-are installed from their release archives after a SHA-256 check); an MSRV job (Rust 1.88.0,
-`chronograph-core`); and the dist profile for CPython 3.11, 3.12, 3.13, 3.14, 3.15, 3.14t and 3.15t
+`.github/workflows/ci.yml` (read-only token, actions pinned by commit SHA) runs for pushes to
+`main`, for every pull request and on manual dispatch; a push to another branch runs nothing until
+a pull request is opened for it. Its jobs: the quick profile, rustdoc and doc tests and
+release-mode tests on Ubuntu, Windows (MSVC) and macOS; the complete full profile on Ubuntu
+(property campaign, mutation controls, FFI pass, smoke benchmark, line coverage, advisories;
+`cargo-llvm-cov` 0.9.4 and `cargo-audit` 0.23.0 are installed from their release archives after a
+SHA-256 check); an MSRV job (Rust 1.88.0, `chronograph-core`); `wasm`, which builds the real
+`wasm32` module and runs `node tests/wasm/smoke.mjs` through the JavaScript wrapper on the
+runner's Node.js; `gpu`, which runs the GPU kernels' tests on Mesa's software Vulkan driver
+(lavapipe) with `CHRONOGRAPH_REQUIRE_GPU=1` and a small GPU benchmark; and the dist profile for CPython 3.11, 3.12, 3.13, 3.14, 3.15, 3.14t and 3.15t
 on Ubuntu and Windows, 3.11, 3.14t, 3.15 and 3.15t on macOS (arm64) and 3.11, 3.14t and 3.15 on
 Ubuntu arm64, so that every OS/architecture builds and installs each wheel family (`cp311-abi3`,
 `cp314-cp314t`, `cp315-abi3.abi3t`) under a matching interpreter (`tests/scripts/test_ci_matrix.py`
