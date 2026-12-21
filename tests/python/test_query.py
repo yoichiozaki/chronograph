@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import random
+import statistics
 import unittest
 from typing import Any
 
@@ -203,6 +204,15 @@ class Semantics(unittest.TestCase):
         self.assertEqual(self.rows(text, nan), ((False, False, False, False, True),))
         self.assertEqual(self.rows("RETURN 1 < $v, $v < $v, $v >= 1.5, $v = $v", nan), ((False,) * 4,))
         self.assertEqual(self.rows("RETURN $v < 'a', $v < null", nan), ((None, None),))
+
+    def test_averages_are_exact(self) -> None:
+        for xs in ([2**62 + 1, -(2**62)], [1e308, 1e308], [2**53, 1, -(2**53)], [2**53, -(2**53), 1]):
+            g = cg.Graph()
+            for i, x in enumerate(xs):
+                g.add_node(str(i), {"x": x})
+            g.add_node("no value")
+            with self.subTest(xs=xs):
+                self.assertEqual(cg.query(g.commit(), "MATCH (n) RETURN avg(n.x)").value(), statistics.mean(xs))
 
 
 if __name__ == "__main__":

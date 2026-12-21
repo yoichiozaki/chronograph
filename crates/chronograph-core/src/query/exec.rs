@@ -1030,18 +1030,21 @@ impl<'a> Cx<'a> {
             "min" => values.into_iter().min_by(cmp_total).unwrap_or(V::Null),
             "max" => values.into_iter().max_by(cmp_total).unwrap_or(V::Null),
             "sum" | "avg" => {
-                let mut int_sum: Option<i64> = Some(0);
-                let mut float_sum = 0.0;
-                let n = values.len();
+                // Integers are added exactly (an i128 holds any realistic number of i64 values),
+                // floats on their own, so that integer cancellation is never lost to rounding.
+                let mut ints: i128 = 0;
+                let mut floats = 0.0;
+                let mut any_float = false;
                 for v in &values {
                     match v {
                         V::Int(i) => {
-                            int_sum = int_sum.and_then(|s| s.checked_add(*i));
-                            float_sum += *i as f64;
+                            ints = ints
+                                .checked_add(i128::from(*i))
+                                .ok_or_else(|| err(format!("{name}() overflows")))?;
                         }
                         V::Float(f) => {
-                            int_sum = None;
-                            float_sum += f;
+                            any_float = true;
+                            floats += f;
                         }
                         other => {
                             return Err(err(format!(
@@ -1051,17 +1054,32 @@ impl<'a> Cx<'a> {
                         }
                     }
                 }
-                let all_int = values.iter().all(|v| matches!(v, V::Int(_)));
                 if name == "avg" {
-                    if n == 0 {
-                        V::Null
-                    } else {
-                        V::Float(float_sum / n as f64)
+                    if values.is_empty() {
+                        return Ok(V::Null);
                     }
-                } else if all_int {
-                    V::Int(int_sum.ok_or_else(|| err("sum() overflows 64-bit integers"))?)
+                    let n = values.len() as f64;
+                    let mean = (ints as f64 + floats) / n;
+                    let finite = values
+                        .iter()
+                        .all(|v| !matches!(v, V::Float(f) if !f.is_finite()));
+                    if mean.is_finite() || !finite {
+                        V::Float(mean)
+                    } else {
+                        // The total of finite values overflowed: add the values divided by n.
+                        let scaled: f64 = values
+                            .iter()
+                            .map(|v| match v {
+                                V::Float(f) => f / n,
+                                _ => 0.0,
+                            })
+                            .sum();
+                        V::Float(ints as f64 / n + scaled)
+                    }
+                } else if any_float {
+                    V::Float(ints as f64 + floats)
                 } else {
-                    V::Float(float_sum)
+                    V::Int(i64::try_from(ints).map_err(|_| err("sum() overflows 64-bit integers"))?)
                 }
             }
             _ => unreachable!("aggregate names are checked"),

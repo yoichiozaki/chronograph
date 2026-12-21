@@ -792,6 +792,117 @@ fn inequalities_with_nan_are_false() {
     );
 }
 
+#[test]
+fn averages_are_exact_for_integers_and_do_not_overflow() {
+    let avg = |xs: &[Value]| -> Value {
+        let mut g = Graph::directed();
+        for (i, x) in xs.iter().enumerate() {
+            g.add_node_with_attrs(&format!("n{i}"), [("x", x.clone())])
+                .unwrap();
+        }
+        let r = run(&g.commit(""), "MATCH (n) RETURN avg(n.x)");
+        r.rows[0][0].clone()
+    };
+    let int = Value::Int;
+    let p53 = 1i64 << 53;
+    assert_eq!(
+        avg(&[int((1 << 62) + 1), int(-(1 << 62))]),
+        Value::Float(0.5)
+    );
+    for xs in [
+        [int(p53), int(1), int(-p53)],
+        [int(p53), int(-p53), int(1)],
+        [int(1), int(p53), int(-p53)],
+    ] {
+        assert_eq!(avg(&xs), Value::Float(1.0 / 3.0), "{xs:?}");
+    }
+    assert_eq!(
+        avg(&[int(i64::MAX), int(i64::MAX)]),
+        Value::Float(i64::MAX as f64)
+    );
+    assert_eq!(
+        avg(&[int(i64::MIN), int(i64::MIN), int(i64::MIN)]),
+        Value::Float(i64::MIN as f64)
+    );
+    // Floats: no overflow of an intermediate total of finite values.
+    assert_eq!(
+        avg(&[Value::Float(1e308), Value::Float(1e308)]),
+        Value::Float(1e308)
+    );
+    assert_eq!(
+        avg(&[
+            Value::Float(1e308),
+            Value::Float(1e308),
+            Value::Float(-1e308)
+        ]),
+        Value::Float(1e308 / 3.0)
+    );
+    assert_eq!(
+        avg(&[Value::Float(-1e308), Value::Float(-1e308)]),
+        Value::Float(-1e308)
+    );
+    // Integers and floats together: the integers still cancel exactly.
+    assert_eq!(
+        avg(&[int((1 << 62) + 1), int(-(1 << 62)), Value::Float(0.5)]),
+        Value::Float(0.5)
+    );
+    // Infinite inputs keep their IEEE meaning.
+    assert_eq!(
+        avg(&[Value::Float(f64::INFINITY), Value::Float(1.0)]),
+        Value::Float(f64::INFINITY)
+    );
+    let Value::Float(nan) = avg(&[Value::Float(f64::INFINITY), Value::Float(f64::NEG_INFINITY)])
+    else {
+        panic!("avg is a float")
+    };
+    assert!(nan.is_nan());
+    // DISTINCT, ignored nulls and empty groups.
+    let mut g = Graph::directed();
+    for (id, x) in [("a", Some(1)), ("b", Some(1)), ("c", Some(2)), ("d", None)] {
+        match x {
+            Some(x) => g.add_node_with_attrs(id, [("x", Value::Int(x))]).unwrap(),
+            None => g.add_node(id).unwrap(),
+        }
+    }
+    let snap = g.commit("");
+    assert_eq!(
+        run(
+            &snap,
+            "MATCH (n) RETURN avg(n.x), avg(DISTINCT n.x), sum(n.x), sum(DISTINCT n.x)"
+        )
+        .rows,
+        [vec![
+            Value::Float(4.0 / 3.0),
+            Value::Float(1.5),
+            Value::Int(4),
+            Value::Int(3)
+        ]]
+    );
+    assert_eq!(
+        run(&snap, "MATCH (n) WHERE n.x > 5 RETURN avg(n.x), sum(n.x)").rows,
+        [vec![Value::Null, Value::Int(0)]]
+    );
+    // sum() is exact as well: an intermediate overflow that cancels is no error, a total
+    // outside 64 bits is.
+    let mut g = Graph::directed();
+    for (id, x) in [("a", i64::MAX), ("b", 1), ("c", -1)] {
+        g.add_node_with_attrs(id, [("x", Value::Int(x))]).unwrap();
+    }
+    let snap = g.commit("");
+    assert_eq!(
+        run(&snap, "MATCH (n) RETURN sum(n.x)").rows,
+        [vec![Value::Int(i64::MAX)]]
+    );
+    assert!(matches!(
+        query(
+            &snap,
+            "MATCH (n) WHERE n.x > 0 RETURN sum(n.x)",
+            &BTreeMap::new()
+        ),
+        Err(Error::InvalidArgument(_))
+    ));
+}
+
 /// The same expectations as the wasm32 smoke test (tests/wasm/smoke.mjs), where `usize` has 32
 /// bits: counts and bounds at and beyond `2^32` must not wrap.
 #[test]

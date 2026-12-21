@@ -116,7 +116,10 @@ assert before is not None and cg.query(before, "MATCH (n:Port) RETURN n").value(
 
 Function names are case-insensitive. `range(a, b, step)` lists `a`, `a + step`, ... as far as
 `b` inclusive (`step` defaults to 1 and must not be 0); it is empty when `b` lies behind `a` in
-the direction of `step` (`range(2, 1)` and `range(1, 2, -1)` are `[]`). A global aggregate over
+the direction of `step` (`range(2, 1)` and `range(1, 2, -1)` are `[]`). `sum` adds integers
+exactly (an integer result outside 64 bits is an error) and returns a float when any value is a
+float; `avg` returns a float computed from the exact integer total (`avg` of
+`2^62 + 1` and `-2^62` is `0.5`) and never overflows on finite values. A global aggregate over
 no rows returns one row (`count(*) = 0`, `sum = 0`, `avg`, `min`, `max = null`, `collect = []`).
 
 ## Results and errors
