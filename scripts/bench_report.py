@@ -106,10 +106,25 @@ def load(run: Path) -> tuple[dict[str, Any], list[dict[str, Any]], list[str]]:
         docs.append(doc)
     problems += verification_problems(manifest, docs)
     problems += plan_problems(manifest, docs)
+    problems += memory_problems(docs)
     if not any(not d["_meta"].get("warmup") for d in docs):
         problems.append("no measured process: nothing to report")
     manifest["_expected_processes"] = len(expected)
     return manifest, docs, problems
+
+
+def memory_problems(docs: list[dict[str, Any]]) -> list[str]:
+    """The process-wide live peak must cover the setup and every cohort's peak. Schema-1 raw data
+    recorded the peak of the last cohort only, so it is not checked."""
+    problems = []
+    for d in docs:
+        if d.get("schema") == "chronograph-bench/1":
+            continue
+        process = d["memory"]["process_live_peak"]
+        highest = max([d["memory"]["live_after_setup"], *(c["memory"]["peak_during"] for c in d["cohorts"])])
+        if process < highest:
+            problems.append(f"{d['_meta']['tag']}: process live peak {process:,} below a phase peak of {highest:,}")
+    return problems
 
 
 def manifest_problems(manifest: dict[str, Any]) -> list[str]:

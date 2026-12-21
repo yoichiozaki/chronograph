@@ -14,10 +14,13 @@ pub struct Counting;
 
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
+/// High-water mark of the whole process; never reset.
+static PROCESS_PEAK: AtomicUsize = AtomicUsize::new(0);
 
 fn grow(bytes: usize) {
     let now = LIVE.fetch_add(bytes, Relaxed) + bytes;
     PEAK.fetch_max(now, Relaxed);
+    PROCESS_PEAK.fetch_max(now, Relaxed);
 }
 
 // SAFETY: every method delegates to `System` with the caller's arguments unchanged; see the
@@ -68,6 +71,12 @@ pub fn peak() -> usize {
     PEAK.load(Relaxed)
 }
 
+/// Peak of [`live`] over the whole process (setup and every cohort); [`reset_peak`] does not
+/// affect it.
+pub fn process_peak() -> usize {
+    PROCESS_PEAK.load(Relaxed)
+}
+
 pub fn reset_peak() {
     PEAK.store(LIVE.load(Relaxed), Relaxed);
 }
@@ -100,5 +109,30 @@ mod tests {
         drop(v);
         let after = super::live();
         assert!(after <= before + SLACK, "{before} -> {after}");
+    }
+
+    #[test]
+    fn process_peak_survives_cohort_resets() {
+        let _serial = crate::serial();
+        const MIB: usize = 1 << 20;
+        // Readings are taken while the buffers are alive: the test runner may free memory
+        // concurrently (e.g. thread-local state of the previous test's exiting thread), so
+        // `live` before the allocation is not a stable baseline. The slack absorbs allocations
+        // of other threads between an allocation and the reading.
+        const SLACK: usize = 64 << 10;
+        let large = std::hint::black_box(vec![1u8; 8 * MIB]); // an earlier, larger phase
+        let during = super::live();
+        drop(large);
+        super::reset_peak();
+        let small = std::hint::black_box(vec![1u8; MIB]);
+        let cohort_peak = super::peak();
+        drop(small);
+        assert!(cohort_peak + 4 * MIB < during, "{cohort_peak} vs {during}");
+        assert!(
+            super::process_peak() + SLACK >= during,
+            "{} < {during}",
+            super::process_peak()
+        );
+        assert!(super::process_peak() >= cohort_peak);
     }
 }

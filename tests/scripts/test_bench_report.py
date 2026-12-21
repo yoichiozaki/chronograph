@@ -270,6 +270,14 @@ C_DOC = "smoke-sssp-ring-stream-C-rep0"
 
 
 class RetainedMemory(ReportTestCase):
+    def test_process_peak_must_cover_every_phase(self) -> None:
+        run = Run()
+        run.docs[C_DOC]["cohorts"][0]["memory"]["peak_during"] = 9_000
+        self.assertRefused(run, f"{C_DOC}: process live peak 8,192 below a phase peak of 9,000")
+        run = Run(schema=1)  # the old harness recorded only the last cohort's peak
+        run.docs[C_DOC]["cohorts"][0]["memory"]["peak_during"] = 9_000
+        self.report(run)
+
     def test_new_accounting_is_described(self) -> None:
         text = self.report(Run(families=("stream", "retain")))
         self.assertIn("what dropping only the retained siblings frees", text)

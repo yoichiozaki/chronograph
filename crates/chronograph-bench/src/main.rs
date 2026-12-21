@@ -785,7 +785,7 @@ fn run(a: &Args) -> Value {
         "memory": {
             "live_before_setup": live_before_setup,
             "live_after_setup": live_after_setup,
-            "process_live_peak": memory::peak(),
+            "process_live_peak": memory::process_peak(),
         },
         "cohorts": cohorts,
         "unit_note": "times in nanoseconds; memory in bytes requested from the allocator (excludes allocator overhead)",
@@ -957,6 +957,30 @@ mod tests {
             // Everything above the baseline after the drop is the bookkeeping itself.
             assert!(m["residual_after_drop"].as_i64().unwrap().abs() < 64 << 10);
         }
+    }
+
+    #[test]
+    fn process_peak_covers_every_cohort_and_the_setup() {
+        let _serial = serial();
+        // The larger cohort first: global shortcuts change most labels of every retained sibling.
+        let doc = smoke_run(&[
+            "--method",
+            "C",
+            "--family",
+            "retain",
+            "--cohorts",
+            "global,nonimproving",
+        ]);
+        let process = doc["memory"]["process_live_peak"].as_u64().unwrap();
+        let peaks: Vec<u64> = doc["cohorts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["memory"]["peak_during"].as_u64().unwrap())
+            .collect();
+        assert!(peaks[0] > peaks[1], "{peaks:?}");
+        assert!(process >= peaks[0], "{process} < {peaks:?}");
+        assert!(process >= doc["memory"]["live_after_setup"].as_u64().unwrap());
     }
 
     #[test]

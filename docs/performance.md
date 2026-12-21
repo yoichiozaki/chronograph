@@ -177,7 +177,12 @@ ranges show them.
   this page used the earlier accounting, which divided all growth during the cohort by the sibling
   count: their bytes per sibling and bytes left after drop include the records allocated with each
   scenario, 2,156–3,408 bytes per sibling (the difference between the reported value and what
-  dropping the siblings freed, read from the raw data of the smoke, standard and target runs).
+  dropping the siblings freed, read from the raw data of the smoke, standard and target runs). The
+  raw data's `process_live_peak` is the high-water mark of the whole process (setup and every
+  cohort); in the published runs it was read from a counter reset at every cohort and covered only
+  the last one (150 of 360 standard and 42 of 360 smoke documents report a value below one of
+  their cohort peaks). It is not quoted on this page; reports now refuse new raw data whose process
+  peak is below a phase peak.
 - **Resource limits**: before measuring, `scripts/bench.py` pilots every kind × workload × method
   with 3 retained siblings of every cohort and estimates each process's peak for the requested
   number of siblings (the profile's count, or `--scenarios`) with a 25% margin. The retain family
