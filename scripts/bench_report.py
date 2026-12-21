@@ -8,7 +8,12 @@ Refuses to report (exit 1) when processes are missing or failed, when any scenar
 with the independent oracle or lacks its oracle comparison, when a scenario was not compared on
 the vertices its verification mode promises (every vertex for smoke and standard, a labelled
 sample only for target; unverified runs are never reported), or when methods saw different
-plans. Warm-up repetitions are
+plans: every document must describe the process of its slot (profile, kind, workload, family,
+method, repetition, seed, policy), all documents of a workload must share the generator, graph,
+cohorts and plan fingerprint, and every cohort must hold exactly the promised scenarios, one
+record per scenario in plan order (schema-2 scenario fingerprints, or for schema-1 data the edit
+counts and the oracle's view of each scenario). ``--compare`` additionally refuses runs that
+differ in seeds, harness flags, machine, generator or plans. Warm-up repetitions are
 excluded. Medians/ranges are across process repetitions; p95 values pool individual scenarios
 of all measured repetitions (counts shown). Ratios are paired per (repetition, scenario).
 """
@@ -60,43 +65,132 @@ def fmt_bytes(b: float) -> str:
     return f"{b:,.1f} GiB"
 
 
+def slots(manifest: dict[str, Any]) -> list[tuple[int, str, str, str, str]]:
+    """Every (repetition, kind, workload, family, method) process the manifest promises."""
+    return [
+        (rep, kind, workload, family, method)
+        for rep in range(manifest["warmup"] + manifest["reps"])
+        for kind in manifest["kinds"]
+        for workload in manifest["workloads"]
+        for family in manifest["families"]
+        for method in manifest["methods"]
+    ]
+
+
+def slot_tag(profile: str, slot: tuple[int, str, str, str, str]) -> str:
+    rep, kind, workload, family, method = slot
+    return f"{profile}-{kind}-{workload}-{family}-{method}-rep{rep}"
+
+
 def load(run: Path) -> tuple[dict[str, Any], list[dict[str, Any]], list[str]]:
     manifest = json.loads((run / "manifest.json").read_text(encoding="utf-8"))
     problems: list[str] = []
     docs = []
-    expected = 0
-    for rep in range(manifest["warmup"] + manifest["reps"]):
-        for kind in manifest["kinds"]:
-            for workload in manifest["workloads"]:
-                for family in manifest["families"]:
-                    for method in manifest["methods"]:
-                        expected += 1
-                        tag = f"{manifest['profile']}-{kind}-{workload}-{family}-{method}-rep{rep}"
-                        path = run / "raw" / f"{tag}.json"
-                        meta_path = run / "raw" / f"{tag}.meta.json"
-                        if not path.exists() or not meta_path.exists():
-                            problems.append(f"missing {tag}")
-                            continue
-                        doc = json.loads(path.read_text(encoding="utf-8"))
-                        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                        if meta["exit_code"] != 0:
-                            problems.append(f"failed {tag}")
-                        doc["_meta"] = meta
-                        docs.append(doc)
+    expected = slots(manifest)
+    for slot in expected:
+        tag = slot_tag(manifest["profile"], slot)
+        path = run / "raw" / f"{tag}.json"
+        meta_path = run / "raw" / f"{tag}.meta.json"
+        if not path.exists() or not meta_path.exists():
+            problems.append(f"missing {tag}")
+            continue
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        if meta["exit_code"] != 0:
+            problems.append(f"failed {tag}")
+        doc["_meta"] = meta
+        problems += slot_problems(manifest, doc, slot, tag)
+        docs.append(doc)
     problems += verification_problems(manifest, docs)
-    # Plan consistency: same graph and scenario counts for every method of a configuration.
-    shape: dict[tuple[str, str, str], set[str]] = defaultdict(set)
-    for d in docs:
-        key = (d["kind"], d["workload"], d["family"])
-        sig = json.dumps(
-            [d["graph"]["vertices"], d["graph"]["edges"], [(c["cohort"], c["scenarios"]) for c in d["cohorts"]]]
-        )
-        shape[key].add(sig)
-    for key, sigs in shape.items():
-        if len(sigs) != 1:
-            problems.append(f"inconsistent plans for {key}: {sigs}")
-    manifest["_expected_processes"] = expected
+    problems += plan_problems(manifest, docs)
+    manifest["_expected_processes"] = len(expected)
     return manifest, docs, problems
+
+
+def slot_problems(
+    manifest: dict[str, Any], doc: dict[str, Any], slot: tuple[int, str, str, str, str], tag: str
+) -> list[str]:
+    """A document must describe the process its file name stands for, with the manifest's
+    profile, seed and policy (runs before 0.2 recorded no policy: conservative)."""
+    rep, kind, workload, family, method = slot
+    want = {
+        "profile": manifest["profile"],
+        "kind": kind,
+        "workload": workload,
+        "family": family,
+        "method": method,
+        "rep": rep,
+        "seed": manifest["seed"],
+        "policy": manifest.get("policy") or "conservative",
+    }
+    got = {key: doc.get(key) for key in want} | {"policy": doc.get("policy") or "conservative"}
+    diffs = [f"{key} {got[key]!r} instead of {value!r}" for key, value in want.items() if got[key] != value]
+    meta = doc["_meta"]
+    if (meta.get("tag"), meta.get("rep"), meta.get("warmup")) != (tag, rep, rep < manifest["warmup"]):
+        diffs.append(f"process metadata {meta.get('tag')!r} rep {meta.get('rep')!r} warm-up {meta.get('warmup')!r}")
+    return [f"{tag}: {', '.join(diffs)}"] if diffs else []
+
+
+def scenario_identity(kind: str, record: dict[str, Any]) -> tuple[Any, ...]:
+    """What identifies the scenario a record measured. Schema 2 records carry a fingerprint of
+    the edits; schema 1 records are identified by their edit and commit counts and by the
+    oracle's view of the scenario (improved and changed distances, or the component count),
+    which every method and repetition of the same scenario shares."""
+    if "scenario_digest" in record:
+        return ("digest", record["scenario_digest"])
+    oracle = ("improved", "changed") if kind == "sssp" else ("components",)
+    return ("oracle", *(record.get(key) for key in ("edits", "commits", *oracle)))
+
+
+def plan_problems(manifest: dict[str, Any], docs: list[dict[str, Any]]) -> list[str]:
+    """Every method and repetition of a (kind, workload) must have measured the same graph and the
+    same scenarios, one record per scenario in plan order, as many as the run promises."""
+    problems = []
+    for field in ("schema", "generator", "chronograph_core"):
+        values = sorted({str(d.get(field)) for d in docs})
+        if len(values) > 1:
+            problems.append(f"documents disagree on {field}: {values}")
+    override = manifest.get("scenario_override")
+    groups: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    for d in docs:
+        groups[(d["kind"], d["workload"])].append(d)
+    for (kind, workload), group in sorted(groups.items()):
+        limit = (manifest.get("retain_limit") or {}).get(kind)
+        graphs = {json.dumps(d["graph"], sort_keys=True) for d in group}
+        if len(graphs) != 1:
+            problems.append(f"{kind}/{workload}: documents describe different graphs or plan sizes: {sorted(graphs)}")
+        digests = sorted({str(d.get("plan_digest")) for d in group})
+        if len(digests) != 1:
+            problems.append(f"{kind}/{workload}: documents measured different plans (plan digests {digests})")
+        cohort_lists = sorted({json.dumps([c["cohort"] for c in d["cohorts"]]) for d in group})
+        if len(cohort_lists) != 1:
+            problems.append(f"{kind}/{workload}: documents measured different cohorts: {cohort_lists}")
+        reference: dict[tuple[str, int], tuple[Any, ...]] = {}
+        for d in group:
+            tag = d["_meta"]["tag"]
+            siblings = d["graph"]["siblings"]
+            if override and siblings != override:
+                problems.append(f"{tag}: {siblings} scenarios per cohort, the manifest overrides {override}")
+            want = min(siblings, limit) if d["family"] == "retain" and limit else siblings
+            names = [c["cohort"] for c in d["cohorts"]]
+            if not names or len(set(names)) != len(names):
+                problems.append(f"{tag}: cohorts {names}")
+            for c in d["cohorts"]:
+                count = len(c["records"])
+                if count != c["scenarios"] or count != want:
+                    problems.append(
+                        f"{tag} cohort {c['cohort']}: {count} records, {c['scenarios']} declared, {want} expected"
+                    )
+                differ = 0
+                for i, r in enumerate(c["records"]):
+                    identity = scenario_identity(kind, r)
+                    differ += reference.setdefault((c["cohort"], i), identity) != identity
+                if differ:
+                    problems.append(
+                        f"{tag} cohort {c['cohort']}: {differ} records measured other scenarios than the same "
+                        "positions of the other documents"
+                    )
+    return problems
 
 
 def expected_verified(mode: str, vertices: int) -> int:
@@ -198,6 +292,9 @@ def analyze(manifest: dict[str, Any], docs: list[dict[str, Any]]) -> dict[str, A
         by_key = {(rep, i): r for rep, i, r in items}
         for other in ("A", "B"):
             peer = {(rep, i): r for rep, i, r in rec.get((kind, workload, family, cohort, other), [])}
+            if peer and set(peer) != set(by_key):
+                # load() proves that every method measured the same scenarios; never pair others.
+                raise ValueError(f"unpaired records for {kind}/{workload}/{cohort}: C vs {other}")
             pairs = [peer[k]["branch_to_probe_ns"] / by_key[k]["branch_to_probe_ns"] for k in by_key if k in peer]
             ab = None
             if other == "B":
@@ -546,6 +643,81 @@ KERNEL_NOTE = (
     "Same generator, seeds, profile, harness flags and machine; only the library changed (see "
     "`docs/decisions.md`, item 16)."
 )
+# What a before/after comparison holds fixed (the note above claims it): the profile, seeds and
+# harness flags of the manifest and the machine (processor, architecture, logical CPUs). The OS
+# build and the toolchain are listed in the output when they differ.
+COMPARE_FIXED = (
+    "profile",
+    "seed",
+    "reps",
+    "warmup",
+    "workloads",
+    "kinds",
+    "families",
+    "methods",
+    "policy",
+    "verify",
+    "scenario_override",
+    "retain_limit",
+    "release_profile",
+    "machine",
+    "processor",
+    "cpu_count",
+)
+COMPARE_LISTED = ("platform", "toolchain")
+
+
+class CompareRefused(Exception):
+    """Two runs that are not comparable as the before/after note claims."""
+
+
+def oracle_identity(kind: str, record: dict[str, Any]) -> tuple[Any, ...]:
+    oracle = ("improved", "changed") if kind == "sssp" else ("components",)
+    return tuple(record.get(key) for key in ("edits", "commits", *oracle))
+
+
+def run_identity(manifest: dict[str, Any], docs: list[dict[str, Any]]) -> dict[str, Any]:
+    """The fixed parts of a run: manifest settings, machine, generator and the measured plans
+    (every scenario's edit counts and oracle view, which both schemas record, plus the plan
+    fingerprints of schema 2)."""
+    identity: dict[str, Any] = {key: manifest.get(key) for key in COMPARE_FIXED}
+    identity["policy"] = manifest.get("policy") or "conservative"
+    # The flags, not where they are declared (the harness moved to its own workspace in 0.1).
+    identity["release_profile"] = str(manifest.get("release_profile")).split(" (")[0]
+    identity["generator"] = sorted({str(d.get("generator")) for d in docs})
+    plans: dict[str, dict[str, list[Any]]] = defaultdict(dict)
+    digests: dict[str, set[str]] = defaultdict(set)
+    for d in docs:
+        key = f"{d['kind']}/{d['workload']}"
+        for c in d["cohorts"]:
+            seen = plans[key].setdefault(c["cohort"], [])
+            for i, r in enumerate(c["records"]):
+                if i == len(seen):
+                    seen.append(list(oracle_identity(d["kind"], r)))
+        if d.get("plan_digest"):
+            digests[key].add(d["plan_digest"])
+    identity["plans"] = {key: dict(sorted(cohorts.items())) for key, cohorts in sorted(plans.items())}
+    identity["plan_digests"] = {key: sorted(values) for key, values in sorted(digests.items())}
+    return identity
+
+
+def compare_problems(
+    before: tuple[dict[str, Any], list[dict[str, Any]], list[str]],
+    after: tuple[dict[str, Any], list[dict[str, Any]], list[str]],
+) -> list[str]:
+    """Why two loaded runs cannot be compared as "same inputs, machine and flags"."""
+    problems = [f"before: {p}" for p in before[2][:10]] + [f"after: {p}" for p in after[2][:10]]
+    old, new = run_identity(*before[:2]), run_identity(*after[:2])
+    for key in (*COMPARE_FIXED, "generator"):
+        if old[key] != new[key]:
+            problems.append(f"{key} differs: {old[key]!r} -> {new[key]!r}")
+    for key in sorted(set(old["plans"]) | set(new["plans"])):
+        if old["plans"].get(key) != new["plans"].get(key):
+            problems.append(f"{key}: the runs measured different scenarios")
+        old_digests, new_digests = old["plan_digests"].get(key), new["plan_digests"].get(key)
+        if old_digests and new_digests and old_digests != new_digests:
+            problems.append(f"{key}: plan digests differ")
+    return problems
 
 
 def compare_markdown(
@@ -554,21 +726,31 @@ def compare_markdown(
     title: str = "Before/after the kernel optimization",
     note: str = KERNEL_NOTE,
 ) -> str:
-    """Before/after tables from two analysed runs of the same profile (summary.json of each)."""
-    before = json.loads((before_dir / "summary.json").read_text(encoding="utf-8"))["analysis"]
-    after = json.loads((after_dir / "summary.json").read_text(encoding="utf-8"))["analysis"]
-    if before["profile"] != after["profile"]:
-        raise SystemExit("compare: runs use different profiles")
+    """Before/after tables from two runs of the same plans, flags and machine (raw data of each).
+    Raises CompareRefused when the runs are not comparable that way."""
+    loaded_before, loaded_after = load(before_dir), load(after_dir)
+    problems = compare_problems(loaded_before, loaded_after)
+    if problems:
+        raise CompareRefused(problems)
+    before = analyze(*loaded_before[:2])
+    after = analyze(*loaded_after[:2])
+    listed = [
+        f"{key} {loaded_before[0].get(key)!r} → {loaded_after[0].get(key)!r}"
+        for key in COMPARE_LISTED
+        if loaded_before[0].get(key) != loaded_after[0].get(key)
+    ]
     key = ("kind", "workload", "family", "cohort", "method")
     old = {tuple(r[k] for k in key): r for r in before["rows"]}
     new = {tuple(r[k] for k in key): r for r in after["rows"]}
     if set(old) != set(new):
-        raise SystemExit("compare: runs cover different configurations")
+        raise CompareRefused(["runs cover different configurations"])
     lines = [
         f"### {title}: `{before['run_id']}` → `{after['run_id']}` (profile `{after['profile']}`)\n",
         f"{note} Method A does not use the library, so its ratio measures run-to-run drift. Ratios are "
         "after/before of the median branch→probe time (lower is faster); geometric mean and range over "
-        "all workload × cohort cells of the stream family.\n",
+        "all workload × cohort cells of the stream family."
+        + (f" Also different: {'; '.join(listed)}." if listed else "")
+        + "\n",
         "| Kind | Method | cells | geometric mean after/before | min | max |",
         "|---|---|---|---|---|---|",
     ]
@@ -657,7 +839,12 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("run", type=Path)
     ap.add_argument("--update-docs", action="store_true", help="replace the generated section of docs/performance.md")
-    ap.add_argument("--compare", type=Path, default=None, help="earlier run of the same profile: before/after tables")
+    ap.add_argument(
+        "--compare",
+        type=Path,
+        default=None,
+        help="earlier run with the same plans, seeds, harness flags and machine: before/after tables",
+    )
     ap.add_argument("--section", default=None, help="docs section name to update (default: derived from the run)")
     ap.add_argument("--title", default=None, help="heading of a --compare report")
     ap.add_argument("--note", default=None, help="explanation sentence of a --compare report")
@@ -665,12 +852,16 @@ def main(argv: list[str] | None = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     if args.compare:
-        md = compare_markdown(
-            args.compare,
-            args.run,
-            title=args.title or "Before/after the kernel optimization",
-            note=args.note or KERNEL_NOTE,
-        )
+        try:
+            md = compare_markdown(
+                args.compare,
+                args.run,
+                title=args.title or "Before/after the kernel optimization",
+                note=args.note or KERNEL_NOTE,
+            )
+        except CompareRefused as exc:
+            print("REFUSING TO COMPARE:\n  " + "\n  ".join(exc.args[0][:50]), file=sys.stderr)
+            return 1
         (args.run / "compare.md").write_text(md, encoding="utf-8")
         print(md)
         if args.update_docs:

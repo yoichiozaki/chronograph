@@ -14,7 +14,9 @@
 //! unsupported). Families: `stream` (one live scenario at a time) and `retain` (all siblings of
 //! a cohort kept alive). Timed blocks contain no printing; every query result is consumed
 //! through `black_box`. Verification against an independent oracle runs outside timed blocks.
-//! Output: one JSON document on stdout (`schema = chronograph-bench/1`).
+//! Output: one JSON document on stdout (`schema = chronograph-bench/2`). Schema 2 adds the
+//! fingerprints `plan_digest` (graph, probes and every scenario) and per-record
+//! `scenario_digest`, so reports can prove that compared records measured identical inputs.
 
 mod conventional;
 mod indexes;
@@ -637,6 +639,7 @@ fn run(a: &Args) -> Value {
         graph,
     };
     let generation_ns = ns(t);
+    let plan_digest = workload::plan_digest(&setup_data.graph, &setup_data.probes, &plans);
     let base_oracle = match a.kind {
         Kind::Sssp => setup_data
             .oracle
@@ -660,6 +663,7 @@ fn run(a: &Args) -> Value {
             }
             let Outcome { live, mut record } = run_scenario(a, &setup_data, &base, sc);
             verify(a, &setup_data, sc, i, &live, &base_oracle, &mut record);
+            record.insert("scenario_digest".into(), json!(sc.digest()));
             match a.family {
                 Family::Stream => {
                     let t = Instant::now();
@@ -701,7 +705,7 @@ fn run(a: &Args) -> Value {
         }));
     }
     json!({
-        "schema": "chronograph-bench/1",
+        "schema": "chronograph-bench/2",
         "generator": workload::GENERATOR_VERSION,
         "chronograph_core": chronograph_core::VERSION,
         "profile": p.name,
@@ -713,6 +717,7 @@ fn run(a: &Args) -> Value {
         "rep": a.rep,
         "seed": a.seed,
         "verify": a.verify.as_str(),
+        "plan_digest": plan_digest,
         "graph": {
             "vertices": setup_data.graph.n,
             "edges": setup_data.graph.edges.len(),
@@ -850,5 +855,45 @@ mod tests {
         assert!(sample.iter().all(|&i| i < 50_000));
         assert_eq!(sample, verify_indices(50_000, Verify::Sample, 1, 3));
         assert!(verify_indices(500, Verify::None, 1, 0).is_empty());
+    }
+
+    fn smoke_run(extra: &[&str]) -> Value {
+        let mut list = vec!["run", "--profile", "smoke", "--scenarios", "2"];
+        list.extend_from_slice(extra);
+        run(&args(&list).unwrap())
+    }
+
+    #[test]
+    fn every_method_records_the_same_plan_fingerprints() {
+        let _serial = serial();
+        let docs: Vec<Value> = ["A", "B", "C"]
+            .iter()
+            .map(|m| smoke_run(&["--method", m, "--cohorts", "local,delete"]))
+            .collect();
+        let digest = &docs[0]["plan_digest"];
+        assert_eq!(digest.as_str().map(str::len), Some(16));
+        let scenario_digests = |d: &Value| -> Vec<Value> {
+            d["cohorts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|c| c["records"].as_array().unwrap().clone())
+                .map(|r| r["scenario_digest"].clone())
+                .collect()
+        };
+        let first = scenario_digests(&docs[0]);
+        assert_eq!(first.len(), 4);
+        assert!(first.iter().all(Value::is_string));
+        for d in &docs {
+            assert_eq!(d["schema"], "chronograph-bench/2");
+            assert_eq!(&d["plan_digest"], digest);
+            assert_eq!(scenario_digests(d), first);
+        }
+        // Another seed, another plan; another cohort selection, another plan fingerprint.
+        assert_ne!(
+            &smoke_run(&["--seed", "7", "--cohorts", "local,delete"])["plan_digest"],
+            digest
+        );
+        assert_ne!(&smoke_run(&["--cohorts", "local"])["plan_digest"], digest);
     }
 }

@@ -408,6 +408,92 @@ impl Scenario {
     pub fn edits(&self) -> impl Iterator<Item = &Edit> {
         self.commits.iter().flatten()
     }
+
+    /// Fingerprint of the commits and edits, in order.
+    pub fn digest(&self) -> String {
+        let mut f = Fingerprint::new();
+        self.fingerprint(&mut f);
+        f.hex()
+    }
+
+    fn fingerprint(&self, f: &mut Fingerprint) {
+        f.u64(self.commits.len() as u64);
+        for commit in &self.commits {
+            f.u64(commit.len() as u64);
+            for e in commit {
+                let (tag, u, v, w) = match *e {
+                    Edit::Add(u, v, w) => (0, u, v, w),
+                    Edit::Remove(u, v) => (1, u, v, 0),
+                    Edit::Set(u, v, w) => (2, u, v, w),
+                };
+                f.u64(tag);
+                f.u64(u64::from(u));
+                f.u64(u64::from(v));
+                f.u64(w);
+            }
+        }
+    }
+}
+
+/// FNV-1a (64-bit) over a canonical encoding of generated inputs. Reports compare these
+/// fingerprints to prove that every method and repetition measured the same graph, probes and
+/// edits; it detects accidental differences and is not a cryptographic hash.
+#[derive(Clone, Copy, Debug)]
+pub struct Fingerprint(u64);
+
+impl Fingerprint {
+    pub fn new() -> Self {
+        Fingerprint(0xCBF2_9CE4_8422_2325)
+    }
+
+    pub fn bytes(&mut self, data: &[u8]) {
+        for &b in data {
+            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01B3);
+        }
+    }
+
+    pub fn u64(&mut self, x: u64) {
+        self.bytes(&x.to_le_bytes());
+    }
+
+    pub fn hex(self) -> String {
+        format!("{:016x}", self.0)
+    }
+}
+
+impl Default for Fingerprint {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Fingerprint of a whole plan: the base graph, the probe vertices and every scenario of every
+/// cohort (in order), including scenarios a retain limit leaves unmeasured.
+pub fn plan_digest(g: &BaseGraph, probes: &[u32], cohorts: &[(String, Vec<Scenario>)]) -> String {
+    let mut f = Fingerprint::new();
+    f.u64(g.n as u64);
+    f.u64(u64::from(g.directed));
+    f.u64(u64::from(g.source));
+    f.u64(g.edges.len() as u64);
+    for &(u, v, w) in &g.edges {
+        f.u64(u64::from(u));
+        f.u64(u64::from(v));
+        f.u64(w);
+    }
+    f.u64(probes.len() as u64);
+    for &p in probes {
+        f.u64(u64::from(p));
+    }
+    f.u64(cohorts.len() as u64);
+    for (name, plan) in cohorts {
+        f.u64(name.len() as u64);
+        f.bytes(name.as_bytes());
+        f.u64(plan.len() as u64);
+        for sc in plan {
+            sc.fingerprint(&mut f);
+        }
+    }
+    f.hex()
 }
 
 /// Tracks scenario-local edge state on top of the base graph so every edit is valid.
@@ -717,5 +803,32 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn fingerprints_change_with_any_input() {
+        let _serial = crate::serial();
+        let g = generate("ring", 400, 2000, 3, true);
+        let t = shortest_path_tree(&g);
+        let plan = vec![("local".to_string(), sssp_plan(&g, &t, "local", 4, 6, 11))];
+        let probes = [1, 2, 3];
+        let digest = plan_digest(&g, &probes, &plan);
+        assert_eq!(digest, plan_digest(&g, &probes, &plan));
+        assert_ne!(digest, plan_digest(&g, &[1, 2, 4], &plan));
+        let mut other = g.clone();
+        other.edges[0].2 += 1;
+        assert_ne!(digest, plan_digest(&other, &probes, &plan));
+        let mut swapped = plan.clone();
+        swapped[0].1.swap(0, 1);
+        assert_ne!(digest, plan_digest(&g, &probes, &swapped));
+        let sc = &plan[0].1[0];
+        let mut reordered = sc.clone();
+        reordered.commits[0].reverse();
+        assert_ne!(sc.digest(), reordered.digest());
+        let mut split = sc.clone();
+        let tail = split.commits[0].split_off(1);
+        split.commits.push(tail);
+        assert_ne!(sc.digest(), split.digest());
+        assert_eq!(sc.digest(), sc.clone().digest());
     }
 }

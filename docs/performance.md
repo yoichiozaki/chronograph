@@ -114,7 +114,14 @@ ranges show them.
   method per process, driven by `scripts/bench.py` (1 warm-up + 5 measured process repetitions,
   method order rotated per repetition). Reports: `scripts/bench_report.py`; raw JSON, manifests
   (environment, commands, seeds, limits, toolchain, source fingerprint) and reports stay under the
-  ignored `build/bench/<run-id>/`.
+  ignored `build/bench/<run-id>/`. Before any table is produced the report checks that every
+  document belongs to its slot (profile, kind, workload, family, method, repetition, seed, policy)
+  and that all methods and repetitions measured the same plan: raw data of schema 2 carries a
+  fingerprint of the generated graph, probes and edits (`plan_digest`) and of every scenario
+  (`scenario_digest`); for the schema-1 runs quoted on this page the report compares each
+  scenario's edit and commit counts and the oracle's view of it (improved and changed distances,
+  component counts) across all documents. `--compare` refuses runs that differ in seeds, flags,
+  machine, generator or plans.
 - **Generator** `gen-v1/splitmix64` (seed 20261220): five workloads — `ring` (ring + random
   shortcuts), `grid` (directed grid + local arcs), `components` (ten components; the source reaches
   10%), `hub` (hub ring with spokes and spoke–spoke arcs) and `chain` (weighted chain whose extra

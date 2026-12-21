@@ -32,6 +32,7 @@ class Run:
         warmup: int = 0,
         kinds: tuple[str, ...] = ("sssp",),
         families: tuple[str, ...] = ("stream",),
+        schema: int = 2,
     ) -> None:
         self.manifest: dict[str, Any] = {
             "run_id": "fixture",
@@ -63,7 +64,9 @@ class Run:
                 for family in families:
                     for method in ("A", "B", "C"):
                         tag = f"{profile}-{kind}-ring-{family}-{method}-rep{rep}"
-                        self.docs[tag] = self.doc(profile, kind, family, method, rep, verify, vertices, scenarios)
+                        self.docs[tag] = self.doc(
+                            profile, kind, family, method, rep, verify, vertices, scenarios, schema
+                        )
                         self.metas[tag] = {
                             "tag": tag,
                             "command": ["chronograph-bench", "run"],
@@ -78,7 +81,15 @@ class Run:
 
     @staticmethod
     def doc(
-        profile: str, kind: str, family: str, method: str, rep: int, verify: str, vertices: int, scenarios: int
+        profile: str,
+        kind: str,
+        family: str,
+        method: str,
+        rep: int,
+        verify: str,
+        vertices: int,
+        scenarios: int,
+        schema: int,
     ) -> dict[str, Any]:
         checked = {"all": vertices, "sample": min(2000, vertices), "none": 0}.get(verify, 0)
         cohorts = []
@@ -93,6 +104,8 @@ class Run:
                     verified_vertices=checked,
                     mismatches=0,
                 )
+                if schema >= 2:
+                    r["scenario_digest"] = f"{cohort}-{i:04d}"
                 if family == "retain":
                     del r["drop_ns"]
                 if kind == "sssp":
@@ -122,8 +135,8 @@ class Run:
                     "sharing_samples": [],
                 }
             )
-        return {
-            "schema": "chronograph-bench/1",
+        doc: dict[str, Any] = {
+            "schema": f"chronograph-bench/{schema}",
             "generator": "gen-v1/splitmix64",
             "chronograph_core": "0.4.0",
             "profile": profile,
@@ -148,6 +161,9 @@ class Run:
             "memory": {"live_before_setup": 0, "live_after_setup": 4096, "process_live_peak": 8192},
             "cohorts": cohorts,
         }
+        if schema >= 2:
+            doc["plan_digest"] = f"{kind}-ring-plan"
+        return doc
 
     def records(self, tag: str | None = None) -> list[dict[str, Any]]:
         docs = [self.docs[tag]] if tag else list(self.docs.values())
@@ -233,6 +249,137 @@ class Verification(ReportTestCase):
         run = Run(profile="target", verify="sample", vertices=5000)
         run.records("target-sssp-ring-stream-C-rep0")[0]["verified_vertices"] = 5000
         self.assertRefused(run, "not compared with the oracle on 2000 vertices")
+
+
+C_DOC = "smoke-sssp-ring-stream-C-rep0"
+
+
+class PlanIdentity(ReportTestCase):
+    def test_both_schemas_report(self) -> None:
+        for schema in (1, 2):
+            self.report(Run(schema=schema, reps=2, warmup=1, families=("stream", "retain")))
+
+    def test_documents_must_match_their_slot(self) -> None:
+        for field, value, fragment in (
+            ("seed", 7, "seed 7 instead of 20261220"),
+            ("policy", "dynamic", "policy 'dynamic' instead of 'conservative'"),
+            ("method", "B", "method 'B' instead of 'C'"),
+            ("rep", 3, "rep 3 instead of 0"),
+            ("workload", "grid", "workload 'grid' instead of 'ring'"),
+        ):
+            run = Run()
+            run.docs[C_DOC][field] = value
+            self.assertRefused(run, f"{C_DOC}: {fragment}")
+
+    def test_swapped_method_documents_are_refused(self) -> None:
+        run = Run()
+        a, b = "smoke-sssp-ring-stream-A-rep0", "smoke-sssp-ring-stream-B-rep0"
+        run.docs[a], run.docs[b] = run.docs[b], run.docs[a]
+        self.assertRefused(run, "method 'B' instead of 'A'", "method 'A' instead of 'B'")
+
+    def test_generator_change_is_refused(self) -> None:
+        run = Run()
+        run.docs[C_DOC]["generator"] = "gen-v2/splitmix64"
+        self.assertRefused(run, "documents disagree on generator")
+
+    def test_missing_first_record_is_refused(self) -> None:
+        for schema in (1, 2):
+            run = Run(schema=schema)
+            del run.docs[C_DOC]["cohorts"][0]["records"][0]
+            self.assertRefused(run, f"{C_DOC} cohort local: 2 records, 3 declared, 3 expected")
+
+    def test_reordered_records_are_refused(self) -> None:
+        for schema in (1, 2):
+            run = Run(schema=schema)
+            records = run.docs[C_DOC]["cohorts"][0]["records"]
+            records[0], records[1] = records[1], records[0]
+            self.assertRefused(run, f"{C_DOC} cohort local: 2 records measured other scenarios")
+
+    def test_different_plans_of_the_same_shape_are_refused(self) -> None:
+        run = Run()
+        run.docs[C_DOC]["plan_digest"] = "another plan"
+        self.assertRefused(run, "sssp/ring: documents measured different plans")
+        run = Run()
+        for r in run.records(C_DOC):
+            r["scenario_digest"] += "-other"
+        self.assertRefused(run, "records measured other scenarios")
+        run = Run(schema=1)
+        for r in run.records(C_DOC):
+            r["changed"] += 1
+        self.assertRefused(run, "records measured other scenarios")
+
+    def test_record_count_must_match_the_retain_limit(self) -> None:
+        run = Run(families=("stream", "retain"), scenarios=4)
+        run.manifest["retain_limit"] = {"sssp": 2}
+        self.assertRefused(run, "smoke-sssp-ring-retain-A-rep0 cohort local: 4 records, 4 declared, 2 expected")
+        for d in run.docs.values():
+            if d["family"] == "retain":
+                for c in d["cohorts"]:
+                    del c["records"][2:]
+                    c["scenarios"] = 2
+        self.report(run)
+
+    def test_scenario_override_is_enforced(self) -> None:
+        run = Run()
+        run.manifest["scenario_override"] = 5
+        self.assertRefused(run, "3 scenarios per cohort, the manifest overrides 5")
+
+
+class Compare(ReportTestCase):
+    def compare(self, before: Run, after: Run) -> tuple[int, str]:
+        self.problems(before)
+        first = self.dir
+        self.problems(after)
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            code = bench_report.main([str(self.dir), "--compare", str(first)])
+        return code, err.getvalue()
+
+    def test_identical_setup_compares(self) -> None:
+        after = Run()
+        for r in after.records():
+            r["branch_to_probe_ns"] //= 2
+        code, err = self.compare(Run(schema=1), after)
+        self.assertEqual(code, 0, err)
+        text = (self.dir / "compare.md").read_text(encoding="utf-8")
+        self.assertIn("| sssp | C | 2 | 0.5", text)
+
+    def test_incompatible_runs_are_refused(self) -> None:
+        def changed(**fields: Any) -> Run:
+            run = Run()
+            run.manifest.update(fields)
+            return run
+
+        def other_seed() -> Run:
+            run = Run()
+            run.manifest["seed"] = 1
+            for d in run.docs.values():
+                d["seed"] = 1
+            return run
+
+        def other_plans() -> Run:
+            run = Run()
+            for r in run.records():
+                r["changed"] += 1
+            return run
+
+        for after, fragment in (
+            (other_seed(), "seed differs"),
+            (changed(processor="another CPU"), "processor differs"),
+            (changed(cpu_count=64), "cpu_count differs"),
+            (other_plans(), "sssp/ring: the runs measured different scenarios"),
+            (Run(scenarios=4), "sssp/ring: the runs measured different scenarios"),
+        ):
+            code, err = self.compare(Run(), after)
+            self.assertEqual(code, 1)
+            self.assertIn(fragment, err)
+
+    def test_unreportable_runs_are_not_compared(self) -> None:
+        after = Run()
+        after.records(C_DOC)[0]["mismatches"] = 1
+        code, err = self.compare(Run(), after)
+        self.assertEqual(code, 1)
+        self.assertIn("after: smoke-sssp-ring-stream-C-rep0 cohort local: 1 oracle mismatches", err)
 
 
 if __name__ == "__main__":
