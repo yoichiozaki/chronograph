@@ -6,6 +6,7 @@ is internally consistent."""
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import io
 import json
 import re
@@ -61,12 +62,44 @@ class ResilienceLab(unittest.TestCase):
         return [dict(zip(events["columns"], row, strict=True)) for row in events["rows"]]
 
     def test_every_evaluation_matched_a_recomputation(self) -> None:
-        # check_every=1: every uncached evaluation of both full assessments was recomputed from
-        # scratch (KPIs and cut-off customers); a mismatch raises inside the run.
+        # check_every=1: every evaluation of both full assessments was recomputed from scratch
+        # (KPIs and cut-off customers), outcomes reused from the digest cache included; a mismatch
+        # raises inside the run.
         engine = self.report["engine"]
         self.assertEqual(engine["checked"], 2 * SMALL.events - engine["cache_hits"])
+        self.assertEqual(engine["checked_reused"], engine["cache_hits"])
+        self.assertGreater(engine["cache_hits"], 0)
         self.assertGreater(engine["modes"]["max_flow"]["incremental"], 0)
         self.assertGreater(engine["modes"]["sssp"]["incremental"], 0)
+
+    def test_reused_outcomes_are_recomputed_when_checked(self) -> None:
+        net, counters = network.generate(7, density=0.1)
+        current = plans.history(net, counters)[-1][1]
+        analyzer = engine.Analyzer(current, {s: network.prefecture(s) for s in net.points})
+        event = hazards.Hazards(net.registry).sample(1, 1)[0]
+        cache: dict[tuple[str, str], engine.Outcome] = {}
+        telemetry = engine.Telemetry()
+        good, _, _ = analyzer.evaluate(event, counters, telemetry, cache=cache)
+        (digest,) = cache
+        wrong = dataclasses.replace(good.kpi, served=good.kpi.served - 1)
+        cache[digest] = dataclasses.replace(good, kpi=wrong)
+        reused, _, _ = analyzer.evaluate(event, counters, telemetry, cache=cache)
+        self.assertEqual((reused.cached, reused.kpi), (True, wrong))
+        with self.assertRaises(AssertionError):
+            analyzer.evaluate(event, counters, telemetry, check=True, cache=cache)
+        cache[digest] = good
+        checked, _, _ = analyzer.evaluate(event, counters, telemetry, check=True, cache=cache)
+        self.assertEqual((checked.cached, checked.kpi, telemetry.checked_reused), (True, good.kpi, 1))
+
+    def test_every_project_competes_in_the_first_round(self) -> None:
+        # The planner starts from every project, also those without a gain on their own (a
+        # combination can need them); only conflicts and the budget take projects out.
+        plan = self.report["plan"]
+        first = [s for s in plan["steps"] if s["round"] == 1]
+        evaluated = {row[0] for s in first for row in s.get("candidates", [])}
+        dropped = {s["project"] for s in first if s["result"] in ("conflict", "over budget")}
+        self.assertEqual(evaluated | dropped, {p.id for p in plans.PROJECTS})
+        self.assertTrue(any(p["gain"] <= 0 for p in plan["projects"]))
 
     def test_runs_are_reproducible(self) -> None:
         self.assertEqual(comparable(lab.run(SMALL)), comparable(self.report))

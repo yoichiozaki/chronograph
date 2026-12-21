@@ -396,13 +396,15 @@ class Lab:
         self, now: Analyzer, current: Version, candidates: list[Candidate], base_eu: float, events: list[Event]
     ) -> tuple[list[str], list[dict[str, Any]], Analyzer]:
         """Greedy portfolio: each round merges every remaining project into the plan, evaluates
-        the merged versions and keeps the best gain per yen. A project whose merge conflicts with
-        the plan or that no longer fits the budget drops out."""
+        the merged versions and keeps the best gain per yen. Every project starts as a candidate,
+        including those without a gain on their own (a combination can need them). A project whose
+        merge conflicts with the plan or that no longer fits the budget drops out; the rounds end
+        when no remaining project lowers the expected unserved demand."""
         budget = self.p.budget
         chosen: list[str] = []
         steps: list[dict[str, Any]] = []
         plan, analyzer, eu = current, now, base_eu
-        remaining = [c for c in candidates if c.expected_unserved < base_eu]
+        remaining = list(candidates)
         while remaining:
             best: tuple[float, Project, Version, Analyzer, float] | None = None
             evaluated: list[list[Any]] = []
@@ -612,6 +614,7 @@ class Lab:
             "evaluations": tel.evaluations,
             "cache_hits": tel.cache_hits,
             "checked": tel.checked,
+            "checked_reused": tel.checked_reused,
             "apply_us_median": us(tel.apply_ns),
             "incremental_us_median": us(timings["incremental"]["total"]),
             "incremental_us_p95": us(timings["incremental"]["total"], 0.95),
