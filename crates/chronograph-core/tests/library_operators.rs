@@ -4,8 +4,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use chronograph_core::algorithms::{
-    compose, disjoint_union, edge_subgraph, ego_graph, lattice_reference, omega, quotient_graph,
-    random_reference, relabel_nodes, reverse, sigma, subgraph, to_directed, union,
+    compose, connected_double_edge_swap, disjoint_union, double_edge_swap, edge_subgraph,
+    ego_graph, is_connected, lattice_reference, omega, quotient_graph, random_reference,
+    relabel_nodes, reverse, sigma, subgraph, to_directed, union,
 };
 use chronograph_core::{Error, ErrorKind, Graph, Snapshot, Value};
 
@@ -340,6 +341,73 @@ fn reference_graphs_keep_degrees() {
             random_reference(&s, 3, false, trial).unwrap(),
         ] {
             assert_eq!(degrees_and_weights(&t), degrees_and_weights(&s));
+        }
+    }
+}
+
+/// Two self-loops `(a, a), (b, b)` would both become the edge `(a, b)`: a swap must never merge
+/// them (once one copy was lost with its weight and the degrees changed).
+#[test]
+fn double_swaps_keep_degrees_and_weights_with_self_loops() {
+    let mut g = Graph::undirected();
+    g.add_nodes(["a", "b", "c", "d"]).unwrap();
+    g.add_edges([("a", "a", 2), ("b", "b", 3)]).unwrap();
+    let loops = g.commit("two loops");
+    for seed in 0..20 {
+        let result = double_edge_swap(&loops, 1, 100, seed);
+        assert!(
+            matches!(result, Err(Error::NoConvergence(100))),
+            "{result:?}"
+        );
+    }
+    let s = graph(
+        false,
+        &[
+            ("a", "a", 2),
+            ("b", "b", 3),
+            ("a", "c", 1),
+            ("b", "d", 1),
+            ("c", "d", 1),
+        ],
+    );
+    for seed in 0..40 {
+        for nswap in [1, 3, 10] {
+            let (t, kept) = connected_double_edge_swap(&s, nswap, seed).unwrap();
+            assert!(kept <= nswap);
+            assert_eq!(degrees_and_weights(&t), degrees_and_weights(&s));
+            assert!(is_connected(&t).unwrap());
+        }
+    }
+    let mut state = 7u64;
+    let mut next = move |k: u64| {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 33) % k
+    };
+    for trial in 0..20 {
+        let names: Vec<String> = (0..8).map(|i| format!("v{i}")).collect();
+        let mut edges = Vec::new();
+        for i in 0..8 {
+            for j in i..8 {
+                if next(3) == 0 {
+                    edges.push((names[i].clone(), names[j].clone(), next(5) + 1));
+                }
+            }
+        }
+        let mut g = Graph::undirected();
+        g.add_nodes(names.iter().map(String::as_str)).unwrap();
+        g.add_edges(edges.iter().map(|(u, v, w)| (u.as_str(), v.as_str(), *w)))
+            .unwrap();
+        let s = g.commit("random");
+        if s.edge_count() < 2 {
+            continue;
+        }
+        for nswap in 1..6 {
+            if let Ok(t) = double_edge_swap(&s, nswap, 500, trial) {
+                assert_eq!(degrees_and_weights(&t), degrees_and_weights(&s));
+                assert_eq!(t.edge_count(), s.edge_count());
+            }
         }
     }
 }

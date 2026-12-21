@@ -451,6 +451,8 @@ inputs with a sensible answer, or has a bug:
   endpoints coincide, so a graph without two disjoint edges (a star, a triangle) comes back
   unchanged (NetworkX draws forever); `sigma` and `omega` raise `InvalidValueError` when their
   clustering denominator is 0 (NetworkX returns NaN or divides by zero).
+- `double_edge_swap` and `connected_double_edge_swap` never swap two self-loops `(u, u)` and
+  `(x, x)`, which would both become the edge `(u, x)` (NetworkX keeps one and loses an edge).
 - Simulated annealing evaluates every move on a copy (NetworkX's in-place moves desynchronize
   the tour and its cost after a rejected move).
 - `union` raises on overlapping node sets, `relabel_nodes` raises instead of merging nodes, and

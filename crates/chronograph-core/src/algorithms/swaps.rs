@@ -62,7 +62,8 @@ impl Swappable {
     }
 
     fn add(&mut self, u: usize, v: usize, w: u64) {
-        self.edges.insert(Swappable::key(self.directed, u, v), w);
+        let previous = self.edges.insert(Swappable::key(self.directed, u, v), w);
+        debug_assert!(previous.is_none(), "a swap added an existing edge");
         self.nbrs[u].push(v);
         if !self.directed && u != v {
             self.nbrs[v].push(u);
@@ -162,7 +163,9 @@ fn check_swappable(g: &Frozen, min_edges: usize) -> Result<()> {
 }
 
 /// Tries one double edge swap `(u, v), (x, y) -> (u, x), (v, y)` with `u` and `x` drawn by
-/// degree and `v`, `y` uniformly among their neighbors; returns the swap if it was applied.
+/// degree and `v`, `y` uniformly among their neighbors; returns the swap if it was applied. Two
+/// self-loops (`u == v`, `x == y`) would become the same edge `(u, x)` twice, which a simple
+/// graph cannot hold (NetworkX silently keeps one and loses an edge), so they are rejected.
 fn try_double_swap(s: &mut Swappable, rng: &mut Rng) -> Option<(usize, usize, usize, usize)> {
     let u = s.by_degree(rng);
     let x = s.by_degree(rng);
@@ -171,7 +174,11 @@ fn try_double_swap(s: &mut Swappable, rng: &mut Rng) -> Option<(usize, usize, us
     }
     let v = s.neighbor(u, rng)?;
     let y = s.neighbor(x, rng)?;
-    if v == y || s.has(u, x) || s.has(v, y) {
+    if v == y
+        || Swappable::key(s.directed, u, x) == Swappable::key(s.directed, v, y)
+        || s.has(u, x)
+        || s.has(v, y)
+    {
         return None;
     }
     let w1 = s.remove(u, v);
