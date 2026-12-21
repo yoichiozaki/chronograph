@@ -1859,6 +1859,43 @@ fn extract_edge_attr_changes(
     Ok(out)
 }
 
+/// Converts an attribute value to Python (`attrs::value_to_py`, or `attrs::value_to_pickle`).
+type ValueToPy<'py> = fn(Python<'py>, &core::Value) -> PyResult<Bound<'py, PyAny>>;
+
+impl PyDiff {
+    fn node_attr_list<'py>(
+        &self,
+        py: Python<'py>,
+        value: ValueToPy<'py>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let slot = |v: &Option<core::Value>| match v {
+            Some(v) => value(py, v),
+            None => Ok(py.None().into_bound(py)),
+        };
+        let out = PyList::empty(py);
+        for (node, key, old, new) in &self.inner.node_attr_changes {
+            out.append((&**node, &**key, slot(old)?, slot(new)?))?;
+        }
+        Ok(out)
+    }
+
+    fn edge_attr_list<'py>(
+        &self,
+        py: Python<'py>,
+        value: ValueToPy<'py>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let slot = |v: &Option<core::Value>| match v {
+            Some(v) => value(py, v),
+            None => Ok(py.None().into_bound(py)),
+        };
+        let out = PyList::empty(py);
+        for (u, v, key, old, new) in &self.inner.edge_attr_changes {
+            out.append((&**u, &**v, &**key, slot(old)?, slot(new)?))?;
+        }
+        Ok(out)
+    }
+}
+
 #[pymethods]
 impl PyDiff {
     /// A change set from explicit lists: node IDs, ``(u, v, weight)`` triples,
@@ -1920,8 +1957,8 @@ impl PyDiff {
                 me.added_edges(py)?,
                 me.removed_edges(py)?,
                 me.weight_changes(py)?,
-                me.node_attr_changes(py)?,
-                me.edge_attr_changes(py)?,
+                me.node_attr_list(py, attrs::value_to_pickle)?,
+                me.edge_attr_list(py, attrs::value_to_pickle)?,
             ),
         ))
     }
@@ -1966,33 +2003,14 @@ impl PyDiff {
     /// of added or removed nodes are listed too).
     #[getter]
     fn node_attr_changes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        let out = PyList::empty(py);
-        for (node, key, old, new) in &self.inner.node_attr_changes {
-            out.append((
-                &**node,
-                &**key,
-                option_to_py(py, old)?,
-                option_to_py(py, new)?,
-            ))?;
-        }
-        Ok(out)
+        self.node_attr_list(py, attrs::value_to_py)
     }
 
     /// (u, v, key, old, new) for edge attributes that differ; None means not set (attributes
     /// of added or removed edges are listed too).
     #[getter]
     fn edge_attr_changes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        let out = PyList::empty(py);
-        for (u, v, key, old, new) in &self.inner.edge_attr_changes {
-            out.append((
-                &**u,
-                &**v,
-                &**key,
-                option_to_py(py, old)?,
-                option_to_py(py, new)?,
-            ))?;
-        }
-        Ok(out)
+        self.edge_attr_list(py, attrs::value_to_py)
     }
 
     /// Whether both snapshots have identical logical content.
@@ -3081,6 +3099,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(topological_sort, m)?)?;
     m.add_function(wrap_pyfunction!(minimum_spanning_forest, m)?)?;
     m.add_function(wrap_pyfunction!(_snapshot_from_bytes, m)?)?;
+    m.add_function(wrap_pyfunction!(attrs::_float_from_bits, m)?)?;
     m.add_function(wrap_pyfunction!(diff_by_content, m)?)?;
     m.add_function(wrap_pyfunction!(bridges, m)?)?;
     m.add_function(wrap_pyfunction!(articulation_points, m)?)?;

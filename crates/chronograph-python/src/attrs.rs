@@ -148,21 +148,72 @@ pub(crate) fn value_to_py<'py>(
     py: Python<'py>,
     value: &core::Value,
 ) -> PyResult<Bound<'py, PyAny>> {
+    convert(py, value, &|py, x| Ok(PyFloat::new(py, x).into_any()))
+}
+
+/// Like [`value_to_py`], but every NaN becomes an object that pickles as
+/// `_float_from_bits(bits)`: pickle protocol 0 writes floats as text, which loses the sign and
+/// payload of a NaN, while change sets compare floats bit for bit.
+pub(crate) fn value_to_pickle<'py>(
+    py: Python<'py>,
+    value: &core::Value,
+) -> PyResult<Bound<'py, PyAny>> {
+    convert(py, value, &|py, x| {
+        if x.is_nan() {
+            Ok(Bound::new(py, ExactFloat { bits: x.to_bits() })?.into_any())
+        } else {
+            Ok(PyFloat::new(py, x).into_any())
+        }
+    })
+}
+
+fn convert<'py, F>(py: Python<'py>, value: &core::Value, float: &F) -> PyResult<Bound<'py, PyAny>>
+where
+    F: Fn(Python<'py>, f64) -> PyResult<Bound<'py, PyAny>>,
+{
     Ok(match value {
         core::Value::Null => py.None().into_bound(py),
         core::Value::Bool(b) => PyBool::new(py, *b).to_owned().into_any(),
         core::Value::Int(i) => i.into_pyobject(py)?.into_any(),
-        core::Value::Float(x) => PyFloat::new(py, *x).into_any(),
+        core::Value::Float(x) => float(py, *x)?,
         core::Value::Str(s) => PyString::new(py, s).into_any(),
         core::Value::List(items) => {
             let list = PyList::empty(py);
             for item in items.iter() {
-                list.append(value_to_py(py, item)?)?;
+                list.append(convert(py, item, float)?)?;
             }
             list.into_any()
         }
-        core::Value::Map(map) => attrs_to_dict(py, map)?.into_any(),
+        core::Value::Map(map) => {
+            let dict = PyDict::new(py);
+            for (k, v) in map.iter() {
+                dict.set_item(&**k, convert(py, v, float)?)?;
+            }
+            dict.into_any()
+        }
     })
+}
+
+/// A float as pickled by [`value_to_pickle`].
+#[pyclass(name = "_ExactFloat", module = "chronograph._native", frozen)]
+struct ExactFloat {
+    bits: u64,
+}
+
+#[pymethods]
+impl ExactFloat {
+    fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<(Bound<'py, PyAny>, (u64,))> {
+        let restore = py
+            .import("chronograph._native")?
+            .getattr("_float_from_bits")?;
+        Ok((restore, (self.bits,)))
+    }
+}
+
+/// Pickle support: the float with the IEEE 754 bit pattern ``bits`` (see `value_to_pickle`).
+#[pyfunction]
+pub(crate) fn _float_from_bits(bits: u64) -> f64 {
+    f64::from_bits(bits)
 }
 
 /// An optional value as a Python object (`None` for "not set").

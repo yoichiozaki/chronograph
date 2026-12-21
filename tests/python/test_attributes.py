@@ -7,6 +7,7 @@ import copy
 import math
 import os
 import pickle
+import struct
 import types
 import unittest
 from typing import Any
@@ -252,6 +253,40 @@ class Versioning(unittest.TestCase):
         self.assertEqual(restored.commit().content_digest(), base.content_digest())
         self.assertEqual(pickle.loads(pickle.dumps(d)), d)
         self.assertIs(copy.deepcopy(d), d)
+
+    def test_diff_pickles_keep_float_bits_with_every_protocol(self) -> None:
+        def nan(bits: str) -> float:
+            value: float = struct.unpack(">d", bytes.fromhex(bits))[0]
+            return value
+
+        canonical, negative, payload = nan("7ff8000000000000"), nan("fff8000000000001"), nan("7ff8000000000abc")
+        g = cg.Graph()
+        g.add_nodes(["a", "b"])
+        g.add_edge("a", "b", 1, {"w": negative})
+        g.set_node_attr("a", "k", payload)
+        base = g.commit()
+        g.set_node_attr("a", "k", [canonical, {"deep": [negative, -0.0, math.inf]}])
+        g.set_edge_attr("a", "b", "w", payload)
+        g.set_node_attr("b", "x", negative)
+        tip = g.commit()
+        d = cg.diff(base, tip)
+        ordinary = base.branch()
+        ordinary.set_node_attr("b", "y", [0.5, -0.0, math.inf])
+        plain = cg.diff(base, ordinary.commit())
+        for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+            with self.subTest(protocol=protocol):
+                clone = pickle.loads(pickle.dumps(d, protocol=protocol))
+                self.assertEqual(clone, d)
+                replay = base.branch()
+                replay.apply_diff(clone)
+                self.assertEqual(replay.commit().content_digest(), tip.content_digest())
+                undo = tip.branch()
+                undo.apply_diff(clone.inverse())
+                self.assertEqual(undo.commit().content_digest(), base.content_digest())
+                # Change sets without NaNs pickle as before: a call of Diff with plain lists.
+                data = pickle.dumps(plain, protocol=protocol)
+                self.assertNotIn(b"_float_from_bits", data)
+                self.assertEqual(pickle.loads(data), plain)
 
     def test_then_composes_attribute_changes(self) -> None:
         base = social()
