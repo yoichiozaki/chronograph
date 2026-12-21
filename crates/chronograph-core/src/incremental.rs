@@ -29,6 +29,12 @@
 //! pushes every node (reported as `cleanup`). So `error_bound ≤ tolerance` always holds, and the
 //! work of an update is proportional to the region the change disturbs.
 //!
+//! A self-loop returns the fraction `s = d·loops/out` of what is pushed, so a node is pushed in
+//! closed form: `r/(1 − s)` moves to `x`. Other cycles only lose a factor `d` per round, which is
+//! hopeless when `d` is very close to 1; a run fails with `NoConvergence` as soon as the rounding
+//! errors alone exceed half the tolerance, when the decay of `Σ|r|` over the last epoch predicts
+//! more than four times the pushes left, or after `2²⁰` rounds' worth of pushes.
+//!
 //! # Local measures
 //!
 //! [`LocalIndex`] keeps one value per node of a function whose value at a node depends only on
@@ -147,6 +153,24 @@ fn part(a: f64, b: f64, k: usize) -> (f64, f64) {
     )
 }
 
+/// `a / q` as computed and a bound on `|a − (a / q)·q|`, what the rounded quotient leaves over
+/// (exact up to a relative `2⁻⁵⁰`: the remainder of a rounded quotient is representable).
+fn divide(a: f64, q: f64) -> (f64, f64) {
+    let quotient = a / q;
+    if a == 0.0 {
+        return (quotient, 0.0);
+    }
+    let moderate = |x: f64| (1e-130..=1e130).contains(&x.abs());
+    if !(moderate(quotient) && moderate(q)) {
+        return (quotient, 2.0 * ROUNDING * a.abs() + 2.0 * f64::from_bits(1));
+    }
+    let (back, back_error) = two_product(quotient, q);
+    (
+        quotient,
+        ((a - back) - back_error).abs() * (1.0 + 4.0 * ROUNDING),
+    )
+}
+
 /// A running sum with Neumaier compensation, accurate to a few units in the last place however
 /// many terms it adds.
 #[derive(Clone, Copy, Debug, Default)]
@@ -239,6 +263,13 @@ impl Estimate {
         } else {
             bound * (1.0 + 16.0 * ROUNDING)
         }
+    }
+
+    /// The part of [`Estimate::certificate`] due to rounding errors alone, which pushing cannot
+    /// reduce (only recomputing the residual can).
+    fn rounding(&self, d: f64) -> f64 {
+        let (s, t) = (self.scale, 1.0 - d);
+        s * (2.0 * self.drift + t * self.score_drift) / t + s * self.score_drift
     }
 }
 
@@ -374,17 +405,23 @@ impl<'s> Push<'s> {
     }
 
     /// Pushes the `initial` nodes (and whatever they activate) until every residual this call
-    /// touched is at most the threshold for `tolerance`, folding the uniform part of the
-    /// residual in by rescaling.
+    /// touched is at most the threshold for `tolerance · strictness`, folding the uniform part
+    /// of the residual in by rescaling. `Ok(false)` if it stopped early because the rounding
+    /// errors alone exceed half of `tolerance`; `NoConvergence` once the pushes exceed `limit`,
+    /// or as soon as the decay of the residual over the last epoch (as many pushes as the graph
+    /// has nodes and edges) predicts more than four times the pushes left.
     fn run(
         &mut self,
         initial: impl IntoIterator<Item = Handle>,
         tolerance: f64,
+        strictness: f64,
         limit: u64,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let snapshot = self.snapshot;
         let state = snapshot.state();
         let d = self.d;
+        let n = snapshot.node_count() as f64;
+        let epoch = (snapshot.node_count() + snapshot.edge_count()).max(64) as u64;
         let mut queue: VecDeque<Handle> = VecDeque::new();
         let mut queued: HashSet<Handle> = HashSet::new();
         let mut touched: HashSet<Handle> = HashSet::new();
@@ -395,7 +432,9 @@ impl<'s> Push<'s> {
             }
         }
         loop {
-            let eps = self.threshold(tolerance);
+            let eps = self.threshold(tolerance * strictness);
+            // Pushes never increase Σ|r| (each removes |r_v| and spreads at most d·|r_v|).
+            let mut epoch_start = (self.pushes, self.est.absolute.value());
             while let Some(h) = queue.pop_front() {
                 queued.remove(&h);
                 let rv = Self::get(&self.est.r, h);
@@ -406,29 +445,60 @@ impl<'s> Push<'s> {
                 if self.pushes > limit {
                     return Err(Error::NoConvergence(self.pushes.min(u32::MAX as u64) as u32));
                 }
+                if self.pushes - epoch_start.0 >= epoch {
+                    let now = self.est.absolute.value();
+                    let target = n * eps;
+                    if epoch_start.1 > 0.0 && now > target {
+                        let decay = (now / epoch_start.1).ln();
+                        let needed = if decay < 0.0 {
+                            epoch as f64 * (target / now).ln() / decay
+                        } else {
+                            f64::INFINITY
+                        };
+                        if needed > 4.0 * (limit - self.pushes) as f64 {
+                            let pushes = self.pushes.min(u32::MAX as u64) as u32;
+                            return Err(Error::NoConvergence(pushes));
+                        }
+                    }
+                    epoch_start = (self.pushes, now);
+                }
                 self.est.r.set(h as usize, Some(0.0), &mut self.copies);
                 self.est.residual.add(-rv);
                 self.est.absolute.add(-rv.abs());
                 let out = state.out(h);
+                let loops = out.iter().filter(|a| a.node == h).count();
+                // A self-loop returns s = d·loops/out of whatever is pushed: push rv/(1 − s) at
+                // once, the sum of the geometric series of repeated pushes.
+                let moved = if loops == 0 {
+                    rv
+                } else {
+                    let (s, s_error) = part(d, loops as f64, out.len());
+                    let (q, q_error) = two_sum(1.0, -s);
+                    let (moved, left) = divide(rv, q);
+                    self.est.drift += left + moved.abs() * (q_error.abs() + s_error);
+                    moved
+                };
                 // A dangling node spreads evenly: a uniform residual, implied by the sums.
-                self.add_score(h, rv, out.is_empty());
-                if out.is_empty() {
-                    continue;
-                }
-                let (share, error) = part(d, rv, out.len());
-                self.est.drift += error * out.len() as f64;
-                for a in out.iter() {
-                    let value = self.add_residual(a.node, share);
-                    touched.insert(a.node);
-                    if value.abs() > eps && queued.insert(a.node) {
-                        queue.push_back(a.node);
+                self.add_score(h, moved, out.is_empty());
+                if out.len() > loops {
+                    let (share, error) = part(d, moved, out.len());
+                    self.est.drift += error * (out.len() - loops) as f64;
+                    for a in out.iter().filter(|a| a.node != h) {
+                        let value = self.add_residual(a.node, share);
+                        touched.insert(a.node);
+                        if value.abs() > eps && queued.insert(a.node) {
+                            queue.push_back(a.node);
+                        }
                     }
+                }
+                if self.est.rounding(d) > tolerance / 2.0 {
+                    return Ok(false);
                 }
             }
             // Fold the uniform part u in: since Σ_k 1·(dP)^k = n·π/(1 − d), the scores are
             // (x + Σ_k r·(dP)^k) / c with c = 1 − n·u/(1 − d) = Σx + Σr/(1 − d).
             if self.est.uniform(d) == 0.0 {
-                return Ok(());
+                return Ok(true);
             }
             let est = &mut self.est;
             let c = est.scale * (est.mass.value() + est.residual.value() / (1.0 - d));
@@ -439,35 +509,38 @@ impl<'s> Push<'s> {
             }
             est.scale /= c;
             // Rescaling grows the residuals by the same factor; recheck the touched nodes.
-            let eps = self.threshold(tolerance);
+            let eps = self.threshold(tolerance * strictness);
             for &h in &touched {
                 if Self::get(&self.est.r, h).abs() > eps && queued.insert(h) {
                     queue.push_back(h);
                 }
             }
             if queue.is_empty() {
-                return Ok(());
+                return Ok(true);
             }
         }
     }
 
     /// Pushes `initial` below the threshold; while the certificate then exceeds `tolerance`,
     /// cleans up (recomputes the residual from the scores and pushes every node with a
-    /// stricter threshold), at most [`CLEANUPS`] times. Returns whether a cleanup ran.
+    /// stricter threshold), at most [`CLEANUPS`] times. Returns whether a cleanup ran;
+    /// `NoConvergence` when even right after recomputing the residual the rounding errors of
+    /// the pushes alone exceed half the tolerance (damping too close to 1 for it).
     fn settle(&mut self, initial: Vec<Handle>, tolerance: f64, limit: u64) -> Result<bool> {
-        self.run(initial, tolerance, limit)?;
-        if self.certificate() <= tolerance {
+        if self.run(initial, tolerance, 1.0, limit)? && self.certificate() <= tolerance {
             return Ok(false);
         }
         let all = handles(self.snapshot);
-        let mut strict = tolerance;
+        let mut strictness = 1.0;
         for _ in 0..CLEANUPS {
             self.recompute(&all);
-            self.run(all.iter().copied(), strict, limit)?;
+            if !self.run(all.iter().copied(), tolerance, strictness, limit)? {
+                break;
+            }
             if self.certificate() <= tolerance {
                 return Ok(true);
             }
-            strict /= 4.0;
+            strictness /= 4.0;
         }
         Err(Error::NoConvergence(self.pushes.min(u32::MAX as u64) as u32))
     }
@@ -720,11 +793,18 @@ impl PageRankIndex {
     }
 }
 
-/// A generous bound on the pushes of one build or update before falling back to a rebuild.
+/// Most rounds of pushes one build or update may take (see [`push_limit`]).
+const MAX_ROUNDS: f64 = 1_048_576.0;
+
+/// The pushes one build or update may take before failing with `NoConvergence`: four times the
+/// size of the graph for every round the slowest decay of the residual (by `d` per round) needs
+/// to reach the threshold, but at most [`MAX_ROUNDS`] rounds and `10¹²` pushes. With a damping
+/// factor within about `10⁻⁵` of 1, a graph with cycles needs more and fails instead of running
+/// for hours.
 fn push_limit(snapshot: &Snapshot, damping: f64, tolerance: f64) -> u64 {
     let size = (snapshot.node_count() + snapshot.edge_count() + 1) as f64;
     let rounds = ((tolerance * (1.0 - damping) / 4.0).ln() / damping.max(1e-3).ln()).abs() + 8.0;
-    (size * rounds * 4.0).min(1e12) as u64
+    (size * rounds.min(MAX_ROUNDS) * 4.0).min(1e12) as u64
 }
 
 /// Statistics of one [`LocalIndex`] build or update.

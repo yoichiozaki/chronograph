@@ -220,9 +220,7 @@ fn pagerank_certificate_covers_updates_near_unit_damping() {
         let moved = index.at(&bare).unwrap();
         assert_eq!(moved.mode(), UpdateMode::Incremental);
         assert_certified(&moved, &one, 4.0 * f64::EPSILON);
-        if damping <= 0.9999 {
-            assert_certified(&moved.at(&looped).unwrap(), &one, 4.0 * f64::EPSILON);
-        }
+        assert_certified(&moved.at(&looped).unwrap(), &one, 4.0 * f64::EPSILON);
     }
     // Random small histories against an exact solve.
     for seed in 0..6 {
@@ -236,6 +234,57 @@ fn pagerank_certificate_covers_updates_near_unit_damping() {
                 assert_certified(&index, &solved(target, damping), 1e-12);
             }
         }
+    }
+}
+
+#[test]
+fn pagerank_index_ends_promptly_near_unit_damping() {
+    let damping = 1.0 - 2f64.powi(-40);
+    // a → b and a self-loop on b: the self-loop is pushed in closed form, so the build takes
+    // a few pushes instead of about 10¹³ and finds ((1 − d)/2, (1 + d)/2).
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b"]).unwrap();
+    g.add_edges([("a", "b", 1), ("b", "b", 1)]).unwrap();
+    let pair = g.commit("pair");
+    // b → c → b instead: a recurrent component of two nodes. Each round only loses a factor d,
+    // and the rounding errors, amplified by 1/(1 − d) ≈ 10¹², exceed the tolerance after a few
+    // pushes: a prompt convergence error.
+    g.remove_edge("b", "b").unwrap();
+    g.add_node("c").unwrap();
+    g.add_edges([("b", "c", 1), ("c", "b", 1)]).unwrap();
+    let cycle = g.commit("cycle");
+    let (p, c) = (pair.clone(), cycle.clone());
+    let (pair_index, cycle_build, cycle_move) = finishes_within(60, move || {
+        let index = PageRankIndex::build(&p, damping, 1e-6).unwrap();
+        let built = PageRankIndex::build(&c, damping, 1e-6).map(|i| i.stats());
+        let moved = index.at(&c).map(|i| i.stats());
+        (index, built, moved)
+    });
+    let exact: BTreeMap<String, f64> = [
+        ("a".to_string(), (1.0 - damping) / 2.0),
+        ("b".to_string(), (1.0 + damping) / 2.0),
+    ]
+    .into();
+    assert_certified(&pair_index, &exact, 4.0 * f64::EPSILON);
+    assert!(pair_index.stats().pushes <= 4, "{:?}", pair_index.stats());
+    assert!(
+        matches!(cycle_build, Err(Error::NoConvergence(_))),
+        "{cycle_build:?}"
+    );
+    assert!(
+        matches!(cycle_move, Err(Error::NoConvergence(_))),
+        "{cycle_move:?}"
+    );
+    // The same cycle at damping factors whose rounding the tolerance absorbs.
+    for damping in [0.999, 0.9999] {
+        let index = PageRankIndex::build(&cycle, damping, 1e-6).unwrap();
+        assert_certified(&index, &solved(&cycle, damping), 1e-9);
+        let moved = PageRankIndex::build(&pair, damping, 1e-6)
+            .unwrap()
+            .at(&cycle)
+            .unwrap();
+        assert_eq!(moved.mode(), UpdateMode::Incremental);
+        assert_certified(&moved, &solved(&cycle, damping), 1e-9);
     }
 }
 
@@ -391,7 +440,7 @@ fn finishes_within<T: Send + 'static>(
         let _ = tx.send(work());
     });
     rx.recv_timeout(std::time::Duration::from_secs(seconds))
-        .expect("the update kept iterating after its search frontier was exhausted")
+        .expect("the computation did not finish within its deadline")
 }
 
 #[test]

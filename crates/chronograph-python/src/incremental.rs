@@ -112,7 +112,8 @@ impl PyPageRankIndex {
 /// PageRank of ``snapshot`` (as ``pagerank``: uniform teleport, dangling nodes spread evenly,
 /// weights ignored) as an index whose ``at(target)`` updates the scores incrementally by
 /// residual push, keeping the L1 distance from the exact scores within ``tolerance``.
-/// InvalidValueError unless ``0 <= damping < 1`` and ``tolerance > 0``.
+/// InvalidValueError unless ``0 <= damping < 1`` and ``tolerance > 0``; ConvergenceError when a
+/// damping factor very close to 1 makes the tolerance unattainable in reasonable work.
 #[pyfunction]
 #[pyo3(signature = (snapshot, *, damping = 0.85, tolerance = 1e-6))]
 pub(crate) fn pagerank_index(
