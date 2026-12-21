@@ -2,6 +2,7 @@
 
 use chronograph_core as core;
 use pyo3::prelude::*;
+use pyo3::pyclass::{PyTraverseError, PyVisit};
 use pyo3::types::PyDict;
 
 use crate::attrs::{to_value, value_to_py};
@@ -259,6 +260,14 @@ impl PyLocalIndex {
 
     fn __deepcopy__<'a>(slf: PyRef<'a, Self>, _memo: &Bound<'_, PyAny>) -> PyRef<'a, Self> {
         slf
+    }
+
+    /// Shows the callback to the cycle collector: a callback that refers back to its index (a
+    /// bound method of the index's owner, for example) forms a cycle that the collector can
+    /// only reclaim if it sees this reference. The index stays immutable: the cycle is broken
+    /// through the other objects in it.
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        visit.call(&self.function)
     }
 
     fn __repr__(&self) -> String {

@@ -3,9 +3,11 @@ with NetworkX and recomputation as oracles."""
 
 from __future__ import annotations
 
+import gc
 import os
 import random
 import unittest
+import weakref
 
 import chronograph as cg
 
@@ -160,6 +162,34 @@ class LocalIndexes(unittest.TestCase):
         with self.assertRaises(TypeError):
             cg.local_index(base, lambda s, n: object())  # type: ignore[arg-type, return-value]
         self.assertEqual(cg.local_index(base, lambda s, n: None).value("v000"), None)
+
+    def test_callback_cycles_are_collected(self) -> None:
+        class Service:
+            index: cg.LocalIndex | None = None
+
+            def measure(self, s: cg.Snapshot, node: str) -> int:
+                return len(s.neighbors(node))
+
+        base = cg.from_edges([("x", "y")])
+        w = base.branch()
+        w.add_node("z")
+        w.add_edge("y", "z")
+        tip = w.commit("z")
+        for moved in (False, True):
+            with self.subTest(moved=moved):
+                service = Service()
+                service.index = cg.local_index(base, service.measure)
+                if moved:
+                    service.index = service.index.at(tip)
+                self.assertTrue(any(r is service.index.function for r in gc.get_referents(service.index)))
+                owner = weakref.ref(service)
+                del service
+                gc.collect()
+                self.assertIsNone(owner())
+        # A reachable index keeps its callback alive and calls it.
+        index = cg.local_index(base, Service().measure)
+        gc.collect()
+        self.assertEqual(index.at(tip).values(), {"x": 1, "y": 1, "z": 0})
 
 
 if __name__ == "__main__":
