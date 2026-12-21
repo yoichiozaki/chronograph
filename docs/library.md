@@ -345,7 +345,7 @@ assert morning.edge_attr("HND", "ITM", "time") == [480]
 | Function | Method | Cost |
 |---|---|---|
 | `random_walks`, `node2vec_walks` | Uniform or weighted walks (DeepWalk); node2vec's `p`/`q` second-order bias (seeded) | `O(walks · length · log Δ)` |
-| `approximate_personalized_pagerank` | Andersen–Chung–Lang push on the lazy walk; residual below `epsilon · d(v)` | `O(1 / (epsilon · alpha))` |
+| `approximate_personalized_pagerank` | Andersen–Chung–Lang push on the lazy walk; residual below `epsilon · d(v)`; `alpha` in `(0, 1]` with `1 - alpha` rounding below 1 (`ConvergenceError` if rounding stalls the pushes past twice the bound) | `O(1 / (epsilon · alpha))` |
 | `sweep_cut`, `pagerank_nibble` | Best-conductance prefix of a score order; PageRank-Nibble local cluster | `O(Σ d(v) + k log k)` |
 
 ## Planarity and layouts

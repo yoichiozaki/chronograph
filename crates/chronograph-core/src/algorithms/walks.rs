@@ -290,7 +290,9 @@ fn walk_rows(g: &Frozen, weighted: bool) -> (Vec<Vec<(usize, f64)>>, Vec<f64>) {
 /// probability `alpha` to the uniform distribution on `seeds`, such that the exact vector minus
 /// `p` is nonnegative and the residual of every node `v` is below `epsilon * d(v)`. Pushes are
 /// processed first in, first out. Returns the nodes with a positive score. Undirected graphs
-/// only; `alpha` in `(0, 1]`, `epsilon > 0`; work `O(1 / (epsilon * alpha))`.
+/// only; `alpha` in `(0, 1]` with `1 - alpha` rounding below 1, `epsilon > 0`; work
+/// `O(1 / (epsilon * alpha))` pushes, and [`Error::NoConvergence`] if rounding stalls them
+/// beyond twice that bound.
 pub fn approximate_personalized_pagerank(
     snapshot: &Snapshot,
     seeds: &[&str],
@@ -308,9 +310,11 @@ pub fn approximate_personalized_pagerank(
 }
 
 fn appr(g: &Frozen, seeds: &[&str], alpha: f64, epsilon: f64, weighted: bool) -> Result<Vec<f64>> {
-    if !(alpha > 0.0 && alpha <= 1.0) {
+    // Each push moves the share `alpha` of a residual into the estimate, which needs
+    // `1 - alpha < 1` in floating point; otherwise a residual can be pushed forever.
+    if !(alpha > 0.0 && alpha <= 1.0 && 1.0 - alpha < 1.0) {
         return Err(Error::InvalidArgument(format!(
-            "alpha must be in (0, 1], got {alpha}"
+            "alpha must be in (0, 1] and 1 - alpha must round below 1, got {alpha}"
         )));
     }
     check_positive("epsilon", epsilon)?;
@@ -333,6 +337,11 @@ fn appr(g: &Frozen, seeds: &[&str], alpha: f64, epsilon: f64, weighted: bool) ->
             queue.push_back(v);
         }
     }
+    // A push at `u` moves at least `alpha * epsilon * d(u) >= alpha * epsilon` of the total
+    // residual 1 into the estimate, so exact arithmetic needs at most `1 / (alpha * epsilon)`
+    // pushes besides one per isolated node. Twice that means rounding has stalled the push.
+    let budget = 2.0 / (alpha * epsilon) + 2.0 * n as f64 + 16.0;
+    let mut pushes = 0.0f64;
     while let Some(u) = queue.pop_front() {
         queued[u] = false;
         let ru = r[u];
@@ -344,6 +353,12 @@ fn appr(g: &Frozen, seeds: &[&str], alpha: f64, epsilon: f64, weighted: bool) ->
         }
         if ru < epsilon * degree[u] {
             continue;
+        }
+        pushes += 1.0;
+        if pushes > budget {
+            return Err(Error::NoConvergence(
+                u32::try_from(budget as u64).unwrap_or(u32::MAX),
+            ));
         }
         p[u] += alpha * ru;
         r[u] = (1.0 - alpha) * ru / 2.0;
@@ -446,4 +461,41 @@ pub fn pagerank_nibble(
         .ok_or_else(|| {
             Error::InvalidArgument("no prefix has a positive volume on both sides".into())
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+    use crate::graph::Graph;
+
+    fn snapshot(directed: bool, nodes: &[&str], edges: &[(&str, &str, u64)]) -> Snapshot {
+        let mut names: BTreeSet<&str> = nodes.iter().copied().collect();
+        for &(u, v, _) in edges {
+            names.extend([u, v]);
+        }
+        let mut g = Graph::new(directed);
+        g.add_nodes(names).unwrap();
+        g.add_edges(edges.iter().copied()).unwrap();
+        g.commit("test")
+    }
+
+    #[test]
+    fn push_rejects_a_decay_that_rounds_to_one() {
+        let s = snapshot(false, &[], &[("x", "x", 1)]);
+        for alpha in [1e-20, f64::EPSILON / 4.0] {
+            for result in [
+                approximate_personalized_pagerank(&s, &["x"], alpha, 1e-4, false).map(|_| ()),
+                pagerank_nibble(&s, &["x"], alpha, 1e-4, false).map(|_| ()),
+            ] {
+                assert!(matches!(result, Err(Error::InvalidArgument(_))), "{alpha}");
+            }
+        }
+        let p = approximate_personalized_pagerank(&s, &["x"], 0.15, 1e-4, false).unwrap();
+        assert!(p["x"] > 0.99 && p["x"] <= 1.0);
+        // A small decay that does not round to one still finishes.
+        let p = approximate_personalized_pagerank(&s, &["x"], 1e-3, 0.1, false).unwrap();
+        assert!(p["x"] > 0.0);
+    }
 }
