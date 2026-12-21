@@ -267,6 +267,16 @@ class NetworkX(unittest.TestCase):
             cg.from_networkx(floats)
         self.assertEqual(cg.to_networkx(s, weight="w")["1"]["2"], {"w": 9})
 
+    def test_node_id_may_take_the_graph_node_type(self) -> None:
+        # Checked by mypy --strict too: a converter of the graph's own node type is accepted.
+        def name(node: int) -> str:
+            return f"n{node}"
+
+        g: nx.Graph[int] = nx.Graph()
+        g.add_edges_from([(1, 2), (2, 3)])
+        self.assertEqual(cg.from_networkx(g, node_id=name).nodes(), ["n1", "n2", "n3"])
+        self.assertEqual(cg.from_networkx(g, node_id=str).nodes(), ["1", "2", "3"])
+
     def test_node_id_results_keep_their_identity(self) -> None:
         labels: dict[Any, str] = {1: Folded("A"), 2: Folded("a"), 3: "b"}
         for graph in (nx.Graph(), nx.MultiDiGraph()):

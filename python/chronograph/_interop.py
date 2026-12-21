@@ -10,7 +10,7 @@ import os
 import secrets
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from chronograph._errors import DuplicateEdgeError, DuplicateNodeError, EdgeExistsError, InvalidValueError
 from chronograph._native import Graph, Snapshot
@@ -19,6 +19,9 @@ if TYPE_CHECKING:
     import networkx as nx
 
 __all__ = ["from_edges", "from_networkx", "load", "save", "to_networkx"]
+
+#: The node type of a NetworkX graph, which ``from_networkx``'s ``node_id`` converts.
+_Node = TypeVar("_Node", bound=Hashable)
 
 #: Edges per native batch of the importers (read at each call).
 _CHUNK = 1_000_000
@@ -242,11 +245,11 @@ def from_edges(
 
 
 def from_networkx(
-    graph: nx.Graph[Any],
+    graph: nx.Graph[_Node],
     *,
     weight: str | None = "weight",
     default_weight: int = 1,
-    node_id: Callable[[Hashable], str] | None = None,
+    node_id: Callable[[_Node], str] | None = None,
     attributes: bool = False,
     message: str = "",
 ) -> Snapshot:
@@ -254,16 +257,17 @@ def from_networkx(
 
     Edge weights are read from the ``weight`` attribute (``default_weight`` where it is absent;
     ``weight=None`` ignores it) and must be integers in ``0..=2**64 - 1``. Node IDs must be
-    strings unless ``node_id`` maps each node to a unique string (for example ``node_id=str``).
+    strings unless ``node_id`` maps each node of ``graph`` to a unique string (for example
+    ``node_id=str``, or a function of the graph's node type).
     With ``attributes=True`` every other node and edge attribute is copied too: keys must be
     strings, values supported attribute values (NumPy scalars and arrays are converted to
     built-in values), and ``None`` values are skipped. Graph-level attributes are not copied. A
     ``MultiGraph`` or ``MultiDiGraph`` becomes a multigraph whose parallel edges keep their keys
     (converted with ``str``).
     """
-    convert: Callable[[Hashable], Any] = node_id if node_id is not None else (lambda node: node)
-    ids: dict[Hashable, Any] = {}
-    seen: dict[Any, Hashable] = {}
+    convert: Callable[[_Node], Any] = node_id if node_id is not None else (lambda node: node)
+    ids: dict[_Node, Any] = {}
+    seen: dict[Any, _Node] = {}
     for node in graph.nodes:
         cid = convert(node)
         if not isinstance(cid, str):
