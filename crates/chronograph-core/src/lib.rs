@@ -75,6 +75,7 @@ mod sssp;
 mod strong;
 mod structure;
 mod symbols;
+mod travel;
 mod triangles;
 mod version;
 
@@ -95,7 +96,7 @@ pub use extension::{
 };
 pub use flow::{FlowStats, MaxFlow, max_flow};
 pub use graph::{AttributedEdge, Graph, SharingReport, Snapshot, StorageStats};
-pub use merge::{Conflict, merge};
+pub use merge::{Conflict, merge, merge_at};
 pub use sssp::{
     Direction, DistanceChange, ShortestPaths, SsspOptions, SsspStats, UpdateMode, UpdatePolicy,
     sssp,

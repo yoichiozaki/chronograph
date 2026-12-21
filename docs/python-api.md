@@ -37,7 +37,7 @@ assert (g.parent_id, g.uncommitted) == (base.version_id, False)
 | `set_edge_attr(u, v, key, value)`, `del_edge_attr(u, v, key)`, `update_edge_attrs(u, v, attrs)`, `set_edge_attributes({(u, v): attrs})`, `edge_attrs(u, v)` | The same for edges. |
 | `apply_diff(diff)` | Replays a change set with three-way conflict detection (see below). |
 | `has_node(id)`, `has_edge(u, v)`, `weight(u, v)`, `len(g)`, `id in g` | Reads of the working state. |
-| `commit(message="")` | Freezes the working state into a new `Snapshot` (also when nothing changed). |
+| `commit(message="", *, timestamp=None)` | Freezes the working state into a new `Snapshot` (also when nothing changed); `timestamp` is an optional `int` that must not be earlier than the parent's time ([time travel](#time-travel-timestamps-ancestor-and-as_of)). |
 
 Batches consume the iterable first, validate everything and then apply all or nothing; the error
 raised is the first problem in input order. Pass very large imports in bounded chunks (for
@@ -63,6 +63,8 @@ assert list(base) == base.nodes() and len(base) == 4 and base.weight("Tokyo", "O
 | `len(s)`, `id in s`, `iter(s)` | Node count, membership, sorted node IDs. |
 | `branch()` | New independent `Graph` workspace at this version, `O(1)`. |
 | `history()` | `[(version_id, message), …]` from the root, oldest first. |
+| `timestamp`, `timeline()` | The commit's timestamp (`None` without one); `[(version_id, timestamp, message), …]` from the root. |
+| `parent()`, `ancestor(version_id)`, `as_of(timestamp)` | Earlier versions of this history, rebuilt from the deltas ([time travel](#time-travel-timestamps-ancestor-and-as_of)). |
 | `is_ancestor_of(other)` | `True` for the same version or an ancestor. |
 | `content_digest()` | SHA-256 (hex) of the canonical content: directedness, nodes, weighted edges, attributes. Equal content gives equal digests in any lineage or process ([format](format.md#content-digest)). |
 | `node_history(id)`, `edge_history(u, v)` | Every change of one node, `(version_id, was_present, is_present)`, or edge, `(version_id, old_weight, new_weight)` with `None` for absent, from the root to this version, oldest first. |
@@ -174,6 +176,33 @@ it), `"missing_endpoint"` (the change needs `node`, which would not exist, for `
 `theirs` values, `None` = not set), `"missing_attribute_target"` (the change sets attribute `key`
 of a `node` or `edge` that would not exist) or `"attributes_in_use"` (the change removes a `node`
 or `edge` that the other side gave the attributes `keys`).
+
+## Time travel: timestamps, `ancestor` and `as_of`
+
+Commits can carry caller-supplied timestamps (any `int` scale; Chronograph never reads a clock),
+and any earlier version of a history can be rebuilt from the stored deltas as that very version:
+
+```python
+timetable = cg.Graph(directed=True)
+timetable.add_nodes(["Tokyo", "Osaka"])
+timetable.add_edge("Tokyo", "Osaka", 180)
+spring = timetable.commit("spring timetable", timestamp=20_260_401)
+timetable.set_weight("Tokyo", "Osaka", 150)
+summer = timetable.commit("faster trains", timestamp=20_260_701)
+timetable.remove_edge("Tokyo", "Osaka")
+closure = timetable.commit("closure", timestamp=20_260_901)
+
+in_august = closure.as_of(20_260_815)                  # newest version at that time
+assert in_august is not None and in_august.weight("Tokyo", "Osaka") == 150
+assert closure.as_of(20_260_331) is None                # before the first commit
+assert closure.ancestor(spring.version_id) == spring    # the same version, rebuilt
+assert closure.parent() == summer
+assert [t for _, t, _ in closure.timeline()] == [20_260_401, 20_260_701, 20_260_901]
+assert cg.diff(in_august, closure).removed_edges == [("Tokyo", "Osaka", 150)]
+```
+
+Timestamps must not decrease along history (`InvalidValueError`); a commit without one takes its
+parent's time for `as_of`. Rebuilding costs time proportional to the changes undone.
 
 ## Shortest paths: `sssp` and `Paths`
 

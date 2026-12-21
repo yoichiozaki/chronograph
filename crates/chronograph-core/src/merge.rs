@@ -545,3 +545,17 @@ pub fn merge(ours: &Snapshot, theirs: &Snapshot, message: &str) -> Result<Snapsh
     g.apply_diff(&changes)?;
     Ok(g.commit(message))
 }
+
+/// [`merge`] with a caller-supplied timestamp for the merge commit ([`Graph::commit_at`]:
+/// `InvalidArgument` if it is earlier than the time of `ours`).
+pub fn merge_at(
+    ours: &Snapshot,
+    theirs: &Snapshot,
+    message: &str,
+    timestamp: i64,
+) -> Result<Snapshot> {
+    let changes = diff_since_common_ancestor(ours, theirs)?;
+    let mut g = ours.branch();
+    g.apply_diff(&changes)?;
+    g.commit_at(message, timestamp)
+}

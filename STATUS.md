@@ -13,7 +13,7 @@ changing the existing contracts (exact `u64` weights, acceptance suite unchanged
 |---|---|---|
 | Node and edge attributes (versioned, diffs, merges, histories, format v2, digest, Python, NetworkX) | PASS (local) | commit 06fa6f7; Rust `tests/attributes.rs` 9 tests incl. a 60-round random model check and 20 malformed v2 encodings; Python `test_attributes.py` 22 tests; quick 13/13 `build/evidence/quick-20261221T080347Z/` |
 | Float and negative weights (attribute weights in the library) | PASS (local) | 16 functions (Dijkstra family, Bellman–Ford family, negative cycles, Johnson, spanning edges) in `algorithms/real.rs`; Rust `tests/real_weights.rs` (900 random graphs against brute force, exact dyadic costs); Python `test_alg_real.py` against NetworkX 3.7; quick 13/13 `build/evidence/quick-20261221T082322Z/` |
-| Commit timestamps, time travel, time windows | pending | |
+| Commit timestamps, time travel, time windows | PASS (local; time windows with the temporal track) | `Graph::commit_at`, `merge_at`, `Snapshot::{timestamp, parent, ancestor, as_of, timeline}`, format v2 timestamp flag; Rust `tests/time_travel.rs` (every ancestor of 4 random branching histories rebuilt and compared byte for byte; a mutation that skips attribute restoration fails it); Python `test_time_travel.py`; quick 13/13 `build/evidence/quick-20261221T083754Z/` |
 | Temporal (time-respecting) paths | pending | |
 | Historical corrections (amend, rebase) | pending | |
 | Durable repositories, stable commit IDs | pending | |

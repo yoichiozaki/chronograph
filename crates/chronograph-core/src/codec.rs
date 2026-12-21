@@ -1,22 +1,25 @@
 //! Canonical binary serialization of one snapshot's content (format versions 1 and 2).
 //!
-//! The encoding depends only on the logical content (directedness, commit message, node IDs,
-//! edges, weights and attributes), never on insertion order or history, so equal content always
-//! produces identical bytes. Layout (all integers little-endian or unsigned LEB128 "varints"):
+//! The encoding depends only on the logical content (directedness, commit message, timestamp,
+//! node IDs, edges, weights and attributes), never on insertion order or history, so equal
+//! content always produces identical bytes. Layout (all integers little-endian or unsigned
+//! LEB128 "varints"):
 //!
 //! ```text
 //! magic      8 bytes   "CHRGRAPH"
-//! version    u16       1 without attributes, 2 with at least one attribute
-//! flags      u16       bit 0: directed; every other bit must be 0
+//! version    u16       1 without attributes and timestamp, 2 otherwise
+//! flags      u16       bit 0: directed; version 2 only: bit 1: timestamp, bit 2: attributes
+//!                      (at least one of them set); every other bit must be 0
 //! message    varint byte length, UTF-8 bytes
+//! timestamp  (flag bit 1) zigzag varint
 //! nodes      varint N, then N × (varint byte length, UTF-8 bytes), non-empty IDs in strictly
 //!            increasing UTF-8 byte order
 //! edges      varint M, then M × (varint u, varint v, varint weight) with node indices u, v < N,
 //!            strictly increasing (u, v); undirected edges have u <= v
-//! version 2 only:
-//! node attrs varint K ≥ 0, then K × (varint node index, attrs) with strictly increasing indices
-//! edge attrs varint L ≥ 0, then L × (varint edge index, attrs) with strictly increasing indices
-//!            into the edge list; K + L ≥ 1
+//! node attrs (flag bit 2) varint K ≥ 0, then K × (varint node index, attrs) with strictly
+//!            increasing indices
+//! edge attrs (flag bit 2) varint L ≥ 0, then L × (varint edge index, attrs) with strictly
+//!            increasing indices into the edge list; K + L ≥ 1
 //! checksum   u32       CRC-32 (IEEE 802.3) of every preceding byte
 //!
 //! attrs      varint A ≥ 1, then A × (key, value) with keys (varint byte length, UTF-8 bytes) in
@@ -40,11 +43,15 @@ use crate::graph::{Graph, Snapshot};
 
 const MAGIC: &[u8; 8] = b"CHRGRAPH";
 /// Newest format version written by this build; it reads versions 1 and 2. Snapshots without
-/// attributes are written as version 1, so older builds can still read them.
+/// attributes and timestamp are written as version 1, so older builds can still read them.
 pub const FORMAT_VERSION: u16 = 2;
-/// Format version of snapshots without attributes.
+/// Format version of snapshots without attributes and timestamp.
 const FORMAT_PLAIN: u16 = 1;
 const FLAG_DIRECTED: u16 = 1;
+/// Version 2: a timestamp follows the message.
+const FLAG_TIMESTAMP: u16 = 2;
+/// Version 2: attribute sections follow the edges.
+const FLAG_ATTRIBUTES: u16 = 4;
 const HEADER: usize = 12;
 const CHECKSUM: usize = 4;
 
@@ -92,6 +99,15 @@ fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(bytes);
 }
 
+/// Zigzag encoding of a signed integer (0, -1, 1, -2, ... as 0, 1, 2, 3, ...).
+fn zigzag(i: i64) -> u64 {
+    ((i << 1) ^ (i >> 63)) as u64
+}
+
+fn unzigzag(z: u64) -> i64 {
+    ((z >> 1) as i64) ^ -((z & 1) as i64)
+}
+
 /// Canonical encoding of one value (see the module documentation).
 pub(crate) fn put_value(out: &mut Vec<u8>, value: &Value) {
     match value {
@@ -100,7 +116,7 @@ pub(crate) fn put_value(out: &mut Vec<u8>, value: &Value) {
         Value::Bool(true) => out.push(2),
         Value::Int(i) => {
             out.push(3);
-            put_varint(out, ((*i << 1) ^ (*i >> 63)) as u64);
+            put_varint(out, zigzag(*i));
         }
         Value::Float(x) => {
             out.push(4);
@@ -165,21 +181,31 @@ pub(crate) fn encode(snapshot: &Snapshot) -> Vec<u8> {
     let nodes = snapshot.nodes();
     let edges = snapshot.edges();
     let attributed = snapshot.has_attributes();
+    let timestamp = snapshot.timestamp();
     let mut out = Vec::with_capacity(HEADER + CHECKSUM + nodes.len() * 8 + edges.len() * 6);
     out.extend_from_slice(MAGIC);
-    let version = if attributed {
+    let version = if attributed || timestamp.is_some() {
         FORMAT_VERSION
     } else {
         FORMAT_PLAIN
     };
     out.extend_from_slice(&version.to_le_bytes());
-    let flags = if snapshot.is_directed() {
+    let mut flags = if snapshot.is_directed() {
         FLAG_DIRECTED
     } else {
         0
     };
+    if timestamp.is_some() {
+        flags |= FLAG_TIMESTAMP;
+    }
+    if attributed {
+        flags |= FLAG_ATTRIBUTES;
+    }
     out.extend_from_slice(&flags.to_le_bytes());
     put_bytes(&mut out, snapshot.message().as_bytes());
+    if let Some(t) = timestamp {
+        put_varint(&mut out, zigzag(t));
+    }
     put_varint(&mut out, nodes.len() as u64);
     for n in &nodes {
         put_bytes(&mut out, n.as_bytes());
@@ -299,10 +325,7 @@ impl<'a> Reader<'a> {
             0 => Value::Null,
             1 => Value::Bool(false),
             2 => Value::Bool(true),
-            3 => {
-                let z = self.varint("integer attribute")?;
-                Value::Int(((z >> 1) as i64) ^ -((z & 1) as i64))
-            }
+            3 => Value::Int(unzigzag(self.varint("integer attribute")?)),
             4 => {
                 if self.remaining() < 8 {
                     return Err(invalid("truncated float attribute"));
@@ -353,8 +376,12 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Decodes and validates `data`, producing a new graph workspace and the stored message.
-pub(crate) fn decode(data: &[u8]) -> Result<(Graph, String)> {
+/// Decoded content: a workspace holding it, the stored message and the stored timestamp.
+pub(crate) type Decoded = (Graph, String, Option<i64>);
+
+/// Decodes and validates `data`, producing a new graph workspace, the stored message and the
+/// stored timestamp.
+pub(crate) fn decode(data: &[u8]) -> Result<Decoded> {
     if data.len() < HEADER + CHECKSUM {
         return Err(invalid("input shorter than the fixed header"));
     }
@@ -369,8 +396,20 @@ pub(crate) fn decode(data: &[u8]) -> Result<(Graph, String)> {
         )));
     }
     let flags = u16::from_le_bytes([data[10], data[11]]);
-    if flags & !FLAG_DIRECTED != 0 {
-        return Err(invalid(format!("unknown flags {flags:#06x}")));
+    let known = if version == FORMAT_PLAIN {
+        FLAG_DIRECTED
+    } else {
+        FLAG_DIRECTED | FLAG_TIMESTAMP | FLAG_ATTRIBUTES
+    };
+    if flags & !known != 0 {
+        return Err(invalid(format!(
+            "unknown flags {flags:#06x} for format version {version}"
+        )));
+    }
+    if version == FORMAT_VERSION && flags & (FLAG_TIMESTAMP | FLAG_ATTRIBUTES) == 0 {
+        return Err(invalid(format!(
+            "content without attributes or a timestamp must use format version {FORMAT_PLAIN}"
+        )));
     }
     let (body, tail) = data.split_at(data.len() - CHECKSUM);
     let stored = u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]);
@@ -382,6 +421,11 @@ pub(crate) fn decode(data: &[u8]) -> Result<(Graph, String)> {
         pos: HEADER,
     };
     let message = r.text("commit message")?.to_owned();
+    let timestamp = if flags & FLAG_TIMESTAMP != 0 {
+        Some(unzigzag(r.varint("timestamp")?))
+    } else {
+        None
+    };
     // A node needs at least two bytes (length and one byte of ID), an edge at least three.
     let n = r.count("node count", 2)?;
     if n >= u32::MAX as usize {
@@ -421,13 +465,13 @@ pub(crate) fn decode(data: &[u8]) -> Result<(Graph, String)> {
         previous = Some((u, v));
         edges.push((nodes[u as usize], nodes[v as usize], w));
     }
-    let (node_attrs, edge_attrs) = if version == FORMAT_VERSION {
+    let (node_attrs, edge_attrs) = if flags & FLAG_ATTRIBUTES != 0 {
         let node_attrs = r.section("node attribute section", n)?;
         let edge_attrs = r.section("edge attribute section", m)?;
         if node_attrs.is_empty() && edge_attrs.is_empty() {
-            return Err(invalid(format!(
-                "content without attributes must use format version {FORMAT_PLAIN}"
-            )));
+            return Err(invalid(
+                "the attribute flag is set but no node or edge has attributes",
+            ));
         }
         (node_attrs, edge_attrs)
     } else {
@@ -450,7 +494,7 @@ pub(crate) fn decode(data: &[u8]) -> Result<(Graph, String)> {
         let (u, v, _) = edges[i];
         attrs.into_iter().map(move |(k, value)| (u, v, k, value))
     }))?;
-    Ok((g, message))
+    Ok((g, message, timestamp))
 }
 
 impl Snapshot {
@@ -479,7 +523,11 @@ impl Snapshot {
     /// lineage with the stored commit message. Malformed, corrupted, truncated or unsupported
     /// input fails with [`Error::InvalidFormat`].
     pub fn from_bytes(data: &[u8]) -> Result<Snapshot> {
-        let (mut g, message) = decode(data)?;
-        Ok(g.commit(&message))
+        let (mut g, message, timestamp) = decode(data)?;
+        Ok(match timestamp {
+            // A root has no parent whose time it could precede.
+            Some(t) => g.commit_at(&message, t)?,
+            None => g.commit(&message),
+        })
     }
 }

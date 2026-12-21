@@ -26,8 +26,8 @@ lists the remaining limits and their reasons.
 - `AttributeNotFoundError` (`NotFoundError`, `KeyError`) and `DuplicateAttributeError`
   (`InvalidValueError`, `ValueError`); Rust `Error::AttributeNotFound` and
   `Error::DuplicateAttribute`.
-- Snapshot format version 2 ([format](docs/format.md)) stores attributes; content without
-  attributes is still written as version 1 with an unchanged content digest.
+- Snapshot format version 2 ([format](docs/format.md)) stores attributes and commit timestamps;
+  content without either is still written as version 1 with an unchanged content digest.
 - `from_edges` accepts `(u, v, weight, attrs)`; `from_networkx(..., attributes=True)` copies
   NetworkX attributes (NumPy values converted); `to_networkx` exports attributes and accepts
   `weight=None`.
@@ -40,6 +40,13 @@ lists the remaining limits and their reasons.
   `all_pairs_bellman_ford_path_length`, `negative_edge_cycle`, `find_negative_cycle`, `johnson`,
   `minimum_spanning_edges` and `maximum_spanning_edges` — checked against brute force and
   NetworkX. `NegativeCycleError` (`InvalidValueError`, `.cycle`; Rust `Error::NegativeCycle`).
+- **Commit timestamps and time travel** ([semantics](docs/semantics.md#timestamps-and-time-travel);
+  [decisions 46–47](docs/decisions.md)): `commit(message, *, timestamp=t)` and
+  `merge(..., timestamp=t)` (Rust `Graph::commit_at`, `merge_at`) record a caller-supplied time
+  that may not decrease along history; `Snapshot.timestamp`, `timeline()`, and `parent()`,
+  `ancestor(version_id)` and `as_of(t)`, which rebuild earlier versions exactly from the deltas
+  as those very versions. `VersionId` parses its display form (`FromStr`). Format version 2
+  stores the timestamp.
 
 ### Changed
 

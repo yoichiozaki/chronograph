@@ -106,14 +106,15 @@ graph (diffs, merges, histories, serialization and digests include them).
 
 - A commit has exactly one parent (or none for the root) and any number of children: a lineage is
   a tree. Merges (below) create ordinary single-parent commits. Commit order is discrete version
-  history, **not** real-world event time.
+  history; Chronograph never reads a clock, but commits may carry caller-supplied timestamps
+  (below).
 - Each commit stores its **normalized delta** relative to its parent: for each touched node or
   edge, the state before the first edit and after the last edit of that commit. Net-zero edits
   (for example adding and removing the same edge, or setting a weight back) disappear.
 - Two snapshots are in the same lineage if they descend from the same root. Operations across
   lineages raise `LineageError`.
 - `snapshot.history()` lists `(version_id, message)` from the root to the snapshot, oldest first.
-  It is metadata only: ancestor graph states are not retained.
+  It is metadata only: ancestor graph states are not retained, but ncestor rebuilds them (below).
 - `a.is_ancestor_of(b)` is true when `a` is `b` or one of its ancestors (false across lineages).
 - `common_ancestor(a, b)` returns the version ID of the lowest common ancestor (one of the two if
   one descends from the other).
@@ -129,7 +130,29 @@ graph (diffs, merges, histories, serialization and digests include them).
   encoding ([format](format.md#content-digest)): directedness, sorted node IDs, sorted weighted
   edges and attributes. It depends only on content, so equal graphs in different lineages or
   processes have equal digests, and it is computed once per snapshot. It does not cover the commit
-  message or history.
+  message, timestamp or history.
+
+### Timestamps and time travel
+
+- `commit(message, *, timestamp=t)` (Rust `Graph::commit_at`) and `merge(..., timestamp=t)` record
+  a caller-supplied `int` (any `i64` scale, for example Unix milliseconds) on the commit;
+  `snapshot.timestamp` reads it (`None` without one). The **time** of a commit is its timestamp
+  or, without one, the time of its nearest timestamped ancestor. Times never decrease along
+  history: a timestamp earlier than the parent's time raises `InvalidValueError` and leaves the
+  workspace (including its pending edits) unchanged.
+- A snapshot keeps the deltas of its history, and each delta records the state before and after
+  every change, so any ancestor can be rebuilt exactly. `snapshot.ancestor(version_id)` returns
+  the version `version_id` of this history (itself or an ancestor) as a snapshot of **that same
+  version** (same ID and lineage, equal content, bytes and digest): it diffs, merges, branches
+  and moves indexes forward like the original. `snapshot.parent()` is the parent version (`None`
+  for a root). Rebuilding undoes the commits after the target, newest first, in time proportional
+  to the changes undone, sharing all untouched storage. A version of another lineage or one not on
+  this history (a sibling) raises `LineageError`.
+- `snapshot.as_of(t)` is the newest version of this history whose time is at most `t` (versions
+  with no timestamp on their history count as earliest), or `None` if every version is later.
+  `snapshot.timeline()` lists `(version_id, timestamp, message)` from the root, oldest first.
+- Serialization keeps the timestamp ([format](format.md) version 2); the content digest ignores
+  it.
 
 ## Structural diff
 

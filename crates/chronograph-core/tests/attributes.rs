@@ -541,9 +541,9 @@ fn format_version_2_is_canonical_and_validated() {
     let snap = g.commit("m");
     let bytes = snap.to_bytes();
     let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    // magic, version 2, directed, message "m", nodes a b, edge (0, 1, 3), node attrs
+    // magic, version 2, directed with attributes, message "m", nodes a b, edge (0, 1, 3), node attrs
     // [(0, {"n": int -2})], edge attrs [(0, {"f": float 1.5})], CRC-32.
-    let expected_body = "434852475241504802000100016d0201610162010001030100010\
+    let expected_body = "434852475241504802000500016d0201610162010001030100010\
                          16e0303010001016604000000000000f83f";
     assert!(hex.starts_with(expected_body), "{hex}");
     assert_eq!(bytes.len(), expected_body.len() / 2 + 4);
@@ -582,11 +582,11 @@ fn format_version_2_is_canonical_and_validated() {
     ));
 }
 
-/// Frames a version-2 body (directed, empty message, nodes "a" and "b", edge a → b of weight 1)
+/// Frames a version-2 body (directed with attributes, empty message, nodes "a" and "b", edge a → b of weight 1)
 /// followed by `sections`, with a valid checksum.
 fn v2_with_sections(sections: &[u8]) -> Vec<u8> {
     let mut out = b"CHRGRAPH".to_vec();
-    out.extend_from_slice(&[2, 0, 1, 0, 0, 2, 1, b'a', 1, b'b', 1, 0, 1, 1]);
+    out.extend_from_slice(&[2, 0, 5, 0, 0, 2, 1, b'a', 1, b'b', 1, 0, 1, 1]);
     out.extend_from_slice(sections);
     let crc = crc32(&out);
     out.extend_from_slice(&crc.to_le_bytes());

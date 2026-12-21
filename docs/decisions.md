@@ -243,4 +243,17 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     attributes is invalid. So encodings stay canonical (one encoding per content), files of
     attribute-free graphs remain readable by 0.1–0.3, and `SNAPSHOT_FORMAT_VERSION` names the
     newest version the build reads and writes.
+46. **Caller-supplied, monotone commit times.** Timestamps are optional `i64` values passed to
+    `commit`; Chronograph never reads a clock, so results stay deterministic and replayable. A
+    commit without a timestamp inherits its parent's time, and times may not decrease along a
+    history, which makes `as_of(t)` a single walk up the parents. Timestamps are metadata like
+    the commit message: serialized (format version 2 gains a flag bit and a field) but not part of
+    the content digest. Rejected: wall-clock stamps (nondeterministic) and separate valid-time
+    intervals per element (expressible with attributes and `time_window`).
+47. **Ancestors are rebuilt, not retained.** Every delta stores before and after values, so undoing
+    the commits after a version reproduces it exactly; `ancestor`, `parent` and `as_of` return that
+    version itself (same ID and lineage), which therefore diffs, merges and moves indexes like the
+    original. Cost is proportional to the changes undone and untouched storage is shared.
+    Rejected: retaining every version's state (memory grows with history) and periodic
+    checkpoints (no need while undo is proportional to the changes).
 

@@ -746,9 +746,21 @@ impl PyGraph {
     }
 
     /// Freezes the working state into a new immutable Snapshot (even if nothing changed).
-    #[pyo3(signature = (message = ""))]
-    fn commit(&self, py: Python<'_>, message: &str) -> PyResult<PySnapshot> {
-        let inner = self.lock(py)?.commit(message);
+    /// ``timestamp`` is an optional int on any scale (for example Unix milliseconds; Chronograph
+    /// never reads a clock) that must not be earlier than the parent's time (InvalidValueError,
+    /// and nothing changes); see ``Snapshot.as_of``.
+    #[pyo3(signature = (message = "", *, timestamp = None))]
+    fn commit(
+        &self,
+        py: Python<'_>,
+        message: &str,
+        timestamp: Option<i64>,
+    ) -> PyResult<PySnapshot> {
+        let mut graph = self.lock(py)?;
+        let inner = match timestamp {
+            None => graph.commit(message),
+            Some(t) => graph.commit_at(message, t).py()?,
+        };
         Ok(PySnapshot { inner })
     }
 
@@ -799,6 +811,51 @@ impl PySnapshot {
     #[getter]
     fn parent_id(&self) -> Option<String> {
         self.inner.parent_id().map(|v| v.to_string())
+    }
+
+    /// The commit's timestamp (``Graph.commit(..., timestamp=...)``), None if it has none.
+    #[getter]
+    fn timestamp(&self) -> Option<i64> {
+        self.inner.timestamp()
+    }
+
+    /// The parent version as a Snapshot, rebuilt by undoing this commit, or None for a root.
+    fn parent(&self, py: Python<'_>) -> Option<PySnapshot> {
+        let snap = self.inner.clone();
+        py.detach(move || snap.parent())
+            .map(|inner| PySnapshot { inner })
+    }
+
+    /// The version ``version_id`` of this history (this version or an ancestor) as a Snapshot,
+    /// rebuilt by undoing the later commits (cost proportional to the changes undone).
+    /// LineageError for a version of another lineage or one not on this history (a sibling);
+    /// InvalidValueError for a malformed ID.
+    fn ancestor(&self, py: Python<'_>, version_id: &str) -> PyResult<PySnapshot> {
+        let id: core::VersionId = version_id.parse().py()?;
+        let snap = self.inner.clone();
+        let inner = py.detach(move || snap.ancestor(id)).py()?;
+        Ok(PySnapshot { inner })
+    }
+
+    /// The newest version of this history whose time is at most ``timestamp``, or None if every
+    /// version is later. A commit's time is its timestamp or, without one, that of its nearest
+    /// timestamped ancestor; versions with no timestamp on their history count as earliest.
+    fn as_of(&self, py: Python<'_>, timestamp: i64) -> Option<PySnapshot> {
+        let snap = self.inner.clone();
+        py.detach(move || snap.as_of(timestamp))
+            .map(|inner| PySnapshot { inner })
+    }
+
+    /// The commits from the root to this version as (version_id, timestamp, message), oldest
+    /// first (timestamp None for commits without one).
+    fn timeline<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let timeline = self.inner.timeline();
+        PyList::new(
+            py,
+            timeline
+                .iter()
+                .map(|(id, t, message)| (id.to_string(), *t, *message)),
+        )
     }
 
     /// Commit message.
@@ -1072,9 +1129,9 @@ impl PySnapshot {
         PyList::new(py, events.iter().map(|(id, b, a)| (id.to_string(), *b, *a)))
     }
 
-    /// Canonical binary encoding of this version's content (direction, commit message, nodes,
-    /// edges, weights and attributes; not the lineage). Equal content always gives equal bytes.
-    /// See the format specification in the documentation.
+    /// Canonical binary encoding of this version's content (direction, commit message and
+    /// timestamp, nodes, edges, weights and attributes; not the lineage). Equal content always
+    /// gives equal bytes. See the format specification in the documentation.
     fn to_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
         let snap = self.inner.clone();
         let data = py.detach(move || snap.to_bytes());
@@ -1790,21 +1847,28 @@ fn diff_since_common_ancestor(
 /// changes made on ``theirs`` since their lowest common ancestor. A node, edge or attribute changed
 /// on one side takes that side's value; identical changes agree; different changes on both sides,
 /// or a combination that is not a valid graph, raise MergeConflictError (with ``.conflicts``).
-/// LineageError for unrelated lineages.
+/// LineageError for unrelated lineages. ``timestamp`` is the merge commit's optional
+/// timestamp (not earlier than the time of ``ours``).
 #[pyfunction]
-#[pyo3(signature = (ours, theirs, message = ""))]
+#[pyo3(signature = (ours, theirs, message = "", *, timestamp = None))]
 fn merge(
     py: Python<'_>,
     ours: PyRef<'_, PySnapshot>,
     theirs: PyRef<'_, PySnapshot>,
     message: &str,
+    timestamp: Option<i64>,
 ) -> PyResult<PySnapshot> {
     let (a, b, message) = (
         ours.inner.clone(),
         theirs.inner.clone(),
         message.to_string(),
     );
-    let inner = py.detach(move || core::merge(&a, &b, &message)).py()?;
+    let inner = py
+        .detach(move || match timestamp {
+            None => core::merge(&a, &b, &message),
+            Some(t) => core::merge_at(&a, &b, &message, t),
+        })
+        .py()?;
     Ok(PySnapshot { inner })
 }
 

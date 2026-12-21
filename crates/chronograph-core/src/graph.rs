@@ -1492,6 +1492,27 @@ impl Graph {
     /// Freezes the working state into a new immutable version and makes it this workspace's
     /// parent. Every commit, including an empty one, receives a new version ID.
     pub fn commit(&mut self, message: &str) -> Snapshot {
+        self.seal(message, None)
+    }
+
+    /// Like [`Graph::commit`], with a caller-supplied timestamp (any `i64` scale, for example
+    /// Unix milliseconds; Chronograph never reads a clock). Timestamps must not decrease along
+    /// history: `InvalidArgument` if `timestamp` is earlier than the parent's time (its own
+    /// timestamp or that of its nearest timestamped ancestor), and then nothing changes. See
+    /// [`Snapshot::as_of`].
+    pub fn commit_at(&mut self, message: &str, timestamp: i64) -> Result<Snapshot> {
+        if let Some(previous) = self.parent.as_ref().and_then(|p| p.time)
+            && timestamp < previous
+        {
+            return Err(Error::InvalidArgument(format!(
+                "timestamp {timestamp} is earlier than {previous}, the time of the parent \
+                 version; timestamps must not decrease along history"
+            )));
+        }
+        Ok(self.seal(message, Some(timestamp)))
+    }
+
+    fn seal(&mut self, message: &str, timestamp: Option<i64>) -> Snapshot {
         let delta = self
             .pending
             .take()
@@ -1499,6 +1520,7 @@ impl Graph {
             .unwrap_or_default();
         let parent = self.parent.take();
         let depth = parent.as_ref().map_or(0, |p| p.depth + 1);
+        let time = timestamp.or_else(|| parent.as_ref().and_then(|p| p.time));
         let meta = Arc::new(VersionMeta {
             lineage_id: self.lineage.id,
             seq: self.lineage.next_seq(),
@@ -1506,6 +1528,8 @@ impl Graph {
             parent,
             message: message.into(),
             delta,
+            timestamp,
+            time,
         });
         self.parent = Some(meta.clone());
         self.pending = Some(Pending::default());
@@ -1515,6 +1539,114 @@ impl Graph {
                 lineage: self.lineage.clone(),
                 meta,
                 state: self.state.clone(),
+                digest: OnceLock::new(),
+                frozen: OnceLock::new(),
+            }),
+        }
+    }
+
+    /// Undoes one commit on the working state, without recording changes: afterwards the state
+    /// equals the commit's parent. Deltas are complete (every attribute of an added or removed
+    /// node or edge is listed), so restoring removed nodes, then edges, then attributes, and
+    /// finally dropping the nodes the commit added reproduces the parent exactly.
+    fn undo(&mut self, delta: &CommitDelta, names: &NamesView) {
+        for c in delta.nodes.iter().filter(|c| c.before && !c.after) {
+            self.put_node(c.node);
+        }
+        for c in delta.edges.iter() {
+            match (c.before, c.after) {
+                (Some(w), None) => {
+                    self.link(c.u, c.v, w, names);
+                    self.state.edge_count += 1;
+                }
+                (None, Some(_)) => {
+                    self.unlink(c.u, c.v, names);
+                    self.state.edge_count -= 1;
+                }
+                (Some(w), Some(_)) => self.reweigh(c.u, c.v, w, names),
+                (None, None) => {}
+            }
+        }
+        for group in delta.node_attrs.chunk_by(|a, b| a.node == b.node) {
+            let h = group[0].node;
+            let mut map: Attrs = self
+                .state
+                .node_attr_map(h)
+                .map(|m| (**m).clone())
+                .unwrap_or_default();
+            for c in group {
+                restore(&mut map, &c.key, &c.before);
+            }
+            self.write_node_attrs(h, Some(Arc::new(map)));
+        }
+        for group in delta.edge_attrs.chunk_by(|a, b| (a.u, a.v) == (b.u, b.v)) {
+            let edge = (group[0].u, group[0].v);
+            let mut map: Attrs = self
+                .state
+                .edge_attr_map(edge)
+                .map(|m| (**m).clone())
+                .unwrap_or_default();
+            for c in group {
+                restore(&mut map, &c.key, &c.before);
+            }
+            self.write_edge_attrs(edge, Some(Arc::new(map)));
+        }
+        for c in delta.nodes.iter().filter(|c| !c.before && c.after) {
+            debug_assert!(
+                self.state
+                    .entry(c.node)
+                    .is_some_and(|e| e.out.is_empty() && e.inc.is_empty()),
+                "a node added by the commit keeps no edges once the commit is undone"
+            );
+            let mut copies = CopyStats::default();
+            self.state.nodes.set(c.node as usize, None, &mut copies);
+        }
+    }
+}
+
+/// Sets `key` in `map` to `value`, or removes it for `None`.
+fn restore(map: &mut Attrs, key: &Arc<str>, value: &Option<Value>) {
+    match value {
+        Some(v) => {
+            map.insert(key.clone(), v.clone());
+        }
+        None => {
+            map.remove(key);
+        }
+    }
+}
+
+impl Snapshot {
+    /// The version `target` of this snapshot's history, rebuilt by undoing the commits after it,
+    /// newest first: `O(changes)` over those commits, sharing all untouched storage with this
+    /// snapshot. `target` must be this version or one of its ancestors.
+    pub(crate) fn rewind(&self, target: &Arc<VersionMeta>) -> Snapshot {
+        if Arc::ptr_eq(target, &self.inner.meta) {
+            return self.clone();
+        }
+        let lineage = self.inner.lineage.clone();
+        let names = lineage.symbols.view();
+        let mut g = Graph {
+            lineage: lineage.clone(),
+            parent: None,
+            state: self.inner.state.clone(),
+            pending: None,
+            dirty: false,
+            storage: StorageStats::default(),
+        };
+        let mut cur = &self.inner.meta;
+        while !Arc::ptr_eq(cur, target) {
+            g.undo(&cur.delta, &names);
+            cur = cur
+                .parent
+                .as_ref()
+                .expect("the target version is an ancestor");
+        }
+        Snapshot {
+            inner: Arc::new(SnapshotInner {
+                lineage,
+                meta: target.clone(),
+                state: g.state,
                 digest: OnceLock::new(),
                 frozen: OnceLock::new(),
             }),

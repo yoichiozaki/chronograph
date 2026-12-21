@@ -62,6 +62,37 @@ impl fmt::Debug for VersionId {
     }
 }
 
+impl VersionId {
+    /// The process-local lineage counter part.
+    pub(crate) fn lineage(&self) -> u64 {
+        self.lineage
+    }
+}
+
+/// Parses the `Display` form (`"<lineage>:<sequence>"`, decimal without leading zeros);
+/// `InvalidArgument` otherwise.
+impl std::str::FromStr for VersionId {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        let invalid = || Error::InvalidArgument(format!("{s:?} is not a version ID"));
+        let number = |part: &str| -> Result<u64> {
+            let canonical = !part.is_empty()
+                && part.bytes().all(|b| b.is_ascii_digit())
+                && (part == "0" || !part.starts_with('0'));
+            if !canonical {
+                return Err(invalid());
+            }
+            part.parse().map_err(|_| invalid())
+        };
+        let (lineage, seq) = s.split_once(':').ok_or_else(invalid)?;
+        Ok(VersionId {
+            lineage: number(lineage)?,
+            seq: number(seq)?,
+        })
+    }
+}
+
 /// Node membership change (`before != after`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct NodeChange {
@@ -117,6 +148,11 @@ pub(crate) struct VersionMeta {
     pub(crate) parent: Option<Arc<VersionMeta>>,
     pub(crate) message: Box<str>,
     pub(crate) delta: CommitDelta,
+    /// Caller-supplied commit time, if any (never read from a clock).
+    pub(crate) timestamp: Option<i64>,
+    /// Effective time: the timestamp of this commit or of its nearest timestamped ancestor.
+    /// Never decreases from a parent to a child.
+    pub(crate) time: Option<i64>,
 }
 
 impl VersionMeta {
