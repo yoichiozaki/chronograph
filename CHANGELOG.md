@@ -191,7 +191,10 @@ that fails without it.
   lookups no longer list edges (#130), writes of an unchanged value keep maps shared (#183),
   emptied trie pages are freed (#185), ancestry and one-sided history walks allocate only what
   they use (#195), the visitors are allocation-free (#158), and new trie roots are counted
-  (#131). Documentation: inversion and composition under three-way replay (#70), the version-2
+  (#131). Batched `all_pairs_lowest_common_ancestor` releases each endpoint's ancestor mask after
+  its last use and answers identity pairs `(u, u)` without one, so disjoint or identity pairs no
+  longer retain a mask per endpoint (#252); running time per pair is unchanged. Documentation:
+  inversion and composition under three-way replay (#70), the version-2
   rule for multigraphs and the decoding order (#108), the scope of `ChronographError` and the
   complete error table (#109), the stability page for 0.4 (#107), commit and history costs (#196);
   tests: the directed diff history (#71) and a format-version-2 corruption sweep (#133).

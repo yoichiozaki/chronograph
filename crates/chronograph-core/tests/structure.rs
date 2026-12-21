@@ -5,8 +5,10 @@ mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use chronograph_core::algorithms::{all_pairs_lowest_common_ancestor, lowest_common_ancestor};
 use chronograph_core::{
-    Error, Graph, minimum_spanning_forest, strongly_connected_components, topological_sort,
+    Error, Graph, Snapshot, minimum_spanning_forest, strongly_connected_components,
+    topological_sort,
 };
 use common::{Model, Rng, random_model};
 
@@ -247,4 +249,80 @@ fn spanning_forests_are_minimal_spanning_and_unique() {
         minimum_spanning_forest(&d.commit("")),
         Err(Error::RequiresUndirected)
     ));
+}
+
+fn node_names(n: usize) -> Vec<String> {
+    (0..n).map(|i| format!("v{i:03}")).collect()
+}
+
+/// Every ordered pair of `names`, identities included.
+fn all_name_pairs(names: &[String]) -> Vec<(String, String)> {
+    names
+        .iter()
+        .flat_map(|u| names.iter().map(move |v| (u.clone(), v.clone())))
+        .collect()
+}
+
+/// The batched answers equal the single-pair answers, in input order, for the pairs that have
+/// a lowest common ancestor.
+fn assert_batched_matches_single(snap: &Snapshot, pairs: &[(String, String)]) {
+    let refs: Vec<(&str, &str)> = pairs.iter().map(|(u, v)| (u.as_str(), v.as_str())).collect();
+    let batched: Vec<((String, String), String)> = all_pairs_lowest_common_ancestor(snap, &refs)
+        .unwrap()
+        .into_iter()
+        .map(|((u, v), c)| ((u.to_string(), v.to_string()), c.to_string()))
+        .collect();
+    let mut expected = Vec::new();
+    for (u, v) in pairs {
+        if let Some(c) = lowest_common_ancestor(snap, u, v).unwrap() {
+            expected.push(((u.clone(), v.clone()), c.to_string()));
+        }
+    }
+    assert_eq!(batched, expected);
+}
+
+#[test]
+fn batched_lowest_common_ancestors_match_single_pair_queries() {
+    // Edgeless graph: identities have themselves, distinct pairs have none.
+    let names = node_names(24);
+    let mut g = Graph::directed();
+    g.add_nodes(&names).unwrap();
+    assert_batched_matches_single(&g.commit(""), &all_name_pairs(&names));
+
+    // Chain: every pair of distinct nodes has the earlier one as its lowest common ancestor.
+    let mut g = Graph::directed();
+    g.add_nodes(&names).unwrap();
+    for w in names.windows(2) {
+        g.add_edge(&w[0], &w[1], 1).unwrap();
+    }
+    assert_batched_matches_single(&g.commit(""), &all_name_pairs(&names));
+
+    // Random DAGs (arcs only from lower to higher index), with shuffled, repeated and
+    // identity pairs so endpoints are shared, reused and used once.
+    let mut rng = Rng::new(11);
+    for _ in 0..60 {
+        let n = 1 + rng.below(12) as usize;
+        let names = node_names(n);
+        let mut g = Graph::directed();
+        g.add_nodes(&names).unwrap();
+        for i in 0..n {
+            for j in i + 1..n {
+                if rng.below(3) == 0 {
+                    g.add_edge(&names[i], &names[j], 1).unwrap();
+                }
+            }
+        }
+        let snap = g.commit("");
+        let mut pairs = all_name_pairs(&names);
+        rng.shuffle(&mut pairs);
+        let repeats: Vec<(String, String)> = pairs.iter().take(n).cloned().collect();
+        pairs.extend(repeats);
+        assert_batched_matches_single(&snap, &pairs);
+    }
+
+    // An unknown ID fails the whole batch.
+    let mut g = Graph::directed();
+    g.add_node("a").unwrap();
+    let snap = g.commit("");
+    assert!(all_pairs_lowest_common_ancestor(&snap, &[("a", "a"), ("a", "missing")]).is_err());
 }

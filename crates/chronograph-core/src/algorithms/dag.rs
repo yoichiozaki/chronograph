@@ -335,21 +335,46 @@ pub fn lowest_common_ancestor(snapshot: &Snapshot, u: &str, v: &str) -> Result<O
 }
 
 /// [`lowest_common_ancestor`] of each pair, `((u, v), lca)` for the pairs that have one.
+///
+/// Auxiliary memory is one ancestor mask per endpoint that still has a pending use with a
+/// different partner, released after its last use; an identity pair `(u, u)` is answered as `u`
+/// without a mask, since the walk from any ancestor of `u` in a DAG stops at `u`.
 pub fn all_pairs_lowest_common_ancestor(
     snapshot: &Snapshot,
     pairs: &[(&str, &str)],
 ) -> Result<Vec<(Edge, Arc<str>)>> {
     let g = snapshot.frozen();
     require_dag(&g)?;
+    let resolved = pairs
+        .iter()
+        .map(|(u, v)| -> Result<(usize, usize)> { Ok((g.index(u)?, g.index(v)?)) })
+        .collect::<Result<Vec<_>>>()?;
+    // Remaining pairs (with distinct endpoints) that still need each endpoint's mask.
+    let mut pending: std::collections::HashMap<usize, usize> = Default::default();
+    for &(a, b) in resolved.iter().filter(|(a, b)| a != b) {
+        *pending.entry(a).or_insert(0) += 1;
+        *pending.entry(b).or_insert(0) += 1;
+    }
     let mut cache: std::collections::HashMap<usize, Vec<bool>> = Default::default();
     let mut out = Vec::new();
-    for (u, v) in pairs {
-        let (a, b) = (g.index(u)?, g.index(v)?);
+    for &(a, b) in &resolved {
+        if a == b {
+            out.push(((g.id(a), g.id(b)), g.id(a)));
+            continue;
+        }
         for x in [a, b] {
             cache.entry(x).or_insert_with(|| ancestor_marks(&g, x));
         }
         if let Some(c) = lca(&g, &cache[&a], &cache[&b]) {
             out.push(((g.id(a), g.id(b)), g.id(c)));
+        }
+        for x in [a, b] {
+            let left = pending.get_mut(&x).expect("endpoint has a pending use");
+            *left -= 1;
+            if *left == 0 {
+                pending.remove(&x);
+                cache.remove(&x);
+            }
         }
     }
     Ok(out)
