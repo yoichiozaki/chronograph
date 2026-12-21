@@ -322,7 +322,7 @@ A non-finite `resolution` (and Louvain's `threshold`) raises `InvalidValueError`
 
 | Function | Method | Cost |
 |---|---|---|
-| `is_isomorphic`, `find_isomorphism`, `all_isomorphisms`, `could_be_isomorphic` | Color refinement, then VF2++-style matching order with an explicit stack; `weighted` matches weights | exponential worst case |
+| `is_isomorphic`, `find_isomorphism`, `all_isomorphisms`, `could_be_isomorphic` | Color refinement, then VF2++-style matching order with an explicit stack of cursors (free host nodes of each color in linked lists, no candidate copies: `O(n + m)` space); `weighted` matches weights | exponential worst case |
 | `subgraph_isomorphisms`, `is_subgraph_isomorphic` | Induced (default) or not (monomorphisms); mappings pattern → host | exponential worst case |
 | `weisfeiler_lehman_graph_hash`, `weisfeiler_lehman_subgraph_hashes` | Weisfeiler–Lehman with BLAKE2b, identical to NetworkX ≥ 3.5 (node labels, edge weights) | `O(iterations · m log m)` |
 

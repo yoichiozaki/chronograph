@@ -413,6 +413,29 @@ class IsomorphismTests(OracleCase):
             got = {tuple(sorted(m.items())) for m in alg.subgraph_isomorphisms(host, pattern, induced=False)}
             self.assertEqual(got, want)
 
+    def test_isolated_nodes_and_components_match_networkx(self) -> None:
+        # Several components and isolated nodes start many search levels from shared pools.
+        for seed in range(8):
+            directed = seed % 2 == 1
+            s, g = random_pair(seed, 7, 4, directed=directed, loops=seed % 4 == 0)
+            t, _ = self.shuffled(s, seed)
+            matcher = nx.isomorphism.DiGraphMatcher if directed else nx.isomorphism.GraphMatcher
+            want = {tuple(sorted(m.items())) for m in matcher(g, nx_of(t)).isomorphisms_iter()}
+            self.assertEqual({tuple(sorted(m.items())) for m in alg.all_isomorphisms(s, t)}, want)
+            mapping = alg.find_isomorphism(s, t)
+            self.assertIn(tuple(sorted((mapping or {}).items())), want)
+            pattern, p = random_pair(seed + 50, 4, 2, directed=directed)
+            matcher_p = matcher(g, p)
+            for induced, found in (
+                (True, matcher_p.subgraph_isomorphisms_iter()),
+                (False, matcher_p.subgraph_monomorphisms_iter()),
+            ):
+                want_sub = {tuple(sorted((b, a) for a, b in m.items())) for m in found}
+                got = alg.subgraph_isomorphisms(s, pattern, induced=induced)
+                self.assertEqual({tuple(sorted(m.items())) for m in got}, want_sub, (seed, induced))
+        empty = gen.empty_graph(2000)
+        self.assertEqual(alg.find_isomorphism(empty, empty), {v: v for v in empty.nodes()})
+
 
 @needs_networkx
 class HashingTests(OracleCase):

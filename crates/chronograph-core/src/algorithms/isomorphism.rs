@@ -93,6 +93,47 @@ fn refine(a: &Frozen, b: &Frozen, weighted: bool) -> (Vec<u32>, Vec<u32>) {
     (ca, cb)
 }
 
+/// The unmapped host nodes of every color as circular doubly linked lists in ascending order,
+/// each closed by a head after the `n` host nodes. Mapping a node unlinks it and unmapping
+/// relinks it, in stack order (dancing links), so the first node of a component walks the free
+/// nodes of its color without copying them.
+struct FreeLists {
+    next: Vec<usize>,
+    prev: Vec<usize>,
+    heads: HashMap<u32, usize>,
+}
+
+impl FreeLists {
+    fn new(colors: &[u32]) -> Self {
+        let n = colors.len();
+        let mut heads: HashMap<u32, usize> = HashMap::new();
+        for &c in colors {
+            let head = n + heads.len();
+            heads.entry(c).or_insert(head);
+        }
+        let mut next: Vec<usize> = (0..n + heads.len()).collect();
+        let mut prev = next.clone();
+        for (x, c) in colors.iter().enumerate() {
+            let head = heads[c];
+            let last = prev[head];
+            (next[last], prev[x], next[x], prev[head]) = (x, last, head, x);
+        }
+        FreeLists { next, prev, heads }
+    }
+
+    fn unlink(&mut self, x: usize) {
+        let (a, b) = (self.prev[x], self.next[x]);
+        self.next[a] = b;
+        self.prev[b] = a;
+    }
+
+    fn relink(&mut self, x: usize) {
+        let (a, b) = (self.prev[x], self.next[x]);
+        self.next[a] = x;
+        self.prev[b] = x;
+    }
+}
+
 struct Matcher<'a> {
     p: &'a Frozen,
     h: &'a Frozen,
@@ -151,15 +192,16 @@ impl<'a> Matcher<'a> {
                 .filter(|&u| u != v)
                 .collect()
         };
+        // Components start at their rarest, highest-degree node: the first unplaced one here.
+        let mut starts: Vec<usize> = (0..n).collect();
+        starts.sort_unstable_by_key(|&v| (rarity(v), std::cmp::Reverse(deg(v)), v));
+        let mut starts = starts.into_iter();
+        let mut seen = vec![false; n];
         while self.order.len() < n {
-            let Some(start) = (0..n)
-                .filter(|&v| !placed[v])
-                .min_by_key(|&v| (rarity(v), std::cmp::Reverse(deg(v)), v))
-            else {
+            let Some(start) = starts.find(|&v| !placed[v]) else {
                 break;
             };
             let mut level = vec![start];
-            let mut seen = vec![false; n];
             seen[start] = true;
             while !level.is_empty() {
                 let mut pending = level.clone();
@@ -275,26 +317,57 @@ impl<'a> Matcher<'a> {
         mapped(h.out(x)) == out_p && (!h.directed || mapped(h.inc(x)) == in_p)
     }
 
-    fn candidates(&self, i: usize) -> Vec<usize> {
+    /// Where level `i` starts: before the free host nodes of its color for the first node of a
+    /// component (`usize::MAX` when no host node has the color), else at the start of the
+    /// neighbor list of an earlier pattern neighbor's image.
+    fn first_cursor(&self, i: usize, free: &FreeLists) -> usize {
+        if self.parent[i].0 == NONE as usize {
+            let color = self.pc[self.order[i]];
+            free.heads.get(&color).copied().unwrap_or(usize::MAX)
+        } else {
+            0
+        }
+    }
+
+    /// The next candidate of level `i` after `cursor` (advanced past it): an unmapped,
+    /// compatible and feasible host node, in ascending order.
+    fn next_candidate(&self, i: usize, cursor: &mut usize, free: &FreeLists) -> Option<usize> {
         let u = self.order[i];
         let (parent, forward) = self.parent[i];
-        let pool: Vec<usize> = if parent == NONE as usize {
-            (0..self.h.n()).collect()
+        if parent == NONE as usize {
+            if *cursor == usize::MAX {
+                return None;
+            }
+            loop {
+                let x = free.next[*cursor];
+                // Indices from `h.n()` on are list heads: the end of the list.
+                if x >= self.h.n() {
+                    return None;
+                }
+                *cursor = x;
+                if self.compatible(u, x) && self.feasible(u, x) {
+                    return Some(x);
+                }
+            }
+        }
+        let image = self.map_p[parent];
+        let list = if forward || !self.h.directed {
+            self.h.out(image)
         } else {
-            let image = self.map_p[parent];
-            let list = if forward || !self.h.directed {
-                self.h.out(image)
-            } else {
-                self.h.inc(image)
-            };
-            list.iter().map(|&y| y as usize).collect()
+            self.h.inc(image)
         };
-        pool.into_iter()
-            .filter(|&x| self.map_h[x] == NONE as usize && self.compatible(u, x))
-            .collect()
+        while let Some(&x) = list.get(*cursor) {
+            *cursor += 1;
+            let x = x as usize;
+            if self.map_h[x] == NONE as usize && self.compatible(u, x) && self.feasible(u, x) {
+                return Some(x);
+            }
+        }
+        None
     }
 
     /// Runs the search, calling `found` for every complete mapping until it returns false.
+    /// Every level keeps only a cursor into its candidates, which are checked when reached.
     fn search(&mut self, mut found: impl FnMut(&[usize]) -> bool) {
         let n = self.order.len();
         if n == 0 {
@@ -304,47 +377,30 @@ impl<'a> Matcher<'a> {
         if n > self.h.n() {
             return;
         }
-        let mut frames: Vec<(Vec<usize>, usize)> = vec![(self.candidates(0), 0)];
-        loop {
-            let depth = frames.len() - 1;
+        let mut free = FreeLists::new(&self.hc);
+        let mut cursors: Vec<usize> = vec![self.first_cursor(0, &free)];
+        while let Some(depth) = cursors.len().checked_sub(1) {
             let u = self.order[depth];
-            // Undo this frame's previous choice before trying the next one.
+            // Undo this level's previous choice before trying the next one.
             let current = self.map_p[u];
             if current != NONE as usize {
                 self.map_h[current] = NONE as usize;
                 self.map_p[u] = NONE as usize;
+                free.relink(current);
             }
-            let mut chosen = None;
-            {
-                let (cands, next) = &mut frames[depth];
-                while *next < cands.len() {
-                    let x = cands[*next];
-                    *next += 1;
-                    if self.feasible(u, x) {
-                        chosen = Some(x);
-                        break;
-                    }
+            let Some(x) = self.next_candidate(depth, &mut cursors[depth], &free) else {
+                cursors.pop();
+                continue;
+            };
+            self.map_p[u] = x;
+            self.map_h[x] = u;
+            free.unlink(x);
+            if depth + 1 == n {
+                if !found(&self.map_p) {
+                    return;
                 }
-            }
-            match chosen {
-                None => {
-                    frames.pop();
-                    if frames.is_empty() {
-                        return;
-                    }
-                }
-                Some(x) => {
-                    self.map_p[u] = x;
-                    self.map_h[x] = u;
-                    if depth + 1 == n {
-                        if !found(&self.map_p) {
-                            return;
-                        }
-                    } else {
-                        let c = self.candidates(depth + 1);
-                        frames.push((c, 0));
-                    }
-                }
+            } else {
+                cursors.push(self.first_cursor(depth + 1, &free));
             }
         }
     }
