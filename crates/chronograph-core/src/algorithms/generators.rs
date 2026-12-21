@@ -3,6 +3,11 @@
 //! every edge has weight 1 except where a dataset carries weights. Random generators use the
 //! library's seeded generator: the same seed gives the same graph on every platform (not the
 //! same graph as NetworkX for the same seed).
+//!
+//! Sizes are checked before anything is enumerated: more nodes than one lineage can hold
+//! (`2^32 - 1`), including node counts whose computation overflows, give
+//! [`Error::CapacityExceeded`], and a calculated number of edges that cannot be allocated gives
+//! [`Error::Overflow`].
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -11,6 +16,7 @@ use super::new_snapshot;
 use super::rng::Rng;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
+use crate::symbols::MAX_HANDLES;
 
 type Edges = Vec<(Arc<str>, Arc<str>, u64)>;
 
@@ -18,8 +24,52 @@ fn name(i: usize) -> Arc<str> {
     i.to_string().into()
 }
 
-fn numbered(n: usize) -> Vec<Arc<str>> {
-    (0..n).map(name).collect()
+/// `n` as a node count: `CapacityExceeded` beyond the handles of one lineage.
+fn nodes(n: usize) -> Result<usize> {
+    if n <= MAX_HANDLES {
+        Ok(n)
+    } else {
+        Err(Error::CapacityExceeded)
+    }
+}
+
+/// The node count `a + b`, `CapacityExceeded` if it overflows or exceeds one lineage.
+fn nodes_sum(a: usize, b: usize) -> Result<usize> {
+    nodes(a.checked_add(b).ok_or(Error::CapacityExceeded)?)
+}
+
+/// The node count `a * b`, `CapacityExceeded` if it overflows or exceeds one lineage.
+fn nodes_product(a: usize, b: usize) -> Result<usize> {
+    nodes(a.checked_mul(b).ok_or(Error::CapacityExceeded)?)
+}
+
+/// An empty vector with room for `len` items, reserved fallibly: `Overflow(what)` if that
+/// much memory cannot be reserved (instead of a capacity panic or an aborted process).
+fn room<T>(len: u128, what: &'static str) -> Result<Vec<T>> {
+    let len = usize::try_from(len).map_err(|_| Error::Overflow(what))?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(len)
+        .map_err(|_| Error::Overflow(what))?;
+    Ok(out)
+}
+
+/// `Overflow` unless the list of `count` edges can be allocated, checked before work
+/// proportional to `count` starts.
+fn edges_fit(count: u128) -> Result<()> {
+    room::<(Arc<str>, Arc<str>, u64)>(count, "edge count").map(drop)
+}
+
+/// The number of pairs of `n` nodes (ordered pairs if `directed`).
+fn pair_count(n: usize, directed: bool) -> u128 {
+    let n = n as u128;
+    let ordered = n * n.saturating_sub(1);
+    if directed { ordered } else { ordered / 2 }
+}
+
+fn numbered(n: usize) -> Result<Vec<Arc<str>>> {
+    let mut out = room(nodes(n)? as u128, "node count")?;
+    out.extend((0..n).map(name));
+    Ok(out)
 }
 
 fn build(
@@ -28,6 +78,7 @@ fn build(
     pairs: impl IntoIterator<Item = (usize, usize)>,
     what: &str,
 ) -> Result<Snapshot> {
+    let ids = numbered(n)?;
     let mut seen = BTreeSet::new();
     let mut edges: Edges = Vec::new();
     for (u, v) in pairs {
@@ -36,7 +87,7 @@ fn build(
             edges.push((name(key.0), name(key.1), 1));
         }
     }
-    new_snapshot(directed, &numbered(n), &edges, what)
+    new_snapshot(directed, &ids, &edges, what)
 }
 
 fn check_p(p: f64) -> Result<()> {
@@ -56,6 +107,7 @@ pub fn empty_graph(n: usize, directed: bool) -> Result<Snapshot> {
 
 /// Complete graph on `n` nodes (both arcs between every pair if directed).
 pub fn complete_graph(n: usize, directed: bool) -> Result<Snapshot> {
+    edges_fit(pair_count(nodes(n)?, directed))?;
     let pairs = (0..n).flat_map(|u| {
         (0..n)
             .filter(move |&v| v != u && (directed || u < v))
@@ -66,14 +118,11 @@ pub fn complete_graph(n: usize, directed: bool) -> Result<Snapshot> {
 
 /// Cycle `0 - 1 - ... - (n-1) - 0` (arcs in increasing order if directed).
 pub fn cycle_graph(n: usize, directed: bool) -> Result<Snapshot> {
-    let pairs = (0..n)
+    let pairs = (0..nodes(n)?)
         .map(|i| (i, (i + 1) % n))
-        .filter(|&(u, v)| n > 1 && (u != v));
-    let mut list: Vec<(usize, usize)> = pairs.collect();
-    if n == 1 {
-        list.push((0, 0));
-    }
-    build(directed, n, list, "cycle graph")
+        .filter(|&(u, v)| n > 1 && (u != v))
+        .chain((n == 1).then_some((0, 0)));
+    build(directed, n, pairs, "cycle graph")
 }
 
 /// Path `0 - 1 - ... - (n-1)`.
@@ -83,35 +132,43 @@ pub fn path_graph(n: usize, directed: bool) -> Result<Snapshot> {
 
 /// Star: center `"0"` joined to `n` leaves `"1"` ... `"n"`.
 pub fn star_graph(n: usize) -> Result<Snapshot> {
-    build(false, n + 1, (1..=n).map(|i| (0, i)), "star graph")
+    build(
+        false,
+        nodes_sum(n, 1)?,
+        (1..=n).map(|i| (0, i)),
+        "star graph",
+    )
 }
 
 /// Wheel: hub `"0"` joined to a cycle of `n - 1` nodes.
 pub fn wheel_graph(n: usize) -> Result<Snapshot> {
-    let mut pairs: Vec<(usize, usize)> = (1..n).map(|i| (0, i)).collect();
-    if n > 2 {
-        pairs.extend((1..n).map(|i| (i, if i + 1 < n { i + 1 } else { 1 })));
-    }
-    build(false, n, pairs, "wheel graph")
+    let spokes = (1..nodes(n)?).map(|i| (0, i));
+    let rim = (1..n)
+        .filter(|_| n > 2)
+        .map(|i| (i, if i + 1 < n { i + 1 } else { 1 }));
+    build(false, n, spokes.chain(rim), "wheel graph")
 }
 
 /// Complete bipartite graph: `"0"`..`n1-1` joined to `n1`..`n1+n2-1`.
 pub fn complete_bipartite_graph(n1: usize, n2: usize) -> Result<Snapshot> {
-    let pairs = (0..n1).flat_map(|u| (n1..n1 + n2).map(move |v| (u, v)));
-    build(false, n1 + n2, pairs, "complete bipartite graph")
+    let n = nodes_sum(n1, n2)?;
+    edges_fit(n1 as u128 * n2 as u128)?;
+    let pairs = (0..n1).flat_map(|u| (n1..n).map(move |v| (u, v)));
+    build(false, n, pairs, "complete bipartite graph")
 }
 
 /// Complete multipartite graph with parts of the given sizes (numbered consecutively).
 pub fn complete_multipartite_graph(sizes: &[usize]) -> Result<Snapshot> {
-    let mut part = Vec::new();
+    let n = sizes.iter().try_fold(0, |n, &s| nodes_sum(n, s))?;
+    let squares: u128 = sizes.iter().map(|&s| s as u128 * s as u128).sum();
+    edges_fit((n as u128 * n as u128 - squares) / 2)?;
+    let mut part = room(n as u128, "node count")?;
     for (i, &s) in sizes.iter().enumerate() {
         part.extend(std::iter::repeat_n(i, s));
     }
-    let n = part.len();
-    let pairs: Vec<(usize, usize)> = (0..n)
+    let pairs = (0..n)
         .flat_map(|u| (u + 1..n).map(move |v| (u, v)))
-        .filter(|&(u, v)| part[u] != part[v])
-        .collect();
+        .filter(|&(u, v)| part[u] != part[v]);
     build(false, n, pairs, "complete multipartite graph")
 }
 
@@ -121,6 +178,7 @@ pub fn turan_graph(n: usize, r: usize) -> Result<Snapshot> {
     if r == 0 || r > n.max(1) {
         return Err(Error::InvalidArgument("r must satisfy 1 <= r <= n".into()));
     }
+    nodes(n)?;
     let sizes: Vec<usize> = (0..r)
         .map(|i| n / r + usize::from(i >= r - n % r))
         .collect();
@@ -130,17 +188,17 @@ pub fn turan_graph(n: usize, r: usize) -> Result<Snapshot> {
 /// Circulant graph: node `i` joined to `i ± o (mod n)` for every offset `o` (an offset that is a
 /// multiple of `n` gives self-loops, as in NetworkX).
 pub fn circulant_graph(n: usize, offsets: &[usize]) -> Result<Snapshot> {
-    let pairs: Vec<(usize, usize)> = (0..n)
-        .flat_map(|i| offsets.iter().map(move |&o| (i, (i + o % n) % n)))
-        .collect();
+    edges_fit(nodes(n)? as u128 * offsets.len() as u128)?;
+    let pairs = (0..n).flat_map(|i| offsets.iter().map(move |&o| (i, (i + o % n) % n)));
     build(false, n, pairs, "circulant graph")
 }
 
 /// `m x n` grid; node `"i,j"` for row `i` and column `j`.
 pub fn grid_2d_graph(m: usize, n: usize) -> Result<Snapshot> {
+    let count = nodes_product(m, n)?;
     let id = |i: usize, j: usize| -> Arc<str> { format!("{i},{j}").into() };
-    let mut nodes = Vec::new();
-    let mut edges: Edges = Vec::new();
+    let mut nodes = room(count as u128, "node count")?;
+    let mut edges: Edges = room(2 * count as u128, "edge count")?;
     for i in 0..m {
         for j in 0..n {
             nodes.push(id(i, j));
@@ -177,10 +235,12 @@ pub fn hypercube_graph(n: usize) -> Result<Snapshot> {
 
 /// Ladder: two paths `0..n-1` and `n..2n-1` with rungs `i - (i+n)`.
 pub fn ladder_graph(n: usize) -> Result<Snapshot> {
-    let mut pairs: Vec<(usize, usize)> = (1..n).map(|i| (i - 1, i)).collect();
-    pairs.extend((1..n).map(|i| (n + i - 1, n + i)));
-    pairs.extend((0..n).map(|i| (i, i + n)));
-    build(false, 2 * n, pairs, "ladder graph")
+    let total = nodes_product(2, n)?;
+    let pairs = (1..n)
+        .map(|i| (i - 1, i))
+        .chain((1..n).map(|i| (n + i - 1, n + i)))
+        .chain((0..n).map(|i| (i, i + n)));
+    build(false, total, pairs, "ladder graph")
 }
 
 /// Circular ladder: a ladder whose rails are closed into cycles. `n >= 2`.
@@ -188,10 +248,12 @@ pub fn circular_ladder_graph(n: usize) -> Result<Snapshot> {
     if n < 2 {
         return Err(Error::InvalidArgument("n must be at least 2".into()));
     }
-    let mut pairs: Vec<(usize, usize)> = (0..n).map(|i| (i, (i + 1) % n)).collect();
-    pairs.extend((0..n).map(|i| (n + i, n + (i + 1) % n)));
-    pairs.extend((0..n).map(|i| (i, i + n)));
-    build(false, 2 * n, pairs, "circular ladder graph")
+    let total = nodes_product(2, n)?;
+    let pairs = (0..n)
+        .map(|i| (i, (i + 1) % n))
+        .chain((0..n).map(|i| (n + i, n + (i + 1) % n)))
+        .chain((0..n).map(|i| (i, i + n)));
+    build(false, total, pairs, "circular ladder graph")
 }
 
 /// Barbell: two complete graphs of `m1` nodes joined by a path of `m2` nodes.
@@ -199,7 +261,8 @@ pub fn barbell_graph(m1: usize, m2: usize) -> Result<Snapshot> {
     if m1 < 2 {
         return Err(Error::InvalidArgument("m1 must be at least 2".into()));
     }
-    let n = 2 * m1 + m2;
+    let n = nodes_sum(nodes_product(2, m1)?, m2)?;
+    edges_fit(pair_count(m1, true) + m2 as u128 + 1)?;
     let mut pairs: Vec<(usize, usize)> = Vec::new();
     for u in 0..m1 {
         for v in u + 1..m1 {
@@ -218,13 +281,12 @@ pub fn lollipop_graph(m: usize, n: usize) -> Result<Snapshot> {
     if m < 2 {
         return Err(Error::InvalidArgument("m must be at least 2".into()));
     }
-    let mut pairs: Vec<(usize, usize)> = (0..m)
+    let total = nodes_sum(m, n)?;
+    edges_fit(pair_count(m, false) + n as u128)?;
+    let pairs = (0..m)
         .flat_map(|u| (u + 1..m).map(move |v| (u, v)))
-        .collect();
-    for i in m - 1..m + n - 1 {
-        pairs.push((i, i + 1));
-    }
-    build(false, m + n, pairs, "lollipop graph")
+        .chain((m - 1..total - 1).map(|i| (i, i + 1)));
+    build(false, total, pairs, "lollipop graph")
 }
 
 /// Full `r`-ary tree of height `h` (root `"0"`, nodes numbered breadth-first).
@@ -241,6 +303,9 @@ pub fn balanced_tree(r: usize, h: usize) -> Result<Snapshot> {
             (r.checked_pow(exp).ok_or_else(too_large)? - 1) / (r - 1)
         }
     };
+    if n > MAX_HANDLES {
+        return Err(too_large());
+    }
     full_rary_tree(r, n)
 }
 
@@ -321,11 +386,15 @@ pub fn krackhardt_kite_graph() -> Result<Snapshot> {
 
 /// `l` disjoint cliques of `k` nodes.
 pub fn caveman_graph(l: usize, k: usize) -> Result<Snapshot> {
-    let pairs = (0..l).flat_map(|c| {
+    let n = nodes_product(l, k)?;
+    edges_fit(l as u128 * pair_count(k, false))?;
+    // Cliques of fewer than two nodes have no edges (and `l` may then be anything).
+    let cliques = if k < 2 { 0 } else { l };
+    let pairs = (0..cliques).flat_map(|c| {
         let base = c * k;
         (0..k).flat_map(move |i| (i + 1..k).map(move |j| (base + i, base + j)))
     });
-    build(false, l * k, pairs, "caveman graph")
+    build(false, n, pairs, "caveman graph")
 }
 
 /// Connected caveman graph (Watts): like [`caveman_graph`], but in every clique the edge from
@@ -336,7 +405,8 @@ pub fn connected_caveman_graph(l: usize, k: usize) -> Result<Snapshot> {
             "cliques must have at least 2 nodes".into(),
         ));
     }
-    let n = l * k;
+    let n = nodes_product(l, k)?;
+    edges_fit(l as u128 * pair_count(k, false))?;
     let mut pairs: BTreeSet<(usize, usize)> = (0..l)
         .flat_map(|c| {
             let base = c * k;
@@ -361,7 +431,8 @@ pub fn gnp_random_graph(n: usize, p: f64, seed: u64, directed: bool) -> Result<S
     let mut rng = Rng::new(seed);
     let mut pairs = Vec::new();
     // Row-major pairs: row u, column c (c < u if undirected; c < n - 1 skipping u if directed).
-    let n128 = n as u128;
+    let n128 = nodes(n)? as u128;
+    edges_fit((p * pair_count(n, directed) as f64).ceil() as u128)?;
     if directed {
         let width = n128.saturating_sub(1);
         bernoulli_indexes(n128 * width, p, &mut rng, |x| {
@@ -378,18 +449,16 @@ pub fn gnp_random_graph(n: usize, p: f64, seed: u64, directed: bool) -> Result<S
 
 /// Uniform random graph with `n` nodes and `m` edges.
 pub fn gnm_random_graph(n: usize, m: usize, seed: u64, directed: bool) -> Result<Snapshot> {
-    let max = if directed {
-        n * n.saturating_sub(1)
-    } else {
-        n * n.saturating_sub(1) / 2
-    };
+    let max = pair_count(nodes(n)?, directed);
+    let m = m as u128;
     if m > max {
         return Err(Error::InvalidArgument(format!("m must be at most {max}")));
     }
+    edges_fit(m)?;
     let mut rng = Rng::new(seed);
     // Rejection-sample the smaller of the edge set and its complement.
     let dense = 2 * m > max;
-    let want = if dense { max - m } else { m };
+    let want = (if dense { max - m } else { m }) as usize;
     let mut chosen = BTreeSet::new();
     while chosen.len() < want {
         let u = rng.below(n as u64) as usize;
@@ -419,6 +488,7 @@ pub fn barabasi_albert_graph(n: usize, m: usize, seed: u64) -> Result<Snapshot> 
     if m < 1 || m >= n {
         return Err(Error::InvalidArgument("need 1 <= m < n".into()));
     }
+    edges_fit(m as u128 * (nodes(n)? - m) as u128)?;
     let mut rng = Rng::new(seed);
     let mut pairs: Vec<(usize, usize)> = (1..=m).map(|i| (0, i)).collect();
     let mut repeated: Vec<usize> = Vec::new();
@@ -448,6 +518,7 @@ pub fn powerlaw_cluster_graph(n: usize, m: usize, p: f64, seed: u64) -> Result<S
     if m < 1 || n < m {
         return Err(Error::InvalidArgument("need 1 <= m <= n".into()));
     }
+    edges_fit(m as u128 * (nodes(n)? - m) as u128)?;
     let mut rng = Rng::new(seed);
     let mut adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
     let mut repeated: Vec<usize> = (0..m).collect();
@@ -511,6 +582,7 @@ pub fn watts_strogatz_graph(n: usize, k: usize, p: f64, seed: u64) -> Result<Sna
     if k == n {
         return complete_graph(n, false);
     }
+    edges_fit(nodes(n)? as u128 * (k / 2) as u128)?;
     let mut rng = Rng::new(seed);
     let mut adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
     for j in 1..=k / 2 {
@@ -559,6 +631,8 @@ pub fn newman_watts_strogatz_graph(n: usize, k: usize, p: f64, seed: u64) -> Res
     if k == n {
         return complete_graph(n, false);
     }
+    // The lattice edges and at most one shortcut each.
+    edges_fit(2 * nodes(n)? as u128 * (k / 2) as u128)?;
     let mut rng = Rng::new(seed);
     let mut adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
     let mut lattice = Vec::new();
@@ -596,9 +670,11 @@ pub fn newman_watts_strogatz_graph(n: usize, k: usize, p: f64, seed: u64) -> Res
 /// stubs are paired at random, rejected pairs are re-paired, and dead ends restart. Needs
 /// `n * d` even and `d < n`.
 pub fn random_regular_graph(d: usize, n: usize, seed: u64) -> Result<Snapshot> {
-    if !(n * d).is_multiple_of(2) || (d >= n && n > 0) {
+    let stubs = nodes(n)? as u128 * d as u128;
+    if !stubs.is_multiple_of(2) || (d >= n && n > 0) {
         return Err(Error::InvalidArgument("need n * d even and d < n".into()));
     }
+    edges_fit(stubs / 2)?;
     let mut rng = Rng::new(seed);
     'attempt: for _ in 0..1000 {
         let mut edges: BTreeSet<(usize, usize)> = BTreeSet::new();
@@ -663,9 +739,24 @@ pub fn stochastic_block_model(
     }
     let mut start = vec![0usize; k + 1];
     for i in 0..k {
-        start[i + 1] = start[i] + sizes[i];
+        start[i + 1] = nodes_sum(start[i], sizes[i])?;
     }
     let n = start[k];
+    let mut expected = 0.0;
+    for i in 0..k {
+        for j in 0..k {
+            if directed || j >= i {
+                let (si, sj) = (sizes[i] as u128, sizes[j] as u128);
+                let count = match (i == j, directed) {
+                    (false, _) => si * sj,
+                    (true, true) => si * si.saturating_sub(1),
+                    (true, false) => si * si.saturating_sub(1) / 2,
+                };
+                expected += (p[i][j] * count as f64).ceil();
+            }
+        }
+    }
+    edges_fit(expected as u128)?;
     let mut rng = Rng::new(seed);
     let mut pairs = Vec::new();
     for i in 0..k {
@@ -764,7 +855,8 @@ pub fn random_geometric_graph(n: usize, radius: f64, seed: u64) -> Result<Snapsh
         )));
     }
     let mut rng = Rng::new(seed);
-    let pos: Vec<(f64, f64)> = (0..n).map(|_| (rng.unit(), rng.unit())).collect();
+    let mut pos = room(nodes(n)? as u128, "node count")?;
+    pos.extend((0..n).map(|_| (rng.unit(), rng.unit())));
     build(
         false,
         n,
@@ -807,8 +899,9 @@ fn geometric_pairs(pos: &[(f64, f64)], radius: f64) -> Vec<(usize, usize)> {
 /// Random tournament on `n` nodes: for every pair `i < j`, the arc `i -> j` or `j -> i` with
 /// equal probability.
 pub fn random_tournament(n: usize, seed: u64) -> Result<Snapshot> {
+    edges_fit(pair_count(nodes(n)?, false))?;
+    let mut pairs = room(pair_count(n, false), "edge count")?;
     let mut rng = Rng::new(seed);
-    let mut pairs = Vec::with_capacity(n * n.saturating_sub(1) / 2);
     for u in 0..n {
         for v in u + 1..n {
             pairs.push(if rng.unit() < 0.5 { (u, v) } else { (v, u) });
@@ -822,6 +915,7 @@ pub fn random_labeled_tree(n: usize, seed: u64) -> Result<Snapshot> {
     if n <= 2 {
         return path_graph(n, false);
     }
+    nodes(n)?;
     let mut rng = Rng::new(seed);
     let code: Vec<usize> = (0..n - 2).map(|_| rng.below(n as u64) as usize).collect();
     let mut degree = vec![1usize; n];
@@ -855,7 +949,10 @@ pub fn random_labeled_tree(n: usize, seed: u64) -> Result<Snapshot> {
 /// a node of largest remaining degree to the next largest ones). `InvalidArgument` if the
 /// sequence is not graphical.
 pub fn havel_hakimi_graph(degrees: &[usize]) -> Result<Snapshot> {
-    let n = degrees.len();
+    let n = nodes(degrees.len())?;
+    if is_graphical(degrees) {
+        edges_fit(degrees.iter().map(|&d| d as u128).sum::<u128>() / 2)?;
+    }
     let mut rem: Vec<usize> = degrees.to_vec();
     let mut pairs = Vec::new();
     loop {

@@ -1,10 +1,14 @@
 //! Generators of the algorithm library: tiny probabilities, size limits, geometric graphs and
 //! degenerate sizes.
 
-use chronograph_core::Snapshot;
 use chronograph_core::algorithms::generators::{
-    gnp_random_graph, planted_partition_graph, random_geometric_graph, stochastic_block_model,
+    balanced_tree, barbell_graph, caveman_graph, complete_bipartite_graph, complete_graph,
+    complete_multipartite_graph, cycle_graph, empty_graph, gnm_random_graph, gnp_random_graph,
+    grid_2d_graph, havel_hakimi_graph, ladder_graph, lollipop_graph, planted_partition_graph,
+    random_geometric_graph, random_regular_graph, random_tournament, star_graph,
+    stochastic_block_model, watts_strogatz_graph,
 };
+use chronograph_core::{Error, Snapshot};
 
 fn no_self_loops(s: &Snapshot) -> bool {
     s.edges().iter().all(|(u, v, _)| u != v)
@@ -76,4 +80,88 @@ fn geometric_graphs_join_points_two_narrow_cells_apart() {
             last = s.edge_count();
         }
     }
+}
+
+/// Impossible sizes once wrapped to empty graphs or panicked while reserving memory; they must
+/// raise size errors before anything is enumerated.
+#[test]
+fn impossible_sizes_raise_size_errors() {
+    let big = usize::MAX;
+    let beyond = u32::MAX as usize + 1;
+    let zeros = vec![vec![0.0, 0.0], vec![0.0, 0.0]];
+    let capacity: Vec<(&str, Result<Snapshot, Error>)> = vec![
+        ("bipartite", complete_bipartite_graph(1, big)),
+        ("bipartite", complete_bipartite_graph(beyond, 0)),
+        (
+            "block model",
+            stochastic_block_model(&[big, 1], &zeros, 0, false),
+        ),
+        (
+            "block model",
+            stochastic_block_model(&[beyond - 1, 1], &zeros, 0, true),
+        ),
+        ("empty", empty_graph(1 << 63, false)),
+        ("empty", empty_graph(beyond, true)),
+        ("cycle", cycle_graph(beyond, false)),
+        ("star", star_graph(big)),
+        ("star", star_graph(beyond - 1)),
+        ("grid", grid_2d_graph(1 << 32, 1 << 32)),
+        ("ladder", ladder_graph(big / 2 + 1)),
+        ("barbell", barbell_graph(big / 2, 3)),
+        ("lollipop", lollipop_graph(3, big)),
+        ("caveman", caveman_graph(big, 2)),
+        ("multipartite", complete_multipartite_graph(&[big, big])),
+        ("gnp", gnp_random_graph(beyond, 0.0, 0, false)),
+        ("gnm", gnm_random_graph(beyond, 0, 0, false)),
+        ("regular", random_regular_graph(2, beyond, 0)),
+        ("tournament", random_tournament(beyond, 0)),
+    ];
+    for (what, result) in capacity {
+        assert_eq!(result.unwrap_err(), Error::CapacityExceeded, "{what}");
+    }
+    let edges: Vec<(&str, Result<Snapshot, Error>)> = vec![
+        ("tournament", random_tournament(1 << 31, 0)),
+        ("complete", complete_graph(1 << 31, false)),
+        ("complete", complete_graph(u32::MAX as usize, true)),
+        ("gnm", gnm_random_graph(1 << 31, 1 << 60, 0, true)),
+        ("gnp", gnp_random_graph(1 << 31, 0.5, 0, false)),
+        ("bipartite", complete_bipartite_graph(1 << 31, 1 << 30)),
+        (
+            "watts-strogatz",
+            watts_strogatz_graph(1 << 31, 1 << 30, 0.1, 0),
+        ),
+        ("regular", random_regular_graph(1 << 30, 1 << 31, 0)),
+        (
+            "block model",
+            stochastic_block_model(&[1 << 31], &[vec![1.0]], 0, false),
+        ),
+    ];
+    for (what, result) in edges {
+        assert_eq!(result.unwrap_err(), Error::Overflow("edge count"), "{what}");
+    }
+    // Nodes counted in a degree sequence are bounded by its length; an empty clique family
+    // returns at once however many cliques are asked for.
+    assert_eq!(caveman_graph(big, 0).unwrap().node_count(), 0);
+    assert_eq!(caveman_graph(0, big).unwrap().node_count(), 0);
+    assert!(matches!(
+        havel_hakimi_graph(&[big, big]),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        balanced_tree(2, 40),
+        Err(Error::InvalidArgument(_))
+    ));
+    // Ordinary sizes still work.
+    assert_eq!(complete_bipartite_graph(2, 3).unwrap().edge_count(), 6);
+    assert_eq!(star_graph(4).unwrap().node_count(), 5);
+    assert_eq!(random_tournament(6, 1).unwrap().edge_count(), 15);
+    assert_eq!(
+        complete_multipartite_graph(&[1, 2, 3])
+            .unwrap()
+            .edge_count(),
+        11
+    );
+    let sbm = stochastic_block_model(&[3, 2], &[vec![1.0, 1.0], vec![1.0, 0.0]], 0, false);
+    assert_eq!(sbm.unwrap().edge_count(), 3 + 6);
+    assert_eq!(grid_2d_graph(3, 4).unwrap().edge_count(), 17);
 }

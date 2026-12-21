@@ -870,6 +870,21 @@ class GeneratorTests(OracleCase):
         big = gen.stochastic_block_model([300, 300], [[0.02, 0.001], [0.001, 0.02]], seed=5)
         self.assertEqual(big.node_count, 600)
 
+    def test_impossible_sizes_raise_size_errors(self) -> None:
+        # These once wrapped to empty graphs or raised a Rust panic while reserving memory.
+        calls: list[Callable[[], object]] = [
+            lambda: gen.complete_bipartite_graph(1, 2**64 - 1),
+            lambda: gen.stochastic_block_model([2**64 - 1, 1], [[0, 0], [0, 0]]),
+            lambda: gen.empty_graph(2**63),
+            lambda: gen.random_tournament(2**31),
+            lambda: gen.complete_graph(2**31),
+            lambda: gen.star_graph(2**64 - 1),
+        ]
+        for call in calls:
+            with self.assertRaises(cg.LimitExceededError):
+                call()
+        self.assertEqual(gen.complete_bipartite_graph(1, 2).node_count, 3)
+
     def test_degree_sequences(self) -> None:
         rng = random.Random(2)
         for _ in range(500):
