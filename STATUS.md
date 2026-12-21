@@ -41,12 +41,24 @@ too):
 
 Local evidence for the final state: quick 18/18 `build/evidence/quick-20261221T210908Z/`; mutation
 controls 39/39 caught `build/evidence/mutation-controls-20261221T202427Z/` (anchors re-checked
-after the documentation edits); dist for CPython 3.15 and 3.15t **39/39**
-`build/evidence/dist-20261221T210257Z/` (interpreter builds checked, installed files equal the
-wheel's, 372 Python tests each, allowed skips only); Python suite 372 tests (1 free-threaded-only
+after the documentation edits); dist on all seven interpreters **106/106**
+`build/evidence/dist-20261221T211245Z/` (CPython 3.11–3.15, 3.14t, 3.15t: each venv's build
+checked, installed files equal the wheel's, 372 Python tests each with only the allowed skips,
+acceptance, examples, stubtest; `mypy --strict`; the sdist built from source, its package files
+checked, acceptance; external Cargo consumers); Python suite 372 tests (1 free-threaded-only
 skip) on 3.13 with NetworkX 3.7 and NumPy 2.5.5 required; rustdoc `-D warnings` and doc tests;
 MSRV 1.88.0 build and 116 library tests; the Pages build steps (site tests 4/4, demo data,
 Resilience Lab data, site) run locally.
+
+CI run 50900301334 (4424050): **28/28 jobs green** (four macOS wheel jobs that no hosted runner
+picked up, "not acquired by Runner of type hosted even after multiple attempts", were re-run and
+passed); full profile 49/49 with core line coverage **95.21% (31,039/32,600 lines)**, versioned
+core 93.54%, algorithm library 96.51%, mutation controls 39/39, the property campaign of 1,000 +
+1,000 histories and `cargo audit` of all three workspaces; the "CPython 3.15" legs ran the
+GIL-enabled 3.15.3 on Linux x86-64, Linux arm64, Windows and macOS (venv build checked, installed
+files equal the wheel's, 372 Python tests), the 3.15t legs the free-threaded build. Pages run
+50900301225 deployed (the corrected rustdoc pages checked over HTTPS). All 243 review issues are
+closed.
 
 Next commands: as for 0.4.0 below, plus `python scripts/verify.py --profile dist` (all seven
 interpreters).
