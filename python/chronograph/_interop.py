@@ -64,12 +64,16 @@ def _exact_id(value: Any) -> Any:
 
 
 def _imported_attrs(data: Mapping[Any, Any], skip: str | None) -> dict[str, Any]:
+    """The attributes to copy from a NetworkX data dict: every entry except those with a ``None``
+    value and the weight attribute ``skip`` (``None``: there is none)."""
     out: dict[str, Any] = {}
     for key, value in data.items():
-        if key == skip or value is None:
+        if value is None:
             continue
         if not isinstance(key, str):
             raise TypeError(f"attribute keys must be str, not {type(key).__name__}")
+        if key == skip:
+            continue
         out[key] = _plain(value)
     return out
 

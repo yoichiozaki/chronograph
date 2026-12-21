@@ -487,6 +487,28 @@ class NetworkXAttributes(unittest.TestCase):
         h.nodes["a"][1] = "x"
         with self.assertRaises(TypeError):
             cg.from_networkx(h, attributes=True)
+        # None is not the name of an absent weight attribute: as a key it is invalid too.
+        for kind in (nx.Graph, nx.MultiGraph):
+            with self.subTest(graph=kind.__name__):
+                nodes, edges = kind(), kind()
+                nodes.add_edge("a", "b")
+                nodes.nodes["a"][None] = 7
+                edges.add_edge("a", "b", weight=3, cost=4)
+                for data in edges.edges(data=True):
+                    data[2][None] = 7
+                for graph, weight in ((nodes, "weight"), (nodes, None), (edges, None), (edges, "weight")):
+                    with self.assertRaises(TypeError):
+                        cg.from_networkx(graph, weight=weight, attributes=True)
+                # None values are skipped, whatever the key.
+                skipped = kind()
+                skipped.add_edge("a", "b", weight=3, cost=None)
+                skipped.nodes["a"][None] = None
+                s = cg.from_networkx(skipped, weight=None, attributes=True)
+                self.assertEqual(s.nodes(data=True), [("a", {}), ("b", {})])
+                if s.multigraph:
+                    self.assertEqual(s.parallel_edges(data=True), [("a", "b", "0", 1, {"weight": 3})])
+                else:
+                    self.assertEqual(s.edges(data=True), [("a", "b", 1, {"weight": 3})])
 
     def test_nesting_is_limited_like_direct_input(self) -> None:
         def nested(levels: int, leaf: Any = 7) -> Any:
