@@ -121,7 +121,7 @@ comparisons miss such cycles). A cost whose float sum leaves the `float` range r
 | `bellman_ford_path`, `bellman_ford_path_length`, `single_source_bellman_ford`, `single_source_bellman_ford_path_length` | Bellman–Ford in rounds over the improved nodes on exact costs; after round `n` the predecessor graph yields the negative cycle | `O(n m)` worst case |
 | `all_pairs_bellman_ford_path_length` | Bellman–Ford from every node | `O(n² m)` worst case |
 | `negative_edge_cycle`, `find_negative_cycle` | Bellman–Ford from every node at once, or from `source`; the cycle starts at its smallest ID | `O(n m)` worst case |
-| `johnson` | Johnson: Bellman–Ford potentials, then Dijkstra on reweighted costs | `O(n m + n (m + n log n))` |
+| `johnson` | Johnson: Bellman–Ford potentials, then Dijkstra on the reweighted costs, all in exact arithmetic | `O(n m + n (m + n log n))` |
 | `minimum_spanning_edges`, `maximum_spanning_edges` | Kruskal on the costs, ties by `(u, v)` | `O(m log m)` |
 
 ```python

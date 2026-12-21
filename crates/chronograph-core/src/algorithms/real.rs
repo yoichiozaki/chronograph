@@ -133,6 +133,7 @@ trait Exact: Copy + Ord {
     /// `m · 2^shift`.
     fn from_parts(m: i64, shift: u32) -> Self;
     fn add(self, other: Self) -> Self;
+    fn sub(self, other: Self) -> Self;
 }
 
 impl Exact for i128 {
@@ -144,6 +145,9 @@ impl Exact for i128 {
     }
     fn add(self, other: Self) -> Self {
         self.wrapping_add(other)
+    }
+    fn sub(self, other: Self) -> Self {
+        self.wrapping_sub(other)
     }
 }
 
@@ -208,6 +212,9 @@ impl<const N: usize> Exact for Wide<N> {
             carry = c1 || c2;
         }
         Wide(out)
+    }
+    fn sub(self, other: Self) -> Self {
+        self.add(other.negate())
     }
 }
 
@@ -346,15 +353,7 @@ impl Tree {
     }
 
     fn path(&self, g: &Frozen, v: usize) -> Path {
-        let mut path = vec![g.id(v)];
-        let mut x = v;
-        // A predecessor forest is acyclic; the bound only guards against a broken one.
-        while self.pred[x] != NONE && path.len() <= g.n() {
-            x = self.pred[x] as usize;
-            path.push(g.id(x));
-        }
-        path.reverse();
-        path
+        forest_path(g, &self.pred, v)
     }
 
     fn lengths(&self, g: &Frozen) -> Result<NodeMap<f64>> {
@@ -365,13 +364,31 @@ impl Tree {
     }
 
     fn paths(&self, g: &Frozen) -> NodeMap<Path> {
-        to_map(
-            g,
-            (0..g.n())
-                .filter(|&v| self.reached(v))
-                .map(|v| (v, self.path(g, v))),
-        )
+        tree_paths(g, &self.pred, &self.reached)
     }
+}
+
+/// The path from its root to every reached node of a predecessor forest.
+fn tree_paths(g: &Frozen, pred: &[u32], reached: &[bool]) -> NodeMap<Path> {
+    to_map(
+        g,
+        (0..g.n())
+            .filter(|&v| reached[v])
+            .map(|v| (v, forest_path(g, pred, v))),
+    )
+}
+
+/// The path from its root to `v` in a predecessor forest.
+fn forest_path(g: &Frozen, pred: &[u32], v: usize) -> Path {
+    let mut path = vec![g.id(v)];
+    let mut x = v;
+    // A predecessor forest is acyclic; the bound only guards against a broken one.
+    while pred[x] != NONE && path.len() <= g.n() {
+        x = pred[x] as usize;
+        path.push(g.id(x));
+    }
+    path.reverse();
+    path
 }
 
 /// Dijkstra from `sources` (costs must be nonnegative), stopping at `target` once settled.
@@ -438,7 +455,7 @@ fn exact_dijkstra<T: Exact>(
     sources: &[usize],
     target: Option<usize>,
     cost: impl Fn(usize) -> Option<T>,
-) -> (Vec<Option<T>>, Vec<u32>) {
+) -> Labels<T> {
     let n = g.n();
     let mut dist: Vec<Option<T>> = vec![None; n];
     let mut pred = vec![NONE; n];
@@ -509,6 +526,21 @@ fn exact_bellman_ford<T: Exact>(
     scale: &Scale,
     sources: &[usize],
 ) -> std::result::Result<Tree, Vec<usize>> {
+    let (dist, pred) = exact_distances::<T>(g, costs, scale, sources)?;
+    let reached = dist.iter().map(Option::is_some).collect();
+    Ok(Tree::along(g, costs, pred, reached))
+}
+
+/// Exact distances (`None` if unreached) and predecessors.
+type Labels<T> = (Vec<Option<T>>, Vec<u32>);
+
+/// The exact labels of [`bellman_ford`].
+fn exact_distances<T: Exact>(
+    g: &Frozen,
+    costs: &Costs,
+    scale: &Scale,
+    sources: &[usize],
+) -> std::result::Result<Labels<T>, Vec<usize>> {
     let n = g.n();
     let mut dist: Vec<Option<T>> = vec![None; n];
     let mut pred = vec![NONE; n];
@@ -552,8 +584,7 @@ fn exact_bellman_ford<T: Exact>(
         }
         current = next;
     }
-    let reached = dist.iter().map(Option::is_some).collect();
-    Ok(Tree::along(g, costs, pred, reached))
+    Ok((dist, pred))
 }
 
 /// A cycle of the predecessor graph through the predecessor chain of one of `starts`, as
@@ -829,24 +860,47 @@ pub fn find_negative_cycle(
 
 /// Cheapest paths between all pairs under costs that may be negative (Johnson: one
 /// Bellman–Ford pass for node potentials, then Dijkstra from every node on the reweighted,
-/// nonnegative costs). `NegativeCycle` if the graph has one. `O(nm log n)`.
+/// nonnegative costs). Potentials, reweighted costs and distances are exact, so reweighting
+/// never merges the costs of different paths. `NegativeCycle` if the graph has one.
+/// `O(nm log n)`.
 pub fn johnson(snapshot: &Snapshot, weight: &str) -> Result<NodeMap<NodeMap<Path>>> {
     let g = snapshot.frozen();
-    let mut costs = Costs::of(snapshot, &g, weight)?;
+    let costs = Costs::of(snapshot, &g, weight)?;
+    let scale = Scale::of(&costs.out, walk_terms(g.n()));
+    with_exact!(scale.bits, exact_johnson(&g, &costs, &scale))
+}
+
+fn exact_johnson<T: Exact>(
+    g: &Frozen,
+    costs: &Costs,
+    scale: &Scale,
+) -> Result<NodeMap<NodeMap<Path>>> {
     let all: Vec<usize> = (0..g.n()).collect();
-    let tree = bellman_ford(&g, &costs, &all).map_err(|cycle| negative_cycle(&g, cycle))?;
-    let potential: Vec<f64> = (0..g.n()).map(|v| tree.length(v)).collect::<Result<_>>()?;
+    let (potential, _) =
+        exact_distances::<T>(g, costs, scale, &all).map_err(|cycle| negative_cycle(g, cycle))?;
+    let potential: Vec<T> = potential
+        .into_iter()
+        .map(|p| p.unwrap_or(T::zero()))
+        .collect();
+    // The reweighted cost of every slot: c(u, v) + p(u) - p(v) >= 0, exactly.
+    let mut reduced: Vec<Option<T>> = Vec::with_capacity(costs.out.len());
     for u in 0..g.n() {
-        let start = g.out_start(u);
-        for (i, &v) in g.out(u).iter().enumerate() {
-            // Nonnegative in exact arithmetic; rounding may leave a tiny negative remainder.
-            let c = &mut costs.out[start + i];
-            *c = (*c + potential[u] - potential[v as usize]).max(0.0);
+        for (&v, &c) in g.out(u).iter().zip(costs.out(g, u)) {
+            reduced.push((c < f64::INFINITY).then(|| {
+                scale
+                    .to::<T>(c)
+                    .add(potential[u])
+                    .sub(potential[v as usize])
+            }));
         }
     }
     Ok(to_map(
-        &g,
-        (0..g.n()).map(|s| (s, dijkstra(&g, &costs, &[s], None, None).paths(&g))),
+        g,
+        (0..g.n()).map(|s| {
+            let (dist, pred) = exact_dijkstra(g, &[s], None, |slot| reduced[slot]);
+            let reached: Vec<bool> = dist.iter().map(Option::is_some).collect();
+            (s, tree_paths(g, &pred, &reached))
+        }),
     ))
 }
 

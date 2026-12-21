@@ -688,3 +688,72 @@ fn finite_costs_whose_sum_overflows_keep_their_route() {
     assert_eq!(dijkstra_path_length(&s, "a", "c", "cost").unwrap(), None);
     assert_eq!(bellman_ford_path(&s, "a", "c", "cost").unwrap(), None);
 }
+
+#[test]
+fn johnson_keeps_cost_differences_that_reweighting_rounds_away() {
+    // The potential -2**54 of t lifts s -> t to 2**54 + 2 and s -> a -> t to 2**54 + 1,
+    // which round to the same float.
+    let big = 2f64.powi(54);
+    for x in [false, true] {
+        let mut arcs = vec![("s", "t", 2.0), ("s", "a", 1.0), ("a", "t", 0.0)];
+        if x {
+            arcs.push(("x", "t", -big));
+        }
+        let s = costed(&[], &arcs);
+        assert_eq!(
+            johnson(&s, "cost").unwrap()["s"]["t"],
+            ids(&["s", "a", "t"])
+        );
+        assert_eq!(
+            bellman_ford_path(&s, "s", "t", "cost").unwrap(),
+            Some(ids(&["s", "a", "t"]))
+        );
+    }
+    // Random DAGs mixing costs of magnitude 2**54 with small ones: every path Johnson returns
+    // has exactly the minimum cost, computed exactly in integers.
+    let mut rng = Rng::new(24);
+    for _ in 0..300 {
+        let n = 2 + rng.below(6) as usize;
+        let mut cost = vec![vec![None; n]; n];
+        let mut arcs = Vec::new();
+        let names: Vec<String> = (0..n).map(name).collect();
+        for u in 0..n {
+            for v in u + 1..n {
+                if rng.below(2) == 0 {
+                    let c: i64 = match rng.below(4) {
+                        0 => -(1 << 54),
+                        1 => 1 << 54,
+                        _ => rng.below(4) as i64 - 1,
+                    };
+                    cost[u][v] = Some(i128::from(c));
+                    arcs.push((names[u].as_str(), names[v].as_str(), c as f64));
+                }
+            }
+        }
+        let snapshot = costed(&names.iter().map(String::as_str).collect::<Vec<_>>(), &arcs);
+        let paths = johnson(&snapshot, "cost").unwrap();
+        for s in 0..n {
+            // Index order is a topological order.
+            let mut best: Vec<Option<i128>> = vec![None; n];
+            best[s] = Some(0);
+            for u in s..n {
+                let Some(d) = best[u] else { continue };
+                for v in u + 1..n {
+                    if let Some(c) = cost[u][v]
+                        && best[v].is_none_or(|b| d + c < b)
+                    {
+                        best[v] = Some(d + c);
+                    }
+                }
+            }
+            let from = &paths[names[s].as_str()];
+            assert_eq!(from.len(), best.iter().flatten().count());
+            for (t, path) in from {
+                let walk: Vec<usize> = path.iter().map(|x| x[1..].parse().unwrap()).collect();
+                let total: i128 = walk.windows(2).map(|w| cost[w[0]][w[1]].unwrap()).sum();
+                let t: usize = t[1..].parse().unwrap();
+                assert_eq!(Some(total), best[t], "{path:?}");
+            }
+        }
+    }
+}
