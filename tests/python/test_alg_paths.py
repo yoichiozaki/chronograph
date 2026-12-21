@@ -223,6 +223,26 @@ class ShortestPaths(OracleCase):
             alg.astar_path(snap, "00", "55", 3)  # type: ignore[arg-type]
 
 
+class HeuristicValues(unittest.TestCase):
+    def test_huge_heuristic_values_keep_their_error_classes(self) -> None:
+        # More digits than Python converts to str by default (4300): the message must not.
+        s = cg.from_edges([("a", "b", 1)])
+
+        def constant(value: int) -> Callable[[str, str], int]:
+            return lambda u, t: value
+
+        below = "got an int below -2**127"
+        cases = [(-1, "got -1"), (-(2**127), f"got {-(2**127)}"), (-(2**127) - 1, below), (-(10**5000), below)]
+        for astar in (alg.astar_path, alg.astar_path_length):
+            for value, got in cases:
+                with self.subTest(astar=astar.__name__, bits=value.bit_length()):
+                    with self.assertRaises(cg.InvalidValueError) as caught:
+                        astar(s, "a", "b", constant(value))
+                    self.assertTrue(str(caught.exception).endswith(got), caught.exception)
+            with self.assertRaises(cg.LimitExceededError):
+                astar(s, "a", "b", constant(10**5000))
+
+
 @needs_networkx
 class DistanceMeasures(OracleCase):
     def test_connected_measures(self) -> None:
