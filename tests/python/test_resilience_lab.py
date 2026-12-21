@@ -18,7 +18,7 @@ import chronograph as cg
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "examples"))
 
-from resilience_lab import hazards, lab, network, plans  # noqa: E402
+from resilience_lab import geography, hazards, lab, network, plans  # noqa: E402
 
 SMALL = lab.Params(events=40, quarter_events=10, plan_events=12, check_every=1, top_events=4)
 VERSION_ID = re.compile(r"^\d+:\d+$")
@@ -165,6 +165,34 @@ class ResilienceLab(unittest.TestCase):
         for e in quakes:
             zone = e.label.rsplit("(", 1)[1].rstrip(")")
             self.assertTrue(6.0 <= e.severity <= caps[zone], (e.label, e.severity))
+
+    def test_band_footprints_reach_every_lane_within_their_width(self) -> None:
+        distance = geography.segments_distance_km
+        # A lane crossing a band away from every endpoint and from its midpoint.
+        lane, band = ((0.0, 0.0), (0.0, 4.0)), ((-3.0, 1.0), (1.0, 1.4))
+        sampled = [geography.segment_distance_km(*p, *band) for p in (*lane, (0.0, 2.0))]
+        sampled += [geography.segment_distance_km(*p, *lane) for p in band]
+        self.assertGreater(min(sampled), 50)
+        self.assertEqual(distance(*lane, *band), 0.0)
+        self.assertEqual(distance(*band, *lane), 0.0)
+        # A near miss: the distance from the closest endpoint.
+        miss = distance((0.0, 0.0), (0.0, 1.0), (0.01, 0.5), (1.0, 0.5))
+        self.assertGreater(miss, 0)
+        self.assertAlmostEqual(miss, geography.segment_distance_km(0.01, 0.5, (0.0, 0.0), (0.0, 1.0)))
+        # Collinear segments: overlapping, touching and apart.
+        self.assertEqual(distance((0.0, 0.0), (0.0, 2.0), (0.0, 1.0), (0.0, 3.0)), 0.0)
+        self.assertEqual(distance((0.0, 0.0), (0.0, 1.0), (0.0, 1.0), (0.0, 3.0)), 0.0)
+        self.assertGreater(distance((0.0, 0.0), (0.0, 1.0), (0.0, 2.0), (0.0, 3.0)), 100)
+        # Event 76 of the default run: a typhoon band crossing the Tokyo-Okinawa sea route away from
+        # the sampled points used to be missed; the route now fails, as a sea route almost always
+        # does inside a typhoon.
+        net, _ = network.generate(7)
+        h = hazards.Hazards(net.registry)
+        event = h.sample(77, lab.Params().seed * 1009 + 1)[76]
+        route = network.key("hub:Okinawa", "hub:Tokyo")
+        self.assertEqual((event.kind, event.footprint.shape), ("typhoon", "band"))
+        self.assertEqual(h._link_distance(event.footprint, route), 0.0)
+        self.assertEqual([a.op for a in event.actions if a.lane == route], ["fail"])
 
 
 if __name__ == "__main__":

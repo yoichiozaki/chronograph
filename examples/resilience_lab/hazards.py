@@ -18,7 +18,7 @@ import random
 from collections import defaultdict
 from dataclasses import dataclass
 
-from .geography import BY_NAME, distance_km, segment_distance_km
+from .geography import BY_NAME, distance_km, segment_distance_km, segments_distance_km
 from .network import Counters, LinkKey, Registry, Version
 
 CELL = 1.0  # degrees per spatial-index cell
@@ -205,13 +205,7 @@ class Hazards:
         pa, pb = (a.lat, a.lon), (b.lat, b.lon)
         if fp.shape == "circle":
             return segment_distance_km(fp.lat, fp.lon, pa, pb)
-        mid = ((a.lat + b.lat) / 2, (a.lon + b.lon) / 2)
-        band = ((fp.lat, fp.lon), (fp.lat2, fp.lon2))
-        return min(
-            *(segment_distance_km(p[0], p[1], *band) for p in (pa, pb, mid)),
-            segment_distance_km(fp.lat, fp.lon, pa, pb),
-            segment_distance_km(fp.lat2, fp.lon2, pa, pb),
-        )
+        return segments_distance_km(pa, pb, (fp.lat, fp.lon), (fp.lat2, fp.lon2))
 
     def _realize(self, seed: int, kind: str, fp: Footprint, intensity: float) -> tuple[Action, ...]:
         sites, links = self._candidates(fp)
