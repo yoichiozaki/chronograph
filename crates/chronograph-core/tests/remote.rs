@@ -354,6 +354,123 @@ fn malformed_and_hostile_requests_are_rejected() {
     server.stop();
 }
 
+/// The error kinds and header limits published in docs/format.md ("Replication protocol").
+#[test]
+fn error_kinds_and_header_limits_match_the_protocol_page() {
+    let tmp = TempDir::new();
+    let (server, _, v1) = serve(&tmp, None);
+    let addr = server.local_addr();
+    let kind = |request: &str| {
+        let (status, body) = raw(addr, request.as_bytes());
+        (status, body.lines().next().unwrap_or("").to_string())
+    };
+    let post = |path: &str, body: &str| {
+        format!(
+            "POST {path} HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    };
+    let cases = [
+        // Malformed HTTP.
+        ("GARBAGE\r\n\r\n".to_string(), 400, "BadRequest"),
+        (
+            "GET /refs HTTP/1.1\r\nno colon\r\n\r\n".into(),
+            400,
+            "BadRequest",
+        ),
+        (
+            format!("GET /chain/{v1} HTTP/1.1\r\n\r\n"),
+            400,
+            "BadRequest",
+        ),
+        (
+            format!("GET /chain/{v1}/0 HTTP/1.1\r\n\r\n"),
+            400,
+            "BadRequest",
+        ),
+        (
+            "POST /objects/has HTTP/1.1\r\nContent-Length: 70\r\n\r\nshort".into(),
+            400,
+            "BadRequest",
+        ),
+        // Repository arguments.
+        (
+            "GET /refs/../../etc HTTP/1.1\r\n\r\n".into(),
+            400,
+            "InvalidArgument",
+        ),
+        (
+            "GET /refs/a.lock HTTP/1.1\r\n\r\n".into(),
+            400,
+            "InvalidArgument",
+        ),
+        (
+            "GET /objects/zz HTTP/1.1\r\n\r\n".into(),
+            400,
+            "InvalidArgument",
+        ),
+        (
+            "GET /chain/zz/4 HTTP/1.1\r\n\r\n".into(),
+            400,
+            "InvalidArgument",
+        ),
+        (post("/refs/main", "not an id"), 400, "InvalidArgument"),
+        (post("/objects/has", "zz\n"), 400, "InvalidArgument"),
+        // Object formats.
+        (post("/objects", "\u{1}\u{2}\u{3}"), 400, "InvalidFormat"),
+        (
+            format!(
+                "PUT /objects/{} HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello",
+                "cd".repeat(32)
+            ),
+            400,
+            "InvalidFormat",
+        ),
+        // Everything else.
+        ("GET /nowhere HTTP/1.1\r\n\r\n".into(), 404, "NotFound"),
+        (
+            format!("GET /objects/{} HTTP/1.1\r\n\r\n", "ab".repeat(32)),
+            404,
+            "CommitNotFound",
+        ),
+        ("GET /refs/nope HTTP/1.1\r\n\r\n".into(), 404, "RefNotFound"),
+        (
+            "DELETE /refs/main HTTP/1.1\r\n\r\n".into(),
+            405,
+            "MethodNotAllowed",
+        ),
+        (
+            "PUT /objects/x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n".into(),
+            501,
+            "NotImplemented",
+        ),
+    ];
+    for (request, status, first) in cases {
+        assert_eq!(kind(&request), (status, first.to_string()), "{request:?}");
+    }
+    // Lines: 8,192 bytes counting the CR; the request line apart from the header total.
+    let path_of = |len: usize| format!("/{}", "a".repeat(len - "GET / HTTP/1.1\r".len()));
+    assert_eq!(
+        kind(&format!("GET {} HTTP/1.1\r\n\r\n", path_of(8192))).0,
+        404
+    );
+    assert_eq!(
+        kind(&format!("GET {} HTTP/1.1\r\n\r\n", path_of(8193))).0,
+        400
+    );
+    let header = |len: usize| format!("X: {}\r\n", "a".repeat(len - "X: \r".len()));
+    let get = |headers: &str| kind(&format!("GET /refs HTTP/1.1\r\n{headers}\r\n")).0;
+    assert_eq!(get(&header(8192)), 200);
+    assert_eq!(get(&header(8193)), 400);
+    // Headers: 16,384 bytes in all, each line with its CRLF, the final empty line included.
+    let pair = |a: usize, b: usize| format!("{}{}", header(a + 1), header(b + 1));
+    assert_eq!(get(&pair(8189, 8189)), 200, "8191 + 8191 + 2 bytes");
+    assert_eq!(get(&pair(8189, 8190)), 400, "16,385 bytes");
+    let long_line = format!("GET {} HTTP/1.1\r\n{}\r\n", path_of(8192), pair(8189, 8189));
+    assert_eq!(kind(&long_line).0, 404);
+    server.stop();
+}
+
 #[test]
 #[ignore = "measurement: cargo test --release --test remote -- --ignored --nocapture"]
 fn replication_throughput() {

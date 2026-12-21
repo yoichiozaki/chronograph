@@ -211,21 +211,40 @@ are refused (`501`). Commit IDs are 64 lowercase hex digits; *ID lists* are IDs 
 A received object must hash to its ID, decode as a commit object, and have its parent stored
 already (or earlier in the same batch): `400` `InvalidFormat` or `404` `CommitNotFound`
 otherwise, and the object is not stored. Error replies are `text/plain`: the error kind on the
-first line and its fields on the following ones (`NotFastForward`: name, current, new;
-`RefConflict`: name, expected, actual, with `-` for none), which clients turn back into the same
-errors. Other statuses: `400` `BadRequest` (malformed request line, headers or body, invalid ref
-name), `401` `Unauthorized` (missing or wrong `Authorization: Bearer <token>`), `404` `NotFound`,
-`405` `MethodNotAllowed` (with `Allow`), `413` `TooLarge`, `500` `Io` (server-side details stay
-in the server), `503` `Busy` (too many connections) or `Locked`. Every request is idempotent
-(objects are content-addressed, and a fast-forward to the commit a ref already holds changes
-nothing), so clients send a request again after `503` `Busy` or a connection that breaks before
-the response is complete, up to five attempts with pauses of 50, 100, 200 and 400 ms.
+first line and its fields on the following ones, which clients turn back into the same errors:
 
-The server reads the request line and headers (at most 16 KiB, within 30 seconds), checks the
-token, the path and the declared body size (1 KiB for ref updates, 4096 IDs for lists, 4 GiB for
-uploads), and answers `100 Continue` to `Expect: 100-continue` before it reads a body. Clients
-send `Expect: 100-continue` with uploads of 1 MiB or more and send the body after `100 Continue`,
-or after one second without an answer.
+| Status | First line | Cause |
+|---|---|---|
+| `400` | `BadRequest` | malformed HTTP: request line, header line or `Content-Length`, request line or headers over the limits below, a body shorter than declared, a `/chain` path without a limit or with a limit outside `1..=4096` |
+| `400` | `InvalidArgument` | an invalid ref name or commit ID in the path, a ref update body that is not a commit ID, an entry of an ID list that is not one |
+| `400` | `InvalidFormat` | an object that does not hash to its ID or does not decode, a malformed object batch, a non-UTF-8 ref update body, a corrupted ref on the server |
+| `401` | `Unauthorized` | missing or wrong `Authorization: Bearer <token>` (with `WWW-Authenticate: Bearer`) |
+| `404` | `CommitNotFound`, `RefNotFound` | the commit ID, or the ref name, on the next line |
+| `404` | `NotFound` | an unknown path |
+| `405` | `MethodNotAllowed` | a method the path does not take (with `Allow`) |
+| `409` | `NotFastForward` | name, current and new commit on the next lines |
+| `409` | `RefConflict` | name, expected and actual commit on the next lines (`-` for none) |
+| `413` | `TooLarge` | a declared body larger than the path accepts |
+| `500` | `Io` | a failure of the server's file system (details stay in the server) |
+| `501` | `NotImplemented` | a transfer encoding |
+| `503` | `Busy` | too many connections, or a server that is shutting down |
+| `503` | `Locked` | the ref's lock was held by another writer past the server's lock timeout |
+
+Every request is idempotent (objects are content-addressed, and a fast-forward to the commit a
+ref already holds changes nothing), so clients send a request again after `503` `Busy` or a
+connection that breaks before the response is complete, up to five attempts with pauses of 50,
+100, 200 and 400 ms.
+
+Within 30 seconds of connecting, the server reads the request line and the header lines. Each of
+them may hold at most 8 KiB (8,192 bytes, counting a carriage return but not the line feed that
+ends the line); the header lines together, each counted with 2 bytes for its line break and
+including the empty line that ends them, at most 16 KiB (16,384 bytes); the request line is not
+part of that total. Longer lines or headers get `400` `BadRequest`. The server then checks the
+token, the path and the declared body size (1 KiB for ref updates, 4096 IDs for lists, 4 GiB
+for uploads), and answers `100 Continue` to `Expect: 100-continue` before it reads a body.
+Clients send `Expect: 100-continue` with uploads of 1 MiB or more and send the body after
+`100 Continue`, or after one second without an answer. Clients accept response lines of up to
+8 KiB and response headers of up to 16 KiB.
 
 ## Content digest
 
