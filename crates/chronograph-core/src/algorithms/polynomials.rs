@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use super::components::weak_components;
 use super::require_undirected;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
 /// Bridges of a multigraph on nodes `0..n` (edge indexes), by Tarjan's lowlink with edge ids,
@@ -144,37 +144,99 @@ pub fn tutte_polynomial(snapshot: &Snapshot) -> Result<BTreeMap<(u32, u32), u128
 /// Chromatic polynomial of an undirected graph as coefficients `[a_0, a_1, ...]` of
 /// `P(k) = sum a_i k^i` (the number of proper colorings with `k` colors), from
 /// `P(k) = (-1)^(n - c) k^c T(1 - k, 0)` for `n` nodes and `c` components. A self-loop makes it
-/// zero. Weights are ignored.
+/// zero. Weights are ignored. Exact; `Overflow` if a coefficient does not fit `i128`.
 pub fn chromatic_polynomial(snapshot: &Snapshot) -> Result<Vec<i128>> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
     let n = g.n();
     let c = weak_components(&g).len();
     let tutte = tutte_polynomial(snapshot)?;
-    // T(1 - k, 0) = sum_i t_i0 (1 - k)^i, expanded with binomial coefficients.
-    let mut t_of = vec![0i128; n + 1];
+    let overflow = || Error::Overflow("chromatic polynomial coefficient");
+    // T(1 - k, 0) = sum_i t_i0 (1 - k)^i = sum_p (-1)^p k^p sum_i C(i, p) t_i0: for each p the
+    // terms share one sign, so the magnitudes add up without cancellation.
+    let mut magnitude = vec![0u128; n + 1];
     for (&(i, j), &coef) in &tutte {
-        if j == 0 {
-            let i = i as usize;
-            let mut binom = 1i128;
-            for p in 0..=i {
-                let sign = if p % 2 == 0 { 1 } else { -1 };
-                t_of[p] += sign * binom * coef as i128;
-                binom = binom * (i - p) as i128 / (p + 1) as i128;
+        if j != 0 {
+            continue;
+        }
+        let i = i as usize;
+        let mut binom = 1u128;
+        for p in 0..=i {
+            let term = binom.checked_mul(coef).ok_or_else(overflow)?;
+            magnitude[p] = magnitude[p].checked_add(term).ok_or_else(overflow)?;
+            if p < i {
+                // C(i, p + 1) = C(i, p) (i - p) / (p + 1); after cancelling the common factor
+                // of C(i, p) and p + 1, the rest of p + 1 divides i - p.
+                let d = (p + 1) as u128;
+                let common = gcd(binom, d);
+                binom = (binom / common)
+                    .checked_mul((i - p) as u128 / (d / common))
+                    .ok_or_else(overflow)?;
             }
         }
     }
     let mut poly = vec![0i128; n + 1];
-    for (p, &x) in t_of.iter().enumerate() {
+    for (p, &x) in magnitude.iter().enumerate() {
         if x != 0 && p + c <= n {
-            poly[p + c] += x;
+            poly[p + c] = if (n - c + p) % 2 == 1 {
+                0i128.checked_sub_unsigned(x)
+            } else {
+                i128::try_from(x).ok()
+            }
+            .ok_or_else(overflow)?;
         }
-    }
-    if (n - c) % 2 == 1 {
-        poly.iter_mut().for_each(|x| *x = -*x);
     }
     while poly.len() > 1 && poly.last() == Some(&0) {
         poly.pop();
     }
     Ok(poly)
+}
+
+fn gcd(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::Graph;
+
+    fn path(n: usize) -> Snapshot {
+        let names: Vec<String> = (0..n).map(|i| format!("{i:03}")).collect();
+        let mut g = Graph::undirected();
+        g.add_nodes(names.iter().map(String::as_str)).unwrap();
+        g.add_edges(names.windows(2).map(|w| (w[0].as_str(), w[1].as_str(), 1)))
+            .unwrap();
+        g.commit("path")
+    }
+
+    #[test]
+    fn chromatic_coefficients_of_long_paths_are_exact() {
+        // P(k) = k (k - 1)^(n - 1): the coefficient of k^i is (-1)^(n - i) C(n - 1, i - 1).
+        let mut row = vec![1u128];
+        for n in 1..=131usize {
+            let got = chromatic_polynomial(&path(n)).unwrap();
+            let want: Vec<i128> = std::iter::once(0)
+                .chain(row.iter().enumerate().map(|(j, &b)| {
+                    let b = i128::try_from(b).unwrap();
+                    if (n - 1 - j) % 2 == 1 { -b } else { b }
+                }))
+                .collect();
+            assert_eq!(got, want, "path of {n} nodes");
+            assert_eq!(got.iter().sum::<i128>(), i128::from(n == 1), "P(1)");
+            // Pascal's rule for the next row.
+            row = std::iter::once(1)
+                .chain(row.windows(2).map(|w| w[0] + w[1]))
+                .chain(std::iter::once(1))
+                .collect();
+        }
+        // C(131, 65) exceeds i128::MAX.
+        assert_eq!(
+            chromatic_polynomial(&path(132)).unwrap_err(),
+            Error::Overflow("chromatic polynomial coefficient")
+        );
+    }
 }
