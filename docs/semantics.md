@@ -717,7 +717,7 @@ function of `local_index`, the `edit` function of `Repository.update`) propagate
 | Algorithm-library measure on a disconnected graph | `NotConnected` | `NotConnectedError` (`InvalidValueError`, `ValueError`) |
 | Iteration without convergence | `NoConvergence(iterations)` | `ConvergenceError` (`RuntimeError`; `.iterations`) |
 | Distance or size overflow | `Overflow` | `LimitExceededError` (`OverflowError`) |
-| More than 2³² − 1 distinct IDs in a lineage | `CapacityExceeded` | `LimitExceededError` (`OverflowError`) |
+| More than 2³² − 1 distinct IDs in a lineage, or more than 2³² − 2 nodes in one version (the most a snapshot stores) | `CapacityExceeded` | `LimitExceededError` (`OverflowError`) |
 | Error from a user algorithm | `Algorithm` | (Rust only) |
 
 `NotFoundError` (`KeyError`) and `InvalidValueError` (`ValueError`) are the common bases of the
@@ -771,7 +771,9 @@ serialization never stores it.
 
 ## Limits
 
-- At most 2³² − 1 distinct node IDs per lineage; distances below 2⁹⁶ (always true for valid inputs).
+- At most 2³² − 1 distinct node IDs per lineage and 2³² − 2 nodes per version (the most the
+  [snapshot format](format.md) stores, so every version can be serialized and read back);
+  distances below 2⁹⁶ (always true for valid inputs).
 - Version IDs are process-local; commit IDs (`Snapshot.commit_id`) are stable everywhere. Live
   objects are not shared between processes; processes share histories through a
   [repository](#repositories).

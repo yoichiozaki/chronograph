@@ -450,7 +450,7 @@ pub(crate) fn decode(data: &[u8]) -> Result<Decoded> {
     };
     // A node needs at least two bytes (length and one byte of ID), an edge at least three.
     let n = r.count("node count", 2)?;
-    if n >= u32::MAX as usize {
+    if !crate::graph::live_nodes_fit(0, n) {
         return Err(Error::CapacityExceeded);
     }
     let mut nodes: Vec<&str> = Vec::with_capacity(n);

@@ -115,6 +115,17 @@ fn empty_bucket() -> Bucket {
 /// batch; sparser batches are inserted by path copying.
 const DENSE_BUILD_FACTOR: usize = 4;
 
+/// Most nodes one version can hold. A lineage interns up to `MAX_HANDLES` (`2^32 − 1`) distinct
+/// IDs, but the snapshot format stores fewer than `2^32 − 1` nodes, so that every version can be
+/// serialized and read back.
+pub(crate) const MAX_LIVE_NODES: usize = MAX_HANDLES - 1;
+
+/// Whether a version holding `live` nodes can take `more` (the limit shared by edits and the
+/// snapshot decoder).
+pub(crate) fn live_nodes_fit(live: usize, more: usize) -> bool {
+    live.checked_add(more).is_some_and(|n| n <= MAX_LIVE_NODES)
+}
+
 /// Per-node storage. `inc` is unused (always empty) for undirected graphs.
 #[derive(Clone)]
 pub(crate) struct NodeEntry {
@@ -913,7 +924,9 @@ impl Graph {
             fresh += usize::from(h.is_none());
         }
         drop(seen);
-        if self.lineage.symbols.len().saturating_add(fresh) > MAX_HANDLES {
+        if !live_nodes_fit(self.state.nodes.len(), ids.len())
+            || self.lineage.symbols.len().saturating_add(fresh) > MAX_HANDLES
+        {
             return Err(Error::CapacityExceeded);
         }
         let handles = self.lineage.symbols.intern_many(&ids)?;

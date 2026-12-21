@@ -693,6 +693,21 @@ fn parallel_edge_reads_decode_and_sort_only_what_they_return() {
 }
 
 #[test]
+fn versions_hold_no_more_nodes_than_a_snapshot_stores() {
+    use crate::graph::{MAX_LIVE_NODES, live_nodes_fit};
+    let max = u32::MAX as usize;
+    // The format stores fewer than 2^32 - 1 nodes; edits and the decoder share this limit, one
+    // below the number of distinct IDs a lineage can intern.
+    assert_eq!(MAX_LIVE_NODES, max - 1);
+    assert!(live_nodes_fit(0, max - 1) && live_nodes_fit(max - 2, 1));
+    assert!(!live_nodes_fit(0, max) && !live_nodes_fit(max - 1, 1));
+    assert!(!live_nodes_fit(max, 0) && !live_nodes_fit(usize::MAX, 1));
+    #[cfg(target_pointer_width = "64")]
+    assert!(!live_nodes_fit(0, max + 1));
+    assert_eq!(MAX_LIVE_NODES + 1, crate::symbols::MAX_HANDLES);
+}
+
+#[test]
 fn node_batches_report_the_first_invalid_id_in_input_order() {
     let mut g = Graph::directed();
     g.add_node("x").unwrap();

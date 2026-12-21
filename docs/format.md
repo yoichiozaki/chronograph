@@ -136,7 +136,9 @@ fixed header first, then the checksum, then the body in order:
 - trailing bytes after the last section.
 
 More than `2^32 − 2` nodes is reported as a capacity error (`CapacityExceeded` /
-`LimitExceededError`). Decoding allocates memory proportional to the input size only, never to
+`LimitExceededError`). Edits fail with the same error before a version exceeds that count, so
+every snapshot can be read back by the build that wrote it. Decoding allocates memory
+proportional to the input size only, never to
 declared counts, and never panics on malformed input; this is tested with every truncation and
 every single-bit flip of sample encodings of both versions, crafted adversarial headers and
 20,000 random inputs (`crates/chronograph-core/tests/serialization.rs`,
