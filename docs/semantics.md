@@ -511,7 +511,7 @@ graphs in the test suite).
 | `inserted_edges`, `removed_edges`, `changed_triangles`, `changed_nodes` | Triangles: edges processed, triangles created or destroyed, nodes whose count changed. |
 | `candidates`, `promoted`, `demoted`, `relabeled_nodes` | Core numbers: nodes that became candidates for a higher core number, core numbers raised and lowered by one, k-order positions reassigned. |
 | `phases`, `augmenting_paths`, `repaired_pairs`, `reused_cut` | Max flow: Dinic phases (including the one proving maximality), augmenting and rerouting paths, node pairs whose flow exceeded a reduced capacity, whether the previous cut was reused. |
-| `touched_nodes`, `pushes`, `cleanup` | PageRank index: nodes whose arcs, existence or residual changed directly, push operations (including those of an update abandoned for a rebuild), whether a cleanup recomputed the residual and pushed every node. |
+| `touched_nodes`, `pushes`, `cleanup` | PageRank index: distinct nodes whose arcs, existence or residual the change itself altered (not those the pushes reach), push operations (including those of an update abandoned for a rebuild), whether a cleanup recomputed the residual and pushed every node. |
 
 ## Persistence
 

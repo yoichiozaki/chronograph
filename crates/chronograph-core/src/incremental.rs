@@ -91,7 +91,8 @@ pub struct PageRankStats {
     /// Why the update rebuilt (`None` otherwise): a version without nodes, or why the
     /// incremental attempt stopped.
     pub reason: Option<String>,
-    /// Nodes whose arcs, existence or residual changed directly.
+    /// Distinct nodes whose arcs, existence or residual changed directly (not the nodes that the
+    /// pushes reach afterwards).
     pub touched_nodes: usize,
     /// Push operations, including those of an incremental attempt abandoned for a rebuild.
     pub pushes: u64,
@@ -778,15 +779,22 @@ impl PageRankIndex {
             push.est.drift += level_error;
             queue.push(h);
         }
+        // Nodes changed directly: changed rows, added and removed nodes, and every node whose
+        // residual the row changes moved (pushes they trigger are counted separately).
+        let mut direct: HashSet<Handle> =
+            rows.iter().chain(&added).chain(&removed).copied().collect();
         let mut seeds: Vec<(Handle, f64)> = sparse.into_iter().collect();
         seeds.sort_unstable_by(|a, b| by_id(&a.0, &b.0));
         for (h, delta) in seeds {
             if ns.contains(h) {
                 push.add_residual(h, delta);
                 queue.push(h);
+                if delta != 0.0 {
+                    direct.insert(h);
+                }
             }
         }
-        let touched = rows.len() + added.len() + removed.len();
+        let touched = direct.len();
         let limit = push_limit(new, d, self.tolerance);
         let cleanup = push
             .settle(queue, self.tolerance, limit)

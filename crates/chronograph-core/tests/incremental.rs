@@ -2,7 +2,7 @@
 
 mod common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chronograph_core::{
     Error, Graph, LocalIndex, PageRankIndex, PageRankOptions, Snapshot, UpdateMode, Value, pagerank,
@@ -161,7 +161,18 @@ fn pagerank_updates_are_local() {
     let updated = index.at(&next).unwrap();
     assert_eq!(updated.mode(), UpdateMode::Incremental);
     let stats = updated.stats();
-    assert!(stats.touched_nodes <= 4, "{stats:?}");
+    // The new node and, if the arc is new, v00001 and its old and new out-neighbors, whose
+    // residual the row change moved.
+    let out = |s: &Snapshot| -> BTreeSet<String> {
+        let around = s.neighbors("v00001").unwrap();
+        around.into_iter().map(|(v, _)| v.to_string()).collect()
+    };
+    let mut direct: BTreeSet<String> = ["newcomer".to_string()].into();
+    if out(&base) != out(&next) {
+        direct.insert("v00001".into());
+        direct.extend(out(&base).into_iter().chain(out(&next)));
+    }
+    assert_eq!(stats.touched_nodes, direct.len(), "{stats:?}");
     // A small change costs a fraction of a build (every score moves a little, so the work
     // grows as the tolerance shrinks).
     assert!(
@@ -406,6 +417,45 @@ fn pagerank_rebuilds_report_their_reason_and_work() {
         moved.stats()
     );
     assert_eq!(moved.scores(), fresh.scores());
+}
+
+#[test]
+fn pagerank_counts_each_directly_changed_node_once() {
+    let touched = |from: &Snapshot, to: &Snapshot| {
+        let moved = PageRankIndex::build(from, 0.85, 1e-6)
+            .unwrap()
+            .at(to)
+            .unwrap();
+        assert_eq!(moved.mode(), UpdateMode::Incremental);
+        moved.stats().touched_nodes
+    };
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b"]).unwrap();
+    let s = g.commit("s");
+    g.add_edge("a", "b", 1).unwrap();
+    let t = g.commit("t");
+    g.add_node("c").unwrap();
+    g.add_edge("c", "c", 1).unwrap();
+    let u = g.commit("u");
+    // The row of a and the residual of b; then c, added with a self-loop, counted once.
+    assert_eq!((touched(&s, &t), touched(&t, &u)), (2, 1));
+    assert_eq!((touched(&t, &s), touched(&u, &t)), (2, 1));
+    // A hub with 50 out-arcs gaining a 51st: its row and the residuals of all 51 leaves.
+    let mut g = Graph::directed();
+    let leaves: Vec<String> = (0..51).map(|i| format!("l{i:02}")).collect();
+    g.add_node("hub").unwrap();
+    g.add_nodes(&leaves).unwrap();
+    for leaf in &leaves[..50] {
+        g.add_edge("hub", leaf, 1).unwrap();
+    }
+    let p = g.commit("p");
+    g.add_edge("hub", &leaves[50], 1).unwrap();
+    let q = g.commit("q");
+    assert_eq!((touched(&p, &q), touched(&q, &p)), (52, 52));
+    // Weights are ignored: a reweight changes nothing directly.
+    g.set_weight("hub", "l00", 7).unwrap();
+    let r = g.commit("r");
+    assert_eq!(touched(&q, &r), 0);
 }
 
 /// Average degree of the neighbors (direction ignored) and the sum of their "w" attributes.
