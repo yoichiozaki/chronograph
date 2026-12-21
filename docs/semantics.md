@@ -495,7 +495,8 @@ fresh build's and are not exposed.
 
 `stats` returns a new dict on every access (mutating it does not affect the index). Counters
 describe only the operation that produced that index version and are exact (asserted on small
-graphs in the test suite).
+graphs in the test suite); when an update falls back to a rebuild, they count the work of the
+abandoned incremental attempt as well as the rebuild's.
 
 | Key | Meaning |
 |---|---|

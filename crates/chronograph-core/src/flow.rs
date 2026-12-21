@@ -646,13 +646,11 @@ impl MaxFlow {
         }
     }
 
+    /// A fresh solve on `target`; `stats` keeps the work of an abandoned incremental attempt and
+    /// the solve adds its own.
     fn rebuild(&self, target: &Snapshot, mut stats: FlowStats, reason: String) -> Result<Self> {
         stats.mode = UpdateMode::Rebuild;
         stats.reason = Some(reason);
-        stats.scanned_edges = 0;
-        stats.phases = 0;
-        stats.augmenting_paths = 0;
-        stats.repaired_pairs = 0;
         stats.reused_cut = false;
         let empty = PVec::new();
         let solver = Solver::new(
@@ -836,14 +834,7 @@ impl MaxFlow {
         let budget = ((state.bound + 2 * state.edge_count) * 4).max(4096) as u64;
         let inner = &self.inner;
         let terminals = (inner.source, inner.sink);
-        let mut solver = Solver::new(
-            target,
-            terminals,
-            &inner.flows,
-            &removed,
-            stats.clone(),
-            budget,
-        );
+        let mut solver = Solver::new(target, terminals, &inner.flows, &removed, stats, budget);
         if repairs.is_empty() && removed.is_empty() {
             if let Some(grown) = Self::extend(&mut solver, &inner.side, &increased) {
                 let mut stats = solver.stats;
@@ -872,19 +863,20 @@ impl MaxFlow {
             // adjacency lists read so far.
             return Ok(Self::finish(target, inner.policy, solver, &[]));
         }
+        // A failed repair rebuilds with the work it already did in the stats.
         match solver.repair(&repairs) {
             Ok(true) => {}
             Ok(false) => {
                 return self.rebuild(
                     target,
-                    stats,
+                    solver.stats,
                     "a flow repair found no residual path for the excess it created".into(),
                 );
             }
             Err(OverBudget) => {
                 return self.rebuild(
                     target,
-                    stats,
+                    solver.stats,
                     "flow repairs searched more than four times the graph".into(),
                 );
             }

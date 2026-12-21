@@ -112,11 +112,21 @@ fn repairs_that_reroute_many_paths_stay_within_the_budget() {
     let index = MaxFlow::build_with(&g.commit(""), "s", "t", UpdatePolicy::Dynamic).unwrap();
     assert_eq!(index.value(), u128::from(k));
     g.set_weight("x", "y", 0).unwrap();
-    let next = index.at(&g.commit("closed")).unwrap();
+    let target = g.commit("closed");
+    let next = index.at(&target).unwrap();
     let s = next.stats();
     assert_eq!(next.mode(), UpdateMode::Rebuild, "{s:?}");
     assert!(s.reason.as_deref().unwrap().contains("repairs"), "{s:?}");
     assert_eq!(next.value(), u128::from(k));
+    // The stats count the abandoned repair (one cutback, its searches and rerouting paths) on
+    // top of the fresh solve's work.
+    let fresh = max_flow(&target, "s", "t").unwrap();
+    let f = fresh.stats();
+    assert_eq!((s.repaired_pairs, f.repaired_pairs), (1, 0), "{s:?}");
+    assert!(s.scanned_edges > f.scanned_edges + 4096, "{s:?} vs {f:?}");
+    assert!(s.augmenting_paths > f.augmenting_paths, "{s:?} vs {f:?}");
+    assert_eq!(s.phases, f.phases, "{s:?} vs {f:?}");
+    assert_eq!(side(&next), side(&fresh));
 }
 
 #[test]
