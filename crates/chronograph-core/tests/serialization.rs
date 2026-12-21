@@ -3,7 +3,7 @@
 
 mod common;
 
-use chronograph_core::{Error, Graph, SNAPSHOT_FORMAT_VERSION, Snapshot};
+use chronograph_core::{Attrs, Error, Graph, SNAPSHOT_FORMAT_VERSION, Snapshot, Value};
 use common::{Rng, content, random_model};
 
 /// CRC-32 (IEEE) written independently of the library for crafting test inputs.
@@ -126,26 +126,54 @@ fn equal_content_gives_identical_bytes() {
     }
 }
 
-#[test]
-fn every_truncation_and_single_bit_flip_is_rejected() {
-    let mut g = Graph::undirected();
-    g.add_nodes(["a", "b", "c"]).unwrap();
-    g.add_edges([("a", "b", 300), ("b", "c", 0), ("c", "c", u64::MAX)])
-        .unwrap();
-    let bytes = g.commit("tiny").to_bytes();
+/// `bytes` round-trips exactly, and every proper prefix, every single-bit flip and one trailing
+/// byte are rejected.
+fn assert_every_corruption_is_rejected(bytes: &[u8]) {
+    assert_eq!(Snapshot::from_bytes(bytes).unwrap().to_bytes(), bytes);
     for len in 0..bytes.len() {
         invalid(&bytes[..len]);
     }
     for i in 0..bytes.len() {
         for bit in 0..8 {
-            let mut corrupt = bytes.clone();
+            let mut corrupt = bytes.to_vec();
             corrupt[i] ^= 1 << bit;
             invalid(&corrupt);
         }
     }
-    let mut longer = bytes.clone();
+    let mut longer = bytes.to_vec();
     longer.push(0);
     invalid(&longer);
+}
+
+#[test]
+fn every_truncation_and_single_bit_flip_is_rejected() {
+    // Version 1: a simple graph without attributes or timestamp.
+    let mut g = Graph::undirected();
+    g.add_nodes(["a", "b", "c"]).unwrap();
+    g.add_edges([("a", "b", 300), ("b", "c", 0), ("c", "c", u64::MAX)])
+        .unwrap();
+    let v1 = g.commit("tiny").to_bytes();
+    assert_eq!(&v1[8..12], &[1, 0, 0, 0], "version 1, undirected");
+    assert_every_corruption_is_rejected(&v1);
+    // Version 2 with every optional part: a timestamp, node attributes and multigraph records
+    // (nested values with nulls inside, a weight above i64::MAX, a self-loop).
+    let mut inner = Attrs::new();
+    inner.insert("nullable".into(), Value::Null);
+    let tags = || Value::from(vec![Value::Int(0), Value::from(inner.clone())]);
+    let mut m = Graph::new_multi(true);
+    m.add_nodes(["a", "b"]).unwrap();
+    m.set_node_attr("a", "tags", tags()).unwrap();
+    m.add_parallel_edge("a", "b", Some("rail"), u64::MAX, [("tags", tags())])
+        .unwrap();
+    m.add_parallel_edge("b", "b", None, 3, [("f", Value::Float(-0.0))])
+        .unwrap();
+    let v2 = m.commit_at("timed multigraph", -1).unwrap().to_bytes();
+    assert_eq!(
+        &v2[8..12],
+        &[2, 0, 0b1111, 0],
+        "version 2: directed, timestamp, attributes, multigraph"
+    );
+    assert_every_corruption_is_rejected(&v2);
 }
 
 #[test]
