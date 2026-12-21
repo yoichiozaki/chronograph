@@ -331,7 +331,8 @@ impl PyRepository {
     /// True for it, and must match the tip when given). On a normal exit the edits are
     /// committed with ``message`` and ``timestamp`` and published like ``publish`` (concurrent
     /// changes are combined, ReplayConflictError if they conflict); nothing is written if
-    /// nothing changed, and nothing at all if the block raises. ``Transaction.snapshot`` is the
+    /// nothing changed (for a ref that does not exist: if the block neither edited the graph nor
+    /// committed it), and nothing at all if the block raises. ``Transaction.snapshot`` is the
     /// published version afterwards.
     #[pyo3(signature = (name, *, message = "", timestamp = None, directed = None))]
     fn transaction(
@@ -677,7 +678,11 @@ enum TxState {
         base: Option<core::Snapshot>,
         graph: Py<PyGraph>,
     },
-    Closed(Option<core::Snapshot>),
+    /// After a normal exit: the published version, or the unchanged tip (`None` if the ref
+    /// does not exist and the block changed nothing).
+    Committed(Option<core::Snapshot>),
+    /// After the block raised, or publishing failed.
+    Aborted,
 }
 
 /// One change of a repository ref as a context manager (see ``Repository.transaction``).
@@ -741,7 +746,7 @@ impl PyTransaction {
         traceback: &Bound<'_, PyAny>,
     ) -> PyResult<bool> {
         let _ = (exc_value, traceback);
-        let state = std::mem::replace(&mut self.state, TxState::Closed(None));
+        let state = std::mem::replace(&mut self.state, TxState::Aborted);
         let TxState::Open { base, graph } = state else {
             self.state = state;
             return Err(PyRuntimeError::new_err("the Transaction is not active"));
@@ -754,7 +759,14 @@ impl PyTransaction {
         let mut guard = graph.get().lock(py)?;
         let workspace: &mut core::Graph = &mut guard;
         let published = py
-            .detach(move || -> core::Result<core::Snapshot> {
+            .detach(move || -> core::Result<Option<core::Snapshot>> {
+                // A new ref whose block neither edited nor committed: nothing to publish.
+                if base.is_none()
+                    && workspace.parent_id().is_none()
+                    && !workspace.has_uncommitted_edits()
+                {
+                    return Ok(None);
+                }
                 let next = match workspace.head() {
                     Some(head) => head,
                     None => match timestamp {
@@ -763,21 +775,24 @@ impl PyTransaction {
                     },
                 };
                 match &base {
-                    Some(b) if b.version_id() == next.version_id() => Ok(next),
-                    _ => repo.publish(name, &next, base.as_ref().map(|b| b.commit_id())),
+                    Some(b) if b.version_id() == next.version_id() => Ok(Some(next)),
+                    _ => repo
+                        .publish(name, &next, base.as_ref().map(|b| b.commit_id()))
+                        .map(Some),
                 }
             })
             .py()?;
-        self.state = TxState::Closed(Some(published));
+        self.state = TxState::Committed(published);
         Ok(false)
     }
 
     /// The published version after a successful ``with`` block (the unchanged tip if nothing
-    /// changed), None before that or if the block raised.
+    /// changed), None before that, if the block raised, or if the ref does not exist and the
+    /// block changed nothing (then nothing is written).
     #[getter]
     fn snapshot(&self) -> Option<PySnapshot> {
         match &self.state {
-            TxState::Closed(Some(s)) => Some(PySnapshot { inner: s.clone() }),
+            TxState::Committed(Some(s)) => Some(PySnapshot { inner: s.clone() }),
             _ => None,
         }
     }
@@ -792,8 +807,8 @@ impl PyTransaction {
         let state = match self.state {
             TxState::Ready => "ready",
             TxState::Open { .. } => "open",
-            TxState::Closed(Some(_)) => "committed",
-            TxState::Closed(None) => "aborted",
+            TxState::Committed(_) => "committed",
+            TxState::Aborted => "aborted",
         };
         format!("Transaction(ref={:?}, state={state})", self.name)
     }

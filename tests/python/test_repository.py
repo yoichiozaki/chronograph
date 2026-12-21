@@ -512,6 +512,41 @@ class Transactions(RepoTest):
             g.add_node("too-early")
         self.assertFalse(repo.checkout("main").has_node("too-early"))
 
+    def test_untouched_transaction_on_a_missing_ref_writes_nothing(self) -> None:
+        repo = self.repo()
+        untouched = repo.transaction("new")
+        with untouched:
+            pass
+        self.assertIsNone(repo.get_ref("new"))
+        self.assertIsNone(untouched.snapshot)
+        self.assertIn("committed", repr(untouched))
+        self.assertEqual(list((repo.path / "objects").iterdir()), [])
+        self.assertEqual(repo.refs(), {})
+        # A read-only block on a missing ref writes nothing either.
+        with repo.transaction("new") as g:
+            self.assertEqual(g.node_count, 0)
+        self.assertIsNone(repo.get_ref("new"))
+        # An explicit commit creates the ref, even of an empty graph.
+        explicit = repo.transaction("empty")
+        with explicit as g:
+            g.commit("empty root")
+        assert explicit.snapshot is not None
+        self.assertEqual(repo.get_ref("empty"), explicit.snapshot.commit_id)
+        self.assertEqual(explicit.snapshot.message, "empty root")
+        # Edits on a missing ref are published.
+        edited = repo.transaction("new", message="created")
+        with edited as g:
+            g.add_node("x")
+        assert edited.snapshot is not None
+        self.assertEqual(repo.get_ref("new"), edited.snapshot.commit_id)
+        # An untouched existing ref is left as it is.
+        same = repo.transaction("new")
+        with same:
+            pass
+        assert same.snapshot is not None
+        self.assertEqual(same.snapshot.commit_id, edited.snapshot.commit_id)
+        self.assertEqual(len(repo.log(edited.snapshot.commit_id)), 1)
+
     def test_processes_never_lose_updates(self) -> None:
         repo = self.repo()
         g = cg.Graph()

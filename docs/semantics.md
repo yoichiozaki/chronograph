@@ -567,7 +567,9 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
 - `transaction(name, *, message="", timestamp=None, directed=None)` is a context manager around
   `publish`: the block edits a workspace branched from the tip (a new lineage if the ref does not
   exist), which is committed and published on a normal exit. Nothing is written if nothing changed
-  or if the block raises.
+  or if the block raises; for a ref that does not exist, a block that neither edits nor commits
+  creates nothing (no ref, no object, and `snapshot` stays `None`), while a block that commits
+  explicitly, even an empty graph, creates the ref.
 - `publish` and `update` retry up to 1000 times when they keep losing races, then raise the last
   `RefConflictError`. Every ref update is atomic and linearizable; any number of threads, handles
   and processes may use one repository at once.
