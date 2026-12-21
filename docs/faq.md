@@ -75,8 +75,15 @@ serialize the latest snapshot and load it (a new lineage with the same content).
 **What happens to IDs created in a branch that I drop?** Their interned names stay in the lineage's
 symbol table until every object of that lineage is dropped.
 
-**Can I use Chronograph in a commercial product?** Not yet: no license has been granted (see
-[stability](stability.md#release-status-and-licensing) and issue #1).
+**Can I use Chronograph in a commercial product?** Yes: it is licensed under MIT OR Apache-2.0, at
+your option. Keep the license notice, and when you redistribute the wheels keep
+`THIRD-PARTY-NOTICES.txt` (it is in each wheel's `.dist-info/licenses/`). Note that 0.3 is an
+unreleased alpha (see [stability](stability.md#release-status-and-licensing)).
+
+**`pip install chronograph` installs something else.** The PyPI project `chronograph` is an
+unrelated stopwatch library; this project's distribution is `chronograph-vg` (once published; build
+a wheel locally until then). Both provide the top-level module `chronograph`, so never install them
+in the same environment.
 
 ## Python usage
 

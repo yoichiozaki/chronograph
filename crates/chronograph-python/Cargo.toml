@@ -4,6 +4,7 @@ description = "PyO3 bindings for chronograph-core (built with maturin as chronog
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 repository.workspace = true
 publish.workspace = true
 

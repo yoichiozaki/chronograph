@@ -25,7 +25,9 @@ Logs and summaries always stay under `build/evidence/`.
 benchmark harness, which is a separate Cargo workspace (`crates/chronograph-bench`, own `Cargo.lock`,
 so its output-only `serde_json` dependency never enters the lockfile shipped in the source
 distribution); the Rust Tokyo example; `ruff check` and `ruff format --check` (pinned in
-`requirements-dev.txt`); the acceptance oracle.
+`requirements-dev.txt`); documentation links; the license metadata (MIT OR Apache-2.0 in every
+Cargo manifest and in `pyproject.toml`, license files present); `THIRD-PARTY-NOTICES.txt` against
+Cargo.lock (`scripts/third_party_notices.py --check`); the acceptance oracle.
 
 **full** — quick plus: release-mode tests (deep-history and long-chain stress in subprocesses at
 full size); rustdoc with `-D warnings` and doc tests; the full property campaign (1,000 directed
@@ -46,7 +48,9 @@ builds, in isolated environments (`uv build`, maturin 1.16.0), the wheel family 
 pick for that interpreter — `cp311-abi3` (built with CPython 3.11), `cp314-cp314t` or
 `cp315-abi3.abi3t` (built with free-threaded 3.15) — and the source distribution, and checks tags,
 packed files and metadata (only `chronograph/` and the extension; no instruction files, tests,
-benchmarks or evidence). Then, per version: fresh venv under a temporary path containing spaces,
+benchmarks or evidence; `License-Expression: MIT OR Apache-2.0` and `LICENSE-MIT`, `LICENSE-APACHE`
+and `THIRD-PARTY-NOTICES.txt` under `.dist-info/licenses/`, and the same three files in the sdist).
+Then, per version: fresh venv under a temporary path containing spaces,
 wheel install, provenance check (the loaded native module lives in that venv),
 `python -I <absolute path>/acceptance/test_public.py` from outside the checkout, the examples
 (`what_if.py`, `quickstart.py`, `typed_consumer.py`), installation of `requirements-test.txt`, the

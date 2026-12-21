@@ -4,6 +4,7 @@ description = "Versioned graph storage with cheap branches, structural diffs and
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 repository.workspace = true
 publish.workspace = true
 keywords = ["graph", "persistent", "versioning", "dijkstra", "incremental"]

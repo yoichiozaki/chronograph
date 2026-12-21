@@ -9,6 +9,10 @@ name = "chronograph-vg"
 version = "0.3.0"
 description = "Versioned graphs with cheap branches, structural and distance diffs, and persistent incremental shortest paths and connectivity."
 readme = "README.md"
+license = "MIT OR Apache-2.0"
+# THIRD-PARTY-NOTICES.txt covers the Rust code compiled into the extension module
+# (regenerate with scripts/third_party_notices.py).
+license-files = ["LICENSE-MIT", "LICENSE-APACHE", "THIRD-PARTY-NOTICES.txt"]
 requires-python = ">=3.11"
 keywords = ["graph", "versioning", "persistent", "dijkstra", "incremental", "what-if"]
 classifiers = [

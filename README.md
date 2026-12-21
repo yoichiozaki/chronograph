@@ -6,9 +6,9 @@ connectivity, strong-component, triangle, k-core and maximum-flow indexes up to 
 **incrementally** as branches add, remove or reweight links. A Rust core with Python bindings; no
 service, credentials or network needed.
 
-> **Status: 0.3, unreleased.** Not published to PyPI or crates.io (install from a locally built
-> wheel). **No license has been granted yet**, so the code may not be used, copied or distributed
-> until the owner chooses one ([issue #1](https://github.com/yoichiozaki/chronograph/issues/1)).
+> **Status: 0.3, unreleased.** Not published to PyPI or crates.io yet (install from a locally built
+> wheel); the registry names will be `chronograph-vg` (PyPI) and `chronograph-core` (crates.io).
+> Licensed under [MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE), at your option.
 > Verified platforms and evidence: [`STATUS.md`](STATUS.md). Documentation and a demo:
 > <https://yoichiozaki.github.io/chronograph/>.
 
@@ -93,11 +93,14 @@ uv pip install --python .venv (Get-ChildItem dist\*.whl).FullName
 ```
 
 The distribution is named `chronograph-vg` (the PyPI name `chronograph` belongs to an unrelated
-project); the import name is `chronograph`. `uv build --wheel --python 3.11` produces the
-`cp311-abi3` wheel for GIL-enabled CPython 3.11–3.14; building with free-threaded 3.14 gives a
-`cp314-cp314t` wheel and with CPython 3.15 (either build) a `cp315-abi3.abi3t` wheel — see
-[stability](docs/stability.md#supported-platforms). On Windows without the Visual C++ build tools,
-see [troubleshooting](docs/faq.md#windows-without-visual-studio-c-build-tools).
+stopwatch library); the import name is `chronograph`. Do not install that unrelated package in the
+same environment: both provide the top-level module `chronograph`.
+
+`uv build --wheel --python 3.11` produces the `cp311-abi3` wheel for GIL-enabled CPython 3.11–3.14;
+building with free-threaded 3.14 gives a `cp314-cp314t` wheel and with CPython 3.15 (either build)
+a `cp315-abi3.abi3t` wheel — see [stability](docs/stability.md#supported-platforms). On Windows
+without the Visual C++ build tools, see
+[troubleshooting](docs/faq.md#windows-without-visual-studio-c-build-tools).
 
 ## Your first branch
 
@@ -216,3 +219,19 @@ python scripts/verify.py --profile bench   # smoke + standard benchmarks (long)
 
 PowerShell: replace `python scripts/verify.py` with `python scripts\verify.py`. See
 [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
+
+## License
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or
+  <https://www.apache.org/licenses/LICENSE-2.0>)
+- MIT license ([LICENSE-MIT](LICENSE-MIT) or <https://opensource.org/licenses/MIT>)
+
+at your option. Unless you explicitly state otherwise, any contribution intentionally submitted
+for inclusion in the work by you, as defined in the Apache-2.0 license, shall be dual licensed as
+above, without any additional terms or conditions.
+
+The wheels also contain Rust code from the standard library, PyO3 and three small crates, all
+available under MIT OR Apache-2.0; their notices are in
+[THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt), which every wheel and sdist carries.

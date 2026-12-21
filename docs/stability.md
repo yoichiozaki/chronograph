@@ -2,11 +2,14 @@
 
 ## Release status and licensing
 
-Chronograph 0.3 is **unreleased**: nothing is published to PyPI or crates.io, and builds come
-from this repository. **No license has been granted yet** (the owner's decision is tracked in
-[issue #1](https://github.com/yoichiozaki/chronograph/issues/1)); until a license file exists,
-the code may be read but not used, copied or distributed, commercially or otherwise. Everything
-below describes the engineering policy that applies once releases are published.
+Chronograph 0.3 is **unreleased**: nothing is published to PyPI or crates.io yet, and builds come
+from this repository. It is licensed under **MIT OR Apache-2.0** at your option
+([LICENSE-MIT](../LICENSE-MIT), [LICENSE-APACHE](../LICENSE-APACHE)), commercial use included; the
+wheels also carry the notices of the Rust code compiled into them
+([THIRD-PARTY-NOTICES.txt](../THIRD-PARTY-NOTICES.txt)). When published, the registry names will
+be `chronograph-vg` on PyPI (import name `chronograph`) and `chronograph-core` on crates.io; the
+registries' `chronograph` packages are unrelated projects ([decisions](decisions.md), items 36 and
+37). Everything below describes the engineering policy that applies once releases are published.
 
 ## Versioning
 

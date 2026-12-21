@@ -4,6 +4,13 @@ Thank you for helping. Code, comments, documentation and test names are in Engli
 follows the [code of conduct](CODE_OF_CONDUCT.md); report vulnerabilities as described in
 [SECURITY.md](SECURITY.md), never in a public issue.
 
+Chronograph is licensed under MIT OR Apache-2.0. Unless you explicitly state otherwise, any
+contribution intentionally submitted for inclusion in the work by you, as defined in the
+Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
+A new Rust dependency of the extension module must be available under MIT OR Apache-2.0 (or be
+reviewed and added to `scripts/third_party_notices.py`); regenerate `THIRD-PARTY-NOTICES.txt` with
+that script after changing `Cargo.lock`.
+
 ## Setup
 
 - Rust via `rustup` (the toolchain is pinned in `rust-toolchain.toml`; MSRV of `chronograph-core`

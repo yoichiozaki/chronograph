@@ -103,7 +103,7 @@ def render(source: str, out_root: Path) -> None:
 <link rel="stylesheet" href="{up}assets/style.css"></head>
 <body><header class="top"><a class="brand" href="{up}index.html">Chronograph</a><nav>{nav}</nav></header>
 <main class="doc">{body}</main>
-<footer class="foot">Chronograph {version} (unreleased). Source: {source_link}.</footer>
+<footer class="foot">Chronograph {version} (unreleased) · MIT OR Apache-2.0. Source: {source_link}.</footer>
 </body></html>"""
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(page, encoding="utf-8")

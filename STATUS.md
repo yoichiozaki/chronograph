@@ -2,6 +2,28 @@
 Evidence-backed status. Superseded results are marked *stale*. Raw logs live under ignored `build/evidence/`
 and benchmark data under ignored `build/bench/`.
 
+## License and registry names (2026-12-21)
+
+The owner delegated the two open owner decisions (issues #1 and #2) on 2026-12-21. Decisions 36
+and 37 in [docs/decisions.md](docs/decisions.md) record the reasoning.
+
+| Track | State | Evidence |
+|---|---|---|
+| License: **MIT OR Apache-2.0** | PASS | `LICENSE-MIT` (SPDX text), `LICENSE-APACHE` (ASF text, SHA-256 `cfc7749b…3d30`); `license` in the workspace and every crate manifest; PEP 639 `license` and `license-files` in `pyproject.toml` |
+| Wheel and sdist metadata | PASS | maturin 1.16.0 writes Metadata 2.4 with `License-Expression: MIT OR Apache-2.0` and `LICENSE-MIT`, `LICENSE-APACHE`, `THIRD-PARTY-NOTICES.txt` under `.dist-info/licenses/`; the sdist carries the three files; the dist profile now checks both |
+| Third-party notices for the compiled extension | PASS | `THIRD-PARTY-NOTICES.txt` from `scripts/third_party_notices.py` (Cargo.lock: Rust standard library, `libc`, `once_cell`, `portable-atomic`, `pyo3`, `pyo3-ffi`, all MIT OR Apache-2.0, redistributed under MIT); the quick profile fails when it is stale |
+| Registry names | PASS | PyPI `chronograph-vg` and crates.io `chronograph-core` were free on 2026-12-21 (registry APIs: 404); import name `chronograph` unchanged (acceptance contract); the clash with the PyPI stopwatch `chronograph` (same top-level module) is documented in the README and FAQ |
+| Publication | NOT DONE | not authorized; `publish = false` stays on every crate; `docs/release-checklist.md` item 1 lists the steps (re-check names, enable `publish` for `chronograph-core` only, license files in the crate package) |
+
+- Local quick profile: **13/13 PASS**, `build/evidence/quick-20261221T005924Z/` (adds "license
+  metadata" and "third-party notices match Cargo.lock"). Negative controls: appending a line to
+  `THIRD-PARTY-NOTICES.txt` makes `--check` exit 1, and removing `license.workspace` from one crate
+  makes the metadata check report it.
+- Local dist profile: **91/91 PASS**, `build/evidence/dist-20261221T010010Z/` — the wheel checks of
+  the three families (`cp311-abi3`, `cp315-abi3.abi3t`, `cp314-cp314t`) now require
+  `License-Expression: MIT OR Apache-2.0` and the three license files, the sdist check the same
+  files; installed tests, stubtest and `mypy --strict` unchanged and green on 7 interpreters.
+
 ## Showcase application: Resilience Lab (2026-12-21)
 
 The owner asked for an ambitious application built on Chronograph, implemented as a demo. The
@@ -66,8 +88,8 @@ latter with the `markdown` package from requirements-dev.txt);
 The owner asked to survey recent graph research broadly and thoroughly and to incorporate what
 can be incorporated. 0.3.0 adds the features selected in [docs/research.md](docs/research.md)
 (47 references checked against their arXiv or publisher pages, with adopted, deferred and rejected
-tables). It is **verified but not released**: there is still no license (issue #1) and no public
-name (issue #2), so nobody, commercial users included, may use or redistribute it yet.
+tables). It is **verified but not released**: publishing is not authorized. The license
+(MIT OR Apache-2.0) and the registry names were decided on 2026-12-21 (section above).
 
 | Track | State | Evidence |
 |---|---|---|
@@ -81,15 +103,14 @@ name (issue #2), so nobody, commercial users included, may use or redistribute i
 | Python API and stubs | PASS | 961534a; 83 Python tests on 7 interpreters; `mypy.stubtest`; `mypy --strict` |
 | Benchmarks of the new indexes | PASS | d846d38; `indexes-standard-20261221`, `indexes-standard-flow-20261221b`: 180 processes, 36,000 verified scenarios, 0 failures; four adverse cells documented (issue #8) |
 | Documentation | PASS | 091dd82; research survey, API, semantics, algorithms, format, recipes (executed), performance |
-| Release | NOT CLAIMED | license (#1) and public name (#2) are owner decisions |
+| Release | NOT CLAIMED | publishing is not authorized; license and names decided (decisions 36, 37) |
 
-Readiness: **RELEASE_CANDIDATE_VERIFIED is not claimed** — see the 0.2 notes below; the owner
-decisions are unchanged.
+Readiness: see the license section at the top (evaluated after the CI run of that change).
 
-Next command (after the owner decisions): follow `docs/release-checklist.md`.
-Open issues: #1 license, #2 names, #3 local MSVC verification, #5 SSSP adverse cases, #7 full target
-profile (BLOCKED locally), #8 adverse cases of the 0.3 indexes, #9 incremental MSF, #10 incremental
-dominators, #11 chunked persistent adjacency.
+Next command when publication is authorized: follow `docs/release-checklist.md`.
+Open issues: #3 local MSVC verification, #5 SSSP adverse cases, #7 full target profile (BLOCKED
+locally), #8 adverse cases of the 0.3 indexes, #9 incremental MSF, #10 incremental dominators, #11
+chunked persistent adjacency, #12 Resilience Lab extensions.
 
 ### 0.3 evidence
 - Commits on `main`: 8a17e68 (core), 961534a (Python), d846d38 (benchmark), a302f05 (verification
@@ -139,7 +160,9 @@ Unchanged from the 0.2 matrix below; CI run 50692973766 covered every CI row and
 profiles covered the Windows windows-gnu row (coverage UNAVAILABLE locally, 96.23% on CI).
 
 ### Remaining risks (0.3)
-- No license and no public name: the code cannot be used commercially or published (issues #1, #2).
+- Not published, and registry names are not reserved until the first upload (decision 37; the
+  release checklist checks them again). The PyPI stopwatch package `chronograph` provides the same
+  top-level module, so the two cannot share an environment.
 - Four measured cells where an incremental update is slower than a fresh build (issue #8): strong
   components when insertions close cycles through much of the graph (0.66–0.77×) or a deletion
   cuts a ring (0.64×), and max-flow insertions that connect previously disconnected terminals
@@ -154,6 +177,7 @@ profiles covered the Windows windows-gnu row (coverage UNAVAILABLE locally, 96.2
 The owner asked for commercial-grade quality, every reasonably expected feature, and thorough tests
 and documentation. 0.2.0 is **verified but not released**: there is no license (issue #1) and no
 public package name (issue #2), so nobody, commercial users included, may use or redistribute it yet.
+(*Stale* since 2026-12-21: the license and the names were decided; see the top of this ledger.)
 
 | Track | State | Evidence |
 |---|---|---|

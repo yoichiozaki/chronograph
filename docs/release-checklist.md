@@ -2,9 +2,12 @@
 
 Chronograph is unreleased. Before any public package release:
 
-1. **Owner decisions**: choose a license (none is granted today) and a public package name (PyPI
-   `chronograph` and crates.io `chronograph` belong to unrelated projects; see
-   [decisions](decisions.md)).
+1. **Owner decisions** (made on 2026-12-21 under the owner's delegation): the license is MIT OR
+   Apache-2.0 ([decision 36](decisions.md)) and the registry names are `chronograph-vg` on PyPI and
+   `chronograph-core` on crates.io ([decision 37](decisions.md)). Right before the first upload,
+   check that both names are still free (registries reserve nothing before an upload), set
+   `publish = true` for `chronograph-core` only, copy `LICENSE-MIT` and `LICENSE-APACHE` into
+   `crates/chronograph-core` and confirm them in `cargo package --list -p chronograph-core`.
 2. `python scripts/verify.py --profile quick`, `--profile full` and `--profile dist` pass locally
    (on a Windows host without the MSVC tools, `full` reports coverage as UNAVAILABLE; the CI job
    `full profile` must then be green for the release commit).
@@ -12,7 +15,9 @@ Chronograph is unreleased. Before any public package release:
 4. Benchmarks rerun with `python scripts/verify.py --profile bench` on documented hardware; tables in
    `docs/performance.md` regenerated with `scripts/bench_report.py --update-docs`; adverse cases kept.
 5. `cargo audit` shows no unreviewed advisories for both lockfiles (the wheel has no Python runtime
-   dependencies); dependency licenses reviewed (`build/evidence/*/licenses*`).
+   dependencies); dependency licenses reviewed (`build/evidence/*/licenses*`);
+   `THIRD-PARTY-NOTICES.txt` current (`python scripts/third_party_notices.py --check`, part of the
+   quick profile).
 6. Line coverage of `chronograph-core` ≥ 90% (cargo-llvm-cov) and uncovered branches reviewed.
 7. Version bumped consistently in `Cargo.toml` (workspace) and `pyproject.toml`; `CHANGELOG.md`
    dated.

@@ -8,6 +8,17 @@ in [docs/stability.md](docs/stability.md).
 Features selected from a survey of recent graph research; see [docs/research.md](docs/research.md)
 for the sources and for what was deferred or rejected.
 
+### Licensing and names
+
+- **Licensed under MIT OR Apache-2.0** ([LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE);
+  [decision 36](docs/decisions.md)). Every Cargo manifest declares it; the wheels and the sdist
+  carry PEP 639 metadata (`License-Expression`) and the license files, plus
+  [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) for the Rust code compiled into the extension
+  (generated from Cargo.lock by `scripts/third_party_notices.py`; the quick profile fails when it is
+  stale).
+- **Registry names decided** ([decision 37](docs/decisions.md)): `chronograph-vg` on PyPI (import
+  name `chronograph`) and `chronograph-core` on crates.io. Nothing is published yet.
+
 ### Added
 
 - **Strongly connected components index** (`StrongComponents`, Python `strong_components`):

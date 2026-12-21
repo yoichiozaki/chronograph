@@ -462,7 +462,37 @@ def profile_quick(r: Runner) -> None:
     )
     python_lint(r)
     r.check("documentation links resolve (files and heading anchors)", check_markdown_links)
+    r.check("license metadata (every manifest, license files present)", check_license_metadata)
+    r.run(
+        "third-party notices match Cargo.lock (THIRD-PARTY-NOTICES.txt)",
+        [sys.executable, "scripts/third_party_notices.py", "--check"],
+    )
     r.run("acceptance oracle", [sys.executable, "acceptance/test_public.py", "--oracle-only"], parse=unittest_counts)
+
+
+LICENSE_EXPRESSION = "MIT OR Apache-2.0"
+LICENSE_FILES = ("LICENSE-MIT", "LICENSE-APACHE", "THIRD-PARTY-NOTICES.txt")
+
+
+def check_license_metadata() -> tuple[bool, str]:
+    """Every Cargo manifest and pyproject.toml declare the project license; the files exist."""
+    import tomllib
+
+    problems = [f"missing {name}" for name in LICENSE_FILES if not (ROOT / name).is_file()]
+    workspace = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
+    if workspace["workspace"]["package"].get("license") != LICENSE_EXPRESSION:
+        problems.append("Cargo.toml [workspace.package] license")
+    for manifest in sorted((ROOT / "crates").glob("*/Cargo.toml")):
+        declared = tomllib.loads(manifest.read_text(encoding="utf-8"))["package"].get("license")
+        if declared not in ({"workspace": True}, LICENSE_EXPRESSION):
+            problems.append(f"{manifest.relative_to(ROOT).as_posix()}: license {declared!r}")
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    if project.get("license") != LICENSE_EXPRESSION:
+        problems.append(f"pyproject.toml: license {project.get('license')!r}")
+    if sorted(project.get("license-files", [])) != sorted(LICENSE_FILES):
+        problems.append(f"pyproject.toml: license-files {project.get('license-files')!r}")
+    note = f"{LICENSE_EXPRESSION} in Cargo.toml, every crate and pyproject.toml; {', '.join(LICENSE_FILES)} present"
+    return not problems, "; ".join(problems) or note
 
 
 # ---------------------------------------------------------------- dist
@@ -535,9 +565,17 @@ def check_wheel(wheel: Path, family: str = "abi3") -> tuple[bool, str]:
     for n in names:
         if any(n.startswith(f) or n == f for f in FORBIDDEN_IN_WHEEL):
             problems.append(f"unexpected file {n}")
-    for field_ in ("Name: chronograph-vg", f"Version: {project_version()}", "Requires-Python: >=3.11"):
+    for field_ in (
+        "Name: chronograph-vg",
+        f"Version: {project_version()}",
+        "Requires-Python: >=3.11",
+        f"License-Expression: {LICENSE_EXPRESSION}",
+    ):
         if field_ not in meta:
             problems.append(f"metadata lacks {field_!r}")
+    for license_file in LICENSE_FILES:
+        if not any(n.endswith(f".dist-info/licenses/{license_file}") for n in names):
+            problems.append(f"missing .dist-info/licenses/{license_file}")
     details = "files:\n  " + "\n  ".join(names) + "\nmetadata:\n" + meta
     return (not problems, ("PROBLEMS: " + "; ".join(problems) + "\n" if problems else "") + details)
 
@@ -560,6 +598,7 @@ def check_sdist(sdist: Path) -> tuple[bool, str]:
         "python/chronograph/_native.pyi",
         "python/chronograph/py.typed",
         "README.md",
+        *LICENSE_FILES,
     ):
         if not any(n.endswith("/" + req) or n == req for n in names):
             problems.append(f"missing {req}")

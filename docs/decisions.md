@@ -6,7 +6,7 @@ Short record of reversible decisions and their tradeoffs. Newest last.
    crates.io `chronograph` (0.1.2, 2025) belong to unrelated projects (checked 2026-12-20), so the
    local Python distribution is `chronograph-vg` and the crates are `chronograph-core`,
    `chronograph-python`, `chronograph-bench` and `chronograph-ext-example` (all unpublished,
-   `publish = false`). A public name is still an open owner decision.
+   `publish = false`). The registry names were decided in 37.
 2. **Toolchain.** Rust pinned to 1.100.1 via `rust-toolchain.toml`. MSRV of `chronograph-core` is
    1.88 (let-chains); it was first declared as 1.85 and corrected before CI verified it. PyO3 0.30.1
    with `abi3-py311` produces one wheel per platform for GIL-enabled CPython 3.11 and later (see 27
@@ -23,8 +23,8 @@ Short record of reversible decisions and their tradeoffs. Newest last.
    a public GitHub repository (`yoichiozaki/chronograph`), pushes, issues and GitHub Pages in the
    session request. No package is published to PyPI or crates.io. The Pages deploy job is the only
    workflow job with write permissions (`pages: write`, `id-token: write`).
-5. **License.** No license file existed. The licensing decision is left to the owner; no license is
-   asserted in package metadata (tracked as a GitHub issue).
+5. **License.** No license file existed, and the licensing decision was left to the owner, with no
+   license asserted in package metadata. Superseded by 36.
 6. **Storage layout.** A hand-written persistent radix trie (fanout 32) of node entries with
    independently shared, ID-sorted adjacency buckets, instead of a generic persistent map crate.
    Tradeoff: more code to own, but pointer-level sharing can be asserted in tests, buckets give
@@ -167,3 +167,28 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     entry whose *before* differs from the previous *after*) instead of guessing, so composing
     unrelated diffs fails loudly; `directed` must be passed explicitly because change sets do not
     record the graph kind.
+36. **License: MIT OR Apache-2.0.** The owner delegated the choice (2026-12-21, issue #1). The dual
+    license is the Rust ecosystem's default: permissive and open to commercial use, with an explicit
+    patent grant for those who take Apache-2.0 and MIT's brevity and GPLv2 compatibility for the
+    others. Everything compiled into the wheels (the Rust standard library, PyO3, `libc`,
+    `once_cell`, `portable-atomic`) is offered under the same pair, so the MIT notices suffice:
+    `scripts/third_party_notices.py` writes them to `THIRD-PARTY-NOTICES.txt` from Cargo.lock and
+    refuses any other license until it is reviewed, and the quick profile fails when the file is
+    stale. The license is declared in every Cargo manifest and, per PEP 639, in `pyproject.toml`
+    (`License-Expression` and the three files under `.dist-info/licenses/`, checked by the dist
+    profile). Contributions are licensed inbound as outbound (README). Rejected: MIT alone (no patent
+    grant), Apache-2.0 alone (incompatible with GPLv2-only projects) and copyleft licenses, which
+    would restrict the commercial use the owner asked to support.
+37. **Registry names.** The owner delegated the choice (2026-12-21, issue #2). The project name, the
+    repository and the import name `chronograph` stay: the import name is part of the specification
+    and of the acceptance contract. The registry names are `chronograph-vg` on PyPI ("versioned
+    graph", already the local distribution name, so wheels, scripts and docs need no change) and
+    `chronograph-core` on crates.io, the only crate meant for publication; `chronograph-python`
+    (built by maturin), `chronograph-bench` and `chronograph-ext-example` stay `publish = false`.
+    On 2026-12-21 both names were free; names are not reserved until the first upload, so the release
+    checklist checks them again. Known clash: PyPI `chronograph` (a 2021 stopwatch library) installs
+    the same top-level module, so the two cannot share an environment (README, FAQ). Renaming the
+    project would avoid that, but would break the mandated import name, the repository and the site
+    for a conflict that needs both packages in one environment. Rejected as well: `chronograph-vg`
+    on crates.io, a more uniform brand that would rename the Rust crate (`chronograph_core` in every
+    Rust example, the API documentation URL and the extension example) for little gain.
