@@ -136,7 +136,8 @@ pub fn numeric_assortativity_coefficient(
 
 /// Attribute assortativity (Newman): `(sum_i e_ii - sum_i a_i b_i) / (1 - sum_i a_i b_i)` over
 /// the categorical labels at the ends of the edges whose endpoints both have a label. NaN if
-/// undefined.
+/// undefined. Only the diagonal and the two marginals of the mixing matrix are needed, so they
+/// are counted directly: `O(n + m)` time and `O(k)` space for `k` labels.
 pub fn attribute_assortativity_coefficient<L: Eq + Hash>(
     snapshot: &Snapshot,
     label: impl Fn(&str) -> Option<L>,
@@ -154,24 +155,23 @@ pub fn attribute_assortativity_coefficient<L: Eq + Hash>(
         })
         .collect();
     let k = index.len();
-    let mut mix = vec![0.0f64; k * k];
-    let mut total = 0.0;
+    let (mut from, mut to) = (vec![0u64; k], vec![0u64; k]);
+    let (mut same, mut total) = (0u64, 0u64);
     for (u, v) in arcs(&g) {
         if let (Some(a), Some(b)) = (labels[u], labels[v]) {
-            mix[a * k + b] += 1.0;
-            total += 1.0;
+            from[a] += 1;
+            to[b] += 1;
+            same += u64::from(a == b);
+            total += 1;
         }
     }
-    if total == 0.0 {
+    if total == 0 {
         return f64::NAN;
     }
-    let trace: f64 = (0..k).map(|i| mix[i * k + i]).sum::<f64>() / total;
+    let total = total as f64;
+    let trace = same as f64 / total;
     let ab: f64 = (0..k)
-        .map(|i| {
-            let row: f64 = (0..k).map(|j| mix[i * k + j]).sum::<f64>() / total;
-            let col: f64 = (0..k).map(|j| mix[j * k + i]).sum::<f64>() / total;
-            row * col
-        })
+        .map(|i| (from[i] as f64 / total) * (to[i] as f64 / total))
         .sum();
     (trace - ab) / (1.0 - ab)
 }
@@ -290,6 +290,83 @@ mod tests {
         g.add_nodes(names).unwrap();
         g.add_edges(edges.iter().map(|&(u, v)| (u, v, 1))).unwrap();
         g.commit("test")
+    }
+
+    #[test]
+    fn attribute_assortativity_counts_marginals_without_a_matrix() {
+        // The former dense mixing matrix, as the reference.
+        fn dense(s: &Snapshot, label: &dyn Fn(&str) -> Option<usize>) -> f64 {
+            let g = s.frozen();
+            let labels: Vec<Option<usize>> = g.ids.iter().map(|id| label(id)).collect();
+            let k = labels.iter().flatten().max().map_or(0, |&m| m + 1);
+            let mut mix = vec![0.0f64; k * k];
+            let mut total = 0.0;
+            for (u, v) in arcs(&g) {
+                if let (Some(a), Some(b)) = (labels[u], labels[v]) {
+                    mix[a * k + b] += 1.0;
+                    total += 1.0;
+                }
+            }
+            if total == 0.0 {
+                return f64::NAN;
+            }
+            let trace: f64 = (0..k).map(|i| mix[i * k + i]).sum::<f64>() / total;
+            let ab: f64 = (0..k)
+                .map(|i| {
+                    let row: f64 = (0..k).map(|j| mix[i * k + j]).sum::<f64>() / total;
+                    let col: f64 = (0..k).map(|j| mix[j * k + i]).sum::<f64>() / total;
+                    row * col
+                })
+                .sum();
+            (trace - ab) / (1.0 - ab)
+        }
+        let mut rng = super::super::rng::Rng::new(52);
+        for round in 0..300 {
+            let directed = round % 2 == 0;
+            let n = 1 + rng.below(8) as usize;
+            let names: Vec<String> = (0..n).map(|i| format!("v{i}")).collect();
+            let mut edges = Vec::new();
+            for u in 0..n {
+                for v in if directed { 0 } else { u }..n {
+                    if rng.below(3) == 0 {
+                        edges.push((names[u].as_str(), names[v].as_str()));
+                    }
+                }
+            }
+            let mut g = Graph::new(directed);
+            g.add_nodes(names.iter().map(String::as_str)).unwrap();
+            g.add_edges(edges.iter().map(|&(u, v)| (u, v, 1))).unwrap();
+            let s = g.commit("labels");
+            // Labels in first-appearance order by ID, some nodes unlabeled.
+            let raw: Vec<Option<u64>> = (0..n)
+                .map(|_| (rng.below(4) != 0).then(|| rng.below(3)))
+                .collect();
+            let mut order = Vec::new();
+            for l in raw.iter().flatten() {
+                if !order.contains(l) {
+                    order.push(*l);
+                }
+            }
+            let at = |v: &str| raw[v[1..].parse::<usize>().unwrap()];
+            let got = attribute_assortativity_coefficient(&s, at);
+            let want = dense(&s, &|v| {
+                at(v).map(|l| order.iter().position(|&x| x == l).unwrap())
+            });
+            assert!(
+                got == want || (got.is_nan() && want.is_nan()),
+                "{got} vs {want}"
+            );
+        }
+        // Many distinct labels on a sparse graph: linear, not quadratic, storage.
+        let n = 50_000;
+        let names: Vec<String> = (0..n).map(|i| format!("{i:05}")).collect();
+        let mut g = Graph::undirected();
+        g.add_nodes(names.iter().map(String::as_str)).unwrap();
+        g.add_edges([("00000", "00001", 1), ("00002", "00003", 1)])
+            .unwrap();
+        let s = g.commit("sparse");
+        let r = attribute_assortativity_coefficient(&s, |v| Some(v.to_string()));
+        assert!((r - (-1.0 / 3.0)).abs() < 1e-12, "{r}");
     }
 
     #[test]
