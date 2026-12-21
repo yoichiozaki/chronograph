@@ -15,8 +15,9 @@ Chronograph is unreleased. Before any public package release:
 4. Benchmarks rerun with `python scripts/verify.py --profile bench` on documented hardware; tables in
    `docs/performance.md` regenerated with `scripts/bench_report.py --update-docs`; adverse cases kept;
    the algorithm library compared with NetworkX again (`scripts/bench_library.py`).
-5. `cargo audit` shows no unreviewed advisories for both lockfiles (the wheel has no Python runtime
-   dependencies); dependency licenses reviewed (`build/evidence/*/licenses*`);
+5. `cargo audit` shows no unreviewed advisories for the three lockfiles (root,
+   `crates/chronograph-bench`, `crates/chronograph-gpu`; the wheel has no Python runtime
+   dependencies); dependency licenses of all three workspaces reviewed (`build/evidence/*/licenses*`);
    `THIRD-PARTY-NOTICES.txt` current (`python scripts/third_party_notices.py --check`, part of the
    quick profile).
 6. Line coverage of `chronograph-core` ≥ 90% (cargo-llvm-cov over the Rust tests and the Python

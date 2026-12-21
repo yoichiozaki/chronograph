@@ -15,6 +15,7 @@ updates:
     directories:
       - /
       - /crates/chronograph-bench
+      - /crates/chronograph-gpu
     schedule:
       interval: weekly
     cooldown:

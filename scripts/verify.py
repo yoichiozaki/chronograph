@@ -544,6 +544,13 @@ def check_markdown_links() -> tuple[bool, str]:
 
 BENCH_MANIFEST = ROOT / "crates" / "chronograph-bench" / "Cargo.toml"
 GPU_MANIFEST = ROOT / "crates" / "chronograph-gpu" / "Cargo.toml"
+# Every Cargo workspace of the repository, each with its own Cargo.lock (the root excludes the
+# other two). The dependency advisories and the license inventory of the full profile cover each.
+CARGO_WORKSPACES = (
+    ("root", ROOT / "Cargo.toml"),
+    ("benchmark", BENCH_MANIFEST),
+    ("GPU", GPU_MANIFEST),
+)
 
 
 def profile_quick(r: Runner) -> None:
@@ -1264,30 +1271,56 @@ def license_ok(expr: str) -> bool:
     return ok and pos == len(tokens)
 
 
-def license_inventory(r: Runner) -> tuple[bool, str]:
-    proc = subprocess.run(
-        ["cargo", "metadata", "--format-version", "1", "--locked"],
-        cwd=ROOT,
-        env=r.env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if proc.returncode != 0:
-        return False, proc.stderr
-    meta = json.loads(proc.stdout)
-    rows = sorted(
-        {(p["name"], p["version"], p.get("license") or "UNKNOWN") for p in meta["packages"] if p.get("source")}
-    )
-    (r.out_dir / "licenses-cargo.json").write_text(json.dumps(rows, indent=1), encoding="utf-8")
+def cargo_lockfiles(root: Path) -> list[Path]:
+    """Every Cargo.lock of the checkout (build outputs and environments excluded)."""
+    found = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and d not in {"build", ".git", "node_modules"}]
+        if "Cargo.lock" in filenames:
+            found.append(Path(dirpath) / "Cargo.lock")
+    return sorted(found)
+
+
+def license_inventory(r: Runner, workspaces: Sequence[tuple[str, Path]] = CARGO_WORKSPACES) -> tuple[bool, str]:
+    """Licenses of every third-party crate of every Cargo workspace, attributed to the workspaces
+    that use it (`licenses-cargo.json`). Fails when a workspace's metadata cannot be read, when a
+    Cargo.lock belongs to no listed workspace, or when a crate needs a license review."""
+    problems = []
+    listed = {manifest.parent / "Cargo.lock" for _, manifest in workspaces}
+    for lockfile in cargo_lockfiles(ROOT):
+        if lockfile not in listed:
+            problems.append(f"{lockfile.relative_to(ROOT)} belongs to no verified workspace (CARGO_WORKSPACES)")
+    found: dict[tuple[str, str, str], set[str]] = {}
+    counts = []
+    for workspace, manifest in workspaces:
+        proc = subprocess.run(
+            ["cargo", "metadata", "--format-version", "1", "--locked", "--manifest-path", str(manifest)],
+            cwd=ROOT,
+            env=r.env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            problems.append(f"{workspace} workspace: cargo metadata failed\n{proc.stderr.strip()}")
+            continue
+        packages = [p for p in json.loads(proc.stdout)["packages"] if p.get("source")]
+        counts.append(f"{workspace} {len(packages)}")
+        for p in packages:
+            found.setdefault((p["name"], p["version"], p.get("license") or "UNKNOWN"), set()).add(workspace)
+    rows = sorted(found)
+    inventory = [
+        {"name": n, "version": v, "license": lic, "workspaces": sorted(found[n, v, lic])} for n, v, lic in rows
+    ]
+    (r.out_dir / "licenses-cargo.json").write_text(json.dumps(inventory, indent=1), encoding="utf-8")
     flagged = [row for row in rows if not license_ok(row[2])]
     optional = [f"{n} {v}" for n, v, lic in rows if license_ok(lic) and COPYLEFT.search(lic)]
-    lines = [f"{n} {v}: {lic}" for n, v, lic in rows]
+    lines = [f"{n} {v}: {lic} [{', '.join(sorted(found[n, v, lic]))}]" for n, v, lic in rows]
     note = (
-        f"{len(rows)} third-party crates; flagged (unknown or copyleft-only): {flagged or 'none'}; "
-        f"copyleft offered only as an alternative: {optional or 'none'}"
+        f"{len(rows)} third-party crates ({', '.join(counts)}); flagged (unknown or copyleft-only): "
+        f"{flagged or 'none'}; copyleft offered only as an alternative: {optional or 'none'}"
     )
-    return not flagged, note + "\n" + "\n".join(lines)
+    return not flagged and not problems, "\n".join([*problems, note, *lines])
 
 
 def ffi_pass(r: Runner) -> None:
@@ -1390,12 +1423,17 @@ def profile_full(r: Runner) -> None:
         measured = coverage_pass(r, cov_json)
     if measured:
         r.check("core line coverage >= 90%", lambda: coverage_check(cov_json, 90.0))
-    r.run("dependency advisories (cargo audit)", ["cargo", "audit", "--deny", "warnings"])
-    r.run(
-        "dependency advisories, benchmark workspace (cargo audit)",
-        ["cargo", "audit", "--deny", "warnings", "--file", BENCH_MANIFEST.parent / "Cargo.lock"],
-    )
-    r.check("dependency license inventory (no unknown/copyleft crates)", lambda: license_inventory(r))
+    dependency_checks(r)
+
+
+def dependency_checks(r: Runner) -> None:
+    """Advisories for every workspace's lockfile and one license inventory of all workspaces."""
+    for workspace, manifest in CARGO_WORKSPACES:
+        r.run(
+            f"dependency advisories, {workspace} workspace (cargo audit)",
+            ["cargo", "audit", "--deny", "warnings", "--file", manifest.parent / "Cargo.lock"],
+        )
+    r.check("dependency license inventory, all workspaces (no unknown/copyleft crates)", lambda: license_inventory(r))
 
 
 def profile_bench(r: Runner, with_target: bool) -> None:

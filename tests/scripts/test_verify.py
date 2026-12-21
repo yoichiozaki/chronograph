@@ -5,11 +5,15 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import os
+import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
@@ -164,6 +168,95 @@ class RunnerGate(unittest.TestCase):
     def test_failures_stay_failures(self) -> None:
         output = "Ran 2 tests in 0.1s\n\nFAILED (failures=1)\n"
         self.assertEqual(self.run_step(output, parse=verify.unittest_counts).status, "FAIL")
+
+
+REAL_ROOT = Path(__file__).resolve().parents[2]
+
+
+class DependencyChecks(unittest.TestCase):
+    """Advisories and the license inventory cover every Cargo workspace, with attribution."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        patcher = mock.patch.object(verify, "ROOT", self.root)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.workspaces: list[tuple[str, Path]] = []
+        for workspace, directory in (("root", "."), ("benchmark", "crates/bench"), ("GPU", "crates/gpu")):
+            path = self.root / directory
+            path.mkdir(parents=True, exist_ok=True)
+            (path / "Cargo.lock").write_text("", encoding="utf-8")
+            self.workspaces.append((workspace, path / "Cargo.toml"))
+        self.packages = {
+            "root": [("pyo3", "0.1.0", "MIT OR Apache-2.0"), ("libc", "0.2.0", "MIT OR Apache-2.0")],
+            "benchmark": [("serde_json", "1.0.0", "MIT OR Apache-2.0"), ("libc", "0.2.0", "MIT OR Apache-2.0")],
+            "GPU": [("wgpu", "26.0.0", "MIT OR Apache-2.0")],
+        }
+        self.failing: set[str] = set()
+
+    def metadata(self, argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        manifest = Path(argv[argv.index("--manifest-path") + 1])
+        workspace = next(name for name, path in self.workspaces if path == manifest)
+        if workspace in self.failing:
+            return subprocess.CompletedProcess(argv, 101, "", "error: failed to download")
+        packages: list[dict[str, Any]] = [
+            {"name": n, "version": v, "license": lic, "source": "registry+https://github.com/rust-lang/crates.io-index"}
+            for n, v, lic in self.packages[workspace]
+        ]
+        packages.append({"name": "chronograph-core", "version": "0.4.0", "license": "MIT", "source": None})
+        return subprocess.CompletedProcess(argv, 0, json.dumps({"packages": packages}), "")
+
+    def inventory(self) -> tuple[bool, str, list[dict[str, Any]]]:
+        runner = types.SimpleNamespace(env={}, out_dir=self.root)
+        with mock.patch.object(verify.subprocess, "run", side_effect=self.metadata):
+            ok, note = verify.license_inventory(runner, self.workspaces)  # type: ignore[arg-type]
+        return ok, note, json.loads((self.root / "licenses-cargo.json").read_text(encoding="utf-8"))
+
+    def test_every_workspace_is_inventoried_with_attribution(self) -> None:
+        ok, note, rows = self.inventory()
+        self.assertTrue(ok, note)
+        self.assertEqual(
+            {row["name"]: row["workspaces"] for row in rows},
+            {"libc": ["benchmark", "root"], "pyo3": ["root"], "serde_json": ["benchmark"], "wgpu": ["GPU"]},
+        )
+        self.assertIn("4 third-party crates (root 2, benchmark 2, GPU 1)", note)
+        self.assertIn("wgpu 26.0.0: MIT OR Apache-2.0 [GPU]", note)
+
+    def test_any_failing_or_flagged_workspace_fails(self) -> None:
+        self.failing.add("GPU")
+        ok, note, _ = self.inventory()
+        self.assertFalse(ok)
+        self.assertIn("GPU workspace: cargo metadata failed", note)
+        self.failing.clear()
+        self.packages["benchmark"].append(("copyleft", "1.0.0", "GPL-3.0-only"))
+        ok, note, _ = self.inventory()
+        self.assertFalse(ok)
+        self.assertIn("copyleft", note)
+
+    def test_lockfiles_outside_the_workspaces_fail(self) -> None:
+        for directory in ("crates/other", "target/package/x", "build/stale"):
+            (self.root / directory).mkdir(parents=True)
+            (self.root / directory / "Cargo.lock").write_text("", encoding="utf-8")
+        ok, note, _ = self.inventory()
+        self.assertFalse(ok)
+        self.assertIn("belongs to no verified workspace", note)
+        self.assertIn("other", note)
+        self.assertNotIn("package", note)
+        self.assertNotIn("stale", note)
+
+    def test_advisories_cover_every_lockfile_of_the_checkout(self) -> None:
+        audited: list[Path] = []
+        checks: list[str] = []
+        runner = types.SimpleNamespace(
+            run=lambda name, argv, **kwargs: audited.append(Path(argv[-1])),
+            check=lambda name, fn: checks.append(name),
+        )
+        verify.dependency_checks(runner)  # type: ignore[arg-type]
+        self.assertEqual(sorted(audited), verify.cargo_lockfiles(REAL_ROOT))
+        self.assertEqual(len(audited), 3)
+        self.assertEqual(len(checks), 1)
 
 
 if __name__ == "__main__":
