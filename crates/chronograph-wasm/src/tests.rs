@@ -379,6 +379,261 @@ fn attribute_values_and_query_parameters_round_trip() {
 }
 
 #[test]
+fn change_sets_and_conflicts_tag_integral_floats() {
+    let mut s = Session::new();
+    let a = handle(&ok(
+        &mut s,
+        r#"{"op":"create","edits":[{"op":"add_node","id":"a"}]}"#,
+    ));
+    let float = |x: f64| format!(r#"{{"$float":"0x{:016x}"}}"#, x.to_bits());
+    let one = float(1.0);
+    let b = handle(&ok(
+        &mut s,
+        &format!(
+            r#"{{"op":"commit","parent":{a},"edits":[
+                {{"op":"set_node_attr","id":"a","key":"x","value":{one}}},
+                {{"op":"set_node_attr","id":"a","key":"n","value":{{"list":[{one},1,1.5],"map":{{"$map":{{"$int":{one}}}}}}}}},
+                {{"op":"set_node_attr","id":"a","key":"i","value":1}}]}}"#
+        ),
+    ));
+    // JSON.parse would read 1.0 as the integer 1, so integral floats are tagged; 1.5 is not.
+    let expected = format!(
+        r#"[["a","i",null,1],["a","n",null,{{"list":[{one},1,1.5],"map":{{"$map":{{"$int":{one}}}}}}}],["a","x",null,{one}]]"#
+    );
+    for op in ["diff", "diff_by_content"] {
+        let d = ok(&mut s, &format!(r#"{{"op":"{op}","old":{a},"new":{b}}}"#));
+        assert_eq!(d.at("node_attr_changes").to_text(), expected, "{op}");
+        let replayed = ok(
+            &mut s,
+            &format!(
+                r#"{{"op":"apply_diff","snapshot":{a},"diff":{}}}"#,
+                d.to_text()
+            ),
+        );
+        let target = ok(&mut s, &format!(r#"{{"op":"info","snapshot":{b}}}"#));
+        assert_eq!(replayed.at("digest"), target.at("digest"), "{op}");
+    }
+    // Content keeps plain numbers.
+    let content = ok(&mut s, &format!(r#"{{"op":"content","snapshot":{b}}}"#));
+    assert!(
+        content.to_text().contains(r#""x":1.0"#),
+        "{}",
+        content.to_text()
+    );
+    // Conflict details carry the same typed values.
+    let set = |parent: i128, x: f64| {
+        format!(
+            r#"{{"op":"commit","parent":{parent},"edits":[{{"op":"set_node_attr","id":"a","key":"x","value":{}}}]}}"#,
+            float(x)
+        )
+    };
+    let ours = handle(&ok(&mut s, &set(b, 2.0)));
+    let theirs = handle(&ok(&mut s, &set(b, 3.0)));
+    let e = err(
+        &mut s,
+        &format!(r#"{{"op":"merge","ours":{ours},"theirs":{theirs}}}"#),
+    );
+    let Json::Arr(conflicts) = e.at("conflicts") else {
+        panic!("{}", e.to_text())
+    };
+    assert_eq!(conflicts[0].at("base").to_text(), one);
+    assert_eq!(conflicts[0].at("ours").to_text(), float(2.0));
+    assert_eq!(conflicts[0].at("theirs").to_text(), float(3.0));
+}
+
+#[test]
+fn dictionaries_whose_only_key_is_a_tag_name_are_escaped() {
+    let mut s = Session::new();
+    for key in ["$int", "$float", "$map"] {
+        for value in [r#""5""#, "5", r#"{"inner":1}"#, r#"{"$map":{"$int":"x"}}"#] {
+            // The JavaScript wrapper escapes every object whose only key is a tag name.
+            let attrs = format!(r#"{{"$map":{{"{key}":{value}}}}}"#);
+            let h = handle(&ok(
+                &mut s,
+                &format!(
+                    r#"{{"op":"create","multigraph":true,"edits":[
+                        {{"op":"add_node","id":"a","attrs":{attrs}}},{{"op":"add_node","id":"b"}},
+                        {{"op":"add_parallel_edge","u":"a","v":"b","key":"k","weight":1,"attrs":{attrs}}},
+                        {{"op":"add_parallel_edge","u":"a","v":"b","key":"l","weight":2}},
+                        {{"op":"set_parallel_edge","u":"a","v":"b","key":"l","weight":3,"attrs":{attrs}}}]}}"#
+                ),
+            ));
+            let c = ok(&mut s, &format!(r#"{{"op":"content","snapshot":{h}}}"#));
+            let expected = parse(&attrs).unwrap();
+            let Json::Arr(nodes) = c.at("nodes") else {
+                panic!()
+            };
+            assert_eq!(nodes[0].at("attrs"), &expected, "{}", c.to_text());
+            let Json::Arr(parallel) = c.at("parallel") else {
+                panic!()
+            };
+            assert_eq!(parallel.len(), 2);
+            for edge in parallel {
+                assert_eq!(edge.at("attrs"), &expected, "{}", c.to_text());
+            }
+            let simple = handle(&ok(
+                &mut s,
+                &format!(
+                    r#"{{"op":"create","edits":[{{"op":"add_node","id":"a"}},{{"op":"add_node","id":"b"}},
+                        {{"op":"add_edge","u":"a","v":"b","weight":1,"attrs":{attrs}}}]}}"#
+                ),
+            ));
+            let c = ok(
+                &mut s,
+                &format!(r#"{{"op":"content","snapshot":{simple}}}"#),
+            );
+            let Json::Arr(edges) = c.at("edges") else {
+                panic!()
+            };
+            assert_eq!(edges[0].at("attrs"), &expected, "{}", c.to_text());
+        }
+        // Maps keyed by node IDs, and argument objects, follow the same rule.
+        let h = handle(&ok(
+            &mut s,
+            &format!(
+                r#"{{"op":"create","edits":[{{"op":"add_node","id":"{key}"}},{{"op":"add_node","id":"z"}},
+                    {{"op":"add_edge","u":"{key}","v":"z","weight":1}},{{"op":"add_edge","u":"z","v":"{key}","weight":1}}]}}"#
+            ),
+        ));
+        let ppr = ok(
+            &mut s,
+            &format!(
+                r#"{{"op":"run","snapshot":{h},"algorithm":"personalized_pagerank","args":{{"personalization":{{"$map":{{"{key}":1}}}}}}}}"#
+            ),
+        );
+        let explicit = ok(
+            &mut s,
+            &format!(
+                r#"{{"op":"run","snapshot":{h},"algorithm":"personalized_pagerank","args":{{"personalization":{{"{key}":1,"z":0}}}}}}"#
+            ),
+        );
+        assert_eq!(ppr, explicit);
+        let single = handle(&ok(
+            &mut s,
+            &format!(r#"{{"op":"create","edits":[{{"op":"add_node","id":"{key}"}}]}}"#),
+        ));
+        let hash = ok(
+            &mut s,
+            &format!(
+                r#"{{"op":"run","snapshot":{single},"algorithm":"weisfeiler_lehman_graph_hash","args":{{"node_labels":{{"$map":{{"{key}":"x"}}}}}}}}"#
+            ),
+        );
+        let other = handle(&ok(
+            &mut s,
+            r#"{"op":"create","edits":[{"op":"add_node","id":"q"}]}"#,
+        ));
+        let expected = ok(
+            &mut s,
+            &format!(
+                r#"{{"op":"run","snapshot":{other},"algorithm":"weisfeiler_lehman_graph_hash","args":{{"node_labels":{{"q":"x"}}}}}}"#
+            ),
+        );
+        assert_eq!(hash, expected);
+        let e = err(
+            &mut s,
+            &format!(
+                r#"{{"op":"run","snapshot":{h},"algorithm":"pagerank","args":{{"$map":{{"{key}":1}}}}}}"#
+            ),
+        );
+        assert!(
+            text(e.at("message")).ends_with(&format!("unknown field request.args.{key}")),
+            "{}",
+            e.to_text()
+        );
+    }
+    let h = handle(&ok(
+        &mut s,
+        r#"{"op":"create","edits":[{"op":"add_node","id":"a","attrs":{"v":1}}]}"#,
+    ));
+    let rows = ok(
+        &mut s,
+        &format!(
+            r#"{{"op":"query","snapshot":{h},"query":"MATCH (n) WHERE n.v = $p RETURN id(n)","params":{{"$map":{{"p":1}}}}}}"#
+        ),
+    );
+    assert_eq!(rows.at("rows").to_text(), r#"[["a"]]"#);
+}
+
+#[test]
+fn summaries_compute_the_digest_only_when_asked() {
+    let mut s = Session::new();
+    let base = create(&mut s, true, &DAG);
+    let core = core_graph(true, &DAG);
+    let before = crate::api::digests_computed();
+    // Opting out: no digest for a commit, an operator result, a time-travel lookup or a load.
+    let child = ok(
+        &mut s,
+        &format!(
+            r#"{{"op":"commit","parent":{base},"digest":false,"edits":[{{"op":"add_edge","u":"a","v":"f","weight":1}}]}}"#
+        ),
+    );
+    assert_eq!(child.at("digest"), &Json::Null);
+    let empty = ok(
+        &mut s,
+        &format!(r#"{{"op":"commit","parent":{base},"edits":[],"digest":false}}"#),
+    );
+    assert_eq!(empty.at("digest"), &Json::Null);
+    let ego = ok(
+        &mut s,
+        &format!(
+            r#"{{"op":"run","snapshot":{base},"algorithm":"ego_graph","args":{{"n":"a"}},"digest":false}}"#
+        ),
+    );
+    assert_eq!(ego.at("digest"), &Json::Null);
+    let parent = ok(
+        &mut s,
+        &format!(
+            r#"{{"op":"parent","snapshot":{},"digest":false}}"#,
+            handle(&child)
+        ),
+    );
+    assert_eq!(parent.at("digest"), &Json::Null);
+    // An index follows the digest-free commit as usual.
+    let index = ok(
+        &mut s,
+        &format!(r#"{{"op":"index","snapshot":{base},"kind":"shortest_paths","source":"a"}}"#),
+    );
+    let moved = ok(
+        &mut s,
+        &format!(
+            r#"{{"op":"index_at","index":{},"snapshot":{}}}"#,
+            int(index.at("index")),
+            handle(&child)
+        ),
+    );
+    assert_eq!(text(moved.at("mode")), "incremental");
+    assert_eq!(
+        crate::api::digests_computed(),
+        before,
+        "no digest was computed"
+    );
+    // Asked for later, the digest is the core's.
+    let mut g = core.branch();
+    g.add_edge("a", "f", 1).unwrap();
+    let expected = g.commit("").content_digest_hex();
+    let info = ok(
+        &mut s,
+        &format!(r#"{{"op":"info","snapshot":{}}}"#, handle(&child)),
+    );
+    assert_eq!(text(info.at("digest")), expected);
+    assert_eq!(crate::api::digests_computed(), before + 1);
+    // A commit without edits reports its parent's digest, which has the same content.
+    let same = ok(&mut s, &format!(r#"{{"op":"commit","parent":{base}}}"#));
+    assert_eq!(text(same.at("digest")), core.content_digest_hex());
+    // `digest` is not a field of operations that return no snapshot.
+    let e = err(
+        &mut s,
+        &format!(r#"{{"op":"info","snapshot":{base},"digest":false}}"#),
+    );
+    assert!(text(e.at("message")).contains("unknown field request.digest"));
+    let e = err(
+        &mut s,
+        &format!(r#"{{"op":"commit","parent":{base},"digest":1}}"#),
+    );
+    assert_eq!(name(&e), "RequestError");
+}
+
+#[test]
 fn query_syntax_errors_report_utf16_offsets() {
     let mut s = Session::new();
     let h = create(&mut s, true, &DAG);
@@ -597,14 +852,43 @@ fn releasing_handles_frees_them() {
     )
     .at("index"));
     assert_eq!(s.live_handles(), (1, 1));
+    // A batch with any unknown, wrong-kind, repeated or malformed entry releases nothing.
+    for (snapshots, indexes) in [
+        (format!("[{h},12345]"), format!("[{i}]")),
+        (format!("[{h}]"), format!("[{h}]")),
+        (format!("[{i}]"), "[]".to_string()),
+        (format!("[{h},{h}]"), "[]".to_string()),
+        (format!("[{h},-1]"), "[]".to_string()),
+        (format!("[{h},\"{h}\"]"), "[]".to_string()),
+        (format!("[{h}]"), "5".to_string()),
+    ] {
+        let e = err(
+            &mut s,
+            &format!(r#"{{"op":"release","snapshots":{snapshots},"indexes":{indexes}}}"#),
+        );
+        assert_eq!(
+            name(&e),
+            "HandleError",
+            "{snapshots} {indexes}: {}",
+            e.to_text()
+        );
+        assert_eq!(s.live_handles(), (1, 1), "{snapshots} {indexes}");
+    }
+    // Tagged handles are handles too, as in every other field.
     let released = ok(
         &mut s,
-        &format!(r#"{{"op":"release","snapshots":[{h},12345],"indexes":[{i}]}}"#),
+        &format!(
+            r#"{{"op":"release","snapshots":[{{"$int":"{h}"}}],"indexes":[{{"$int":"{i}"}}]}}"#
+        ),
     );
     assert_eq!(int(released.at("released")), 2);
     assert_eq!(s.live_handles(), (0, 0));
     let e = err(&mut s, &format!(r#"{{"op":"info","snapshot":{h}}}"#));
     assert_eq!(name(&e), "HandleError");
+    let again = err(&mut s, &format!(r#"{{"op":"release","snapshots":[{h}]}}"#));
+    assert_eq!(name(&again), "HandleError", "a released handle is unknown");
+    let none = ok(&mut s, r#"{"op":"release"}"#);
+    assert_eq!(int(none.at("released")), 0);
     let next = create(&mut s, true, &DAG);
     assert!(next > i, "handles are never reused");
 }
@@ -743,9 +1027,8 @@ fn algorithm_cases(other: i128) -> Vec<(&'static str, bool, String)> {
             "negative_edge_cycle" | "minimum_spanning_edges" | "maximum_spanning_edges" => {
                 r#"{"weight":"cost"}"#.into()
             }
-            "single_source_shortest_path_length" | "bfs" | "dfs" | "bfs_edges" => {
-                r#"{"source":"a"}"#.into()
-            }
+            "single_source_shortest_path_length" => r#"{"node":"a"}"#.into(),
+            "bfs" | "dfs" | "bfs_edges" => r#"{"source":"a"}"#.into(),
             "voronoi_cells" => r#"{"centers":["a","f"]}"#.into(),
             "bfs_layers" => r#"{"sources":["a"]}"#.into(),
             "random_walks" => r#"{"walk_length":3,"seed":7}"#.into(),
@@ -877,6 +1160,124 @@ fn algorithm_results_match_the_core_library_with_python_defaults() {
 }
 
 #[test]
+fn transitive_closure_defaults_to_python_reflexive_false() {
+    let mut s = Session::new();
+    let h = handle(&ok(
+        &mut s,
+        r#"{"op":"create","edits":[{"op":"add_node","id":"a"},{"op":"add_node","id":"b"},
+            {"op":"add_node","id":"i"},{"op":"add_edge","u":"a","v":"b","weight":1},
+            {"op":"add_edge","u":"b","v":"a","weight":1}]}"#,
+    ));
+    let mut g = Graph::new(true);
+    g.add_nodes(["a", "b", "i"]).unwrap();
+    g.add_edge("a", "b", 1).unwrap();
+    g.add_edge("b", "a", 1).unwrap();
+    let snapshot = g.commit("");
+    for (args, reflexive, loops) in [
+        ("{}", Some(false), "aa ab ba bb"),
+        (r#"{"reflexive":false}"#, Some(false), "aa ab ba bb"),
+        (r#"{"reflexive":null}"#, None, "ab ba"),
+        (r#"{"reflexive":true}"#, Some(true), "aa ab ba bb ii"),
+    ] {
+        let closure = ok(
+            &mut s,
+            &format!(
+                r#"{{"op":"run","snapshot":{h},"algorithm":"transitive_closure","args":{args}}}"#
+            ),
+        );
+        let content = ok(
+            &mut s,
+            &format!(r#"{{"op":"content","snapshot":{}}}"#, handle(&closure)),
+        );
+        let expected = alg::transitive_closure(&snapshot, reflexive).unwrap();
+        let edges: Vec<String> = match content.at("edges") {
+            Json::Arr(edges) => edges
+                .iter()
+                .map(|e| format!("{}{}", text(e.at("u")), text(e.at("v"))))
+                .collect(),
+            _ => panic!(),
+        };
+        let core: Vec<String> = expected
+            .edges()
+            .iter()
+            .map(|(u, v, _)| format!("{u}{v}"))
+            .collect();
+        assert_eq!(edges, core, "{args}");
+        assert_eq!(edges.join(" "), loops, "{args}");
+    }
+    let e = err(
+        &mut s,
+        &format!(
+            r#"{{"op":"run","snapshot":{h},"algorithm":"transitive_closure","args":{{"reflexive":1}}}}"#
+        ),
+    );
+    assert_eq!(name(&e), "RequestError");
+}
+
+#[test]
+fn distance_bounds_accept_the_whole_u128_range() {
+    let mut s = Session::new();
+    let h = handle(&ok(
+        &mut s,
+        r#"{"op":"create","edits":[{"op":"add_node","id":"a"},{"op":"add_node","id":"b"},
+            {"op":"add_edge","u":"a","v":"b","weight":1},{"op":"add_edge","u":"b","v":"a","weight":1}]}"#,
+    ));
+    let run = |s: &mut Session, algorithm: &str, args: String| {
+        s.handle(&format!(
+            r#"{{"op":"run","snapshot":{h},"algorithm":"{algorithm}","args":{args}}}"#
+        ))
+    };
+    let max = u128::MAX;
+    for bound in [(1u128 << 127) - 1, 1u128 << 127, max, u128::from(u64::MAX)] {
+        let tagged = format!(r#"{{"$int":"{bound}"}}"#);
+        let lengths = run(
+            &mut s,
+            "single_source_shortest_path_length",
+            format!(r#"{{"node":"a","cutoff":{tagged}}}"#),
+        );
+        assert_eq!(lengths, r#"{"ok":[["a",0],["b",1]]}"#, "cutoff {bound}");
+        let ego = run(
+            &mut s,
+            "ego_graph",
+            format!(r#"{{"n":"a","radius":{tagged}}}"#),
+        );
+        assert!(ego.contains(r#""nodes":2"#), "radius {bound}: {ego}");
+    }
+    assert_eq!(
+        run(
+            &mut s,
+            "single_source_shortest_path_length",
+            r#"{"node":"a","cutoff":0}"#.into()
+        ),
+        r#"{"ok":[["a",0]]}"#
+    );
+    for bad in [
+        "-1".to_string(),
+        r#"{"$int":"-1"}"#.to_string(),
+        format!(r#"{{"$int":"{}0"}}"#, max),
+        r#"{"$int":"340282366920938463463374607431768211456"}"#.to_string(),
+        r#"{"$int":"01"}"#.to_string(),
+        "1.0".to_string(),
+    ] {
+        for (algorithm, field) in [
+            ("single_source_shortest_path_length", "cutoff"),
+            ("ego_graph", "radius"),
+        ] {
+            let node = if field == "cutoff" { "node" } else { "n" };
+            let reply = run(
+                &mut s,
+                algorithm,
+                format!(r#"{{"{node}":"a","{field}":{bad}}}"#),
+            );
+            assert!(
+                reply.contains(r#""name":"RequestError""#),
+                "{field} {bad}: {reply}"
+            );
+        }
+    }
+}
+
+#[test]
 fn version_lists_every_algorithm_once() {
     let mut s = Session::new();
     let v = ok(&mut s, r#"{"op":"version"}"#);
@@ -891,47 +1292,162 @@ fn version_lists_every_algorithm_once() {
     assert_eq!(listed.len(), NAMES.len(), "duplicate algorithm names");
 }
 
+/// Valid arguments for every generator.
+fn generator_args(name: &str) -> &'static str {
+    match name {
+        "empty_graph" | "star_graph" | "path_graph" => r#"{"n":4}"#,
+        "complete_graph" => r#"{"n":4,"directed":true}"#,
+        "cycle_graph" | "wheel_graph" => r#"{"n":5}"#,
+        "complete_bipartite_graph" => r#"{"n1":2,"n2":3}"#,
+        "complete_multipartite_graph" => r#"{"sizes":[1,2,3]}"#,
+        "turan_graph" => r#"{"n":6,"r":2}"#,
+        "circulant_graph" => r#"{"n":6,"offsets":[1,2]}"#,
+        "grid_2d_graph" => r#"{"m":2,"n":3}"#,
+        "hypercube_graph" | "ladder_graph" | "circular_ladder_graph" | "binomial_tree" => {
+            r#"{"n":3}"#
+        }
+        "barbell_graph" => r#"{"m1":3,"m2":1}"#,
+        "lollipop_graph" => r#"{"m":3,"n":2}"#,
+        "balanced_tree" => r#"{"r":2,"h":2}"#,
+        "full_rary_tree" => r#"{"r":2,"n":7}"#,
+        "karate_club_graph" => r#"{"weighted":true}"#,
+        "caveman_graph" | "connected_caveman_graph" => r#"{"l":2,"k":3}"#,
+        "gnp_random_graph" => r#"{"n":10,"p":0.3,"seed":4}"#,
+        "gnm_random_graph" => r#"{"n":10,"m":15,"directed":true}"#,
+        "barabasi_albert_graph" => r#"{"n":10,"m":2}"#,
+        "powerlaw_cluster_graph" => r#"{"n":10,"m":2,"p":0.3}"#,
+        "watts_strogatz_graph" | "newman_watts_strogatz_graph" => r#"{"n":10,"k":4,"p":0.2}"#,
+        "random_regular_graph" => r#"{"d":3,"n":6}"#,
+        "stochastic_block_model" => r#"{"sizes":[3,3],"p":[[0.9,0.1],[0.1,0.9]]}"#,
+        "planted_partition_graph" => r#"{"l":2,"k":3,"p_in":0.9,"p_out":0.1}"#,
+        "random_geometric_graph" => r#"{"n":10,"radius":0.4}"#,
+        "random_tournament" => r#"{"n":5}"#,
+        "random_labeled_tree" => r#"{"n":6}"#,
+        "havel_hakimi_graph" => r#"{"degree_sequence":[2,2,2]}"#,
+        _ => "{}",
+    }
+}
+
+/// The parameter names of the module-level function `name` in Python source or stubs (every
+/// overload), in order, with `*` and `**` removed from variadic names.
+fn python_parameters(source: &str, name: &str) -> Option<Vec<String>> {
+    let pattern = format!("\ndef {name}(");
+    let mut names: Vec<String> = Vec::new();
+    let mut found = false;
+    let mut rest = source;
+    while let Some(start) = rest.find(&pattern) {
+        let after = &rest[start + pattern.len()..];
+        let (mut depth, mut item, mut end) = (0i32, String::new(), after.len());
+        let mut items = Vec::new();
+        for (i, c) in after.char_indices() {
+            match c {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' if depth == 0 => {
+                    end = i;
+                    break;
+                }
+                ')' | ']' | '}' => depth -= 1,
+                ',' if depth == 0 => {
+                    items.push(std::mem::take(&mut item));
+                    continue;
+                }
+                _ => {}
+            }
+            item.push(c);
+        }
+        items.push(item);
+        for item in items {
+            let param = item.split([':', '=']).next().unwrap().trim();
+            let param = param.trim_start_matches('*');
+            if !param.is_empty() && param != "/" && !names.iter().any(|n| n == param) {
+                names.push(param.to_string());
+            }
+        }
+        found = true;
+        rest = &after[end..];
+    }
+    found.then_some(names)
+}
+
+#[test]
+fn algorithms_and_generators_take_the_python_argument_names() {
+    let stubs = include_str!("../../../python/chronograph/_native.pyi");
+    let analytics = include_str!("../../../python/chronograph/_analytics.py");
+    // Documented differences (docs/wasm.md): the graph argument is the request's `snapshot`;
+    // `kernighan_lin_bisection` takes one `side` instead of the `partition` pair, and
+    // `is_isomorphic` the second graph as the handle `other` instead of `b`.
+    let renamed = ["partition", "b"];
+    let mut s = Session::new();
+    let u = create(&mut s, false, &EDGES);
+    let d = create(&mut s, true, &DAG);
+    let mut checked = 0;
+    for (algorithm, directed, args) in algorithm_cases(u) {
+        let python = match algorithm {
+            "triangles" => "_static_triangles",
+            other => other,
+        };
+        let params = python_parameters(stubs, python)
+            .or_else(|| python_parameters(analytics, python))
+            .unwrap_or_else(|| panic!("{algorithm} is not in the Python stubs"));
+        let Json::Obj(given) = parse(&args).unwrap() else {
+            panic!()
+        };
+        let h = if directed { d } else { u };
+        for param in params.iter().skip(1) {
+            if renamed.contains(&param.as_str()) || given.iter().any(|(k, _)| k == param) {
+                continue;
+            }
+            // `null` counts as an absent optional argument, so only an unknown name fails.
+            let mut entries = given.clone();
+            entries.push((param.clone(), Json::Null));
+            let request = format!(
+                r#"{{"op":"run","snapshot":{h},"algorithm":"{algorithm}","args":{}}}"#,
+                Json::Obj(entries).to_text()
+            );
+            let reply = s.handle(&request);
+            assert!(
+                !reply.contains("unknown field request.args."),
+                "{algorithm}: Python argument {param:?} is not accepted: {reply}"
+            );
+            checked += 1;
+        }
+    }
+    for name in crate::library::GENERATORS {
+        let params = python_parameters(stubs, name)
+            .unwrap_or_else(|| panic!("{name} is not in the Python stubs"));
+        let Json::Obj(given) = parse(generator_args(name)).unwrap() else {
+            panic!()
+        };
+        for param in &params {
+            if given.iter().any(|(k, _)| k == param) {
+                continue;
+            }
+            let mut entries = given.clone();
+            entries.push((param.clone(), Json::Null));
+            let reply = s.handle(&format!(
+                r#"{{"op":"generate","generator":"{name}","args":{}}}"#,
+                Json::Obj(entries).to_text()
+            ));
+            assert!(
+                !reply.contains("unknown field request.args."),
+                "{name}: Python argument {param:?} is not accepted: {reply}"
+            );
+            checked += 1;
+        }
+    }
+    assert!(
+        checked > 150,
+        "only {checked} optional arguments were probed"
+    );
+}
+
 #[test]
 fn every_generator_builds_a_graph() {
     let mut s = Session::new();
-    let args = |name: &str| -> &'static str {
-        match name {
-            "empty_graph" | "star_graph" | "path_graph" => r#"{"n":4}"#,
-            "complete_graph" => r#"{"n":4,"directed":true}"#,
-            "cycle_graph" | "wheel_graph" => r#"{"n":5}"#,
-            "complete_bipartite_graph" => r#"{"n1":2,"n2":3}"#,
-            "complete_multipartite_graph" => r#"{"sizes":[1,2,3]}"#,
-            "turan_graph" => r#"{"n":6,"r":2}"#,
-            "circulant_graph" => r#"{"n":6,"offsets":[1,2]}"#,
-            "grid_2d_graph" => r#"{"m":2,"n":3}"#,
-            "hypercube_graph" | "ladder_graph" | "circular_ladder_graph" | "binomial_tree" => {
-                r#"{"n":3}"#
-            }
-            "barbell_graph" => r#"{"m1":3,"m2":1}"#,
-            "lollipop_graph" => r#"{"m":3,"n":2}"#,
-            "balanced_tree" => r#"{"r":2,"h":2}"#,
-            "full_rary_tree" => r#"{"r":2,"n":7}"#,
-            "karate_club_graph" => r#"{"weighted":true}"#,
-            "caveman_graph" | "connected_caveman_graph" => r#"{"l":2,"k":3}"#,
-            "gnp_random_graph" => r#"{"n":10,"p":0.3,"seed":4}"#,
-            "gnm_random_graph" => r#"{"n":10,"m":15,"directed":true}"#,
-            "barabasi_albert_graph" => r#"{"n":10,"m":2}"#,
-            "powerlaw_cluster_graph" => r#"{"n":10,"m":2,"p":0.3}"#,
-            "watts_strogatz_graph" | "newman_watts_strogatz_graph" => r#"{"n":10,"k":4,"p":0.2}"#,
-            "random_regular_graph" => r#"{"d":3,"n":6}"#,
-            "stochastic_block_model" => r#"{"sizes":[3,3],"p":[[0.9,0.1],[0.1,0.9]]}"#,
-            "planted_partition_graph" => r#"{"l":2,"k":3,"p_in":0.9,"p_out":0.1}"#,
-            "random_geometric_graph" => r#"{"n":10,"radius":0.4}"#,
-            "random_tournament" => r#"{"n":5}"#,
-            "random_labeled_tree" => r#"{"n":6}"#,
-            "havel_hakimi_graph" => r#"{"degrees":[2,2,2]}"#,
-            _ => "{}",
-        }
-    };
     for name in crate::library::GENERATORS {
         let request = format!(
             r#"{{"op":"generate","generator":"{name}","args":{}}}"#,
-            args(name)
+            generator_args(name)
         );
         let created = ok(&mut s, &request);
         assert!(int(created.at("nodes")) > 0, "{name}");

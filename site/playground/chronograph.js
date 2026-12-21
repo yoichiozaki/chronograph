@@ -10,7 +10,8 @@
 // Every operation of docs/wasm.md is available through `call(op, fields)`; the methods below
 // are shorthands. Integers outside Number.MAX_SAFE_INTEGER come back as BigInt and may be
 // passed as BigInt; NaN, infinities and -0 round-trip as numbers; integral numbers are sent as
-// integers unless wrapped with `float(x)`. Failures throw ChronographError.
+// the exact integers they hold unless wrapped with `float(x)`, and the integral floats of change
+// sets come back wrapped, so a diff replays exactly. Failures throw ChronographError.
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
@@ -46,25 +47,38 @@ function floatTag(x) {
 }
 
 /** A number to send as a float even when its value is integral (JavaScript has one number
- * type, so integral numbers are sent as integers): `float(1)` is the float `1.0`. */
+ * type, so integral numbers are sent as integers): `float(1)` is the float `1.0`. Change sets and
+ * conflicts return their integral float values as Float64 too, so that they replay unchanged;
+ * `valueOf()` makes it usable in arithmetic. */
 export class Float64 {
   constructor(value) {
     this.value = Number(value);
+  }
+  valueOf() {
+    return this.value;
+  }
+  toString() {
+    return String(this.value);
   }
 }
 
 /** Shorthand for `new Float64(value)`. */
 export const float = (value) => new Float64(value);
 
-/** Converts a JavaScript value into the protocol's JSON form (BigInt, non-finite numbers, `-0`
- * and Float64 become tags; maps whose only key is a tag name are escaped). */
+/** Converts a JavaScript value into the protocol's JSON form (BigInt, integral numbers outside
+ * the safe range, non-finite numbers, `-0` and Float64 become tags; maps whose only key is a tag
+ * name are escaped). */
 export function encode(value) {
   switch (typeof value) {
     case "bigint":
       return { $int: value.toString() };
     case "number":
       // JSON.stringify would turn -0 into 0, an integer.
-      return Number.isFinite(value) && !Object.is(value, -0) ? value : { $float: floatTag(value) };
+      if (!Number.isFinite(value) || Object.is(value, -0)) return { $float: floatTag(value) };
+      // Beyond the safe range JSON.stringify writes the shortest decimal that reads back as the
+      // same double (1000000000000000128 becomes "1000000000000000100"), which is a different
+      // integer: send the exact integer the number holds instead.
+      return Number.isInteger(value) && !Number.isSafeInteger(value) ? { $int: BigInt(value).toString() } : value;
     case "string":
     case "boolean":
       return value;
@@ -99,7 +113,8 @@ function decodeFloat(tag) {
 }
 
 /** Converts a protocol value (as parsed by JSON.parse) back into JavaScript values, in place:
- * `$int` tags become BigInt, `$float` tags numbers and `$map` escapes plain objects. */
+ * `$int` tags become BigInt, `$float` tags numbers (Float64 when the value is integral, since a
+ * plain number would be sent back as an integer) and `$map` escapes plain objects. */
 export function decode(value) {
   if (Array.isArray(value)) {
     for (let i = 0; i < value.length; i++) value[i] = decode(value[i]);
@@ -108,7 +123,10 @@ export function decode(value) {
   if (value === null || typeof value !== "object") return value;
   const only = soleKey(value);
   if (only === "$int") return BigInt(value.$int);
-  if (only === "$float") return decodeFloat(value.$float);
+  if (only === "$float") {
+    const x = decodeFloat(value.$float);
+    return Number.isInteger(x) && !Object.is(x, -0) ? new Float64(x) : x;
+  }
   const target = only === "$map" ? value.$map : value;
   for (const key of Object.keys(target)) target[key] = decode(target[key]);
   return target;
@@ -126,6 +144,9 @@ export class Chronograph {
 
   /** Sends one request and returns its decoded result, or throws ChronographError. */
   call(op, fields = {}) {
+    if (fields !== null && Object.hasOwn(fields, "op")) {
+      throw new TypeError(`the fields of a request must not contain "op" (the operation is ${JSON.stringify(op)})`);
+    }
     const bytes = this.#encoder.encode(JSON.stringify(encode({ ...fields, op })));
     const wasm = this.#exports;
     const input = wasm.cg_input(bytes.length) >>> 0;
@@ -141,8 +162,10 @@ export class Chronograph {
   version() {
     return this.call("version");
   }
-  create({ directed = true, multigraph = false, edits = [], message = "", timestamp } = {}) {
-    return this.call("create", { directed, multigraph, edits, message, timestamp });
+  /** `create(options)` sends `options` unchanged, so that a misspelled field is reported like
+   * any unknown field; omitted fields take the protocol's defaults. */
+  create(options = {}) {
+    return this.call("create", options);
   }
   commit(parent, edits = [], message = "", timestamp) {
     return this.call("commit", { parent, edits, message, timestamp });

@@ -13,7 +13,7 @@
 //! | [`GpuGraph::bfs_levels`] | `algorithms::single_source_shortest_path_length(s, source, false, None)` | exact |
 //! | [`GpuGraph::shortest_path_lengths`] | `algorithms::single_source_shortest_path_length(s, source, true, None)` | exact (32-bit bound checked) |
 //! | [`GpuGraph::connected_components`] | `algorithms::connected_components` / `weakly_connected_components` | exact |
-//! | [`GpuGraph::pagerank`] | `pagerank` | `f32` arithmetic |
+//! | [`GpuGraph::pagerank`] | `pagerank` | `f32` arithmetic, exact incoming sums |
 //!
 //! The same methods on [`Gpu`] upload and run in one call. Undirected graphs use both
 //! directions of every edge, directed graphs their arcs (both directions for weak components).
@@ -683,11 +683,12 @@ impl GpuGraph<'_> {
     }
 
     /// PageRank with the definition and stopping rule of `chronograph_core::pagerank`, computed
-    /// in `f32` and summing in the same order: scores agree with the CPU's `f64` scores to about
-    /// `1e-6` in L1 (measured in the tests and the benchmark), so tolerances below about
-    /// `1e-6` are not reached and the iterations then run to `max_iterations` (`converged` is
-    /// false) unless `f32` reaches an exact fixed point. Same argument checks as the CPU
-    /// function.
+    /// in `f32`, except that each vertex sums its incoming contributions exactly (in 64-bit fixed
+    /// point), so the accuracy does not degrade with the in-degree. The tests require scores
+    /// within `1e-5` in L1 of the CPU's `f64` scores and observe about `2e-7` on random graphs
+    /// and `4e-8` on a 20,000-arc star. Tolerances below about `1e-6` are therefore not reached,
+    /// and the iterations then run to `max_iterations` (`converged` is false) unless `f32`
+    /// reaches an exact fixed point. Same argument checks as the CPU function.
     pub fn pagerank(&self, options: PageRankOptions) -> Result<GpuPageRank> {
         let gpu = self.gpu;
         let d = options.damping;

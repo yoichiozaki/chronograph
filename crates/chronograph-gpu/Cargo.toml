@@ -22,6 +22,16 @@ wgpu = { version = "=31.0.1", default-features = false, features = ["std", "wgsl
 pollster = "=1.0.3"
 bytemuck = { version = "=1.25.2", features = ["derive"] }
 
+# Runs the unit tests of the benchmark's argument checks and graph generator with `cargo test`.
+[[example]]
+name = "gpu_bench"
+test = true
+
+# A custom harness that reports the kernel tests as ignored, not passed, without an adapter.
+[[test]]
+name = "gpu"
+harness = false
+
 # Mirrors [workspace.lints] of the root workspace.
 [lints.rust]
 unsafe_code = "deny"

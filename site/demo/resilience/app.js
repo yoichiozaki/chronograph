@@ -100,7 +100,13 @@
   // Hash routes: #risk, #events/<id>, #history/<quarter index>, #plan, #plan/<project>, #engine.
   function route(hash) {
     const [tab, arg] = hash.replace(/^#/, "").split("/");
-    if (tab === "events" && arg != null && eventById.has(Number(arg))) S.event = Number(arg);
+    if (tab === "events" && arg != null && eventById.has(Number(arg))) {
+      S.event = Number(arg);
+      // A link to an event shows that event: drop the filters that would hide it.
+      const e = eventById.get(S.event);
+      if (!passesKind(e)) S.kind = "all";
+      if (!passesLoss(e)) S.lossOnly = false;
+    }
     if (tab === "history" && arg != null && D.quarters[Number(arg)]) S.quarter = Number(arg);
     if (tab === "plan") S.project = arg && D.plan.projects.some((p) => p.id === arg) ? arg : null;
     show(["risk", "events", "history", "plan", "engine"].includes(tab) ? tab : "risk");
@@ -604,14 +610,20 @@
 
   // ------------------------------------------------------------------ Events
 
+  const passesKind = (e) => S.kind === "all" || e.kind === S.kind;
+  const passesLoss = (e) => !S.lossOnly || e.unserved > 0;
+
   function filteredEvents() {
-    let list = events.filter((e) => (S.kind === "all" || e.kind === S.kind) && (!S.lossOnly || e.unserved > 0));
+    const list = events.filter((e) => passesKind(e) && passesLoss(e));
     const by = { loss: (a, b) => b.unserved - a.unserved || a.id - b.id, severity: (a, b) => b.severity - a.severity || a.id - b.id, id: (a, b) => a.id - b.id, gain: (a, b) => b.unserved - b.after - (a.unserved - a.after) || a.id - b.id };
     return list.sort(by[S.sort]);
   }
 
   function renderEvents() {
     const list = filteredEvents();
+    // The details, the map and the URL show a listed event: keep the selection while the filters
+    // keep it, otherwise select the first listed event, or none when no event passes the filters.
+    if (!list.some((e) => e.id === S.event)) S.event = list.length ? list[0].id : null;
     const maxLoss = Math.max(1, ...list.map((e) => e.unserved));
     const kindButtons = ["all", ...KINDS]
       .map((k) => `<button data-kind="${k}" aria-pressed="${S.kind === k}">${k === "all" ? "All" : KIND_LABEL[k]}</button>`)
@@ -656,17 +668,27 @@
     });
     const active = box.querySelector(".active");
     if (active) active.scrollIntoView({ block: "nearest" });
-    selectEvent(S.event, false);
+    if (S.event == null) showNoEvent();
+    else selectEvent(S.event);
   }
 
-  function selectEvent(id, updateHash = true) {
+  // No event passes the filters: nothing is selected, so no details or overlay are shown.
+  function showNoEvent() {
+    history.replaceState(null, "", "#events");
+    $("event-detail").innerHTML = `<div class="box"><h2>No event passes these filters</h2>
+      <p class="muted small">Choose another hazard${S.lossOnly ? " or turn off “with loss only”" : ""} to replay an event.</p></div>`;
+    map.reset();
+    map.legend([]);
+  }
+
+  function selectEvent(id) {
     S.event = id;
     for (const r of document.querySelectorAll("#event-list [data-event]")) {
       const on = Number(r.dataset.event) === id;
       r.classList.toggle("active", on);
       r.setAttribute("aria-selected", String(on));
     }
-    if (updateHash) history.replaceState(null, "", `#events/${id}`);
+    history.replaceState(null, "", `#events/${id}`);
     const e = eventById.get(id);
     const det = D.events.details[String(id)];
     const N = D.network, base = N.kpi;

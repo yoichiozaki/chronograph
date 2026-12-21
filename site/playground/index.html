@@ -20,8 +20,9 @@
       <h1>Playground</h1>
       <p>The real Chronograph engine, compiled to WebAssembly, running in this tab: nothing is sent to
         a server. Edit a graph, commit versions, branch and merge, scrub through history, compare
-        versions, run graph queries and any of the library's algorithms, and watch an incremental
-        index follow your commits.</p>
+        versions, run graph queries and the
+        <a href="../docs/wasm.html#algorithms-and-generators">algorithms of the WebAssembly build</a>
+        (a subset of the library), and watch an incremental index follow your commits.</p>
     </div>
     <div class="pg-toolbar">
       <label>Start from <select id="sample"></select></label>
@@ -98,7 +99,12 @@
         </form>
         <form id="form-attr" class="pg-form">
           <h3>Attribute</h3>
-          <label>Node ID, or edge as <code>u -&gt; v</code> <input name="element" required></label>
+          <div class="row pg-choice" role="radiogroup" aria-label="Attribute of">
+            <label><input type="radio" name="kind" value="node" checked> of a node</label>
+            <label><input type="radio" name="kind" value="edge"> of an edge</label>
+          </div>
+          <label data-kind="node">Node ID <input name="node"></label>
+          <div class="row" data-kind="edge" hidden><label>From <input name="u"></label><label>To <input name="v"></label></div>
           <div class="row"><label>Key <input name="key" required></label><label>Value (JSON) <input name="value" placeholder='"blue"'></label></div>
           <div class="row"><button name="set">Set</button><button name="remove" class="danger">Remove</button></div>
         </form>
@@ -157,6 +163,8 @@
 </main>
 <footer class="foot">Chronograph Playground · the engine is <code>crates/chronograph-wasm</code> compiled to WebAssembly
   (no server, no telemetry). API: <a href="../docs/wasm.html">WebAssembly API</a>. Source:
-  <a href="https://github.com/yoichiozaki/chronograph/tree/main/site/playground">site/playground</a>.</footer>
+  <a href="https://github.com/yoichiozaki/chronograph/tree/main/site/playground">site/playground</a>.
+  License: MIT OR Apache-2.0 (<a href="LICENSE-MIT">LICENSE-MIT</a>, <a href="LICENSE-APACHE">LICENSE-APACHE</a>);
+  the engine links the Rust standard library: <a href="THIRD-PARTY-NOTICES.txt">third-party notices</a>.</footer>
 </body>
 </html>

@@ -30,7 +30,7 @@ let ranks = graph.pagerank(PageRankOptions::default().with_tolerance(1e-6))?;
 | `bfs_levels(source)` | `algorithms::single_source_shortest_path_length(s, source, false, None)` | exact hop counts |
 | `shortest_path_lengths(source)` | `algorithms::single_source_shortest_path_length(s, source, true, None)` | exact integer distances |
 | `connected_components()` | `algorithms::connected_components` (undirected) or `weakly_connected_components` (directed) | exact, same order |
-| `pagerank(options)` | `pagerank(s, options)` | `f32`: L1 within about `1e-6` of the CPU's `f64` scores |
+| `pagerank(options)` | `pagerank(s, options)` | `f32` with exact incoming sums: L1 within `1e-5` of the CPU's `f64` scores in the tests (observed about `2e-7`) |
 
 `Gpu` has the same four methods taking a snapshot, for one-off calls that upload and run at
 once. Methods return `GpuError::Core` with the CPU library's errors (`NodeNotFound`,
@@ -50,10 +50,17 @@ once. Methods return `GpuError::Core` with the CPU library's errors (`NodeNotFou
   components.
 - **PageRank** follows the CPU definition (LDBC Graphalytics: uniform start, teleport, dangling
   mass spread evenly) and its stopping rule (`max_iterations`, or an L1 change at most
-  `tolerance`), pulling over incoming arcs in ID order like the CPU, in four passes per
-  iteration (contributions, dangling total, new ranks, L1 change) with workgroup tree
-  reductions. Scores are `f32`: tolerances below about `1e-6` are not reached, so the run then
-  ends at `max_iterations` with `converged == false` (or earlier, at an exact `f32` fixed point).
+  `tolerance`), pulling over incoming arcs, in four passes per iteration (contributions,
+  dangling total, new ranks, L1 change) with workgroup tree reductions. Ranks and
+  contributions are `f32`, but each vertex sums its incoming contributions in 64-bit fixed point
+  (60 fractional bits): integer addition is exact and order-independent on every backend, so a
+  hub with thousands of incoming arcs is as accurate as any other vertex (a sequential `f32` sum
+  would drift by about `n · 2^-24` of its value over `n` arcs; terms below `2^-61` round to
+  zero). The tests require an L1 difference of at most `1e-5` from the CPU's `f64` scores and
+  observe about `2e-7` on random graphs of up to 1,500 nodes and `4e-8` on a 20,000-node star
+  whose hub receives every arc, after 1 to 40 iterations. Tolerances below about `1e-6` are not
+  reached, so the run then ends at `max_iterations` with `converged == false` (or earlier, at an
+  exact `f32` fixed point).
 
 Graphs upload the snapshot's cached compressed adjacency
 ([`algorithms::compressed_adjacency`](library.md#compressed-adjacency-rust)), the same arrays the
@@ -65,46 +72,62 @@ grid width).
 ## Performance
 
 `cargo run --release --locked --manifest-path crates/chronograph-gpu/Cargo.toml --target-dir
-target --example gpu_bench -- [nodes] [arcs]` builds a random directed graph (weights 1–100),
-checks every GPU result against the CPU and prints the best of three runs. Measured
-2026-12-21 on an NVIDIA GeForce GTX 1650 (4 GiB, Vulkan, driver 610.88) against one core of an
-Intel Core i7-12700K (the CPU functions are single-threaded), Windows 11, Rust 1.100.1
-(`x86_64-pc-windows-gnu`), release build. "GPU" runs on an uploaded graph; "one-shot" also copies
-the adjacency each time; both start from the cached compressed adjacency (374.8 ms to build
-once for the large graph, shared with the CPU functions).
+target --example gpu_bench -- [nodes] [arcs]` builds a random directed graph (weights 1–100;
+1,000,000 nodes and five arcs per node by default, arcs between distinct nodes and never
+repeated, so at most `nodes × (nodes − 1)`: larger requests are rejected before any work) and
+prints the best of three runs of each kernel. Every run is checked outside its timed region
+before its time counts: each CPU run must repeat the first, the reference; every GPU result (an
+untimed warm-up, the three runs on the uploaded graph and the three one-shot runs) must equal it
+— for PageRank: the same node IDs in order, finite scores and an L1 difference of at most `1e-5`,
+the largest of which is printed. An error or a mismatch prints no time and ends the program with
+exit status 1, which fails the CI step that runs it.
+
+Measured 2026-12-22 on an NVIDIA GeForce GTX 1650 (4 GiB, Vulkan, driver 610.88) against one
+core of an Intel Core i7-12700K (the CPU functions are single-threaded), Windows 11, Rust 1.100.1
+(`x86_64-pc-windows-gnu`), release build, while other builds shared the machine: a second run a
+minute later gave CPU times within 25% and GPU times within 10% of these. "GPU" runs on an
+uploaded graph; "one-shot" also copies the adjacency each time; both start from the cached
+compressed adjacency (176.4 ms to build once for the large graph, shared with the CPU functions).
 
 1,000,000 nodes, 5,000,000 arcs:
 
 | Kernel | CPU ms | GPU ms | one-shot ms | Speedup | Check |
 |---|---:|---:|---:|---:|---|
-| BFS levels | 415.2 | 42.1 | 71.8 | 9.9× | equal |
-| shortest paths | 1347.5 | 108.4 | 171.1 | 12.4× | equal |
-| weak components | 524.4 | 72.1 | 156.2 | 7.3× | equal |
-| PageRank, 30 iterations | 4863.4 | 186.7 | 225.1 | 26.0× | L1 difference 3.13e-7 |
+| BFS levels | 198.7 | 30.1 | 35.1 | 6.6× | equal |
+| shortest paths | 885.2 | 51.5 | 78.9 | 17.2× | equal |
+| weak components | 147.0 | 56.3 | 106.0 | 2.6× | equal |
+| PageRank, 30 iterations | 968.3 | 156.1 | 176.4 | 6.2× | L1 difference at most 3.11e-7 |
 
 20,000 nodes, 100,000 arcs:
 
 | Kernel | CPU ms | GPU ms | one-shot ms | Speedup | Check |
 |---|---:|---:|---:|---:|---|
-| BFS levels | 2.3 | 2.3 | 2.3 | 1.0× | equal |
-| shortest paths | 6.3 | 6.6 | 6.5 | 0.97× | equal |
-| weak components | 1.8 | 1.5 | 2.3 | 1.2× | equal |
-| PageRank, 30 iterations | 22.7 | 32.8 | 34.4 | 0.69× | L1 difference 2.69e-7 |
+| BFS levels | 1.3 | 1.4 | 1.4 | 0.98× | equal |
+| shortest paths | 3.6 | 2.3 | 2.6 | 1.6× | equal |
+| weak components | 1.0 | 0.8 | 1.3 | 1.2× | equal |
+| PageRank, 30 iterations | 6.5 | 2.8 | 3.9 | 2.3× | L1 difference at most 2.64e-7 |
 
 Every round ends with a one-word read-back (to test convergence), which costs about a
-millisecond on this machine: small graphs do not benefit, large ones do. The CPU numbers include
-building the functions' `BTreeMap` results; the GPU returns vectors in ID order.
+millisecond on this machine: small graphs gain little, large ones more. The CPU numbers include
+building the functions' `BTreeMap` results; the GPU returns vectors in ID order. (An earlier run
+on 2026-12-21, before every run was checked and before PageRank summed its incoming
+contributions exactly, measured 7.3–26×; its CPU times were up to five times longer than in this
+run, with the same machine and the same core code.)
 
 ## Testing and portability
 
 `cargo test --locked --manifest-path crates/chronograph-gpu/Cargo.toml --target-dir target`
 compares every kernel with the CPU library on random directed and undirected graphs with
 isolated nodes, self-loops, zero weights and several components (1 to 20,000 nodes), at the
-default grid width and with two-dimensional grids, plus the error cases. Without an adapter the
-tests are skipped; `CHRONOGRAPH_REQUIRE_GPU=1` makes a missing adapter a failure. They passed on
-the GTX 1650 above through both Vulkan and DirectX 12 (`WGPU_BACKEND=dx12`), and the CI job
-"GPU kernels on software Vulkan (Mesa lavapipe)" runs them with an adapter required. The quick
-verification profile runs them on whatever adapter the machine has.
+default grid width and with two-dimensional grids, plus the error cases, and runs the unit tests
+of the crate and of the benchmark's checks. The seven kernel tests (`tests/gpu.rs`) use a small
+custom harness so that the result says what ran: with an adapter it prints the adapter (name,
+backend, device type, driver) and runs them; without one it reports them as ignored (`0 passed;
+0 failed; 7 ignored`), never as passed, and succeeds, unless `CHRONOGRAPH_REQUIRE_GPU=1` makes
+that a failure; any other error opening the device fails them all. They passed on the GTX 1650
+above through both Vulkan and DirectX 12 (`WGPU_BACKEND=dx12`), and the CI job "GPU kernels on
+software Vulkan (Mesa lavapipe)" runs them with an adapter required. The quick verification
+profile runs them on whatever adapter the machine has.
 
 ## Dependencies
 

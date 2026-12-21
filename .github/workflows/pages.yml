@@ -44,6 +44,7 @@ jobs:
           node tests/wasm/smoke.mjs
       - name: Demo data from the real library, then the site
         run: |
+          .site-venv/bin/python tests/site/test_build_site.py
           .site-venv/bin/python scripts/demo_data.py build/site/demo/data.json
           .site-venv/bin/python scripts/resilience_data.py build/site/demo/resilience/data.json
           .site-venv/bin/python scripts/build_site.py --out build/site

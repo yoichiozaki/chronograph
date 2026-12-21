@@ -32,23 +32,36 @@ cg.query(v2.snapshot, "MATCH (a)-[r]->(b) RETURN id(a), weight(r)").rows; // [["
 rustup target add wasm32-unknown-unknown
 cargo build --locked --profile wasm --target wasm32-unknown-unknown -p chronograph-wasm
 # -> target/wasm32-unknown-unknown/wasm/chronograph_wasm.wasm
-node tests/wasm/smoke.mjs   # checks the module through the JavaScript wrapper
+node tests/wasm/smoke.mjs   # checks the module through the JavaScript wrapper, then the Playground's value handling
 ```
 
 The `wasm` profile is the release profile without debug information, with symbols stripped and
 whole-program LTO. The wrapper, [`site/playground/chronograph.js`](../site/playground/chronograph.js),
 is a dependency-free ES module (MIT OR Apache-2.0): `load(source)` accepts a URL, a `Response`, bytes
 or a compiled `WebAssembly.Module` and returns a `Chronograph` object whose `call(op, fields)` sends
-one request. Shorthands: `version()`, `create({...})`, `commit(parent, edits, message, timestamp)`,
-`merge(ours, theirs, message, timestamp)`, `diff(old, new)`, `content(snapshot)`,
-`history(snapshot)`, `query(snapshot, text, params)`, `run(snapshot, algorithm, args)` and
-`release(snapshots, indexes)`. In Node.js: `load(await readFile("chronograph_wasm.wasm"))`.
+one request (`fields` must not contain `op`). Shorthands: `version()`, `create({...})` (the options
+are sent as they are, so a misspelled one is a `RequestError` like in `call`), `commit(parent,
+edits, message, timestamp)`, `merge(ours, theirs, message, timestamp)`, `diff(old, new)`,
+`content(snapshot)`, `history(snapshot)`, `query(snapshot, text, params)`, `run(snapshot,
+algorithm, args)` and `release(snapshots, indexes)`. In Node.js:
+`load(await readFile("chronograph_wasm.wasm"))`.
 
 The raw ABI, for hosts without the wrapper: the module exports `memory` and three functions.
 `cg_input(len)` reserves `len` bytes and returns their address; the host writes a UTF-8 request
 there; `cg_call(len)` handles it and returns the response length; `cg_output()` returns the
 response address. Re-read `memory.buffer` after every call, because handling a request may grow
 the memory.
+
+Licenses: the module and the wrapper are part of Chronograph (MIT OR Apache-2.0). The module has
+no dependencies of its own but statically links the Rust standard library of
+`wasm32-unknown-unknown` (core, alloc, std, panic_abort and compiler_builtins with its libm math
+code) and the two crates that library uses there, dlmalloc and hashbrown. The site build
+(`scripts/build_site.py`) puts `LICENSE-MIT`, `LICENSE-APACHE` and the module's own
+`THIRD-PARTY-NOTICES.txt` with these components' notices next to `chronograph.wasm` and
+`chronograph.js` in the Playground
+([notices](https://yoichiozaki.github.io/chronograph/playground/THIRD-PARTY-NOTICES.txt)); keep the
+three files with the pair when you redistribute it. The build stops when the module names a
+crates.io crate whose notice it does not have.
 
 ## Protocol
 
@@ -59,8 +72,10 @@ fields, unknown operations and mistyped values are errors (`RequestError`), neve
 rejected request changes nothing.
 
 **Handles.** Snapshots and incremental indexes live in the module and are addressed by integer
-handles. Handles are never reused, so a released or unknown handle is a `HandleError`. Release
-handles you no longer need with `release`; `handles` reports how many are alive.
+handles (numbers, or `$int` tags like any integer). Handles are never reused, so a released or
+unknown handle is a `HandleError`. Release handles you no longer need with `release`, which checks
+its whole request first: every entry must be a live handle of the listed kind (`snapshots` or
+`indexes`), listed once, or nothing is released; `handles` reports how many are alive.
 
 **Values.** Requests and responses are standard JSON with three tagged forms, each an object with
 exactly one key, that keep values exact where JSON or JavaScript cannot:
@@ -68,12 +83,18 @@ exactly one key, that keep values exact where JSON or JavaScript cannot:
 | Form | Meaning |
 |---|---|
 | `{"$int": "<decimal>"}` | an integer outside ±(2^53 − 1) (JavaScript's safe range), for example a `u64` weight or a distance; accepted on input for any integer |
-| `{"$float": "NaN" \| "inf" \| "-inf" \| "0x<16 hex digits>"}` | a non-finite float; the hex form carries exact IEEE 754 bits (output: NaNs with a nonstandard payload; input: any float) |
-| `{"$map": {...}}` | an attribute map whose only key is itself one of the three tag names |
+| `{"$float": "NaN" \| "inf" \| "-inf" \| "0x<16 hex digits>"}` | a non-finite float; the hex form carries exact IEEE 754 bits (output: NaNs with a nonstandard payload, and integral floats in change sets and conflicts; input: any float) |
+| `{"$map": {...}}` | an object whose only key is itself one of the three tag names: an attribute map at any depth, the `attrs` of an edit, query `params`, a map keyed by node IDs (`personalization`, `node_labels`) or an `args` object; the wrapper escapes every such object |
 
-The wrapper converts `$int` to `BigInt` and `$float` to numbers, and encodes `BigInt`,
-non-finite numbers and `-0` the same way. JavaScript has one number type, so integral numbers are
-sent as integers: wrap a value with `float(x)` to store an attribute as the float `x.0`.
+The wrapper converts `$int` to `BigInt` and `$float` to numbers (integral ones to `Float64`, see
+change sets below), and encodes `BigInt`, non-finite numbers and `-0` the same way. JavaScript has
+one number type, so integral numbers are sent as integers: wrap a value with `float(x)` to store
+an attribute as the float `x.0`. An integral number outside the safe range is sent as `$int` with
+the exact integer it holds (never its shortest decimal form, which names a different integer);
+such numbers are often already rounded (`Number("9007199254740993")` is 2^53), so pass exact
+integers as `BigInt`. Float fields accept integers of any size and convert them to the nearest
+float; distance bounds (`cutoff`, `radius`) accept every unsigned 128-bit integer, like the
+distances they bound.
 Integer literals stay integers and literals with a fraction or exponent are floats, so `3.0` is
 not a valid weight. Attribute values follow [the core rules](semantics.md#attributes): `null`
 only inside lists and maps, nesting at most 32 levels; integers are signed 64-bit.
@@ -94,7 +115,12 @@ a UTF-16 offset (a JavaScript string index).
 ## Operations
 
 Snapshot results are summaries: `{snapshot, version, parent, depth, message, timestamp, directed,
-multigraph, nodes, edges, digest}` (`digest` is the hex content digest).
+multigraph, nodes, edges, digest}` (`digest` is the hex content digest). The digest of a new
+snapshot costs one pass over all its nodes, edges and attributes (then it is cached), so every
+operation that returns a snapshot also takes `"digest": false`, which skips it (`digest` is
+`null`; `info` computes it when needed), for example
+`cg.call("commit", { parent, edits, digest: false })` before moving an index along a large
+graph. A commit without edits reports its parent's digest, as the content is the same.
 
 | `op` | Fields | Result |
 |---|---|---|
@@ -149,16 +175,21 @@ commit; if one fails, the error names its `index` and nothing is committed:
 **Change sets** (`diff` results, `apply_diff` and `amend` input):
 `{added_nodes, removed_nodes, added_edges: [[u, v, w]], removed_edges, weight_changes: [[u, v,
 old, new]], node_attr_changes: [[node, key, old, new]], edge_attr_changes: [[u, v, key, old,
-new]]}`, with `null` for "not set"; missing lists are empty.
+new]]}`, with `null` for "not set"; missing lists are empty. A change set replays exactly: its
+integral float values (at any depth) are `$float` tags, which the wrapper returns as `Float64`
+objects (usable in arithmetic through `valueOf()`) and sends back as floats, so the float `1.0`
+never becomes the integer `1`. Conflict details (`base`, `ours`, `theirs`) use the same form;
+everywhere else integral floats are plain numbers.
 
 ## Algorithms and generators
 
 `run` exposes 162 functions of the [algorithm library](library.md) with the argument names and
-defaults of the Python bindings (`version` lists them): centralities and PageRank, components and
-structure, communities (Louvain, Leiden, label propagation, Girvan–Newman, …), clustering and
-cores, cliques, coloring and covers, shortest paths (integer weights, or Dijkstra and
-Bellman–Ford on an attribute), distances, traversals and random walks, cycles and DAGs, flows and
-cuts, spanning trees, matchings and tours, spectral measures, statistics and link prediction,
+defaults of the Python bindings (`version` lists the names, not their signatures; the
+[Python API](python-api.md) and its stubs give the arguments): centralities and PageRank,
+components and structure, communities (Louvain, Leiden, label propagation, Girvan–Newman, …),
+clustering and cores, cliques, coloring and covers, shortest paths (integer weights, or Dijkstra
+and Bellman–Ford on an attribute), distances, traversals and random walks, cycles and DAGs, flows
+and cuts, spanning trees, matchings and tours, spectral measures, statistics and link prediction,
 isomorphism and hashing, time-respecting paths, the layouts, and the operators that build a new
 graph (`subgraph`, `ego_graph`, `complement`, `reverse`, `line_graph`, `transitive_closure`,
 `transitive_reduction`). Required arguments:
@@ -167,7 +198,8 @@ graph (`subgraph`, `ego_graph`, `complement`, `reverse`, `line_graph`, `transiti
 |---|---|
 | `shortest_path`, `shortest_path_length`, `all_shortest_paths`, `bidirectional_dijkstra`, `has_path`, `dijkstra_path`, `dijkstra_path_length`, `bellman_ford_path` | `source`, `target` |
 | `k_shortest_paths` | `source`, `target`, `k` |
-| `single_source_shortest_path_length`, `bfs`, `dfs`, `bfs_edges` | `source` |
+| `bfs`, `dfs`, `bfs_edges` | `source` |
+| `single_source_shortest_path_length` | `node` |
 | `bfs_layers` | `sources` |
 | `descendants`, `ancestors` | `node` |
 | `dominator_tree` | `root` |
@@ -185,10 +217,19 @@ graph (`subgraph`, `ego_graph`, `complement`, `reverse`, `line_graph`, `transiti
 | `subgraph` | `nodes` |
 | `ego_graph` | `n` |
 
+Every optional Python argument is accepted under its Python name (for example `nstart` and
+`dangling` of `personalized_pagerank`, the sampled `k` and `seed` of `betweenness_centrality`,
+`v` of `eccentricity`), and the native test suite checks this against the Python stubs. The
+differences are structural: the graph argument is the request's `snapshot`;
+`is_isomorphic` takes the second graph as the snapshot handle `other` (Python's `b`);
 `kernighan_lin_bisection` takes the optional initial `side` (one half) instead of Python's
-`partition` pair. `generate` builds the 38 graphs of the generator module (`karate_club_graph`,
-`barabasi_albert_graph`, `stochastic_block_model`, …) with the Python argument names; generated
-graphs are root snapshots of new lineages.
+`partition` pair; `generate`'s `complete_multipartite_graph` takes the list `sizes` instead of
+Python's positional sizes. `transitive_closure` takes `reflexive` as in Python: `false` by
+default (self-loops at the nodes on cycles), `true` (at every node) or `null` (none); it is the
+one argument where an explicit `null` differs from a missing field (elsewhere `null` counts as
+absent). `generate` builds the 38 graphs of the generator module (`karate_club_graph`,
+`barabasi_albert_graph`, `stochastic_block_model`, `havel_hakimi_graph` with `degree_sequence`,
+…) with the Python argument names; generated graphs are root snapshots of new lineages.
 
 ## Limits
 

@@ -3,7 +3,7 @@
 
 use std::cell::RefCell;
 
-use crate::convert::{ApiError, read_float, read_int};
+use crate::convert::{ApiError, dict, read_float, read_int, read_u128};
 use crate::json::Json;
 
 pub(crate) struct Args<'a> {
@@ -20,16 +20,17 @@ fn mistyped(field: &str, expected: &str, got: &Json) -> ApiError {
 }
 
 impl<'a> Args<'a> {
-    /// The fields of `j`, which must be an object; `what` names it in error messages.
+    /// The fields of `j`, which must be an object (or its `$map` escape, see [`dict`]); `what`
+    /// names it in error messages.
     pub(crate) fn new(j: &'a Json, what: impl Into<String>) -> Result<Self, ApiError> {
         let what = what.into();
-        match j {
-            Json::Obj(entries) => Ok(Args {
+        match dict(j) {
+            Some(entries) => Ok(Args {
                 what,
                 entries,
                 used: RefCell::new(vec![false; entries.len()]),
             }),
-            other => Err(mistyped(&what, "an object", other)),
+            None => Err(mistyped(&what, "an object", j)),
         }
     }
 
@@ -80,11 +81,18 @@ impl<'a> Args<'a> {
         }
     }
 
-    pub(crate) fn opt_bool(&self, key: &str) -> Result<Option<bool>, ApiError> {
-        match self.opt(key) {
-            None => Ok(None),
-            Some(Json::Bool(b)) => Ok(Some(*b)),
-            Some(other) => Err(mistyped(&self.field(key), "a boolean", other)),
+    /// A Python `bool | None` argument whose default is not `None`: a missing field is
+    /// `default`, while an explicit `null` is `None` (unlike every other field, where `null`
+    /// counts as absent).
+    pub(crate) fn nullable_bool(&self, key: &str, default: bool) -> Result<Option<bool>, ApiError> {
+        let Some(i) = self.entries.iter().position(|(k, _)| k == key) else {
+            return Ok(Some(default));
+        };
+        self.used.borrow_mut()[i] = true;
+        match &self.entries[i].1 {
+            Json::Null => Ok(None),
+            Json::Bool(b) => Ok(Some(*b)),
+            other => Err(mistyped(&self.field(key), "a boolean or null", other)),
         }
     }
 
@@ -156,7 +164,9 @@ impl<'a> Args<'a> {
     }
 
     pub(crate) fn opt_u128(&self, key: &str) -> Result<Option<u128>, ApiError> {
-        self.opt_int(key, "a nonnegative integer")
+        self.opt(key)
+            .map(|j| read_u128(j, &self.field(key)))
+            .transpose()
     }
 
     pub(crate) fn u128_or(&self, key: &str, default: u128) -> Result<u128, ApiError> {
@@ -237,14 +247,36 @@ impl<'a> Args<'a> {
             return Ok(None);
         };
         let field = self.field(key);
-        match j {
-            Json::Obj(entries) => entries
+        match dict(j) {
+            Some(entries) => entries
                 .iter()
                 .map(|(k, v)| Ok((k.as_str(), read_float(v, &field)?)))
                 .collect::<Result<Vec<_>, _>>()
                 .map(Some),
-            other => Err(mistyped(&field, "an object of numbers", other)),
+            None => Err(mistyped(&field, "an object of numbers", j)),
         }
+    }
+
+    /// An object mapping node IDs to strings.
+    pub(crate) fn opt_labels(
+        &self,
+        key: &str,
+    ) -> Result<Option<Vec<(&'a str, &'a str)>>, ApiError> {
+        let Some(j) = self.opt(key) else {
+            return Ok(None);
+        };
+        let field = self.field(key);
+        let Some(entries) = dict(j) else {
+            return Err(mistyped(&field, "an object of strings", j));
+        };
+        entries
+            .iter()
+            .map(|(k, v)| match v {
+                Json::Str(label) => Ok((k.as_str(), label.as_str())),
+                other => Err(mistyped(&format!("{field}.{k}"), "a string", other)),
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some)
     }
 
     /// An array of nonnegative integers.

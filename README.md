@@ -205,9 +205,9 @@ indexes on the same graph size with 30-edit branches: triangles 177–957× and 
 9–19 µs (up to 38,578×), strong components 482–713× for insertions on three workloads and
 2.4–850× for deletions on four — and 0.64–0.89× in the four measured cells where incremental work
 does not pay (cycles closed through much of the graph, a ring cut, a flow connecting previously
-disconnected terminals). The 0.4 [GPU kernels](docs/gpu.md) ran 7.3–26× faster than the CPU
-functions on a 1,000,000-node, 5,000,000-arc graph (GTX 1650 against one i7-12700K core) and
-brought nothing on a 20,000-node graph.
+disconnected terminals). The 0.4 [GPU kernels](docs/gpu.md) ran 2.6–17× faster than the CPU
+functions on a 1,000,000-node, 5,000,000-arc graph (GTX 1650 against one i7-12700K core, every
+run checked against the CPU) and 0.98–2.3× on a 20,000-node graph.
 
 ## Scope and limits
 

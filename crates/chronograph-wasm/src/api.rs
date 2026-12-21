@@ -13,7 +13,7 @@ use chronograph_core::{
 use crate::args::Args;
 use crate::convert::{
     ApiError, attrs_json, base64_decode, base64_encode, diff_json, float, int, read_attrs,
-    read_diff, read_params, uint, value_json,
+    read_diff, read_int, read_params, uint, value_json,
 };
 use crate::json::{self, Json, obj};
 use crate::library;
@@ -30,6 +30,9 @@ enum Index {
 enum Out {
     Value(Json),
     Snapshot(Snapshot),
+    /// A snapshot with the same content as another one (a commit without edits), whose digest is
+    /// therefore the other's, usually already computed.
+    SameContent(Snapshot, Snapshot),
     MaybeSnapshot(Option<Snapshot>),
     Index(Index),
     Release(Vec<u64>, Vec<u64>),
@@ -93,8 +96,27 @@ fn opt_int(x: Option<i64>) -> Json {
     x.map_or(Json::Null, |x| int(i128::from(x)))
 }
 
-/// The metadata of a snapshot (without its handle).
-fn info(s: &Snapshot) -> Vec<(String, Json)> {
+#[cfg(test)]
+thread_local! {
+    /// Content digests computed by this thread's sessions (tests check what skips them).
+    static DIGESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn digests_computed() -> usize {
+    DIGESTS.with(std::cell::Cell::get)
+}
+
+/// The content digest of `s`: one pass over every node, edge and attribute the first time
+/// (cached in the snapshot afterwards).
+fn digest(s: &Snapshot) -> Json {
+    #[cfg(test)]
+    DIGESTS.with(|n| n.set(n.get() + 1));
+    Json::Str(s.content_digest_hex())
+}
+
+/// The metadata of a snapshot (without its handle); `digest` is `null` when it was not asked for.
+fn info(s: &Snapshot, digest: Json) -> Vec<(String, Json)> {
     [
         ("version", Json::Str(s.version_id().to_string())),
         ("parent", opt_str_json(s.parent_id().map(|p| p.to_string()))),
@@ -105,16 +127,16 @@ fn info(s: &Snapshot) -> Vec<(String, Json)> {
         ("multigraph", Json::Bool(s.is_multigraph())),
         ("nodes", uint(s.node_count() as u128)),
         ("edges", uint(s.edge_count() as u128)),
-        ("digest", Json::Str(s.content_digest_hex())),
+        ("digest", digest),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v))
     .collect()
 }
 
-fn summary(handle: u64, s: &Snapshot) -> Json {
+fn summary(handle: u64, s: &Snapshot, digest: Json) -> Json {
     let mut entries = vec![("snapshot".to_string(), uint(u128::from(handle)))];
-    entries.extend(info(s));
+    entries.extend(info(s, digest));
     Json::Obj(entries)
 }
 
@@ -420,15 +442,34 @@ impl Session {
         let a = Args::new(req, "request")?;
         let op = a.str("op")?;
         let out = self.run(op, &a)?;
+        // Snapshot summaries include the content digest unless the request opts out with
+        // `"digest": false` (the field exists only for operations that return snapshots).
+        let with_digest = match out {
+            Out::Snapshot(_) | Out::SameContent(..) | Out::MaybeSnapshot(_) => {
+                a.bool_or("digest", true)?
+            }
+            _ => true,
+        };
         a.finish()?;
-        Ok(self.register(out))
+        Ok(self.register(out, with_digest))
     }
 
-    fn register(&mut self, out: Out) -> Json {
+    fn register(&mut self, out: Out, with_digest: bool) -> Json {
+        let compute = |s: &Snapshot| if with_digest { digest(s) } else { Json::Null };
         match out {
             Out::Value(v) => v,
-            Out::Snapshot(s) => self.add_snapshot(s),
-            Out::MaybeSnapshot(s) => s.map_or(Json::Null, |s| self.add_snapshot(s)),
+            Out::Snapshot(s) => {
+                let d = compute(&s);
+                self.add_snapshot(s, d)
+            }
+            Out::SameContent(s, like) => {
+                let d = compute(&like);
+                self.add_snapshot(s, d)
+            }
+            Out::MaybeSnapshot(s) => s.map_or(Json::Null, |s| {
+                let d = compute(&s);
+                self.add_snapshot(s, d)
+            }),
             Out::Index(index) => {
                 self.next += 1;
                 let summary = index_summary(self.next, &index);
@@ -448,9 +489,9 @@ impl Session {
         }
     }
 
-    fn add_snapshot(&mut self, s: Snapshot) -> Json {
+    fn add_snapshot(&mut self, s: Snapshot, digest: Json) -> Json {
         self.next += 1;
-        let summary = summary(self.next, &s);
+        let summary = summary(self.next, &s, digest);
         self.snapshots.insert(self.next, s);
         summary
     }
@@ -470,18 +511,35 @@ impl Session {
             .ok_or_else(|| handle_error(a.field(key), Some(h)))
     }
 
-    fn handles(a: &Args, key: &str) -> Result<Vec<u64>, ApiError> {
+    /// A list of handles to release, each a handle number (plain or `$int`), live in `live`,
+    /// listed once. Checked completely before anything is released, so a release either frees
+    /// every listed handle or fails with a `HandleError` naming the first bad entry.
+    fn handles(a: &Args, key: &str, live: impl Fn(u64) -> bool) -> Result<Vec<u64>, ApiError> {
         let Some(j) = a.opt(key) else {
             return Ok(Vec::new());
         };
         let Json::Arr(items) = j else {
             return Err(handle_error(a.field(key), None));
         };
+        let mut seen = std::collections::BTreeSet::new();
         items
             .iter()
-            .map(|x| match x {
-                Json::Int(i) => u64::try_from(*i).map_err(|_| handle_error(a.field(key), None)),
-                _ => Err(handle_error(a.field(key), None)),
+            .enumerate()
+            .map(|(i, x)| {
+                let field = format!("{}[{i}]", a.field(key));
+                let h = read_int(x, &field)
+                    .ok()
+                    .and_then(|h| u64::try_from(h).ok())
+                    .ok_or_else(|| handle_error(field.clone(), None))?;
+                if !live(h) {
+                    return Err(handle_error(field, Some(h)));
+                }
+                if !seen.insert(h) {
+                    let mut e = handle_error(field.clone(), Some(h));
+                    e.message = format!("{field}: {h} is listed twice");
+                    return Err(e);
+                }
+                Ok(h)
             })
             .collect()
     }
@@ -525,7 +583,10 @@ impl Session {
                     ("indexes", uint(indexes as u128)),
                 ]))
             }
-            "release" => Out::Release(Self::handles(a, "snapshots")?, Self::handles(a, "indexes")?),
+            "release" => Out::Release(
+                Self::handles(a, "snapshots", |h| self.snapshots.contains_key(&h))?,
+                Self::handles(a, "indexes", |h| self.indexes.contains_key(&h))?,
+            ),
             "create" => {
                 let directed = a.bool_or("directed", true)?;
                 let mut g = if a.bool_or("multigraph", false)? {
@@ -538,10 +599,17 @@ impl Session {
                 Out::Snapshot(commit(&mut g, message, t)?)
             }
             "commit" => {
-                let mut g = self.snapshot(a, "parent")?.branch();
-                edit(&mut g, a.opt("edits"))?;
+                let parent = self.snapshot(a, "parent")?;
+                let mut g = parent.branch();
+                let edits = a.opt("edits");
+                edit(&mut g, edits)?;
                 let (message, t) = (a.str_or("message", "")?, a.opt_i64("timestamp")?);
-                Out::Snapshot(commit(&mut g, message, t)?)
+                let child = commit(&mut g, message, t)?;
+                match edits {
+                    None => Out::SameContent(child, parent),
+                    Some(Json::Arr(items)) if items.is_empty() => Out::SameContent(child, parent),
+                    Some(_) => Out::Snapshot(child),
+                }
             }
             "apply_diff" => {
                 let mut g = self.snapshot(a, "snapshot")?.branch();
@@ -581,7 +649,10 @@ impl Session {
                 let (s, t) = (self.snapshot(a, "snapshot")?, a.i64("time")?);
                 Out::MaybeSnapshot(s.as_of(t))
             }
-            "info" => Out::Value(Json::Obj(info(&self.snapshot(a, "snapshot")?))),
+            "info" => {
+                let s = self.snapshot(a, "snapshot")?;
+                Out::Value(Json::Obj(info(&s, digest(&s))))
+            }
             "content" => Out::Value(content(&self.snapshot(a, "snapshot")?)?),
             "history" => {
                 let s = self.snapshot(a, "snapshot")?;

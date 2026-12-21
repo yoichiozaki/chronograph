@@ -342,14 +342,15 @@ pub(crate) fn run(
             let personalization = a.opt_weights("personalization")?;
             let (alpha, max_iter) = (a.f64_or("alpha", 0.85)?, a.u32_or("max_iter", 100)?);
             let (tol, weighted) = (a.f64_or("tol", 1e-6)?, weighted(false)?);
+            let (nstart, dangling) = (a.opt_weights("nstart")?, a.opt_weights("dangling")?);
             json(alg::personalized_pagerank(
                 s,
                 personalization.as_deref(),
                 alpha,
                 max_iter,
                 tol,
-                None,
-                None,
+                nstart.as_deref(),
+                dangling.as_deref(),
                 weighted,
             )?)
         }
@@ -362,12 +363,20 @@ pub(crate) fn run(
             a.bool_or("wf_improved", true)?,
         )),
         "harmonic_centrality" => json(alg::harmonic_centrality(s, weighted(true)?)),
-        "betweenness_centrality" => json(alg::betweenness_centrality(
-            s,
-            weighted(true)?,
-            a.bool_or("normalized", true)?,
-            a.bool_or("endpoints", false)?,
-        )),
+        "betweenness_centrality" => {
+            let (weighted, normalized) = (weighted(true)?, a.bool_or("normalized", true)?);
+            let endpoints = a.bool_or("endpoints", false)?;
+            let (k, seed) = (a.opt_usize("k")?, a.u64_or("seed", 0)?);
+            match k {
+                None => json(alg::betweenness_centrality(
+                    s, weighted, normalized, endpoints,
+                )),
+                // Estimated from k sampled sources, as in Python.
+                Some(k) => json(alg::approximate_betweenness_centrality(
+                    s, k, seed, weighted, normalized, endpoints,
+                )?),
+            }
+        }
         "edge_betweenness_centrality" => json(alg::edge_betweenness_centrality(
             s,
             weighted(true)?,
@@ -553,7 +562,7 @@ pub(crate) fn run(
         )?),
         "single_source_shortest_path_length" => json(alg::single_source_shortest_path_length(
             s,
-            a.str("source")?,
+            a.str("node")?,
             weighted(true)?,
             a.opt_u128("cutoff")?,
         )?),
@@ -608,7 +617,16 @@ pub(crate) fn run(
             a.str_or("weight", "weight")?,
         )?),
         "negative_edge_cycle" => json(alg::negative_edge_cycle(s, a.str_or("weight", "weight")?)?),
-        "eccentricity" => json(alg::eccentricity(s, weighted(true)?)?),
+        "eccentricity" => {
+            let (v, all) = (a.opt_str("v")?, alg::eccentricity(s, weighted(true)?)?);
+            match v {
+                None => json(all),
+                Some(v) => match all.get(v) {
+                    Some(e) => json(*e),
+                    None => return Err(chronograph_core::Error::NodeNotFound(v.into()).into()),
+                },
+            }
+        }
         "diameter" => json(alg::diameter(s, weighted(true)?)?),
         "radius" => json(alg::radius(s, weighted(true)?)?),
         "center" => json(alg::center(s, weighted(true)?)?),
@@ -792,25 +810,13 @@ pub(crate) fn run(
             a.opt_pairs("pairs")?.as_deref(),
         )?),
         "weisfeiler_lehman_graph_hash" => {
-            let labels: Option<HashMap<String, String>> = match a.opt("node_labels") {
-                None => None,
-                Some(Json::Obj(entries)) => Some(
-                    entries
-                        .iter()
-                        .map(|(k, v)| match v {
-                            Json::Str(label) => Ok((k.clone(), label.clone())),
-                            _ => Err(ApiError::request(
-                                "request.args.node_labels must map node IDs to strings",
-                            )),
-                        })
-                        .collect::<Result<_, _>>()?,
-                ),
-                Some(_) => {
-                    return Err(ApiError::request(
-                        "request.args.node_labels must be an object",
-                    ));
-                }
-            };
+            let labels: Option<HashMap<String, String>> =
+                a.opt_labels("node_labels")?.map(|pairs| {
+                    pairs
+                        .into_iter()
+                        .map(|(k, v)| (k.to_string(), v.to_string()))
+                        .collect()
+                });
             json(alg::weisfeiler_lehman_graph_hash(
                 s,
                 a.usize_or("iterations", 3)?,
@@ -926,9 +932,10 @@ pub(crate) fn run(
         "complement" => Output::Snapshot(alg::complement(s)?),
         "reverse" => Output::Snapshot(alg::reverse(s)?),
         "line_graph" => Output::Snapshot(alg::line_graph(s, a.str_or("separator", "|")?)?),
-        "transitive_closure" => {
-            Output::Snapshot(alg::transitive_closure(s, a.opt_bool("reflexive")?)?)
-        }
+        "transitive_closure" => Output::Snapshot(alg::transitive_closure(
+            s,
+            a.nullable_bool("reflexive", false)?,
+        )?),
         "transitive_reduction" => Output::Snapshot(alg::transitive_reduction(s)?),
         // `NAMES` was checked above; every name has an arm (see the tests).
         other => {
@@ -1051,7 +1058,7 @@ pub(crate) fn generate(name: &str, a: &Args) -> Result<Snapshot, ApiError> {
         }
         "random_tournament" => g::random_tournament(a.usize("n")?, seed(a)?)?,
         "random_labeled_tree" => g::random_labeled_tree(a.usize("n")?, seed(a)?)?,
-        "havel_hakimi_graph" => g::havel_hakimi_graph(&a.usizes("degrees")?)?,
+        "havel_hakimi_graph" => g::havel_hakimi_graph(&a.usizes("degree_sequence")?)?,
         other => {
             return Err(ApiError::request(format!(
                 "generator {other:?} is listed but not dispatched"

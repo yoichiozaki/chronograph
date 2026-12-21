@@ -2,12 +2,12 @@
 // Everything here talks to the engine through chronograph.js; see docs/wasm.md for the protocol.
 
 import { ChronographError, load } from "./chronograph.js";
+import { compareValues, edgeKey, formatId, formatNumber, formatValue, parseInteger, parseJson, parseWeight, toNumber } from "./values.js";
 
 const $ = (id) => document.getElementById(id);
 const NS = "http://www.w3.org/2000/svg";
 const PALETTE = ["#2563eb", "#db2777", "#059669", "#d97706", "#7c3aed", "#0891b2", "#dc2626", "#65a30d", "#9333ea", "#0d9488", "#ea580c", "#4f46e5"];
 const LANES = ["var(--lane-0)", "var(--lane-1)", "var(--lane-2)", "var(--lane-3)", "var(--lane-4)", "var(--lane-5)"];
-const MAX_SAFE = BigInt(Number.MAX_SAFE_INTEGER);
 
 let cg = null;
 
@@ -27,13 +27,16 @@ const S = {
   cache: new Map(), // snapshot handle -> content
   diffs: new Map(), // "old->new" -> diff
   derived: new Set(), // handles of operator results not kept as branches
+  resultDerived: null, // the operator result the algorithm panel shows (kept until the next run)
   index: null,
   order: 0,
   transform: { x: 0, y: 0, k: 1 },
 };
 
-function emptyMarks() {
-  return { nodes: new Set(), edges: new Set(), path: [], values: null, groups: null, edgeLabels: new Map(), label: "" };
+/** Marks drawn over the graph; `version` is the version they were computed on, and they are
+ * drawn only while that version is viewed. */
+function emptyMarks(version = null) {
+  return { version, nodes: new Set(), edges: new Set(), path: [], values: null, groups: null, edgeLabels: new Map(), label: "" };
 }
 
 // ---------------------------------------------------------------- helpers
@@ -61,10 +64,7 @@ function show(value, limit = 4000) {
   return text.length > limit ? `${text.slice(0, limit)}\n… (${text.length - limit} more characters)` : text;
 }
 
-function fmt(x) {
-  if (typeof x === "number" && !Number.isInteger(x)) return Math.abs(x) >= 1000 || Math.abs(x) < 0.001 ? x.toExponential(3) : x.toFixed(4);
-  return String(x);
-}
+const fmt = formatNumber;
 
 function describe(e) {
   if (!(e instanceof ChronographError)) return String(e?.message ?? e);
@@ -85,7 +85,6 @@ function showError(box, e) {
   el.textContent = e ? describe(e) : "";
 }
 
-const edgeKey = (u, v, directed) => (directed || u <= v ? `${u}\u0000${v}` : `${v}\u0000${u}`);
 const field = (form, name) => form.elements.namedItem(name);
 const head = (branch = S.branch) => S.commits.get(S.branches.get(branch));
 const viewed = () => (S.view?.derived ? S.view.derived : S.commits.get(S.view?.version));
@@ -103,17 +102,10 @@ function content(rec) {
   return S.cache.get(rec.snapshot);
 }
 
-function weightInput(text) {
-  const t = String(text).trim();
-  if (!/^\d+$/.test(t)) throw new Error("the weight must be a nonnegative integer");
-  const big = BigInt(t);
-  return big <= MAX_SAFE ? Number(big) : big;
-}
-
 function jsonInput(text, what) {
   if (!text.trim()) return undefined;
   try {
-    return JSON.parse(text);
+    return parseJson(text);
   } catch (e) {
     throw new Error(`${what} is not valid JSON: ${e.message}`);
   }
@@ -210,34 +202,62 @@ const SAMPLES = {
   },
 };
 
-function reset() {
-  const snapshots = [...S.byHandle.keys(), ...S.derived];
-  const indexes = S.index ? [S.index.index] : [];
-  if (cg && (snapshots.length || indexes.length)) cg.release(snapshots, indexes);
-  Object.assign(S, {
+function freshState() {
+  return {
     commits: new Map(), byHandle: new Map(), branches: new Map(), branchOrder: ["main"], branch: "main", view: null,
     compare: null, pending: [], failedEdit: -1, positions: new Map(), selected: [], marks: emptyMarks(), cache: new Map(),
-    diffs: new Map(), derived: new Set(), index: null, order: 0,
-  });
+    diffs: new Map(), derived: new Set(), resultDerived: null, index: null, order: 0,
+  };
+}
+
+/** Releases every engine handle a session state holds (each once). */
+function releaseSession(state) {
+  const snapshots = [...new Set([...state.byHandle.keys(), ...state.derived])];
+  const indexes = state.index ? [state.index.index] : [];
+  if (cg && (snapshots.length || indexes.length)) cg.release(snapshots, indexes);
+}
+
+/** Replaces the session with the one `build` creates and displays it. The current session is
+ * released only once the new one is on screen; if building or drawing the new one fails, its
+ * handles are released, the current session is restored and the error is rethrown. */
+function replaceSession(build) {
+  const previous = { ...S };
+  Object.assign(S, freshState());
+  let result;
+  try {
+    result = build();
+    viewVersion(S.branches.get(S.branch));
+    relayout(false);
+    refreshAll();
+  } catch (e) {
+    releaseSession(S);
+    Object.assign(S, previous);
+    refreshAll();
+    throw e;
+  }
+  releaseSession(previous);
   $("index-log").replaceChildren();
+  for (const id of ["query-result", "algorithm-result"]) {
+    $(id).replaceChildren();
+    delete $(id).dataset.version;
+  }
+  return result;
 }
 
 function loadSample(key) {
   const sample = SAMPLES[key];
-  reset();
-  let hint = "";
-  if (sample.generator) {
-    const [generator, args] = sample.generator;
-    const rec = remember({ ...cg.call("generate", { generator, args }), message: sample.title });
-    S.branches.set("main", rec.version);
-    hint = "Generated by the library's graph generators. Run an algorithm, or edit and commit.";
-  } else {
-    hint = sample.build();
+  try {
+    const hint = replaceSession(() => {
+      if (!sample.generator) return sample.build();
+      const [generator, args] = sample.generator;
+      const rec = remember({ ...cg.call("generate", { generator, args }), message: sample.title });
+      S.branches.set("main", rec.version);
+      return "Generated by the library's graph generators. Run an algorithm, or edit and commit.";
+    });
+    setStatus(`${sample.title} loaded. ${hint}`);
+  } catch (e) {
+    setStatus(`Cannot load ${sample.title}: ${describe(e)}`, true);
   }
-  viewVersion(S.branches.get(S.branch));
-  relayout(false);
-  refreshAll();
-  setStatus(`${sample.title} loaded. ${hint}`);
 }
 
 function commitOn(branch, edits, message, timestamp) {
@@ -257,11 +277,15 @@ function branchAt(name, version) {
 
 // ---------------------------------------------------------------- viewing
 
-/** Releases derived graphs (operator results) that are neither viewed nor kept as a branch. */
+/** Releases derived graphs (operator results) that are neither viewed (`keep`), shown in the
+ * algorithm panel (which owns its result until the next run) nor kept as a branch, and forgets
+ * their cached content. */
 function collectDerived(keep) {
-  const drop = [...S.derived].filter((h) => h !== keep && !S.byHandle.has(h));
+  const live = (h) => h === keep || h === S.resultDerived || S.byHandle.has(h);
+  const drop = [...S.derived].filter((h) => !live(h));
   if (drop.length) cg.release(drop);
-  S.derived = new Set([...S.derived].filter((h) => h === keep || S.byHandle.has(h)));
+  for (const h of drop) S.cache.delete(h);
+  S.derived = new Set([...S.derived].filter(live));
 }
 
 function viewVersion(version) {
@@ -282,6 +306,9 @@ function viewDerived(summary, title) {
 function refreshView() {
   const rec = viewed();
   if (!rec) return;
+  // The live index draws its overlay whenever its own version is viewed (and nothing newer was
+  // computed on that version); other versions show no marks of another version.
+  if (S.index && S.index.version === rec.version && S.marks.version !== rec.version) S.marks = indexMarks();
   const placed = placeNewNodes(content(rec));
   render();
   if (placed && S.positions.size > placed) fit();
@@ -290,6 +317,25 @@ function refreshView() {
   renderLog();
   renderScrub();
   renderInspector();
+  for (const id of ["query-result", "algorithm-result"]) labelStale(id, rec);
+}
+
+/** Labels a result panel that was computed on another version than the viewed one. */
+function labelStale(id, rec) {
+  const panel = $(id);
+  const version = panel.dataset.version;
+  const stale = Boolean(version) && version !== rec.version;
+  panel.classList.toggle("stale", stale);
+  let note = panel.querySelector(":scope > .pg-stale-note");
+  if (!stale) {
+    note?.remove();
+    return;
+  }
+  if (!note) {
+    note = h("p", { class: "pg-stale-note" });
+    panel.prepend(note);
+  }
+  note.textContent = `Computed on v${version}; the canvas shows v${rec.version}, so its marks are hidden.`;
 }
 
 function refreshAll() {
@@ -317,7 +363,7 @@ function renderBanner() {
     b.append(
       `Viewing a graph derived by ${S.view.title}; it is a new lineage, not part of the branches.`,
       h("button", { type: "button", onclick: () => viewVersion(S.branches.get(S.branch)) }, "Back to branch head"),
-      h("button", { type: "button", onclick: () => newBranch(S.view.derived) }, "Start a branch from it"),
+      h("button", { type: "button", onclick: () => newBranch() }, "Start a branch from it"),
     );
   } else if (S.compare) {
     b.hidden = false;
@@ -420,19 +466,28 @@ function ensureVersion(version) {
 
 // ---------------------------------------------------------------- branches, merges
 
-function newBranch(fromDerived) {
+/** Creates a branch at the viewed graph and checks it out; both the branch form and the banner
+ * buttons come here. A derived graph (an operator result) starts a new lineage, so it is first
+ * remembered as the branch's root commit. */
+function newBranch() {
   const input = field($("form-branch"), "name");
   const name = input.value.trim() || `branch-${S.branchOrder.length}`;
   if (S.branches.has(name)) return setStatus(`A branch named “${name}” already exists.`, true);
-  if (fromDerived) {
-    const prev = S.branch;
-    S.branch = name;
-    const rec = remember(fromDerived, { message: `${S.view.title} (derived)` });
-    S.branch = prev;
-    branchAt(name, rec.version);
-  } else {
-    branchAt(name, S.view.version);
+  let version = S.view?.version;
+  const derived = S.view?.derived;
+  if (derived) {
+    const known = S.byHandle.get(derived.snapshot);
+    if (known) {
+      version = known;
+    } else {
+      const prev = S.branch;
+      S.branch = name;
+      version = remember(derived, { message: `${S.view.title} (derived)` }).version;
+      S.branch = prev;
+    }
   }
+  if (!S.commits.has(version)) return setStatus("There is no viewed version to branch from.", true);
+  branchAt(name, version);
   input.value = "";
   S.branch = name;
   viewVersion(S.branches.get(name));
@@ -474,9 +529,29 @@ function compareWithHead() {
   const from = S.view.version;
   const to = S.branches.get(S.branch);
   if (from === to) return setStatus("Select an older version first; the diff goes from it to the head.", true);
+  // Compute the comparison before changing the view, so that a failure leaves the view as it was.
+  const [old, current] = [S.commits.get(from), S.commits.get(to)];
+  let changes;
+  let byContent = false;
+  try {
+    changes = cg.diff(old.snapshot, current.snapshot);
+  } catch (e) {
+    if (!(e instanceof ChronographError && e.name === "LineageError")) return setStatus(`Cannot compare: ${describe(e)}`, true);
+    // Unrelated lineages (a branch started from a derived graph): compare the contents instead.
+    try {
+      changes = cg.call("diff_by_content", { old: old.snapshot, new: current.snapshot });
+      byContent = true;
+    } catch (inner) {
+      return setStatus(`These versions belong to unrelated lineages and cannot be compared by content either: ${describe(inner)}`, true);
+    }
+  }
+  S.diffs.set(`${from}->${to}`, changes);
   S.view = { version: to };
   S.compare = from;
   refreshView();
+  setStatus(byContent
+    ? `v${from} and v${to} belong to unrelated lineages, so the diff compares their contents.`
+    : `Showing the changes from v${from} to v${to}.`);
 }
 
 // ---------------------------------------------------------------- staging and committing
@@ -489,18 +564,19 @@ function stage(edit) {
 }
 
 function describeEdit(e) {
-  const attrs = e.attrs && Object.keys(e.attrs).length ? ` ${JSON.stringify(e.attrs)}` : "";
+  const attrs = e.attrs && Object.keys(e.attrs).length ? ` ${formatValue(e.attrs)}` : "";
+  const [id, u, v, key] = [e.id, e.u, e.v, e.key].map((x) => (x === undefined ? x : formatId(x)));
   switch (e.op) {
-    case "add_node": return `+ node ${e.id}${attrs}`;
-    case "remove_node": return `− node ${e.id}`;
-    case "add_edge": return `+ edge ${e.u} → ${e.v} (${e.weight})${attrs}`;
-    case "set_weight": return `~ weight ${e.u} → ${e.v} = ${e.weight}`;
-    case "remove_edge": return `− edge ${e.u} → ${e.v}`;
-    case "set_node_attr": return `~ ${e.id}.${e.key} = ${JSON.stringify(e.value)}`;
-    case "remove_node_attr": return `− ${e.id}.${e.key}`;
-    case "set_edge_attr": return `~ (${e.u} → ${e.v}).${e.key} = ${JSON.stringify(e.value)}`;
-    case "remove_edge_attr": return `− (${e.u} → ${e.v}).${e.key}`;
-    default: return JSON.stringify(e);
+    case "add_node": return `+ node ${id}${attrs}`;
+    case "remove_node": return `− node ${id}`;
+    case "add_edge": return `+ edge ${u} → ${v} (${e.weight})${attrs}`;
+    case "set_weight": return `~ weight ${u} → ${v} = ${e.weight}`;
+    case "remove_edge": return `− edge ${u} → ${v}`;
+    case "set_node_attr": return `~ node ${id}.${key} = ${formatValue(e.value)}`;
+    case "remove_node_attr": return `− node ${id}.${key}`;
+    case "set_edge_attr": return `~ edge (${u} → ${v}).${key} = ${formatValue(e.value)}`;
+    case "remove_edge_attr": return `− edge (${u} → ${v}).${key}`;
+    default: return formatValue(e);
   }
 }
 
@@ -513,22 +589,28 @@ function renderPending() {
 
 function commitPending(message, timestamp) {
   const parent = head();
+  let rec;
   try {
-    const rec = remember(cg.commit(parent.snapshot, S.pending, message, timestamp));
-    S.branches.set(S.branch, rec.version);
-    S.pending = [];
-    S.failedEdit = -1;
-    renderPending();
-    advanceIndex(rec);
-    viewVersion(rec.version);
-    setStatus(`Committed v${rec.version} on “${S.branch}”: ${rec.nodes} nodes, ${rec.edges} edges.`);
-    return true;
+    rec = remember(cg.commit(parent.snapshot, S.pending, message, timestamp));
   } catch (e) {
     S.failedEdit = e instanceof ChronographError && Number.isInteger(e.details.index) ? e.details.index : -1;
     renderPending();
     setStatus(`Nothing was committed. ${describe(e)}`, true);
     return false;
   }
+  S.branches.set(S.branch, rec.version);
+  S.pending = [];
+  S.failedEdit = -1;
+  // The commit exists from here on: a failure below is a display problem, not a lost commit.
+  try {
+    renderPending();
+    advanceIndex(rec);
+    viewVersion(rec.version);
+    setStatus(`Committed v${rec.version} on “${S.branch}”: ${rec.nodes} nodes, ${rec.edges} edges.`);
+  } catch (e) {
+    setStatus(`Committed v${rec.version} on “${S.branch}”, but it could not be displayed: ${describe(e)}`, true);
+  }
+  return true;
 }
 
 function nextNodeId() {
@@ -611,10 +693,10 @@ function model() {
   const directed = rec.directed;
   const nodes = new Map(data.nodes.map((n) => [n.id, { id: n.id, attrs: n.attrs, state: "" }]));
   const edges = new Map(data.edges.map((e) => [edgeKey(e.u, e.v, directed), { ...e, state: "", label: String(e.weight) }]));
-  if (S.compare) {
-    const key = `${S.compare}->${rec.version}`;
-    if (!S.diffs.has(key)) S.diffs.set(key, cg.diff(S.commits.get(S.compare).snapshot, rec.snapshot));
-    const d = S.diffs.get(key);
+  // The comparison was computed (and checked) by compareWithHead; drawing never calls the engine
+  // for it, so a redraw cannot fail on it.
+  const d = S.compare ? S.diffs.get(`${S.compare}->${rec.version}`) : undefined;
+  if (d) {
     for (const id of d.added_nodes) if (nodes.has(id)) nodes.get(id).state = "added";
     for (const id of d.removed_nodes) nodes.set(id, { id, attrs: {}, state: "removed" });
     for (const [u, v, w] of d.added_edges) { const e = edges.get(edgeKey(u, v, directed)); if (e) e.state = "added"; }
@@ -647,14 +729,28 @@ let elements = { nodes: new Map(), edges: [] };
 
 function render() {
   const canvas = $("canvas");
-  if (!viewed()) return;
+  const rec = viewed();
+  if (!rec) return;
   const m = model();
-  const marks = S.marks;
+  // Marks computed on another version (before a checkout, a scrub or a commit) are not drawn.
+  const marks = S.marks.version === rec.version ? S.marks : emptyMarks(rec.version);
   const values = marks.values;
-  let lo = Infinity;
-  let hi = -Infinity;
-  if (values) for (const v of values.values()) if (Number.isFinite(v)) { lo = Math.min(lo, v); hi = Math.max(hi, v); }
-  const norm = (v) => (Number.isFinite(v) && hi > lo ? (v - lo) / (hi - lo) : Number.isFinite(v) ? 0.5 : 0);
+  // Exact extremes for the legend; approximate numbers only place values on the color and radius
+  // scale (distinct 64-bit values may share a color, never a label).
+  let least;
+  let most;
+  if (values) {
+    for (const v of values.values()) {
+      if (!Number.isFinite(toNumber(v))) continue;
+      if (least === undefined || compareValues(v, least) < 0) least = v;
+      if (most === undefined || compareValues(v, most) > 0) most = v;
+    }
+  }
+  const [lo, hi] = least === undefined ? [0, 0] : [toNumber(least), toNumber(most)];
+  const norm = (value) => {
+    const v = toNumber(value);
+    return Number.isFinite(v) && hi > lo ? (v - lo) / (hi - lo) : Number.isFinite(v) ? 0.5 : 0;
+  };
   const groupOf = new Map();
   if (marks.groups) marks.groups.forEach((g, i) => g.forEach((id) => groupOf.set(id, i)));
   const pathEdges = new Set();
@@ -709,11 +805,11 @@ function render() {
       t.textContent = fmt(values.get(n.id));
     }
     const title = svg("title", {}, g);
-    title.textContent = `${n.id}${Object.keys(n.attrs ?? {}).length ? `\n${JSON.stringify(n.attrs)}` : ""}`;
+    title.textContent = `${n.id}${Object.keys(n.attrs ?? {}).length ? `\n${formatValue(n.attrs)}` : ""}`;
     elements.nodes.set(n.id, { g, r });
   }
   updatePositions();
-  renderLegend(lo, hi);
+  renderLegend(marks, least, most);
 }
 
 function updatePositions() {
@@ -745,18 +841,18 @@ function updatePositions() {
   }
 }
 
-function renderLegend(lo, hi) {
+function renderLegend(marks, least, most) {
   const box = $("legend");
   const items = [];
   if (S.compare) {
     items.push(h("span", {}, h("i", { style: "background:var(--added)" }), "added"), h("span", {}, h("i", { style: "background:var(--removed)" }), "removed"), h("span", {}, h("i", { style: "background:var(--changed)" }), "changed"));
   }
-  if (S.marks.values) {
-    items.push(h("span", {}, `${S.marks.label}: ${fmt(lo)}`, h("span", { class: "ramp", style: `background:linear-gradient(90deg,${colorRamp(0)},${colorRamp(0.5)},${colorRamp(1)})` }), fmt(hi)));
-  } else if (S.marks.groups) {
-    items.push(h("span", {}, `${S.marks.label}: ${S.marks.groups.length} groups`));
-  } else if (S.marks.label) {
-    items.push(h("span", {}, S.marks.label));
+  if (marks.values && least !== undefined) {
+    items.push(h("span", {}, `${marks.label}: ${fmt(least)}`, h("span", { class: "ramp", style: `background:linear-gradient(90deg,${colorRamp(0)},${colorRamp(0.5)},${colorRamp(1)})` }), fmt(most)));
+  } else if (marks.groups) {
+    items.push(h("span", {}, `${marks.label}: ${marks.groups.length} groups`));
+  } else if (marks.label) {
+    items.push(h("span", {}, marks.label));
   }
   if (S.pending.length && isHeadView()) items.push(h("span", {}, h("i", { style: "border:2px dashed var(--accent)" }), `${S.pending.length} staged edit(s)`));
   if (!items.length) items.push(h("span", {}, "Marks from queries, algorithms, diffs and indexes appear here."));
@@ -855,15 +951,29 @@ function select(id, add) {
   const node = $("form-node");
   const edge = $("form-edge");
   const attr = $("form-attr");
-  if (a) { field(node, "node").value = a; field(edge, "u").value = a; field(attr, "element").value = a; }
-  if (b) {
+  // IDs are copied exactly (whitespace and "->" included): the forms never parse them.
+  if (a !== undefined) {
+    field(node, "node").value = a;
+    field(edge, "u").value = a;
+    field(attr, "node").value = a;
+    field(attr, "u").value = a;
+    setAttrKind(b === undefined ? "node" : "edge");
+  }
+  if (b !== undefined) {
     field(edge, "v").value = b;
-    field(attr, "element").value = `${a} -> ${b}`;
+    field(attr, "v").value = b;
     const e = findEdge(a, b);
     if (e) field(edge, "weight").value = String(e.weight);
   }
   render();
   renderInspector();
+}
+
+/** Shows the fields of the attribute form for a node or an edge attribute. */
+function setAttrKind(kind) {
+  const form = $("form-attr");
+  for (const radio of form.querySelectorAll('input[name="kind"]')) radio.checked = radio.value === kind;
+  for (const part of form.querySelectorAll("[data-kind]")) part.hidden = part.dataset.kind !== kind;
 }
 
 function findEdge(u, v) {
@@ -894,7 +1004,7 @@ function renderInspector() {
       parts.push(h("p", {}, `Node ${a} is not in this version.`));
     } else {
       const degree = data.edges.filter((e) => e.u === a || e.v === a).length;
-      parts.push(h("h3", {}, `Node ${a}`), h("dl", {}, h("dt", {}, "edges"), h("dd", {}, String(degree)), h("dt", {}, "attributes"), h("dd", {}, JSON.stringify(node.attrs))));
+      parts.push(h("h3", {}, `Node ${a}`), h("dl", {}, h("dt", {}, "edges"), h("dd", {}, String(degree)), h("dt", {}, "attributes"), h("dd", {}, formatValue(node.attrs))));
     }
     if (!S.view.derived) {
       const events = cg.call("node_history", { snapshot: rec.snapshot, id: a });
@@ -903,7 +1013,7 @@ function renderInspector() {
   } else {
     const e = findEdge(a, b);
     parts.push(h("h3", {}, `Edge ${a} ${rec.directed ? "→" : "–"} ${b}`));
-    parts.push(e ? h("dl", {}, h("dt", {}, "weight"), h("dd", {}, String(e.weight)), h("dt", {}, "attributes"), h("dd", {}, JSON.stringify(e.attrs))) : h("p", {}, "No such edge in this version."));
+    parts.push(e ? h("dl", {}, h("dt", {}, "weight"), h("dd", {}, String(e.weight)), h("dt", {}, "attributes"), h("dd", {}, formatValue(e.attrs))) : h("p", {}, "No such edge in this version."));
     if (!S.view.derived) {
       const events = cg.call("edge_history", { snapshot: rec.snapshot, u: a, v: b });
       parts.push(h("h3", {}, "Weight history"), h("ol", {}, events.map((x) => h("li", {}, `${x.before ?? "absent"} → ${x.after ?? "absent"} in ${versionText(x.version)}`))));
@@ -940,7 +1050,7 @@ function runQuery() {
     const ms = performance.now() - t0;
     const data = content(rec);
     const ids = new Set(data.nodes.map((n) => n.id));
-    const marks = emptyMarks();
+    const marks = emptyMarks(rec.version);
     for (const row of result.rows) {
       for (const v of row) {
         if (typeof v === "string" && ids.has(v)) marks.nodes.add(v);
@@ -950,7 +1060,10 @@ function runQuery() {
     marks.label = `query: ${result.rows.length} row(s)`;
     S.marks = marks;
     render();
-    $("query-result").replaceChildren(
+    const panel = $("query-result");
+    panel.dataset.version = rec.version;
+    panel.classList.remove("stale");
+    panel.replaceChildren(
       h("p", { class: "muted small" }, `${result.rows.length} row(s) in ${ms.toFixed(1)} ms`),
       h("table", {}, h("thead", {}, h("tr", {}, result.columns.map((c) => h("th", {}, c)))),
         h("tbody", {}, result.rows.slice(0, 500).map((row) => h("tr", {}, row.map((v) => h("td", {}, typeof v === "string" ? v : show(v, 200))))))),
@@ -989,7 +1102,8 @@ function template(name) {
     case "dijkstra_path": case "dijkstra_path_length": case "bellman_ford_path":
       return { source: a, target: b };
     case "k_shortest_paths": return { source: a, target: b, k: 3 };
-    case "single_source_shortest_path_length": case "bfs": case "dfs": case "bfs_edges": return { source: a };
+    case "single_source_shortest_path_length": return { node: a };
+    case "bfs": case "dfs": case "bfs_edges": return { source: a };
     case "descendants": case "ancestors": return { node: a };
     case "dominator_tree": return { root: a };
     case "bfs_layers": return { sources: [a] };
@@ -1023,7 +1137,7 @@ const EDGE_RESULTS = /^(find_cycle|eulerian_circuit|eulerian_path|bridges|max_we
 
 function visualize(name, result, rec) {
   const ids = new Set(content(rec).nodes.map((n) => n.id));
-  const marks = emptyMarks();
+  const marks = emptyMarks(rec.version);
   marks.label = name;
   const asPath = /path|tsp|christofides|traveling|hamiltonian|walk|cycle|dijkstra/.test(name);
   let r = result;
@@ -1031,7 +1145,7 @@ function visualize(name, result, rec) {
     for (const e of r) {
       const key = edgeKey(e[0], e[1], rec.directed);
       marks.edges.add(key);
-      if (e.length > 2 && typeof e[2] !== "object") marks.edgeLabels.set(key, fmt(Number(e[2])));
+      if (e.length > 2 && typeof e[2] !== "object") marks.edgeLabels.set(key, fmt(e[2]));
     }
     return marks;
   }
@@ -1052,7 +1166,7 @@ function visualize(name, result, rec) {
     applyLayout(r);
     marks.label = `${name} applied to the canvas`;
   } else if (isNodeValues(r, ids)) {
-    marks.values = new Map(r.map(([id, v]) => [id, Number(v)]));
+    marks.values = new Map(r);
   } else if (asPath && isNodeList(r, ids)) {
     marks.path = r;
   } else if (asPath && Array.isArray(r) && r.length && Array.isArray(r[0]) && (isNodeList(r[0], ids) || isNodeList(r[0][1], ids))) {
@@ -1066,7 +1180,7 @@ function visualize(name, result, rec) {
     for (const e of r) {
       const key = edgeKey(e[0], e[1], rec.directed);
       marks.edges.add(key);
-      if (e.length > 2 && typeof e[2] !== "object") marks.edgeLabels.set(key, fmt(Number(e[2])));
+      if (e.length > 2 && typeof e[2] !== "object") marks.edgeLabels.set(key, fmt(e[2]));
     }
   } else {
     marks.label = "";
@@ -1091,21 +1205,35 @@ function runAlgorithm() {
     const ms = performance.now() - t0;
     $("algorithm-time").textContent = `${ms.toFixed(1)} ms`;
     const out = [];
-    if (result && typeof result === "object" && "digest" in result && "snapshot" in result) {
-      collectDerived(S.view?.derived?.snapshot ?? null);
+    const derived = result && typeof result === "object" && "digest" in result && "snapshot" in result;
+    // The panel now shows this result: a derived graph it showed before can be released (unless
+    // it is viewed or kept as a branch), and a new one belongs to the panel until the next run.
+    S.resultDerived = derived ? result.snapshot : null;
+    collectDerived(S.view?.derived?.snapshot ?? null);
+    if (derived) {
       S.derived.add(result.snapshot);
+      const view = () => {
+        if (!S.derived.has(result.snapshot) && !S.byHandle.has(result.snapshot)) {
+          return setStatus("That graph was released; run the algorithm again to view it.", true);
+        }
+        viewDerived(result, name);
+        relayout(false);
+      };
       out.push(h("p", {}, `Built a new graph: ${result.nodes} nodes, ${result.edges} edges.`),
-        h("button", { type: "button", class: "primary", onclick: () => { viewDerived(result, name); relayout(false); } }, "View it"));
+        h("button", { type: "button", class: "primary", onclick: view }, "View it"));
     } else {
       S.marks = visualize(name, result, rec);
       render();
       if (isNodeValues(result?.scores ?? result, new Set(content(rec).nodes.map((n) => n.id)))) {
-        const pairs = [...(result.scores ?? result)].sort((p, q) => Number(q[1]) - Number(p[1])).slice(0, 15);
-        out.push(h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "node"), h("th", {}, "value"))), h("tbody", {}, pairs.map(([id, v]) => h("tr", {}, h("td", {}, id), h("td", {}, fmt(Number(v))))))));
+        const pairs = [...(result.scores ?? result)].sort((p, q) => compareValues(q[1], p[1])).slice(0, 15);
+        out.push(h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "node"), h("th", {}, "value"))), h("tbody", {}, pairs.map(([id, v]) => h("tr", {}, h("td", {}, id), h("td", {}, fmt(v)))))));
       }
       out.push(h("pre", {}, show(result)));
     }
-    $("algorithm-result").replaceChildren(...out);
+    const panel = $("algorithm-result");
+    panel.dataset.version = rec.version;
+    panel.classList.remove("stale");
+    panel.replaceChildren(...out);
   } catch (e) {
     showError("algorithm-error", e);
   }
@@ -1124,11 +1252,18 @@ function logIndex(label, info) {
 
 function indexOverlay() {
   if (!S.index) return;
+  S.marks = indexMarks();
+  render();
+}
+
+/** The marks of the live index, which belong to the version the index is at. */
+function indexMarks() {
   const data = cg.call("index_read", { index: S.index.index });
-  const marks = emptyMarks();
+  const marks = emptyMarks(S.index.version);
   if (S.index.kind === "shortest_paths") {
-    marks.values = new Map(data.distances.map(([id, d]) => [id, Number(d)]));
-    for (const [child, parent] of data.tree) marks.edges.add(edgeKey(parent, child, viewed().directed));
+    const directed = S.commits.get(S.index.version)?.directed ?? viewed().directed;
+    marks.values = new Map(data.distances);
+    for (const [child, parent] of data.tree) marks.edges.add(edgeKey(parent, child, directed));
     marks.label = `distance from ${S.index.source} (index)`;
   } else if (S.index.kind === "components") {
     marks.groups = data.components;
@@ -1137,8 +1272,7 @@ function indexOverlay() {
     marks.values = new Map(data.scores);
     marks.label = "PageRank (index)";
   }
-  S.marks = marks;
-  render();
+  return marks;
 }
 
 function buildIndex() {
@@ -1171,7 +1305,6 @@ function advanceIndex(rec) {
     cg.release([], [S.index.index]);
     S.index = { ...S.index, ...info };
     logIndex(rec.message || "(no message)", info);
-    queueMicrotask(indexOverlay);
   } catch (e) {
     showError("index-error", e);
     dropIndex();
@@ -1204,15 +1337,14 @@ async function importFile(file) {
   for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
   try {
     const summary = cg.call("from_bytes", { data: btoa(binary) });
-    reset();
-    const rec = remember({ ...summary, message: summary.message || file.name });
-    S.branches.set("main", rec.version);
-    viewVersion(rec.version);
-    relayout(false);
-    refreshAll();
+    const rec = replaceSession(() => {
+      const opened = remember({ ...summary, message: summary.message || file.name });
+      S.branches.set("main", opened.version);
+      return opened;
+    });
     setStatus(`Opened ${file.name}: ${rec.nodes} nodes, ${rec.edges} edges (content digest ${rec.digest.slice(0, 12)}…).`);
   } catch (e) {
-    setStatus(`Cannot open ${file.name}: ${describe(e)}`, true);
+    setStatus(`Cannot open ${file.name}: ${describe(e)}. The previous graph is unchanged.`, true);
   }
 }
 
@@ -1225,7 +1357,8 @@ function setupForms() {
     event.preventDefault();
     const f = event.target;
     try {
-      const id = field(f, "node").value.trim();
+      // IDs are exact: no trimming, so IDs with surrounding whitespace stay addressable.
+      const id = field(f, "node").value;
       if (button(event) === "remove") stage({ op: "remove_node", id });
       else stage({ op: "add_node", id, attrs: jsonInput(field(f, "attrs").value, "Attributes") });
     } catch (e) { formError(e); }
@@ -1234,23 +1367,26 @@ function setupForms() {
     event.preventDefault();
     const f = event.target;
     try {
-      const [u, v] = [field(f, "u").value.trim(), field(f, "v").value.trim()];
+      const [u, v] = [field(f, "u").value, field(f, "v").value];
       const which = button(event);
       if (which === "remove") stage({ op: "remove_edge", u, v });
-      else stage({ op: which === "set" ? "set_weight" : "add_edge", u, v, weight: weightInput(field(f, "weight").value) });
+      else stage({ op: which === "set" ? "set_weight" : "add_edge", u, v, weight: parseWeight(field(f, "weight").value) });
     } catch (e) { formError(e); }
   });
+  for (const radio of $("form-attr").querySelectorAll('input[name="kind"]')) radio.addEventListener("change", () => setAttrKind(radio.value));
   $("form-attr").addEventListener("submit", (event) => {
     event.preventDefault();
     const f = event.target;
     try {
-      const target = field(f, "element").value.split("->").map((s) => s.trim());
+      const edge = field(f, "kind").value === "edge";
+      const [id, u, v] = [field(f, "node").value, field(f, "u").value, field(f, "v").value];
+      if (edge ? !u || !v : !id) throw new Error(edge ? "enter both endpoints of the edge" : "enter the node ID");
       const key = field(f, "key").value.trim();
       const remove = button(event) === "remove";
       const value = remove ? undefined : jsonInput(field(f, "value").value, "Value");
       if (!remove && value === undefined) throw new Error("enter a JSON value, for example \"blue\" or 3");
-      if (target.length === 2) stage(remove ? { op: "remove_edge_attr", u: target[0], v: target[1], key } : { op: "set_edge_attr", u: target[0], v: target[1], key, value });
-      else stage(remove ? { op: "remove_node_attr", id: target[0], key } : { op: "set_node_attr", id: target[0], key, value });
+      if (edge) stage(remove ? { op: "remove_edge_attr", u, v, key } : { op: "set_edge_attr", u, v, key, value });
+      else stage(remove ? { op: "remove_node_attr", id, key } : { op: "set_node_attr", id, key, value });
     } catch (e) { formError(e); }
   });
   $("form-commit").addEventListener("submit", (event) => {
@@ -1259,8 +1395,7 @@ function setupForms() {
     let timestamp;
     try {
       const t = field(f, "timestamp").value.trim();
-      if (t && !/^-?\d+$/.test(t)) throw new Error("the timestamp must be an integer");
-      timestamp = t ? Number(t) : undefined;
+      timestamp = t ? parseInteger(t, "the timestamp") : undefined;
     } catch (e) { formError(e); return; }
     const message = field(f, "message");
     if (commitPending(message.value.trim() || `${S.pending.length} edit(s)`, timestamp)) message.value = "";

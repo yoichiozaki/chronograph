@@ -6,8 +6,10 @@
 //!
 //! * `{"$int": "<decimal>"}`: an integer outside the safe range (always accepted on input);
 //! * `{"$float": "NaN" | "inf" | "-inf" | "0x<16 hex digits>"}`: a non-finite float; the hex
-//!   form carries exact IEEE 754 bits (output: NaNs with a nonstandard sign or payload; input:
-//!   any float, which is how JavaScript sends `-0` or an integral value as a float);
+//!   form carries exact IEEE 754 bits (output: NaNs with a nonstandard sign or payload, and the
+//!   integral floats of change sets and conflicts, which JavaScript would otherwise read as
+//!   integers; input: any float, which is how JavaScript sends `-0` or an integral value as a
+//!   float);
 //! * `{"$map": {...}}`: an attribute map whose only key is itself one of the three tag names.
 
 use std::collections::BTreeMap;
@@ -172,7 +174,7 @@ fn opt_weight(w: Option<u64>) -> Json {
 }
 
 fn opt_value(v: &Option<Value>) -> Json {
-    v.as_ref().map_or(Json::Null, value_json)
+    v.as_ref().map_or(Json::Null, typed_value_json)
 }
 
 fn element(u: &str, v: &Option<String>) -> (&'static str, Json) {
@@ -299,8 +301,14 @@ pub(crate) fn read_int(j: &Json, what: &str) -> Result<i128, ApiError> {
     match j {
         Json::Int(i) => Ok(*i),
         Json::Obj(entries) => match tag(entries) {
-            Some(("$int", Json::Str(digits))) => parse_decimal(digits)
-                .ok_or_else(|| ApiError::request(format!("{what}: invalid $int {digits:?}"))),
+            Some(("$int", Json::Str(digits))) if is_decimal(digits) => {
+                digits.parse().map_err(|_| {
+                    ApiError::request(format!("{what}: integer {digits} is out of range"))
+                })
+            }
+            Some(("$int", Json::Str(digits))) => Err(ApiError::request(format!(
+                "{what}: invalid $int {digits:?}"
+            ))),
             _ => Err(ApiError::request(format!(
                 "{what} must be an integer, not an object"
             ))),
@@ -312,17 +320,35 @@ pub(crate) fn read_int(j: &Json, what: &str) -> Result<i128, ApiError> {
     }
 }
 
-/// A canonical decimal integer: optional `-`, no leading zeros, no `-0`.
-fn parse_decimal(s: &str) -> Option<i128> {
+/// Whether `s` is a canonical decimal integer: optional `-`, no leading zeros, no `-0`.
+fn is_decimal(s: &str) -> bool {
     let digits = s.strip_prefix('-').unwrap_or(s);
-    let canonical = !digits.is_empty()
+    !digits.is_empty()
         && digits.bytes().all(|b| b.is_ascii_digit())
         && (digits == "0" || !digits.starts_with('0'))
-        && s != "-0";
-    if canonical { s.parse().ok() } else { None }
+        && s != "-0"
 }
 
-/// Reads a float: any JSON number or the `$float` tag (integers convert to the nearest float).
+/// Reads an unsigned 128-bit integer (a distance bound): a JSON integer or the `$int` tag. Tags
+/// are parsed directly as `u128`, so values above `i128::MAX` are accepted too.
+pub(crate) fn read_u128(j: &Json, what: &str) -> Result<u128, ApiError> {
+    let out_of_range = |value: &dyn std::fmt::Display| {
+        ApiError::request(format!(
+            "{what} must be an unsigned 128-bit integer, not {value}"
+        ))
+    };
+    if let Json::Obj(entries) = j
+        && let Some(("$int", Json::Str(digits))) = tag(entries)
+        && is_decimal(digits)
+    {
+        return digits.parse::<u128>().map_err(|_| out_of_range(digits));
+    }
+    let i = read_int(j, what)?;
+    u128::try_from(i).map_err(|_| out_of_range(&i))
+}
+
+/// Reads a float: any JSON number or the `$float` tag (integers, including `$int` tags of any
+/// size, convert to the nearest float).
 pub(crate) fn read_float(j: &Json, what: &str) -> Result<f64, ApiError> {
     match j {
         Json::Float(x) => Ok(*x),
@@ -330,6 +356,15 @@ pub(crate) fn read_float(j: &Json, what: &str) -> Result<f64, ApiError> {
         Json::Obj(entries) => match tag(entries) {
             Some(("$float", Json::Str(s))) => parse_special_float(s)
                 .ok_or_else(|| ApiError::request(format!("{what}: invalid $float {s:?}"))),
+            // JavaScript sends integral numbers beyond 2^53 as their exact integers, which can
+            // exceed the i128 range of integer fields (1e300 is an integral double).
+            Some(("$int", Json::Str(digits))) if is_decimal(digits) => digits
+                .parse::<f64>()
+                .ok()
+                .filter(|x| x.is_finite())
+                .ok_or_else(|| {
+                    ApiError::request(format!("{what}: integer {digits} is out of range"))
+                }),
             Some(("$int", _)) => read_int(j, what).map(|i| i as f64),
             _ => Err(ApiError::request(format!(
                 "{what} must be a number, not an object"
@@ -368,16 +403,31 @@ pub(crate) fn value_json(v: &Value) -> Json {
         Value::Float(x) => float(*x),
         Value::Str(s) => Json::Str(s.to_string()),
         Value::List(items) => Json::Arr(items.iter().map(value_json).collect()),
-        Value::Map(map) => attrs_json(map),
+        Value::Map(map) => map_json(map, value_json),
+    }
+}
+
+/// An attribute value as JSON that keeps its type through JavaScript: like [`value_json`], but
+/// integral floats, which `JSON.parse` would turn into integers, are `$float` tags. Change sets
+/// and conflicts use it, so that their values can be sent back (replayed) unchanged.
+pub(crate) fn typed_value_json(v: &Value) -> Json {
+    match v {
+        Value::Float(x) if x.is_finite() && x.fract() == 0.0 => {
+            obj([("$float", Json::Str(format!("0x{:016x}", x.to_bits())))])
+        }
+        Value::List(items) => Json::Arr(items.iter().map(typed_value_json).collect()),
+        Value::Map(map) => map_json(map, typed_value_json),
+        other => value_json(other),
     }
 }
 
 /// An attribute map as a JSON object, escaped with `$map` when its only key is a tag name.
 pub(crate) fn attrs_json(map: &Attrs) -> Json {
-    let entries: Vec<(String, Json)> = map
-        .iter()
-        .map(|(k, v)| (k.to_string(), value_json(v)))
-        .collect();
+    map_json(map, value_json)
+}
+
+fn map_json(map: &Attrs, write: fn(&Value) -> Json) -> Json {
+    let entries: Vec<(String, Json)> = map.iter().map(|(k, v)| (k.to_string(), write(v))).collect();
     if tag(&entries).is_some() {
         obj([("$map", Json::Obj(entries))])
     } else {
@@ -433,15 +483,29 @@ fn read_map(entries: &[(String, Json)], what: &str) -> Result<Attrs, ApiError> {
 
 /// Reads an attribute object (`{"key": value, ...}`, tags allowed in the values) as pairs.
 pub(crate) fn read_attrs(j: &Json, what: &str) -> Result<Vec<(String, Value)>, ApiError> {
-    match j {
-        Json::Obj(entries) => entries
+    match dict(j) {
+        Some(entries) => entries
             .iter()
             .map(|(k, v)| Ok((k.clone(), read_value(v, what)?)))
             .collect(),
-        other => Err(ApiError::request(format!(
+        None => Err(ApiError::request(format!(
             "{what} must be an object, not {}",
-            other.type_name()
+            j.type_name()
         ))),
+    }
+}
+
+/// The entries of an object in a dictionary position (attributes, query parameters, maps keyed
+/// by node IDs, argument objects): the object itself, or the object inside its `{"$map": {...}}`
+/// escape. Senders escape a dictionary whose only key is a tag name (the JavaScript wrapper
+/// escapes every such object), exactly as for nested maps.
+pub(crate) fn dict(j: &Json) -> Option<&[(String, Json)]> {
+    match j {
+        Json::Obj(entries) => match entries.as_slice() {
+            [(key, Json::Obj(inner))] if key == "$map" => Some(inner),
+            _ => Some(entries),
+        },
+        _ => None,
     }
 }
 
@@ -785,6 +849,21 @@ mod tests {
         ] {
             assert!(read_float(&parse(bad).unwrap(), "x").is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn float_fields_accept_integers_of_any_size() {
+        // JavaScript sends the integral double 1e300 as the exact integer it holds.
+        let digits = format!("{:.0}", 1e300_f64);
+        let j = parse(&format!(r#"{{"$int":"{digits}"}}"#)).unwrap();
+        assert_eq!(read_float(&j, "x").unwrap(), 1e300);
+        let negative = parse(&format!(r#"{{"$int":"-{digits}"}}"#)).unwrap();
+        assert_eq!(read_float(&negative, "x").unwrap(), -1e300);
+        let e = read_int(&j, "w").unwrap_err();
+        assert!(e.message.contains("out of range"), "{}", e.message);
+        let huge = parse(&format!(r#"{{"$int":"1{}"}}"#, "0".repeat(400))).unwrap();
+        assert!(read_float(&huge, "x").is_err(), "beyond the float range");
+        assert!(read_float(&parse(r#"{"$int":"01"}"#).unwrap(), "x").is_err());
     }
 
     #[test]

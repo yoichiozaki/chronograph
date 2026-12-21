@@ -7,7 +7,7 @@
 
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { ChronographError, decode, encode, float, load } from "../../site/playground/chronograph.js";
+import { ChronographError, decode, encode, float, Float64, load } from "../../site/playground/chronograph.js";
 
 const path = process.argv[2] ?? "target/wasm32-unknown-unknown/wasm/chronograph_wasm.wasm";
 const cg = await load(await readFile(path));
@@ -82,6 +82,34 @@ check("exact 64-bit weights through BigInt", () => {
   );
 });
 
+check("integral numbers beyond the safe range are sent as the integers they hold", () => {
+  for (const sign of [1n, -1n]) {
+    const exact = sign * 1000000000000000128n;
+    const w = Number(exact);
+    assert.equal(BigInt(w), exact, "the number holds this integer exactly");
+    assert.deepEqual(encode(w), { $int: exact.toString() });
+    const s = cg.commit(base.snapshot, [{ op: "set_node_attr", id: "a", key: "num", value: { n: w, list: [w] } }]);
+    const num = cg.content(s.snapshot).nodes.find((n) => n.id === "a").attrs.num;
+    assert.equal(num.n, exact);
+    assert.equal(num.list[0], exact);
+  }
+  const s = cg.commit(base.snapshot, [{ op: "set_weight", u: "e", v: "f", weight: Number(1000000000000000128n) }]);
+  assert.equal(cg.content(s.snapshot).edges.find((e) => e.u === "e" && e.v === "f").weight, 1000000000000000128n);
+  assert.equal(encode(Number.MAX_SAFE_INTEGER), Number.MAX_SAFE_INTEGER);
+  assert.equal(encode(-Number.MAX_SAFE_INTEGER), -Number.MAX_SAFE_INTEGER);
+  assert.deepEqual(encode(2 ** 53), { $int: "9007199254740992" });
+  assert.deepEqual(encode(-0), { $float: "0x8000000000000000" });
+  assert.equal(encode(2.5), 2.5);
+  // float() keeps an integral value a float, and float fields accept integral numbers of any size.
+  const f = cg.commit(base.snapshot, [{ op: "set_node_attr", id: "a", key: "f", value: float(2 ** 60) }]);
+  const stored = cg.content(f.snapshot).nodes.find((n) => n.id === "a").attrs.f;
+  assert.equal(typeof stored, "number", "a float comes back as a number, an integer beyond 2^53 as a BigInt");
+  assert.equal(stored, 2 ** 60);
+  const layout = cg.run(base.snapshot, "circular_layout", { scale: 1e300 });
+  assert.ok(layout.every(([, [x, y]]) => Number.isFinite(x) && Number.isFinite(y) && Math.abs(x) <= 1e300));
+  assert.ok(layout.some(([, [x]]) => Math.abs(x) > 1e299));
+});
+
 check("attribute values round-trip (BigInt, NaN, -0, tag-like keys)", () => {
   const value = { big: -9223372036854775808n, nan: NaN, inf: -Infinity, zero: -0, esc: { $int: "x" }, list: [1, 2.5, null] };
   const s = cg.commit(base.snapshot, [{ op: "set_node_attr", id: "a", key: "v", value }]);
@@ -92,6 +120,63 @@ check("attribute values round-trip (BigInt, NaN, -0, tag-like keys)", () => {
   const asInt = cg.commit(base.snapshot, [{ op: "set_node_attr", id: "a", key: "k", value: 1 }]);
   const asFloat = cg.commit(base.snapshot, [{ op: "set_node_attr", id: "a", key: "k", value: float(1) }]);
   assert.notEqual(asInt.digest, asFloat.digest, "Int(1) and Float(1.0) are different values");
+});
+
+check("a tag name as the only key of attrs or of a node-keyed map keeps its meaning", () => {
+  for (const key of ["$int", "$float", "$map"]) {
+    for (const value of ["5", 5, { inner: 1 }, { [key]: "x" }]) {
+      const attrs = { [key]: value };
+      const multi = cg.create({ multigraph: true, edits: [
+        { op: "add_node", id: "a", attrs }, { op: "add_node", id: "b" },
+        { op: "add_parallel_edge", u: "a", v: "b", key: "k", weight: 1, attrs },
+      ] });
+      const c = cg.content(multi.snapshot);
+      assert.deepEqual(c.nodes.find((n) => n.id === "a").attrs, attrs);
+      assert.deepEqual(c.parallel[0].attrs, attrs);
+      const simple = cg.create({ edits: [{ op: "add_node", id: "a" }, { op: "add_node", id: "b" }, { op: "add_edge", u: "a", v: "b", weight: 1, attrs }] });
+      assert.deepEqual(cg.content(simple.snapshot).edges[0].attrs, attrs);
+      cg.release([multi.snapshot, simple.snapshot]);
+    }
+    const s = cg.create({ edits: [{ op: "add_node", id: key }, { op: "add_node", id: "z" }, { op: "add_edge", u: key, v: "z", weight: 1 }, { op: "add_edge", u: "z", v: key, weight: 1 }] });
+    const ppr = new Map(cg.run(s.snapshot, "personalized_pagerank", { personalization: { [key]: 1 } }));
+    assert.ok(ppr.get(key) > ppr.get("z"), `${key}: ${[...ppr]}`);
+    cg.release([s.snapshot]);
+  }
+});
+
+check("change sets keep integral floats floats when replayed", () => {
+  const nested = (x) => ({ list: [float(x), 1, [float(x)]], map: { f: float(x), i: 1, $int: float(x) } });
+  const start = cg.commit(base.snapshot, [
+    { op: "set_node_attr", id: "b", key: "old", value: float(3) },
+    { op: "set_edge_attr", u: "a", v: "b", key: "old", value: nested(3) },
+  ]);
+  const target = cg.commit(start.snapshot, [
+    { op: "set_node_attr", id: "a", key: "x", value: float(1) },
+    { op: "set_node_attr", id: "a", key: "n", value: nested(2) },
+    { op: "set_node_attr", id: "b", key: "old", value: float(4) },
+    { op: "remove_edge_attr", u: "a", v: "b", key: "old" },
+    { op: "set_edge_attr", u: "c", v: "d", key: "y", value: nested(5) },
+  ]);
+  for (const op of ["diff", "diff_by_content"]) {
+    const diff = cg.call(op, { old: start.snapshot, new: target.snapshot });
+    assert.equal(cg.call("apply_diff", { snapshot: start.snapshot, diff }).digest, target.digest, op);
+  }
+  const diff = cg.diff(start.snapshot, target.snapshot);
+  const x = diff.node_attr_changes.find(([n, k]) => n === "a" && k === "x");
+  assert.deepEqual(x, ["a", "x", null, float(1)]);
+  assert.ok(x[3] instanceof Float64);
+  assert.equal(x[3] + 1, 2, "Float64 works in arithmetic");
+  // A replacement and a removal apply on their exact base (the old value is the float 1.0).
+  const next = cg.commit(target.snapshot, [{ op: "set_node_attr", id: "a", key: "x", value: float(2) }]);
+  assert.equal(cg.call("apply_diff", { snapshot: target.snapshot, diff: cg.diff(target.snapshot, next.snapshot) }).digest, next.digest);
+  const back = cg.diff(target.snapshot, start.snapshot);
+  assert.equal(cg.call("apply_diff", { snapshot: target.snapshot, diff: back }).digest, cg.call("info", { snapshot: start.snapshot }).digest);
+  // Int(1) and Float(1.0) stay distinct through a replay.
+  const asInt = cg.commit(start.snapshot, [{ op: "set_node_attr", id: "a", key: "x", value: 1 }]);
+  const intDiff = cg.diff(start.snapshot, asInt.snapshot);
+  assert.deepEqual(intDiff.node_attr_changes, [["a", "x", null, 1]]);
+  assert.equal(cg.call("apply_diff", { snapshot: start.snapshot, diff: intDiff }).digest, asInt.digest);
+  assert.notEqual(asInt.digest, cg.commit(start.snapshot, [{ op: "set_node_attr", id: "a", key: "x", value: float(1) }]).digest);
 });
 
 check("queries with parameters", () => {
@@ -156,6 +241,73 @@ check("layouts and operators", () => {
   assert.equal(ego.nodes, 4);
 });
 
+check("Python's optional arguments and names reach the algorithms", () => {
+  const pr = new Map(cg.run(base.snapshot, "personalized_pagerank", { personalization: { a: 1 }, nstart: { a: 0.5, f: 0.5 }, dangling: { a: 1 } }));
+  assert.equal(pr.size, 6);
+  const sampled = cg.run(base.snapshot, "betweenness_centrality", { k: 3, seed: 7 });
+  assert.deepEqual(sampled, cg.run(base.snapshot, "betweenness_centrality", { k: 3, seed: 7 }), "seeded sampling is deterministic");
+  assert.ok(sampled.every(([, x]) => Number.isFinite(x)));
+  const all = new Map(cg.run(base.snapshot, "eccentricity"));
+  assert.equal(cg.run(base.snapshot, "eccentricity", { v: "c" }), all.get("c"));
+  assert.throws(() => cg.run(base.snapshot, "eccentricity", { v: "zz" }), (e) => e.name === "NodeNotFoundError");
+  assert.deepEqual(new Map(cg.run(base.snapshot, "single_source_shortest_path_length", { node: "a", cutoff: 1 })), new Map([["a", 0], ["b", 1]]));
+  const hh = cg.call("generate", { generator: "havel_hakimi_graph", args: { degree_sequence: [2, 2, 2] } });
+  assert.deepEqual([hh.nodes, hh.edges], [3, 3]);
+  cg.release([hh.snapshot]);
+});
+
+check("distance bounds take any unsigned 128-bit BigInt", () => {
+  const cycle = cg.create({ edits: [{ op: "add_node", id: "a" }, { op: "add_node", id: "b" },
+    { op: "add_edge", u: "a", v: "b", weight: 1 }, { op: "add_edge", u: "b", v: "a", weight: 1 }] });
+  for (const bound of [2n ** 127n - 1n, 2n ** 127n, 2n ** 128n - 1n]) {
+    assert.deepEqual(cg.run(cycle.snapshot, "single_source_shortest_path_length", { node: "a", cutoff: bound }), [["a", 0], ["b", 1]]);
+    assert.equal(cg.run(cycle.snapshot, "ego_graph", { n: "a", radius: bound }).nodes, 2);
+  }
+  for (const bad of [-1n, -1, 2n ** 128n]) {
+    assert.throws(() => cg.run(cycle.snapshot, "single_source_shortest_path_length", { node: "a", cutoff: bad }), (e) => e.name === "RequestError");
+    assert.throws(() => cg.run(cycle.snapshot, "ego_graph", { n: "a", radius: bad }), (e) => e.name === "RequestError");
+  }
+  cg.release([cycle.snapshot]);
+});
+
+check("release frees exactly the listed live handles, BigInt or number", () => {
+  const before = cg.call("handles");
+  const { snapshot: h } = cg.create({ edits: [{ op: "add_node", id: "a" }] });
+  const { index: i } = cg.call("index", { snapshot: h, kind: "shortest_paths", source: "a" });
+  assert.equal(cg.call("info", { snapshot: BigInt(h) }).nodes, 1);
+  for (const [snapshots, indexes] of [[[h, 99999], []], [[h], [h]], [[i], []], [[h, h], []], [[h], [i, -1]]]) {
+    assert.throws(() => cg.release(snapshots, indexes), (e) => e.name === "HandleError", JSON.stringify([snapshots, indexes]));
+  }
+  assert.deepEqual(cg.call("handles"), { snapshots: before.snapshots + 1, indexes: before.indexes + 1 }, "nothing was released");
+  assert.deepEqual(cg.release([BigInt(h)], [BigInt(i)]), { released: 2 });
+  assert.deepEqual(cg.call("handles"), before);
+  assert.throws(() => cg.release([h]), (e) => e.name === "HandleError", "already released");
+});
+
+check("summaries skip the digest on request", () => {
+  const quick = cg.call("commit", { parent: base.snapshot, edits: [{ op: "add_node", id: "q" }], digest: false });
+  assert.equal(quick.digest, null);
+  assert.equal(quick.nodes, 7);
+  assert.match(cg.call("info", { snapshot: quick.snapshot }).digest, /^[0-9a-f]{64}$/);
+  assert.equal(cg.commit(base.snapshot, []).digest, cg.call("info", { snapshot: base.snapshot }).digest);
+  assert.throws(() => cg.call("info", { snapshot: base.snapshot, digest: false }), (e) => e.name === "RequestError");
+  cg.release([quick.snapshot]);
+});
+
+check("create() reports unknown options instead of ignoring them", () => {
+  const before = cg.call("handles").snapshots;
+  for (const options of [{ directd: false }, { edit: [{ op: "add_node", id: "a" }] }, { directed: false, mesage: "x" }]) {
+    assert.throws(() => cg.create(options), (e) => e.name === "RequestError" && e.message.startsWith("unknown field request."), JSON.stringify(options));
+  }
+  assert.equal(cg.call("handles").snapshots, before, "a rejected create allocates nothing");
+  assert.throws(() => cg.call("create", { op: "commit" }), TypeError);
+  const plain = cg.create();
+  assert.deepEqual([plain.directed, plain.multigraph, plain.message, plain.nodes, plain.timestamp], [true, false, "", 0, null]);
+  const full = cg.create({ directed: false, multigraph: true, message: "m", timestamp: 5, edits: [{ op: "add_node", id: "a" }], unused: undefined });
+  assert.deepEqual([full.directed, full.multigraph, full.message, full.nodes, full.timestamp], [false, true, "m", 1, 5]);
+  cg.release([plain.snapshot, full.snapshot]);
+});
+
 check("malformed requests never break the instance", () => {
   assert.throws(() => cg.call("no_such_op"), (e) => e.name === "RequestError");
   assert.throws(() => cg.call("info", { snapshot: 99999 }), (e) => e.name === "HandleError");
@@ -163,3 +315,6 @@ check("malformed requests never break the instance", () => {
 });
 
 console.log(`${checks} checks passed`);
+
+// The Playground's own logic, against the same module.
+await import("./playground.mjs");

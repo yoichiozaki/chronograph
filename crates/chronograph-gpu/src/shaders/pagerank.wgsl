@@ -5,7 +5,10 @@
 //   ranks: next[v] = (1 - d)/n + d * dangling/n + d * sum of contrib over the sources of v,
 //          and |next[v] - rank[v]| summed per workgroup;
 //   reduce_change: the L1 change into partial[groups + 1].
-// Sources are listed in ID order, the summation order of the CPU implementation.
+// The incoming sum is accumulated in 64-bit fixed point (two u32 words, 60 fractional bits):
+// integer addition is exact and associative on every backend, so the sum is independent of the
+// in-degree and of the summation order, where a sequential f32 sum loses about n * 2^-24 of its
+// value at a vertex with n incoming arcs.
 
 struct Params {
     n: u32,
@@ -83,6 +86,35 @@ fn reduce_dangling(@builtin(local_invocation_index) lid: u32) {
     reduce_into(lid, params.groups);
 }
 
+// round(c * 2^60) as a 64-bit integer (x: low word, y: high word), for 0 <= c < 8. A
+// contribution is at most the total rank mass (1), so the sum of a vertex's contributions stays
+// below 8 and fits as well. Zero, subnormals and terms below 2^-61 round to 0.
+fn fixed(c: f32) -> vec2<u32> {
+    let bits = bitcast<u32>(c);
+    let exponent = i32((bits >> 23u) & 0xffu);
+    if (exponent == 0) {
+        return vec2<u32>(0u, 0u);
+    }
+    // c = m * 2^(exponent - 150) with a 24-bit m, so c * 2^60 = m * 2^(exponent - 90).
+    let m = (bits & 0x7fffffu) | 0x800000u;
+    let shift = exponent - 90;
+    if (shift < 0) {
+        let k = u32(-shift);
+        if (k > 24u) {
+            return vec2<u32>(0u, 0u);
+        }
+        return vec2<u32>((m + (1u << (k - 1u))) >> k, 0u);
+    }
+    let k = u32(shift);
+    if (k == 0u) {
+        return vec2<u32>(m, 0u);
+    }
+    if (k < 32u) {
+        return vec2<u32>(m << k, m >> (32u - k));
+    }
+    return vec2<u32>(0u, m << (k - 32u));
+}
+
 @compute @workgroup_size(256)
 fn ranks(
     @builtin(workgroup_id) wid: vec3<u32>,
@@ -92,13 +124,18 @@ fn ranks(
     let v = vertex(wid, groups, lid);
     var change = 0.0;
     if (v < params.n) {
-        var sum = 0.0;
+        var low = 0u;
+        var high = 0u;
         let end = offsets[v + 1u];
         for (var e = offsets[v]; e < end; e = e + 1u) {
-            sum = sum + contrib[sources[e]];
+            let term = fixed(contrib[sources[e]]);
+            let sum = low + term.x;
+            high = high + term.y + select(0u, 1u, sum < low);
+            low = sum;
         }
+        let incoming = ldexp(f32(high), -28) + ldexp(f32(low), -60);
         let base = params.teleport + params.damping * partial[params.groups] / f32(params.n);
-        let value = base + params.damping * sum;
+        let value = base + params.damping * incoming;
         change = abs(value - rank[v]);
         next[v] = value;
     }
