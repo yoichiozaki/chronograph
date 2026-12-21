@@ -43,7 +43,8 @@ RETURN [DISTINCT] item [AS name], ... | *
   (its conjuncts are checked as soon as their variables are bound).
 - `RETURN` items without aggregates group the rows when any item aggregates; `DISTINCT` removes
   duplicate rows; `ORDER BY` may use the column names; `SKIP` and `LIMIT` take nonnegative
-  integers (literals or parameters). Without `MATCH`, `RETURN` evaluates once (`RETURN 1 + 2`).
+  integers (literals or parameters; like variable-length bounds they are 64-bit on every
+  platform, WebAssembly included). Without `MATCH`, `RETURN` evaluates once (`RETURN 1 + 2`).
 - Queries are read-only: `CREATE`, `SET`, `DELETE`, `MERGE`, `WITH`, `UNWIND` and
   `OPTIONAL MATCH` are rejected. `//` and `/* */` comments are allowed.
 

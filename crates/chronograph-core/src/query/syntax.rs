@@ -44,8 +44,9 @@ pub(crate) struct RelPat {
     pub(crate) types: Vec<String>,
     pub(crate) props: Vec<(String, Expr)>,
     pub(crate) dir: Dir,
-    /// Variable length: minimum and optional maximum number of edges.
-    pub(crate) hops: Option<(usize, Option<usize>)>,
+    /// Variable length: minimum and optional maximum number of edges (64-bit on every target,
+    /// so that bounds never wrap where `usize` is narrower).
+    pub(crate) hops: Option<(u64, Option<u64>)>,
 }
 
 #[derive(Debug)]
@@ -606,11 +607,12 @@ impl Parser<'_> {
                 }
             }
             if self.eat("*") {
-                let bound = |p: &mut Self| -> Option<usize> {
+                let bound = |p: &mut Self| -> Option<u64> {
                     match *p.tok() {
-                        Tok::Int(n) if n >= 0 => {
+                        Tok::Int(n) => {
+                            let n = u64::try_from(n).ok()?;
                             p.i += 1;
-                            Some(n as usize)
+                            Some(n)
                         }
                         _ => None,
                     }

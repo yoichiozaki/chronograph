@@ -481,6 +481,57 @@ fn predicates_bind_tighter_than_comparisons() {
     }
 }
 
+/// The same expectations as the wasm32 smoke test (tests/wasm/smoke.mjs), where `usize` has 32
+/// bits: counts and bounds at and beyond `2^32` must not wrap.
+#[test]
+fn counts_and_length_bounds_are_64_bit() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b"]).unwrap();
+    g.add_edge("a", "b", 1).unwrap();
+    let snap = g.commit("");
+    let pairs = |xs: &[(&str, &str)]| -> Vec<Vec<Value>> {
+        xs.iter().map(|(n, m)| vec![s(n), s(m)]).collect()
+    };
+    for k in [
+        "4294967295",
+        "4294967296",
+        "4294967297",
+        "9223372036854775807",
+    ] {
+        assert!(
+            run(&snap, &format!("MATCH (n) RETURN n SKIP {k}"))
+                .rows
+                .is_empty()
+        );
+        assert_eq!(
+            run(&snap, &format!("MATCH (n) RETURN n LIMIT {k}")).rows,
+            [vec![s("a")], vec![s("b")]]
+        );
+        for pattern in [format!("[*{k}]"), format!("[*{k}..]"), format!("[*2..{k}]")] {
+            let text = format!("MATCH (n)-{pattern}->(m) RETURN n, m");
+            assert!(run(&snap, &text).rows.is_empty(), "{text}");
+        }
+        assert_eq!(
+            run(&snap, &format!("MATCH (n)-[*0..{k}]->(m) RETURN n, m")).rows,
+            pairs(&[("a", "a"), ("a", "b"), ("b", "b")])
+        );
+        assert_eq!(
+            run(&snap, &format!("MATCH (n)-[*1..{k}]->(m) RETURN n, m")).rows,
+            pairs(&[("a", "b")])
+        );
+    }
+    let k = Value::Int(1 << 32);
+    assert!(
+        with(&snap, "MATCH (n) RETURN n SKIP $k", &[("k", k.clone())])
+            .rows
+            .is_empty()
+    );
+    assert_eq!(
+        with(&snap, "MATCH (n) RETURN n LIMIT $k", &[("k", k)]).rows,
+        [vec![s("a")], vec![s("b")]]
+    );
+}
+
 #[test]
 fn labels_types_properties_ordering_and_paging() {
     let mut g = Graph::directed();

@@ -101,6 +101,31 @@ check("queries with parameters", () => {
   assert.throws(() => cg.query(base.snapshot, "MATCH (n) RETURN 😀"), (e) => e.name === "QuerySyntaxError" && e.details.position === 17);
 });
 
+check("query counts and length bounds at 2^32 do not wrap", () => {
+  // usize has 32 bits here; the native query tests expect the same rows.
+  const ab = cg.create({
+    directed: true,
+    edits: [
+      { op: "add_node", id: "a" },
+      { op: "add_node", id: "b" },
+      { op: "add_edge", u: "a", v: "b", weight: 1 },
+    ],
+  }).snapshot;
+  const rows = (text, params) => cg.query(ab, text, params).rows;
+  for (const k of ["4294967295", "4294967296", "4294967297", "9223372036854775807"]) {
+    assert.deepEqual(rows(`MATCH (n) RETURN n SKIP ${k}`), [], k);
+    assert.deepEqual(rows(`MATCH (n) RETURN n LIMIT ${k}`), [["a"], ["b"]], k);
+    for (const p of [`[*${k}]`, `[*${k}..]`, `[*2..${k}]`]) {
+      assert.deepEqual(rows(`MATCH (n)-${p}->(m) RETURN n, m`), [], p);
+    }
+    assert.deepEqual(rows(`MATCH (n)-[*0..${k}]->(m) RETURN n, m`), [["a", "a"], ["a", "b"], ["b", "b"]], k);
+    assert.deepEqual(rows(`MATCH (n)-[*1..${k}]->(m) RETURN n, m`), [["a", "b"]], k);
+  }
+  assert.deepEqual(rows("MATCH (n) RETURN n SKIP $k", { k: 4294967296 }), []);
+  assert.deepEqual(rows("MATCH (n) RETURN n LIMIT $k", { k: 4294967296 }), [["a"], ["b"]]);
+  cg.release([ab]);
+});
+
 check("time travel and snapshots as bytes", () => {
   const t1 = cg.commit(base.snapshot, [{ op: "add_node", id: "x" }], "t1", 100);
   const t2 = cg.commit(t1.snapshot, [{ op: "remove_node", id: "x" }], "t2", 200);

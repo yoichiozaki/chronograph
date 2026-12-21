@@ -1293,7 +1293,9 @@ impl Matcher<'_, '_, '_> {
     }
 
     /// Trails of `min..=max` edges from `start` (no edge twice, none bound elsewhere in the
-    /// clause), depth first with an explicit stack.
+    /// clause), depth first with an explicit stack. The bounds stay 64-bit: a trail uses each
+    /// edge at most once, so a minimum above the number of edges matches nothing and a larger
+    /// maximum changes nothing.
     #[allow(clippy::too_many_arguments)]
     fn expand_variable(
         &mut self,
@@ -1301,10 +1303,13 @@ impl Matcher<'_, '_, '_> {
         rel: &RelPat,
         pat: &NodePat,
         start: u32,
-        min: usize,
-        max: Option<usize>,
+        min: u64,
+        max: Option<u64>,
         row: &mut Row,
     ) -> Result<()> {
+        if min > self.cx.g.edges as u64 {
+            return Ok(());
+        }
         let rel_slot = self.slot(&rel.var);
         let node_slot = self.slot(&pat.var);
         // (node, its neighbors, next neighbor to try)
@@ -1347,10 +1352,11 @@ impl Matcher<'_, '_, '_> {
                 continue;
             }
             path.push(edge);
-            if path.len() >= min {
+            let len = path.len() as u64;
+            if len >= min {
                 visit(self, &path, next, row)?;
             }
-            if max.is_none_or(|m| path.len() < m) {
+            if max.is_none_or(|m| len < m) {
                 let around = self.neighbors(next, rel.dir);
                 stack.push((next, around, 0));
             } else {
@@ -1642,7 +1648,9 @@ fn project(cx: &Cx<'_>, q: &Query, names: &[String], rows: Vec<Row>) -> Result<Q
             aliases: None,
         };
         match cx.eval(e, &scope, None)? {
-            V::Int(n) if n >= 0 => Ok(Some(n as usize)),
+            // No result has more than `usize::MAX` rows, so a larger count (possible where
+            // `usize` has 32 bits) means the same as `usize::MAX`.
+            V::Int(n) if n >= 0 => Ok(Some(usize::try_from(n).unwrap_or(usize::MAX))),
             other => Err(err(format!(
                 "{what} needs a nonnegative integer, got {}",
                 match other {
