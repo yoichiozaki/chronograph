@@ -509,3 +509,134 @@ fn negative_undirected_edges_and_self_loops_are_negative_cycles() {
     );
     assert!(!negative_edge_cycle(&e, "cost").unwrap());
 }
+
+/// A directed graph with the given extra nodes and `(u, v, cost)` arcs (integer weight 1).
+fn costed(nodes: &[&str], arcs: &[(&str, &str, f64)]) -> Snapshot {
+    let mut g = Graph::directed();
+    let mut names: Vec<&str> = nodes.to_vec();
+    names.extend(arcs.iter().flat_map(|&(u, v, _)| [u, v]));
+    names.sort_unstable();
+    names.dedup();
+    g.add_nodes(names).unwrap();
+    for &(u, v, c) in arcs {
+        g.add_edge(u, v, 1).unwrap();
+        g.set_edge_attr(u, v, "cost", c).unwrap();
+    }
+    g.commit("costs")
+}
+
+fn ids(path: &[&str]) -> Vec<Arc<str>> {
+    path.iter().map(|&x| Arc::from(x)).collect()
+}
+
+#[test]
+fn bellman_ford_detects_negative_cycles_that_float_sums_lose() {
+    // A self-loop of -1e308 saturates float sums at -inf; -1 next to -2**54 rounds away; so do
+    // longer cycles at any magnitude, including those beyond 128-bit fixed point.
+    let tiny = 2f64.powi(-1000);
+    type Case<'a> = (&'a [&'a str], Vec<(&'a str, &'a str, f64)>, &'a [&'a str]);
+    let cases: [Case; 7] = [
+        (&[], vec![("a", "a", -1e308)], &["a", "a"]),
+        (&["b", "c"], vec![("a", "a", -1e308)], &["a", "a"]),
+        (
+            &[],
+            vec![("a", "b", -(2f64.powi(54))), ("b", "b", -1.0)],
+            &["b", "b"],
+        ),
+        (
+            &[],
+            vec![
+                ("a", "b", -(2f64.powi(54))),
+                ("b", "c", -1.0),
+                ("c", "b", 0.0),
+            ],
+            &["b", "c", "b"],
+        ),
+        (
+            &[],
+            vec![
+                ("a", "b", -(2f64.powi(100))),
+                ("b", "c", -(2f64.powi(-30))),
+                ("c", "b", 0.0),
+            ],
+            &["b", "c", "b"],
+        ),
+        (
+            &[],
+            vec![
+                ("a", "b", -(2f64.powi(1000))),
+                ("b", "c", -tiny),
+                ("c", "b", 0.0),
+            ],
+            &["b", "c", "b"],
+        ),
+        // Zero only up to rounding: 0.1 + 0.2 - fl(0.1 + 0.2) is -2**-55 exactly.
+        (
+            &[],
+            vec![("a", "b", 0.1), ("b", "c", 0.2), ("c", "a", -(0.1 + 0.2))],
+            &["a", "b", "c", "a"],
+        ),
+    ];
+    for (nodes, arcs, cycle) in &cases {
+        let s = costed(nodes, arcs);
+        assert!(negative_edge_cycle(&s, "cost").unwrap(), "{arcs:?}");
+        assert_eq!(
+            find_negative_cycle(&s, "a", "cost").unwrap(),
+            Some(ids(cycle))
+        );
+        let err = single_source_bellman_ford_path_length(&s, "a", "cost").unwrap_err();
+        assert_eq!(
+            err,
+            Error::NegativeCycle(cycle.iter().map(|x| x.to_string()).collect())
+        );
+        assert!(matches!(johnson(&s, "cost"), Err(Error::NegativeCycle(_))));
+    }
+    // Unreachable from an isolated source.
+    let s = costed(&["b", "c"], &[("a", "a", -1e308)]);
+    assert_eq!(find_negative_cycle(&s, "b", "cost").unwrap(), None);
+    assert_eq!(
+        single_source_bellman_ford_path_length(&s, "b", "cost").unwrap(),
+        [(Arc::from("b"), 0.0)].into_iter().collect()
+    );
+    // Positive only up to rounding: 0.1 + 0.2 - 0.3 is 2**-55 exactly, not a negative cycle.
+    let s = costed(&[], &[("a", "b", 0.1), ("b", "c", 0.2), ("c", "a", -0.3)]);
+    assert!(!negative_edge_cycle(&s, "cost").unwrap());
+    assert_eq!(
+        bellman_ford_path_length(&s, "a", "c", "cost").unwrap(),
+        Some(0.1 + 0.2)
+    );
+    // Exactly zero after a huge prefix: no cycle, and float sums along the tree.
+    let big = 2f64.powi(1000);
+    let s = costed(&[], &[("a", "b", big), ("b", "c", tiny), ("c", "b", -tiny)]);
+    assert!(!negative_edge_cycle(&s, "cost").unwrap());
+    assert_eq!(
+        bellman_ford_path(&s, "a", "c", "cost").unwrap(),
+        Some(ids(&["a", "b", "c"]))
+    );
+    assert_eq!(
+        bellman_ford_path_length(&s, "a", "c", "cost").unwrap(),
+        Some(big)
+    );
+}
+
+#[test]
+fn bellman_ford_reports_unrepresentable_distances() {
+    // No cycle, but the cheapest cost to c is -2e308.
+    let s = costed(&[], &[("a", "b", -1e308), ("b", "c", -1e308)]);
+    assert!(!negative_edge_cycle(&s, "cost").unwrap());
+    assert_eq!(
+        bellman_ford_path(&s, "a", "c", "cost").unwrap(),
+        Some(ids(&["a", "b", "c"]))
+    );
+    assert_eq!(
+        bellman_ford_path_length(&s, "a", "b", "cost").unwrap(),
+        Some(-1e308)
+    );
+    for err in [
+        bellman_ford_path_length(&s, "a", "c", "cost").unwrap_err(),
+        single_source_bellman_ford(&s, "a", "cost").unwrap_err(),
+        all_pairs_bellman_ford_path_length(&s, "cost").unwrap_err(),
+    ] {
+        assert_eq!(err, Error::Overflow("distance"));
+    }
+}

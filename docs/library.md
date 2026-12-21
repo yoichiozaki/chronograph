@@ -108,13 +108,17 @@ costs its integer weight), so costs may be fractional or negative. Costs are `in
 attributes (`+inf` makes an edge impassable; `NaN`, `-inf` and other values raise
 `InvalidValueError`), results are floats summed along each path, and ties are broken by ID. A
 negative undirected edge is a negative cycle, as in NetworkX; a cycle of negative total cost
-raises `NegativeCycleError` (with `.cycle`) where shortest paths become undefined.
+raises `NegativeCycleError` (with `.cycle`) where shortest paths become undefined. Bellman–Ford
+compares path costs exactly, so a reachable cycle is negative exactly when its costs add up to
+less than zero, even where float sums would round the difference away (NetworkX's float
+comparisons miss such cycles); a distance whose float sum leaves the `float` range raises
+`LimitExceededError`.
 
 | Function | Method | Cost |
 |---|---|---|
 | `dijkstra_path`, `dijkstra_path_length`, `single_source_dijkstra`, `single_source_dijkstra_path_length`, `multi_source_dijkstra_path_length` | Dijkstra on nonnegative costs (a negative one raises `InvalidValueError`), with `cutoff` | `O(m + n log n)` |
 | `all_pairs_dijkstra_path_length` | Dijkstra from every node | `O(n (m + n log n))` |
-| `bellman_ford_path`, `bellman_ford_path_length`, `single_source_bellman_ford`, `single_source_bellman_ford_path_length` | Bellman–Ford in rounds over the improved nodes; after round `n` the predecessor graph yields the negative cycle | `O(n m)` worst case |
+| `bellman_ford_path`, `bellman_ford_path_length`, `single_source_bellman_ford`, `single_source_bellman_ford_path_length` | Bellman–Ford in rounds over the improved nodes on exact costs; after round `n` the predecessor graph yields the negative cycle | `O(n m)` worst case |
 | `all_pairs_bellman_ford_path_length` | Bellman–Ford from every node | `O(n² m)` worst case |
 | `negative_edge_cycle`, `find_negative_cycle` | Bellman–Ford from every node at once, or from `source`; the cycle starts at its smallest ID | `O(n m)` worst case |
 | `johnson` | Johnson: Bellman–Ford potentials, then Dijkstra on reweighted costs | `O(n m + n (m + n log n))` |

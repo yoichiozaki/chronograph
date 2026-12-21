@@ -12,10 +12,13 @@
 //!
 //! Distances are `f64` sums accumulated along each path from its source. Integer attributes
 //! become the nearest `f64` (exact up to `2**53`); a cost of `+inf` makes an edge impassable
-//! for paths; `NaN`, `-inf` and non-numeric values are rejected. With fractional costs, a cycle
-//! whose total is zero only up to rounding may be reported as negative.
+//! for paths; `NaN`, `-inf` and non-numeric values are rejected. Bellman–Ford compares path
+//! costs exactly (as integers counting units of the lowest set bit of any cost), so a cycle is
+//! negative exactly when its costs add up to less than zero, however much rounding the float
+//! sums would lose; a distance whose float sum leaves the `f64` range is an
+//! [`Error::Overflow`].
 
-use std::cmp::Reverse;
+use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 use std::sync::Arc;
 
@@ -90,6 +93,11 @@ impl Costs {
         &self.out[start..start + g.out(v).len()]
     }
 
+    /// The cost of arc `u -> v`, which must exist.
+    fn arc(&self, g: &Frozen, u: usize, v: usize) -> f64 {
+        self.out[slot(g.out(u), g.out_start(u), v)]
+    }
+
     /// The first negative cost in ID order as `(u, v, cost)`.
     fn first_negative(&self, g: &Frozen) -> Option<(usize, usize, f64)> {
         (0..g.n()).find_map(|u| {
@@ -119,21 +127,229 @@ fn number(value: &Value) -> Option<f64> {
     (!x.is_nan() && x != f64::NEG_INFINITY).then_some(x)
 }
 
-/// Shortest-path tree: distances (`+inf` if unreached) and predecessors.
+/// Exact sums of finite costs: integers counting units of `2^lsb` (see [`Scale`]).
+trait Exact: Copy + Ord {
+    fn zero() -> Self;
+    /// `m · 2^shift`.
+    fn from_parts(m: i64, shift: u32) -> Self;
+    fn add(self, other: Self) -> Self;
+}
+
+impl Exact for i128 {
+    fn zero() -> Self {
+        0
+    }
+    fn from_parts(m: i64, shift: u32) -> Self {
+        i128::from(m) << shift
+    }
+    fn add(self, other: Self) -> Self {
+        self.wrapping_add(other)
+    }
+}
+
+/// A two's-complement integer of `64 N` bits, least significant word first.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Wide<const N: usize>([u64; N]);
+
+impl<const N: usize> Wide<N> {
+    fn negate(self) -> Self {
+        let mut out = [0u64; N];
+        let mut carry = true;
+        for (o, &w) in out.iter_mut().zip(&self.0) {
+            let (x, c) = (!w).overflowing_add(u64::from(carry));
+            *o = x;
+            carry = c;
+        }
+        Wide(out)
+    }
+}
+
+impl<const N: usize> Ord for Wide<N> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // The top word carries the sign; the lower words compare as unsigned digits.
+        (self.0[N - 1] as i64)
+            .cmp(&(other.0[N - 1] as i64))
+            .then_with(|| {
+                self.0[..N - 1]
+                    .iter()
+                    .rev()
+                    .cmp(other.0[..N - 1].iter().rev())
+            })
+    }
+}
+
+impl<const N: usize> PartialOrd for Wide<N> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<const N: usize> Exact for Wide<N> {
+    fn zero() -> Self {
+        Wide([0; N])
+    }
+    fn from_parts(m: i64, shift: u32) -> Self {
+        let mut out = [0u64; N];
+        let (word, bit) = ((shift / 64) as usize, shift % 64);
+        let magnitude = m.unsigned_abs();
+        out[word] = magnitude << bit;
+        if bit > 0 && word + 1 < N {
+            out[word + 1] = magnitude >> (64 - bit);
+        }
+        if m < 0 { Wide(out).negate() } else { Wide(out) }
+    }
+    fn add(self, other: Self) -> Self {
+        let mut out = [0u64; N];
+        let mut carry = false;
+        for (i, o) in out.iter_mut().enumerate() {
+            let (x, c1) = self.0[i].overflowing_add(other.0[i]);
+            let (y, c2) = x.overflowing_add(u64::from(carry));
+            *o = y;
+            carry = c1 || c2;
+        }
+        Wide(out)
+    }
+}
+
+/// Calls `f::<T>(args)` with the narrowest [`Exact`] type that holds `bits` signed bits.
+macro_rules! with_exact {
+    ($bits:expr, $f:ident($($arg:expr),* $(,)?)) => {
+        match $bits {
+            0..=128 => $f::<i128>($($arg),*),
+            129..=256 => $f::<Wide<4>>($($arg),*),
+            257..=1024 => $f::<Wide<16>>($($arg),*),
+            _ => $f::<Wide<36>>($($arg),*),
+        }
+    };
+}
+
+/// A finite nonzero `x` as `m · 2^e` with an odd `m`.
+fn parts(x: f64) -> (i64, i32) {
+    let bits = x.to_bits();
+    let exponent = ((bits >> 52) & 0x7ff) as i32;
+    let fraction = bits & ((1 << 52) - 1);
+    let (m, e) = if exponent == 0 {
+        (fraction, -1074)
+    } else {
+        (fraction | (1 << 52), exponent - 1075)
+    };
+    let zeros = m.trailing_zeros();
+    let m = (m >> zeros) as i64;
+    (if x < 0.0 { -m } else { m }, e + zeros as i32)
+}
+
+/// Fixed point that represents sums of finite costs exactly: every finite `f64` is an integer
+/// multiple of `2^lsb`, the lowest set bit of any cost, and `bits` signed bits hold the sum of
+/// `terms` of them.
+struct Scale {
+    lsb: i32,
+    bits: u32,
+}
+
+impl Scale {
+    fn of(costs: &[f64], terms: u128) -> Scale {
+        let (mut lsb, mut top) = (i32::MAX, i32::MIN);
+        for &c in costs {
+            if c != 0.0 && c.is_finite() {
+                let (m, e) = parts(c);
+                lsb = lsb.min(e);
+                top = top.max(e + (64 - m.unsigned_abs().leading_zeros()) as i32);
+            }
+        }
+        if lsb == i32::MAX {
+            return Scale { lsb: 0, bits: 2 };
+        }
+        // |cost| < 2^top, so a sum of `terms` costs counts fewer than 2^(top - lsb) · terms units.
+        let bits = (top - lsb) as u32 + (128 - terms.leading_zeros()) + 1;
+        Scale { lsb, bits }
+    }
+
+    fn to<T: Exact>(&self, x: f64) -> T {
+        if x == 0.0 {
+            return T::zero();
+        }
+        let (m, e) = parts(x);
+        T::from_parts(m, (e - self.lsb) as u32)
+    }
+}
+
+/// Bound on the number of arcs in any walk the exact searches sum: a Bellman–Ford round
+/// extends walks by at most `n` arcs and a negative cycle is found by round `n`.
+fn walk_terms(n: usize) -> u128 {
+    let n = n as u128 + 1;
+    2 * n * n
+}
+
+/// Shortest-path tree: float costs along the tree from its source (`+inf` if unreached; an
+/// unrepresentable sum overflows to an infinity), predecessors and reached nodes.
 struct Tree {
     dist: Vec<f64>,
     pred: Vec<u32>,
+    reached: Vec<bool>,
 }
 
 impl Tree {
+    /// A tree whose `dist` already holds the float costs of the reached nodes.
+    fn of_floats(dist: Vec<f64>, pred: Vec<u32>) -> Tree {
+        let reached = dist.iter().map(|&d| d < f64::INFINITY).collect();
+        Tree {
+            dist,
+            pred,
+            reached,
+        }
+    }
+
+    /// A tree from an acyclic predecessor forest: every reached node's float cost is its
+    /// parent's plus the arc's cost, summed from the root as a float search would.
+    fn along(g: &Frozen, costs: &Costs, pred: Vec<u32>, reached: Vec<bool>) -> Tree {
+        let mut dist = vec![f64::INFINITY; g.n()];
+        let mut done = vec![false; g.n()];
+        let mut stack = Vec::new();
+        for v in 0..g.n() {
+            if !reached[v] || done[v] {
+                continue;
+            }
+            let mut x = v;
+            while !done[x] && pred[x] != NONE && stack.len() < g.n() {
+                stack.push(x);
+                x = pred[x] as usize;
+            }
+            if !done[x] {
+                dist[x] = 0.0;
+                done[x] = true;
+            }
+            while let Some(y) = stack.pop() {
+                let p = pred[y] as usize;
+                dist[y] = dist[p] + costs.arc(g, p, y);
+                done[y] = true;
+            }
+        }
+        Tree {
+            dist,
+            pred,
+            reached,
+        }
+    }
+
     fn reached(&self, v: usize) -> bool {
-        self.dist[v] < f64::INFINITY
+        self.reached[v]
+    }
+
+    /// The float cost of a reached node; `Overflow` if it is not representable.
+    fn length(&self, v: usize) -> Result<f64> {
+        let d = self.dist[v];
+        if d.is_finite() {
+            Ok(d)
+        } else {
+            Err(Error::Overflow("distance"))
+        }
     }
 
     fn path(&self, g: &Frozen, v: usize) -> Path {
         let mut path = vec![g.id(v)];
         let mut x = v;
-        while self.pred[x] != NONE {
+        // A predecessor forest is acyclic; the bound only guards against a broken one.
+        while self.pred[x] != NONE && path.len() <= g.n() {
             x = self.pred[x] as usize;
             path.push(g.id(x));
         }
@@ -141,13 +357,11 @@ impl Tree {
         path
     }
 
-    fn lengths(&self, g: &Frozen) -> NodeMap<f64> {
-        to_map(
-            g,
-            (0..g.n())
-                .filter(|&v| self.reached(v))
-                .map(|v| (v, self.dist[v])),
-        )
+    fn lengths(&self, g: &Frozen) -> Result<NodeMap<f64>> {
+        (0..g.n())
+            .filter(|&v| self.reached(v))
+            .map(|v| Ok((g.id(v), self.length(v)?)))
+            .collect()
     }
 
     fn paths(&self, g: &Frozen) -> NodeMap<Path> {
@@ -200,40 +414,56 @@ fn dijkstra(
             }
         }
     }
-    Tree { dist, pred }
+    Tree::of_floats(dist, pred)
 }
 
-/// Bellman–Ford from `sources` in rounds: round k relaxes the arcs out of the nodes improved
-/// in round k − 1, in ID order. Without a negative cycle every distance is final after n − 1
-/// rounds. If nodes still improve in round n or later, a cycle of negative cost is reachable;
-/// every cycle of the predecessor graph has negative cost, so the predecessor graph is
-/// searched for one after each further round (`Err` with its nodes in index form).
+/// Bellman–Ford from `sources` in rounds on exact costs (see [`Scale`]): round k relaxes the
+/// arcs out of the nodes improved in round k − 1, in ID order. Without a negative cycle every
+/// distance is final after n − 1 rounds. A node improved in round n or later has a predecessor
+/// chain longer than the graph, so the predecessor graph then has a cycle, and in exact
+/// arithmetic every cycle of the predecessor graph has negative cost (`Err` with its nodes in
+/// index form). On success the tree's float costs are summed along it from its roots.
 fn bellman_ford(
     g: &Frozen,
     costs: &Costs,
     sources: &[usize],
 ) -> std::result::Result<Tree, Vec<usize>> {
+    let scale = Scale::of(&costs.out, walk_terms(g.n()));
+    with_exact!(scale.bits, exact_bellman_ford(g, costs, &scale, sources))
+}
+
+fn exact_bellman_ford<T: Exact>(
+    g: &Frozen,
+    costs: &Costs,
+    scale: &Scale,
+    sources: &[usize],
+) -> std::result::Result<Tree, Vec<usize>> {
     let n = g.n();
-    let mut dist = vec![f64::INFINITY; n];
+    let mut dist: Vec<Option<T>> = vec![None; n];
     let mut pred = vec![NONE; n];
     let mut marked = vec![false; n];
     let mut current: Vec<usize> = sources.to_vec();
     current.sort_unstable();
     current.dedup();
     for &s in &current {
-        dist[s] = 0.0;
+        dist[s] = Some(T::zero());
     }
     let mut round = 0usize;
     while !current.is_empty() {
         round += 1;
         let mut next = Vec::new();
         for &u in &current {
-            let d = dist[u];
+            let Some(d) = dist[u] else {
+                continue;
+            };
             for (&v, &c) in g.out(u).iter().zip(costs.out(g, u)) {
+                if c == f64::INFINITY {
+                    continue;
+                }
                 let v = v as usize;
-                let candidate = d + c;
-                if candidate < dist[v] {
-                    dist[v] = candidate;
+                let candidate = d.add(scale.to(c));
+                if dist[v].is_none_or(|x| candidate < x) {
+                    dist[v] = Some(candidate);
                     pred[v] = u as u32;
                     if !marked[v] {
                         marked[v] = true;
@@ -247,16 +477,12 @@ fn bellman_ford(
         }
         next.sort_unstable();
         if round >= n && !next.is_empty() {
-            if let Some(cycle) = predecessor_cycle(&pred, &next) {
-                return Err(cycle);
-            }
-            if round > 3 * n {
-                return Err(classic_cycle(g, costs, sources));
-            }
+            return Err(predecessor_cycle(&pred, &next).unwrap_or_default());
         }
         current = next;
     }
-    Ok(Tree { dist, pred })
+    let reached = dist.iter().map(Option::is_some).collect();
+    Ok(Tree::along(g, costs, pred, reached))
 }
 
 /// A cycle of the predecessor graph through the predecessor chain of one of `starts`, as
@@ -297,40 +523,6 @@ fn cycle_through(pred: &[u32], x: usize) -> Vec<usize> {
     back.rotate_left(first);
     back.push(back[0]);
     back
-}
-
-/// Textbook Bellman–Ford (n full passes over the reachable arcs) followed by n steps back from
-/// a node relaxed in the last pass, which then lies on a negative cycle. Fallback for
-/// [`bellman_ford`]; only called when a negative cycle is known to be reachable.
-fn classic_cycle(g: &Frozen, costs: &Costs, sources: &[usize]) -> Vec<usize> {
-    let n = g.n();
-    let mut dist = vec![f64::INFINITY; n];
-    let mut pred = vec![NONE; n];
-    for &s in sources {
-        dist[s] = 0.0;
-    }
-    let mut last = NONE as usize;
-    for _ in 0..n {
-        last = NONE as usize;
-        for u in 0..n {
-            if dist[u] == f64::INFINITY {
-                continue;
-            }
-            for (&v, &c) in g.out(u).iter().zip(costs.out(g, u)) {
-                let v = v as usize;
-                if dist[u] + c < dist[v] {
-                    dist[v] = dist[u] + c;
-                    pred[v] = u as u32;
-                    last = v;
-                }
-            }
-        }
-    }
-    let mut x = last;
-    for _ in 0..n {
-        x = pred[x] as usize;
-    }
-    cycle_through(&pred, x)
 }
 
 fn negative_cycle(g: &Frozen, cycle: Vec<usize>) -> Error {
@@ -408,7 +600,7 @@ pub fn dijkstra_path_length(
 ) -> Result<Option<f64>> {
     let (g, tree) = checked_dijkstra(snapshot, &[source], weight, None, Some(target))?;
     let t = g.index(target)?;
-    Ok(tree.reached(t).then_some(tree.dist[t]))
+    tree.reached(t).then(|| tree.length(t)).transpose()
 }
 
 /// Costs and cheapest paths from `source` to every node it reaches with cost at most `cutoff`
@@ -420,7 +612,7 @@ pub fn single_source_dijkstra(
     cutoff: Option<f64>,
 ) -> Result<(NodeMap<f64>, NodeMap<Path>)> {
     let (g, tree) = checked_dijkstra(snapshot, &[source], weight, cutoff, None)?;
-    Ok((tree.lengths(&g), tree.paths(&g)))
+    Ok((tree.lengths(&g)?, tree.paths(&g)))
 }
 
 /// Costs of cheapest paths from `source` to every node it reaches with cost at most `cutoff`
@@ -432,7 +624,7 @@ pub fn single_source_dijkstra_path_length(
     cutoff: Option<f64>,
 ) -> Result<NodeMap<f64>> {
     let (g, tree) = checked_dijkstra(snapshot, &[source], weight, cutoff, None)?;
-    Ok(tree.lengths(&g))
+    tree.lengths(&g)
 }
 
 /// Cost from the nearest of `sources` to every node they reach with cost at most `cutoff`
@@ -447,7 +639,7 @@ pub fn multi_source_dijkstra_path_length(
         return Err(Error::InvalidArgument("sources must not be empty".into()));
     }
     let (g, tree) = checked_dijkstra(snapshot, sources, weight, cutoff, None)?;
-    Ok(tree.lengths(&g))
+    tree.lengths(&g)
 }
 
 /// Costs of cheapest paths between all pairs, up to `cutoff` (Dijkstra from every node).
@@ -461,10 +653,14 @@ pub fn all_pairs_dijkstra_path_length(
     let g = snapshot.frozen();
     let costs = Costs::of(snapshot, &g, weight)?;
     require_nonnegative(&g, &costs, weight)?;
-    Ok(to_map(
-        &g,
-        (0..g.n()).map(|s| (s, dijkstra(&g, &costs, &[s], cutoff, None).lengths(&g))),
-    ))
+    (0..g.n())
+        .map(|s| {
+            Ok((
+                g.id(s),
+                dijkstra(&g, &costs, &[s], cutoff, None).lengths(&g)?,
+            ))
+        })
+        .collect()
 }
 
 /// A cheapest path `source → target` under costs that may be negative (Bellman–Ford), `None`
@@ -489,7 +685,7 @@ pub fn bellman_ford_path_length(
 ) -> Result<Option<f64>> {
     let t = target_index(snapshot, source, target)?;
     let (_, tree) = checked_bellman_ford(snapshot, source, weight)?;
-    Ok(tree.reached(t).then_some(tree.dist[t]))
+    tree.reached(t).then(|| tree.length(t)).transpose()
 }
 
 /// Index of `target`, after checking that `source` exists (errors in argument order).
@@ -506,7 +702,7 @@ pub fn single_source_bellman_ford(
     weight: &str,
 ) -> Result<(NodeMap<f64>, NodeMap<Path>)> {
     let (g, tree) = checked_bellman_ford(snapshot, source, weight)?;
-    Ok((tree.lengths(&g), tree.paths(&g)))
+    Ok((tree.lengths(&g)?, tree.paths(&g)))
 }
 
 /// Costs of cheapest paths from `source` to every node it reaches (Bellman–Ford).
@@ -516,7 +712,7 @@ pub fn single_source_bellman_ford_path_length(
     weight: &str,
 ) -> Result<NodeMap<f64>> {
     let (g, tree) = checked_bellman_ford(snapshot, source, weight)?;
-    Ok(tree.lengths(&g))
+    tree.lengths(&g)
 }
 
 /// Costs of cheapest paths between all pairs (Bellman–Ford from every node); `NegativeCycle`
@@ -531,7 +727,7 @@ pub fn all_pairs_bellman_ford_path_length(
     let mut out = NodeMap::new();
     for s in 0..g.n() {
         let tree = bellman_ford(&g, &costs, &[s]).map_err(|cycle| negative_cycle(&g, cycle))?;
-        out.insert(g.id(s), tree.lengths(&g));
+        out.insert(g.id(s), tree.lengths(&g)?);
     }
     Ok(out)
 }
@@ -567,9 +763,8 @@ pub fn johnson(snapshot: &Snapshot, weight: &str) -> Result<NodeMap<NodeMap<Path
     let g = snapshot.frozen();
     let mut costs = Costs::of(snapshot, &g, weight)?;
     let all: Vec<usize> = (0..g.n()).collect();
-    let potential = bellman_ford(&g, &costs, &all)
-        .map_err(|cycle| negative_cycle(&g, cycle))?
-        .dist;
+    let tree = bellman_ford(&g, &costs, &all).map_err(|cycle| negative_cycle(&g, cycle))?;
+    let potential: Vec<f64> = (0..g.n()).map(|v| tree.length(v)).collect::<Result<_>>()?;
     for u in 0..g.n() {
         let start = g.out_start(u);
         for (i, &v) in g.out(u).iter().enumerate() {
