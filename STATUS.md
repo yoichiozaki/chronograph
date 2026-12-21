@@ -18,15 +18,16 @@ from NetworkX; decisions 38–41 record the design.
 | Determinism and threads | PASS | ties by ID, explicit seeds; `CHRONOGRAPH_NUM_THREADS` caps the parallel centralities, and 1, 3 or the default thread cap give bit-identical results (`test_parallel_searches_match_networkx_and_any_thread_count`, multi-threaded path) |
 | Performance against NetworkX 3.7 | PASS | run `library-standard-20261221` (commit 277e3c5): 22 functions, same results, 3.1–152× faster ([performance](docs/performance.md#algorithm-library-against-networkx-03)) |
 | Local quick / dist profiles | PASS | quick 13/13 `build/evidence/quick-20261221T063623Z/`; dist **91/91** `build/evidence/dist-20261221T063715Z/` (7 interpreters × 228 Python tests, acceptance 8/8, stubtest, `mypy --strict`, sdist, Cargo consumers) |
-| MSRV 1.88 | PASS (local) | `cargo +1.88.0-x86_64-pc-windows-gnu build -p chronograph-core` and its 42 unit tests |
-| Line coverage of the core, now including the library | PENDING (CI) | the full profile measures Rust tests + external consumer + Python suite on an instrumented extension; the windows-gnu host cannot instrument |
+| MSRV 1.88 | PASS | local `cargo +1.88.0-x86_64-pc-windows-gnu build -p chronograph-core` and its 42 unit tests; CI job `MSRV (Rust 1.88, chronograph-core)` |
+| Line coverage of the core, now including the library | PASS | CI full profile: **96.24% (19,686/20,455 lines)** — versioned core 96.88% (6,713/6,929), algorithm library 95.91% (12,973/13,526) — from Rust tests, the external consumer and the Python suite (228 tests) on an instrumented extension |
+| CI and Pages | PASS | CI run 50745366314 (32e1fb0): **23/23 jobs green**; full profile 42/42; Pages run 50745366334 deployed the library page, the benchmark section and the rustdoc of `chronograph_core::algorithms` (checked over HTTPS) |
 
 - Tests: Python 228 (227 run on GIL builds, 1 free-threaded-only skip); Rust `cargo test --locked`
   0 failures (unit, integration and 32 doc tests); clippy `-D warnings` on the workspace, rustfmt,
   ruff, `mypy --strict` (examples, tests), stubtest, rustdoc `-D warnings`.
 - Commits: 045704a (catalogue A–E), b90cd2e (catalogue F), 36755a0 (planarity, layouts), 124beac
   (docs), 1445a2b (performance, greedy modularity parity, thread cap), a851e18 (cliques), 277e3c5
-  (benchmark reports), 39310f6 (coverage with the Python suite, benchmark docs).
+  (benchmark reports), 39310f6 (coverage with the Python suite, benchmark docs), 32e1fb0 (ledger).
 - Findings from the benchmark and the extra verification, all fixed and covered by tests:
   1. `greedy_modularity_communities` differed from NetworkX on a 1,000-node graph (modularity
      0.3264 against 0.3278): the gains were computed with different floating-point operations,
@@ -44,10 +45,16 @@ from NetworkX; decisions 38–41 record the design.
      long sorted lists; weighted clustering moved by at most 5.6e-17 (summation order).
   4. With Python 3.11 the newest NetworkX is 3.6.1, whose `leiden_communities` only dispatches to
      backends: the comparison test now falls back to Louvain there (it failed in the first dist run).
-- Readiness: the 0.3.0 label RELEASE_CANDIDATE_VERIFIED (e6798d9, below) predates the library and
-  is *stale* until CI passes on the new commits; not released (publication not authorized).
+- CI run 50745366314 (32e1fb0): every wheel leg (Linux x86-64 and arm64, macOS, Windows; CPython
+  3.11–3.15, 3.14t, 3.15t) ran the 228 Python tests against its installed wheel; the full profile
+  passed 42/42 (release-mode tests 218 passed in 26 suites, 32 doc tests, mutation controls, the
+  property campaign, `cargo audit` on both lockfiles, license inventory) with the coverage above.
+- Readiness: **RELEASE_CANDIDATE_VERIFIED** for 0.3.0 at 32e1fb0 (supersedes e6798d9 below): every
+  mandatory gate passes with observed local and CI evidence. Not released: publication is not
+  authorized (`docs/release-checklist.md`).
 
-Next commands: `python scripts/verify.py --profile full` (CI job `full profile` for coverage);
+Next commands: `python scripts/verify.py --profile full` (on Linux, macOS or Windows/MSVC for
+coverage; CI job `full profile`);
 `python scripts/bench_library.py --profile standard` (needs `networkx` and `scipy` next to the
 wheel); `python -m unittest discover -s tests/python -t tests/python` from an environment with the
 wheel and `requirements-test.txt`.
@@ -83,7 +90,7 @@ and 37 in [docs/decisions.md](docs/decisions.md) record the reasoning.
   run 50704901433 deployed the site with the license in the footer; issues #1 and #2 are closed
   with comments that record the decisions.
 
-Readiness: **RELEASE_CANDIDATE_VERIFIED** for 0.3.0 at e6798d9. Every mandatory gate (G0–G8 and
+Readiness (*stale*: superseded at 32e1fb0, section above): **RELEASE_CANDIDATE_VERIFIED** for 0.3.0 at e6798d9. Every mandatory gate (G0–G8 and
 the 0.2 and 0.3 tracks below) passes with observed local and CI evidence, and the two owner
 decisions that withheld the label until now are made. It is **not released**: publication is not
 authorized, and the remaining steps (re-check the names, tag, date the changelog, upload) are in
