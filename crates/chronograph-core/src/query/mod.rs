@@ -24,9 +24,11 @@
 //! * **Expressions.** Literals (integers, floats, strings, `true`, `false`, `null`, lists, maps),
 //!   `$parameters`, `x.key`, `x[i]`, arithmetic (`+ - * / %`, `+` also concatenates strings and
 //!   lists), comparisons (`= <> < <= > >=`, chains like `1 < x < 5`), `IN`, `STARTS WITH`,
-//!   `ENDS WITH`, `CONTAINS`, `IS [NOT] NULL`, and `AND`, `OR`, `XOR`, `NOT` with three-valued
-//!   logic: comparisons involving `null` are `null`, and `WHERE` keeps only rows where the
-//!   condition is `true`. Numbers compare by their exact values (`1 = 1.0`, even beyond `2^53`).
+//!   `ENDS WITH`, `CONTAINS`, `IS [NOT] NULL` (binding tighter than comparisons:
+//!   `x IN list IS NULL` is `(x IN list) IS NULL`), and `AND`, `OR`, `XOR`, `NOT` with
+//!   three-valued logic: comparisons involving `null` are `null`, and `WHERE` keeps only rows
+//!   where the condition is `true`. Numbers compare by their exact values (`1 = 1.0`, even beyond
+//!   `2^53`).
 //! * **Functions.** `id`, `weight`, `startNode`, `endNode`, `type`, `labels`, `properties`, `keys`,
 //!   `degree`, `in_degree`, `out_degree`, `size`, `length`, `head`, `last`, `tail`, `reverse`,
 //!   `range`, `coalesce`, `abs`, `sign`, `ceil`, `floor`, `round`, `sqrt`, `exp`, `log`,

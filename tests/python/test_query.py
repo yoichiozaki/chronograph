@@ -140,6 +140,24 @@ class Semantics(unittest.TestCase):
         self.assertEqual(cg.query(s, "MATCH (n) RETURN count(DISTINCT n.x)").value(), 3)
         self.assertEqual(cg.query(s, "MATCH (n) RETURN n ORDER BY n.x DESC").column("n"), ["c", "b", "a"])
 
+    def test_predicates_bind_tighter_than_comparisons(self) -> None:
+        texts = [
+            "1 IN [] IS NOT NULL",
+            "(1 IN []) IS NOT NULL",
+            "1 IN [null] IS NULL",
+            "(1 IN [null]) IS NULL",
+            "false = 1 IN [2]",
+            "false = (1 IN [2])",
+            "'ab' STARTS WITH 'a' = true",
+        ]
+        self.assertEqual(self.rows("RETURN " + ", ".join(texts)), ((True,) * len(texts),))
+        g = cg.Graph()
+        g.add_nodes(["a", "b"])
+        s = g.commit()
+        for text in texts:
+            with self.subTest(text=text):
+                self.assertEqual(cg.query(s, f"MATCH (n) WHERE {text} RETURN count(*)").value(), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

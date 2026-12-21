@@ -435,6 +435,53 @@ fn ranges_follow_the_direction_of_the_step() {
 }
 
 #[test]
+fn predicates_bind_tighter_than_comparisons() {
+    // Each pair is an expression and its explicitly parenthesized reading; all are true.
+    let pairs = [
+        ("1 IN [] IS NOT NULL", "(1 IN []) IS NOT NULL"),
+        ("1 IN [null] IS NULL", "(1 IN [null]) IS NULL"),
+        ("false = 1 IN [2]", "false = (1 IN [2])"),
+        (
+            "'ab' STARTS WITH 'a' = true",
+            "('ab' STARTS WITH 'a') = true",
+        ),
+        ("true = 'ab' ENDS WITH 'b'", "true = ('ab' ENDS WITH 'b')"),
+        (
+            "'abc' CONTAINS 'x' IS NOT NULL",
+            "('abc' CONTAINS 'x') IS NOT NULL",
+        ),
+        ("NOT (1 = null IS NULL)", "NOT (1 = (null IS NULL))"),
+        ("1 IN [1] IN [true]", "(1 IN [1]) IN [true]"),
+        ("1 IN [1, 2] = 2 IN [1, 2]", "(1 IN [1, 2]) = (2 IN [1, 2])"),
+    ];
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b"]).unwrap();
+    let snap = g.commit("");
+    for (bare, explicit) in pairs {
+        for text in [bare, explicit] {
+            assert_eq!(
+                run(&snap, &format!("RETURN {text}")).rows,
+                [vec![Value::Bool(true)]],
+                "{text}"
+            );
+            assert_eq!(
+                run(&snap, &format!("MATCH (n) WHERE {text} RETURN count(*)")).rows,
+                [vec![Value::Int(2)]],
+                "WHERE {text}"
+            );
+        }
+    }
+    // Comparison chains are unchanged.
+    for (x, inside) in [(0, false), (1, false), (3, true), (5, false)] {
+        assert_eq!(
+            with(&snap, "RETURN 1 < $x < 5", &[("x", Value::Int(x))]).rows,
+            [vec![Value::Bool(inside)]],
+            "{x}"
+        );
+    }
+}
+
+#[test]
 fn labels_types_properties_ordering_and_paging() {
     let mut g = Graph::directed();
     g.add_node_with_attrs("tokyo", [("label", s("City")), ("pop", Value::Int(37))])

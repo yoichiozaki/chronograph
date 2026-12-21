@@ -678,9 +678,38 @@ impl Parser<'_> {
         self.comparison()
     }
 
+    /// Comparisons: `=`, `<>`, `<`, `<=`, `>`, `>=` between predicate expressions; a chain like
+    /// `a < b < c` means `a < b AND b < c`.
     fn comparison(&mut self) -> Result<Expr> {
-        let mut left = self.additive()?;
+        let mut left = self.predicate()?;
         let mut chain: Vec<Expr> = Vec::new();
+        loop {
+            let op = match self.tok() {
+                Tok::Sym("=") => BinOp::Eq,
+                Tok::Sym("<>") | Tok::Sym("!=") => BinOp::Ne,
+                Tok::Sym("<") => BinOp::Lt,
+                Tok::Sym("<=") => BinOp::Le,
+                Tok::Sym(">") => BinOp::Gt,
+                Tok::Sym(">=") => BinOp::Ge,
+                _ => break,
+            };
+            self.i += 1;
+            let right = self.predicate()?;
+            chain.push(Expr::Binary(op, Box::new(left), Box::new(right.clone())));
+            left = right;
+        }
+        Ok(chain
+            .into_iter()
+            .reduce(|a, b| Expr::Binary(BinOp::And, Box::new(a), Box::new(b)))
+            .unwrap_or(left))
+    }
+
+    /// The string, list and null predicates (`IN`, `STARTS WITH`, `ENDS WITH`, `CONTAINS`,
+    /// `IS [NOT] NULL`), applied left to right and binding tighter than comparisons, as in
+    /// openCypher: `x IN list IS NULL` is `(x IN list) IS NULL`, and `a = x IN list` is
+    /// `a = (x IN list)`.
+    fn predicate(&mut self) -> Result<Expr> {
+        let mut left = self.additive()?;
         loop {
             if self.eat_keyword("is") {
                 let negated = self.eat_keyword("not");
@@ -689,31 +718,19 @@ impl Parser<'_> {
                 continue;
             }
             let op = match self.tok() {
-                Tok::Sym("=") => BinOp::Eq,
-                Tok::Sym("<>") | Tok::Sym("!=") => BinOp::Ne,
-                Tok::Sym("<") => BinOp::Lt,
-                Tok::Sym("<=") => BinOp::Le,
-                Tok::Sym(">") => BinOp::Gt,
-                Tok::Sym(">=") => BinOp::Ge,
                 Tok::Ident(s) if s.eq_ignore_ascii_case("in") => BinOp::In,
                 Tok::Ident(s) if s.eq_ignore_ascii_case("contains") => BinOp::Contains,
                 Tok::Ident(s) if s.eq_ignore_ascii_case("starts") => BinOp::StartsWith,
                 Tok::Ident(s) if s.eq_ignore_ascii_case("ends") => BinOp::EndsWith,
-                _ => break,
+                _ => return Ok(left),
             };
             self.i += 1;
             if matches!(op, BinOp::StartsWith | BinOp::EndsWith) {
                 self.expect_keyword("with")?;
             }
             let right = self.additive()?;
-            // A chain `a < b < c` means `a < b AND b < c`.
-            chain.push(Expr::Binary(op, Box::new(left), Box::new(right.clone())));
-            left = right;
+            left = Expr::Binary(op, Box::new(left), Box::new(right));
         }
-        Ok(chain
-            .into_iter()
-            .reduce(|a, b| Expr::Binary(BinOp::And, Box::new(a), Box::new(b)))
-            .unwrap_or(left))
     }
 
     fn additive(&mut self) -> Result<Expr> {

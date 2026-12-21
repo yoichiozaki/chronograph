@@ -80,10 +80,12 @@ assert before is not None and cg.query(before, "MATCH (n:Port) RETURN n").value(
 - **Access**: `n.key` and `r.key` read attributes (`null` if absent), `m.key` reads a map,
   `list[i]` an element (negative from the end; `null` out of range).
 - **Operators** by precedence: `OR`, `XOR`, `AND`, `NOT`, comparisons (`=`, `<>` or `!=`, `<`,
-  `<=`, `>`, `>=`, `IN`, `STARTS WITH`, `ENDS WITH`, `CONTAINS`, `IS [NOT] NULL`; `1 < x < 5`
-  chains), `+` and `-`, `*`, `/` and `%`, unary `-`. Integer arithmetic is exact and checked
-  (overflow and division by zero are errors; `/` truncates); `+` also concatenates strings
-  (with numbers and booleans as text) and lists.
+  `<=`, `>`, `>=`; `1 < x < 5` chains), the predicates `IN`, `STARTS WITH`, `ENDS WITH`,
+  `CONTAINS` and `IS [NOT] NULL` (applied left to right, as in openCypher: `x IN list IS NULL`
+  is `(x IN list) IS NULL` and `a = x IN list` is `a = (x IN list)`), `+` and `-`, `*`, `/` and
+  `%`, unary `-`. Integer arithmetic is exact and checked (overflow and division by zero are
+  errors; `/` truncates); `+` also concatenates strings (with numbers and booleans as text) and
+  lists.
 - **Null and logic**: comparisons involving `null` are `null`, `AND`/`OR`/`XOR`/`NOT` use
   three-valued logic, `x IN list` is `null` if `x` is not found but the list contains `null`, and
   `WHERE` keeps only `true`. Numbers compare by their exact values across integers and floats
