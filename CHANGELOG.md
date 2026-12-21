@@ -159,6 +159,35 @@ lists the remaining limits and their reasons.
 - A push whose fast-forward races with another writer re-checks against the new tip and reports
   `NotFastForward` (it could fail with `RefConflict` before); pushing a ref that already points
   at the commit writes nothing.
+- Rust: `Value` implements `Drop` (values of any depth are dropped without recursion), so moving
+  fields out of a `Value` by pattern no longer compiles: match by reference and clone the `Arc`
+  (#159). A version holds at most 2³² − 2 live nodes, the most a snapshot can store (#184).
+  Snapshots and change sets with null parallel-edge attributes, which only an earlier bug could
+  produce, are rejected (#17).
+
+### Fixed
+
+A review of the whole repository by six independent reviewers filed 243 issues (label `review`).
+Each fix below has its own commit (`Fixes #N`) and, except for documentation, a regression test
+that fails without it.
+
+- **Core engine.** Attribute depth is checked before descending and deep values are dropped
+  iteratively (#159); batch IDs are converted before the symbol table is locked (#160); node
+  batches report the first invalid ID in input order (#15); merges report every independent
+  conflict of a node or edge (#16); null parallel-edge attributes are rejected (#17); rebuilt
+  ancestors restore their own storage bounds (#68); failed attributed additions no longer consume
+  IDs (#69); duplicate positions in edge batches keep their full width (#197);
+  `CommitChanges::attrs` is sorted by public IDs as documented (#161). Removed quadratic or
+  wasteful work: edge-attribute buckets are rebuilt once per batch, removal and decode (#83), undo
+  rebuilds each touched bucket once (#84), empty versions build tries densely only for dense
+  batches (#85), composite edits stage in a fresh pending set (#86), multigraph counts and keyed
+  lookups no longer list edges (#130), writes of an unchanged value keep maps shared (#183),
+  emptied trie pages are freed (#185), ancestry and one-sided history walks allocate only what
+  they use (#195), the visitors are allocation-free (#158), and new trie roots are counted
+  (#131). Documentation: inversion and composition under three-way replay (#70), the version-2
+  rule for multigraphs and the decoding order (#108), the scope of `ChronographError` and the
+  complete error table (#109), the stability page for 0.4 (#107), commit and history costs (#196);
+  tests: the directed diff history (#71) and a format-version-2 corruption sweep (#133).
 
 ## 0.3.0 — unreleased
 
