@@ -394,6 +394,76 @@ fn rejected_attributed_nodes_take_no_handle() {
 }
 
 #[test]
+fn edge_attribute_batches_rebuild_each_owner_bucket_once() {
+    use crate::graph::work::{EDGE_ATTR_ENTRIES_WRITTEN as WRITTEN, take};
+    let k = 300usize;
+    for directed in [true, false] {
+        // The hub is interned first, so it owns every edge (smallest handle) though its ID sorts
+        // last, and the leaves are interned in reverse ID order.
+        let leaves: Vec<String> = (0..k).rev().map(|i| format!("leaf{i:03}")).collect();
+        let mut g = Graph::new(directed);
+        g.add_node("zhub").unwrap();
+        g.add_nodes(&leaves).unwrap();
+        g.add_edges(leaves.iter().map(|l| ("zhub", l.as_str(), 1)))
+            .unwrap();
+        let base = g.commit("star");
+        take(&WRITTEN);
+        let mut w = base.branch();
+        w.set_edge_attrs(
+            leaves
+                .iter()
+                .enumerate()
+                .map(|(i, l)| ("zhub", l.as_str(), "k", Value::Int(i as i64))),
+        )
+        .unwrap();
+        assert_eq!(take(&WRITTEN), k, "one rebuild of the hub's bucket");
+        let a = w.commit("attributed");
+        assert_eq!(diff(&base, &a).unwrap().edge_attr_changes.len(), k);
+        let bytes = a.to_bytes();
+        let decoded = Snapshot::from_bytes(&bytes).unwrap();
+        assert_eq!(take(&WRITTEN), k, "decoding rebuilds it once too");
+        assert_eq!(decoded.to_bytes(), bytes);
+        // Changing half of the maps rebuilds the bucket once and shares the other maps.
+        let mut w = a.branch();
+        fn named(directed: bool, l: &str) -> (&str, &str) {
+            if directed { ("zhub", l) } else { (l, "zhub") }
+        }
+        w.set_edge_attrs(leaves.iter().step_by(2).map(|l| {
+            let (p, q) = named(directed, l);
+            (p, q, "k", Value::Int(-1))
+        }))
+        .unwrap();
+        assert_eq!(take(&WRITTEN), k);
+        let b = w.commit("half");
+        assert_eq!(diff(&a, &b).unwrap().edge_attr_changes.len(), k / 2);
+        let (x, y) = (&leaves[0], &leaves[1]);
+        assert!(!Arc::ptr_eq(
+            &a.edge_attrs("zhub", x).unwrap(),
+            &b.edge_attrs("zhub", x).unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            &a.edge_attrs("zhub", y).unwrap(),
+            &b.edge_attrs("zhub", y).unwrap()
+        ));
+        // Removing every attribute, every edge or the hub empties the bucket in one step.
+        let mut w = a.branch();
+        w.remove_edge_attrs(leaves.iter().map(|l| ("zhub", l.as_str(), "k")))
+            .unwrap();
+        let mut v = a.branch();
+        v.remove_edges(leaves.iter().map(|l| ("zhub", l.as_str())))
+            .unwrap();
+        let mut u = a.branch();
+        u.remove_node("zhub").unwrap();
+        assert_eq!(take(&WRITTEN), 0);
+        for s in [w.commit(""), v.commit(""), u.commit("")] {
+            assert!(!s.has_attributes());
+            assert_eq!(diff(&a, &s).unwrap().edge_attr_changes.len(), k);
+        }
+        assert_eq!(diff(&a, &u.head().unwrap()).unwrap().removed_edges.len(), k);
+    }
+}
+
+#[test]
 fn node_batches_report_the_first_invalid_id_in_input_order() {
     let mut g = Graph::directed();
     g.add_node("x").unwrap();

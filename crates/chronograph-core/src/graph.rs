@@ -237,6 +237,27 @@ pub struct StorageStats {
     pub bucket_entries_written: u64,
 }
 
+/// Work counters for internal tests, per thread (so concurrently running tests do not mix).
+#[cfg(test)]
+pub(crate) mod work {
+    use std::cell::Cell;
+    use std::thread::LocalKey;
+
+    thread_local! {
+        /// Entries written into rebuilt edge-attribute buckets.
+        pub(crate) static EDGE_ATTR_ENTRIES_WRITTEN: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn add(counter: &'static LocalKey<Cell<usize>>, n: usize) {
+        counter.with(|c| c.set(c.get() + n));
+    }
+
+    /// The counter's value since the last call, resetting it.
+    pub(crate) fn take(counter: &'static LocalKey<Cell<usize>>) -> usize {
+        counter.with(|c| c.replace(0))
+    }
+}
+
 /// Key of a node attribute change.
 type NodeAttrKey = (Handle, Arc<str>);
 /// Key of an edge attribute change: canonical edge key and attribute key.
@@ -616,26 +637,50 @@ impl Graph {
     /// Stores the attributes of the edge with canonical key `edge` (an empty map or `None`
     /// removes the entry). Rebuilds the owner's attribute bucket (`O(entries of the owner)`).
     fn write_edge_attrs(&mut self, edge: (Handle, Handle), attrs: Option<Arc<Attrs>>) {
-        let attrs = attrs.filter(|a| !a.is_empty());
-        let mut entries: Vec<(Handle, Arc<Attrs>)> = self
+        self.write_edge_attrs_of(edge.0, &[(edge.1, attrs)]);
+    }
+
+    /// Stores the attributes of edges whose canonical keys start with `owner`: `changes` holds
+    /// `(second handle, attributes)` sorted by handle, an empty map or `None` removing the
+    /// entry. The owner's attribute bucket is rebuilt at most once, in `O(entries of the owner +
+    /// changes)`, and every untouched map stays shared.
+    fn write_edge_attrs_of(&mut self, owner: Handle, changes: &[(Handle, Option<Arc<Attrs>>)]) {
+        debug_assert!(changes.windows(2).all(|w| w[0].0 < w[1].0));
+        let mut rest: &[(Handle, Arc<Attrs>)] = self
             .state
             .edge_attrs
-            .get(edge.0 as usize)
+            .get(owner as usize)
             .and_then(Option::as_ref)
-            .map_or_else(Vec::new, |b| b.to_vec());
-        match (entries.binary_search_by_key(&edge.1, |e| e.0), attrs) {
-            (Ok(i), Some(a)) => entries[i].1 = a,
-            (Ok(i), None) => {
-                entries.remove(i);
+            .map_or(&[], |b| b);
+        let mut merged: Vec<(Handle, Arc<Attrs>)> = Vec::with_capacity(rest.len() + changes.len());
+        let mut changed = false;
+        for (second, attrs) in changes {
+            let before = rest.partition_point(|e| e.0 < *second);
+            merged.extend_from_slice(&rest[..before]);
+            rest = &rest[before..];
+            let present = rest.first().is_some_and(|e| e.0 == *second);
+            if present {
+                rest = &rest[1..];
             }
-            (Err(i), Some(a)) => entries.insert(i, (edge.1, a)),
-            (Err(_), None) => return,
+            match attrs.as_ref().filter(|a| !a.is_empty()) {
+                Some(a) => {
+                    merged.push((*second, a.clone()));
+                    changed = true;
+                }
+                None => changed |= present,
+            }
         }
-        let bucket = (!entries.is_empty()).then(|| EdgeAttrBucket::from(entries));
+        if !changed {
+            return;
+        }
+        merged.extend_from_slice(rest);
+        #[cfg(test)]
+        work::add(&work::EDGE_ATTR_ENTRIES_WRITTEN, merged.len());
+        let bucket = (!merged.is_empty()).then(|| EdgeAttrBucket::from(merged));
         let mut copies = CopyStats::default();
         self.state
             .edge_attrs
-            .set(edge.0 as usize, bucket, &mut copies);
+            .set(owner as usize, bucket, &mut copies);
         self.storage.trie_nodes_copied += copies.copied;
         self.storage.trie_nodes_created += copies.created;
     }
@@ -650,13 +695,26 @@ impl Graph {
         }
     }
 
-    /// Removes every attribute of the edge with canonical key `edge`, recording each removal.
-    fn drop_edge_attrs(&mut self, edge: (Handle, Handle)) {
-        if let Some(map) = self.state.edge_attr_map(edge).cloned() {
+    /// Removes every attribute of the edges with the (distinct) canonical keys `edges`,
+    /// recording each removal. Each owner's attribute bucket is rebuilt once.
+    fn drop_edge_attrs(&mut self, edges: impl IntoIterator<Item = (Handle, Handle)>) {
+        if self.state.edge_attrs.len() == 0 {
+            return;
+        }
+        let mut doomed: Vec<((Handle, Handle), Arc<Attrs>)> = edges
+            .into_iter()
+            .filter_map(|e| Some((e, self.state.edge_attr_map(e)?.clone())))
+            .collect();
+        doomed.sort_unstable_by_key(|d| d.0);
+        for (edge, map) in &doomed {
             for (k, v) in map.iter() {
-                self.note_edge_attr(edge, k.clone(), Some(v.clone()), None);
+                self.note_edge_attr(*edge, k.clone(), Some(v.clone()), None);
             }
-            self.write_edge_attrs(edge, None);
+        }
+        for group in doomed.chunk_by(|a, b| a.0.0 == b.0.0) {
+            let removals: Vec<(Handle, Option<Arc<Attrs>>)> =
+                group.iter().map(|(e, _)| (e.1, None)).collect();
+            self.write_edge_attrs_of(group[0].0.0, &removals);
         }
     }
 
@@ -903,13 +961,15 @@ impl Graph {
             .collect();
         let resolved = self.resolve_existing_edges(&edges)?;
         let names = self.lineage.symbols.view();
+        let mut keys = Vec::with_capacity(resolved.len());
         for (hu, hv, w) in resolved {
             self.unlink(hu, hv, &names);
             self.state.edge_count -= 1;
             let key = self.key(hu, hv);
-            self.drop_edge_attrs(key);
             self.note_edge(key, Some(w), None);
+            keys.push(key);
         }
+        self.drop_edge_attrs(keys);
         Ok(())
     }
 
@@ -980,27 +1040,27 @@ impl Graph {
         let h = self.resolve(id)?;
         let names = self.lineage.symbols.view();
         let entry = self.state.entry(h).cloned().expect("resolved node present");
-        let mut removed = 0usize;
+        let mut keys = Vec::with_capacity(entry.out.len() + entry.inc.len());
         for a in entry.out.iter() {
             if a.node != h {
                 let incoming = self.lineage.directed;
                 self.bucket_remove(a.node, h, incoming, &names);
             }
             let key = self.key(h, a.node);
-            self.drop_edge_attrs(key);
             self.note_edge(key, Some(a.weight()), None);
-            removed += 1;
+            keys.push(key);
         }
         if self.lineage.directed {
             for a in entry.inc.iter() {
                 if a.node != h {
                     self.bucket_remove(a.node, h, false, &names);
-                    self.drop_edge_attrs((a.node, h));
                     self.note_edge((a.node, h), Some(a.weight()), None);
-                    removed += 1;
+                    keys.push((a.node, h));
                 }
             }
         }
+        let removed = keys.len();
+        self.drop_edge_attrs(keys);
         self.drop_node_attrs(h);
         let mut copies = CopyStats::default();
         self.state.nodes.set(h as usize, None, &mut copies);
@@ -1226,7 +1286,7 @@ impl Graph {
         self.unlink(hu, hv, &names);
         self.state.edge_count -= 1;
         let key = self.key(hu, hv);
-        self.drop_edge_attrs(key);
+        self.drop_edge_attrs([key]);
         self.note_edge(key, Some(w), None);
         Ok(())
     }
@@ -1461,16 +1521,23 @@ impl Graph {
                 .push((key.into(), value.clone()));
         }
         drop(seen);
-        for (edge, sets) in plan {
-            let mut map = self
-                .state
-                .edge_attr_map(edge)
-                .map_or_else(Attrs::new, |m| (**m).clone());
-            for (key, value) in sets {
-                let before = map.insert(key.clone(), value.clone());
-                self.note_edge_attr(edge, key, before, Some(value));
+        // The plan is ordered by canonical key, so the edges of one owner are adjacent: each
+        // owner's attribute bucket is rebuilt once for the whole batch.
+        let plan: Vec<_> = plan.into_iter().collect();
+        for group in plan.chunk_by(|a, b| a.0.0 == b.0.0) {
+            let mut maps = Vec::with_capacity(group.len());
+            for (edge, sets) in group {
+                let mut map = self
+                    .state
+                    .edge_attr_map(*edge)
+                    .map_or_else(Attrs::new, |m| (**m).clone());
+                for (key, value) in sets {
+                    let before = map.insert(key.clone(), value.clone());
+                    self.note_edge_attr(*edge, key.clone(), before, Some(value.clone()));
+                }
+                maps.push((edge.1, Some(Arc::new(map))));
             }
-            self.write_edge_attrs(edge, Some(Arc::new(map)));
+            self.write_edge_attrs_of(group[0].0.0, &maps);
         }
         Ok(())
     }
@@ -1514,16 +1581,21 @@ impl Graph {
             plan.entry(edge).or_default().push(key.into());
         }
         drop(seen);
-        for (edge, keys) in plan {
-            let mut map = self
-                .state
-                .edge_attr_map(edge)
-                .map_or_else(Attrs::new, |m| (**m).clone());
-            for key in keys {
-                let before = map.remove(&key);
-                self.note_edge_attr(edge, key, before, None);
+        let plan: Vec<_> = plan.into_iter().collect();
+        for group in plan.chunk_by(|a, b| a.0.0 == b.0.0) {
+            let mut maps = Vec::with_capacity(group.len());
+            for (edge, keys) in group {
+                let mut map = self
+                    .state
+                    .edge_attr_map(*edge)
+                    .map_or_else(Attrs::new, |m| (**m).clone());
+                for key in keys {
+                    let before = map.remove(key);
+                    self.note_edge_attr(*edge, key.clone(), before, None);
+                }
+                maps.push((edge.1, Some(Arc::new(map))));
             }
-            self.write_edge_attrs(edge, Some(Arc::new(map)));
+            self.write_edge_attrs_of(group[0].0.0, &maps);
         }
         Ok(())
     }
