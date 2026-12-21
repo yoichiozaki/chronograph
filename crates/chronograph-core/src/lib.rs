@@ -68,7 +68,7 @@ mod error;
 mod extension;
 mod flow;
 mod graph;
-mod incremental;
+pub mod incremental;
 mod merge;
 pub mod multi;
 mod pvec;

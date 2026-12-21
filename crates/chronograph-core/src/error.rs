@@ -176,7 +176,7 @@ pub enum Error {
         /// The key.
         key: String,
     },
-    /// A query (see [`crate::query`]) is malformed.
+    /// A query (see [`crate::query()`]) is malformed.
     QuerySyntax {
         /// What is wrong.
         message: String,
