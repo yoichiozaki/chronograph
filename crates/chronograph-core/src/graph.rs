@@ -1694,7 +1694,9 @@ impl Graph {
     }
 
     /// Freezes the working state into a new immutable version and makes it this workspace's
-    /// parent. Every commit, including an empty one, receives a new version ID.
+    /// parent. Every commit, including an empty one, receives a new version ID. The state is
+    /// shared, not copied (`O(1)`); normalizing the `p` keys touched since the last commit into
+    /// the version's sorted delta costs `O(p log p)`.
     pub fn commit(&mut self, message: &str) -> Snapshot {
         self.seal(message, None)
     }
@@ -2080,7 +2082,9 @@ impl Snapshot {
     /// Changes of node `id` along the history of this version, oldest first: one
     /// `(version_id, present_before, present_after)` entry per commit that added or removed it.
     /// Content present in the root version counts as added by the root commit. Empty when the
-    /// node never existed on this history. `O(depth · log k)` for commits of `k` changes.
+    /// node never existed on this history. `O(depth · log k)` for commits of `k` changes (a
+    /// binary search per commit), plus one lookup in this version for the value at the root
+    /// when no commit changed the node.
     ///
     /// ```
     /// use chronograph_core::Graph;
@@ -2125,7 +2129,8 @@ impl Snapshot {
     /// `(version_id, weight_before, weight_after)` entry per commit that added, removed or
     /// reweighted it (`None` = absent); an edge present in the root version counts as added by
     /// the root commit. For undirected graphs `(u, v)` and `(v, u)` are the same edge. Empty
-    /// when the edge never existed on this history. `O(depth · log k)`.
+    /// when the edge never existed on this history. `O(depth · log k)`, plus one edge lookup in
+    /// this version when no commit changed the edge (see [`Snapshot::node_history`]).
     ///
     /// ```
     /// use chronograph_core::Graph;
@@ -2333,7 +2338,8 @@ impl Snapshot {
     /// Changes of attribute `key` of node `id` along the history of this version, oldest first:
     /// one `(version_id, before, after)` entry per commit that set, changed or removed it
     /// (`None` = not set; removing the node removes its attributes). A value present in the
-    /// root version counts as set by the root commit. `O(depth · log k)`.
+    /// root version counts as set by the root commit. `O(depth · log k)`, plus one attribute
+    /// lookup in this version when no commit changed it.
     ///
     /// ```
     /// use chronograph_core::{Graph, Value};

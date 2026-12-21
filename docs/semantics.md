@@ -154,7 +154,9 @@ its own attributes. Multigraph-ness is fixed for the lineage like directedness.
   (below).
 - Each commit stores its **normalized delta** relative to its parent: for each touched node or
   edge, the state before the first edit and after the last edit of that commit. Net-zero edits
-  (for example adding and removing the same edge, or setting a weight back) disappear.
+  (for example adding and removing the same edge, or setting a weight back) disappear. Freezing
+  the state is `O(1)`; normalizing the `p` keys touched since the last commit (net-zero ones
+  included) into the sorted delta is `O(p log p)`.
 - Two snapshots are in the same lineage if they descend from the same root. Operations across
   lineages raise `LineageError`.
 - `snapshot.history()` lists `(version_id, message)` from the root to the snapshot, oldest first.
@@ -166,8 +168,10 @@ its own attributes. Multigraph-ness is fixed for the lineage like directedness.
   snapshot as `(version_id, was_present, is_present)`, oldest first; `edge_history(u, v)` does
   the same for one edge with weights, `(version_id, old, new)`, `None` meaning absent (`(v, u)`
   names the same undirected edge). A node or edge present in the root version appears as a root
-  entry `(root_id, False, True)` / `(root_id, None, w)`. Unknown IDs give `[]`. Both read the
-  stored deltas only: `O(depth + changes)`. `node_attr_history(id, key)` and
+  entry `(root_id, False, True)` / `(root_id, None, w)`. Unknown IDs give `[]`. Both
+  binary-search the sorted delta of every commit on the path, `O(depth · log k)` for deltas of `k`
+  entries, and when no commit changed the element they read its value at the root from this
+  version (one lookup, no scan). `node_attr_history(id, key)` and
   `edge_attr_history(u, v, key)` do the same for one attribute, `(version_id, old, new)` with
   `None` meaning not set.
 - `snapshot.content_digest()` is the SHA-256 (64 lowercase hex digits) of the canonical content
