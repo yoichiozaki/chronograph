@@ -457,11 +457,13 @@ fresh build's and are not exposed.
   by an `O(1)` rescaling (derived from running sums of the scores and residuals, so it stays
   accurate when a change moves almost all the mass), and pushes residuals above
   `tolerance · (1 − damping) / (2n)` along out-arcs (signed forward push; Zhang, Lofgren and Goel,
-  KDD 2016); a self-loop is pushed in closed form (the geometric series of its returns). If the
-  bound would then exceed `tolerance`, a cleanup pass recomputes the residual from the scores and
-  pushes every node (`stats["cleanup"]`). A change moves every score a little, so the work grows
-  as the tolerance shrinks: on a random 30,000-node graph at tolerance `1e-4`, adding one node
-  with an arc took 2,711 pushes against 344,264 for the build (measured with
+  KDD 2016); a self-loop is pushed in closed form (the geometric series of its returns). Nodes
+  are seeded and rechecked in ID order, so the scores, bound and stats depend only on the
+  versions the index went through. If the bound would then exceed `tolerance`, a cleanup pass
+  recomputes the residual from the scores and pushes every node (`stats["cleanup"]`). A change
+  moves every score a little, so the work grows as the tolerance shrinks: on a random
+  30,000-node graph at tolerance `1e-4`, adding one node with an arc took 2,711 pushes against
+  344,264 for the build (measured with
   `cargo run --release -p chronograph-core --example pagerank_updates`). `damping` must lie in
   `[0, 1)` and `tolerance` be positive; a version without nodes rebuilds (`mode == "rebuild"`).
   The residual of a cycle shrinks only by a factor `damping` per round, so a damping factor very

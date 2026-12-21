@@ -288,6 +288,75 @@ fn pagerank_index_ends_promptly_near_unit_damping() {
     }
 }
 
+/// Scores (as bits), error bound (as bits), mode and stats of an index, for exact comparisons.
+type Fingerprint = (Vec<(String, u64)>, u64, String);
+
+fn fingerprint(index: &PageRankIndex) -> Fingerprint {
+    (
+        index
+            .scores()
+            .into_iter()
+            .map(|(id, x)| (id.to_string(), x.to_bits()))
+            .collect(),
+        index.error_bound().to_bits(),
+        format!("{:?} {:?}", index.mode(), index.stats()),
+    )
+}
+
+#[test]
+fn pagerank_results_depend_only_on_the_versions() {
+    // Random arcs among 40 nodes, a fifth of them dangling, then a few more arcs and a new
+    // node: pushing reaches dangling nodes, so rescaling rechecks the touched nodes.
+    let mut rng = Rng::new(27);
+    let ids: Vec<String> = (0..40).map(|i| format!("n{i:02}")).collect();
+    let mut arcs: Vec<(String, String)> = Vec::new();
+    for _ in 0..90 {
+        let (u, v) = (rng.pick(&ids[..32]), rng.pick(&ids));
+        arcs.push((u.clone(), v.clone()));
+    }
+    let mut more: Vec<(String, String)> = (0..6)
+        .map(|_| (rng.pick(&ids[..32]).clone(), rng.pick(&ids).clone()))
+        .collect();
+    more.push(("new".into(), "n01".into()));
+    more.push(("n02".into(), "new".into()));
+    let mut seen = Vec::new();
+    for variant in 0..4u64 {
+        // The same versions, inserted in different orders; odd variants first intern the IDs in
+        // reverse order in a discarded sibling, which reverses the handle order.
+        let mut g = Graph::directed();
+        let root = g.commit("root");
+        if variant % 2 == 1 {
+            let mut sibling = root.branch();
+            let reversed: Vec<&String> = ids.iter().rev().collect();
+            sibling.add_nodes(reversed).unwrap();
+            sibling.add_node("new").unwrap();
+        }
+        let mut order = Rng::new(variant);
+        let (mut nodes, mut first, mut second) = (ids.clone(), arcs.clone(), more.clone());
+        order.shuffle(&mut nodes);
+        order.shuffle(&mut first);
+        order.shuffle(&mut second);
+        g.add_nodes(&nodes).unwrap();
+        for (u, v) in &first {
+            let _ = g.add_edge(u, v, 1);
+        }
+        let p = g.commit("p");
+        g.add_node("new").unwrap();
+        for (u, v) in &second {
+            let _ = g.add_edge(u, v, 1);
+        }
+        let q = g.commit("q");
+        let index = PageRankIndex::build(&p, 0.85, 1e-6).unwrap();
+        let moved = fingerprint(&index.at(&q).unwrap());
+        // Repeating the update from the same index gives the same bits and work.
+        for _ in 0..16 {
+            assert_eq!(fingerprint(&index.at(&q).unwrap()), moved);
+        }
+        seen.push((fingerprint(&index), moved));
+    }
+    assert!(seen.windows(2).all(|w| w[0] == w[1]));
+}
+
 /// Average degree of the neighbors (direction ignored) and the sum of their "w" attributes.
 fn neighborhood(s: &Snapshot, node: &str) -> Result<Value, Error> {
     let mut seen: Vec<String> = s

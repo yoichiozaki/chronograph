@@ -62,15 +62,10 @@ fn handle(snapshot: &Snapshot, id: &str) -> Option<Handle> {
         .filter(|&h| snapshot.state().contains(h))
 }
 
-/// Handles of every node, in no particular order.
+/// Handles of every node in ID order, so that results depend only on the content (handles
+/// depend on the order in which the lineage first saw each ID).
 fn handles(snapshot: &Snapshot) -> Vec<Handle> {
-    snapshot
-        .state()
-        .nodes
-        .iter()
-        .filter(|(_, e)| e.is_some())
-        .map(|(h, _)| h as Handle)
-        .collect()
+    snapshot.sorted_handles(&snapshot.names())
 }
 
 /// `(id, value)` for every present value, sorted by ID.
@@ -424,9 +419,13 @@ impl<'s> Push<'s> {
         let epoch = (snapshot.node_count() + snapshot.edge_count()).max(64) as u64;
         let mut queue: VecDeque<Handle> = VecDeque::new();
         let mut queued: HashSet<Handle> = HashSet::new();
-        let mut touched: HashSet<Handle> = HashSet::new();
+        // Touched nodes in the order they were first touched (a deterministic order).
+        let mut touched: Vec<Handle> = Vec::new();
+        let mut seen: HashSet<Handle> = HashSet::new();
         for h in initial {
-            touched.insert(h);
+            if seen.insert(h) {
+                touched.push(h);
+            }
             if queued.insert(h) {
                 queue.push_back(h);
             }
@@ -485,7 +484,9 @@ impl<'s> Push<'s> {
                     self.est.drift += error * (out.len() - loops) as f64;
                     for a in out.iter().filter(|a| a.node != h) {
                         let value = self.add_residual(a.node, share);
-                        touched.insert(a.node);
+                        if seen.insert(a.node) {
+                            touched.push(a.node);
+                        }
                         if value.abs() > eps && queued.insert(a.node) {
                             queue.push_back(a.node);
                         }
@@ -653,18 +654,24 @@ impl PageRankIndex {
             let level = (teleport + spread - uniform) / s;
             (level, error / s + 2.0 * ROUNDING * level.abs())
         };
-        // Nodes whose out-arcs changed (both endpoints if undirected).
-        let mut rows: BTreeSet<Handle> = BTreeSet::new();
+        // Nodes whose out-arcs changed (both endpoints if undirected), in ID order like every
+        // list below, so that the result depends only on the versions.
+        let names = new.names();
+        let by_id = |a: &Handle, b: &Handle| names.get(*a).cmp(names.get(*b));
+        let mut rows: Vec<Handle> = Vec::new();
         let directed = new.is_directed();
         for (u, v, _) in changes.added_edges.iter().chain(&changes.removed_edges) {
             for (id, tail) in [(u, true), (v, false)] {
                 if (tail || !directed)
                     && let Some(h) = handle(old, id).or_else(|| handle(new, id))
                 {
-                    rows.insert(h);
+                    rows.push(h);
                 }
             }
         }
+        rows.sort_unstable_by(by_id);
+        rows.dedup();
+        let row_set: HashSet<Handle> = rows.iter().copied().collect();
         let added: Vec<Handle> = changes
             .added_nodes
             .iter()
@@ -708,7 +715,7 @@ impl PageRankIndex {
         for &h in &removed {
             let (xh, rh) = (Push::get(&push.est.x, h), Push::get(&push.est.r, h));
             // Removed nodes without arcs may still have been dangling.
-            if !rows.contains(&h) && os.out(h).is_empty() {
+            if !row_set.contains(&h) && os.out(h).is_empty() {
                 push.est.dangling.add(-xh);
             }
             push.est.mass.add(-xh);
@@ -725,7 +732,9 @@ impl PageRankIndex {
             push.est.drift += level_error;
             queue.push(h);
         }
-        for (&h, &delta) in &sparse {
+        let mut seeds: Vec<(Handle, f64)> = sparse.into_iter().collect();
+        seeds.sort_unstable_by(|a, b| by_id(&a.0, &b.0));
+        for (h, delta) in seeds {
             if ns.contains(h) {
                 push.add_residual(h, delta);
                 queue.push(h);
