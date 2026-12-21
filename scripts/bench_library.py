@@ -20,6 +20,7 @@ installed); install ``networkx`` (and ``scipy``) next to the wheel being measure
 
     python scripts/bench_library.py --profile smoke
     python scripts/bench_library.py --profile standard --run-id library-standard
+    python scripts/bench_library.py --report build/bench/library-standard   # re-render summary.md
 """
 
 from __future__ import annotations
@@ -29,6 +30,7 @@ import datetime as _dt
 import functools
 import gc
 import hashlib
+import io
 import json
 import os
 import platform
@@ -428,15 +430,19 @@ def fmt(x: float) -> str:
     return f"{x:.2f}"
 
 
-def summary(run_id: str, args: argparse.Namespace, default: dict[str, Any], single: dict[str, Any]) -> str:
-    env = default["env"]
+def summary(doc: dict[str, Any]) -> str:
+    """The Markdown report of a run, from its saved ``results.json``."""
+    meta, default, single = doc["meta"], doc["default"], doc["single"]
+    env, machine = default["env"], meta["machine"]
+    commit = (meta["commit"] or "unknown")[:7] + ("+dirty" if str(meta["commit"]).endswith("+dirty") else "")
     lines = [
-        f"### Run `{run_id}` - profile `{args.profile}`",
+        f"### Run `{meta['run_id']}` — profile `{meta['profile']}`, commit `{commit}`",
         "",
-        f"{platform.platform()}, {platform.processor() or platform.machine()}, {os.cpu_count()} hardware threads; "
-        f"CPython {env['python']}, chronograph {env['chronograph']}, NetworkX {env['networkx']} "
-        f"(NumPy {env['numpy']}, SciPy {env['scipy']}); seed {args.seed}; median of {default['reps']} "
-        "repetitions per side in one process, sides alternating, GC disabled inside timed calls.",
+        f"{machine['platform']}, {machine['processor']}, {machine['threads']} hardware threads; CPython "
+        f"{env['python']}, chronograph {env['chronograph']}, NetworkX {env['networkx']} (NumPy {env['numpy']}, "
+        f"SciPy {env['scipy']}); seed {meta['seed']}; median of {default['reps']} repetitions per side in one "
+        "process, sides alternating, garbage collector off inside timed calls; the 1-thread column is a separate "
+        "process with `CHRONOGRAPH_NUM_THREADS=1` (identical results).",
         "",
         "| algorithm | graph (n, m) | chronograph ms | 1 thread ms | NetworkX ms | NetworkX / chronograph | check |",
         "|---|---|---:|---:|---:|---:|---|",
@@ -447,11 +453,11 @@ def summary(run_id: str, args: argparse.Namespace, default: dict[str, Any], sing
         ours = ms(row["ours_ns"])
         one = ms(singles[row["name"]]["ours_ns"]) if row["name"] in singles else float("nan")
         theirs = ms(row["theirs_ns"])
-        speed = f"{theirs / ours:,.1f}x"
+        speed = f"{theirs / ours:,.1f}×"
         if row["parallel"]:
-            speed += f" ({theirs / one:,.1f}x on 1 thread)"
+            speed += f" ({theirs / one:,.1f}× on 1 thread)"
         lines.append(
-            f"| {row['name']} | {row['graph']} ({g['n']:,}, {g['m']:,}) | {fmt(ours)} | {fmt(one)} | "
+            f"| {row['name']} | `{row['graph']}` ({g['n']:,}, {g['m']:,}) | {fmt(ours)} | {fmt(one)} | "
             f"{fmt(theirs)} | {speed} | {row['check']} |"
         )
     vb = default["view_build"]
@@ -492,12 +498,32 @@ def driver(args: argparse.Namespace) -> int:
     if differ:
         print(f"[bench_library] results depend on the thread count: {differ}", file=sys.stderr)
         return 1
-    text = summary(run_id, args, docs["default"], docs["single"])
+    meta = {
+        "run_id": run_id,
+        "argv": sys.argv,
+        "profile": args.profile,
+        "seed": args.seed,
+        "commit": git_commit(),
+        "date": _dt.datetime.now(_dt.UTC).isoformat(timespec="seconds"),
+        "machine": {
+            "platform": platform.platform(),
+            "processor": platform.processor() or platform.machine(),
+            "threads": os.cpu_count(),
+        },
+        "identical_across_threads": True,
+    }
+    doc = {"meta": meta, **docs}
+    (out / "results.json").write_text(json.dumps(doc, indent=1), encoding="utf-8")
+    return report(out)
+
+
+def report(out: Path) -> int:
+    text = summary(json.loads((out / "results.json").read_text(encoding="utf-8")))
     (out / "summary.md").write_text(text, encoding="utf-8")
-    meta = {"run_id": run_id, "argv": sys.argv, "commit": git_commit(), "identical_across_threads": True}
-    (out / "results.json").write_text(json.dumps({"meta": meta, **docs}, indent=1), encoding="utf-8")
+    if isinstance(sys.stdout, io.TextIOWrapper):
+        sys.stdout.reconfigure(encoding="utf-8")
     print(text)
-    print(f"[bench_library] wrote {out}", file=sys.stderr)
+    print(f"[bench_library] wrote {out / 'summary.md'}", file=sys.stderr)
     return 0
 
 
@@ -517,10 +543,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--seed", type=int, default=20261221)
     ap.add_argument("--run-id")
     ap.add_argument("--only", help="comma-separated substrings of case names to run")
+    ap.add_argument("--report", type=Path, help="regenerate summary.md of an existing run directory")
     ap.add_argument("--child", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--with-networkx", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--out", help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
+    if args.report is not None:
+        return report(args.report)
     try:
         return child(args) if args.child else driver(args)
     except Mismatch as exc:
