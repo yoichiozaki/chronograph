@@ -14,16 +14,18 @@
 //! | `POST /refs/<name>` with a commit ID | the ref fast-forwards to the stored commit (compare-and-swap under the server's lock): `200`, `404` or `409` |
 //! | `GET /chain/<id>/<limit>` | `200`: `id` and up to `limit - 1` of its ancestors (`limit` at most 4096), newest first, one per line, then `next <id>` (the parent of the last one) unless the root was listed |
 //! | `POST /objects/has` with commit IDs, one per line (at most 4096) | `200`: `1` (stored) or `0` for each ID, in order |
-//! | `POST /objects/batch` with commit IDs, one per line (at most 4096) | `200`: their objects in order, each an 8-byte little-endian length followed by the bytes; only a (nonempty) prefix once 64 MiB is exceeded |
+//! | `POST /objects/batch` with commit IDs, one per line (at most 4096) | `200`: their objects in order, each an 8-byte little-endian length followed by the bytes; the objects stop once they total 64 MiB or more (at least one is sent, and the last can take the total past 64 MiB) |
 //! | `POST /objects` with objects, each a 32-byte commit ID, an 8-byte little-endian length and the bytes | `201` once all are stored, in order, each checked as for `PUT /objects/<id>` |
 //! | `HEAD /objects/<id>` | `200` if the commit is stored, else `404` |
 //! | `GET /objects/<id>` | `200` with the commit object |
 //! | `PUT /objects/<id>` with a commit object | `201` once stored; the content must hash to `id`, decode as a commit object, and its parent must be stored (`400`, `404`) |
 //!
-//! Clients use the batch requests: replication lists the source's history in pages of growing
-//! size until it reaches a commit the destination stores, then copies the missing commits
-//! ancestors first in batches, so a push or fetch takes a few requests however many commits it
-//! copies.
+//! Clients use the batch requests: replication lists the source's history in pages of 16, 32,
+//! ... commits, doubling up to 4096, until it reaches a commit the destination stores, then
+//! copies the missing commits ancestors first in batches of at most 4096 objects (uploads within
+//! 64 MiB, objects and framing included, unless one object is larger). Each page and each batch
+//! is a request, so the number of requests grows with the history copied: 9 pages for the first
+//! 8,176 commits and one per further 4,096, and at least one batch per 4,096 commits or 64 MiB.
 //!
 //! Error bodies are text: the error kind on the first line, its fields on the following lines;
 //! clients turn them back into the [`Error`] the server saw (`NotFastForward`, `RefConflict`,

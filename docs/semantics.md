@@ -633,10 +633,16 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   hash to its ID and decode, and its parent must be stored) and moves refs only by fast-forward,
   under the same lock files as local writers, so local processes and remote clients can write to
   one repository at the same time.
-- A transfer lists the source's history in pages of growing size (16, 32, ... up to 4096 commits)
-  until it meets a commit the destination stores, then copies the missing commits in batches of
-  up to 4096 objects or 64 MiB, so a push or fetch takes a few requests whatever the number of
-  commits.
+- A transfer lists the source's history in pages of 16, 32, 64, ... commits, doubling up to 4096,
+  until it meets a commit the destination stores, then copies the missing commits, ancestors
+  first, in batches of at most 4096 objects. A batch read stops once it holds 64 MiB of objects,
+  so its last object can take it past 64 MiB; an upload stays within about 64 MiB, objects and
+  their framing included, and an object larger than that travels alone. Each page and each batch
+  is a request to the remote side, so the number of requests grows with the history copied: the
+  first 9 pages list 8,176 commits and every further page 4,096, and copying takes at least one
+  batch per 4,096 commits, more when the objects are large (a million missing commits take 252
+  pages and at least 245 batches). The [protocol](format.md#replication-protocol) gives the exact
+  rules.
 - The [protocol](format.md#replication-protocol) is plain HTTP/1.1 without TLS. Across untrusted
   networks, serve on the loopback behind a TLS-terminating reverse proxy or an SSH tunnel; the
   client accepts a path prefix for proxies that route by path. The server bounds what clients can

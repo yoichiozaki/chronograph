@@ -202,7 +202,7 @@ are refused (`501`). Commit IDs are 64 lowercase hex digits; *ID lists* are IDs 
 | `POST /refs/<name>` | a commit ID | fast-forwards the ref to the stored commit under its lock: `200` with the ID; `404` `CommitNotFound`; `409` `NotFastForward` |
 | `GET /chain/<id>/<limit>` | | `200`: `id` and up to `limit - 1` of its ancestors (`1 ≤ limit ≤ 4096`), newest first, one per line, then `next <id>` (the parent of the last one) unless the root was listed |
 | `POST /objects/has` | an ID list (at most 4096) | `200`: `1` (stored) or `0` for each ID, in order, then a newline |
-| `POST /objects/batch` | an ID list (at most 4096) | `200`: the objects in order, each an 8-byte little-endian length and the object; once the total exceeds 64 MiB the rest is left out (at least one object is sent) |
+| `POST /objects/batch` | an ID list (at most 4096) | `200`: the objects in order, each an 8-byte little-endian length and the object; once the objects sent total 64 MiB or more the rest is left out (at least one object is sent, and the last one sent can take the total past 64 MiB) |
 | `POST /objects` | objects, each a 32-byte binary commit ID, an 8-byte little-endian length and the object | `201` once every object is stored, in order |
 | `HEAD /objects/<id>` | | `200` if stored, else `404` |
 | `GET /objects/<id>` | | `200`: the object |
@@ -234,6 +234,22 @@ Every request is idempotent (objects are content-addressed, and a fast-forward t
 ref already holds changes nothing), so clients send a request again after `503` `Busy` or a
 connection that breaks before the response is complete, up to five attempts with pauses of 50,
 100, 200 and 400 ms.
+
+A transfer (`push`, `fetch`, `pull`, `clone_from`) lists the source's history with
+`/chain` pages of 16, 32, 64, ... commits, doubling up to 4096, and checks each page with
+`/objects/has` until it reaches a commit the destination stores (or the root). It then copies
+the missing commits, ancestors first, in batches of at most 4096: each batch is read from the
+source by the rule of `/objects/batch` (the objects stop once they total 64 MiB or more) and
+written to the destination. A client writes with `POST /objects` requests of at most 4096
+objects, adding an object while the body so far plus the object's bytes stays within 64 MiB
+(each object also takes 40 bytes of framing: its ID and its length); an object larger than that
+is sent alone, up to the 4 GiB body limit. One side of a transfer is local, so a fetch sends one
+`/chain` request per page and one `/objects/batch` request per batch, and a push one
+`/objects/has` request per page and at least one `POST /objects` request per batch. The number
+of requests therefore grows with the history copied: finding `n` missing commits takes 9 pages
+for the first 8,176 commits listed and one more page per further 4,096, and copying them takes
+at least `⌈n / 4096⌉` batches, more when a batch reaches 64 MiB first (a million missing commits
+take 252 pages and at least 245 batches).
 
 Within 30 seconds of connecting, the server reads the request line and the header lines. Each of
 them may hold at most 8 KiB (8,192 bytes, counting a carriage return but not the line feed that

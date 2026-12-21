@@ -1392,7 +1392,8 @@ pub(crate) fn verify_object(id: CommitId, bytes: &[u8]) -> Result<Option<CommitI
 
 /// Commit IDs per request of the replication protocol (chain pages, presence checks, reads).
 pub(crate) const MAX_BATCH: usize = 4096;
-/// Object bytes per batch read or write (a single larger object travels alone).
+/// Object bytes per batch: a batch read stops once its objects reach it (the last one may pass
+/// it), and an upload stays within it, framing included, unless a single object is larger.
 pub(crate) const BATCH_BYTES: usize = 64 << 20;
 /// Size of the first chain page [`transfer`] asks for; later pages double up to [`MAX_BATCH`].
 const FIRST_PAGE: usize = 16;
