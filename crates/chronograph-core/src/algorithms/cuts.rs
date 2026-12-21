@@ -108,7 +108,8 @@ fn ratio(num: u128, den: u128, what: &str) -> Result<f64> {
     }
 }
 
-/// Normalized cut size: `cut * (1 / vol(S) + 1 / vol(T))`.
+/// Normalized cut size: `cut * (1 / vol(S) + 1 / vol(T))`; `InvalidArgument` if either volume
+/// is zero, where it is undefined (NetworkX divides by zero).
 pub fn normalized_cut_size(
     snapshot: &Snapshot,
     s: &[&str],
@@ -122,7 +123,8 @@ pub fn normalized_cut_size(
         volume_of(&g, &sd.s, weighted),
         volume_of(&g, &sd.t, weighted),
     );
-    Ok(c as f64 * (1.0 / vs as f64 + 1.0 / vt as f64))
+    let what = "the normalized cut size";
+    Ok(c as f64 * (ratio(1, vs, what)? + ratio(1, vt, what)?))
 }
 
 /// Conductance: `cut / min(vol(S), vol(T))`.
@@ -255,6 +257,30 @@ mod tests {
 
     fn pairs(edges: &[Edge]) -> Vec<(&str, &str)> {
         edges.iter().map(|(u, v)| (&**u, &**v)).collect()
+    }
+
+    #[test]
+    fn normalized_cut_size_rejects_zero_volumes() {
+        let undefined = |r: Result<f64>| assert!(matches!(r, Err(Error::InvalidArgument(_))));
+        // The head of a directed edge has no out-volume.
+        let s = snapshot(true, &[], &[("a", "b", 1)]);
+        undefined(normalized_cut_size(&s, &["a"], None, false));
+        undefined(normalized_cut_size(&s, &["a"], Some(&["b"]), true));
+        // An empty side, an isolated node, and volumes of weight zero.
+        let s = snapshot(false, &["c"], &[("a", "b", 2)]);
+        undefined(normalized_cut_size(&s, &[], None, false));
+        undefined(normalized_cut_size(&s, &["a"], Some(&["c"]), false));
+        let zero = snapshot(false, &[], &[("a", "b", 0)]);
+        undefined(normalized_cut_size(&zero, &["a"], None, true));
+        // Positive volumes as before: cut 2, volumes 2 and 2.
+        assert_eq!(
+            normalized_cut_size(&s, &["a"], Some(&["b"]), true).unwrap(),
+            2.0
+        );
+        assert_eq!(
+            normalized_cut_size(&zero, &["a"], None, false).unwrap(),
+            2.0
+        );
     }
 
     #[test]
