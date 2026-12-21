@@ -4,16 +4,38 @@
 //! computed sequentially, so combining chunk results in chunk order gives the same floating
 //! point result on every machine, whatever the number of threads. Threads come from
 //! [`std::thread::scope`]; if none can be spawned the calling thread does all the work.
+//! The environment variable `CHRONOGRAPH_NUM_THREADS` (a positive integer, read once per
+//! process) caps the number of threads; otherwise the available parallelism is the cap.
 
 use std::ops::Range;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 /// Number of chunks results are combined from (fixed, for determinism).
 pub(crate) const CHUNKS: usize = 16;
 
 /// Estimated work below which a single thread is used.
 const PARALLEL_WORK: usize = 1 << 16;
+
+/// Environment variable that caps the number of threads.
+const THREADS_VAR: &str = "CHRONOGRAPH_NUM_THREADS";
+
+/// Thread cap from a `CHRONOGRAPH_NUM_THREADS` value: a positive integer, else `None`.
+fn parse_thread_limit(value: Option<&str>) -> Option<usize> {
+    value?.trim().parse::<usize>().ok().filter(|&n| n > 0)
+}
+
+/// Maximum number of threads, fixed on first use.
+fn max_threads() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        parse_thread_limit(std::env::var(THREADS_VAR).ok().as_deref()).unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+        })
+    })
+}
 
 /// Runs `work(state, range)` for every chunk of `0..items` and returns the chunk results in
 /// chunk order. `init` creates one scratch state per thread; `cost` estimates the total work
@@ -32,10 +54,7 @@ pub(crate) fn chunked<S, R: Send>(
     let threads = if cost < PARALLEL_WORK {
         1
     } else {
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .min(chunks)
+        max_threads().min(chunks)
     };
     let next = AtomicUsize::new(0);
     let results: Vec<Mutex<Option<R>>> = (0..chunks).map(|_| Mutex::new(None)).collect();
@@ -102,4 +121,35 @@ pub(crate) fn map_items<S, T: Send>(
     .into_iter()
     .flatten()
     .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thread_limit_accepts_only_positive_integers() {
+        assert_eq!(parse_thread_limit(Some("4")), Some(4));
+        assert_eq!(parse_thread_limit(Some(" 1 ")), Some(1));
+        for bad in ["0", "-2", "", "two", "1.5"] {
+            assert_eq!(parse_thread_limit(Some(bad)), None, "{bad:?}");
+        }
+        assert_eq!(parse_thread_limit(None), None);
+    }
+
+    #[test]
+    fn chunk_results_come_back_in_order() {
+        let parts = chunked(
+            100,
+            usize::MAX,
+            || (),
+            |_, range| range.clone().map(|i| i as f64).sum::<f64>(),
+        );
+        assert_eq!(parts.len(), CHUNKS);
+        assert_eq!(parts.iter().sum::<f64>(), 4950.0);
+        assert_eq!(
+            map_items(40, usize::MAX, || (), |_, i| i),
+            (0..40).collect::<Vec<_>>()
+        );
+    }
 }

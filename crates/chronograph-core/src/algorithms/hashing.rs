@@ -46,10 +46,8 @@ fn mix(v: &mut [u64; 16], a: usize, b: usize, c: usize, d: usize, x: u64, y: u64
 
 fn compress(h: &mut [u64; 8], block: &[u8; 128], t: u128, last: bool) {
     let mut m = [0u64; 16];
-    for (i, word) in m.iter_mut().enumerate() {
-        let mut b = [0u8; 8];
-        b.copy_from_slice(&block[i * 8..i * 8 + 8]);
-        *word = u64::from_le_bytes(b);
+    for (word, bytes) in m.iter_mut().zip(block.as_chunks::<8>().0) {
+        *word = u64::from_le_bytes(*bytes);
     }
     let mut v = [0u64; 16];
     v[..8].copy_from_slice(h);
@@ -75,37 +73,39 @@ fn compress(h: &mut [u64; 8], block: &[u8; 128], t: u128, last: bool) {
     }
 }
 
-/// Unkeyed BLAKE2b digest of `data` with `size` bytes (`1..=64`).
-pub(crate) fn blake2b(data: &[u8], size: usize) -> Vec<u8> {
+/// Unkeyed BLAKE2b of `data` with a `size`-byte digest (`1..=64`): the full 64-byte state,
+/// whose first `size` bytes are the digest.
+fn blake2b_state(data: &[u8], size: usize) -> [u8; 64] {
     let mut h = IV;
     h[0] ^= 0x0101_0000 ^ size as u64;
-    let mut block = [0u8; 128];
     let full = if data.is_empty() {
         0
     } else {
         (data.len() - 1) / 128
     };
-    for i in 0..full {
-        block.copy_from_slice(&data[i * 128..i * 128 + 128]);
-        compress(&mut h, &block, ((i + 1) * 128) as u128, false);
+    for (i, block) in data[..full * 128].as_chunks::<128>().0.iter().enumerate() {
+        compress(&mut h, block, ((i + 1) * 128) as u128, false);
     }
     let rest = &data[full * 128..];
-    block = [0u8; 128];
+    let mut block = [0u8; 128];
     block[..rest.len()].copy_from_slice(rest);
     compress(&mut h, &block, data.len() as u128, true);
-    let mut out = Vec::with_capacity(64);
-    for word in h {
-        out.extend_from_slice(&word.to_le_bytes());
+    let mut out = [0u8; 64];
+    for (bytes, word) in out.as_chunks_mut::<8>().0.iter_mut().zip(h) {
+        *bytes = word.to_le_bytes();
     }
-    out.truncate(size);
     out
 }
 
 fn hex_digest(data: &[u8], size: usize) -> String {
-    blake2b(data, size)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let state = blake2b_state(data, size);
+    let mut out = String::with_capacity(2 * size);
+    for &b in &state[..size] {
+        out.push(HEX[usize::from(b >> 4)] as char);
+        out.push(HEX[usize::from(b & 15)] as char);
+    }
+    out
 }
 
 /// Initial labels and the number of hashing rounds still to run.
@@ -153,48 +153,40 @@ fn initial(
 /// One round: every node's label becomes the hash of its label followed by its sorted neighbor
 /// labels (successors then predecessors, prefixed as in NetworkX, if directed).
 fn step(g: &Frozen, labels: &[String], weighted: bool, digest_size: usize) -> Vec<String> {
+    let mut text = String::new();
+    let mut refs: Vec<&str> = Vec::new();
+    let mut owned: Vec<String> = Vec::new();
+    // Appends the neighbor labels in sorted order. A constant prefix does not change the order
+    // of the prefixed labels, so only weight prefixes (which vary) need owned strings.
+    let mut append = |text: &mut String, nbrs: &[u32], weights: &[u64], prefix: &str| {
+        if weighted {
+            owned.clear();
+            owned.extend(
+                nbrs.iter()
+                    .zip(weights)
+                    .map(|(&u, &w)| w.to_string() + &labels[u as usize]),
+            );
+            owned.sort_unstable();
+            owned.iter().for_each(|l| text.push_str(l));
+        } else {
+            refs.clear();
+            refs.extend(nbrs.iter().map(|&u| labels[u as usize].as_str()));
+            refs.sort_unstable();
+            for l in &refs {
+                text.push_str(prefix);
+                text.push_str(l);
+            }
+        }
+    };
     (0..g.n())
         .map(|v| {
-            let mut text = labels[v].clone();
+            text.clear();
+            text.push_str(&labels[v]);
             if g.directed {
-                let mut succ: Vec<String> = g
-                    .out(v)
-                    .iter()
-                    .zip(g.out_w(v))
-                    .map(|(&u, &w)| {
-                        let prefix = if weighted { w.to_string() } else { "s_".into() };
-                        prefix + &labels[u as usize]
-                    })
-                    .collect();
-                let mut pred: Vec<String> = g
-                    .inc(v)
-                    .iter()
-                    .zip(g.inc_w(v))
-                    .map(|(&u, &w)| {
-                        let prefix = if weighted { w.to_string() } else { "p_".into() };
-                        prefix + &labels[u as usize]
-                    })
-                    .collect();
-                succ.sort_unstable();
-                pred.sort_unstable();
-                text.extend(succ);
-                text.extend(pred);
+                append(&mut text, g.out(v), g.out_w(v), "s_");
+                append(&mut text, g.inc(v), g.inc_w(v), "p_");
             } else {
-                let mut items: Vec<String> = g
-                    .out(v)
-                    .iter()
-                    .zip(g.out_w(v))
-                    .map(|(&u, &w)| {
-                        let prefix = if weighted {
-                            w.to_string()
-                        } else {
-                            String::new()
-                        };
-                        prefix + &labels[u as usize]
-                    })
-                    .collect();
-                items.sort_unstable();
-                text.extend(items);
+                append(&mut text, g.out(v), g.out_w(v), "");
             }
             hex_digest(text.as_bytes(), digest_size)
         })

@@ -53,9 +53,13 @@ assert width >= alg.clique_number(club) - 1
   `InvalidValueError` instead of running for hours.
 - **Cost.** The first call on a snapshot builds a compressed adjacency view in ID order
   (`O(n log n + m)` time, about `24(n + m)` bytes), cached in the snapshot and freed with it
-  ([semantics](semantics.md#algorithm-library-cache)). Native work runs without the GIL;
-  all-pairs centralities split their sources over threads with a fixed partition, so results are
-  bit-identical whatever the thread count.
+  ([semantics](semantics.md#algorithm-library-cache)). Native work runs without the GIL.
+- **Threads.** Closeness, harmonic and betweenness centralities (and the edge betweenness behind
+  `girvan_newman`) split their sources into 16 fixed chunks that run on several threads for large
+  inputs and are combined in order, so results are bit-identical whatever the thread count. Set
+  `CHRONOGRAPH_NUM_THREADS` to a positive integer (read once per process) to cap the threads, for
+  example `1` in process pools; the default cap is the number of available hardware threads.
+  Every other function runs on the calling thread.
 
 Notation below: `n` nodes, `m` edges, `k` the size of a chosen subset, `Δ` the maximum degree.
 
@@ -211,7 +215,7 @@ Notation below: `n` nodes, `m` edges, `k` the size of a chosen subset, `Δ` the 
 | `modularity`, `partition_quality`, `is_partition` | Newman modularity (Leicht–Newman if directed, `resolution`); coverage and performance | `O(n + m)` |
 | `louvain_communities` | Louvain with NetworkX's local moving and aggregation (seeded) | ~`O(m log n)` |
 | `leiden_communities` | Leiden: fast local moving, refinement into well-connected subcommunities, aggregation; `metric` CPM (default, as NetworkX) or modularity; every community connected (seeded) | ~`O(m log n)` |
-| `greedy_modularity_communities` | Clauset–Newman–Moore with lazy heaps (`best_n`) | `O(m d log n)` |
+| `greedy_modularity_communities` | Clauset–Newman–Moore with lazy heaps, merge for merge equal to NetworkX (`cutoff`, `best_n`) | `O(m d log n)` |
 | `label_propagation_communities`, `asyn_lpa_communities`, `fast_label_propagation_communities`, `label_propagation` | Semi-synchronous (deterministic, equal to NetworkX), asynchronous and fast label propagation (seeded); LDBC CDLP | `O(iterations · m)` |
 | `k_clique_communities`, `girvan_newman`, `kernighan_lin_bisection` | Clique percolation; edge-betweenness removal hierarchy; Kernighan–Lin with NetworkX's heap tie-breaking | output-sensitive; `O(m^2 n)`; `O(iterations · m log n)` |
 
@@ -341,7 +345,8 @@ inputs with a sensible answer, or has a bug:
   different components; Kamada–Kawai uses stress majorization and the largest distance plus one
   for unreachable pairs.
 - `gnm_random_graph` raises when `m` exceeds the possible edges (NetworkX returns a complete
-  graph); `leiden_communities` supports undirected graphs.
+  graph); `leiden_communities` supports undirected graphs; `greedy_modularity_communities` with
+  `weighted=True` returns singletons when every weight is 0 (NetworkX divides by zero).
 
 ## Verification
 

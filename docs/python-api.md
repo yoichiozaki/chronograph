@@ -359,4 +359,7 @@ and `mypy.stubtest` compares the stubs with the compiled module.
 Snapshots, indexes and diffs are immutable and shareable. Calls on one `Graph` from several
 threads are serialized by an internal lock. Long native work runs with the interpreter detached,
 so other Python threads keep running. The extension supports free-threaded CPython (3.14t, 3.15t)
-without re-enabling the GIL. See [semantics](semantics.md#threads).
+without re-enabling the GIL. The algorithm library's closeness, harmonic and betweenness
+centralities use several native threads on large inputs; set `CHRONOGRAPH_NUM_THREADS=1` (or
+another cap) before the first such call to limit them, for example in a process pool. See
+[semantics](semantics.md#threads).

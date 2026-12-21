@@ -193,17 +193,51 @@ class CommunityTests(OracleCase):
             for k in (3, 4):
                 self.assertEqual(alg.k_clique_communities(s, k), groups(nx.community.k_clique_communities(g, k)))
             got = alg.greedy_modularity_communities(s)
-            want = groups(nx.community.greedy_modularity_communities(g, weight=None))
-            self.assertAlmostEqual(alg.modularity(s, got), alg.modularity(s, want), places=9)
+            self.assertEqual(got, groups(nx.community.greedy_modularity_communities(g, weight=None)))
+            self.assertEqual(
+                alg.greedy_modularity_communities(s, weighted=True),
+                groups(nx.community.greedy_modularity_communities(g, weight="weight")),
+            )
 
     def test_greedy_modularity_partitions_match_networkx(self) -> None:
-        for s in [gen.karate_club_graph(), gen.florentine_families_graph(), gen.connected_caveman_graph(5, 4)]:
+        def nx_greedy(g: Any, cutoff: int = 1, best_n: int | None = None, **kw: Any) -> list[list[str]]:
+            return groups(nx.community.greedy_modularity_communities(g, cutoff=cutoff, best_n=best_n, **kw))
+
+        larger = [gen.barabasi_albert_graph(600, 3, seed=5), gen.powerlaw_cluster_graph(400, 3, 0.4, seed=2)]
+        for s in [gen.karate_club_graph(), gen.florentine_families_graph(), gen.connected_caveman_graph(5, 4), *larger]:
             g = nx_of(s)
+            self.assertEqual(alg.greedy_modularity_communities(s), nx_greedy(g))
+            for resolution in (0.5, 1.7):
+                self.assertEqual(
+                    alg.greedy_modularity_communities(s, resolution=resolution), nx_greedy(g, resolution=resolution)
+                )
+            for cutoff, best_n in ((1, 2), (1, 7), (5, None), (4, 9)):
+                with self.subTest(cutoff=cutoff, best_n=best_n):
+                    self.assertEqual(
+                        alg.greedy_modularity_communities(s, cutoff=cutoff, best_n=best_n),
+                        nx_greedy(g, cutoff, best_n),
+                    )
+        for seed in range(4):
+            s, g = random_pair(seed, 60, 150, directed=False)
+            self.assertEqual(alg.greedy_modularity_communities(s, weighted=True), nx_greedy(g, weight="weight"))
+
+    def test_greedy_modularity_unites_the_largest_components_for_best_n(self) -> None:
+        cliques = [[f"{c}{i}" for i in range(k)] for c, k in (("a", 4), ("b", 5), ("c", 4), ("d", 3))]
+        edges = [(u, v) for clique in cliques for u, v in itertools.combinations(clique, 2)]
+        s = cg.from_edges(edges, directed=False, nodes=["e"])
+        g = nx_of(s)
+        for best_n in (2, 3, 4, 5):
             self.assertEqual(
-                alg.greedy_modularity_communities(s), groups(nx.community.greedy_modularity_communities(g))
+                alg.greedy_modularity_communities(s, best_n=best_n),
+                groups(nx.community.greedy_modularity_communities(g, best_n=best_n)),
             )
-            got = alg.greedy_modularity_communities(s, best_n=2)
-            self.assertEqual(len(got), 2)
+        self.assertEqual(alg.greedy_modularity_communities(s, best_n=1), [sorted(s.nodes())])
+        invalid: list[tuple[int, int | None]] = [(0, None), (18, None), (1, 0), (1, 18), (4, 3)]
+        for bad_cutoff, bad_best_n in invalid:
+            with self.assertRaises(cg.InvalidValueError):
+                alg.greedy_modularity_communities(s, cutoff=bad_cutoff, best_n=bad_best_n)
+        lonely = cg.from_edges([], directed=False, nodes=["x", "y"])
+        self.assertEqual(alg.greedy_modularity_communities(lonely, cutoff=5), [["x"], ["y"]])
 
     def test_girvan_newman_levels_match_networkx(self) -> None:
         for s in [gen.karate_club_graph(), gen.connected_caveman_graph(4, 4), gen.barbell_graph(5, 2)]:

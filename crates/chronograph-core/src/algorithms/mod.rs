@@ -22,6 +22,12 @@
 //!   [`Error::NoConvergence`] when an iterative method misses its tolerance and
 //!   [`Error::InvalidArgument`] for invalid parameters, or for a graph without nodes where the
 //!   result would be undefined.
+//! * **Threads.** Closeness, harmonic and betweenness centralities (and the edge betweenness
+//!   behind Girvan–Newman) split their sources into 16 fixed chunks run on scoped threads when
+//!   the input is large, and combine the chunk results in order, so results are bit-identical
+//!   whatever the thread count. The environment variable `CHRONOGRAPH_NUM_THREADS` (a positive
+//!   integer, read once per process) caps the threads; by default the cap is
+//!   [`std::thread::available_parallelism`]. Everything else runs on the calling thread.
 //!
 //! The repository's `docs/library.md` lists every function with its method and complexity.
 //!

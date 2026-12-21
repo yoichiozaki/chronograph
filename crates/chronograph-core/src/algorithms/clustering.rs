@@ -39,17 +39,48 @@ fn common(a: &[u32], b: &[u32]) -> usize {
     n
 }
 
+/// Calls `f(a, b, c)` once per triangle of an undirected graph given its loop-free neighbor
+/// lists, from the corner of lowest rank (degree, then index) — the "forward" algorithm of
+/// Schank and Wagner (2005), `O(m sqrt(m))` time.
+fn for_each_triangle(adj: &[Vec<u32>], mut f: impl FnMut(usize, usize, usize)) {
+    let n = adj.len();
+    let rank = |v: usize| (adj[v].len(), v);
+    let forward: Vec<Vec<u32>> = (0..n)
+        .map(|v| {
+            adj[v]
+                .iter()
+                .copied()
+                .filter(|&u| rank(u as usize) > rank(v))
+                .collect()
+        })
+        .collect();
+    let mut mark = vec![false; n];
+    for a in 0..n {
+        for &b in &forward[a] {
+            mark[b as usize] = true;
+        }
+        for &b in &forward[a] {
+            for &c in &forward[b as usize] {
+                if mark[c as usize] {
+                    f(a, b as usize, c as usize);
+                }
+            }
+        }
+        for &b in &forward[a] {
+            mark[b as usize] = false;
+        }
+    }
+}
+
 /// Triangles through every node of an undirected graph (self-loops ignored).
 fn triangle_counts(g: &Frozen) -> Vec<usize> {
     let adj: Vec<Vec<u32>> = (0..g.n()).map(|v| plain_neighbors(g, v)).collect();
     let mut t = vec![0usize; g.n()];
-    for v in 0..g.n() {
-        let mut pairs = 0;
-        for &u in &adj[v] {
-            pairs += common(&adj[v], &adj[u as usize]);
-        }
-        t[v] = pairs / 2;
-    }
+    for_each_triangle(&adj, |a, b, c| {
+        t[a] += 1;
+        t[b] += 1;
+        t[c] += 1;
+    });
     t
 }
 
@@ -90,30 +121,32 @@ pub fn clustering(snapshot: &Snapshot, weighted: bool) -> NodeMap<f64> {
 fn undirected_clustering(g: &Frozen, weighted: bool) -> Vec<f64> {
     let n = g.n();
     let adj: Vec<Vec<u32>> = (0..n).map(|v| plain_neighbors(g, v)).collect();
-    let top = max_weight(g);
-    let wt = |u: usize, v: usize| g.weight(u, v).unwrap_or(1) as f64 / top;
+    let mut t = vec![0.0f64; n];
+    if weighted {
+        let top = max_weight(g);
+        let wt = |u: usize, v: usize| g.weight(u, v).unwrap_or(1) as f64 / top;
+        // Corner `v` of a triangle adds the cube root of its edge-weight product.
+        let mut add = |v: usize, x: usize, y: usize| {
+            let (u, w) = if x < y { (x, y) } else { (y, x) };
+            t[v] += (wt(v, u) * wt(u, w) * wt(w, v)).cbrt();
+        };
+        for_each_triangle(&adj, |a, b, c| {
+            add(a, b, c);
+            add(b, a, c);
+            add(c, a, b);
+        });
+    } else {
+        for_each_triangle(&adj, |a, b, c| {
+            t[a] += 1.0;
+            t[b] += 1.0;
+            t[c] += 1.0;
+        });
+    }
     (0..n)
         .map(|v| {
             let d = adj[v].len();
-            if d < 2 {
-                return 0.0;
-            }
-            let mut t = 0.0;
-            for &u in &adj[v] {
-                let u = u as usize;
-                for &w in &adj[u] {
-                    let w = w as usize;
-                    if w > u && adj[v].binary_search(&(w as u32)).is_ok() {
-                        t += if weighted {
-                            (wt(v, u) * wt(u, w) * wt(w, v)).cbrt()
-                        } else {
-                            1.0
-                        };
-                    }
-                }
-            }
-            let t = 2.0 * t;
-            if t == 0.0 {
+            let t = 2.0 * t[v];
+            if d < 2 || t == 0.0 {
                 0.0
             } else {
                 t / (d * (d - 1)) as f64

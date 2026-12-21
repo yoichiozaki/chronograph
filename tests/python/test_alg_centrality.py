@@ -4,7 +4,12 @@ against brute force."""
 from __future__ import annotations
 
 import itertools
+import json
 import math
+import os
+import pickle
+import subprocess
+import sys
 import unittest
 from typing import Any
 
@@ -91,6 +96,28 @@ class Centrality(OracleCase):
                     alg.betweenness_centrality_subset(s, sources, targets, weighted=weighted, normalized=normalized),
                     nx.betweenness_centrality_subset(g, sources, targets, normalized=normalized, weight=w),
                 )
+
+    def test_parallel_searches_match_networkx_and_any_thread_count(self) -> None:
+        # n * (n + adjacency entries) exceeds 2**16, so these run on several threads.
+        s, g = random_pair(11, 300, 900, directed=False)
+        between, close = alg.betweenness_centrality(s), alg.closeness_centrality(s)
+        self.assertClose(between, nx.betweenness_centrality(g, weight="weight"))
+        self.assertClose(close, nx.closeness_centrality(g, distance="weight"))
+        script = (
+            "import json, pickle, sys\n"
+            "from chronograph import algorithms as alg\n"
+            "s = pickle.loads(sys.stdin.buffer.read())\n"
+            "print(json.dumps([alg.betweenness_centrality(s), alg.closeness_centrality(s)]))\n"
+        )
+        for threads in ("1", "3", "0", "many"):  # "0" and "many" are ignored (default)
+            run = subprocess.run(
+                [sys.executable, "-I", "-c", script],
+                input=pickle.dumps(s),
+                capture_output=True,
+                env={**os.environ, "CHRONOGRAPH_NUM_THREADS": threads},
+                check=True,
+            )
+            self.assertEqual(json.loads(run.stdout), [between, close], threads)
 
     def test_sampled_betweenness(self) -> None:
         s, _ = random_pair(7, 40, 90, directed=False)

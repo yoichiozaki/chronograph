@@ -22,6 +22,51 @@ fn w(weighted: bool, x: u64) -> f64 {
     if weighted { x as f64 } else { 1.0 }
 }
 
+/// Per-key sums in first-seen order with constant-time lookups (keys below the capacity):
+/// the neighbor-label and neighbor-community tallies of label propagation and Louvain.
+struct Tally {
+    slot: Vec<usize>,
+    items: Vec<(usize, f64)>,
+}
+
+impl Tally {
+    fn new(capacity: usize) -> Self {
+        Tally {
+            slot: vec![usize::MAX; capacity],
+            items: Vec::new(),
+        }
+    }
+
+    fn add(&mut self, key: usize, x: f64) {
+        match self.slot[key] {
+            usize::MAX => {
+                self.slot[key] = self.items.len();
+                self.items.push((key, x));
+            }
+            i => self.items[i].1 += x,
+        }
+    }
+
+    fn get(&self, key: usize) -> Option<f64> {
+        match self.slot[key] {
+            usize::MAX => None,
+            i => Some(self.items[i].1),
+        }
+    }
+
+    /// The largest sum (`f64::MIN` when empty).
+    fn top(&self) -> f64 {
+        self.items.iter().map(|e| e.1).fold(f64::MIN, f64::max)
+    }
+
+    fn clear(&mut self) {
+        for &(k, _) in &self.items {
+            self.slot[k] = usize::MAX;
+        }
+        self.items.clear();
+    }
+}
+
 /// Community index of every node; `InvalidArgument` unless `communities` partitions the nodes.
 fn partition_of(g: &Frozen, communities: &[Vec<&str>]) -> Result<Vec<usize>> {
     let mut label = vec![usize::MAX; g.n()];
@@ -268,27 +313,23 @@ fn one_level(level: &Level, m: f64, resolution: f64, rng: &mut Rng) -> (Vec<usiz
     let (outd, ind) = level.degrees();
     let mut stot_out = outd.clone();
     let mut stot_in = ind.clone();
-    let nbrs: Vec<BTreeMap<usize, f64>> = (0..n).map(|v| level.nbr_weights(v)).collect();
+    let nbrs: Vec<Vec<(usize, f64)>> = (0..n)
+        .map(|v| level.nbr_weights(v).into_iter().collect())
+        .collect();
     let mut order: Vec<usize> = (0..n).collect();
     rng.shuffle(&mut order);
     let mut improvement = false;
+    // Weights to each neighboring community, in first-seen order.
+    let mut weights = Tally::new(n);
     loop {
         let mut moves = 0;
         for &u in &order {
             let current = node2com[u];
-            // Weights to each neighboring community, in first-seen order.
-            let mut weights: Vec<(usize, f64)> = Vec::new();
-            for (&v, &x) in &nbrs[u] {
-                let c = node2com[v];
-                match weights.iter_mut().find(|(k, _)| *k == c) {
-                    Some(e) => e.1 += x,
-                    None => weights.push((c, x)),
-                }
+            weights.clear();
+            for &(v, x) in &nbrs[u] {
+                weights.add(node2com[v], x);
             }
-            let to_current = weights
-                .iter()
-                .find(|(c, _)| *c == current)
-                .map_or(0.0, |e| e.1);
+            let to_current = weights.get(current).unwrap_or(0.0);
             let remove_cost = if level.directed {
                 stot_in[current] -= ind[u];
                 stot_out[current] -= outd[u];
@@ -300,7 +341,7 @@ fn one_level(level: &Level, m: f64, resolution: f64, rng: &mut Rng) -> (Vec<usiz
                 -to_current / m + resolution * (stot_out[current] * outd[u]) / (2.0 * m * m)
             };
             let mut best = (0.0f64, current);
-            for &(c, x) in &weights {
+            for &(c, x) in &weights.items {
                 let gain = if level.directed {
                     remove_cost + x / m
                         - resolution * (outd[u] * stot_in[c] + ind[u] * stot_out[c]) / (m * m)
@@ -396,12 +437,19 @@ pub fn louvain_communities(
     Ok(to_groups(&g, members))
 }
 
-/// Greedy modularity maximization (Clauset, Newman and Moore): repeatedly merges the pair of
-/// communities with the largest modularity gain while it is positive, or until at most
-/// `best_n` communities remain if given. Undirected graphs only.
+/// Greedy modularity maximization (Clauset, Newman and Moore), merge for merge identical to
+/// NetworkX's `greedy_modularity_communities` (same floating-point operations and order):
+/// repeatedly merges the pair of communities with the largest modularity gain — ties go to the
+/// pair with the smallest lower node, then the smallest other node, and the lower one joins the
+/// other — until `cutoff` communities remain or the best gain is negative. With `best_n`,
+/// merging goes on through negative gains while more than `best_n` communities remain, and once
+/// no two communities are adjacent the largest ones are united. Undirected graphs only.
+/// `InvalidArgument` unless `1 <= cutoff <= best_n <= n` (not checked without edges); a graph
+/// without edges, or whose weights are all 0, gives singletons.
 pub fn greedy_modularity_communities(
     snapshot: &Snapshot,
     resolution: f64,
+    cutoff: usize,
     best_n: Option<usize>,
     weighted: bool,
 ) -> Result<Groups> {
@@ -410,37 +458,53 @@ pub fn greedy_modularity_communities(
     let n = g.n();
     let mut members: Vec<Vec<usize>> = (0..n).map(|v| vec![v]).collect();
     let edges = g.edge_list();
-    let m: f64 = edges.iter().map(|&(_, _, x)| w(weighted, x)).sum();
-    if m == 0.0 || n == 0 {
+    if edges.is_empty() {
         return Ok(to_groups(&g, members));
     }
-    // a[i] = d_i / 2m; e[i][j] = w_ij / 2m between distinct communities.
-    let mut a: Vec<f64> = vec![0.0; n];
+    if !(1..=n).contains(&cutoff) {
+        return Err(Error::InvalidArgument(format!(
+            "cutoff must be between 1 and {n}, got {cutoff}"
+        )));
+    }
+    let best_n = match best_n {
+        Some(b) if !(1..=n).contains(&b) => {
+            return Err(Error::InvalidArgument(format!(
+                "best_n must be between 1 and {n}, got {b}"
+            )));
+        }
+        Some(b) if b < cutoff => {
+            return Err(Error::InvalidArgument(format!(
+                "best_n ({b}) must be at least cutoff ({cutoff})"
+            )));
+        }
+        Some(1) => return Ok(to_groups(&g, vec![(0..n).collect()])),
+        Some(b) => b,
+        None => n,
+    };
+    // NetworkX's arithmetic: exact total weight and degrees, q0 = 1 / m, a_i = d_i q0 / 2 and
+    // the gain of joining i and j is q0 w_ij - resolution (a_i a_j + a_i a_j).
+    let (mut total, mut degree) = (0u128, vec![0u128; n]);
+    for &(u, v, x) in &edges {
+        let x = if weighted { u128::from(x) } else { 1 };
+        total += x;
+        degree[u] += x;
+        degree[v] += x;
+    }
+    if total == 0 {
+        return Ok(to_groups(&g, members));
+    }
+    let q0 = 1.0 / total as f64;
+    let mut a: Vec<f64> = degree.iter().map(|&d| d as f64 * q0 * 0.5).collect();
     let mut dq: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new(); n];
     for &(u, v, x) in &edges {
-        let x = w(weighted, x);
-        a[u] += x / (2.0 * m);
-        a[v] += x / (2.0 * m);
-    }
-    for &(u, v, x) in &edges {
         if u != v {
-            let e = w(weighted, x) / (2.0 * m);
-            *dq[u].entry(v).or_insert(0.0) += 2.0 * e;
-            *dq[v].entry(u).or_insert(0.0) += 2.0 * e;
+            let gain = q0 * w(weighted, x) - resolution * (a[u] * a[v] + a[u] * a[v]);
+            dq[u].insert(v, gain);
+            dq[v].insert(u, gain);
         }
     }
-    for u in 0..n {
-        let keys: Vec<usize> = dq[u].keys().copied().collect();
-        for v in keys {
-            if let Some(x) = dq[u].get_mut(&v) {
-                *x -= 2.0 * resolution * a[u] * a[v];
-            }
-        }
-    }
-    let mut alive = vec![true; n];
-    let mut count = n;
-    let target = best_n.unwrap_or(1).max(1);
-    // Lazy max-heap of (gain, -i, -j); stale entries are skipped.
+    // Lazy max-heap of (gain, i, j) with i < j: the largest gain (-0.0 ranks as 0.0), then the
+    // smallest i, then the smallest j. Stale entries are skipped when popped.
     #[derive(PartialEq)]
     struct Entry(f64, usize, usize);
     impl Eq for Entry {}
@@ -451,28 +515,43 @@ pub fn greedy_modularity_communities(
     }
     impl Ord for Entry {
         fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-            self.0
-                .total_cmp(&other.0)
+            (self.0 + 0.0)
+                .total_cmp(&(other.0 + 0.0))
                 .then_with(|| other.1.cmp(&self.1))
                 .then_with(|| other.2.cmp(&self.2))
         }
     }
     let mut heap: BinaryHeap<Entry> = BinaryHeap::new();
-    for i in 0..n {
-        for (&j, &x) in &dq[i] {
-            if i < j {
-                heap.push(Entry(x, i, j));
-            }
+    for (i, row) in dq.iter().enumerate() {
+        for (&j, &x) in row.range(i + 1..) {
+            heap.push(Entry(x, i, j));
         }
     }
-    while count > target {
-        let Some(Entry(gain, i, j)) = heap.pop() else {
+    let mut alive = vec![true; n];
+    let mut count = n;
+    while count > cutoff {
+        let mut best = None;
+        while let Some(Entry(gain, i, j)) = heap.pop() {
+            if alive[i] && alive[j] && dq[i].get(&j) == Some(&gain) {
+                best = Some((gain, i, j));
+                break;
+            }
+        }
+        let Some((gain, i, j)) = best else {
+            // No two communities are adjacent: unite the largest ones (ties: lower node first)
+            // until `best_n` remain.
+            if count > best_n {
+                let mut order: Vec<usize> = (0..n).filter(|&v| alive[v]).collect();
+                order.sort_by_key(|&v| std::cmp::Reverse(members[v].len()));
+                let mut united = Vec::new();
+                for &v in &order[..=count - best_n] {
+                    united.append(&mut members[v]);
+                }
+                members[order[0]] = united;
+            }
             break;
         };
-        if !alive[i] || !alive[j] || dq[i].get(&j) != Some(&gain) {
-            continue;
-        }
-        if gain <= 0.0 && best_n.is_none_or(|b| count <= b) {
+        if gain < 0.0 && count <= best_n {
             break;
         }
         // Merge i into j.
@@ -484,8 +563,8 @@ pub fn greedy_modularity_communities(
                 continue;
             }
             let y = match dj.get(&k) {
-                Some(&y) => x + y,
-                None => x - 2.0 * resolution * a[j] * a[k],
+                Some(&y) => y + x,
+                None => x - resolution * (a[j] * a[k] + a[k] * a[j]),
             };
             merged.insert(k, y);
         }
@@ -493,7 +572,7 @@ pub fn greedy_modularity_communities(
             if k == i || merged.contains_key(&k) {
                 continue;
             }
-            merged.insert(k, y - 2.0 * resolution * a[i] * a[k]);
+            merged.insert(k, y - resolution * (a[i] * a[k] + a[k] * a[i]));
         }
         for (&k, &x) in &merged {
             dq[k].remove(&i);
@@ -544,32 +623,38 @@ pub fn label_propagation_communities(snapshot: &Snapshot) -> Result<Groups> {
         classes[c].push(v);
     }
     let mut label: Vec<usize> = (0..n).collect();
-    let best = |v: usize, label: &[usize]| -> Vec<usize> {
-        let mut freq: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut tally = Tally::new(n);
+    // The label a node takes (NetworkX's Prec-Max rule): its own if among the most frequent
+    // neighbor labels, otherwise the largest most frequent one.
+    let mut choose = |v: usize, label: &[usize]| -> usize {
+        tally.clear();
         for &u in g.out(v) {
-            *freq.entry(label[u as usize]).or_insert(0) += 1;
+            tally.add(label[u as usize], 1.0);
         }
-        let top = freq.values().copied().max().unwrap_or(0);
-        freq.into_iter()
-            .filter(|&(_, f)| f == top)
-            .map(|(l, _)| l)
-            .collect()
+        let top = tally.top();
+        if tally.get(label[v]) == Some(top) {
+            label[v]
+        } else {
+            tally
+                .items
+                .iter()
+                .filter(|e| e.1 == top)
+                .map(|e| e.0)
+                .max()
+                .unwrap_or(label[v])
+        }
     };
-    let complete =
-        |label: &[usize]| (0..n).all(|v| g.out(v).is_empty() || best(v, label).contains(&label[v]));
     let mut rounds = 0;
-    while !complete(&label) && rounds < 10 * n + 100 {
+    loop {
+        let complete = (0..n).all(|v| g.out(v).is_empty() || choose(v, &label) == label[v]);
+        if complete || rounds >= 10 * n + 100 {
+            break;
+        }
         rounds += 1;
         for class in &classes {
             for &v in class {
-                if g.out(v).is_empty() {
-                    continue;
-                }
-                let top = best(v, &label);
-                if top.len() == 1 {
-                    label[v] = top[0];
-                } else if !top.contains(&label[v]) {
-                    label[v] = *top.iter().max().unwrap_or(&label[v]);
+                if !g.out(v).is_empty() {
+                    label[v] = choose(v, &label);
                 }
             }
         }
@@ -591,6 +676,7 @@ pub fn asyn_lpa_communities(snapshot: &Snapshot, seed: u64, weighted: bool) -> R
     let mut rng = Rng::new(seed);
     let mut label: Vec<usize> = (0..n).collect();
     let mut order: Vec<usize> = (0..n).collect();
+    let mut freq = Tally::new(n);
     for _ in 0..(100 * n + 100) {
         let mut changing = false;
         rng.shuffle(&mut order);
@@ -598,21 +684,18 @@ pub fn asyn_lpa_communities(snapshot: &Snapshot, seed: u64, weighted: bool) -> R
             if g.out(v).is_empty() {
                 continue;
             }
-            let mut freq: Vec<(usize, f64)> = Vec::new();
+            freq.clear();
             for (&u, &x) in g.out(v).iter().zip(g.out_w(v)) {
-                let l = label[u as usize];
-                match freq.iter_mut().find(|(k, _)| *k == l) {
-                    Some(e) => e.1 += w(weighted, x),
-                    None => freq.push((l, w(weighted, x))),
-                }
+                freq.add(label[u as usize], w(weighted, x));
             }
-            let top = freq.iter().map(|e| e.1).fold(f64::MIN, f64::max);
-            let best: Vec<usize> = freq
-                .into_iter()
-                .filter(|&(_, f)| f == top)
-                .map(|(l, _)| l)
-                .collect();
-            if !best.contains(&label[v]) {
+            let top = freq.top();
+            if freq.get(label[v]) != Some(top) {
+                let best: Vec<usize> = freq
+                    .items
+                    .iter()
+                    .filter(|e| e.1 == top)
+                    .map(|e| e.0)
+                    .collect();
                 label[v] = best[rng.below(best.len() as u64) as usize];
                 changing = true;
             }
@@ -663,25 +746,23 @@ pub fn fast_label_propagation_communities(
         );
         out
     };
+    let mut freq = Tally::new(n);
     while let Some(v) = queue.pop_front() {
         queued[v] = false;
         let list = nbrs(v);
         if list.is_empty() {
             continue;
         }
-        let mut freq: Vec<(usize, f64)> = Vec::new();
+        freq.clear();
         for &(u, x) in &list {
-            let l = label[u];
-            match freq.iter_mut().find(|(k, _)| *k == l) {
-                Some(e) => e.1 += w(weighted, x),
-                None => freq.push((l, w(weighted, x))),
-            }
+            freq.add(label[u], w(weighted, x));
         }
-        let top = freq.iter().map(|e| e.1).fold(f64::MIN, f64::max);
+        let top = freq.top();
         let best: Vec<usize> = freq
-            .into_iter()
-            .filter(|&(_, f)| f == top)
-            .map(|(l, _)| l)
+            .items
+            .iter()
+            .filter(|e| e.1 == top)
+            .map(|e| e.0)
             .collect();
         let new = best[rng.below(best.len() as u64) as usize];
         if new == label[v] {

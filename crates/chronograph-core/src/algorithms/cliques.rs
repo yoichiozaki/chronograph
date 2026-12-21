@@ -54,7 +54,22 @@ pub(crate) fn degeneracy_order(adj: &[Vec<usize>]) -> Vec<usize> {
     order
 }
 
+/// Whether intersecting sorted slices of these lengths should binary-search the shorter one in
+/// the longer one instead of merging them.
+fn search_smaller(short: usize, long: usize) -> bool {
+    short.saturating_mul(16) < long
+}
+
+/// Sorted intersection of two sorted slices.
 fn intersect(a: &[usize], b: &[usize]) -> Vec<usize> {
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    if search_smaller(short.len(), long.len()) {
+        return short
+            .iter()
+            .copied()
+            .filter(|x| long.binary_search(x).is_ok())
+            .collect();
+    }
     let (mut i, mut j) = (0, 0);
     let mut out = Vec::new();
     while i < a.len() && j < b.len() {
@@ -69,6 +84,30 @@ fn intersect(a: &[usize], b: &[usize]) -> Vec<usize> {
         }
     }
     out
+}
+
+/// Size of the intersection of two sorted slices.
+fn intersection_size(a: &[usize], b: &[usize]) -> usize {
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    if search_smaller(short.len(), long.len()) {
+        return short
+            .iter()
+            .filter(|x| long.binary_search(x).is_ok())
+            .count();
+    }
+    let (mut i, mut j, mut count) = (0, 0, 0);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                count += 1;
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    count
 }
 
 /// Bron–Kerbosch with Tomita pivoting; `r` the current clique, `p` candidates, `x` excluded
@@ -91,7 +130,7 @@ fn bron_kerbosch(
         .iter()
         .chain(&x)
         .copied()
-        .max_by_key(|&u| (intersect(&p, &adj[u]).len(), std::cmp::Reverse(u)))
+        .max_by_key(|&u| (intersection_size(&p, &adj[u]), std::cmp::Reverse(u)))
         .unwrap_or(p[0]);
     let candidates: Vec<usize> = p
         .iter()

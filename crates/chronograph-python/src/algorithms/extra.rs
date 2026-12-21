@@ -79,16 +79,17 @@ fn louvain_communities<'py>(
 
 /// Greedy modularity communities (Clauset, Newman and Moore).
 #[pyfunction]
-#[pyo3(signature = (snapshot, *, resolution = 1.0, best_n = None, weighted = false))]
+#[pyo3(signature = (snapshot, *, resolution = 1.0, cutoff = 1, best_n = None, weighted = false))]
 fn greedy_modularity_communities<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
     resolution: f64,
+    cutoff: usize,
     best_n: Option<usize>,
     weighted: bool,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
-    py.detach(move || alg::greedy_modularity_communities(&g, resolution, best_n, weighted))
+    py.detach(move || alg::greedy_modularity_communities(&g, resolution, cutoff, best_n, weighted))
         .py()?
         .to_py(py)
 }

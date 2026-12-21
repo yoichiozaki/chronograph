@@ -38,6 +38,8 @@ for the sources and for what was deferred or rejected.
   small-world coefficients. Results are deterministic (ID order, ties by ID, explicit seeds) and
   are checked against NetworkX's pure-Python implementations, brute force and exact linear
   algebra. `chronograph.generators` adds 40 classic, named and seeded random graphs.
+- **`CHRONOGRAPH_NUM_THREADS`** caps the worker threads of the library's closeness, harmonic and
+  betweenness centralities (results do not depend on the thread count).
 - **`NotConnectedError`** (`InvalidValueError`, `ValueError`) for measures that need a connected
   graph and **`ConvergenceError`** (`ChronographError`, `RuntimeError`, `.iterations`) for
   iterations that miss their tolerance.

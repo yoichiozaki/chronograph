@@ -1,0 +1,532 @@
+#!/usr/bin/env python3
+"""Benchmark of the algorithm library (``chronograph.algorithms``) against NetworkX.
+
+Both libraries run on the same graphs: seeded graphs from ``chronograph.generators`` (weights
+drawn from a seeded ``random.Random`` where a case needs them), converted with
+``chronograph.to_networkx``. For every case each side first runs once untimed and the results
+are compared: exactly, within a stated tolerance where the summation order differs, or, for
+heuristics that legitimately differ (Louvain, topological orders), by validity and quality. A
+mismatch aborts the run. Then ``--reps`` repetitions per side are timed with
+``time.perf_counter_ns``, alternating which side runs first, with the garbage collector disabled
+inside each timed call (as ``timeit`` does). The compressed adjacency view the library builds on
+a snapshot's first call is built before timing; its one-time cost is measured separately, on
+fresh snapshots.
+
+The driver runs the cases in a child process with the default thread cap and, for chronograph
+only, in a second child with ``CHRONOGRAPH_NUM_THREADS=1``; it checks that both children got
+identical chronograph results and writes ``results.json`` and ``summary.md`` under
+``build/bench/<run-id>/``. NetworkX runs its default code paths (``pagerank`` uses SciPy when
+installed); install ``networkx`` (and ``scipy``) next to the wheel being measured.
+
+    python scripts/bench_library.py --profile smoke
+    python scripts/bench_library.py --profile standard --run-id library-standard
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as _dt
+import functools
+import gc
+import hashlib
+import json
+import os
+import platform
+import random
+import statistics
+import subprocess
+import sys
+import time
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+
+PROFILES: dict[str, dict[str, int]] = {
+    # large: near-linear algorithms; heavy: all-pairs and cubic ones; matching: blossom (NetworkX
+    # is cubic); grid: side of the planar grid.
+    "smoke": {"large": 2_000, "heavy": 300, "matching": 60, "grid": 30, "reps": 3},
+    "standard": {"large": 20_000, "heavy": 1_000, "matching": 200, "grid": 100, "reps": 5},
+}
+
+
+@dataclass
+class Case:
+    name: str
+    graph: str
+    ours: Callable[[], Any]
+    theirs: Callable[[], Any]
+    check: Callable[[Any, Any], str]
+    parallel: bool = False
+
+
+class Mismatch(AssertionError):
+    pass
+
+
+def max_abs_diff(a: dict[str, float], b: dict[str, float]) -> float:
+    if a.keys() != b.keys():
+        raise Mismatch(f"different keys: {len(a)} vs {len(b)}")
+    return max((abs(a[k] - b[k]) for k in a), default=0.0)
+
+
+def close(tol: float) -> Callable[[Any, Any], str]:
+    def check(a: Any, b: Any) -> str:
+        d = max_abs_diff(a, b)
+        if d > tol:
+            raise Mismatch(f"max |difference| {d:.3g} > {tol:g}")
+        return f"max abs diff {d:.1e}"
+
+    return check
+
+
+def equal(a: Any, b: Any) -> str:
+    if a != b:
+        raise Mismatch("results differ")
+    return "equal"
+
+
+def same_groups(a: Iterable[Iterable[str]], b: Iterable[Iterable[str]]) -> str:
+    sa = {frozenset(x) for x in a}
+    sb = {frozenset(x) for x in b}
+    if sa != sb:
+        raise Mismatch(f"groups differ ({len(sa)} vs {len(sb)})")
+    return f"equal ({len(sa)} groups)"
+
+
+def digest(value: Any) -> str:
+    return hashlib.sha256(repr(value).encode()).hexdigest()[:16]
+
+
+def timed(fn: Callable[[], Any]) -> int:
+    gc.collect()
+    gc.disable()
+    try:
+        start = time.perf_counter_ns()
+        result = fn()
+        elapsed = time.perf_counter_ns() - start
+    finally:
+        gc.enable()
+    del result
+    return elapsed
+
+
+def build_cases(sizes: dict[str, int], seed: int) -> tuple[list[Case], dict[str, dict[str, int]]]:
+    import chronograph as cg
+    import networkx as nx
+    from chronograph import algorithms as alg
+    from chronograph import generators as gen
+
+    rng = random.Random(seed)
+
+    def weighted(s: cg.Snapshot, directed: bool) -> cg.Snapshot:
+        edges = [(u, v, rng.randint(1, 100)) for u, v, _ in s.edges()]
+        return cg.from_edges(edges, directed=directed, nodes=s.nodes())
+
+    n, heavy = sizes["large"], sizes["heavy"]
+    snaps: dict[str, cg.Snapshot] = {
+        "ba": gen.barabasi_albert_graph(n, 4, seed=seed),
+        "gnm-d": gen.gnm_random_graph(n, 4 * n, seed=seed, directed=True),
+        "ba-small": gen.barabasi_albert_graph(heavy, 4, seed=seed),
+        "grid": gen.grid_2d_graph(sizes["grid"], sizes["grid"]),
+    }
+    snaps["ba-w"] = weighted(snaps["ba"], directed=False)
+    snaps["flow"] = weighted(snaps["gnm-d"], directed=True)
+    snaps["dag"] = cg.from_edges(
+        sorted({(u, v) if int(u) < int(v) else (v, u) for u, v, _ in snaps["gnm-d"].edges()}),
+        directed=True,
+        nodes=snaps["gnm-d"].nodes(),
+    )
+    snaps["ba-match"] = weighted(gen.barabasi_albert_graph(sizes["matching"], 3, seed=seed), directed=False)
+    nxg = {key: cg.to_networkx(snap) for key, snap in snaps.items()}
+    info = {key: {"n": snap.node_count, "m": snap.edge_count} for key, snap in snaps.items()}
+    for snap in snaps.values():  # build every compressed adjacency view before timing
+        alg.number_of_selfloops(snap)
+
+    s, g = snaps, nxg
+    sink = str(n - 1)
+
+    def topological(order: list[str], dag: Any) -> str:
+        pos = {v: i for i, v in enumerate(order)}
+        if len(pos) != dag.number_of_nodes() or any(pos[u] >= pos[v] for u, v in dag.edges()):
+            raise Mismatch("not a topological order")
+        return "valid order (orders differ)"
+
+    def topo_check(a: list[str], b: list[str]) -> str:
+        topological(b, g["dag"])
+        return topological(a, g["dag"])
+
+    def partitions(a: list[list[str]], b: list[set[str]]) -> str:
+        for part in (a, b):
+            if not nx.community.is_partition(g["ba"], part):
+                raise Mismatch("not a partition")
+        qa = nx.community.modularity(g["ba"], a, weight=None)
+        qb = nx.community.modularity(g["ba"], b, weight=None)
+        return f"modularity {qa:.4f} vs {qb:.4f}"
+
+    def tree_weight(a: list[tuple[str, str, int]], b: Any) -> str:
+        wa, wb = sum(w for _, _, w in a), b.size(weight="weight")
+        if wa != wb or len(a) != b.number_of_edges():
+            raise Mismatch(f"weight {wa} vs {wb}")
+        return f"equal weight ({wa})"
+
+    def matching_weight(a: list[tuple[str, str]], b: set[tuple[str, str]]) -> str:
+        def total(pairs: Iterable[tuple[str, str]]) -> int:
+            return sum(g["ba-match"][u][v]["weight"] for u, v in pairs)
+
+        if total(a) != total(b):
+            raise Mismatch(f"weight {total(a)} vs {total(b)}")
+        return f"equal weight ({total(a)})"
+
+    cases = [
+        Case(
+            "BFS distances from one node",
+            "ba",
+            lambda: alg.single_source_shortest_path_length(s["ba"], "0", weighted=False),
+            lambda: nx.single_source_shortest_path_length(g["ba"], "0"),
+            equal,
+        ),
+        Case(
+            "Dijkstra distances from one node",
+            "ba-w",
+            lambda: alg.single_source_shortest_path_length(s["ba-w"], "0"),
+            lambda: nx.single_source_dijkstra_path_length(g["ba-w"], "0"),
+            equal,
+        ),
+        Case(
+            "connected components",
+            "ba",
+            lambda: alg.connected_components(s["ba"]),
+            lambda: list(nx.connected_components(g["ba"])),
+            same_groups,
+        ),
+        Case(
+            "strongly connected components",
+            "gnm-d",
+            lambda: alg.strongly_connected_components(s["gnm-d"]),
+            lambda: list(nx.strongly_connected_components(g["gnm-d"])),
+            same_groups,
+        ),
+        Case(
+            "topological sort",
+            "dag",
+            lambda: alg.topological_sort(s["dag"]),
+            lambda: list(nx.topological_sort(g["dag"])),
+            topo_check,
+        ),
+        Case(
+            "PageRank (NetworkX semantics)",
+            "gnm-d",
+            lambda: alg.personalized_pagerank(s["gnm-d"]),
+            lambda: nx.pagerank(g["gnm-d"]),
+            close(1e-9),
+        ),
+        Case(
+            "eigenvector centrality",
+            "ba",
+            lambda: alg.eigenvector_centrality(s["ba"]),
+            lambda: nx.eigenvector_centrality(g["ba"]),
+            close(1e-9),
+        ),
+        Case(
+            "triangles per node",
+            "ba",
+            lambda: alg.triangles(s["ba"]),
+            lambda: nx.triangles(g["ba"]),
+            equal,
+        ),
+        Case(
+            "clustering coefficients",
+            "ba",
+            lambda: alg.clustering(s["ba"]),
+            lambda: nx.clustering(g["ba"]),
+            close(1e-12),
+        ),
+        Case(
+            "core numbers",
+            "ba",
+            lambda: alg.core_number(s["ba"]),
+            lambda: nx.core_number(g["ba"]),
+            equal,
+        ),
+        Case(
+            "label propagation communities",
+            "ba",
+            lambda: alg.label_propagation_communities(s["ba"]),
+            lambda: list(nx.community.label_propagation_communities(g["ba"])),
+            same_groups,
+        ),
+        Case(
+            "Louvain communities (seed 1)",
+            "ba",
+            lambda: alg.louvain_communities(s["ba"], seed=1),
+            lambda: nx.community.louvain_communities(g["ba"], seed=1, weight=None),
+            partitions,
+        ),
+        Case(
+            "Weisfeiler-Lehman graph hash",
+            "ba",
+            lambda: alg.weisfeiler_lehman_graph_hash(s["ba"]),
+            lambda: nx.weisfeiler_lehman_graph_hash(g["ba"]),
+            equal,
+        ),
+        Case(
+            "minimum spanning tree",
+            "ba-w",
+            lambda: alg.minimum_spanning_forest(s["ba-w"]),
+            lambda: nx.minimum_spanning_tree(g["ba-w"]),
+            tree_weight,
+        ),
+        Case(
+            "maximum flow value",
+            "flow",
+            lambda: alg.maximum_flow_value(s["flow"], "0", sink),
+            lambda: nx.maximum_flow_value(g["flow"], "0", sink, capacity="weight"),
+            equal,
+        ),
+        Case(
+            "planarity test",
+            "grid",
+            lambda: alg.is_planar(s["grid"]),
+            lambda: nx.is_planar(g["grid"]),
+            equal,
+        ),
+        Case(
+            "betweenness centrality",
+            "ba-small",
+            lambda: alg.betweenness_centrality(s["ba-small"], weighted=False),
+            lambda: nx.betweenness_centrality(g["ba-small"]),
+            close(1e-12),
+            parallel=True,
+        ),
+        Case(
+            "closeness centrality",
+            "ba-small",
+            lambda: alg.closeness_centrality(s["ba-small"], weighted=False),
+            lambda: nx.closeness_centrality(g["ba-small"]),
+            close(1e-12),
+            parallel=True,
+        ),
+        Case(
+            "diameter",
+            "ba-small",
+            lambda: alg.diameter(s["ba-small"], weighted=False),
+            lambda: nx.diameter(g["ba-small"]),
+            equal,
+        ),
+        Case(
+            "maximal cliques",
+            "ba-small",
+            lambda: alg.find_cliques(s["ba-small"]),
+            lambda: list(nx.find_cliques(g["ba-small"])),
+            same_groups,
+        ),
+        Case(
+            "greedy modularity communities",
+            "ba-small",
+            lambda: alg.greedy_modularity_communities(s["ba-small"]),
+            lambda: nx.community.greedy_modularity_communities(g["ba-small"]),
+            same_groups,
+        ),
+        Case(
+            "maximum weight matching",
+            "ba-match",
+            lambda: alg.max_weight_matching(s["ba-match"]),
+            lambda: nx.max_weight_matching(g["ba-match"]),
+            matching_weight,
+        ),
+    ]
+    return cases, info
+
+
+def view_build(sizes: dict[str, int], seed: int, reps: int) -> dict[str, Any]:
+    """First library call on fresh snapshots (builds the view) against later calls."""
+    from chronograph import algorithms as alg
+    from chronograph import generators as gen
+
+    cold: list[int] = []
+    warm: list[int] = []
+    for _ in range(reps):
+        snap = gen.barabasi_albert_graph(sizes["large"], 4, seed=seed)
+        cold.append(timed(functools.partial(alg.number_of_selfloops, snap)))
+        warm.append(timed(functools.partial(alg.number_of_selfloops, snap)))
+    return {
+        "graph": "ba",
+        "cold_ms": statistics.median(cold) / 1e6,
+        "warm_ms": statistics.median(warm) / 1e6,
+    }
+
+
+def child(args: argparse.Namespace) -> int:
+    sizes = PROFILES[args.profile]
+    reps = args.reps or sizes["reps"]
+    cases, info = build_cases(sizes, args.seed)
+    if args.only:
+        cases = [c for c in cases if any(key in c.name for key in args.only.split(","))]
+    rows = []
+    for case in cases:
+        ours = case.ours()
+        record: dict[str, Any] = {
+            "name": case.name,
+            "graph": case.graph,
+            "parallel": case.parallel,
+            "digest": digest(ours),
+        }
+        if args.with_networkx:
+            record["check"] = case.check(ours, case.theirs())
+        del ours
+        ours_ns: list[int] = []
+        theirs_ns: list[int] = []
+        for rep in range(reps):
+            if args.with_networkx and rep % 2 == 1:
+                theirs_ns.append(timed(case.theirs))
+            ours_ns.append(timed(case.ours))
+            if args.with_networkx and rep % 2 == 0:
+                theirs_ns.append(timed(case.theirs))
+        record["ours_ns"] = ours_ns
+        if theirs_ns:
+            record["theirs_ns"] = theirs_ns
+        rows.append(record)
+        print(f"[bench_library] {case.name}: {record.get('check', '')}", file=sys.stderr, flush=True)
+    import chronograph
+    import networkx
+
+    env: dict[str, Any] = {
+        "python": sys.version.split()[0],
+        "chronograph": chronograph.__version__,
+        "chronograph_path": chronograph.__file__,
+        "networkx": networkx.__version__,
+        "threads_var": os.environ.get("CHRONOGRAPH_NUM_THREADS"),
+    }
+    for module in ("numpy", "scipy"):
+        try:
+            env[module] = __import__(module).__version__
+        except ImportError:
+            env[module] = None
+    doc = {
+        "env": env,
+        "reps": reps,
+        "graphs": info,
+        "cases": rows,
+        "view_build": view_build(sizes, args.seed, reps),
+    }
+    Path(args.out).write_text(json.dumps(doc, indent=1), encoding="utf-8")
+    return 0
+
+
+def ms(values: list[int]) -> float:
+    return statistics.median(values) / 1e6
+
+
+def fmt(x: float) -> str:
+    if x >= 100:
+        return f"{x:,.0f}"
+    if x >= 10:
+        return f"{x:.1f}"
+    return f"{x:.2f}"
+
+
+def summary(run_id: str, args: argparse.Namespace, default: dict[str, Any], single: dict[str, Any]) -> str:
+    env = default["env"]
+    lines = [
+        f"### Run `{run_id}` - profile `{args.profile}`",
+        "",
+        f"{platform.platform()}, {platform.processor() or platform.machine()}, {os.cpu_count()} hardware threads; "
+        f"CPython {env['python']}, chronograph {env['chronograph']}, NetworkX {env['networkx']} "
+        f"(NumPy {env['numpy']}, SciPy {env['scipy']}); seed {args.seed}; median of {default['reps']} "
+        "repetitions per side in one process, sides alternating, GC disabled inside timed calls.",
+        "",
+        "| algorithm | graph (n, m) | chronograph ms | 1 thread ms | NetworkX ms | NetworkX / chronograph | check |",
+        "|---|---|---:|---:|---:|---:|---|",
+    ]
+    singles = {row["name"]: row for row in single["cases"]}
+    for row in default["cases"]:
+        g = default["graphs"][row["graph"]]
+        ours = ms(row["ours_ns"])
+        one = ms(singles[row["name"]]["ours_ns"]) if row["name"] in singles else float("nan")
+        theirs = ms(row["theirs_ns"])
+        speed = f"{theirs / ours:,.1f}x"
+        if row["parallel"]:
+            speed += f" ({theirs / one:,.1f}x on 1 thread)"
+        lines.append(
+            f"| {row['name']} | {row['graph']} ({g['n']:,}, {g['m']:,}) | {fmt(ours)} | {fmt(one)} | "
+            f"{fmt(theirs)} | {speed} | {row['check']} |"
+        )
+    vb = default["view_build"]
+    g = default["graphs"][vb["graph"]]
+    lines += [
+        "",
+        f"One-time compressed adjacency view on `{vb['graph']}` ({g['n']:,} nodes, {g['m']:,} edges): first library "
+        f"call on a fresh snapshot {fmt(vb['cold_ms'])} ms, later calls {fmt(vb['warm_ms'])} ms (median).",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def driver(args: argparse.Namespace) -> int:
+    run_id = args.run_id or f"library-{args.profile}-{_dt.datetime.now(_dt.UTC):%Y%m%dT%H%M%SZ}"
+    out = ROOT / "build" / "bench" / run_id
+    out.mkdir(parents=True, exist_ok=True)
+    docs = {}
+    for label, threads, with_nx in (("default", None, True), ("single", "1", False)):
+        env = dict(os.environ)
+        env.pop("CHRONOGRAPH_NUM_THREADS", None)
+        if threads is not None:
+            env["CHRONOGRAPH_NUM_THREADS"] = threads
+        path = out / f"{label}.json"
+        argv = [sys.executable, __file__, "--child", "--profile", args.profile, "--seed", str(args.seed), "--out", path]
+        if args.reps:
+            argv += ["--reps", str(args.reps)]
+        if args.only:
+            argv += ["--only", args.only]
+        if with_nx:
+            argv.append("--with-networkx")
+        print(f"[bench_library] {label} threads: {' '.join(map(str, argv))}", file=sys.stderr, flush=True)
+        if subprocess.run([str(a) for a in argv], env=env, check=False).returncode != 0:
+            print(f"[bench_library] the {label}-thread run failed", file=sys.stderr)
+            return 1
+        docs[label] = json.loads(path.read_text(encoding="utf-8"))
+    single = {row["name"]: row["digest"] for row in docs["single"]["cases"]}
+    differ = [row["name"] for row in docs["default"]["cases"] if single.get(row["name"]) != row["digest"]]
+    if differ:
+        print(f"[bench_library] results depend on the thread count: {differ}", file=sys.stderr)
+        return 1
+    text = summary(run_id, args, docs["default"], docs["single"])
+    (out / "summary.md").write_text(text, encoding="utf-8")
+    meta = {"run_id": run_id, "argv": sys.argv, "commit": git_commit(), "identical_across_threads": True}
+    (out / "results.json").write_text(json.dumps({"meta": meta, **docs}, indent=1), encoding="utf-8")
+    print(text)
+    print(f"[bench_library] wrote {out}", file=sys.stderr)
+    return 0
+
+
+def git_commit() -> str | None:
+    try:
+        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True, check=True)
+        dirty = subprocess.run(["git", "status", "--porcelain"], cwd=ROOT, capture_output=True, text=True, check=True)
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    return head.stdout.strip() + ("+dirty" if dirty.stdout.strip() else "")
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--profile", choices=sorted(PROFILES), default="smoke")
+    ap.add_argument("--reps", type=int, default=0, help="timed repetitions per side (default: the profile's)")
+    ap.add_argument("--seed", type=int, default=20261221)
+    ap.add_argument("--run-id")
+    ap.add_argument("--only", help="comma-separated substrings of case names to run")
+    ap.add_argument("--child", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--with-networkx", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--out", help=argparse.SUPPRESS)
+    args = ap.parse_args(argv)
+    try:
+        return child(args) if args.child else driver(args)
+    except Mismatch as exc:
+        print(f"[bench_library] MISMATCH: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
