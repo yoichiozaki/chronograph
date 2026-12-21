@@ -1917,7 +1917,17 @@ impl PyComponents {
 /// constructed directly keeps the given order.
 #[pyclass(name = "Diff", module = "chronograph", frozen)]
 struct PyDiff {
-    inner: core::GraphDiff,
+    /// Shared, so that native work on a change set (replay, composition, inversion) can take a
+    /// handle in O(1) and run with the interpreter detached.
+    inner: Arc<core::GraphDiff>,
+}
+
+impl From<core::GraphDiff> for PyDiff {
+    fn from(inner: core::GraphDiff) -> Self {
+        PyDiff {
+            inner: Arc::new(inner),
+        }
+    }
 }
 
 /// The seven lists of a Diff, in constructor order (pickling).
@@ -2082,17 +2092,15 @@ impl PyDiff {
                 ));
             }
         }
-        Ok(PyDiff {
-            inner: core::GraphDiff {
-                added_nodes: extract_names(added_nodes)?,
-                removed_nodes: extract_names(removed_nodes)?,
-                added_edges: extract_weighted(added_edges)?,
-                removed_edges: extract_weighted(removed_edges)?,
-                weight_changes: changes,
-                node_attr_changes: extract_node_attr_changes(node_attr_changes)?,
-                edge_attr_changes: extract_edge_attr_changes(edge_attr_changes)?,
-            },
-        })
+        Ok(PyDiff::from(core::GraphDiff {
+            added_nodes: extract_names(added_nodes)?,
+            removed_nodes: extract_names(removed_nodes)?,
+            added_edges: extract_weighted(added_edges)?,
+            removed_edges: extract_weighted(removed_edges)?,
+            weight_changes: changes,
+            node_attr_changes: extract_node_attr_changes(node_attr_changes)?,
+            edge_attr_changes: extract_edge_attr_changes(edge_attr_changes)?,
+        }))
     }
 
     fn __reduce__<'py>(slf: &Bound<'py, Self>) -> PyResult<(Bound<'py, PyAny>, DiffLists<'py>)> {
@@ -2169,10 +2177,9 @@ impl PyDiff {
     }
 
     /// The change set that undoes this one (``diff(new, old)`` for ``diff(old, new)``).
-    fn inverse(&self) -> PyDiff {
-        PyDiff {
-            inner: self.inner.inverse(),
-        }
+    fn inverse(&self, py: Python<'_>) -> PyDiff {
+        let d = self.inner.clone();
+        PyDiff::from(py.detach(move || d.inverse()))
     }
 
     /// The net change of applying this change set and then ``other``, sorted like diff()
@@ -2180,10 +2187,10 @@ impl PyDiff {
     /// undirected graphs (u, v) and (v, u) are one edge). InvalidValueError if ``other`` does not
     /// start where this one ends, or if a change set lists a key twice.
     #[pyo3(signature = (other, *, directed))]
-    fn then(&self, other: PyRef<'_, PyDiff>, directed: bool) -> PyResult<PyDiff> {
-        Ok(PyDiff {
-            inner: self.inner.then(&other.inner, directed).py()?,
-        })
+    fn then(&self, py: Python<'_>, other: PyRef<'_, PyDiff>, directed: bool) -> PyResult<PyDiff> {
+        let (a, b) = (self.inner.clone(), other.inner.clone());
+        let inner = py.detach(move || a.then(&b, directed)).py()?;
+        Ok(PyDiff::from(inner))
     }
 
     fn __len__(&self) -> usize {
@@ -2191,9 +2198,10 @@ impl PyDiff {
     }
 
     fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
-        other
-            .cast::<PyDiff>()
-            .is_ok_and(|o| o.get().inner == self.inner)
+        other.cast::<PyDiff>().is_ok_and(|o| {
+            let other = &o.get().inner;
+            Arc::ptr_eq(other, &self.inner) || other == &self.inner
+        })
     }
 
     fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
@@ -2229,7 +2237,7 @@ fn diff(
 ) -> PyResult<PyDiff> {
     let (a, b) = (old.inner.clone(), new.inner.clone());
     let inner = py.detach(move || core::diff(&a, &b)).py()?;
-    Ok(PyDiff { inner })
+    Ok(PyDiff::from(inner))
 }
 
 /// Net changes made on ``theirs`` since its lowest common ancestor with ``ours``: the change set a
@@ -2244,7 +2252,7 @@ fn diff_since_common_ancestor(
     let inner = py
         .detach(move || core::diff_since_common_ancestor(&a, &b))
         .py()?;
-    Ok(PyDiff { inner })
+    Ok(PyDiff::from(inner))
 }
 
 /// Three-way merge: a new snapshot whose only parent is ``ours`` and which also contains the
@@ -2537,7 +2545,7 @@ fn diff_by_content(
 ) -> PyResult<PyDiff> {
     let (a, b) = (old.inner.clone(), new.inner.clone());
     let inner = py.detach(move || core::diff_by_content(&a, &b)).py()?;
-    Ok(PyDiff { inner })
+    Ok(PyDiff::from(inner))
 }
 
 /// Edges whose removal disconnects their component, as (u, v) with u <= v, sorted. Self-loops
