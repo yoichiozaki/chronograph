@@ -158,6 +158,19 @@ fn starts(g: &Frozen, start: Option<&[&str]>) -> Result<Vec<usize>> {
     }
 }
 
+/// Room for `starts * walks_per_node` walks: `Overflow` if that count or its allocation is
+/// not possible, before any walk is drawn.
+fn walk_buffer(starts: usize, walks_per_node: usize) -> Result<Vec<Path>> {
+    let count = starts
+        .checked_mul(walks_per_node)
+        .ok_or(Error::Overflow("walk count"))?;
+    let mut walks = Vec::new();
+    walks
+        .try_reserve_exact(count)
+        .map_err(|_| Error::Overflow("walk count"))?;
+    Ok(walks)
+}
+
 /// Random walks (DeepWalk): `walks_per_node` rounds, each starting one walk at every node of
 /// `start` (all nodes in ID order by default) and taking up to `walk_length - 1` steps to a
 /// uniformly chosen out-neighbor (an undirected edge leads both ways), or to one chosen with
@@ -173,9 +186,12 @@ pub fn random_walks(
 ) -> Result<Vec<Path>> {
     let g = snapshot.frozen();
     let sources = starts(&g, start)?;
+    let mut walks = walk_buffer(sources.len(), walks_per_node)?;
+    if sources.is_empty() {
+        return Ok(walks);
+    }
     let sampler = Sampler::new(&g, weighted);
     let mut rng = Rng::new(seed);
-    let mut walks = Vec::with_capacity(sources.len() * walks_per_node);
     for _ in 0..walks_per_node {
         for &s in &sources {
             if walk_length == 0 {
@@ -214,9 +230,12 @@ pub fn node2vec_walks(
     check_positive("q", q)?;
     let g = snapshot.frozen();
     let sources = starts(&g, start)?;
+    let mut walks = walk_buffer(sources.len(), walks_per_node)?;
+    if sources.is_empty() {
+        return Ok(walks);
+    }
     let sampler = Sampler::new(&g, weighted);
     let mut rng = Rng::new(seed);
-    let mut walks = Vec::with_capacity(sources.len() * walks_per_node);
     let mut bias: Vec<f64> = Vec::new();
     for _ in 0..walks_per_node {
         for &s in &sources {
@@ -479,6 +498,35 @@ mod tests {
         g.add_nodes(names).unwrap();
         g.add_edges(edges.iter().copied()).unwrap();
         g.commit("test")
+    }
+
+    #[test]
+    fn walk_counts_beyond_memory_are_size_errors() {
+        let s = snapshot(false, &["y"], &[("x", "x", 1)]);
+        let huge = 1usize << (usize::BITS - 1);
+        for start in [Some(&["x"][..]), None] {
+            assert_eq!(
+                random_walks(&s, 1, huge, 0, false, start).unwrap_err(),
+                Error::Overflow("walk count")
+            );
+            assert_eq!(
+                node2vec_walks(&s, 1, huge, 1.0, 1.0, 0, false, start).unwrap_err(),
+                Error::Overflow("walk count")
+            );
+        }
+        // No start: nothing to walk, whatever the count.
+        assert_eq!(
+            random_walks(&s, 3, huge, 0, false, Some(&[])).unwrap(),
+            Vec::<Path>::new()
+        );
+        assert_eq!(
+            node2vec_walks(&s, 3, huge, 1.0, 1.0, 0, false, Some(&[])).unwrap(),
+            Vec::<Path>::new()
+        );
+        // Ordinary counts are unchanged.
+        let walks = random_walks(&s, 3, 2, 7, false, None).unwrap();
+        assert_eq!(walks.len(), 4);
+        assert_eq!(walks, random_walks(&s, 3, 2, 7, false, None).unwrap());
     }
 
     #[test]
