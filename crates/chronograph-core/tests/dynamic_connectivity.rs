@@ -306,3 +306,46 @@ fn reconnection_searches_charge_every_entry_they_examine() {
         1024 + fresh.stats().scanned_edges
     );
 }
+
+#[test]
+fn removed_nodes_are_checked_in_the_union_find() {
+    for weak in [false, true] {
+        // The leaves come first, so the build roots the star at the first leaf and the hub sits
+        // one parent link below it. Whether the removed hub had incident edges is read from
+        // that link and the component size, not from the hub's 1,000 adjacency entries.
+        let leaves: Vec<String> = (0..1000).map(|i| format!("l{i:04}")).collect();
+        let mut g = Graph::new(weak);
+        g.add_nodes(&leaves).unwrap();
+        g.add_node("hub").unwrap();
+        for leaf in &leaves {
+            g.add_edge("hub", leaf, 1).unwrap();
+        }
+        let index =
+            Components::build_with(&g.commit("star"), opts(UpdatePolicy::Dynamic, weak)).unwrap();
+        g.remove_node("hub").unwrap();
+        let target = g.commit("no hub");
+        let moved = index.at(&target).unwrap();
+        let fresh = Components::build_with(&target, opts(UpdatePolicy::Dynamic, weak)).unwrap();
+        let s = moved.stats();
+        assert_eq!(s.mode, UpdateMode::Rebuild, "weak {weak}");
+        let reason = s.reason.as_deref().unwrap_or("");
+        assert_eq!(reason, "node \"hub\" with incident edges removed");
+        assert_eq!(
+            (s.find_steps, s.scanned_edges),
+            (1, fresh.stats().scanned_edges)
+        );
+        assert_eq!(moved.components(), fresh.components());
+    }
+    // A node whose only edge is a self-loop is isolated: removing it stays incremental.
+    let mut g = Graph::undirected();
+    g.add_nodes(["x", "y"]).unwrap();
+    g.add_edge("x", "x", 1).unwrap();
+    let index =
+        Components::build_with(&g.commit("loop"), opts(UpdatePolicy::Dynamic, false)).unwrap();
+    g.remove_node("x").unwrap();
+    let moved = index.at(&g.commit("no x")).unwrap();
+    let s = moved.stats();
+    assert_eq!((s.mode, s.removed_nodes), (UpdateMode::Incremental, 1));
+    assert_eq!((s.find_steps, s.scanned_edges), (0, 0));
+    assert_eq!(moved.component_count(), 1);
+}

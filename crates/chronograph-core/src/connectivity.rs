@@ -14,7 +14,8 @@
 //! * `Conservative` (default, the 0.1 contract): any node or edge removal rebuilds with a reason.
 //! * `Dynamic`: for every removed edge the index searches the target version (bidirectional BFS,
 //!   alternately growing the smaller frontier) for another connection between its endpoints;
-//!   removed nodes must have been isolated. If every removed edge's endpoints stay connected, the
+//!   removed nodes must have been isolated (alone in their old component, read from the
+//!   union-find; a self-loop does not count). If every removed edge's endpoints stay connected, the
 //!   components of the target are exactly the old components merged by the inserted edges (any
 //!   old path can be rerouted around each removed edge), so the update stays incremental.
 //!   A removal that disconnects a component, a removed node with incident edges, or a search
@@ -398,17 +399,18 @@ impl Components {
                 let (nodes, edges) = compose(&path);
                 stats.changed_edges = edges.len() as u64;
                 let names = target.names();
-                let old = me.state();
                 let directed = me.is_directed();
                 let mut nodes: Vec<_> = nodes.into_iter().collect();
                 nodes.sort_unstable_by_key(|&(h, _)| h);
                 let (mut added, mut removed) = (Vec::new(), Vec::new());
                 for (h, (before, after)) in nodes {
                     if before && !after {
-                        // A self-loop alone keeps a node isolated.
-                        let mut linked = false;
-                        for_each_neighbor(old, directed, h, |y| linked |= y != h);
-                        if linked {
+                        // A node alone in its old component has no incident edge but a
+                        // possible self-loop (which keeps it isolated); in a larger component
+                        // it has one. The union-find answers without reading the adjacency.
+                        let root = find(&self.inner.dsu, h, &mut stats.find_steps);
+                        let size = self.inner.dsu.get(root as usize).map_or(1, |e| e.size);
+                        if size > 1 {
                             let reason =
                                 format!("node {:?} with incident edges removed", names.get(h));
                             return Ok(self.rebuild(target, stats, reason));

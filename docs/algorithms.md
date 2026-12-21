@@ -287,7 +287,9 @@ incoming buckets are both followed).
 
 Removals cannot be undone in a union-find. The conservative policy rebuilds on any removal. The
 dynamic policy keeps the update incremental when it can prove the components are unchanged by the
-removals: every removed node must have been isolated, and for every removed edge a
+removals: every removed node must have been isolated (alone in its old component, which the
+union-find answers in `O(log n)` finds without reading the node's adjacency; a self-loop does not
+count), and for every removed edge a
 **bidirectional BFS** in the target version (expanding the smaller frontier, sharing one budget of
 `max(1024, (bound + m) / 4)` adjacency entries per update; every entry examined is charged, also by
 searches that succeed, and a search stops at the first entry that meets the other side) must
