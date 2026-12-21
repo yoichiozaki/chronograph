@@ -447,6 +447,10 @@ inputs with a sensible answer, or has a bug:
   neighbors (NetworkX's pure-Python path also gives NaN to directed nodes without successors).
 - `lattice_reference` compares the ring distances of the edges it creates, as the Brain
   Connectivity Toolbox does (NetworkX compares the pairs `(a, c)` and `(b, d)`).
+- `random_reference` and `lattice_reference` count every draw as an attempt, also one whose
+  endpoints coincide, so a graph without two disjoint edges (a star, a triangle) comes back
+  unchanged (NetworkX draws forever); `sigma` and `omega` raise `InvalidValueError` when their
+  clustering denominator is 0 (NetworkX returns NaN or divides by zero).
 - Simulated annealing evaluates every move on a copy (NetworkX's in-place moves desynchronize
   the tour and its cost after a rejected move).
 - `union` raises on overlapping node sets, `relabel_nodes` raises instead of merging nodes, and

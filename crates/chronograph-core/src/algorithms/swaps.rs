@@ -344,7 +344,10 @@ pub fn directed_edge_swap(
 /// Shared rewiring loop of the reference graphs: `niter * m` rounds of up to
 /// `n * m / (n (n - 1) / 2)` attempts each; a candidate swap `(a, b), (c, d) -> (a, d), (c, b)`
 /// of four distinct nodes is applied when `accept` agrees, and undone if `connectivity`
-/// requires and it disconnects `a` from `b`.
+/// requires and it disconnects `a` from `b`. Every draw counts as an attempt, including one
+/// whose endpoints coincide (NetworkX draws again without counting it, which never ends on a
+/// graph without two disjoint edges, such as a star), so the work is bounded and such a graph
+/// comes back unchanged.
 fn rewire(
     g: &Frozen,
     niter: usize,
@@ -354,18 +357,16 @@ fn rewire(
 ) -> Result<Snapshot> {
     let mut s = Swappable::new(g);
     let mut rng = Rng::new(seed);
-    let (n, m) = (g.n(), g.edges);
-    let attempts = (n * m) / (n * (n - 1) / 2).max(1);
-    for _ in 0..niter * m {
-        let mut tries = 0;
-        while tries < attempts {
+    let (n, m) = (g.n() as u128, g.edges as u128);
+    let attempts = (n * m) / (n * n.saturating_sub(1) / 2).max(1);
+    for _ in 0..(niter as u128).saturating_mul(m) {
+        for _ in 0..attempts {
             let a = s.by_degree(&mut rng);
             let c = s.by_degree(&mut rng);
             if a == c {
                 continue;
             }
             let (Some(b), Some(d)) = (s.neighbor(a, &mut rng), s.neighbor(c, &mut rng)) else {
-                tries += 1;
                 continue;
             };
             if b == a || b == c || b == d || d == a || d == c {
@@ -385,7 +386,6 @@ fn rewire(
                     break;
                 }
             }
-            tries += 1;
         }
     }
     s.snapshot(g, "reference graph")
@@ -431,7 +431,8 @@ pub fn lattice_reference(
 
 /// The small-world coefficient sigma `(C / Cr) / (L / Lr)` (Humphries and Gurney): transitivity
 /// `C` and average shortest path length `L` (hops) against their means over `nrand` random
-/// reference graphs built with `niter`. Undirected connected graphs.
+/// reference graphs built with `niter`. Undirected connected graphs; `InvalidArgument` when
+/// the references have no triangles (`Cr = 0`), where sigma is undefined.
 pub fn sigma(snapshot: &Snapshot, niter: usize, nrand: usize, seed: u64) -> Result<f64> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
@@ -445,6 +446,11 @@ pub fn sigma(snapshot: &Snapshot, niter: usize, nrand: usize, seed: u64) -> Resu
         cr += super::transitivity(&r)?;
         lr += super::average_shortest_path_length(&r, false)?;
     }
+    if cr == 0.0 {
+        return Err(Error::InvalidArgument(
+            "sigma is undefined: the random reference graphs have no triangles".into(),
+        ));
+    }
     let (cr, lr) = (cr / nrand as f64, lr / nrand as f64);
     let c = super::transitivity(snapshot)?;
     let l = super::average_shortest_path_length(snapshot, false)?;
@@ -454,7 +460,9 @@ pub fn sigma(snapshot: &Snapshot, niter: usize, nrand: usize, seed: u64) -> Resu
 /// The small-world coefficient omega `Lr / L - C / Cl` (Telesford et al.): `Lr` the mean
 /// average shortest path length of `nrand` random references (`2 * niter`), `Cl` the largest
 /// average clustering of the graph and `nrand` lattice references (`niter`). Near 0 for small
-/// worlds, negative for lattices and positive for random graphs. Undirected connected graphs.
+/// worlds, negative for lattices and positive for random graphs. Undirected connected graphs;
+/// `InvalidArgument` when neither the graph nor its lattice references have any clustering
+/// (`Cl = 0`), where omega is undefined.
 pub fn omega(snapshot: &Snapshot, niter: usize, nrand: usize, seed: u64) -> Result<f64> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
@@ -466,10 +474,16 @@ pub fn omega(snapshot: &Snapshot, niter: usize, nrand: usize, seed: u64) -> Resu
     let mut lr = 0.0;
     let mut seeds = Rng::new(seed);
     for _ in 0..nrand {
-        let r = random_reference(snapshot, 2 * niter, true, seeds.next_u64())?;
+        let r = random_reference(snapshot, niter.saturating_mul(2), true, seeds.next_u64())?;
         lr += super::average_shortest_path_length(&r, false)?;
         let lattice = lattice_reference(snapshot, niter, true, seeds.next_u64())?;
         cl = cl.max(super::average_clustering(&lattice, false, true)?);
+    }
+    if cl == 0.0 {
+        return Err(Error::InvalidArgument(
+            "omega is undefined: neither the graph nor its lattice references have clustering"
+                .into(),
+        ));
     }
     let l = super::average_shortest_path_length(snapshot, false)?;
     Ok(lr / nrand as f64 / l - c / cl)

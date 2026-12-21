@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use chronograph_core::algorithms::{
-    compose, disjoint_union, edge_subgraph, ego_graph, quotient_graph, relabel_nodes, reverse,
-    subgraph, to_directed, union,
+    compose, disjoint_union, edge_subgraph, ego_graph, lattice_reference, omega, quotient_graph,
+    random_reference, relabel_nodes, reverse, sigma, subgraph, to_directed, union,
 };
 use chronograph_core::{Error, ErrorKind, Graph, Snapshot, Value};
 
@@ -218,4 +218,128 @@ fn multigraph_operators_keep_node_attributes_and_project_edges() {
         Some(Value::from("start"))
     );
     assert!(t.edge_attrs("a", "b").unwrap().is_empty());
+}
+
+/// Runs `f` on another thread and fails if it takes longer than a minute (a hang).
+fn within_a_minute<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the call did not return")
+}
+
+/// `(node, degree)` with self-loops counted twice, and the sorted weights.
+fn degrees_and_weights(s: &Snapshot) -> (Vec<(String, usize)>, Vec<u64>) {
+    let mut degree: std::collections::BTreeMap<String, usize> =
+        s.nodes().iter().map(|v| (v.to_string(), 0)).collect();
+    let mut weights = Vec::new();
+    for (u, v, w) in s.edges() {
+        *degree.get_mut(&*u).unwrap() += 1;
+        *degree.get_mut(&*v).unwrap() += 1;
+        weights.push(w);
+    }
+    weights.sort_unstable();
+    (degree.into_iter().collect(), weights)
+}
+
+/// Node IDs and weighted edges.
+type Case<'a> = (&'a [&'a str], &'a [(&'a str, &'a str, u64)]);
+
+/// Graphs without two disjoint edges admit no swap: every draw is rejected, and the reference
+/// graphs must still return (once they looped forever).
+#[test]
+fn reference_graphs_terminate_without_admissible_swaps() {
+    let cases: [Case; 3] = [
+        // A star.
+        (
+            &["h", "x", "y", "z"],
+            &[("h", "x", 1), ("h", "y", 2), ("h", "z", 3)],
+        ),
+        // Two incident edges and isolated nodes.
+        (&["a", "b", "c", "d"], &[("a", "b", 1), ("b", "c", 2)]),
+        // Self-loops and one edge.
+        (
+            &["a", "b", "c", "d"],
+            &[("a", "a", 1), ("b", "b", 2), ("c", "c", 3), ("a", "b", 4)],
+        ),
+    ];
+    for (nodes, edges) in cases {
+        let (nodes, edges): (Vec<String>, Vec<(String, String, u64)>) = (
+            nodes.iter().map(|v| v.to_string()).collect(),
+            edges
+                .iter()
+                .map(|&(u, v, w)| (u.into(), v.into(), w))
+                .collect(),
+        );
+        within_a_minute(move || {
+            let mut g = Graph::undirected();
+            g.add_nodes(nodes.iter().map(String::as_str)).unwrap();
+            g.add_edges(edges.iter().map(|(u, v, w)| (u.as_str(), v.as_str(), *w)))
+                .unwrap();
+            let s = g.commit("input");
+            for niter in [0, 1, 5] {
+                for connectivity in [false, true] {
+                    for seed in 0..5 {
+                        for t in [
+                            random_reference(&s, niter, connectivity, seed).unwrap(),
+                            lattice_reference(&s, niter, connectivity, seed).unwrap(),
+                        ] {
+                            assert_eq!(edge_list(&t), edge_list(&s));
+                        }
+                    }
+                }
+            }
+            for result in [sigma(&s, 1, 1, 0), omega(&s, 1, 1, 0)] {
+                let err = result.unwrap_err();
+                assert!(
+                    matches!(err, Error::InvalidArgument(_) | Error::NotConnected(_)),
+                    "{err:?}"
+                );
+            }
+        });
+    }
+    // Zero clustering is reported, not divided by.
+    let star = graph(false, &[("h", "x", 1), ("h", "y", 1), ("h", "z", 1)]);
+    for result in [sigma(&star, 1, 1, 0), omega(&star, 1, 1, 0)] {
+        assert!(
+            matches!(result, Err(Error::InvalidArgument(_))),
+            "{result:?}"
+        );
+    }
+}
+
+#[test]
+fn reference_graphs_keep_degrees() {
+    let mut rng = 1u64;
+    let mut next = move |k: u64| {
+        rng = rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (rng >> 33) % k
+    };
+    for trial in 0..6 {
+        let mut edges = Vec::new();
+        let names: Vec<String> = (0..12).map(|i| format!("v{i:02}")).collect();
+        for i in 0..12 {
+            for j in i + 1..12 {
+                if next(4) == 0 || j == i + 1 {
+                    edges.push((names[i].clone(), names[j].clone(), next(9) + 1));
+                }
+            }
+        }
+        let mut g = Graph::undirected();
+        g.add_nodes(names.iter().map(String::as_str)).unwrap();
+        g.add_edges(edges.iter().map(|(u, v, w)| (u.as_str(), v.as_str(), *w)))
+            .unwrap();
+        let s = g.commit("input");
+        for t in [
+            random_reference(&s, 3, true, trial).unwrap(),
+            lattice_reference(&s, 3, true, trial).unwrap(),
+            random_reference(&s, 3, false, trial).unwrap(),
+        ] {
+            assert_eq!(degrees_and_weights(&t), degrees_and_weights(&s));
+        }
+    }
 }
