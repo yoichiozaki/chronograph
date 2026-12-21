@@ -111,8 +111,8 @@ negative undirected edge is a negative cycle, as in NetworkX; a cycle of negativ
 raises `NegativeCycleError` (with `.cycle`) where shortest paths become undefined. Bellman–Ford
 compares path costs exactly, so a reachable cycle is negative exactly when its costs add up to
 less than zero, even where float sums would round the difference away (NetworkX's float
-comparisons miss such cycles); a distance whose float sum leaves the `float` range raises
-`LimitExceededError`.
+comparisons miss such cycles). A cost whose float sum leaves the `float` range raises
+`LimitExceededError` where it is reported; the path functions still return such a path.
 
 | Function | Method | Cost |
 |---|---|---|

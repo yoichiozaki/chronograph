@@ -376,7 +376,9 @@ impl Tree {
 
 /// Dijkstra from `sources` (costs must be nonnegative), stopping at `target` once settled.
 /// Ties between equal distances settle the smaller index first; a node keeps the first
-/// predecessor that reached its final distance.
+/// predecessor that reached its final distance. If the float sum of finite costs overflows
+/// before some node of interest (`target`, or every node) is reached, the search is repeated on
+/// exact costs, so such a node is reached with an infinite float cost rather than lost.
 fn dijkstra(
     g: &Frozen,
     costs: &Costs,
@@ -388,6 +390,7 @@ fn dijkstra(
     let mut dist = vec![f64::INFINITY; n];
     let mut pred = vec![NONE; n];
     let mut settled = vec![false; n];
+    let mut lost = Vec::new();
     let mut heap = BinaryHeap::new();
     for &s in sources {
         dist[s] = 0.0;
@@ -407,6 +410,9 @@ fn dijkstra(
             if cutoff.is_some_and(|k| next > k) {
                 continue;
             }
+            if next == f64::INFINITY && c < f64::INFINITY && dist[v] == f64::INFINITY {
+                lost.push(v);
+            }
             if next < dist[v] {
                 dist[v] = next;
                 pred[v] = u as u32;
@@ -414,7 +420,72 @@ fn dijkstra(
             }
         }
     }
+    let missed = |v: usize| dist[v] == f64::INFINITY;
+    if lost.iter().any(|&v| missed(v)) && target.is_none_or(missed) {
+        let scale = Scale::of(&costs.out, walk_terms(n));
+        return with_exact!(
+            scale.bits,
+            exact_dijkstra_tree(g, costs, &scale, sources, target)
+        );
+    }
     Tree::of_floats(dist, pred)
+}
+
+/// Dijkstra on exact costs (`cost(slot)` of each adjacency slot, `None` if impassable) with the
+/// tie rules of [`dijkstra`]: distances (`None` if unreached) and predecessors.
+fn exact_dijkstra<T: Exact>(
+    g: &Frozen,
+    sources: &[usize],
+    target: Option<usize>,
+    cost: impl Fn(usize) -> Option<T>,
+) -> (Vec<Option<T>>, Vec<u32>) {
+    let n = g.n();
+    let mut dist: Vec<Option<T>> = vec![None; n];
+    let mut pred = vec![NONE; n];
+    let mut settled = vec![false; n];
+    let mut heap = BinaryHeap::new();
+    for &s in sources {
+        dist[s] = Some(T::zero());
+        heap.push(Reverse((T::zero(), s)));
+    }
+    while let Some(Reverse((d, u))) = heap.pop() {
+        if settled[u] || dist[u] != Some(d) {
+            continue;
+        }
+        settled[u] = true;
+        if target == Some(u) {
+            break;
+        }
+        let start = g.out_start(u);
+        for (i, &v) in g.out(u).iter().enumerate() {
+            let Some(c) = cost(start + i) else {
+                continue;
+            };
+            let v = v as usize;
+            let next = d.add(c);
+            if dist[v].is_none_or(|x| next < x) {
+                dist[v] = Some(next);
+                pred[v] = u as u32;
+                heap.push(Reverse((next, v)));
+            }
+        }
+    }
+    (dist, pred)
+}
+
+fn exact_dijkstra_tree<T: Exact>(
+    g: &Frozen,
+    costs: &Costs,
+    scale: &Scale,
+    sources: &[usize],
+    target: Option<usize>,
+) -> Tree {
+    let (dist, pred) = exact_dijkstra::<T>(g, sources, target, |slot| {
+        let c = costs.out[slot];
+        (c < f64::INFINITY).then(|| scale.to(c))
+    });
+    let reached = dist.iter().map(Option::is_some).collect();
+    Tree::along(g, costs, pred, reached)
 }
 
 /// Bellman–Ford from `sources` in rounds on exact costs (see [`Scale`]): round k relaxes the
