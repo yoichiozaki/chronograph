@@ -41,6 +41,45 @@ class Documentation(unittest.TestCase):
         missing = [name for name in [*algorithms.__all__, *generators.__all__] if f"`{name}`" not in text]
         self.assertEqual(missing, [])
 
+    def test_api_reference_names_the_real_parameters(self) -> None:
+        # Every signature (or example call with keywords) written as `name(params)` in the Python
+        # API reference must fit a member of that name: its parameter names exist in that order,
+        # keyword-only exactly when they follow a `*`.
+        import inspect
+
+        import chronograph as cg
+
+        def fits(documented: list[tuple[str, bool]], found: list[tuple[str, bool]]) -> bool:
+            rest = iter(found)
+            return all(any(item == candidate for candidate in rest) for item in documented)
+
+        owners: list[object] = [cg, cg.Graph, cg.Snapshot, cg.Diff, cg.Paths, cg.Components, cg.StrongComponents]
+        owners += [cg.Triangles, cg.CoreNumbers, cg.MaxFlow, cg.PageRankIndex, cg.LocalIndex, cg.PageRankResult]
+        owners += [cg.LabelPropagationResult, cg.QueryResult, cg.Repository, cg.RemoteRepository, cg.RepositoryServer]
+        text = (ROOT / "docs" / "python-api.md").read_text(encoding="utf-8")
+        checked = 0
+        for name, params in re.findall(r"`(?:cg\.)?(\w+)\(([^`()]*)\)`", text):
+            documented: list[tuple[str, bool]] = []
+            keyword_only = False
+            for part in (p.strip() for p in params.split(",")):
+                if part == "*":
+                    keyword_only = True
+                elif part:
+                    documented.append((part.split("=")[0].strip(), keyword_only))
+            if not all(n.isidentifier() for n, _ in documented):
+                continue  # an example call with positional values
+            members = [getattr(owner, name) for owner in owners if callable(getattr(owner, name, None))]
+            if not members:
+                continue  # a built-in such as len(s)
+            actual = []
+            for member in members:
+                parameters = [p for p in inspect.signature(member).parameters.values() if p.name != "self"]
+                actual.append([(p.name, p.kind is inspect.Parameter.KEYWORD_ONLY) for p in parameters])
+            with self.subTest(signature=f"{name}({params})"):
+                self.assertTrue(any(fits(documented, found) for found in actual), actual)
+            checked += 1
+        self.assertGreater(checked, 80)
+
     def test_python_blocks_run(self) -> None:
         for path in PAGES:
             found = blocks(path)

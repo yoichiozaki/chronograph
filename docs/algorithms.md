@@ -98,8 +98,9 @@ b.before` (otherwise `IncompatibleDiffs` names it) and becomes `(a.before, b.aft
 the two are equal. `O(K_a + K_b)` after sorting. Applying `a` and then `b` moves every key from its
 first before value to its last after value, which is exactly the composed entry; because every key
 is resolved independently, composition is associative (checked on random diff triples in
-`tests/change_sets.rs`). `diff_by_content` merges the sorted node lists and the sorted edge lists
-of the two snapshots, `O(n + m)`, so it needs no common history.
+`tests/change_sets.rs`). `diff_by_content` sorts the node IDs of the two snapshots and merges their
+sorted node, edge and attribute lists, `O(n log n + m)` plus the size of the attributes compared,
+so it needs no common history.
 
 **Histories and digests.** `node_history` / `edge_history` walk the metadata chain from the
 snapshot to the root and binary-search each commit's sorted delta: `O(depth · log k)` for deltas of

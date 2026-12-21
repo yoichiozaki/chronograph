@@ -31,17 +31,26 @@ assert (g.parent_id, g.uncommitted) == (base.version_id, False)
 | `add_node(id, attrs=None)`, `remove_node(id)` | Single node edits; `attrs` is an optional mapping of [attributes](#attributes) (removal drops incident edges and attributes). |
 | `add_edge(u, v, weight=1, attrs=None)`, `remove_edge(u, v)`, `set_weight(u, v, weight)` | Single edge edits. |
 | `add_nodes(ids)`, `remove_nodes(ids)` | Atomic batches of node IDs. |
-| `add_edges(triples)`, `set_weights(triples)` | Atomic batches of `(u, v, weight)`. |
-| `remove_edges(pairs)` | Atomic batch of `(u, v)`. |
-| `set_node_attr(id, key, value)`, `del_node_attr(id, key)`, `update_node_attrs(id, attrs)`, `set_node_attributes({id: attrs})`, `node_attrs(id)` | Node attributes: set one, remove one, set several of one node, atomic batch over many nodes, read. |
-| `set_edge_attr(u, v, key, value)`, `del_edge_attr(u, v, key)`, `update_edge_attrs(u, v, attrs)`, `set_edge_attributes({(u, v): attrs})`, `edge_attrs(u, v)` | The same for edges. |
-| `apply_diff(diff)` | Replays a change set with three-way conflict detection (see below). |
+| `add_edges(edges)`, `set_weights(edges)` | Atomic batches of `(u, v, weight)` triples. |
+| `remove_edges(edges)` | Atomic batch of `(u, v)` pairs. |
+| `set_node_attr(id, key, value)`, `del_node_attr(id, key)`, `update_node_attrs(id, attrs)`, `set_node_attributes(values)`, `node_attrs(id)` | Node attributes: set one, remove one, set several of one node, atomic batch over many nodes (`values` is `{id: attrs}`), read. |
+| `set_edge_attr(u, v, key, value)`, `del_edge_attr(u, v, key)`, `update_edge_attrs(u, v, attrs)`, `set_edge_attributes(values)`, `edge_attrs(u, v)` | The same for edges (`values` is `{(u, v): attrs}`). |
+| `apply_diff(changes)` | Replays a change set with three-way conflict detection (see below). |
 | `has_node(id)`, `has_edge(u, v)`, `weight(u, v)`, `len(g)`, `id in g` | Reads of the working state. |
 | `commit(message="", *, timestamp=None)` | Freezes the working state into a new `Snapshot` (also when nothing changed); `timestamp` is an optional `int` that must not be earlier than the parent's time ([time travel](#time-travel-timestamps-ancestor-and-as_of)). |
 
 Batches consume the iterable first, validate everything and then apply all or nothing; the error
 raised is the first problem in input order. Pass very large imports in bounded chunks (for
-example 1,000,000 edges per call).
+example 1,000,000 edges per call). Arguments can be passed by keyword with the names above:
+
+```python
+batch = base.branch()
+batch.add_edges(edges=[("Fukuoka", "Tokyo", 12)])
+batch.set_weights(edges=[("Fukuoka", "Tokyo", 11)])
+batch.remove_edges(edges=[("Fukuoka", "Tokyo")])
+batch.apply_diff(changes=cg.Diff(added_nodes=["Kobe"]))
+assert batch.commit("batches").nodes() == ["Fukuoka", "Kobe", "Nagoya", "Osaka", "Tokyo"]
+```
 
 ## Reading versions: `Snapshot`
 
@@ -71,7 +80,7 @@ assert list(base) == base.nodes() and len(base) == 4 and base.weight("Tokyo", "O
 | `node_history(id)`, `edge_history(u, v)` | Every change of one node, `(version_id, was_present, is_present)`, or edge, `(version_id, old_weight, new_weight)` with `None` for absent, from the root to this version, oldest first. |
 | `node_attr_history(id, key)`, `edge_attr_history(u, v, key)` | Every change of one attribute, `(version_id, old, new)` with `None` for not set. |
 | `to_bytes()`, `Snapshot.from_bytes(data)` | Canonical serialization ([format](format.md)); loading starts a new lineage. |
-| `==`, `hash()` | Version identity (not content equality; compare `to_bytes()` for content). |
+| `==`, `hash()` | Version identity, not content equality. Compare contents with `diff_by_content(a, b).is_empty` (exact) or `content_digest()`; `to_bytes()` also encodes the commit message and timestamp. |
 
 ## Attributes
 
@@ -176,11 +185,15 @@ copy = cg.Snapshot.from_bytes(fast.to_bytes())       # same content, new lineage
 assert cg.diff_by_content(copy, fast).is_empty       # content diffs work across lineages
 assert copy.content_digest() == fast.content_digest() != slow.content_digest()
 assert slow.edge_history("Nagoya", "Osaka") == [(base.version_id, None, 2), (slow.version_id, 2, None)]
+relabeled = base.branch().commit("same graph, other message", timestamp=2)
+assert relabeled != base and relabeled.to_bytes() != base.to_bytes()     # another version, other bytes
+assert cg.diff_by_content(relabeled, base).is_empty                       # the same content
 ```
 
 `a.then(b, directed=...)` composes two change sets (`b` must start where `a` ends, otherwise
 `InvalidValueError`); `diff_by_content(old, new)` compares the contents of any two snapshots of
-the same graph kind, even across lineages, in `O(n + m)`.
+the same graph kind, even across lineages: it sorts their node IDs and merges the sorted node,
+edge and attribute lists, in `O(n log n + m)` plus the size of the attributes it compares.
 
 ## Merging: `merge`, `apply_diff`, `diff_since_common_ancestor`
 
@@ -371,10 +384,10 @@ assert (wider.mode, wider.value, wider.stats["reused_cut"]) == ("incremental", 5
 
 | Index | Graphs | Queries |
 |---|---|---|
-| `strong_components(s)` → `StrongComponents` | directed | `strongly_connected(u, v)`, `component_size(u)`, `reaches(u, v)`, `is_acyclic()`, `components()`, `component_count` |
-| `triangles(s)` → `Triangles` | undirected | `triangle_count`, `triangles(node)`, `clustering(node)`, `average_clustering()`, `transitivity()`, `node_triangles()` |
-| `core_numbers(s)` → `CoreNumbers` | undirected | `core_number(node)`, `degeneracy`, `k_core(k)`, `k_core_size(k)`, `core_numbers()` |
-| `max_flow(s, source, sink)` → `MaxFlow` | both | `value`, `source_side()` (minimal minimum cut), `on_source_side(node)`, `cut_edges()`, `source`, `sink` |
+| `strong_components(snapshot, *, policy="conservative")` → `StrongComponents` | directed | `strongly_connected(u, v)`, `component_size(u)`, `reaches(u, v)`, `is_acyclic()`, `components()`, `component_count` |
+| `triangles(snapshot, *, policy="conservative")` → `Triangles` | undirected | `triangle_count`, `triangles(node)`, `clustering(node)`, `average_clustering()`, `transitivity()`, `node_triangles()` |
+| `core_numbers(snapshot, *, policy="conservative")` → `CoreNumbers` | undirected | `core_number(node)`, `degeneracy`, `k_core(k)`, `k_core_size(k)`, `core_numbers()` |
+| `max_flow(snapshot, source, sink, *, policy="conservative")` → `MaxFlow` | both | `value`, `source_side()` (minimal minimum cut), `on_source_side(node)`, `cut_edges()`, `source`, `sink` |
 
 Insertions are incremental under both policies; with `policy="dynamic"` removals (and, for flows,
 capacity decreases) are repaired too. Weights are ignored except by `max_flow`, where they are
@@ -409,8 +422,8 @@ assert moved.value("e") == 2 and moved.stats["seeds"] == 3                # e, a
 
 | Function | Returns | Members |
 |---|---|---|
-| `pagerank_index(s, *, damping=0.85, tolerance=1e-6)` | `PageRankIndex` | `at(target)`, `score(node)`, `scores()`, `error_bound`, `damping`, `tolerance`, `mode`, `stats` (`touched_nodes`, `pushes`, `cleanup`), `version_id`, `snapshot` |
-| `local_index(s, function, *, radius=1)` | `LocalIndex` | `at(target)`, `value(node)`, `values()`, `radius`, `function`, `mode`, `stats` (`seeds`, `recomputed`, `removed`), `version_id`, `snapshot` |
+| `pagerank_index(snapshot, *, damping=0.85, tolerance=1e-6)` | `PageRankIndex` | `at(target)`, `score(node)`, `scores()`, `error_bound`, `damping`, `tolerance`, `mode`, `stats` (`touched_nodes`, `pushes`, `cleanup`), `version_id`, `snapshot` |
+| `local_index(snapshot, function, *, radius=1)` | `LocalIndex` | `at(target)`, `value(node)`, `values()`, `radius`, `function`, `mode`, `stats` (`seeds`, `recomputed`, `removed`), `version_id`, `snapshot` |
 
 Both move to any version of the lineage (ancestors and siblings included).
 
@@ -463,8 +476,9 @@ roads = cg.from_edges([("x", "y", 2, {"surface": "gravel"})])   # (u, v, weight,
 assert roads.edge_attrs("x", "y") == {"surface": "gravel"}
 ```
 
-With NetworkX installed, `cg.from_networkx(nx_graph, weight="weight", node_id=None,
-attributes=False)` and `cg.to_networkx(snapshot, weight="weight")` convert in both directions
+With NetworkX installed, `cg.from_networkx(graph, *, weight="weight", default_weight=1,
+node_id=None, attributes=False, message="")` and `cg.to_networkx(snapshot, *, weight="weight")`
+convert in both directions
 (integer weights; `MultiGraph` and `MultiDiGraph` become multigraphs with string keys;
 `node_id=str` converts non-string node labels).
 `attributes=True` copies the other node and edge attributes (NumPy values become built-in values,
