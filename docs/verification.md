@@ -185,7 +185,7 @@ tests pass there, then applies each mutant and requires its named test to fail:
 | multigraph change sets are applied to the projected edges directly | `multigraph_merges_recompute_the_projection` |
 | a query binds the same edge twice in one MATCH | `query_relationships_are_used_once` |
 | variable-length patterns stop at their minimum length | `query_variable_length_reaches_the_maximum` |
-| the PageRank index ignores the uniform residual of a changed node count | `pagerank_index_tracks_node_additions` |
+| the PageRank index gives an added node no residual (teleport and dangling share) | `pagerank_index_tracks_node_additions` |
 | a local index looks one hop less around every change | `local_index_recomputes_the_whole_radius` |
 | the WebAssembly protocol accepts integral floats as weights | `tests::weights_stay_exact_unsigned_integers` (wasm) |
 | the WebAssembly protocol does not escape tag-like attribute maps | `tests::attribute_values_and_query_parameters_round_trip` (wasm) |

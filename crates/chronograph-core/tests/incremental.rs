@@ -62,6 +62,55 @@ fn l1(index: &PageRankIndex, reference: &BTreeMap<String, f64>) -> f64 {
     got.iter().map(|(k, x)| (x - reference[k]).abs()).sum()
 }
 
+/// PageRank by Gaussian elimination with partial pivoting, the reference for damping factors
+/// close to 1 where power iteration converges too slowly (accurate to about `1e-16 / (1 − d)`).
+fn solved(s: &Snapshot, damping: f64) -> BTreeMap<String, f64> {
+    let ids: Vec<String> = s.nodes().iter().map(|x| x.to_string()).collect();
+    let n = ids.len();
+    let at: BTreeMap<&str, usize> = ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| (id.as_str(), i))
+        .collect();
+    // (I − d·Pᵀ)·π = (1 − d)/n, where column j holds the walk leaving node j.
+    let mut a = vec![vec![0.0; n + 1]; n];
+    for (i, row) in a.iter_mut().enumerate() {
+        row[i] = 1.0;
+        row[n] = (1.0 - damping) / n as f64;
+    }
+    for (j, u) in ids.iter().enumerate() {
+        let out = s.neighbors(u).unwrap();
+        if out.is_empty() {
+            for row in a.iter_mut() {
+                row[j] -= damping / n as f64;
+            }
+        } else {
+            for (v, _) in &out {
+                a[at[&**v]][j] -= damping / out.len() as f64;
+            }
+        }
+    }
+    for col in 0..n {
+        let pivot = (col..n)
+            .max_by(|&x, &y| a[x][col].abs().total_cmp(&a[y][col].abs()))
+            .unwrap();
+        a.swap(col, pivot);
+        let pivot_row = a[col].clone();
+        for (i, row) in a.iter_mut().enumerate() {
+            let f = row[col] / pivot_row[col];
+            if i != col && f != 0.0 {
+                for (x, p) in row.iter_mut().zip(&pivot_row).skip(col) {
+                    *x -= f * p;
+                }
+            }
+        }
+    }
+    ids.iter()
+        .enumerate()
+        .map(|(i, id)| (id.clone(), a[i][n] / a[i][i]))
+        .collect()
+}
+
 #[test]
 fn pagerank_index_stays_within_tolerance_along_histories() {
     let tolerance = 1e-9;
@@ -137,6 +186,57 @@ fn pagerank_updates_are_local() {
             .is_empty()
     );
     assert!(matches!(updated.at(&empty), Err(Error::UnrelatedLineage)));
+}
+
+/// Asserts that `index` is within its certificate of `reference` and the certificate within the
+/// tolerance; `slack` covers the reference's own error.
+fn assert_certified(index: &PageRankIndex, reference: &BTreeMap<String, f64>, slack: f64) {
+    let (bound, distance) = (index.error_bound(), l1(index, reference));
+    assert!(
+        bound <= index.tolerance() && distance <= bound + slack,
+        "damping {}: L1 distance {distance}, bound {bound}, {:?} {:?}",
+        index.damping(),
+        index.mode(),
+        index.stats()
+    );
+}
+
+#[test]
+fn pagerank_certificate_covers_updates_near_unit_damping() {
+    // One node: deleting its self-loop leaves the walk unchanged (a dangling node spreads to
+    // itself), so the score stays exactly 1. The update moves all the mass at once, which an
+    // estimate rescaled by a factor computed with cancellation got wrong by 10% while
+    // certifying a zero error.
+    let mut g = Graph::directed();
+    g.add_node("a").unwrap();
+    g.add_edge("a", "a", 1).unwrap();
+    let looped = g.commit("loop");
+    g.remove_edge("a", "a").unwrap();
+    let bare = g.commit("no loop");
+    let one: BTreeMap<String, f64> = [("a".to_string(), 1.0)].into();
+    for damping in [0.5, 0.85, 0.99, 0.9999, 0.999_999, 0.999_999_99] {
+        let index = PageRankIndex::build(&looped, damping, 1e-6).unwrap();
+        assert_certified(&index, &one, 4.0 * f64::EPSILON);
+        let moved = index.at(&bare).unwrap();
+        assert_eq!(moved.mode(), UpdateMode::Incremental);
+        assert_certified(&moved, &one, 4.0 * f64::EPSILON);
+        if damping <= 0.9999 {
+            assert_certified(&moved.at(&looped).unwrap(), &one, 4.0 * f64::EPSILON);
+        }
+    }
+    // Random small histories against an exact solve.
+    for seed in 0..6 {
+        let versions = history(900 + seed, seed % 2 == 0, 12);
+        for damping in [0.95, 0.995] {
+            let mut index = PageRankIndex::build(&versions[0], damping, 1e-8).unwrap();
+            let mut rng = Rng::new(seed);
+            for _ in 0..12 {
+                let target = &versions[rng.below(versions.len() as u64) as usize];
+                index = index.at(target).unwrap();
+                assert_certified(&index, &solved(target, damping), 1e-12);
+            }
+        }
+    }
 }
 
 /// Average degree of the neighbors (direction ignored) and the sum of their "w" attributes.

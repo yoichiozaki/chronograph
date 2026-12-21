@@ -288,10 +288,10 @@ MUTATIONS = [
         "query_variable_length_reaches_the_maximum",
     ),
     Mutation(
-        "the PageRank index ignores the uniform residual of a changed node count",
+        "the PageRank index gives an added node no residual (teleport and dangling share)",
         INCREMENTAL,
-        "        push.uniform = uniform;\n",
-        "        push.uniform = 0.0 * uniform;\n",
+        "            push.add_residual(h, level);\n",
+        "            push.add_residual(h, 0.0 * level);\n",
         "pagerank_index_tracks_node_additions",
     ),
     Mutation(

@@ -40,8 +40,8 @@ impl PyPageRankIndex {
         Ok(out)
     }
 
-    /// Guaranteed bound on the L1 distance of the scores from the exact PageRank (at most
-    /// ``tolerance``, up to floating-point rounding).
+    /// Guaranteed bound on the L1 distance of the scores from the exact PageRank, at most
+    /// ``tolerance``; it covers the rounding errors of the computation.
     #[getter]
     fn error_bound(&self) -> f64 {
         self.inner.error_bound()
