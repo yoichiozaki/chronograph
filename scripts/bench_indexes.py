@@ -67,6 +67,7 @@ def summarize(docs: list[dict]) -> list[dict]:
         modes = Counter(r["mode"] for r in records)
         reasons = Counter(r["reason"] for r in records if r["reason"])
         graph = graphs[(index, workload)]
+        edits = [r["edits"] for r in records if "edits" in r]  # recorded since gen-v2
         rows.append(
             {
                 "index": index,
@@ -76,6 +77,10 @@ def summarize(docs: list[dict]) -> list[dict]:
                 "vertices": graph["vertices"],
                 "edges": graph["edges"],
                 "requested_edges": graph.get("requested_edges"),
+                "edits_declared": graph["edits_per_scenario"],
+                "edits_min": min(edits) if edits else None,
+                "edits_max": max(edits) if edits else None,
+                "edits_short": sum(1 for r in records if "edits" in r and r["edits"] < r["edits_requested"]),
                 "reps": len(runs),
                 "scenarios": len(records),
                 "speedup_median": statistics.median(ratios),
@@ -134,6 +139,14 @@ def markdown(rows: list[dict], manifest: dict) -> str:
         lines += ["", "Most frequent rebuild reasons:", ""]
         for r, reason, n in reasons:
             lines.append(f"- {r['index']}/{r['workload']}/{r['cohort']}: {n}x {reason}")
+    short = [r for r in rows if r["edits_short"]]
+    if short:
+        lines += ["", "Scenarios with fewer edits than declared (infeasible at the requested size):", ""]
+        for r in short:
+            lines.append(
+                f"- {r['index']}/{r['workload']}/{r['cohort']}: {r['edits_short']} of {r['scenarios']}, "
+                f"{r['edits_min']}-{r['edits_max']} edits instead of {r['edits_declared']}"
+            )
     return "\n".join(lines) + "\n"
 
 

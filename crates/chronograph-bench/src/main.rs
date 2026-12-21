@@ -636,8 +636,12 @@ fn run(a: &Args) -> Value {
         .iter()
         .map(|c| {
             let plan = match a.kind {
-                Kind::Sssp => workload::sssp_plan(&graph, &tree, c, siblings, p.edits, a.seed),
-                Kind::Conn => workload::conn_plan(&graph, c, siblings, p.edits, a.seed),
+                Kind::Sssp => {
+                    workload::sssp_plan(a.generator, &graph, &tree, c, siblings, p.edits, a.seed)
+                }
+                Kind::Conn => {
+                    workload::conn_plan(a.generator, &graph, c, siblings, p.edits, a.seed)
+                }
             };
             (c.clone(), plan)
         })
@@ -675,6 +679,9 @@ fn run(a: &Args) -> Value {
             let Outcome { live, mut record } = run_scenario(a, &setup_data, &base, sc);
             verify(a, &setup_data, sc, i, &live, &base_oracle, &mut record);
             record.insert("scenario_digest".into(), json!(sc.digest()));
+            record.insert("edits_requested".into(), json!(sc.requested));
+            // Requested edits the generator found no candidate for (infeasible under gen-v2).
+            record.insert("edits_missing".into(), json!(sc.missing_edits()));
             match a.family {
                 Family::Stream => {
                     let t = Instant::now();
@@ -777,8 +784,10 @@ fn export(a: &Args) -> Value {
     let mut plans = serde_json::Map::new();
     for c in &cohorts {
         let plan = match a.kind {
-            Kind::Sssp => workload::sssp_plan(&graph, &tree, c, siblings, p.edits, a.seed),
-            Kind::Conn => workload::conn_plan(&graph, c, siblings, p.edits, a.seed),
+            Kind::Sssp => {
+                workload::sssp_plan(a.generator, &graph, &tree, c, siblings, p.edits, a.seed)
+            }
+            Kind::Conn => workload::conn_plan(a.generator, &graph, c, siblings, p.edits, a.seed),
         };
         let scenarios: Vec<Value> = plan
             .iter()

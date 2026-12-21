@@ -509,11 +509,20 @@ pub enum Edit {
 #[derive(Clone, Debug, Default)]
 pub struct Scenario {
     pub commits: Vec<Vec<Edit>>,
+    /// Edits the profile asked for. Fewer edits means the generator found no candidate for
+    /// some of them: `gen-v1` drops such a draw, `gen-v2` retries it and reports the scenario
+    /// as infeasible at the requested size only when the retries run out.
+    pub requested: usize,
 }
 
 impl Scenario {
     pub fn edits(&self) -> impl Iterator<Item = &Edit> {
         self.commits.iter().flatten()
+    }
+
+    /// Requested edits the generator could not produce.
+    pub fn missing_edits(&self) -> usize {
+        self.requested.saturating_sub(self.edits().count())
     }
 
     /// Fingerprint of the commits and edits, in order.
@@ -718,8 +727,22 @@ fn local_improvement(
     None
 }
 
+/// Draws of one edit before `gen-v2` reports a scenario as infeasible at its requested size
+/// (each draw is a full candidate search; `gen-v1` made one draw and dropped failures).
+const EDIT_DRAWS: usize = 64;
+
+impl Generator {
+    fn edit_draws(self) -> usize {
+        match self {
+            Generator::V1 => 1,
+            Generator::V2 => EDIT_DRAWS,
+        }
+    }
+}
+
 /// Generates `siblings` scenarios of `edits` edits for `cohort` (SSSP cohorts).
 pub fn sssp_plan(
+    generator: Generator,
     g: &BaseGraph,
     t: &Tree,
     cohort: &str,
@@ -728,6 +751,7 @@ pub fn sssp_plan(
     seed: u64,
 ) -> Vec<Scenario> {
     let local_cap = ((g.n as f64 * 0.01) / edits as f64).max(1.0) as u32;
+    let draws = generator.edit_draws();
     (0..siblings)
         .map(|s| {
             let mut rng = Rng::new(
@@ -746,49 +770,57 @@ pub fn sssp_plan(
             match cohort {
                 "nonimproving" => {
                     for _ in 0..edits {
-                        let e = nonimproving(&mut rng, g, t, &ov);
+                        let e = (0..draws).find_map(|_| nonimproving(&mut rng, g, t, &ov));
                         push(&mut ov, &mut commits, e);
                     }
                 }
                 "local" => {
                     for _ in 0..edits {
-                        let e = local_improvement(&mut rng, g, t, &ov, local_cap);
+                        let e = (0..draws)
+                            .find_map(|_| local_improvement(&mut rng, g, t, &ov, local_cap));
                         push(&mut ov, &mut commits, e);
                     }
                 }
                 "global" => {
                     // One shortcut from the source into a large subtree, then non-improving edits.
                     let mut best: Option<(u32, u32)> = None;
-                    for _ in 0..200 {
-                        if let Some(x) = random_reachable(&mut rng, t) {
-                            let dx = t.dist[x as usize].unwrap_or(0);
-                            if x != g.source && dx > 0 && ov.weight(g.source, x).is_none() {
-                                let s = t.subtree[x as usize];
-                                if best.is_none_or(|(_, bs)| s > bs) {
-                                    best = Some((x, s));
+                    for _ in 0..draws {
+                        for _ in 0..200 {
+                            if let Some(x) = random_reachable(&mut rng, t) {
+                                let dx = t.dist[x as usize].unwrap_or(0);
+                                if x != g.source && dx > 0 && ov.weight(g.source, x).is_none() {
+                                    let s = t.subtree[x as usize];
+                                    if best.is_none_or(|(_, bs)| s > bs) {
+                                        best = Some((x, s));
+                                    }
                                 }
                             }
+                        }
+                        if best.is_some() {
+                            break;
                         }
                     }
                     if let Some((x, _)) = best {
                         push(&mut ov, &mut commits, Some(Edit::Add(g.source, x, 0)));
                     }
                     for _ in 1..edits {
-                        let e = nonimproving(&mut rng, g, t, &ov);
+                        let e = (0..draws).find_map(|_| nonimproving(&mut rng, g, t, &ov));
                         push(&mut ov, &mut commits, e);
                     }
                 }
                 "decrease" => {
                     for _ in 0..edits {
-                        let e = random_edge(&mut rng, g, &ov)
-                            .filter(|e| e.2 >= 2)
-                            .map(|(u, v, w)| Edit::Set(u, v, w / 2));
+                        let e = (0..draws).find_map(|_| {
+                            random_edge(&mut rng, g, &ov)
+                                .filter(|e| e.2 >= 2)
+                                .map(|(u, v, w)| Edit::Set(u, v, w / 2))
+                        });
                         push(&mut ov, &mut commits, e);
                     }
                 }
                 "delete" => {
                     // The first deletion removes a tree arc so the change is relevant.
-                    if let Some(y) = (0..100).find_map(|_| {
+                    if let Some(y) = (0..100 * draws).find_map(|_| {
                         random_reachable(&mut rng, t)
                             .filter(|&y| y != g.source && t.parent[y as usize] != u32::MAX)
                     }) {
@@ -799,48 +831,60 @@ pub fn sssp_plan(
                         );
                     }
                     for _ in 1..edits {
-                        let e = random_edge(&mut rng, g, &ov).map(|(u, v, _)| Edit::Remove(u, v));
+                        let e = (0..draws).find_map(|_| {
+                            random_edge(&mut rng, g, &ov).map(|(u, v, _)| Edit::Remove(u, v))
+                        });
                         push(&mut ov, &mut commits, e);
                     }
                 }
                 "mixed" => {
                     let third = (edits / 3).max(1);
                     for _ in 0..third {
-                        let e = local_improvement(&mut rng, g, t, &ov, local_cap);
+                        let e = (0..draws)
+                            .find_map(|_| local_improvement(&mut rng, g, t, &ov, local_cap));
                         push(&mut ov, &mut commits, e);
                     }
                     commits.push(Vec::new());
                     for _ in 0..third {
-                        let e = nonimproving(&mut rng, g, t, &ov);
+                        let e = (0..draws).find_map(|_| nonimproving(&mut rng, g, t, &ov));
                         push(&mut ov, &mut commits, e);
                     }
                     commits.push(Vec::new());
                     for i in 0..edits.saturating_sub(2 * third) {
-                        let e = if i == 0 && rng.below(2) == 0 {
-                            random_edge(&mut rng, g, &ov).map(|(u, v, w)| Edit::Set(u, v, w + 5)) // increase
-                        } else {
-                            random_edge(&mut rng, g, &ov)
-                                .filter(|e| e.2 >= 2)
-                                .map(|(u, v, w)| Edit::Set(u, v, w - 1))
-                        };
+                        let increase = i == 0 && rng.below(2) == 0;
+                        let e = (0..draws).find_map(|_| {
+                            if increase {
+                                random_edge(&mut rng, g, &ov)
+                                    .map(|(u, v, w)| Edit::Set(u, v, w + 5))
+                            } else {
+                                random_edge(&mut rng, g, &ov)
+                                    .filter(|e| e.2 >= 2)
+                                    .map(|(u, v, w)| Edit::Set(u, v, w - 1))
+                            }
+                        });
                         push(&mut ov, &mut commits, e);
                     }
                 }
                 other => panic!("unknown cohort {other}"),
             }
-            Scenario { commits }
+            Scenario {
+                commits,
+                requested: edits,
+            }
         })
         .collect()
 }
 
 /// Connectivity cohorts on undirected graphs: random insertions (eligible) or deletions.
 pub fn conn_plan(
+    generator: Generator,
     g: &BaseGraph,
     cohort: &str,
     siblings: usize,
     edits: usize,
     seed: u64,
 ) -> Vec<Scenario> {
+    let draws = generator.edit_draws();
     (0..siblings)
         .map(|s| {
             let mut rng = Rng::new(seed, 900 + cohort.len() as u64, s as u64);
@@ -848,13 +892,15 @@ pub fn conn_plan(
             let mut list = Vec::new();
             for _ in 0..edits {
                 let e = match cohort {
-                    "insert" => (0..1000).find_map(|_| {
+                    "insert" => (0..1000 * draws).find_map(|_| {
                         let u = rng.below(g.n as u64) as u32;
                         let v = rng.below(g.n as u64) as u32;
                         (u != v && ov.weight(u, v).is_none())
                             .then(|| Edit::Add(u, v, rng.range(1, 9)))
                     }),
-                    "delete" => random_edge(&mut rng, g, &ov).map(|(u, v, _)| Edit::Remove(u, v)),
+                    "delete" => (0..draws).find_map(|_| {
+                        random_edge(&mut rng, g, &ov).map(|(u, v, _)| Edit::Remove(u, v))
+                    }),
                     other => panic!("unknown connectivity cohort {other}"),
                 };
                 if let Some(e) = e {
@@ -864,11 +910,11 @@ pub fn conn_plan(
             }
             Scenario {
                 commits: vec![list],
+                requested: edits,
             }
         })
         .collect()
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -936,12 +982,69 @@ mod tests {
     }
 
     #[test]
+    fn gen_v2_fills_every_requested_edit() {
+        let _serial = crate::serial();
+        for w in WORKLOADS {
+            let g = generate(Generator::V2, w, 1_000, 5_000, 20261220, true);
+            let t = shortest_path_tree(&g);
+            for cohort in SSSP_COHORTS {
+                for sc in sssp_plan(Generator::V2, &g, &t, cohort, 10, 5, 20261220) {
+                    assert_eq!(
+                        (sc.edits().count(), sc.missing_edits()),
+                        (5, 0),
+                        "{w}/{cohort}"
+                    );
+                }
+            }
+            let g = generate(Generator::V2, w, 1_000, 5_000, 20261220, false);
+            for cohort in CONN_COHORTS {
+                for sc in conn_plan(Generator::V2, &g, cohort, 10, 5, 20261220) {
+                    assert_eq!(sc.missing_edits(), 0, "{w}/{cohort}");
+                }
+            }
+        }
+        // The case the published standard runs underfilled: local improvements on a chain,
+        // where only the last vertices qualify. Retries recover every edit that exists, and the
+        // rest is reported instead of silently dropped.
+        let g = generate(Generator::V2, "chain", 20_000, 120_000, 20261220, true);
+        let t = shortest_path_tree(&g);
+        let v1 = sssp_plan(Generator::V1, &g, &t, "local", 10, 30, 20261220);
+        let v2 = sssp_plan(Generator::V2, &g, &t, "local", 10, 30, 20261220);
+        assert!(v1.iter().any(|sc| sc.missing_edits() > 0));
+        for (old, new) in v1.iter().zip(&v2) {
+            assert!(new.edits().count() >= old.edits().count());
+            assert_eq!(new.edits().count() + new.missing_edits(), 30);
+        }
+    }
+
+    #[test]
+    fn infeasible_edits_are_reported() {
+        let _serial = crate::serial();
+        // Weight-one edges cannot be halved: every decrease is infeasible.
+        let g = BaseGraph {
+            n: 3,
+            directed: true,
+            source: 0,
+            edges: vec![(0, 1, 1), (1, 2, 1)],
+        };
+        let t = shortest_path_tree(&g);
+        for generator in [Generator::V1, Generator::V2] {
+            for sc in sssp_plan(generator, &g, &t, "decrease", 2, 4, 1) {
+                assert_eq!(
+                    (sc.edits().count(), sc.requested, sc.missing_edits()),
+                    (0, 4, 4)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn plans_are_valid_against_the_base_graph() {
         let _serial = crate::serial();
         let g = generate(Generator::V2, "ring", 400, 2000, 3, true);
         let t = shortest_path_tree(&g);
         for cohort in SSSP_COHORTS {
-            for sc in sssp_plan(&g, &t, cohort, 5, 6, 11) {
+            for sc in sssp_plan(Generator::V2, &g, &t, cohort, 5, 6, 11) {
                 let mut ov = Overlay::new(&g);
                 for e in sc.edits() {
                     match *e {
@@ -961,7 +1064,10 @@ mod tests {
         let _serial = crate::serial();
         let g = generate(Generator::V2, "ring", 400, 2000, 3, true);
         let t = shortest_path_tree(&g);
-        let plan = vec![("local".to_string(), sssp_plan(&g, &t, "local", 4, 6, 11))];
+        let plan = vec![(
+            "local".to_string(),
+            sssp_plan(Generator::V2, &g, &t, "local", 4, 6, 11),
+        )];
         let probes = [1, 2, 3];
         let digest = plan_digest(&g, &probes, &plan);
         assert_eq!(digest, plan_digest(&g, &probes, &plan));

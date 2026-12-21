@@ -64,6 +64,17 @@ class GraphSizes(unittest.TestCase):
         self.assertIn("| cores | grid | 19 | insert |", text)
         self.assertIn("| cores | ring | 30 | insert |", text)
         self.assertNotIn("about", text)
+        self.assertNotIn("fewer edits", text)
+
+    def test_short_scenarios_are_listed(self) -> None:
+        doc = index_doc("cores", "ring", 30)
+        for c in doc["cohorts"]:
+            for r in c["records"]:
+                r.update(edits=5, edits_requested=5)
+        doc["cohorts"][0]["records"][1]["edits"] = 4
+        text = bench_indexes.markdown(bench_indexes.summarize([doc]), manifest())
+        self.assertIn("Scenarios with fewer edits than declared (infeasible at the requested size):", text)
+        self.assertIn("- cores/ring/insert: 1 of 3, 4-5 edits instead of 5", text)
 
 
 if __name__ == "__main__":

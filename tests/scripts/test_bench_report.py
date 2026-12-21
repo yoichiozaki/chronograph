@@ -256,6 +256,33 @@ class Verification(ReportTestCase):
 C_DOC = "smoke-sssp-ring-stream-C-rep0"
 
 
+class EditCounts(ReportTestCase):
+    def test_full_scenarios_are_stated(self) -> None:
+        self.assertIn("Every scenario has the declared 5 edits.", self.report(Run()))
+
+    def short_run(self, schema: int) -> Run:
+        run = Run(schema=schema, reps=2)
+        for d in run.docs.values():
+            for c in d["cohorts"]:
+                if c["cohort"] == "local":
+                    c["records"][0]["edits"] = 3
+                    c["records"][2]["edits"] = 4
+            if schema == 1:
+                d["generator"] = "gen-v1/splitmix64"
+        return run
+
+    def test_underfilled_gen_v1_plans_are_not_fixed_size(self) -> None:
+        text = self.report(self.short_run(schema=1))
+        self.assertIn("- sssp / ring / local: 3\u20135 edits (median 4); 2 of 3 scenarios below the declared 5", text)
+        self.assertIn("are not fixed-size", text)
+        self.assertNotIn("Every scenario has the declared", text)
+
+    def test_infeasible_gen_v2_scenarios_are_labelled(self) -> None:
+        text = self.report(self.short_run(schema=2))
+        self.assertIn("2 of 3 scenarios below the declared 5", text)
+        self.assertIn("infeasible at the requested size", text)
+
+
 class PlanIdentity(ReportTestCase):
     def test_both_schemas_report(self) -> None:
         for schema in (1, 2):

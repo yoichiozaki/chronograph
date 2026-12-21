@@ -158,7 +158,7 @@ pub fn run(
     let siblings = scenarios.unwrap_or(profile.siblings);
     let mut cohorts = Vec::new();
     for cohort in workload::CONN_COHORTS {
-        let plan = workload::conn_plan(&graph, cohort, siblings, profile.edits, seed);
+        let plan = workload::conn_plan(generator, &graph, cohort, siblings, profile.edits, seed);
         let mut records = Vec::new();
         for (i, sc) in plan.iter().enumerate() {
             let mut w = base.branch();
@@ -197,6 +197,7 @@ pub fn run(
             records.push(json!({
                 "b_ns": b_ns, "c_ns": c_ns, "mode": mode, "reason": reason,
                 "c_scanned_edges": scanned, "b_scanned_edges": fresh.info().2,
+                "edits": sc.edits().count(), "edits_requested": sc.requested,
             }));
         }
         cohorts.push(json!({ "cohort": cohort, "records": records }));

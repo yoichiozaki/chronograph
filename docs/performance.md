@@ -22,8 +22,9 @@ extrapolated. If a section says "not run", there is no measurement behind it.
 ## Findings
 
 Standard profile (50,000 vertices, 300,000 requested edges — the generated graphs have 191,248 to
-300,000 logical edges, see [graph sizes](#graph-sizes-of-the-published-runs) — 100 branches × 30
-edits per cohort) with 0.2.0:
+300,000 logical edges, see [graph sizes](#graph-sizes-of-the-published-runs) — 100 branches × up to
+30 edits per cohort: the generator left many `decrease`, `local` and `mixed` scenarios short, see
+[edits per scenario](#edits-per-scenario-of-the-published-runs)) with 0.2.0:
 run `standard-20261221` (method C with the default `conservative` policy) and
 `standard-20261221-dynamic` (method C with `policy="dynamic"`, stream family); Windows 11,
 i7-12700K, `x86_64-pc-windows-gnu` toolchain. Ratios are medians of per-scenario pairs over 5
@@ -39,7 +40,8 @@ independent oracle (0 mismatches).
    A copies everything. For connectivity B is 1.8–2.7× faster than A.
 2. **Incremental updates (B vs C), default policy.** When edits improve nothing or at most 1% of
    the distances, advancing the index is 9.8–220× faster than recomputing on the same branch
-   (`nonimproving` 9.8–79×, `local` 11.7–220×, `decrease` 9.9–71× except `chain`); connectivity
+   (`nonimproving` 9.8–79×, `local` 11.7–220×, `decrease` 9.9–71× except `chain`; the 220× of
+   `chain` `local` was measured on scenarios of 16–26 edits, median 21, not 30); connectivity
    insertions 22–29×. A global improvement is still faster incrementally on `ring` (1.36×, 72% of
    the distances change), `components` (2.0×) and `hub` (4.9×). The losses are equally real: when
    one edit improves almost every distance (`chain` global and decrease, `grid` global; a median of
@@ -201,6 +203,33 @@ the same profile and seed); `target-20261221` (ring, directed) has 10,000,000.
 
 Directed graphs serve shortest paths, strong components and flows; undirected graphs serve
 connectivity, triangles and core numbers.
+
+#### Edits per scenario of the published runs
+
+`gen-v1` drew each edit once and dropped a draw that found no candidate (a local improvement
+outside the eligible region, a weight of 1 that cannot be halved or lowered), so these SSSP
+cohorts of the published runs are not fixed-size. Counts per scenario, read from the raw data of
+`standard-20261221` (the same plans as every standard run on this page) and `smoke-20261221`:
+
+| Workload | Cohort | standard: scenarios below 30 | edits (median) | smoke: scenarios below 5 | edits (median) |
+|---|---|---:|---|---:|---|
+| ring | decrease | 41 of 100 | 27–30 (30) | 4 of 10 | 4–5 (5) |
+| ring | mixed | 9 of 100 | 29–30 (30) | 0 of 10 | 5 |
+| grid | decrease | 87 of 100 | 23–30 (28) | 5 of 10 | 4–5 (4.5) |
+| grid | mixed | 50 of 100 | 27–30 (29.5) | 1 of 10 | 4–5 (5) |
+| components | decrease | 39 of 100 | 26–30 (30) | 0 of 10 | 5 |
+| components | mixed | 13 of 100 | 28–30 (30) | 2 of 10 | 4–5 (5) |
+| hub | decrease | 34 of 100 | 27–30 (30) | 0 of 10 | 5 |
+| hub | mixed | 14 of 100 | 28–30 (30) | 1 of 10 | 4–5 (5) |
+| chain | decrease | 86 of 100 | 24–30 (28) | 1 of 10 | 4–5 (5) |
+| chain | local | 100 of 100 | 16–26 (21) | 4 of 10 | 4–5 (5) |
+| chain | mixed | 97 of 100 | 22–30 (27) | 1 of 10 | 4–5 (5) |
+
+Every other cohort had the full count, and so did every connectivity scenario (which the
+analytics index runs reuse). In `target-20261221`, 3 of 10 `decrease` scenarios had 98–99 edits
+and 1 of 10 `mixed` scenarios 99 instead of 100. Every report now lists such shortfalls. The
+default `gen-v2` draws each edit up to 64 times and reports a scenario that still falls short as
+infeasible at the requested size; on the standard profile it fills every scenario of every cohort.
 
 Hypotheses declared before measuring (not facts): on the standard `local` cohort at least 90% of
 scenarios improve at least one and at most 1% of distances; median paired branch→probe B/C ≥ 2.0;

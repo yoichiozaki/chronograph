@@ -271,6 +271,7 @@ def analyze(manifest: dict[str, Any], docs: list[dict[str, Any]]) -> dict[str, A
             for i, r in enumerate(c["records"]):
                 rec[(d["kind"], d["workload"], d["family"], c["cohort"], d["method"])].append((rep, i, r))
     graph_n = {(d["kind"], d["workload"]): d["graph"]["vertices"] for d in measured}
+    declared_edits = {(d["kind"], d["workload"]): d["graph"]["edits_per_scenario"] for d in measured}
     out["generator"] = sorted({str(d.get("generator")) for d in measured})
     out["graphs"] = [
         {
@@ -299,6 +300,8 @@ def analyze(manifest: dict[str, Any], docs: list[dict[str, Any]]) -> dict[str, A
         aff = [r.get("affected_fraction", 0.0) for _, _, r in items]
         improved = [r.get("improved", 0) for _, _, r in items]
         qualifying = sum(1 for _, _, r in items if r.get("improved", 0) >= 1 and r.get("changed", 0) <= 0.01 * n)
+        edits = [r["edits"] for _, _, r in items]
+        declared = declared_edits[(kind, workload)]
         rows.append(
             {
                 "kind": kind,
@@ -318,6 +321,11 @@ def analyze(manifest: dict[str, Any], docs: list[dict[str, Any]]) -> dict[str, A
                 "affected_max": max(aff) if aff else 0.0,
                 "improved_median": statistics.median(improved) if improved else 0,
                 "qualifying": qualifying,
+                "edits_declared": declared,
+                "edits_min": min(edits),
+                "edits_median": statistics.median(edits),
+                "edits_max": max(edits),
+                "edits_short": sum(1 for _, _, r in items if r["edits"] < r.get("edits_requested", declared)),
             }
         )
     out["rows"] = rows
@@ -504,6 +512,36 @@ def graphs_line(a: dict[str, Any], workloads: list[str]) -> str:
     return f"- Logical edges of the generated graphs ({note}): " + "; ".join(parts) + "."
 
 
+def edits_section(a: dict[str, Any]) -> list[str]:
+    """Edit counts of the measured scenarios wherever they fall short of the declared size."""
+    plans: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for r in a["rows"]:  # every method and family measured the same scenarios; prefer C, stream
+        key = (r["kind"], r["workload"], r["cohort"])
+        if key not in plans or (r["method"], r["family"]) == ("C", "stream"):
+            plans[key] = r
+    short = [r for r in plans.values() if r["edits_short"]]
+    declared = ", ".join(map(str, sorted({r["edits_declared"] for r in plans.values()})))
+    lines = ["#### Edits per scenario\n"]
+    if not short:
+        return [*lines, f"Every scenario has the declared {declared} edits.\n"]
+    for r in sorted(short, key=lambda r: (r["kind"], r["workload"], r["cohort"])):
+        lines.append(
+            f"- {r['kind']} / {r['workload']} / {r['cohort']}: {r['edits_min']}–{r['edits_max']} edits "
+            f"(median {r['edits_median']:g}); {r['edits_short'] // r['processes']} of "
+            f"{r['scenarios'] // r['processes']} scenarios below the declared {r['edits_declared']}"
+        )
+    if any(g.startswith("gen-v1") for g in a.get("generator", [])):
+        lines.append(
+            "\nThese plans come from `gen-v1`, which dropped an edit draw that found no candidate: the "
+            "scenarios of the cohorts above are not fixed-size.\n"
+        )
+    else:
+        lines.append(
+            "\n`gen-v2` retried every edit 64 times; the scenarios above are infeasible at the requested size.\n"
+        )
+    return lines
+
+
 def markdown(manifest: dict[str, Any], a: dict[str, Any], hyps: list[dict[str, Any]]) -> str:
     lines = []
     m = manifest
@@ -573,6 +611,7 @@ def markdown(manifest: dict[str, Any], a: dict[str, Any], hyps: list[dict[str, A
                     f"{bc_s} | {ab_s} |"
                 )
         lines.append("")
+    lines += edits_section(a)
     adverse = [r for r in a["ratios"] if r["versus"] == "B" and r["median_ratio_vs_C"] and r["median_ratio_vs_C"] < 1.0]
     lines.append("#### Adverse cases (C slower than a fresh build B, median paired ratio < 1)\n")
     if adverse:
