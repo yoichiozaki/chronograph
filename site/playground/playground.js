@@ -2,12 +2,12 @@
 // Everything here talks to the engine through chronograph.js; see docs/wasm.md for the protocol.
 
 import { ChronographError, load } from "./chronograph.js";
+import { formatValue, parseInteger, parseJson, parseWeight } from "./values.js";
 
 const $ = (id) => document.getElementById(id);
 const NS = "http://www.w3.org/2000/svg";
 const PALETTE = ["#2563eb", "#db2777", "#059669", "#d97706", "#7c3aed", "#0891b2", "#dc2626", "#65a30d", "#9333ea", "#0d9488", "#ea580c", "#4f46e5"];
 const LANES = ["var(--lane-0)", "var(--lane-1)", "var(--lane-2)", "var(--lane-3)", "var(--lane-4)", "var(--lane-5)"];
-const MAX_SAFE = BigInt(Number.MAX_SAFE_INTEGER);
 
 let cg = null;
 
@@ -103,17 +103,10 @@ function content(rec) {
   return S.cache.get(rec.snapshot);
 }
 
-function weightInput(text) {
-  const t = String(text).trim();
-  if (!/^\d+$/.test(t)) throw new Error("the weight must be a nonnegative integer");
-  const big = BigInt(t);
-  return big <= MAX_SAFE ? Number(big) : big;
-}
-
 function jsonInput(text, what) {
   if (!text.trim()) return undefined;
   try {
-    return JSON.parse(text);
+    return parseJson(text);
   } catch (e) {
     throw new Error(`${what} is not valid JSON: ${e.message}`);
   }
@@ -489,18 +482,18 @@ function stage(edit) {
 }
 
 function describeEdit(e) {
-  const attrs = e.attrs && Object.keys(e.attrs).length ? ` ${JSON.stringify(e.attrs)}` : "";
+  const attrs = e.attrs && Object.keys(e.attrs).length ? ` ${formatValue(e.attrs)}` : "";
   switch (e.op) {
     case "add_node": return `+ node ${e.id}${attrs}`;
     case "remove_node": return `− node ${e.id}`;
     case "add_edge": return `+ edge ${e.u} → ${e.v} (${e.weight})${attrs}`;
     case "set_weight": return `~ weight ${e.u} → ${e.v} = ${e.weight}`;
     case "remove_edge": return `− edge ${e.u} → ${e.v}`;
-    case "set_node_attr": return `~ ${e.id}.${e.key} = ${JSON.stringify(e.value)}`;
+    case "set_node_attr": return `~ ${e.id}.${e.key} = ${formatValue(e.value)}`;
     case "remove_node_attr": return `− ${e.id}.${e.key}`;
-    case "set_edge_attr": return `~ (${e.u} → ${e.v}).${e.key} = ${JSON.stringify(e.value)}`;
+    case "set_edge_attr": return `~ (${e.u} → ${e.v}).${e.key} = ${formatValue(e.value)}`;
     case "remove_edge_attr": return `− (${e.u} → ${e.v}).${e.key}`;
-    default: return JSON.stringify(e);
+    default: return formatValue(e);
   }
 }
 
@@ -709,7 +702,7 @@ function render() {
       t.textContent = fmt(values.get(n.id));
     }
     const title = svg("title", {}, g);
-    title.textContent = `${n.id}${Object.keys(n.attrs ?? {}).length ? `\n${JSON.stringify(n.attrs)}` : ""}`;
+    title.textContent = `${n.id}${Object.keys(n.attrs ?? {}).length ? `\n${formatValue(n.attrs)}` : ""}`;
     elements.nodes.set(n.id, { g, r });
   }
   updatePositions();
@@ -1237,7 +1230,7 @@ function setupForms() {
       const [u, v] = [field(f, "u").value.trim(), field(f, "v").value.trim()];
       const which = button(event);
       if (which === "remove") stage({ op: "remove_edge", u, v });
-      else stage({ op: which === "set" ? "set_weight" : "add_edge", u, v, weight: weightInput(field(f, "weight").value) });
+      else stage({ op: which === "set" ? "set_weight" : "add_edge", u, v, weight: parseWeight(field(f, "weight").value) });
     } catch (e) { formError(e); }
   });
   $("form-attr").addEventListener("submit", (event) => {
@@ -1259,8 +1252,7 @@ function setupForms() {
     let timestamp;
     try {
       const t = field(f, "timestamp").value.trim();
-      if (t && !/^-?\d+$/.test(t)) throw new Error("the timestamp must be an integer");
-      timestamp = t ? Number(t) : undefined;
+      timestamp = t ? parseInteger(t, "the timestamp") : undefined;
     } catch (e) { formError(e); return; }
     const message = field(f, "message");
     if (commitPending(message.value.trim() || `${S.pending.length} edit(s)`, timestamp)) message.value = "";

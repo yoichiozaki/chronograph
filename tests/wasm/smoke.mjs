@@ -248,3 +248,6 @@ check("malformed requests never break the instance", () => {
 });
 
 console.log(`${checks} checks passed`);
+
+// The Playground's own logic, against the same module.
+await import("./playground.mjs");

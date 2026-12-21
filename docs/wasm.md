@@ -32,7 +32,7 @@ cg.query(v2.snapshot, "MATCH (a)-[r]->(b) RETURN id(a), weight(r)").rows; // [["
 rustup target add wasm32-unknown-unknown
 cargo build --locked --profile wasm --target wasm32-unknown-unknown -p chronograph-wasm
 # -> target/wasm32-unknown-unknown/wasm/chronograph_wasm.wasm
-node tests/wasm/smoke.mjs   # checks the module through the JavaScript wrapper
+node tests/wasm/smoke.mjs   # checks the module through the JavaScript wrapper, then the Playground's value handling
 ```
 
 The `wasm` profile is the release profile without debug information, with symbols stripped and
