@@ -331,15 +331,17 @@ otherwise searches forward from `u` through components whose labels lie between 
 
 ## Triangles (incremental)
 
-Builds use the degree-ordered "forward" algorithm (each triangle found once from its smallest
-vertex by intersecting out-neighborhoods after orienting edges from smaller to larger `(degree,
-handle)`): `O(m^{3/2})`. Inserting or removing an edge `{u, v}` creates or destroys exactly the
-triangles `{u, v, w}` for the common neighbors `w` of `u` and `v` in the graph "previous version,
-minus the removals processed so far, plus the insertions processed so far"; edges of one batch are
-processed one at a time against that graph, so a triangle formed by several new edges is counted
-once (by the last of them). Common neighbors come from walking the smaller neighborhood and binary
-searching the larger: `O(min(d_u, d_v) · log max(d_u, d_v))` per edge. Only the nodes whose count
-changes are written. An update scanning more than `max(4096, 2 (bound + 2m))` entries rebuilds.
+Builds use the degree-ordered "forward" algorithm (each triangle found once from its smallest vertex
+by intersecting forward lists after orienting edges from smaller to larger `(degree, handle)`; one
+pass over the adjacency builds the lists, and only they are intersected, each at most `√(2m)` long):
+`O(n + m^{3/2})`, and `O(n + m)` on a star. Inserting or removing an edge `{u, v}` creates or
+destroys exactly the triangles `{u, v, w}` for the common neighbors `w` of `u` and `v` in the graph
+"previous version, minus the removals processed so far, plus the insertions processed so far"; edges
+of one batch are processed one at a time against that graph, so a triangle formed by several new
+edges is counted once (by the last of them). Common neighbors come from walking the smaller
+neighborhood and binary searching the larger: `O(min(d_u, d_v) · log max(d_u, d_v))` per edge. Only
+the nodes whose count changes are written. An update scanning more than `max(4096, 2 (bound + 2m))`
+entries rebuilds.
 
 ## Core numbers (incremental)
 

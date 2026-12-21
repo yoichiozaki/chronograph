@@ -4,8 +4,9 @@
 //! ([`crate::pvec`]) plus the total. Self-loops never belong to a triangle and are ignored
 //! (they do not count towards degrees either). Builds use the degree-ordered "forward"
 //! algorithm: every edge is directed from the endpoint of smaller `(degree, handle)` to the
-//! larger one, and each triangle is found once from its smallest vertex by intersecting
-//! out-neighborhoods, `O(m^{3/2})` in total.
+//! larger one (one pass over the adjacency builds these forward lists), and each triangle is
+//! found once from its smallest vertex by intersecting forward lists, which hold at most
+//! `√(2m)` entries each: `O(n + m^{3/2})` in total, `O(n + m)` on a star.
 //!
 //! Advancing to a descendant processes the changed edges one at a time, each against the graph
 //! "previous version, minus the removals processed so far, plus the insertions processed so
@@ -180,28 +181,33 @@ impl Triangles {
         let n = state.bound;
         let degree: Vec<usize> = (0..n).map(|h| state.out(h as Handle).len()).collect();
         let higher = |a: Handle, b: Handle| (degree[a as usize], a) < (degree[b as usize], b);
+        // Forward lists (compressed): the neighbors of larger (degree, handle), so each edge
+        // appears once and self-loops never. Reading every adjacency entry once builds them.
+        let mut start = Vec::with_capacity(n + 1);
+        let mut forward: Vec<Handle> = Vec::with_capacity(state.edge_count);
+        for h in 0..n as Handle {
+            start.push(forward.len());
+            let adj = state.out(h);
+            stats.scanned_edges += adj.len() as u64;
+            forward.extend(adj.iter().map(|a| a.node).filter(|&x| higher(h, x)));
+        }
+        start.push(forward.len());
+        let fwd = |h: Handle| &forward[start[h as usize]..start[h as usize + 1]];
         let mut count = vec![0u64; n];
         let mut stamp = vec![u32::MAX; n];
         let mut total = 0u64;
+        // Each triangle u < v < x is found once, from u: x is a forward neighbor of both u and
+        // v. Only forward lists are intersected, at most √(2m) entries each.
         for (u, _) in state.nodes.iter() {
             let u = u as Handle;
-            let adj = state.out(u);
-            stats.scanned_edges += adj.len() as u64;
-            for a in adj {
-                if higher(u, a.node) {
-                    stamp[a.node as usize] = u;
-                }
+            for &v in fwd(u) {
+                stamp[v as usize] = u;
             }
-            for a in adj {
-                let v = a.node;
-                if !higher(u, v) {
-                    continue;
-                }
-                let next = state.out(v);
+            for &v in fwd(u) {
+                let next = fwd(v);
                 stats.scanned_edges += next.len() as u64;
-                for b in next {
-                    let x = b.node;
-                    if higher(v, x) && stamp[x as usize] == u {
+                for &x in next {
+                    if stamp[x as usize] == u {
                         count[u as usize] += 1;
                         count[v as usize] += 1;
                         count[x as usize] += 1;
