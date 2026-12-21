@@ -252,6 +252,32 @@ capacity decreases) are repaired too. Weights are ignored except by `max_flow`, 
 capacities (an undirected edge carries flow either way). See
 [semantics](semantics.md#analytics-indexes) for the exact rules and rebuild conditions.
 
+## Static algorithms: `chronograph.algorithms` and `chronograph.generators`
+
+`chronograph.algorithms` holds more than 300 NetworkX-style functions that take a snapshot first
+and node IDs as `str`; `chronograph.generators` builds classic, named and seeded random graphs.
+The [algorithm library](library.md) page lists every function with its method and cost.
+
+```python
+from chronograph import algorithms as alg
+from chronograph import generators as gen
+
+kite = gen.krackhardt_kite_graph()
+assert alg.shortest_path_length(kite, "0", "9") == 4
+assert alg.shortest_path_length(kite, "0", "9", weighted=False) == 4
+ranks = alg.personalized_pagerank(kite, {"0": 1.0})
+assert max(ranks, key=ranks.get) == "0"
+first, second = alg.kernighan_lin_bisection(kite, seed=1)
+assert sorted(first + second) == sorted(kite.nodes())
+ring = alg.relabel_nodes(gen.cycle_graph(4), lambda v: f"r{v}")      # graphs come back as snapshots
+assert ring.nodes() == ["r0", "r1", "r2", "r3"] and ring.parent_id is None
+try:
+    alg.diameter(cg.from_edges([("a", "b"), ("c", "d")], directed=False))
+    raise AssertionError("expected NotConnectedError")
+except cg.NotConnectedError as exc:
+    assert isinstance(exc, ValueError)
+```
+
 ## Persistence and interoperability
 
 ```python
@@ -300,6 +326,8 @@ matching built-in exception:
 | `NotAcyclicError` | `ValueError` | cycle in `topological_sort` | `.cycle` |
 | `SnapshotFormatError` | `ValueError` | invalid serialized data | |
 | `MergeConflictError` | `ValueError` | conflicting change set or merge | `.conflicts` |
+| `NotConnectedError` | `ValueError` | an algorithm-library measure that needs a connected (strongly connected) graph | |
+| `ConvergenceError` | `RuntimeError` | an iteration of the algorithm library that misses its tolerance within `max_iter` | `.iterations` |
 | `LimitExceededError` | `OverflowError` | weight above `2**64 - 1`, distance or size overflow, too many IDs | |
 
 Wrong argument types raise the built-in `TypeError`. A failed call never changes anything.

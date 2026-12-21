@@ -21,6 +21,27 @@ for the sources and for what was deferred or rejected.
 
 ### Added
 
+- **Algorithm library** ([docs/library.md](docs/library.md); [decisions 38–41](docs/decisions.md)):
+  `chronograph.algorithms` (Rust `chronograph_core::algorithms`) adds more than 300 static
+  algorithms in the spirit of NetworkX on any snapshot — traversal, shortest paths (A*, Yen,
+  Floyd–Warshall, Voronoi cells), distance measures, components, centralities, clustering, link
+  prediction, assortativity, DAGs and d-separation, cycles and Euler paths, spanning trees and
+  arborescences, Steiner trees, matchings (blossom), bipartite graphs and assignment, cliques,
+  coloring, covers, k-cores and trusses, densest subgraphs, flows, cuts and connectivity,
+  communities (Louvain, Leiden, greedy modularity, label propagation, k-clique, Girvan–Newman,
+  Kernighan–Lin), isomorphism and Weisfeiler–Lehman hashing, spectral measures and resistance
+  distances, triadic census and structural holes, node classification, personalized PageRank,
+  DeepWalk and node2vec walks, approximate personalized PageRank and PageRank-Nibble, chordal
+  graphs and tree decompositions, traveling salesman tours, Hamiltonian paths, tournaments,
+  feedback arc sets, Tutte and chromatic polynomials, HyperANF, planarity with embeddings and
+  Kuratowski subgraphs, layouts, graph operators and products, degree-preserving rewiring and
+  small-world coefficients. Results are deterministic (ID order, ties by ID, explicit seeds) and
+  are checked against NetworkX's pure-Python implementations, brute force and exact linear
+  algebra. `chronograph.generators` adds 40 classic, named and seeded random graphs.
+- **`NotConnectedError`** (`InvalidValueError`, `ValueError`) for measures that need a connected
+  graph and **`ConvergenceError`** (`ChronographError`, `RuntimeError`, `.iterations`) for
+  iterations that miss their tolerance.
+- **`shortest_path(..., weighted=False)`** counts hops.
 - **Strongly connected components index** (`StrongComponents`, Python `strong_components`):
   persistent, maintained across versions with the ordered searches of Pearce–Kelly / Haeupler et
   al. (topological label intervals, label pooling) for insertions and bounded bypass searches plus

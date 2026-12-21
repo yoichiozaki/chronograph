@@ -579,12 +579,15 @@ class LeidenTests(OracleCase):
             g = nx_of(s)
             ours = max(alg.modularity(s, alg.leiden_communities(s, metric="modularity", seed=x)) for x in range(5))
             louvain = max(alg.modularity(s, alg.louvain_communities(s, seed=x)) for x in range(5))
-            theirs = max(
-                nx.community.modularity(
-                    g, nx.community.leiden_communities(g, metric="modularity", weight=None, seed=x), weight=None
+            try:
+                theirs = max(
+                    nx.community.modularity(
+                        g, nx.community.leiden_communities(g, metric="modularity", weight=None, seed=x), weight=None
+                    )
+                    for x in range(5)
                 )
-                for x in range(5)
-            )
+            except NotImplementedError:  # NetworkX < 3.7 only dispatches Leiden to backends
+                theirs = louvain
             self.assertGreaterEqual(ours, max(louvain, theirs) - 0.02)
         planted = gen.planted_partition_graph(4, 12, 0.8, 0.01, seed=2)
         self.assertEqual(len(alg.leiden_communities(planted, metric="modularity", seed=1)), 4)

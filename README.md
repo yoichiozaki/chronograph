@@ -49,7 +49,7 @@ assert live.at(outage.commit("closure, again")).mode == "incremental"
 | Versions | `Graph` is a mutable workspace; `commit()` returns an immutable `Snapshot`; `Snapshot.branch()` starts an independent workspace in O(1). History, ancestry and common-ancestor queries. |
 | Diffs and merges | `diff(a, b)` between any two versions of a lineage (net added/removed nodes and edges and weight changes); three-way `merge(ours, theirs)` and `Graph.apply_diff` (cherry-pick, revert) with every conflict reported and nothing changed on failure; change-set algebra (`inverse`, checked composition `then`), `diff_by_content` across lineages, SHA-256 `content_digest`, per-node and per-edge histories. |
 | Incremental indexes | Persistent shortest paths (`sssp`, from a source or, reversed, to a target), connectivity (undirected or weak), strongly connected components with exact reachability, triangle counts and clustering, core numbers (k-cores) and maximum flow with the canonical minimum cut, all moving to descendant versions with `at()`. The default *conservative* policy updates incrementally on insertions (and cost decreases) and rebuilds otherwise; the *dynamic* policy also repairs removals. Results always equal a fresh build; `stats` record the work and every rebuild reason. |
-| Algorithms | BFS, iterative DFS, single-pair shortest paths, strongly connected components, lexicographically smallest topological order (with a cycle witness), unique minimum spanning forest, bridges, articulation points, dominator trees, PageRank and label propagation (LDBC Graphalytics definitions). All results are deterministic. |
+| Algorithm library | [`chronograph.algorithms`](docs/library.md): more than 300 static algorithms in the spirit of NetworkX on any snapshot — paths, distances, components, centralities, clustering, communities (Louvain, Leiden, label propagation, ...), matchings, flows and cuts, cliques, coloring, isomorphism and Weisfeiler–Lehman hashing, spectral measures, planarity, chordal graphs and tree decompositions, traveling salesman tours, random walks and personalized PageRank, layouts, operators — plus [`chronograph.generators`](docs/library.md#generators) (40 classic, named and seeded random graphs). Deterministic (ties by ID, explicit seeds) and checked against NetworkX's pure-Python implementations, brute force and exact linear algebra. |
 | Persistence and interop | Canonical, versioned, checksummed [snapshot format](docs/format.md); atomic `save`/`load`; pickling; `from_edges`, `from_networkx`, `to_networkx`. |
 | Python | Typed (`py.typed`, stubs verified with `mypy.stubtest`), exception classes that also subclass the built-ins, GIL released during native work, thread-safe workspaces; CPython 3.11–3.15 and free-threaded 3.14t/3.15t. |
 | Rust | `chronograph-core` crate: the same API plus `IncrementalAlgorithm` / `Index` to add your own versioned algorithms without touching storage. |
@@ -62,8 +62,9 @@ supply network against 2,000 simulated disasters (one branch each), replays two 
 changes and plans investments with three-way merges —
 [interactive page](https://yoichiozaki.github.io/chronograph/demo/resilience/).
 
-Read next: [Python API](docs/python-api.md) · [recipes](docs/recipes.md) ·
-[semantics](docs/semantics.md) · [algorithms and complexity](docs/algorithms.md) ·
+Read next: [Python API](docs/python-api.md) · [algorithm library](docs/library.md) ·
+[recipes](docs/recipes.md) · [semantics](docs/semantics.md) ·
+[algorithms and complexity](docs/algorithms.md) ·
 [snapshot format](docs/format.md) · [extension API](docs/extension.md) ·
 [performance](docs/performance.md) · [research survey](docs/research.md) ·
 [verification](docs/verification.md) ·
@@ -201,10 +202,11 @@ disconnected terminals).
 
 ## Non-goals
 
-Property bags, parallel edges, negative or floating weights, all-pairs queries, distributed
-storage, multi-process transactions, time windows, arbitrary historical corrections, approximate
-or incremental PageRank (PageRank is a deterministic batch computation), randomized community
-detection, temporal (time-respecting) paths, graph query languages, GPU, GUI and WASM. The
+Property bags, parallel edges, negative or floating weights, distributed storage, multi-process
+transactions, time windows, arbitrary historical corrections, incremental versions of the
+[algorithm library](docs/library.md) (it recomputes on one snapshot per call; only the indexes
+above follow versions), temporal (time-respecting) paths, graph query languages, GPU, GUI and
+WASM. The
 [research survey](docs/research.md) explains what was deferred and why. Version IDs are opaque and process-local;
 persistence stores snapshot content, not lineages. See the [FAQ](docs/faq.md) for support limits.
 

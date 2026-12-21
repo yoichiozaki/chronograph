@@ -34,6 +34,13 @@ class Documentation(unittest.TestCase):
         for page in ("README.md", "python-api.md", "recipes.md"):
             self.assertGreater(counts.get(page, 0), 1, counts)
 
+    def test_library_page_lists_every_function(self) -> None:
+        from chronograph import algorithms, generators
+
+        text = (ROOT / "docs" / "library.md").read_text(encoding="utf-8")
+        missing = [name for name in [*algorithms.__all__, *generators.__all__] if f"`{name}`" not in text]
+        self.assertEqual(missing, [])
+
     def test_python_blocks_run(self) -> None:
         for path in PAGES:
             found = blocks(path)

@@ -385,6 +385,8 @@ built-in exception in parentheses, so code written against the built-ins keeps w
 | Invalid serialized data | `InvalidFormat` | `SnapshotFormatError` (`ValueError`) |
 | Conflicting change set or merge | `MergeConflict(conflicts)` | `MergeConflictError` (`ValueError`; `.conflicts`) |
 | Unknown `policy` / `direction` value | (enums) | `InvalidValueError` (`ValueError`) |
+| Algorithm-library measure on a disconnected graph | `NotConnected` | `NotConnectedError` (`InvalidValueError`, `ValueError`) |
+| Iteration without convergence | `NoConvergence(iterations)` | `ConvergenceError` (`RuntimeError`; `.iterations`) |
 | Distance or size overflow | `Overflow` | `LimitExceededError` (`OverflowError`) |
 | More than 2³² − 1 distinct IDs in a lineage | `CapacityExceeded` | `LimitExceededError` (`OverflowError`) |
 | Error from a user algorithm | `Algorithm` | (Rust only) |
@@ -403,6 +405,18 @@ not-found and invalid-value classes. Exceptions pickle and keep their details in
   serialization) run with the interpreter detached, after taking owned references to their data.
 - On free-threaded CPython (3.14t, 3.15t) the extension runs without the GIL; the guarantees above
   are unchanged and tested under contention.
+
+## Algorithm library cache
+
+The [algorithm library](library.md) runs on a compressed adjacency view of a snapshot: node `i` is
+the `i`-th ID in UTF-8 byte order and every neighbor list is sorted the same way, which is what
+makes its tie-breaking deterministic. The view is built on the first library call on a snapshot
+(`O(n log n + m)` time; about `24(n + m)` bytes: 12 per adjacency entry, of which an undirected
+edge and a directed arc each have two, and about 24 per node), stored in the snapshot and shared
+by every later call and thread; it is never rebuilt, because a snapshot never changes, and it is
+freed with the snapshot. `copy.copy` and `copy.deepcopy` of a snapshot share it; a new version
+(even `branch().commit()` without edits) and a deserialized snapshot build their own, and
+serialization never stores it.
 
 ## Memory retention
 

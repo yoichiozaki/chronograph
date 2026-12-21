@@ -192,3 +192,28 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     for a conflict that needs both packages in one environment. Rejected as well: `chronograph-vg`
     on crates.io, a more uniform brand that would rename the Rust crate (`chronograph_core` in every
     Rust example, the API documentation URL and the extension example) for little gain.
+38. **A static algorithm library beside the indexes.** The owner asked for the static algorithms
+    of a NetworkX-like library (the catalogue of nimnet) as a standard library. They live in a
+    separate module that computes on one snapshot, not in the versioned API: a snapshot never
+    changes, so each algorithm runs on a compressed adjacency view in ID order, built on first use
+    (`O(n log n + m)`) and cached in the snapshot. Index order equals ID order, so the determinism
+    policy (ties by ID) costs no string comparisons. Rejected: running every algorithm over the
+    persistent trie (pointer chasing; a fresh Dijkstra there is already 1.5× slower than over
+    arrays) and copying the graph per call (the cache amortizes it).
+39. **NetworkX as oracle and parity target.** Names, parameters and definitions follow NetworkX;
+    where its pure-Python implementation is deterministic the results are identical and the tests
+    compare them exactly (Weisfeiler–Lehman hashes, planar embeddings, Kuratowski subgraphs,
+    Kernighan–Lin, label propagation, triadic census, PageRank). Where NetworkX depends on hash or
+    insertion order, randomness, NumPy, or has a bug, the library fixes a deterministic rule and
+    [docs/library.md](library.md#deliberate-differences-from-networkx) lists the difference.
+    Path-based functions use weights by default, strength-based ones do not; seeds default to 0
+    and drive the library's own SplitMix64 generator.
+40. **Exact exponential algorithms are bounded.** Hamiltonian paths (22 nodes), Held–Karp tours
+    (16), exact treewidth and exact feedback arc sets (20 per component) raise `InvalidValueError`
+    beyond their limit instead of running for hours or exhausting memory; heuristics with
+    polynomial cost cover larger graphs.
+41. **Non-goals revisited.** "All-pairs queries" and "randomized community detection" were
+    non-goals of the incremental layer. The static library now offers all-pairs shortest paths and
+    seeded (reproducible) Louvain, Leiden and label propagation; none of them is maintained
+    incrementally, and incremental versions remain out of scope.
+
