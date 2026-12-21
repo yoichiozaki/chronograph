@@ -35,8 +35,9 @@
 //! Otherwise, and when a node of a multi-node component is removed, `C` is recomputed with
 //! Tarjan's algorithm restricted to its members; the pieces receive consecutive sub-intervals
 //! of `C`'s label interval in topological order, so the order of the whole graph stays valid.
-//! Recomputing components that hold more than half of the nodes, an exhausted label interval or
-//! a search over budget rebuilds with a recorded reason.
+//! Recomputing components that hold more than half of the target's live nodes (not of its
+//! handle bound), an exhausted label interval or a search over budget rebuilds with a recorded
+//! reason.
 //!
 //! Partitions are unique, so every incremental result equals a fresh build: the same
 //! components, counts, acyclicity and reachability answers. Labels are internal.
@@ -336,7 +337,10 @@ impl Cx<'_> {
             .iter()
             .map(|&r| u64::from(root_entry(&self.old.dsu, r).size))
             .sum();
-        if size as usize > self.state.bound / 2 {
+        // Compare with the nodes of the target version, not the handle bound: handles of other
+        // branches and of removed nodes leave holes that must not change the decision.
+        let nodes = self.state.node_count();
+        if size as usize > nodes / 2 {
             return Ok(Some(format!(
                 "removals split strongly connected components holding {size} nodes (more than \
                  half of the graph)"

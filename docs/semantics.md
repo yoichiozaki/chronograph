@@ -418,7 +418,8 @@ fresh build's and are not exposed.
   one inside a component triggers a bounded bidirectional search for a bypass, and the component is
   recomputed locally if none exists. The index rebuilds with a reason when the ordered searches of
   inserted arcs or the bypass searches of one update exceed a quarter of the graph, when the
-  recomputed components hold more than half of the nodes, or when a component's label interval is
+  recomputed components hold more than half of the target version's nodes (live nodes, whatever
+  IDs other branches or removed nodes left behind), or when a component's label interval is
   exhausted.
 - **`Triangles`** (undirected graphs): `triangle_count`, `triangles(node)`, `node_triangles()`,
   `clustering(node)` = `2t / (d (d - 1))` with `d` the number of neighbors other than the node

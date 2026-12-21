@@ -325,7 +325,8 @@ has one, `C` is still strongly connected, because any path through a removed arc
 Otherwise (and when a member node is removed) Tarjan's algorithm runs on `C`'s surviving members
 only; the pieces, in topological order, receive consecutive sub-intervals of `C`'s interval, so
 arcs between pieces and to the rest of the graph stay ordered. Recomputing components that hold
-more than half of the nodes, or an interval too small to split, rebuilds with a reason.
+more than half of the target's live nodes, or an interval too small to split, rebuilds with a
+reason.
 `reaches(u, v)` answers `false` in `O(log n)` when `label(u's component) > label(v's)`, and
 otherwise searches forward from `u` through components whose labels lie between the two.
 
