@@ -322,10 +322,8 @@ MUTATIONS = [
     Mutation(
         "a WebAssembly commit keeps the edits before a failing one",
         WASM_API,
-        '                let mut g = self.snapshot(a, "parent")?.branch();\n'
-        '                edit(&mut g, a.opt("edits"))?;',
-        '                let mut g = self.snapshot(a, "parent")?.branch();\n'
-        '                let _ = edit(&mut g, a.opt("edits"));',
+        '                let edits = a.opt("edits");\n                edit(&mut g, edits)?;',
+        '                let edits = a.opt("edits");\n                let _ = edit(&mut g, edits);',
         "tests::edits_apply_all_or_nothing",
         package="chronograph-wasm",
         target="lib",
@@ -374,7 +372,10 @@ CAMPAIGN_MUTANT = 1  # skipped decrease propagation
 def copy_sources(dest: Path) -> None:
     for name in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml"):
         shutil.copy2(ROOT / name, dest / name)
-    shutil.copytree(ROOT / "crates", dest / "crates", ignore=shutil.ignore_patterns("target", "__pycache__"))
+    ignore = shutil.ignore_patterns("target", "__pycache__")
+    shutil.copytree(ROOT / "crates", dest / "crates", ignore=ignore)
+    # The WebAssembly tests compare the protocol's argument names with the Python stubs.
+    shutil.copytree(ROOT / "python", dest / "python", ignore=ignore)
 
 
 def failed(output: str, test: str) -> bool:

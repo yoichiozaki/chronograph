@@ -113,18 +113,19 @@ lists the remaining limits and their reasons.
   nothing, and handles are never reused. `site/playground/chronograph.js` is a dependency-free
   ES-module wrapper, and the **Playground** on the documentation site is a browser application
   built on it: stage edits and commit, branch and merge on a commit graph, scrub through
-  history, diff overlays, queries, any algorithm with visualizations, a live incremental index
-  log, node and edge histories, and `.cgs` download and upload. Tested natively (protocol tests
-  in `cargo test`) and on the real module under Node.js (`tests/wasm/smoke.mjs`) in a new CI job;
-  the Pages workflow builds the module.
+  history, diff overlays, queries, the WebAssembly build's algorithms with visualizations, a live
+  incremental index log, node and edge histories, and `.cgs` download and upload. Tested natively
+  (protocol tests in `cargo test`) and on the real module under Node.js (`tests/wasm/smoke.mjs`)
+  in a new CI job; the Pages workflow builds the module.
 - **GPU kernels** ([docs/gpu.md](docs/gpu.md); [decision 57](docs/decisions.md)): the
   `chronograph-gpu` crate (a separate Cargo workspace) runs WGSL compute shaders through wgpu on
   Vulkan, DirectX 12 and Metal devices and on software Vulkan: `Gpu::upload(&snapshot)` copies
   the adjacency once, and `GpuGraph::bfs_levels`, `shortest_path_lengths` (exact; 32-bit bound
-  checked), `connected_components` (exact) and `pagerank` (`f32`) return the CPU functions'
-  values and order. Tested against the CPU library on random graphs (Vulkan and DirectX 12 on an
-  NVIDIA GTX 1650; Mesa lavapipe in a new CI job); the `gpu_bench` example measured 7.3–26×
-  speedups on a 1,000,000-node, 5,000,000-arc graph and no gain on small graphs.
+  checked), `connected_components` (exact) and `pagerank` (`f32` scores with exact 64-bit
+  fixed-point sums) return the CPU functions' values and order. Tested against the CPU library on
+  random graphs (Vulkan and DirectX 12 on an NVIDIA GTX 1650; Mesa lavapipe in a new CI job); the
+  `gpu_bench` example, which checks every run against the CPU, measured 2.6–17× speedups on a
+  1,000,000-node, 5,000,000-arc graph and 0.98–2.3× on a 20,000-node graph.
 - Rust: `algorithms::compressed_adjacency(&snapshot)` (`CompressedAdjacency`) exposes the
   cached CSR arrays the library runs on (IDs, offsets, targets, weights, incoming rows).
 - **Replication between machines over HTTP** ([semantics](docs/semantics.md#replication-over-http),
@@ -164,6 +165,12 @@ lists the remaining limits and their reasons.
   (#159). A version holds at most 2³² − 2 live nodes, the most a snapshot can store (#184).
   Snapshots and change sets with null parallel-edge attributes, which only an earlier bug could
   produce, are rejected (#17).
+- WebAssembly protocol: argument names follow the Python API everywhere
+  (`single_source_shortest_path_length` takes `node`, `havel_hakimi_graph` takes
+  `degree_sequence`) (#44); `transitive_closure` is not reflexive by default, as in Python (#40);
+  `create` rejects unknown options (#41); `release` checks every handle before releasing any
+  (#43); every operation that returns a snapshot accepts `"digest": false` to skip the content
+  digest (#53).
 
 ### Fixed
 
@@ -188,6 +195,23 @@ that fails without it.
   rule for multigraphs and the decoding order (#108), the scope of `ChronographError` and the
   complete error table (#109), the stability page for 0.4 (#107), commit and history costs (#196);
   tests: the directed diff history (#71) and a format-version-2 corruption sweep (#133).
+- **WebAssembly.** Integers outside JavaScript's safe range travel as exact `$int` tags (#28),
+  integral floats stay floats when a diff is replayed (#29), `$map` escapes are unwrapped in every
+  dictionary position (#30), and unsigned radius and cutoff arguments accept values above
+  `i128::MAX` (#42); commits without edits reuse their parent's digest (#53).
+- **Playground and site.** Timestamps, weights and distances stay exact (`BigInt`) in forms,
+  overlays and tables (#112, #113, #124); results are drawn only on the version that produced
+  them (#115); edge keys cannot collide whatever the node IDs contain (#151); attribute edits
+  target the selected element even when IDs contain arrows (#153); branching from an operator
+  result (#114), reopening released results (#125) and comparing unrelated branches (#168) work;
+  the Resilience Lab's hazard filters update the selection, map and URL together (#152); the site
+  build refuses missing or stale inputs (#245) and ships the license and third-party notices of
+  the published JavaScript and WebAssembly (#248); the Playground introduction describes the
+  WebAssembly build's algorithms (#255).
+- **GPU.** PageRank sums incoming contributions in 64-bit fixed point, so high-indegree vertices
+  are as accurate as the others (#88); `gpu_bench` rejects impossible sizes (#89) and fails when a
+  timed run disagrees with the CPU (#90); without an adapter the GPU tests report themselves as
+  ignored instead of passed (#87).
 
 ## 0.3.0 — unreleased
 
