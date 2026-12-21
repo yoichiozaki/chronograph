@@ -1014,6 +1014,42 @@ class Failures(RepoTest):
             root.branch().commit("child", timestamp=1)
         self.assertNotIsInstance(caught.exception, cg.SnapshotFormatError)
 
+    def test_membership_checks_release_the_interpreter(self) -> None:
+        repo = self.repo()
+        ids = [repo.store(s) for s in history(6, commits=3)]
+        self.assertIn(ids[-1], repo)
+        self.assertNotIn("f" * 64, repo)
+        self.assertNotIn("not an id", repo)
+        self.assertNotIn(42, repo)
+        if not getattr(sys, "_is_gil_enabled", lambda: True)():
+            self.skipTest("no GIL to release")
+        # With a long switch interval, a thread waiting for the GIL runs only when the checking
+        # thread releases it, which the file-system lookup inside `in` does.
+        progress = [0]
+        stop = threading.Event()
+
+        def count() -> None:
+            while not stop.is_set():
+                progress[0] += 1
+                time.sleep(0)
+
+        interval = sys.getswitchinterval()
+        sys.setswitchinterval(10.0)
+        counter = threading.Thread(target=count)
+        counter.start()
+        try:
+            time.sleep(0.05)
+            before = progress[0]
+            for _ in range(2000):
+                for commit_id in ids:
+                    _ = commit_id in repo
+            during = progress[0] - before
+        finally:
+            stop.set()
+            sys.setswitchinterval(interval)
+            counter.join()
+        self.assertGreater(during, 0)
+
     def test_paths_locks_and_timeouts(self) -> None:
         with self.assertRaises(cg.RepositoryError) as caught:
             cg.Repository(self.root / "missing")

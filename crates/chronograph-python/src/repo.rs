@@ -182,15 +182,17 @@ impl PyRepository {
         self.lock_timeout
     }
 
-    /// Whether commit ``commit_id`` (and therefore its whole history) is stored.
-    fn __contains__(&self, commit_id: &Bound<'_, PyAny>) -> PyResult<bool> {
+    /// Whether commit ``commit_id`` (and therefore its whole history) is stored. The lookup runs
+    /// with the interpreter detached.
+    fn __contains__(&self, py: Python<'_>, commit_id: &Bound<'_, PyAny>) -> PyResult<bool> {
         let Ok(id) = commit_id.cast::<PyString>() else {
             return Ok(false);
         };
-        Ok(match id.to_str()?.parse::<core::CommitId>() {
-            Ok(id) => self.inner.contains(id),
-            Err(_) => false,
-        })
+        let Ok(id) = id.to_str()?.parse::<core::CommitId>() else {
+            return Ok(false);
+        };
+        let repo = &self.inner;
+        Ok(py.detach(move || repo.contains(id)))
     }
 
     /// Stores every commit of ``snapshot``'s history that is not stored yet (ancestors first)
