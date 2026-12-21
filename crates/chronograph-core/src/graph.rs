@@ -1571,6 +1571,8 @@ impl Graph {
             delta,
             timestamp,
             time,
+            bound: self.state.bound,
+            weight_bound: self.state.weight_bound,
             commit_id: OnceLock::new(),
         });
         self.parent = Some(meta.clone());
@@ -1685,6 +1687,9 @@ impl Snapshot {
                 .as_ref()
                 .expect("the target version is an ancestor");
         }
+        // Undoing restores the content; the bounds are those the version had when committed.
+        g.state.bound = target.bound;
+        g.state.weight_bound = target.weight_bound;
         Snapshot {
             inner: Arc::new(SnapshotInner {
                 lineage,

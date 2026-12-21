@@ -160,6 +160,11 @@ pub(crate) struct VersionMeta {
     /// Effective time: the timestamp of this commit or of its nearest timestamped ancestor.
     /// Never decreases from a parent to a child.
     pub(crate) time: Option<i64>,
+    /// The storage bounds of this version's graph state (`GraphState::bound` and
+    /// `weight_bound` when it was committed), restored when the version is rebuilt from a
+    /// descendant so that later versions' high-water marks do not leak into it.
+    pub(crate) bound: usize,
+    pub(crate) weight_bound: u64,
     /// Content-addressed commit ID (see `repo`), computed on first request.
     pub(crate) commit_id: std::sync::OnceLock<[u8; 32]>,
 }

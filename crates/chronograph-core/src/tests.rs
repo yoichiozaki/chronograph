@@ -375,6 +375,53 @@ fn node_batches_report_the_first_invalid_id_in_input_order() {
 }
 
 #[test]
+fn rebuilt_ancestors_keep_their_own_storage_bounds() {
+    let bounds = |s: &Snapshot| (s.state().bound, s.state().weight_bound);
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b", "c"]).unwrap();
+    g.add_edges([("a", "b", 1), ("b", "c", 1), ("c", "a", 1)])
+        .unwrap();
+    let base = g.commit_at("base", 10).unwrap();
+    g.remove_edge("c", "a").unwrap();
+    let split = g.commit_at("split", 20).unwrap();
+    g.add_nodes((0..10).map(|i| i.to_string())).unwrap();
+    let extra = g.commit_at("extra", 30).unwrap();
+    // A net-zero commit that still raises both high-water marks.
+    g.add_node("temp").unwrap();
+    g.add_edge("a", "temp", u64::MAX).unwrap();
+    g.remove_node("temp").unwrap();
+    let tip = g.commit_at("net zero", 40).unwrap();
+    assert!(tip.meta().delta.nodes.is_empty() && tip.meta().delta.edges.is_empty());
+    assert_eq!(
+        [bounds(&split), bounds(&extra), bounds(&tip)],
+        [(3, 1), (13, 1), (14, u64::MAX)]
+    );
+    let rebuilt = [
+        (tip.parent().unwrap(), &extra),
+        (tip.ancestor(split.version_id()).unwrap(), &split),
+        (tip.as_of(25).unwrap(), &split),
+        (extra.parent().unwrap(), &split),
+    ];
+    for (copy, original) in &rebuilt {
+        assert!(copy.same_version(original));
+        assert_eq!(bounds(copy), bounds(original));
+        assert_eq!(copy.to_bytes(), original.to_bytes());
+        assert_eq!(copy.content_digest(), original.content_digest());
+    }
+    // So an index takes the same decisions for every handle of one version.
+    let index = StrongComponents::build_with(&base, UpdatePolicy::Dynamic).unwrap();
+    let moved = index.at(&split).unwrap();
+    for (copy, _) in &rebuilt[1..] {
+        let other = index.at(copy).unwrap();
+        assert_eq!(
+            (other.mode(), &other.stats().reason),
+            (moved.mode(), &moved.stats().reason)
+        );
+        assert_eq!(other.components(), moved.components());
+    }
+}
+
+#[test]
 fn undirected_edges_are_stored_once_logically_and_self_loops_count_once() {
     let mut g = Graph::undirected();
     g.add_nodes(["a", "b", "c"]).unwrap();
