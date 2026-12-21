@@ -4,8 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use chronograph_core::algorithms::asyn_lpa_communities;
 use chronograph_core::algorithms::generators::cycle_graph;
+use chronograph_core::algorithms::{asyn_lpa_communities, kernighan_lin_bisection};
 use chronograph_core::{Error, Graph, Snapshot};
 
 /// Deterministic test randomness (independent of the library's generator).
@@ -87,6 +87,65 @@ fn asynchronous_label_propagation_reports_an_exhausted_budget() {
                 assert_eq!(members.len(), s.node_count());
                 assert!(locally_stable(&s, &groups, weighted), "seed {seed}");
             }
+        }
+    }
+}
+
+/// The exact weight of the edges between `side` and the other nodes.
+fn cut(s: &Snapshot, side: &[Arc<str>]) -> u128 {
+    let side: BTreeSet<&str> = side.iter().map(|v| &**v).collect();
+    s.edges()
+        .iter()
+        .filter(|(u, v, _)| side.contains(&**u) != side.contains(&**v))
+        .map(|&(_, _, w)| u128::from(w))
+        .sum()
+}
+
+/// Weights near 2^54 differ by less than a float's resolution: rounded gains once accepted a
+/// swap that raised the exact cut from 2^54 to 2^54 + 1.
+#[test]
+fn kernighan_lin_never_raises_the_exact_cut() {
+    let h = 1u64 << 54;
+    let mut g = Graph::undirected();
+    g.add_nodes(["a", "b", "c", "d", "e", "f"]).unwrap();
+    g.add_edges([
+        ("a", "b", h + 1),
+        ("a", "e", h),
+        ("b", "c", 1),
+        ("d", "e", h - 1),
+    ])
+    .unwrap();
+    let s = g.commit("near 2^54");
+    let start: Vec<Arc<str>> = ["a", "b", "c"].iter().map(|&v| Arc::from(v)).collect();
+    let (first, second) = kernighan_lin_bisection(&s, Some(&["a", "b", "c"]), 1, 0, true).unwrap();
+    assert_eq!(cut(&s, &first), u128::from(h));
+    assert_eq!((first.clone(), second.len()), (start, 3));
+    let mut rng = Lcg(5);
+    for seed in 0..40 {
+        let n = 8;
+        let names: Vec<String> = (0..n).map(|i| format!("v{i}")).collect();
+        let mut g = Graph::undirected();
+        g.add_nodes(names.iter().map(String::as_str)).unwrap();
+        for i in 0..n {
+            for j in i + 1..n {
+                if rng.below(2) == 0 {
+                    let w = match rng.below(3) {
+                        0 => 1,
+                        1 => h + rng.below(3),
+                        _ => (1 << 62) - rng.below(3),
+                    };
+                    g.add_edge(&names[i], &names[j], w).unwrap();
+                }
+            }
+        }
+        let s = g.commit("mixed");
+        let side: Vec<&str> = names[..n / 2].iter().map(String::as_str).collect();
+        let before = cut(&s, &side.iter().map(|&v| Arc::from(v)).collect::<Vec<_>>());
+        for max_iter in [1, 2, 10] {
+            let (first, second) =
+                kernighan_lin_bisection(&s, Some(&side), max_iter, seed, true).unwrap();
+            assert_eq!(first.len() + second.len(), n);
+            assert!(cut(&s, &first) <= before, "seed {seed}");
         }
     }
 }

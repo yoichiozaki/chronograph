@@ -269,6 +269,32 @@ class CommunityTests(OracleCase):
             self.assertEqual(sorted(first + second), nodes)
             self.assertEqual(len(first), len(nodes) // 2)
 
+    def test_kernighan_lin_gains_are_exact_for_large_weights(self) -> None:
+        # Weights around 2**54 differ by less than a float's resolution; NetworkX adds Python
+        # ints exactly and so must the gains.
+        h = 2**54
+        s = cg.from_edges(
+            [("a", "b", h + 1), ("a", "e", h), ("b", "c", 1), ("d", "e", h - 1)], nodes="abcdef", directed=False
+        )
+        got = alg.kernighan_lin_bisection(s, (list("abc"), list("def")), weighted=True, max_iter=1)
+        self.assertEqual(got, (["a", "b", "c"], ["d", "e", "f"]))
+        rng = random.Random(9)
+        for _ in range(20):
+            nodes = [f"v{i}" for i in range(8)]
+            edges = [
+                (u, v, rng.choice([1, h, h + 1, h + 2, 2**62 - 1]))
+                for u, v in itertools.combinations(nodes, 2)
+                if rng.random() < 0.5
+            ]
+            s = cg.from_edges(edges, nodes=nodes, directed=False)
+            a, b = nodes[:4], nodes[4:]
+            for max_iter in (1, 10):
+                got = alg.kernighan_lin_bisection(s, (a, b), weighted=True, max_iter=max_iter)
+                want = nx.community.kernighan_lin_bisection(
+                    nx_of(s), (set(a), set(b)), weight="weight", max_iter=max_iter
+                )
+                self.assertEqual(sorted(map(sorted, got)), sorted(map(sorted, want)))
+
     def test_seeded_methods_return_valid_reproducible_partitions(self) -> None:
         for s in self.graphs():
             nodes = sorted(s.nodes())

@@ -12,7 +12,7 @@ use std::sync::Arc;
 use super::cliques::{maximal_cliques_of, simple_adj};
 use super::frozen::Frozen;
 use super::rng::Rng;
-use super::{Halves, TotalF64, require_undirected, to_groups};
+use super::{Halves, require_undirected, to_groups};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
@@ -908,10 +908,11 @@ pub fn girvan_newman(snapshot: &Snapshot, levels: usize, weighted: bool) -> Resu
 }
 
 /// NetworkX's `BinaryHeap`: a min-heap of `(value, insertion count, key)` with lazy deletion,
-/// where an entry is current while its key maps to an equal value.
+/// where an entry is current while its key maps to an equal value. Values are exact integers
+/// (the gains of integer weights), as Python's are.
 struct LazyHeap {
-    heap: BinaryHeap<std::cmp::Reverse<(TotalF64, u64, usize)>>,
-    value: Vec<Option<f64>>,
+    heap: BinaryHeap<std::cmp::Reverse<(i128, u64, usize)>>,
+    value: Vec<Option<i128>>,
     len: usize,
     count: u64,
 }
@@ -926,22 +927,19 @@ impl LazyHeap {
         }
     }
 
-    fn insert(&mut self, key: usize, value: f64, allow_increase: bool) {
-        // Integer-valued costs: -0.0 must order equal to 0.0, as Python's 0 does.
-        let value = value + 0.0;
+    fn insert(&mut self, key: usize, value: i128, allow_increase: bool) {
         match self.value[key] {
             Some(old) if !(value < old || (allow_increase && value > old)) => return,
             Some(_) => {}
             None => self.len += 1,
         }
         self.value[key] = Some(value);
-        self.heap
-            .push(std::cmp::Reverse((TotalF64(value), self.count, key)));
+        self.heap.push(std::cmp::Reverse((value, self.count, key)));
         self.count += 1;
     }
 
-    fn pop(&mut self) -> Option<(usize, f64)> {
-        while let Some(std::cmp::Reverse((TotalF64(value), _, key))) = self.heap.pop() {
+    fn pop(&mut self) -> Option<(usize, i128)> {
+        while let Some(std::cmp::Reverse((value, _, key))) = self.heap.pop() {
             if self.value[key] == Some(value) {
                 self.value[key] = None;
                 self.len -= 1;
@@ -956,8 +954,10 @@ impl LazyHeap {
 /// a random balanced half drawn from `seed`), each pass tentatively moves the unlocked node of
 /// best gain from the second half, then the one from the first half (ties to the node queued
 /// first, as NetworkX's heap does), and applies the best prefix of these swaps if it lowers
-/// the cut weight, for at most `max_iter` passes. Self-loops count as internal edges.
-/// Undirected graphs only; returns the first half (grown from `side`) and the second, sorted.
+/// the cut weight, for at most `max_iter` passes. Gains are exact integers (`i128`), so a pass
+/// never accepts a prefix that does not lower the exact cut weight. Self-loops count as internal
+/// edges. Undirected graphs only; returns the first half (grown from `side`) and the second,
+/// sorted.
 pub fn kernighan_lin_bisection(
     snapshot: &Snapshot,
     side: Option<&[&str]>,
@@ -984,12 +984,12 @@ pub fn kernighan_lin_bisection(
             }
         }
     }
-    let nbrs: Vec<Vec<(usize, f64)>> = (0..n)
+    let nbrs: Vec<Vec<(usize, i128)>> = (0..n)
         .map(|v| {
             g.out(v)
                 .iter()
                 .zip(g.out_w(v))
-                .map(|(&u, &x)| (u as usize, w(weighted, x)))
+                .map(|(&u, &x)| (u as usize, if weighted { i128::from(x) } else { 1 }))
                 .collect()
         })
         .collect();
@@ -997,7 +997,7 @@ pub fn kernighan_lin_bisection(
         // heaps[s] holds the unlocked nodes of side s keyed by minus their gain.
         let mut heaps = [LazyHeap::new(n), LazyHeap::new(n)];
         for u in 0..n {
-            let cost: f64 = nbrs[u]
+            let cost: i128 = nbrs[u]
                 .iter()
                 .map(|&(v, x)| if first[v] { x } else { -x })
                 .sum();
@@ -1012,12 +1012,12 @@ pub fn kernighan_lin_bisection(
                 let s = usize::from(first[nbr]);
                 let x = if first[nbr] == first[node] { -x } else { x };
                 if let Some(old) = heaps[s].value[nbr] {
-                    heaps[s].insert(nbr, old + 2.0 * x, true);
+                    heaps[s].insert(nbr, old + 2 * x, true);
                 }
             }
         };
-        let mut total = 0.0;
-        let mut best = (f64::INFINITY, 0usize);
+        let mut total: i128 = 0;
+        let mut best = (i128::MAX, 0usize);
         let mut swaps: Vec<(usize, usize)> = Vec::new();
         while heaps[0].len > 0 && heaps[1].len > 0 {
             let Some((u, cu)) = heaps[0].pop() else { break };
@@ -1030,7 +1030,7 @@ pub fn kernighan_lin_bisection(
                 best = (total, swaps.len());
             }
         }
-        if swaps.is_empty() || best.0 >= 0.0 {
+        if swaps.is_empty() || best.0 >= 0 {
             break;
         }
         for &(u, v) in &swaps[..best.1] {
