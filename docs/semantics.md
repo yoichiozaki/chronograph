@@ -674,17 +674,21 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
 
 ## Errors
 
-Every error raised for an invalid operation is a `ChronographError` and also an instance of the
-built-in exception in parentheses, so code written against the built-ins keeps working.
+Every error Chronograph reports for an invalid operation, that is every core error in the table
+below, is a `ChronographError` and also an instance of the built-in exception in parentheses, so
+code written against the built-ins keeps working. Two kinds of exceptions are not
+`ChronographError`s: arguments of the wrong type raise the built-in `TypeError` (the first rows),
+and exceptions raised by your own code that Chronograph runs (an iterable being consumed, the
+function of `local_index`, the `edit` function of `Repository.update`) propagate unchanged.
 
 | Situation | Rust `Error` | Python |
 |---|---|---|
 | Non-`str` ID, `bool` or non-`int` weight, wrong tuple shape | (type system) | `TypeError` (built-in) |
 | Unsupported attribute value or non-`str` attribute key | (type system) | `TypeError` (built-in) |
-| Empty node ID | `EmptyNodeId` | `InvalidNodeIdError` (`ValueError`) |
+| Empty node ID where a node is created or named by a change set (lookups treat `""` as an unknown ID) | `EmptyNodeId` | `InvalidNodeIdError` (`ValueError`) |
 | Negative weight | (type system: `u64`) | `InvalidWeightError` (`ValueError`) |
 | Weight above `2**64 - 1`, attribute integer outside 64 bits | (type system) | `LimitExceededError` (`OverflowError`) |
-| Null attribute, attribute value nested more than 32 levels | `InvalidArgument` | `InvalidValueError` (`ValueError`) |
+| Null attribute, attribute value nested more than 32 levels, other invalid argument values (for example a decreasing timestamp or a parameter outside its range) | `InvalidArgument` | `InvalidValueError` (`ValueError`) |
 | Existing node / edge | `NodeExists`, `EdgeExists` | `NodeExistsError`, `EdgeExistsError` (`ValueError`; `.node` / `.edge`) |
 | Existing parallel edge key | `ParallelEdgeExists { u, v, key }` | `ParallelEdgeExistsError` (`EdgeExistsError`; `.edge`, `.key`) |
 | Duplicate inside a batch | `DuplicateNode`, `DuplicateEdge`, `DuplicateAttribute` | `DuplicateNodeError`, `DuplicateEdgeError`, `DuplicateAttributeError` (`ValueError`) |
@@ -693,13 +697,15 @@ built-in exception in parentheses, so code written against the built-ins keeps w
 | Removing an attribute that is not set | `AttributeNotFound` | `AttributeNotFoundError` (`KeyError`; `.node` or `.edge`, `.key`) |
 | Unrelated lineages, `at` to an ancestor or sibling | `UnrelatedLineage`, `NotDescendant` | `LineageError` (`ValueError`) |
 | `at` to a version without the root | `SourceMissing` | `SourceMissingError` (`ValueError`; `.node`) |
+| `MaxFlow.at` to a version without the sink | `SinkMissing` | `SinkMissingError` (`ValueError`; `.node`) |
 | `Paths.diff` with another root or direction | `SourceMismatch`, `DirectionMismatch` | `IndexMismatchError` (`ValueError`) |
-| Operation for the other graph kind | `RequiresUndirected`, `RequiresDirected`, `RequiresSimpleGraph`, `RequiresMultigraph` | `GraphKindError` (`ValueError`) |
+| Operation for the other graph kind, or two graphs of different kinds compared (`diff_by_content`) | `RequiresUndirected`, `RequiresDirected`, `RequiresSimpleGraph`, `RequiresMultigraph`, `DirectednessMismatch` | `GraphKindError` (`ValueError`) |
 | Directed cycle in `topological_sort` | `NotAcyclic { cycle }` | `NotAcyclicError` (`ValueError`; `.cycle`) |
 | Cycle of negative cost under real-valued costs | `NegativeCycle(cycle)` | `NegativeCycleError` (`ValueError`; `.cycle`) |
 | Invalid serialized data, corrupted repository object or ref | `InvalidFormat` | `SnapshotFormatError` (`ValueError`) |
 | Malformed [query](query.md) text | `QuerySyntax { message, position }` | `QuerySyntaxError` (`ValueError`; `.position`) |
 | Conflicting change set or merge | `MergeConflict(conflicts)` | `MergeConflictError` (`ValueError`; `.conflicts`) |
+| Change sets that do not compose (`Diff.then`) | `IncompatibleDiffs` | `InvalidValueError` (`ValueError`) |
 | Commit that does not apply during `rebase` or `amend` | `ReplayConflict { version, conflicts }` | `ReplayConflictError` (`MergeConflictError`; `.version_id`, `.conflicts`) |
 | Path that is not a repository, file-system failure, unreachable remote, wrong token | `Io { path, message }` | `RepositoryError` (`OSError`) |
 | Ref lock held longer than `lock_timeout` | `Locked(path)` | `RepositoryLockedError` (`RepositoryError`, `TimeoutError`) |
