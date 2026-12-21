@@ -31,9 +31,10 @@
 //!
 //! A self-loop returns the fraction `s = d·loops/out` of what is pushed, so a node is pushed in
 //! closed form: `r/(1 − s)` moves to `x`. Other cycles only lose a factor `d` per round, which is
-//! hopeless when `d` is very close to 1; a run fails with `NoConvergence` as soon as the rounding
-//! errors alone exceed half the tolerance, when the decay of `Σ|r|` over the last epoch predicts
-//! more than four times the pushes left, or after `2²⁰` rounds' worth of pushes.
+//! hopeless when `d` is very close to 1; a run stops as soon as the rounding errors alone exceed
+//! half the tolerance, when the decay of `Σ|r|` over the last epoch predicts more than four times
+//! the pushes left, or after `2²⁰` rounds' worth of pushes. A build then fails with
+//! `NoConvergence`; an update rebuilds (`stats().reason` says why) and fails only if that does.
 //!
 //! # Local measures
 //!
@@ -84,12 +85,15 @@ fn sorted_values<T: Clone>(snapshot: &Snapshot, values: &PVec<Option<T>>) -> Vec
 }
 
 /// Statistics of one [`PageRankIndex`] build or update.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 #[non_exhaustive]
 pub struct PageRankStats {
+    /// Why the update rebuilt (`None` otherwise): a version without nodes, or why the
+    /// incremental attempt stopped.
+    pub reason: Option<String>,
     /// Nodes whose arcs, existence or residual changed directly.
     pub touched_nodes: usize,
-    /// Push operations.
+    /// Push operations, including those of an incremental attempt abandoned for a rebuild.
     pub pushes: u64,
     /// Whether a cleanup pass recomputed the residual and pushed every node.
     pub cleanup: bool,
@@ -101,6 +105,34 @@ const ROUNDING: f64 = f64::EPSILON;
 
 /// How many cleanups one build or update may run before giving up.
 const CLEANUPS: usize = 3;
+
+/// Why a build or update stopped before certifying its tolerance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stop {
+    /// More pushes than the work limit allows.
+    Limit,
+    /// The decay of the residual predicted more than four times the pushes left.
+    Stalled,
+    /// The rounding errors alone exceeded half the tolerance, even right after recomputing the
+    /// residual.
+    Rounding,
+    /// The uniform part of the residual could not be folded in (a factor that is not positive).
+    Fold,
+}
+
+impl Stop {
+    /// The rebuild reason when an update stops this way.
+    fn reason(self) -> &'static str {
+        match self {
+            Stop::Limit => "the update exceeded its limit of pushes",
+            Stop::Stalled => {
+                "the residual decayed too slowly to converge within the limit of pushes"
+            }
+            Stop::Rounding => "the rounding errors exceeded half the tolerance",
+            Stop::Fold => "the uniform part of the residual could not be folded in",
+        }
+    }
+}
 
 /// `a + b` and its exact rounding error: `a + b = sum + error` exactly (Knuth's TwoSum).
 fn two_sum(a: f64, b: f64) -> (f64, f64) {
@@ -274,7 +306,7 @@ pub struct PageRankIndex {
     snapshot: Snapshot,
     damping: f64,
     tolerance: f64,
-    estimate: Estimate,
+    estimate: Arc<Estimate>,
     mode: UpdateMode,
     stats: PageRankStats,
 }
@@ -402,16 +434,16 @@ impl<'s> Push<'s> {
     /// Pushes the `initial` nodes (and whatever they activate) until every residual this call
     /// touched is at most the threshold for `tolerance · strictness`, folding the uniform part
     /// of the residual in by rescaling. `Ok(false)` if it stopped early because the rounding
-    /// errors alone exceed half of `tolerance`; `NoConvergence` once the pushes exceed `limit`,
-    /// or as soon as the decay of the residual over the last epoch (as many pushes as the graph
-    /// has nodes and edges) predicts more than four times the pushes left.
+    /// errors alone exceed half of `tolerance`; [`Stop::Limit`] once the pushes exceed `limit`,
+    /// [`Stop::Stalled`] as soon as the decay of the residual over the last epoch (as many
+    /// pushes as the graph has nodes and edges) predicts more than four times the pushes left.
     fn run(
         &mut self,
         initial: impl IntoIterator<Item = Handle>,
         tolerance: f64,
         strictness: f64,
         limit: u64,
-    ) -> Result<bool> {
+    ) -> std::result::Result<bool, Stop> {
         let snapshot = self.snapshot;
         let state = snapshot.state();
         let d = self.d;
@@ -442,7 +474,7 @@ impl<'s> Push<'s> {
                 }
                 self.pushes += 1;
                 if self.pushes > limit {
-                    return Err(Error::NoConvergence(self.pushes.min(u32::MAX as u64) as u32));
+                    return Err(Stop::Limit);
                 }
                 if self.pushes - epoch_start.0 >= epoch {
                     let now = self.est.absolute.value();
@@ -455,8 +487,7 @@ impl<'s> Push<'s> {
                             f64::INFINITY
                         };
                         if needed > 4.0 * (limit - self.pushes) as f64 {
-                            let pushes = self.pushes.min(u32::MAX as u64) as u32;
-                            return Err(Error::NoConvergence(pushes));
+                            return Err(Stop::Stalled);
                         }
                     }
                     epoch_start = (self.pushes, now);
@@ -504,9 +535,7 @@ impl<'s> Push<'s> {
             let est = &mut self.est;
             let c = est.scale * (est.mass.value() + est.residual.value() / (1.0 - d));
             if !(c.is_finite() && c > 0.0) {
-                return Err(Error::InvalidArgument(
-                    "the PageRank update cannot fold the uniform residual in".into(),
-                ));
+                return Err(Stop::Fold);
             }
             est.scale /= c;
             // Rescaling grows the residuals by the same factor; recheck the touched nodes.
@@ -525,9 +554,14 @@ impl<'s> Push<'s> {
     /// Pushes `initial` below the threshold; while the certificate then exceeds `tolerance`,
     /// cleans up (recomputes the residual from the scores and pushes every node with a
     /// stricter threshold), at most [`CLEANUPS`] times. Returns whether a cleanup ran;
-    /// `NoConvergence` when even right after recomputing the residual the rounding errors of
+    /// [`Stop::Rounding`] when even right after recomputing the residual the rounding errors of
     /// the pushes alone exceed half the tolerance (damping too close to 1 for it).
-    fn settle(&mut self, initial: Vec<Handle>, tolerance: f64, limit: u64) -> Result<bool> {
+    fn settle(
+        &mut self,
+        initial: Vec<Handle>,
+        tolerance: f64,
+        limit: u64,
+    ) -> std::result::Result<bool, Stop> {
         if self.run(initial, tolerance, 1.0, limit)? && self.certificate() <= tolerance {
             return Ok(false);
         }
@@ -543,7 +577,7 @@ impl<'s> Push<'s> {
             }
             strictness /= 4.0;
         }
-        Err(Error::NoConvergence(self.pushes.min(u32::MAX as u64) as u32))
+        Err(Stop::Rounding)
     }
 }
 
@@ -568,7 +602,7 @@ impl PageRankIndex {
             snapshot: snapshot.clone(),
             damping,
             tolerance,
-            estimate: Estimate::new(),
+            estimate: Arc::new(Estimate::new()),
             mode: UpdateMode::Build,
             stats: PageRankStats::default(),
         };
@@ -588,14 +622,17 @@ impl PageRankIndex {
         }
         push.recompute(&all);
         let limit = push_limit(snapshot, damping, tolerance);
-        push.settle(all, tolerance, limit)?;
+        if push.settle(all, tolerance, limit).is_err() {
+            return Err(Error::NoConvergence(push.pushes.min(u32::MAX as u64) as u32));
+        }
         index.finish(push, n, true);
         Ok(index)
     }
 
     fn finish(&mut self, push: Push<'_>, touched: usize, cleanup: bool) {
-        self.estimate = push.est;
+        self.estimate = Arc::new(push.est);
         self.stats = PageRankStats {
+            reason: None,
             touched_nodes: touched,
             pushes: push.pushes,
             cleanup,
@@ -604,31 +641,40 @@ impl PageRankIndex {
 
     /// The index for `target`, any version of the same lineage (`UnrelatedLineage` otherwise):
     /// updated incrementally from the changes between the two versions (mode `Incremental`), or
-    /// rebuilt (mode `Rebuild`) when a version has no nodes or the update would not converge.
+    /// rebuilt (mode `Rebuild`, with a reason) when a version has no nodes or the update stops
+    /// before certifying the tolerance; the pushes of that attempt count in the rebuild's stats.
     pub fn at(&self, target: &Snapshot) -> Result<PageRankIndex> {
         if self.snapshot.same_version(target) {
             return Ok(self.clone());
         }
         let changes = diff(&self.snapshot, target)?;
         let (old, new) = (&self.snapshot, target);
-        let (n, n2) = (old.node_count(), new.node_count());
-        if n == 0 || n2 == 0 {
-            let mut rebuilt = PageRankIndex::build(target, self.damping, self.tolerance)?;
-            rebuilt.mode = UpdateMode::Rebuild;
-            return Ok(rebuilt);
+        if old.node_count() == 0 {
+            return self.rebuild(target, "the previous version has no nodes", 0);
+        }
+        if new.node_count() == 0 {
+            return self.rebuild(target, "the target version has no nodes", 0);
         }
         match self.update(&changes, target) {
             Ok(index) => Ok(index),
-            Err(Error::NoConvergence(_) | Error::InvalidArgument(_)) => {
-                let mut rebuilt = PageRankIndex::build(target, self.damping, self.tolerance)?;
-                rebuilt.mode = UpdateMode::Rebuild;
-                Ok(rebuilt)
-            }
-            Err(e) => Err(e),
+            Err((stop, pushes)) => self.rebuild(target, stop.reason(), pushes),
         }
     }
 
-    fn update(&self, changes: &GraphDiff, target: &Snapshot) -> Result<PageRankIndex> {
+    fn rebuild(&self, target: &Snapshot, reason: &str, pushes: u64) -> Result<PageRankIndex> {
+        let mut rebuilt = PageRankIndex::build(target, self.damping, self.tolerance)?;
+        rebuilt.mode = UpdateMode::Rebuild;
+        rebuilt.stats.reason = Some(reason.to_string());
+        rebuilt.stats.pushes += pushes;
+        Ok(rebuilt)
+    }
+
+    /// The incremental update, or why it stopped and the pushes it took.
+    fn update(
+        &self,
+        changes: &GraphDiff,
+        target: &Snapshot,
+    ) -> std::result::Result<PageRankIndex, (Stop, u64)> {
         let (old, new) = (&self.snapshot, target);
         let d = self.damping;
         let n = old.node_count() as f64;
@@ -636,7 +682,7 @@ impl PageRankIndex {
         let mut push = Push {
             snapshot: new,
             d,
-            est: self.estimate.clone(),
+            est: Estimate::clone(&self.estimate),
             pushes: 0,
             copies: CopyStats::default(),
         };
@@ -742,12 +788,14 @@ impl PageRankIndex {
         }
         let touched = rows.len() + added.len() + removed.len();
         let limit = push_limit(new, d, self.tolerance);
-        let cleanup = push.settle(queue, self.tolerance, limit)?;
+        let cleanup = push
+            .settle(queue, self.tolerance, limit)
+            .map_err(|stop| (stop, push.pushes))?;
         let mut index = PageRankIndex {
             snapshot: new.clone(),
             damping: d,
             tolerance: self.tolerance,
-            estimate: Estimate::new(),
+            estimate: Arc::new(Estimate::new()),
             mode: UpdateMode::Incremental,
             stats: PageRankStats::default(),
         };
@@ -798,7 +846,7 @@ impl PageRankIndex {
 
     /// Work done by the last build or update.
     pub fn stats(&self) -> PageRankStats {
-        self.stats
+        self.stats.clone()
     }
 }
 

@@ -409,7 +409,7 @@ assert moved.value("e") == 2 and moved.stats["seeds"] == 3                # e, a
 
 | Function | Returns | Members |
 |---|---|---|
-| `pagerank_index(s, *, damping=0.85, tolerance=1e-6)` | `PageRankIndex` | `at(target)`, `score(node)`, `scores()`, `error_bound`, `damping`, `tolerance`, `mode`, `stats` (`touched_nodes`, `pushes`, `cleanup`), `version_id`, `snapshot` |
+| `pagerank_index(s, *, damping=0.85, tolerance=1e-6)` | `PageRankIndex` | `at(target)`, `score(node)`, `scores()`, `error_bound`, `damping`, `tolerance`, `mode`, `stats` (`reason`, `touched_nodes`, `pushes`, `cleanup`), `version_id`, `snapshot` |
 | `local_index(s, function, *, radius=1)` | `LocalIndex` | `at(target)`, `value(node)`, `values()`, `radius`, `function`, `mode`, `stats` (`seeds`, `recomputed`, `removed`), `version_id`, `snapshot` |
 
 Both move to any version of the lineage (ancestors and siblings included).

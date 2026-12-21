@@ -357,6 +357,57 @@ fn pagerank_results_depend_only_on_the_versions() {
     assert!(seen.windows(2).all(|w| w[0] == w[1]));
 }
 
+#[test]
+fn pagerank_rebuilds_report_their_reason_and_work() {
+    let reason = |i: &PageRankIndex| (i.mode(), i.stats().reason);
+    let mut g = Graph::directed();
+    let empty = g.commit("empty");
+    g.add_nodes(["a", "b"]).unwrap();
+    g.add_edge("a", "b", 1).unwrap();
+    let pair = g.commit("pair");
+    g.add_edge("b", "a", 1).unwrap();
+    let cycle = g.commit("cycle");
+    let built = PageRankIndex::build(&pair, 0.85, 1e-6).unwrap();
+    assert_eq!(reason(&built), (UpdateMode::Build, None));
+    let moved = built.at(&cycle).unwrap();
+    assert_eq!(reason(&moved), (UpdateMode::Incremental, None));
+    // Versions without nodes.
+    let grown = PageRankIndex::build(&empty, 0.85, 1e-6)
+        .unwrap()
+        .at(&pair)
+        .unwrap();
+    let previous = Some("the previous version has no nodes".to_string());
+    assert_eq!(reason(&grown), (UpdateMode::Rebuild, previous));
+    assert_eq!(grown.stats().pushes, built.stats().pushes);
+    let emptied = built.at(&empty).unwrap();
+    let target = Some("the target version has no nodes".to_string());
+    assert_eq!(reason(&emptied), (UpdateMode::Rebuild, target));
+    assert_eq!(emptied.stats().pushes, 0);
+    // An abandoned attempt: at damping 1 − 2⁻⁴⁰ the thirds carried over from three isolated
+    // nodes give shares whose rounding, amplified by 1/(1 − d), exceeds the tolerance even
+    // after recomputing the residual; a build on the target starts from exact halves.
+    let damping = 1.0 - 2f64.powi(-40);
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b", "c"]).unwrap();
+    let three = g.commit("three");
+    g.remove_node("c").unwrap();
+    g.add_edges([("a", "b", 1), ("b", "b", 1)]).unwrap();
+    let looped = g.commit("looped");
+    let moved = PageRankIndex::build(&three, damping, 1e-6)
+        .unwrap()
+        .at(&looped)
+        .unwrap();
+    let fresh = PageRankIndex::build(&looped, damping, 1e-6).unwrap();
+    let rounding = Some("the rounding errors exceeded half the tolerance".to_string());
+    assert_eq!(reason(&moved), (UpdateMode::Rebuild, rounding));
+    assert!(
+        moved.stats().pushes > fresh.stats().pushes,
+        "{:?}",
+        moved.stats()
+    );
+    assert_eq!(moved.scores(), fresh.scores());
+}
+
 /// Average degree of the neighbors (direction ignored) and the sum of their "w" attributes.
 fn neighborhood(s: &Snapshot, node: &str) -> Result<Value, Error> {
     let mut seen: Vec<String> = s

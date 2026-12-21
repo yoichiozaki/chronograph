@@ -524,6 +524,7 @@ class FlowStats(TypedDict):
 
 class PageRankIndexStats(TypedDict):
     mode: Mode
+    reason: str | None
     touched_nodes: int
     pushes: int
     cleanup: bool

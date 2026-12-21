@@ -65,12 +65,13 @@ impl PyPageRankIndex {
         self.inner.mode().as_str()
     }
 
-    /// ``{"mode", "touched_nodes", "pushes", "cleanup"}`` of the last build or update.
+    /// ``{"mode", "reason", "touched_nodes", "pushes", "cleanup"}`` of the last build or update.
     #[getter]
     fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let s = self.inner.stats();
         let out = PyDict::new(py);
         out.set_item("mode", self.inner.mode().as_str())?;
+        out.set_item("reason", s.reason.as_deref())?;
         out.set_item("touched_nodes", s.touched_nodes)?;
         out.set_item("pushes", s.pushes)?;
         out.set_item("cleanup", s.cleanup)?;

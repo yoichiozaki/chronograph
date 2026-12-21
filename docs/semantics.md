@@ -465,13 +465,18 @@ fresh build's and are not exposed.
   30,000-node graph at tolerance `1e-4`, adding one node with an arc took 2,711 pushes against
   344,264 for the build (measured with
   `cargo run --release -p chronograph-core --example pagerank_updates`). `damping` must lie in
-  `[0, 1)` and `tolerance` be positive; a version without nodes rebuilds (`mode == "rebuild"`).
-  The residual of a cycle shrinks only by a factor `damping` per round, so a damping factor very
-  close to 1 cannot always be certified: when the rounding errors alone exceed half the
-  tolerance, when the decay observed over the last pass predicts more than four times the
-  remaining work, or after about a million rounds of pushes over the graph (`2²⁰`), building or
-  moving the index raises `ConvergenceError` (`NoConvergence`) promptly instead of running for
-  hours.
+  `[0, 1)` and `tolerance` be positive. The residual of a cycle shrinks only by a factor
+  `damping` per round, so a damping factor very close to 1 cannot always be certified: an update
+  stops when the rounding errors alone exceed half the tolerance, when the decay observed over
+  the last pass predicts more than four times the remaining work, or after about a million
+  rounds of pushes over the graph (`2²⁰`). `at(target)` then rebuilds (`mode == "rebuild"`), as
+  it does when either version has no nodes, and `stats["reason"]` names the cause (`"the
+  previous version has no nodes"`, `"the target version has no nodes"`, `"the update exceeded
+  its limit of pushes"`, `"the residual decayed too slowly to converge within the limit of
+  pushes"`, `"the rounding errors exceeded half the tolerance"` or `"the uniform part of the
+  residual could not be folded in"`); `stats["pushes"]` then counts the abandoned attempt too.
+  A build that stops this way raises `ConvergenceError` (`NoConvergence`) promptly instead of
+  running for hours.
 - `local_index(s, function, *, radius=1)` stores `function(snapshot, node)` for every node. The
   function must depend only on the graph within `radius` hops of the node, ignoring direction
   (nodes, edges, weights and attributes there). `at(target)` calls it again only for the nodes
@@ -506,6 +511,7 @@ graphs in the test suite).
 | `inserted_edges`, `removed_edges`, `changed_triangles`, `changed_nodes` | Triangles: edges processed, triangles created or destroyed, nodes whose count changed. |
 | `candidates`, `promoted`, `demoted`, `relabeled_nodes` | Core numbers: nodes that became candidates for a higher core number, core numbers raised and lowered by one, k-order positions reassigned. |
 | `phases`, `augmenting_paths`, `repaired_pairs`, `reused_cut` | Max flow: Dinic phases (including the one proving maximality), augmenting and rerouting paths, node pairs whose flow exceeded a reduced capacity, whether the previous cut was reused. |
+| `touched_nodes`, `pushes`, `cleanup` | PageRank index: nodes whose arcs, existence or residual changed directly, push operations (including those of an update abandoned for a rebuild), whether a cleanup recomputed the residual and pushed every node. |
 
 ## Persistence
 
