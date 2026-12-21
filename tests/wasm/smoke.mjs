@@ -241,6 +241,20 @@ check("layouts and operators", () => {
   assert.equal(ego.nodes, 4);
 });
 
+check("create() reports unknown options instead of ignoring them", () => {
+  const before = cg.call("handles").snapshots;
+  for (const options of [{ directd: false }, { edit: [{ op: "add_node", id: "a" }] }, { directed: false, mesage: "x" }]) {
+    assert.throws(() => cg.create(options), (e) => e.name === "RequestError" && e.message.startsWith("unknown field request."), JSON.stringify(options));
+  }
+  assert.equal(cg.call("handles").snapshots, before, "a rejected create allocates nothing");
+  assert.throws(() => cg.call("create", { op: "commit" }), TypeError);
+  const plain = cg.create();
+  assert.deepEqual([plain.directed, plain.multigraph, plain.message, plain.nodes, plain.timestamp], [true, false, "", 0, null]);
+  const full = cg.create({ directed: false, multigraph: true, message: "m", timestamp: 5, edits: [{ op: "add_node", id: "a" }], unused: undefined });
+  assert.deepEqual([full.directed, full.multigraph, full.message, full.nodes, full.timestamp], [false, true, "m", 1, 5]);
+  cg.release([plain.snapshot, full.snapshot]);
+});
+
 check("malformed requests never break the instance", () => {
   assert.throws(() => cg.call("no_such_op"), (e) => e.name === "RequestError");
   assert.throws(() => cg.call("info", { snapshot: 99999 }), (e) => e.name === "HandleError");

@@ -144,6 +144,9 @@ export class Chronograph {
 
   /** Sends one request and returns its decoded result, or throws ChronographError. */
   call(op, fields = {}) {
+    if (fields !== null && Object.hasOwn(fields, "op")) {
+      throw new TypeError(`the fields of a request must not contain "op" (the operation is ${JSON.stringify(op)})`);
+    }
     const bytes = this.#encoder.encode(JSON.stringify(encode({ ...fields, op })));
     const wasm = this.#exports;
     const input = wasm.cg_input(bytes.length) >>> 0;
@@ -159,8 +162,10 @@ export class Chronograph {
   version() {
     return this.call("version");
   }
-  create({ directed = true, multigraph = false, edits = [], message = "", timestamp } = {}) {
-    return this.call("create", { directed, multigraph, edits, message, timestamp });
+  /** `create(options)` sends `options` unchanged, so that a misspelled field is reported like
+   * any unknown field; omitted fields take the protocol's defaults. */
+  create(options = {}) {
+    return this.call("create", options);
   }
   commit(parent, edits = [], message = "", timestamp) {
     return this.call("commit", { parent, edits, message, timestamp });
