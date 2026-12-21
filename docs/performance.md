@@ -853,8 +853,11 @@ method per process, 1 warm-up + 5 measured processes, rotated order. Every proce
 first 10 scenarios per cohort with a NetworkX recomputation on all vertices outside the timed
 blocks (0 mismatches). NetworkX returns distances only, while B and C also keep predecessors for
 path witnesses. On the standard profile NetworkX runs only the first 10 scenarios per cohort; the
-matched comparison uses exactly those scenarios for all three methods (each run's report prints
-it).
+matched comparison uses exactly those scenarios for all three methods, paired by repetition and
+scenario (each run's report prints it). The report refuses any comparison unless every expected
+process (warm-ups included) exists and succeeded, measured the run's plan with the declared
+scenario limits and verified its first scenarios without a mismatch, and no stale process files
+are present; the three runs quoted below pass these checks.
 
 | Profile | Cohort | B (fresh index) | C (incremental) | D (NetworkX) | D/B | D/C |
 |---|---|---|---|---|---|---|
