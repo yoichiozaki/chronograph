@@ -827,6 +827,51 @@ class Failures(RepoTest):
             with self.subTest(timeout=bad), self.assertRaises(cg.InvalidValueError):
                 cg.Repository(repo.path, lock_timeout=bad)
 
+    def test_relative_paths_are_resolved_once(self) -> None:
+        tips = {}
+        for name in ("a", "b"):
+            g = cg.Graph()
+            g.add_node(f"in-{name}")
+            tips[name] = self.repo(f"{name}/repo").publish("main", g.commit(name), base=None).commit_id
+        # The working directory is process-wide: change it in a child process only.
+        script = textwrap.dedent(
+            """
+            import os
+            import pickle
+            import sys
+            import chronograph as cg
+
+            first = os.getcwd()
+            repo = cg.Repository("repo")
+            assert repo.path.is_absolute() and str(repo.path) == os.path.join(first, "repo"), repo.path
+            main = repo.get_ref("main")
+            os.chdir(sys.argv[1])
+            assert repo.refs() == {"main": main}
+            g = repo.checkout("main").branch()
+            g.add_node("published")
+            published = repo.publish("main", g.commit("from the child"), base=main).commit_id
+            copy = pickle.loads(pickle.dumps(repo))
+            assert copy.path == repo.path and copy.get_ref("main") == published
+            with repo.serve() as server:
+                assert cg.RemoteRepository(server.url).refs() == {"main": published}
+            assert cg.Repository("repo").get_ref("main") != published
+            print(published)
+            """
+        )
+        child = subprocess.run(
+            [sys.executable, "-I", "-c", script, str(self.root / "b")],
+            cwd=self.root / "a",
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        self.assertEqual(child.returncode, 0, child.stderr)
+        published = child.stdout.strip()
+        self.assertEqual(cg.Repository(self.root / "a" / "repo").get_ref("main"), published)
+        self.assertTrue(cg.Repository(self.root / "a" / "repo").checkout("main").has_node("published"))
+        self.assertEqual(cg.Repository(self.root / "b" / "repo").get_ref("main"), tips["b"])
+
     def test_pickle_and_repr(self) -> None:
         repo = self.repo(lock_timeout=2.5)
         again = pickle.loads(pickle.dumps(repo))

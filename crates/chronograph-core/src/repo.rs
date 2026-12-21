@@ -458,6 +458,11 @@ fn parent_dir(path: &Path) -> &Path {
     }
 }
 
+/// `path` made absolute against the current directory (without resolving links).
+fn absolute(path: &Path) -> Result<PathBuf> {
+    std::path::absolute(path).map_err(|e| io_error(path, e))
+}
+
 /// Makes the entries of directory `dir` (files and directories created, renamed or removed in
 /// it) durable. On POSIX the directory is synced and a failure is an error, so that no write is
 /// reported as done before it would survive a crash. Elsewhere (Windows) the standard library
@@ -601,8 +606,10 @@ impl fmt::Debug for Repository {
 
 impl Repository {
     /// Creates a repository at `path` (and missing parent directories), or opens the one there.
+    /// A relative `path` is resolved against the current directory now (see
+    /// [`Repository::path`]).
     pub fn init(path: impl AsRef<Path>) -> Result<Repository> {
-        let root = path.as_ref().to_path_buf();
+        let root = absolute(path.as_ref())?;
         for dir in [root.join("objects"), root.join("refs")] {
             create_dirs(&dir)?;
         }
@@ -613,9 +620,10 @@ impl Repository {
         Repository::open(root)
     }
 
-    /// Opens an existing repository; `Io` if `path` is not one.
+    /// Opens an existing repository; `Io` if `path` is not one. A relative `path` is resolved
+    /// against the current directory now (see [`Repository::path`]).
     pub fn open(path: impl AsRef<Path>) -> Result<Repository> {
-        let root = path.as_ref().to_path_buf();
+        let root = absolute(path.as_ref())?;
         let marker = root.join(MARKER);
         match fs::read_to_string(&marker) {
             Ok(text) if text == MARKER_TEXT => Ok(Repository {
@@ -641,7 +649,9 @@ impl Repository {
         self
     }
 
-    /// The repository directory.
+    /// The repository directory, always absolute: a relative path given to [`Repository::init`]
+    /// or [`Repository::open`] is resolved against the current directory when the handle is
+    /// created, so a later change of the working directory does not move the handle.
     pub fn path(&self) -> &Path {
         &self.root
     }

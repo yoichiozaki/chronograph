@@ -568,6 +568,69 @@ fn one_handle_keeps_one_lineage_per_history() {
     }
 }
 
+/// Run in a child process (the working directory is process-wide): a handle opened with a
+/// relative path keeps addressing that repository after the working directory changes.
+#[test]
+fn relative_paths_are_resolved_when_a_handle_is_created() {
+    const CHILD: &str = "CHRONOGRAPH_TEST_CWD_CHILD";
+    let name = "relative_paths_are_resolved_when_a_handle_is_created";
+    if let Ok(other) = std::env::var(CHILD) {
+        let first = std::env::current_dir().unwrap();
+        let opened = Repository::open("repo").unwrap();
+        let created = Repository::init("repo").unwrap();
+        assert_eq!(opened.path(), first.join("repo"));
+        assert_eq!(created.path(), first.join("repo"));
+        let main = opened.get_ref("main").unwrap();
+        std::env::set_current_dir(&other).unwrap();
+        for repo in [&opened, &created] {
+            assert_eq!(repo.path(), first.join("repo"));
+            assert_eq!(repo.get_ref("main").unwrap(), main);
+            assert_eq!(repo.refs().unwrap().len(), 1);
+        }
+        let tip = opened.checkout("main").unwrap();
+        let mut w = tip.branch();
+        w.add_node("published").unwrap();
+        opened
+            .publish("main", &w.commit("from the child"), main)
+            .unwrap();
+        // A handle opened now addresses the directory of the new working directory.
+        assert_eq!(
+            Repository::open("repo").unwrap().get_ref("main").unwrap(),
+            {
+                Repository::open(std::path::Path::new(&other).join("repo"))
+                    .unwrap()
+                    .get_ref("main")
+                    .unwrap()
+            }
+        );
+        return;
+    }
+    let tmp = TempDir::new("cwd");
+    let (a, b) = (tmp.path("a"), tmp.path("b"));
+    let mut tips = Vec::new();
+    for (dir, node) in [(&a, "in-a"), (&b, "in-b")] {
+        let repo = Repository::init(dir.join("repo")).unwrap();
+        let mut g = Graph::directed();
+        g.add_node(node).unwrap();
+        tips.push(repo.publish("main", &g.commit(node), None).unwrap());
+    }
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([name, "--exact", "--test-threads=1", "--nocapture"])
+        .env(CHILD, &b)
+        .current_dir(&a)
+        .status()
+        .unwrap();
+    assert!(status.success(), "the child process failed");
+    let in_a = Repository::open(a.join("repo"))
+        .unwrap()
+        .checkout("main")
+        .unwrap();
+    assert!(in_a.has_node("in-a") && in_a.has_node("published"));
+    let in_b = Repository::open(b.join("repo")).unwrap();
+    assert_eq!(in_b.get_ref("main").unwrap(), Some(tips[1].commit_id()));
+    assert!(!in_b.checkout("main").unwrap().has_node("published"));
+}
+
 #[test]
 fn head_is_the_clean_workspace_version() {
     let mut g = Graph::directed();

@@ -522,7 +522,10 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   difference anywhere in the history changes the ID. Version IDs stay process-local. A merge
   commit's only parent is `ours`: its ID covers the merged changes, not the history of `theirs`.
 - `Repository.init(path)` creates a repository (or opens the one at `path`); `Repository(path)`
-  opens an existing one (`RepositoryError`, an `OSError`, if `path` is not a repository). The
+  opens an existing one (`RepositoryError`, an `OSError`, if `path` is not a repository). A
+  relative `path` is resolved against the working directory when the handle is created:
+  `repo.path` is absolute, and the handle, its pickles and its servers keep addressing that
+  directory when the working directory changes. The
   [layout and object encoding](format.md#repositories) are documented.
 - `store(snapshot)` writes every commit of the snapshot's history that the repository lacks,
   ancestors first, each as an immutable object file named by its commit ID, and returns the commit

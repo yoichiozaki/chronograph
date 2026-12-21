@@ -167,7 +167,8 @@ impl PyRepository {
         PyRepository::open_at(py, path, lock_timeout, true)
     }
 
-    /// The repository directory, as a ``pathlib.Path``.
+    /// The repository directory, as an absolute ``pathlib.Path`` (a relative path is resolved
+    /// against the working directory when the handle is created).
     #[getter]
     fn path<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         py.import("pathlib")?
