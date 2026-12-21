@@ -314,6 +314,10 @@ assert morning.edge_attr("HND", "ITM", "time") == [480]
 | `label_propagation_communities`, `asyn_lpa_communities`, `fast_label_propagation_communities`, `label_propagation` | Semi-synchronous (deterministic, equal to NetworkX), asynchronous and fast label propagation (seeded); LDBC CDLP. The first two raise `ConvergenceError` instead of returning labels that are not all most frequent after `10 n + 100` rounds or `100 n + 100` sweeps | `O(iterations · m)` |
 | `k_clique_communities`, `girvan_newman`, `kernighan_lin_bisection` | Clique percolation; edge-betweenness removal hierarchy; Kernighan–Lin with NetworkX's heap tie-breaking | output-sensitive; `O(m^2 n)`; `O(iterations · m log n)` |
 
+A non-finite `resolution` (and Louvain's `threshold`) raises `InvalidValueError` in
+`modularity`, `louvain_communities`, `greedy_modularity_communities` and
+`leiden_communities`; Leiden also rejects a negative one.
+
 ## Isomorphism and hashing
 
 | Function | Method | Cost |

@@ -2,8 +2,10 @@
 
 use std::sync::Arc;
 
-use chronograph_core::algorithms::greedy_modularity_communities;
-use chronograph_core::{Graph, Snapshot};
+use chronograph_core::algorithms::{
+    greedy_modularity_communities, leiden_communities, louvain_communities, modularity,
+};
+use chronograph_core::{Error, Graph, Snapshot};
 
 fn undirected(nodes: &[&str], edges: &[(&str, &str, u64)]) -> Snapshot {
     let mut g = Graph::undirected();
@@ -38,4 +40,60 @@ fn zero_weights_give_singletons_whatever_best_n() {
         greedy_modularity_communities(&one, 1.0, 1, Some(1), true).unwrap(),
         all
     );
+}
+
+fn invalid<T>(result: Result<T, Error>) -> bool {
+    matches!(result, Err(Error::InvalidArgument(_)))
+}
+
+/// NaN or infinite resolutions leave every gain undefined; they once returned singletons as if
+/// they were a genuine optimum.
+#[test]
+fn non_finite_resolutions_are_rejected() {
+    let path = undirected(&["0", "1", "2"], &[("0", "1", 1), ("1", "2", 1)]);
+    let lonely = undirected(&["0", "1"], &[]);
+    for s in [&path, &lonely] {
+        let nodes = s.nodes();
+        let all: Vec<&str> = nodes.iter().map(|v| &**v).collect();
+        for r in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(
+                invalid(louvain_communities(s, r, 1e-7, 0, false)),
+                "louvain {r}"
+            );
+            assert!(
+                invalid(greedy_modularity_communities(s, r, 1, None, true)),
+                "greedy {r}"
+            );
+            assert!(invalid(greedy_modularity_communities(
+                s,
+                r,
+                1,
+                Some(1),
+                true
+            )));
+            assert!(invalid(leiden_communities(
+                s,
+                r,
+                "modularity",
+                0.01,
+                None,
+                0,
+                false
+            )));
+            assert!(
+                invalid(modularity(s, std::slice::from_ref(&all), r, false)),
+                "modularity {r}"
+            );
+            assert!(
+                invalid(louvain_communities(s, 1.0, r, 0, false)),
+                "threshold {r}"
+            );
+        }
+    }
+    // Finite values, negative ones included as in NetworkX, still work.
+    for r in [0.0, 0.5, 2.0, -1.0] {
+        assert!(louvain_communities(&path, r, 1e-7, 0, false).is_ok());
+        assert!(greedy_modularity_communities(&path, r, 1, None, false).is_ok());
+        assert!(modularity(&path, &[vec!["0", "1", "2"]], r, false).is_ok());
+    }
 }

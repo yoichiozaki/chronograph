@@ -135,9 +135,22 @@ fn modularity_of(g: &Frozen, label: &[usize], k: usize, resolution: f64, weighte
     }
 }
 
+/// `InvalidArgument` unless the resolution of a modularity-based function is finite (NaN or an
+/// infinite resolution leaves every gain undefined).
+fn check_resolution(resolution: f64) -> Result<()> {
+    if resolution.is_finite() {
+        Ok(())
+    } else {
+        Err(Error::InvalidArgument(format!(
+            "resolution must be finite, got {resolution}"
+        )))
+    }
+}
+
 /// Modularity of a partition: `sum over communities c of L_c / m - resolution *
 /// (d_c / 2m)^2` (`d_out * d_in / m^2` if directed), where `L_c` is the weight inside `c` and
-/// `d_c` its total degree. NaN without edges; `InvalidArgument` if not a partition.
+/// `d_c` its total degree. NaN without edges; `InvalidArgument` if not a partition or if
+/// `resolution` is not finite.
 pub fn modularity(
     snapshot: &Snapshot,
     communities: &[Vec<&str>],
@@ -145,6 +158,7 @@ pub fn modularity(
     weighted: bool,
 ) -> Result<f64> {
     let g = snapshot.frozen();
+    check_resolution(resolution)?;
     let label = partition_of(&g, communities)?;
     Ok(modularity_of(
         &g,
@@ -383,7 +397,8 @@ fn one_level(level: &Level, m: f64, resolution: f64, rng: &mut Rng) -> (Vec<usiz
 
 /// Louvain community detection (Blondel et al., as in NetworkX): local moving in a random
 /// order drawn from `seed`, then aggregation, until a level improves modularity by at most
-/// `threshold`. Higher `resolution` favors smaller communities.
+/// `threshold`. Higher `resolution` favors smaller communities. `InvalidArgument` unless
+/// `resolution` and `threshold` are finite.
 pub fn louvain_communities(
     snapshot: &Snapshot,
     resolution: f64,
@@ -392,6 +407,12 @@ pub fn louvain_communities(
     weighted: bool,
 ) -> Result<Groups> {
     let g = snapshot.frozen();
+    check_resolution(resolution)?;
+    if !threshold.is_finite() {
+        return Err(Error::InvalidArgument(format!(
+            "threshold must be finite, got {threshold}"
+        )));
+    }
     let n = g.n();
     let singletons: Vec<Vec<usize>> = (0..n).map(|v| vec![v]).collect();
     if g.edges == 0 {
@@ -444,9 +465,9 @@ pub fn louvain_communities(
 /// other — until `cutoff` communities remain or the best gain is negative. With `best_n`,
 /// merging goes on through negative gains while more than `best_n` communities remain, and once
 /// no two communities are adjacent the largest ones are united. Undirected graphs only.
-/// `InvalidArgument` unless `1 <= cutoff <= best_n <= n` (not checked without edges); a graph
-/// without edges, or whose weights are all 0, gives singletons whatever `best_n` (there is no
-/// modularity signal to merge by).
+/// `InvalidArgument` for a non-finite `resolution` and unless `1 <= cutoff <= best_n <= n` (not
+/// checked without edges); a graph without edges, or whose weights are all 0, gives singletons
+/// whatever `best_n` (there is no modularity signal to merge by).
 pub fn greedy_modularity_communities(
     snapshot: &Snapshot,
     resolution: f64,
@@ -456,6 +477,7 @@ pub fn greedy_modularity_communities(
 ) -> Result<Groups> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
+    check_resolution(resolution)?;
     let n = g.n();
     let mut members: Vec<Vec<usize>> = (0..n).map(|v| vec![v]).collect();
     let edges = g.edge_list();
