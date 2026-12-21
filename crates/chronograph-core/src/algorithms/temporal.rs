@@ -12,13 +12,17 @@
 //! A window `[start, end]` admits contacts departing at or after `start` and arriving at or
 //! before `end`. The algorithms are the one-pass methods of Wu et al., "Path Problems in
 //! Temporal Graphs" (PVLDB 7(9), 2014): contacts are scanned once in time order (ties by node
-//! ID), and a group of contacts departing at the same instant is repeated while instantaneous
-//! contacts keep improving it. Times are exact `i64` values when every time, duration and bound
-//! is an integer and `f64` otherwise; results are [`Value::Int`] or [`Value::Float`] accordingly.
+//! ID); within a group of contacts departing at the same instant, a contact is relaxed again
+//! only when an instantaneous contact improves the node it leaves (enters, for latest
+//! departures), in the order repeated passes over the group would take. Times are exact `i64`
+//! values when every time, duration and bound is an integer and `f64` otherwise; results are
+//! [`Value::Int`] or [`Value::Float`] accordingly.
 //! Times must be finite and durations nonnegative ([`Error::InvalidArgument`] otherwise); an
 //! arrival, elapsed time or total duration outside the `i64` or finite `f64` range is an
 //! [`Error::Overflow`] in both modes.
 
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::sync::Arc;
 
 use super::frozen::{Frozen, NONE};
@@ -252,11 +256,53 @@ fn groups<T: Instant>(contacts: &[Contact<T>]) -> impl Iterator<Item = (usize, &
     })
 }
 
-/// Repeats `pass` over a group while it improves something and the group has an instantaneous
-/// contact (only those can enable each other within one instant).
-fn settle<T: Instant>(group: &[Contact<T>], mut pass: impl FnMut() -> Result<bool>) -> Result<()> {
-    let instantaneous = group.iter().any(|c| c.arrive == c.t);
-    while pass()? && instantaneous {}
+/// Relaxes the contacts of a group departing at one instant, as repeated passes over the group
+/// in order until a pass improves nothing would, without rescanning the whole group.
+///
+/// `relax(k)` relaxes contact `k` and returns the node whose improvement can enable further
+/// contacts at this instant (only instantaneous contacts can), if any; `key(c)` is the node
+/// whose improvement enables contact `c` (its tail, or its head for latest departures). A
+/// contact whose key node did not change since it was last relaxed cannot improve anything,
+/// so only the contacts of improved nodes are relaxed again, in the (pass, position) order of
+/// the passes: work linear in the group plus one revisit per improvement and contact.
+fn settle<T: Instant>(
+    group: &[Contact<T>],
+    key: impl Fn(&Contact<T>) -> usize,
+    mut relax: impl FnMut(usize) -> Result<Option<usize>>,
+) -> Result<()> {
+    if !group.iter().any(|c| c.arrive == c.t) {
+        for k in 0..group.len() {
+            relax(k)?;
+        }
+        return Ok(());
+    }
+    let mut by_key: Vec<(usize, usize)> =
+        group.iter().enumerate().map(|(k, c)| (key(c), k)).collect();
+    by_key.sort_unstable();
+    let mut queued = vec![1usize; group.len()];
+    let mut heap: BinaryHeap<Reverse<(usize, usize)>> = BinaryHeap::new();
+    // Queues the contacts of `node` for the pass that would next reach them from `at`; the
+    // sequential first pass reaches the later positions itself.
+    let mut schedule = |node: usize, pass: usize, at: usize, heap: &mut BinaryHeap<_>| {
+        let first = by_key.partition_point(|&(n, _)| n < node);
+        for &(_, q) in by_key[first..].iter().take_while(|&&(n, _)| n == node) {
+            let p = if q > at { pass } else { pass + 1 };
+            if queued[q] < p {
+                queued[q] = p;
+                heap.push(Reverse((p, q)));
+            }
+        }
+    };
+    for k in 0..group.len() {
+        if let Some(node) = relax(k)? {
+            schedule(node, 1, k, &mut heap);
+        }
+    }
+    while let Some(Reverse((pass, k))) = heap.pop() {
+        if let Some(node) = relax(k)? {
+            schedule(node, pass, k, &mut heap);
+        }
+    }
     Ok(())
 }
 
@@ -279,20 +325,22 @@ fn earliest<T: Instant>(
         if t > end {
             break;
         }
-        settle(group, || {
-            let mut changed = false;
-            for (k, c) in group.iter().enumerate() {
+        settle(
+            group,
+            |c| c.u,
+            |k| {
+                let c = &group[k];
                 if c.arrive <= end
                     && arrival[c.u].is_some_and(|a| a <= t)
                     && arrival[c.v].is_none_or(|a| c.arrive < a)
                 {
                     arrival[c.v] = Some(c.arrive);
                     last[c.v] = (offset + k) as u32;
-                    changed = true;
+                    return Ok((c.arrive <= t).then_some(c.v));
                 }
-            }
-            Ok(changed)
-        })?;
+                Ok(None)
+            },
+        )?;
     }
     Ok((arrival, last))
 }
@@ -314,19 +362,21 @@ fn latest<T: Instant>(
         if t < start {
             break;
         }
-        settle(group, || {
-            let mut changed = false;
-            for c in group {
+        settle(
+            group,
+            |c| c.v,
+            |k| {
+                let c = &group[k];
                 if c.arrive <= end
                     && departure[c.v].is_some_and(|d| c.arrive <= d)
                     && departure[c.u].is_none_or(|d| t > d)
                 {
                     departure[c.u] = Some(t);
-                    changed = true;
+                    return Ok(Some(c.u));
                 }
-            }
-            Ok(changed)
-        })?;
+                Ok(None)
+            },
+        )?;
     }
     Ok(departure)
 }
@@ -352,11 +402,13 @@ fn fastest<T: Instant>(
         if t > end {
             break;
         }
-        settle(group, || {
-            let mut changed = false;
-            for c in group {
+        settle(
+            group,
+            |c| c.u,
+            |k| {
+                let c = &group[k];
                 if c.arrive > end || c.v == x {
-                    continue;
+                    return Ok(None);
                 }
                 let begin = if c.u == x {
                     Some(t)
@@ -365,17 +417,19 @@ fn fastest<T: Instant>(
                     let usable = list.partition_point(|p| p.1 <= t);
                     usable.checked_sub(1).map(|i| list[i].0)
                 };
-                let Some(begin) = begin else { continue };
+                let Some(begin) = begin else {
+                    return Ok(None);
+                };
                 if insert_journey(&mut journeys[c.v], (begin, c.arrive)) {
                     let d = c.arrive.minus(begin)?;
                     if best[c.v].is_none_or(|b| d < b) {
                         best[c.v] = Some(d);
                     }
-                    changed = true;
+                    return Ok((c.arrive <= t).then_some(c.v));
                 }
-            }
-            Ok(changed)
-        })?;
+                Ok(None)
+            },
+        )?;
     }
     Ok(best)
 }
@@ -419,27 +473,29 @@ fn shortest<T: Instant, D: Instant>(
         if t > end {
             break;
         }
-        settle(group, || {
-            let mut changed = false;
-            for c in group {
+        settle(
+            group,
+            |c| c.u,
+            |k| {
+                let c = &group[k];
                 if c.arrive > end {
-                    continue;
+                    return Ok(None);
                 }
                 let list = &labels[c.u];
                 let usable = list.partition_point(|p| p.0 <= t);
                 let Some(i) = usable.checked_sub(1) else {
-                    continue;
+                    return Ok(None);
                 };
                 let d = list[i].1.plus(step(c))?;
                 if insert_label(&mut labels[c.v], (c.arrive, d)) {
                     if best[c.v].is_none_or(|b| d < b) {
                         best[c.v] = Some(d);
                     }
-                    changed = true;
+                    return Ok((c.arrive <= t).then_some(c.v));
                 }
-            }
-            Ok(changed)
-        })?;
+                Ok(None)
+            },
+        )?;
     }
     Ok(best)
 }
@@ -708,4 +764,173 @@ pub fn time_window(
         }
     }
     Ok(out.commit("time window"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::rng::Rng;
+    use super::*;
+
+    fn contact(u: usize, v: usize, t: i64, len: i64) -> Contact<i64> {
+        Contact {
+            t,
+            arrive: t + len,
+            len,
+            u,
+            v,
+        }
+    }
+
+    /// One group sorted as [`contacts`] sorts it.
+    fn sorted(mut group: Vec<Contact<i64>>) -> Vec<Contact<i64>> {
+        group.sort_by_key(|c| (c.u, c.v, c.arrive));
+        group
+    }
+
+    /// Earliest arrivals within one group from the `ready` nodes, relaxed by repeated full
+    /// passes (the former method) or by `settle`: arrivals, last contacts and contact visits.
+    fn earliest_group(
+        group: &[Contact<i64>],
+        n: usize,
+        ready: &[usize],
+        passes: bool,
+    ) -> (Vec<Option<i64>>, Vec<u32>, usize) {
+        let t = group[0].t;
+        let mut arrival: Vec<Option<i64>> = vec![None; n];
+        for &r in ready {
+            arrival[r] = Some(t);
+        }
+        let mut last = vec![NONE; n];
+        let mut visits = 0;
+        let relax = |k: usize, arrival: &mut Vec<Option<i64>>, last: &mut Vec<u32>| {
+            let c = &group[k];
+            if arrival[c.u].is_some_and(|a| a <= t) && arrival[c.v].is_none_or(|a| c.arrive < a) {
+                arrival[c.v] = Some(c.arrive);
+                last[c.v] = k as u32;
+                (true, (c.arrive <= t).then_some(c.v))
+            } else {
+                (false, None)
+            }
+        };
+        if passes {
+            let instantaneous = group.iter().any(|c| c.arrive == c.t);
+            loop {
+                let mut changed = false;
+                for k in 0..group.len() {
+                    visits += 1;
+                    changed |= relax(k, &mut arrival, &mut last).0;
+                }
+                if !(changed && instantaneous) {
+                    break;
+                }
+            }
+        } else {
+            settle(
+                group,
+                |c| c.u,
+                |k| {
+                    visits += 1;
+                    Ok(relax(k, &mut arrival, &mut last).1)
+                },
+            )
+            .unwrap();
+        }
+        (arrival, last, visits)
+    }
+
+    /// Latest departures within one group towards the `ready` nodes (departure t), likewise.
+    fn latest_group(
+        group: &[Contact<i64>],
+        n: usize,
+        ready: &[usize],
+        passes: bool,
+    ) -> (Vec<Option<i64>>, usize) {
+        let t = group[0].t;
+        let mut departure: Vec<Option<i64>> = vec![None; n];
+        for &r in ready {
+            departure[r] = Some(t);
+        }
+        let mut visits = 0;
+        let relax = |k: usize, departure: &mut Vec<Option<i64>>| {
+            let c = &group[k];
+            if departure[c.v].is_some_and(|d| c.arrive <= d) && departure[c.u].is_none_or(|d| t > d)
+            {
+                departure[c.u] = Some(t);
+                Some(c.u)
+            } else {
+                None
+            }
+        };
+        if passes {
+            let instantaneous = group.iter().any(|c| c.arrive == c.t);
+            loop {
+                let mut changed = false;
+                for k in 0..group.len() {
+                    visits += 1;
+                    changed |= relax(k, &mut departure).is_some();
+                }
+                if !(changed && instantaneous) {
+                    break;
+                }
+            }
+        } else {
+            settle(
+                group,
+                |c| c.v,
+                |k| {
+                    visits += 1;
+                    Ok(relax(k, &mut departure))
+                },
+            )
+            .unwrap();
+        }
+        (departure, visits)
+    }
+
+    #[test]
+    fn same_instant_chains_take_linear_work() {
+        let n = 200;
+        // Descending IDs: every full pass enables one more contact of the chain.
+        let down = sorted((1..=n).map(|i| contact(i, i - 1, 0, 0)).collect());
+        let (old, old_last, old_visits) = earliest_group(&down, n + 1, &[n], true);
+        let (new, new_last, visits) = earliest_group(&down, n + 1, &[n], false);
+        assert_eq!((&new, &new_last), (&old, &old_last));
+        assert!(new.iter().all(Option::is_some));
+        assert_eq!(old_visits, n * (n + 1));
+        assert!(visits <= 2 * n, "{visits}");
+        // Latest departures walk the arcs backwards: ascending IDs are the slow order.
+        let up = sorted((1..=n).map(|i| contact(i - 1, i, 0, 0)).collect());
+        let (old, old_visits) = latest_group(&up, n + 1, &[n], true);
+        let (new, visits) = latest_group(&up, n + 1, &[n], false);
+        assert_eq!(new, old);
+        assert!(new.iter().all(Option::is_some));
+        assert!(old_visits > n * n / 2);
+        assert!(visits <= 2 * n, "{visits}");
+    }
+
+    #[test]
+    fn settle_matches_repeated_passes() {
+        let mut rng = Rng::new(34);
+        for _ in 0..2000 {
+            let n = 1 + rng.below(7) as usize;
+            let group = sorted(
+                (0..rng.below(12))
+                    .map(|_| {
+                        let (u, v) = (rng.below(n as u64) as usize, rng.below(n as u64) as usize);
+                        contact(u, v, 5, rng.below(2) as i64)
+                    })
+                    .collect(),
+            );
+            if group.is_empty() {
+                continue;
+            }
+            let ready: Vec<usize> = (0..n).filter(|_| rng.below(3) == 0).collect();
+            let (a, la, _) = earliest_group(&group, n, &ready, true);
+            let (b, lb, _) = earliest_group(&group, n, &ready, false);
+            assert_eq!((a, la), (b, lb), "{group:?} {ready:?}");
+            let (a, _) = latest_group(&group, n, &ready, true);
+            let (b, _) = latest_group(&group, n, &ready, false);
+            assert_eq!(a, b, "{group:?} {ready:?}");
+        }
+    }
 }

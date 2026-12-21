@@ -166,7 +166,9 @@ brute-force enumeration of journeys.
 | `shortest_temporal_distances` | Smallest total duration, or with `hops=True` fewest contacts; non-dominated `(arrival, distance)` pairs | `O(n + c log c + c d)` |
 | `time_window` | The graph of the contacts with `start <= time < end` (a new lineage) | `O(n + m)` |
 
-`d` is the number of non-dominated pairs kept per node (at most the contacts reaching it).
+`d` is the number of non-dominated pairs kept per node (at most the contacts reaching it). Within
+one instant, a contact is revisited only when an instantaneous contact improves the node it
+leaves (enters, for latest departures), so a chain of same-instant contacts costs linear work.
 
 ```python
 flights = cg.Graph(directed=True)                       # minutes since midnight
