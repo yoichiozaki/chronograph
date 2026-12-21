@@ -502,7 +502,7 @@ class MiscTests(OracleCase):
             alg.max_weight_clique(gen.path_graph(3), {"0": 1})
 
     def test_communicability_betweenness(self) -> None:
-        for s in [gen.path_graph(5), gen.krackhardt_kite_graph(), gen.star_graph(4)]:
+        for s in [gen.path_graph(5), gen.krackhardt_kite_graph(), gen.star_graph(4), gen.path_graph(14)]:
             self.assertClose(
                 alg.communicability_betweenness_centrality(s), communicability_betweenness_reference(s), 1e-8
             )
@@ -510,6 +510,15 @@ class MiscTests(OracleCase):
         got = alg.communicability_betweenness_centrality(two)
         self.assertTrue(all(math.isfinite(x) for x in got.values()))
         self.assertGreater(got["b"], got["a"])
+        # The ends of a long path communicate through tiny exp(A) entries; every share of walks
+        # lies in [0, 1] and mirrored nodes score alike.
+        n = 28
+        got = alg.communicability_betweenness_centrality(gen.path_graph(n))
+        for i in range(n):
+            self.assertTrue(0 <= got[str(i)] <= 1, (i, got[str(i)]))
+            self.assertAlmostEqual(got[str(i)], got[str(n - 1 - i)], places=12)
+        self.assertGreater(got["0"], 0)
+        self.assertGreater(got["13"], got["1"])
 
     def test_linear_sum_assignment(self) -> None:
         rng = random.Random(3)

@@ -403,29 +403,127 @@ pub fn estrada_index(snapshot: &Snapshot) -> Result<f64> {
     Ok(subgraph_centrality(snapshot)?.values().sum())
 }
 
-/// Communicability `exp(A)[u][v]` between all pairs (Estrada and Hatano).
+/// `x * 2^e`, exact unless the result overflows (infinite) or underflows.
+pub(crate) fn times_pow2(mut x: f64, mut e: i64) -> f64 {
+    while e != 0 && x != 0.0 && x.is_finite() {
+        let step = e.clamp(-1000, 1000);
+        x *= f64::from_bits(((1023 + step) as u64) << 52);
+        e -= step;
+    }
+    x
+}
+
+/// `exp(A)` of a nonnegative symmetric `k x k` matrix (row-major) whose positive entries are at
+/// least 1 (an adjacency matrix), with every entry to a small relative error however small the
+/// entry: as `(M, e)` with `exp(A) = M * 2^e`, `M` symmetric and its largest entry in
+/// `[1/2, 1)`.
+///
+/// An eigen-decomposition `V exp(L) V^T` sums terms of both signs, so an entry far below the
+/// largest one (`1 / 21!` between the ends of a 22-node path) drowns in cancellation and can
+/// even come out negative. Here every operation adds nonnegative terms instead: a Taylor
+/// polynomial of degree `m` of `A / N` (Horner's rule) raised to the power `N = 2^s` by `s`
+/// squarings, each normalized by a power of two so that nothing overflows. `N` exceeds the
+/// length of every walk that matters (`log2(k!) + 60` and `2e` times the largest row sum), so
+/// truncating the series in each of the `N` factors drops a relative `2^-60` of the walks, and
+/// the squarings multiply the rounding errors by at most `N`. Entries smaller than about
+/// `2^-1000` times the largest one underflow. `O(m k nnz + s k^3)` time.
+pub(crate) fn nonnegative_expm(a: &[f64], k: usize) -> (Vec<f64>, i64) {
+    if k == 0 {
+        return (Vec::new(), 0);
+    }
+    let rows: Vec<Vec<(usize, f64)>> = (0..k)
+        .map(|p| {
+            (0..k)
+                .filter(|&q| a[p * k + q] > 0.0)
+                .map(|q| (q, a[p * k + q]))
+                .collect()
+        })
+        .collect();
+    let largest_row = rows
+        .iter()
+        .map(|r| r.iter().map(|&(_, x)| x).sum::<f64>())
+        .fold(0.0, f64::max);
+    let log2_factorial = (2..=k).map(|i| (i as f64).log2()).sum::<f64>();
+    let need = (2.0 * std::f64::consts::E * largest_row).max(log2_factorial + 60.0);
+    let s = need.log2().ceil().max(0.0) as i32;
+    let scale = 0.5f64.powi(s);
+    // The smallest degree whose next Taylor term, 1 / (m + 1)!, is below 2^-(s + 60).
+    let mut m = 1usize;
+    let mut log2_next = 1.0f64; // log2((m + 1)!)
+    while log2_next < f64::from(s) + 60.0 {
+        m += 1;
+        log2_next += ((m + 1) as f64).log2();
+    }
+    // Horner: H = I + (A / N) H / j for j = m, ..., 1, starting from H = I.
+    let mut h = vec![0.0; k * k];
+    for p in 0..k {
+        h[p * k + p] = 1.0;
+    }
+    let mut next = vec![0.0; k * k];
+    for j in (1..=m).rev() {
+        next.iter_mut().for_each(|x| *x = 0.0);
+        for p in 0..k {
+            let out = &mut next[p * k..(p + 1) * k];
+            for &(x, w) in &rows[p] {
+                let f = w * scale / j as f64;
+                for (o, &y) in out.iter_mut().zip(&h[x * k..(x + 1) * k]) {
+                    *o += f * y;
+                }
+            }
+            out[p] += 1.0;
+        }
+        std::mem::swap(&mut h, &mut next);
+    }
+    for p in 0..k {
+        for q in p + 1..k {
+            let x = 0.5 * (h[p * k + q] + h[q * k + p]);
+            h[p * k + q] = x;
+            h[q * k + p] = x;
+        }
+    }
+    let mut e = 0i64;
+    for _ in 0..s {
+        // H is symmetric, so (H^2)[p][q] is the dot product of rows p and q.
+        let mut largest = 0.0f64;
+        for p in 0..k {
+            for q in p..k {
+                let x: f64 = h[p * k..(p + 1) * k]
+                    .iter()
+                    .zip(&h[q * k..(q + 1) * k])
+                    .map(|(a, b)| a * b)
+                    .sum();
+                next[p * k + q] = x;
+                next[q * k + p] = x;
+                largest = largest.max(x);
+            }
+        }
+        // Scale by the power of two that puts the largest entry into [1/2, 1).
+        let shift = ((largest.to_bits() >> 52) & 0x7ff) as i64 - 1022;
+        let factor = f64::from_bits(((1023 - shift) as u64) << 52);
+        next.iter_mut().for_each(|x| *x *= factor);
+        e = 2 * e + shift;
+        std::mem::swap(&mut h, &mut next);
+    }
+    (h, e)
+}
+
+/// Communicability `exp(A)[u][v]` between all pairs (Estrada and Hatano), `A` the unweighted
+/// adjacency matrix with a self-loop as 1. Computed by [`nonnegative_expm`], so even the
+/// tiny values between distant nodes keep a small relative error (`O(n^3 log n)`); values
+/// below about `2^-1000` times the largest one underflow, and `Overflow` if a value exceeds
+/// the largest `f64` (a largest adjacency eigenvalue above about 709).
 pub fn communicability(snapshot: &Snapshot) -> Result<NodeMap<NodeMap<f64>>> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
     let n = g.n();
-    let (vals, vecs) = unit_adjacency_eigen(&g);
-    let expw: Vec<f64> = vals.iter().map(|x| x.exp()).collect();
+    let (m, e) = nonnegative_expm(&adjacency(&g, false), n);
+    let values: Vec<f64> = m.iter().map(|&x| times_pow2(x, e)).collect();
+    if values.iter().any(|x| x.is_infinite()) {
+        return Err(Error::Overflow("communicability"));
+    }
     Ok(to_map(
         &g,
-        (0..n).map(|u| {
-            let row = to_map(
-                &g,
-                (0..n).map(|v| {
-                    (
-                        v,
-                        (0..n)
-                            .map(|j| vecs[u * n + j] * vecs[v * n + j] * expw[j])
-                            .sum(),
-                    )
-                }),
-            );
-            (u, row)
-        }),
+        (0..n).map(|u| (u, to_map(&g, (0..n).map(|v| (v, values[u * n + v]))))),
     ))
 }
 

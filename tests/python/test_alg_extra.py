@@ -505,6 +505,19 @@ class SpectralTests(unittest.TestCase):
                     self.assertAlmostEqual(comm[u][v], e[i][j], places=8)
             self.assertAlmostEqual(alg.estrada_index(s), sum(e[i][i] for i in range(len(nodes))), places=7)
 
+    def test_tiny_communicability_entries_keep_their_relative_accuracy(self) -> None:
+        # Between the ends of a 28-node path exp(A) is about 1 / 27!; the series has only
+        # nonnegative terms, so the oracle is accurate entry by entry.
+        s = gen.path_graph(28)
+        nodes, a = dense(s, False)
+        e = matrix_exp(a)
+        comm = alg.communicability(s)
+        for i, u in enumerate(nodes):
+            for j, v in enumerate(nodes):
+                self.assertGreater(comm[u][v], 0)
+                self.assertAlmostEqual(comm[u][v] / e[i][j], 1.0, places=9)
+        self.assertAlmostEqual(comm["0"]["27"] * math.factorial(27), 1.0, places=1)
+
     def test_resistance_matches_exact_elimination(self) -> None:
         for s in [c for c in self.cases() if c.node_count <= 10]:
             nodes = sorted(s.nodes())

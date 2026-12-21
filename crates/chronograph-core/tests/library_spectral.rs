@@ -2,8 +2,9 @@
 //! Laplacians with self-loops.
 
 use chronograph_core::algorithms::{
-    algebraic_connectivity, effective_graph_resistance, fiedler_vector, laplacian_spectrum,
-    resistance_distance, spectral_ordering,
+    algebraic_connectivity, communicability, communicability_betweenness_centrality,
+    effective_graph_resistance, fiedler_vector, laplacian_spectrum, resistance_distance,
+    spectral_ordering,
 };
 use chronograph_core::{Graph, Snapshot};
 
@@ -233,5 +234,113 @@ fn self_loops_leave_the_laplacian_unchanged() {
             spectral_ordering(&s, true, false).unwrap(),
             spectral_ordering(&plain, true, false).unwrap()
         );
+    }
+}
+
+fn path(n: usize) -> (Vec<String>, Snapshot) {
+    let ids = names(n);
+    let edges: Vec<(String, String, u64)> = (1..n)
+        .map(|i| (ids[i - 1].clone(), ids[i].clone(), 1))
+        .collect();
+    let s = undirected(&ids, &edges);
+    (ids, s)
+}
+
+/// `exp(A)` of a 0/1 matrix by its plain Taylor series: every term is nonnegative, so each
+/// entry is accurate (an oracle independent of the scaling and squaring under test).
+fn taylor_exp(a: &[Vec<f64>]) -> Vec<Vec<f64>> {
+    let n = a.len();
+    let mut sum: Vec<Vec<f64>> = (0..n)
+        .map(|i| (0..n).map(|j| f64::from(u8::from(i == j))).collect())
+        .collect();
+    let mut term = sum.clone();
+    for k in 1..160 {
+        let mut next = vec![vec![0.0; n]; n];
+        for i in 0..n {
+            for t in 0..n {
+                if term[i][t] != 0.0 {
+                    for j in 0..n {
+                        next[i][j] += term[i][t] * a[t][j];
+                    }
+                }
+            }
+        }
+        for row in &mut next {
+            row.iter_mut().for_each(|x| *x /= k as f64);
+        }
+        for i in 0..n {
+            for j in 0..n {
+                sum[i][j] += next[i][j];
+            }
+        }
+        term = next;
+    }
+    sum
+}
+
+fn path_adjacency(n: usize) -> Vec<Vec<f64>> {
+    (0..n)
+        .map(|i| {
+            (0..n)
+                .map(|j| f64::from(u8::from(i.abs_diff(j) == 1)))
+                .collect()
+        })
+        .collect()
+}
+
+/// The ends of a 28-node path communicate through one walk of 27 steps (about 1 / 27!); an
+/// eigen-decomposition loses such entries in cancellation.
+#[test]
+fn communicability_keeps_tiny_entries_between_distant_nodes() {
+    for n in [22, 28, 40] {
+        let (ids, s) = path(n);
+        let got = communicability(&s).unwrap();
+        let want = taylor_exp(&path_adjacency(n));
+        for i in 0..n {
+            for j in 0..n {
+                let x = got[ids[i].as_str()][ids[j].as_str()];
+                assert!(x > 0.0, "exp(A)[{i}][{j}] = {x:e}");
+                assert_close(x, want[i][j], 1e-10);
+            }
+        }
+    }
+}
+
+#[test]
+fn communicability_betweenness_shares_stay_in_range_on_long_paths() {
+    for n in [12, 20, 28] {
+        let (ids, s) = path(n);
+        let got = communicability_betweenness_centrality(&s).unwrap();
+        let a = path_adjacency(n);
+        let full = taylor_exp(&a);
+        let scale = 1.0 / ((n as f64 - 1.0).powi(2) - (n as f64 - 1.0));
+        for r in 0..n {
+            let mut cut = a.clone();
+            for x in 0..n {
+                cut[r][x] = 0.0;
+                cut[x][r] = 0.0;
+            }
+            let without = taylor_exp(&cut);
+            let mut want = 0.0;
+            for p in 0..n {
+                for q in 0..n {
+                    if p != q && p != r && q != r {
+                        want += (full[p][q] - without[p][q]) / full[p][q];
+                    }
+                }
+            }
+            let x = got[ids[r].as_str()];
+            assert!((0.0..=1.0).contains(&x), "score of {r}: {x}");
+            assert!(
+                (x - want * scale).abs() < 1e-9,
+                "score of {r}: {x} != {}",
+                want * scale
+            );
+            let mirror = got[ids[n - 1 - r].as_str()];
+            assert!(
+                (x - mirror).abs() <= 1e-12 * x.max(1e-300),
+                "{x} != {mirror}"
+            );
+        }
     }
 }
