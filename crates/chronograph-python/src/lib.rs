@@ -15,6 +15,8 @@ use pyo3::prelude::*;
 use pyo3::sync::MutexExt;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyInt, PyIterator, PyList, PyString, PyTuple};
 
+mod algorithms;
+
 /// Exception classes of `chronograph._errors`, imported on first use.
 mod exc {
     pyo3::import_exception!(chronograph._errors, NotFoundError);
@@ -36,6 +38,8 @@ mod exc {
     pyo3::import_exception!(chronograph._errors, SnapshotFormatError);
     pyo3::import_exception!(chronograph._errors, MergeConflictError);
     pyo3::import_exception!(chronograph._errors, LimitExceededError);
+    pyo3::import_exception!(chronograph._errors, NotConnectedError);
+    pyo3::import_exception!(chronograph._errors, ConvergenceError);
 }
 
 fn to_py_err(e: core::Error) -> PyErr {
@@ -59,6 +63,8 @@ fn to_py_err(e: core::Error) -> PyErr {
         E::NotAcyclic { cycle } => exc::NotAcyclicError::new_err((msg, cycle)),
         E::InvalidFormat(_) => exc::SnapshotFormatError::new_err((msg,)),
         E::Overflow(_) | E::CapacityExceeded => exc::LimitExceededError::new_err((msg,)),
+        E::NotConnected(_) => exc::NotConnectedError::new_err((msg,)),
+        E::NoConvergence(n) => exc::ConvergenceError::new_err((msg, n)),
         E::MergeConflict(conflicts) => {
             let details: Vec<ConflictTuple> = conflicts.into_iter().map(conflict_tuple).collect();
             exc::MergeConflictError::new_err((msg, details))
@@ -1340,17 +1346,26 @@ fn dfs<'py>(
     names_to_list(py, &order)
 }
 
-/// One minimum-cost path as a list ([source] if equal), None if target is unreachable.
+/// One shortest path as a list ([source] if equal), None if target is unreachable. Minimum
+/// cost by default; with ``weighted=False`` every edge counts 1 (fewest hops).
 #[pyfunction]
+#[pyo3(signature = (snapshot, source, target, *, weighted = true))]
 fn shortest_path<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
     source: &Bound<'_, PyAny>,
     target: &Bound<'_, PyAny>,
+    weighted: bool,
 ) -> PyResult<Option<Bound<'py, PyList>>> {
     let snap = snapshot.inner.clone();
     let (s, t) = (check_id(source, "source")?, check_id(target, "target")?);
-    match py.detach(move || core::shortest_path(&snap, &s, &t)).py()? {
+    let found = if weighted {
+        py.detach(move || core::shortest_path(&snap, &s, &t)).py()?
+    } else {
+        py.detach(move || core::algorithms::shortest_path(&snap, &s, &t, false))
+            .py()?
+    };
+    match found {
         Some(p) => Ok(Some(names_to_list(py, &p)?)),
         None => Ok(None),
     }
@@ -2156,5 +2171,6 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(triangles, m)?)?;
     m.add_function(wrap_pyfunction!(core_numbers, m)?)?;
     m.add_function(wrap_pyfunction!(max_flow, m)?)?;
+    algorithms::register(m)?;
     Ok(())
 }

@@ -88,6 +88,11 @@ pub enum Error {
     DirectednessMismatch,
     /// The sink of a flow index does not exist in the target version.
     SinkMissing(String),
+    /// The operation needs a connected graph (strongly connected if directed); the message says
+    /// which.
+    NotConnected(String),
+    /// An iterative method did not reach its tolerance within the given number of iterations.
+    NoConvergence(u32),
 }
 
 impl Error {
@@ -162,6 +167,10 @@ impl fmt::Display for Error {
             }
             Error::SinkMissing(s) => {
                 write!(f, "sink node {s:?} does not exist in the target version")
+            }
+            Error::NotConnected(msg) => write!(f, "{msg}"),
+            Error::NoConvergence(n) => {
+                write!(f, "the iteration did not converge within {n} iterations")
             }
             Error::MergeConflict(conflicts) => {
                 write!(f, "{} merge conflict(s): ", conflicts.len())?;

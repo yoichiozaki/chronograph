@@ -1,0 +1,560 @@
+//! Trees and forests: recognition, maximum spanning forests, spanning tree counts (Kirchhoff),
+//! optimum branchings and arborescences (Chu–Liu/Edmonds) and approximate Steiner trees
+//! (Mehlhorn; Kou, Markowsky and Berman).
+
+use super::components::weak_components;
+use super::frozen::{Frozen, NONE};
+use super::search::{INF, search};
+use super::{require_directed, require_nodes, require_undirected};
+use crate::error::{Error, Result};
+use crate::graph::Snapshot;
+pub use crate::structure::WeightedEdge;
+
+/// Whether the graph is a tree: connected (weakly, if directed) with `n - 1` edges.
+/// `InvalidArgument` without nodes.
+pub fn is_tree(snapshot: &Snapshot) -> Result<bool> {
+    let g = snapshot.frozen();
+    require_nodes(&g, "a tree")?;
+    Ok(g.edges == g.n() - 1 && weak_components(&g).len() == 1)
+}
+
+/// Whether every (weakly) connected component is a tree. `InvalidArgument` without nodes.
+pub fn is_forest(snapshot: &Snapshot) -> Result<bool> {
+    let g = snapshot.frozen();
+    require_nodes(&g, "a forest")?;
+    Ok(g.edges + weak_components(&g).len() == g.n())
+}
+
+/// Whether a directed graph is an arborescence: a tree whose nodes have in-degree at most one.
+pub fn is_arborescence(snapshot: &Snapshot) -> Result<bool> {
+    let g = snapshot.frozen();
+    require_directed(&g)?;
+    Ok(is_tree(snapshot)? && (0..g.n()).all(|v| g.inc(v).len() <= 1))
+}
+
+/// Whether a directed graph is a branching: a forest whose nodes have in-degree at most one.
+pub fn is_branching(snapshot: &Snapshot) -> Result<bool> {
+    let g = snapshot.frozen();
+    require_directed(&g)?;
+    Ok(is_forest(snapshot)? && (0..g.n()).all(|v| g.inc(v).len() <= 1))
+}
+
+struct Dsu(Vec<usize>);
+
+impl Dsu {
+    fn new(n: usize) -> Self {
+        Dsu((0..n).collect())
+    }
+    fn find(&mut self, mut x: usize) -> usize {
+        while self.0[x] != x {
+            self.0[x] = self.0[self.0[x]];
+            x = self.0[x];
+        }
+        x
+    }
+    fn union(&mut self, a: usize, b: usize) -> bool {
+        let (a, b) = (self.find(a), self.find(b));
+        if a == b {
+            return false;
+        }
+        self.0[a.max(b)] = a.min(b);
+        true
+    }
+}
+
+fn to_weighted(g: &Frozen, edges: Vec<(usize, usize, u64)>) -> Vec<WeightedEdge> {
+    edges
+        .into_iter()
+        .map(|(u, v, w)| (g.id(u), g.id(v), w))
+        .collect()
+}
+
+/// Kruskal over the given edge order.
+fn kruskal(
+    n: usize,
+    edges: impl IntoIterator<Item = (usize, usize, u64)>,
+) -> Vec<(usize, usize, u64)> {
+    let mut dsu = Dsu::new(n);
+    let mut out: Vec<(usize, usize, u64)> = edges
+        .into_iter()
+        .filter(|&(u, v, _)| u != v && dsu.union(u, v))
+        .collect();
+    out.sort_unstable();
+    out
+}
+
+/// Maximum spanning forest of an undirected graph (Kruskal on descending weights; ties by
+/// `(u, v)` ID order), as `(u, v, weight)` with `u <= v`, sorted.
+pub fn maximum_spanning_forest(snapshot: &Snapshot) -> Result<Vec<WeightedEdge>> {
+    let g = snapshot.frozen();
+    require_undirected(&g)?;
+    let mut edges = g.edge_list();
+    edges.sort_by_key(|&(u, v, w)| (std::cmp::Reverse(w), u, v));
+    Ok(to_weighted(&g, kruskal(g.n(), edges)))
+}
+
+/// Determinant of a dense square matrix by Gaussian elimination with partial pivoting.
+fn determinant(mut a: Vec<f64>, n: usize) -> f64 {
+    let mut det = 1.0;
+    for c in 0..n {
+        let Some(p) = (c..n).max_by(|&i, &j| a[i * n + c].abs().total_cmp(&a[j * n + c].abs()))
+        else {
+            return 1.0;
+        };
+        if a[p * n + c] == 0.0 {
+            return 0.0;
+        }
+        if p != c {
+            for k in 0..n {
+                a.swap(p * n + k, c * n + k);
+            }
+            det = -det;
+        }
+        let pivot = a[c * n + c];
+        det *= pivot;
+        for r in c + 1..n {
+            let f = a[r * n + c] / pivot;
+            if f != 0.0 {
+                for k in c..n {
+                    a[r * n + k] -= f * a[c * n + k];
+                }
+            }
+        }
+    }
+    det
+}
+
+/// Exact determinant of an integer matrix (Bareiss), `None` on overflow.
+fn bareiss(mut a: Vec<i128>, n: usize) -> Option<i128> {
+    let mut sign = 1i128;
+    let mut prev = 1i128;
+    for k in 0..n {
+        if a[k * n + k] == 0 {
+            let Some(p) = (k + 1..n).find(|&i| a[i * n + k] != 0) else {
+                return Some(0);
+            };
+            for c in 0..n {
+                a.swap(p * n + c, k * n + c);
+            }
+            sign = -sign;
+        }
+        for i in k + 1..n {
+            for j in k + 1..n {
+                let x = a[i * n + j]
+                    .checked_mul(a[k * n + k])?
+                    .checked_sub(a[i * n + k].checked_mul(a[k * n + j])?)?;
+                a[i * n + j] = x / prev;
+            }
+        }
+        prev = a[k * n + k];
+    }
+    if n == 0 {
+        return Some(1);
+    }
+    Some(sign * a[(n - 1) * n + (n - 1)])
+}
+
+/// Number of spanning trees (Kirchhoff's matrix-tree theorem), or for a directed graph the
+/// number of spanning arborescences rooted at `root` (Tutte), which is then required. With
+/// `weighted`, the sum over spanning trees of the product of their weights. Self-loops are
+/// ignored. Exact for unweighted counts up to `2**53`, otherwise a floating-point estimate.
+pub fn number_of_spanning_trees(
+    snapshot: &Snapshot,
+    root: Option<&str>,
+    weighted: bool,
+) -> Result<f64> {
+    let g = snapshot.frozen();
+    require_nodes(&g, "the number of spanning trees")?;
+    let n = g.n();
+    let r = match (g.directed, root) {
+        (true, None) => {
+            return Err(Error::InvalidArgument(
+                "a root is required for directed graphs".into(),
+            ));
+        }
+        (true, Some(r)) => g.index(r)?,
+        (false, Some(r)) => g.index(r)?,
+        (false, None) => 0,
+    };
+    // Laplacian (in-degree Laplacian if directed) without the root's row and column.
+    let m = n - 1;
+    let idx = |v: usize| if v < r { v } else { v - 1 };
+    let mut lap = vec![0i128; m * m];
+    let mut lapf = vec![0f64; m * m];
+    for (u, v, w) in g.edge_list() {
+        if u == v {
+            continue;
+        }
+        let w = if weighted { w } else { 1 };
+        let mut add = |a: usize, b: usize, x: i128| {
+            if a != r && b != r {
+                lap[idx(a) * m + idx(b)] += x;
+                lapf[idx(a) * m + idx(b)] += x as f64;
+            }
+        };
+        let w = i128::from(w);
+        if g.directed {
+            // Arborescences pointing away from the root: in-degree Laplacian.
+            add(v, v, w);
+            add(u, v, -w);
+        } else {
+            add(u, u, w);
+            add(v, v, w);
+            add(u, v, -w);
+            add(v, u, -w);
+        }
+    }
+    if !weighted && let Some(d) = bareiss(lap, m) {
+        return Ok(d as f64);
+    }
+    Ok(determinant(lapf, m).max(0.0))
+}
+
+/// Minimum arborescence rooted at `root` over `arcs` (`(u, v, cost)`) of a graph with `n`
+/// nodes by iterated cycle contraction (Chu–Liu/Edmonds, `O(n m)`); ties prefer smaller arc
+/// indexes. Returns the indexes of the chosen arcs, `None` if some node is unreachable.
+fn edmonds(n: usize, root: usize, arcs: &[(usize, usize, i128)]) -> Option<Vec<usize>> {
+    struct Level {
+        /// Arcs of this level as (u, v, cost, index of the arc in the previous level).
+        arcs: Vec<(usize, usize, i128, usize)>,
+        /// Selected incoming arc (index into `arcs`) of every node.
+        sel: Vec<usize>,
+        /// Node of the next level that each node belongs to.
+        comp: Vec<usize>,
+        /// Members of each contracted cycle of the next level (empty for plain nodes).
+        cycles: Vec<Vec<usize>>,
+    }
+    let mut levels: Vec<Level> = Vec::new();
+    let mut cur_arcs: Vec<(usize, usize, i128, usize)> = arcs
+        .iter()
+        .enumerate()
+        .map(|(i, &(u, v, c))| (u, v, c, i))
+        .collect();
+    let (mut size, mut root) = (n, root);
+    let final_sel: Vec<usize> = loop {
+        let mut sel = vec![usize::MAX; size];
+        for (i, &(u, v, c, _)) in cur_arcs.iter().enumerate() {
+            if u == v || v == root {
+                continue;
+            }
+            if sel[v] == usize::MAX || c < cur_arcs[sel[v]].2 {
+                sel[v] = i;
+            }
+        }
+        if (0..size).any(|v| v != root && sel[v] == usize::MAX) {
+            return None;
+        }
+        // Find cycles of the selected arcs by walking up the selected parents.
+        let mut comp = vec![usize::MAX; size];
+        let mut state = vec![0u8; size];
+        let mut cycles: Vec<Vec<usize>> = Vec::new();
+        for s in 0..size {
+            if state[s] != 0 {
+                continue;
+            }
+            let mut walk = Vec::new();
+            let mut v = s;
+            while state[v] == 0 {
+                state[v] = 1;
+                walk.push(v);
+                if v == root {
+                    break;
+                }
+                v = cur_arcs[sel[v]].0;
+            }
+            if v != root
+                && state[v] == 1
+                && let Some(pos) = walk.iter().position(|&x| x == v)
+            {
+                let cycle: Vec<usize> = walk[pos..].to_vec();
+                for &x in &cycle {
+                    comp[x] = cycles.len();
+                }
+                cycles.push(cycle);
+            }
+            for &x in &walk {
+                state[x] = 2;
+            }
+        }
+        if cycles.is_empty() {
+            break sel;
+        }
+        let mut next = cycles.len();
+        let mut plain_cycles = cycles;
+        for v in 0..size {
+            if comp[v] == usize::MAX {
+                comp[v] = next;
+                next += 1;
+                plain_cycles.push(Vec::new());
+            }
+        }
+        let new_arcs: Vec<(usize, usize, i128, usize)> = cur_arcs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &(u, v, c, _))| {
+                let (cu, cv) = (comp[u], comp[v]);
+                if cu == cv {
+                    return None;
+                }
+                let adjust = if plain_cycles[cv].is_empty() {
+                    0
+                } else {
+                    cur_arcs[sel[v]].2
+                };
+                Some((cu, cv, c - adjust, i))
+            })
+            .collect();
+        let new_root = comp[root];
+        levels.push(Level {
+            arcs: std::mem::replace(&mut cur_arcs, new_arcs),
+            sel,
+            comp,
+            cycles: plain_cycles,
+        });
+        size = next;
+        root = new_root;
+    };
+    // Expand: chosen arcs of the top level, mapped down level by level.
+    let mut chosen: Vec<usize> = (0..size)
+        .filter(|&v| v != root)
+        .map(|v| final_sel[v])
+        .collect();
+    let mut arcs_here = cur_arcs;
+    while let Some(level) = levels.pop() {
+        let mut picked: Vec<usize> = chosen.iter().map(|&i| arcs_here[i].3).collect();
+        // Each contracted cycle is entered by exactly one picked arc; keep the cycle's other arcs.
+        let mut entered = vec![usize::MAX; level.cycles.len()];
+        for &i in &picked {
+            let v = level.arcs[i].1;
+            entered[level.comp[v]] = v;
+        }
+        for (c, members) in level.cycles.iter().enumerate() {
+            for &x in members {
+                if x != entered[c] {
+                    picked.push(level.sel[x]);
+                }
+            }
+        }
+        chosen = picked;
+        arcs_here = level.arcs;
+    }
+    let mut out: Vec<usize> = chosen.into_iter().map(|i| arcs_here[i].3).collect();
+    out.sort_unstable();
+    Some(out)
+}
+
+fn arborescence(g: &Frozen, maximize: bool) -> Result<Vec<WeightedEdge>> {
+    let n = g.n();
+    let edges: Vec<(usize, usize, u64)> = g.edge_list();
+    let top: i128 = edges
+        .iter()
+        .map(|&(_, _, w)| i128::from(w))
+        .max()
+        .unwrap_or(0);
+    // Super root n: an arc n -> v costs more than any arborescence of the graph itself, so an
+    // optimum uses exactly one of them whenever a spanning arborescence exists.
+    let big = (n as i128 + 1) * (top + 1);
+    let mut arcs: Vec<(usize, usize, i128)> = (0..n).map(|v| (n, v, big)).collect();
+    arcs.extend(edges.iter().map(|&(u, v, w)| {
+        let w = i128::from(w);
+        (u, v, if maximize { top - w } else { w })
+    }));
+    let chosen = edmonds(n + 1, n, &arcs).unwrap_or_default();
+    if chosen.iter().filter(|&&i| i < n).count() != 1 || n == 0 {
+        return Err(Error::InvalidArgument(
+            "the graph has no spanning arborescence".into(),
+        ));
+    }
+    let picked: Vec<(usize, usize, u64)> = chosen
+        .into_iter()
+        .filter(|&i| i >= n)
+        .map(|i| edges[i - n])
+        .collect();
+    Ok(to_weighted(g, picked))
+}
+
+/// Minimum-weight spanning arborescence of a directed graph (Chu–Liu/Edmonds over every
+/// root), as `(u, v, weight)` sorted. `InvalidArgument` if none exists.
+pub fn minimum_spanning_arborescence(snapshot: &Snapshot) -> Result<Vec<WeightedEdge>> {
+    let g = snapshot.frozen();
+    require_directed(&g)?;
+    arborescence(&g, false)
+}
+
+/// Maximum-weight spanning arborescence of a directed graph. `InvalidArgument` if none exists.
+pub fn maximum_spanning_arborescence(snapshot: &Snapshot) -> Result<Vec<WeightedEdge>> {
+    let g = snapshot.frozen();
+    require_directed(&g)?;
+    arborescence(&g, true)
+}
+
+/// Maximum-weight branching of a directed graph (Edmonds): a forest of arborescences with the
+/// largest total weight. Edges of weight 0 are never needed and are left out.
+pub fn maximum_branching(snapshot: &Snapshot) -> Result<Vec<WeightedEdge>> {
+    let g = snapshot.frozen();
+    require_directed(&g)?;
+    let n = g.n();
+    let edges = g.edge_list();
+    // Super root n with free arcs to every node; minimizing -w picks the heaviest branching.
+    let mut arcs: Vec<(usize, usize, i128)> = (0..n).map(|v| (n, v, 0)).collect();
+    arcs.extend(edges.iter().map(|&(u, v, w)| (u, v, -i128::from(w))));
+    let chosen = edmonds(n + 1, n, &arcs).unwrap_or_default();
+    let picked: Vec<(usize, usize, u64)> = chosen
+        .into_iter()
+        .filter(|&i| i >= n)
+        .map(|i| edges[i - n])
+        .collect();
+    Ok(to_weighted(&g, picked))
+}
+
+/// Removes non-terminal leaves repeatedly from an edge set; returns the remaining edges.
+fn prune(n: usize, edges: Vec<(usize, usize, u64)>, terminal: &[bool]) -> Vec<(usize, usize, u64)> {
+    let mut deg = vec![0usize; n];
+    for &(u, v, _) in &edges {
+        deg[u] += 1;
+        deg[v] += 1;
+    }
+    let mut alive = vec![true; edges.len()];
+    loop {
+        let mut changed = false;
+        for (i, &(u, v, _)) in edges.iter().enumerate() {
+            if alive[i] && ((deg[u] == 1 && !terminal[u]) || (deg[v] == 1 && !terminal[v])) {
+                alive[i] = false;
+                deg[u] -= 1;
+                deg[v] -= 1;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    edges
+        .into_iter()
+        .zip(alive)
+        .filter_map(|(e, a)| a.then_some(e))
+        .collect()
+}
+
+/// Approximate minimum Steiner tree of an undirected graph: a tree connecting `terminals`.
+/// `method` is `"mehlhorn"` (default; one multi-source search, `O(m + n log n)`) or `"kou"`
+/// (metric closure over the terminals, one search per terminal). Both are within
+/// `2 (1 - 1/l)` of optimal for `l` leaves. Edges as `(u, v, weight)` with `u <= v`, sorted;
+/// `NotConnected` if the terminals are not in one component.
+pub fn steiner_tree(
+    snapshot: &Snapshot,
+    terminals: &[&str],
+    method: Option<&str>,
+) -> Result<Vec<WeightedEdge>> {
+    let g = snapshot.frozen();
+    require_undirected(&g)?;
+    let n = g.n();
+    let mut terms = g.indexes(terminals)?;
+    terms.sort_unstable();
+    terms.dedup();
+    let mut is_term = vec![false; n];
+    for &t in &terms {
+        is_term[t] = true;
+    }
+    if terms.len() <= 1 {
+        return Ok(Vec::new());
+    }
+    let path_edges =
+        |tree: &super::search::Tree, mut v: usize, out: &mut Vec<(usize, usize, u64)>| {
+            while tree.pred[v] != NONE {
+                let p = tree.pred[v] as usize;
+                out.push((p.min(v), p.max(v), g.weight(p, v).unwrap_or(0)));
+                v = p;
+            }
+        };
+    let mut expanded: Vec<(usize, usize, u64)> = Vec::new();
+    match method.unwrap_or("mehlhorn") {
+        "mehlhorn" => {
+            let tree = search(&g, &terms, true, false, None, None);
+            let base: Vec<usize> = (0..n)
+                .map(|v| {
+                    if tree.dist[v] == INF {
+                        NONE as usize
+                    } else {
+                        tree.path(v)[0]
+                    }
+                })
+                .collect();
+            // Cheapest bridge edge between the regions of every pair of terminals.
+            let mut bridges: std::collections::BTreeMap<(usize, usize), (u128, usize, usize)> =
+                Default::default();
+            for (u, v, w) in g.edge_list() {
+                let (a, b) = (base[u], base[v]);
+                if a == NONE as usize || b == NONE as usize || a == b {
+                    continue;
+                }
+                let cost = tree.dist[u] + u128::from(w) + tree.dist[v];
+                let key = (a.min(b), a.max(b));
+                let entry = bridges.entry(key).or_insert((cost, u, v));
+                if cost < entry.0 {
+                    *entry = (cost, u, v);
+                }
+            }
+            // ((component a, component b), (cost, u, v)) by increasing cost.
+            let mut order: Vec<_> = bridges.into_iter().collect();
+            order.sort_by_key(|&(k, (c, _, _)): &((usize, usize), (u128, usize, usize))| (c, k));
+            let mut dsu = Dsu::new(n);
+            let mut joined = 0;
+            for ((a, b), (_, u, v)) in order {
+                if dsu.union(a, b) {
+                    joined += 1;
+                    expanded.push((u.min(v), u.max(v), g.weight(u, v).unwrap_or(0)));
+                    path_edges(&tree, u, &mut expanded);
+                    path_edges(&tree, v, &mut expanded);
+                }
+            }
+            if joined + 1 != terms.len() {
+                return Err(Error::NotConnected(
+                    "the terminals are not in one connected component".into(),
+                ));
+            }
+        }
+        "kou" => {
+            let trees: Vec<super::search::Tree> = terms
+                .iter()
+                .map(|&t| search(&g, &[t], true, false, None, None))
+                .collect();
+            let mut closure: Vec<(u128, usize, usize)> = Vec::new();
+            for i in 0..terms.len() {
+                for j in i + 1..terms.len() {
+                    let d = trees[i].dist[terms[j]];
+                    if d != INF {
+                        closure.push((d, i, j));
+                    }
+                }
+            }
+            closure.sort_unstable();
+            let mut dsu = Dsu::new(terms.len());
+            let mut joined = 0;
+            for (_, i, j) in closure {
+                if dsu.union(i, j) {
+                    joined += 1;
+                    path_edges(&trees[i], terms[j], &mut expanded);
+                }
+            }
+            if joined + 1 != terms.len() {
+                return Err(Error::NotConnected(
+                    "the terminals are not in one connected component".into(),
+                ));
+            }
+        }
+        other => {
+            return Err(Error::InvalidArgument(format!(
+                "method must be \"mehlhorn\" or \"kou\", not {other:?}"
+            )));
+        }
+    }
+    expanded.sort_unstable();
+    expanded.dedup();
+    let mut by_weight = expanded;
+    by_weight.sort_by_key(|&(u, v, w)| (w, u, v));
+    let mst = kruskal(n, by_weight);
+    let mut pruned = prune(n, mst, &is_term);
+    pruned.sort_unstable();
+    Ok(to_weighted(&g, pruned))
+}

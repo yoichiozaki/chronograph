@@ -1,0 +1,253 @@
+//! Link prediction scores for node pairs and node similarity (SimRank).
+//!
+//! The pair scores follow NetworkX: neighbor sets come from the undirected adjacency (a
+//! self-loop makes a node its own neighbor), common neighbors exclude the pair itself, and
+//! degrees count a self-loop twice. Without explicit pairs, every pair of distinct non-adjacent
+//! nodes is scored, in ID order.
+
+use std::sync::Arc;
+
+use super::frozen::Frozen;
+use super::search::{INF, search};
+use super::{NodeMap, check_probability, require_undirected, to_ids, to_map};
+use crate::error::{Error, Result};
+use crate::graph::Snapshot;
+
+/// A scored pair `(u, v, score)`.
+pub type ScoredPair = (Arc<str>, Arc<str>, f64);
+
+/// Resolves the pairs to score: the given ones, or all non-adjacent pairs `u < v`.
+fn pairs_of(g: &Frozen, pairs: Option<&[(&str, &str)]>) -> Result<Vec<(usize, usize)>> {
+    match pairs {
+        Some(p) => p
+            .iter()
+            .map(|(u, v)| Ok((g.index(u)?, g.index(v)?)))
+            .collect(),
+        None => {
+            let mut out = Vec::new();
+            for u in 0..g.n() {
+                for v in u + 1..g.n() {
+                    if !g.has_edge(u, v) {
+                        out.push((u, v));
+                    }
+                }
+            }
+            Ok(out)
+        }
+    }
+}
+
+fn common_list(g: &Frozen, u: usize, v: usize) -> Vec<usize> {
+    let (a, b) = (g.out(u), g.out(v));
+    let (mut i, mut j) = (0, 0);
+    let mut out = Vec::new();
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                let w = a[i] as usize;
+                if w != u && w != v {
+                    out.push(w);
+                }
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    out
+}
+
+fn score_pairs(
+    snapshot: &Snapshot,
+    pairs: Option<&[(&str, &str)]>,
+    score: impl Fn(&Frozen, usize, usize) -> f64,
+) -> Result<Vec<ScoredPair>> {
+    let g = snapshot.frozen();
+    require_undirected(&g)?;
+    Ok(pairs_of(&g, pairs)?
+        .into_iter()
+        .map(|(u, v)| (g.id(u), g.id(v), score(&g, u, v)))
+        .collect())
+}
+
+/// Common neighbors of `u` and `v` (excluding `u` and `v`), sorted. Undirected graphs only.
+pub fn common_neighbors(snapshot: &Snapshot, u: &str, v: &str) -> Result<Vec<Arc<str>>> {
+    let g = snapshot.frozen();
+    require_undirected(&g)?;
+    let (a, b) = (g.index(u)?, g.index(v)?);
+    Ok(to_ids(&g, common_list(&g, a, b)))
+}
+
+/// Jaccard coefficient `|N(u) ∩ N(v)| / |N(u) ∪ N(v)|` (0 if both are empty); the
+/// intersection counts common neighbors other than `u` and `v`, as in NetworkX.
+pub fn jaccard_coefficient(
+    snapshot: &Snapshot,
+    pairs: Option<&[(&str, &str)]>,
+) -> Result<Vec<ScoredPair>> {
+    score_pairs(snapshot, pairs, |g, u, v| {
+        let (a, b) = (g.out(u), g.out(v));
+        let inter = a.iter().filter(|x| b.binary_search(x).is_ok()).count();
+        let union = a.len() + b.len() - inter;
+        let common = common_list(g, u, v).len();
+        if union == 0 {
+            0.0
+        } else {
+            common as f64 / union as f64
+        }
+    })
+}
+
+/// Adamic–Adar index: the sum of `1 / ln(degree)` over common neighbors.
+pub fn adamic_adar_index(
+    snapshot: &Snapshot,
+    pairs: Option<&[(&str, &str)]>,
+) -> Result<Vec<ScoredPair>> {
+    score_pairs(snapshot, pairs, |g, u, v| {
+        common_list(g, u, v)
+            .into_iter()
+            .map(|w| 1.0 / (g.degree(w) as f64).ln())
+            .sum()
+    })
+}
+
+/// Resource allocation index: the sum of `1 / degree` over common neighbors.
+pub fn resource_allocation_index(
+    snapshot: &Snapshot,
+    pairs: Option<&[(&str, &str)]>,
+) -> Result<Vec<ScoredPair>> {
+    score_pairs(snapshot, pairs, |g, u, v| {
+        common_list(g, u, v)
+            .into_iter()
+            .map(|w| 1.0 / g.degree(w) as f64)
+            .sum()
+    })
+}
+
+/// Preferential attachment score `degree(u) * degree(v)`.
+pub fn preferential_attachment(
+    snapshot: &Snapshot,
+    pairs: Option<&[(&str, &str)]>,
+) -> Result<Vec<ScoredPair>> {
+    score_pairs(snapshot, pairs, |g, u, v| {
+        (g.degree(u) * g.degree(v)) as f64
+    })
+}
+
+/// Common-neighbor and centrality based parameterized algorithm (CCPA, Ahmad et al.):
+/// `alpha * |CN(u, v)| + (1 - alpha) * n / d(u, v)` with hop distance `d` (`u != v`). An
+/// unreachable pair scores only its common-neighbor term.
+pub fn common_neighbor_centrality(
+    snapshot: &Snapshot,
+    pairs: Option<&[(&str, &str)]>,
+    alpha: f64,
+) -> Result<Vec<ScoredPair>> {
+    check_probability("alpha", alpha)?;
+    let g = snapshot.frozen();
+    require_undirected(&g)?;
+    let pairs = pairs_of(&g, pairs)?;
+    if pairs.iter().any(|&(u, v)| u == v) {
+        return Err(Error::InvalidArgument(
+            "the CCPA score of a node with itself is undefined".into(),
+        ));
+    }
+    let n = g.n() as f64;
+    let mut cache: NodeMap<Vec<u128>> = NodeMap::new();
+    let mut out = Vec::with_capacity(pairs.len());
+    for (u, v) in pairs {
+        let dist = cache
+            .entry(g.id(u))
+            .or_insert_with(|| search(&g, &[u], false, false, None, None).dist);
+        let cn = common_list(&g, u, v).len() as f64;
+        let d = dist[v];
+        let score = if d == INF {
+            alpha * cn
+        } else {
+            alpha * cn + (1.0 - alpha) * n / d as f64
+        };
+        out.push((g.id(u), g.id(v), score));
+    }
+    Ok(out)
+}
+
+/// SimRank similarity of every pair of nodes (Jeh and Widom): `s(u, u) = 1` and
+/// `s(u, v) = C / (|I(u)| |I(v)|) * sum over a in I(u), b in I(v) of s(a, b)`, where `I` are the
+/// in-neighbors (neighbors if undirected) and `C` the importance factor. Jacobi iteration
+/// until every entry changes by at most `tolerance * (1 + |old|)`; with `weighted` each
+/// in-neighbor counts by its edge weight instead of 1. `O(n m)` per iteration, `O(n^2)` memory.
+pub fn simrank_similarity(
+    snapshot: &Snapshot,
+    importance_factor: f64,
+    max_iterations: u32,
+    tolerance: f64,
+    weighted: bool,
+) -> Result<NodeMap<NodeMap<f64>>> {
+    check_probability("importance_factor", importance_factor)?;
+    super::check_positive("tolerance", tolerance)?;
+    let g = snapshot.frozen();
+    let n = g.n();
+    // Normalized in-weights per node: a node's in-neighbors and their shares.
+    let shares: Vec<Vec<(usize, f64)>> = (0..n)
+        .map(|v| {
+            let (from, ws) = g.adj(v, g.directed);
+            let total: f64 = if weighted {
+                ws.iter().map(|&w| w as f64).sum()
+            } else {
+                from.len() as f64
+            };
+            if total == 0.0 {
+                return Vec::new();
+            }
+            from.iter()
+                .zip(ws)
+                .map(|(&u, &w)| (u as usize, if weighted { w as f64 } else { 1.0 } / total))
+                .collect()
+        })
+        .collect();
+    let mut sim = vec![0.0f64; n * n];
+    for v in 0..n {
+        sim[v * n + v] = 1.0;
+    }
+    let mut tmp = vec![0.0f64; n * n];
+    let mut next = vec![0.0f64; n * n];
+    let mut converged = n == 0;
+    for _ in 0..max_iterations {
+        // tmp[a][v] = sum over b in I(v) of share(b) * sim[a][b]
+        for a in 0..n {
+            let row = &sim[a * n..(a + 1) * n];
+            for v in 0..n {
+                tmp[a * n + v] = shares[v].iter().map(|&(b, s)| s * row[b]).sum();
+            }
+        }
+        // next[u][v] = C * sum over a in I(u) of share(a) * tmp[a][v]
+        for u in 0..n {
+            for v in 0..n {
+                next[u * n + v] = if u == v {
+                    1.0
+                } else {
+                    importance_factor
+                        * shares[u]
+                            .iter()
+                            .map(|&(a, s)| s * tmp[a * n + v])
+                            .sum::<f64>()
+                };
+            }
+        }
+        let close = next
+            .iter()
+            .zip(&sim)
+            .all(|(new, old)| (new - old).abs() <= tolerance * (1.0 + old.abs()));
+        std::mem::swap(&mut sim, &mut next);
+        if close {
+            converged = true;
+            break;
+        }
+    }
+    if !converged {
+        return Err(Error::NoConvergence(max_iterations));
+    }
+    Ok(to_map(
+        &g,
+        (0..n).map(|u| (u, to_map(&g, (0..n).map(|v| (v, sim[u * n + v]))))),
+    ))
+}

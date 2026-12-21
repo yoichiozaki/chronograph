@@ -1,0 +1,728 @@
+//! Centrality: degree, closeness, harmonic, betweenness (of nodes and edges; exact, sampled and
+//! for subsets), eigenvector, Katz, HITS, Laplacian centrality and VoteRank.
+//!
+//! Betweenness uses Brandes' accumulation (`O(nm)` unweighted, `O(nm + n^2 log n)` weighted)
+//! and, like closeness and harmonic centrality, runs its per-source searches in parallel with
+//! a deterministic reduction. Scores follow the NetworkX definitions and scaling conventions.
+
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+use std::sync::Arc;
+
+use super::frozen::{Frozen, NONE};
+use super::parallel::{chunked, map_items, sum_parts};
+use super::rng::Rng;
+use super::search::{INF, search, step};
+use super::{
+    EdgeMap, NodeMap, check_positive, require_directed, require_nodes, require_undirected, to_edge,
+    to_ids, to_map,
+};
+use crate::error::{Error, Result};
+use crate::graph::Snapshot;
+
+fn scaled(g: &Frozen, degree: impl Fn(usize) -> usize) -> NodeMap<f64> {
+    let n = g.n();
+    if n <= 1 {
+        return to_map(g, (0..n).map(|v| (v, 1.0)));
+    }
+    let s = 1.0 / (n as f64 - 1.0);
+    to_map(g, (0..n).map(|v| (v, degree(v) as f64 * s)))
+}
+
+/// Degree divided by `n - 1` (every node scores 1 when `n <= 1`). A self-loop adds 2 to an
+/// undirected degree; a directed degree is in-degree plus out-degree.
+pub fn degree_centrality(snapshot: &Snapshot) -> NodeMap<f64> {
+    let g = snapshot.frozen();
+    scaled(&g, |v| g.degree(v))
+}
+
+/// In-degree divided by `n - 1`. Directed graphs only.
+pub fn in_degree_centrality(snapshot: &Snapshot) -> Result<NodeMap<f64>> {
+    let g = snapshot.frozen();
+    require_directed(&g)?;
+    Ok(scaled(&g, |v| g.inc(v).len()))
+}
+
+/// Out-degree divided by `n - 1`. Directed graphs only.
+pub fn out_degree_centrality(snapshot: &Snapshot) -> Result<NodeMap<f64>> {
+    let g = snapshot.frozen();
+    require_directed(&g)?;
+    Ok(scaled(&g, |v| g.out(v).len()))
+}
+
+/// Distances *to* every node from the nodes that reach it, one search per node in parallel;
+/// `f(distances)` turns each node's distance vector into its score.
+fn per_target<T: Send>(g: &Frozen, weighted: bool, f: impl Fn(&[u128]) -> T + Sync) -> Vec<T> {
+    let n = g.n();
+    map_items(
+        n,
+        n * (n + g.entries()),
+        || (),
+        |_, v| f(&search(g, &[v], weighted, g.directed, None, None).dist),
+    )
+}
+
+/// Closeness centrality: `(r - 1) / s` where `s` is the sum of distances from the `r - 1`
+/// other nodes that reach the node (incoming distances if directed); 0 if none does. With
+/// `wf_improved` (Wasserman–Faust) the score is scaled by `(r - 1) / (n - 1)` so that nodes in
+/// small components score lower.
+pub fn closeness_centrality(
+    snapshot: &Snapshot,
+    weighted: bool,
+    wf_improved: bool,
+) -> NodeMap<f64> {
+    let g = snapshot.frozen();
+    let n = g.n();
+    let scores = per_target(&g, weighted, |dist| {
+        let (mut reach, mut total) = (0usize, 0u128);
+        for &d in dist {
+            if d != INF {
+                reach += 1;
+                total += d;
+            }
+        }
+        let mut c = 0.0;
+        if total > 0 && n > 1 {
+            c = (reach as f64 - 1.0) / total as f64;
+            if wf_improved {
+                c *= (reach as f64 - 1.0) / (n as f64 - 1.0);
+            }
+        }
+        c
+    });
+    to_map(&g, scores.into_iter().enumerate())
+}
+
+/// Harmonic centrality: the sum of `1 / d(u, v)` over the nodes `u` that reach `v`. Pairs at
+/// distance 0 (the node itself, or zero-weight edges) are skipped.
+pub fn harmonic_centrality(snapshot: &Snapshot, weighted: bool) -> NodeMap<f64> {
+    let g = snapshot.frozen();
+    let scores = per_target(&g, weighted, |dist| {
+        dist.iter()
+            .filter(|&&d| d != INF && d != 0)
+            .map(|&d| 1.0 / d as f64)
+            .sum::<f64>()
+    });
+    to_map(&g, scores.into_iter().enumerate())
+}
+
+/// Reusable state of Brandes' single-source path counting and dependency accumulation.
+struct Brandes<'g> {
+    g: &'g Frozen,
+    weighted: bool,
+    dist: Vec<u128>,
+    sigma: Vec<f64>,
+    delta: Vec<f64>,
+    pos: Vec<u32>,
+    order: Vec<u32>,
+    heap: BinaryHeap<Reverse<(u128, u32)>>,
+}
+
+impl<'g> Brandes<'g> {
+    fn new(g: &'g Frozen, weighted: bool) -> Self {
+        let n = g.n();
+        Brandes {
+            g,
+            weighted,
+            dist: vec![INF; n],
+            sigma: vec![0.0; n],
+            delta: vec![0.0; n],
+            pos: vec![NONE; n],
+            order: Vec::new(),
+            heap: BinaryHeap::new(),
+        }
+    }
+
+    /// Counts shortest paths from `s`: `sigma[v]` paths reach `v`, settled in `order`. With
+    /// zero-weight edges, an edge between equally distant nodes counts only in settle order.
+    fn count(&mut self, s: usize) {
+        for &v in &self.order {
+            let v = v as usize;
+            self.dist[v] = INF;
+            self.sigma[v] = 0.0;
+            self.delta[v] = 0.0;
+            self.pos[v] = NONE;
+        }
+        self.order.clear();
+        self.dist[s] = 0;
+        self.sigma[s] = 1.0;
+        if !self.weighted {
+            self.pos[s] = 0;
+            self.order.push(s as u32);
+            let mut head = 0;
+            while head < self.order.len() {
+                let x = self.order[head] as usize;
+                head += 1;
+                let next = self.dist[x] + 1;
+                for &y in self.g.out(x) {
+                    let y = y as usize;
+                    if self.dist[y] == INF {
+                        self.dist[y] = next;
+                        self.pos[y] = self.order.len() as u32;
+                        self.order.push(y as u32);
+                    }
+                    if self.dist[y] == next {
+                        self.sigma[y] += self.sigma[x];
+                    }
+                }
+            }
+            return;
+        }
+        self.heap.push(Reverse((0, s as u32)));
+        while let Some(Reverse((d, x))) = self.heap.pop() {
+            let x = x as usize;
+            if d > self.dist[x] || self.pos[x] != NONE {
+                continue;
+            }
+            self.pos[x] = self.order.len() as u32;
+            self.order.push(x as u32);
+            let (to, ws) = self.g.adj(x, false);
+            for (&y, &w) in to.iter().zip(ws) {
+                let y = y as usize;
+                let nd = d + u128::from(w);
+                if nd < self.dist[y] {
+                    self.dist[y] = nd;
+                    self.sigma[y] = self.sigma[x];
+                    self.heap.push(Reverse((nd, y as u32)));
+                } else if nd == self.dist[y] && self.pos[y] == NONE {
+                    self.sigma[y] += self.sigma[x];
+                }
+            }
+        }
+    }
+
+    /// Accumulates dependencies in reverse settle order: `plus(w)` is the share of paths that
+    /// end at `w` (1 for all pairs). Calls `arc(entry, c)` for the in-adjacency entry of every
+    /// shortest-path arc with the dependency `c` it carries.
+    fn accumulate(&mut self, plus: impl Fn(usize) -> f64, mut arc: impl FnMut(usize, f64)) {
+        let directed = self.g.directed;
+        for i in (0..self.order.len()).rev() {
+            let w = self.order[i] as usize;
+            let coeff = (plus(w) + self.delta[w]) / self.sigma[w];
+            let start = self.g.inc_start(w);
+            let (from, ws) = self.g.adj(w, directed);
+            for (k, (&v, &wt)) in from.iter().zip(ws).enumerate() {
+                let v = v as usize;
+                if self.pos[v] == NONE
+                    || self.pos[v] >= self.pos[w]
+                    || self.dist[v] + step(self.weighted, wt) != self.dist[w]
+                {
+                    continue;
+                }
+                let c = self.sigma[v] * coeff;
+                self.delta[v] += c;
+                arc(start + k, c);
+            }
+        }
+    }
+}
+
+/// Raw (unscaled) node betweenness from the given sources.
+fn node_betweenness(g: &Frozen, weighted: bool, sources: &[usize], endpoints: bool) -> Vec<f64> {
+    let n = g.n();
+    let parts = chunked(
+        sources.len(),
+        sources.len() * (n + g.entries()),
+        || Brandes::new(g, weighted),
+        |b, range| {
+            let mut bc = vec![0.0; n];
+            for &s in &sources[range] {
+                b.count(s);
+                b.accumulate(|_| 1.0, |_, _| {});
+                if endpoints {
+                    bc[s] += (b.order.len() - 1) as f64;
+                }
+                for &w in &b.order {
+                    let w = w as usize;
+                    if w != s {
+                        bc[w] += b.delta[w] + if endpoints { 1.0 } else { 0.0 };
+                    }
+                }
+            }
+            bc
+        },
+    );
+    sum_parts(n, parts)
+}
+
+/// NetworkX's rescaling of node betweenness, including source sampling.
+fn rescale(
+    bc: &mut [f64],
+    normalized: bool,
+    directed: bool,
+    k: Option<usize>,
+    endpoints: bool,
+    sampled: &[usize],
+) {
+    let n = bc.len();
+    let big_n = if endpoints { n } else { n.saturating_sub(1) };
+    if big_n < 2 {
+        return;
+    }
+    let pairs = big_n as f64;
+    let correction = if directed { 1.0 } else { 2.0 };
+    let k_source = k.unwrap_or(big_n) as f64;
+    if k.is_none() || endpoints {
+        let scale = if normalized {
+            1.0 / (k_source * (pairs - 1.0))
+        } else {
+            pairs / (k_source * correction)
+        };
+        if scale != 1.0 {
+            bc.iter_mut().for_each(|x| *x *= scale);
+        }
+        return;
+    }
+    // Sampling without endpoints: a sampled source is never an intermediate node of its own
+    // paths, so it is estimated from the other k - 1 sources (undefined, NaN, when k = 1).
+    let (source_scale, other_scale) = if normalized {
+        (
+            if k_source > 1.0 {
+                1.0 / ((k_source - 1.0) * (pairs - 1.0))
+            } else {
+                f64::NAN
+            },
+            1.0 / (k_source * (pairs - 1.0)),
+        )
+    } else {
+        (
+            if k_source > 1.0 {
+                pairs / ((k_source - 1.0) * correction)
+            } else {
+                f64::NAN
+            },
+            pairs / (k_source * correction),
+        )
+    };
+    let mut is_source = vec![false; n];
+    for &s in sampled {
+        is_source[s] = true;
+    }
+    for (v, x) in bc.iter_mut().enumerate() {
+        *x *= if is_source[v] {
+            source_scale
+        } else {
+            other_scale
+        };
+    }
+}
+
+/// Betweenness centrality: for every node, the sum over pairs `(s, t)` of the fraction of
+/// shortest `s`–`t` paths through it (Brandes). `normalized` divides by the number of pairs;
+/// otherwise undirected scores count unordered pairs once. `endpoints` counts the pair's own
+/// endpoints too.
+pub fn betweenness_centrality(
+    snapshot: &Snapshot,
+    weighted: bool,
+    normalized: bool,
+    endpoints: bool,
+) -> NodeMap<f64> {
+    let g = snapshot.frozen();
+    let sources: Vec<usize> = (0..g.n()).collect();
+    let mut bc = node_betweenness(&g, weighted, &sources, endpoints);
+    rescale(&mut bc, normalized, g.directed, None, endpoints, &[]);
+    to_map(&g, bc.into_iter().enumerate())
+}
+
+/// Betweenness estimated from `k` source nodes sampled with `seed` (Brandes–Pich), scaled to
+/// estimate [`betweenness_centrality`]; `k = n` gives the exact scores. `1 <= k <= n`.
+pub fn approximate_betweenness_centrality(
+    snapshot: &Snapshot,
+    k: usize,
+    seed: u64,
+    weighted: bool,
+    normalized: bool,
+    endpoints: bool,
+) -> Result<NodeMap<f64>> {
+    let g = snapshot.frozen();
+    if k == 0 || k > g.n() {
+        return Err(Error::InvalidArgument(format!(
+            "k must be between 1 and the number of nodes ({}), got {k}",
+            g.n()
+        )));
+    }
+    let sources = Rng::new(seed).sample(g.n(), k);
+    let mut bc = node_betweenness(&g, weighted, &sources, endpoints);
+    rescale(
+        &mut bc,
+        normalized,
+        g.directed,
+        Some(k),
+        endpoints,
+        &sources,
+    );
+    Ok(to_map(&g, bc.into_iter().enumerate()))
+}
+
+/// Betweenness counted only over paths from `sources` to `targets`. `normalized` divides by
+/// `(n - 1)(n - 2)`; otherwise undirected scores are halved.
+pub fn betweenness_centrality_subset(
+    snapshot: &Snapshot,
+    sources: &[&str],
+    targets: &[&str],
+    weighted: bool,
+    normalized: bool,
+) -> Result<NodeMap<f64>> {
+    let g = snapshot.frozen();
+    let n = g.n();
+    let mut sources = g.indexes(sources)?;
+    sources.sort_unstable();
+    sources.dedup();
+    let mut is_target = vec![false; n];
+    for t in g.indexes(targets)? {
+        is_target[t] = true;
+    }
+    let parts = chunked(
+        sources.len(),
+        sources.len() * (n + g.entries()),
+        || Brandes::new(&g, weighted),
+        |b, range| {
+            let mut bc = vec![0.0; n];
+            for &s in &sources[range] {
+                b.count(s);
+                b.accumulate(
+                    |w| if is_target[w] && w != s { 1.0 } else { 0.0 },
+                    |_, _| {},
+                );
+                for &w in &b.order {
+                    let w = w as usize;
+                    if w != s {
+                        bc[w] += b.delta[w];
+                    }
+                }
+            }
+            bc
+        },
+    );
+    let mut bc = sum_parts(n, parts);
+    let scale = if normalized {
+        (n > 2).then(|| 1.0 / ((n - 1) * (n - 2)) as f64)
+    } else {
+        (!g.directed).then_some(0.5)
+    };
+    if let Some(scale) = scale {
+        bc.iter_mut().for_each(|x| *x *= scale);
+    }
+    Ok(to_map(&g, bc.into_iter().enumerate()))
+}
+
+/// Edge betweenness: for every edge, the sum over pairs of the fraction of shortest paths
+/// that use it. `normalized` divides by `n (n - 1)`; otherwise undirected scores are halved.
+/// Keys are edges `(u, v)` (`u <= v` if undirected).
+pub fn edge_betweenness_centrality(
+    snapshot: &Snapshot,
+    weighted: bool,
+    normalized: bool,
+) -> EdgeMap<f64> {
+    let g = snapshot.frozen();
+    let n = g.n();
+    let entries = g.entries();
+    let parts = chunked(
+        n,
+        n * (n + entries),
+        || Brandes::new(&g, weighted),
+        |b, range| {
+            let mut eb = vec![0.0; entries];
+            for s in range {
+                b.count(s);
+                b.accumulate(|_| 1.0, |e, c| eb[e] += c);
+            }
+            eb
+        },
+    );
+    let flow = sum_parts(entries, parts);
+    let scale = if normalized {
+        (n > 1).then(|| 1.0 / (n * (n - 1)) as f64)
+    } else {
+        (!g.directed).then_some(0.5)
+    };
+    let mut out = EdgeMap::new();
+    for (u, v, _) in g.edge_list() {
+        // In-adjacency entry of arc u -> v, plus v -> u for an undirected edge.
+        let entry = |from: usize, to: usize| {
+            let i = g.inc(to).binary_search(&(from as u32)).unwrap_or(0);
+            g.inc_start(to) + i
+        };
+        let mut value = if u == v { 0.0 } else { flow[entry(u, v)] };
+        if !g.directed && u != v {
+            value += flow[entry(v, u)];
+        }
+        if let Some(scale) = scale {
+            value *= scale;
+        }
+        out.insert(to_edge(&g, u, v), value);
+    }
+    out
+}
+
+/// In-neighbor sums `sum_u x[u] * w(u, v)` (incident neighbors if undirected), with weights
+/// as strengths or 1.
+fn in_products(g: &Frozen, x: &[f64], weighted: bool, out: &mut [f64]) {
+    for (v, o) in out.iter_mut().enumerate() {
+        let (from, ws) = g.adj(v, g.directed);
+        *o = from
+            .iter()
+            .zip(ws)
+            .map(|(&u, &w)| x[u as usize] * if weighted { w as f64 } else { 1.0 })
+            .sum();
+    }
+}
+
+fn norm2(x: &[f64]) -> f64 {
+    x.iter().map(|v| v * v).sum::<f64>().sqrt()
+}
+
+/// Eigenvector centrality by power iteration on `A + I` (in-edges, so a node is central when
+/// central nodes point to it). Weights are strengths when `weighted`. Converges when the L1
+/// change is below `n * tol`; [`Error::NoConvergence`] after `max_iter` iterations.
+pub fn eigenvector_centrality(
+    snapshot: &Snapshot,
+    weighted: bool,
+    max_iter: u32,
+    tol: f64,
+) -> Result<NodeMap<f64>> {
+    let g = snapshot.frozen();
+    require_nodes(&g, "eigenvector centrality")?;
+    check_positive("tol", tol)?;
+    let n = g.n();
+    let mut x = vec![1.0 / n as f64; n];
+    let mut next = vec![0.0; n];
+    for _ in 0..max_iter {
+        in_products(&g, &x, weighted, &mut next);
+        for (y, &old) in next.iter_mut().zip(&x) {
+            *y += old;
+        }
+        let norm = norm2(&next);
+        let norm = if norm == 0.0 { 1.0 } else { norm };
+        next.iter_mut().for_each(|y| *y /= norm);
+        let err: f64 = next.iter().zip(&x).map(|(a, b)| (a - b).abs()).sum();
+        std::mem::swap(&mut x, &mut next);
+        if err < n as f64 * tol {
+            return Ok(to_map(&g, x.into_iter().enumerate()));
+        }
+    }
+    Err(Error::NoConvergence(max_iter))
+}
+
+/// Katz centrality: the fixed point of `x = alpha * A^T x + beta` by power iteration, scaled
+/// to unit Euclidean norm when `normalized`. `alpha` must be below the reciprocal of the
+/// largest eigenvalue of the adjacency matrix for convergence. Empty for a graph without nodes.
+pub fn katz_centrality(
+    snapshot: &Snapshot,
+    alpha: f64,
+    beta: f64,
+    weighted: bool,
+    max_iter: u32,
+    tol: f64,
+    normalized: bool,
+) -> Result<NodeMap<f64>> {
+    let g = snapshot.frozen();
+    check_positive("tol", tol)?;
+    if !alpha.is_finite() || !beta.is_finite() {
+        return Err(Error::InvalidArgument(
+            "alpha and beta must be finite numbers".into(),
+        ));
+    }
+    let n = g.n();
+    if n == 0 {
+        return Ok(NodeMap::new());
+    }
+    let mut x = vec![0.0; n];
+    let mut next = vec![0.0; n];
+    for _ in 0..max_iter {
+        in_products(&g, &x, weighted, &mut next);
+        next.iter_mut().for_each(|y| *y = alpha * *y + beta);
+        let err: f64 = next.iter().zip(&x).map(|(a, b)| (a - b).abs()).sum();
+        std::mem::swap(&mut x, &mut next);
+        if err < n as f64 * tol {
+            if normalized {
+                let s = norm2(&x);
+                let s = if s == 0.0 { 1.0 } else { 1.0 / s };
+                x.iter_mut().for_each(|y| *y *= s);
+            }
+            return Ok(to_map(&g, x.into_iter().enumerate()));
+        }
+    }
+    Err(Error::NoConvergence(max_iter))
+}
+
+/// HITS hub and authority scores (Kleinberg) by power iteration from the uniform vector,
+/// `(hubs, authorities)`. Converges when the L1 change of the hub vector is below `tol`;
+/// `normalized` scales each vector to sum 1. A graph without edges scores `1/n` everywhere.
+pub fn hits(
+    snapshot: &Snapshot,
+    weighted: bool,
+    max_iter: u32,
+    tol: f64,
+    normalized: bool,
+) -> Result<(NodeMap<f64>, NodeMap<f64>)> {
+    let g = snapshot.frozen();
+    check_positive("tol", tol)?;
+    let n = g.n();
+    if n == 0 {
+        return Ok((NodeMap::new(), NodeMap::new()));
+    }
+    let uniform = || to_map(&g, (0..n).map(|v| (v, 1.0 / n as f64)));
+    if g.edges == 0 {
+        return Ok((uniform(), uniform()));
+    }
+    let w = |x: u64| if weighted { x as f64 } else { 1.0 };
+    let mut h = vec![1.0 / n as f64; n];
+    let mut a = vec![0.0; n];
+    let mut converged = false;
+    for _ in 0..max_iter {
+        // a = A^T h, then h = A a.
+        for (v, av) in a.iter_mut().enumerate() {
+            let (from, ws) = g.adj(v, g.directed);
+            *av = from
+                .iter()
+                .zip(ws)
+                .map(|(&u, &x)| h[u as usize] * w(x))
+                .sum();
+        }
+        let mut next = vec![0.0; n];
+        for (u, hv) in next.iter_mut().enumerate() {
+            *hv = g
+                .out(u)
+                .iter()
+                .zip(g.out_w(u))
+                .map(|(&v, &x)| a[v as usize] * w(x))
+                .sum();
+        }
+        let (hmax, amax) = (
+            next.iter().copied().fold(0.0, f64::max),
+            a.iter().copied().fold(0.0, f64::max),
+        );
+        if hmax > 0.0 {
+            next.iter_mut().for_each(|x| *x /= hmax);
+        }
+        if amax > 0.0 {
+            a.iter_mut().for_each(|x| *x /= amax);
+        }
+        let err: f64 = next.iter().zip(&h).map(|(x, y)| (x - y).abs()).sum();
+        h = next;
+        if err < tol {
+            converged = true;
+            break;
+        }
+    }
+    if !converged {
+        return Err(Error::NoConvergence(max_iter));
+    }
+    if normalized {
+        for v in [&mut h, &mut a] {
+            let s: f64 = v.iter().sum();
+            if s > 0.0 {
+                v.iter_mut().for_each(|x| *x /= s);
+            }
+        }
+    }
+    Ok((
+        to_map(&g, h.into_iter().enumerate()),
+        to_map(&g, a.into_iter().enumerate()),
+    ))
+}
+
+/// Laplacian centrality (Qi et al.): the drop in Laplacian energy (the sum of squared
+/// eigenvalues of `L = D - A`) when the node is removed, relative to the full energy when
+/// `normalized`. Computed in closed form, `O(n + m)`; self-loops do not affect `L`.
+/// Undirected graphs only; `InvalidArgument` without nodes, or without edges when normalized.
+pub fn laplacian_centrality(
+    snapshot: &Snapshot,
+    normalized: bool,
+    weighted: bool,
+) -> Result<NodeMap<f64>> {
+    let g = snapshot.frozen();
+    require_undirected(&g)?;
+    require_nodes(&g, "Laplacian centrality")?;
+    let n = g.n();
+    let w = |x: u64| if weighted { x as f64 } else { 1.0 };
+    let degree: Vec<f64> = (0..n)
+        .map(|v| {
+            g.out(v)
+                .iter()
+                .zip(g.out_w(v))
+                .filter(|&(&u, _)| u as usize != v)
+                .map(|(_, &x)| w(x))
+                .sum()
+        })
+        .collect();
+    let mut energy: f64 = degree.iter().map(|d| d * d).sum();
+    for (u, v, x) in g.edge_list() {
+        if u != v {
+            energy += 2.0 * w(x) * w(x);
+        }
+    }
+    if normalized && energy == 0.0 {
+        return Err(Error::InvalidArgument(
+            "normalized Laplacian centrality is undefined without edges (zero energy)".into(),
+        ));
+    }
+    let scores = (0..n).map(|v| {
+        let mut drop = degree[v] * degree[v];
+        for (&u, &x) in g.out(v).iter().zip(g.out_w(v)) {
+            let u = u as usize;
+            if u != v {
+                let x = w(x);
+                drop += 2.0 * degree[u] * x + x * x;
+            }
+        }
+        (v, if normalized { drop / energy } else { drop })
+    });
+    Ok(to_map(&g, scores))
+}
+
+/// VoteRank (Zhang et al.): repeatedly elects the node with the most votes from its neighbors
+/// (in-neighbors' votes go to their predecessors in a directed graph), then lowers the voting
+/// ability of the winner's neighbors by `1 / average degree`. Returns up to `number_of_nodes`
+/// winners (all nodes by default) in election order; stops early when no votes remain.
+pub fn voterank(snapshot: &Snapshot, number_of_nodes: Option<usize>) -> Vec<Arc<str>> {
+    let g = snapshot.frozen();
+    let n = g.n();
+    let rounds = number_of_nodes.unwrap_or(n).min(n);
+    if n == 0 || rounds == 0 {
+        return Vec::new();
+    }
+    let total_degree: usize = if g.directed {
+        (0..n).map(|v| g.out(v).len()).sum()
+    } else {
+        (0..n).map(|v| g.degree(v)).sum()
+    };
+    let average = total_degree as f64 / n as f64;
+    let edges = g.edge_list();
+    let mut score = vec![0.0f64; n];
+    let mut ability = vec![1.0f64; n];
+    let mut elected = vec![false; n];
+    let mut winners = Vec::new();
+    for _ in 0..rounds {
+        score.iter_mut().for_each(|s| *s = 0.0);
+        for &(u, v, _) in &edges {
+            score[u] += ability[v];
+            if !g.directed {
+                score[v] += ability[u];
+            }
+        }
+        for (v, s) in score.iter_mut().enumerate() {
+            if elected[v] {
+                *s = 0.0;
+            }
+        }
+        let mut best = 0;
+        for v in 1..n {
+            if score[v] > score[best] {
+                best = v;
+            }
+        }
+        if score[best] == 0.0 {
+            break;
+        }
+        winners.push(best);
+        elected[best] = true;
+        ability[best] = 0.0;
+        for &u in g.out(best) {
+            let u = u as usize;
+            ability[u] = (ability[u] - 1.0 / average).max(0.0);
+        }
+    }
+    to_ids(&g, winners)
+}

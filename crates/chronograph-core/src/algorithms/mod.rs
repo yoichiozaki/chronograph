@@ -1,0 +1,254 @@
+//! The algorithm library: static algorithms on one snapshot, in the spirit of NetworkX.
+//!
+//! Every function takes a [`Snapshot`] and node IDs, runs on a dense copy of the snapshot's
+//! adjacency in ID order (built on first use and cached in the snapshot) and returns results
+//! keyed by node ID. Conventions shared by the whole library:
+//!
+//! * **Determinism.** Results never depend on insertion order or hashing: nodes are processed
+//!   in UTF-8 byte order of their IDs, neighbors likewise, and ties are broken by ID. Seeded
+//!   algorithms take an explicit `seed` and return the same result on every platform.
+//! * **Weights.** Edge weights are nonnegative integers. Algorithms built on path lengths use
+//!   them by default (`weighted = true`); with `weighted = false` every edge counts 1 (hops).
+//!   Distances are exact `u128` values.
+//! * **Degrees.** Degree-based measures count incident edge ends, as most network-science
+//!   libraries do: a self-loop counts twice in an undirected graph, and the degree of a node in
+//!   a directed graph is its in-degree plus its out-degree.
+//! * **Results.** [`NodeMap`] values iterate in ID order. Lists of nodes are sorted by ID unless
+//!   the order carries meaning (paths, visit orders), and lists of groups are sorted by their
+//!   sorted member lists.
+//! * **Errors.** [`Error::NodeNotFound`] for unknown IDs, [`Error::RequiresDirected`] and
+//!   [`Error::RequiresUndirected`] for the wrong graph kind, [`Error::NotConnected`] when a
+//!   measure needs a connected (strongly connected, if directed) graph,
+//!   [`Error::NoConvergence`] when an iterative method misses its tolerance and
+//!   [`Error::InvalidArgument`] for invalid parameters, or for a graph without nodes where the
+//!   result would be undefined.
+//!
+//! The repository's `docs/library.md` lists every function with its method and complexity.
+//!
+//! ```
+//! use chronograph_core::Graph;
+//! use chronograph_core::algorithms::{betweenness_centrality, diameter, shortest_path_length};
+//!
+//! let mut g = Graph::undirected();
+//! g.add_nodes(["a", "b", "c", "d"])?;
+//! g.add_edges([("a", "b", 1), ("b", "c", 1), ("c", "d", 1), ("a", "d", 5)])?;
+//! let s = g.commit("ring");
+//! assert_eq!(shortest_path_length(&s, "a", "d", true)?, Some(3));
+//! assert_eq!(shortest_path_length(&s, "a", "d", false)?, Some(1));
+//! assert_eq!(diameter(&s, true)?, 3);
+//! let bc = betweenness_centrality(&s, true, true, false);
+//! assert!(bc["b"] > bc["a"]);
+//! # Ok::<(), chronograph_core::Error>(())
+//! ```
+
+// Graph algorithms index several parallel per-node arrays with the same node index, so
+// indexed loops read more clearly here than the iterator chains this lint suggests.
+#![allow(clippy::needless_range_loop)]
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use crate::error::{Error, Result};
+use crate::graph::{Graph, Snapshot};
+
+pub(crate) mod frozen;
+pub(crate) mod parallel;
+pub(crate) mod rng;
+pub(crate) mod search;
+
+mod bipartite;
+mod centrality;
+mod cliques;
+mod clustering;
+mod cohesive;
+mod coloring;
+mod community;
+mod components;
+mod covers;
+mod cuts;
+mod cycles;
+mod dag;
+mod distance;
+mod flows;
+pub mod generators;
+mod hashing;
+mod isomorphism;
+mod links;
+mod matching;
+mod operators;
+mod paths;
+mod spectral;
+mod stats;
+mod traversal;
+mod trees;
+
+pub use bipartite::*;
+pub use centrality::*;
+pub use cliques::{clique_number, find_cliques, max_clique, node_clique_number};
+pub use clustering::{
+    average_clustering, average_degree_connectivity, average_neighbor_degree, clustering,
+    generalized_degree, rich_club_coefficient, square_clustering, transitivity, triangles,
+};
+pub use cohesive::*;
+pub use coloring::*;
+pub use community::*;
+pub use components::*;
+pub use covers::*;
+pub use cuts::*;
+pub use cycles::*;
+pub use dag::*;
+pub use distance::*;
+pub use flows::{
+    edge_connectivity, gomory_hu_tree, maximum_flow, maximum_flow_value, min_cost_flow,
+    minimum_cut, minimum_edge_cut, minimum_node_cut, node_connectivity, stoer_wagner,
+};
+pub use hashing::{weisfeiler_lehman_graph_hash, weisfeiler_lehman_subgraph_hashes};
+pub use isomorphism::*;
+pub use links::*;
+pub use matching::*;
+pub use operators::*;
+pub use paths::*;
+pub use spectral::*;
+pub use stats::*;
+pub use traversal::*;
+pub use trees::*;
+
+use frozen::Frozen;
+
+/// Values keyed by node ID, iterated in UTF-8 byte order of the IDs.
+pub type NodeMap<T> = BTreeMap<Arc<str>, T>;
+
+/// Values keyed by edge `(u, v)`; undirected edges use `u <= v`.
+pub type EdgeMap<T> = BTreeMap<(Arc<str>, Arc<str>), T>;
+
+/// A path as node IDs, from its first to its last node.
+pub type Path = Vec<Arc<str>>;
+
+/// An edge `(u, v)` in node IDs.
+pub type Edge = (Arc<str>, Arc<str>);
+
+/// A list of node IDs.
+pub type Nodes = Vec<Arc<str>>;
+
+/// The two sides of a partition of the nodes (cuts, bisections, bipartite sets).
+pub type Halves = (Nodes, Nodes);
+
+/// An edge `(u, v)` with an exact flow or capacity value.
+pub type FlowEdge = (Arc<str>, Arc<str>, u128);
+
+/// An `f64` ordered by [`f64::total_cmp`], for heap keys.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TotalF64(pub(crate) f64);
+
+impl Eq for TotalF64 {}
+
+impl PartialOrd for TotalF64 {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for TotalF64 {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+pub(crate) fn require_directed(g: &Frozen) -> Result<()> {
+    if g.directed {
+        Ok(())
+    } else {
+        Err(Error::RequiresDirected)
+    }
+}
+
+pub(crate) fn require_undirected(g: &Frozen) -> Result<()> {
+    if g.directed {
+        Err(Error::RequiresUndirected)
+    } else {
+        Ok(())
+    }
+}
+
+/// `InvalidArgument` for a graph without nodes when `what` is undefined for it.
+pub(crate) fn require_nodes(g: &Frozen, what: &str) -> Result<()> {
+    if g.n() == 0 {
+        Err(Error::InvalidArgument(format!(
+            "{what} is undefined for a graph without nodes"
+        )))
+    } else {
+        Ok(())
+    }
+}
+
+pub(crate) fn not_connected(g: &Frozen) -> Error {
+    Error::NotConnected(if g.directed {
+        "the graph is not strongly connected".into()
+    } else {
+        "the graph is not connected".into()
+    })
+}
+
+pub(crate) fn to_ids(g: &Frozen, nodes: impl IntoIterator<Item = usize>) -> Vec<Arc<str>> {
+    nodes.into_iter().map(|v| g.id(v)).collect()
+}
+
+pub(crate) fn to_map<T>(g: &Frozen, values: impl IntoIterator<Item = (usize, T)>) -> NodeMap<T> {
+    values.into_iter().map(|(v, x)| (g.id(v), x)).collect()
+}
+
+/// `(u, v)` in IDs, with `u <= v` for undirected graphs.
+pub(crate) fn to_edge(g: &Frozen, u: usize, v: usize) -> Edge {
+    if g.directed || u <= v {
+        (g.id(u), g.id(v))
+    } else {
+        (g.id(v), g.id(u))
+    }
+}
+
+/// Groups of node indexes as sorted ID lists, sorted by their member lists.
+pub(crate) fn to_groups(g: &Frozen, groups: Vec<Vec<usize>>) -> Vec<Vec<Arc<str>>> {
+    let mut groups: Vec<Vec<usize>> = groups
+        .into_iter()
+        .map(|mut c| {
+            c.sort_unstable();
+            c
+        })
+        .collect();
+    groups.sort_unstable();
+    groups.into_iter().map(|c| to_ids(g, c)).collect()
+}
+
+/// A new root snapshot (a new lineage) with the given nodes and edges, for algorithms whose
+/// result is a graph. Edges must be distinct (in either orientation if undirected).
+pub(crate) fn new_snapshot(
+    directed: bool,
+    nodes: &[Arc<str>],
+    edges: &[(Arc<str>, Arc<str>, u64)],
+    message: &str,
+) -> Result<Snapshot> {
+    let mut graph = Graph::new(directed);
+    graph.add_nodes(nodes.iter().map(|n| &**n))?;
+    graph.add_edges(edges.iter().map(|(u, v, w)| (&**u, &**v, *w)))?;
+    Ok(graph.commit(message))
+}
+
+fn check_probability(name: &str, x: f64) -> Result<()> {
+    if (0.0..=1.0).contains(&x) {
+        Ok(())
+    } else {
+        Err(Error::InvalidArgument(format!(
+            "{name} must be in [0, 1], got {x}"
+        )))
+    }
+}
+
+fn check_positive(name: &str, x: f64) -> Result<()> {
+    if x > 0.0 && x.is_finite() {
+        Ok(())
+    } else {
+        Err(Error::InvalidArgument(format!(
+            "{name} must be a positive finite number, got {x}"
+        )))
+    }
+}

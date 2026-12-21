@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
+use crate::algorithms::frozen::Frozen;
 use crate::error::{Error, Result};
 use crate::pvec::{CopyStats, PVec};
 use crate::sha256::{Sha256, hex};
@@ -1043,6 +1044,7 @@ impl Graph {
                 meta,
                 state: self.state.clone(),
                 digest: OnceLock::new(),
+                frozen: OnceLock::new(),
             }),
         }
     }
@@ -1054,6 +1056,8 @@ pub(crate) struct SnapshotInner {
     pub(crate) state: GraphState,
     /// Content digest, computed on first request.
     digest: OnceLock<[u8; 32]>,
+    /// Dense adjacency for the algorithm library, built on first use.
+    frozen: OnceLock<Arc<Frozen>>,
 }
 
 /// An immutable, committed version of a graph.
@@ -1080,6 +1084,15 @@ impl fmt::Debug for Snapshot {
 impl Snapshot {
     pub(crate) fn state(&self) -> &GraphState {
         &self.inner.state
+    }
+
+    /// Dense adjacency in ID order for the algorithm library, built in `O(n log n + m)` on first
+    /// use and kept until the snapshot is dropped.
+    pub(crate) fn frozen(&self) -> Arc<Frozen> {
+        self.inner
+            .frozen
+            .get_or_init(|| Arc::new(Frozen::build(self)))
+            .clone()
     }
 
     pub(crate) fn meta(&self) -> &VersionMeta {

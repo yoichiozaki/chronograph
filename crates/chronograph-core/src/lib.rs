@@ -57,6 +57,7 @@
 #![warn(missing_docs)]
 
 mod algo;
+pub mod algorithms;
 mod analytics;
 mod codec;
 mod connectivity;

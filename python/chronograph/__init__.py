@@ -28,10 +28,12 @@ invalid operation is a :class:`ChronographError` (see ``chronograph._errors`` fo
 hierarchy) and leaves all objects unchanged.
 """
 
+from chronograph import algorithms, generators
 from chronograph._analytics import LabelPropagationResult, PageRankResult, label_propagation, pagerank
 from chronograph._errors import (
     ChronographError,
     Conflict,
+    ConvergenceError,
     DuplicateEdgeError,
     DuplicateNodeError,
     EdgeExistsError,
@@ -47,6 +49,7 @@ from chronograph._errors import (
     NodeExistsError,
     NodeNotFoundError,
     NotAcyclicError,
+    NotConnectedError,
     NotFoundError,
     SinkMissingError,
     SnapshotFormatError,
@@ -92,6 +95,7 @@ __all__ = [
     "ChronographError",
     "Components",
     "Conflict",
+    "ConvergenceError",
     "CoreNumbers",
     "Diff",
     "DuplicateEdgeError",
@@ -112,6 +116,7 @@ __all__ = [
     "NodeExistsError",
     "NodeNotFoundError",
     "NotAcyclicError",
+    "NotConnectedError",
     "NotFoundError",
     "PageRankResult",
     "Paths",
@@ -122,6 +127,7 @@ __all__ = [
     "StrongComponents",
     "Triangles",
     "__version__",
+    "algorithms",
     "articulation_points",
     "bfs",
     "bridges",
@@ -135,6 +141,7 @@ __all__ = [
     "dominator_tree",
     "from_edges",
     "from_networkx",
+    "generators",
     "label_propagation",
     "load",
     "max_flow",

@@ -403,7 +403,10 @@ class Interpreter(unittest.TestCase):
         self.assertEqual(p.distance_to(node="b"), 4)
         params = list(inspect.signature(cg.Graph.add_edge).parameters)
         self.assertEqual(params, ["self", "u", "v", "weight"])
-        self.assertEqual(list(inspect.signature(cg.shortest_path).parameters), ["snapshot", "source", "target"])
+        sig = inspect.signature(cg.shortest_path)
+        self.assertEqual(list(sig.parameters), ["snapshot", "source", "target", "weighted"])
+        self.assertEqual(sig.parameters["weighted"].kind, inspect.Parameter.KEYWORD_ONLY)
+        self.assertIs(sig.parameters["weighted"].default, True)
         self.assertIn("weight", (cg.Graph.add_edge.__doc__ or "") + str(inspect.signature(cg.Graph.add_edge)))
 
     def test_native_work_releases_the_interpreter(self) -> None:

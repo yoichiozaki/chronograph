@@ -1,0 +1,385 @@
+//! Cohesive subgraphs: core numbers (Batagelj–Zaversnik), k-cores, shells, crusts and coronas,
+//! onion layers, truss decomposition (Wang–Cheng) and densest subgraphs (Charikar's peeling
+//! and Greedy++).
+//!
+//! Core-based functions reject graphs with self-loops, as NetworkX does. For directed graphs a
+//! node's degree is its in-degree plus its out-degree.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use super::cliques::simple_adj;
+use super::frozen::Frozen;
+use super::{Edge, EdgeMap, NodeMap, TotalF64, require_undirected, to_edge, to_ids, to_map};
+use crate::error::{Error, Result};
+use crate::graph::Snapshot;
+
+fn reject_self_loops(g: &Frozen) -> Result<()> {
+    if (0..g.n()).any(|v| g.has_self_loop(v)) {
+        Err(Error::InvalidArgument(
+            "the graph has self-loops, which this decomposition does not allow".into(),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// Neighbor multiset used by the core decomposition: incident nodes, or predecessors followed
+/// by successors if directed (a reciprocated pair appears twice).
+fn core_neighbors(g: &Frozen) -> Vec<Vec<usize>> {
+    (0..g.n())
+        .map(|v| {
+            let ins: &[u32] = if g.directed { g.inc(v) } else { &[] };
+            ins.iter().chain(g.out(v)).map(|&u| u as usize).collect()
+        })
+        .collect()
+}
+
+/// Core numbers by bucket peeling, `O(n + m)`.
+fn cores(adj: &[Vec<usize>]) -> Vec<usize> {
+    let n = adj.len();
+    let mut deg: Vec<usize> = adj.iter().map(Vec::len).collect();
+    let maxd = deg.iter().copied().max().unwrap_or(0);
+    // Nodes sorted by degree with bucket starts (Batagelj–Zaversnik).
+    let mut bin = vec![0usize; maxd + 2];
+    for &d in &deg {
+        bin[d] += 1;
+    }
+    let mut start = 0;
+    for b in bin.iter_mut() {
+        let c = *b;
+        *b = start;
+        start += c;
+    }
+    let mut pos = vec![0usize; n];
+    let mut vert = vec![0usize; n];
+    for v in 0..n {
+        pos[v] = bin[deg[v]];
+        vert[pos[v]] = v;
+        bin[deg[v]] += 1;
+    }
+    for d in (1..=maxd + 1).rev() {
+        bin[d] = bin[d - 1];
+    }
+    bin[0] = 0;
+    for i in 0..n {
+        let v = vert[i];
+        for &u in &adj[v] {
+            if deg[u] > deg[v] {
+                let du = deg[u];
+                let pu = pos[u];
+                let pw = bin[du];
+                let w = vert[pw];
+                if u != w {
+                    pos[u] = pw;
+                    vert[pu] = w;
+                    pos[w] = pu;
+                    vert[pw] = u;
+                }
+                bin[du] += 1;
+                deg[u] -= 1;
+            }
+        }
+    }
+    deg
+}
+
+/// Core number of every node: the largest `k` such that the node belongs to a subgraph whose
+/// nodes all have degree at least `k`. `InvalidArgument` if the graph has self-loops.
+pub fn core_number(snapshot: &Snapshot) -> Result<NodeMap<usize>> {
+    let g = snapshot.frozen();
+    reject_self_loops(&g)?;
+    Ok(to_map(
+        &g,
+        cores(&core_neighbors(&g)).into_iter().enumerate(),
+    ))
+}
+
+fn core_select(
+    snapshot: &Snapshot,
+    k: Option<usize>,
+    keep: impl Fn(&Frozen, &[usize], usize, usize) -> bool,
+) -> Result<Vec<Arc<str>>> {
+    let g = snapshot.frozen();
+    reject_self_loops(&g)?;
+    let adj = core_neighbors(&g);
+    let core = cores(&adj);
+    let k = k.unwrap_or_else(|| core.iter().copied().max().unwrap_or(0));
+    Ok(to_ids(&g, (0..g.n()).filter(|&v| keep(&g, &core, k, v))))
+}
+
+/// Nodes of the k-core: the maximal subgraph with minimum degree `k` (default: the largest
+/// core number). Sorted.
+pub fn k_core(snapshot: &Snapshot, k: Option<usize>) -> Result<Vec<Arc<str>>> {
+    core_select(snapshot, k, |_, core, k, v| core[v] >= k)
+}
+
+/// Nodes of the k-shell: core number exactly `k` (default: the largest). Sorted.
+pub fn k_shell(snapshot: &Snapshot, k: Option<usize>) -> Result<Vec<Arc<str>>> {
+    core_select(snapshot, k, |_, core, k, v| core[v] == k)
+}
+
+/// Nodes of the k-crust: core number at most `k` (default: the largest minus one). Sorted.
+pub fn k_crust(snapshot: &Snapshot, k: Option<usize>) -> Result<Vec<Arc<str>>> {
+    let g = snapshot.frozen();
+    reject_self_loops(&g)?;
+    let core = cores(&core_neighbors(&g));
+    let k = match k {
+        Some(k) => k,
+        None => match core.iter().copied().max() {
+            Some(m) if m > 0 => m - 1,
+            Some(_) => return Ok(Vec::new()),
+            None => 0,
+        },
+    };
+    Ok(to_ids(&g, (0..g.n()).filter(|&v| core[v] <= k)))
+}
+
+/// Nodes of the k-corona: nodes of the k-core with exactly `k` neighbors in it (default `k`: the
+/// largest core number). Sorted.
+pub fn k_corona(snapshot: &Snapshot, k: Option<usize>) -> Result<Vec<Arc<str>>> {
+    core_select(snapshot, k, |g, core, k, v| {
+        let ins: &[u32] = if g.directed { g.inc(v) } else { &[] };
+        core[v] >= k
+            && ins
+                .iter()
+                .chain(g.out(v))
+                .filter(|&&u| core[u as usize] >= k)
+                .count()
+                == k
+    })
+}
+
+/// Onion decomposition (Hébert-Dufresne et al.): the layer of every node, peeling all nodes of
+/// minimum remaining degree at once. Undirected graphs without self-loops.
+pub fn onion_layers(snapshot: &Snapshot) -> Result<NodeMap<usize>> {
+    let g = snapshot.frozen();
+    require_undirected(&g)?;
+    reject_self_loops(&g)?;
+    let n = g.n();
+    let adj = simple_adj(&g);
+    let mut deg: Vec<usize> = adj.iter().map(Vec::len).collect();
+    let mut layer = vec![0usize; n];
+    let mut alive = vec![true; n];
+    let mut left = n;
+    let mut current_core = 0;
+    let mut current_layer = 1;
+    // Isolated nodes form layer 0's first layer, as in NetworkX.
+    for v in 0..n {
+        if deg[v] == 0 {
+            layer[v] = current_layer;
+            alive[v] = false;
+            left -= 1;
+        }
+    }
+    if left < n {
+        current_layer += 1;
+    }
+    while left > 0 {
+        let min_deg = (0..n)
+            .filter(|&v| alive[v])
+            .map(|v| deg[v])
+            .min()
+            .unwrap_or(0);
+        if min_deg > current_core {
+            current_core = min_deg;
+        }
+        let this: Vec<usize> = (0..n)
+            .filter(|&v| alive[v] && deg[v] <= current_core)
+            .collect();
+        for &v in &this {
+            layer[v] = current_layer;
+            alive[v] = false;
+            left -= 1;
+        }
+        for &v in &this {
+            for &u in &adj[v] {
+                if alive[u] {
+                    deg[u] -= 1;
+                }
+            }
+        }
+        current_layer += 1;
+    }
+    Ok(to_map(&g, layer.into_iter().enumerate()))
+}
+
+/// Edge ids of a simple undirected graph and, per node, (neighbor, edge id) sorted by neighbor.
+/// Edge endpoints by edge id, and per node its (neighbor, edge id) pairs.
+type EdgeIndex = (Vec<(usize, usize)>, Vec<Vec<(usize, usize)>>);
+
+fn edge_index(adj: &[Vec<usize>]) -> EdgeIndex {
+    let mut edges = Vec::new();
+    let mut inc: Vec<Vec<(usize, usize)>> = vec![Vec::new(); adj.len()];
+    for (u, list) in adj.iter().enumerate() {
+        for &v in list {
+            if u < v {
+                let id = edges.len();
+                edges.push((u, v));
+                inc[u].push((v, id));
+                inc[v].push((u, id));
+            }
+        }
+    }
+    for list in &mut inc {
+        list.sort_unstable();
+    }
+    (edges, inc)
+}
+
+/// Trussness of every edge: the largest `k` such that the edge belongs to the k-truss (every
+/// edge of the subgraph lies in at least `k - 2` of its triangles). Edges in no triangle have
+/// trussness 2. Undirected graphs without self-loops.
+pub fn truss_numbers(snapshot: &Snapshot) -> Result<EdgeMap<usize>> {
+    let g = snapshot.frozen();
+    require_undirected(&g)?;
+    reject_self_loops(&g)?;
+    let adj = simple_adj(&g);
+    let (edges, inc) = edge_index(&adj);
+    let m = edges.len();
+    let common = |a: usize, b: usize, alive: &[bool]| -> Vec<(usize, usize)> {
+        // Triangles through edge (a, b): third node w with both edges alive, as edge ids.
+        let (la, lb) = (&inc[a], &inc[b]);
+        let (mut i, mut j) = (0, 0);
+        let mut out = Vec::new();
+        while i < la.len() && j < lb.len() {
+            match la[i].0.cmp(&lb[j].0) {
+                std::cmp::Ordering::Less => i += 1,
+                std::cmp::Ordering::Greater => j += 1,
+                std::cmp::Ordering::Equal => {
+                    if alive[la[i].1] && alive[lb[j].1] {
+                        out.push((la[i].1, lb[j].1));
+                    }
+                    i += 1;
+                    j += 1;
+                }
+            }
+        }
+        out
+    };
+    let all = vec![true; m];
+    let mut support: Vec<usize> = edges
+        .iter()
+        .map(|&(a, b)| common(a, b, &all).len())
+        .collect();
+    let mut alive = vec![true; m];
+    let mut truss = vec![2usize; m];
+    // Peel edges in order of support with a lazy min-heap.
+    let mut heap: std::collections::BinaryHeap<std::cmp::Reverse<(usize, usize)>> =
+        (0..m).map(|e| std::cmp::Reverse((support[e], e))).collect();
+    let mut k = 2;
+    while let Some(std::cmp::Reverse((s, e))) = heap.pop() {
+        if !alive[e] || s != support[e] {
+            continue;
+        }
+        k = k.max(s + 2);
+        truss[e] = k;
+        let (a, b) = edges[e];
+        let triangles = common(a, b, &alive);
+        alive[e] = false;
+        for (e1, e2) in triangles {
+            for f in [e1, e2] {
+                if support[f] > 0 {
+                    support[f] -= 1;
+                    heap.push(std::cmp::Reverse((support[f], f)));
+                }
+            }
+        }
+    }
+    let mut out = EdgeMap::new();
+    for (e, &(u, v)) in edges.iter().enumerate() {
+        out.insert(to_edge(&g, u, v), truss[e]);
+    }
+    Ok(out)
+}
+
+/// Edges of the k-truss: the maximal subgraph whose edges each lie in at least `k - 2`
+/// triangles of it (`k >= 2`), sorted. Undirected graphs without self-loops.
+pub fn k_truss(snapshot: &Snapshot, k: usize) -> Result<Vec<Edge>> {
+    Ok(truss_numbers(snapshot)?
+        .into_iter()
+        .filter(|&(_, t)| t >= k)
+        .map(|(e, _)| e)
+        .collect())
+}
+
+/// Densest subgraph `(density, nodes)` maximizing `|E(S)| / |S|` (self-loops count as edges).
+/// `iterations = 1` is Charikar's greedy peeling (a 1/2-approximation); more iterations run
+/// Greedy++ (Boob et al.), which converges to the optimum. Undirected graphs only; nodes
+/// sorted.
+pub fn densest_subgraph(snapshot: &Snapshot, iterations: usize) -> Result<(f64, Vec<Arc<str>>)> {
+    let g = snapshot.frozen();
+    require_undirected(&g)?;
+    if iterations == 0 {
+        return Err(Error::InvalidArgument(
+            "iterations must be at least 1".into(),
+        ));
+    }
+    let n = g.n();
+    if n == 0 {
+        return Ok((0.0, Vec::new()));
+    }
+    let adj: Vec<Vec<usize>> = (0..n)
+        .map(|v| {
+            g.out(v)
+                .iter()
+                .map(|&u| u as usize)
+                .filter(|&u| u != v)
+                .collect()
+        })
+        .collect();
+    let loops: Vec<u64> = (0..n).map(|v| u64::from(g.has_self_loop(v))).collect();
+    let mut load = vec![0f64; n];
+    let mut best = (-1.0f64, Vec::new());
+    for _ in 0..iterations {
+        // Peel by (load + current degree), recording the best prefix density.
+        let mut deg: Vec<u64> = (0..n).map(|v| adj[v].len() as u64 + loops[v]).collect();
+        let mut alive = vec![true; n];
+        let mut edges: u64 = g.edges as u64;
+        let mut heap: std::collections::BinaryHeap<std::cmp::Reverse<(TotalF64, usize)>> = (0..n)
+            .map(|v| std::cmp::Reverse((TotalF64(load[v] + deg[v] as f64), v)))
+            .collect();
+        let mut removed = Vec::with_capacity(n);
+        let mut left = n;
+        let mut best_round = (edges as f64 / n as f64, 0usize);
+        while let Some(std::cmp::Reverse((TotalF64(key), v))) = heap.pop() {
+            if !alive[v] || key != load[v] + deg[v] as f64 {
+                continue;
+            }
+            load[v] += deg[v] as f64;
+            alive[v] = false;
+            removed.push(v);
+            left -= 1;
+            edges -= deg[v];
+            for &u in &adj[v] {
+                if alive[u] {
+                    deg[u] -= 1;
+                    heap.push(std::cmp::Reverse((TotalF64(load[u] + deg[u] as f64), u)));
+                }
+            }
+            if left > 0 {
+                let d = edges as f64 / left as f64;
+                if d > best_round.0 {
+                    best_round = (d, removed.len());
+                }
+            }
+        }
+        if best_round.0 > best.0 {
+            let mut gone = vec![false; n];
+            for &v in &removed[..best_round.1] {
+                gone[v] = true;
+            }
+            best = (best_round.0, (0..n).filter(|&v| !gone[v]).collect());
+        }
+    }
+    Ok((best.0, to_ids(&g, best.1)))
+}
+
+/// Number of nodes per core number, `{k: count}` (handy for reporting).
+pub fn core_histogram(snapshot: &Snapshot) -> Result<BTreeMap<usize, usize>> {
+    let mut out = BTreeMap::new();
+    for (_, k) in core_number(snapshot)? {
+        *out.entry(k).or_insert(0) += 1;
+    }
+    Ok(out)
+}

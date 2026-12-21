@@ -1,0 +1,943 @@
+//! Community detection and partition quality: modularity (Newman; Leicht–Newman for directed
+//! graphs), Louvain (seeded), greedy modularity maximization (Clauset–Newman–Moore),
+//! semi-synchronous, asynchronous and fast label propagation, k-clique percolation,
+//! Girvan–Newman, Kernighan–Lin bisection, coverage and performance.
+//!
+//! Communities are returned as sorted node lists, sorted by their members. Weights count as
+//! strengths only when `weighted` (otherwise every edge counts 1).
+
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
+use std::sync::Arc;
+
+use super::cliques::{maximal_cliques_of, simple_adj};
+use super::frozen::Frozen;
+use super::rng::Rng;
+use super::{Halves, TotalF64, require_undirected, to_groups};
+use crate::error::{Error, Result};
+use crate::graph::Snapshot;
+
+type Groups = Vec<Vec<Arc<str>>>;
+
+fn w(weighted: bool, x: u64) -> f64 {
+    if weighted { x as f64 } else { 1.0 }
+}
+
+/// Community index of every node; `InvalidArgument` unless `communities` partitions the nodes.
+fn partition_of(g: &Frozen, communities: &[Vec<&str>]) -> Result<Vec<usize>> {
+    let mut label = vec![usize::MAX; g.n()];
+    for (c, members) in communities.iter().enumerate() {
+        for id in members {
+            let v = g.index(id)?;
+            if label[v] != usize::MAX {
+                return Err(Error::InvalidArgument(format!(
+                    "the communities are not a partition: {id:?} appears twice"
+                )));
+            }
+            label[v] = c;
+        }
+    }
+    if label.contains(&usize::MAX) {
+        return Err(Error::InvalidArgument(
+            "the communities are not a partition: some node is in none".into(),
+        ));
+    }
+    Ok(label)
+}
+
+/// Whether `communities` partitions the nodes (every node in exactly one community).
+pub fn is_partition(snapshot: &Snapshot, communities: &[Vec<&str>]) -> Result<bool> {
+    let g = snapshot.frozen();
+    match partition_of(&g, communities) {
+        Ok(_) => Ok(true),
+        Err(Error::InvalidArgument(_)) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn modularity_of(g: &Frozen, label: &[usize], k: usize, resolution: f64, weighted: bool) -> f64 {
+    let mut internal = vec![0.0f64; k];
+    let mut out_sum = vec![0.0f64; k];
+    let mut in_sum = vec![0.0f64; k];
+    let mut total = 0.0;
+    for (u, v, x) in g.edge_list() {
+        let x = w(weighted, x);
+        total += x;
+        if label[u] == label[v] {
+            internal[label[u]] += x;
+        }
+        if g.directed {
+            out_sum[label[u]] += x;
+            in_sum[label[v]] += x;
+        } else {
+            out_sum[label[u]] += x;
+            out_sum[label[v]] += x;
+        }
+    }
+    if total == 0.0 {
+        return f64::NAN;
+    }
+    if g.directed {
+        let m = total;
+        (0..k)
+            .map(|c| internal[c] / m - resolution * out_sum[c] * in_sum[c] / (m * m))
+            .sum()
+    } else {
+        let m = total;
+        let deg_sum = 2.0 * m;
+        (0..k)
+            .map(|c| internal[c] / m - resolution * out_sum[c] * out_sum[c] / (deg_sum * deg_sum))
+            .sum()
+    }
+}
+
+/// Modularity of a partition: `sum over communities c of L_c / m - resolution *
+/// (d_c / 2m)^2` (`d_out * d_in / m^2` if directed), where `L_c` is the weight inside `c` and
+/// `d_c` its total degree. NaN without edges; `InvalidArgument` if not a partition.
+pub fn modularity(
+    snapshot: &Snapshot,
+    communities: &[Vec<&str>],
+    resolution: f64,
+    weighted: bool,
+) -> Result<f64> {
+    let g = snapshot.frozen();
+    let label = partition_of(&g, communities)?;
+    Ok(modularity_of(
+        &g,
+        &label,
+        communities.len(),
+        resolution,
+        weighted,
+    ))
+}
+
+/// Coverage (fraction of edges inside communities) and performance (fraction of node pairs
+/// correctly classified: adjacent pairs inside, non-adjacent pairs across).
+pub fn partition_quality(snapshot: &Snapshot, communities: &[Vec<&str>]) -> Result<(f64, f64)> {
+    let g = snapshot.frozen();
+    let label = partition_of(&g, communities)?;
+    let n = g.n() as f64;
+    let edges = g.edge_list();
+    let m = edges.len() as f64;
+    let intra = edges
+        .iter()
+        .filter(|&&(u, v, _)| label[u] == label[v])
+        .count() as f64;
+    let coverage = if m == 0.0 { 0.0 } else { intra / m };
+    // Performance: intra edges plus inter non-edges over all pairs (ordered if directed).
+    let mut size = vec![0f64; communities.len()];
+    for &c in &label {
+        size[c] += 1.0;
+    }
+    let total_pairs = if g.directed {
+        n * (n - 1.0)
+    } else {
+        n * (n - 1.0) / 2.0
+    };
+    let same_pairs: f64 = size
+        .iter()
+        .map(|&s| {
+            if g.directed {
+                s * (s - 1.0)
+            } else {
+                s * (s - 1.0) / 2.0
+            }
+        })
+        .sum();
+    let inter_edges = edges
+        .iter()
+        .filter(|&&(u, v, _)| u != v && label[u] != label[v])
+        .count() as f64;
+    let inter_non_edges = (total_pairs - same_pairs) - inter_edges;
+    let intra_no_loops = edges
+        .iter()
+        .filter(|&&(u, v, _)| u != v && label[u] == label[v])
+        .count() as f64;
+    let performance = if total_pairs == 0.0 {
+        0.0
+    } else {
+        (intra_no_loops + inter_non_edges) / total_pairs
+    };
+    Ok((coverage, performance))
+}
+
+/// Weighted graph used by Louvain's levels: adjacency maps without self-loops plus self-loop
+/// weight per node.
+struct Level {
+    directed: bool,
+    out: Vec<BTreeMap<usize, f64>>,
+    inn: Vec<BTreeMap<usize, f64>>,
+    selfloop: Vec<f64>,
+}
+
+impl Level {
+    fn from_graph(g: &Frozen, weighted: bool) -> Self {
+        let n = g.n();
+        let mut out = vec![BTreeMap::new(); n];
+        let mut inn = vec![BTreeMap::new(); n];
+        let mut selfloop = vec![0.0; n];
+        for (u, v, x) in g.edge_list() {
+            let x = w(weighted, x);
+            if u == v {
+                selfloop[u] += x;
+                continue;
+            }
+            *out[u].entry(v).or_insert(0.0) += x;
+            if g.directed {
+                *inn[v].entry(u).or_insert(0.0) += x;
+            } else {
+                *out[v].entry(u).or_insert(0.0) += x;
+            }
+        }
+        Level {
+            directed: g.directed,
+            out,
+            inn,
+            selfloop,
+        }
+    }
+
+    fn n(&self) -> usize {
+        self.out.len()
+    }
+
+    /// Weighted degrees (an undirected self-loop counts twice).
+    fn degrees(&self) -> (Vec<f64>, Vec<f64>) {
+        let n = self.n();
+        if self.directed {
+            let outd = (0..n)
+                .map(|v| self.out[v].values().sum::<f64>() + self.selfloop[v])
+                .collect();
+            let ind = (0..n)
+                .map(|v| self.inn[v].values().sum::<f64>() + self.selfloop[v])
+                .collect();
+            (outd, ind)
+        } else {
+            let d: Vec<f64> = (0..n)
+                .map(|v| self.out[v].values().sum::<f64>() + 2.0 * self.selfloop[v])
+                .collect();
+            (d.clone(), d)
+        }
+    }
+
+    /// Neighbor weights without self-loops (in and out merged if directed), in neighbor order.
+    fn nbr_weights(&self, v: usize) -> BTreeMap<usize, f64> {
+        let mut m = self.out[v].clone();
+        if self.directed {
+            for (&u, &x) in &self.inn[v] {
+                *m.entry(u).or_insert(0.0) += x;
+            }
+        }
+        m
+    }
+
+    /// Aggregates nodes by `com` (communities `0..k`).
+    fn aggregate(&self, com: &[usize], k: usize) -> Level {
+        let mut out = vec![BTreeMap::new(); k];
+        let mut inn = vec![BTreeMap::new(); k];
+        let mut selfloop = vec![0.0; k];
+        for v in 0..self.n() {
+            selfloop[com[v]] += self.selfloop[v];
+            for (&u, &x) in &self.out[v] {
+                let (a, b) = (com[v], com[u]);
+                if a == b {
+                    // Each undirected internal edge appears twice.
+                    selfloop[a] += if self.directed { x } else { x / 2.0 };
+                } else {
+                    *out[a].entry(b).or_insert(0.0) += x;
+                    if self.directed {
+                        *inn[b].entry(a).or_insert(0.0) += x;
+                    }
+                }
+            }
+        }
+        Level {
+            directed: self.directed,
+            out,
+            inn,
+            selfloop,
+        }
+    }
+}
+
+/// One Louvain level (NetworkX's `_one_level`): moves nodes, in a random order, to the
+/// neighboring community with the largest positive modularity gain until no move helps.
+/// Returns the community of every node (renumbered `0..k`), `k`, and whether anything moved.
+fn one_level(level: &Level, m: f64, resolution: f64, rng: &mut Rng) -> (Vec<usize>, usize, bool) {
+    let n = level.n();
+    let mut node2com: Vec<usize> = (0..n).collect();
+    let (outd, ind) = level.degrees();
+    let mut stot_out = outd.clone();
+    let mut stot_in = ind.clone();
+    let nbrs: Vec<BTreeMap<usize, f64>> = (0..n).map(|v| level.nbr_weights(v)).collect();
+    let mut order: Vec<usize> = (0..n).collect();
+    rng.shuffle(&mut order);
+    let mut improvement = false;
+    loop {
+        let mut moves = 0;
+        for &u in &order {
+            let current = node2com[u];
+            // Weights to each neighboring community, in first-seen order.
+            let mut weights: Vec<(usize, f64)> = Vec::new();
+            for (&v, &x) in &nbrs[u] {
+                let c = node2com[v];
+                match weights.iter_mut().find(|(k, _)| *k == c) {
+                    Some(e) => e.1 += x,
+                    None => weights.push((c, x)),
+                }
+            }
+            let to_current = weights
+                .iter()
+                .find(|(c, _)| *c == current)
+                .map_or(0.0, |e| e.1);
+            let remove_cost = if level.directed {
+                stot_in[current] -= ind[u];
+                stot_out[current] -= outd[u];
+                -to_current / m
+                    + resolution * (outd[u] * stot_in[current] + ind[u] * stot_out[current])
+                        / (m * m)
+            } else {
+                stot_out[current] -= outd[u];
+                -to_current / m + resolution * (stot_out[current] * outd[u]) / (2.0 * m * m)
+            };
+            let mut best = (0.0f64, current);
+            for &(c, x) in &weights {
+                let gain = if level.directed {
+                    remove_cost + x / m
+                        - resolution * (outd[u] * stot_in[c] + ind[u] * stot_out[c]) / (m * m)
+                } else {
+                    remove_cost + x / m - resolution * (stot_out[c] * outd[u]) / (2.0 * m * m)
+                };
+                if gain > best.0 {
+                    best = (gain, c);
+                }
+            }
+            let target = best.1;
+            if level.directed {
+                stot_in[target] += ind[u];
+                stot_out[target] += outd[u];
+            } else {
+                stot_out[target] += outd[u];
+            }
+            if target != current {
+                node2com[u] = target;
+                moves += 1;
+                improvement = true;
+            }
+        }
+        if moves == 0 {
+            break;
+        }
+    }
+    // Renumber communities in order of first appearance by node index.
+    let mut renumber: HashMap<usize, usize> = HashMap::new();
+    let com: Vec<usize> = node2com
+        .iter()
+        .map(|&c| {
+            let next = renumber.len();
+            *renumber.entry(c).or_insert(next)
+        })
+        .collect();
+    (com, renumber.len(), improvement)
+}
+
+/// Louvain community detection (Blondel et al., as in NetworkX): local moving in a random
+/// order drawn from `seed`, then aggregation, until a level improves modularity by at most
+/// `threshold`. Higher `resolution` favors smaller communities.
+pub fn louvain_communities(
+    snapshot: &Snapshot,
+    resolution: f64,
+    threshold: f64,
+    seed: u64,
+    weighted: bool,
+) -> Result<Groups> {
+    let g = snapshot.frozen();
+    let n = g.n();
+    let singletons: Vec<Vec<usize>> = (0..n).map(|v| vec![v]).collect();
+    if g.edges == 0 {
+        return Ok(to_groups(&g, singletons));
+    }
+    let mut rng = Rng::new(seed);
+    let mut level = Level::from_graph(&g, weighted);
+    let m: f64 = g
+        .edge_list()
+        .into_iter()
+        .map(|(_, _, x)| w(weighted, x))
+        .sum();
+    if m == 0.0 {
+        return Ok(to_groups(&g, singletons));
+    }
+    // members[c] = original nodes of level node c.
+    let mut members: Vec<Vec<usize>> = singletons;
+    let identity: Vec<usize> = (0..n).collect();
+    let mut modularity = modularity_of(&g, &identity, n, resolution, weighted);
+    loop {
+        let (com, k, improved) = one_level(&level, m, resolution, &mut rng);
+        if !improved {
+            break;
+        }
+        let mut grouped: Vec<Vec<usize>> = vec![Vec::new(); k];
+        for (v, &c) in com.iter().enumerate() {
+            grouped[c].extend(members[v].iter().copied());
+        }
+        let mut label = vec![0usize; n];
+        for (c, list) in grouped.iter().enumerate() {
+            for &v in list {
+                label[v] = c;
+            }
+        }
+        let new_mod = modularity_of(&g, &label, k, resolution, weighted);
+        members = grouped;
+        if new_mod - modularity <= threshold {
+            break;
+        }
+        modularity = new_mod;
+        level = level.aggregate(&com, k);
+    }
+    Ok(to_groups(&g, members))
+}
+
+/// Greedy modularity maximization (Clauset, Newman and Moore): repeatedly merges the pair of
+/// communities with the largest modularity gain while it is positive, or until at most
+/// `best_n` communities remain if given. Undirected graphs only.
+pub fn greedy_modularity_communities(
+    snapshot: &Snapshot,
+    resolution: f64,
+    best_n: Option<usize>,
+    weighted: bool,
+) -> Result<Groups> {
+    let g = snapshot.frozen();
+    require_undirected(&g)?;
+    let n = g.n();
+    let mut members: Vec<Vec<usize>> = (0..n).map(|v| vec![v]).collect();
+    let edges = g.edge_list();
+    let m: f64 = edges.iter().map(|&(_, _, x)| w(weighted, x)).sum();
+    if m == 0.0 || n == 0 {
+        return Ok(to_groups(&g, members));
+    }
+    // a[i] = d_i / 2m; e[i][j] = w_ij / 2m between distinct communities.
+    let mut a: Vec<f64> = vec![0.0; n];
+    let mut dq: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new(); n];
+    for &(u, v, x) in &edges {
+        let x = w(weighted, x);
+        a[u] += x / (2.0 * m);
+        a[v] += x / (2.0 * m);
+    }
+    for &(u, v, x) in &edges {
+        if u != v {
+            let e = w(weighted, x) / (2.0 * m);
+            *dq[u].entry(v).or_insert(0.0) += 2.0 * e;
+            *dq[v].entry(u).or_insert(0.0) += 2.0 * e;
+        }
+    }
+    for u in 0..n {
+        let keys: Vec<usize> = dq[u].keys().copied().collect();
+        for v in keys {
+            if let Some(x) = dq[u].get_mut(&v) {
+                *x -= 2.0 * resolution * a[u] * a[v];
+            }
+        }
+    }
+    let mut alive = vec![true; n];
+    let mut count = n;
+    let target = best_n.unwrap_or(1).max(1);
+    // Lazy max-heap of (gain, -i, -j); stale entries are skipped.
+    #[derive(PartialEq)]
+    struct Entry(f64, usize, usize);
+    impl Eq for Entry {}
+    impl PartialOrd for Entry {
+        fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+    impl Ord for Entry {
+        fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+            self.0
+                .total_cmp(&other.0)
+                .then_with(|| other.1.cmp(&self.1))
+                .then_with(|| other.2.cmp(&self.2))
+        }
+    }
+    let mut heap: BinaryHeap<Entry> = BinaryHeap::new();
+    for i in 0..n {
+        for (&j, &x) in &dq[i] {
+            if i < j {
+                heap.push(Entry(x, i, j));
+            }
+        }
+    }
+    while count > target {
+        let Some(Entry(gain, i, j)) = heap.pop() else {
+            break;
+        };
+        if !alive[i] || !alive[j] || dq[i].get(&j) != Some(&gain) {
+            continue;
+        }
+        if gain <= 0.0 && best_n.is_none_or(|b| count <= b) {
+            break;
+        }
+        // Merge i into j.
+        let di = std::mem::take(&mut dq[i]);
+        let dj = std::mem::take(&mut dq[j]);
+        let mut merged: BTreeMap<usize, f64> = BTreeMap::new();
+        for (&k, &x) in &di {
+            if k == j {
+                continue;
+            }
+            let y = match dj.get(&k) {
+                Some(&y) => x + y,
+                None => x - 2.0 * resolution * a[j] * a[k],
+            };
+            merged.insert(k, y);
+        }
+        for (&k, &y) in &dj {
+            if k == i || merged.contains_key(&k) {
+                continue;
+            }
+            merged.insert(k, y - 2.0 * resolution * a[i] * a[k]);
+        }
+        for (&k, &x) in &merged {
+            dq[k].remove(&i);
+            dq[k].insert(j, x);
+            heap.push(Entry(x, j.min(k), j.max(k)));
+        }
+        for &k in di.keys() {
+            if !merged.contains_key(&k) {
+                dq[k].remove(&i);
+            }
+        }
+        dq[j] = merged;
+        a[j] += a[i];
+        a[i] = 0.0;
+        alive[i] = false;
+        let moved = std::mem::take(&mut members[i]);
+        members[j].extend(moved);
+        count -= 1;
+    }
+    Ok(to_groups(
+        &g,
+        members.into_iter().filter(|c| !c.is_empty()).collect(),
+    ))
+}
+
+/// Semi-synchronous label propagation (Cordasco and Gargano, as NetworkX's
+/// `label_propagation_communities`): nodes start with distinct labels and are updated color
+/// class by color class of a greedy coloring; a node adopts the most frequent neighbor label,
+/// keeping its own on ties when possible and otherwise taking the largest. Deterministic.
+/// Undirected graphs only.
+pub fn label_propagation_communities(snapshot: &Snapshot) -> Result<Groups> {
+    let g = snapshot.frozen();
+    require_undirected(&g)?;
+    let n = g.n();
+    let coloring = super::coloring::greedy_color(snapshot, "largest_first", 0)?;
+    let color: Vec<usize> = g.ids.iter().map(|id| coloring[id]).collect();
+    // Color classes in order of first appearance in the largest-first order.
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by_key(|&v| std::cmp::Reverse(g.degree(v)));
+    let mut classes: Vec<Vec<usize>> = Vec::new();
+    let mut class_of: BTreeMap<usize, usize> = BTreeMap::new();
+    for &v in &order {
+        let next = classes.len();
+        let c = *class_of.entry(color[v]).or_insert(next);
+        if c == classes.len() {
+            classes.push(Vec::new());
+        }
+        classes[c].push(v);
+    }
+    let mut label: Vec<usize> = (0..n).collect();
+    let best = |v: usize, label: &[usize]| -> Vec<usize> {
+        let mut freq: BTreeMap<usize, usize> = BTreeMap::new();
+        for &u in g.out(v) {
+            *freq.entry(label[u as usize]).or_insert(0) += 1;
+        }
+        let top = freq.values().copied().max().unwrap_or(0);
+        freq.into_iter()
+            .filter(|&(_, f)| f == top)
+            .map(|(l, _)| l)
+            .collect()
+    };
+    let complete =
+        |label: &[usize]| (0..n).all(|v| g.out(v).is_empty() || best(v, label).contains(&label[v]));
+    let mut rounds = 0;
+    while !complete(&label) && rounds < 10 * n + 100 {
+        rounds += 1;
+        for class in &classes {
+            for &v in class {
+                if g.out(v).is_empty() {
+                    continue;
+                }
+                let top = best(v, &label);
+                if top.len() == 1 {
+                    label[v] = top[0];
+                } else if !top.contains(&label[v]) {
+                    label[v] = *top.iter().max().unwrap_or(&label[v]);
+                }
+            }
+        }
+    }
+    let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for v in 0..n {
+        groups.entry(label[v]).or_default().push(v);
+    }
+    Ok(to_groups(&g, groups.into_values().collect()))
+}
+
+/// Asynchronous label propagation (Raghavan, Albert and Kumara, as NetworkX's
+/// `asyn_lpa_communities`): nodes in a random order (from `seed`) adopt a label of greatest
+/// total neighbor weight (out-neighbors if directed), ties broken at random, until every node
+/// holds a most frequent label.
+pub fn asyn_lpa_communities(snapshot: &Snapshot, seed: u64, weighted: bool) -> Result<Groups> {
+    let g = snapshot.frozen();
+    let n = g.n();
+    let mut rng = Rng::new(seed);
+    let mut label: Vec<usize> = (0..n).collect();
+    let mut order: Vec<usize> = (0..n).collect();
+    for _ in 0..(100 * n + 100) {
+        let mut changing = false;
+        rng.shuffle(&mut order);
+        for &v in &order {
+            if g.out(v).is_empty() {
+                continue;
+            }
+            let mut freq: Vec<(usize, f64)> = Vec::new();
+            for (&u, &x) in g.out(v).iter().zip(g.out_w(v)) {
+                let l = label[u as usize];
+                match freq.iter_mut().find(|(k, _)| *k == l) {
+                    Some(e) => e.1 += w(weighted, x),
+                    None => freq.push((l, w(weighted, x))),
+                }
+            }
+            let top = freq.iter().map(|e| e.1).fold(f64::MIN, f64::max);
+            let best: Vec<usize> = freq
+                .into_iter()
+                .filter(|&(_, f)| f == top)
+                .map(|(l, _)| l)
+                .collect();
+            if !best.contains(&label[v]) {
+                label[v] = best[rng.below(best.len() as u64) as usize];
+                changing = true;
+            }
+        }
+        if !changing {
+            break;
+        }
+    }
+    let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for v in 0..n {
+        groups.entry(label[v]).or_default().push(v);
+    }
+    Ok(to_groups(&g, groups.into_values().collect()))
+}
+
+/// Fast label propagation (Traag and Šubelj, as NetworkX's
+/// `fast_label_propagation_communities`): a queue of nodes in random order (from `seed`); each
+/// takes a label of greatest total weight among all its neighbors (ties at random), and a
+/// change queues the neighbors holding another label.
+pub fn fast_label_propagation_communities(
+    snapshot: &Snapshot,
+    seed: u64,
+    weighted: bool,
+) -> Result<Groups> {
+    let g = snapshot.frozen();
+    let n = g.n();
+    let mut rng = Rng::new(seed);
+    let mut label: Vec<usize> = (0..n).collect();
+    let mut order: Vec<usize> = (0..n).collect();
+    rng.shuffle(&mut order);
+    let mut queue: std::collections::VecDeque<usize> = order.into_iter().collect();
+    let mut queued = vec![true; n];
+    let nbrs = |v: usize| -> Vec<(usize, u64)> {
+        let mut out: Vec<(usize, u64)> = Vec::new();
+        if g.directed {
+            out.extend(
+                g.inc(v)
+                    .iter()
+                    .zip(g.inc_w(v))
+                    .map(|(&u, &x)| (u as usize, x)),
+            );
+        }
+        out.extend(
+            g.out(v)
+                .iter()
+                .zip(g.out_w(v))
+                .map(|(&u, &x)| (u as usize, x)),
+        );
+        out
+    };
+    while let Some(v) = queue.pop_front() {
+        queued[v] = false;
+        let list = nbrs(v);
+        if list.is_empty() {
+            continue;
+        }
+        let mut freq: Vec<(usize, f64)> = Vec::new();
+        for &(u, x) in &list {
+            let l = label[u];
+            match freq.iter_mut().find(|(k, _)| *k == l) {
+                Some(e) => e.1 += w(weighted, x),
+                None => freq.push((l, w(weighted, x))),
+            }
+        }
+        let top = freq.iter().map(|e| e.1).fold(f64::MIN, f64::max);
+        let best: Vec<usize> = freq
+            .into_iter()
+            .filter(|&(_, f)| f == top)
+            .map(|(l, _)| l)
+            .collect();
+        let new = best[rng.below(best.len() as u64) as usize];
+        if new == label[v] {
+            continue;
+        }
+        label[v] = new;
+        for (u, _) in list {
+            if label[u] != new && !queued[u] {
+                queued[u] = true;
+                queue.push_back(u);
+            }
+        }
+    }
+    let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for v in 0..n {
+        groups.entry(label[v]).or_default().push(v);
+    }
+    Ok(to_groups(&g, groups.into_values().collect()))
+}
+
+/// k-clique communities (Palla et al.): unions of k-cliques that can be reached from each
+/// other through k-cliques sharing `k - 1` nodes. `k >= 2`; undirected graphs only.
+pub fn k_clique_communities(snapshot: &Snapshot, k: usize) -> Result<Groups> {
+    let g = snapshot.frozen();
+    require_undirected(&g)?;
+    if k < 2 {
+        return Err(Error::InvalidArgument("k must be at least 2".into()));
+    }
+    let adj = simple_adj(&g);
+    let cliques: Vec<Vec<usize>> = maximal_cliques_of(&adj)
+        .into_iter()
+        .filter(|c| c.len() >= k)
+        .collect();
+    // Two maximal cliques percolate when they share at least k - 1 nodes.
+    let mut parent: Vec<usize> = (0..cliques.len()).collect();
+    fn find(p: &mut [usize], mut x: usize) -> usize {
+        while p[x] != x {
+            p[x] = p[p[x]];
+            x = p[x];
+        }
+        x
+    }
+    let mut by_node: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (i, c) in cliques.iter().enumerate() {
+        for &v in c {
+            by_node.entry(v).or_default().push(i);
+        }
+    }
+    let sets: Vec<BTreeSet<usize>> = cliques
+        .iter()
+        .map(|c| c.iter().copied().collect())
+        .collect();
+    for list in by_node.values() {
+        for (x, &i) in list.iter().enumerate() {
+            for &j in &list[x + 1..] {
+                if find(&mut parent, i) != find(&mut parent, j)
+                    && sets[i].intersection(&sets[j]).count() >= k - 1
+                {
+                    let (a, b) = (find(&mut parent, i), find(&mut parent, j));
+                    parent[a.max(b)] = a.min(b);
+                }
+            }
+        }
+    }
+    let mut groups: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+    for (i, c) in cliques.iter().enumerate() {
+        let r = find(&mut parent, i);
+        groups.entry(r).or_default().extend(c.iter().copied());
+    }
+    Ok(to_groups(
+        &g,
+        groups
+            .into_values()
+            .map(|s| s.into_iter().collect())
+            .collect(),
+    ))
+}
+
+/// The first `levels` partitions of the Girvan–Newman hierarchy, as NetworkX's
+/// `girvan_newman`: self-loops are dropped, then the edge of highest betweenness (ties by
+/// smallest edge) is removed repeatedly and the components are reported whenever their number
+/// grows. A graph without edges reports its components once; one with only self-loops reports
+/// nothing. Undirected graphs only; `O(m^2 n)`.
+pub fn girvan_newman(snapshot: &Snapshot, levels: usize, weighted: bool) -> Result<Vec<Groups>> {
+    let g = snapshot.frozen();
+    require_undirected(&g)?;
+    let ids: Vec<Arc<str>> = g.ids.clone();
+    let mut edges: Vec<(Arc<str>, Arc<str>, u64)> = g
+        .edge_list()
+        .into_iter()
+        .filter(|&(u, v, _)| u != v)
+        .map(|(u, v, x)| (g.id(u), g.id(v), x))
+        .collect();
+    let mut out = Vec::new();
+    if g.edges == 0 {
+        if levels > 0 {
+            out.push(to_groups(&g, super::components::weak_components(&g)));
+        }
+        return Ok(out);
+    }
+    if edges.is_empty() {
+        return Ok(out);
+    }
+    let mut current = super::new_snapshot(false, &ids, &edges, "girvan-newman")?;
+    let mut count = super::components::weak_components(&current.frozen()).len();
+    while out.len() < levels && !edges.is_empty() {
+        let bc = super::centrality::edge_betweenness_centrality(&current, weighted, true);
+        let top = bc.values().copied().fold(f64::MIN, f64::max);
+        let Some(((u, v), _)) = bc.iter().find(|&(_, &x)| x == top) else {
+            break;
+        };
+        let (u, v) = (u.clone(), v.clone());
+        edges.retain(|(a, b, _)| !(*a == u && *b == v));
+        current = super::new_snapshot(false, &ids, &edges, "girvan-newman")?;
+        let comps = super::components::weak_components(&current.frozen());
+        if comps.len() > count {
+            count = comps.len();
+            out.push(to_groups(&current.frozen(), comps));
+        }
+    }
+    Ok(out)
+}
+
+/// NetworkX's `BinaryHeap`: a min-heap of `(value, insertion count, key)` with lazy deletion,
+/// where an entry is current while its key maps to an equal value.
+struct LazyHeap {
+    heap: BinaryHeap<std::cmp::Reverse<(TotalF64, u64, usize)>>,
+    value: Vec<Option<f64>>,
+    len: usize,
+    count: u64,
+}
+
+impl LazyHeap {
+    fn new(n: usize) -> LazyHeap {
+        LazyHeap {
+            heap: BinaryHeap::new(),
+            value: vec![None; n],
+            len: 0,
+            count: 0,
+        }
+    }
+
+    fn insert(&mut self, key: usize, value: f64, allow_increase: bool) {
+        // Integer-valued costs: -0.0 must order equal to 0.0, as Python's 0 does.
+        let value = value + 0.0;
+        match self.value[key] {
+            Some(old) if !(value < old || (allow_increase && value > old)) => return,
+            Some(_) => {}
+            None => self.len += 1,
+        }
+        self.value[key] = Some(value);
+        self.heap
+            .push(std::cmp::Reverse((TotalF64(value), self.count, key)));
+        self.count += 1;
+    }
+
+    fn pop(&mut self) -> Option<(usize, f64)> {
+        while let Some(std::cmp::Reverse((TotalF64(value), _, key))) = self.heap.pop() {
+            if self.value[key] == Some(value) {
+                self.value[key] = None;
+                self.len -= 1;
+                return Some((key, value));
+            }
+        }
+        None
+    }
+}
+
+/// Kernighan–Lin bisection, replicating NetworkX's: starting from `side` against the rest (or
+/// a random balanced half drawn from `seed`), each pass tentatively moves the unlocked node of
+/// best gain from the second half, then the one from the first half (ties to the node queued
+/// first, as NetworkX's heap does), and applies the best prefix of these swaps if it lowers
+/// the cut weight, for at most `max_iter` passes. Self-loops count as internal edges.
+/// Undirected graphs only; returns the first half (grown from `side`) and the second, sorted.
+pub fn kernighan_lin_bisection(
+    snapshot: &Snapshot,
+    side: Option<&[&str]>,
+    max_iter: usize,
+    seed: u64,
+    weighted: bool,
+) -> Result<Halves> {
+    let g = snapshot.frozen();
+    require_undirected(&g)?;
+    let n = g.n();
+    // first[v]: v is in the first half (NetworkX's side 1).
+    let mut first = vec![false; n];
+    match side {
+        Some(nodes) => {
+            for v in g.indexes(nodes)? {
+                first[v] = true;
+            }
+        }
+        None => {
+            let mut order: Vec<usize> = (0..n).collect();
+            Rng::new(seed).shuffle(&mut order);
+            for &v in &order[..n / 2] {
+                first[v] = true;
+            }
+        }
+    }
+    let nbrs: Vec<Vec<(usize, f64)>> = (0..n)
+        .map(|v| {
+            g.out(v)
+                .iter()
+                .zip(g.out_w(v))
+                .map(|(&u, &x)| (u as usize, w(weighted, x)))
+                .collect()
+        })
+        .collect();
+    for _ in 0..max_iter {
+        // heaps[s] holds the unlocked nodes of side s keyed by minus their gain.
+        let mut heaps = [LazyHeap::new(n), LazyHeap::new(n)];
+        for u in 0..n {
+            let cost: f64 = nbrs[u]
+                .iter()
+                .map(|&(v, x)| if first[v] { x } else { -x })
+                .sum();
+            if first[u] {
+                heaps[1].insert(u, cost, false);
+            } else {
+                heaps[0].insert(u, -cost, false);
+            }
+        }
+        let update = |node: usize, heaps: &mut [LazyHeap; 2]| {
+            for &(nbr, x) in &nbrs[node] {
+                let s = usize::from(first[nbr]);
+                let x = if first[nbr] == first[node] { -x } else { x };
+                if let Some(old) = heaps[s].value[nbr] {
+                    heaps[s].insert(nbr, old + 2.0 * x, true);
+                }
+            }
+        };
+        let mut total = 0.0;
+        let mut best = (f64::INFINITY, 0usize);
+        let mut swaps: Vec<(usize, usize)> = Vec::new();
+        while heaps[0].len > 0 && heaps[1].len > 0 {
+            let Some((u, cu)) = heaps[0].pop() else { break };
+            update(u, &mut heaps);
+            let Some((v, cv)) = heaps[1].pop() else { break };
+            update(v, &mut heaps);
+            total += cu + cv;
+            swaps.push((u, v));
+            if total < best.0 {
+                best = (total, swaps.len());
+            }
+        }
+        if swaps.is_empty() || best.0 >= 0.0 {
+            break;
+        }
+        for &(u, v) in &swaps[..best.1] {
+            first[u] = true;
+            first[v] = false;
+        }
+    }
+    Ok((
+        super::to_ids(&g, (0..n).filter(|&v| first[v])),
+        super::to_ids(&g, (0..n).filter(|&v| !first[v])),
+    ))
+}

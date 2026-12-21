@@ -48,6 +48,8 @@ class Hierarchy(unittest.TestCase):
             cg.SnapshotFormatError: ValueError,
             cg.MergeConflictError: ValueError,
             cg.LimitExceededError: OverflowError,
+            cg.NotConnectedError: ValueError,
+            cg.ConvergenceError: RuntimeError,
         }
         exported = {getattr(cg, n) for n in cg.__all__ if n.endswith("Error")} - {cg.ChronographError}
         self.assertEqual(exported, set(builtin))

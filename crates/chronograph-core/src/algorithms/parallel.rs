@@ -1,0 +1,105 @@
+//! Deterministic data parallelism for algorithms made of independent per-source searches.
+//!
+//! Work items are split into at most [`CHUNKS`] contiguous chunks and each chunk's result is
+//! computed sequentially, so combining chunk results in chunk order gives the same floating
+//! point result on every machine, whatever the number of threads. Threads come from
+//! [`std::thread::scope`]; if none can be spawned the calling thread does all the work.
+
+use std::ops::Range;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Number of chunks results are combined from (fixed, for determinism).
+pub(crate) const CHUNKS: usize = 16;
+
+/// Estimated work below which a single thread is used.
+const PARALLEL_WORK: usize = 1 << 16;
+
+/// Runs `work(state, range)` for every chunk of `0..items` and returns the chunk results in
+/// chunk order. `init` creates one scratch state per thread; `cost` estimates the total work
+/// (for example sources times graph size) to skip threading for small inputs.
+pub(crate) fn chunked<S, R: Send>(
+    items: usize,
+    cost: usize,
+    init: impl Fn() -> S + Sync,
+    work: impl Fn(&mut S, Range<usize>) -> R + Sync,
+) -> Vec<R> {
+    if items == 0 {
+        return Vec::new();
+    }
+    let chunks = items.min(CHUNKS);
+    let range = |c: usize| (c * items / chunks)..((c + 1) * items / chunks);
+    let threads = if cost < PARALLEL_WORK {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(chunks)
+    };
+    let next = AtomicUsize::new(0);
+    let results: Vec<Mutex<Option<R>>> = (0..chunks).map(|_| Mutex::new(None)).collect();
+    let run = || {
+        let mut state = init();
+        loop {
+            let c = next.fetch_add(1, Ordering::Relaxed);
+            if c >= chunks {
+                break;
+            }
+            let r = work(&mut state, range(c));
+            if let Ok(mut slot) = results[c].lock() {
+                *slot = Some(r);
+            }
+        }
+    };
+    if threads <= 1 {
+        run();
+    } else {
+        std::thread::scope(|scope| {
+            for _ in 1..threads {
+                if std::thread::Builder::new()
+                    .spawn_scoped(scope, run)
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            run();
+        });
+    }
+    results
+        .into_iter()
+        .map(|slot| {
+            slot.into_inner()
+                .ok()
+                .flatten()
+                .expect("every chunk produces a result")
+        })
+        .collect()
+}
+
+/// Element-wise sum of equally long vectors, in order.
+pub(crate) fn sum_parts(len: usize, parts: Vec<Vec<f64>>) -> Vec<f64> {
+    let mut total = vec![0.0; len];
+    for part in parts {
+        for (t, x) in total.iter_mut().zip(part) {
+            *t += x;
+        }
+    }
+    total
+}
+
+/// Per-item results of a chunked map, concatenated in item order.
+pub(crate) fn map_items<S, T: Send>(
+    items: usize,
+    cost: usize,
+    init: impl Fn() -> S + Sync,
+    f: impl Fn(&mut S, usize) -> T + Sync,
+) -> Vec<T> {
+    chunked(items, cost, init, |state, range| {
+        range.map(|i| f(state, i)).collect::<Vec<T>>()
+    })
+    .into_iter()
+    .flatten()
+    .collect()
+}

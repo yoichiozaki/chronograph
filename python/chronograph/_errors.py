@@ -7,8 +7,10 @@ against the built-ins keeps working:
 * :class:`NotFoundError` (a :class:`KeyError`): a node or edge does not exist in the addressed
   version.
 * :class:`InvalidValueError` (a :class:`ValueError`): invalid arguments, duplicates and
-  invalid version relationships.
+  invalid version relationships. :class:`NotConnectedError` is the subclass for measures that
+  need a connected graph.
 * :class:`LimitExceededError` (an :class:`OverflowError`): a numeric limit would be exceeded.
+* :class:`ConvergenceError` (a :class:`RuntimeError`): an iterative algorithm did not converge.
 
 Arguments of the wrong type raise the built-in :class:`TypeError`. A failed operation never
 changes any graph, snapshot or index.
@@ -24,6 +26,7 @@ from typing import Literal
 __all__ = [
     "ChronographError",
     "Conflict",
+    "ConvergenceError",
     "DuplicateEdgeError",
     "DuplicateNodeError",
     "EdgeExistsError",
@@ -39,6 +42,7 @@ __all__ = [
     "NodeExistsError",
     "NodeNotFoundError",
     "NotAcyclicError",
+    "NotConnectedError",
     "NotFoundError",
     "SinkMissingError",
     "SnapshotFormatError",
@@ -221,3 +225,21 @@ class MergeConflictError(InvalidValueError):
 class LimitExceededError(ChronographError, OverflowError):
     """A numeric limit would be exceeded: a weight above ``2**64 - 1``, a distance or component
     size beyond the supported range, or too many distinct node IDs in one lineage."""
+
+
+class NotConnectedError(InvalidValueError):
+    """The measure needs a connected graph (strongly connected if directed), for example an
+    eccentricity, the diameter or the average shortest path length, and the graph is not."""
+
+
+class ConvergenceError(ChronographError, RuntimeError):
+    """An iterative method (eigenvector, Katz or HITS centrality, ...) did not reach its
+    tolerance within the iteration limit, available as :attr:`iterations`."""
+
+    def __str__(self) -> str:
+        return str(self.args[0]) if self.args else ""
+
+    @property
+    def iterations(self) -> int:
+        """The iteration limit that was reached."""
+        return int(self.args[1])
