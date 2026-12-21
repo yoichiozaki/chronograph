@@ -98,15 +98,19 @@ b.before` (otherwise `IncompatibleDiffs` names it) and becomes `(a.before, b.aft
 the two are equal. `O(K_a + K_b)` after sorting. Applying `a` and then `b` moves every key from its
 first before value to its last after value, which is exactly the composed entry; because every key
 is resolved independently, composition is associative (checked on random diff triples in
-`tests/change_sets.rs`). `diff_by_content` merges the sorted node lists and the sorted edge lists
-of the two snapshots, `O(n + m)`, so it needs no common history.
+`tests/change_sets.rs`). `diff_by_content` lists the nodes and the edges of both snapshots in sorted
+order (`nodes()` / `edges()`: `O(n log n + m)` each) and merges the lists in `O(n + m)`; when
+either has attributes, the attributed node and edge lists (`O(n log n + m log d)` for the largest
+degree `d`) are merged the same way and their attribute maps compared. It needs no common history.
 
 **Histories and digests.** `node_history` / `edge_history` walk the metadata chain from the
 snapshot to the root and binary-search each commit's sorted delta: `O(depth · log k)` for deltas of
 `k` entries. The value at the root comes from the oldest change's *before* value (or from the
 current state if nothing changed). `content_digest` feeds the canonical encoding of
 [format](format.md#content-digest) to a dependency-free SHA-256 (checked against the FIPS 180-4
-vectors) and caches the 32 bytes in the snapshot: `O(n + m)` once, then `O(1)`.
+vectors) and caches the 32 bytes in the snapshot: the sorted node and edge lists (`O(n log n + m)`),
+the attribute sections when present (the attributed lists, as above, plus their size) and the
+hashing of the encoded bytes, once; then `O(1)`.
 
 ## Serialization
 
