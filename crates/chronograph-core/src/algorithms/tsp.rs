@@ -321,14 +321,21 @@ fn threshold_accepting(dist: &Dist, mut tour: Vec<usize>, rng: &mut Rng) -> Vec<
     best
 }
 
+/// Largest number of nodes of the exact method.
+const EXACT_LIMIT: usize = 16;
+
+fn exact_limit(k: usize) -> Error {
+    Error::InvalidArgument(format!(
+        "the exact method supports at most {EXACT_LIMIT} nodes, got {k}"
+    ))
+}
+
 /// Held–Karp: an optimal closed tour from `start`, or an optimal path (any endpoints) when
 /// `!cycle`. At most 16 nodes.
 fn held_karp(dist: &Dist, start: usize, cycle: bool) -> Result<Vec<usize>> {
     let k = dist.k;
-    if k > 16 {
-        return Err(Error::InvalidArgument(format!(
-            "the exact method supports at most 16 nodes, got {k}"
-        )));
+    if k > EXACT_LIMIT {
+        return Err(exact_limit(k));
     }
     let full = (1usize << k) - 1;
     let mut dp = vec![INF; (1 << k) * k];
@@ -438,6 +445,14 @@ pub fn traveling_salesman_problem(
     chosen.sort_unstable();
     chosen.dedup();
     let k = chosen.len();
+    // Unsupported requests fail before the metric closure, which takes k searches and k^2
+    // distances.
+    if method == TspMethod::Christofides && g.directed {
+        return Err(Error::RequiresUndirected);
+    }
+    if method == TspMethod::Exact && k > EXACT_LIMIT {
+        return Err(exact_limit(k));
+    }
     if k <= 1 {
         return Ok(to_ids(&g, chosen));
     }
@@ -711,6 +726,58 @@ mod tests {
             }
         }
         false
+    }
+
+    #[test]
+    fn unsupported_requests_fail_before_the_closure() {
+        let empty = |n: usize, directed: bool| {
+            let mut g = Graph::new(directed);
+            g.add_nodes((0..n).map(|i| format!("{i:02}"))).unwrap();
+            g.commit("empty")
+        };
+        // Disconnected, so a closure would fail with NotConnected first.
+        assert!(matches!(
+            traveling_salesman_problem(&empty(17, true), None, true, TspMethod::Exact, true, 0),
+            Err(Error::InvalidArgument(_))
+        ));
+        for n in [1, 2] {
+            assert_eq!(
+                traveling_salesman_problem(
+                    &empty(n, true),
+                    None,
+                    true,
+                    TspMethod::Christofides,
+                    true,
+                    0
+                ),
+                Err(Error::RequiresUndirected)
+            );
+        }
+        // The limit counts the chosen nodes, not the graph.
+        let mut g = Graph::undirected();
+        let names: Vec<String> = (0..20).map(|i| format!("{i:02}")).collect();
+        g.add_nodes(names.iter().map(String::as_str)).unwrap();
+        g.add_edges(names.windows(2).map(|w| (w[0].as_str(), w[1].as_str(), 1)))
+            .unwrap();
+        let path = g.commit("path");
+        let tour = traveling_salesman_problem(
+            &path,
+            Some(&["00", "05", "09"]),
+            true,
+            TspMethod::Exact,
+            true,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            path_weight(&path, &tour.iter().map(|x| &**x).collect::<Vec<_>>(), true).unwrap(),
+            18
+        );
+        let all: Vec<&str> = names.iter().map(String::as_str).collect();
+        assert!(matches!(
+            traveling_salesman_problem(&path, Some(&all[..17]), true, TspMethod::Exact, true, 0),
+            Err(Error::InvalidArgument(_))
+        ));
     }
 
     #[test]
