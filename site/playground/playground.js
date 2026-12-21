@@ -32,8 +32,10 @@ const S = {
   transform: { x: 0, y: 0, k: 1 },
 };
 
-function emptyMarks() {
-  return { nodes: new Set(), edges: new Set(), path: [], values: null, groups: null, edgeLabels: new Map(), label: "" };
+/** Marks drawn over the graph; `version` is the version they were computed on, and they are
+ * drawn only while that version is viewed. */
+function emptyMarks(version = null) {
+  return { version, nodes: new Set(), edges: new Set(), path: [], values: null, groups: null, edgeLabels: new Map(), label: "" };
 }
 
 // ---------------------------------------------------------------- helpers
@@ -210,6 +212,10 @@ function reset() {
     diffs: new Map(), derived: new Set(), index: null, order: 0,
   });
   $("index-log").replaceChildren();
+  for (const id of ["query-result", "algorithm-result"]) {
+    $(id).replaceChildren();
+    delete $(id).dataset.version;
+  }
 }
 
 function loadSample(key) {
@@ -272,6 +278,9 @@ function viewDerived(summary, title) {
 function refreshView() {
   const rec = viewed();
   if (!rec) return;
+  // The live index draws its overlay whenever its own version is viewed (and nothing newer was
+  // computed on that version); other versions show no marks of another version.
+  if (S.index && S.index.version === rec.version && S.marks.version !== rec.version) S.marks = indexMarks();
   const placed = placeNewNodes(content(rec));
   render();
   if (placed && S.positions.size > placed) fit();
@@ -280,6 +289,25 @@ function refreshView() {
   renderLog();
   renderScrub();
   renderInspector();
+  for (const id of ["query-result", "algorithm-result"]) labelStale(id, rec);
+}
+
+/** Labels a result panel that was computed on another version than the viewed one. */
+function labelStale(id, rec) {
+  const panel = $(id);
+  const version = panel.dataset.version;
+  const stale = Boolean(version) && version !== rec.version;
+  panel.classList.toggle("stale", stale);
+  let note = panel.querySelector(":scope > .pg-stale-note");
+  if (!stale) {
+    note?.remove();
+    return;
+  }
+  if (!note) {
+    note = h("p", { class: "pg-stale-note" });
+    panel.prepend(note);
+  }
+  note.textContent = `Computed on v${version}; the canvas shows v${rec.version}, so its marks are hidden.`;
 }
 
 function refreshAll() {
@@ -637,9 +665,11 @@ let elements = { nodes: new Map(), edges: [] };
 
 function render() {
   const canvas = $("canvas");
-  if (!viewed()) return;
+  const rec = viewed();
+  if (!rec) return;
   const m = model();
-  const marks = S.marks;
+  // Marks computed on another version (before a checkout, a scrub or a commit) are not drawn.
+  const marks = S.marks.version === rec.version ? S.marks : emptyMarks(rec.version);
   const values = marks.values;
   // Exact extremes for the legend; approximate numbers only place values on the color and radius
   // scale (distinct 64-bit values may share a color, never a label).
@@ -715,7 +745,7 @@ function render() {
     elements.nodes.set(n.id, { g, r });
   }
   updatePositions();
-  renderLegend(least, most);
+  renderLegend(marks, least, most);
 }
 
 function updatePositions() {
@@ -747,18 +777,18 @@ function updatePositions() {
   }
 }
 
-function renderLegend(least, most) {
+function renderLegend(marks, least, most) {
   const box = $("legend");
   const items = [];
   if (S.compare) {
     items.push(h("span", {}, h("i", { style: "background:var(--added)" }), "added"), h("span", {}, h("i", { style: "background:var(--removed)" }), "removed"), h("span", {}, h("i", { style: "background:var(--changed)" }), "changed"));
   }
-  if (S.marks.values && least !== undefined) {
-    items.push(h("span", {}, `${S.marks.label}: ${fmt(least)}`, h("span", { class: "ramp", style: `background:linear-gradient(90deg,${colorRamp(0)},${colorRamp(0.5)},${colorRamp(1)})` }), fmt(most)));
-  } else if (S.marks.groups) {
-    items.push(h("span", {}, `${S.marks.label}: ${S.marks.groups.length} groups`));
-  } else if (S.marks.label) {
-    items.push(h("span", {}, S.marks.label));
+  if (marks.values && least !== undefined) {
+    items.push(h("span", {}, `${marks.label}: ${fmt(least)}`, h("span", { class: "ramp", style: `background:linear-gradient(90deg,${colorRamp(0)},${colorRamp(0.5)},${colorRamp(1)})` }), fmt(most)));
+  } else if (marks.groups) {
+    items.push(h("span", {}, `${marks.label}: ${marks.groups.length} groups`));
+  } else if (marks.label) {
+    items.push(h("span", {}, marks.label));
   }
   if (S.pending.length && isHeadView()) items.push(h("span", {}, h("i", { style: "border:2px dashed var(--accent)" }), `${S.pending.length} staged edit(s)`));
   if (!items.length) items.push(h("span", {}, "Marks from queries, algorithms, diffs and indexes appear here."));
@@ -942,7 +972,7 @@ function runQuery() {
     const ms = performance.now() - t0;
     const data = content(rec);
     const ids = new Set(data.nodes.map((n) => n.id));
-    const marks = emptyMarks();
+    const marks = emptyMarks(rec.version);
     for (const row of result.rows) {
       for (const v of row) {
         if (typeof v === "string" && ids.has(v)) marks.nodes.add(v);
@@ -952,7 +982,10 @@ function runQuery() {
     marks.label = `query: ${result.rows.length} row(s)`;
     S.marks = marks;
     render();
-    $("query-result").replaceChildren(
+    const panel = $("query-result");
+    panel.dataset.version = rec.version;
+    panel.classList.remove("stale");
+    panel.replaceChildren(
       h("p", { class: "muted small" }, `${result.rows.length} row(s) in ${ms.toFixed(1)} ms`),
       h("table", {}, h("thead", {}, h("tr", {}, result.columns.map((c) => h("th", {}, c)))),
         h("tbody", {}, result.rows.slice(0, 500).map((row) => h("tr", {}, row.map((v) => h("td", {}, typeof v === "string" ? v : show(v, 200))))))),
@@ -1025,7 +1058,7 @@ const EDGE_RESULTS = /^(find_cycle|eulerian_circuit|eulerian_path|bridges|max_we
 
 function visualize(name, result, rec) {
   const ids = new Set(content(rec).nodes.map((n) => n.id));
-  const marks = emptyMarks();
+  const marks = emptyMarks(rec.version);
   marks.label = name;
   const asPath = /path|tsp|christofides|traveling|hamiltonian|walk|cycle|dijkstra/.test(name);
   let r = result;
@@ -1107,7 +1140,10 @@ function runAlgorithm() {
       }
       out.push(h("pre", {}, show(result)));
     }
-    $("algorithm-result").replaceChildren(...out);
+    const panel = $("algorithm-result");
+    panel.dataset.version = rec.version;
+    panel.classList.remove("stale");
+    panel.replaceChildren(...out);
   } catch (e) {
     showError("algorithm-error", e);
   }
@@ -1126,11 +1162,18 @@ function logIndex(label, info) {
 
 function indexOverlay() {
   if (!S.index) return;
+  S.marks = indexMarks();
+  render();
+}
+
+/** The marks of the live index, which belong to the version the index is at. */
+function indexMarks() {
   const data = cg.call("index_read", { index: S.index.index });
-  const marks = emptyMarks();
+  const marks = emptyMarks(S.index.version);
   if (S.index.kind === "shortest_paths") {
+    const directed = S.commits.get(S.index.version)?.directed ?? viewed().directed;
     marks.values = new Map(data.distances);
-    for (const [child, parent] of data.tree) marks.edges.add(edgeKey(parent, child, viewed().directed));
+    for (const [child, parent] of data.tree) marks.edges.add(edgeKey(parent, child, directed));
     marks.label = `distance from ${S.index.source} (index)`;
   } else if (S.index.kind === "components") {
     marks.groups = data.components;
@@ -1139,8 +1182,7 @@ function indexOverlay() {
     marks.values = new Map(data.scores);
     marks.label = "PageRank (index)";
   }
-  S.marks = marks;
-  render();
+  return marks;
 }
 
 function buildIndex() {
@@ -1173,7 +1215,6 @@ function advanceIndex(rec) {
     cg.release([], [S.index.index]);
     S.index = { ...S.index, ...info };
     logIndex(rec.message || "(no message)", info);
-    queueMicrotask(indexOverlay);
   } catch (e) {
     showError("index-error", e);
     dropIndex();

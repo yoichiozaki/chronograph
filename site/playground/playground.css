@@ -101,6 +101,8 @@ label { display: block; font-size: .82rem; color: var(--muted); margin: .35rem 0
 .pg-result table { margin: .3rem 0; font-size: .78rem; display: table; width: 100%; }
 .pg-result td, .pg-result th { padding: .2rem .4rem; }
 .pg-result pre { font-size: .75rem; max-height: 20rem; }
+.pg-result.stale > :not(.pg-stale-note) { opacity: .55; }
+.pg-stale-note { margin: 0 0 .4rem; padding: .35rem .55rem; border-radius: 7px; background: color-mix(in srgb, var(--changed) 12%, transparent); font-size: .78rem; }
 .pg-index-log { padding-left: 1.2rem; font-size: .8rem; max-height: 40vh; overflow: auto; }
 .pg-index-log li { margin: .35rem 0; }
 .pg-index-log .mode { font-family: var(--mono); font-weight: 700; }
