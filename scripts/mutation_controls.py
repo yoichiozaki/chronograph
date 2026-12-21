@@ -47,6 +47,7 @@ TEMPORAL = "crates/chronograph-core/src/algorithms/temporal.rs"
 REPO = "crates/chronograph-core/src/repo.rs"
 MULTI = "crates/chronograph-core/src/multi.rs"
 QUERY = "crates/chronograph-core/src/query/exec.rs"
+INCREMENTAL = "crates/chronograph-core/src/incremental.rs"
 
 MUTATIONS = [
     Mutation(
@@ -274,6 +275,20 @@ MUTATIONS = [
         "            if max.is_none_or(|m| path.len() < m) {",
         "            if max.is_none_or(|m| path.len() < m) && path.len() < min {",
         "query_variable_length_reaches_the_maximum",
+    ),
+    Mutation(
+        "the PageRank index ignores the uniform residual of a changed node count",
+        INCREMENTAL,
+        "        push.uniform = uniform;\n",
+        "        push.uniform = 0.0 * uniform;\n",
+        "pagerank_index_tracks_node_additions",
+    ),
+    Mutation(
+        "a local index looks one hop less around every change",
+        INCREMENTAL,
+        "    for _ in 0..radius {",
+        "    for _ in 1..radius {",
+        "local_index_recomputes_the_whole_radius",
     ),
 ]
 

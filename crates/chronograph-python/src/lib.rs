@@ -17,6 +17,7 @@ use pyo3::types::{PyBool, PyBytes, PyDict, PyInt, PyIterator, PyList, PyString, 
 
 mod algorithms;
 mod attrs;
+mod incremental;
 mod multi;
 mod repo;
 
@@ -3057,6 +3058,10 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<repo::PyCommitInfo>()?;
     m.add_function(wrap_pyfunction!(repo::_open_repository, m)?)?;
     m.add_function(wrap_pyfunction!(_query, m)?)?;
+    m.add_class::<incremental::PyPageRankIndex>()?;
+    m.add_class::<incremental::PyLocalIndex>()?;
+    m.add_function(wrap_pyfunction!(incremental::pagerank_index, m)?)?;
+    m.add_function(wrap_pyfunction!(incremental::local_index, m)?)?;
     m.add_function(wrap_pyfunction!(diff, m)?)?;
     m.add_function(wrap_pyfunction!(common_ancestor, m)?)?;
     m.add_function(wrap_pyfunction!(diff_since_common_ancestor, m)?)?;

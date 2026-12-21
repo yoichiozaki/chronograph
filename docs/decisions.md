@@ -321,4 +321,15 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     deterministic. Rejected: SPARQL/Datalog (less familiar for property graphs), embedding a
     full Cypher engine (a large dependency without snapshot semantics) and a cost-based planner
     for now (patterns are small and deterministic order matters more).
+55. **Incremental measures with explicit guarantees.** PageRank follows versions by maintaining
+    an estimate with its exact residual and pushing residual mass (signed forward push, as in the
+    dynamic PPR algorithm of Zhang, Lofgren and Goel 2016): every version change alters the
+    residual only near the changed arcs, the uniform teleport and dangling terms are folded in
+    exactly by one lazy rescaling, and the residual's L1 norm bounds the error, so the index can
+    *prove* `‖x − π‖₁ ≤ tolerance` instead of hoping a warm-started iteration converged. Local
+    measures need no algorithm-specific theory: a declared radius makes recomputing the balls
+    around the changes exact. Both use persistent per-node vectors, so versions share storage.
+    Rejected: warm-started power iteration (still `O(m)` per iteration and no locality),
+    Monte-Carlo random-walk maintenance (randomized results) and incremental betweenness
+    (exact incremental algorithms keep shortest-path data per source: at least quadratic memory).
 

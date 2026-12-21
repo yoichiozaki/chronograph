@@ -17,7 +17,9 @@ __all__ = [
     "CoreNumbers",
     "Diff",
     "Graph",
+    "LocalIndex",
     "MaxFlow",
+    "PageRankIndex",
     "Paths",
     "Repository",
     "Snapshot",
@@ -269,6 +271,7 @@ __all__ = [
     "local_and_global_consistency",
     "local_constraint",
     "local_efficiency",
+    "local_index",
     "lollipop_graph",
     "louvain_communities",
     "lowest_common_ancestor",
@@ -330,6 +333,7 @@ __all__ = [
     "optimal_coloring",
     "out_degree_centrality",
     "overall_reciprocity",
+    "pagerank_index",
     "pagerank_nibble",
     "partition_quality",
     "path_graph",
@@ -514,6 +518,18 @@ class FlowStats(TypedDict):
     repaired_pairs: int
     reused_cut: bool
     copied_blocks: int
+
+class PageRankIndexStats(TypedDict):
+    mode: Mode
+    touched_nodes: int
+    pushes: int
+    cleanup: bool
+
+class LocalIndexStats(TypedDict):
+    mode: Mode
+    seeds: int
+    recomputed: int
+    removed: int
 
 @final
 class Graph:
@@ -932,6 +948,54 @@ class Transaction:
         traceback: types.TracebackType | None,
     ) -> bool: ...
 
+@final
+class PageRankIndex:
+    """Dynamic PageRank of one version; `at(target)` updates it incrementally."""
+
+    @property
+    def error_bound(self) -> float: ...
+    @property
+    def damping(self) -> float: ...
+    @property
+    def tolerance(self) -> float: ...
+    @property
+    def mode(self) -> Mode: ...
+    @property
+    def stats(self) -> PageRankIndexStats: ...
+    @property
+    def version_id(self) -> str: ...
+    @property
+    def snapshot(self) -> Snapshot: ...
+    def at(self, target: Snapshot) -> PageRankIndex: ...
+    def score(self, node: str) -> float: ...
+    def scores(self) -> dict[str, float]: ...
+    def __copy__(self) -> Self: ...
+    def __deepcopy__(self, memo: object, /) -> Self: ...
+
+@final
+class LocalIndex:
+    """One value per node of a local function, maintained along versions."""
+
+    @property
+    def radius(self) -> int: ...
+    @property
+    def function(self) -> Callable[[Snapshot, str], AttrInput | None]: ...
+    @property
+    def mode(self) -> Mode: ...
+    @property
+    def stats(self) -> LocalIndexStats: ...
+    @property
+    def version_id(self) -> str: ...
+    @property
+    def snapshot(self) -> Snapshot: ...
+    def at(self, target: Snapshot) -> LocalIndex: ...
+    def value(self, node: str) -> AttrValue | None: ...
+    def values(self) -> dict[str, AttrValue | None]: ...
+
+def pagerank_index(snapshot: Snapshot, *, damping: float = 0.85, tolerance: float = 1e-06) -> PageRankIndex: ...
+def local_index(
+    snapshot: Snapshot, function: Callable[[Snapshot, str], AttrInput | None], *, radius: int = 1
+) -> LocalIndex: ...
 def diff(old: Snapshot, new: Snapshot) -> Diff: ...
 def diff_by_content(old: Snapshot, new: Snapshot) -> Diff: ...
 def common_ancestor(a: Snapshot, b: Snapshot) -> str: ...

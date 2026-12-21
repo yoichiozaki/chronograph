@@ -9,6 +9,8 @@ chronograph._native.StrongStats
 chronograph._native.TriangleStats
 chronograph._native.CoreStats
 chronograph._native.FlowStats
+chronograph._native.PageRankIndexStats
+chronograph._native.LocalIndexStats
 chronograph._native.Path
 chronograph._native.Edge
 chronograph._native.Groups

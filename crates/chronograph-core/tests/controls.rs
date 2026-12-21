@@ -589,3 +589,52 @@ fn query_variable_length_reaches_the_maximum() {
     .unwrap();
     assert_eq!(r.rows, [vec![chronograph_core::Value::Int(3)]]);
 }
+
+/// The PageRank index follows node additions: teleport and dangling mass change everywhere.
+#[test]
+fn pagerank_index_tracks_node_additions() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b", "c"]).unwrap();
+    g.add_edges([("a", "b", 1), ("b", "c", 1)]).unwrap();
+    let base = g.commit("");
+    let index = chronograph_core::PageRankIndex::build(&base, 0.85, 1e-9).unwrap();
+    g.add_node("d").unwrap();
+    g.add_edge("d", "a", 1).unwrap();
+    let next = g.commit("");
+    let moved = index.at(&next).unwrap();
+    let exact = chronograph_core::pagerank(
+        &next,
+        chronograph_core::PageRankOptions::new()
+            .with_tolerance(0.0)
+            .with_max_iterations(3000),
+    )
+    .unwrap();
+    let distance: f64 = exact
+        .scores()
+        .iter()
+        .map(|(id, x)| (moved.score(id).unwrap() - x).abs())
+        .sum();
+    assert!(distance <= 1e-9, "L1 distance {distance}");
+}
+
+/// A local index recomputes every node within its radius of a change.
+#[test]
+fn local_index_recomputes_the_whole_radius() {
+    let mut g = Graph::undirected();
+    g.add_nodes(["a", "b", "c"]).unwrap();
+    g.add_edges([("a", "b", 1), ("b", "c", 1)]).unwrap();
+    let base = g.commit("");
+    let f = |s: &chronograph_core::Snapshot, id: &str| -> Result<chronograph_core::Value, Error> {
+        let mut total = 0;
+        for (n, _) in s.neighbors(id)? {
+            if let Some(chronograph_core::Value::Int(w)) = s.node_attr(&n, "w")? {
+                total += w;
+            }
+        }
+        Ok(chronograph_core::Value::Int(total))
+    };
+    let index = chronograph_core::LocalIndex::build(&base, 1, f).unwrap();
+    g.set_node_attr("b", "w", 5).unwrap();
+    let moved = index.at(&g.commit(""), f).unwrap();
+    assert_eq!(moved.value("a"), Some(chronograph_core::Value::Int(5)));
+}

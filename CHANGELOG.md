@@ -93,6 +93,15 @@ lists the remaining limits and their reasons.
   `LIMIT`, `$parameters` and 35 functions. Labels and types map to the `label`/`labels` node
   attributes and the `type` edge attribute. `QuerySyntaxError` (`.position`; Rust
   `Error::QuerySyntax`). Checked against brute force on random graphs and NetworkX.
+- **Incremental library measures** ([semantics](docs/semantics.md#incremental-pagerank-and-local-measures);
+  [decision 55](docs/decisions.md)): `pagerank_index(snapshot, *, damping, tolerance)` (Rust
+  `PageRankIndex`) keeps PageRank current along versions by signed residual push with an exact
+  residual, folding teleport and dangling shifts in by an `O(1)` rescaling, so its L1 error stays
+  within `tolerance`; `local_index(snapshot, function, *, radius)` (Rust `LocalIndex`) keeps any
+  node-local function current by recomputing it only within `radius` hops of a change. Both move
+  to any version of the lineage and share their per-node storage between versions. Checked along
+  random branching histories against recomputation and NetworkX; the
+  `pagerank_updates` example reports update work against builds.
 - Five more mutation controls (24 in total) for the new features.
 
 ### Changed

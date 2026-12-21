@@ -68,6 +68,7 @@ mod error;
 mod extension;
 mod flow;
 mod graph;
+mod incremental;
 mod merge;
 pub mod multi;
 mod pvec;
@@ -100,6 +101,7 @@ pub use extension::{
 };
 pub use flow::{FlowStats, MaxFlow, max_flow};
 pub use graph::{AttributedEdge, Graph, SharingReport, Snapshot, StorageStats};
+pub use incremental::{LocalIndex, LocalStats, PageRankIndex, PageRankStats};
 pub use merge::{Conflict, merge, merge_at};
 pub use multi::{ParallelEdge, ParallelState};
 pub use query::{QueryResult, query};

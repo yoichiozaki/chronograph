@@ -381,6 +381,39 @@ capacity decreases) are repaired too. Weights are ignored except by `max_flow`, 
 capacities (an undirected edge carries flow either way). See
 [semantics](semantics.md#analytics-indexes) for the exact rules and rebuild conditions.
 
+### Incremental PageRank and local measures
+
+`pagerank_index` keeps PageRank current by residual push with a guaranteed L1 error, and
+`local_index` keeps any node-local function current by recomputing it only near the changes
+([semantics](semantics.md#incremental-pagerank-and-local-measures)):
+
+```python
+web = cg.from_edges([("a", "b"), ("b", "c"), ("c", "a"), ("c", "d")])
+ranks = cg.pagerank_index(web, tolerance=1e-8)            # as pagerank(), within 1e-8 (L1)
+assert ranks.mode == "build" and ranks.error_bound <= 1e-8
+grown = web.branch()
+grown.add_node("e")
+grown.add_edges([("d", "e", 1), ("e", "a", 1)])
+later = ranks.at(grown.commit("grown"))                  # pushes only what the change disturbed
+assert later.mode == "incremental" and abs(sum(later.scores().values()) - 1) < 1e-7
+
+
+def reach(s: cg.Snapshot, node: str) -> int:              # depends on one hop around the node
+    return len(s.neighbors(node)) + len(s.predecessors(node))
+
+
+degrees = cg.local_index(web, reach, radius=1)
+moved = degrees.at(later.snapshot)
+assert moved.value("e") == 2 and moved.stats["seeds"] == 3                # e, and d and a via its arcs
+```
+
+| Function | Returns | Members |
+|---|---|---|
+| `pagerank_index(s, *, damping=0.85, tolerance=1e-6)` | `PageRankIndex` | `at(target)`, `score(node)`, `scores()`, `error_bound`, `damping`, `tolerance`, `mode`, `stats` (`touched_nodes`, `pushes`, `cleanup`), `version_id`, `snapshot` |
+| `local_index(s, function, *, radius=1)` | `LocalIndex` | `at(target)`, `value(node)`, `values()`, `radius`, `function`, `mode`, `stats` (`seeds`, `recomputed`, `removed`), `version_id`, `snapshot` |
+
+Both move to any version of the lineage (ancestors and siblings included).
+
 ## Static algorithms: `chronograph.algorithms` and `chronograph.generators`
 
 `chronograph.algorithms` holds more than 300 NetworkX-style functions that take a snapshot first

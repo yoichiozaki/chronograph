@@ -1,0 +1,290 @@
+//! Bindings of the incremental whole-graph measures: ``PageRankIndex`` and ``LocalIndex``.
+
+use chronograph_core as core;
+use pyo3::prelude::*;
+use pyo3::types::PyDict;
+
+use crate::attrs::{to_value, value_to_py};
+use crate::{IntoPyResult, PySnapshot, check_id, exc, to_py_err};
+
+/// Dynamic PageRank of one version (see ``pagerank_index``). Immutable; ``at(target)`` returns
+/// the index of another version of the lineage, updated incrementally.
+#[pyclass(name = "PageRankIndex", module = "chronograph", frozen)]
+pub(crate) struct PyPageRankIndex {
+    inner: core::PageRankIndex,
+}
+
+#[pymethods]
+impl PyPageRankIndex {
+    /// The index for ``target``, any version of the same lineage (LineageError otherwise).
+    fn at(&self, py: Python<'_>, target: PyRef<'_, PySnapshot>) -> PyResult<Self> {
+        let (index, target) = (self.inner.clone(), target.inner.clone());
+        let inner = py.detach(move || index.at(&target)).py()?;
+        Ok(PyPageRankIndex { inner })
+    }
+
+    /// The score of ``node`` (NodeNotFoundError if it is absent).
+    fn score(&self, node: &Bound<'_, PyAny>) -> PyResult<f64> {
+        let node = check_id(node, "node")?;
+        self.inner
+            .score(&node)
+            .ok_or_else(|| to_py_err(core::Error::NodeNotFound(node)))
+    }
+
+    /// ``{node: score}`` for every node, in ID order.
+    fn scores<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        for (id, x) in self.inner.scores() {
+            out.set_item(&*id, x)?;
+        }
+        Ok(out)
+    }
+
+    /// Guaranteed bound on the L1 distance of the scores from the exact PageRank (at most
+    /// ``tolerance``, up to floating-point rounding).
+    #[getter]
+    fn error_bound(&self) -> f64 {
+        self.inner.error_bound()
+    }
+
+    /// The damping factor.
+    #[getter]
+    fn damping(&self) -> f64 {
+        self.inner.damping()
+    }
+
+    /// The L1 error bound the index maintains.
+    #[getter]
+    fn tolerance(&self) -> f64 {
+        self.inner.tolerance()
+    }
+
+    /// "build", "incremental" or "rebuild".
+    #[getter]
+    fn mode(&self) -> &'static str {
+        self.inner.mode().as_str()
+    }
+
+    /// ``{"mode", "touched_nodes", "pushes", "cleanup"}`` of the last build or update.
+    #[getter]
+    fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let s = self.inner.stats();
+        let out = PyDict::new(py);
+        out.set_item("mode", self.inner.mode().as_str())?;
+        out.set_item("touched_nodes", s.touched_nodes)?;
+        out.set_item("pushes", s.pushes)?;
+        out.set_item("cleanup", s.cleanup)?;
+        Ok(out)
+    }
+
+    /// The version the scores describe.
+    #[getter]
+    fn version_id(&self) -> String {
+        self.inner.snapshot().version_id().to_string()
+    }
+
+    /// The snapshot the scores describe.
+    #[getter]
+    fn snapshot(&self) -> PySnapshot {
+        PySnapshot {
+            inner: self.inner.snapshot().clone(),
+        }
+    }
+
+    fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __deepcopy__<'a>(slf: PyRef<'a, Self>, _memo: &Bound<'_, PyAny>) -> PyRef<'a, Self> {
+        slf
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "PageRankIndex(version_id='{}', mode={:?}, error_bound={:e})",
+            self.inner.snapshot().version_id(),
+            self.inner.mode().as_str(),
+            self.inner.error_bound()
+        )
+    }
+}
+
+/// PageRank of ``snapshot`` (as ``pagerank``: uniform teleport, dangling nodes spread evenly,
+/// weights ignored) as an index whose ``at(target)`` updates the scores incrementally by
+/// residual push, keeping the L1 distance from the exact scores within ``tolerance``.
+/// InvalidValueError unless ``0 <= damping < 1`` and ``tolerance > 0``.
+#[pyfunction]
+#[pyo3(signature = (snapshot, *, damping = 0.85, tolerance = 1e-6))]
+pub(crate) fn pagerank_index(
+    py: Python<'_>,
+    snapshot: PyRef<'_, PySnapshot>,
+    damping: f64,
+    tolerance: f64,
+) -> PyResult<PyPageRankIndex> {
+    let snap = snapshot.inner.clone();
+    let inner = py
+        .detach(move || core::PageRankIndex::build(&snap, damping, tolerance))
+        .py()?;
+    Ok(PyPageRankIndex { inner })
+}
+
+/// Failure of a local function: chronograph's own or the Python function's exception.
+enum Failure {
+    Core(core::Error),
+    Python(PyErr),
+}
+
+impl From<core::Error> for Failure {
+    fn from(e: core::Error) -> Self {
+        Failure::Core(e)
+    }
+}
+
+fn raise(f: Failure) -> PyErr {
+    match f {
+        Failure::Core(e) => to_py_err(e),
+        Failure::Python(e) => e,
+    }
+}
+
+/// Calls ``function(snapshot, node)`` and converts the result to an attribute value.
+fn call(
+    py: Python<'_>,
+    function: &Py<PyAny>,
+    snapshot: &Py<PySnapshot>,
+    node: &str,
+) -> Result<core::Value, Failure> {
+    let out = function
+        .bind(py)
+        .call1((snapshot.clone_ref(py), node))
+        .map_err(Failure::Python)?;
+    to_value(&out, 0).map_err(Failure::Python)
+}
+
+/// One value per node of a local function, maintained along versions (see ``local_index``).
+#[pyclass(name = "LocalIndex", module = "chronograph", frozen)]
+pub(crate) struct PyLocalIndex {
+    inner: core::LocalIndex,
+    function: Py<PyAny>,
+}
+
+#[pymethods]
+impl PyLocalIndex {
+    /// The index for ``target`` (any version of the same lineage): the function is called again
+    /// only for the nodes within ``radius`` hops of a change.
+    fn at(&self, py: Python<'_>, target: PyRef<'_, PySnapshot>) -> PyResult<Self> {
+        let view = Py::new(
+            py,
+            PySnapshot {
+                inner: target.inner.clone(),
+            },
+        )?;
+        let inner = self
+            .inner
+            .at(&target.inner, |_, node| {
+                call(py, &self.function, &view, node)
+            })
+            .map_err(raise)?;
+        Ok(PyLocalIndex {
+            inner,
+            function: self.function.clone_ref(py),
+        })
+    }
+
+    /// The value of ``node`` (NodeNotFoundError if it is absent).
+    fn value<'py>(&self, py: Python<'py>, node: &Bound<'_, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+        let node = check_id(node, "node")?;
+        match self.inner.value(&node) {
+            Some(v) => value_to_py(py, &v),
+            None => Err(exc::NodeNotFoundError::new_err((node,))),
+        }
+    }
+
+    /// ``{node: value}`` for every node, in ID order.
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        for (id, v) in self.inner.values() {
+            out.set_item(&*id, value_to_py(py, &v)?)?;
+        }
+        Ok(out)
+    }
+
+    /// The radius the function depends on.
+    #[getter]
+    fn radius(&self) -> usize {
+        self.inner.radius()
+    }
+
+    /// The function.
+    #[getter]
+    fn function(&self, py: Python<'_>) -> Py<PyAny> {
+        self.function.clone_ref(py)
+    }
+
+    /// "build" or "incremental".
+    #[getter]
+    fn mode(&self) -> &'static str {
+        self.inner.mode().as_str()
+    }
+
+    /// ``{"mode", "seeds", "recomputed", "removed"}`` of the last build or update.
+    #[getter]
+    fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let s = self.inner.stats();
+        let out = PyDict::new(py);
+        out.set_item("mode", self.inner.mode().as_str())?;
+        out.set_item("seeds", s.seeds)?;
+        out.set_item("recomputed", s.recomputed)?;
+        out.set_item("removed", s.removed)?;
+        Ok(out)
+    }
+
+    /// The version the values describe.
+    #[getter]
+    fn version_id(&self) -> String {
+        self.inner.snapshot().version_id().to_string()
+    }
+
+    /// The snapshot the values describe.
+    #[getter]
+    fn snapshot(&self) -> PySnapshot {
+        PySnapshot {
+            inner: self.inner.snapshot().clone(),
+        }
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "LocalIndex(version_id='{}', radius={}, mode={:?})",
+            self.inner.snapshot().version_id(),
+            self.inner.radius(),
+            self.inner.mode().as_str()
+        )
+    }
+}
+
+/// ``function(snapshot, node)`` for every node of ``snapshot``, as an index whose
+/// ``at(target)`` calls the function again only for the nodes within ``radius`` hops of a change
+/// (in either version, ignoring direction) and shares every other value. The function must
+/// depend only on the graph within ``radius`` hops of the node (nodes, edges, weights and
+/// attributes) and return an attribute value (or None); its exceptions propagate.
+#[pyfunction]
+#[pyo3(signature = (snapshot, function, *, radius = 1))]
+pub(crate) fn local_index(
+    py: Python<'_>,
+    snapshot: PyRef<'_, PySnapshot>,
+    function: Py<PyAny>,
+    radius: usize,
+) -> PyResult<PyLocalIndex> {
+    let view = Py::new(
+        py,
+        PySnapshot {
+            inner: snapshot.inner.clone(),
+        },
+    )?;
+    let inner = core::LocalIndex::build(&snapshot.inner, radius, |_, node| {
+        call(py, &function, &view, node)
+    })
+    .map_err(raise)?;
+    Ok(PyLocalIndex { inner, function })
+}

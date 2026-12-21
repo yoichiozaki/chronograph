@@ -60,6 +60,10 @@ assert width >= alg.clique_number(club) - 1
   and `InvalidValueError` for invalid parameters or a graph without nodes where the result is
   undefined. Exact exponential algorithms refuse inputs beyond their documented size limit with
   `InvalidValueError` instead of running for hours.
+- **Versions.** Every function computes on one snapshot. To follow versions, use the incremental
+  indexes: `sssp`, `connectivity`, `strong_components`, `triangles`, `core_numbers`, `max_flow`,
+  and for the library's PageRank and any node-local measure `pagerank_index` and `local_index`
+  ([semantics](semantics.md#incremental-pagerank-and-local-measures)).
 - **Cost.** The first call on a snapshot builds a compressed adjacency view in ID order
   (`O(n log n + m)` time, about `24(n + m)` bytes), cached in the snapshot and freed with it
   ([semantics](semantics.md#algorithm-library-cache)). Native work runs without the GIL.

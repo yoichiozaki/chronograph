@@ -446,6 +446,32 @@ fresh build's and are not exposed.
   it. Repairs whose rerouting searches exceed four times the size of the graph rebuild with a
   reason; the Dinic phases that follow are not budgeted.
 
+### Incremental PageRank and local measures
+
+- `pagerank_index(s, *, damping=0.85, tolerance=1e-6)` holds the PageRank of `pagerank` (uniform
+  teleport, dangling nodes spread evenly, weights ignored) with a guaranteed bound:
+  `error_bound`, the L1 distance from the exact scores, never exceeds `tolerance` (up to
+  floating-point rounding). It keeps the estimate's exact residual and, on `at(target)`, changes
+  the residual only at the out-neighbors of nodes whose arcs changed, folds the uniform effect of a
+  changed node count or dangling mass in by an `O(1)` rescaling, and pushes residuals above
+  `tolerance · (1 − damping) / (2n)` along out-arcs (signed forward push; Zhang, Lofgren and Goel,
+  KDD 2016). If the residual total would exceed `tolerance · (1 − damping)`, a cleanup pass pushes
+  every node (`stats["cleanup"]`). A change moves every score a little, so the work grows as the
+  tolerance shrinks: on a random 30,000-node graph at tolerance `1e-4`, adding one node with an arc
+  took 2,705 pushes against 340,484 for the build (measured with
+  `cargo run --release -p chronograph-core --example pagerank_updates`). `damping` must lie in
+  `[0, 1)` and `tolerance` be positive; a version without nodes rebuilds (`mode == "rebuild"`).
+- `local_index(s, function, *, radius=1)` stores `function(snapshot, node)` for every node. The
+  function must depend only on the graph within `radius` hops of the node, ignoring direction
+  (nodes, edges, weights and attributes there). `at(target)` calls it again only for the nodes
+  within `radius` hops of a change (added or removed nodes, endpoints of added, removed or
+  reweighted edges, nodes and edge endpoints whose attributes changed) in either version, in ID
+  order, and shares every other value; so the values always equal a fresh `local_index` on the
+  target. Values are attribute values (or `None`); the function's exceptions propagate and leave
+  the existing index unchanged.
+- Both indexes move to any version of the lineage, not only descendants (`LineageError` for
+  another lineage), and store their per-node values in persistent vectors shared between versions.
+
 ### Stats
 
 `stats` returns a new dict on every access (mutating it does not affect the index). Counters
