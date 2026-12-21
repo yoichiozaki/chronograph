@@ -3,8 +3,8 @@
 
 use chronograph_core::algorithms::{
     algebraic_connectivity, communicability, communicability_betweenness_centrality,
-    effective_graph_resistance, fiedler_vector, laplacian_spectrum, resistance_distance,
-    spectral_ordering,
+    effective_graph_resistance, fiedler_vector, kemeny_constant, laplacian_spectrum,
+    resistance_distance, spectral_ordering,
 };
 use chronograph_core::{Graph, Snapshot};
 
@@ -343,4 +343,33 @@ fn communicability_betweenness_shares_stay_in_range_on_long_paths() {
             );
         }
     }
+}
+
+/// Zero weights are transitions that never happen: such walks are not irreducible and once
+/// gave 1.0 (two nodes joined by weight 0) or infinity (two closed classes).
+#[test]
+fn kemeny_constant_needs_an_irreducible_walk() {
+    let ids = names(4);
+    let edges = |list: &[(usize, usize, u64)]| -> Vec<(String, String, u64)> {
+        list.iter()
+            .map(|&(u, v, w)| (ids[u].clone(), ids[v].clone(), w))
+            .collect()
+    };
+    let zero = undirected(&ids[..2], &edges(&[(0, 1, 0)]));
+    let split = undirected(&ids, &edges(&[(0, 1, 1), (1, 2, 0), (2, 3, 1)]));
+    let looped = undirected(&ids[..2], &edges(&[(0, 1, 0), (0, 0, 5), (1, 1, 5)]));
+    for s in [&zero, &split, &looped] {
+        assert!(matches!(
+            kemeny_constant(s, true),
+            Err(chronograph_core::Error::NotConnected(_))
+        ));
+        // Without weights every edge is a transition.
+        assert!(kemeny_constant(s, false).unwrap().is_finite());
+    }
+    assert_close(kemeny_constant(&zero, false).unwrap(), 0.5, 1e-12);
+    // A weighted path a - b - c: D^-1/2 A D^-1/2 has eigenvalues 1, 0 and -1.
+    let path = undirected(&ids[..3], &edges(&[(0, 1, 2), (1, 2, 2)]));
+    assert_close(kemeny_constant(&path, true).unwrap(), 1.0 + 0.5, 1e-12);
+    let single = undirected(&ids[..1], &[]);
+    assert_eq!(kemeny_constant(&single, true).unwrap(), 0.0);
 }

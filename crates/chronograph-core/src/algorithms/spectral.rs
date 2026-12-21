@@ -694,7 +694,9 @@ pub fn effective_graph_resistance(snapshot: &Snapshot, weighted: bool) -> Result
 
 /// Kemeny's constant: the expected number of steps of a random walk to a target drawn from
 /// the stationary distribution, `sum 1 / (1 - lambda)` over all but the largest eigenvalue of
-/// `D^-1/2 A D^-1/2` (weights as strengths when `weighted`). `NotConnected` if disconnected.
+/// `D^-1/2 A D^-1/2` (weights as strengths when `weighted`). `NotConnected` unless the walk is
+/// irreducible: the graph must be connected, by edges of positive weight when `weighted` (a
+/// zero weight is a transition that never happens). A single node gives 0.
 pub fn kemeny_constant(snapshot: &Snapshot, weighted: bool) -> Result<f64> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
@@ -703,6 +705,28 @@ pub fn kemeny_constant(snapshot: &Snapshot, weighted: bool) -> Result<f64> {
         return Err(not_connected(&g));
     }
     let n = g.n();
+    if weighted && n > 1 {
+        // Search the walk's support: edges of positive weight between distinct nodes.
+        let mut seen = vec![false; n];
+        let mut stack = vec![0];
+        seen[0] = true;
+        let mut count = 1;
+        while let Some(v) = stack.pop() {
+            for (&u, &w) in g.out(v).iter().zip(g.out_w(v)) {
+                let u = u as usize;
+                if w > 0 && !seen[u] {
+                    seen[u] = true;
+                    count += 1;
+                    stack.push(u);
+                }
+            }
+        }
+        if count < n {
+            return Err(Error::NotConnected(
+                "the edges of positive weight do not connect the graph".into(),
+            ));
+        }
+    }
     let a = adjacency(&g, weighted);
     let deg: Vec<f64> = (0..n).map(|i| a[i * n..(i + 1) * n].iter().sum()).collect();
     let mut h = vec![0.0; n * n];
