@@ -253,6 +253,8 @@ pub(crate) mod work {
         pub(crate) static EDGE_ATTR_ENTRIES_WRITTEN: Cell<usize> = const { Cell::new(0) };
         /// Slots of the dense arrays that bulk node insertions build tries from.
         pub(crate) static DENSE_NODE_SLOTS: Cell<usize> = const { Cell::new(0) };
+        /// Pending-change entries a transaction moved into its workspace's pending set.
+        pub(crate) static PENDING_ENTRIES_MOVED: Cell<usize> = const { Cell::new(0) };
     }
 
     pub(crate) fn add(counter: &'static LocalKey<Cell<usize>>, n: usize) {
@@ -273,7 +275,7 @@ type EdgeAttrKey = ((Handle, Handle), Arc<str>);
 type AttrSpan = (Option<Value>, Option<Value>);
 
 /// Normalized pending changes: first `before`, last `after` per key.
-#[derive(Default, Clone)]
+#[derive(Default)]
 struct Pending {
     nodes: HashMap<Handle, (bool, bool)>,
     edges: HashMap<(Handle, Handle), (Option<u64>, Option<u64>)>,
@@ -311,6 +313,28 @@ impl Pending {
             None => {
                 self.edge_attrs.insert(key, (before, after));
             }
+        }
+    }
+
+    /// Records the changes of `later`, which were made after the ones recorded here (first
+    /// `before`, last `after` per key). `O(entries of later)`.
+    fn absorb(&mut self, later: Pending) {
+        #[cfg(test)]
+        work::add(
+            &work::PENDING_ENTRIES_MOVED,
+            later.nodes.len() + later.edges.len() + later.node_attrs.len() + later.edge_attrs.len(),
+        );
+        for (h, (before, after)) in later.nodes {
+            self.node(h, before, after);
+        }
+        for (key, (before, after)) in later.edges {
+            self.edge(key, before, after);
+        }
+        for (key, (before, after)) in later.node_attrs {
+            self.node_attr(key, before, after);
+        }
+        for (key, (before, after)) in later.edge_attrs {
+            self.edge_attr(key, before, after);
         }
     }
 
@@ -563,18 +587,21 @@ impl Graph {
     }
 
     /// Runs `f`; if it fails, the working state, pending changes and counters are restored to
-    /// what they were before (an all-or-nothing composite edit). Costs one clone of the pending
-    /// change set; the persistent graph state itself is shared, not copied.
+    /// what they were before (an all-or-nothing composite edit). The persistent graph state is
+    /// shared, not copied, and `f` records its changes into a fresh pending set that is merged
+    /// into the workspace's on success, so the cost is proportional to the keys `f` touches,
+    /// not to the pending changes accumulated before.
     pub(crate) fn transaction<T>(&mut self, f: impl FnOnce(&mut Graph) -> Result<T>) -> Result<T> {
-        let saved = (
-            self.state.clone(),
-            self.pending.clone(),
-            self.dirty,
-            self.storage,
-        );
+        let saved = (self.state.clone(), self.dirty, self.storage);
+        let outer = self.pending.as_mut().map(std::mem::take);
         let out = f(self);
         if out.is_err() {
-            (self.state, self.pending, self.dirty, self.storage) = saved;
+            (self.state, self.dirty, self.storage) = saved;
+            self.pending = outer;
+        } else if let Some(mut outer) = outer {
+            let inner = self.pending.take().expect("edits keep the pending set");
+            outer.absorb(inner);
+            self.pending = Some(outer);
         }
         out
     }

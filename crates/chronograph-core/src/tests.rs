@@ -551,6 +551,87 @@ fn sparse_node_insertions_into_an_empty_version_build_no_dense_array() {
 }
 
 #[test]
+fn composite_edits_move_only_the_keys_they_touch_into_the_pending_set() {
+    use crate::graph::work::{PENDING_ENTRIES_MOVED as MOVED, take};
+    // Each edit touches two keys (a node or an edge, and one attribute); the work stays linear
+    // in the number of edits however many changes are pending already.
+    for k in [100usize, 200] {
+        let mut g = Graph::directed();
+        g.add_node("seed").unwrap();
+        let base = g.commit("base");
+        let mut w = base.branch();
+        take(&MOVED);
+        for i in 0..k {
+            w.add_node_with_attrs(&format!("x{i}"), [("k", Value::Int(i as i64))])
+                .unwrap();
+        }
+        assert_eq!(take(&MOVED), 2 * k);
+        let d = diff(&base, &w.commit("nodes")).unwrap();
+        assert_eq!((d.len(), d.added_nodes.len()), (2 * k, k));
+
+        let mut m = Graph::new_multi(true);
+        m.add_nodes((0..k).map(|i| i.to_string())).unwrap();
+        let mbase = m.commit("nodes");
+        let mut w = mbase.branch();
+        take(&MOVED);
+        for i in 0..k {
+            let n = i.to_string();
+            w.add_parallel_edge(&n, &n, Some("x"), 1, Vec::<(&str, Value)>::new())
+                .unwrap();
+        }
+        assert_eq!(take(&MOVED), 2 * k);
+        let tip = w.commit("loops");
+        let d = diff(&mbase, &tip).unwrap();
+        assert_eq!(tip.parallel_edge_count().unwrap(), k);
+        assert_eq!((d.added_edges.len(), d.edge_attr_changes.len()), (k, k));
+    }
+}
+
+#[test]
+fn transactions_merge_into_or_restore_the_pending_set() {
+    let mut g = Graph::directed();
+    g.add_node("a").unwrap();
+    let base = g.commit("base");
+    let mut w = base.branch();
+    w.add_node("x").unwrap();
+    w.set_node_attr("x", "k", 1).unwrap();
+    // A composite edit of a pending key keeps its first before and takes the last after.
+    let raise = GraphDiff {
+        node_attr_changes: vec![(
+            "x".into(),
+            "k".into(),
+            Some(Value::Int(1)),
+            Some(Value::Int(2)),
+        )],
+        ..GraphDiff::default()
+    };
+    w.apply_diff(&raise).unwrap();
+    // A failing one restores the state and the pending set.
+    let failed = w.transaction(|g| {
+        g.remove_node("x")?;
+        g.add_node("a")
+    });
+    assert_eq!(failed, Err(Error::NodeExists("a".into())));
+    assert!(w.has_node("x"));
+    let tip = w.commit("tip");
+    let d = diff(&base, &tip).unwrap();
+    assert_eq!(d.added_nodes, vec![Arc::<str>::from("x")]);
+    assert_eq!(
+        d.node_attr_changes,
+        vec![("x".into(), "k".into(), None, Some(Value::Int(2)))]
+    );
+    assert_eq!(d.len(), 2);
+    assert_eq!(
+        (
+            tip.meta().delta.nodes.len(),
+            tip.meta().delta.node_attrs.len()
+        ),
+        (1, 1)
+    );
+    assert!(base.has_node("a") && !base.has_node("x"));
+}
+
+#[test]
 fn node_batches_report_the_first_invalid_id_in_input_order() {
     let mut g = Graph::directed();
     g.add_node("x").unwrap();
