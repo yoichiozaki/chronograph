@@ -1,0 +1,121 @@
+"""Temporal paths and time windows in the installed package, against brute-force journeys."""
+
+from __future__ import annotations
+
+import random
+import unittest
+
+import chronograph as cg
+from chronograph import algorithms as alg
+
+Contact = tuple[str, str, float, float]
+
+
+def contact_graph(seed: int, *, floats: bool) -> tuple[cg.Snapshot, list[Contact]]:
+    rng = random.Random(seed)
+    directed = seed % 2 == 0
+    g = cg.Graph(directed=directed)
+    ids = ["a", "b", "c", "d"]
+    g.add_nodes(ids)
+    contacts: list[Contact] = []
+    step = 0.5 if floats else 1
+    for _ in range(6):
+        u, v = rng.choice(ids), rng.choice(ids)
+        if g.has_edge(u, v):
+            continue
+        times = [rng.randrange(6) * step for _ in range(rng.randrange(1, 3))]
+        lens = [rng.randrange(3) * step for _ in times]
+        g.add_edge(u, v, 1, {"time": times, "duration": lens})
+        for t, length in zip(times, lens, strict=True):
+            contacts.append((u, v, t, length))
+            if not directed and u != v:
+                contacts.append((v, u, t, length))
+    return g.commit("contacts"), contacts
+
+
+def journeys(contacts: list[Contact], x: str, start: float, end: float) -> list[list[int]]:
+    out: list[list[int]] = []
+
+    def extend(at: str, ready: float, path: list[int]) -> None:
+        out.append(list(path))
+        for i, (u, v, t, length) in enumerate(contacts):
+            if u == at and t >= ready and t + length <= end and i not in path:
+                path.append(i)
+                extend(v, t + length, path)
+                path.pop()
+
+    extend(x, start, [])
+    return out
+
+
+class TemporalPaths(unittest.TestCase):
+    def test_against_brute_force(self) -> None:
+        for seed in range(120):
+            floats = seed % 3 == 0
+            snap, contacts = contact_graph(seed, floats=floats)
+            start = 1.5 if floats else 1
+            with self.subTest(seed=seed):
+                for x in ["a", "b", "c", "d"]:
+                    arrival: dict[str, float] = {x: start}
+                    fastest: dict[str, float] = {x: 0}
+                    hops: dict[str, int] = {x: 0}
+                    for j in journeys(contacts, x, start, float("inf")):
+                        if j:
+                            u, v, t, length = contacts[j[-1]]
+                            arrival[v] = min(arrival.get(v, t + length), t + length)
+                            hops[v] = min(hops.get(v, len(j)), len(j))
+                    for j in journeys(contacts, x, float("-inf"), float("inf")):
+                        if j and contacts[j[-1]][1] != x:
+                            v = contacts[j[-1]][1]
+                            d = contacts[j[-1]][2] + contacts[j[-1]][3] - contacts[j[0]][2]
+                            fastest[v] = min(fastest.get(v, d), d)
+                    got = alg.earliest_arrival_times(snap, x, start)
+                    self.assertEqual(got, arrival)
+                    if contacts:
+                        self.assertTrue(all(isinstance(t, float if floats else int) for t in got.values()))
+                    self.assertEqual(alg.fastest_temporal_durations(snap, x), fastest)
+                    self.assertEqual(alg.shortest_temporal_distances(snap, x, start=start, hops=True), hops)
+                    for y, when in arrival.items():
+                        path = alg.earliest_arrival_path(snap, x, y, start)
+                        assert path is not None
+                        self.assertEqual(path[0][0] if path else x, x)
+                        self.assertEqual(path[-1][1] if path else x, y)
+                        if path:
+                            u, v, t = path[-1]
+                            length = min(c[3] for c in contacts if (c[0], c[1], c[2]) == (u, v, t))
+                            self.assertEqual(t + length, when)
+
+    def test_window_and_errors(self) -> None:
+        g = cg.Graph(directed=False)
+        g.add_nodes(["a", "b", "c"])
+        g.add_edge("a", "b", 1, {"time": [1, 5, 9], "duration": [0, 1, 2], "line": "x"})
+        g.add_edge("b", "c", 1, {"time": 4})
+        g.add_edge("a", "c", 7)
+        s = g.commit("contacts")
+        w = alg.time_window(s, 2, 9)
+        self.assertEqual(
+            w.edges(data=True), [("a", "b", 1, {"duration": [1], "line": "x", "time": [5]}), ("b", "c", 1, {"time": 4})]
+        )
+        self.assertNotEqual(w.version_id.split(":")[0], s.version_id.split(":")[0])
+        self.assertEqual(alg.latest_departure_times(s, "c", 6), {"a": 1, "b": 4, "c": 6})
+        self.assertEqual(alg.earliest_arrival_times(s, "a", 0.5), {"a": 0.5, "b": 1.0, "c": 4.0})
+        self.assertIsNone(alg.earliest_arrival_path(s, "c", "a", 5))
+        self.assertEqual(alg.earliest_arrival_path(s, "a", "a", 0), [])
+        with self.assertRaises(TypeError):
+            alg.earliest_arrival_times(s, "a", "now")  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
+            alg.earliest_arrival_times(s, "a", True)
+        with self.assertRaises(cg.LimitExceededError):
+            alg.earliest_arrival_times(s, "a", 2**63)
+        with self.assertRaises(cg.InvalidValueError):
+            alg.time_window(s, float("nan"), 1)
+        bad = s.branch()
+        bad.set_edge_attr("a", "b", "duration", [1])
+        with self.assertRaises(cg.InvalidValueError):
+            alg.fastest_temporal_durations(bad.commit("mismatch"), "a")
+        with self.assertRaises(cg.NodeNotFoundError):
+            alg.shortest_temporal_distances(s, "zz")
+
+
+if __name__ == "__main__":
+    unittest.main()

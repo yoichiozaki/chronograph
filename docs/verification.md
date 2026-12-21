@@ -87,9 +87,13 @@ extension) followed by acceptance, and an external Cargo project that depends on
 | Change sets | `tests/change_sets.rs` | inverse and composition vs direct diffs (with associativity), boundary checks, content diffs across lineages, digests identify content not history, element histories |
 | Merges | `tests/merge.rs` | every conflict kind, atomicity, idempotence, cherry-pick and revert, malformed change sets, 800 random merges vs an independent three-way model |
 | Serialization | `tests/serialization.rs` | the CRC-32 test vector, random round trips, canonical bytes, every truncation and single-bit flip, crafted inputs with valid checksums, 20,000 random inputs (no panic, no unbounded allocation) |
+| Attributes | `tests/attributes.rs` | attribute edits, diffs, inverses, merges and histories vs a nested-map model over 60 random rounds; atomicity; sharing between versions; the frozen version-2 encoding and 20 malformed attribute sections |
+| Time travel | `tests/time_travel.rs` | every ancestor of random branching histories rebuilt and compared byte for byte with the committed version; rebuilt versions diff, branch and move indexes like the originals; timestamp rules, `as_of`, serialization; version ID parsing |
+| Real-valued costs | `tests/real_weights.rs` | Dijkstra, Bellman–Ford, Johnson, negative cycles and spanning edges vs brute force over 900 random graphs with exact dyadic costs |
+| Temporal paths | `tests/temporal.rs` | earliest arrival (with paths), latest departure, fastest and shortest journeys vs enumeration of every journey on 500 random contact graphs (instantaneous chains included); time windows |
 | Threads | `tests/threads.rs` | concurrent branches and queries, `Send + Sync` |
 | Properties | `tests/properties.rs` | proptest version trees vs model oracles (see below); quick subset in every run, 1,000 + 1,000 histories in `full` |
-| Controls | `tests/controls.rs` + `scripts/mutation_controls.py` | nineteen deliberate mutants, each caught by a named test |
+| Controls | `tests/controls.rs` + `scripts/mutation_controls.py` | 24 deliberate mutants, each caught by a named test |
 | Stress | `tests/stress.rs` | 1,000,000-commit drop and 100,000-vertex chain traversals on 256 KiB stacks in child processes |
 | External algorithm | `crates/chronograph-ext-example/tests` | public extension API on branches and deletions; failing user algorithm |
 | Algorithm library | `tests/python/test_alg_*.py`, `crates/chronograph-core/src/algorithms/hashing.rs` (BLAKE2b vectors) | more than 300 static algorithms against NetworkX's pure-Python implementations (exact equality where NetworkX is deterministic: WL hashes, planar embeddings, Kuratowski subgraphs, Kernighan–Lin, label propagation, triadic census, PageRank, generators), brute force (orderings, colorings, subsets, permutations, Hamiltonian paths, treewidth, feedback arc sets, Tutte evaluations), exact rational elimination (resistance distances), an independent Jacobi eigen-solver and Taylor-series exponentials (spectra, communicability), the push algorithm's error bound and closed forms |
@@ -163,6 +167,11 @@ named test to fail:
 | Dinic stops after one phase | `max_flow_uses_augmenting_paths_of_every_length` |
 | content digest ignores weights | `content_digest_covers_weights` |
 | change-set composition skips the boundary check | `composition_rejects_mismatched_boundaries` |
+| content digest ignores attributes | `content_digest_covers_attributes` |
+| rebuilding an ancestor skips restoring node attributes | `ancestors_restore_attributes` |
+| commit timestamps may decrease | `timestamps_cannot_decrease` |
+| an undirected edge's cost attribute applies in one direction only | `undirected_costs_apply_in_both_directions` |
+| contacts of one instant are scanned once (no same-instant chains) | `instantaneous_contacts_chain_at_one_instant` |
 
 It also runs the quick property campaign against one mutant and checks that the campaign fails and
 writes minimized reports, and that the promoted reductions fail on that mutant.

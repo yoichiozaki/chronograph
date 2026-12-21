@@ -20,6 +20,7 @@ mod extra;
 mod generators;
 mod real;
 mod structure;
+mod temporal;
 
 /// Conversion of algorithm results into Python objects.
 pub(crate) trait ToPy {
@@ -35,6 +36,12 @@ impl ToPy for Arc<str> {
 impl ToPy for String {
     fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         Ok(PyString::new(py, self).into_any())
+    }
+}
+
+impl ToPy for chronograph_core::Value {
+    fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        crate::attrs::value_to_py(py, self)
     }
 }
 
@@ -159,5 +166,6 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     extra::register(m)?;
     advanced::register(m)?;
     real::register(m)?;
+    temporal::register(m)?;
     generators::register(m)
 }

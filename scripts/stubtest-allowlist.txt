@@ -19,3 +19,4 @@ chronograph._native.TspMethod
 chronograph._native.Position
 chronograph._native.Attrs
 chronograph._native.AttrEvent
+chronograph._native.Time

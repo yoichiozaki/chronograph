@@ -140,6 +140,8 @@ __all__ = [
     "dominating_set",
     "dominator_tree",
     "double_edge_swap",
+    "earliest_arrival_path",
+    "earliest_arrival_times",
     "eccentricity",
     "edge_betweenness_centrality",
     "edge_boundary",
@@ -157,6 +159,7 @@ __all__ = [
     "eulerian_circuit",
     "eulerian_path",
     "fast_label_propagation_communities",
+    "fastest_temporal_durations",
     "feedback_arc_set",
     "fiedler_vector",
     "find_cliques",
@@ -248,6 +251,7 @@ __all__ = [
     "ladder_graph",
     "laplacian_centrality",
     "laplacian_spectrum",
+    "latest_departure_times",
     "lattice_reference",
     "leiden_communities",
     "lexicographic_product",
@@ -347,6 +351,7 @@ __all__ = [
     "shell_layout",
     "shortest_path",
     "shortest_path_length",
+    "shortest_temporal_distances",
     "sigma",
     "simple_cycles",
     "simrank_similarity",
@@ -376,6 +381,7 @@ __all__ = [
     "sweep_cut",
     "symmetric_difference",
     "tensor_product",
+    "time_window",
     "to_directed",
     "to_undirected",
     "topological_generations",
@@ -967,6 +973,60 @@ def find_negative_cycle(snapshot: Snapshot, source: str, *, weight: str = "weigh
 def johnson(snapshot: Snapshot, *, weight: str = "weight") -> dict[str, dict[str, Path]]: ...
 def minimum_spanning_edges(snapshot: Snapshot, *, weight: str = "weight") -> list[tuple[str, str, float]]: ...
 def maximum_spanning_edges(snapshot: Snapshot, *, weight: str = "weight") -> list[tuple[str, str, float]]: ...
+
+# Temporal paths over contact times in edge attributes
+Time = int | float
+
+def earliest_arrival_times(
+    snapshot: Snapshot,
+    source: str,
+    start: Time,
+    *,
+    end: Time | None = None,
+    time: str = "time",
+    duration: str = "duration",
+) -> dict[str, Time]: ...
+def earliest_arrival_path(
+    snapshot: Snapshot,
+    source: str,
+    target: str,
+    start: Time,
+    *,
+    end: Time | None = None,
+    time: str = "time",
+    duration: str = "duration",
+) -> list[tuple[str, str, Time]] | None: ...
+def latest_departure_times(
+    snapshot: Snapshot,
+    target: str,
+    end: Time,
+    *,
+    start: Time | None = None,
+    time: str = "time",
+    duration: str = "duration",
+) -> dict[str, Time]: ...
+def fastest_temporal_durations(
+    snapshot: Snapshot,
+    source: str,
+    *,
+    start: Time | None = None,
+    end: Time | None = None,
+    time: str = "time",
+    duration: str = "duration",
+) -> dict[str, Time]: ...
+def shortest_temporal_distances(
+    snapshot: Snapshot,
+    source: str,
+    *,
+    start: Time | None = None,
+    end: Time | None = None,
+    time: str = "time",
+    duration: str = "duration",
+    hops: bool = False,
+) -> dict[str, Time]: ...
+def time_window(
+    snapshot: Snapshot, start: Time, end: Time, *, time: str = "time", duration: str = "duration"
+) -> Snapshot: ...
 
 # Distance measures
 @overload

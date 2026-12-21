@@ -42,6 +42,8 @@ CORES = "crates/chronograph-core/src/cores.rs"
 FLOW = "crates/chronograph-core/src/flow.rs"
 GRAPH = "crates/chronograph-core/src/graph.rs"
 DIFF = "crates/chronograph-core/src/diff.rs"
+REAL = "crates/chronograph-core/src/algorithms/real.rs"
+TEMPORAL = "crates/chronograph-core/src/algorithms/temporal.rs"
 
 MUTATIONS = [
     Mutation(
@@ -123,8 +125,8 @@ MUTATIONS = [
     Mutation(
         "merge drops edges left dangling by a removed node (no node-in-use check)",
         MERGE,
-        "            if remaining.is_empty() {",
-        "            if true || remaining.is_empty() {",
+        "            if !remaining.is_empty() {",
+        "            if false && !remaining.is_empty() {",
         "merge_detects_edges_left_dangling_by_a_removed_node",
     ),
     Mutation(
@@ -189,6 +191,43 @@ MUTATIONS = [
         "                Some(state) if state.1 != before => {\n                    let what",
         "                Some(state) if false && state.1 != before => {\n                    let what",
         "composition_rejects_mismatched_boundaries",
+    ),
+    Mutation(
+        "content digest ignores attributes",
+        GRAPH,
+        '            if self.inner.state.has_attributes() {\n                h.update(b"attributes\\0");',
+        '            if false && self.inner.state.has_attributes() {\n                h.update(b"attributes\\0");',
+        "content_digest_covers_attributes",
+    ),
+    Mutation(
+        "rebuilding an ancestor skips restoring node attributes",
+        GRAPH,
+        "                restore(&mut map, &c.key, &c.before);\n            }\n"
+        "            self.write_node_attrs(h, Some(Arc::new(map)));",
+        "                let _ = c;\n            }\n            self.write_node_attrs(h, Some(Arc::new(map)));",
+        "ancestors_restore_attributes",
+    ),
+    Mutation(
+        "commit timestamps may decrease",
+        GRAPH,
+        "            && timestamp < previous\n",
+        "            && timestamp < previous\n            && false\n",
+        "timestamps_cannot_decrease",
+    ),
+    Mutation(
+        "an undirected edge's cost attribute applies in one direction only",
+        REAL,
+        "            if !g.directed && u != v {\n                out[slot(g.out(v), g.out_start(v), u)] = cost;",
+        "            if false && !g.directed && u != v {\n"
+        "                out[slot(g.out(v), g.out_start(v), u)] = cost;",
+        "undirected_costs_apply_in_both_directions",
+    ),
+    Mutation(
+        "contacts of one instant are scanned once (no same-instant chains)",
+        TEMPORAL,
+        "    while pass()? && instantaneous {}",
+        "    let _ = pass()? && instantaneous;",
+        "instantaneous_contacts_chain_at_one_instant",
     ),
 ]
 

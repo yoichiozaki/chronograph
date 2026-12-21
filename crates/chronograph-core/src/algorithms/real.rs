@@ -20,7 +20,9 @@ use std::collections::BinaryHeap;
 use std::sync::Arc;
 
 use super::frozen::{Frozen, NONE};
-use super::{NodeMap, Path, RealEdge, TotalF64, require_undirected, to_map};
+use super::{
+    NodeMap, Path, RealEdge, TotalF64, for_each_attributed_edge, require_undirected, to_map,
+};
 use crate::attrs::Value;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
@@ -38,35 +40,23 @@ impl Costs {
         for v in 0..g.n() {
             out.extend(g.out_w(v).iter().map(|&w| w as f64));
         }
-        let state = snapshot.state();
-        if state.edge_attrs.len() == 0 {
-            return Ok(Costs { out });
-        }
-        let mut index = vec![NONE; state.bound];
-        for (i, &h) in g.handles.iter().enumerate() {
-            index[h as usize] = i as u32;
-        }
-        for (owner, bucket) in state.edge_attrs.iter() {
-            let Some(bucket) = bucket else { continue };
-            for (other, attrs) in bucket.iter() {
-                let Some(value) = attrs.get(weight) else {
-                    continue;
-                };
-                // The bucket owner is the tail of a directed edge.
-                let (u, v) = (index[owner] as usize, index[*other as usize] as usize);
-                let cost = number(value).ok_or_else(|| {
-                    Error::InvalidArgument(format!(
-                        "edge ({:?}, {:?}): attribute {weight:?} must be an int, a float or +inf, \
-                         got {value}",
-                        &*g.ids[u], &*g.ids[v]
-                    ))
-                })?;
-                out[slot(g.out(u), g.out_start(u), v)] = cost;
-                if !g.directed && u != v {
-                    out[slot(g.out(v), g.out_start(v), u)] = cost;
-                }
+        for_each_attributed_edge(snapshot, g, |u, v, attrs| {
+            let Some(value) = attrs.get(weight) else {
+                return Ok(());
+            };
+            let cost = number(value).ok_or_else(|| {
+                Error::InvalidArgument(format!(
+                    "edge ({:?}, {:?}): attribute {weight:?} must be an int, a float or +inf, \
+                     got {value}",
+                    &*g.ids[u], &*g.ids[v]
+                ))
+            })?;
+            out[slot(g.out(u), g.out_start(u), v)] = cost;
+            if !g.directed && u != v {
+                out[slot(g.out(v), g.out_start(v), u)] = cost;
             }
-        }
+            Ok(())
+        })?;
         Ok(Costs { out })
     }
 

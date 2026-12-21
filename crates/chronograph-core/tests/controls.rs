@@ -364,3 +364,72 @@ fn composition_rejects_mismatched_boundaries() {
         Err(Error::IncompatibleDiffs(_))
     ));
 }
+
+/// The content digest covers attributes.
+#[test]
+fn content_digest_covers_attributes() {
+    let mut g = Graph::directed();
+    g.add_node("a").unwrap();
+    let before = g.commit("").content_digest();
+    g.set_node_attr("a", "k", 1).unwrap();
+    assert_ne!(g.commit("").content_digest(), before);
+}
+
+/// Rebuilding an ancestor restores the attribute values it had.
+#[test]
+fn ancestors_restore_attributes() {
+    let mut g = Graph::directed();
+    g.add_node("a").unwrap();
+    g.set_node_attr("a", "k", 1).unwrap();
+    let v1 = g.commit("one");
+    g.set_node_attr("a", "k", 2).unwrap();
+    let v2 = g.commit("two");
+    let back = v2.ancestor(v1.version_id()).unwrap();
+    assert_eq!(back.node_attr("a", "k").unwrap(), Some(1.into()));
+}
+
+/// Commit timestamps never decrease along history.
+#[test]
+fn timestamps_cannot_decrease() {
+    let mut g = Graph::directed();
+    g.commit_at("later", 10).unwrap();
+    assert!(matches!(
+        g.commit_at("earlier", 9),
+        Err(Error::InvalidArgument(_))
+    ));
+}
+
+/// A cost attribute on an undirected edge applies in both directions.
+#[test]
+fn undirected_costs_apply_in_both_directions() {
+    let mut g = Graph::undirected();
+    g.add_nodes(["a", "b"]).unwrap();
+    g.add_edge("a", "b", 9).unwrap();
+    g.set_edge_attr("a", "b", "cost", 0.5).unwrap();
+    let s = g.commit("");
+    let length = chronograph_core::algorithms::dijkstra_path_length(&s, "b", "a", "cost");
+    assert_eq!(length.unwrap(), Some(0.5));
+}
+
+/// Instantaneous contacts chain at one instant even when the later hop sorts first (`a → b`
+/// comes before `z → a` in ID order).
+#[test]
+fn instantaneous_contacts_chain_at_one_instant() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b", "z"]).unwrap();
+    g.add_edge("a", "b", 1).unwrap();
+    g.add_edge("z", "a", 1).unwrap();
+    g.set_edge_attr("a", "b", "time", 5).unwrap();
+    g.set_edge_attr("z", "a", "time", 5).unwrap();
+    let s = g.commit("");
+    let arrival = chronograph_core::algorithms::earliest_arrival_times(
+        &s,
+        "z",
+        &0.into(),
+        None,
+        "time",
+        "duration",
+    )
+    .unwrap();
+    assert_eq!(arrival.get("b"), Some(&5.into()));
+}

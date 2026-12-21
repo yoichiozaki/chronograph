@@ -130,6 +130,47 @@ except cg.NegativeCycleError as exc:
     assert exc.cycle == ["a", "b", "c", "a"]
 ```
 
+## Temporal paths and time windows
+
+These functions treat the graph as a temporal network. An edge's **contacts** come from its
+`time` attribute — a number, or a list of numbers for repeated contacts — and an optional
+`duration` attribute (one number for all contacts or a list of the same length; default 0). A
+contact leaves its tail at `t` and reaches its head at `t + duration`; an undirected edge's
+contacts work both ways, and edges without `time` have none. A **temporal path** uses contacts in
+time order, each departing no earlier than the previous one arrives (zero-duration contacts may
+chain at one instant), within `[start, end]`: departures at or after `start`, arrivals at or
+before `end`. Times stay exact `int`s when every time, duration and bound is an `int` (64-bit),
+and become `float`s otherwise. The path algorithms are the one-pass methods of Wu et al.,
+"Path Problems in Temporal Graphs" (PVLDB 2014), verified against brute-force enumeration of
+journeys.
+
+| Function | Method | Cost |
+|---|---|---|
+| `earliest_arrival_times`, `earliest_arrival_path` | One pass over the contacts in time order; the path as `(u, v, departure)` contacts | `O(n + c log c)` for `c` contacts |
+| `latest_departure_times` | One reverse pass towards a target | `O(n + c log c)` |
+| `fastest_temporal_durations` | Shortest duration (arrival minus departure), non-dominated `(start, arrival)` pairs per node | `O(n + c log c + c d)` |
+| `shortest_temporal_distances` | Smallest total duration, or with `hops=True` fewest contacts; non-dominated `(arrival, distance)` pairs | `O(n + c log c + c d)` |
+| `time_window` | The graph of the contacts with `start <= time < end` (a new lineage) | `O(n + m)` |
+
+`d` is the number of non-dominated pairs kept per node (at most the contacts reaching it).
+
+```python
+flights = cg.Graph(directed=True)                       # minutes since midnight
+flights.add_nodes(["CTS", "FUK", "HND", "ITM"])
+flights.add_edge("HND", "ITM", 1, {"time": [480, 780], "duration": 70})
+flights.add_edge("ITM", "FUK", 1, {"time": [600, 900], "duration": 75})
+flights.add_edge("HND", "FUK", 1, {"time": 840, "duration": 120})
+flights.add_edge("CTS", "HND", 1, {"time": 420, "duration": 95})
+day = flights.commit("timetable")
+assert alg.earliest_arrival_times(day, "HND", 480) == {"FUK": 675, "HND": 480, "ITM": 550}
+assert alg.earliest_arrival_path(day, "HND", "FUK", 480) == [("HND", "ITM", 480), ("ITM", "FUK", 600)]
+assert alg.fastest_temporal_durations(day, "HND") == {"FUK": 120, "HND": 0, "ITM": 70}
+assert alg.latest_departure_times(day, "FUK", 1000) == {"CTS": 420, "FUK": 1000, "HND": 840, "ITM": 900}
+morning = alg.time_window(day, 0, 720)
+assert [(u, v) for u, v, _ in morning.edges()] == [("CTS", "HND"), ("HND", "ITM"), ("ITM", "FUK")]
+assert morning.edge_attr("HND", "ITM", "time") == [480]
+```
+
 ## Distances
 
 | Function | Method | Cost |

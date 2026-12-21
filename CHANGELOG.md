@@ -47,6 +47,13 @@ lists the remaining limits and their reasons.
   `ancestor(version_id)` and `as_of(t)`, which rebuild earlier versions exactly from the deltas
   as those very versions. `VersionId` parses its display form (`FromStr`). Format version 2
   stores the timestamp.
+- **Temporal paths and time windows** ([library](docs/library.md#temporal-paths-and-time-windows)):
+  edges carry contacts in a `time` attribute (a number or a list) with optional durations;
+  `earliest_arrival_times`, `earliest_arrival_path`, `latest_departure_times`,
+  `fastest_temporal_durations` and `shortest_temporal_distances` (total duration or hops) use the
+  one-pass algorithms of Wu et al. (PVLDB 2014), exact for integer times; `time_window` restricts
+  a graph to the contacts in `[start, end)`. Checked against enumeration of every journey.
+- Five more mutation controls (24 in total) for the new features.
 
 ### Changed
 

@@ -1,0 +1,683 @@
+//! Time-respecting (temporal) paths over contact times stored in edge attributes, and time
+//! windows.
+//!
+//! An edge's contacts come from its `time` attribute: a number (one contact) or a list of
+//! numbers (several). An optional `duration` attribute gives each contact's traversal time: a
+//! number for all of them or a list of the same length; without it contacts are instantaneous.
+//! A contact `(u, v, t, λ)` leaves `u` at `t` and reaches `v` at `t + λ`; the contacts of an
+//! undirected edge work in both directions, and edges without the `time` attribute have none.
+//!
+//! A temporal path is a sequence of contacts in which each one departs no earlier than the
+//! previous one arrives (`t' >= t + λ`, so instantaneous contacts may chain at one instant).
+//! A window `[start, end]` admits contacts departing at or after `start` and arriving at or
+//! before `end`. The algorithms are the one-pass methods of Wu et al., "Path Problems in
+//! Temporal Graphs" (PVLDB 7(9), 2014): contacts are scanned once in time order (ties by node
+//! ID), and a group of contacts departing at the same instant is repeated while instantaneous
+//! contacts keep improving it. Times are exact `i64` values when every time, duration and bound
+//! is an integer and `f64` otherwise; results are [`Value::Int`] or [`Value::Float`] accordingly.
+//! Times must be finite and durations nonnegative ([`Error::InvalidArgument`] otherwise).
+
+use std::sync::Arc;
+
+use super::frozen::{Frozen, NONE};
+use super::{NodeMap, for_each_attributed_edge, to_map};
+use crate::attrs::{Attrs, Value};
+use crate::error::{Error, Result};
+use crate::graph::{Graph, Snapshot};
+
+/// A time in exact (`i64`) or floating (`f64`) mode.
+trait Instant: Copy + PartialOrd + std::fmt::Debug {
+    /// Before every time (the bound of an open start).
+    const EARLIEST: Self;
+    /// After every time (the bound of an open end).
+    const LATEST: Self;
+    const ZERO: Self;
+    fn plus(self, d: Self) -> Result<Self>;
+    fn minus(self, d: Self) -> Result<Self>;
+    fn value(self) -> Value;
+    fn of(value: &Value) -> Self;
+}
+
+impl Instant for i64 {
+    const EARLIEST: i64 = i64::MIN;
+    const LATEST: i64 = i64::MAX;
+    const ZERO: i64 = 0;
+    fn plus(self, d: i64) -> Result<i64> {
+        self.checked_add(d).ok_or(Error::Overflow("time"))
+    }
+    fn minus(self, d: i64) -> Result<i64> {
+        self.checked_sub(d).ok_or(Error::Overflow("time"))
+    }
+    fn value(self) -> Value {
+        Value::Int(self)
+    }
+    fn of(value: &Value) -> i64 {
+        match value {
+            Value::Int(i) => *i,
+            _ => unreachable!("exact mode holds integers only"),
+        }
+    }
+}
+
+impl Instant for f64 {
+    const EARLIEST: f64 = f64::NEG_INFINITY;
+    const LATEST: f64 = f64::INFINITY;
+    const ZERO: f64 = 0.0;
+    fn plus(self, d: f64) -> Result<f64> {
+        Ok(self + d)
+    }
+    fn minus(self, d: f64) -> Result<f64> {
+        Ok(self - d)
+    }
+    fn value(self) -> Value {
+        Value::Float(self)
+    }
+    fn of(value: &Value) -> f64 {
+        match value {
+            Value::Int(i) => *i as f64,
+            Value::Float(x) => *x,
+            _ => unreachable!("times are numbers"),
+        }
+    }
+}
+
+/// One directed use of a contact: leaves `u` at `t`, reaches `v` at `arrive`.
+#[derive(Clone, Copy, Debug)]
+struct Contact<T> {
+    t: T,
+    arrive: T,
+    len: T,
+    u: usize,
+    v: usize,
+}
+
+/// A contact as read from the attributes, before the time mode is fixed.
+struct RawContact {
+    u: usize,
+    v: usize,
+    t: Value,
+    len: Value,
+}
+
+/// Whether `value` is a finite int or float (and, for `nonnegative`, at least zero); `Some(true)`
+/// for a float.
+fn number_kind(value: &Value, nonnegative: bool) -> Option<bool> {
+    match value {
+        Value::Int(i) => (!nonnegative || *i >= 0).then_some(false),
+        Value::Float(x) => (x.is_finite() && (!nonnegative || *x >= 0.0)).then_some(true),
+        _ => None,
+    }
+}
+
+/// Every contact of the snapshot, plus whether any time or duration is a float.
+fn raw_contacts(
+    snapshot: &Snapshot,
+    g: &Frozen,
+    time: &str,
+    duration: &str,
+) -> Result<(Vec<RawContact>, bool)> {
+    let mut out = Vec::new();
+    let mut float = false;
+    for_each_attributed_edge(snapshot, g, |u, v, attrs| {
+        let Some(times) = attrs.get(time) else {
+            return Ok(());
+        };
+        let edge = || format!("edge ({:?}, {:?})", &*g.ids[u], &*g.ids[v]);
+        let times: Vec<&Value> = match times {
+            Value::List(items) => items.iter().collect(),
+            one => vec![one],
+        };
+        let lens: Vec<Option<&Value>> = match attrs.get(duration) {
+            None => vec![None; times.len()],
+            Some(Value::List(items)) if items.len() == times.len() => {
+                items.iter().map(Some).collect()
+            }
+            Some(Value::List(_)) => {
+                return Err(Error::InvalidArgument(format!(
+                    "{}: attribute {duration:?} lists a different number of durations than \
+                     {time:?} lists times",
+                    edge()
+                )));
+            }
+            Some(one) => vec![Some(one); times.len()],
+        };
+        for (t, len) in times.into_iter().zip(lens) {
+            let t_float = number_kind(t, false).ok_or_else(|| {
+                Error::InvalidArgument(format!(
+                    "{}: contact times in {time:?} must be finite numbers, got {t}",
+                    edge()
+                ))
+            })?;
+            let len = len.unwrap_or(&Value::Int(0));
+            let len_float = number_kind(len, true).ok_or_else(|| {
+                Error::InvalidArgument(format!(
+                    "{}: durations in {duration:?} must be finite nonnegative numbers, got {len}",
+                    edge()
+                ))
+            })?;
+            float |= t_float || len_float;
+            out.push(RawContact {
+                u,
+                v,
+                t: t.clone(),
+                len: len.clone(),
+            });
+            if !g.directed && u != v {
+                out.push(RawContact {
+                    u: v,
+                    v: u,
+                    t: t.clone(),
+                    len: len.clone(),
+                });
+            }
+        }
+        Ok(())
+    })?;
+    Ok((out, float))
+}
+
+/// Contacts in time order (ties by tail, head and arrival).
+fn contacts<T: Instant>(raw: &[RawContact]) -> Result<Vec<Contact<T>>> {
+    let mut out = Vec::with_capacity(raw.len());
+    for r in raw {
+        let (t, len) = (T::of(&r.t), T::of(&r.len));
+        out.push(Contact {
+            t,
+            arrive: t.plus(len)?,
+            len,
+            u: r.u,
+            v: r.v,
+        });
+    }
+    out.sort_by(|a, b| {
+        a.t.partial_cmp(&b.t)
+            .expect("times are finite")
+            .then((a.u, a.v).cmp(&(b.u, b.v)))
+            .then(a.arrive.partial_cmp(&b.arrive).expect("times are finite"))
+    });
+    Ok(out)
+}
+
+/// Validates an optional bound; `Some(true)` if it is a float.
+fn bound_kind(bound: Option<&Value>, what: &str) -> Result<bool> {
+    match bound {
+        None => Ok(false),
+        Some(v) => number_kind(v, false).ok_or_else(|| {
+            Error::InvalidArgument(format!("{what} must be a finite number, got {v}"))
+        }),
+    }
+}
+
+fn bound<T: Instant>(value: Option<&Value>, open: T) -> T {
+    value.map_or(open, T::of)
+}
+
+/// Runs `$body` with `$T` bound to the time type of the snapshot's contacts and bounds, and
+/// `$c` to the contacts in time order.
+macro_rules! with_contacts {
+    ($snapshot:expr, $g:expr, $time:expr, $duration:expr, [$($b:expr),*], |$T:ident, $c:ident| $body:block) => {{
+        let (raw, mut float) = raw_contacts($snapshot, $g, $time, $duration)?;
+        $(float |= bound_kind($b.0, $b.1)?;)*
+        if float {
+            type $T = f64;
+            let $c = contacts::<$T>(&raw)?;
+            $body
+        } else {
+            type $T = i64;
+            let $c = contacts::<$T>(&raw)?;
+            $body
+        }
+    }};
+}
+
+/// Runs of contacts departing at the same instant, with the offset of each run.
+fn groups<T: Instant>(contacts: &[Contact<T>]) -> impl Iterator<Item = (usize, &[Contact<T>])> {
+    let mut offset = 0;
+    contacts.chunk_by(|a, b| a.t == b.t).map(move |g| {
+        let start = offset;
+        offset += g.len();
+        (start, g)
+    })
+}
+
+/// Repeats `pass` over a group while it improves something and the group has an instantaneous
+/// contact (only those can enable each other within one instant).
+fn settle<T: Instant>(group: &[Contact<T>], mut pass: impl FnMut() -> Result<bool>) -> Result<()> {
+    let instantaneous = group.iter().any(|c| c.arrive == c.t);
+    while pass()? && instantaneous {}
+    Ok(())
+}
+
+/// Earliest arrival times from `x` and the last contact of one earliest-arrival path per node.
+fn earliest<T: Instant>(
+    n: usize,
+    contacts: &[Contact<T>],
+    x: usize,
+    start: T,
+    end: T,
+) -> Result<(Vec<Option<T>>, Vec<u32>)> {
+    let mut arrival: Vec<Option<T>> = vec![None; n];
+    let mut last = vec![NONE; n];
+    arrival[x] = Some(start);
+    for (offset, group) in groups(contacts) {
+        let t = group[0].t;
+        if t < start {
+            continue;
+        }
+        if t > end {
+            break;
+        }
+        settle(group, || {
+            let mut changed = false;
+            for (k, c) in group.iter().enumerate() {
+                if c.arrive <= end
+                    && arrival[c.u].is_some_and(|a| a <= t)
+                    && arrival[c.v].is_none_or(|a| c.arrive < a)
+                {
+                    arrival[c.v] = Some(c.arrive);
+                    last[c.v] = (offset + k) as u32;
+                    changed = true;
+                }
+            }
+            Ok(changed)
+        })?;
+    }
+    Ok((arrival, last))
+}
+
+/// Latest departure times towards `y`.
+fn latest<T: Instant>(
+    n: usize,
+    contacts: &[Contact<T>],
+    y: usize,
+    start: T,
+    end: T,
+) -> Result<Vec<Option<T>>> {
+    let mut departure: Vec<Option<T>> = vec![None; n];
+    departure[y] = Some(end);
+    let mut runs: Vec<(usize, &[Contact<T>])> = groups(contacts).collect();
+    runs.reverse();
+    for (_, group) in runs {
+        let t = group[0].t;
+        if t < start {
+            break;
+        }
+        settle(group, || {
+            let mut changed = false;
+            for c in group {
+                if c.arrive <= end
+                    && departure[c.v].is_some_and(|d| c.arrive <= d)
+                    && departure[c.u].is_none_or(|d| t > d)
+                {
+                    departure[c.u] = Some(t);
+                    changed = true;
+                }
+            }
+            Ok(changed)
+        })?;
+    }
+    Ok(departure)
+}
+
+/// Shortest durations (arrival minus departure) of journeys from `x`. Each node keeps the
+/// journeys that are not dominated (a later start or an earlier arrival) as `(start, arrival)`
+/// pairs, both strictly increasing.
+fn fastest<T: Instant>(
+    n: usize,
+    contacts: &[Contact<T>],
+    x: usize,
+    start: T,
+    end: T,
+) -> Result<Vec<Option<T>>> {
+    let mut journeys: Vec<Vec<(T, T)>> = vec![Vec::new(); n];
+    let mut best: Vec<Option<T>> = vec![None; n];
+    best[x] = Some(T::ZERO);
+    for (_, group) in groups(contacts) {
+        let t = group[0].t;
+        if t < start {
+            continue;
+        }
+        if t > end {
+            break;
+        }
+        settle(group, || {
+            let mut changed = false;
+            for c in group {
+                if c.arrive > end || c.v == x {
+                    continue;
+                }
+                let begin = if c.u == x {
+                    Some(t)
+                } else {
+                    let list = &journeys[c.u];
+                    let usable = list.partition_point(|p| p.1 <= t);
+                    usable.checked_sub(1).map(|i| list[i].0)
+                };
+                let Some(begin) = begin else { continue };
+                if insert_journey(&mut journeys[c.v], (begin, c.arrive)) {
+                    let d = c.arrive.minus(begin)?;
+                    if best[c.v].is_none_or(|b| d < b) {
+                        best[c.v] = Some(d);
+                    }
+                    changed = true;
+                }
+            }
+            Ok(changed)
+        })?;
+    }
+    Ok(best)
+}
+
+/// Inserts a `(start, arrival)` journey unless an existing one starts no earlier and arrives no
+/// later; removes the journeys it dominates. Whether it was inserted.
+fn insert_journey<T: Instant>(list: &mut Vec<(T, T)>, (s, a): (T, T)) -> bool {
+    let i = list.partition_point(|p| p.0 < s);
+    if list.get(i).is_some_and(|p| p.1 <= a) {
+        return false;
+    }
+    let k = list[..i].partition_point(|p| p.1 < a);
+    let end = if list.get(i).is_some_and(|p| p.0 == s) {
+        i + 1
+    } else {
+        i
+    };
+    list.splice(k..end, [(s, a)]);
+    true
+}
+
+/// Smallest total `step` (durations, or contact counts) of journeys from `x`. Each node keeps
+/// `(arrival, distance)` pairs with arrivals increasing and distances decreasing.
+fn shortest<T: Instant, D: Instant>(
+    n: usize,
+    contacts: &[Contact<T>],
+    x: usize,
+    start: T,
+    end: T,
+    step: impl Fn(&Contact<T>) -> D,
+) -> Result<Vec<Option<D>>> {
+    let mut labels: Vec<Vec<(T, D)>> = vec![Vec::new(); n];
+    labels[x].push((start, D::ZERO));
+    let mut best: Vec<Option<D>> = vec![None; n];
+    best[x] = Some(D::ZERO);
+    for (_, group) in groups(contacts) {
+        let t = group[0].t;
+        if t < start {
+            continue;
+        }
+        if t > end {
+            break;
+        }
+        settle(group, || {
+            let mut changed = false;
+            for c in group {
+                if c.arrive > end {
+                    continue;
+                }
+                let list = &labels[c.u];
+                let usable = list.partition_point(|p| p.0 <= t);
+                let Some(i) = usable.checked_sub(1) else {
+                    continue;
+                };
+                let d = list[i].1.plus(step(c))?;
+                if insert_label(&mut labels[c.v], (c.arrive, d)) {
+                    if best[c.v].is_none_or(|b| d < b) {
+                        best[c.v] = Some(d);
+                    }
+                    changed = true;
+                }
+            }
+            Ok(changed)
+        })?;
+    }
+    Ok(best)
+}
+
+/// Inserts an `(arrival, distance)` label unless one arrives no later with no larger distance;
+/// removes the labels it dominates. Whether it was inserted.
+fn insert_label<T: Instant, D: Instant>(list: &mut Vec<(T, D)>, (a, d): (T, D)) -> bool {
+    let i = list.partition_point(|p| p.0 <= a);
+    if i > 0 && list[i - 1].1 <= d {
+        return false;
+    }
+    let k = list[..i].partition_point(|p| p.0 < a);
+    let end = i + list[i..].partition_point(|p| p.1 >= d);
+    list.splice(k..end, [(a, d)]);
+    true
+}
+
+fn values<T: Instant>(g: &Frozen, times: &[Option<T>]) -> NodeMap<Value> {
+    to_map(
+        g,
+        times
+            .iter()
+            .enumerate()
+            .filter_map(|(v, t)| t.map(|t| (v, t.value()))),
+    )
+}
+
+/// One contact of a path: `(u, v, departure time)`.
+pub type TemporalStep = (Arc<str>, Arc<str>, Value);
+
+/// The earliest time each node can be reached from `source`, leaving no earlier than `start`
+/// and arriving no later than `end` (`None`: no limit), using the contacts in the edge attributes
+/// `time` and `duration` (see the module documentation). The source maps to `start`; nodes that
+/// cannot be reached are absent. `O(m log m)` for `m` contacts.
+pub fn earliest_arrival_times(
+    snapshot: &Snapshot,
+    source: &str,
+    start: &Value,
+    end: Option<&Value>,
+    time: &str,
+    duration: &str,
+) -> Result<NodeMap<Value>> {
+    let g = snapshot.frozen();
+    let x = g.index(source)?;
+    with_contacts!(
+        snapshot,
+        &g,
+        time,
+        duration,
+        [(Some(start), "start"), (end, "end")],
+        |T, c| {
+            let (arrival, _) = earliest::<T>(g.n(), &c, x, T::of(start), bound(end, T::LATEST))?;
+            Ok(values(&g, &arrival))
+        }
+    )
+}
+
+/// One earliest-arrival path from `source` to `target` within the window, as its contacts
+/// `(u, v, departure)`, or `None` if `target` cannot be reached (`[]` for the source itself).
+pub fn earliest_arrival_path(
+    snapshot: &Snapshot,
+    source: &str,
+    target: &str,
+    start: &Value,
+    end: Option<&Value>,
+    time: &str,
+    duration: &str,
+) -> Result<Option<Vec<TemporalStep>>> {
+    let g = snapshot.frozen();
+    let (x, y) = (g.index(source)?, g.index(target)?);
+    with_contacts!(
+        snapshot,
+        &g,
+        time,
+        duration,
+        [(Some(start), "start"), (end, "end")],
+        |T, c| {
+            let (arrival, last) = earliest::<T>(g.n(), &c, x, T::of(start), bound(end, T::LATEST))?;
+            if arrival[y].is_none() {
+                return Ok(None);
+            }
+            let mut steps = Vec::new();
+            let mut v = y;
+            while v != x {
+                let contact = c[last[v] as usize];
+                steps.push((g.id(contact.u), g.id(contact.v), contact.t.value()));
+                v = contact.u;
+            }
+            steps.reverse();
+            Ok(Some(steps))
+        }
+    )
+}
+
+/// The latest time each node can be left and still reach `target` by `end`, departing no earlier
+/// than `start` (`None`: no limit). The target maps to `end`; nodes that cannot reach it are
+/// absent. `O(m log m)`.
+pub fn latest_departure_times(
+    snapshot: &Snapshot,
+    target: &str,
+    end: &Value,
+    start: Option<&Value>,
+    time: &str,
+    duration: &str,
+) -> Result<NodeMap<Value>> {
+    let g = snapshot.frozen();
+    let y = g.index(target)?;
+    with_contacts!(
+        snapshot,
+        &g,
+        time,
+        duration,
+        [(Some(end), "end"), (start, "start")],
+        |T, c| {
+            let departure = latest::<T>(g.n(), &c, y, bound(start, T::EARLIEST), T::of(end))?;
+            Ok(values(&g, &departure))
+        }
+    )
+}
+
+/// The shortest duration (arrival minus departure from `source`) of a temporal path from `source`
+/// to each node within the window; `0` for the source, absent if unreachable. Wu et al.'s
+/// one-pass algorithm over non-dominated `(start, arrival)` pairs.
+pub fn fastest_temporal_durations(
+    snapshot: &Snapshot,
+    source: &str,
+    start: Option<&Value>,
+    end: Option<&Value>,
+    time: &str,
+    duration: &str,
+) -> Result<NodeMap<Value>> {
+    let g = snapshot.frozen();
+    let x = g.index(source)?;
+    with_contacts!(
+        snapshot,
+        &g,
+        time,
+        duration,
+        [(start, "start"), (end, "end")],
+        |T, c| {
+            let best = fastest::<T>(
+                g.n(),
+                &c,
+                x,
+                bound(start, T::EARLIEST),
+                bound(end, T::LATEST),
+            )?;
+            Ok(values(&g, &best))
+        }
+    )
+}
+
+/// The smallest total duration (or, with `hops`, the fewest contacts, as an integer) of a
+/// temporal path from `source` to each node within the window; `0` for the source, absent if
+/// unreachable. Wu et al.'s one-pass algorithm over non-dominated `(arrival, distance)` pairs.
+pub fn shortest_temporal_distances(
+    snapshot: &Snapshot,
+    source: &str,
+    start: Option<&Value>,
+    end: Option<&Value>,
+    time: &str,
+    duration: &str,
+    hops: bool,
+) -> Result<NodeMap<Value>> {
+    let g = snapshot.frozen();
+    let x = g.index(source)?;
+    with_contacts!(
+        snapshot,
+        &g,
+        time,
+        duration,
+        [(start, "start"), (end, "end")],
+        |T, c| {
+            let (s, e) = (bound(start, T::EARLIEST), bound(end, T::LATEST));
+            if hops {
+                let best = shortest::<T, i64>(g.n(), &c, x, s, e, |_| 1)?;
+                Ok(values(&g, &best))
+            } else {
+                let best = shortest::<T, T>(g.n(), &c, x, s, e, |c| c.len)?;
+                Ok(values(&g, &best))
+            }
+        }
+    )
+}
+
+/// Numeric comparison of two finite numbers (exact for two integers).
+fn compare(a: &Value, b: &Value) -> std::cmp::Ordering {
+    match (a, b) {
+        (Value::Int(x), Value::Int(y)) => x.cmp(y),
+        _ => f64::of(a)
+            .partial_cmp(&f64::of(b))
+            .expect("finite numbers compare"),
+    }
+}
+
+/// The graph restricted to the contacts with `start <= time < end`: every node (with its
+/// attributes) and every edge with at least one such contact, its other attributes unchanged and
+/// list-valued `time` and `duration` attributes reduced to the contacts in the window. Edges
+/// without the `time` attribute are dropped. A new root snapshot that starts its own lineage.
+pub fn time_window(
+    snapshot: &Snapshot,
+    start: &Value,
+    end: &Value,
+    time: &str,
+    duration: &str,
+) -> Result<Snapshot> {
+    bound_kind(Some(start), "start")?;
+    bound_kind(Some(end), "end")?;
+    // Validates every contact like the path functions do.
+    let g = snapshot.frozen();
+    raw_contacts(snapshot, &g, time, duration)?;
+    let inside = |t: &Value| {
+        compare(t, start) != std::cmp::Ordering::Less && compare(t, end) == std::cmp::Ordering::Less
+    };
+    let mut out = Graph::new(snapshot.is_directed());
+    for (id, attrs) in snapshot.nodes_with_attrs() {
+        out.add_node_with_attrs(&id, attrs.iter().map(|(k, v)| (k.clone(), v.clone())))?;
+    }
+    for (u, v, w, attrs) in snapshot.edges_with_attrs() {
+        let Some(times) = attrs.get(time) else {
+            continue;
+        };
+        let mut kept: Attrs = (*attrs).clone();
+        match times {
+            Value::List(items) => {
+                let keep: Vec<bool> = items.iter().map(inside).collect();
+                if !keep.contains(&true) {
+                    continue;
+                }
+                let filter = |list: &[Value]| -> Value {
+                    Value::from(
+                        list.iter()
+                            .zip(&keep)
+                            .filter(|(_, k)| **k)
+                            .map(|(x, _)| x.clone())
+                            .collect::<Vec<Value>>(),
+                    )
+                };
+                kept.insert(Arc::from(time), filter(items));
+                if let Some(Value::List(lens)) = attrs.get(duration) {
+                    kept.insert(Arc::from(duration), filter(lens));
+                }
+            }
+            one => {
+                if !inside(one) {
+                    continue;
+                }
+            }
+        }
+        out.add_edge_with_attrs(&u, &v, w, kept)?;
+    }
+    Ok(out.commit("time window"))
+}

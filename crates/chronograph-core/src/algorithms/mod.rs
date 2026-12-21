@@ -98,6 +98,7 @@ mod social;
 mod spectral;
 mod stats;
 mod swaps;
+mod temporal;
 mod traversal;
 mod trees;
 mod tsp;
@@ -142,6 +143,7 @@ pub use social::*;
 pub use spectral::*;
 pub use stats::*;
 pub use swaps::*;
+pub use temporal::*;
 pub use traversal::*;
 pub use trees::*;
 pub use tsp::*;
@@ -268,6 +270,36 @@ pub(crate) fn new_snapshot(
     graph.add_nodes(nodes.iter().map(|n| &**n))?;
     graph.add_edges(edges.iter().map(|(u, v, w)| (&**u, &**v, *w)))?;
     Ok(graph.commit(message))
+}
+
+/// Calls `f(u, v, attrs)` for every edge with attributes, as node indexes of `g` (the tail first
+/// for a directed edge; any orientation for an undirected one), in no particular order.
+/// `O(n + attributed edges)`.
+pub(crate) fn for_each_attributed_edge(
+    snapshot: &Snapshot,
+    g: &Frozen,
+    mut f: impl FnMut(usize, usize, &crate::attrs::Attrs) -> Result<()>,
+) -> Result<()> {
+    let state = snapshot.state();
+    if state.edge_attrs.len() == 0 {
+        return Ok(());
+    }
+    let mut index = vec![frozen::NONE; state.bound];
+    for (i, &h) in g.handles.iter().enumerate() {
+        index[h as usize] = i as u32;
+    }
+    for (owner, bucket) in state.edge_attrs.iter() {
+        let Some(bucket) = bucket else { continue };
+        for (other, attrs) in bucket.iter() {
+            // The bucket owner is the tail of a directed edge.
+            f(
+                index[owner] as usize,
+                index[*other as usize] as usize,
+                attrs,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn check_probability(name: &str, x: f64) -> Result<()> {
