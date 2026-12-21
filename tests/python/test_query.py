@@ -184,6 +184,19 @@ class Semantics(unittest.TestCase):
             parity = cg.query(s, "MATCH (n) RETURN DISTINCT n.x % 2 AS p ORDER BY p")
             self.assertEqual(parity.column("p"), [0, 1])
 
+    def test_list_inequalities_propagate_null(self) -> None:
+        self.assertEqual(
+            self.rows("RETURN [1, 2] >= [1, null], [1, 2] >= [3, null], [1, null] >= [1]"), ((None, False, True),)
+        )
+        self.assertEqual(self.rows("RETURN [1, null] > [1, 2], [1, null] < [1, 2]"), ((None, None),))
+        self.assertEqual(self.rows("RETURN [[1, null]] < [[1, 2]], [[1], 2] < [[1], 3]"), ((None, True),))
+        g = cg.Graph()
+        g.add_node("a", {"x": [1, None]})
+        g.add_node("b", {"x": [1, 2]})
+        s = g.commit()
+        self.assertEqual(cg.query(s, "MATCH (n) WHERE n.x > [1, 2] RETURN n").rows, ())
+        self.assertEqual(cg.query(s, "MATCH (n) RETURN n ORDER BY n.x").column("n"), ["b", "a"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -669,6 +669,70 @@ fn grouped_and_distinct_results_read_only_what_they_determine() {
     );
 }
 
+#[test]
+fn list_inequalities_are_null_when_an_element_is_undecided() {
+    let snap = Graph::directed().commit("");
+    let t = Value::Bool(true);
+    let f = Value::Bool(false);
+    let cases = [
+        ("[1, 2] >= [1, null]", Value::Null),
+        ("[1, 2] >= [3, null]", f.clone()),
+        ("[1, null] >= [1]", t.clone()),
+        ("[1, null] > [1, 2]", Value::Null),
+        ("[1, null] < [1, 2]", Value::Null),
+        ("[1, null] <= [1, null]", Value::Null),
+        ("[null] < []", f.clone()),
+        ("[] < [null]", t.clone()),
+        ("[1, 'a'] < [1, 2]", Value::Null),
+        ("[1, 'a'] < [2, 'b']", t.clone()),
+        ("[[1, null]] < [[1, 2]]", Value::Null),
+        ("[[1, null], 1] < [[2, null], 0]", t.clone()),
+        ("[[1], 2] < [[1], 3]", t.clone()),
+        ("[[1, 2]] > [[1]]", t.clone()),
+        ("NOT ([1, null] > [1, 2])", Value::Null),
+    ];
+    for (text, expected) in cases {
+        assert_eq!(
+            run(&snap, &format!("RETURN {text}")).rows,
+            [vec![expected]],
+            "{text}"
+        );
+    }
+    // Sorting and grouping keep their total order, in which null sorts last.
+    let mut g = Graph::directed();
+    g.add_node_with_attrs("a", [("x", Value::from(vec![Value::Int(1), Value::Null]))])
+        .unwrap();
+    g.add_node_with_attrs(
+        "b",
+        [("x", Value::from(vec![Value::Int(1), Value::Int(2)]))],
+    )
+    .unwrap();
+    let snap = g.commit("");
+    assert_eq!(
+        run(&snap, "MATCH (n) RETURN n ORDER BY n.x").rows,
+        [vec![s("b")], vec![s("a")]]
+    );
+    assert_eq!(
+        run(&snap, "MATCH (n) RETURN max(n.x)").rows,
+        [vec![Value::from(vec![Value::Int(1), Value::Null])]]
+    );
+    assert_eq!(
+        run(&snap, "MATCH (n) RETURN n ORDER BY n.x DESC LIMIT 1").rows,
+        [vec![s("a")]]
+    );
+    for (text, expected) in [
+        ("n.x > [1, 2]", vec![]),
+        ("n.x < [1, 3]", vec![vec![s("b")]]),
+        ("NOT (n.x >= [1, 3])", vec![vec![s("b")]]),
+    ] {
+        assert_eq!(
+            run(&snap, &format!("MATCH (n) WHERE {text} RETURN n")).rows,
+            expected,
+            "{text}"
+        );
+    }
+}
+
 /// The same expectations as the wasm32 smoke test (tests/wasm/smoke.mjs), where `usize` has 32
 /// bits: counts and bounds at and beyond `2^32` must not wrap.
 #[test]

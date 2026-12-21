@@ -241,7 +241,10 @@ fn equal(a: &V, b: &V) -> Option<bool> {
     }
 }
 
-/// Ordering comparison: `None` (null) for null operands or incomparable types.
+/// Ordering comparison of `<`, `<=`, `>` and `>=`: `None` (null) for null operands and values
+/// of incomparable types. Lists compare element by element: the first pair that is not equal
+/// decides, a pair that cannot be compared makes the result null, and after an equal prefix the
+/// shorter list is smaller (unlike the total order of `ORDER BY`, where null sorts last).
 fn compare(a: &V, b: &V) -> Option<Ordering> {
     match (a, b) {
         (V::Int(_) | V::Float(_), V::Int(_) | V::Float(_)) => {
@@ -253,7 +256,15 @@ fn compare(a: &V, b: &V) -> Option<Ordering> {
         }
         (V::Str(x), V::Str(y)) => Some(x.as_bytes().cmp(y.as_bytes())),
         (V::Bool(x), V::Bool(y)) => Some(x.cmp(y)),
-        (V::List(_), V::List(_)) => Some(cmp_total(a, b)),
+        (V::List(x), V::List(y)) => {
+            for (p, q) in x.iter().zip(y) {
+                match compare(p, q)? {
+                    Ordering::Equal => {}
+                    decided => return Some(decided),
+                }
+            }
+            Some(x.len().cmp(&y.len()))
+        }
         _ => None,
     }
 }

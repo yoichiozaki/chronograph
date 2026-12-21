@@ -96,7 +96,10 @@ assert before is not None and cg.query(before, "MATCH (n:Port) RETURN n").value(
   three-valued logic, `x IN list` is `null` if `x` is not found but the list contains `null`, and
   `WHERE` keeps only `true`. Numbers compare by their exact values across integers and floats
   (`1 = 1.0`, `9223372036854775807 < 9223372036854775808.0`); values of different types are
-  unequal and unordered (`null` for `<`).
+  unequal and unordered (`null` for `<`). Lists compare element by element: the first pair that
+  is not equal decides, a pair that cannot be compared makes the result `null`
+  (`[1, null] < [1, 2]` is `null`, `[1, 2] >= [3, null]` is `false`), and after an equal prefix
+  the shorter list is smaller.
 - **Ordering** (`ORDER BY`, `min`, `max`, grouping, `DISTINCT`): maps, nodes, edges, lists,
   strings (UTF-8 byte order), booleans, numbers, then `null`; descending reverses it.
 
