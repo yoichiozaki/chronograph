@@ -52,6 +52,17 @@ there; `cg_call(len)` handles it and returns the response length; `cg_output()` 
 response address. Re-read `memory.buffer` after every call, because handling a request may grow
 the memory.
 
+Licenses: the module and the wrapper are part of Chronograph (MIT OR Apache-2.0). The module has
+no dependencies of its own but statically links the Rust standard library of
+`wasm32-unknown-unknown` (core, alloc, std, panic_abort and compiler_builtins with its libm math
+code) and the two crates that library uses there, dlmalloc and hashbrown. The site build
+(`scripts/build_site.py`) puts `LICENSE-MIT`, `LICENSE-APACHE` and the module's own
+`THIRD-PARTY-NOTICES.txt` with these components' notices next to `chronograph.wasm` and
+`chronograph.js` in the Playground
+([notices](https://yoichiozaki.github.io/chronograph/playground/THIRD-PARTY-NOTICES.txt)); keep the
+three files with the pair when you redistribute it. The build stops when the module names a
+crates.io crate whose notice it does not have.
+
 ## Protocol
 
 A request is a JSON object with an `op` field; the response is `{"ok": result}` or

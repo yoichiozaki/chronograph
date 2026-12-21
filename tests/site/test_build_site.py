@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import re
 import shutil
 import sys
 import tempfile
@@ -18,6 +19,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import build_site
+import third_party_notices
 
 ROOT = build_site.ROOT
 
@@ -66,6 +68,41 @@ class SiteBuild(unittest.TestCase):
         self.assertEqual(self.stale.read_bytes(), ENGINE)
         self.assertTrue((self.out / "playground" / "chronograph.js").is_file())
         self.assertTrue((self.out / "docs" / "wasm.html").is_file())
+
+    def test_the_engine_ships_with_its_licenses_and_notices(self) -> None:
+        engine = self.tmp / "chronograph_wasm.wasm"
+        # The standard library's crates, as the paths of its panic locations name them.
+        engine.write_bytes(
+            ENGINE
+            + b"/cargo/registry/25cdd57fae9f0462/dlmalloc-0.2.14/src/dlmalloc.rs"
+            + b"/rust/deps/hashbrown-0.17.1/src/raw.rs"
+        )
+        code, err = self.build(engine)
+        self.assertEqual(code, 0, err)
+        playground = self.out / "playground"
+        for name in ("LICENSE-MIT", "LICENSE-APACHE"):
+            self.assertEqual((playground / name).read_bytes(), (ROOT / name).read_bytes())
+        text = (playground / "THIRD-PARTY-NOTICES.txt").read_text(encoding="utf-8")
+        mit = third_party_notices.mit_permission()
+        self.assertIn(f"Copyright (c) The Rust Project Developers\n\n{mit}", text)
+        for component in ("compiler_builtins", "Jorge Aparicio", "Sun Microsystems", "Alex Crichton", "Amanieu"):
+            self.assertIn(component, text)
+        self.assertNotIn("pyo3", text.lower())
+        # The Playground links the three files next to it, so they resolve offline.
+        page = (playground / "index.html").read_text(encoding="utf-8")
+        links = set(re.findall(r'href="([^":#?]+)"', page))
+        for name in ("LICENSE-MIT", "LICENSE-APACHE", "THIRD-PARTY-NOTICES.txt"):
+            self.assertIn(name, links)
+            self.assertTrue((playground / name).is_file(), name)
+        self.assertIn("playground/THIRD-PARTY-NOTICES.txt", (self.out / "docs" / "wasm.html").read_text("utf-8"))
+
+    def test_an_engine_linking_an_unreviewed_crate_stops_the_build(self) -> None:
+        engine = self.tmp / "chronograph_wasm.wasm"
+        engine.write_bytes(ENGINE + b"/cargo/registry/0123456789abcdef/left-pad-1.3.0/src/lib.rs")
+        code, err = self.build(engine)
+        self.assertEqual(code, 1)
+        self.assertIn("left-pad 1.3.0", err)
+        self.assertFalse((self.out / "playground" / "index.html").exists())
 
 
 if __name__ == "__main__":
