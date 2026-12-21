@@ -362,7 +362,9 @@ A non-finite `resolution` (and Louvain's `threshold`) raises `InvalidValueError`
 Parameters that cannot give finite coordinates raise `InvalidValueError` whatever the graph: a
 `k` of `spring_layout` that is not positive and finite or makes the forces overflow, and a
 non-finite `resolution` of `spiral_layout` (with `equidistant`, also one so close to 0 that the
-first angle `resolution + 2 / resolution` overflows).
+first angle `resolution + 2 / resolution` overflows). Likewise `shell_layout` checks the IDs of
+its shells and places only listed nodes on graphs of at most one node too, where NetworkX
+ignores the shells.
 
 ## Operators and rewiring
 

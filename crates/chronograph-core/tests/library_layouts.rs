@@ -1,7 +1,9 @@
 //! Layouts of the algorithm library: force inputs, degenerate parameters and shell selection.
 
 use chronograph_core::algorithms::generators::{empty_graph, path_graph};
-use chronograph_core::algorithms::{Point, random_layout, spiral_layout, spring_layout};
+use chronograph_core::algorithms::{
+    Point, random_layout, shell_layout, spiral_layout, spring_layout,
+};
 use chronograph_core::{Error, Graph, Snapshot};
 
 fn graph(directed: bool, edges: &[(&str, &str, u64)]) -> Snapshot {
@@ -170,4 +172,40 @@ fn spiral_layout_rejects_resolutions_without_finite_positions() {
         let layout = spiral_layout(&s, 1.0, (0.0, 0.0), r, equidistant).unwrap();
         assert!(finite(&layout), "{r} {equidistant}: {layout:?}");
     }
+}
+
+/// Graphs of at most one node once returned before resolving the shells: unknown IDs passed
+/// and an unlisted singleton was placed.
+#[test]
+fn shell_layout_resolves_shells_on_tiny_graphs() {
+    for n in 0..3 {
+        let s = empty_graph(n, false).unwrap();
+        let missing: &[Vec<&str>] = &[vec!["missing"]];
+        assert_eq!(
+            shell_layout(&s, Some(missing), 1.0, (0.0, 0.0), None).unwrap_err(),
+            Error::NodeNotFound("missing".into())
+        );
+        assert!(
+            shell_layout(&s, Some(&[]), 1.0, (0.0, 0.0), None)
+                .unwrap()
+                .is_empty()
+        );
+        let empty_shell: &[Vec<&str>] = &[vec![]];
+        assert!(
+            shell_layout(&s, Some(empty_shell), 1.0, (0.0, 0.0), None)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            shell_layout(&s, None, 1.0, (0.0, 0.0), None).unwrap().len(),
+            n
+        );
+    }
+    let one = empty_graph(1, false).unwrap();
+    let listed: &[Vec<&str>] = &[vec!["0"]];
+    let layout = shell_layout(&one, Some(listed), 1.0, (2.0, 3.0), None).unwrap();
+    assert_eq!(
+        layout.into_iter().collect::<Vec<_>>(),
+        [("0".into(), (2.0, 3.0))]
+    );
 }

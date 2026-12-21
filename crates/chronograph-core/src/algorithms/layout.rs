@@ -72,7 +72,8 @@ pub fn circular_layout(snapshot: &Snapshot, scale: f64, center: Point) -> Result
 /// Shell layout: concentric circles, one per shell of `shells` (default: one shell of all
 /// nodes), radii `scale / len(shells)` apart, the first shell at the center if it has one node.
 /// Shell `i` starts at angle `(i + 1) * rotate` (default `rotate = pi / len(shells)`), as
-/// NetworkX's `shell_layout`. Nodes in no shell are not placed.
+/// NetworkX's `shell_layout`. Nodes in no shell are not placed, and every listed ID must exist,
+/// whatever the size of the graph (NetworkX ignores `shells` for at most one node).
 pub fn shell_layout(
     snapshot: &Snapshot,
     shells: Option<&[Vec<&str>]>,
@@ -82,17 +83,20 @@ pub fn shell_layout(
 ) -> Result<NodeMap<Point>> {
     let g = snapshot.frozen();
     let n = g.n();
-    if n == 0 {
-        return Ok(NodeMap::new());
-    }
-    if n == 1 {
-        return Ok(shifted(&g, &[0], vec![(0.0, 0.0)], center));
-    }
     let groups: Vec<Vec<usize>> = match shells {
         Some(list) => list.iter().map(|s| g.indexes(s)).collect::<Result<_>>()?,
         None => vec![(0..n).collect()],
     };
-    if groups.is_empty() {
+    if n == 1 {
+        // A single node sits at the center, if it is placed at all.
+        let placed = groups.iter().any(|shell| !shell.is_empty());
+        return Ok(if placed {
+            shifted(&g, &[0], vec![(0.0, 0.0)], center)
+        } else {
+            NodeMap::new()
+        });
+    }
+    if n == 0 || groups.is_empty() {
         return Ok(NodeMap::new());
     }
     let bump = scale / groups.len() as f64;
