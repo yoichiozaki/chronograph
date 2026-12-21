@@ -155,8 +155,10 @@ refs/<name>.lock            exists only while a writer updates the ref
 ```
 
 Every file is written to a temporary file in the same directory (a name starting with `.` and
-ending with `.tmp`, never a valid object or ref name), synced and renamed into place. Object files
-never change once written; a writer that finds an object already present keeps it.
+ending with `.tmp`, never a valid object or ref name), synced and renamed into place; on POSIX
+the directory is then synced, as is the parent of every directory created and the directory of
+a deleted ref. Object files never change once written; a writer that finds an object already
+present keeps it.
 
 A **commit object** encodes one commit. Varints and zigzag encoding are as in the snapshot format;
 a *string* is a varint byte length followed by UTF-8 bytes.

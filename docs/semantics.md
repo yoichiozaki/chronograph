@@ -575,10 +575,17 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   `merge(remote_tip, local)` (which descends from the remote tip) or `rebase(local, remote_tip)`,
   publish and push again. Concurrent pushes to one ref never lose a commit: each is either a
   fast-forward of the tip it finds or a `NotFastForwardError`.
-- Durability: objects and refs are written to a temporary file, synced and renamed into place (on
-  POSIX the directory is synced too), and objects are written ancestors first, so a crash leaves
-  whole files and every stored commit's history present. The guarantees rely on exclusive file
-  creation and atomic rename, which local file systems provide.
+- Durability: objects and refs are written to a temporary file, synced and renamed into place.
+  On POSIX the directory is synced too, and so is the parent of every directory created (the
+  repository, object fan-out directories, nested ref directories) and the directory of a deleted
+  ref; a write or deletion is reported as done only once these syncs succeed, and a failed sync
+  raises `RepositoryError` (the change may or may not survive a crash). Objects are written
+  ancestors first, each durable before the next, so a crash leaves whole files and every stored
+  commit's history present. Windows offers no directory sync through the standard library, so
+  there the file system's metadata journal is relied upon. An object that another process is
+  still writing when this one finds it already stored is made durable by that process. The
+  guarantees rely on exclusive file creation and atomic rename, which local file systems
+  provide.
 - Repositories pickle by path and lock timeout.
 
 ### Replication over HTTP

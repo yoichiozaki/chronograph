@@ -32,11 +32,13 @@
 //! <repository>/refs/<name>.lock         held while the ref is updated
 //! ```
 //!
-//! Files are written to a temporary file, synced and renamed into place, and objects are written
-//! ancestors first, so the presence of an object implies that its whole history is present. A
-//! ref changes only through a compare-and-swap under its lock file, so concurrent writers in
-//! different processes never lose an update: [`Repository::publish`] replays its commits on the
-//! new tip ([`crate::rebase`]) when another writer got there first. Reading needs no lock.
+//! Files are written to a temporary file, synced and renamed into place (on POSIX their directory
+//! is synced as well, and so is the parent of every directory created), and objects are written
+//! ancestors first, each durable before the next, so the presence of an object implies that its
+//! whole history is present. A ref changes only through a compare-and-swap under its lock file,
+//! so concurrent writers in different processes never lose an update: [`Repository::publish`]
+//! replays its commits on the new tip ([`crate::rebase`]) when another writer got there first.
+//! Reading needs no lock.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -409,8 +411,12 @@ fn read_retrying(path: &Path) -> io::Result<Vec<u8>> {
 }
 
 /// Writes `data` to `path` atomically: temporary file, sync, rename (retried briefly when the
-/// platform reports a transient sharing violation), then a directory sync on POSIX.
+/// platform reports a transient sharing violation), then [`sync_dir`] of the directory, so that
+/// the new entry is durable when this returns. With `keep_existing`, a file already at `path`
+/// (content-addressed, so equal) is kept; its directory is synced all the same, because the
+/// writer that put it there may not have synced it yet.
 fn write_atomic(path: &Path, data: &[u8], keep_existing: bool) -> Result<()> {
+    let dir = parent_dir(path);
     let tmp = temp_path(path);
     let written = (|| -> io::Result<()> {
         let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
@@ -425,7 +431,7 @@ fn write_atomic(path: &Path, data: &[u8], keep_existing: bool) -> Result<()> {
     loop {
         if keep_existing && path.exists() {
             let _ = fs::remove_file(&tmp);
-            return Ok(());
+            return sync_dir(dir);
         }
         match fs::rename(&tmp, path) {
             Ok(()) => break,
@@ -439,19 +445,60 @@ fn write_atomic(path: &Path, data: &[u8], keep_existing: bool) -> Result<()> {
             }
         }
     }
-    sync_dir(path.parent().unwrap_or(path));
-    Ok(())
+    #[cfg(test)]
+    tests::observe(tests::Event::Renamed(path.to_path_buf()));
+    sync_dir(dir)
 }
 
-#[cfg(unix)]
-fn sync_dir(dir: &Path) {
-    if let Ok(d) = fs::File::open(dir) {
-        let _ = d.sync_all();
+/// The directory holding `path` (`.` for a bare file name).
+fn parent_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
     }
 }
 
-#[cfg(not(unix))]
-fn sync_dir(_: &Path) {}
+/// Makes the entries of directory `dir` (files and directories created, renamed or removed in
+/// it) durable. On POSIX the directory is synced and a failure is an error, so that no write is
+/// reported as done before it would survive a crash. Elsewhere (Windows) the standard library
+/// cannot sync a directory, and the file system's metadata journal is relied upon.
+fn sync_dir(dir: &Path) -> Result<()> {
+    #[cfg(test)]
+    tests::observe_sync(dir)?;
+    if cfg!(unix) {
+        fs::File::open(dir)
+            .and_then(|d| d.sync_all())
+            .map_err(|e| io_error(dir, e))?;
+    }
+    Ok(())
+}
+
+/// Creates directory `dir` and its missing ancestors, syncing the parent of every directory it
+/// creates (see [`sync_dir`]), so that each new directory is durable before anything is written
+/// into it.
+fn create_dirs(dir: &Path) -> Result<()> {
+    let mut missing = Vec::new();
+    let mut cur = dir;
+    while !cur.as_os_str().is_empty() && !cur.is_dir() {
+        missing.push(cur);
+        match cur.parent() {
+            Some(parent) => cur = parent,
+            None => break,
+        }
+    }
+    for d in missing.into_iter().rev() {
+        match fs::create_dir(d) {
+            Ok(()) => {}
+            // Created by another writer at the same moment: sync its entry all the same.
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && d.is_dir() => {}
+            Err(e) => return Err(io_error(d, e)),
+        }
+        #[cfg(test)]
+        tests::observe(tests::Event::Created(d.to_path_buf()));
+        sync_dir(parent_dir(d))?;
+    }
+    Ok(())
+}
 
 /// An exclusive lock file, removed on drop.
 struct LockFile(PathBuf);
@@ -554,7 +601,7 @@ impl Repository {
     pub fn init(path: impl AsRef<Path>) -> Result<Repository> {
         let root = path.as_ref().to_path_buf();
         for dir in [root.join("objects"), root.join("refs")] {
-            fs::create_dir_all(&dir).map_err(|e| io_error(&dir, e))?;
+            create_dirs(&dir)?;
         }
         let marker = root.join(MARKER);
         if !marker.exists() {
@@ -674,13 +721,15 @@ impl Repository {
         }
     }
 
+    /// Writes object `id` (ancestors must be stored already) and returns once it is durable.
     fn write_object(&self, id: CommitId, bytes: &[u8]) -> Result<()> {
         let path = self.object_path(id);
-        if path.is_file() {
-            return Ok(());
-        }
         let dir = path.parent().expect("objects live in a directory");
-        fs::create_dir_all(dir).map_err(|e| io_error(dir, e))?;
+        if path.is_file() {
+            // Another writer got there first and may not have synced it yet.
+            return sync_dir(dir);
+        }
+        create_dirs(dir)?;
         write_atomic(&path, bytes, true)
     }
 
@@ -912,7 +961,7 @@ impl Repository {
             return Err(Error::CommitNotFound(id.to_string()));
         }
         let dir = path.parent().expect("refs live in a directory");
-        fs::create_dir_all(dir).map_err(|e| io_error(dir, e))?;
+        create_dirs(dir)?;
         let mut lock = path.clone().into_os_string();
         lock.push(".lock");
         let _lock = LockFile::acquire(PathBuf::from(lock), self.lock_timeout)?;
@@ -927,7 +976,11 @@ impl Repository {
         match new {
             Some(id) => write_atomic(&path, format!("{id}\n").as_bytes(), false),
             None => match fs::remove_file(&path) {
-                Ok(()) => Ok(()),
+                Ok(()) => {
+                    #[cfg(test)]
+                    tests::observe(tests::Event::Removed(path.clone()));
+                    sync_dir(dir)
+                }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
                 Err(e) => Err(io_error(&path, e)),
             },
@@ -1314,5 +1367,197 @@ impl Remote for Repository {
 
     fn remote_fast_forward(&self, name: &str, id: CommitId) -> Result<CommitId> {
         Repository::fast_forward(self, name, id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+    use crate::graph::Graph;
+
+    /// File-system steps of repository operations on this thread, recorded while traced.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(super) enum Event {
+        Created(PathBuf),
+        Renamed(PathBuf),
+        Removed(PathBuf),
+        Synced(PathBuf),
+    }
+
+    thread_local! {
+        static EVENTS: RefCell<Option<Vec<Event>>> = const { RefCell::new(None) };
+        static FAIL_SYNC: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn observe(event: Event) {
+        EVENTS.with(|events| {
+            if let Some(log) = events.borrow_mut().as_mut() {
+                log.push(event);
+            }
+        });
+    }
+
+    /// Records a directory sync, or fails it if the test asked for that.
+    pub(super) fn observe_sync(dir: &Path) -> Result<()> {
+        if FAIL_SYNC.with(|f| f.borrow().as_deref() == Some(dir)) {
+            return Err(io_error(dir, io::Error::other("injected sync failure")));
+        }
+        observe(Event::Synced(dir.to_path_buf()));
+        Ok(())
+    }
+
+    /// Runs `f` and returns its result with the steps it took.
+    fn traced<T>(f: impl FnOnce() -> T) -> (T, Vec<Event>) {
+        EVENTS.with(|events| *events.borrow_mut() = Some(Vec::new()));
+        let out = f();
+        let events = EVENTS.with(|events| events.borrow_mut().take());
+        (out, events.unwrap_or_default())
+    }
+
+    /// Runs `f` with every sync of `dir` failing.
+    fn failing_sync<T>(dir: &Path, f: impl FnOnce() -> T) -> T {
+        FAIL_SYNC.with(|fail| *fail.borrow_mut() = Some(dir.to_path_buf()));
+        let out = f();
+        FAIL_SYNC.with(|fail| *fail.borrow_mut() = None);
+        out
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> TempDir {
+            let dir = std::env::temp_dir().join(format!(
+                "chronograph-repo-unit-{tag}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            TempDir(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A root and a child commit whose objects land in different fan-out directories.
+    fn two_commits() -> (Snapshot, Snapshot) {
+        for k in 0.. {
+            let mut g = Graph::directed();
+            g.add_node("a").unwrap();
+            let root = g.commit(&format!("root {k}"));
+            g.add_node("b").unwrap();
+            let child = g.commit("child");
+            if root.commit_id().to_string()[..2] != child.commit_id().to_string()[..2] {
+                return (root, child);
+            }
+        }
+        unreachable!()
+    }
+
+    #[test]
+    fn new_entries_are_synced_into_their_directories_in_order() {
+        use Event::{Created, Removed, Renamed, Synced};
+        let tmp = TempDir::new("durable");
+        let root = tmp.0.join("r");
+        let (repo, events) = traced(|| Repository::init(&root).unwrap());
+        assert_eq!(
+            events,
+            [
+                Created(root.clone()),
+                Synced(tmp.0.clone()),
+                Created(root.join("objects")),
+                Synced(root.clone()),
+                Created(root.join("refs")),
+                Synced(root.clone()),
+                Renamed(root.join(MARKER)),
+                Synced(root.clone()),
+            ]
+        );
+        // The parent's object, including the entry of its new fan-out directory, is durable
+        // before anything of the child is written.
+        let (parent, child) = two_commits();
+        let (stored, events) = traced(|| repo.store(&child).unwrap());
+        assert_eq!(stored, child.commit_id());
+        let objects = root.join("objects");
+        let mut expected = Vec::new();
+        for id in [parent.commit_id(), child.commit_id()] {
+            let file = repo.object_path(id);
+            let fan_out = file.parent().unwrap().to_path_buf();
+            expected.extend([
+                Created(fan_out.clone()),
+                Synced(objects.clone()),
+                Renamed(file),
+                Synced(fan_out),
+            ]);
+        }
+        assert_eq!(events, expected);
+        // A nested ref creates its directory durably; writing and deleting it sync it.
+        let refs = root.join("refs");
+        let team = refs.join("team");
+        let (result, events) = traced(|| repo.update_ref("team/main", Some(stored), None));
+        result.unwrap();
+        assert_eq!(
+            events,
+            [
+                Created(team.clone()),
+                Synced(refs.clone()),
+                Renamed(team.join("main")),
+                Synced(team.clone()),
+            ]
+        );
+        let (result, events) = traced(|| repo.update_ref("team/main", None, Some(stored)));
+        result.unwrap();
+        assert_eq!(events, [Removed(team.join("main")), Synced(team.clone())]);
+        // Deleting a ref that does not exist changes nothing and syncs nothing.
+        let (result, events) = traced(|| repo.update_ref("team/main", None, None));
+        result.unwrap();
+        assert_eq!(events, []);
+    }
+
+    #[test]
+    fn a_failed_directory_sync_is_an_error() {
+        let tmp = TempDir::new("sync-failure");
+        let root = tmp.0.join("r");
+        assert!(matches!(
+            failing_sync(&tmp.0, || Repository::init(&root)),
+            Err(Error::Io { .. })
+        ));
+        let repo = Repository::init(&root).unwrap();
+        let (parent, child) = two_commits();
+        let objects = root.join("objects");
+        // The new fan-out directory is not durable: nothing is written into it.
+        assert!(matches!(
+            failing_sync(&objects, || repo.publish("main", &parent, None)),
+            Err(Error::Io { .. })
+        ));
+        assert!(!repo.contains(parent.commit_id()));
+        assert_eq!(repo.get_ref("main").unwrap(), None);
+        // The object's own entry is not durable: the ref is not moved to it.
+        let fan_out = repo.object_path(parent.commit_id());
+        let fan_out = fan_out.parent().unwrap();
+        assert!(matches!(
+            failing_sync(fan_out, || repo.publish("main", &parent, None)),
+            Err(Error::Io { .. })
+        ));
+        assert_eq!(repo.get_ref("main").unwrap(), None);
+        repo.publish("main", &parent, None).unwrap();
+        // Ref updates and deletions report a failed sync of the refs directory.
+        let refs = root.join("refs");
+        let id = parent.commit_id();
+        assert!(matches!(
+            failing_sync(&refs, || repo.publish("main", &child, Some(id))),
+            Err(Error::Io { .. })
+        ));
+        let tip = repo.get_ref("main").unwrap();
+        assert!(matches!(
+            failing_sync(&refs, || repo.update_ref("main", None, tip)),
+            Err(Error::Io { .. })
+        ));
     }
 }
