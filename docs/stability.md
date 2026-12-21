@@ -51,8 +51,8 @@ characteristics, private modules (`chronograph._native`, `chronograph._errors`,
 
 | Component | Supported | Verified by |
 |---|---|---|
-| CPython (GIL) | 3.11, 3.12, 3.13, 3.14, 3.15 | CI `wheel + installed tests` on Linux x86_64 and Windows x86_64; 3.11 and 3.15 on macOS arm64; 3.15 on Linux arm64 |
-| CPython (free-threaded) | 3.14t, 3.15t | the same CI matrix (Linux, Windows; 3.15t on macOS) |
+| CPython (GIL) | 3.11, 3.12, 3.13, 3.14, 3.15 | CI `wheel + installed tests` on Linux x86_64 and Windows x86_64; 3.11 and 3.15 on macOS arm64 and Linux arm64 |
+| CPython (free-threaded) | 3.14t, 3.15t | the same CI matrix (Linux x86_64, Windows; 3.14t and 3.15t on macOS arm64; 3.14t on Linux arm64) |
 | Wheels | `cp311-abi3` (GIL 3.11–3.14), `cp314-cp314t`, `cp315-abi3.abi3t` (GIL and free-threaded 3.15+) | built and installed in fresh environments per interpreter by `scripts/verify.py --profile dist` |
 | Rust (`chronograph-core`) | MSRV 1.88; development toolchain 1.100.1 | CI `MSRV` job and every native job |
 | Operating systems | Linux (glibc, x86_64 and aarch64), Windows (x86_64), macOS (arm64) | CI |

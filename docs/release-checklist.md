@@ -25,7 +25,9 @@ Chronograph is unreleased. Before any public package release:
    dated.
 8. Wheels for every supported platform built by CI from the tagged commit — `cp311-abi3`,
    `cp314-cp314t` and `cp315-abi3.abi3t` per OS/architecture (see
-   [stability](stability.md#supported-platforms)); checksums published with the artifacts; an
+   [stability](stability.md#supported-platforms)); the wheel matrix has a leg per family on each
+   OS/architecture (`tests/scripts/test_ci_matrix.py`), so check in the run that every such leg
+   built and installed its wheel; checksums published with the artifacts; an
    sdist built and installed from scratch. Document that the 3.15+ wheel needs pip 26.1+ or a
    current uv.
 9. `mypy.stubtest` and `mypy --strict` green in the dist profile; every documentation example runs

@@ -169,6 +169,8 @@ jobs:
   python:
     # Each leg builds the wheel family an installer would pick for its interpreter (cp311-abi3,
     # cp314-cp314t or cp315-abi3.abi3t) plus the sdist, and tests them in fresh environments.
+    # Every OS/architecture has a leg per wheel family (the release checklist ships all three);
+    # tests/scripts/test_ci_matrix.py checks that.
     name: wheel + installed tests (${{ matrix.os }}, CPython ${{ matrix.python }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -180,9 +182,15 @@ jobs:
           - os: macos-latest
             python: "3.11"
           - os: macos-latest
+            python: "3.14t"
+          - os: macos-latest
             python: "3.15"
           - os: macos-latest
             python: "3.15t"
+          - os: ubuntu-24.04-arm
+            python: "3.11"
+          - os: ubuntu-24.04-arm
+            python: "3.14t"
           - os: ubuntu-24.04-arm
             python: "3.15"
     steps:

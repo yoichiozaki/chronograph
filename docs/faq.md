@@ -212,5 +212,6 @@ members; build it with `uv build --wheel` or `maturin build`.
 ### Python version support
 
 GIL-enabled CPython 3.11–3.15 and free-threaded CPython 3.14t and 3.15t, on Linux (x86_64,
-aarch64), Windows (x86_64) and macOS (arm64); see [stability](stability.md#supported-platforms)
-for the wheel families. PyPy and CPython ≤ 3.10 are not supported.
+aarch64), Windows (x86_64) and macOS (arm64); CI builds and installs each of the three wheel
+families on each of these platforms. See [stability](stability.md#supported-platforms) for the
+wheel families and the tested interpreters. PyPy and CPython ≤ 3.10 are not supported.
