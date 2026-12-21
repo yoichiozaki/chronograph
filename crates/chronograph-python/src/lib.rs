@@ -3264,8 +3264,10 @@ fn max_flow(
 /// numbers, maximum flow). Import ``chronograph`` instead.
 ///
 /// The module runs without the GIL on free-threaded CPython: snapshots, indexes and diffs are
-/// immutable, the core types are `Send + Sync`, and a `Graph` shared between threads is guarded
-/// by PyO3's borrow checking (a conflicting concurrent call raises instead of racing).
+/// immutable, the core types are `Send + Sync`, and calls on a `Graph` shared between threads
+/// are serialized by an internal lock: a call waits (with the interpreter detached) until the
+/// call in progress finishes, and each call is atomic; contention never raises. Only a Graph
+/// whose earlier operation panicked refuses further calls, with RuntimeError.
 #[pymodule(gil_used = false)]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", core::VERSION)?;
