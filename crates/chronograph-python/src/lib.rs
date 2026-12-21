@@ -13,7 +13,9 @@ use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyRuntimeError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::sync::MutexExt;
-use pyo3::types::{PyBool, PyBytes, PyDict, PyInt, PyIterator, PyList, PyString, PyTuple};
+use pyo3::types::{
+    PyBool, PyBytes, PyDict, PyInt, PyIterator, PyList, PyMemoryView, PyString, PyTuple,
+};
 
 mod algorithms;
 mod attrs;
@@ -1449,20 +1451,32 @@ impl PySnapshot {
 }
 
 fn snapshot_from_bytes(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<PySnapshot> {
-    let bytes = match data.cast::<PyBytes>() {
-        Ok(b) => b.as_bytes().to_vec(),
-        Err(_) => match PyBuffer::<u8>::get(data) {
-            Ok(buffer) => buffer.to_vec(py)?,
-            Err(_) => {
-                return Err(PyTypeError::new_err(format!(
-                    "data must be a bytes-like object, not {}",
-                    type_name(data)
-                )));
-            }
-        },
-    };
+    let bytes = buffer_bytes(py, data)?;
     let inner = py.detach(move || core::Snapshot::from_bytes(&bytes)).py()?;
     Ok(PySnapshot { inner })
+}
+
+/// A copy of the bytes of any bytes-like object (any object with the buffer protocol, whatever
+/// its element format and shape, read in C order). TypeError for other objects.
+fn buffer_bytes(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
+    if let Ok(b) = data.cast::<PyBytes>() {
+        return Ok(b.as_bytes().to_vec());
+    }
+    if let Ok(buffer) = PyBuffer::<u8>::get(data) {
+        return buffer.to_vec(py);
+    }
+    // Signed bytes, wider elements or other formats: the raw bytes of the elements.
+    match PyMemoryView::from(data) {
+        Ok(view) => Ok(view
+            .call_method0("tobytes")?
+            .cast_into::<PyBytes>()?
+            .as_bytes()
+            .to_vec()),
+        Err(_) => Err(PyTypeError::new_err(format!(
+            "data must be a bytes-like object, not {}",
+            type_name(data)
+        ))),
+    }
 }
 
 /// Pickle support for Snapshot (``Snapshot.from_bytes``).
