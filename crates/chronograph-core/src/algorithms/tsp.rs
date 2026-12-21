@@ -7,12 +7,10 @@
 //! exact Held–Karp dynamic program. [`christofides`] and [`greedy_tsp`] run directly on a
 //! complete graph's edge weights.
 
-use std::sync::Arc;
-
 use super::frozen::Frozen;
 use super::rng::Rng;
 use super::search::{INF, search};
-use super::{Path, new_snapshot, not_connected, require_directed, require_undirected, to_ids};
+use super::{Path, not_connected, require_directed, require_undirected, to_ids};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
@@ -137,21 +135,17 @@ fn christofides_tour(dist: &Dist, start: usize) -> Result<Vec<usize>> {
     }
     let odd: Vec<usize> = (0..k).filter(|&v| degree[v] % 2 == 1).collect();
     if !odd.is_empty() {
-        let names: Vec<Arc<str>> = odd.iter().map(|v| Arc::from(format!("{v:020}"))).collect();
+        // Closure distances are sums of at most `k` u64 weights, far below the matching's
+        // limit, so they enter it unnarrowed.
         let mut wedges = Vec::new();
         for (i, &a) in odd.iter().enumerate() {
             for (j, &b) in odd.iter().enumerate().skip(i + 1) {
-                let w = u64::try_from(dist.at(a, b)).map_err(|_| {
-                    Error::InvalidArgument("distances exceed the matching's weight range".into())
-                })?;
-                wedges.push((names[i].clone(), names[j].clone(), w));
+                let w = i128::try_from(dist.at(a, b)).map_err(|_| Error::Overflow("distance"))?;
+                wedges.push((i, j, w));
             }
         }
-        let sub = new_snapshot(false, &names, &wedges, "christofides matching")?;
-        for (a, b) in super::matching::min_weight_matching(&sub, true)? {
-            let a: usize = a.parse().expect("matching node names are numbers");
-            let b: usize = b.parse().expect("matching node names are numbers");
-            edges.push((a, b));
+        for (i, j) in super::matching::min_weight_pairs(odd.len(), wedges) {
+            edges.push((odd[i], odd[j]));
         }
     }
     // Hierholzer on the multigraph, iterative.
@@ -726,6 +720,37 @@ mod tests {
             }
         }
         false
+    }
+
+    #[test]
+    fn christofides_matches_odd_nodes_beyond_u64_distances() {
+        let big = u64::MAX;
+        for edges in [
+            vec![("a", "b", big), ("b", "c", 1)],
+            vec![("a", "b", big), ("b", "c", big), ("c", "d", big)],
+            vec![
+                ("o", "a", big),
+                ("o", "b", big),
+                ("o", "c", big),
+                ("o", "d", big - 1),
+            ],
+        ] {
+            let mut g = Graph::undirected();
+            let mut names: Vec<&str> = edges.iter().flat_map(|&(u, v, _)| [u, v]).collect();
+            names.sort_unstable();
+            names.dedup();
+            g.add_nodes(names.iter().copied()).unwrap();
+            g.add_edges(edges.iter().copied()).unwrap();
+            let s = g.commit("wide");
+            let tour = traveling_salesman_problem(&s, None, true, TspMethod::Christofides, true, 0)
+                .unwrap();
+            let ids: Vec<&str> = tour.iter().map(|x| &**x).collect();
+            assert_eq!(ids.first(), ids.last());
+            assert!(names.iter().all(|v| ids.contains(v)));
+            // Every edge of these trees is walked once in each direction.
+            let twice: u128 = edges.iter().map(|&(_, _, w)| 2 * u128::from(w)).sum();
+            assert_eq!(path_weight(&s, &ids, true).unwrap(), twice, "{ids:?}");
+        }
     }
 
     #[test]
