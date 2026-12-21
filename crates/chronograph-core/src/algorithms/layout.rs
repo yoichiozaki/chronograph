@@ -476,7 +476,8 @@ pub fn multipartite_layout(
 
 /// Spiral layout (NetworkX's `spiral_layout`): node `i` (in ID order) at radius `i` and angle
 /// `resolution * i`, or, with `equidistant`, at unit spacing along an Archimedean spiral;
-/// rescaled.
+/// rescaled. `InvalidArgument` for a non-finite `resolution`, and with `equidistant` for one
+/// so close to 0 that the spiral's first angle `resolution + 2 / resolution` is not finite.
 pub fn spiral_layout(
     snapshot: &Snapshot,
     scale: f64,
@@ -485,6 +486,18 @@ pub fn spiral_layout(
     equidistant: bool,
 ) -> Result<NodeMap<Point>> {
     let g = snapshot.frozen();
+    let (chord, step) = (1.0, 0.5);
+    let first = resolution + chord / (step * resolution);
+    if !resolution.is_finite() || (equidistant && !first.is_finite()) {
+        return Err(Error::InvalidArgument(format!(
+            "resolution must be finite{}, got {resolution}",
+            if equidistant {
+                " and not too close to 0 for an equidistant spiral"
+            } else {
+                ""
+            }
+        )));
+    }
     let n = g.n();
     let nodes: Vec<usize> = (0..n).collect();
     if n == 0 {
@@ -495,9 +508,7 @@ pub fn spiral_layout(
     }
     let mut pos: Vec<Point> = Vec::with_capacity(n);
     if equidistant {
-        let (chord, step) = (1.0, 0.5);
-        let mut theta = resolution;
-        theta += chord / (step * theta);
+        let mut theta = first;
         for _ in 0..n {
             let r = step * theta;
             theta += chord / r;
@@ -510,5 +521,10 @@ pub fn spiral_layout(
         }
     }
     rescale(&mut pos, scale);
+    if pos.iter().any(|p| !(p.0.is_finite() && p.1.is_finite())) {
+        return Err(Error::InvalidArgument(format!(
+            "resolution {resolution} puts the spiral beyond the floating-point range"
+        )));
+    }
     Ok(shifted(&g, &nodes, pos, center))
 }

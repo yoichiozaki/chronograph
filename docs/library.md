@@ -359,6 +359,11 @@ A non-finite `resolution` (and Louvain's `threshold`) raises `InvalidValueError`
 | `kamada_kawai_layout` | Kamada–Kawai energy minimized by stress majorization | `O(n m + iterations · n^2)` |
 | `spectral_layout` | Second and third Laplacian eigenvectors | `O(n^3)` |
 
+Parameters that cannot give finite coordinates raise `InvalidValueError` whatever the graph: a
+`k` of `spring_layout` that is not positive and finite or makes the forces overflow, and a
+non-finite `resolution` of `spiral_layout` (with `equidistant`, also one so close to 0 that the
+first angle `resolution + 2 / resolution` overflows).
+
 ## Operators and rewiring
 
 Operators that keep nodes and edges one for one keep their [attributes](semantics.md#attributes):

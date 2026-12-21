@@ -1,7 +1,7 @@
 //! Layouts of the algorithm library: force inputs, degenerate parameters and shell selection.
 
-use chronograph_core::algorithms::generators::empty_graph;
-use chronograph_core::algorithms::{Point, random_layout, spring_layout};
+use chronograph_core::algorithms::generators::{empty_graph, path_graph};
+use chronograph_core::algorithms::{Point, random_layout, spiral_layout, spring_layout};
 use chronograph_core::{Error, Graph, Snapshot};
 
 fn graph(directed: bool, edges: &[(&str, &str, u64)]) -> Snapshot {
@@ -136,5 +136,38 @@ fn spring_layout_rejects_k_without_finite_forces() {
     for k in [1e100, 1e-100, 0.3] {
         let layout = spring_layout(&path, Some(k), 50, 1e-4, false, 1.0, (0.0, 0.0), 0).unwrap();
         assert!(finite(&layout), "{k}: {layout:?}");
+    }
+}
+
+/// A zero (or nearly zero) resolution divided by zero in the equidistant spiral and returned
+/// only NaN coordinates.
+#[test]
+fn spiral_layout_rejects_resolutions_without_finite_positions() {
+    let s = path_graph(3, false).unwrap();
+    let invalid = |r: f64, equidistant: bool| {
+        matches!(
+            spiral_layout(&s, 1.0, (0.0, 0.0), r, equidistant),
+            Err(Error::InvalidArgument(_))
+        )
+    };
+    for r in [0.0, -0.0, 1e-320, -1e-320] {
+        assert!(invalid(r, true), "{r}");
+    }
+    for r in [f64::NAN, f64::INFINITY] {
+        assert!(invalid(r, true) && invalid(r, false), "{r}");
+    }
+    for n in [0, 1] {
+        let tiny = empty_graph(n, false).unwrap();
+        assert!(spiral_layout(&tiny, 1.0, (0.0, 0.0), 0.0, true).is_err());
+    }
+    for (r, equidistant) in [
+        (0.35, true),
+        (-2.0, true),
+        (1e-100, true),
+        (0.0, false),
+        (0.35, false),
+    ] {
+        let layout = spiral_layout(&s, 1.0, (0.0, 0.0), r, equidistant).unwrap();
+        assert!(finite(&layout), "{r} {equidistant}: {layout:?}");
     }
 }
