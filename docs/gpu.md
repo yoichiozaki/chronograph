@@ -119,11 +119,15 @@ run, with the same machine and the same core code.)
 `cargo test --locked --manifest-path crates/chronograph-gpu/Cargo.toml --target-dir target`
 compares every kernel with the CPU library on random directed and undirected graphs with
 isolated nodes, self-loops, zero weights and several components (1 to 20,000 nodes), at the
-default grid width and with two-dimensional grids, plus the error cases. Without an adapter the
-tests are skipped; `CHRONOGRAPH_REQUIRE_GPU=1` makes a missing adapter a failure. They passed on
-the GTX 1650 above through both Vulkan and DirectX 12 (`WGPU_BACKEND=dx12`), and the CI job
-"GPU kernels on software Vulkan (Mesa lavapipe)" runs them with an adapter required. The quick
-verification profile runs them on whatever adapter the machine has.
+default grid width and with two-dimensional grids, plus the error cases, and runs the unit tests
+of the crate and of the benchmark's checks. The seven kernel tests (`tests/gpu.rs`) use a small
+custom harness so that the result says what ran: with an adapter it prints the adapter (name,
+backend, device type, driver) and runs them; without one it reports them as ignored (`0 passed;
+0 failed; 7 ignored`), never as passed, and succeeds, unless `CHRONOGRAPH_REQUIRE_GPU=1` makes
+that a failure; any other error opening the device fails them all. They passed on the GTX 1650
+above through both Vulkan and DirectX 12 (`WGPU_BACKEND=dx12`), and the CI job "GPU kernels on
+software Vulkan (Mesa lavapipe)" runs them with an adapter required. The quick verification
+profile runs them on whatever adapter the machine has.
 
 ## Dependencies
 

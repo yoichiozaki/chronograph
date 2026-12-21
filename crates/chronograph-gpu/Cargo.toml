@@ -27,6 +27,11 @@ bytemuck = { version = "=1.25.2", features = ["derive"] }
 name = "gpu_bench"
 test = true
 
+# A custom harness that reports the kernel tests as ignored, not passed, without an adapter.
+[[test]]
+name = "gpu"
+harness = false
+
 # Mirrors [workspace.lints] of the root workspace.
 [lints.rust]
 unsafe_code = "deny"
