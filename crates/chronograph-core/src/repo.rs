@@ -1225,23 +1225,36 @@ impl Repository {
     }
 
     /// Creates (or opens) the repository at `path` and copies every ref with its history into
-    /// it (fast-forward only).
+    /// it (fast-forward only). The new handle has this handle's lock timeout, which already
+    /// applies to the ref updates of the copy.
     pub fn clone_to(&self, path: impl AsRef<Path>) -> Result<Repository> {
-        Repository::clone_from(self, path)
+        let dest = Repository::init(path)?.with_lock_timeout(self.lock_timeout);
+        dest.copy_refs_from(self)?;
+        Ok(dest)
     }
 
     /// Creates (or opens) the repository at `path` and copies every ref of `remote` with its
     /// history into it (fast-forward only) — for example from a [`crate::RemoteRepository`].
+    /// The ref updates use the default lock timeout; to choose another, open the destination
+    /// with [`Repository::with_lock_timeout`] and call [`Repository::copy_refs_from`].
     pub fn clone_from<R: Remote + ?Sized>(
         remote: &R,
         path: impl AsRef<Path>,
     ) -> Result<Repository> {
         let dest = Repository::init(path)?;
-        for (name, id) in remote.remote_refs()? {
-            transfer(remote, &dest, id)?;
-            Repository::fast_forward(&dest, &name, id)?;
-        }
+        dest.copy_refs_from(remote)?;
         Ok(dest)
+    }
+
+    /// Copies every ref of `remote` with its history into this repository, fast-forward only
+    /// (`NotFastForward` for a ref that diverged here), with this handle's lock timeout for the
+    /// ref updates. [`Repository::clone_from`] is [`Repository::init`] followed by this.
+    pub fn copy_refs_from<R: Remote + ?Sized>(&self, remote: &R) -> Result<()> {
+        for (name, id) in remote.remote_refs()? {
+            transfer(remote, self, id)?;
+            Repository::fast_forward(self, &name, id)?;
+        }
+        Ok(())
     }
 }
 

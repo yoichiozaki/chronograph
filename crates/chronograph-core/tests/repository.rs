@@ -632,6 +632,45 @@ fn relative_paths_are_resolved_when_a_handle_is_created() {
 }
 
 #[test]
+fn clones_use_the_lock_timeout_of_the_destination_handle() {
+    let tmp = TempDir::new("clone-lock");
+    let source = Repository::init(tmp.path("source"))
+        .unwrap()
+        .with_lock_timeout(Duration::ZERO);
+    let versions = history(4, 3);
+    source.publish("main", &versions[2], None).unwrap();
+    // An empty destination whose ref is locked by another writer.
+    let dest = tmp.path("dest");
+    Repository::init(&dest).unwrap();
+    let lock = dest.join("refs").join("main.lock");
+    std::fs::write(&lock, "other writer").unwrap();
+    let started = std::time::Instant::now();
+    assert!(matches!(source.clone_to(&dest), Err(Error::Locked(_))));
+    let impatient = Repository::open(&dest)
+        .unwrap()
+        .with_lock_timeout(Duration::ZERO);
+    assert!(matches!(
+        impatient.copy_refs_from(&source),
+        Err(Error::Locked(_))
+    ));
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the default timeout of 10 seconds was used"
+    );
+    std::fs::remove_file(&lock).unwrap();
+    let copy = source.clone_to(&dest).unwrap();
+    assert_eq!(copy.get_ref("main").unwrap(), Some(versions[2].commit_id()));
+    // The copy keeps the timeout of the handle it was cloned from.
+    std::fs::write(&lock, "other writer").unwrap();
+    let started = std::time::Instant::now();
+    assert!(matches!(
+        copy.update_ref("main", None, Some(versions[2].commit_id())),
+        Err(Error::Locked(_))
+    ));
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
 fn head_is_the_clean_workspace_version() {
     let mut g = Graph::directed();
     assert!(g.head().is_none());

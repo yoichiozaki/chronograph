@@ -15,6 +15,7 @@ import sys
 import tempfile
 import textwrap
 import threading
+import time
 import unittest
 
 import chronograph as cg
@@ -627,6 +628,29 @@ class Replication(RepoTest):
         self.assertTrue(same_content(clone.checkout("main"), origin.checkout("main")))
         with self.assertRaises(cg.RefNotFoundError):
             mine.push(origin, "missing")
+
+    def test_clones_apply_the_lock_timeout_while_copying(self) -> None:
+        origin = self.repo("origin", lock_timeout=0)
+        g = cg.Graph()
+        g.add_node("a")
+        tip = origin.publish("main", g.commit("tip"), base=None).commit_id
+        with origin.serve() as server:
+            for source in (origin, cg.RemoteRepository(server.url)):
+                with self.subTest(source=source):
+                    dest = self.root / f"dest-{type(source).__name__}"
+                    cg.Repository.init(dest)
+                    lock = dest / "refs" / "main.lock"
+                    lock.write_text("held by another writer\n")
+                    started = time.monotonic()
+                    with self.assertRaises(cg.RepositoryLockedError):
+                        cg.Repository.clone_from(source, dest, lock_timeout=0)
+                    if isinstance(source, cg.Repository):
+                        with self.assertRaises(cg.RepositoryLockedError):
+                            source.clone_to(dest)
+                    self.assertLess(time.monotonic() - started, 5, "the default timeout of 10 s was used")
+                    lock.unlink()
+                    clone = cg.Repository.clone_from(source, dest, lock_timeout=0)
+                    self.assertEqual((clone.get_ref("main"), clone.lock_timeout), (tip, 0))
 
 
 class RemoteReplication(RepoTest):

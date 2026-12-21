@@ -377,13 +377,11 @@ impl PyRepository {
     }
 
     /// Creates (or opens) a repository at ``path`` and copies every ref with its history into
-    /// it (fast-forward only); returns it, with this handle's lock timeout.
+    /// it (fast-forward only); returns it, with this handle's lock timeout, which already
+    /// applies to the ref updates of the copy.
     fn clone_to(&self, py: Python<'_>, path: PathBuf) -> PyResult<PyRepository> {
-        let (repo, duration) = (&self.inner, lock_timeout(self.lock_timeout)?);
-        let inner = py
-            .detach(move || repo.clone_to(path))
-            .py()?
-            .with_lock_timeout(duration);
+        let repo = &self.inner;
+        let inner = py.detach(move || repo.clone_to(path)).py()?;
         Ok(PyRepository {
             inner,
             lock_timeout: self.lock_timeout,
@@ -392,6 +390,7 @@ impl PyRepository {
 
     /// Creates (or opens) a repository at ``path`` and copies every ref of ``remote`` (a
     /// Repository or a RemoteRepository) with its history into it (fast-forward only).
+    /// ``lock_timeout`` applies to the ref updates of the copy and to the returned handle.
     #[staticmethod]
     #[pyo3(signature = (remote, path, *, lock_timeout = 10.0))]
     fn clone_from(
@@ -401,8 +400,11 @@ impl PyRepository {
         lock_timeout: f64,
     ) -> PyResult<PyRepository> {
         let duration = self::lock_timeout(lock_timeout)?;
-        let inner = with_remote(py, remote, move |r| core::Repository::clone_from(r, path))?
-            .with_lock_timeout(duration);
+        let inner = with_remote(py, remote, move |r| {
+            let dest = core::Repository::init(path)?.with_lock_timeout(duration);
+            dest.copy_refs_from(r)?;
+            Ok(dest)
+        })?;
         Ok(PyRepository {
             inner,
             lock_timeout,

@@ -576,15 +576,17 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
 - **Replication** between repositories: `push(remote, name)` copies the objects the remote lacks
   and fast-forwards the remote ref; `fetch(remote, name)` copies without moving local refs and
   returns the remote commit ID; `pull(remote, name)` fetches and fast-forwards the local ref;
-  `clone_to(path)` copies every ref, and `Repository.clone_from(remote, path)` creates a
-  repository from every ref of `remote`. The remote is another `Repository` (a directory on a
-  local, shared or network file system) or a `RemoteRepository` reached over HTTP (see
-  [below](#replication-over-http)). Every copied object is checked against its ID and against
-  the history the source listed, and objects arrive ancestors first. A move that is not a
-  fast-forward raises `NotFastForwardError` (`.current`, `.new`): load the fetched tip, then
-  `merge(remote_tip, local)` (which descends from the remote tip) or `rebase(local, remote_tip)`,
-  publish and push again. Concurrent pushes to one ref never lose a commit: each is either a
-  fast-forward of the tip it finds or a `NotFastForwardError`.
+  `clone_to(path)` copies every ref, and `Repository.clone_from(remote, path, *, lock_timeout=10)`
+  creates a repository from every ref of `remote` (the returned handle's lock timeout, the one
+  given or the source handle's for `clone_to`, already applies to the ref updates of the copy).
+  The remote is another `Repository` (a directory on a local, shared or network file system) or
+  a `RemoteRepository` reached over HTTP (see [below](#replication-over-http)). Every copied
+  object is checked against its ID and against the history the source listed, and objects
+  arrive ancestors first. A move that is not a fast-forward raises `NotFastForwardError`
+  (`.current`, `.new`): load the fetched tip, then `merge(remote_tip, local)` (which descends
+  from the remote tip) or `rebase(local, remote_tip)`, publish and push again. Concurrent pushes
+  to one ref never lose a commit: each is either a fast-forward of the tip it finds or a
+  `NotFastForwardError`.
 - Durability: objects and refs are written to a temporary file, synced and renamed into place.
   On POSIX the directory is synced too, and so is the parent of every directory created (the
   repository, object fan-out directories, nested ref directories) and the directory of a deleted
