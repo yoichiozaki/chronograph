@@ -207,11 +207,26 @@ pub(crate) fn descendant_path<'a>(
         path.push(cur);
         cur = cur.parent.as_deref()?;
     }
+    #[cfg(test)]
+    crate::graph::work::add(&crate::graph::work::PATH_ENTRIES, path.len());
     if !std::ptr::eq(cur, from) {
         return None;
     }
     path.reverse();
     Some(path)
+}
+
+/// Whether `to` is `from` or a descendant of it, by walking parent links: `O(depth(to) -
+/// depth(from))` time and constant space.
+pub(crate) fn is_descendant(from: &VersionMeta, to: &VersionMeta) -> bool {
+    let mut cur = to;
+    while cur.depth > from.depth {
+        match cur.parent.as_deref() {
+            Some(parent) => cur = parent,
+            None => return false,
+        }
+    }
+    std::ptr::eq(cur, from)
 }
 
 /// Paths from the lowest common ancestor down to `a` and to `b` (LCA excluded, oldest first).
@@ -236,9 +251,38 @@ pub(crate) fn paths_from_lca<'a>(
         x = x.parent.as_deref().ok_or(Error::UnrelatedLineage)?;
         y = y.parent.as_deref().ok_or(Error::UnrelatedLineage)?;
     }
+    #[cfg(test)]
+    crate::graph::work::add(&crate::graph::work::PATH_ENTRIES, pa.len() + pb.len());
     pa.reverse();
     pb.reverse();
     Ok((pa, pb))
+}
+
+/// The path from the lowest common ancestor of `other` and `target` down to `target` (LCA
+/// excluded, oldest first), without collecting `other`'s side: the time of
+/// [`paths_from_lca`], space for `target`'s side only.
+pub(crate) fn path_from_lca<'a>(
+    other: &'a VersionMeta,
+    target: &'a VersionMeta,
+) -> Result<Vec<&'a VersionMeta>> {
+    let (mut x, mut y) = (other, target);
+    let mut path = Vec::new();
+    while x.depth > y.depth {
+        x = x.parent.as_deref().ok_or(Error::UnrelatedLineage)?;
+    }
+    while y.depth > x.depth {
+        path.push(y);
+        y = y.parent.as_deref().ok_or(Error::UnrelatedLineage)?;
+    }
+    while !std::ptr::eq(x, y) {
+        path.push(y);
+        x = x.parent.as_deref().ok_or(Error::UnrelatedLineage)?;
+        y = y.parent.as_deref().ok_or(Error::UnrelatedLineage)?;
+    }
+    #[cfg(test)]
+    crate::graph::work::add(&crate::graph::work::PATH_ENTRIES, path.len());
+    path.reverse();
+    Ok(path)
 }
 
 /// The lowest common ancestor of `a` and `b` (either one itself when related), `None` for

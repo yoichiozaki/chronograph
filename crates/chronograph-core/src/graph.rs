@@ -20,7 +20,7 @@ use crate::sha256::{Sha256, hex};
 use crate::symbols::{Handle, MAX_HANDLES, NamesView};
 use crate::version::{
     CommitDelta, EdgeAttrChange, EdgeChange, Lineage, NodeAttrChange, NodeChange, VersionId,
-    VersionMeta, descendant_path,
+    VersionMeta, is_descendant,
 };
 
 /// Adjacency entry: neighbor handle plus weight, packed into 12 bytes.
@@ -270,6 +270,8 @@ pub(crate) mod work {
         pub(crate) static SORTED_NODE_LISTS: Cell<usize> = const { Cell::new(0) };
         /// Parallel-edge records decoded.
         pub(crate) static RECORD_DECODES: Cell<usize> = const { Cell::new(0) };
+        /// Version metadata collected into history paths.
+        pub(crate) static PATH_ENTRIES: Cell<usize> = const { Cell::new(0) };
     }
 
     pub(crate) fn add(counter: &'static LocalKey<Cell<usize>>, n: usize) {
@@ -2418,9 +2420,9 @@ impl Snapshot {
     }
 
     /// Whether this version is `other` or one of its ancestors (always `false` across
-    /// lineages). `O(depth difference)`.
+    /// lineages). `O(depth difference)` time, constant space.
     pub fn is_ancestor_of(&self, other: &Snapshot) -> bool {
-        self.same_lineage(other) && descendant_path(self.meta(), other.meta()).is_some()
+        self.same_lineage(other) && is_descendant(self.meta(), other.meta())
     }
 
     /// Commit message.

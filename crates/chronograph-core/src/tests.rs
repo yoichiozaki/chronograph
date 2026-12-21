@@ -739,6 +739,48 @@ fn removed_nodes_leave_no_vacant_trie_leaves() {
 }
 
 #[test]
+fn ancestry_checks_and_one_sided_walks_collect_only_the_paths_they_use() {
+    use crate::graph::work::{PATH_ENTRIES, take};
+    let mut g = Graph::directed();
+    g.add_node("x").unwrap();
+    let root = g.commit("root");
+    let mut tip = root.clone();
+    for i in 0..300 {
+        tip = g.commit(&i.to_string());
+    }
+    let mut side = root.branch();
+    side.add_node("s").unwrap();
+    let sibling = side.commit("sibling");
+    let other = Graph::directed().commit("another lineage");
+    take(&PATH_ENTRIES);
+    // Ancestry predicates walk parent links in constant space.
+    assert!(root.is_ancestor_of(&tip) && tip.is_ancestor_of(&tip));
+    assert!(!tip.is_ancestor_of(&root) && !root.is_ancestor_of(&other));
+    assert!(!sibling.is_ancestor_of(&tip) && !tip.is_ancestor_of(&sibling));
+    let rebuilt = tip.parent().unwrap();
+    assert!(rebuilt.is_ancestor_of(&tip) && !tip.is_ancestor_of(&rebuilt));
+    assert_eq!(take(&PATH_ENTRIES), 0);
+    // One-sided operations collect only the side they replay: nothing when it is empty.
+    assert!(diff_since_common_ancestor(&tip, &root).unwrap().is_empty());
+    assert!(rebase(&root, &tip).unwrap().same_version(&tip));
+    assert_eq!(take(&PATH_ENTRIES), 0);
+    let added: Vec<Arc<str>> = vec!["s".into()];
+    assert_eq!(
+        diff_since_common_ancestor(&tip, &sibling)
+            .unwrap()
+            .added_nodes,
+        added
+    );
+    assert_eq!(take(&PATH_ENTRIES), 1);
+    let moved = rebase(&sibling, &tip).unwrap();
+    assert_eq!(take(&PATH_ENTRIES), 1);
+    assert!(moved.has_node("s") && moved.depth() == tip.depth() + 1);
+    // A diff uses both sides.
+    assert_eq!(diff(&tip, &sibling).unwrap().added_nodes, added);
+    assert_eq!(take(&PATH_ENTRIES), 301);
+}
+
+#[test]
 fn node_batches_report_the_first_invalid_id_in_input_order() {
     let mut g = Graph::directed();
     g.add_node("x").unwrap();

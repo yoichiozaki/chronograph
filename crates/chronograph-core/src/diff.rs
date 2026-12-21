@@ -14,7 +14,9 @@ use crate::attrs::{Attrs, Value};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 use crate::symbols::Handle;
-use crate::version::{VersionId, VersionMeta, lowest_common_ancestor, paths_from_lca};
+use crate::version::{
+    VersionId, VersionMeta, lowest_common_ancestor, path_from_lca, paths_from_lca,
+};
 
 /// A node attribute change in a [`GraphDiff`]: `(node, key, old, new)`, `None` = not set.
 pub type NodeAttrDiff = (Arc<str>, Arc<str>, Option<Value>, Option<Value>);
@@ -672,7 +674,7 @@ pub fn diff_since_common_ancestor(ours: &Snapshot, theirs: &Snapshot) -> Result<
     if !ours.same_lineage(theirs) {
         return Err(Error::UnrelatedLineage);
     }
-    let (_, path_theirs) = paths_from_lca(ours.meta(), theirs.meta())?;
+    let path_theirs = path_from_lca(ours.meta(), theirs.meta())?;
     let side = compose_all(&path_theirs);
     Ok(assemble(
         theirs,
