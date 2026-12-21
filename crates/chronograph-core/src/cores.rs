@@ -80,7 +80,8 @@ pub struct CoreStats {
     pub demoted: u64,
     /// Nodes whose k-order position label was reassigned to make room (incremental only).
     pub relabeled_nodes: u64,
-    /// Shared trie nodes copied by path copying (incremental only).
+    /// Trie nodes newly allocated by the update: copies of shared nodes and new nodes, a grown
+    /// root included (incremental only; every other block is shared with the previous index).
     pub copied_blocks: u64,
 }
 
@@ -934,7 +935,7 @@ impl CoreNumbers {
             }
         }
         let mut stats = cx.stats;
-        stats.copied_blocks = copies.copied;
+        stats.copied_blocks = copies.copied + copies.created;
         Ok(CoreNumbers {
             inner: Arc::new(CoreInner {
                 snapshot: target.clone(),

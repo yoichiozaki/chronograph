@@ -115,7 +115,8 @@ pub struct ConnectivityStats {
     pub unions: u64,
     /// Parent links followed by finds during the update.
     pub find_steps: u64,
-    /// Shared trie nodes copied by path copying (incremental only).
+    /// Trie nodes newly allocated by the update: copies of shared nodes and new nodes, a grown
+    /// root included (incremental only; every other block is shared with the previous index).
     pub copied_blocks: u64,
 }
 
@@ -521,7 +522,7 @@ impl Components {
             count -= 1;
             stats.unions += 1;
         }
-        stats.copied_blocks = copies.copied;
+        stats.copied_blocks = copies.copied + copies.created;
         Ok(Components {
             inner: Arc::new(ComponentsInner {
                 snapshot: target.clone(),

@@ -72,7 +72,8 @@ pub struct FlowStats {
     /// Whether the previous minimum cut proved maximality after a local search from the new
     /// residual arcs (insertions and capacity increases only; no Dinic phase ran).
     pub reused_cut: bool,
-    /// Shared trie nodes copied by path copying (incremental only).
+    /// Trie nodes newly allocated by the update: copies of shared nodes and new nodes, a grown
+    /// root included (incremental only; every other block is shared with the previous index).
     pub copied_blocks: u64,
 }
 
@@ -617,17 +618,17 @@ impl MaxFlow {
             Ok(side) => side,
             Err(OverBudget) => unreachable!("Dinic phases run without a budget"),
         };
+        let mut copies = CopyStats::default();
         let mut side = PVec::new();
         for h in reached {
-            side.set(h as usize, Some(()), &mut CopyStats::default());
+            side.set(h as usize, Some(()), &mut copies);
         }
         let value = solver.value();
         let (s, t) = (solver.source, solver.sink);
         let mut stats = solver.stats;
-        let mut copies = CopyStats::default();
         let flows = solver.flows.commit(removed, &mut copies);
         stats.copied_blocks = if stats.mode == UpdateMode::Incremental {
-            copies.copied
+            copies.copied + copies.created
         } else {
             0
         };
@@ -853,7 +854,7 @@ impl MaxFlow {
                 for h in grown {
                     side.set(h as usize, Some(()), &mut copies);
                 }
-                stats.copied_blocks += copies.copied;
+                stats.copied_blocks += copies.copied + copies.created;
                 return Ok(MaxFlow {
                     inner: Arc::new(FlowInner {
                         snapshot: target.clone(),

@@ -137,14 +137,16 @@ impl<S: Slot> PVec<S> {
     }
 
     /// Path-copies down to slot `i` (creating missing nodes), applies `f` and keeps `len`
-    /// consistent. Copies are reported in `stats`.
+    /// consistent. Copies are reported in `stats`, new nodes (a grown root included) as created.
     pub(crate) fn update<R>(
         &mut self,
         i: usize,
         stats: &mut CopyStats,
         f: impl FnOnce(&mut S) -> R,
     ) -> R {
+        let height = self.height;
         self.grow_to(i);
+        stats.created += u64::from(self.height - height);
         let mut level = self.height;
         if Arc::get_mut(&mut self.root).is_none() {
             stats.copied += 1;

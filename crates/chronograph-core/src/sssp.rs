@@ -208,8 +208,9 @@ pub struct SsspStats {
     pub heap_pushes: u64,
     /// Priority-queue removals (including stale entries).
     pub heap_pops: u64,
-    /// Label-trie nodes newly allocated for this version (incremental only; every other block
-    /// is shared with the previous index).
+    /// Label-trie nodes newly allocated for this version: copies of shared nodes and new nodes,
+    /// a grown root included (incremental only; every other block is shared with the previous
+    /// index).
     pub copied_blocks: u64,
     /// Labels invalidated because their tree path used a removed or more expensive arc
     /// (dynamic policy only).
@@ -958,7 +959,7 @@ impl Labels {
             None => Finished {
                 labels: self.trie,
                 changed: self.changed,
-                copied: self.copies.copied,
+                copied: self.copies.copied + self.copies.created,
                 densified: false,
             },
             Some(dense) => {
@@ -967,7 +968,7 @@ impl Labels {
                 Finished {
                     labels,
                     changed: self.changed,
-                    copied: copies.copied,
+                    copied: copies.copied + copies.created,
                     densified: true,
                 }
             }

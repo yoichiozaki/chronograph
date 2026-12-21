@@ -138,7 +138,8 @@ pub struct StrongStats {
     pub recomputed_components: u64,
     /// Parent links followed by finds during the update.
     pub find_steps: u64,
-    /// Shared trie nodes copied by path copying (incremental only).
+    /// Trie nodes newly allocated by the update: copies of shared nodes and new nodes, a grown
+    /// root included (incremental only; every other block is shared with the previous index).
     pub copied_blocks: u64,
 }
 
@@ -795,7 +796,7 @@ impl StrongComponents {
                 return Ok(self.rebuild(target, cx.stats, reason));
             }
         }
-        cx.stats.copied_blocks = cx.copies.copied;
+        cx.stats.copied_blocks = cx.copies.copied + cx.copies.created;
         Ok(StrongComponents {
             inner: Arc::new(StrongInner {
                 snapshot: target.clone(),

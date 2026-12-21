@@ -54,7 +54,8 @@ pub struct TriangleStats {
     pub changed_triangles: u64,
     /// Nodes whose triangle count changed.
     pub changed_nodes: u64,
-    /// Shared trie nodes copied by path copying (incremental only).
+    /// Trie nodes newly allocated by the update: copies of shared nodes and new nodes, a grown
+    /// root included (incremental only; every other block is shared with the previous index).
     pub copied_blocks: u64,
 }
 
@@ -380,7 +381,7 @@ impl Triangles {
             per_node.set(h as usize, Some(next), &mut copies);
             stats.changed_nodes += 1;
         }
-        stats.copied_blocks = copies.copied;
+        stats.copied_blocks = copies.copied + copies.created;
         let total = u64::try_from(total).map_err(|_| Error::Overflow("triangle count"))?;
         Ok(Triangles {
             inner: Arc::new(TrianglesInner {

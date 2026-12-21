@@ -962,6 +962,39 @@ fn dense_and_path_copied_updates_are_identical() {
 }
 
 #[test]
+fn copied_blocks_count_every_allocated_label_trie_node() {
+    // s alone (handle 0), then 1,024 more nodes and the edge s - "1023": the new label sits at
+    // handle 1,024, beyond the capacity of the parent's trie, which grows a root above the old
+    // one and allocates a branch and a leaf. Then s - "39": handle 40 lies in a leaf that does
+    // not exist yet, under the copied root and branch.
+    let mut g = Graph::undirected();
+    g.add_node("s").unwrap();
+    let a = g.commit("s");
+    let ids: Vec<String> = (0..1024).map(|i| i.to_string()).collect();
+    g.add_nodes(&ids).unwrap();
+    g.add_edge("s", "1023", 1).unwrap();
+    let b = g.commit("far node");
+    g.add_edge("s", "39", 1).unwrap();
+    let c = g.commit("new leaf");
+    for (from, to, expected) in [(&a, &b, 3), (&b, &c, 3)] {
+        let index = ShortestPaths::build(from, "s").unwrap();
+        let sparse = index.at_with_threshold(to, usize::MAX).unwrap();
+        let dense = index.at_with_threshold(to, 0).unwrap();
+        assert!(!sparse.stats().densified && dense.stats().densified);
+        for moved in [&sparse, &dense] {
+            assert_eq!(moved.stats().copied_blocks, expected, "{:?}", moved.stats());
+            // One new leaf; every leaf of the parent is still shared.
+            let report = moved.label_sharing(&index);
+            assert_eq!(report.leaves, report.shared_leaves + 1, "{report:?}");
+            assert_eq!(
+                index.label_sharing(moved).shared_leaves,
+                index.label_sharing(moved).leaves
+            );
+        }
+    }
+}
+
+#[test]
 fn densified_updates_keep_untouched_label_blocks_shared() {
     // Two 6,000-node chains from the root; a cheaper first arc improves every label of the first
     // chain (more than the 4,096-label dense threshold) and none of the second.
