@@ -112,4 +112,18 @@ check("exact distances label, sort and scale without rounding", () => {
   assert.equal(formatNumber(12345.678), "1.235e+4");
   cg.release([one.snapshot, two.snapshot], [index.index]);
 });
+check("attributes of any size display without throwing", () => {
+  const attrs = { count: 9007199254740992n, nested: { low: -9223372036854775808n, list: [9007199254740993n, -9007199254740993n] } };
+  const s = cg.create({ edits: [{ op: "add_node", id: "x", attrs }, { op: "add_node", id: "y" },
+    { op: "add_edge", u: "x", v: "y", weight: 1, attrs: { big: -9007199254740993n } }] });
+  const data = cg.content(s.snapshot);
+  assert.throws(() => JSON.stringify(data.nodes[0].attrs), TypeError, "JSON.stringify cannot show BigInt");
+  assert.equal(formatValue(data.nodes[0].attrs),
+    '{"count": 9007199254740992, "nested": {"list": [9007199254740993, -9007199254740993], "low": -9223372036854775808}}');
+  assert.equal(formatValue(data.edges[0].attrs), '{"big": -9007199254740993}');
+  // An imported copy of the same snapshot displays the same text.
+  const copy = cg.call("from_bytes", cg.call("to_bytes", { snapshot: s.snapshot }));
+  assert.equal(formatValue(cg.content(copy.snapshot).nodes[0].attrs), formatValue(data.nodes[0].attrs));
+  cg.release([s.snapshot, copy.snapshot]);
+});
 console.log(`${checks} playground checks passed`);
