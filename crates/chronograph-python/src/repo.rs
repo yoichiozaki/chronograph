@@ -1,11 +1,14 @@
 //! Bindings of durable repositories: ``Repository`` (commits stored under content-addressed IDs,
-//! compare-and-swap refs, replication), its ``Transaction`` context manager and ``CommitInfo``
-//! records. File-system work runs with the interpreter detached.
+//! compare-and-swap refs, replication), its ``Transaction`` context manager, ``CommitInfo``
+//! records, and replication over HTTP (``RemoteRepository``, ``RepositoryServer``). File-system
+//! and network work runs with the interpreter detached.
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use chronograph_core as core;
+use core::Remote;
 use pyo3::exceptions::{PyRuntimeError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyString};
@@ -20,14 +23,43 @@ fn parse_opt(id: Option<&str>) -> PyResult<Option<core::CommitId>> {
     id.map(parse_id).transpose()
 }
 
-fn lock_timeout(seconds: f64) -> PyResult<Duration> {
+/// A finite number of seconds >= 0 (> 0 if `positive`).
+fn seconds(what: &str, seconds: f64, positive: bool) -> PyResult<Duration> {
     Duration::try_from_secs_f64(seconds)
-        .map_err(|_| {
+        .ok()
+        .filter(|d| !(positive && d.is_zero()))
+        .ok_or_else(|| {
             core::Error::InvalidArgument(format!(
-                "lock_timeout must be a finite number of seconds >= 0, not {seconds}"
+                "{what} must be a finite number of seconds {} 0, not {seconds}",
+                if positive { ">" } else { ">=" }
             ))
         })
         .py()
+}
+
+fn lock_timeout(value: f64) -> PyResult<Duration> {
+    seconds("lock_timeout", value, false)
+}
+
+/// Runs `op` with the interpreter detached on the repository ``remote`` stands for: a
+/// ``Repository`` or a ``RemoteRepository``.
+fn with_remote<T: Send>(
+    py: Python<'_>,
+    remote: &Bound<'_, PyAny>,
+    op: impl FnOnce(&(dyn Remote + Sync)) -> core::Result<T> + Send,
+) -> PyResult<T> {
+    if let Ok(local) = remote.cast::<PyRepository>() {
+        let repo = &local.get().inner;
+        py.detach(move || op(repo)).py()
+    } else if let Ok(http) = remote.cast::<PyRemoteRepository>() {
+        let repo = &http.get().inner;
+        py.detach(move || op(repo)).py()
+    } else {
+        Err(PyTypeError::new_err(format!(
+            "remote must be a Repository or a RemoteRepository, not {}",
+            type_name(remote)
+        )))
+    }
 }
 
 /// One commit of a repository's history (see ``Repository.log``).
@@ -316,46 +348,28 @@ impl PyRepository {
         })
     }
 
-    /// Sends ref ``name`` to ``remote``: copies the missing commits, then fast-forwards the
-    /// remote ref. NotFastForwardError if the remote moved to a commit the local one does not
-    /// descend from: fetch, merge the local work into the remote tip
-    /// (``merge(remote_tip, local)``) or rebase it onto the tip, publish and push again.
-    /// Returns the commit ID pushed.
-    fn push(
-        &self,
-        py: Python<'_>,
-        remote: PyRef<'_, PyRepository>,
-        name: &str,
-    ) -> PyResult<String> {
-        let (repo, remote) = (&self.inner, &remote.inner);
-        Ok(py.detach(move || repo.push(remote, name)).py()?.to_string())
+    /// Sends ref ``name`` to ``remote`` (a Repository, or a RemoteRepository reached over HTTP):
+    /// copies the missing commits, then fast-forwards the remote ref. NotFastForwardError if the
+    /// remote moved to a commit the local one does not descend from: fetch, merge the local work
+    /// into the remote tip (``merge(remote_tip, local)``) or rebase it onto the tip, publish and
+    /// push again. Returns the commit ID pushed.
+    fn push(&self, py: Python<'_>, remote: &Bound<'_, PyAny>, name: &str) -> PyResult<String> {
+        let repo = &self.inner;
+        Ok(with_remote(py, remote, move |r| repo.push(r, name))?.to_string())
     }
 
     /// Copies the commits of ``remote``'s ref ``name`` that this repository lacks, without
     /// moving any local ref; returns the remote commit ID (``load`` it to merge or rebase).
-    fn fetch(
-        &self,
-        py: Python<'_>,
-        remote: PyRef<'_, PyRepository>,
-        name: &str,
-    ) -> PyResult<String> {
-        let (repo, remote) = (&self.inner, &remote.inner);
-        Ok(py
-            .detach(move || repo.fetch(remote, name))
-            .py()?
-            .to_string())
+    fn fetch(&self, py: Python<'_>, remote: &Bound<'_, PyAny>, name: &str) -> PyResult<String> {
+        let repo = &self.inner;
+        Ok(with_remote(py, remote, move |r| repo.fetch(r, name))?.to_string())
     }
 
     /// ``fetch``, then fast-forwards the local ref to the remote commit (NotFastForwardError if
     /// the histories diverged). Returns the commit ID.
-    fn pull(
-        &self,
-        py: Python<'_>,
-        remote: PyRef<'_, PyRepository>,
-        name: &str,
-    ) -> PyResult<String> {
-        let (repo, remote) = (&self.inner, &remote.inner);
-        Ok(py.detach(move || repo.pull(remote, name)).py()?.to_string())
+    fn pull(&self, py: Python<'_>, remote: &Bound<'_, PyAny>, name: &str) -> PyResult<String> {
+        let repo = &self.inner;
+        Ok(with_remote(py, remote, move |r| repo.pull(r, name))?.to_string())
     }
 
     /// Creates (or opens) a repository at ``path`` and copies every ref with its history into
@@ -369,6 +383,57 @@ impl PyRepository {
         Ok(PyRepository {
             inner,
             lock_timeout: self.lock_timeout,
+        })
+    }
+
+    /// Creates (or opens) a repository at ``path`` and copies every ref of ``remote`` (a
+    /// Repository or a RemoteRepository) with its history into it (fast-forward only).
+    #[staticmethod]
+    #[pyo3(signature = (remote, path, *, lock_timeout = 10.0))]
+    fn clone_from(
+        py: Python<'_>,
+        remote: &Bound<'_, PyAny>,
+        path: PathBuf,
+        lock_timeout: f64,
+    ) -> PyResult<PyRepository> {
+        let duration = self::lock_timeout(lock_timeout)?;
+        let inner = with_remote(py, remote, move |r| core::Repository::clone_from(r, path))?
+            .with_lock_timeout(duration);
+        Ok(PyRepository {
+            inner,
+            lock_timeout,
+        })
+    }
+
+    /// Serves this repository over HTTP on ``host``:``port`` (port 0 picks a free port) from
+    /// background threads, so that other processes and machines can ``push``, ``fetch``,
+    /// ``pull`` and ``clone_from`` it through ``RemoteRepository(server.url, token=token)``.
+    /// With ``token``, every request must carry it (visible ASCII without spaces). The default
+    /// host accepts local connections only; ``"0.0.0.0"`` or ``"::"`` accepts any. There is no
+    /// TLS: across untrusted networks, put a TLS-terminating proxy or an SSH tunnel in front.
+    /// Returns the running RepositoryServer (a context manager; ``stop()`` ends it).
+    /// RepositoryError if the address cannot be bound.
+    #[pyo3(signature = (host = "127.0.0.1", port = 0, *, token = None))]
+    fn serve(
+        &self,
+        py: Python<'_>,
+        host: &str,
+        port: u16,
+        token: Option<String>,
+    ) -> PyResult<PyRepositoryServer> {
+        let path = self.inner.path().to_path_buf();
+        let duration = lock_timeout(self.lock_timeout)?;
+        let server = py
+            .detach(move || {
+                let repo = core::Repository::open(&path)?.with_lock_timeout(duration);
+                core::RepositoryServer::start(repo, (host, port), token)
+            })
+            .py()?;
+        let addr = server.local_addr();
+        Ok(PyRepositoryServer {
+            url: server.url(),
+            address: (addr.ip().to_string(), addr.port()),
+            server: Mutex::new(Some(server)),
         })
     }
 
@@ -401,6 +466,206 @@ pub(crate) fn _open_repository(
     lock_timeout: f64,
 ) -> PyResult<PyRepository> {
     PyRepository::open_at(py, path, lock_timeout, false)
+}
+
+/// A repository served by ``Repository.serve``, reached over HTTP:
+/// ``RemoteRepository("http://host:port", token=...)``. Pass it to ``Repository.push``,
+/// ``fetch``, ``pull`` and ``clone_from`` like a local Repository. ``url`` is
+/// ``http://host[:port][/prefix]`` (port 80 by default, IPv6 hosts in brackets; no ``https``:
+/// put a TLS-terminating proxy or an SSH tunnel in front of the server). ``token`` is sent with
+/// every request; ``timeout`` (seconds) bounds connecting and every read and write. Network
+/// failures, a wrong token and unexpected replies raise RepositoryError; the errors the server
+/// reports (NotFastForwardError, CommitNotFoundError, ...) are raised as such. Creating one
+/// does not connect. Pickles with its URL, token and timeout.
+#[pyclass(name = "RemoteRepository", module = "chronograph", frozen)]
+pub(crate) struct PyRemoteRepository {
+    inner: core::RemoteRepository,
+    token: Option<String>,
+    timeout: f64,
+}
+
+#[pymethods]
+impl PyRemoteRepository {
+    #[new]
+    #[pyo3(signature = (url, *, token = None, timeout = 30.0))]
+    fn new(url: &str, token: Option<String>, timeout: f64) -> PyResult<Self> {
+        let duration = seconds("timeout", timeout, true)?;
+        let mut inner = core::RemoteRepository::new(url)
+            .py()?
+            .with_timeout(duration);
+        if let Some(t) = &token {
+            inner = inner.with_token(t.clone()).py()?;
+        }
+        Ok(PyRemoteRepository {
+            inner,
+            token,
+            timeout,
+        })
+    }
+
+    /// The URL (without the token).
+    #[getter]
+    fn url(&self) -> String {
+        self.inner.url()
+    }
+
+    /// Seconds allowed for connecting and for every read and write.
+    #[getter]
+    fn timeout(&self) -> f64 {
+        self.timeout
+    }
+
+    /// ``{ref name: commit ID}`` for every ref of the remote repository, sorted by name.
+    fn refs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let remote = &self.inner;
+        let refs = py.detach(move || remote.remote_refs()).py()?;
+        let out = PyDict::new(py);
+        for (name, id) in refs {
+            out.set_item(name, id.to_string())?;
+        }
+        Ok(out)
+    }
+
+    /// The commit ID the remote ref ``name`` points to, None if there is no such ref.
+    fn get_ref(&self, py: Python<'_>, name: &str) -> PyResult<Option<String>> {
+        let remote = &self.inner;
+        Ok(py
+            .detach(move || remote.remote_ref(name))
+            .py()?
+            .map(|id| id.to_string()))
+    }
+
+    fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<ReducedRemote<'py>> {
+        let reopen = py
+            .import("chronograph._native")?
+            .getattr("_open_remote_repository")?;
+        Ok((reopen, (self.inner.url(), self.token.clone(), self.timeout)))
+    }
+
+    fn __repr__(&self) -> String {
+        format!("RemoteRepository({:?})", self.inner.url())
+    }
+}
+
+/// `(reopen, (url, token, timeout))` for pickling.
+type ReducedRemote<'py> = (Bound<'py, PyAny>, (String, Option<String>, f64));
+
+/// Recreates a pickled RemoteRepository.
+#[pyfunction]
+pub(crate) fn _open_remote_repository(
+    url: &str,
+    token: Option<String>,
+    timeout: f64,
+) -> PyResult<PyRemoteRepository> {
+    PyRemoteRepository::new(url, token, timeout)
+}
+
+/// A running ``Repository.serve`` server. ``url`` is what clients pass to
+/// ``RemoteRepository``; ``stop()``, leaving a ``with`` block, or garbage collection stops it
+/// (requests in progress complete). ``wait()`` blocks until another thread stops it, so a
+/// program whose only job is to serve can end with ``server.wait()`` (Ctrl+C interrupts it).
+#[pyclass(name = "RepositoryServer", module = "chronograph", frozen)]
+pub(crate) struct PyRepositoryServer {
+    server: Mutex<Option<core::RepositoryServer>>,
+    url: String,
+    address: (String, u16),
+}
+
+impl PyRepositoryServer {
+    fn is_running(&self) -> bool {
+        self.server
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+}
+
+#[pymethods]
+impl PyRepositoryServer {
+    /// ``http://host:port`` of the server (the loopback address if it listens on every
+    /// interface).
+    #[getter]
+    fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// The bound ``(host, port)``.
+    #[getter]
+    fn address(&self) -> (String, u16) {
+        self.address.clone()
+    }
+
+    /// Whether the server is still accepting connections.
+    #[getter]
+    fn running(&self) -> bool {
+        self.is_running()
+    }
+
+    /// Stops accepting connections (idempotent).
+    fn stop(&self, py: Python<'_>) {
+        let server = self
+            .server
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(server) = server {
+            py.detach(move || server.stop());
+        }
+    }
+
+    /// Blocks until the server is stopped (by another thread), or for at most ``timeout``
+    /// seconds. Returns whether it stopped.
+    #[pyo3(signature = (timeout = None))]
+    fn wait(&self, py: Python<'_>, timeout: Option<f64>) -> PyResult<bool> {
+        // A deadline beyond what `Instant` can represent means no deadline.
+        let deadline = match timeout {
+            Some(t) => Instant::now().checked_add(seconds("timeout", t, false)?),
+            None => None,
+        };
+        loop {
+            if !self.is_running() {
+                return Ok(true);
+            }
+            let pause = match deadline {
+                Some(d) => {
+                    let left = d.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Ok(false);
+                    }
+                    left.min(Duration::from_millis(50))
+                }
+                None => Duration::from_millis(50),
+            };
+            py.detach(move || std::thread::sleep(pause));
+            py.check_signals()?;
+        }
+    }
+
+    fn __enter__(slf: Py<Self>) -> Py<Self> {
+        slf
+    }
+
+    #[pyo3(signature = (exc_type, exc_value, traceback))]
+    fn __exit__(
+        &self,
+        py: Python<'_>,
+        exc_type: &Bound<'_, PyAny>,
+        exc_value: &Bound<'_, PyAny>,
+        traceback: &Bound<'_, PyAny>,
+    ) -> bool {
+        let _ = (exc_type, exc_value, traceback);
+        self.stop(py);
+        false
+    }
+
+    fn __repr__(&self) -> String {
+        let state = if self.is_running() {
+            "running"
+        } else {
+            "stopped"
+        };
+        format!("RepositoryServer({:?}, {state})", self.url)
+    }
 }
 
 enum TxState {

@@ -59,12 +59,24 @@ conflicts like a merge.
 
 **Why is `version_id` a string like `"3:17"`?** It is opaque: a process-local lineage counter and a
 per-lineage commit sequence. It is unique within the lineage, never reused while the lineage lives,
-not derived from time and not stable across processes. Do not parse or persist it.
+not derived from time and not stable across processes. Do not parse or persist it; persist
+`snapshot.commit_id` instead, a content-addressed ID of the version and its whole history that is
+equal in every process ([repositories](semantics.md#repositories)).
 
 **Can I store snapshots on disk?** Yes: `snapshot.to_bytes()` / `Snapshot.from_bytes(data)`,
 `save(snapshot, path)` / `load(path)`, or `pickle`. The [format](format.md) is canonical and
 versioned. Only the content and the commit message are stored; a loaded snapshot starts a new
 lineage (version IDs, history and indexes are not persisted, so rebuild indexes after loading).
+To keep whole histories — and share them between processes and machines — store versions in a
+`Repository` (`store`, `publish`, `checkout`, `push`, `fetch`, `pull`, `clone_to`).
+
+**How do two machines share a repository?** One serves it — from a shell,
+`CHRONOGRAPH_TOKEN=secret python -m chronograph serve /data/graphs --host 0.0.0.0 --port 9000`, or
+`repo.serve(host="0.0.0.0", port=9000, token=secret)` in Python — and the others use
+`cg.RemoteRepository("http://server:9000", token=secret)` with `clone_from`, `push`, `fetch` and
+`pull` ([replication over HTTP](semantics.md#replication-over-http)). The protocol has no TLS:
+across untrusted networks, keep the server on the loopback and reach it through an SSH tunnel or
+a TLS-terminating reverse proxy.
 
 **How much memory does a retained branch cost?** Roughly the copied trie paths and rebuilt
 buckets of the nodes it edited plus the label paths an index changed — see

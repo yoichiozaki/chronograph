@@ -361,3 +361,21 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     (one vendor, no CI), `f64` shaders (an optional feature missing on many devices), running the
     incremental indexes on the GPU (their work is small and sequential by design) and
     approximating the integer results.
+58. **Replication between machines over plain HTTP/1.1, built on the standard library.**
+    `Repository.serve` and `RemoteRepository` carry the existing replication (`push`, `fetch`,
+    `pull`, `clone_from`) between machines through a sealed `Remote` trait implemented by local
+    and remote repositories, so both share one transfer algorithm and its checks: every object
+    is verified against its ID and against the history the source listed, objects arrive
+    ancestors first, and refs move only by fast-forward under the repository's lock files (a
+    push that loses a race re-checks and reports `NotFastForward`, never a conflict). Transfers
+    list histories in pages of growing size and move objects in batches, so a push or fetch
+    takes a few requests (pushing 1,000 commits over the loopback costs about as much as between
+    two directories, where a request per commit was 3.9 times slower). The client and server use
+    only `std` (a small,
+    bounded HTTP/1.1 subset with `Content-Length` bodies and `Expect: 100-continue`), which keeps
+    the core dependency-free; the server bounds what an unauthenticated client can make it hold
+    and checks the token before reading any body. TLS is left to proxies and tunnels. Rejected:
+    an HTTP or TLS crate in the core (a dependency tree in every wheel), gRPC (code generation and
+    a runtime), sharing repositories through network file systems only (no authentication, and
+    lock files are unreliable on some of them), and sharding one graph across machines (every
+    snapshot, index and algorithm assumes the whole graph in one address space).

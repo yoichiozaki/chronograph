@@ -1,0 +1,709 @@
+//! Replication over HTTP: a `RepositoryServer` on the loopback and `RemoteRepository` clients.
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::PathBuf;
+use std::str::FromStr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use chronograph_core::{
+    CommitId, Error, Graph, Remote, RemoteRepository, Repository, RepositoryServer, Snapshot, merge,
+};
+
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+/// A fresh temporary directory, removed when dropped.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> TempDir {
+        let n = NEXT.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "chronograph-remote-test-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        TempDir(dir)
+    }
+
+    fn join(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn base() -> Snapshot {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b"]).unwrap();
+    g.add_edge("a", "b", 3).unwrap();
+    g.commit("v1")
+}
+
+/// Serves a new repository holding `main` = [`base`].
+fn serve(tmp: &TempDir, token: Option<&str>) -> (RepositoryServer, RemoteRepository, CommitId) {
+    let origin = Repository::init(tmp.join("origin")).unwrap();
+    let id = origin.publish("main", &base(), None).unwrap().commit_id();
+    let server = RepositoryServer::start(origin, "127.0.0.1:0", token.map(str::to_string)).unwrap();
+    let mut remote = RemoteRepository::new(&server.url()).unwrap();
+    if let Some(t) = token {
+        remote = remote.with_token(t).unwrap();
+    }
+    (server, remote, id)
+}
+
+/// Commits `edit` on top of the local `main` and moves the local ref.
+fn commit_on_main(repo: &Repository, message: &str, edit: impl FnOnce(&mut Graph)) -> CommitId {
+    let current = repo.get_ref("main").unwrap();
+    let mut w = repo.checkout("main").unwrap().branch();
+    edit(&mut w);
+    let s = w.commit(message);
+    let id = repo.store(&s).unwrap();
+    repo.update_ref("main", Some(id), current).unwrap();
+    id
+}
+
+#[test]
+fn replicates_with_clone_push_fetch_and_pull() {
+    let tmp = TempDir::new();
+    let (server, remote, v1) = serve(&tmp, Some("t0ken"));
+    let a = Repository::clone_from(&remote, tmp.join("a")).unwrap();
+    assert_eq!(a.get_ref("main").unwrap(), Some(v1));
+    assert_eq!(a.checkout("main").unwrap().commit_id(), v1);
+
+    let v2 = commit_on_main(&a, "v2", |g| g.add_node("c").unwrap());
+    let v3 = commit_on_main(&a, "v3", |g| g.add_edge("b", "c", 1).unwrap());
+    assert_eq!(a.push(&remote, "main").unwrap(), v3);
+
+    let b = Repository::init(tmp.join("b")).unwrap();
+    assert_eq!(b.fetch(&remote, "main").unwrap(), v3);
+    assert_eq!(b.get_ref("main").unwrap(), None, "fetch moves no local ref");
+    assert_eq!(b.pull(&remote, "main").unwrap(), v3);
+    let s = b.checkout("main").unwrap();
+    assert_eq!((s.node_count(), s.edge_count()), (3, 2));
+    let log: Vec<String> = b
+        .log(v3)
+        .unwrap()
+        .iter()
+        .map(|c| c.message.clone())
+        .collect();
+    assert_eq!(log, ["v1", "v2", "v3"]);
+    assert!(b.is_ancestor(v2, v3).unwrap());
+    // Pushing again is a no-op; unknown refs are reported as such.
+    assert_eq!(a.push(&remote, "main").unwrap(), v3);
+    assert!(matches!(b.fetch(&remote, "nope"), Err(Error::RefNotFound(n)) if n == "nope"));
+    server.stop();
+}
+
+#[test]
+fn divergent_pushes_are_rejected_and_can_be_merged() {
+    let tmp = TempDir::new();
+    let (server, remote, _) = serve(&tmp, None);
+    let a = Repository::clone_from(&remote, tmp.join("a")).unwrap();
+    let b = Repository::clone_from(&remote, tmp.join("b")).unwrap();
+    let va = commit_on_main(&a, "from a", |g| g.add_node("x").unwrap());
+    let vb = commit_on_main(&b, "from b", |g| g.add_node("y").unwrap());
+    a.push(&remote, "main").unwrap();
+    match b.push(&remote, "main") {
+        Err(Error::NotFastForward { name, current, new }) => {
+            assert_eq!(name, "main");
+            assert_eq!(current, va.to_string());
+            assert_eq!(new, vb.to_string());
+        }
+        other => panic!("expected NotFastForward, got {other:?}"),
+    }
+    // Fetch, merge the local work into the remote tip (the merge's parent), move the local ref
+    // to the merge and push again.
+    let tip = b.fetch(&remote, "main").unwrap();
+    let merged = merge(
+        &b.load(tip).unwrap(),
+        &b.checkout("main").unwrap(),
+        "merge b",
+    )
+    .unwrap();
+    let id = b.publish("main", &merged, Some(vb)).unwrap().commit_id();
+    assert_eq!(b.push(&remote, "main").unwrap(), id);
+    let check = Repository::clone_from(&remote, tmp.join("check")).unwrap();
+    let s = check.checkout("main").unwrap();
+    assert!(s.has_node("x") && s.has_node("y"));
+    server.stop();
+}
+
+#[test]
+fn tokens_are_enforced() {
+    let tmp = TempDir::new();
+    let (server, remote, v1) = serve(&tmp, Some("right"));
+    let local = Repository::init(tmp.join("local")).unwrap();
+    for client in [
+        RemoteRepository::new(&server.url()).unwrap(),
+        RemoteRepository::new(&server.url())
+            .unwrap()
+            .with_token("wrong")
+            .unwrap(),
+    ] {
+        match local.fetch(&client, "main") {
+            Err(Error::Io { message, .. }) => assert!(message.contains("token"), "{message}"),
+            other => panic!("expected an authorization failure, got {other:?}"),
+        }
+    }
+    assert_eq!(local.fetch(&remote, "main").unwrap(), v1);
+    assert!(matches!(
+        RepositoryServer::start(
+            Repository::init(tmp.join("x")).unwrap(),
+            "127.0.0.1:0",
+            Some("has space".into())
+        ),
+        Err(Error::InvalidArgument(_))
+    ));
+    server.stop();
+}
+
+#[test]
+fn concurrent_clients_never_lose_updates() {
+    let tmp = TempDir::new();
+    let (server, remote, _) = serve(&tmp, Some("k"));
+    std::thread::scope(|scope| {
+        for t in 0..4 {
+            let remote = remote.clone();
+            let dir = tmp.join(&format!("client{t}"));
+            scope.spawn(move || {
+                let local = Repository::clone_from(&remote, dir).unwrap();
+                for i in 0..5 {
+                    loop {
+                        local.pull(&remote, "main").ok();
+                        let tip = local.fetch(&remote, "main").unwrap();
+                        let current = local.get_ref("main").unwrap();
+                        let mut w = local.load(tip).unwrap().branch();
+                        w.add_node(&format!("t{t}-{i}")).unwrap();
+                        let id = local.store(&w.commit(&format!("t{t} i{i}"))).unwrap();
+                        local.update_ref("main", Some(id), current).unwrap();
+                        match local.push(&remote, "main") {
+                            Ok(_) => break,
+                            // A push that lost the race is told so; never a ref conflict.
+                            Err(Error::NotFastForward { .. }) => continue,
+                            Err(e) => panic!("push failed: {e}"),
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let check = Repository::clone_from(&remote, tmp.join("check")).unwrap();
+    let s = check.checkout("main").unwrap();
+    assert_eq!(s.node_count(), 2 + 20, "every client's five nodes arrived");
+    assert_eq!(s.history().len(), 21);
+    server.stop();
+}
+
+#[test]
+fn racing_pushes_fail_as_not_fast_forward() {
+    const RACERS: usize = 8;
+    const ROUNDS: usize = 16;
+    let tmp = TempDir::new();
+    let (server, remote, _) = serve(&tmp, None);
+    let barrier = std::sync::Barrier::new(RACERS);
+    let outcomes: Vec<Vec<Result<CommitId, Error>>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..RACERS)
+            .map(|t| {
+                let (remote, barrier) = (remote.clone(), &barrier);
+                let dir = tmp.join(&format!("racer{t}"));
+                scope.spawn(move || {
+                    let local = Repository::clone_from(&remote, dir).unwrap();
+                    let mut outcomes = Vec::new();
+                    for round in 0..ROUNDS {
+                        // Every racer builds on the tip the previous round left.
+                        barrier.wait();
+                        let tip = local.fetch(&remote, "main").unwrap();
+                        let current = local.get_ref("main").unwrap();
+                        let mut w = local.load(tip).unwrap().branch();
+                        w.add_node(&format!("r{round}-t{t}")).unwrap();
+                        let id = local.store(&w.commit("child")).unwrap();
+                        local.update_ref("main", Some(id), current).unwrap();
+                        barrier.wait();
+                        outcomes.push(local.push(&remote, "main"));
+                    }
+                    outcomes
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    for round in 0..ROUNDS {
+        let results: Vec<_> = outcomes.iter().map(|o| &o[round]).collect();
+        assert_eq!(
+            results.iter().filter(|r| r.is_ok()).count(),
+            1,
+            "{results:?}"
+        );
+        for r in results.iter().filter(|r| r.is_err()) {
+            assert!(matches!(r, Err(Error::NotFastForward { .. })), "{r:?}");
+        }
+    }
+    let check = Repository::clone_from(&remote, tmp.join("check")).unwrap();
+    assert_eq!(check.checkout("main").unwrap().node_count(), 2 + ROUNDS);
+    server.stop();
+}
+
+/// Sends raw bytes to the server and returns the status and body.
+fn raw(addr: SocketAddr, request: &[u8]) -> (u16, String) {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream.write_all(request).unwrap();
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    let status = response
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0);
+    let body = response
+        .split_once("\r\n\r\n")
+        .map_or("", |(_, b)| b)
+        .to_string();
+    (status, body)
+}
+
+#[test]
+fn malformed_and_hostile_requests_are_rejected() {
+    let tmp = TempDir::new();
+    let (server, _, v1) = serve(&tmp, None);
+    let addr = server.local_addr();
+    assert_eq!(raw(addr, b"GARBAGE\r\n\r\n").0, 400);
+    assert_eq!(raw(addr, b"GET /refs HTTP/2\r\n\r\n").0, 400);
+    assert_eq!(raw(addr, b"GET /nowhere HTTP/1.1\r\n\r\n").0, 404);
+    assert_eq!(raw(addr, b"DELETE /refs/main HTTP/1.1\r\n\r\n").0, 405);
+    assert_eq!(raw(addr, b"GET /refs/../../etc HTTP/1.1\r\n\r\n").0, 400);
+    assert_eq!(raw(addr, b"GET /objects/zz HTTP/1.1\r\n\r\n").0, 400);
+    let fake = CommitId::from_str(&"ab".repeat(32)).unwrap();
+    let too_large = format!("PUT /objects/{fake} HTTP/1.1\r\nContent-Length: 99999999999\r\n\r\n");
+    assert_eq!(raw(addr, too_large.as_bytes()).0, 413);
+    let chunked = format!("PUT /objects/{fake} HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n");
+    assert_eq!(raw(addr, chunked.as_bytes()).0, 501);
+    let huge = format!("GET /refs HTTP/1.1\r\nX: {}\r\n\r\n", "a".repeat(20_000));
+    assert_eq!(raw(addr, huge.as_bytes()).0, 400);
+
+    // An object whose content does not hash to its ID is refused and not stored.
+    let put = format!("PUT /objects/{fake} HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello");
+    let (status, body) = raw(addr, put.as_bytes());
+    assert_eq!((status, body.lines().next()), (400, Some("InvalidFormat")));
+    assert_eq!(
+        raw(
+            addr,
+            format!("HEAD /objects/{fake} HTTP/1.1\r\n\r\n").as_bytes()
+        )
+        .0,
+        404
+    );
+
+    // A genuine object whose parent is missing is refused too: take one from another server.
+    let other_tmp = TempDir::new();
+    let other = Repository::init(other_tmp.join("o")).unwrap();
+    let mut g = Graph::directed();
+    g.add_node("z").unwrap();
+    other.publish("main", &g.commit("r"), None).unwrap();
+    let child = commit_on_main(&other, "child", |g| g.add_node("w").unwrap());
+    let other_server = RepositoryServer::start(other, "127.0.0.1:0", None).unwrap();
+    let mut stream = TcpStream::connect(other_server.local_addr()).unwrap();
+    stream
+        .write_all(format!("GET /objects/{child} HTTP/1.1\r\n\r\n").as_bytes())
+        .unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).unwrap();
+    let split = response.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    let object = &response[split..];
+    let mut put = format!(
+        "PUT /objects/{child} HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+        object.len()
+    )
+    .into_bytes();
+    put.extend_from_slice(object);
+    let (status, body) = raw(addr, &put);
+    assert_eq!((status, body.lines().next()), (404, Some("CommitNotFound")));
+
+    // A ref cannot point at a commit the server does not store.
+    let post = format!("POST /refs/main HTTP/1.1\r\nContent-Length: 64\r\n\r\n{child}");
+    assert_eq!(raw(addr, post.as_bytes()).0, 404);
+    let (status, body) = raw(addr, b"GET /refs/main HTTP/1.1\r\n\r\n");
+    assert_eq!((status, body.trim()), (200, v1.to_string().as_str()));
+    other_server.stop();
+    server.stop();
+}
+
+#[test]
+#[ignore = "measurement: cargo test --release --test remote -- --ignored --nocapture"]
+fn replication_throughput() {
+    let tmp = TempDir::new();
+    let origin = Repository::init(tmp.join("origin")).unwrap();
+    let mut g = Graph::directed();
+    g.add_node("n0").unwrap();
+    let mut snap = g.commit("c0");
+    for i in 1..1000 {
+        let mut w = snap.branch();
+        w.add_node(&format!("n{i}")).unwrap();
+        w.add_edge(&format!("n{}", i - 1), &format!("n{i}"), i)
+            .unwrap();
+        snap = w.commit(&format!("c{i}"));
+    }
+    origin.publish("main", &snap, None).unwrap();
+    let target = Repository::init(tmp.join("target")).unwrap();
+    let server = RepositoryServer::start(target, "127.0.0.1:0", Some("k".into())).unwrap();
+    let remote = RemoteRepository::new(&server.url())
+        .unwrap()
+        .with_token("k")
+        .unwrap();
+    let start = std::time::Instant::now();
+    origin.push(&remote, "main").unwrap();
+    let push = start.elapsed();
+    let start = std::time::Instant::now();
+    let copy = Repository::clone_from(&remote, tmp.join("copy")).unwrap();
+    let clone = start.elapsed();
+    assert_eq!(copy.checkout("main").unwrap().node_count(), 1000);
+    println!("1000 commits over loopback: push {push:?}, clone {clone:?}");
+    let start = std::time::Instant::now();
+    let local = Repository::init(tmp.join("local")).unwrap();
+    origin.push(&local, "main").unwrap();
+    println!(
+        "1000 commits between directories: push {:?}",
+        start.elapsed()
+    );
+    let next = commit_on_main(&origin, "one more", |g| g.add_node("extra").unwrap());
+    let start = std::time::Instant::now();
+    assert_eq!(origin.push(&remote, "main").unwrap(), next);
+    println!("1 new commit on top of 1000: push {:?}", start.elapsed());
+    let start = std::time::Instant::now();
+    assert_eq!(copy.pull(&remote, "main").unwrap(), next);
+    println!("1 new commit on top of 1000: pull {:?}", start.elapsed());
+    let start = std::time::Instant::now();
+    origin.push(&remote, "main").unwrap();
+    println!("nothing new: push {:?}", start.elapsed());
+    server.stop();
+}
+
+#[test]
+fn a_stopped_server_refuses_connections() {
+    let tmp = TempDir::new();
+    let (server, remote, _) = serve(&tmp, None);
+    let url = server.url();
+    server.stop();
+    let local = Repository::init(tmp.join("local")).unwrap();
+    let remote = remote.with_timeout(std::time::Duration::from_secs(2));
+    assert!(matches!(local.fetch(&remote, "main"), Err(Error::Io { path, .. }) if path == url));
+}
+
+/// Reads one CRLF-terminated line from a raw connection.
+fn line(stream: &mut TcpStream) -> String {
+    let mut out = Vec::new();
+    let mut byte = [0u8; 1];
+    while stream.read(&mut byte).unwrap() == 1 {
+        out.push(byte[0]);
+        if out.ends_with(b"\r\n") {
+            break;
+        }
+    }
+    String::from_utf8(out).unwrap()
+}
+
+/// A scripted server for `connections` connections; the handle returns what `script` returns.
+fn mock<F>(connections: usize, script: F) -> (String, std::thread::JoinHandle<Vec<String>>)
+where
+    F: Fn(usize, &mut TcpStream) -> String + Send + 'static,
+{
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let handle = std::thread::spawn(move || {
+        (0..connections)
+            .map(|i| script(i, &mut listener.accept().unwrap().0))
+            .collect()
+    });
+    (url, handle)
+}
+
+/// Reads a request's line and headers from a raw connection.
+fn head_of(stream: &mut TcpStream) -> String {
+    let mut head = String::new();
+    loop {
+        let l = line(stream);
+        head.push_str(&l);
+        if l == "\r\n" || l.is_empty() {
+            return head;
+        }
+    }
+}
+
+fn reply(stream: &mut TcpStream, status: &str, body: &str) {
+    let text = format!(
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(text.as_bytes()).unwrap();
+}
+
+/// Reads the body announced by `head`'s `Content-Length`.
+fn drain_body(stream: &mut TcpStream, head: &str) -> Vec<u8> {
+    let length = head
+        .lines()
+        .find_map(|l| l.strip_prefix("Content-Length: "))
+        .map_or(0, |n| n.trim().parse().unwrap());
+    let mut body = vec![0u8; length];
+    stream.read_exact(&mut body).unwrap();
+    body
+}
+
+#[test]
+fn batch_requests_are_bounded_and_checked() {
+    let tmp = TempDir::new();
+    let (server, _, v1) = serve(&tmp, None);
+    let addr = server.local_addr();
+    let get = |path: String| raw(addr, format!("GET {path} HTTP/1.1\r\n\r\n").as_bytes());
+    let (status, body) = get(format!("/chain/{v1}/16"));
+    assert_eq!((status, body.as_str()), (200, format!("{v1}\n").as_str()));
+    for bad in ["0", "4097", "x", ""] {
+        assert_eq!(get(format!("/chain/{v1}/{bad}")).0, 400, "{bad:?}");
+    }
+    assert_eq!(get(format!("/chain/{v1}")).0, 400);
+    let unknown = "12".repeat(32);
+    assert_eq!(get(format!("/chain/{unknown}/4")).0, 404);
+
+    let post = |path: &str, body: &[u8]| {
+        let mut request = format!(
+            "POST {path} HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        request.extend_from_slice(body);
+        raw(addr, &request)
+    };
+    let (status, body) = post("/objects/has", format!("{v1}\n{unknown}\n").as_bytes());
+    assert_eq!((status, body.as_str()), (200, "10\n"));
+    let too_many = format!("{v1}\n").repeat(4097);
+    assert_eq!(post("/objects/has", too_many.as_bytes()).0, 413);
+    let (status, body) = post("/objects/batch", b"not-an-id\n");
+    assert_eq!(
+        (status, body.lines().next()),
+        (400, Some("InvalidArgument"))
+    );
+    let (status, body) = post("/objects/batch", format!("{unknown}\n").as_bytes());
+    assert_eq!((status, body.lines().next()), (404, Some("CommitNotFound")));
+    let (status, body) = post("/objects", &[1, 2, 3]);
+    assert_eq!((status, body.lines().next()), (400, Some("InvalidFormat")));
+    assert_eq!(raw(addr, b"GET /objects/batch HTTP/1.1\r\n\r\n").0, 405);
+    server.stop();
+}
+
+#[test]
+fn a_dishonest_history_listing_is_detected() {
+    let tmp = TempDir::new();
+    let origin = Repository::init(tmp.join("origin")).unwrap();
+    let root = origin.publish("main", &base(), None).unwrap().commit_id();
+    let local = Repository::clone_from(&origin, tmp.join("local")).unwrap();
+    commit_on_main(&origin, "middle", |g| g.add_node("m").unwrap());
+    let tip = commit_on_main(&origin, "tip", |g| g.add_node("t").unwrap());
+    let tip_bytes = origin.remote_read(&[tip]).unwrap().remove(0);
+    // The server claims that `tip`'s parent is `root`, which the client already has.
+    let (url, done) = mock(3, move |i, s| {
+        let head = head_of(s);
+        drain_body(s, &head);
+        match i {
+            0 => reply(s, "200 OK", &format!("{tip}\n")),
+            1 => reply(s, "200 OK", &format!("{tip}\n{root}\n")),
+            _ => {
+                let mut frame = (tip_bytes.len() as u64).to_le_bytes().to_vec();
+                frame.extend_from_slice(&tip_bytes);
+                let mut text = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    frame.len()
+                )
+                .into_bytes();
+                text.extend_from_slice(&frame);
+                s.write_all(&text).unwrap();
+            }
+        }
+        head.lines().next().unwrap().to_string()
+    });
+    let remote = RemoteRepository::new(&url).unwrap();
+    match local.fetch(&remote, "main") {
+        Err(Error::InvalidFormat(m)) => assert!(m.contains("does not continue"), "{m}"),
+        other => panic!("expected the lie to be caught, got {other:?}"),
+    }
+    let requests = done.join().unwrap();
+    assert!(requests[1].starts_with("GET /chain/"), "{requests:?}");
+    assert!(!local.contains(tip), "nothing was stored");
+}
+
+#[test]
+fn clients_handle_early_answers_silent_servers_and_busy_servers() {
+    let id = CommitId::from_str(&"ef".repeat(32)).unwrap();
+    let big = vec![(id, vec![7u8; 2 << 20])];
+
+    // A final answer to `Expect: 100-continue`: the body is never sent.
+    let (url, done) = mock(1, |_, s| {
+        let head = head_of(s);
+        reply(s, "413 Content Too Large", "TooLarge\ntoo big\n");
+        s.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut rest = Vec::new();
+        s.read_to_end(&mut rest).unwrap();
+        format!("{head}{}", rest.len())
+    });
+    let err = RemoteRepository::new(&url)
+        .unwrap()
+        .remote_write(&big)
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::Io { message, .. } if message == "HTTP 413: TooLarge: too big"),
+        "{err:?}"
+    );
+    let seen = done.join().unwrap().remove(0);
+    assert!(seen.contains("Expect: 100-continue\r\n"), "{seen}");
+    assert!(
+        seen.ends_with("\r\n\r\n0"),
+        "no body bytes were sent: {seen}"
+    );
+
+    // A server that ignores `Expect` gets the body after a short wait.
+    let (url, done) = mock(1, |_, s| {
+        let head = head_of(s);
+        let body = drain_body(s, &head);
+        reply(s, "201 Created", "");
+        format!("{head}{}", body[40..].iter().all(|&b| b == 7))
+    });
+    RemoteRepository::new(&url)
+        .unwrap()
+        .remote_write(&big)
+        .unwrap();
+    assert!(done.join().unwrap()[0].ends_with("true"));
+
+    // `503 Busy` is retried; other errors are not.
+    let (url, done) = mock(3, move |i, s| {
+        head_of(s);
+        if i < 2 {
+            reply(s, "503 Service Unavailable", "Busy\ntoo many connections");
+        } else {
+            reply(s, "200 OK", &format!("{id}\n"));
+        }
+        String::new()
+    });
+    let remote = RemoteRepository::new(&url).unwrap();
+    assert_eq!(remote.remote_ref("main").unwrap(), Some(id));
+    done.join().unwrap();
+    let (url, done) = mock(1, |_, s| {
+        head_of(s);
+        reply(
+            s,
+            "503 Service Unavailable",
+            "Locked\nthe ref is locked by another writer",
+        );
+        String::new()
+    });
+    let remote = RemoteRepository::new(&url).unwrap();
+    assert!(matches!(remote.remote_ref("main"), Err(Error::Locked(_))));
+    done.join().unwrap();
+}
+
+#[test]
+fn bodies_are_checked_before_they_are_read() {
+    let tmp = TempDir::new();
+    let (server, _, _) = serve(&tmp, Some("k"));
+    let addr = server.local_addr();
+    let id = "cd".repeat(32);
+    // Without the token, a large upload is refused before its body is sent (or read).
+    let head = format!("PUT /objects/{id} HTTP/1.1\r\nContent-Length: 1000000\r\n\r\n");
+    let (status, body) = raw(addr, head.as_bytes());
+    assert_eq!((status, body.lines().next()), (401, Some("Unauthorized")));
+    // Bodies other than objects are capped at 1 KiB.
+    let head = "GET /refs HTTP/1.1\r\nAuthorization: Bearer k\r\nContent-Length: 5000\r\n\r\n";
+    assert_eq!(raw(addr, head.as_bytes()).0, 413);
+    // Paths are checked first too, and 405 lists the allowed methods.
+    let (status, _) = raw(
+        addr,
+        b"PUT /refs/main HTTP/1.1\r\nAuthorization: Bearer k\r\nContent-Length: 64\r\n\r\n",
+    );
+    assert_eq!(status, 405);
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .write_all(b"DELETE /refs HTTP/1.1\r\nAuthorization: Bearer k\r\n\r\n")
+        .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    assert!(response.contains("\r\nAllow: GET\r\n"), "{response}");
+
+    // `Expect: 100-continue`: the server says go ahead, then judges the body.
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .write_all(
+            format!(
+                "PUT /objects/{id} HTTP/1.1\r\nAuthorization: Bearer k\r\n\
+                 Expect: 100-continue\r\nContent-Length: 5\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    assert_eq!(line(&mut stream), "HTTP/1.1 100 Continue\r\n");
+    assert_eq!(line(&mut stream), "\r\n");
+    stream.write_all(b"hello").unwrap();
+    assert!(line(&mut stream).starts_with("HTTP/1.1 400 "));
+    // With a wrong token the final answer comes instead of `100 Continue`.
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .write_all(
+            format!(
+                "PUT /objects/{id} HTTP/1.1\r\nAuthorization: Bearer x\r\n\
+                 Expect: 100-continue\r\nContent-Length: 5\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    assert!(line(&mut stream).starts_with("HTTP/1.1 401 "));
+    server.stop();
+}
+
+#[test]
+fn large_objects_travel_after_the_server_agrees() {
+    let tmp = TempDir::new();
+    let origin = Repository::init(tmp.join("origin")).unwrap();
+    let mut g = Graph::directed();
+    for i in 0..60_000 {
+        g.add_node(&format!("a-rather-long-node-name-{i:06}"))
+            .unwrap();
+    }
+    let big = origin.publish("main", &g.commit("big"), None).unwrap();
+    let path = tmp
+        .join("origin")
+        .join("objects")
+        .join(&big.commit_id().to_string()[..2])
+        .join(&big.commit_id().to_string()[2..]);
+    let size = std::fs::metadata(path).unwrap().len();
+    assert!(
+        size >= 1 << 20,
+        "the object should need 100-continue: {size} bytes"
+    );
+
+    let target = Repository::init(tmp.join("target")).unwrap();
+    let server = RepositoryServer::start(target, "127.0.0.1:0", Some("k".into())).unwrap();
+    let remote = RemoteRepository::new(&server.url())
+        .unwrap()
+        .with_token("k")
+        .unwrap();
+    assert_eq!(origin.push(&remote, "main").unwrap(), big.commit_id());
+    let wrong = RemoteRepository::new(&server.url())
+        .unwrap()
+        .with_token("nope")
+        .unwrap();
+    let next = commit_on_main(&origin, "next", |g| {
+        for i in 0..60_000 {
+            g.add_node(&format!("another-rather-long-node-{i:06}"))
+                .unwrap();
+        }
+    });
+    match origin.push(&wrong, "main") {
+        Err(Error::Io { message, .. }) => assert!(message.contains("token"), "{message}"),
+        other => panic!("expected an authorization failure, got {other:?}"),
+    }
+    assert_eq!(origin.push(&remote, "main").unwrap(), next);
+    let copy = Repository::clone_from(&remote, tmp.join("copy")).unwrap();
+    assert_eq!(copy.checkout("main").unwrap().node_count(), 120_000);
+    server.stop();
+}

@@ -127,8 +127,21 @@ lists the remaining limits and their reasons.
   speedups on a 1,000,000-node, 5,000,000-arc graph and no gain on small graphs.
 - Rust: `algorithms::compressed_adjacency(&snapshot)` (`CompressedAdjacency`) exposes the
   cached CSR arrays the library runs on (IDs, offsets, targets, weights, incoming rows).
+- **Replication between machines over HTTP** ([semantics](docs/semantics.md#replication-over-http),
+  [protocol](docs/format.md#replication-protocol); [decision 58](docs/decisions.md)):
+  `Repository.serve(host, port, *, token)` (Rust `RepositoryServer::start`) serves a repository
+  from background threads, and `RemoteRepository(url, *, token, timeout)` is accepted by
+  `push`, `fetch`, `pull` and the new `Repository.clone_from(remote, path)` in place of a local
+  repository (Rust: the sealed `Remote` trait). Transfers verify every object against its ID and
+  against the listed history, list histories in pages and copy objects in batches (pushing 1,000
+  commits over the loopback costs about as much as between two directories, 1.3 s; a request per
+  commit was 3.9 times slower); the server checks a bearer token before reading any body and
+  bounds connections, headers, lists and uploads. Concurrent pushes to one ref (threads,
+  processes and remote clients together) never lose a commit. Uses only the standard library.
+  `python -m chronograph serve PATH` runs a server from the shell (token from
+  `CHRONOGRAPH_TOKEN`).
 - Sixteen more mutation controls (35 in total) for the new features, three of them in the
-  WebAssembly protocol.
+  WebAssembly protocol, and four more (39) for replication over HTTP.
 
 ### Changed
 
@@ -140,6 +153,11 @@ lists the remaining limits and their reasons.
 - Python: `Diff(...)` accepts `node_attr_changes` and `edge_attr_changes`, its pickled form has
   seven lists, and `repr` lists the two new counts. `Conflict.base`, `ours` and `theirs` are typed
   `AttrValue | None` (they hold weights for edge conflicts as before).
+- Rust: `Repository::push`, `fetch` and `pull` take any `R: Remote + ?Sized` (calls with a
+  `&Repository` compile unchanged). `Repository::is_ancestor` reads object headers only.
+- A push whose fast-forward races with another writer re-checks against the new tip and reports
+  `NotFastForward` (it could fail with `RefConflict` before); pushing a ref that already points
+  at the commit writes nothing.
 
 ## 0.3.0 — unreleased
 

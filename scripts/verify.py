@@ -579,6 +579,7 @@ def check_wheel(wheel: Path, family: str = "abi3") -> tuple[bool, str]:
         problems.append(f"wheel tag is not {wheel_tag(family)!r}")
     required = [
         "chronograph/__init__.py",
+        "chronograph/__main__.py",
         "chronograph/_errors.py",
         "chronograph/_interop.py",
         "chronograph/_native.pyi",

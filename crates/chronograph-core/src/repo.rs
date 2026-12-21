@@ -41,7 +41,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -75,6 +75,10 @@ impl CommitId {
     /// The 32 bytes of the SHA-256 digest.
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
+    }
+
+    pub(crate) fn from_digest(bytes: [u8; 32]) -> CommitId {
+        CommitId(bytes)
     }
 }
 
@@ -487,7 +491,7 @@ const RESERVED: [&str; 22] = [
     "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
 ];
 
-fn check_ref_name(name: &str) -> Result<()> {
+pub(crate) fn check_ref_name(name: &str) -> Result<()> {
     let segment_ok = |s: &str| {
         let stem = s.split('.').next().unwrap_or(s).to_ascii_lowercase();
         !s.is_empty()
@@ -618,6 +622,56 @@ impl Repository {
         }
         let object = decode_object(&bytes)?;
         Ok((bytes, object))
+    }
+
+    /// The parent of stored commit `id`, read from the object's header alone (objects are
+    /// checked when they are stored, and again whenever they are read in full).
+    fn parent_of(&self, id: CommitId) -> Result<Option<CommitId>> {
+        let path = self.object_path(id);
+        let mut header = [0u8; 43];
+        let mut attempts = 0;
+        let read = loop {
+            let result = fs::File::open(&path).and_then(|mut file| {
+                let mut filled = 0;
+                while filled < header.len() {
+                    match file.read(&mut header[filled..])? {
+                        0 => break,
+                        n => filled += n,
+                    }
+                }
+                Ok(filled)
+            });
+            match result {
+                Err(e) if transient(&e) && attempts < 200 => {
+                    attempts += 1;
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                other => break other,
+            }
+        };
+        let filled = match read {
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(Error::CommitNotFound(id.to_string()));
+            }
+            Err(e) => return Err(io_error(&path, e)),
+        };
+        let corrupted = || invalid(format!("commit object {id} is corrupted (bad header)"));
+        if filled < 11
+            || &header[..8] != OBJECT_MAGIC
+            || u16::from_le_bytes([header[8], header[9]]) != OBJECT_FORMAT
+        {
+            return Err(corrupted());
+        }
+        match header[10] {
+            KIND_ROOT => Ok(None),
+            KIND_CHANGE if filled == header.len() => {
+                let mut parent = [0u8; 32];
+                parent.copy_from_slice(&header[11..]);
+                Ok(Some(CommitId(parent)))
+            }
+            _ => Err(corrupted()),
+        }
     }
 
     fn write_object(&self, id: CommitId, bytes: &[u8]) -> Result<()> {
@@ -765,7 +819,7 @@ impl Repository {
     }
 
     /// Whether commit `ancestor` is `descendant` or one of its ancestors (both stored).
-    /// `O(depth)` object reads.
+    /// `O(depth)` reads of object headers.
     pub fn is_ancestor(&self, ancestor: CommitId, descendant: CommitId) -> Result<bool> {
         if !self.contains(ancestor) {
             return Err(Error::CommitNotFound(ancestor.to_string()));
@@ -775,7 +829,7 @@ impl Repository {
             if c == ancestor {
                 return Ok(true);
             }
-            cur = self.read_object(c)?.1.parent;
+            cur = self.parent_of(c)?;
         }
         Ok(false)
     }
@@ -994,69 +1048,82 @@ impl Repository {
         Err(last.expect("at least one attempt failed").into())
     }
 
-    /// Copies the commits of `id`'s history that `to` lacks (ancestors first).
-    fn copy_history(&self, to: &Repository, id: CommitId) -> Result<()> {
-        let mut missing = Vec::new();
-        let mut cur = Some(id);
-        while let Some(c) = cur {
-            if to.contains(c) {
-                break;
-            }
-            let (bytes, object) = self.read_object(c)?;
-            cur = object.parent;
-            missing.push((c, bytes));
+    /// Stores a commit object received from elsewhere after checking it: its content must hash
+    /// to `id`, decode as a commit object, and its parent (whose presence implies the whole
+    /// history's) must already be stored. Storing a present object again is a no-op.
+    pub(crate) fn receive_object(&self, id: CommitId, bytes: &[u8]) -> Result<()> {
+        if self.contains(id) {
+            return Ok(());
         }
-        for (c, bytes) in missing.into_iter().rev() {
-            to.write_object(c, &bytes)?;
+        if let Some(parent) = verify_object(id, bytes)?
+            && !self.contains(parent)
+        {
+            return Err(Error::CommitNotFound(parent.to_string()));
         }
-        Ok(())
+        self.write_object(id, bytes)
+    }
+
+    /// The stored bytes of commit object `id`, checked against the ID.
+    pub(crate) fn object_bytes(&self, id: CommitId) -> Result<Vec<u8>> {
+        Ok(self.read_object(id)?.0)
     }
 
     /// Moves ref `name` of `repo` to `id` if that is a fast-forward (the ref is absent or `id`
-    /// descends from it).
-    fn fast_forward(repo: &Repository, name: &str, id: CommitId) -> Result<CommitId> {
-        let current = repo.get_ref(name)?;
-        if let Some(c) = current
-            && c != id
-            && !repo.is_ancestor(c, id)?
-        {
-            return Err(Error::NotFastForward {
-                name: name.into(),
-                current: c.to_string(),
-                new: id.to_string(),
-            });
+    /// descends from it). If another writer moves the ref meanwhile, the check is repeated
+    /// against the new tip, so concurrent pushes see `NotFastForward`, never a conflict.
+    pub(crate) fn fast_forward(repo: &Repository, name: &str, id: CommitId) -> Result<CommitId> {
+        let mut last = None;
+        for _ in 0..PUBLISH_ATTEMPTS {
+            let current = repo.get_ref(name)?;
+            if current == Some(id) {
+                return Ok(id);
+            }
+            if let Some(c) = current
+                && !repo.is_ancestor(c, id)?
+            {
+                return Err(Error::NotFastForward {
+                    name: name.into(),
+                    current: c.to_string(),
+                    new: id.to_string(),
+                });
+            }
+            match repo.update_ref(name, Some(id), current) {
+                Ok(()) => return Ok(id),
+                Err(e @ Error::RefConflict { .. }) => last = Some(e),
+                Err(e) => return Err(e),
+            }
         }
-        repo.update_ref(name, Some(id), current)?;
-        Ok(id)
+        Err(last.expect("at least one attempt failed"))
     }
 
-    /// Sends ref `name` to `remote`: copies the missing commits, then fast-forwards the remote
+    /// Sends ref `name` to `remote` (another repository, or one served over HTTP: see
+    /// [`crate::RemoteRepository`]): copies the missing commits, then fast-forwards the remote
     /// ref. `NotFastForward` if the remote moved to a commit the local one does not descend
     /// from: fetch, then either merge the local work into the remote tip
     /// (`merge(&remote_tip, &local, ..)`, whose only parent is the remote tip) or rebase it onto
     /// the remote tip, publish the result and push again. Returns the commit pushed.
-    pub fn push(&self, remote: &Repository, name: &str) -> Result<CommitId> {
+    pub fn push<R: Remote + ?Sized>(&self, remote: &R, name: &str) -> Result<CommitId> {
         let id = self
             .get_ref(name)?
             .ok_or_else(|| Error::RefNotFound(name.into()))?;
-        self.copy_history(remote, id)?;
-        Repository::fast_forward(remote, name, id)
+        transfer(self, remote, id)?;
+        remote.remote_fast_forward(name, id)
     }
 
     /// Copies the commits of `remote`'s ref `name` that this repository lacks, without moving
     /// any local ref; returns the remote commit.
-    pub fn fetch(&self, remote: &Repository, name: &str) -> Result<CommitId> {
+    pub fn fetch<R: Remote + ?Sized>(&self, remote: &R, name: &str) -> Result<CommitId> {
         let id = remote
-            .get_ref(name)?
+            .remote_ref(name)?
             .ok_or_else(|| Error::RefNotFound(name.into()))?;
-        remote.copy_history(self, id)?;
+        transfer(remote, self, id)?;
         Ok(id)
     }
 
     /// [`Repository::fetch`], then fast-forwards the local ref to the remote commit
     /// (`NotFastForward` if the histories diverged: load the fetched commit, merge the local
     /// work into it or rebase onto it, and publish).
-    pub fn pull(&self, remote: &Repository, name: &str) -> Result<CommitId> {
+    pub fn pull<R: Remote + ?Sized>(&self, remote: &R, name: &str) -> Result<CommitId> {
         let id = self.fetch(remote, name)?;
         Repository::fast_forward(self, name, id)
     }
@@ -1064,11 +1131,188 @@ impl Repository {
     /// Creates (or opens) the repository at `path` and copies every ref with its history into
     /// it (fast-forward only).
     pub fn clone_to(&self, path: impl AsRef<Path>) -> Result<Repository> {
+        Repository::clone_from(self, path)
+    }
+
+    /// Creates (or opens) the repository at `path` and copies every ref of `remote` with its
+    /// history into it (fast-forward only) — for example from a [`crate::RemoteRepository`].
+    pub fn clone_from<R: Remote + ?Sized>(
+        remote: &R,
+        path: impl AsRef<Path>,
+    ) -> Result<Repository> {
         let dest = Repository::init(path)?;
-        for (name, id) in self.refs()? {
-            self.copy_history(&dest, id)?;
+        for (name, id) in remote.remote_refs()? {
+            transfer(remote, &dest, id)?;
             Repository::fast_forward(&dest, &name, id)?;
         }
         Ok(dest)
+    }
+}
+
+/// Checks that `bytes` is a well-formed commit object whose ID is `id`; returns its parent.
+pub(crate) fn verify_object(id: CommitId, bytes: &[u8]) -> Result<Option<CommitId>> {
+    if sha256(bytes) != id.0 {
+        return Err(invalid(format!(
+            "commit object {id} is corrupted (its content does not match its ID)"
+        )));
+    }
+    Ok(decode_object(bytes)?.parent)
+}
+
+/// Commit IDs per request of the replication protocol (chain pages, presence checks, reads).
+pub(crate) const MAX_BATCH: usize = 4096;
+/// Object bytes per batch read or write (a single larger object travels alone).
+pub(crate) const BATCH_BYTES: usize = 64 << 20;
+/// Size of the first chain page [`transfer`] asks for; later pages double up to [`MAX_BATCH`].
+const FIRST_PAGE: usize = 16;
+
+/// Copies the commits of `id`'s history that `to` lacks from `from`, ancestors first, so that
+/// `to` never holds a commit without its history. Finds them by listing `from`'s history in
+/// pages of growing size and asking `to` which it stores (stopping at the first one it has: its
+/// history is there too), then copies them in batches. Every object is checked against its ID
+/// and against the history listed.
+fn transfer<A: Remote + ?Sized, B: Remote + ?Sized>(from: &A, to: &B, id: CommitId) -> Result<()> {
+    let mut missing = Vec::new();
+    // The newest commit of the history that `to` stores (`None`: none of it).
+    let mut base = None;
+    let mut next = Some(id);
+    let mut page = FIRST_PAGE;
+    'walk: while let Some(start) = next {
+        let (chain, after) = from.remote_chain(start, page)?;
+        if chain.first() != Some(&start) || chain.len() > page {
+            return Err(invalid(format!(
+                "the history of {start} was listed incorrectly"
+            )));
+        }
+        let present = to.remote_has(&chain)?;
+        if present.len() != chain.len() {
+            return Err(invalid(
+                "the presence check answered for the wrong number of commits",
+            ));
+        }
+        for (c, there) in chain.into_iter().zip(present) {
+            if there {
+                base = Some(c);
+                break 'walk;
+            }
+            missing.push(c);
+        }
+        next = after;
+        page = (page * 2).min(MAX_BATCH);
+    }
+    missing.reverse();
+    let mut done = 0;
+    while done < missing.len() {
+        let wanted = &missing[done..missing.len().min(done + MAX_BATCH)];
+        let objects = from.remote_read(wanted)?;
+        if objects.is_empty() || objects.len() > wanted.len() {
+            return Err(invalid("a batch read returned the wrong number of objects"));
+        }
+        let mut batch = Vec::with_capacity(objects.len());
+        for (bytes, &c) in objects.into_iter().zip(wanted) {
+            let parent = verify_object(c, &bytes)?;
+            let expected = match done + batch.len() {
+                0 => base,
+                k => Some(missing[k - 1]),
+            };
+            if parent != expected {
+                return Err(invalid(format!(
+                    "commit {c} does not continue the history listed"
+                )));
+            }
+            batch.push((c, bytes));
+        }
+        to.remote_write(&batch)?;
+        done += batch.len();
+    }
+    Ok(())
+}
+
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for super::Repository {}
+    impl Sealed for crate::remote::RemoteRepository {}
+}
+
+/// The other side of [`Repository::push`], [`Repository::fetch`], [`Repository::pull`] and
+/// [`Repository::clone_from`]: another [`Repository`] or a [`crate::RemoteRepository`] reached
+/// over HTTP. Sealed: the methods are the replication protocol, not an extension point.
+pub trait Remote: sealed::Sealed {
+    /// `id` and up to `limit - 1` of its ancestors, newest first, and the parent of the last
+    /// one listed (`None` once the root is listed).
+    #[doc(hidden)]
+    fn remote_chain(&self, id: CommitId, limit: usize)
+    -> Result<(Vec<CommitId>, Option<CommitId>)>;
+    /// For each of `ids`, whether it is stored.
+    #[doc(hidden)]
+    fn remote_has(&self, ids: &[CommitId]) -> Result<Vec<bool>>;
+    /// The objects of `ids`, in order: all of them, or a nonempty prefix when they exceed the
+    /// batch size.
+    #[doc(hidden)]
+    fn remote_read(&self, ids: &[CommitId]) -> Result<Vec<Vec<u8>>>;
+    /// Stores `objects` in order; each one's parent is stored or earlier in the list.
+    #[doc(hidden)]
+    fn remote_write(&self, objects: &[(CommitId, Vec<u8>)]) -> Result<()>;
+    #[doc(hidden)]
+    fn remote_ref(&self, name: &str) -> Result<Option<CommitId>>;
+    #[doc(hidden)]
+    fn remote_refs(&self) -> Result<Vec<(String, CommitId)>>;
+    #[doc(hidden)]
+    fn remote_fast_forward(&self, name: &str, id: CommitId) -> Result<CommitId>;
+}
+
+impl Remote for Repository {
+    fn remote_chain(
+        &self,
+        id: CommitId,
+        limit: usize,
+    ) -> Result<(Vec<CommitId>, Option<CommitId>)> {
+        let mut chain = Vec::new();
+        let mut cur = Some(id);
+        while let Some(c) = cur {
+            if chain.len() == limit.max(1) {
+                break;
+            }
+            cur = self.parent_of(c)?;
+            chain.push(c);
+        }
+        Ok((chain, cur))
+    }
+
+    fn remote_has(&self, ids: &[CommitId]) -> Result<Vec<bool>> {
+        Ok(ids.iter().map(|&id| self.contains(id)).collect())
+    }
+
+    fn remote_read(&self, ids: &[CommitId]) -> Result<Vec<Vec<u8>>> {
+        let mut out = Vec::new();
+        let mut size = 0;
+        for &id in ids {
+            if !out.is_empty() && size >= BATCH_BYTES {
+                break;
+            }
+            let bytes = self.object_bytes(id)?;
+            size += bytes.len();
+            out.push(bytes);
+        }
+        Ok(out)
+    }
+
+    fn remote_write(&self, objects: &[(CommitId, Vec<u8>)]) -> Result<()> {
+        for (id, bytes) in objects {
+            self.receive_object(*id, bytes)?;
+        }
+        Ok(())
+    }
+
+    fn remote_ref(&self, name: &str) -> Result<Option<CommitId>> {
+        self.get_ref(name)
+    }
+
+    fn remote_refs(&self) -> Result<Vec<(String, CommitId)>> {
+        self.refs()
+    }
+
+    fn remote_fast_forward(&self, name: &str, id: CommitId) -> Result<CommitId> {
+        Repository::fast_forward(self, name, id)
     }
 }

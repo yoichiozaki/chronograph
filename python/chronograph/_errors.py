@@ -12,8 +12,8 @@ against the built-ins keeps working:
 * :class:`LimitExceededError` (an :class:`OverflowError`): a numeric limit would be exceeded.
 * :class:`ConvergenceError` (a :class:`RuntimeError`): an iterative algorithm did not converge.
 * :class:`RepositoryError` (an :class:`OSError`): a repository operation failed in the file
-  system; :class:`RepositoryLockedError` (also a :class:`TimeoutError`) when another writer's
-  lock was held too long.
+  system or on the network; :class:`RepositoryLockedError` (also a :class:`TimeoutError`) when
+  another writer's lock was held too long.
 
 Arguments of the wrong type raise the built-in :class:`TypeError`. A failed operation never
 changes any graph, snapshot or index.
@@ -295,8 +295,9 @@ class QuerySyntaxError(InvalidValueError):
 
 
 class RepositoryError(ChronographError, OSError):
-    """A :class:`~chronograph.Repository` operation failed in the file system, or the path is
-    not a repository. ``str(error)`` names the path and the cause."""
+    """A :class:`~chronograph.Repository` operation failed in the file system, the path is not a
+    repository, or a :class:`~chronograph.RemoteRepository` could not be used (unreachable,
+    a wrong token, an unexpected reply). ``str(error)`` names the path or URL and the cause."""
 
     def __str__(self) -> str:
         return str(self.args[0]) if self.args else ""

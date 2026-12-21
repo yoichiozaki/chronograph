@@ -73,6 +73,7 @@ mod merge;
 pub mod multi;
 mod pvec;
 pub mod query;
+mod remote;
 mod repo;
 mod rewrite;
 mod sha256;
@@ -105,7 +106,8 @@ pub use incremental::{LocalIndex, LocalStats, PageRankIndex, PageRankStats};
 pub use merge::{Conflict, merge, merge_at};
 pub use multi::{ParallelEdge, ParallelState};
 pub use query::{QueryResult, query};
-pub use repo::{CommitId, CommitInfo, Repository};
+pub use remote::{RemoteRepository, RepositoryServer};
+pub use repo::{CommitId, CommitInfo, Remote, Repository};
 pub use rewrite::{amend, rebase, revert};
 pub use sssp::{
     Direction, DistanceChange, ShortestPaths, SsspOptions, SsspStats, UpdateMode, UpdatePolicy,

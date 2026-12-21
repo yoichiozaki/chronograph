@@ -3056,7 +3056,10 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<repo::PyRepository>()?;
     m.add_class::<repo::PyTransaction>()?;
     m.add_class::<repo::PyCommitInfo>()?;
+    m.add_class::<repo::PyRemoteRepository>()?;
+    m.add_class::<repo::PyRepositoryServer>()?;
     m.add_function(wrap_pyfunction!(repo::_open_repository, m)?)?;
+    m.add_function(wrap_pyfunction!(repo::_open_remote_repository, m)?)?;
     m.add_function(wrap_pyfunction!(_query, m)?)?;
     m.add_class::<incremental::PyPageRankIndex>()?;
     m.add_class::<incremental::PyLocalIndex>()?;

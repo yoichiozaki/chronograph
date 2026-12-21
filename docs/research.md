@@ -45,7 +45,20 @@ later versions.
 | Dynamic dominators [29] | Incremental `dominator_tree` | The incremental algorithm keeps auxiliary structure (derived graph, preorder) that has no persistent design yet |
 | Distance labelings (pruned landmark labeling [30], batch-dynamic hub labels [31]) | Fast exact point-to-point queries | Preprocessing per version and label sizes that conflict with cheap branching |
 | Chunked persistent adjacency (C-trees in Aspen [32], PaC-trees [33]; containers compared by BYO [34]; RadixGraph [35]; LiveGraph [36]) | Less memory per version, faster scans | A storage-layer rewrite; the 0.2 measurements of the current buckets and radix trie are adequate for the target sizes |
-| Durable, queryable version archives (temporal graph databases such as AeonG [37]) | Persist whole lineages, not just snapshots | Lineages are process-local by design; the snapshot format stores content only |
+
+## Adopted in 0.4
+
+Earlier releases listed these as non-goals; they were scope decisions, not impossibilities, and
+0.4 adds them as opt-in features without changing the existing contracts
+([decision 42](decisions.md)).
+
+| Idea | How |
+|---|---|
+| Durable, queryable version archives (temporal graph databases such as AeonG [37]) | [Repositories](semantics.md#repositories) store whole histories as verified, content-addressed objects with stable commit IDs, shared by processes and replicated with push, fetch, pull and clone, between directories or [machines over HTTP](semantics.md#replication-over-http); [time travel](semantics.md#timestamps-and-time-travel) rebuilds any ancestor exactly |
+| Graph query languages (ISO GQL [46], SQL/PGQ [47]) | A read-only [openCypher subset](query.md) evaluated on any snapshot (so the same query on an older version is time travel) |
+| Dynamic PageRank [41, 42, 43] | `PageRankIndex` maintains PageRank by signed residual push with a proven L1 error bound, deterministically; Monte-Carlo maintenance stays rejected (randomized results) |
+| GPU back ends | [GPU kernels](gpu.md) through wgpu (Vulkan, DirectX 12, Metal) for breadth-first levels, shortest paths and components (exact) and PageRank (`f32`) |
+| Browser and JavaScript use | A dependency-free [WebAssembly build](wasm.md) and the Playground on the documentation site |
 
 ## Rejected for this library
 
@@ -53,11 +66,10 @@ later versions.
 |---|---|
 | SSSP beyond Dijkstra's sorting bound (Duan et al. [38]) and universally optimal Dijkstra (Haeupler et al. [39]) | Improve worst-case or instance-optimal heap costs; at our sizes a fresh Dijkstra is dominated by reads of persistent structures, and the incremental updates already avoid most work. Complexity and constants outweigh the gain. |
 | Almost-linear-time maximum flow [40] and incremental min-cost flow [6] | Landmark theory with impractical constants; Dinic with warm starts and cut reuse is exact and fast here. |
-| Approximate dynamic PageRank and personalized PageRank [41, 42, 43] | Approximate, so an incremental result would differ from a fresh build; PageRank is offered as a deterministic batch computation instead. |
+| Approximate dynamic PageRank and personalized PageRank by Monte-Carlo walks [41, 42, 43] | Randomized, so an incremental result would differ from run to run; the deterministic residual-push index with a proven error bound was adopted instead (above). |
 | Leiden and dynamic Louvain / Leiden community detection [44] | Heuristics whose output depends on processing order and randomization: there is no unique answer to maintain. CDLP is offered with the deterministic LDBC rule. |
 | Approximate batch-dynamic k-cores [13] | Approximate; the exact order-based maintenance was adopted instead. |
 | Homomorphic (additive) hashing for incremental digests (LtHash [45]) | Would update a digest in `O(changes)`, but a home-made additive construction is hard to audit; a standard hash over a canonical encoding, computed once per snapshot and cached, is simpler and verifiable with any SHA-256 implementation. |
-| Graph query languages (ISO GQL [46], SQL/PGQ [47]) and GPU back ends | Chronograph is an embedded computation library, not a database or accelerator; out of scope. |
 
 ## Survey notes
 

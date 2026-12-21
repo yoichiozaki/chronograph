@@ -556,6 +556,167 @@ class Replication(RepoTest):
             mine.push(origin, "missing")
 
 
+class RemoteReplication(RepoTest):
+    def test_replication_over_http(self) -> None:
+        origin = self.repo("origin")
+        g = cg.Graph()
+        g.add_nodes(["a", "b"])
+        g.add_edge("a", "b", 2)
+        base = origin.publish("main", g.commit("base"), base=None)
+        with origin.serve(token="s3cret") as server:
+            self.assertTrue(server.running)
+            self.assertTrue(server.url.startswith("http://127.0.0.1:"), server.url)
+            host, port = server.address
+            self.assertEqual((host, server.url), ("127.0.0.1", f"http://127.0.0.1:{port}"))
+            remote = cg.RemoteRepository(server.url, token="s3cret")
+            self.assertEqual(remote.refs(), origin.refs())
+            self.assertEqual(remote.get_ref("main"), base.commit_id)
+            self.assertIsNone(remote.get_ref("nope"))
+            self.assertEqual(remote.url, server.url)
+            self.assertNotIn("s3cret", repr(remote))
+            self.assertIn("running", repr(server))
+
+            clone = cg.Repository.clone_from(remote, self.root / "clone", lock_timeout=3.0)
+            self.assertEqual((clone.refs(), clone.lock_timeout), (origin.refs(), 3.0))
+            self.assertTrue(same_content(clone.checkout("main"), base))
+            other = cg.Repository.clone_from(remote, self.root / "other")
+            with clone.transaction("main", message="from clone") as w:
+                w.add_node("c")
+            pushed = clone.push(remote, "main")
+            self.assertEqual(origin.get_ref("main"), pushed)
+            with other.transaction("main", message="from other") as w:
+                w.add_node("d")
+            with self.assertRaises(cg.NotFastForwardError) as caught:
+                other.push(remote, "main")
+            self.assertEqual((caught.exception.name, caught.exception.current), ("main", pushed))
+            tip = other.load(other.fetch(remote, "main"))
+            merged = cg.merge(tip, other.checkout("main"), "merge")
+            other.publish("main", merged, base=other.get_ref("main"))
+            self.assertEqual(other.push(remote, "main"), merged.commit_id)
+            self.assertEqual(clone.pull(remote, "main"), merged.commit_id)
+            self.assertTrue(clone.checkout("main").has_node("d"))
+
+            again = pickle.loads(pickle.dumps(remote))
+            self.assertEqual((again.url, again.timeout), (remote.url, remote.timeout))
+            self.assertEqual(again.get_ref("main"), merged.commit_id)
+            for client in (cg.RemoteRepository(server.url), cg.RemoteRepository(server.url, token="wrong")):
+                with self.subTest(client=client), self.assertRaisesRegex(cg.RepositoryError, "token"):
+                    client.refs()
+        self.assertFalse(server.running)
+        self.assertIn("stopped", repr(server))
+        self.assertTrue(server.wait(timeout=0))
+        server.stop()
+        with self.assertRaises(cg.RepositoryError):
+            cg.RemoteRepository(server.url, timeout=2).refs()
+
+    def test_arguments_are_validated(self) -> None:
+        repo = self.repo()
+        for url in ["https://host", "host:1", "http://", "http://host/a b"]:
+            with self.subTest(url=url), self.assertRaises(cg.InvalidValueError):
+                cg.RemoteRepository(url)
+        with self.assertRaises(cg.InvalidValueError):
+            cg.RemoteRepository("http://host", token="has space")
+        for bad in [0.0, -1.0, float("nan"), float("inf")]:
+            with self.subTest(timeout=bad), self.assertRaises(cg.InvalidValueError):
+                cg.RemoteRepository("http://host", timeout=bad)
+        with self.assertRaisesRegex(TypeError, "Repository or a RemoteRepository, not str"):
+            repo.push("http://host", "main")  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
+            cg.Repository.clone_from(3, self.root / "x")  # type: ignore[arg-type]
+        with self.assertRaises(cg.InvalidValueError):
+            repo.serve(token="bad token")
+        with self.assertRaises(cg.RepositoryError):
+            repo.serve(host="256.0.0.1")
+        server = repo.serve()
+        try:
+            self.assertFalse(server.wait(timeout=0.05))
+            with self.assertRaises(cg.InvalidValueError):
+                server.wait(timeout=-1)
+        finally:
+            server.stop()
+        self.assertTrue(server.wait())
+
+    def test_command_line_server(self) -> None:
+        path = self.root / "served"
+        local = self.repo("local")
+        with local.transaction("main", message="hello") as g:
+            g.add_node("x")
+        command = [sys.executable, "-I", "-m", "chronograph", "serve"]
+        proc = subprocess.Popen(
+            [*command, str(path), "--init"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=dict(os.environ, CHRONOGRAPH_TOKEN="cli-token"),
+        )
+        try:
+            assert proc.stdout is not None
+            url = proc.stdout.readline().strip()
+            self.assertTrue(url.startswith("http://127.0.0.1:"), url)
+            remote = cg.RemoteRepository(url, token="cli-token")
+            self.assertEqual(local.push(remote, "main"), local.get_ref("main"))
+            with self.assertRaisesRegex(cg.RepositoryError, "token"):
+                cg.RemoteRepository(url).refs()
+        finally:
+            proc.terminate()
+            _, err = proc.communicate(timeout=60)
+        self.assertIn("a token is required", err)
+        self.assertEqual(cg.Repository(path).get_ref("main"), local.get_ref("main"))
+        missing = subprocess.run(
+            [*command, str(self.root / "missing")], capture_output=True, text=True, timeout=60, check=False
+        )
+        self.assertEqual(missing.returncode, 1, missing.stderr)
+        self.assertIn("not a chronograph repository", missing.stderr)
+        port = subprocess.run(
+            [*command, str(path), "--port", "70000"], capture_output=True, text=True, timeout=60, check=False
+        )
+        self.assertEqual(port.returncode, 2, port.stderr)
+
+    def test_processes_push_to_one_server(self) -> None:
+        origin = self.repo("origin")
+        g = cg.Graph()
+        g.add_node("root")
+        origin.publish("main", g.commit("root"), base=None)
+        script = textwrap.dedent(
+            """
+            import sys
+            import chronograph as cg
+
+            url, path, worker, rounds = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+            remote = cg.RemoteRepository(url, token="k")
+            local = cg.Repository.clone_from(remote, path)
+            for i in range(rounds):
+                while True:
+                    tip = local.load(local.fetch(remote, "main")).branch()
+                    tip.add_node(f"w{worker}-{i}")
+                    new = local.store(tip.commit(f"w{worker}-{i}"))
+                    local.update_ref("main", new, expected=local.get_ref("main"))
+                    try:
+                        local.push(remote, "main")
+                        break
+                    except cg.NotFastForwardError:
+                        continue
+            """
+        )
+        workers, rounds = 3, 5
+        with origin.serve(token="k") as server:
+            procs = [
+                subprocess.Popen(
+                    [sys.executable, "-c", script, server.url, str(self.root / f"w{w}"), str(w), str(rounds)],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                for w in range(workers)
+            ]
+            for p in procs:
+                _, err = p.communicate(timeout=300)
+                self.assertEqual(p.returncode, 0, err)
+        tip = origin.checkout("main")
+        self.assertEqual(tip.node_count, 1 + workers * rounds)
+        self.assertEqual(len(origin.log(tip.commit_id)), 1 + workers * rounds)
+
+
 class Failures(RepoTest):
     def test_corruption_is_detected(self) -> None:
         repo = self.repo()

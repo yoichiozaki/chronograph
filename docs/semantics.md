@@ -563,18 +563,58 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
 - `publish` and `update` retry up to 1000 times when they keep losing races, then raise the last
   `RefConflictError`. Every ref update is atomic and linearizable; any number of threads, handles
   and processes may use one repository at once.
-- **Replication** between repositories (directories on local, shared or network file systems;
-  there is no network protocol): `push(remote, name)` copies the objects the remote lacks and
-  fast-forwards the remote ref; `fetch(remote, name)` copies without moving local refs and returns
-  the remote commit ID; `pull(remote, name)` fetches and fast-forwards the local ref;
-  `clone_to(path)` copies every ref. A move that is not a fast-forward raises
-  `NotFastForwardError` (`.current`, `.new`): load the fetched tip, then `merge(remote_tip, local)`
-  (which descends from the remote tip) or `rebase(local, remote_tip)`, publish and push again.
+- **Replication** between repositories: `push(remote, name)` copies the objects the remote lacks
+  and fast-forwards the remote ref; `fetch(remote, name)` copies without moving local refs and
+  returns the remote commit ID; `pull(remote, name)` fetches and fast-forwards the local ref;
+  `clone_to(path)` copies every ref, and `Repository.clone_from(remote, path)` creates a
+  repository from every ref of `remote`. The remote is another `Repository` (a directory on a
+  local, shared or network file system) or a `RemoteRepository` reached over HTTP (see
+  [below](#replication-over-http)). Every copied object is checked against its ID and against
+  the history the source listed, and objects arrive ancestors first. A move that is not a
+  fast-forward raises `NotFastForwardError` (`.current`, `.new`): load the fetched tip, then
+  `merge(remote_tip, local)` (which descends from the remote tip) or `rebase(local, remote_tip)`,
+  publish and push again. Concurrent pushes to one ref never lose a commit: each is either a
+  fast-forward of the tip it finds or a `NotFastForwardError`.
 - Durability: objects and refs are written to a temporary file, synced and renamed into place (on
   POSIX the directory is synced too), and objects are written ancestors first, so a crash leaves
   whole files and every stored commit's history present. The guarantees rely on exclusive file
   creation and atomic rename, which local file systems provide.
 - Repositories pickle by path and lock timeout.
+
+### Replication over HTTP
+
+- `repo.serve(host="127.0.0.1", port=0, *, token=None)` serves a repository from background
+  threads and returns a `RepositoryServer` (`.url`, `.address`, `.running`, `stop()`,
+  `wait(timeout=None)`, a context manager that stops it on exit). Port 0 picks a free port; the
+  default host accepts local connections only. With a `token` (visible ASCII without spaces),
+  every request must send it as `Authorization: Bearer <token>`. From a shell,
+  `python -m chronograph serve PATH [--host H] [--port P] [--init]` serves until interrupted,
+  prints the URL as its first line, and takes the token from the environment variable
+  `CHRONOGRAPH_TOKEN` (`--token-env` names another), so it never appears in process listings.
+- `RemoteRepository(url, *, token=None, timeout=30.0)` names a served repository
+  (`http://host[:port][/prefix]`); it connects only when used, and every `push`, `fetch`, `pull`
+  and `clone_from` accepts it in place of a `Repository`. `refs()` and `get_ref(name)` read the
+  remote refs. Network failures, a wrong token and unexpected replies raise `RepositoryError`;
+  errors the server reports (`NotFastForwardError`, `CommitNotFoundError`, `RefNotFoundError`,
+  `RepositoryLockedError`, ...) arrive as themselves. `timeout` bounds connecting and every read
+  and write.
+- The server checks every object it receives exactly like a local repository (its content must
+  hash to its ID and decode, and its parent must be stored) and moves refs only by fast-forward,
+  under the same lock files as local writers, so local processes and remote clients can write to
+  one repository at the same time.
+- A transfer lists the source's history in pages of growing size (16, 32, ... up to 4096 commits)
+  until it meets a commit the destination stores, then copies the missing commits in batches of
+  up to 4096 objects or 64 MiB, so a push or fetch takes a few requests whatever the number of
+  commits.
+- The [protocol](format.md#replication-protocol) is plain HTTP/1.1 without TLS. Across untrusted
+  networks, serve on the loopback behind a TLS-terminating reverse proxy or an SSH tunnel; the
+  client accepts a path prefix for proxies that route by path. The server bounds what clients can
+  make it hold: at most 64 connections at a time (further ones get `503`, which clients retry),
+  16 KiB of headers sent within 30 seconds, 4096 IDs per list, 4 GiB per upload, and connections
+  idle for 60 seconds are dropped; it checks the token, the path and the declared size before it
+  reads a body.
+- Replication copies histories between machines; it does not shard one graph: every repository
+  holds whole histories, and every snapshot is computed on one machine.
 
 ## Interoperability
 
@@ -623,7 +663,7 @@ built-in exception in parentheses, so code written against the built-ins keeps w
 | Malformed [query](query.md) text | `QuerySyntax { message, position }` | `QuerySyntaxError` (`ValueError`; `.position`) |
 | Conflicting change set or merge | `MergeConflict(conflicts)` | `MergeConflictError` (`ValueError`; `.conflicts`) |
 | Commit that does not apply during `rebase` or `amend` | `ReplayConflict { version, conflicts }` | `ReplayConflictError` (`MergeConflictError`; `.version_id`, `.conflicts`) |
-| Path that is not a repository, file-system failure | `Io { path, message }` | `RepositoryError` (`OSError`) |
+| Path that is not a repository, file-system failure, unreachable remote, wrong token | `Io { path, message }` | `RepositoryError` (`OSError`) |
 | Ref lock held longer than `lock_timeout` | `Locked(path)` | `RepositoryLockedError` (`RepositoryError`, `TimeoutError`) |
 | Commit not in the repository | `CommitNotFound(id)` | `CommitNotFoundError` (`KeyError`; `.commit_id`) |
 | Ref that does not exist | `RefNotFound(name)` | `RefNotFoundError` (`KeyError`; `.name`) |
@@ -650,15 +690,16 @@ not-found and invalid-value classes. Exceptions pickle and keep their details in
   serialization, repository file-system work) run with the interpreter detached, after taking
   owned references to their data.
 - A `Repository` handle can be shared by threads; several handles and processes can use one
-  repository at once (see [Repositories](#repositories)).
+  repository at once (see [Repositories](#repositories)). A `RepositoryServer` serves each
+  connection on its own thread, without the interpreter.
 - On free-threaded CPython (3.14t, 3.15t) the extension runs without the GIL; the guarantees above
   are unchanged and tested under contention.
 - The [algorithm library](library.md)'s closeness, harmonic and betweenness centralities (and the
   edge betweenness behind `girvan_newman`) run on up to 16 worker threads for large inputs. The
   environment variable `CHRONOGRAPH_NUM_THREADS` (a positive integer, read once per process; other
   values are ignored) caps them; the default cap is the available parallelism. Sources are split
-  into 16 fixed chunks combined in order, so results do not depend on the thread count. No other
-  operation starts threads.
+  into 16 fixed chunks combined in order, so results do not depend on the thread count. Apart from
+  them, only `Repository.serve` starts threads.
 
 ## Algorithm library cache
 

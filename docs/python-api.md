@@ -523,6 +523,14 @@ with tempfile.TemporaryDirectory() as tmp:
     work.remove_node("Kyoto")
     mirror.publish("main", work.commit("close Kyoto"), base=tip.commit_id)
     assert mirror.push(repo, "main") == repo.get_ref("main")
+
+    with repo.serve(token="s3cret") as server:                 # the same over HTTP
+        remote = cg.RemoteRepository(server.url, token="s3cret")
+        laptop = cg.Repository.clone_from(remote, Path(tmp) / "laptop")
+        with laptop.transaction("main", message="Nara") as work:
+            work.add_node("Nara")
+        laptop.push(remote, "main")
+        assert repo.checkout("main").has_node("Nara")
 ```
 
 | Member | Description |
@@ -535,11 +543,22 @@ with tempfile.TemporaryDirectory() as tmp:
 | `publish(name, snapshot, *, base)` | Store and move the ref from `base`; replays on a moved tip (concurrent changes combine like `merge`). |
 | `update(name, edit)` | `edit(tip) -> Snapshot`, re-run when the ref moved meanwhile: serializable updates. |
 | `transaction(name, *, message="", timestamp=None, directed=None)` | Context manager yielding a `Graph` at the tip; commits and publishes on a normal exit (`.snapshot` is the result). |
-| `push(remote, name)`, `fetch(remote, name)`, `pull(remote, name)`, `clone_to(path)` | Replication between repositories, fast-forward only (`NotFastForwardError`: merge or rebase, publish, push again). |
+| `push(remote, name)`, `fetch(remote, name)`, `pull(remote, name)`, `clone_to(path)`, `Repository.clone_from(remote, path, *, lock_timeout=10.0)` | Replication with another `Repository` or a `RemoteRepository`, fast-forward only (`NotFastForwardError`: merge or rebase, publish, push again). |
+| `serve(host="127.0.0.1", port=0, *, token=None)` | Serve the repository over HTTP from background threads; returns a `RepositoryServer`. |
 | `forget()` | Drop the versions the handle remembers (it continues their lineages when loading). |
 
 Repositories pickle by path. Use `publish` (or `transaction`) when concurrent changes should
 combine and `update` when a change depends on everything before it.
+
+`RemoteRepository(url, *, token=None, timeout=30.0)` is a repository served by `serve`
+(`http://host[:port][/prefix]`; `url`, `timeout` properties; `refs()`, `get_ref(name)`); it
+pickles with its URL, token and timeout. `RepositoryServer` has `url`, `address` (`(host, port)`),
+`running`, `stop()` and `wait(timeout=None)` (returns whether the server stopped; Ctrl+C
+interrupts it) and stops when a `with` block ends. On a server machine,
+`CHRONOGRAPH_TOKEN=... python -m chronograph serve /data/graphs --host 0.0.0.0 --port 9000`
+serves a repository until interrupted (`--init` creates it; the first output line is the URL).
+There is no TLS: put a TLS-terminating proxy or an SSH tunnel in front of servers reachable from
+untrusted networks ([protocol and limits](format.md#replication-protocol)).
 
 ## Errors
 
@@ -574,7 +593,7 @@ matching built-in exception:
 | `NotConnectedError` | `ValueError` | an algorithm-library measure that needs a connected (strongly connected) graph | |
 | `ConvergenceError` | `RuntimeError` | an iteration of the algorithm library that misses its tolerance within `max_iter` | `.iterations` |
 | `LimitExceededError` | `OverflowError` | weight above `2**64 - 1`, attribute integer outside 64 bits, distance or size overflow, too many IDs | |
-| `RepositoryError` | `OSError` | a path that is not a repository, a file-system failure | |
+| `RepositoryError` | `OSError` | a path that is not a repository, a file-system failure, an unreachable `RemoteRepository` or a wrong token | |
 | `RepositoryLockedError` | `TimeoutError` | a ref lock held longer than `lock_timeout` (a `RepositoryError`) | |
 | `CommitNotFoundError`, `RefNotFoundError` | `KeyError` | a commit or ref the repository does not have | `.commit_id` / `.name` |
 | `RefConflictError` | `ValueError` | a ref compare-and-swap whose expectation failed | `.name`, `.expected`, `.actual` |

@@ -1307,6 +1307,28 @@ Copying the adjacency to the device each time ("one-shot") took 71.8 / 171.1 / 1
 On 20,000 nodes and 100,000 arcs the GPU was no faster (0.69–1.2×): every round reads one word
 back to test convergence. [docs/gpu.md](gpu.md#performance) has both tables and the command.
 
+## Replication over HTTP (0.4)
+
+[Replication over HTTP](semantics.md#replication-over-http) against replication between two
+directories, measured in the same process by the `replication_throughput` test (a history of
+1,000 small commits; server and client on the loopback of one Windows 11 machine with an
+i7-12700K, release build, 2026-12-21; every object is written with a file sync, which dominates):
+
+| Operation | Run 1 | Run 2 |
+|---|---:|---:|
+| push 1,000 commits to an empty server | 1.34 s | 1.32 s |
+| clone 1,000 commits from the server | 1.45 s | 1.39 s |
+| push the same 1,000 commits between two directories | 1.41 s | 1.35 s |
+| push 1 new commit on top of them | 11.6 ms | 5.9 ms |
+| pull 1 new commit | 6.0 ms | 6.1 ms |
+| push with nothing new | 1.9 ms | 2.0 ms |
+
+The first protocol sent a request per commit: in the same test, pushing 1,000 commits took 12.0 s
+against 3.1 s between directories (the absolute times vary with the state of the disk; the
+batched protocol measured 3.47 s against 3.32 s in an earlier run), because each connection
+costs 1–4 ms on this host. The batched protocol needs a few requests per transfer, so pushing
+over the loopback now costs about as much as copying between directories.
+
 ## Reproduce
 
 ```bash
@@ -1329,6 +1351,8 @@ python scripts/bench_indexes.py --profile standard --indexes flow --run-id my-fl
 python scripts/bench_library.py --profile smoke
 python scripts/bench_library.py --profile standard --run-id my-library
 python scripts/bench_library.py --report build/bench/my-library
+# Replication over HTTP against replication between directories:
+cargo test --release --locked -p chronograph-core --test remote -- --ignored --nocapture
 ```
 
 PowerShell: use `python scripts\bench.py ...` and `build\bench\...` paths. `bench_report.py

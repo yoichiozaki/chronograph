@@ -181,6 +181,41 @@ values), a root whose content does not reproduce its message, timestamp and ID, 
 does not apply to its parent or does not reproduce its ID. A ref file that does not hold a commit
 ID is reported the same way.
 
+### Replication protocol
+
+`Repository.serve` (Rust: `RepositoryServer`) speaks HTTP/1.1 to `RemoteRepository` clients, one
+request per connection (`Connection: close`). Bodies carry a `Content-Length`; transfer encodings
+are refused (`501`). Commit IDs are 64 lowercase hex digits; *ID lists* are IDs one per line.
+
+| Request | Body | Response |
+|---|---|---|
+| `GET /refs` | | `200`: one `name id` line per ref, sorted by name |
+| `GET /refs/<name>` | | `200`: the commit ID and a newline; `404` `RefNotFound` |
+| `POST /refs/<name>` | a commit ID | fast-forwards the ref to the stored commit under its lock: `200` with the ID; `404` `CommitNotFound`; `409` `NotFastForward` |
+| `GET /chain/<id>/<limit>` | | `200`: `id` and up to `limit - 1` of its ancestors (`1 ≤ limit ≤ 4096`), newest first, one per line, then `next <id>` (the parent of the last one) unless the root was listed |
+| `POST /objects/has` | an ID list (at most 4096) | `200`: `1` (stored) or `0` for each ID, in order, then a newline |
+| `POST /objects/batch` | an ID list (at most 4096) | `200`: the objects in order, each an 8-byte little-endian length and the object; once the total exceeds 64 MiB the rest is left out (at least one object is sent) |
+| `POST /objects` | objects, each a 32-byte binary commit ID, an 8-byte little-endian length and the object | `201` once every object is stored, in order |
+| `HEAD /objects/<id>` | | `200` if stored, else `404` |
+| `GET /objects/<id>` | | `200`: the object |
+| `PUT /objects/<id>` | an object | `201` once stored |
+
+A received object must hash to its ID, decode as a commit object, and have its parent stored
+already (or earlier in the same batch): `400` `InvalidFormat` or `404` `CommitNotFound`
+otherwise, and the object is not stored. Error replies are `text/plain`: the error kind on the
+first line and its fields on the following ones (`NotFastForward`: name, current, new;
+`RefConflict`: name, expected, actual, with `-` for none), which clients turn back into the same
+errors. Other statuses: `400` `BadRequest` (malformed request line, headers or body, invalid ref
+name), `401` `Unauthorized` (missing or wrong `Authorization: Bearer <token>`), `404` `NotFound`,
+`405` `MethodNotAllowed` (with `Allow`), `413` `TooLarge`, `500` `Io` (server-side details stay
+in the server), `503` `Busy` (too many connections; clients retry) or `Locked`.
+
+The server reads the request line and headers (at most 16 KiB, within 30 seconds), checks the
+token, the path and the declared body size (1 KiB for ref updates, 4096 IDs for lists, 4 GiB for
+uploads), and answers `100 Continue` to `Expect: 100-continue` before it reads a body. Clients
+send `Expect: 100-continue` with uploads of 1 MiB or more and send the body after `100 Continue`,
+or after one second without an answer.
+
 ## Content digest
 
 `Snapshot.content_digest()` (Rust: `Snapshot::content_digest` / `content_digest_hex`) is the

@@ -2,9 +2,10 @@
 """Deliberate mutation controls, run in a disposable copy of the sources.
 
 Each mutation re-introduces one realistic defect and must be caught by one specific named test
-(``crates/chronograph-core/tests/controls.rs``). The original checkout is never modified. The
-script also runs the quick property campaign against one mutant to show that the campaign
-detects it and writes a minimized failure report.
+(``crates/chronograph-core/tests/controls.rs``, the replication tests in
+``crates/chronograph-core/tests/remote.rs``, or the WebAssembly crate's unit tests). The
+original checkout is never modified. The script also runs the quick property campaign against
+one mutant to show that the campaign detects it and writes a minimized failure report.
 
 POSIX:       python3 scripts/mutation_controls.py
 PowerShell:  python scripts\\mutation_controls.py
@@ -52,6 +53,7 @@ DIFF = "crates/chronograph-core/src/diff.rs"
 REAL = "crates/chronograph-core/src/algorithms/real.rs"
 TEMPORAL = "crates/chronograph-core/src/algorithms/temporal.rs"
 REPO = "crates/chronograph-core/src/repo.rs"
+REMOTE = "crates/chronograph-core/src/remote.rs"
 MULTI = "crates/chronograph-core/src/multi.rs"
 QUERY = "crates/chronograph-core/src/query/exec.rs"
 INCREMENTAL = "crates/chronograph-core/src/incremental.rs"
@@ -328,6 +330,42 @@ MUTATIONS = [
         package="chronograph-wasm",
         target="lib",
     ),
+    Mutation(
+        "a repository stores a received object whose parent it lacks (history gap)",
+        REPO,
+        "            && !self.contains(parent)\n",
+        "            && false && !self.contains(parent)\n",
+        "malformed_and_hostile_requests_are_rejected",
+        target="remote",
+    ),
+    Mutation(
+        "a repository server accepts any token",
+        REMOTE,
+        "        if !same_secret(given.as_bytes(), expected.as_bytes()) {",
+        "        if false && !same_secret(given.as_bytes(), expected.as_bytes()) {",
+        "tokens_are_enforced",
+        target="remote",
+    ),
+    Mutation(
+        "a push that loses a race reports a ref conflict instead of re-checking",
+        REPO,
+        "            match repo.update_ref(name, Some(id), current) {\n"
+        "                Ok(()) => return Ok(id),\n"
+        "                Err(e @ Error::RefConflict { .. }) => last = Some(e),",
+        "            match repo.update_ref(name, Some(id), current) {\n"
+        "                Ok(()) => return Ok(id),\n"
+        "                Err(e @ Error::RefConflict { .. }) => return Err(e),",
+        "racing_pushes_fail_as_not_fast_forward",
+        target="remote",
+    ),
+    Mutation(
+        "replication trusts the history a remote lists",
+        REPO,
+        "            if parent != expected {",
+        "            if false && parent != expected {",
+        "a_dishonest_history_listing_is_detected",
+        target="remote",
+    ),
 ]
 
 CAMPAIGN_MUTANT = 1  # skipped decrease propagation
@@ -367,6 +405,13 @@ def run_mutants(runner: verify.Runner, env: dict[str, str], tmp: Path) -> int:
     base_wasm = runner.run(
         "baseline: WebAssembly protocol tests pass on the unmodified copy",
         ["cargo", "test", "--locked", "-p", "chronograph-wasm", "--lib"],
+        cwd=tmp,
+        env=env,
+        parse=verify.cargo_test_counts,
+    )
+    base_remote = runner.run(
+        "baseline: replication tests pass on the unmodified copy",
+        ["cargo", "test", "--locked", "-p", "chronograph-core", "--test", "remote"],
         cwd=tmp,
         env=env,
         parse=verify.cargo_test_counts,
@@ -427,6 +472,7 @@ def run_mutants(runner: verify.Runner, env: dict[str, str], tmp: Path) -> int:
     runner.extra["mutations"] = results
     runner.extra["baseline"] = base.status
     runner.extra["baseline_wasm"] = base_wasm.status
+    runner.extra["baseline_remote"] = base_remote.status
     return runner.finish()
 
 

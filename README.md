@@ -2,14 +2,17 @@
 
 Versioned graph computation for "what if" questions. Build a weighted graph, freeze immutable
 versions, branch cheaply from any version, compare and merge versions, and keep shortest-path,
-connectivity, strong-component, triangle, k-core and maximum-flow indexes up to date
-**incrementally** as branches add, remove or reweight links. A Rust core with Python bindings; no
-service, credentials or network needed.
+connectivity, strong-component, triangle, k-core, maximum-flow and PageRank indexes up to date
+**incrementally** as branches add, remove or reweight links. Attributes, multigraphs, time
+travel, durable repositories, a graph query language, 300+ algorithms, a WebAssembly build with a
+browser playground and GPU kernels round it out. A Rust core with Python bindings; no service,
+credentials or network needed.
 
-> **Status: 0.3, unreleased.** Not published to PyPI or crates.io yet (install from a locally built
+> **Status: 0.4, unreleased.** Not published to PyPI or crates.io yet (install from a locally built
 > wheel); the registry names will be `chronograph-vg` (PyPI) and `chronograph-core` (crates.io).
 > Licensed under [MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE), at your option.
-> Verified platforms and evidence: [`STATUS.md`](STATUS.md). Documentation and a demo:
+> Verified platforms and evidence: [`STATUS.md`](STATUS.md). Documentation, demos and the
+> in-browser [Playground](https://yoichiozaki.github.io/chronograph/playground/):
 > <https://yoichiozaki.github.io/chronograph/>.
 
 ```python
@@ -45,17 +48,20 @@ assert live.at(outage.commit("closure, again")).mode == "incremental"
 
 | | |
 |---|---|
-| Graphs | Directed or undirected simple graphs, isolated nodes, self-loops, exact integer weights `0..=2**64-1`, string IDs compared byte-wise (no normalization). |
-| Versions | `Graph` is a mutable workspace; `commit()` returns an immutable `Snapshot`; `Snapshot.branch()` starts an independent workspace in O(1). History, ancestry and common-ancestor queries. |
-| Diffs and merges | `diff(a, b)` between any two versions of a lineage (net added/removed nodes and edges and weight changes); three-way `merge(ours, theirs)` and `Graph.apply_diff` (cherry-pick, revert) with every conflict reported and nothing changed on failure; change-set algebra (`inverse`, checked composition `then`), `diff_by_content` across lineages, SHA-256 `content_digest`, per-node and per-edge histories. |
-| Incremental indexes | Persistent shortest paths (`sssp`, from a source or, reversed, to a target), connectivity (undirected or weak), strongly connected components with exact reachability, triangle counts and clustering, core numbers (k-cores) and maximum flow with the canonical minimum cut, all moving to descendant versions with `at()`. The default *conservative* policy updates incrementally on insertions (and cost decreases) and rebuilds otherwise; the *dynamic* policy also repairs removals. Results always equal a fresh build; `stats` record the work and every rebuild reason. |
-| Algorithm library | [`chronograph.algorithms`](docs/library.md): more than 300 static algorithms in the spirit of NetworkX on any snapshot — paths, distances, components, centralities, clustering, communities (Louvain, Leiden, label propagation, ...), matchings, flows and cuts, cliques, coloring, isomorphism and Weisfeiler–Lehman hashing, spectral measures, planarity, chordal graphs and tree decompositions, traveling salesman tours, random walks and personalized PageRank, layouts, operators — plus [`chronograph.generators`](docs/library.md#generators) (40 classic, named and seeded random graphs). Deterministic (ties by ID, explicit seeds) and checked against NetworkX's pure-Python implementations, brute force and exact linear algebra. |
-| Persistence and interop | Canonical, versioned, checksummed [snapshot format](docs/format.md); atomic `save`/`load`; pickling; `from_edges`, `from_networkx`, `to_networkx`. |
+| Graphs | Directed or undirected graphs, isolated nodes, self-loops, exact integer weights `0..=2**64-1`, string IDs compared byte-wise (no normalization); [multigraphs](docs/semantics.md#multigraphs) with keyed parallel edges; typed [attributes](docs/semantics.md#attributes) (bool, 64-bit int, float, str, lists, maps) on nodes and edges, versioned like the rest. |
+| Versions | `Graph` is a mutable workspace; `commit()` returns an immutable `Snapshot`; `Snapshot.branch()` starts an independent workspace in O(1). History, ancestry and common-ancestor queries; optional commit [timestamps with time travel](docs/semantics.md#timestamps-and-time-travel) (`as_of`, `ancestor`, `parent` rebuild earlier versions exactly); [corrections](docs/semantics.md#corrections-rebase-amend-and-revert) with `rebase`, `amend` and `revert`. |
+| Diffs and merges | `diff(a, b)` between any two versions of a lineage (net added/removed nodes and edges, weight and attribute changes); three-way `merge(ours, theirs)` and `Graph.apply_diff` (cherry-pick, revert) with every conflict reported and nothing changed on failure; change-set algebra (`inverse`, checked composition `then`), `diff_by_content` across lineages, SHA-256 `content_digest`, per-node, per-edge and per-attribute histories. |
+| Repositories | [Durable repositories](docs/semantics.md#repositories) shared by processes and machines: content-addressed `commit_id`s equal in every process, verified immutable objects, compare-and-swap refs, `publish` (replays on a moved tip), serializable `update`, `transaction()`, and replication with `push`, `fetch`, `pull` and `clone_to`, also [over HTTP](docs/semantics.md#replication-over-http) (`Repository.serve`, `RemoteRepository`). |
+| Incremental indexes | Persistent shortest paths (`sssp`, from a source or, reversed, to a target), connectivity (undirected or weak), strongly connected components with exact reachability, triangle counts and clustering, core numbers (k-cores), maximum flow with the canonical minimum cut and PageRank with a proven error bound, all moving to descendant versions with `at()` (PageRank and `local_index`, which keeps any node-local function current, to any version of the lineage). The default *conservative* policy updates incrementally on insertions (and cost decreases) and rebuilds otherwise; the *dynamic* policy also repairs removals. Results always equal a fresh build; `stats` record the work and every rebuild reason. |
+| Queries | [`cg.query(snapshot, text, params)`](docs/query.md): a read-only openCypher subset (patterns with labels, types and variable-length trails, `WHERE`, aggregation, ordering, parameters) on any version. |
+| Algorithm library | [`chronograph.algorithms`](docs/library.md): more than 300 static algorithms in the spirit of NetworkX on any snapshot — paths (also with fractional or negative costs and time-respecting paths), distances, components, centralities, clustering, communities (Louvain, Leiden, label propagation, ...), matchings, flows and cuts, cliques, coloring, isomorphism and Weisfeiler–Lehman hashing, spectral measures, planarity, chordal graphs and tree decompositions, traveling salesman tours, random walks and personalized PageRank, layouts, operators — plus [`chronograph.generators`](docs/library.md#generators) (40 classic, named and seeded random graphs). Deterministic (ties by ID, explicit seeds) and checked against NetworkX's pure-Python implementations, brute force and exact linear algebra. |
+| Persistence and interop | Canonical, versioned, checksummed [snapshot format](docs/format.md); atomic `save`/`load`; pickling; `from_edges`, `from_networkx`, `to_networkx` (multigraphs and attributes included). |
+| Browsers and GPUs | A dependency-free [WebAssembly build](docs/wasm.md) with a JSON API and the in-browser [Playground](https://yoichiozaki.github.io/chronograph/playground/); [GPU kernels](docs/gpu.md) (wgpu: Vulkan, DirectX 12, Metal) for breadth-first levels, shortest paths and components (exact) and PageRank. |
 | Python | Typed (`py.typed`, stubs verified with `mypy.stubtest`), exception classes that also subclass the built-ins, GIL released during native work, thread-safe workspaces; CPython 3.11–3.15 and free-threaded 3.14t/3.15t. |
-| Rust | `chronograph-core` crate: the same API plus `IncrementalAlgorithm` / `Index` to add your own versioned algorithms without touching storage. |
+| Rust | `chronograph-core` crate: the same API plus `IncrementalAlgorithm` / `Index` to add your own versioned algorithms without touching storage, and `algorithms::compressed_adjacency` for zero-copy access to a snapshot's CSR arrays. |
 
-Commit order is discrete version history, **not** real-world time; paths are computed inside one
-version and never across snapshots.
+Paths and algorithms run inside one version; time-respecting paths read contact times from edge
+attributes of that version, and commit timestamps order the versions themselves.
 
 **See it at scale:** the [Resilience Lab](docs/resilience-lab.md) assesses a synthetic national
 supply network against 2,000 simulated disasters (one branch each), replays two years of network
@@ -63,6 +69,7 @@ changes and plans investments with three-way merges —
 [interactive page](https://yoichiozaki.github.io/chronograph/demo/resilience/).
 
 Read next: [Python API](docs/python-api.md) · [algorithm library](docs/library.md) ·
+[query language](docs/query.md) · [WebAssembly](docs/wasm.md) · [GPU kernels](docs/gpu.md) ·
 [recipes](docs/recipes.md) · [semantics](docs/semantics.md) ·
 [algorithms and complexity](docs/algorithms.md) ·
 [snapshot format](docs/format.md) · [extension API](docs/extension.md) ·
@@ -79,7 +86,7 @@ CPython 3.11–3.15 and [uv](https://docs.astral.sh/uv/) (or `pip` + `maturin==1
 ```bash
 git clone https://github.com/yoichiozaki/chronograph && cd chronograph
 uv build --wheel --out-dir dist                     # isolated build with maturin 1.16.0
-uv venv .venv && uv pip install --python .venv dist/chronograph_vg-0.3.0-*.whl
+uv venv .venv && uv pip install --python .venv dist/chronograph_vg-0.4.0-*.whl
 .venv/bin/python examples/quickstart.py
 ```
 
@@ -198,17 +205,38 @@ indexes on the same graph size with 30-edit branches: triangles 177–957× and 
 9–19 µs (up to 38,578×), strong components 482–713× for insertions on three workloads and
 2.4–850× for deletions on four — and 0.64–0.89× in the four measured cells where incremental work
 does not pay (cycles closed through much of the graph, a ring cut, a flow connecting previously
-disconnected terminals).
+disconnected terminals). The 0.4 [GPU kernels](docs/gpu.md) ran 7.3–26× faster than the CPU
+functions on a 1,000,000-node, 5,000,000-arc graph (GTX 1650 against one i7-12700K core) and
+brought nothing on a 20,000-node graph.
 
-## Non-goals
+## Scope and limits
 
-Property bags, parallel edges, negative or floating weights, distributed storage, multi-process
-transactions, time windows, arbitrary historical corrections, incremental versions of the
-[algorithm library](docs/library.md) (it recomputes on one snapshot per call; only the indexes
-above follow versions), temporal (time-respecting) paths, graph query languages, GPU, GUI and
-WASM. The
-[research survey](docs/research.md) explains what was deferred and why. Version IDs are opaque and process-local;
-persistence stores snapshot content, not lineages. See the [FAQ](docs/faq.md) for support limits.
+Earlier releases listed property bags, parallel edges, negative or floating weights, distributed
+storage, multi-process transactions, time windows, historical corrections, incremental library
+algorithms, temporal paths, query languages, GPU, GUI and WASM as non-goals. They were scope
+decisions, not impossibilities, and 0.4 implements them as opt-in features without changing the
+existing contracts (exact integer weights, the acceptance suite, the snapshot format for
+attribute-free content) — see the [changelog](CHANGELOG.md) and the
+[research survey](docs/research.md#adopted-in-04). What remains deliberately limited:
+
+- **One machine per graph.** Repositories are shared by processes and replicated between
+  directories and, through `Repository.serve` and `RemoteRepository`, between machines over HTTP
+  (`push`, `fetch`, `pull`, `clone_from`; fast-forward only). A single graph is not sharded across
+  machines, so every snapshot must fit one process's memory, and the HTTP server has no TLS of its
+  own (put a TLS-terminating proxy or an SSH tunnel in front of it across untrusted networks).
+- **Weights.** Edge weights stay exact nonnegative 64-bit integers for the incremental indexes;
+  fractional and negative costs live in attributes and are read by the 16 real-cost functions.
+- **Incremental coverage.** The indexes above and `local_index` follow versions; the other
+  library functions recompute on the snapshot they are given.
+- **Queries** are read-only (no `CREATE`, `SET`, `DELETE`, `MERGE`, `WITH`, `UNWIND` or
+  `OPTIONAL MATCH`); edits go through the typed workspace API.
+- **GPU kernels** cover breadth-first levels, shortest paths, components and PageRank (in `f32`),
+  use 32-bit indexes and pay off on large graphs only; everything else runs on the CPU.
+- **WebAssembly** is single-threaded and has no repositories (no file system).
+- **Version IDs** (`version_id`) are process-local; use `commit_id` for IDs that are stable across
+  processes.
+
+See the [FAQ](docs/faq.md) and [stability](docs/stability.md) for support limits.
 
 ## Development
 

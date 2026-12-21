@@ -95,11 +95,12 @@ extension) followed by acceptance, and an external Cargo project that depends on
 | Queries | `tests/query.rs`, `tests/python/test_query.py` | single-edge filters with parameters, cycles under relationship uniqueness, variable-length trails, aggregation and multi-clause joins against brute force on random graphs; Cypher three-valued logic, arithmetic and functions; labels, types, ordering and paging; syntax errors with positions and runtime errors; NetworkX as the oracle in Python |
 | Multigraphs | `tests/multigraph.rs`, `tests/python/test_multigraph.py` | random parallel-edge edits vs a model (480 versions, round trips and digests), 300 random merges vs a per-key three-way model, refused single-edge edits, node-removal conflicts, history operations, forged encodings, the library on parallel edges; NetworkX `MultiGraph`/`MultiDiGraph` as the oracle in Python |
 | Repositories | `tests/repository.rs`, `tests/python/test_repository.py` | commit IDs equal for equal histories and distinct otherwise; store and load of random histories across handles; loaded branches merge; compare-and-swap refs; 6 threads × 15 concurrent publishes and 6 × 12 serializable increments with no lost update; 4 processes × 12 updates and transactions; every corrupted object detected; push, fetch, pull, clone and divergence; stale locks and timeouts |
+| Replication over HTTP | `tests/remote.rs`, `tests/python/test_repository.py` | clone, push, fetch and pull with equal commit IDs; divergence and merge; tokens; 4 threads × 5 pushes and 3 processes × 5 pushes through one server with no lost commit; 16 rounds of 8 simultaneous pushes, each with exactly one winner and `NotFastForward` for the others; objects above 1 MiB through `100 Continue`; malformed, oversized, unauthenticated and hostile raw requests (bad request lines, header floods, path traversal, forged and orphaned objects, chunked bodies, oversized lists) refused before their bodies are read; a server that lies about a history; scripted servers for early answers, ignored `Expect` and busy retries |
 | WebAssembly | `crates/chronograph-wasm/src/{json,convert,tests}.rs`, `tests/wasm/smoke.mjs` | natively: a strict JSON reader (everything RFC 8259 rejects, duplicate keys, depth), exact values across the tagged forms, RFC 4648 base64 vectors, every operation end to end, atomic edit lists, rejected requests leave no handle, every truncation of a request answered with an error, all 162 algorithms with their documented arguments, results equal to direct core calls with the Python defaults, all 38 generators; on the real `wasm32` module under Node.js: the export protocol, memory growth inside a request, the single-threaded fallback of the parallel algorithms, `BigInt` weights, `-0`, NaN and tag-like keys round-tripping through the JavaScript wrapper, incremental indexes and errors |
 | GPU kernels | `crates/chronograph-gpu/tests/gpu.rs` | breadth-first levels, shortest paths and components equal to the CPU functions, PageRank within 1e-5 (L1) of the CPU, on random directed and undirected graphs with isolated nodes, self-loops, zero weights and several components (1 to 20,000 nodes), at the default grid width and on two-dimensional grids; unknown nodes, invalid arguments, the 32-bit distance bound and empty graphs; run on the local GPU (Vulkan and DirectX 12) and on Mesa lavapipe in CI |
 | Threads | `tests/threads.rs` | concurrent branches and queries, `Send + Sync` |
 | Properties | `tests/properties.rs` | proptest version trees vs model oracles (see below); quick subset in every run, 1,000 + 1,000 histories in `full` |
-| Controls | `tests/controls.rs`, `crates/chronograph-wasm/src/tests.rs` + `scripts/mutation_controls.py` | 35 deliberate mutants, each caught by a named test |
+| Controls | `tests/controls.rs`, `tests/remote.rs`, `crates/chronograph-wasm/src/tests.rs` + `scripts/mutation_controls.py` | 39 deliberate mutants, each caught by a named test |
 | Stress | `tests/stress.rs` | 1,000,000-commit drop and 100,000-vertex chain traversals on 256 KiB stacks in child processes |
 | External algorithm | `crates/chronograph-ext-example/tests` | public extension API on branches and deletions; failing user algorithm |
 | Algorithm library | `tests/python/test_alg_*.py`, `crates/chronograph-core/src/algorithms/hashing.rs` (BLAKE2b vectors) | more than 300 static algorithms against NetworkX's pure-Python implementations (exact equality where NetworkX is deterministic: WL hashes, planar embeddings, Kuratowski subgraphs, Kernighan–Lin, label propagation, triadic census, PageRank, generators), brute force (orderings, colorings, subsets, permutations, Hamiltonian paths, treewidth, feedback arc sets, Tutte evaluations), exact rational elimination (resistance distances), an independent Jacobi eigen-solver and Taylor-series exponentials (spectra, communicability), the push algorithm's error bound and closed forms |
@@ -149,8 +150,8 @@ promoted as `regression_reduction_*` tests.
 ## Mutation controls
 
 `python scripts/mutation_controls.py` copies the sources to a temporary directory (the checkout is
-never modified), checks that the control tests and the WebAssembly protocol tests pass there, then
-applies each mutant and requires its named test to fail:
+never modified), checks that the control tests, the WebAssembly protocol tests and the replication
+tests pass there, then applies each mutant and requires its named test to fail:
 
 | Mutant | Caught by |
 |---|---|
@@ -189,6 +190,10 @@ applies each mutant and requires its named test to fail:
 | the WebAssembly protocol accepts integral floats as weights | `tests::weights_stay_exact_unsigned_integers` (wasm) |
 | the WebAssembly protocol does not escape tag-like attribute maps | `tests::attribute_values_and_query_parameters_round_trip` (wasm) |
 | a WebAssembly commit keeps the edits before a failing one | `tests::edits_apply_all_or_nothing` (wasm) |
+| a repository stores a received object whose parent it lacks (history gap) | `malformed_and_hostile_requests_are_rejected` (remote) |
+| a repository server accepts any token | `tokens_are_enforced` (remote) |
+| a push that loses a race reports a ref conflict instead of re-checking | `racing_pushes_fail_as_not_fast_forward` (remote) |
+| replication trusts the history a remote lists | `a_dishonest_history_listing_is_detected` (remote) |
 
 It also runs the quick property campaign against one mutant and checks that the campaign fails and
 writes minimized reports, and that the promoted reductions fail on that mutant.
