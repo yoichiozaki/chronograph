@@ -284,6 +284,16 @@ check("release frees exactly the listed live handles, BigInt or number", () => {
   assert.throws(() => cg.release([h]), (e) => e.name === "HandleError", "already released");
 });
 
+check("summaries skip the digest on request", () => {
+  const quick = cg.call("commit", { parent: base.snapshot, edits: [{ op: "add_node", id: "q" }], digest: false });
+  assert.equal(quick.digest, null);
+  assert.equal(quick.nodes, 7);
+  assert.match(cg.call("info", { snapshot: quick.snapshot }).digest, /^[0-9a-f]{64}$/);
+  assert.equal(cg.commit(base.snapshot, []).digest, cg.call("info", { snapshot: base.snapshot }).digest);
+  assert.throws(() => cg.call("info", { snapshot: base.snapshot, digest: false }), (e) => e.name === "RequestError");
+  cg.release([quick.snapshot]);
+});
+
 check("create() reports unknown options instead of ignoring them", () => {
   const before = cg.call("handles").snapshots;
   for (const options of [{ directd: false }, { edit: [{ op: "add_node", id: "a" }] }, { directed: false, mesage: "x" }]) {

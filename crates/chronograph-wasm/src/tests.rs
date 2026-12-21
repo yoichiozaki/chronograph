@@ -555,6 +555,85 @@ fn dictionaries_whose_only_key_is_a_tag_name_are_escaped() {
 }
 
 #[test]
+fn summaries_compute_the_digest_only_when_asked() {
+    let mut s = Session::new();
+    let base = create(&mut s, true, &DAG);
+    let core = core_graph(true, &DAG);
+    let before = crate::api::digests_computed();
+    // Opting out: no digest for a commit, an operator result, a time-travel lookup or a load.
+    let child = ok(
+        &mut s,
+        &format!(
+            r#"{{"op":"commit","parent":{base},"digest":false,"edits":[{{"op":"add_edge","u":"a","v":"f","weight":1}}]}}"#
+        ),
+    );
+    assert_eq!(child.at("digest"), &Json::Null);
+    let empty = ok(
+        &mut s,
+        &format!(r#"{{"op":"commit","parent":{base},"edits":[],"digest":false}}"#),
+    );
+    assert_eq!(empty.at("digest"), &Json::Null);
+    let ego = ok(
+        &mut s,
+        &format!(
+            r#"{{"op":"run","snapshot":{base},"algorithm":"ego_graph","args":{{"n":"a"}},"digest":false}}"#
+        ),
+    );
+    assert_eq!(ego.at("digest"), &Json::Null);
+    let parent = ok(
+        &mut s,
+        &format!(
+            r#"{{"op":"parent","snapshot":{},"digest":false}}"#,
+            handle(&child)
+        ),
+    );
+    assert_eq!(parent.at("digest"), &Json::Null);
+    // An index follows the digest-free commit as usual.
+    let index = ok(
+        &mut s,
+        &format!(r#"{{"op":"index","snapshot":{base},"kind":"shortest_paths","source":"a"}}"#),
+    );
+    let moved = ok(
+        &mut s,
+        &format!(
+            r#"{{"op":"index_at","index":{},"snapshot":{}}}"#,
+            int(index.at("index")),
+            handle(&child)
+        ),
+    );
+    assert_eq!(text(moved.at("mode")), "incremental");
+    assert_eq!(
+        crate::api::digests_computed(),
+        before,
+        "no digest was computed"
+    );
+    // Asked for later, the digest is the core's.
+    let mut g = core.branch();
+    g.add_edge("a", "f", 1).unwrap();
+    let expected = g.commit("").content_digest_hex();
+    let info = ok(
+        &mut s,
+        &format!(r#"{{"op":"info","snapshot":{}}}"#, handle(&child)),
+    );
+    assert_eq!(text(info.at("digest")), expected);
+    assert_eq!(crate::api::digests_computed(), before + 1);
+    // A commit without edits reports its parent's digest, which has the same content.
+    let same = ok(&mut s, &format!(r#"{{"op":"commit","parent":{base}}}"#));
+    assert_eq!(text(same.at("digest")), core.content_digest_hex());
+    // `digest` is not a field of operations that return no snapshot.
+    let e = err(
+        &mut s,
+        &format!(r#"{{"op":"info","snapshot":{base},"digest":false}}"#),
+    );
+    assert!(text(e.at("message")).contains("unknown field request.digest"));
+    let e = err(
+        &mut s,
+        &format!(r#"{{"op":"commit","parent":{base},"digest":1}}"#),
+    );
+    assert_eq!(name(&e), "RequestError");
+}
+
+#[test]
 fn query_syntax_errors_report_utf16_offsets() {
     let mut s = Session::new();
     let h = create(&mut s, true, &DAG);

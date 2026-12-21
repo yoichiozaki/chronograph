@@ -104,7 +104,12 @@ a UTF-16 offset (a JavaScript string index).
 ## Operations
 
 Snapshot results are summaries: `{snapshot, version, parent, depth, message, timestamp, directed,
-multigraph, nodes, edges, digest}` (`digest` is the hex content digest).
+multigraph, nodes, edges, digest}` (`digest` is the hex content digest). The digest of a new
+snapshot costs one pass over all its nodes, edges and attributes (then it is cached), so every
+operation that returns a snapshot also takes `"digest": false`, which skips it (`digest` is
+`null`; `info` computes it when needed), for example
+`cg.call("commit", { parent, edits, digest: false })` before moving an index along a large
+graph. A commit without edits reports its parent's digest, as the content is the same.
 
 | `op` | Fields | Result |
 |---|---|---|
