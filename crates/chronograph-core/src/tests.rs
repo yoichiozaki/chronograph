@@ -813,6 +813,53 @@ fn new_trie_roots_count_as_created_nodes() {
 }
 
 #[test]
+fn visitors_keep_no_iterator_stack() {
+    use crate::graph::work::{PVEC_ITERATORS, take};
+    let chain: Vec<String> = (0..2000).map(|i| format!("v{i:04}")).collect();
+    for directed in [true, false] {
+        let empty = Graph::new(directed).commit("empty");
+        let mut g = Graph::new(directed);
+        g.add_nodes(["a", "b", "c"]).unwrap();
+        g.add_edges([("a", "b", 1), ("b", "c", 2), ("c", "c", 3)])
+            .unwrap();
+        let one_leaf = g.commit("one leaf");
+        let mut g = Graph::new(directed);
+        g.add_nodes(&chain).unwrap();
+        g.add_edges(chain.windows(2).map(|w| (w[0].as_str(), w[1].as_str(), 1)))
+            .unwrap();
+        g.add_edge(&chain[0], &chain[0], 5).unwrap();
+        let levels = g.commit("several levels");
+        for s in [&empty, &one_leaf, &levels] {
+            take(&PVEC_ITERATORS);
+            let (mut nodes, mut edges, mut loops) = (0, 0, 0);
+            s.for_each_node(|_| nodes += 1);
+            s.for_each_edge(|u, v, _| {
+                edges += 1;
+                loops += usize::from(u == v);
+            });
+            assert_eq!(take(&PVEC_ITERATORS), 0);
+            assert_eq!((nodes, edges), (s.node_count(), s.edge_count()));
+            assert_eq!(loops, usize::from(s.node_count() > 0));
+            let mut seen = Vec::new();
+            s.for_each_edge(|u, v, w| seen.push((Arc::from(u), Arc::from(v), w)));
+            seen.sort();
+            let mut listed = s.edges();
+            if !directed {
+                // `edges()` lists undirected edges smaller ID first; visitors in either order.
+                for e in &mut seen {
+                    if e.0 > e.1 {
+                        std::mem::swap(&mut e.0, &mut e.1);
+                    }
+                }
+                seen.sort();
+            }
+            listed.sort();
+            assert_eq!(seen, listed);
+        }
+    }
+}
+
+#[test]
 fn node_batches_report_the_first_invalid_id_in_input_order() {
     let mut g = Graph::directed();
     g.add_node("x").unwrap();

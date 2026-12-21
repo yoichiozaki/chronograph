@@ -59,7 +59,8 @@ println!("{} self-loops ({:?})", next.state(), next.mode());
 `has_edge`, `weight`, `nodes`, `edges`, `neighbors`, `predecessors`, `out_degree`, `in_degree`,
 lineage queries (`history`, `is_ancestor_of`, `depth`, `version_id`), and the allocation-free
 visitors `for_each_node(|id| …)` and `for_each_edge(|u, v, w| …)` (unspecified order, each
-undirected edge once).
+undirected edge once; they build no result list and keep their traversal state on the stack, so
+they allocate nothing unless the closure does).
 
 `DeltaPath` describes the commits between the index version and the target:
 

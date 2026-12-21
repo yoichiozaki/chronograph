@@ -283,6 +283,8 @@ pub(crate) mod work {
         pub(crate) static RECORD_DECODES: Cell<usize> = const { Cell::new(0) };
         /// Version metadata collected into history paths.
         pub(crate) static PATH_ENTRIES: Cell<usize> = const { Cell::new(0) };
+        /// Persistent-vector iterators created (each allocates its traversal stack).
+        pub(crate) static PVEC_ITERATORS: Cell<usize> = const { Cell::new(0) };
     }
 
     pub(crate) fn add(counter: &'static LocalKey<Cell<usize>>, n: usize) {
@@ -2568,12 +2570,14 @@ impl Snapshot {
         })
     }
 
-    /// Visits every node once, in unspecified order, without allocating. `O(n)`.
+    /// Visits every node once, in unspecified order, without allocating (no result list, and
+    /// the traversal state lives on the stack). `O(n)`.
     pub fn for_each_node(&self, mut f: impl FnMut(&str)) {
         let names = self.names();
-        for (h, _) in self.inner.state.nodes.iter() {
-            f(names.get(h as Handle));
-        }
+        self.inner
+            .state
+            .nodes
+            .for_each(|h, _| f(names.get(h as Handle)));
     }
 
     /// Visits every logical edge once as `(u, v, weight)`, in unspecified order, without
@@ -2581,7 +2585,7 @@ impl Snapshot {
     pub fn for_each_edge(&self, mut f: impl FnMut(&str, &str, u64)) {
         let names = self.names();
         let directed = self.is_directed();
-        for (h, entry) in self.inner.state.nodes.iter() {
+        self.inner.state.nodes.for_each(|h, entry| {
             let h = h as Handle;
             if let Some(entry) = entry {
                 for a in entry.out.iter() {
@@ -2590,7 +2594,7 @@ impl Snapshot {
                     }
                 }
             }
-        }
+        });
     }
 
     /// Starts an independent workspace at exactly this version (`O(1)`, no copying).

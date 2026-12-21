@@ -289,10 +289,24 @@ impl<S: Slot> PVec<S> {
 
     /// Iterates non-vacant slots in index order.
     pub(crate) fn iter(&self) -> Iter<'_, S> {
+        #[cfg(test)]
+        crate::graph::work::add(&crate::graph::work::PVEC_ITERATORS, 1);
         Iter {
             stack: vec![(&*self.root, 0, 0, self.height)],
             leaf: None,
         }
+    }
+
+    /// Calls `f` for every non-vacant slot in index order without allocating: unlike
+    /// [`PVec::iter`] it keeps no heap stack, recursing once per trie level instead.
+    pub(crate) fn for_each(&self, mut f: impl FnMut(usize, &S)) {
+        self.for_each_leaf(&mut |base, leaf| {
+            for (j, s) in leaf.slots.iter().enumerate() {
+                if !s.is_vacant() {
+                    f(base + j, s);
+                }
+            }
+        });
     }
 
     /// Dense copy of slots `0..n`. Every non-vacant slot must lie below `n`. `O(n)` plus one walk
