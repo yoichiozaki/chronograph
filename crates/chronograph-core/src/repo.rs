@@ -923,7 +923,14 @@ impl Repository {
             w.apply_diff(&changes)
                 .map_err(|e| invalid(format!("commit {cid} does not apply to its parent: {e}")))?;
             let next = match object.timestamp {
-                Some(t) => w.commit_at(&object.message, t)?,
+                Some(t) => w.commit_at(&object.message, t).map_err(|e| {
+                    // A stored history that cannot be replayed is corrupted, not a bad argument.
+                    let why = match e {
+                        Error::InvalidArgument(m) => m,
+                        other => other.to_string(),
+                    };
+                    invalid(format!("commit {cid} cannot follow its parent: {why}"))
+                })?,
                 None => w.commit(&object.message),
             };
             if next.commit_id() != cid {
@@ -1737,6 +1744,39 @@ mod tests {
             "x"
         );
         drop(others);
+    }
+
+    #[test]
+    fn a_decreasing_timestamp_in_stored_history_is_a_format_error() {
+        let tmp = TempDir::new("timestamps");
+        let repo = Repository::init(tmp.0.join("r")).unwrap();
+        let root = Graph::directed().commit_at("root", 3).unwrap();
+        let root_id = repo.store(&root).unwrap();
+        // A well-formed, correctly named change object at time 1 on a parent at time 3.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(OBJECT_MAGIC);
+        bytes.extend_from_slice(&OBJECT_FORMAT.to_le_bytes());
+        bytes.push(KIND_CHANGE);
+        bytes.extend_from_slice(root_id.as_bytes());
+        put_bytes(&mut bytes, b"child");
+        bytes.push(1);
+        put_varint(&mut bytes, zigzag(1));
+        for _ in 0..7 {
+            put_varint(&mut bytes, 0);
+        }
+        let id = CommitId(sha256(&bytes));
+        repo.receive_object(id, &bytes).unwrap();
+        match Repository::open(tmp.0.join("r")).unwrap().load(id) {
+            Err(Error::InvalidFormat(m)) => {
+                assert!(m.contains(&id.to_string()) && m.contains("earlier"), "{m}");
+            }
+            other => panic!("{other:?}"),
+        }
+        // Committing with an early timestamp yourself is still an argument error.
+        assert!(matches!(
+            root.branch().commit_at("child", 1),
+            Err(Error::InvalidArgument(_))
+        ));
     }
 
     #[test]

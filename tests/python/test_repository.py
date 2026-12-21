@@ -996,6 +996,24 @@ class Failures(RepoTest):
                 cg.Repository(repo.path).load(plant(bad, "bad"))
         self.assertEqual(cg.Repository(repo.path).load(plant(empty, "empty")).message, "empty")
 
+    def test_a_decreasing_stored_timestamp_is_a_format_error(self) -> None:
+        repo = self.repo()
+        root = cg.Graph().commit("root", timestamp=3)
+        repo.store(root)
+        # A well-formed, correctly named change object at time 1 on a parent at time 3.
+        data = b"CHRCOMIT" + struct.pack("<H", 1) + b"\x01" + bytes.fromhex(root.commit_id)
+        data += text("child") + b"\x01" + varint(zigzag(1)) + varint(0) * 7
+        commit_id = hashlib.sha256(data).hexdigest()
+        target = repo.path / "objects" / commit_id[:2] / commit_id[2:]
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        with self.assertRaisesRegex(cg.SnapshotFormatError, commit_id):
+            cg.Repository(repo.path).load(commit_id)
+        # The same timestamp in a direct commit is still an argument error.
+        with self.assertRaises(cg.InvalidValueError) as caught:
+            root.branch().commit("child", timestamp=1)
+        self.assertNotIsInstance(caught.exception, cg.SnapshotFormatError)
+
     def test_paths_locks_and_timeouts(self) -> None:
         with self.assertRaises(cg.RepositoryError) as caught:
             cg.Repository(self.root / "missing")
