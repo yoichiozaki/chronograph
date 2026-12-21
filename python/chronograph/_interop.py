@@ -12,7 +12,7 @@ from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from chronograph._errors import DuplicateNodeError, InvalidValueError
+from chronograph._errors import DuplicateEdgeError, DuplicateNodeError, EdgeExistsError, InvalidValueError
 from chronograph._native import Graph, Snapshot
 
 if TYPE_CHECKING:
@@ -20,20 +20,30 @@ if TYPE_CHECKING:
 
 __all__ = ["from_edges", "from_networkx", "load", "save", "to_networkx"]
 
+#: Edges per native batch of the importers (read at each call).
 _CHUNK = 1_000_000
 #: The deepest nesting of lists and maps in an attribute value (the core's ``MAX_VALUE_DEPTH``).
 _MAX_DEPTH = 32
 
 
-def _chunks(items: Iterable[Any], size: int = _CHUNK) -> Iterable[list[Any]]:
+def _chunks(items: Iterable[Any]) -> Iterable[list[Any]]:
     batch: list[Any] = []
     for item in items:
         batch.append(item)
-        if len(batch) == size:
+        if len(batch) >= _CHUNK:
             yield batch
             batch = []
     if batch:
         yield batch
+
+
+def _repeated(exc: EdgeExistsError) -> DuplicateEdgeError:
+    """The error of an import for an edge that an earlier chunk of the same input already added:
+    a fresh graph has no other edges, so it is a repeated edge of the input, as within a chunk."""
+    message = str(exc)
+    if message.endswith(" already exists"):
+        message = message.removesuffix("already exists") + "appears more than once in the batch"
+    return DuplicateEdgeError(message, exc.edge)
 
 
 def _plain(value: Any, level: int = 0) -> Any:
@@ -149,7 +159,10 @@ def from_edges(
             graph.add_parallel_edge(u, v, w, multi_attrs[i])
         return graph.commit(message)
     for chunk in _chunks(triples):
-        graph.add_edges(chunk)
+        try:
+            graph.add_edges(chunk)
+        except EdgeExistsError as exc:
+            raise _repeated(exc) from None
     if attributes:
         graph.set_edge_attributes(attributes)
     return graph.commit(message)

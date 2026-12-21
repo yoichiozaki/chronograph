@@ -12,8 +12,10 @@ import os
 import random
 import unittest
 from typing import Any
+from unittest import mock
 
 import chronograph as cg
+from chronograph import _interop
 
 try:
     import networkx as nx
@@ -58,6 +60,26 @@ class EdgeLists(unittest.TestCase):
         with self.assertRaises(cg.InvalidWeightError):
             cg.from_edges([("a", "b", -1)])
         self.assertEqual(cg.from_edges([]).node_count, 0)
+
+    def test_repeated_edges_raise_the_same_error_in_any_chunk(self) -> None:
+        # The importer adds edges in chunks; a repeated edge is a DuplicateEdgeError whether its
+        # first occurrence is in the same chunk or an earlier one.
+        for chunk in (1, 2, 1_000_000):
+            for edges, directed in (([("a", "b"), ("a", "b")], True), ([("a", "b"), ("b", "a")], False)):
+                with self.subTest(chunk=chunk, edges=edges), mock.patch.object(_interop, "_CHUNK", chunk):
+                    with self.assertRaises(cg.DuplicateEdgeError) as caught:
+                        cg.from_edges(edges, directed=directed)
+                    self.assertIs(type(caught.exception), cg.DuplicateEdgeError)
+                    self.assertEqual(caught.exception.edge, edges[1])
+                    self.assertEqual(
+                        str(caught.exception),
+                        f'edge ("{edges[1][0]}", "{edges[1][1]}") appears more than once in the batch',
+                    )
+                    multi = cg.from_edges(edges, directed=directed, multigraph=True)
+                    self.assertEqual(multi.parallel_edge_count, 2)
+        with mock.patch.object(_interop, "_CHUNK", 1):
+            s = cg.from_edges([("a", "b"), ("b", "a"), ("b", "c")])
+        self.assertEqual(s.edges(), [("a", "b", 1), ("b", "a", 1), ("b", "c", 1)])
 
     def test_str_subclass_ids_keep_their_identity(self) -> None:
         upper, lower = Folded("A"), Folded("a")
