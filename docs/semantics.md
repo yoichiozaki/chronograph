@@ -374,7 +374,8 @@ along arc direction (a single-target index; identical to forward on undirected g
 - Indexes derived with `at` inherit their policy and direction. Repeated `at` calls from the same
   index are independent.
 - Distances are always identical to a fresh build. An incremental result may keep a different
-  equal-cost witness than a fresh build; the same schedule always yields the same witnesses.
+  equal-cost witness than a fresh build; the same schedule always yields the same witnesses,
+  whatever IDs other branches of the lineage interned (improvement seeds are tried in ID order).
 
 `Paths.diff(other)` requires the same root, direction and lineage (siblings are fine;
 `IndexMismatchError` or `LineageError` otherwise). It returns `{node: (old, new)}` sorted by ID for

@@ -687,8 +687,14 @@ impl ShortestPaths {
         for (x, (d, from)) in restart {
             cx.write(x, d, from)?;
         }
-        // 3. Seed improvements from changed arcs.
-        for &(a, b, w) in seeds {
+        // 3. Seed improvements from changed arcs in ID order of (tail, head): seeds of equal cost
+        //    race for a label (only strict improvements write), so their order must not follow
+        //    handles, which reflect the order in which the lineage first saw each ID.
+        let mut ordered: Vec<&(Handle, Handle, u64)> = seeds.iter().collect();
+        ordered.sort_unstable_by(|x, y| {
+            (tie.key(x.0), tie.key(x.1)).cmp(&(tie.key(y.0), tie.key(y.1)))
+        });
+        for &&(a, b, w) in &ordered {
             stats.seed_checks += 1;
             if let Some(l) = cx.labels.get(a) {
                 cx.relax(a, D::narrow(l.dist()), b, w)?;

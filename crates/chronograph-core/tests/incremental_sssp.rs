@@ -2,7 +2,9 @@
 
 mod common;
 
-use chronograph_core::{Error, Graph, ShortestPaths, Snapshot, UpdateMode, sssp};
+use chronograph_core::{
+    Direction, Error, Graph, ShortestPaths, Snapshot, SsspOptions, UpdateMode, UpdatePolicy, sssp,
+};
 use common::{Model, Rng, assert_witness};
 
 /// Asserts every distance equals Bellman-Ford on the model and every witness is valid.
@@ -584,5 +586,58 @@ fn random_histories_match_bellman_ford_and_are_deterministic() {
         let a = run(77);
         let b = run(77);
         assert_eq!(a, b, "same schedule must yield identical witnesses");
+    }
+}
+
+#[test]
+fn equal_cost_witnesses_do_not_depend_on_interning_order() {
+    // s → a → t and s → b → t cost the same. The arcs into t arrive in one commit, so both are
+    // improvement seeds for t; a discarded sibling that interned "b" first gives b the lower
+    // handle, which must not change which seed wins.
+    for directed in [true, false] {
+        for direction in [Direction::Forward, Direction::Reverse] {
+            for policy in [UpdatePolicy::Conservative, UpdatePolicy::Dynamic] {
+                for ranks in [false, true] {
+                    let opts = SsspOptions::new()
+                        .with_policy(policy)
+                        .with_direction(direction);
+                    let root = if direction == Direction::Forward && directed {
+                        "s"
+                    } else {
+                        "t"
+                    };
+                    let mut seen = Vec::new();
+                    for sibling in [false, true] {
+                        let mut g = Graph::new(directed);
+                        g.add_nodes(["s", "t"]).unwrap();
+                        let start = g.commit("root");
+                        if sibling {
+                            start.branch().add_node("b").unwrap();
+                        }
+                        g.add_nodes(["a", "b"]).unwrap();
+                        g.add_edges([("s", "a", 1), ("s", "b", 1)]).unwrap();
+                        let p = g.commit("p");
+                        g.add_edges([("a", "t", 1), ("b", "t", 1)]).unwrap();
+                        // A new ID, so the rank table of the build on p does not cover q.
+                        g.add_node("z").unwrap();
+                        let q = g.commit("q");
+                        let index = ShortestPaths::build_with(&p, root, opts).unwrap();
+                        if ranks {
+                            // A build on q caches a rank table that covers it.
+                            sssp(&q, "s").unwrap();
+                        }
+                        let moved = index.at(&q).unwrap();
+                        assert_eq!(moved.mode(), UpdateMode::Incremental);
+                        let other = if root == "s" { "t" } else { "s" };
+                        seen.push((moved.tree(), moved.path_to(other).unwrap()));
+                    }
+                    let ctx = format!("{directed} {direction:?} {policy:?} ranks {ranks}");
+                    assert_eq!(seen[0], seen[1], "{ctx}");
+                    let path: Vec<&str> =
+                        seen[0].1.as_ref().unwrap().iter().map(|x| &**x).collect();
+                    assert!(path.contains(&"a"), "{ctx}: {path:?}");
+                }
+            }
+        }
     }
 }
