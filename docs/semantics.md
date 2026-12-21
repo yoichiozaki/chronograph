@@ -594,6 +594,7 @@ built-in exception in parentheses, so code written against the built-ins keeps w
 | Directed cycle in `topological_sort` | `NotAcyclic { cycle }` | `NotAcyclicError` (`ValueError`; `.cycle`) |
 | Cycle of negative cost under real-valued costs | `NegativeCycle(cycle)` | `NegativeCycleError` (`ValueError`; `.cycle`) |
 | Invalid serialized data, corrupted repository object or ref | `InvalidFormat` | `SnapshotFormatError` (`ValueError`) |
+| Malformed [query](query.md) text | `QuerySyntax { message, position }` | `QuerySyntaxError` (`ValueError`; `.position`) |
 | Conflicting change set or merge | `MergeConflict(conflicts)` | `MergeConflictError` (`ValueError`; `.conflicts`) |
 | Commit that does not apply during `rebase` or `amend` | `ReplayConflict { version, conflicts }` | `ReplayConflictError` (`MergeConflictError`; `.version_id`, `.conflicts`) |
 | Path that is not a repository, file-system failure | `Io { path, message }` | `RepositoryError` (`OSError`) |

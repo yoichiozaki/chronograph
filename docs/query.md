@@ -1,0 +1,135 @@
+# Query language
+
+`cg.query(snapshot, text, params=None)` (Rust `chronograph_core::query`) runs a **read-only
+query** written in a subset of [openCypher](https://opencypher.org/), the language of Neo4j and
+the basis of ISO GQL, on one snapshot. Because a query reads only the snapshot it is given,
+running the same query on `snapshot.as_of(t)` or any other version is time travel.
+
+```python
+import chronograph as cg
+
+g = cg.Graph(directed=True)
+g.add_node("Tokyo", {"label": "City", "pop": 37})
+g.add_node("Osaka", {"labels": ["City", "Port"], "pop": 19})
+g.add_node("Fuji", {"label": "Mountain", "height": 3776})
+g.add_edge("Tokyo", "Osaka", 500, {"type": "RAIL"})
+g.add_edge("Tokyo", "Fuji", 100, {"type": "ROAD"})
+g.add_edge("Osaka", "Fuji", 300, {"type": "ROAD"})
+japan = g.commit("japan", timestamp=2026)
+
+roads = cg.query(japan, "MATCH (c:City)-[r:ROAD]->(m:Mountain) RETURN c, weight(r) AS km ORDER BY km")
+assert roads.columns == ("c", "km")
+assert list(roads) == [{"c": "Tokyo", "km": 100}, {"c": "Osaka", "km": 300}]
+assert roads.column("c") == ["Tokyo", "Osaka"]
+
+busy = cg.query(
+    japan,
+    "MATCH (a)-[r]->(b) WHERE weight(r) >= $min RETURN a, count(*) AS out, collect(b) AS to ORDER BY out DESC, a",
+    {"min": 200},
+)
+assert busy.rows == (("Osaka", 1, ["Fuji"]), ("Tokyo", 1, ["Osaka"]))
+```
+
+## Clauses
+
+```text
+MATCH pattern, pattern, ...   [WHERE condition]     -- zero or more MATCH clauses
+RETURN [DISTINCT] item [AS name], ... | *
+[ORDER BY expression [ASC | DESC], ...] [SKIP n] [LIMIT n]
+```
+
+- Each `MATCH` finds every way to bind its patterns; variables shared between patterns or
+  clauses join them, and `WHERE` keeps only the bindings for which the condition is `true`
+  (its conjuncts are checked as soon as their variables are bound).
+- `RETURN` items without aggregates group the rows when any item aggregates; `DISTINCT` removes
+  duplicate rows; `ORDER BY` may use the column names; `SKIP` and `LIMIT` take nonnegative
+  integers (literals or parameters). Without `MATCH`, `RETURN` evaluates once (`RETURN 1 + 2`).
+- Queries are read-only: `CREATE`, `SET`, `DELETE`, `MERGE`, `WITH`, `UNWIND` and
+  `OPTIONAL MATCH` are rejected. `//` and `/* */` comments are allowed.
+
+## Patterns
+
+| Pattern | Matches |
+|---|---|
+| `(n)`, `()` | any node, bound to `n` or anonymous |
+| `(n:City)`, `(n:City:Port)` | nodes with every label: the `label` attribute equals it or the `labels` list attribute contains it |
+| `(n {pop: 37, name: $name})` | nodes whose attributes equal the values |
+| `(a)-[r]->(b)`, `(a)<-[r]-(b)`, `(a)-[r]-(b)` | an edge followed forward, backward or either way; on an undirected graph every direction matches each edge in both orientations |
+| `-->`, `<--`, `--` | the same without a variable |
+| `[r:ROAD]`, `[r:ROAD\|RAIL]`, `[r {lanes: 2}]` | edges whose `type` attribute is one of the types, and whose attributes equal the values |
+| `[p*]`, `[p*2]`, `[p*1..3]`, `[p*..4]`, `[p*0..]` | 1 or more, exactly 2, 1 to 3, up to 4, 0 or more edges; `p` is the list of edges |
+
+Within one `MATCH`, an edge is used at most once (openCypher's relationship isomorphism), so
+variable-length patterns enumerate trails and `(a)-->(b)-->(c)-->(a)` finds each directed
+triangle once per starting node. A pattern variable reused in a later `MATCH` joins on its
+value; edges may then repeat. In a [multigraph](semantics.md#multigraphs) an edge is a projected
+edge whose attributes are its parallel edges.
+
+```python
+two_hops = cg.query(japan, "MATCH (a {pop: 37})-[p*2]->(b) RETURN p, b")
+assert two_hops.rows == (([["Tokyo", "Osaka"], ["Osaka", "Fuji"]], "Fuji"),)
+before = japan.as_of(2026)
+assert before is not None and cg.query(before, "MATCH (n:Port) RETURN n").value() == "Osaka"
+```
+
+## Expressions
+
+- **Literals**: integers, floats, strings in single or double quotes (with `\n`, `\t`, `\\`,
+  `\'`, `\"`, `\uXXXX` escapes), `true`, `false`, `null`, lists `[1, 2]` and maps `{k: 1}`.
+  `$name` is a parameter from `params` (any attribute value, or `None`).
+- **Access**: `n.key` and `r.key` read attributes (`null` if absent), `m.key` reads a map,
+  `list[i]` an element (negative from the end; `null` out of range).
+- **Operators** by precedence: `OR`, `XOR`, `AND`, `NOT`, comparisons (`=`, `<>` or `!=`, `<`,
+  `<=`, `>`, `>=`, `IN`, `STARTS WITH`, `ENDS WITH`, `CONTAINS`, `IS [NOT] NULL`; `1 < x < 5`
+  chains), `+` and `-`, `*`, `/` and `%`, unary `-`. Integer arithmetic is exact and checked
+  (overflow and division by zero are errors; `/` truncates); `+` also concatenates strings
+  (with numbers and booleans as text) and lists.
+- **Null and logic**: comparisons involving `null` are `null`, `AND`/`OR`/`XOR`/`NOT` use
+  three-valued logic, `x IN list` is `null` if `x` is not found but the list contains `null`, and
+  `WHERE` keeps only `true`. Numbers compare by value across integers and floats (`1 = 1.0`);
+  values of different types are unequal and unordered (`null` for `<`).
+- **Ordering** (`ORDER BY`, `min`, `max`, grouping, `DISTINCT`): maps, nodes, edges, lists,
+  strings (UTF-8 byte order), booleans, numbers, then `null`; descending reverses it.
+
+| Functions | |
+|---|---|
+| `id(n)`, `weight(r)`, `startNode(r)`, `endNode(r)`, `type(r)` | node ID; edge weight; endpoints; the `type` attribute |
+| `labels(n)`, `properties(x)`, `keys(x)` | labels; attributes as a map; attribute names |
+| `degree(n)`, `in_degree(n)`, `out_degree(n)` | neighbors (in plus out if directed) |
+| `size(x)`, `length(x)`, `head`, `last`, `tail`, `reverse`, `range(a, b[, step])` | lists, strings (characters) and maps |
+| `coalesce(x, ...)`, `abs`, `sign`, `ceil`, `floor`, `round`, `sqrt`, `exp`, `log` | |
+| `toInteger`, `toFloat`, `toString`, `toLower`, `toUpper`, `trim` | conversions (`null` if impossible) |
+| `count(*)`, `count(x)`, `sum`, `avg`, `min`, `max`, `collect` | aggregates (`DISTINCT` allowed: `count(DISTINCT x)`), ignoring `null` |
+
+Function names are case-insensitive. A global aggregate over no rows returns one row
+(`count(*) = 0`, `sum = 0`, `avg`, `min`, `max = null`, `collect = []`).
+
+## Results and errors
+
+`query` returns a `QueryResult` with `columns` (the `AS` names, otherwise the item texts) and
+`rows`; iterating yields `{column: value}` dicts, `column(name)` one column and `value()` the
+single value of a one-by-one result. Nodes are returned as IDs, edges as `[u, v]` lists (the tail
+first; the smaller ID first if undirected), variable-length relationships as lists of edges.
+Without `ORDER BY` rows come in a deterministic order: nodes and neighbors in ID order, groups in
+order of first appearance.
+
+```python
+try:
+    cg.query(japan, "MATCH (a RETURN a")
+except cg.QuerySyntaxError as exc:
+    assert exc.position == 9
+try:
+    cg.query(japan, "RETURN $missing")
+except cg.InvalidValueError as exc:
+    assert "missing parameter" in str(exc)
+```
+
+`QuerySyntaxError` (an `InvalidValueError`) reports malformed text with the character
+`position`; errors while running (unknown variables or functions, missing parameters, type
+errors, overflow, a non-boolean `WHERE`) raise `InvalidValueError`. Rust returns
+`Error::QuerySyntax { message, position }` (a byte offset) and `Error::InvalidArgument`.
+
+Evaluation enumerates matches depth first from each candidate start node over the snapshot's
+cached adjacency, so cost grows with the number of partial matches: anchor patterns with
+selective labels, properties or `WHERE` conditions on early variables, and bound variable-length
+patterns.

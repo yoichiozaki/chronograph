@@ -71,6 +71,7 @@ mod graph;
 mod merge;
 pub mod multi;
 mod pvec;
+pub mod query;
 mod repo;
 mod rewrite;
 mod sha256;
@@ -101,6 +102,7 @@ pub use flow::{FlowStats, MaxFlow, max_flow};
 pub use graph::{AttributedEdge, Graph, SharingReport, Snapshot, StorageStats};
 pub use merge::{Conflict, merge, merge_at};
 pub use multi::{ParallelEdge, ParallelState};
+pub use query::{QueryResult, query};
 pub use repo::{CommitId, CommitInfo, Repository};
 pub use rewrite::{amend, rebase, revert};
 pub use sssp::{

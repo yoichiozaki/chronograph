@@ -555,3 +555,37 @@ fn multigraph_merges_recompute_the_projection() {
     assert_eq!(merged.parallel_edge_count().unwrap(), 3);
     assert_eq!(merged.weight("a", "b").unwrap(), 3);
 }
+
+/// Within one MATCH an edge is bound at most once: one undirected edge cannot form a two-edge
+/// pattern.
+#[test]
+fn query_relationships_are_used_once() {
+    let mut g = Graph::undirected();
+    g.add_nodes(["a", "b"]).unwrap();
+    g.add_edge("a", "b", 1).unwrap();
+    let s = g.commit("");
+    let r = chronograph_core::query(
+        &s,
+        "MATCH (x)-[r1]-(y)-[r2]-(z) RETURN count(*)",
+        &std::collections::BTreeMap::new(),
+    )
+    .unwrap();
+    assert_eq!(r.rows, [vec![chronograph_core::Value::Int(0)]]);
+}
+
+/// Variable-length patterns follow paths up to their maximum length.
+#[test]
+fn query_variable_length_reaches_the_maximum() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b", "c", "d"]).unwrap();
+    g.add_edges([("a", "b", 1), ("b", "c", 1), ("c", "d", 1)])
+        .unwrap();
+    let s = g.commit("");
+    let r = chronograph_core::query(
+        &s,
+        "MATCH (s)-[*1..3]->(t) WHERE id(s) = 'a' RETURN count(*)",
+        &std::collections::BTreeMap::new(),
+    )
+    .unwrap();
+    assert_eq!(r.rows, [vec![chronograph_core::Value::Int(3)]]);
+}

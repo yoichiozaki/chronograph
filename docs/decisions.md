@@ -309,4 +309,16 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     edges key by key. Rejected: duplicate adjacency entries (every index assumes one arc per
     pair), aggregating into the weight only (loses per-edge data) and subdividing edges with hidden
     nodes (changes hop counts, degrees and triangles).
+54. **A read-only openCypher subset, evaluated on snapshots.** Queries use the most widely known
+    property-graph syntax (openCypher, the basis of ISO GQL) instead of a new language, restricted
+    to what a versioned, immutable snapshot can answer: `MATCH`/`WHERE`/`RETURN` with
+    aggregation, ordering and paging, but no updates (edits stay in the typed workspace API, so
+    atomicity and validation rules have one home) and no `WITH`/`OPTIONAL MATCH`/`UNWIND` yet.
+    Labels and relationship types map to conventional attributes (`label`, `labels`, `type`)
+    because Chronograph has none of its own. The evaluator is a backtracking matcher over the
+    cached adjacency that applies each `WHERE` conjunct as soon as its variables are bound,
+    enforces relationship uniqueness per `MATCH`, and enumerates in ID order so results are
+    deterministic. Rejected: SPARQL/Datalog (less familiar for property graphs), embedding a
+    full Cypher engine (a large dependency without snapshot semantics) and a cost-based planner
+    for now (patterns are small and deterministic order matters more).
 

@@ -176,6 +176,13 @@ pub enum Error {
         /// The key.
         key: String,
     },
+    /// A query (see [`crate::query`]) is malformed.
+    QuerySyntax {
+        /// What is wrong.
+        message: String,
+        /// Byte offset of the problem in the query text.
+        position: usize,
+    },
 }
 
 /// The node or edge an attribute error refers to (edges as given by the caller).
@@ -350,6 +357,9 @@ impl fmt::Display for Error {
             }
             Error::ParallelEdgeNotFound { u, v, key } => {
                 write!(f, "parallel edge ({u:?}, {v:?}) with key {key:?} not found")
+            }
+            Error::QuerySyntax { message, position } => {
+                write!(f, "query syntax error at byte {position}: {message}")
             }
         }
     }

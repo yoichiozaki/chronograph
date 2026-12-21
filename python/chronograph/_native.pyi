@@ -28,6 +28,7 @@ __all__ = [
     "_label_propagation",
     "_open_repository",
     "_pagerank",
+    "_query",
     "_snapshot_from_bytes",
     "_static_triangles",
     "adamic_adar_index",
@@ -962,6 +963,9 @@ def _pagerank(
 def _label_propagation(snapshot: Snapshot, max_iterations: int) -> tuple[list[tuple[str, str]], int, bool]: ...
 def _snapshot_from_bytes(data: Buffer) -> Snapshot: ...
 def _open_repository(path: str | os.PathLike[str], lock_timeout: float) -> Repository: ...
+def _query(
+    snapshot: Snapshot, text: str, params: Mapping[str, AttrInput | None] | None = None
+) -> tuple[list[str], list[tuple[AttrValue | None, ...]]]: ...
 
 # Algorithm library (re-exported by chronograph.algorithms).
 

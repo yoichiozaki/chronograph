@@ -60,6 +60,7 @@ from chronograph._errors import (
     NotFoundError,
     ParallelEdgeExistsError,
     ParallelEdgeNotFoundError,
+    QuerySyntaxError,
     RefConflictError,
     RefNotFoundError,
     ReplayConflictError,
@@ -109,6 +110,7 @@ from chronograph._native import (
     topological_sort,
     triangles,
 )
+from chronograph._query import QueryResult, query
 from chronograph._types import AttrInput, AttrValue
 
 __all__ = [
@@ -151,6 +153,8 @@ __all__ = [
     "ParallelEdgeExistsError",
     "ParallelEdgeNotFoundError",
     "Paths",
+    "QueryResult",
+    "QuerySyntaxError",
     "RefConflictError",
     "RefNotFoundError",
     "ReplayConflictError",
@@ -187,6 +191,7 @@ __all__ = [
     "merge",
     "minimum_spanning_forest",
     "pagerank",
+    "query",
     "rebase",
     "revert",
     "save",

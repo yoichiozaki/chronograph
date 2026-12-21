@@ -1,0 +1,455 @@
+//! The query language against brute force on random graphs, three-valued logic, the graph
+//! mapping, ordering and errors.
+
+mod common;
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use chronograph_core::{Error, Graph, QueryResult, Snapshot, Value, query};
+use common::Rng;
+
+fn run(s: &Snapshot, text: &str) -> QueryResult {
+    query(s, text, &BTreeMap::new()).unwrap_or_else(|e| panic!("{text}: {e}"))
+}
+
+fn with(s: &Snapshot, text: &str, params: &[(&str, Value)]) -> QueryResult {
+    let params = params
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.clone()))
+        .collect();
+    query(s, text, &params).unwrap_or_else(|e| panic!("{text}: {e}"))
+}
+
+fn s(x: &str) -> Value {
+    Value::from(x)
+}
+
+fn random_graph(seed: u64) -> Snapshot {
+    let mut rng = Rng::new(seed);
+    let mut g = Graph::new(seed.is_multiple_of(2));
+    let n = 2 + rng.below(6) as usize;
+    let ids: Vec<String> = (0..n).map(|i| format!("n{i}")).collect();
+    g.add_nodes(&ids).unwrap();
+    for _ in 0..rng.below(14) {
+        let (u, v) = (rng.pick(&ids), rng.pick(&ids));
+        let _ = g.add_edge(u, v, rng.below(5));
+    }
+    g.commit("random")
+}
+
+/// Every arc as (tail, head, weight): both orientations of an undirected edge (one for a loop).
+fn arcs(s: &Snapshot) -> Vec<(String, String, u64)> {
+    let mut out = Vec::new();
+    for (u, v, w) in s.edges() {
+        out.push((u.to_string(), v.to_string(), w));
+        if !s.is_directed() && u != v {
+            out.push((v.to_string(), u.to_string(), w));
+        }
+    }
+    out.sort();
+    out
+}
+
+/// The canonical identity of the edge an arc uses.
+fn edge_key(s: &Snapshot, a: &str, b: &str) -> (String, String) {
+    if s.is_directed() || a <= b {
+        (a.into(), b.into())
+    } else {
+        (b.into(), a.into())
+    }
+}
+
+#[test]
+fn single_edge_patterns_and_parameters_match_brute_force() {
+    for seed in 0..60 {
+        let snap = random_graph(seed);
+        for w in 0..4 {
+            let got = with(
+                &snap,
+                "MATCH (a)-[e]->(b) WHERE weight(e) >= $w RETURN a, b, weight(e) AS w",
+                &[("w", Value::Int(w))],
+            );
+            assert_eq!(got.columns, ["a", "b", "w"]);
+            let expected: Vec<Vec<Value>> = arcs(&snap)
+                .into_iter()
+                .filter(|(_, _, x)| *x as i64 >= w)
+                .map(|(a, b, x)| vec![s(&a), s(&b), Value::Int(x as i64)])
+                .collect();
+            assert_eq!(got.rows, expected, "seed {seed}");
+        }
+        // Backward patterns see the same arcs reversed.
+        let back = run(&snap, "MATCH (b)<-[e]-(a) RETURN a, b ORDER BY a, b");
+        let forward = run(&snap, "MATCH (a)-[e]->(b) RETURN a, b ORDER BY a, b");
+        assert_eq!(back.rows, forward.rows);
+    }
+}
+
+#[test]
+fn cycles_respect_relationship_uniqueness() {
+    for seed in 0..60 {
+        let snap = random_graph(100 + seed);
+        let got = run(&snap, "MATCH (a)-->(b)-->(c)-->(a) RETURN count(*) AS n");
+        let arcs = arcs(&snap);
+        let mut expected = 0;
+        for (a, b, _) in &arcs {
+            for (b2, c, _) in &arcs {
+                if b2 != b {
+                    continue;
+                }
+                for (c2, a2, _) in &arcs {
+                    if c2 != c || a2 != a {
+                        continue;
+                    }
+                    let keys = [
+                        edge_key(&snap, a, b),
+                        edge_key(&snap, b, c),
+                        edge_key(&snap, c, a),
+                    ];
+                    if keys[0] != keys[1] && keys[1] != keys[2] && keys[0] != keys[2] {
+                        expected += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(got.rows, [vec![Value::Int(expected)]], "seed {seed}");
+    }
+}
+
+/// Every end node of a trail of `lo..=hi` arcs from `start` (no edge twice).
+fn trail_ends(snap: &Snapshot, start: &str, lo: usize, hi: usize) -> BTreeSet<String> {
+    fn walk(
+        snap: &Snapshot,
+        arcs: &[(String, String, u64)],
+        at: &str,
+        used: &mut Vec<(String, String)>,
+        lo: usize,
+        hi: usize,
+        out: &mut BTreeSet<String>,
+    ) {
+        if used.len() >= lo {
+            out.insert(at.to_string());
+        }
+        if used.len() == hi {
+            return;
+        }
+        for (a, b, _) in arcs {
+            let key = edge_key(snap, a, b);
+            if a == at && !used.contains(&key) {
+                used.push(key);
+                walk(snap, arcs, b, used, lo, hi, out);
+                used.pop();
+            }
+        }
+    }
+    let mut out = BTreeSet::new();
+    walk(snap, &arcs(snap), start, &mut Vec::new(), lo, hi, &mut out);
+    out
+}
+
+#[test]
+fn variable_length_patterns_enumerate_trails() {
+    for seed in 0..60 {
+        let snap = random_graph(200 + seed);
+        for (lo, hi) in [(1, 3), (0, 2), (2, 2)] {
+            let text = format!(
+                "MATCH (s)-[*{lo}..{hi}]->(t) WHERE id(s) = 'n0' RETURN DISTINCT t ORDER BY t"
+            );
+            let got: BTreeSet<String> = run(&snap, &text)
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_str().unwrap().to_string())
+                .collect();
+            assert_eq!(got, trail_ends(&snap, "n0", lo, hi), "seed {seed} {text}");
+        }
+        // Path variables hold the edges in order.
+        for row in run(&snap, "MATCH (s)-[p*2]->(t) RETURN s, p, t").rows {
+            let Value::List(edges) = &row[1] else {
+                panic!("a path is a list")
+            };
+            assert_eq!(edges.len(), 2);
+        }
+    }
+}
+
+#[test]
+fn aggregation_groups_like_brute_force() {
+    for seed in 0..60 {
+        let snap = random_graph(300 + seed);
+        let got = run(
+            &snap,
+            "MATCH (a)-[e]->(b) RETURN a, count(*) AS n, sum(weight(e)) AS total, \
+             collect(b) AS heads, min(weight(e)) AS low ORDER BY a",
+        );
+        let mut expected: BTreeMap<String, (i64, i64, Vec<Value>, i64)> = BTreeMap::new();
+        for (a, b, w) in arcs(&snap) {
+            let e = expected.entry(a).or_insert((0, 0, Vec::new(), i64::MAX));
+            e.0 += 1;
+            e.1 += w as i64;
+            e.2.push(s(&b));
+            e.3 = e.3.min(w as i64);
+        }
+        let expected: Vec<Vec<Value>> = expected
+            .into_iter()
+            .map(|(a, (n, total, heads, low))| {
+                vec![
+                    s(&a),
+                    Value::Int(n),
+                    Value::Int(total),
+                    Value::from(heads),
+                    Value::Int(low),
+                ]
+            })
+            .collect();
+        assert_eq!(got.rows, expected, "seed {seed}");
+        // Global aggregates over no rows still return one row.
+        let none = run(
+            &snap,
+            "MATCH (a) WHERE id(a) = 'missing' RETURN count(*), sum(1), avg(1), collect(a)",
+        );
+        assert_eq!(
+            none.rows,
+            [vec![
+                Value::Int(0),
+                Value::Int(0),
+                Value::Null,
+                Value::from(Vec::<Value>::new())
+            ]]
+        );
+    }
+}
+
+#[test]
+fn clauses_join_on_shared_variables() {
+    for seed in 0..40 {
+        let snap = random_graph(400 + seed);
+        let got = run(
+            &snap,
+            "MATCH (a)-->(b) MATCH (b)-->(c) WHERE a <> c RETURN count(*)",
+        );
+        let arcs = arcs(&snap);
+        let mut expected = 0;
+        for (a, b, _) in &arcs {
+            for (b2, c, _) in &arcs {
+                if b2 == b && a != c {
+                    expected += 1;
+                }
+            }
+        }
+        assert_eq!(got.rows, [vec![Value::Int(expected)]], "seed {seed}");
+    }
+}
+
+#[test]
+fn expressions_follow_cypher() {
+    let snap = Graph::directed().commit("");
+    let r = run(
+        &snap,
+        "RETURN null = null AS a, 1 = 1.0 AS b, null AND false AS c, null OR true AS d, \
+         NOT null AS e, 1 IN [null, 1] AS f, 2 IN [null, 1] AS g, 2 IN [] AS h, \
+         [1, null] = [1, null] AS i, 'abc' STARTS WITH 'ab' AS j, 1 < 2 < 3 AS k, \
+         7 / 2 AS l, -7 % 3 AS m, 7.0 / 2 AS n, 'a' + 1 AS o, [1] + [2, 3] AS p, \
+         size('héllo') AS q, coalesce(null, 'x') AS r, range(1, 7, 3) AS s, \
+         toInteger('42') AS t, null IS NULL AS u, 1 IS NOT NULL AS v, \
+         {k: [1, 2]}.k[-1] AS w, toString(2.5) AS x, true XOR true AS y",
+    );
+    let expected = [
+        Value::Null,
+        Value::Bool(true),
+        Value::Bool(false),
+        Value::Bool(true),
+        Value::Null,
+        Value::Bool(true),
+        Value::Null,
+        Value::Bool(false),
+        Value::Null,
+        Value::Bool(true),
+        Value::Bool(true),
+        Value::Int(3),
+        Value::Int(-1),
+        Value::Float(3.5),
+        s("a1"),
+        Value::from(vec![Value::Int(1), Value::Int(2), Value::Int(3)]),
+        Value::Int(5),
+        s("x"),
+        Value::from(vec![Value::Int(1), Value::Int(4), Value::Int(7)]),
+        Value::Int(42),
+        Value::Bool(true),
+        Value::Bool(true),
+        Value::Int(2),
+        s("2.5"),
+        Value::Bool(false),
+    ];
+    assert_eq!(r.rows, [expected.to_vec()]);
+    assert_eq!(r.columns.len(), 25);
+}
+
+#[test]
+fn labels_types_properties_ordering_and_paging() {
+    let mut g = Graph::directed();
+    g.add_node_with_attrs("tokyo", [("label", s("City")), ("pop", Value::Int(37))])
+        .unwrap();
+    g.add_node_with_attrs(
+        "osaka",
+        [
+            ("labels", Value::from(vec![s("City"), s("Port")])),
+            ("pop", Value::Int(19)),
+        ],
+    )
+    .unwrap();
+    g.add_node_with_attrs("fuji", [("label", s("Mountain"))])
+        .unwrap();
+    g.add_edge_with_attrs("tokyo", "osaka", 500, [("type", s("RAIL"))])
+        .unwrap();
+    g.add_edge_with_attrs("tokyo", "fuji", 100, [("type", s("ROAD"))])
+        .unwrap();
+    g.add_edge_with_attrs("osaka", "tokyo", 500, [("type", s("RAIL"))])
+        .unwrap();
+    let snap = g.commit("japan");
+    assert_eq!(
+        run(&snap, "MATCH (c:City) RETURN c ORDER BY c.pop DESC").rows,
+        [vec![s("tokyo")], vec![s("osaka")]]
+    );
+    assert_eq!(
+        run(&snap, "MATCH (c:City:Port) RETURN c").rows,
+        [vec![s("osaka")]]
+    );
+    assert_eq!(
+        run(
+            &snap,
+            "MATCH (a {pop: 37})-[:ROAD|BRIDGE]->(b) RETURN b, labels(b)"
+        )
+        .rows,
+        [vec![s("fuji"), Value::from(vec![s("Mountain")])]]
+    );
+    assert_eq!(
+        run(
+            &snap,
+            "MATCH (a)-[r:RAIL]->(b) RETURN r, type(r), startNode(r) ORDER BY r"
+        )
+        .rows,
+        [
+            vec![
+                Value::from(vec![s("osaka"), s("tokyo")]),
+                s("RAIL"),
+                s("osaka")
+            ],
+            vec![
+                Value::from(vec![s("tokyo"), s("osaka")]),
+                s("RAIL"),
+                s("tokyo")
+            ],
+        ]
+    );
+    let all = run(
+        &snap,
+        "MATCH (a)-[r]->(b) RETURN * ORDER BY weight(r), a SKIP 1 LIMIT 1",
+    );
+    assert_eq!(all.columns, ["a", "r", "b"]);
+    assert_eq!(
+        all.rows,
+        [vec![
+            s("osaka"),
+            Value::from(vec![s("osaka"), s("tokyo")]),
+            s("tokyo")
+        ]]
+    );
+    let grouped = run(
+        &snap,
+        "MATCH (a)-[r]->() RETURN type(r) AS kind, count(*) AS n ORDER BY n DESC, kind",
+    );
+    assert_eq!(
+        grouped.rows,
+        [
+            vec![s("RAIL"), Value::Int(2)],
+            vec![s("ROAD"), Value::Int(1)]
+        ]
+    );
+    let distinct = run(
+        &snap,
+        "MATCH (a)-[r]-(b) RETURN DISTINCT type(r) AS t ORDER BY t DESC",
+    );
+    assert_eq!(distinct.rows, [vec![s("ROAD")], vec![s("RAIL")]]);
+    // Undirected patterns traverse each edge both ways; nulls sort last.
+    assert_eq!(
+        run(&snap, "MATCH (a)-[r]-(b) RETURN count(*)").rows,
+        [vec![Value::Int(6)]]
+    );
+    assert_eq!(
+        run(&snap, "MATCH (n) RETURN n.pop AS p ORDER BY p").rows,
+        [
+            vec![Value::Int(19)],
+            vec![Value::Int(37)],
+            vec![Value::Null]
+        ]
+    );
+}
+
+#[test]
+fn syntax_and_runtime_errors() {
+    let snap = random_graph(1);
+    let syntax = [
+        ("MATCH (a RETURN a", 9),
+        ("RETURN 'abc", 7),
+        ("MATCH (a)<-[e]->(b) RETURN a", 16),
+        ("CREATE (a) RETURN a", 0),
+        ("MATCH (a) RETURN a LIMIT", 24),
+        ("RETURN 1 +", 10),
+        ("MATCH (a)-[*3..1]->(b) RETURN a", 12),
+        ("RETURN 99999999999999999999", 7),
+        ("RETURN $", 7),
+        ("RETURN 1 ;; 2", 9),
+    ];
+    for (text, position) in syntax {
+        match query(&snap, text, &BTreeMap::new()) {
+            Err(Error::QuerySyntax { position: p, .. }) => assert_eq!(p, position, "{text}"),
+            other => panic!("{text}: {other:?}"),
+        }
+    }
+    let runtime = [
+        "MATCH (a) RETURN b",
+        "MATCH (a) WHERE b.x = 1 MATCH (b) RETURN a",
+        "RETURN foo(1)",
+        "RETURN $missing",
+        "RETURN 1 + 'a' - 1",
+        "RETURN 1 / 0",
+        "RETURN 9223372036854775807 + 1",
+        "MATCH (a) WHERE count(*) > 1 RETURN a",
+        "MATCH (a) WHERE id(a) RETURN a",
+        "RETURN count(count(*))",
+        "MATCH (a)-[a]->(b) RETURN a",
+        "RETURN 1 LIMIT -1",
+        "RETURN *",
+    ];
+    for text in runtime {
+        assert!(
+            matches!(
+                query(&snap, text, &BTreeMap::new()),
+                Err(Error::InvalidArgument(_))
+            ),
+            "{text}"
+        );
+    }
+    assert_eq!(
+        run(&snap, "RETURN -9223372036854775808 AS min").rows,
+        [vec![Value::Int(i64::MIN)]]
+    );
+}
+
+#[test]
+fn multigraph_relationships_are_projected_edges() {
+    let mut g = Graph::new_multi(false);
+    g.add_nodes(["a", "b"]).unwrap();
+    for w in [3, 1, 2] {
+        g.add_parallel_edge("a", "b", None, w, Vec::<(&str, Value)>::new())
+            .unwrap();
+    }
+    let snap = g.commit("");
+    assert_eq!(
+        run(
+            &snap,
+            "MATCH (x)-[e]->(y) WHERE id(x) = 'a' RETURN weight(e), size(keys(e))"
+        )
+        .rows,
+        [vec![Value::Int(1), Value::Int(3)]]
+    );
+}

@@ -59,6 +59,7 @@ mod exc {
     pyo3::import_exception!(chronograph._errors, NotFastForwardError);
     pyo3::import_exception!(chronograph._errors, ParallelEdgeExistsError);
     pyo3::import_exception!(chronograph._errors, ParallelEdgeNotFoundError);
+    pyo3::import_exception!(chronograph._errors, QuerySyntaxError);
 }
 
 fn to_py_err(e: core::Error) -> PyErr {
@@ -82,6 +83,10 @@ fn to_py_err(e: core::Error) -> PyErr {
         E::ParallelEdgeNotFound { u, v, key } => {
             exc::ParallelEdgeNotFoundError::new_err(((u, v), key))
         }
+        E::QuerySyntax { message, position } => exc::QuerySyntaxError::new_err((
+            format!("query syntax error at byte {position}: {message}"),
+            position,
+        )),
         E::RequiresUndirected
         | E::RequiresDirected
         | E::DirectednessMismatch
@@ -2166,6 +2171,61 @@ fn revert(
     Ok(PySnapshot { inner })
 }
 
+/// Runs a query (see ``chronograph.query``) and returns ``(columns, rows)``. A syntax error
+/// reports the character position in ``text``.
+#[pyfunction]
+#[pyo3(signature = (snapshot, text, params = None))]
+fn _query<'py>(
+    py: Python<'py>,
+    snapshot: PyRef<'_, PySnapshot>,
+    text: &str,
+    params: Option<&Bound<'_, PyAny>>,
+) -> PyResult<(Vec<String>, Bound<'py, PyList>)> {
+    let mut values = std::collections::BTreeMap::new();
+    if let Some(params) = params {
+        let items = if let Ok(d) = params.cast::<PyDict>() {
+            d.items()
+        } else if let Ok(m) = params.cast::<pyo3::types::PyMapping>() {
+            m.items()?
+        } else {
+            return Err(PyTypeError::new_err(format!(
+                "params must be a mapping of str names to values, not {}",
+                type_name(params)
+            )));
+        };
+        for item in items.iter() {
+            let (k, v) = item.extract::<(Bound<'_, PyAny>, Bound<'_, PyAny>)>()?;
+            let Ok(name) = k.cast::<PyString>() else {
+                return Err(PyTypeError::new_err(format!(
+                    "parameter names must be str, not {}",
+                    type_name(&k)
+                )));
+            };
+            values.insert(name.to_str()?.to_owned(), to_value(&v, 0)?);
+        }
+    }
+    let (snap, owned) = (snapshot.inner.clone(), text.to_owned());
+    let result = match py.detach(move || core::query(&snap, &owned, &values)) {
+        Ok(r) => r,
+        Err(core::Error::QuerySyntax { message, position }) => {
+            let at = text[..position.min(text.len())].chars().count();
+            return Err(exc::QuerySyntaxError::new_err((
+                format!("query syntax error at position {at}: {message}"),
+                at,
+            )));
+        }
+        Err(e) => return Err(to_py_err(e)),
+    };
+    let rows = PyList::empty(py);
+    for row in &result.rows {
+        let items = row
+            .iter()
+            .map(|v| attrs::value_to_py(py, v))
+            .collect::<PyResult<Vec<_>>>()?;
+        rows.append(PyTuple::new(py, items)?)?;
+    }
+    Ok((result.columns, rows))
+}
 /// Breadth-first visit order from source (source first, neighbors in ID order).
 #[pyfunction]
 fn bfs<'py>(
@@ -2996,6 +3056,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<repo::PyTransaction>()?;
     m.add_class::<repo::PyCommitInfo>()?;
     m.add_function(wrap_pyfunction!(repo::_open_repository, m)?)?;
+    m.add_function(wrap_pyfunction!(_query, m)?)?;
     m.add_function(wrap_pyfunction!(diff, m)?)?;
     m.add_function(wrap_pyfunction!(common_ancestor, m)?)?;
     m.add_function(wrap_pyfunction!(diff_since_common_ancestor, m)?)?;

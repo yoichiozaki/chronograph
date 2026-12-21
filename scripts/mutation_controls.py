@@ -46,6 +46,7 @@ REAL = "crates/chronograph-core/src/algorithms/real.rs"
 TEMPORAL = "crates/chronograph-core/src/algorithms/temporal.rs"
 REPO = "crates/chronograph-core/src/repo.rs"
 MULTI = "crates/chronograph-core/src/multi.rs"
+QUERY = "crates/chronograph-core/src/query/exec.rs"
 
 MUTATIONS = [
     Mutation(
@@ -258,6 +259,21 @@ MUTATIONS = [
         "        if self.lineage.multi && !self.unlocked {",
         "        if false && self.lineage.multi && !self.unlocked {",
         "multigraph_merges_recompute_the_projection",
+    ),
+    Mutation(
+        "a query binds the same edge twice in one MATCH",
+        QUERY,
+        "                        if self.used.contains(&(tail, head))\n"
+        "                            || !self.edge_fits(rel, tail, head, row)?",
+        "                        if false\n                            || !self.edge_fits(rel, tail, head, row)?",
+        "query_relationships_are_used_once",
+    ),
+    Mutation(
+        "variable-length patterns stop at their minimum length",
+        QUERY,
+        "            if max.is_none_or(|m| path.len() < m) {",
+        "            if max.is_none_or(|m| path.len() < m) && path.len() < min {",
+        "query_variable_length_reaches_the_maximum",
     ),
 ]
 

@@ -57,6 +57,7 @@ __all__ = [
     "NotFoundError",
     "ParallelEdgeExistsError",
     "ParallelEdgeNotFoundError",
+    "QuerySyntaxError",
     "RefConflictError",
     "RefNotFoundError",
     "ReplayConflictError",
@@ -282,6 +283,15 @@ class NegativeCycleError(InvalidValueError):
 class SnapshotFormatError(InvalidValueError):
     """Serialized snapshot data is malformed, truncated, corrupted or of an unsupported
     format version."""
+
+
+class QuerySyntaxError(InvalidValueError):
+    """The text given to :func:`~chronograph.query` is malformed; :attr:`position` is where."""
+
+    @property
+    def position(self) -> int:
+        """The character offset of the problem in the query text."""
+        return int(self.args[1])
 
 
 class RepositoryError(ChronographError, OSError):

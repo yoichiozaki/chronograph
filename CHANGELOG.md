@@ -85,6 +85,14 @@ lists the remaining limits and their reasons.
   `ParallelEdgeNotFoundError` (Rust `ParallelEdgeExists`, `ParallelEdgeNotFound`,
   `RequiresSimpleGraph`, `RequiresMultigraph`). Tested against a model, a three-way model of
   300 random merges and NetworkX.
+- **Graph query language** ([docs/query.md](docs/query.md); [decision 54](docs/decisions.md)):
+  `cg.query(snapshot, text, params=None)` (Rust `query`, `QueryResult`) runs read-only queries in
+  a subset of openCypher — `MATCH` patterns with labels, types, properties, directions and
+  variable-length trails, `WHERE` with three-valued logic, `RETURN` with `DISTINCT`, aliases,
+  grouping and the aggregates `count`, `sum`, `avg`, `min`, `max`, `collect`, `ORDER BY`, `SKIP`,
+  `LIMIT`, `$parameters` and 35 functions. Labels and types map to the `label`/`labels` node
+  attributes and the `type` edge attribute. `QuerySyntaxError` (`.position`; Rust
+  `Error::QuerySyntax`). Checked against brute force on random graphs and NetworkX.
 - Five more mutation controls (24 in total) for the new features.
 
 ### Changed

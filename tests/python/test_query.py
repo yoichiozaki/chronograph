@@ -1,0 +1,116 @@
+"""Black-box tests of the query language in the installed package, with NetworkX and plain
+Python as oracles."""
+
+from __future__ import annotations
+
+import os
+import random
+import unittest
+from typing import Any
+
+import chronograph as cg
+
+try:
+    import networkx as nx
+except ImportError:  # pragma: no cover - CI installs networkx
+    nx = None
+
+REQUIRE = os.environ.get("CHRONOGRAPH_REQUIRE_NETWORKX") == "1"
+
+
+def random_graph(seed: int, directed: bool) -> tuple[cg.Snapshot, Any]:
+    rng = random.Random(seed)
+    nodes = [f"v{i}" for i in range(rng.randrange(3, 9))]
+    oracle = nx.DiGraph() if directed else nx.Graph()
+    oracle.add_nodes_from(nodes)
+    for _ in range(rng.randrange(20)):
+        u, v = rng.sample(nodes, 2)
+        oracle.add_edge(u, v, weight=rng.randrange(1, 6))
+    for n in nodes:
+        oracle.nodes[n]["group"] = rng.choice(["red", "blue"])
+    return cg.from_networkx(oracle, attributes=True), oracle
+
+
+@unittest.skipIf(nx is None and not REQUIRE, "networkx is not installed")
+class AgainstNetworkX(unittest.TestCase):
+    def test_edge_filters_and_degrees(self) -> None:
+        for seed in range(20):
+            for directed in (True, False):
+                with self.subTest(seed=seed, directed=directed):
+                    s, oracle = random_graph(seed, directed)
+                    got = cg.query(s, "MATCH (a)-[e]->(b) WHERE weight(e) >= $w RETURN a, b ORDER BY a, b", {"w": 3})
+                    arcs = {(u, v) for u, v, w in oracle.edges(data="weight") if w >= 3}
+                    if not directed:
+                        arcs |= {(v, u) for u, v in arcs}
+                    self.assertEqual(list(got.rows), sorted(arcs))
+                    degrees = cg.query(s, "MATCH (n) RETURN id(n) AS n, degree(n) AS d")
+                    self.assertEqual({r["n"]: r["d"] for r in degrees}, dict(oracle.degree()))
+
+    def test_triangles_and_groups(self) -> None:
+        for seed in range(20):
+            with self.subTest(seed=seed):
+                s, oracle = random_graph(100 + seed, False)
+                got = cg.query(s, "MATCH (a)--(b)--(c)--(a) WHERE id(a) < id(b) < id(c) RETURN count(*)")
+                self.assertEqual(got.value(), sum(nx.triangles(oracle).values()) // 3)
+                groups = cg.query(s, "MATCH (n) RETURN n.group AS g, count(*) AS c ORDER BY g")
+                expected: dict[str, int] = {}
+                for _, g in oracle.nodes(data="group"):
+                    expected[g] = expected.get(g, 0) + 1
+                self.assertEqual(dict(groups.rows), expected)  # type: ignore[arg-type]
+
+
+class Basics(unittest.TestCase):
+    def setUp(self) -> None:
+        g = cg.Graph(directed=True)
+        g.add_node("Tokyo", {"label": "City", "pop": 37})
+        g.add_node("Osaka", {"labels": ["City", "Port"], "pop": 19})
+        g.add_node("Fuji", {"label": "Mountain"})
+        g.add_edge("Tokyo", "Osaka", 500, {"type": "RAIL"})
+        g.add_edge("Tokyo", "Fuji", 100, {"type": "ROAD"})
+        self.v1 = g.commit("v1", timestamp=1)
+        g.add_edge("Osaka", "Fuji", 300, {"type": "ROAD"})
+        self.v2 = g.commit("v2", timestamp=2)
+
+    def test_result_object(self) -> None:
+        r = cg.query(self.v2, "MATCH (c:City)-[r:ROAD]->(m) RETURN c, m, weight(r) AS w ORDER BY w")
+        self.assertEqual(r.columns, ("c", "m", "w"))
+        self.assertEqual(len(r), 2)
+        self.assertEqual(list(r), [{"c": "Tokyo", "m": "Fuji", "w": 100}, {"c": "Osaka", "m": "Fuji", "w": 300}])
+        self.assertEqual(r.column("w"), [100, 300])
+        with self.assertRaises(KeyError):
+            r.column("missing")
+        with self.assertRaises(ValueError):
+            r.value()
+        edges = cg.query(self.v2, "MATCH ()-[r]->() RETURN r ORDER BY r")
+        self.assertEqual(edges.column("r"), [["Osaka", "Fuji"], ["Tokyo", "Fuji"], ["Tokyo", "Osaka"]])
+        paths = cg.query(self.v2, "MATCH (a {pop: 37})-[p*2]->(b) RETURN p, b")
+        self.assertEqual(list(paths.rows), [([["Tokyo", "Osaka"], ["Osaka", "Fuji"]], "Fuji")])
+
+    def test_parameters_and_time_travel(self) -> None:
+        text = "MATCH (a)-[r]->(b) WHERE b.label = $label RETURN count(*)"
+        self.assertEqual(cg.query(self.v2, text, {"label": "Mountain"}).value(), 2)
+        old = self.v2.as_of(1)
+        assert old is not None
+        self.assertEqual(cg.query(old, text, {"label": "Mountain"}).value(), 1)
+        self.assertEqual(cg.query(self.v2, "RETURN $x IS NULL AS n", {"x": None}).value(), True)
+        self.assertEqual(
+            cg.query(self.v2, "RETURN $x AS x", {"x": [1, (2, 3), {"k": None}]}).value(), [1, [2, 3], {"k": None}]
+        )
+        with self.assertRaises(TypeError):
+            cg.query(self.v2, "RETURN 1", {1: 2})  # type: ignore[dict-item]
+        with self.assertRaises(TypeError):
+            cg.query(self.v2, "RETURN 1", [("x", 1)])  # type: ignore[arg-type]
+
+    def test_errors(self) -> None:
+        with self.assertRaises(cg.QuerySyntaxError) as caught:
+            cg.query(self.v2, "MATCH (é RETURN é")
+        self.assertEqual(caught.exception.position, 9)
+        self.assertIn("position 9", str(caught.exception))
+        self.assertIsInstance(caught.exception, ValueError)
+        for text in ("MATCH (a) RETURN b", "RETURN 1 / 0", "RETURN $missing", "RETURN nope(1)", "DELETE (a)"):
+            with self.subTest(text=text), self.assertRaises(cg.InvalidValueError):
+                cg.query(self.v2, text)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -438,6 +438,23 @@ attributes=False)` and `cg.to_networkx(snapshot, weight="weight")` convert in bo
 `None` values are skipped); `to_networkx` always includes attributes, and `weight=None` leaves the
 weights out, for example when a float `weight` attribute travels as an attribute.
 
+## Queries: `query`
+
+`cg.query(snapshot, text, params=None)` runs a read-only query in a subset of openCypher
+(`MATCH`, `WHERE`, `RETURN`, `ORDER BY`, `SKIP`, `LIMIT`, aggregation, variable-length patterns;
+see the [query language](query.md)) and returns a `QueryResult`:
+
+```python
+hubs = cg.query(base, "MATCH (a)-[e]->(b) WHERE weight(e) <= $max RETURN a, count(*) AS n ORDER BY n DESC, a", {"max": 4})
+assert hubs.columns == ("a", "n") and list(hubs)[0] == {"a": "Nagoya", "n": 1}
+assert cg.query(base, "MATCH (a)-->(b)-->(c) RETURN count(*)").value() == 3
+```
+
+| Member | Description |
+|---|---|
+| `query(snapshot, text, params=None)` | Run a query; `params` maps parameter names (`$name`) to values. |
+| `QueryResult.columns`, `.rows`, `iter(r)`, `len(r)`, `.column(name)`, `.value()` | Column names; tuples of values; `{column: value}` dicts; row count; one column; the single value. |
+
 ## Repositories: durable, shared histories
 
 A `Repository` stores whole histories on disk under their commit IDs, with named refs that any
@@ -518,6 +535,7 @@ matching built-in exception:
 | `NotAcyclicError` | `ValueError` | cycle in `topological_sort` | `.cycle` |
 | `NegativeCycleError` | `ValueError` | cycle of negative cost in the Bellman–Ford and Johnson functions | `.cycle` |
 | `SnapshotFormatError` | `ValueError` | invalid serialized data | |
+| `QuerySyntaxError` | `ValueError` | malformed query text (an `InvalidValueError`) | `.position` |
 | `MergeConflictError` | `ValueError` | conflicting change set or merge | `.conflicts` |
 | `ReplayConflictError` | `ValueError` | a commit that does not apply during `rebase` or `amend` (a `MergeConflictError`) | `.version_id`, `.conflicts` |
 | `NotConnectedError` | `ValueError` | an algorithm-library measure that needs a connected (strongly connected) graph | |
