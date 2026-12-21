@@ -773,14 +773,43 @@ fn releasing_handles_frees_them() {
     )
     .at("index"));
     assert_eq!(s.live_handles(), (1, 1));
+    // A batch with any unknown, wrong-kind, repeated or malformed entry releases nothing.
+    for (snapshots, indexes) in [
+        (format!("[{h},12345]"), format!("[{i}]")),
+        (format!("[{h}]"), format!("[{h}]")),
+        (format!("[{i}]"), "[]".to_string()),
+        (format!("[{h},{h}]"), "[]".to_string()),
+        (format!("[{h},-1]"), "[]".to_string()),
+        (format!("[{h},\"{h}\"]"), "[]".to_string()),
+        (format!("[{h}]"), "5".to_string()),
+    ] {
+        let e = err(
+            &mut s,
+            &format!(r#"{{"op":"release","snapshots":{snapshots},"indexes":{indexes}}}"#),
+        );
+        assert_eq!(
+            name(&e),
+            "HandleError",
+            "{snapshots} {indexes}: {}",
+            e.to_text()
+        );
+        assert_eq!(s.live_handles(), (1, 1), "{snapshots} {indexes}");
+    }
+    // Tagged handles are handles too, as in every other field.
     let released = ok(
         &mut s,
-        &format!(r#"{{"op":"release","snapshots":[{h},12345],"indexes":[{i}]}}"#),
+        &format!(
+            r#"{{"op":"release","snapshots":[{{"$int":"{h}"}}],"indexes":[{{"$int":"{i}"}}]}}"#
+        ),
     );
     assert_eq!(int(released.at("released")), 2);
     assert_eq!(s.live_handles(), (0, 0));
     let e = err(&mut s, &format!(r#"{{"op":"info","snapshot":{h}}}"#));
     assert_eq!(name(&e), "HandleError");
+    let again = err(&mut s, &format!(r#"{{"op":"release","snapshots":[{h}]}}"#));
+    assert_eq!(name(&again), "HandleError", "a released handle is unknown");
+    let none = ok(&mut s, r#"{"op":"release"}"#);
+    assert_eq!(int(none.at("released")), 0);
     let next = create(&mut s, true, &DAG);
     assert!(next > i, "handles are never reused");
 }

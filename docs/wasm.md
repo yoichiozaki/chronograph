@@ -61,8 +61,10 @@ fields, unknown operations and mistyped values are errors (`RequestError`), neve
 rejected request changes nothing.
 
 **Handles.** Snapshots and incremental indexes live in the module and are addressed by integer
-handles. Handles are never reused, so a released or unknown handle is a `HandleError`. Release
-handles you no longer need with `release`; `handles` reports how many are alive.
+handles (numbers, or `$int` tags like any integer). Handles are never reused, so a released or
+unknown handle is a `HandleError`. Release handles you no longer need with `release`, which checks
+its whole request first: every entry must be a live handle of the listed kind (`snapshots` or
+`indexes`), listed once, or nothing is released; `handles` reports how many are alive.
 
 **Values.** Requests and responses are standard JSON with three tagged forms, each an object with
 exactly one key, that keep values exact where JSON or JavaScript cannot:

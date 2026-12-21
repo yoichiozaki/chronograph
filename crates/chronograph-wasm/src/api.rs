@@ -13,7 +13,7 @@ use chronograph_core::{
 use crate::args::Args;
 use crate::convert::{
     ApiError, attrs_json, base64_decode, base64_encode, diff_json, float, int, read_attrs,
-    read_diff, read_params, uint, value_json,
+    read_diff, read_int, read_params, uint, value_json,
 };
 use crate::json::{self, Json, obj};
 use crate::library;
@@ -470,18 +470,35 @@ impl Session {
             .ok_or_else(|| handle_error(a.field(key), Some(h)))
     }
 
-    fn handles(a: &Args, key: &str) -> Result<Vec<u64>, ApiError> {
+    /// A list of handles to release, each a handle number (plain or `$int`), live in `live`,
+    /// listed once. Checked completely before anything is released, so a release either frees
+    /// every listed handle or fails with a `HandleError` naming the first bad entry.
+    fn handles(a: &Args, key: &str, live: impl Fn(u64) -> bool) -> Result<Vec<u64>, ApiError> {
         let Some(j) = a.opt(key) else {
             return Ok(Vec::new());
         };
         let Json::Arr(items) = j else {
             return Err(handle_error(a.field(key), None));
         };
+        let mut seen = std::collections::BTreeSet::new();
         items
             .iter()
-            .map(|x| match x {
-                Json::Int(i) => u64::try_from(*i).map_err(|_| handle_error(a.field(key), None)),
-                _ => Err(handle_error(a.field(key), None)),
+            .enumerate()
+            .map(|(i, x)| {
+                let field = format!("{}[{i}]", a.field(key));
+                let h = read_int(x, &field)
+                    .ok()
+                    .and_then(|h| u64::try_from(h).ok())
+                    .ok_or_else(|| handle_error(field.clone(), None))?;
+                if !live(h) {
+                    return Err(handle_error(field, Some(h)));
+                }
+                if !seen.insert(h) {
+                    let mut e = handle_error(field.clone(), Some(h));
+                    e.message = format!("{field}: {h} is listed twice");
+                    return Err(e);
+                }
+                Ok(h)
             })
             .collect()
     }
@@ -525,7 +542,10 @@ impl Session {
                     ("indexes", uint(indexes as u128)),
                 ]))
             }
-            "release" => Out::Release(Self::handles(a, "snapshots")?, Self::handles(a, "indexes")?),
+            "release" => Out::Release(
+                Self::handles(a, "snapshots", |h| self.snapshots.contains_key(&h))?,
+                Self::handles(a, "indexes", |h| self.indexes.contains_key(&h))?,
+            ),
             "create" => {
                 let directed = a.bool_or("directed", true)?;
                 let mut g = if a.bool_or("multigraph", false)? {

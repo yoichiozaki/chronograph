@@ -255,6 +255,20 @@ check("distance bounds take any unsigned 128-bit BigInt", () => {
   cg.release([cycle.snapshot]);
 });
 
+check("release frees exactly the listed live handles, BigInt or number", () => {
+  const before = cg.call("handles");
+  const { snapshot: h } = cg.create({ edits: [{ op: "add_node", id: "a" }] });
+  const { index: i } = cg.call("index", { snapshot: h, kind: "shortest_paths", source: "a" });
+  assert.equal(cg.call("info", { snapshot: BigInt(h) }).nodes, 1);
+  for (const [snapshots, indexes] of [[[h, 99999], []], [[h], [h]], [[i], []], [[h, h], []], [[h], [i, -1]]]) {
+    assert.throws(() => cg.release(snapshots, indexes), (e) => e.name === "HandleError", JSON.stringify([snapshots, indexes]));
+  }
+  assert.deepEqual(cg.call("handles"), { snapshots: before.snapshots + 1, indexes: before.indexes + 1 }, "nothing was released");
+  assert.deepEqual(cg.release([BigInt(h)], [BigInt(i)]), { released: 2 });
+  assert.deepEqual(cg.call("handles"), before);
+  assert.throws(() => cg.release([h]), (e) => e.name === "HandleError", "already released");
+});
+
 check("create() reports unknown options instead of ignoring them", () => {
   const before = cg.call("handles").snapshots;
   for (const options of [{ directd: false }, { edit: [{ op: "add_node", id: "a" }] }, { directed: false, mesage: "x" }]) {
