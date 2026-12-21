@@ -7,7 +7,8 @@ engine (target/wasm32-unknown-unknown/wasm/chronograph_wasm.wasm, built with
 ``cargo build --profile wasm --target wasm32-unknown-unknown -p chronograph-wasm``),
 build/site/demo/data.json (written by scripts/demo_data.py) and
 build/site/demo/resilience/data.json (written by scripts/resilience_data.py), both with the
-installed library.
+installed library. Every required input is checked before anything is written: the build never
+falls back to an engine left in the output directory by an earlier build.
 
     python scripts/build_site.py [--out build/site]
 """
@@ -24,6 +25,8 @@ from pathlib import Path
 import markdown
 
 ROOT = Path(__file__).resolve().parents[1]
+ENGINE = ROOT / "target" / "wasm32-unknown-unknown" / "wasm" / "chronograph_wasm.wasm"
+RUSTDOC = ROOT / "target" / "doc"
 REPO = "https://github.com/yoichiozaki/chronograph"
 NAV = [
     ("Overview", "index.html"),
@@ -126,23 +129,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out", type=Path, default=ROOT / "build" / "site")
     args = ap.parse_args(argv)
     out: Path = args.out
-    out.mkdir(parents=True, exist_ok=True)
-    for sub in ("assets", "demo", "playground"):
-        shutil.copytree(ROOT / "site" / sub, out / sub, dirs_exist_ok=True)
-    for source in PAGES:
-        render(source, out)
-    rustdoc = ROOT / "target" / "doc"
-    if rustdoc.exists():
-        shutil.copytree(rustdoc, out / "rustdoc", dirs_exist_ok=True)
-    else:
-        print("warning: target/doc missing; run `cargo doc --no-deps -p chronograph-core` first", file=sys.stderr)
-    wasm = out / "playground" / "chronograph.wasm"
-    built = ROOT / "target" / "wasm32-unknown-unknown" / "wasm" / "chronograph_wasm.wasm"
-    if built.exists():
-        shutil.copyfile(built, wasm)
-    if not wasm.exists():
+    # Every input is checked before anything is written, so that an output directory left by an
+    # earlier build (with its engine and data) cannot stand in for a missing input.
+    if not ENGINE.is_file():
         print(
-            "error: the playground engine is missing; run `cargo build --locked --profile wasm "
+            f"error: the playground engine {ENGINE} is missing; run `cargo build --locked --profile wasm "
             "--target wasm32-unknown-unknown -p chronograph-wasm` first",
             file=sys.stderr,
         )
@@ -153,6 +144,17 @@ def main(argv: list[str] | None = None) -> int:
     if not (out / "demo" / "resilience" / "data.json").exists():
         print("error: Resilience Lab data missing; run `python scripts/resilience_data.py` first", file=sys.stderr)
         return 1
+    engine = ENGINE.read_bytes()
+    out.mkdir(parents=True, exist_ok=True)
+    for sub in ("assets", "demo", "playground"):
+        shutil.copytree(ROOT / "site" / sub, out / sub, dirs_exist_ok=True)
+    for source in PAGES:
+        render(source, out)
+    if RUSTDOC.exists():
+        shutil.copytree(RUSTDOC, out / "rustdoc", dirs_exist_ok=True)
+    else:
+        print("warning: target/doc missing; run `cargo doc --no-deps -p chronograph-core` first", file=sys.stderr)
+    (out / "playground" / "chronograph.wasm").write_bytes(engine)
     (out / ".nojekyll").write_text("", encoding="utf-8")
     print(f"site written to {out}")
     return 0
