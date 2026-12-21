@@ -3,6 +3,10 @@
 Everything the project claims is backed by a command you can rerun. `scripts/verify.py` drives
 the checks and writes machine-readable evidence (commands, exit codes, test counts, durations and
 a source fingerprint that includes uncommitted files) to `build/evidence/<profile>-<timestamp>/`.
+The fingerprint hashes every source, build and test input (the crates, the Python package, tests,
+examples, scripts, the documentation pages that run as tests, the manifests and requirement files,
+and the readme and license files that pyproject.toml packs into the distributions), never
+generated output or caches.
 A profile exits nonzero when a mandatory step fails, errors, times out or cannot run because a tool
 is missing; a missing tool is never reported as a pass.
 

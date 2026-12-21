@@ -51,12 +51,16 @@ FINGERPRINT_INPUTS = (
     "rust-toolchain.toml",
     "pyproject.toml",
     "requirements-dev.txt",
+    "requirements-test.txt",
     "crates",
     "python",
     "acceptance",
     "examples",
     "scripts",
     "tests",
+    # README.md and these pages run as tests (tests/python/test_docs.py); README.md is also the
+    # package's long description, which fingerprint_inputs() adds from pyproject.toml.
+    "docs",
 )
 SKIP_DIRS = {"target", "__pycache__", ".mypy_cache", ".ruff_cache", ".pytest_cache", ".venv"}
 PY_LINT_PATHS = ["python", "examples", "tests/python", "scripts"]
@@ -254,11 +258,25 @@ def unittest_counts(output: str) -> dict[str, int]:
     return counts
 
 
-def source_fingerprint() -> dict[str, object]:
+def fingerprint_inputs(root: Path = ROOT) -> list[str]:
+    """The files and directories (relative to ``root``) whose content the evidence fingerprint
+    covers: FINGERPRINT_INPUTS and the files that pyproject.toml packs into the distributions
+    (the readme and the license files)."""
+    import tomllib
+
+    project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8")).get("project", {})
+    readme = project.get("readme")
+    extra = [readme["file"] if isinstance(readme, dict) else readme] if readme else []
+    for pattern in project.get("license-files", []):
+        extra += [p.relative_to(root).as_posix() for p in sorted(root.glob(pattern))]
+    return sorted({*FINGERPRINT_INPUTS, *extra})
+
+
+def source_fingerprint(root: Path = ROOT) -> dict[str, object]:
     digest = hashlib.sha256()
     files = 0
-    for entry in FINGERPRINT_INPUTS:
-        path = ROOT / entry
+    for entry in fingerprint_inputs(root):
+        path = root / entry
         if path.is_file():
             candidates = [path]
         elif path.exists():
@@ -266,14 +284,14 @@ def source_fingerprint() -> dict[str, object]:
         else:
             candidates = []
         for p in candidates:
-            digest.update(p.relative_to(ROOT).as_posix().encode() + b"\0")
+            digest.update(p.relative_to(root).as_posix().encode() + b"\0")
             digest.update(p.read_bytes().replace(b"\r\n", b"\n") + b"\0")
             files += 1
     info: dict[str, object] = {"sha256": digest.hexdigest(), "files": files}
     git = shutil.which("git")
-    if git and (ROOT / ".git").exists():
-        head = subprocess.run([git, "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True, check=False)
-        dirty = subprocess.run([git, "status", "--porcelain"], cwd=ROOT, capture_output=True, text=True, check=False)
+    if git and (root / ".git").exists():
+        head = subprocess.run([git, "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True, check=False)
+        dirty = subprocess.run([git, "status", "--porcelain"], cwd=root, capture_output=True, text=True, check=False)
         info["git_head"] = head.stdout.strip() or None
         info["git_dirty_entries"] = len([line for line in dirty.stdout.splitlines() if line.strip()])
     return info
