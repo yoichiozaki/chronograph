@@ -757,3 +757,26 @@ fn johnson_keeps_cost_differences_that_reweighting_rounds_away() {
         }
     }
 }
+
+#[test]
+fn spanning_edges_tie_equal_costs_whatever_the_sign_of_zero() {
+    for (zero, other) in [(0.0, -0.0), (-0.0, 0.0)] {
+        for order in [["a", "b", "c"], ["c", "b", "a"]] {
+            let mut g = Graph::undirected();
+            g.add_nodes(order).unwrap();
+            for (u, v, c) in [("b", "c", other), ("a", "c", zero), ("a", "b", zero)] {
+                g.add_edge(u, v, 1).unwrap();
+                g.set_edge_attr(u, v, "cost", c).unwrap();
+            }
+            let s = g.commit("zeros");
+            for forest in [
+                minimum_spanning_edges(&s, "cost").unwrap(),
+                maximum_spanning_edges(&s, "cost").unwrap(),
+            ] {
+                let pairs: Vec<(&str, &str)> =
+                    forest.iter().map(|(u, v, _)| (&**u, &**v)).collect();
+                assert_eq!(pairs, [("a", "b"), ("a", "c")]);
+            }
+        }
+    }
+}

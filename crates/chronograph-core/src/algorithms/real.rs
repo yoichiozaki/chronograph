@@ -930,10 +930,12 @@ fn spanning(snapshot: &Snapshot, weight: &str, maximum: bool) -> Result<Vec<Real
         }
     }
     edges.sort_by(|a, b| {
+        // Adding 0.0 turns -0.0 into 0.0, so equal costs tie whatever the sign of zero.
+        let (x, y) = (a.2 + 0.0, b.2 + 0.0);
         let by_cost = if maximum {
-            b.2.total_cmp(&a.2)
+            y.total_cmp(&x)
         } else {
-            a.2.total_cmp(&b.2)
+            x.total_cmp(&y)
         };
         by_cost.then((a.0, a.1).cmp(&(b.0, b.1)))
     });
