@@ -306,6 +306,20 @@ assert paths.tree() == {"Fukuoka": "Osaka", "Nagoya": "Tokyo", "Osaka": "Nagoya"
 else rebuilds) or `"dynamic"` (removals and cost increases are repaired too).
 `shortest_path(snapshot, source, target)` answers a single pair without building an index.
 
+Distances after `at()` always equal a fresh build. When several paths have the same cost, an
+updated index may keep a different witness (`path_to`, `tree`) than a fresh build would choose:
+
+```python
+square = cg.from_edges([("s", "b"), ("b", "t"), ("s", "a")])
+second = square.branch()
+second.add_edge("a", "t")                            # a second route of the same cost
+tip = second.commit("second route")
+moved, fresh = cg.sssp(square, "s").at(tip), cg.sssp(tip, "s")
+assert moved.distances() == fresh.distances()
+for route in (moved.path_to("t"), fresh.path_to("t")):   # possibly different, both shortest
+    assert sum(tip.weight(u, v) for u, v in zip(route, route[1:])) == fresh.distance_to("t")
+```
+
 ## Connectivity and structure
 
 ```python
