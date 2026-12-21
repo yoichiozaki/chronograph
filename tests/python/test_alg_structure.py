@@ -279,12 +279,18 @@ class Cycles(OracleCase):
                 r = [r[0], *reversed(r[1:])]
             return tuple(r)
 
+        # A cycle through a complete DAG's source and sink, beside a 3-cycle with a DAG tail.
+        dag = [(f"d{i:02}", f"d{j:02}") for i in range(12) for j in range(i + 1, 12)]
+        tail = [("a", "b"), ("b", "c"), ("c", "a"), ("c", "d00"), ("d11", "e"), ("e", "d00")]
+        fixed = [(True, build(True, [], [(u, v, 1) for u, v in dag + tail]))]
         for seed, directed in itertools.product(SEEDS, (False, True)):
-            s, g = random_pair(seed, 9, 16 if directed else 13, directed=directed, loops=True)
+            fixed.append((directed, random_pair(seed, 9, 16 if directed else 13, directed=directed, loops=True)))
+        for directed, (s, g) in fixed:
             want = sorted(canon(c, directed) for c in nx.simple_cycles(g))
             got = alg.simple_cycles(s)
             self.assertEqual([tuple(c) for c in got], want)
-            for bound in (1, 3, 4):
+            n = g.number_of_nodes()
+            for bound in (1, 2, 3, 4, n - 1, n, n + 1):
                 wb = sorted(canon(c, directed) for c in nx.simple_cycles(g, length_bound=bound))
                 self.assertEqual([tuple(c) for c in alg.simple_cycles(s, length_bound=bound)], wb)
             self.assertEqual(len(alg.simple_cycles(s, limit=2)), min(2, len(want)))

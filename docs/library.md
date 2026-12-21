@@ -245,7 +245,7 @@ assert morning.edge_attr("HND", "ITM", "time") == [480]
 | Function | Method | Cost |
 |---|---|---|
 | `find_cycle`, `girth` | DFS; BFS from every node | `O(n + m)`; `O(n m)` |
-| `simple_cycles` | Johnson's algorithm (directed), with `length_bound` and `limit` | output-sensitive |
+| `simple_cycles` | Johnson's algorithm, or Gupta and Suzumura's bounded search when `length_bound` is below `n` (as NetworkX), from each node `s` in ID order within the strongly connected component of `s` (its biconnected blocks if undirected) among the nodes not before `s`, so acyclic regions are never explored; `limit` stops early | `O((n + m)(c + 1))` for `c` cycles; bounded by `k`: `O((c + n)(k - 1) d^k)` for average degree `d` |
 | `cycle_basis`, `minimum_cycle_basis` | Paton (exact NetworkX port); de Pina with the lifted-graph search | `O(n m)`; `O(m^2 n)` |
 | `is_eulerian`, `is_semieulerian`, `has_eulerian_path`, `eulerian_circuit`, `eulerian_path` | Hierholzer | `O(n + m)` |
 | `all_simple_paths`, `is_simple_path` | Iterative DFS with `cutoff` (NetworkX ≥ 3.4 semantics) | output-sensitive |
