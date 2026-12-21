@@ -150,14 +150,15 @@ pub fn is_independent_set(snapshot: &Snapshot, nodes: &[&str]) -> Result<bool> {
 
 /// A dominating set (every node is in it or adjacent to it; out-neighbors if directed): starts
 /// from `start_with` (default the smallest node) and repeatedly adds the smallest undominated
-/// node. Sorted.
+/// node. Sorted. `NodeNotFound` for an unknown `start_with`, even on an empty graph.
 pub fn dominating_set(snapshot: &Snapshot, start_with: Option<&str>) -> Result<Vec<Arc<str>>> {
     let g = snapshot.frozen();
     let n = g.n();
+    let start = start_with.map(|s| g.index(s)).transpose()?;
     if n == 0 {
         return Ok(Vec::new());
     }
-    let start = start_with.map(|s| g.index(s)).transpose()?.unwrap_or(0);
+    let start = start.unwrap_or(0);
     let mut dominated = vec![false; n];
     let mut chosen = vec![false; n];
     let add = |v: usize, dominated: &mut Vec<bool>, chosen: &mut Vec<bool>| {
@@ -294,5 +295,22 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn dominating_sets_check_the_start_on_empty_graphs() {
+        let empty = snapshot(&[], &[]);
+        assert!(dominating_set(&empty, None).unwrap().is_empty());
+        assert_eq!(
+            dominating_set(&empty, Some("missing")).unwrap_err(),
+            Error::NodeNotFound("missing".into())
+        );
+        let s = snapshot(&["c"], &[("a", "b")]);
+        assert_eq!(
+            dominating_set(&s, Some("missing")).unwrap_err(),
+            Error::NodeNotFound("missing".into())
+        );
+        assert_eq!(strs(&dominating_set(&s, Some("b")).unwrap()), ["b", "c"]);
+        assert_eq!(strs(&dominating_set(&s, None).unwrap()), ["a", "c"]);
     }
 }
