@@ -21,6 +21,8 @@ pub(crate) const NONE: u32 = u32::MAX;
 pub(crate) struct Frozen {
     pub(crate) directed: bool,
     pub(crate) ids: Vec<Arc<str>>,
+    /// Lineage handle of each node index.
+    pub(crate) handles: Vec<Handle>,
     out_off: Vec<usize>,
     out_to: Vec<u32>,
     out_w: Vec<u64>,
@@ -71,6 +73,7 @@ impl Frozen {
         Frozen {
             directed: snapshot.is_directed(),
             ids: order.iter().map(|&h| names.arc(h)).collect(),
+            handles: order,
             out_off,
             out_to,
             out_w,

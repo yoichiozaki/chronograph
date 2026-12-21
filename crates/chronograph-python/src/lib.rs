@@ -47,6 +47,7 @@ mod exc {
     pyo3::import_exception!(chronograph._errors, LimitExceededError);
     pyo3::import_exception!(chronograph._errors, NotConnectedError);
     pyo3::import_exception!(chronograph._errors, ConvergenceError);
+    pyo3::import_exception!(chronograph._errors, NegativeCycleError);
 }
 
 fn to_py_err(e: core::Error) -> PyErr {
@@ -68,6 +69,7 @@ fn to_py_err(e: core::Error) -> PyErr {
             exc::GraphKindError::new_err((msg,))
         }
         E::NotAcyclic { cycle } => exc::NotAcyclicError::new_err((msg, cycle)),
+        E::NegativeCycle(cycle) => exc::NegativeCycleError::new_err((msg, cycle)),
         E::InvalidFormat(_) => exc::SnapshotFormatError::new_err((msg,)),
         E::Overflow(_) | E::CapacityExceeded => exc::LimitExceededError::new_err((msg,)),
         E::NotConnected(_) => exc::NotConnectedError::new_err((msg,)),

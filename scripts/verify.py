@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import datetime as _dt
 import hashlib
+import io
 import json
 import os
 import platform
@@ -1226,6 +1227,11 @@ PROFILES = ("quick", "full", "dist", "bench")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    # Tool output is echoed verbatim; never let a console encoding (for example cp932) abort
+    # the run on a character it cannot represent.
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, io.TextIOWrapper):
+            stream.reconfigure(errors="backslashreplace")
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--profile", choices=PROFILES, required=True)
     parser.add_argument(

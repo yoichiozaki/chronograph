@@ -2,6 +2,31 @@
 Evidence-backed status. Superseded results are marked *stale*. Raw logs live under ignored `build/evidence/`
 and benchmark data under ignored `build/bench/`.
 
+## 0.4.0: the former non-goals (in progress, 2026-12-21)
+
+The owner asked whether the README's non-goals are technically impossible and, if not, to implement
+them. They were scope decisions of the 0.1 mandate ("record as future ideas"), not impossibilities
+([decision 42](docs/decisions.md)). 0.4.0 adds them as opt-in features, in dependency order, without
+changing the existing contracts (exact `u64` weights, acceptance suite unchanged).
+
+| Track | State | Evidence |
+|---|---|---|
+| Node and edge attributes (versioned, diffs, merges, histories, format v2, digest, Python, NetworkX) | PASS (local) | commit 06fa6f7; Rust `tests/attributes.rs` 9 tests incl. a 60-round random model check and 20 malformed v2 encodings; Python `test_attributes.py` 22 tests; quick 13/13 `build/evidence/quick-20261221T080347Z/` |
+| Float and negative weights (attribute weights in the library) | PASS (local) | 16 functions (Dijkstra family, Bellman–Ford family, negative cycles, Johnson, spanning edges) in `algorithms/real.rs`; Rust `tests/real_weights.rs` (900 random graphs against brute force, exact dyadic costs); Python `test_alg_real.py` against NetworkX 3.7; quick 13/13 `build/evidence/quick-20261221T082322Z/` |
+| Commit timestamps, time travel, time windows | pending | |
+| Temporal (time-respecting) paths | pending | |
+| Historical corrections (amend, rebase) | pending | |
+| Durable repositories, stable commit IDs | pending | |
+| Multi-process transactions, replication | pending | |
+| Parallel edges | pending | |
+| Graph query language | pending | |
+| Incremental algorithm library | pending | |
+| WebAssembly build and browser GUI | pending | |
+| GPU | pending (evaluation) | |
+
+Next commands: `python scripts/verify.py --profile quick`; Python tests with
+`python -I -m unittest discover -s tests/python -t tests/python` against an installed wheel.
+
 ## Algorithm library (2026-12-21)
 
 The owner asked for the static graph algorithms of nimnet (a NetworkX-inspired Nim library) as a

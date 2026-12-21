@@ -1,0 +1,511 @@
+//! Real-valued edge costs (fractional and negative weights read from an attribute), checked
+//! against brute force on small random graphs. Costs are multiples of 1/4 with small
+//! magnitudes, so every floating-point sum is exact and results can be compared exactly.
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use chronograph_core::algorithms::{
+    all_pairs_bellman_ford_path_length, all_pairs_dijkstra_path_length, bellman_ford_path,
+    bellman_ford_path_length, dijkstra_path, dijkstra_path_length, find_negative_cycle, johnson,
+    maximum_spanning_edges, minimum_spanning_edges, multi_source_dijkstra_path_length,
+    negative_edge_cycle, single_source_bellman_ford, single_source_bellman_ford_path_length,
+    single_source_dijkstra, single_source_dijkstra_path_length,
+};
+use chronograph_core::{Error, Graph, Snapshot, Value};
+use common::Rng;
+
+fn name(i: usize) -> String {
+    format!("n{i}")
+}
+
+/// A random graph with its arc costs (both directions of an undirected edge).
+struct Case {
+    n: usize,
+    arcs: BTreeMap<(usize, usize), f64>,
+    edges: Vec<(usize, usize, f64)>,
+    snapshot: Snapshot,
+}
+
+fn random_case(rng: &mut Rng, directed: bool, negative: bool) -> Case {
+    let n = 2 + rng.below(5) as usize;
+    let mut g = Graph::new(directed);
+    for i in 0..n {
+        g.add_node(&name(i)).unwrap();
+    }
+    let (mut arcs, mut edges) = (BTreeMap::new(), Vec::new());
+    let shift = if negative { 1.0 } else { 0.0 };
+    for _ in 0..rng.below(12) {
+        let (u, v) = (rng.below(n as u64) as usize, rng.below(n as u64) as usize);
+        let (u, v) = if directed || u <= v { (u, v) } else { (v, u) };
+        if arcs.contains_key(&(u, v)) {
+            continue;
+        }
+        let weight = 1 + rng.below(4);
+        g.add_edge(&name(u), &name(v), weight).unwrap();
+        let cost = match rng.below(3) {
+            0 => weight as f64,
+            1 => {
+                let c = rng.below(13) as f64 / 4.0 - shift;
+                g.set_edge_attr(&name(u), &name(v), "cost", Value::Float(c))
+                    .unwrap();
+                c
+            }
+            _ => {
+                let c = rng.below(5) as i64 - shift as i64;
+                g.set_edge_attr(&name(u), &name(v), "cost", Value::Int(c))
+                    .unwrap();
+                c as f64
+            }
+        };
+        edges.push((u, v, cost));
+        arcs.insert((u, v), cost);
+        if !directed {
+            arcs.insert((v, u), cost);
+        }
+    }
+    Case {
+        n,
+        arcs,
+        edges,
+        snapshot: g.commit("case"),
+    }
+}
+
+impl Case {
+    fn reachable(&self, s: usize) -> Vec<bool> {
+        let mut seen = vec![false; self.n];
+        let mut stack = vec![s];
+        seen[s] = true;
+        while let Some(u) = stack.pop() {
+            for (&(a, b), _) in self.arcs.range((u, 0)..(u + 1, 0)) {
+                debug_assert_eq!(a, u);
+                if !seen[b] {
+                    seen[b] = true;
+                    stack.push(b);
+                }
+            }
+        }
+        seen
+    }
+
+    /// Every simple cycle of the arc graph (a 2-cycle for each undirected edge, self-loops
+    /// included), as node lists without the repeated first node.
+    fn cycles(&self) -> Vec<Vec<usize>> {
+        fn extend(case: &Case, start: usize, path: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
+            let u = *path.last().unwrap();
+            for (&(_, v), _) in case.arcs.range((u, 0)..(u + 1, 0)) {
+                if v == start {
+                    out.push(path.clone());
+                } else if v > start && !path.contains(&v) {
+                    path.push(v);
+                    extend(case, start, path, out);
+                    path.pop();
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for start in 0..self.n {
+            extend(self, start, &mut vec![start], &mut out);
+        }
+        out
+    }
+
+    fn cost(&self, walk: &[usize]) -> f64 {
+        walk.windows(2).map(|w| self.arcs[&(w[0], w[1])]).sum()
+    }
+
+    fn negative_cycle_from(&self, s: usize) -> bool {
+        let seen = self.reachable(s);
+        self.cycles().iter().any(|c| {
+            let mut closed = c.clone();
+            closed.push(c[0]);
+            self.cost(&closed) < 0.0 && seen[c[0]]
+        })
+    }
+
+    /// Cheapest simple-path costs from `s` (valid when no negative cycle is reachable).
+    fn best(&self, s: usize) -> BTreeMap<usize, f64> {
+        fn walk(case: &Case, path: &mut Vec<usize>, cost: f64, best: &mut BTreeMap<usize, f64>) {
+            let u = *path.last().unwrap();
+            let entry = best.entry(u).or_insert(f64::INFINITY);
+            if cost < *entry {
+                *entry = cost;
+            }
+            for (&(_, v), &c) in case.arcs.range((u, 0)..(u + 1, 0)) {
+                if !path.contains(&v) && c < f64::INFINITY {
+                    path.push(v);
+                    walk(case, path, cost + c, best);
+                    path.pop();
+                }
+            }
+        }
+        let mut best = BTreeMap::new();
+        walk(self, &mut vec![s], 0.0, &mut best);
+        best
+    }
+
+    fn index(&self, id: &str) -> usize {
+        id[1..].parse().unwrap()
+    }
+
+    fn walk_of(&self, path: &[Arc<str>]) -> Vec<usize> {
+        path.iter().map(|id| self.index(id)).collect()
+    }
+
+    fn assert_path(&self, s: usize, v: usize, path: &[Arc<str>], cost: f64) {
+        let walk = self.walk_of(path);
+        assert_eq!((walk[0], *walk.last().unwrap()), (s, v), "{path:?}");
+        assert!(
+            walk.windows(2)
+                .all(|w| self.arcs.contains_key(&(w[0], w[1])))
+        );
+        assert_eq!(self.cost(&walk), cost, "{path:?}");
+    }
+
+    fn assert_negative_cycle(&self, cycle: &[Arc<str>]) {
+        let walk = self.walk_of(cycle);
+        assert!(
+            walk.len() >= 2 && walk[0] == *walk.last().unwrap(),
+            "{cycle:?}"
+        );
+        assert!(
+            walk.windows(2)
+                .all(|w| self.arcs.contains_key(&(w[0], w[1])))
+        );
+        assert!(self.cost(&walk) < 0.0, "{cycle:?} is not negative");
+        let smallest = walk.iter().min().unwrap();
+        assert_eq!(walk[0], *smallest, "cycles start at their smallest node");
+    }
+
+    fn spanning_total(&self, maximum: bool) -> f64 {
+        // Brute force over edge subsets: a spanning forest has n - c edges and no cycle.
+        let edges: Vec<(usize, usize, f64)> =
+            self.edges.iter().copied().filter(|e| e.0 != e.1).collect();
+        let mut parent: Vec<usize> = (0..self.n).collect();
+        fn find(p: &mut [usize], mut x: usize) -> usize {
+            while p[x] != x {
+                x = p[x];
+            }
+            x
+        }
+        for &(u, v, _) in &edges {
+            let (a, b) = (find(&mut parent, u), find(&mut parent, v));
+            parent[a] = b;
+        }
+        let components = (0..self.n).filter(|&v| find(&mut parent, v) == v).count();
+        let size = self.n - components;
+        let mut best: Option<f64> = None;
+        for mask in 0u32..(1 << edges.len()) {
+            if mask.count_ones() as usize != size {
+                continue;
+            }
+            let mut p: Vec<usize> = (0..self.n).collect();
+            let mut total = 0.0;
+            let mut forest = true;
+            for (i, &(u, v, c)) in edges.iter().enumerate() {
+                if mask & (1 << i) != 0 {
+                    let (a, b) = (find(&mut p, u), find(&mut p, v));
+                    if a == b {
+                        forest = false;
+                        break;
+                    }
+                    p[a] = b;
+                    total += c;
+                }
+            }
+            if forest {
+                best = Some(match best {
+                    Some(b) if maximum => b.max(total),
+                    Some(b) => b.min(total),
+                    None => total,
+                });
+            }
+        }
+        best.unwrap_or(0.0)
+    }
+}
+
+#[test]
+fn bellman_ford_and_johnson_match_brute_force() {
+    let mut rng = Rng::new(0x5eed_f00d);
+    let (mut negative_cases, mut clean_cases) = (0, 0);
+    for round in 0..400 {
+        let case = random_case(&mut rng, round % 2 == 0, true);
+        let s = &case.snapshot;
+        let any_negative = case.cycles().iter().any(|c| {
+            let mut closed = c.clone();
+            closed.push(c[0]);
+            case.cost(&closed) < 0.0
+        });
+        assert_eq!(negative_edge_cycle(s, "cost").unwrap(), any_negative);
+        if any_negative {
+            negative_cases += 1;
+            assert!(matches!(johnson(s, "cost"), Err(Error::NegativeCycle(_))));
+            assert!(matches!(
+                all_pairs_bellman_ford_path_length(s, "cost"),
+                Err(Error::NegativeCycle(_))
+            ));
+        } else {
+            clean_cases += 1;
+            let paths = johnson(s, "cost").unwrap();
+            let lengths = all_pairs_bellman_ford_path_length(s, "cost").unwrap();
+            for src in 0..case.n {
+                let best = case.best(src);
+                let from = &paths[name(src).as_str()];
+                assert_eq!(from.len(), best.len());
+                for (&v, &cost) in &best {
+                    case.assert_path(src, v, &from[name(v).as_str()], cost);
+                    assert_eq!(lengths[name(src).as_str()][name(v).as_str()], cost);
+                }
+            }
+        }
+        for src in 0..case.n {
+            let id = name(src);
+            let result = single_source_bellman_ford(s, &id, "cost");
+            if case.negative_cycle_from(src) {
+                match result {
+                    Err(Error::NegativeCycle(cycle)) => {
+                        let cycle: Vec<Arc<str>> =
+                            cycle.iter().map(|x| x.as_str().into()).collect();
+                        case.assert_negative_cycle(&cycle);
+                    }
+                    other => panic!("expected a negative cycle, got {other:?}"),
+                }
+                let found = find_negative_cycle(s, &id, "cost").unwrap().unwrap();
+                case.assert_negative_cycle(&found);
+                assert!(case.reachable(src)[case.index(&found[0])]);
+                assert!(bellman_ford_path_length(s, &id, &id, "cost").is_err());
+            } else {
+                let (dist, paths) = result.unwrap();
+                let best = case.best(src);
+                assert_eq!(dist.len(), best.len());
+                for (&v, &cost) in &best {
+                    assert_eq!(dist[name(v).as_str()], cost);
+                    case.assert_path(src, v, &paths[name(v).as_str()], cost);
+                }
+                assert_eq!(
+                    single_source_bellman_ford_path_length(s, &id, "cost").unwrap(),
+                    dist
+                );
+                assert_eq!(find_negative_cycle(s, &id, "cost").unwrap(), None);
+                for v in 0..case.n {
+                    let expected = best.get(&v).copied();
+                    assert_eq!(
+                        bellman_ford_path_length(s, &id, &name(v), "cost").unwrap(),
+                        expected
+                    );
+                    let path = bellman_ford_path(s, &id, &name(v), "cost").unwrap();
+                    assert_eq!(path.is_some(), expected.is_some());
+                    if let (Some(path), Some(cost)) = (path, expected) {
+                        case.assert_path(src, v, &path, cost);
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        negative_cases > 50 && clean_cases > 50,
+        "{negative_cases} / {clean_cases}"
+    );
+}
+
+#[test]
+fn dijkstra_matches_brute_force_and_rejects_negative_costs() {
+    let mut rng = Rng::new(0xd115);
+    for round in 0..300 {
+        let case = random_case(&mut rng, round % 2 == 1, false);
+        let s = &case.snapshot;
+        let all = all_pairs_dijkstra_path_length(s, "cost", None).unwrap();
+        for src in 0..case.n {
+            let id = name(src);
+            let best = case.best(src);
+            let (dist, paths) = single_source_dijkstra(s, &id, "cost", None).unwrap();
+            assert_eq!(dist.len(), best.len());
+            for (&v, &cost) in &best {
+                assert_eq!(dist[name(v).as_str()], cost);
+                case.assert_path(src, v, &paths[name(v).as_str()], cost);
+                assert_eq!(
+                    dijkstra_path_length(s, &id, &name(v), "cost").unwrap(),
+                    Some(cost)
+                );
+                let path = dijkstra_path(s, &id, &name(v), "cost").unwrap().unwrap();
+                case.assert_path(src, v, &path, cost);
+            }
+            assert_eq!(all[id.as_str()], dist);
+            let cutoff = 1.5;
+            let near = single_source_dijkstra_path_length(s, &id, "cost", Some(cutoff)).unwrap();
+            let expected: Vec<(usize, f64)> = best
+                .iter()
+                .filter(|&(_, &c)| c <= cutoff)
+                .map(|(&v, &c)| (v, c))
+                .collect();
+            let got: Vec<(usize, f64)> = near.iter().map(|(k, &c)| (case.index(k), c)).collect();
+            assert_eq!(got, expected);
+        }
+        if case.n >= 2 {
+            let multi = multi_source_dijkstra_path_length(s, &["n0", "n1"], "cost", None).unwrap();
+            for (v, c) in &multi {
+                let v = case.index(v);
+                let expected = [0, 1]
+                    .iter()
+                    .filter_map(|&src| case.best(src).get(&v).copied())
+                    .fold(f64::INFINITY, f64::min);
+                assert_eq!(*c, expected);
+            }
+        }
+    }
+    // A negative cost anywhere is rejected, even if unreachable from the source.
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b", "c"]).unwrap();
+    g.add_edges([("a", "b", 1), ("c", "b", 1)]).unwrap();
+    g.set_edge_attr("c", "b", "cost", -0.5).unwrap();
+    let s = g.commit("negative");
+    let err = dijkstra_path_length(&s, "a", "b", "cost").unwrap_err();
+    assert!(err.to_string().contains("Bellman"), "{err}");
+    assert_eq!(
+        bellman_ford_path_length(&s, "a", "b", "cost").unwrap(),
+        Some(1.0)
+    );
+}
+
+#[test]
+fn spanning_edges_match_brute_force() {
+    let mut rng = Rng::new(0x5a);
+    for _ in 0..200 {
+        let case = random_case(&mut rng, false, true);
+        for maximum in [false, true] {
+            let forest = if maximum {
+                maximum_spanning_edges(&case.snapshot, "cost").unwrap()
+            } else {
+                minimum_spanning_edges(&case.snapshot, "cost").unwrap()
+            };
+            let total: f64 = forest.iter().map(|e| e.2).sum();
+            assert_eq!(total, case.spanning_total(maximum));
+            assert!(
+                forest
+                    .windows(2)
+                    .all(|w| (&w[0].0, &w[0].1) < (&w[1].0, &w[1].1))
+            );
+            assert!(forest.iter().all(|(u, v, _)| u <= v));
+        }
+    }
+    let directed = Graph::directed().commit("d");
+    assert_eq!(
+        minimum_spanning_edges(&directed, "cost"),
+        Err(Error::RequiresUndirected)
+    );
+}
+
+#[test]
+fn costs_are_validated_and_infinite_costs_block_paths() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b", "c"]).unwrap();
+    g.add_edges([("a", "b", 7), ("b", "c", 1), ("a", "c", 100)])
+        .unwrap();
+    g.set_edge_attr("a", "b", "cost", 0.25).unwrap();
+    g.set_edge_attr("a", "c", "cost", f64::INFINITY).unwrap();
+    let s = g.commit("costs");
+    // Missing attributes fall back to the integer weight; +inf is impassable.
+    assert_eq!(
+        dijkstra_path_length(&s, "a", "c", "cost").unwrap(),
+        Some(1.25)
+    );
+    assert_eq!(
+        dijkstra_path(&s, "a", "c", "cost").unwrap().unwrap(),
+        vec![Arc::from("a"), Arc::from("b"), Arc::from("c")]
+    );
+    assert_eq!(
+        dijkstra_path_length(&s, "a", "c", "other").unwrap(),
+        Some(8.0)
+    );
+    assert_eq!(dijkstra_path_length(&s, "c", "a", "cost").unwrap(), None);
+    let mut blocked = s.branch();
+    blocked
+        .set_edge_attr("b", "c", "cost", f64::INFINITY)
+        .unwrap();
+    let blocked = blocked.commit("blocked");
+    assert_eq!(
+        dijkstra_path_length(&blocked, "a", "c", "cost").unwrap(),
+        None
+    );
+    assert_eq!(bellman_ford_path(&blocked, "a", "c", "cost").unwrap(), None);
+    for bad in [
+        Value::Float(f64::NAN),
+        Value::Float(f64::NEG_INFINITY),
+        Value::Bool(true),
+        Value::from("1"),
+        Value::from(vec![Value::Int(1)]),
+    ] {
+        let mut w = s.branch();
+        w.set_edge_attr("b", "c", "cost", bad.clone()).unwrap();
+        let w = w.commit("bad");
+        let err = dijkstra_path_length(&w, "a", "c", "cost").unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidArgument(m) if m.contains(r#"edge ("b", "c")"#)),
+            "{bad}: {err}"
+        );
+        assert!(negative_edge_cycle(&w, "cost").is_err());
+    }
+    assert_eq!(
+        dijkstra_path_length(&s, "zz", "a", "cost"),
+        Err(Error::NodeNotFound("zz".into()))
+    );
+    assert_eq!(
+        bellman_ford_path(&s, "a", "zz", "cost"),
+        Err(Error::NodeNotFound("zz".into()))
+    );
+    assert!(single_source_dijkstra(&s, "a", "cost", Some(f64::NAN)).is_err());
+    assert!(multi_source_dijkstra_path_length(&s, &[], "cost", None).is_err());
+}
+
+#[test]
+fn negative_undirected_edges_and_self_loops_are_negative_cycles() {
+    let mut g = Graph::undirected();
+    g.add_nodes(["a", "b", "c"]).unwrap();
+    g.add_edges([("a", "b", 1), ("b", "c", 1)]).unwrap();
+    g.set_edge_attr("b", "c", "cost", -1).unwrap();
+    let s = g.commit("undirected");
+    let cycle = find_negative_cycle(&s, "a", "cost").unwrap().unwrap();
+    assert_eq!(cycle, vec![Arc::from("b"), Arc::from("c"), Arc::from("b")]);
+    let err = single_source_bellman_ford(&s, "a", "cost").unwrap_err();
+    assert_eq!(
+        err,
+        Error::NegativeCycle(vec!["b".into(), "c".into(), "b".into()])
+    );
+    assert_eq!(
+        err.to_string(),
+        r#"graph has a cycle of negative cost: "b" -> "c" -> "b""#
+    );
+    let mut d = Graph::directed();
+    d.add_nodes(["a", "b"]).unwrap();
+    d.add_edges([("a", "b", 1), ("b", "b", 1)]).unwrap();
+    d.set_edge_attr("b", "b", "cost", -0.5).unwrap();
+    let d = d.commit("loop");
+    assert_eq!(
+        find_negative_cycle(&d, "a", "cost").unwrap().unwrap(),
+        vec![Arc::from("b"), Arc::from("b")]
+    );
+    assert_eq!(
+        find_negative_cycle(&d, "b", "cost").unwrap().unwrap().len(),
+        2
+    );
+    // A negative arc without a cycle is fine for Bellman–Ford and Johnson.
+    let mut e = Graph::directed();
+    e.add_nodes(["a", "b", "c"]).unwrap();
+    e.add_edges([("a", "b", 4), ("a", "c", 1), ("c", "b", 1)])
+        .unwrap();
+    e.set_edge_attr("c", "b", "cost", -2.5).unwrap();
+    let e = e.commit("dag");
+    assert_eq!(
+        bellman_ford_path_length(&e, "a", "b", "cost").unwrap(),
+        Some(-1.5)
+    );
+    assert_eq!(
+        johnson(&e, "cost").unwrap()["a"]["b"],
+        vec![Arc::from("a"), Arc::from("c"), Arc::from("b")]
+    );
+    assert!(!negative_edge_cycle(&e, "cost").unwrap());
+}

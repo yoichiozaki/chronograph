@@ -49,6 +49,7 @@ class Hierarchy(unittest.TestCase):
             cg.NotAcyclicError: ValueError,
             cg.SnapshotFormatError: ValueError,
             cg.MergeConflictError: ValueError,
+            cg.NegativeCycleError: ValueError,
             cg.LimitExceededError: OverflowError,
             cg.NotConnectedError: ValueError,
             cg.ConvergenceError: RuntimeError,

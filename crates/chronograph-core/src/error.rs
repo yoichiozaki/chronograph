@@ -107,6 +107,9 @@ pub enum Error {
         /// The attribute key.
         key: String,
     },
+    /// Shortest paths are undefined because of a cycle of negative total cost; `cycle` lists
+    /// its nodes, starting and ending at the same node.
+    NegativeCycle(Vec<String>),
 }
 
 /// The node or edge an attribute error refers to (edges as given by the caller).
@@ -214,6 +217,16 @@ impl fmt::Display for Error {
                 f,
                 "attribute {key:?} of {target} appears more than once in the batch"
             ),
+            Error::NegativeCycle(cycle) => {
+                write!(f, "graph has a cycle of negative cost: ")?;
+                for (i, n) in cycle.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, " -> ")?;
+                    }
+                    write!(f, "{n:?}")?;
+                }
+                Ok(())
+            }
             Error::MergeConflict(conflicts) => {
                 write!(f, "{} merge conflict(s): ", conflicts.len())?;
                 for (i, c) in conflicts.iter().take(3).enumerate() {

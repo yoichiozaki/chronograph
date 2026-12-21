@@ -439,6 +439,7 @@ built-in exception in parentheses, so code written against the built-ins keeps w
 | `Paths.diff` with another root or direction | `SourceMismatch`, `DirectionMismatch` | `IndexMismatchError` (`ValueError`) |
 | Operation for the other graph kind | `RequiresUndirected`, `RequiresDirected` | `GraphKindError` (`ValueError`) |
 | Directed cycle in `topological_sort` | `NotAcyclic { cycle }` | `NotAcyclicError` (`ValueError`; `.cycle`) |
+| Cycle of negative cost under real-valued costs | `NegativeCycle(cycle)` | `NegativeCycleError` (`ValueError`; `.cycle`) |
 | Invalid serialized data | `InvalidFormat` | `SnapshotFormatError` (`ValueError`) |
 | Conflicting change set or merge | `MergeConflict(conflicts)` | `MergeConflictError` (`ValueError`; `.conflicts`) |
 | Unknown `policy` / `direction` value | (enums) | `InvalidValueError` (`ValueError`) |
@@ -475,7 +476,7 @@ The [algorithm library](library.md) runs on a compressed adjacency view of a sna
 the `i`-th ID in UTF-8 byte order and every neighbor list is sorted the same way, which is what
 makes its tie-breaking deterministic. The view is built on the first library call on a snapshot
 (`O(n log n + m)` time; about `24(n + m)` bytes: 12 per adjacency entry, of which an undirected
-edge and a directed arc each have two, and about 24 per node), stored in the snapshot and shared
+edge and a directed arc each have two, and about 28 per node), stored in the snapshot and shared
 by every later call and thread; it is never rebuilt, because a snapshot never changes, and it is
 freed with the snapshot. `copy.copy` and `copy.deepcopy` of a snapshot share it; a new version
 (even `branch().commit()` without edits) and a deserialized snapshot build their own, and

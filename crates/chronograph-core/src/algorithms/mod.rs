@@ -9,7 +9,9 @@
 //!   algorithms take an explicit `seed` and return the same result on every platform.
 //! * **Weights.** Edge weights are nonnegative integers. Algorithms built on path lengths use
 //!   them by default (`weighted = true`); with `weighted = false` every edge counts 1 (hops).
-//!   Distances are exact `u128` values.
+//!   Distances are exact `u128` values. The Dijkstra, Bellman–Ford and Johnson functions and
+//!   [`minimum_spanning_edges`] / [`maximum_spanning_edges`] read fractional or negative costs
+//!   from an edge attribute instead (see [`bellman_ford_path`]).
 //! * **Degrees.** Degree-based measures count incident edge ends, as most network-science
 //!   libraries do: a self-loop counts twice in an undirected graph, and the degree of a node in
 //!   a directed graph is its in-degree plus its out-degree.
@@ -91,6 +93,7 @@ mod operators;
 mod paths;
 mod planarity;
 mod polynomials;
+mod real;
 mod social;
 mod spectral;
 mod stats;
@@ -134,6 +137,7 @@ pub use operators::*;
 pub use paths::*;
 pub use planarity::*;
 pub use polynomials::*;
+pub use real::*;
 pub use social::*;
 pub use spectral::*;
 pub use stats::*;
@@ -165,6 +169,9 @@ pub type Halves = (Nodes, Nodes);
 
 /// An edge `(u, v)` with an exact flow or capacity value.
 pub type FlowEdge = (Arc<str>, Arc<str>, u128);
+
+/// An edge `(u, v)` with a real-valued cost read from an attribute.
+pub type RealEdge = (Arc<str>, Arc<str>, f64);
 
 /// An `f64` ordered by [`f64::total_cmp`], for heap keys.
 #[derive(Clone, Copy, Debug, PartialEq)]

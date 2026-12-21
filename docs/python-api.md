@@ -377,6 +377,7 @@ matching built-in exception:
 | `IndexMismatchError` | `ValueError` | `Paths.diff` with another root or direction | |
 | `GraphKindError` | `ValueError` | operation defined only for the other graph kind; `diff_by_content` across kinds | |
 | `NotAcyclicError` | `ValueError` | cycle in `topological_sort` | `.cycle` |
+| `NegativeCycleError` | `ValueError` | cycle of negative cost in the Bellman–Ford and Johnson functions | `.cycle` |
 | `SnapshotFormatError` | `ValueError` | invalid serialized data | |
 | `MergeConflictError` | `ValueError` | conflicting change set or merge | `.conflicts` |
 | `NotConnectedError` | `ValueError` | an algorithm-library measure that needs a connected (strongly connected) graph | |

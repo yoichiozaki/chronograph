@@ -39,7 +39,9 @@ assert width >= alg.clique_number(club) - 1
   as costs by default (`weighted=True`; `False` counts hops). Functions that use weights as
   strengths (eigenvector, Katz, HITS, clustering, modularity and communities, cuts, spectra,
   walks, classification) default to `weighted=False`. Flows always use them as capacities.
-  Distances are exact integers.
+  Distances are exact integers. The functions under
+  [fractional and negative costs](#fractional-and-negative-costs) read real-valued costs from an
+  edge attribute instead.
 - **Degrees** count edge ends: an undirected self-loop adds 2; a directed degree is in-degree
   plus out-degree.
 - **Results** are plain Python values: dicts keyed by node ID (in ID order), lists, tuples and
@@ -88,6 +90,45 @@ Notation below: `n` nodes, `m` edges, `k` the size of a chosen subset, `Δ` the 
 | `k_shortest_paths` | Yen's algorithm (loopless) | `O(k n (m + n log n))` |
 | `voronoi_cells` | Multi-source Dijkstra, ties to the smaller center | `O(m + n log n)` |
 | `path_weight` | Total weight of a given path | `O(len · log Δ)` |
+
+## Fractional and negative costs
+
+The functions above use the exact integer weights. These read each edge's cost from an
+[attribute](semantics.md#attributes) instead (`weight="weight"` by default; an edge without it
+costs its integer weight), so costs may be fractional or negative. Costs are `int` or `float`
+attributes (`+inf` makes an edge impassable; `NaN`, `-inf` and other values raise
+`InvalidValueError`), results are floats summed along each path, and ties are broken by ID. A
+negative undirected edge is a negative cycle, as in NetworkX; a cycle of negative total cost
+raises `NegativeCycleError` (with `.cycle`) where shortest paths become undefined.
+
+| Function | Method | Cost |
+|---|---|---|
+| `dijkstra_path`, `dijkstra_path_length`, `single_source_dijkstra`, `single_source_dijkstra_path_length`, `multi_source_dijkstra_path_length` | Dijkstra on nonnegative costs (a negative one raises `InvalidValueError`), with `cutoff` | `O(m + n log n)` |
+| `all_pairs_dijkstra_path_length` | Dijkstra from every node | `O(n (m + n log n))` |
+| `bellman_ford_path`, `bellman_ford_path_length`, `single_source_bellman_ford`, `single_source_bellman_ford_path_length` | Bellman–Ford in rounds over the improved nodes; after round `n` the predecessor graph yields the negative cycle | `O(n m)` worst case |
+| `all_pairs_bellman_ford_path_length` | Bellman–Ford from every node | `O(n² m)` worst case |
+| `negative_edge_cycle`, `find_negative_cycle` | Bellman–Ford from every node at once, or from `source`; the cycle starts at its smallest ID | `O(n m)` worst case |
+| `johnson` | Johnson: Bellman–Ford potentials, then Dijkstra on reweighted costs | `O(n m + n (m + n log n))` |
+| `minimum_spanning_edges`, `maximum_spanning_edges` | Kruskal on the costs, ties by `(u, v)` | `O(m log m)` |
+
+```python
+from chronograph import algorithms as alg
+
+g = cg.Graph(directed=True)
+g.add_nodes(["a", "b", "c", "d"])
+g.add_edges([("a", "b", 1), ("b", "c", 1), ("a", "c", 1), ("c", "d", 1)])
+g.update_edge_attrs("a", "b", {"cost": 0.5})
+g.update_edge_attrs("b", "c", {"cost": -0.25})                 # a credit
+s = g.commit("costs")
+assert alg.bellman_ford_path(s, "a", "d", weight="cost") == ["a", "b", "c", "d"]
+assert alg.bellman_ford_path_length(s, "a", "d", weight="cost") == 1.25
+g.add_edge("c", "a", 1, {"cost": -0.5})
+try:
+    alg.single_source_bellman_ford(g.commit("loop"), "a", weight="cost")
+    raise AssertionError("expected NegativeCycleError")
+except cg.NegativeCycleError as exc:
+    assert exc.cycle == ["a", "b", "c", "a"]
+```
 
 ## Distances
 

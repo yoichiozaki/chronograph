@@ -18,6 +18,7 @@ mod advanced;
 mod basic;
 mod extra;
 mod generators;
+mod real;
 mod structure;
 
 /// Conversion of algorithm results into Python objects.
@@ -157,5 +158,6 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     structure::register(m)?;
     extra::register(m)?;
     advanced::register(m)?;
+    real::register(m)?;
     generators::register(m)
 }

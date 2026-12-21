@@ -27,6 +27,8 @@ __all__ = [
     "adjacency_spectrum",
     "algebraic_connectivity",
     "all_isomorphisms",
+    "all_pairs_bellman_ford_path_length",
+    "all_pairs_dijkstra_path_length",
     "all_pairs_lowest_common_ancestor",
     "all_pairs_shortest_path",
     "all_pairs_shortest_path_length",
@@ -51,6 +53,8 @@ __all__ = [
     "barabasi_albert_graph",
     "barbell_graph",
     "barycenter",
+    "bellman_ford_path",
+    "bellman_ford_path_length",
     "betweenness_centrality",
     "betweenness_centrality_subset",
     "bfs",
@@ -129,6 +133,8 @@ __all__ = [
     "diff_by_content",
     "diff_since_common_ancestor",
     "difference",
+    "dijkstra_path",
+    "dijkstra_path_length",
     "directed_edge_swap",
     "disjoint_union",
     "dominating_set",
@@ -157,6 +163,7 @@ __all__ = [
     "find_cycle",
     "find_isomorphism",
     "find_minimal_d_separator",
+    "find_negative_cycle",
     "florentine_families_graph",
     "floyd_warshall",
     "full_rary_tree",
@@ -222,6 +229,7 @@ __all__ = [
     "is_weakly_connected",
     "isolates",
     "jaccard_coefficient",
+    "johnson",
     "k_clique_communities",
     "k_core",
     "k_corona",
@@ -263,6 +271,7 @@ __all__ = [
     "maximum_flow_value",
     "maximum_independent_set",
     "maximum_spanning_arborescence",
+    "maximum_spanning_edges",
     "maximum_spanning_forest",
     "merge",
     "min_cost_flow",
@@ -274,13 +283,16 @@ __all__ = [
     "minimum_edge_cut",
     "minimum_node_cut",
     "minimum_spanning_arborescence",
+    "minimum_spanning_edges",
     "minimum_spanning_forest",
     "minimum_vertex_cover",
     "minimum_weight_full_matching",
     "mixing_expansion",
     "modularity",
+    "multi_source_dijkstra_path_length",
     "multi_source_shortest_path_length",
     "multipartite_layout",
+    "negative_edge_cycle",
     "neighborhood_function",
     "newman_watts_strogatz_graph",
     "node2vec_walks",
@@ -338,6 +350,10 @@ __all__ = [
     "sigma",
     "simple_cycles",
     "simrank_similarity",
+    "single_source_bellman_ford",
+    "single_source_bellman_ford_path_length",
+    "single_source_dijkstra",
+    "single_source_dijkstra_path_length",
     "single_source_shortest_path",
     "single_source_shortest_path_length",
     "single_target_shortest_path_length",
@@ -911,6 +927,40 @@ def all_shortest_paths(snapshot: Snapshot, source: str, target: str, *, weighted
 def k_shortest_paths(
     snapshot: Snapshot, source: str, target: str, k: int, *, weighted: bool = True
 ) -> list[tuple[int, Path]]: ...
+
+# Real-valued costs read from an edge attribute (fractional or negative weights)
+def dijkstra_path(snapshot: Snapshot, source: str, target: str, *, weight: str = "weight") -> Path | None: ...
+def dijkstra_path_length(snapshot: Snapshot, source: str, target: str, *, weight: str = "weight") -> float | None: ...
+def single_source_dijkstra(
+    snapshot: Snapshot, source: str, *, weight: str = "weight", cutoff: float | None = None
+) -> tuple[dict[str, float], dict[str, Path]]: ...
+def single_source_dijkstra_path_length(
+    snapshot: Snapshot, source: str, *, weight: str = "weight", cutoff: float | None = None
+) -> dict[str, float]: ...
+def multi_source_dijkstra_path_length(
+    snapshot: Snapshot, sources: Iterable[str], *, weight: str = "weight", cutoff: float | None = None
+) -> dict[str, float]: ...
+def all_pairs_dijkstra_path_length(
+    snapshot: Snapshot, *, weight: str = "weight", cutoff: float | None = None
+) -> dict[str, dict[str, float]]: ...
+def bellman_ford_path(snapshot: Snapshot, source: str, target: str, *, weight: str = "weight") -> Path | None: ...
+def bellman_ford_path_length(
+    snapshot: Snapshot, source: str, target: str, *, weight: str = "weight"
+) -> float | None: ...
+def single_source_bellman_ford(
+    snapshot: Snapshot, source: str, *, weight: str = "weight"
+) -> tuple[dict[str, float], dict[str, Path]]: ...
+def single_source_bellman_ford_path_length(
+    snapshot: Snapshot, source: str, *, weight: str = "weight"
+) -> dict[str, float]: ...
+def all_pairs_bellman_ford_path_length(
+    snapshot: Snapshot, *, weight: str = "weight"
+) -> dict[str, dict[str, float]]: ...
+def negative_edge_cycle(snapshot: Snapshot, *, weight: str = "weight") -> bool: ...
+def find_negative_cycle(snapshot: Snapshot, source: str, *, weight: str = "weight") -> Path | None: ...
+def johnson(snapshot: Snapshot, *, weight: str = "weight") -> dict[str, dict[str, Path]]: ...
+def minimum_spanning_edges(snapshot: Snapshot, *, weight: str = "weight") -> list[tuple[str, str, float]]: ...
+def maximum_spanning_edges(snapshot: Snapshot, *, weight: str = "weight") -> list[tuple[str, str, float]]: ...
 
 # Distance measures
 @overload

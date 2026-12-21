@@ -44,6 +44,7 @@ __all__ = [
     "LimitExceededError",
     "LineageError",
     "MergeConflictError",
+    "NegativeCycleError",
     "NodeExistsError",
     "NodeNotFoundError",
     "NotAcyclicError",
@@ -228,6 +229,16 @@ class NotAcyclicError(InvalidValueError):
     def cycle(self) -> list[str]:
         """Node IDs of one cycle, starting and ending at the same node (``[a, a]`` for a
         self-loop)."""
+        return [str(n) for n in self.args[1]]
+
+
+class NegativeCycleError(InvalidValueError):
+    """Shortest paths are undefined because of a cycle of negative total cost (real-valued
+    costs, for example ``bellman_ford_path``); :attr:`cycle` lists one."""
+
+    @property
+    def cycle(self) -> list[str]:
+        """Node IDs of the cycle in arc order, starting and ending at its smallest ID."""
         return [str(n) for n in self.args[1]]
 
 

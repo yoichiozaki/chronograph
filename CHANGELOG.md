@@ -31,6 +31,15 @@ lists the remaining limits and their reasons.
 - `from_edges` accepts `(u, v, weight, attrs)`; `from_networkx(..., attributes=True)` copies
   NetworkX attributes (NumPy values converted); `to_networkx` exports attributes and accepts
   `weight=None`.
+- **Fractional and negative costs** ([library](docs/library.md#fractional-and-negative-costs)):
+  16 functions read real-valued costs from an edge attribute (`weight="weight"`; edges without it
+  cost their integer weight) — `dijkstra_path`, `dijkstra_path_length`, `single_source_dijkstra`,
+  `single_source_dijkstra_path_length`, `multi_source_dijkstra_path_length`,
+  `all_pairs_dijkstra_path_length`, `bellman_ford_path`, `bellman_ford_path_length`,
+  `single_source_bellman_ford`, `single_source_bellman_ford_path_length`,
+  `all_pairs_bellman_ford_path_length`, `negative_edge_cycle`, `find_negative_cycle`, `johnson`,
+  `minimum_spanning_edges` and `maximum_spanning_edges` — checked against brute force and
+  NetworkX. `NegativeCycleError` (`InvalidValueError`, `.cycle`; Rust `Error::NegativeCycle`).
 
 ### Changed
 
