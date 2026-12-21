@@ -197,7 +197,9 @@ pub fn communicability_betweenness_centrality(snapshot: &Snapshot) -> Result<Nod
 /// length, finite costs): pairs each row with a distinct column (or each column with a distinct
 /// row, whichever are fewer) minimizing the total cost, or maximizing it with `maximize`, by
 /// shortest augmenting paths with potentials (`O(n^2 m)`). Returns the row indexes (ascending)
-/// and their columns, as SciPy's `linear_sum_assignment`.
+/// and their columns, as SciPy's `linear_sum_assignment`. The costs are scaled by the power of
+/// two that brings the largest magnitude below 2, which changes no comparison but keeps the
+/// potentials and reduced costs far from overflow.
 pub fn linear_sum_assignment(
     cost: &[Vec<f64>],
     maximize: bool,
@@ -221,9 +223,16 @@ pub fn linear_sum_assignment(
     } else {
         (rows, cols)
     };
+    let top = cost.iter().flatten().fold(0.0f64, |m, x| m.max(x.abs()));
+    let scale = if top > 0.0 {
+        let e = ((top.to_bits() >> 52) & 0x7ff) as i64 - 1023;
+        f64::from_bits(((1023 - e.clamp(-1022, 1022)) as u64) << 52)
+    } else {
+        1.0
+    };
     let at = |i: usize, j: usize| -> f64 {
         let x = if transpose { cost[j][i] } else { cost[i][j] };
-        if maximize { -x } else { x }
+        (if maximize { -x } else { x }) * scale
     };
     // 1-based Hungarian algorithm (e-maxx), n <= m.
     let mut u = vec![0.0f64; n + 1];
@@ -252,6 +261,11 @@ pub fn linear_sum_assignment(
                         j1 = j;
                     }
                 }
+            }
+            if j1 == 0 || !delta.is_finite() {
+                // Every unused column is unreachable or the reduced costs left the float range:
+                // no augmenting path can be priced. Never loop on it.
+                return Err(Error::NoConvergence(i as u32));
             }
             for j in 0..=m {
                 if used[j] {
@@ -463,4 +477,66 @@ pub fn effective_diameter(
         }
     }
     Ok((nf.len() - 1) as f64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::rng::Rng;
+    use super::*;
+
+    /// The smallest and largest sum of `k[i][perm[i]]` over all row-to-column injections.
+    fn brute_force(k: &[Vec<i64>]) -> (i64, i64) {
+        fn go(k: &[Vec<i64>], row: usize, used: &mut Vec<bool>, sum: i64, out: &mut (i64, i64)) {
+            if row == k.len() {
+                *out = (out.0.min(sum), out.1.max(sum));
+                return;
+            }
+            for c in 0..used.len() {
+                if !used[c] {
+                    used[c] = true;
+                    go(k, row + 1, used, sum + k[row][c], out);
+                    used[c] = false;
+                }
+            }
+        }
+        let mut out = (i64::MAX, i64::MIN);
+        go(k, 0, &mut vec![false; k[0].len()], 0, &mut out);
+        out
+    }
+
+    #[test]
+    fn assignments_of_huge_costs_terminate_and_are_optimal() {
+        for x in [1.0, 1e308, f64::MAX] {
+            for maximize in [false, true] {
+                let s = if maximize { -1.0 } else { 1.0 };
+                let cost = vec![vec![-x * s, x * s], vec![-x * s, x * s]];
+                let (rows, cols) = linear_sum_assignment(&cost, maximize).unwrap();
+                assert_eq!(rows, [0, 1]);
+                let mut c = cols.clone();
+                c.sort_unstable();
+                assert_eq!(c, [0, 1]);
+            }
+        }
+        // Random matrices of multiples of 2**1020: sums exact in units, optimal by enumeration.
+        let unit = 2f64.powi(1020);
+        let mut rng = Rng::new(139);
+        for _ in 0..300 {
+            let (r, c) = (1 + rng.below(4) as usize, 1 + rng.below(4) as usize);
+            let k: Vec<Vec<i64>> = (0..r)
+                .map(|_| (0..c).map(|_| rng.below(15) as i64 - 7).collect())
+                .collect();
+            let cost: Vec<Vec<f64>> = k
+                .iter()
+                .map(|row| row.iter().map(|&x| x as f64 * unit).collect())
+                .collect();
+            let t: Vec<Vec<i64>> = (0..c).map(|j| (0..r).map(|i| k[i][j]).collect()).collect();
+            let (low, high) = brute_force(if r <= c { &k } else { &t });
+            for (maximize, want) in [(false, low), (true, high)] {
+                let (rows, cols) = linear_sum_assignment(&cost, maximize).unwrap();
+                assert_eq!(rows.len(), r.min(c));
+                let got: i64 = rows.iter().zip(&cols).map(|(&i, &j)| k[i][j]).sum();
+                assert_eq!(got, want, "{k:?}");
+            }
+        }
+    }
 }
