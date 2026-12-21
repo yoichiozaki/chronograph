@@ -106,21 +106,68 @@ assert before is not None and cg.query(before, "MATCH (n:Port) RETURN n").value(
 
 | Functions | |
 |---|---|
-| `id(n)`, `weight(r)`, `startNode(r)`, `endNode(r)`, `type(r)` | node ID; edge weight; endpoints; the `type` attribute |
-| `labels(n)`, `properties(x)`, `keys(x)` | labels; attributes as a map; attribute names |
-| `degree(n)`, `in_degree(n)`, `out_degree(n)` | neighbors (in plus out if directed) |
-| `size(x)`, `length(x)`, `head`, `last`, `tail`, `reverse`, `range(a, b[, step])` | lists, strings (characters) and maps |
-| `coalesce(x, ...)`, `abs`, `sign`, `ceil`, `floor`, `round`, `sqrt`, `exp`, `log` | |
-| `toInteger`, `toFloat`, `toString`, `toLower`, `toUpper`, `trim` | conversions (`null` if impossible) |
+| `id(x)` | the ID of a node; `[u, v]` for a relationship |
+| `weight(r)`, `startNode(r)`, `endNode(r)`, `type(r)` | of a relationship: its weight (a signed integer, see below); endpoints; the `type` attribute |
+| `labels(n)`, `degree(n)`, `in_degree(n)`, `out_degree(n)` | of a node: its labels; neighbors (in plus out if directed) |
+| `properties(x)`, `keys(x)` | of a node, a relationship or a map: attributes as a map; attribute names |
+| `size(x)`, `length(x)` | the elements of a list, the characters of a string or the entries of a map |
+| `head(l)`, `last(l)`, `tail(l)` | of a list: the first or last element (`null` if empty); all elements but the first |
+| `reverse(x)` | a list or a string, reversed |
+| `range(a, b[, step])` | a list of integers (see below) |
+| `coalesce(x, ...)` | the first argument that is not `null` |
+| `abs`, `sign`, `ceil`, `floor`, `round`, `sqrt`, `exp`, `log` | of a number: `abs` keeps its type, `sign` is an integer, the others are floats |
+| `toInteger`, `toFloat`, `toString`, `toLower`, `toUpper`, `trim` | conversions (see below for which return `null` and which raise) |
 | `count(*)`, `count(x)`, `sum`, `avg`, `min`, `max`, `collect` | aggregates (`DISTINCT` allowed: `count(DISTINCT x)`, but not `count(DISTINCT *)`), ignoring `null` |
 
 Function names are case-insensitive. `range(a, b, step)` lists `a`, `a + step`, ... as far as
 `b` inclusive (`step` defaults to 1 and must not be 0); it is empty when `b` lies behind `a` in
-the direction of `step` (`range(2, 1)` and `range(1, 2, -1)` are `[]`). `sum` adds integers
-exactly (an integer result outside 64 bits is an error) and returns a float when any value is a
-float; `avg` returns a float computed from the exact integer total (`avg` of
+the direction of `step` (`range(2, 1)` and `range(1, 2, -1)` are `[]`). Its arguments must be
+integers (`null` is an error too), and a range of more than 10,000,000 values is an error. `sum`
+adds integers exactly (an integer result outside 64 bits is an error) and returns a float when
+any value is a float; `avg` returns a float computed from the exact integer total (`avg` of
 `2^62 + 1` and `-2^62` is `0.5`) and never overflows on finite values. A global aggregate over
 no rows returns one row (`count(*) = 0`, `sum = 0`, `avg`, `min`, `max = null`, `collect = []`).
+
+Query integers are signed 64-bit (`-2**63` to `2**63 - 1`; a larger literal is a syntax error),
+like integer attributes, but edge weights are unsigned 64-bit (up to `2**64 - 1`). `weight(r)`
+returns weights up to `2**63 - 1` and raises `InvalidValueError` ("weight() above 2**63 - 1")
+for larger ones; read those with `Snapshot.weight(u, v)` (Rust `Snapshot::weight`), which
+returns every weight exactly.
+
+Apart from the aggregates, `coalesce` and `range`, every function returns `null` for a `null`
+argument. Only `toInteger` and `toFloat` return `null` for a value they cannot convert; every
+other function raises `InvalidValueError` for an argument of a type it does not take
+(`size(5)`, `head('abc')`, `trim(2)`), and `abs` of `-2**63` overflows.
+
+| Conversion | Converts | Returns `null` for | Raises for |
+|---|---|---|---|
+| `toInteger(x)` | integers; floats, truncated toward zero, and numeric strings (`' 42 '`, `'4.7'`, `'1e3'`) whose integer part fits in 64 bits; `true` and `false` to 1 and 0 | `null`, NaN, infinities, floats and strings out of range or not numeric, lists, maps, nodes, relationships | nothing |
+| `toFloat(x)` | integers (to the nearest float), floats, numeric strings (`' 2.5 '`, `'nan'`, `'inf'`) | `null`, booleans, other strings, lists, maps, nodes, relationships | nothing |
+| `toString(x)` | strings, integers, floats (`'1.0'`, `'1e20'`, `'NaN'`), booleans, nodes (their ID) | `null` | lists, maps, relationships |
+| `toLower(x)`, `toUpper(x)`, `trim(x)` | strings | `null` | every other type |
+
+```python
+w = cg.Graph(directed=True)
+w.add_nodes(["u", "v", "x"])
+w.add_edge("u", "v", 2**63 - 1)
+w.add_edge("v", "x", 2**63)
+heavy = w.commit("weights")
+assert cg.query(heavy, "MATCH (a)-[r]->() WHERE id(a) = 'u' RETURN weight(r)").value() == 2**63 - 1
+assert heavy.weight("v", "x") == 2**63
+converted = cg.query(heavy, "RETURN toInteger('4.7'), toInteger('x'), toFloat(true), toString(1.0), trim(null)")
+assert converted.rows == ((4, None, None, "1.0", None),)
+for text in [
+    "MATCH (a)-[r]->() WHERE id(a) = 'v' RETURN weight(r)",
+    "RETURN toString([1, 2])",
+    "RETURN trim(2)",
+    "RETURN range(1, 10000001)",
+]:
+    try:
+        cg.query(heavy, text)
+        raise AssertionError(f"{text} should raise")
+    except cg.InvalidValueError:
+        pass
+```
 
 ## Results and errors
 
@@ -147,8 +194,8 @@ except cg.InvalidValueError as exc:
 
 `QuerySyntaxError` (an `InvalidValueError`) reports malformed text with the character
 `position`; errors while running (unknown variables or functions, missing parameters, two
-columns with the same name, type errors, overflow, a non-boolean `WHERE`) raise
-`InvalidValueError`. Unknown variables and functions, calls with a wrong number of arguments (or a
+columns with the same name, type errors, overflow, a weight above `2**63 - 1`, a non-boolean
+`WHERE`) raise `InvalidValueError`. Unknown variables and functions, calls with a wrong number of arguments (or a
 `*` or `DISTINCT` the function does not take), missing parameters, duplicate column names and
 misplaced aggregates are reported whether or not any row matches, so a query that works on an
 empty snapshot is valid; type errors and overflow are found when a row reaches the expression. Rust returns `Error::QuerySyntax { message, position }` (a byte offset) and

@@ -19,8 +19,9 @@
 //! * **Graph mapping.** Chronograph has no labels or relationship types of its own: a node has
 //!   label `L` if its attribute `label` is `L` or its attribute `labels` is a list containing
 //!   `L`, and an edge has type `T` if its attribute `type` is `T`. Properties are attributes;
-//!   `weight(e)` is the edge weight and `id(n)` the node ID. In a multigraph a relationship is a
-//!   projected edge, whose properties are its parallel edges.
+//!   `weight(e)` is the edge weight and `id(n)` the node ID. Query integers are `i64`, so
+//!   `weight(e)` is an error for a weight above `2^63 - 1` ([`Snapshot::weight`] reads it). In a
+//!   multigraph a relationship is a projected edge, whose properties are its parallel edges.
 //! * **Expressions.** Literals (integers, floats, strings, `true`, `false`, `null`, lists, maps),
 //!   `$parameters`, `x.key`, `x[i]`, arithmetic (`+ - * / %`, `+` also concatenates strings and
 //!   lists), comparisons (`= <> < <= > >=`, chains like `1 < x < 5`), `IN`, `STARTS WITH`,
@@ -36,6 +37,10 @@
 //!   case-insensitive), and the aggregates `count(*)`, `count`, `sum`, `avg`, `min`, `max` and
 //!   `collect`, optionally with `DISTINCT`. Items of `RETURN` without aggregates group the rows,
 //!   and outside its aggregates an item that aggregates may read only these grouping keys.
+//!   Functions return `null` for a `null` argument (except the aggregates, `coalesce` and
+//!   `range`); `toInteger` and `toFloat` return `null` for a value they cannot convert, while
+//!   the other functions reject arguments of a type they do not take, and `range` returns at
+//!   most 10,000,000 values.
 //! * **Results.** `RETURN` items are named by their `AS` alias or their text (the names must be
 //!   distinct); `RETURN *` returns every variable. Nodes are returned as their IDs, edges as
 //!   `[u, v]` lists (`u` the tail; the smaller ID first if undirected), variable-length
