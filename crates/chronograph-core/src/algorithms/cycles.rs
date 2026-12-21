@@ -586,6 +586,10 @@ pub fn eulerian_path(snapshot: &Snapshot, source: Option<&str>) -> Result<Vec<Ed
 /// `n - 1`), in depth-first order with neighbors in ID order (NetworkX's order). A path to a
 /// target continues past it only while other targets remain; `[source]` is reported when
 /// `source` is a target. The number of paths can grow exponentially.
+///
+/// A path continues through a neighbor only if a target off the path stays within the remaining
+/// edges without revisiting the path (see [`Pruner`]), so every partial path leads to an output
+/// and each node of an output path costs `O(n + m)` at most.
 pub fn all_simple_paths(
     snapshot: &Snapshot,
     source: &str,
@@ -596,65 +600,295 @@ pub fn all_simple_paths(
     let n = g.n();
     let s = g.index(source)?;
     let mut is_target = vec![false; n];
-    let mut target_count = 0;
+    let mut target_list = Vec::new();
     for t in g.indexes(targets)? {
         if !is_target[t] {
             is_target[t] = true;
-            target_count += 1;
+            target_list.push(t);
         }
     }
     let cutoff = cutoff.unwrap_or(n.saturating_sub(1));
     let mut out = Vec::new();
-    if target_count == 0 {
+    if target_list.is_empty() {
         return Ok(out);
     }
     if is_target[s] {
         out.push(vec![g.id(s)]);
     }
     let mut visited_targets = usize::from(is_target[s]);
-    if cutoff == 0 || visited_targets == target_count {
+    if cutoff == 0 || visited_targets == target_list.len() {
         return Ok(out);
     }
     let mut on_path = vec![false; n];
     let mut path = vec![s];
     on_path[s] = true;
-    let mut stack: Vec<usize> = vec![0];
-    while let Some(&pos) = stack.last() {
-        let v = path[path.len() - 1];
-        let nbrs = g.out(v);
-        if pos >= nbrs.len() {
-            stack.pop();
+    let mut pruner = Pruner::new(n);
+    pruner.push(s);
+    // Each frame is (start of its moves in `moves`, next move); the top frame's moves end
+    // `moves`. A move is a neighbor off the path that is a target or leads to one, with whether
+    // the path continues through it.
+    let mut moves: Vec<(u32, bool)> = Vec::new();
+    let left = target_list.len() - visited_targets;
+    pruner.moves(
+        &g,
+        &path,
+        &on_path,
+        &is_target,
+        &target_list,
+        left,
+        cutoff,
+        &mut moves,
+    );
+    let mut frames: Vec<(usize, usize)> = vec![(0, 0)];
+    while let Some(&mut (start, ref mut pos)) = frames.last_mut() {
+        if *pos == moves.len() {
+            moves.truncate(start);
+            frames.pop();
             if let Some(x) = path.pop() {
                 on_path[x] = false;
-                if is_target[x] {
-                    visited_targets -= 1;
-                }
+                visited_targets -= usize::from(is_target[x]);
+                pruner.pop();
             }
             continue;
         }
-        if let Some(top) = stack.last_mut() {
-            *top += 1;
-        }
-        let u = nbrs[pos] as usize;
-        if on_path[u] {
-            continue;
-        }
+        let (u, deeper) = moves[*pos];
+        *pos += 1;
+        let u = u as usize;
         if is_target[u] {
             let mut p = to_ids(&g, path.iter().copied());
             p.push(g.id(u));
             out.push(p);
         }
-        let remaining = target_count - visited_targets - usize::from(is_target[u]);
-        if path.len() < cutoff && remaining > 0 {
+        if deeper {
             on_path[u] = true;
-            if is_target[u] {
-                visited_targets += 1;
-            }
+            visited_targets += usize::from(is_target[u]);
             path.push(u);
-            stack.push(0);
+            pruner.push(u);
+            let start = moves.len();
+            let left = target_list.len() - visited_targets;
+            pruner.moves(
+                &g,
+                &path,
+                &on_path,
+                &is_target,
+                &target_list,
+                left,
+                cutoff,
+                &mut moves,
+            );
+            frames.push((start, start));
         }
     }
     Ok(out)
+}
+
+/// The reachability checks of [`all_simple_paths`], with marks stamped per search.
+///
+/// A breadth-first search backwards from the targets off the path gives every node it reaches a
+/// witness: a path of `depth` edges to a target through nodes of smaller depth, all off the
+/// path when it ran (`blocked` marks that path). The search is kept while the path changes: a
+/// witness still avoids the current path if no node added to the path since, other than in
+/// `blocked`, has a smaller depth (`trust` holds, per path node, the smallest depth of such a
+/// node up to it). A new search runs only when a neighbor has no such witness, so a long run of
+/// steps takes one search, not one per step.
+struct Pruner {
+    stamp: usize,
+    /// Stamp of the kept backward search (0: none).
+    search: usize,
+    /// Reached by the kept search, at `depth`.
+    back: Vec<usize>,
+    depth: Vec<usize>,
+    /// On the path when the kept search ran.
+    blocked: Vec<usize>,
+    trust: Vec<usize>,
+    /// Neighbors a new backward search must settle.
+    want: Vec<usize>,
+    /// Reached by a forward search from a target neighbor, at `fdepth`.
+    fwd: Vec<usize>,
+    fdepth: Vec<usize>,
+    queue: Vec<usize>,
+}
+
+impl Pruner {
+    fn new(n: usize) -> Self {
+        Self {
+            stamp: 0,
+            search: 0,
+            back: vec![0; n],
+            depth: vec![0; n],
+            blocked: vec![0; n],
+            trust: Vec::new(),
+            want: vec![0; n],
+            fwd: vec![0; n],
+            fdepth: vec![0; n],
+            queue: Vec::new(),
+        }
+    }
+
+    /// Records that `y` joined the path.
+    fn push(&mut self, y: usize) {
+        let added =
+            if self.search != 0 && self.back[y] == self.search && self.blocked[y] != self.search {
+                self.depth[y]
+            } else {
+                usize::MAX
+            };
+        let trust = self.trust.last().map_or(added, |&t| t.min(added));
+        self.trust.push(trust);
+    }
+
+    /// Records that the last node left the path.
+    fn pop(&mut self) {
+        self.trust.pop();
+    }
+
+    /// Whether the kept search witnesses a target within `budget` edges of `u` off the path.
+    fn witnessed(&self, u: usize, budget: usize) -> bool {
+        self.search != 0
+            && self.back[u] == self.search
+            && self.depth[u] <= budget
+            && self.depth[u] <= self.trust[self.trust.len() - 1]
+    }
+
+    /// Appends the moves from the end of `path`, in neighbor order: every neighbor off the
+    /// path that is a target (reported) or from which one of the `left` targets off the path
+    /// is within the remaining `cutoff - |path|` edges avoiding the path (continued; a target
+    /// neighbor continues if another target is). The kept search settles the non-target
+    /// neighbors, after a new one if it does not witness all of them; each target neighbor
+    /// takes a forward search, paid for by the path it reports.
+    #[allow(clippy::too_many_arguments)]
+    fn moves(
+        &mut self,
+        g: &Frozen,
+        path: &[usize],
+        on_path: &[bool],
+        is_target: &[bool],
+        targets: &[usize],
+        left: usize,
+        cutoff: usize,
+        moves: &mut Vec<(u32, bool)>,
+    ) {
+        let budget = cutoff - path.len();
+        let nbrs = g.out(path[path.len() - 1]);
+        let stale = budget > 0
+            && nbrs.iter().any(|&u| {
+                let u = u as usize;
+                !on_path[u] && !is_target[u] && !self.witnessed(u, budget)
+            });
+        if stale {
+            self.research(g, path, on_path, is_target, targets, nbrs, budget);
+        }
+        for &u in nbrs {
+            let ui = u as usize;
+            if on_path[ui] {
+                continue;
+            }
+            let deeper = budget > 0
+                && if is_target[ui] {
+                    left > 1 && self.reaches(g, ui, on_path, is_target, budget)
+                } else {
+                    self.witnessed(ui, budget)
+                };
+            if deeper || is_target[ui] {
+                moves.push((u, deeper));
+            }
+        }
+    }
+
+    /// A new backward search from the targets off the path, avoiding the path, up to `budget`
+    /// edges, stopped once every non-target neighbor in `nbrs` off the path is reached.
+    #[allow(clippy::too_many_arguments)]
+    fn research(
+        &mut self,
+        g: &Frozen,
+        path: &[usize],
+        on_path: &[bool],
+        is_target: &[bool],
+        targets: &[usize],
+        nbrs: &[u32],
+        budget: usize,
+    ) {
+        self.stamp += 1;
+        let id = self.stamp;
+        self.search = id;
+        for &x in path {
+            self.blocked[x] = id;
+        }
+        self.trust.fill(usize::MAX);
+        let mut pending = 0;
+        for &u in nbrs {
+            let u = u as usize;
+            if !on_path[u] && !is_target[u] && self.want[u] != id {
+                self.want[u] = id;
+                pending += 1;
+            }
+        }
+        self.queue.clear();
+        for &t in targets {
+            if !on_path[t] {
+                self.back[t] = id;
+                self.depth[t] = 0;
+                self.queue.push(t);
+            }
+        }
+        let mut head = 0;
+        while head < self.queue.len() && pending > 0 {
+            let x = self.queue[head];
+            head += 1;
+            let d = self.depth[x] + 1;
+            if d > budget {
+                break;
+            }
+            for &y in g.inc(x) {
+                let y = y as usize;
+                if !on_path[y] && self.back[y] != id {
+                    self.back[y] = id;
+                    self.depth[y] = d;
+                    self.queue.push(y);
+                    pending -= usize::from(self.want[y] == id);
+                }
+            }
+        }
+    }
+
+    /// Whether a target other than `u` is within `budget` edges of `u` avoiding the path.
+    fn reaches(
+        &mut self,
+        g: &Frozen,
+        u: usize,
+        on_path: &[bool],
+        is_target: &[bool],
+        budget: usize,
+    ) -> bool {
+        self.stamp += 1;
+        let stamp = self.stamp;
+        self.fwd[u] = stamp;
+        self.fdepth[u] = 0;
+        self.queue.clear();
+        self.queue.push(u);
+        let mut head = 0;
+        while head < self.queue.len() {
+            let x = self.queue[head];
+            head += 1;
+            let d = self.fdepth[x] + 1;
+            if d > budget {
+                break;
+            }
+            for &y in g.out(x) {
+                let y = y as usize;
+                if on_path[y] || self.fwd[y] == stamp {
+                    continue;
+                }
+                if is_target[y] {
+                    return true;
+                }
+                self.fwd[y] = stamp;
+                self.fdepth[y] = d;
+                self.queue.push(y);
+            }
+        }
+        false
+    }
 }
 
 /// Whether `nodes` is a simple path: nonempty, existing, distinct nodes with consecutive nodes

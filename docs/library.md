@@ -95,7 +95,7 @@ Notation below: `n` nodes, `m` edges, `k` the size of a chosen subset, `Δ` the 
 | `astar_path`, `astar_path_length` | A* with a Python heuristic (called with the GIL) | `O(m + n log n)` heuristic calls |
 | `all_pairs_shortest_path`, `all_pairs_shortest_path_length` | One search per source | `O(n (m + n log n))` |
 | `floyd_warshall` | Floyd–Warshall | `O(n^3)` |
-| `all_shortest_paths` | All equal-cost paths from the predecessor DAG | output-sensitive |
+| `all_shortest_paths` | All equal-cost simple paths, backwards through the tight predecessor arcs (zero-cost arcs can make them cyclic); a predecessor is taken only if the source stays reachable without revisiting the path, as a reachability search kept while it stays valid shows | one shortest-path search plus at most `O(n + m)` per node of each path |
 | `k_shortest_paths` | Yen's algorithm (loopless) | `O(k n (m + n log n))` |
 | `voronoi_cells` | Multi-source Dijkstra, ties to the smaller center | `O(m + n log n)` |
 | `path_weight` | Total weight of a given path | `O(len · log Δ)` |
@@ -253,7 +253,7 @@ assert morning.edge_attr("HND", "ITM", "time") == [480]
 | `simple_cycles` | Johnson's algorithm (directed), with `length_bound` and `limit` | output-sensitive |
 | `cycle_basis`, `minimum_cycle_basis` | Paton (exact NetworkX port); de Pina with the lifted-graph search | `O(n m)`; `O(m^2 n)` |
 | `is_eulerian`, `is_semieulerian`, `has_eulerian_path`, `eulerian_circuit`, `eulerian_path` | Hierholzer | `O(n + m)` |
-| `all_simple_paths`, `is_simple_path` | Iterative DFS with `cutoff` (NetworkX ≥ 3.4 semantics) | output-sensitive |
+| `all_simple_paths`, `is_simple_path` | Iterative DFS with `cutoff` (NetworkX ≥ 3.4 semantics), continuing only through neighbors from which a target off the path is within the remaining edges, as a reachability search kept while it stays valid shows | at most `O(n + m)` per node of each path |
 | `hamiltonian_path`, `hamiltonian_cycle` | Exact dynamic programming over subsets; at most 22 nodes | `O(2^n n)` word operations |
 | `feedback_arc_set` | Eades–Lin–Smyth ordering, or exact (minimum) by subset DP per strongly connected component of at most 20 nodes | `O(n + m)` per pass; exact `O(2^k k^2)` |
 | `traveling_salesman_problem` | Tour over chosen nodes on the metric closure, expanded into paths; `method`: `christofides`, `greedy`, `two_opt` (2-opt + relocation, `O(1)` move pricing), `simulated_annealing`, `threshold_accepting` (seeded), `exact` (Held–Karp, ≤ 16 nodes) | closure `O(k (m + n log n))` + method |

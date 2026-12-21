@@ -452,6 +452,16 @@ pub fn floyd_warshall(snapshot: &Snapshot, weighted: bool) -> Result<NodeMap<Nod
 
 /// Every shortest simple path `source → target`, sorted by their ID sequences; empty if
 /// unreachable. The number of paths can grow exponentially with the graph.
+///
+/// The paths are enumerated backwards from `target` through tight predecessors (`d(x) + w(x, y)
+/// = d(y)`). A positive tight arc leads to a node closer to `source` than every node on the
+/// path, from which a tight path to `source` always remains. Zero-cost tight arcs join nodes at
+/// one distance and may form cycles, so a zero-cost predecessor is only taken if `source` stays
+/// reachable without revisiting the path, as a search of that distance level from its nodes
+/// with a positive tight predecessor shows. Such a search is kept and reused while the path
+/// changes (see below), so a long run of zero-cost steps takes one search, not one per step.
+/// Every partial path thus completes, and each node of an output path costs `O(n + m)` at
+/// most.
 pub fn all_shortest_paths(
     snapshot: &Snapshot,
     source: &str,
@@ -461,46 +471,154 @@ pub fn all_shortest_paths(
     let g = snapshot.frozen();
     let (s, t) = (g.index(source)?, g.index(target)?);
     let tree = search(&g, &[s], weighted, false, None, None);
-    if tree.dist[t] == INF {
+    let dist = &tree.dist;
+    if dist[t] == INF {
         return Ok(Vec::new());
     }
+    if s == t {
+        return Ok(vec![ids_path(&g, &[s])]);
+    }
+    let n = g.n();
     // Every node on a shortest path to t has distance <= dist(t); its tight predecessors are
-    // the in-neighbors x with dist(x) + w(x, y) = dist(y).
-    let limit = tree.dist[t];
-    let mut preds: Vec<Vec<u32>> = vec![Vec::new(); g.n()];
-    for y in 0..g.n() {
-        let dy = tree.dist[y];
+    // the in-neighbors x with dist(x) + w(x, y) = dist(y). `zero[x]` lists the heads of the
+    // zero-cost tight arcs out of x; `exit[y]` holds for s and for nodes with a positive tight
+    // predecessor.
+    let limit = dist[t];
+    let mut preds: Vec<Vec<u32>> = vec![Vec::new(); n];
+    let mut zero: Vec<Vec<u32>> = vec![Vec::new(); n];
+    let mut exit = vec![false; n];
+    exit[s] = true;
+    for y in 0..n {
+        let dy = dist[y];
         if dy == INF || dy > limit || y == s {
             continue;
         }
         let (to, ws) = g.adj(y, g.directed);
         for (&x, &w) in to.iter().zip(ws) {
-            let dx = tree.dist[x as usize];
+            let dx = dist[x as usize];
             if dx != INF && dx + step(weighted, w) == dy {
                 preds[y].push(x);
+                if dx == dy {
+                    zero[x as usize].push(y as u32);
+                } else {
+                    exit[y] = true;
+                }
             }
         }
     }
-    // Enumerate simple paths backwards from t through tight predecessors.
+    let mut exits: Vec<usize> = (0..n).filter(|&x| exit[x] && dist[x] <= limit).collect();
+    exits.sort_by_key(|&x| dist[x]);
+    // Enumerate simple paths backwards from t. Each frame is (node, start of its candidate
+    // predecessors in `cands`, next candidate); the top frame's candidates end `cands`.
+    //
+    // The kept level search (stamp `search`) gives every node it reaches a witness: `depth`
+    // zero-cost arcs back to an exit through nodes of smaller depth, all off the path when it
+    // ran (`blocked` marks that path). A witness still avoids the current path if no node added
+    // to the path since, other than in `blocked`, has a smaller depth: `trust` holds, per frame,
+    // the smallest depth of such a node up to it.
     let mut out: Vec<Vec<usize>> = Vec::new();
-    let mut on_path = vec![false; g.n()];
-    let mut stack: Vec<(usize, usize)> = vec![(t, 0)];
-    on_path[t] = true;
-    while let Some(&(y, pos)) = stack.last() {
-        if y == s {
-            out.push(stack.iter().rev().map(|&(v, _)| v).collect());
+    let mut on_path = vec![false; n];
+    let mut search = 0usize;
+    let (mut reached, mut depth, mut blocked) = (vec![0usize; n], vec![0usize; n], vec![0usize; n]);
+    let mut want = vec![0usize; n];
+    let mut trust: Vec<usize> = Vec::new();
+    let mut queue: Vec<usize> = Vec::new();
+    let mut cands: Vec<u32> = Vec::new();
+    let mut stack: Vec<(usize, usize, usize)> = Vec::new();
+    let mut enter = Some(t);
+    loop {
+        if let Some(y) = enter.take() {
+            if y == s {
+                out.push(
+                    std::iter::once(s)
+                        .chain(stack.iter().rev().map(|f| f.0))
+                        .collect(),
+                );
+            } else {
+                on_path[y] = true;
+                let added = if search != 0 && reached[y] == search && blocked[y] != search {
+                    depth[y]
+                } else {
+                    usize::MAX
+                };
+                trust.push(trust.last().map_or(added, |&t| t.min(added)));
+                let dy = dist[y];
+                let witnessed = |x: usize, trust: usize| {
+                    search != 0 && reached[x] == search && depth[x] <= trust
+                };
+                let top = trust[trust.len() - 1];
+                if preds[y].iter().any(|&x| {
+                    let x = x as usize;
+                    dist[x] == dy && !on_path[x] && !witnessed(x, top)
+                }) {
+                    // A new search of the level from its exits off the path, until every
+                    // zero-cost candidate is settled; it witnesses for the whole path.
+                    search += 1;
+                    for &(v, _, _) in &stack {
+                        blocked[v] = search;
+                    }
+                    blocked[y] = search;
+                    trust.fill(usize::MAX);
+                    let mut pending = 0;
+                    for &x in &preds[y] {
+                        let x = x as usize;
+                        if dist[x] == dy && !on_path[x] && want[x] != search {
+                            want[x] = search;
+                            pending += 1;
+                        }
+                    }
+                    let lo = exits.partition_point(|&e| dist[e] < dy);
+                    let hi = exits.partition_point(|&e| dist[e] <= dy);
+                    queue.clear();
+                    for &e in &exits[lo..hi] {
+                        if !on_path[e] {
+                            reached[e] = search;
+                            depth[e] = 0;
+                            queue.push(e);
+                            pending -= usize::from(want[e] == search);
+                        }
+                    }
+                    let mut head = 0;
+                    while head < queue.len() && pending > 0 {
+                        let x = queue[head];
+                        head += 1;
+                        for &z in &zero[x] {
+                            let z = z as usize;
+                            if !on_path[z] && reached[z] != search {
+                                reached[z] = search;
+                                depth[z] = depth[x] + 1;
+                                queue.push(z);
+                                pending -= usize::from(want[z] == search);
+                            }
+                        }
+                    }
+                }
+                let top = trust[trust.len() - 1];
+                let start = cands.len();
+                for &x in &preds[y] {
+                    let xu = x as usize;
+                    if dist[xu] < dy
+                        || (!on_path[xu]
+                            && search != 0
+                            && reached[xu] == search
+                            && depth[xu] <= top)
+                    {
+                        cands.push(x);
+                    }
+                }
+                stack.push((y, start, start));
+            }
         }
-        if y != s && pos < preds[y].len() {
-            if let Some(top) = stack.last_mut() {
-                top.1 += 1;
-            }
-            let x = preds[y][pos] as usize;
-            if !on_path[x] {
-                on_path[x] = true;
-                stack.push((x, 0));
-            }
+        let Some(&mut (y, start, ref mut pos)) = stack.last_mut() else {
+            break;
+        };
+        if *pos < cands.len() {
+            enter = Some(cands[*pos] as usize);
+            *pos += 1;
         } else {
             on_path[y] = false;
+            cands.truncate(start);
+            trust.pop();
             stack.pop();
         }
     }
@@ -700,6 +818,7 @@ pub fn k_shortest_paths(
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
+    use super::super::cycles::all_simple_paths;
     use super::super::rng::Rng;
     use super::*;
     use crate::graph::Graph;
@@ -933,6 +1052,163 @@ mod tests {
                     .map(|(c, p)| (*c, p.iter().map(|v| format!("{v:02}")).collect()))
                     .collect();
                 assert_eq!(got, want, "round {round}, k {k}");
+            }
+        }
+    }
+
+    /// A complete zero-cost digraph on `0..k`, entered and left only through `0`: the only
+    /// simple path `s → t` is `s, 0, t`, but an unpruned enumeration tries every order of the
+    /// other `k - 1` nodes.
+    fn trap(k: usize, directed: bool) -> Snapshot {
+        let names: Vec<String> = (0..k).map(|i| i.to_string()).collect();
+        let mut edges: Vec<(&str, &str, u64)> = vec![("s", "0", 1), ("0", "t", 1)];
+        for u in &names {
+            for v in &names {
+                if u != v && (directed || u < v) {
+                    edges.push((u, v, 0));
+                }
+            }
+        }
+        snapshot(directed, &[], &edges)
+    }
+
+    #[test]
+    fn path_enumerations_skip_dead_zero_cost_cycles() {
+        for directed in [true, false] {
+            let s = trap(13, directed);
+            for weighted in [true, false] {
+                let paths = all_shortest_paths(&s, "s", "t", weighted).unwrap();
+                assert_eq!(
+                    paths.iter().map(|p| strs(p)).collect::<Vec<_>>(),
+                    [["s", "0", "t"]]
+                );
+            }
+            for cutoff in [None, Some(2), Some(5)] {
+                let paths = all_simple_paths(&s, "s", &["t"], cutoff).unwrap();
+                assert_eq!(
+                    paths.iter().map(|p| strs(p)).collect::<Vec<_>>(),
+                    [["s", "0", "t"]]
+                );
+            }
+            let paths = all_simple_paths(&s, "s", &["t", "s", "0"], None).unwrap();
+            let want: [&[&str]; 3] = [&["s"], &["s", "0"], &["s", "0", "t"]];
+            assert_eq!(paths.iter().map(|p| strs(p)).collect::<Vec<_>>(), want);
+        }
+    }
+
+    #[test]
+    fn path_enumerations_reuse_their_searches_along_long_paths() {
+        // One search for the whole path rather than one per step (quadratic work).
+        let n = 40_000;
+        let names: Vec<String> = (0..n).map(|i| format!("{i:06}")).collect();
+        let edges: Vec<(&str, &str, u64)> = names
+            .windows(2)
+            .map(|w| (w[0].as_str(), w[1].as_str(), 0))
+            .collect();
+        for directed in [true, false] {
+            let s = snapshot(directed, &[], &edges);
+            let (first, last) = (names[0].as_str(), names[n - 1].as_str());
+            let paths = all_simple_paths(&s, first, &[last], None).unwrap();
+            assert_eq!(paths.len(), 1);
+            assert_eq!(paths[0].len(), n);
+            let paths = all_shortest_paths(&s, first, last, true).unwrap();
+            assert_eq!(paths.len(), 1);
+            assert_eq!(paths[0].len(), n);
+        }
+    }
+
+    #[test]
+    fn all_shortest_paths_match_exhaustive_enumeration() {
+        let mut rng = Rng::new(15);
+        for round in 0..600 {
+            let directed = round % 2 == 0;
+            let weighted = round % 4 != 0;
+            let n = 2 + rng.below(7) as usize;
+            // Weights in 0..=1 make zero-cost cycles common.
+            let (snap, edges) = random_snapshot(&mut rng, directed, n, 3 * n, 1 + round as u64 % 2);
+            let (s, t) = (rng.below(n as u64) as usize, rng.below(n as u64) as usize);
+            let all = simple_paths(n, directed, &edges, weighted, s, t);
+            let want: Vec<Vec<String>> = all
+                .iter()
+                .take_while(|(c, _)| *c == all[0].0)
+                .map(|(_, p)| p.iter().map(|v| format!("{v:02}")).collect())
+                .collect();
+            let got = all_shortest_paths(&snap, &format!("{s:02}"), &format!("{t:02}"), weighted)
+                .unwrap();
+            let got: Vec<Vec<String>> = got
+                .iter()
+                .map(|p| p.iter().map(|x| x.to_string()).collect())
+                .collect();
+            assert_eq!(got, want, "round {round}");
+        }
+    }
+
+    #[test]
+    fn all_simple_paths_match_the_unpruned_search() {
+        /// NetworkX's depth-first enumeration without pruning.
+        fn unpruned(
+            adj: &[Vec<usize>],
+            targets: &BTreeSet<usize>,
+            cutoff: usize,
+            path: &mut Vec<usize>,
+            out: &mut Vec<Vec<usize>>,
+        ) {
+            let v = path[path.len() - 1];
+            for &u in &adj[v] {
+                if path.contains(&u) {
+                    continue;
+                }
+                if targets.contains(&u) {
+                    out.push(path.iter().copied().chain([u]).collect());
+                }
+                let more = targets.iter().any(|t| *t != u && !path.contains(t));
+                if path.len() < cutoff && more {
+                    path.push(u);
+                    unpruned(adj, targets, cutoff, path, out);
+                    path.pop();
+                }
+            }
+        }
+        let mut rng = Rng::new(16);
+        for round in 0..600 {
+            let directed = round % 2 == 0;
+            let n = 1 + rng.below(8) as usize;
+            let m = rng.below(3 * n as u64 + 1) as usize;
+            let (snap, edges) = random_snapshot(&mut rng, directed, n, m, 1);
+            let mut adj = vec![Vec::new(); n];
+            for &(u, v, _) in &edges {
+                adj[u].push(v);
+                if !directed {
+                    adj[v].push(u);
+                }
+            }
+            for list in &mut adj {
+                list.sort_unstable();
+            }
+            let s = rng.below(n as u64) as usize;
+            let k = 1 + rng.below(3) as usize;
+            let targets: BTreeSet<usize> = (0..k).map(|_| rng.below(n as u64) as usize).collect();
+            let names: Vec<String> = targets.iter().map(|t| format!("{t:02}")).collect();
+            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+            for cutoff in [None, Some(0), Some(1), Some(2), Some(3)] {
+                let limit = cutoff.unwrap_or(n - 1);
+                let mut want = Vec::new();
+                if targets.contains(&s) {
+                    want.push(vec![s]);
+                }
+                if limit > 0 && targets.iter().any(|&t| t != s) {
+                    unpruned(&adj, &targets, limit, &mut vec![s], &mut want);
+                }
+                let want: Vec<Vec<String>> = want
+                    .iter()
+                    .map(|p| p.iter().map(|v| format!("{v:02}")).collect())
+                    .collect();
+                let got = all_simple_paths(&snap, &format!("{s:02}"), &refs, cutoff).unwrap();
+                let got: Vec<Vec<String>> = got
+                    .iter()
+                    .map(|p| p.iter().map(|x| x.to_string()).collect())
+                    .collect();
+                assert_eq!(got, want, "round {round}, cutoff {cutoff:?}");
             }
         }
     }
