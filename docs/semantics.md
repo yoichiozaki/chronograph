@@ -259,17 +259,18 @@ per node, per edge and per attribute:
 - anything else is a conflict.
 
 The result must also be a valid graph: an edge that the change adds or keeps needs both endpoints
-(`missing_endpoint` conflict), a node the change removes must not keep incident edges the
-change does not remove (`node_in_use` conflict), an attribute the change sets needs its node or
-edge (`missing_attribute_target`), and a node or edge the change removes must not keep attributes
-the change does not remove (`attributes_in_use`: one side changed the element, the other deleted
-it). All conflicts are collected first; if there is any, `MergeConflictError` lists them
-(`.conflicts`, each a `Conflict` with `kind`, `edge`, `node`, `base`, `ours`, `theirs`, `edges`,
-`key`, `keys`) and the workspace is unchanged. Otherwise every change is applied. Applying the same
-change set twice is a no-op the second time. A change set that names a node, an edge or an
-attribute twice raises `DuplicateNodeError` / `DuplicateEdgeError` / `DuplicateAttributeError`, an
-empty ID `InvalidNodeIdError`. Typical uses: cherry-picking (`apply_diff(diff(parent, commit))`)
-and reverting (`apply_diff(diff(commit, parent))`).
+(one `missing_endpoint` conflict per missing endpoint), a node the change removes must not keep
+incident edges the change does not remove (`node_in_use` conflict), an attribute the change sets
+needs its node or edge (`missing_attribute_target`), and a node or edge the change removes must not
+keep attributes the change does not remove (`attributes_in_use`: one side changed the element, the
+other deleted it). All conflicts are collected first, including independent conflicts of one
+element (a removed node can be both `node_in_use` and `attributes_in_use`); if there is any,
+`MergeConflictError` lists them (`.conflicts`, each a `Conflict` with `kind`, `edge`, `node`,
+`base`, `ours`, `theirs`, `edges`, `key`, `keys`) and the workspace is unchanged. Otherwise every
+change is applied. Applying the same change set twice is a no-op the second time. A change set that
+names a node, an edge or an attribute twice raises `DuplicateNodeError` / `DuplicateEdgeError` /
+`DuplicateAttributeError`, an empty ID `InvalidNodeIdError`. Typical uses: cherry-picking
+(`apply_diff(diff(parent, commit))`) and reverting (`apply_diff(diff(commit, parent))`).
 
 Change sets form an algebra over their *before* and *after* values:
 
