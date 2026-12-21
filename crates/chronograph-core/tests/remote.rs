@@ -577,6 +577,36 @@ fn clients_retry_connections_that_break() {
         .unwrap_err();
     assert!(matches!(err, Error::Io { .. }), "{err:?}");
     assert_eq!(done.join().unwrap().len(), 5);
+    // Connections that break inside the status line or a header line are retried as well.
+    let full = format!("HTTP/1.1 200 OK\r\nContent-Length: 65\r\nConnection: close\r\n\r\n{id}\n");
+    for cut in [8, 13, 17, 23, 40] {
+        let text = full.clone();
+        let (url, done) = mock(2, move |i, s| {
+            head_of(s);
+            let bytes = if i == 0 { &text[..cut] } else { &text[..] };
+            s.write_all(bytes.as_bytes()).unwrap();
+            String::new()
+        });
+        let remote = RemoteRepository::new(&url).unwrap();
+        assert_eq!(remote.remote_ref("main").unwrap(), Some(id), "cut at {cut}");
+        assert_eq!(done.join().unwrap().len(), 2);
+    }
+    // A complete line longer than the limit is not retried.
+    let (url, done) = mock(1, |_, s| {
+        head_of(s);
+        let long = format!("HTTP/1.1 200 OK\r\nX-Long: {}\r\n\r\n", "a".repeat(10_000));
+        s.write_all(long.as_bytes()).unwrap();
+        String::new()
+    });
+    let err = RemoteRepository::new(&url)
+        .unwrap()
+        .remote_ref("main")
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::Io { message, .. } if message.contains("line too long")),
+        "{err:?}"
+    );
+    assert_eq!(done.join().unwrap().len(), 1);
 }
 
 #[test]

@@ -151,6 +151,8 @@ fn same_secret(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// Reads one CRLF- (or LF-) terminated line of at most `limit` bytes, without the terminator.
+/// `UnexpectedEof` if the connection closes before the end of the line (so that a request whose
+/// response breaks off mid-line is retried), `InvalidData` for a longer line.
 fn read_line(reader: &mut impl BufRead, limit: usize) -> io::Result<String> {
     let mut line = Vec::new();
     let read = reader.take(limit as u64 + 1).read_until(b'\n', &mut line)?;
@@ -161,7 +163,14 @@ fn read_line(reader: &mut impl BufRead, limit: usize) -> io::Result<String> {
         ));
     }
     if line.last() != Some(&b'\n') {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "line too long"));
+        return Err(if line.len() > limit {
+            io::Error::new(io::ErrorKind::InvalidData, "line too long")
+        } else {
+            io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "connection closed in the middle of a line",
+            )
+        });
     }
     line.pop();
     if line.last() == Some(&b'\r') {
@@ -1390,7 +1399,21 @@ mod tests {
         let mut ok = io::Cursor::new(b"GET / HTTP/1.1\r\nrest".to_vec());
         assert_eq!(read_line(&mut ok, 64).unwrap(), "GET / HTTP/1.1");
         let mut long = io::Cursor::new(vec![b'a'; 100]);
-        assert!(read_line(&mut long, 64).is_err());
+        assert_eq!(
+            read_line(&mut long, 64).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        // A line cut short by the end of the stream is a broken connection, not a long line.
+        for cut in [b"HTTP/1.1 2".as_slice(), b"HTTP/1.1 200 OK\r", &[b'a'; 64]] {
+            let mut short = io::Cursor::new(cut.to_vec());
+            assert_eq!(
+                read_line(&mut short, 64).unwrap_err().kind(),
+                io::ErrorKind::UnexpectedEof,
+                "{cut:?}"
+            );
+        }
+        let mut exact = io::Cursor::new([vec![b'a'; 64], b"\n".to_vec()].concat());
+        assert_eq!(read_line(&mut exact, 64).unwrap().len(), 64);
         assert_eq!(parse_length(" 42 "), Some(42));
         for bad in ["", "-1", "1e3", "99999999999999999999", "+5"] {
             assert_eq!(parse_length(bad), None, "{bad}");
