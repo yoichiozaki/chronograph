@@ -417,7 +417,8 @@ impl Triangles {
 
     /// Local clustering coefficient of `node`: triangles at the node divided by the number of
     /// pairs of its neighbors, `2t / (d (d - 1))` with `d` the number of neighbors other than
-    /// itself; `0.0` when `d < 2`. `NodeNotFound` if missing.
+    /// itself; `0.0` when `d < 2`. `NodeNotFound` if missing. `O(d)`: the neighbors are counted
+    /// from the node's adjacency list.
     pub fn clustering(&self, node: &str) -> Result<f64> {
         let h = self.inner.snapshot.resolve(node)?;
         Ok(self.local(h))
@@ -433,7 +434,9 @@ impl Triangles {
     }
 
     /// Mean local clustering coefficient over all nodes (nodes with fewer than two neighbors
-    /// count as `0.0`); `0.0` for a graph without nodes. `O(n)`.
+    /// count as `0.0`); `0.0` for a graph without nodes. `O(n log n + m)`: the coefficients are
+    /// summed in ID order (a sort) and every node's neighbors are counted from its adjacency
+    /// list.
     pub fn average_clustering(&self) -> f64 {
         let state = self.inner.snapshot.state();
         let n = state.node_count();
@@ -454,7 +457,8 @@ impl Triangles {
 
     /// Transitivity (global clustering coefficient): three times the number of triangles
     /// divided by the number of connected triples (pairs of neighbors at a common node);
-    /// `0.0` without triples. `O(n)`.
+    /// `0.0` without triples. `O(n + m)`: every node's neighbors are counted from its adjacency
+    /// list.
     pub fn transitivity(&self) -> f64 {
         let state = self.inner.snapshot.state();
         let triples: u128 = state
