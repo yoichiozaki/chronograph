@@ -957,8 +957,13 @@ workload, `local` and `delete` cohorts) through the **installed wheel** (methods
 `networkx` 3.7 (method D: `graph.copy()`, the edits, `single_source_dijkstra_path_length`). One
 method per process, 1 warm-up + 5 measured processes, rotated order. Every process compares its
 first 10 scenarios per cohort with a NetworkX recomputation on all vertices outside the timed
-blocks (0 mismatches). NetworkX returns distances only, while B and C also keep predecessors for
-path witnesses. On the standard profile NetworkX runs only the first 10 scenarios per cohort; the
+blocks (0 mismatches). Each scenario's index, snapshot and writer (B, C) or graph copy and
+distance dictionary (D) are destroyed in its timed drop phase; only the verified scenarios copy
+their distances first, outside timing. The three runs quoted below predate this: every process
+kept the result of every scenario it timed (up to 200 indexes with their snapshots for B and C,
+up to 20 distance dictionaries for NetworkX) until it ended, so its heap grew with the scenario
+count; their reports say so. NetworkX returns distances only, while B and C also keep predecessors
+for path witnesses. On the standard profile NetworkX runs only the first 10 scenarios per cohort; the
 matched comparison uses exactly those scenarios for all three methods, paired by repetition and
 scenario (each run's report prints it). The report refuses any comparison unless every expected
 process (warm-ups included) exists and succeeded, measured the run's plan with the declared
@@ -983,6 +988,7 @@ graph per scenario here because it has no cheap branching.
 ### Python end-to-end — `python-standard-20261221` (standard, workload ring, method C policy `conservative`)
 
 - 3.13.17 on Windows-11-10.0.26300-SP0; 1 warm-up + 5 measured processes per method; scenario limits {'B': None, 'C': None, 'D': 10}; each process verified its first 10 scenarios per cohort against NetworkX on all vertices (outside timing).
+- Result lifetime: **retained** (raw data from before results were released per scenario): every process kept the result of every scenario it timed (B, C: the index with its snapshot; D: the distance dictionary) until it ended, so its heap grew with every scenario and drop times exclude the results' destruction.
 
 | Method | ingest ms | first index ms |
 |---|---|---|
@@ -1009,6 +1015,7 @@ Matched comparison: median branch→probe µs over the scenarios that all three 
 ### Python end-to-end — `python-standard-20261221-dynamic` (standard, workload ring, method C policy `dynamic`)
 
 - 3.13.17 on Windows-11-10.0.26300-SP0; 1 warm-up + 5 measured processes per method; scenario limits {'B': None, 'C': None}; each process verified its first 10 scenarios per cohort against NetworkX on all vertices (outside timing).
+- Result lifetime: **retained** (raw data from before results were released per scenario): every process kept the result of every scenario it timed (B, C: the index with its snapshot; D: the distance dictionary) until it ended, so its heap grew with every scenario and drop times exclude the results' destruction.
 
 | Method | ingest ms | first index ms |
 |---|---|---|
@@ -1025,6 +1032,7 @@ Matched comparison: median branch→probe µs over the scenarios that all three 
 ### Python end-to-end — `python-smoke-20261221` (smoke, workload ring, method C policy `conservative`)
 
 - 3.13.17 on Windows-11-10.0.26300-SP0; 1 warm-up + 5 measured processes per method; scenario limits {'B': None, 'C': None, 'D': None}; each process verified its first 10 scenarios per cohort against NetworkX on all vertices (outside timing).
+- Result lifetime: **retained** (raw data from before results were released per scenario): every process kept the result of every scenario it timed (B, C: the index with its snapshot; D: the distance dictionary) until it ended, so its heap grew with every scenario and drop times exclude the results' destruction.
 
 | Method | ingest ms | first index ms |
 |---|---|---|

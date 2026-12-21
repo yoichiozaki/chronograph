@@ -4,7 +4,9 @@ optionally NetworkX (method D) on plans exported by ``chronograph-bench export``
 
 Each invocation measures one method in one process; ``--driver`` runs the repetitions in fresh
 processes (rotating method order) and writes raw JSON plus a manifest. Times use
-``time.perf_counter_ns``; verification against NetworkX happens outside timed blocks.
+``time.perf_counter_ns``; verification against NetworkX happens outside timed blocks. Every
+scenario's result is destroyed in its timed drop phase; only the first ``--verify-limit``
+scenarios per cohort keep a copy of their distances (taken outside timing) for that verification.
 
 The report (written by the driver, or again with ``--report``) refuses to compare anything
 unless every expected process (each method in every warm-up and measured repetition) exists and
@@ -35,13 +37,29 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 METHODS = ("B", "C", "D")
+RELEASED = (
+    "Result lifetime: every scenario's index, snapshot and writer (B, C) or graph copy and distance "
+    "dictionary (D) are destroyed in its timed drop phase; only the verified scenarios keep a copy of "
+    "their distances, taken outside timing."
+)
+RETAINED = (
+    "Result lifetime: **retained** (raw data from before results were released per scenario): every "
+    "process kept the result of every scenario it timed (B, C: the index with its snapshot; D: the "
+    "distance dictionary) until it ended, so its heap grew with every scenario and drop times exclude "
+    "the results' destruction."
+)
 
 
 def name(i: int) -> str:
     return f"v{i:07d}"
 
 
-def run_chronograph(plan: dict[str, Any], method: str, limit: int | None, policy: str) -> dict[str, Any]:
+def run_chronograph(
+    plan: dict[str, Any], method: str, limit: int | None, policy: str, verify_limit: int
+) -> dict[str, Any]:
+    """Times every scenario; each scenario's index, snapshot and writer are destroyed in its timed
+    drop phase. Only the first ``verify_limit`` scenarios per cohort keep a copy of their distances
+    (taken outside timing) for the comparison with NetworkX."""
     import chronograph as cg
 
     n = plan["vertices"]
@@ -62,7 +80,7 @@ def run_chronograph(plan: dict[str, Any], method: str, limit: int | None, policy
     cohorts = []
     for cohort, scenarios in plan["cohorts"].items():
         records = []
-        for sc in scenarios[:limit]:
+        for index, sc in enumerate(scenarios[:limit]):
             rec: dict[str, Any] = {}
             t0 = time.perf_counter_ns()
             w = base.branch()
@@ -105,16 +123,19 @@ def run_chronograph(plan: dict[str, Any], method: str, limit: int | None, policy
                 mode=paths.mode,
             )
             rec["branch_to_probe_ns"] = t4 - t0
-            rec["_paths"] = paths
+            if index < verify_limit:
+                rec["_distances"] = [paths.distance_to(k) for k in names]
             t6 = time.perf_counter_ns()
-            del w, snap
+            del paths, w, snap
             rec["drop_ns"] = time.perf_counter_ns() - t6
             records.append(rec)
         cohorts.append({"cohort": cohort, "records": records})
     return {"ingest_ns": ingest, "first_index_ns": first, "cohorts": cohorts}
 
 
-def run_networkx(plan: dict[str, Any], limit: int | None) -> dict[str, Any]:
+def run_networkx(plan: dict[str, Any], limit: int | None, verify_limit: int) -> dict[str, Any]:
+    """Like ``run_chronograph``: the graph copy and the distance dictionary of every scenario are
+    destroyed in its timed drop phase; the verified prefix keeps a copy of its distances."""
     import networkx as nx
 
     n = plan["vertices"]
@@ -132,7 +153,7 @@ def run_networkx(plan: dict[str, Any], limit: int | None) -> dict[str, Any]:
     cohorts = []
     for cohort, scenarios in plan["cohorts"].items():
         records = []
-        for sc in scenarios[:limit]:
+        for index, sc in enumerate(scenarios[:limit]):
             t0 = time.perf_counter_ns()
             h = graph.copy()
             t1 = time.perf_counter_ns()
@@ -151,31 +172,30 @@ def run_networkx(plan: dict[str, Any], limit: int | None) -> dict[str, Any]:
             t4 = time.perf_counter_ns()
             changed = sum(1 for k in names if dist.get(k) != base_dist.get(k))
             t5 = time.perf_counter_ns()
-            records.append(
-                {
-                    "branch_ns": t1 - t0,
-                    "edit_ns": t2 - t1,
-                    "commit_ns": 0,
-                    "index_ns": t3 - t2,
-                    "probe_ns": t4 - t3,
-                    "materialize_ns": t5 - t4,
-                    "branch_to_probe_ns": t4 - t0,
-                    "changed": changed,
-                    "checksum": acc,
-                    "_dist": dist,
-                }
-            )
+            rec: dict[str, Any] = {
+                "branch_ns": t1 - t0,
+                "edit_ns": t2 - t1,
+                "commit_ns": 0,
+                "index_ns": t3 - t2,
+                "probe_ns": t4 - t3,
+                "materialize_ns": t5 - t4,
+                "branch_to_probe_ns": t4 - t0,
+                "changed": changed,
+                "checksum": acc,
+            }
+            if index < verify_limit:
+                rec["_distances"] = [dist.get(k) for k in names]
             t6 = time.perf_counter_ns()
-            del h
-            records[-1]["drop_ns"] = time.perf_counter_ns() - t6
+            del h, dist
+            rec["drop_ns"] = time.perf_counter_ns() - t6
+            records.append(rec)
         cohorts.append({"cohort": cohort, "records": records})
     return {"ingest_ns": ingest, "first_index_ns": first, "cohorts": cohorts}
 
 
-def verify_against_networkx(
-    plan: dict[str, Any], result: dict[str, Any], method: str, limit: int | None, verify_limit: int
-) -> int:
-    """Recomputes each verified scenario with NetworkX (outside timing) and compares all vertices."""
+def verify_against_networkx(plan: dict[str, Any], result: dict[str, Any], limit: int | None, verify_limit: int) -> int:
+    """Recomputes each verified scenario with NetworkX (outside timing) and compares all vertices
+    with the distances the scenario copied before its drop phase."""
     import networkx as nx
 
     n = plan["vertices"]
@@ -196,12 +216,8 @@ def verify_against_networkx(
                     else:
                         h.add_edge(names[u], names[v], weight=wt)
             expect = nx.single_source_dijkstra_path_length(h, src)
-            if method == "D":
-                got = rec["_dist"]
-                bad = sum(1 for k in names if got.get(k) != expect.get(k))
-            else:
-                paths = rec["_paths"]
-                bad = sum(1 for k in names if paths.distance_to(k) != expect.get(k))
+            got = rec.pop("_distances")
+            bad = sum(1 for k, d in zip(names, got, strict=True) if d != expect.get(k))
             rec["verified_vertices"] = n
             rec["mismatches"] = bad
             mismatches += bad
@@ -213,15 +229,12 @@ def child(args: argparse.Namespace) -> int:
     plan = json.loads(plan_bytes)
     gc.collect()
     result = (
-        run_networkx(plan, args.limit)
+        run_networkx(plan, args.limit, args.verify_limit)
         if args.method == "D"
-        else run_chronograph(plan, args.method, args.limit, args.policy)
+        else run_chronograph(plan, args.method, args.limit, args.policy, args.verify_limit)
     )
-    mismatches = verify_against_networkx(plan, result, args.method, args.limit, args.verify_limit)
-    for c in result["cohorts"]:
-        for r in c["records"]:
-            r.pop("_paths", None)
-            r.pop("_dist", None)
+    copies = sum("_distances" in r for c in result["cohorts"] for r in c["records"])
+    mismatches = verify_against_networkx(plan, result, args.limit, args.verify_limit)
     import chronograph
 
     try:
@@ -240,6 +253,8 @@ def child(args: argparse.Namespace) -> int:
         verify_limit=args.verify_limit,
         policy=args.policy,
         plan_sha256=hashlib.sha256(plan_bytes).hexdigest(),
+        released_per_scenario=True,
+        distance_copies=copies,
     )
     print(json.dumps(result))
     return 0 if mismatches == 0 else 1
@@ -382,6 +397,7 @@ def load_run(out: Path) -> tuple[dict[str, Any], dict[tuple[str, int], dict[str,
     for tag in sorted(present - set(expected)):
         problems.append(f"raw/{tag}: not one of the {len(expected)} processes of this run (stale or foreign data)")
     docs: dict[tuple[str, int], dict[str, Any]] = {}
+    lifetimes: set[bool] = set()
     for tag, (method, rep) in expected.items():
         meta_path, doc_path = out / "raw" / f"{tag}.meta.json", out / "raw" / f"{tag}.json"
         if not meta_path.exists() or not doc_path.exists():
@@ -423,9 +439,22 @@ def load_run(out: Path) -> tuple[dict[str, Any], dict[tuple[str, int], dict[str,
             )
             if unverified:
                 diffs.append(f"cohort {c['cohort']}: {unverified} of the first {prefix} scenarios not verified")
+        released = doc.get("released_per_scenario") is True
+        lifetimes.add(released)
+        if released:
+            copies = sum(min(verify_limit, len(c["records"])) for c in doc.get("cohorts", []))
+            if doc.get("distance_copies") != copies:
+                diffs.append(
+                    f"kept {doc.get('distance_copies')!r} distance copies instead of {copies} (the verified scenarios)"
+                )
         if diffs:
             problems.append(f"{tag}: {'; '.join(diffs)}")
         docs[(method, rep)] = doc
+    if len(lifetimes) > 1:
+        problems.append(
+            "raw data of two harness versions: some processes released each scenario's result in its drop "
+            "phase, others retained every result"
+        )
     return manifest, docs, problems
 
 
@@ -487,7 +516,8 @@ def report(out: Path) -> bool:
         f"{manifest['reps']} measured processes per method; scenario limits {manifest['limit_by_method']}; "
         f"each process verified its first {manifest['verify_limit']} scenarios per cohort against NetworkX "
         f"on all vertices (outside timing); generator {manifest.get('generator', 'gen-v1')}, "
-        f"{manifest['_plan_edges']:,} logical edges.\n",
+        f"{manifest['_plan_edges']:,} logical edges.",
+        f"- {RELEASED if all(d.get('released_per_scenario') for d in docs.values()) else RETAINED}\n",
         "| Method | ingest ms | first index ms |",
         "|---|---|---|",
     ]
