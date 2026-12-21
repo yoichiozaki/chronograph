@@ -1292,20 +1292,22 @@ Reading the table:
 ## GPU kernels (0.4)
 
 The [GPU kernels](gpu.md) against the CPU functions they replace, best of three runs each, every
-result checked against the CPU (`gpu_bench` example; NVIDIA GeForce GTX 1650 over Vulkan against
-one core of an Intel Core i7-12700K, Windows 11, release build, 2026-12-21). On a random directed
-graph with 1,000,000 nodes and 5,000,000 arcs, with the graph already on the device:
+run checked against the CPU outside its timed region (`gpu_bench` example; NVIDIA GeForce GTX 1650
+over Vulkan against one core of an Intel Core i7-12700K, Windows 11, release build, 2026-12-22,
+other builds sharing the machine). On a random directed graph with 1,000,000 nodes and 5,000,000
+arcs, with the graph already on the device:
 
 | Kernel | CPU ms | GPU ms | Speedup |
 |---|---:|---:|---:|
-| BFS levels | 415.2 | 42.1 | 9.9× |
-| shortest paths | 1347.5 | 108.4 | 12.4× |
-| weak components | 524.4 | 72.1 | 7.3× |
-| PageRank, 30 iterations | 4863.4 | 186.7 | 26.0× (`f32`, L1 difference 3.13e-7) |
+| BFS levels | 198.7 | 30.1 | 6.6× |
+| shortest paths | 885.2 | 51.5 | 17.2× |
+| weak components | 147.0 | 56.3 | 2.6× |
+| PageRank, 30 iterations | 968.3 | 156.1 | 6.2× (`f32`, L1 difference at most 3.11e-7) |
 
-Copying the adjacency to the device each time ("one-shot") took 71.8 / 171.1 / 156.2 / 225.1 ms.
-On 20,000 nodes and 100,000 arcs the GPU was no faster (0.69–1.2×): every round reads one word
-back to test convergence. [docs/gpu.md](gpu.md#performance) has both tables and the command.
+Copying the adjacency to the device each time ("one-shot") took 35.1 / 78.9 / 106.0 / 176.4 ms.
+On 20,000 nodes and 100,000 arcs the GPU gained little (0.98–2.3×): every round reads one word
+back to test convergence. [docs/gpu.md](gpu.md#performance) has both tables, the run-to-run
+variation and the command.
 
 ## Replication over HTTP (0.4)
 

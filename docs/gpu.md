@@ -74,35 +74,45 @@ grid width).
 `cargo run --release --locked --manifest-path crates/chronograph-gpu/Cargo.toml --target-dir
 target --example gpu_bench -- [nodes] [arcs]` builds a random directed graph (weights 1–100;
 1,000,000 nodes and five arcs per node by default, arcs between distinct nodes and never
-repeated, so at most `nodes × (nodes − 1)`: larger requests are rejected before any work),
-checks every GPU result against the CPU and prints the best of three runs. Measured
-2026-12-21 on an NVIDIA GeForce GTX 1650 (4 GiB, Vulkan, driver 610.88) against one core of an
-Intel Core i7-12700K (the CPU functions are single-threaded), Windows 11, Rust 1.100.1
-(`x86_64-pc-windows-gnu`), release build. "GPU" runs on an uploaded graph; "one-shot" also copies
-the adjacency each time; both start from the cached compressed adjacency (374.8 ms to build
-once for the large graph, shared with the CPU functions).
+repeated, so at most `nodes × (nodes − 1)`: larger requests are rejected before any work) and
+prints the best of three runs of each kernel. Every run is checked outside its timed region
+before its time counts: each CPU run must repeat the first, the reference; every GPU result (an
+untimed warm-up, the three runs on the uploaded graph and the three one-shot runs) must equal it
+— for PageRank: the same node IDs in order, finite scores and an L1 difference of at most `1e-5`,
+the largest of which is printed. An error or a mismatch prints no time and ends the program with
+exit status 1, which fails the CI step that runs it.
+
+Measured 2026-12-22 on an NVIDIA GeForce GTX 1650 (4 GiB, Vulkan, driver 610.88) against one
+core of an Intel Core i7-12700K (the CPU functions are single-threaded), Windows 11, Rust 1.100.1
+(`x86_64-pc-windows-gnu`), release build, while other builds shared the machine: a second run a
+minute later gave CPU times within 25% and GPU times within 10% of these. "GPU" runs on an
+uploaded graph; "one-shot" also copies the adjacency each time; both start from the cached
+compressed adjacency (176.4 ms to build once for the large graph, shared with the CPU functions).
 
 1,000,000 nodes, 5,000,000 arcs:
 
 | Kernel | CPU ms | GPU ms | one-shot ms | Speedup | Check |
 |---|---:|---:|---:|---:|---|
-| BFS levels | 415.2 | 42.1 | 71.8 | 9.9× | equal |
-| shortest paths | 1347.5 | 108.4 | 171.1 | 12.4× | equal |
-| weak components | 524.4 | 72.1 | 156.2 | 7.3× | equal |
-| PageRank, 30 iterations | 4863.4 | 186.7 | 225.1 | 26.0× | L1 difference 3.13e-7 |
+| BFS levels | 198.7 | 30.1 | 35.1 | 6.6× | equal |
+| shortest paths | 885.2 | 51.5 | 78.9 | 17.2× | equal |
+| weak components | 147.0 | 56.3 | 106.0 | 2.6× | equal |
+| PageRank, 30 iterations | 968.3 | 156.1 | 176.4 | 6.2× | L1 difference at most 3.11e-7 |
 
 20,000 nodes, 100,000 arcs:
 
 | Kernel | CPU ms | GPU ms | one-shot ms | Speedup | Check |
 |---|---:|---:|---:|---:|---|
-| BFS levels | 2.3 | 2.3 | 2.3 | 1.0× | equal |
-| shortest paths | 6.3 | 6.6 | 6.5 | 0.97× | equal |
-| weak components | 1.8 | 1.5 | 2.3 | 1.2× | equal |
-| PageRank, 30 iterations | 22.7 | 32.8 | 34.4 | 0.69× | L1 difference 2.69e-7 |
+| BFS levels | 1.3 | 1.4 | 1.4 | 0.98× | equal |
+| shortest paths | 3.6 | 2.3 | 2.6 | 1.6× | equal |
+| weak components | 1.0 | 0.8 | 1.3 | 1.2× | equal |
+| PageRank, 30 iterations | 6.5 | 2.8 | 3.9 | 2.3× | L1 difference at most 2.64e-7 |
 
 Every round ends with a one-word read-back (to test convergence), which costs about a
-millisecond on this machine: small graphs do not benefit, large ones do. The CPU numbers include
-building the functions' `BTreeMap` results; the GPU returns vectors in ID order.
+millisecond on this machine: small graphs gain little, large ones more. The CPU numbers include
+building the functions' `BTreeMap` results; the GPU returns vectors in ID order. (An earlier run
+on 2026-12-21, before every run was checked and before PageRank summed its incoming
+contributions exactly, measured 7.3–26×; its CPU times were up to five times longer than in this
+run, with the same machine and the same core code.)
 
 ## Testing and portability
 

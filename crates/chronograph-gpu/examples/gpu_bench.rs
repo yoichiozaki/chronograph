@@ -11,25 +11,155 @@
 //! Every time is the best of three runs. "gpu" runs on a graph already copied to the device
 //! (`Gpu::upload`, the way to run several kernels); "gpu one-shot" also copies the adjacency to
 //! the device each time. Both CPU and GPU start from the snapshot's cached compressed
-//! adjacency, whose one-time build is reported separately.
+//! adjacency, whose one-time build is reported separately. Every run is checked outside its
+//! timed region before its time counts: each CPU run must repeat the first (the reference), and
+//! each GPU result (an untimed warm-up, the timed runs and the one-shot runs) must equal it, or
+//! for PageRank match its node IDs with finite scores within `1e-5` in L1. An error or a mismatch
+//! stops the benchmark with exit status 1 instead of printing a time.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use std::fmt::{Debug, Display};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chronograph_core::algorithms as alg;
 use chronograph_core::{Graph, PageRankOptions};
-use chronograph_gpu::Gpu;
+use chronograph_gpu::{Gpu, GpuPageRank};
 
-fn best<T>(mut f: impl FnMut() -> T) -> (Duration, T) {
-    let mut fastest = Duration::MAX;
-    let mut last = None;
-    for _ in 0..3 {
+/// Runs per measurement; the fastest counts.
+const RUNS: usize = 3;
+
+/// Largest accepted L1 difference between the GPU's `f32` PageRank and the CPU's (the bound of
+/// the integration tests).
+const PAGERANK_L1: f64 = 1e-5;
+
+/// The fastest of `RUNS` timed calls of `f`. Each result is checked outside the timed region;
+/// an error or a failed check fails the measurement, so a wrong or failed run is never timed.
+fn fastest<T, E: Display>(
+    what: &str,
+    mut f: impl FnMut() -> Result<T, E>,
+    mut check: impl FnMut(&T) -> Result<(), String>,
+) -> Result<Duration, String> {
+    let mut best = Duration::MAX;
+    for run in 1..=RUNS {
         let start = Instant::now();
         let out = f();
-        fastest = fastest.min(start.elapsed());
-        last = Some(out);
+        let elapsed = start.elapsed();
+        let out = out.map_err(|e| format!("{what}, run {run}: {e}"))?;
+        check(&out).map_err(|e| format!("{what}, run {run}: {e}"))?;
+        best = best.min(elapsed);
     }
-    (fastest, last.expect("three runs"))
+    Ok(best)
+}
+
+/// The times of one kernel, and the largest deviation from the CPU that the checks accepted
+/// (`None` when every GPU result was equal).
+#[derive(Debug)]
+struct Row {
+    cpu: Duration,
+    gpu: Duration,
+    once: Duration,
+    deviation: Option<f64>,
+}
+
+/// Measures one kernel. The first CPU result is the reference: every later CPU run must be
+/// `same` as it, and every GPU result — an untimed warm-up on the uploaded graph, then the timed
+/// runs of `gpu` and of the one-shot `once` — must pass `check` against it, which returns the
+/// deviation it accepted (`None` for an exact match).
+fn measure<R, G, E: Display, F: Display>(
+    mut cpu: impl FnMut() -> Result<R, E>,
+    mut gpu: impl FnMut() -> Result<G, F>,
+    mut once: impl FnMut() -> Result<G, F>,
+    same: impl Fn(&R, &R) -> bool,
+    check: impl Fn(&R, &G) -> Result<Option<f64>, String>,
+) -> Result<Row, String> {
+    let reference = cpu().map_err(|e| format!("CPU: {e}"))?;
+    let cpu_time = fastest("CPU", &mut cpu, |r| {
+        if same(&reference, r) {
+            Ok(())
+        } else {
+            Err("the result differs from the first CPU run".into())
+        }
+    })?;
+    let mut deviation: Option<f64> = None;
+    let mut accept = |g: &G| -> Result<(), String> {
+        if let Some(d) = check(&reference, g)? {
+            deviation = Some(deviation.map_or(d, |worst: f64| worst.max(d)));
+        }
+        Ok(())
+    };
+    let warm_up = gpu().map_err(|e| format!("GPU warm-up: {e}"))?;
+    accept(&warm_up).map_err(|e| format!("GPU warm-up: {e}"))?;
+    let gpu_time = fastest("GPU", &mut gpu, &mut accept)?;
+    let once_time = fastest("GPU one-shot", &mut once, &mut accept)?;
+    Ok(Row {
+        cpu: cpu_time,
+        gpu: gpu_time,
+        once: once_time,
+        deviation,
+    })
+}
+
+/// Exact comparison of a CPU node map with the GPU's `(node, value)` pairs in ID order.
+fn equal_values<A: Copy + Into<u128> + Debug, B: Copy + Into<u128> + Debug>(
+    cpu: &BTreeMap<Arc<str>, A>,
+    gpu: &[(Arc<str>, B)],
+) -> Result<Option<f64>, String> {
+    if cpu.len() != gpu.len() {
+        return Err(format!(
+            "{} values where the CPU has {}",
+            gpu.len(),
+            cpu.len()
+        ));
+    }
+    for ((id, x), (gpu_id, y)) in cpu.iter().zip(gpu) {
+        if id != gpu_id || (*x).into() != (*y).into() {
+            return Err(format!("({gpu_id}, {y:?}) where the CPU has ({id}, {x:?})"));
+        }
+    }
+    Ok(None)
+}
+
+/// Exact comparison of component lists.
+fn equal_components(cpu: &[Vec<Arc<str>>], gpu: &[Vec<Arc<str>>]) -> Result<Option<f64>, String> {
+    if cpu.len() != gpu.len() {
+        return Err(format!(
+            "{} components where the CPU has {}",
+            gpu.len(),
+            cpu.len()
+        ));
+    }
+    match cpu.iter().zip(gpu).position(|(a, b)| a != b) {
+        Some(i) => Err(format!("component {i} differs from the CPU's")),
+        None => Ok(None),
+    }
+}
+
+/// The L1 difference of the GPU's PageRank scores from the CPU's, which must be finite, for the
+/// same nodes in the same order, and at most `PAGERANK_L1`.
+fn close_scores(cpu: &[(Arc<str>, f64)], gpu: &GpuPageRank) -> Result<Option<f64>, String> {
+    if cpu.len() != gpu.scores.len() {
+        return Err(format!(
+            "{} scores where the CPU has {}",
+            gpu.scores.len(),
+            cpu.len()
+        ));
+    }
+    let mut l1 = 0.0;
+    for ((id, x), (gpu_id, y)) in cpu.iter().zip(&gpu.scores) {
+        if id != gpu_id {
+            return Err(format!("a score for {gpu_id} where the CPU has {id}"));
+        }
+        if !y.is_finite() {
+            return Err(format!("score {y} for {id}"));
+        }
+        l1 += (x - y).abs();
+    }
+    if l1 <= PAGERANK_L1 {
+        Ok(Some(l1))
+    } else {
+        Err(format!("L1 difference {l1:e} exceeds {PAGERANK_L1:e}"))
+    }
 }
 
 fn ms(d: Duration) -> f64 {
@@ -108,13 +238,18 @@ fn random_arcs(n: usize, m: usize, next: &mut impl FnMut() -> u64) -> Vec<(usize
     arcs
 }
 
-fn report(name: &str, cpu: Duration, gpu: Duration, once: Duration, check: &str) {
+/// Prints a table row; every result behind it passed its check.
+fn report(name: &str, row: &Row) {
+    let check = match row.deviation {
+        None => "equal".to_string(),
+        Some(l1) => format!("L1 difference at most {l1:.2e}"),
+    };
     println!(
         "| {name} | {:.1} | {:.1} | {:.1} | {:.2}x | {check} |",
-        ms(cpu),
-        ms(gpu),
-        ms(once),
-        cpu.as_secs_f64() / gpu.as_secs_f64()
+        ms(row.cpu),
+        ms(row.gpu),
+        ms(row.once),
+        row.cpu.as_secs_f64() / row.gpu.as_secs_f64()
     );
 }
 
@@ -153,83 +288,172 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("| kernel | cpu ms | gpu ms | gpu one-shot ms | speedup | check |");
     println!("|---|---:|---:|---:|---:|---|");
 
-    let (cpu_t, cpu) = best(|| alg::single_source_shortest_path_length(&s, source, false, None));
-    graph.bfs_levels(source)?;
-    let (gpu_t, got) = best(|| graph.bfs_levels(source));
-    let (once_t, _) = best(|| gpu.bfs_levels(&s, source));
-    let equal = cpu?
-        .into_iter()
-        .map(|(k, v)| (k, v as u64))
-        .collect::<Vec<_>>()
-        == got?
-            .into_iter()
-            .map(|(k, v)| (k, u64::from(v)))
-            .collect::<Vec<_>>();
-    report(
+    let kernel = |name: &str, row: Result<Row, String>| -> Result<(), String> {
+        report(name, &row.map_err(|e| format!("{name}: {e}"))?);
+        Ok(())
+    };
+    kernel(
         "BFS levels",
-        cpu_t,
-        gpu_t,
-        once_t,
-        if equal { "equal" } else { "DIFFERENT" },
-    );
-
-    let (cpu_t, cpu) = best(|| alg::single_source_shortest_path_length(&s, source, true, None));
-    graph.shortest_path_lengths(source)?;
-    let (gpu_t, got) = best(|| graph.shortest_path_lengths(source));
-    let (once_t, _) = best(|| gpu.shortest_path_lengths(&s, source));
-    let equal = cpu?
-        .into_iter()
-        .map(|(k, v)| (k, v as u64))
-        .collect::<Vec<_>>()
-        == got?;
-    report(
+        measure(
+            || alg::single_source_shortest_path_length(&s, source, false, None),
+            || graph.bfs_levels(source),
+            || gpu.bfs_levels(&s, source),
+            |a, b| a == b,
+            |cpu, got| equal_values(cpu, got),
+        ),
+    )?;
+    kernel(
         "shortest paths",
-        cpu_t,
-        gpu_t,
-        once_t,
-        if equal { "equal" } else { "DIFFERENT" },
-    );
-
-    let (cpu_t, cpu) = best(|| alg::weakly_connected_components(&s));
-    graph.connected_components()?;
-    let (gpu_t, got) = best(|| graph.connected_components());
-    let (once_t, _) = best(|| gpu.connected_components(&s));
-    let equal = cpu? == got?;
-    report(
+        measure(
+            || alg::single_source_shortest_path_length(&s, source, true, None),
+            || graph.shortest_path_lengths(source),
+            || gpu.shortest_path_lengths(&s, source),
+            |a, b| a == b,
+            |cpu, got| equal_values(cpu, got),
+        ),
+    )?;
+    kernel(
         "weak components",
-        cpu_t,
-        gpu_t,
-        once_t,
-        if equal { "equal" } else { "DIFFERENT" },
-    );
-
+        measure(
+            || alg::weakly_connected_components(&s),
+            || graph.connected_components(),
+            || gpu.connected_components(&s),
+            |a, b| a == b,
+            |cpu, got| equal_components(cpu, got),
+        ),
+    )?;
     let options = PageRankOptions::default()
         .with_tolerance(0.0)
         .with_max_iterations(30);
-    let (cpu_t, cpu) = best(|| chronograph_core::pagerank(&s, options));
-    graph.pagerank(options)?;
-    let (gpu_t, got) = best(|| graph.pagerank(options));
-    let (once_t, _) = best(|| gpu.pagerank(&s, options));
-    let (cpu, got) = (cpu?, got?);
-    let l1: f64 = cpu
-        .scores()
-        .iter()
-        .zip(&got.scores)
-        .map(|((_, x), (_, y))| (x - y).abs())
-        .sum();
-    report(
+    kernel(
         "PageRank, 30 iterations",
-        cpu_t,
-        gpu_t,
-        once_t,
-        &format!("L1 difference {l1:.2e}"),
-    );
+        measure(
+            || chronograph_core::pagerank(&s, options),
+            || graph.pagerank(options),
+            || gpu.pagerank(&s, options),
+            |a, b| a.scores() == b.scores(),
+            |cpu, got| close_scores(cpu.scores(), got),
+        ),
+    )?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A sequence of results, one per call.
+    fn calls<T: Clone>(results: Vec<Result<T, String>>) -> impl FnMut() -> Result<T, String> {
+        let mut i = 0;
+        move || {
+            i += 1;
+            results[i - 1].clone()
+        }
+    }
+
+    fn exact(a: &u32, b: &u32) -> Result<Option<f64>, String> {
+        if a == b {
+            Ok(None)
+        } else {
+            Err(format!("{b} where the CPU has {a}"))
+        }
+    }
+
+    #[test]
+    fn every_timed_run_is_checked() {
+        let is_one = |x: &u32| if *x == 1 { Ok(()) } else { Err("wrong".into()) };
+        assert!(fastest("t", calls(vec![Ok(1), Ok(1), Ok(1)]), is_one).is_ok());
+        // A wrong first or second result, or an error, fails even when the last run is right.
+        for results in [
+            vec![Ok(2), Ok(1), Ok(1)],
+            vec![Ok(1), Ok(2), Ok(1)],
+            vec![Err("lost".to_string()), Ok(1), Ok(1)],
+            vec![Ok(1), Ok(1), Ok(3)],
+        ] {
+            assert!(
+                fastest("t", calls(results.clone()), is_one).is_err(),
+                "{results:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_kernel_fails_on_any_wrong_or_failed_result() {
+        let run = |cpu: Vec<Result<u32, String>>,
+                   gpu: Vec<Result<u32, String>>,
+                   once: Vec<Result<u32, String>>| {
+            measure(calls(cpu), calls(gpu), calls(once), |a, b| a == b, exact)
+        };
+        let ok = || vec![Ok(7); RUNS + 1];
+        let row = run(ok(), ok(), ok()).unwrap();
+        assert_eq!(row.deviation, None);
+        let mut wrong_once = ok();
+        wrong_once[0] = Ok(8);
+        assert!(
+            run(ok(), ok(), wrong_once).is_err(),
+            "a mismatched one-shot run"
+        );
+        let mut wrong_warm_up = ok();
+        wrong_warm_up[0] = Ok(8);
+        assert!(run(ok(), wrong_warm_up, ok()).is_err(), "a wrong warm-up");
+        let mut failed = ok();
+        failed[2] = Err("device lost".into());
+        assert!(run(ok(), failed, ok()).is_err(), "a failed timed run");
+        let mut unstable = ok();
+        unstable[1] = Ok(9);
+        assert!(
+            run(unstable, ok(), ok()).is_err(),
+            "a CPU run unlike the first"
+        );
+        assert!(
+            run(vec![Err("bad".into())], ok(), ok()).is_err(),
+            "a failed CPU reference"
+        );
+    }
+
+    #[test]
+    fn pagerank_scores_must_match_the_cpu() {
+        let id = |s: &str| Arc::<str>::from(s);
+        let cpu = vec![(id("a"), 0.25), (id("b"), 0.75)];
+        let gpu = |scores: Vec<(Arc<str>, f64)>| GpuPageRank {
+            scores,
+            iterations: 30,
+            converged: false,
+            last_change: 0.0,
+        };
+        let l1 = close_scores(&cpu, &gpu(vec![(id("a"), 0.25 + 1e-7), (id("b"), 0.75)]));
+        assert!(matches!(l1, Ok(Some(d)) if d > 0.0 && d < 2e-7), "{l1:?}");
+        for (what, scores) in [
+            ("truncated", vec![(id("a"), 0.25)]),
+            (
+                "too many",
+                vec![(id("a"), 0.25), (id("b"), 0.75), (id("c"), 0.0)],
+            ),
+            ("another node", vec![(id("a"), 0.25), (id("c"), 0.75)]),
+            ("NaN", vec![(id("a"), f64::NAN), (id("b"), 0.75)]),
+            ("infinite", vec![(id("a"), 0.25), (id("b"), f64::INFINITY)]),
+            ("too far", vec![(id("a"), 0.25 + 1e-4), (id("b"), 0.75)]),
+        ] {
+            assert!(close_scores(&cpu, &gpu(scores)).is_err(), "{what}");
+        }
+    }
+
+    #[test]
+    fn exact_kernels_compare_ids_and_values() {
+        let id = |s: &str| Arc::<str>::from(s);
+        let cpu: BTreeMap<Arc<str>, u128> = [(id("a"), 0), (id("b"), 3)].into();
+        assert_eq!(
+            equal_values(&cpu, &[(id("a"), 0u32), (id("b"), 3)]),
+            Ok(None)
+        );
+        assert!(equal_values(&cpu, &[(id("a"), 0u32)]).is_err());
+        assert!(equal_values(&cpu, &[(id("a"), 0u64), (id("b"), 4)]).is_err());
+        assert!(equal_values(&cpu, &[(id("a"), 0u64), (id("c"), 3)]).is_err());
+        let groups = vec![vec![id("a")], vec![id("b")]];
+        assert_eq!(equal_components(&groups, &groups), Ok(None));
+        assert!(equal_components(&groups, &groups[..1]).is_err());
+        assert!(equal_components(&groups, &[vec![id("a"), id("b")]]).is_err());
+    }
 
     fn parse(args: &[&str]) -> Result<(usize, usize), String> {
         parse_args(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>())
