@@ -633,7 +633,11 @@ matching built-in exception:
 | `NotFastForwardError` | `ValueError` | `push`, `pull` or `clone_to` onto a diverged ref | `.name`, `.current`, `.new` |
 
 Wrong argument types (including unsupported attribute values and non-`str` attribute keys) raise
-the built-in `TypeError`. A failed call never changes anything.
+the built-in `TypeError`. Node IDs, attribute keys and values, messages and query text must be
+encodable as UTF-8: a `str` with a lone surrogate (as `errors="surrogateescape"` decoding
+produces) raises the built-in `UnicodeEncodeError`, in membership tests (`has_node`, `id in g`,
+`id in s`) too, while `in` returns `False` for anything that is not a `str`. A failed call never
+changes anything.
 
 ```python
 try:

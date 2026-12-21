@@ -256,6 +256,28 @@ class Hierarchy(unittest.TestCase):
             with self.subTest(exc=repr(exc)):
                 self.assertIs(type(exc), TypeError)
 
+    def test_unencodable_ids_raise_unicode_encode_error_in_membership_tests(self) -> None:
+        # A str that cannot be encoded as UTF-8 is diagnosed by every membership test, on a
+        # workspace and on its snapshot alike; `in` stays False for anything but a str.
+        g = cg.Graph()
+        g.add_node("café")
+        s = g.commit()
+        escaped = b"caf\xe9".decode("utf-8", errors="surrogateescape")
+        for owner in (g, s):
+            for bad in ("\udcff", "\ud800", "a\udfffb", escaped):
+                with self.subTest(owner=type(owner).__name__, id=ascii(bad)):
+                    for test in (owner.has_node, owner.__contains__):
+                        with self.assertRaises(UnicodeEncodeError) as caught:
+                            test(bad)
+                        self.assertIs(type(caught.exception), UnicodeEncodeError)
+            with self.subTest(owner=type(owner).__name__):
+                self.assertTrue(owner.has_node("café") and "café" in owner)
+                self.assertFalse(owner.has_node("cafe") or "cafe" in owner or "" in owner)
+                self.assertNotIn(1, owner)
+                self.assertNotIn(b"caf\xc3\xa9", owner)
+                with self.assertRaises(TypeError):
+                    owner.has_node(1)  # type: ignore[arg-type]
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1564,11 +1564,13 @@ impl PySnapshot {
         self.inner.node_count()
     }
 
-    fn __contains__(&self, id: &Bound<'_, PyAny>) -> bool {
-        id.cast::<PyString>()
-            .ok()
-            .and_then(|s| s.to_str().ok().map(|s| self.inner.has_node(s)))
-            .unwrap_or(false)
+    // False for anything but a `str`; a `str` that cannot be encoded as UTF-8 (a lone
+    // surrogate) raises UnicodeEncodeError, like `has_node` and the workspace's membership.
+    fn __contains__(&self, id: &Bound<'_, PyAny>) -> PyResult<bool> {
+        let Ok(id) = id.cast::<PyString>() else {
+            return Ok(false);
+        };
+        Ok(self.inner.has_node(id.to_str()?))
     }
 
     fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
