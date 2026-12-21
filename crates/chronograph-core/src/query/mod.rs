@@ -35,17 +35,18 @@
 //!   `toInteger`, `toFloat`, `toString`, `toLower`, `toUpper`, `trim` (names are
 //!   case-insensitive), and the aggregates `count(*)`, `count`, `sum`, `avg`, `min`, `max` and
 //!   `collect`, optionally with `DISTINCT`. Items of `RETURN` without aggregates group the rows.
-//! * **Results.** `RETURN` items are named by their `AS` alias or their text; `RETURN *` returns
-//!   every variable. Nodes are returned as their IDs, edges as `[u, v]` lists (`u` the tail; the
-//!   smaller ID first if undirected), variable-length relationships as lists of edges. Without
-//!   `ORDER BY` the order is deterministic: nodes and neighbors in ID order, groups in order of
-//!   first appearance. `ORDER BY` sorts maps, lists, strings, booleans, numbers, then `null`.
+//! * **Results.** `RETURN` items are named by their `AS` alias or their text (the names must be
+//!   distinct); `RETURN *` returns every variable. Nodes are returned as their IDs, edges as
+//!   `[u, v]` lists (`u` the tail; the smaller ID first if undirected), variable-length
+//!   relationships as lists of edges. Without `ORDER BY` the order is deterministic: nodes and
+//!   neighbors in ID order, groups in order of first appearance. `ORDER BY` sorts maps, lists,
+//!   strings, booleans, numbers, then `null`.
 //!
 //! Queries are read-only: `CREATE`, `SET`, `DELETE`, `MERGE`, `WITH`, `UNWIND` and
 //! `OPTIONAL MATCH` are rejected with a syntax error. Syntax errors are
 //! [`Error::QuerySyntax`](crate::Error::QuerySyntax) with the byte offset of the problem; errors
-//! while running (an unknown variable or function, a missing parameter, a type error, an integer
-//! overflow) are `InvalidArgument`.
+//! while running (an unknown variable or function, a missing parameter, two columns with the
+//! same name, a type error, an integer overflow) are `InvalidArgument`.
 //!
 //! ```
 //! use std::collections::BTreeMap;

@@ -112,10 +112,11 @@ no rows returns one row (`count(*) = 0`, `sum = 0`, `avg`, `min`, `max = null`, 
 
 ## Results and errors
 
-`query` returns a `QueryResult` with `columns` (the `AS` names, otherwise the item texts) and
-`rows`; iterating yields `{column: value}` dicts, `column(name)` one column and `value()` the
-single value of a one-by-one result. Nodes are returned as IDs, edges as `[u, v]` lists (the tail
-first; the smaller ID first if undirected), variable-length relationships as lists of edges.
+`query` returns a `QueryResult` with `columns` (the `AS` names, otherwise the item texts; the
+names must be distinct, so `RETURN n.x, n.x` needs an `AS` on one item) and `rows`; iterating
+yields `{column: value}` dicts, `column(name)` one column and `value()` the single value of a
+one-by-one result. Nodes are returned as IDs, edges as `[u, v]` lists (the tail first; the
+smaller ID first if undirected), variable-length relationships as lists of edges.
 Without `ORDER BY` rows come in a deterministic order: nodes and neighbors in ID order (an
 undirected pattern on a directed graph merges outgoing and incoming arcs by neighbor ID, the
 outgoing arc first when both exist), groups in order of first appearance.
@@ -132,9 +133,10 @@ except cg.InvalidValueError as exc:
 ```
 
 `QuerySyntaxError` (an `InvalidValueError`) reports malformed text with the character
-`position`; errors while running (unknown variables or functions, missing parameters, type
-errors, overflow, a non-boolean `WHERE`) raise `InvalidValueError`. Rust returns
-`Error::QuerySyntax { message, position }` (a byte offset) and `Error::InvalidArgument`.
+`position`; errors while running (unknown variables or functions, missing parameters, two
+columns with the same name, type errors, overflow, a non-boolean `WHERE`) raise
+`InvalidValueError`. Rust returns `Error::QuerySyntax { message, position }` (a byte offset) and
+`Error::InvalidArgument`.
 
 Evaluation enumerates matches depth first from each candidate start node over the snapshot's
 cached adjacency, so cost grows with the number of partial matches: anchor patterns with

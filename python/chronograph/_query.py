@@ -16,9 +16,9 @@ __all__ = ["QueryResult", "query"]
 
 @dataclass(frozen=True)
 class QueryResult:
-    """The result of :func:`query`: column names and rows of values. Nodes are returned as their
-    IDs, edges as ``[u, v]`` lists, variable-length relationships as lists of edges and null as
-    ``None``. Iterating yields one ``{column: value}`` dict per row."""
+    """The result of :func:`query`: column names (distinct) and rows of values. Nodes are
+    returned as their IDs, edges as ``[u, v]`` lists, variable-length relationships as lists of
+    edges and null as ``None``. Iterating yields one ``{column: value}`` dict per row."""
 
     columns: tuple[str, ...]
     rows: tuple[tuple[AttrValue | None, ...], ...]

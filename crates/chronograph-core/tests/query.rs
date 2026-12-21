@@ -544,6 +544,33 @@ fn undirected_patterns_on_directed_graphs_list_neighbors_in_id_order() {
     }
 }
 
+#[test]
+fn column_names_are_unique() {
+    let empty = Graph::directed().commit("");
+    let mut g = Graph::directed();
+    g.add_node_with_attrs("a", [("x", Value::Int(1))]).unwrap();
+    let full = g.commit("");
+    // Explicit duplicates and collisions with implicit names, with and without matching rows.
+    for (text, name) in [
+        ("RETURN 1 AS c, 2 AS c", "c"),
+        ("RETURN 1, 1", "1"),
+        ("RETURN 2 AS `1`, 1", "1"),
+        ("MATCH (n) RETURN n, n.x AS n", "n"),
+        ("MATCH (n) RETURN n.x, n.x", "n.x"),
+        ("MATCH (n) WHERE false RETURN count(*) AS n, n", "n"),
+        ("MATCH (n) RETURN DISTINCT n AS m, n AS m ORDER BY m", "m"),
+    ] {
+        for snap in [&empty, &full] {
+            match query(snap, text, &BTreeMap::new()) {
+                Err(Error::InvalidArgument(m)) => assert!(m.contains(&format!("`{name}`")), "{m}"),
+                other => panic!("{text}: {other:?}"),
+            }
+        }
+    }
+    let r = run(&full, "MATCH (n) RETURN n, n.x AS x, n.x");
+    assert_eq!(r.columns, ["n", "x", "n.x"]);
+}
+
 /// The same expectations as the wasm32 smoke test (tests/wasm/smoke.mjs), where `usize` has 32
 /// bits: counts and bounds at and beyond `2^32` must not wrap.
 #[test]

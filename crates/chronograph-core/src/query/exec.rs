@@ -1,7 +1,7 @@
 //! Evaluation of parsed queries on one snapshot (see the [module docs](super)).
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use super::QueryResult;
@@ -1382,6 +1382,15 @@ pub(crate) fn run(
     q: &Query,
     params: &BTreeMap<String, Value>,
 ) -> Result<QueryResult> {
+    // Results are read by column name (and rows as name-to-value maps), so names are unique.
+    let mut columns: HashSet<&str> = HashSet::new();
+    for (_, name) in &q.ret.items {
+        if !columns.insert(name) {
+            return Err(err(format!(
+                "two RETURN items are named `{name}`; give them different names with AS"
+            )));
+        }
+    }
     let g = snapshot.frozen();
     // Slots: every pattern variable, in order of first appearance.
     let mut slots: HashMap<String, usize> = HashMap::new();

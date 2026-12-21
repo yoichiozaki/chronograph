@@ -158,6 +158,18 @@ class Semantics(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(cg.query(s, f"MATCH (n) WHERE {text} RETURN count(*)").value(), 2)
 
+    def test_column_names_are_unique(self) -> None:
+        for text in ("RETURN 1 AS c, 2 AS c", "RETURN 1, 1", "MATCH (n) RETURN n, n.x AS n"):
+            with self.subTest(text=text), self.assertRaisesRegex(cg.InvalidValueError, "named `"):
+                cg.query(self.empty, text)
+        g = cg.Graph()
+        g.add_node("a", {"x": 1})
+        g.add_node("b", {"x": 2})
+        r = cg.query(g.commit(), "MATCH (n) RETURN n, n.x AS x, n.x, 1 AS c")
+        self.assertEqual(r.columns, ("n", "x", "n.x", "c"))
+        for name in r.columns:
+            self.assertEqual(r.column(name), [row[name] for row in r])
+
 
 if __name__ == "__main__":
     unittest.main()
