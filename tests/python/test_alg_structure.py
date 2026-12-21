@@ -144,6 +144,16 @@ class LinkPrediction(OracleCase):
                 alg.simrank_similarity(s, "n00", "n01", tolerance=1e-10), got["n00"]["n01"], places=8
             )
             self.assertEqual(set(alg.simrank_similarity(s, "n00")), set(g))
+            # A target alone gives its column of the full matrix (typed by the stub overloads).
+            column = {u: got[u]["n01"] for u in g}
+            by_keyword: dict[str, float] = alg.simrank_similarity(
+                s, target="n01", tolerance=1e-10, max_iterations=10_000
+            )
+            positional: dict[str, float] = alg.simrank_similarity(
+                s, None, "n01", tolerance=1e-10, max_iterations=10_000
+            )
+            self.assertEqual(by_keyword, column)
+            self.assertEqual(positional, column)
 
 
 @needs_networkx

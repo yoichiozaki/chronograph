@@ -273,8 +273,8 @@ fn common_neighbor_centrality<'py>(
     .to_py(py)
 }
 
-/// SimRank similarity: ``{u: {v: s}}``, ``{v: s}`` for a ``source``, or a float for a
-/// ``source`` and ``target``.
+/// SimRank similarity: ``{u: {v: s}}``, ``{v: s}`` for a ``source``, ``{u: s}`` (the column
+/// of ``target``) for a ``target`` alone, or a float for a ``source`` and ``target``.
 #[pyfunction]
 #[pyo3(signature = (snapshot, source = None, target = None, *, importance_factor = 0.9, max_iterations = 1000, tolerance = 1e-4, weighted = false))]
 #[allow(clippy::too_many_arguments)]

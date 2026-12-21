@@ -1407,6 +1407,27 @@ def simrank_similarity(
     tolerance: float = 1e-4,
     weighted: bool = False,
 ) -> float: ...
+@overload
+def simrank_similarity(
+    snapshot: Snapshot,
+    source: None,
+    target: str,
+    *,
+    importance_factor: float = 0.9,
+    max_iterations: int = 1000,
+    tolerance: float = 1e-4,
+    weighted: bool = False,
+) -> dict[str, float]: ...
+@overload
+def simrank_similarity(
+    snapshot: Snapshot,
+    *,
+    target: str,
+    importance_factor: float = 0.9,
+    max_iterations: int = 1000,
+    tolerance: float = 1e-4,
+    weighted: bool = False,
+) -> dict[str, float]: ...
 
 # Statistics
 def density(snapshot: Snapshot) -> float: ...
