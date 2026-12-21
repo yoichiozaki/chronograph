@@ -58,6 +58,39 @@ enum Kind {
     Conn,
 }
 
+/// Vertices compared with the oracle per scenario. `None` is for unverified pilots and
+/// diagnostics only: `scripts/bench_report.py` refuses to report such runs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Verify {
+    All,
+    Sample,
+    None,
+}
+
+/// Vertex draws (with replacement) per scenario under [`Verify::Sample`].
+const SAMPLE_SIZE: usize = 2000;
+
+impl Verify {
+    fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "all" => Ok(Verify::All),
+            "sample" => Ok(Verify::Sample),
+            "none" => Ok(Verify::None),
+            other => Err(format!(
+                "--verify must be all, sample or none, not {other:?}"
+            )),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Verify::All => "all",
+            Verify::Sample => "sample",
+            Verify::None => "none",
+        }
+    }
+}
+
 struct Args {
     command: String,
     profile: Profile,
@@ -69,7 +102,7 @@ struct Args {
     seed: u64,
     scenarios: Option<usize>,
     retain_limit: Option<usize>,
-    verify: String,
+    verify: Verify,
     cohorts: Option<Vec<String>>,
     out: Option<String>,
     /// Update policy of method C's indexes (shortest paths and connectivity).
@@ -78,9 +111,11 @@ struct Args {
     index: String,
 }
 
-fn parse_args() -> Result<Args, String> {
-    let mut it = std::env::args().skip(1);
-    let command = it.next().ok_or("missing command (run | export)")?;
+fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
+    let mut it = args.into_iter();
+    let command = it
+        .next()
+        .ok_or("missing command (run | export | indexes)")?;
     let mut a = Args {
         command,
         profile: PROFILES[0],
@@ -92,7 +127,7 @@ fn parse_args() -> Result<Args, String> {
         seed: 20261220,
         scenarios: None,
         retain_limit: None,
-        verify: "all".into(),
+        verify: Verify::All,
         cohorts: None,
         out: None,
         policy: UpdatePolicy::Conservative,
@@ -142,7 +177,7 @@ fn parse_args() -> Result<Args, String> {
             "--retain-limit" => {
                 a.retain_limit = Some(val.parse().map_err(|e| format!("--retain-limit: {e}"))?)
             }
-            "--verify" => a.verify = val,
+            "--verify" => a.verify = Verify::parse(&val)?,
             "--cohorts" => a.cohorts = Some(val.split(',').map(str::to_string).collect()),
             "--out" => a.out = Some(val),
             "--index" => {
@@ -160,6 +195,10 @@ fn parse_args() -> Result<Args, String> {
             }
             other => return Err(format!("unknown flag {other}")),
         }
+    }
+    if a.command == "indexes" && a.verify == Verify::Sample {
+        // Every incremental index result is compared with a fresh build as a whole.
+        return Err("indexes: --verify must be all or none".into());
     }
     Ok(a)
 }
@@ -199,16 +238,16 @@ fn probes(n: usize, seed: u64) -> Vec<u32> {
     (0..PROBES).map(|_| rng.below(n as u64) as u32).collect()
 }
 
-fn verify_indices(n: usize, mode: &str, seed: u64, scenario: usize) -> Vec<u32> {
+fn verify_indices(n: usize, mode: Verify, seed: u64, scenario: usize) -> Vec<u32> {
     match mode {
-        "all" => (0..n as u32).collect(),
-        "sample" => {
+        Verify::All => (0..n as u32).collect(),
+        Verify::Sample => {
             let mut rng = Rng::new(seed, 555, scenario as u64);
-            (0..2000.min(n))
+            (0..SAMPLE_SIZE.min(n))
                 .map(|_| rng.below(n as u64) as u32)
                 .collect()
         }
-        _ => Vec::new(),
+        Verify::None => Vec::new(),
     }
 }
 
@@ -483,7 +522,7 @@ fn verify(
     base_oracle: &[u64],
     rec: &mut serde_json::Map<String, Value>,
 ) {
-    let check = verify_indices(s.graph.n, &a.verify, a.seed, idx);
+    let check = verify_indices(s.graph.n, a.verify, a.seed, idx);
     let mut mismatches = 0u64;
     match a.kind {
         Kind::Sssp => {
@@ -673,7 +712,7 @@ fn run(a: &Args) -> Value {
         "family": match a.family { Family::Stream => "stream", Family::Retain => "retain" },
         "rep": a.rep,
         "seed": a.seed,
-        "verify": a.verify,
+        "verify": a.verify.as_str(),
         "graph": {
             "vertices": setup_data.graph.n,
             "edges": setup_data.graph.edges.len(),
@@ -741,7 +780,7 @@ fn export(a: &Args) -> Value {
 }
 
 fn main() {
-    let args = match parse_args() {
+    let args = match parse_args(std::env::args().skip(1)) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("error: {e}\n{}", include_str!("usage.txt"));
@@ -758,7 +797,7 @@ fn main() {
             args.rep,
             args.seed,
             args.scenarios,
-            args.verify != "none",
+            args.verify == Verify::All,
         ),
         other => {
             eprintln!(
@@ -772,5 +811,44 @@ fn main() {
     match &args.out {
         Some(path) => std::fs::write(path, text).expect("write output"),
         None => println!("{text}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Result<Args, String> {
+        parse_args(list.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn verification_modes_are_validated() {
+        let _serial = serial();
+        for (value, mode) in [
+            ("all", Verify::All),
+            ("sample", Verify::Sample),
+            ("none", Verify::None),
+        ] {
+            let a = args(&["run", "--verify", value]).unwrap();
+            assert_eq!((a.verify, a.verify.as_str()), (mode, value));
+        }
+        for typo in ["al", "", "ALL", "sampled"] {
+            assert!(args(&["run", "--verify", typo]).is_err(), "{typo:?}");
+        }
+        assert!(args(&["indexes", "--verify", "sample"]).is_err());
+        assert_eq!(args(&["run"]).unwrap().verify, Verify::All);
+    }
+
+    #[test]
+    fn verified_vertices_follow_the_mode() {
+        let _serial = serial();
+        assert_eq!(verify_indices(500, Verify::All, 1, 0).len(), 500);
+        assert_eq!(verify_indices(500, Verify::Sample, 1, 0).len(), 500);
+        let sample = verify_indices(50_000, Verify::Sample, 1, 3);
+        assert_eq!(sample.len(), SAMPLE_SIZE);
+        assert!(sample.iter().all(|&i| i < 50_000));
+        assert_eq!(sample, verify_indices(50_000, Verify::Sample, 1, 3));
+        assert!(verify_indices(500, Verify::None, 1, 0).is_empty());
     }
 }

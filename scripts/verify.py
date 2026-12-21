@@ -5,7 +5,8 @@ POSIX:       python3 scripts/verify.py --profile quick
 PowerShell:  python scripts\\verify.py --profile quick
 
 Profiles
-  quick  rustfmt, clippy (-D warnings), native tests, Rust example, Python lint, oracle.
+  quick  rustfmt, clippy (-D warnings), native tests, Rust example, Python lint, script
+         self-tests, oracle.
   full   quick + release-mode tests, doc tests/rustdoc, ignored long campaigns, FFI suite,
          stress subprocesses, mutation controls, benchmark smoke.
   dist   isolated wheel + sdist builds, packed-file/metadata checks, fresh-venv installs per
@@ -57,7 +58,9 @@ FINGERPRINT_INPUTS = (
     "tests",
 )
 SKIP_DIRS = {"target", "__pycache__", ".mypy_cache", ".ruff_cache", ".pytest_cache", ".venv"}
-PY_LINT_PATHS = ["python", "examples", "tests/python", "scripts"]
+PY_LINT_PATHS = ["python", "examples", "tests/python", "tests/scripts", "scripts"]
+# Self-tests of the verification and benchmark scripts (standard library only, no build needed).
+SCRIPT_TESTS = ROOT / "tests" / "scripts"
 
 
 @dataclass
@@ -488,6 +491,11 @@ def profile_quick(r: Runner) -> None:
         expect=lambda out: None if "Some(13)" in out else "unexpected example output",
     )
     python_lint(r)
+    r.run(
+        "script self-tests (tests/scripts: benchmark reports, verification gates)",
+        [sys.executable, "-I", "-m", "unittest", "discover", "-s", SCRIPT_TESTS, "-t", SCRIPT_TESTS],
+        parse=unittest_counts,
+    )
     r.check("documentation links resolve (files and heading anchors)", check_markdown_links)
     r.check("license metadata (every manifest, license files present)", check_license_metadata)
     r.run(

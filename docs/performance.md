@@ -140,7 +140,11 @@ ranges show them.
   Timed blocks contain no I/O; results are consumed through `black_box`.
 - **Verification**: every scenario of smoke and standard is compared on **all vertices** (unreachable
   included) with an independent oracle (CSR + ordered-set Dijkstra; union-find for connectivity)
-  outside the timed blocks. Any mismatch makes `bench_report.py` refuse to produce tables.
+  outside the timed blocks. Any mismatch makes `bench_report.py` refuse to produce tables, and so
+  does a record without its oracle result, a record compared on fewer vertices than its mode
+  promises, or a run without verification (`--verify none` is for the memory pilot and
+  diagnostics only). The target profile may verify a seeded sample of 2,000 vertex draws per
+  scenario, which its report states.
 - **Memory**: a counting global allocator in the benchmark binary reports live bytes (requested
   sizes) before/after setup, the peak during each cohort, bytes per retained sibling (retain family:
   all siblings of a cohort kept alive) and bytes left after dropping them. Peak RSS of every process

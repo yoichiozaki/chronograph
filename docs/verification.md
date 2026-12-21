@@ -25,9 +25,11 @@ Logs and summaries always stay under `build/evidence/`.
 benchmark harness, which is a separate Cargo workspace (`crates/chronograph-bench`, own `Cargo.lock`,
 so its output-only `serde_json` dependency never enters the lockfile shipped in the source
 distribution); the Rust Tokyo example; `ruff check` and `ruff format --check` (pinned in
-`requirements-dev.txt`); documentation links; the license metadata (MIT OR Apache-2.0 in every
-Cargo manifest and in `pyproject.toml`, license files present); `THIRD-PARTY-NOTICES.txt` against
-Cargo.lock (`scripts/third_party_notices.py --check`); the acceptance oracle.
+`requirements-dev.txt`); the self-tests of the benchmark and verification scripts
+(`tests/scripts`, standard library only); documentation links; the license metadata (MIT OR
+Apache-2.0 in every Cargo manifest and in `pyproject.toml`, license files present);
+`THIRD-PARTY-NOTICES.txt` against Cargo.lock (`scripts/third_party_notices.py --check`); the
+acceptance oracle.
 
 **full** — quick plus: release-mode tests (deep-history and long-chain stress in subprocesses at
 full size); rustdoc with `-D warnings` and doc tests; the full property campaign (1,000 directed
@@ -105,6 +107,7 @@ extension) followed by acceptance, and an external Cargo project that depends on
 | External algorithm | `crates/chronograph-ext-example/tests` | public extension API on branches and deletions; failing user algorithm |
 | Algorithm library | `tests/python/test_alg_*.py`, `crates/chronograph-core/src/algorithms/hashing.rs` (BLAKE2b vectors) | more than 300 static algorithms against NetworkX's pure-Python implementations (exact equality where NetworkX is deterministic: WL hashes, planar embeddings, Kuratowski subgraphs, Kernighan–Lin, label propagation, triadic census, PageRank, generators), brute force (orderings, colorings, subsets, permutations, Hamiltonian paths, treewidth, feedback arc sets, Tutte evaluations), exact rational elimination (resistance distances), an independent Jacobi eigen-solver and Taylor-series exponentials (spectra, communicability), the push algorithm's error bound and closed forms |
 | Python | `tests/python/test_*.py`, `acceptance/test_public.py` | the installed package: API and validation, exception classes and pickling, policies and directions with a pure-Python Dijkstra and union-find oracle over random histories, merges with a pure-Python three-way oracle, the 0.3 indexes and algorithms against pure-Python definitions and NetworkX, content digests recomputed with `hashlib`, persistence and corruption, NetworkX interop with NetworkX as an independent oracle, threads (also free-threaded), every documentation example; the independent acceptance contract |
+| Scripts | `tests/scripts/test_*.py`, `crates/chronograph-bench/src` (`cargo test`) | the benchmark report refuses runs whose records lack an oracle comparison, cover fewer vertices than their verification mode promises (all for smoke and standard, a labelled sample for target) or were not verified at all; the harness rejects unknown `--verify` modes |
 
 No test compares the library only with itself: oracles are Bellman-Ford, Edmonds–Karp, plain-map
 models, reference traversals, definitions evaluated by brute force (deleting elements and

@@ -149,7 +149,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--seed", type=int, default=20261220)
     ap.add_argument("--memory-share", type=float, default=0.5, help="cap on available RAM per child")
     ap.add_argument("--scenarios", type=int, default=None, help="override siblings per cohort (labelled)")
-    ap.add_argument("--verify", default=None, help="all|sample|none (default: all, sample for target)")
+    ap.add_argument(
+        "--verify",
+        choices=("all", "sample", "none"),
+        default=None,
+        help="vertices compared with the oracle per scenario (default: all; sample for target). "
+        "`none` is for unverified diagnostics: bench_report.py refuses to report such runs",
+    )
     ap.add_argument("--timeout", type=float, default=3600.0)
     ap.add_argument("--run-id", default=None)
     ap.add_argument(

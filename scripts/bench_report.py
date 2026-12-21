@@ -5,7 +5,10 @@ POSIX:       python3 scripts/bench_report.py build/bench/<run-id> [--update-docs
 PowerShell:  python scripts\\bench_report.py build\\bench\\<run-id>
 
 Refuses to report (exit 1) when processes are missing or failed, when any scenario disagrees
-with the independent oracle, or when methods saw different plans. Warm-up repetitions are
+with the independent oracle or lacks its oracle comparison, when a scenario was not compared on
+the vertices its verification mode promises (every vertex for smoke and standard, a labelled
+sample only for target; unverified runs are never reported), or when methods saw different
+plans. Warm-up repetitions are
 excluded. Medians/ranges are across process repetitions; p95 values pool individual scenarios
 of all measured repetitions (counts shown). Ratios are paired per (repetition, scenario).
 """
@@ -25,6 +28,14 @@ ROOT = Path(__file__).resolve().parents[1]
 DOC_START = "<!-- BENCH:START -->"
 DOC_END = "<!-- BENCH:END -->"
 PHASES = ("branch_ns", "edit_ns", "commit_ns", "index_ns", "probe_ns", "materialize_ns", "drop_ns")
+# Vertex draws per scenario under `--verify sample` (SAMPLE_SIZE in chronograph-bench).
+SAMPLE_SIZE = 2000
+# Profiles whose scenarios must be compared with the oracle on every vertex (CHRONOGRAPH.md, G7).
+EXHAUSTIVE_PROFILES = ("smoke", "standard")
+VERIFY_TEXT = {
+    "all": "every vertex of every scenario (unreachable included)",
+    "sample": "a seeded sample of min(2,000, n) vertex draws per scenario (with replacement)",
+}
 
 
 def p95(values: list[float]) -> float:
@@ -72,11 +83,7 @@ def load(run: Path) -> tuple[dict[str, Any], list[dict[str, Any]], list[str]]:
                             problems.append(f"failed {tag}")
                         doc["_meta"] = meta
                         docs.append(doc)
-    for d in docs:
-        for c in d["cohorts"]:
-            bad = sum(r.get("mismatches", 0) for r in c["records"])
-            if bad:
-                problems.append(f"{d['_meta']['tag']} cohort {c['cohort']}: {bad} oracle mismatches")
+    problems += verification_problems(manifest, docs)
     # Plan consistency: same graph and scenario counts for every method of a configuration.
     shape: dict[tuple[str, str, str], set[str]] = defaultdict(set)
     for d in docs:
@@ -90,6 +97,46 @@ def load(run: Path) -> tuple[dict[str, Any], list[dict[str, Any]], list[str]]:
             problems.append(f"inconsistent plans for {key}: {sigs}")
     manifest["_expected_processes"] = expected
     return manifest, docs, problems
+
+
+def expected_verified(mode: str, vertices: int) -> int:
+    """Vertices the harness compares with the oracle per scenario under a reportable mode."""
+    return vertices if mode == "all" else min(SAMPLE_SIZE, vertices)
+
+
+def verification_problems(manifest: dict[str, Any], docs: list[dict[str, Any]]) -> list[str]:
+    """Every record must carry its oracle comparison, cover the vertices its mode promises and
+    agree with the oracle; unverified (`none`) or unknown modes are never reportable."""
+    problems = []
+    mode = manifest.get("verify")
+    if mode not in VERIFY_TEXT:
+        problems.append(
+            f"verification mode {mode!r}: only `all` and `sample` runs are reportable "
+            "(`none` is for unverified pilots and diagnostics)"
+        )
+    elif mode != "all" and manifest["profile"] in EXHAUSTIVE_PROFILES:
+        problems.append(f"profile {manifest['profile']} must verify all vertices, not {mode!r}")
+    for d in docs:
+        tag = d["_meta"]["tag"]
+        if d.get("verify") != mode:
+            problems.append(f"{tag}: verification mode {d.get('verify')!r} differs from the manifest's {mode!r}")
+        want = expected_verified(mode, d["graph"]["vertices"]) if mode in VERIFY_TEXT else None
+        for c in d["cohorts"]:
+            missing = uncovered = mismatches = 0
+            for r in c["records"]:
+                if not isinstance(r.get("mismatches"), int) or not isinstance(r.get("verified_vertices"), int):
+                    missing += 1
+                    continue
+                mismatches += r["mismatches"]
+                uncovered += want is not None and r["verified_vertices"] != want
+            where = f"{tag} cohort {c['cohort']}"
+            if missing:
+                problems.append(f"{where}: {missing} records without an oracle result (mismatches, verified_vertices)")
+            if uncovered:
+                problems.append(f"{where}: {uncovered} records not compared with the oracle on {want} vertices")
+            if mismatches:
+                problems.append(f"{where}: {mismatches} oracle mismatches")
+    return problems
 
 
 def analyze(manifest: dict[str, Any], docs: list[dict[str, Any]]) -> dict[str, Any]:
@@ -319,7 +366,7 @@ def markdown(manifest: dict[str, Any], a: dict[str, Any], hyps: list[dict[str, A
     lines.append(
         f"- Processes: {m['_expected_processes']} ({m['warmup']} warm-up + {m['reps']} measured repetitions × "
         f"methods A/B/C × workloads × families × kinds), method order rotated per repetition. "
-        f"Verification: `{m['verify']}` vertices per scenario against an independent oracle, outside timed blocks "
+        f"Verification: {VERIFY_TEXT[m['verify']]} compared with an independent oracle, outside timed blocks "
         "(0 mismatches required). Peak RSS: " + m["peak_rss_method"] + "."
     )
     lim = {k: v for k, v in m["retain_limit"].items() if v}
