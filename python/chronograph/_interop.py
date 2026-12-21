@@ -49,6 +49,14 @@ def _plain(value: Any) -> Any:
     return value
 
 
+def _exact_id(value: Any) -> Any:
+    """A ``str`` (or ``str`` subclass) as an exact ``str`` with the same characters, anything else
+    unchanged. The native graph compares IDs by their characters, so the sets and dicts of IDs
+    built here must not use a subclass's hashing or equality; ``str.__str__`` copies the
+    characters without calling an overridden ``__str__``."""
+    return str.__str__(value) if isinstance(value, str) else value
+
+
 def _imported_attrs(data: Mapping[Any, Any], skip: str | None) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for key, value in data.items():
@@ -95,11 +103,12 @@ def from_edges(
     for node in nodes:
         if not isinstance(node, str):
             raise TypeError(f"node id must be a str, not {type(node).__name__}")
-        note(node)
+        note(_exact_id(node))
     triples: list[tuple[Any, Any, Any]] = []
     attributes: dict[tuple[Any, Any], Any] = {}
     multi_attrs: list[Any] = []
     for edge in edges:
+        attrs: Any = None
         if len(edge) == 2:
             u, v = edge
             w: Any = default_weight
@@ -107,17 +116,18 @@ def from_edges(
             u, v, w = edge
         elif len(edge) == 4:
             u, v, w, attrs = edge
-            if attrs is not None and not multigraph:
-                attributes[(u, v)] = attrs
         else:
             raise TypeError(
                 f"edges must be (u, v) pairs, (u, v, weight) triples or (u, v, weight, attrs) "
                 f"quadruples, got length {len(edge)}"
             )
+        u, v = _exact_id(u), _exact_id(v)
+        if attrs is not None and not multigraph:
+            attributes[(u, v)] = attrs
         note(u)
         note(v)
         triples.append((u, v, w))
-        multi_attrs.append(edge[3] if len(edge) == 4 else None)
+        multi_attrs.append(attrs)
     graph.add_nodes(pending)
     if multigraph:
         for i, (u, v, w) in enumerate(triples):
@@ -157,6 +167,7 @@ def from_networkx(
         cid = convert(node)
         if not isinstance(cid, str):
             raise TypeError(f"node id must be a str, not {type(cid).__name__} (pass node_id=str to convert)")
+        cid = _exact_id(cid)
         if cid in seen:
             raise DuplicateNodeError(f"node_id maps both {seen[cid]!r} and {node!r} to {cid!r}", cid)
         seen[cid] = node

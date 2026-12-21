@@ -23,6 +23,20 @@ except ImportError:  # pragma: no cover - depends on the environment
 REQUIRE_NETWORKX = os.environ.get("CHRONOGRAPH_REQUIRE_NETWORKX") == "1"
 
 
+class Folded(str):
+    """A ``str`` subclass whose hashing and equality ignore case and whose ``str()`` differs from
+    its data: node IDs compare by their characters (as stored), whatever the subclass does."""
+
+    def __hash__(self) -> int:
+        return hash(self.casefold())
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, str) and self.casefold() == other.casefold()
+
+    def __str__(self) -> str:
+        return "overridden"
+
+
 class EdgeLists(unittest.TestCase):
     def test_from_edges_with_pairs_triples_and_extra_nodes(self) -> None:
         s = cg.from_edges([("a", "b", 2), ("b", "c"), ["c", "a", 0]], nodes=["z"], default_weight=5, message="m")
@@ -44,6 +58,27 @@ class EdgeLists(unittest.TestCase):
         with self.assertRaises(cg.InvalidWeightError):
             cg.from_edges([("a", "b", -1)])
         self.assertEqual(cg.from_edges([]).node_count, 0)
+
+    def test_str_subclass_ids_keep_their_identity(self) -> None:
+        upper, lower = Folded("A"), Folded("a")
+        direct = cg.Graph()
+        direct.add_nodes([upper, lower])
+        self.assertEqual(direct.commit().nodes(), ["A", "a"])
+        self.assertEqual(cg.from_edges([], nodes=[upper, lower]).nodes(), ["A", "a"])
+        self.assertEqual(cg.from_edges([(upper, "z"), (lower, "z")]).nodes(), ["A", "a", "z"])
+        for directed in (True, False):
+            for first, second in (((upper, "z"), (lower, "z")), ((upper, "z"), ("z", lower))):
+                with self.subTest(directed=directed, second=second):
+                    s = cg.from_edges(
+                        [(*first, 1, {"cost": 10}), (*second, 2, {"cost": 20})], directed=directed, nodes=["A", "a"]
+                    )
+                    self.assertEqual(s.edge_attrs("A", "z"), {"cost": 10})
+                    self.assertEqual(s.edge_attrs(*second), {"cost": 20})
+                    self.assertEqual((s.weight("A", "z"), s.weight(*second)), (1, 2))
+        multi = cg.from_edges([(upper, "z", 1, {"cost": 10}), (lower, "z", 2, {"cost": 20})], multigraph=True)
+        self.assertEqual(
+            multi.parallel_edges(data=True), [("A", "z", "0", 1, {"cost": 10}), ("a", "z", "0", 2, {"cost": 20})]
+        )
 
 
 @unittest.skipUnless(nx is not None or REQUIRE_NETWORKX, "networkx is not installed")
@@ -98,6 +133,22 @@ class NetworkX(unittest.TestCase):
         with self.assertRaises(TypeError):
             cg.from_networkx(floats)
         self.assertEqual(cg.to_networkx(s, weight="w")["1"]["2"], {"w": 9})
+
+    def test_node_id_results_keep_their_identity(self) -> None:
+        labels: dict[Any, str] = {1: Folded("A"), 2: Folded("a"), 3: "b"}
+        for graph in (nx.Graph(), nx.MultiDiGraph()):
+            with self.subTest(graph=type(graph).__name__):
+                graph.add_edge(1, 3, weight=4, cost=10)
+                graph.add_edge(3, 2, weight=5, cost=20)
+                s = cg.from_networkx(graph, node_id=lambda n: labels[n], attributes=True)
+                self.assertEqual(s.nodes(), ["A", "a", "b"])
+                self.assertEqual((s.weight("A", "b"), s.weight("b", "a")), (4, 5))
+                if s.multigraph:
+                    self.assertEqual(s.parallel_edge("b", "a", "0"), (5, {"cost": 20}))
+                else:
+                    self.assertEqual((s.edge_attrs("A", "b"), s.edge_attrs("b", "a")), ({"cost": 10}, {"cost": 20}))
+        with self.assertRaises(cg.DuplicateNodeError):
+            cg.from_networkx(nx.path_graph(2), node_id=lambda n: Folded("a"))
 
     def test_algorithms_agree_with_networkx(self) -> None:
         for seed in range(6):
