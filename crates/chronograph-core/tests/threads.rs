@@ -1,7 +1,9 @@
 //! G4: concurrent read-only queries and independent branch edits across threads.
 
-use std::sync::{Arc, Barrier};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier, mpsc};
 use std::thread;
+use std::time::Duration;
 
 use chronograph_core::{
     Components, Graph, ShortestPaths, Snapshot, UpdateMode, connectivity, diff, sssp,
@@ -15,6 +17,61 @@ fn public_types_are_send_and_sync() {
     assert_send_sync::<Snapshot>();
     assert_send_sync::<ShortestPaths>();
     assert_send_sync::<Components>();
+}
+
+/// A node ID whose conversion reads a snapshot of the lineage it is used in, and counts calls.
+struct Linked<'a>(&'a Snapshot, &'a AtomicUsize);
+
+impl AsRef<str> for Linked<'_> {
+    fn as_ref(&self) -> &str {
+        self.1.fetch_add(1, Ordering::Relaxed);
+        if self.0.has_node("anchor") {
+            "linked"
+        } else {
+            "isolated"
+        }
+    }
+}
+
+#[test]
+fn batch_id_conversions_run_once_and_outside_the_symbol_table_locks() {
+    let (done, finished) = mpsc::channel();
+    // On another thread: a conversion run under the lineage's lock would block (or panic)
+    // instead of finishing.
+    thread::spawn(move || {
+        let mut root = Graph::directed();
+        root.add_node("anchor").unwrap();
+        let base = root.commit("root");
+        let calls = AtomicUsize::new(0);
+        let linked = || Linked(&base, &calls);
+        let mut child = base.branch();
+        child.add_nodes([linked()]).unwrap();
+        let added = calls.load(Ordering::Relaxed);
+        child.add_edges([(linked(), linked(), 1)]).unwrap();
+        child.set_weights([(linked(), linked(), 2)]).unwrap();
+        let weighted = child.commit("loop");
+        child.remove_edges([(linked(), linked())]).unwrap();
+        child.remove_nodes([linked()]).unwrap();
+        let tip = child.commit("removed");
+        done.send((
+            added,
+            calls.load(Ordering::Relaxed),
+            weighted.edges(),
+            base.nodes(),
+            tip.nodes(),
+        ))
+        .unwrap();
+    });
+    let (added, total, edges, base_nodes, tip_nodes) = finished
+        .recv_timeout(Duration::from_secs(60))
+        .expect("batch edits with converting IDs finished");
+    // One conversion per ID: the validated ID is the interned one.
+    assert_eq!((added, total), (1, 8));
+    let edges: Vec<(&str, &str, u64)> = edges.iter().map(|(u, v, w)| (&**u, &**v, *w)).collect();
+    assert_eq!(edges, [("linked", "linked", 2)]);
+    for nodes in [base_nodes, tip_nodes] {
+        assert_eq!(nodes.iter().map(|n| &**n).collect::<Vec<_>>(), ["anchor"]);
+    }
 }
 
 #[test]

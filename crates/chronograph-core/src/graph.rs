@@ -790,18 +790,23 @@ impl Graph {
 
     /// Adds nodes atomically: either every node is added or none is (duplicates within the
     /// batch, empty IDs and existing nodes are rejected before any change).
+    ///
+    /// Like every batch method, it converts each ID with `AsRef::as_ref` exactly once, before
+    /// the lineage's symbol table is locked, so a conversion may read snapshots of the lineage.
     pub fn add_nodes<I, S>(&mut self, ids: I) -> Result<()>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        let ids: Vec<S> = ids.into_iter().collect();
+        let owned: Vec<S> = ids.into_iter().collect();
+        // Every ID is converted once, before the symbol table is locked (a conversion may read
+        // snapshots of this lineage), and that one result is validated and interned.
+        let ids: Vec<&str> = owned.iter().map(AsRef::as_ref).collect();
         if ids.is_empty() {
             return Ok(());
         }
         let mut seen: HashSet<&str> = HashSet::with_capacity(ids.len());
-        for id in &ids {
-            let id = id.as_ref();
+        for &id in &ids {
             if id.is_empty() {
                 return Err(Error::EmptyNodeId);
             }
@@ -810,15 +815,12 @@ impl Graph {
             }
         }
         drop(seen);
-        let known = self
-            .lineage
-            .symbols
-            .lookup_many(ids.iter().map(AsRef::as_ref));
+        let known = self.lineage.symbols.lookup_many(&ids);
         let mut fresh = 0usize;
-        for (id, h) in ids.iter().zip(&known) {
+        for (&id, h) in ids.iter().zip(&known) {
             match h {
                 Some(h) if self.state.contains(*h) => {
-                    return Err(Error::NodeExists(id.as_ref().into()));
+                    return Err(Error::NodeExists(id.into()));
                 }
                 Some(_) => {}
                 None => fresh += 1,
@@ -827,10 +829,7 @@ impl Graph {
         if self.lineage.symbols.len().saturating_add(fresh) > MAX_HANDLES {
             return Err(Error::CapacityExceeded);
         }
-        let handles = self
-            .lineage
-            .symbols
-            .intern_many(ids.iter().map(AsRef::as_ref))?;
+        let handles = self.lineage.symbols.intern_many(&ids)?;
         if self.state.nodes.len() == 0 {
             // Bulk load into an empty version: build the trie bottom-up in one pass.
             let bound = self
@@ -864,30 +863,28 @@ impl Graph {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        let ids: Vec<S> = ids.into_iter().collect();
-        let known = self
-            .lineage
-            .symbols
-            .lookup_many(ids.iter().map(AsRef::as_ref));
+        let owned: Vec<S> = ids.into_iter().collect();
+        let ids: Vec<&str> = owned.iter().map(AsRef::as_ref).collect();
+        let known = self.lineage.symbols.lookup_many(&ids);
         let mut handles = Vec::with_capacity(ids.len());
         let mut first_error = None;
-        for (id, h) in ids.iter().zip(&known) {
+        for (&id, h) in ids.iter().zip(&known) {
             match h.filter(|&h| self.state.contains(h)) {
                 Some(h) => handles.push(h),
                 None => {
-                    first_error = Some(Error::NodeNotFound(id.as_ref().into()));
+                    first_error = Some(Error::NodeNotFound(id.into()));
                     break;
                 }
             }
         }
         if let Some(d) = first_duplicate(handles.iter().map(|&h| (h, 0))) {
-            return Err(Error::DuplicateNode(ids[d].as_ref().into()));
+            return Err(Error::DuplicateNode(ids[d].into()));
         }
         if let Some(e) = first_error {
             return Err(e);
         }
-        for id in &ids {
-            self.remove_node(id.as_ref())
+        for id in ids {
+            self.remove_node(id)
                 .expect("validated node removal cannot fail");
         }
         Ok(())
@@ -902,9 +899,12 @@ impl Graph {
         S: AsRef<str>,
     {
         self.require_simple()?;
-        let edges: Vec<(S, S)> = edges.into_iter().collect();
-        let resolved =
-            self.resolve_existing_edges(edges.iter().map(|(u, v)| (u.as_ref(), v.as_ref())))?;
+        let owned: Vec<(S, S)> = edges.into_iter().collect();
+        let edges: Vec<(&str, &str)> = owned
+            .iter()
+            .map(|(u, v)| (u.as_ref(), v.as_ref()))
+            .collect();
+        let resolved = self.resolve_existing_edges(&edges)?;
         let names = self.lineage.symbols.view();
         for (hu, hv, w) in resolved {
             self.unlink(hu, hv, &names);
@@ -924,11 +924,14 @@ impl Graph {
         S: AsRef<str>,
     {
         self.require_simple()?;
-        let edges: Vec<(S, S, u64)> = edges.into_iter().collect();
-        let resolved =
-            self.resolve_existing_edges(edges.iter().map(|(u, v, _)| (u.as_ref(), v.as_ref())))?;
+        let owned: Vec<(S, S, u64)> = edges.into_iter().collect();
+        let edges: Vec<(&str, &str)> = owned
+            .iter()
+            .map(|(u, v, _)| (u.as_ref(), v.as_ref()))
+            .collect();
+        let resolved = self.resolve_existing_edges(&edges)?;
         let names = self.lineage.symbols.view();
-        for ((hu, hv, old), (_, _, weight)) in resolved.into_iter().zip(&edges) {
+        for ((hu, hv, old), (_, _, weight)) in resolved.into_iter().zip(&owned) {
             self.reweigh(hu, hv, *weight, &names);
             let key = self.key(hu, hv);
             self.note_edge(key, Some(old), Some(*weight));
@@ -939,19 +942,14 @@ impl Graph {
     /// Resolves a batch of existing edges to `(u, v, current weight)`, reporting the first
     /// error in input order (unknown endpoint, missing edge, then a duplicate of an earlier
     /// edge).
-    fn resolve_existing_edges<'a>(
-        &self,
-        edges: impl Iterator<Item = (&'a str, &'a str)> + Clone,
-    ) -> Result<Vec<(Handle, Handle, u64)>> {
+    fn resolve_existing_edges(&self, edges: &[(&str, &str)]) -> Result<Vec<(Handle, Handle, u64)>> {
         let names = self.lineage.symbols.view();
-        let known = self
-            .lineage
-            .symbols
-            .lookup_many(edges.clone().flat_map(|(u, v)| [u, v]));
+        let ends: Vec<&str> = edges.iter().flat_map(|&(u, v)| [u, v]).collect();
+        let known = self.lineage.symbols.lookup_many(&ends);
         let present = |h: &Option<Handle>| h.filter(|&h| self.state.contains(h));
         let mut resolved = Vec::new();
         let mut first_error = None;
-        for (i, (u, v)) in edges.clone().enumerate() {
+        for (i, &(u, v)) in edges.iter().enumerate() {
             let (Some(hu), Some(hv)) = (present(&known[2 * i]), present(&known[2 * i + 1])) else {
                 let missing = if present(&known[2 * i]).is_none() {
                     u
@@ -970,10 +968,7 @@ impl Graph {
             }
         }
         if let Some(d) = first_duplicate(resolved.iter().map(|&(u, v, _)| self.key(u, v))) {
-            let (u, v) = edges
-                .clone()
-                .nth(d)
-                .expect("duplicate position is in range");
+            let (u, v) = edges[d];
             return Err(Error::DuplicateEdge(u.into(), v.into()));
         }
         match first_error {
@@ -1044,41 +1039,44 @@ impl Graph {
         S: AsRef<str>,
     {
         self.require_simple()?;
-        let edges: Vec<(S, S, u64)> = edges.into_iter().collect();
-        if edges.is_empty() {
+        let owned: Vec<(S, S, u64)> = edges.into_iter().collect();
+        if owned.is_empty() {
             return Ok(());
         }
+        // Endpoints are converted once, before the symbol table is locked.
+        let edges: Vec<(&str, &str, u64)> = owned
+            .iter()
+            .map(|(u, v, w)| (u.as_ref(), v.as_ref(), *w))
+            .collect();
         let names = self.lineage.symbols.view();
-        let known = self
-            .lineage
-            .symbols
-            .lookup_many(edges.iter().flat_map(|(u, v, _)| [u.as_ref(), v.as_ref()]));
+        let ends: Vec<&str> = edges.iter().flat_map(|&(u, v, _)| [u, v]).collect();
+        let known = self.lineage.symbols.lookup_many(&ends);
         let present = |h: &Option<Handle>| h.filter(|&h| self.state.contains(h));
         // Without any edge in the version, no edge can already exist.
         let check_existing = self.state.edge_count > 0;
         let mut resolved: Vec<(Handle, Handle, u64)> = Vec::with_capacity(edges.len());
         let mut first_error = None;
-        for (i, (u, v, w)) in edges.iter().enumerate() {
+        for (i, &(u, v, w)) in edges.iter().enumerate() {
             let (Some(hu), Some(hv)) = (present(&known[2 * i]), present(&known[2 * i + 1])) else {
                 let missing = if present(&known[2 * i]).is_none() {
                     u
                 } else {
                     v
                 };
-                first_error = Some(Error::NodeNotFound(missing.as_ref().into()));
+                first_error = Some(Error::NodeNotFound(missing.into()));
                 break;
             };
             if check_existing && self.state.edge_weight(hu, hv, &names).is_some() {
-                first_error = Some(Error::EdgeExists(u.as_ref().into(), v.as_ref().into()));
+                first_error = Some(Error::EdgeExists(u.into(), v.into()));
                 break;
             }
-            resolved.push((hu, hv, *w));
+            resolved.push((hu, hv, w));
         }
         drop(known);
         // A duplicate among the edges before the first other error comes earlier in input order.
         if let Some(d) = first_duplicate(resolved.iter().map(|&(u, v, _)| self.key(u, v))) {
-            let (u, v, _) = &edges[d];
-            return Err(Error::DuplicateEdge(u.as_ref().into(), v.as_ref().into()));
+            let (u, v, _) = edges[d];
+            return Err(Error::DuplicateEdge(u.into(), v.into()));
         }
         if let Some(e) = first_error {
             return Err(e);
