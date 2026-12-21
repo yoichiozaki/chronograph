@@ -361,7 +361,9 @@ remaining degree when removed is its `deg⁺`. `O(n + m)` with a bucket queue.
 
 Each node's entry (core number, `deg⁺`, a `u64` position label inside its level, and the previous
 and next node of its level) lives in a persistent trie; each level is a doubly linked list whose
-endpoints and size live in a small map. Labels start `2^20` apart; inserting after a node whose
+endpoints and size live in a second persistent trie indexed by core number, so an update copies
+the paths of the levels it changes and shares every other level (all of them after an empty
+commit, a reweight or `with_policy`). Labels start `2^20` apart; inserting after a node whose
 gap is exhausted spreads the following nodes of the level out again until the stretch averages at
 least `2^12` per node (or the level ends). Exhausting the `u64` range at a level's end rebuilds.
 

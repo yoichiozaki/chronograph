@@ -1115,6 +1115,62 @@ fn core_numbers_keep_a_valid_k_order_across_updates() {
 }
 
 #[test]
+fn core_levels_stay_shared_until_a_level_changes() {
+    // A (k + 1)-clique and k outsiders, outsider i joined to the first i clique nodes: its core
+    // number is exactly i, so the index holds k + 1 levels (four leaves of the level table).
+    let k = 100;
+    let clique: Vec<String> = (0..=k).map(|i| format!("h{i:03}")).collect();
+    let outsiders: Vec<String> = (0..k).map(|i| format!("o{i:03}")).collect();
+    let mut g = Graph::undirected();
+    g.add_nodes(clique.iter().chain(&outsiders)).unwrap();
+    for (i, a) in clique.iter().enumerate() {
+        for b in &clique[i + 1..] {
+            g.add_edge(a, b, 1).unwrap();
+        }
+    }
+    for (i, o) in outsiders.iter().enumerate() {
+        for h in &clique[..i] {
+            g.add_edge(o, h, 1).unwrap();
+        }
+    }
+    let base = g.commit("clique and outsiders");
+    let index = CoreNumbers::build(&base).unwrap();
+    assert_eq!(index.degeneracy(), k as u32);
+    assert_eq!(index.k_core_size(6), 101 + 94);
+    // An empty commit, a reweight and a policy switch change no level: the table is not copied.
+    let mut w = base.branch();
+    let empty = index.at(&w.commit("empty")).unwrap();
+    w.set_weight(&clique[0], &clique[1], 2).unwrap();
+    let reweighted = index.at(&w.commit("reweight")).unwrap();
+    let dynamic = index.with_policy(UpdatePolicy::Dynamic);
+    for same in [&empty, &reweighted, &dynamic] {
+        assert!(same.shares_levels_with(&index), "{:?}", same.stats());
+        assert_eq!(same.stats().copied_blocks, 0, "{:?}", same.stats());
+    }
+    assert_eq!(reweighted.mode(), UpdateMode::Incremental);
+    // A sibling that raises outsider 5 to core 6 copies the one leaf holding levels 5 and 6.
+    let mut s = base.branch();
+    s.add_edge(&outsiders[5], &clique[5], 1).unwrap();
+    let raised = index.at(&s.commit("raise outsider 5")).unwrap();
+    assert_eq!(raised.mode(), UpdateMode::Incremental);
+    assert!(!raised.shares_levels_with(&index));
+    assert_eq!(raised.level_sharing(&index), (4, 3));
+    assert_eq!(raised.core_number(&outsiders[5]).unwrap(), 6);
+    assert_eq!(raised.k_core_size(6), 101 + 95);
+    raised.check_invariants().unwrap();
+    // The parent is intact.
+    index.check_invariants().unwrap();
+    assert_eq!(index.core_number(&outsiders[5]).unwrap(), 5);
+    assert_eq!(index.k_core_size(6), 101 + 94);
+    assert_eq!(
+        raised.core_numbers(),
+        CoreNumbers::build(raised.snapshot())
+            .unwrap()
+            .core_numbers()
+    );
+}
+
+#[test]
 fn max_flows_stay_feasible_conserved_and_maximal_across_updates() {
     let mut rng = 9090;
     let mut reused = 0;
