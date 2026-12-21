@@ -1,6 +1,10 @@
-//! Spectral measures of the algorithm library: resistance distances at any weight scale.
+//! Spectral measures of the algorithm library: resistance distances at any weight scale,
+//! Laplacians with self-loops.
 
-use chronograph_core::algorithms::{effective_graph_resistance, resistance_distance};
+use chronograph_core::algorithms::{
+    algebraic_connectivity, effective_graph_resistance, fiedler_vector, laplacian_spectrum,
+    resistance_distance, spectral_ordering,
+};
 use chronograph_core::{Graph, Snapshot};
 
 fn undirected(nodes: &[String], edges: &[(String, String, u64)]) -> Snapshot {
@@ -157,4 +161,77 @@ fn unweighted_resistances_ignore_weights() {
         210.0 / 12.0,
         1e-14,
     );
+}
+
+/// The unnormalized Laplacian of `edges` over `ids`, built from off-diagonal sums only.
+fn oracle_laplacian(ids: &[String], edges: &[(String, String, u64)]) -> Vec<Vec<f64>> {
+    let n = ids.len();
+    let at = |x: &String| ids.iter().position(|y| y == x).unwrap();
+    let mut l = vec![vec![0.0; n]; n];
+    for (u, v, w) in edges {
+        let (i, j) = (at(u), at(v));
+        if i != j {
+            l[i][j] -= *w as f64;
+            l[j][i] -= *w as f64;
+            l[i][i] += *w as f64;
+            l[j][j] += *w as f64;
+        }
+    }
+    l
+}
+
+/// Self-loops cancel in `D - A`: a large loop must not round the rest of its row away.
+#[test]
+fn self_loops_leave_the_laplacian_unchanged() {
+    let ids = names(4);
+    let chain: Vec<(String, String, u64)> = [(0, 1, 3), (1, 2, 5), (2, 3, 7)]
+        .iter()
+        .map(|&(i, j, w)| (ids[i].clone(), ids[j].clone(), w))
+        .collect();
+    let plain = undirected(&ids, &chain);
+    for big in [1u64 << 54, 1 << 60, u64::MAX] {
+        // Two nodes: [[1, -1], [-1, 1]] with eigenvalues 0 and 2.
+        let pair = vec![
+            (ids[0].clone(), ids[0].clone(), big),
+            (ids[0].clone(), ids[1].clone(), 1),
+        ];
+        let s = undirected(&ids[..2], &pair);
+        let spectrum = laplacian_spectrum(&s, true, false).unwrap();
+        assert!(
+            spectrum[0].abs() < 1e-12 && (spectrum[1] - 2.0).abs() < 1e-12,
+            "{spectrum:?}"
+        );
+        assert!((algebraic_connectivity(&s, true, false).unwrap() - 2.0).abs() < 1e-12);
+        let x = fiedler_vector(&s, true, false).unwrap();
+        let h = std::f64::consts::FRAC_1_SQRT_2;
+        assert!(
+            (x["v0"] - h).abs() < 1e-12 && (x["v1"] + h).abs() < 1e-12,
+            "{x:?}"
+        );
+
+        let mut looped = chain.clone();
+        looped.push((ids[1].clone(), ids[1].clone(), big));
+        looped.push((ids[3].clone(), ids[3].clone(), big));
+        let s = undirected(&ids, &looped);
+        let want = laplacian_spectrum(&plain, true, false).unwrap();
+        let got = laplacian_spectrum(&s, true, false).unwrap();
+        for (a, b) in got.iter().zip(&want) {
+            assert!((a - b).abs() < 1e-9, "{got:?} != {want:?}");
+        }
+        let lambda = algebraic_connectivity(&s, true, false).unwrap();
+        assert!((lambda - want[1]).abs() < 1e-9);
+        let x = fiedler_vector(&s, true, false).unwrap();
+        let l = oracle_laplacian(&ids, &looped);
+        for (i, row) in l.iter().enumerate() {
+            let lx: f64 = row.iter().zip(&ids).map(|(a, id)| a * x[id.as_str()]).sum();
+            assert!(
+                (lx - lambda * x[ids[i].as_str()]).abs() < 1e-9,
+                "residual in row {i}"
+            );
+        }
+        assert_eq!(
+            spectral_ordering(&s, true, false).unwrap(),
+            spectral_ordering(&plain, true, false).unwrap()
+        );
+    }
 }

@@ -89,9 +89,10 @@ def dense(s: cg.Snapshot, weighted: bool) -> tuple[list[str], list[list[float]]]
 
 def laplacian(a: list[list[float]], normalized: bool) -> list[list[float]]:
     n = len(a)
-    deg = [sum(row) for row in a]
-    lap = [[(deg[i] - a[i][i]) if i == j else -a[i][j] for j in range(n)] for i in range(n)]
+    off = [sum(a[i][j] for j in range(n) if j != i) for i in range(n)]
+    lap = [[off[i] if i == j else -a[i][j] for j in range(n)] for i in range(n)]
     if normalized:
+        deg = [sum(row) for row in a]
         s = [1 / math.sqrt(d) if d > 0 else 0.0 for d in deg]
         lap = [[lap[i][j] * s[i] * s[j] for j in range(n)] for i in range(n)]
     return lap

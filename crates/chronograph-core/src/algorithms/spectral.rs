@@ -234,23 +234,30 @@ fn adjacency(g: &Frozen, weighted: bool) -> Vec<f64> {
 /// Laplacian `D - A` (self-loops cancel) or the normalized `D^-1/2 (D - A) D^-1/2` with `D`
 /// the row sums of `A` (self-loops included), as NetworkX builds them.
 fn laplacian(g: &Frozen, weighted: bool, normalized: bool) -> Vec<f64> {
-    let n = g.n();
-    let a = adjacency(g, weighted);
-    let deg: Vec<f64> = (0..n).map(|i| a[i * n..(i + 1) * n].iter().sum()).collect();
+    laplacian_of(&adjacency(g, weighted), g.n(), normalized)
+}
+
+/// The Laplacian of a dense symmetric `n x n` adjacency `a` (see [`laplacian`]). Each diagonal
+/// entry sums the row's off-diagonal entries directly: adding a self-loop to the row sum and
+/// subtracting it again would round the other entries away when the loop is large.
+fn laplacian_of(a: &[f64], n: usize, normalized: bool) -> Vec<f64> {
     let mut l = vec![0.0; n * n];
     for i in 0..n {
+        let mut off = 0.0;
         for j in 0..n {
-            l[i * n + j] = if i == j {
-                deg[i] - a[i * n + i]
-            } else {
-                -a[i * n + j]
-            };
+            if i != j {
+                off += a[i * n + j];
+                l[i * n + j] = -a[i * n + j];
+            }
         }
+        l[i * n + i] = off;
     }
     if normalized {
-        let s: Vec<f64> = deg
-            .iter()
-            .map(|&d| if d > 0.0 { 1.0 / d.sqrt() } else { 0.0 })
+        let s: Vec<f64> = (0..n)
+            .map(|i| {
+                let d: f64 = a[i * n..(i + 1) * n].iter().sum();
+                if d > 0.0 { 1.0 / d.sqrt() } else { 0.0 }
+            })
             .collect();
         for i in 0..n {
             for j in 0..n {
@@ -357,22 +364,7 @@ pub fn spectral_ordering(
                 a[i * k + j] = weight(weighted, w);
             }
         }
-        let deg: Vec<f64> = (0..k).map(|i| a[i * k..(i + 1) * k].iter().sum()).collect();
-        let mut l = vec![0.0; k * k];
-        for i in 0..k {
-            for j in 0..k {
-                l[i * k + j] = if i == j {
-                    deg[i] - a[i * k + i]
-                } else {
-                    -a[i * k + j]
-                };
-                if normalized {
-                    let s = |d: f64| if d > 0.0 { 1.0 / d.sqrt() } else { 0.0 };
-                    l[i * k + j] *= s(deg[i]) * s(deg[j]);
-                }
-            }
-        }
-        let (_, vecs) = symmetric_eigen(&l, k);
+        let (_, vecs) = symmetric_eigen(&laplacian_of(&a, k, normalized), k);
         let mut x: Vec<f64> = (0..k).map(|i| vecs[i * k + 1]).collect();
         if let Some(first) = x.iter().copied().find(|v| v.abs() > 1e-12)
             && first < 0.0
