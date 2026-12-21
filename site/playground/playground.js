@@ -2,7 +2,7 @@
 // Everything here talks to the engine through chronograph.js; see docs/wasm.md for the protocol.
 
 import { ChronographError, load } from "./chronograph.js";
-import { formatValue, parseInteger, parseJson, parseWeight } from "./values.js";
+import { compareValues, formatNumber, formatValue, parseInteger, parseJson, parseWeight, toNumber } from "./values.js";
 
 const $ = (id) => document.getElementById(id);
 const NS = "http://www.w3.org/2000/svg";
@@ -61,10 +61,7 @@ function show(value, limit = 4000) {
   return text.length > limit ? `${text.slice(0, limit)}\n… (${text.length - limit} more characters)` : text;
 }
 
-function fmt(x) {
-  if (typeof x === "number" && !Number.isInteger(x)) return Math.abs(x) >= 1000 || Math.abs(x) < 0.001 ? x.toExponential(3) : x.toFixed(4);
-  return String(x);
-}
+const fmt = formatNumber;
 
 function describe(e) {
   if (!(e instanceof ChronographError)) return String(e?.message ?? e);
@@ -644,10 +641,22 @@ function render() {
   const m = model();
   const marks = S.marks;
   const values = marks.values;
-  let lo = Infinity;
-  let hi = -Infinity;
-  if (values) for (const v of values.values()) if (Number.isFinite(v)) { lo = Math.min(lo, v); hi = Math.max(hi, v); }
-  const norm = (v) => (Number.isFinite(v) && hi > lo ? (v - lo) / (hi - lo) : Number.isFinite(v) ? 0.5 : 0);
+  // Exact extremes for the legend; approximate numbers only place values on the color and radius
+  // scale (distinct 64-bit values may share a color, never a label).
+  let least;
+  let most;
+  if (values) {
+    for (const v of values.values()) {
+      if (!Number.isFinite(toNumber(v))) continue;
+      if (least === undefined || compareValues(v, least) < 0) least = v;
+      if (most === undefined || compareValues(v, most) > 0) most = v;
+    }
+  }
+  const [lo, hi] = least === undefined ? [0, 0] : [toNumber(least), toNumber(most)];
+  const norm = (value) => {
+    const v = toNumber(value);
+    return Number.isFinite(v) && hi > lo ? (v - lo) / (hi - lo) : Number.isFinite(v) ? 0.5 : 0;
+  };
   const groupOf = new Map();
   if (marks.groups) marks.groups.forEach((g, i) => g.forEach((id) => groupOf.set(id, i)));
   const pathEdges = new Set();
@@ -706,7 +715,7 @@ function render() {
     elements.nodes.set(n.id, { g, r });
   }
   updatePositions();
-  renderLegend(lo, hi);
+  renderLegend(least, most);
 }
 
 function updatePositions() {
@@ -738,14 +747,14 @@ function updatePositions() {
   }
 }
 
-function renderLegend(lo, hi) {
+function renderLegend(least, most) {
   const box = $("legend");
   const items = [];
   if (S.compare) {
     items.push(h("span", {}, h("i", { style: "background:var(--added)" }), "added"), h("span", {}, h("i", { style: "background:var(--removed)" }), "removed"), h("span", {}, h("i", { style: "background:var(--changed)" }), "changed"));
   }
-  if (S.marks.values) {
-    items.push(h("span", {}, `${S.marks.label}: ${fmt(lo)}`, h("span", { class: "ramp", style: `background:linear-gradient(90deg,${colorRamp(0)},${colorRamp(0.5)},${colorRamp(1)})` }), fmt(hi)));
+  if (S.marks.values && least !== undefined) {
+    items.push(h("span", {}, `${S.marks.label}: ${fmt(least)}`, h("span", { class: "ramp", style: `background:linear-gradient(90deg,${colorRamp(0)},${colorRamp(0.5)},${colorRamp(1)})` }), fmt(most)));
   } else if (S.marks.groups) {
     items.push(h("span", {}, `${S.marks.label}: ${S.marks.groups.length} groups`));
   } else if (S.marks.label) {
@@ -1024,7 +1033,7 @@ function visualize(name, result, rec) {
     for (const e of r) {
       const key = edgeKey(e[0], e[1], rec.directed);
       marks.edges.add(key);
-      if (e.length > 2 && typeof e[2] !== "object") marks.edgeLabels.set(key, fmt(Number(e[2])));
+      if (e.length > 2 && typeof e[2] !== "object") marks.edgeLabels.set(key, fmt(e[2]));
     }
     return marks;
   }
@@ -1045,7 +1054,7 @@ function visualize(name, result, rec) {
     applyLayout(r);
     marks.label = `${name} applied to the canvas`;
   } else if (isNodeValues(r, ids)) {
-    marks.values = new Map(r.map(([id, v]) => [id, Number(v)]));
+    marks.values = new Map(r);
   } else if (asPath && isNodeList(r, ids)) {
     marks.path = r;
   } else if (asPath && Array.isArray(r) && r.length && Array.isArray(r[0]) && (isNodeList(r[0], ids) || isNodeList(r[0][1], ids))) {
@@ -1059,7 +1068,7 @@ function visualize(name, result, rec) {
     for (const e of r) {
       const key = edgeKey(e[0], e[1], rec.directed);
       marks.edges.add(key);
-      if (e.length > 2 && typeof e[2] !== "object") marks.edgeLabels.set(key, fmt(Number(e[2])));
+      if (e.length > 2 && typeof e[2] !== "object") marks.edgeLabels.set(key, fmt(e[2]));
     }
   } else {
     marks.label = "";
@@ -1093,8 +1102,8 @@ function runAlgorithm() {
       S.marks = visualize(name, result, rec);
       render();
       if (isNodeValues(result?.scores ?? result, new Set(content(rec).nodes.map((n) => n.id)))) {
-        const pairs = [...(result.scores ?? result)].sort((p, q) => Number(q[1]) - Number(p[1])).slice(0, 15);
-        out.push(h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "node"), h("th", {}, "value"))), h("tbody", {}, pairs.map(([id, v]) => h("tr", {}, h("td", {}, id), h("td", {}, fmt(Number(v))))))));
+        const pairs = [...(result.scores ?? result)].sort((p, q) => compareValues(q[1], p[1])).slice(0, 15);
+        out.push(h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "node"), h("th", {}, "value"))), h("tbody", {}, pairs.map(([id, v]) => h("tr", {}, h("td", {}, id), h("td", {}, fmt(v)))))));
       }
       out.push(h("pre", {}, show(result)));
     }
@@ -1120,7 +1129,7 @@ function indexOverlay() {
   const data = cg.call("index_read", { index: S.index.index });
   const marks = emptyMarks();
   if (S.index.kind === "shortest_paths") {
-    marks.values = new Map(data.distances.map(([id, d]) => [id, Number(d)]));
+    marks.values = new Map(data.distances);
     for (const [child, parent] of data.tree) marks.edges.add(edgeKey(parent, child, viewed().directed));
     marks.label = `distance from ${S.index.source} (index)`;
   } else if (S.index.kind === "components") {

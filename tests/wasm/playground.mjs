@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { float, Float64, load } from "../../site/playground/chronograph.js";
-import { formatValue, parseInteger, parseJson, parseWeight } from "../../site/playground/values.js";
+import { compareValues, formatNumber, formatValue, parseInteger, parseJson, parseWeight, toNumber } from "../../site/playground/values.js";
 
 const path = process.argv[2] ?? "target/wasm32-unknown-unknown/wasm/chronograph_wasm.wasm";
 const cg = await load(await readFile(path));
@@ -87,4 +87,29 @@ check("staged values display exactly", () => {
   assert.equal(formatValue([NaN, Infinity, -Infinity, null, true]), "[NaN, Infinity, -Infinity, null, true]");
 });
 
+check("exact distances label, sort and scale without rounding", () => {
+  const u64 = 18446744073709551615n;
+  const one = cg.create({ edits: [{ op: "add_node", id: "a" }, { op: "add_node", id: "b" }, { op: "add_edge", u: "a", v: "b", weight: 9007199254740993n }] });
+  const run = cg.run(one.snapshot, "single_source_shortest_path_length", { source: "a" });
+  assert.deepEqual(run, [["a", 0], ["b", 9007199254740993n]]);
+  assert.equal(formatNumber(run[1][1]), "9007199254740993");
+  const index = cg.call("index", { snapshot: one.snapshot, kind: "shortest_paths", source: "a" });
+  const read = cg.call("index_read", { index: index.index });
+  assert.equal(formatNumber(new Map(read.distances).get("b")), "9007199254740993");
+  // A two-edge path longer than u64::MAX: a 128-bit distance.
+  const two = cg.create({ edits: [..."abc"].map((id) => ({ op: "add_node", id })).concat(
+    [{ op: "add_edge", u: "a", v: "b", weight: u64 }, { op: "add_edge", u: "b", v: "c", weight: u64 }]) });
+  const far = new Map(cg.run(two.snapshot, "single_source_shortest_path_length", { source: "a" }));
+  assert.equal(formatNumber(far.get("c")), (2n * u64).toString());
+  // Adjacent large values keep their order, mixed with numbers, Float64 and NaN.
+  const values = [9007199254740993n, 2.5, NaN, 9007199254740992, 2n * u64, float(3), 9007199254740994n, -1];
+  assert.deepEqual([...values].sort(compareValues).map(formatNumber),
+    ["-1", "2.5000", "3", "9007199254740992", "9007199254740993", "9007199254740994", (2n * u64).toString(), "NaN"]);
+  assert.equal(compareValues(9007199254740993n, 9007199254740992), 1);
+  assert.equal(compareValues(9007199254740992n, 9007199254740992), 0);
+  assert.equal(toNumber(float(2)), 2);
+  assert.equal(formatNumber(0.25), "0.2500");
+  assert.equal(formatNumber(12345.678), "1.235e+4");
+  cg.release([one.snapshot, two.snapshot], [index.index]);
+});
 console.log(`${checks} playground checks passed`);

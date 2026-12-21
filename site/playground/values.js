@@ -61,6 +61,33 @@ export function formatValue(value) {
   }
 }
 
+const plain = (v) => (v instanceof Float64 ? v.value : v);
+
+/** A number for scales and colors only (BigInt beyond 2^53 rounds): never show or compare it. */
+export function toNumber(value) {
+  return Number(plain(value));
+}
+
+/** Orders numeric results exactly — numbers, BigInts (64-bit integers and 128-bit distances)
+ * and Float64 — with NaN last. Mixed comparisons between number and BigInt are exact in
+ * JavaScript, while subtracting them would need a lossy conversion. */
+export function compareValues(a, b) {
+  const [x, y] = [plain(a), plain(b)];
+  const nanX = typeof x === "number" && Number.isNaN(x);
+  const nanY = typeof y === "number" && Number.isNaN(y);
+  if (nanX || nanY) return nanX - nanY;
+  return x < y ? -1 : x > y ? 1 : 0;
+}
+
+/** Short display text for a numeric result: integers (number or BigInt) with every digit,
+ * fractions with four decimals or three significant digits. */
+export function formatNumber(value) {
+  const x = plain(value);
+  if (typeof x !== "number") return formatValue(x);
+  if (Number.isInteger(x) || !Number.isFinite(x)) return numberText(x);
+  return Math.abs(x) >= 1000 || Math.abs(x) < 0.001 ? x.toExponential(3) : x.toFixed(4);
+}
+
 const NUMBER = /-?(?:0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?/y;
 const SPACE = /[ \t\n\r]*/y;
 const STRING = /"(?:[^"\\\u0000-\u001f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"/y;
