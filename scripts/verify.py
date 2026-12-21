@@ -891,6 +891,8 @@ def campaign_counts(output: str) -> dict[str, int]:
             ("dynamic_incremental", "dynamic_incremental"),
             ("merges", "merges"),
             ("merge_conflicts", "merge_conflicts"),
+            ("merge_index_checks", "merge_index_checks"),
+            ("merge_rejections", "merge_rejections"),
             ("strong_incremental", "strong_incremental"),
             ("triangles_incremental", "triangles_incremental"),
             ("cores_incremental", "cores_incremental"),

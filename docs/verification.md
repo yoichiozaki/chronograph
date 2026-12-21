@@ -121,15 +121,21 @@ edits. After every commit the campaign checks:
 
 - content and atomicity of failing edits;
 - distances and witnesses of three indexes advanced along the branch — conservative forward,
-  dynamic forward, dynamic reverse — and of the same three jumped directly from the root;
+  dynamic forward, dynamic reverse;
 - connectivity (conservative for undirected lineages; dynamic, weak for directed ones);
 - strong components and a maximum flow (directed lineages) or triangles, core numbers and a
   maximum flow (undirected lineages), all with the dynamic policy, against the model;
+- every one of these indexes again after a jump straight from the root;
 - a canonical serialization round trip;
 - `A diff A = ∅`, inverse diffs, monotonicity under insertions and the absence of component splits.
 
 After each branch it rechecks a retained ancestor or sibling and merges the branch tip with it in
-both directions, comparing the result (or the conflict) with an independent three-way model.
+both directions, comparing the result (or the conflict) with an independent three-way model. Every
+index of `ours` is then advanced to each successful merge commit and checked like any other
+version (counted as `merge_index_checks`); the indexes of `theirs` advance to it too when `theirs`
+is an ancestor of `ours`, and must refuse it with `NotDescendant` otherwise (`merge_rejections`).
+`indexes_advance_to_a_keyed_multigraph_merge` covers a keyed multigraph merge that lowers a
+projected weight and inserts a projected edge at once, for both graph kinds.
 
 ```bash
 cargo test -p chronograph-core --test properties                                   # quick: 64 + 64, fixed seeds
