@@ -468,7 +468,8 @@ inputs with a sensible answer, or has a bug:
   for unreachable pairs.
 - `gnm_random_graph` raises when `m` exceeds the possible edges (NetworkX returns a complete
   graph); `leiden_communities` supports undirected graphs; `greedy_modularity_communities` with
-  `weighted=True` returns singletons when every weight is 0 (NetworkX divides by zero).
+  `weighted=True` returns singletons when every weight is 0, whatever `best_n` (NetworkX
+  divides by zero).
 
 ## Verification
 

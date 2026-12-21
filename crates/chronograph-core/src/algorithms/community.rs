@@ -445,7 +445,8 @@ pub fn louvain_communities(
 /// merging goes on through negative gains while more than `best_n` communities remain, and once
 /// no two communities are adjacent the largest ones are united. Undirected graphs only.
 /// `InvalidArgument` unless `1 <= cutoff <= best_n <= n` (not checked without edges); a graph
-/// without edges, or whose weights are all 0, gives singletons.
+/// without edges, or whose weights are all 0, gives singletons whatever `best_n` (there is no
+/// modularity signal to merge by).
 pub fn greedy_modularity_communities(
     snapshot: &Snapshot,
     resolution: f64,
@@ -477,7 +478,6 @@ pub fn greedy_modularity_communities(
                 "best_n ({b}) must be at least cutoff ({cutoff})"
             )));
         }
-        Some(1) => return Ok(to_groups(&g, vec![(0..n).collect()])),
         Some(b) => b,
         None => n,
     };
@@ -492,6 +492,9 @@ pub fn greedy_modularity_communities(
     }
     if total == 0 {
         return Ok(to_groups(&g, members));
+    }
+    if best_n == 1 {
+        return Ok(to_groups(&g, vec![(0..n).collect()]));
     }
     let q0 = 1.0 / total as f64;
     let mut a: Vec<f64> = degree.iter().map(|&d| d as f64 * q0 * 0.5).collect();
