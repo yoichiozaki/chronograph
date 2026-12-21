@@ -413,11 +413,14 @@ blocking flows by iterative DFS with current-arc pointers).
   Torr use for dynamic graph cuts. If the search reaches the sink, Dinic continues from the previous
   flow.
 - **Removals and capacity decreases** rebuild under the conservative policy. Under the dynamic
-  policy the flow on every pair whose new capacity is too small is cut back; the excess this
-  creates at the tail and the deficit at the head are rerouted along residual paths (surplus to the
-  deficit or to a terminal, deficit from a terminal; removed nodes need no conservation). A positive
-  excess always has a residual path to a deficit or a terminal (flow decomposition), so the repair
-  succeeds and leaves a feasible flow; Dinic then restores maximality.
+  policy the flow on every pair whose new capacity is too small is cut back first, all pairs before
+  any rerouting, so that the surplus and deficit one node gets from different pairs cancel (cutting
+  both arcs of a path leaves its middle balanced). Then each node's net surplus is sent along
+  residual paths to a node with a deficit or to a terminal, and the remaining deficits are filled
+  from a terminal (removed nodes need no conservation). By flow decomposition a surplus always has
+  a residual path to a deficit or a terminal, and a deficit one from a terminal, so the repair
+  leaves a feasible flow; Dinic then restores maximality. A search that found no path would
+  rebuild with its own reason, distinct from the budget's.
 
 The value is recomputed as the net flow out of the source, and `src/tests.rs` checks capacity,
 conservation, maximality (no residual source–sink path) and the cut against fresh builds after

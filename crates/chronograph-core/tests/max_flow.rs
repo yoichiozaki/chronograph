@@ -169,6 +169,62 @@ fn a_warm_start_may_take_more_phases_than_a_fresh_solve() {
 }
 
 #[test]
+fn simultaneous_deletions_on_one_path_repair_without_a_rebuild() {
+    for directed in [true, false] {
+        for reversed in [false, true] {
+            // Both arcs of s -> a -> t go in one commit: their cutbacks cancel at a.
+            let mut ids = vec!["s", "a", "t"];
+            if reversed {
+                ids.reverse();
+            }
+            let mut g = Graph::new(directed);
+            g.add_nodes(ids).unwrap();
+            g.add_edges([("s", "a", 1), ("a", "t", 1)]).unwrap();
+            let base = g.commit("path");
+            let index = MaxFlow::build_with(&base, "s", "t", UpdatePolicy::Dynamic).unwrap();
+            g.remove_edges([("s", "a"), ("a", "t")]).unwrap();
+            let moved = index.at(&g.commit("no path")).unwrap();
+            let ctx = format!("directed {directed}, reversed {reversed}");
+            assert_eq!(moved.mode(), UpdateMode::Incremental, "{ctx}");
+            assert_eq!(moved.stats().reason, None, "{ctx}");
+            assert_eq!(moved.stats().repaired_pairs, 2, "{ctx}");
+            assert_eq!(
+                (moved.value(), side(&moved)),
+                (0, vec!["s".to_string()]),
+                "{ctx}"
+            );
+            // A longer path losing two of its arcs, next to a second route through x.
+            let mut ids = vec!["s", "a", "b", "c", "x", "t"];
+            if reversed {
+                ids.reverse();
+            }
+            let mut g = Graph::new(directed);
+            g.add_nodes(ids).unwrap();
+            g.add_edges([
+                ("s", "a", 2),
+                ("a", "b", 2),
+                ("b", "c", 2),
+                ("c", "t", 2),
+                ("s", "x", 1),
+                ("x", "t", 1),
+            ])
+            .unwrap();
+            let base = g.commit("two routes");
+            let index = MaxFlow::build_with(&base, "s", "t", UpdatePolicy::Dynamic).unwrap();
+            assert_eq!(index.value(), 3);
+            g.remove_edges([("a", "b"), ("c", "t")]).unwrap();
+            let target = g.commit("one route");
+            let moved = index.at(&target).unwrap();
+            let fresh = max_flow(&target, "s", "t").unwrap();
+            assert_eq!(moved.mode(), UpdateMode::Incremental, "{ctx}");
+            assert_eq!(moved.stats().reason, None, "{ctx}");
+            assert_eq!((moved.value(), side(&moved)), (1, side(&fresh)), "{ctx}");
+            assert_eq!(moved.cut_edges(), fresh.cut_edges(), "{ctx}");
+        }
+    }
+}
+
+#[test]
 fn update_stats_do_not_depend_on_hash_order() {
     // Two new routes leave the source; which one the cut-reuse search expands first decides
     // whether x1's fifty arcs are scanned before the sink is found. Seeds are sorted, so every

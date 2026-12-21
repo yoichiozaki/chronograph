@@ -20,9 +20,10 @@
 //!   whole source side ([`FlowStats::reused_cut`]). Otherwise Dinic continues from the previous
 //!   flow (often a few augmenting paths plus one residual search proving maximality);
 //! * under the `Conservative` policy (default) any removal or capacity decrease rebuilds with a
-//!   reason; under `Dynamic` the flow on every pair whose new capacity is too small is cut
-//!   back, the resulting excess is rerouted along residual paths (to the deficit, or back to the
-//!   source or sink) and Dinic then restores maximality.
+//!   reason; under `Dynamic` the flow on every pair whose new capacity is too small is cut back
+//!   first, then the net surplus of each node is rerouted along residual paths to a node with a
+//!   deficit or to a terminal, the remaining deficits are filled from a terminal, and Dinic
+//!   restores maximality.
 //!
 //! The flow value and the cut are unique, so every incremental result equals a fresh build.
 //! Repairs whose rerouting searches exceed four times the size of the graph rebuild with a
@@ -479,41 +480,67 @@ impl<'a> Solver<'a> {
         Ok(Some(path))
     }
 
-    /// Cuts the flow on `x → y` back to `cap` (the new capacity in that direction), then
-    /// restores conservation at `x` (surplus) and `y` (deficit) along residual paths.
-    fn repair(&mut self, x: Handle, y: Handle, cap: u64) -> std::result::Result<bool, OverBudget> {
-        let excess = self.flows.get(x, y) - i128::from(cap);
-        if excess <= 0 {
-            return Ok(true);
-        }
-        self.stats.repaired_pairs += 1;
-        self.flows.add(x, y, -excess);
+    /// Cuts the flow on every pair `(x, y, cap)` back to `cap` (the new capacity in that
+    /// direction), then restores conservation along residual paths. Cutting every pair first
+    /// lets the imbalances of one node cancel (a path whose arcs were all removed leaves none),
+    /// and by flow decomposition every remaining surplus has a residual path to a deficit or a
+    /// terminal, and every remaining deficit one from a terminal. `Ok(false)` if an imbalance
+    /// finds no such path.
+    fn repair(&mut self, pairs: &[(Handle, Handle, u64)]) -> std::result::Result<bool, OverBudget> {
         let (s, t) = (self.source, self.sink);
+        // Net imbalance per node: positive when it now receives more than it sends.
+        let mut imbalance: BTreeMap<Handle, i128> = BTreeMap::new();
+        for &(x, y, cap) in pairs {
+            let excess = self.flows.get(x, y) - i128::from(cap);
+            if excess <= 0 {
+                continue;
+            }
+            self.stats.repaired_pairs += 1;
+            self.flows.add(x, y, -excess);
+            *imbalance.entry(x).or_default() += excess;
+            *imbalance.entry(y).or_default() -= excess;
+        }
         // Terminals and removed nodes need no conservation.
-        let free = |h: Handle| h == s || h == t || self.removed.contains(&h);
-        let (x_free, y_free) = (free(x), free(y));
-        let mut surplus = if x_free { 0 } else { excess };
-        let mut deficit = if y_free { 0 } else { excess };
-        // Surplus at x: send it to y's deficit while one remains, otherwise to a terminal.
-        while surplus > 0 {
-            let want_y = deficit > 0;
-            let Some(path) = self.find_path(x, true, |h| (want_y && h == y) || h == s || h == t)?
-            else {
-                return Ok(false);
-            };
-            let end = path.last().expect("nonempty path").0;
-            let pushed = self.augment(&path, surplus);
-            surplus -= pushed;
-            if end == y && deficit > 0 {
-                deficit -= pushed;
+        let removed = &self.removed;
+        imbalance.retain(|&h, v| *v != 0 && h != s && h != t && !removed.contains(&h));
+        let surplus: Vec<Handle> = imbalance
+            .iter()
+            .filter(|&(_, &v)| v > 0)
+            .map(|(&h, _)| h)
+            .collect();
+        for x in surplus {
+            while imbalance[&x] > 0 {
+                let open =
+                    |h: Handle| h == s || h == t || imbalance.get(&h).is_some_and(|&v| v < 0);
+                let Some(path) = self.find_path(x, true, open)? else {
+                    return Ok(false);
+                };
+                let end = path.last().expect("nonempty path").0;
+                let mut limit = imbalance[&x];
+                if end != s && end != t {
+                    limit = limit.min(-imbalance[&end]);
+                    let pushed = self.augment(&path, limit);
+                    *imbalance.get_mut(&end).expect("a deficit") += pushed;
+                    *imbalance.get_mut(&x).expect("a surplus") -= pushed;
+                } else {
+                    let pushed = self.augment(&path, limit);
+                    *imbalance.get_mut(&x).expect("a surplus") -= pushed;
+                }
             }
         }
-        // Remaining deficit at y: pull flow into it from a terminal.
-        while deficit > 0 {
-            let Some(path) = self.find_path(y, false, |h| h == s || h == t)? else {
-                return Ok(false);
-            };
-            deficit -= self.augment(&path, deficit);
+        let deficit: Vec<Handle> = imbalance
+            .iter()
+            .filter(|&(_, &v)| v < 0)
+            .map(|(&h, _)| h)
+            .collect();
+        for y in deficit {
+            while imbalance[&y] < 0 {
+                let Some(path) = self.find_path(y, false, |h| h == s || h == t)? else {
+                    return Ok(false);
+                };
+                let pulled = self.augment(&path, -imbalance[&y]);
+                *imbalance.get_mut(&y).expect("a deficit") += pulled;
+            }
         }
         Ok(true)
     }
@@ -839,16 +866,21 @@ impl MaxFlow {
             // adjacency lists read so far.
             return Ok(Self::finish(target, inner.policy, solver, &[]));
         }
-        for &(x, y, cap) in &repairs {
-            match solver.repair(x, y, cap) {
-                Ok(true) => {}
-                Ok(false) | Err(OverBudget) => {
-                    return self.rebuild(
-                        target,
-                        stats,
-                        "flow repairs searched more than four times the graph".into(),
-                    );
-                }
+        match solver.repair(&repairs) {
+            Ok(true) => {}
+            Ok(false) => {
+                return self.rebuild(
+                    target,
+                    stats,
+                    "a flow repair found no residual path for the excess it created".into(),
+                );
+            }
+            Err(OverBudget) => {
+                return self.rebuild(
+                    target,
+                    stats,
+                    "flow repairs searched more than four times the graph".into(),
+                );
             }
         }
         Ok(Self::finish(target, inner.policy, solver, &removed))
