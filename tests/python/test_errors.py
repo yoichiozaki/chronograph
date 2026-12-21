@@ -151,6 +151,28 @@ class Hierarchy(unittest.TestCase):
         exc = raised(lambda: g.set_weight("a", "b", -3))
         self.assertIn("-3", str(exc))
 
+    def test_huge_negative_weights_raise_invalid_weight_error(self) -> None:
+        # Formatting this int exceeds the interpreter's default limit on int-to-str conversions.
+        huge = -(10**5000)
+        base = tokyo()
+        g = base.branch()
+        g.set_weight("Tokyo", "Osaka", 5)
+        for call in (
+            lambda: g.set_weight("Tokyo", "Nagoya", huge),
+            lambda: g.add_edge("Osaka", "Tokyo", huge),
+            lambda: g.add_edges([("Osaka", "Tokyo", 1), ("Fukuoka", "Tokyo", huge)]),
+            lambda: g.set_weights([("Tokyo", "Nagoya", huge)]),
+            lambda: cg.Diff(weight_changes=[("Tokyo", "Nagoya", 3, huge)]),
+        ):
+            exc = raised(call)
+            with self.subTest(exc=repr(exc)[:200]):
+                self.assertIs(type(exc), cg.InvalidWeightError)
+                self.assertEqual(str(exc), "weight must be nonnegative, got an int below -2**63")
+        self.assertEqual(
+            str(raised(lambda: g.set_weight("Tokyo", "Osaka", -(2**63)))), f"weight must be nonnegative, got {-(2**63)}"
+        )
+        self.assertEqual(cg.diff(base, g.commit()).weight_changes, [("Tokyo", "Osaka", 9, 5)])
+
     def test_key_errors_keep_the_0_1_args_contract(self) -> None:
         g = cg.Graph()
         g.add_nodes(["a", "c"])

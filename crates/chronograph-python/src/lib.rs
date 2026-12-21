@@ -305,9 +305,13 @@ fn check_weight(obj: &Bound<'_, PyAny>) -> PyResult<u64> {
         )));
     }
     if obj.lt(0)? {
+        // The value itself only while it is small: formatting a huge int can fail (Python limits
+        // int-to-str conversions) and would not help.
+        let got = obj
+            .extract::<i64>()
+            .map_or_else(|_| "an int below -2**63".to_owned(), |w| w.to_string());
         return Err(exc::InvalidWeightError::new_err((format!(
-            "weight must be nonnegative, got {}",
-            obj.repr()?
+            "weight must be nonnegative, got {got}"
         ),)));
     }
     if obj.gt(u64::MAX)? {
