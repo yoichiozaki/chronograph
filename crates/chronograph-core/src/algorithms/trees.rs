@@ -151,13 +151,16 @@ fn bareiss(mut a: Vec<i128>, n: usize) -> Option<i128> {
     if n == 0 {
         return Some(1);
     }
-    Some(sign * a[(n - 1) * n + (n - 1)])
+    a[(n - 1) * n + (n - 1)].checked_mul(sign)
 }
 
 /// Number of spanning trees (Kirchhoff's matrix-tree theorem), or for a directed graph the
 /// number of spanning arborescences rooted at `root` (Tutte), which is then required. With
 /// `weighted`, the sum over spanning trees of the product of their weights. Self-loops are
-/// ignored. Exact for unweighted counts up to `2**53`, otherwise a floating-point estimate.
+/// ignored. Exactly 0 when some node cannot be reached from the root (along edges of positive
+/// weight when `weighted`); otherwise the determinant is computed exactly with 128-bit integers
+/// (Bareiss) whenever the elimination fits them, and estimated by floating-point elimination
+/// when it does not; `Overflow` if that estimate leaves the `f64` range or loses the count.
 pub fn number_of_spanning_trees(
     snapshot: &Snapshot,
     root: Option<&str>,
@@ -176,6 +179,23 @@ pub fn number_of_spanning_trees(
         (false, Some(r)) => g.index(r)?,
         (false, None) => 0,
     };
+    // Without a spanning tree (arborescence) the count is exactly 0; elimination of the
+    // singular minor could round to anything. Weight-0 edges add nothing to a weighted count.
+    let mut seen = vec![false; n];
+    let mut stack = vec![r];
+    seen[r] = true;
+    while let Some(x) = stack.pop() {
+        for (&y, &w) in g.out(x).iter().zip(g.out_w(x)) {
+            let y = y as usize;
+            if !seen[y] && (!weighted || w > 0) {
+                seen[y] = true;
+                stack.push(y);
+            }
+        }
+    }
+    if seen.contains(&false) {
+        return Ok(0.0);
+    }
     // Laplacian (in-degree Laplacian if directed) without the root's row and column.
     let m = n - 1;
     let idx = |v: usize| if v < r { v } else { v - 1 };
@@ -204,10 +224,15 @@ pub fn number_of_spanning_trees(
             add(v, u, -w);
         }
     }
-    if !weighted && let Some(d) = bareiss(lap, m) {
+    if let Some(d) = bareiss(lap, m) {
         return Ok(d as f64);
     }
-    Ok(determinant(lapf, m).max(0.0))
+    let d = determinant(lapf, m);
+    if d.is_finite() && d > 0.0 {
+        Ok(d)
+    } else {
+        Err(Error::Overflow("spanning tree count"))
+    }
 }
 
 /// Minimum arborescence rooted at `root` over `arcs` (`(u, v, cost)`) of a graph with `n`
@@ -557,4 +582,91 @@ pub fn steiner_tree(
     let mut pruned = prune(n, mst, &is_term);
     pruned.sort_unstable();
     Ok(to_weighted(&g, pruned))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::Graph;
+
+    fn snapshot(directed: bool, nodes: &[&str], edges: &[(&str, &str, u64)]) -> Snapshot {
+        let mut g = Graph::new(directed);
+        g.add_nodes(nodes.iter().copied()).unwrap();
+        g.add_edges(edges.iter().copied()).unwrap();
+        g.commit("test")
+    }
+
+    fn complete(n: usize, extra: &[&str]) -> Snapshot {
+        let names: Vec<String> = (0..n).map(|i| format!("{i:02}")).collect();
+        let mut nodes: Vec<&str> = names.iter().map(String::as_str).collect();
+        nodes.extend_from_slice(extra);
+        let mut edges = Vec::new();
+        for i in 0..n {
+            for j in i + 1..n {
+                edges.push((nodes[i], nodes[j], 1));
+            }
+        }
+        snapshot(false, &nodes, &edges)
+    }
+
+    #[test]
+    fn spanning_tree_counts_are_exact_where_they_can_be() {
+        // One tree whose weight product is 2**54, whichever row is dropped.
+        let path = snapshot(
+            false,
+            &["a", "b", "c"],
+            &[("a", "b", 1), ("b", "c", 1 << 54)],
+        );
+        for root in ["a", "b", "c"] {
+            assert_eq!(
+                number_of_spanning_trees(&path, Some(root), true).unwrap(),
+                2f64.powi(54)
+            );
+            assert_eq!(
+                number_of_spanning_trees(&path, Some(root), false).unwrap(),
+                1.0
+            );
+        }
+        // An isolated node leaves no spanning tree, in either ID order.
+        for extra in ["!", "~"] {
+            let g = complete(24, &[extra]);
+            assert_eq!(number_of_spanning_trees(&g, None, false).unwrap(), 0.0);
+            assert_eq!(
+                number_of_spanning_trees(&g, Some(extra), true).unwrap(),
+                0.0
+            );
+        }
+        // Cayley's formula: exact while the elimination fits 128 bits, then estimated.
+        for n in 2..=40 {
+            let got = number_of_spanning_trees(&complete(n, &[]), None, false).unwrap();
+            let want = (n as f64).powi(n as i32 - 2);
+            if n <= 17 {
+                assert_eq!(got, want, "{n}");
+            } else {
+                assert!((got / want - 1.0).abs() < 1e-12, "{n}");
+            }
+        }
+        // Weight-0 edges carry no weighted tree.
+        let zero = snapshot(false, &["a", "b"], &[("a", "b", 0)]);
+        assert_eq!(number_of_spanning_trees(&zero, None, true).unwrap(), 0.0);
+        assert_eq!(number_of_spanning_trees(&zero, None, false).unwrap(), 1.0);
+        // Directed: arborescences point away from the root.
+        let arcs = snapshot(
+            true,
+            &["a", "b", "c"],
+            &[("a", "b", 2), ("b", "c", 3), ("c", "b", 1)],
+        );
+        assert_eq!(
+            number_of_spanning_trees(&arcs, Some("a"), true).unwrap(),
+            6.0
+        );
+        assert_eq!(
+            number_of_spanning_trees(&arcs, Some("b"), true).unwrap(),
+            0.0
+        );
+        assert_eq!(
+            number_of_spanning_trees(&arcs, Some("c"), false).unwrap(),
+            0.0
+        );
+    }
 }
