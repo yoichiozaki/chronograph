@@ -534,9 +534,10 @@ graphs in the test suite).
 ## Persistence
 
 - `snapshot.to_bytes()` returns the canonical encoding of the version's content (directedness,
-  commit message, nodes, edges, weights and attributes): equal content gives equal bytes. The
-  [format](format.md) is versioned, checksummed and documented; content without attributes keeps
-  the version-1 encoding of earlier releases.
+  graph kind, commit message, timestamp, nodes, edges, weights and attributes): equal content
+  gives equal bytes. The [format](format.md) is versioned, checksummed and documented; a simple
+  graph without attributes or timestamp keeps the version-1 encoding of earlier releases, and
+  everything else (attributes, a timestamp or a multigraph) uses version 2.
 - `Snapshot.from_bytes(data)` (any bytes-like object) returns the root of a **new** lineage with
   that content and message; malformed, truncated or corrupted input raises `SnapshotFormatError`.
   Version IDs, history and indexes are not stored: build indexes again after loading.

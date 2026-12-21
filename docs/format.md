@@ -11,10 +11,11 @@ The encoding is **canonical**: it depends only on the logical content, never on 
 history or the process, so equal content always produces identical bytes (byte-for-byte equality
 is content equality, and the bytes are suitable for hashing or deduplication).
 
-Content without attributes is written as **version 1**, exactly as Chronograph 0.1–0.3 wrote it;
-content with at least one node or edge attribute, a version with a commit timestamp, or a
-multigraph is written as **version 2**, which adds the timestamp, two attribute sections and the
-multigraph flag. Every release from 0.4 reads both versions.
+A **simple** graph without attributes and without a commit timestamp is written as **version 1**,
+exactly as Chronograph 0.1–0.3 wrote it. Everything else is written as **version 2**, which adds
+the timestamp, two attribute sections and the multigraph flag: content with at least one node or
+edge attribute, a version with a commit timestamp, and every multigraph, even one without edges or
+attributes. Every release from 0.4 reads both versions.
 
 ## Layout
 
@@ -24,7 +25,7 @@ All fixed-width integers are little-endian. A *varint* is an unsigned LEB128 int
 | Field | Encoding | Constraints |
 |---|---|---|
 | magic | 8 bytes | ASCII `CHRGRAPH` |
-| version | `u16` | `1` without attributes and timestamp, `2` otherwise |
+| version | `u16` | `1` for a simple graph without attributes and timestamp, `2` otherwise (attributes, a timestamp or a multigraph) |
 | flags | `u16` | bit 0 = directed; version 2 only: bit 1 = timestamp present, bit 2 = attributes present, bit 3 = multigraph (at least one of bits 1–3); all other bits 0 |
 | message | varint length `L`, then `L` bytes | valid UTF-8 (may be empty) |
 | timestamp (flag bit 1) | zigzag-encoded varint | the commit timestamp, any `i64` |
@@ -58,8 +59,10 @@ Values nest at most 32 levels (a scalar has depth 0, a list of scalars depth 1).
 
 Size: 16 bytes of fixed framing (magic, version, flags, checksum), the message with its length,
 the timestamp (1–10 bytes) if any, two count varints (four with attributes), per node its UTF-8
-bytes plus a 1–5 byte length prefix, per edge 3–30 bytes (typically 4–8: small indexes and weights
-take one or two bytes each), and the attributes of each attributed node or edge.
+bytes plus their length as a varint (1 byte below 128 bytes; lengths are not limited to 32 bits),
+per edge 3–20 bytes (the two node indexes take 1–5 bytes each, since `N < 2^32 − 1`, and the
+weight 1–10; typically 4–8: small indexes and weights take one or two bytes each), and the
+attributes of each attributed node or edge.
 
 ### Example
 
@@ -111,12 +114,13 @@ ad f8 ed 44               CRC-32 of the 30 bytes above
 
 ## Decoding rules
 
-A decoder must reject (Rust `Error::InvalidFormat`, Python `SnapshotFormatError`):
+A decoder must reject (Rust `Error::InvalidFormat`, Python `SnapshotFormatError`), checking the
+fixed header first, then the checksum, then the body in order:
 
 - input shorter than 16 bytes, a different magic, an unknown version or unknown flag bits (bits 1
   to 3 are unknown in version 1), and a version-2 encoding with no timestamp, no attributes and no
   multigraph flag (that content must be written as version 1);
-- a checksum mismatch (checked over the whole body before any other parsing);
+- a checksum mismatch (checked over the whole body before any of it is parsed);
 - truncated or non-minimal varints, varints above 64 bits, lengths or counts that exceed the
   remaining input (each node needs at least two bytes and each edge at least three, so a declared
   count is checked against the remaining input **before** anything is allocated);
@@ -236,8 +240,8 @@ is its UTF-8 byte length as `u64` followed by the bytes.
 | attributes (only if any) | the 10 bytes `attributes` followed by one zero byte, then the node-attribute and edge-attribute sections exactly as in format version 2 |
 | multigraph (only for one) | the 10 bytes `multigraph` followed by one zero byte |
 
-The result is shown as 64 lowercase hex digits. Content without attributes has the digest it had
-in every earlier release. `tests/python/test_change_sets.py` recomputes it with Python's
+The result is shown as 64 lowercase hex digits. A simple graph without attributes has the digest
+it had in every earlier release. `tests/python/test_change_sets.py` recomputes it with Python's
 `hashlib` from `nodes()` and `edges()`, and the Rust implementation is checked against the
 FIPS 180-4 test vectors. Equal content always gives equal digests in every lineage, process and
 release; a different encoding would get a new domain tag. Like the checksum, the digest
@@ -248,8 +252,9 @@ identifies content but authenticates nothing.
 - This version of Chronograph writes format version 1 for simple graphs without attributes and
   timestamp and version 2 otherwise, and reads both (`chronograph.SNAPSHOT_FORMAT_VERSION`, Rust
   `SNAPSHOT_FORMAT_VERSION`, is the newest version, 2).
-- Releases before 0.4 read only version 1, so they can read snapshots without attributes and
-  timestamp written by 0.4 and reject the others as an unknown version.
+- Releases before 0.4 read only version 1, so they can read snapshots of simple graphs without
+  attributes and timestamp written by 0.4 and reject the others (attributes, a timestamp or a
+  multigraph) as an unknown version.
 - Future releases keep **reading** versions 1 and 2. A future format change gets a new version
   number; readers reject versions they do not know instead of guessing.
 - The encoding of a given content never changes within a format version, so stored bytes,
