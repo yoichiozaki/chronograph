@@ -858,9 +858,11 @@ impl Repository {
     /// remembered by this handle (stored or loaded through it), or one sharing a stored commit
     /// with a remembered version, belongs to the remembered lineage (its newer commits are
     /// rebuilt on it); otherwise the history is rebuilt from its root object as a new lineage.
-    /// Every commit object read is checked against its ID, and every rebuilt commit must
-    /// reproduce it. `CommitNotFound` if `id` is not stored, `InvalidFormat` for a corrupted
-    /// repository.
+    /// Only the objects of the commits not remembered are read: every object read is checked
+    /// against its ID, and every rebuilt commit must reproduce it, but a remembered version is
+    /// returned from memory without touching the disk. To check what is stored, load through a
+    /// fresh handle or after [`Repository::forget`]. `CommitNotFound` if `id` is not stored,
+    /// `InvalidFormat` for a corrupted repository.
     pub fn load(&self, id: CommitId) -> Result<Snapshot> {
         loop {
             if let Some((s, v)) = self.lookup(id) {

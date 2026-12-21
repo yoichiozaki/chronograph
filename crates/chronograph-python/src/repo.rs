@@ -200,9 +200,11 @@ impl PyRepository {
         Ok(py.detach(move || repo.store(&snap)).py()?.to_string())
     }
 
-    /// The version ``commit_id`` as a Snapshot. Every commit object is verified against its ID
-    /// (SnapshotFormatError for a corrupted repository); CommitNotFoundError if it is not
-    /// stored.
+    /// The version ``commit_id`` as a Snapshot. Every commit object read is verified against its
+    /// ID (SnapshotFormatError for a corrupted repository); CommitNotFoundError if it is not
+    /// stored. Versions this handle remembers (stored or loaded through it) come from memory,
+    /// and a history is read only back to the newest remembered version: to check what is on
+    /// disk, load through a fresh handle or after ``forget()``.
     fn load(&self, py: Python<'_>, commit_id: &str) -> PyResult<PySnapshot> {
         let (repo, id) = (&self.inner, parse_id(commit_id)?);
         let inner = py.detach(move || repo.load(id)).py()?;

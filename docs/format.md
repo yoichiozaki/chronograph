@@ -180,11 +180,13 @@ a *string* is a varint byte length followed by UTF-8 bytes.
 The **commit ID** is the SHA-256 of the object. Because a change commit's object contains its
 parent's ID, the ID covers the whole history, and because the changes are net and sorted, it does
 not depend on the order of the edits inside a commit. `Repository.load` rejects
-(`SnapshotFormatError`) an object whose SHA-256 is not its file name, any violation of the encoding
-above (unknown magic, format, kind or presence byte, truncation, trailing bytes, invalid UTF-8 or
-values), a root whose content does not reproduce its message, timestamp and ID, and a change that
-does not apply to its parent or does not reproduce its ID. A ref file that does not hold a commit
-ID is reported the same way.
+(`SnapshotFormatError`) an object it reads whose SHA-256 is not its file name, any violation of
+the encoding above (unknown magic, format, kind or presence byte, truncation, trailing bytes,
+invalid UTF-8 or values), a root whose content does not reproduce its message, timestamp and ID,
+and a change that does not apply to its parent or does not reproduce its ID. It reads only the
+objects of commits its handle does not remember already (see
+[semantics](semantics.md#repositories)); a fresh handle reads the whole history. A ref file that
+does not hold a commit ID is reported the same way.
 
 ### Replication protocol
 

@@ -951,6 +951,11 @@ class Failures(RepoTest):
         victim.write_bytes(bytes(data))
         with self.assertRaises(cg.SnapshotFormatError):
             cg.Repository(repo.path).load(tip.commit_id)
+        # The handle that stored the history returns it from memory until it forgets it.
+        self.assertEqual(repo.load(tip.commit_id).commit_id, tip.commit_id)
+        repo.forget()
+        with self.assertRaises(cg.SnapshotFormatError):
+            repo.load(tip.commit_id)
         repo.update_ref("main", tip.commit_id, expected=None)
         (repo.path / "refs" / "main").write_text("not a commit id\n")
         with self.assertRaises(cg.SnapshotFormatError):

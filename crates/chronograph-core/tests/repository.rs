@@ -758,6 +758,58 @@ fn parent_and_nested_refs_race_without_spurious_failures() {
 }
 
 #[test]
+fn loads_read_only_what_the_handle_does_not_remember() {
+    let tmp = TempDir::new("warm");
+    let repo = Repository::init(tmp.path("r")).unwrap();
+    let versions = history(12, 4);
+    let tip = versions.last().unwrap().commit_id();
+    repo.store(versions.last().unwrap()).unwrap();
+    let object = |id: CommitId| {
+        let hex = id.to_string();
+        tmp.path("r")
+            .join("objects")
+            .join(&hex[..2])
+            .join(&hex[2..])
+    };
+    // Damage the tip's object and an ancestor's after storing them through `repo`.
+    let middle = versions[1].commit_id();
+    for id in [tip, middle] {
+        let mut bytes = std::fs::read(object(id)).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        std::fs::write(object(id), bytes).unwrap();
+    }
+    // The handle that stored them returns both from memory, without reading the disk.
+    assert_eq!(repo.load(tip).unwrap().commit_id(), tip);
+    assert_eq!(repo.load(middle).unwrap().commit_id(), middle);
+    // A fresh handle, and the same handle after forget(), read the objects and see the damage.
+    for handle in [Repository::open(tmp.path("r")).unwrap(), {
+        repo.forget();
+        repo
+    }] {
+        for id in [tip, middle] {
+            assert!(
+                matches!(handle.load(id), Err(Error::InvalidFormat(ref m)) if m.contains("corrupted")),
+                "{id}"
+            );
+        }
+        // Unharmed versions still load.
+        let first = versions[0].commit_id();
+        assert_eq!(handle.load(first).unwrap().commit_id(), first);
+    }
+    // A missing object is likewise noticed only by a handle that reads it.
+    let fresh = Repository::open(tmp.path("r")).unwrap();
+    let root = versions[0].commit_id();
+    assert_eq!(fresh.load(root).unwrap().commit_id(), root);
+    std::fs::remove_file(object(root)).unwrap();
+    assert_eq!(fresh.load(root).unwrap().commit_id(), root);
+    assert!(matches!(
+        Repository::open(tmp.path("r")).unwrap().load(root),
+        Err(Error::CommitNotFound(_))
+    ));
+}
+
+#[test]
 fn head_is_the_clean_workspace_version() {
     let mut g = Graph::directed();
     assert!(g.head().is_none());

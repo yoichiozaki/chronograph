@@ -529,11 +529,15 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   [layout and object encoding](format.md#repositories) are documented.
 - `store(snapshot)` writes every commit of the snapshot's history that the repository lacks,
   ancestors first, each as an immutable object file named by its commit ID, and returns the commit
-  ID. `load(commit_id)` reads a version back, checking every object against its ID and every
-  rebuilt commit against its object (`SnapshotFormatError` for corrupted data,
-  `CommitNotFoundError` for a missing commit). `log(commit_id)` lists the commits of a history,
-  oldest first; `is_ancestor(a, b)` compares two stored commits. Objects are never modified or
-  deleted.
+  ID. `load(commit_id)` reads a version back, checking every object it reads against its ID and
+  every rebuilt commit against its object (`SnapshotFormatError` for corrupted data,
+  `CommitNotFoundError` for a missing commit). It reads only what the handle does not remember
+  (see below): a version stored or loaded through the handle is returned from memory, and a
+  history is read back only to the newest remembered version, so `store(s)` followed by
+  `load(s.commit_id)` on one handle is no read-back check; load through a fresh handle (or after
+  `forget()`) to check what is on disk. `log(commit_id)` reads and checks every object of a
+  history, oldest first; `is_ancestor(a, b)` compares two stored commits. Objects are never
+  modified or deleted.
 - A handle remembers the versions it stored or loaded and keeps **one lineage per history**:
   loading a version that shares a stored commit with a remembered one continues the remembered
   lineage (newer commits are rebuilt on it), so versions loaded through one handle can be
