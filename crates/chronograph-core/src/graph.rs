@@ -1427,7 +1427,7 @@ impl Graph {
     /// every `(node, key)` pair may appear once (`DuplicateAttribute`), and no value may be
     /// [`Value::Null`] or nest deeper than [`crate::MAX_VALUE_DEPTH`] (`InvalidArgument`);
     /// otherwise nothing changes. The first error in input order is reported. Setting an
-    /// attribute to its current value is a net-zero edit.
+    /// attribute to its current value is a net-zero edit that keeps the stored map shared.
     pub fn set_node_attrs<I, S, K>(&mut self, items: I) -> Result<()>
     where
         I: IntoIterator<Item = (S, K, Value)>,
@@ -1451,10 +1451,15 @@ impl Graph {
         }
         drop(seen);
         for (h, sets) in plan {
-            let mut map = self
-                .state
-                .node_attr_map(h)
-                .map_or_else(Attrs::new, |m| (**m).clone());
+            let current = self.state.node_attr_map(h).cloned();
+            if holds_all(current.as_deref(), &sets) {
+                // Same values: a net-zero edit that keeps the stored map shared.
+                for (key, value) in sets {
+                    self.note_node_attr(h, key, Some(value.clone()), Some(value));
+                }
+                continue;
+            }
+            let mut map = current.map_or_else(Attrs::new, |m| (*m).clone());
             for (key, value) in sets {
                 let before = map.insert(key.clone(), value.clone());
                 self.note_node_attr(h, key, before, Some(value));
@@ -1561,10 +1566,16 @@ impl Graph {
         for group in plan.chunk_by(|a, b| a.0.0 == b.0.0) {
             let mut maps = Vec::with_capacity(group.len());
             for (edge, sets) in group {
-                let mut map = self
-                    .state
-                    .edge_attr_map(*edge)
-                    .map_or_else(Attrs::new, |m| (**m).clone());
+                let current = self.state.edge_attr_map(*edge).cloned();
+                if holds_all(current.as_deref(), sets) {
+                    // Same values: a net-zero edit that keeps the stored map shared.
+                    for (key, value) in sets {
+                        let value = Some(value.clone());
+                        self.note_edge_attr(*edge, key.clone(), value.clone(), value);
+                    }
+                    continue;
+                }
+                let mut map = current.map_or_else(Attrs::new, |m| (*m).clone());
                 for (key, value) in sets {
                     let before = map.insert(key.clone(), value.clone());
                     self.note_edge_attr(*edge, key.clone(), before, Some(value.clone()));
@@ -1868,6 +1879,12 @@ fn restore(map: &mut Attrs, key: &Arc<str>, value: &Option<Value>) {
             map.remove(key);
         }
     }
+}
+
+/// Whether `map` already holds every assignment of `sets` (exact value equality).
+fn holds_all(map: Option<&Attrs>, sets: &[AttrWrite]) -> bool {
+    sets.iter()
+        .all(|(key, value)| map.and_then(|m| m.get(key)) == Some(value))
 }
 
 impl Snapshot {
