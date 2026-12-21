@@ -137,6 +137,46 @@ every single-bit flip of sample encodings of both versions, crafted adversarial 
 The checksum detects accidental corruption, not tampering: it is not a cryptographic signature.
 Authenticate data from untrusted sources separately (for example with an HMAC over the bytes).
 
+## Repositories
+
+A `Repository` (see [semantics](semantics.md#repositories)) is a directory:
+
+```text
+CHRONOGRAPH-REPOSITORY      the text "chronograph repository, format 1" and a newline
+objects/ab/cdef…            one commit object per file, named by its commit ID in hex
+                            (the first two digits name the subdirectory)
+refs/<name>                 a ref: its commit ID in hex and a newline (nested names are
+                            subdirectories, for example refs/feature/x)
+refs/<name>.lock            exists only while a writer updates the ref
+```
+
+Every file is written to a temporary file in the same directory (a name starting with `.` and
+ending with `.tmp`, never a valid object or ref name), synced and renamed into place. Object files
+never change once written; a writer that finds an object already present keeps it.
+
+A **commit object** encodes one commit. Varints and zigzag encoding are as in the snapshot format;
+a *string* is a varint byte length followed by UTF-8 bytes.
+
+| Field | Encoding |
+|---|---|
+| magic | 8 bytes, ASCII `CHRCOMIT` |
+| format | `u16` little-endian, `1` |
+| kind | 1 byte: `0` root commit, `1` change commit |
+| parent (change commits) | the parent's 32-byte commit ID |
+| message | string |
+| timestamp | 1 byte `0` (none), or `1` followed by the zigzag-encoded timestamp |
+| root payload | varint length, then the [snapshot encoding](#layout) of the root version (`to_bytes`) |
+| change payload | the commit's net changes in seven sections, each a varint count followed by its entries in diff order (sorted as by `diff`): added nodes (string), removed nodes (string), added edges and removed edges (`u`, `v` as strings, then the weight as a varint), weight changes (`u`, `v`, old weight, new weight), node-attribute changes (node, key, old, new) and edge-attribute changes (`u`, `v`, key, old, new); an old or new attribute value is `0` (not set) or `1` followed by the value as in the snapshot format |
+
+The **commit ID** is the SHA-256 of the object. Because a change commit's object contains its
+parent's ID, the ID covers the whole history, and because the changes are net and sorted, it does
+not depend on the order of the edits inside a commit. `Repository.load` rejects
+(`SnapshotFormatError`) an object whose SHA-256 is not its file name, any violation of the encoding
+above (unknown magic, format, kind or presence byte, truncation, trailing bytes, invalid UTF-8 or
+values), a root whose content does not reproduce its message, timestamp and ID, and a change that
+does not apply to its parent or does not reproduce its ID. A ref file that does not hold a commit
+ID is reported the same way.
+
 ## Content digest
 
 `Snapshot.content_digest()` (Rust: `Snapshot::content_digest` / `content_digest_hex`) is the

@@ -265,4 +265,37 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     version (so `as_of` sees it from that time on), which also makes the root correctable.
     Rejected: mutating stored deltas in place (breaks every existing snapshot and index) and
     silently dropping conflicting replays.
+49. **Content-addressed commit IDs over whole histories.** A commit's ID is the SHA-256 of a
+    canonical object holding its parent's ID, message, timestamp and net changes (the root holds
+    its snapshot encoding), as in Git's object model. IDs are therefore equal for equal histories
+    in every process, verify themselves on load (corruption and truncation cannot go unnoticed)
+    and make deduplication and replication a matter of comparing names. Version IDs stay the
+    cheap in-process identity; commit IDs are computed on demand and cached. Rejected: random
+    UUIDs (no verification, no deduplication) and hashing content only (different histories with
+    equal content must stay distinct).
+50. **Repositories are files with compare-and-swap refs.** Objects are immutable files written
+    ancestors first with temp-file, sync and rename; a ref is one small file changed only under an
+    exclusively created lock file after checking its expected value. This needs no server, works
+    across threads, processes and anything that shares a file system, makes every ref update
+    linearizable and leaves only whole files after a crash. A stale lock (crashed writer) is
+    reported with the lock's path instead of being broken automatically, because breaking a live
+    writer's lock would lose its update. Rejected: an embedded database (a heavy dependency for a
+    key-value store of immutable blobs) and OS advisory locks (`flock` semantics differ between
+    platforms and network file systems).
+51. **Two concurrency contracts: replay and serializable update.** `publish` keeps the
+    merge-like contract of branches: a writer that lost the race replays its commits on the new
+    tip with the three-way rule (like `git pull --rebase`), so disjoint changes combine and
+    contradictions surface as `ReplayConflict`. Read-modify-write needs more (two increments of
+    the same counter would agree and collapse), so `update` re-runs the caller's function on the
+    new tip until its compare-and-swap succeeds — optimistic concurrency control, serializable
+    per ref. Rejected: only one of the two (either lost increments or no automatic combination of
+    independent edits) and pessimistic locks held across user code (deadlocks and stalls after
+    crashes).
+52. **Replication is fast-forward only.** `push`, `pull` and `clone_to` copy missing objects and
+    move a ref only to a descendant of its current commit; divergence is resolved explicitly by a
+    merge into the remote tip or a rebase onto it, then pushed again. A merge commit keeps a single
+    parent (`ours`) as everywhere else in Chronograph, so the merged result is a fast-forward
+    exactly when `ours` is the remote tip. Rejected: implicit merges during push (conflicts would
+    surface on the remote side) and multi-parent commits (every history walk, `as_of` and index
+    move relies on a single parent chain).
 

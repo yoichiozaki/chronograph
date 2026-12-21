@@ -8,8 +8,10 @@ use crate::merge::Conflict;
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 /// Broad error classes. Bindings map them to host exceptions
-/// (`InvalidValue` → `ValueError`, `NotFound` → `KeyError`, `Overflow` → `OverflowError`).
+/// (`InvalidValue` → `ValueError`, `NotFound` → `KeyError`, `Overflow` → `OverflowError`,
+/// `Io` → `OSError`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum ErrorKind {
     /// Invalid argument, duplicate entity or invalid version relationship.
     InvalidValue,
@@ -17,6 +19,8 @@ pub enum ErrorKind {
     NotFound,
     /// A numeric limit would be exceeded.
     Overflow,
+    /// A repository file could not be read or written, or is locked.
+    Io,
 }
 
 /// Every failing operation returns one of these and leaves all graphs, snapshots, pending
@@ -117,6 +121,38 @@ pub enum Error {
         /// Its conflicts.
         conflicts: Vec<Conflict>,
     },
+    /// A repository file or directory could not be read or written.
+    Io {
+        /// The file or directory.
+        path: String,
+        /// The operating system's description of the failure.
+        message: String,
+    },
+    /// No commit object with this ID is stored in the repository.
+    CommitNotFound(String),
+    /// The repository has no ref with this name.
+    RefNotFound(String),
+    /// A ref did not hold the expected commit (the compare-and-swap failed): another writer
+    /// moved it. `None` means no ref.
+    RefConflict {
+        /// The ref name.
+        name: String,
+        /// The commit the caller expected.
+        expected: Option<String>,
+        /// The commit found.
+        actual: Option<String>,
+    },
+    /// Moving a ref would drop commits: the new commit does not descend from the current one.
+    NotFastForward {
+        /// The ref name.
+        name: String,
+        /// The commit the ref holds.
+        current: String,
+        /// The commit that does not descend from it.
+        new: String,
+    },
+    /// A lock file (the path) is held by another writer, or was left behind by one that stopped.
+    Locked(String),
 }
 
 /// The node or edge an attribute error refers to (edges as given by the caller).
@@ -147,10 +183,13 @@ impl Error {
     /// Classification used by bindings.
     pub fn kind(&self) -> ErrorKind {
         match self {
-            Error::NodeNotFound(_) | Error::EdgeNotFound(..) | Error::AttributeNotFound { .. } => {
-                ErrorKind::NotFound
-            }
+            Error::NodeNotFound(_)
+            | Error::EdgeNotFound(..)
+            | Error::AttributeNotFound { .. }
+            | Error::CommitNotFound(_)
+            | Error::RefNotFound(_) => ErrorKind::NotFound,
             Error::Overflow(_) | Error::CapacityExceeded => ErrorKind::Overflow,
+            Error::Io { .. } | Error::Locked(_) => ErrorKind::Io,
             _ => ErrorKind::InvalidValue,
         }
     }
@@ -246,6 +285,31 @@ impl fmt::Display for Error {
                 )?;
                 write_conflicts(f, conflicts)
             }
+            Error::Io { path, message } => write!(f, "{path}: {message}"),
+            Error::CommitNotFound(id) => write!(f, "commit {id} is not in the repository"),
+            Error::RefNotFound(name) => write!(f, "the repository has no ref named {name:?}"),
+            Error::RefConflict {
+                name,
+                expected,
+                actual,
+            } => {
+                let show = |c: &Option<String>| c.clone().unwrap_or_else(|| "no commit".into());
+                write!(
+                    f,
+                    "ref {name:?} holds {} instead of {} (another writer moved it)",
+                    show(actual),
+                    show(expected)
+                )
+            }
+            Error::NotFastForward { name, current, new } => write!(
+                f,
+                "ref {name:?} holds {current}, from which {new} does not descend (not a \
+                 fast-forward)"
+            ),
+            Error::Locked(path) => write!(
+                f,
+                "{path} is locked by another writer; if none is running, delete the lock file"
+            ),
         }
     }
 }

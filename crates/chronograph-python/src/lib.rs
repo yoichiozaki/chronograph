@@ -17,6 +17,7 @@ use pyo3::types::{PyBool, PyBytes, PyDict, PyInt, PyIterator, PyList, PyString, 
 
 mod algorithms;
 mod attrs;
+mod repo;
 
 use attrs::{
     Slot, Target, attrs_to_dict, check_key, extract_attrs, extract_nested, option_to_py, to_value,
@@ -49,6 +50,12 @@ mod exc {
     pyo3::import_exception!(chronograph._errors, ConvergenceError);
     pyo3::import_exception!(chronograph._errors, NegativeCycleError);
     pyo3::import_exception!(chronograph._errors, ReplayConflictError);
+    pyo3::import_exception!(chronograph._errors, RepositoryError);
+    pyo3::import_exception!(chronograph._errors, RepositoryLockedError);
+    pyo3::import_exception!(chronograph._errors, CommitNotFoundError);
+    pyo3::import_exception!(chronograph._errors, RefNotFoundError);
+    pyo3::import_exception!(chronograph._errors, RefConflictError);
+    pyo3::import_exception!(chronograph._errors, NotFastForwardError);
 }
 
 fn to_py_err(e: core::Error) -> PyErr {
@@ -89,9 +96,22 @@ fn to_py_err(e: core::Error) -> PyErr {
             let details: Vec<ConflictTuple> = conflicts.into_iter().map(conflict_tuple).collect();
             exc::ReplayConflictError::new_err((msg, details, version))
         }
+        E::Io { .. } => exc::RepositoryError::new_err((msg,)),
+        E::Locked(_) => exc::RepositoryLockedError::new_err((msg,)),
+        E::CommitNotFound(id) => exc::CommitNotFoundError::new_err((msg, id)),
+        E::RefNotFound(name) => exc::RefNotFoundError::new_err((msg, name)),
+        E::RefConflict {
+            name,
+            expected,
+            actual,
+        } => exc::RefConflictError::new_err((msg, name, expected, actual)),
+        E::NotFastForward { name, current, new } => {
+            exc::NotFastForwardError::new_err((msg, name, current, new))
+        }
         other => match other.kind() {
             core::ErrorKind::NotFound => exc::NotFoundError::new_err((msg,)),
             core::ErrorKind::Overflow => exc::LimitExceededError::new_err((msg,)),
+            core::ErrorKind::Io => exc::RepositoryError::new_err((msg,)),
             _ => exc::InvalidValueError::new_err((msg,)),
         },
     }
@@ -822,6 +842,14 @@ impl PySnapshot {
     #[getter]
     fn timestamp(&self) -> Option<i64> {
         self.inner.timestamp()
+    }
+
+    /// Content-addressed ID of this version and its whole history (64 hex digits): equal in
+    /// every process for equal histories; the ID under which a Repository stores it.
+    #[getter]
+    fn commit_id(&self, py: Python<'_>) -> String {
+        let snap = self.inner.clone();
+        py.detach(move || snap.commit_id().to_string())
     }
 
     /// The parent version as a Snapshot, rebuilt by undoing this commit, or None for a root.
@@ -2766,6 +2794,10 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTriangles>()?;
     m.add_class::<PyCoreNumbers>()?;
     m.add_class::<PyMaxFlow>()?;
+    m.add_class::<repo::PyRepository>()?;
+    m.add_class::<repo::PyTransaction>()?;
+    m.add_class::<repo::PyCommitInfo>()?;
+    m.add_function(wrap_pyfunction!(repo::_open_repository, m)?)?;
     m.add_function(wrap_pyfunction!(diff, m)?)?;
     m.add_function(wrap_pyfunction!(common_ancestor, m)?)?;
     m.add_function(wrap_pyfunction!(diff_since_common_ancestor, m)?)?;

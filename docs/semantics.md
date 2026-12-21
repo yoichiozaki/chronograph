@@ -444,6 +444,70 @@ graphs in the test suite).
   `copy.copy` and `copy.deepcopy` of snapshots, indexes and diffs return the same object
   (they are immutable). `Graph`, `Paths` and `Components` cannot be pickled.
 
+## Repositories
+
+A `Repository` keeps whole version histories on disk, shared by threads, processes and machines.
+
+- `Snapshot.commit_id` is the content-addressed ID (SHA-256, 64 lowercase hex digits) of a
+  version **and its whole history**: the root content and every commit's message, timestamp and
+  changes. Equal histories have equal commit IDs in every process and on every platform; any
+  difference anywhere in the history changes the ID. Version IDs stay process-local. A merge
+  commit's only parent is `ours`: its ID covers the merged changes, not the history of `theirs`.
+- `Repository.init(path)` creates a repository (or opens the one at `path`); `Repository(path)`
+  opens an existing one (`RepositoryError`, an `OSError`, if `path` is not a repository). The
+  [layout and object encoding](format.md#repositories) are documented.
+- `store(snapshot)` writes every commit of the snapshot's history that the repository lacks,
+  ancestors first, each as an immutable object file named by its commit ID, and returns the commit
+  ID. `load(commit_id)` reads a version back, checking every object against its ID and every
+  rebuilt commit against its object (`SnapshotFormatError` for corrupted data,
+  `CommitNotFoundError` for a missing commit). `log(commit_id)` lists the commits of a history,
+  oldest first; `is_ancestor(a, b)` compares two stored commits. Objects are never modified or
+  deleted.
+- A handle remembers the versions it stored or loaded: loading a version whose history contains a
+  remembered one continues that lineage, so versions loaded through one handle can be diffed,
+  merged and rebased with each other and with the snapshots stored through it. Other handles and
+  processes build their own lineages. `forget()` drops the memory.
+- **Refs** are named pointers to commits: `/`-separated parts of ASCII letters, digits, `-`, `_`
+  and `.`, not starting or ending with `.`, not ending with `.lock`, not a Windows device name, at
+  most 200 bytes. A ref and a ref nested below it (`a` and `a/b`) cannot coexist, and on
+  case-insensitive file systems names that differ only in case denote the same ref.
+- `update_ref(name, commit_id, *, expected)` is a **compare-and-swap**: under the ref's lock file
+  (`<name>.lock`, created exclusively) it checks that the ref holds `expected` (`None`: no ref) and
+  replaces it atomically (`commit_id=None` deletes the ref); otherwise it raises
+  `RefConflictError` (`.expected`, `.actual`) and changes nothing. Waiting longer than
+  `lock_timeout` seconds (default 10) for another writer raises `RepositoryLockedError` (also a
+  `TimeoutError`); a lock file left by a crashed process must be deleted by hand. Reading refs and
+  objects takes no lock.
+- `publish(name, snapshot, *, base)` stores the snapshot and moves the ref from `base` (the commit
+  the snapshot was built from) to it. If another writer moved the ref first, the commits made on
+  `snapshot` since its common ancestor with the new tip are replayed on the tip (`rebase`, so the
+  three-way rule applies) and the update is retried: disjoint changes combine, identical changes
+  agree, conflicting changes raise `ReplayConflictError`, and no update is lost.
+- `update(name, edit)` is a **serializable** read-modify-write: `edit(tip)` returns the next
+  version built from the tip (`None` if the ref does not exist; returning the tip itself writes
+  nothing), and if the ref moved meanwhile `edit` runs again on the new tip. Every update sees all
+  earlier ones, so counters and checks across the whole graph are safe; with `publish`, two
+  concurrent increments of the same value would agree and collapse into one.
+- `transaction(name, *, message="", timestamp=None, directed=None)` is a context manager around
+  `publish`: the block edits a workspace branched from the tip (a new lineage if the ref does not
+  exist), which is committed and published on a normal exit. Nothing is written if nothing changed
+  or if the block raises.
+- `publish` and `update` retry up to 1000 times when they keep losing races, then raise the last
+  `RefConflictError`. Every ref update is atomic and linearizable; any number of threads, handles
+  and processes may use one repository at once.
+- **Replication** between repositories (directories on local, shared or network file systems;
+  there is no network protocol): `push(remote, name)` copies the objects the remote lacks and
+  fast-forwards the remote ref; `fetch(remote, name)` copies without moving local refs and returns
+  the remote commit ID; `pull(remote, name)` fetches and fast-forwards the local ref;
+  `clone_to(path)` copies every ref. A move that is not a fast-forward raises
+  `NotFastForwardError` (`.current`, `.new`): load the fetched tip, then `merge(remote_tip, local)`
+  (which descends from the remote tip) or `rebase(local, remote_tip)`, publish and push again.
+- Durability: objects and refs are written to a temporary file, synced and renamed into place (on
+  POSIX the directory is synced too), and objects are written ancestors first, so a crash leaves
+  whole files and every stored commit's history present. The guarantees rely on exclusive file
+  creation and atomic rename, which local file systems provide.
+- Repositories pickle by path and lock timeout.
+
 ## Interoperability
 
 - `from_edges(edges, *, directed=True, nodes=(), default_weight=1, message="")` builds the root of
@@ -483,9 +547,15 @@ built-in exception in parentheses, so code written against the built-ins keeps w
 | Operation for the other graph kind | `RequiresUndirected`, `RequiresDirected` | `GraphKindError` (`ValueError`) |
 | Directed cycle in `topological_sort` | `NotAcyclic { cycle }` | `NotAcyclicError` (`ValueError`; `.cycle`) |
 | Cycle of negative cost under real-valued costs | `NegativeCycle(cycle)` | `NegativeCycleError` (`ValueError`; `.cycle`) |
-| Invalid serialized data | `InvalidFormat` | `SnapshotFormatError` (`ValueError`) |
+| Invalid serialized data, corrupted repository object or ref | `InvalidFormat` | `SnapshotFormatError` (`ValueError`) |
 | Conflicting change set or merge | `MergeConflict(conflicts)` | `MergeConflictError` (`ValueError`; `.conflicts`) |
 | Commit that does not apply during `rebase` or `amend` | `ReplayConflict { version, conflicts }` | `ReplayConflictError` (`MergeConflictError`; `.version_id`, `.conflicts`) |
+| Path that is not a repository, file-system failure | `Io { path, message }` | `RepositoryError` (`OSError`) |
+| Ref lock held longer than `lock_timeout` | `Locked(path)` | `RepositoryLockedError` (`RepositoryError`, `TimeoutError`) |
+| Commit not in the repository | `CommitNotFound(id)` | `CommitNotFoundError` (`KeyError`; `.commit_id`) |
+| Ref that does not exist | `RefNotFound(name)` | `RefNotFoundError` (`KeyError`; `.name`) |
+| Ref compare-and-swap failed | `RefConflict { name, expected, actual }` | `RefConflictError` (`ValueError`; `.name`, `.expected`, `.actual`) |
+| `push`, `pull` or `clone_to` that is not a fast-forward | `NotFastForward { name, current, new }` | `NotFastForwardError` (`ValueError`; `.name`, `.current`, `.new`) |
 | Unknown `policy` / `direction` value | (enums) | `InvalidValueError` (`ValueError`) |
 | Algorithm-library measure on a disconnected graph | `NotConnected` | `NotConnectedError` (`InvalidValueError`, `ValueError`) |
 | Iteration without convergence | `NoConvergence(iterations)` | `ConvergenceError` (`RuntimeError`; `.iterations`) |
@@ -504,7 +574,10 @@ not-found and invalid-value classes. Exceptions pickle and keep their details in
   but the input iterable is consumed before it is taken. For parallel edits, give each thread its
   own `branch()` and combine the results with `merge`.
 - Long native operations (traversals, index builds and updates, diffs, batch edits, merges,
-  serialization) run with the interpreter detached, after taking owned references to their data.
+  serialization, repository file-system work) run with the interpreter detached, after taking
+  owned references to their data.
+- A `Repository` handle can be shared by threads; several handles and processes can use one
+  repository at once (see [Repositories](#repositories)).
 - On free-threaded CPython (3.14t, 3.15t) the extension runs without the GIL; the guarantees above
   are unchanged and tested under contention.
 - The [algorithm library](library.md)'s closeness, harmonic and betweenness centralities (and the
@@ -541,5 +614,6 @@ serialization never stores it.
 ## Limits
 
 - At most 2³² − 1 distinct node IDs per lineage; distances below 2⁹⁶ (always true for valid inputs).
-- Version IDs are process-local; persistence covers snapshot content only. No multi-process
-  sharing of live objects.
+- Version IDs are process-local; commit IDs (`Snapshot.commit_id`) are stable everywhere. Live
+  objects are not shared between processes; processes share histories through a
+  [repository](#repositories).

@@ -1,0 +1,641 @@
+"""Black-box tests of durable repositories in the installed package: content-addressed commit
+IDs, store/load across handles and processes, compare-and-swap refs, publish, serializable
+updates, transactions, replication, corruption detection and errors."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import pathlib
+import pickle
+import random
+import struct
+import subprocess
+import sys
+import tempfile
+import textwrap
+import threading
+import unittest
+
+import chronograph as cg
+
+
+def history(seed: int, commits: int = 25) -> list[cg.Snapshot]:
+    """A random linear history with attributes and occasional timestamps."""
+    rng = random.Random(seed)
+    g = cg.Graph(directed=seed % 2 == 0)
+    ids = ["a", "b", "c", "d", "e"]
+    out = []
+    clock = 0
+    for i in range(commits):
+        for _ in range(1 + rng.randrange(4)):
+            u, v = rng.choice(ids), rng.choice(ids)
+            op = rng.randrange(6)
+            try:
+                if op == 0:
+                    g.add_node(u, {"n": rng.randrange(3)})
+                elif op == 1:
+                    g.remove_node(u)
+                elif op == 2:
+                    g.add_edge(u, v, rng.randrange(1, 5), {"tag": rng.choice(["x", "y"])})
+                elif op == 3:
+                    g.remove_edge(u, v)
+                elif op == 4:
+                    g.set_node_attr(u, "n", [rng.random(), None, {"k": "v"}])
+                else:
+                    g.set_weight(u, v, rng.randrange(9))
+            except (KeyError, ValueError):
+                pass
+        if rng.random() < 0.5:
+            clock += rng.randrange(3)
+            out.append(g.commit(f"c{i}", timestamp=clock))
+        else:
+            out.append(g.commit(f"c{i}"))
+    return out
+
+
+def same_content(a: cg.Snapshot, b: cg.Snapshot) -> bool:
+    return (
+        a.content_digest() == b.content_digest()
+        and a.message == b.message
+        and a.timestamp == b.timestamp
+        and a.commit_id == b.commit_id
+    )
+
+
+def counter(snapshot: cg.Snapshot) -> int:
+    value = snapshot.node_attr("counter", "value", 0)
+    assert isinstance(value, int)
+    return value
+
+
+def increment(tip: cg.Snapshot | None) -> cg.Snapshot:
+    assert tip is not None
+    g = tip.branch()
+    g.set_node_attr("counter", "value", counter(tip) + 1)
+    return g.commit("increment")
+
+
+def varint(n: int) -> bytes:
+    out = bytearray()
+    while True:
+        byte = n & 0x7F
+        n >>= 7
+        if n:
+            out.append(byte | 0x80)
+        else:
+            out.append(byte)
+            return bytes(out)
+
+
+def zigzag(n: int) -> int:
+    return 2 * n if n >= 0 else -2 * n - 1
+
+
+def text(s: str) -> bytes:
+    data = s.encode("utf-8")
+    return varint(len(data)) + data
+
+
+def value(v: object) -> bytes:
+    """An attribute value as documented in docs/format.md."""
+    if v is None:
+        return b"\x00"
+    if v is False:
+        return b"\x01"
+    if v is True:
+        return b"\x02"
+    if isinstance(v, int):
+        return b"\x03" + varint(zigzag(v))
+    if isinstance(v, float):
+        return b"\x04" + struct.pack("<d", v)
+    if isinstance(v, str):
+        return b"\x05" + text(v)
+    if isinstance(v, list):
+        return b"\x06" + varint(len(v)) + b"".join(value(x) for x in v)
+    assert isinstance(v, dict)
+    items = sorted(v.items(), key=lambda kv: kv[0].encode("utf-8"))
+    return b"\x07" + varint(len(items)) + b"".join(text(k) + value(x) for k, x in items)
+
+
+def option(v: object) -> bytes:
+    return b"\x00" if v is None else b"\x01" + value(v)
+
+
+def commit_object(s: cg.Snapshot) -> bytes:
+    """The commit object of ``s``, encoded independently from the documentation."""
+    parent = s.parent()
+    out = b"CHRCOMIT" + struct.pack("<H", 1)
+    out += b"\x00" if parent is None else b"\x01" + bytes.fromhex(parent.commit_id)
+    out += text(s.message)
+    out += b"\x00" if s.timestamp is None else b"\x01" + varint(zigzag(s.timestamp))
+    if parent is None:
+        data = s.to_bytes()
+        return out + varint(len(data)) + data
+    d = cg.diff(parent, s)
+    for nodes in (d.added_nodes, d.removed_nodes):
+        out += varint(len(nodes)) + b"".join(text(n) for n in nodes)
+    for edges in (d.added_edges, d.removed_edges):
+        out += varint(len(edges)) + b"".join(text(u) + text(v) + varint(w) for u, v, w in edges)
+    out += varint(len(d.weight_changes))
+    out += b"".join(text(u) + text(v) + varint(a) + varint(b) for u, v, a, b in d.weight_changes)
+    out += varint(len(d.node_attr_changes))
+    out += b"".join(text(n) + text(k) + option(a) + option(b) for n, k, a, b in d.node_attr_changes)
+    out += varint(len(d.edge_attr_changes))
+    out += b"".join(text(u) + text(v) + text(k) + option(a) + option(b) for u, v, k, a, b in d.edge_attr_changes)
+    return out
+
+
+class RepoTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._dir = tempfile.TemporaryDirectory(prefix="chronograph-repo-")
+        self.addCleanup(self._dir.cleanup)
+        self.root = pathlib.Path(self._dir.name)
+
+    def repo(self, name: str = "repo", **kwargs: float) -> cg.Repository:
+        return cg.Repository.init(self.root / name, **kwargs)
+
+
+class CommitIds(RepoTest):
+    def test_commit_ids_identify_whole_histories(self) -> None:
+        for seed in range(6):
+            with self.subTest(seed=seed):
+                a, b = history(seed), history(seed)
+                self.assertEqual([s.commit_id for s in a], [s.commit_id for s in b])
+                self.assertEqual(len({s.commit_id for s in a}), len(a))
+                for s in a:
+                    self.assertRegex(s.commit_id, r"^[0-9a-f]{64}$")
+        g = cg.Graph()
+        g.add_node("x")
+        one = g.commit("m")
+        g2 = cg.Graph()
+        g2.add_node("x")
+        self.assertNotEqual(one.commit_id, g2.commit("other message").commit_id)
+        g3 = cg.Graph()
+        g3.add_node("x")
+        self.assertNotEqual(one.commit_id, g3.commit("m", timestamp=1).commit_id)
+        # The order of edits inside a commit does not matter; only the net changes do.
+        x, y = cg.Graph(), cg.Graph()
+        x.add_nodes(["a", "b"])
+        y.add_node("b")
+        y.add_node("a")
+        self.assertEqual(x.commit("r").commit_id, y.commit("r").commit_id)
+        x.add_edge("a", "b", 2, {"k": 1})
+        x.add_node("tmp")
+        y.add_edge("a", "b", 5)
+        y.set_weight("a", "b", 2)
+        y.set_edge_attr("a", "b", "k", 1)
+        x.remove_node("tmp")
+        self.assertEqual(x.commit("e").commit_id, y.commit("e").commit_id)
+
+    def test_commit_ids_follow_the_documented_object_format(self) -> None:
+        repo = self.repo()
+        for seed in range(8):
+            versions = history(seed)
+            repo.store(versions[-1])
+            for s in versions:
+                with self.subTest(seed=seed, message=s.message):
+                    data = commit_object(s)
+                    self.assertEqual(hashlib.sha256(data).hexdigest(), s.commit_id)
+                    stored = repo.path / "objects" / s.commit_id[:2] / s.commit_id[2:]
+                    self.assertEqual(stored.read_bytes(), data)
+
+    def test_commit_ids_are_equal_in_another_process(self) -> None:
+        script = textwrap.dedent(
+            """
+            import sys
+            sys.path[:0] = sys.argv[2:]
+            from test_repository import history
+            print(history(int(sys.argv[1]))[-1].commit_id)
+            """
+        )
+        here = str(pathlib.Path(__file__).resolve().parent)
+        out = subprocess.run(
+            [sys.executable, "-c", script, "3", here], capture_output=True, text=True, check=True
+        ).stdout.strip()
+        self.assertEqual(out, history(3)[-1].commit_id)
+
+
+class StoreAndLoad(RepoTest):
+    def test_round_trip_across_handles(self) -> None:
+        repo = self.repo()
+        for seed in range(4):
+            versions = history(seed)
+            tip = versions[-1]
+            self.assertEqual(repo.store(tip), tip.commit_id)
+            self.assertIn(tip.commit_id, repo)
+            for v in versions:
+                self.assertIn(v.commit_id, repo)
+            other = cg.Repository(repo.path)
+            loaded = other.load(tip.commit_id)
+            self.assertTrue(same_content(loaded, tip))
+            self.assertEqual(len(loaded.history()), len(tip.history()))
+            for v in versions[::5]:
+                again = other.load(v.commit_id)
+                self.assertTrue(same_content(again, v))
+                self.assertTrue(again.is_ancestor_of(loaded))
+            self.assertEqual(loaded.nodes(data=True), tip.nodes(data=True))
+            self.assertEqual(loaded.edges(data=True), tip.edges(data=True))
+            self.assertEqual([e[1:] for e in loaded.timeline()], [e[1:] for e in tip.timeline()])
+
+    def test_loads_share_a_lineage_per_handle(self) -> None:
+        repo = self.repo()
+        base = history(7)[-1]
+        a = base.branch()
+        a.add_node("only-a")
+        b = base.branch()
+        b.add_node("only-b")
+        ida, idb = repo.store(a.commit("a")), repo.store(b.commit("b"))
+        fresh = cg.Repository(repo.path)
+        la, lb = fresh.load(ida), fresh.load(idb)
+        self.assertEqual(cg.common_ancestor(la, lb), la.parent_id)
+        merged = cg.merge(la, lb, "merge")
+        self.assertTrue(merged.has_node("only-a") and merged.has_node("only-b"))
+        fresh.forget()
+        self.assertRaises(cg.LineageError, cg.diff, la, fresh.load(idb))
+
+    def test_log_and_ancestry(self) -> None:
+        repo = self.repo()
+        versions = history(2, commits=6)
+        repo.store(versions[-1])
+        log = repo.log(versions[-1].commit_id)
+        self.assertEqual([c.commit_id for c in log], [v.commit_id for v in versions])
+        self.assertEqual([c.message for c in log], [v.message for v in versions])
+        self.assertEqual([c.timestamp for c in log], [v.timestamp for v in versions])
+        self.assertIsNone(log[0].parent)
+        self.assertEqual([c.parent for c in log[1:]], [c.commit_id for c in log[:-1]])
+        self.assertEqual(log[0], repo.log(versions[0].commit_id)[0])
+        self.assertIn("CommitInfo(commit_id=", repr(log[0]))
+        self.assertTrue(repo.is_ancestor(versions[1].commit_id, versions[4].commit_id))
+        self.assertFalse(repo.is_ancestor(versions[4].commit_id, versions[1].commit_id))
+
+
+class Refs(RepoTest):
+    def test_compare_and_swap(self) -> None:
+        repo = self.repo()
+        v = history(1, commits=3)
+        for s in v:
+            repo.store(s)
+        repo.update_ref("main", v[0].commit_id, expected=None)
+        with self.assertRaises(cg.RefConflictError) as caught:
+            repo.update_ref("main", v[1].commit_id, expected=None)
+        err = caught.exception
+        self.assertEqual((err.name, err.expected, err.actual), ("main", None, v[0].commit_id))
+        self.assertIn("main", str(err))
+        repo.update_ref("main", v[1].commit_id, expected=v[0].commit_id)
+        repo.update_ref("feature/x", v[2].commit_id, expected=None)
+        self.assertEqual(repo.refs(), {"feature/x": v[2].commit_id, "main": v[1].commit_id})
+        self.assertEqual(repo.get_ref("main"), v[1].commit_id)
+        self.assertTrue(same_content(repo.checkout("feature/x"), v[2]))
+        repo.update_ref("feature/x", None, expected=v[2].commit_id)
+        self.assertIsNone(repo.get_ref("feature/x"))
+        self.assertEqual(list(repo.refs()), ["main"])
+
+    def test_invalid_names_and_ids(self) -> None:
+        repo = self.repo()
+        for bad in ["", "a//b", ".hidden", "x.lock", "con", "a b", "..", "a/./b", "x" * 201, "ü"]:
+            with self.subTest(name=bad), self.assertRaises(cg.InvalidValueError):
+                repo.get_ref(bad)
+        for bad_id in ["", "abc", "Z" * 64, "A" * 64]:
+            with self.subTest(commit_id=bad_id), self.assertRaises(cg.InvalidValueError):
+                repo.load(bad_id)
+        self.assertNotIn("abc", repo)
+        self.assertNotIn(42, repo)
+        missing = "0" * 64
+        with self.assertRaises(cg.CommitNotFoundError) as caught:
+            repo.load(missing)
+        self.assertEqual(caught.exception.commit_id, missing)
+        self.assertIn(missing, str(caught.exception))
+        with self.assertRaises(cg.CommitNotFoundError):
+            repo.update_ref("main", missing, expected=None)
+        with self.assertRaises(cg.RefNotFoundError) as ref_caught:
+            repo.checkout("main")
+        self.assertEqual(ref_caught.exception.name, "main")
+
+
+class Publish(RepoTest):
+    def test_publish_replays_on_a_moved_tip(self) -> None:
+        repo = self.repo()
+        g = cg.Graph()
+        g.add_nodes(["a", "b"])
+        root = repo.publish("main", g.commit("root"), base=None)
+        other = cg.Repository(repo.path)
+        mine = root.branch()
+        mine.add_edge("a", "b", 2)
+        theirs = other.checkout("main").branch()
+        theirs.add_node("c", {"by": "theirs"})
+        other.publish("main", theirs.commit("theirs"), base=root.commit_id)
+        published = repo.publish("main", mine.commit("mine"), base=root.commit_id)
+        self.assertEqual(repo.get_ref("main"), published.commit_id)
+        self.assertTrue(published.has_edge("a", "b") and published.has_node("c"))
+        self.assertEqual([m for _, m in published.history()], ["root", "theirs", "mine"])
+        # Conflicting changes to the same element raise and leave the ref alone.
+        x = repo.checkout("main").branch()
+        y = other.checkout("main").branch()
+        x.set_weight("a", "b", 5)
+        y.set_weight("a", "b", 7)
+        tip = repo.get_ref("main")
+        other.publish("main", y.commit("y"), base=tip)
+        moved = repo.get_ref("main")
+        with self.assertRaises(cg.ReplayConflictError):
+            repo.publish("main", x.commit("x"), base=tip)
+        self.assertEqual(repo.get_ref("main"), moved)
+
+    def test_concurrent_threads_lose_no_publish(self) -> None:
+        repo = self.repo()
+        g = cg.Graph(directed=False)
+        g.add_node("hub")
+        repo.publish("main", g.commit("hub"), base=None)
+        errors: list[BaseException] = []
+
+        def worker(k: int) -> None:
+            try:
+                handle = cg.Repository(repo.path)
+                for i in range(8):
+                    tip_id = handle.get_ref("main")
+                    assert tip_id is not None
+                    w = handle.load(tip_id).branch()
+                    w.add_node(f"t{k}-{i}")
+                    w.add_edge("hub", f"t{k}-{i}", 1)
+                    handle.publish("main", w.commit(f"t{k}-{i}"), base=tip_id)
+            except BaseException as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(k,)) for k in range(5)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        tip = repo.checkout("main")
+        self.assertEqual(tip.node_count, 1 + 5 * 8)
+        self.assertEqual(len(tip.neighbors("hub")), 5 * 8)
+
+
+class Update(RepoTest):
+    def test_threads_never_lose_an_increment(self) -> None:
+        repo = self.repo()
+        g = cg.Graph()
+        g.add_node("counter")
+        repo.publish("c", g.commit("start"), base=None)
+
+        def worker() -> None:
+            handle = cg.Repository(repo.path)
+            for _ in range(10):
+                handle.update("c", increment)
+
+        threads = [threading.Thread(target=worker) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        tip = repo.checkout("c")
+        self.assertEqual(counter(tip), 40)
+        self.assertEqual(len(repo.log(tip.commit_id)), 41)
+
+    def test_update_edge_cases(self) -> None:
+        repo = self.repo()
+
+        def create(tip: cg.Snapshot | None) -> cg.Snapshot:
+            self.assertIsNone(tip)
+            g = cg.Graph(directed=False)
+            g.add_node("x")
+            return g.commit("create", timestamp=10)
+
+        created = repo.update("new", create)
+        self.assertEqual(repo.get_ref("new"), created.commit_id)
+        self.assertEqual(created.timestamp, 10)
+        same = repo.update("new", lambda tip: tip)  # type: ignore[arg-type,return-value]
+        self.assertEqual(same.commit_id, created.commit_id)
+        self.assertEqual(len(repo.log(created.commit_id)), 1)
+
+        class Stop(Exception):
+            pass
+
+        def stop(tip: cg.Snapshot | None) -> cg.Snapshot:
+            raise Stop
+
+        self.assertRaises(Stop, repo.update, "new", stop)
+        with self.assertRaisesRegex(TypeError, "must return a Snapshot, not int"):
+            repo.update("new", lambda tip: 3)  # type: ignore[arg-type,return-value]
+        with self.assertRaises(cg.LineageError):
+            repo.update("new", lambda tip: cg.Graph().commit())
+        sibling = created.branch()
+        sibling.add_node("y")
+        sib = sibling.commit("sibling")
+        later = repo.checkout("new").branch()
+        later.add_node("z")
+        repo.publish("new", later.commit("later"), base=created.commit_id)
+        with self.assertRaises(cg.InvalidValueError):
+            repo.update("new", lambda tip: sib)
+        self.assertTrue(repo.checkout("new").has_node("z"))
+
+
+class Transactions(RepoTest):
+    def test_transaction_lifecycle(self) -> None:
+        repo = self.repo()
+        tx = repo.transaction("main", message="create", directed=False, timestamp=5)
+        self.assertIn("ready", repr(tx))
+        with tx as g:
+            self.assertFalse(g.directed)
+            g.add_nodes(["a", "b"])
+            g.add_edge("a", "b", 3, {"kind": "road"})
+        assert tx.snapshot is not None
+        self.assertEqual(tx.name, "main")
+        self.assertEqual(repo.get_ref("main"), tx.snapshot.commit_id)
+        self.assertEqual((tx.snapshot.message, tx.snapshot.timestamp), ("create", 5))
+        self.assertIn("committed", repr(tx))
+        # Nothing changed: nothing is written.
+        with repo.transaction("main") as g:
+            self.assertTrue(g.has_edge("b", "a"))
+        self.assertEqual(len(repo.log(repo.get_ref("main") or "")), 1)
+        # An exception aborts without writing.
+        aborted = repo.transaction("main", message="aborted")
+        with self.assertRaises(KeyError), aborted as g:
+            g.add_node("c")
+            g.remove_node("missing")
+        self.assertIsNone(aborted.snapshot)
+        self.assertIn("aborted", repr(aborted))
+        self.assertFalse(repo.checkout("main").has_node("c"))
+        # Commits made inside the block are published as they are.
+        inner = repo.transaction("main", message="unused")
+        with inner as g:
+            g.add_node("d")
+            g.commit("inside")
+        assert inner.snapshot is not None
+        self.assertEqual(inner.snapshot.message, "inside")
+        self.assertEqual(repo.get_ref("main"), inner.snapshot.commit_id)
+        # A transaction is entered once; directedness must match an existing ref.
+        with self.assertRaises(RuntimeError):
+            tx.__enter__()
+        with self.assertRaises(cg.InvalidValueError), repo.transaction("main", directed=True):
+            pass
+        with self.assertRaises(cg.InvalidValueError), repo.transaction("main", timestamp=1) as g:
+            g.add_node("too-early")
+        self.assertFalse(repo.checkout("main").has_node("too-early"))
+
+    def test_processes_never_lose_updates(self) -> None:
+        repo = self.repo()
+        g = cg.Graph()
+        g.add_node("counter")
+        repo.publish("main", g.commit("start"), base=None)
+        script = textwrap.dedent(
+            """
+            import sys
+            import chronograph as cg
+
+            path, worker, rounds = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+            repo = cg.Repository(path)
+
+            def increment(tip):
+                g = tip.branch()
+                g.set_node_attr("counter", "value", tip.node_attr("counter", "value", 0) + 1)
+                return g.commit("increment")
+
+            for i in range(rounds):
+                repo.update("main", increment)
+                with repo.transaction("main", message=f"w{worker}-{i}") as g:
+                    g.add_node(f"w{worker}-{i}")
+            """
+        )
+        workers, rounds = 4, 6
+        procs = [
+            subprocess.Popen(
+                [sys.executable, "-c", script, str(repo.path), str(w), str(rounds)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            for w in range(workers)
+        ]
+        for p in procs:
+            _, err = p.communicate(timeout=300)
+            self.assertEqual(p.returncode, 0, err)
+        tip = repo.checkout("main")
+        self.assertEqual(counter(tip), workers * rounds)
+        self.assertEqual(tip.node_count, 1 + workers * rounds)
+        self.assertEqual(len(repo.log(tip.commit_id)), 1 + 2 * workers * rounds)
+
+
+class Replication(RepoTest):
+    def test_push_fetch_pull_and_clone(self) -> None:
+        origin = self.repo("origin")
+        mine = self.repo("mine")
+        theirs = self.repo("theirs")
+        g = cg.Graph()
+        g.add_nodes(["a", "b"])
+        base = mine.publish("main", g.commit("base"), base=None)
+        self.assertEqual(mine.push(origin, "main"), base.commit_id)
+        self.assertEqual(theirs.pull(origin, "main"), base.commit_id)
+        t = theirs.checkout("main").branch()
+        t.add_node("theirs-only")
+        theirs.publish("main", t.commit("theirs"), base=base.commit_id)
+        theirs.push(origin, "main")
+        m = mine.checkout("main").branch()
+        m.add_node("mine-only")
+        local = mine.publish("main", m.commit("mine"), base=base.commit_id)
+        with self.assertRaises(cg.NotFastForwardError) as caught:
+            mine.push(origin, "main")
+        err = caught.exception
+        self.assertEqual((err.name, err.new), ("main", local.commit_id))
+        self.assertEqual(err.current, origin.get_ref("main"))
+        with self.assertRaises(cg.NotFastForwardError):
+            mine.pull(origin, "main")
+        remote = mine.load(mine.fetch(origin, "main"))
+        merged = cg.merge(remote, local, "merge")
+        mine.publish("main", merged, base=local.commit_id)
+        mine.push(origin, "main")
+        self.assertEqual(theirs.pull(origin, "main"), merged.commit_id)
+        final = theirs.checkout("main")
+        self.assertTrue(final.has_node("theirs-only") and final.has_node("mine-only"))
+        clone = origin.clone_to(self.root / "clone")
+        self.assertEqual(clone.refs(), origin.refs())
+        self.assertEqual(clone.lock_timeout, origin.lock_timeout)
+        self.assertTrue(same_content(clone.checkout("main"), origin.checkout("main")))
+        with self.assertRaises(cg.RefNotFoundError):
+            mine.push(origin, "missing")
+
+
+class Failures(RepoTest):
+    def test_corruption_is_detected(self) -> None:
+        repo = self.repo()
+        tip = history(5, commits=4)[-1]
+        repo.store(tip)
+        objects = sorted(p for p in (repo.path / "objects").rglob("*") if p.is_file())
+        self.assertEqual(len(objects), 4)
+        victim = objects[0]
+        data = bytearray(victim.read_bytes())
+        data[len(data) // 2] ^= 0x01
+        victim.write_bytes(bytes(data))
+        with self.assertRaises(cg.SnapshotFormatError):
+            cg.Repository(repo.path).load(tip.commit_id)
+        repo.update_ref("main", tip.commit_id, expected=None)
+        (repo.path / "refs" / "main").write_text("not a commit id\n")
+        with self.assertRaises(cg.SnapshotFormatError):
+            repo.get_ref("main")
+
+    def test_well_formed_objects_that_do_not_apply_are_rejected(self) -> None:
+        repo = self.repo()
+        g = cg.Graph()
+        g.add_node("a")
+        root = g.commit("root")
+        repo.store(root)
+
+        def plant(changes: bytes, message: str) -> str:
+            """Writes a correctly named change object on top of ``root``; returns its ID."""
+            data = b"CHRCOMIT" + struct.pack("<H", 1) + b"\x01" + bytes.fromhex(root.commit_id)
+            data += text(message) + b"\x00" + changes
+            commit_id = hashlib.sha256(data).hexdigest()
+            target = repo.path / "objects" / commit_id[:2] / commit_id[2:]
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+            return commit_id
+
+        # An edge to a node the parent does not have does not apply.
+        dangling = plant(varint(0) * 2 + varint(1) + text("a") + text("ghost") + varint(1) + varint(0) * 4, "edge")
+        self.assertIn(dangling, repo)
+        self.assertEqual([c.message for c in repo.log(dangling)], ["root", "edge"])
+        with self.assertRaisesRegex(cg.SnapshotFormatError, "does not apply"):
+            cg.Repository(repo.path).load(dangling)
+        # Removing a node the parent does not have is a no-op under the three-way rule, so the
+        # rebuilt commit has no changes and a different ID.
+        noop = plant(varint(0) + varint(1) + text("missing") + varint(0) * 5, "remove")
+        with self.assertRaisesRegex(cg.SnapshotFormatError, "does not reproduce its ID"):
+            cg.Repository(repo.path).load(noop)
+        # Trailing bytes and truncation.
+        empty = varint(0) * 7
+        for bad in (empty + b"\x00", empty[:-1], b"\x02"):
+            with self.subTest(bad=bad), self.assertRaises(cg.SnapshotFormatError):
+                cg.Repository(repo.path).load(plant(bad, "bad"))
+        self.assertEqual(cg.Repository(repo.path).load(plant(empty, "empty")).message, "empty")
+
+    def test_paths_locks_and_timeouts(self) -> None:
+        with self.assertRaises(cg.RepositoryError) as caught:
+            cg.Repository(self.root / "missing")
+        self.assertIsInstance(caught.exception, OSError)
+        self.assertIn("missing", str(caught.exception))
+        repo = self.repo(lock_timeout=0.05)
+        self.assertEqual(repo.lock_timeout, 0.05)
+        tip = repo.store(cg.Graph().commit())
+        (repo.path / "refs" / "main.lock").write_text("12345\n")
+        with self.assertRaises(cg.RepositoryLockedError) as locked:
+            repo.update_ref("main", tip, expected=None)
+        self.assertIsInstance(locked.exception, TimeoutError)
+        self.assertIn("main.lock", str(locked.exception))
+        (repo.path / "refs" / "main.lock").unlink()
+        repo.update_ref("main", tip, expected=None)
+        for bad in [-1.0, float("nan"), float("inf")]:
+            with self.subTest(timeout=bad), self.assertRaises(cg.InvalidValueError):
+                cg.Repository(repo.path, lock_timeout=bad)
+
+    def test_pickle_and_repr(self) -> None:
+        repo = self.repo(lock_timeout=2.5)
+        again = pickle.loads(pickle.dumps(repo))
+        self.assertEqual((again.path, again.lock_timeout), (repo.path, 2.5))
+        self.assertIsInstance(repo.path, pathlib.Path)
+        self.assertEqual(os.fspath(repo.path), str(self.root / "repo"))
+        self.assertTrue(repr(repo).startswith("Repository("))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -153,6 +153,8 @@ pub(crate) struct VersionMeta {
     /// Effective time: the timestamp of this commit or of its nearest timestamped ancestor.
     /// Never decreases from a parent to a child.
     pub(crate) time: Option<i64>,
+    /// Content-addressed commit ID (see `repo`), computed on first request.
+    pub(crate) commit_id: std::sync::OnceLock<[u8; 32]>,
 }
 
 impl VersionMeta {

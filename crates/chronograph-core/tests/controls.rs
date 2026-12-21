@@ -3,7 +3,7 @@
 
 use chronograph_core::{
     Components, Conflict, ConnectivityOptions, CoreNumbers, Error, Graph, GraphDiff, MaxFlow,
-    ShortestPaths, SsspOptions, StrongComponents, Triangles, UpdateMode, UpdatePolicy,
+    Repository, ShortestPaths, SsspOptions, StrongComponents, Triangles, UpdateMode, UpdatePolicy,
     connectivity, merge, sssp,
 };
 
@@ -432,4 +432,80 @@ fn instantaneous_contacts_chain_at_one_instant() {
     )
     .unwrap();
     assert_eq!(arrival.get("b"), Some(&5.into()));
+}
+
+/// A fresh repository directory under the system temporary directory, removed on drop.
+struct RepoDir(std::path::PathBuf);
+
+impl RepoDir {
+    fn new(tag: &str) -> RepoDir {
+        let dir =
+            std::env::temp_dir().join(format!("chronograph-control-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        RepoDir(dir)
+    }
+}
+
+impl Drop for RepoDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A ref update must compare the ref with the expected commit under its lock.
+#[test]
+fn ref_updates_compare_and_swap() {
+    let dir = RepoDir::new("cas");
+    let repo = Repository::init(&dir.0).unwrap();
+    let mut g = Graph::directed();
+    let first = g.commit("first");
+    let second = g.commit("second");
+    let (a, b) = (repo.store(&first).unwrap(), repo.store(&second).unwrap());
+    repo.update_ref("main", Some(a), None).unwrap();
+    let stale = repo.update_ref("main", Some(b), Some(b));
+    assert!(matches!(stale, Err(Error::RefConflict { .. })), "{stale:?}");
+    let missing = repo.update_ref("main", Some(b), None);
+    assert!(
+        matches!(missing, Err(Error::RefConflict { .. })),
+        "{missing:?}"
+    );
+    assert_eq!(repo.get_ref("main").unwrap(), Some(a));
+}
+
+fn counter(s: &chronograph_core::Snapshot) -> i64 {
+    match s.node_attr("counter", "value").unwrap() {
+        Some(chronograph_core::Value::Int(n)) => n,
+        _ => 0,
+    }
+}
+
+/// A serializable update must re-run its function when another writer moved the ref after the
+/// function read the tip (here: deterministically, from inside the function).
+#[test]
+fn update_reruns_after_a_concurrent_write() {
+    let dir = RepoDir::new("update");
+    let repo = Repository::init(&dir.0).unwrap();
+    let mut g = Graph::directed();
+    g.add_node("counter").unwrap();
+    repo.publish("c", &g.commit("start"), None).unwrap();
+    let other = Repository::open(&dir.0).unwrap();
+    let mut calls = 0;
+    let out = repo
+        .update("c", |tip| {
+            calls += 1;
+            let tip = tip.expect("the ref exists");
+            if calls == 1 {
+                let theirs = other.checkout("c")?;
+                let mut w = theirs.branch();
+                w.set_node_attr("counter", "value", counter(&theirs) + 1)?;
+                other.publish("c", &w.commit("concurrent"), Some(theirs.commit_id()))?;
+            }
+            let mut w = tip.branch();
+            w.set_node_attr("counter", "value", counter(tip) + 1)?;
+            Ok::<_, Error>(w.commit("mine"))
+        })
+        .unwrap();
+    assert_eq!(calls, 2);
+    assert_eq!(counter(&out), 2);
+    assert_eq!(counter(&repo.checkout("c").unwrap()), 2);
 }

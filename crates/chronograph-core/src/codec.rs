@@ -86,7 +86,7 @@ pub(crate) fn crc32(data: &[u8]) -> u32 {
     !c
 }
 
-fn put_varint(out: &mut Vec<u8>, mut x: u64) {
+pub(crate) fn put_varint(out: &mut Vec<u8>, mut x: u64) {
     while x >= 0x80 {
         out.push((x as u8) | 0x80);
         x >>= 7;
@@ -94,17 +94,17 @@ fn put_varint(out: &mut Vec<u8>, mut x: u64) {
     out.push(x as u8);
 }
 
-fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+pub(crate) fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     put_varint(out, bytes.len() as u64);
     out.extend_from_slice(bytes);
 }
 
 /// Zigzag encoding of a signed integer (0, -1, 1, -2, ... as 0, 1, 2, 3, ...).
-fn zigzag(i: i64) -> u64 {
+pub(crate) fn zigzag(i: i64) -> u64 {
     ((i << 1) ^ (i >> 63)) as u64
 }
 
-fn unzigzag(z: u64) -> i64 {
+pub(crate) fn unzigzag(z: u64) -> i64 {
     ((z >> 1) as i64) ^ -((z & 1) as i64)
 }
 
@@ -172,7 +172,7 @@ pub(crate) fn encode_attribute_sections(snapshot: &Snapshot, out: &mut Vec<u8>) 
     }
 }
 
-fn invalid(msg: impl Into<String>) -> Error {
+pub(crate) fn invalid(msg: impl Into<String>) -> Error {
     Error::InvalidFormat(msg.into())
 }
 
@@ -229,17 +229,30 @@ pub(crate) fn encode(snapshot: &Snapshot) -> Vec<u8> {
     out
 }
 
-struct Reader<'a> {
+pub(crate) struct Reader<'a> {
     data: &'a [u8],
     pos: usize,
 }
 
 impl<'a> Reader<'a> {
-    fn remaining(&self) -> usize {
+    pub(crate) fn new(data: &'a [u8]) -> Self {
+        Reader { data, pos: 0 }
+    }
+
+    /// The next `n` bytes as they are.
+    pub(crate) fn raw(&mut self, n: usize, what: &str) -> Result<&'a [u8]> {
+        if self.remaining() < n {
+            return Err(invalid(format!("truncated {what}")));
+        }
+        let start = self.pos;
+        self.pos += n;
+        Ok(&self.data[start..self.pos])
+    }
+    pub(crate) fn remaining(&self) -> usize {
         self.data.len() - self.pos
     }
 
-    fn varint(&mut self, what: &str) -> Result<u64> {
+    pub(crate) fn varint(&mut self, what: &str) -> Result<u64> {
         let mut x = 0u64;
         for i in 0..10 {
             let Some(&b) = self.data.get(self.pos) else {
@@ -261,7 +274,7 @@ impl<'a> Reader<'a> {
         Err(invalid(format!("{what} is longer than 10 bytes")))
     }
 
-    fn count(&mut self, what: &str, min_size: usize) -> Result<usize> {
+    pub(crate) fn count(&mut self, what: &str, min_size: usize) -> Result<usize> {
         let n = self.varint(what)?;
         if n > (self.remaining() / min_size) as u64 {
             return Err(invalid(format!(
@@ -271,7 +284,7 @@ impl<'a> Reader<'a> {
         Ok(n as usize)
     }
 
-    fn bytes(&mut self, what: &str) -> Result<&'a [u8]> {
+    pub(crate) fn bytes(&mut self, what: &str) -> Result<&'a [u8]> {
         let len = self.varint(what)?;
         if len > self.remaining() as u64 {
             return Err(invalid(format!("{what} longer than the remaining input")));
@@ -281,12 +294,12 @@ impl<'a> Reader<'a> {
         Ok(&self.data[start..self.pos])
     }
 
-    fn text(&mut self, what: &str) -> Result<&'a str> {
+    pub(crate) fn text(&mut self, what: &str) -> Result<&'a str> {
         let bytes = self.bytes(what)?;
         std::str::from_utf8(bytes).map_err(|_| invalid(format!("{what} is not valid UTF-8")))
     }
 
-    fn byte(&mut self, what: &str) -> Result<u8> {
+    pub(crate) fn byte(&mut self, what: &str) -> Result<u8> {
         let Some(&b) = self.data.get(self.pos) else {
             return Err(invalid(format!("truncated {what}")));
         };
@@ -320,7 +333,7 @@ impl<'a> Reader<'a> {
         Ok(map)
     }
 
-    fn value(&mut self, depth: usize) -> Result<Value> {
+    pub(crate) fn value(&mut self, depth: usize) -> Result<Value> {
         Ok(match self.byte("attribute value")? {
             0 => Value::Null,
             1 => Value::Bool(false),

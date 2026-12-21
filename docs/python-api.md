@@ -67,6 +67,7 @@ assert list(base) == base.nodes() and len(base) == 4 and base.weight("Tokyo", "O
 | `parent()`, `ancestor(version_id)`, `as_of(timestamp)` | Earlier versions of this history, rebuilt from the deltas ([time travel](#time-travel-timestamps-ancestor-and-as_of)). |
 | `is_ancestor_of(other)` | `True` for the same version or an ancestor. |
 | `content_digest()` | SHA-256 (hex) of the canonical content: directedness, nodes, weighted edges, attributes. Equal content gives equal digests in any lineage or process ([format](format.md#content-digest)). |
+| `commit_id` | SHA-256 (hex) of this version **and its whole history** (messages, timestamps and changes included); equal histories have equal IDs in every process, and a [repository](#repositories-durable-shared-histories) stores versions under it. |
 | `node_history(id)`, `edge_history(u, v)` | Every change of one node, `(version_id, was_present, is_present)`, or edge, `(version_id, old_weight, new_weight)` with `None` for absent, from the root to this version, oldest first. |
 | `node_attr_history(id, key)`, `edge_attr_history(u, v, key)` | Every change of one attribute, `(version_id, old, new)` with `None` for not set. |
 | `to_bytes()`, `Snapshot.from_bytes(data)` | Canonical serialization ([format](format.md)); loading starts a new lineage. |
@@ -400,6 +401,59 @@ attributes=False)` and `cg.to_networkx(snapshot, weight="weight")` convert in bo
 `None` values are skipped); `to_networkx` always includes attributes, and `weight=None` leaves the
 weights out, for example when a float `weight` attribute travels as an attribute.
 
+## Repositories: durable, shared histories
+
+A `Repository` stores whole histories on disk under their commit IDs, with named refs that any
+number of threads and processes can update safely ([semantics](semantics.md#repositories),
+[layout](format.md#repositories)):
+
+```python
+with tempfile.TemporaryDirectory() as tmp:
+    repo = cg.Repository.init(Path(tmp) / "network")          # Repository(path) opens one
+    repo.publish("main", base, base=None)                      # store and create ref "main"
+    assert repo.get_ref("main") == base.commit_id and base.commit_id in repo
+
+    with repo.transaction("main", message="Kyoto") as work:   # branch, edit, commit, publish
+        work.add_node("Kyoto")
+        work.add_edge("Osaka", "Kyoto", 1)
+
+    def add_toll(tip: cg.Snapshot | None) -> cg.Snapshot:     # serializable read-modify-write
+        assert tip is not None
+        work = tip.branch()
+        tolls = tip.edge_attr("Tokyo", "Osaka", "tolls", 0)
+        assert isinstance(tolls, int)
+        work.set_edge_attr("Tokyo", "Osaka", "tolls", tolls + 1)
+        return work.commit("toll")
+
+    repo.update("main", add_toll)
+    reader = cg.Repository(repo.path)                          # another handle or process
+    tip = reader.checkout("main")
+    assert tip.has_node("Kyoto") and tip.edge_attr("Tokyo", "Osaka", "tolls") == 1
+    assert [c.message for c in reader.log(tip.commit_id)] == ["baseline", "Kyoto", "toll"]
+
+    mirror = repo.clone_to(Path(tmp) / "mirror")               # replication: push/fetch/pull
+    work = mirror.checkout("main").branch()
+    work.remove_node("Kyoto")
+    mirror.publish("main", work.commit("close Kyoto"), base=tip.commit_id)
+    assert mirror.push(repo, "main") == repo.get_ref("main")
+```
+
+| Member | Description |
+|---|---|
+| `Repository(path, *, lock_timeout=10.0)`, `Repository.init(path, *, lock_timeout=10.0)` | Open an existing repository; create one (or open the one there). `path`, `lock_timeout` are properties. |
+| `store(snapshot)`, `load(commit_id)`, `commit_id in repo` | Store a history (returns the commit ID); load a version, verifying every object. |
+| `log(commit_id)`, `is_ancestor(ancestor, descendant)` | `CommitInfo` records (`commit_id`, `parent`, `message`, `timestamp`), oldest first; ancestry of stored commits. |
+| `refs()`, `get_ref(name)`, `checkout(name)` | `{name: commit_id}`; one ref (`None` if absent); its version. |
+| `update_ref(name, commit_id, *, expected)` | Compare-and-swap (`commit_id=None` deletes); `RefConflictError` if the ref does not hold `expected`. |
+| `publish(name, snapshot, *, base)` | Store and move the ref from `base`; replays on a moved tip (concurrent changes combine like `merge`). |
+| `update(name, edit)` | `edit(tip) -> Snapshot`, re-run when the ref moved meanwhile: serializable updates. |
+| `transaction(name, *, message="", timestamp=None, directed=None)` | Context manager yielding a `Graph` at the tip; commits and publishes on a normal exit (`.snapshot` is the result). |
+| `push(remote, name)`, `fetch(remote, name)`, `pull(remote, name)`, `clone_to(path)` | Replication between repositories, fast-forward only (`NotFastForwardError`: merge or rebase, publish, push again). |
+| `forget()` | Drop the versions the handle remembers (it continues their lineages when loading). |
+
+Repositories pickle by path. Use `publish` (or `transaction`) when concurrent changes should
+combine and `update` when a change depends on everything before it.
+
 ## Errors
 
 All errors raised for invalid operations derive from `cg.ChronographError` **and** from the
@@ -430,6 +484,11 @@ matching built-in exception:
 | `NotConnectedError` | `ValueError` | an algorithm-library measure that needs a connected (strongly connected) graph | |
 | `ConvergenceError` | `RuntimeError` | an iteration of the algorithm library that misses its tolerance within `max_iter` | `.iterations` |
 | `LimitExceededError` | `OverflowError` | weight above `2**64 - 1`, attribute integer outside 64 bits, distance or size overflow, too many IDs | |
+| `RepositoryError` | `OSError` | a path that is not a repository, a file-system failure | |
+| `RepositoryLockedError` | `TimeoutError` | a ref lock held longer than `lock_timeout` (a `RepositoryError`) | |
+| `CommitNotFoundError`, `RefNotFoundError` | `KeyError` | a commit or ref the repository does not have | `.commit_id` / `.name` |
+| `RefConflictError` | `ValueError` | a ref compare-and-swap whose expectation failed | `.name`, `.expected`, `.actual` |
+| `NotFastForwardError` | `ValueError` | `push`, `pull` or `clone_to` onto a diverged ref | `.name`, `.current`, `.new` |
 
 Wrong argument types (including unsupported attribute values and non-`str` attribute keys) raise
 the built-in `TypeError`. A failed call never changes anything.

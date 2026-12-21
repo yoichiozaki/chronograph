@@ -54,6 +54,12 @@ class Hierarchy(unittest.TestCase):
             cg.LimitExceededError: OverflowError,
             cg.NotConnectedError: ValueError,
             cg.ConvergenceError: RuntimeError,
+            cg.RepositoryError: OSError,
+            cg.RepositoryLockedError: TimeoutError,
+            cg.CommitNotFoundError: KeyError,
+            cg.RefNotFoundError: KeyError,
+            cg.RefConflictError: ValueError,
+            cg.NotFastForwardError: ValueError,
         }
         exported = {getattr(cg, n) for n in cg.__all__ if n.endswith("Error")} - {cg.ChronographError}
         self.assertEqual(exported, set(builtin))

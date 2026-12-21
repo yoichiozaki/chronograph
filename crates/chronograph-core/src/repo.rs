@@ -1,0 +1,1074 @@
+//! Durable repositories: version histories stored on disk under content-addressed commit IDs,
+//! named refs updated with compare-and-swap (safe for concurrent processes), and replication
+//! between repositories.
+//!
+//! # Commit IDs
+//!
+//! [`Snapshot::commit_id`] is the SHA-256 of the commit's canonical *object*:
+//!
+//! ```text
+//! magic      8 bytes   "CHRCOMIT"
+//! format     u16       1
+//! kind       u8        0 root, 1 change
+//! parent     32 bytes  the parent's commit ID (changes only)
+//! message    varint byte length, UTF-8
+//! timestamp  u8 0 (none) or 1 followed by a zigzag varint
+//! payload    root: varint length + the snapshot encoding of the root version (`to_bytes`);
+//!            change: the commit's change set (`GraphDiff`, lists in diff order, names as
+//!            varint-length UTF-8, weights as varints, attribute values as in the snapshot
+//!            format preceded by a presence byte)
+//! ```
+//!
+//! The object of a change depends on its parent's ID, so a commit ID identifies the whole
+//! history: equal histories (root content, messages, timestamps and changes) have equal IDs in
+//! every process, and any difference anywhere changes them.
+//!
+//! # Layout
+//!
+//! ```text
+//! <repository>/CHRONOGRAPH-REPOSITORY   marker with the repository format
+//! <repository>/objects/ab/cdef…         commit objects, named by their ID, immutable
+//! <repository>/refs/<name>              the commit ID a ref points to, in hex
+//! <repository>/refs/<name>.lock         held while the ref is updated
+//! ```
+//!
+//! Files are written to a temporary file, synced and renamed into place, and objects are written
+//! ancestors first, so the presence of an object implies that its whole history is present. A
+//! ref changes only through a compare-and-swap under its lock file, so concurrent writers in
+//! different processes never lose an update: [`Repository::publish`] replays its commits on the
+//! new tip ([`crate::rebase`]) when another writer got there first. Reading needs no lock.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::attrs::Value;
+use crate::codec::{Reader, invalid, put_bytes, put_value, put_varint, unzigzag, zigzag};
+use crate::diff::{GraphDiff, commit_diff, common_ancestor};
+use crate::error::{Error, Result};
+use crate::graph::Snapshot;
+use crate::rewrite::rebase;
+use crate::sha256::{Sha256, hex};
+use crate::version::{VersionId, VersionMeta};
+
+const OBJECT_MAGIC: &[u8; 8] = b"CHRCOMIT";
+const OBJECT_FORMAT: u16 = 1;
+const KIND_ROOT: u8 = 0;
+const KIND_CHANGE: u8 = 1;
+const MARKER: &str = "CHRONOGRAPH-REPOSITORY";
+const MARKER_TEXT: &str = "chronograph repository, format 1\n";
+/// How often [`Repository::publish`] retries after losing a race before giving up.
+const PUBLISH_ATTEMPTS: usize = 1000;
+
+/// Content-addressed ID of a commit together with its whole history: the SHA-256 of its
+/// canonical object (see the module documentation). Displayed as 64 lowercase hex digits.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct CommitId([u8; 32]);
+
+impl CommitId {
+    /// The 32 bytes of the SHA-256 digest.
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl fmt::Display for CommitId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&hex(&self.0))
+    }
+}
+
+impl fmt::Debug for CommitId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "CommitId({self})")
+    }
+}
+
+/// Parses 64 lowercase hex digits; `InvalidArgument` otherwise.
+impl FromStr for CommitId {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        let digit = |b: u8| match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            _ => None,
+        };
+        let bytes = s.as_bytes();
+        let mut out = [0u8; 32];
+        if bytes.len() != 64 {
+            return Err(Error::InvalidArgument(format!("{s:?} is not a commit ID")));
+        }
+        for (i, pair) in bytes.chunks(2).enumerate() {
+            match (digit(pair[0]), digit(pair[1])) {
+                (Some(h), Some(l)) => out[i] = (h << 4) | l,
+                _ => return Err(Error::InvalidArgument(format!("{s:?} is not a commit ID"))),
+            }
+        }
+        Ok(CommitId(out))
+    }
+}
+
+fn sha256(data: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(data);
+    h.finish()
+}
+
+impl Snapshot {
+    /// The content-addressed ID of this version and its history (see the [`crate::Repository`]
+    /// documentation): equal in every process for equal histories. Computed once per commit and
+    /// cached; the first call on a lineage rebuilds its root version once, `O(changes)`.
+    ///
+    /// ```
+    /// use chronograph_core::Graph;
+    ///
+    /// let build = || {
+    ///     let mut g = Graph::directed();
+    ///     g.add_nodes(["a", "b"]).unwrap();
+    ///     g.commit("nodes");
+    ///     g.add_edge("a", "b", 1).unwrap();
+    ///     g.commit("edge")
+    /// };
+    /// assert_eq!(build().commit_id(), build().commit_id());
+    /// ```
+    pub fn commit_id(&self) -> CommitId {
+        let mut pending: Vec<&Arc<VersionMeta>> = Vec::new();
+        let mut cur = Some(&self.inner.meta);
+        while let Some(meta) = cur {
+            if meta.commit_id.get().is_some() {
+                break;
+            }
+            pending.push(meta);
+            cur = meta.parent.as_ref();
+        }
+        for meta in pending.into_iter().rev() {
+            let id = sha256(&encode_object(self, meta));
+            let _ = meta.commit_id.set(id);
+        }
+        CommitId(*self.inner.meta.commit_id.get().expect("identified above"))
+    }
+}
+
+fn known_id(meta: &VersionMeta) -> CommitId {
+    CommitId(
+        *meta
+            .commit_id
+            .get()
+            .expect("ancestors are identified first"),
+    )
+}
+
+/// The canonical object of commit `meta` of `snapshot`'s lineage; its parent must be identified.
+fn encode_object(snapshot: &Snapshot, meta: &Arc<VersionMeta>) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(OBJECT_MAGIC);
+    out.extend_from_slice(&OBJECT_FORMAT.to_le_bytes());
+    match &meta.parent {
+        None => out.push(KIND_ROOT),
+        Some(parent) => {
+            out.push(KIND_CHANGE);
+            out.extend_from_slice(known_id(parent).as_bytes());
+        }
+    }
+    put_bytes(&mut out, meta.message.as_bytes());
+    match meta.timestamp {
+        None => out.push(0),
+        Some(t) => {
+            out.push(1);
+            put_varint(&mut out, zigzag(t));
+        }
+    }
+    match &meta.parent {
+        None => put_bytes(&mut out, &snapshot.rewind(meta).to_bytes()),
+        Some(_) => encode_changes(&mut out, &commit_diff(snapshot, meta)),
+    }
+    out
+}
+
+fn put_option(out: &mut Vec<u8>, value: &Option<Value>) {
+    match value {
+        None => out.push(0),
+        Some(v) => {
+            out.push(1);
+            put_value(out, v);
+        }
+    }
+}
+
+fn encode_changes(out: &mut Vec<u8>, d: &GraphDiff) {
+    for nodes in [&d.added_nodes, &d.removed_nodes] {
+        put_varint(out, nodes.len() as u64);
+        for n in nodes {
+            put_bytes(out, n.as_bytes());
+        }
+    }
+    for edges in [&d.added_edges, &d.removed_edges] {
+        put_varint(out, edges.len() as u64);
+        for (u, v, w) in edges {
+            put_bytes(out, u.as_bytes());
+            put_bytes(out, v.as_bytes());
+            put_varint(out, *w);
+        }
+    }
+    put_varint(out, d.weight_changes.len() as u64);
+    for (u, v, a, b) in &d.weight_changes {
+        put_bytes(out, u.as_bytes());
+        put_bytes(out, v.as_bytes());
+        put_varint(out, *a);
+        put_varint(out, *b);
+    }
+    put_varint(out, d.node_attr_changes.len() as u64);
+    for (n, k, a, b) in &d.node_attr_changes {
+        put_bytes(out, n.as_bytes());
+        put_bytes(out, k.as_bytes());
+        put_option(out, a);
+        put_option(out, b);
+    }
+    put_varint(out, d.edge_attr_changes.len() as u64);
+    for (u, v, k, a, b) in &d.edge_attr_changes {
+        put_bytes(out, u.as_bytes());
+        put_bytes(out, v.as_bytes());
+        put_bytes(out, k.as_bytes());
+        put_option(out, a);
+        put_option(out, b);
+    }
+}
+
+fn name(r: &mut Reader<'_>, what: &str) -> Result<Arc<str>> {
+    Ok(Arc::from(r.text(what)?))
+}
+
+fn option(r: &mut Reader<'_>) -> Result<Option<Value>> {
+    match r.byte("attribute presence")? {
+        0 => Ok(None),
+        1 => Ok(Some(r.value(0)?)),
+        other => Err(invalid(format!("invalid attribute presence byte {other}"))),
+    }
+}
+
+fn decode_changes(r: &mut Reader<'_>) -> Result<GraphDiff> {
+    let mut d = GraphDiff::default();
+    for nodes in [&mut d.added_nodes, &mut d.removed_nodes] {
+        for _ in 0..r.count("node count", 1)? {
+            nodes.push(name(r, "node ID")?);
+        }
+    }
+    for edges in [&mut d.added_edges, &mut d.removed_edges] {
+        for _ in 0..r.count("edge count", 3)? {
+            edges.push((
+                name(r, "edge tail")?,
+                name(r, "edge head")?,
+                r.varint("edge weight")?,
+            ));
+        }
+    }
+    for _ in 0..r.count("weight change count", 4)? {
+        d.weight_changes.push((
+            name(r, "edge tail")?,
+            name(r, "edge head")?,
+            r.varint("old weight")?,
+            r.varint("new weight")?,
+        ));
+    }
+    for _ in 0..r.count("node attribute change count", 4)? {
+        d.node_attr_changes.push((
+            name(r, "node ID")?,
+            name(r, "attribute key")?,
+            option(r)?,
+            option(r)?,
+        ));
+    }
+    for _ in 0..r.count("edge attribute change count", 5)? {
+        d.edge_attr_changes.push((
+            name(r, "edge tail")?,
+            name(r, "edge head")?,
+            name(r, "attribute key")?,
+            option(r)?,
+            option(r)?,
+        ));
+    }
+    Ok(d)
+}
+
+enum Payload {
+    Root(Vec<u8>),
+    Changes(GraphDiff),
+}
+
+struct Object {
+    parent: Option<CommitId>,
+    message: String,
+    timestamp: Option<i64>,
+    payload: Payload,
+}
+
+fn decode_object(data: &[u8]) -> Result<Object> {
+    let mut r = Reader::new(data);
+    if r.raw(8, "object magic")? != OBJECT_MAGIC {
+        return Err(invalid("not a chronograph commit object (bad magic)"));
+    }
+    let format = r.raw(2, "object format")?;
+    if u16::from_le_bytes([format[0], format[1]]) != OBJECT_FORMAT {
+        return Err(invalid("unsupported commit object format"));
+    }
+    let kind = r.byte("object kind")?;
+    let parent = match kind {
+        KIND_ROOT => None,
+        KIND_CHANGE => {
+            let mut id = [0u8; 32];
+            id.copy_from_slice(r.raw(32, "parent ID")?);
+            Some(CommitId(id))
+        }
+        other => return Err(invalid(format!("unknown commit object kind {other}"))),
+    };
+    let message = r.text("commit message")?.to_owned();
+    let timestamp = match r.byte("timestamp presence")? {
+        0 => None,
+        1 => Some(unzigzag(r.varint("timestamp")?)),
+        other => return Err(invalid(format!("invalid timestamp presence byte {other}"))),
+    };
+    let payload = match parent {
+        None => Payload::Root(r.bytes("root content")?.to_vec()),
+        Some(_) => Payload::Changes(decode_changes(&mut r)?),
+    };
+    if r.remaining() != 0 {
+        return Err(invalid("trailing bytes after the commit object"));
+    }
+    Ok(Object {
+        parent,
+        message,
+        timestamp,
+        payload,
+    })
+}
+
+/// One commit as stored in a repository (see [`Repository::log`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitInfo {
+    /// The commit's ID.
+    pub id: CommitId,
+    /// Its parent's ID (`None` for a root).
+    pub parent: Option<CommitId>,
+    /// The commit message.
+    pub message: String,
+    /// The commit timestamp, if any.
+    pub timestamp: Option<i64>,
+}
+
+fn io_error(path: &Path, e: io::Error) -> Error {
+    Error::Io {
+        path: path.display().to_string(),
+        message: e.to_string(),
+    }
+}
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// A fresh temporary path next to `path` (never a valid ref or object name).
+fn temp_path(path: &Path) -> PathBuf {
+    let base = path
+        .file_name()
+        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    let unique = format!(
+        ".{base}.{}.{}.tmp",
+        std::process::id(),
+        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    path.with_file_name(unique)
+}
+
+/// Whether an I/O error means "try again shortly" (Windows reports files being deleted or held
+/// by another process as permission errors).
+fn transient(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::PermissionDenied && cfg!(windows)
+}
+
+/// Reads a file, retrying briefly while the platform reports a transient sharing violation.
+fn read_retrying(path: &Path) -> io::Result<Vec<u8>> {
+    let mut attempts = 0;
+    loop {
+        match fs::read(path) {
+            Err(e) if transient(&e) && attempts < 200 => {
+                attempts += 1;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            other => return other,
+        }
+    }
+}
+
+/// Writes `data` to `path` atomically: temporary file, sync, rename (retried briefly when the
+/// platform reports a transient sharing violation), then a directory sync on POSIX.
+fn write_atomic(path: &Path, data: &[u8], keep_existing: bool) -> Result<()> {
+    let tmp = temp_path(path);
+    let written = (|| -> io::Result<()> {
+        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()
+    })();
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(io_error(&tmp, e));
+    }
+    let mut attempts = 0;
+    loop {
+        if keep_existing && path.exists() {
+            let _ = fs::remove_file(&tmp);
+            return Ok(());
+        }
+        match fs::rename(&tmp, path) {
+            Ok(()) => break,
+            Err(e) if transient(&e) && attempts < 200 => {
+                attempts += 1;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(io_error(path, e));
+            }
+        }
+    }
+    sync_dir(path.parent().unwrap_or(path));
+    Ok(())
+}
+
+#[cfg(unix)]
+fn sync_dir(dir: &Path) {
+    if let Ok(d) = fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_dir(_: &Path) {}
+
+/// An exclusive lock file, removed on drop.
+struct LockFile(PathBuf);
+
+impl LockFile {
+    fn acquire(path: PathBuf, timeout: Duration) -> Result<LockFile> {
+        let start = Instant::now();
+        let mut pause = Duration::from_millis(1);
+        loop {
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut f) => {
+                    let _ = writeln!(f, "{}", std::process::id());
+                    return Ok(LockFile(path));
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists || transient(&e) => {
+                    if start.elapsed() >= timeout {
+                        return Err(Error::Locked(path.display().to_string()));
+                    }
+                    std::thread::sleep(pause);
+                    pause = (pause * 2).min(Duration::from_millis(20));
+                }
+                Err(e) => return Err(io_error(&path, e)),
+            }
+        }
+    }
+}
+
+impl Drop for LockFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Device names Windows reserves in every directory.
+const RESERVED: [&str; 22] = [
+    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+    "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+];
+
+fn check_ref_name(name: &str) -> Result<()> {
+    let segment_ok = |s: &str| {
+        let stem = s.split('.').next().unwrap_or(s).to_ascii_lowercase();
+        !s.is_empty()
+            && !s.starts_with('.')
+            && !s.ends_with('.')
+            && !s.ends_with(".lock")
+            && !RESERVED.contains(&stem.as_str())
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+    };
+    if name.len() <= 200 && name.split('/').all(segment_ok) {
+        Ok(())
+    } else {
+        Err(Error::InvalidArgument(format!(
+            "{name:?} is not a valid ref name: use '/'-separated parts of letters, digits, '-', \
+             '_' and '.', not starting or ending with '.', not ending with \".lock\" and not a \
+             reserved device name"
+        )))
+    }
+}
+
+/// A repository of version histories on disk (see the module documentation). `Send + Sync`;
+/// several handles, threads and processes may use one repository at the same time.
+///
+/// A handle remembers the versions it stored or loaded, so every version it loads that shares a
+/// root with them belongs to the same lineage and can be diffed, merged and rebased with them.
+///
+/// ```
+/// use chronograph_core::{Graph, Repository};
+///
+/// let dir = std::env::temp_dir().join(format!("chronograph-doc-{}", std::process::id()));
+/// let repo = Repository::init(&dir)?;
+/// let mut g = Graph::directed();
+/// g.add_nodes(["a", "b"])?;
+/// let v1 = g.commit("nodes");
+/// let id = repo.publish("main", &v1, None)?.commit_id();
+/// let other = Repository::open(&dir)?;            // for example in another process
+/// let loaded = other.checkout("main")?;
+/// assert_eq!((loaded.commit_id(), loaded.message()), (id, "nodes"));
+/// # std::fs::remove_dir_all(&dir).ok();
+/// # Ok::<(), chronograph_core::Error>(())
+/// ```
+pub struct Repository {
+    root: PathBuf,
+    lock_timeout: Duration,
+    /// Remembered versions: a snapshot whose history contains the version, and the version.
+    loaded: Mutex<HashMap<CommitId, (Snapshot, VersionId)>>,
+}
+
+impl fmt::Debug for Repository {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Repository")
+            .field("path", &self.root)
+            .finish()
+    }
+}
+
+impl Repository {
+    /// Creates a repository at `path` (and missing parent directories), or opens the one there.
+    pub fn init(path: impl AsRef<Path>) -> Result<Repository> {
+        let root = path.as_ref().to_path_buf();
+        for dir in [root.join("objects"), root.join("refs")] {
+            fs::create_dir_all(&dir).map_err(|e| io_error(&dir, e))?;
+        }
+        let marker = root.join(MARKER);
+        if !marker.exists() {
+            write_atomic(&marker, MARKER_TEXT.as_bytes(), true)?;
+        }
+        Repository::open(root)
+    }
+
+    /// Opens an existing repository; `Io` if `path` is not one.
+    pub fn open(path: impl AsRef<Path>) -> Result<Repository> {
+        let root = path.as_ref().to_path_buf();
+        let marker = root.join(MARKER);
+        match fs::read_to_string(&marker) {
+            Ok(text) if text == MARKER_TEXT => Ok(Repository {
+                root,
+                lock_timeout: Duration::from_secs(10),
+                loaded: Mutex::new(HashMap::new()),
+            }),
+            Ok(_) => Err(Error::Io {
+                path: marker.display().to_string(),
+                message: "unsupported repository format".into(),
+            }),
+            Err(e) => Err(Error::Io {
+                path: root.display().to_string(),
+                message: format!("not a chronograph repository ({e})"),
+            }),
+        }
+    }
+
+    /// How long ref updates wait for another writer's lock before failing with `Locked`
+    /// (default 10 seconds).
+    pub fn with_lock_timeout(mut self, timeout: Duration) -> Self {
+        self.lock_timeout = timeout;
+        self
+    }
+
+    /// The repository directory.
+    pub fn path(&self) -> &Path {
+        &self.root
+    }
+
+    fn object_path(&self, id: CommitId) -> PathBuf {
+        let hex = id.to_string();
+        self.root.join("objects").join(&hex[..2]).join(&hex[2..])
+    }
+
+    /// Whether the commit (and therefore its whole history) is stored.
+    pub fn contains(&self, id: CommitId) -> bool {
+        self.object_path(id).is_file()
+    }
+
+    fn read_object(&self, id: CommitId) -> Result<(Vec<u8>, Object)> {
+        let path = self.object_path(id);
+        let bytes = match read_retrying(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(Error::CommitNotFound(id.to_string()));
+            }
+            Err(e) => return Err(io_error(&path, e)),
+        };
+        if sha256(&bytes) != id.0 {
+            return Err(invalid(format!(
+                "commit object {id} is corrupted (its content does not match its ID)"
+            )));
+        }
+        let object = decode_object(&bytes)?;
+        Ok((bytes, object))
+    }
+
+    fn write_object(&self, id: CommitId, bytes: &[u8]) -> Result<()> {
+        let path = self.object_path(id);
+        if path.is_file() {
+            return Ok(());
+        }
+        let dir = path.parent().expect("objects live in a directory");
+        fs::create_dir_all(dir).map_err(|e| io_error(dir, e))?;
+        write_atomic(&path, bytes, true)
+    }
+
+    fn lookup(&self, id: CommitId) -> Option<(Snapshot, VersionId)> {
+        self.loaded
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .cloned()
+    }
+
+    /// Remembers every identified version of `snapshot`'s history not remembered yet.
+    fn remember(&self, snapshot: &Snapshot) {
+        let mut loaded = self.loaded.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cur = Some(&snapshot.inner.meta);
+        while let Some(meta) = cur {
+            let Some(&id) = meta.commit_id.get() else {
+                break;
+            };
+            if loaded.contains_key(&CommitId(id)) {
+                break;
+            }
+            loaded.insert(CommitId(id), (snapshot.clone(), meta.id()));
+            cur = meta.parent.as_ref();
+        }
+    }
+
+    /// Forgets the remembered versions (see the type documentation), releasing their memory.
+    pub fn forget(&self) {
+        self.loaded
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    /// Stores every commit of `snapshot`'s history that is not stored yet (ancestors first) and
+    /// returns its commit ID. `O(new commits)` after the commit IDs are known.
+    pub fn store(&self, snapshot: &Snapshot) -> Result<CommitId> {
+        let id = snapshot.commit_id();
+        let mut missing = Vec::new();
+        let mut cur = Some(&snapshot.inner.meta);
+        while let Some(meta) = cur {
+            if self.contains(known_id(meta)) {
+                break;
+            }
+            missing.push(meta);
+            cur = meta.parent.as_ref();
+        }
+        for meta in missing.into_iter().rev() {
+            self.write_object(known_id(meta), &encode_object(snapshot, meta))?;
+        }
+        self.remember(snapshot);
+        Ok(id)
+    }
+
+    /// The version `id` as a snapshot. A version remembered by this handle (or one descending
+    /// from a remembered version) belongs to that version's lineage; otherwise the history is
+    /// rebuilt from its root object as a new lineage. Every commit object is checked against its
+    /// ID, and every rebuilt commit must reproduce it. `CommitNotFound` if `id` is not stored,
+    /// `InvalidFormat` for a corrupted repository.
+    pub fn load(&self, id: CommitId) -> Result<Snapshot> {
+        if let Some((s, v)) = self.lookup(id) {
+            return s.ancestor(v);
+        }
+        let mut chain: Vec<(CommitId, Object)> = Vec::new();
+        let mut base = None;
+        let mut cur = id;
+        loop {
+            if let Some((s, v)) = self.lookup(cur) {
+                base = Some(s.ancestor(v)?);
+                break;
+            }
+            let (_, object) = self.read_object(cur)?;
+            let parent = object.parent;
+            chain.push((cur, object));
+            match parent {
+                Some(p) => cur = p,
+                None => break,
+            }
+        }
+        let mut tip = match base {
+            Some(b) => b,
+            None => {
+                let (root_id, root) = chain.pop().expect("the walk ends at a root object");
+                let Payload::Root(content) = root.payload else {
+                    unreachable!("an object without parent is a root")
+                };
+                let snap = Snapshot::from_bytes(&content)?;
+                if snap.message() != root.message
+                    || snap.timestamp() != root.timestamp
+                    || snap.commit_id() != root_id
+                {
+                    return Err(invalid(format!(
+                        "root commit {root_id} does not reproduce its ID"
+                    )));
+                }
+                snap
+            }
+        };
+        for (cid, object) in chain.into_iter().rev() {
+            let Payload::Changes(changes) = object.payload else {
+                return Err(invalid(format!("commit {cid} is a root inside a history")));
+            };
+            let mut w = tip.branch();
+            w.apply_diff(&changes)
+                .map_err(|e| invalid(format!("commit {cid} does not apply to its parent: {e}")))?;
+            let next = match object.timestamp {
+                Some(t) => w.commit_at(&object.message, t)?,
+                None => w.commit(&object.message),
+            };
+            if next.commit_id() != cid {
+                return Err(invalid(format!("commit {cid} does not reproduce its ID")));
+            }
+            tip = next;
+        }
+        self.remember(&tip);
+        Ok(tip)
+    }
+
+    /// The commits of `id`'s history, oldest first.
+    pub fn log(&self, id: CommitId) -> Result<Vec<CommitInfo>> {
+        let mut out = Vec::new();
+        let mut cur = Some(id);
+        while let Some(c) = cur {
+            let (_, object) = self.read_object(c)?;
+            cur = object.parent;
+            out.push(CommitInfo {
+                id: c,
+                parent: object.parent,
+                message: object.message,
+                timestamp: object.timestamp,
+            });
+        }
+        out.reverse();
+        Ok(out)
+    }
+
+    /// Whether commit `ancestor` is `descendant` or one of its ancestors (both stored).
+    /// `O(depth)` object reads.
+    pub fn is_ancestor(&self, ancestor: CommitId, descendant: CommitId) -> Result<bool> {
+        if !self.contains(ancestor) {
+            return Err(Error::CommitNotFound(ancestor.to_string()));
+        }
+        let mut cur = Some(descendant);
+        while let Some(c) = cur {
+            if c == ancestor {
+                return Ok(true);
+            }
+            cur = self.read_object(c)?.1.parent;
+        }
+        Ok(false)
+    }
+
+    fn ref_path(&self, name: &str) -> Result<PathBuf> {
+        check_ref_name(name)?;
+        let mut path = self.root.join("refs");
+        for part in name.split('/') {
+            path.push(part);
+        }
+        Ok(path)
+    }
+
+    /// The commit a ref points to, `None` if there is no such ref.
+    pub fn get_ref(&self, name: &str) -> Result<Option<CommitId>> {
+        let path = self.ref_path(name)?;
+        match read_retrying(&path) {
+            Ok(bytes) => std::str::from_utf8(&bytes)
+                .ok()
+                .and_then(|text| text.trim_end().parse().ok())
+                .map(Some)
+                .ok_or_else(|| invalid(format!("ref {name:?} is corrupted"))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(io_error(&path, e)),
+        }
+    }
+
+    /// Every ref and the commit it points to, sorted by name.
+    pub fn refs(&self) -> Result<Vec<(String, CommitId)>> {
+        fn walk(dir: &Path, prefix: &str, out: &mut Vec<String>) -> io::Result<()> {
+            for entry in fs::read_dir(dir)? {
+                let entry = entry?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') || name.ends_with(".lock") {
+                    continue;
+                }
+                let full = if prefix.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{prefix}/{name}")
+                };
+                if entry.file_type()?.is_dir() {
+                    walk(&entry.path(), &full, out)?;
+                } else {
+                    out.push(full);
+                }
+            }
+            Ok(())
+        }
+        let dir = self.root.join("refs");
+        let mut names = Vec::new();
+        walk(&dir, "", &mut names).map_err(|e| io_error(&dir, e))?;
+        names.sort();
+        let mut out = Vec::new();
+        for name in names {
+            if check_ref_name(&name).is_err() {
+                continue;
+            }
+            if let Some(id) = self.get_ref(&name)? {
+                out.push((name, id));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Compare-and-swap: points ref `name` at `new` (`None` deletes it) if it currently points at
+    /// `expected` (`None`: the ref must not exist); `RefConflict` otherwise. Runs under the ref's
+    /// lock file (`Locked` if another writer holds it longer than the lock timeout).
+    /// `CommitNotFound` if `new` is not stored.
+    pub fn update_ref(
+        &self,
+        name: &str,
+        new: Option<CommitId>,
+        expected: Option<CommitId>,
+    ) -> Result<()> {
+        let path = self.ref_path(name)?;
+        if let Some(id) = new
+            && !self.contains(id)
+        {
+            return Err(Error::CommitNotFound(id.to_string()));
+        }
+        let dir = path.parent().expect("refs live in a directory");
+        fs::create_dir_all(dir).map_err(|e| io_error(dir, e))?;
+        let mut lock = path.clone().into_os_string();
+        lock.push(".lock");
+        let _lock = LockFile::acquire(PathBuf::from(lock), self.lock_timeout)?;
+        let actual = self.get_ref(name)?;
+        if actual != expected {
+            return Err(Error::RefConflict {
+                name: name.into(),
+                expected: expected.map(|c| c.to_string()),
+                actual: actual.map(|c| c.to_string()),
+            });
+        }
+        match new {
+            Some(id) => write_atomic(&path, format!("{id}\n").as_bytes(), false),
+            None => match fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(io_error(&path, e)),
+            },
+        }
+    }
+
+    /// The version ref `name` points to (`RefNotFound` if there is none).
+    pub fn checkout(&self, name: &str) -> Result<Snapshot> {
+        let id = self
+            .get_ref(name)?
+            .ok_or_else(|| Error::RefNotFound(name.into()))?;
+        self.load(id)
+    }
+
+    /// Stores `snapshot` and points ref `name` at it, provided the ref still points at `base`
+    /// (the commit the snapshot was built from; `None` for a new ref). If another writer moved
+    /// the ref in the meantime, the commits made on `snapshot` since its common ancestor with the
+    /// new tip are replayed on that tip ([`crate::rebase`]) and the update is retried, so no
+    /// update is ever lost. Returns the published version (`snapshot` itself or its replay).
+    /// [`Error::ReplayConflict`] if a commit does not apply on the new tip; `UnrelatedLineage` if
+    /// the ref was moved to a history that does not share a root with `snapshot` (versions
+    /// loaded through this handle share lineages with the versions it stored).
+    pub fn publish(
+        &self,
+        name: &str,
+        snapshot: &Snapshot,
+        base: Option<CommitId>,
+    ) -> Result<Snapshot> {
+        let mut snap = snapshot.clone();
+        let mut expected = base;
+        let mut last = None;
+        for _ in 0..PUBLISH_ATTEMPTS {
+            let id = self.store(&snap)?;
+            match self.update_ref(name, Some(id), expected) {
+                Ok(()) => return Ok(snap),
+                Err(Error::RefConflict {
+                    name: n,
+                    expected: e,
+                    actual,
+                }) => {
+                    match &actual {
+                        Some(tip) => {
+                            let tip: CommitId = tip.parse()?;
+                            let theirs = self.load(tip)?;
+                            snap = rebase(&snap, &theirs)?;
+                            expected = Some(tip);
+                        }
+                        None => expected = None,
+                    }
+                    last = Some(Error::RefConflict {
+                        name: n,
+                        expected: e,
+                        actual,
+                    });
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last.expect("at least one attempt failed"))
+    }
+
+    /// Serializable read-modify-write of ref `name`. `edit` receives the ref's tip (`None` if
+    /// the ref does not exist) and returns the version to publish, built from that tip (for
+    /// example `tip.branch()`, edits and a commit); returning the tip itself writes nothing. The
+    /// ref moves only if it still points at the tip `edit` saw; otherwise `edit` runs again on
+    /// the new tip (up to 1000 times). Unlike [`Repository::publish`], which combines concurrent
+    /// changes with the three-way rule, every update sees the result of all earlier ones, so
+    /// read-modify-write (counters, checks across the whole graph) is safe. An error from
+    /// `edit` aborts the update; `InvalidArgument` if the returned version does not descend
+    /// from the tip.
+    ///
+    /// ```
+    /// use chronograph_core::{Error, Graph, Repository};
+    ///
+    /// let dir = std::env::temp_dir().join(format!("chronograph-upd-{}", std::process::id()));
+    /// let repo = Repository::init(&dir)?;
+    /// for _ in 0..3 {
+    ///     repo.update("counter", |tip| {
+    ///         let mut g = tip.map_or_else(Graph::directed, |t| t.branch());
+    ///         let n = g.node_count();
+    ///         g.add_node(&format!("n{n}"))?;
+    ///         Ok::<_, Error>(g.commit("increment"))
+    ///     })?;
+    /// }
+    /// assert_eq!(repo.checkout("counter")?.node_count(), 3);
+    /// # std::fs::remove_dir_all(&dir).ok();
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub fn update<E, F>(&self, name: &str, mut edit: F) -> std::result::Result<Snapshot, E>
+    where
+        E: From<Error>,
+        F: FnMut(Option<&Snapshot>) -> std::result::Result<Snapshot, E>,
+    {
+        let mut last = None;
+        for _ in 0..PUBLISH_ATTEMPTS {
+            let tip_id = self.get_ref(name)?;
+            let tip = tip_id.map(|id| self.load(id)).transpose()?;
+            let next = edit(tip.as_ref())?;
+            if let Some(tip) = &tip {
+                if common_ancestor(&next, tip)? != tip.version_id() {
+                    return Err(Error::InvalidArgument(format!(
+                        "the updated version of ref {name:?} must descend from the tip it was \
+                         given"
+                    ))
+                    .into());
+                }
+                if next.version_id() == tip.version_id() {
+                    return Ok(next);
+                }
+            }
+            let id = self.store(&next)?;
+            match self.update_ref(name, Some(id), tip_id) {
+                Ok(()) => return Ok(next),
+                Err(e @ Error::RefConflict { .. }) => last = Some(e),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(last.expect("at least one attempt failed").into())
+    }
+
+    /// Copies the commits of `id`'s history that `to` lacks (ancestors first).
+    fn copy_history(&self, to: &Repository, id: CommitId) -> Result<()> {
+        let mut missing = Vec::new();
+        let mut cur = Some(id);
+        while let Some(c) = cur {
+            if to.contains(c) {
+                break;
+            }
+            let (bytes, object) = self.read_object(c)?;
+            cur = object.parent;
+            missing.push((c, bytes));
+        }
+        for (c, bytes) in missing.into_iter().rev() {
+            to.write_object(c, &bytes)?;
+        }
+        Ok(())
+    }
+
+    /// Moves ref `name` of `repo` to `id` if that is a fast-forward (the ref is absent or `id`
+    /// descends from it).
+    fn fast_forward(repo: &Repository, name: &str, id: CommitId) -> Result<CommitId> {
+        let current = repo.get_ref(name)?;
+        if let Some(c) = current
+            && c != id
+            && !repo.is_ancestor(c, id)?
+        {
+            return Err(Error::NotFastForward {
+                name: name.into(),
+                current: c.to_string(),
+                new: id.to_string(),
+            });
+        }
+        repo.update_ref(name, Some(id), current)?;
+        Ok(id)
+    }
+
+    /// Sends ref `name` to `remote`: copies the missing commits, then fast-forwards the remote
+    /// ref. `NotFastForward` if the remote moved to a commit the local one does not descend
+    /// from: fetch, then either merge the local work into the remote tip
+    /// (`merge(&remote_tip, &local, ..)`, whose only parent is the remote tip) or rebase it onto
+    /// the remote tip, publish the result and push again. Returns the commit pushed.
+    pub fn push(&self, remote: &Repository, name: &str) -> Result<CommitId> {
+        let id = self
+            .get_ref(name)?
+            .ok_or_else(|| Error::RefNotFound(name.into()))?;
+        self.copy_history(remote, id)?;
+        Repository::fast_forward(remote, name, id)
+    }
+
+    /// Copies the commits of `remote`'s ref `name` that this repository lacks, without moving
+    /// any local ref; returns the remote commit.
+    pub fn fetch(&self, remote: &Repository, name: &str) -> Result<CommitId> {
+        let id = remote
+            .get_ref(name)?
+            .ok_or_else(|| Error::RefNotFound(name.into()))?;
+        remote.copy_history(self, id)?;
+        Ok(id)
+    }
+
+    /// [`Repository::fetch`], then fast-forwards the local ref to the remote commit
+    /// (`NotFastForward` if the histories diverged: load the fetched commit, merge the local
+    /// work into it or rebase onto it, and publish).
+    pub fn pull(&self, remote: &Repository, name: &str) -> Result<CommitId> {
+        let id = self.fetch(remote, name)?;
+        Repository::fast_forward(self, name, id)
+    }
+
+    /// Creates (or opens) the repository at `path` and copies every ref with its history into
+    /// it (fast-forward only).
+    pub fn clone_to(&self, path: impl AsRef<Path>) -> Result<Repository> {
+        let dest = Repository::init(path)?;
+        for (name, id) in self.refs()? {
+            self.copy_history(&dest, id)?;
+            Repository::fast_forward(&dest, &name, id)?;
+        }
+        Ok(dest)
+    }
+}

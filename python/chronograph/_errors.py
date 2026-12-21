@@ -11,6 +11,9 @@ against the built-ins keeps working:
   need a connected graph.
 * :class:`LimitExceededError` (an :class:`OverflowError`): a numeric limit would be exceeded.
 * :class:`ConvergenceError` (a :class:`RuntimeError`): an iterative algorithm did not converge.
+* :class:`RepositoryError` (an :class:`OSError`): a repository operation failed in the file
+  system; :class:`RepositoryLockedError` (also a :class:`TimeoutError`) when another writer's
+  lock was held too long.
 
 Arguments of the wrong type raise the built-in :class:`TypeError`. A failed operation never
 changes any graph, snapshot or index.
@@ -29,6 +32,7 @@ if TYPE_CHECKING:
 __all__ = [
     "AttributeNotFoundError",
     "ChronographError",
+    "CommitNotFoundError",
     "Conflict",
     "ConvergenceError",
     "DuplicateAttributeError",
@@ -49,8 +53,13 @@ __all__ = [
     "NodeNotFoundError",
     "NotAcyclicError",
     "NotConnectedError",
+    "NotFastForwardError",
     "NotFoundError",
+    "RefConflictError",
+    "RefNotFoundError",
     "ReplayConflictError",
+    "RepositoryError",
+    "RepositoryLockedError",
     "SinkMissingError",
     "SnapshotFormatError",
     "SourceMissingError",
@@ -246,6 +255,85 @@ class NegativeCycleError(InvalidValueError):
 class SnapshotFormatError(InvalidValueError):
     """Serialized snapshot data is malformed, truncated, corrupted or of an unsupported
     format version."""
+
+
+class RepositoryError(ChronographError, OSError):
+    """A :class:`~chronograph.Repository` operation failed in the file system, or the path is
+    not a repository. ``str(error)`` names the path and the cause."""
+
+    def __str__(self) -> str:
+        return str(self.args[0]) if self.args else ""
+
+
+class RepositoryLockedError(RepositoryError, TimeoutError):
+    """A ref update waited longer than the repository's ``lock_timeout`` for another writer's
+    lock file. If no writer is running (a crashed process), delete the lock file named in the
+    message."""
+
+
+class CommitNotFoundError(NotFoundError):
+    """A commit is not stored in the repository (see :attr:`commit_id`)."""
+
+    def __str__(self) -> str:
+        return str(self.args[0])
+
+    @property
+    def commit_id(self) -> str:
+        """The missing commit ID."""
+        return str(self.args[1])
+
+
+class RefNotFoundError(NotFoundError):
+    """The repository has no ref with this :attr:`name`."""
+
+    def __str__(self) -> str:
+        return str(self.args[0])
+
+    @property
+    def name(self) -> str:
+        """The missing ref name."""
+        return str(self.args[1])
+
+
+class RefConflictError(InvalidValueError):
+    """A compare-and-swap ref update failed: ref :attr:`name` did not hold the :attr:`expected`
+    commit but :attr:`actual` (``None``: no ref). Another writer moved it; nothing changed."""
+
+    @property
+    def name(self) -> str:
+        """The ref name."""
+        return str(self.args[1])
+
+    @property
+    def expected(self) -> str | None:
+        """The commit ID the caller expected (``None``: no ref)."""
+        return None if self.args[2] is None else str(self.args[2])
+
+    @property
+    def actual(self) -> str | None:
+        """The commit ID the ref holds (``None``: no ref)."""
+        return None if self.args[3] is None else str(self.args[3])
+
+
+class NotFastForwardError(InvalidValueError):
+    """``push``, ``pull`` or ``clone_to`` would move ref :attr:`name` from :attr:`current` to
+    :attr:`new`, which does not descend from it: the histories diverged. Fetch, merge the local
+    work into the remote tip (or rebase it onto the tip), publish and push again."""
+
+    @property
+    def name(self) -> str:
+        """The ref name."""
+        return str(self.args[1])
+
+    @property
+    def current(self) -> str:
+        """The commit ID the ref holds."""
+        return str(self.args[2])
+
+    @property
+    def new(self) -> str:
+        """The commit ID that does not descend from it."""
+        return str(self.args[3])
 
 
 @dataclass(frozen=True)

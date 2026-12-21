@@ -58,6 +58,20 @@ lists the remaining limits and their reasons.
   `fastest_temporal_durations` and `shortest_temporal_distances` (total duration or hops) use the
   one-pass algorithms of Wu et al. (PVLDB 2014), exact for integer times; `time_window` restricts
   a graph to the contacts in `[start, end)`. Checked against enumeration of every journey.
+- **Durable repositories shared by processes** ([semantics](docs/semantics.md#repositories);
+  [format](docs/format.md#repositories); [decisions 49–52](docs/decisions.md)):
+  `Snapshot.commit_id` (Rust `Snapshot::commit_id`, `CommitId`) is a content-addressed SHA-256
+  of a version and its whole history, equal in every process. `Repository.init(path)` /
+  `Repository(path)` store histories as verified, immutable objects with named refs:
+  `store`, `load`, `log`, `is_ancestor`, `refs`, `get_ref`, `checkout`, compare-and-swap
+  `update_ref`, `publish` (replays on a moved tip, so concurrent writers never lose updates),
+  serializable `update(name, edit)`, the `transaction(name)` context manager, and replication
+  with `push`, `fetch`, `pull` and `clone_to` (fast-forward only). Tested with concurrent
+  threads and processes, corruption and stale locks. New errors `RepositoryError` (`OSError`),
+  `RepositoryLockedError` (`TimeoutError`), `CommitNotFoundError`, `RefNotFoundError`,
+  `RefConflictError` and `NotFastForwardError` (Rust `Error::Io`, `Locked`, `CommitNotFound`,
+  `RefNotFound`, `RefConflict`, `NotFastForward` and `ErrorKind::Io`). Rust also gains
+  `Graph::head` (the clean workspace's version).
 - Five more mutation controls (24 in total) for the new features.
 
 ### Changed
@@ -65,7 +79,8 @@ lists the remaining limits and their reasons.
 - `SNAPSHOT_FORMAT_VERSION` is 2 (the newest version read and written; version 1 is still read
   and written for attribute-free content).
 - Rust: `GraphDiff` has two more public fields, so struct literals need `..GraphDiff::default()`;
-  `Conflict` and `Error` gained variants (both are `#[non_exhaustive]`).
+  `Conflict` and `Error` gained variants (both are `#[non_exhaustive]`); `ErrorKind` gained `Io`
+  and is now `#[non_exhaustive]`.
 - Python: `Diff(...)` accepts `node_attr_changes` and `edge_attr_changes`, its pickled form has
   seven lists, and `repr` lists the two new counts. `Conflict.base`, `ours` and `theirs` are typed
   `AttrValue | None` (they hold weights for edge conflicts as before).

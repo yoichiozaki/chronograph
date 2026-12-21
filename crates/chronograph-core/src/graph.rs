@@ -453,6 +453,24 @@ impl Graph {
         self.dirty
     }
 
+    /// The version this workspace was branched from or last committed, while it has no
+    /// uncommitted edits (`None` if it has some, or no parent). `O(1)`.
+    pub fn head(&self) -> Option<Snapshot> {
+        if self.dirty {
+            return None;
+        }
+        let meta = self.parent.as_ref()?.clone();
+        Some(Snapshot {
+            inner: Arc::new(SnapshotInner {
+                lineage: self.lineage.clone(),
+                meta,
+                state: self.state.clone(),
+                digest: OnceLock::new(),
+                frozen: OnceLock::new(),
+            }),
+        })
+    }
+
     /// Copy-on-write counters accumulated by edits in this workspace.
     pub fn storage_stats(&self) -> StorageStats {
         self.storage
@@ -1530,6 +1548,7 @@ impl Graph {
             delta,
             timestamp,
             time,
+            commit_id: OnceLock::new(),
         });
         self.parent = Some(meta.clone());
         self.pending = Some(Pending::default());

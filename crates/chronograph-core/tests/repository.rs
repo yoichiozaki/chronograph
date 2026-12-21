@@ -1,0 +1,525 @@
+//! Durable repositories: content-addressed commit IDs, store and load across handles,
+//! compare-and-swap refs under contention, corruption detection and replication.
+
+mod common;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use chronograph_core::{CommitId, Error, Graph, Repository, Snapshot, Value, diff, merge};
+use common::Rng;
+
+/// A fresh, empty directory under the system temporary directory, removed on drop.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> TempDir {
+        let dir = std::env::temp_dir().join(format!(
+            "chronograph-repo-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        TempDir(dir)
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A random history with attributes and timestamps, built deterministically from `seed`.
+fn history(seed: u64, commits: usize) -> Vec<Snapshot> {
+    let mut rng = Rng::new(seed);
+    let mut g = Graph::new(!seed.is_multiple_of(3));
+    let ids = ["a", "b", "c", "d", "e"];
+    let mut out = Vec::new();
+    let mut clock = 0;
+    for i in 0..commits {
+        for _ in 0..1 + rng.below(4) {
+            let (u, v) = (*rng.pick(&ids), *rng.pick(&ids));
+            let _ = match rng.below(6) {
+                0 => g.add_node(u),
+                1 => g.remove_node(u),
+                2 => g.add_edge(u, v, rng.below(5)),
+                3 => g.set_weight(u, v, rng.below(5)),
+                4 => g.set_node_attr(u, "k", vec![Value::Int(rng.below(3) as i64), Value::Null]),
+                _ => g.set_edge_attr(u, v, "w", rng.below(3) as f64 / 2.0),
+            };
+        }
+        let message = format!("commit {i}");
+        out.push(if rng.below(2) == 0 {
+            clock += rng.below(3) as i64;
+            g.commit_at(&message, clock).unwrap()
+        } else {
+            g.commit(&message)
+        });
+    }
+    out
+}
+
+#[test]
+fn commit_ids_identify_histories() {
+    let a = history(7, 25);
+    let b = history(7, 25);
+    for (x, y) in a.iter().zip(&b) {
+        assert!(!x.same_lineage(y));
+        assert_eq!(x.commit_id(), y.commit_id());
+    }
+    let ids: std::collections::BTreeSet<CommitId> = a.iter().map(Snapshot::commit_id).collect();
+    assert_eq!(ids.len(), a.len(), "every commit has its own ID");
+    // Any difference in message, timestamp or content changes the ID.
+    let tip = a.last().unwrap();
+    let mut w = tip.branch();
+    let same = w.commit("next");
+    let mut w2 = tip.branch();
+    let other_message = w2.commit("other");
+    let mut w3 = tip.branch();
+    let timed = w3.commit_at("next", 1_000).unwrap();
+    let mut w4 = tip.branch();
+    w4.add_node("zz").unwrap();
+    let changed = w4.commit("next");
+    let all = [
+        same.commit_id(),
+        other_message.commit_id(),
+        timed.commit_id(),
+        changed.commit_id(),
+    ];
+    let distinct: std::collections::BTreeSet<_> = all.iter().collect();
+    assert_eq!(distinct.len(), 4);
+    // A root's ID depends only on its content, message and timestamp.
+    let root = &a[0];
+    let copy = Snapshot::from_bytes(&root.to_bytes()).unwrap();
+    assert_eq!(copy.commit_id(), root.commit_id());
+    // Display and parsing round-trip; malformed IDs are rejected.
+    let id = tip.commit_id();
+    assert_eq!(id.to_string().parse::<CommitId>().unwrap(), id);
+    for bad in ["", "abc", &"A".repeat(64), &"g".repeat(64), &"0".repeat(63)] {
+        assert!(matches!(
+            bad.parse::<CommitId>(),
+            Err(Error::InvalidArgument(_))
+        ));
+    }
+}
+
+#[test]
+fn store_and_load_round_trip_across_handles() {
+    let tmp = TempDir::new("roundtrip");
+    let repo = Repository::init(tmp.path("r")).unwrap();
+    for seed in 0..4 {
+        let versions = history(seed, 30);
+        let tip = versions.last().unwrap();
+        let id = repo.store(tip).unwrap();
+        assert_eq!(id, tip.commit_id());
+        assert!(versions.iter().all(|v| repo.contains(v.commit_id())));
+        // A fresh handle (as another process would) rebuilds the history from disk.
+        let fresh = Repository::open(tmp.path("r")).unwrap();
+        let loaded = fresh.load(id).unwrap();
+        assert_eq!(loaded.to_bytes(), tip.to_bytes());
+        assert_eq!(loaded.depth(), tip.depth());
+        let timeline: Vec<_> = loaded
+            .timeline()
+            .iter()
+            .map(|e| (e.1, e.2.to_string()))
+            .collect();
+        let original: Vec<_> = tip
+            .timeline()
+            .iter()
+            .map(|e| (e.1, e.2.to_string()))
+            .collect();
+        assert_eq!(timeline, original);
+        for v in &versions {
+            let old = fresh.load(v.commit_id()).unwrap();
+            assert!(
+                old.same_lineage(&loaded),
+                "loads of one handle share a lineage"
+            );
+            assert_eq!(old.to_bytes(), v.to_bytes());
+        }
+        let log = fresh.log(id).unwrap();
+        assert_eq!(log.len(), versions.len());
+        assert_eq!(log[0].parent, None);
+        assert!(log.windows(2).all(|w| w[1].parent == Some(w[0].id)));
+        assert!(fresh.is_ancestor(versions[3].commit_id(), id).unwrap());
+        assert!(!fresh.is_ancestor(id, versions[3].commit_id()).unwrap());
+    }
+    assert!(matches!(
+        repo.load("0".repeat(64).parse().unwrap()),
+        Err(Error::CommitNotFound(_))
+    ));
+    assert!(matches!(
+        Repository::open(tmp.path("missing")),
+        Err(Error::Io { .. })
+    ));
+}
+
+#[test]
+fn loaded_branches_merge_like_in_memory_ones() {
+    let tmp = TempDir::new("branches");
+    let repo = Repository::init(tmp.path("r")).unwrap();
+    let mut g = Graph::undirected();
+    g.add_nodes(["a", "b", "c"]).unwrap();
+    let base = g.commit("base");
+    let mut left = base.branch();
+    left.add_edge("a", "b", 1).unwrap();
+    let left = repo.publish("left", &left.commit("left"), None).unwrap();
+    let mut right = base.branch();
+    right.add_edge("b", "c", 2).unwrap();
+    let right = repo.publish("right", &right.commit("right"), None).unwrap();
+    let fresh = Repository::open(tmp.path("r")).unwrap();
+    let (l, r) = (
+        fresh.checkout("left").unwrap(),
+        fresh.checkout("right").unwrap(),
+    );
+    let merged = merge(&l, &r, "merge").unwrap();
+    assert_eq!(
+        merged.content_digest(),
+        merge(&left, &right, "merge").unwrap().content_digest()
+    );
+    assert_eq!(diff(&l, &r).unwrap(), diff(&left, &right).unwrap());
+    let refs: Vec<String> = fresh.refs().unwrap().into_iter().map(|(n, _)| n).collect();
+    assert_eq!(refs, ["left", "right"]);
+}
+
+#[test]
+fn refs_compare_and_swap() {
+    let tmp = TempDir::new("cas");
+    let repo = Repository::init(tmp.path("r")).unwrap();
+    let versions = history(3, 3);
+    let (a, b) = (
+        repo.store(&versions[0]).unwrap(),
+        repo.store(&versions[2]).unwrap(),
+    );
+    repo.update_ref("team/main", Some(a), None).unwrap();
+    assert_eq!(repo.get_ref("team/main").unwrap(), Some(a));
+    assert!(matches!(
+        repo.update_ref("team/main", Some(b), None),
+        Err(Error::RefConflict { .. })
+    ));
+    match repo.update_ref("team/main", Some(b), Some(b)) {
+        Err(Error::RefConflict {
+            name,
+            expected,
+            actual,
+        }) => {
+            assert_eq!(name, "team/main");
+            assert_eq!(expected, Some(b.to_string()));
+            assert_eq!(actual, Some(a.to_string()));
+        }
+        other => panic!("{other:?}"),
+    }
+    repo.update_ref("team/main", Some(b), Some(a)).unwrap();
+    assert_eq!(repo.refs().unwrap(), vec![("team/main".to_string(), b)]);
+    repo.update_ref("team/main", None, Some(b)).unwrap();
+    assert_eq!(repo.get_ref("team/main").unwrap(), None);
+    let missing: CommitId = "1".repeat(64).parse().unwrap();
+    assert!(matches!(
+        repo.update_ref("x", Some(missing), None),
+        Err(Error::CommitNotFound(_))
+    ));
+    for bad in [
+        "", "/x", "x/", "a//b", "..", ".hidden", "x.lock", "a b", "con", "nul.txt", "é",
+    ] {
+        assert!(
+            matches!(repo.get_ref(bad), Err(Error::InvalidArgument(_))),
+            "{bad:?}"
+        );
+    }
+    assert!(matches!(repo.checkout("nope"), Err(Error::RefNotFound(_))));
+    // A held lock makes writers wait, then fail.
+    let lock = tmp.path("r").join("refs").join("held.lock");
+    std::fs::write(&lock, "other writer").unwrap();
+    let impatient = Repository::open(tmp.path("r"))
+        .unwrap()
+        .with_lock_timeout(Duration::from_millis(50));
+    assert!(matches!(
+        impatient.update_ref("held", Some(a), None),
+        Err(Error::Locked(_))
+    ));
+    std::fs::remove_file(&lock).unwrap();
+    impatient.update_ref("held", Some(a), None).unwrap();
+}
+
+#[test]
+fn concurrent_publishers_never_lose_updates() {
+    let tmp = TempDir::new("concurrent");
+    let path = tmp.path("r");
+    let repo = Repository::init(&path).unwrap();
+    let mut g = Graph::directed();
+    g.add_node("root").unwrap();
+    let start = repo.publish("main", &g.commit("start"), None).unwrap();
+    let start_id = start.commit_id();
+    let (writers, rounds) = (6, 15);
+    let path = Arc::new(path);
+    let handles: Vec<_> = (0..writers)
+        .map(|w| {
+            let path = Arc::clone(&path);
+            std::thread::spawn(move || {
+                // One handle per writer, as separate processes would have.
+                let repo = Repository::open(&*path).unwrap();
+                for k in 0..rounds {
+                    let base = repo.get_ref("main").unwrap().unwrap();
+                    let mut g = repo.load(base).unwrap().branch();
+                    let node = format!("w{w}-{k}");
+                    g.add_node(&node).unwrap();
+                    g.add_edge("root", &node, 1).unwrap();
+                    repo.publish("main", &g.commit(&node), Some(base)).unwrap();
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+    let fresh = Repository::open(&*path).unwrap();
+    let tip = fresh.checkout("main").unwrap();
+    assert_eq!(tip.node_count(), 1 + writers * rounds);
+    assert_eq!(tip.out_degree("root").unwrap(), writers * rounds);
+    let log = fresh.log(tip.commit_id()).unwrap();
+    assert_eq!(log.len(), 1 + writers * rounds);
+    assert_eq!(log[0].id, start_id);
+}
+
+#[test]
+fn corruption_is_detected() {
+    let tmp = TempDir::new("corrupt");
+    let repo = Repository::init(tmp.path("r")).unwrap();
+    let versions = history(11, 5);
+    let id = repo.store(versions.last().unwrap()).unwrap();
+    // Every object of the history, flipped at its start, middle and end or truncated, is caught
+    // by a fresh handle, which has to read the whole history.
+    for v in &versions {
+        let hex = v.commit_id().to_string();
+        let object = tmp
+            .path("r")
+            .join("objects")
+            .join(&hex[..2])
+            .join(&hex[2..]);
+        let original = std::fs::read(&object).unwrap();
+        let mut damaged: Vec<Vec<u8>> = [0, original.len() / 2, original.len() - 1]
+            .into_iter()
+            .map(|i| {
+                let mut b = original.clone();
+                b[i] ^= 1;
+                b
+            })
+            .collect();
+        damaged.push(original[..original.len() - 1].to_vec());
+        for bytes in damaged {
+            std::fs::write(&object, &bytes).unwrap();
+            let fresh = Repository::open(tmp.path("r")).unwrap();
+            assert!(
+                matches!(fresh.load(id), Err(Error::InvalidFormat(ref m)) if m.contains("corrupted")),
+                "damage to {hex} went unnoticed"
+            );
+        }
+        std::fs::write(&object, &original).unwrap();
+    }
+    let fresh = Repository::open(tmp.path("r")).unwrap();
+    assert_eq!(fresh.load(id).unwrap().commit_id(), id);
+    std::fs::write(tmp.path("r").join("refs").join("bad"), "not an id").unwrap();
+    assert!(matches!(fresh.get_ref("bad"), Err(Error::InvalidFormat(_))));
+    std::fs::write(
+        tmp.path("r").join("CHRONOGRAPH-REPOSITORY"),
+        "something else",
+    )
+    .unwrap();
+    assert!(matches!(
+        Repository::open(tmp.path("r")),
+        Err(Error::Io { .. })
+    ));
+}
+
+#[test]
+fn push_pull_fetch_and_clone() {
+    let tmp = TempDir::new("replication");
+    let origin = Repository::init(tmp.path("origin")).unwrap();
+    let versions = history(5, 12);
+    let mine = Repository::init(tmp.path("mine")).unwrap();
+    mine.publish("main", &versions[5], None).unwrap();
+    assert_eq!(mine.push(&origin, "main").unwrap(), versions[5].commit_id());
+    assert_eq!(
+        origin.get_ref("main").unwrap(),
+        Some(versions[5].commit_id())
+    );
+    // A fast-forward push copies only what is missing.
+    mine.publish("main", &versions[11], Some(versions[5].commit_id()))
+        .unwrap();
+    mine.push(&origin, "main").unwrap();
+    assert!(origin.contains(versions[8].commit_id()));
+    // Clone, then diverge on both sides.
+    let theirs = origin.clone_to(tmp.path("theirs")).unwrap();
+    let base = theirs.checkout("main").unwrap();
+    let mut t = base.branch();
+    t.add_node("theirs-only").unwrap();
+    theirs
+        .publish("main", &t.commit("theirs"), Some(base.commit_id()))
+        .unwrap();
+    theirs.push(&origin, "main").unwrap();
+    let mut m = versions[11].branch();
+    m.add_node("mine-only").unwrap();
+    let local = mine
+        .publish("main", &m.commit("mine"), Some(versions[11].commit_id()))
+        .unwrap();
+    assert!(matches!(
+        mine.push(&origin, "main"),
+        Err(Error::NotFastForward { .. })
+    ));
+    assert!(matches!(
+        mine.pull(&origin, "main"),
+        Err(Error::NotFastForward { .. })
+    ));
+    // Fetch, merge the local work into the remote tip (a merge commit's only parent is `ours`,
+    // so the result descends from the remote) and push again.
+    let remote_tip = mine.fetch(&origin, "main").unwrap();
+    let remote = mine.load(remote_tip).unwrap();
+    let merged = merge(&remote, &local, "merge").unwrap();
+    mine.publish("main", &merged, Some(local.commit_id()))
+        .unwrap();
+    mine.push(&origin, "main").unwrap();
+    assert_eq!(theirs.pull(&origin, "main").unwrap(), merged.commit_id());
+    let final_state = theirs.checkout("main").unwrap();
+    assert!(final_state.has_node("theirs-only") && final_state.has_node("mine-only"));
+    // Rebasing onto the remote tip works as well.
+    let mut more = merged.branch();
+    more.add_node("later").unwrap();
+    let more = mine
+        .publish("main", &more.commit("later"), Some(merged.commit_id()))
+        .unwrap();
+    let mut t2 = theirs.checkout("main").unwrap().branch();
+    t2.add_node("theirs-later").unwrap();
+    theirs
+        .publish("main", &t2.commit("theirs later"), Some(merged.commit_id()))
+        .unwrap();
+    theirs.push(&origin, "main").unwrap();
+    let remote = mine.load(mine.fetch(&origin, "main").unwrap()).unwrap();
+    let rebased = chronograph_core::rebase(&more, &remote).unwrap();
+    mine.publish("main", &rebased, Some(more.commit_id()))
+        .unwrap();
+    mine.push(&origin, "main").unwrap();
+    let synced = origin.checkout("main").unwrap();
+    assert!(synced.has_node("later") && synced.has_node("theirs-later"));
+    assert!(matches!(
+        mine.push(&origin, "nope"),
+        Err(Error::RefNotFound(_))
+    ));
+}
+
+/// The integer value of node attribute `counter.value` (0 if absent).
+fn counter(s: &Snapshot) -> i64 {
+    match s.node_attr("counter", "value").unwrap() {
+        Some(Value::Int(n)) => n,
+        _ => 0,
+    }
+}
+
+#[test]
+fn concurrent_updates_are_serializable() {
+    let dir = TempDir::new("update");
+    let path = dir.path("r");
+    let repo = Repository::init(&path).unwrap();
+    let mut g = Graph::directed();
+    g.add_node("counter").unwrap();
+    repo.publish("c", &g.commit("start"), None).unwrap();
+    let (threads, rounds) = (6, 12);
+    let handles: Vec<_> = (0..threads)
+        .map(|_| {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                let repo = Repository::open(&path).unwrap();
+                for _ in 0..rounds {
+                    repo.update("c", |tip| {
+                        let tip = tip.expect("the ref exists");
+                        let mut w = tip.branch();
+                        w.set_node_attr("counter", "value", counter(tip) + 1)?;
+                        Ok::<_, Error>(w.commit("increment"))
+                    })
+                    .unwrap();
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+    // Read-modify-write through publish would collapse concurrent increments (both sides make
+    // the same change); update re-runs them on the new tip, so none is lost.
+    let tip = repo.checkout("c").unwrap();
+    assert_eq!(counter(&tip), threads * rounds);
+    assert_eq!(
+        repo.log(tip.commit_id()).unwrap().len(),
+        1 + (threads * rounds) as usize
+    );
+}
+
+#[test]
+fn update_creates_refs_skips_no_ops_and_rejects_foreign_versions() {
+    let dir = TempDir::new("update-edge");
+    let repo = Repository::init(dir.path("r")).unwrap();
+    let created = repo
+        .update("new", |tip| {
+            assert!(tip.is_none());
+            let mut g = Graph::undirected();
+            g.add_node("x")?;
+            Ok::<_, Error>(g.commit("create"))
+        })
+        .unwrap();
+    assert_eq!(repo.get_ref("new").unwrap(), Some(created.commit_id()));
+    // Returning the tip itself writes nothing.
+    let same = repo
+        .update("new", |tip| Ok::<_, Error>(tip.unwrap().clone()))
+        .unwrap();
+    assert_eq!(same.commit_id(), created.commit_id());
+    // A version that does not descend from the tip is rejected, and the ref is unchanged.
+    let sibling = {
+        let mut w = repo.load(created.commit_id()).unwrap().branch();
+        w.add_node("y").unwrap();
+        w.commit("sibling")
+    };
+    let mut later = repo.checkout("new").unwrap().branch();
+    later.add_node("z").unwrap();
+    let later = repo
+        .publish("new", &later.commit("later"), Some(created.commit_id()))
+        .unwrap();
+    let err = repo
+        .update("new", |_| Ok::<_, Error>(sibling.clone()))
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidArgument(_)), "{err:?}");
+    let unrelated = repo
+        .update("new", |_| Ok::<_, Error>(Graph::directed().commit("other")))
+        .unwrap_err();
+    assert!(
+        matches!(unrelated, Error::UnrelatedLineage),
+        "{unrelated:?}"
+    );
+    assert_eq!(repo.get_ref("new").unwrap(), Some(later.commit_id()));
+    // The closure's own error aborts the update.
+    let aborted = repo.update("new", |_| {
+        Err::<Snapshot, _>(Error::InvalidArgument("stop".into()))
+    });
+    assert!(matches!(aborted, Err(Error::InvalidArgument(m)) if m == "stop"));
+}
+
+#[test]
+fn head_is_the_clean_workspace_version() {
+    let mut g = Graph::directed();
+    assert!(g.head().is_none());
+    g.add_node("a").unwrap();
+    let v1 = g.commit("a");
+    let head = g.head().unwrap();
+    assert_eq!(head.version_id(), v1.version_id());
+    assert_eq!(head.commit_id(), v1.commit_id());
+    assert!(head.has_node("a"));
+    g.add_node("b").unwrap();
+    assert!(g.head().is_none());
+    let branched = v1.branch();
+    assert_eq!(branched.head().unwrap().version_id(), v1.version_id());
+}

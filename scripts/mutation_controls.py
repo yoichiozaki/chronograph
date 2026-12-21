@@ -44,6 +44,7 @@ GRAPH = "crates/chronograph-core/src/graph.rs"
 DIFF = "crates/chronograph-core/src/diff.rs"
 REAL = "crates/chronograph-core/src/algorithms/real.rs"
 TEMPORAL = "crates/chronograph-core/src/algorithms/temporal.rs"
+REPO = "crates/chronograph-core/src/repo.rs"
 
 MUTATIONS = [
     Mutation(
@@ -228,6 +229,20 @@ MUTATIONS = [
         "    while pass()? && instantaneous {}",
         "    let _ = pass()? && instantaneous;",
         "instantaneous_contacts_chain_at_one_instant",
+    ),
+    Mutation(
+        "a ref update ignores the expected commit (no compare-and-swap)",
+        REPO,
+        "        let actual = self.get_ref(name)?;\n        if actual != expected {",
+        "        let actual = self.get_ref(name)?;\n        if false && actual != expected {",
+        "ref_updates_compare_and_swap",
+    ),
+    Mutation(
+        "a serializable update compares with a re-read tip (lost update)",
+        REPO,
+        "            match self.update_ref(name, Some(id), tip_id) {",
+        "            match self.update_ref(name, Some(id), self.get_ref(name)?) {",
+        "update_reruns_after_a_concurrent_write",
     ),
 ]
 
