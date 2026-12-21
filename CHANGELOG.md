@@ -43,6 +43,15 @@ for the sources and for what was deferred or rejected.
   NetworkX), invariant tests of the SCC labels, the k-order and flow feasibility after every step
   of random histories, the property campaign extended to the new indexes, 19 mutation controls
   (11 in 0.2).
+- **Resilience Lab** ([docs/resilience-lab.md](docs/resilience-lab.md),
+  [`examples/resilience_lab`](examples/resilience_lab/)): an end-to-end application on the public
+  API. A synthetic national supply network (1,282 delivery points, two layers in lockstep) is
+  assessed against 2,000 simulated hazards, each applied as a branch and evaluated by moving
+  maximum-flow, shortest-path and connectivity indexes with `at()`; quarterly history as commits,
+  investment planning with three-way merges (exclusive alternatives conflict), structural single
+  points of failure, a content-digest outcome cache, and spot checks against recomputation. An
+  interactive page on the documentation site replays any event (`scripts/resilience_data.py`
+  generates its data in the Pages build).
 
 ## 0.2.0 — unreleased
 

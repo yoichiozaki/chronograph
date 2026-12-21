@@ -2,6 +2,56 @@
 Evidence-backed status. Superseded results are marked *stale*. Raw logs live under ignored `build/evidence/`
 and benchmark data under ignored `build/bench/`.
 
+## Showcase application: Resilience Lab (2026-12-21)
+
+The owner asked for an ambitious application built on Chronograph, implemented as a demo. The
+Resilience Lab ([docs/resilience-lab.md](docs/resilience-lab.md)) assesses a synthetic national
+supply network against 2,000 simulated hazards (one branch per evaluation), replays two years of
+quarterly changes as commits, and plans investments with three-way merges; an interactive page
+replays any event. It uses only the public Python API of 0.3.0; no library code changed.
+
+| Track | State | Evidence |
+|---|---|---|
+| Design: two layers in lockstep (directed capacity / undirected time), hazards with common random numbers, greedy portfolio by merges | PASS | docs/resilience-lab.md |
+| Implementation: `examples/resilience_lab` (8 modules, about 1,800 lines), `scripts/resilience_data.py` | PASS | ruff, `mypy --strict` (examples and tests) |
+| Correctness: incremental evaluation equals recomputation | PASS | reference run 360/360 recomputations equal (the run aborts on a mismatch); the test run recomputes every evaluation |
+| Tests | PASS | `tests/python/test_resilience_lab.py` 8 tests in about 4 s; the page's Python example runs in `test_docs.py`; local dist profile 91/91 with 91 Python tests per interpreter |
+| Interactive page `site/demo/resilience/` | PASS (local) | browser checks of all five tabs, event replay and zoom, history and plan maps, light and dark themes, 390 px width, no console errors |
+| Pages build and deployment | PENDING | after the push |
+
+- Reference run (Windows 11, i7-12700K, CPython 3.13.17, chronograph 0.3.0;
+  `python scripts/resilience_data.py`): 55.0 s for the whole pipeline, 34,000 event evaluations,
+  68,837 snapshots, 52 merges and 2 conflicts, 403 digest-cache hits. Median per evaluation on the
+  360 paired recomputations: 1,007.5 µs incremental against 3,217.2 µs from scratch (3.19×); max
+  flow 915.8 against 2,723.8 µs, shortest paths 16.0 against 105.1, connectivity 16.2 against 23.3,
+  KPI update from `Paths.diff` 30.9 against 367.4 (full scan). Connectivity rebuilt in 32% of the
+  updates (disconnecting removals, as documented for its dynamic policy).
+- Findings that changed the model during development, each now guarded by a test or documented:
+  1. With an undirected capacity layer the single-commodity flow routed Kyushu freight *through*
+     Okinawa to Tokyo in Tokyo earthquakes: Kagoshima–Okinawa was the "most critical lane" for the
+     wrong reason and the Okinawa stock point's value was inflated by stock leaking to Tokyo.
+     Fixed with a directed capacity layer and receive-only Okinawa lanes
+     (`test_okinawa_only_receives`).
+  2. Kyushu produced as much as it consumed, so the Kanmon and Kyushu ferry projects had no value;
+     production now sits mostly on Honshu, and the ferry retirement and the Kumamoto plant move the
+     risk visibly (+32%, then −41%).
+  3. Magnitudes were unbounded per region (an "M9.0 Tokyo inland" earthquake); each source region
+     now has a maximum magnitude and a truncated exponential distribution without a pile-up at the
+     cap (`test_earthquake_magnitudes_respect_their_region`).
+  4. Doubling the Tokyo–Okinawa route could never help (it fails outright or has spare capacity);
+     the project now adds a second vessel on the Kagoshima–Naha route, the real bottleneck.
+- Five projects show no gain at all on the 400 planning events and one almost none; the page and
+  the docs report this as a finding rather than tuning it away.
+- Local quick profile: 11/11 PASS, `build/evidence/quick-20261221T002754Z/`.
+- Local dist profile: **91/91 PASS**, `build/evidence/dist-20261221T003044Z/` — fresh venvs for
+  CPython 3.11, 3.12, 3.13, 3.14, 3.15, 3.14t and 3.15t from the built wheels: 91 Python tests each
+  (83 before, plus the 8 lab tests), acceptance 8/8, stubtest, examples, `mypy --strict` over
+  `examples` (the lab included) and `tests/python`; sdist; external Cargo consumers.
+
+Next commands: `python scripts/resilience_data.py` then `python scripts/build_site.py` (site, the
+latter with the `markdown` package from requirements-dev.txt);
+`PYTHONPATH=examples python -m resilience_lab --help` for the command line.
+
 ## Current state: 0.3.0 (2026-12-21)
 
 The owner asked to survey recent graph research broadly and thoroughly and to incorporate what

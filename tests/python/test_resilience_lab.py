@@ -1,0 +1,154 @@
+"""End-to-end tests of the Resilience Lab example (``examples/resilience_lab``) against the
+installed package: every evaluation matches a recomputation, runs are reproducible, investments
+never make an event worse, exclusive projects conflict in merges, and the report the site renders
+is internally consistent."""
+
+from __future__ import annotations
+
+import json
+import re
+import statistics
+import sys
+import unittest
+from pathlib import Path
+from typing import Any
+
+import chronograph as cg
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "examples"))
+
+from resilience_lab import hazards, lab, network, plans  # noqa: E402
+
+SMALL = lab.Params(events=40, quarter_events=10, plan_events=12, check_every=1, top_events=4)
+VERSION_ID = re.compile(r"^\d+:\d+$")
+
+
+def comparable(report: dict[str, Any]) -> Any:
+    """The report without timings, and with version IDs (whose lineage numbers depend on how many
+    graphs the process created before) replaced by a placeholder."""
+
+    def walk(x: Any) -> Any:
+        if isinstance(x, dict):
+            return {k: walk(v) for k, v in x.items()}
+        if isinstance(x, list):
+            return [walk(v) for v in x]
+        return "<version>" if isinstance(x, str) and VERSION_ID.match(x) else x
+
+    out: dict[str, Any] = json.loads(json.dumps(report))
+    del out["meta"]["seconds"], out["meta"]["stages"]
+    out["engine"] = {
+        k: v
+        for k, v in out["engine"].items()
+        if not k.endswith(("_us_median", "_us_p95", "_seconds_total"))
+        and k not in ("paired_speedup", "parts_us_median")
+    }
+    return walk(out)
+
+
+class ResilienceLab(unittest.TestCase):
+    report: dict[str, Any]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.report = lab.run(SMALL)
+
+    def rows(self) -> list[dict[str, Any]]:
+        events = self.report["events"]
+        return [dict(zip(events["columns"], row, strict=True)) for row in events["rows"]]
+
+    def test_every_evaluation_matched_a_recomputation(self) -> None:
+        # check_every=1: every uncached evaluation of both full assessments was recomputed from
+        # scratch (KPIs and cut-off customers); a mismatch raises inside the run.
+        engine = self.report["engine"]
+        self.assertEqual(engine["checked"], 2 * SMALL.events - engine["cache_hits"])
+        self.assertGreater(engine["modes"]["max_flow"]["incremental"], 0)
+        self.assertGreater(engine["modes"]["sssp"]["incremental"], 0)
+
+    def test_runs_are_reproducible(self) -> None:
+        self.assertEqual(comparable(lab.run(SMALL)), comparable(self.report))
+
+    def test_the_portfolio_never_makes_an_event_worse(self) -> None:
+        # Projects only add lanes, capacity or supply, so neither the maximum flow nor
+        # reachability can drop under any event.
+        rows = self.rows()
+        self.assertTrue(all(r["unserved_after"] <= r["unserved"] for r in rows))
+        plan = self.report["plan"]
+        self.assertLessEqual(plan["spent"], plan["budget"])
+        self.assertLessEqual(plan["risk_after"]["expected_unserved"], plan["risk_before"]["expected_unserved"])
+
+    def test_report_is_consistent(self) -> None:
+        r = self.report
+        rows = self.rows()
+        self.assertEqual(len(rows), SMALL.events)
+        self.assertEqual(sum(r["risk"]["histogram"]), SMALL.events)
+        self.assertAlmostEqual(r["risk"]["expected_unserved"], statistics.fmean(x["unserved"] for x in rows), places=1)
+        self.assertEqual(r["risk"]["max_unserved"], max(x["unserved"] for x in rows))
+        sites, lanes = r["geo"]["sites"], r["geo"]["lanes"]
+        for row in rows:
+            self.assertLessEqual(row["isolated"], row["unserved"])
+            self.assertTrue(all(0 <= i < len(lanes) for i in row["failed"] + row["degraded"]))
+            self.assertTrue(all(sites[i][1] in ("hub", "depot") for i in row["outages"]))
+            self.assertEqual(sum(sites[i][5] for i in row["isolated_points"]), row["isolated"])
+        self.assertEqual(len(r["quarters"]), len(plans.QUARTERS) + 1)
+        self.assertIsNone(r["quarters"][0]["changes"])
+        self.assertTrue(all(q["changes"]["rows"] for q in r["quarters"][1:]))
+        details = r["events"]["details"]
+        self.assertGreaterEqual(len(details), SMALL.top_events)
+        for d in details.values():
+            self.assertTrue(set(d["indexes"]) == {"max_flow", "sssp", "connectivity"})
+        json.dumps(r, allow_nan=False)
+
+    def test_exclusive_projects_conflict_in_merges(self) -> None:
+        net, counters = network.generate(7)
+        current = plans.history(net, counters)[-1][1]
+        by_id = {p.id: plans.project_version(p, current, net, counters)[0] for p in plans.PROJECTS}
+        with self.assertRaises(cg.MergeConflictError) as raised:
+            network.merge(by_id["tomei-4"], by_id["tomei-6"], "both widenings", counters)
+        lanes = {network.key(*c.edge) for c in raised.exception.conflicts if c.edge is not None}
+        self.assertEqual(lanes, {network.key("hub:Aichi", "hub:Shizuoka"), network.key("hub:Kanagawa", "hub:Shizuoka")})
+        with self.assertRaises(cg.MergeConflictError) as raised:
+            network.merge(by_id["okinawa-dc-s"], by_id["okinawa-dc-l"], "both stock points", counters)
+        (conflict,) = raised.exception.conflicts
+        self.assertEqual((conflict.edge, conflict.base), (("SRC", "hub:Okinawa"), None))
+        both = network.merge(by_id["kanto-ring"], by_id["ariake-ferry"], "ring and ferry", counters)
+        self.assertTrue(both.has_lane("hub:Kanagawa", "hub:Saitama"))
+        self.assertTrue(both.has_lane("hub:Kumamoto", "hub:Nagasaki"))
+        self.assertFalse(current.has_lane("hub:Kanagawa", "hub:Saitama"))
+
+    def test_okinawa_only_receives(self) -> None:
+        net, _ = network.generate(7)
+        pref = network.prefecture
+        arcs = [(u, v) for u, v, _ in net.root.cap.edges()]
+        outbound = [(u, v) for u, v in arcs if pref(u) == "Okinawa" and pref(v) not in ("Okinawa", "")]
+        inbound = [(u, v) for u, v in arcs if pref(v) == "Okinawa" and pref(u) != "Okinawa"]
+        self.assertEqual(outbound, [])
+        self.assertEqual(sorted(inbound), [("hub:Kagoshima", "hub:Okinawa"), ("hub:Tokyo", "hub:Okinawa")])
+
+    def test_an_event_branch_differs_exactly_by_its_actions(self) -> None:
+        net, counters = network.generate(7)
+        current = plans.history(net, counters)[-1][1]
+        for event in hazards.Hazards(net.registry).sample(25, 11):
+            branch = hazards.Hazards.apply(event, current, counters)
+            d = cg.diff(current.time, branch.time)
+            outages = {a.site for a in event.actions if a.op == "outage" and current.cap.has_node(a.site)}
+            failed = {a.lane for a in event.actions if a.op == "fail" and current.has_lane(*a.lane)}
+            self.assertEqual(set(d.removed_nodes), outages)
+            # Lanes of a site that went down disappear with it, failed or not.
+            removed = {k for k in (network.key(u, v) for u, v, _ in d.removed_edges) if not outages & set(k)}
+            self.assertEqual(removed, {k for k in failed if not outages & set(k)})
+            degraded = {network.key(u, v) for u, v, _, _ in d.weight_changes}
+            self.assertTrue(degraded <= {a.lane for a in event.actions if a.op == "degrade"})
+
+    def test_earthquake_magnitudes_respect_their_region(self) -> None:
+        net, _ = network.generate(7)
+        caps = {z[0]: z[6] for z in hazards.QUAKE_ZONES} | {"inland": hazards.INLAND_MAX_MAGNITUDE}
+        quakes = [e for e in hazards.Hazards(net.registry).sample(400, 3) if e.kind == "earthquake"]
+        self.assertGreater(len(quakes), 50)
+        for e in quakes:
+            zone = e.label.rsplit("(", 1)[1].rstrip(")")
+            self.assertTrue(6.0 <= e.severity <= caps[zone], (e.label, e.severity))
+
+
+if __name__ == "__main__":
+    unittest.main()

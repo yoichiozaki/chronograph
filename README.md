@@ -57,6 +57,11 @@ assert live.at(outage.commit("closure, again")).mode == "incremental"
 Commit order is discrete version history, **not** real-world time; paths are computed inside one
 version and never across snapshots.
 
+**See it at scale:** the [Resilience Lab](docs/resilience-lab.md) assesses a synthetic national
+supply network against 2,000 simulated disasters (one branch each), replays two years of network
+changes and plans investments with three-way merges —
+[interactive page](https://yoichiozaki.github.io/chronograph/demo/resilience/).
+
 Read next: [Python API](docs/python-api.md) · [recipes](docs/recipes.md) ·
 [semantics](docs/semantics.md) · [algorithms and complexity](docs/algorithms.md) ·
 [snapshot format](docs/format.md) · [extension API](docs/extension.md) ·

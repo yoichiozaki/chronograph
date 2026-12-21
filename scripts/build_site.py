@@ -2,8 +2,9 @@
 """Builds the static documentation site into ``build/site`` (used by the Pages workflow).
 
 Requires the ``markdown`` package (pinned in requirements-dev.txt). Inputs: README.md, docs/*.md,
-site/ (assets and the demo page), target/doc (rustdoc, optional) and build/site/demo/data.json
-(written by scripts/demo_data.py with the installed library).
+site/ (assets and the demo pages), target/doc (rustdoc, optional), build/site/demo/data.json
+(written by scripts/demo_data.py) and build/site/demo/resilience/data.json (written by
+scripts/resilience_data.py), both with the installed library.
 
     python scripts/build_site.py [--out build/site]
 """
@@ -24,6 +25,7 @@ REPO = "https://github.com/yoichiozaki/chronograph"
 NAV = [
     ("Overview", "index.html"),
     ("Demo", "demo/index.html"),
+    ("Resilience Lab", "demo/resilience/index.html"),
     ("Python API", "docs/python-api.html"),
     ("Recipes", "docs/recipes.html"),
     ("Semantics", "docs/semantics.html"),
@@ -49,6 +51,7 @@ PAGES = {
     "docs/extension.md": "docs/extension.html",
     "docs/performance.md": "docs/performance.html",
     "docs/research.md": "docs/research.html",
+    "docs/resilience-lab.md": "docs/resilience-lab.html",
     "docs/verification.md": "docs/verification.html",
     "docs/stability.md": "docs/stability.html",
     "docs/faq.md": "docs/faq.html",
@@ -123,6 +126,9 @@ def main(argv: list[str] | None = None) -> int:
         print("warning: target/doc missing; run `cargo doc --no-deps -p chronograph-core` first", file=sys.stderr)
     if not (out / "demo" / "data.json").exists():
         print("error: demo data missing; run `python scripts/demo_data.py` first", file=sys.stderr)
+        return 1
+    if not (out / "demo" / "resilience" / "data.json").exists():
+        print("error: Resilience Lab data missing; run `python scripts/resilience_data.py` first", file=sys.stderr)
         return 1
     (out / ".nojekyll").write_text("", encoding="utf-8")
     print(f"site written to {out}")

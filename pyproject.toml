@@ -60,6 +60,8 @@ select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF"]
 # Report generators emit typographic multiplication signs and en dashes on purpose.
 "scripts/bench_report.py" = ["RUF001"]
 "scripts/bench_python.py" = ["RUF001"]
+# Place names and lanes ("Hakodate–Aomori", "Tokyo → Kyoto") are typeset on purpose.
+"examples/resilience_lab/*.py" = ["RUF001", "RUF002", "RUF003"]
 
 [tool.mypy]
 strict = true

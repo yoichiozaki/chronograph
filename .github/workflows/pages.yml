@@ -41,6 +41,7 @@ jobs:
       - name: Demo data from the real library, then the site
         run: |
           .site-venv/bin/python scripts/demo_data.py build/site/demo/data.json
+          .site-venv/bin/python scripts/resilience_data.py build/site/demo/resilience/data.json
           .site-venv/bin/python scripts/build_site.py --out build/site
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:

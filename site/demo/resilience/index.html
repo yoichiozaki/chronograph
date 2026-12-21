@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Resilience Lab — disaster resilience and investment planning on Chronograph</title>
+  <meta name="description" content="Monte Carlo disaster-resilience assessment and investment planning for a synthetic national supply network, computed with Chronograph's persistent versioned graphs and incremental indexes.">
+  <link rel="stylesheet" href="../../assets/style.css">
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="../../index.html">Chronograph</a>
+  <nav><a href="../../index.html">Overview</a><a href="../index.html">Demo</a><a href="index.html" aria-current="page">Resilience Lab</a><a href="../../docs/resilience-lab.html">How it works</a><a href="../../docs/python-api.html">Python API</a><a href="https://github.com/yoichiozaki/chronograph">GitHub</a></nav>
+</header>
+<main class="lab">
+  <section class="hero">
+    <div>
+      <h1>Resilience Lab</h1>
+      <p class="lede">A national supply network meets thousands of simulated earthquakes, typhoons,
+        snowstorms and floods. Every event is a <em>branch</em> of the network, every investment
+        plan a <em>merge</em>, and every figure below was computed by
+        <a href="../../index.html">Chronograph</a>'s incremental indexes when this site was built.</p>
+      <p class="disclaimer">Synthetic data: the geography is Japan's, but capacities, demand,
+        hazard frequencies and costs are invented to demonstrate the method.</p>
+    </div>
+    <dl class="kpis" id="kpis"></dl>
+  </section>
+
+  <nav class="tabs" role="tablist" id="tabs">
+    <button role="tab" data-tab="risk" aria-selected="true">Risk</button>
+    <button role="tab" data-tab="events" aria-selected="false">Events</button>
+    <button role="tab" data-tab="history" aria-selected="false">History</button>
+    <button role="tab" data-tab="plan" aria-selected="false">Plan</button>
+    <button role="tab" data-tab="engine" aria-selected="false">Engine</button>
+  </nav>
+
+  <section class="workspace">
+    <figure class="map-wrap">
+      <svg id="map" role="img" aria-label="Network map"></svg>
+      <div class="map-tools">
+        <button id="zoom-in" title="Zoom in" aria-label="Zoom in">+</button>
+        <button id="zoom-out" title="Zoom out" aria-label="Zoom out">−</button>
+        <button id="zoom-reset" title="Reset view" aria-label="Reset view">⟲</button>
+      </div>
+      <figcaption id="legend" class="legend"></figcaption>
+      <div id="tooltip" class="tooltip" hidden></div>
+      <div class="inspector" id="lane-box" hidden></div>
+    </figure>
+    <div class="panel" id="panel" aria-live="polite"></div>
+  </section>
+</main>
+<footer class="foot" id="provenance">Loading the report…</footer>
+<noscript><p class="foot">This page needs JavaScript to render the report.</p></noscript>
+<script src="app.js"></script>
+</body>
+</html>
