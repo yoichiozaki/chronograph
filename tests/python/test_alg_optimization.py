@@ -11,6 +11,7 @@ from typing import Any
 import chronograph as cg
 from _oracle import OracleCase, build, connected_pair, groups, names, needs_networkx, nx, random_pair
 from chronograph import algorithms as alg
+from chronograph import generators as gen
 
 SEEDS = range(6)
 
@@ -149,6 +150,18 @@ class Cliques(OracleCase):
             self.assertEqual(alg.node_clique_number(s), nx.node_clique_number(simple))
         dense = cg.from_networkx(nx.relabel_nodes(nx.gnp_random_graph(45, 0.6, seed=3), str))
         self.assertEqual(alg.clique_number(dense), max(len(c) for c in nx.find_cliques(cg.to_networkx(dense))))
+        # Hubs (sorted-list intersections by binary search), many triangles, dense graphs,
+        # one big clique and isolated nodes.
+        for s in (
+            gen.barabasi_albert_graph(400, 4, seed=1),
+            gen.powerlaw_cluster_graph(250, 4, 0.7, seed=2),
+            dense,
+            gen.complete_graph(7),
+            cg.from_edges([("a", "b")], directed=False, nodes=["c"]),
+        ):
+            simple = cg.to_networkx(s)
+            self.assertEqual(alg.find_cliques(s), groups(nx.find_cliques(simple)))
+            self.assertEqual(alg.node_clique_number(s), nx.node_clique_number(simple))
 
     def test_coloring(self) -> None:
         for seed in SEEDS:

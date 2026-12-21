@@ -110,8 +110,27 @@ fn intersection_size(a: &[usize], b: &[usize]) -> usize {
     count
 }
 
+/// Whether two sorted slices share an element.
+fn intersects(a: &[usize], b: &[usize]) -> bool {
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    if search_smaller(short.len(), long.len()) {
+        return short.iter().any(|x| long.binary_search(x).is_ok());
+    }
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => return true,
+        }
+    }
+    false
+}
+
 /// Bron–Kerbosch with Tomita pivoting; `r` the current clique, `p` candidates, `x` excluded
-/// (sorted lists).
+/// (sorted lists). The cliques found do not depend on the pivot, so the pivot is the first node
+/// of `P ∪ X` with the most neighbors in `P`, and the search for it stops at a node adjacent to
+/// every other candidate.
 fn bron_kerbosch(
     adj: &[Vec<usize>],
     r: &mut Vec<usize>,
@@ -125,13 +144,16 @@ fn bron_kerbosch(
         }
         return;
     }
-    // Pivot maximizing |P ∩ N(u)| over P ∪ X.
-    let pivot = p
-        .iter()
-        .chain(&x)
-        .copied()
-        .max_by_key(|&u| (intersection_size(&p, &adj[u]), std::cmp::Reverse(u)))
-        .unwrap_or(p[0]);
+    let (mut pivot, mut most) = (p[0], None);
+    for (k, &u) in p.iter().chain(&x).enumerate() {
+        let covered = intersection_size(&p, &adj[u]);
+        if most.is_none_or(|m| covered > m) {
+            (pivot, most) = (u, Some(covered));
+        }
+        if covered == p.len() - usize::from(k < p.len()) {
+            break;
+        }
+    }
     let candidates: Vec<usize> = p
         .iter()
         .copied()
@@ -139,8 +161,16 @@ fn bron_kerbosch(
         .collect();
     let mut p = p;
     for v in candidates {
+        let p2 = intersect(&p, &adj[v]);
         r.push(v);
-        bron_kerbosch(adj, r, intersect(&p, &adj[v]), intersect(&x, &adj[v]), out);
+        if p2.is_empty() {
+            // R + v is maximal unless an excluded node is adjacent to v.
+            if !intersects(&x, &adj[v]) {
+                out.push(r.clone());
+            }
+        } else {
+            bron_kerbosch(adj, r, p2, intersect(&x, &adj[v]), out);
+        }
         r.pop();
         if let Ok(i) = p.binary_search(&v) {
             p.remove(i);
@@ -154,9 +184,53 @@ fn maximal_cliques(g: &Frozen) -> Vec<Vec<usize>> {
     maximal_cliques_of(&simple_adj(g))
 }
 
-/// Maximal cliques of a simple graph given as sorted adjacency lists.
+/// A degeneracy ordering in `O(n + m)` (Batagelj–Zaversnik bucket sort; unlike
+/// [`degeneracy_order`], ties are not broken by index).
+fn bucket_degeneracy_order(adj: &[Vec<usize>]) -> Vec<usize> {
+    let n = adj.len();
+    let mut deg: Vec<usize> = adj.iter().map(Vec::len).collect();
+    let top = deg.iter().copied().max().unwrap_or(0);
+    // bin[d] = first position of degree d in `vert`, which lists the nodes by current degree.
+    let mut bin = vec![0usize; top + 1];
+    for &d in &deg {
+        bin[d] += 1;
+    }
+    let mut start = 0;
+    for b in &mut bin {
+        (*b, start) = (start, start + *b);
+    }
+    let mut pos = vec![0usize; n];
+    let mut vert = vec![0usize; n];
+    for v in 0..n {
+        pos[v] = bin[deg[v]];
+        vert[pos[v]] = v;
+        bin[deg[v]] += 1;
+    }
+    for d in (1..=top).rev() {
+        bin[d] = bin[d - 1];
+    }
+    bin[0] = 0;
+    for i in 0..n {
+        let v = vert[i];
+        for &u in &adj[v] {
+            if deg[u] > deg[v] {
+                let (du, pu) = (deg[u], pos[u]);
+                let pw = bin[du];
+                let w = vert[pw];
+                if u != w {
+                    (pos[u], vert[pu], pos[w], vert[pw]) = (pw, w, pu, u);
+                }
+                bin[du] += 1;
+                deg[u] -= 1;
+            }
+        }
+    }
+    vert
+}
+
+/// Maximal cliques of a simple graph given as sorted adjacency lists (in no particular order).
 pub(crate) fn maximal_cliques_of(adj: &[Vec<usize>]) -> Vec<Vec<usize>> {
-    let order = degeneracy_order(adj);
+    let order = bucket_degeneracy_order(adj);
     let mut pos = vec![0usize; adj.len()];
     for (i, &v) in order.iter().enumerate() {
         pos[v] = i;
