@@ -168,11 +168,15 @@ assert cg.common_ancestor(shipped, fixed) == base.version_id
 
 ## Save, load and deduplicate versions
 
-The encoding is canonical, so equal content gives equal bytes and a content hash is a stable
-deduplication key. Loading starts a new lineage (version IDs are process-local).
+Loading starts a new lineage (version IDs are process-local). To deduplicate graphs by content,
+key them by `content_digest()`: it covers the direction, the nodes, the weighted edges and the
+attributes, but not the commit message, the timestamp or the lineage. The saved bytes
+(`to_bytes()`, `cg.save`) are canonical too, but they also encode the message and the timestamp,
+so the same graph committed with another message or timestamp has different bytes: hash the bytes
+to identify a saved file's whole payload, and use `commit_id` to identify a version together with
+its history.
 
 ```python
-import hashlib
 import tempfile
 from pathlib import Path
 
@@ -181,8 +185,18 @@ with tempfile.TemporaryDirectory() as tmp:
     cg.save(shipped, path)                                 # atomic replace
     reloaded = cg.load(path)
 assert reloaded.edges() == shipped.edges()
-again = cg.from_edges(shipped.edges(), directed=False, message=shipped.message)
-assert hashlib.sha256(again.to_bytes()).hexdigest() == hashlib.sha256(shipped.to_bytes()).hexdigest()
+
+renamed = shipped.branch().commit("same roads, new message")
+stamped = shipped.branch().commit(shipped.message, timestamp=1_700_000_000)
+by_content: dict[str, cg.Snapshot] = {}
+for version in (shipped, reloaded, renamed, stamped):
+    by_content.setdefault(version.content_digest(), version)  # one entry per graph content
+    assert cg.diff_by_content(shipped, version).is_empty
+assert list(by_content.values()) == [shipped]
+for version in (renamed, stamped):
+    assert version.to_bytes() != shipped.to_bytes()        # other metadata, other bytes
+    assert version.commit_id != shipped.commit_id          # another history
+assert reloaded.to_bytes() == shipped.to_bytes()           # same content and metadata
 ```
 
 Snapshots also pickle (same encoding), so they can be sent to worker processes; workers get a new
