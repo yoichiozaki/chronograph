@@ -54,14 +54,15 @@
 //! # Ok::<(), chronograph_core::Error>(())
 //! ```
 
+use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{
     IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs,
 };
 use std::str::FromStr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -785,7 +786,56 @@ struct Shared {
     repo: Repository,
     token: Option<String>,
     stop: AtomicBool,
-    active: AtomicUsize,
+    /// Set by [`RepositoryServer::drain`]: requests not yet executing are refused.
+    draining: AtomicBool,
+    connections: Mutex<Connections>,
+    /// Notified whenever a connection ends.
+    ended: Condvar,
+}
+
+/// The connections being served: a handle to cut each one short and whether it is executing
+/// its request.
+#[derive(Default)]
+struct Connections {
+    open: HashMap<u64, (Option<TcpStream>, bool)>,
+    next: u64,
+}
+
+impl Shared {
+    fn connections(&self) -> MutexGuard<'_, Connections> {
+        self.connections
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Registers a new connection; `None` if the server is full.
+    fn open(&self, stream: &TcpStream) -> Option<u64> {
+        let mut c = self.connections();
+        if c.open.len() >= MAX_CONNECTIONS {
+            return None;
+        }
+        let id = c.next;
+        c.next += 1;
+        c.open.insert(id, (stream.try_clone().ok(), false));
+        Some(id)
+    }
+
+    /// Marks connection `id` as executing its request, unless the server is draining.
+    fn begin(&self, id: u64) -> bool {
+        let mut c = self.connections();
+        if self.draining.load(Ordering::SeqCst) {
+            return false;
+        }
+        if let Some(entry) = c.open.get_mut(&id) {
+            entry.1 = true;
+        }
+        true
+    }
+
+    fn close(&self, id: u64) {
+        self.connections().open.remove(&id);
+        self.ended.notify_all();
+    }
 }
 
 /// Serves a [`Repository`] over HTTP to [`RemoteRepository`] clients (see the module
@@ -837,7 +887,9 @@ impl RepositoryServer {
             repo,
             token,
             stop: AtomicBool::new(false),
-            active: AtomicUsize::new(0),
+            draining: AtomicBool::new(false),
+            connections: Mutex::new(Connections::default()),
+            ended: Condvar::new(),
         });
         let worker = Arc::clone(&shared);
         let acceptor = thread::Builder::new()
@@ -863,9 +915,51 @@ impl RepositoryServer {
 
     /// Stops accepting connections; requests in progress complete on their own threads. Returns
     /// once the accepting thread has ended and the port is released (unless the server cannot
-    /// reach its own address, in which case the thread ends at its next connection).
+    /// reach its own address, in which case the thread ends at its next connection). See
+    /// [`RepositoryServer::drain`] to wait for the requests in progress.
     pub fn stop(mut self) {
         self.shutdown();
+    }
+
+    /// Stops gracefully, for example before a serving process exits: stops accepting
+    /// connections like [`RepositoryServer::stop`], refuses the requests that are not being
+    /// executed yet (nothing was done for them, and clients retry; idle connections are closed
+    /// where the platform allows, and are not waited for), and waits up to `timeout` for the
+    /// requests being executed to complete, their replies, ref updates and the release of their
+    /// lock files included. Returns whether they all completed in time.
+    pub fn drain(mut self, timeout: Duration) -> bool {
+        self.shutdown();
+        let deadline = Instant::now().checked_add(timeout);
+        let mut c = self.shared.connections();
+        self.shared.draining.store(true, Ordering::SeqCst);
+        for (stream, executing) in c.open.values() {
+            if let (Some(stream), false) = (stream, executing) {
+                // Wakes a blocked read on POSIX; Windows leaves it blocked until its deadline,
+                // which is harmless, as such a connection can no longer execute anything.
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+        }
+        while c.open.values().any(|&(_, executing)| executing) {
+            c = match deadline {
+                Some(deadline) => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return false;
+                    }
+                    self.shared
+                        .ended
+                        .wait_timeout(c, left)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0
+                }
+                None => self
+                    .shared
+                    .ended
+                    .wait(c)
+                    .unwrap_or_else(PoisonError::into_inner),
+            };
+        }
+        true
     }
 
     /// Serves until the process ends, for programs whose only job is to serve (nothing can stop
@@ -909,20 +1003,19 @@ fn accept(listener: TcpListener, shared: Arc<Shared>) {
                 continue;
             }
         };
-        if shared.active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
-            shared.active.fetch_sub(1, Ordering::SeqCst);
+        let Some(id) = shared.open(&stream) else {
             refuse_busy(&stream);
             continue;
-        }
+        };
         let worker = Arc::clone(&shared);
         let spawned = thread::Builder::new()
             .name("chronograph-connection".into())
             .spawn(move || {
-                serve_connection(&stream, &worker);
-                worker.active.fetch_sub(1, Ordering::SeqCst);
+                serve_connection(&stream, &worker, id);
+                worker.close(id);
             });
         if spawned.is_err() {
-            shared.active.fetch_sub(1, Ordering::SeqCst);
+            shared.close(id);
         }
     }
 }
@@ -1113,14 +1206,14 @@ fn respond(mut stream: &TcpStream, method: &str, reply: Reply) -> io::Result<()>
     stream.flush()
 }
 
-fn serve_connection(stream: &TcpStream, shared: &Shared) {
+fn serve_connection(stream: &TcpStream, shared: &Shared, id: u64) {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_write_timeout(Some(SERVER_TIMEOUT));
     let mut reader = BufReader::new(DeadlineReader {
         stream,
         deadline: Some(Instant::now() + HEAD_DEADLINE),
     });
-    let (method, reply, read_all) = handle(stream, &mut reader, shared);
+    let (method, reply, read_all) = handle(stream, &mut reader, shared, id);
     let _ = respond(stream, &method, reply);
     if !read_all {
         reader.get_mut().deadline = Some(Instant::now() + LINGER_TIME);
@@ -1128,12 +1221,13 @@ fn serve_connection(stream: &TcpStream, shared: &Shared) {
     }
 }
 
-/// Answers one request. Returns the method, the reply, and whether the whole request was read.
-/// The token, the path and the body size are checked before the body is read.
+/// Answers one request on connection `id`. Returns the method, the reply, and whether the whole
+/// request was read. The token, the path and the body size are checked before the body is read.
 fn handle(
     stream: &TcpStream,
     reader: &mut BufReader<DeadlineReader<'_>>,
     shared: &Shared,
+    id: u64,
 ) -> (String, Reply, bool) {
     let head = match read_head(reader) {
         Ok(head) => head,
@@ -1173,6 +1267,14 @@ fn handle(
         Ok(body) => body,
         Err(_) => return (method, Reply::bad_request("incomplete body"), false),
     };
+    if !shared.begin(id) {
+        // Draining: nothing was done; clients retry `Busy`.
+        return (
+            method,
+            Reply::text(503, "Busy\nthe server is shutting down"),
+            true,
+        );
+    }
     let reply = execute(action, &body, &shared.repo).unwrap_or_else(|e| Reply::error(&e));
     (method, reply, true)
 }

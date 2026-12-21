@@ -606,12 +606,18 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
 
 - `repo.serve(host="127.0.0.1", port=0, *, token=None)` serves a repository from background
   threads and returns a `RepositoryServer` (`.url`, `.address`, `.running`, `stop()`,
-  `wait(timeout=None)`, a context manager that stops it on exit). Port 0 picks a free port; the
-  default host accepts local connections only. With a `token` (visible ASCII without spaces),
-  every request must send it as `Authorization: Bearer <token>`. From a shell,
+  `drain(timeout=30.0)`, `wait(timeout=None)`, a context manager that stops it on exit). Port 0
+  picks a free port; the default host accepts local connections only. With a `token` (visible
+  ASCII without spaces), every request must send it as `Authorization: Bearer <token>`. `stop()`
+  only stops accepting connections (requests in progress complete on their own threads);
+  `drain()` also refuses the requests not executing yet (clients retry them), closes idle
+  connections, and waits up to `timeout` seconds for the requests being executed, ref updates
+  and lock files included, returning whether they all completed. From a shell,
   `python -m chronograph serve PATH [--host H] [--port P] [--init]` serves until interrupted,
-  prints the URL as its first line, and takes the token from the environment variable
-  `CHRONOGRAPH_TOKEN` (`--token-env` names another), so it never appears in process listings.
+  then drains for at most 30 seconds before it exits (exit status 1 if requests had to be
+  abandoned); it prints the URL as its first line, and takes the token from the environment
+  variable `CHRONOGRAPH_TOKEN` (`--token-env` names another), so it never appears in process
+  listings.
 - `RemoteRepository(url, *, token=None, timeout=30.0)` names a served repository
   (`http://host[:port][/prefix]`); it connects only when used, and every `push`, `fetch`, `pull`
   and `clone_from` accepts it in place of a `Repository`. `refs()` and `get_ref(name)` read the

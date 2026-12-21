@@ -553,10 +553,13 @@ combine and `update` when a change depends on everything before it.
 `RemoteRepository(url, *, token=None, timeout=30.0)` is a repository served by `serve`
 (`http://host[:port][/prefix]`; `url`, `timeout` properties; `refs()`, `get_ref(name)`); it
 pickles with its URL, token and timeout. `RepositoryServer` has `url`, `address` (`(host, port)`),
-`running`, `stop()` and `wait(timeout=None)` (returns whether the server stopped; Ctrl+C
-interrupts it) and stops when a `with` block ends. On a server machine,
+`running`, `stop()` (stops accepting connections), `drain(timeout=30.0)` (stops, then waits for
+the requests being executed; returns whether they all completed) and `wait(timeout=None)`
+(returns whether the server stopped; Ctrl+C interrupts it) and stops when a `with` block ends. On
+a server machine,
 `CHRONOGRAPH_TOKEN=... python -m chronograph serve /data/graphs --host 0.0.0.0 --port 9000`
-serves a repository until interrupted (`--init` creates it; the first output line is the URL).
+serves a repository until interrupted, then completes the requests in progress (`--init` creates
+it; the first output line is the URL).
 There is no TLS: put a TLS-terminating proxy or an SSH tunnel in front of servers reachable from
 untrusted networks ([protocol and limits](format.md#replication-protocol)).
 

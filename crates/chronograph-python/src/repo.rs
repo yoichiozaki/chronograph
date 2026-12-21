@@ -568,8 +568,10 @@ pub(crate) fn _open_remote_repository(
 
 /// A running ``Repository.serve`` server. ``url`` is what clients pass to
 /// ``RemoteRepository``; ``stop()``, leaving a ``with`` block, or garbage collection stops it
-/// (requests in progress complete). ``wait()`` blocks until another thread stops it, so a
-/// program whose only job is to serve can end with ``server.wait()`` (Ctrl+C interrupts it).
+/// (requests in progress complete on their own threads), and ``drain()`` stops it and waits for
+/// the requests in progress. ``wait()`` blocks until another thread stops it, so a program whose
+/// only job is to serve can end with ``server.wait()`` (Ctrl+C interrupts it) followed by
+/// ``server.drain()``.
 #[pyclass(name = "RepositoryServer", module = "chronograph", frozen)]
 pub(crate) struct PyRepositoryServer {
     server: Mutex<Option<core::RepositoryServer>>,
@@ -607,7 +609,8 @@ impl PyRepositoryServer {
         self.is_running()
     }
 
-    /// Stops accepting connections (idempotent).
+    /// Stops accepting connections (idempotent). Requests in progress complete on their own
+    /// threads; see ``drain`` to wait for them.
     fn stop(&self, py: Python<'_>) {
         let server = self
             .server
@@ -617,6 +620,26 @@ impl PyRepositoryServer {
         if let Some(server) = server {
             py.detach(move || server.stop());
         }
+    }
+
+    /// Stops gracefully, for example before the process exits: stops accepting connections,
+    /// refuses the requests that are not being executed yet (clients retry them; idle
+    /// connections are closed and not waited for), and waits up to ``timeout`` seconds for the
+    /// requests being executed to complete, with their replies, ref updates and lock files.
+    /// Returns whether they all completed in time. A server stopped already (by ``stop()``,
+    /// which does not wait) returns True at once.
+    #[pyo3(signature = (timeout = 30.0))]
+    fn drain(&self, py: Python<'_>, timeout: f64) -> PyResult<bool> {
+        let timeout = seconds("timeout", timeout, false)?;
+        let server = self
+            .server
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        Ok(match server {
+            Some(server) => py.detach(move || server.drain(timeout)),
+            None => true,
+        })
     }
 
     /// Blocks until the server is stopped (by another thread), or for at most ``timeout``

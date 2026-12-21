@@ -817,6 +817,82 @@ class RemoteReplication(RepoTest):
         )
         self.assertEqual(port.returncode, 2, port.stderr)
 
+    def test_interrupted_command_line_completes_requests_in_progress(self) -> None:
+        origin = self.repo("origin")
+        g = cg.Graph()
+        g.add_node("a")
+        base = origin.publish("main", g.commit("base"), base=None).commit_id
+        local = cg.Repository.clone_from(origin, self.root / "local")
+        with local.transaction("main", message="next") as w:
+            w.add_node("b")
+        new = local.get_ref("main")
+        # The child runs the command line in its main thread. Once a push waits inside the server
+        # for a ref lock held by "another writer", Ctrl+C interrupts `wait()`; the lock is
+        # released only afterwards, so the push completes only if the command line drains.
+        script = textwrap.dedent(
+            """
+            import _thread
+            import socket
+            import sys
+            import threading
+            import time
+
+            import chronograph as cg
+            from chronograph.__main__ import main
+
+            origin, local = cg.Repository(sys.argv[1]), cg.Repository(sys.argv[2])
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", 0))
+                port = probe.getsockname()[1]
+            remote = cg.RemoteRepository(f"http://127.0.0.1:{port}", timeout=60)
+            lock = origin.path / "refs" / "main.lock"
+            lock.write_text("another writer\\n")
+            pushed = []
+
+            def push():
+                for _ in range(400):
+                    try:
+                        remote.refs()
+                        break
+                    except cg.RepositoryError:
+                        time.sleep(0.05)
+                pushed.append(local.push(remote, "main"))
+
+            def interrupt():
+                new = local.get_ref("main")
+                while new not in origin:
+                    time.sleep(0.01)
+                time.sleep(1.0)
+                _thread.interrupt_main()
+                time.sleep(0.5)
+                lock.unlink()
+
+            threads = [threading.Thread(target=push), threading.Thread(target=interrupt)]
+            for t in threads:
+                t.start()
+            code = main(["serve", str(origin.path), "--port", str(port)])
+            state = (code, origin.get_ref("main"), lock.exists())
+            for t in threads:
+                t.join()
+            print(*state, *pushed)
+            """
+        )
+        child = subprocess.run(
+            [sys.executable, "-I", "-c", script, str(origin.path), str(local.path)],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        self.assertEqual(child.returncode, 0, child.stderr)
+        self.assertIn("completing the requests in progress", child.stderr)
+        # At the moment the command line returned, the push had completed and left no lock.
+        url, result = child.stdout.splitlines()
+        self.assertTrue(url.startswith("http://127.0.0.1:"), url)
+        self.assertEqual(result.split(), ["0", str(new), "False", str(new)], child.stderr)
+        self.assertEqual(origin.get_ref("main"), new)
+        self.assertNotEqual(new, base)
+
     def test_processes_push_to_one_server(self) -> None:
         origin = self.repo("origin")
         g = cg.Graph()

@@ -404,6 +404,78 @@ fn replication_throughput() {
     server.stop();
 }
 
+/// Starts pushing a new commit of a clone to `remote`'s `main` while another writer holds the
+/// ref lock of the served repository at `origin`, and returns once the server is executing the
+/// ref update: the pushing thread, the commit, and the lock file.
+fn push_into_held_lock(
+    tmp: &TempDir,
+    remote: RemoteRepository,
+    origin: &Repository,
+    clone: &str,
+) -> (
+    std::thread::JoinHandle<chronograph_core::Result<CommitId>>,
+    CommitId,
+    PathBuf,
+) {
+    let local = Repository::clone_from(&remote, tmp.join(clone)).unwrap();
+    let new = commit_on_main(&local, clone, |g| g.add_node(clone).unwrap());
+    let lock = origin.path().join("refs").join("main.lock");
+    std::fs::write(&lock, "another writer").unwrap();
+    let pusher = std::thread::spawn(move || local.push(&remote, "main"));
+    // The objects arrive first; the ref update follows at once and waits for the lock.
+    while !origin.contains(new) {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    (pusher, new, lock)
+}
+
+#[test]
+fn draining_completes_requests_in_progress_and_closes_idle_connections() {
+    use std::time::{Duration, Instant};
+    let tmp = TempDir::new();
+    let (server, remote, v1) = serve(&tmp, None);
+    let origin = Repository::open(tmp.join("origin")).unwrap();
+    // A connection that never sends its request is closed, not waited for (it could hold the
+    // server for 30 seconds).
+    let mut idle = TcpStream::connect(server.local_addr()).unwrap();
+    let (pusher, new, lock) = push_into_held_lock(&tmp, remote, &origin, "late");
+    let released = lock.clone();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        std::fs::remove_file(released).unwrap();
+    });
+    let started = Instant::now();
+    assert!(server.drain(Duration::from_secs(20)));
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "idle connection waited for"
+    );
+    // The ref update completed and released its lock before drain returned.
+    assert_eq!(origin.get_ref("main").unwrap(), Some(new));
+    assert!(!lock.exists());
+    assert_eq!(pusher.join().unwrap().unwrap(), new);
+    release.join().unwrap();
+    let mut rest = Vec::new();
+    let _ = idle.read_to_end(&mut rest);
+    assert!(
+        rest.is_empty() || rest.starts_with(b"HTTP/1.1 400"),
+        "{rest:?}"
+    );
+    assert_ne!(new, v1);
+
+    // A request that outlasts the timeout is reported, and the server stays stopped.
+    let tmp = TempDir::new();
+    let (server, remote, _) = serve(&tmp, None);
+    let url = server.url();
+    let origin = Repository::open(tmp.join("origin")).unwrap();
+    let (pusher, new, lock) = push_into_held_lock(&tmp, remote, &origin, "stuck");
+    assert!(!server.drain(Duration::from_millis(200)));
+    assert!(TcpStream::connect(url.trim_start_matches("http://")).is_err());
+    std::fs::remove_file(&lock).unwrap();
+    assert_eq!(pusher.join().unwrap().unwrap(), new);
+}
+
 #[test]
 fn a_stopped_server_refuses_connections() {
     let tmp = TempDir::new();
