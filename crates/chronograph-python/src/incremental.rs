@@ -129,6 +129,19 @@ pub(crate) fn pagerank_index(
     Ok(PyPageRankIndex { inner })
 }
 
+/// The ``radius`` of ``local_index``: an int in the native size range (LimitExceededError
+/// outside it).
+pub(crate) struct Radius(usize);
+
+impl<'a, 'py> FromPyObject<'a, 'py> for Radius {
+    type Error = PyErr;
+
+    fn extract(obj: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        let range = format!("0..=2**{} - 1", usize::BITS);
+        crate::int_value::<usize>(&obj, "radius", &range).map(Radius)
+    }
+}
+
 /// Failure of a local function: chronograph's own or the Python function's exception.
 enum Failure {
     Core(core::Error),
@@ -293,15 +306,20 @@ impl PyLocalIndex {
 /// (in either version, ignoring direction) and shares every other value. The function must
 /// depend only on the graph within ``radius`` hops of the node (nodes, edges, weights and
 /// attributes) and return an attribute value (or None); its exceptions propagate. TypeError if
-/// ``function`` is not callable (also for an empty snapshot, where it is not called yet).
+/// ``function`` is not callable (also for an empty snapshot, where it is not called yet);
+/// LimitExceededError for a ``radius`` outside ``0..=2**64 - 1`` (the native size range).
 #[pyfunction]
-#[pyo3(signature = (snapshot, function, *, radius = 1))]
+#[pyo3(
+    signature = (snapshot, function, *, radius = Radius(1)),
+    text_signature = "(snapshot, function, *, radius=1)"
+)]
 pub(crate) fn local_index(
     py: Python<'_>,
     snapshot: PyRef<'_, PySnapshot>,
     function: Py<PyAny>,
-    radius: usize,
+    radius: Radius,
 ) -> PyResult<PyLocalIndex> {
+    let radius = radius.0;
     if !function.bind(py).is_callable() {
         return Err(pyo3::exceptions::PyTypeError::new_err(format!(
             "function must be callable, not {}",

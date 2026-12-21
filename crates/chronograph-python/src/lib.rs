@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use chronograph_core as core;
 use pyo3::buffer::PyBuffer;
-use pyo3::exceptions::{PyRuntimeError, PyTypeError};
+use pyo3::exceptions::{PyOverflowError, PyRuntimeError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::sync::MutexExt;
 use pyo3::types::{
@@ -320,6 +320,46 @@ fn check_weight(obj: &Bound<'_, PyAny>) -> PyResult<u64> {
         )));
     }
     obj.extract::<u64>()
+}
+
+/// Extracts the fixed-width integer argument ``name``: a value outside the type's ``range``
+/// raises LimitExceededError (an OverflowError; never truncated or wrapped), and other failures
+/// (wrong types) raise what the extraction raises, prefixed with the argument like PyO3 does.
+pub(crate) fn int_arg<'py, T>(obj: &Bound<'py, PyAny>, name: &str, range: &str) -> PyResult<T>
+where
+    T: for<'a> FromPyObject<'a, 'py, Error = PyErr>,
+{
+    int_value(obj, name, range).map_err(|e| {
+        let py = obj.py();
+        if e.get_type(py).is(py.get_type::<PyTypeError>()) {
+            PyTypeError::new_err(format!("argument '{name}': {}", e.value(py)))
+        } else {
+            e
+        }
+    })
+}
+
+/// Like ``int_arg`` without the prefix (for ``FromPyObject`` implementations, whose errors PyO3
+/// prefixes itself).
+pub(crate) fn int_value<'py, T>(obj: &Bound<'py, PyAny>, name: &str, range: &str) -> PyResult<T>
+where
+    T: for<'a> FromPyObject<'a, 'py, Error = PyErr>,
+{
+    obj.extract::<T>().map_err(|e| {
+        if e.is_instance_of::<PyOverflowError>(obj.py()) {
+            exc::LimitExceededError::new_err((format!("{name} must be in {range}"),))
+        } else {
+            e
+        }
+    })
+}
+
+/// The range of a commit timestamp (``int_arg``).
+const TIMESTAMP_RANGE: &str = "-2**63..=2**63 - 1";
+
+fn timestamp_arg(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<i64>> {
+    obj.map(|t| int_arg::<i64>(t, "timestamp", TIMESTAMP_RANGE))
+        .transpose()
 }
 
 fn check_id(obj: &Bound<'_, PyAny>, what: &str) -> PyResult<String> {
@@ -1035,16 +1075,18 @@ impl PyGraph {
     }
 
     /// Freezes the working state into a new immutable Snapshot (even if nothing changed).
-    /// ``timestamp`` is an optional int on any scale (for example Unix milliseconds; Chronograph
-    /// never reads a clock) that must not be earlier than the parent's time (InvalidValueError,
-    /// and nothing changes); see ``Snapshot.as_of``.
+    /// ``timestamp`` is an optional int in ``-2**63..=2**63 - 1`` on any scale (for example Unix
+    /// milliseconds; Chronograph never reads a clock) that must not be earlier than the parent's
+    /// time (InvalidValueError; LimitExceededError outside the range; nothing changes either
+    /// way); see ``Snapshot.as_of``.
     #[pyo3(signature = (message = "", *, timestamp = None))]
     fn commit(
         &self,
         py: Python<'_>,
         message: &str,
-        timestamp: Option<i64>,
+        timestamp: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<PySnapshot> {
+        let timestamp = timestamp_arg(timestamp)?;
         let mut graph = self.lock(py)?;
         let inner = match timestamp {
             None => graph.commit(message),
@@ -1209,10 +1251,13 @@ impl PySnapshot {
     /// The newest version of this history whose time is at most ``timestamp``, or None if every
     /// version is later. A commit's time is its timestamp or, without one, that of its nearest
     /// timestamped ancestor; versions with no timestamp on their history count as earliest.
-    fn as_of(&self, py: Python<'_>, timestamp: i64) -> Option<PySnapshot> {
+    /// LimitExceededError for a ``timestamp`` outside ``-2**63..=2**63 - 1``.
+    fn as_of(&self, py: Python<'_>, timestamp: &Bound<'_, PyAny>) -> PyResult<Option<PySnapshot>> {
+        let timestamp = int_arg::<i64>(timestamp, "timestamp", TIMESTAMP_RANGE)?;
         let snap = self.inner.clone();
-        py.detach(move || snap.as_of(timestamp))
-            .map(|inner| PySnapshot { inner })
+        Ok(py
+            .detach(move || snap.as_of(timestamp))
+            .map(|inner| PySnapshot { inner }))
     }
 
     /// The commits from the root to this version as (version_id, timestamp, message), oldest
@@ -2260,7 +2305,7 @@ fn diff_since_common_ancestor(
 /// on one side takes that side's value; identical changes agree; different changes on both sides,
 /// or a combination that is not a valid graph, raise MergeConflictError (with ``.conflicts``).
 /// LineageError for unrelated lineages. ``timestamp`` is the merge commit's optional
-/// timestamp (not earlier than the time of ``ours``).
+/// timestamp in ``-2**63..=2**63 - 1`` (not earlier than the time of ``ours``).
 #[pyfunction]
 #[pyo3(signature = (ours, theirs, message = "", *, timestamp = None))]
 fn merge(
@@ -2268,8 +2313,9 @@ fn merge(
     ours: PyRef<'_, PySnapshot>,
     theirs: PyRef<'_, PySnapshot>,
     message: &str,
-    timestamp: Option<i64>,
+    timestamp: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PySnapshot> {
+    let timestamp = timestamp_arg(timestamp)?;
     let (a, b, message) = (
         ours.inner.clone(),
         theirs.inner.clone(),
@@ -2988,14 +3034,17 @@ impl PyCoreNumbers {
         self.inner.core_number(&check_id(node, "node")?).py()
     }
 
-    /// Nodes of the k-core (core number at least k), sorted by ID.
-    fn k_core<'py>(&self, py: Python<'py>, k: u32) -> PyResult<Bound<'py, PyList>> {
+    /// Nodes of the k-core (core number at least k), sorted by ID. LimitExceededError for a ``k``
+    /// outside ``0..=2**32 - 1``.
+    fn k_core<'py>(&self, py: Python<'py>, k: &Bound<'_, PyAny>) -> PyResult<Bound<'py, PyList>> {
+        let k = int_arg::<u32>(k, "k", "0..=2**32 - 1")?;
         names_to_list(py, &self.inner.k_core(k))
     }
 
-    /// Number of nodes in the k-core.
-    fn k_core_size(&self, k: u32) -> usize {
-        self.inner.k_core_size(k)
+    /// Number of nodes in the k-core (``k`` as for ``k_core``).
+    fn k_core_size(&self, k: &Bound<'_, PyAny>) -> PyResult<usize> {
+        let k = int_arg::<u32>(k, "k", "0..=2**32 - 1")?;
+        Ok(self.inner.k_core_size(k))
     }
 
     /// {node: core number} for every node.

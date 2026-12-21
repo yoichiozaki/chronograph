@@ -37,7 +37,7 @@ assert (g.parent_id, g.uncommitted) == (base.version_id, False)
 | `set_edge_attr(u, v, key, value)`, `del_edge_attr(u, v, key)`, `update_edge_attrs(u, v, attrs)`, `set_edge_attributes(values)`, `edge_attrs(u, v)` | The same for edges (`values` is `{(u, v): attrs}`). |
 | `apply_diff(changes)` | Replays a change set with three-way conflict detection (see below). |
 | `has_node(id)`, `has_edge(u, v)`, `weight(u, v)`, `len(g)`, `id in g` | Reads of the working state. |
-| `commit(message="", *, timestamp=None)` | Freezes the working state into a new `Snapshot` (also when nothing changed); `timestamp` is an optional `int` that must not be earlier than the parent's time ([time travel](#time-travel-timestamps-ancestor-and-as_of)). |
+| `commit(message="", *, timestamp=None)` | Freezes the working state into a new `Snapshot` (also when nothing changed); `timestamp` is an optional `int` in `-2**63..=2**63 - 1` that must not be earlier than the parent's time ([time travel](#time-travel-timestamps-ancestor-and-as_of)). |
 
 Batches consume the iterable first, validate everything and then apply all or nothing; the error
 raised is the first problem in input order. Pass very large imports in bounded chunks (for
@@ -229,7 +229,7 @@ or `edge` that the other side gave the attributes `keys`).
 
 ## Time travel: timestamps, `ancestor` and `as_of`
 
-Commits can carry caller-supplied timestamps (any `int` scale; Chronograph never reads a clock),
+Commits can carry caller-supplied timestamps (signed 64-bit `int`s on any scale; Chronograph never reads a clock),
 and any earlier version of a history can be rebuilt from the stored deltas as that very version:
 
 ```python
@@ -620,7 +620,7 @@ matching built-in exception:
 | `ReplayConflictError` | `ValueError` | a commit that does not apply during `rebase` or `amend` (a `MergeConflictError`) | `.version_id`, `.conflicts` |
 | `NotConnectedError` | `ValueError` | an algorithm-library measure that needs a connected (strongly connected) graph | |
 | `ConvergenceError` | `RuntimeError` | an iteration of the algorithm library that misses its tolerance within `max_iter` | `.iterations` |
-| `LimitExceededError` | `OverflowError` | weight above `2**64 - 1`, attribute integer outside 64 bits, distance or size overflow, too many IDs | |
+| `LimitExceededError` | `OverflowError` | weight above `2**64 - 1`, attribute integer or timestamp outside 64 bits, an integer argument outside its native range (`k_core(k)`, `local_index(..., radius=...)`), distance or size overflow, too many IDs | |
 | `RepositoryError` | `OSError` | a path that is not a repository, a file-system failure, an unreachable `RemoteRepository` or a wrong token | |
 | `RepositoryLockedError` | `TimeoutError` | a ref lock held longer than `lock_timeout` (a `RepositoryError`) | |
 | `CommitNotFoundError`, `RefNotFoundError` | `KeyError` | a commit or ref the repository does not have | `.commit_id` / `.name` |

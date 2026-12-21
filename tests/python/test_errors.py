@@ -151,6 +151,49 @@ class Hierarchy(unittest.TestCase):
         exc = raised(lambda: g.set_weight("a", "b", -3))
         self.assertIn("-3", str(exc))
 
+    def test_fixed_width_integer_arguments_raise_limit_exceeded_error(self) -> None:
+        base = cg.from_edges([("a", "b"), ("b", "c"), ("c", "a")], directed=False)
+        g = base.branch()
+        g.add_node("pending")
+        cores = cg.core_numbers(base)
+        out_of_range: list[Callable[[], object]] = [
+            lambda: g.commit(timestamp=2**63),
+            lambda: g.commit(timestamp=-(2**63) - 1),
+            lambda: cg.merge(base, base, timestamp=2**63),
+            lambda: base.as_of(2**63),
+            lambda: base.as_of(-(2**63) - 1),
+            lambda: cores.k_core(2**32),
+            lambda: cores.k_core(-1),
+            lambda: cores.k_core_size(2**32),
+            lambda: cg.local_index(base, lambda s, n: 1, radius=2**64),
+            lambda: cg.local_index(base, lambda s, n: 1, radius=-1),
+        ]
+        for call in out_of_range:
+            exc = raised(call)
+            with self.subTest(exc=repr(exc)):
+                self.assertIs(type(exc), cg.LimitExceededError)
+                self.assertIsInstance(exc, OverflowError)
+                self.assertIn(" must be in ", str(exc))
+        wrong_types: list[Callable[[], object]] = [
+            lambda: g.commit(timestamp="1"),  # type: ignore[arg-type]
+            lambda: base.as_of(1.5),  # type: ignore[arg-type]
+            lambda: cores.k_core("1"),  # type: ignore[arg-type]
+            lambda: cg.local_index(base, lambda s, n: 1, radius=1.0),  # type: ignore[arg-type]
+        ]
+        for call in wrong_types:
+            exc = raised(call)
+            with self.subTest(exc=repr(exc)):
+                self.assertIs(type(exc), TypeError)
+        # The bounds themselves are valid, and a rejected commit keeps the pending edits.
+        self.assertTrue(g.uncommitted)
+        lowest = base.branch().commit(timestamp=-(2**63))
+        self.assertEqual(lowest.timestamp, -(2**63))
+        self.assertEqual(base.as_of(2**63 - 1), base)
+        self.assertEqual((cores.k_core(2**32 - 1), cores.k_core_size(0)), ([], 3))
+        self.assertEqual(cg.local_index(base, lambda s, n: 1, radius=0).radius, 0)
+        latest = g.commit("pending", timestamp=2**63 - 1)
+        self.assertEqual((latest.timestamp, latest.has_node("pending")), (2**63 - 1, True))
+
     def test_huge_negative_weights_raise_invalid_weight_error(self) -> None:
         # Formatting this int exceeds the interpreter's default limit on int-to-str conversions.
         huge = -(10**5000)
