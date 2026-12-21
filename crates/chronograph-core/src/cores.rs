@@ -232,15 +232,9 @@ impl Cx<'_> {
         self.entry(h).core
     }
 
-    fn charge(&self) -> Step<()> {
-        if self.stats.scanned_edges + self.stats.relabeled_nodes > self.budget {
-            Err(Abort::Budget)
-        } else {
-            Ok(())
-        }
-    }
-
-    /// Neighbors of `h` other than itself in `state` without the edges in `skip`.
+    /// Neighbors of `h` other than itself in `state` without the edges in `skip`. The whole list
+    /// is reserved against the budget first: a list the budget cannot cover is neither read nor
+    /// counted as scanned.
     fn neighbors(
         &mut self,
         state: &GraphState,
@@ -248,13 +242,22 @@ impl Cx<'_> {
         h: Handle,
     ) -> Step<Vec<Handle>> {
         let adj = state.out(h);
+        self.reserve(adj.len() as u64)?;
         self.stats.scanned_edges += adj.len() as u64;
-        self.charge()?;
         Ok(adj
             .iter()
             .map(|a| a.node)
             .filter(|&w| w != h && !skip.contains(&key(h, w)))
             .collect())
+    }
+
+    /// `Err` if `work` more units would exceed the budget.
+    fn reserve(&self, work: u64) -> Step<()> {
+        if self.stats.scanned_edges + self.stats.relabeled_nodes + work > self.budget {
+            Err(Abort::Budget)
+        } else {
+            Ok(())
+        }
     }
 
     /// Neighbors of `h` with core number at least `k`.
@@ -403,9 +406,9 @@ impl Cx<'_> {
             if room >= slots * spread {
                 break c.label;
             }
+            self.reserve(1)?;
             moved.push(cursor);
             self.stats.relabeled_nodes += 1;
-            self.charge()?;
             cursor = c.next;
         };
         let step = (hi - a.label) / (n + moved.len() as u64 + 1);

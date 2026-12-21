@@ -205,6 +205,38 @@ fn builds_intersect_only_forward_lists() {
 }
 
 #[test]
+fn core_updates_do_not_count_lists_their_budget_rejects() {
+    // Removing the hub of a 1,000-leaf star: each removed edge reads the hub's list, and the
+    // fifth read would exceed the budget of max(4096, bound + 2m) entries. That list is not
+    // read, so it is not counted either; the rebuild that follows scans nothing (no edges).
+    let leaves: Vec<String> = (0..1000).map(|i| format!("l{i:04}")).collect();
+    let mut g = Graph::undirected();
+    g.add_node("hub").unwrap();
+    g.add_nodes(&leaves).unwrap();
+    for leaf in &leaves {
+        g.add_edge("hub", leaf, 1).unwrap();
+    }
+    let index = CoreNumbers::build_with(&g.commit("star"), UpdatePolicy::Dynamic).unwrap();
+    g.remove_node("hub").unwrap();
+    let target = g.commit("no hub");
+    let moved = index.at(&target).unwrap();
+    let s = moved.stats();
+    assert_eq!(s.mode, UpdateMode::Rebuild);
+    assert!(
+        s.reason.as_deref().unwrap_or("").contains("exceeded"),
+        "{s:?}"
+    );
+    assert!(
+        s.scanned_edges <= 4096 && s.scanned_edges + 1000 > 4096,
+        "{s:?}"
+    );
+    assert_eq!(
+        moved.core_numbers(),
+        core_numbers(&target).unwrap().core_numbers()
+    );
+}
+
+#[test]
 fn core_numbers_follow_insertions_and_removals() {
     let mut g = undirected(&[("a", "b"), ("b", "c"), ("c", "a"), ("c", "d")]);
     let v1 = CoreNumbers::build_with(&g.commit("triangle"), UpdatePolicy::Dynamic).unwrap();

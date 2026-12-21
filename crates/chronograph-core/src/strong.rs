@@ -362,7 +362,9 @@ impl Cx<'_> {
 
     /// Whether another path `x ⇝ y` exists inside the old component `root` of the graph without
     /// the removed arcs and without the pending insertions: bidirectional BFS growing the
-    /// smaller frontier, one budget unit per adjacency entry.
+    /// smaller frontier. Each adjacency entry examined costs one budget unit and counts as
+    /// scanned; the search stops at the first entry meeting the other side, or when the budget
+    /// is spent.
     fn reconnects(&mut self, x: Handle, y: Handle, root: Handle, budget: &mut u64) -> Reach {
         let mut seen = [HashSet::from([x]), HashSet::from([y])];
         let mut frontier = [vec![x], vec![y]];
@@ -379,13 +381,12 @@ impl Cx<'_> {
                 } else {
                     state.inc(z)
                 };
-                let cost = adj.len() as u64;
-                self.stats.scanned_edges += cost;
-                if cost > *budget {
-                    return Reach::OverBudget;
-                }
-                *budget -= cost;
                 for a in adj {
+                    if *budget == 0 {
+                        return Reach::OverBudget;
+                    }
+                    *budget -= 1;
+                    self.stats.scanned_edges += 1;
                     let w = a.node;
                     let arc = if side == 0 { (z, w) } else { (w, z) };
                     if self.pending.contains(&arc) {
@@ -504,8 +505,9 @@ impl Cx<'_> {
             }
             found.insert(root, e);
             let adj = if forward { state.out(z) } else { state.inc(z) };
-            self.stats.scanned_edges += adj.len() as u64;
+            // The whole list is reserved first: one the budget cannot cover is not counted.
             self.search_budget = self.search_budget.checked_sub(adj.len() as u64)?;
+            self.stats.scanned_edges += adj.len() as u64;
             for a in adj {
                 let w = a.node;
                 let arc = if forward { (z, w) } else { (w, z) };

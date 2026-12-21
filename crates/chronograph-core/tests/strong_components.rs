@@ -182,6 +182,46 @@ fn splitting_a_component_with_most_of_the_nodes_rebuilds() {
 }
 
 #[test]
+fn searches_count_only_the_entries_they_examine() {
+    // Removing u -> v from {u -> v, u -> a, u -> b, a -> v, b -> v, v -> u}: the bypass search
+    // reads u's two other successors, then meets them at the first predecessor of v.
+    let mut g = Graph::directed();
+    g.add_nodes(["u", "v", "a", "b"]).unwrap();
+    g.add_edges([
+        ("u", "v", 1),
+        ("u", "a", 1),
+        ("u", "b", 1),
+        ("a", "v", 1),
+        ("b", "v", 1),
+        ("v", "u", 1),
+    ])
+    .unwrap();
+    let index = StrongComponents::build_with(&g.commit("one"), UpdatePolicy::Dynamic).unwrap();
+    g.remove_edge("u", "v").unwrap();
+    let moved = index.at(&g.commit("bypassed")).unwrap();
+    let s = moved.stats();
+    assert_eq!((s.mode, s.verified_removals), (UpdateMode::Incremental, 1));
+    assert_eq!(s.scanned_edges, 3, "{s:?}");
+    // Closing a 3,000-node chain: the ordered search walks the chain until its budget of
+    // (bound + m) / 4 = 1,500 entries is spent; the list it could not reserve is not counted.
+    let names: Vec<String> = (0..3_000).map(|i| format!("c{i:04}")).collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut g = chain(&refs, 0);
+    let index = StrongComponents::build(&g.commit("chain")).unwrap();
+    g.add_edge(refs[2_999], refs[0], 1).unwrap();
+    let ring = g.commit("ring");
+    let moved = index.at(&ring).unwrap();
+    let fresh = StrongComponents::build(&ring).unwrap();
+    assert_eq!(moved.mode(), UpdateMode::Rebuild);
+    assert_eq!(
+        moved.stats().scanned_edges,
+        1_500 + fresh.stats().scanned_edges,
+        "{:?}",
+        moved.stats()
+    );
+}
+
+#[test]
 fn the_half_graph_rule_counts_live_nodes_only() {
     // The only cycle a ⇄ b is split: it holds both nodes, more than half of the graph. IDs
     // interned by a discarded sibling, or left behind by removed nodes, enlarge the handle
