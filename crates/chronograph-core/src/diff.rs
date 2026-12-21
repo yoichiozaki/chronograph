@@ -72,6 +72,11 @@ impl GraphDiff {
     /// removed entries swap and weight and attribute changes run backwards; nothing else
     /// changes. `O(k)`.
     ///
+    /// Applying it undoes an application of `self` that started from every entry's *before*
+    /// value. [`crate::Graph::apply_diff`] skips entries that already hold their *after* value,
+    /// so on another workspace the inverse can remove content the application did not create:
+    /// to undo an application there, invert the actual change `diff(before, after)` instead.
+    ///
     /// ```
     /// use chronograph_core::{Graph, diff};
     ///
@@ -109,16 +114,21 @@ impl GraphDiff {
         }
     }
 
-    /// Composes two change sets: the net change of applying `self` and then `next`, sorted like
+    /// Composes two change sets: the net transition of `self` followed by `next`, sorted like
     /// [`diff`] output (so `diff(a, b).then(&diff(b, c), directed)` equals `diff(a, c)`).
     /// Entries that cancel out disappear. `directed` tells how to match edge keys: for an
-    /// undirected graph `(u, v)` and `(v, u)` are the same edge.
+    /// undirected graph `(u, v)` and `(v, u)` are the same edge. Applying the result equals
+    /// applying `self` and then `next` from a workspace that holds every *before* value of
+    /// `self`; elsewhere the three-way rule of [`crate::Graph::apply_diff`] can tell them apart,
+    /// because a cancelled entry no longer checks its *before* value.
     ///
     /// `IncompatibleDiffs` when `next` does not start where `self` ends (it adds a node that
     /// `self` leaves present, removes one `self` leaves absent, or expects another weight for an
     /// edge than the one `self` leaves), or when either change set lists a key twice. The check
     /// is per key: whether the result is valid for a particular graph is checked when it is
-    /// applied ([`crate::Graph::apply_diff`]). `O(k log k)`.
+    /// applied ([`crate::Graph::apply_diff`]). When both (`x` then `y`) then `z` and `x` then
+    /// (`y` then `z`) are defined they are equal, but the first can be defined when the second
+    /// is not, since a cancelled entry no longer constrains what follows it. `O(k log k)`.
     ///
     /// ```
     /// use chronograph_core::{Graph, diff};

@@ -272,15 +272,45 @@ names a node, an edge or an attribute twice raises `DuplicateNodeError` / `Dupli
 `DuplicateAttributeError`, an empty ID `InvalidNodeIdError`. Typical uses: cherry-picking
 (`apply_diff(diff(parent, commit))`) and reverting (`apply_diff(diff(commit, parent))`).
 
-Change sets form an algebra over their *before* and *after* values:
+Change sets form an algebra over their *before* and *after* values, that is over state
+transitions:
 
-- `d.inverse()` swaps them: applying `d` and then `d.inverse()` restores the starting content,
-  and `diff(a, b).inverse() == diff(b, a)`.
-- `a.then(b, *, directed)` is the single change set equivalent to applying `a` and then `b`.
-  Wherever both touch the same node or edge, `b` must start from the value `a` ends with
+- `d.inverse()` swaps them, and `diff(a, b).inverse() == diff(b, a)`.
+- `a.then(b, *, directed)` is the single transition equivalent to `a` followed by `b`. Wherever
+  both touch the same node, edge or attribute, `b` must start from the value `a` ends with
   (otherwise `InvalidValueError` names the element); entries that end where they started cancel.
   `directed` states how edges are keyed (`(v, u)` is the edge `(u, v)` when undirected).
-  Composition is associative and `diff(a, b).then(diff(b, c), directed=…) == diff(a, c)`.
+  `diff(a, b).then(diff(b, c), directed=…) == diff(a, c)`, and whenever both
+  `x.then(y).then(z)` and `x.then(y.then(z))` are defined they are equal. A cancelled entry no
+  longer constrains what follows it, so the first can be defined when the second is not.
+
+These identities hold for applications that start from every entry's *before* value, such as
+`diff(a, b)` applied to `a`: then applying `d` and then `d.inverse()` restores the starting
+content, and applying `x.then(y)` equals applying `x` and then `y`. Three-way application to
+another workspace skips the entries that already hold their *after* value, so the inverse of the
+applied change set can remove content that the application did not create, and a cancelled
+entry no longer checks its *before* value. To undo an application on any workspace, keep the
+version from before it and apply the inverse of the **actual** change, `diff(before, after)`:
+
+```python
+import chronograph as cg
+
+g = cg.Graph()
+g.add_node("x")
+start = g.commit("start")
+patch = cg.Diff(added_nodes=["x", "y"])  # "x" is already present, "y" is not
+w = start.branch()
+w.apply_diff(patch)  # adds "y" only
+applied = w.commit("applied")
+
+undo = applied.branch()
+undo.apply_diff(patch.inverse())  # removes "y" and the "x" that was there before
+assert undo.commit().nodes() == []
+
+undo = applied.branch()
+undo.apply_diff(cg.diff(start, applied).inverse())  # the actual change: "y" only
+assert undo.commit().nodes() == start.nodes() == ["x"]
+```
 
 `merge(ours, theirs, message="")` is a **three-way merge**: it applies
 `diff_since_common_ancestor(ours, theirs)` to a branch of `ours` and commits the result, a new

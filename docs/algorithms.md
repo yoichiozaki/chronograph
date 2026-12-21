@@ -95,11 +95,13 @@ three-way model on 800 merges (both directions, moving lowest common ancestors) 
 `then` merges the two sorted entry lists of `a` and `b` (undirected edge keys normalized to
 `u <= v` first): a key in one list keeps its entry; a key in both must satisfy `a.after ==
 b.before` (otherwise `IncompatibleDiffs` names it) and becomes `(a.before, b.after)`, dropped when
-the two are equal. `O(K_a + K_b)` after sorting. Applying `a` and then `b` moves every key from its
-first before value to its last after value, which is exactly the composed entry; because every key
-is resolved independently, composition is associative (checked on random diff triples in
-`tests/change_sets.rs`). `diff_by_content` merges the sorted node lists and the sorted edge lists
-of the two snapshots, `O(n + m)`, so it needs no common history.
+the two are equal. `O(K_a + K_b)` after sorting. Applying `a` and then `b` from a state that holds
+every *before* value of `a` moves every key from its first before value to its last after value,
+which is exactly the composed entry (three-way application elsewhere skips entries already at
+their after value, see [semantics](semantics.md#changes-and-merges)); because every key is resolved
+independently, the two groupings of a composition are equal whenever both are defined (checked on
+random diff triples in `tests/change_sets.rs`). `diff_by_content` merges the sorted node lists and
+the sorted edge lists of the two snapshots, `O(n + m)`, so it needs no common history.
 
 **Histories and digests.** `node_history` / `edge_history` walk the metadata chain from the
 snapshot to the root and binary-search each commit's sorted delta: `O(depth · log k)` for deltas of
