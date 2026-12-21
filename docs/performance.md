@@ -61,8 +61,9 @@ independent oracle (0 mismatches).
    (1.54× on `chain`; 2.1–8.2× and 1.45× with the default policy) and 6.7–21× for connectivity
    (4.0–5.7×).
 4. **Retention.** With all 100 siblings of a cohort alive, one sibling costs 99.6–734.6 KiB of live
-   heap for C versus 6.0–6.1 MiB for an adjacency copy (88–98% less); peak RSS 74–155 MiB versus
-   714–735 MiB (shortest paths). A single version is the other way round: for directed graphs the
+   heap for C versus 6.0–6.1 MiB for an adjacency copy (88–98% less; both figures include about
+   2–3 KB of the harness's own records per sibling, see [memory](#methodology)); peak RSS 74–155 MiB
+   versus 714–735 MiB (shortest paths). A single version is the other way round: for directed graphs the
    persistent structure needs 1.9–2.0× the live heap of plain adjacency arrays (14.3–15.1 MiB vs
    7.4–7.6 MiB), for undirected graphs 1.0–1.2×, so the memory advantage starts with the first
    retained branch.
@@ -169,7 +170,14 @@ ranges show them.
 - **Memory**: a counting global allocator in the benchmark binary reports live bytes (requested
   sizes) before/after setup, the peak during each cohort, bytes per retained sibling (retain family:
   all siblings of a cohort kept alive) and bytes left after dropping them. Peak RSS of every process
-  is read from the OS by the runner. Live bytes and RSS are different quantities.
+  is read from the OS by the runner. Live bytes and RSS are different quantities. Bytes per retained
+  sibling are what dropping only the retained siblings frees while the harness's per-scenario
+  records stay allocated, so record sizes do not enter them; the records (size of a copy), the
+  handle vector and what stays allocated after the drop are reported separately. The runs quoted on
+  this page used the earlier accounting, which divided all growth during the cohort by the sibling
+  count: their bytes per sibling and bytes left after drop include the records allocated with each
+  scenario, 2,156–3,408 bytes per sibling (the difference between the reported value and what
+  dropping the siblings freed, read from the raw data of the smoke, standard and target runs).
 - **Resource limits**: before measuring, `scripts/bench.py` pilots every kind × workload × method
   with 3 retained siblings of every cohort and estimates each process's peak for the requested
   number of siblings (the profile's count, or `--scenarios`) with a 25% margin. The retain family

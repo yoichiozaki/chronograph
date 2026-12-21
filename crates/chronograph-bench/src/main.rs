@@ -608,6 +608,50 @@ fn sharing(base: &Base, live: &Live) -> Value {
     }
 }
 
+/// Memory accounting of one cohort after its scenarios ran. `kept` holds the retained siblings
+/// (empty for the stream family) and `bookkeeping` the harness's records and samples, which stay
+/// live throughout: the retained state is what dropping only the siblings frees, so record sizes
+/// never enter `bytes_per_retained_sibling`. The handle vector's buffer, the bookkeeping (size of
+/// a copy) and whatever else stays allocated after the drop are reported separately.
+fn cohort_memory<T>(
+    live_before: usize,
+    peak: usize,
+    kept: Vec<T>,
+    bookkeeping: &[&[Value]],
+) -> Value {
+    let retained = kept.len();
+    let live_retained = memory::live();
+    let mut kept = kept;
+    let t = Instant::now();
+    kept.clear(); // the sibling states only; the vector keeps its buffer
+    let drop_all_ns = ns(t);
+    let live_released = memory::live();
+    drop(kept);
+    let live_after = memory::live();
+    let state = live_retained.saturating_sub(live_released);
+    let harness: usize = bookkeeping
+        .iter()
+        .map(|items| memory::size_of_copy(items))
+        .sum();
+    let left = live_after as i64 - live_before as i64;
+    json!({
+        "live_before": live_before,
+        "peak_during": peak,
+        "peak_delta": peak - live_before,
+        "retained": retained,
+        "live_with_retained": live_retained,
+        "live_after_release": live_released,
+        "retained_state_bytes": state,
+        "bytes_per_retained_sibling": if retained > 0 { state as f64 / retained as f64 } else { 0.0 },
+        "handle_vector_bytes": live_released.saturating_sub(live_after),
+        "drop_all_ns": drop_all_ns,
+        "live_after_drop": live_after,
+        "leaked_after_drop": left,
+        "harness_record_bytes": harness,
+        "residual_after_drop": left - harness as i64,
+    })
+}
+
 fn run(a: &Args) -> Value {
     let p = a.profile;
     let directed = a.kind == Kind::Sssp;
@@ -697,28 +741,18 @@ fn run(a: &Args) -> Value {
             }
             records.push(Value::Object(record));
         }
-        let live_retained = memory::live();
         let peak = memory::peak();
-        let retained = kept.len();
-        let t = Instant::now();
-        drop(kept);
-        let drop_all_ns = ns(t);
-        let live_after = memory::live();
+        let memory = cohort_memory(
+            live_before,
+            peak,
+            kept,
+            &[records.as_slice(), sharing_samples.as_slice()],
+        );
         cohorts.push(json!({
             "cohort": name,
             "scenarios": records.len(),
             "records": records,
-            "memory": {
-                "live_before": live_before,
-                "peak_during": peak,
-                "peak_delta": peak - live_before,
-                "retained": retained,
-                "live_with_retained": live_retained,
-                "bytes_per_retained_sibling": if retained > 0 { (live_retained - live_before) as f64 / retained as f64 } else { 0.0 },
-                "drop_all_ns": drop_all_ns,
-                "live_after_drop": live_after,
-                "leaked_after_drop": live_after as i64 - live_before as i64,
-            },
+            "memory": memory,
             "sharing_samples": sharing_samples,
         }));
     }
@@ -895,6 +929,34 @@ mod tests {
         let mut list = vec!["run", "--profile", "smoke", "--scenarios", "2"];
         list.extend_from_slice(extra);
         run(&args(&list).unwrap())
+    }
+
+    #[test]
+    fn retained_bytes_exclude_the_harness_records() {
+        let _serial = serial();
+        // Identical retained handles, records of very different sizes allocated in between.
+        for record_size in [10, 100_000] {
+            let live_before = memory::live();
+            let (mut kept, mut records) = (Vec::new(), Vec::new());
+            for _ in 0..10 {
+                kept.push(vec![1u8; 4096]);
+                records.push(json!({ "note": "x".repeat(record_size) }));
+            }
+            let m = cohort_memory(live_before, memory::peak(), kept, &[records.as_slice()]);
+            let per_sibling = m["bytes_per_retained_sibling"].as_f64().unwrap();
+            assert!(
+                (per_sibling - 4096.0).abs() < 512.0,
+                "{record_size}: {per_sibling}"
+            );
+            assert_eq!(m["retained"], 10);
+            let harness = m["harness_record_bytes"].as_u64().unwrap();
+            assert!(
+                harness >= 10 * record_size as u64,
+                "{record_size}: {harness}"
+            );
+            // Everything above the baseline after the drop is the bookkeeping itself.
+            assert!(m["residual_after_drop"].as_i64().unwrap().abs() < 64 << 10);
+        }
     }
 
     #[test]

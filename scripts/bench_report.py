@@ -369,7 +369,19 @@ def analyze(manifest: dict[str, Any], docs: list[dict[str, Any]]) -> dict[str, A
         per_sib = [
             c["memory"]["bytes_per_retained_sibling"] for d in ds for c in d["cohorts"] if c["memory"]["retained"]
         ]
-        leaks = [c["memory"]["leaked_after_drop"] for d in ds for c in d["cohorts"]]
+        # Schema 2 separates the harness's records from what stays allocated after the drop.
+        leaks = [
+            c["memory"].get("residual_after_drop", c["memory"]["leaked_after_drop"]) for d in ds for c in d["cohorts"]
+        ]
+        records_excluded = all("retained_state_bytes" in c["memory"] for d in ds for c in d["cohorts"])
+        # Schema 1: the reported value minus what dropping the siblings freed is the records' share.
+        record_share = [
+            c["memory"]["bytes_per_retained_sibling"]
+            - (c["memory"]["live_with_retained"] - c["memory"]["live_after_drop"]) / c["memory"]["retained"]
+            for d in ds
+            for c in d["cohorts"]
+            if c["memory"]["retained"] and "retained_state_bytes" not in c["memory"]
+        ]
         setup = [d["setup"]["ingest_ns"] for d in ds]
         first = [d["setup"]["first_index_ns"] for d in ds]
         base_bytes = [d["setup"]["base_live_bytes"] for d in ds]
@@ -386,6 +398,8 @@ def analyze(manifest: dict[str, Any], docs: list[dict[str, Any]]) -> dict[str, A
                 "bytes_per_retained_sibling_median": statistics.median(per_sib) if per_sib else None,
                 "retained_siblings": retained,
                 "max_leaked_after_drop": max(leaks) if leaks else 0,
+                "records_excluded": records_excluded,
+                "record_bytes_per_sibling": [min(record_share), max(record_share)] if record_share else None,
                 "ingest_ns_median": statistics.median(setup),
                 "first_index_ns_median": statistics.median(first),
                 "base_live_bytes": statistics.median(base_bytes),
@@ -731,6 +745,25 @@ def markdown(manifest: dict[str, Any], a: dict[str, Any], hyps: list[dict[str, A
         "(allocator overhead and caching excluded); peak RSS is physical memory reported by the OS and "
         "includes allocator caches, so the two are not interchangeable.\n"
     )
+    if all(x["records_excluded"] for x in a["memory"]):
+        lines.append(
+            "Retained bytes per sibling are what dropping only the retained siblings frees while the "
+            "harness's per-scenario records stay allocated; bytes left after drop exclude those records "
+            "(measured as the size of a copy).\n"
+        )
+    else:
+        shares = [x["record_bytes_per_sibling"] for x in a["memory"] if x["record_bytes_per_sibling"]]
+        share = (
+            f" ({min(s[0] for s in shares):,.0f}–{max(s[1] for s in shares):,.0f} bytes per sibling here)"
+            if shares
+            else ""
+        )
+        lines.append(
+            "These raw data predate the separate accounting of the harness's per-scenario records: retained "
+            "bytes per sibling and bytes left after drop include the records allocated with each scenario"
+            + share
+            + ".\n"
+        )
     return "\n".join(lines)
 
 

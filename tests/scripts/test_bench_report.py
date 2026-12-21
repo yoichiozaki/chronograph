@@ -165,6 +165,19 @@ class Run:
             doc["plan_digest"] = f"{kind}-ring-plan"
             doc["generator"] = "gen-v2/splitmix64"
             doc["graph"].update(profile_siblings=scenarios, requested_edges=3 * vertices)
+            for c in doc["cohorts"]:
+                m = c["memory"]
+                m.update(
+                    live_after_release=1000,
+                    retained_state_bytes=m["live_with_retained"] - 1000,
+                    handle_vector_bytes=0,
+                    harness_record_bytes=50,
+                    residual_after_drop=-50,
+                )
+        else:
+            for c in doc["cohorts"]:  # schema 1 also counted 30 bytes of records per sibling
+                if c["memory"]["retained"]:
+                    c["memory"]["bytes_per_retained_sibling"] += 30
         return doc
 
     def records(self, tag: str | None = None) -> list[dict[str, Any]]:
@@ -254,6 +267,18 @@ class Verification(ReportTestCase):
 
 
 C_DOC = "smoke-sssp-ring-stream-C-rep0"
+
+
+class RetainedMemory(ReportTestCase):
+    def test_new_accounting_is_described(self) -> None:
+        text = self.report(Run(families=("stream", "retain")))
+        self.assertIn("what dropping only the retained siblings frees", text)
+        self.assertIn("100 B (3)", text)
+
+    def test_schema_1_record_share_is_disclosed(self) -> None:
+        text = self.report(Run(schema=1, families=("stream", "retain")))
+        self.assertIn("include the records allocated with each scenario (30\u201330 bytes per sibling here)", text)
+        self.assertIn("130 B (3)", text)
 
 
 class EditCounts(ReportTestCase):

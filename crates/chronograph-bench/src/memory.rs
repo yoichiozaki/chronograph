@@ -72,6 +72,16 @@ pub fn reset_peak() {
     PEAK.store(LIVE.load(Relaxed), Relaxed);
 }
 
+/// Heap bytes of a copy of `items`: the measured size of bookkeeping that stays live (an
+/// approximation of the original, whose buffers may have grown larger than a copy's).
+pub fn size_of_copy<T: Clone>(items: &[T]) -> usize {
+    let before = live();
+    let copy = items.to_vec();
+    let size = live().saturating_sub(before);
+    drop(copy);
+    size
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
