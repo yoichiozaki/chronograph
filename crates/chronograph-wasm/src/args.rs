@@ -3,7 +3,7 @@
 
 use std::cell::RefCell;
 
-use crate::convert::{ApiError, read_float, read_int};
+use crate::convert::{ApiError, dict, read_float, read_int};
 use crate::json::Json;
 
 pub(crate) struct Args<'a> {
@@ -20,16 +20,17 @@ fn mistyped(field: &str, expected: &str, got: &Json) -> ApiError {
 }
 
 impl<'a> Args<'a> {
-    /// The fields of `j`, which must be an object; `what` names it in error messages.
+    /// The fields of `j`, which must be an object (or its `$map` escape, see [`dict`]); `what`
+    /// names it in error messages.
     pub(crate) fn new(j: &'a Json, what: impl Into<String>) -> Result<Self, ApiError> {
         let what = what.into();
-        match j {
-            Json::Obj(entries) => Ok(Args {
+        match dict(j) {
+            Some(entries) => Ok(Args {
                 what,
                 entries,
                 used: RefCell::new(vec![false; entries.len()]),
             }),
-            other => Err(mistyped(&what, "an object", other)),
+            None => Err(mistyped(&what, "an object", j)),
         }
     }
 
@@ -237,14 +238,36 @@ impl<'a> Args<'a> {
             return Ok(None);
         };
         let field = self.field(key);
-        match j {
-            Json::Obj(entries) => entries
+        match dict(j) {
+            Some(entries) => entries
                 .iter()
                 .map(|(k, v)| Ok((k.as_str(), read_float(v, &field)?)))
                 .collect::<Result<Vec<_>, _>>()
                 .map(Some),
-            other => Err(mistyped(&field, "an object of numbers", other)),
+            None => Err(mistyped(&field, "an object of numbers", j)),
         }
+    }
+
+    /// An object mapping node IDs to strings.
+    pub(crate) fn opt_labels(
+        &self,
+        key: &str,
+    ) -> Result<Option<Vec<(&'a str, &'a str)>>, ApiError> {
+        let Some(j) = self.opt(key) else {
+            return Ok(None);
+        };
+        let field = self.field(key);
+        let Some(entries) = dict(j) else {
+            return Err(mistyped(&field, "an object of strings", j));
+        };
+        entries
+            .iter()
+            .map(|(k, v)| match v {
+                Json::Str(label) => Ok((k.as_str(), label.as_str())),
+                other => Err(mistyped(&format!("{field}.{k}"), "a string", other)),
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some)
     }
 
     /// An array of nonnegative integers.

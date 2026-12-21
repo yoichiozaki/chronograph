@@ -442,6 +442,119 @@ fn change_sets_and_conflicts_tag_integral_floats() {
 }
 
 #[test]
+fn dictionaries_whose_only_key_is_a_tag_name_are_escaped() {
+    let mut s = Session::new();
+    for key in ["$int", "$float", "$map"] {
+        for value in [r#""5""#, "5", r#"{"inner":1}"#, r#"{"$map":{"$int":"x"}}"#] {
+            // The JavaScript wrapper escapes every object whose only key is a tag name.
+            let attrs = format!(r#"{{"$map":{{"{key}":{value}}}}}"#);
+            let h = handle(&ok(
+                &mut s,
+                &format!(
+                    r#"{{"op":"create","multigraph":true,"edits":[
+                        {{"op":"add_node","id":"a","attrs":{attrs}}},{{"op":"add_node","id":"b"}},
+                        {{"op":"add_parallel_edge","u":"a","v":"b","key":"k","weight":1,"attrs":{attrs}}},
+                        {{"op":"add_parallel_edge","u":"a","v":"b","key":"l","weight":2}},
+                        {{"op":"set_parallel_edge","u":"a","v":"b","key":"l","weight":3,"attrs":{attrs}}}]}}"#
+                ),
+            ));
+            let c = ok(&mut s, &format!(r#"{{"op":"content","snapshot":{h}}}"#));
+            let expected = parse(&attrs).unwrap();
+            let Json::Arr(nodes) = c.at("nodes") else {
+                panic!()
+            };
+            assert_eq!(nodes[0].at("attrs"), &expected, "{}", c.to_text());
+            let Json::Arr(parallel) = c.at("parallel") else {
+                panic!()
+            };
+            assert_eq!(parallel.len(), 2);
+            for edge in parallel {
+                assert_eq!(edge.at("attrs"), &expected, "{}", c.to_text());
+            }
+            let simple = handle(&ok(
+                &mut s,
+                &format!(
+                    r#"{{"op":"create","edits":[{{"op":"add_node","id":"a"}},{{"op":"add_node","id":"b"}},
+                        {{"op":"add_edge","u":"a","v":"b","weight":1,"attrs":{attrs}}}]}}"#
+                ),
+            ));
+            let c = ok(
+                &mut s,
+                &format!(r#"{{"op":"content","snapshot":{simple}}}"#),
+            );
+            let Json::Arr(edges) = c.at("edges") else {
+                panic!()
+            };
+            assert_eq!(edges[0].at("attrs"), &expected, "{}", c.to_text());
+        }
+        // Maps keyed by node IDs, and argument objects, follow the same rule.
+        let h = handle(&ok(
+            &mut s,
+            &format!(
+                r#"{{"op":"create","edits":[{{"op":"add_node","id":"{key}"}},{{"op":"add_node","id":"z"}},
+                    {{"op":"add_edge","u":"{key}","v":"z","weight":1}},{{"op":"add_edge","u":"z","v":"{key}","weight":1}}]}}"#
+            ),
+        ));
+        let ppr = ok(
+            &mut s,
+            &format!(
+                r#"{{"op":"run","snapshot":{h},"algorithm":"personalized_pagerank","args":{{"personalization":{{"$map":{{"{key}":1}}}}}}}}"#
+            ),
+        );
+        let explicit = ok(
+            &mut s,
+            &format!(
+                r#"{{"op":"run","snapshot":{h},"algorithm":"personalized_pagerank","args":{{"personalization":{{"{key}":1,"z":0}}}}}}"#
+            ),
+        );
+        assert_eq!(ppr, explicit);
+        let single = handle(&ok(
+            &mut s,
+            &format!(r#"{{"op":"create","edits":[{{"op":"add_node","id":"{key}"}}]}}"#),
+        ));
+        let hash = ok(
+            &mut s,
+            &format!(
+                r#"{{"op":"run","snapshot":{single},"algorithm":"weisfeiler_lehman_graph_hash","args":{{"node_labels":{{"$map":{{"{key}":"x"}}}}}}}}"#
+            ),
+        );
+        let other = handle(&ok(
+            &mut s,
+            r#"{"op":"create","edits":[{"op":"add_node","id":"q"}]}"#,
+        ));
+        let expected = ok(
+            &mut s,
+            &format!(
+                r#"{{"op":"run","snapshot":{other},"algorithm":"weisfeiler_lehman_graph_hash","args":{{"node_labels":{{"q":"x"}}}}}}"#
+            ),
+        );
+        assert_eq!(hash, expected);
+        let e = err(
+            &mut s,
+            &format!(
+                r#"{{"op":"run","snapshot":{h},"algorithm":"pagerank","args":{{"$map":{{"{key}":1}}}}}}"#
+            ),
+        );
+        assert!(
+            text(e.at("message")).ends_with(&format!("unknown field request.args.{key}")),
+            "{}",
+            e.to_text()
+        );
+    }
+    let h = handle(&ok(
+        &mut s,
+        r#"{"op":"create","edits":[{"op":"add_node","id":"a","attrs":{"v":1}}]}"#,
+    ));
+    let rows = ok(
+        &mut s,
+        &format!(
+            r#"{{"op":"query","snapshot":{h},"query":"MATCH (n) WHERE n.v = $p RETURN id(n)","params":{{"$map":{{"p":1}}}}}}"#
+        ),
+    );
+    assert_eq!(rows.at("rows").to_text(), r#"[["a"]]"#);
+}
+
+#[test]
 fn query_syntax_errors_report_utf16_offsets() {
     let mut s = Session::new();
     let h = create(&mut s, true, &DAG);

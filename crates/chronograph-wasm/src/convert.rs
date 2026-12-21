@@ -465,15 +465,29 @@ fn read_map(entries: &[(String, Json)], what: &str) -> Result<Attrs, ApiError> {
 
 /// Reads an attribute object (`{"key": value, ...}`, tags allowed in the values) as pairs.
 pub(crate) fn read_attrs(j: &Json, what: &str) -> Result<Vec<(String, Value)>, ApiError> {
-    match j {
-        Json::Obj(entries) => entries
+    match dict(j) {
+        Some(entries) => entries
             .iter()
             .map(|(k, v)| Ok((k.clone(), read_value(v, what)?)))
             .collect(),
-        other => Err(ApiError::request(format!(
+        None => Err(ApiError::request(format!(
             "{what} must be an object, not {}",
-            other.type_name()
+            j.type_name()
         ))),
+    }
+}
+
+/// The entries of an object in a dictionary position (attributes, query parameters, maps keyed
+/// by node IDs, argument objects): the object itself, or the object inside its `{"$map": {...}}`
+/// escape. Senders escape a dictionary whose only key is a tag name (the JavaScript wrapper
+/// escapes every such object), exactly as for nested maps.
+pub(crate) fn dict(j: &Json) -> Option<&[(String, Json)]> {
+    match j {
+        Json::Obj(entries) => match entries.as_slice() {
+            [(key, Json::Obj(inner))] if key == "$map" => Some(inner),
+            _ => Some(entries),
+        },
+        _ => None,
     }
 }
 

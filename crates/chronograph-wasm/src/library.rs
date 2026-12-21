@@ -792,25 +792,13 @@ pub(crate) fn run(
             a.opt_pairs("pairs")?.as_deref(),
         )?),
         "weisfeiler_lehman_graph_hash" => {
-            let labels: Option<HashMap<String, String>> = match a.opt("node_labels") {
-                None => None,
-                Some(Json::Obj(entries)) => Some(
-                    entries
-                        .iter()
-                        .map(|(k, v)| match v {
-                            Json::Str(label) => Ok((k.clone(), label.clone())),
-                            _ => Err(ApiError::request(
-                                "request.args.node_labels must map node IDs to strings",
-                            )),
-                        })
-                        .collect::<Result<_, _>>()?,
-                ),
-                Some(_) => {
-                    return Err(ApiError::request(
-                        "request.args.node_labels must be an object",
-                    ));
-                }
-            };
+            let labels: Option<HashMap<String, String>> =
+                a.opt_labels("node_labels")?.map(|pairs| {
+                    pairs
+                        .into_iter()
+                        .map(|(k, v)| (k.to_string(), v.to_string()))
+                        .collect()
+                });
             json(alg::weisfeiler_lehman_graph_hash(
                 s,
                 a.usize_or("iterations", 3)?,

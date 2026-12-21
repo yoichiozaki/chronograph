@@ -122,6 +122,28 @@ check("attribute values round-trip (BigInt, NaN, -0, tag-like keys)", () => {
   assert.notEqual(asInt.digest, asFloat.digest, "Int(1) and Float(1.0) are different values");
 });
 
+check("a tag name as the only key of attrs or of a node-keyed map keeps its meaning", () => {
+  for (const key of ["$int", "$float", "$map"]) {
+    for (const value of ["5", 5, { inner: 1 }, { [key]: "x" }]) {
+      const attrs = { [key]: value };
+      const multi = cg.create({ multigraph: true, edits: [
+        { op: "add_node", id: "a", attrs }, { op: "add_node", id: "b" },
+        { op: "add_parallel_edge", u: "a", v: "b", key: "k", weight: 1, attrs },
+      ] });
+      const c = cg.content(multi.snapshot);
+      assert.deepEqual(c.nodes.find((n) => n.id === "a").attrs, attrs);
+      assert.deepEqual(c.parallel[0].attrs, attrs);
+      const simple = cg.create({ edits: [{ op: "add_node", id: "a" }, { op: "add_node", id: "b" }, { op: "add_edge", u: "a", v: "b", weight: 1, attrs }] });
+      assert.deepEqual(cg.content(simple.snapshot).edges[0].attrs, attrs);
+      cg.release([multi.snapshot, simple.snapshot]);
+    }
+    const s = cg.create({ edits: [{ op: "add_node", id: key }, { op: "add_node", id: "z" }, { op: "add_edge", u: key, v: "z", weight: 1 }, { op: "add_edge", u: "z", v: key, weight: 1 }] });
+    const ppr = new Map(cg.run(s.snapshot, "personalized_pagerank", { personalization: { [key]: 1 } }));
+    assert.ok(ppr.get(key) > ppr.get("z"), `${key}: ${[...ppr]}`);
+    cg.release([s.snapshot]);
+  }
+});
+
 check("change sets keep integral floats floats when replayed", () => {
   const nested = (x) => ({ list: [float(x), 1, [float(x)]], map: { f: float(x), i: 1, $int: float(x) } });
   const start = cg.commit(base.snapshot, [
