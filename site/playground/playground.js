@@ -358,7 +358,7 @@ function renderBanner() {
     b.append(
       `Viewing a graph derived by ${S.view.title}; it is a new lineage, not part of the branches.`,
       h("button", { type: "button", onclick: () => viewVersion(S.branches.get(S.branch)) }, "Back to branch head"),
-      h("button", { type: "button", onclick: () => newBranch(S.view.derived) }, "Start a branch from it"),
+      h("button", { type: "button", onclick: () => newBranch() }, "Start a branch from it"),
     );
   } else if (S.compare) {
     b.hidden = false;
@@ -461,19 +461,28 @@ function ensureVersion(version) {
 
 // ---------------------------------------------------------------- branches, merges
 
-function newBranch(fromDerived) {
+/** Creates a branch at the viewed graph and checks it out; both the branch form and the banner
+ * buttons come here. A derived graph (an operator result) starts a new lineage, so it is first
+ * remembered as the branch's root commit. */
+function newBranch() {
   const input = field($("form-branch"), "name");
   const name = input.value.trim() || `branch-${S.branchOrder.length}`;
   if (S.branches.has(name)) return setStatus(`A branch named “${name}” already exists.`, true);
-  if (fromDerived) {
-    const prev = S.branch;
-    S.branch = name;
-    const rec = remember(fromDerived, { message: `${S.view.title} (derived)` });
-    S.branch = prev;
-    branchAt(name, rec.version);
-  } else {
-    branchAt(name, S.view.version);
+  let version = S.view?.version;
+  const derived = S.view?.derived;
+  if (derived) {
+    const known = S.byHandle.get(derived.snapshot);
+    if (known) {
+      version = known;
+    } else {
+      const prev = S.branch;
+      S.branch = name;
+      version = remember(derived, { message: `${S.view.title} (derived)` }).version;
+      S.branch = prev;
+    }
   }
+  if (!S.commits.has(version)) return setStatus("There is no viewed version to branch from.", true);
+  branchAt(name, version);
   input.value = "";
   S.branch = name;
   viewVersion(S.branches.get(name));
