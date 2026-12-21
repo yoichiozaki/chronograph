@@ -4,43 +4,150 @@
 //!
 //! Every operator returns a new snapshot (the root of a new lineage). Node IDs of composite
 //! nodes (line graph edges, product pairs) are the parts joined by a separator.
+//!
+//! Operators that keep nodes and edges one for one keep their attributes: [`subgraph`],
+//! [`edge_subgraph`], [`ego_graph`], [`reverse`], [`to_directed`] (both arcs of an edge),
+//! [`relabel_nodes`], [`union`], [`disjoint_union`] and [`compose`] (where `b`'s value of a key
+//! wins, as in NetworkX). The others create or merge nodes and edges and return graphs without
+//! attributes. A multigraph is read through its projection, so its nodes keep their
+//! attributes but its edges do not.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-use super::frozen::Frozen;
+use super::frozen::{Frozen, NONE};
 use super::search::{INF, search};
 use super::{new_snapshot, require_directed, require_undirected};
+use crate::attrs::Attrs;
 use crate::error::{Error, Result};
-use crate::graph::Snapshot;
+use crate::graph::{Graph, Snapshot};
 
 type Edges = Vec<(Arc<str>, Arc<str>, u64)>;
 
-fn edges_where(g: &Frozen, keep: impl Fn(usize, usize) -> bool) -> Edges {
-    g.edge_list()
-        .into_iter()
-        .filter(|&(u, v, _)| keep(u, v))
-        .map(|(u, v, w)| (g.id(u), g.id(v), w))
-        .collect()
+/// A node with the attributes it keeps.
+type AttrNode = (Arc<str>, Option<Arc<Attrs>>);
+
+/// An edge with its weight and the attributes it keeps.
+type AttrEdge = (Arc<str>, Arc<str>, u64, Option<Arc<Attrs>>);
+
+/// The node and edge attributes of a snapshot, by node index of its frozen view.
+struct Attributes {
+    directed: bool,
+    nodes: Vec<Option<Arc<Attrs>>>,
+    edges: HashMap<(usize, usize), Arc<Attrs>>,
 }
 
-/// The subgraph induced by `nodes` (every edge between two of them).
+impl Attributes {
+    /// Reads the attributes in `O(n + bound + attributed edges)`; edge attributes only from a
+    /// simple graph (a multigraph's projected edges stand for several parallel edges).
+    fn of(snapshot: &Snapshot, g: &Frozen) -> Attributes {
+        let state = snapshot.state();
+        let nodes = g
+            .handles
+            .iter()
+            .map(|&h| state.node_attr_map(h).cloned())
+            .collect();
+        let mut edges = HashMap::new();
+        if !snapshot.is_multigraph() && state.edge_attrs.len() > 0 {
+            let mut index = vec![NONE; state.bound];
+            for (i, &h) in g.handles.iter().enumerate() {
+                index[h as usize] = i as u32;
+            }
+            for (owner, bucket) in state.edge_attrs.iter() {
+                let Some(bucket) = bucket else { continue };
+                for (other, attrs) in bucket.iter() {
+                    let (u, v) = (index[owner] as usize, index[*other as usize] as usize);
+                    edges.insert(Attributes::key(g.directed, u, v), attrs.clone());
+                }
+            }
+        }
+        Attributes {
+            directed: g.directed,
+            nodes,
+            edges,
+        }
+    }
+
+    fn key(directed: bool, u: usize, v: usize) -> (usize, usize) {
+        if directed || u <= v { (u, v) } else { (v, u) }
+    }
+
+    fn node(&self, v: usize) -> Option<Arc<Attrs>> {
+        self.nodes[v].clone()
+    }
+
+    fn edge(&self, u: usize, v: usize) -> Option<Arc<Attrs>> {
+        self.edges
+            .get(&Attributes::key(self.directed, u, v))
+            .cloned()
+    }
+}
+
+/// `a`'s attributes updated by `b`'s (`b` wins on a shared key).
+fn merged(a: Option<Arc<Attrs>>, b: Option<Arc<Attrs>>) -> Option<Arc<Attrs>> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(Arc::new(
+            a.iter()
+                .chain(b.iter())
+                .map(|(k, x)| (k.clone(), x.clone()))
+                .collect(),
+        )),
+        (a, None) => a,
+        (None, b) => b,
+    }
+}
+
+/// A new root snapshot with attributed nodes and edges (see [`new_snapshot`]).
+fn attributed_snapshot(
+    directed: bool,
+    nodes: &[AttrNode],
+    edges: &[AttrEdge],
+    message: &str,
+) -> Result<Snapshot> {
+    let mut graph = Graph::new(directed);
+    graph.add_nodes(nodes.iter().map(|(v, _)| &**v))?;
+    graph.add_edges(edges.iter().map(|(u, v, w, _)| (&**u, &**v, *w)))?;
+    graph.set_node_attrs(nodes.iter().flat_map(|(v, attrs)| {
+        attrs
+            .iter()
+            .flat_map(move |a| a.iter().map(move |(k, x)| (&**v, &**k, x.clone())))
+    }))?;
+    graph.set_edge_attrs(edges.iter().flat_map(|(u, v, _, attrs)| {
+        attrs
+            .iter()
+            .flat_map(move |a| a.iter().map(move |(k, x)| (&**u, &**v, &**k, x.clone())))
+    }))?;
+    Ok(graph.commit(message))
+}
+
+/// The subgraph of `g` induced by the nodes with `keep`, with their attributes.
+fn induced(snapshot: &Snapshot, g: &Frozen, keep: &[bool], message: &str) -> Result<Snapshot> {
+    let attrs = Attributes::of(snapshot, g);
+    let nodes: Vec<AttrNode> = (0..g.n())
+        .filter(|&v| keep[v])
+        .map(|v| (g.id(v), attrs.node(v)))
+        .collect();
+    let edges: Vec<AttrEdge> = g
+        .edge_list()
+        .into_iter()
+        .filter(|&(u, v, _)| keep[u] && keep[v])
+        .map(|(u, v, w)| (g.id(u), g.id(v), w, attrs.edge(u, v)))
+        .collect();
+    attributed_snapshot(g.directed, &nodes, &edges, message)
+}
+
+/// The subgraph induced by `nodes` (every edge between two of them), with their attributes.
 pub fn subgraph(snapshot: &Snapshot, nodes: &[&str]) -> Result<Snapshot> {
     let g = snapshot.frozen();
     let mut keep = vec![false; g.n()];
     for v in g.indexes(nodes)? {
         keep[v] = true;
     }
-    let ids: Vec<Arc<str>> = (0..g.n()).filter(|&v| keep[v]).map(|v| g.id(v)).collect();
-    new_snapshot(
-        g.directed,
-        &ids,
-        &edges_where(&g, |u, v| keep[u] && keep[v]),
-        "subgraph",
-    )
+    induced(snapshot, &g, &keep, "subgraph")
 }
 
-/// The subgraph formed by `edges` (which must exist) and their endpoints.
+/// The subgraph formed by `edges` (which must exist) and their endpoints, with their
+/// attributes.
 pub fn edge_subgraph(snapshot: &Snapshot, edges: &[(&str, &str)]) -> Result<Snapshot> {
     let g = snapshot.frozen();
     let mut nodes = BTreeSet::new();
@@ -55,19 +162,23 @@ pub fn edge_subgraph(snapshot: &Snapshot, edges: &[(&str, &str)]) -> Result<Snap
         nodes.insert(b);
         picked.insert((a, b), w);
     }
-    let ids: Vec<Arc<str>> = nodes.into_iter().map(|v| g.id(v)).collect();
-    let edges: Edges = picked
+    let attrs = Attributes::of(snapshot, &g);
+    let nodes: Vec<AttrNode> = nodes
         .into_iter()
-        .map(|((a, b), w)| (g.id(a), g.id(b), w))
+        .map(|v| (g.id(v), attrs.node(v)))
         .collect();
-    new_snapshot(g.directed, &ids, &edges, "edge subgraph")
+    let edges: Vec<AttrEdge> = picked
+        .into_iter()
+        .map(|((a, b), w)| (g.id(a), g.id(b), w, attrs.edge(a, b)))
+        .collect();
+    attributed_snapshot(g.directed, &nodes, &edges, "edge subgraph")
 }
 
 /// Ego graph: the subgraph induced by the nodes within `radius` of `center` (path length with
-/// `weighted`, hops otherwise), without `center` unless `include_center`. Distances follow
-/// edge directions in a directed graph, unless `undirected`: then they are measured in the
-/// undirected version of [`to_undirected`] (the smaller weight of two opposite arcs), as
-/// NetworkX measures them in `G.to_undirected()`.
+/// `weighted`, hops otherwise), without `center` unless `include_center`, with their
+/// attributes. Distances follow edge directions in a directed graph, unless `undirected`: then
+/// they are measured in the undirected version of [`to_undirected`] (the smaller weight of two
+/// opposite arcs), as NetworkX measures them in `G.to_undirected()`.
 pub fn ego_graph(
     snapshot: &Snapshot,
     center: &str,
@@ -87,13 +198,7 @@ pub fn ego_graph(
     };
     let mut keep: Vec<bool> = reach.iter().map(|&d| d != INF).collect();
     keep[c] = include_center;
-    let ids: Vec<Arc<str>> = (0..g.n()).filter(|&v| keep[v]).map(|v| g.id(v)).collect();
-    new_snapshot(
-        g.directed,
-        &ids,
-        &edges_where(&g, |u, v| keep[u] && keep[v]),
-        "ego graph",
-    )
+    induced(snapshot, &g, &keep, "ego graph")
 }
 
 /// Complement: the same nodes with an edge (weight 1) between every pair of distinct nodes
@@ -112,21 +217,23 @@ pub fn complement(snapshot: &Snapshot) -> Result<Snapshot> {
     new_snapshot(g.directed, &g.ids, &edges, "complement")
 }
 
-/// The directed graph with every edge reversed.
+/// The directed graph with every edge reversed (attributes kept).
 pub fn reverse(snapshot: &Snapshot) -> Result<Snapshot> {
     let g = snapshot.frozen();
     require_directed(&g)?;
-    let edges: Edges = g
+    let attrs = Attributes::of(snapshot, &g);
+    let nodes: Vec<AttrNode> = (0..g.n()).map(|v| (g.id(v), attrs.node(v))).collect();
+    let edges: Vec<AttrEdge> = g
         .edge_list()
         .into_iter()
-        .map(|(u, v, w)| (g.id(v), g.id(u), w))
+        .map(|(u, v, w)| (g.id(v), g.id(u), w, attrs.edge(u, v)))
         .collect();
-    new_snapshot(true, &g.ids, &edges, "reverse")
+    attributed_snapshot(true, &nodes, &edges, "reverse")
 }
 
 /// The undirected version of a directed graph: one edge per adjacent pair, keeping the smaller
 /// weight when both directions exist; with `reciprocal`, only pairs adjacent in both
-/// directions.
+/// directions. Without attributes (merging two arcs' attributes would need a policy).
 pub fn to_undirected(snapshot: &Snapshot, reciprocal: bool) -> Result<Snapshot> {
     let g = snapshot.frozen();
     require_directed(&g)?;
@@ -145,18 +252,22 @@ pub fn to_undirected(snapshot: &Snapshot, reciprocal: bool) -> Result<Snapshot> 
     new_snapshot(false, &g.ids, &edges, "to undirected")
 }
 
-/// The directed version of an undirected graph: both arcs for every edge, with its weight.
+/// The directed version of an undirected graph: both arcs for every edge, with its weight and
+/// attributes.
 pub fn to_directed(snapshot: &Snapshot) -> Result<Snapshot> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
+    let attrs = Attributes::of(snapshot, &g);
+    let nodes: Vec<AttrNode> = (0..g.n()).map(|v| (g.id(v), attrs.node(v))).collect();
     let mut edges = Vec::new();
     for (u, v, w) in g.edge_list() {
-        edges.push((g.id(u), g.id(v), w));
+        let a = attrs.edge(u, v);
+        edges.push((g.id(u), g.id(v), w, a.clone()));
         if u != v {
-            edges.push((g.id(v), g.id(u), w));
+            edges.push((g.id(v), g.id(u), w, a));
         }
     }
-    new_snapshot(true, &g.ids, &edges, "to directed")
+    attributed_snapshot(true, &nodes, &edges, "to directed")
 }
 
 fn same_kind(a: &Frozen, b: &Frozen) -> Result<()> {
@@ -182,7 +293,8 @@ fn key(directed: bool, u: &Arc<str>, v: &Arc<str>) -> (Arc<str>, Arc<str>) {
     }
 }
 
-/// Union of graphs with disjoint node sets (`InvalidArgument` if they share a node).
+/// Union of graphs with disjoint node sets (`InvalidArgument` if they share a node), with
+/// their attributes.
 pub fn union(a: &Snapshot, b: &Snapshot) -> Result<Snapshot> {
     let (ga, gb) = (a.frozen(), b.frozen());
     same_kind(&ga, &gb)?;
@@ -194,39 +306,60 @@ pub fn union(a: &Snapshot, b: &Snapshot) -> Result<Snapshot> {
     compose(a, b)
 }
 
-/// Disjoint union: the nodes of `a` prefixed with `"0-"` and those of `b` with `"1-"`.
+/// Disjoint union: the nodes of `a` prefixed with `"0-"` and those of `b` with `"1-"`, with
+/// their attributes.
 pub fn disjoint_union(a: &Snapshot, b: &Snapshot) -> Result<Snapshot> {
     let (ga, gb) = (a.frozen(), b.frozen());
     same_kind(&ga, &gb)?;
-    let mut ids: Vec<Arc<str>> = Vec::new();
-    let mut edges = Vec::new();
-    for (prefix, g) in [("0-", &ga), ("1-", &gb)] {
+    let mut nodes: Vec<AttrNode> = Vec::new();
+    let mut edges: Vec<AttrEdge> = Vec::new();
+    for (prefix, s, g) in [("0-", a, &ga), ("1-", b, &gb)] {
+        let attrs = Attributes::of(s, g);
         let name = |v: usize| -> Arc<str> { format!("{prefix}{}", g.ids[v]).into() };
-        ids.extend((0..g.n()).map(name));
+        nodes.extend((0..g.n()).map(|v| (name(v), attrs.node(v))));
         edges.extend(
             g.edge_list()
                 .into_iter()
-                .map(|(u, v, w)| (name(u), name(v), w)),
+                .map(|(u, v, w)| (name(u), name(v), w, attrs.edge(u, v))),
         );
     }
-    new_snapshot(ga.directed, &ids, &edges, "disjoint union")
+    attributed_snapshot(ga.directed, &nodes, &edges, "disjoint union")
 }
 
-/// Composition: all nodes and edges of both graphs; edges of `b` keep `b`'s weight.
+/// Composition: all nodes and edges of both graphs; edges of `b` keep `b`'s weight, and the
+/// attributes of a shared node or edge are `a`'s updated by `b`'s (as NetworkX's `compose`).
 pub fn compose(a: &Snapshot, b: &Snapshot) -> Result<Snapshot> {
     let (ga, gb) = (a.frozen(), b.frozen());
     same_kind(&ga, &gb)?;
-    let nodes: BTreeSet<Arc<str>> = ga.ids.iter().chain(&gb.ids).cloned().collect();
-    let mut edges = edge_map(&ga);
-    for (k, w) in edge_map(&gb) {
-        edges.insert(k, w);
+    let (aa, ab) = (Attributes::of(a, &ga), Attributes::of(b, &gb));
+    let ids: BTreeSet<Arc<str>> = ga.ids.iter().chain(&gb.ids).cloned().collect();
+    let nodes: Vec<AttrNode> = ids
+        .into_iter()
+        .map(|id| {
+            let x = ga.find(&id).and_then(|v| aa.node(v));
+            let y = gb.find(&id).and_then(|v| ab.node(v));
+            (id, merged(x, y))
+        })
+        .collect();
+    type Merged = (u64, Option<Arc<Attrs>>);
+    let mut edges: BTreeMap<(Arc<str>, Arc<str>), Merged> = BTreeMap::new();
+    for (u, v, w) in ga.edge_list() {
+        edges.insert((ga.id(u), ga.id(v)), (w, aa.edge(u, v)));
     }
-    let ids: Vec<Arc<str>> = nodes.into_iter().collect();
-    let edges: Edges = edges.into_iter().map(|((u, v), w)| (u, v, w)).collect();
-    new_snapshot(ga.directed, &ids, &edges, "compose")
+    for (u, v, w) in gb.edge_list() {
+        let entry = edges.entry((gb.id(u), gb.id(v))).or_insert((w, None));
+        entry.0 = w;
+        entry.1 = merged(entry.1.take(), ab.edge(u, v));
+    }
+    let edges: Vec<AttrEdge> = edges
+        .into_iter()
+        .map(|((u, v), (w, attrs))| (u, v, w, attrs))
+        .collect();
+    attributed_snapshot(ga.directed, &nodes, &edges, "compose")
 }
 
-/// Intersection: the nodes of both and the edges present in both (with `a`'s weights).
+/// Intersection: the nodes of both and the edges present in both (with `a`'s weights),
+/// without attributes (as NetworkX's `intersection`).
 pub fn intersection(a: &Snapshot, b: &Snapshot) -> Result<Snapshot> {
     let (ga, gb) = (a.frozen(), b.frozen());
     same_kind(&ga, &gb)?;
@@ -531,8 +664,8 @@ pub fn quotient_graph(
     new_snapshot(g.directed, &ids, &edges, "quotient graph")
 }
 
-/// Renames nodes by `mapping` (unmapped nodes keep their IDs). `InvalidArgument` if two nodes
-/// would get the same name.
+/// Renames nodes by `mapping` (unmapped nodes keep their IDs), keeping weights and attributes.
+/// `InvalidArgument` if two nodes would get the same name.
 pub fn relabel_nodes(snapshot: &Snapshot, mapping: &HashMap<String, String>) -> Result<Snapshot> {
     let g = snapshot.frozen();
     let names: Vec<Arc<str>> = g
@@ -551,10 +684,14 @@ pub fn relabel_nodes(snapshot: &Snapshot, mapping: &HashMap<String, String>) -> 
             )));
         }
     }
-    let edges: Edges = g
+    let attrs = Attributes::of(snapshot, &g);
+    let nodes: Vec<AttrNode> = (0..g.n())
+        .map(|v| (names[v].clone(), attrs.node(v)))
+        .collect();
+    let edges: Vec<AttrEdge> = g
         .edge_list()
         .into_iter()
-        .map(|(u, v, w)| (names[u].clone(), names[v].clone(), w))
+        .map(|(u, v, w)| (names[u].clone(), names[v].clone(), w, attrs.edge(u, v)))
         .collect();
-    new_snapshot(g.directed, &names, &edges, "relabel")
+    attributed_snapshot(g.directed, &nodes, &edges, "relabel")
 }

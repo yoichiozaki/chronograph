@@ -651,6 +651,29 @@ class OperatorTests(OracleCase):
             self.assertEqual(edge_set(got), nx_edge_set(want, lambda e: f"{e[0]}|{e[1]}"))
             self.assertEqual(sorted(got.nodes()), sorted(f"{a}{sep}{b}" for a, b in want.nodes()))
 
+    def test_identity_operators_keep_attributes(self) -> None:
+        g = cg.from_edges([("a", "b", 1, {"time": 5, "cost": 0.25}), ("b", "c", 2, {"time": [7, 9]})]).branch()
+        g.set_node_attr("a", "type", "start")
+        s = g.commit("attributed")
+        h = cg.to_networkx(s)
+        for t in [
+            alg.subgraph(s, s.nodes()),
+            alg.edge_subgraph(s, [(u, v) for u, v, _ in s.edges()]),
+            alg.ego_graph(s, "a", 5),
+            alg.relabel_nodes(s, {}),
+            alg.reverse(alg.reverse(s)),
+            alg.compose(s, s),
+        ]:
+            got = cg.to_networkx(t)
+            self.assertEqual(sorted(got.nodes(data=True)), sorted(h.nodes(data=True)))
+            self.assertEqual(sorted(got.edges(data=True)), sorted(h.edges(data=True)))
+            self.assertEqual(alg.earliest_arrival_times(t, "a", 0), {"a": 0, "b": 5, "c": 7})
+            self.assertEqual(alg.dijkstra_path_length(t, "a", "b", weight="cost"), 0.25)
+        renamed = alg.relabel_nodes(s, {"a": "x"})
+        self.assertEqual(renamed.node_attrs("x"), {"type": "start"})
+        self.assertEqual(renamed.edge_attrs("x", "b"), {"cost": 0.25, "time": 5})
+        self.assertEqual(alg.reverse(s).edge_attrs("b", "a"), {"cost": 0.25, "time": 5})
+
     def test_binary_operators_match_networkx(self) -> None:
         for seed in range(6):
             directed = seed % 2 == 1

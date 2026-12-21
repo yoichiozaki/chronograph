@@ -357,6 +357,13 @@ assert morning.edge_attr("HND", "ITM", "time") == [480]
 
 ## Operators and rewiring
 
+Operators that keep nodes and edges one for one keep their [attributes](semantics.md#attributes):
+`subgraph`, `edge_subgraph`, `ego_graph`, `reverse`, `to_directed` (both arcs of an edge),
+`relabel_nodes`, `union`, `disjoint_union` and `compose` (where `b`'s value of a key wins, as
+in NetworkX). The others create or merge nodes and edges and return graphs without attributes,
+and so do the rewiring functions. A multigraph is read through its projection: its nodes keep
+their attributes, its edges do not.
+
 | Function | Method | Cost |
 |---|---|---|
 | `subgraph`, `edge_subgraph`, `ego_graph`, `complement`, `reverse`, `to_directed`, `to_undirected` | New snapshots | `O(n + m)` (`complement` `O(n^2)`) |
