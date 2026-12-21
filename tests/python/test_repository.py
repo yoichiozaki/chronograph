@@ -5,6 +5,7 @@ updates, transactions, replication, corruption detection and errors."""
 from __future__ import annotations
 
 import hashlib
+import http.server
 import os
 import pathlib
 import pickle
@@ -726,6 +727,32 @@ class RemoteReplication(RepoTest):
         server.stop()
         with self.assertRaises(cg.RepositoryError):
             cg.RemoteRepository(server.url, timeout=2).refs()
+
+    def test_unexpected_replies_raise_repository_errors(self) -> None:
+        class Page(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                data = b"Welcome!"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        with http.server.HTTPServer(("127.0.0.1", 0), Page) as page:
+            thread = threading.Thread(target=page.serve_forever, args=(0.01,))
+            thread.start()
+            try:
+                remote = cg.RemoteRepository(f"http://127.0.0.1:{page.server_port}", timeout=5)
+                for call in (remote.refs, lambda: remote.get_ref("main")):
+                    with self.subTest(call=call), self.assertRaisesRegex(cg.RepositoryError, "unexpected response"):
+                        call()
+                with self.assertRaises(cg.RepositoryError):
+                    self.repo("local").fetch(remote, "main")
+            finally:
+                page.shutdown()
+                thread.join()
 
     def test_arguments_are_validated(self) -> None:
         repo = self.repo()

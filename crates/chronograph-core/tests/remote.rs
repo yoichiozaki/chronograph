@@ -610,6 +610,59 @@ fn clients_retry_connections_that_break() {
 }
 
 #[test]
+fn unexpected_successful_replies_are_transport_errors() {
+    let id = CommitId::from_str(&"ab".repeat(32)).unwrap();
+    // A web server that greets every request with a page instead of the protocol.
+    let calls = 6;
+    let (url, done) = mock(calls, |_, s| {
+        let head = head_of(s);
+        drain_body(s, &head);
+        reply(s, "200 OK", "<html>Welcome!</html>\n");
+        String::new()
+    });
+    let remote = RemoteRepository::new(&url).unwrap();
+    let failures: Vec<(&str, Error)> = vec![
+        ("refs", remote.remote_refs().unwrap_err()),
+        ("ref", remote.remote_ref("main").unwrap_err()),
+        ("chain", remote.remote_chain(id, 4).unwrap_err()),
+        ("has", remote.remote_has(&[id]).unwrap_err()),
+        ("read", remote.remote_read(&[id]).unwrap_err()),
+        (
+            "fast-forward",
+            remote.remote_fast_forward("main", id).unwrap_err(),
+        ),
+    ];
+    for (what, err) in failures {
+        assert!(
+            matches!(&err, Error::Io { path, message } if *path == url && message.starts_with("unexpected response")),
+            "{what}: {err:?}"
+        );
+    }
+    assert_eq!(done.join().unwrap().len(), calls);
+    // Errors the server reports keep their kinds, and invalid local arguments are rejected
+    // before any request.
+    let (url, done) = mock(1, |_, s| {
+        head_of(s);
+        reply(
+            s,
+            "404 Not Found",
+            &format!("CommitNotFound\n{}", "cd".repeat(32)),
+        );
+        String::new()
+    });
+    let remote = RemoteRepository::new(&url).unwrap();
+    assert!(matches!(
+        remote.remote_chain(id, 4),
+        Err(Error::CommitNotFound(_))
+    ));
+    done.join().unwrap();
+    assert!(matches!(
+        remote.remote_ref("bad name"),
+        Err(Error::InvalidArgument(_))
+    ));
+}
+
+#[test]
 fn clients_handle_early_answers_silent_servers_and_busy_servers() {
     let id = CommitId::from_str(&"ef".repeat(32)).unwrap();
     let big = vec![(id, vec![7u8; 2 << 20])];

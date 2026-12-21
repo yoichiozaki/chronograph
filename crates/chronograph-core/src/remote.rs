@@ -569,6 +569,24 @@ impl RemoteRepository {
             Err(self.error(status, &body))
         }
     }
+
+    /// The error for a successful reply that the protocol does not allow (for example a web
+    /// page served at the URL instead of a repository): a transport failure, like a reply
+    /// that is not HTTP.
+    fn unexpected(&self, what: &str) -> Error {
+        Error::Io {
+            path: self.url(),
+            message: format!("unexpected response: {what}"),
+        }
+    }
+
+    /// A reply holding one commit ID.
+    fn reply_id(&self, body: &[u8]) -> Result<CommitId> {
+        std::str::from_utf8(body)
+            .ok()
+            .and_then(|text| CommitId::from_str(text.trim()).ok())
+            .ok_or_else(|| self.unexpected("the body is not a commit ID"))
+    }
 }
 
 fn parse_id(text: &[u8], source: &str) -> Result<CommitId> {
@@ -654,8 +672,7 @@ impl Remote for RemoteRepository {
     ) -> Result<(Vec<CommitId>, Option<CommitId>)> {
         let limit = limit.clamp(1, MAX_BATCH);
         let body = self.expect("GET", &format!("/chain/{id}/{limit}"), &[], &[200])?;
-        let malformed =
-            || Error::InvalidFormat(format!("{}: malformed history listing", self.url()));
+        let malformed = || self.unexpected("malformed history listing");
         let text = String::from_utf8(body).map_err(|_| malformed())?;
         let mut chain = Vec::new();
         let mut next = None;
@@ -664,8 +681,8 @@ impl Remote for RemoteRepository {
                 return Err(malformed());
             }
             match line.strip_prefix("next ") {
-                Some(after) => next = Some(CommitId::from_str(after)?),
-                None => chain.push(CommitId::from_str(line)?),
+                Some(after) => next = Some(CommitId::from_str(after).map_err(|_| malformed())?),
+                None => chain.push(CommitId::from_str(line).map_err(|_| malformed())?),
             }
         }
         Ok((chain, next))
@@ -677,10 +694,7 @@ impl Remote for RemoteRepository {
             let body = self.expect("POST", "/objects/has", &id_lines(part), &[200])?;
             let flags = body.trim_ascii();
             if flags.len() != part.len() || !flags.iter().all(|b| matches!(b, b'0' | b'1')) {
-                return Err(Error::InvalidFormat(format!(
-                    "{}: malformed presence answer",
-                    self.url()
-                )));
+                return Err(self.unexpected("malformed presence answer"));
             }
             out.extend(flags.iter().map(|&b| b == b'1'));
         }
@@ -693,14 +707,17 @@ impl Remote for RemoteRepository {
             return Ok(Vec::new());
         }
         let body = self.expect("POST", "/objects/batch", &id_lines(ids), &[200])?;
-        let objects: Vec<Vec<u8>> = frames(&body, false)?
+        let objects: Vec<Vec<u8>> = frames(&body, false)
+            .map_err(|e| match e {
+                Error::InvalidFormat(why) => self.unexpected(&why),
+                other => other,
+            })?
             .into_iter()
             .map(|(_, bytes)| bytes.to_vec())
             .collect();
         if objects.is_empty() || objects.len() > ids.len() {
-            return Err(Error::InvalidFormat(format!(
-                "{}: a batch read returned {} objects for {} IDs",
-                self.url(),
+            return Err(self.unexpected(&format!(
+                "a batch read returned {} objects for {} IDs",
                 objects.len(),
                 ids.len()
             )));
@@ -730,7 +747,7 @@ impl Remote for RemoteRepository {
         check_ref_name(name)?;
         let (status, body) = self.request("GET", &format!("/refs/{name}"), &[])?;
         match status {
-            200 => parse_id(&body, &self.url()).map(Some),
+            200 => self.reply_id(&body).map(Some),
             404 if body.starts_with(b"RefNotFound") => Ok(None),
             _ => Err(self.error(status, &body)),
         }
@@ -738,16 +755,15 @@ impl Remote for RemoteRepository {
 
     fn remote_refs(&self) -> Result<Vec<(String, CommitId)>> {
         let body = self.expect("GET", "/refs", &[], &[200])?;
-        let text = String::from_utf8(body)
-            .map_err(|_| Error::InvalidFormat(format!("{}: ref list is not UTF-8", self.url())))?;
+        let text =
+            String::from_utf8(body).map_err(|_| self.unexpected("the ref list is not UTF-8"))?;
         text.lines()
             .filter(|l| !l.is_empty())
             .map(|line| {
-                let (name, id) = line.split_once(' ').ok_or_else(|| {
-                    Error::InvalidFormat(format!("{}: malformed ref line {line:?}", self.url()))
-                })?;
-                check_ref_name(name)?;
-                Ok((name.to_string(), CommitId::from_str(id)?))
+                line.split_once(' ')
+                    .filter(|(name, _)| check_ref_name(name).is_ok())
+                    .and_then(|(name, id)| Some((name.to_string(), CommitId::from_str(id).ok()?)))
+                    .ok_or_else(|| self.unexpected(&format!("malformed ref line {line:?}")))
             })
             .collect()
     }
@@ -760,7 +776,7 @@ impl Remote for RemoteRepository {
             id.to_string().as_bytes(),
             &[200],
         )?;
-        parse_id(&body, &self.url())
+        self.reply_id(&body)
     }
 }
 
