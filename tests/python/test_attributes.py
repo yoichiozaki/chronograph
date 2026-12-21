@@ -488,6 +488,47 @@ class NetworkXAttributes(unittest.TestCase):
         with self.assertRaises(TypeError):
             cg.from_networkx(h, attributes=True)
 
+    def test_nesting_is_limited_like_direct_input(self) -> None:
+        def nested(levels: int, leaf: Any = 7) -> Any:
+            for _ in range(levels):
+                leaf = [leaf]
+            return leaf
+
+        cyclic_list: list[Any] = []
+        cyclic_list.append(cyclic_list)
+        cyclic_dict: dict[str, Any] = {}
+        cyclic_dict["self"] = cyclic_dict
+        for name, bad in (("list cycle", cyclic_list), ("dict cycle", cyclic_dict), ("33 levels", nested(33))):
+            for kind in (nx.Graph, nx.MultiDiGraph):
+                with self.subTest(value=name, graph=kind.__name__):
+                    node, edge = kind(), kind()
+                    node.add_node("a", data=bad)
+                    edge.add_edge("a", "b", data=bad)
+                    for graph in (node, edge):
+                        with self.assertRaises(cg.InvalidValueError):
+                            cg.from_networkx(graph, attributes=True)
+                    with self.assertRaises(cg.InvalidValueError):
+                        cg.Graph().add_node("a", {"data": bad})
+        legal = nested(30, [None, {"k": None}])
+        g = nx.Graph()
+        g.add_node("a", data=legal)
+        g.add_edge("a", "b", data=nested(31, {"k": None}))
+        s = cg.from_networkx(g, attributes=True)
+        self.assertEqual(
+            (s.node_attrs("a"), s.edge_attrs("a", "b")), ({"data": legal}, {"data": nested(31, {"k": None})})
+        )
+        # Parallel edges keep their lower native limit (30 levels).
+        for levels, error in ((30, None), (31, cg.InvalidValueError)):
+            multi = nx.MultiGraph()
+            multi.add_edge("a", "b", data=nested(levels))
+            if error is None:
+                self.assertEqual(
+                    cg.from_networkx(multi, attributes=True).parallel_edge("a", "b", "0")[1], {"data": nested(levels)}
+                )
+            else:
+                with self.assertRaises(error):
+                    cg.from_networkx(multi, attributes=True)
+
 
 if __name__ == "__main__":
     unittest.main()

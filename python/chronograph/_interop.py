@@ -21,6 +21,8 @@ if TYPE_CHECKING:
 __all__ = ["from_edges", "from_networkx", "load", "save", "to_networkx"]
 
 _CHUNK = 1_000_000
+#: The deepest nesting of lists and maps in an attribute value (the core's ``MAX_VALUE_DEPTH``).
+_MAX_DEPTH = 32
 
 
 def _chunks(items: Iterable[Any], size: int = _CHUNK) -> Iterable[list[Any]]:
@@ -34,18 +36,22 @@ def _chunks(items: Iterable[Any], size: int = _CHUNK) -> Iterable[list[Any]]:
         yield batch
 
 
-def _plain(value: Any) -> Any:
+def _plain(value: Any, level: int = 0) -> Any:
     """Converts NumPy scalars and arrays (common in NetworkX graphs built from pandas) to
-    built-in values, recursively inside lists, tuples and dicts."""
+    built-in values, recursively inside lists, tuples and dicts. ``level`` counts the containers
+    around ``value``: like the native conversion, a container where attribute values cannot nest
+    any deeper (including every cyclic one) raises ``InvalidValueError``."""
     kind = type(value)
     if kind is int or kind is str or kind is float or kind is bool:
         return value
     if kind.__module__ == "numpy" and hasattr(value, "tolist"):
         return value.tolist()
+    if isinstance(value, (list, tuple, dict)) and level >= _MAX_DEPTH:
+        raise InvalidValueError(f"invalid argument: attribute values may nest at most {_MAX_DEPTH} levels deep")
     if isinstance(value, (list, tuple)):
-        return [_plain(item) for item in value]
+        return [_plain(item, level + 1) for item in value]
     if isinstance(value, dict):
-        return {key: _plain(item) for key, item in value.items()}
+        return {key: _plain(item, level + 1) for key, item in value.items()}
     return value
 
 
