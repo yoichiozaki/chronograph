@@ -13,19 +13,35 @@ use super::{
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
-/// A dense probability vector from `(node, value)` pairs (missing nodes 0), normalized to sum
-/// 1; `InvalidArgument` for negative or non-finite values or a zero sum.
+/// A dense probability vector from `(node, value)` pairs (missing nodes 0, repeated nodes
+/// summed), normalized to sum 1; `InvalidArgument` for negative or non-finite values or a zero
+/// sum. If the values or their sum overflow, they are summed again scaled by a power of two
+/// (exact, and the same probabilities) that brings the largest one below 4.
 fn distribution(g: &Frozen, what: &str, values: &[(&str, f64)]) -> Result<Vec<f64>> {
-    let mut x = vec![0.0; g.n()];
+    let mut entries = Vec::with_capacity(values.len());
     for &(node, value) in values {
         if !(value >= 0.0 && value.is_finite()) {
             return Err(Error::InvalidArgument(format!(
                 "{what} values must be nonnegative and finite, got {value} for {node:?}"
             )));
         }
-        x[g.index(node)?] += value;
+        entries.push((g.index(node)?, value));
     }
-    let total: f64 = x.iter().sum();
+    let gather = |scale: f64| {
+        let mut x = vec![0.0; g.n()];
+        for &(v, value) in &entries {
+            x[v] += value * scale;
+        }
+        let total: f64 = x.iter().sum();
+        (x, total)
+    };
+    let (mut x, mut total) = gather(1.0);
+    if !total.is_finite() {
+        let top = entries.iter().fold(0.0f64, |m, e| m.max(e.1));
+        // 2^-e for the binary exponent e of `top` (at most 1023), as a normal float.
+        let e = ((top.to_bits() >> 52) & 0x7ff) as i64 - 1023;
+        (x, total) = gather(f64::from_bits(((1023 - e.min(1022)) as u64) << 52));
+    }
     if total <= 0.0 {
         return Err(Error::InvalidArgument(format!(
             "{what} must have a positive sum"
@@ -683,6 +699,38 @@ mod tests {
                 (Err(_), None) => {}
                 (got, want) => panic!("{edges:?}: {got:?} vs {want:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn pagerank_distributions_are_invariant_under_common_scaling() {
+        let s = snapshot(true, &["a", "b"], &[]);
+        let half = |r: NodeMap<f64>| r.values().all(|&x| x == 0.5);
+        for x in [1.0, 1e300, 1e308, f64::MAX, 1e-320] {
+            let v: &[(&str, f64)] = &[("a", x), ("b", x)];
+            for (p, start, dangling) in [
+                (Some(v), None, None),
+                (None, Some(v), None),
+                (None, None, Some(v)),
+            ] {
+                let r =
+                    personalized_pagerank(&s, p, 0.85, 100, 1e-10, start, dangling, false).unwrap();
+                assert!(half(r), "{x}");
+            }
+        }
+        // Repeated nodes add up, even beyond the float range.
+        let v: &[(&str, f64)] = &[("a", 1e308), ("a", 1e308), ("b", 1e308)];
+        let r = personalized_pagerank(&s, Some(v), 0.85, 200, 1e-12, None, None, false).unwrap();
+        assert!((r["a"] - 2.0 / 3.0).abs() < 1e-9 && (r["b"] - 1.0 / 3.0).abs() < 1e-9);
+        for bad in [
+            &[("a", -1.0)][..],
+            &[("a", 0.0), ("b", 0.0)],
+            &[("a", f64::INFINITY)],
+        ] {
+            assert!(matches!(
+                personalized_pagerank(&s, Some(bad), 0.85, 100, 1e-10, None, None, false),
+                Err(Error::InvalidArgument(_))
+            ));
         }
     }
 
