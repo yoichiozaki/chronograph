@@ -379,6 +379,26 @@ class EdgeListImport(unittest.TestCase):
         with self.assertRaises(TypeError):
             cg.from_edges([("a", "b", 1, [("k", 1)])])
 
+    def test_attribute_fields_do_not_depend_on_truthiness(self) -> None:
+        class Falsy(dict[str, str]):
+            def __bool__(self) -> bool:
+                return False
+
+        for multigraph in (False, True):
+            with self.subTest(multigraph=multigraph):
+
+                def attrs(field: object, multigraph: bool = multigraph) -> dict[str, Any]:
+                    s = cg.from_edges([("a", "b", 1, field)], multigraph=multigraph)
+                    return s.parallel_edge("a", "b", "0")[1] if multigraph else s.edge_attrs("a", "b")
+
+                self.assertEqual(attrs(Falsy(k="v")), {"k": "v"})
+                self.assertEqual(attrs({}), {})
+                self.assertEqual(attrs(None), {})
+                malformed: tuple[object, ...] = ([], 0, "", ())
+                for bad in malformed:
+                    with self.assertRaises(TypeError):
+                        attrs(bad)
+
 
 @unittest.skipUnless(nx is not None or REQUIRE_NETWORKX, "networkx is not installed")
 class NetworkXAttributes(unittest.TestCase):

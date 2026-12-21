@@ -72,7 +72,8 @@ def from_edges(
     """Builds the root snapshot of a new lineage from an edge list.
 
     ``edges`` yields ``(u, v)`` pairs (weight ``default_weight``), ``(u, v, weight)`` triples or
-    ``(u, v, weight, attrs)`` quadruples whose ``attrs`` mapping becomes the edge's attributes.
+    ``(u, v, weight, attrs)`` quadruples whose ``attrs`` mapping becomes the edge's attributes
+    (``None`` for none; anything else that is not a mapping raises ``TypeError``).
     Every endpoint becomes a node; ``nodes`` adds further (for example isolated) nodes. Node IDs
     must be strings and weights integers in ``0..=2**64 - 1``. A repeated edge raises
     :class:`~chronograph.DuplicateEdgeError` (for undirected graphs in either orientation), unless
@@ -106,7 +107,7 @@ def from_edges(
             u, v, w = edge
         elif len(edge) == 4:
             u, v, w, attrs = edge
-            if attrs and not multigraph:
+            if attrs is not None and not multigraph:
                 attributes[(u, v)] = attrs
         else:
             raise TypeError(
