@@ -3,7 +3,11 @@ benchmark is run)."""
 
 from __future__ import annotations
 
+import contextlib
+import io
+import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
@@ -75,6 +79,91 @@ class GraphSizes(unittest.TestCase):
         text = bench_indexes.markdown(bench_indexes.summarize([doc]), manifest())
         self.assertIn("Scenarios with fewer edits than declared (infeasible at the requested size):", text)
         self.assertIn("- cores/ring/insert: 1 of 3, 4-5 edits instead of 5", text)
+
+
+class CompleteRuns(unittest.TestCase):
+    """Speedups are reported only for runs whose every process succeeded and verified its results."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.count = 0
+
+    def run_dir(self, docs: dict[str, dict[str, Any]], failures: list[dict[str, Any]] | None = None) -> Path:
+        self.count += 1
+        out = self.root / f"run{self.count}"
+        (out / "raw").mkdir(parents=True)
+        fields = {"reps": 2, "warmup": 1, "generator": "gen-v2", "failures": failures or [], "scenario_override": None}
+        (out / "manifest.json").write_text(json.dumps(manifest(**fields)), encoding="utf-8")
+        for tag, doc in docs.items():
+            (out / "raw" / f"{tag}.json").write_text(json.dumps(doc), encoding="utf-8")
+        return out
+
+    @staticmethod
+    def complete() -> dict[str, dict[str, Any]]:
+        return {
+            f"smoke-cores-{workload}-rep{rep}": index_doc("cores", workload, 30, rep=rep)
+            for rep in range(3)
+            for workload in ("ring", "grid")
+        }
+
+    def summary(self, out: Path) -> tuple[bool, str, dict[str, Any]]:
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = bench_indexes.main(["--report", str(out)])
+        ok = bench_indexes.report(out)
+        self.assertEqual(code, 0 if ok else 1)
+        text = (out / "summary.md").read_text(encoding="utf-8")
+        return ok, text, json.loads((out / "summary.json").read_text(encoding="utf-8"))
+
+    def assertInvalid(self, out: Path, *fragments: str) -> None:
+        ok, text, summary = self.summary(out)
+        self.assertFalse(ok)
+        self.assertIn("NOT A VALID RUN", text)
+        self.assertNotIn("| speedup B/C |", text)
+        self.assertNotIn("verified against the fresh build.", text)
+        self.assertEqual((summary["valid"], "rows" in summary), (False, False))
+        for fragment in fragments:
+            self.assertIn(fragment, text)
+
+    def test_complete_run_reports_its_counts(self) -> None:
+        ok, text, summary = self.summary(self.run_dir(self.complete()))
+        self.assertTrue(ok, text)
+        self.assertIn("2 measured repetitions after 1 warm-up", text)
+        self.assertIn("every incremental result verified against the fresh build.", text)
+        self.assertEqual({(r["reps"], r["scenarios"]) for r in summary["rows"]}, {(2, 6)})
+
+    def test_failed_missing_and_unverified_processes_invalidate_the_run(self) -> None:
+        docs = self.complete()
+        del docs["smoke-cores-ring-rep2"]  # failed (recorded) and never written
+        del docs["smoke-cores-grid-rep1"]  # missing without a record
+        failures = [{"tag": "smoke-cores-ring-rep2", "exit": 101, "stderr": "incremental result differs"}]
+        self.assertInvalid(
+            self.run_dir(docs, failures),
+            "smoke-cores-ring-rep2: failed (exit 101)",
+            "smoke-cores-grid-rep1: missing",
+        )
+        docs = self.complete()
+        del docs["smoke-cores-grid-rep0"]  # a failed warm-up counts too
+        self.assertInvalid(
+            self.run_dir(docs, [{"tag": "smoke-cores-grid-rep0", "exit": 1, "stderr": ""}]),
+            "smoke-cores-grid-rep0: failed (exit 1)",
+        )
+        docs = self.complete()
+        docs["smoke-cores-ring-rep1"]["verified"] = False
+        self.assertInvalid(self.run_dir(docs), "smoke-cores-ring-rep1: incremental results not verified")
+
+    def test_documents_must_measure_their_slot(self) -> None:
+        docs = self.complete()
+        docs["smoke-cores-ring-rep1"]["rep"] = 2
+        docs["smoke-cores-grid-rep2"]["cohorts"][0]["records"].pop()
+        docs["smoke-cores-ring-rep7"] = index_doc("cores", "ring", 30, rep=7)
+        self.assertInvalid(
+            self.run_dir(docs),
+            "smoke-cores-ring-rep1: rep 2 instead of 1",
+            "cores/grid/insert: [2, 3] scenarios in different repetitions",
+            "smoke-cores-ring-rep7: not a process of this run",
+        )
 
 
 if __name__ == "__main__":

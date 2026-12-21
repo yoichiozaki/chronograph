@@ -1283,7 +1283,11 @@ target (B) and `base_index.at(target)` with the dynamic policy (C) back to back,
 runs first. Outside the timed blocks every C result is compared with the B result (component
 partition, per-node triangle counts, core numbers, flow value and minimal cut) and a difference
 aborts the process: all 180 processes of the three runs (36,000 scenarios, warm-ups included)
-finished without one. Speedup = sum of B / sum of C over the cohort's 100 scenarios in one
+finished without one. `scripts/bench_indexes.py` writes the speedup table only when every process
+of a run, warm-ups included, succeeded, verified its results and measured its slot (index,
+workload, repetition, seed, generator, the same scenarios in every repetition); otherwise its
+summary lists the problems and no speedups (`--report` re-checks a run directory; the two quoted
+runs pass). Speedup = sum of B / sum of C over the cohort's 100 scenarios in one
 process, median (min–max) over the 5 repetitions; B and C columns are per-scenario percentiles
 pooled over the repetitions; *incremental* is the share of scenarios C completed without a rebuild.
 
@@ -1490,6 +1494,7 @@ python scripts/bench.py --profile target --workloads ring --kinds sssp --scenari
 # Analytics indexes (0.3): fresh build vs incremental at(), every result verified:
 python scripts/bench_indexes.py --profile standard
 python scripts/bench_indexes.py --profile standard --indexes flow --run-id my-flow
+python scripts/bench_indexes.py --report build/bench/my-flow   # re-check and re-render summary.md
 # Algorithm library vs NetworkX (installed wheel + networkx==3.7 and SciPy in the same environment):
 python scripts/bench_library.py --profile smoke
 python scripts/bench_library.py --profile standard --run-id my-library
