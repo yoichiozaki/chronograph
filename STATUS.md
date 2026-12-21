@@ -2,6 +2,56 @@
 Evidence-backed status. Superseded results are marked *stale*. Raw logs live under ignored `build/evidence/`
 and benchmark data under ignored `build/bench/`.
 
+## Algorithm library (2026-12-21)
+
+The owner asked for the static graph algorithms of nimnet (a NetworkX-inspired Nim library) as a
+standard library. 0.3.0 now ships `chronograph.algorithms` (317 public names; Rust
+`chronograph_core::algorithms`, 42 source files, about 18,200 lines) and `chronograph.generators`
+(40 names), on a cached compressed adjacency view of each snapshot. [docs/library.md](docs/library.md)
+lists every function with its method and cost, the conventions, and every deliberate difference
+from NetworkX; decisions 38–41 record the design.
+
+| Track | State | Evidence |
+|---|---|---|
+| Catalogue: traversal, paths, distances, components, centrality, clustering, link prediction, DAGs, cycles, trees and decompositions, matchings, cliques, coloring, cohesion, flows and cuts, communities, isomorphism and hashing, spectral, social, classification, walks, planarity, layouts, operators, generators | PASS | docs/library.md; `test_docs` fails if a public name is missing from it |
+| Oracles: NetworkX's pure-Python implementations, brute force, exact linear algebra, error bounds | PASS | `tests/python/test_alg_*.py`; exact equality where NetworkX is deterministic (WL hashes, planar embeddings and Kuratowski subgraphs, Kernighan–Lin, label propagation, triadic census, PageRank, greedy modularity partitions, generators) |
+| Determinism and threads | PASS | ties by ID, explicit seeds; `CHRONOGRAPH_NUM_THREADS` caps the parallel centralities, and 1, 3 or the default thread cap give bit-identical results (`test_parallel_searches_match_networkx_and_any_thread_count`, multi-threaded path) |
+| Performance against NetworkX 3.7 | PASS | run `library-standard-20261221` (commit 277e3c5): 22 functions, same results, 3.1–152× faster ([performance](docs/performance.md#algorithm-library-against-networkx-03)) |
+| Local quick / dist profiles | PASS | quick 13/13 `build/evidence/quick-20261221T063623Z/`; dist **91/91** `build/evidence/dist-20261221T063715Z/` (7 interpreters × 228 Python tests, acceptance 8/8, stubtest, `mypy --strict`, sdist, Cargo consumers) |
+| MSRV 1.88 | PASS (local) | `cargo +1.88.0-x86_64-pc-windows-gnu build -p chronograph-core` and its 42 unit tests |
+| Line coverage of the core, now including the library | PENDING (CI) | the full profile measures Rust tests + external consumer + Python suite on an instrumented extension; the windows-gnu host cannot instrument |
+
+- Tests: Python 228 (227 run on GIL builds, 1 free-threaded-only skip); Rust `cargo test --locked`
+  0 failures (unit, integration and 32 doc tests); clippy `-D warnings` on the workspace, rustfmt,
+  ruff, `mypy --strict` (examples, tests), stubtest, rustdoc `-D warnings`.
+- Commits: 045704a (catalogue A–E), b90cd2e (catalogue F), 36755a0 (planarity, layouts), 124beac
+  (docs), 1445a2b (performance, greedy modularity parity, thread cap), a851e18 (cliques), 277e3c5
+  (benchmark reports), 39310f6 (coverage with the Python suite, benchmark docs).
+- Findings from the benchmark and the extra verification, all fixed and covered by tests:
+  1. `greedy_modularity_communities` differed from NetworkX on a 1,000-node graph (modularity
+     0.3264 against 0.3278): the gains were computed with different floating-point operations,
+     and `best_n` stopped merging instead of forcing merges. It now repeats NetworkX's arithmetic
+     and tie-breaking merge for merge, adds `cutoff`, and unites the largest communities when no
+     pair is adjacent; partitions are equal on graphs of up to 600 nodes in the tests and 1,000 in
+     the benchmark.
+  2. Louvain and the label propagation variants looked neighbor communities up by linear search
+     (quadratic at hubs): Louvain 952 → 348 ms and semi-synchronous label propagation 46.6 →
+     15.7 ms on 20,000 nodes (development runs). A differential check of 334 results (seeded
+     Louvain and label propagation, WL hashes, triangles, clustering) against the previous build
+     found them identical except weighted clustering.
+  3. Triangle counts and clustering used `O(Σ d²)` neighbor scans (now the forward algorithm),
+     Weisfeiler–Lehman hashing allocated per neighbor and per hex digit, and maximal cliques merged
+     long sorted lists; weighted clustering moved by at most 5.6e-17 (summation order).
+  4. With Python 3.11 the newest NetworkX is 3.6.1, whose `leiden_communities` only dispatches to
+     backends: the comparison test now falls back to Louvain there (it failed in the first dist run).
+- Readiness: the 0.3.0 label RELEASE_CANDIDATE_VERIFIED (e6798d9, below) predates the library and
+  is *stale* until CI passes on the new commits; not released (publication not authorized).
+
+Next commands: `python scripts/verify.py --profile full` (CI job `full profile` for coverage);
+`python scripts/bench_library.py --profile standard` (needs `networkx` and `scipy` next to the
+wheel); `python -m unittest discover -s tests/python -t tests/python` from an environment with the
+wheel and `requirements-test.txt`.
+
 ## License and registry names (2026-12-21)
 
 The owner delegated the two open owner decisions (issues #1 and #2) on 2026-12-21. Decisions 36
