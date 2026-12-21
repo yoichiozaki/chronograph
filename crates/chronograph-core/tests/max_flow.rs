@@ -130,6 +130,40 @@ fn repairs_that_reroute_many_paths_stay_within_the_budget() {
 }
 
 #[test]
+fn blocking_flows_count_every_entry_they_test() {
+    // A chain s -> p0 -> ... -> p(k-1) of capacity k, then k unit routes p(k-1) -> t_i -> t.
+    // Each of the k augmenting paths restarts at the source and re-tests the current arc of
+    // every chain node: about k^2 entries, which a count of adjacency reads and level searches
+    // (12k + 1 here) misses.
+    for k in [10u64, 50, 200] {
+        let mut g = Graph::directed();
+        let chain: Vec<String> = std::iter::once("s".to_string())
+            .chain((0..k).map(|i| format!("p{i:03}")))
+            .collect();
+        let tails: Vec<String> = (0..k).map(|i| format!("t{i:03}")).collect();
+        g.add_nodes(chain.iter().chain(&tails)).unwrap();
+        g.add_node("t").unwrap();
+        for pair in chain.windows(2) {
+            g.add_edge(&pair[0], &pair[1], k).unwrap();
+        }
+        for tail in &tails {
+            g.add_edge(chain.last().unwrap(), tail, 1).unwrap();
+            g.add_edge(tail, "t", 1).unwrap();
+        }
+        let flow = max_flow(&g.commit("shared prefix"), "s", "t").unwrap();
+        assert_eq!(
+            (flow.value(), side(&flow)),
+            (u128::from(k), vec!["s".to_string()])
+        );
+        let s = flow.stats();
+        assert_eq!((s.phases, s.augmenting_paths), (2, k));
+        // 6k adjacency entries read, 6k tested by the first level search and 1 by the second,
+        // and k^2 + 3k by the blocking flow.
+        assert_eq!(s.scanned_edges, k * k + 15 * k + 1, "{s:?}");
+    }
+}
+
+#[test]
 fn a_warm_start_may_take_more_phases_than_a_fresh_solve() {
     // k disjoint unit-capacity matching chains: the old flow matches a_i_j with b_i_{j+1}, the
     // new arcs allow the diagonal a_i_j -> b_i_j. Continuing from the old matching needs one

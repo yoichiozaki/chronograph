@@ -503,7 +503,7 @@ abandoned incremental attempt as well as the rebuild's.
 | `mode`, `reason` | How the index was produced; the rebuild reason or `None`. |
 | `version_steps` | Commits between the previous index version and this one (0 for a build). |
 | `changed_edges` | Distinct logical edges changed on those commits (any kind). |
-| `scanned_edges` | Adjacency entries examined (relaxations, affected-region and re-seeding scans, reconnection searches, BFS of builds). |
+| `scanned_edges` | Adjacency entries examined (relaxations, affected-region and re-seeding scans, reconnection searches, BFS of builds, and for max flow every entry its level searches and blocking-flow DFS test). |
 | `successful_relaxations` | Label writes with a finite distance (SSSP). |
 | `changed_labels` | Distinct nodes whose label was written or invalidated (SSSP). |
 | `seed_checks` | Changed arcs examined as improvement seeds (SSSP). |

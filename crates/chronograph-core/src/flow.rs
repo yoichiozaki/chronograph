@@ -61,7 +61,8 @@ pub struct FlowStats {
     pub version_steps: u64,
     /// Distinct logical edges changed on those commits (any kind).
     pub changed_edges: u64,
-    /// Adjacency entries examined by residual searches.
+    /// Adjacency entries examined: reading adjacency lists, residual searches (Dinic levels,
+    /// cut reuse, rerouting) and every entry the blocking-flow DFS tests.
     pub scanned_edges: u64,
     /// Dinic phases (BFS level graphs), including the final one that proves maximality.
     pub phases: u64,
@@ -383,6 +384,9 @@ impl<'a> Solver<'a> {
             let i = next.entry(x).or_insert(0);
             let mut advanced = false;
             while *i < arcs.len() {
+                // Every entry tested counts, cached lists included: after each augmentation the
+                // search restarts at the source and re-reads the current arcs of the path.
+                self.stats.scanned_edges += 1;
                 let (y, cap) = arcs[*i];
                 if self.level[y as usize] == self.level[x as usize].wrapping_add(1)
                     && self.level[y as usize] != UNSEEN
