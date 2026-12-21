@@ -587,7 +587,12 @@ fn ball(snapshot: &Snapshot, seeds: &[Handle], radius: usize, out: &mut HashSet<
         .collect();
     let mut seen: HashSet<Handle> = frontier.iter().copied().collect();
     out.extend(frontier.iter().copied());
+    // An empty frontier stays empty: stop there, so the work never depends on `radius` beyond
+    // the eccentricity of the seeds (any radius, up to `usize::MAX`, is valid).
     for _ in 0..radius {
+        if frontier.is_empty() {
+            break;
+        }
         let mut next = Vec::new();
         for &h in &frontier {
             let around = state

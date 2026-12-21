@@ -279,3 +279,59 @@ fn local_updates_recompute_only_the_neighborhood() {
         ]))
     );
 }
+
+/// Runs `work` on a helper thread and fails instead of hanging when it does not finish within
+/// `seconds` (the work itself takes microseconds).
+fn finishes_within<T: Send + 'static>(
+    seconds: u64,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(work());
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(seconds))
+        .expect("the update kept iterating after its search frontier was exhausted")
+}
+
+#[test]
+fn local_indexes_accept_radii_beyond_the_diameter() {
+    // Two components, a - b - c and x - y, plus the isolated node z.
+    let mut g = Graph::undirected();
+    g.add_nodes(["a", "b", "c", "x", "y", "z"]).unwrap();
+    g.add_edge("a", "b", 1).unwrap();
+    g.add_edge("b", "c", 1).unwrap();
+    g.add_edge("x", "y", 1).unwrap();
+    let base = g.commit("base");
+    let empty = g.commit("no change");
+    g.set_node_attr("x", "w", 1).unwrap();
+    let changed = g.commit("attribute");
+    let mut lone = Graph::directed();
+    lone.add_node("x").unwrap();
+    let lone_base = lone.commit("one node");
+    let lone_empty = lone.commit("no change");
+    let (updates, lone_update) = finishes_within(60, move || {
+        let index = LocalIndex::build(&base, usize::MAX, neighborhood).unwrap();
+        let lone_index = LocalIndex::build(&lone_base, usize::MAX, neighborhood).unwrap();
+        (
+            [
+                index.at(&empty, neighborhood).unwrap(),
+                index.at(&changed, neighborhood).unwrap(),
+            ],
+            lone_index.at(&lone_empty, neighborhood).unwrap(),
+        )
+    });
+    let [same, attribute] = updates;
+    assert_eq!((same.stats().seeds, same.stats().recomputed), (0, 0));
+    assert_eq!(lone_update.stats().recomputed, 0);
+    // Exactly the component of the change, however large the radius.
+    assert_eq!(attribute.stats().seeds, 1);
+    assert_eq!(attribute.stats().recomputed, 2);
+    assert_eq!(attribute.mode(), UpdateMode::Incremental);
+    assert_eq!(
+        attribute.values(),
+        LocalIndex::build(attribute.snapshot(), usize::MAX, neighborhood)
+            .unwrap()
+            .values()
+    );
+}
