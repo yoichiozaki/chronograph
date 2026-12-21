@@ -3,10 +3,11 @@
 
 use chronograph_core::algorithms::generators::{
     balanced_tree, barbell_graph, caveman_graph, complete_bipartite_graph, complete_graph,
-    complete_multipartite_graph, cycle_graph, empty_graph, gnm_random_graph, gnp_random_graph,
-    grid_2d_graph, havel_hakimi_graph, ladder_graph, lollipop_graph, planted_partition_graph,
-    random_geometric_graph, random_regular_graph, random_tournament, star_graph,
-    stochastic_block_model, watts_strogatz_graph,
+    complete_multipartite_graph, cycle_graph, empty_graph, full_rary_tree, gnm_random_graph,
+    gnp_random_graph, grid_2d_graph, havel_hakimi_graph, hypercube_graph, ladder_graph,
+    lollipop_graph, planted_partition_graph, random_geometric_graph, random_labeled_tree,
+    random_regular_graph, random_tournament, star_graph, stochastic_block_model, turan_graph,
+    watts_strogatz_graph,
 };
 use chronograph_core::{Error, Snapshot};
 
@@ -164,4 +165,25 @@ fn impossible_sizes_raise_size_errors() {
     let sbm = stochastic_block_model(&[3, 2], &[vec![1.0, 1.0], vec![1.0, 0.0]], 0, false);
     assert_eq!(sbm.unwrap().edge_count(), 3 + 6);
     assert_eq!(grid_2d_graph(3, 4).unwrap().edge_count(), 17);
+}
+
+/// Zero sizes once bypassed the domain checks (`1 <= r <= n`, `d < n`) or returned a "tree"
+/// without nodes.
+#[test]
+fn zero_sizes_respect_the_documented_domains() {
+    let invalid =
+        |result: Result<Snapshot, Error>| matches!(result, Err(Error::InvalidArgument(_)));
+    assert!(invalid(turan_graph(0, 1)));
+    assert!(invalid(turan_graph(0, 0)));
+    assert!(invalid(random_regular_graph(2, 0, 0)));
+    assert!(invalid(random_regular_graph(0, 0, 0)));
+    assert!(invalid(random_labeled_tree(0, 0)));
+    assert!(invalid(full_rary_tree(0, 3)));
+    assert_eq!(turan_graph(1, 1).unwrap().node_count(), 1);
+    assert_eq!(random_regular_graph(0, 1, 0).unwrap().node_count(), 1);
+    assert_eq!(random_labeled_tree(1, 0).unwrap().node_count(), 1);
+    let cube = hypercube_graph(0).unwrap();
+    assert_eq!((cube.node_count(), cube.edge_count()), (1, 0));
+    assert_eq!(full_rary_tree(0, 1).unwrap().node_count(), 1);
+    assert_eq!(full_rary_tree(3, 0).unwrap().node_count(), 0);
 }

@@ -406,6 +406,12 @@ edge for edge:
   expected `O(n + m)`), `random_labeled_tree`, `random_tournament`.
 - Degree sequences: `havel_hakimi_graph`, `is_graphical` (Erdős–Gallai in `O(n log n)`).
 
+Domains are those of NetworkX: `turan_graph` needs `1 <= r <= n`, `random_regular_graph`
+`d < n` (so no graph without nodes) and `random_labeled_tree` at least one node. Two
+degenerate sizes differ on purpose: `hypercube_graph(0)` is the single node `"0"` (NetworkX
+returns the null graph although `Q_n` has `2**n` nodes), and `full_rary_tree(0, n)` raises
+`InvalidValueError` for `n > 1` (NetworkX returns `n` isolated nodes, which are no tree).
+
 ```python
 grid = gen.grid_2d_graph(3, 4)
 assert alg.is_isomorphic(grid, alg.cartesian_product(gen.path_graph(3), gen.path_graph(4)))

@@ -175,7 +175,7 @@ pub fn complete_multipartite_graph(sizes: &[usize]) -> Result<Snapshot> {
 /// Turán graph `T(n, r)`: the complete `r`-partite graph with parts as equal as possible, the
 /// smaller parts first (as in NetworkX).
 pub fn turan_graph(n: usize, r: usize) -> Result<Snapshot> {
-    if r == 0 || r > n.max(1) {
+    if r == 0 || r > n {
         return Err(Error::InvalidArgument("r must satisfy 1 <= r <= n".into()));
     }
     nodes(n)?;
@@ -213,7 +213,8 @@ pub fn grid_2d_graph(m: usize, n: usize) -> Result<Snapshot> {
     new_snapshot(false, &nodes, &edges, "grid graph")
 }
 
-/// `n`-dimensional hypercube; nodes are bit strings of length `n`.
+/// `n`-dimensional hypercube; nodes are bit strings of length `n`. `Q_0` is the single node
+/// `"0"` (NetworkX returns the null graph, although `Q_n` has `2**n` nodes).
 pub fn hypercube_graph(n: usize) -> Result<Snapshot> {
     if n > 20 {
         return Err(Error::InvalidArgument("n must be at most 20".into()));
@@ -309,7 +310,8 @@ pub fn balanced_tree(r: usize, h: usize) -> Result<Snapshot> {
     full_rary_tree(r, n)
 }
 
-/// Full `r`-ary tree on `n` nodes, filled breadth-first.
+/// Full `r`-ary tree on `n` nodes, filled breadth-first. `InvalidArgument` for `r = 0` with more
+/// than one node (NetworkX returns isolated nodes, which are no tree).
 pub fn full_rary_tree(r: usize, n: usize) -> Result<Snapshot> {
     if r == 0 && n > 1 {
         return Err(Error::InvalidArgument("r must be positive".into()));
@@ -671,7 +673,7 @@ pub fn newman_watts_strogatz_graph(n: usize, k: usize, p: f64, seed: u64) -> Res
 /// `n * d` even and `d < n`.
 pub fn random_regular_graph(d: usize, n: usize, seed: u64) -> Result<Snapshot> {
     let stubs = nodes(n)? as u128 * d as u128;
-    if !stubs.is_multiple_of(2) || (d >= n && n > 0) {
+    if !stubs.is_multiple_of(2) || d >= n {
         return Err(Error::InvalidArgument("need n * d even and d < n".into()));
     }
     edges_fit(stubs / 2)?;
@@ -910,8 +912,14 @@ pub fn random_tournament(n: usize, seed: u64) -> Result<Snapshot> {
     build(true, n, pairs, "random tournament")
 }
 
-/// Uniformly random labeled tree on `n` nodes (a random Prüfer sequence).
+/// Uniformly random labeled tree on `n` nodes (a random Prüfer sequence). `InvalidArgument`
+/// for `n = 0`: the null graph is not a tree.
 pub fn random_labeled_tree(n: usize, seed: u64) -> Result<Snapshot> {
+    if n == 0 {
+        return Err(Error::InvalidArgument(
+            "a tree needs at least one node".into(),
+        ));
+    }
     if n <= 2 {
         return path_graph(n, false);
     }
