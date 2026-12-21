@@ -873,7 +873,14 @@ impl Parser<'_> {
             Tok::Ident(name) if matches!(self.toks.get(self.i + 1), Some((Tok::Sym("("), ..))) => {
                 self.i += 2;
                 let distinct = self.eat_keyword("distinct");
+                let star_at = self.pos();
                 let star = self.eat("*");
+                if distinct && star {
+                    return Err(syntax_error(
+                        "DISTINCT cannot be combined with *: use count(*) or count(DISTINCT x)",
+                        star_at,
+                    ));
+                }
                 let mut args = Vec::new();
                 if !star && !self.sym(")") {
                     loop {

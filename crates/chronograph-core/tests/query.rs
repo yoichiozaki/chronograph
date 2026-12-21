@@ -969,6 +969,58 @@ fn implicit_column_names_are_the_item_text() {
     assert_eq!(r.columns, ["n.x"]);
 }
 
+#[test]
+fn malformed_calls_are_rejected_before_evaluation() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b"]).unwrap();
+    let full = g.commit("");
+    let empty = Graph::directed().commit("");
+    for snap in [&empty, &full] {
+        match query(
+            snap,
+            "MATCH (n) RETURN count(DISTINCT *), count(*)",
+            &BTreeMap::new(),
+        ) {
+            Err(Error::QuerySyntax { position, .. }) => assert_eq!(position, 32),
+            other => panic!("{other:?}"),
+        }
+        for text in [
+            "MATCH (n) RETURN coalesce()",
+            "MATCH (n) RETURN n, sum(*)",
+            "MATCH (n) RETURN n, count(n, n)",
+            "MATCH (n) WHERE id() = 'a' RETURN n",
+            "MATCH (n) RETURN n ORDER BY range(1)",
+            "MATCH (n) RETURN DISTINCT n, toInteger(DISTINCT 1)",
+            "MATCH (n) RETURN n LIMIT abs(1, 2)",
+            "MATCH (n) WHERE false RETURN id(*)",
+        ] {
+            assert!(
+                matches!(
+                    query(snap, text, &BTreeMap::new()),
+                    Err(Error::InvalidArgument(_))
+                ),
+                "{text}"
+            );
+        }
+    }
+    // Valid forms.
+    assert_eq!(
+        run(
+            &full,
+            "MATCH (n) RETURN count(*), count(DISTINCT n), coalesce(null, 1), size(range(1, 2)), \
+             size(range(1, 5, 2))"
+        )
+        .rows,
+        [vec![
+            Value::Int(2),
+            Value::Int(2),
+            Value::Int(1),
+            Value::Int(2),
+            Value::Int(3)
+        ]]
+    );
+}
+
 /// The same expectations as the wasm32 smoke test (tests/wasm/smoke.mjs), where `usize` has 32
 /// bits: counts and bounds at and beyond `2^32` must not wrap.
 #[test]

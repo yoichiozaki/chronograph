@@ -351,12 +351,41 @@ const FUNCTIONS: [&str; 35] = [
     "trim",
 ];
 
-/// `Error` for a call of an unknown function anywhere in `e`.
+/// `Error` for a call of an unknown function anywhere in `e`, or a call with the wrong number of
+/// arguments or a `*` or `DISTINCT` the function does not take: checked before any row is
+/// evaluated.
 fn check_functions(e: &Expr) -> Result<()> {
     match e {
-        Expr::Call { name, args, .. } => {
-            if !FUNCTIONS.contains(&name.as_str()) && !is_aggregate(name) {
+        Expr::Call {
+            name,
+            distinct,
+            star,
+            args,
+        } => {
+            let aggregate = is_aggregate(name);
+            if !FUNCTIONS.contains(&name.as_str()) && !aggregate {
                 return Err(err(format!("unknown function {name}()")));
+            }
+            if *star && (name != "count" || !args.is_empty()) {
+                return Err(err("only count(*) takes *"));
+            }
+            if *distinct && !aggregate {
+                return Err(err(format!("{name}() does not take DISTINCT")));
+            }
+            let expected = match name.as_str() {
+                _ if *star => None,
+                "coalesce" if args.is_empty() => Some("at least 1 argument"),
+                "coalesce" => None,
+                "range" if !(2..=3).contains(&args.len()) => Some("2 or 3 arguments"),
+                "range" => None,
+                _ if args.len() != 1 => Some("1 argument"),
+                _ => None,
+            };
+            if let Some(expected) = expected {
+                return Err(err(format!(
+                    "{name}() takes {expected}, got {}",
+                    args.len()
+                )));
             }
             args.iter().try_for_each(check_functions)
         }
@@ -1529,14 +1558,13 @@ pub(crate) fn run(
             )));
         }
     }
-    // Parameters are checked before anything runs, so that a missing one is an error whether
-    // or not any row reaches the expression using it.
-    if let Some(name) = expressions(q)
-        .into_iter()
-        .find_map(|e| missing_param(e, params))
-    {
+    // Parameters and function calls are checked before anything runs, so that a missing
+    // parameter or a malformed call is an error whether or not any row reaches it.
+    let all = expressions(q);
+    if let Some(name) = all.iter().find_map(|e| missing_param(e, params)) {
         return Err(err(format!("missing parameter ${name}")));
     }
+    all.into_iter().try_for_each(check_functions)?;
     let g = snapshot.frozen();
     // Slots: every pattern variable, in order of first appearance.
     let mut slots: HashMap<String, usize> = HashMap::new();

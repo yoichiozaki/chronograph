@@ -177,6 +177,17 @@ class Semantics(unittest.TestCase):
                 r = cg.query(self.empty, q)
                 self.assertEqual((r.columns, r.column("42")), (("42",), [42]))
 
+    def test_malformed_calls_are_rejected(self) -> None:
+        g = cg.Graph()
+        g.add_nodes(["a", "b"])
+        for s in (self.empty, g.commit()):
+            with self.assertRaises(cg.QuerySyntaxError):
+                cg.query(s, "MATCH (n) RETURN count(DISTINCT *), count(*)")
+            with self.assertRaises(cg.InvalidValueError) as caught:
+                cg.query(s, "MATCH (n) RETURN coalesce()")
+            self.assertNotIsInstance(caught.exception, cg.QuerySyntaxError)
+        self.assertEqual(self.rows("RETURN coalesce(null, 1), count(*)"), ((1, 1),))
+
     def test_grouped_results_read_only_grouping_keys(self) -> None:
         for xs in ([3, 2, 1], [1, 2, 3]):
             g = cg.Graph()

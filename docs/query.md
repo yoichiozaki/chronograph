@@ -112,7 +112,7 @@ assert before is not None and cg.query(before, "MATCH (n:Port) RETURN n").value(
 | `size(x)`, `length(x)`, `head`, `last`, `tail`, `reverse`, `range(a, b[, step])` | lists, strings (characters) and maps |
 | `coalesce(x, ...)`, `abs`, `sign`, `ceil`, `floor`, `round`, `sqrt`, `exp`, `log` | |
 | `toInteger`, `toFloat`, `toString`, `toLower`, `toUpper`, `trim` | conversions (`null` if impossible) |
-| `count(*)`, `count(x)`, `sum`, `avg`, `min`, `max`, `collect` | aggregates (`DISTINCT` allowed: `count(DISTINCT x)`), ignoring `null` |
+| `count(*)`, `count(x)`, `sum`, `avg`, `min`, `max`, `collect` | aggregates (`DISTINCT` allowed: `count(DISTINCT x)`, but not `count(DISTINCT *)`), ignoring `null` |
 
 Function names are case-insensitive. `range(a, b, step)` lists `a`, `a + step`, ... as far as
 `b` inclusive (`step` defaults to 1 and must not be 0); it is empty when `b` lies behind `a` in
@@ -148,10 +148,10 @@ except cg.InvalidValueError as exc:
 `QuerySyntaxError` (an `InvalidValueError`) reports malformed text with the character
 `position`; errors while running (unknown variables or functions, missing parameters, two
 columns with the same name, type errors, overflow, a non-boolean `WHERE`) raise
-`InvalidValueError`. Unknown variables and functions, missing parameters, duplicate column names
-and misplaced aggregates are reported whether or not any row matches, so a query that works on
-an empty snapshot is valid; type errors and overflow are found when a row reaches the
-expression. Rust returns `Error::QuerySyntax { message, position }` (a byte offset) and
+`InvalidValueError`. Unknown variables and functions, calls with a wrong number of arguments (or a
+`*` or `DISTINCT` the function does not take), missing parameters, duplicate column names and
+misplaced aggregates are reported whether or not any row matches, so a query that works on an
+empty snapshot is valid; type errors and overflow are found when a row reaches the expression. Rust returns `Error::QuerySyntax { message, position }` (a byte offset) and
 `Error::InvalidArgument`.
 
 Evaluation enumerates matches depth first from each candidate start node over the snapshot's
