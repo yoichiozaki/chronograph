@@ -59,6 +59,18 @@ class Event:
     actions: tuple[Action, ...]
 
 
+@dataclass(frozen=True)
+class Effect:
+    """The changes an event makes to one version, in the order of its actions: the sites that go
+    down (each with every lane incident to it), the lanes that fail and the lanes that degrade.
+    Actions on elements the version does not have, and lane actions on a lane of a site that goes
+    down, change nothing and are left out."""
+
+    outages: tuple[str, ...]
+    failed: tuple[LinkKey, ...]
+    degraded: tuple[Action, ...]
+
+
 #: Earthquake source regions: (name, lat, lon, sd lat, sd lon, weight, maximum magnitude).
 QUAKE_ZONES: tuple[tuple[str, float, float, float, float, float, float], ...] = (
     ("Nankai Trough", 33.2, 135.0, 0.4, 2.0, 0.24, 9.1),
@@ -245,19 +257,31 @@ class Hazards:
     # -- application ----------------------------------------------------------------------------
 
     @staticmethod
+    def effect(event: Event, version: Version) -> Effect:
+        """What ``event`` changes in ``version`` (see :class:`Effect`); :meth:`apply` makes exactly
+        these changes, and the report replays them."""
+        outages = tuple(a.site for a in event.actions if a.op == "outage" and version.cap.has_node(a.site))
+        down = set(outages)
+
+        def changes(a: Action) -> bool:
+            return version.has_lane(*a.lane) and down.isdisjoint(a.lane)
+
+        failed = tuple(a.lane for a in event.actions if a.op == "fail" and changes(a))
+        degraded = tuple(a for a in event.actions if a.op == "degrade" and changes(a))
+        return Effect(outages, failed, degraded)
+
+    @staticmethod
     def apply(event: Event, version: Version, counters: Counters) -> Version:
-        """The version after the event: a branch of ``version`` with the event's actions on every
-        element that exists in it."""
+        """The version after the event: a branch of ``version`` with the event's
+        :meth:`effect`."""
+        effect = Hazards.effect(event, version)
         ws = version.branch(counters)
-        ws.remove_sites(a.site for a in event.actions if a.op == "outage")
-        ws.remove_lanes(a.lane for a in event.actions if a.op == "fail")
+        ws.remove_sites(effect.outages)
+        ws.remove_lanes(effect.failed)
         updates: list[tuple[str, str, int | None, int | None]] = []
-        for a in event.actions:
-            if a.op == "degrade" and ws.has_lane(*a.lane):
-                u, v = a.lane
-                updates.append(
-                    (u, v, math.floor(ws.capacity(u, v) * a.capacity), math.ceil(ws.minutes(u, v) * a.minutes))
-                )
+        for a in effect.degraded:
+            u, v = a.lane
+            updates.append((u, v, math.floor(ws.capacity(u, v) * a.capacity), math.ceil(ws.minutes(u, v) * a.minutes)))
         ws.set_lanes(updates)
         return ws.commit(event.label)
 

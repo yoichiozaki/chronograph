@@ -504,27 +504,17 @@ class Lab:
         lane_index: dict[LinkKey, int],
         site_index: dict[str, int],
     ) -> list[list[Any]]:
-        """One compact row per event (see :data:`EVENT_COLUMNS`) so the UI can replay any event."""
+        """One compact row per event (see :data:`EVENT_COLUMNS`) so the UI can replay any event: the
+        changes the event made to ``current`` (:meth:`Hazards.effect`, so a lane of a site that went
+        down counts neither as failed nor as degraded)."""
         rows = []
         for e, o, f in zip(events, main, final, strict=True):
-            failed: list[int] = []
-            degraded: list[int] = []
-            outages: list[int] = []
-            local_failed = local_degraded = 0
-            for a in e.actions:
-                if a.op == "outage":
-                    if current.cap.has_node(a.site):
-                        outages.append(site_index[a.site])
-                    continue
-                if not current.has_lane(*a.lane):
-                    continue
-                i = lane_index.get(a.lane)
-                if i is not None:
-                    (failed if a.op == "fail" else degraded).append(i)
-                elif a.op == "fail":
-                    local_failed += 1
-                else:
-                    local_degraded += 1
+            effect = Hazards.effect(e, current)
+            failed = [lane_index[k] for k in effect.failed if k in lane_index]
+            degraded = [lane_index[a.lane] for a in effect.degraded if a.lane in lane_index]
+            outages = [site_index[s] for s in effect.outages]
+            local_failed = len(effect.failed) - len(failed)
+            local_degraded = len(effect.degraded) - len(degraded)
             rows.append(
                 [
                     e.id,

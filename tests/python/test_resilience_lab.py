@@ -18,7 +18,7 @@ import chronograph as cg
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "examples"))
 
-from resilience_lab import geography, hazards, lab, network, plans  # noqa: E402
+from resilience_lab import engine, geography, hazards, lab, network, plans  # noqa: E402
 
 SMALL = lab.Params(events=40, quarter_events=10, plan_events=12, check_every=1, top_events=4)
 VERSION_ID = re.compile(r"^\d+:\d+$")
@@ -156,6 +156,41 @@ class ResilienceLab(unittest.TestCase):
             self.assertEqual(removed, {k for k in failed if not outages & set(k)})
             degraded = {network.key(u, v) for u, v, _, _ in d.weight_changes}
             self.assertTrue(degraded <= {a.lane for a in event.actions if a.op == "degrade"})
+
+    def test_event_rows_replay_the_changes_of_the_branch(self) -> None:
+        # The replay lists exactly the lanes the event's branch lost or slowed down: a lane of a
+        # site that went down disappears with the site, so it is neither failed nor degraded.
+        # Event 25 of the default run (a flood that takes the Himeji depot down) used to report
+        # the depot's feeder as degraded and 15 degraded and 27 failed last-mile lanes.
+        run = lab.Lab(lab.Params())
+        reg = run.net.registry
+        current = plans.history(run.net, run.counters)[-1][1]
+        analyzer = engine.Analyzer(current, run.prefecture)
+        lanes = [k for k, link in sorted(reg.links.items()) if link.kind != "last"]
+        lane_index = {k: i for i, k in enumerate(lanes)}
+        sites = list(reg.sites)
+        site_index = {s: i for i, s in enumerate(sites)}
+        events = hazards.Hazards(reg).sample(26, run.p.seed * 1009 + 1)[25:]
+        events += hazards.Hazards(reg).sample(40, 11)
+        replayed: dict[hazards.Event, dict[str, Any]] = {}
+        for event in events:
+            outcome, branch, _ = analyzer.evaluate(event, run.counters, run.telemetry)
+            (row,) = run._event_rows([event], [outcome], [outcome], current, lane_index, site_index)
+            r = replayed[event] = dict(zip(lab.EVENT_COLUMNS, row, strict=True))
+            d = cg.diff(current.time, branch.time)
+            down = set(d.removed_nodes)
+            self.assertEqual({sites[i] for i in r["outages"]}, down)
+            cut = {network.key(u, v) for u, v, _ in d.removed_edges if down.isdisjoint((u, v))}
+            slowed = {network.key(u, v) for u, v, _, _ in d.weight_changes}
+            for changed, trunk, local in ((cut, "failed", "local_failed"), (slowed, "degraded", "local_degraded")):
+                self.assertEqual({lanes[i] for i in r[trunk]}, {k for k in changed if k in lane_index}, event.id)
+                self.assertEqual(r[local], len({k for k in changed if k not in lane_index}), event.id)
+        flood = events[0]
+        feeder = network.key("depot:Hyogo:Himeji", "hub:Hyogo")
+        self.assertIn(hazards.Action("outage", site="depot:Hyogo:Himeji"), flood.actions)
+        self.assertIn(feeder, {a.lane for a in flood.actions if a.op == "degrade"})
+        self.assertNotIn(lane_index[feeder], replayed[flood]["degraded"])
+        self.assertEqual((replayed[flood]["local_failed"], replayed[flood]["local_degraded"]), (6, 3))
 
     def test_earthquake_magnitudes_respect_their_region(self) -> None:
         net, _ = network.generate(7)
