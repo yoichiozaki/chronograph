@@ -145,10 +145,22 @@ impl Sampler {
         if total <= 0.0 {
             return None;
         }
-        let target = rng.unit() * total;
-        let i = acc.partition_point(|&c| c <= target).min(acc.len() - 1);
-        Some(self.nbrs[v][i] as usize)
+        Some(self.nbrs[v][pick(acc, rng.unit() * total)] as usize)
     }
+}
+
+/// The entry of `cumulative` (running sums of nonnegative weights with a positive total) that
+/// `target`, drawn from `[0, total)`, falls in. Never an entry of weight zero: if rounding
+/// carried `target` up to the total, the last entry of positive weight.
+fn pick(cumulative: &[f64], target: f64) -> usize {
+    let i = cumulative.partition_point(|&c| c <= target);
+    if i < cumulative.len() {
+        return i;
+    }
+    (0..cumulative.len())
+        .rev()
+        .find(|&j| cumulative[j] > if j == 0 { 0.0 } else { cumulative[j - 1] })
+        .unwrap_or(cumulative.len() - 1)
 }
 
 fn starts(g: &Frozen, start: Option<&[&str]>) -> Result<Vec<usize>> {
@@ -250,27 +262,48 @@ pub fn node2vec_walks(
                     sampler.step(v, &mut rng)
                 } else {
                     let t = walk[walk.len() - 2];
-                    bias.clear();
-                    let mut total = 0.0;
-                    for (&x, &w) in g.out(v).iter().zip(g.out_w(v)) {
-                        let x = x as usize;
-                        let base = if weighted { w as f64 } else { 1.0 };
-                        let factor = if x == t {
-                            1.0 / p
+                    // The bias of a step to `x` is its weight divided by `p` (back to `t`), 1
+                    // (to a neighbor of `t`) or `q` (further away).
+                    let divisor = |x: usize| {
+                        if x == t {
+                            p
                         } else if g.has_edge(t, x) {
                             1.0
                         } else {
-                            1.0 / q
-                        };
-                        total += base * factor;
+                            q
+                        }
+                    };
+                    let base = |w: u64| if weighted { w as f64 } else { 1.0 };
+                    bias.clear();
+                    let mut total = 0.0;
+                    for (&x, &w) in g.out(v).iter().zip(g.out_w(v)) {
+                        total += base(w) * (1.0 / divisor(x as usize));
                         bias.push(total);
                     }
-                    if total <= 0.0 {
-                        None
+                    if !total.is_finite() {
+                        // 1/p, 1/q or a weight times them overflowed. Dividing every bias by the
+                        // largest one among the steps of positive weight keeps the probabilities
+                        // and caps each bias at the step's weight; weight zero stays zero.
+                        let least = g
+                            .out(v)
+                            .iter()
+                            .zip(g.out_w(v))
+                            .filter(|&(_, &w)| base(w) > 0.0)
+                            .map(|(&x, _)| divisor(x as usize))
+                            .fold(f64::INFINITY, f64::min);
+                        bias.clear();
+                        total = 0.0;
+                        for (&x, &w) in g.out(v).iter().zip(g.out_w(v)) {
+                            if base(w) > 0.0 {
+                                total += base(w) * (least / divisor(x as usize));
+                            }
+                            bias.push(total);
+                        }
+                    }
+                    if total > 0.0 {
+                        Some(g.out(v)[pick(&bias, rng.unit() * total)] as usize)
                     } else {
-                        let target = rng.unit() * total;
-                        let i = bias.partition_point(|&c| c <= target).min(bias.len() - 1);
-                        Some(g.out(v)[i] as usize)
+                        None
                     }
                 };
                 let Some(next) = next else { break };
@@ -527,6 +560,53 @@ mod tests {
         let walks = random_walks(&s, 3, 2, 7, false, None).unwrap();
         assert_eq!(walks.len(), 4);
         assert_eq!(walks, random_walks(&s, 3, 2, 7, false, None).unwrap());
+    }
+
+    #[test]
+    fn node2vec_never_takes_a_step_of_weight_zero() {
+        // From b, the only step of positive weight leads back to a; the zero-weight edge leads
+        // to c (after a in ID order) or to 0 (before it). 1/p or 1/q overflows.
+        for zero in ["c", "0"] {
+            let s = snapshot(true, &[], &[("a", "b", 1), ("b", "a", 1), ("b", zero, 0)]);
+            for (p, q) in [
+                (1.0, 1.0),
+                (1e-310, 1.0),
+                (1.0, 1e-310),
+                (1e-310, 1e-310),
+                (5e-324, 1e300),
+            ] {
+                for seed in 0..20 {
+                    let walks = node2vec_walks(&s, 6, 1, p, q, seed, true, Some(&["a"])).unwrap();
+                    let walk: Vec<&str> = walks[0].iter().map(|x| &**x).collect();
+                    assert_eq!(
+                        walk,
+                        ["a", "b", "a", "b", "a", "b"],
+                        "{zero} {p} {q} {seed}"
+                    );
+                }
+            }
+        }
+        // Overflowing biases still give deterministic walks along existing edges.
+        let s = snapshot(
+            false,
+            &[],
+            &[("a", "b", 2), ("b", "c", 3), ("c", "a", 1), ("c", "d", 1)],
+        );
+        let tiny = node2vec_walks(&s, 8, 3, 1e-310, 1e-310, 5, true, None).unwrap();
+        let same = node2vec_walks(&s, 8, 3, 1e-310, 1e-310, 5, true, None).unwrap();
+        assert_eq!(tiny, same);
+        assert!(
+            tiny.iter()
+                .all(|w| w.windows(2).all(|e| s.has_edge(&e[0], &e[1])))
+        );
+    }
+
+    #[test]
+    fn sampling_never_lands_on_a_trailing_zero_weight() {
+        assert_eq!(pick(&[1.0, 2.0, 3.0, 3.0], 3.0), 2);
+        assert_eq!(pick(&[0.0, 2.0, 2.0], 2.0), 1);
+        assert_eq!(pick(&[0.0, 2.0, 2.0], 1.5), 1);
+        assert_eq!(pick(&[1.0, 1.0, 3.0], 0.5), 0);
     }
 
     #[test]
