@@ -189,7 +189,14 @@ lists the remaining limits and their reasons.
 - Library: `min_cost_flow` rejects different capacities for the two directions of an undirected
   edge (#227); `normalized_cut_size` rejects a zero volume (#79); Tutte and chromatic polynomial
   coefficients that do not fit 128 bits raise `LimitExceededError` instead of wrapping (#140,
-  #225).
+  #225). Asynchronous label propagation raises `ConvergenceError` instead of returning an
+  unconverged partition (#190); non-finite resolutions and thresholds (#229), spiral resolutions
+  without finite positions (#194) and unusable spring-layout `k` values (#250) are rejected;
+  `bipartite_vertex_cover` and `bipartite_density` validate their matching and sides (#219, #217);
+  weighted Kemeny constants require an irreducible walk (#235); generators check their sizes and
+  domains (#178, #240) and `quotient_graph` weights that do not fit 64 bits raise
+  `LimitExceededError` (#141); `pagerank` and `label_propagation` raise `InvalidValueError` for an
+  iteration limit out of range and `TypeError` for non-numeric parameters, like `pagerank_index`.
 
 ### Fixed
 
@@ -261,6 +268,26 @@ that fails without it.
   Christofides distances (#218), size guards before allocation (#126). Removed quadratic work in
   temporal settling (#34), assortativity (#52), d-separation (#111), simple paths (#226), lowest
   common ancestors (#252) and Mehlhorn's Steiner trees (#253).
+- **Algorithm library (part B).** Numerical robustness: resistance distances by subtraction-free
+  elimination (#147), Laplacian diagonals summed from the off-diagonal entries (#148),
+  cancellation-free matrix exponentials for communicability (#149), exact Kernighan–Lin gains
+  (#191). Correctness: operators that map nodes one to one keep real costs and temporal contacts
+  (#150), quotient-graph weights are checked (#141), rewiring counts every draw and rejects
+  degenerate small-world inputs (#174), swaps never merge two self-loops (#176), tiny probabilities
+  are skipped geometrically and exactly (#175), geometric graphs use grid cells at least as wide as
+  the radius (#177), Leiden communities are connected (#237), the all-zero modularity rule comes
+  before `best_n=1` (#239), spring layouts use each arc's own weight (#193) and validate `k`
+  (#250), shell layouts resolve their membership first (#238), spirals reject resolutions without
+  finite positions (#194), bipartite helpers validate sides and matchings (#217, #219), weighted
+  Kemeny constants require irreducible walks (#235), label propagation reports non-convergence
+  (#190), non-finite resolutions are rejected (#229), generators check sizes and domains (#178,
+  #240). Removed quadratic work in common-neighbor centrality (#92), onion layers (#105), trusses
+  (#106), bounded simple cycles (#142), planarity (#192) and isomorphism (#236). Python: mapping
+  arguments accept any mapping (#76), iterable generator arguments are consumed once (#215),
+  `simrank_similarity` has a target-only overload (#216), the analytics wrappers validate their
+  iteration limits and parameter types; tests: directed Euler circuits are checked in order
+  (#228); documentation: costs (#241), weight conventions, the PageRank index and dominators
+  (#242).
 - **Repositories, replication and queries.** Repositories sync directories on POSIX and report
   failures (#80), keep one lineage per history (#81), resolve relative paths once (#82), write
   nothing for an untouched transaction (#97), use the lock timeout while cloning (#101), remove
@@ -306,6 +333,18 @@ that fails without it.
   promised (#167). Documentation: the FAQ for 0.4 (#165), content-based deduplication and
   reachability-aware what-if ranking in the recipes (#246, #247), the WebAssembly smoke test
   (#254); the extension example keeps one shared histogram (#166).
+- **Found while merging the review fixes.** The dist profile requests GIL-enabled 3.14+
+  interpreters explicitly (`3.15+gil`) and checks each venv's build: uv had answered the CPython
+  3.15 legs with the free-threaded 3.15t it installed for the abi3t build, so GIL-enabled 3.15
+  went untested on Linux and Windows. Built wheels and the sdist are installed with `--no-cache`
+  and the installed files are compared with the artifact byte for byte: uv had installed its
+  cached copy of an earlier wheel with the same file name, so local runs could test stale files
+  (CI jobs run without a uv cache). The suite's GIL-release check may skip on free-threaded
+  builds only; the GPU step accepts the test harness's own no-adapter report (all kernel tests
+  ignored, with the reason); the thread test repeats an operation until the other thread runs or
+  5 s pass, with a control that GIL-holding Python code never lets it in; the subnormal check of
+  the betweenness counts no longer depends on `powi` (0.0 on Linux and macOS); public docs no
+  longer link private helpers (`rustdoc -D warnings`).
 
 ## 0.3.0 — unreleased
 

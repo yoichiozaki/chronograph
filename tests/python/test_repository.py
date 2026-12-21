@@ -884,12 +884,13 @@ class RemoteReplication(RepoTest):
             timeout=120,
             check=False,
         )
-        self.assertEqual(child.returncode, 0, child.stderr)
-        self.assertIn("completing the requests in progress", child.stderr)
+        detail = f"stdout: {child.stdout!r}\nstderr: {child.stderr!r}"
+        self.assertEqual(child.returncode, 0, detail)
+        self.assertIn("completing the requests in progress", child.stderr, detail)
         # At the moment the command line returned, the push had completed and left no lock.
         url, result = child.stdout.splitlines()
         self.assertTrue(url.startswith("http://127.0.0.1:"), url)
-        self.assertEqual(result.split(), ["0", str(new), "False", str(new)], child.stderr)
+        self.assertEqual(result.split(), ["0", str(new), "False", str(new)], detail)
         self.assertEqual(origin.get_ref("main"), new)
         self.assertNotEqual(new, base)
 

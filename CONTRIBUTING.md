@@ -34,11 +34,13 @@ that script after changing `Cargo.lock`.
    `mypy.stubtest` and `mypy --strict` over the tests and examples).
 6. Update `CHANGELOG.md` and, if behaviour or evidence changes, `STATUS.md`.
 
-A quick local loop for the Python package:
+A quick local loop for the Python package (`--reinstall --no-cache`: uv would otherwise install
+its cached copy of an earlier wheel with the same file name, i.e. the same version):
 
 ```bash
 uv build --wheel --out-dir build/devwheel
-uv venv build/devvenv && uv pip install --python build/devvenv build/devwheel/*.whl -r requirements-test.txt
+uv venv build/devvenv && uv pip install --python build/devvenv -r requirements-test.txt
+uv pip install --python build/devvenv --reinstall --no-cache build/devwheel/*.whl
 build/devvenv/bin/python -m unittest discover -s tests/python -t tests/python
 ```
 

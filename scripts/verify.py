@@ -35,6 +35,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import time
 import zipfile
@@ -67,7 +68,7 @@ FINGERPRINT_INPUTS = (
     "docs",
 )
 SKIP_DIRS = {"target", "__pycache__", ".mypy_cache", ".ruff_cache", ".pytest_cache", ".venv"}
-PY_LINT_PATHS = ["python", "examples", "tests/python", "tests/scripts", "scripts"]
+PY_LINT_PATHS = ["python", "examples", "tests/python", "tests/scripts", "tests/site", "scripts"]
 # Self-tests of the verification and benchmark scripts (standard library only, no build needed).
 SCRIPT_TESTS = ROOT / "tests" / "scripts"
 # Tests of the documentation site generator (scripts/build_site.py); they need `markdown`, which
@@ -109,8 +110,9 @@ class CargoTests:
 
 @dataclass(frozen=True)
 class GpuTests(CargoTests):
-    """The GPU kernel tests return early without an adapter (unless CHRONOGRAPH_REQUIRE_GPU=1);
-    run with `--nocapture`, the output says which adapter ran them or that none was found."""
+    """Without an adapter the GPU kernel tests report themselves ignored (unless
+    CHRONOGRAPH_REQUIRE_GPU=1 makes that a failure) and say so; run with `--nocapture`, the output
+    names the adapter that ran them or the reason none was found."""
 
     def check(self, counts: dict[str, int], output: str) -> tuple[str | None, str]:
         problem, _ = super().check(counts, output)
@@ -119,8 +121,12 @@ class GpuTests(CargoTests):
         adapters = sorted(set(re.findall(r"^GPU adapter: (.*)$", output, re.MULTILINE)))
         if adapters:
             return None, f"kernels compared with the CPU on {'; '.join(adapters)}"
-        if "skipping GPU tests:" in output:
-            return None, "no GPU adapter: the kernel tests returned without running (allowed platform skip)"
+        missing = re.search(r"^no GPU adapter \((.*)\); set CHRONOGRAPH_REQUIRE_GPU=1", output, re.MULTILINE)
+        ignored = re.findall(r"^test \S+ \.\.\. ignored, no GPU adapter$", output, re.MULTILINE)
+        if missing and ignored:
+            return None, (
+                f"no GPU adapter ({missing.group(1)}): {len(ignored)} kernel tests ignored (allowed platform skip)"
+            )
         return "neither a GPU adapter nor a skip reason in the output (run with --nocapture)", ""
 
 
@@ -888,18 +894,99 @@ def install_test_requirements(r: Runner, py: Path, label: str) -> bool:
 
 def python_suite_skips(py: Path, *, numpy: bool = False) -> frozenset[str]:
     """Skip reasons the Python suite may report under interpreter `py`: a missing NumPy (unless
-    ``numpy`` requires it), and the GIL check of test_threads.py, which runs only on
-    free-threaded builds."""
+    ``numpy`` requires it), the GIL checks of test_threads.py, which run only on free-threaded
+    builds, and the GIL-release check of test_repository.py, which has no GIL to observe there."""
+    allowed = set() if numpy else {"numpy is not installed"}
+    allowed.add("no GIL to release" if free_threaded(py) else "free-threaded CPython only")
+    return frozenset(allowed)
+
+
+def free_threaded(py: Path) -> bool:
     probe = subprocess.run(
         [py, "-I", "-c", "import sysconfig; print(sysconfig.get_config_var('Py_GIL_DISABLED'))"],
         capture_output=True,
         text=True,
         check=False,
     )
-    allowed = set() if numpy else {"numpy is not installed"}
-    if probe.stdout.strip() != "1":
-        allowed.add("free-threaded CPython only")
-    return frozenset(allowed)
+    return probe.stdout.strip() == "1"
+
+
+def uv_python_request(version: str) -> str:
+    """The uv request for CPython `version` ("3.13", "3.15t", ...). uv may satisfy a plain 3.14+
+    request with a free-threaded interpreter (a managed 3.15t installed for the abi3t build comes
+    before the system 3.15), so GIL-enabled builds are requested explicitly."""
+    if version.endswith("t"):
+        return version
+    major, minor = (int(x) for x in version.split(".")[:2])
+    return f"{version}+gil" if (major, minor) >= (3, 14) else version
+
+
+def check_interpreter(py: Path, version: str) -> tuple[bool, str]:
+    """Whether venv interpreter `py` is the CPython build `version` names (minor version, and
+    free-threaded exactly when the request ends in `t`)."""
+    probe = subprocess.run(
+        [
+            py,
+            "-I",
+            "-c",
+            "import sys, sysconfig; v = sys.version_info; "
+            "print(f\"{v.major}.{v.minor}{'t' if sysconfig.get_config_var('Py_GIL_DISABLED') else ''}\")",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    found = probe.stdout.strip()
+    expected = ".".join(version.rstrip("t").split(".")[:2]) + ("t" if version.endswith("t") else "")
+    if found != expected:
+        return False, f"the venv runs CPython {found or '?'} ({probe.stderr.strip()[:120]}), not {expected}"
+    return True, f"CPython {found}"
+
+
+# Built artifacts are installed with `--no-cache`: uv reuses its cached copy of a wheel with the
+# same file name, so a rebuilt wheel whose version did not change installed the files of an
+# earlier build (a fresh copy in a new directory did too; `--no-cache` installed the new files).
+INSTALL_ARTIFACT = ["uv", "pip", "install", "--no-cache"]
+
+
+def wheel_files(wheel: Path) -> dict[str, bytes]:
+    """The files of `wheel` by their path under site-packages (RECORD is rewritten on install)."""
+    with zipfile.ZipFile(wheel) as z:
+        return {n: z.read(n) for n in z.namelist() if not n.endswith("/") and not n.endswith(".dist-info/RECORD")}
+
+
+def sdist_package_files(sdist: Path) -> dict[str, bytes]:
+    """The Python package files of `sdist` (`python/chronograph/...`) by their installed path."""
+    import tarfile
+
+    files: dict[str, bytes] = {}
+    with tarfile.open(sdist) as t:
+        for member in t.getmembers():
+            parts = member.name.split("/")
+            data = t.extractfile(member) if member.isfile() and parts[1:3] == ["python", "chronograph"] else None
+            if data is not None:
+                files["/".join(parts[2:])] = data.read()
+    return files
+
+
+def check_installed(py: Path, expected: dict[str, bytes]) -> tuple[bool, str]:
+    """Whether interpreter `py` has every file of `expected` installed byte for byte."""
+    probe = subprocess.run(
+        [py, "-I", "-c", "import sysconfig; print(sysconfig.get_paths()['platlib'])"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return compare_installed(Path(probe.stdout.strip()) if probe.stdout.strip() else None, expected)
+
+
+def compare_installed(site: Path | None, expected: dict[str, bytes]) -> tuple[bool, str]:
+    if site is None or not expected:
+        return False, f"nothing to compare (site-packages {site}, {len(expected)} files)"
+    differ = sorted(n for n, data in expected.items() if not (site / n).is_file() or (site / n).read_bytes() != data)
+    if differ:
+        return False, f"{len(differ)} of {len(expected)} installed files differ from the artifact: {differ[:3]}"
+    return True, f"{len(expected)} installed files equal the artifact's"
 
 
 def python_tests(r: Runner, py: Path, cwd: Path, label: str, *, numpy: bool = False) -> None:
@@ -992,7 +1079,8 @@ def _profile_dist(r: Runner, pythons: Sequence[str], tmp: Path) -> None:
     (outside / "provenance.py").write_text(PROVENANCE, encoding="utf-8")
     typed_target = None
     for version in pythons:
-        find = subprocess.run(["uv", "python", "find", version], capture_output=True, text=True, check=False)
+        request = uv_python_request(version)
+        find = subprocess.run(["uv", "python", "find", request], capture_output=True, text=True, check=False)
         if find.returncode != 0:
             r.skip(
                 f"CPython {version}", f"interpreter not available locally ({find.stderr.strip()[:120]})", mandatory=True
@@ -1004,9 +1092,15 @@ def _profile_dist(r: Runner, pythons: Sequence[str], tmp: Path) -> None:
             continue
         venv = tmp / f"venv {version}"
         py = venv_python(venv)
-        if r.run(f"[{version}] fresh venv", ["uv", "venv", "--python", version, venv]).status != "PASS":
+        if r.run(f"[{version}] fresh venv", ["uv", "venv", "--python", request, venv]).status != "PASS":
             continue
-        if r.run(f"[{version}] install {wheel.name}", ["uv", "pip", "install", "--python", py, wheel]).status != "PASS":
+        if not r.check(f"[{version}] venv interpreter build", lambda p=py, v=version: check_interpreter(p, v)):
+            continue
+        if r.run(f"[{version}] install {wheel.name}", [*INSTALL_ARTIFACT, "--python", py, wheel]).status != "PASS":
+            continue
+        if not r.check(
+            f"[{version}] installed files equal the wheel's", lambda p=py, w=wheel: check_installed(p, wheel_files(w))
+        ):
             continue
         r.run(f"[{version}] provenance", [py, "-I", outside / "provenance.py"], cwd=outside)
         r.run(
@@ -1048,13 +1142,16 @@ def _profile_dist(r: Runner, pythons: Sequence[str], tmp: Path) -> None:
     venv = tmp / "venv sdist"
     py = venv_python(venv)
     if (
-        r.run("[sdist] fresh venv", ["uv", "venv", "--python", version, venv]).status == "PASS"
+        r.run("[sdist] fresh venv", ["uv", "venv", "--python", uv_python_request(version), venv]).status == "PASS"
         and r.run(
             "[sdist] install from source distribution",
-            ["uv", "pip", "install", "--python", py, "--no-binary", "chronograph-vg", sdist],
+            [*INSTALL_ARTIFACT, "--python", py, "--no-binary", "chronograph-vg", sdist],
             timeout=1800,
         ).status
         == "PASS"
+        and r.check(
+            "[sdist] installed package files equal the sdist's", lambda: check_installed(py, sdist_package_files(sdist))
+        )
     ):
         r.run(
             "[sdist] acceptance (-I)",
@@ -1447,8 +1544,11 @@ def ffi_pass(r: Runner) -> None:
 
 def _ffi_pass(r: Runner, tmp: Path) -> None:
     # Build for the interpreter of the venv below: without `--python`, uv may pick another
-    # installed CPython (for example 3.15) and produce a wheel the venv cannot install.
-    version = f"{sys.version_info.major}.{sys.version_info.minor}"
+    # installed CPython (for example 3.15, or a free-threaded build) and produce a wheel the venv
+    # cannot install.
+    version = uv_python_request(
+        f"{sys.version_info.major}.{sys.version_info.minor}{'t' if sysconfig.get_config_var('Py_GIL_DISABLED') else ''}"
+    )
     build = ["uv", "build", "--wheel", "--python", version, "--out-dir", tmp / "dist"]
     if r.run("FFI: build wheel (isolated)", build).status != "PASS":
         return
@@ -1456,7 +1556,8 @@ def _ffi_pass(r: Runner, tmp: Path) -> None:
     venv = tmp / "venv"
     py = venv_python(venv)
     r.run("FFI: fresh venv", ["uv", "venv", "--python", version, venv])
-    r.run("FFI: install wheel", ["uv", "pip", "install", "--python", py, wheel])
+    r.run("FFI: install wheel", [*INSTALL_ARTIFACT, "--python", py, wheel])
+    r.check("FFI: installed files equal the wheel's", lambda: check_installed(py, wheel_files(wheel)))
     outside = tmp / "outside"
     outside.mkdir()
     r.run(

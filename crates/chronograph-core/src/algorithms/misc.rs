@@ -131,8 +131,10 @@ pub fn max_weight_clique(
 /// walks from `p` to `q` that pass through `r`, `(G_pq - G_pq(r)) / G_pq` with `G = exp(A)`
 /// (`A` unweighted, a self-loop as 1) and `G(r)` computed without `r`'s edges, divided by
 /// `(n - 1)^2 - (n - 1)` when `n > 2`. Pairs in different components contribute 0 (NetworkX
-/// gives NaN). The exponentials come from [`nonnegative_expm`], so even the tiny `G_pq` of
-/// distant pairs keep a small relative error and every share lies in `[0, 1]`; `Overflow`
+/// gives NaN). The exponentials are computed with nonnegative terms only (a Taylor polynomial
+/// raised to a power of two by squaring, as [`communicability`](super::communicability) does), so
+/// even the tiny `G_pq` of distant pairs keep a small relative error and every share lies in
+/// `[0, 1]`; `Overflow`
 /// if some `G_pq` is below about `2^-960` times the largest value (very long paths), where no
 /// share can be computed reliably. Undirected graphs; `O(n^4 log n)` over the largest
 /// component.

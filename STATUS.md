@@ -2,6 +2,55 @@
 Evidence-backed status. Superseded results are marked *stale*. Raw logs live under ignored `build/evidence/`
 and benchmark data under ignored `build/bench/`.
 
+## Repository review campaign (complete, 2026-12-22)
+
+The owner asked for an all-round review of the repository by gpt-6.3-astra (1M context, maximum
+reasoning effort), its findings filed as GitHub issues and addressed one by one.
+
+| Step | State | Evidence |
+|---|---|---|
+| Review | DONE | Six independent reviewer sessions on HEAD 948ae35, one area each: core engine 27 issues, incremental indexes 23, algorithm library 75, storage/replication/queries 33, Python bindings and packaging 35, platform (WebAssembly, Playground, GPU, site, benchmarks, verification, CI) 50. Issues #13–#255, label `review`; priority high 84, medium 145, low 14 |
+| Fixes | DONE | Eight fixer sessions in separate worktrees (branches `review/<area>`), one commit per issue with `Fixes #N` and, except for documentation, a regression test that fails without it. Every finding was confirmed and fixed in code or documentation; none was rejected. Merges: core f556d74, platform A 61d6205, storage e94a245, Python daa1123, platform B 82b3d69, library A dbb44ec, indexes 923f410, library B 3a5a3a8; conflicts resolved by hand (recorded with `git rerere`), mutation-control anchors re-anchored where fixes moved the code |
+| Behaviour changes | DONE | Listed in CHANGELOG 0.4.0 "Changed": `Value` drops iteratively (no moving fields out by pattern, #159), at most 2³² − 2 live nodes (#184), openCypher-conformant query precedence, errors and lazy `LIMIT` (#47, #163, #187), WebAssembly argument names (#44), `PageRankStats.reason` (#38), `RepositoryServer.drain` (#134), stricter library argument validation; GPU PageRank sums in 64-bit fixed point (#88: 2.6–17× on 1,000,000 nodes, the earlier 7.3–26× is *stale*) |
+| Integration | DONE | Before pushing each batch: quick profile, mutation controls, the Python suite against a freshly installed wheel (NetworkX and NumPy required), stubtest, `mypy --strict`, acceptance, the `wasm32` build and its Node.js smoke test. CI run 50876725815 (eda39e8) and 50883655826 (4b8a524): 25/25 jobs; core line coverage 94.12% (26,262/27,904) at 4b8a524 |
+
+Found and fixed while integrating (CI run 50889279678 for bb7d62a failed; Pages run 50889279434
+too):
+- `2f64.powi(-1074)` evaluated to 0.0 on the Linux and macOS runners (Windows-gnu: the smallest
+  subnormal), failing a test expectation; the expected value is now `f64::from_bits(1)`.
+- Public rustdoc linked private helpers (`Pruner`, `nonnegative_expm`, `grounded_elimination`), an
+  error under `RUSTDOCFLAGS=-D warnings` (Pages and the native jobs).
+- The verification gate for GPU tests looked for a message the new test harness no longer prints;
+  it now requires the harness's no-adapter report and its ignored tests.
+- A GIL-release test skips on free-threaded builds; that skip is now allowed exactly there.
+- A thread test that gave the other thread three short operations failed once on macOS 3.14t; it
+  now repeats the operation for up to 5 s, and a control shows that GIL-holding Python code never
+  lets the other thread in.
+- *Correction*: since 0.2, CI's "CPython 3.15" wheel legs on Windows, Linux x86-64 and Linux arm64
+  ran the free-threaded 3.15.3 that uv had installed for the abi3t build (evidence logs of run
+  50851078996: `Using CPython 3.15.3+freethreaded`; macOS used the GIL-enabled framework build).
+  GIL-enabled 3.15 was covered on those platforms only by local dist runs. The dist profile now
+  requests `3.15+gil` and checks each venv's build.
+- *Correction*: uv reused its cached copy of an earlier wheel with the same file name, even for a
+  fresh copy in a new directory (observed 2026-12-22: the installed `__main__.py` of a 0.4.0
+  abi3t wheel came from a build two hours older, and failed a test the new wheel passes). Local
+  dist-profile and FFI results recorded below before this date may therefore describe an earlier
+  build of the same version; CI jobs run without a uv cache and are unaffected. Artifacts are now
+  installed with `--no-cache` and the installed files are compared with the artifact byte for
+  byte.
+
+Local evidence for the final state: quick 18/18 `build/evidence/quick-20261221T210908Z/`; mutation
+controls 39/39 caught `build/evidence/mutation-controls-20261221T202427Z/` (anchors re-checked
+after the documentation edits); dist for CPython 3.15 and 3.15t **39/39**
+`build/evidence/dist-20261221T210257Z/` (interpreter builds checked, installed files equal the
+wheel's, 372 Python tests each, allowed skips only); Python suite 372 tests (1 free-threaded-only
+skip) on 3.13 with NetworkX 3.7 and NumPy 2.5.5 required; rustdoc `-D warnings` and doc tests;
+MSRV 1.88.0 build and 116 library tests; the Pages build steps (site tests 4/4, demo data,
+Resilience Lab data, site) run locally.
+
+Next commands: as for 0.4.0 below, plus `python scripts/verify.py --profile dist` (all seven
+interpreters).
+
 ## 0.4.0: the former non-goals (complete, 2026-12-21)
 
 The owner asked whether the README's non-goals are technically impossible and, if not, to implement

@@ -10,6 +10,7 @@ from __future__ import annotations
 import sys
 import sysconfig
 import threading
+import time
 import unittest
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -33,9 +34,11 @@ def grid(n: int) -> cg.Snapshot:
     return g.commit("grid")
 
 
-def others_run_during(op: Callable[[], object]) -> bool:
+def others_run_during(op: Callable[[], object], within: float = 5.0) -> bool:
     """Whether another Python thread runs while ``op`` runs in this one. Timeslicing is suppressed
-    meanwhile, so on a GIL build the other thread only runs if ``op`` releases the interpreter."""
+    meanwhile (the switch interval outlasts the attempts), so on a GIL build the other thread only
+    runs if ``op`` releases the interpreter. ``op`` repeats for up to ``within`` seconds: waking the
+    other thread can take longer than one call on a busy machine."""
     ready, go, ran = threading.Event(), threading.Event(), threading.Event()
 
     def other() -> None:
@@ -50,7 +53,10 @@ def others_run_during(op: Callable[[], object]) -> bool:
     sys.setswitchinterval(30)
     try:
         go.set()
+        deadline = time.monotonic() + within
         op()
+        while not ran.is_set() and time.monotonic() < deadline:
+            op()
         seen = ran.is_set()
     finally:
         sys.setswitchinterval(interval)
@@ -135,7 +141,10 @@ class Threads(unittest.TestCase):
         ]
         for name, op in operations:
             with self.subTest(operation=name):
-                self.assertTrue(any(others_run_during(op) for _ in range(3)))
+                self.assertTrue(others_run_during(op))
+        if getattr(sys, "_is_gil_enabled", lambda: True)():
+            # Control: Python code that keeps the GIL never lets the other thread in.
+            self.assertFalse(others_run_during(lambda: sum(range(10_000)), within=0.2))
 
     def test_parallel_branches_commit_and_merge_independently(self) -> None:
         base = grid(20)

@@ -86,7 +86,7 @@ CPython 3.11–3.15 and [uv](https://docs.astral.sh/uv/) (or `pip` + `maturin==1
 ```bash
 git clone https://github.com/yoichiozaki/chronograph && cd chronograph
 uv build --wheel --out-dir dist                     # isolated build with maturin 1.16.0
-uv venv .venv && uv pip install --python .venv dist/chronograph_vg-0.4.0-*.whl
+uv venv .venv && uv pip install --no-cache --python .venv dist/chronograph_vg-0.4.0-*.whl
 .venv/bin/python examples/quickstart.py
 ```
 
@@ -96,9 +96,12 @@ PowerShell (Windows; native commands do not expand `*`, so pass the wheel path e
 git clone https://github.com/yoichiozaki/chronograph; cd chronograph
 uv build --wheel --out-dir dist
 uv venv .venv
-uv pip install --python .venv (Get-ChildItem dist\*.whl).FullName
+uv pip install --no-cache --python .venv (Get-ChildItem dist\*.whl).FullName
 .venv\Scripts\python examples\quickstart.py
 ```
+
+`--no-cache` installs the wheel just built: otherwise uv reuses its cached copy of an earlier
+wheel with the same file name, and the version does not change between commits.
 
 The distribution is named `chronograph-vg` (the PyPI name `chronograph` belongs to an unrelated
 stopwatch library); the import name is `chronograph`. Do not install that unrelated package in the

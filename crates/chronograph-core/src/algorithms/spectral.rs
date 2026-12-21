@@ -508,8 +508,10 @@ pub(crate) fn nonnegative_expm(a: &[f64], k: usize) -> (Vec<f64>, i64) {
 }
 
 /// Communicability `exp(A)[u][v]` between all pairs (Estrada and Hatano), `A` the unweighted
-/// adjacency matrix with a self-loop as 1. Computed by [`nonnegative_expm`], so even the
-/// tiny values between distant nodes keep a small relative error (`O(n^3 log n)`); values
+/// adjacency matrix with a self-loop as 1. Every operation adds nonnegative terms (a Taylor
+/// polynomial of `A / 2^s` raised to the power `2^s` by squaring, rather than an
+/// eigen-decomposition whose terms cancel), so even the tiny values between distant nodes keep a
+/// small relative error (`O(n^3 log n)`); values
 /// below about `2^-1000` times the largest one underflow, and `Overflow` if a value exceeds
 /// the largest `f64` (a largest adjacency eigenvalue above about 709).
 pub fn communicability(snapshot: &Snapshot) -> Result<NodeMap<NodeMap<f64>>> {
@@ -611,7 +613,8 @@ fn grounded_elimination(c: &mut [f64], to_ground: &mut [f64]) -> Vec<f64> {
 
 /// Resistance distance between `u` and `v` (Klein and Randić): the effective resistance with a
 /// unit resistor per edge, or edge weights as resistances when `weighted`. The network is
-/// grounded at `v` and reduced to `u` by [`grounded_elimination`] (`O(n^3)` worst case), whose
+/// grounded at `v` and reduced to `u` by Gaussian elimination without subtractions (star-mesh
+/// transforms whose pivots are sums of nonnegative conductances, `O(n^3)` worst case), whose
 /// last pivot is the effective conductance: the result keeps a small relative error at any
 /// weight scale. `NotConnected` for a disconnected graph.
 pub fn resistance_distance(snapshot: &Snapshot, u: &str, v: &str, weighted: bool) -> Result<f64> {
@@ -635,8 +638,9 @@ pub fn resistance_distance(snapshot: &Snapshot, u: &str, v: &str, weighted: bool
 
 /// Effective graph resistance (Kirchhoff index): the sum of resistance distances over all
 /// unordered pairs, `n * trace(M) - sum(M)` for the inverse `M` of the Laplacian grounded at
-/// the node with the largest total conductance, computed from [`grounded_elimination`] with
-/// nonnegative sums only (`O(n^3)`); infinite for a disconnected graph.
+/// the node with the largest total conductance, computed from the subtraction-free elimination
+/// of [`resistance_distance`] with nonnegative sums only (`O(n^3)`); infinite for a disconnected
+/// graph.
 pub fn effective_graph_resistance(snapshot: &Snapshot, weighted: bool) -> Result<f64> {
     let g = snapshot.frozen();
     require_undirected(&g)?;

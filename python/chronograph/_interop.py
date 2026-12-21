@@ -285,7 +285,7 @@ def from_networkx(
             snapshot_graph.set_node_attributes(
                 {ids[node]: values for node, data in graph.nodes(data=True) if (values := _imported_attrs(data, None))}
             )
-        for u, v, key, data in graph.edges(keys=True, data=True):  # type: ignore[call-overload]
+        for u, v, key, data in graph.edges(keys=True, data=True):  # type: ignore[call-overload, unused-ignore]
             w = _plain(default_weight if weight is None else data.get(weight, default_weight))
             extra = _imported_attrs(data, weight) if attributes else None
             snapshot_graph.add_parallel_edge(ids[u], ids[v], w, extra, key=str(key))

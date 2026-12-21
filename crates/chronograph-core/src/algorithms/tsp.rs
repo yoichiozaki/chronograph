@@ -606,9 +606,9 @@ fn hamilton_walk(adj: &[u32], reach: &[u32], mut mask: usize, mut end: usize) ->
 }
 
 /// A Hamiltonian path (visiting every node once, following arc directions if directed), or
-/// `None`. Exact dynamic programming over node subsets, `O(2^n n)` word operations and `4 * 2^n`
-/// bytes; at most 22 nodes. Deterministic (smallest possible last node, then smallest
-/// predecessors).
+/// `None`. Exact dynamic programming over node subsets: `O(2^n n^2)` operations (`n (n - 1)
+/// 2^(n - 2)` extensions on a complete graph) and `4 * 2^n` bytes; at most 22 nodes.
+/// Deterministic (smallest possible last node, then smallest predecessors).
 pub fn hamiltonian_path(snapshot: &Snapshot) -> Result<Option<Path>> {
     let g = snapshot.frozen();
     let adj = hamilton_adj(&g)?;

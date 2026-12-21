@@ -1303,7 +1303,9 @@ mod tests {
         assert_eq!(big.divide(3.0).times(big), 3.0);
         assert_eq!(Count::of(1.0, 3000).times(Count::of(1.0, -3001)), 0.5);
         assert_eq!(Count::of(1.0, 1024).times(Count::ONE), f64::INFINITY);
-        assert_eq!(Count::of(1.0, -1074).times(Count::ONE), 2f64.powi(-1074));
+        // The smallest subnormal, spelled as bits: `powi` is not exactly rounded, and
+        // `2f64.powi(-1074)` evaluated to 0.0 on the Linux and macOS CI runners.
+        assert_eq!(Count::of(1.0, -1074).times(Count::ONE), f64::from_bits(1));
         assert_eq!(
             Count::of(f64::MIN_POSITIVE / 4.0, 0).times(Count::ONE),
             f64::MIN_POSITIVE / 4.0

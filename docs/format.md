@@ -7,9 +7,12 @@ such bytes into the root snapshot of a **new** lineage that carries the stored c
 timestamp; `chronograph.save` / `chronograph.load` do the same through files, and pickling a
 snapshot uses the same encoding.
 
-The encoding is **canonical**: it depends only on the logical content, never on insertion order,
-history or the process, so equal content always produces identical bytes (byte-for-byte equality
-is content equality, and the bytes are suitable for hashing or deduplication).
+The encoding is **canonical**: it depends only on what it encodes — directedness, graph kind,
+commit message, timestamp, nodes, edges, weights and attributes — never on insertion order,
+history or the process, so equal content always produces identical bytes, and byte-for-byte
+equality is equality of all of these. Two versions with the same graph but different messages or
+timestamps therefore encode differently; to compare or deduplicate graphs by their nodes, edges,
+weights and attributes alone, use the [content digest](#content-digest).
 
 A **simple** graph without attributes and without a commit timestamp is written as **version 1**,
 exactly as Chronograph 0.1–0.3 wrote it. Everything else is written as **version 2**, which adds

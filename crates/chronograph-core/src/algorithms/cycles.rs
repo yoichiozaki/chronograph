@@ -858,8 +858,8 @@ pub fn eulerian_path(snapshot: &Snapshot, source: Option<&str>) -> Result<Vec<Ed
 /// `source` is a target. The number of paths can grow exponentially.
 ///
 /// A path continues through a neighbor only if a target off the path stays within the remaining
-/// edges without revisiting the path (see [`Pruner`]), so every partial path leads to an output
-/// and each node of an output path costs `O(n + m)` at most.
+/// edges without revisiting the path (checked by reusable backward searches), so every partial
+/// path leads to an output and each node of an output path costs `O(n + m)` at most.
 pub fn all_simple_paths(
     snapshot: &Snapshot,
     source: &str,

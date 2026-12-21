@@ -9,9 +9,11 @@ import json
 import os
 import subprocess
 import sys
+import tarfile
 import tempfile
 import types
 import unittest
+import zipfile
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -62,10 +64,21 @@ class CargoEvidence(unittest.TestCase):
     def test_gpu_tests_must_name_the_adapter_or_the_skip(self) -> None:
         gpu = verify.GpuTests()
         self.assertIsNone(check(gpu, 'GPU adapter: AdapterInfo { name: "lavapipe" }\n' + CARGO_OK))
-        problem, note = gpu.check(verify.cargo_test_counts(CARGO_OK), "skipping GPU tests: no adapter\n" + CARGO_OK)
+        # The output of crates/chronograph-gpu/tests/gpu.rs on a machine without an adapter.
+        no_adapter = (
+            "running 2 tests\ntest pagerank ... ignored, no GPU adapter\ntest bfs ... ignored, no GPU adapter\n\n"
+            "no GPU adapter (no adapter for the default backends); set CHRONOGRAPH_REQUIRE_GPU=1 to make this "
+            "a failure\n\ntest result: ok. 0 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; "
+            "finished in 0.01s\n" + CARGO_OK
+        )
+        problem, note = gpu.check(verify.cargo_test_counts(no_adapter), no_adapter)
         self.assertIsNone(problem)
         self.assertIn("allowed platform skip", note)
+        self.assertIn("no adapter for the default backends", note)
         self.assertIn("neither a GPU adapter nor a skip reason", check(gpu, CARGO_OK) or "")
+        # The reason alone is not enough: the kernel tests must be reported as ignored.
+        unreported = "no GPU adapter (none); set CHRONOGRAPH_REQUIRE_GPU=1 to make this a failure\n" + CARGO_ZERO
+        self.assertIn("neither a GPU adapter nor a skip reason", check(gpu, unreported + CARGO_OK) or "")
 
 
 class UnittestEvidence(unittest.TestCase):
@@ -112,6 +125,91 @@ class UnittestEvidence(unittest.TestCase):
     def test_skip_reasons_are_read_from_verbose_output(self) -> None:
         output = 'test_a (m.C.test_a)\nDocstring line ... skipped "it\'s optional"\ntest_b (m.C.test_b) ... ok\n'
         self.assertEqual(verify.skip_reasons(output), ["it's optional"])
+
+    def test_gil_skips_depend_on_the_interpreter_build(self) -> None:
+        py = Path(sys.executable)
+        gil = "no GIL to release" if verify.free_threaded(py) else "free-threaded CPython only"
+        other = "free-threaded CPython only" if gil == "no GIL to release" else "no GIL to release"
+        allowed = verify.python_suite_skips(py, numpy=True)
+        self.assertEqual(allowed, frozenset({gil}))
+        self.assertNotIn(other, allowed)
+        self.assertIn("numpy is not installed", verify.python_suite_skips(py))
+
+
+class Interpreters(unittest.TestCase):
+    def test_gil_builds_are_requested_explicitly_from_3_14(self) -> None:
+        # uv may answer a plain 3.14+ request with a free-threaded build.
+        requests = {v: verify.uv_python_request(v) for v in verify.PYTHONS}
+        self.assertEqual(
+            requests,
+            {
+                "3.11": "3.11",
+                "3.12": "3.12",
+                "3.13": "3.13",
+                "3.14": "3.14+gil",
+                "3.15": "3.15+gil",
+                "3.14t": "3.14t",
+                "3.15t": "3.15t",
+            },
+        )
+
+    def test_the_venv_interpreter_must_match_the_request(self) -> None:
+        py = Path(sys.executable)
+        here = f"{sys.version_info.major}.{sys.version_info.minor}"
+        built = here + ("t" if verify.free_threaded(py) else "")
+        self.assertTrue(verify.check_interpreter(py, built)[0])
+        wrong_build = here if built.endswith("t") else here + "t"
+        ok, note = verify.check_interpreter(py, wrong_build)
+        self.assertFalse(ok)
+        self.assertIn(f"the venv runs CPython {built}", note)
+        self.assertFalse(verify.check_interpreter(py, "3.10")[0])
+
+
+class InstalledArtifacts(unittest.TestCase):
+    def test_installed_files_must_equal_the_artifact(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wheel = root / "pkg-1.0-py3-none-any.whl"
+            with zipfile.ZipFile(wheel, "w") as z:
+                z.writestr("pkg/__init__.py", "new = True\n")
+                z.writestr("pkg/sub/", "")
+                z.writestr("pkg-1.0.dist-info/METADATA", "Name: pkg\n")
+                z.writestr("pkg-1.0.dist-info/RECORD", "rewritten on install\n")
+            expected = verify.wheel_files(wheel)
+            self.assertEqual(sorted(expected), ["pkg-1.0.dist-info/METADATA", "pkg/__init__.py"])
+            site = root / "site"
+            (site / "pkg").mkdir(parents=True)
+            (site / "pkg-1.0.dist-info").mkdir()
+            (site / "pkg-1.0.dist-info" / "METADATA").write_bytes(b"Name: pkg\n")
+            # A stale copy of an earlier build with the same file name.
+            (site / "pkg" / "__init__.py").write_bytes(b"new = False\n")
+            ok, note = verify.compare_installed(site, expected)
+            self.assertFalse(ok)
+            self.assertIn("1 of 2 installed files differ", note)
+            self.assertIn("pkg/__init__.py", note)
+            (site / "pkg" / "__init__.py").write_bytes(b"new = True\n")
+            self.assertEqual(verify.compare_installed(site, expected), (True, "2 installed files equal the artifact's"))
+            (site / "pkg-1.0.dist-info" / "METADATA").unlink()
+            self.assertFalse(verify.compare_installed(site, expected)[0])
+            self.assertFalse(verify.compare_installed(None, expected)[0])
+            self.assertFalse(verify.compare_installed(site, {})[0])
+
+    def test_sdist_package_files_are_read_by_installed_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sdist = Path(tmp) / "chronograph_vg-1.0.tar.gz"
+            with tarfile.open(sdist, "w:gz") as t:
+                for name, data in [
+                    ("chronograph_vg-1.0/python/chronograph/__init__.py", b"x = 1\n"),
+                    ("chronograph_vg-1.0/python/chronograph/py.typed", b""),
+                    ("chronograph_vg-1.0/crates/core/src/lib.rs", b"// not installed\n"),
+                ]:
+                    info = tarfile.TarInfo(name)
+                    info.size = len(data)
+                    t.addfile(info, io.BytesIO(data))
+            self.assertEqual(
+                verify.sdist_package_files(sdist),
+                {"chronograph/__init__.py": b"x = 1\n", "chronograph/py.typed": b""},
+            )
 
 
 class CampaignEvidence(unittest.TestCase):
