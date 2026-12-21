@@ -360,35 +360,18 @@ pub fn gnp_random_graph(n: usize, p: f64, seed: u64, directed: bool) -> Result<S
     }
     let mut rng = Rng::new(seed);
     let mut pairs = Vec::new();
-    if p > 0.0 && n > 1 {
-        let lp = (1.0 - p).ln();
-        // Walk a virtual index over row-major pairs: row u, column c (c < u if undirected;
-        // c < n - 1 skipping u if directed).
-        let (mut u, mut c): (usize, i128) = (if directed { 0 } else { 1 }, -1);
-        loop {
-            let r = 1.0 - rng.unit();
-            c += 1 + (r.ln() / lp).floor() as i128;
-            loop {
-                let width = if directed { (n - 1) as i128 } else { u as i128 };
-                if c < width {
-                    break;
-                }
-                c -= width;
-                u += 1;
-                if u >= n {
-                    break;
-                }
-            }
-            if u >= n {
-                break;
-            }
-            let c = c as usize;
-            pairs.push(if directed {
-                (u, if c >= u { c + 1 } else { c })
-            } else {
-                (c, u)
-            });
-        }
+    // Row-major pairs: row u, column c (c < u if undirected; c < n - 1 skipping u if directed).
+    let n128 = n as u128;
+    if directed {
+        let width = n128.saturating_sub(1);
+        bernoulli_indexes(n128 * width, p, &mut rng, |x| {
+            let (u, c) = ((x / width) as usize, (x % width) as usize);
+            pairs.push((u, if c >= u { c + 1 } else { c }));
+        });
+    } else {
+        bernoulli_indexes(n128 * n128.saturating_sub(1) / 2, p, &mut rng, |x| {
+            pairs.push(triangular(x));
+        });
     }
     build(directed, n, pairs, "gnp random graph")
 }
@@ -714,7 +697,10 @@ pub fn stochastic_block_model(
 }
 
 /// Calls `f` for every index in `0..count`, each independently with probability `p`, in
-/// increasing order (geometric skipping: `O(1 + hits)` random draws).
+/// increasing order (geometric skipping: `O(1 + hits)` random draws). The skip comes from
+/// `ln(1 - p)` computed as `ln_1p(-p)`, which stays negative for every positive `p` (`1 - p`
+/// rounds to 1 below `p = 2^-53`, whose logarithm 0 once made every skip zero), and is compared
+/// with the remaining range before any conversion.
 fn bernoulli_indexes(count: u128, p: f64, rng: &mut Rng, mut f: impl FnMut(u128)) {
     if p <= 0.0 || count == 0 {
         return;
@@ -723,10 +709,11 @@ fn bernoulli_indexes(count: u128, p: f64, rng: &mut Rng, mut f: impl FnMut(u128)
         (0..count).for_each(f);
         return;
     }
-    let lp = (1.0 - p).ln();
+    let lp = (-p).ln_1p();
     let mut i: u128 = 0;
     loop {
-        // 1 - unit() is in (0, 1], so the logarithm is finite and the skip nonnegative.
+        // 1 - unit() is in (0, 1], so the logarithm is finite and the skip nonnegative (or
+        // +inf when p is subnormal, which ends the walk).
         let skip = ((1.0 - rng.unit()).ln() / lp).floor();
         if skip >= (count - i) as f64 {
             return;
