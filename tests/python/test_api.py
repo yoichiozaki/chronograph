@@ -20,6 +20,45 @@ def tokyo() -> cg.Snapshot:
     return g.commit("baseline")
 
 
+def iterations_during(call: Callable[[], object], calls: int = 6, timeout: float = 300.0) -> list[int]:
+    """Runs ``call`` ``calls`` times in a worker thread while this thread counts loop iterations,
+    and returns the number counted during each call (about zero for a call that holds the
+    interpreter). The worker's exception propagates as soon as it happens; ``AssertionError`` if
+    the calls are not done within ``timeout`` seconds."""
+    progress = [0]
+    counts: list[int] = []
+    failures: list[BaseException] = []
+    counting = threading.Event()
+    done = threading.Event()
+
+    def worker() -> None:
+        try:
+            # Start only once this thread is counting, so the measurement cannot miss the calls
+            # because of thread scheduling.
+            counting.wait()
+            for _ in range(calls):
+                before = progress[0]
+                call()
+                counts.append(progress[0] - before)
+        except BaseException as exc:
+            failures.append(exc)
+        finally:
+            done.set()
+
+    thread = threading.Thread(target=worker, name="iterations_during", daemon=True)
+    deadline = time.monotonic() + timeout
+    thread.start()
+    counting.set()
+    while not done.is_set():
+        progress[0] += 1
+        if not progress[0] % 65536 and time.monotonic() > deadline:
+            raise AssertionError(f"{calls} native calls did not finish within {timeout} s")
+    thread.join()
+    if failures:
+        raise failures[0]
+    return counts
+
+
 class Provenance(unittest.TestCase):
     def test_native_module_belongs_to_this_interpreter(self) -> None:
         import importlib.metadata
@@ -418,31 +457,21 @@ class Interpreter(unittest.TestCase):
         g.add_nodes(f"c{i:06}" for i in range(n))
         g.add_edges((f"c{i - 1:06}", f"c{i:06}", 1) for i in range(1, n))
         snap = g.commit()
-        windows: list[tuple[int, int]] = []
-        stamping = threading.Event()
-        done = threading.Event()
+        counts = iterations_during(lambda: cg.sssp(snap, "c000000"))
+        # With the interpreter held during native work this thread could not run during a call.
+        self.assertGreater(sum(counts), 100, counts)
 
-        def native() -> None:
-            # Start only once the main thread is stamping, so the measurement cannot miss the
-            # calls because of thread scheduling.
-            stamping.wait()
-            for _ in range(6):
-                start = time.perf_counter_ns()
-                cg.sssp(snap, "c000000")
-                windows.append((start, time.perf_counter_ns()))
-            done.set()
+    def test_interpreter_probe_fails_promptly_with_the_worker_error(self) -> None:
+        def broken() -> None:
+            raise RuntimeError("injected")
 
-        worker = threading.Thread(target=native)
-        stamps: list[int] = []
-        worker.start()
-        while not done.is_set():
-            stamps.append(time.perf_counter_ns())
-            stamping.set()
-        worker.join()
-        inside = sum(1 for t in stamps for a, b in windows if a < t < b)
-        # With the interpreter held during native work no main-thread stamp could fall inside a
-        # native call window.
-        self.assertGreater(inside, 100, (len(stamps), windows))
+        started = time.monotonic()
+        with self.assertRaisesRegex(RuntimeError, "injected"):
+            iterations_during(broken)
+        self.assertLess(time.monotonic() - started, 60)
+        self.assertNotIn("iterations_during", [t.name for t in threading.enumerate()])
+        with self.assertRaisesRegex(AssertionError, "did not finish"):
+            iterations_during(lambda: time.sleep(1), calls=1, timeout=0.1)
 
 
 if __name__ == "__main__":

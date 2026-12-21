@@ -692,13 +692,15 @@ def install_test_requirements(r: Runner, py: Path, label: str) -> bool:
 
 def python_tests(r: Runner, py: Path, cwd: Path, label: str) -> None:
     """Runs every tests/python module against the installed package; NetworkX must be present
-    (CHRONOGRAPH_REQUIRE_NETWORKX=1 turns a missing oracle into a failure instead of a skip)."""
+    (CHRONOGRAPH_REQUIRE_NETWORKX=1 turns a missing oracle into a failure instead of a skip). A
+    suite that hangs fails after 30 minutes instead of blocking the run."""
     r.run(
         f"{label}Python test suite (installed wheel, -I, unittest discover)",
         [py, "-I", "-m", "unittest", "discover", "-s", PY_TESTS, "-t", PY_TESTS],
         cwd=cwd,
         env=dict(r.env, CHRONOGRAPH_REQUIRE_NETWORKX="1"),
         parse=unittest_counts,
+        timeout=1800,
     )
 
 
