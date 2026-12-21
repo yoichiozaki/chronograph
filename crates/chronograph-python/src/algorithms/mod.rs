@@ -141,6 +141,18 @@ pub(crate) fn pair_refs(v: &[(String, String)]) -> Vec<(&str, &str)> {
     v.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect()
 }
 
+/// The `(key, value)` pairs of a dict, copied before any of them is converted: a conversion
+/// can run Python code (`__float__`, `__index__`, `__hash__`, a generator) that mutates the
+/// dict, which a live dict iterator must not see.
+pub(crate) fn dict_items<'py>(
+    d: &Bound<'py, PyDict>,
+) -> PyResult<Vec<(Bound<'py, PyAny>, Bound<'py, PyAny>)>> {
+    d.items()
+        .iter()
+        .map(|item| Ok((item.get_item(0)?, item.get_item(1)?)))
+        .collect()
+}
+
 /// Groups of node IDs from an iterable of iterables (communities, blocks of a partition).
 pub(crate) fn groups(obj: &Bound<'_, PyAny>, what: &str) -> PyResult<Vec<Vec<String>>> {
     if obj.is_instance_of::<PyString>() {

@@ -8,7 +8,9 @@ use core::algorithms as alg;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyString};
 
-use super::{Out, ToPy, ids, one_or_many, opt_id, pair_refs, pairs, refs, snapshot_result};
+use super::{
+    Out, ToPy, dict_items, ids, one_or_many, opt_id, pair_refs, pairs, refs, snapshot_result,
+};
 use crate::{IntoPyResult, PySnapshot, check_id, extract_pair};
 
 macro_rules! plain {
@@ -102,7 +104,7 @@ macro_rules! optional_node {
 fn matching_pairs(obj: &Bound<'_, PyAny>) -> PyResult<Vec<(String, String)>> {
     if let Ok(d) = obj.cast::<PyDict>() {
         let mut seen = std::collections::BTreeSet::new();
-        for (k, v) in d.iter() {
+        for (k, v) in dict_items(d)? {
             let (a, b) = (check_id(&k, "u")?, check_id(&v, "v")?);
             seen.insert(if a <= b { (a, b) } else { (b, a) });
         }
@@ -350,7 +352,7 @@ fn numeric_assortativity_coefficient(
     values: &Bound<'_, PyDict>,
 ) -> PyResult<f64> {
     let mut map: HashMap<String, f64> = HashMap::new();
-    for (k, v) in values.iter() {
+    for (k, v) in dict_items(values)? {
         map.insert(check_id(&k, "node")?, v.extract::<f64>()?);
     }
     let g = snapshot.inner.clone();
@@ -367,7 +369,7 @@ fn attribute_assortativity_coefficient(
 ) -> PyResult<f64> {
     let categories = PyDict::new(py);
     let mut map: HashMap<String, usize> = HashMap::new();
-    for (k, v) in labels.iter() {
+    for (k, v) in dict_items(labels)? {
         let next = categories.len();
         let id = match categories.get_item(&v)? {
             Some(c) => c.extract::<usize>()?,
@@ -1006,7 +1008,7 @@ fn is_proper_coloring(
     coloring: &Bound<'_, PyDict>,
 ) -> PyResult<bool> {
     let mut items: Vec<(String, usize)> = Vec::new();
-    for (k, v) in coloring.iter() {
+    for (k, v) in dict_items(coloring)? {
         items.push((check_id(&k, "node")?, v.extract::<usize>()?));
     }
     let g = snapshot.inner.clone();
@@ -1235,12 +1237,12 @@ fn min_cost_flow<'py>(
     capacity: Option<&Bound<'_, PyDict>>,
 ) -> Out<'py> {
     let mut need: Vec<(String, i128)> = Vec::new();
-    for (k, v) in demand.iter() {
+    for (k, v) in dict_items(demand)? {
         need.push((check_id(&k, "node")?, v.extract::<i128>()?));
     }
     let mut caps: HashMap<(String, String), u128> = HashMap::new();
     if let Some(c) = capacity {
-        for (k, v) in c.iter() {
+        for (k, v) in dict_items(c)? {
             caps.insert(extract_pair(&k)?, v.extract::<u128>()?);
         }
     }
