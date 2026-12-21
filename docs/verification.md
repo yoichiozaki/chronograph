@@ -4,7 +4,16 @@ Everything the project claims is backed by a command you can rerun. `scripts/ver
 the checks and writes machine-readable evidence (commands, exit codes, test counts, durations and
 a source fingerprint that includes uncommitted files) to `build/evidence/<profile>-<timestamp>/`.
 A profile exits nonzero when a mandatory step fails, errors, times out or cannot run because a tool
-is missing; a missing tool is never reported as a pass.
+is missing; a missing tool is never reported as a pass. Exit code 0 is not enough either: a test
+step that prints no recognized summary, executes no test (for example everything filtered out or
+skipped), skips a test for a reason that is not a known platform condition, runs another number
+of tests than a fixed suite has (the acceptance contract: 8, its oracle alone: 2) or, for the
+property campaign, reports fewer than 1,000 directed or undirected histories is recorded as
+INCOMPLETE and fails the profile. The known skips are the free-threaded-only GIL check on
+GIL-enabled interpreters and the NumPy interop test (NumPy is not a test requirement); the Python
+suite runs verbosely so that every skip reason is in the log, and the GPU tests name their adapter
+or state that none was found (they return without running, which CI forbids with
+`CHRONOGRAPH_REQUIRE_GPU=1`).
 
 | POSIX | PowerShell |
 |---|---|
@@ -107,7 +116,7 @@ extension) followed by acceptance, and an external Cargo project that depends on
 | External algorithm | `crates/chronograph-ext-example/tests` | public extension API on branches and deletions; failing user algorithm |
 | Algorithm library | `tests/python/test_alg_*.py`, `crates/chronograph-core/src/algorithms/hashing.rs` (BLAKE2b vectors) | more than 300 static algorithms against NetworkX's pure-Python implementations (exact equality where NetworkX is deterministic: WL hashes, planar embeddings, Kuratowski subgraphs, Kernighan–Lin, label propagation, triadic census, PageRank, generators), brute force (orderings, colorings, subsets, permutations, Hamiltonian paths, treewidth, feedback arc sets, Tutte evaluations), exact rational elimination (resistance distances), an independent Jacobi eigen-solver and Taylor-series exponentials (spectra, communicability), the push algorithm's error bound and closed forms |
 | Python | `tests/python/test_*.py`, `acceptance/test_public.py` | the installed package: API and validation, exception classes and pickling, policies and directions with a pure-Python Dijkstra and union-find oracle over random histories, merges with a pure-Python three-way oracle, the 0.3 indexes and algorithms against pure-Python definitions and NetworkX, content digests recomputed with `hashlib`, persistence and corruption, NetworkX interop with NetworkX as an independent oracle, threads (also free-threaded), every documentation example; the independent acceptance contract |
-| Scripts | `tests/scripts/test_*.py`, `crates/chronograph-bench/src` (`cargo test`) | the benchmark report refuses runs whose records lack an oracle comparison, cover fewer vertices than their verification mode promises (all for smoke and standard, a labelled sample for target) or were not verified at all, documents that do not match their slot (seed, policy, method, repetition), changed generators, missing, truncated or reordered records and different plans of the same shape, and before/after comparisons across seeds, flags, machines or plans; the harness rejects unknown `--verify` modes and records the same plan fingerprints for every method; the Python end-to-end report refuses failed, missing, stale or unverified processes, other plans, limits and policies, and pairs methods by repetition and scenario |
+| Scripts | `tests/scripts/test_*.py`, `crates/chronograph-bench/src` (`cargo test`) | the verification gates: zero executed or entirely skipped tests, unrecognized summaries, unexplained skips, wrong contract totals and missing or short campaign counters are INCOMPLETE while recognized platform skips pass; the benchmark report refuses runs whose records lack an oracle comparison, cover fewer vertices than their verification mode promises (all for smoke and standard, a labelled sample for target) or were not verified at all, documents that do not match their slot (seed, policy, method, repetition), changed generators, missing, truncated or reordered records and different plans of the same shape, and before/after comparisons across seeds, flags, machines or plans; the harness rejects unknown `--verify` modes and records the same plan fingerprints for every method; the Python end-to-end report refuses failed, missing, stale or unverified processes, other plans, limits and policies, and pairs methods by repetition and scenario |
 
 No test compares the library only with itself: oracles are Bellman-Ford, Edmonds–Karp, plain-map
 models, reference traversals, definitions evaluated by brute force (deleting elements and

@@ -1,0 +1,170 @@
+"""Self-tests of the evidence gates of scripts/verify.py: outputs that exit 0 without proving what
+a step promises must not pass. Fixture outputs follow cargo's and unittest's formats."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+import verify
+
+CARGO_ZERO = "running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out\n"
+CARGO_OK = (
+    "running 2 tests\ntest a ... ok\ntest b ... ok\n\n"
+    "test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.01s\n"
+)
+RULE = "-" * 70
+ALL_SKIPPED = f"s\n{RULE}\nRan 1 test in 0.000s\n\nOK (skipped=1)\n"
+FREE_THREADED_SKIP = (
+    "test_gil_stays_disabled (test_threads.FreeThreading.test_gil_stays_disabled) ... "
+    "skipped 'free-threaded CPython only'\n"
+    "test_graph (test_api.Api.test_graph) ... ok\n"
+    f"{'-' * 70}\n"
+    "Ran 2 tests in 0.010s\n\nOK (skipped=1)\n"
+)
+
+
+def campaign_line(kind: str, histories: int) -> str:
+    return (
+        f"[campaign] {kind}_version_tree_histories: seed=20261220 histories_run={histories} edits=10 "
+        "failing_edits=1 commits=5 sssp_incremental=1\n"
+    )
+
+
+def check(evidence: verify.Evidence, output: str, parse: object = verify.cargo_test_counts) -> str | None:
+    counts = parse(output)  # type: ignore[operator]
+    return evidence.check(counts, output)[0]
+
+
+class CargoEvidence(unittest.TestCase):
+    def test_zero_executed_tests_are_incomplete(self) -> None:
+        self.assertIn("0 tests passed", check(verify.CargoTests(), CARGO_ZERO) or "")
+
+    def test_unrecognized_output_is_incomplete(self) -> None:
+        for output in ("", "error: could not compile", "test result: FAILED"):
+            self.assertIn("no `test result:` summary", check(verify.CargoTests(), output) or "")
+
+    def test_executed_tests_pass(self) -> None:
+        self.assertIsNone(check(verify.CargoTests(), CARGO_OK))
+        self.assertIn("at least 3 expected", check(verify.CargoTests(min_passed=3), CARGO_OK) or "")
+
+    def test_gpu_tests_must_name_the_adapter_or_the_skip(self) -> None:
+        gpu = verify.GpuTests()
+        self.assertIsNone(check(gpu, 'GPU adapter: AdapterInfo { name: "lavapipe" }\n' + CARGO_OK))
+        problem, note = gpu.check(verify.cargo_test_counts(CARGO_OK), "skipping GPU tests: no adapter\n" + CARGO_OK)
+        self.assertIsNone(problem)
+        self.assertIn("allowed platform skip", note)
+        self.assertIn("neither a GPU adapter nor a skip reason", check(gpu, CARGO_OK) or "")
+
+
+class UnittestEvidence(unittest.TestCase):
+    def test_entirely_skipped_suite_is_incomplete(self) -> None:
+        problem = check(verify.UnitTests(), ALL_SKIPPED, verify.unittest_counts)
+        self.assertIn("no test executed (1 ran, 1 skipped)", problem or "")
+
+    def test_unrecognized_or_missing_summary_is_incomplete(self) -> None:
+        for output in ("", "Traceback (most recent call last):", "Ran 3 tests in 0.1s\n"):
+            problem = check(verify.UnitTests(), output, verify.unittest_counts)
+            self.assertIn("no unittest summary", problem or "")
+
+    def test_no_tests_ran_is_incomplete(self) -> None:
+        output = f"\n{RULE}\nRan 0 tests in 0.000s\n\nNO TESTS RAN\n"
+        self.assertIn("no test executed", check(verify.UnitTests(), output, verify.unittest_counts) or "")
+
+    def test_fixed_contracts_need_their_total(self) -> None:
+        output = "Ran 7 tests in 1.0s\n\nOK\n"
+        problem = check(verify.UnitTests(total=8), output, verify.unittest_counts)
+        self.assertIn("7 tests ran, the suite has 8", problem or "")
+        self.assertIsNone(check(verify.UnitTests(total=7), output, verify.unittest_counts))
+
+    def test_only_recognized_skips_pass(self) -> None:
+        allowed = verify.UnitTests(allowed_skips=frozenset({"free-threaded CPython only"}))
+        problem, note = allowed.check(verify.unittest_counts(FREE_THREADED_SKIP), FREE_THREADED_SKIP)
+        self.assertIsNone(problem)
+        self.assertIn("1x 'free-threaded CPython only'", note)
+        problem = check(verify.UnitTests(), FREE_THREADED_SKIP, verify.unittest_counts)
+        self.assertIn("unexplained skips: ['free-threaded CPython only']", problem or "")
+
+    def test_skips_without_reasons_are_unexplained(self) -> None:
+        output = "Ran 3 tests in 0.1s\n\nOK (skipped=1)\n"
+        problem = check(verify.UnitTests(allowed_skips=frozenset({"x"})), output, verify.unittest_counts)
+        self.assertIn("1 tests skipped, 0 skip reasons", problem or "")
+
+    def test_failures_and_details_are_parsed(self) -> None:
+        counts = verify.unittest_counts("Ran 5 tests in 0.1s\n\nFAILED (failures=1, errors=2, skipped=1)\n")
+        self.assertEqual((counts["failed"], counts["skipped"], counts["ran"]), (3, 1, 5))
+        counts = verify.unittest_counts("Ran 4 tests in 0.1s\n\nOK (skipped=1, expected failures=2)\n")
+        self.assertEqual((counts.get("failed"), counts["skipped"], counts["expected_failures"]), (None, 1, 2))
+        counts = verify.unittest_counts("Ran 2 tests in 0.1s\n\nFAILED (unexpected successes=1)\n")
+        self.assertEqual(counts["failed"], 1)
+
+    def test_skip_reasons_are_read_from_verbose_output(self) -> None:
+        output = 'test_a (m.C.test_a)\nDocstring line ... skipped "it\'s optional"\ntest_b (m.C.test_b) ... ok\n'
+        self.assertEqual(verify.skip_reasons(output), ["it's optional"])
+
+
+class CampaignEvidence(unittest.TestCase):
+    def test_both_history_counters_are_required(self) -> None:
+        campaign = verify.Campaign(histories=1000)
+        complete = campaign_line("directed", 1000) + campaign_line("undirected", 1000) + CARGO_OK
+        self.assertIsNone(check(campaign, complete, verify.campaign_counts))
+        missing = campaign_line("directed", 1000) + CARGO_OK
+        self.assertIn(
+            "no [campaign] counters for the undirected histories",
+            check(campaign, missing, verify.campaign_counts) or "",
+        )
+        short = campaign_line("directed", 1000) + campaign_line("undirected", 999) + CARGO_OK
+        self.assertIn("999 undirected histories", check(campaign, short, verify.campaign_counts) or "")
+        self.assertIn("0 tests passed", check(campaign, CARGO_ZERO, verify.campaign_counts) or "")
+
+
+class RunnerGate(unittest.TestCase):
+    """The runner reports a step that exits 0 without its evidence as INCOMPLETE, and fails the
+    profile."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        for name, value in (("ROOT", root), ("EVIDENCE_ROOT", root / "evidence")):
+            patcher = mock.patch.object(verify, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.runner = verify.Runner("selftest", dict(os.environ), "fixture")
+
+    def run_step(self, output: str, **kwargs: object) -> verify.StepResult:
+        argv = [sys.executable, "-c", f"import sys; sys.stdout.write({output!r})"]
+        with contextlib.redirect_stdout(io.StringIO()):
+            return self.runner.run("fixture step", argv, **kwargs)  # type: ignore[arg-type]
+
+    def test_default_gates_apply_to_parsed_steps(self) -> None:
+        self.assertEqual(self.run_step(CARGO_ZERO, parse=verify.cargo_test_counts).status, "INCOMPLETE")
+        self.assertEqual(self.run_step(ALL_SKIPPED, parse=verify.unittest_counts).status, "INCOMPLETE")
+        self.assertEqual(self.run_step("no summary", parse=verify.campaign_counts).status, "INCOMPLETE")
+        ok = self.run_step(CARGO_OK, parse=verify.cargo_test_counts)
+        self.assertEqual((ok.status, ok.counts["passed"]), ("PASS", 2))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.runner.finish(), 1)
+
+    def test_recognized_platform_skip_passes(self) -> None:
+        evidence = verify.UnitTests(allowed_skips=frozenset({"free-threaded CPython only"}))
+        step = self.run_step(FREE_THREADED_SKIP, parse=verify.unittest_counts, evidence=evidence)
+        self.assertEqual(step.status, "PASS")
+        self.assertIn("allowed skips", step.note)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.runner.finish(), 0)
+
+    def test_failures_stay_failures(self) -> None:
+        output = "Ran 2 tests in 0.1s\n\nFAILED (failures=1)\n"
+        self.assertEqual(self.run_step(output, parse=verify.unittest_counts).status, "FAIL")
+
+
+if __name__ == "__main__":
+    unittest.main()

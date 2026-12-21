@@ -15,12 +15,15 @@ Profiles
   bench  benchmark smoke + standard profiles (optional target) via scripts/bench.py.
 
 Every profile writes build/evidence/<profile>-<UTC timestamp>/summary.json and exits nonzero
-if a mandatory step fails, errors or cannot run. Only the Python standard library is used.
+if a mandatory step fails, errors, cannot run, or exits 0 without the evidence it must produce
+(INCOMPLETE: no recognized test summary, no executed test, an unexplained skip, a wrong contract
+total, missing campaign counters). Only the Python standard library is used.
 """
 
 from __future__ import annotations
 
 import argparse
+import ast
 import datetime as _dt
 import hashlib
 import io
@@ -68,13 +71,102 @@ class StepResult:
     name: str
     argv: list[str]
     cwd: str
-    status: str  # PASS / FAIL / ERROR / UNAVAILABLE / SKIPPED
+    # PASS / FAIL (failed tests or checks) / INCOMPLETE (exit 0, but the evidence the step must
+    # produce is missing or insufficient) / ERROR (timeout, crash) / UNAVAILABLE (tool missing) /
+    # SKIPPED (optional step not run)
+    status: str
     exit_code: int | None
     seconds: float
     counts: dict[str, int] = field(default_factory=dict)
     log: str = ""
     note: str = ""
     mandatory: bool = True
+
+
+@dataclass(frozen=True)
+class CargoTests:
+    """`cargo test` output must contain at least one `test result:` summary and at least
+    `min_passed` passing tests: a filtered or empty run passes nothing."""
+
+    min_passed: int = 1
+
+    def check(self, counts: dict[str, int], output: str) -> tuple[str | None, str]:
+        if not counts.get("suites"):
+            return "no `test result:` summary in the output", ""
+        if counts.get("passed", 0) < self.min_passed:
+            return f"{counts.get('passed', 0)} tests passed, at least {self.min_passed} expected", ""
+        return None, ""
+
+
+@dataclass(frozen=True)
+class GpuTests(CargoTests):
+    """The GPU kernel tests return early without an adapter (unless CHRONOGRAPH_REQUIRE_GPU=1);
+    run with `--nocapture`, the output says which adapter ran them or that none was found."""
+
+    def check(self, counts: dict[str, int], output: str) -> tuple[str | None, str]:
+        problem, _ = super().check(counts, output)
+        if problem:
+            return problem, ""
+        adapters = sorted(set(re.findall(r"^GPU adapter: (.*)$", output, re.MULTILINE)))
+        if adapters:
+            return None, f"kernels compared with the CPU on {'; '.join(adapters)}"
+        if "skipping GPU tests:" in output:
+            return None, "no GPU adapter: the kernel tests returned without running (allowed platform skip)"
+        return "neither a GPU adapter nor a skip reason in the output (run with --nocapture)", ""
+
+
+@dataclass(frozen=True)
+class UnitTests:
+    """unittest output must contain `Ran N tests` and a final OK/FAILED line, execute at least one
+    test, run exactly `total` tests where the suite is a fixed contract, and skip tests only for
+    the reasons in `allowed_skips` (read from verbose `-v` output; a skip without a readable
+    reason is unexplained)."""
+
+    total: int | None = None
+    allowed_skips: frozenset[str] = frozenset()
+
+    def check(self, counts: dict[str, int], output: str) -> tuple[str | None, str]:
+        if "ran" not in counts or "summary" not in counts:
+            return "no unittest summary (`Ran N tests` and OK/FAILED) in the output", ""
+        ran, skipped = counts["ran"], counts.get("skipped", 0)
+        if self.total is not None and ran != self.total:
+            return f"{ran} tests ran, the suite has {self.total}", ""
+        if ran - skipped < 1:
+            return f"no test executed ({ran} ran, {skipped} skipped)", ""
+        if not skipped:
+            return None, ""
+        reasons = skip_reasons(output)
+        if len(reasons) != skipped:
+            return f"{skipped} tests skipped, {len(reasons)} skip reasons in the output", ""
+        unexplained = sorted({r for r in reasons if r not in self.allowed_skips})
+        if unexplained:
+            return f"unexplained skips: {unexplained}", ""
+        tally = {r: reasons.count(r) for r in sorted(set(reasons))}
+        return None, "allowed skips: " + "; ".join(f"{n}x {r!r}" for r, n in tally.items())
+
+
+@dataclass(frozen=True)
+class Campaign(CargoTests):
+    """The property campaign must report its counters for both the directed and the undirected
+    histories, each with at least `histories` histories."""
+
+    min_passed: int = 2
+    histories: int = 1000
+
+    def check(self, counts: dict[str, int], output: str) -> tuple[str | None, str]:
+        problem, _ = super().check(counts, output)
+        if problem:
+            return problem, ""
+        for kind in ("directed", "undirected"):
+            got = counts.get(f"{kind}_histories")
+            if got is None:
+                return f"no [campaign] counters for the {kind} histories", ""
+            if got < self.histories:
+                return f"{got} {kind} histories, at least {self.histories} required", ""
+        return None, f"{counts['directed_histories']} directed + {counts['undirected_histories']} undirected histories"
+
+
+Evidence = CargoTests | UnitTests
 
 
 class Runner:
@@ -102,7 +194,11 @@ class Runner:
         env: dict[str, str] | None = None,
         timeout: float | None = None,
         expect: Callable[[str], str | None] | None = None,
+        evidence: Evidence | None = None,
     ) -> StepResult:
+        """Runs one step. A step with a parser must also produce the evidence `evidence` asks for
+        (by default: a recognized summary and at least one executed test); exit code 0 without
+        it is INCOMPLETE, not PASS."""
         args = [str(a) for a in argv]
         env = env or self.env
         exe = shutil.which(args[0], path=env.get("PATH")) if not os.path.isabs(args[0]) else args[0]
@@ -144,6 +240,11 @@ class Runner:
             problem = expect(output)
             if problem:
                 status, note = "FAIL", problem
+        gate = evidence if evidence is not None else DEFAULT_EVIDENCE.get(parse) if parse else None
+        if status == "PASS" and gate is not None:
+            problem, note = gate.check(counts, output)
+            if problem:
+                status, note = "INCOMPLETE", problem
         result = StepResult(
             name,
             args,
@@ -238,21 +339,35 @@ def cargo_test_counts(output: str) -> dict[str, int]:
 
 
 def unittest_counts(output: str) -> dict[str, int]:
+    """Counts from unittest's final summary (`Ran N tests`, then OK/FAILED/NO TESTS RAN with
+    details such as `skipped=1, expected failures=2`); `summary` marks a recognized status line."""
     counts: dict[str, int] = {}
-    m = re.search(r"Ran (\d+) tests?", output)
-    if m:
-        counts["ran"] = int(m.group(1))
-    m = re.search(r"FAILED \(([^)]*)\)", output)
-    if m:
-        for part in m.group(1).split(","):
+    ran = re.findall(r"^Ran (\d+) tests? in ", output, re.MULTILINE)
+    if ran:
+        counts["ran"] = int(ran[-1])
+    status = re.findall(r"^(OK|FAILED|NO TESTS RAN)(?: \(([^)]*)\))?\s*$", output, re.MULTILINE)
+    if status:
+        word, details = status[-1]
+        counts["summary"] = 1
+        for part in details.split(","):
             key, _, value = part.strip().partition("=")
             if value.isdigit():
-                counts[key] = int(value)
-        counts["failed"] = counts.get("failures", 0) + counts.get("errors", 0)
-    m = re.search(r"OK \(skipped=(\d+)\)", output)
-    if m:
-        counts["skipped"] = int(m.group(1))
+                counts[key.replace(" ", "_")] = int(value)
+        failed = counts.get("failures", 0) + counts.get("errors", 0) + counts.get("unexpected_successes", 0)
+        if word == "FAILED" or failed:
+            counts["failed"] = max(failed, 1)
     return counts
+
+
+def skip_reasons(output: str) -> list[str]:
+    """Reasons of the skipped tests in verbose unittest output (`... skipped 'reason'`)."""
+    reasons = []
+    for raw in re.findall(r"\.\.\. skipped (.+?)\s*$", output, re.MULTILINE):
+        try:
+            reasons.append(str(ast.literal_eval(raw)))
+        except (ValueError, SyntaxError):
+            reasons.append(raw)
+    return reasons
 
 
 def source_fingerprint() -> dict[str, object]:
@@ -482,8 +597,9 @@ def profile_quick(r: Runner) -> None:
     )
     r.run(
         "cargo test (GPU workspace; skipped without an adapter)",
-        ["cargo", "test", *gpu, "--target-dir", ROOT / "target", "--locked"],
+        ["cargo", "test", *gpu, "--target-dir", ROOT / "target", "--locked", "--", "--nocapture"],
         parse=cargo_test_counts,
+        evidence=GpuTests(),
     )
     r.run(
         "rust example what_if",
@@ -502,7 +618,18 @@ def profile_quick(r: Runner) -> None:
         "third-party notices match Cargo.lock (THIRD-PARTY-NOTICES.txt)",
         [sys.executable, "scripts/third_party_notices.py", "--check"],
     )
-    r.run("acceptance oracle", [sys.executable, "acceptance/test_public.py", "--oracle-only"], parse=unittest_counts)
+    r.run(
+        "acceptance oracle",
+        [sys.executable, "acceptance/test_public.py", "--oracle-only"],
+        parse=unittest_counts,
+        evidence=UnitTests(total=ORACLE_TESTS),
+    )
+
+
+# The independent acceptance contract (acceptance/test_public.py): 2 oracle tests (also run alone
+# with --oracle-only) and 6 tests of the public API.
+ORACLE_TESTS = 2
+ACCEPTANCE_TESTS = 8
 
 
 LICENSE_EXPRESSION = "MIT OR Apache-2.0"
@@ -698,15 +825,32 @@ def install_test_requirements(r: Runner, py: Path, label: str) -> bool:
     )
 
 
+def python_suite_skips(py: Path) -> frozenset[str]:
+    """Skip reasons the Python suite may report under interpreter `py`: NumPy is not a test
+    requirement, and the GIL check of test_threads.py runs only on free-threaded builds."""
+    probe = subprocess.run(
+        [py, "-I", "-c", "import sysconfig; print(sysconfig.get_config_var('Py_GIL_DISABLED'))"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    allowed = {"numpy is not installed"}
+    if probe.stdout.strip() != "1":
+        allowed.add("free-threaded CPython only")
+    return frozenset(allowed)
+
+
 def python_tests(r: Runner, py: Path, cwd: Path, label: str) -> None:
     """Runs every tests/python module against the installed package; NetworkX must be present
-    (CHRONOGRAPH_REQUIRE_NETWORKX=1 turns a missing oracle into a failure instead of a skip)."""
+    (CHRONOGRAPH_REQUIRE_NETWORKX=1 turns a missing oracle into a failure instead of a skip).
+    Verbose output names every skip, so that only the known platform skips can pass."""
     r.run(
         f"{label}Python test suite (installed wheel, -I, unittest discover)",
-        [py, "-I", "-m", "unittest", "discover", "-s", PY_TESTS, "-t", PY_TESTS],
+        [py, "-I", "-m", "unittest", "discover", "-v", "-s", PY_TESTS, "-t", PY_TESTS],
         cwd=cwd,
         env=dict(r.env, CHRONOGRAPH_REQUIRE_NETWORKX="1"),
         parse=unittest_counts,
+        evidence=UnitTests(allowed_skips=python_suite_skips(py)),
     )
 
 
@@ -802,6 +946,7 @@ def _profile_dist(r: Runner, pythons: Sequence[str], tmp: Path) -> None:
             [py, "-I", ROOT / "acceptance" / "test_public.py"],
             cwd=outside,
             parse=unittest_counts,
+            evidence=UnitTests(total=ACCEPTANCE_TESTS),
         )
         for ex in ("what_if.py", "quickstart.py", "typed_consumer.py"):
             r.run(f"[{version}] example {ex}", [py, "-I", ROOT / "examples" / ex], cwd=outside)
@@ -848,6 +993,7 @@ def _profile_dist(r: Runner, pythons: Sequence[str], tmp: Path) -> None:
             [py, "-I", ROOT / "acceptance" / "test_public.py"],
             cwd=outside,
             parse=unittest_counts,
+            evidence=UnitTests(total=ACCEPTANCE_TESTS),
         )
     # External Cargo consumer outside the workspace.
     consumer = tmp / "cargo consumer"
@@ -907,6 +1053,14 @@ def campaign_counts(output: str) -> dict[str, int]:
             if key in fields:
                 counts[f"{prefix}_{name}"] = int(fields[key])
     return counts
+
+
+# Evidence required from steps that only name a parser.
+DEFAULT_EVIDENCE: dict[Callable[[str], dict[str, int]], Evidence] = {
+    cargo_test_counts: CargoTests(),
+    unittest_counts: UnitTests(),
+    campaign_counts: Campaign(),
+}
 
 
 def coverage_check(path: Path, threshold: float) -> tuple[bool, str]:
@@ -1040,10 +1194,11 @@ def coverage_pass(r: Runner, cov_json: Path) -> bool:
         outside.mkdir()
         python = r.run(
             "coverage: Python test suite on the instrumented extension (-I, unittest discover)",
-            [py, "-I", "-m", "unittest", "discover", "-s", PY_TESTS, "-t", PY_TESTS],
+            [py, "-I", "-m", "unittest", "discover", "-v", "-s", PY_TESTS, "-t", PY_TESTS],
             cwd=outside,
             env=dict(env, CHRONOGRAPH_REQUIRE_NETWORKX="1"),
             parse=unittest_counts,
+            evidence=UnitTests(allowed_skips=python_suite_skips(py)),
         )
         if python.status != "PASS":
             return False
@@ -1162,6 +1317,7 @@ def _ffi_pass(r: Runner, tmp: Path) -> None:
         [py, "-I", ROOT / "acceptance" / "test_public.py"],
         cwd=outside,
         parse=unittest_counts,
+        evidence=UnitTests(total=ACCEPTANCE_TESTS),
     )
     if install_test_requirements(r, py, "FFI: "):
         python_tests(r, py, outside, "FFI: ")
@@ -1185,7 +1341,8 @@ def profile_full(r: Runner) -> None:
         ["cargo", "test", "--doc", "--locked", "-p", "chronograph-core", "-p", "chronograph-ext-example"],
         parse=cargo_test_counts,
     )
-    camp_env = dict(r.env, CHRONOGRAPH_PROPTEST_CASES="1000", CHRONOGRAPH_PROPTEST_SEED="20261220")
+    campaign = Campaign(histories=1000)
+    camp_env = dict(r.env, CHRONOGRAPH_PROPTEST_CASES=str(campaign.histories), CHRONOGRAPH_PROPTEST_SEED="20261220")
     r.run(
         "property campaign (1,000 directed + 1,000 undirected histories)",
         [
@@ -1202,6 +1359,7 @@ def profile_full(r: Runner) -> None:
         ],
         env=camp_env,
         parse=campaign_counts,
+        evidence=campaign,
     )
     r.run("mutation controls (disposable copy)", [sys.executable, ROOT / "scripts" / "mutation_controls.py"])
     ffi_pass(r)
