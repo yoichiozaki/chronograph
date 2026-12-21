@@ -301,6 +301,15 @@ fn random_geometric_graph(
     ))
 }
 
+/// A random tournament on ``n`` nodes.
+#[pyfunction]
+#[pyo3(signature = (n, *, seed = 0))]
+fn random_tournament(py: Python<'_>, n: usize, seed: u64) -> PyResult<PySnapshot> {
+    Ok(snapshot_result(
+        py.detach(move || make::random_tournament(n, seed)).py()?,
+    ))
+}
+
 /// A uniformly random labeled tree (random Prufer sequence).
 #[pyfunction]
 #[pyo3(signature = (n, *, seed = 0))]
@@ -381,6 +390,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         planted_partition_graph,
         random_geometric_graph,
         random_labeled_tree,
+        random_tournament,
         havel_hakimi_graph,
         is_graphical,
     );

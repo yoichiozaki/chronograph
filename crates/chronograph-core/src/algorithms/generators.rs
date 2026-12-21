@@ -806,6 +806,19 @@ pub fn random_geometric_graph(n: usize, radius: f64, seed: u64) -> Result<Snapsh
     build(false, n, pairs, "random geometric graph")
 }
 
+/// Random tournament on `n` nodes: for every pair `i < j`, the arc `i -> j` or `j -> i` with
+/// equal probability.
+pub fn random_tournament(n: usize, seed: u64) -> Result<Snapshot> {
+    let mut rng = Rng::new(seed);
+    let mut pairs = Vec::with_capacity(n * n.saturating_sub(1) / 2);
+    for u in 0..n {
+        for v in u + 1..n {
+            pairs.push(if rng.unit() < 0.5 { (u, v) } else { (v, u) });
+        }
+    }
+    build(true, n, pairs, "random tournament")
+}
+
 /// Uniformly random labeled tree on `n` nodes (a random Prüfer sequence).
 pub fn random_labeled_tree(n: usize, seed: u64) -> Result<Snapshot> {
     if n <= 2 {

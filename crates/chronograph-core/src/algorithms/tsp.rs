@@ -1,0 +1,685 @@
+//! Traveling salesman tours, Hamiltonian paths and cycles, and tournaments.
+//!
+//! [`traveling_salesman_problem`] solves the problem on the metric closure of the chosen nodes
+//! (shortest-path distances), then expands the tour into graph paths, as NetworkX does; the
+//! methods are Christofides' 3/2-approximation (undirected), nearest-neighbor greedy, 2-opt and
+//! node relocation local search, seeded simulated annealing and threshold accepting, and the
+//! exact Held–Karp dynamic program. [`christofides`] and [`greedy_tsp`] run directly on a
+//! complete graph's edge weights.
+
+use std::sync::Arc;
+
+use super::frozen::Frozen;
+use super::rng::Rng;
+use super::search::{INF, search};
+use super::{Path, new_snapshot, not_connected, require_directed, require_undirected, to_ids};
+use crate::error::{Error, Result};
+use crate::graph::Snapshot;
+
+/// Total weight of a path given as node IDs (edges counted 1 unless `weighted`);
+/// `EdgeNotFound` if two consecutive nodes are not adjacent.
+pub fn path_weight(snapshot: &Snapshot, path: &[&str], weighted: bool) -> Result<u128> {
+    let g = snapshot.frozen();
+    let idx = g.indexes(path)?;
+    let mut total = 0u128;
+    for pair in idx.windows(2) {
+        let w = g.weight(pair[0], pair[1]).ok_or_else(|| {
+            Error::EdgeNotFound(g.ids[pair[0]].to_string(), g.ids[pair[1]].to_string())
+        })?;
+        total += if weighted { u128::from(w) } else { 1 };
+    }
+    Ok(total)
+}
+
+/// TSP method of [`traveling_salesman_problem`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TspMethod {
+    /// Christofides' algorithm (undirected graphs; a 3/2-approximation on metric distances).
+    Christofides,
+    /// Nearest neighbor from the source.
+    Greedy,
+    /// Nearest neighbor improved by 2-opt moves and node relocations until no move helps.
+    TwoOpt,
+    /// Seeded simulated annealing from the greedy tour (NetworkX's parameters).
+    SimulatedAnnealing,
+    /// Seeded threshold accepting from the greedy tour (NetworkX's parameters).
+    ThresholdAccepting,
+    /// Held–Karp dynamic programming: optimal, at most 16 nodes.
+    Exact,
+}
+
+impl TspMethod {
+    /// Parses a method name (`"christofides"`, `"greedy"`, `"two_opt"`,
+    /// `"simulated_annealing"`, `"threshold_accepting"` or `"exact"`).
+    pub fn parse(name: &str) -> Result<TspMethod> {
+        Ok(match name {
+            "christofides" => TspMethod::Christofides,
+            "greedy" => TspMethod::Greedy,
+            "two_opt" => TspMethod::TwoOpt,
+            "simulated_annealing" => TspMethod::SimulatedAnnealing,
+            "threshold_accepting" => TspMethod::ThresholdAccepting,
+            "exact" => TspMethod::Exact,
+            other => {
+                return Err(Error::InvalidArgument(format!(
+                    "unknown TSP method {other:?} (expected christofides, greedy, two_opt, \
+                     simulated_annealing, threshold_accepting or exact)"
+                )));
+            }
+        })
+    }
+}
+
+/// A dense distance matrix (row-major); `d(i, j)` is the cost of going from `i` to `j`.
+struct Dist {
+    k: usize,
+    d: Vec<u128>,
+}
+
+impl Dist {
+    fn at(&self, i: usize, j: usize) -> u128 {
+        self.d[i * self.k + j]
+    }
+
+    fn tour_cost(&self, tour: &[usize]) -> u128 {
+        tour.windows(2).map(|p| self.at(p[0], p[1])).sum()
+    }
+}
+
+/// Nearest neighbor tour from `start`, closed (`start` repeated at the end); ties to the
+/// smallest index.
+fn greedy(dist: &Dist, start: usize) -> Vec<usize> {
+    let k = dist.k;
+    let mut seen = vec![false; k];
+    let mut tour = vec![start];
+    seen[start] = true;
+    let mut cur = start;
+    for _ in 1..k {
+        let next = (0..k)
+            .filter(|&x| !seen[x])
+            .min_by_key(|&x| (dist.at(cur, x), x))
+            .expect("an unvisited node remains");
+        seen[next] = true;
+        tour.push(next);
+        cur = next;
+    }
+    tour.push(start);
+    tour
+}
+
+/// Christofides on a symmetric distance matrix: minimum spanning tree (Prim, ties to the
+/// smallest index), minimum-weight perfect matching of its odd-degree nodes (blossom), an
+/// Eulerian circuit of their union from `start`, then shortcutting.
+fn christofides_tour(dist: &Dist, start: usize) -> Result<Vec<usize>> {
+    let k = dist.k;
+    let mut in_tree = vec![false; k];
+    let mut best = vec![(INF, usize::MAX); k];
+    let mut edges: Vec<(usize, usize)> = Vec::new();
+    best[start] = (0, usize::MAX);
+    for _ in 0..k {
+        let u = (0..k)
+            .filter(|&x| !in_tree[x])
+            .min_by_key(|&x| (best[x].0, x))
+            .expect("a node outside the tree remains");
+        in_tree[u] = true;
+        if best[u].1 != usize::MAX {
+            edges.push((best[u].1, u));
+        }
+        for x in 0..k {
+            if !in_tree[x] && dist.at(u, x) < best[x].0 {
+                best[x] = (dist.at(u, x), u);
+            }
+        }
+    }
+    let mut degree = vec![0usize; k];
+    for &(a, b) in &edges {
+        degree[a] += 1;
+        degree[b] += 1;
+    }
+    let odd: Vec<usize> = (0..k).filter(|&v| degree[v] % 2 == 1).collect();
+    if !odd.is_empty() {
+        let names: Vec<Arc<str>> = odd.iter().map(|v| Arc::from(format!("{v:020}"))).collect();
+        let mut wedges = Vec::new();
+        for (i, &a) in odd.iter().enumerate() {
+            for (j, &b) in odd.iter().enumerate().skip(i + 1) {
+                let w = u64::try_from(dist.at(a, b)).map_err(|_| {
+                    Error::InvalidArgument("distances exceed the matching's weight range".into())
+                })?;
+                wedges.push((names[i].clone(), names[j].clone(), w));
+            }
+        }
+        let sub = new_snapshot(false, &names, &wedges, "christofides matching")?;
+        for (a, b) in super::matching::min_weight_matching(&sub, true)? {
+            let a: usize = a.parse().expect("matching node names are numbers");
+            let b: usize = b.parse().expect("matching node names are numbers");
+            edges.push((a, b));
+        }
+    }
+    // Hierholzer on the multigraph, iterative.
+    let mut adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); k];
+    for (e, &(a, b)) in edges.iter().enumerate() {
+        adj[a].push((b, e));
+        adj[b].push((a, e));
+    }
+    let mut used = vec![false; edges.len()];
+    let mut pos = vec![0usize; k];
+    let mut stack = vec![start];
+    let mut circuit = Vec::new();
+    while let Some(&v) = stack.last() {
+        while pos[v] < adj[v].len() && used[adj[v][pos[v]].1] {
+            pos[v] += 1;
+        }
+        if pos[v] == adj[v].len() {
+            circuit.push(v);
+            stack.pop();
+        } else {
+            let (u, e) = adj[v][pos[v]];
+            used[e] = true;
+            stack.push(u);
+        }
+    }
+    circuit.reverse();
+    let mut seen = vec![false; k];
+    let mut tour = Vec::with_capacity(k + 1);
+    for v in circuit {
+        if !seen[v] {
+            seen[v] = true;
+            tour.push(v);
+        }
+    }
+    tour.push(tour[0]);
+    Ok(tour)
+}
+
+/// Local search from a closed tour: first-improvement 2-opt (reversing a stretch of the tour)
+/// and relocation of a single node, until no move lowers the cost. Moves are priced in `O(1)`
+/// with prefix sums of the forward and backward leg costs, so asymmetric distances are handled
+/// exactly.
+fn local_search(dist: &Dist, mut tour: Vec<usize>) -> Vec<usize> {
+    let k = dist.k;
+    if k < 4 {
+        return tour;
+    }
+    let d = |a: usize, b: usize| dist.at(a, b) as i128;
+    loop {
+        // fwd[p]: cost of legs 0..p; bwd[p]: the same legs walked backwards.
+        let mut fwd = vec![0i128; k + 1];
+        let mut bwd = vec![0i128; k + 1];
+        for q in 0..k {
+            fwd[q + 1] = fwd[q] + d(tour[q], tour[q + 1]);
+            bwd[q + 1] = bwd[q] + d(tour[q + 1], tour[q]);
+        }
+        let mut applied = false;
+        'scan: for i in 1..k {
+            for j in i + 1..k {
+                // Reverse positions i..=j (the closed tour keeps positions 0 and k fixed).
+                let old = d(tour[i - 1], tour[i]) + (fwd[j] - fwd[i]) + d(tour[j], tour[j + 1]);
+                let new = d(tour[i - 1], tour[j]) + (bwd[j] - bwd[i]) + d(tour[i], tour[j + 1]);
+                if new < old {
+                    tour[i..=j].reverse();
+                    applied = true;
+                    break 'scan;
+                }
+            }
+            let x = tour[i];
+            let removal = d(tour[i - 1], tour[i + 1]) - d(tour[i - 1], x) - d(x, tour[i + 1]);
+            for p in 0..k {
+                if p == i - 1 || p == i {
+                    continue;
+                }
+                let (a, b) = (tour[p], tour[p + 1]);
+                if removal + d(a, x) + d(x, b) - d(a, b) < 0 {
+                    tour.remove(i);
+                    let at = if p < i { p + 1 } else { p };
+                    tour.insert(at, x);
+                    applied = true;
+                    break 'scan;
+                }
+            }
+        }
+        if !applied {
+            return tour;
+        }
+    }
+}
+
+/// A random 1-1 move (swap two inner positions) of a closed tour.
+fn swap_move(tour: &mut [usize], rng: &mut Rng) {
+    let inner = tour.len() - 2;
+    let a = 1 + rng.below(inner as u64) as usize;
+    let mut b = 1 + rng.below(inner as u64 - 1) as usize;
+    if b >= a {
+        b += 1;
+    }
+    tour.swap(a, b);
+}
+
+/// Simulated annealing (NetworkX's `simulated_annealing_tsp` defaults: temperature 100 cooled by
+/// 1% per round, at most 10 rounds without improvement of 100 moves each), from `tour`.
+fn annealing(dist: &Dist, mut tour: Vec<usize>, rng: &mut Rng) -> Vec<usize> {
+    if dist.k < 3 {
+        return tour;
+    }
+    let (mut temp, alpha, max_rounds, inner) = (100.0f64, 0.01, 10, 100);
+    let mut cost = dist.tour_cost(&tour);
+    let (mut best, mut best_cost) = (tour.clone(), cost);
+    let mut count = 0;
+    while count <= max_rounds && temp > 0.0 {
+        count += 1;
+        for _ in 0..inner {
+            let mut candidate = tour.clone();
+            swap_move(&mut candidate, rng);
+            let c = dist.tour_cost(&candidate);
+            let accept = c <= cost || (-((c - cost) as f64) / temp).exp() >= rng.unit();
+            if accept {
+                tour = candidate;
+                cost = c;
+                if cost < best_cost {
+                    count = 0;
+                    best = tour.clone();
+                    best_cost = cost;
+                }
+            }
+        }
+        temp -= temp * alpha;
+    }
+    best
+}
+
+/// Threshold accepting (NetworkX's `threshold_accepting_tsp` defaults: threshold 1 lowered by
+/// 10% after a round with an accepted move, at most 10 rounds without improvement of 100
+/// moves each), from `tour`.
+fn threshold_accepting(dist: &Dist, mut tour: Vec<usize>, rng: &mut Rng) -> Vec<usize> {
+    if dist.k < 3 {
+        return tour;
+    }
+    let (mut threshold, alpha, max_rounds, inner) = (1.0f64, 0.1, 10, 100);
+    let mut cost = dist.tour_cost(&tour);
+    let (mut best, mut best_cost) = (tour.clone(), cost);
+    let mut count = 0;
+    while count <= max_rounds {
+        count += 1;
+        let mut accepted = false;
+        for _ in 0..inner {
+            let mut candidate = tour.clone();
+            swap_move(&mut candidate, rng);
+            let c = dist.tour_cost(&candidate);
+            if c as f64 - cost as f64 <= threshold {
+                accepted = true;
+                tour = candidate;
+                cost = c;
+                if cost < best_cost {
+                    count = 0;
+                    best = tour.clone();
+                    best_cost = cost;
+                }
+            }
+        }
+        if accepted {
+            threshold -= threshold * alpha;
+        }
+    }
+    best
+}
+
+/// Held–Karp: an optimal closed tour from `start`, or an optimal path (any endpoints) when
+/// `!cycle`. At most 16 nodes.
+fn held_karp(dist: &Dist, start: usize, cycle: bool) -> Result<Vec<usize>> {
+    let k = dist.k;
+    if k > 16 {
+        return Err(Error::InvalidArgument(format!(
+            "the exact method supports at most 16 nodes, got {k}"
+        )));
+    }
+    let full = (1usize << k) - 1;
+    let mut dp = vec![INF; (1 << k) * k];
+    let mut from = vec![usize::MAX; (1 << k) * k];
+    if cycle {
+        dp[(1 << start) * k + start] = 0;
+    } else {
+        for v in 0..k {
+            dp[(1 << v) * k + v] = 0;
+        }
+    }
+    for mask in 1..=full {
+        for v in 0..k {
+            let cur = dp[mask * k + v];
+            if cur == INF || mask & (1 << v) == 0 {
+                continue;
+            }
+            for x in 0..k {
+                if mask & (1 << x) != 0 {
+                    continue;
+                }
+                let next = mask | (1 << x);
+                let c = cur.saturating_add(dist.at(v, x));
+                if c < dp[next * k + x] {
+                    dp[next * k + x] = c;
+                    from[next * k + x] = v;
+                }
+            }
+        }
+    }
+    let end = (0..k)
+        .filter(|&v| dp[full * k + v] != INF)
+        .min_by_key(|&v| {
+            let c = dp[full * k + v];
+            (
+                if cycle {
+                    c.saturating_add(dist.at(v, start))
+                } else {
+                    c
+                },
+                v,
+            )
+        })
+        .ok_or_else(|| Error::InvalidArgument("no tour exists".into()))?;
+    let mut path = vec![end];
+    let (mut mask, mut v) = (full, end);
+    while from[mask * k + v] != usize::MAX {
+        let u = from[mask * k + v];
+        mask &= !(1 << v);
+        v = u;
+        path.push(v);
+    }
+    path.reverse();
+    if cycle {
+        path.push(path[0]);
+    }
+    Ok(path)
+}
+
+/// Solves the tour on `dist` with `method`; closed (first node repeated) unless the exact
+/// method is asked for a path.
+fn solve(
+    dist: &Dist,
+    method: TspMethod,
+    directed: bool,
+    start: usize,
+    cycle: bool,
+    seed: u64,
+) -> Result<Vec<usize>> {
+    let mut rng = Rng::new(seed);
+    Ok(match method {
+        TspMethod::Christofides => {
+            if directed {
+                return Err(Error::RequiresUndirected);
+            }
+            christofides_tour(dist, start)?
+        }
+        TspMethod::Greedy => greedy(dist, start),
+        TspMethod::TwoOpt => local_search(dist, greedy(dist, start)),
+        TspMethod::SimulatedAnnealing => annealing(dist, greedy(dist, start), &mut rng),
+        TspMethod::ThresholdAccepting => threshold_accepting(dist, greedy(dist, start), &mut rng),
+        TspMethod::Exact => held_karp(dist, start, cycle)?,
+    })
+}
+
+/// A route through `nodes` (all nodes by default) solving the traveling salesman problem on the
+/// metric closure (shortest-path distances; hops unless `weighted`), as NetworkX's
+/// `traveling_salesman_problem`: the tour over the chosen nodes is expanded into shortest
+/// paths, so the route may pass through other nodes. With `cycle`, the route returns to its
+/// first node; otherwise the heaviest leg of the tour is dropped (the exact method then
+/// optimizes the open path itself). The tour starts at the first of `nodes` in ID order.
+/// `NotConnected` if some chosen node cannot reach another. Christofides requires an
+/// undirected graph; the exact method at most 16 chosen nodes.
+pub fn traveling_salesman_problem(
+    snapshot: &Snapshot,
+    nodes: Option<&[&str]>,
+    cycle: bool,
+    method: TspMethod,
+    weighted: bool,
+    seed: u64,
+) -> Result<Path> {
+    let g = snapshot.frozen();
+    let mut chosen: Vec<usize> = match nodes {
+        Some(ids) => g.indexes(ids)?,
+        None => (0..g.n()).collect(),
+    };
+    chosen.sort_unstable();
+    chosen.dedup();
+    let k = chosen.len();
+    if k <= 1 {
+        return Ok(to_ids(&g, chosen));
+    }
+    let trees: Vec<_> = chosen
+        .iter()
+        .map(|&s| search(&g, &[s], weighted, false, None, None))
+        .collect();
+    let mut d = vec![0u128; k * k];
+    for i in 0..k {
+        for j in 0..k {
+            let x = trees[i].dist[chosen[j]];
+            if x == INF {
+                return Err(not_connected(&g));
+            }
+            d[i * k + j] = x;
+        }
+    }
+    let dist = Dist { k, d };
+    let mut tour = solve(&dist, method, g.directed, 0, cycle, seed)?;
+    if !cycle && method != TspMethod::Exact {
+        // Drop the heaviest leg (the first one on ties) and rotate.
+        let (cut, _) = tour
+            .windows(2)
+            .enumerate()
+            .map(|(i, p)| (i, dist.at(p[0], p[1])))
+            .fold((0, None::<u128>), |acc, (i, c)| match acc.1 {
+                Some(b) if c <= b => acc,
+                _ => (i, Some(c)),
+            });
+        let mut open: Vec<usize> = tour[cut + 1..tour.len() - 1].to_vec();
+        open.extend_from_slice(&tour[..=cut]);
+        tour = open;
+    }
+    let mut route: Vec<usize> = Vec::new();
+    for leg in tour.windows(2) {
+        let (a, b) = (leg[0], leg[1]);
+        let mut piece = vec![chosen[b]];
+        let mut x = chosen[b];
+        while x != chosen[a] {
+            x = trees[a].pred[x] as usize;
+            piece.push(x);
+        }
+        piece.reverse();
+        piece.pop();
+        route.extend(piece);
+    }
+    route.push(chosen[tour[tour.len() - 1]]);
+    Ok(to_ids(&g, route))
+}
+
+/// Distance matrix of a complete graph's edge weights (`InvalidArgument` unless every pair of
+/// distinct nodes is joined, in both directions if directed; self-loops are ignored).
+fn complete_matrix(g: &Frozen, weighted: bool) -> Result<Dist> {
+    let k = g.n();
+    let mut d = vec![0u128; k * k];
+    for u in 0..k {
+        for v in 0..k {
+            if u == v {
+                continue;
+            }
+            let w = g
+                .weight(u, v)
+                .ok_or_else(|| Error::InvalidArgument("the graph must be complete".into()))?;
+            d[u * k + v] = if weighted { u128::from(w) } else { 1 };
+        }
+    }
+    Ok(Dist { k, d })
+}
+
+/// Christofides' tour of a complete undirected graph (as NetworkX's `christofides`), from the
+/// first node in ID order; closed. `InvalidArgument` unless the graph is complete.
+pub fn christofides(snapshot: &Snapshot, weighted: bool) -> Result<Path> {
+    let g = snapshot.frozen();
+    require_undirected(&g)?;
+    if g.n() <= 1 {
+        return Ok(to_ids(&g, 0..g.n()));
+    }
+    let dist = complete_matrix(&g, weighted)?;
+    Ok(to_ids(&g, christofides_tour(&dist, 0)?))
+}
+
+/// Nearest-neighbor tour of a complete graph from `source` (default: the first node in ID
+/// order), as NetworkX's `greedy_tsp` with ties broken by ID; closed. `InvalidArgument` unless
+/// the graph is complete.
+pub fn greedy_tsp(snapshot: &Snapshot, source: Option<&str>, weighted: bool) -> Result<Path> {
+    let g = snapshot.frozen();
+    let start = match source {
+        Some(id) => g.index(id)?,
+        None if g.n() == 0 => return Ok(Vec::new()),
+        None => 0,
+    };
+    if g.n() == 1 {
+        return Ok(to_ids(&g, [start]));
+    }
+    let dist = complete_matrix(&g, weighted)?;
+    Ok(to_ids(&g, greedy(&dist, start)))
+}
+
+/// Reachable end nodes for every visited set (bit `v` of `reach[mask]`: some path visiting
+/// exactly `mask` ends at `v`), starting anywhere in `starts`.
+fn hamilton_table(adj: &[u32], starts: u32) -> Vec<u32> {
+    let n = adj.len();
+    let mut reach = vec![0u32; 1 << n];
+    for v in 0..n {
+        if starts & (1 << v) != 0 {
+            reach[1 << v] = 1 << v;
+        }
+    }
+    for mask in 1..(1usize << n) {
+        let mut ends = reach[mask];
+        while ends != 0 {
+            let v = ends.trailing_zeros() as usize;
+            ends &= ends - 1;
+            let mut next = adj[v] & !(mask as u32);
+            while next != 0 {
+                let x = next.trailing_zeros() as usize;
+                next &= next - 1;
+                reach[mask | (1 << x)] |= 1 << x;
+            }
+        }
+    }
+    reach
+}
+
+fn hamilton_adj(g: &Frozen) -> Result<Vec<u32>> {
+    if g.n() > 22 {
+        return Err(Error::InvalidArgument(format!(
+            "Hamiltonian search supports at most 22 nodes, got {}",
+            g.n()
+        )));
+    }
+    Ok((0..g.n())
+        .map(|v| {
+            g.out(v)
+                .iter()
+                .filter(|&&u| u as usize != v)
+                .fold(0u32, |m, &u| m | (1 << u))
+        })
+        .collect())
+}
+
+/// Walks back from `end` through `reach`, choosing the smallest possible predecessor.
+fn hamilton_walk(adj: &[u32], reach: &[u32], mut mask: usize, mut end: usize) -> Vec<usize> {
+    let mut path = vec![end];
+    while mask.count_ones() > 1 {
+        let prev_mask = mask & !(1 << end);
+        let candidates = reach[prev_mask];
+        let prev = (0..adj.len())
+            .find(|&u| candidates & (1 << u) != 0 && adj[u] & (1 << end) != 0)
+            .expect("the table records a predecessor");
+        path.push(prev);
+        mask = prev_mask;
+        end = prev;
+    }
+    path.reverse();
+    path
+}
+
+/// A Hamiltonian path (visiting every node once, following arc directions if directed), or
+/// `None`. Exact dynamic programming over node subsets, `O(2^n n)` word operations and `4 * 2^n`
+/// bytes; at most 22 nodes. Deterministic (smallest possible last node, then smallest
+/// predecessors).
+pub fn hamiltonian_path(snapshot: &Snapshot) -> Result<Option<Path>> {
+    let g = snapshot.frozen();
+    let adj = hamilton_adj(&g)?;
+    let n = g.n();
+    if n == 0 {
+        return Ok(Some(Vec::new()));
+    }
+    let reach = hamilton_table(&adj, (1u32 << n) - 1);
+    let full = (1usize << n) - 1;
+    let ends = reach[full];
+    if ends == 0 {
+        return Ok(None);
+    }
+    let end = ends.trailing_zeros() as usize;
+    Ok(Some(to_ids(&g, hamilton_walk(&adj, &reach, full, end))))
+}
+
+/// A Hamiltonian cycle as a closed path (first node repeated, starting at the first node in ID
+/// order), or `None`. A single node needs a self-loop; two nodes of an undirected graph never
+/// form a cycle. Exact dynamic programming; at most 22 nodes.
+pub fn hamiltonian_cycle(snapshot: &Snapshot) -> Result<Option<Path>> {
+    let g = snapshot.frozen();
+    let adj = hamilton_adj(&g)?;
+    let n = g.n();
+    match n {
+        0 => return Ok(None),
+        1 => return Ok(g.has_self_loop(0).then(|| to_ids(&g, [0, 0]))),
+        2 if !g.directed => return Ok(None),
+        _ => {}
+    }
+    let reach = hamilton_table(&adj, 1);
+    let full = (1usize << n) - 1;
+    let closing = (0..n).find(|&v| reach[full] & (1 << v) != 0 && adj[v] & 1 != 0);
+    Ok(closing.map(|end| {
+        let mut path = hamilton_walk(&adj, &reach, full, end);
+        path.push(0);
+        to_ids(&g, path)
+    }))
+}
+
+/// Whether a directed graph is a tournament: exactly one arc between every pair of distinct
+/// nodes and no self-loops.
+pub fn is_tournament(snapshot: &Snapshot) -> Result<bool> {
+    let g = snapshot.frozen();
+    require_directed(&g)?;
+    let n = g.n();
+    if (0..n).any(|v| g.has_self_loop(v)) || g.edges != n * n.saturating_sub(1) / 2 {
+        return Ok(false);
+    }
+    Ok((0..n).all(|u| (u + 1..n).all(|v| g.has_edge(u, v) != g.has_edge(v, u))))
+}
+
+/// A Hamiltonian path of a tournament by insertion, as NetworkX's `tournament.hamiltonian_path`
+/// but in a fixed order: nodes are inserted from the last ID to the first, each before the
+/// first path node that has no arc to it (`O(n^2)`). `InvalidArgument` unless the graph is a
+/// tournament.
+pub fn tournament_hamiltonian_path(snapshot: &Snapshot) -> Result<Path> {
+    if !is_tournament(snapshot)? {
+        return Err(Error::InvalidArgument(
+            "the graph is not a tournament".into(),
+        ));
+    }
+    let g = snapshot.frozen();
+    let n = g.n();
+    let mut path: Vec<usize> = Vec::with_capacity(n);
+    for v in (0..n).rev() {
+        let at = path
+            .iter()
+            .position(|&u| !g.has_edge(u, v))
+            .unwrap_or(path.len());
+        path.insert(at, v);
+    }
+    Ok(to_ids(&g, path))
+}
+
+/// The score sequence of a directed graph: its out-degrees, sorted ascending.
+pub fn score_sequence(snapshot: &Snapshot) -> Result<Vec<usize>> {
+    let g = snapshot.frozen();
+    require_directed(&g)?;
+    let mut scores: Vec<usize> = (0..g.n()).map(|v| g.out(v).len()).collect();
+    scores.sort_unstable();
+    Ok(scores)
+}

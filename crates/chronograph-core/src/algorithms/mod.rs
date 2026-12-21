@@ -58,6 +58,8 @@ pub(crate) mod search;
 
 mod bipartite;
 mod centrality;
+mod chordal;
+mod classification;
 mod cliques;
 mod clustering;
 mod cohesive;
@@ -69,21 +71,31 @@ mod cuts;
 mod cycles;
 mod dag;
 mod distance;
+mod feedback;
 mod flows;
 pub mod generators;
 mod hashing;
 mod isomorphism;
+mod leiden;
 mod links;
 mod matching;
+mod misc;
 mod operators;
 mod paths;
+mod polynomials;
+mod social;
 mod spectral;
 mod stats;
+mod swaps;
 mod traversal;
 mod trees;
+mod tsp;
+mod walks;
 
 pub use bipartite::*;
 pub use centrality::*;
+pub use chordal::*;
+pub use classification::*;
 pub use cliques::{clique_number, find_cliques, max_clique, node_clique_number};
 pub use clustering::{
     average_clustering, average_degree_connectivity, average_neighbor_degree, clustering,
@@ -98,20 +110,28 @@ pub use cuts::*;
 pub use cycles::*;
 pub use dag::*;
 pub use distance::*;
+pub use feedback::*;
 pub use flows::{
     edge_connectivity, gomory_hu_tree, maximum_flow, maximum_flow_value, min_cost_flow,
     minimum_cut, minimum_edge_cut, minimum_node_cut, node_connectivity, stoer_wagner,
 };
 pub use hashing::{weisfeiler_lehman_graph_hash, weisfeiler_lehman_subgraph_hashes};
 pub use isomorphism::*;
+pub use leiden::*;
 pub use links::*;
 pub use matching::*;
+pub use misc::*;
 pub use operators::*;
 pub use paths::*;
+pub use polynomials::*;
+pub use social::*;
 pub use spectral::*;
 pub use stats::*;
+pub use swaps::*;
 pub use traversal::*;
 pub use trees::*;
+pub use tsp::*;
+pub use walks::*;
 
 use frozen::Frozen;
 

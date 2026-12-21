@@ -1,7 +1,7 @@
 """Type stubs for the native extension ``chronograph._native``."""
 
-from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping
-from typing import Literal, Self, TypedDict, final, overload
+from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
+from typing import Literal, Self, TypedDict, TypeVar, final, overload
 
 from typing_extensions import Buffer
 
@@ -33,6 +33,7 @@ __all__ = [
     "all_topological_sorts",
     "ancestors",
     "approximate_dominating_set",
+    "approximate_personalized_pagerank",
     "approximate_vertex_cover",
     "articulation_points",
     "astar_path",
@@ -69,7 +70,11 @@ __all__ = [
     "cartesian_product",
     "caveman_graph",
     "center",
+    "chordal_graph_cliques",
+    "chordal_graph_treewidth",
+    "christofides",
     "chromatic_number",
+    "chromatic_polynomial",
     "circulant_graph",
     "circular_ladder_graph",
     "clique_number",
@@ -79,16 +84,20 @@ __all__ = [
     "common_neighbor_centrality",
     "common_neighbors",
     "communicability",
+    "communicability_betweenness_centrality",
     "complement",
     "complete_bipartite_graph",
     "complete_graph",
     "complete_multipartite_graph",
+    "complete_to_chordal_graph",
     "compose",
     "condensation",
     "conductance",
     "connected_caveman_graph",
     "connected_components",
+    "connected_double_edge_swap",
     "connectivity",
+    "constraint",
     "contracted_nodes",
     "core_number",
     "core_numbers",
@@ -115,16 +124,20 @@ __all__ = [
     "diff_by_content",
     "diff_since_common_ancestor",
     "difference",
+    "directed_edge_swap",
     "disjoint_union",
     "dominating_set",
     "dominator_tree",
+    "double_edge_swap",
     "eccentricity",
     "edge_betweenness_centrality",
     "edge_boundary",
     "edge_connectivity",
     "edge_expansion",
     "edge_subgraph",
+    "effective_diameter",
     "effective_graph_resistance",
+    "effective_size",
     "efficiency",
     "ego_graph",
     "eigenvector_centrality",
@@ -133,6 +146,7 @@ __all__ = [
     "eulerian_circuit",
     "eulerian_path",
     "fast_label_propagation_communities",
+    "feedback_arc_set",
     "fiedler_vector",
     "find_cliques",
     "find_cycle",
@@ -150,8 +164,12 @@ __all__ = [
     "gomory_hu_tree",
     "greedy_color",
     "greedy_modularity_communities",
+    "greedy_tsp",
     "grid_2d_graph",
+    "hamiltonian_cycle",
+    "hamiltonian_path",
     "harmonic_centrality",
+    "harmonic_function",
     "has_eulerian_path",
     "has_path",
     "havel_hakimi_graph",
@@ -166,6 +184,7 @@ __all__ = [
     "is_bipartite",
     "is_bipartite_node_set",
     "is_branching",
+    "is_chordal",
     "is_complete",
     "is_connected",
     "is_d_separator",
@@ -191,6 +210,7 @@ __all__ = [
     "is_simple_path",
     "is_strongly_connected",
     "is_subgraph_isomorphic",
+    "is_tournament",
     "is_tree",
     "is_vertex_cover",
     "is_weakly_connected",
@@ -213,14 +233,21 @@ __all__ = [
     "ladder_graph",
     "laplacian_centrality",
     "laplacian_spectrum",
+    "lattice_reference",
+    "leiden_communities",
     "lexicographic_product",
     "line_graph",
+    "linear_sum_assignment",
+    "local_and_global_consistency",
+    "local_constraint",
     "local_efficiency",
     "lollipop_graph",
     "louvain_communities",
     "lowest_common_ancestor",
+    "markov_blanket",
     "max_clique",
     "max_flow",
+    "max_weight_clique",
     "max_weight_matching",
     "maximal_independent_set",
     "maximal_matching",
@@ -246,7 +273,9 @@ __all__ = [
     "mixing_expansion",
     "modularity",
     "multi_source_shortest_path_length",
+    "neighborhood_function",
     "newman_watts_strogatz_graph",
+    "node2vec_walks",
     "node_boundary",
     "node_clique_number",
     "node_connected_component",
@@ -263,13 +292,17 @@ __all__ = [
     "number_strongly_connected_components",
     "number_weakly_connected_components",
     "numeric_assortativity_coefficient",
+    "omega",
     "onion_layers",
     "optimal_coloring",
     "out_degree_centrality",
     "overall_reciprocity",
+    "pagerank_nibble",
     "partition_quality",
     "path_graph",
+    "path_weight",
     "periphery",
+    "personalized_pagerank",
     "petersen_graph",
     "planted_partition_graph",
     "power",
@@ -279,15 +312,20 @@ __all__ = [
     "radius",
     "random_geometric_graph",
     "random_labeled_tree",
+    "random_reference",
     "random_regular_graph",
+    "random_tournament",
+    "random_walks",
     "reciprocity",
     "relabel_nodes",
     "resistance_distance",
     "resource_allocation_index",
     "reverse",
     "rich_club_coefficient",
+    "score_sequence",
     "shortest_path",
     "shortest_path_length",
+    "sigma",
     "simple_cycles",
     "simrank_similarity",
     "single_source_shortest_path",
@@ -306,18 +344,26 @@ __all__ = [
     "subgraph",
     "subgraph_centrality",
     "subgraph_isomorphisms",
+    "sweep_cut",
     "symmetric_difference",
     "tensor_product",
     "to_directed",
     "to_undirected",
     "topological_generations",
     "topological_sort",
+    "tournament_hamiltonian_path",
     "transitive_closure",
     "transitive_reduction",
     "transitivity",
+    "traveling_salesman_problem",
+    "treewidth_exact",
+    "treewidth_min_degree",
+    "treewidth_min_fill_in",
+    "triadic_census",
     "triangles",
     "truss_numbers",
     "turan_graph",
+    "tutte_polynomial",
     "union",
     "volume",
     "voronoi_cells",
@@ -718,6 +764,8 @@ def _label_propagation(snapshot: Snapshot, max_iterations: int) -> tuple[list[tu
 def _snapshot_from_bytes(data: Buffer) -> Snapshot: ...
 
 # Algorithm library (re-exported by chronograph.algorithms).
+
+_L = TypeVar("_L", bound=Hashable)
 
 Path = list[str]
 Edge = tuple[str, str]
@@ -1239,6 +1287,144 @@ def contracted_nodes(snapshot: Snapshot, u: str, v: str, *, self_loops: bool = T
 def quotient_graph(snapshot: Snapshot, partition: Iterable[Iterable[str]], *, weighted: bool = False) -> Snapshot: ...
 def relabel_nodes(snapshot: Snapshot, mapping: Mapping[str, str] | Callable[[str], str]) -> Snapshot: ...
 
+# Social network measures
+def triadic_census(snapshot: Snapshot) -> dict[str, int]: ...
+def local_constraint(snapshot: Snapshot, u: str, v: str, *, weighted: bool = False) -> float: ...
+def constraint(
+    snapshot: Snapshot, nodes: Iterable[str] | None = None, *, weighted: bool = False
+) -> dict[str, float]: ...
+def effective_size(
+    snapshot: Snapshot, nodes: Iterable[str] | None = None, *, weighted: bool = False
+) -> dict[str, float]: ...
+
+# Node classification
+def harmonic_function(
+    snapshot: Snapshot, labels: Mapping[str, _L], *, max_iter: int = 30, weighted: bool = False
+) -> dict[str, _L]: ...
+def local_and_global_consistency(
+    snapshot: Snapshot, labels: Mapping[str, _L], *, alpha: float = 0.99, max_iter: int = 30, weighted: bool = False
+) -> dict[str, _L]: ...
+
+# Walks
+def personalized_pagerank(
+    snapshot: Snapshot,
+    personalization: Mapping[str, float] | None = None,
+    *,
+    alpha: float = 0.85,
+    max_iter: int = 100,
+    tol: float = 1e-06,
+    nstart: Mapping[str, float] | None = None,
+    dangling: Mapping[str, float] | None = None,
+    weighted: bool = False,
+) -> dict[str, float]: ...
+def random_walks(
+    snapshot: Snapshot,
+    walk_length: int,
+    *,
+    walks_per_node: int = 1,
+    seed: int = 0,
+    weighted: bool = False,
+    start: Iterable[str] | None = None,
+) -> list[list[str]]: ...
+def node2vec_walks(
+    snapshot: Snapshot,
+    walk_length: int,
+    *,
+    walks_per_node: int = 1,
+    p: float = 1.0,
+    q: float = 1.0,
+    seed: int = 0,
+    weighted: bool = False,
+    start: Iterable[str] | None = None,
+) -> list[list[str]]: ...
+def approximate_personalized_pagerank(
+    snapshot: Snapshot,
+    seeds: str | Iterable[str],
+    *,
+    alpha: float = 0.15,
+    epsilon: float = 0.0001,
+    weighted: bool = False,
+) -> dict[str, float]: ...
+def sweep_cut(
+    snapshot: Snapshot, scores: Mapping[str, float], *, weighted: bool = False
+) -> tuple[float, list[str]]: ...
+def pagerank_nibble(
+    snapshot: Snapshot,
+    seeds: str | Iterable[str],
+    *,
+    alpha: float = 0.15,
+    epsilon: float = 0.0001,
+    weighted: bool = False,
+) -> tuple[float, list[str]]: ...
+
+# Chordal graphs and tree decompositions
+TreeDecomposition = tuple[int, list[list[str]], list[tuple[int, int]]]
+
+def is_chordal(snapshot: Snapshot) -> bool: ...
+def chordal_graph_cliques(snapshot: Snapshot) -> Groups: ...
+def chordal_graph_treewidth(snapshot: Snapshot) -> int: ...
+def complete_to_chordal_graph(snapshot: Snapshot) -> tuple[Snapshot, dict[str, int]]: ...
+def treewidth_min_degree(snapshot: Snapshot) -> TreeDecomposition: ...
+def treewidth_min_fill_in(snapshot: Snapshot) -> TreeDecomposition: ...
+def treewidth_exact(snapshot: Snapshot) -> TreeDecomposition: ...
+
+# Traveling salesman, Hamiltonian paths and tournaments
+TspMethod = Literal["christofides", "greedy", "two_opt", "simulated_annealing", "threshold_accepting", "exact"]
+
+def path_weight(snapshot: Snapshot, path: Iterable[str], *, weighted: bool = True) -> int: ...
+def traveling_salesman_problem(
+    snapshot: Snapshot,
+    nodes: Iterable[str] | None = None,
+    *,
+    cycle: bool = True,
+    method: TspMethod | None = None,
+    weighted: bool = True,
+    seed: int = 0,
+) -> list[str]: ...
+def christofides(snapshot: Snapshot, *, weighted: bool = True) -> list[str]: ...
+def greedy_tsp(snapshot: Snapshot, source: str | None = None, *, weighted: bool = True) -> list[str]: ...
+def hamiltonian_path(snapshot: Snapshot) -> list[str] | None: ...
+def hamiltonian_cycle(snapshot: Snapshot) -> list[str] | None: ...
+def is_tournament(snapshot: Snapshot) -> bool: ...
+def tournament_hamiltonian_path(snapshot: Snapshot) -> list[str]: ...
+def score_sequence(snapshot: Snapshot) -> list[int]: ...
+
+# Feedback arc sets, swaps and small-world measures
+def feedback_arc_set(snapshot: Snapshot, *, weighted: bool = False, exact: bool = False) -> list[Edge]: ...
+def double_edge_swap(snapshot: Snapshot, nswap: int = 1, *, max_tries: int = 100, seed: int = 0) -> Snapshot: ...
+def connected_double_edge_swap(snapshot: Snapshot, nswap: int = 1, *, seed: int = 0) -> tuple[Snapshot, int]: ...
+def directed_edge_swap(snapshot: Snapshot, *, nswap: int = 1, max_tries: int = 100, seed: int = 0) -> Snapshot: ...
+def random_reference(snapshot: Snapshot, *, niter: int = 1, connectivity: bool = True, seed: int = 0) -> Snapshot: ...
+def lattice_reference(snapshot: Snapshot, *, niter: int = 5, connectivity: bool = True, seed: int = 0) -> Snapshot: ...
+def sigma(snapshot: Snapshot, *, niter: int = 100, nrand: int = 10, seed: int = 0) -> float: ...
+def omega(snapshot: Snapshot, *, niter: int = 5, nrand: int = 10, seed: int = 0) -> float: ...
+
+# Polynomials and miscellaneous measures
+def tutte_polynomial(snapshot: Snapshot) -> dict[tuple[int, int], int]: ...
+def chromatic_polynomial(snapshot: Snapshot) -> list[int]: ...
+def communicability_betweenness_centrality(snapshot: Snapshot) -> dict[str, float]: ...
+def markov_blanket(snapshot: Snapshot, node: str) -> list[str]: ...
+def max_weight_clique(snapshot: Snapshot, weights: Mapping[str, int] | None = None) -> tuple[list[str], int]: ...
+def linear_sum_assignment(
+    cost: Sequence[Sequence[float]], *, maximize: bool = False
+) -> tuple[list[int], list[int]]: ...
+def neighborhood_function(
+    snapshot: Snapshot, *, exact: bool = False, log2m: int = 10, seed: int = 0, max_distance: int | None = None
+) -> list[float]: ...
+def effective_diameter(
+    snapshot: Snapshot, alpha: float = 0.9, *, exact: bool = False, log2m: int = 10, seed: int = 0
+) -> float: ...
+def leiden_communities(
+    snapshot: Snapshot,
+    *,
+    resolution: float = 1.0,
+    metric: Literal["cpm", "modularity"] = "cpm",
+    theta: float = 0.01,
+    max_level: int | None = None,
+    seed: int = 0,
+    weighted: bool = False,
+) -> Groups: ...
+
 # Generators
 def empty_graph(n: int, *, directed: bool = False) -> Snapshot: ...
 def complete_graph(n: int, *, directed: bool = False) -> Snapshot: ...
@@ -1279,5 +1465,6 @@ def stochastic_block_model(
 def planted_partition_graph(l: int, k: int, p_in: float, p_out: float, *, seed: int = 0) -> Snapshot: ...
 def random_geometric_graph(n: int, radius: float, *, seed: int = 0) -> Snapshot: ...
 def random_labeled_tree(n: int, *, seed: int = 0) -> Snapshot: ...
+def random_tournament(n: int, *, seed: int = 0) -> Snapshot: ...
 def havel_hakimi_graph(degree_sequence: Iterable[int]) -> Snapshot: ...
 def is_graphical(sequence: Iterable[int]) -> bool: ...

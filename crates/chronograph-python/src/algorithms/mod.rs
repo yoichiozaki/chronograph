@@ -14,6 +14,7 @@ use pyo3::types::{PyDict, PyList, PyString, PyTuple};
 
 use crate::{PySnapshot, check_id, extract_pair};
 
+mod advanced;
 mod basic;
 mod extra;
 mod generators;
@@ -45,7 +46,7 @@ macro_rules! scalar_to_py {
         }
     )*};
 }
-scalar_to_py!(bool, u8, u32, u64, u128, usize, i64, f64);
+scalar_to_py!(bool, u8, u32, u64, u128, usize, i64, i128, f64);
 
 impl<T: ToPy> ToPy for Vec<T> {
     fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
@@ -155,5 +156,6 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     basic::register(m)?;
     structure::register(m)?;
     extra::register(m)?;
+    advanced::register(m)?;
     generators::register(m)
 }

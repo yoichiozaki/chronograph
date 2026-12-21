@@ -1,0 +1,601 @@
+"""Oracle tests of chordal graphs, tree decompositions, traveling salesman tours, Hamiltonian
+paths and tournaments (NetworkX's pure-Python implementations and brute force)."""
+
+from __future__ import annotations
+
+import itertools
+import math
+import random
+import unittest
+from typing import TYPE_CHECKING, Any
+
+import chronograph as cg
+from _oracle import OracleCase, build, connected_pair, needs_networkx, nx, random_pair
+from chronograph import algorithms as alg
+from chronograph import generators as gen
+
+if TYPE_CHECKING:
+    from chronograph._native import TspMethod
+
+
+def nx_of(s: cg.Snapshot) -> Any:
+    g = nx.DiGraph() if s.directed else nx.Graph()
+    g.add_nodes_from(sorted(s.nodes()))
+    g.add_weighted_edges_from(sorted(s.edges()))
+    return g
+
+
+def random_chordal(seed: int, n: int, k: int) -> cg.Snapshot:
+    """A random partial k-tree made chordal: each new node joins a random clique of size <= k."""
+    rng = random.Random(seed)
+    nodes = [f"c{i:02}" for i in range(n)]
+    cliques = [nodes[: min(k, n)]]
+    edges = {(a, b) for a, b in itertools.combinations(nodes[: min(k, n)], 2)}
+    for v in nodes[k:]:
+        base = rng.choice(cliques)
+        size = rng.randint(1, len(base))
+        part = sorted(rng.sample(base, size))
+        for u in part:
+            edges.add((u, v))
+        cliques.append([*part, v])
+    s, _ = build(False, nodes, [(a, b, 1) for a, b in sorted(edges)])
+    return s
+
+
+def check_decomposition(
+    case: unittest.TestCase, s: cg.Snapshot, result: tuple[int, list[list[str]], list[tuple[int, int]]]
+) -> None:
+    width, bags, tree = result
+    case.assertEqual(width, max((len(b) for b in bags), default=0) - 1)
+    case.assertEqual(len(tree), len(bags) - 1)
+    seen = {0}
+    adjacency: dict[int, set[int]] = {i: set() for i in range(len(bags))}
+    for a, b in tree:
+        adjacency[a].add(b)
+        adjacency[b].add(a)
+    stack = [0]
+    while stack:
+        x = stack.pop()
+        for y in adjacency[x] - seen:
+            seen.add(y)
+            stack.append(y)
+    case.assertEqual(len(seen), len(bags))
+    for v in s.nodes():
+        holding = {i for i, bag in enumerate(bags) if v in bag}
+        case.assertTrue(holding, v)
+        start = min(holding)
+        reach = {start}
+        stack = [start]
+        while stack:
+            x = stack.pop()
+            for y in adjacency[x] & holding:
+                if y not in reach:
+                    reach.add(y)
+                    stack.append(y)
+        case.assertEqual(reach, holding, v)
+    for u, v, _ in s.edges():
+        if u != v:
+            case.assertTrue(any(u in bag and v in bag for bag in bags), (u, v))
+
+
+def brute_treewidth(s: cg.Snapshot) -> int:
+    nodes = sorted(s.nodes())
+    if not nodes:
+        return -1
+    best = len(nodes) - 1
+    for order in itertools.permutations(nodes):
+        adj = {v: {u for u, _ in s.neighbors(v) if u != v} for v in nodes}
+        width = 0
+        for v in order:
+            nbrs = adj.pop(v)
+            width = max(width, len(nbrs))
+            for a in nbrs:
+                adj[a] |= nbrs - {a}
+                adj[a].discard(v)
+            if width >= best:
+                break
+        best = min(best, width)
+    return best
+
+
+@needs_networkx
+class ChordalTests(OracleCase):
+    def test_chordality_matches_networkx(self) -> None:
+        for seed in range(30):
+            s, g = random_pair(seed, 9, 8 + seed % 12, directed=False)
+            self.assertEqual(alg.is_chordal(s), nx.is_chordal(g), seed)
+        for seed in range(8):
+            s = random_chordal(seed, 20, 4)
+            g = nx_of(s)
+            self.assertTrue(alg.is_chordal(s))
+            got = alg.chordal_graph_cliques(s)
+            self.assertEqual(got, sorted(sorted(c) for c in nx.chordal_graph_cliques(g)))
+            self.assertEqual(alg.chordal_graph_treewidth(s), nx.chordal_graph_treewidth(g))
+        self.assertFalse(alg.is_chordal(gen.cycle_graph(5)))
+        self.assertTrue(alg.is_chordal(gen.complete_graph(6)))
+        with self.assertRaises(cg.InvalidValueError):
+            alg.chordal_graph_cliques(gen.cycle_graph(4))
+        with self.assertRaises(cg.GraphKindError):
+            alg.is_chordal(gen.cycle_graph(4, directed=True))
+        self.assertEqual(alg.chordal_graph_treewidth(gen.empty_graph(0)), -1)
+
+    def test_minimal_triangulation_matches_networkx(self) -> None:
+        for seed in range(15):
+            s, g = random_pair(seed, 10, 14, directed=False)
+            h, alpha = alg.complete_to_chordal_graph(s)
+            self.assertTrue(alg.is_chordal(h))
+            self.assertEqual(sorted(h.nodes()), sorted(s.nodes()))
+            want_h, want_alpha = nx.complete_to_chordal_graph(g)
+            self.assertEqual(
+                {tuple(sorted((u, v))) for u, v, _ in h.edges()}, {tuple(sorted(e)) for e in want_h.edges()}
+            )
+            if not nx.is_chordal(g):
+                self.assertEqual(alpha, want_alpha)
+            self.assertEqual(sorted(alpha.values()), list(range(1, s.node_count + 1)))
+
+    def test_tree_decompositions(self) -> None:
+        for seed in range(12):
+            s, g = random_pair(seed, 11, 18, directed=False)
+            fill = alg.treewidth_min_fill_in(s)
+            check_decomposition(self, s, fill)
+            width, decomp = nx.approximation.treewidth_min_fill_in(g)
+            self.assertEqual(fill[0], width)
+            self.assertEqual(
+                {frozenset((frozenset(fill[1][a]), frozenset(fill[1][b]))) for a, b in fill[2]},
+                {frozenset(e) for e in decomp.edges()},
+            )
+            degree = alg.treewidth_min_degree(s)
+            check_decomposition(self, s, degree)
+            exact = alg.treewidth_exact(s)
+            check_decomposition(self, s, exact)
+            self.assertLessEqual(exact[0], min(fill[0], degree[0]))
+        for seed in range(6):
+            s, _ = random_pair(seed, 7, 10, directed=False)
+            self.assertEqual(alg.treewidth_exact(s)[0], brute_treewidth(s))
+        known = [
+            (gen.path_graph(8), 1),
+            (gen.cycle_graph(9), 2),
+            (gen.complete_graph(6), 5),
+            (gen.grid_2d_graph(3, 3), 3),
+            (gen.petersen_graph(), 4),
+        ]
+        for s, width in known:
+            self.assertEqual(alg.treewidth_exact(s)[0], width)
+        self.assertEqual(alg.treewidth_min_degree(gen.empty_graph(0))[0], -1)
+        with self.assertRaises(cg.InvalidValueError):
+            alg.treewidth_exact(gen.cycle_graph(21))
+
+
+def euclidean(seed: int, n: int) -> cg.Snapshot:
+    rng = random.Random(seed)
+    pts = {f"p{i:02}": (rng.random(), rng.random()) for i in range(n)}
+    g = cg.Graph(directed=False)
+    g.add_nodes(sorted(pts))
+    for a, b in itertools.combinations(sorted(pts), 2):
+        (x1, y1), (x2, y2) = pts[a], pts[b]
+        g.add_edge(a, b, 1 + int(1000 * math.hypot(x1 - x2, y1 - y2)))
+    return g.commit("points")
+
+
+def tour_cost(s: cg.Snapshot, tour: list[str]) -> int:
+    return alg.path_weight(s, tour)
+
+
+@needs_networkx
+class TspTests(OracleCase):
+    def test_exact_and_heuristics_on_complete_graphs(self) -> None:
+        for seed in range(6):
+            s = euclidean(seed, 7)
+            nodes = sorted(s.nodes())
+            optimum = min(tour_cost(s, [nodes[0], *perm, nodes[0]]) for perm in itertools.permutations(nodes[1:]))
+            exact = alg.traveling_salesman_problem(s, method="exact")
+            self.assertEqual(tour_cost(s, exact), optimum)
+            self.assertEqual(exact[0], exact[-1])
+            self.assertEqual(sorted(exact[:-1]), nodes)
+            chris = alg.christofides(s)
+            self.assertEqual(sorted(chris[:-1]), nodes)
+            self.assertLessEqual(tour_cost(s, chris), 1.5 * optimum)
+            greedy = alg.greedy_tsp(s)
+            self.assertEqual(greedy, nx.approximation.greedy_tsp(nx_of(s), source=nodes[0]))
+            for method in ("greedy", "two_opt", "simulated_annealing", "threshold_accepting", "christofides"):
+                route = alg.traveling_salesman_problem(s, method=method, seed=3)
+                self.assertEqual(sorted(route[:-1]), nodes, method)
+                self.assertGreaterEqual(tour_cost(s, route), optimum)
+                if method != "christofides":
+                    self.assertLessEqual(tour_cost(s, route), tour_cost(s, greedy), method)
+            open_path = alg.traveling_salesman_problem(s, method="exact", cycle=False)
+            best_path = min(tour_cost(s, list(p)) for p in itertools.permutations(nodes))
+            self.assertEqual(tour_cost(s, open_path), best_path)
+            two = alg.traveling_salesman_problem(s, method="two_opt", cycle=False)
+            self.assertEqual(sorted(two), nodes)
+
+    def test_routes_on_sparse_graphs(self) -> None:
+        for seed in range(6):
+            directed = seed % 2 == 1
+            s, g = connected_pair(seed, 9, 8, directed=directed)
+            chosen = sorted(s.nodes())[::2]
+            methods: list[TspMethod] = ["greedy", "two_opt", "exact"]
+            if not directed:
+                methods.append("christofides")
+            for method in methods:
+                route = alg.traveling_salesman_problem(s, chosen, method=method)
+                for a, b in itertools.pairwise(route):
+                    self.assertTrue(s.has_edge(a, b), (method, a, b))
+                self.assertEqual(route[0], route[-1])
+                self.assertTrue(set(chosen) <= set(route))
+            exact = tour_cost(s, alg.traveling_salesman_problem(s, chosen, method="exact"))
+            if not directed:
+                theirs = nx.approximation.traveling_salesman_problem(g, nodes=chosen)
+                self.assertLessEqual(exact, nx.path_weight(g, theirs, "weight"))
+            self.assertEqual(alg.path_weight(s, route), nx.path_weight(g, route, "weight"))
+            self.assertEqual(alg.path_weight(s, route, weighted=False), len(route) - 1)
+        with self.assertRaises(cg.NotConnectedError):
+            alg.traveling_salesman_problem(cg.from_edges([("a", "b")], nodes=["c"], directed=False))
+        with self.assertRaises(cg.GraphKindError):
+            alg.traveling_salesman_problem(gen.complete_graph(4, directed=True), method="christofides")
+        with self.assertRaises(cg.InvalidValueError):
+            alg.traveling_salesman_problem(gen.complete_graph(4), method="nope")  # type: ignore[arg-type]
+        with self.assertRaises(cg.InvalidValueError):
+            alg.christofides(gen.path_graph(4))
+        with self.assertRaises(cg.EdgeNotFoundError):
+            alg.path_weight(gen.path_graph(4), ["0", "2"])
+        self.assertEqual(alg.traveling_salesman_problem(gen.complete_graph(1)), ["0"])
+
+
+def brute_hamiltonian(s: cg.Snapshot, cycle: bool) -> bool:
+    nodes = sorted(s.nodes())
+    for perm in itertools.permutations(nodes):
+        seq = [*perm, perm[0]] if cycle else list(perm)
+        if all(s.has_edge(a, b) and a != b for a, b in itertools.pairwise(seq)):
+            if cycle and len(nodes) == 2 and not s.directed:
+                continue
+            return True
+    return False
+
+
+@needs_networkx
+class HamiltonTests(OracleCase):
+    def test_paths_and_cycles_match_brute_force(self) -> None:
+        for seed in range(40):
+            directed = seed % 2 == 0
+            s, _ = random_pair(seed, 6, 6 + seed % 9, directed=directed)
+            path = alg.hamiltonian_path(s)
+            cycle = alg.hamiltonian_cycle(s)
+            self.assertEqual(path is not None, brute_hamiltonian(s, False), seed)
+            self.assertEqual(cycle is not None, brute_hamiltonian(s, True), seed)
+            if path is not None:
+                self.assertEqual(sorted(path), sorted(s.nodes()))
+                for a, b in itertools.pairwise(path):
+                    self.assertTrue(s.has_edge(a, b))
+            if cycle is not None:
+                self.assertEqual(cycle[0], cycle[-1])
+                self.assertEqual(sorted(cycle[:-1]), sorted(s.nodes()))
+                for a, b in itertools.pairwise(cycle):
+                    self.assertTrue(s.has_edge(a, b))
+        self.assertIsNone(alg.hamiltonian_cycle(gen.path_graph(2)))
+        self.assertEqual(alg.hamiltonian_cycle(gen.cycle_graph(2, directed=True)), ["0", "1", "0"])
+        self.assertEqual(alg.hamiltonian_path(gen.empty_graph(0)), [])
+        with self.assertRaises(cg.InvalidValueError):
+            alg.hamiltonian_path(gen.path_graph(23))
+
+    def test_tournaments_match_networkx(self) -> None:
+        for seed in range(10):
+            t = gen.random_tournament(9, seed=seed)
+            g = nx_of(t)
+            self.assertTrue(alg.is_tournament(t))
+            self.assertTrue(nx.tournament.is_tournament(g))
+            # NetworkX's recursion picks nodes in set order on small subgraph views, so only
+            # the defining property is compared.
+            path = alg.tournament_hamiltonian_path(t)
+            self.assertEqual(sorted(path), sorted(t.nodes()))
+            for a, b in itertools.pairwise(path):
+                self.assertTrue(t.has_edge(a, b))
+            self.assertEqual(alg.score_sequence(t), nx.tournament.score_sequence(g))
+        not_tournament = cg.from_edges([("a", "b"), ("b", "a")])
+        self.assertFalse(alg.is_tournament(not_tournament))
+        with self.assertRaises(cg.InvalidValueError):
+            alg.tournament_hamiltonian_path(not_tournament)
+        with self.assertRaises(cg.GraphKindError):
+            alg.is_tournament(gen.complete_graph(3))
+
+
+def acyclic_after(s: cg.Snapshot, removed: list[tuple[str, str]]) -> bool:
+    gone = set(removed)
+    edges = [(u, v) for u, v, _ in s.edges() if (u, v) not in gone]
+    return alg.is_directed_acyclic_graph(cg.from_edges(edges, nodes=s.nodes()))
+
+
+@needs_networkx
+class FeedbackTests(OracleCase):
+    def test_exact_matches_brute_force(self) -> None:
+        for seed in range(25):
+            s, _ = random_pair(seed, 6, 6 + seed % 8, directed=True, loops=seed % 4 == 0)
+            for weighted in (False, True):
+                exact = alg.feedback_arc_set(s, weighted=weighted, exact=True)
+                heuristic = alg.feedback_arc_set(s, weighted=weighted)
+                self.assertTrue(acyclic_after(s, exact))
+                self.assertTrue(acyclic_after(s, heuristic))
+
+                def cost(arcs: list[tuple[str, str]], s: cg.Snapshot = s, weighted: bool = weighted) -> int:
+                    return sum(s.weight(u, v) if weighted else 1 for u, v in arcs)
+
+                nodes = sorted(s.nodes())
+                best = min(
+                    sum(
+                        (s.weight(u, v) if weighted else 1)
+                        for u, v, _ in s.edges()
+                        if u == v or order.index(u) > order.index(v)
+                    )
+                    for order in itertools.permutations(nodes)
+                )
+                self.assertEqual(cost(exact), best)
+                self.assertGreaterEqual(cost(heuristic), best)
+        with self.assertRaises(cg.GraphKindError):
+            alg.feedback_arc_set(gen.cycle_graph(3))
+        with self.assertRaises(cg.InvalidValueError):
+            alg.feedback_arc_set(gen.complete_graph(21, directed=True), exact=True)
+        self.assertEqual(alg.feedback_arc_set(gen.cycle_graph(4, directed=True), exact=True), [("3", "0")])
+
+
+def degrees(s: cg.Snapshot) -> dict[str, tuple[int, int]]:
+    return {v: (s.out_degree(v), s.in_degree(v)) for v in s.nodes()}
+
+
+class SwapTests(unittest.TestCase):
+    def test_double_edge_swaps_keep_degrees(self) -> None:
+        s = gen.gnm_random_graph(30, 70, seed=3)
+        swapped = alg.double_edge_swap(s, 40, max_tries=1000, seed=1)
+        self.assertEqual(degrees(swapped), degrees(s))
+        self.assertEqual(swapped.edge_count, s.edge_count)
+        self.assertNotEqual({(u, v) for u, v, _ in swapped.edges()}, {(u, v) for u, v, _ in s.edges()})
+        self.assertEqual(swapped.content_digest(), alg.double_edge_swap(s, 40, max_tries=1000, seed=1).content_digest())
+        self.assertFalse(any(u == v for u, v, _ in swapped.edges()))
+        with self.assertRaises(cg.ConvergenceError):
+            alg.double_edge_swap(gen.complete_graph(5), 1, max_tries=50)
+        with self.assertRaises(cg.InvalidValueError):
+            alg.double_edge_swap(s, 10, max_tries=5)
+        with self.assertRaises(cg.InvalidValueError):
+            alg.double_edge_swap(gen.path_graph(3), 1)
+
+    def test_connected_and_directed_swaps(self) -> None:
+        s = gen.connected_caveman_graph(5, 5)
+        swapped, kept = alg.connected_double_edge_swap(s, 60, seed=2)
+        self.assertTrue(alg.is_connected(swapped))
+        self.assertEqual(degrees(swapped), degrees(s))
+        self.assertLessEqual(kept, 60)
+        self.assertGreater(kept, 0)
+        with self.assertRaises(cg.NotConnectedError):
+            alg.connected_double_edge_swap(gen.caveman_graph(2, 4), 5)
+        d = gen.gnp_random_graph(25, 0.2, seed=4, directed=True)
+        swapped_d = alg.directed_edge_swap(d, nswap=20, max_tries=5000, seed=3)
+        self.assertEqual(degrees(swapped_d), degrees(d))
+
+    def test_reference_graphs_and_small_world_coefficients(self) -> None:
+        s = gen.watts_strogatz_graph(60, 6, 0.1, seed=2)
+        rand = alg.random_reference(s, niter=2, seed=1)
+        lattice = alg.lattice_reference(s, niter=2, seed=1)
+        for ref in (rand, lattice):
+            self.assertEqual(degrees(ref), degrees(s))
+            self.assertTrue(alg.is_connected(ref))
+        self.assertGreater(alg.average_clustering(lattice), alg.average_clustering(rand))
+        sig = alg.sigma(s, niter=2, nrand=3, seed=5)
+        self.assertGreater(sig, 1.0)
+        om = alg.omega(s, niter=2, nrand=3, seed=5)
+        self.assertLess(abs(om), 0.6)
+        random_graph = gen.gnm_random_graph(60, 180, seed=9)
+        if alg.is_connected(random_graph):
+            self.assertGreater(alg.omega(random_graph, niter=2, nrand=3, seed=5), om)
+        self.assertEqual(alg.sigma(s, niter=2, nrand=3, seed=5), sig)
+
+
+def count_colorings(s: cg.Snapshot, k: int) -> int:
+    nodes = sorted(s.nodes())
+    edges = [(u, v) for u, v, _ in s.edges()]
+    total = 0
+    for colors in itertools.product(range(k), repeat=len(nodes)):
+        c = dict(zip(nodes, colors, strict=True))
+        if all(c[u] != c[v] for u, v in edges):
+            total += 1
+    return total
+
+
+def edge_subsets(s: cg.Snapshot) -> tuple[int, int]:
+    """(number of forests, number of connected spanning subgraphs) by brute force."""
+    nodes = sorted(s.nodes())
+    edges = [(u, v) for u, v, _ in s.edges()]
+    forests = connected = 0
+    for r in range(len(edges) + 1):
+        for subset in itertools.combinations(edges, r):
+            sub = cg.from_edges(list(subset), nodes=nodes, directed=False)
+            if alg.is_forest(sub):
+                forests += 1
+            if alg.is_connected(sub):
+                connected += 1
+    return forests, connected
+
+
+@needs_networkx
+class PolynomialTests(OracleCase):
+    def test_known_tutte_polynomials(self) -> None:
+        self.assertEqual(alg.tutte_polynomial(gen.path_graph(5)), {(4, 0): 1})
+        self.assertEqual(alg.tutte_polynomial(gen.cycle_graph(4)), {(3, 0): 1, (2, 0): 1, (1, 0): 1, (0, 1): 1})
+        self.assertEqual(
+            alg.tutte_polynomial(gen.complete_graph(4)),
+            {(3, 0): 1, (2, 0): 3, (1, 0): 2, (1, 1): 4, (0, 1): 2, (0, 2): 3, (0, 3): 1},
+        )
+        self.assertEqual(alg.tutte_polynomial(cg.from_edges([("a", "a")], directed=False)), {(0, 1): 1})
+
+    def test_tutte_evaluations(self) -> None:
+        for seed in range(8):
+            s, _ = random_pair(seed, 6, 7 + seed % 3, directed=False)
+            t = alg.tutte_polynomial(s)
+
+            def at(x: int, y: int, t: dict[tuple[int, int], int] = t) -> int:
+                return sum(c * x**i * y**j for (i, j), c in t.items())
+
+            self.assertEqual(at(2, 2), 2**s.edge_count)
+            forests, connected = edge_subsets(s)
+            self.assertEqual(at(2, 1), forests)
+            if alg.is_connected(s):
+                self.assertEqual(at(1, 1), round(alg.number_of_spanning_trees(s)))
+                self.assertEqual(at(1, 2), connected)
+
+    def test_chromatic_polynomials(self) -> None:
+        def value(coeffs: list[int], k: int) -> int:
+            return sum(c * k**i for i, c in enumerate(coeffs))
+
+        self.assertEqual(alg.chromatic_polynomial(gen.complete_graph(3)), [0, 2, -3, 1])
+        self.assertEqual(alg.chromatic_polynomial(cg.from_edges([("a", "a")], directed=False)), [0])
+        for seed in range(8):
+            s, _ = random_pair(seed, 6, 6 + seed % 4, directed=False)
+            coeffs = alg.chromatic_polynomial(s)
+            for k in range(5):
+                self.assertEqual(value(coeffs, k), count_colorings(s, k), (seed, k))
+        with self.assertRaises(cg.GraphKindError):
+            alg.tutte_polynomial(gen.cycle_graph(3, directed=True))
+
+
+def communicability_betweenness_reference(s: cg.Snapshot) -> dict[str, float]:
+    """NetworkX's formula with exp(A) as a Taylor series (independent of the eigen solver)."""
+    from test_alg_extra import matrix_exp
+
+    nodes = sorted(s.nodes())
+    n = len(nodes)
+    a = [[1.0 if s.has_edge(u, v) else 0.0 for v in nodes] for u in nodes]
+    full = matrix_exp(a)
+    out = {}
+    for r in range(n):
+        cut = [[0.0 if r in (i, j) else a[i][j] for j in range(n)] for i in range(n)]
+        without = matrix_exp(cut)
+        out[nodes[r]] = sum(
+            (full[p][q] - without[p][q]) / full[p][q] for p in range(n) for q in range(n) if p != q and r not in (p, q)
+        )
+    scale = 1 / ((n - 1) ** 2 - (n - 1))
+    return {v: x * scale for v, x in out.items()}
+
+
+@needs_networkx
+class MiscTests(OracleCase):
+    def test_markov_blanket(self) -> None:
+        s = cg.from_edges([("a", "c"), ("b", "c"), ("c", "d"), ("e", "d"), ("d", "f"), ("x", "a")])
+        self.assertEqual(alg.markov_blanket(s, "c"), ["a", "b", "d", "e"])
+        self.assertEqual(alg.markov_blanket(s, "x"), ["a"])
+        with self.assertRaises(cg.GraphKindError):
+            alg.markov_blanket(gen.path_graph(3), "0")
+
+    def test_max_weight_clique_matches_networkx(self) -> None:
+        rng = random.Random(1)
+        for seed in range(10):
+            s, g = random_pair(seed, 14, 40, directed=False)
+            weights = {v: rng.randint(0, 9) for v in s.nodes()}
+            nx.set_node_attributes(g, weights, "w")
+            clique, total = alg.max_weight_clique(s, weights)
+            want_clique, want_total = nx.max_weight_clique(g, weight="w")
+            self.assertEqual(total, want_total)
+            self.assertEqual(sum(weights[v] for v in clique), total)
+            self.assertTrue(all(s.has_edge(u, v) for u, v in itertools.combinations(clique, 2)))
+            self.assertEqual(clique, sorted(want_clique))
+            unit, size = alg.max_weight_clique(s)
+            self.assertEqual(size, alg.clique_number(s))
+            self.assertEqual(len(unit), size)
+        with self.assertRaises(cg.InvalidValueError):
+            alg.max_weight_clique(gen.path_graph(3), {"0": 1})
+
+    def test_communicability_betweenness(self) -> None:
+        for s in [gen.path_graph(5), gen.krackhardt_kite_graph(), gen.star_graph(4)]:
+            self.assertClose(
+                alg.communicability_betweenness_centrality(s), communicability_betweenness_reference(s), 1e-8
+            )
+        two = cg.from_edges([("a", "b"), ("b", "c"), ("x", "y"), ("y", "z")], directed=False)
+        got = alg.communicability_betweenness_centrality(two)
+        self.assertTrue(all(math.isfinite(x) for x in got.values()))
+        self.assertGreater(got["b"], got["a"])
+
+    def test_linear_sum_assignment(self) -> None:
+        rng = random.Random(3)
+        for rows, cols in ((4, 4), (3, 5), (5, 3), (1, 4), (6, 6)):
+            cost = [[rng.randint(-5, 20) + rng.random() for _ in range(cols)] for _ in range(rows)]
+            for maximize in (False, True):
+                r, c = alg.linear_sum_assignment(cost, maximize=maximize)
+                self.assertEqual(r, sorted(r))
+                self.assertEqual(len(r), min(rows, cols))
+                self.assertEqual(len(set(c)), len(c))
+                got = sum(cost[i][j] for i, j in zip(r, c, strict=True))
+                if rows <= cols:
+                    options = (
+                        sum(cost[i][j] for i, j in enumerate(p)) for p in itertools.permutations(range(cols), rows)
+                    )
+                else:
+                    options = (
+                        sum(cost[i][j] for j, i in enumerate(p)) for p in itertools.permutations(range(rows), cols)
+                    )
+                best = max(options) if maximize else min(options)
+                self.assertAlmostEqual(got, best, places=9)
+        self.assertEqual(alg.linear_sum_assignment([]), ([], []))
+        with self.assertRaises(cg.InvalidValueError):
+            alg.linear_sum_assignment([[1.0, 2.0], [3.0]])
+        with self.assertRaises(cg.InvalidValueError):
+            alg.linear_sum_assignment([[math.inf]])
+
+    def test_neighborhood_function(self) -> None:
+        for directed in (False, True):
+            s = gen.gnp_random_graph(120, 0.03, seed=5, directed=directed)
+            dist = alg.all_pairs_shortest_path_length(s, weighted=False)
+            depth = max(d for row in dist.values() for d in row.values())
+            want = [float(sum(1 for row in dist.values() for d in row.values() if d <= t)) for t in range(depth + 1)]
+            self.assertEqual(alg.neighborhood_function(s, exact=True), want)
+            approx = alg.neighborhood_function(s, log2m=10, seed=2)
+            self.assertLessEqual(abs(len(approx) - len(want)), 2)
+            self.assertLess(abs(approx[-1] - want[-1]) / want[-1], 0.15)
+            pairs = sorted(d for row in dist.values() for d in row.values() if d > 0)
+            if pairs:
+                exact = alg.effective_diameter(s, 0.9, exact=True)
+                self.assertGreaterEqual(exact, pairs[math.ceil(0.9 * len(pairs)) - 1] - 1)
+                self.assertLessEqual(exact, pairs[math.ceil(0.9 * len(pairs)) - 1])
+                self.assertLess(abs(alg.effective_diameter(s, seed=1) - exact), 1.0)
+        self.assertEqual(alg.neighborhood_function(gen.path_graph(4), exact=True, max_distance=1), [4.0, 10.0])
+        with self.assertRaises(cg.InvalidValueError):
+            alg.neighborhood_function(gen.path_graph(3), log2m=3)
+
+
+@needs_networkx
+class LeidenTests(OracleCase):
+    def test_partitions_are_valid_and_connected(self) -> None:
+        cases = [gen.karate_club_graph(), gen.planted_partition_graph(5, 10, 0.5, 0.02, seed=1)]
+        cases += [random_pair(seed, 40, 90, directed=False)[0] for seed in range(3)]
+        for s in cases:
+            for metric in ("cpm", "modularity"):
+                for resolution in (0.05, 0.5, 1.0):
+                    parts = alg.leiden_communities(s, metric=metric, resolution=resolution, seed=3)
+                    self.assertTrue(alg.is_partition(s, parts))
+                    for part in parts:
+                        self.assertTrue(alg.is_connected(alg.subgraph(s, part)), (metric, part))
+                    self.assertEqual(parts, alg.leiden_communities(s, metric=metric, resolution=resolution, seed=3))
+
+    def test_modularity_is_competitive(self) -> None:
+        cases = [gen.karate_club_graph(), gen.planted_partition_graph(5, 10, 0.5, 0.02, seed=1)]
+        cases += [random_pair(seed, 40, 90, directed=False)[0] for seed in range(3)]
+        for s in cases:
+            g = nx_of(s)
+            ours = max(alg.modularity(s, alg.leiden_communities(s, metric="modularity", seed=x)) for x in range(5))
+            louvain = max(alg.modularity(s, alg.louvain_communities(s, seed=x)) for x in range(5))
+            theirs = max(
+                nx.community.modularity(
+                    g, nx.community.leiden_communities(g, metric="modularity", weight=None, seed=x), weight=None
+                )
+                for x in range(5)
+            )
+            self.assertGreaterEqual(ours, max(louvain, theirs) - 0.02)
+        planted = gen.planted_partition_graph(4, 12, 0.8, 0.01, seed=2)
+        self.assertEqual(len(alg.leiden_communities(planted, metric="modularity", seed=1)), 4)
+        with self.assertRaises(cg.InvalidValueError):
+            alg.leiden_communities(planted, metric="nope")  # type: ignore[arg-type]
+        with self.assertRaises(cg.InvalidValueError):
+            alg.leiden_communities(planted, theta=0.0)
+        with self.assertRaises(cg.GraphKindError):
+            alg.leiden_communities(gen.cycle_graph(3, directed=True))
+        self.assertEqual(alg.leiden_communities(gen.empty_graph(3)), [["0"], ["1"], ["2"]])
+
+
+if __name__ == "__main__":
+    unittest.main()

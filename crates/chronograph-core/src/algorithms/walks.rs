@@ -1,0 +1,449 @@
+//! Random walks and walk-based ranking: personalized PageRank (NetworkX's power iteration),
+//! uniform and weighted random walks (DeepWalk), node2vec's biased second-order walks,
+//! approximate personalized PageRank by push (Andersen, Chung and Lang), sweep cuts and
+//! PageRank-Nibble local clustering.
+
+use std::collections::VecDeque;
+
+use super::frozen::Frozen;
+use super::rng::Rng;
+use super::{
+    NodeMap, Nodes, Path, check_positive, check_probability, require_undirected, to_ids, to_map,
+};
+use crate::error::{Error, Result};
+use crate::graph::Snapshot;
+
+/// A dense probability vector from `(node, value)` pairs (missing nodes 0), normalized to sum
+/// 1; `InvalidArgument` for negative or non-finite values or a zero sum.
+fn distribution(g: &Frozen, what: &str, values: &[(&str, f64)]) -> Result<Vec<f64>> {
+    let mut x = vec![0.0; g.n()];
+    for &(node, value) in values {
+        if !(value >= 0.0 && value.is_finite()) {
+            return Err(Error::InvalidArgument(format!(
+                "{what} values must be nonnegative and finite, got {value} for {node:?}"
+            )));
+        }
+        x[g.index(node)?] += value;
+    }
+    let total: f64 = x.iter().sum();
+    if total <= 0.0 {
+        return Err(Error::InvalidArgument(format!(
+            "{what} must have a positive sum"
+        )));
+    }
+    x.iter_mut().for_each(|v| *v /= total);
+    Ok(x)
+}
+
+/// PageRank with optional personalization, start and dangling vectors, computed exactly as
+/// NetworkX's pure-Python `pagerank`: power iteration on the out-arcs (both directions of an
+/// undirected edge) with transition probabilities proportional to the edge weights (or 1),
+/// teleporting to `personalization` (uniform if `None`) with probability `1 - alpha`, and
+/// redistributing the score of nodes without out-weight by `dangling` (default:
+/// `personalization`). Stops when the L1 change is below `n * tol`; `NoConvergence` after
+/// `max_iter` iterations. `alpha` in `[0, 1]`.
+#[allow(clippy::too_many_arguments)]
+pub fn personalized_pagerank(
+    snapshot: &Snapshot,
+    personalization: Option<&[(&str, f64)]>,
+    alpha: f64,
+    max_iter: u32,
+    tol: f64,
+    nstart: Option<&[(&str, f64)]>,
+    dangling: Option<&[(&str, f64)]>,
+    weighted: bool,
+) -> Result<NodeMap<f64>> {
+    let g = snapshot.frozen();
+    check_probability("alpha", alpha)?;
+    if tol.is_nan() || tol < 0.0 {
+        return Err(Error::InvalidArgument(format!(
+            "tol must be nonnegative, got {tol}"
+        )));
+    }
+    let n = g.n();
+    if n == 0 {
+        return Ok(NodeMap::new());
+    }
+    let uniform = vec![1.0 / n as f64; n];
+    let p = match personalization {
+        Some(values) => distribution(&g, "personalization", values)?,
+        None => uniform.clone(),
+    };
+    let dangling_weights = match dangling {
+        Some(values) => distribution(&g, "dangling", values)?,
+        None => p.clone(),
+    };
+    let mut x = match nstart {
+        Some(values) => distribution(&g, "nstart", values)?,
+        None => uniform,
+    };
+    // Row-stochastic out-arcs.
+    let arcs: Vec<Vec<(usize, f64)>> = (0..n)
+        .map(|v| {
+            let w: Vec<f64> = g
+                .out_w(v)
+                .iter()
+                .map(|&w| if weighted { w as f64 } else { 1.0 })
+                .collect();
+            let total: f64 = w.iter().sum();
+            g.out(v)
+                .iter()
+                .zip(w)
+                .map(|(&u, w)| (u as usize, if total == 0.0 { 0.0 } else { w / total }))
+                .collect()
+        })
+        .collect();
+    let dangling_nodes: Vec<usize> = (0..n)
+        .filter(|&v| arcs[v].iter().map(|&(_, w)| w).sum::<f64>() == 0.0)
+        .collect();
+    for _ in 0..max_iter {
+        let last = x;
+        x = vec![0.0; n];
+        let danglesum = alpha * dangling_nodes.iter().map(|&v| last[v]).sum::<f64>();
+        for v in 0..n {
+            for &(u, w) in &arcs[v] {
+                x[u] += alpha * last[v] * w;
+            }
+            x[v] += danglesum * dangling_weights[v] + (1.0 - alpha) * p[v];
+        }
+        let err: f64 = (0..n).map(|v| (x[v] - last[v]).abs()).sum();
+        if err < n as f64 * tol {
+            return Ok(to_map(&g, x.into_iter().enumerate()));
+        }
+    }
+    Err(Error::NoConvergence(max_iter))
+}
+
+/// Out-neighbors of every node with cumulative transition weights, for sampling by binary
+/// search (`None` for a node with no positive transition).
+struct Sampler {
+    nbrs: Vec<Vec<u32>>,
+    cumulative: Vec<Vec<f64>>,
+}
+
+impl Sampler {
+    fn new(g: &Frozen, weighted: bool) -> Sampler {
+        let nbrs: Vec<Vec<u32>> = (0..g.n()).map(|v| g.out(v).to_vec()).collect();
+        let cumulative = (0..g.n())
+            .map(|v| {
+                let mut acc = 0.0;
+                g.out_w(v)
+                    .iter()
+                    .map(|&w| {
+                        acc += if weighted { w as f64 } else { 1.0 };
+                        acc
+                    })
+                    .collect()
+            })
+            .collect();
+        Sampler { nbrs, cumulative }
+    }
+
+    fn step(&self, v: usize, rng: &mut Rng) -> Option<usize> {
+        let acc = &self.cumulative[v];
+        let total = *acc.last()?;
+        if total <= 0.0 {
+            return None;
+        }
+        let target = rng.unit() * total;
+        let i = acc.partition_point(|&c| c <= target).min(acc.len() - 1);
+        Some(self.nbrs[v][i] as usize)
+    }
+}
+
+fn starts(g: &Frozen, start: Option<&[&str]>) -> Result<Vec<usize>> {
+    match start {
+        Some(ids) => g.indexes(ids),
+        None => Ok((0..g.n()).collect()),
+    }
+}
+
+/// Random walks (DeepWalk): `walks_per_node` rounds, each starting one walk at every node of
+/// `start` (all nodes in ID order by default) and taking up to `walk_length - 1` steps to a
+/// uniformly chosen out-neighbor (an undirected edge leads both ways), or to one chosen with
+/// probability proportional to the edge weight when `weighted`. A walk ends early at a node
+/// without a possible step. Seeded and deterministic.
+pub fn random_walks(
+    snapshot: &Snapshot,
+    walk_length: usize,
+    walks_per_node: usize,
+    seed: u64,
+    weighted: bool,
+    start: Option<&[&str]>,
+) -> Result<Vec<Path>> {
+    let g = snapshot.frozen();
+    let sources = starts(&g, start)?;
+    let sampler = Sampler::new(&g, weighted);
+    let mut rng = Rng::new(seed);
+    let mut walks = Vec::with_capacity(sources.len() * walks_per_node);
+    for _ in 0..walks_per_node {
+        for &s in &sources {
+            if walk_length == 0 {
+                walks.push(Vec::new());
+                continue;
+            }
+            let mut walk = vec![s];
+            while walk.len() < walk_length {
+                let Some(next) = sampler.step(walk[walk.len() - 1], &mut rng) else {
+                    break;
+                };
+                walk.push(next);
+            }
+            walks.push(to_ids(&g, walk));
+        }
+    }
+    Ok(walks)
+}
+
+/// node2vec walks (Grover and Leskovec): like [`random_walks`], but after the first step a walk
+/// that came from `t` to `v` moves to a neighbor `x` of `v` with probability proportional to
+/// the edge weight (or 1) times `1 / p` if `x == t`, 1 if `t` has an edge to `x`, and `1 / q`
+/// otherwise. `p` and `q` must be positive.
+#[allow(clippy::too_many_arguments)]
+pub fn node2vec_walks(
+    snapshot: &Snapshot,
+    walk_length: usize,
+    walks_per_node: usize,
+    p: f64,
+    q: f64,
+    seed: u64,
+    weighted: bool,
+    start: Option<&[&str]>,
+) -> Result<Vec<Path>> {
+    check_positive("p", p)?;
+    check_positive("q", q)?;
+    let g = snapshot.frozen();
+    let sources = starts(&g, start)?;
+    let sampler = Sampler::new(&g, weighted);
+    let mut rng = Rng::new(seed);
+    let mut walks = Vec::with_capacity(sources.len() * walks_per_node);
+    let mut bias: Vec<f64> = Vec::new();
+    for _ in 0..walks_per_node {
+        for &s in &sources {
+            if walk_length == 0 {
+                walks.push(Vec::new());
+                continue;
+            }
+            let mut walk = vec![s];
+            while walk.len() < walk_length {
+                let v = walk[walk.len() - 1];
+                let next = if walk.len() == 1 {
+                    sampler.step(v, &mut rng)
+                } else {
+                    let t = walk[walk.len() - 2];
+                    bias.clear();
+                    let mut total = 0.0;
+                    for (&x, &w) in g.out(v).iter().zip(g.out_w(v)) {
+                        let x = x as usize;
+                        let base = if weighted { w as f64 } else { 1.0 };
+                        let factor = if x == t {
+                            1.0 / p
+                        } else if g.has_edge(t, x) {
+                            1.0
+                        } else {
+                            1.0 / q
+                        };
+                        total += base * factor;
+                        bias.push(total);
+                    }
+                    if total <= 0.0 {
+                        None
+                    } else {
+                        let target = rng.unit() * total;
+                        let i = bias.partition_point(|&c| c <= target).min(bias.len() - 1);
+                        Some(g.out(v)[i] as usize)
+                    }
+                };
+                let Some(next) = next else { break };
+                walk.push(next);
+            }
+            walks.push(to_ids(&g, walk));
+        }
+    }
+    Ok(walks)
+}
+
+/// Degrees for the lazy walk of [`approximate_personalized_pagerank`]: weighted (or edge)
+/// degree with a self-loop counted twice, and the adjacency rows with self-loops doubled.
+fn walk_rows(g: &Frozen, weighted: bool) -> (Vec<Vec<(usize, f64)>>, Vec<f64>) {
+    let rows: Vec<Vec<(usize, f64)>> = (0..g.n())
+        .map(|v| {
+            g.out(v)
+                .iter()
+                .zip(g.out_w(v))
+                .map(|(&u, &w)| {
+                    let w = if weighted { w as f64 } else { 1.0 };
+                    (u as usize, if u as usize == v { 2.0 * w } else { w })
+                })
+                .collect()
+        })
+        .collect();
+    let degree = rows
+        .iter()
+        .map(|r| r.iter().map(|&(_, w)| w).sum())
+        .collect();
+    (rows, degree)
+}
+
+/// Approximate personalized PageRank by push (Andersen, Chung and Lang): an approximation `p`
+/// of the PageRank vector of the lazy random walk `(I + D^-1 A) / 2` with teleport
+/// probability `alpha` to the uniform distribution on `seeds`, such that the exact vector minus
+/// `p` is nonnegative and the residual of every node `v` is below `epsilon * d(v)`. Pushes are
+/// processed first in, first out. Returns the nodes with a positive score. Undirected graphs
+/// only; `alpha` in `(0, 1]`, `epsilon > 0`; work `O(1 / (epsilon * alpha))`.
+pub fn approximate_personalized_pagerank(
+    snapshot: &Snapshot,
+    seeds: &[&str],
+    alpha: f64,
+    epsilon: f64,
+    weighted: bool,
+) -> Result<NodeMap<f64>> {
+    let g = snapshot.frozen();
+    require_undirected(&g)?;
+    let p = appr(&g, seeds, alpha, epsilon, weighted)?;
+    Ok(to_map(
+        &g,
+        p.into_iter().enumerate().filter(|&(_, x)| x > 0.0),
+    ))
+}
+
+fn appr(g: &Frozen, seeds: &[&str], alpha: f64, epsilon: f64, weighted: bool) -> Result<Vec<f64>> {
+    if !(alpha > 0.0 && alpha <= 1.0) {
+        return Err(Error::InvalidArgument(format!(
+            "alpha must be in (0, 1], got {alpha}"
+        )));
+    }
+    check_positive("epsilon", epsilon)?;
+    let start = g.indexes(seeds)?;
+    if start.is_empty() {
+        return Err(Error::InvalidArgument("seeds must not be empty".into()));
+    }
+    let (rows, degree) = walk_rows(g, weighted);
+    let n = g.n();
+    let mut p = vec![0.0; n];
+    let mut r = vec![0.0; n];
+    for &s in &start {
+        r[s] += 1.0 / start.len() as f64;
+    }
+    let mut queued = vec![false; n];
+    let mut queue = VecDeque::new();
+    for v in 0..n {
+        if r[v] > 0.0 && r[v] >= epsilon * degree[v] {
+            queued[v] = true;
+            queue.push_back(v);
+        }
+    }
+    while let Some(u) = queue.pop_front() {
+        queued[u] = false;
+        let ru = r[u];
+        if degree[u] == 0.0 {
+            // The lazy walk never leaves an isolated node.
+            p[u] += ru;
+            r[u] = 0.0;
+            continue;
+        }
+        if ru < epsilon * degree[u] {
+            continue;
+        }
+        p[u] += alpha * ru;
+        r[u] = (1.0 - alpha) * ru / 2.0;
+        let spread = (1.0 - alpha) * ru / (2.0 * degree[u]);
+        for &(v, w) in &rows[u] {
+            r[v] += spread * w;
+        }
+        for &(v, _) in rows[u].iter().chain(std::iter::once(&(u, 0.0))) {
+            if !queued[v] && r[v] >= epsilon * degree[v] && r[v] > 0.0 {
+                queued[v] = true;
+                queue.push_back(v);
+            }
+        }
+    }
+    Ok(p)
+}
+
+/// The best prefix of `order` by conductance (volume with self-loops counted twice, as
+/// [`super::conductance`]), ties to the shortest prefix; `None` if no prefix has a positive
+/// volume on both sides.
+fn sweep(g: &Frozen, order: &[usize], weighted: bool) -> Option<(f64, Vec<usize>)> {
+    let (rows, degree) = walk_rows(g, weighted);
+    let total: f64 = degree.iter().sum();
+    let mut inside = vec![false; g.n()];
+    let (mut vol, mut cut) = (0.0f64, 0.0f64);
+    let mut best: Option<(f64, usize)> = None;
+    for (i, &v) in order.iter().enumerate() {
+        inside[v] = true;
+        vol += degree[v];
+        for &(u, w) in &rows[v] {
+            if u == v {
+                continue;
+            }
+            if inside[u] {
+                cut -= w;
+            } else {
+                cut += w;
+            }
+        }
+        let denominator = vol.min(total - vol);
+        if denominator > 0.0 {
+            let phi = cut / denominator;
+            if best.is_none_or(|(b, _)| phi < b) {
+                best = Some((phi, i + 1));
+            }
+        }
+    }
+    best.map(|(phi, len)| {
+        let mut nodes = order[..len].to_vec();
+        nodes.sort_unstable();
+        (phi, nodes)
+    })
+}
+
+/// Sweep cut: orders the nodes with a positive score by decreasing score (ties by ID) and
+/// returns the prefix of smallest conductance with its conductance (ties to the shortest
+/// prefix), the nodes sorted. `InvalidArgument` if no prefix has a positive volume on both
+/// sides. Undirected graphs only.
+pub fn sweep_cut(
+    snapshot: &Snapshot,
+    scores: &[(&str, f64)],
+    weighted: bool,
+) -> Result<(f64, Nodes)> {
+    let g = snapshot.frozen();
+    require_undirected(&g)?;
+    let mut score = vec![f64::NAN; g.n()];
+    for &(node, value) in scores {
+        score[g.index(node)?] = value;
+    }
+    let mut order: Vec<usize> = (0..g.n()).filter(|&v| score[v] > 0.0).collect();
+    order.sort_by(|&a, &b| score[b].total_cmp(&score[a]).then(a.cmp(&b)));
+    sweep(&g, &order, weighted)
+        .map(|(phi, nodes)| (phi, to_ids(&g, nodes)))
+        .ok_or_else(|| {
+            Error::InvalidArgument("no prefix has a positive volume on both sides".into())
+        })
+}
+
+/// PageRank-Nibble local clustering (Andersen, Chung and Lang): approximate personalized
+/// PageRank from `seeds` ([`approximate_personalized_pagerank`]), then the sweep cut over the
+/// degree-normalized scores `p(v) / d(v)`. Returns the conductance and the cluster, sorted.
+pub fn pagerank_nibble(
+    snapshot: &Snapshot,
+    seeds: &[&str],
+    alpha: f64,
+    epsilon: f64,
+    weighted: bool,
+) -> Result<(f64, Nodes)> {
+    let g = snapshot.frozen();
+    require_undirected(&g)?;
+    let p = appr(&g, seeds, alpha, epsilon, weighted)?;
+    let (_, degree) = walk_rows(&g, weighted);
+    let mut order: Vec<usize> = (0..g.n())
+        .filter(|&v| p[v] > 0.0 && degree[v] > 0.0)
+        .collect();
+    let key = |v: usize| p[v] / degree[v];
+    order.sort_by(|&a, &b| key(b).total_cmp(&key(a)).then(a.cmp(&b)));
+    sweep(&g, &order, weighted)
+        .map(|(phi, nodes)| (phi, to_ids(&g, nodes)))
+        .ok_or_else(|| {
+            Error::InvalidArgument("no prefix has a positive volume on both sides".into())
+        })
+}
