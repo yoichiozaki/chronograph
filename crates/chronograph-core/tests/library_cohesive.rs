@@ -5,7 +5,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use chronograph_core::algorithms::generators::path_graph;
-use chronograph_core::algorithms::onion_layers;
+use chronograph_core::algorithms::{onion_layers, truss_numbers};
 use chronograph_core::{Graph, Snapshot};
 
 /// Runs `f` on another thread and fails if it takes longer than a minute.
@@ -109,4 +109,76 @@ fn onion_layers_peel_long_paths_in_linear_time() {
     assert_eq!(layers.values().copied().max(), Some(150_000));
     assert_eq!(layers["0"], 1);
     assert_eq!(layers["150000"], 150_000);
+}
+
+/// Trussness by definition: the largest k whose k-truss (edges repeatedly dropped while in
+/// fewer than k - 2 triangles of the rest) keeps the edge.
+fn truss_oracle(s: &Snapshot) -> BTreeMap<(String, String), usize> {
+    let all: BTreeSet<(String, String)> = s
+        .edges()
+        .into_iter()
+        .map(|(u, v, _)| (u.to_string(), v.to_string()))
+        .collect();
+    let mut out: BTreeMap<(String, String), usize> = all.iter().map(|e| (e.clone(), 2)).collect();
+    for k in 3.. {
+        let mut kept = all.clone();
+        loop {
+            let has = |a: &str, b: &str, set: &BTreeSet<(String, String)>| {
+                let (x, y) = if a <= b { (a, b) } else { (b, a) };
+                set.contains(&(x.to_string(), y.to_string()))
+            };
+            let weak: Vec<(String, String)> = kept
+                .iter()
+                .filter(|(u, v)| {
+                    let triangles = s
+                        .nodes()
+                        .iter()
+                        .filter(|w| has(u, w, &kept) && has(v, w, &kept))
+                        .count();
+                    triangles < k - 2
+                })
+                .cloned()
+                .collect();
+            if weak.is_empty() {
+                break;
+            }
+            for e in weak {
+                kept.remove(&e);
+            }
+        }
+        if kept.is_empty() {
+            break;
+        }
+        for e in kept {
+            out.insert(e, k);
+        }
+    }
+    out
+}
+
+/// A star whose center comes last in ID order once merged the center's whole row for every
+/// edge, twice: quadratic work on a graph without a single triangle.
+#[test]
+fn truss_numbers_avoid_scanning_hub_rows() {
+    for seed in 0..12 {
+        let s = random_graph(seed, 12, 2 + seed % 3);
+        let got: BTreeMap<(String, String), usize> = truss_numbers(&s)
+            .unwrap()
+            .into_iter()
+            .map(|((u, v), t)| ((u.to_string(), v.to_string()), t))
+            .collect();
+        assert_eq!(got, truss_oracle(&s), "seed {seed}");
+    }
+    let truss = within_a_minute(|| {
+        let leaves = 200_000;
+        let names: Vec<String> = (0..leaves).map(|i| format!("{i:06}")).collect();
+        let mut g = Graph::undirected();
+        g.add_node("z").unwrap();
+        g.add_nodes(names.iter().map(String::as_str)).unwrap();
+        g.add_edges(names.iter().map(|v| ("z", v.as_str(), 1)))
+            .unwrap();
+        truss_numbers(&g.commit("star")).unwrap()
+    });
+    assert_eq!(truss.len(), 200_000);
+    assert!(truss.values().all(|&t| t == 2));
 }

@@ -258,7 +258,10 @@ fn edge_index(adj: &[Vec<usize>]) -> EdgeIndex {
 
 /// Trussness of every edge: the largest `k` such that the edge belongs to the k-truss (every
 /// edge of the subgraph lies in at least `k - 2` of its triangles). Edges in no triangle have
-/// trussness 2. Undirected graphs without self-loops.
+/// trussness 2. Undirected graphs without self-loops. The triangles through an edge are found
+/// by probing the smaller endpoint row in the larger one (binary search), and an edge whose
+/// remaining support is 0 is peeled without looking for triangles, so a star costs
+/// `O(m log m)` rather than `O(m^2)`; `O(m^{1.5} log m)` in general.
 pub fn truss_numbers(snapshot: &Snapshot) -> Result<EdgeMap<usize>> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
@@ -267,20 +270,19 @@ pub fn truss_numbers(snapshot: &Snapshot) -> Result<EdgeMap<usize>> {
     let (edges, inc) = edge_index(&adj);
     let m = edges.len();
     let common = |a: usize, b: usize, alive: &[bool]| -> Vec<(usize, usize)> {
-        // Triangles through edge (a, b): third node w with both edges alive, as edge ids.
-        let (la, lb) = (&inc[a], &inc[b]);
-        let (mut i, mut j) = (0, 0);
+        // Triangles through edge (a, b): third node w with both edges alive, as edge ids
+        // (the edge from a, then the edge from b).
+        let (short, long, swapped) = if inc[a].len() <= inc[b].len() {
+            (&inc[a], &inc[b], false)
+        } else {
+            (&inc[b], &inc[a], true)
+        };
         let mut out = Vec::new();
-        while i < la.len() && j < lb.len() {
-            match la[i].0.cmp(&lb[j].0) {
-                std::cmp::Ordering::Less => i += 1,
-                std::cmp::Ordering::Greater => j += 1,
-                std::cmp::Ordering::Equal => {
-                    if alive[la[i].1] && alive[lb[j].1] {
-                        out.push((la[i].1, lb[j].1));
-                    }
-                    i += 1;
-                    j += 1;
+        for &(w, e1) in short {
+            if let Ok(i) = long.binary_search_by_key(&w, |&(x, _)| x) {
+                let e2 = long[i].1;
+                if alive[e1] && alive[e2] {
+                    out.push(if swapped { (e2, e1) } else { (e1, e2) });
                 }
             }
         }
@@ -303,10 +305,12 @@ pub fn truss_numbers(snapshot: &Snapshot) -> Result<EdgeMap<usize>> {
         }
         k = k.max(s + 2);
         truss[e] = k;
-        let (a, b) = edges[e];
-        let triangles = common(a, b, &alive);
         alive[e] = false;
-        for (e1, e2) in triangles {
+        if s == 0 {
+            continue;
+        }
+        let (a, b) = edges[e];
+        for (e1, e2) in common(a, b, &alive) {
             for f in [e1, e2] {
                 if support[f] > 0 {
                     support[f] -= 1;

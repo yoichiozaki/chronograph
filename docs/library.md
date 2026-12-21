@@ -291,7 +291,7 @@ assert morning.edge_attr("HND", "ITM", "time") == [480]
 | `chromatic_number`, `optimal_coloring` | DSatur branch and bound | exponential worst case |
 | `chromatic_polynomial`, `tutte_polynomial` | Deletion–contraction with loops and bridges factored out | `O(2^{m - n + c} m)` |
 | `core_number`, `k_core`, `k_shell`, `k_crust`, `k_corona`, `onion_layers` | Batagelj–Zaveršnik peeling | `O(n + m)` |
-| `truss_numbers`, `k_truss` | Triangle-support peeling | `O(m^{1.5})` |
+| `truss_numbers`, `k_truss` | Triangle-support peeling; triangles found by probing the smaller endpoint row in the larger | `O(m^{1.5} log m)` |
 | `densest_subgraph` | Charikar's peeling and Greedy++ iterations | `O(iterations · m log n)` |
 
 ## Flows and cuts
