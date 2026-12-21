@@ -10,9 +10,19 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass
 
+from chronograph._errors import InvalidValueError
 from chronograph._native import Snapshot, _label_propagation, _pagerank
 
 __all__ = ["LabelPropagationResult", "PageRankResult", "label_propagation", "pagerank"]
+
+
+def _iterations(max_iterations: int) -> int:
+    """``max_iterations`` checked as the native functions read it (an unsigned 32-bit count)."""
+    if not isinstance(max_iterations, int) or isinstance(max_iterations, bool):
+        raise TypeError(f"max_iterations must be an int, not {type(max_iterations).__name__}")
+    if not 0 <= max_iterations <= 2**32 - 1:
+        raise InvalidValueError("max_iterations must lie in 0..=2**32 - 1")
+    return max_iterations
 
 
 @dataclass(frozen=True)
@@ -66,14 +76,11 @@ def pagerank(
     once an iteration changes the scores by at most ``tolerance`` in total (L1); with
     ``tolerance=0`` they stop early only at an exact fixed point. Weights are ignored.
 
-    Raises :class:`~chronograph.InvalidValueError` unless ``0 <= damping <= 1`` and
-    ``tolerance >= 0`` (both finite).
+    Raises :class:`~chronograph.InvalidValueError` unless ``0 <= damping <= 1``,
+    ``tolerance >= 0`` (both finite) and ``0 <= max_iterations < 2**32``; ``TypeError`` if
+    ``damping`` or ``tolerance`` is not a real number or ``max_iterations`` not an ``int``.
     """
-    if not isinstance(max_iterations, int) or isinstance(max_iterations, bool):
-        raise TypeError(f"max_iterations must be an int, not {type(max_iterations).__name__}")
-    if not 0 <= max_iterations <= 2**32 - 1:
-        raise ValueError("max_iterations must lie in 0..=2**32 - 1")
-    scores, iterations, converged = _pagerank(snapshot, float(damping), max_iterations, float(tolerance))
+    scores, iterations, converged = _pagerank(snapshot, damping, _iterations(max_iterations), tolerance)
     return PageRankResult(dict(scores), iterations, converged)
 
 
@@ -85,10 +92,9 @@ def label_propagation(snapshot: Snapshot, *, max_iterations: int = 10) -> LabelP
     order). On a directed graph both incoming and outgoing arcs count, so a neighbor linked in
     both directions counts twice; a node without neighbors keeps its label. Stops after
     ``max_iterations`` or earlier at a fixed point.
+
+    Raises :class:`~chronograph.InvalidValueError` unless ``0 <= max_iterations < 2**32``;
+    ``TypeError`` if it is not an ``int``.
     """
-    if not isinstance(max_iterations, int) or isinstance(max_iterations, bool):
-        raise TypeError(f"max_iterations must be an int, not {type(max_iterations).__name__}")
-    if not 0 <= max_iterations <= 2**32 - 1:
-        raise ValueError("max_iterations must lie in 0..=2**32 - 1")
-    labels, iterations, converged = _label_propagation(snapshot, max_iterations)
+    labels, iterations, converged = _label_propagation(snapshot, _iterations(max_iterations))
     return LabelPropagationResult(dict(labels), iterations, converged)
