@@ -17,6 +17,7 @@ use pyo3::types::{PyBool, PyBytes, PyDict, PyInt, PyIterator, PyList, PyString, 
 
 mod algorithms;
 mod attrs;
+mod multi;
 mod repo;
 
 use attrs::{
@@ -56,6 +57,8 @@ mod exc {
     pyo3::import_exception!(chronograph._errors, RefNotFoundError);
     pyo3::import_exception!(chronograph._errors, RefConflictError);
     pyo3::import_exception!(chronograph._errors, NotFastForwardError);
+    pyo3::import_exception!(chronograph._errors, ParallelEdgeExistsError);
+    pyo3::import_exception!(chronograph._errors, ParallelEdgeNotFoundError);
 }
 
 fn to_py_err(e: core::Error) -> PyErr {
@@ -73,9 +76,17 @@ fn to_py_err(e: core::Error) -> PyErr {
         E::SourceMissing(s) => exc::SourceMissingError::new_err((msg, s)),
         E::SinkMissing(s) => exc::SinkMissingError::new_err((msg, s)),
         E::SourceMismatch { .. } | E::DirectionMismatch => exc::IndexMismatchError::new_err((msg,)),
-        E::RequiresUndirected | E::RequiresDirected | E::DirectednessMismatch => {
-            exc::GraphKindError::new_err((msg,))
+        E::ParallelEdgeExists { u, v, key } => {
+            exc::ParallelEdgeExistsError::new_err((msg, (u, v), key))
         }
+        E::ParallelEdgeNotFound { u, v, key } => {
+            exc::ParallelEdgeNotFoundError::new_err(((u, v), key))
+        }
+        E::RequiresUndirected
+        | E::RequiresDirected
+        | E::DirectednessMismatch
+        | E::RequiresSimpleGraph
+        | E::RequiresMultigraph => exc::GraphKindError::new_err((msg,)),
         E::NotAcyclic { cycle } => exc::NotAcyclicError::new_err((msg, cycle)),
         E::NegativeCycle(cycle) => exc::NegativeCycleError::new_err((msg, cycle)),
         E::InvalidFormat(_) => exc::SnapshotFormatError::new_err((msg,)),
@@ -243,6 +254,13 @@ fn conflict_tuple(c: core::Conflict) -> ConflictTuple {
         ),
     }
 }
+
+/// One entry of `Snapshot.parallel_edge_history`.
+type ParallelChange<'py> = (
+    String,
+    Option<(u64, Bound<'py, PyDict>)>,
+    Option<(u64, Bound<'py, PyDict>)>,
+);
 
 trait IntoPyResult<T> {
     fn py(self) -> PyResult<T>;
@@ -441,9 +459,112 @@ impl PyGraph {
 #[pymethods]
 impl PyGraph {
     #[new]
-    #[pyo3(signature = (directed = true))]
-    fn new(directed: bool) -> Self {
-        PyGraph::wrap(core::Graph::new(directed))
+    #[pyo3(signature = (directed = true, multigraph = false))]
+    fn new(directed: bool, multigraph: bool) -> Self {
+        PyGraph::wrap(if multigraph {
+            core::Graph::new_multi(directed)
+        } else {
+            core::Graph::new(directed)
+        })
+    }
+
+    /// Whether this lineage is a multigraph (`Graph(multigraph=True)`): any number of keyed
+    /// parallel edges per pair of nodes, edited with `add_parallel_edge` and friends; reads and
+    /// algorithms see one edge per connected pair with the smallest parallel weight.
+    #[getter]
+    fn multigraph(&self, py: Python<'_>) -> PyResult<bool> {
+        Ok(self.lock(py)?.is_multigraph())
+    }
+
+    /// Adds a parallel edge from `u` to `v` (between them if undirected) to a multigraph and
+    /// returns its key: `key`, or if None the number of parallel edges of the pair (increased
+    /// until unused) as a string. GraphKindError for a simple graph, NodeNotFoundError,
+    /// ParallelEdgeExistsError, and the attribute rules of `add_edge` (values nest at most 30
+    /// levels); nothing changes on error.
+    #[pyo3(
+        signature = (u, v, weight = Weight(1), attrs = None, *, key = None),
+        text_signature = "(self, u, v, weight=1, attrs=None, *, key=None)"
+    )]
+    fn add_parallel_edge(
+        &self,
+        py: Python<'_>,
+        u: &Bound<'_, PyAny>,
+        v: &Bound<'_, PyAny>,
+        weight: Weight,
+        attrs: Option<&Bound<'_, PyAny>>,
+        key: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<String> {
+        let (u, v) = (check_id(u, "u")?, check_id(v, "v")?);
+        let key = key.map(multi::key).transpose()?;
+        let attrs = attrs.map(extract_attrs).transpose()?.unwrap_or_default();
+        let added = self
+            .lock(py)?
+            .add_parallel_edge(&u, &v, key.as_deref(), weight.0, attrs)
+            .py()?;
+        Ok(added.to_string())
+    }
+
+    /// Replaces the weight and/or the attributes of an existing parallel edge (None keeps the
+    /// current value). ParallelEdgeNotFoundError if there is none with this key.
+    #[pyo3(signature = (u, v, key, *, weight = None, attrs = None))]
+    fn set_parallel_edge(
+        &self,
+        py: Python<'_>,
+        u: &Bound<'_, PyAny>,
+        v: &Bound<'_, PyAny>,
+        key: &Bound<'_, PyAny>,
+        weight: Option<Weight>,
+        attrs: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
+        let (u, v, key) = (check_id(u, "u")?, check_id(v, "v")?, multi::key(key)?);
+        let attrs = attrs.map(extract_attrs).transpose()?;
+        let mut g = self.lock(py)?;
+        let current = g
+            .parallel_edges_between(&u, &v)
+            .py()?
+            .into_iter()
+            .find(|e| *e.key == *key);
+        let (weight, attrs): (u64, Vec<(String, core::Value)>) = match (current, weight, attrs) {
+            (None, ..) => (0, Vec::new()),
+            (Some(e), w, a) => (
+                w.map_or(e.weight, |w| w.0),
+                a.unwrap_or_else(|| {
+                    e.attrs
+                        .iter()
+                        .map(|(k, x)| (k.to_string(), x.clone()))
+                        .collect()
+                }),
+            ),
+        };
+        g.set_parallel_edge(&u, &v, &key, weight, attrs).py()
+    }
+
+    /// Removes a parallel edge (ParallelEdgeNotFoundError if there is none with this key); the
+    /// edge of the pair disappears with its last parallel edge.
+    fn remove_parallel_edge(
+        &self,
+        py: Python<'_>,
+        u: &Bound<'_, PyAny>,
+        v: &Bound<'_, PyAny>,
+        key: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let (u, v, key) = (check_id(u, "u")?, check_id(v, "v")?, multi::key(key)?);
+        self.lock(py)?.remove_parallel_edge(&u, &v, &key).py()
+    }
+
+    /// The parallel edges between `u` and `v` in the working state, sorted by key, as
+    /// `(u, v, key, weight)` (with `data=True` also the attributes).
+    #[pyo3(signature = (u, v, *, data = false))]
+    fn parallel_edges<'py>(
+        &self,
+        py: Python<'py>,
+        u: &Bound<'_, PyAny>,
+        v: &Bound<'_, PyAny>,
+        data: bool,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let (u, v) = (check_id(u, "u")?, check_id(v, "v")?);
+        let edges = self.lock(py)?.parallel_edges_between(&u, &v).py()?;
+        multi::edge_list(py, &edges, data)
     }
 
     /// Whether edge orientation matters.
@@ -712,7 +833,7 @@ impl PyGraph {
         key: &Bound<'_, PyAny>,
         value: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
-        let (u, v, key) = (check_id(u, "u")?, check_id(v, "v")?, check_key(key)?);
+        let (u, v, key) = (check_id(u, "u")?, check_id(v, "v")?, multi::key(key)?);
         let value = to_value(value, 0)?;
         self.lock(py)?.set_edge_attr(&u, &v, &key, value).py()
     }
@@ -725,7 +846,7 @@ impl PyGraph {
         v: &Bound<'_, PyAny>,
         key: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
-        let (u, v, key) = (check_id(u, "u")?, check_id(v, "v")?, check_key(key)?);
+        let (u, v, key) = (check_id(u, "u")?, check_id(v, "v")?, multi::key(key)?);
         self.lock(py)?.remove_edge_attr(&u, &v, &key).py()
     }
 
@@ -804,8 +925,13 @@ impl PyGraph {
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
         let g = self.lock(py)?;
         Ok(format!(
-            "Graph(directed={}, nodes={}, edges={}, parent_id={}, uncommitted={})",
+            "Graph(directed={}{}, nodes={}, edges={}, parent_id={}, uncommitted={})",
             py_bool(g.is_directed()),
+            if g.is_multigraph() {
+                ", multigraph=True"
+            } else {
+                ""
+            },
             g.node_count(),
             g.edge_count(),
             g.parent_id()
@@ -842,6 +968,73 @@ impl PySnapshot {
     #[getter]
     fn timestamp(&self) -> Option<i64> {
         self.inner.timestamp()
+    }
+
+    /// Whether this version belongs to a multigraph lineage (see `Graph.multigraph`).
+    #[getter]
+    fn multigraph(&self) -> bool {
+        self.inner.is_multigraph()
+    }
+
+    /// Parallel edges of a multigraph as `(u, v, key, weight)` (with `data=True` also the
+    /// attributes), sorted by `(u, v, key)`: every one, or with `u` and `v` those between
+    /// the two nodes. GraphKindError for a simple graph.
+    #[pyo3(signature = (u = None, v = None, *, data = false))]
+    fn parallel_edges<'py>(
+        &self,
+        py: Python<'py>,
+        u: Option<&Bound<'_, PyAny>>,
+        v: Option<&Bound<'_, PyAny>>,
+        data: bool,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let edges = match (u, v) {
+            (None, None) => self.inner.parallel_edges().py()?,
+            (Some(u), Some(v)) => {
+                let (u, v) = (check_id(u, "u")?, check_id(v, "v")?);
+                self.inner.parallel_edges_between(&u, &v).py()?
+            }
+            _ => {
+                return Err(PyTypeError::new_err("pass both u and v, or neither"));
+            }
+        };
+        multi::edge_list(py, &edges, data)
+    }
+
+    /// `(weight, attrs)` of one parallel edge (ParallelEdgeNotFoundError if none has this key).
+    fn parallel_edge<'py>(
+        &self,
+        py: Python<'py>,
+        u: &Bound<'_, PyAny>,
+        v: &Bound<'_, PyAny>,
+        key: &Bound<'_, PyAny>,
+    ) -> PyResult<(u64, Bound<'py, PyDict>)> {
+        let (u, v, key) = (check_id(u, "u")?, check_id(v, "v")?, multi::key(key)?);
+        let e = self.inner.parallel_edge(&u, &v, &key).py()?;
+        Ok((e.weight, attrs_to_dict(py, &e.attrs)?))
+    }
+
+    /// Number of parallel edges of a multigraph (GraphKindError for a simple graph).
+    #[getter]
+    fn parallel_edge_count(&self) -> PyResult<usize> {
+        self.inner.parallel_edge_count().py()
+    }
+
+    /// Every change of one parallel edge from the root to this version, oldest first:
+    /// `(version_id, old, new)` with `(weight, attrs)` states and None while it is absent.
+    fn parallel_edge_history<'py>(
+        &self,
+        py: Python<'py>,
+        u: &Bound<'_, PyAny>,
+        v: &Bound<'_, PyAny>,
+        key: &Bound<'_, PyAny>,
+    ) -> PyResult<Vec<ParallelChange<'py>>> {
+        let (u, v, key) = (check_id(u, "u")?, check_id(v, "v")?, multi::key(key)?);
+        self.inner
+            .parallel_edge_history(&u, &v, &key)
+            .py()?
+            .into_iter()
+            .map(|(id, a, b)| Ok((id.to_string(), multi::state(py, &a)?, multi::state(py, &b)?)))
+            .collect()
     }
 
     /// Content-addressed ID of this version and its whole history (64 hex digits): equal in
@@ -1227,13 +1420,18 @@ impl PySnapshot {
 
     fn __repr__(&self) -> String {
         format!(
-            "Snapshot(version_id='{}', parent_id={}, message={:?}, directed={}, nodes={}, edges={})",
+            "Snapshot(version_id='{}', parent_id={}, message={:?}, directed={}{}, nodes={}, edges={})",
             self.inner.version_id(),
             self.inner
                 .parent_id()
                 .map_or("None".to_string(), |v| format!("'{v}'")),
             self.inner.message(),
             py_bool(self.inner.is_directed()),
+            if self.inner.is_multigraph() {
+                ", multigraph=True"
+            } else {
+                ""
+            },
             self.inner.node_count(),
             self.inner.edge_count()
         )

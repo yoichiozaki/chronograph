@@ -60,6 +60,8 @@ class Hierarchy(unittest.TestCase):
             cg.RefNotFoundError: KeyError,
             cg.RefConflictError: ValueError,
             cg.NotFastForwardError: ValueError,
+            cg.ParallelEdgeExistsError: ValueError,
+            cg.ParallelEdgeNotFoundError: KeyError,
         }
         exported = {getattr(cg, n) for n in cg.__all__ if n.endswith("Error")} - {cg.ChronographError}
         self.assertEqual(exported, set(builtin))

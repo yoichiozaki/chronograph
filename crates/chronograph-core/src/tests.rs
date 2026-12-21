@@ -753,6 +753,75 @@ fn every_error_has_a_binding_class_and_a_specific_message() {
             InvalidValue,
             "version 1:4 does not apply on the new base: 1 conflict(s): node \"a\" cannot be removed",
         ),
+        (
+            Error::Io {
+                path: "/r".into(),
+                message: "denied".into(),
+            },
+            crate::ErrorKind::Io,
+            "/r: denied",
+        ),
+        (
+            Error::Locked("/r/refs/main.lock".into()),
+            crate::ErrorKind::Io,
+            "main.lock is locked by another writer",
+        ),
+        (
+            Error::CommitNotFound("ab".into()),
+            NotFound,
+            "commit ab is not in the repository",
+        ),
+        (
+            Error::RefNotFound("main".into()),
+            NotFound,
+            "no ref named \"main\"",
+        ),
+        (
+            Error::RefConflict {
+                name: "main".into(),
+                expected: None,
+                actual: Some("ab".into()),
+            },
+            InvalidValue,
+            "ref \"main\" holds ab instead of no commit",
+        ),
+        (
+            Error::NotFastForward {
+                name: "main".into(),
+                current: "ab".into(),
+                new: "cd".into(),
+            },
+            InvalidValue,
+            "not a fast-forward",
+        ),
+        (
+            Error::RequiresSimpleGraph,
+            InvalidValue,
+            "change through its parallel edges",
+        ),
+        (
+            Error::RequiresMultigraph,
+            InvalidValue,
+            "only defined for multigraphs",
+        ),
+        (
+            Error::ParallelEdgeExists {
+                u: "a".into(),
+                v: "b".into(),
+                key: "k".into(),
+            },
+            InvalidValue,
+            "parallel edge (\"a\", \"b\") with key \"k\" already exists",
+        ),
+        (
+            Error::ParallelEdgeNotFound {
+                u: "a".into(),
+                v: "b".into(),
+                key: "k".into(),
+            },
+            NotFound,
+            "parallel edge (\"a\", \"b\") with key \"k\" not found",
+        ),
     ];
     for (err, kind, message) in cases {
         assert_eq!(err.kind(), kind, "{err:?}");

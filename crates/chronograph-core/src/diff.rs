@@ -465,7 +465,8 @@ pub fn diff(old: &Snapshot, new: &Snapshot) -> Result<GraphDiff> {
 /// Structural diff `old → new` by comparing content, for snapshots of any lineages (for example
 /// a snapshot and a copy restored with [`Snapshot::from_bytes`]). Same output as [`diff`] for
 /// snapshots of one lineage, but `O(n log n + m)`: both versions are read in full instead of
-/// composing commit deltas. `DirectednessMismatch` if one graph is directed and the other is
+/// composing commit deltas. `RequiresMultigraph` / `RequiresSimpleGraph` if only `old` / only
+/// `new` is a multigraph. `DirectednessMismatch` if one graph is directed and the other is
 /// not.
 ///
 /// ```
@@ -483,6 +484,13 @@ pub fn diff(old: &Snapshot, new: &Snapshot) -> Result<GraphDiff> {
 pub fn diff_by_content(old: &Snapshot, new: &Snapshot) -> Result<GraphDiff> {
     if old.is_directed() != new.is_directed() {
         return Err(Error::DirectednessMismatch);
+    }
+    if old.is_multigraph() != new.is_multigraph() {
+        return Err(if old.is_multigraph() {
+            Error::RequiresMultigraph
+        } else {
+            Error::RequiresSimpleGraph
+        });
     }
     let mut d = GraphDiff::default();
     let (a, b) = (old.nodes(), new.nodes());

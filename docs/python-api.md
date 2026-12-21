@@ -108,6 +108,42 @@ except cg.AttributeNotFoundError as exc:
 Removing a node or edge removes its attributes. Weights stay separate from attributes: they are
 the exact integers the indexes use, while attributes hold free-form data.
 
+## Multigraphs: parallel edges
+
+`Graph(multigraph=True)` keeps any number of keyed parallel edges per pair of nodes
+([semantics](semantics.md#multigraphs)); everything else sees one edge per connected pair with
+the smallest parallel weight:
+
+```python
+routes = cg.Graph(directed=False, multigraph=True)
+routes.add_nodes(["Tokyo", "Osaka"])
+assert routes.add_parallel_edge("Tokyo", "Osaka", 150, {"line": "Nozomi"}) == "0"   # automatic key
+routes.add_parallel_edge("Osaka", "Tokyo", 480, key="night bus")
+v1 = routes.commit("two routes")
+assert v1.weight("Tokyo", "Osaka") == 150                                          # the projection
+assert v1.parallel_edges() == [("Osaka", "Tokyo", "0", 150), ("Osaka", "Tokyo", "night bus", 480)]
+assert v1.parallel_edge("Tokyo", "Osaka", "0") == (150, {"line": "Nozomi"})
+
+closure = v1.branch()
+closure.remove_parallel_edge("Tokyo", "Osaka", "0")
+night = v1.branch()
+night.set_parallel_edge("Tokyo", "Osaka", "night bus", weight=450)
+both = cg.merge(closure.commit("closure"), night.commit("faster bus"))   # key by key
+assert both.parallel_edges() == [("Osaka", "Tokyo", "night bus", 450)] and both.weight("Osaka", "Tokyo") == 450
+```
+
+| Member | Description |
+|---|---|
+| `Graph(directed=True, multigraph=False)`, `multigraph` | Start a multigraph lineage; whether a graph or snapshot is one. |
+| `add_parallel_edge(u, v, weight=1, attrs=None, *, key=None)` | Add a parallel edge; returns its key (automatic: the pair's parallel-edge count, increased until unused). |
+| `set_parallel_edge(u, v, key, *, weight=None, attrs=None)`, `remove_parallel_edge(u, v, key)` | Replace the weight and/or attributes; remove one. |
+| `parallel_edges(u=None, v=None, *, data=False)` | `(u, v, key, weight)` tuples (with `data=True` also the attributes), sorted; on a `Graph`, `u` and `v` are required. |
+| `parallel_edge(u, v, key)`, `parallel_edge_count`, `parallel_edge_history(u, v, key)` | `(weight, attrs)`; the number of parallel edges; `(version_id, old, new)` changes with `(weight, attrs)` states. |
+
+The single-edge editing methods raise `GraphKindError` on multigraphs (and the parallel-edge
+methods on simple graphs). Diffs list parallel edges as records `{"attrs": ..., "weight": ...}`
+in `edge_attr_changes`.
+
 ## Comparing versions: `diff`
 
 ```python
@@ -396,7 +432,8 @@ assert roads.edge_attrs("x", "y") == {"surface": "gravel"}
 
 With NetworkX installed, `cg.from_networkx(nx_graph, weight="weight", node_id=None,
 attributes=False)` and `cg.to_networkx(snapshot, weight="weight")` convert in both directions
-(integer weights; multigraphs are rejected; `node_id=str` converts non-string node labels).
+(integer weights; `MultiGraph` and `MultiDiGraph` become multigraphs with string keys;
+`node_id=str` converts non-string node labels).
 `attributes=True` copies the other node and edge attributes (NumPy values become built-in values,
 `None` values are skipped); `to_networkx` always includes attributes, and `weight=None` leaves the
 weights out, for example when a float `weight` attribute travels as an attribute.
@@ -469,13 +506,15 @@ matching built-in exception:
 | `InvalidNodeIdError` | `ValueError` | empty node ID | |
 | `InvalidWeightError` | `ValueError` | negative weight | |
 | `NodeExistsError`, `EdgeExistsError` | `ValueError` | adding an existing node / edge | `.node` / `.edge` |
+| `ParallelEdgeExistsError` | `ValueError` | `add_parallel_edge` with a key the pair already has (an `EdgeExistsError`) | `.edge`, `.key` |
+| `ParallelEdgeNotFoundError` | `KeyError` | a parallel edge key the pair does not have (an `EdgeNotFoundError`) | `.edge`, `.key` |
 | `DuplicateNodeError`, `DuplicateEdgeError` | `ValueError` | repeated element in a batch or change set | `.node` / `.edge` |
 | `DuplicateAttributeError` | `ValueError` | repeated attribute of one element in a batch or change set | `.node` or `.edge`, `.key` |
 | `LineageError` | `ValueError` | unrelated lineages; `at` to an ancestor or sibling | |
 | `SourceMissingError` | `ValueError` | `at` to a version without the index root | `.node` |
 | `SinkMissingError` | `ValueError` | `MaxFlow.at` to a version without the sink | `.node` |
 | `IndexMismatchError` | `ValueError` | `Paths.diff` with another root or direction | |
-| `GraphKindError` | `ValueError` | operation defined only for the other graph kind; `diff_by_content` across kinds | |
+| `GraphKindError` | `ValueError` | operation defined only for the other graph kind (directed or undirected, simple graph or multigraph); `diff_by_content` across kinds | |
 | `NotAcyclicError` | `ValueError` | cycle in `topological_sort` | `.cycle` |
 | `NegativeCycleError` | `ValueError` | cycle of negative cost in the Bellman–Ford and Johnson functions | `.cycle` |
 | `SnapshotFormatError` | `ValueError` | invalid serialized data | |

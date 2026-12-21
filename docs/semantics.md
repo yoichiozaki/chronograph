@@ -25,8 +25,9 @@ Rust equivalents. The error table at the end maps every core error to its Python
 - Directed graphs: `(u, v)` and `(v, u)` are different edges. Undirected graphs: the unordered pair
   is one logical edge, reachable from either endpoint; output lists it once with `u <= v`.
 - Self-loops are allowed and count as one edge (`edge_count`, `edges()`, `neighbors()` and the
-  degrees list them once). Parallel edges are not supported (adding an existing edge raises
-  `EdgeExistsError`).
+  degrees list them once). A graph is **simple** by default: adding an existing edge raises
+  `EdgeExistsError`. A **multigraph** (`Graph(multigraph=True)`) holds keyed parallel edges
+  instead (see [multigraphs](#multigraphs)).
 - Weights are exact integers in `0..=2**64-1`. Distances are exact (checked 128-bit arithmetic,
   returned as Python `int`); unreachable is `None`, never a sentinel number.
 - Single edits: `add_node`, `remove_node` (also removes every incident edge),
@@ -101,6 +102,47 @@ graph (diffs, merges, histories, serialization and digests include them).
   branching stays `O(1)` and unchanged maps are never copied.
 - Weights stay separate from attributes: weights are the exact integers the indexes use;
   attributes hold free-form data such as labels, float costs or timestamps.
+
+## Multigraphs
+
+`Graph(directed=..., multigraph=True)` starts a **multigraph** lineage (Rust
+`Graph::new_multi`): between two nodes (an ordered pair if directed, an unordered one otherwise)
+any number of **parallel edges**, each with a `str` key unique for its pair, its own weight and
+its own attributes. Multigraph-ness is fixed for the lineage like directedness.
+
+- **Editing.** `add_parallel_edge(u, v, weight=1, attrs=None, *, key=None)` returns the key:
+  `key`, or if `None` the number of parallel edges of the pair, increased until unused, as a
+  decimal string (NetworkX's rule). `set_parallel_edge(u, v, key, *, weight=None, attrs=None)`
+  replaces the weight and/or the attributes; `remove_parallel_edge(u, v, key)` removes one.
+  Errors: `ParallelEdgeExistsError` (an `EdgeExistsError`, `.key`), `ParallelEdgeNotFoundError`
+  (an `EdgeNotFoundError`, `.key`), `NodeNotFoundError`, and the attribute rules (values nest at
+  most 30 levels inside a parallel edge). `remove_node` removes the node's parallel edges.
+- **The projection.** Every read, index and algorithm sees one edge between two nodes exactly
+  when at least one parallel edge connects them, weighted by the **smallest** parallel weight:
+  `edges()`, `weight`, `neighbors`, degrees, `sssp`, `connectivity`, `max_flow` and the whole
+  [library](library.md) work on it, which gives the usual multigraph results for paths,
+  reachability and structure. `parallel_edges(u=None, v=None, *, data=False)`,
+  `parallel_edge(u, v, key)`, `parallel_edge_count` and `parallel_edge_history(u, v, key)` read
+  the parallel edges themselves. The library's real-valued costs take the cheapest parallel edge
+  (its cost attribute, or its own weight without one), and temporal paths and `time_window` use
+  the contacts of every parallel edge.
+- **Representation.** The projected edge's attributes are its parallel edges: key ↦ record
+  `{"attrs": {...}, "weight": w}` (`w` above `2**63 - 1` as a decimal string). `edge_attrs`,
+  `edges(data=True)`, diffs and histories show these records, so diffs, merges, histories,
+  serialization, digests and repositories cover parallel edges without special cases. The
+  single-edge methods that edit edges (`add_edge`, `set_weight`, `remove_edge`, `set_edge_attr`
+  and their batches) raise `GraphKindError` on multigraphs, and the parallel-edge methods raise it
+  on simple graphs.
+- **Changes and merges.** A change set applied to a multigraph (`apply_diff`, `merge`, `rebase`,
+  `amend`, `revert`) applies its parallel-edge records with the three-way rule, key by key, and
+  then recomputes the projected edges from the result. Parallel edges added, changed or removed on
+  different sides therefore merge cleanly; different changes to the same parallel edge conflict
+  (`"attribute"` conflicts naming the edge and key), as does a new parallel edge at a node the
+  other side removed (`"node_in_use"`). A change set whose edge changes are not accompanied by
+  record changes of the same pair, or whose edge attributes are not records, raises
+  `InvalidValueError`.
+- NetworkX `MultiGraph` / `MultiDiGraph` convert both ways (keys become strings), and
+  `from_edges(..., multigraph=True)` turns every item into a parallel edge.
 
 ## Lineage and version history
 
@@ -510,18 +552,20 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
 
 ## Interoperability
 
-- `from_edges(edges, *, directed=True, nodes=(), default_weight=1, message="")` builds the root of
-  a new lineage from `(u, v)` pairs, `(u, v, weight)` triples and `(u, v, weight, attrs)`
-  quadruples.
+- `from_edges(edges, *, directed=True, nodes=(), default_weight=1, message="", multigraph=False)`
+  builds the root of a new lineage from `(u, v)` pairs, `(u, v, weight)` triples and
+  `(u, v, weight, attrs)` quadruples (with `multigraph=True`, each one a parallel edge).
 - `from_networkx(g, *, weight="weight", default_weight=1, node_id=None, attributes=False,
-  message="")` converts a NetworkX `Graph` or `DiGraph` (multigraphs are rejected); node IDs must
+  message="")` converts a NetworkX `Graph`, `DiGraph`, `MultiGraph` or `MultiDiGraph` (the last two
+  into multigraphs, keys converted with `str`); node IDs must
   be strings unless `node_id` maps them (for example `node_id=str`; a mapping that is not
   one-to-one raises `DuplicateNodeError`). Weights must be integers. With `attributes=True` every
   other node and edge attribute is copied (NumPy scalars and arrays become built-in values; `None`
   values are skipped; graph-level attributes are not copied).
-- `to_networkx(snapshot, *, weight="weight")` returns a new `DiGraph` or `Graph` with all
-  attributes; weights go to the `weight` edge attribute (`weight=None` leaves them out, and an edge
-  attribute with the same name raises `InvalidValueError`).
+- `to_networkx(snapshot, *, weight="weight")` returns a new `DiGraph` or `Graph` (`MultiDiGraph`
+  or `MultiGraph` for a multigraph, with keys) with all attributes; weights go to the `weight` edge
+  attribute (`weight=None` leaves them out, and an edge attribute with the same name raises
+  `InvalidValueError`).
 - NetworkX is optional and imported only by these two functions.
 
 ## Errors
@@ -538,13 +582,15 @@ built-in exception in parentheses, so code written against the built-ins keeps w
 | Weight above `2**64 - 1`, attribute integer outside 64 bits | (type system) | `LimitExceededError` (`OverflowError`) |
 | Null attribute, attribute value nested more than 32 levels | `InvalidArgument` | `InvalidValueError` (`ValueError`) |
 | Existing node / edge | `NodeExists`, `EdgeExists` | `NodeExistsError`, `EdgeExistsError` (`ValueError`; `.node` / `.edge`) |
+| Existing parallel edge key | `ParallelEdgeExists { u, v, key }` | `ParallelEdgeExistsError` (`EdgeExistsError`; `.edge`, `.key`) |
 | Duplicate inside a batch | `DuplicateNode`, `DuplicateEdge`, `DuplicateAttribute` | `DuplicateNodeError`, `DuplicateEdgeError`, `DuplicateAttributeError` (`ValueError`) |
 | Missing node / edge | `NodeNotFound`, `EdgeNotFound` | `NodeNotFoundError`, `EdgeNotFoundError` (`KeyError`; `args[0]` is the ID or the `(u, v)` pair) |
+| Missing parallel edge | `ParallelEdgeNotFound { u, v, key }` | `ParallelEdgeNotFoundError` (`EdgeNotFoundError`; `.edge`, `.key`) |
 | Removing an attribute that is not set | `AttributeNotFound` | `AttributeNotFoundError` (`KeyError`; `.node` or `.edge`, `.key`) |
 | Unrelated lineages, `at` to an ancestor or sibling | `UnrelatedLineage`, `NotDescendant` | `LineageError` (`ValueError`) |
 | `at` to a version without the root | `SourceMissing` | `SourceMissingError` (`ValueError`; `.node`) |
 | `Paths.diff` with another root or direction | `SourceMismatch`, `DirectionMismatch` | `IndexMismatchError` (`ValueError`) |
-| Operation for the other graph kind | `RequiresUndirected`, `RequiresDirected` | `GraphKindError` (`ValueError`) |
+| Operation for the other graph kind | `RequiresUndirected`, `RequiresDirected`, `RequiresSimpleGraph`, `RequiresMultigraph` | `GraphKindError` (`ValueError`) |
 | Directed cycle in `topological_sort` | `NotAcyclic { cycle }` | `NotAcyclicError` (`ValueError`; `.cycle`) |
 | Cycle of negative cost under real-valued costs | `NegativeCycle(cycle)` | `NegativeCycleError` (`ValueError`; `.cycle`) |
 | Invalid serialized data, corrupted repository object or ref | `InvalidFormat` | `SnapshotFormatError` (`ValueError`) |

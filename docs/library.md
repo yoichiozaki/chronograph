@@ -44,6 +44,11 @@ assert width >= alg.clique_number(club) - 1
   edge attribute instead.
 - **Degrees** count edge ends: an undirected self-loop adds 2; a directed degree is in-degree
   plus out-degree.
+- **Multigraphs** ([semantics](semantics.md#multigraphs)) are read through their projection: one
+  edge per connected pair, weighted by the smallest parallel weight, so path-based results equal
+  NetworkX's on a `MultiGraph` and structural ones ignore multiplicity (degrees count connected
+  neighbors, not parallel edges). The real-valued cost functions take the cheapest parallel edge,
+  and the temporal functions use the contacts of every parallel edge.
 - **Results** are plain Python values: dicts keyed by node ID (in ID order), lists, tuples and
   numbers. Node lists are sorted unless the order means something (paths, visit orders, tours),
   and lists of groups are sorted by their sorted members. Functions that build graphs

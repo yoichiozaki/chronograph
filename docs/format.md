@@ -12,9 +12,9 @@ history or the process, so equal content always produces identical bytes (byte-f
 is content equality, and the bytes are suitable for hashing or deduplication).
 
 Content without attributes is written as **version 1**, exactly as Chronograph 0.1–0.3 wrote it;
-content with at least one node or edge attribute, or a version with a commit timestamp, is
-written as **version 2**, which adds the timestamp and two attribute sections. Every release from
-0.4 reads both versions.
+content with at least one node or edge attribute, a version with a commit timestamp, or a
+multigraph is written as **version 2**, which adds the timestamp, two attribute sections and the
+multigraph flag. Every release from 0.4 reads both versions.
 
 ## Layout
 
@@ -25,7 +25,7 @@ All fixed-width integers are little-endian. A *varint* is an unsigned LEB128 int
 |---|---|---|
 | magic | 8 bytes | ASCII `CHRGRAPH` |
 | version | `u16` | `1` without attributes and timestamp, `2` otherwise |
-| flags | `u16` | bit 0 = directed; version 2 only: bit 1 = timestamp present, bit 2 = attributes present (at least one of the two); all other bits 0 |
+| flags | `u16` | bit 0 = directed; version 2 only: bit 1 = timestamp present, bit 2 = attributes present, bit 3 = multigraph (at least one of bits 1–3); all other bits 0 |
 | message | varint length `L`, then `L` bytes | valid UTF-8 (may be empty) |
 | timestamp (flag bit 1) | zigzag-encoded varint | the commit timestamp, any `i64` |
 | node count | varint `N` | `N < 2^32 − 1` |
@@ -114,8 +114,8 @@ ad f8 ed 44               CRC-32 of the 30 bytes above
 A decoder must reject (Rust `Error::InvalidFormat`, Python `SnapshotFormatError`):
 
 - input shorter than 16 bytes, a different magic, an unknown version or unknown flag bits (bits 1
-  and 2 are unknown in version 1), and a version-2 encoding with neither a timestamp nor
-  attributes (that content must be written as version 1);
+  to 3 are unknown in version 1), and a version-2 encoding with no timestamp, no attributes and no
+  multigraph flag (that content must be written as version 1);
 - a checksum mismatch (checked over the whole body before any other parsing);
 - truncated or non-minimal varints, varints above 64 bits, lengths or counts that exceed the
   remaining input (each node needs at least two bytes and each edge at least three, so a declared
@@ -125,6 +125,10 @@ A decoder must reject (Rust `Error::InvalidFormat`, Python `SnapshotFormatError`
 - with the attribute flag: out-of-range or non-increasing node and edge indexes, empty attribute
   lists, unordered or duplicate keys, unknown value tags, a null attribute value outside a list or
   map, values nested more than 32 levels, and no attributed node or edge at all;
+- with the multigraph flag: an edge without attributes, an edge attribute that is not a parallel
+  edge record (a map with exactly the keys `attrs`, a map, and `weight`, an integer from 0 to
+  `2^63 − 1` or the decimal string of a larger `u64`), or an edge whose weight is not the smallest
+  weight of its records;
 - trailing bytes after the last section.
 
 More than `2^32 − 2` nodes is reported as a capacity error (`CapacityExceeded` /
@@ -192,6 +196,7 @@ is its UTF-8 byte length as `u64` followed by the bytes.
 | nodes | `u64` count, then every node ID as a string, in UTF-8 byte order |
 | edges | `u64` count, then per edge: `u` as a string, `v` as a string, the weight as `u64`; sorted by `(u, v)`, undirected edges with `u <= v` |
 | attributes (only if any) | the 10 bytes `attributes` followed by one zero byte, then the node-attribute and edge-attribute sections exactly as in format version 2 |
+| multigraph (only for one) | the 10 bytes `multigraph` followed by one zero byte |
 
 The result is shown as 64 lowercase hex digits. Content without attributes has the digest it had
 in every earlier release. `tests/python/test_change_sets.py` recomputes it with Python's
@@ -202,7 +207,7 @@ identifies content but authenticates nothing.
 
 ## Compatibility
 
-- This version of Chronograph writes format version 1 for content without attributes and
+- This version of Chronograph writes format version 1 for simple graphs without attributes and
   timestamp and version 2 otherwise, and reads both (`chronograph.SNAPSHOT_FORMAT_VERSION`, Rust
   `SNAPSHOT_FORMAT_VERSION`, is the newest version, 2).
 - Releases before 0.4 read only version 1, so they can read snapshots without attributes and

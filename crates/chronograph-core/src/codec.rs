@@ -40,6 +40,7 @@ use std::sync::Arc;
 use crate::attrs::{Attrs, MAX_VALUE_DEPTH, Value};
 use crate::error::{Error, Result};
 use crate::graph::{Graph, Snapshot};
+use crate::version::Lineage;
 
 const MAGIC: &[u8; 8] = b"CHRGRAPH";
 /// Newest format version written by this build; it reads versions 1 and 2. Snapshots without
@@ -52,6 +53,8 @@ const FLAG_DIRECTED: u16 = 1;
 const FLAG_TIMESTAMP: u16 = 2;
 /// Version 2: attribute sections follow the edges.
 const FLAG_ATTRIBUTES: u16 = 4;
+/// Version 2: the graph is a multigraph (its edges' attributes are parallel-edge records).
+const FLAG_MULTIGRAPH: u16 = 8;
 const HEADER: usize = 12;
 const CHECKSUM: usize = 4;
 
@@ -184,7 +187,8 @@ pub(crate) fn encode(snapshot: &Snapshot) -> Vec<u8> {
     let timestamp = snapshot.timestamp();
     let mut out = Vec::with_capacity(HEADER + CHECKSUM + nodes.len() * 8 + edges.len() * 6);
     out.extend_from_slice(MAGIC);
-    let version = if attributed || timestamp.is_some() {
+    let multi = snapshot.is_multigraph();
+    let version = if attributed || timestamp.is_some() || multi {
         FORMAT_VERSION
     } else {
         FORMAT_PLAIN
@@ -200,6 +204,9 @@ pub(crate) fn encode(snapshot: &Snapshot) -> Vec<u8> {
     }
     if attributed {
         flags |= FLAG_ATTRIBUTES;
+    }
+    if multi {
+        flags |= FLAG_MULTIGRAPH;
     }
     out.extend_from_slice(&flags.to_le_bytes());
     put_bytes(&mut out, snapshot.message().as_bytes());
@@ -412,16 +419,18 @@ pub(crate) fn decode(data: &[u8]) -> Result<Decoded> {
     let known = if version == FORMAT_PLAIN {
         FLAG_DIRECTED
     } else {
-        FLAG_DIRECTED | FLAG_TIMESTAMP | FLAG_ATTRIBUTES
+        FLAG_DIRECTED | FLAG_TIMESTAMP | FLAG_ATTRIBUTES | FLAG_MULTIGRAPH
     };
     if flags & !known != 0 {
         return Err(invalid(format!(
             "unknown flags {flags:#06x} for format version {version}"
         )));
     }
-    if version == FORMAT_VERSION && flags & (FLAG_TIMESTAMP | FLAG_ATTRIBUTES) == 0 {
+    if version == FORMAT_VERSION
+        && flags & (FLAG_TIMESTAMP | FLAG_ATTRIBUTES | FLAG_MULTIGRAPH) == 0
+    {
         return Err(invalid(format!(
-            "content without attributes or a timestamp must use format version {FORMAT_PLAIN}"
+            "a simple graph without attributes or a timestamp must use format version {FORMAT_PLAIN}"
         )));
     }
     let (body, tail) = data.split_at(data.len() - CHECKSUM);
@@ -496,7 +505,9 @@ pub(crate) fn decode(data: &[u8]) -> Result<Decoded> {
             r.remaining()
         )));
     }
-    let mut g = Graph::new(directed);
+    let multi = flags & FLAG_MULTIGRAPH != 0;
+    let mut g = Graph::with_lineage(Lineage::with_kind(directed, multi));
+    g.unlocked = true;
     g.add_nodes(nodes.iter().copied())?;
     g.add_edges(edges.iter().copied())?;
     g.set_node_attrs(node_attrs.into_iter().flat_map(|(i, attrs)| {
@@ -507,6 +518,10 @@ pub(crate) fn decode(data: &[u8]) -> Result<Decoded> {
         let (u, v, _) = edges[i];
         attrs.into_iter().map(move |(k, value)| (u, v, k, value))
     }))?;
+    g.unlocked = false;
+    if multi {
+        crate::multi::check_projection(&g, &edges)?;
+    }
     Ok((g, message, timestamp))
 }
 

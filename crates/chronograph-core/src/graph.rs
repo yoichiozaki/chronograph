@@ -384,19 +384,23 @@ pub(crate) fn edge_target(u: &str, v: &str) -> AttrTarget {
 /// # Ok::<(), chronograph_core::Error>(())
 /// ```
 pub struct Graph {
-    lineage: Arc<Lineage>,
+    pub(crate) lineage: Arc<Lineage>,
     parent: Option<Arc<VersionMeta>>,
     pub(crate) state: GraphState,
     /// `None` for a workspace without parent (nothing to diff against).
     pending: Option<Pending>,
     dirty: bool,
     storage: StorageStats,
+    /// Set while the multigraph layer edits the projected edges of a multigraph lineage, which
+    /// the public edge methods refuse otherwise (see `multi`).
+    pub(crate) unlocked: bool,
 }
 
 impl fmt::Debug for Graph {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Graph")
             .field("directed", &self.lineage.directed)
+            .field("multigraph", &self.lineage.multi)
             .field("nodes", &self.state.node_count())
             .field("edges", &self.state.edge_count)
             .field("parent", &self.parent.as_ref().map(|p| p.id()))
@@ -408,13 +412,18 @@ impl fmt::Debug for Graph {
 impl Graph {
     /// Creates an empty workspace that starts a new lineage.
     pub fn new(directed: bool) -> Self {
+        Graph::with_lineage(Lineage::new(directed))
+    }
+
+    pub(crate) fn with_lineage(lineage: Arc<Lineage>) -> Self {
         Graph {
-            lineage: Lineage::new(directed),
+            lineage,
             parent: None,
             state: GraphState::default(),
             pending: None,
             dirty: false,
             storage: StorageStats::default(),
+            unlocked: false,
         }
     }
 
@@ -431,6 +440,17 @@ impl Graph {
     /// Whether edge orientation matters.
     pub fn is_directed(&self) -> bool {
         self.lineage.directed
+    }
+
+    /// `RequiresSimpleGraph` in a multigraph lineage, whose edges change through their parallel
+    /// edges (see [`Graph::add_parallel_edge`]).
+    #[inline]
+    pub(crate) fn require_simple(&self) -> Result<()> {
+        if self.lineage.multi && !self.unlocked {
+            Err(Error::RequiresSimpleGraph)
+        } else {
+            Ok(())
+        }
     }
 
     /// Number of nodes in the working state.
@@ -881,6 +901,7 @@ impl Graph {
         I: IntoIterator<Item = (S, S)>,
         S: AsRef<str>,
     {
+        self.require_simple()?;
         let edges: Vec<(S, S)> = edges.into_iter().collect();
         let resolved =
             self.resolve_existing_edges(edges.iter().map(|(u, v)| (u.as_ref(), v.as_ref())))?;
@@ -902,6 +923,7 @@ impl Graph {
         I: IntoIterator<Item = (S, S, u64)>,
         S: AsRef<str>,
     {
+        self.require_simple()?;
         let edges: Vec<(S, S, u64)> = edges.into_iter().collect();
         let resolved =
             self.resolve_existing_edges(edges.iter().map(|(u, v, _)| (u.as_ref(), v.as_ref())))?;
@@ -998,6 +1020,7 @@ impl Graph {
 
     /// Adds an edge. Errors: missing endpoint (`NodeNotFound`), existing edge (`EdgeExists`).
     pub fn add_edge(&mut self, u: &str, v: &str, weight: u64) -> Result<()> {
+        self.require_simple()?;
         let (hu, hv) = (self.resolve(u)?, self.resolve(v)?);
         let names = self.lineage.symbols.view();
         if self.state.edge_weight(hu, hv, &names).is_some() {
@@ -1020,6 +1043,7 @@ impl Graph {
         I: IntoIterator<Item = (S, S, u64)>,
         S: AsRef<str>,
     {
+        self.require_simple()?;
         let edges: Vec<(S, S, u64)> = edges.into_iter().collect();
         if edges.is_empty() {
             return Ok(());
@@ -1197,6 +1221,7 @@ impl Graph {
 
     /// Removes an existing edge and its attributes.
     pub fn remove_edge(&mut self, u: &str, v: &str) -> Result<()> {
+        self.require_simple()?;
         let (hu, hv) = (self.resolve(u)?, self.resolve(v)?);
         let names = self.lineage.symbols.view();
         let w = self
@@ -1213,6 +1238,7 @@ impl Graph {
 
     /// Changes the weight of an existing edge (one logical change, even if repeated).
     pub fn set_weight(&mut self, u: &str, v: &str, weight: u64) -> Result<()> {
+        self.require_simple()?;
         let (hu, hv) = (self.resolve(u)?, self.resolve(v)?);
         let names = self.lineage.symbols.view();
         let old = self
@@ -1403,6 +1429,7 @@ impl Graph {
         S: AsRef<str>,
         K: AsRef<str>,
     {
+        self.require_simple()?;
         let items: Vec<(S, S, K, Value)> = items.into_iter().collect();
         let mut plan: BTreeMap<(Handle, Handle), Vec<AttrWrite>> = BTreeMap::new();
         let mut seen: HashSet<((Handle, Handle), &str)> = HashSet::with_capacity(items.len());
@@ -1448,6 +1475,7 @@ impl Graph {
         S: AsRef<str>,
         K: AsRef<str>,
     {
+        self.require_simple()?;
         let items: Vec<(S, S, K)> = items.into_iter().collect();
         let mut plan: BTreeMap<(Handle, Handle), Vec<Arc<str>>> = BTreeMap::new();
         let mut seen: HashSet<((Handle, Handle), &str)> = HashSet::with_capacity(items.len());
@@ -1652,6 +1680,7 @@ impl Snapshot {
             pending: None,
             dirty: false,
             storage: StorageStats::default(),
+            unlocked: false,
         };
         let mut cur = &self.inner.meta;
         while !Arc::ptr_eq(cur, target) {
@@ -1929,6 +1958,11 @@ impl Snapshot {
                 let mut sections = Vec::new();
                 crate::codec::encode_attribute_sections(self, &mut sections);
                 h.update(&sections);
+            }
+            // Likewise for the multigraph marker (a multigraph and a simple graph never share a
+            // digest, even with equal projections).
+            if self.is_multigraph() {
+                h.update(b"multigraph\0");
             }
             h.finish()
         })
@@ -2306,6 +2340,7 @@ impl Snapshot {
             pending: Some(Pending::default()),
             dirty: false,
             storage: StorageStats::default(),
+            unlocked: false,
         }
     }
 

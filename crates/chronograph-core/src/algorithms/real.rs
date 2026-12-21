@@ -21,7 +21,8 @@ use std::sync::Arc;
 
 use super::frozen::{Frozen, NONE};
 use super::{
-    NodeMap, Path, RealEdge, TotalF64, for_each_attributed_edge, require_undirected, to_map,
+    NodeMap, Path, RealEdge, TotalF64, for_each_attributed_edge, for_each_parallel_edge,
+    require_undirected, to_map,
 };
 use crate::attrs::Value;
 use crate::error::{Error, Result};
@@ -40,17 +41,39 @@ impl Costs {
         for v in 0..g.n() {
             out.extend(g.out_w(v).iter().map(|&w| w as f64));
         }
+        let invalid = |u: usize, v: usize, value: &Value| {
+            Error::InvalidArgument(format!(
+                "edge ({:?}, {:?}): attribute {weight:?} must be an int, a float or +inf, got \
+                 {value}",
+                &*g.ids[u], &*g.ids[v]
+            ))
+        };
+        if snapshot.is_multigraph() {
+            // The cheapest parallel edge: its cost attribute, or its own weight without one.
+            let mut set = vec![false; out.len()];
+            for_each_parallel_edge(snapshot, g, |u, v, w, attrs| {
+                let cost = match attrs.get(weight) {
+                    Some(value) => number(value).ok_or_else(|| invalid(u, v, value))?,
+                    None => w as f64,
+                };
+                let mut slots = vec![slot(g.out(u), g.out_start(u), v)];
+                if !g.directed && u != v {
+                    slots.push(slot(g.out(v), g.out_start(v), u));
+                }
+                for s in slots {
+                    if !set[s] || cost < out[s] {
+                        (out[s], set[s]) = (cost, true);
+                    }
+                }
+                Ok(())
+            })?;
+            return Ok(Costs { out });
+        }
         for_each_attributed_edge(snapshot, g, |u, v, attrs| {
             let Some(value) = attrs.get(weight) else {
                 return Ok(());
             };
-            let cost = number(value).ok_or_else(|| {
-                Error::InvalidArgument(format!(
-                    "edge ({:?}, {:?}): attribute {weight:?} must be an int, a float or +inf, \
-                     got {value}",
-                    &*g.ids[u], &*g.ids[v]
-                ))
-            })?;
+            let cost = number(value).ok_or_else(|| invalid(u, v, value))?;
             out[slot(g.out(u), g.out_start(u), v)] = cost;
             if !g.directed && u != v {
                 out[slot(g.out(v), g.out_start(v), u)] = cost;

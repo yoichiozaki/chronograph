@@ -69,6 +69,7 @@ mod extension;
 mod flow;
 mod graph;
 mod merge;
+pub mod multi;
 mod pvec;
 mod repo;
 mod rewrite;
@@ -99,6 +100,7 @@ pub use extension::{
 pub use flow::{FlowStats, MaxFlow, max_flow};
 pub use graph::{AttributedEdge, Graph, SharingReport, Snapshot, StorageStats};
 pub use merge::{Conflict, merge, merge_at};
+pub use multi::{ParallelEdge, ParallelState};
 pub use repo::{CommitId, CommitInfo, Repository};
 pub use rewrite::{amend, rebase, revert};
 pub use sssp::{

@@ -91,10 +91,11 @@ extension) followed by acceptance, and an external Cargo project that depends on
 | Time travel | `tests/time_travel.rs` | every ancestor of random branching histories rebuilt and compared byte for byte with the committed version; rebuilt versions diff, branch and move indexes like the originals; timestamp rules, `as_of`, serialization; version ID parsing |
 | Real-valued costs | `tests/real_weights.rs` | Dijkstra, Bellman–Ford, Johnson, negative cycles and spanning edges vs brute force over 900 random graphs with exact dyadic costs |
 | Temporal paths | `tests/temporal.rs` | earliest arrival (with paths), latest departure, fastest and shortest journeys vs enumeration of every journey on 500 random contact graphs (instantaneous chains included); time windows |
+| Multigraphs | `tests/multigraph.rs`, `tests/python/test_multigraph.py` | random parallel-edge edits vs a model (480 versions, round trips and digests), 300 random merges vs a per-key three-way model, refused single-edge edits, node-removal conflicts, history operations, forged encodings, the library on parallel edges; NetworkX `MultiGraph`/`MultiDiGraph` as the oracle in Python |
 | Repositories | `tests/repository.rs`, `tests/python/test_repository.py` | commit IDs equal for equal histories and distinct otherwise; store and load of random histories across handles; loaded branches merge; compare-and-swap refs; 6 threads × 15 concurrent publishes and 6 × 12 serializable increments with no lost update; 4 processes × 12 updates and transactions; every corrupted object detected; push, fetch, pull, clone and divergence; stale locks and timeouts |
 | Threads | `tests/threads.rs` | concurrent branches and queries, `Send + Sync` |
 | Properties | `tests/properties.rs` | proptest version trees vs model oracles (see below); quick subset in every run, 1,000 + 1,000 histories in `full` |
-| Controls | `tests/controls.rs` + `scripts/mutation_controls.py` | 26 deliberate mutants, each caught by a named test |
+| Controls | `tests/controls.rs` + `scripts/mutation_controls.py` | 28 deliberate mutants, each caught by a named test |
 | Stress | `tests/stress.rs` | 1,000,000-commit drop and 100,000-vertex chain traversals on 256 KiB stacks in child processes |
 | External algorithm | `crates/chronograph-ext-example/tests` | public extension API on branches and deletions; failing user algorithm |
 | Algorithm library | `tests/python/test_alg_*.py`, `crates/chronograph-core/src/algorithms/hashing.rs` (BLAKE2b vectors) | more than 300 static algorithms against NetworkX's pure-Python implementations (exact equality where NetworkX is deterministic: WL hashes, planar embeddings, Kuratowski subgraphs, Kernighan–Lin, label propagation, triadic census, PageRank, generators), brute force (orderings, colorings, subsets, permutations, Hamiltonian paths, treewidth, feedback arc sets, Tutte evaluations), exact rational elimination (resistance distances), an independent Jacobi eigen-solver and Taylor-series exponentials (spectra, communicability), the push algorithm's error bound and closed forms |
@@ -175,6 +176,8 @@ named test to fail:
 | contacts of one instant are scanned once (no same-instant chains) | `instantaneous_contacts_chain_at_one_instant` |
 | a ref update ignores the expected commit (no compare-and-swap) | `ref_updates_compare_and_swap` |
 | a serializable update compares with a re-read tip (lost update) | `update_reruns_after_a_concurrent_write` |
+| a multigraph projects the most expensive parallel edge | `projection_is_the_cheapest_parallel_edge` |
+| multigraph change sets are applied to the projected edges directly | `multigraph_merges_recompute_the_projection` |
 
 It also runs the quick property campaign against one mutant and checks that the campaign fails and
 writes minimized reports, and that the promoted reductions fail on that mutant.

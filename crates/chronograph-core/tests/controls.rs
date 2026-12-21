@@ -509,3 +509,49 @@ fn update_reruns_after_a_concurrent_write() {
     assert_eq!(counter(&out), 2);
     assert_eq!(counter(&repo.checkout("c").unwrap()), 2);
 }
+
+/// A multigraph's projected edge has the smallest parallel weight.
+#[test]
+fn projection_is_the_cheapest_parallel_edge() {
+    let mut g = Graph::new_multi(true);
+    g.add_nodes(["a", "b"]).unwrap();
+    g.add_parallel_edge(
+        "a",
+        "b",
+        None,
+        7,
+        Vec::<(&str, chronograph_core::Value)>::new(),
+    )
+    .unwrap();
+    g.add_parallel_edge(
+        "a",
+        "b",
+        None,
+        2,
+        Vec::<(&str, chronograph_core::Value)>::new(),
+    )
+    .unwrap();
+    assert_eq!(g.commit("").weight("a", "b").unwrap(), 2);
+}
+
+/// Merging multigraph branches applies parallel edges as records and recomputes the projection:
+/// two new parallel edges with different weights on the two sides merge without conflict.
+#[test]
+fn multigraph_merges_recompute_the_projection() {
+    let none = Vec::<(&str, chronograph_core::Value)>::new;
+    let mut g = Graph::new_multi(false);
+    g.add_nodes(["a", "b"]).unwrap();
+    g.add_parallel_edge("a", "b", Some("base"), 9, none())
+        .unwrap();
+    let base = g.commit("base");
+    let mut ours = base.branch();
+    ours.add_parallel_edge("a", "b", Some("ours"), 5, none())
+        .unwrap();
+    let mut theirs = base.branch();
+    theirs
+        .add_parallel_edge("a", "b", Some("theirs"), 3, none())
+        .unwrap();
+    let merged = merge(&ours.commit("ours"), &theirs.commit("theirs"), "merge").unwrap();
+    assert_eq!(merged.parallel_edge_count().unwrap(), 3);
+    assert_eq!(merged.weight("a", "b").unwrap(), 3);
+}

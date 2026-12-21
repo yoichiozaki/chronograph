@@ -298,4 +298,15 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     exactly when `ours` is the remote tip. Rejected: implicit merges during push (conflicts would
     surface on the remote side) and multi-parent commits (every history walk, `as_of` and index
     move relies on a single parent chain).
+53. **Parallel edges are records on a projected edge.** A multigraph stores each pair's parallel
+    edges as the attributes of one *projected* edge (key ↦ `{attrs, weight}` record) whose weight
+    is the smallest parallel weight, and the single-edge editing methods refuse multigraphs. The
+    adjacency every index and algorithm reads stays a simple graph with the multigraph path
+    semantics (cheapest parallel edge), so none of the incremental indexes, bounds or acceptance
+    rules change; and because records are attributes, versioning, diffs, histories,
+    serialization, digests and repositories cover parallel edges for free. Change sets are applied
+    at the record level, with the projected edges recomputed, which makes merges combine parallel
+    edges key by key. Rejected: duplicate adjacency entries (every index assumes one arc per
+    pair), aggregating into the weight only (loses per-edge data) and subdividing edges with hidden
+    nodes (changes hop counts, degrees and triangles).
 

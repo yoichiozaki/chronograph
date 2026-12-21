@@ -45,6 +45,7 @@ DIFF = "crates/chronograph-core/src/diff.rs"
 REAL = "crates/chronograph-core/src/algorithms/real.rs"
 TEMPORAL = "crates/chronograph-core/src/algorithms/temporal.rs"
 REPO = "crates/chronograph-core/src/repo.rs"
+MULTI = "crates/chronograph-core/src/multi.rs"
 
 MUTATIONS = [
     Mutation(
@@ -243,6 +244,20 @@ MUTATIONS = [
         "            match self.update_ref(name, Some(id), tip_id) {",
         "            match self.update_ref(name, Some(id), self.get_ref(name)?) {",
         "update_reruns_after_a_concurrent_write",
+    ),
+    Mutation(
+        "a multigraph projects the most expensive parallel edge",
+        MULTI,
+        "        let least = self.edge_attrs(u, v)?.values().map(weight_of).min();",
+        "        let least = self.edge_attrs(u, v)?.values().map(weight_of).max();",
+        "projection_is_the_cheapest_parallel_edge",
+    ),
+    Mutation(
+        "multigraph change sets are applied to the projected edges directly",
+        MERGE,
+        "        if self.lineage.multi && !self.unlocked {",
+        "        if false && self.lineage.multi && !self.unlocked {",
+        "multigraph_merges_recompute_the_projection",
     ),
 ]
 

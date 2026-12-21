@@ -72,6 +72,19 @@ lists the remaining limits and their reasons.
   `RefConflictError` and `NotFastForwardError` (Rust `Error::Io`, `Locked`, `CommitNotFound`,
   `RefNotFound`, `RefConflict`, `NotFastForward` and `ErrorKind::Io`). Rust also gains
   `Graph::head` (the clean workspace's version).
+- **Multigraphs** ([semantics](docs/semantics.md#multigraphs); [decision 53](docs/decisions.md)):
+  `Graph(multigraph=True)` (Rust `Graph::new_multi`) holds any number of keyed parallel edges per
+  pair with their own weights and attributes — `add_parallel_edge`, `set_parallel_edge`,
+  `remove_parallel_edge`, `parallel_edges`, `parallel_edge`, `parallel_edge_count`,
+  `parallel_edge_history` (Rust `ParallelEdge`, `ParallelState`). Indexes and the library run on
+  the projection (one edge per pair, smallest weight); real-valued costs take the cheapest
+  parallel edge and temporal paths use every parallel edge's contacts. Diffs, merges (key by
+  key), `rebase`, `amend`, `revert`, histories, serialization (format flag bit 3), digests and
+  repositories cover parallel edges. NetworkX `MultiGraph`/`MultiDiGraph` convert both ways and
+  `from_edges(..., multigraph=True)` builds one. New errors `ParallelEdgeExistsError` and
+  `ParallelEdgeNotFoundError` (Rust `ParallelEdgeExists`, `ParallelEdgeNotFound`,
+  `RequiresSimpleGraph`, `RequiresMultigraph`). Tested against a model, a three-way model of
+  300 random merges and NetworkX.
 - Five more mutation controls (24 in total) for the new features.
 
 ### Changed

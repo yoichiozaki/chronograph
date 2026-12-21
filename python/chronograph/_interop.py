@@ -67,6 +67,7 @@ def from_edges(
     nodes: Iterable[str] = (),
     default_weight: int = 1,
     message: str = "",
+    multigraph: bool = False,
 ) -> Snapshot:
     """Builds the root snapshot of a new lineage from an edge list.
 
@@ -74,13 +75,14 @@ def from_edges(
     ``(u, v, weight, attrs)`` quadruples whose ``attrs`` mapping becomes the edge's attributes.
     Every endpoint becomes a node; ``nodes`` adds further (for example isolated) nodes. Node IDs
     must be strings and weights integers in ``0..=2**64 - 1``. A repeated edge raises
-    :class:`~chronograph.DuplicateEdgeError` (for undirected graphs in either orientation).
+    :class:`~chronograph.DuplicateEdgeError` (for undirected graphs in either orientation), unless
+    ``multigraph=True``: then every item becomes a parallel edge with an automatic key.
 
     Example::
 
         snap = cg.from_edges([("a", "b", 2), ("b", "c")], directed=False, message="import")
     """
-    graph = Graph(directed=directed)
+    graph = Graph(directed=directed, multigraph=multigraph)
     known: set[str] = set()
     pending: list[str] = []
 
@@ -95,6 +97,7 @@ def from_edges(
         note(node)
     triples: list[tuple[Any, Any, Any]] = []
     attributes: dict[tuple[Any, Any], Any] = {}
+    multi_attrs: list[Any] = []
     for edge in edges:
         if len(edge) == 2:
             u, v = edge
@@ -103,7 +106,7 @@ def from_edges(
             u, v, w = edge
         elif len(edge) == 4:
             u, v, w, attrs = edge
-            if attrs:
+            if attrs and not multigraph:
                 attributes[(u, v)] = attrs
         else:
             raise TypeError(
@@ -113,7 +116,12 @@ def from_edges(
         note(u)
         note(v)
         triples.append((u, v, w))
+        multi_attrs.append(edge[3] if len(edge) == 4 else None)
     graph.add_nodes(pending)
+    if multigraph:
+        for i, (u, v, w) in enumerate(triples):
+            graph.add_parallel_edge(u, v, w, multi_attrs[i])
+        return graph.commit(message)
     for chunk in _chunks(triples):
         graph.add_edges(chunk)
     if attributes:
@@ -137,11 +145,10 @@ def from_networkx(
     strings unless ``node_id`` maps each node to a unique string (for example ``node_id=str``).
     With ``attributes=True`` every other node and edge attribute is copied too: keys must be
     strings, values supported attribute values (NumPy scalars and arrays are converted to
-    built-in values), and ``None`` values are skipped. Graph-level attributes are not copied.
-    Multigraphs are rejected because chronograph stores at most one edge per node pair.
+    built-in values), and ``None`` values are skipped. Graph-level attributes are not copied. A
+    ``MultiGraph`` or ``MultiDiGraph`` becomes a multigraph whose parallel edges keep their keys
+    (converted with ``str``).
     """
-    if graph.is_multigraph():
-        raise TypeError("multigraphs are not supported (chronograph stores one edge per node pair)")
     convert: Callable[[Hashable], Any] = node_id if node_id is not None else (lambda node: node)
     ids: dict[Hashable, Any] = {}
     seen: dict[Any, Hashable] = {}
@@ -153,8 +160,18 @@ def from_networkx(
             raise DuplicateNodeError(f"node_id maps both {seen[cid]!r} and {node!r} to {cid!r}", cid)
         seen[cid] = node
         ids[node] = cid
-    snapshot_graph = Graph(directed=graph.is_directed())
+    snapshot_graph = Graph(directed=graph.is_directed(), multigraph=graph.is_multigraph())
     snapshot_graph.add_nodes(ids.values())
+    if graph.is_multigraph():
+        if attributes:
+            snapshot_graph.set_node_attributes(
+                {ids[node]: values for node, data in graph.nodes(data=True) if (values := _imported_attrs(data, None))}
+            )
+        for u, v, key, data in graph.edges(keys=True, data=True):  # type: ignore[call-overload]
+            w = default_weight if weight is None else _plain(data.get(weight, default_weight))
+            extra = _imported_attrs(data, weight) if attributes else None
+            snapshot_graph.add_parallel_edge(ids[u], ids[v], w, extra, key=str(key))
+        return snapshot_graph.commit(message)
 
     def triples() -> Iterable[tuple[Any, Any, Any]]:
         for u, v, data in graph.edges(data=True):
@@ -178,14 +195,29 @@ def from_networkx(
 
 
 def to_networkx(snapshot: Snapshot, *, weight: str | None = "weight") -> nx.Graph[str]:
-    """Returns a new NetworkX ``DiGraph`` (or ``Graph`` if undirected) with the snapshot's nodes,
-    edges and attributes; weights are stored in the ``weight`` edge attribute (``weight=None``
-    leaves them out). :class:`~chronograph.InvalidValueError` if an edge has an attribute with
-    the same name as ``weight``. Requires ``networkx``."""
+    """Returns a new NetworkX ``DiGraph`` (or ``Graph`` if undirected; ``MultiDiGraph`` or
+    ``MultiGraph`` with the parallel edges and their keys for a multigraph) with the snapshot's
+    nodes, edges and attributes; weights are stored in the ``weight`` edge attribute
+    (``weight=None`` leaves them out). :class:`~chronograph.InvalidValueError` if an edge has an
+    attribute with the same name as ``weight``. Requires ``networkx``."""
     try:
         import networkx as nx
     except ImportError as exc:  # pragma: no cover - exercised only without networkx
         raise ImportError("to_networkx requires networkx (pip install networkx)") from exc
+    if snapshot.multigraph:
+        multi: nx.MultiGraph[str] = nx.MultiDiGraph() if snapshot.directed else nx.MultiGraph()
+        multi.add_nodes_from(snapshot.nodes(data=True))
+        for u, v, key, w, attrs in snapshot.parallel_edges(data=True):
+            values: dict[str, Any] = dict(attrs)
+            if weight is not None:
+                if weight in values:
+                    raise InvalidValueError(
+                        f"parallel edge ({u!r}, {v!r}, {key!r}) has an attribute {weight!r}, which is "
+                        "also the weight attribute name; pass weight=None or another name"
+                    )
+                values[weight] = w
+            multi.add_edge(u, v, key=key, **values)
+        return multi
     out: nx.Graph[str] = nx.DiGraph() if snapshot.directed else nx.Graph()
     if not snapshot.has_attributes:
         out.add_nodes_from(snapshot.nodes())

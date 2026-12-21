@@ -642,20 +642,15 @@ pub fn time_window(
     let inside = |t: &Value| {
         compare(t, start) != std::cmp::Ordering::Less && compare(t, end) == std::cmp::Ordering::Less
     };
-    let mut out = Graph::new(snapshot.is_directed());
-    for (id, attrs) in snapshot.nodes_with_attrs() {
-        out.add_node_with_attrs(&id, attrs.iter().map(|(k, v)| (k.clone(), v.clone())))?;
-    }
-    for (u, v, w, attrs) in snapshot.edges_with_attrs() {
-        let Some(times) = attrs.get(time) else {
-            continue;
-        };
-        let mut kept: Attrs = (*attrs).clone();
+    // The attributes an edge keeps in the window, `None` if it has no contact there.
+    let keep = |attrs: &Attrs| -> Option<Attrs> {
+        let times = attrs.get(time)?;
+        let mut kept: Attrs = attrs.clone();
         match times {
             Value::List(items) => {
                 let keep: Vec<bool> = items.iter().map(inside).collect();
                 if !keep.contains(&true) {
-                    continue;
+                    return None;
                 }
                 let filter = |list: &[Value]| -> Value {
                     Value::from(
@@ -673,11 +668,32 @@ pub fn time_window(
             }
             one => {
                 if !inside(one) {
-                    continue;
+                    return None;
                 }
             }
         }
-        out.add_edge_with_attrs(&u, &v, w, kept)?;
+        Some(kept)
+    };
+    let mut out = if snapshot.is_multigraph() {
+        Graph::new_multi(snapshot.is_directed())
+    } else {
+        Graph::new(snapshot.is_directed())
+    };
+    for (id, attrs) in snapshot.nodes_with_attrs() {
+        out.add_node_with_attrs(&id, attrs.iter().map(|(k, v)| (k.clone(), v.clone())))?;
+    }
+    if snapshot.is_multigraph() {
+        for e in snapshot.parallel_edges()? {
+            if let Some(kept) = keep(&e.attrs) {
+                out.add_parallel_edge(&e.u, &e.v, Some(&e.key), e.weight, kept)?;
+            }
+        }
+    } else {
+        for (u, v, w, attrs) in snapshot.edges_with_attrs() {
+            if let Some(kept) = keep(&attrs) {
+                out.add_edge_with_attrs(&u, &v, w, kept)?;
+            }
+        }
     }
     Ok(out.commit("time window"))
 }

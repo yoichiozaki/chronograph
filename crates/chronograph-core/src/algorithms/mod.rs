@@ -273,13 +273,17 @@ pub(crate) fn new_snapshot(
 }
 
 /// Calls `f(u, v, attrs)` for every edge with attributes, as node indexes of `g` (the tail first
-/// for a directed edge; any orientation for an undirected one), in no particular order.
+/// for a directed edge; any orientation for an undirected one), in no particular order. In a
+/// multigraph, once per parallel edge with that parallel edge's attributes.
 /// `O(n + attributed edges)`.
 pub(crate) fn for_each_attributed_edge(
     snapshot: &Snapshot,
     g: &Frozen,
     mut f: impl FnMut(usize, usize, &crate::attrs::Attrs) -> Result<()>,
 ) -> Result<()> {
+    if snapshot.is_multigraph() {
+        return for_each_parallel_edge(snapshot, g, |u, v, _, attrs| f(u, v, attrs));
+    }
     let state = snapshot.state();
     if state.edge_attrs.len() == 0 {
         return Ok(());
@@ -297,6 +301,32 @@ pub(crate) fn for_each_attributed_edge(
                 index[*other as usize] as usize,
                 attrs,
             )?;
+        }
+    }
+    Ok(())
+}
+
+/// Calls `f(u, v, weight, attrs)` for every parallel edge of a multigraph, as node indexes of
+/// `g` (orientation as in [`for_each_attributed_edge`]), in no particular order.
+pub(crate) fn for_each_parallel_edge(
+    snapshot: &Snapshot,
+    g: &Frozen,
+    mut f: impl FnMut(usize, usize, u64, &crate::attrs::Attrs) -> Result<()>,
+) -> Result<()> {
+    let state = snapshot.state();
+    let mut index = vec![frozen::NONE; state.bound];
+    for (i, &h) in g.handles.iter().enumerate() {
+        index[h as usize] = i as u32;
+    }
+    for (owner, bucket) in state.edge_attrs.iter() {
+        let Some(bucket) = bucket else { continue };
+        for (other, records) in bucket.iter() {
+            let (u, v) = (index[owner] as usize, index[*other as usize] as usize);
+            for record in records.values() {
+                if let Some((weight, attrs)) = crate::multi::decode_record(record) {
+                    f(u, v, weight, &attrs)?;
+                }
+            }
         }
     }
     Ok(())

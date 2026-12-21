@@ -19,15 +19,22 @@ static NEXT_LINEAGE: AtomicU64 = AtomicU64::new(1);
 pub(crate) struct Lineage {
     pub(crate) id: u64,
     pub(crate) directed: bool,
+    /// Whether the lineage is a multigraph (parallel edges; see `multi`).
+    pub(crate) multi: bool,
     pub(crate) symbols: SymbolTable,
     next_seq: AtomicU64,
 }
 
 impl Lineage {
     pub(crate) fn new(directed: bool) -> Arc<Self> {
+        Lineage::with_kind(directed, false)
+    }
+
+    pub(crate) fn with_kind(directed: bool, multi: bool) -> Arc<Self> {
         Arc::new(Lineage {
             id: NEXT_LINEAGE.fetch_add(1, Ordering::Relaxed),
             directed,
+            multi,
             symbols: SymbolTable::default(),
             next_seq: AtomicU64::new(0),
         })

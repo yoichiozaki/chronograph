@@ -153,6 +153,29 @@ pub enum Error {
     },
     /// A lock file (the path) is held by another writer, or was left behind by one that stopped.
     Locked(String),
+    /// The edges of a multigraph change through their parallel edges (see
+    /// [crate::Graph::add_parallel_edge]), not through the single-edge methods.
+    RequiresSimpleGraph,
+    /// The operation is only defined for multigraphs ([crate::Graph::new_multi]).
+    RequiresMultigraph,
+    /// A parallel edge with this key already connects the two nodes.
+    ParallelEdgeExists {
+        /// One endpoint (the tail if directed).
+        u: String,
+        /// The other endpoint.
+        v: String,
+        /// The key.
+        key: String,
+    },
+    /// No parallel edge with this key connects the two nodes.
+    ParallelEdgeNotFound {
+        /// One endpoint (the tail if directed).
+        u: String,
+        /// The other endpoint.
+        v: String,
+        /// The key.
+        key: String,
+    },
 }
 
 /// The node or edge an attribute error refers to (edges as given by the caller).
@@ -187,7 +210,8 @@ impl Error {
             | Error::EdgeNotFound(..)
             | Error::AttributeNotFound { .. }
             | Error::CommitNotFound(_)
-            | Error::RefNotFound(_) => ErrorKind::NotFound,
+            | Error::RefNotFound(_)
+            | Error::ParallelEdgeNotFound { .. } => ErrorKind::NotFound,
             Error::Overflow(_) | Error::CapacityExceeded => ErrorKind::Overflow,
             Error::Io { .. } | Error::Locked(_) => ErrorKind::Io,
             _ => ErrorKind::InvalidValue,
@@ -310,6 +334,23 @@ impl fmt::Display for Error {
                 f,
                 "{path} is locked by another writer; if none is running, delete the lock file"
             ),
+            Error::RequiresSimpleGraph => write!(
+                f,
+                "the edges of a multigraph change through its parallel edges (add_parallel_edge, 
+                 remove_parallel_edge, set_parallel_edge)"
+            ),
+            Error::RequiresMultigraph => {
+                write!(f, "this operation is only defined for multigraphs")
+            }
+            Error::ParallelEdgeExists { u, v, key } => {
+                write!(
+                    f,
+                    "parallel edge ({u:?}, {v:?}) with key {key:?} already exists"
+                )
+            }
+            Error::ParallelEdgeNotFound { u, v, key } => {
+                write!(f, "parallel edge ({u:?}, {v:?}) with key {key:?} not found")
+            }
         }
     }
 }

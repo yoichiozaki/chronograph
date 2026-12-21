@@ -199,6 +199,11 @@ impl Graph {
     /// # Ok::<(), chronograph_core::Error>(())
     /// ```
     pub fn apply_diff(&mut self, changes: &GraphDiff) -> Result<()> {
+        if self.lineage.multi && !self.unlocked {
+            // Parallel edges are records; the projected edges follow from them.
+            let plan = self.plan_multi(changes)?;
+            return self.unlocked(|g| g.apply_diff(&plan));
+        }
         let directed = self.is_directed();
         let key = |u: &str, v: &str| -> (String, String) {
             if directed || u <= v {

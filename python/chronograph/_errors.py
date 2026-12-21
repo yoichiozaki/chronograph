@@ -55,6 +55,8 @@ __all__ = [
     "NotConnectedError",
     "NotFastForwardError",
     "NotFoundError",
+    "ParallelEdgeExistsError",
+    "ParallelEdgeNotFoundError",
     "RefConflictError",
     "RefNotFoundError",
     "ReplayConflictError",
@@ -179,6 +181,29 @@ class EdgeExistsError(_EdgeDetail):
     undirected (see :attr:`edge`)."""
 
 
+class ParallelEdgeExistsError(EdgeExistsError):
+    """``add_parallel_edge`` with a :attr:`key` that a parallel edge of the pair already has (see
+    :attr:`edge`)."""
+
+    @property
+    def key(self) -> str:
+        """The parallel edge key."""
+        return str(self.args[2])
+
+
+class ParallelEdgeNotFoundError(EdgeNotFoundError):
+    """No parallel edge of the pair (see :attr:`edge`) has this :attr:`key`."""
+
+    def __str__(self) -> str:
+        u, v = self.args[0]
+        return f"parallel edge ({u!r}, {v!r}) with key {self.args[1]!r} not found"
+
+    @property
+    def key(self) -> str:
+        """The missing parallel edge key."""
+        return str(self.args[1])
+
+
 class DuplicateNodeError(_NodeDetail):
     """A batch listed the same node twice (see :attr:`node`)."""
 
@@ -229,7 +254,9 @@ class IndexMismatchError(InvalidValueError):
 
 
 class GraphKindError(InvalidValueError):
-    """The operation is only defined for directed (or only for undirected) graphs."""
+    """The operation is only defined for directed (or only for undirected) graphs, or only for
+    multigraphs (or only for simple graphs: a multigraph's edges change through its parallel
+    edges)."""
 
 
 class NotAcyclicError(InvalidValueError):

@@ -92,8 +92,7 @@ class NetworkX(unittest.TestCase):
         self.assertEqual(cg.from_networkx(g, node_id=str, weight=None).edges(), [("1", "2", 1), ("2", "3", 1)])
         with self.assertRaises(cg.DuplicateNodeError):
             cg.from_networkx(g, node_id=lambda n: "same")
-        with self.assertRaises(TypeError):
-            cg.from_networkx(nx.MultiGraph())
+        self.assertTrue(cg.from_networkx(nx.MultiGraph()).multigraph)
         floats = nx.DiGraph()
         floats.add_edge("a", "b", weight=1.5)
         with self.assertRaises(TypeError):
