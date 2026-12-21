@@ -240,7 +240,7 @@ assert morning.edge_attr("HND", "ITM", "time") == [480]
 | `topological_sort`, `lexicographical_topological_sort`, `is_directed_acyclic_graph`, `topological_generations`, `all_topological_sorts` | Kahn's algorithm (lexicographically smallest order; `NotAcyclicError` with a cycle) | `O(n + m)`; all sorts output-sensitive with `limit` |
 | `dag_longest_path`, `dag_longest_path_length` | Dynamic programming in topological order | `O(n + m)` |
 | `transitive_closure`, `transitive_reduction` | Reachability per node (new snapshots) | `O(n m)` |
-| `lowest_common_ancestor`, `all_pairs_lowest_common_ancestor` | Ancestor sets | `O(n + m)` per pair |
+| `lowest_common_ancestor`, `all_pairs_lowest_common_ancestor` | Ancestor sets; a batch keeps an endpoint's set until its last use, at most `max(2, 2^24 / n)` sets at once (least recently used out) | `O(n + m)` per pair, `O(n + 2^24)` extra memory |
 | `is_d_separator`, `is_minimal_d_separator`, `find_minimal_d_separator` | Moralized ancestral graph | `O(n + m)` |
 | `markov_blanket` | Parents, children and the children's other parents | `O(Σ d(child))` |
 | `dominator_tree` | Cooper–Harvey–Kennedy (versioned API) | `O(n m)` worst case |
