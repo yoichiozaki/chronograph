@@ -194,6 +194,32 @@ fn refine(level: &Level, comm: &[usize], gamma: f64, theta: f64, rng: &mut Rng) 
     r
 }
 
+/// Every community of `comm` split into its connected parts within `level`, each labeled by
+/// its first node, and the number of parts.
+fn connected_parts(level: &Level, comm: &[usize]) -> (Vec<usize>, usize) {
+    let k = level.n();
+    let mut part = vec![usize::MAX; k];
+    let mut count = 0;
+    let mut stack = Vec::new();
+    for s in 0..k {
+        if part[s] != usize::MAX {
+            continue;
+        }
+        count += 1;
+        part[s] = s;
+        stack.push(s);
+        while let Some(v) = stack.pop() {
+            for &(u, _) in &level.adj[v] {
+                if comm[u] == comm[s] && part[u] == usize::MAX {
+                    part[u] = s;
+                    stack.push(u);
+                }
+            }
+        }
+    }
+    (part, count)
+}
+
 /// The level whose nodes are the groups of `group` (any labels), with summed edge weights and
 /// sizes; returns it and each old node's new index.
 fn aggregate(level: &Level, group: &[usize]) -> (Level, Vec<usize>) {
@@ -319,12 +345,18 @@ pub fn leiden_communities(
                 .filter(|&&c| !std::mem::replace(&mut seen[c], true))
                 .count()
         };
-        // Aggregate by the refined partition; if refinement merged nothing, by the partition
-        // itself, so that every level shrinks the graph.
+        // Aggregate by the refined partition. If refinement merged nothing, aggregate the
+        // connected parts of the communities instead (never a disconnected community, which
+        // would become one indivisible node); stop when those are single nodes too, as nothing
+        // can shrink the graph any more.
         let group = if refined_distinct < level.n() {
             refined
         } else {
-            comm.clone()
+            let (parts, count) = connected_parts(&level, &comm);
+            if count == level.n() {
+                break;
+            }
+            parts
         };
         let (next, new_of) = aggregate(&level, &group);
         // Community labels compacted to 0..next.n() (there are at most that many).
@@ -340,9 +372,32 @@ pub fn leiden_communities(
         level = next;
         comm = next_comm;
     }
-    let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
-    for v in 0..n {
-        groups.entry(comm[assign[v]]).or_default().push(v);
+    // Split every community into its connected parts in the graph: a level-limited exit, or a
+    // community that lost its bridging node in the last local moves, can leave a community
+    // disconnected, and in modularity and CPM alike a community without edges between two of
+    // its parts never scores higher than the parts.
+    let label: Vec<usize> = (0..n).map(|v| comm[assign[v]]).collect();
+    let mut seen = vec![false; n];
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut stack = Vec::new();
+    for s in 0..n {
+        if seen[s] {
+            continue;
+        }
+        seen[s] = true;
+        let mut members = vec![s];
+        stack.push(s);
+        while let Some(v) = stack.pop() {
+            for &u in g.out(v) {
+                let u = u as usize;
+                if label[u] == label[s] && !seen[u] {
+                    seen[u] = true;
+                    members.push(u);
+                    stack.push(u);
+                }
+            }
+        }
+        groups.push(members);
     }
-    Ok(to_groups(&g, groups.into_values().collect()))
+    Ok(to_groups(&g, groups))
 }

@@ -5,7 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use chronograph_core::algorithms::generators::cycle_graph;
-use chronograph_core::algorithms::{asyn_lpa_communities, kernighan_lin_bisection};
+use chronograph_core::algorithms::{
+    asyn_lpa_communities, kernighan_lin_bisection, leiden_communities,
+};
 use chronograph_core::{Error, Graph, Snapshot};
 
 /// Deterministic test randomness (independent of the library's generator).
@@ -146,6 +148,78 @@ fn kernighan_lin_never_raises_the_exact_cut() {
                 kernighan_lin_bisection(&s, Some(&side), max_iter, seed, true).unwrap();
             assert_eq!(first.len() + second.len(), n);
             assert!(cut(&s, &first) <= before, "seed {seed}");
+        }
+    }
+}
+
+/// Whether `part` induces a connected subgraph of `s` (a breadth-first search).
+fn induces_connected(s: &Snapshot, part: &[Arc<str>]) -> bool {
+    let inside: BTreeSet<&str> = part.iter().map(|v| &**v).collect();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut stack = vec![part[0].to_string()];
+    seen.insert(part[0].to_string());
+    while let Some(v) = stack.pop() {
+        for (u, _) in s.neighbors(&v).unwrap() {
+            if inside.contains(&*u) && seen.insert(u.to_string()) {
+                stack.push(u.to_string());
+            }
+        }
+    }
+    seen.len() == part.len()
+}
+
+/// `a - b` and `c - d` meet only through `0`, which local moving joins to `y`'s side.
+fn articulation(leaves: &str, bridge: u64) -> Snapshot {
+    let mut g = Graph::undirected();
+    let mut edges: Vec<(String, String, u64)> =
+        vec![("a".into(), "b".into(), 4), ("c".into(), "d".into(), 4)];
+    edges.extend("abcd".chars().map(|v| (v.to_string(), "0".into(), 6)));
+    edges.push(("0".into(), "y".into(), bridge));
+    edges.extend(leaves.chars().map(|v| (v.to_string(), "y".into(), 16)));
+    for (u, v, _) in &edges {
+        for id in [u, v] {
+            if !g.has_node(id) {
+                g.add_node(id).unwrap();
+            }
+        }
+    }
+    g.add_edges(edges.iter().map(|(u, v, w)| (u.as_str(), v.as_str(), *w)))
+        .unwrap();
+    g.commit("articulation")
+}
+
+/// Leiden promises connected communities; a level-limited exit and aggregating by unrefined
+/// communities once returned `{a, b, c, d}` without `0`.
+#[test]
+fn leiden_communities_are_always_connected() {
+    let mut cases: Vec<(Snapshot, f64, Option<usize>, u64)> = Vec::new();
+    for level in [Some(1), Some(2), None] {
+        cases.push((articulation("efg", 25), 0.01, level, 5));
+    }
+    for seed in [3867].into_iter().chain(0..40) {
+        cases.push((articulation("efghi", 27), 1e9, None, seed));
+    }
+    for seed in 0..6 {
+        let s = random_graph(seed, 30, 6, false, 9);
+        for level in [Some(1), Some(2), None] {
+            cases.push((s.clone(), 0.01, level, seed));
+        }
+    }
+    for (s, theta, max_level, seed) in cases {
+        for quality in ["cpm", "modularity"] {
+            for resolution in [0.05, 1.0] {
+                let parts =
+                    leiden_communities(&s, resolution, quality, theta, max_level, seed, true)
+                        .unwrap();
+                let covered: usize = parts.iter().map(Vec::len).sum();
+                assert_eq!(covered, s.node_count());
+                for part in &parts {
+                    assert!(
+                        induces_connected(&s, part),
+                        "{quality} {resolution} {max_level:?} seed {seed}: {part:?}"
+                    );
+                }
+            }
         }
     }
 }

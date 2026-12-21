@@ -575,11 +575,35 @@ class LeidenTests(OracleCase):
         for s in cases:
             for metric in ("cpm", "modularity"):
                 for resolution in (0.05, 0.5, 1.0):
+                    for max_level in (None, 1, 2):
+                        parts = alg.leiden_communities(
+                            s, metric=metric, resolution=resolution, max_level=max_level, seed=3, weighted=True
+                        )
+                        self.assertTrue(alg.is_partition(s, parts))
+                        for part in parts:
+                            self.assertTrue(nx.is_connected(nx_of(s).subgraph(part)), (metric, max_level, part))
                     parts = alg.leiden_communities(s, metric=metric, resolution=resolution, seed=3)
-                    self.assertTrue(alg.is_partition(s, parts))
-                    for part in parts:
-                        self.assertTrue(alg.is_connected(alg.subgraph(s, part)), (metric, part))
                     self.assertEqual(parts, alg.leiden_communities(s, metric=metric, resolution=resolution, seed=3))
+
+    def test_articulation_fixtures_stay_connected(self) -> None:
+        # Two disjoint edges joined only through "0", which local moving puts elsewhere: a
+        # level-limited exit and an aggregation by unrefined communities once kept them as one
+        # disconnected community.
+        def fixture(leaves: str, bridge: int) -> cg.Snapshot:
+            edges = [("a", "b", 4), ("c", "d", 4)] + [(v, "0", 6) for v in "abcd"]
+            edges += [("0", "y", bridge)] + [(v, "y", 16) for v in leaves]
+            return cg.from_edges(edges, directed=False)
+
+        calls: list[tuple[cg.Snapshot, dict[str, Any]]] = [
+            (fixture("efg", 25), {"seed": 5, "max_level": level}) for level in (1, 2, None)
+        ]
+        calls += [(fixture("efghi", 27), {"seed": 3867, "theta": 1e9})]
+        calls += [(fixture("efghi", 27), {"seed": seed, "theta": 1e9}) for seed in range(40)]
+        for s, options in calls:
+            parts = alg.leiden_communities(s, weighted=True, **options)
+            self.assertTrue(alg.is_partition(s, parts))
+            for part in parts:
+                self.assertTrue(nx.is_connected(nx_of(s).subgraph(part)), (options, part))
 
     def test_modularity_is_competitive(self) -> None:
         cases = [gen.karate_club_graph(), gen.planted_partition_graph(5, 10, 0.5, 0.02, seed=1)]
