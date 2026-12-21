@@ -465,14 +465,28 @@ fn prune(n: usize, edges: Vec<(usize, usize, u64)>, terminal: &[bool]) -> Vec<(u
 /// `method` is `"mehlhorn"` (default; one multi-source search, `O(m + n log n)`) or `"kou"`
 /// (metric closure over the terminals, one search per terminal). Both are within
 /// `2 (1 - 1/l)` of optimal for `l` leaves. Edges as `(u, v, weight)` with `u <= v`, sorted;
-/// `NotConnected` if the terminals are not in one component.
+/// `NotConnected` if the terminals are not in one component, `InvalidArgument` for another
+/// method (whatever the terminals).
 pub fn steiner_tree(
     snapshot: &Snapshot,
     terminals: &[&str],
     method: Option<&str>,
 ) -> Result<Vec<WeightedEdge>> {
+    enum Method {
+        Mehlhorn,
+        Kou,
+    }
     let g = snapshot.frozen();
     require_undirected(&g)?;
+    let method = match method.unwrap_or("mehlhorn") {
+        "mehlhorn" => Method::Mehlhorn,
+        "kou" => Method::Kou,
+        other => {
+            return Err(Error::InvalidArgument(format!(
+                "method must be \"mehlhorn\" or \"kou\", not {other:?}"
+            )));
+        }
+    };
     let n = g.n();
     let mut terms = g.indexes(terminals)?;
     terms.sort_unstable();
@@ -493,8 +507,8 @@ pub fn steiner_tree(
             }
         };
     let mut expanded: Vec<(usize, usize, u64)> = Vec::new();
-    match method.unwrap_or("mehlhorn") {
-        "mehlhorn" => {
+    match method {
+        Method::Mehlhorn => {
             let tree = search(&g, &terms, true, false, None, None);
             let base: Vec<usize> = (0..n)
                 .map(|v| {
@@ -539,7 +553,7 @@ pub fn steiner_tree(
                 ));
             }
         }
-        "kou" => {
+        Method::Kou => {
             let trees: Vec<super::search::Tree> = terms
                 .iter()
                 .map(|&t| search(&g, &[t], true, false, None, None))
@@ -567,11 +581,6 @@ pub fn steiner_tree(
                     "the terminals are not in one connected component".into(),
                 ));
             }
-        }
-        other => {
-            return Err(Error::InvalidArgument(format!(
-                "method must be \"mehlhorn\" or \"kou\", not {other:?}"
-            )));
         }
     }
     expanded.sort_unstable();
@@ -668,5 +677,32 @@ mod tests {
             number_of_spanning_trees(&arcs, Some("c"), false).unwrap(),
             0.0
         );
+    }
+
+    #[test]
+    fn steiner_methods_are_checked_for_any_terminals() {
+        let s = snapshot(
+            false,
+            &["a", "b", "c"],
+            &[("a", "b", 1), ("b", "c", 1 << 54)],
+        );
+        let terminals: [&[&str]; 4] = [&[], &["a"], &["a", "a"], &["a", "c"]];
+        for terms in terminals {
+            assert!(matches!(
+                steiner_tree(&s, terms, Some("bad")),
+                Err(Error::InvalidArgument(_))
+            ));
+            for method in [None, Some("mehlhorn"), Some("kou")] {
+                let tree = steiner_tree(&s, terms, method).unwrap();
+                assert_eq!(
+                    tree.len(),
+                    if terms.len() == 2 && terms[0] != terms[1] {
+                        2
+                    } else {
+                        0
+                    }
+                );
+            }
+        }
     }
 }
