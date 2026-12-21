@@ -23,9 +23,7 @@ mod incremental;
 mod multi;
 mod repo;
 
-use attrs::{
-    Slot, Target, attrs_to_dict, check_key, extract_attrs, extract_nested, option_to_py, to_value,
-};
+use attrs::{Slot, Target, attrs_to_dict, check_key, extract_attrs, option_to_py, to_value};
 
 /// Exception classes of `chronograph._errors`, imported on first use.
 mod exc {
@@ -466,6 +464,123 @@ impl PyGraph {
         let graph: &mut core::Graph = &mut guard;
         py.detach(move || f(graph)).py()
     }
+
+    /// Applies the batch edit `op` to `items`, converted from Python by `convert_items` or a
+    /// similar loop. When converting stopped at `failure` (a conversion error or an exception of
+    /// the iterable), the first problem in input order is reported: an error of the items
+    /// before it, if any, otherwise `failure`; nothing changes either way. The earlier items are
+    /// checked by running `op` on them followed by `sentinel`, an item naming the empty ID, so
+    /// that the atomic batch always fails (with `NodeNotFound("")` at the latest) and changes
+    /// nothing. `names_empty` tells whether an item names the empty ID where `op` resolves
+    /// nodes (such an item fails like the sentinel). Graph-kind errors, which do not belong to
+    /// any item, do not take precedence over `failure`.
+    fn batch<T: Send>(
+        &self,
+        py: Python<'_>,
+        (mut items, failure): (Vec<T>, Option<PyErr>),
+        sentinel: T,
+        names_empty: impl Fn(&T) -> bool,
+        op: impl FnOnce(&mut core::Graph, Vec<T>) -> core::Result<()> + Send,
+    ) -> PyResult<()> {
+        let Some(failure) = failure else {
+            return self.detached(py, move |g| op(g, items));
+        };
+        if items.is_empty() {
+            return Err(failure);
+        }
+        let named_empty = items.iter().any(names_empty);
+        items.push(sentinel);
+        let mut guard = self.lock(py)?;
+        let graph: &mut core::Graph = &mut guard;
+        if graph.has_node("") {
+            // Cannot happen (empty IDs are rejected everywhere), but then the sentinel could
+            // succeed.
+            return Err(failure);
+        }
+        match py.detach(move || op(graph, items)) {
+            Err(core::Error::NodeNotFound(id)) if id.is_empty() && !named_empty => Err(failure),
+            Err(core::Error::RequiresSimpleGraph | core::Error::RequiresMultigraph) | Ok(()) => {
+                Err(failure)
+            }
+            Err(e) => Err(to_py_err(e)),
+        }
+    }
+}
+
+/// Converts the items of an iterable in input order until the first failure (of a conversion
+/// or of the iterable itself): the converted items and that failure (see `PyGraph::batch`).
+/// TypeError if `items` is not iterable.
+fn convert_items<T>(
+    items: &Bound<'_, PyAny>,
+    mut convert: impl FnMut(&Bound<'_, PyAny>) -> PyResult<T>,
+) -> PyResult<(Vec<T>, Option<PyErr>)> {
+    let mut out = Vec::new();
+    for item in items.try_iter()? {
+        match item.and_then(|item| convert(&item)) {
+            Ok(x) => out.push(x),
+            Err(e) => return Ok((out, Some(e))),
+        }
+    }
+    Ok((out, None))
+}
+
+/// Node attribute items `(node, key, value)` from ``{node: {key: value}}``, in input order, until
+/// the first conversion failure (see `PyGraph::batch`).
+fn node_attr_items(values: &Bound<'_, PyAny>) -> PyResult<(Vec<NodeAttrItem>, Option<PyErr>)> {
+    let mut out = Vec::new();
+    for entry in attrs::mapping_items(values)?.iter() {
+        let converted = (|| {
+            let (node, attrs) = entry.extract::<(Bound<'_, PyAny>, Bound<'_, PyAny>)>()?;
+            let node = check_id(&node, "node id")?;
+            let mut items = Vec::new();
+            let result = attrs::extract_attrs_into(&attrs, &mut items);
+            out.extend(items.into_iter().map(|(k, v)| (node.clone(), k, v)));
+            result
+        })();
+        if let Err(e) = converted {
+            return Ok((out, Some(e)));
+        }
+    }
+    Ok((out, None))
+}
+
+/// Edge attribute items `(u, v, key, value)` from ``{(u, v): {key: value}}`` (see
+/// `node_attr_items`).
+fn edge_attr_items(values: &Bound<'_, PyAny>) -> PyResult<(Vec<EdgeAttrItem>, Option<PyErr>)> {
+    let mut out = Vec::new();
+    for entry in attrs::mapping_items(values)?.iter() {
+        let converted = (|| {
+            let (edge, attrs) = entry.extract::<(Bound<'_, PyAny>, Bound<'_, PyAny>)>()?;
+            let (u, v) = extract_pair(&edge)?;
+            let mut items = Vec::new();
+            let result = attrs::extract_attrs_into(&attrs, &mut items);
+            out.extend(items.into_iter().map(|(k, x)| (u.clone(), v.clone(), k, x)));
+            result
+        })();
+        if let Err(e) = converted {
+            return Ok((out, Some(e)));
+        }
+    }
+    Ok((out, None))
+}
+
+/// A node attribute item of a batch: `(node, key, value)`.
+type NodeAttrItem = (String, String, core::Value);
+/// An edge attribute item of a batch: `(u, v, key, value)`.
+type EdgeAttrItem = (String, String, String, core::Value);
+
+/// The sentinel of attribute batches (see `PyGraph::batch`).
+fn node_attr_sentinel() -> NodeAttrItem {
+    (String::new(), String::new(), core::Value::Int(0))
+}
+
+fn edge_attr_sentinel() -> EdgeAttrItem {
+    (
+        String::new(),
+        String::new(),
+        String::new(),
+        core::Value::Int(0),
+    )
 }
 
 #[pymethods]
@@ -690,54 +805,67 @@ impl PyGraph {
     /// call. Any error, including one raised by the iterable itself, leaves the graph unchanged;
     /// the reported error is the first one in input order.
     fn add_nodes(&self, py: Python<'_>, ids: &Bound<'_, PyAny>) -> PyResult<()> {
-        let mut batch = Vec::new();
-        for item in ids.try_iter()? {
-            batch.push(check_id(&item?, "node id")?);
-        }
-        self.detached(py, move |g| g.add_nodes(batch))
+        let (batch, failure) = convert_items(ids, |item| check_id(item, "node id"))?;
+        let Some(failure) = failure else {
+            return self.detached(py, move |g| g.add_nodes(batch));
+        };
+        // The IDs before the failure come first in input order.
+        self.detached(py, move |g| {
+            let mut seen = std::collections::HashSet::with_capacity(batch.len());
+            for id in &batch {
+                if id.is_empty() {
+                    return Err(core::Error::EmptyNodeId);
+                }
+                if !seen.insert(id.as_str()) {
+                    return Err(core::Error::DuplicateNode(id.clone()));
+                }
+                if g.has_node(id) {
+                    return Err(core::Error::NodeExists(id.clone()));
+                }
+            }
+            Ok(())
+        })?;
+        Err(failure)
     }
 
     /// Adds edges from an iterable of ``(u, v, weight)`` triples atomically (same rules as
     /// ``add_nodes``; for undirected graphs duplicates in either orientation are rejected).
     /// For very large imports pass bounded chunks, for example 1,000,000 edges per call.
     fn add_edges(&self, py: Python<'_>, edges: &Bound<'_, PyAny>) -> PyResult<()> {
-        let mut batch = Vec::new();
-        for item in edges.try_iter()? {
-            batch.push(extract_triple(&item?)?);
-        }
-        self.detached(py, move |g| g.add_edges(batch))
+        let converted = convert_items(edges, extract_triple)?;
+        let sentinel = (String::new(), String::new(), 0);
+        let empty = |(u, v, _): &(String, String, u64)| u.is_empty() || v.is_empty();
+        self.batch(py, converted, sentinel, empty, |g, b| g.add_edges(b))
     }
 
     /// Removes nodes (and all their incident edges) atomically: every ID must exist and appear
     /// once, otherwise nothing changes and the first error in input order is raised
     /// (NodeNotFoundError, DuplicateNodeError).
     fn remove_nodes(&self, py: Python<'_>, ids: &Bound<'_, PyAny>) -> PyResult<()> {
-        let mut batch = Vec::new();
-        for item in ids.try_iter()? {
-            batch.push(check_id(&item?, "node id")?);
-        }
-        self.detached(py, move |g| g.remove_nodes(batch))
+        let converted = convert_items(ids, |item| check_id(item, "node id"))?;
+        let empty = |id: &String| id.is_empty();
+        self.batch(py, converted, String::new(), empty, |g, b| {
+            g.remove_nodes(b)
+        })
     }
 
     /// Removes edges given as ``(u, v)`` pairs atomically: every edge must exist and appear once
     /// (in either orientation if undirected), otherwise nothing changes and the first error in
     /// input order is raised (NodeNotFoundError, EdgeNotFoundError, DuplicateEdgeError).
     fn remove_edges(&self, py: Python<'_>, edges: &Bound<'_, PyAny>) -> PyResult<()> {
-        let mut batch = Vec::new();
-        for item in edges.try_iter()? {
-            batch.push(extract_pair(&item?)?);
-        }
-        self.detached(py, move |g| g.remove_edges(batch))
+        let converted = convert_items(edges, extract_pair)?;
+        let sentinel = (String::new(), String::new());
+        let empty = |(u, v): &(String, String)| u.is_empty() || v.is_empty();
+        self.batch(py, converted, sentinel, empty, |g, b| g.remove_edges(b))
     }
 
     /// Changes the weights of existing edges given as ``(u, v, weight)`` triples atomically
     /// (same rules as ``remove_edges``).
     fn set_weights(&self, py: Python<'_>, edges: &Bound<'_, PyAny>) -> PyResult<()> {
-        let mut batch = Vec::new();
-        for item in edges.try_iter()? {
-            batch.push(extract_triple(&item?)?);
-        }
-        self.detached(py, move |g| g.set_weights(batch))
+        let converted = convert_items(edges, extract_triple)?;
+        let sentinel = (String::new(), String::new(), 0);
+        let empty = |(u, v, _): &(String, String, u64)| u.is_empty() || v.is_empty();
+        self.batch(py, converted, sentinel, empty, |g, b| g.set_weights(b))
     }
 
     /// Applies a change set (a Diff, for example ``diff(a, b)``) with three-way semantics: per
@@ -808,20 +936,22 @@ impl PyGraph {
         attrs: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
         let id = check_id(id, "node id")?;
-        let attrs = extract_attrs(attrs)?;
-        self.detached(py, move |g| {
-            g.set_node_attrs(attrs.into_iter().map(|(k, v)| (id.as_str(), k, v)))
+        let mut items = Vec::new();
+        let failure = attrs::extract_attrs_into(attrs, &mut items).err();
+        let batch: Vec<NodeAttrItem> = items.into_iter().map(|(k, v)| (id.clone(), k, v)).collect();
+        let empty = |(n, _, _): &NodeAttrItem| n.is_empty();
+        self.batch(py, (batch, failure), node_attr_sentinel(), empty, |g, b| {
+            g.set_node_attrs(b)
         })
     }
 
     /// Sets attributes of many nodes from ``{node: {key: value}}``, atomically.
     fn set_node_attributes(&self, py: Python<'_>, values: &Bound<'_, PyAny>) -> PyResult<()> {
-        let mut batch = Vec::new();
-        for (node, attrs) in extract_nested(values)? {
-            let node = check_id(&node, "node id")?;
-            batch.extend(attrs.into_iter().map(|(k, v)| (node.clone(), k, v)));
-        }
-        self.detached(py, move |g| g.set_node_attrs(batch))
+        let converted = node_attr_items(values)?;
+        let empty = |(n, _, _): &NodeAttrItem| n.is_empty();
+        self.batch(py, converted, node_attr_sentinel(), empty, |g, b| {
+            g.set_node_attrs(b)
+        })
     }
 
     /// Attributes of node ``id`` in the working state, as a new dict.
@@ -871,24 +1001,25 @@ impl PyGraph {
         attrs: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
         let (u, v) = (check_id(u, "u")?, check_id(v, "v")?);
-        let attrs = extract_attrs(attrs)?;
-        self.detached(py, move |g| {
-            g.set_edge_attrs(
-                attrs
-                    .into_iter()
-                    .map(|(k, x)| (u.as_str(), v.as_str(), k, x)),
-            )
+        let mut items = Vec::new();
+        let failure = attrs::extract_attrs_into(attrs, &mut items).err();
+        let batch: Vec<EdgeAttrItem> = items
+            .into_iter()
+            .map(|(k, x)| (u.clone(), v.clone(), k, x))
+            .collect();
+        let empty = |(u, v, _, _): &EdgeAttrItem| u.is_empty() || v.is_empty();
+        self.batch(py, (batch, failure), edge_attr_sentinel(), empty, |g, b| {
+            g.set_edge_attrs(b)
         })
     }
 
     /// Sets attributes of many edges from ``{(u, v): {key: value}}``, atomically.
     fn set_edge_attributes(&self, py: Python<'_>, values: &Bound<'_, PyAny>) -> PyResult<()> {
-        let mut batch = Vec::new();
-        for (edge, attrs) in extract_nested(values)? {
-            let (u, v) = extract_pair(&edge)?;
-            batch.extend(attrs.into_iter().map(|(k, x)| (u.clone(), v.clone(), k, x)));
-        }
-        self.detached(py, move |g| g.set_edge_attrs(batch))
+        let converted = edge_attr_items(values)?;
+        let empty = |(u, v, _, _): &EdgeAttrItem| u.is_empty() || v.is_empty();
+        self.batch(py, converted, edge_attr_sentinel(), empty, |g, b| {
+            g.set_edge_attrs(b)
+        })
     }
 
     /// Attributes of edge (u, v) in the working state, as a new dict.

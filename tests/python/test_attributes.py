@@ -10,6 +10,7 @@ import pickle
 import struct
 import types
 import unittest
+from collections.abc import Callable
 from typing import Any
 
 import chronograph as cg
@@ -219,6 +220,44 @@ class Editing(unittest.TestCase):
         w.set_node_attr("ann", "role", "admin")
         w.update_edge_attrs("ann", "bob", {"since": 2019})
         self.assertTrue(cg.diff(base, w.commit()).is_empty)
+
+    def test_conversion_failures_do_not_hide_earlier_errors(self) -> None:
+        # Attribute batches report the first problem in input order too: a graph error of an
+        # earlier entry comes before a conversion error of a later one, and nothing changes.
+        base = social()
+        w = base.branch()
+        w.set_node_attr("cy", "seen", True)
+        huge: Any = 2**63
+        bad: Any = object()
+        null: Any = None
+        node_key: Any = 7
+        edge_key: Any = "x"
+        cases: list[tuple[Callable[[], object], type[BaseException]]] = [
+            (lambda: w.set_node_attributes({"zed": {"x": 1}, "ann": {"x": huge}}), cg.NodeNotFoundError),
+            (lambda: w.set_node_attributes({"ann": {"x": huge}, "zed": {"x": 1}}), cg.LimitExceededError),
+            (lambda: w.set_node_attributes({"ann": {"x": 1}, "zed": {"x": 1, "y": bad}}), cg.NodeNotFoundError),
+            (lambda: w.set_node_attributes({"ann": {"x": null, "y": bad}}), cg.InvalidValueError),
+            (lambda: w.set_node_attributes({"ann": {"x": 1}, node_key: {"x": 1}}), TypeError),
+            (lambda: w.set_node_attributes({"zed": {"x": 1}, node_key: {"x": 1}}), cg.NodeNotFoundError),
+            (lambda: w.update_node_attrs("zed", {"x": 1, "y": bad}), cg.NodeNotFoundError),
+            (lambda: w.update_node_attrs("zed", {"y": bad}), TypeError),
+            (
+                lambda: w.set_edge_attributes({("ann", "cy"): {"k": 1}, ("ann", "bob"): {"k": huge}}),
+                cg.EdgeNotFoundError,
+            ),
+            (
+                lambda: w.set_edge_attributes({("ann", "bob"): {"k": 1}, ("bob", "ann"): {"k": 2}, edge_key: {}}),
+                cg.DuplicateAttributeError,
+            ),
+            (lambda: w.update_edge_attrs("ann", "bob", {"k": 1, "k2": bad}), TypeError),
+            (lambda: w.update_edge_attrs("ann", "zed", {"k": 1, "k2": bad}), cg.NodeNotFoundError),
+        ]
+        for call, cls in cases:
+            with self.subTest(cls=cls.__name__), self.assertRaises(cls) as caught:
+                call()
+            self.assertIs(type(caught.exception), cls)
+        d = cg.diff(base, w.commit())
+        self.assertEqual((d.node_attr_changes, d.edge_attr_changes), ([("cy", "seen", None, True)], []))
 
     def test_branches_are_isolated(self) -> None:
         base = social()

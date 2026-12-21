@@ -9,6 +9,7 @@ import time
 import unittest
 import weakref
 from collections.abc import Callable, Iterator
+from typing import Any
 
 import chronograph as cg
 
@@ -218,6 +219,58 @@ class Batches(unittest.TestCase):
 
         g.add_edges(edges())
         self.assertEqual(g.commit().neighbors("a"), [("b", 3), ("c", 3)])
+
+    def test_conversion_failures_do_not_hide_earlier_errors(self) -> None:
+        # The first problem in input order is reported, whether it is a conversion error or a
+        # graph error, and nothing changes.
+        base = cg.from_edges([("a", "b")])
+        g = base.branch()
+        g.set_weight("a", "b", 2)
+
+        def reading() -> Iterator[tuple[str, str, int]]:
+            yield ("a", "b", g.node_count)  # the iterable may read the graph
+            raise RuntimeError("late")
+
+        def late_failure() -> Iterator[str]:
+            yield "a"
+            raise RuntimeError("late")
+
+        cases: list[tuple[str, Any, type[BaseException], object]] = [
+            ("add_edges", [("a", "b", 1), ("a", "b", -1)], cg.EdgeExistsError, ("a", "b")),
+            ("add_edges", [("a", "b", -1), ("a", "b", 1)], cg.InvalidWeightError, None),
+            ("add_edges", [("a", "zz", 1), ("b", "a", 2**64)], cg.NodeNotFoundError, "zz"),
+            ("add_edges", [("b", "a", 1), ("b", "a", 1), ("x",)], cg.DuplicateEdgeError, ("b", "a")),
+            ("add_edges", [("a", "", 1), ("b", "a", -1)], cg.NodeNotFoundError, ""),
+            ("add_edges", [("b", "a", 1), ("b", "a", -1)], cg.InvalidWeightError, None),
+            ("add_edges", reading(), cg.EdgeExistsError, ("a", "b")),
+            ("remove_edges", [("b", "a"), ("a",)], cg.EdgeNotFoundError, ("b", "a")),
+            ("remove_edges", [("a",), ("b", "a")], TypeError, None),
+            ("remove_edges", [("a", "b"), ("a", "b"), 7], cg.DuplicateEdgeError, ("a", "b")),
+            ("remove_nodes", ["zz", 1], cg.NodeNotFoundError, "zz"),
+            ("remove_nodes", ["a", "a", 1], cg.DuplicateNodeError, "a"),
+            ("set_weights", [("b", "a", 1), ("a", "b", "x")], cg.EdgeNotFoundError, ("b", "a")),
+            ("add_nodes", ["a", 1], cg.NodeExistsError, "a"),
+            ("add_nodes", ["c", "c", 1], cg.DuplicateNodeError, "c"),
+            ("add_nodes", ["c", "", 1], cg.InvalidNodeIdError, None),
+            ("add_nodes", [1, "a"], TypeError, None),
+            ("add_nodes", late_failure(), cg.NodeExistsError, "a"),
+        ]
+        for method, batch, cls, detail in cases:
+            with self.subTest(method=method, batch=batch):
+                with self.assertRaises(cls) as caught:
+                    getattr(g, method)(batch)
+                self.assertIs(type(caught.exception), cls)
+                if detail is not None:
+                    self.assertEqual(getattr(caught.exception, "edge" if isinstance(detail, tuple) else "node"), detail)
+        # A late conversion error wins over the graph kind, as without earlier items.
+        multi = cg.Graph(multigraph=True)
+        multi.add_nodes(["a", "b"])
+        with self.assertRaises(cg.InvalidWeightError):
+            multi.add_edges([("a", "b", 1), ("a", "b", -1)])
+        with self.assertRaises(cg.GraphKindError):
+            multi.add_edges([("a", "b", 1)])
+        self.assertTrue(g.uncommitted)
+        self.assertEqual(cg.diff(base, g.commit()).weight_changes, [("a", "b", 1, 2)])
 
     def test_large_bulk_import(self) -> None:
         n = 50_000
