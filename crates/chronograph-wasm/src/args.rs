@@ -81,11 +81,18 @@ impl<'a> Args<'a> {
         }
     }
 
-    pub(crate) fn opt_bool(&self, key: &str) -> Result<Option<bool>, ApiError> {
-        match self.opt(key) {
-            None => Ok(None),
-            Some(Json::Bool(b)) => Ok(Some(*b)),
-            Some(other) => Err(mistyped(&self.field(key), "a boolean", other)),
+    /// A Python `bool | None` argument whose default is not `None`: a missing field is
+    /// `default`, while an explicit `null` is `None` (unlike every other field, where `null`
+    /// counts as absent).
+    pub(crate) fn nullable_bool(&self, key: &str, default: bool) -> Result<Option<bool>, ApiError> {
+        let Some(i) = self.entries.iter().position(|(k, _)| k == key) else {
+            return Ok(Some(default));
+        };
+        self.used.borrow_mut()[i] = true;
+        match &self.entries[i].1 {
+            Json::Null => Ok(None),
+            Json::Bool(b) => Ok(Some(*b)),
+            other => Err(mistyped(&self.field(key), "a boolean or null", other)),
         }
     }
 

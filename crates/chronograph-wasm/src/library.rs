@@ -914,9 +914,10 @@ pub(crate) fn run(
         "complement" => Output::Snapshot(alg::complement(s)?),
         "reverse" => Output::Snapshot(alg::reverse(s)?),
         "line_graph" => Output::Snapshot(alg::line_graph(s, a.str_or("separator", "|")?)?),
-        "transitive_closure" => {
-            Output::Snapshot(alg::transitive_closure(s, a.opt_bool("reflexive")?)?)
-        }
+        "transitive_closure" => Output::Snapshot(alg::transitive_closure(
+            s,
+            a.nullable_bool("reflexive", false)?,
+        )?),
         "transitive_reduction" => Output::Snapshot(alg::transitive_reduction(s)?),
         // `NAMES` was checked above; every name has an arm (see the tests).
         other => {

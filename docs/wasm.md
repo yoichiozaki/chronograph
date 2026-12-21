@@ -195,7 +195,10 @@ graph (`subgraph`, `ego_graph`, `complement`, `reverse`, `line_graph`, `transiti
 | `ego_graph` | `n` |
 
 `kernighan_lin_bisection` takes the optional initial `side` (one half) instead of Python's
-`partition` pair. `generate` builds the 38 graphs of the generator module (`karate_club_graph`,
+`partition` pair. `transitive_closure` takes `reflexive` as in Python: `false` by default
+(self-loops at the nodes on cycles), `true` (at every node) or `null` (none); it is the one
+argument where an explicit `null` differs from a missing field (elsewhere `null` counts as
+absent). `generate` builds the 38 graphs of the generator module (`karate_club_graph`,
 `barabasi_albert_graph`, `stochastic_block_model`, …) with the Python argument names; generated
 graphs are root snapshots of new lineages.
 

@@ -1053,6 +1053,61 @@ fn algorithm_results_match_the_core_library_with_python_defaults() {
 }
 
 #[test]
+fn transitive_closure_defaults_to_python_reflexive_false() {
+    let mut s = Session::new();
+    let h = handle(&ok(
+        &mut s,
+        r#"{"op":"create","edits":[{"op":"add_node","id":"a"},{"op":"add_node","id":"b"},
+            {"op":"add_node","id":"i"},{"op":"add_edge","u":"a","v":"b","weight":1},
+            {"op":"add_edge","u":"b","v":"a","weight":1}]}"#,
+    ));
+    let mut g = Graph::new(true);
+    g.add_nodes(["a", "b", "i"]).unwrap();
+    g.add_edge("a", "b", 1).unwrap();
+    g.add_edge("b", "a", 1).unwrap();
+    let snapshot = g.commit("");
+    for (args, reflexive, loops) in [
+        ("{}", Some(false), "aa ab ba bb"),
+        (r#"{"reflexive":false}"#, Some(false), "aa ab ba bb"),
+        (r#"{"reflexive":null}"#, None, "ab ba"),
+        (r#"{"reflexive":true}"#, Some(true), "aa ab ba bb ii"),
+    ] {
+        let closure = ok(
+            &mut s,
+            &format!(
+                r#"{{"op":"run","snapshot":{h},"algorithm":"transitive_closure","args":{args}}}"#
+            ),
+        );
+        let content = ok(
+            &mut s,
+            &format!(r#"{{"op":"content","snapshot":{}}}"#, handle(&closure)),
+        );
+        let expected = alg::transitive_closure(&snapshot, reflexive).unwrap();
+        let edges: Vec<String> = match content.at("edges") {
+            Json::Arr(edges) => edges
+                .iter()
+                .map(|e| format!("{}{}", text(e.at("u")), text(e.at("v"))))
+                .collect(),
+            _ => panic!(),
+        };
+        let core: Vec<String> = expected
+            .edges()
+            .iter()
+            .map(|(u, v, _)| format!("{u}{v}"))
+            .collect();
+        assert_eq!(edges, core, "{args}");
+        assert_eq!(edges.join(" "), loops, "{args}");
+    }
+    let e = err(
+        &mut s,
+        &format!(
+            r#"{{"op":"run","snapshot":{h},"algorithm":"transitive_closure","args":{{"reflexive":1}}}}"#
+        ),
+    );
+    assert_eq!(name(&e), "RequestError");
+}
+
+#[test]
 fn version_lists_every_algorithm_once() {
     let mut s = Session::new();
     let v = ok(&mut s, r#"{"op":"version"}"#);
