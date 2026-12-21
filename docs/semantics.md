@@ -139,8 +139,8 @@ its own attributes. Multigraph-ness is fixed for the lineage like directedness.
   different sides therefore merge cleanly; different changes to the same parallel edge conflict
   (`"attribute"` conflicts naming the edge and key), as does a new parallel edge at a node the
   other side removed (`"node_in_use"`). A change set whose edge changes are not accompanied by
-  record changes of the same pair, or whose edge attributes are not records, raises
-  `InvalidValueError`.
+  record changes of the same pair, or whose edge attributes are not records (a record's own
+  attributes follow the attribute rules, so none of them is `None`), raises `InvalidValueError`.
 - NetworkX `MultiGraph` / `MultiDiGraph` convert both ways (keys become strings), and
   `from_edges(..., multigraph=True)` turns every item into a parallel edge.
 

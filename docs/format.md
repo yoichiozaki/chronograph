@@ -126,9 +126,9 @@ A decoder must reject (Rust `Error::InvalidFormat`, Python `SnapshotFormatError`
   lists, unordered or duplicate keys, unknown value tags, a null attribute value outside a list or
   map, values nested more than 32 levels, and no attributed node or edge at all;
 - with the multigraph flag: an edge without attributes, an edge attribute that is not a parallel
-  edge record (a map with exactly the keys `attrs`, a map, and `weight`, an integer from 0 to
-  `2^63 − 1` or the decimal string of a larger `u64`), or an edge whose weight is not the smallest
-  weight of its records;
+  edge record (a map with exactly the keys `attrs`, a map of attributes none of which is null, and
+  `weight`, an integer from 0 to `2^63 − 1` or the decimal string of a larger `u64`), or an edge
+  whose weight is not the smallest weight of its records;
 - trailing bytes after the last section.
 
 More than `2^32 − 2` nodes is reported as a capacity error (`CapacityExceeded` /

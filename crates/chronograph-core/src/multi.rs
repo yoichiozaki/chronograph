@@ -77,7 +77,8 @@ pub(crate) fn record(weight: u64, attrs: Arc<Attrs>) -> Value {
     Value::Map(Arc::new(map))
 }
 
-/// Weight and attributes of a record in canonical form, `None` for any other value.
+/// Weight and attributes of a record in canonical form, `None` for any other value. The
+/// attributes follow the rules of every attribute: none of them is null.
 pub(crate) fn decode_record(value: &Value) -> Option<(u64, Arc<Attrs>)> {
     let Value::Map(map) = value else {
         return None;
@@ -96,6 +97,9 @@ pub(crate) fn decode_record(value: &Value) -> Option<(u64, Arc<Attrs>)> {
     let Value::Map(attrs) = map.get(ATTRS)? else {
         return None;
     };
+    if attrs.values().any(Value::is_null) {
+        return None;
+    }
     Some((weight, attrs.clone()))
 }
 
