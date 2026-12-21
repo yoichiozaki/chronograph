@@ -12,7 +12,7 @@ use std::sync::Arc;
 use super::cliques::{maximal_cliques_of, simple_adj};
 use super::frozen::Frozen;
 use super::rng::Rng;
-use super::{Halves, TotalF64, require_undirected, to_groups};
+use super::{Halves, require_undirected, to_groups};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
@@ -135,9 +135,22 @@ fn modularity_of(g: &Frozen, label: &[usize], k: usize, resolution: f64, weighte
     }
 }
 
+/// `InvalidArgument` unless the resolution of a modularity-based function is finite (NaN or an
+/// infinite resolution leaves every gain undefined).
+fn check_resolution(resolution: f64) -> Result<()> {
+    if resolution.is_finite() {
+        Ok(())
+    } else {
+        Err(Error::InvalidArgument(format!(
+            "resolution must be finite, got {resolution}"
+        )))
+    }
+}
+
 /// Modularity of a partition: `sum over communities c of L_c / m - resolution *
 /// (d_c / 2m)^2` (`d_out * d_in / m^2` if directed), where `L_c` is the weight inside `c` and
-/// `d_c` its total degree. NaN without edges; `InvalidArgument` if not a partition.
+/// `d_c` its total degree. NaN without edges; `InvalidArgument` if not a partition or if
+/// `resolution` is not finite.
 pub fn modularity(
     snapshot: &Snapshot,
     communities: &[Vec<&str>],
@@ -145,6 +158,7 @@ pub fn modularity(
     weighted: bool,
 ) -> Result<f64> {
     let g = snapshot.frozen();
+    check_resolution(resolution)?;
     let label = partition_of(&g, communities)?;
     Ok(modularity_of(
         &g,
@@ -383,7 +397,8 @@ fn one_level(level: &Level, m: f64, resolution: f64, rng: &mut Rng) -> (Vec<usiz
 
 /// Louvain community detection (Blondel et al., as in NetworkX): local moving in a random
 /// order drawn from `seed`, then aggregation, until a level improves modularity by at most
-/// `threshold`. Higher `resolution` favors smaller communities.
+/// `threshold`. Higher `resolution` favors smaller communities. `InvalidArgument` unless
+/// `resolution` and `threshold` are finite.
 pub fn louvain_communities(
     snapshot: &Snapshot,
     resolution: f64,
@@ -392,6 +407,12 @@ pub fn louvain_communities(
     weighted: bool,
 ) -> Result<Groups> {
     let g = snapshot.frozen();
+    check_resolution(resolution)?;
+    if !threshold.is_finite() {
+        return Err(Error::InvalidArgument(format!(
+            "threshold must be finite, got {threshold}"
+        )));
+    }
     let n = g.n();
     let singletons: Vec<Vec<usize>> = (0..n).map(|v| vec![v]).collect();
     if g.edges == 0 {
@@ -444,8 +465,9 @@ pub fn louvain_communities(
 /// other — until `cutoff` communities remain or the best gain is negative. With `best_n`,
 /// merging goes on through negative gains while more than `best_n` communities remain, and once
 /// no two communities are adjacent the largest ones are united. Undirected graphs only.
-/// `InvalidArgument` unless `1 <= cutoff <= best_n <= n` (not checked without edges); a graph
-/// without edges, or whose weights are all 0, gives singletons.
+/// `InvalidArgument` for a non-finite `resolution` and unless `1 <= cutoff <= best_n <= n` (not
+/// checked without edges); a graph without edges, or whose weights are all 0, gives singletons
+/// whatever `best_n` (there is no modularity signal to merge by).
 pub fn greedy_modularity_communities(
     snapshot: &Snapshot,
     resolution: f64,
@@ -455,6 +477,7 @@ pub fn greedy_modularity_communities(
 ) -> Result<Groups> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
+    check_resolution(resolution)?;
     let n = g.n();
     let mut members: Vec<Vec<usize>> = (0..n).map(|v| vec![v]).collect();
     let edges = g.edge_list();
@@ -477,7 +500,6 @@ pub fn greedy_modularity_communities(
                 "best_n ({b}) must be at least cutoff ({cutoff})"
             )));
         }
-        Some(1) => return Ok(to_groups(&g, vec![(0..n).collect()])),
         Some(b) => b,
         None => n,
     };
@@ -492,6 +514,9 @@ pub fn greedy_modularity_communities(
     }
     if total == 0 {
         return Ok(to_groups(&g, members));
+    }
+    if best_n == 1 {
+        return Ok(to_groups(&g, vec![(0..n).collect()]));
     }
     let q0 = 1.0 / total as f64;
     let mut a: Vec<f64> = degree.iter().map(|&d| d as f64 * q0 * 0.5).collect();
@@ -644,11 +669,19 @@ pub fn label_propagation_communities(snapshot: &Snapshot) -> Result<Groups> {
                 .unwrap_or(label[v])
         }
     };
+    let budget = n.saturating_mul(10).saturating_add(100);
     let mut rounds = 0;
     loop {
         let complete = (0..n).all(|v| g.out(v).is_empty() || choose(v, &label) == label[v]);
-        if complete || rounds >= 10 * n + 100 {
+        if complete {
             break;
+        }
+        if rounds >= budget {
+            // Cordasco and Gargano prove convergence well within this budget; never return
+            // labels that are not all most frequent.
+            return Err(Error::NoConvergence(
+                u32::try_from(budget).unwrap_or(u32::MAX),
+            ));
         }
         rounds += 1;
         for class in &classes {
@@ -669,7 +702,8 @@ pub fn label_propagation_communities(snapshot: &Snapshot) -> Result<Groups> {
 /// Asynchronous label propagation (Raghavan, Albert and Kumara, as NetworkX's
 /// `asyn_lpa_communities`): nodes in a random order (from `seed`) adopt a label of greatest
 /// total neighbor weight (out-neighbors if directed), ties broken at random, until every node
-/// holds a most frequent label.
+/// holds a most frequent label. `NoConvergence` if `100 n + 100` sweeps all change some label
+/// and the last labels are still not all most frequent (NetworkX would keep going).
 pub fn asyn_lpa_communities(snapshot: &Snapshot, seed: u64, weighted: bool) -> Result<Groups> {
     let g = snapshot.frozen();
     let n = g.n();
@@ -677,19 +711,25 @@ pub fn asyn_lpa_communities(snapshot: &Snapshot, seed: u64, weighted: bool) -> R
     let mut label: Vec<usize> = (0..n).collect();
     let mut order: Vec<usize> = (0..n).collect();
     let mut freq = Tally::new(n);
-    for _ in 0..(100 * n + 100) {
+    // Whether `v` holds a label of greatest total weight among its neighbors (filling `freq`).
+    let holds_top = |v: usize, label: &[usize], freq: &mut Tally| -> bool {
+        freq.clear();
+        for (&u, &x) in g.out(v).iter().zip(g.out_w(v)) {
+            freq.add(label[u as usize], w(weighted, x));
+        }
+        freq.get(label[v]) == Some(freq.top())
+    };
+    let budget = n.saturating_mul(100).saturating_add(100);
+    let mut converged = false;
+    for _ in 0..budget {
         let mut changing = false;
         rng.shuffle(&mut order);
         for &v in &order {
             if g.out(v).is_empty() {
                 continue;
             }
-            freq.clear();
-            for (&u, &x) in g.out(v).iter().zip(g.out_w(v)) {
-                freq.add(label[u as usize], w(weighted, x));
-            }
-            let top = freq.top();
-            if freq.get(label[v]) != Some(top) {
+            if !holds_top(v, &label, &mut freq) {
+                let top = freq.top();
                 let best: Vec<usize> = freq
                     .items
                     .iter()
@@ -701,8 +741,14 @@ pub fn asyn_lpa_communities(snapshot: &Snapshot, seed: u64, weighted: bool) -> R
             }
         }
         if !changing {
+            converged = true;
             break;
         }
+    }
+    if !converged && !(0..n).all(|v| g.out(v).is_empty() || holds_top(v, &label, &mut freq)) {
+        return Err(Error::NoConvergence(
+            u32::try_from(budget).unwrap_or(u32::MAX),
+        ));
     }
     let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for v in 0..n {
@@ -887,10 +933,11 @@ pub fn girvan_newman(snapshot: &Snapshot, levels: usize, weighted: bool) -> Resu
 }
 
 /// NetworkX's `BinaryHeap`: a min-heap of `(value, insertion count, key)` with lazy deletion,
-/// where an entry is current while its key maps to an equal value.
+/// where an entry is current while its key maps to an equal value. Values are exact integers
+/// (the gains of integer weights), as Python's are.
 struct LazyHeap {
-    heap: BinaryHeap<std::cmp::Reverse<(TotalF64, u64, usize)>>,
-    value: Vec<Option<f64>>,
+    heap: BinaryHeap<std::cmp::Reverse<(i128, u64, usize)>>,
+    value: Vec<Option<i128>>,
     len: usize,
     count: u64,
 }
@@ -905,22 +952,19 @@ impl LazyHeap {
         }
     }
 
-    fn insert(&mut self, key: usize, value: f64, allow_increase: bool) {
-        // Integer-valued costs: -0.0 must order equal to 0.0, as Python's 0 does.
-        let value = value + 0.0;
+    fn insert(&mut self, key: usize, value: i128, allow_increase: bool) {
         match self.value[key] {
             Some(old) if !(value < old || (allow_increase && value > old)) => return,
             Some(_) => {}
             None => self.len += 1,
         }
         self.value[key] = Some(value);
-        self.heap
-            .push(std::cmp::Reverse((TotalF64(value), self.count, key)));
+        self.heap.push(std::cmp::Reverse((value, self.count, key)));
         self.count += 1;
     }
 
-    fn pop(&mut self) -> Option<(usize, f64)> {
-        while let Some(std::cmp::Reverse((TotalF64(value), _, key))) = self.heap.pop() {
+    fn pop(&mut self) -> Option<(usize, i128)> {
+        while let Some(std::cmp::Reverse((value, _, key))) = self.heap.pop() {
             if self.value[key] == Some(value) {
                 self.value[key] = None;
                 self.len -= 1;
@@ -935,8 +979,10 @@ impl LazyHeap {
 /// a random balanced half drawn from `seed`), each pass tentatively moves the unlocked node of
 /// best gain from the second half, then the one from the first half (ties to the node queued
 /// first, as NetworkX's heap does), and applies the best prefix of these swaps if it lowers
-/// the cut weight, for at most `max_iter` passes. Self-loops count as internal edges.
-/// Undirected graphs only; returns the first half (grown from `side`) and the second, sorted.
+/// the cut weight, for at most `max_iter` passes. Gains are exact integers (`i128`), so a pass
+/// never accepts a prefix that does not lower the exact cut weight. Self-loops count as internal
+/// edges. Undirected graphs only; returns the first half (grown from `side`) and the second,
+/// sorted.
 pub fn kernighan_lin_bisection(
     snapshot: &Snapshot,
     side: Option<&[&str]>,
@@ -963,12 +1009,12 @@ pub fn kernighan_lin_bisection(
             }
         }
     }
-    let nbrs: Vec<Vec<(usize, f64)>> = (0..n)
+    let nbrs: Vec<Vec<(usize, i128)>> = (0..n)
         .map(|v| {
             g.out(v)
                 .iter()
                 .zip(g.out_w(v))
-                .map(|(&u, &x)| (u as usize, w(weighted, x)))
+                .map(|(&u, &x)| (u as usize, if weighted { i128::from(x) } else { 1 }))
                 .collect()
         })
         .collect();
@@ -976,7 +1022,7 @@ pub fn kernighan_lin_bisection(
         // heaps[s] holds the unlocked nodes of side s keyed by minus their gain.
         let mut heaps = [LazyHeap::new(n), LazyHeap::new(n)];
         for u in 0..n {
-            let cost: f64 = nbrs[u]
+            let cost: i128 = nbrs[u]
                 .iter()
                 .map(|&(v, x)| if first[v] { x } else { -x })
                 .sum();
@@ -991,12 +1037,12 @@ pub fn kernighan_lin_bisection(
                 let s = usize::from(first[nbr]);
                 let x = if first[nbr] == first[node] { -x } else { x };
                 if let Some(old) = heaps[s].value[nbr] {
-                    heaps[s].insert(nbr, old + 2.0 * x, true);
+                    heaps[s].insert(nbr, old + 2 * x, true);
                 }
             }
         };
-        let mut total = 0.0;
-        let mut best = (f64::INFINITY, 0usize);
+        let mut total: i128 = 0;
+        let mut best = (i128::MAX, 0usize);
         let mut swaps: Vec<(usize, usize)> = Vec::new();
         while heaps[0].len > 0 && heaps[1].len > 0 {
             let Some((u, cu)) = heaps[0].pop() else { break };
@@ -1009,7 +1055,7 @@ pub fn kernighan_lin_bisection(
                 best = (total, swaps.len());
             }
         }
-        if swaps.is_empty() || best.0 >= 0.0 {
+        if swaps.is_empty() || best.0 >= 0 {
             break;
         }
         for &(u, v) in &swaps[..best.1] {

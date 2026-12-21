@@ -1,0 +1,413 @@
+//! Graph operators of the algorithm library: exact block weights, attribute preservation.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use chronograph_core::algorithms::{
+    compose, connected_double_edge_swap, disjoint_union, double_edge_swap, edge_subgraph,
+    ego_graph, is_connected, lattice_reference, omega, quotient_graph, random_reference,
+    relabel_nodes, reverse, sigma, subgraph, to_directed, union,
+};
+use chronograph_core::{Error, ErrorKind, Graph, Snapshot, Value};
+
+fn graph(directed: bool, edges: &[(&str, &str, u64)]) -> Snapshot {
+    let mut g = Graph::new(directed);
+    for &(u, v, w) in edges {
+        for id in [u, v] {
+            if !g.has_node(id) {
+                g.add_node(id).unwrap();
+            }
+        }
+        g.add_edge(u, v, w).unwrap();
+    }
+    g.commit("input")
+}
+
+fn edge_list(s: &Snapshot) -> Vec<(String, String, u64)> {
+    s.edges()
+        .into_iter()
+        .map(|(u, v, w): (Arc<str>, Arc<str>, u64)| (u.to_string(), v.to_string(), w))
+        .collect()
+}
+
+#[test]
+fn quotient_graph_sums_block_weights_exactly_or_reports_overflow() {
+    let blocks = [vec!["a", "b"], vec!["c"]];
+    for directed in [false, true] {
+        let exact = graph(directed, &[("a", "c", u64::MAX - 1), ("b", "c", 1)]);
+        let q = quotient_graph(&exact, &blocks, true).unwrap();
+        assert_eq!(edge_list(&q), [("a".into(), "c".into(), u64::MAX)]);
+        let q = quotient_graph(&exact, &blocks, false).unwrap();
+        assert_eq!(edge_list(&q), [("a".into(), "c".into(), 2)]);
+
+        let wrapping = graph(directed, &[("a", "c", u64::MAX), ("b", "c", 1)]);
+        let err = quotient_graph(&wrapping, &blocks, true).unwrap_err();
+        assert_eq!(err, Error::Overflow("quotient edge weight"));
+        assert_eq!(err.kind(), ErrorKind::Overflow);
+        let q = quotient_graph(&wrapping, &blocks, false).unwrap();
+        assert_eq!(edge_list(&q), [("a".into(), "c".into(), 2)]);
+    }
+    // Opposite arcs of a directed graph stay separate block arcs.
+    let opposite = graph(true, &[("a", "c", u64::MAX), ("c", "b", u64::MAX)]);
+    let q = quotient_graph(&opposite, &blocks, true).unwrap();
+    assert_eq!(
+        edge_list(&q),
+        [
+            ("a".into(), "c".into(), u64::MAX),
+            ("c".into(), "a".into(), u64::MAX)
+        ]
+    );
+}
+
+/// Every node and edge with its attributes, in ID order.
+type Content = (Vec<(String, String)>, Vec<(String, String, u64, String)>);
+
+fn content(s: &Snapshot) -> Content {
+    let nodes = s
+        .nodes_with_attrs()
+        .into_iter()
+        .map(|(v, a)| (v.to_string(), format!("{a:?}")))
+        .collect();
+    let edges = s
+        .edges_with_attrs()
+        .into_iter()
+        .map(|(u, v, w, a)| (u.to_string(), v.to_string(), w, format!("{a:?}")))
+        .collect();
+    (nodes, edges)
+}
+
+fn attributed(directed: bool) -> Snapshot {
+    let mut g = Graph::new(directed);
+    g.add_nodes(["a", "b", "c", "d"]).unwrap();
+    g.add_edges([("a", "b", 1), ("b", "c", 2), ("c", "a", 3), ("c", "c", 4)])
+        .unwrap();
+    g.set_node_attr("a", "type", "start").unwrap();
+    g.set_node_attr("d", "level", 7).unwrap();
+    g.set_edge_attr("a", "b", "time", 5).unwrap();
+    g.set_edge_attr("a", "b", "cost", 0.25).unwrap();
+    g.set_edge_attr("c", "a", "time", vec![Value::from(1), Value::from(9)])
+        .unwrap();
+    g.set_edge_attr("c", "c", "cost", -1.5).unwrap();
+    g.commit("attributed")
+}
+
+#[test]
+fn operators_that_keep_nodes_and_edges_keep_their_attributes() {
+    for directed in [false, true] {
+        let s = attributed(directed);
+        let all = s.nodes();
+        let all: Vec<&str> = all.iter().map(|v| &**v).collect();
+        let same = |t: &Snapshot| {
+            assert_eq!(content(t), content(&s));
+            assert!(!t.same_lineage(&s));
+        };
+        same(&subgraph(&s, &all).unwrap());
+        same(&relabel_nodes(&s, &HashMap::new()).unwrap());
+        same(&compose(&s, &s).unwrap());
+        same(&union(&s, &graph(directed, &[])).unwrap());
+        let picked: Vec<(&str, &str)> = [("a", "b"), ("c", "a"), ("c", "c")].into();
+        let t = edge_subgraph(&s, &picked).unwrap();
+        let want: Vec<_> = content(&s)
+            .1
+            .into_iter()
+            .filter(|(u, v, _, _)| !matches!((u.as_str(), v.as_str()), ("b", "c") | ("c", "b")))
+            .collect();
+        assert_eq!(content(&t).1, want);
+        assert_eq!(content(&t).0, content(&s).0[..3].to_vec());
+        let t = ego_graph(&s, "a", 1, true, false, false).unwrap();
+        assert_eq!(
+            t.node_attr("a", "type").unwrap(),
+            Some(Value::from("start"))
+        );
+        assert_eq!(t.edge_attr("a", "b", "time").unwrap(), Some(Value::from(5)));
+        let mapping: HashMap<String, String> = [("a".into(), "z".into())].into();
+        let t = relabel_nodes(&s, &mapping).unwrap();
+        assert_eq!(
+            t.node_attr("z", "type").unwrap(),
+            Some(Value::from("start"))
+        );
+        assert_eq!(
+            t.edge_attr("z", "b", "cost").unwrap(),
+            Some(Value::from(0.25))
+        );
+        assert_eq!(
+            t.edge_attr("c", "z", "time").unwrap(),
+            s.edge_attr("c", "a", "time").unwrap()
+        );
+        let t = disjoint_union(&s, &s).unwrap();
+        for prefix in ["0-", "1-"] {
+            let (a, b, c) = (
+                format!("{prefix}a"),
+                format!("{prefix}b"),
+                format!("{prefix}c"),
+            );
+            assert_eq!(t.node_attr(&a, "type").unwrap(), Some(Value::from("start")));
+            assert_eq!(t.edge_attr(&a, &b, "time").unwrap(), Some(Value::from(5)));
+            assert_eq!(
+                t.edge_attr(&c, &c, "cost").unwrap(),
+                Some(Value::from(-1.5))
+            );
+        }
+        if directed {
+            let t = reverse(&s).unwrap();
+            assert_eq!(
+                t.edge_attr("b", "a", "cost").unwrap(),
+                Some(Value::from(0.25))
+            );
+            assert_eq!(
+                t.edge_attr("a", "c", "time").unwrap(),
+                s.edge_attr("c", "a", "time").unwrap()
+            );
+            assert_eq!(t.node_attr("d", "level").unwrap(), Some(Value::from(7)));
+            assert_eq!(content(&reverse(&t).unwrap()), content(&s));
+        } else {
+            let t = to_directed(&s).unwrap();
+            for (u, v) in [("a", "b"), ("b", "a")] {
+                assert_eq!(t.edge_attr(u, v, "time").unwrap(), Some(Value::from(5)));
+            }
+            assert_eq!(
+                t.edge_attr("c", "c", "cost").unwrap(),
+                Some(Value::from(-1.5))
+            );
+            assert_eq!(
+                t.node_attr("a", "type").unwrap(),
+                Some(Value::from("start"))
+            );
+        }
+    }
+}
+
+#[test]
+fn compose_updates_attributes_like_networkx() {
+    let a = attributed(false);
+    let mut g = Graph::undirected();
+    g.add_nodes(["a", "e"]).unwrap();
+    g.add_edge("a", "b", 9).unwrap_err();
+    g.add_node("b").unwrap();
+    g.add_edge("b", "a", 9).unwrap();
+    g.set_node_attr("a", "type", "hub").unwrap();
+    g.set_node_attr("e", "x", 1).unwrap();
+    g.set_edge_attr("a", "b", "time", 6).unwrap();
+    let b = g.commit("b");
+    let t = compose(&a, &b).unwrap();
+    assert_eq!(t.weight("a", "b").unwrap(), 9);
+    assert_eq!(t.edge_attr("a", "b", "time").unwrap(), Some(Value::from(6)));
+    assert_eq!(
+        t.edge_attr("a", "b", "cost").unwrap(),
+        Some(Value::from(0.25))
+    );
+    assert_eq!(t.node_attr("a", "type").unwrap(), Some(Value::from("hub")));
+    assert_eq!(t.node_attr("e", "x").unwrap(), Some(Value::from(1)));
+    assert_eq!(t.node_attr("d", "level").unwrap(), Some(Value::from(7)));
+}
+
+#[test]
+fn multigraph_operators_keep_node_attributes_and_project_edges() {
+    let mut g = Graph::new_multi(true);
+    g.add_nodes(["a", "b"]).unwrap();
+    g.set_node_attr("a", "type", "start").unwrap();
+    g.add_parallel_edge("a", "b", None, 3, [("time", Value::from(1))])
+        .unwrap();
+    g.add_parallel_edge("a", "b", None, 2, [("time", Value::from(2))])
+        .unwrap();
+    let s = g.commit("multi");
+    let t = subgraph(&s, &["a", "b"]).unwrap();
+    assert!(!t.is_multigraph());
+    assert_eq!(t.weight("a", "b").unwrap(), 2);
+    assert_eq!(
+        t.node_attr("a", "type").unwrap(),
+        Some(Value::from("start"))
+    );
+    assert!(t.edge_attrs("a", "b").unwrap().is_empty());
+}
+
+/// Runs `f` on another thread and fails if it takes longer than a minute (a hang).
+fn within_a_minute<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the call did not return")
+}
+
+/// `(node, degree)` with self-loops counted twice, and the sorted weights.
+fn degrees_and_weights(s: &Snapshot) -> (Vec<(String, usize)>, Vec<u64>) {
+    let mut degree: std::collections::BTreeMap<String, usize> =
+        s.nodes().iter().map(|v| (v.to_string(), 0)).collect();
+    let mut weights = Vec::new();
+    for (u, v, w) in s.edges() {
+        *degree.get_mut(&*u).unwrap() += 1;
+        *degree.get_mut(&*v).unwrap() += 1;
+        weights.push(w);
+    }
+    weights.sort_unstable();
+    (degree.into_iter().collect(), weights)
+}
+
+/// Node IDs and weighted edges.
+type Case<'a> = (&'a [&'a str], &'a [(&'a str, &'a str, u64)]);
+
+/// Graphs without two disjoint edges admit no swap: every draw is rejected, and the reference
+/// graphs must still return (once they looped forever).
+#[test]
+fn reference_graphs_terminate_without_admissible_swaps() {
+    let cases: [Case; 3] = [
+        // A star.
+        (
+            &["h", "x", "y", "z"],
+            &[("h", "x", 1), ("h", "y", 2), ("h", "z", 3)],
+        ),
+        // Two incident edges and isolated nodes.
+        (&["a", "b", "c", "d"], &[("a", "b", 1), ("b", "c", 2)]),
+        // Self-loops and one edge.
+        (
+            &["a", "b", "c", "d"],
+            &[("a", "a", 1), ("b", "b", 2), ("c", "c", 3), ("a", "b", 4)],
+        ),
+    ];
+    for (nodes, edges) in cases {
+        let (nodes, edges): (Vec<String>, Vec<(String, String, u64)>) = (
+            nodes.iter().map(|v| v.to_string()).collect(),
+            edges
+                .iter()
+                .map(|&(u, v, w)| (u.into(), v.into(), w))
+                .collect(),
+        );
+        within_a_minute(move || {
+            let mut g = Graph::undirected();
+            g.add_nodes(nodes.iter().map(String::as_str)).unwrap();
+            g.add_edges(edges.iter().map(|(u, v, w)| (u.as_str(), v.as_str(), *w)))
+                .unwrap();
+            let s = g.commit("input");
+            for niter in [0, 1, 5] {
+                for connectivity in [false, true] {
+                    for seed in 0..5 {
+                        for t in [
+                            random_reference(&s, niter, connectivity, seed).unwrap(),
+                            lattice_reference(&s, niter, connectivity, seed).unwrap(),
+                        ] {
+                            assert_eq!(edge_list(&t), edge_list(&s));
+                        }
+                    }
+                }
+            }
+            for result in [sigma(&s, 1, 1, 0), omega(&s, 1, 1, 0)] {
+                let err = result.unwrap_err();
+                assert!(
+                    matches!(err, Error::InvalidArgument(_) | Error::NotConnected(_)),
+                    "{err:?}"
+                );
+            }
+        });
+    }
+    // Zero clustering is reported, not divided by.
+    let star = graph(false, &[("h", "x", 1), ("h", "y", 1), ("h", "z", 1)]);
+    for result in [sigma(&star, 1, 1, 0), omega(&star, 1, 1, 0)] {
+        assert!(
+            matches!(result, Err(Error::InvalidArgument(_))),
+            "{result:?}"
+        );
+    }
+}
+
+#[test]
+fn reference_graphs_keep_degrees() {
+    let mut rng = 1u64;
+    let mut next = move |k: u64| {
+        rng = rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (rng >> 33) % k
+    };
+    for trial in 0..6 {
+        let mut edges = Vec::new();
+        let names: Vec<String> = (0..12).map(|i| format!("v{i:02}")).collect();
+        for i in 0..12 {
+            for j in i + 1..12 {
+                if next(4) == 0 || j == i + 1 {
+                    edges.push((names[i].clone(), names[j].clone(), next(9) + 1));
+                }
+            }
+        }
+        let mut g = Graph::undirected();
+        g.add_nodes(names.iter().map(String::as_str)).unwrap();
+        g.add_edges(edges.iter().map(|(u, v, w)| (u.as_str(), v.as_str(), *w)))
+            .unwrap();
+        let s = g.commit("input");
+        for t in [
+            random_reference(&s, 3, true, trial).unwrap(),
+            lattice_reference(&s, 3, true, trial).unwrap(),
+            random_reference(&s, 3, false, trial).unwrap(),
+        ] {
+            assert_eq!(degrees_and_weights(&t), degrees_and_weights(&s));
+        }
+    }
+}
+
+/// Two self-loops `(a, a), (b, b)` would both become the edge `(a, b)`: a swap must never merge
+/// them (once one copy was lost with its weight and the degrees changed).
+#[test]
+fn double_swaps_keep_degrees_and_weights_with_self_loops() {
+    let mut g = Graph::undirected();
+    g.add_nodes(["a", "b", "c", "d"]).unwrap();
+    g.add_edges([("a", "a", 2), ("b", "b", 3)]).unwrap();
+    let loops = g.commit("two loops");
+    for seed in 0..20 {
+        let result = double_edge_swap(&loops, 1, 100, seed);
+        assert!(
+            matches!(result, Err(Error::NoConvergence(100))),
+            "{result:?}"
+        );
+    }
+    let s = graph(
+        false,
+        &[
+            ("a", "a", 2),
+            ("b", "b", 3),
+            ("a", "c", 1),
+            ("b", "d", 1),
+            ("c", "d", 1),
+        ],
+    );
+    for seed in 0..40 {
+        for nswap in [1, 3, 10] {
+            let (t, kept) = connected_double_edge_swap(&s, nswap, seed).unwrap();
+            assert!(kept <= nswap);
+            assert_eq!(degrees_and_weights(&t), degrees_and_weights(&s));
+            assert!(is_connected(&t).unwrap());
+        }
+    }
+    let mut state = 7u64;
+    let mut next = move |k: u64| {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 33) % k
+    };
+    for trial in 0..20 {
+        let names: Vec<String> = (0..8).map(|i| format!("v{i}")).collect();
+        let mut edges = Vec::new();
+        for i in 0..8 {
+            for j in i..8 {
+                if next(3) == 0 {
+                    edges.push((names[i].clone(), names[j].clone(), next(5) + 1));
+                }
+            }
+        }
+        let mut g = Graph::undirected();
+        g.add_nodes(names.iter().map(String::as_str)).unwrap();
+        g.add_edges(edges.iter().map(|(u, v, w)| (u.as_str(), v.as_str(), *w)))
+            .unwrap();
+        let s = g.commit("random");
+        if s.edge_count() < 2 {
+            continue;
+        }
+        for nswap in 1..6 {
+            if let Ok(t) = double_edge_swap(&s, nswap, 500, trial) {
+                assert_eq!(degrees_and_weights(&t), degrees_and_weights(&s));
+                assert_eq!(t.edge_count(), s.edge_count());
+            }
+        }
+    }
+}

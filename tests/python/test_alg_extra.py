@@ -13,8 +13,9 @@ import math
 import random
 import unittest
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from fractions import Fraction
+from types import MappingProxyType
 from typing import Any
 
 import chronograph as cg
@@ -89,9 +90,10 @@ def dense(s: cg.Snapshot, weighted: bool) -> tuple[list[str], list[list[float]]]
 
 def laplacian(a: list[list[float]], normalized: bool) -> list[list[float]]:
     n = len(a)
-    deg = [sum(row) for row in a]
-    lap = [[(deg[i] - a[i][i]) if i == j else -a[i][j] for j in range(n)] for i in range(n)]
+    off = [sum(a[i][j] for j in range(n) if j != i) for i in range(n)]
+    lap = [[off[i] if i == j else -a[i][j] for j in range(n)] for i in range(n)]
     if normalized:
+        deg = [sum(row) for row in a]
         s = [1 / math.sqrt(d) if d > 0 else 0.0 for d in deg]
         lap = [[lap[i][j] * s[i] * s[j] for j in range(n)] for i in range(n)]
     return lap
@@ -268,6 +270,32 @@ class CommunityTests(OracleCase):
             self.assertEqual(sorted(first + second), nodes)
             self.assertEqual(len(first), len(nodes) // 2)
 
+    def test_kernighan_lin_gains_are_exact_for_large_weights(self) -> None:
+        # Weights around 2**54 differ by less than a float's resolution; NetworkX adds Python
+        # ints exactly and so must the gains.
+        h = 2**54
+        s = cg.from_edges(
+            [("a", "b", h + 1), ("a", "e", h), ("b", "c", 1), ("d", "e", h - 1)], nodes="abcdef", directed=False
+        )
+        got = alg.kernighan_lin_bisection(s, (list("abc"), list("def")), weighted=True, max_iter=1)
+        self.assertEqual(got, (["a", "b", "c"], ["d", "e", "f"]))
+        rng = random.Random(9)
+        for _ in range(20):
+            nodes = [f"v{i}" for i in range(8)]
+            edges = [
+                (u, v, rng.choice([1, h, h + 1, h + 2, 2**62 - 1]))
+                for u, v in itertools.combinations(nodes, 2)
+                if rng.random() < 0.5
+            ]
+            s = cg.from_edges(edges, nodes=nodes, directed=False)
+            a, b = nodes[:4], nodes[4:]
+            for max_iter in (1, 10):
+                got = alg.kernighan_lin_bisection(s, (a, b), weighted=True, max_iter=max_iter)
+                want = nx.community.kernighan_lin_bisection(
+                    nx_of(s), (set(a), set(b)), weight="weight", max_iter=max_iter
+                )
+                self.assertEqual(sorted(map(sorted, got)), sorted(map(sorted, want)))
+
     def test_seeded_methods_return_valid_reproducible_partitions(self) -> None:
         for s in self.graphs():
             nodes = sorted(s.nodes())
@@ -385,6 +413,29 @@ class IsomorphismTests(OracleCase):
             want = {tuple(sorted((b, a) for a, b in m.items())) for m in matcher.subgraph_monomorphisms_iter()}
             got = {tuple(sorted(m.items())) for m in alg.subgraph_isomorphisms(host, pattern, induced=False)}
             self.assertEqual(got, want)
+
+    def test_isolated_nodes_and_components_match_networkx(self) -> None:
+        # Several components and isolated nodes start many search levels from shared pools.
+        for seed in range(8):
+            directed = seed % 2 == 1
+            s, g = random_pair(seed, 7, 4, directed=directed, loops=seed % 4 == 0)
+            t, _ = self.shuffled(s, seed)
+            matcher = nx.isomorphism.DiGraphMatcher if directed else nx.isomorphism.GraphMatcher
+            want = {tuple(sorted(m.items())) for m in matcher(g, nx_of(t)).isomorphisms_iter()}
+            self.assertEqual({tuple(sorted(m.items())) for m in alg.all_isomorphisms(s, t)}, want)
+            mapping = alg.find_isomorphism(s, t)
+            self.assertIn(tuple(sorted((mapping or {}).items())), want)
+            pattern, p = random_pair(seed + 50, 4, 2, directed=directed)
+            matcher_p = matcher(g, p)
+            for induced, found in (
+                (True, matcher_p.subgraph_isomorphisms_iter()),
+                (False, matcher_p.subgraph_monomorphisms_iter()),
+            ):
+                want_sub = {tuple(sorted((b, a) for a, b in m.items())) for m in found}
+                got = alg.subgraph_isomorphisms(s, pattern, induced=induced)
+                self.assertEqual({tuple(sorted(m.items())) for m in got}, want_sub, (seed, induced))
+        empty = gen.empty_graph(2000)
+        self.assertEqual(alg.find_isomorphism(empty, empty), {v: v for v in empty.nodes()})
 
 
 @needs_networkx
@@ -504,6 +555,19 @@ class SpectralTests(unittest.TestCase):
                     self.assertAlmostEqual(comm[u][v], e[i][j], places=8)
             self.assertAlmostEqual(alg.estrada_index(s), sum(e[i][i] for i in range(len(nodes))), places=7)
 
+    def test_tiny_communicability_entries_keep_their_relative_accuracy(self) -> None:
+        # Between the ends of a 28-node path exp(A) is about 1 / 27!; the series has only
+        # nonnegative terms, so the oracle is accurate entry by entry.
+        s = gen.path_graph(28)
+        nodes, a = dense(s, False)
+        e = matrix_exp(a)
+        comm = alg.communicability(s)
+        for i, u in enumerate(nodes):
+            for j, v in enumerate(nodes):
+                self.assertGreater(comm[u][v], 0)
+                self.assertAlmostEqual(comm[u][v] / e[i][j], 1.0, places=9)
+        self.assertAlmostEqual(comm["0"]["27"] * math.factorial(27), 1.0, places=1)
+
     def test_resistance_matches_exact_elimination(self) -> None:
         for s in [c for c in self.cases() if c.node_count <= 10]:
             nodes = sorted(s.nodes())
@@ -515,6 +579,36 @@ class SpectralTests(unittest.TestCase):
                     self.assertAlmostEqual(alg.resistance_distance(s, u, v, weighted=weighted), float(want), places=8)
                 got = alg.effective_graph_resistance(s, weighted=weighted)
                 self.assertAlmostEqual(got / float(total), 1.0, places=9)
+
+    def test_resistance_is_exact_at_every_weight_scale(self) -> None:
+        # Large or mixed resistances put the small Laplacian eigenvalues below the rounding
+        # error of the large ones; a single 2**44 resistor once came out as 0.
+        rng = random.Random(7)
+        scales: list[Callable[[int], int]] = [
+            lambda w: w * 2**44,
+            lambda w: w * 3**30,
+            lambda w: rng.choice([1, 7, 2**31, 2**60, 2**63 + 1]),
+        ]
+        for s in [c for c in self.cases() if c.node_count <= 9][:6]:
+            for scale in scales:
+                g = cg.Graph(directed=False)
+                g.add_nodes(s.nodes())
+                g.add_edges([(u, v, scale(w)) for u, v, w in s.edges()])
+                t = g.commit("scaled")
+                nodes = sorted(t.nodes())
+                total = Fraction(0)
+                for u, v in itertools.combinations(nodes, 2):
+                    want = exact_resistance(t, u, v, True)
+                    total += want
+                    self.assertAlmostEqual(alg.resistance_distance(t, u, v, weighted=True) / float(want), 1.0, places=9)
+                got = alg.effective_graph_resistance(t, weighted=True)
+                self.assertAlmostEqual(got / float(total), 1.0, places=9)
+        g = cg.Graph(directed=False)
+        g.add_nodes(["a", "b"])
+        g.add_edge("a", "b", 2**44)
+        one = g.commit("one resistor")
+        self.assertEqual(alg.resistance_distance(one, "a", "b", weighted=True), 2**44)
+        self.assertEqual(alg.effective_graph_resistance(one, weighted=True), 2**44)
 
     def test_kemeny_constant_matches_an_independent_solver(self) -> None:
         for s in self.cases():
@@ -606,6 +700,29 @@ class OperatorTests(OracleCase):
             want = nx.line_graph(g)
             self.assertEqual(edge_set(got), nx_edge_set(want, lambda e: f"{e[0]}|{e[1]}"))
             self.assertEqual(sorted(got.nodes()), sorted(f"{a}{sep}{b}" for a, b in want.nodes()))
+
+    def test_identity_operators_keep_attributes(self) -> None:
+        g = cg.from_edges([("a", "b", 1, {"time": 5, "cost": 0.25}), ("b", "c", 2, {"time": [7, 9]})]).branch()
+        g.set_node_attr("a", "type", "start")
+        s = g.commit("attributed")
+        h = cg.to_networkx(s)
+        for t in [
+            alg.subgraph(s, s.nodes()),
+            alg.edge_subgraph(s, [(u, v) for u, v, _ in s.edges()]),
+            alg.ego_graph(s, "a", 5),
+            alg.relabel_nodes(s, {}),
+            alg.reverse(alg.reverse(s)),
+            alg.compose(s, s),
+        ]:
+            got = cg.to_networkx(t)
+            self.assertEqual(sorted(got.nodes(data=True)), sorted(h.nodes(data=True)))
+            self.assertEqual(sorted(got.edges(data=True)), sorted(h.edges(data=True)))
+            self.assertEqual(alg.earliest_arrival_times(t, "a", 0), {"a": 0, "b": 5, "c": 7})
+            self.assertEqual(alg.dijkstra_path_length(t, "a", "b", weight="cost"), 0.25)
+        renamed = alg.relabel_nodes(s, {"a": "x"})
+        self.assertEqual(renamed.node_attrs("x"), {"type": "start"})
+        self.assertEqual(renamed.edge_attrs("x", "b"), {"cost": 0.25, "time": 5})
+        self.assertEqual(alg.reverse(s).edge_attrs("b", "a"), {"cost": 0.25, "time": 5})
 
     def test_binary_operators_match_networkx(self) -> None:
         for seed in range(6):
@@ -803,6 +920,21 @@ class GeneratorTests(OracleCase):
         big = gen.stochastic_block_model([300, 300], [[0.02, 0.001], [0.001, 0.02]], seed=5)
         self.assertEqual(big.node_count, 600)
 
+    def test_impossible_sizes_raise_size_errors(self) -> None:
+        # These once wrapped to empty graphs or raised a Rust panic while reserving memory.
+        calls: list[Callable[[], object]] = [
+            lambda: gen.complete_bipartite_graph(1, 2**64 - 1),
+            lambda: gen.stochastic_block_model([2**64 - 1, 1], [[0, 0], [0, 0]]),
+            lambda: gen.empty_graph(2**63),
+            lambda: gen.random_tournament(2**31),
+            lambda: gen.complete_graph(2**31),
+            lambda: gen.star_graph(2**64 - 1),
+        ]
+        for call in calls:
+            with self.assertRaises(cg.LimitExceededError):
+                call()
+        self.assertEqual(gen.complete_bipartite_graph(1, 2).node_count, 3)
+
     def test_degree_sequences(self) -> None:
         rng = random.Random(2)
         for _ in range(500):
@@ -864,6 +996,74 @@ class CommunityErrorTests(unittest.TestCase):
         self.assertTrue(math.isnan(alg.modularity(gen.empty_graph(2), [["0", "1"]])))
         with self.assertRaises(cg.GraphKindError):
             alg.is_isomorphic(gen.cycle_graph(3), gen.cycle_graph(3, directed=True))
+
+
+class MappingArgumentTests(unittest.TestCase):
+    def test_read_only_mappings_act_as_dicts(self) -> None:
+        # The stubs take any Mapping; a read-only proxy must give the dict's result.
+        s = cg.from_edges([("a", "b", 2), ("b", "c", 1), ("c", "d", 3), ("a", "d", 1)], directed=True)
+        values = {"a": 1.0, "b": 2.0, "c": 5.0, "d": 3.0}
+        labels = {"a": "x", "b": "y", "c": "x", "d": "y"}
+        coloring = {"a": 0, "b": 1, "c": 0, "d": 1}
+        layers = {0: ["a", "c"], 1: ["b"], 2: ["d"]}
+        demand = {"a": -2, "d": 2}
+        capacity = {("a", "b"): 1, ("a", "d"): 1, ("b", "c"): 1, ("c", "d"): 1}
+        calls: list[tuple[Callable[..., object], tuple[Any, ...]]] = [
+            (alg.numeric_assortativity_coefficient, (values,)),
+            (alg.attribute_assortativity_coefficient, (labels,)),
+            (alg.is_proper_coloring, (coloring,)),
+            (alg.is_proper_coloring, ({"a": 0, "b": 0},)),
+            (alg.multipartite_layout, (layers,)),
+            (alg.min_cost_flow, (demand,)),
+            (alg.min_cost_flow, (demand, capacity)),
+        ]
+        for f, args in calls:
+            want = f(s, *args)
+            got = f(s, *(MappingProxyType(a) for a in args))
+            self.assertEqual(repr(got), repr(want), f.__name__)
+        self.assertEqual(alg.min_cost_flow(s, MappingProxyType(demand), MappingProxyType(capacity))[0], 2 + 1 + 3 + 1)
+        not_mappings: list[Callable[..., object]] = [
+            alg.numeric_assortativity_coefficient,
+            alg.is_proper_coloring,
+            alg.multipartite_layout,
+        ]
+        for f in not_mappings:
+            with self.assertRaises(TypeError):
+                f(s, [("a", 1)])
+
+
+class IterableArgumentTests(unittest.TestCase):
+    def test_iterable_arguments_are_consumed_once(self) -> None:
+        # The stubs take any Iterable: one-shot iterators give the list result, and an
+        # exception raised while iterating propagates.
+        def same(a: cg.Snapshot, b: cg.Snapshot) -> None:
+            self.assertEqual((sorted(a.nodes()), sorted(a.edges())), (sorted(b.nodes()), sorted(b.edges())))
+
+        same(gen.circulant_graph(7, iter([1, 3])), gen.circulant_graph(7, [1, 3]))
+        same(gen.circulant_graph(7, (o for o in (1, 3))), gen.circulant_graph(7, [1, 3]))
+        p = [[0.9, 0.1], [0.1, 0.8]]
+        want = gen.stochastic_block_model([3, 4], p, seed=5)
+        same(gen.stochastic_block_model(iter([3, 4]), iter([iter(row) for row in p]), seed=5), want)
+        same(gen.stochastic_block_model((3, 4), (tuple(row) for row in p), seed=5), want)
+        same(gen.havel_hakimi_graph(iter([2, 2, 2])), gen.havel_hakimi_graph([2, 2, 2]))
+        self.assertTrue(gen.is_graphical(d for d in [1, 1]))
+        self.assertFalse(gen.is_graphical(iter([1, -1])))
+
+        def failing() -> Iterator[int]:
+            yield 1
+            raise LookupError("mid-iteration")
+
+        for call in (
+            lambda: gen.circulant_graph(5, failing()),
+            lambda: gen.stochastic_block_model(failing(), [[0.5]]),
+            lambda: gen.stochastic_block_model([1], [failing()]),
+            lambda: gen.havel_hakimi_graph(failing()),
+            lambda: gen.is_graphical(failing()),
+        ):
+            with self.assertRaisesRegex(LookupError, "mid-iteration"):
+                call()
+        with self.assertRaises(TypeError):
+            gen.is_graphical(3)  # type: ignore[arg-type]
 
 
 if __name__ == "__main__":

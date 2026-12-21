@@ -3,7 +3,7 @@
 //! HyperANF) with the effective diameter.
 
 use super::components::weak_components;
-use super::spectral::symmetric_eigen;
+use super::spectral::{nonnegative_expm, times_pow2};
 use super::{NodeMap, Nodes, require_directed, require_undirected, to_ids, to_map};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
@@ -131,12 +131,18 @@ pub fn max_weight_clique(
 /// walks from `p` to `q` that pass through `r`, `(G_pq - G_pq(r)) / G_pq` with `G = exp(A)`
 /// (`A` unweighted, a self-loop as 1) and `G(r)` computed without `r`'s edges, divided by
 /// `(n - 1)^2 - (n - 1)` when `n > 2`. Pairs in different components contribute 0 (NetworkX
-/// gives NaN). Undirected graphs; `O(n^4)` over the largest component.
+/// gives NaN). The exponentials come from [`nonnegative_expm`], so even the tiny `G_pq` of
+/// distant pairs keep a small relative error and every share lies in `[0, 1]`; `Overflow`
+/// if some `G_pq` is below about `2^-960` times the largest value (very long paths), where no
+/// share can be computed reliably. Undirected graphs; `O(n^4 log n)` over the largest
+/// component.
 pub fn communicability_betweenness_centrality(snapshot: &Snapshot) -> Result<NodeMap<f64>> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
     let n = g.n();
     let mut score = vec![0.0f64; n];
+    // Smallest denominator, relative to the largest entry, whose relative error stays small.
+    let reliable = times_pow2(1.0, -960);
     for comp in weak_components(&g) {
         let k = comp.len();
         if k < 3 {
@@ -152,34 +158,24 @@ pub fn communicability_betweenness_centrality(snapshot: &Snapshot) -> Result<Nod
                 a[i * k + local[u as usize]] = 1.0;
             }
         }
-        let expm = |m: &[f64]| -> Vec<f64> {
-            let (vals, vecs) = symmetric_eigen(m, k);
-            let e: Vec<f64> = vals.iter().map(|x| x.exp()).collect();
-            let mut out = vec![0.0; k * k];
-            for p in 0..k {
-                for q in p..k {
-                    let s: f64 = (0..k)
-                        .map(|j| vecs[p * k + j] * vecs[q * k + j] * e[j])
-                        .sum();
-                    out[p * k + q] = s;
-                    out[q * k + p] = s;
-                }
-            }
-            out
-        };
-        let full = expm(&a);
+        let (full, full_exp) = nonnegative_expm(&a, k);
+        if full.iter().any(|&x| x < reliable) {
+            return Err(Error::Overflow("communicability range"));
+        }
         for r in 0..k {
             let mut cut = a.clone();
             for x in 0..k {
                 cut[r * k + x] = 0.0;
                 cut[x * k + r] = 0.0;
             }
-            let without = expm(&cut);
+            let (without, without_exp) = nonnegative_expm(&cut, k);
+            let ratio = times_pow2(1.0, without_exp - full_exp);
             let mut total = 0.0;
             for p in 0..k {
                 for q in 0..k {
                     if p != q && p != r && q != r {
-                        total += (full[p * k + q] - without[p * k + q]) / full[p * k + q];
+                        let rest = without[p * k + q] * ratio;
+                        total += ((full[p * k + q] - rest) / full[p * k + q]).clamp(0.0, 1.0);
                     }
                 }
             }

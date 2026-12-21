@@ -502,7 +502,7 @@ class MiscTests(OracleCase):
             alg.max_weight_clique(gen.path_graph(3), {"0": 1})
 
     def test_communicability_betweenness(self) -> None:
-        for s in [gen.path_graph(5), gen.krackhardt_kite_graph(), gen.star_graph(4)]:
+        for s in [gen.path_graph(5), gen.krackhardt_kite_graph(), gen.star_graph(4), gen.path_graph(14)]:
             self.assertClose(
                 alg.communicability_betweenness_centrality(s), communicability_betweenness_reference(s), 1e-8
             )
@@ -510,6 +510,15 @@ class MiscTests(OracleCase):
         got = alg.communicability_betweenness_centrality(two)
         self.assertTrue(all(math.isfinite(x) for x in got.values()))
         self.assertGreater(got["b"], got["a"])
+        # The ends of a long path communicate through tiny exp(A) entries; every share of walks
+        # lies in [0, 1] and mirrored nodes score alike.
+        n = 28
+        got = alg.communicability_betweenness_centrality(gen.path_graph(n))
+        for i in range(n):
+            self.assertTrue(0 <= got[str(i)] <= 1, (i, got[str(i)]))
+            self.assertAlmostEqual(got[str(i)], got[str(n - 1 - i)], places=12)
+        self.assertGreater(got["0"], 0)
+        self.assertGreater(got["13"], got["1"])
 
     def test_linear_sum_assignment(self) -> None:
         rng = random.Random(3)
@@ -566,11 +575,35 @@ class LeidenTests(OracleCase):
         for s in cases:
             for metric in ("cpm", "modularity"):
                 for resolution in (0.05, 0.5, 1.0):
+                    for max_level in (None, 1, 2):
+                        parts = alg.leiden_communities(
+                            s, metric=metric, resolution=resolution, max_level=max_level, seed=3, weighted=True
+                        )
+                        self.assertTrue(alg.is_partition(s, parts))
+                        for part in parts:
+                            self.assertTrue(nx.is_connected(nx_of(s).subgraph(part)), (metric, max_level, part))
                     parts = alg.leiden_communities(s, metric=metric, resolution=resolution, seed=3)
-                    self.assertTrue(alg.is_partition(s, parts))
-                    for part in parts:
-                        self.assertTrue(alg.is_connected(alg.subgraph(s, part)), (metric, part))
                     self.assertEqual(parts, alg.leiden_communities(s, metric=metric, resolution=resolution, seed=3))
+
+    def test_articulation_fixtures_stay_connected(self) -> None:
+        # Two disjoint edges joined only through "0", which local moving puts elsewhere: a
+        # level-limited exit and an aggregation by unrefined communities once kept them as one
+        # disconnected community.
+        def fixture(leaves: str, bridge: int) -> cg.Snapshot:
+            edges = [("a", "b", 4), ("c", "d", 4)] + [(v, "0", 6) for v in "abcd"]
+            edges += [("0", "y", bridge)] + [(v, "y", 16) for v in leaves]
+            return cg.from_edges(edges, directed=False)
+
+        calls: list[tuple[cg.Snapshot, dict[str, Any]]] = [
+            (fixture("efg", 25), {"seed": 5, "max_level": level}) for level in (1, 2, None)
+        ]
+        calls += [(fixture("efghi", 27), {"seed": 3867, "theta": 1e9})]
+        calls += [(fixture("efghi", 27), {"seed": seed, "theta": 1e9}) for seed in range(40)]
+        for s, options in calls:
+            parts = alg.leiden_communities(s, weighted=True, **options)
+            self.assertTrue(alg.is_partition(s, parts))
+            for part in parts:
+                self.assertTrue(nx.is_connected(nx_of(s).subgraph(part)), (options, part))
 
     def test_modularity_is_competitive(self) -> None:
         cases = [gen.karate_club_graph(), gen.planted_partition_graph(5, 10, 0.5, 0.02, seed=1)]
@@ -681,6 +714,33 @@ class PlanarityTests(OracleCase):
         self.assertTrue(planar)
         assert isinstance(embedding, dict)
         self.assertTrue(euler_ok(embedding))
+
+    def test_disconnected_inputs_match_networkx(self) -> None:
+        # Isolated nodes, single edges and random components side by side share the scratch
+        # arrays of every phase of the left-right test.
+        k5 = [(f"k{i}", f"k{j}", 1) for i in range(5) for j in range(i + 1, 5)]
+        for seed in range(30):
+            rng = random.Random(seed)
+            nodes = [f"i{i:02}" for i in range(rng.randint(0, 12))]
+            edges = [(f"e{i:02}a", f"e{i:02}b", 1) for i in range(rng.randint(0, 6))]
+            for c in range(rng.randint(1, 4)):
+                part = [f"c{c}{v:02}" for v in range(rng.randint(3, 9))]
+                nodes += part
+                edges += [(u, v, 1) for u, v in itertools.combinations(part, 2) if rng.random() < 0.5]
+            if seed % 3 == 0:
+                edges += k5
+            s, g = build(False, nodes, edges)
+            planar, cert = alg.check_planarity(s)
+            want_planar, want_cert = nx.check_planarity(g)
+            self.assertEqual(planar, want_planar, seed)
+            self.assertEqual(alg.is_planar(s), want_planar, seed)
+            if planar:
+                self.assertEqual(cert, want_cert.get_data(), seed)
+            else:
+                planar, found = alg.check_planarity(s, counterexample=True)
+                assert isinstance(found, list)
+                want = nx.algorithms.planarity.get_counterexample(g)
+                self.assertEqual(sorted(found), sorted(tuple(sorted(e)) for e in want.edges()), seed)
 
 
 class LayoutTests(unittest.TestCase):

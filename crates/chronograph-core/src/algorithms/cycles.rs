@@ -1,10 +1,12 @@
 //! Cycles, Eulerian circuits and paths, and simple paths: one cycle by depth-first search,
-//! all simple cycles (Johnson), cycle bases (Paton; de Pina's minimum basis), girth,
-//! Hierholzer's algorithm and simple path enumeration.
+//! all simple cycles (Johnson; Gupta and Suzumura when bounded), cycle bases (Paton; de Pina's
+//! minimum basis), girth, Hierholzer's algorithm and simple path enumeration.
 
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::sync::Arc;
 
-use super::frozen::Frozen;
+use super::frozen::{Frozen, NONE};
 use super::{Edge, Path, require_nodes, require_undirected, to_ids};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
@@ -78,11 +80,125 @@ fn canonical(mut cycle: Vec<usize>, directed: bool) -> Vec<usize> {
     cycle
 }
 
+/// Scratch arrays of [`cyclic_parts`], indexed by node and reset after every call.
+struct Split {
+    index: Vec<u32>,
+    low: Vec<u32>,
+    on_stack: Vec<bool>,
+}
+
+/// The parts of the subgraph induced by `nodes` (marked in `member`) that hold its cycles of
+/// at least two nodes, each sorted: the strongly connected components of at least two nodes,
+/// or, in an undirected graph, the biconnected blocks of at least three nodes (several blocks
+/// can share a cut node). `O(nodes + their edges)`.
+fn cyclic_parts(
+    g: &Frozen,
+    nodes: &[usize],
+    member: &[bool],
+    split: &mut Split,
+) -> Vec<Vec<usize>> {
+    let Split {
+        index,
+        low,
+        on_stack,
+    } = split;
+    let mut parts = Vec::new();
+    let mut counter = 0u32;
+    // Tarjan's stack of nodes (directed) or Hopcroft and Tarjan's stack of edges (undirected).
+    let mut nodes_stack: Vec<usize> = Vec::new();
+    let mut edges_stack: Vec<(usize, usize)> = Vec::new();
+    for &root in nodes {
+        if index[root] != NONE {
+            continue;
+        }
+        index[root] = counter;
+        low[root] = counter;
+        counter += 1;
+        if g.directed {
+            nodes_stack.push(root);
+            on_stack[root] = true;
+        }
+        let mut call: Vec<(usize, usize, usize)> = vec![(usize::MAX, root, 0)];
+        while let Some(&(parent, v, pos)) = call.last() {
+            let nbrs = g.out(v);
+            if pos < nbrs.len() {
+                if let Some(top) = call.last_mut() {
+                    top.2 += 1;
+                }
+                let w = nbrs[pos] as usize;
+                if !member[w] || w == v || (!g.directed && w == parent) {
+                    continue;
+                }
+                if index[w] == NONE {
+                    index[w] = counter;
+                    low[w] = counter;
+                    counter += 1;
+                    if g.directed {
+                        nodes_stack.push(w);
+                        on_stack[w] = true;
+                    } else {
+                        edges_stack.push((v, w));
+                    }
+                    call.push((v, w, 0));
+                } else if g.directed {
+                    if on_stack[w] {
+                        low[v] = low[v].min(index[w]);
+                    }
+                } else if index[w] < index[v] {
+                    low[v] = low[v].min(index[w]);
+                    edges_stack.push((v, w));
+                }
+                continue;
+            }
+            call.pop();
+            if parent != usize::MAX {
+                low[parent] = low[parent].min(low[v]);
+            }
+            if g.directed && low[v] == index[v] {
+                let mut part = Vec::new();
+                while let Some(w) = nodes_stack.pop() {
+                    on_stack[w] = false;
+                    part.push(w);
+                    if w == v {
+                        break;
+                    }
+                }
+                if part.len() > 1 {
+                    part.sort_unstable();
+                    parts.push(part);
+                }
+            } else if !g.directed && parent != usize::MAX && low[v] >= index[parent] {
+                let mut part = Vec::new();
+                while let Some((a, b)) = edges_stack.pop() {
+                    part.extend([a, b]);
+                    if (a, b) == (parent, v) {
+                        break;
+                    }
+                }
+                // A block of one edge is a bridge.
+                if part.len() > 2 {
+                    part.sort_unstable();
+                    part.dedup();
+                    parts.push(part);
+                }
+            }
+        }
+    }
+    for &v in nodes {
+        index[v] = NONE;
+    }
+    parts
+}
+
 /// Every simple cycle as a node list starting at its smallest node, sorted: self-loops are
 /// cycles of length 1, and in an undirected graph every other cycle has at least three nodes
-/// and is reported once. Johnson's algorithm (directed edges; both orientations of an
-/// undirected edge) without a bound; a bounded depth-first search with `length_bound`. At most
-/// `limit` cycles are collected. The number of cycles can grow exponentially.
+/// and is reported once. The cycles are searched by smallest node `s` in ID order, each search
+/// confined to the cyclic part of `s` (strongly connected component, or union of biconnected
+/// blocks if undirected) in the graph without the smaller nodes, and parts are split again
+/// after each search, so acyclic regions are never explored: Johnson's algorithm without a
+/// bound (or with a `length_bound` of at least `n`), Gupta and Suzumura's bounded search (as
+/// NetworkX) otherwise. At most `limit` cycles are collected. The number of cycles can grow
+/// exponentially.
 pub fn simple_cycles(
     snapshot: &Snapshot,
     length_bound: Option<usize>,
@@ -91,11 +207,12 @@ pub fn simple_cycles(
     let g = snapshot.frozen();
     let n = g.n();
     let limit = limit.unwrap_or(usize::MAX);
-    let bound = length_bound.unwrap_or(usize::MAX);
     let mut found: Vec<Vec<usize>> = Vec::new();
-    if bound == 0 || limit == 0 {
+    if length_bound == Some(0) || limit == 0 {
         return Vec::new();
     }
+    // A bound of at least n nodes bounds nothing.
+    let bound = length_bound.filter(|&b| b < n);
     let keep = |cycle: Vec<usize>, found: &mut Vec<Vec<usize>>| -> bool {
         if !g.directed && cycle.len() == 2 {
             return found.len() < limit;
@@ -106,63 +223,72 @@ pub fn simple_cycles(
         found.push(cycle);
         found.len() < limit
     };
-    'outer: for s in 0..n {
-        // Cycles whose smallest node is s, within nodes >= s.
-        if g.has_self_loop(s) && !keep(vec![s], &mut found) {
+    let mut split = Split {
+        index: vec![NONE; n],
+        low: vec![0; n],
+        on_stack: vec![false; n],
+    };
+    let all: Vec<usize> = (0..n).collect();
+    let mut member = vec![true; n];
+    // Cyclic parts of the graph without the nodes searched so far, by smallest node.
+    let mut pending: BinaryHeap<Reverse<(usize, Vec<usize>)>> =
+        cyclic_parts(&g, &all, &member, &mut split)
+            .into_iter()
+            .map(|part| Reverse((part[0], part)))
+            .collect();
+    member.fill(false);
+    let mut loops = (0..n).filter(|&v| g.has_self_loop(v)).peekable();
+    let mut blocked = vec![false; n];
+    let mut bset: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut lock = vec![0usize; n];
+    let mut on_path = vec![false; n];
+    'search: loop {
+        let s = pending.peek().map_or(n, |Reverse((s, _))| *s);
+        while let Some(v) = loops.next_if(|&v| v <= s) {
+            if !keep(vec![v], &mut found) {
+                break 'search;
+            }
+        }
+        let mut region: Vec<usize> = Vec::new();
+        while pending.peek().is_some_and(|Reverse((t, _))| *t == s) {
+            if let Some(Reverse((_, part))) = pending.pop() {
+                region.extend(part);
+            }
+        }
+        if region.is_empty() {
             break;
         }
-        let mut blocked = vec![false; n];
-        let mut bset: Vec<Vec<usize>> = vec![Vec::new(); n];
-        let mut path = vec![s];
-        let mut stack: Vec<(usize, usize, bool)> = vec![(s, 0, false)];
-        blocked[s] = true;
-        while let Some(&(v, pos, closed)) = stack.last() {
-            let nbrs = g.out(v);
-            if pos < nbrs.len() {
-                if let Some(top) = stack.last_mut() {
-                    top.1 += 1;
-                }
-                let w = nbrs[pos] as usize;
-                if w < s || w == v {
-                    continue;
-                }
-                if w == s {
-                    if !keep(path.clone(), &mut found) {
-                        break 'outer;
-                    }
-                    if let Some(top) = stack.last_mut() {
-                        top.2 = true;
-                    }
-                } else if !blocked[w] && path.len() < bound {
-                    blocked[w] = true;
-                    path.push(w);
-                    stack.push((w, 0, false));
-                }
-                continue;
+        region.sort_unstable();
+        region.dedup();
+        for &x in &region {
+            member[x] = true;
+        }
+        let more = match bound {
+            None => johnson(&g, s, &member, &mut blocked, &mut bset, &mut |c| {
+                keep(c, &mut found)
+            }),
+            Some(b) => {
+                let scratch = (&mut lock[..], &mut bset[..], &mut on_path[..]);
+                bounded(&g, s, b, &region, &member, scratch, &mut |c| {
+                    keep(c, &mut found)
+                })
             }
-            stack.pop();
-            path.pop();
-            let bounded = length_bound.is_some();
-            if closed || bounded {
-                // Unblock v and, recursively, the nodes waiting on it.
-                let mut todo = vec![v];
-                while let Some(x) = todo.pop() {
-                    if blocked[x] {
-                        blocked[x] = false;
-                        todo.extend(std::mem::take(&mut bset[x]));
-                    }
-                }
-            } else {
-                for &w in nbrs {
-                    let w = w as usize;
-                    if w >= s && !bset[w].contains(&v) {
-                        bset[w].push(v);
-                    }
-                }
-            }
-            if let Some(top) = stack.last_mut() {
-                top.2 |= closed;
-            }
+        };
+        if !more {
+            break;
+        }
+        for &x in &region {
+            blocked[x] = false;
+            on_path[x] = false;
+            bset[x].clear();
+        }
+        // The region is sorted, so `s` comes first.
+        member[s] = false;
+        for part in cyclic_parts(&g, &region[1..], &member, &mut split) {
+            pending.push(Reverse((part[0], part)));
+        }
+        for &x in &region {
+            member[x] = false;
         }
     }
     let mut cycles: Vec<Vec<usize>> = found
@@ -172,6 +298,150 @@ pub fn simple_cycles(
     cycles.sort_unstable();
     cycles.dedup();
     cycles.into_iter().map(|c| to_ids(&g, c)).collect()
+}
+/// Johnson's search for the cycles through `s` within the `member` nodes, reporting each to
+/// `emit` (which returns whether to go on); returns `false` once `emit` asked to stop.
+fn johnson(
+    g: &Frozen,
+    s: usize,
+    member: &[bool],
+    blocked: &mut [bool],
+    bset: &mut [Vec<usize>],
+    emit: &mut dyn FnMut(Vec<usize>) -> bool,
+) -> bool {
+    let mut path = vec![s];
+    let mut stack: Vec<(usize, usize, bool)> = vec![(s, 0, false)];
+    blocked[s] = true;
+    while let Some(&(v, pos, closed)) = stack.last() {
+        let nbrs = g.out(v);
+        if pos < nbrs.len() {
+            if let Some(top) = stack.last_mut() {
+                top.1 += 1;
+            }
+            let w = nbrs[pos] as usize;
+            if !member[w] || w == v {
+                continue;
+            }
+            if w == s {
+                if !emit(path.clone()) {
+                    return false;
+                }
+                if let Some(top) = stack.last_mut() {
+                    top.2 = true;
+                }
+            } else if !blocked[w] {
+                blocked[w] = true;
+                path.push(w);
+                stack.push((w, 0, false));
+            }
+            continue;
+        }
+        stack.pop();
+        path.pop();
+        if closed {
+            // Unblock v and, recursively, the nodes waiting on it.
+            let mut todo = vec![v];
+            while let Some(x) = todo.pop() {
+                if blocked[x] {
+                    blocked[x] = false;
+                    todo.extend(std::mem::take(&mut bset[x]));
+                }
+            }
+        } else {
+            for &w in nbrs {
+                let w = w as usize;
+                if member[w] && !bset[w].contains(&v) {
+                    bset[w].push(v);
+                }
+            }
+        }
+        if let Some(top) = stack.last_mut() {
+            top.2 |= closed;
+        }
+    }
+    true
+}
+
+/// Gupta and Suzumura's search for the cycles of at most `bound` nodes through `s` within the
+/// `member` nodes (as NetworkX's `_bounded_cycle_search`): a path may enter `w` only while it
+/// has fewer than `lock[w]` nodes, and locks are relaxed when a node turns out to reach `s` in
+/// few enough steps, so no path is extended that cannot close in time. Reports to `emit` as
+/// [`johnson`] does. The scratch arrays (locks, waiting lists, path flags) are indexed by node;
+/// the waiting lists and path flags start empty for the region and are left for the caller to
+/// clear.
+fn bounded(
+    g: &Frozen,
+    s: usize,
+    bound: usize,
+    region: &[usize],
+    member: &[bool],
+    (lock, bset, on_path): (&mut [usize], &mut [Vec<usize>], &mut [bool]),
+    emit: &mut dyn FnMut(Vec<usize>) -> bool,
+) -> bool {
+    for &x in region {
+        lock[x] = bound;
+    }
+    lock[s] = 0;
+    let mut path = vec![s];
+    on_path[s] = true;
+    let mut stack: Vec<(usize, usize)> = vec![(s, 0)];
+    let mut blen: Vec<usize> = vec![bound];
+    while let Some(&(v, pos)) = stack.last() {
+        let nbrs = g.out(v);
+        if pos < nbrs.len() {
+            if let Some(top) = stack.last_mut() {
+                top.1 += 1;
+            }
+            let w = nbrs[pos] as usize;
+            if !member[w] || w == v {
+                continue;
+            }
+            if w == s {
+                if !emit(path.clone()) {
+                    return false;
+                }
+                if let Some(last) = blen.last_mut() {
+                    *last = 1;
+                }
+            } else if path.len() < lock[w] {
+                path.push(w);
+                on_path[w] = true;
+                blen.push(bound);
+                lock[w] = path.len();
+                stack.push((w, 0));
+            }
+            continue;
+        }
+        stack.pop();
+        path.pop();
+        on_path[v] = false;
+        let bl = blen.pop().unwrap_or(bound);
+        if let Some(last) = blen.last_mut() {
+            *last = (*last).min(bl);
+        }
+        if bl < bound {
+            let mut relax = vec![(bl, v)];
+            while let Some((bl, u)) = relax.pop() {
+                if lock[u] < bound - bl + 1 {
+                    lock[u] = bound - bl + 1;
+                    relax.extend(
+                        bset[u]
+                            .iter()
+                            .filter(|&&w| !on_path[w])
+                            .map(|&w| (bl + 1, w)),
+                    );
+                }
+            }
+        } else {
+            for &w in nbrs {
+                let w = w as usize;
+                if member[w] && !bset[w].contains(&v) {
+                    bset[w].push(v);
+                }
+            }
+        }
+    }
+    true
 }
 
 /// A cycle basis of an undirected graph (Paton's algorithm, as in NetworkX): every cycle is

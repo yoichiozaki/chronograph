@@ -102,16 +102,20 @@ every *before* value of `a` moves every key from its first before value to its l
 which is exactly the composed entry (three-way application elsewhere skips entries already at
 their after value, see [semantics](semantics.md#changes-and-merges)); because every key is resolved
 independently, the two groupings of a composition are equal whenever both are defined (checked on
-random diff triples in `tests/change_sets.rs`). `diff_by_content` sorts the node IDs of the two
-snapshots and merges their sorted node, edge and attribute lists, `O(n log n + m)` plus the size of
-the attributes compared, so it needs no common history.
+random diff triples in `tests/change_sets.rs`). `diff_by_content` lists the nodes and the edges of
+both snapshots in sorted order (`nodes()` / `edges()`: `O(n log n + m)` each) and merges the lists
+in `O(n + m)`; when either has attributes, the attributed node and edge lists (`O(n log n + m log
+d)` for the largest degree `d`) are merged the same way and their attribute maps compared. It needs
+no common history.
 
 **Histories and digests.** `node_history` / `edge_history` walk the metadata chain from the
 snapshot to the root and binary-search each commit's sorted delta: `O(depth · log k)` for deltas of
 `k` entries. The value at the root comes from the oldest change's *before* value (or from the
 current state if nothing changed). `content_digest` feeds the canonical encoding of
 [format](format.md#content-digest) to a dependency-free SHA-256 (checked against the FIPS 180-4
-vectors) and caches the 32 bytes in the snapshot: `O(n + m)` once, then `O(1)`.
+vectors) and caches the 32 bytes in the snapshot: the sorted node and edge lists (`O(n log n + m)`),
+the attribute sections when present (the attributed lists, as above, plus their size) and the
+hashing of the encoded bytes, once; then `O(1)`.
 
 ## Serialization
 
@@ -156,8 +160,10 @@ the remaining input before allocation, and builds the graph through the bulk `ad
   every score, is the same for the same content; each iteration is `O(n + m)`. CDLP counts the
   labels of all neighbors (both arc directions on directed graphs) in a sorted buffer per node and
   takes the most frequent, smallest label on ties: `O(n + m log d)` per iteration. Both are batch
-  computations over one snapshot; no incremental PageRank is offered because the known dynamic
-  algorithms are approximate (see [research](research.md)).
+  computations over one snapshot. `pagerank_index` follows the same PageRank across versions
+  approximately, by signed residual push: the L1 distance from the exact scores stays within its
+  `tolerance`, reported as `error_bound` (see
+  [semantics](semantics.md#incremental-pagerank-and-local-measures)).
 
 ## Dijkstra (builds)
 

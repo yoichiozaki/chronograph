@@ -463,8 +463,17 @@ class Analytics(unittest.TestCase):
             cg.pagerank(sa, tolerance=-1.0)
         with self.assertRaises(TypeError):
             cg.pagerank(sa, max_iterations=2.5)  # type: ignore[arg-type]
-        with self.assertRaises(ValueError):
+        # Argument errors follow the library's contract: InvalidValueError for a value out of
+        # range, TypeError for a value of the wrong type (as pagerank_index).
+        with self.assertRaises(cg.InvalidValueError):
             cg.label_propagation(sa, max_iterations=-1)
+        with self.assertRaises(cg.InvalidValueError):
+            cg.pagerank(sa, max_iterations=2**32)
+        for kwargs in ({"damping": "0.5"}, {"tolerance": "0"}):
+            with self.assertRaises(TypeError):
+                cg.pagerank(sa, **kwargs)  # type: ignore[arg-type]
+            with self.assertRaises(TypeError):
+                cg.pagerank_index(sa, **kwargs)  # type: ignore[arg-type]
         empty = cg.pagerank(cg.Graph(directed=True).commit(""))
         self.assertEqual((empty.scores, empty.converged), ({}, True))
 

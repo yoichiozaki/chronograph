@@ -144,6 +144,16 @@ class LinkPrediction(OracleCase):
                 alg.simrank_similarity(s, "n00", "n01", tolerance=1e-10), got["n00"]["n01"], places=8
             )
             self.assertEqual(set(alg.simrank_similarity(s, "n00")), set(g))
+            # A target alone gives its column of the full matrix (typed by the stub overloads).
+            column = {u: got[u]["n01"] for u in g}
+            by_keyword: dict[str, float] = alg.simrank_similarity(
+                s, target="n01", tolerance=1e-10, max_iterations=10_000
+            )
+            positional: dict[str, float] = alg.simrank_similarity(
+                s, None, "n01", tolerance=1e-10, max_iterations=10_000
+            )
+            self.assertEqual(by_keyword, column)
+            self.assertEqual(positional, column)
 
 
 @needs_networkx
@@ -279,12 +289,18 @@ class Cycles(OracleCase):
                 r = [r[0], *reversed(r[1:])]
             return tuple(r)
 
+        # A cycle through a complete DAG's source and sink, beside a 3-cycle with a DAG tail.
+        dag = [(f"d{i:02}", f"d{j:02}") for i in range(12) for j in range(i + 1, 12)]
+        tail = [("a", "b"), ("b", "c"), ("c", "a"), ("c", "d00"), ("d11", "e"), ("e", "d00")]
+        fixed = [(True, build(True, [], [(u, v, 1) for u, v in dag + tail]))]
         for seed, directed in itertools.product(SEEDS, (False, True)):
-            s, g = random_pair(seed, 9, 16 if directed else 13, directed=directed, loops=True)
+            fixed.append((directed, random_pair(seed, 9, 16 if directed else 13, directed=directed, loops=True)))
+        for directed, (s, g) in fixed:
             want = sorted(canon(c, directed) for c in nx.simple_cycles(g))
             got = alg.simple_cycles(s)
             self.assertEqual([tuple(c) for c in got], want)
-            for bound in (1, 3, 4):
+            n = g.number_of_nodes()
+            for bound in (1, 2, 3, 4, n - 1, n, n + 1):
                 wb = sorted(canon(c, directed) for c in nx.simple_cycles(g, length_bound=bound))
                 self.assertEqual([tuple(c) for c in alg.simple_cycles(s, length_bound=bound)], wb)
             self.assertEqual(len(alg.simple_cycles(s, limit=2)), min(2, len(want)))
@@ -319,6 +335,20 @@ class Cycles(OracleCase):
                 self.assertEqual(alg.girth(s), None if girth == math.inf else girth)
 
     def test_euler(self) -> None:
+        def valid(g: Any, walk: list[tuple[str, str]], closed: bool) -> bool:
+            # Edges as ordered pairs if directed, so a walk against the arcs is rejected.
+            def key(e: tuple[str, str]) -> tuple[str, ...]:
+                return tuple(e) if g.is_directed() else tuple(sorted(e))
+
+            return (
+                sorted(map(key, walk)) == sorted(map(key, g.edges()))
+                and all(b == c for (_, b), (c, _) in itertools.pairwise(walk))
+                and (not closed or walk[0][0] == walk[-1][1])
+            )
+
+        def reverse(walk: list[tuple[str, str]]) -> list[tuple[str, str]]:
+            return [(b, a) for a, b in reversed(walk)]
+
         cases = [
             nx.cycle_graph(6),
             nx.complete_graph(5),
@@ -338,7 +368,8 @@ class Cycles(OracleCase):
                 self.assertEqual(alg.has_eulerian_path(s, v), nx.has_eulerian_path(g, v), v)
             if nx.is_eulerian(g):
                 walk = alg.eulerian_circuit(s)
-                self.assertEqual(walk[0][0], walk[-1][1])
+                self.assertTrue(valid(g, walk, closed=True))
+                self.assertEqual(valid(g, reverse(walk), closed=True), not g.is_directed())
             if nx.has_eulerian_path(g):
                 walk = alg.eulerian_path(s)
             else:
@@ -346,11 +377,8 @@ class Cycles(OracleCase):
                     alg.eulerian_path(s)
                 continue
             self.assertEqual(len(walk), g.number_of_edges())
-            used = [frozenset(e) if not g.is_directed() else e for e in walk]
-            expected = [frozenset(e) if not g.is_directed() else e for e in g.edges()]
-            self.assertEqual(sorted(map(sorted, used)), sorted(map(sorted, expected)))
-            for (_, b), (c, _) in itertools.pairwise(walk):
-                self.assertEqual(b, c)
+            self.assertTrue(valid(g, walk, closed=False))
+            self.assertEqual(valid(g, reverse(walk), closed=False), not g.is_directed())
 
     def test_simple_paths(self) -> None:
         for seed, directed in itertools.product(SEEDS, (False, True)):

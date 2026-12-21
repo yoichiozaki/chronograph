@@ -72,7 +72,8 @@ pub fn circular_layout(snapshot: &Snapshot, scale: f64, center: Point) -> Result
 /// Shell layout: concentric circles, one per shell of `shells` (default: one shell of all
 /// nodes), radii `scale / len(shells)` apart, the first shell at the center if it has one node.
 /// Shell `i` starts at angle `(i + 1) * rotate` (default `rotate = pi / len(shells)`), as
-/// NetworkX's `shell_layout`. Nodes in no shell are not placed.
+/// NetworkX's `shell_layout`. Nodes in no shell are not placed, and every listed ID must exist,
+/// whatever the size of the graph (NetworkX ignores `shells` for at most one node).
 pub fn shell_layout(
     snapshot: &Snapshot,
     shells: Option<&[Vec<&str>]>,
@@ -82,17 +83,20 @@ pub fn shell_layout(
 ) -> Result<NodeMap<Point>> {
     let g = snapshot.frozen();
     let n = g.n();
-    if n == 0 {
-        return Ok(NodeMap::new());
-    }
-    if n == 1 {
-        return Ok(shifted(&g, &[0], vec![(0.0, 0.0)], center));
-    }
     let groups: Vec<Vec<usize>> = match shells {
         Some(list) => list.iter().map(|s| g.indexes(s)).collect::<Result<_>>()?,
         None => vec![(0..n).collect()],
     };
-    if groups.is_empty() {
+    if n == 1 {
+        // A single node sits at the center, if it is placed at all.
+        let placed = groups.iter().any(|shell| !shell.is_empty());
+        return Ok(if placed {
+            shifted(&g, &[0], vec![(0.0, 0.0)], center)
+        } else {
+            NodeMap::new()
+        });
+    }
+    if n == 0 || groups.is_empty() {
         return Ok(NodeMap::new());
     }
     let bump = scale / groups.len() as f64;
@@ -143,8 +147,11 @@ fn weights(g: &Frozen, weighted: bool) -> Vec<Vec<(usize, f64)>> {
 /// Spring layout by Fruchterman and Reingold's force-directed algorithm, as NetworkX's
 /// `spring_layout` (dense variant): random initial positions (seeded), optimal distance
 /// `k = 1 / sqrt(n)` by default, attraction along edges (weights as strengths when
-/// `weighted`), repulsion between all pairs, a temperature cooling linearly over `iterations`
-/// steps, stopping early once the mean displacement is below `threshold`; rescaled.
+/// `weighted`; in a directed graph each node is pulled along its outgoing arcs, as NetworkX's
+/// adjacency matrix rows do), repulsion between all pairs, a temperature cooling linearly over
+/// `iterations` steps, stopping early once the mean displacement is below `threshold`;
+/// rescaled. `InvalidArgument` unless `k` is positive and finite (whatever the graph), or if
+/// `k` is so large or small that the forces overflow and no finite position results.
 #[allow(clippy::too_many_arguments)]
 pub fn spring_layout(
     snapshot: &Snapshot,
@@ -157,6 +164,9 @@ pub fn spring_layout(
     seed: u64,
 ) -> Result<NodeMap<Point>> {
     let g = snapshot.frozen();
+    if let Some(k) = k {
+        check_positive("k", k)?;
+    }
     let n = g.n();
     let nodes: Vec<usize> = (0..n).collect();
     if n == 0 {
@@ -165,17 +175,18 @@ pub fn spring_layout(
     if n == 1 {
         return Ok(shifted(&g, &nodes, vec![(0.0, 0.0)], center));
     }
-    if let Some(k) = k {
-        check_positive("k", k)?;
-    }
     let k = k.unwrap_or_else(|| (1.0 / n as f64).sqrt());
     let mut rng = Rng::new(seed);
     let mut pos: Vec<Point> = (0..n).map(|_| (rng.unit(), rng.unit())).collect();
-    let rows = weights(&g, weighted);
+    // The adjacency matrix as NetworkX's `to_numpy_array` builds it: row `u` holds the arcs
+    // leaving `u` (both directions of an undirected edge), so each of two opposite arcs pulls
+    // its own tail with its own weight. Self-loops exert no force.
     let mut adj = vec![0.0f64; n * n];
-    for (u, row) in rows.iter().enumerate() {
-        for &(v, w) in row {
-            adj[u * n + v] = w;
+    for (u, v, w) in g.edge_list() {
+        let x = if weighted { w as f64 } else { 1.0 };
+        adj[u * n + v] = x;
+        if !g.directed {
+            adj[v * n + u] = x;
         }
     }
     let span = |p: &[Point]| {
@@ -204,7 +215,7 @@ pub fn spring_layout(
                 fx += dx * f;
                 fy += dy * f;
             }
-            let len = (fx * fx + fy * fy).sqrt();
+            let len = fx.hypot(fy);
             let len = if len < 0.01 { 0.1 } else { len };
             moves[i] = (fx * t / len, fy * t / len);
         }
@@ -218,6 +229,11 @@ pub fn spring_layout(
         if norm.sqrt() / (n as f64) < threshold {
             break;
         }
+    }
+    if pos.iter().any(|p| !(p.0.is_finite() && p.1.is_finite())) {
+        return Err(Error::InvalidArgument(format!(
+            "k = {k} makes the spring forces overflow"
+        )));
     }
     rescale(&mut pos, scale);
     Ok(shifted(&g, &nodes, pos, center))
@@ -464,7 +480,8 @@ pub fn multipartite_layout(
 
 /// Spiral layout (NetworkX's `spiral_layout`): node `i` (in ID order) at radius `i` and angle
 /// `resolution * i`, or, with `equidistant`, at unit spacing along an Archimedean spiral;
-/// rescaled.
+/// rescaled. `InvalidArgument` for a non-finite `resolution`, and with `equidistant` for one
+/// so close to 0 that the spiral's first angle `resolution + 2 / resolution` is not finite.
 pub fn spiral_layout(
     snapshot: &Snapshot,
     scale: f64,
@@ -473,6 +490,18 @@ pub fn spiral_layout(
     equidistant: bool,
 ) -> Result<NodeMap<Point>> {
     let g = snapshot.frozen();
+    let (chord, step) = (1.0, 0.5);
+    let first = resolution + chord / (step * resolution);
+    if !resolution.is_finite() || (equidistant && !first.is_finite()) {
+        return Err(Error::InvalidArgument(format!(
+            "resolution must be finite{}, got {resolution}",
+            if equidistant {
+                " and not too close to 0 for an equidistant spiral"
+            } else {
+                ""
+            }
+        )));
+    }
     let n = g.n();
     let nodes: Vec<usize> = (0..n).collect();
     if n == 0 {
@@ -483,9 +512,7 @@ pub fn spiral_layout(
     }
     let mut pos: Vec<Point> = Vec::with_capacity(n);
     if equidistant {
-        let (chord, step) = (1.0, 0.5);
-        let mut theta = resolution;
-        theta += chord / (step * theta);
+        let mut theta = first;
         for _ in 0..n {
             let r = step * theta;
             theta += chord / r;
@@ -498,5 +525,10 @@ pub fn spiral_layout(
         }
     }
     rescale(&mut pos, scale);
+    if pos.iter().any(|p| !(p.0.is_finite() && p.1.is_finite())) {
+        return Err(Error::InvalidArgument(format!(
+            "resolution {resolution} puts the spiral beyond the floating-point range"
+        )));
+    }
     Ok(shifted(&g, &nodes, pos, center))
 }

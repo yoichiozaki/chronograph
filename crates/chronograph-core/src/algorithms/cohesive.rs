@@ -151,7 +151,10 @@ pub fn k_corona(snapshot: &Snapshot, k: Option<usize>) -> Result<Vec<Arc<str>>> 
 }
 
 /// Onion decomposition (Hébert-Dufresne et al.): the layer of every node, peeling all nodes of
-/// minimum remaining degree at once. Undirected graphs without self-loops.
+/// minimum remaining degree at once. Undirected graphs without self-loops. `O(n + m)`: the
+/// nodes of each layer come from degree buckets (a layer either takes the nodes whose degree
+/// just fell to the current core or opens the next nonempty bucket), never from a scan of
+/// every node.
 pub fn onion_layers(snapshot: &Snapshot) -> Result<NodeMap<usize>> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
@@ -161,41 +164,67 @@ pub fn onion_layers(snapshot: &Snapshot) -> Result<NodeMap<usize>> {
     let mut deg: Vec<usize> = adj.iter().map(Vec::len).collect();
     let mut layer = vec![0usize; n];
     let mut alive = vec![true; n];
-    let mut left = n;
     let mut current_core = 0;
     let mut current_layer = 1;
-    // Isolated nodes form layer 0's first layer, as in NetworkX.
+    // Isolated nodes form the first layer, as in NetworkX.
+    let mut isolated = false;
     for v in 0..n {
         if deg[v] == 0 {
             layer[v] = current_layer;
             alive[v] = false;
-            left -= 1;
+            isolated = true;
         }
     }
-    if left < n {
+    if isolated {
         current_layer += 1;
     }
-    while left > 0 {
-        let min_deg = (0..n)
-            .filter(|&v| alive[v])
-            .map(|v| deg[v])
-            .min()
-            .unwrap_or(0);
-        if min_deg > current_core {
-            current_core = min_deg;
+    // bucket[d]: nodes that had degree d when pushed (stale entries are skipped); every alive
+    // node has an entry for its current degree unless it is pending.
+    let maxd = deg.iter().copied().max().unwrap_or(0);
+    let mut bucket: Vec<Vec<usize>> = vec![Vec::new(); maxd + 1];
+    for v in 0..n {
+        if alive[v] {
+            bucket[deg[v]].push(v);
         }
-        let this: Vec<usize> = (0..n)
-            .filter(|&v| alive[v] && deg[v] <= current_core)
-            .collect();
+    }
+    // Alive nodes whose degree fell to the current core or below: the next layer, if any.
+    let mut pending: Vec<usize> = Vec::new();
+    let mut d = 0;
+    loop {
+        let this = if pending.is_empty() {
+            // Every alive node has a degree above the current core: the layer is the
+            // nonempty bucket of smallest degree, which becomes the core.
+            let mut found = Vec::new();
+            while d <= maxd && found.is_empty() {
+                found = std::mem::take(&mut bucket[d])
+                    .into_iter()
+                    .filter(|&v| alive[v] && deg[v] == d)
+                    .collect();
+                if found.is_empty() {
+                    d += 1;
+                }
+            }
+            if found.is_empty() {
+                break;
+            }
+            current_core = current_core.max(d);
+            found
+        } else {
+            std::mem::take(&mut pending)
+        };
         for &v in &this {
             layer[v] = current_layer;
             alive[v] = false;
-            left -= 1;
         }
         for &v in &this {
             for &u in &adj[v] {
                 if alive[u] {
                     deg[u] -= 1;
+                    if deg[u] == current_core {
+                        pending.push(u);
+                    } else if deg[u] > current_core {
+                        bucket[deg[u]].push(u);
+                    }
                 }
             }
         }
@@ -229,7 +258,10 @@ fn edge_index(adj: &[Vec<usize>]) -> EdgeIndex {
 
 /// Trussness of every edge: the largest `k` such that the edge belongs to the k-truss (every
 /// edge of the subgraph lies in at least `k - 2` of its triangles). Edges in no triangle have
-/// trussness 2. Undirected graphs without self-loops.
+/// trussness 2. Undirected graphs without self-loops. The triangles through an edge are found
+/// by probing the smaller endpoint row in the larger one (binary search), and an edge whose
+/// remaining support is 0 is peeled without looking for triangles, so a star costs
+/// `O(m log m)` rather than `O(m^2)`; `O(m^{1.5} log m)` in general.
 pub fn truss_numbers(snapshot: &Snapshot) -> Result<EdgeMap<usize>> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
@@ -238,20 +270,19 @@ pub fn truss_numbers(snapshot: &Snapshot) -> Result<EdgeMap<usize>> {
     let (edges, inc) = edge_index(&adj);
     let m = edges.len();
     let common = |a: usize, b: usize, alive: &[bool]| -> Vec<(usize, usize)> {
-        // Triangles through edge (a, b): third node w with both edges alive, as edge ids.
-        let (la, lb) = (&inc[a], &inc[b]);
-        let (mut i, mut j) = (0, 0);
+        // Triangles through edge (a, b): third node w with both edges alive, as edge ids
+        // (the edge from a, then the edge from b).
+        let (short, long, swapped) = if inc[a].len() <= inc[b].len() {
+            (&inc[a], &inc[b], false)
+        } else {
+            (&inc[b], &inc[a], true)
+        };
         let mut out = Vec::new();
-        while i < la.len() && j < lb.len() {
-            match la[i].0.cmp(&lb[j].0) {
-                std::cmp::Ordering::Less => i += 1,
-                std::cmp::Ordering::Greater => j += 1,
-                std::cmp::Ordering::Equal => {
-                    if alive[la[i].1] && alive[lb[j].1] {
-                        out.push((la[i].1, lb[j].1));
-                    }
-                    i += 1;
-                    j += 1;
+        for &(w, e1) in short {
+            if let Ok(i) = long.binary_search_by_key(&w, |&(x, _)| x) {
+                let e2 = long[i].1;
+                if alive[e1] && alive[e2] {
+                    out.push(if swapped { (e2, e1) } else { (e1, e2) });
                 }
             }
         }
@@ -274,10 +305,12 @@ pub fn truss_numbers(snapshot: &Snapshot) -> Result<EdgeMap<usize>> {
         }
         k = k.max(s + 2);
         truss[e] = k;
-        let (a, b) = edges[e];
-        let triangles = common(a, b, &alive);
         alive[e] = false;
-        for (e1, e2) in triangles {
+        if s == 0 {
+            continue;
+        }
+        let (a, b) = edges[e];
+        for (e1, e2) in common(a, b, &alive) {
             for f in [e1, e2] {
                 if support[f] > 0 {
                     support[f] -= 1;

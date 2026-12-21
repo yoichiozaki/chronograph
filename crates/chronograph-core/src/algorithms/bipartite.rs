@@ -217,7 +217,10 @@ fn hopcroft_karp(g: &Frozen, top: &[bool]) -> Vec<(usize, usize)> {
 
 /// Minimum vertex cover of a bipartite graph from a maximum matching (König's theorem): its
 /// size equals the matching's. `matching` must be a maximum matching (for example from
-/// [`hopcroft_karp_matching`]); sorted.
+/// [`hopcroft_karp_matching`]): `InvalidArgument` if a pair is not an edge, a node is matched
+/// twice, or an alternating path from an unmatched top node reaches an unmatched bottom node
+/// (the matching is not maximum, so König's construction would not give a minimum cover).
+/// Sorted.
 pub fn bipartite_vertex_cover(
     snapshot: &Snapshot,
     matching: &[(&str, &str)],
@@ -229,6 +232,19 @@ pub fn bipartite_vertex_cover(
     let mut mate = vec![usize::MAX; n];
     for (u, v) in matching {
         let (a, b) = (g.index(u)?, g.index(v)?);
+        if !(g.has_edge(a, b) || g.has_edge(b, a)) {
+            return Err(Error::InvalidArgument(format!(
+                "the matching pair ({u:?}, {v:?}) is not an edge"
+            )));
+        }
+        for x in [a, b] {
+            if mate[x] != usize::MAX {
+                return Err(Error::InvalidArgument(format!(
+                    "{:?} is matched twice",
+                    &*g.ids[x]
+                )));
+            }
+        }
         mate[a] = b;
         mate[b] = a;
     }
@@ -244,6 +260,12 @@ pub fn bipartite_vertex_cover(
         if top[u] {
             for w in nbrs(&g, u) {
                 if !z[w] && mate[u] != w {
+                    if mate[w] == usize::MAX {
+                        return Err(Error::InvalidArgument(format!(
+                            "the matching is not maximum: an augmenting path ends at {:?}",
+                            &*g.ids[w]
+                        )));
+                    }
                     z[w] = true;
                     stack.push(w);
                 }
@@ -404,17 +426,26 @@ pub fn bipartite_projected_graph(
 }
 
 /// Density of a bipartite graph with one side `nodes`: `m / (|top| |bottom|)` (halved if
-/// directed); 0 without edges.
+/// directed); 0 without edges. `InvalidArgument` if an edge joins two nodes of `nodes` or two
+/// of the others (`nodes` is then not one side of a bipartition, and the ratio means nothing or
+/// divides by zero).
 pub fn bipartite_density(snapshot: &Snapshot, nodes: &[&str]) -> Result<f64> {
     let g = snapshot.frozen();
-    let mut side = g.indexes(nodes)?;
-    side.sort_unstable();
-    side.dedup();
-    let (nb, nt) = (side.len() as f64, (g.n() - side.len()) as f64);
+    let inside = side_of(&g, nodes)?;
     let m = g.edges as f64;
     if m == 0.0 {
         return Ok(0.0);
     }
+    if g.edge_list()
+        .into_iter()
+        .any(|(u, v, _)| inside[u] == inside[v])
+    {
+        return Err(Error::InvalidArgument(
+            "nodes is not one side of a bipartition".into(),
+        ));
+    }
+    let nb = inside.iter().filter(|&&x| x).count();
+    let (nb, nt) = (nb as f64, (g.n() - nb) as f64);
     Ok(if g.directed {
         m / (2.0 * nb * nt)
     } else {

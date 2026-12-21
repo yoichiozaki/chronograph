@@ -532,7 +532,7 @@ macro_rules! product {
     };
 }
 
-/// The subgraph induced by ``nodes``.
+/// The subgraph induced by ``nodes``, with their attributes.
 #[pyfunction]
 fn subgraph(
     py: Python<'_>,
@@ -546,7 +546,7 @@ fn subgraph(
     ))
 }
 
-/// The subgraph formed by ``edges`` and their endpoints.
+/// The subgraph formed by ``edges`` and their endpoints, with their attributes.
 #[pyfunction]
 fn edge_subgraph(
     py: Python<'_>,
@@ -561,7 +561,8 @@ fn edge_subgraph(
     ))
 }
 
-/// The subgraph induced by the nodes within ``radius`` of ``n`` (hops unless ``weighted``).
+/// The subgraph induced by the nodes within ``radius`` of ``n`` (hops unless ``weighted``),
+/// with their attributes.
 #[pyfunction]
 #[pyo3(signature = (snapshot, n, radius = 1, *, center = true, undirected = false, weighted = false))]
 fn ego_graph(
@@ -586,11 +587,12 @@ unary!(
     complement
 );
 unary!(
-    /// The directed graph with every edge reversed.
+    /// The directed graph with every edge reversed (attributes kept).
     reverse
 );
 unary!(
-    /// The directed graph with both orientations of every undirected edge.
+    /// The directed graph with both orientations of every undirected edge (attributes kept on
+    /// both).
     to_directed
 );
 
@@ -609,15 +611,15 @@ fn to_undirected(
 }
 
 binary!(
-    /// Union of two graphs with disjoint node sets.
+    /// Union of two graphs with disjoint node sets (attributes kept).
     union
 );
 binary!(
-    /// Union with nodes renamed ``"0-<id>"`` and ``"1-<id>"``.
+    /// Union with nodes renamed ``"0-<id>"`` and ``"1-<id>"`` (attributes kept).
     disjoint_union
 );
 binary!(
-    /// Both graphs merged (``b``'s weights win on shared edges).
+    /// Both graphs merged (``b``'s weights and attribute values win on shared nodes and edges).
     compose
 );
 binary!(
@@ -690,6 +692,7 @@ fn contracted_nodes(
 }
 
 /// Quotient graph of a partition (one node per block, named by its smallest member).
+/// ``LimitExceededError`` if a block edge's total weight exceeds ``2**64 - 1``.
 #[pyfunction]
 #[pyo3(signature = (snapshot, partition, *, weighted = false))]
 fn quotient_graph(
@@ -706,7 +709,7 @@ fn quotient_graph(
     ))
 }
 
-/// Nodes renamed by a mapping ``{old: new}`` or a callable ``old -> new``.
+/// Nodes renamed by a mapping ``{old: new}`` or a callable ``old -> new`` (attributes kept).
 #[pyfunction]
 fn relabel_nodes(
     py: Python<'_>,
