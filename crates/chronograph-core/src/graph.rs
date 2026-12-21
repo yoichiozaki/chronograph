@@ -110,6 +110,11 @@ fn empty_bucket() -> Bucket {
     EMPTY.get_or_init(|| Arc::from(Vec::new())).clone()
 }
 
+/// New nodes of an empty version are built bottom-up in one dense pass only when their largest
+/// handle is below `DENSE_BUILD_FACTOR` times their number, so the pass stays proportional to the
+/// batch; sparser batches are inserted by path copying.
+const DENSE_BUILD_FACTOR: usize = 4;
+
 /// Per-node storage. `inc` is unused (always empty) for undirected graphs.
 #[derive(Clone)]
 pub(crate) struct NodeEntry {
@@ -246,6 +251,8 @@ pub(crate) mod work {
     thread_local! {
         /// Entries written into rebuilt edge-attribute buckets.
         pub(crate) static EDGE_ATTR_ENTRIES_WRITTEN: Cell<usize> = const { Cell::new(0) };
+        /// Slots of the dense arrays that bulk node insertions build tries from.
+        pub(crate) static DENSE_NODE_SLOTS: Cell<usize> = const { Cell::new(0) };
     }
 
     pub(crate) fn add(counter: &'static LocalKey<Cell<usize>>, n: usize) {
@@ -879,18 +886,20 @@ impl Graph {
             return Err(Error::CapacityExceeded);
         }
         let handles = self.lineage.symbols.intern_many(&ids)?;
-        if self.state.nodes.len() == 0 {
+        // Slots a bottom-up build would cover: up to the largest new handle. Handles are
+        // lineage-wide, so a few new nodes can have large handles (for example on a branch of an
+        // empty root after siblings interned many IDs); those are inserted by path copying.
+        let span = handles.iter().map(|&h| h as usize + 1).max().unwrap_or(0);
+        if self.state.nodes.len() == 0 && handles.len().saturating_mul(DENSE_BUILD_FACTOR) >= span {
             // Bulk load into an empty version: build the trie bottom-up in one pass.
-            let bound = self
-                .state
-                .bound
-                .max(handles.iter().map(|&h| h as usize + 1).max().unwrap_or(0));
-            let mut dense: Vec<Option<NodeEntry>> = vec![None; bound];
+            let mut dense: Vec<Option<NodeEntry>> = vec![None; span];
+            #[cfg(test)]
+            work::add(&work::DENSE_NODE_SLOTS, span);
             for &h in &handles {
                 dense[h as usize] = Some(NodeEntry::empty());
             }
             self.state.nodes = PVec::from_dense(&dense);
-            self.state.bound = bound;
+            self.state.bound = self.state.bound.max(span);
             self.storage.trie_nodes_created += self.state.nodes.node_count();
             for &h in &handles {
                 self.note_node(h, false, true);

@@ -516,6 +516,41 @@ fn rebuilding_an_ancestor_rebuilds_each_bucket_once() {
 }
 
 #[test]
+fn sparse_node_insertions_into_an_empty_version_build_no_dense_array() {
+    use crate::graph::work::{DENSE_NODE_SLOTS as SLOTS, take};
+    let n = 50_000usize;
+    let ids: Vec<String> = (0..n).map(|i| format!("n{i:05}")).collect();
+    let root = Graph::directed().commit("empty");
+    take(&SLOTS);
+    // A dense initial import keeps the bottom-up build.
+    let mut sibling = root.branch();
+    sibling.add_nodes(&ids).unwrap();
+    assert_eq!(take(&SLOTS), n);
+    let full = sibling.commit("full");
+    // A sibling adding one node gets handle `n`: path copying, no `n`-slot array.
+    let mut w = root.branch();
+    w.add_node("one").unwrap();
+    assert_eq!(take(&SLOTS), 0);
+    assert!(w.storage_stats().trie_nodes_created <= 8);
+    let one = w.commit("one");
+    assert_eq!((one.node_count(), one.state().bound), (1, n + 1));
+    assert!(one.has_node("one") && !one.has_node(&ids[0]));
+    // Removing every node and adding one back builds a one-slot array, not a bound-sized one.
+    let mut w = full.branch();
+    w.remove_nodes(&ids).unwrap();
+    w.add_node(&ids[0]).unwrap();
+    assert_eq!(take(&SLOTS), 1);
+    w.add_node(&ids[n - 1]).unwrap();
+    assert_eq!(take(&SLOTS), 0);
+    let two = w.commit("two");
+    assert_eq!(
+        two.nodes(),
+        [&ids[0], &ids[n - 1]].map(|s| Arc::<str>::from(s.as_str()))
+    );
+    assert_eq!(diff(&full, &two).unwrap().removed_nodes.len(), n - 2);
+}
+
+#[test]
 fn node_batches_report_the_first_invalid_id_in_input_order() {
     let mut g = Graph::directed();
     g.add_node("x").unwrap();
