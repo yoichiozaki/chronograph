@@ -903,6 +903,43 @@ fn averages_are_exact_for_integers_and_do_not_overflow() {
     ));
 }
 
+#[test]
+fn missing_parameters_and_sort_variables_fail_without_rows() {
+    let mut g = Graph::directed();
+    g.add_node_with_attrs("a", [("x", Value::Int(1))]).unwrap();
+    let full = g.commit("");
+    let empty = Graph::directed().commit("");
+    let texts = [
+        "MATCH (n) RETURN $missing",
+        "MATCH (n {x: $missing}) RETURN count(*)",
+        "MATCH (n) RETURN n ORDER BY missing",
+        "MATCH (n) RETURN n ORDER BY $missing",
+        "MATCH (n) WHERE n.x = $missing RETURN n",
+        "MATCH (n)-[r {w: $missing}]->(m) RETURN n",
+        "MATCH (n) RETURN n SKIP $missing",
+        "MATCH (n) WHERE false RETURN [n, $missing]",
+    ];
+    for snap in [&empty, &full] {
+        for text in texts {
+            match query(snap, text, &BTreeMap::new()) {
+                Err(Error::InvalidArgument(m)) => {
+                    assert!(m.contains("missing"), "{text}: {m}");
+                }
+                other => panic!("{text}: {other:?}"),
+            }
+        }
+        // Present parameters (null included) and sorting by output columns still work.
+        let null = with(
+            snap,
+            "MATCH (n) WHERE n.x = $p OR $p IS NULL RETURN count(*) AS c ORDER BY c",
+            &[("p", Value::Null)],
+        );
+        assert_eq!(null.rows.len(), 1);
+        let aliased = run(snap, "MATCH (n) RETURN n.x AS y ORDER BY y");
+        assert_eq!(aliased.columns, ["y"]);
+    }
+}
+
 /// The same expectations as the wasm32 smoke test (tests/wasm/smoke.mjs), where `usize` has 32
 /// bits: counts and bounds at and beyond `2^32` must not wrap.
 #[test]

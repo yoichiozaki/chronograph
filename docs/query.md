@@ -147,7 +147,10 @@ except cg.InvalidValueError as exc:
 `QuerySyntaxError` (an `InvalidValueError`) reports malformed text with the character
 `position`; errors while running (unknown variables or functions, missing parameters, two
 columns with the same name, type errors, overflow, a non-boolean `WHERE`) raise
-`InvalidValueError`. Rust returns `Error::QuerySyntax { message, position }` (a byte offset) and
+`InvalidValueError`. Unknown variables and functions, missing parameters, duplicate column names
+and misplaced aggregates are reported whether or not any row matches, so a query that works on
+an empty snapshot is valid; type errors and overflow are found when a row reaches the
+expression. Rust returns `Error::QuerySyntax { message, position }` (a byte offset) and
 `Error::InvalidArgument`.
 
 Evaluation enumerates matches depth first from each candidate start node over the snapshot's

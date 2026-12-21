@@ -185,6 +185,21 @@ class Semantics(unittest.TestCase):
             parity = cg.query(s, "MATCH (n) RETURN DISTINCT n.x % 2 AS p ORDER BY p")
             self.assertEqual(parity.column("p"), [0, 1])
 
+    def test_missing_names_fail_without_rows(self) -> None:
+        g = cg.Graph()
+        g.add_node("a", {"x": 1})
+        for s in (self.empty, g.commit()):
+            for q in (
+                "MATCH (n) RETURN $missing",
+                "MATCH (n {x: $missing}) RETURN count(*)",
+                "MATCH (n) RETURN n ORDER BY missing",
+                "MATCH (n) RETURN n ORDER BY $missing",
+            ):
+                with self.subTest(q=q, nodes=s.node_count), self.assertRaises(cg.InvalidValueError):
+                    cg.query(s, q)
+            self.assertEqual(cg.query(s, "MATCH (n {x: $x}) RETURN count(*)", {"x": None}).value(), 0)
+            self.assertEqual(cg.query(s, "MATCH (n) RETURN n.x AS y ORDER BY y").columns, ("y",))
+
     def test_list_inequalities_propagate_null(self) -> None:
         self.assertEqual(
             self.rows("RETURN [1, 2] >= [1, null], [1, 2] >= [3, null], [1, null] >= [1]"), ((None, False, True),)

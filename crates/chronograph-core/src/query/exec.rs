@@ -402,6 +402,41 @@ fn variables<'e>(e: &'e Expr, out: &mut Vec<&'e str>) {
     }
 }
 
+/// The first parameter `e` mentions that `params` lacks.
+fn missing_param<'e>(e: &'e Expr, params: &BTreeMap<String, Value>) -> Option<&'e str> {
+    let sub = |x: &'e Expr| missing_param(x, params);
+    match e {
+        Expr::Param(name) => (!params.contains_key(name)).then_some(name.as_str()),
+        Expr::Call { args, .. } => args.iter().find_map(sub),
+        Expr::Prop(x, _) | Expr::Neg(x) | Expr::Not(x) | Expr::IsNull(x, _) => sub(x),
+        Expr::Index(a, b) | Expr::Binary(_, a, b) => sub(a).or_else(|| sub(b)),
+        Expr::List(items) => items.iter().find_map(sub),
+        Expr::Map(items) => items.iter().find_map(|(_, x)| sub(x)),
+        Expr::Lit(_) | Expr::Null | Expr::Var(_) => None,
+    }
+}
+
+/// Every expression of a query: pattern properties, `WHERE`, `RETURN` items, `ORDER BY`,
+/// `SKIP` and `LIMIT`.
+fn expressions(q: &Query) -> Vec<&Expr> {
+    let mut out = Vec::new();
+    for clause in &q.matches {
+        for p in &clause.patterns {
+            out.extend(p.start.props.iter().map(|(_, e)| e));
+            for (rel, node) in &p.steps {
+                out.extend(rel.props.iter().map(|(_, e)| e));
+                out.extend(node.props.iter().map(|(_, e)| e));
+            }
+        }
+        out.extend(&clause.filter);
+    }
+    let ret = &q.ret;
+    out.extend(ret.items.iter().map(|(e, _)| e));
+    out.extend(ret.order.iter().map(|(e, _)| e));
+    out.extend(ret.skip.iter().chain(&ret.limit));
+    out
+}
+
 /// The first variable that `e` reads outside aggregate calls, outside the subexpressions equal
 /// to one of `keys`, and for which `allowed` is false: a value that one result row cannot
 /// determine after aggregation or `DISTINCT`.
@@ -1493,6 +1528,14 @@ pub(crate) fn run(
                 "two RETURN items are named `{name}`; give them different names with AS"
             )));
         }
+    }
+    // Parameters are checked before anything runs, so that a missing one is an error whether
+    // or not any row reaches the expression using it.
+    if let Some(name) = expressions(q)
+        .into_iter()
+        .find_map(|e| missing_param(e, params))
+    {
+        return Err(err(format!("missing parameter ${name}")));
     }
     let g = snapshot.frozen();
     // Slots: every pattern variable, in order of first appearance.
