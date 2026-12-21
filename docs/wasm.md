@@ -68,16 +68,17 @@ exactly one key, that keep values exact where JSON or JavaScript cannot:
 | Form | Meaning |
 |---|---|
 | `{"$int": "<decimal>"}` | an integer outside ±(2^53 − 1) (JavaScript's safe range), for example a `u64` weight or a distance; accepted on input for any integer |
-| `{"$float": "NaN" \| "inf" \| "-inf" \| "0x<16 hex digits>"}` | a non-finite float; the hex form carries exact IEEE 754 bits (output: NaNs with a nonstandard payload; input: any float) |
+| `{"$float": "NaN" \| "inf" \| "-inf" \| "0x<16 hex digits>"}` | a non-finite float; the hex form carries exact IEEE 754 bits (output: NaNs with a nonstandard payload, and integral floats in change sets and conflicts; input: any float) |
 | `{"$map": {...}}` | an attribute map whose only key is itself one of the three tag names |
 
-The wrapper converts `$int` to `BigInt` and `$float` to numbers, and encodes `BigInt`,
-non-finite numbers and `-0` the same way. JavaScript has one number type, so integral numbers are
-sent as integers: wrap a value with `float(x)` to store an attribute as the float `x.0`. An
-integral number outside the safe range is sent as `$int` with the exact integer it holds (never
-its shortest decimal form, which names a different integer); such numbers are often already
-rounded (`Number("9007199254740993")` is 2^53), so pass exact integers as `BigInt`. Float fields
-accept integers of any size and convert them to the nearest float.
+The wrapper converts `$int` to `BigInt` and `$float` to numbers (integral ones to `Float64`, see
+change sets below), and encodes `BigInt`, non-finite numbers and `-0` the same way. JavaScript has
+one number type, so integral numbers are sent as integers: wrap a value with `float(x)` to store
+an attribute as the float `x.0`. An integral number outside the safe range is sent as `$int` with
+the exact integer it holds (never its shortest decimal form, which names a different integer);
+such numbers are often already rounded (`Number("9007199254740993")` is 2^53), so pass exact
+integers as `BigInt`. Float fields accept integers of any size and convert them to the nearest
+float.
 Integer literals stay integers and literals with a fraction or exponent are floats, so `3.0` is
 not a valid weight. Attribute values follow [the core rules](semantics.md#attributes): `null`
 only inside lists and maps, nesting at most 32 levels; integers are signed 64-bit.
@@ -153,7 +154,11 @@ commit; if one fails, the error names its `index` and nothing is committed:
 **Change sets** (`diff` results, `apply_diff` and `amend` input):
 `{added_nodes, removed_nodes, added_edges: [[u, v, w]], removed_edges, weight_changes: [[u, v,
 old, new]], node_attr_changes: [[node, key, old, new]], edge_attr_changes: [[u, v, key, old,
-new]]}`, with `null` for "not set"; missing lists are empty.
+new]]}`, with `null` for "not set"; missing lists are empty. A change set replays exactly: its
+integral float values (at any depth) are `$float` tags, which the wrapper returns as `Float64`
+objects (usable in arithmetic through `valueOf()`) and sends back as floats, so the float `1.0`
+never becomes the integer `1`. Conflict details (`base`, `ours`, `theirs`) use the same form;
+everywhere else integral floats are plain numbers.
 
 ## Algorithms and generators
 

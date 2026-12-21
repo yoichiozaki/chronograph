@@ -379,6 +379,69 @@ fn attribute_values_and_query_parameters_round_trip() {
 }
 
 #[test]
+fn change_sets_and_conflicts_tag_integral_floats() {
+    let mut s = Session::new();
+    let a = handle(&ok(
+        &mut s,
+        r#"{"op":"create","edits":[{"op":"add_node","id":"a"}]}"#,
+    ));
+    let float = |x: f64| format!(r#"{{"$float":"0x{:016x}"}}"#, x.to_bits());
+    let one = float(1.0);
+    let b = handle(&ok(
+        &mut s,
+        &format!(
+            r#"{{"op":"commit","parent":{a},"edits":[
+                {{"op":"set_node_attr","id":"a","key":"x","value":{one}}},
+                {{"op":"set_node_attr","id":"a","key":"n","value":{{"list":[{one},1,1.5],"map":{{"$map":{{"$int":{one}}}}}}}}},
+                {{"op":"set_node_attr","id":"a","key":"i","value":1}}]}}"#
+        ),
+    ));
+    // JSON.parse would read 1.0 as the integer 1, so integral floats are tagged; 1.5 is not.
+    let expected = format!(
+        r#"[["a","i",null,1],["a","n",null,{{"list":[{one},1,1.5],"map":{{"$map":{{"$int":{one}}}}}}}],["a","x",null,{one}]]"#
+    );
+    for op in ["diff", "diff_by_content"] {
+        let d = ok(&mut s, &format!(r#"{{"op":"{op}","old":{a},"new":{b}}}"#));
+        assert_eq!(d.at("node_attr_changes").to_text(), expected, "{op}");
+        let replayed = ok(
+            &mut s,
+            &format!(
+                r#"{{"op":"apply_diff","snapshot":{a},"diff":{}}}"#,
+                d.to_text()
+            ),
+        );
+        let target = ok(&mut s, &format!(r#"{{"op":"info","snapshot":{b}}}"#));
+        assert_eq!(replayed.at("digest"), target.at("digest"), "{op}");
+    }
+    // Content keeps plain numbers.
+    let content = ok(&mut s, &format!(r#"{{"op":"content","snapshot":{b}}}"#));
+    assert!(
+        content.to_text().contains(r#""x":1.0"#),
+        "{}",
+        content.to_text()
+    );
+    // Conflict details carry the same typed values.
+    let set = |parent: i128, x: f64| {
+        format!(
+            r#"{{"op":"commit","parent":{parent},"edits":[{{"op":"set_node_attr","id":"a","key":"x","value":{}}}]}}"#,
+            float(x)
+        )
+    };
+    let ours = handle(&ok(&mut s, &set(b, 2.0)));
+    let theirs = handle(&ok(&mut s, &set(b, 3.0)));
+    let e = err(
+        &mut s,
+        &format!(r#"{{"op":"merge","ours":{ours},"theirs":{theirs}}}"#),
+    );
+    let Json::Arr(conflicts) = e.at("conflicts") else {
+        panic!("{}", e.to_text())
+    };
+    assert_eq!(conflicts[0].at("base").to_text(), one);
+    assert_eq!(conflicts[0].at("ours").to_text(), float(2.0));
+    assert_eq!(conflicts[0].at("theirs").to_text(), float(3.0));
+}
+
+#[test]
 fn query_syntax_errors_report_utf16_offsets() {
     let mut s = Session::new();
     let h = create(&mut s, true, &DAG);

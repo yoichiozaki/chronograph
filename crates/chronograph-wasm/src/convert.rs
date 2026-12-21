@@ -6,8 +6,10 @@
 //!
 //! * `{"$int": "<decimal>"}`: an integer outside the safe range (always accepted on input);
 //! * `{"$float": "NaN" | "inf" | "-inf" | "0x<16 hex digits>"}`: a non-finite float; the hex
-//!   form carries exact IEEE 754 bits (output: NaNs with a nonstandard sign or payload; input:
-//!   any float, which is how JavaScript sends `-0` or an integral value as a float);
+//!   form carries exact IEEE 754 bits (output: NaNs with a nonstandard sign or payload, and the
+//!   integral floats of change sets and conflicts, which JavaScript would otherwise read as
+//!   integers; input: any float, which is how JavaScript sends `-0` or an integral value as a
+//!   float);
 //! * `{"$map": {...}}`: an attribute map whose only key is itself one of the three tag names.
 
 use std::collections::BTreeMap;
@@ -172,7 +174,7 @@ fn opt_weight(w: Option<u64>) -> Json {
 }
 
 fn opt_value(v: &Option<Value>) -> Json {
-    v.as_ref().map_or(Json::Null, value_json)
+    v.as_ref().map_or(Json::Null, typed_value_json)
 }
 
 fn element(u: &str, v: &Option<String>) -> (&'static str, Json) {
@@ -383,16 +385,31 @@ pub(crate) fn value_json(v: &Value) -> Json {
         Value::Float(x) => float(*x),
         Value::Str(s) => Json::Str(s.to_string()),
         Value::List(items) => Json::Arr(items.iter().map(value_json).collect()),
-        Value::Map(map) => attrs_json(map),
+        Value::Map(map) => map_json(map, value_json),
+    }
+}
+
+/// An attribute value as JSON that keeps its type through JavaScript: like [`value_json`], but
+/// integral floats, which `JSON.parse` would turn into integers, are `$float` tags. Change sets
+/// and conflicts use it, so that their values can be sent back (replayed) unchanged.
+pub(crate) fn typed_value_json(v: &Value) -> Json {
+    match v {
+        Value::Float(x) if x.is_finite() && x.fract() == 0.0 => {
+            obj([("$float", Json::Str(format!("0x{:016x}", x.to_bits())))])
+        }
+        Value::List(items) => Json::Arr(items.iter().map(typed_value_json).collect()),
+        Value::Map(map) => map_json(map, typed_value_json),
+        other => value_json(other),
     }
 }
 
 /// An attribute map as a JSON object, escaped with `$map` when its only key is a tag name.
 pub(crate) fn attrs_json(map: &Attrs) -> Json {
-    let entries: Vec<(String, Json)> = map
-        .iter()
-        .map(|(k, v)| (k.to_string(), value_json(v)))
-        .collect();
+    map_json(map, value_json)
+}
+
+fn map_json(map: &Attrs, write: fn(&Value) -> Json) -> Json {
+    let entries: Vec<(String, Json)> = map.iter().map(|(k, v)| (k.to_string(), write(v))).collect();
     if tag(&entries).is_some() {
         obj([("$map", Json::Obj(entries))])
     } else {

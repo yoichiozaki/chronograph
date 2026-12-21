@@ -10,7 +10,8 @@
 // Every operation of docs/wasm.md is available through `call(op, fields)`; the methods below
 // are shorthands. Integers outside Number.MAX_SAFE_INTEGER come back as BigInt and may be
 // passed as BigInt; NaN, infinities and -0 round-trip as numbers; integral numbers are sent as
-// the exact integers they hold unless wrapped with `float(x)`. Failures throw ChronographError.
+// the exact integers they hold unless wrapped with `float(x)`, and the integral floats of change
+// sets come back wrapped, so a diff replays exactly. Failures throw ChronographError.
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
@@ -46,10 +47,18 @@ function floatTag(x) {
 }
 
 /** A number to send as a float even when its value is integral (JavaScript has one number
- * type, so integral numbers are sent as integers): `float(1)` is the float `1.0`. */
+ * type, so integral numbers are sent as integers): `float(1)` is the float `1.0`. Change sets and
+ * conflicts return their integral float values as Float64 too, so that they replay unchanged;
+ * `valueOf()` makes it usable in arithmetic. */
 export class Float64 {
   constructor(value) {
     this.value = Number(value);
+  }
+  valueOf() {
+    return this.value;
+  }
+  toString() {
+    return String(this.value);
   }
 }
 
@@ -104,7 +113,8 @@ function decodeFloat(tag) {
 }
 
 /** Converts a protocol value (as parsed by JSON.parse) back into JavaScript values, in place:
- * `$int` tags become BigInt, `$float` tags numbers and `$map` escapes plain objects. */
+ * `$int` tags become BigInt, `$float` tags numbers (Float64 when the value is integral, since a
+ * plain number would be sent back as an integer) and `$map` escapes plain objects. */
 export function decode(value) {
   if (Array.isArray(value)) {
     for (let i = 0; i < value.length; i++) value[i] = decode(value[i]);
@@ -113,7 +123,10 @@ export function decode(value) {
   if (value === null || typeof value !== "object") return value;
   const only = soleKey(value);
   if (only === "$int") return BigInt(value.$int);
-  if (only === "$float") return decodeFloat(value.$float);
+  if (only === "$float") {
+    const x = decodeFloat(value.$float);
+    return Number.isInteger(x) && !Object.is(x, -0) ? new Float64(x) : x;
+  }
   const target = only === "$map" ? value.$map : value;
   for (const key of Object.keys(target)) target[key] = decode(target[key]);
   return target;

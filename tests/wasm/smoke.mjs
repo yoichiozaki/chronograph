@@ -7,7 +7,7 @@
 
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { ChronographError, decode, encode, float, load } from "../../site/playground/chronograph.js";
+import { ChronographError, decode, encode, float, Float64, load } from "../../site/playground/chronograph.js";
 
 const path = process.argv[2] ?? "target/wasm32-unknown-unknown/wasm/chronograph_wasm.wasm";
 const cg = await load(await readFile(path));
@@ -120,6 +120,41 @@ check("attribute values round-trip (BigInt, NaN, -0, tag-like keys)", () => {
   const asInt = cg.commit(base.snapshot, [{ op: "set_node_attr", id: "a", key: "k", value: 1 }]);
   const asFloat = cg.commit(base.snapshot, [{ op: "set_node_attr", id: "a", key: "k", value: float(1) }]);
   assert.notEqual(asInt.digest, asFloat.digest, "Int(1) and Float(1.0) are different values");
+});
+
+check("change sets keep integral floats floats when replayed", () => {
+  const nested = (x) => ({ list: [float(x), 1, [float(x)]], map: { f: float(x), i: 1, $int: float(x) } });
+  const start = cg.commit(base.snapshot, [
+    { op: "set_node_attr", id: "b", key: "old", value: float(3) },
+    { op: "set_edge_attr", u: "a", v: "b", key: "old", value: nested(3) },
+  ]);
+  const target = cg.commit(start.snapshot, [
+    { op: "set_node_attr", id: "a", key: "x", value: float(1) },
+    { op: "set_node_attr", id: "a", key: "n", value: nested(2) },
+    { op: "set_node_attr", id: "b", key: "old", value: float(4) },
+    { op: "remove_edge_attr", u: "a", v: "b", key: "old" },
+    { op: "set_edge_attr", u: "c", v: "d", key: "y", value: nested(5) },
+  ]);
+  for (const op of ["diff", "diff_by_content"]) {
+    const diff = cg.call(op, { old: start.snapshot, new: target.snapshot });
+    assert.equal(cg.call("apply_diff", { snapshot: start.snapshot, diff }).digest, target.digest, op);
+  }
+  const diff = cg.diff(start.snapshot, target.snapshot);
+  const x = diff.node_attr_changes.find(([n, k]) => n === "a" && k === "x");
+  assert.deepEqual(x, ["a", "x", null, float(1)]);
+  assert.ok(x[3] instanceof Float64);
+  assert.equal(x[3] + 1, 2, "Float64 works in arithmetic");
+  // A replacement and a removal apply on their exact base (the old value is the float 1.0).
+  const next = cg.commit(target.snapshot, [{ op: "set_node_attr", id: "a", key: "x", value: float(2) }]);
+  assert.equal(cg.call("apply_diff", { snapshot: target.snapshot, diff: cg.diff(target.snapshot, next.snapshot) }).digest, next.digest);
+  const back = cg.diff(target.snapshot, start.snapshot);
+  assert.equal(cg.call("apply_diff", { snapshot: target.snapshot, diff: back }).digest, cg.call("info", { snapshot: start.snapshot }).digest);
+  // Int(1) and Float(1.0) stay distinct through a replay.
+  const asInt = cg.commit(start.snapshot, [{ op: "set_node_attr", id: "a", key: "x", value: 1 }]);
+  const intDiff = cg.diff(start.snapshot, asInt.snapshot);
+  assert.deepEqual(intDiff.node_attr_changes, [["a", "x", null, 1]]);
+  assert.equal(cg.call("apply_diff", { snapshot: start.snapshot, diff: intDiff }).digest, asInt.digest);
+  assert.notEqual(asInt.digest, cg.commit(start.snapshot, [{ op: "set_node_attr", id: "a", key: "x", value: float(1) }]).digest);
 });
 
 check("queries with parameters", () => {
