@@ -482,7 +482,8 @@ pub fn contracted_nodes(
 
 /// Quotient graph of a partition: one node per block, named by its smallest member, and an
 /// edge between two blocks with the total weight (edge count if not `weighted`) of the edges
-/// between them. `InvalidArgument` unless the blocks partition the nodes.
+/// between them. `InvalidArgument` unless the blocks partition the nodes; `Overflow` if a
+/// total exceeds `u64::MAX`, the largest edge weight.
 pub fn quotient_graph(
     snapshot: &Snapshot,
     blocks: &[Vec<&str>],
@@ -517,7 +518,10 @@ pub fn quotient_graph(
             continue;
         }
         let k = if g.directed || p <= q { (p, q) } else { (q, p) };
-        *edges.entry(k).or_insert(0) += if weighted { w } else { 1 };
+        let total = edges.entry(k).or_insert(0);
+        *total = total
+            .checked_add(if weighted { w } else { 1 })
+            .ok_or(Error::Overflow("quotient edge weight"))?;
     }
     let ids: Vec<Arc<str>> = rep.iter().map(|&v| g.id(v)).collect();
     let edges: Edges = edges

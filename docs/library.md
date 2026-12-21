@@ -443,7 +443,8 @@ inputs with a sensible answer, or has a bug:
 - `union` raises on overlapping node sets, `relabel_nodes` raises instead of merging nodes, and
   `intersection`, `difference` and `symmetric_difference` accept different node sets.
 - `contracted_nodes` and `to_undirected` keep the smaller weight on collisions; `quotient_graph`
-  weighs a directed block arc by the arcs in its own direction.
+  weighs a directed block arc by the arcs in its own direction and raises `LimitExceededError`
+  when a block's total weight exceeds the largest edge weight, `2**64 - 1`.
 - `complete_to_chordal_graph` always returns the MCS-M elimination order (NetworkX returns zeros
   for chordal input); `communicability_betweenness_centrality` gives 0, not NaN, to pairs in
   different components; Kamada–Kawai uses stress majorization and the largest distance plus one

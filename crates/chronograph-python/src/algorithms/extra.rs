@@ -690,6 +690,7 @@ fn contracted_nodes(
 }
 
 /// Quotient graph of a partition (one node per block, named by its smallest member).
+/// ``LimitExceededError`` if a block edge's total weight exceeds ``2**64 - 1``.
 #[pyfunction]
 #[pyo3(signature = (snapshot, partition, *, weighted = false))]
 fn quotient_graph(
