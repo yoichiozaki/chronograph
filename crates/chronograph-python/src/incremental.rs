@@ -2,6 +2,7 @@
 
 use chronograph_core as core;
 use pyo3::prelude::*;
+use pyo3::pyclass::{PyTraverseError, PyVisit};
 use pyo3::types::PyDict;
 
 use crate::attrs::{to_value, value_to_py};
@@ -128,6 +129,19 @@ pub(crate) fn pagerank_index(
     Ok(PyPageRankIndex { inner })
 }
 
+/// The ``radius`` of ``local_index``: an int in the native size range (LimitExceededError
+/// outside it).
+pub(crate) struct Radius(usize);
+
+impl<'a, 'py> FromPyObject<'a, 'py> for Radius {
+    type Error = PyErr;
+
+    fn extract(obj: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        let range = format!("0..=2**{} - 1", usize::BITS);
+        crate::int_value::<usize>(&obj, "radius", &range).map(Radius)
+    }
+}
+
 /// Failure of a local function: chronograph's own or the Python function's exception.
 enum Failure {
     Core(core::Error),
@@ -147,7 +161,8 @@ fn raise(f: Failure) -> PyErr {
     }
 }
 
-/// Calls ``function(snapshot, node)`` and converts the result to an attribute value.
+/// Calls ``function(snapshot, node)`` and converts the result to an attribute value (or `Null`
+/// for None), nested at most as deep as an attribute value may be (InvalidValueError).
 fn call(
     py: Python<'_>,
     function: &Py<PyAny>,
@@ -158,7 +173,14 @@ fn call(
         .bind(py)
         .call1((snapshot.clone_ref(py), node))
         .map_err(Failure::Python)?;
-    to_value(&out, 0).map_err(Failure::Python)
+    let value = to_value(&out, 0).map_err(Failure::Python)?;
+    if value.depth() > core::MAX_VALUE_DEPTH {
+        return Err(Failure::Python(exc::InvalidValueError::new_err((format!(
+            "invalid argument: attribute values may nest at most {} levels deep",
+            core::MAX_VALUE_DEPTH
+        ),))));
+    }
+    Ok(value)
 }
 
 /// One value per node of a local function, maintained along versions (see ``local_index``).
@@ -253,6 +275,22 @@ impl PyLocalIndex {
         }
     }
 
+    fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __deepcopy__<'a>(slf: PyRef<'a, Self>, _memo: &Bound<'_, PyAny>) -> PyRef<'a, Self> {
+        slf
+    }
+
+    /// Shows the callback to the cycle collector: a callback that refers back to its index (a
+    /// bound method of the index's owner, for example) forms a cycle that the collector can
+    /// only reclaim if it sees this reference. The index stays immutable: the cycle is broken
+    /// through the other objects in it.
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        visit.call(&self.function)
+    }
+
     fn __repr__(&self) -> String {
         format!(
             "LocalIndex(version_id='{}', radius={}, mode={:?})",
@@ -267,15 +305,27 @@ impl PyLocalIndex {
 /// ``at(target)`` calls the function again only for the nodes within ``radius`` hops of a change
 /// (in either version, ignoring direction) and shares every other value. The function must
 /// depend only on the graph within ``radius`` hops of the node (nodes, edges, weights and
-/// attributes) and return an attribute value (or None); its exceptions propagate.
+/// attributes) and return an attribute value (or None); its exceptions propagate. TypeError if
+/// ``function`` is not callable (also for an empty snapshot, where it is not called yet);
+/// LimitExceededError for a ``radius`` outside ``0..=2**64 - 1`` (the native size range).
 #[pyfunction]
-#[pyo3(signature = (snapshot, function, *, radius = 1))]
+#[pyo3(
+    signature = (snapshot, function, *, radius = Radius(1)),
+    text_signature = "(snapshot, function, *, radius=1)"
+)]
 pub(crate) fn local_index(
     py: Python<'_>,
     snapshot: PyRef<'_, PySnapshot>,
     function: Py<PyAny>,
-    radius: usize,
+    radius: Radius,
 ) -> PyResult<PyLocalIndex> {
+    let radius = radius.0;
+    if !function.bind(py).is_callable() {
+        return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+            "function must be callable, not {}",
+            crate::type_name(function.bind(py))
+        )));
+    }
     let view = Py::new(
         py,
         PySnapshot {

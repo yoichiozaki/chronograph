@@ -1,10 +1,15 @@
-"""Type stubs for the native extension ``chronograph._native``."""
+"""Type stubs for the native extension ``chronograph._native``.
+
+Classes whose instances only come from functions and methods (snapshots, indexes, ...) declare
+a ``__new__`` that requires a ``Never`` argument, so type checkers reject direct construction,
+which fails at runtime.
+"""
 
 import os
 import pathlib
 import types
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
-from typing import Literal, Self, TypedDict, TypeVar, final, overload
+from typing import Literal, Never, Self, TypedDict, TypeVar, final, overload
 
 from typing_extensions import Buffer
 
@@ -29,6 +34,7 @@ __all__ = [
     "Transaction",
     "Triangles",
     "__version__",
+    "_float_from_bits",
     "_label_propagation",
     "_open_remote_repository",
     "_open_repository",
@@ -598,6 +604,7 @@ class Graph:
 class Snapshot:
     """An immutable committed version; the only valid algorithm input."""
 
+    def __new__(cls, _: Never, /) -> Self: ...
     @property
     def version_id(self) -> str: ...
     @property
@@ -622,15 +629,23 @@ class Snapshot:
     def parallel_edge_count(self) -> int: ...
     @overload
     def parallel_edges(
-        self, u: str | None = None, v: str | None = None, *, data: Literal[False] = False
+        self, u: None = None, v: None = None, *, data: Literal[False] = False
     ) -> list[tuple[str, str, str, int]]: ...
     @overload
-    def parallel_edges(
-        self, u: str | None = None, v: str | None = None, *, data: Literal[True]
-    ) -> list[tuple[str, str, str, int, Attrs]]: ...
+    def parallel_edges(self, u: str, v: str, *, data: Literal[False] = False) -> list[tuple[str, str, str, int]]: ...
     @overload
     def parallel_edges(
-        self, u: str | None = None, v: str | None = None, *, data: bool
+        self, u: None = None, v: None = None, *, data: Literal[True]
+    ) -> list[tuple[str, str, str, int, Attrs]]: ...
+    @overload
+    def parallel_edges(self, u: str, v: str, *, data: Literal[True]) -> list[tuple[str, str, str, int, Attrs]]: ...
+    @overload
+    def parallel_edges(
+        self, u: None = None, v: None = None, *, data: bool
+    ) -> list[tuple[str, str, str, int]] | list[tuple[str, str, str, int, Attrs]]: ...
+    @overload
+    def parallel_edges(
+        self, u: str, v: str, *, data: bool
     ) -> list[tuple[str, str, str, int]] | list[tuple[str, str, str, int, Attrs]]: ...
     def parallel_edge(self, u: str, v: str, key: str) -> tuple[int, Attrs]: ...
     def parallel_edge_history(
@@ -694,6 +709,7 @@ class Snapshot:
 class Paths:
     """Immutable shortest-path index for one version (from or, reversed, to the root)."""
 
+    def __new__(cls, _: Never, /) -> Self: ...
     @property
     def source(self) -> str: ...
     @property
@@ -724,6 +740,7 @@ class Paths:
 class Components:
     """Immutable connected-components index of one version."""
 
+    def __new__(cls, _: Never, /) -> Self: ...
     @property
     def version_id(self) -> str: ...
     @property
@@ -787,6 +804,7 @@ class Diff:
 class StrongComponents:
     """Immutable strongly-connected-components index of one directed version."""
 
+    def __new__(cls, _: Never, /) -> Self: ...
     @property
     def version_id(self) -> str: ...
     @property
@@ -813,6 +831,7 @@ class StrongComponents:
 class Triangles:
     """Immutable triangle-count index of one undirected version."""
 
+    def __new__(cls, _: Never, /) -> Self: ...
     @property
     def version_id(self) -> str: ...
     @property
@@ -839,6 +858,7 @@ class Triangles:
 class CoreNumbers:
     """Immutable core-number (k-core) index of one undirected version."""
 
+    def __new__(cls, _: Never, /) -> Self: ...
     @property
     def version_id(self) -> str: ...
     @property
@@ -864,6 +884,7 @@ class CoreNumbers:
 class MaxFlow:
     """Immutable maximum-flow index of one version from one source to one sink."""
 
+    def __new__(cls, _: Never, /) -> Self: ...
     @property
     def source(self) -> str: ...
     @property
@@ -892,6 +913,7 @@ class MaxFlow:
 class CommitInfo:
     """One commit of a repository's history (see :meth:`Repository.log`)."""
 
+    def __new__(cls, _: Never, /) -> Self: ...
     @property
     def commit_id(self) -> str: ...
     @property
@@ -959,6 +981,7 @@ class RemoteRepository:
 class RepositoryServer:
     """A running :meth:`Repository.serve` server; a context manager that stops it on exit."""
 
+    def __new__(cls, _: Never, /) -> Self: ...
     @property
     def url(self) -> str: ...
     @property
@@ -980,6 +1003,7 @@ class RepositoryServer:
 class Transaction:
     """One change of a repository ref as a context manager (see :meth:`Repository.transaction`)."""
 
+    def __new__(cls, _: Never, /) -> Self: ...
     @property
     def snapshot(self) -> Snapshot | None: ...
     @property
@@ -996,6 +1020,7 @@ class Transaction:
 class PageRankIndex:
     """Dynamic PageRank of one version; `at(target)` updates it incrementally."""
 
+    def __new__(cls, _: Never, /) -> Self: ...
     @property
     def error_bound(self) -> float: ...
     @property
@@ -1020,6 +1045,7 @@ class PageRankIndex:
 class LocalIndex:
     """One value per node of a local function, maintained along versions."""
 
+    def __new__(cls, _: Never, /) -> Self: ...
     @property
     def radius(self) -> int: ...
     @property
@@ -1035,6 +1061,8 @@ class LocalIndex:
     def at(self, target: Snapshot) -> LocalIndex: ...
     def value(self, node: str) -> AttrValue | None: ...
     def values(self) -> dict[str, AttrValue | None]: ...
+    def __copy__(self) -> Self: ...
+    def __deepcopy__(self, memo: object, /) -> Self: ...
 
 def pagerank_index(snapshot: Snapshot, *, damping: float = 0.85, tolerance: float = 1e-06) -> PageRankIndex: ...
 def local_index(
@@ -1070,6 +1098,7 @@ def _pagerank(
 ) -> tuple[list[tuple[str, float]], int, bool]: ...
 def _label_propagation(snapshot: Snapshot, max_iterations: int) -> tuple[list[tuple[str, str]], int, bool]: ...
 def _snapshot_from_bytes(data: Buffer) -> Snapshot: ...
+def _float_from_bits(bits: int) -> float: ...
 def _open_repository(path: str | os.PathLike[str], lock_timeout: float) -> Repository: ...
 def _open_remote_repository(url: str, token: str | None, timeout: float) -> RemoteRepository: ...
 def _query(

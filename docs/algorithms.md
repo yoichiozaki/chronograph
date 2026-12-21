@@ -100,8 +100,9 @@ every *before* value of `a` moves every key from its first before value to its l
 which is exactly the composed entry (three-way application elsewhere skips entries already at
 their after value, see [semantics](semantics.md#changes-and-merges)); because every key is resolved
 independently, the two groupings of a composition are equal whenever both are defined (checked on
-random diff triples in `tests/change_sets.rs`). `diff_by_content` merges the sorted node lists and
-the sorted edge lists of the two snapshots, `O(n + m)`, so it needs no common history.
+random diff triples in `tests/change_sets.rs`). `diff_by_content` sorts the node IDs of the two
+snapshots and merges their sorted node, edge and attribute lists, `O(n log n + m)` plus the size of
+the attributes compared, so it needs no common history.
 
 **Histories and digests.** `node_history` / `edge_history` walk the metadata chain from the
 snapshot to the root and binary-search each commit's sorted delta: `O(depth · log k)` for deltas of

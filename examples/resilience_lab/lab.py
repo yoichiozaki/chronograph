@@ -66,6 +66,11 @@ class Candidate:
 
 @dataclass(frozen=True)
 class Params:
+    """Parameters of a run. The quarterly assessments and the planner use the first
+    ``quarter_events`` and ``plan_events`` events of the sample; both are capped at ``events``
+    on construction, so the parameters (and the report) state the counts actually used. The
+    event counts and ``check_every`` must be at least 1 (``ValueError``)."""
+
     seed: int = 7
     density: float = 1.0
     events: int = 2000
@@ -74,6 +79,19 @@ class Params:
     budget: int = 150
     check_every: int = 10
     top_events: int = 40
+
+    def __post_init__(self) -> None:
+        for name in POSITIVE:
+            value = getattr(self, name)
+            if value < 1:
+                raise ValueError(f"{name} must be at least 1, got {value}")
+        object.__setattr__(self, "quarter_events", min(self.quarter_events, self.events))
+        object.__setattr__(self, "plan_events", min(self.plan_events, self.events))
+
+
+#: The parameters that must be at least 1: every assessment needs an event, and the
+#: recomputation interval divides the evaluation count.
+POSITIVE = ("events", "quarter_events", "plan_events", "check_every")
 
 
 def _percentile(values: list[int], q: float) -> float:
@@ -282,7 +300,7 @@ class Lab:
             },
             "plan": {
                 "budget": p.budget,
-                "plan_events": p.plan_events,
+                "plan_events": len(plan_events),
                 "baseline": {"kpi": now.kpi.as_dict(), "risk": summarize(base_outcomes, now.kpi.demand)},
                 "projects": [
                     {
@@ -378,13 +396,15 @@ class Lab:
         self, now: Analyzer, current: Version, candidates: list[Candidate], base_eu: float, events: list[Event]
     ) -> tuple[list[str], list[dict[str, Any]], Analyzer]:
         """Greedy portfolio: each round merges every remaining project into the plan, evaluates
-        the merged versions and keeps the best gain per yen. A project whose merge conflicts with
-        the plan or that no longer fits the budget drops out."""
+        the merged versions and keeps the best gain per yen. Every project starts as a candidate,
+        including those without a gain on their own (a combination can need them). A project whose
+        merge conflicts with the plan or that no longer fits the budget drops out; the rounds end
+        when no remaining project lowers the expected unserved demand."""
         budget = self.p.budget
         chosen: list[str] = []
         steps: list[dict[str, Any]] = []
         plan, analyzer, eu = current, now, base_eu
-        remaining = [c for c in candidates if c.expected_unserved < base_eu]
+        remaining = list(candidates)
         while remaining:
             best: tuple[float, Project, Version, Analyzer, float] | None = None
             evaluated: list[list[Any]] = []
@@ -496,27 +516,17 @@ class Lab:
         lane_index: dict[LinkKey, int],
         site_index: dict[str, int],
     ) -> list[list[Any]]:
-        """One compact row per event (see :data:`EVENT_COLUMNS`) so the UI can replay any event."""
+        """One compact row per event (see :data:`EVENT_COLUMNS`) so the UI can replay any event: the
+        changes the event made to ``current`` (:meth:`Hazards.effect`, so a lane of a site that went
+        down counts neither as failed nor as degraded)."""
         rows = []
         for e, o, f in zip(events, main, final, strict=True):
-            failed: list[int] = []
-            degraded: list[int] = []
-            outages: list[int] = []
-            local_failed = local_degraded = 0
-            for a in e.actions:
-                if a.op == "outage":
-                    if current.cap.has_node(a.site):
-                        outages.append(site_index[a.site])
-                    continue
-                if not current.has_lane(*a.lane):
-                    continue
-                i = lane_index.get(a.lane)
-                if i is not None:
-                    (failed if a.op == "fail" else degraded).append(i)
-                elif a.op == "fail":
-                    local_failed += 1
-                else:
-                    local_degraded += 1
+            effect = Hazards.effect(e, current)
+            failed = [lane_index[k] for k in effect.failed if k in lane_index]
+            degraded = [lane_index[a.lane] for a in effect.degraded if a.lane in lane_index]
+            outages = [site_index[s] for s in effect.outages]
+            local_failed = len(effect.failed) - len(failed)
+            local_degraded = len(effect.degraded) - len(degraded)
             rows.append(
                 [
                     e.id,
@@ -604,6 +614,7 @@ class Lab:
             "evaluations": tel.evaluations,
             "cache_hits": tel.cache_hits,
             "checked": tel.checked,
+            "checked_reused": tel.checked_reused,
             "apply_us_median": us(tel.apply_ns),
             "incremental_us_median": us(timings["incremental"]["total"]),
             "incremental_us_p95": us(timings["incremental"]["total"], 0.95),

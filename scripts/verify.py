@@ -43,18 +43,24 @@ EVIDENCE_ROOT = ROOT / "build" / "evidence"
 PINNED_RUST = "1.100.1"
 # Tested CPython versions: GIL-enabled 3.11-3.15 and the free-threaded builds 3.14t and 3.15t.
 PYTHONS = ("3.11", "3.12", "3.13", "3.14", "3.15", "3.14t", "3.15t")
+# The version whose installed-wheel tests require NumPy (requirements-test.txt installs it there).
+NUMPY_PYTHON = "3.13"
 FINGERPRINT_INPUTS = (
     "Cargo.toml",
     "Cargo.lock",
     "rust-toolchain.toml",
     "pyproject.toml",
     "requirements-dev.txt",
+    "requirements-test.txt",
     "crates",
     "python",
     "acceptance",
     "examples",
     "scripts",
     "tests",
+    # README.md and these pages run as tests (tests/python/test_docs.py); README.md is also the
+    # package's long description, which fingerprint_inputs() adds from pyproject.toml.
+    "docs",
 )
 SKIP_DIRS = {"target", "__pycache__", ".mypy_cache", ".ruff_cache", ".pytest_cache", ".venv"}
 PY_LINT_PATHS = ["python", "examples", "tests/python", "scripts"]
@@ -252,11 +258,25 @@ def unittest_counts(output: str) -> dict[str, int]:
     return counts
 
 
-def source_fingerprint() -> dict[str, object]:
+def fingerprint_inputs(root: Path = ROOT) -> list[str]:
+    """The files and directories (relative to ``root``) whose content the evidence fingerprint
+    covers: FINGERPRINT_INPUTS and the files that pyproject.toml packs into the distributions
+    (the readme and the license files)."""
+    import tomllib
+
+    project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8")).get("project", {})
+    readme = project.get("readme")
+    extra = [readme["file"] if isinstance(readme, dict) else readme] if readme else []
+    for pattern in project.get("license-files", []):
+        extra += [p.relative_to(root).as_posix() for p in sorted(root.glob(pattern))]
+    return sorted({*FINGERPRINT_INPUTS, *extra})
+
+
+def source_fingerprint(root: Path = ROOT) -> dict[str, object]:
     digest = hashlib.sha256()
     files = 0
-    for entry in FINGERPRINT_INPUTS:
-        path = ROOT / entry
+    for entry in fingerprint_inputs(root):
+        path = root / entry
         if path.is_file():
             candidates = [path]
         elif path.exists():
@@ -264,14 +284,14 @@ def source_fingerprint() -> dict[str, object]:
         else:
             candidates = []
         for p in candidates:
-            digest.update(p.relative_to(ROOT).as_posix().encode() + b"\0")
+            digest.update(p.relative_to(root).as_posix().encode() + b"\0")
             digest.update(p.read_bytes().replace(b"\r\n", b"\n") + b"\0")
             files += 1
     info: dict[str, object] = {"sha256": digest.hexdigest(), "files": files}
     git = shutil.which("git")
-    if git and (ROOT / ".git").exists():
-        head = subprocess.run([git, "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True, check=False)
-        dirty = subprocess.run([git, "status", "--porcelain"], cwd=ROOT, capture_output=True, text=True, check=False)
+    if git and (root / ".git").exists():
+        head = subprocess.run([git, "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True, check=False)
+        dirty = subprocess.run([git, "status", "--porcelain"], cwd=root, capture_output=True, text=True, check=False)
         info["git_head"] = head.stdout.strip() or None
         info["git_dirty_entries"] = len([line for line in dirty.stdout.splitlines() if line.strip()])
     return info
@@ -690,15 +710,21 @@ def install_test_requirements(r: Runner, py: Path, label: str) -> bool:
     )
 
 
-def python_tests(r: Runner, py: Path, cwd: Path, label: str) -> None:
+def python_tests(r: Runner, py: Path, cwd: Path, label: str, *, numpy: bool = False) -> None:
     """Runs every tests/python module against the installed package; NetworkX must be present
-    (CHRONOGRAPH_REQUIRE_NETWORKX=1 turns a missing oracle into a failure instead of a skip)."""
+    (CHRONOGRAPH_REQUIRE_NETWORKX=1 turns a missing oracle into a failure instead of a skip), and
+    with ``numpy`` NumPy too (CHRONOGRAPH_REQUIRE_NUMPY=1). A suite that hangs fails after 30
+    minutes instead of blocking the run."""
+    env = dict(r.env, CHRONOGRAPH_REQUIRE_NETWORKX="1")
+    if numpy:
+        env["CHRONOGRAPH_REQUIRE_NUMPY"] = "1"
     r.run(
-        f"{label}Python test suite (installed wheel, -I, unittest discover)",
+        f"{label}Python test suite (installed wheel, -I, unittest discover{', NumPy required' if numpy else ''})",
         [py, "-I", "-m", "unittest", "discover", "-s", PY_TESTS, "-t", PY_TESTS],
         cwd=cwd,
-        env=dict(r.env, CHRONOGRAPH_REQUIRE_NETWORKX="1"),
+        env=env,
         parse=unittest_counts,
+        timeout=1800,
     )
 
 
@@ -798,7 +824,7 @@ def _profile_dist(r: Runner, pythons: Sequence[str], tmp: Path) -> None:
         for ex in ("what_if.py", "quickstart.py", "typed_consumer.py"):
             r.run(f"[{version}] example {ex}", [py, "-I", ROOT / "examples" / ex], cwd=outside)
         if install_test_requirements(r, py, f"[{version}] "):
-            python_tests(r, py, outside, f"[{version}] ")
+            python_tests(r, py, outside, f"[{version}] ", numpy=version == NUMPY_PYTHON)
         stubtest(r, py, outside, f"[{version}] ")
         typed_target = py
     tools = tool_python(r)

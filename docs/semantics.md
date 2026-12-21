@@ -246,8 +246,9 @@ scanning graphs; see [algorithms](algorithms.md#structural-diff) for the cost.
 `theirs`: exactly the changes a merge of `theirs` into `ours` applies.
 
 `diff_by_content(old, new)` compares the contents of any two snapshots of the same graph kind,
-even from different lineages (for example a snapshot and its reloaded copy), by merging their
-sorted node and edge lists in `O(n + m)`. Within one lineage it equals `diff(old, new)`;
+even from different lineages (for example a snapshot and its reloaded copy): it sorts their node
+IDs and merges the sorted node, edge and attribute lists, in `O(n log n + m)` plus the size of
+the attributes it compares. Within one lineage it equals `diff(old, new)`;
 `GraphKindError` if one graph is directed and the other is not.
 
 ## Changes and merges

@@ -3,9 +3,13 @@ with NetworkX and recomputation as oracles."""
 
 from __future__ import annotations
 
+import gc
 import os
 import random
 import unittest
+import weakref
+from collections.abc import Callable
+from typing import Any
 
 import chronograph as cg
 
@@ -160,6 +164,87 @@ class LocalIndexes(unittest.TestCase):
         with self.assertRaises(TypeError):
             cg.local_index(base, lambda s, n: object())  # type: ignore[arg-type, return-value]
         self.assertEqual(cg.local_index(base, lambda s, n: None).value("v000"), None)
+
+    def test_results_nest_at_most_like_attribute_values(self) -> None:
+        def nested(levels: int, leaf: Any) -> Any:
+            for _ in range(levels):
+                leaf = [leaf]
+            return leaf
+
+        def returning(value: Any, other: Any = None) -> Callable[[cg.Snapshot, str], Any]:
+            return lambda s, node: value if node == "a" or other is None else other
+
+        g = cg.Graph()
+        empty = g.commit("empty")
+        g.add_node("a")
+        base = g.commit("a")
+        g.add_node("b")
+        grown = g.commit("a, b")
+        # 32 levels, with a scalar or an empty container innermost (which counts as a level).
+        for limit in (nested(32, 7), nested(31, []), nested(31, {})):
+            with self.subTest(limit=str(limit)[30:]):
+                too_deep = [limit]
+                index = cg.local_index(base, returning(limit))
+                self.assertEqual((index.value("a"), index.at(grown).value("b")), (limit, limit))
+                self.assertEqual(cg.local_index(empty, returning(limit)).at(base).value("a"), limit)
+                with self.assertRaises(cg.InvalidValueError):
+                    cg.local_index(base, returning(too_deep))
+                with self.assertRaises(cg.InvalidValueError):
+                    cg.local_index(empty, returning(too_deep)).at(base)
+                later = cg.local_index(base, returning(limit, too_deep))
+                with self.assertRaises(cg.InvalidValueError):
+                    later.at(grown)
+                self.assertEqual((later.version_id, later.values()), (base.version_id, {"a": limit}))
+        self.assertIsNone(cg.local_index(base, returning(None)).value("a"))
+
+    def test_non_callables_are_rejected_up_front(self) -> None:
+        empty = cg.Graph().commit()
+        one = cg.from_edges([], nodes=["a"])
+        bad: list[Any] = [None, 7, "len"]
+        for snapshot in (empty, one):
+            for function in bad:
+                with self.subTest(nodes=snapshot.node_count, function=function), self.assertRaises(TypeError):
+                    cg.local_index(snapshot, function)
+        calls: list[str] = []
+
+        def counted(s: cg.Snapshot, node: str) -> int:
+            calls.append(node)
+            return 1
+
+        index = cg.local_index(empty, counted)
+        self.assertEqual((calls, index.values()), ([], {}))
+        w = empty.branch()
+        w.add_node("a")
+        self.assertEqual(index.at(w.commit()).values(), {"a": 1})
+        self.assertEqual(calls, ["a"])
+
+    def test_callback_cycles_are_collected(self) -> None:
+        class Service:
+            index: cg.LocalIndex | None = None
+
+            def measure(self, s: cg.Snapshot, node: str) -> int:
+                return len(s.neighbors(node))
+
+        base = cg.from_edges([("x", "y")])
+        w = base.branch()
+        w.add_node("z")
+        w.add_edge("y", "z")
+        tip = w.commit("z")
+        for moved in (False, True):
+            with self.subTest(moved=moved):
+                service = Service()
+                service.index = cg.local_index(base, service.measure)
+                if moved:
+                    service.index = service.index.at(tip)
+                self.assertTrue(any(r is service.index.function for r in gc.get_referents(service.index)))
+                owner = weakref.ref(service)
+                del service
+                gc.collect()
+                self.assertIsNone(owner())
+        # A reachable index keeps its callback alive and calls it.
+        index = cg.local_index(base, Service().measure)
+        gc.collect()
+        self.assertEqual(index.at(tip).values(), {"x": 1, "y": 1, "z": 0})
 
 
 if __name__ == "__main__":

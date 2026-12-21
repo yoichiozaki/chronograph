@@ -11,6 +11,7 @@ import sys
 import sysconfig
 import threading
 import unittest
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 
 import chronograph as cg
@@ -30,6 +31,31 @@ def grid(n: int) -> cg.Snapshot:
                 edges.append((f"{r:03}-{c:03}", f"{r + 1:03}-{c:03}", (r + c * 3) % 4 + 1))
     g.add_edges(edges)
     return g.commit("grid")
+
+
+def others_run_during(op: Callable[[], object]) -> bool:
+    """Whether another Python thread runs while ``op`` runs in this one. Timeslicing is suppressed
+    meanwhile, so on a GIL build the other thread only runs if ``op`` releases the interpreter."""
+    ready, go, ran = threading.Event(), threading.Event(), threading.Event()
+
+    def other() -> None:
+        ready.set()
+        go.wait()
+        ran.set()
+
+    thread = threading.Thread(target=other)
+    thread.start()
+    ready.wait()
+    interval = sys.getswitchinterval()
+    sys.setswitchinterval(30)
+    try:
+        go.set()
+        op()
+        seen = ran.is_set()
+    finally:
+        sys.setswitchinterval(interval)
+        thread.join()
+    return seen
 
 
 class Threads(unittest.TestCase):
@@ -92,6 +118,24 @@ class Threads(unittest.TestCase):
         self.assertEqual((snap.node_count, snap.edge_count), (1 + threads * per_thread, threads * per_thread))
         self.assertEqual(snap.weight("t3-007", "hub"), 8)
         self.assertEqual(snap.in_degree("hub"), threads * per_thread)
+
+    def test_change_set_work_releases_the_interpreter(self) -> None:
+        g = cg.Graph()
+        base = g.commit("empty")
+        g.add_nodes(f"n{i:06}" for i in range(100_000))
+        tip = g.commit("nodes")
+        d = cg.diff(base, tip)
+        undo = d.inverse()
+        operations: list[tuple[str, Callable[[], object]]] = [
+            ("diff", lambda: cg.diff(base, tip)),
+            ("then", lambda: d.then(undo, directed=True)),
+            ("inverse", d.inverse),
+            ("apply_diff", lambda: base.branch().apply_diff(d)),
+            ("amend", lambda: cg.amend(tip, base.version_id, undo)),
+        ]
+        for name, op in operations:
+            with self.subTest(operation=name):
+                self.assertTrue(any(others_run_during(op) for _ in range(3)))
 
     def test_parallel_branches_commit_and_merge_independently(self) -> None:
         base = grid(20)

@@ -73,17 +73,18 @@ Two pairs are mutually exclusive because they change the same lanes differently.
 
 **Planner** ([`lab.py`](../examples/resilience_lab/lab.py)). Every project is first evaluated on
 its own on the first 400 events. A greedy portfolio then grows round by round: each remaining
-project is merged into the plan with `merge` (three-way, both layers), the merged version is
-evaluated, and the project with the largest reduction of expected unserved demand per billion yen
-is kept. A project whose merge conflicts with the plan, or that no longer fits the budget, drops
-out. The final portfolio is then assessed on all 2,000 events, 1,600 of which the planner never
-saw.
+project (in the first round all 17, also those without a gain on their own, since a combination
+can need them) is merged into the plan with `merge` (three-way, both layers), the merged version
+is evaluated, and the project with the largest reduction of expected unserved demand per billion
+yen is kept. A project whose merge conflicts with the plan, or that no longer fits the budget,
+drops out; the rounds end when no remaining project lowers the expected unserved demand. The final
+portfolio is then assessed on all 2,000 events, 1,600 of which the planner never saw.
 
 ## How it uses Chronograph
 
 | Feature | Where in the lab |
 |---|---|
-| `Graph`, `commit`, `Snapshot.branch` | every version: the generated network, quarters, projects, plans and one branch per event evaluation (about 69,000 snapshots per run) |
+| `Graph`, `commit`, `Snapshot.branch` | every version: the generated network, quarters, projects, plans and one branch per event evaluation (about 90,000 snapshots per run) |
 | `max_flow(..., policy="dynamic")`, `MaxFlow.at` | capacity KPI of every event branch, repaired from the parent version's flow; `cut_edges` attributes shortfalls to lanes |
 | `sssp(..., policy="dynamic")`, `Paths.at`, `Paths.diff` | lead times and cut-off customers; the KPIs are updated from the distances that changed, never by scanning every delivery point |
 | `connectivity(..., policy="dynamic")` | number of fragments after an event |
@@ -94,7 +95,8 @@ saw.
 | index `mode` and `stats` | the engine panel: incremental updates, rebuilds and their recorded reasons |
 
 Every tenth evaluation of the two full assessments is recomputed from scratch on the same
-snapshots and compared (KPIs and the set of cut-off customers); any difference aborts the run.
+snapshots and compared (KPIs and the set of cut-off customers), including evaluations whose
+outcome came from the digest cache; any difference aborts the run.
 
 ## The core loop in miniature
 
@@ -139,12 +141,12 @@ assert after.value == cg.max_flow(hit_cap, "SRC", "SINK").value
 
 ## What the reference run shows
 
-Figures from a local run with the default parameters (seed 7, 2,000 events; Chronograph 0.3.0,
+Figures from a local run with the default parameters (seed 7, 2,000 events; Chronograph 0.4.0,
 CPython 3.13, Windows x86-64). The live page shows the figures of the site build, which can
 differ slightly: floating-point library functions differ across platforms, and a draw that lands
 within a rounding error of a damage probability can go the other way.
 
-- **Risk today.** Expected unserved demand is 246 pallets per day per event (0.39% of demand); 38%
+- **Risk today.** Expected unserved demand is 248 pallets per day per event (0.39% of demand); 38%
   of the events cause some loss; the 99th percentile is 4,531 and the worst event, an M7.1 inland
   earthquake under Tokyo, leaves 12,281 pallets per day (19.5%) undelivered. Okinawa has the most
   demand cut off (its two sea routes fail together in typhoons), and the Kagoshima–Naha route is
@@ -152,28 +154,31 @@ within a rounding error of a damage probability can go the other way.
 - **Single points of failure.** `bridges` finds two trunk bridges (Fukuoka–Saga and Saga–Nagasaki)
   and `dominator_tree` shows that every supply path to Nagasaki crosses Saga and every path to Saga
   crosses Fukuoka.
-- **History.** Retiring the Osaka–Kitakyushu ferry (2025 Q3) raised expected unserved demand by a
-  third (259 → 343 on the first 400 events); the Kumamoto plant one quarter later more than undid it
-  (→ 202), because Kyushu then needs less freight from Honshu. Okinawa's demand growth and the Tomei
-  road works each added about 10%.
+- **History.** Retiring the Osaka–Kitakyushu ferry (2025 Q3) raised expected unserved demand by
+  almost 30% (268 → 347 on the first 400 events); the Kumamoto plant one quarter later more than
+  undid it (→ 202), because Kyushu then needs less freight from Honshu. Okinawa's demand growth and
+  the Tomei road works each added about 10%.
 - **Planning.** The portfolio (¥142 billion: a small Okinawa stock point, the Ken-O-Do ring road,
-  the Ariake ferry, the reopened Osaka–Kitakyushu ferry, the 4-lane Tomei widening and the San'in
-  upgrade) lowers expected unserved demand from 246 to 146 per event, also on the 1,600 events the
-  planner never saw. The large stock point and the 6-lane widening are rejected by merge
-  conflicts. The second Kagoshima–Naha vessel, fourth best per yen on its own, adds nothing once
-  the stock point exists: the two are substitutes.
-- **Five projects show no gain at all** on the planning events, and a sixth almost none: their
-  lanes never limit the flow when the sampled hazards strike (Hokkaido's sea routes already back
-  up the Seikan tunnel, for example). A planner would weigh them on other criteria or with rarer
-  events.
+  the Ariake ferry, the 4-lane Tomei widening, the reopened Osaka–Kitakyushu ferry and the San'in
+  upgrade) lowers expected unserved demand from 248 to 148 per event over all 2,000 events. On the
+  400 planning events it falls from 245 to 137; on the 1,600 events the planner never saw, from
+  249 to 151, so the gain holds out of sample. The large stock point and the 6-lane widening are
+  rejected by merge conflicts. The second Kagoshima–Naha vessel, fourth best per yen on its own,
+  adds nothing once the small stock point exists: the two are substitutes.
+- **Five projects show no gain at all** on the planning events, and a sixth almost none, neither
+  on their own nor in any round of the portfolio: their lanes never limit the flow when the sampled
+  hazards strike (Hokkaido's sea routes already back up the Seikan tunnel, for example). A planner
+  would weigh them on other criteria or with rarer events.
 
-**Engine.** About 34,000 event evaluations, 68,837 snapshots and 52 merges in 55 s for the whole
-pipeline. Per evaluation, the median incremental update took 0.81 ms; on the 360 evaluations that
-were also recomputed from scratch, 1.01 ms incrementally against 3.22 ms (3.2×). Maximum flow
-dominates (0.92 ms against 2.72 ms); shortest paths were 6.6× faster and the KPI update from
-`Paths.diff` 12× faster than a full scan. The connectivity index rebuilt in 32% of the updates,
-mostly because a removal disconnected a component, which its dynamic policy handles by rebuilding
-([semantics](semantics.md#connectivity-indexes)); a rebuild of this small graph costs about 23 µs.
+**Engine.** About 44,000 event evaluations, 89,723 snapshots and 83 merges in 82 s for the whole
+pipeline. Per evaluation, the median incremental update took 0.93 ms. Every tenth evaluation of
+the two full assessments, 400 in all, was recomputed from scratch and matched; 40 of them had
+reused an outcome from the digest cache, and on the other 360 the update took 1.25 ms
+incrementally against 3.89 ms from scratch (3.1×). Maximum flow dominates (1.15 ms against
+3.21 ms); shortest paths were 5.4× faster and the KPI update from `Paths.diff` 8.1× faster than a
+full scan. The connectivity index rebuilt in 32% of the updates, mostly because a removal
+disconnected a component, which its dynamic policy handles by rebuilding
+([semantics](semantics.md#connectivity-indexes)); a rebuild of this small graph costs about 29 µs.
 These timings are from one machine and one run; they are illustrations, not benchmarks
 ([performance](performance.md) has the controlled measurements).
 

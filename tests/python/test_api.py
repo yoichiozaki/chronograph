@@ -9,6 +9,7 @@ import time
 import unittest
 import weakref
 from collections.abc import Callable, Iterator
+from typing import Any, assert_type
 
 import chronograph as cg
 
@@ -18,6 +19,45 @@ def tokyo() -> cg.Snapshot:
     g.add_nodes(["Tokyo", "Nagoya", "Osaka", "Fukuoka"])
     g.add_edges([("Tokyo", "Nagoya", 3), ("Nagoya", "Osaka", 2), ("Tokyo", "Osaka", 9), ("Osaka", "Fukuoka", 4)])
     return g.commit("baseline")
+
+
+def iterations_during(call: Callable[[], object], calls: int = 6, timeout: float = 300.0) -> list[int]:
+    """Runs ``call`` ``calls`` times in a worker thread while this thread counts loop iterations,
+    and returns the number counted during each call (about zero for a call that holds the
+    interpreter). The worker's exception propagates as soon as it happens; ``AssertionError`` if
+    the calls are not done within ``timeout`` seconds."""
+    progress = [0]
+    counts: list[int] = []
+    failures: list[BaseException] = []
+    counting = threading.Event()
+    done = threading.Event()
+
+    def worker() -> None:
+        try:
+            # Start only once this thread is counting, so the measurement cannot miss the calls
+            # because of thread scheduling.
+            counting.wait()
+            for _ in range(calls):
+                before = progress[0]
+                call()
+                counts.append(progress[0] - before)
+        except BaseException as exc:
+            failures.append(exc)
+        finally:
+            done.set()
+
+    thread = threading.Thread(target=worker, name="iterations_during", daemon=True)
+    deadline = time.monotonic() + timeout
+    thread.start()
+    counting.set()
+    while not done.is_set():
+        progress[0] += 1
+        if not progress[0] % 65536 and time.monotonic() > deadline:
+            raise AssertionError(f"{calls} native calls did not finish within {timeout} s")
+    thread.join()
+    if failures:
+        raise failures[0]
+    return counts
 
 
 class Provenance(unittest.TestCase):
@@ -179,6 +219,58 @@ class Batches(unittest.TestCase):
 
         g.add_edges(edges())
         self.assertEqual(g.commit().neighbors("a"), [("b", 3), ("c", 3)])
+
+    def test_conversion_failures_do_not_hide_earlier_errors(self) -> None:
+        # The first problem in input order is reported, whether it is a conversion error or a
+        # graph error, and nothing changes.
+        base = cg.from_edges([("a", "b")])
+        g = base.branch()
+        g.set_weight("a", "b", 2)
+
+        def reading() -> Iterator[tuple[str, str, int]]:
+            yield ("a", "b", g.node_count)  # the iterable may read the graph
+            raise RuntimeError("late")
+
+        def late_failure() -> Iterator[str]:
+            yield "a"
+            raise RuntimeError("late")
+
+        cases: list[tuple[str, Any, type[BaseException], object]] = [
+            ("add_edges", [("a", "b", 1), ("a", "b", -1)], cg.EdgeExistsError, ("a", "b")),
+            ("add_edges", [("a", "b", -1), ("a", "b", 1)], cg.InvalidWeightError, None),
+            ("add_edges", [("a", "zz", 1), ("b", "a", 2**64)], cg.NodeNotFoundError, "zz"),
+            ("add_edges", [("b", "a", 1), ("b", "a", 1), ("x",)], cg.DuplicateEdgeError, ("b", "a")),
+            ("add_edges", [("a", "", 1), ("b", "a", -1)], cg.NodeNotFoundError, ""),
+            ("add_edges", [("b", "a", 1), ("b", "a", -1)], cg.InvalidWeightError, None),
+            ("add_edges", reading(), cg.EdgeExistsError, ("a", "b")),
+            ("remove_edges", [("b", "a"), ("a",)], cg.EdgeNotFoundError, ("b", "a")),
+            ("remove_edges", [("a",), ("b", "a")], TypeError, None),
+            ("remove_edges", [("a", "b"), ("a", "b"), 7], cg.DuplicateEdgeError, ("a", "b")),
+            ("remove_nodes", ["zz", 1], cg.NodeNotFoundError, "zz"),
+            ("remove_nodes", ["a", "a", 1], cg.DuplicateNodeError, "a"),
+            ("set_weights", [("b", "a", 1), ("a", "b", "x")], cg.EdgeNotFoundError, ("b", "a")),
+            ("add_nodes", ["a", 1], cg.NodeExistsError, "a"),
+            ("add_nodes", ["c", "c", 1], cg.DuplicateNodeError, "c"),
+            ("add_nodes", ["c", "", 1], cg.InvalidNodeIdError, None),
+            ("add_nodes", [1, "a"], TypeError, None),
+            ("add_nodes", late_failure(), cg.NodeExistsError, "a"),
+        ]
+        for method, batch, cls, detail in cases:
+            with self.subTest(method=method, batch=batch):
+                with self.assertRaises(cls) as caught:
+                    getattr(g, method)(batch)
+                self.assertIs(type(caught.exception), cls)
+                if detail is not None:
+                    self.assertEqual(getattr(caught.exception, "edge" if isinstance(detail, tuple) else "node"), detail)
+        # A late conversion error wins over the graph kind, as without earlier items.
+        multi = cg.Graph(multigraph=True)
+        multi.add_nodes(["a", "b"])
+        with self.assertRaises(cg.InvalidWeightError):
+            multi.add_edges([("a", "b", 1), ("a", "b", -1)])
+        with self.assertRaises(cg.GraphKindError):
+            multi.add_edges([("a", "b", 1)])
+        self.assertTrue(g.uncommitted)
+        self.assertEqual(cg.diff(base, g.commit()).weight_changes, [("a", "b", 1, 2)])
 
     def test_large_bulk_import(self) -> None:
         n = 50_000
@@ -393,6 +485,39 @@ class Lifetimes(unittest.TestCase):
 
 
 class Interpreter(unittest.TestCase):
+    def test_returned_classes_cannot_be_constructed(self) -> None:
+        # Snapshots, indexes and repository records come from functions and methods only; the
+        # stubs reject direct construction too (strict mypy reports an unused ignore otherwise).
+        calls: list[Callable[[], object]] = [
+            lambda: cg.Snapshot(),  # type: ignore[call-arg]
+            lambda: cg.Paths(),  # type: ignore[call-arg]
+            lambda: cg.Components(),  # type: ignore[call-arg]
+            lambda: cg.StrongComponents(),  # type: ignore[call-arg]
+            lambda: cg.Triangles(),  # type: ignore[call-arg]
+            lambda: cg.CoreNumbers(),  # type: ignore[call-arg]
+            lambda: cg.MaxFlow(),  # type: ignore[call-arg]
+            lambda: cg.PageRankIndex(),  # type: ignore[call-arg]
+            lambda: cg.LocalIndex(),  # type: ignore[call-arg]
+            lambda: cg.CommitInfo(),  # type: ignore[call-arg]
+            lambda: cg.RepositoryServer(),  # type: ignore[call-arg]
+            lambda: cg.Transaction(),  # type: ignore[call-arg]
+        ]
+        for call in calls:
+            with self.assertRaisesRegex(TypeError, "cannot create"):
+                call()
+        s = cg.from_edges([("a", "b")], directed=False)
+        assert_type(s, cg.Snapshot)
+        assert_type(cg.sssp(s, "a"), cg.Paths)
+        assert_type(cg.connectivity(s), cg.Components)
+        assert_type(cg.strong_components(cg.from_edges([("a", "b")])), cg.StrongComponents)
+        assert_type(cg.triangles(s), cg.Triangles)
+        assert_type(cg.core_numbers(s), cg.CoreNumbers)
+        assert_type(cg.max_flow(s, "a", "b"), cg.MaxFlow)
+        assert_type(cg.pagerank_index(s), cg.PageRankIndex)
+        assert_type(cg.local_index(s, lambda snapshot, node: 1), cg.LocalIndex)
+        assert_type(cg.Graph(), cg.Graph)
+        assert_type(cg.Diff(), cg.Diff)
+
     def test_keyword_arguments_and_signatures(self) -> None:
         import inspect
 
@@ -418,31 +543,21 @@ class Interpreter(unittest.TestCase):
         g.add_nodes(f"c{i:06}" for i in range(n))
         g.add_edges((f"c{i - 1:06}", f"c{i:06}", 1) for i in range(1, n))
         snap = g.commit()
-        windows: list[tuple[int, int]] = []
-        stamping = threading.Event()
-        done = threading.Event()
+        counts = iterations_during(lambda: cg.sssp(snap, "c000000"))
+        # With the interpreter held during native work this thread could not run during a call.
+        self.assertGreater(sum(counts), 100, counts)
 
-        def native() -> None:
-            # Start only once the main thread is stamping, so the measurement cannot miss the
-            # calls because of thread scheduling.
-            stamping.wait()
-            for _ in range(6):
-                start = time.perf_counter_ns()
-                cg.sssp(snap, "c000000")
-                windows.append((start, time.perf_counter_ns()))
-            done.set()
+    def test_interpreter_probe_fails_promptly_with_the_worker_error(self) -> None:
+        def broken() -> None:
+            raise RuntimeError("injected")
 
-        worker = threading.Thread(target=native)
-        stamps: list[int] = []
-        worker.start()
-        while not done.is_set():
-            stamps.append(time.perf_counter_ns())
-            stamping.set()
-        worker.join()
-        inside = sum(1 for t in stamps for a, b in windows if a < t < b)
-        # With the interpreter held during native work no main-thread stamp could fall inside a
-        # native call window.
-        self.assertGreater(inside, 100, (len(stamps), windows))
+        started = time.monotonic()
+        with self.assertRaisesRegex(RuntimeError, "injected"):
+            iterations_during(broken)
+        self.assertLess(time.monotonic() - started, 60)
+        self.assertNotIn("iterations_during", [t.name for t in threading.enumerate()])
+        with self.assertRaisesRegex(AssertionError, "did not finish"):
+            iterations_during(lambda: time.sleep(1), calls=1, timeout=0.1)
 
 
 if __name__ == "__main__":

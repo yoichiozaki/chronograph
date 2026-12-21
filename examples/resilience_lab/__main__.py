@@ -11,24 +11,32 @@ from pathlib import Path
 from .lab import Params, run
 
 
+def positive(text: str) -> int:
+    """An ``int`` option that must be at least 1 (argparse reports the option on error)."""
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"must be at least 1, got {value}")
+    return value
+
+
 def main(argv: list[str] | None = None) -> int:
     defaults = Params()
     ap = argparse.ArgumentParser(prog="resilience_lab", description=__doc__)
     ap.add_argument("--out", type=Path, default=Path("resilience.json"), help="report file (JSON)")
     ap.add_argument("--seed", type=int, default=defaults.seed)
     ap.add_argument("--density", type=float, default=defaults.density, help="delivery points scale (1.0: about 1,300)")
-    ap.add_argument("--events", type=int, default=defaults.events, help="hazard events of the main assessment")
-    ap.add_argument("--quarter-events", type=int, default=defaults.quarter_events)
-    ap.add_argument("--plan-events", type=int, default=defaults.plan_events)
+    ap.add_argument("--events", type=positive, default=defaults.events, help="hazard events of the main assessment")
+    ap.add_argument("--quarter-events", type=positive, default=defaults.quarter_events)
+    ap.add_argument("--plan-events", type=positive, default=defaults.plan_events)
     ap.add_argument("--budget", type=int, default=defaults.budget, help="investment budget (billion yen)")
-    ap.add_argument("--check-every", type=int, default=defaults.check_every, help="verify every k-th evaluation")
+    ap.add_argument("--check-every", type=positive, default=defaults.check_every, help="verify every k-th evaluation")
     args = ap.parse_args(argv)
     params = Params(
         seed=args.seed,
         density=args.density,
         events=args.events,
-        quarter_events=min(args.quarter_events, args.events),
-        plan_events=min(args.plan_events, args.events),
+        quarter_events=args.quarter_events,
+        plan_events=args.plan_events,
         budget=args.budget,
         check_every=args.check_every,
     )

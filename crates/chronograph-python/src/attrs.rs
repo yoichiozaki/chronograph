@@ -101,46 +101,42 @@ pub(crate) fn check_key(obj: &Bound<'_, PyAny>) -> PyResult<String> {
 /// Attribute items extracted from a mapping, in iteration order.
 pub(crate) type AttrItems = Vec<(String, core::Value)>;
 
+/// The `(key, value)` items of a `dict` or any other `Mapping`; TypeError for other objects.
+fn items_of<'py>(obj: &Bound<'py, PyAny>, expected: &str) -> PyResult<Bound<'py, PyList>> {
+    if let Ok(d) = obj.cast::<PyDict>() {
+        Ok(d.items())
+    } else if let Ok(m) = obj.cast::<PyMapping>() {
+        m.items()
+    } else {
+        Err(PyTypeError::new_err(format!(
+            "{expected}, not {}",
+            type_name(obj)
+        )))
+    }
+}
+
 /// The items of a mapping of attribute keys to values (a `dict` or any `Mapping`).
 pub(crate) fn extract_attrs(obj: &Bound<'_, PyAny>) -> PyResult<AttrItems> {
-    let items = if let Ok(d) = obj.cast::<PyDict>() {
-        d.items()
-    } else if let Ok(m) = obj.cast::<PyMapping>() {
-        m.items()?
-    } else {
-        return Err(PyTypeError::new_err(format!(
-            "attributes must be a mapping of str keys to values, not {}",
-            type_name(obj)
-        )));
-    };
-    let mut out = Vec::with_capacity(items.len());
+    let mut out = Vec::new();
+    extract_attrs_into(obj, &mut out)?;
+    Ok(out)
+}
+
+/// Like [`extract_attrs`], appending to `out` in iteration order: on error, `out` holds the items
+/// before the one that failed.
+pub(crate) fn extract_attrs_into(obj: &Bound<'_, PyAny>, out: &mut AttrItems) -> PyResult<()> {
+    let items = items_of(obj, "attributes must be a mapping of str keys to values")?;
+    out.reserve(items.len());
     for item in items.iter() {
         let (k, v) = item.extract::<(Bound<'_, PyAny>, Bound<'_, PyAny>)>()?;
         out.push((check_key(&k)?, to_value(&v, 0)?));
     }
-    Ok(out)
+    Ok(())
 }
 
-/// The items of a mapping whose values are attribute mappings: `{element: {key: value}}`.
-pub(crate) fn extract_nested<'py>(
-    obj: &Bound<'py, PyAny>,
-) -> PyResult<Vec<(Bound<'py, PyAny>, AttrItems)>> {
-    let items = if let Ok(d) = obj.cast::<PyDict>() {
-        d.items()
-    } else if let Ok(m) = obj.cast::<PyMapping>() {
-        m.items()?
-    } else {
-        return Err(PyTypeError::new_err(format!(
-            "expected a mapping of elements to attribute mappings, not {}",
-            type_name(obj)
-        )));
-    };
-    let mut out = Vec::with_capacity(items.len());
-    for item in items.iter() {
-        let (element, attrs) = item.extract::<(Bound<'py, PyAny>, Bound<'py, PyAny>)>()?;
-        out.push((element, extract_attrs(&attrs)?));
-    }
-    Ok(out)
+/// The `(element, attributes)` items of a mapping ``{element: {key: value}}``.
+pub(crate) fn mapping_items<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyList>> {
+    items_of(obj, "expected a mapping of elements to attribute mappings")
 }
 
 /// Converts an attribute value to a new Python object.
@@ -148,21 +144,72 @@ pub(crate) fn value_to_py<'py>(
     py: Python<'py>,
     value: &core::Value,
 ) -> PyResult<Bound<'py, PyAny>> {
+    convert(py, value, &|py, x| Ok(PyFloat::new(py, x).into_any()))
+}
+
+/// Like [`value_to_py`], but every NaN becomes an object that pickles as
+/// `_float_from_bits(bits)`: pickle protocol 0 writes floats as text, which loses the sign and
+/// payload of a NaN, while change sets compare floats bit for bit.
+pub(crate) fn value_to_pickle<'py>(
+    py: Python<'py>,
+    value: &core::Value,
+) -> PyResult<Bound<'py, PyAny>> {
+    convert(py, value, &|py, x| {
+        if x.is_nan() {
+            Ok(Bound::new(py, ExactFloat { bits: x.to_bits() })?.into_any())
+        } else {
+            Ok(PyFloat::new(py, x).into_any())
+        }
+    })
+}
+
+fn convert<'py, F>(py: Python<'py>, value: &core::Value, float: &F) -> PyResult<Bound<'py, PyAny>>
+where
+    F: Fn(Python<'py>, f64) -> PyResult<Bound<'py, PyAny>>,
+{
     Ok(match value {
         core::Value::Null => py.None().into_bound(py),
         core::Value::Bool(b) => PyBool::new(py, *b).to_owned().into_any(),
         core::Value::Int(i) => i.into_pyobject(py)?.into_any(),
-        core::Value::Float(x) => PyFloat::new(py, *x).into_any(),
+        core::Value::Float(x) => float(py, *x)?,
         core::Value::Str(s) => PyString::new(py, s).into_any(),
         core::Value::List(items) => {
             let list = PyList::empty(py);
             for item in items.iter() {
-                list.append(value_to_py(py, item)?)?;
+                list.append(convert(py, item, float)?)?;
             }
             list.into_any()
         }
-        core::Value::Map(map) => attrs_to_dict(py, map)?.into_any(),
+        core::Value::Map(map) => {
+            let dict = PyDict::new(py);
+            for (k, v) in map.iter() {
+                dict.set_item(&**k, convert(py, v, float)?)?;
+            }
+            dict.into_any()
+        }
     })
+}
+
+/// A float as pickled by [`value_to_pickle`].
+#[pyclass(name = "_ExactFloat", module = "chronograph._native", frozen)]
+struct ExactFloat {
+    bits: u64,
+}
+
+#[pymethods]
+impl ExactFloat {
+    fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<(Bound<'py, PyAny>, (u64,))> {
+        let restore = py
+            .import("chronograph._native")?
+            .getattr("_float_from_bits")?;
+        Ok((restore, (self.bits,)))
+    }
+}
+
+/// Pickle support: the float with the IEEE 754 bit pattern ``bits`` (see `value_to_pickle`).
+#[pyfunction]
+pub(crate) fn _float_from_bits(bits: u64) -> f64 {
+    f64::from_bits(bits)
 }
 
 /// An optional value as a Python object (`None` for "not set").

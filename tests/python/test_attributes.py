@@ -7,8 +7,10 @@ import copy
 import math
 import os
 import pickle
+import struct
 import types
 import unittest
+from collections.abc import Callable
 from typing import Any
 
 import chronograph as cg
@@ -19,6 +21,8 @@ except ImportError:  # pragma: no cover - depends on the environment
     nx = None
 
 REQUIRE_NETWORKX = os.environ.get("CHRONOGRAPH_REQUIRE_NETWORKX") == "1"
+# Set by scripts/verify.py on the interpreter where requirements-test.txt installs NumPy.
+REQUIRE_NUMPY = os.environ.get("CHRONOGRAPH_REQUIRE_NUMPY") == "1"
 
 
 def social(directed: bool = False) -> cg.Snapshot:
@@ -110,6 +114,29 @@ class Values(unittest.TestCase):
         nested = deep[0]
         g.set_node_attr("n", "k", nested)
         self.assertEqual(g.commit().node_attr("n", "k"), nested)
+
+    def test_edge_attribute_keys_are_diagnosed_as_attribute_keys(self) -> None:
+        # On a simple graph, a non-str key of an edge attribute is an attribute key error (not
+        # a parallel edge key error), and a rejected edit keeps the pending ones.
+        g = cg.Graph()
+        g.add_nodes(["a", "b"])
+        g.add_edge("a", "b")
+        s = g.commit()
+        w = s.branch()
+        w.set_edge_attr("a", "b", "k", 1)
+        for call in (
+            lambda: w.set_edge_attr("a", "b", 2, 1),  # type: ignore[arg-type]
+            lambda: w.del_edge_attr("a", "b", 2),  # type: ignore[arg-type]
+            lambda: s.edge_attr("a", "b", 2),  # type: ignore[call-overload]
+            lambda: w.set_node_attr("a", 2, 1),  # type: ignore[arg-type]
+        ):
+            with self.assertRaises(TypeError) as caught:
+                call()
+            self.assertIs(type(caught.exception), TypeError)
+            self.assertEqual(str(caught.exception), "attribute keys must be str, not int")
+        self.assertTrue(w.uncommitted)
+        self.assertEqual((w.edge_attrs("a", "b"), w.node_attrs("a")), ({"k": 1}, {}))
+        self.assertEqual(w.commit().edge_attrs("a", "b"), {"k": 1})
 
 
 class Editing(unittest.TestCase):
@@ -219,6 +246,44 @@ class Editing(unittest.TestCase):
         w.update_edge_attrs("ann", "bob", {"since": 2019})
         self.assertTrue(cg.diff(base, w.commit()).is_empty)
 
+    def test_conversion_failures_do_not_hide_earlier_errors(self) -> None:
+        # Attribute batches report the first problem in input order too: a graph error of an
+        # earlier entry comes before a conversion error of a later one, and nothing changes.
+        base = social()
+        w = base.branch()
+        w.set_node_attr("cy", "seen", True)
+        huge: Any = 2**63
+        bad: Any = object()
+        null: Any = None
+        node_key: Any = 7
+        edge_key: Any = "x"
+        cases: list[tuple[Callable[[], object], type[BaseException]]] = [
+            (lambda: w.set_node_attributes({"zed": {"x": 1}, "ann": {"x": huge}}), cg.NodeNotFoundError),
+            (lambda: w.set_node_attributes({"ann": {"x": huge}, "zed": {"x": 1}}), cg.LimitExceededError),
+            (lambda: w.set_node_attributes({"ann": {"x": 1}, "zed": {"x": 1, "y": bad}}), cg.NodeNotFoundError),
+            (lambda: w.set_node_attributes({"ann": {"x": null, "y": bad}}), cg.InvalidValueError),
+            (lambda: w.set_node_attributes({"ann": {"x": 1}, node_key: {"x": 1}}), TypeError),
+            (lambda: w.set_node_attributes({"zed": {"x": 1}, node_key: {"x": 1}}), cg.NodeNotFoundError),
+            (lambda: w.update_node_attrs("zed", {"x": 1, "y": bad}), cg.NodeNotFoundError),
+            (lambda: w.update_node_attrs("zed", {"y": bad}), TypeError),
+            (
+                lambda: w.set_edge_attributes({("ann", "cy"): {"k": 1}, ("ann", "bob"): {"k": huge}}),
+                cg.EdgeNotFoundError,
+            ),
+            (
+                lambda: w.set_edge_attributes({("ann", "bob"): {"k": 1}, ("bob", "ann"): {"k": 2}, edge_key: {}}),
+                cg.DuplicateAttributeError,
+            ),
+            (lambda: w.update_edge_attrs("ann", "bob", {"k": 1, "k2": bad}), TypeError),
+            (lambda: w.update_edge_attrs("ann", "zed", {"k": 1, "k2": bad}), cg.NodeNotFoundError),
+        ]
+        for call, cls in cases:
+            with self.subTest(cls=cls.__name__), self.assertRaises(cls) as caught:
+                call()
+            self.assertIs(type(caught.exception), cls)
+        d = cg.diff(base, w.commit())
+        self.assertEqual((d.node_attr_changes, d.edge_attr_changes), ([("cy", "seen", None, True)], []))
+
     def test_branches_are_isolated(self) -> None:
         base = social()
         a, b = base.branch(), base.branch()
@@ -252,6 +317,40 @@ class Versioning(unittest.TestCase):
         self.assertEqual(restored.commit().content_digest(), base.content_digest())
         self.assertEqual(pickle.loads(pickle.dumps(d)), d)
         self.assertIs(copy.deepcopy(d), d)
+
+    def test_diff_pickles_keep_float_bits_with_every_protocol(self) -> None:
+        def nan(bits: str) -> float:
+            value: float = struct.unpack(">d", bytes.fromhex(bits))[0]
+            return value
+
+        canonical, negative, payload = nan("7ff8000000000000"), nan("fff8000000000001"), nan("7ff8000000000abc")
+        g = cg.Graph()
+        g.add_nodes(["a", "b"])
+        g.add_edge("a", "b", 1, {"w": negative})
+        g.set_node_attr("a", "k", payload)
+        base = g.commit()
+        g.set_node_attr("a", "k", [canonical, {"deep": [negative, -0.0, math.inf]}])
+        g.set_edge_attr("a", "b", "w", payload)
+        g.set_node_attr("b", "x", negative)
+        tip = g.commit()
+        d = cg.diff(base, tip)
+        ordinary = base.branch()
+        ordinary.set_node_attr("b", "y", [0.5, -0.0, math.inf])
+        plain = cg.diff(base, ordinary.commit())
+        for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+            with self.subTest(protocol=protocol):
+                clone = pickle.loads(pickle.dumps(d, protocol=protocol))
+                self.assertEqual(clone, d)
+                replay = base.branch()
+                replay.apply_diff(clone)
+                self.assertEqual(replay.commit().content_digest(), tip.content_digest())
+                undo = tip.branch()
+                undo.apply_diff(clone.inverse())
+                self.assertEqual(undo.commit().content_digest(), base.content_digest())
+                # Change sets without NaNs pickle as before: a call of Diff with plain lists.
+                data = pickle.dumps(plain, protocol=protocol)
+                self.assertNotIn(b"_float_from_bits", data)
+                self.assertEqual(pickle.loads(data), plain)
 
     def test_then_composes_attribute_changes(self) -> None:
         base = social()
@@ -379,6 +478,26 @@ class EdgeListImport(unittest.TestCase):
         with self.assertRaises(TypeError):
             cg.from_edges([("a", "b", 1, [("k", 1)])])
 
+    def test_attribute_fields_do_not_depend_on_truthiness(self) -> None:
+        class Falsy(dict[str, str]):
+            def __bool__(self) -> bool:
+                return False
+
+        for multigraph in (False, True):
+            with self.subTest(multigraph=multigraph):
+
+                def attrs(field: object, multigraph: bool = multigraph) -> dict[str, Any]:
+                    s = cg.from_edges([("a", "b", 1, field)], multigraph=multigraph)
+                    return s.parallel_edge("a", "b", "0")[1] if multigraph else s.edge_attrs("a", "b")
+
+                self.assertEqual(attrs(Falsy(k="v")), {"k": "v"})
+                self.assertEqual(attrs({}), {})
+                self.assertEqual(attrs(None), {})
+                malformed: tuple[object, ...] = ([], 0, "", ())
+                for bad in malformed:
+                    with self.assertRaises(TypeError):
+                        attrs(bad)
+
 
 @unittest.skipUnless(nx is not None or REQUIRE_NETWORKX, "networkx is not installed")
 class NetworkXAttributes(unittest.TestCase):
@@ -414,6 +533,8 @@ class NetworkXAttributes(unittest.TestCase):
         try:
             import numpy as np
         except ImportError:
+            if REQUIRE_NUMPY:
+                self.fail("numpy is required (CHRONOGRAPH_REQUIRE_NUMPY=1) but not installed")
             self.skipTest("numpy is not installed")
         g = nx.Graph()
         g.add_node("a", n=np.int64(3), flag=np.bool_(True), vec=np.array([1.5, 2.5]))
@@ -421,6 +542,38 @@ class NetworkXAttributes(unittest.TestCase):
         s = cg.from_networkx(g, attributes=True)
         self.assertEqual(s.node_attrs("a"), {"flag": True, "n": 3, "vec": [1.5, 2.5]})
         self.assertEqual(s.edges(data=True), [("a", "b", 2, {"f": 0.5})])
+        # Weights at the boundaries of the exact u64 range, as NumPy scalars.
+        bounds = nx.DiGraph()
+        bounds.add_edge("a", "b", weight=np.uint64(2**64 - 1))
+        bounds.add_edge("b", "c", weight=np.uint8(0))
+        self.assertEqual(cg.from_networkx(bounds).edges(), [("a", "b", 2**64 - 1), ("b", "c", 0)])
+        bounds.add_edge("c", "a", weight=np.int64(-1))
+        with self.assertRaises(cg.InvalidWeightError):
+            cg.from_networkx(bounds)
+        bounds.add_edge("c", "a", weight=np.float64(1.0))
+        with self.assertRaises(TypeError):
+            cg.from_networkx(bounds)
+        # Object arrays (common in tabular data) may hold NumPy scalars and arrays themselves.
+        mixed = np.array([np.int64(7), "x", np.array([np.int32(1), np.float64(0.5)], dtype=object)], dtype=object)
+        boxed = np.array(np.uint8(4), dtype=object)
+        h = nx.MultiDiGraph()
+        h.add_node("a", data=mixed, one=boxed)
+        h.add_edge("a", "b", data=[mixed], one=np.array([boxed, None], dtype=object))
+        t = cg.from_networkx(h, attributes=True)
+        self.assertEqual(t.node_attrs("a"), {"data": [7, "x", [1, 0.5]], "one": 4})
+        self.assertEqual(t.parallel_edge("a", "b", "0"), (1, {"data": [[7, "x", [1, 0.5]]], "one": [4, None]}))
+        data = t.node_attrs("a")["data"]
+        assert isinstance(data, list)
+        self.assertEqual([type(x) for x in [*data, t.node_attrs("a")["one"]]], [int, str, list, int])
+        unsupported = nx.Graph()
+        unsupported.add_node("a", data=np.array([np.int64(1), {1, 2}], dtype=object))
+        with self.assertRaises(TypeError):
+            cg.from_networkx(unsupported, attributes=True)
+        cyclic = np.empty(1, dtype=object)
+        cyclic[0] = cyclic
+        unsupported.nodes["a"]["data"] = cyclic
+        with self.assertRaises(cg.InvalidValueError):
+            cg.from_networkx(unsupported, attributes=True)
 
     def test_invalid_attributes_are_rejected(self) -> None:
         g = nx.Graph()
@@ -432,6 +585,69 @@ class NetworkXAttributes(unittest.TestCase):
         h.nodes["a"][1] = "x"
         with self.assertRaises(TypeError):
             cg.from_networkx(h, attributes=True)
+        # None is not the name of an absent weight attribute: as a key it is invalid too.
+        for kind in (nx.Graph, nx.MultiGraph):
+            with self.subTest(graph=kind.__name__):
+                nodes, edges = kind(), kind()
+                nodes.add_edge("a", "b")
+                nodes.nodes["a"][None] = 7
+                edges.add_edge("a", "b", weight=3, cost=4)
+                for data in edges.edges(data=True):
+                    data[2][None] = 7
+                for graph, weight in ((nodes, "weight"), (nodes, None), (edges, None), (edges, "weight")):
+                    with self.assertRaises(TypeError):
+                        cg.from_networkx(graph, weight=weight, attributes=True)
+                # None values are skipped, whatever the key.
+                skipped = kind()
+                skipped.add_edge("a", "b", weight=3, cost=None)
+                skipped.nodes["a"][None] = None
+                s = cg.from_networkx(skipped, weight=None, attributes=True)
+                self.assertEqual(s.nodes(data=True), [("a", {}), ("b", {})])
+                if s.multigraph:
+                    self.assertEqual(s.parallel_edges(data=True), [("a", "b", "0", 1, {"weight": 3})])
+                else:
+                    self.assertEqual(s.edges(data=True), [("a", "b", 1, {"weight": 3})])
+
+    def test_nesting_is_limited_like_direct_input(self) -> None:
+        def nested(levels: int, leaf: Any = 7) -> Any:
+            for _ in range(levels):
+                leaf = [leaf]
+            return leaf
+
+        cyclic_list: list[Any] = []
+        cyclic_list.append(cyclic_list)
+        cyclic_dict: dict[str, Any] = {}
+        cyclic_dict["self"] = cyclic_dict
+        for name, bad in (("list cycle", cyclic_list), ("dict cycle", cyclic_dict), ("33 levels", nested(33))):
+            for kind in (nx.Graph, nx.MultiDiGraph):
+                with self.subTest(value=name, graph=kind.__name__):
+                    node, edge = kind(), kind()
+                    node.add_node("a", data=bad)
+                    edge.add_edge("a", "b", data=bad)
+                    for graph in (node, edge):
+                        with self.assertRaises(cg.InvalidValueError):
+                            cg.from_networkx(graph, attributes=True)
+                    with self.assertRaises(cg.InvalidValueError):
+                        cg.Graph().add_node("a", {"data": bad})
+        legal = nested(30, [None, {"k": None}])
+        g = nx.Graph()
+        g.add_node("a", data=legal)
+        g.add_edge("a", "b", data=nested(31, {"k": None}))
+        s = cg.from_networkx(g, attributes=True)
+        self.assertEqual(
+            (s.node_attrs("a"), s.edge_attrs("a", "b")), ({"data": legal}, {"data": nested(31, {"k": None})})
+        )
+        # Parallel edges keep their lower native limit (30 levels).
+        for levels, error in ((30, None), (31, cg.InvalidValueError)):
+            multi = nx.MultiGraph()
+            multi.add_edge("a", "b", data=nested(levels))
+            if error is None:
+                self.assertEqual(
+                    cg.from_networkx(multi, attributes=True).parallel_edge("a", "b", "0")[1], {"data": nested(levels)}
+                )
+            else:
+                with self.assertRaises(error):
+                    cg.from_networkx(multi, attributes=True)
 
 
 if __name__ == "__main__":

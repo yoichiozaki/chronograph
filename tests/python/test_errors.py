@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import copy
+import dataclasses
 import functools
 import itertools
 import pickle
+import typing
 import unittest
 from collections.abc import Callable
 
@@ -169,6 +171,71 @@ class Hierarchy(unittest.TestCase):
         exc = raised(lambda: g.set_weight("a", "b", -3))
         self.assertIn("-3", str(exc))
 
+    def test_fixed_width_integer_arguments_raise_limit_exceeded_error(self) -> None:
+        base = cg.from_edges([("a", "b"), ("b", "c"), ("c", "a")], directed=False)
+        g = base.branch()
+        g.add_node("pending")
+        cores = cg.core_numbers(base)
+        out_of_range: list[Callable[[], object]] = [
+            lambda: g.commit(timestamp=2**63),
+            lambda: g.commit(timestamp=-(2**63) - 1),
+            lambda: cg.merge(base, base, timestamp=2**63),
+            lambda: base.as_of(2**63),
+            lambda: base.as_of(-(2**63) - 1),
+            lambda: cores.k_core(2**32),
+            lambda: cores.k_core(-1),
+            lambda: cores.k_core_size(2**32),
+            lambda: cg.local_index(base, lambda s, n: 1, radius=2**64),
+            lambda: cg.local_index(base, lambda s, n: 1, radius=-1),
+        ]
+        for call in out_of_range:
+            exc = raised(call)
+            with self.subTest(exc=repr(exc)):
+                self.assertIs(type(exc), cg.LimitExceededError)
+                self.assertIsInstance(exc, OverflowError)
+                self.assertIn(" must be in ", str(exc))
+        wrong_types: list[Callable[[], object]] = [
+            lambda: g.commit(timestamp="1"),  # type: ignore[arg-type]
+            lambda: base.as_of(1.5),  # type: ignore[arg-type]
+            lambda: cores.k_core("1"),  # type: ignore[arg-type]
+            lambda: cg.local_index(base, lambda s, n: 1, radius=1.0),  # type: ignore[arg-type]
+        ]
+        for call in wrong_types:
+            exc = raised(call)
+            with self.subTest(exc=repr(exc)):
+                self.assertIs(type(exc), TypeError)
+        # The bounds themselves are valid, and a rejected commit keeps the pending edits.
+        self.assertTrue(g.uncommitted)
+        lowest = base.branch().commit(timestamp=-(2**63))
+        self.assertEqual(lowest.timestamp, -(2**63))
+        self.assertEqual(base.as_of(2**63 - 1), base)
+        self.assertEqual((cores.k_core(2**32 - 1), cores.k_core_size(0)), ([], 3))
+        self.assertEqual(cg.local_index(base, lambda s, n: 1, radius=0).radius, 0)
+        latest = g.commit("pending", timestamp=2**63 - 1)
+        self.assertEqual((latest.timestamp, latest.has_node("pending")), (2**63 - 1, True))
+
+    def test_huge_negative_weights_raise_invalid_weight_error(self) -> None:
+        # Formatting this int exceeds the interpreter's default limit on int-to-str conversions.
+        huge = -(10**5000)
+        base = tokyo()
+        g = base.branch()
+        g.set_weight("Tokyo", "Osaka", 5)
+        for call in (
+            lambda: g.set_weight("Tokyo", "Nagoya", huge),
+            lambda: g.add_edge("Osaka", "Tokyo", huge),
+            lambda: g.add_edges([("Osaka", "Tokyo", 1), ("Fukuoka", "Tokyo", huge)]),
+            lambda: g.set_weights([("Tokyo", "Nagoya", huge)]),
+            lambda: cg.Diff(weight_changes=[("Tokyo", "Nagoya", 3, huge)]),
+        ):
+            exc = raised(call)
+            with self.subTest(exc=repr(exc)[:200]):
+                self.assertIs(type(exc), cg.InvalidWeightError)
+                self.assertEqual(str(exc), "weight must be nonnegative, got an int below -2**63")
+        self.assertEqual(
+            str(raised(lambda: g.set_weight("Tokyo", "Osaka", -(2**63)))), f"weight must be nonnegative, got {-(2**63)}"
+        )
+        self.assertEqual(cg.diff(base, g.commit()).weight_changes, [("Tokyo", "Osaka", 9, 5)])
+
     def test_key_errors_keep_the_0_1_args_contract(self) -> None:
         g = cg.Graph()
         g.add_nodes(["a", "c"])
@@ -196,6 +263,18 @@ class Hierarchy(unittest.TestCase):
                     self.assertEqual(clone.args, exc.args)
                     self.assertEqual(str(clone), str(exc))
 
+    def test_conflict_annotations_resolve_at_run_time(self) -> None:
+        # Tools that inspect the public dataclass with the standard typing API must resolve
+        # every annotation, AttrValue included.
+        hints = typing.get_type_hints(cg.Conflict)
+        self.assertEqual(set(hints), {field.name for field in dataclasses.fields(cg.Conflict)})
+        for name in ("base", "ours", "theirs"):
+            with self.subTest(field=name):
+                members = typing.get_args(hints[name])
+                self.assertEqual(members[:4] + members[-1:], (bool, int, float, str, type(None)))
+                self.assertEqual([typing.get_origin(member) for member in members[4:-1]], [list, dict])
+        self.assertEqual(hints["edge"], tuple[str, str] | None)
+
     def test_type_errors_stay_builtin(self) -> None:
         g = cg.Graph()
         for call in (
@@ -208,6 +287,28 @@ class Hierarchy(unittest.TestCase):
             exc = raised(call)
             with self.subTest(exc=repr(exc)):
                 self.assertIs(type(exc), TypeError)
+
+    def test_unencodable_ids_raise_unicode_encode_error_in_membership_tests(self) -> None:
+        # A str that cannot be encoded as UTF-8 is diagnosed by every membership test, on a
+        # workspace and on its snapshot alike; `in` stays False for anything but a str.
+        g = cg.Graph()
+        g.add_node("café")
+        s = g.commit()
+        escaped = b"caf\xe9".decode("utf-8", errors="surrogateescape")
+        for owner in (g, s):
+            for bad in ("\udcff", "\ud800", "a\udfffb", escaped):
+                with self.subTest(owner=type(owner).__name__, id=ascii(bad)):
+                    for test in (owner.has_node, owner.__contains__):
+                        with self.assertRaises(UnicodeEncodeError) as caught:
+                            test(bad)
+                        self.assertIs(type(caught.exception), UnicodeEncodeError)
+            with self.subTest(owner=type(owner).__name__):
+                self.assertTrue(owner.has_node("café") and "café" in owner)
+                self.assertFalse(owner.has_node("cafe") or "cafe" in owner or "" in owner)
+                self.assertNotIn(1, owner)
+                self.assertNotIn(b"caf\xc3\xa9", owner)
+                with self.assertRaises(TypeError):
+                    owner.has_node(1)  # type: ignore[arg-type]
 
 
 if __name__ == "__main__":

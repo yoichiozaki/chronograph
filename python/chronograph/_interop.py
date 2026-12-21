@@ -10,9 +10,9 @@ import os
 import secrets
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
-from chronograph._errors import DuplicateNodeError, InvalidValueError
+from chronograph._errors import DuplicateEdgeError, DuplicateNodeError, EdgeExistsError, InvalidValueError
 from chronograph._native import Graph, Snapshot
 
 if TYPE_CHECKING:
@@ -20,42 +20,128 @@ if TYPE_CHECKING:
 
 __all__ = ["from_edges", "from_networkx", "load", "save", "to_networkx"]
 
+#: The node type of a NetworkX graph, which ``from_networkx``'s ``node_id`` converts.
+_Node = TypeVar("_Node", bound=Hashable)
+
+#: Edges per native batch of the importers (read at each call).
 _CHUNK = 1_000_000
+#: The deepest nesting of lists and maps in an attribute value (the core's ``MAX_VALUE_DEPTH``).
+_MAX_DEPTH = 32
 
 
-def _chunks(items: Iterable[Any], size: int = _CHUNK) -> Iterable[list[Any]]:
+def _chunks(items: Iterable[Any]) -> Iterable[list[Any]]:
     batch: list[Any] = []
     for item in items:
         batch.append(item)
-        if len(batch) == size:
+        if len(batch) >= _CHUNK:
             yield batch
             batch = []
     if batch:
         yield batch
 
 
-def _plain(value: Any) -> Any:
+def _repeated(exc: EdgeExistsError) -> DuplicateEdgeError:
+    """The error of an import for an edge that an earlier chunk of the same input already added:
+    a fresh graph has no other edges, so it is a repeated edge of the input, as within a chunk."""
+    message = str(exc)
+    if message.endswith(" already exists"):
+        message = message.removesuffix("already exists") + "appears more than once in the batch"
+    return DuplicateEdgeError(message, exc.edge)
+
+
+def _plain(value: Any, level: int = 0) -> Any:
     """Converts NumPy scalars and arrays (common in NetworkX graphs built from pandas) to
-    built-in values, recursively inside lists, tuples and dicts."""
+    built-in values, recursively inside lists, tuples and dicts. ``level`` counts the containers
+    around ``value``: like the native conversion, a container where attribute values cannot nest
+    any deeper (including every cyclic one) raises ``InvalidValueError``."""
     kind = type(value)
     if kind is int or kind is str or kind is float or kind is bool:
         return value
     if kind.__module__ == "numpy" and hasattr(value, "tolist"):
-        return value.tolist()
+        converted = value.tolist()
+        # An object array holds arbitrary objects, NumPy scalars and arrays among them, which
+        # tolist() leaves as they are: convert them too (the level bounds self-containing ones).
+        if getattr(getattr(value, "dtype", None), "kind", None) == "O" and converted is not value:
+            return _plain(converted, level)
+        return converted
+    if isinstance(value, (list, tuple, dict)) and level >= _MAX_DEPTH:
+        raise InvalidValueError(f"invalid argument: attribute values may nest at most {_MAX_DEPTH} levels deep")
     if isinstance(value, (list, tuple)):
-        return [_plain(item) for item in value]
+        return [_plain(item, level + 1) for item in value]
     if isinstance(value, dict):
-        return {key: _plain(item) for key, item in value.items()}
+        return {key: _plain(item, level + 1) for key, item in value.items()}
     return value
 
 
+#: Attribute values that the native conversion reads without calling back into Python code.
+_SCALARS = frozenset({str, int, float, bool, type(None)})
+
+
+def _captured(value: Any, level: int) -> Any:
+    """``value``, an attribute value nested ``level`` containers deep, as the native conversion
+    reads it now: mappings become new dicts (``dict`` contents as stored, other mappings through
+    ``items()``) and sequences new tuples (read by iteration), as the conversion reads them, so
+    that later changes to ``value`` do not affect the copy. Scalars and tuples of scalars, which
+    cannot change, and the objects that the conversion rejects whatever their contents (other
+    types and values nested deeper than it reads) stay as they are."""
+    if level > _MAX_DEPTH + 1:
+        return value
+    kind = type(value)
+    entries: dict[Any, Any] | tuple[Any, ...]
+    if kind is dict:
+        entries = value.copy()
+    elif kind is list or kind is tuple:
+        entries = tuple(value)
+    elif kind in _SCALARS or isinstance(value, (str, int, float)):
+        return value
+    elif isinstance(value, dict):
+        entries = dict.copy(value)
+    elif isinstance(value, (list, tuple)):
+        entries = tuple(value)
+    elif isinstance(value, (bytes, bytearray, memoryview)):
+        return value
+    elif isinstance(value, Mapping):
+        entries = dict(value.items())
+    elif isinstance(value, Sequence):
+        entries = tuple(value)
+    else:
+        return value
+    if type(entries) is dict:
+        for key, item in entries.items():
+            if type(item) not in _SCALARS:
+                entries[key] = _captured(item, level + 1)
+        return entries
+    for item in entries:
+        if type(item) not in _SCALARS:
+            return tuple([i if type(i) in _SCALARS else _captured(i, level + 1) for i in entries])
+    return entries
+
+
+def _captured_attrs(attrs: Any) -> Any:
+    """A copy of the attribute mapping ``attrs`` as the native conversion reads it now (see
+    :func:`_captured`); anything other than a mapping, which it rejects, as it is."""
+    return _captured(attrs, -1) if isinstance(attrs, (dict, Mapping)) else attrs
+
+
+def _exact_id(value: Any) -> Any:
+    """A ``str`` (or ``str`` subclass) as an exact ``str`` with the same characters, anything else
+    unchanged. The native graph compares IDs by their characters, so the sets and dicts of IDs
+    built here must not use a subclass's hashing or equality; ``str.__str__`` copies the
+    characters without calling an overridden ``__str__``."""
+    return str.__str__(value) if isinstance(value, str) else value
+
+
 def _imported_attrs(data: Mapping[Any, Any], skip: str | None) -> dict[str, Any]:
+    """The attributes to copy from a NetworkX data dict: every entry except those with a ``None``
+    value and the weight attribute ``skip`` (``None``: there is none)."""
     out: dict[str, Any] = {}
     for key, value in data.items():
-        if key == skip or value is None:
+        if value is None:
             continue
         if not isinstance(key, str):
             raise TypeError(f"attribute keys must be str, not {type(key).__name__}")
+        if key == skip:
+            continue
         out[key] = _plain(value)
     return out
 
@@ -72,33 +158,64 @@ def from_edges(
     """Builds the root snapshot of a new lineage from an edge list.
 
     ``edges`` yields ``(u, v)`` pairs (weight ``default_weight``), ``(u, v, weight)`` triples or
-    ``(u, v, weight, attrs)`` quadruples whose ``attrs`` mapping becomes the edge's attributes.
+    ``(u, v, weight, attrs)`` quadruples whose ``attrs`` mapping becomes the edge's attributes
+    (``None`` for none; anything else that is not a mapping raises ``TypeError``).
     Every endpoint becomes a node; ``nodes`` adds further (for example isolated) nodes. Node IDs
     must be strings and weights integers in ``0..=2**64 - 1``. A repeated edge raises
     :class:`~chronograph.DuplicateEdgeError` (for undirected graphs in either orientation), unless
     ``multigraph=True``: then every item becomes a parallel edge with an automatic key.
+
+    The input is read once and imported as it is read, in chunks of at most 1,000,000 items
+    (with the nodes they introduce), so a generator can stream a large edge list: only one chunk
+    is staged at a time. Each ``attrs`` mapping is copied when its item is read, so a generator
+    may reuse one mapping (and the lists or mappings inside it) for every item. An error stops
+    the import and discards what it added: no snapshot is created.
 
     Example::
 
         snap = cg.from_edges([("a", "b", 2), ("b", "c")], directed=False, message="import")
     """
     graph = Graph(directed=directed, multigraph=multigraph)
+    size = _CHUNK
     known: set[str] = set()
-    pending: list[str] = []
+    # The staged chunk: the nodes it introduces, its edges and their attributes (multigraphs:
+    # one entry per edge, None for none; simple graphs: the edges with any).
+    new_nodes: list[str] = []
+    triples: list[tuple[Any, Any, Any]] = []
+    extras: list[Any] = []
+    attributes: dict[tuple[Any, Any], Any] = {}
 
     def note(node: Any) -> None:
         if isinstance(node, str) and node not in known:
             known.add(node)
-            pending.append(node)
+            new_nodes.append(node)
+
+    def flush() -> None:
+        if new_nodes:
+            graph.add_nodes(new_nodes)
+            new_nodes.clear()
+        if multigraph:
+            for (u, v, w), attrs in zip(triples, extras, strict=True):
+                graph.add_parallel_edge(u, v, w, attrs)
+            extras.clear()
+        elif triples:
+            try:
+                graph.add_edges(triples)
+            except EdgeExistsError as exc:
+                raise _repeated(exc) from None
+            if attributes:
+                graph.set_edge_attributes(attributes)
+                attributes.clear()
+        triples.clear()
 
     for node in nodes:
         if not isinstance(node, str):
             raise TypeError(f"node id must be a str, not {type(node).__name__}")
-        note(node)
-    triples: list[tuple[Any, Any, Any]] = []
-    attributes: dict[tuple[Any, Any], Any] = {}
-    multi_attrs: list[Any] = []
+        note(_exact_id(node))
+        if len(new_nodes) >= size:
+            flush()
     for edge in edges:
+        attrs: Any = None
         if len(edge) == 2:
             u, v = edge
             w: Any = default_weight
@@ -106,56 +223,57 @@ def from_edges(
             u, v, w = edge
         elif len(edge) == 4:
             u, v, w, attrs = edge
-            if attrs and not multigraph:
-                attributes[(u, v)] = attrs
+            if attrs is not None:
+                attrs = _captured_attrs(attrs)
         else:
             raise TypeError(
                 f"edges must be (u, v) pairs, (u, v, weight) triples or (u, v, weight, attrs) "
                 f"quadruples, got length {len(edge)}"
             )
+        u, v = _exact_id(u), _exact_id(v)
         note(u)
         note(v)
         triples.append((u, v, w))
-        multi_attrs.append(edge[3] if len(edge) == 4 else None)
-    graph.add_nodes(pending)
-    if multigraph:
-        for i, (u, v, w) in enumerate(triples):
-            graph.add_parallel_edge(u, v, w, multi_attrs[i])
-        return graph.commit(message)
-    for chunk in _chunks(triples):
-        graph.add_edges(chunk)
-    if attributes:
-        graph.set_edge_attributes(attributes)
+        if multigraph:
+            extras.append(attrs)
+        elif attrs is not None:
+            attributes[(u, v)] = attrs
+        if len(triples) >= size:
+            flush()
+    flush()
     return graph.commit(message)
 
 
 def from_networkx(
-    graph: nx.Graph[Any],
+    graph: nx.Graph[_Node],
     *,
     weight: str | None = "weight",
     default_weight: int = 1,
-    node_id: Callable[[Hashable], str] | None = None,
+    node_id: Callable[[_Node], str] | None = None,
     attributes: bool = False,
     message: str = "",
 ) -> Snapshot:
     """Builds the root snapshot of a new lineage from a NetworkX ``Graph`` or ``DiGraph``.
 
     Edge weights are read from the ``weight`` attribute (``default_weight`` where it is absent;
-    ``weight=None`` ignores it) and must be integers in ``0..=2**64 - 1``. Node IDs must be
-    strings unless ``node_id`` maps each node to a unique string (for example ``node_id=str``).
+    ``weight=None`` ignores it and uses ``default_weight`` for every edge) and must be integers in
+    ``0..=2**64 - 1`` (NumPy integers are converted, whichever of the two supplies the weight).
+    Node IDs must be strings unless ``node_id`` maps each node of ``graph`` to a unique string
+    (for example ``node_id=str``, or a function of the graph's node type).
     With ``attributes=True`` every other node and edge attribute is copied too: keys must be
     strings, values supported attribute values (NumPy scalars and arrays are converted to
     built-in values), and ``None`` values are skipped. Graph-level attributes are not copied. A
     ``MultiGraph`` or ``MultiDiGraph`` becomes a multigraph whose parallel edges keep their keys
     (converted with ``str``).
     """
-    convert: Callable[[Hashable], Any] = node_id if node_id is not None else (lambda node: node)
-    ids: dict[Hashable, Any] = {}
-    seen: dict[Any, Hashable] = {}
+    convert: Callable[[_Node], Any] = node_id if node_id is not None else (lambda node: node)
+    ids: dict[_Node, Any] = {}
+    seen: dict[Any, _Node] = {}
     for node in graph.nodes:
         cid = convert(node)
         if not isinstance(cid, str):
             raise TypeError(f"node id must be a str, not {type(cid).__name__} (pass node_id=str to convert)")
+        cid = _exact_id(cid)
         if cid in seen:
             raise DuplicateNodeError(f"node_id maps both {seen[cid]!r} and {node!r} to {cid!r}", cid)
         seen[cid] = node
@@ -168,14 +286,14 @@ def from_networkx(
                 {ids[node]: values for node, data in graph.nodes(data=True) if (values := _imported_attrs(data, None))}
             )
         for u, v, key, data in graph.edges(keys=True, data=True):  # type: ignore[call-overload]
-            w = default_weight if weight is None else _plain(data.get(weight, default_weight))
+            w = _plain(default_weight if weight is None else data.get(weight, default_weight))
             extra = _imported_attrs(data, weight) if attributes else None
             snapshot_graph.add_parallel_edge(ids[u], ids[v], w, extra, key=str(key))
         return snapshot_graph.commit(message)
 
     def triples() -> Iterable[tuple[Any, Any, Any]]:
         for u, v, data in graph.edges(data=True):
-            w = default_weight if weight is None else _plain(data.get(weight, default_weight))
+            w = _plain(default_weight if weight is None else data.get(weight, default_weight))
             yield (ids[u], ids[v], w)
 
     for chunk in _chunks(triples()):
@@ -207,6 +325,9 @@ def to_networkx(snapshot: Snapshot, *, weight: str | None = "weight") -> nx.Grap
     if snapshot.multigraph:
         multi: nx.MultiGraph[str] = nx.MultiDiGraph() if snapshot.directed else nx.MultiGraph()
         multi.add_nodes_from(snapshot.nodes(data=True))
+        # (u, v, key, data) records: attribute names such as "key" or "self" must not become
+        # keyword arguments of add_edge.
+        records: list[tuple[str, str, str, dict[str, Any]]] = []
         for u, v, key, w, attrs in snapshot.parallel_edges(data=True):
             values: dict[str, Any] = dict(attrs)
             if weight is not None:
@@ -216,7 +337,8 @@ def to_networkx(snapshot: Snapshot, *, weight: str | None = "weight") -> nx.Grap
                         "also the weight attribute name; pass weight=None or another name"
                     )
                 values[weight] = w
-            multi.add_edge(u, v, key=key, **values)
+            records.append((u, v, key, values))
+        multi.add_edges_from(records)
         return multi
     out: nx.Graph[str] = nx.DiGraph() if snapshot.directed else nx.Graph()
     if not snapshot.has_attributes:

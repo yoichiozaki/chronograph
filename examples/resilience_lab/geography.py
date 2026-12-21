@@ -231,13 +231,57 @@ def distance_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     return 2 * 6371.0 * math.asin(math.sqrt(min(1.0, a)))
 
 
+def _project(p: tuple[float, float], k: float) -> tuple[float, float]:
+    """A ``(lat, lon)`` point in kilometres of a local equirectangular projection whose reference
+    latitude has the cosine ``k``."""
+    return p[1] * 111.32 * k, p[0] * 110.57
+
+
+def _point_segment(p: tuple[float, float], a: tuple[float, float], b: tuple[float, float]) -> float:
+    """Distance from ``p`` to the segment ``a``–``b`` in the plane."""
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    length2 = dx * dx + dy * dy
+    t = 0.0 if length2 == 0 else max(0.0, min(1.0, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / length2))
+    return math.hypot(p[0] - (a[0] + t * dx), p[1] - (a[1] + t * dy))
+
+
+def _orientation(a: tuple[float, float], b: tuple[float, float], c: tuple[float, float]) -> float:
+    """Positive if ``a``, ``b``, ``c`` turn counter-clockwise, negative if clockwise, zero if
+    collinear."""
+    return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+
+
+def _within(p: tuple[float, float], a: tuple[float, float], b: tuple[float, float]) -> bool:
+    """Whether ``p``, collinear with ``a`` and ``b``, lies on the segment ``a``–``b``."""
+    return min(a[0], b[0]) <= p[0] <= max(a[0], b[0]) and min(a[1], b[1]) <= p[1] <= max(a[1], b[1])
+
+
 def segment_distance_km(lat: float, lon: float, a: tuple[float, float], b: tuple[float, float]) -> float:
     """Distance from a point to the segment ``a``–``b`` (local equirectangular projection)."""
     k = math.cos(math.radians((a[0] + b[0] + 2 * lat) / 4))
-    ax, ay = a[1] * 111.32 * k, a[0] * 110.57
-    bx, by = b[1] * 111.32 * k, b[0] * 110.57
-    px, py = lon * 111.32 * k, lat * 110.57
-    dx, dy = bx - ax, by - ay
-    length2 = dx * dx + dy * dy
-    t = 0.0 if length2 == 0 else max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / length2))
-    return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+    return _point_segment(_project((lat, lon), k), _project(a, k), _project(b, k))
+
+
+def segments_distance_km(
+    a: tuple[float, float], b: tuple[float, float], c: tuple[float, float], d: tuple[float, float]
+) -> float:
+    """Distance between the segments ``a``–``b`` and ``c``–``d`` of ``(lat, lon)`` points, in one
+    local equirectangular projection of all four: zero if they cross, touch or overlap, otherwise
+    the smallest distance from an endpoint of one segment to the other (where the minimum of two
+    disjoint segments lies)."""
+    k = math.cos(math.radians((a[0] + b[0] + c[0] + d[0]) / 4))
+    pa, pb, pc, pd = _project(a, k), _project(b, k), _project(c, k), _project(d, k)
+    o1, o2 = _orientation(pa, pb, pc), _orientation(pa, pb, pd)
+    o3, o4 = _orientation(pc, pd, pa), _orientation(pc, pd, pb)
+    if (o1 > 0 > o2 or o1 < 0 < o2) and (o3 > 0 > o4 or o3 < 0 < o4):
+        return 0.0
+    if (
+        (o1 == 0 and _within(pc, pa, pb))
+        or (o2 == 0 and _within(pd, pa, pb))
+        or (o3 == 0 and _within(pa, pc, pd))
+        or (o4 == 0 and _within(pb, pc, pd))
+    ):
+        return 0.0
+    return min(
+        _point_segment(pa, pc, pd), _point_segment(pb, pc, pd), _point_segment(pc, pa, pb), _point_segment(pd, pa, pb)
+    )

@@ -88,11 +88,13 @@ class Telemetry:
     ``timings`` holds three series per part: ``incremental`` (every evaluation that moved the
     indexes), ``paired`` (the incremental time of the evaluations that were also recomputed) and
     ``fresh`` (the from-scratch time of those same evaluations), so the paired series compare like
-    with like."""
+    with like. ``checked`` counts those recomputed evaluations, ``checked_reused`` the recomputed
+    ones that reused a cached outcome (which have no incremental time)."""
 
     evaluations: int = 0
     cache_hits: int = 0
     checked: int = 0
+    checked_reused: int = 0
     apply_ns: list[int] = field(default_factory=list)
     timings: dict[str, dict[str, list[int]]] = field(
         default_factory=lambda: {"incremental": _series(), "paired": _series(), "fresh": _series()}
@@ -156,8 +158,8 @@ class Analyzer:
         cache: dict[tuple[str, str], Outcome] | None = None,
     ) -> tuple[Outcome, Version, cg.MaxFlow | None]:
         """The outcome of ``event`` on this version. With ``cache``, a branch whose content digest
-        matches an earlier one reuses its outcome; with ``check``, the result is compared with a
-        recomputation from scratch (``AssertionError`` on any difference)."""
+        matches an earlier one reuses its outcome; with ``check``, the result (computed or reused)
+        is compared with a recomputation from scratch (``AssertionError`` on any difference)."""
         clock = time.perf_counter_ns
         t0 = clock()
         branch = Hazards.apply(event, self.version, counters)
@@ -167,6 +169,9 @@ class Analyzer:
         if cache is not None and digest in cache:
             telemetry.cache_hits += 1
             hit = cache[digest]
+            if check:
+                self._check(event, branch, hit.kpi, hit.isolated_points)
+                telemetry.checked_reused += 1
             return Outcome(event.id, hit.kpi, True, hit.isolated_by_pref, hit.isolated_points), branch, None
         t1 = clock()
         flow = self.flow.at(branch.cap)
@@ -186,27 +191,34 @@ class Analyzer:
         telemetry.reused_cut += bool(flow.stats["reused_cut"])
         telemetry.changed_labels += int(paths.stats["changed_labels"])
         if check:
-            f0 = clock()
-            fresh_flow = cg.max_flow(branch.cap, SRC, SINK)
-            f1 = clock()
-            fresh_paths = cg.sssp(branch.time, SRC)
-            f2 = clock()
-            fresh_components = cg.connectivity(branch.time)
-            f3 = clock()
-            fresh = full_kpi(fresh_flow, fresh_paths, fresh_components, self.demand)
-            f4 = clock()
-            if fresh != kpi:
-                raise AssertionError(f"event {event.id}: incremental {kpi} != fresh {fresh}")
-            reached = fresh_paths.distances()
-            if tuple(sorted(n for n in self.demand if n not in reached)) != points:
-                raise AssertionError(f"event {event.id}: isolated points differ from a fresh computation")
-            telemetry.time("fresh", {"max_flow": f1 - f0, "sssp": f2 - f1, "connectivity": f3 - f2, "kpi": f4 - f3})
+            telemetry.time("fresh", self._check(event, branch, kpi, points))
             telemetry.time("paired", parts)
             telemetry.checked += 1
         outcome = Outcome(event.id, kpi, False, isolated, points)
         if cache is not None and digest is not None:
             cache[digest] = outcome
         return outcome, branch, flow
+
+    def _check(self, event: Event, branch: Version, kpi: Kpi, points: tuple[str, ...]) -> dict[str, int]:
+        """Recomputes the KPIs and the cut-off delivery points of ``branch`` from scratch and
+        compares them with ``kpi`` and ``points`` (``AssertionError`` on any difference); returns
+        the time of each part."""
+        clock = time.perf_counter_ns
+        f0 = clock()
+        fresh_flow = cg.max_flow(branch.cap, SRC, SINK)
+        f1 = clock()
+        fresh_paths = cg.sssp(branch.time, SRC)
+        f2 = clock()
+        fresh_components = cg.connectivity(branch.time)
+        f3 = clock()
+        fresh = full_kpi(fresh_flow, fresh_paths, fresh_components, self.demand)
+        f4 = clock()
+        if fresh != kpi:
+            raise AssertionError(f"event {event.id}: incremental {kpi} != fresh {fresh}")
+        reached = fresh_paths.distances()
+        if tuple(sorted(n for n in self.demand if n not in reached)) != points:
+            raise AssertionError(f"event {event.id}: isolated points differ from a fresh computation")
+        return {"max_flow": f1 - f0, "sssp": f2 - f1, "connectivity": f3 - f2, "kpi": f4 - f3}
 
     def _apply_changes(
         self, served: int, fragments: int, changes: dict[str, tuple[int | None, int | None]]

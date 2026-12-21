@@ -11,9 +11,13 @@ from __future__ import annotations
 import os
 import random
 import unittest
+from collections.abc import Iterator
+from types import MappingProxyType
 from typing import Any
+from unittest import mock
 
 import chronograph as cg
+from chronograph import _interop
 
 try:
     import networkx as nx
@@ -21,6 +25,22 @@ except ImportError:  # pragma: no cover - depends on the environment
     nx = None
 
 REQUIRE_NETWORKX = os.environ.get("CHRONOGRAPH_REQUIRE_NETWORKX") == "1"
+# Set by scripts/verify.py on the interpreter where requirements-test.txt installs NumPy.
+REQUIRE_NUMPY = os.environ.get("CHRONOGRAPH_REQUIRE_NUMPY") == "1"
+
+
+class Folded(str):
+    """A ``str`` subclass whose hashing and equality ignore case and whose ``str()`` differs from
+    its data: node IDs compare by their characters (as stored), whatever the subclass does."""
+
+    def __hash__(self) -> int:
+        return hash(self.casefold())
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, str) and self.casefold() == other.casefold()
+
+    def __str__(self) -> str:
+        return "overridden"
 
 
 class EdgeLists(unittest.TestCase):
@@ -44,6 +64,156 @@ class EdgeLists(unittest.TestCase):
         with self.assertRaises(cg.InvalidWeightError):
             cg.from_edges([("a", "b", -1)])
         self.assertEqual(cg.from_edges([]).node_count, 0)
+
+    def test_repeated_edges_raise_the_same_error_in_any_chunk(self) -> None:
+        # The importer adds edges in chunks; a repeated edge is a DuplicateEdgeError whether its
+        # first occurrence is in the same chunk or an earlier one.
+        for chunk in (1, 2, 1_000_000):
+            for edges, directed in (([("a", "b"), ("a", "b")], True), ([("a", "b"), ("b", "a")], False)):
+                with self.subTest(chunk=chunk, edges=edges), mock.patch.object(_interop, "_CHUNK", chunk):
+                    with self.assertRaises(cg.DuplicateEdgeError) as caught:
+                        cg.from_edges(edges, directed=directed)
+                    self.assertIs(type(caught.exception), cg.DuplicateEdgeError)
+                    self.assertEqual(caught.exception.edge, edges[1])
+                    self.assertEqual(
+                        str(caught.exception),
+                        f'edge ("{edges[1][0]}", "{edges[1][1]}") appears more than once in the batch',
+                    )
+                    multi = cg.from_edges(edges, directed=directed, multigraph=True)
+                    self.assertEqual(multi.parallel_edge_count, 2)
+        with mock.patch.object(_interop, "_CHUNK", 1):
+            s = cg.from_edges([("a", "b"), ("b", "a"), ("b", "c")])
+        self.assertEqual(s.edges(), [("a", "b", 1), ("b", "a", 1), ("b", "c", 1)])
+
+    def test_from_edges_imports_each_chunk_before_reading_on(self) -> None:
+        # Only one chunk is staged at a time: it is imported, with the nodes it introduces,
+        # before the next items are read (for both inputs and both graph kinds).
+        calls: list[tuple[str, int, int | None]] = []
+        read = [0]
+
+        class Recording:
+            def __init__(self, **options: bool) -> None:
+                self.graph = cg.Graph(**options)
+
+            def __getattr__(self, name: str) -> Any:
+                method = getattr(self.graph, name)
+
+                def call(*args: Any, **kwargs: Any) -> Any:
+                    size = len(args[0]) if args and isinstance(args[0], list) else None
+                    calls.append((name, read[0], size))
+                    return method(*args, **kwargs)
+
+                return call
+
+        def counted(items: list[Any]) -> Iterator[Any]:
+            for item in items:
+                read[0] += 1
+                yield item
+
+        def run(**options: Any) -> tuple[cg.Snapshot, dict[str, list[tuple[int, int | None]]]]:
+            calls.clear()
+            read[0] = 0
+            with mock.patch.object(_interop, "Graph", Recording), mock.patch.object(_interop, "_CHUNK", 2):
+                snapshot = cg.from_edges(**options)
+            seen: dict[str, list[tuple[int, int | None]]] = {}
+            for name, when, size in calls:
+                seen.setdefault(name, []).append((when, size))
+            return snapshot, seen
+
+        path = [("a", "b"), ("b", "c"), ("c", "d"), ("d", "e"), ("e", "f")]
+        for multigraph in (False, True):
+            with self.subTest(multigraph=multigraph):
+                s, seen = run(edges=counted(path), multigraph=multigraph)
+                self.assertEqual(seen["add_nodes"], [(2, 3), (4, 2), (5, 1)])
+                if multigraph:
+                    self.assertEqual([when for when, _ in seen["add_parallel_edge"]], [2, 2, 4, 4, 5])
+                    self.assertEqual(s.parallel_edge_count, 5)
+                else:
+                    self.assertEqual(seen["add_edges"], [(2, 2), (4, 2), (5, 1)])
+                self.assertEqual(s.edges(), [(u, v, 1) for u, v in path])
+        s, seen = run(edges=[], nodes=counted(["v1", "v2", "v3", "v4", "v5"]))
+        self.assertEqual(seen["add_nodes"], [(2, 2), (4, 2), (5, 1)])
+        self.assertEqual(s.nodes(), ["v1", "v2", "v3", "v4", "v5"])
+
+    def test_from_edges_copies_attributes_when_it_reads_them(self) -> None:
+        # A generator may reuse one attribute mapping, and the containers inside it, for every
+        # item: each edge gets the values its item had when it was read.
+        def rows() -> Iterator[tuple[str, str, int, Any]]:
+            buffer: dict[str, Any] = {"seen": [], "inner": {"last": None}}
+            for i in range(3):
+                buffer["i"] = i
+                buffer["seen"].append(i)
+                buffer["inner"]["last"] = i
+                yield "a", f"b{i}", 1, MappingProxyType(buffer) if i == 1 else buffer
+
+        expected = [{"i": i, "seen": list(range(i + 1)), "inner": {"last": i}} for i in range(3)]
+        cyclic: list[Any] = []
+        cyclic.append(cyclic)
+        for multigraph in (False, True):
+            for chunk in (1, 2, 1_000_000):
+                with self.subTest(multigraph=multigraph, chunk=chunk), mock.patch.object(_interop, "_CHUNK", chunk):
+                    s = cg.from_edges(rows(), multigraph=multigraph)
+                    edges = s.parallel_edges(data=True) if multigraph else s.edges(data=True)
+                    self.assertEqual([edge[-1] for edge in edges], expected)
+            with self.subTest(multigraph=multigraph, limits=True):
+                # Copying keeps the limits of the conversion: the deepest nesting allowed (32
+                # levels, 30 for parallel edges, whose attributes nest inside the edge's), no cycles.
+                deepest: Any = 0
+                for _ in range(30 if multigraph else 32):
+                    deepest = [deepest]
+                s = cg.from_edges([("a", "b", 1, {"k": deepest})], multigraph=multigraph)
+                self.assertEqual(
+                    s.parallel_edge("a", "b", "0")[1] if multigraph else s.edge_attrs("a", "b"), {"k": deepest}
+                )
+                for value in ([deepest], cyclic):
+                    with self.assertRaises(cg.InvalidValueError):
+                        cg.from_edges([("a", "b", 1, {"k": value})], multigraph=multigraph)
+
+    def test_from_edges_fails_on_late_invalid_input(self) -> None:
+        def rows(last: Any) -> Iterator[Any]:
+            yield from [("a", "b"), ("b", "c"), ("c", "d"), ("d", "e")]
+            if isinstance(last, Exception):
+                raise last
+            yield last
+
+        cases: list[tuple[Any, type[Exception]]] = [
+            (("e", "f", -1), cg.InvalidWeightError),
+            (("e", ""), cg.InvalidNodeIdError),
+            (("e", 1), TypeError),
+            (("e",), TypeError),
+            (("e", "f", 1, 7), TypeError),
+            (("e", "f", 1, {"k": {1}}), TypeError),
+            (RuntimeError("the source failed"), RuntimeError),
+        ]
+        for multigraph in (False, True):
+            for last, error in cases:
+                with (
+                    self.subTest(multigraph=multigraph, last=last),
+                    mock.patch.object(_interop, "_CHUNK", 2),
+                    self.assertRaises(error),
+                ):
+                    cg.from_edges(rows(last), multigraph=multigraph)
+
+    def test_str_subclass_ids_keep_their_identity(self) -> None:
+        upper, lower = Folded("A"), Folded("a")
+        direct = cg.Graph()
+        direct.add_nodes([upper, lower])
+        self.assertEqual(direct.commit().nodes(), ["A", "a"])
+        self.assertEqual(cg.from_edges([], nodes=[upper, lower]).nodes(), ["A", "a"])
+        self.assertEqual(cg.from_edges([(upper, "z"), (lower, "z")]).nodes(), ["A", "a", "z"])
+        for directed in (True, False):
+            for first, second in (((upper, "z"), (lower, "z")), ((upper, "z"), ("z", lower))):
+                with self.subTest(directed=directed, second=second):
+                    s = cg.from_edges(
+                        [(*first, 1, {"cost": 10}), (*second, 2, {"cost": 20})], directed=directed, nodes=["A", "a"]
+                    )
+                    self.assertEqual(s.edge_attrs("A", "z"), {"cost": 10})
+                    self.assertEqual(s.edge_attrs(*second), {"cost": 20})
+                    self.assertEqual((s.weight("A", "z"), s.weight(*second)), (1, 2))
+        multi = cg.from_edges([(upper, "z", 1, {"cost": 10}), (lower, "z", 2, {"cost": 20})], multigraph=True)
+        self.assertEqual(
+            multi.parallel_edges(data=True), [("A", "z", "0", 1, {"cost": 10}), ("a", "z", "0", 2, {"cost": 20})]
+        )
 
 
 @unittest.skipUnless(nx is not None or REQUIRE_NETWORKX, "networkx is not installed")
@@ -98,6 +268,63 @@ class NetworkX(unittest.TestCase):
         with self.assertRaises(TypeError):
             cg.from_networkx(floats)
         self.assertEqual(cg.to_networkx(s, weight="w")["1"]["2"], {"w": 9})
+
+    def test_node_id_may_take_the_graph_node_type(self) -> None:
+        # Checked by mypy --strict too: a converter of the graph's own node type is accepted.
+        def name(node: int) -> str:
+            return f"n{node}"
+
+        g: nx.Graph[int] = nx.Graph()
+        g.add_edges_from([(1, 2), (2, 3)])
+        self.assertEqual(cg.from_networkx(g, node_id=name).nodes(), ["n1", "n2", "n3"])
+        self.assertEqual(cg.from_networkx(g, node_id=str).nodes(), ["1", "2", "3"])
+
+    def test_numpy_default_weights_are_converted_with_and_without_a_weight_attribute(self) -> None:
+        try:
+            import numpy as np
+        except ImportError:
+            if REQUIRE_NUMPY:
+                self.fail("numpy is required (CHRONOGRAPH_REQUIRE_NUMPY=1) but not installed")
+            self.skipTest("numpy is not installed")
+        # NumPy integers are accepted at run time (default_weight is typed int).
+        valid: list[tuple[Any, int]] = [(np.int64(7), 7), (np.uint64(2**64 - 1), 2**64 - 1), (np.uint8(0), 0)]
+        invalid: list[tuple[Any, type[Exception]]] = [
+            (np.int64(-1), cg.InvalidWeightError),
+            (np.bool_(True), TypeError),
+            (np.float64(7.0), TypeError),
+            (2**64, cg.LimitExceededError),
+            (True, TypeError),
+        ]
+        for kind in (nx.Graph, nx.MultiDiGraph):
+            g = kind()
+            g.add_edge("a", "b")
+            for weight in ("weight", None):
+                with self.subTest(kind=kind.__name__, weight=weight):
+                    for default, expected in valid:
+                        s = cg.from_networkx(g, weight=weight, default_weight=default)
+                        self.assertEqual(s.edges(), [("a", "b", expected)])
+                    for bad, error in invalid:
+                        with self.assertRaises(error):
+                            cg.from_networkx(g, weight=weight, default_weight=bad)
+                    # A default that no edge uses is not checked.
+                    unused: Any = np.int64(-1)
+                    self.assertEqual(cg.from_networkx(kind(), weight=weight, default_weight=unused).edge_count, 0)
+
+    def test_node_id_results_keep_their_identity(self) -> None:
+        labels: dict[Any, str] = {1: Folded("A"), 2: Folded("a"), 3: "b"}
+        for graph in (nx.Graph(), nx.MultiDiGraph()):
+            with self.subTest(graph=type(graph).__name__):
+                graph.add_edge(1, 3, weight=4, cost=10)
+                graph.add_edge(3, 2, weight=5, cost=20)
+                s = cg.from_networkx(graph, node_id=lambda n: labels[n], attributes=True)
+                self.assertEqual(s.nodes(), ["A", "a", "b"])
+                self.assertEqual((s.weight("A", "b"), s.weight("b", "a")), (4, 5))
+                if s.multigraph:
+                    self.assertEqual(s.parallel_edge("b", "a", "0"), (5, {"cost": 20}))
+                else:
+                    self.assertEqual((s.edge_attrs("A", "b"), s.edge_attrs("b", "a")), ({"cost": 10}, {"cost": 20}))
+        with self.assertRaises(cg.DuplicateNodeError):
+            cg.from_networkx(nx.path_graph(2), node_id=lambda n: Folded("a"))
 
     def test_algorithms_agree_with_networkx(self) -> None:
         for seed in range(6):

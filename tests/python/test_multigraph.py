@@ -8,7 +8,7 @@ import pickle
 import random
 import unittest
 from collections.abc import Callable
-from typing import Any
+from typing import Any, assert_type
 
 import chronograph as cg
 from chronograph import algorithms as alg
@@ -82,6 +82,27 @@ class AgainstNetworkX(unittest.TestCase):
                 self.assertEqual(paths.distances(), expected)
                 self.assertEqual(alg.single_source_dijkstra_path_length(s, "a"), expected)
 
+    def test_attributes_named_like_add_edge_parameters_round_trip(self) -> None:
+        for directed in (True, False):
+            for name in ("key", "self", "u_for_edge", "v_for_edge", "attr"):
+                with self.subTest(directed=directed, name=name):
+                    edges = [("x", "y", 2, {name: 3}), ("y", "x", 4, {name: 5})]
+                    s = cg.from_edges(edges, directed=directed, multigraph=True)
+                    back = cg.to_networkx(s)
+                    self.assertEqual(
+                        sorted((d[name], d["weight"]) for _, _, d in back.edges(data=True)), [(3, 2), (5, 4)]
+                    )
+                    again = cg.from_networkx(back, attributes=True)
+                    self.assertEqual(again.parallel_edges(data=True), s.parallel_edges(data=True))
+        # A weight attribute named "key" is independent of the edge keys too.
+        s = cg.from_edges([("x", "y", 2, {"a": 1})], multigraph=True)
+        back = cg.to_networkx(s, weight="key")
+        self.assertEqual(list(back.edges(keys=True, data=True)), [("x", "y", "0", {"a": 1, "key": 2})])
+        again = cg.from_networkx(back, weight="key", attributes=True)
+        self.assertEqual(again.parallel_edges(data=True), s.parallel_edges(data=True))
+        with self.assertRaises(cg.InvalidValueError):
+            cg.to_networkx(cg.from_edges([("x", "y", 2, {"key": 1})], multigraph=True), weight="key")
+
 
 class Basics(unittest.TestCase):
     def test_editing_and_errors(self) -> None:
@@ -135,8 +156,26 @@ class Basics(unittest.TestCase):
             simple.add_parallel_edge("a", "b")
         with self.assertRaises(cg.GraphKindError):
             _ = simple.commit().parallel_edge_count
+        # Both endpoints or neither: the stubs reject one alone too.
         with self.assertRaises(TypeError):
-            v2.parallel_edges("Tokyo")
+            v2.parallel_edges("Tokyo")  # type: ignore[call-overload]
+        with self.assertRaises(TypeError):
+            v2.parallel_edges(v="Tokyo", data=True)  # type: ignore[call-overload]
+        flag = bool(len(v2))
+        assert_type(v2.parallel_edges(), list[tuple[str, str, str, int]])
+        assert_type(v2.parallel_edges("Tokyo", "Osaka"), list[tuple[str, str, str, int]])
+        assert_type(v2.parallel_edges(data=True), list[tuple[str, str, str, int, dict[str, cg.AttrValue]]])
+        assert_type(
+            v2.parallel_edges("Tokyo", "Osaka", data=True), list[tuple[str, str, str, int, dict[str, cg.AttrValue]]]
+        )
+        assert_type(
+            v2.parallel_edges(data=flag),
+            list[tuple[str, str, str, int]] | list[tuple[str, str, str, int, dict[str, cg.AttrValue]]],
+        )
+        assert_type(
+            v2.parallel_edges("Tokyo", "Osaka", data=flag),
+            list[tuple[str, str, str, int]] | list[tuple[str, str, str, int, dict[str, cg.AttrValue]]],
+        )
 
     def test_merges_combine_parallel_edges(self) -> None:
         g = cg.Graph(multigraph=True)

@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import array
 import copy
 import os
 import pickle
 import tempfile
 import unittest
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import chronograph as cg
+
+if TYPE_CHECKING:
+    from typing_extensions import Buffer
 
 
 def sample(directed: bool = True) -> cg.Snapshot:
@@ -48,10 +53,34 @@ class Bytes(unittest.TestCase):
         self.assertEqual(g.commit("snapshot ✓").to_bytes(), sample().to_bytes())
 
     def test_bytes_like_inputs(self) -> None:
-        data = sample().to_bytes()
-        for view in (bytearray(data), memoryview(data)):
-            with self.subTest(kind=type(view).__name__):
-                self.assertEqual(cg.Snapshot.from_bytes(view).edges(), sample().edges())
+        g = sample().branch()
+        # A length that every element size below divides.
+        data = next(d for d in (g.commit("m" * i).to_bytes() for i in range(8)) if len(d) % 8 == 0)
+        damaged = bytearray(data)
+        damaged[len(data) // 2] ^= 1
+
+        def views(raw: bytes) -> list[Buffer]:
+            strided = memoryview(bytes(x for b in raw for x in (b, 0)))[::2]
+            return [
+                bytearray(raw),
+                memoryview(raw),
+                strided,
+                memoryview(raw).cast("b"),
+                memoryview(raw).cast("H"),
+                memoryview(raw).cast("q"),
+                array.array("b", raw),
+                array.array("d", raw),
+            ]
+
+        for view in views(data):
+            with self.subTest(kind=type(view).__name__, view=repr(view)[:40]):
+                self.assertEqual(cg.Snapshot.from_bytes(view).to_bytes(), data)
+        for view in views(bytes(damaged)):
+            with self.subTest(kind=type(view).__name__, damaged=True), self.assertRaises(cg.SnapshotFormatError):
+                cg.Snapshot.from_bytes(view)
+        for other in (5, [1, 2], "text", None):
+            with self.subTest(other=other), self.assertRaises(TypeError):
+                cg.Snapshot.from_bytes(other)  # type: ignore[arg-type]
 
     def test_corruption_is_detected(self) -> None:
         tagged = sample().branch()
@@ -87,6 +116,8 @@ class Pickling(unittest.TestCase):
     def test_immutable_objects_copy_to_themselves(self) -> None:
         s = sample(directed=False)
         objects: list[object] = [s, cg.sssp(s, "a"), cg.connectivity(s), cg.diff(s, s)]
+        objects += [cg.strong_components(sample()), cg.triangles(s), cg.core_numbers(s), cg.max_flow(s, "a", "b")]
+        objects += [cg.pagerank_index(s), cg.local_index(s, lambda snapshot, node: len(node))]
         for obj in objects:
             with self.subTest(kind=type(obj).__name__):
                 self.assertIs(copy.copy(obj), obj)

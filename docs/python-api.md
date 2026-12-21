@@ -31,17 +31,26 @@ assert (g.parent_id, g.uncommitted) == (base.version_id, False)
 | `add_node(id, attrs=None)`, `remove_node(id)` | Single node edits; `attrs` is an optional mapping of [attributes](#attributes) (removal drops incident edges and attributes). |
 | `add_edge(u, v, weight=1, attrs=None)`, `remove_edge(u, v)`, `set_weight(u, v, weight)` | Single edge edits. |
 | `add_nodes(ids)`, `remove_nodes(ids)` | Atomic batches of node IDs. |
-| `add_edges(triples)`, `set_weights(triples)` | Atomic batches of `(u, v, weight)`. |
-| `remove_edges(pairs)` | Atomic batch of `(u, v)`. |
-| `set_node_attr(id, key, value)`, `del_node_attr(id, key)`, `update_node_attrs(id, attrs)`, `set_node_attributes({id: attrs})`, `node_attrs(id)` | Node attributes: set one, remove one, set several of one node, atomic batch over many nodes, read. |
-| `set_edge_attr(u, v, key, value)`, `del_edge_attr(u, v, key)`, `update_edge_attrs(u, v, attrs)`, `set_edge_attributes({(u, v): attrs})`, `edge_attrs(u, v)` | The same for edges. |
-| `apply_diff(diff)` | Replays a change set with three-way conflict detection (see below). |
+| `add_edges(edges)`, `set_weights(edges)` | Atomic batches of `(u, v, weight)` triples. |
+| `remove_edges(edges)` | Atomic batch of `(u, v)` pairs. |
+| `set_node_attr(id, key, value)`, `del_node_attr(id, key)`, `update_node_attrs(id, attrs)`, `set_node_attributes(values)`, `node_attrs(id)` | Node attributes: set one, remove one, set several of one node, atomic batch over many nodes (`values` is `{id: attrs}`), read. |
+| `set_edge_attr(u, v, key, value)`, `del_edge_attr(u, v, key)`, `update_edge_attrs(u, v, attrs)`, `set_edge_attributes(values)`, `edge_attrs(u, v)` | The same for edges (`values` is `{(u, v): attrs}`). |
+| `apply_diff(changes)` | Replays a change set with three-way conflict detection (see below). |
 | `has_node(id)`, `has_edge(u, v)`, `weight(u, v)`, `len(g)`, `id in g` | Reads of the working state. |
-| `commit(message="", *, timestamp=None)` | Freezes the working state into a new `Snapshot` (also when nothing changed); `timestamp` is an optional `int` that must not be earlier than the parent's time ([time travel](#time-travel-timestamps-ancestor-and-as_of)). |
+| `commit(message="", *, timestamp=None)` | Freezes the working state into a new `Snapshot` (also when nothing changed); `timestamp` is an optional `int` in `-2**63..=2**63 - 1` that must not be earlier than the parent's time ([time travel](#time-travel-timestamps-ancestor-and-as_of)). |
 
 Batches consume the iterable first, validate everything and then apply all or nothing; the error
 raised is the first problem in input order. Pass very large imports in bounded chunks (for
-example 1,000,000 edges per call).
+example 1,000,000 edges per call). Arguments can be passed by keyword with the names above:
+
+```python
+batch = base.branch()
+batch.add_edges(edges=[("Fukuoka", "Tokyo", 12)])
+batch.set_weights(edges=[("Fukuoka", "Tokyo", 11)])
+batch.remove_edges(edges=[("Fukuoka", "Tokyo")])
+batch.apply_diff(changes=cg.Diff(added_nodes=["Kobe"]))
+assert batch.commit("batches").nodes() == ["Fukuoka", "Kobe", "Nagoya", "Osaka", "Tokyo"]
+```
 
 ## Reading versions: `Snapshot`
 
@@ -71,7 +80,7 @@ assert list(base) == base.nodes() and len(base) == 4 and base.weight("Tokyo", "O
 | `node_history(id)`, `edge_history(u, v)` | Every change of one node, `(version_id, was_present, is_present)`, or edge, `(version_id, old_weight, new_weight)` with `None` for absent, from the root to this version, oldest first. |
 | `node_attr_history(id, key)`, `edge_attr_history(u, v, key)` | Every change of one attribute, `(version_id, old, new)` with `None` for not set. |
 | `to_bytes()`, `Snapshot.from_bytes(data)` | Canonical serialization ([format](format.md)); loading starts a new lineage. |
-| `==`, `hash()` | Version identity (not content equality; compare `to_bytes()` for content). |
+| `==`, `hash()` | Version identity, not content equality. Compare contents with `diff_by_content(a, b).is_empty` (exact) or `content_digest()`; `to_bytes()` also encodes the commit message and timestamp. |
 
 ## Attributes
 
@@ -176,11 +185,15 @@ copy = cg.Snapshot.from_bytes(fast.to_bytes())       # same content, new lineage
 assert cg.diff_by_content(copy, fast).is_empty       # content diffs work across lineages
 assert copy.content_digest() == fast.content_digest() != slow.content_digest()
 assert slow.edge_history("Nagoya", "Osaka") == [(base.version_id, None, 2), (slow.version_id, 2, None)]
+relabeled = base.branch().commit("same graph, other message", timestamp=2)
+assert relabeled != base and relabeled.to_bytes() != base.to_bytes()     # another version, other bytes
+assert cg.diff_by_content(relabeled, base).is_empty                       # the same content
 ```
 
 `a.then(b, directed=...)` composes two change sets (`b` must start where `a` ends, otherwise
 `InvalidValueError`); `diff_by_content(old, new)` compares the contents of any two snapshots of
-the same graph kind, even across lineages, in `O(n + m)`.
+the same graph kind, even across lineages: it sorts their node IDs and merges the sorted node,
+edge and attribute lists, in `O(n log n + m)` plus the size of the attributes it compares.
 
 ## Merging: `merge`, `apply_diff`, `diff_since_common_ancestor`
 
@@ -216,7 +229,7 @@ or `edge` that the other side gave the attributes `keys`).
 
 ## Time travel: timestamps, `ancestor` and `as_of`
 
-Commits can carry caller-supplied timestamps (any `int` scale; Chronograph never reads a clock),
+Commits can carry caller-supplied timestamps (signed 64-bit `int`s on any scale; Chronograph never reads a clock),
 and any earlier version of a history can be rebuilt from the stored deltas as that very version:
 
 ```python
@@ -292,6 +305,20 @@ assert paths.tree() == {"Fukuoka": "Osaka", "Nagoya": "Tokyo", "Osaka": "Nagoya"
 `policy` is `"conservative"` (default: insertions and cost decreases are incremental, anything
 else rebuilds) or `"dynamic"` (removals and cost increases are repaired too).
 `shortest_path(snapshot, source, target)` answers a single pair without building an index.
+
+Distances after `at()` always equal a fresh build. When several paths have the same cost, an
+updated index may keep a different witness (`path_to`, `tree`) than a fresh build would choose:
+
+```python
+square = cg.from_edges([("s", "b"), ("b", "t"), ("s", "a")])
+second = square.branch()
+second.add_edge("a", "t")                            # a second route of the same cost
+tip = second.commit("second route")
+moved, fresh = cg.sssp(square, "s").at(tip), cg.sssp(tip, "s")
+assert moved.distances() == fresh.distances()
+for route in (moved.path_to("t"), fresh.path_to("t")):   # possibly different, both shortest
+    assert sum(tip.weight(u, v) for u, v in zip(route, route[1:])) == fresh.distance_to("t")
+```
 
 ## Connectivity and structure
 
@@ -371,10 +398,10 @@ assert (wider.mode, wider.value, wider.stats["reused_cut"]) == ("incremental", 5
 
 | Index | Graphs | Queries |
 |---|---|---|
-| `strong_components(s)` → `StrongComponents` | directed | `strongly_connected(u, v)`, `component_size(u)`, `reaches(u, v)`, `is_acyclic()`, `components()`, `component_count` |
-| `triangles(s)` → `Triangles` | undirected | `triangle_count`, `triangles(node)`, `clustering(node)`, `average_clustering()`, `transitivity()`, `node_triangles()` |
-| `core_numbers(s)` → `CoreNumbers` | undirected | `core_number(node)`, `degeneracy`, `k_core(k)`, `k_core_size(k)`, `core_numbers()` |
-| `max_flow(s, source, sink)` → `MaxFlow` | both | `value`, `source_side()` (minimal minimum cut), `on_source_side(node)`, `cut_edges()`, `source`, `sink` |
+| `strong_components(snapshot, *, policy="conservative")` → `StrongComponents` | directed | `strongly_connected(u, v)`, `component_size(u)`, `reaches(u, v)`, `is_acyclic()`, `components()`, `component_count` |
+| `triangles(snapshot, *, policy="conservative")` → `Triangles` | undirected | `triangle_count`, `triangles(node)`, `clustering(node)`, `average_clustering()`, `transitivity()`, `node_triangles()` |
+| `core_numbers(snapshot, *, policy="conservative")` → `CoreNumbers` | undirected | `core_number(node)`, `degeneracy`, `k_core(k)`, `k_core_size(k)`, `core_numbers()` |
+| `max_flow(snapshot, source, sink, *, policy="conservative")` → `MaxFlow` | both | `value`, `source_side()` (minimal minimum cut), `on_source_side(node)`, `cut_edges()`, `source`, `sink` |
 
 Insertions are incremental under both policies; with `policy="dynamic"` removals (and, for flows,
 capacity decreases) are repaired too. Weights are ignored except by `max_flow`, where they are
@@ -409,8 +436,8 @@ assert moved.value("e") == 2 and moved.stats["seeds"] == 3                # e, a
 
 | Function | Returns | Members |
 |---|---|---|
-| `pagerank_index(s, *, damping=0.85, tolerance=1e-6)` | `PageRankIndex` | `at(target)`, `score(node)`, `scores()`, `error_bound`, `damping`, `tolerance`, `mode`, `stats` (`touched_nodes`, `pushes`, `cleanup`), `version_id`, `snapshot` |
-| `local_index(s, function, *, radius=1)` | `LocalIndex` | `at(target)`, `value(node)`, `values()`, `radius`, `function`, `mode`, `stats` (`seeds`, `recomputed`, `removed`), `version_id`, `snapshot` |
+| `pagerank_index(snapshot, *, damping=0.85, tolerance=1e-6)` | `PageRankIndex` | `at(target)`, `score(node)`, `scores()`, `error_bound`, `damping`, `tolerance`, `mode`, `stats` (`touched_nodes`, `pushes`, `cleanup`), `version_id`, `snapshot` |
+| `local_index(snapshot, function, *, radius=1)` | `LocalIndex` | `at(target)`, `value(node)`, `values()`, `radius`, `function`, `mode`, `stats` (`seeds`, `recomputed`, `removed`), `version_id`, `snapshot` |
 
 Both move to any version of the lineage (ancestors and siblings included).
 
@@ -463,8 +490,14 @@ roads = cg.from_edges([("x", "y", 2, {"surface": "gravel"})])   # (u, v, weight,
 assert roads.edge_attrs("x", "y") == {"surface": "gravel"}
 ```
 
-With NetworkX installed, `cg.from_networkx(nx_graph, weight="weight", node_id=None,
-attributes=False)` and `cg.to_networkx(snapshot, weight="weight")` convert in both directions
+`from_edges` reads its input once and imports it as it reads, in chunks of at most 1,000,000
+items, so a generator can stream a large edge list with only one chunk staged at a time. Each
+`attrs` mapping is copied when its item is read, so a generator may reuse one mapping for every
+item.
+
+With NetworkX installed, `cg.from_networkx(graph, *, weight="weight", default_weight=1,
+node_id=None, attributes=False, message="")` and `cg.to_networkx(snapshot, *, weight="weight")`
+convert in both directions
 (integer weights; `MultiGraph` and `MultiDiGraph` become multigraphs with string keys;
 `node_id=str` converts non-string node labels).
 `attributes=True` copies the other node and edge attributes (NumPy values become built-in values,
@@ -595,7 +628,7 @@ matching built-in exception:
 | `ReplayConflictError` | `ValueError` | a commit that does not apply during `rebase` or `amend` (a `MergeConflictError`) | `.version_id`, `.conflicts` |
 | `NotConnectedError` | `ValueError` | an algorithm-library measure that needs a connected (strongly connected) graph | |
 | `ConvergenceError` | `RuntimeError` | an iteration of the algorithm library that misses its tolerance within `max_iter` | `.iterations` |
-| `LimitExceededError` | `OverflowError` | weight above `2**64 - 1`, attribute integer outside 64 bits, distance or size overflow, too many IDs | |
+| `LimitExceededError` | `OverflowError` | weight above `2**64 - 1`, attribute integer or timestamp outside 64 bits, an integer argument outside its native range (`k_core(k)`, `local_index(..., radius=...)`), distance or size overflow, too many IDs | |
 | `RepositoryError` | `OSError` | a path that is not a repository, a file-system failure, an unreachable `RemoteRepository` or a wrong token | |
 | `RepositoryLockedError` | `TimeoutError` | a ref lock held longer than `lock_timeout` (a `RepositoryError`) | |
 | `CommitNotFoundError`, `RefNotFoundError` | `KeyError` | a commit or ref the repository does not have | `.commit_id` / `.name` |
@@ -603,7 +636,11 @@ matching built-in exception:
 | `NotFastForwardError` | `ValueError` | `push`, `pull` or `clone_to` onto a diverged ref | `.name`, `.current`, `.new` |
 
 Wrong argument types (including unsupported attribute values and non-`str` attribute keys) raise
-the built-in `TypeError`. A failed call never changes anything.
+the built-in `TypeError`. Node IDs, attribute keys and values, messages and query text must be
+encodable as UTF-8: a `str` with a lone surrogate (as `errors="surrogateescape"` decoding
+produces) raises the built-in `UnicodeEncodeError`, in membership tests (`has_node`, `id in g`,
+`id in s`) too, while `in` returns `False` for anything that is not a `str`. A failed call never
+changes anything.
 
 ```python
 try:

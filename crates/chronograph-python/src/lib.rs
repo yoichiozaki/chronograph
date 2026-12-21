@@ -10,10 +10,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use chronograph_core as core;
 use pyo3::buffer::PyBuffer;
-use pyo3::exceptions::{PyRuntimeError, PyTypeError};
+use pyo3::exceptions::{PyOverflowError, PyRuntimeError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::sync::MutexExt;
-use pyo3::types::{PyBool, PyBytes, PyDict, PyInt, PyIterator, PyList, PyString, PyTuple};
+use pyo3::types::{
+    PyBool, PyBytes, PyDict, PyInt, PyIterator, PyList, PyMemoryView, PyString, PyTuple,
+};
 
 mod algorithms;
 mod attrs;
@@ -21,9 +23,7 @@ mod incremental;
 mod multi;
 mod repo;
 
-use attrs::{
-    Slot, Target, attrs_to_dict, check_key, extract_attrs, extract_nested, option_to_py, to_value,
-};
+use attrs::{Slot, Target, attrs_to_dict, check_key, extract_attrs, option_to_py, to_value};
 
 /// Exception classes of `chronograph._errors`, imported on first use.
 mod exc {
@@ -305,9 +305,13 @@ fn check_weight(obj: &Bound<'_, PyAny>) -> PyResult<u64> {
         )));
     }
     if obj.lt(0)? {
+        // The value itself only while it is small: formatting a huge int can fail (Python limits
+        // int-to-str conversions) and would not help.
+        let got = obj
+            .extract::<i64>()
+            .map_or_else(|_| "an int below -2**63".to_owned(), |w| w.to_string());
         return Err(exc::InvalidWeightError::new_err((format!(
-            "weight must be nonnegative, got {}",
-            obj.repr()?
+            "weight must be nonnegative, got {got}"
         ),)));
     }
     if obj.gt(u64::MAX)? {
@@ -316,6 +320,46 @@ fn check_weight(obj: &Bound<'_, PyAny>) -> PyResult<u64> {
         )));
     }
     obj.extract::<u64>()
+}
+
+/// Extracts the fixed-width integer argument ``name``: a value outside the type's ``range``
+/// raises LimitExceededError (an OverflowError; never truncated or wrapped), and other failures
+/// (wrong types) raise what the extraction raises, prefixed with the argument like PyO3 does.
+pub(crate) fn int_arg<'py, T>(obj: &Bound<'py, PyAny>, name: &str, range: &str) -> PyResult<T>
+where
+    T: for<'a> FromPyObject<'a, 'py, Error = PyErr>,
+{
+    int_value(obj, name, range).map_err(|e| {
+        let py = obj.py();
+        if e.get_type(py).is(py.get_type::<PyTypeError>()) {
+            PyTypeError::new_err(format!("argument '{name}': {}", e.value(py)))
+        } else {
+            e
+        }
+    })
+}
+
+/// Like ``int_arg`` without the prefix (for ``FromPyObject`` implementations, whose errors PyO3
+/// prefixes itself).
+pub(crate) fn int_value<'py, T>(obj: &Bound<'py, PyAny>, name: &str, range: &str) -> PyResult<T>
+where
+    T: for<'a> FromPyObject<'a, 'py, Error = PyErr>,
+{
+    obj.extract::<T>().map_err(|e| {
+        if e.is_instance_of::<PyOverflowError>(obj.py()) {
+            exc::LimitExceededError::new_err((format!("{name} must be in {range}"),))
+        } else {
+            e
+        }
+    })
+}
+
+/// The range of a commit timestamp (``int_arg``).
+const TIMESTAMP_RANGE: &str = "-2**63..=2**63 - 1";
+
+fn timestamp_arg(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<i64>> {
+    obj.map(|t| int_arg::<i64>(t, "timestamp", TIMESTAMP_RANGE))
+        .transpose()
 }
 
 fn check_id(obj: &Bound<'_, PyAny>, what: &str) -> PyResult<String> {
@@ -460,6 +504,123 @@ impl PyGraph {
         let graph: &mut core::Graph = &mut guard;
         py.detach(move || f(graph)).py()
     }
+
+    /// Applies the batch edit `op` to `items`, converted from Python by `convert_items` or a
+    /// similar loop. When converting stopped at `failure` (a conversion error or an exception of
+    /// the iterable), the first problem in input order is reported: an error of the items
+    /// before it, if any, otherwise `failure`; nothing changes either way. The earlier items are
+    /// checked by running `op` on them followed by `sentinel`, an item naming the empty ID, so
+    /// that the atomic batch always fails (with `NodeNotFound("")` at the latest) and changes
+    /// nothing. `names_empty` tells whether an item names the empty ID where `op` resolves
+    /// nodes (such an item fails like the sentinel). Graph-kind errors, which do not belong to
+    /// any item, do not take precedence over `failure`.
+    fn batch<T: Send>(
+        &self,
+        py: Python<'_>,
+        (mut items, failure): (Vec<T>, Option<PyErr>),
+        sentinel: T,
+        names_empty: impl Fn(&T) -> bool,
+        op: impl FnOnce(&mut core::Graph, Vec<T>) -> core::Result<()> + Send,
+    ) -> PyResult<()> {
+        let Some(failure) = failure else {
+            return self.detached(py, move |g| op(g, items));
+        };
+        if items.is_empty() {
+            return Err(failure);
+        }
+        let named_empty = items.iter().any(names_empty);
+        items.push(sentinel);
+        let mut guard = self.lock(py)?;
+        let graph: &mut core::Graph = &mut guard;
+        if graph.has_node("") {
+            // Cannot happen (empty IDs are rejected everywhere), but then the sentinel could
+            // succeed.
+            return Err(failure);
+        }
+        match py.detach(move || op(graph, items)) {
+            Err(core::Error::NodeNotFound(id)) if id.is_empty() && !named_empty => Err(failure),
+            Err(core::Error::RequiresSimpleGraph | core::Error::RequiresMultigraph) | Ok(()) => {
+                Err(failure)
+            }
+            Err(e) => Err(to_py_err(e)),
+        }
+    }
+}
+
+/// Converts the items of an iterable in input order until the first failure (of a conversion
+/// or of the iterable itself): the converted items and that failure (see `PyGraph::batch`).
+/// TypeError if `items` is not iterable.
+fn convert_items<T>(
+    items: &Bound<'_, PyAny>,
+    mut convert: impl FnMut(&Bound<'_, PyAny>) -> PyResult<T>,
+) -> PyResult<(Vec<T>, Option<PyErr>)> {
+    let mut out = Vec::new();
+    for item in items.try_iter()? {
+        match item.and_then(|item| convert(&item)) {
+            Ok(x) => out.push(x),
+            Err(e) => return Ok((out, Some(e))),
+        }
+    }
+    Ok((out, None))
+}
+
+/// Node attribute items `(node, key, value)` from ``{node: {key: value}}``, in input order, until
+/// the first conversion failure (see `PyGraph::batch`).
+fn node_attr_items(values: &Bound<'_, PyAny>) -> PyResult<(Vec<NodeAttrItem>, Option<PyErr>)> {
+    let mut out = Vec::new();
+    for entry in attrs::mapping_items(values)?.iter() {
+        let converted = (|| {
+            let (node, attrs) = entry.extract::<(Bound<'_, PyAny>, Bound<'_, PyAny>)>()?;
+            let node = check_id(&node, "node id")?;
+            let mut items = Vec::new();
+            let result = attrs::extract_attrs_into(&attrs, &mut items);
+            out.extend(items.into_iter().map(|(k, v)| (node.clone(), k, v)));
+            result
+        })();
+        if let Err(e) = converted {
+            return Ok((out, Some(e)));
+        }
+    }
+    Ok((out, None))
+}
+
+/// Edge attribute items `(u, v, key, value)` from ``{(u, v): {key: value}}`` (see
+/// `node_attr_items`).
+fn edge_attr_items(values: &Bound<'_, PyAny>) -> PyResult<(Vec<EdgeAttrItem>, Option<PyErr>)> {
+    let mut out = Vec::new();
+    for entry in attrs::mapping_items(values)?.iter() {
+        let converted = (|| {
+            let (edge, attrs) = entry.extract::<(Bound<'_, PyAny>, Bound<'_, PyAny>)>()?;
+            let (u, v) = extract_pair(&edge)?;
+            let mut items = Vec::new();
+            let result = attrs::extract_attrs_into(&attrs, &mut items);
+            out.extend(items.into_iter().map(|(k, x)| (u.clone(), v.clone(), k, x)));
+            result
+        })();
+        if let Err(e) = converted {
+            return Ok((out, Some(e)));
+        }
+    }
+    Ok((out, None))
+}
+
+/// A node attribute item of a batch: `(node, key, value)`.
+type NodeAttrItem = (String, String, core::Value);
+/// An edge attribute item of a batch: `(u, v, key, value)`.
+type EdgeAttrItem = (String, String, String, core::Value);
+
+/// The sentinel of attribute batches (see `PyGraph::batch`).
+fn node_attr_sentinel() -> NodeAttrItem {
+    (String::new(), String::new(), core::Value::Int(0))
+}
+
+fn edge_attr_sentinel() -> EdgeAttrItem {
+    (
+        String::new(),
+        String::new(),
+        String::new(),
+        core::Value::Int(0),
+    )
 }
 
 #[pymethods]
@@ -684,54 +845,67 @@ impl PyGraph {
     /// call. Any error, including one raised by the iterable itself, leaves the graph unchanged;
     /// the reported error is the first one in input order.
     fn add_nodes(&self, py: Python<'_>, ids: &Bound<'_, PyAny>) -> PyResult<()> {
-        let mut batch = Vec::new();
-        for item in ids.try_iter()? {
-            batch.push(check_id(&item?, "node id")?);
-        }
-        self.detached(py, move |g| g.add_nodes(batch))
+        let (batch, failure) = convert_items(ids, |item| check_id(item, "node id"))?;
+        let Some(failure) = failure else {
+            return self.detached(py, move |g| g.add_nodes(batch));
+        };
+        // The IDs before the failure come first in input order.
+        self.detached(py, move |g| {
+            let mut seen = std::collections::HashSet::with_capacity(batch.len());
+            for id in &batch {
+                if id.is_empty() {
+                    return Err(core::Error::EmptyNodeId);
+                }
+                if !seen.insert(id.as_str()) {
+                    return Err(core::Error::DuplicateNode(id.clone()));
+                }
+                if g.has_node(id) {
+                    return Err(core::Error::NodeExists(id.clone()));
+                }
+            }
+            Ok(())
+        })?;
+        Err(failure)
     }
 
     /// Adds edges from an iterable of ``(u, v, weight)`` triples atomically (same rules as
     /// ``add_nodes``; for undirected graphs duplicates in either orientation are rejected).
     /// For very large imports pass bounded chunks, for example 1,000,000 edges per call.
     fn add_edges(&self, py: Python<'_>, edges: &Bound<'_, PyAny>) -> PyResult<()> {
-        let mut batch = Vec::new();
-        for item in edges.try_iter()? {
-            batch.push(extract_triple(&item?)?);
-        }
-        self.detached(py, move |g| g.add_edges(batch))
+        let converted = convert_items(edges, extract_triple)?;
+        let sentinel = (String::new(), String::new(), 0);
+        let empty = |(u, v, _): &(String, String, u64)| u.is_empty() || v.is_empty();
+        self.batch(py, converted, sentinel, empty, |g, b| g.add_edges(b))
     }
 
     /// Removes nodes (and all their incident edges) atomically: every ID must exist and appear
     /// once, otherwise nothing changes and the first error in input order is raised
     /// (NodeNotFoundError, DuplicateNodeError).
     fn remove_nodes(&self, py: Python<'_>, ids: &Bound<'_, PyAny>) -> PyResult<()> {
-        let mut batch = Vec::new();
-        for item in ids.try_iter()? {
-            batch.push(check_id(&item?, "node id")?);
-        }
-        self.detached(py, move |g| g.remove_nodes(batch))
+        let converted = convert_items(ids, |item| check_id(item, "node id"))?;
+        let empty = |id: &String| id.is_empty();
+        self.batch(py, converted, String::new(), empty, |g, b| {
+            g.remove_nodes(b)
+        })
     }
 
     /// Removes edges given as ``(u, v)`` pairs atomically: every edge must exist and appear once
     /// (in either orientation if undirected), otherwise nothing changes and the first error in
     /// input order is raised (NodeNotFoundError, EdgeNotFoundError, DuplicateEdgeError).
     fn remove_edges(&self, py: Python<'_>, edges: &Bound<'_, PyAny>) -> PyResult<()> {
-        let mut batch = Vec::new();
-        for item in edges.try_iter()? {
-            batch.push(extract_pair(&item?)?);
-        }
-        self.detached(py, move |g| g.remove_edges(batch))
+        let converted = convert_items(edges, extract_pair)?;
+        let sentinel = (String::new(), String::new());
+        let empty = |(u, v): &(String, String)| u.is_empty() || v.is_empty();
+        self.batch(py, converted, sentinel, empty, |g, b| g.remove_edges(b))
     }
 
     /// Changes the weights of existing edges given as ``(u, v, weight)`` triples atomically
     /// (same rules as ``remove_edges``).
     fn set_weights(&self, py: Python<'_>, edges: &Bound<'_, PyAny>) -> PyResult<()> {
-        let mut batch = Vec::new();
-        for item in edges.try_iter()? {
-            batch.push(extract_triple(&item?)?);
-        }
-        self.detached(py, move |g| g.set_weights(batch))
+        let converted = convert_items(edges, extract_triple)?;
+        let sentinel = (String::new(), String::new(), 0);
+        let empty = |(u, v, _): &(String, String, u64)| u.is_empty() || v.is_empty();
+        self.batch(py, converted, sentinel, empty, |g, b| g.set_weights(b))
     }
 
     /// Applies a change set (a Diff, for example ``diff(a, b)``) with three-way semantics: per
@@ -802,20 +976,22 @@ impl PyGraph {
         attrs: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
         let id = check_id(id, "node id")?;
-        let attrs = extract_attrs(attrs)?;
-        self.detached(py, move |g| {
-            g.set_node_attrs(attrs.into_iter().map(|(k, v)| (id.as_str(), k, v)))
+        let mut items = Vec::new();
+        let failure = attrs::extract_attrs_into(attrs, &mut items).err();
+        let batch: Vec<NodeAttrItem> = items.into_iter().map(|(k, v)| (id.clone(), k, v)).collect();
+        let empty = |(n, _, _): &NodeAttrItem| n.is_empty();
+        self.batch(py, (batch, failure), node_attr_sentinel(), empty, |g, b| {
+            g.set_node_attrs(b)
         })
     }
 
     /// Sets attributes of many nodes from ``{node: {key: value}}``, atomically.
     fn set_node_attributes(&self, py: Python<'_>, values: &Bound<'_, PyAny>) -> PyResult<()> {
-        let mut batch = Vec::new();
-        for (node, attrs) in extract_nested(values)? {
-            let node = check_id(&node, "node id")?;
-            batch.extend(attrs.into_iter().map(|(k, v)| (node.clone(), k, v)));
-        }
-        self.detached(py, move |g| g.set_node_attrs(batch))
+        let converted = node_attr_items(values)?;
+        let empty = |(n, _, _): &NodeAttrItem| n.is_empty();
+        self.batch(py, converted, node_attr_sentinel(), empty, |g, b| {
+            g.set_node_attrs(b)
+        })
     }
 
     /// Attributes of node ``id`` in the working state, as a new dict.
@@ -839,7 +1015,7 @@ impl PyGraph {
         key: &Bound<'_, PyAny>,
         value: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
-        let (u, v, key) = (check_id(u, "u")?, check_id(v, "v")?, multi::key(key)?);
+        let (u, v, key) = (check_id(u, "u")?, check_id(v, "v")?, check_key(key)?);
         let value = to_value(value, 0)?;
         self.lock(py)?.set_edge_attr(&u, &v, &key, value).py()
     }
@@ -852,7 +1028,7 @@ impl PyGraph {
         v: &Bound<'_, PyAny>,
         key: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
-        let (u, v, key) = (check_id(u, "u")?, check_id(v, "v")?, multi::key(key)?);
+        let (u, v, key) = (check_id(u, "u")?, check_id(v, "v")?, check_key(key)?);
         self.lock(py)?.remove_edge_attr(&u, &v, &key).py()
     }
 
@@ -865,24 +1041,25 @@ impl PyGraph {
         attrs: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
         let (u, v) = (check_id(u, "u")?, check_id(v, "v")?);
-        let attrs = extract_attrs(attrs)?;
-        self.detached(py, move |g| {
-            g.set_edge_attrs(
-                attrs
-                    .into_iter()
-                    .map(|(k, x)| (u.as_str(), v.as_str(), k, x)),
-            )
+        let mut items = Vec::new();
+        let failure = attrs::extract_attrs_into(attrs, &mut items).err();
+        let batch: Vec<EdgeAttrItem> = items
+            .into_iter()
+            .map(|(k, x)| (u.clone(), v.clone(), k, x))
+            .collect();
+        let empty = |(u, v, _, _): &EdgeAttrItem| u.is_empty() || v.is_empty();
+        self.batch(py, (batch, failure), edge_attr_sentinel(), empty, |g, b| {
+            g.set_edge_attrs(b)
         })
     }
 
     /// Sets attributes of many edges from ``{(u, v): {key: value}}``, atomically.
     fn set_edge_attributes(&self, py: Python<'_>, values: &Bound<'_, PyAny>) -> PyResult<()> {
-        let mut batch = Vec::new();
-        for (edge, attrs) in extract_nested(values)? {
-            let (u, v) = extract_pair(&edge)?;
-            batch.extend(attrs.into_iter().map(|(k, x)| (u.clone(), v.clone(), k, x)));
-        }
-        self.detached(py, move |g| g.set_edge_attrs(batch))
+        let converted = edge_attr_items(values)?;
+        let empty = |(u, v, _, _): &EdgeAttrItem| u.is_empty() || v.is_empty();
+        self.batch(py, converted, edge_attr_sentinel(), empty, |g, b| {
+            g.set_edge_attrs(b)
+        })
     }
 
     /// Attributes of edge (u, v) in the working state, as a new dict.
@@ -898,16 +1075,18 @@ impl PyGraph {
     }
 
     /// Freezes the working state into a new immutable Snapshot (even if nothing changed).
-    /// ``timestamp`` is an optional int on any scale (for example Unix milliseconds; Chronograph
-    /// never reads a clock) that must not be earlier than the parent's time (InvalidValueError,
-    /// and nothing changes); see ``Snapshot.as_of``.
+    /// ``timestamp`` is an optional int in ``-2**63..=2**63 - 1`` on any scale (for example Unix
+    /// milliseconds; Chronograph never reads a clock) that must not be earlier than the parent's
+    /// time (InvalidValueError; LimitExceededError outside the range; nothing changes either
+    /// way); see ``Snapshot.as_of``.
     #[pyo3(signature = (message = "", *, timestamp = None))]
     fn commit(
         &self,
         py: Python<'_>,
         message: &str,
-        timestamp: Option<i64>,
+        timestamp: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<PySnapshot> {
+        let timestamp = timestamp_arg(timestamp)?;
         let mut graph = self.lock(py)?;
         let inner = match timestamp {
             None => graph.commit(message),
@@ -1072,10 +1251,13 @@ impl PySnapshot {
     /// The newest version of this history whose time is at most ``timestamp``, or None if every
     /// version is later. A commit's time is its timestamp or, without one, that of its nearest
     /// timestamped ancestor; versions with no timestamp on their history count as earliest.
-    fn as_of(&self, py: Python<'_>, timestamp: i64) -> Option<PySnapshot> {
+    /// LimitExceededError for a ``timestamp`` outside ``-2**63..=2**63 - 1``.
+    fn as_of(&self, py: Python<'_>, timestamp: &Bound<'_, PyAny>) -> PyResult<Option<PySnapshot>> {
+        let timestamp = int_arg::<i64>(timestamp, "timestamp", TIMESTAMP_RANGE)?;
         let snap = self.inner.clone();
-        py.detach(move || snap.as_of(timestamp))
-            .map(|inner| PySnapshot { inner })
+        Ok(py
+            .detach(move || snap.as_of(timestamp))
+            .map(|inner| PySnapshot { inner }))
     }
 
     /// The commits from the root to this version as (version_id, timestamp, message), oldest
@@ -1382,11 +1564,13 @@ impl PySnapshot {
         self.inner.node_count()
     }
 
-    fn __contains__(&self, id: &Bound<'_, PyAny>) -> bool {
-        id.cast::<PyString>()
-            .ok()
-            .and_then(|s| s.to_str().ok().map(|s| self.inner.has_node(s)))
-            .unwrap_or(false)
+    // False for anything but a `str`; a `str` that cannot be encoded as UTF-8 (a lone
+    // surrogate) raises UnicodeEncodeError, like `has_node` and the workspace's membership.
+    fn __contains__(&self, id: &Bound<'_, PyAny>) -> PyResult<bool> {
+        let Ok(id) = id.cast::<PyString>() else {
+            return Ok(false);
+        };
+        Ok(self.inner.has_node(id.to_str()?))
     }
 
     fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
@@ -1445,20 +1629,32 @@ impl PySnapshot {
 }
 
 fn snapshot_from_bytes(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<PySnapshot> {
-    let bytes = match data.cast::<PyBytes>() {
-        Ok(b) => b.as_bytes().to_vec(),
-        Err(_) => match PyBuffer::<u8>::get(data) {
-            Ok(buffer) => buffer.to_vec(py)?,
-            Err(_) => {
-                return Err(PyTypeError::new_err(format!(
-                    "data must be a bytes-like object, not {}",
-                    type_name(data)
-                )));
-            }
-        },
-    };
+    let bytes = buffer_bytes(py, data)?;
     let inner = py.detach(move || core::Snapshot::from_bytes(&bytes)).py()?;
     Ok(PySnapshot { inner })
+}
+
+/// A copy of the bytes of any bytes-like object (any object with the buffer protocol, whatever
+/// its element format and shape, read in C order). TypeError for other objects.
+fn buffer_bytes(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
+    if let Ok(b) = data.cast::<PyBytes>() {
+        return Ok(b.as_bytes().to_vec());
+    }
+    if let Ok(buffer) = PyBuffer::<u8>::get(data) {
+        return buffer.to_vec(py);
+    }
+    // Signed bytes, wider elements or other formats: the raw bytes of the elements.
+    match PyMemoryView::from(data) {
+        Ok(view) => Ok(view
+            .call_method0("tobytes")?
+            .cast_into::<PyBytes>()?
+            .as_bytes()
+            .to_vec()),
+        Err(_) => Err(PyTypeError::new_err(format!(
+            "data must be a bytes-like object, not {}",
+            type_name(data)
+        ))),
+    }
 }
 
 /// Pickle support for Snapshot (``Snapshot.from_bytes``).
@@ -1768,7 +1964,17 @@ impl PyComponents {
 /// constructed directly keeps the given order.
 #[pyclass(name = "Diff", module = "chronograph", frozen)]
 struct PyDiff {
-    inner: core::GraphDiff,
+    /// Shared, so that native work on a change set (replay, composition, inversion) can take a
+    /// handle in O(1) and run with the interpreter detached.
+    inner: Arc<core::GraphDiff>,
+}
+
+impl From<core::GraphDiff> for PyDiff {
+    fn from(inner: core::GraphDiff) -> Self {
+        PyDiff {
+            inner: Arc::new(inner),
+        }
+    }
 }
 
 /// The seven lists of a Diff, in constructor order (pickling).
@@ -1859,6 +2065,43 @@ fn extract_edge_attr_changes(
     Ok(out)
 }
 
+/// Converts an attribute value to Python (`attrs::value_to_py`, or `attrs::value_to_pickle`).
+type ValueToPy<'py> = fn(Python<'py>, &core::Value) -> PyResult<Bound<'py, PyAny>>;
+
+impl PyDiff {
+    fn node_attr_list<'py>(
+        &self,
+        py: Python<'py>,
+        value: ValueToPy<'py>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let slot = |v: &Option<core::Value>| match v {
+            Some(v) => value(py, v),
+            None => Ok(py.None().into_bound(py)),
+        };
+        let out = PyList::empty(py);
+        for (node, key, old, new) in &self.inner.node_attr_changes {
+            out.append((&**node, &**key, slot(old)?, slot(new)?))?;
+        }
+        Ok(out)
+    }
+
+    fn edge_attr_list<'py>(
+        &self,
+        py: Python<'py>,
+        value: ValueToPy<'py>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let slot = |v: &Option<core::Value>| match v {
+            Some(v) => value(py, v),
+            None => Ok(py.None().into_bound(py)),
+        };
+        let out = PyList::empty(py);
+        for (u, v, key, old, new) in &self.inner.edge_attr_changes {
+            out.append((&**u, &**v, &**key, slot(old)?, slot(new)?))?;
+        }
+        Ok(out)
+    }
+}
+
 #[pymethods]
 impl PyDiff {
     /// A change set from explicit lists: node IDs, ``(u, v, weight)`` triples,
@@ -1896,17 +2139,15 @@ impl PyDiff {
                 ));
             }
         }
-        Ok(PyDiff {
-            inner: core::GraphDiff {
-                added_nodes: extract_names(added_nodes)?,
-                removed_nodes: extract_names(removed_nodes)?,
-                added_edges: extract_weighted(added_edges)?,
-                removed_edges: extract_weighted(removed_edges)?,
-                weight_changes: changes,
-                node_attr_changes: extract_node_attr_changes(node_attr_changes)?,
-                edge_attr_changes: extract_edge_attr_changes(edge_attr_changes)?,
-            },
-        })
+        Ok(PyDiff::from(core::GraphDiff {
+            added_nodes: extract_names(added_nodes)?,
+            removed_nodes: extract_names(removed_nodes)?,
+            added_edges: extract_weighted(added_edges)?,
+            removed_edges: extract_weighted(removed_edges)?,
+            weight_changes: changes,
+            node_attr_changes: extract_node_attr_changes(node_attr_changes)?,
+            edge_attr_changes: extract_edge_attr_changes(edge_attr_changes)?,
+        }))
     }
 
     fn __reduce__<'py>(slf: &Bound<'py, Self>) -> PyResult<(Bound<'py, PyAny>, DiffLists<'py>)> {
@@ -1920,8 +2161,8 @@ impl PyDiff {
                 me.added_edges(py)?,
                 me.removed_edges(py)?,
                 me.weight_changes(py)?,
-                me.node_attr_changes(py)?,
-                me.edge_attr_changes(py)?,
+                me.node_attr_list(py, attrs::value_to_pickle)?,
+                me.edge_attr_list(py, attrs::value_to_pickle)?,
             ),
         ))
     }
@@ -1966,33 +2207,14 @@ impl PyDiff {
     /// of added or removed nodes are listed too).
     #[getter]
     fn node_attr_changes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        let out = PyList::empty(py);
-        for (node, key, old, new) in &self.inner.node_attr_changes {
-            out.append((
-                &**node,
-                &**key,
-                option_to_py(py, old)?,
-                option_to_py(py, new)?,
-            ))?;
-        }
-        Ok(out)
+        self.node_attr_list(py, attrs::value_to_py)
     }
 
     /// (u, v, key, old, new) for edge attributes that differ; None means not set (attributes
     /// of added or removed edges are listed too).
     #[getter]
     fn edge_attr_changes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        let out = PyList::empty(py);
-        for (u, v, key, old, new) in &self.inner.edge_attr_changes {
-            out.append((
-                &**u,
-                &**v,
-                &**key,
-                option_to_py(py, old)?,
-                option_to_py(py, new)?,
-            ))?;
-        }
-        Ok(out)
+        self.edge_attr_list(py, attrs::value_to_py)
     }
 
     /// Whether both snapshots have identical logical content.
@@ -2002,10 +2224,9 @@ impl PyDiff {
     }
 
     /// The change set that undoes this one (``diff(new, old)`` for ``diff(old, new)``).
-    fn inverse(&self) -> PyDiff {
-        PyDiff {
-            inner: self.inner.inverse(),
-        }
+    fn inverse(&self, py: Python<'_>) -> PyDiff {
+        let d = self.inner.clone();
+        PyDiff::from(py.detach(move || d.inverse()))
     }
 
     /// The net change of applying this change set and then ``other``, sorted like diff()
@@ -2013,10 +2234,10 @@ impl PyDiff {
     /// undirected graphs (u, v) and (v, u) are one edge). InvalidValueError if ``other`` does not
     /// start where this one ends, or if a change set lists a key twice.
     #[pyo3(signature = (other, *, directed))]
-    fn then(&self, other: PyRef<'_, PyDiff>, directed: bool) -> PyResult<PyDiff> {
-        Ok(PyDiff {
-            inner: self.inner.then(&other.inner, directed).py()?,
-        })
+    fn then(&self, py: Python<'_>, other: PyRef<'_, PyDiff>, directed: bool) -> PyResult<PyDiff> {
+        let (a, b) = (self.inner.clone(), other.inner.clone());
+        let inner = py.detach(move || a.then(&b, directed)).py()?;
+        Ok(PyDiff::from(inner))
     }
 
     fn __len__(&self) -> usize {
@@ -2024,9 +2245,10 @@ impl PyDiff {
     }
 
     fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
-        other
-            .cast::<PyDiff>()
-            .is_ok_and(|o| o.get().inner == self.inner)
+        other.cast::<PyDiff>().is_ok_and(|o| {
+            let other = &o.get().inner;
+            Arc::ptr_eq(other, &self.inner) || other == &self.inner
+        })
     }
 
     fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
@@ -2062,7 +2284,7 @@ fn diff(
 ) -> PyResult<PyDiff> {
     let (a, b) = (old.inner.clone(), new.inner.clone());
     let inner = py.detach(move || core::diff(&a, &b)).py()?;
-    Ok(PyDiff { inner })
+    Ok(PyDiff::from(inner))
 }
 
 /// Net changes made on ``theirs`` since its lowest common ancestor with ``ours``: the change set a
@@ -2077,7 +2299,7 @@ fn diff_since_common_ancestor(
     let inner = py
         .detach(move || core::diff_since_common_ancestor(&a, &b))
         .py()?;
-    Ok(PyDiff { inner })
+    Ok(PyDiff::from(inner))
 }
 
 /// Three-way merge: a new snapshot whose only parent is ``ours`` and which also contains the
@@ -2085,7 +2307,7 @@ fn diff_since_common_ancestor(
 /// on one side takes that side's value; identical changes agree; different changes on both sides,
 /// or a combination that is not a valid graph, raise MergeConflictError (with ``.conflicts``).
 /// LineageError for unrelated lineages. ``timestamp`` is the merge commit's optional
-/// timestamp (not earlier than the time of ``ours``).
+/// timestamp in ``-2**63..=2**63 - 1`` (not earlier than the time of ``ours``).
 #[pyfunction]
 #[pyo3(signature = (ours, theirs, message = "", *, timestamp = None))]
 fn merge(
@@ -2093,8 +2315,9 @@ fn merge(
     ours: PyRef<'_, PySnapshot>,
     theirs: PyRef<'_, PySnapshot>,
     message: &str,
-    timestamp: Option<i64>,
+    timestamp: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PySnapshot> {
+    let timestamp = timestamp_arg(timestamp)?;
     let (a, b, message) = (
         ours.inner.clone(),
         theirs.inner.clone(),
@@ -2370,7 +2593,7 @@ fn diff_by_content(
 ) -> PyResult<PyDiff> {
     let (a, b) = (old.inner.clone(), new.inner.clone());
     let inner = py.detach(move || core::diff_by_content(&a, &b)).py()?;
-    Ok(PyDiff { inner })
+    Ok(PyDiff::from(inner))
 }
 
 /// Edges whose removal disconnects their component, as (u, v) with u <= v, sorted. Self-loops
@@ -2813,14 +3036,17 @@ impl PyCoreNumbers {
         self.inner.core_number(&check_id(node, "node")?).py()
     }
 
-    /// Nodes of the k-core (core number at least k), sorted by ID.
-    fn k_core<'py>(&self, py: Python<'py>, k: u32) -> PyResult<Bound<'py, PyList>> {
+    /// Nodes of the k-core (core number at least k), sorted by ID. LimitExceededError for a ``k``
+    /// outside ``0..=2**32 - 1``.
+    fn k_core<'py>(&self, py: Python<'py>, k: &Bound<'_, PyAny>) -> PyResult<Bound<'py, PyList>> {
+        let k = int_arg::<u32>(k, "k", "0..=2**32 - 1")?;
         names_to_list(py, &self.inner.k_core(k))
     }
 
-    /// Number of nodes in the k-core.
-    fn k_core_size(&self, k: u32) -> usize {
-        self.inner.k_core_size(k)
+    /// Number of nodes in the k-core (``k`` as for ``k_core``).
+    fn k_core_size(&self, k: &Bound<'_, PyAny>) -> PyResult<usize> {
+        let k = int_arg::<u32>(k, "k", "0..=2**32 - 1")?;
+        Ok(self.inner.k_core_size(k))
     }
 
     /// {node: core number} for every node.
@@ -3038,8 +3264,10 @@ fn max_flow(
 /// numbers, maximum flow). Import ``chronograph`` instead.
 ///
 /// The module runs without the GIL on free-threaded CPython: snapshots, indexes and diffs are
-/// immutable, the core types are `Send + Sync`, and a `Graph` shared between threads is guarded
-/// by PyO3's borrow checking (a conflicting concurrent call raises instead of racing).
+/// immutable, the core types are `Send + Sync`, and calls on a `Graph` shared between threads
+/// are serialized by an internal lock: a call waits (with the interpreter detached) until the
+/// call in progress finishes, and each call is atomic; contention never raises. Only a Graph
+/// whose earlier operation panicked refuses further calls, with RuntimeError.
 #[pymodule(gil_used = false)]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", core::VERSION)?;
@@ -3081,6 +3309,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(topological_sort, m)?)?;
     m.add_function(wrap_pyfunction!(minimum_spanning_forest, m)?)?;
     m.add_function(wrap_pyfunction!(_snapshot_from_bytes, m)?)?;
+    m.add_function(wrap_pyfunction!(attrs::_float_from_bits, m)?)?;
     m.add_function(wrap_pyfunction!(diff_by_content, m)?)?;
     m.add_function(wrap_pyfunction!(bridges, m)?)?;
     m.add_function(wrap_pyfunction!(articulation_points, m)?)?;
