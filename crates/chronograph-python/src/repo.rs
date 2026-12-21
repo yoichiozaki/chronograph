@@ -102,8 +102,10 @@ impl PyCommitInfo {
 /// ``Repository(path)`` opens an existing repository (RepositoryError if ``path`` is not one);
 /// ``Repository.init(path)`` creates one. ``lock_timeout`` (seconds) bounds how long a ref
 /// update waits for another writer (RepositoryLockedError). A handle remembers the versions it
-/// stored or loaded, so versions it loads share lineages with them and can be diffed, merged
-/// and rebased together. Repositories pickle by path.
+/// stored or loaded and keeps one lineage per history, so versions it loads share a lineage and
+/// can be diffed, merged and rebased together (a snapshot built independently with equal
+/// commits is stored as given, but loads return the remembered lineage). Repositories pickle
+/// by path.
 #[pyclass(name = "Repository", module = "chronograph", frozen, weakref)]
 pub(crate) struct PyRepository {
     inner: core::Repository,

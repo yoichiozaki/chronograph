@@ -254,6 +254,44 @@ class StoreAndLoad(RepoTest):
         fresh.forget()
         self.assertRaises(cg.LineageError, cg.diff, la, fresh.load(idb))
 
+    def test_independently_built_histories_load_on_one_lineage(self) -> None:
+        repo = self.repo()
+        r1 = cg.Graph().commit("root")
+        r2 = cg.Graph().commit("root")
+        w = r2.branch()
+        w.add_node("A")
+        child = w.commit("child")
+        parent = child.parent()
+        assert parent is not None
+        self.assertEqual(r1.commit_id, parent.commit_id)
+        self.assertFalse(r1.is_ancestor_of(child))
+        repo.store(r1)
+        repo.store(child)
+        for attempt in range(2):
+            root, tip = repo.load(r1.commit_id), repo.load(child.commit_id)
+            self.assertTrue(root.is_ancestor_of(tip), attempt)
+            self.assertEqual(cg.diff(root, tip).added_nodes, ["A"])
+            repo.forget()
+        # Simultaneous cold loads through one handle agree on one lineage.
+        results: list[tuple[cg.Snapshot, cg.Snapshot]] = []
+
+        def load(reverse: bool) -> None:
+            ids = [r1.commit_id, child.commit_id]
+            loaded = [repo.load(i) for i in (reversed(ids) if reverse else ids)]
+            pair = (loaded[1], loaded[0]) if reverse else (loaded[0], loaded[1])
+            results.append(pair)
+
+        threads = [threading.Thread(target=load, args=(k % 2 == 1,)) for k in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(len(results), 4)
+        for root, tip in results:
+            self.assertEqual(root.version_id, results[0][0].version_id)
+            self.assertEqual(tip.version_id, results[0][1].version_id)
+            self.assertTrue(root.is_ancestor_of(tip))
+
     def test_log_and_ancestry(self) -> None:
         repo = self.repo()
         versions = history(2, commits=6)

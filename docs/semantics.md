@@ -531,10 +531,15 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   `CommitNotFoundError` for a missing commit). `log(commit_id)` lists the commits of a history,
   oldest first; `is_ancestor(a, b)` compares two stored commits. Objects are never modified or
   deleted.
-- A handle remembers the versions it stored or loaded: loading a version whose history contains a
-  remembered one continues that lineage, so versions loaded through one handle can be diffed,
-  merged and rebased with each other and with the snapshots stored through it. Other handles and
-  processes build their own lineages. `forget()` drops the memory.
+- A handle remembers the versions it stored or loaded and keeps **one lineage per history**:
+  loading a version that shares a stored commit with a remembered one continues the remembered
+  lineage (newer commits are rebuilt on it), so versions loaded through one handle can be
+  diffed, merged and rebased with each other and with the snapshots of that lineage stored
+  through it. A snapshot of a lineage built independently with equal commits (two
+  `Graph().commit("root")` calls give equal commit IDs) is stored as given, but loading its
+  commits returns versions of the remembered lineage. Loads that run at the same time through
+  one handle return the same lineage. Other handles and processes build their own lineages.
+  `forget()` drops the memory.
 - **Refs** are named pointers to commits: `/`-separated parts of ASCII letters, digits, `-`, `_`
   and `.`, not starting or ending with `.`, not ending with `.lock`, not a Windows device name, at
   most 200 bytes. A ref and a ref nested below it (`a` and `a/b`) cannot coexist, and on

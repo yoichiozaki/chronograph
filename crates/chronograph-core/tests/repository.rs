@@ -509,6 +509,66 @@ fn update_creates_refs_skips_no_ops_and_rejects_foreign_versions() {
 }
 
 #[test]
+fn one_handle_keeps_one_lineage_per_history() {
+    let tmp = TempDir::new("lineage");
+    let repo = Repository::init(tmp.path("r")).unwrap();
+    // Two independently built roots with equal commits, and a child of the second.
+    let r1 = Graph::directed().commit("root");
+    let r2 = Graph::directed().commit("root");
+    let mut w = r2.branch();
+    w.add_node("A").unwrap();
+    let child = w.commit("child");
+    assert_eq!(r1.commit_id(), child.parent().unwrap().commit_id());
+    assert!(!r1.same_lineage(&child));
+    repo.store(&r1).unwrap();
+    repo.store(&child).unwrap();
+    let check = |root: &Snapshot, tip: &Snapshot| {
+        assert!(root.is_ancestor_of(tip));
+        assert_eq!(diff(root, tip).unwrap().added_nodes, [Arc::from("A")]);
+        assert_eq!(tip.parent().unwrap().version_id(), root.version_id());
+    };
+    let root = repo.load(r1.commit_id()).unwrap();
+    let tip = repo.load(child.commit_id()).unwrap();
+    assert!(root.same_version(&r1), "the lineage stored first is kept");
+    check(&root, &tip);
+    // Publishing on the loaded tip continues the same lineage.
+    let mut w = tip.branch();
+    w.add_node("B").unwrap();
+    let next = repo.publish("main", &w.commit("next"), None).unwrap();
+    let loaded = repo.load(next.commit_id()).unwrap();
+    assert!(tip.is_ancestor_of(&loaded) && root.is_ancestor_of(&loaded));
+    // Cold loads running at the same time through one handle agree on one lineage.
+    for round in 0..20 {
+        repo.forget();
+        let ids = [r1.commit_id(), child.commit_id(), next.commit_id()];
+        let loads: Vec<[Snapshot; 3]> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..4)
+                .map(|k| {
+                    let repo = &repo;
+                    scope.spawn(move || {
+                        // Each worker loads the history in another order.
+                        let order = [[0, 1, 2], [2, 1, 0], [1, 2, 0], [2, 0, 1]][k];
+                        let mut out: [Option<Snapshot>; 3] = [None, None, None];
+                        for i in order {
+                            out[i] = Some(repo.load(ids[i]).unwrap());
+                        }
+                        out.map(Option::unwrap)
+                    })
+                })
+                .collect();
+            workers.into_iter().map(|w| w.join().unwrap()).collect()
+        });
+        for [root, tip, last] in &loads {
+            check(root, tip);
+            assert!(tip.is_ancestor_of(last), "round {round}");
+            assert_eq!(root.version_id(), loads[0][0].version_id(), "round {round}");
+            assert_eq!(tip.version_id(), loads[0][1].version_id(), "round {round}");
+            assert_eq!(last.version_id(), loads[0][2].version_id(), "round {round}");
+        }
+    }
+}
+
+#[test]
 fn head_is_the_clean_workspace_version() {
     let mut g = Graph::directed();
     assert!(g.head().is_none());

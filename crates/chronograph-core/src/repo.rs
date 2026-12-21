@@ -563,8 +563,11 @@ pub(crate) fn check_ref_name(name: &str) -> Result<()> {
 /// A repository of version histories on disk (see the module documentation). `Send + Sync`;
 /// several handles, threads and processes may use one repository at the same time.
 ///
-/// A handle remembers the versions it stored or loaded, so every version it loads that shares a
-/// root with them belongs to the same lineage and can be diffed, merged and rebased with them.
+/// A handle remembers the versions it stored or loaded and keeps one lineage per history: every
+/// version it loads that shares a stored commit with them belongs to the lineage remembered
+/// first, so the versions it loads can be diffed, merged and rebased with each other and with
+/// the snapshots of that lineage. A snapshot of an independently built lineage with equal
+/// commits is stored as given, but its commits load on the remembered lineage.
 ///
 /// ```
 /// use chronograph_core::{Graph, Repository};
@@ -741,20 +744,34 @@ impl Repository {
             .cloned()
     }
 
-    /// Remembers every identified version of `snapshot`'s history not remembered yet.
-    fn remember(&self, snapshot: &Snapshot) {
+    /// Remembers the identified versions of `snapshot`'s history that are not remembered yet, and
+    /// returns the remembered version of its tip. A handle keeps one lineage per history: if
+    /// `snapshot` reaches a remembered commit through another in-memory version (a history built
+    /// independently, with equal commits), its newer commits are not remembered, so that `load`
+    /// rebuilds them on the remembered lineage, and `None` is returned (unless its tip itself
+    /// is remembered).
+    fn remember(&self, snapshot: &Snapshot) -> Option<(Snapshot, VersionId)> {
         let mut loaded = self.loaded.lock().unwrap_or_else(|e| e.into_inner());
+        let mut new = Vec::new();
         let mut cur = Some(&snapshot.inner.meta);
         while let Some(meta) = cur {
             let Some(&id) = meta.commit_id.get() else {
                 break;
             };
-            if loaded.contains_key(&CommitId(id)) {
+            if let Some(entry) = loaded.get(&CommitId(id)) {
+                if entry.1 != meta.id() {
+                    return new.is_empty().then(|| entry.clone());
+                }
                 break;
             }
-            loaded.insert(CommitId(id), (snapshot.clone(), meta.id()));
+            new.push((CommitId(id), meta.id()));
             cur = meta.parent.as_ref();
         }
+        for (id, version) in new {
+            loaded.insert(id, (snapshot.clone(), version));
+        }
+        let tip = CommitId(*snapshot.inner.meta.commit_id.get()?);
+        loaded.get(&tip).cloned()
     }
 
     /// Forgets the remembered versions (see the type documentation), releasing their memory.
@@ -785,15 +802,30 @@ impl Repository {
         Ok(id)
     }
 
-    /// The version `id` as a snapshot. A version remembered by this handle (or one descending
-    /// from a remembered version) belongs to that version's lineage; otherwise the history is
-    /// rebuilt from its root object as a new lineage. Every commit object is checked against its
-    /// ID, and every rebuilt commit must reproduce it. `CommitNotFound` if `id` is not stored,
-    /// `InvalidFormat` for a corrupted repository.
+    /// The version `id` as a snapshot. A handle keeps one lineage per history: a version
+    /// remembered by this handle (stored or loaded through it), or one sharing a stored commit
+    /// with a remembered version, belongs to the remembered lineage (its newer commits are
+    /// rebuilt on it); otherwise the history is rebuilt from its root object as a new lineage.
+    /// Every commit object read is checked against its ID, and every rebuilt commit must
+    /// reproduce it. `CommitNotFound` if `id` is not stored, `InvalidFormat` for a corrupted
+    /// repository.
     pub fn load(&self, id: CommitId) -> Result<Snapshot> {
-        if let Some((s, v)) = self.lookup(id) {
-            return s.ancestor(v);
+        loop {
+            if let Some((s, v)) = self.lookup(id) {
+                return s.ancestor(v);
+            }
+            let tip = self.rebuild(id)?;
+            // A concurrent load may have remembered another lineage of this history meanwhile:
+            // that lineage wins, and the history is rebuilt again on it.
+            if let Some((s, v)) = self.remember(&tip) {
+                return s.ancestor(v);
+            }
         }
+    }
+
+    /// Rebuilds the history of `id` from its objects, back to its root or to the newest
+    /// remembered version on it (whose lineage it continues).
+    fn rebuild(&self, id: CommitId) -> Result<Snapshot> {
         let mut chain: Vec<(CommitId, Object)> = Vec::new();
         let mut base = None;
         let mut cur = id;
@@ -845,7 +877,6 @@ impl Repository {
             }
             tip = next;
         }
-        self.remember(&tip);
         Ok(tip)
     }
 
@@ -1001,8 +1032,10 @@ impl Repository {
     /// new tip are replayed on that tip ([`crate::rebase`]) and the update is retried, so no
     /// update is ever lost. Returns the published version (`snapshot` itself or its replay).
     /// [`Error::ReplayConflict`] if a commit does not apply on the new tip; `UnrelatedLineage` if
-    /// the ref was moved to a history that does not share a root with `snapshot` (versions
-    /// loaded through this handle share lineages with the versions it stored).
+    /// the ref was moved meanwhile and the new tip, as loaded through this handle, does not
+    /// share a lineage with `snapshot` (a history without a common root, or a snapshot of
+    /// another lineage than the one this handle keeps for the history: build snapshots from
+    /// versions loaded through the handle).
     pub fn publish(
         &self,
         name: &str,
