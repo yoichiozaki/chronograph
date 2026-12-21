@@ -377,17 +377,44 @@ fn io_error(path: &Path, e: io::Error) -> Error {
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// A fresh temporary path next to `path` (never a valid ref or object name).
+/// A temporary path next to `path` (never a valid ref or object name): the process ID, a random
+/// number drawn once per process (processes on other machines or in other PID namespaces can
+/// share the directory) and a counter.
 fn temp_path(path: &Path) -> PathBuf {
+    static NONCE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let nonce = *NONCE.get_or_init(|| {
+        use std::hash::BuildHasher;
+        std::hash::RandomState::new().hash_one(std::process::id())
+    });
     let base = path
         .file_name()
         .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
     let unique = format!(
-        ".{base}.{}.{}.tmp",
+        ".{base}.{}.{nonce:016x}.{}.tmp",
         std::process::id(),
         TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
     );
     path.with_file_name(unique)
+}
+
+/// Creates a new temporary file next to `path`, trying other names while one is taken (by
+/// another writer, or a stale file); returns its path and the open file. A name that is taken is
+/// never touched.
+fn create_temp(path: &Path) -> io::Result<(PathBuf, fs::File)> {
+    let mut attempts = 0;
+    loop {
+        #[cfg(test)]
+        let tmp = tests::forced_temp_name().unwrap_or_else(|| temp_path(path));
+        #[cfg(not(test))]
+        let tmp = temp_path(path);
+        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(file) => return Ok((tmp, file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempts < 100 => {
+                attempts += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// Whether an I/O error means "try again shortly" (Windows reports files being deleted or held
@@ -417,16 +444,14 @@ fn read_retrying(path: &Path) -> io::Result<Vec<u8>> {
 /// writer that put it there may not have synced it yet.
 fn write_atomic(path: &Path, data: &[u8], keep_existing: bool) -> Result<()> {
     let dir = parent_dir(path);
-    let tmp = temp_path(path);
-    let written = (|| -> io::Result<()> {
-        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-        f.write_all(data)?;
-        f.sync_all()
-    })();
-    if let Err(e) = written {
+    // Only a temporary file this call created is ever removed.
+    let (tmp, mut file) = create_temp(path).map_err(|e| io_error(dir, e))?;
+    if let Err(e) = file.write_all(data).and_then(|()| file.sync_all()) {
+        drop(file);
         let _ = fs::remove_file(&tmp);
         return Err(io_error(&tmp, e));
     }
+    drop(file);
     let mut attempts = 0;
     loop {
         if keep_existing && path.exists() {
@@ -1533,6 +1558,12 @@ mod tests {
     thread_local! {
         static EVENTS: RefCell<Option<Vec<Event>>> = const { RefCell::new(None) };
         static FAIL_SYNC: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+        static FORCED_TEMP: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// The name the next temporary file must try first, if a test chose one.
+    pub(super) fn forced_temp_name() -> Option<PathBuf> {
+        FORCED_TEMP.with(|names| names.borrow_mut().pop())
     }
 
     pub(super) fn observe(event: Event) {
@@ -1662,6 +1693,48 @@ mod tests {
         let (result, events) = traced(|| repo.update_ref("team/main", None, None));
         result.unwrap();
         assert_eq!(events, []);
+    }
+
+    #[test]
+    fn a_taken_temporary_name_is_left_alone() {
+        let tmp = TempDir::new("temp-collision");
+        let repo = Repository::init(tmp.0.join("r")).unwrap();
+        let snap = Graph::directed().commit("x");
+        let id = snap.commit_id();
+        // Another writer's temporary file, still open, has the name this writer tries first:
+        // once for the object and once for the ref.
+        let object = repo.object_path(id);
+        fs::create_dir_all(object.parent().unwrap()).unwrap();
+        let taken = [
+            object.with_file_name(".taken-object.tmp"),
+            tmp.0.join("r").join("refs").join(".taken-ref.tmp"),
+        ];
+        let mut others = Vec::new();
+        for path in &taken {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .unwrap();
+            file.write_all(b"in progress").unwrap();
+            others.push(file);
+        }
+        FORCED_TEMP.with(|names| names.borrow_mut().extend(taken.iter().rev().cloned()));
+        repo.publish("main", &snap, None).unwrap();
+        assert!(FORCED_TEMP.with(|names| names.borrow().is_empty()));
+        for path in &taken {
+            assert_eq!(fs::read(path).unwrap(), b"in progress", "{path:?}");
+        }
+        assert_eq!(repo.get_ref("main").unwrap(), Some(id));
+        assert_eq!(
+            Repository::open(tmp.0.join("r"))
+                .unwrap()
+                .load(id)
+                .unwrap()
+                .message(),
+            "x"
+        );
+        drop(others);
     }
 
     #[test]
