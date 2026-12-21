@@ -117,6 +117,20 @@ impl Frozen {
         self.out_to.len()
     }
 
+    /// The out-adjacency (incidence if undirected) with weights, as raw CSR arrays.
+    pub(crate) fn out_arrays(&self) -> (&[usize], &[u32], &[u64]) {
+        (&self.out_off, &self.out_to, &self.out_w)
+    }
+
+    /// The in-adjacency with weights (the out-adjacency if undirected), as raw CSR arrays.
+    pub(crate) fn in_arrays(&self) -> (&[usize], &[u32], &[u64]) {
+        if self.directed {
+            (&self.in_off, &self.in_to, &self.in_w)
+        } else {
+            self.out_arrays()
+        }
+    }
+
     /// Out-neighbors (incident nodes if undirected), ascending; a self-loop lists the node once.
     #[inline]
     pub(crate) fn out(&self, v: usize) -> &[u32] {

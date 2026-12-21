@@ -347,3 +347,17 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     results for any thread count). Rejected: `wasm-bindgen` (a dependency tree and generated JS
     glue for a few hundred functions), exposing the mutable workspace object (atomicity would
     depend on the host) and a WASI build (a file system for repositories, but no browser support).
+57. **GPU kernels through wgpu, in their own workspace.** The GPU build uses WebGPU's native
+    implementation (`wgpu`: Vulkan, DirectX 12, Metal, and software Vulkan for CI) rather than a
+    vendor API, so one set of WGSL shaders runs on every vendor's GPUs and can be tested without
+    one. It lives in a separate Cargo workspace (`crates/chronograph-gpu`, its own lockfile pinned
+    to releases at least seven days old) so that a 110-package graphics stack never reaches the
+    dependency-free core, the wheels or the source distribution. Kernels upload the CPU library's
+    cached compressed adjacency (now public as `algorithms::compressed_adjacency`) and return the
+    CPU functions' values and order: breadth-first levels, shortest paths, components and
+    PageRank. The integer kernels are exact — 32-bit device distances are accepted only when a
+    bound from the weights rules out overflow — while PageRank runs in `f32`, the only portable
+    floating-point type in WGSL, and documents its measured agreement. Rejected: CUDA or ROCm
+    (one vendor, no CI), `f64` shaders (an optional feature missing on many devices), running the
+    incremental indexes on the GPU (their work is small and sequential by design) and
+    approximating the integer results.

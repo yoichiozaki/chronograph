@@ -1,0 +1,38 @@
+[package]
+name = "chronograph-gpu"
+description = "GPU kernels (WebGPU through wgpu) for Chronograph snapshots: BFS levels, shortest paths, connected components and PageRank."
+version = "0.4.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/yoichiozaki/chronograph"
+publish = false
+keywords = ["graph", "gpu", "wgpu", "pagerank", "bfs"]
+categories = ["algorithms", "concurrency"]
+
+# Standalone workspace (see the root Cargo.toml), so wgpu's dependency tree stays out of the
+# lockfile, the source distribution and the notices of the core packages. Build and test with
+# `cargo test --locked --manifest-path crates/chronograph-gpu/Cargo.toml --target-dir target`.
+[workspace]
+
+[dependencies]
+chronograph-core = { path = "../chronograph-core" }
+# Native backends only (Vulkan, DirectX 12, Metal); no WebGL/WebGPU browser glue.
+wgpu = { version = "=31.0.1", default-features = false, features = ["std", "wgsl", "vulkan", "dx12", "metal"] }
+pollster = "=1.0.3"
+bytemuck = { version = "=1.25.2", features = ["derive"] }
+
+# Mirrors [workspace.lints] of the root workspace.
+[lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+
+# Profiles apply only at a workspace root; identical to the root workspace's release profile.
+[profile.release]
+debug = "line-tables-only"
+codegen-units = 1
+lto = "thin"

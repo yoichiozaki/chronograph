@@ -1,0 +1,117 @@
+# GPU kernels
+
+`crates/chronograph-gpu` runs graph kernels on GPUs through [wgpu](https://wgpu.rs), the Rust
+implementation of WebGPU: Vulkan, DirectX 12 and Metal devices, and software Vulkan drivers such
+as Mesa's lavapipe. The kernels are WGSL compute shaders; every result has the definition, the
+output order and (except PageRank's floating-point rounding) the exact values of the CPU
+function it replaces.
+
+```rust
+use chronograph_core::{Graph, PageRankOptions};
+use chronograph_gpu::Gpu;
+
+let mut g = Graph::directed();
+g.add_nodes(["a", "b", "c"])?;
+g.add_edges([("a", "b", 2), ("b", "c", 3), ("c", "a", 1)])?;
+let snapshot = g.commit("v1");
+
+let gpu = Gpu::new()?;                    // opens the default adapter, compiles the kernels
+let graph = gpu.upload(&snapshot)?;       // the adjacency goes to the device once
+let hops = graph.bfs_levels("a")?;        // [("a", 0), ("b", 1), ("c", 2)]
+let dist = graph.shortest_path_lengths("a")?;
+let parts = graph.connected_components()?;
+let ranks = graph.pagerank(PageRankOptions::default().with_tolerance(1e-6))?;
+```
+
+## Kernels
+
+| `GpuGraph` method | Same result as | Values |
+|---|---|---|
+| `bfs_levels(source)` | `algorithms::single_source_shortest_path_length(s, source, false, None)` | exact hop counts |
+| `shortest_path_lengths(source)` | `algorithms::single_source_shortest_path_length(s, source, true, None)` | exact integer distances |
+| `connected_components()` | `algorithms::connected_components` (undirected) or `weakly_connected_components` (directed) | exact, same order |
+| `pagerank(options)` | `pagerank(s, options)` | `f32`: L1 within about `1e-6` of the CPU's `f64` scores |
+
+`Gpu` has the same four methods taking a snapshot, for one-off calls that upload and run at
+once. Methods return `GpuError::Core` with the CPU library's errors (`NodeNotFound`,
+`InvalidArgument`), so code can fall back to the CPU on `GpuError::Unsupported`,
+`GpuError::NoAdapter` or `GpuError::Device`.
+
+- **Breadth-first levels** are level-synchronous: each round, the vertices of the current level
+  mark their unseen neighbors (`atomicMin`), and the host stops after a round that marked none.
+- **Shortest paths** use frontier Bellman–Ford rounds with `atomicMin` relaxations; a vertex
+  whose distance improves joins the next frontier. Distances are 32-bit on the device, so the
+  graph is accepted only when a bound computed from the weights — the smaller of the total
+  weight and `(n − 1)` times the largest weight, plus one largest weight — stays below
+  `2^32 − 1`; then no addition can overflow and the result is exact.
+- **Components** propagate the minimum label (a vertex index) along edges and shortcut label
+  chains by pointer jumping. Labels only decrease and stay inside their component, so the fixed
+  point labels each component with its smallest index — which is also how the CPU orders
+  components.
+- **PageRank** follows the CPU definition (LDBC Graphalytics: uniform start, teleport, dangling
+  mass spread evenly) and its stopping rule (`max_iterations`, or an L1 change at most
+  `tolerance`), pulling over incoming arcs in ID order like the CPU, in four passes per
+  iteration (contributions, dangling total, new ranks, L1 change) with workgroup tree
+  reductions. Scores are `f32`: tolerances below about `1e-6` are not reached, so the run then
+  ends at `max_iterations` with `converged == false` (or earlier, at an exact `f32` fixed point).
+
+Graphs upload the snapshot's cached compressed adjacency
+([`algorithms::compressed_adjacency`](library.md#compressed-adjacency-rust)), the same arrays the
+CPU library runs on, so preparing a graph costs one copy. Indexes are 32-bit: at most
+`2^32 − 2` nodes and `2^32 − 1` adjacency entries, within the device's storage-buffer limit.
+Graphs with more than 16,776,960 nodes dispatch two-dimensional grids (tested by lowering the
+grid width).
+
+## Performance
+
+`cargo run --release --locked --manifest-path crates/chronograph-gpu/Cargo.toml --target-dir
+target --example gpu_bench -- [nodes] [arcs]` builds a random directed graph (weights 1–100),
+checks every GPU result against the CPU and prints the best of three runs. Measured
+2026-12-21 on an NVIDIA GeForce GTX 1650 (4 GiB, Vulkan, driver 610.88) against one core of an
+Intel Core i7-12700K (the CPU functions are single-threaded), Windows 11, Rust 1.100.1
+(`x86_64-pc-windows-gnu`), release build. "GPU" runs on an uploaded graph; "one-shot" also copies
+the adjacency each time; both start from the cached compressed adjacency (374.8 ms to build
+once for the large graph, shared with the CPU functions).
+
+1,000,000 nodes, 5,000,000 arcs:
+
+| Kernel | CPU ms | GPU ms | one-shot ms | Speedup | Check |
+|---|---:|---:|---:|---:|---|
+| BFS levels | 415.2 | 42.1 | 71.8 | 9.9× | equal |
+| shortest paths | 1347.5 | 108.4 | 171.1 | 12.4× | equal |
+| weak components | 524.4 | 72.1 | 156.2 | 7.3× | equal |
+| PageRank, 30 iterations | 4863.4 | 186.7 | 225.1 | 26.0× | L1 difference 3.13e-7 |
+
+20,000 nodes, 100,000 arcs:
+
+| Kernel | CPU ms | GPU ms | one-shot ms | Speedup | Check |
+|---|---:|---:|---:|---:|---|
+| BFS levels | 2.3 | 2.3 | 2.3 | 1.0× | equal |
+| shortest paths | 6.3 | 6.6 | 6.5 | 0.97× | equal |
+| weak components | 1.8 | 1.5 | 2.3 | 1.2× | equal |
+| PageRank, 30 iterations | 22.7 | 32.8 | 34.4 | 0.69× | L1 difference 2.69e-7 |
+
+Every round ends with a one-word read-back (to test convergence), which costs about a
+millisecond on this machine: small graphs do not benefit, large ones do. The CPU numbers include
+building the functions' `BTreeMap` results; the GPU returns vectors in ID order.
+
+## Testing and portability
+
+`cargo test --locked --manifest-path crates/chronograph-gpu/Cargo.toml --target-dir target`
+compares every kernel with the CPU library on random directed and undirected graphs with
+isolated nodes, self-loops, zero weights and several components (1 to 20,000 nodes), at the
+default grid width and with two-dimensional grids, plus the error cases. Without an adapter the
+tests are skipped; `CHRONOGRAPH_REQUIRE_GPU=1` makes a missing adapter a failure. They passed on
+the GTX 1650 above through both Vulkan and DirectX 12 (`WGPU_BACKEND=dx12`), and the CI job
+"GPU kernels on software Vulkan (Mesa lavapipe)" runs them with an adapter required. The quick
+verification profile runs them on whatever adapter the machine has.
+
+## Dependencies
+
+The crate is a separate Cargo workspace with its own `Cargo.lock`, like the benchmark harness:
+wgpu's dependency tree (110 packages for all platforms in the lockfile, all under permissive
+licenses — MIT, Apache-2.0, Zlib, BSD-2-Clause, ISC, Unicode-3.0) never enters the core
+packages, the Python wheels or the source distribution. Direct dependencies are pinned exactly
+(`wgpu =31.0.1` with only the `std`, `wgsl`, `vulkan`, `dx12` and `metal` features, `pollster
+=1.0.3`, `bytemuck =1.25.2`), and the lockfile was resolved to releases at least seven days old.
+The crate itself forbids `unsafe` code.

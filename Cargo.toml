@@ -6,9 +6,10 @@ members = [
     "crates/chronograph-ext-example",
     "crates/chronograph-wasm",
 ]
-# The benchmark harness is a separate workspace with its own Cargo.lock, so its output-only
-# dependencies never enter the lockfile that ships in the source distribution.
-exclude = ["crates/chronograph-bench"]
+# The benchmark harness and the GPU kernels are separate workspaces with their own Cargo.lock, so
+# their dependencies (output formatting; wgpu) never enter the lockfile that ships in the source
+# distribution.
+exclude = ["crates/chronograph-bench", "crates/chronograph-gpu"]
 # The PyO3 extension crate is built by maturin; plain `cargo test` covers the native crates.
 default-members = [
     "crates/chronograph-core",

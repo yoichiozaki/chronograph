@@ -425,6 +425,7 @@ def check_markdown_links() -> tuple[bool, str]:
 
 
 BENCH_MANIFEST = ROOT / "crates" / "chronograph-bench" / "Cargo.toml"
+GPU_MANIFEST = ROOT / "crates" / "chronograph-gpu" / "Cargo.toml"
 
 
 def profile_quick(r: Runner) -> None:
@@ -455,6 +456,30 @@ def profile_quick(r: Runner) -> None:
     r.run(
         "cargo test (benchmark workspace)",
         ["cargo", "test", *bench, "--target-dir", ROOT / "target", "--locked"],
+        parse=cargo_test_counts,
+    )
+    # The GPU kernels are another separate workspace (wgpu). Their tests compare every kernel with
+    # the CPU on the default adapter and skip without one, unless CHRONOGRAPH_REQUIRE_GPU=1.
+    gpu = ["--manifest-path", GPU_MANIFEST]
+    r.run("cargo fmt --check (GPU workspace)", ["cargo", "fmt", *gpu, "--all", "--", "--check"])
+    r.run(
+        "cargo clippy (GPU workspace, -D warnings)",
+        [
+            "cargo",
+            "clippy",
+            *gpu,
+            "--target-dir",
+            ROOT / "target",
+            "--all-targets",
+            "--locked",
+            "--",
+            "-D",
+            "warnings",
+        ],
+    )
+    r.run(
+        "cargo test (GPU workspace; skipped without an adapter)",
+        ["cargo", "test", *gpu, "--target-dir", ROOT / "target", "--locked"],
         parse=cargo_test_counts,
     )
     r.run(

@@ -175,6 +175,89 @@ pub type FlowEdge = (Arc<str>, Arc<str>, u128);
 /// An edge `(u, v)` with a real-valued cost read from an attribute.
 pub type RealEdge = (Arc<str>, Arc<str>, f64);
 
+/// The compressed sparse rows (CSR) of one snapshot: the representation every algorithm of the
+/// library runs on, for handing a graph to array libraries and accelerators without copying it
+/// edge by edge. Node `i` is the `i`-th ID in UTF-8 byte order; every row lists neighbor
+/// indexes in ascending order with the exact weights alongside. Built once per snapshot in
+/// `O(n log n + m)` and shared by every later call (cloning is `O(1)`).
+///
+/// Rows of an undirected graph list both directions of every edge (a self-loop once), so the
+/// incoming rows are the outgoing ones.
+///
+/// ```
+/// use chronograph_core::Graph;
+/// use chronograph_core::algorithms::compressed_adjacency;
+///
+/// let mut g = Graph::directed();
+/// g.add_nodes(["b", "a", "c"])?;
+/// g.add_edges([("a", "c", 5), ("b", "a", 2)])?;
+/// let csr = compressed_adjacency(&g.commit("v1"));
+/// assert_eq!(csr.ids().iter().map(|s| &**s).collect::<Vec<_>>(), ["a", "b", "c"]);
+/// assert_eq!((csr.out_offsets(), csr.out_targets(), csr.out_weights()), (&[0, 1, 2, 2][..], &[2, 0][..], &[5, 2][..]));
+/// assert_eq!((csr.in_offsets(), csr.in_sources()), (&[0, 1, 1, 2][..], &[1, 0][..]));
+/// assert_eq!(csr.node_index("c"), Some(2));
+/// # Ok::<(), chronograph_core::Error>(())
+/// ```
+#[derive(Clone, Debug)]
+pub struct CompressedAdjacency {
+    inner: Arc<Frozen>,
+}
+
+/// The compressed adjacency of `snapshot` (see [`CompressedAdjacency`]).
+pub fn compressed_adjacency(snapshot: &Snapshot) -> CompressedAdjacency {
+    CompressedAdjacency {
+        inner: snapshot.frozen(),
+    }
+}
+
+impl CompressedAdjacency {
+    /// Whether the snapshot is directed.
+    pub fn is_directed(&self) -> bool {
+        self.inner.directed
+    }
+
+    /// Node IDs by index, in UTF-8 byte order.
+    pub fn ids(&self) -> &[Arc<str>] {
+        &self.inner.ids
+    }
+
+    /// The index of a node ID. `O(log n)`.
+    pub fn node_index(&self, id: &str) -> Option<usize> {
+        self.inner.find(id)
+    }
+
+    /// Row offsets of the outgoing arcs (`n + 1` entries; node `i` owns
+    /// `out_offsets()[i]..out_offsets()[i + 1]`).
+    pub fn out_offsets(&self) -> &[usize] {
+        self.inner.out_arrays().0
+    }
+
+    /// Targets of the outgoing arcs, ascending within each row.
+    pub fn out_targets(&self) -> &[u32] {
+        self.inner.out_arrays().1
+    }
+
+    /// Weights of the outgoing arcs, parallel to [`CompressedAdjacency::out_targets`].
+    pub fn out_weights(&self) -> &[u64] {
+        self.inner.out_arrays().2
+    }
+
+    /// Row offsets of the incoming arcs (the outgoing rows if undirected).
+    pub fn in_offsets(&self) -> &[usize] {
+        self.inner.in_arrays().0
+    }
+
+    /// Sources of the incoming arcs, ascending within each row.
+    pub fn in_sources(&self) -> &[u32] {
+        self.inner.in_arrays().1
+    }
+
+    /// Weights of the incoming arcs, parallel to [`CompressedAdjacency::in_sources`].
+    pub fn in_weights(&self) -> &[u64] {
+        self.inner.in_arrays().2
+    }
+}
+
 /// An `f64` ordered by [`f64::total_cmp`], for heap keys.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct TotalF64(pub(crate) f64);

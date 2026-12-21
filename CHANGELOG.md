@@ -117,6 +117,16 @@ lists the remaining limits and their reasons.
   log, node and edge histories, and `.cgs` download and upload. Tested natively (protocol tests
   in `cargo test`) and on the real module under Node.js (`tests/wasm/smoke.mjs`) in a new CI job;
   the Pages workflow builds the module.
+- **GPU kernels** ([docs/gpu.md](docs/gpu.md); [decision 57](docs/decisions.md)): the
+  `chronograph-gpu` crate (a separate Cargo workspace) runs WGSL compute shaders through wgpu on
+  Vulkan, DirectX 12 and Metal devices and on software Vulkan: `Gpu::upload(&snapshot)` copies
+  the adjacency once, and `GpuGraph::bfs_levels`, `shortest_path_lengths` (exact; 32-bit bound
+  checked), `connected_components` (exact) and `pagerank` (`f32`) return the CPU functions'
+  values and order. Tested against the CPU library on random graphs (Vulkan and DirectX 12 on an
+  NVIDIA GTX 1650; Mesa lavapipe in a new CI job); the `gpu_bench` example measured 7.3–26×
+  speedups on a 1,000,000-node, 5,000,000-arc graph and no gain on small graphs.
+- Rust: `algorithms::compressed_adjacency(&snapshot)` (`CompressedAdjacency`) exposes the
+  cached CSR arrays the library runs on (IDs, offsets, targets, weights, incoming rows).
 - Sixteen more mutation controls (35 in total) for the new features, three of them in the
   WebAssembly protocol.
 

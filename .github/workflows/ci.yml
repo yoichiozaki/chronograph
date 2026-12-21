@@ -144,6 +144,28 @@ jobs:
           ls -l target/wasm32-unknown-unknown/wasm/chronograph_wasm.wasm
           node tests/wasm/smoke.mjs
 
+  gpu:
+    # Runners have no GPU, so the kernels run on Mesa's lavapipe, a conformant software Vulkan
+    # driver: the same WGSL shaders, translated to SPIR-V, checked against the CPU library.
+    name: GPU kernels on software Vulkan (Mesa lavapipe)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Mesa's software Vulkan driver
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
+      - name: Install pinned Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install && rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: GPU tests (an adapter is required) and the benchmark on a small graph
+        env:
+          CHRONOGRAPH_REQUIRE_GPU: "1"
+          WGPU_BACKEND: vulkan
+        run: |
+          cargo test --locked --manifest-path crates/chronograph-gpu/Cargo.toml --target-dir target -- --nocapture
+          cargo run --release --locked --manifest-path crates/chronograph-gpu/Cargo.toml --target-dir target --example gpu_bench -- 20000 100000
+
   python:
     # Each leg builds the wheel family an installer would pick for its interpreter (cp311-abi3,
     # cp314-cp314t or cp315-abi3.abi3t) plus the sdist, and tests them in fresh environments.

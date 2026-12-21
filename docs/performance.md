@@ -1289,6 +1289,24 @@ Reading the table:
   NetworkX's, sweeps all nodes until none moves, and on this graph the first level needed 285
   sweeps.
 
+## GPU kernels (0.4)
+
+The [GPU kernels](gpu.md) against the CPU functions they replace, best of three runs each, every
+result checked against the CPU (`gpu_bench` example; NVIDIA GeForce GTX 1650 over Vulkan against
+one core of an Intel Core i7-12700K, Windows 11, release build, 2026-12-21). On a random directed
+graph with 1,000,000 nodes and 5,000,000 arcs, with the graph already on the device:
+
+| Kernel | CPU ms | GPU ms | Speedup |
+|---|---:|---:|---:|
+| BFS levels | 415.2 | 42.1 | 9.9× |
+| shortest paths | 1347.5 | 108.4 | 12.4× |
+| weak components | 524.4 | 72.1 | 7.3× |
+| PageRank, 30 iterations | 4863.4 | 186.7 | 26.0× (`f32`, L1 difference 3.13e-7) |
+
+Copying the adjacency to the device each time ("one-shot") took 71.8 / 171.1 / 156.2 / 225.1 ms.
+On 20,000 nodes and 100,000 arcs the GPU was no faster (0.69–1.2×): every round reads one word
+back to test convergence. [docs/gpu.md](gpu.md#performance) has both tables and the command.
+
 ## Reproduce
 
 ```bash

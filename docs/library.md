@@ -393,6 +393,17 @@ assert a.content_digest() == b.content_digest()                # same seed, same
 assert alg.sigma(a, niter=2, nrand=2, seed=1) > 1               # a small world
 ```
 
+## Compressed adjacency (Rust)
+
+Every function above runs on a compressed sparse row (CSR) view of the snapshot, built once per
+snapshot in `O(n log n + m)` and cached. Rust code can read it without copying through
+`chronograph_core::algorithms::compressed_adjacency(&snapshot)`: `ids()` (node `i` is the `i`-th
+ID in UTF-8 byte order), `node_index(id)`, `out_offsets()`, `out_targets()` and `out_weights()`
+for the outgoing arcs, and `in_offsets()`, `in_sources()` and `in_weights()` for the incoming
+ones (the same rows for undirected graphs, which list both directions of every edge and a
+self-loop once). Neighbor indexes are ascending within each row. This is what the
+[GPU kernels](gpu.md) upload, and the form array libraries expect.
+
 ## More examples
 
 ```python
