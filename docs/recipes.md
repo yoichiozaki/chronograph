@@ -24,34 +24,55 @@ base = road_network()
 ## Rank what-if scenarios against one baseline
 
 Branch once per scenario (`O(1)` each), advance one baseline index into every branch and rank the
-scenarios by how much they change the distances. Insertions and cost decreases update
-incrementally under either policy; the dynamic policy also repairs closures and slowdowns.
+scenarios by how much they change the travel times. `distances()` lists only the reachable
+destinations, so a sum over it would count a closure that cuts destinations off as a saving:
+compare travel times only between scenarios that reach the same destinations as the baseline, and
+report the scenarios that lose or gain destinations separately instead of ranking them. Insertions
+and cost decreases update incrementally under either policy; the dynamic policy also repairs
+closures and slowdowns.
 
 ```python
 candidates = {
     "new bridge depot-harbor": [("add_edge", "depot", "harbor", 3)],
     "faster north road": [("set_weight", "depot", "north", 2)],
     "harbor closure": [("remove_edge", "north", "harbor"), ("remove_edge", "south", "harbor")],
+    "airport and mall closed": [
+        ("remove_edge", "north", "airport"), ("remove_edge", "harbor", "airport"),
+        ("remove_edge", "mall", "airport"), ("remove_edge", "south", "mall"),
+    ],
+    "ferry to a new island": [("add_node", "island"), ("add_edge", "harbor", "island", 7)],
 }
 baseline = cg.sssp(base, "depot", policy="dynamic")
-total_before = sum(baseline.distances().values())
-results = []
+before = baseline.distances()                              # reachable destinations only
+ranked, reach_changed = [], {}
 for name, edits in candidates.items():
     work = base.branch()
     for op, *args in edits:
         getattr(work, op)(*args)
     scenario = baseline.at(work.commit(name))
-    total_after = sum(scenario.distances().values())
-    results.append((total_after - total_before, name, scenario.mode, scenario.reachable_count))
+    assert scenario.mode == "incremental"
+    after = scenario.distances()
+    lost, gained = sorted(before.keys() - after.keys()), sorted(after.keys() - before.keys())
+    if lost or gained:                                     # other destinations: not a time change
+        reach_changed[name] = (lost, gained)
+    else:
+        ranked.append((sum(after.values()) - sum(before.values()), name))
 
-results.sort()
-assert results[0][1] == "new bridge depot-harbor"         # biggest total saving first
-assert all(mode == "incremental" for _, _, mode, _ in results)
-for delta, name, mode, reachable in results:
-    print(f"{name:26} total distance change {delta:+4d}  ({mode}, {reachable} reachable)")
+ranked.sort()                                              # biggest total saving first
+assert [name for _, name in ranked] == ["new bridge depot-harbor", "faster north road", "harbor closure"]
+assert reach_changed == {
+    "airport and mall closed": (["airport", "mall"], []),
+    "ferry to a new island": ([], ["island"]),
+}
+for delta, name in ranked:
+    print(f"{name:26} total travel time change {delta:+4d} min")
+for name, (lost, gained) in reach_changed.items():
+    print(f"{name:26} no longer reaches {lost}, newly reaches {gained}")
 ```
 
-`baseline.diff(scenario)` lists exactly which destinations got closer or farther.
+`baseline.diff(scenario)` lists exactly which destinations got closer or farther, with `None` for
+one that is not reachable in one of the two versions; nodes that only one version has are not in
+it, which is why the example compares the reachable sets.
 
 ## Keep a live index over a stream of changes
 
@@ -168,11 +189,15 @@ assert cg.common_ancestor(shipped, fixed) == base.version_id
 
 ## Save, load and deduplicate versions
 
-The encoding is canonical, so equal content gives equal bytes and a content hash is a stable
-deduplication key. Loading starts a new lineage (version IDs are process-local).
+Loading starts a new lineage (version IDs are process-local). To deduplicate graphs by content,
+key them by `content_digest()`: it covers the direction, the nodes, the weighted edges and the
+attributes, but not the commit message, the timestamp or the lineage. The saved bytes
+(`to_bytes()`, `cg.save`) are canonical too, but they also encode the message and the timestamp,
+so the same graph committed with another message or timestamp has different bytes: hash the bytes
+to identify a saved file's whole payload, and use `commit_id` to identify a version together with
+its history.
 
 ```python
-import hashlib
 import tempfile
 from pathlib import Path
 
@@ -181,8 +206,18 @@ with tempfile.TemporaryDirectory() as tmp:
     cg.save(shipped, path)                                 # atomic replace
     reloaded = cg.load(path)
 assert reloaded.edges() == shipped.edges()
-again = cg.from_edges(shipped.edges(), directed=False, message=shipped.message)
-assert hashlib.sha256(again.to_bytes()).hexdigest() == hashlib.sha256(shipped.to_bytes()).hexdigest()
+
+renamed = shipped.branch().commit("same roads, new message")
+stamped = shipped.branch().commit(shipped.message, timestamp=1_700_000_000)
+by_content: dict[str, cg.Snapshot] = {}
+for version in (shipped, reloaded, renamed, stamped):
+    by_content.setdefault(version.content_digest(), version)  # one entry per graph content
+    assert cg.diff_by_content(shipped, version).is_empty
+assert list(by_content.values()) == [shipped]
+for version in (renamed, stamped):
+    assert version.to_bytes() != shipped.to_bytes()        # other metadata, other bytes
+    assert version.commit_id != shipped.commit_id          # another history
+assert reloaded.to_bytes() == shipped.to_bytes()           # same content and metadata
 ```
 
 Snapshots also pickle (same encoding), so they can be sent to worker processes; workers get a new

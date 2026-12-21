@@ -5,12 +5,13 @@ Both libraries run on the same graphs: seeded graphs from ``chronograph.generato
 drawn from a seeded ``random.Random`` where a case needs them), converted with
 ``chronograph.to_networkx``. For every case each side first runs once untimed and the results
 are compared: exactly, within a stated tolerance where the summation order differs, or, for
-heuristics that legitimately differ (Louvain, topological orders), by validity and quality. A
-mismatch aborts the run. Then ``--reps`` repetitions per side are timed with
-``time.perf_counter_ns``, alternating which side runs first, with the garbage collector disabled
-inside each timed call (as ``timeit`` does). The compressed adjacency view the library builds on
-a snapshot's first call is built before timing; its one-time cost is measured separately, on
-fresh snapshots.
+heuristics that legitimately differ (Louvain, topological orders), by validity and quality.
+Structural results (orders, spanning forests, matchings, groups) must be feasible on the graph
+before their weights or groups are compared. A mismatch aborts the run. Then ``--reps``
+repetitions per side are timed with ``time.perf_counter_ns``, alternating which side runs first,
+with the garbage collector disabled inside each timed call (as ``timeit`` does). The compressed
+adjacency view the library builds on a snapshot's first call is built before timing; its one-time
+cost is measured separately, on fresh snapshots.
 
 The driver runs the cases in a child process with the default thread cap and, for chronograph
 only, in a second child with ``CHRONOGRAPH_NUM_THREADS=1``; it checks that both children got
@@ -32,6 +33,7 @@ import gc
 import hashlib
 import io
 import json
+import math
 import os
 import platform
 import random
@@ -39,6 +41,7 @@ import statistics
 import subprocess
 import sys
 import time
+from collections import Counter
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -68,13 +71,28 @@ class Mismatch(AssertionError):
     pass
 
 
+def finite_real(x: object) -> bool:
+    return isinstance(x, int | float) and not isinstance(x, bool) and math.isfinite(x)
+
+
 def max_abs_diff(a: dict[str, float], b: dict[str, float]) -> float:
+    """Largest absolute difference between two score maps with the same keys. Every score on
+    both sides must be a finite real number: none of the compared measures (PageRank,
+    eigenvector, clustering, betweenness, closeness) can be NaN or infinite, so a non-finite
+    value is a mismatch, whichever side and key order it appears in."""
     if a.keys() != b.keys():
         raise Mismatch(f"different keys: {len(a)} vs {len(b)}")
+    for side, scores in (("chronograph", a), ("NetworkX", b)):
+        bad = [k for k, x in scores.items() if not finite_real(x)]
+        if bad:
+            raise Mismatch(f"{side} returned {len(bad)} non-finite or non-numeric scores (first: {bad[0]!r})")
     return max((abs(a[k] - b[k]) for k in a), default=0.0)
 
 
 def close(tol: float) -> Callable[[Any, Any], str]:
+    if not math.isfinite(tol) or tol < 0:
+        raise ValueError(f"tolerance must be finite and non-negative, not {tol!r}")
+
     def check(a: Any, b: Any) -> str:
         d = max_abs_diff(a, b)
         if d > tol:
@@ -91,11 +109,91 @@ def equal(a: Any, b: Any) -> str:
 
 
 def same_groups(a: Iterable[Iterable[str]], b: Iterable[Iterable[str]]) -> str:
-    sa = {frozenset(x) for x in a}
-    sb = {frozenset(x) for x in b}
-    if sa != sb:
-        raise Mismatch(f"groups differ ({len(sa)} vs {len(sb)})")
-    return f"equal ({len(sa)} groups)"
+    """Equal collections of groups, multiplicities included (a group listed twice is a
+    difference); no group may list a member twice. Groups may overlap (maximal cliques); for the
+    partitions, equality with NetworkX's partition makes the result a partition too."""
+
+    def groups(side: str, part: Iterable[Iterable[str]]) -> Counter[frozenset[str]]:
+        out: Counter[frozenset[str]] = Counter()
+        for group in part:
+            members = list(group)
+            if len(set(members)) != len(members):
+                raise Mismatch(f"{side}: a group lists a member twice")
+            out[frozenset(members)] += 1
+        return out
+
+    ca, cb = groups("chronograph", a), groups("NetworkX", b)
+    if ca != cb:
+        raise Mismatch(f"groups differ ({ca.total()} vs {cb.total()})")
+    return f"equal ({ca.total()} groups)"
+
+
+def topological_order(order: list[str], nodes: Iterable[str], edges: Iterable[tuple[str, str]]) -> str:
+    """A permutation of the graph's nodes in which every edge points forward."""
+    pos = {v: i for i, v in enumerate(order)}
+    if len(pos) != len(order):
+        raise Mismatch("not a topological order: a node appears twice")
+    if pos.keys() != set(nodes):
+        raise Mismatch("not a topological order: not a permutation of the nodes")
+    if any(pos[u] >= pos[v] for u, v in edges):
+        raise Mismatch("not a topological order: an edge points backwards")
+    return "valid order (orders differ)"
+
+
+def edge_weights(edges: Iterable[tuple[str, str, Any]]) -> dict[frozenset[str], Any]:
+    """Weights of an undirected graph's edges, by endpoint pair."""
+    return {frozenset((u, v)): w for u, v, w in edges}
+
+
+def spanning_forest(
+    result: Iterable[tuple[str, str, Any]], nodes: Iterable[str], edges: Iterable[tuple[str, str, Any]]
+) -> Any:
+    """Total weight of a spanning forest of the undirected graph (nodes, edges): every result edge
+    is an edge of the graph with its weight, listed once, no edge closes a cycle, and the forest
+    has one tree per connected component of the graph."""
+    parent = {v: v for v in nodes}
+
+    def find(x: str) -> str:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    weights = edge_weights(edges)
+    components = len(parent)
+    for key in weights:
+        roots = {find(v) for v in key}
+        if len(roots) == 2:
+            a, b = roots
+            parent[a] = b
+            components -= 1
+    parent = {v: v for v in parent}
+    total, seen = 0, set()
+    for u, v, w in result:
+        key = frozenset((u, v))
+        if key not in weights or weights[key] != w:
+            raise Mismatch(f"({u}, {v}, {w}) is not an edge of the graph with its weight")
+        if key in seen or find(u) == find(v):
+            raise Mismatch(f"({u}, {v}) closes a cycle: not a forest")
+        seen.add(key)
+        parent[find(u)] = find(v)
+        total += w
+    if len(seen) != len(parent) - components:
+        raise Mismatch(f"{len(seen)} edges do not span the {components} components of {len(parent)} nodes")
+    return total
+
+
+def matching_total(pairs: Iterable[tuple[str, str]], weights: dict[frozenset[str], Any], side: str) -> Any:
+    """Total weight of a matching: graph edges that share no endpoint."""
+    total, matched = 0, set()
+    for u, v in pairs:
+        if u == v or frozenset((u, v)) not in weights:
+            raise Mismatch(f"{side}: ({u}, {v}) is not an edge of the graph")
+        if u in matched or v in matched:
+            raise Mismatch(f"{side}: not a matching, a node is matched twice")
+        matched |= {u, v}
+        total += weights[frozenset((u, v))]
+    return total
 
 
 def digest(value: Any) -> str:
@@ -150,15 +248,9 @@ def build_cases(sizes: dict[str, int], seed: int) -> tuple[list[Case], dict[str,
     s, g = snaps, nxg
     sink = str(n - 1)
 
-    def topological(order: list[str], dag: Any) -> str:
-        pos = {v: i for i, v in enumerate(order)}
-        if len(pos) != dag.number_of_nodes() or any(pos[u] >= pos[v] for u, v in dag.edges()):
-            raise Mismatch("not a topological order")
-        return "valid order (orders differ)"
-
     def topo_check(a: list[str], b: list[str]) -> str:
-        topological(b, g["dag"])
-        return topological(a, g["dag"])
+        topological_order(b, g["dag"].nodes(), g["dag"].edges())
+        return topological_order(a, g["dag"].nodes(), g["dag"].edges())
 
     def partitions(a: list[list[str]], b: list[set[str]]) -> str:
         for part in (a, b):
@@ -169,18 +261,18 @@ def build_cases(sizes: dict[str, int], seed: int) -> tuple[list[Case], dict[str,
         return f"modularity {qa:.4f} vs {qb:.4f}"
 
     def tree_weight(a: list[tuple[str, str, int]], b: Any) -> str:
-        wa, wb = sum(w for _, _, w in a), b.size(weight="weight")
-        if wa != wb or len(a) != b.number_of_edges():
+        graph = g["ba-w"].nodes(), g["ba-w"].edges(data="weight")
+        wa, wb = spanning_forest(a, *graph), spanning_forest(b.edges(data="weight"), *graph)
+        if wa != wb:
             raise Mismatch(f"weight {wa} vs {wb}")
         return f"equal weight ({wa})"
 
     def matching_weight(a: list[tuple[str, str]], b: set[tuple[str, str]]) -> str:
-        def total(pairs: Iterable[tuple[str, str]]) -> int:
-            return sum(g["ba-match"][u][v]["weight"] for u, v in pairs)
-
-        if total(a) != total(b):
-            raise Mismatch(f"weight {total(a)} vs {total(b)}")
-        return f"equal weight ({total(a)})"
+        weights = edge_weights(g["ba-match"].edges(data="weight"))
+        wa, wb = matching_total(a, weights, "chronograph"), matching_total(b, weights, "NetworkX")
+        if wa != wb:
+            raise Mismatch(f"weight {wa} vs {wb}")
+        return f"equal weight ({wa})"
 
     cases = [
         Case(

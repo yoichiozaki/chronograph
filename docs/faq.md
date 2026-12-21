@@ -2,9 +2,15 @@
 
 ## Concepts
 
-**Is a path computed across snapshots a time-respecting path?** No. Every query runs inside one
-version. Commit order is discrete version history, not event time; Chronograph has no notion of
-timestamps or temporal paths.
+**Is a path computed across snapshots a time-respecting path?** No. Every query and algorithm runs
+inside one version, and commit order is version history, not event time. Chronograph has two
+separate notions of time: optional commit timestamps order the versions themselves
+(`commit(message, timestamp=t)`, `snapshot.timestamp`, `timeline()`, `as_of(t)`; see
+[timestamps and time travel](semantics.md#timestamps-and-time-travel)), while time-respecting
+paths read contact times from the `time` (and `duration`) edge attributes of one version:
+`earliest_arrival_times`, `earliest_arrival_path`, `latest_departure_times`,
+`fastest_temporal_durations`, `shortest_temporal_distances` and `time_window` in
+`chronograph.algorithms` ([temporal paths](library.md#temporal-paths-and-time-windows)).
 
 **Why did `at()` rebuild?** `stats["reason"]` says why. With the default
 `policy="conservative"`, some commit between the index version and the target removed a node or an
@@ -20,18 +26,24 @@ rebuilds when a removal really splits a component.
 decreases, or when you want the strictly per-commit 0.1 behaviour. Both always return exact
 distances.
 
-**Is the incremental result always identical to a fresh build?** Distances are always identical.
-When several shortest paths have the same cost, an incremental update may keep a different (valid)
-witness than a fresh build. The same sequence of versions always produces the same witnesses, on
-every platform.
+**Is the incremental result always identical to a fresh build?** For the persistent indexes, yes:
+distances, components, counts, core numbers and flows always equal a fresh build (`pagerank_index`
+instead stays within its stated error bound of the exact scores). When several shortest paths have
+the same cost, an incremental update may keep a different (valid) witness than a fresh build. The
+same sequence of versions always produces the same witnesses, on every platform.
 
 **Which analytics are incremental, and which are batch computations?** Shortest paths,
 connectivity, strong components, triangles, core numbers and maximum flow are persistent indexes
-that move to descendant versions with `at()`; their results always equal a fresh build. Bridges,
-articulation points, dominator trees, spanning forests, topological orders, PageRank and label
-propagation are computed per snapshot (deterministic, but recomputed for each version). Exact
-incremental PageRank or community detection is not offered: the known dynamic algorithms are
-approximate or order-dependent; see the [research survey](research.md).
+that move to descendant versions with `at()`; their results always equal a fresh build.
+`pagerank_index` keeps PageRank within a guaranteed L1 error bound (`tolerance`) of the exact
+scores, and `local_index` keeps any node-local function current by recomputing it only near the
+changes; both move to any version of the lineage
+([incremental measures](semantics.md#incremental-pagerank-and-local-measures)). Bridges,
+articulation points, dominator trees, spanning forests, topological orders, the static
+`pagerank`, label propagation and the rest of the algorithm library are computed per snapshot
+(deterministic, but recomputed for each version). Exact incremental PageRank and incremental
+community detection are not offered: the known dynamic algorithms are approximate or
+order-dependent; see the [research survey](research.md).
 
 **Why does `stats["reason"]` mention a budget?** Each incremental update counts the adjacency
 entries it examines. When that work would cost more than a fresh build — for example an insertion
@@ -44,9 +56,32 @@ capacities, the index first searches from the new residual arcs leaving the prev
 If that search cannot reach the sink, the flow is still maximum and no search from the source is
 needed: `reused_cut` is `True`.
 
-**Can I move an index to a sibling or an ancestor?** No (`LineageError`). Keep the index of the
-common ancestor (`common_ancestor(a, b)` tells you which version that is) and call `at()` from
-there, or build a new index. To bring a sibling's changes into your branch, `merge` it.
+**Can I move an index to a sibling or an ancestor?** It depends on the index. The persistent
+indexes (`sssp`, `connectivity`, `strong_components`, `triangles`, `core_numbers`, `max_flow`)
+move only to the same version or a descendant; a sibling or an ancestor raises `LineageError`.
+Keep the index of the common ancestor (`common_ancestor(a, b)` tells you which version that is)
+and call `at()` from there, or build a new index. `pagerank_index` and `local_index` move to any
+version of the same lineage, siblings and ancestors included. To bring a sibling's changes into
+your branch, `merge` it.
+
+```python
+import chronograph as cg
+
+g = cg.Graph(directed=True)
+g.add_nodes(["a", "b"])
+g.add_edge("a", "b", 1)
+root = g.commit("root", timestamp=42)
+left, right = root.branch().commit("left"), root.branch().commit("right")
+try:
+    cg.sssp(left, "a").at(right)                      # persistent indexes move forward only
+    raise AssertionError("expected LineageError")
+except cg.LineageError:
+    pass
+ranks = cg.pagerank_index(left)
+degree = cg.local_index(left, lambda snapshot, node: len(snapshot.neighbors(node)))
+for index in (ranks, degree):
+    assert index.at(right).mode == "incremental" and index.at(root).mode == "incremental"
+```
 
 **How do I combine two branches?** `merge(ours, theirs)` creates a new commit on `ours` with the
 changes `theirs` made since their common ancestor. Conflicting changes raise `MergeConflictError`
@@ -55,7 +90,9 @@ with every conflict listed; resolve them on one side and merge again. See
 
 **How do I undo or cherry-pick a commit?** `g.apply_diff(diff(commit, parent))` reverts a commit's
 changes on any workspace `g`; `g.apply_diff(diff(parent, commit))` cherry-picks them. Both detect
-conflicts like a merge.
+conflicts like a merge. To correct a history in place, `revert(snapshot, version_id, message)`,
+`amend(snapshot, version_id, changes, message)` and `rebase(snapshot, onto)` append new commits
+and keep the original ones ([corrections](semantics.md#corrections-rebase-amend-and-revert)).
 
 **Why is `version_id` a string like `"3:17"`?** It is opaque: a process-local lineage counter and a
 per-lineage commit sequence. It is unique within the lineage, never reused while the lineage lives,
@@ -65,10 +102,17 @@ equal in every process ([repositories](semantics.md#repositories)).
 
 **Can I store snapshots on disk?** Yes: `snapshot.to_bytes()` / `Snapshot.from_bytes(data)`,
 `save(snapshot, path)` / `load(path)`, or `pickle`. The [format](format.md) is canonical and
-versioned. Only the content and the commit message are stored; a loaded snapshot starts a new
-lineage (version IDs, history and indexes are not persisted, so rebuild indexes after loading).
+versioned. It stores the content (nodes, edges, weights and attributes), the commit message and
+the optional commit timestamp; a loaded snapshot starts a new lineage (version IDs, history and
+indexes are not persisted, so rebuild indexes after loading).
 To keep whole histories — and share them between processes and machines — store versions in a
 `Repository` (`store`, `publish`, `checkout`, `push`, `fetch`, `pull`, `clone_to`).
+
+```python
+restored = cg.Snapshot.from_bytes(root.to_bytes())
+assert (restored.timestamp, restored.message) == (42, "root")    # the timestamp is stored
+assert restored.content_digest() == root.content_digest() and not restored.is_ancestor_of(left)
+```
 
 **How do two machines share a repository?** One serves it — from a shell,
 `CHRONOGRAPH_TOKEN=secret python -m chronograph serve /data/graphs --host 0.0.0.0 --port 9000`, or
@@ -89,7 +133,7 @@ symbol table until every object of that lineage is dropped.
 
 **Can I use Chronograph in a commercial product?** Yes: it is licensed under MIT OR Apache-2.0, at
 your option. Keep the license notice, and when you redistribute the wheels keep
-`THIRD-PARTY-NOTICES.txt` (it is in each wheel's `.dist-info/licenses/`). Note that 0.3 is an
+`THIRD-PARTY-NOTICES.txt` (it is in each wheel's `.dist-info/licenses/`). Note that 0.4 is an
 unreleased alpha (see [stability](stability.md#release-status-and-licensing)).
 
 **`pip install chronograph` installs something else.** The PyPI project `chronograph` is an
@@ -168,5 +212,6 @@ members; build it with `uv build --wheel` or `maturin build`.
 ### Python version support
 
 GIL-enabled CPython 3.11–3.15 and free-threaded CPython 3.14t and 3.15t, on Linux (x86_64,
-aarch64), Windows (x86_64) and macOS (arm64); see [stability](stability.md#supported-platforms)
-for the wheel families. PyPy and CPython ≤ 3.10 are not supported.
+aarch64), Windows (x86_64) and macOS (arm64); CI builds and installs each of the three wheel
+families on each of these platforms. See [stability](stability.md#supported-platforms) for the
+wheel families and the tested interpreters. PyPy and CPython ≤ 3.10 are not supported.

@@ -1,13 +1,48 @@
-//! Deterministic workload and edit-plan generation (generator version `gen-v1`).
+//! Deterministic workload and edit-plan generation.
 //!
 //! RNG: SplitMix64 (Steele, Lea & Flood 2014) with the constants below; every random choice is
 //! derived from `(seed, purpose, index)` so plans are reproducible across platforms. Node IDs
 //! are `v` followed by a 7-digit zero-padded index, so lexicographic order equals numeric order
 //! and every method uses the same tie order.
+//!
+//! Generator versions (`--generator`); a seed reproduces the same graphs and plans only within
+//! one version, so every result records the version that produced it:
+//!
+//! * `gen-v1` (the runs of 0.1–0.3): generates 2% more raw edges than requested, then
+//!   normalizes, removes self-loops and duplicates and only trims an excess, so a workload can
+//!   end up with fewer logical edges than requested (undirected grids collapse both orientations
+//!   of every structural pair).
+//! * `gen-v2` (the default): keeps drawing distinct non-loop edges until the requested number of
+//!   logical edges is reached; a workload whose structure alone exceeds the request, or whose
+//!   candidates run out, keeps its actual count, which every result reports next to the request.
 
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
-pub const GENERATOR_VERSION: &str = "gen-v1/splitmix64";
+/// A generator version (see the module documentation).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Generator {
+    V1,
+    V2,
+}
+
+impl Generator {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "gen-v1" | "gen-v1/splitmix64" => Ok(Generator::V1),
+            "gen-v2" | "gen-v2/splitmix64" => Ok(Generator::V2),
+            other => Err(format!(
+                "--generator must be gen-v1 or gen-v2, not {other:?}"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Generator::V1 => "gen-v1/splitmix64",
+            Generator::V2 => "gen-v2/splitmix64",
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Rng(u64);
@@ -144,21 +179,16 @@ fn finish(n: usize, directed: bool, source: u32, mut edges: Vec<(u32, u32, u64)>
     }
 }
 
-/// Generates one of [`WORKLOADS`] with `n` vertices and about `m` logical edges.
-pub fn generate(workload: &str, n: usize, m: usize, seed: u64, directed: bool) -> BaseGraph {
-    let mut rng = Rng::new(seed, 1, workload.len() as u64);
+/// The structural edges of a workload (rings, chains, grid lattice, hub links), drawing their
+/// weights from `rng` in the order `gen-v1` always used.
+fn structural(workload: &str, n: usize, rng: &mut Rng) -> Vec<(u32, u32, u64)> {
     let n32 = n as u32;
-    let mut edges = Vec::with_capacity(m + m / 20);
+    let mut edges = Vec::new();
     match workload {
         // Sparse ring (source reaches everything) plus random forward shortcuts.
         "ring" => {
             for i in 0..n32 {
                 edges.push((i, (i + 1) % n32, rng.range(1, 10)));
-            }
-            while edges.len() < m + m / 50 {
-                let u = rng.below(n as u64) as u32;
-                let hop = rng.range(2, (n as u64 / 20).max(3));
-                edges.push((u, ((u as u64 + hop) % n as u64) as u32, rng.range(5, 60)));
             }
         }
         // Directed grid (right/down/left/up) plus local random arcs within a 3x3 window.
@@ -177,35 +207,14 @@ pub fn generate(workload: &str, n: usize, m: usize, seed: u64, directed: bool) -
                     }
                 }
             }
-            while edges.len() < m + m / 50 {
-                let i = rng.below(n as u64) as u32;
-                let (r, c) = ((i / side) as i64, (i % side) as i64);
-                let (nr, nc) = (
-                    r + rng.range(0, 6) as i64 - 3,
-                    c + rng.range(0, 6) as i64 - 3,
-                );
-                if nr >= 0 && nc >= 0 && (nr as u32) < side && (nc as u32) < side {
-                    let j = at(nr as u32, nc as u32);
-                    if j < n32 {
-                        edges.push((i, j, rng.range(3, 30)));
-                    }
-                }
-            }
         }
         // Ten disconnected components; the source's component holds 10% of the vertices.
         "components" => {
-            let parts = 10u32;
-            let size = n32.div_ceil(parts);
+            let size = n32.div_ceil(10);
             for i in 0..n32 {
                 let base = (i / size) * size;
                 let len = size.min(n32 - base);
                 edges.push((i, base + (i - base + 1) % len, rng.range(1, 10)));
-            }
-            while edges.len() < m + m / 50 {
-                let i = rng.below(n as u64) as u32;
-                let base = (i / size) * size;
-                let len = size.min(n32 - base);
-                edges.push((i, base + rng.below(len as u64) as u32, rng.range(5, 60)));
             }
         }
         // Hubs in a ring; every spoke links to and from one hub; random spoke-spoke arcs.
@@ -219,25 +228,123 @@ pub fn generate(workload: &str, n: usize, m: usize, seed: u64, directed: bool) -
                 edges.push((h, s, rng.range(1, 20)));
                 edges.push((s, h, rng.range(1, 20)));
             }
-            while edges.len() < m + m / 50 {
-                let u = rng.range(hubs as u64, n as u64 - 1) as u32;
-                let v = rng.range(hubs as u64, n as u64 - 1) as u32;
-                edges.push((u, v, rng.range(10, 80)));
-            }
         }
         // A weighted chain plus forward jumps that are never shortcuts (weight > chain cost).
         "chain" => {
             for i in 1..n32 {
                 edges.push((i - 1, i, rng.range(1, 3)));
             }
-            while edges.len() < m + m / 50 {
-                let u = rng.below(n as u64 - 2) as u32;
-                let hop = rng.range(2, 40);
-                let v = (u as u64 + hop).min(n as u64 - 1) as u32;
-                edges.push((u, v, hop * 3 + rng.range(1, 10)));
-            }
         }
         other => panic!("unknown workload {other}"),
+    }
+    edges
+}
+
+/// One random extra edge candidate of a workload (`None`: the draw fell outside the grid).
+fn extra(workload: &str, n: usize, rng: &mut Rng) -> Option<(u32, u32, u64)> {
+    let n32 = n as u32;
+    match workload {
+        "ring" => {
+            let u = rng.below(n as u64) as u32;
+            let hop = rng.range(2, (n as u64 / 20).max(3));
+            Some((u, ((u as u64 + hop) % n as u64) as u32, rng.range(5, 60)))
+        }
+        "grid" => {
+            let side = (n as f64).sqrt().ceil() as u32;
+            let i = rng.below(n as u64) as u32;
+            let (r, c) = ((i / side) as i64, (i % side) as i64);
+            let (nr, nc) = (
+                r + rng.range(0, 6) as i64 - 3,
+                c + rng.range(0, 6) as i64 - 3,
+            );
+            if nr >= 0 && nc >= 0 && (nr as u32) < side && (nc as u32) < side {
+                let j = nr as u32 * side + nc as u32;
+                if j < n32 {
+                    return Some((i, j, rng.range(3, 30)));
+                }
+            }
+            None
+        }
+        "components" => {
+            let size = n32.div_ceil(10);
+            let i = rng.below(n as u64) as u32;
+            let base = (i / size) * size;
+            let len = size.min(n32 - base);
+            Some((i, base + rng.below(len as u64) as u32, rng.range(5, 60)))
+        }
+        "hub" => {
+            let hubs = (n32 / 1000).max(2);
+            let u = rng.range(hubs as u64, n as u64 - 1) as u32;
+            let v = rng.range(hubs as u64, n as u64 - 1) as u32;
+            Some((u, v, rng.range(10, 80)))
+        }
+        "chain" => {
+            let u = rng.below(n as u64 - 2) as u32;
+            let hop = rng.range(2, 40);
+            let v = (u as u64 + hop).min(n as u64 - 1) as u32;
+            Some((u, v, hop * 3 + rng.range(1, 10)))
+        }
+        other => panic!("unknown workload {other}"),
+    }
+}
+
+/// Generates one of [`WORKLOADS`] with `n` vertices and `m` requested logical edges (exactly `m`
+/// under `gen-v2` when the workload allows it; see the module documentation).
+pub fn generate(
+    generator: Generator,
+    workload: &str,
+    n: usize,
+    m: usize,
+    seed: u64,
+    directed: bool,
+) -> BaseGraph {
+    match generator {
+        Generator::V1 => generate_v1(workload, n, m, seed, directed),
+        Generator::V2 => generate_v2(workload, n, m, seed, directed),
+    }
+}
+
+/// Upper bound on extra-edge draws per requested edge under `gen-v2` before a workload is
+/// reported with fewer edges than requested.
+const DRAWS_PER_EDGE: usize = 64;
+
+fn generate_v2(workload: &str, n: usize, m: usize, seed: u64, directed: bool) -> BaseGraph {
+    let mut rng = Rng::new(seed, 1, workload.len() as u64);
+    let mut seen = HashSet::new();
+    let mut edges = Vec::with_capacity(m);
+    let mut add = |(u, v, w): (u32, u32, u64), edges: &mut Vec<(u32, u32, u64)>| {
+        let key = if directed || u < v { (u, v) } else { (v, u) };
+        if u != v && seen.insert(key) {
+            edges.push((key.0, key.1, w));
+        }
+    };
+    for e in structural(workload, n, &mut rng) {
+        add(e, &mut edges);
+    }
+    let mut draws = 0;
+    while edges.len() < m && draws < m.saturating_mul(DRAWS_PER_EDGE) {
+        draws += 1;
+        if let Some(e) = extra(workload, n, &mut rng) {
+            add(e, &mut edges);
+        }
+    }
+    edges.sort_unstable_by_key(|e| (e.0, e.1));
+    BaseGraph {
+        n,
+        directed,
+        source: 0,
+        edges,
+    }
+}
+
+fn generate_v1(workload: &str, n: usize, m: usize, seed: u64, directed: bool) -> BaseGraph {
+    let mut rng = Rng::new(seed, 1, workload.len() as u64);
+    let mut edges = structural(workload, n, &mut rng);
+    edges.reserve((m + m / 20).saturating_sub(edges.len()));
+    while edges.len() < m + m / 50 {
+        if let Some(e) = extra(workload, n, &mut rng) {
+            edges.push(e);
+        }
     }
     let mut g = finish(n, directed, 0, edges);
     // Trim to the requested edge count while keeping the structural edges (the first ones
@@ -402,12 +509,107 @@ pub enum Edit {
 #[derive(Clone, Debug, Default)]
 pub struct Scenario {
     pub commits: Vec<Vec<Edit>>,
+    /// Edits the profile asked for. Fewer edits means the generator found no candidate for
+    /// some of them: `gen-v1` drops such a draw, `gen-v2` retries it and reports the scenario
+    /// as infeasible at the requested size only when the retries run out.
+    pub requested: usize,
 }
 
 impl Scenario {
     pub fn edits(&self) -> impl Iterator<Item = &Edit> {
         self.commits.iter().flatten()
     }
+
+    /// Requested edits the generator could not produce.
+    pub fn missing_edits(&self) -> usize {
+        self.requested.saturating_sub(self.edits().count())
+    }
+
+    /// Fingerprint of the commits and edits, in order.
+    pub fn digest(&self) -> String {
+        let mut f = Fingerprint::new();
+        self.fingerprint(&mut f);
+        f.hex()
+    }
+
+    fn fingerprint(&self, f: &mut Fingerprint) {
+        f.u64(self.commits.len() as u64);
+        for commit in &self.commits {
+            f.u64(commit.len() as u64);
+            for e in commit {
+                let (tag, u, v, w) = match *e {
+                    Edit::Add(u, v, w) => (0, u, v, w),
+                    Edit::Remove(u, v) => (1, u, v, 0),
+                    Edit::Set(u, v, w) => (2, u, v, w),
+                };
+                f.u64(tag);
+                f.u64(u64::from(u));
+                f.u64(u64::from(v));
+                f.u64(w);
+            }
+        }
+    }
+}
+
+/// FNV-1a (64-bit) over a canonical encoding of generated inputs. Reports compare these
+/// fingerprints to prove that every method and repetition measured the same graph, probes and
+/// edits; it detects accidental differences and is not a cryptographic hash.
+#[derive(Clone, Copy, Debug)]
+pub struct Fingerprint(u64);
+
+impl Fingerprint {
+    pub fn new() -> Self {
+        Fingerprint(0xCBF2_9CE4_8422_2325)
+    }
+
+    pub fn bytes(&mut self, data: &[u8]) {
+        for &b in data {
+            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01B3);
+        }
+    }
+
+    pub fn u64(&mut self, x: u64) {
+        self.bytes(&x.to_le_bytes());
+    }
+
+    pub fn hex(self) -> String {
+        format!("{:016x}", self.0)
+    }
+}
+
+impl Default for Fingerprint {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Fingerprint of a whole plan: the base graph, the probe vertices and every scenario of every
+/// cohort (in order), including scenarios a retain limit leaves unmeasured.
+pub fn plan_digest(g: &BaseGraph, probes: &[u32], cohorts: &[(String, Vec<Scenario>)]) -> String {
+    let mut f = Fingerprint::new();
+    f.u64(g.n as u64);
+    f.u64(u64::from(g.directed));
+    f.u64(u64::from(g.source));
+    f.u64(g.edges.len() as u64);
+    for &(u, v, w) in &g.edges {
+        f.u64(u64::from(u));
+        f.u64(u64::from(v));
+        f.u64(w);
+    }
+    f.u64(probes.len() as u64);
+    for &p in probes {
+        f.u64(u64::from(p));
+    }
+    f.u64(cohorts.len() as u64);
+    for (name, plan) in cohorts {
+        f.u64(name.len() as u64);
+        f.bytes(name.as_bytes());
+        f.u64(plan.len() as u64);
+        for sc in plan {
+            sc.fingerprint(&mut f);
+        }
+    }
+    f.hex()
 }
 
 /// Tracks scenario-local edge state on top of the base graph so every edit is valid.
@@ -525,8 +727,22 @@ fn local_improvement(
     None
 }
 
+/// Draws of one edit before `gen-v2` reports a scenario as infeasible at its requested size
+/// (each draw is a full candidate search; `gen-v1` made one draw and dropped failures).
+const EDIT_DRAWS: usize = 64;
+
+impl Generator {
+    fn edit_draws(self) -> usize {
+        match self {
+            Generator::V1 => 1,
+            Generator::V2 => EDIT_DRAWS,
+        }
+    }
+}
+
 /// Generates `siblings` scenarios of `edits` edits for `cohort` (SSSP cohorts).
 pub fn sssp_plan(
+    generator: Generator,
     g: &BaseGraph,
     t: &Tree,
     cohort: &str,
@@ -535,6 +751,7 @@ pub fn sssp_plan(
     seed: u64,
 ) -> Vec<Scenario> {
     let local_cap = ((g.n as f64 * 0.01) / edits as f64).max(1.0) as u32;
+    let draws = generator.edit_draws();
     (0..siblings)
         .map(|s| {
             let mut rng = Rng::new(
@@ -553,49 +770,57 @@ pub fn sssp_plan(
             match cohort {
                 "nonimproving" => {
                     for _ in 0..edits {
-                        let e = nonimproving(&mut rng, g, t, &ov);
+                        let e = (0..draws).find_map(|_| nonimproving(&mut rng, g, t, &ov));
                         push(&mut ov, &mut commits, e);
                     }
                 }
                 "local" => {
                     for _ in 0..edits {
-                        let e = local_improvement(&mut rng, g, t, &ov, local_cap);
+                        let e = (0..draws)
+                            .find_map(|_| local_improvement(&mut rng, g, t, &ov, local_cap));
                         push(&mut ov, &mut commits, e);
                     }
                 }
                 "global" => {
                     // One shortcut from the source into a large subtree, then non-improving edits.
                     let mut best: Option<(u32, u32)> = None;
-                    for _ in 0..200 {
-                        if let Some(x) = random_reachable(&mut rng, t) {
-                            let dx = t.dist[x as usize].unwrap_or(0);
-                            if x != g.source && dx > 0 && ov.weight(g.source, x).is_none() {
-                                let s = t.subtree[x as usize];
-                                if best.is_none_or(|(_, bs)| s > bs) {
-                                    best = Some((x, s));
+                    for _ in 0..draws {
+                        for _ in 0..200 {
+                            if let Some(x) = random_reachable(&mut rng, t) {
+                                let dx = t.dist[x as usize].unwrap_or(0);
+                                if x != g.source && dx > 0 && ov.weight(g.source, x).is_none() {
+                                    let s = t.subtree[x as usize];
+                                    if best.is_none_or(|(_, bs)| s > bs) {
+                                        best = Some((x, s));
+                                    }
                                 }
                             }
+                        }
+                        if best.is_some() {
+                            break;
                         }
                     }
                     if let Some((x, _)) = best {
                         push(&mut ov, &mut commits, Some(Edit::Add(g.source, x, 0)));
                     }
                     for _ in 1..edits {
-                        let e = nonimproving(&mut rng, g, t, &ov);
+                        let e = (0..draws).find_map(|_| nonimproving(&mut rng, g, t, &ov));
                         push(&mut ov, &mut commits, e);
                     }
                 }
                 "decrease" => {
                     for _ in 0..edits {
-                        let e = random_edge(&mut rng, g, &ov)
-                            .filter(|e| e.2 >= 2)
-                            .map(|(u, v, w)| Edit::Set(u, v, w / 2));
+                        let e = (0..draws).find_map(|_| {
+                            random_edge(&mut rng, g, &ov)
+                                .filter(|e| e.2 >= 2)
+                                .map(|(u, v, w)| Edit::Set(u, v, w / 2))
+                        });
                         push(&mut ov, &mut commits, e);
                     }
                 }
                 "delete" => {
                     // The first deletion removes a tree arc so the change is relevant.
-                    if let Some(y) = (0..100).find_map(|_| {
+                    if let Some(y) = (0..100 * draws).find_map(|_| {
                         random_reachable(&mut rng, t)
                             .filter(|&y| y != g.source && t.parent[y as usize] != u32::MAX)
                     }) {
@@ -606,48 +831,60 @@ pub fn sssp_plan(
                         );
                     }
                     for _ in 1..edits {
-                        let e = random_edge(&mut rng, g, &ov).map(|(u, v, _)| Edit::Remove(u, v));
+                        let e = (0..draws).find_map(|_| {
+                            random_edge(&mut rng, g, &ov).map(|(u, v, _)| Edit::Remove(u, v))
+                        });
                         push(&mut ov, &mut commits, e);
                     }
                 }
                 "mixed" => {
                     let third = (edits / 3).max(1);
                     for _ in 0..third {
-                        let e = local_improvement(&mut rng, g, t, &ov, local_cap);
+                        let e = (0..draws)
+                            .find_map(|_| local_improvement(&mut rng, g, t, &ov, local_cap));
                         push(&mut ov, &mut commits, e);
                     }
                     commits.push(Vec::new());
                     for _ in 0..third {
-                        let e = nonimproving(&mut rng, g, t, &ov);
+                        let e = (0..draws).find_map(|_| nonimproving(&mut rng, g, t, &ov));
                         push(&mut ov, &mut commits, e);
                     }
                     commits.push(Vec::new());
                     for i in 0..edits.saturating_sub(2 * third) {
-                        let e = if i == 0 && rng.below(2) == 0 {
-                            random_edge(&mut rng, g, &ov).map(|(u, v, w)| Edit::Set(u, v, w + 5)) // increase
-                        } else {
-                            random_edge(&mut rng, g, &ov)
-                                .filter(|e| e.2 >= 2)
-                                .map(|(u, v, w)| Edit::Set(u, v, w - 1))
-                        };
+                        let increase = i == 0 && rng.below(2) == 0;
+                        let e = (0..draws).find_map(|_| {
+                            if increase {
+                                random_edge(&mut rng, g, &ov)
+                                    .map(|(u, v, w)| Edit::Set(u, v, w + 5))
+                            } else {
+                                random_edge(&mut rng, g, &ov)
+                                    .filter(|e| e.2 >= 2)
+                                    .map(|(u, v, w)| Edit::Set(u, v, w - 1))
+                            }
+                        });
                         push(&mut ov, &mut commits, e);
                     }
                 }
                 other => panic!("unknown cohort {other}"),
             }
-            Scenario { commits }
+            Scenario {
+                commits,
+                requested: edits,
+            }
         })
         .collect()
 }
 
 /// Connectivity cohorts on undirected graphs: random insertions (eligible) or deletions.
 pub fn conn_plan(
+    generator: Generator,
     g: &BaseGraph,
     cohort: &str,
     siblings: usize,
     edits: usize,
     seed: u64,
 ) -> Vec<Scenario> {
+    let draws = generator.edit_draws();
     (0..siblings)
         .map(|s| {
             let mut rng = Rng::new(seed, 900 + cohort.len() as u64, s as u64);
@@ -655,13 +892,15 @@ pub fn conn_plan(
             let mut list = Vec::new();
             for _ in 0..edits {
                 let e = match cohort {
-                    "insert" => (0..1000).find_map(|_| {
+                    "insert" => (0..1000 * draws).find_map(|_| {
                         let u = rng.below(g.n as u64) as u32;
                         let v = rng.below(g.n as u64) as u32;
                         (u != v && ov.weight(u, v).is_none())
                             .then(|| Edit::Add(u, v, rng.range(1, 9)))
                     }),
-                    "delete" => random_edge(&mut rng, g, &ov).map(|(u, v, _)| Edit::Remove(u, v)),
+                    "delete" => (0..draws).find_map(|_| {
+                        random_edge(&mut rng, g, &ov).map(|(u, v, _)| Edit::Remove(u, v))
+                    }),
                     other => panic!("unknown connectivity cohort {other}"),
                 };
                 if let Some(e) = e {
@@ -671,11 +910,11 @@ pub fn conn_plan(
             }
             Scenario {
                 commits: vec![list],
+                requested: edits,
             }
         })
         .collect()
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -683,28 +922,129 @@ mod tests {
     #[test]
     fn generation_is_deterministic_and_unique() {
         let _serial = crate::serial();
+        for generator in [Generator::V1, Generator::V2] {
+            for directed in [true, false] {
+                for w in WORKLOADS {
+                    let a = generate(generator, w, 500, 2500, 7, directed);
+                    let b = generate(generator, w, 500, 2500, 7, directed);
+                    assert_eq!(a.edges, b.edges, "{w}");
+                    assert!(
+                        a.edges.len() <= 2500 && a.edges.len() > 1500,
+                        "{w}: {}",
+                        a.edges.len()
+                    );
+                    let mut keys: Vec<_> = a.edges.iter().map(|e| (e.0, e.1)).collect();
+                    keys.dedup();
+                    assert_eq!(keys.len(), a.edges.len());
+                    assert!(
+                        a.edges
+                            .iter()
+                            .all(|e| e.0 != e.1 && (directed || e.0 < e.1))
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gen_v2_reaches_the_requested_edge_count() {
+        let _serial = crate::serial();
+        // The smoke profile and the standard profile's density (6 edges per vertex).
+        for (n, m) in [(1_000, 5_000), (2_500, 15_000)] {
+            for directed in [true, false] {
+                for w in WORKLOADS {
+                    let g = generate(Generator::V2, w, n, m, 20261220, directed);
+                    assert_eq!(g.edges.len(), m, "{w} directed={directed}");
+                }
+            }
+        }
+        // gen-v1 is kept unchanged for the published runs, shortfall included: the undirected
+        // grid lost a third of its edges to collapsed orientations (3,021 of 5,000 on smoke).
+        let v1 = generate(Generator::V1, "grid", 1_000, 5_000, 20261220, false);
+        assert_eq!(v1.edges.len(), 3_021);
+    }
+
+    #[test]
+    fn gen_v1_is_reproduced_exactly() {
+        let _serial = crate::serial();
+        // Fingerprints of the graphs of the published runs' generator, computed from the
+        // `export` output of the implementation before gen-v2 existed (smoke size, seed
+        // 20261220): the refactoring must not change a single edge or weight.
+        let expected = [
+            ("ring", true, "7809b98cadeaafeb"),
+            ("grid", false, "c713d2829b51e1c3"),
+            ("hub", true, "56b48367330b184f"),
+        ];
+        for (w, directed, digest) in expected {
+            let g = generate(Generator::V1, w, 1_000, 5_000, 20261220, directed);
+            assert_eq!(plan_digest(&g, &[], &[]), digest, "{w} directed={directed}");
+        }
+    }
+
+    #[test]
+    fn gen_v2_fills_every_requested_edit() {
+        let _serial = crate::serial();
         for w in WORKLOADS {
-            let a = generate(w, 500, 2500, 7, true);
-            let b = generate(w, 500, 2500, 7, true);
-            assert_eq!(a.edges, b.edges, "{w}");
-            assert!(
-                a.edges.len() <= 2500 && a.edges.len() > 1500,
-                "{w}: {}",
-                a.edges.len()
-            );
-            let mut keys: Vec<_> = a.edges.iter().map(|e| (e.0, e.1)).collect();
-            keys.dedup();
-            assert_eq!(keys.len(), a.edges.len());
+            let g = generate(Generator::V2, w, 1_000, 5_000, 20261220, true);
+            let t = shortest_path_tree(&g);
+            for cohort in SSSP_COHORTS {
+                for sc in sssp_plan(Generator::V2, &g, &t, cohort, 10, 5, 20261220) {
+                    assert_eq!(
+                        (sc.edits().count(), sc.missing_edits()),
+                        (5, 0),
+                        "{w}/{cohort}"
+                    );
+                }
+            }
+            let g = generate(Generator::V2, w, 1_000, 5_000, 20261220, false);
+            for cohort in CONN_COHORTS {
+                for sc in conn_plan(Generator::V2, &g, cohort, 10, 5, 20261220) {
+                    assert_eq!(sc.missing_edits(), 0, "{w}/{cohort}");
+                }
+            }
+        }
+        // The case the published standard runs underfilled: local improvements on a chain,
+        // where only the last vertices qualify. Retries recover every edit that exists, and the
+        // rest is reported instead of silently dropped.
+        let g = generate(Generator::V2, "chain", 20_000, 120_000, 20261220, true);
+        let t = shortest_path_tree(&g);
+        let v1 = sssp_plan(Generator::V1, &g, &t, "local", 10, 30, 20261220);
+        let v2 = sssp_plan(Generator::V2, &g, &t, "local", 10, 30, 20261220);
+        assert!(v1.iter().any(|sc| sc.missing_edits() > 0));
+        for (old, new) in v1.iter().zip(&v2) {
+            assert!(new.edits().count() >= old.edits().count());
+            assert_eq!(new.edits().count() + new.missing_edits(), 30);
+        }
+    }
+
+    #[test]
+    fn infeasible_edits_are_reported() {
+        let _serial = crate::serial();
+        // Weight-one edges cannot be halved: every decrease is infeasible.
+        let g = BaseGraph {
+            n: 3,
+            directed: true,
+            source: 0,
+            edges: vec![(0, 1, 1), (1, 2, 1)],
+        };
+        let t = shortest_path_tree(&g);
+        for generator in [Generator::V1, Generator::V2] {
+            for sc in sssp_plan(generator, &g, &t, "decrease", 2, 4, 1) {
+                assert_eq!(
+                    (sc.edits().count(), sc.requested, sc.missing_edits()),
+                    (0, 4, 4)
+                );
+            }
         }
     }
 
     #[test]
     fn plans_are_valid_against_the_base_graph() {
         let _serial = crate::serial();
-        let g = generate("ring", 400, 2000, 3, true);
+        let g = generate(Generator::V2, "ring", 400, 2000, 3, true);
         let t = shortest_path_tree(&g);
         for cohort in SSSP_COHORTS {
-            for sc in sssp_plan(&g, &t, cohort, 5, 6, 11) {
+            for sc in sssp_plan(Generator::V2, &g, &t, cohort, 5, 6, 11) {
                 let mut ov = Overlay::new(&g);
                 for e in sc.edits() {
                     match *e {
@@ -717,5 +1057,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn fingerprints_change_with_any_input() {
+        let _serial = crate::serial();
+        let g = generate(Generator::V2, "ring", 400, 2000, 3, true);
+        let t = shortest_path_tree(&g);
+        let plan = vec![(
+            "local".to_string(),
+            sssp_plan(Generator::V2, &g, &t, "local", 4, 6, 11),
+        )];
+        let probes = [1, 2, 3];
+        let digest = plan_digest(&g, &probes, &plan);
+        assert_eq!(digest, plan_digest(&g, &probes, &plan));
+        assert_ne!(digest, plan_digest(&g, &[1, 2, 4], &plan));
+        let mut other = g.clone();
+        other.edges[0].2 += 1;
+        assert_ne!(digest, plan_digest(&other, &probes, &plan));
+        let mut swapped = plan.clone();
+        swapped[0].1.swap(0, 1);
+        assert_ne!(digest, plan_digest(&g, &probes, &swapped));
+        let sc = &plan[0].1[0];
+        let mut reordered = sc.clone();
+        reordered.commits[0].reverse();
+        assert_ne!(sc.digest(), reordered.digest());
+        let mut split = sc.clone();
+        let tail = split.commits[0].split_off(1);
+        split.commits.push(tail);
+        assert_ne!(sc.digest(), split.digest());
+        assert_eq!(sc.digest(), sc.clone().digest());
     }
 }

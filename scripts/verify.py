@@ -5,7 +5,8 @@ POSIX:       python3 scripts/verify.py --profile quick
 PowerShell:  python scripts\\verify.py --profile quick
 
 Profiles
-  quick  rustfmt, clippy (-D warnings), native tests, Rust example, Python lint, oracle.
+  quick  rustfmt, clippy (-D warnings), native tests, Rust example, Python lint, script
+         self-tests, oracle.
   full   quick + release-mode tests, doc tests/rustdoc, ignored long campaigns, FFI suite,
          stress subprocesses, mutation controls, benchmark smoke.
   dist   isolated wheel + sdist builds, packed-file/metadata checks, fresh-venv installs per
@@ -14,12 +15,15 @@ Profiles
   bench  benchmark smoke + standard profiles (optional target) via scripts/bench.py.
 
 Every profile writes build/evidence/<profile>-<UTC timestamp>/summary.json and exits nonzero
-if a mandatory step fails, errors or cannot run. Only the Python standard library is used.
+if a mandatory step fails, errors, cannot run, or exits 0 without the evidence it must produce
+(INCOMPLETE: no recognized test summary, no executed test, an unexplained skip, a wrong contract
+total, missing campaign counters). Only the Python standard library is used.
 """
 
 from __future__ import annotations
 
 import argparse
+import ast
 import datetime as _dt
 import hashlib
 import io
@@ -63,7 +67,12 @@ FINGERPRINT_INPUTS = (
     "docs",
 )
 SKIP_DIRS = {"target", "__pycache__", ".mypy_cache", ".ruff_cache", ".pytest_cache", ".venv"}
-PY_LINT_PATHS = ["python", "examples", "tests/python", "scripts"]
+PY_LINT_PATHS = ["python", "examples", "tests/python", "tests/scripts", "scripts"]
+# Self-tests of the verification and benchmark scripts (standard library only, no build needed).
+SCRIPT_TESTS = ROOT / "tests" / "scripts"
+# Tests of the documentation site generator (scripts/build_site.py); they need `markdown`, which
+# the pinned tool environment provides.
+SITE_TESTS = ROOT / "tests" / "site" / "test_build_site.py"
 
 
 @dataclass
@@ -71,13 +80,102 @@ class StepResult:
     name: str
     argv: list[str]
     cwd: str
-    status: str  # PASS / FAIL / ERROR / UNAVAILABLE / SKIPPED
+    # PASS / FAIL (failed tests or checks) / INCOMPLETE (exit 0, but the evidence the step must
+    # produce is missing or insufficient) / ERROR (timeout, crash) / UNAVAILABLE (tool missing) /
+    # SKIPPED (optional step not run)
+    status: str
     exit_code: int | None
     seconds: float
     counts: dict[str, int] = field(default_factory=dict)
     log: str = ""
     note: str = ""
     mandatory: bool = True
+
+
+@dataclass(frozen=True)
+class CargoTests:
+    """`cargo test` output must contain at least one `test result:` summary and at least
+    `min_passed` passing tests: a filtered or empty run passes nothing."""
+
+    min_passed: int = 1
+
+    def check(self, counts: dict[str, int], output: str) -> tuple[str | None, str]:
+        if not counts.get("suites"):
+            return "no `test result:` summary in the output", ""
+        if counts.get("passed", 0) < self.min_passed:
+            return f"{counts.get('passed', 0)} tests passed, at least {self.min_passed} expected", ""
+        return None, ""
+
+
+@dataclass(frozen=True)
+class GpuTests(CargoTests):
+    """The GPU kernel tests return early without an adapter (unless CHRONOGRAPH_REQUIRE_GPU=1);
+    run with `--nocapture`, the output says which adapter ran them or that none was found."""
+
+    def check(self, counts: dict[str, int], output: str) -> tuple[str | None, str]:
+        problem, _ = super().check(counts, output)
+        if problem:
+            return problem, ""
+        adapters = sorted(set(re.findall(r"^GPU adapter: (.*)$", output, re.MULTILINE)))
+        if adapters:
+            return None, f"kernels compared with the CPU on {'; '.join(adapters)}"
+        if "skipping GPU tests:" in output:
+            return None, "no GPU adapter: the kernel tests returned without running (allowed platform skip)"
+        return "neither a GPU adapter nor a skip reason in the output (run with --nocapture)", ""
+
+
+@dataclass(frozen=True)
+class UnitTests:
+    """unittest output must contain `Ran N tests` and a final OK/FAILED line, execute at least one
+    test, run exactly `total` tests where the suite is a fixed contract, and skip tests only for
+    the reasons in `allowed_skips` (read from verbose `-v` output; a skip without a readable
+    reason is unexplained)."""
+
+    total: int | None = None
+    allowed_skips: frozenset[str] = frozenset()
+
+    def check(self, counts: dict[str, int], output: str) -> tuple[str | None, str]:
+        if "ran" not in counts or "summary" not in counts:
+            return "no unittest summary (`Ran N tests` and OK/FAILED) in the output", ""
+        ran, skipped = counts["ran"], counts.get("skipped", 0)
+        if self.total is not None and ran != self.total:
+            return f"{ran} tests ran, the suite has {self.total}", ""
+        if ran - skipped < 1:
+            return f"no test executed ({ran} ran, {skipped} skipped)", ""
+        if not skipped:
+            return None, ""
+        reasons = skip_reasons(output)
+        if len(reasons) != skipped:
+            return f"{skipped} tests skipped, {len(reasons)} skip reasons in the output", ""
+        unexplained = sorted({r for r in reasons if r not in self.allowed_skips})
+        if unexplained:
+            return f"unexplained skips: {unexplained}", ""
+        tally = {r: reasons.count(r) for r in sorted(set(reasons))}
+        return None, "allowed skips: " + "; ".join(f"{n}x {r!r}" for r, n in tally.items())
+
+
+@dataclass(frozen=True)
+class Campaign(CargoTests):
+    """The property campaign must report its counters for both the directed and the undirected
+    histories, each with at least `histories` histories."""
+
+    min_passed: int = 2
+    histories: int = 1000
+
+    def check(self, counts: dict[str, int], output: str) -> tuple[str | None, str]:
+        problem, _ = super().check(counts, output)
+        if problem:
+            return problem, ""
+        for kind in ("directed", "undirected"):
+            got = counts.get(f"{kind}_histories")
+            if got is None:
+                return f"no [campaign] counters for the {kind} histories", ""
+            if got < self.histories:
+                return f"{got} {kind} histories, at least {self.histories} required", ""
+        return None, f"{counts['directed_histories']} directed + {counts['undirected_histories']} undirected histories"
+
+
+Evidence = CargoTests | UnitTests
 
 
 class Runner:
@@ -105,7 +203,11 @@ class Runner:
         env: dict[str, str] | None = None,
         timeout: float | None = None,
         expect: Callable[[str], str | None] | None = None,
+        evidence: Evidence | None = None,
     ) -> StepResult:
+        """Runs one step. A step with a parser must also produce the evidence `evidence` asks for
+        (by default: a recognized summary and at least one executed test); exit code 0 without
+        it is INCOMPLETE, not PASS."""
         args = [str(a) for a in argv]
         env = env or self.env
         exe = shutil.which(args[0], path=env.get("PATH")) if not os.path.isabs(args[0]) else args[0]
@@ -147,6 +249,11 @@ class Runner:
             problem = expect(output)
             if problem:
                 status, note = "FAIL", problem
+        gate = evidence if evidence is not None else DEFAULT_EVIDENCE.get(parse) if parse else None
+        if status == "PASS" and gate is not None:
+            problem, note = gate.check(counts, output)
+            if problem:
+                status, note = "INCOMPLETE", problem
         result = StepResult(
             name,
             args,
@@ -241,20 +348,23 @@ def cargo_test_counts(output: str) -> dict[str, int]:
 
 
 def unittest_counts(output: str) -> dict[str, int]:
+    """Counts from unittest's final summary (`Ran N tests`, then OK/FAILED/NO TESTS RAN with
+    details such as `skipped=1, expected failures=2`); `summary` marks a recognized status line."""
     counts: dict[str, int] = {}
-    m = re.search(r"Ran (\d+) tests?", output)
-    if m:
-        counts["ran"] = int(m.group(1))
-    m = re.search(r"FAILED \(([^)]*)\)", output)
-    if m:
-        for part in m.group(1).split(","):
+    ran = re.findall(r"^Ran (\d+) tests? in ", output, re.MULTILINE)
+    if ran:
+        counts["ran"] = int(ran[-1])
+    status = re.findall(r"^(OK|FAILED|NO TESTS RAN)(?: \(([^)]*)\))?\s*$", output, re.MULTILINE)
+    if status:
+        word, details = status[-1]
+        counts["summary"] = 1
+        for part in details.split(","):
             key, _, value = part.strip().partition("=")
             if value.isdigit():
-                counts[key] = int(value)
-        counts["failed"] = counts.get("failures", 0) + counts.get("errors", 0)
-    m = re.search(r"OK \(skipped=(\d+)\)", output)
-    if m:
-        counts["skipped"] = int(m.group(1))
+                counts[key.replace(" ", "_")] = int(value)
+        failed = counts.get("failures", 0) + counts.get("errors", 0) + counts.get("unexpected_successes", 0)
+        if word == "FAILED" or failed:
+            counts["failed"] = max(failed, 1)
     return counts
 
 
@@ -270,6 +380,17 @@ def fingerprint_inputs(root: Path = ROOT) -> list[str]:
     for pattern in project.get("license-files", []):
         extra += [p.relative_to(root).as_posix() for p in sorted(root.glob(pattern))]
     return sorted({*FINGERPRINT_INPUTS, *extra})
+
+
+def skip_reasons(output: str) -> list[str]:
+    """Reasons of the skipped tests in verbose unittest output (`... skipped 'reason'`)."""
+    reasons = []
+    for raw in re.findall(r"\.\.\. skipped (.+?)\s*$", output, re.MULTILINE):
+        try:
+            reasons.append(str(ast.literal_eval(raw)))
+        except (ValueError, SyntaxError):
+            reasons.append(raw)
+    return reasons
 
 
 def source_fingerprint(root: Path = ROOT) -> dict[str, object]:
@@ -393,6 +514,36 @@ def python_lint(r: Runner) -> None:
     r.run("ruff format --check", [py, "-m", "ruff", "format", "--check", *PY_LINT_PATHS])
 
 
+def site_tests(r: Runner) -> None:
+    """Runs the site generator's tests with the pinned tool environment (they need `markdown`)."""
+    name = "site build tests (tests/site, pinned tool environment)"
+    if not SITE_TESTS.exists():
+        r.skip(name, f"{SITE_TESTS.relative_to(ROOT).as_posix()} does not exist in this checkout", mandatory=False)
+        return
+    py = tool_python(r)
+    if py is None:
+        r.skip(name, "pinned tool environment unavailable", mandatory=True)
+        return
+    r.run(
+        name,
+        [
+            py,
+            "-I",
+            "-m",
+            "unittest",
+            "discover",
+            "-v",
+            "-s",
+            SITE_TESTS.parent,
+            "-t",
+            SITE_TESTS.parent,
+            "-p",
+            SITE_TESTS.name,
+        ],
+        parse=unittest_counts,
+    )
+
+
 MARKDOWN_PAGES = (
     "README.md",
     "CHANGELOG.md",
@@ -446,6 +597,13 @@ def check_markdown_links() -> tuple[bool, str]:
 
 BENCH_MANIFEST = ROOT / "crates" / "chronograph-bench" / "Cargo.toml"
 GPU_MANIFEST = ROOT / "crates" / "chronograph-gpu" / "Cargo.toml"
+# Every Cargo workspace of the repository, each with its own Cargo.lock (the root excludes the
+# other two). The dependency advisories and the license inventory of the full profile cover each.
+CARGO_WORKSPACES = (
+    ("root", ROOT / "Cargo.toml"),
+    ("benchmark", BENCH_MANIFEST),
+    ("GPU", GPU_MANIFEST),
+)
 
 
 def profile_quick(r: Runner) -> None:
@@ -499,8 +657,9 @@ def profile_quick(r: Runner) -> None:
     )
     r.run(
         "cargo test (GPU workspace; skipped without an adapter)",
-        ["cargo", "test", *gpu, "--target-dir", ROOT / "target", "--locked"],
+        ["cargo", "test", *gpu, "--target-dir", ROOT / "target", "--locked", "--", "--nocapture"],
         parse=cargo_test_counts,
+        evidence=GpuTests(),
     )
     r.run(
         "rust example what_if",
@@ -508,13 +667,30 @@ def profile_quick(r: Runner) -> None:
         expect=lambda out: None if "Some(13)" in out else "unexpected example output",
     )
     python_lint(r)
+    site_tests(r)
+    r.run(
+        "script self-tests (tests/scripts: benchmark reports, verification gates)",
+        [sys.executable, "-I", "-m", "unittest", "discover", "-s", SCRIPT_TESTS, "-t", SCRIPT_TESTS],
+        parse=unittest_counts,
+    )
     r.check("documentation links resolve (files and heading anchors)", check_markdown_links)
     r.check("license metadata (every manifest, license files present)", check_license_metadata)
     r.run(
         "third-party notices match Cargo.lock (THIRD-PARTY-NOTICES.txt)",
         [sys.executable, "scripts/third_party_notices.py", "--check"],
     )
-    r.run("acceptance oracle", [sys.executable, "acceptance/test_public.py", "--oracle-only"], parse=unittest_counts)
+    r.run(
+        "acceptance oracle",
+        [sys.executable, "acceptance/test_public.py", "--oracle-only"],
+        parse=unittest_counts,
+        evidence=UnitTests(total=ORACLE_TESTS),
+    )
+
+
+# The independent acceptance contract (acceptance/test_public.py): 2 oracle tests (also run alone
+# with --oracle-only) and 6 tests of the public API.
+ORACLE_TESTS = 2
+ACCEPTANCE_TESTS = 8
 
 
 LICENSE_EXPRESSION = "MIT OR Apache-2.0"
@@ -710,21 +886,39 @@ def install_test_requirements(r: Runner, py: Path, label: str) -> bool:
     )
 
 
+def python_suite_skips(py: Path, *, numpy: bool = False) -> frozenset[str]:
+    """Skip reasons the Python suite may report under interpreter `py`: a missing NumPy (unless
+    ``numpy`` requires it), and the GIL check of test_threads.py, which runs only on
+    free-threaded builds."""
+    probe = subprocess.run(
+        [py, "-I", "-c", "import sysconfig; print(sysconfig.get_config_var('Py_GIL_DISABLED'))"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    allowed = set() if numpy else {"numpy is not installed"}
+    if probe.stdout.strip() != "1":
+        allowed.add("free-threaded CPython only")
+    return frozenset(allowed)
+
+
 def python_tests(r: Runner, py: Path, cwd: Path, label: str, *, numpy: bool = False) -> None:
     """Runs every tests/python module against the installed package; NetworkX must be present
     (CHRONOGRAPH_REQUIRE_NETWORKX=1 turns a missing oracle into a failure instead of a skip), and
-    with ``numpy`` NumPy too (CHRONOGRAPH_REQUIRE_NUMPY=1). A suite that hangs fails after 30
-    minutes instead of blocking the run."""
+    with ``numpy`` NumPy too (CHRONOGRAPH_REQUIRE_NUMPY=1). Verbose output names every skip, so
+    that only the known platform skips can pass. A suite that hangs fails after 30 minutes
+    instead of blocking the run."""
     env = dict(r.env, CHRONOGRAPH_REQUIRE_NETWORKX="1")
     if numpy:
         env["CHRONOGRAPH_REQUIRE_NUMPY"] = "1"
     r.run(
         f"{label}Python test suite (installed wheel, -I, unittest discover{', NumPy required' if numpy else ''})",
-        [py, "-I", "-m", "unittest", "discover", "-s", PY_TESTS, "-t", PY_TESTS],
+        [py, "-I", "-m", "unittest", "discover", "-v", "-s", PY_TESTS, "-t", PY_TESTS],
         cwd=cwd,
         env=env,
         parse=unittest_counts,
         timeout=1800,
+        evidence=UnitTests(allowed_skips=python_suite_skips(py, numpy=numpy)),
     )
 
 
@@ -820,6 +1014,7 @@ def _profile_dist(r: Runner, pythons: Sequence[str], tmp: Path) -> None:
             [py, "-I", ROOT / "acceptance" / "test_public.py"],
             cwd=outside,
             parse=unittest_counts,
+            evidence=UnitTests(total=ACCEPTANCE_TESTS),
         )
         for ex in ("what_if.py", "quickstart.py", "typed_consumer.py"):
             r.run(f"[{version}] example {ex}", [py, "-I", ROOT / "examples" / ex], cwd=outside)
@@ -866,6 +1061,7 @@ def _profile_dist(r: Runner, pythons: Sequence[str], tmp: Path) -> None:
             [py, "-I", ROOT / "acceptance" / "test_public.py"],
             cwd=outside,
             parse=unittest_counts,
+            evidence=UnitTests(total=ACCEPTANCE_TESTS),
         )
     # External Cargo consumer outside the workspace.
     consumer = tmp / "cargo consumer"
@@ -925,6 +1121,14 @@ def campaign_counts(output: str) -> dict[str, int]:
             if key in fields:
                 counts[f"{prefix}_{name}"] = int(fields[key])
     return counts
+
+
+# Evidence required from steps that only name a parser.
+DEFAULT_EVIDENCE: dict[Callable[[str], dict[str, int]], Evidence] = {
+    cargo_test_counts: CargoTests(),
+    unittest_counts: UnitTests(),
+    campaign_counts: Campaign(),
+}
 
 
 def coverage_check(path: Path, threshold: float) -> tuple[bool, str]:
@@ -1058,10 +1262,11 @@ def coverage_pass(r: Runner, cov_json: Path) -> bool:
         outside.mkdir()
         python = r.run(
             "coverage: Python test suite on the instrumented extension (-I, unittest discover)",
-            [py, "-I", "-m", "unittest", "discover", "-s", PY_TESTS, "-t", PY_TESTS],
+            [py, "-I", "-m", "unittest", "discover", "-v", "-s", PY_TESTS, "-t", PY_TESTS],
             cwd=outside,
             env=dict(env, CHRONOGRAPH_REQUIRE_NETWORKX="1"),
             parse=unittest_counts,
+            evidence=UnitTests(allowed_skips=python_suite_skips(py)),
         )
         if python.status != "PASS":
             return False
@@ -1078,79 +1283,156 @@ def coverage_pass(r: Runner, cov_json: Path) -> bool:
     return measured.status == "PASS"
 
 
-COPYLEFT = re.compile(r"\b(A?GPL|LGPL|SSPL|EUPL|MPL)\b")
+# The license policy for third-party crates of every workspace: licenses reviewed as permissive and
+# compatible with distributing Chronograph under MIT OR Apache-2.0. A crate passes only when one
+# alternative of its SPDX expression uses these alone; any other identifier (copyleft or not,
+# LicenseRef-* included), exception or malformed expression needs a review and an entry here.
+APPROVED_LICENSES = frozenset({"MIT", "Apache-2.0", "BSD-2-Clause", "ISC", "Zlib", "Unicode-3.0"})
+# Reviewed exceptions, each with the license it modifies.
+APPROVED_EXCEPTIONS = frozenset({("Apache-2.0", "LLVM-exception")})
+SPDX_ID = re.compile(r"(?:DocumentRef-[A-Za-z0-9.\-]+:)?[A-Za-z0-9.\-]+\+?")
+SPDX_OPERATORS = ("AND", "OR", "WITH")
 
 
-def license_ok(expr: str) -> bool:
-    """Whether an SPDX expression can be satisfied without a copyleft license.
+class MalformedLicense(ValueError):
+    """An SPDX expression that does not parse."""
 
-    ``A OR B`` needs one acceptable alternative, ``A AND B`` needs both; ``WITH`` exceptions are
-    skipped and the legacy ``A/B`` form means ``OR``.
+
+def license_terms(expr: str) -> tuple[bool, list[str]]:
+    """Evaluates an SPDX expression against the policy: whether it can be satisfied with approved
+    licenses only, and the unapproved licenses or exceptions it names.
+
+    ``A OR B`` needs one approved alternative, ``A AND B`` needs both, ``A WITH E`` needs the
+    approved pair, and the legacy ``A/B`` form means ``OR``. Operators are case-sensitive and
+    identifiers must match exactly; raises ``MalformedLicense`` for anything that does not parse.
     """
     tokens = re.findall(r"\(|\)|[^\s()]+", expr.replace("/", " OR "))
-    if not tokens or expr == "UNKNOWN":
-        return False
     pos = 0
+    unapproved: list[str] = []
 
-    def atom() -> bool:
+    def peek() -> str | None:
+        return tokens[pos] if pos < len(tokens) else None
+
+    def take(what: str) -> str:
         nonlocal pos
-        tok = tokens[pos]
+        if pos == len(tokens):
+            raise MalformedLicense(f"expected {what} at the end")
         pos += 1
-        if tok == "(":
+        return tokens[pos - 1]
+
+    def identifier(what: str) -> str:
+        tok = take(what)
+        if tok in SPDX_OPERATORS or not SPDX_ID.fullmatch(tok):
+            raise MalformedLicense(f"expected {what}, found {tok!r}")
+        return tok
+
+    def term() -> bool:
+        if peek() == "(":
+            take("(")
             ok = any_of()
-            pos += 1  # ")"
+            if (tok := take("')'")) != ")":
+                raise MalformedLicense(f"expected ')', found {tok!r}")
             return ok
-        if pos < len(tokens) and tokens[pos] == "WITH":
-            pos += 2
-        return not COPYLEFT.search(tok)
+        name = identifier("a license")
+        if peek() != "WITH":
+            if name not in APPROVED_LICENSES:
+                unapproved.append(name)
+            return name in APPROVED_LICENSES
+        take("WITH")
+        exception = identifier("an exception")
+        if (name, exception) not in APPROVED_EXCEPTIONS:
+            unapproved.append(f"{name} WITH {exception}")
+        return (name, exception) in APPROVED_EXCEPTIONS
 
     def all_of() -> bool:
-        nonlocal pos
-        ok = atom()
-        while pos < len(tokens) and tokens[pos] == "AND":
-            pos += 1
-            ok = atom() and ok
+        ok = term()
+        while peek() == "AND":
+            take("AND")
+            ok = term() and ok
         return ok
 
     def any_of() -> bool:
-        nonlocal pos
         ok = all_of()
-        while pos < len(tokens) and tokens[pos] == "OR":
-            pos += 1
+        while peek() == "OR":
+            take("OR")
             ok = all_of() or ok
         return ok
 
+    ok = any_of()
+    if pos != len(tokens):
+        raise MalformedLicense(f"unexpected {tokens[pos]!r}")
+    return ok, list(dict.fromkeys(unapproved))
+
+
+def license_review(expr: str) -> str | None:
+    """Why a crate's license expression needs a review, or None when the policy accepts it."""
     try:
-        ok = any_of()
-    except IndexError:
-        return False
-    return ok and pos == len(tokens)
+        ok, unapproved = license_terms(expr)
+    except MalformedLicense as e:
+        return f"malformed SPDX expression ({e})"
+    return None if ok else "not approved: " + ", ".join(unapproved)
 
 
-def license_inventory(r: Runner) -> tuple[bool, str]:
-    proc = subprocess.run(
-        ["cargo", "metadata", "--format-version", "1", "--locked"],
-        cwd=ROOT,
-        env=r.env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if proc.returncode != 0:
-        return False, proc.stderr
-    meta = json.loads(proc.stdout)
-    rows = sorted(
-        {(p["name"], p["version"], p.get("license") or "UNKNOWN") for p in meta["packages"] if p.get("source")}
-    )
-    (r.out_dir / "licenses-cargo.json").write_text(json.dumps(rows, indent=1), encoding="utf-8")
-    flagged = [row for row in rows if not license_ok(row[2])]
-    optional = [f"{n} {v}" for n, v, lic in rows if license_ok(lic) and COPYLEFT.search(lic)]
-    lines = [f"{n} {v}: {lic}" for n, v, lic in rows]
+def license_ok(expr: str) -> bool:
+    return license_review(expr) is None
+
+
+def cargo_lockfiles(root: Path) -> list[Path]:
+    """Every Cargo.lock of the checkout (build outputs and environments excluded)."""
+    found = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and d not in {"build", ".git", "node_modules"}]
+        if "Cargo.lock" in filenames:
+            found.append(Path(dirpath) / "Cargo.lock")
+    return sorted(found)
+
+
+def license_inventory(r: Runner, workspaces: Sequence[tuple[str, Path]] = CARGO_WORKSPACES) -> tuple[bool, str]:
+    """Licenses of every third-party crate of every Cargo workspace, attributed to the workspaces
+    that use it (`licenses-cargo.json`). Fails when a workspace's metadata cannot be read, when a
+    Cargo.lock belongs to no listed workspace, or when a crate needs a license review."""
+    problems = []
+    listed = {manifest.parent / "Cargo.lock" for _, manifest in workspaces}
+    for lockfile in cargo_lockfiles(ROOT):
+        if lockfile not in listed:
+            problems.append(f"{lockfile.relative_to(ROOT)} belongs to no verified workspace (CARGO_WORKSPACES)")
+    found: dict[tuple[str, str, str], set[str]] = {}
+    counts = []
+    for workspace, manifest in workspaces:
+        proc = subprocess.run(
+            ["cargo", "metadata", "--format-version", "1", "--locked", "--manifest-path", str(manifest)],
+            cwd=ROOT,
+            env=r.env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            problems.append(f"{workspace} workspace: cargo metadata failed\n{proc.stderr.strip()}")
+            continue
+        packages = [p for p in json.loads(proc.stdout)["packages"] if p.get("source")]
+        counts.append(f"{workspace} {len(packages)}")
+        for p in packages:
+            found.setdefault((p["name"], p["version"], p.get("license") or "UNKNOWN"), set()).add(workspace)
+    rows = sorted(found)
+    inventory = [
+        {"name": n, "version": v, "license": lic, "workspaces": sorted(found[n, v, lic])} for n, v, lic in rows
+    ]
+    (r.out_dir / "licenses-cargo.json").write_text(json.dumps(inventory, indent=1), encoding="utf-8")
+    flagged = [f"{n} {v} ({reason})" for n, v, lic in rows if (reason := license_review(lic))]
+    optional = [
+        f"{n} {v} ({', '.join(license_terms(lic)[1])})"
+        for n, v, lic in rows
+        if license_ok(lic) and license_terms(lic)[1]
+    ]
+    lines = [f"{n} {v}: {lic} [{', '.join(sorted(found[n, v, lic]))}]" for n, v, lic in rows]
+    exceptions = ", ".join(" WITH ".join(pair) for pair in sorted(APPROVED_EXCEPTIONS))
     note = (
-        f"{len(rows)} third-party crates; flagged (unknown or copyleft-only): {flagged or 'none'}; "
-        f"copyleft offered only as an alternative: {optional or 'none'}"
+        f"{len(rows)} third-party crates ({', '.join(counts)}); approved licenses: "
+        f"{', '.join(sorted(APPROVED_LICENSES))} (and {exceptions}); "
+        f"need review: {flagged or 'none'}; unapproved licenses offered only as alternatives: {optional or 'none'}"
     )
-    return not flagged, note + "\n" + "\n".join(lines)
+    return not flagged and not problems, "\n".join([*problems, note, *lines])
 
 
 def ffi_pass(r: Runner) -> None:
@@ -1180,6 +1462,7 @@ def _ffi_pass(r: Runner, tmp: Path) -> None:
         [py, "-I", ROOT / "acceptance" / "test_public.py"],
         cwd=outside,
         parse=unittest_counts,
+        evidence=UnitTests(total=ACCEPTANCE_TESTS),
     )
     if install_test_requirements(r, py, "FFI: "):
         python_tests(r, py, outside, "FFI: ")
@@ -1203,7 +1486,8 @@ def profile_full(r: Runner) -> None:
         ["cargo", "test", "--doc", "--locked", "-p", "chronograph-core", "-p", "chronograph-ext-example"],
         parse=cargo_test_counts,
     )
-    camp_env = dict(r.env, CHRONOGRAPH_PROPTEST_CASES="1000", CHRONOGRAPH_PROPTEST_SEED="20261220")
+    campaign = Campaign(histories=1000)
+    camp_env = dict(r.env, CHRONOGRAPH_PROPTEST_CASES=str(campaign.histories), CHRONOGRAPH_PROPTEST_SEED="20261220")
     r.run(
         "property campaign (1,000 directed + 1,000 undirected histories)",
         [
@@ -1220,6 +1504,7 @@ def profile_full(r: Runner) -> None:
         ],
         env=camp_env,
         parse=campaign_counts,
+        evidence=campaign,
     )
     r.run("mutation controls (disposable copy)", [sys.executable, ROOT / "scripts" / "mutation_controls.py"])
     ffi_pass(r)
@@ -1250,12 +1535,17 @@ def profile_full(r: Runner) -> None:
         measured = coverage_pass(r, cov_json)
     if measured:
         r.check("core line coverage >= 90%", lambda: coverage_check(cov_json, 90.0))
-    r.run("dependency advisories (cargo audit)", ["cargo", "audit", "--deny", "warnings"])
-    r.run(
-        "dependency advisories, benchmark workspace (cargo audit)",
-        ["cargo", "audit", "--deny", "warnings", "--file", BENCH_MANIFEST.parent / "Cargo.lock"],
-    )
-    r.check("dependency license inventory (no unknown/copyleft crates)", lambda: license_inventory(r))
+    dependency_checks(r)
+
+
+def dependency_checks(r: Runner) -> None:
+    """Advisories for every workspace's lockfile and one license inventory of all workspaces."""
+    for workspace, manifest in CARGO_WORKSPACES:
+        r.run(
+            f"dependency advisories, {workspace} workspace (cargo audit)",
+            ["cargo", "audit", "--deny", "warnings", "--file", manifest.parent / "Cargo.lock"],
+        )
+    r.check("dependency license inventory, all workspaces (approved licenses only)", lambda: license_inventory(r))
 
 
 def profile_bench(r: Runner, with_target: bool) -> None:

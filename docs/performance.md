@@ -21,7 +21,10 @@ extrapolated. If a section says "not run", there is no measurement behind it.
 
 ## Findings
 
-Standard profile (50,000 vertices, 300,000 arcs, 100 branches × 30 edits per cohort) with 0.2.0:
+Standard profile (50,000 vertices, 300,000 requested edges — the generated graphs have 191,248 to
+300,000 logical edges, see [graph sizes](#graph-sizes-of-the-published-runs) — 100 branches × up to
+30 edits per cohort: the generator left many `decrease`, `local` and `mixed` scenarios short, see
+[edits per scenario](#edits-per-scenario-of-the-published-runs)) with 0.2.0:
 run `standard-20261221` (method C with the default `conservative` policy) and
 `standard-20261221-dynamic` (method C with `policy="dynamic"`, stream family); Windows 11,
 i7-12700K, `x86_64-pc-windows-gnu` toolchain. Ratios are medians of per-scenario pairs over 5
@@ -37,7 +40,8 @@ independent oracle (0 mismatches).
    A copies everything. For connectivity B is 1.8–2.7× faster than A.
 2. **Incremental updates (B vs C), default policy.** When edits improve nothing or at most 1% of
    the distances, advancing the index is 9.8–220× faster than recomputing on the same branch
-   (`nonimproving` 9.8–79×, `local` 11.7–220×, `decrease` 9.9–71× except `chain`); connectivity
+   (`nonimproving` 9.8–79×, `local` 11.7–220×, `decrease` 9.9–71× except `chain`; the 220× of
+   `chain` `local` was measured on scenarios of 16–26 edits, median 21, not 30); connectivity
    insertions 22–29×. A global improvement is still faster incrementally on `ring` (1.36×, 72% of
    the distances change), `components` (2.0×) and `hub` (4.9×). The losses are equally real: when
    one edit improves almost every distance (`chain` global and decrease, `grid` global; a median of
@@ -55,10 +59,11 @@ independent oracle (0 mismatches).
    within ±5% of the default-policy run. Over the whole workflow (setup plus all six cohorts), C with
    the dynamic policy finishes 3.7–13.8× faster than A on `ring`, `grid`, `components` and `hub`
    (1.54× on `chain`; 2.1–8.2× and 1.45× with the default policy) and 6.7–21× for connectivity
-   (4.0–5.7×).
+   (4.0–5.7×). These workflow totals predate matched materialization (see item 5).
 4. **Retention.** With all 100 siblings of a cohort alive, one sibling costs 99.6–734.6 KiB of live
-   heap for C versus 6.0–6.1 MiB for an adjacency copy (88–98% less); peak RSS 74–155 MiB versus
-   714–735 MiB (shortest paths). A single version is the other way round: for directed graphs the
+   heap for C versus 6.0–6.1 MiB for an adjacency copy (88–98% less; both figures include about
+   2–3 KB of the harness's own records per sibling, see [memory](#methodology)); peak RSS 74–155 MiB
+   versus 714–735 MiB (shortest paths). A single version is the other way round: for directed graphs the
    persistent structure needs 1.9–2.0× the live heap of plain adjacency arrays (14.3–15.1 MiB vs
    7.4–7.6 MiB), for undirected graphs 1.0–1.2×, so the memory advantage starts with the first
    retained branch.
@@ -68,7 +73,13 @@ independent oracle (0 mismatches).
    Including that one-time setup and all six cohorts (600 scenarios, adverse ones included), C
    finishes 2.1–8.2× faster than A on `ring`, `grid`, `hub` and `components` and 1.45× on `chain`
    (1.02× in 0.1); it recovers its extra setup after 5–11 scenarios (15–22, and 218 on `chain`, in
-   0.1).
+   0.1). These totals were measured before every method materialized the same output (see the
+   timed phases in the [methodology](#methodology)), so they are not like-for-like in either
+   direction: in shortest paths B and C built the full list of changed distances (up to 2.1 ms per
+   scenario on `ring`) while A only counted them (about 27 µs); in connectivity A compared all its
+   labels (about 14 µs) while B and C read only the component count, and listing every changed
+   component label will cost B and C a pass over all components that these totals do not include.
+   No run with matched materialization has been published yet.
 6. **Python, end to end.** Through the installed wheel on the same plans (ring), a branch plus
    probes costs 10.5 ms with a fresh index (B) and 0.14–0.15 ms incrementally (C: local edits, and
    with the dynamic policy also deletions), against 443–461 ms for `networkx` 3.7 (`graph.copy()`
@@ -114,14 +125,31 @@ ranges show them.
   method per process, driven by `scripts/bench.py` (1 warm-up + 5 measured process repetitions,
   method order rotated per repetition). Reports: `scripts/bench_report.py`; raw JSON, manifests
   (environment, commands, seeds, limits, toolchain, source fingerprint) and reports stay under the
-  ignored `build/bench/<run-id>/`.
-- **Generator** `gen-v1/splitmix64` (seed 20261220): five workloads — `ring` (ring + random
+  ignored `build/bench/<run-id>/`. Before any table is produced the report checks that every
+  document belongs to its slot (profile, kind, workload, family, method, repetition, seed, policy)
+  and that all methods and repetitions measured the same plan: raw data of schema 2 carries a
+  fingerprint of the generated graph, probes and edits (`plan_digest`) and of every scenario
+  (`scenario_digest`); for the schema-1 runs quoted on this page the report compares each
+  scenario's edit and commit counts and the oracle's view of it (improved and changed distances,
+  component counts) across all documents. `--compare` refuses runs that differ in seeds, flags,
+  machine, generator or plans.
+- **Generator** (seed 20261220): five workloads — `ring` (ring + random
   shortcuts), `grid` (directed grid + local arcs), `components` (ten components; the source reaches
   10%), `hub` (hub ring with spokes and spoke–spoke arcs) and `chain` (weighted chain whose extra
   arcs are never shortcuts). IDs are `v` + 7 digits, so ID order equals numeric order for every
-  method.
-- **Profiles**: smoke 1,000 vertices / 5,000 edges / 10 siblings × 5 edits; standard 50,000 /
-  300,000 / 100 × 30; target 1,000,000 / 10,000,000 / 1,000 × 100 (stretch).
+  method. Every result records its generator version, and `--generator` selects it. Every run
+  quoted on this page used `gen-v1/splitmix64`, which drew 2% more raw edges than requested and
+  then only removed self-loops and duplicates, so several workloads have fewer logical edges than
+  the profile requests (undirected grids collapse both orientations of every lattice edge); the
+  table below lists the actual counts, which every report now prints. The default
+  `gen-v2/splitmix64` keeps drawing distinct non-loop edges until the requested count is reached
+  (`gen-v1` stays available to reproduce the published runs; a seed reproduces graphs and plans
+  only within one version).
+- **Profiles** (requested sizes): smoke 1,000 vertices / 5,000 logical edges / 10 siblings × 5
+  edits; standard 50,000 / 300,000 / 100 × 30; target 1,000,000 / 10,000,000 / 1,000 × 100
+  (stretch).
+
+
 - **Cohorts** (each scenario is a branch of the same baseline): `nonimproving` (insertions that
   cannot shorten anything), `local` (each edit lowers one distance by one where the improvement
   region — vertices reachable over tight arcs — is at most 1% of the graph divided by the number of
@@ -135,21 +163,98 @@ ranges show them.
   build; **C** persistent branch + incremental `at()` (with true rebuilds where required); **D**
   NetworkX (Python end-to-end only).
 - **Timed phases per scenario**: branch (A: deep copy), edits, commit(s), index (Dijkstra / build /
-  `at`), 64 probe queries, materialization (full distance diff against the baseline: A compares
-  arrays, B/C call `Paths.diff`), drop. *branch→probe* = branch + edits + commits + index + probes.
-  Timed blocks contain no I/O; results are consumed through `black_box`.
+  `at`), 64 probe queries, materialization, drop. *branch→probe* = branch + edits + commits + index +
+  probes. Materialization produces the same list for every method: each vertex whose distance (or
+  canonical component label, the smallest member index) differs from the base version, with both
+  values (A scans its arrays, B and C call `ShortestPaths::diff` or list `Components::components()`);
+  with verification on, the list is compared with the oracle outside the timed blocks. The published
+  runs below predate this: there A only counted the changed distances or labels, B and C built the
+  shortest-path diff but only read the component count, so their materialize column and complete-
+  workflow totals are labelled as not matched (branch→probe is unaffected). Timed blocks contain no
+  I/O; results are consumed through `black_box`.
 - **Verification**: every scenario of smoke and standard is compared on **all vertices** (unreachable
   included) with an independent oracle (CSR + ordered-set Dijkstra; union-find for connectivity)
-  outside the timed blocks. Any mismatch makes `bench_report.py` refuse to produce tables.
+  outside the timed blocks. Any mismatch makes `bench_report.py` refuse to produce tables, and so
+  does a record without its oracle result, a record compared on fewer vertices than its mode
+  promises, or a run without verification (`--verify none` is for the memory pilot and
+  diagnostics only). The target profile may verify a seeded sample of 2,000 vertex draws per
+  scenario, which its report states.
 - **Memory**: a counting global allocator in the benchmark binary reports live bytes (requested
   sizes) before/after setup, the peak during each cohort, bytes per retained sibling (retain family:
   all siblings of a cohort kept alive) and bytes left after dropping them. Peak RSS of every process
-  is read from the OS by the runner. Live bytes and RSS are different quantities.
+  is read from the OS by the runner. Live bytes and RSS are different quantities. Bytes per retained
+  sibling are what dropping only the retained siblings frees while the harness's per-scenario
+  records stay allocated, so record sizes do not enter them; the records (size of a copy), the
+  handle vector and what stays allocated after the drop are reported separately. The runs quoted on
+  this page used the earlier accounting, which divided all growth during the cohort by the sibling
+  count: their bytes per sibling and bytes left after drop include the records allocated with each
+  scenario, 2,156–3,408 bytes per sibling (the difference between the reported value and what
+  dropping the siblings freed, read from the raw data of the smoke, standard and target runs). The
+  raw data's `process_live_peak` is the high-water mark of the whole process (setup and every
+  cohort); in the published runs it was read from a counter reset at every cohort and covered only
+  the last one (150 of 360 standard and 42 of 360 smoke documents report a value below one of
+  their cohort peaks). It is not quoted on this page; reports now refuse new raw data whose process
+  peak is below a phase peak.
+- **Resource limits**: before measuring, `scripts/bench.py` pilots every kind × workload × method
+  with 3 retained siblings of every cohort and estimates each process's peak for the requested
+  number of siblings (the profile's count, or `--scenarios`) with a 25% margin. The retain family
+  is limited to one common sibling count for all methods and workloads of a kind when the estimate
+  exceeds `--memory-share` (default 0.5) of the available memory — the smallest of available
+  physical memory, a container (cgroup) limit and the process limits — and the run is refused, with
+  the reason and the command for a larger host, when the base process alone or a single retained
+  sibling would not fit. The runs quoted on this page were planned by an earlier pilot that
+  estimated against 3 siblings instead of the requested count; none of them was limited (their
+  manifests record no retain limit), so they retained every requested sibling.
 - **One-time vs per-scenario**: ingestion and the first index are reported separately from
   per-scenario costs.
 - **Policy**: method C advances with the default `conservative` policy unless a run header says
   `policy dynamic` (`scripts/bench.py --policy dynamic`, stream family). Methods A and B do not
   depend on the policy and are measured again in every run.
+
+#### Graph sizes of the published runs
+
+Logical edges (after removing self-loops and duplicates) of the `gen-v1` graphs, read from the raw
+data of `smoke-20261221` and `standard-20261221` (the same graphs as `standard-20261220`,
+`standard-20261220-opt`, `standard-20261221-dynamic`, the Python and the analytics index runs of
+the same profile and seed); `target-20261221` (ring, directed) has 10,000,000.
+
+| Workload | smoke, directed | smoke, undirected | standard, directed | standard, undirected |
+|---|---:|---:|---:|---:|
+| ring | 4,948 | 4,948 | 300,000 | 300,000 |
+| grid | 4,971 | 3,021 | 292,884 | 191,248 |
+| components | 4,924 | 4,801 | 300,000 | 300,000 |
+| hub | 5,000 | 4,090 | 300,000 | 256,035 |
+| chain | 4,840 | 4,840 | 290,000 | 290,000 |
+
+Directed graphs serve shortest paths, strong components and flows; undirected graphs serve
+connectivity, triangles and core numbers.
+
+#### Edits per scenario of the published runs
+
+`gen-v1` drew each edit once and dropped a draw that found no candidate (a local improvement
+outside the eligible region, a weight of 1 that cannot be halved or lowered), so these SSSP
+cohorts of the published runs are not fixed-size. Counts per scenario, read from the raw data of
+`standard-20261221` (the same plans as every standard run on this page) and `smoke-20261221`:
+
+| Workload | Cohort | standard: scenarios below 30 | edits (median) | smoke: scenarios below 5 | edits (median) |
+|---|---|---:|---|---:|---|
+| ring | decrease | 41 of 100 | 27–30 (30) | 4 of 10 | 4–5 (5) |
+| ring | mixed | 9 of 100 | 29–30 (30) | 0 of 10 | 5 |
+| grid | decrease | 87 of 100 | 23–30 (28) | 5 of 10 | 4–5 (4.5) |
+| grid | mixed | 50 of 100 | 27–30 (29.5) | 1 of 10 | 4–5 (5) |
+| components | decrease | 39 of 100 | 26–30 (30) | 0 of 10 | 5 |
+| components | mixed | 13 of 100 | 28–30 (30) | 2 of 10 | 4–5 (5) |
+| hub | decrease | 34 of 100 | 27–30 (30) | 0 of 10 | 5 |
+| hub | mixed | 14 of 100 | 28–30 (30) | 1 of 10 | 4–5 (5) |
+| chain | decrease | 86 of 100 | 24–30 (28) | 1 of 10 | 4–5 (5) |
+| chain | local | 100 of 100 | 16–26 (21) | 4 of 10 | 4–5 (5) |
+| chain | mixed | 97 of 100 | 22–30 (27) | 1 of 10 | 4–5 (5) |
+
+Every other cohort had the full count, and so did every connectivity scenario (which the
+analytics index runs reuse). In `target-20261221`, 3 of 10 `decrease` scenarios had 98–99 edits
+and 1 of 10 `mixed` scenarios 99 instead of 100. Every report now lists such shortfalls. The
+default `gen-v2` draws each edit up to 64 times and reports a scenario that still falls short as
+infeasible at the requested size; on the standard profile it fills every scenario of every cohort.
 
 Hypotheses declared before measuring (not facts): on the standard `local` cohort at least 90% of
 scenarios improve at least one and at most 1% of distances; median paired branch→probe B/C ≥ 2.0;
@@ -242,6 +347,8 @@ C needs at least 50% less retained memory per sibling than A.
 
 #### Phase breakdown (stream family, median µs per scenario, `ring` workload)
 
+Materialization: **Not matched across methods in this run** (raw data from before the harness materialized the same output for every method): method A compared every distance or component label with the base version, B and C built the index diff (shortest paths) or only read the component count (connectivity). The materialize column and the workflow totals below therefore do not measure equal work; branch→probe is unaffected.
+
 | Kind | Cohort | Method | branch | edits | commit | index | probes | materialize | drop |
 |---|---|---|---|---|---|---|---|---|---|
 | conn | delete | A | 4,633 | 3.70 | 0.00 | 2,169 | 0.30 | 14.2 | 1,837 |
@@ -270,6 +377,8 @@ C needs at least 50% less retained memory per sibling than A.
 | sssp | nonimproving | C | 1.50 | 111 | 4.90 | 10.2 | 10.7 | 0.40 | 80.4 |
 
 #### Complete repeated workflow (stream family; one process = ingest + first index + every scenario's branch→probe, materialization and drop)
+
+Not a like-for-like total: the materialization of this run's raw data differs per method (see the phase breakdown).
 
 | Kind | Workload | Scenarios | A total ms [range] | B total ms [range] | C total ms [range] | A/C | B/C | C one-time − A one-time ms | A − C per scenario µs | C ahead of A after |
 |---|---|---|---|---|---|---|---|---|---|---|
@@ -433,6 +542,8 @@ same run, so the ratios are paired as above.
 
 #### Phase breakdown (stream family, median µs per scenario, `ring` workload)
 
+Materialization: **Not matched across methods in this run** (raw data from before the harness materialized the same output for every method): method A compared every distance or component label with the base version, B and C built the index diff (shortest paths) or only read the component count (connectivity). The materialize column and the workflow totals below therefore do not measure equal work; branch→probe is unaffected.
+
 | Kind | Cohort | Method | branch | edits | commit | index | probes | materialize | drop |
 |---|---|---|---|---|---|---|---|---|---|
 | conn | delete | A | 4,574 | 3.50 | 0.00 | 2,090 | 0.35 | 14.0 | 1,820 |
@@ -461,6 +572,8 @@ same run, so the ratios are paired as above.
 | sssp | nonimproving | C | 1.50 | 111 | 4.70 | 9.90 | 10.8 | 0.40 | 80.8 |
 
 #### Complete repeated workflow (stream family; one process = ingest + first index + every scenario's branch→probe, materialization and drop)
+
+Not a like-for-like total: the materialization of this run's raw data differs per method (see the phase breakdown).
 
 | Kind | Workload | Scenarios | A total ms [range] | B total ms [range] | C total ms [range] | A/C | B/C | C one-time − A one-time ms | A − C per scenario µs | C ahead of A after |
 |---|---|---|---|---|---|---|---|---|---|---|
@@ -572,7 +685,7 @@ Shortest paths, median branch→probe µs before → after (stream family):
 | ring | mixed | 9,553 → 9,501 | 10,458 → 10,743 | 9,952 → 10,231 | 1.18× → 1.19× | 0.91× → 0.87× |
 | ring | nonimproving | 10,487 → 10,536 | 10,551 → 10,701 | 139 → 137 | 74.83× → 78.72× | 1.00× → 0.96× |
 
-Complete repeated workflow (stream family), median total ms before → after:
+Complete repeated workflow (stream family), median total ms before → after (materialization not matched across methods in either run, so A/C is not like-for-like):
 
 | Kind | Workload | A | B | C | A/C before → after |
 |---|---|---|---|---|---|
@@ -675,7 +788,7 @@ Shortest paths, median branch→probe µs before → after (stream family):
 | ring | mixed | 9,722 → 9,553 | 20,470 → 10,458 | 19,684 → 9,952 | 1.13× → 1.18× | 0.48× → 0.91× |
 | ring | nonimproving | 10,818 → 10,487 | 20,285 → 10,551 | 141 → 139 | 146.25× → 74.83× | 0.53× → 1.00× |
 
-Complete repeated workflow (stream family), median total ms before → after:
+Complete repeated workflow (stream family), median total ms before → after (materialization not matched across methods in either run, so A/C is not like-for-like):
 
 | Kind | Workload | A | B | C | A/C before → after |
 |---|---|---|---|---|---|
@@ -745,6 +858,8 @@ sampled verification, would take several hundred hours on this machine
 
 #### Phase breakdown (stream family, median µs per scenario, `ring` workload)
 
+Materialization: **Not matched across methods in this run** (raw data from before the harness materialized the same output for every method): method A compared every distance or component label with the base version, B and C built the index diff (shortest paths) or only read the component count (connectivity). The materialize column and the workflow totals below therefore do not measure equal work; branch→probe is unaffected.
+
 | Kind | Cohort | Method | branch | edits | commit | index | probes | materialize | drop |
 |---|---|---|---|---|---|---|---|---|---|
 | sssp | decrease | A | 62,067 | 27.9 | 0.00 | 454,194 | 1.50 | 665 | 30,367 |
@@ -767,6 +882,8 @@ sampled verification, would take several hundred hours on this machine
 | sssp | nonimproving | C | 1.90 | 665 | 9.00 | 25.9 | 28.8 | 0.50 | 390 |
 
 #### Complete repeated workflow (stream family; one process = ingest + first index + every scenario's branch→probe, materialization and drop)
+
+Not a like-for-like total: the materialization of this run's raw data differs per method (see the phase breakdown).
 
 | Kind | Workload | Scenarios | A total ms [range] | B total ms [range] | C total ms [range] | A/C | B/C | C one-time − A one-time ms | A − C per scenario µs | C ahead of A after |
 |---|---|---|---|---|---|---|---|---|---|---|
@@ -817,7 +934,7 @@ Shortest paths, median branch→probe µs before → after (stream family):
 | ring | mixed | 496,438 → 506,530 | 609,926 → 628,399 | 584,268 → 602,424 | 1.08× → 1.12× | 0.81× → 0.81× |
 | ring | nonimproving | 534,242 → 537,150 | 610,564 → 624,994 | 744 → 725 | 838.83× → 878.71× | 0.84× → 0.83× |
 
-Complete repeated workflow (stream family), median total ms before → after:
+Complete repeated workflow (stream family), median total ms before → after (materialization not matched across methods in either run, so A/C is not like-for-like):
 
 | Kind | Workload | A | B | C | A/C before → after |
 |---|---|---|---|---|---|
@@ -840,10 +957,18 @@ workload, `local` and `delete` cohorts) through the **installed wheel** (methods
 `networkx` 3.7 (method D: `graph.copy()`, the edits, `single_source_dijkstra_path_length`). One
 method per process, 1 warm-up + 5 measured processes, rotated order. Every process compares its
 first 10 scenarios per cohort with a NetworkX recomputation on all vertices outside the timed
-blocks (0 mismatches). NetworkX returns distances only, while B and C also keep predecessors for
-path witnesses. On the standard profile NetworkX runs only the first 10 scenarios per cohort; the
-matched comparison uses exactly those scenarios for all three methods (each run's report prints
-it).
+blocks (0 mismatches). Each scenario's index, snapshot and writer (B, C) or graph copy and
+distance dictionary (D) are destroyed in its timed drop phase; only the verified scenarios copy
+their distances first, outside timing. The three runs quoted below predate this: every process
+kept the result of every scenario it timed (up to 200 indexes with their snapshots for B and C,
+up to 20 distance dictionaries for NetworkX) until it ended, so its heap grew with the scenario
+count; their reports say so. NetworkX returns distances only, while B and C also keep predecessors
+for path witnesses. On the standard profile NetworkX runs only the first 10 scenarios per cohort; the
+matched comparison uses exactly those scenarios for all three methods, paired by repetition and
+scenario (each run's report prints it). The report refuses any comparison unless every expected
+process (warm-ups included) exists and succeeded, measured the run's plan with the declared
+scenario limits and verified its first scenarios without a mismatch, and no stale process files
+are present; the three runs quoted below pass these checks.
 
 | Profile | Cohort | B (fresh index) | C (incremental) | D (NetworkX) | D/B | D/C |
 |---|---|---|---|---|---|---|
@@ -863,6 +988,7 @@ graph per scenario here because it has no cheap branching.
 ### Python end-to-end — `python-standard-20261221` (standard, workload ring, method C policy `conservative`)
 
 - 3.13.17 on Windows-11-10.0.26300-SP0; 1 warm-up + 5 measured processes per method; scenario limits {'B': None, 'C': None, 'D': 10}; each process verified its first 10 scenarios per cohort against NetworkX on all vertices (outside timing).
+- Result lifetime: **retained** (raw data from before results were released per scenario): every process kept the result of every scenario it timed (B, C: the index with its snapshot; D: the distance dictionary) until it ended, so its heap grew with every scenario and drop times exclude the results' destruction.
 
 | Method | ingest ms | first index ms |
 |---|---|---|
@@ -889,6 +1015,7 @@ Matched comparison: median branch→probe µs over the scenarios that all three 
 ### Python end-to-end — `python-standard-20261221-dynamic` (standard, workload ring, method C policy `dynamic`)
 
 - 3.13.17 on Windows-11-10.0.26300-SP0; 1 warm-up + 5 measured processes per method; scenario limits {'B': None, 'C': None}; each process verified its first 10 scenarios per cohort against NetworkX on all vertices (outside timing).
+- Result lifetime: **retained** (raw data from before results were released per scenario): every process kept the result of every scenario it timed (B, C: the index with its snapshot; D: the distance dictionary) until it ended, so its heap grew with every scenario and drop times exclude the results' destruction.
 
 | Method | ingest ms | first index ms |
 |---|---|---|
@@ -905,6 +1032,7 @@ Matched comparison: median branch→probe µs over the scenarios that all three 
 ### Python end-to-end — `python-smoke-20261221` (smoke, workload ring, method C policy `conservative`)
 
 - 3.13.17 on Windows-11-10.0.26300-SP0; 1 warm-up + 5 measured processes per method; scenario limits {'B': None, 'C': None, 'D': None}; each process verified its first 10 scenarios per cohort against NetworkX on all vertices (outside timing).
+- Result lifetime: **retained** (raw data from before results were released per scenario): every process kept the result of every scenario it timed (B, C: the index with its snapshot; D: the distance dictionary) until it ended, so its heap grew with every scenario and drop times exclude the results' destruction.
 
 | Method | ingest ms | first index ms |
 |---|---|---|
@@ -1019,6 +1147,8 @@ Matched comparison: median branch→probe µs over the scenarios that all three 
 
 #### Phase breakdown (stream family, median µs per scenario, `ring` workload)
 
+Materialization: **Not matched across methods in this run** (raw data from before the harness materialized the same output for every method): method A compared every distance or component label with the base version, B and C built the index diff (shortest paths) or only read the component count (connectivity). The materialize column and the workflow totals below therefore do not measure equal work; branch→probe is unaffected.
+
 | Kind | Cohort | Method | branch | edits | commit | index | probes | materialize | drop |
 |---|---|---|---|---|---|---|---|---|---|
 | conn | delete | A | 57.7 | 0.20 | 0.00 | 18.1 | 0.10 | 0.20 | 26.6 |
@@ -1047,6 +1177,8 @@ Matched comparison: median branch→probe µs over the scenarios that all three 
 | sssp | nonimproving | C | 0.10 | 5.50 | 0.95 | 1.00 | 1.40 | 0.10 | 3.40 |
 
 #### Complete repeated workflow (stream family; one process = ingest + first index + every scenario's branch→probe, materialization and drop)
+
+Not a like-for-like total: the materialization of this run's raw data differs per method (see the phase breakdown).
 
 | Kind | Workload | Scenarios | A total ms [range] | B total ms [range] | C total ms [range] | A/C | B/C | C one-time − A one-time ms | A − C per scenario µs | C ahead of A after |
 |---|---|---|---|---|---|---|---|---|---|---|
@@ -1132,8 +1264,10 @@ Live bytes are allocator-requested sizes from a counting allocator in the benchm
 ## Analytics indexes (0.3)
 
 Runs `indexes-standard-20261221` (strong components, triangles, core numbers) and
-`indexes-standard-flow-20261221b` (maximum flow). Profile `standard`: 50,000 vertices and about
-300,000 edges (directed for strong components and flows, undirected for triangles and cores), 100
+`indexes-standard-flow-20261221b` (maximum flow). Profile `standard`: 50,000 vertices and 300,000
+requested edges, 191,248–300,000 logical ones depending on the workload ([graph
+sizes](#graph-sizes-of-the-published-runs); directed for strong components and flows, undirected
+for triangles and cores), 100
 scenarios per cohort with 30 random edge insertions (`insert`) or deletions (`delete`) each, seed
 20261220, 1 warm-up and 5 measured process repetitions; Windows 11, i7-12700K (20 threads),
 `x86_64-pc-windows-gnu`. The source of `max flow` is the workload's source vertex and the sink the
@@ -1149,7 +1283,11 @@ target (B) and `base_index.at(target)` with the dynamic policy (C) back to back,
 runs first. Outside the timed blocks every C result is compared with the B result (component
 partition, per-node triangle counts, core numbers, flow value and minimal cut) and a difference
 aborts the process: all 180 processes of the three runs (36,000 scenarios, warm-ups included)
-finished without one. Speedup = sum of B / sum of C over the cohort's 100 scenarios in one
+finished without one. `scripts/bench_indexes.py` writes the speedup table only when every process
+of a run, warm-ups included, succeeded, verified its results and measured its slot (index,
+workload, repetition, seed, generator, the same scenarios in every repetition); otherwise its
+summary lists the problems and no speedups (`--report` re-checks a run directory; the two quoted
+runs pass). Speedup = sum of B / sum of C over the cohort's 100 scenarios in one
 process, median (min–max) over the 5 repetitions; B and C columns are per-scenario percentiles
 pooled over the repetitions; *incremental* is the share of scenarios C completed without a rebuild.
 
@@ -1231,11 +1369,20 @@ snapshot converted with `chronograph.to_networkx`): seeded Barabási–Albert gr
 DAG that orients its arcs from lower to higher node number (`dag`), a 100 × 100 grid (`grid`), and
 copies with weights drawn uniformly from 1–100 (`ba-w`, `flow`, `ba-match`). Before anything is
 timed, both results are compared: exactly, within the stated tolerance where floating-point sums
-differ, or by validity and quality where the methods legitimately differ (topological orders;
-Louvain with different random streams). A mismatch aborts the run, and the chronograph results of
+differ (every score on both sides must be a finite number; a NaN or infinite score is a
+mismatch), or by validity and quality where the methods legitimately differ (topological orders;
+Louvain with different random streams). Structural results must first be feasible on the graph:
+a topological order lists every node exactly once with every arc pointing forward, a spanning
+forest uses graph edges with their weights once each, closes no cycle and spans every component,
+a matching uses graph edges that share no endpoint, and groups (components, communities, cliques)
+are compared with their multiplicities and never list a member twice; only then are weights or
+groups compared. A mismatch aborts the run, and the chronograph results of
 the default and the single-thread process must be identical. NetworkX runs its default code paths:
 `pagerank` uses SciPy, everything else in the table is pure Python. The compressed adjacency view
-of every snapshot is built before timing; its one-time cost is the last line.
+of every snapshot is built before timing; its one-time cost is the last line. The run below was
+checked by the earlier version of these comparisons, whose tolerance check could miss a NaN score
+depending on the order of the keys and whose structural checks compared only weights or sets of
+groups (a repeated vertex, edge or group could pass); it has not been rerun since.
 
 ### Run `library-standard-20261221` — profile `standard`, commit `277e3c5`
 
@@ -1349,6 +1496,7 @@ python scripts/bench.py --profile target --workloads ring --kinds sssp --scenari
 # Analytics indexes (0.3): fresh build vs incremental at(), every result verified:
 python scripts/bench_indexes.py --profile standard
 python scripts/bench_indexes.py --profile standard --indexes flow --run-id my-flow
+python scripts/bench_indexes.py --report build/bench/my-flow   # re-check and re-render summary.md
 # Algorithm library vs NetworkX (installed wheel + networkx==3.7 and SciPy in the same environment):
 python scripts/bench_library.py --profile smoke
 python scripts/bench_library.py --profile standard --run-id my-library

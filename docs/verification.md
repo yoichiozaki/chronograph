@@ -8,7 +8,16 @@ examples, scripts, the documentation pages that run as tests, the manifests and 
 and the readme and license files that pyproject.toml packs into the distributions), never
 generated output or caches.
 A profile exits nonzero when a mandatory step fails, errors, times out or cannot run because a tool
-is missing; a missing tool is never reported as a pass.
+is missing; a missing tool is never reported as a pass. Exit code 0 is not enough either: a test
+step that prints no recognized summary, executes no test (for example everything filtered out or
+skipped), skips a test for a reason that is not a known platform condition, runs another number
+of tests than a fixed suite has (the acceptance contract: 8, its oracle alone: 2) or, for the
+property campaign, reports fewer than 1,000 directed or undirected histories is recorded as
+INCOMPLETE and fails the profile. The known skips are the free-threaded-only GIL check on
+GIL-enabled interpreters and the NumPy interop test (NumPy is not a test requirement); the Python
+suite runs verbosely so that every skip reason is in the log, and the GPU tests name their adapter
+or state that none was found (they return without running, which CI forbids with
+`CHRONOGRAPH_REQUIRE_GPU=1`).
 
 | POSIX | PowerShell |
 |---|---|
@@ -25,13 +34,19 @@ and are deleted when the profile ends; set `CHRONOGRAPH_KEEP_TEMP=1` to keep the
 Logs and summaries always stay under `build/evidence/`.
 
 **quick** — `cargo fmt --check`; `cargo clippy --workspace --all-targets -D warnings`; native tests
-(`cargo test --locked`, including the quick property subset); the same fmt/clippy/test trio for the
-benchmark harness, which is a separate Cargo workspace (`crates/chronograph-bench`, own `Cargo.lock`,
-so its output-only `serde_json` dependency never enters the lockfile shipped in the source
-distribution); the Rust Tokyo example; `ruff check` and `ruff format --check` (pinned in
-`requirements-dev.txt`); documentation links; the license metadata (MIT OR Apache-2.0 in every
-Cargo manifest and in `pyproject.toml`, license files present); `THIRD-PARTY-NOTICES.txt` against
-Cargo.lock (`scripts/third_party_notices.py --check`); the acceptance oracle.
+(`cargo test --locked`, including the quick property subset and the WebAssembly protocol tests,
+which run natively); the same fmt/clippy/test trio for the benchmark harness, which is a separate
+Cargo workspace (`crates/chronograph-bench`, own `Cargo.lock`, so its output-only `serde_json`
+dependency never enters the lockfile shipped in the source distribution) and for the GPU kernels,
+a third workspace (`crates/chronograph-gpu`, own `Cargo.lock`; its tests name the adapter they ran
+on or skip without one); the Rust Tokyo example; `ruff check` and `ruff format --check` (pinned in
+`requirements-dev.txt`); the self-tests of the benchmark and verification scripts
+(`tests/scripts`, standard library only); the tests of the documentation site generator
+(`tests/site/test_build_site.py`, run with the pinned tool environment because they need
+`markdown`); documentation links; the license metadata (MIT OR
+Apache-2.0 in every Cargo manifest and in `pyproject.toml`, license files present);
+`THIRD-PARTY-NOTICES.txt` against Cargo.lock (`scripts/third_party_notices.py --check`); the
+acceptance oracle.
 
 **full** — quick plus: release-mode tests (deep-history and long-chain stress in subprocesses at
 full size); rustdoc with `-D warnings` and doc tests; the full property campaign (1,000 directed
@@ -43,10 +58,17 @@ instrumented build of the extension module (`cargo llvm-cov show-env`, then
 `cargo llvm-cov report --object`), because the algorithm library is verified mainly by the Python
 oracles; the step also reports the versioned core and the algorithm library separately;
 dependency advisories
-(`cargo audit --deny warnings` on both lockfiles) and the license inventory (an SPDX expression
-passes when it can be satisfied without a copyleft license, e.g. `MIT OR Apache-2.0 OR
-LGPL-2.1-or-later`). Coverage and advisories are mandatory steps: a missing tool is reported as
-UNAVAILABLE and fails the profile. The `x86_64-pc-windows-gnu` Rust toolchain ships no profiler
+(`cargo audit --deny warnings` on the lockfiles of all three Cargo workspaces: the root, the
+benchmark harness and the GPU kernels) and the license inventory of the same three workspaces
+(`licenses-cargo.json` attributes every crate to the workspaces that use it; a workspace whose
+metadata cannot be read, or a `Cargo.lock` outside these workspaces, fails the step). The license
+policy is an explicit list of reviewed licenses in `scripts/verify.py` — MIT, Apache-2.0 (also with
+the LLVM exception), BSD-2-Clause, ISC, Zlib and Unicode-3.0: an SPDX expression passes when one of
+its alternatives uses these alone, so `MIT OR Apache-2.0 OR LGPL-2.1-or-later` passes and
+`MIT AND EPL-2.0` does not; any other identifier (copyleft or not, `LicenseRef-…` included), any
+other exception and any malformed expression fail the step until the license is reviewed. Coverage
+and advisories are mandatory steps: a missing tool is reported as UNAVAILABLE and fails the
+profile. The `x86_64-pc-windows-gnu` Rust toolchain ships no profiler
 runtime, so on a Windows host without the MSVC tools coverage is UNAVAILABLE and the profile cannot
 pass locally; the CI job `full profile` runs the whole profile on Linux. The wheel has no Python
 runtime dependencies, so there is no Python advisory scan; development and test tools are pinned in
@@ -74,6 +96,18 @@ extension) followed by acceptance, and an external Cargo project that depends on
 
 **bench** — the smoke and standard benchmark profiles (`scripts/bench.py`) and their reports
 (`scripts/bench_report.py`); `--with-target` adds the stretch profile when resources allow.
+
+**Outside the profiles: the real WebAssembly module.** No profile builds the `wasm32` module or
+runs the JavaScript wrapper; the profiles check the WebAssembly protocol natively only. The smoke
+test of the real module through the wrapper (`tests/wasm/smoke.mjs`) runs in the CI job `wasm` (see
+[below](#continuous-integration)) or by hand, with the `wasm32-unknown-unknown` Rust target and
+Node.js installed:
+
+```bash
+rustup target add wasm32-unknown-unknown
+cargo build --locked --profile wasm --target wasm32-unknown-unknown -p chronograph-wasm
+node tests/wasm/smoke.mjs   # or: node tests/wasm/smoke.mjs path/to/chronograph_wasm.wasm
+```
 
 ## Test inventory
 
@@ -108,9 +142,10 @@ extension) followed by acceptance, and an external Cargo project that depends on
 | Properties | `tests/properties.rs` | proptest version trees vs model oracles (see below); quick subset in every run, 1,000 + 1,000 histories in `full` |
 | Controls | `tests/controls.rs`, `tests/remote.rs`, `crates/chronograph-wasm/src/tests.rs` + `scripts/mutation_controls.py` | 39 deliberate mutants, each caught by a named test |
 | Stress | `tests/stress.rs` | 1,000,000-commit drop and 100,000-vertex chain traversals on 256 KiB stacks in child processes |
-| External algorithm | `crates/chronograph-ext-example/tests` | public extension API on branches and deletions; failing user algorithm |
+| External algorithm | `crates/chronograph-ext-example/tests` | public extension API on branches and deletions against fresh builds and an independent count; retained empty, reweight-only, one-edge and node-removal siblings of a 20,000-node base share or copy only the degree histogram; failing user algorithm |
 | Algorithm library | `tests/python/test_alg_*.py`, `crates/chronograph-core/src/algorithms/hashing.rs` (BLAKE2b vectors) | more than 300 static algorithms against NetworkX's pure-Python implementations (exact equality where NetworkX is deterministic: WL hashes, planar embeddings, Kuratowski subgraphs, Kernighan–Lin, label propagation, triadic census, PageRank, generators), brute force (orderings, colorings, subsets, permutations, Hamiltonian paths, treewidth, feedback arc sets, Tutte evaluations), exact rational elimination (resistance distances), an independent Jacobi eigen-solver and Taylor-series exponentials (spectra, communicability), the push algorithm's error bound and closed forms |
 | Python | `tests/python/test_*.py`, `acceptance/test_public.py` | the installed package: API and validation, exception classes and pickling, policies and directions with a pure-Python Dijkstra and union-find oracle over random histories, merges with a pure-Python three-way oracle, the 0.3 indexes and algorithms against pure-Python definitions and NetworkX, content digests recomputed with `hashlib`, persistence and corruption, NetworkX interop with NetworkX as an independent oracle, threads (also free-threaded), every documentation example; the independent acceptance contract |
+| Scripts | `tests/scripts/test_*.py`, `crates/chronograph-bench/src` (`cargo test`) | the verification gates: zero executed or entirely skipped tests, unrecognized summaries, unexplained skips, wrong contract totals and missing or short campaign counters are INCOMPLETE while recognized platform skips pass; the benchmark report refuses runs whose records lack an oracle comparison, cover fewer vertices than their verification mode promises (all for smoke and standard, a labelled sample for target) or were not verified at all, documents that do not match their slot (seed, policy, method, repetition), changed generators, missing, truncated or reordered records and different plans of the same shape, and before/after comparisons across seeds, flags, machines or plans; the harness rejects unknown `--verify` modes and records the same plan fingerprints for every method; the default generator `gen-v2` reaches the requested number of logical edges on every workload in both directions and fills every requested edit or reports the scenario as infeasible while `gen-v1` stays reproduced exactly, and the reports print every workload's actual edge count and every cohort whose scenarios have fewer edits than declared; retained bytes per sibling do not change with the size of the harness's records (identical handles, records of 10 bytes and 100 KB); the process live peak covers an earlier, larger cohort and the setup, and reports refuse a process peak below a phase peak; methods A, B and C materialize the same changed distances (improved, newly unreachable and newly reachable vertices) and component labels (merged and split components), a wrong list is an oracle mismatch, and reports label raw data without matched materialization and refuse unverified or mixed materialization; the Python end-to-end report refuses failed, missing, stale or unverified processes, other plans, limits and policies, and pairs methods by repetition and scenario; the Python end-to-end benchmark destroys every scenario's result in its drop phase (with fake library objects, at most one scenario's index, snapshot or distance dictionary is alive besides the base version's, for any number of scenarios) and verifies the distances copied by the first scenarios on every vertex, and its report labels raw data that retained every result and refuses copies beyond the verified scenarios or processes of both kinds; the index benchmark summary lists the problems instead of speedups after a failed, missing, foreign or unverified process (warm-ups included) or a document that did not measure its slot; the benchmark, index and Python drivers refuse settings without a measured repetition (zero or negative repetitions, negative warm-ups, empty selections) before building anything, and the reports refuse runs without a measured process or with empty cohorts; the memory pilot estimates the requested sibling count (not its own 3), applies one common retain limit to all methods and workloads, honours smaller explicit counts and refuses a base or a single sibling over the cap; the library benchmark's tolerance check rejects NaN, infinite and non-numeric scores on either side and in any key order, and its structural checks reject orders with repeated or missing nodes, forests with repeated, foreign or reweighted edges, cycles or unspanned components, matchings with a node matched twice or a non-edge, and groups listed twice or with a repeated member, while valid alternatives of equal optimal weight pass; the full profile audits the lockfiles of the root, benchmark and GPU workspaces and inventories their licenses with workspace attribution, and a failing workspace or a Cargo.lock outside them fails it; the license gate passes only reviewed SPDX licenses and exceptions (one approved alternative suffices, every part of a conjunction must be approved) and refuses unknown, `LicenseRef`, copyleft-only and malformed expressions; the CI wheel matrix has a leg for every wheel family on every OS/architecture and keeps every tested version on Linux x86_64 and Windows |
 
 No test compares the library only with itself: oracles are Bellman-Ford, Edmonds–Karp, plain-map
 models, reference traversals, definitions evaluated by brute force (deleting elements and
@@ -218,13 +253,20 @@ writes minimized reports, and that the promoted reductions fail on that mutant.
 
 ## Continuous integration
 
-`.github/workflows/ci.yml` (read-only token, actions pinned by commit SHA) runs on every push and
-pull request: the quick profile, rustdoc and doc tests and release-mode tests on Ubuntu, Windows
-(MSVC) and macOS; the complete full profile on Ubuntu (property campaign, mutation controls, FFI
-pass, smoke benchmark, line coverage, advisories; `cargo-llvm-cov` 0.9.4 and `cargo-audit` 0.23.0
-are installed from their release archives after a SHA-256 check); an MSRV job (Rust 1.88.0,
-`chronograph-core`); and the dist profile for CPython 3.11, 3.12, 3.13, 3.14, 3.15, 3.14t and 3.15t
-on Ubuntu and Windows, 3.11, 3.15 and 3.15t on macOS (arm64) and 3.15 on Ubuntu arm64. Evidence
+`.github/workflows/ci.yml` (read-only token, actions pinned by commit SHA) runs for pushes to
+`main`, for every pull request and on manual dispatch; a push to another branch runs nothing until
+a pull request is opened for it. Its jobs: the quick profile, rustdoc and doc tests and
+release-mode tests on Ubuntu, Windows (MSVC) and macOS; the complete full profile on Ubuntu
+(property campaign, mutation controls, FFI pass, smoke benchmark, line coverage, advisories;
+`cargo-llvm-cov` 0.9.4 and `cargo-audit` 0.23.0 are installed from their release archives after a
+SHA-256 check); an MSRV job (Rust 1.88.0, `chronograph-core`); `wasm`, which builds the real
+`wasm32` module and runs `node tests/wasm/smoke.mjs` through the JavaScript wrapper on the
+runner's Node.js; `gpu`, which runs the GPU kernels' tests on Mesa's software Vulkan driver
+(lavapipe) with `CHRONOGRAPH_REQUIRE_GPU=1` and a small GPU benchmark; and the dist profile for CPython 3.11, 3.12, 3.13, 3.14, 3.15, 3.14t and 3.15t
+on Ubuntu and Windows, 3.11, 3.14t, 3.15 and 3.15t on macOS (arm64) and 3.11, 3.14t and 3.15 on
+Ubuntu arm64, so that every OS/architecture builds and installs each wheel family (`cp311-abi3`,
+`cp314-cp314t`, `cp315-abi3.abi3t`) under a matching interpreter (`tests/scripts/test_ci_matrix.py`
+checks the matrix). Evidence
 directories are uploaded as workflow artifacts. The long benchmark study is not part of
 pull-request checks (`.github/workflows/bench.yml` runs only on manual dispatch). Observed runs are
 recorded in [`STATUS.md`](../STATUS.md); a platform is only reported as verified after a run was

@@ -15,8 +15,9 @@ Chronograph is unreleased. Before any public package release:
 4. Benchmarks rerun with `python scripts/verify.py --profile bench` on documented hardware; tables in
    `docs/performance.md` regenerated with `scripts/bench_report.py --update-docs`; adverse cases kept;
    the algorithm library compared with NetworkX again (`scripts/bench_library.py`).
-5. `cargo audit` shows no unreviewed advisories for both lockfiles (the wheel has no Python runtime
-   dependencies); dependency licenses reviewed (`build/evidence/*/licenses*`);
+5. `cargo audit` shows no unreviewed advisories for the three lockfiles (root,
+   `crates/chronograph-bench`, `crates/chronograph-gpu`; the wheel has no Python runtime
+   dependencies); dependency licenses of all three workspaces reviewed (`build/evidence/*/licenses*`);
    `THIRD-PARTY-NOTICES.txt` current (`python scripts/third_party_notices.py --check`, part of the
    quick profile).
 6. Line coverage of `chronograph-core` ≥ 90% (cargo-llvm-cov over the Rust tests and the Python
@@ -25,7 +26,9 @@ Chronograph is unreleased. Before any public package release:
    dated.
 8. Wheels for every supported platform built by CI from the tagged commit — `cp311-abi3`,
    `cp314-cp314t` and `cp315-abi3.abi3t` per OS/architecture (see
-   [stability](stability.md#supported-platforms)); checksums published with the artifacts; an
+   [stability](stability.md#supported-platforms)); the wheel matrix has a leg per family on each
+   OS/architecture (`tests/scripts/test_ci_matrix.py`), so check in the run that every such leg
+   built and installed its wheel; checksums published with the artifacts; an
    sdist built and installed from scratch. Document that the 3.15+ wheel needs pip 26.1+ or a
    current uv.
 9. `mypy.stubtest` and `mypy --strict` green in the dist profile; every documentation example runs

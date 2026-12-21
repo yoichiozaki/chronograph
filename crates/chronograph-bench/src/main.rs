@@ -3,7 +3,7 @@
 //! ```text
 //! chronograph-bench run --profile standard --workload ring --method C --family stream --rep 1
 //!        [--kind sssp|conn] [--seed N] [--scenarios K] [--retain-limit K] [--verify all|sample|none]
-//!        [--cohorts local,delete]
+//!        [--cohorts local,delete] [--generator gen-v1|gen-v2]
 //! chronograph-bench export --profile smoke --workload ring --kind sssp --out plan.json
 //! chronograph-bench indexes --profile standard --workload ring --index scc|triangles|cores|flow
 //!        [--rep N] [--seed N] [--scenarios K] [--verify all|none]
@@ -14,7 +14,9 @@
 //! unsupported). Families: `stream` (one live scenario at a time) and `retain` (all siblings of
 //! a cohort kept alive). Timed blocks contain no printing; every query result is consumed
 //! through `black_box`. Verification against an independent oracle runs outside timed blocks.
-//! Output: one JSON document on stdout (`schema = chronograph-bench/1`).
+//! Output: one JSON document on stdout (`schema = chronograph-bench/2`). Schema 2 adds the
+//! fingerprints `plan_digest` (graph, probes and every scenario) and per-record
+//! `scenario_digest`, so reports can prove that compared records measured identical inputs.
 
 mod conventional;
 mod indexes;
@@ -25,12 +27,13 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use chronograph_core::{
-    Components, ConnectivityOptions, Graph, ShortestPaths, Snapshot, SsspOptions, UpdatePolicy,
+    Components, ConnectivityOptions, DistanceChange, Graph, ShortestPaths, Snapshot, SsspOptions,
+    UpdatePolicy,
 };
 use serde_json::{Value, json};
 
 use conventional::{Conventional, Oracle, UNREACHABLE};
-use workload::{BaseGraph, Edit, PROFILES, Profile, Rng, Scenario};
+use workload::{BaseGraph, Edit, Generator, PROFILES, Profile, Rng, Scenario};
 
 #[global_allocator]
 static ALLOC: memory::Counting = memory::Counting;
@@ -58,6 +61,39 @@ enum Kind {
     Conn,
 }
 
+/// Vertices compared with the oracle per scenario. `None` is for unverified pilots and
+/// diagnostics only: `scripts/bench_report.py` refuses to report such runs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Verify {
+    All,
+    Sample,
+    None,
+}
+
+/// Vertex draws (with replacement) per scenario under [`Verify::Sample`].
+const SAMPLE_SIZE: usize = 2000;
+
+impl Verify {
+    fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "all" => Ok(Verify::All),
+            "sample" => Ok(Verify::Sample),
+            "none" => Ok(Verify::None),
+            other => Err(format!(
+                "--verify must be all, sample or none, not {other:?}"
+            )),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Verify::All => "all",
+            Verify::Sample => "sample",
+            Verify::None => "none",
+        }
+    }
+}
+
 struct Args {
     command: String,
     profile: Profile,
@@ -69,18 +105,22 @@ struct Args {
     seed: u64,
     scenarios: Option<usize>,
     retain_limit: Option<usize>,
-    verify: String,
+    verify: Verify,
     cohorts: Option<Vec<String>>,
     out: Option<String>,
     /// Update policy of method C's indexes (shortest paths and connectivity).
     policy: UpdatePolicy,
     /// Index kind of the `indexes` command.
     index: String,
+    /// Workload and plan generator version.
+    generator: Generator,
 }
 
-fn parse_args() -> Result<Args, String> {
-    let mut it = std::env::args().skip(1);
-    let command = it.next().ok_or("missing command (run | export)")?;
+fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
+    let mut it = args.into_iter();
+    let command = it
+        .next()
+        .ok_or("missing command (run | export | indexes)")?;
     let mut a = Args {
         command,
         profile: PROFILES[0],
@@ -92,11 +132,12 @@ fn parse_args() -> Result<Args, String> {
         seed: 20261220,
         scenarios: None,
         retain_limit: None,
-        verify: "all".into(),
+        verify: Verify::All,
         cohorts: None,
         out: None,
         policy: UpdatePolicy::Conservative,
         index: "scc".into(),
+        generator: Generator::V2,
     };
     while let Some(flag) = it.next() {
         let val = it.next().ok_or(format!("missing value for {flag}"))?;
@@ -142,7 +183,7 @@ fn parse_args() -> Result<Args, String> {
             "--retain-limit" => {
                 a.retain_limit = Some(val.parse().map_err(|e| format!("--retain-limit: {e}"))?)
             }
-            "--verify" => a.verify = val,
+            "--verify" => a.verify = Verify::parse(&val)?,
             "--cohorts" => a.cohorts = Some(val.split(',').map(str::to_string).collect()),
             "--out" => a.out = Some(val),
             "--index" => {
@@ -158,8 +199,13 @@ fn parse_args() -> Result<Args, String> {
                     _ => return Err("policy must be conservative or dynamic".into()),
                 }
             }
+            "--generator" => a.generator = Generator::parse(&val)?,
             other => return Err(format!("unknown flag {other}")),
         }
+    }
+    if a.command == "indexes" && a.verify == Verify::Sample {
+        // Every incremental index result is compared with a fresh build as a whole.
+        return Err("indexes: --verify must be all or none".into());
     }
     Ok(a)
 }
@@ -199,16 +245,16 @@ fn probes(n: usize, seed: u64) -> Vec<u32> {
     (0..PROBES).map(|_| rng.below(n as u64) as u32).collect()
 }
 
-fn verify_indices(n: usize, mode: &str, seed: u64, scenario: usize) -> Vec<u32> {
+fn verify_indices(n: usize, mode: Verify, seed: u64, scenario: usize) -> Vec<u32> {
     match mode {
-        "all" => (0..n as u32).collect(),
-        "sample" => {
+        Verify::All => (0..n as u32).collect(),
+        Verify::Sample => {
             let mut rng = Rng::new(seed, 555, scenario as u64);
-            (0..2000.min(n))
+            (0..SAMPLE_SIZE.min(n))
                 .map(|_| rng.below(n as u64) as u32)
                 .collect()
         }
-        _ => Vec::new(),
+        Verify::None => Vec::new(),
     }
 }
 
@@ -218,6 +264,66 @@ struct Setup {
     oracle: Oracle,
     names: Named,
     probes: Vec<u32>,
+    /// Canonical component label (smallest member index) of every vertex of the base version,
+    /// from the oracle (connectivity only): what the connectivity materialization compares with.
+    base_components: Vec<u32>,
+}
+
+/// The output of the timed materialization phase, the same observable result for every method:
+/// the vertices whose shortest-path distance, or whose canonical component label (smallest member
+/// index), differs from the base version, with the base and the scenario value, in vertex order
+/// (`None` = unreachable). It is compared with the oracle and dropped outside the timed blocks.
+#[derive(Debug, PartialEq)]
+enum Materialized {
+    /// Method A's distance changes.
+    Distances(Vec<(u32, Option<u64>, Option<u64>)>),
+    /// `ShortestPaths::diff` of the base and the scenario index (by node ID, `u128` costs).
+    PathDiff(Vec<DistanceChange>),
+    /// Component label changes (every method).
+    Components(Vec<(u32, u32, u32)>),
+}
+
+impl Materialized {
+    fn len(&self) -> usize {
+        match self {
+            Materialized::Distances(v) => v.len(),
+            Materialized::PathDiff(v) => v.len(),
+            Materialized::Components(v) => v.len(),
+        }
+    }
+
+    /// The changes in method A's representation, for comparison with the oracle.
+    fn normalized(self) -> Materialized {
+        match self {
+            Materialized::PathDiff(v) => Materialized::Distances(
+                v.into_iter()
+                    .map(|(node, old, new)| {
+                        let to_u64 = |d: Option<u128>| {
+                            d.map(|d| u64::try_from(d).unwrap_or(UNREACHABLE - 1))
+                        };
+                        (node_index(&node), to_u64(old), to_u64(new))
+                    })
+                    .collect(),
+            ),
+            other => other,
+        }
+    }
+}
+
+/// Index of a generated node ID (`v` followed by the zero-padded index; every profile has at
+/// most 10^7 vertices, so ID order is index order).
+fn node_index(name: &str) -> u32 {
+    name[1..].parse().expect("generated node IDs")
+}
+
+/// Canonical label changes from per-vertex labels (each the smallest index of its component).
+fn label_changes(base: &[u32], labels: impl Iterator<Item = (u32, u32)>) -> Vec<(u32, u32, u32)> {
+    let mut out: Vec<(u32, u32, u32)> = labels
+        .filter(|&(v, label)| base[v as usize] != label)
+        .map(|(v, label)| (v, base[v as usize], label))
+        .collect();
+    out.sort_unstable();
+    out
 }
 
 enum Base {
@@ -317,12 +423,13 @@ enum Live {
 struct Outcome {
     live: Live,
     record: serde_json::Map<String, Value>,
+    materialized: Materialized,
 }
 
 fn run_scenario(a: &Args, s: &Setup, base: &Base, sc: &Scenario) -> Outcome {
     let mut rec = serde_json::Map::new();
     let source = s.graph.source;
-    let (branch_ns, edit_ns, commit_ns, index_ns, probe_ns, mat_ns, live);
+    let (branch_ns, edit_ns, commit_ns, index_ns, probe_ns, mat_ns, live, materialized);
     match base {
         Base::A {
             conv,
@@ -358,15 +465,23 @@ fn run_scenario(a: &Args, s: &Setup, base: &Base, sc: &Scenario) -> Outcome {
             black_box(acc);
             probe_ns = ns(t);
             let t = Instant::now();
-            let changed = match a.kind {
-                Kind::Sssp => dist.iter().zip(base_dist).filter(|(x, y)| x != y).count(),
-                Kind::Conn => labels
-                    .iter()
-                    .zip(base_labels)
-                    .filter(|(x, y)| x != y)
-                    .count(),
+            let reach = |d: u64| (d != UNREACHABLE).then_some(d);
+            materialized = match a.kind {
+                Kind::Sssp => Materialized::Distances(
+                    dist.iter()
+                        .zip(base_dist)
+                        .enumerate()
+                        .filter(|(_, (x, y))| x != y)
+                        .map(|(v, (&x, &y))| (v as u32, reach(y), reach(x)))
+                        .collect(),
+                ),
+                // BFS labels are canonical: every component is labelled by its smallest index.
+                Kind::Conn => Materialized::Components(label_changes(
+                    base_labels,
+                    labels.iter().enumerate().map(|(v, &l)| (v as u32, l)),
+                )),
             };
-            black_box(changed);
+            black_box(materialized.len());
             mat_ns = ns(t);
             live = Live::A {
                 _adjacency: c,
@@ -423,12 +538,22 @@ fn run_scenario(a: &Args, s: &Setup, base: &Base, sc: &Scenario) -> Outcome {
             black_box(acc);
             probe_ns = ns(t);
             let t = Instant::now();
-            let changed = match (&paths, &comps) {
-                (Some(pp), _) => pp.diff(base_paths.as_ref().unwrap()).unwrap().len(),
-                (_, Some(cc)) => cc.component_count(),
+            materialized = match (&paths, &comps) {
+                (Some(pp), _) => {
+                    Materialized::PathDiff(base_paths.as_ref().unwrap().diff(pp).unwrap())
+                }
+                // Components are sorted and ordered by their smallest ID, which is the canonical
+                // label of every member (IDs order like their indices).
+                (_, Some(cc)) => Materialized::Components(label_changes(
+                    &s.base_components,
+                    cc.components().iter().flat_map(|members| {
+                        let label = node_index(&members[0]);
+                        members.iter().map(move |m| (node_index(m), label))
+                    }),
+                )),
                 _ => unreachable!(),
             };
-            black_box(changed);
+            black_box(materialized.len());
             mat_ns = ns(t);
             if let Some(pp) = &paths {
                 let st = pp.stats();
@@ -470,10 +595,17 @@ fn run_scenario(a: &Args, s: &Setup, base: &Base, sc: &Scenario) -> Outcome {
     }
     rec.insert("edits".into(), json!(sc.edits().count()));
     rec.insert("commits".into(), json!(sc.commits.len()));
-    Outcome { live, record: rec }
+    rec.insert("materialized_changes".into(), json!(materialized.len()));
+    Outcome {
+        live,
+        record: rec,
+        materialized,
+    }
 }
 
-/// Compares a scenario result with the oracle (outside timed blocks).
+/// Compares a scenario result and its materialized changes with the oracle (outside timed
+/// blocks); any difference counts as a mismatch.
+#[allow(clippy::too_many_arguments)]
 fn verify(
     a: &Args,
     s: &Setup,
@@ -481,10 +613,12 @@ fn verify(
     idx: usize,
     live: &Live,
     base_oracle: &[u64],
+    materialized: Materialized,
     rec: &mut serde_json::Map<String, Value>,
 ) {
-    let check = verify_indices(s.graph.n, &a.verify, a.seed, idx);
+    let check = verify_indices(s.graph.n, a.verify, a.seed, idx);
     let mut mismatches = 0u64;
+    let full = a.verify != Verify::None;
     match a.kind {
         Kind::Sssp => {
             let expect = s.oracle.distances(sc, s.graph.source);
@@ -516,6 +650,20 @@ fn verify(
                 };
                 mismatches += (got != want) as u64;
             }
+            if full {
+                let reach = |d: u64| (d != UNREACHABLE).then_some(d);
+                let want: Vec<_> = expect
+                    .iter()
+                    .zip(base_oracle)
+                    .enumerate()
+                    .filter(|(_, (x, y))| x != y)
+                    .map(|(v, (&x, &y))| (v as u32, reach(y), reach(x)))
+                    .collect();
+                match materialized.normalized() {
+                    Materialized::Distances(got) => mismatches += (got != want) as u64,
+                    _ => unreachable!(),
+                }
+            }
         }
         Kind::Conn => {
             let (reps, count) = s.oracle.components(sc);
@@ -536,10 +684,21 @@ fn verify(
                 }
                 _ => unreachable!(),
             }
+            if full {
+                let want = label_changes(
+                    &s.base_components,
+                    reps.iter().enumerate().map(|(v, &r)| (v as u32, r)),
+                );
+                match materialized {
+                    Materialized::Components(got) => mismatches += (got != want) as u64,
+                    _ => unreachable!(),
+                }
+            }
             rec.insert("components".into(), json!(count));
         }
     }
     rec.insert("verified_vertices".into(), json!(check.len()));
+    rec.insert("materialized_verified".into(), json!(full));
     rec.insert("mismatches".into(), json!(mismatches));
 }
 
@@ -563,11 +722,62 @@ fn sharing(base: &Base, live: &Live) -> Value {
     }
 }
 
+/// Memory accounting of one cohort after its scenarios ran. `kept` holds the retained siblings
+/// (empty for the stream family) and `bookkeeping` the harness's records and samples, which stay
+/// live throughout: the retained state is what dropping only the siblings frees, so record sizes
+/// never enter `bytes_per_retained_sibling`. The handle vector's buffer, the bookkeeping (size of
+/// a copy) and whatever else stays allocated after the drop are reported separately.
+fn cohort_memory<T>(
+    live_before: usize,
+    peak: usize,
+    kept: Vec<T>,
+    bookkeeping: &[&[Value]],
+) -> Value {
+    let retained = kept.len();
+    let live_retained = memory::live();
+    let mut kept = kept;
+    let t = Instant::now();
+    kept.clear(); // the sibling states only; the vector keeps its buffer
+    let drop_all_ns = ns(t);
+    let live_released = memory::live();
+    drop(kept);
+    let live_after = memory::live();
+    let state = live_retained.saturating_sub(live_released);
+    let harness: usize = bookkeeping
+        .iter()
+        .map(|items| memory::size_of_copy(items))
+        .sum();
+    let left = live_after as i64 - live_before as i64;
+    json!({
+        "live_before": live_before,
+        "peak_during": peak,
+        "peak_delta": peak - live_before,
+        "retained": retained,
+        "live_with_retained": live_retained,
+        "live_after_release": live_released,
+        "retained_state_bytes": state,
+        "bytes_per_retained_sibling": if retained > 0 { state as f64 / retained as f64 } else { 0.0 },
+        "handle_vector_bytes": live_released.saturating_sub(live_after),
+        "drop_all_ns": drop_all_ns,
+        "live_after_drop": live_after,
+        "leaked_after_drop": left,
+        "harness_record_bytes": harness,
+        "residual_after_drop": left - harness as i64,
+    })
+}
+
 fn run(a: &Args) -> Value {
     let p = a.profile;
     let directed = a.kind == Kind::Sssp;
     let t = Instant::now();
-    let graph = workload::generate(&a.workload, p.vertices, p.edges, a.seed, directed);
+    let graph = workload::generate(
+        a.generator,
+        &a.workload,
+        p.vertices,
+        p.edges,
+        a.seed,
+        directed,
+    );
     let tree = workload::shortest_path_tree(&graph);
     let siblings = a.scenarios.unwrap_or(p.siblings);
     let cohort_names: Vec<String> = a.cohorts.clone().unwrap_or_else(|| match a.kind {
@@ -584,20 +794,29 @@ fn run(a: &Args) -> Value {
         .iter()
         .map(|c| {
             let plan = match a.kind {
-                Kind::Sssp => workload::sssp_plan(&graph, &tree, c, siblings, p.edits, a.seed),
-                Kind::Conn => workload::conn_plan(&graph, c, siblings, p.edits, a.seed),
+                Kind::Sssp => {
+                    workload::sssp_plan(a.generator, &graph, &tree, c, siblings, p.edits, a.seed)
+                }
+                Kind::Conn => {
+                    workload::conn_plan(a.generator, &graph, c, siblings, p.edits, a.seed)
+                }
             };
             (c.clone(), plan)
         })
         .collect();
     let reachable = tree.dist.iter().filter(|d| d.is_some()).count();
-    let setup_data = Setup {
+    let mut setup_data = Setup {
         oracle: Oracle::new(&graph),
         names: Named::new(graph.n),
         probes: probes(graph.n, a.seed),
+        base_components: Vec::new(),
         graph,
     };
     let generation_ns = ns(t);
+    if a.kind == Kind::Conn {
+        setup_data.base_components = setup_data.oracle.components(&Scenario::default()).0;
+    }
+    let plan_digest = workload::plan_digest(&setup_data.graph, &setup_data.probes, &plans);
     let base_oracle = match a.kind {
         Kind::Sssp => setup_data
             .oracle
@@ -619,8 +838,25 @@ fn run(a: &Args) -> Value {
             if a.family == Family::Retain && i >= retain_cap {
                 break;
             }
-            let Outcome { live, mut record } = run_scenario(a, &setup_data, &base, sc);
-            verify(a, &setup_data, sc, i, &live, &base_oracle, &mut record);
+            let Outcome {
+                live,
+                mut record,
+                materialized,
+            } = run_scenario(a, &setup_data, &base, sc);
+            verify(
+                a,
+                &setup_data,
+                sc,
+                i,
+                &live,
+                &base_oracle,
+                materialized,
+                &mut record,
+            );
+            record.insert("scenario_digest".into(), json!(sc.digest()));
+            record.insert("edits_requested".into(), json!(sc.requested));
+            // Requested edits the generator found no candidate for (infeasible under gen-v2).
+            record.insert("edits_missing".into(), json!(sc.missing_edits()));
             match a.family {
                 Family::Stream => {
                     let t = Instant::now();
@@ -636,34 +872,24 @@ fn run(a: &Args) -> Value {
             }
             records.push(Value::Object(record));
         }
-        let live_retained = memory::live();
         let peak = memory::peak();
-        let retained = kept.len();
-        let t = Instant::now();
-        drop(kept);
-        let drop_all_ns = ns(t);
-        let live_after = memory::live();
+        let memory = cohort_memory(
+            live_before,
+            peak,
+            kept,
+            &[records.as_slice(), sharing_samples.as_slice()],
+        );
         cohorts.push(json!({
             "cohort": name,
             "scenarios": records.len(),
             "records": records,
-            "memory": {
-                "live_before": live_before,
-                "peak_during": peak,
-                "peak_delta": peak - live_before,
-                "retained": retained,
-                "live_with_retained": live_retained,
-                "bytes_per_retained_sibling": if retained > 0 { (live_retained - live_before) as f64 / retained as f64 } else { 0.0 },
-                "drop_all_ns": drop_all_ns,
-                "live_after_drop": live_after,
-                "leaked_after_drop": live_after as i64 - live_before as i64,
-            },
+            "memory": memory,
             "sharing_samples": sharing_samples,
         }));
     }
     json!({
-        "schema": "chronograph-bench/1",
-        "generator": workload::GENERATOR_VERSION,
+        "schema": "chronograph-bench/2",
+        "generator": a.generator.as_str(),
         "chronograph_core": chronograph_core::VERSION,
         "profile": p.name,
         "workload": a.workload,
@@ -673,7 +899,8 @@ fn run(a: &Args) -> Value {
         "family": match a.family { Family::Stream => "stream", Family::Retain => "retain" },
         "rep": a.rep,
         "seed": a.seed,
-        "verify": a.verify,
+        "verify": a.verify.as_str(),
+        "plan_digest": plan_digest,
         "graph": {
             "vertices": setup_data.graph.n,
             "edges": setup_data.graph.edges.len(),
@@ -681,13 +908,15 @@ fn run(a: &Args) -> Value {
             "reachable_from_source": reachable,
             "edits_per_scenario": p.edits,
             "siblings": siblings,
+            "profile_siblings": p.siblings,
+            "requested_edges": p.edges,
         },
         "generation_ns": generation_ns,
         "setup": setup,
         "memory": {
             "live_before_setup": live_before_setup,
             "live_after_setup": live_after_setup,
-            "process_live_peak": memory::peak(),
+            "process_live_peak": memory::process_peak(),
         },
         "cohorts": cohorts,
         "unit_note": "times in nanoseconds; memory in bytes requested from the allocator (excludes allocator overhead)",
@@ -698,7 +927,14 @@ fn run(a: &Args) -> Value {
 fn export(a: &Args) -> Value {
     let p = a.profile;
     let directed = a.kind == Kind::Sssp;
-    let graph = workload::generate(&a.workload, p.vertices, p.edges, a.seed, directed);
+    let graph = workload::generate(
+        a.generator,
+        &a.workload,
+        p.vertices,
+        p.edges,
+        a.seed,
+        directed,
+    );
     let tree = workload::shortest_path_tree(&graph);
     let siblings = a.scenarios.unwrap_or(p.siblings);
     let cohorts: Vec<String> = a
@@ -713,8 +949,10 @@ fn export(a: &Args) -> Value {
     let mut plans = serde_json::Map::new();
     for c in &cohorts {
         let plan = match a.kind {
-            Kind::Sssp => workload::sssp_plan(&graph, &tree, c, siblings, p.edits, a.seed),
-            Kind::Conn => workload::conn_plan(&graph, c, siblings, p.edits, a.seed),
+            Kind::Sssp => {
+                workload::sssp_plan(a.generator, &graph, &tree, c, siblings, p.edits, a.seed)
+            }
+            Kind::Conn => workload::conn_plan(a.generator, &graph, c, siblings, p.edits, a.seed),
         };
         let scenarios: Vec<Value> = plan
             .iter()
@@ -731,7 +969,7 @@ fn export(a: &Args) -> Value {
     }
     json!({
         "schema": "chronograph-bench-plan/1",
-        "generator": workload::GENERATOR_VERSION,
+        "generator": a.generator.as_str(),
         "profile": p.name, "workload": a.workload, "seed": a.seed, "directed": directed,
         "vertices": graph.n, "source": graph.source,
         "edges": graph.edges.iter().map(|&(u, v, w)| json!([u, v, w])).collect::<Vec<_>>(),
@@ -741,7 +979,7 @@ fn export(a: &Args) -> Value {
 }
 
 fn main() {
-    let args = match parse_args() {
+    let args = match parse_args(std::env::args().skip(1)) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("error: {e}\n{}", include_str!("usage.txt"));
@@ -752,13 +990,14 @@ fn main() {
         "run" => run(&args),
         "export" => export(&args),
         "indexes" => indexes::run(
+            args.generator,
             args.profile,
             &args.workload,
             &args.index,
             args.rep,
             args.seed,
             args.scenarios,
-            args.verify != "none",
+            args.verify == Verify::All,
         ),
         other => {
             eprintln!(
@@ -772,5 +1011,235 @@ fn main() {
     match &args.out {
         Some(path) => std::fs::write(path, text).expect("write output"),
         None => println!("{text}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Result<Args, String> {
+        parse_args(list.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn verification_modes_are_validated() {
+        let _serial = serial();
+        for (value, mode) in [
+            ("all", Verify::All),
+            ("sample", Verify::Sample),
+            ("none", Verify::None),
+        ] {
+            let a = args(&["run", "--verify", value]).unwrap();
+            assert_eq!((a.verify, a.verify.as_str()), (mode, value));
+        }
+        for typo in ["al", "", "ALL", "sampled"] {
+            assert!(args(&["run", "--verify", typo]).is_err(), "{typo:?}");
+        }
+        assert!(args(&["indexes", "--verify", "sample"]).is_err());
+        assert_eq!(args(&["run"]).unwrap().verify, Verify::All);
+        assert_eq!(args(&["run"]).unwrap().generator, Generator::V2);
+        let v1 = args(&["run", "--generator", "gen-v1"]).unwrap().generator;
+        assert_eq!(v1.as_str(), "gen-v1/splitmix64");
+        assert!(args(&["run", "--generator", "gen-v3"]).is_err());
+    }
+
+    #[test]
+    fn verified_vertices_follow_the_mode() {
+        let _serial = serial();
+        assert_eq!(verify_indices(500, Verify::All, 1, 0).len(), 500);
+        assert_eq!(verify_indices(500, Verify::Sample, 1, 0).len(), 500);
+        let sample = verify_indices(50_000, Verify::Sample, 1, 3);
+        assert_eq!(sample.len(), SAMPLE_SIZE);
+        assert!(sample.iter().all(|&i| i < 50_000));
+        assert_eq!(sample, verify_indices(50_000, Verify::Sample, 1, 3));
+        assert!(verify_indices(500, Verify::None, 1, 0).is_empty());
+    }
+
+    fn smoke_run(extra: &[&str]) -> Value {
+        let mut list = vec!["run", "--profile", "smoke", "--scenarios", "2"];
+        list.extend_from_slice(extra);
+        run(&args(&list).unwrap())
+    }
+
+    #[test]
+    fn retained_bytes_exclude_the_harness_records() {
+        let _serial = serial();
+        // Identical retained handles, records of very different sizes allocated in between.
+        for record_size in [10, 100_000] {
+            let live_before = memory::live();
+            let (mut kept, mut records) = (Vec::new(), Vec::new());
+            for _ in 0..10 {
+                kept.push(vec![1u8; 4096]);
+                records.push(json!({ "note": "x".repeat(record_size) }));
+            }
+            let m = cohort_memory(live_before, memory::peak(), kept, &[records.as_slice()]);
+            let per_sibling = m["bytes_per_retained_sibling"].as_f64().unwrap();
+            assert!(
+                (per_sibling - 4096.0).abs() < 512.0,
+                "{record_size}: {per_sibling}"
+            );
+            assert_eq!(m["retained"], 10);
+            let harness = m["harness_record_bytes"].as_u64().unwrap();
+            assert!(
+                harness >= 10 * record_size as u64,
+                "{record_size}: {harness}"
+            );
+            // Everything above the baseline after the drop is the bookkeeping itself.
+            assert!(m["residual_after_drop"].as_i64().unwrap().abs() < 64 << 10);
+        }
+    }
+
+    #[test]
+    fn process_peak_covers_every_cohort_and_the_setup() {
+        let _serial = serial();
+        // The larger cohort first: global shortcuts change most labels of every retained sibling.
+        let doc = smoke_run(&[
+            "--method",
+            "C",
+            "--family",
+            "retain",
+            "--cohorts",
+            "global,nonimproving",
+        ]);
+        let process = doc["memory"]["process_live_peak"].as_u64().unwrap();
+        let peaks: Vec<u64> = doc["cohorts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["memory"]["peak_during"].as_u64().unwrap())
+            .collect();
+        assert!(peaks[0] > peaks[1], "{peaks:?}");
+        assert!(process >= peaks[0], "{process} < {peaks:?}");
+        assert!(process >= doc["memory"]["live_after_setup"].as_u64().unwrap());
+    }
+
+    #[test]
+    fn every_method_records_the_same_plan_fingerprints() {
+        let _serial = serial();
+        let docs: Vec<Value> = ["A", "B", "C"]
+            .iter()
+            .map(|m| smoke_run(&["--method", m, "--cohorts", "local,delete"]))
+            .collect();
+        let digest = &docs[0]["plan_digest"];
+        assert_eq!(digest.as_str().map(str::len), Some(16));
+        let scenario_digests = |d: &Value| -> Vec<Value> {
+            d["cohorts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|c| c["records"].as_array().unwrap().clone())
+                .map(|r| r["scenario_digest"].clone())
+                .collect()
+        };
+        let first = scenario_digests(&docs[0]);
+        assert_eq!(first.len(), 4);
+        assert!(first.iter().all(Value::is_string));
+        for d in &docs {
+            assert_eq!(d["schema"], "chronograph-bench/2");
+            assert_eq!(&d["plan_digest"], digest);
+            assert_eq!(scenario_digests(d), first);
+        }
+        // Another seed, another plan; another cohort selection, another plan fingerprint.
+        assert_ne!(
+            &smoke_run(&["--seed", "7", "--cohorts", "local,delete"])["plan_digest"],
+            digest
+        );
+        assert_ne!(&smoke_run(&["--cohorts", "local"])["plan_digest"], digest);
+    }
+
+    /// Materialized changes of methods A, B and C for one scenario (normalized to A's form),
+    /// each with the mismatches its verification found.
+    fn materialize_all(kind: &str, graph: BaseGraph, sc: &Scenario) -> Vec<(Materialized, u64)> {
+        let mut s = Setup {
+            oracle: Oracle::new(&graph),
+            names: Named::new(graph.n),
+            probes: probes(graph.n, 1),
+            base_components: Vec::new(),
+            graph,
+        };
+        if kind == "conn" {
+            s.base_components = s.oracle.components(&Scenario::default()).0;
+        }
+        let base_oracle = s.oracle.distances(&Scenario::default(), s.graph.source);
+        ["A", "B", "C"]
+            .iter()
+            .map(|m| {
+                let a = args(&["run", "--kind", kind, "--method", m]).unwrap();
+                let (base, _) = build_base(&a, &s);
+                let out = run_scenario(&a, &s, &base, sc);
+                assert_eq!(out.record["materialized_changes"], out.materialized.len());
+                let mut rec = out.record;
+                let got = out.materialized.normalized();
+                let copy = match &got {
+                    Materialized::Distances(v) => Materialized::Distances(v.clone()),
+                    Materialized::Components(v) => Materialized::Components(v.clone()),
+                    Materialized::PathDiff(_) => unreachable!(),
+                };
+                verify(&a, &s, sc, 0, &out.live, &base_oracle, copy, &mut rec);
+                assert_eq!(rec["materialized_verified"], true);
+                (got, rec["mismatches"].as_u64().unwrap())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_method_materializes_the_same_changes() {
+        let _serial = serial();
+        // Directed, source 0: 2 improves, 4 and 5 become unreachable, 6 becomes reachable,
+        // 1 and 3 keep their distance.
+        let graph = BaseGraph {
+            n: 7,
+            directed: true,
+            source: 0,
+            edges: vec![(0, 1, 5), (1, 2, 1), (0, 3, 2), (3, 4, 2), (4, 5, 1)],
+        };
+        let sc = Scenario {
+            commits: vec![
+                vec![Edit::Add(0, 2, 1), Edit::Remove(3, 4)],
+                vec![Edit::Add(3, 6, 3)],
+            ],
+            requested: 3,
+        };
+        let want = Materialized::Distances(vec![
+            (2, Some(6), Some(1)),
+            (4, Some(4), None),
+            (5, Some(5), None),
+            (6, None, Some(5)),
+        ]);
+        for (got, mismatches) in materialize_all("sssp", graph, &sc) {
+            assert_eq!((&got, mismatches), (&want, 0));
+        }
+        // Undirected: {0,1,2} and {3,4} merge, {5,6,7} splits into {5} and {6,7}, {8} stays.
+        let graph = BaseGraph {
+            n: 9,
+            directed: false,
+            source: 0,
+            edges: vec![(0, 1, 1), (1, 2, 1), (3, 4, 1), (5, 6, 1), (6, 7, 1)],
+        };
+        let sc = Scenario {
+            commits: vec![vec![Edit::Add(2, 3, 1), Edit::Remove(5, 6)]],
+            requested: 2,
+        };
+        let want = Materialized::Components(vec![(3, 3, 0), (4, 3, 0), (6, 5, 6), (7, 5, 6)]);
+        for (got, mismatches) in materialize_all("conn", graph.clone(), &sc) {
+            assert_eq!((&got, mismatches), (&want, 0));
+        }
+        // A wrong materialization is a mismatch even when every probed vertex agrees.
+        let a = args(&["run", "--kind", "conn", "--method", "A"]).unwrap();
+        let mut s = Setup {
+            oracle: Oracle::new(&graph),
+            names: Named::new(graph.n),
+            probes: probes(graph.n, 1),
+            base_components: Vec::new(),
+            graph,
+        };
+        s.base_components = s.oracle.components(&Scenario::default()).0;
+        let (base, _) = build_base(&a, &s);
+        let out = run_scenario(&a, &s, &base, &sc);
+        let mut rec = out.record;
+        let wrong = Materialized::Components(vec![(3, 3, 0), (4, 3, 0)]);
+        verify(&a, &s, &sc, 0, &out.live, &[], wrong, &mut rec);
+        assert_eq!(rec["mismatches"], 1);
     }
 }

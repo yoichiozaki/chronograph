@@ -17,7 +17,7 @@ use chronograph_core::{
 };
 use serde_json::{Value, json};
 
-use crate::workload::{self, BaseGraph, Profile};
+use crate::workload::{self, BaseGraph, Generator, Profile};
 use crate::{Named, apply_lib, ns};
 
 /// The index kinds measured by this command.
@@ -109,6 +109,7 @@ impl Built {
 /// Runs one (index, workload) process.
 #[allow(clippy::too_many_arguments)]
 pub fn run(
+    generator: Generator,
     profile: Profile,
     workload_name: &str,
     index: &str,
@@ -120,6 +121,7 @@ pub fn run(
     let directed = matches!(index, "scc" | "flow");
     let t = Instant::now();
     let graph: BaseGraph = workload::generate(
+        generator,
         workload_name,
         profile.vertices,
         profile.edges,
@@ -156,7 +158,7 @@ pub fn run(
     let siblings = scenarios.unwrap_or(profile.siblings);
     let mut cohorts = Vec::new();
     for cohort in workload::CONN_COHORTS {
-        let plan = workload::conn_plan(&graph, cohort, siblings, profile.edits, seed);
+        let plan = workload::conn_plan(generator, &graph, cohort, siblings, profile.edits, seed);
         let mut records = Vec::new();
         for (i, sc) in plan.iter().enumerate() {
             let mut w = base.branch();
@@ -195,15 +197,17 @@ pub fn run(
             records.push(json!({
                 "b_ns": b_ns, "c_ns": c_ns, "mode": mode, "reason": reason,
                 "c_scanned_edges": scanned, "b_scanned_edges": fresh.info().2,
+                "edits": sc.edits().count(), "edits_requested": sc.requested,
             }));
         }
         cohorts.push(json!({ "cohort": cohort, "records": records }));
     }
     json!({
         "schema": "chronograph-bench-indexes/1",
-        "generator": workload::GENERATOR_VERSION,
+        "generator": generator.as_str(),
         "profile": profile.name, "workload": workload_name, "index": index, "rep": rep,
         "seed": seed, "directed": directed, "vertices": graph.n, "edges": graph.edges.len(),
+        "requested_edges": profile.edges,
         "edits_per_scenario": profile.edits, "policy": "dynamic", "verified": verify,
         "generation_ns": generation_ns, "ingest_ns": ingest_ns, "first_index_ns": first_index_ns,
         "chronograph_core": chronograph_core::VERSION,

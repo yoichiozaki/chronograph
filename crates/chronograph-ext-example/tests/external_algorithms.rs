@@ -1,5 +1,7 @@
 //! The external algorithms on two branches and a deletion, compared with fresh builds.
 
+use std::collections::BTreeMap;
+
 use chronograph_core::{
     DeltaPath, Error, Graph, IncrementalAlgorithm, Index, Result, Snapshot, UpdateMode, Updated,
 };
@@ -53,6 +55,7 @@ fn self_loops_and_degrees_on_two_branches_and_a_deletion() {
                 di.state(),
                 Index::build(OutDegreeHistogram, target).unwrap().state()
             );
+            assert_eq!(*di.state().histogram(), reference_histogram(target));
             assert_eq!(li.version_steps(), 1);
         }
         // Chain further from the right branch and from the left branch.
@@ -72,6 +75,63 @@ fn self_loops_and_degrees_on_two_branches_and_a_deletion() {
             degrees.state(),
             Index::build(OutDegreeHistogram, &v0).unwrap().state()
         );
+    }
+}
+
+/// An out-degree histogram computed independently, from the snapshot's edge list.
+fn reference_histogram(s: &Snapshot) -> BTreeMap<usize, usize> {
+    let mut degree: BTreeMap<String, usize> =
+        s.nodes().iter().map(|n| (n.to_string(), 0)).collect();
+    for (u, v, _) in s.edges() {
+        *degree.get_mut(&*u).unwrap() += 1;
+        if !s.is_directed() && u != v {
+            *degree.get_mut(&*v).unwrap() += 1;
+        }
+    }
+    let mut histogram = BTreeMap::new();
+    for d in degree.into_values() {
+        *histogram.entry(d).or_insert(0) += 1;
+    }
+    histogram
+}
+
+#[test]
+fn degree_siblings_share_their_untouched_state() {
+    for directed in [true, false] {
+        // A large base: 20,000 named nodes, a path through the first 100.
+        let names: Vec<String> = (0..20_000).map(|i| format!("n{i:05}")).collect();
+        let mut g = Graph::new(directed);
+        g.add_nodes(names.iter().map(String::as_str)).unwrap();
+        g.add_edges((1..100).map(|i| (names[i - 1].as_str(), names[i].as_str(), 1)))
+            .unwrap();
+        let base = g.commit("base");
+        let index = Index::build(OutDegreeHistogram, &base).unwrap();
+        assert_eq!(*index.state().histogram(), reference_histogram(&base));
+        // Retained siblings: no change, a reweight only, one new edge, one removed node.
+        let empty = base.branch().commit("empty");
+        let mut w = base.branch();
+        w.set_weight(&names[0], &names[1], 5).unwrap();
+        let reweighted = w.commit("reweight");
+        let mut w = base.branch();
+        w.add_edge(&names[500], &names[501], 1).unwrap();
+        let one_edge = w.commit("one edge");
+        let mut w = base.branch();
+        w.remove_node(&names[50]).unwrap();
+        let removed = w.commit("remove a path node");
+        let versions = [&empty, &reweighted, &one_edge, &removed];
+        let siblings: Vec<_> = versions.iter().map(|v| index.at(v).unwrap()).collect();
+        for (version, sibling) in versions.iter().zip(&siblings) {
+            assert_eq!(sibling.mode(), UpdateMode::Incremental);
+            assert_eq!(*sibling.state().histogram(), reference_histogram(version));
+        }
+        // No per-node state exists, and changes that leave every degree as it was share the
+        // parent's histogram itself instead of copying anything.
+        assert!(siblings[0].state().shares_histogram_with(index.state()));
+        assert!(siblings[1].state().shares_histogram_with(index.state()));
+        assert!(!siblings[2].state().shares_histogram_with(index.state()));
+        assert!(index.state().histogram().len() <= 3);
+        // The parent is unchanged by its children.
+        assert_eq!(*index.state().histogram(), reference_histogram(&base));
     }
 }
 

@@ -7,10 +7,13 @@ scenario branches the base version, applies the scenario's edits, then times ``b
 (B) and ``base_index.at(target)`` (C, dynamic policy) back to back, alternating which runs
 first; outside the timed blocks every C result is compared with the B result (any difference
 exits non-zero and is recorded as a failure). Raw JSON, a manifest and ``summary.json`` /
-``summary.md`` are written under ``build/bench/<run-id>/``.
+``summary.md`` are written under ``build/bench/<run-id>/``. The summary reports speedups only
+when every process of the run (warm-ups included) succeeded, verified every incremental result
+and measured its slot; otherwise it lists the problems instead (``--report`` re-renders it).
 
 POSIX:       python3 scripts/bench_indexes.py --profile smoke --reps 1 --warmup 0
 PowerShell:  python scripts\\bench_indexes.py --profile standard
+             python scripts\\bench_indexes.py --report build\\bench\\<run-id>
 """
 
 from __future__ import annotations
@@ -50,7 +53,9 @@ def quantile(values: Sequence[float], q: float) -> float:
 def summarize(docs: list[dict]) -> list[dict]:
     """One row per (index, workload, cohort) over the measured repetitions."""
     groups: dict[tuple[str, str, str], list[dict]] = defaultdict(list)
+    graphs: dict[tuple[str, str], dict] = {}
     for doc in docs:
+        graphs[(doc["index"], doc["workload"])] = doc
         for cohort in doc["cohorts"]:
             groups[(doc["index"], doc["workload"], cohort["cohort"])].append(cohort)
     rows = []
@@ -64,11 +69,21 @@ def summarize(docs: list[dict]) -> list[dict]:
             records.extend(run["records"])
         modes = Counter(r["mode"] for r in records)
         reasons = Counter(r["reason"] for r in records if r["reason"])
+        graph = graphs[(index, workload)]
+        edits = [r["edits"] for r in records if "edits" in r]  # recorded since gen-v2
         rows.append(
             {
                 "index": index,
                 "workload": workload,
                 "cohort": cohort,
+                "directed": graph["directed"],
+                "vertices": graph["vertices"],
+                "edges": graph["edges"],
+                "requested_edges": graph.get("requested_edges"),
+                "edits_declared": graph["edits_per_scenario"],
+                "edits_min": min(edits) if edits else None,
+                "edits_max": max(edits) if edits else None,
+                "edits_short": sum(1 for r in records if "edits" in r and r["edits"] < r["edits_requested"]),
                 "reps": len(runs),
                 "scenarios": len(records),
                 "speedup_median": statistics.median(ratios),
@@ -85,6 +100,118 @@ def summarize(docs: list[dict]) -> list[dict]:
     return rows
 
 
+def graph_description(docs: list[dict]) -> str:
+    """Vertices and edits of the measured graphs; their logical edge counts differ per workload
+    and directedness and are listed per row."""
+    if not docs:
+        return "no measured runs"
+    vertices = sorted({d["vertices"] for d in docs})
+    edits = sorted({d["edits_per_scenario"] for d in docs})
+    requested = sorted({d["requested_edges"] for d in docs if d.get("requested_edges")})
+    text = f"{', '.join(map(str, vertices))} vertices, {', '.join(map(str, edits))} edits per scenario"
+    if requested:
+        text += f", {', '.join(f'{r:,}' for r in requested)} edges requested"
+    return text + ", logical edges per workload in the table"
+
+
+def expected_processes(manifest: dict) -> dict[str, tuple[int, str, str]]:
+    """Raw-file tag -> (repetition, index, workload) of every process the manifest promises."""
+    return {
+        f"{manifest['profile']}-{index}-{workload}-rep{rep}": (rep, index, workload)
+        for rep in range(manifest["warmup"] + manifest["reps"])
+        for index in manifest["indexes"]
+        for workload in manifest["workloads"]
+    }
+
+
+def run_problems(manifest: dict, docs: dict[str, dict]) -> list[str]:
+    """Why a run cannot be summarized: a failed, missing, foreign or unverified process (warm-ups
+    included), a document that did not measure its slot, or cohorts without the same scenarios in
+    every repetition."""
+    reps, warmup = manifest.get("reps"), manifest.get("warmup")
+    if not isinstance(reps, int) or reps < 1 or not isinstance(warmup, int) or warmup < 0:
+        return [f"{reps!r} measured repetitions after {warmup!r} warm-ups: nothing was measured"]
+    failures = manifest.get("failures", [])
+    problems = [f"{f['tag']}: failed (exit {f['exit']})" for f in failures]
+    failed = {f["tag"] for f in failures}
+    expected = expected_processes(manifest)
+    problems += [
+        f"{tag}: not a process of this run (stale or foreign data)" for tag in sorted(set(docs) - set(expected))
+    ]
+    generator = manifest.get("generator")
+    override = manifest.get("scenario_override")
+    scenarios: dict[str, set[int]] = defaultdict(set)
+    for tag, (rep, index, workload) in expected.items():
+        doc = docs.get(tag)
+        if doc is None:
+            if tag not in failed:
+                problems.append(f"{tag}: missing")
+            continue
+        diffs = []
+        for key, want in (
+            ("profile", manifest["profile"]),
+            ("index", index),
+            ("workload", workload),
+            ("rep", rep),
+            ("seed", manifest["seed"]),
+            ("policy", "dynamic"),
+        ):
+            if doc.get(key) != want:
+                diffs.append(f"{key} {doc.get(key)!r} instead of {want!r}")
+        if generator and str(doc.get("generator")).split("/")[0] != generator:
+            diffs.append(f"generator {doc.get('generator')!r} instead of {generator!r}")
+        if doc.get("verified") is not True:
+            diffs.append("incremental results not verified against the fresh build")
+        cohorts = sorted(c["cohort"] for c in doc.get("cohorts", []))
+        if cohorts != sorted(COHORTS):
+            diffs.append(f"cohorts {cohorts}")
+        for c in doc.get("cohorts", []):
+            count = len(c["records"])
+            scenarios[f"{index}/{workload}/{c['cohort']}"].add(count)
+            if count == 0 or (override and count != override):
+                diffs.append(f"cohort {c['cohort']}: {count} scenarios")
+        if diffs:
+            problems.append(f"{tag}: {'; '.join(diffs)}")
+    for key, counts in sorted(scenarios.items()):
+        if len(counts) > 1:
+            problems.append(f"{key}: {sorted(counts)} scenarios in different repetitions")
+    return problems
+
+
+def invalid_markdown(manifest: dict, problems: list[str]) -> str:
+    lines = [
+        f"# Index benchmark `{manifest.get('run_id')}`: NOT A VALID RUN",
+        "",
+        "The run is incomplete or failed verification, so no speedups are reported (the raw data, "
+        "`manifest.json` and `summary.json` keep the diagnostics):",
+        "",
+        *(f"- {p}" for p in problems),
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def report(out_dir: Path) -> bool:
+    """Writes summary.json and summary.md of a run directory; False (and a summary that only
+    lists the problems) unless every process of the run succeeded and verified its results."""
+    manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    docs = {
+        p.name.removesuffix(".json"): json.loads(p.read_text(encoding="utf-8"))
+        for p in (out_dir / "raw").glob("*.json")
+    }
+    problems = run_problems(manifest, docs)
+    if problems:
+        summary: dict = {"manifest": manifest, "valid": False, "problems": problems}
+        text = invalid_markdown(manifest, problems)
+    else:
+        # In process order (repetition, index, workload), as the run measured them.
+        measured = [docs[tag] for tag, (rep, _, _) in expected_processes(manifest).items() if rep >= manifest["warmup"]]
+        summary = {"manifest": manifest, "valid": True, "rows": summarize(measured)}
+        text = markdown(summary["rows"], manifest)
+    (out_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    (out_dir / "summary.md").write_text(text, encoding="utf-8")
+    return not problems
+
+
 def markdown(rows: list[dict], manifest: dict) -> str:
     lines = [
         f"# Index benchmark `{manifest['run_id']}`",
@@ -95,14 +222,15 @@ def markdown(rows: list[dict], manifest: dict) -> str:
         "",
         "Speedup = sum of fresh-build times (B) / sum of incremental `at()` times (C) over the "
         "cohort's scenarios in one process; median (min-max) over repetitions. Times are "
-        "per-scenario percentiles pooled over repetitions.",
+        "per-scenario percentiles pooled over repetitions. Edges are the logical edges of the "
+        "generated graph (directed for scc and flow, undirected for triangles and cores).",
         "",
-        "| index | workload | cohort | speedup B/C | B p50 (us) | C p50 (us) | C p95 (us) | incremental |",
-        "|---|---|---|---:|---:|---:|---:|---:|",
+        "| index | workload | edges | cohort | speedup B/C | B p50 (us) | C p50 (us) | C p95 (us) | incremental |",
+        "|---|---|---:|---|---:|---:|---:|---:|---:|",
     ]
     for r in rows:
         lines.append(
-            f"| {r['index']} | {r['workload']} | {r['cohort']} | "
+            f"| {r['index']} | {r['workload']} | {r['edges']:,} | {r['cohort']} | "
             f"{r['speedup_median']:.2f} ({r['speedup_min']:.2f}-{r['speedup_max']:.2f}) | "
             f"{r['b_p50_us']:.0f} | {r['c_p50_us']:.0f} | {r['c_p95_us']:.0f} | "
             f"{r['incremental_share']:.0%} |"
@@ -112,12 +240,21 @@ def markdown(rows: list[dict], manifest: dict) -> str:
         lines += ["", "Most frequent rebuild reasons:", ""]
         for r, reason, n in reasons:
             lines.append(f"- {r['index']}/{r['workload']}/{r['cohort']}: {n}x {reason}")
+    short = [r for r in rows if r["edits_short"]]
+    if short:
+        lines += ["", "Scenarios with fewer edits than declared (infeasible at the requested size):", ""]
+        for r in short:
+            lines.append(
+                f"- {r['index']}/{r['workload']}/{r['cohort']}: {r['edits_short']} of {r['scenarios']}, "
+                f"{r['edits_min']}-{r['edits_max']} edits instead of {r['edits_declared']}"
+            )
     return "\n".join(lines) + "\n"
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--profile", choices=("smoke", "standard", "target"), required=True)
+    ap.add_argument("--profile", choices=("smoke", "standard", "target"))
+    ap.add_argument("--report", type=Path, default=None, help="re-render the summary of an existing run directory")
     ap.add_argument("--reps", type=int, default=5, help="measured repetitions (default 5)")
     ap.add_argument("--warmup", type=int, default=1, help="warm-up repetitions (default 1)")
     ap.add_argument("--indexes", default=",".join(INDEXES))
@@ -126,7 +263,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--scenarios", type=int, default=None, help="override siblings per cohort (labelled)")
     ap.add_argument("--timeout", type=float, default=3600.0)
     ap.add_argument("--run-id", default=None)
+    ap.add_argument(
+        "--generator",
+        choices=bench.GENERATORS,
+        default=bench.GENERATORS[-1],
+        help="workload generator version (default %(default)s; gen-v1 reproduces the 0.3 runs)",
+    )
     args = ap.parse_args(argv)
+    if args.report is not None:
+        ok = report(args.report)
+        print(f"summary: {args.report / 'summary.md'} ({'valid' if ok else 'NOT VALID'})")
+        return 0 if ok else 1
+    if args.profile is None:
+        ap.error("--profile is required (or --report DIR)")
+    if args.reps < 1 or args.warmup < 0:
+        ap.error("--reps must be at least 1 and --warmup at least 0")
+    if args.scenarios is not None and args.scenarios < 1:
+        ap.error("--scenarios must be at least 1")
+    indexes = bench.selection(ap, "--indexes", args.indexes, INDEXES)
+    workloads = bench.selection(ap, "--workloads", args.workloads, WORKLOADS)
 
     env, toolchain = verify.toolchain_environment()
     build = subprocess.run(
@@ -153,8 +308,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     out_dir = ROOT / "build" / "bench" / run_id
     raw = out_dir / "raw"
     raw.mkdir(parents=True, exist_ok=True)
-    indexes = [i for i in args.indexes.split(",") if i]
-    workloads = [w for w in args.workloads.split(",") if w]
     manifest = {
         "run_id": run_id,
         "started_utc": _dt.datetime.now(_dt.UTC).isoformat(),
@@ -166,6 +319,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "workloads": workloads,
         "policy": "dynamic",
         "verify": "all",
+        "generator": args.generator,
         "scenario_override": args.scenarios,
         "peak_rss_method": bench.peak_rss_method(),
         "platform": platform.platform(),
@@ -201,6 +355,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     str(args.seed),
                     "--verify",
                     "all",
+                    "--generator",
+                    args.generator,
                 ]
                 if args.scenarios:
                     cmd += ["--scenarios", str(args.scenarios)]
@@ -215,21 +371,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 (raw / f"{tag}.json").write_text(json.dumps(doc), encoding="utf-8")
                 if rep >= args.warmup:
                     docs.append(doc)
-    if docs:
-        first = docs[0]
-        manifest["graph"] = f"{first['vertices']} vertices, about {first['edges']} edges, " + (
-            f"{first['edits_per_scenario']} edits per scenario"
-        )
-    else:
-        manifest["graph"] = "no measured runs"
+    manifest["graph"] = graph_description(docs)
     manifest["finished_utc"] = _dt.datetime.now(_dt.UTC).isoformat()
     manifest["failures"] = failures
-    rows = summarize(docs)
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-    (out_dir / "summary.json").write_text(json.dumps({"manifest": manifest, "rows": rows}, indent=2), encoding="utf-8")
-    (out_dir / "summary.md").write_text(markdown(rows, manifest), encoding="utf-8")
-    print(f"summary: {out_dir / 'summary.md'} ({len(failures)} failed processes)")
-    return 1 if failures else 0
+    ok = report(out_dir)
+    print(f"summary: {out_dir / 'summary.md'} ({len(failures)} failed processes; {'valid' if ok else 'NOT VALID'})")
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":
