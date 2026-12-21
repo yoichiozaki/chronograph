@@ -141,6 +141,7 @@ fn raw_contacts(
             }
             Some(one) => vec![Some(one); times.len()],
         };
+        let zero = Value::Int(0);
         for (t, len) in times.into_iter().zip(lens) {
             let t_float = number_kind(t, false).ok_or_else(|| {
                 Error::InvalidArgument(format!(
@@ -148,7 +149,7 @@ fn raw_contacts(
                     edge()
                 ))
             })?;
-            let len = len.unwrap_or(&Value::Int(0));
+            let len = len.unwrap_or(&zero);
             let len_float = number_kind(len, true).ok_or_else(|| {
                 Error::InvalidArgument(format!(
                     "{}: durations in {duration:?} must be finite nonnegative numbers, got {len}",
