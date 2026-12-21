@@ -350,6 +350,50 @@ fn batch_removals_and_reweights_are_atomic_and_report_the_first_error_in_input_o
 }
 
 #[test]
+fn rejected_attributed_nodes_take_no_handle() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b"]).unwrap();
+    let base = g.commit("base");
+    let mut w = base.branch();
+    w.set_node_attr("a", "kept", 1).unwrap();
+    let interned = w.lineage.symbols.len();
+    let mut deep = Value::Int(0);
+    for _ in 0..=MAX_VALUE_DEPTH {
+        deep = Value::from(vec![deep]);
+    }
+    let one = Value::Int(1);
+    let invalid = |r: Result<()>| matches!(r, Err(Error::InvalidArgument(_)));
+    assert!(invalid(w.add_node_with_attrs("n1", [("x", Value::Null)])));
+    assert!(invalid(w.add_node_with_attrs("n2", [("x", deep)])));
+    assert_eq!(
+        w.add_node_with_attrs("n3", [("k", one.clone()), ("k", Value::Int(2))]),
+        Err(Error::DuplicateAttribute {
+            target: AttrTarget::Node("n3".into()),
+            key: "k".into()
+        })
+    );
+    assert_eq!(
+        w.add_node_with_attrs("", [("k", one.clone())]),
+        Err(Error::EmptyNodeId)
+    );
+    assert_eq!(
+        w.add_node_with_attrs("a", [("k", one.clone())]),
+        Err(Error::NodeExists("a".into()))
+    );
+    assert_eq!(w.lineage.symbols.len(), interned);
+    assert!(
+        ["n1", "n2", "n3"]
+            .iter()
+            .all(|n| w.lineage.symbols.lookup(n).is_none())
+    );
+    w.add_node_with_attrs("ok", [("k", one)]).unwrap();
+    assert_eq!(w.lineage.symbols.lookup("ok"), Some(interned as Handle));
+    let tip = w.commit("tip");
+    assert_eq!((tip.state().bound, tip.node_count()), (3, 3));
+    assert_eq!(diff(&base, &tip).unwrap().len(), 3);
+}
+
+#[test]
 fn node_batches_report_the_first_invalid_id_in_input_order() {
     let mut g = Graph::directed();
     g.add_node("x").unwrap();

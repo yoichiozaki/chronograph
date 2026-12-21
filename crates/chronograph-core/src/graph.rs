@@ -1258,16 +1258,34 @@ impl Graph {
     }
 
     /// Adds an isolated node with attributes, atomically (the rules of [`Graph::add_node`] and
-    /// [`Graph::set_node_attrs`]).
+    /// [`Graph::set_node_attrs`]). The ID and the attributes are validated before the ID is
+    /// interned, so a rejected node takes up no handle in the lineage.
     pub fn add_node_with_attrs<I, K>(&mut self, id: &str, attrs: I) -> Result<()>
     where
         I: IntoIterator<Item = (K, Value)>,
         K: AsRef<str>,
     {
-        let attrs: Vec<(K, Value)> = attrs.into_iter().collect();
+        let owned: Vec<(K, Value)> = attrs.into_iter().collect();
+        let attrs: Vec<(&str, &Value)> = owned.iter().map(|(k, v)| (k.as_ref(), v)).collect();
+        if id.is_empty() {
+            return Err(Error::EmptyNodeId);
+        }
+        if self.has_node(id) {
+            return Err(Error::NodeExists(id.into()));
+        }
+        let mut seen: HashSet<&str> = HashSet::with_capacity(attrs.len());
+        for &(key, value) in &attrs {
+            check_value(value)?;
+            if !seen.insert(key) {
+                return Err(Error::DuplicateAttribute {
+                    target: node_target(id),
+                    key: key.into(),
+                });
+            }
+        }
         self.transaction(|g| {
             g.add_node(id)?;
-            g.set_node_attrs(attrs.iter().map(|(k, v)| (id, k.as_ref(), v.clone())))
+            g.set_node_attrs(attrs.iter().map(|&(k, v)| (id, k, v.clone())))
         })
     }
 

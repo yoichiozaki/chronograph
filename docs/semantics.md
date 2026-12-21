@@ -723,7 +723,7 @@ serialization never stores it.
   its ancestors.
 - An index keeps its snapshot. A workspace keeps its parent version's metadata.
 - IDs introduced by dropped branches stay in the lineage symbol table until every object of the
-  lineage is gone.
+  lineage is gone. A failed edit interns no ID.
 - Dropping the last handle frees everything; long histories are released iteratively (no deep
   recursion). There is no history compaction; to cut a long history, serialize a snapshot and load
   it (a new lineage with the same content).
