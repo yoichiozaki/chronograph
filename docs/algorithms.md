@@ -409,7 +409,9 @@ blocking flows by iterative DFS with current-arc pointers).
   the update such an arc had no residual capacity, otherwise its head would have been in `S`). If
   that search misses the sink, no augmenting path exists: the previous flow is still maximum and
   `S` grows by the nodes found. The cost is proportional to the growth instead of a search over
-  the whole source side; this is the reuse of the previous solution's search trees that Kohli and
+  the whole source side, and `S` is a persistent set of handles, so growing it copies only the
+  trie paths to the new members (`O(g log n)` for `g` new nodes) and shares every other block with
+  the previous index; this is the reuse of the previous solution's search trees that Kohli and
   Torr use for dynamic graph cuts. If the search reaches the sink, Dinic continues from the previous
   flow.
 - **Removals and capacity decreases** rebuild under the conservative policy. Under the dynamic

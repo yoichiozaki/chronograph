@@ -4,8 +4,8 @@
 //! an undirected graph an edge of capacity `c` carries up to `c` in either direction.
 //! Self-loops never carry flow. The index stores one maximum flow as *net* flows per node pair
 //! (persistent per-node buckets of nonzero values, [`crate::pvec`]), the flow value, and the
-//! source side of the **minimal minimum cut**: the nodes reachable from the source in the
-//! residual graph. That set is the same for every maximum flow, so it is canonical, and the
+//! source side of the **minimal minimum cut** (a persistent set of handles): the nodes reachable
+//! from the source in the residual graph. That set is the same for every maximum flow, so it is canonical, and the
 //! arcs leaving it are saturated with a total capacity equal to the flow value.
 //!
 //! Builds run Dinic's algorithm (BFS levels, blocking flows by iterative DFS with current-arc
@@ -17,7 +17,8 @@
 //!   (the idea of reusing the previous solution's search trees in dynamic graph cuts, Kohli and
 //!   Torr): if that search misses the sink, the previous flow is still maximum and `S` grows by
 //!   the nodes it reached, at a cost proportional to the growth instead of a search over the
-//!   whole source side ([`FlowStats::reused_cut`]). Otherwise Dinic continues from the previous
+//!   whole source side ([`FlowStats::reused_cut`]); growing the set path-copies only the trie
+//!   paths to the new members and shares every other block. Otherwise Dinic continues from the previous
 //!   flow (often a few augmenting paths plus one residual search proving maximality);
 //! * under the `Conservative` policy (default) any removal or capacity decrease rebuilds with a
 //!   reason; under `Dynamic` the flow on every pair whose new capacity is too small is cut back
@@ -99,8 +100,9 @@ struct FlowInner {
     sink: Handle,
     flows: PVec<Option<FlowBucket>>,
     value: u128,
-    /// Source side of the minimal minimum cut, sorted by handle.
-    side: Arc<[Handle]>,
+    /// Source side of the minimal minimum cut: a persistent set of handles, so that versions
+    /// whose cut grew share every untouched block.
+    side: PVec<Option<()>>,
     stats: FlowStats,
 }
 
@@ -611,10 +613,14 @@ impl MaxFlow {
         removed: &[Handle],
     ) -> Self {
         solver.budget = u64::MAX;
-        let side = match solver.maximize() {
+        let reached = match solver.maximize() {
             Ok(side) => side,
             Err(OverBudget) => unreachable!("Dinic phases run without a budget"),
         };
+        let mut side = PVec::new();
+        for h in reached {
+            side.set(h as usize, Some(()), &mut CopyStats::default());
+        }
         let value = solver.value();
         let (s, t) = (solver.source, solver.sink);
         let mut stats = solver.stats;
@@ -633,7 +639,7 @@ impl MaxFlow {
                 sink: t,
                 flows,
                 value,
-                side: side.into(),
+                side,
                 stats,
             }),
         }
@@ -689,10 +695,10 @@ impl MaxFlow {
     /// the sink.
     fn extend(
         solver: &mut Solver<'_>,
-        side: &[Handle],
+        side: &PVec<Option<()>>,
         increased: &[(Handle, Handle)],
     ) -> Option<Vec<Handle>> {
-        let in_side = |h: Handle| side.binary_search(&h).is_ok();
+        let in_side = |h: Handle| side.get(h as usize).is_some();
         let t = solver.sink;
         // An arc from S to outside S had no residual capacity; after the increase it has.
         let mut grown = Vec::new();
@@ -841,14 +847,13 @@ impl MaxFlow {
             if let Some(grown) = Self::extend(&mut solver, &inner.side, &increased) {
                 let mut stats = solver.stats;
                 stats.reused_cut = true;
-                let side: Arc<[Handle]> = if grown.is_empty() {
-                    inner.side.clone()
-                } else {
-                    let mut all = inner.side.to_vec();
-                    all.extend(grown);
-                    all.sort_unstable();
-                    all.into()
-                };
+                // The cut grows in place: only the trie paths to the new members are copied.
+                let mut side = inner.side.clone();
+                let mut copies = CopyStats::default();
+                for h in grown {
+                    side.set(h as usize, Some(()), &mut copies);
+                }
+                stats.copied_blocks += copies.copied;
                 return Ok(MaxFlow {
                     inner: Arc::new(FlowInner {
                         snapshot: target.clone(),
@@ -895,7 +900,12 @@ impl MaxFlow {
     /// graph of a maximum flow), sorted by ID. The same for every maximum flow.
     pub fn source_side(&self) -> Vec<Arc<str>> {
         let names = self.inner.snapshot.names();
-        let mut out: Vec<Arc<str>> = self.inner.side.iter().map(|&h| names.arc(h)).collect();
+        let mut out: Vec<Arc<str>> = self
+            .inner
+            .side
+            .iter()
+            .map(|(h, _)| names.arc(h as Handle))
+            .collect();
         out.sort_unstable();
         out
     }
@@ -904,7 +914,7 @@ impl MaxFlow {
     /// missing. `O(log n)`.
     pub fn on_source_side(&self, node: &str) -> Result<bool> {
         let h = self.inner.snapshot.resolve(node)?;
-        Ok(self.inner.side.binary_search(&h).is_ok())
+        Ok(self.inner.side.get(h as usize).is_some())
     }
 
     /// Edges of the minimal minimum cut as `(source-side endpoint, sink-side endpoint,
@@ -915,9 +925,10 @@ impl MaxFlow {
         let state = self.inner.snapshot.state();
         let side = &self.inner.side;
         let mut out = Vec::new();
-        for &h in side.iter() {
+        for (h, _) in side.iter() {
+            let h = h as Handle;
             for a in state.out(h) {
-                if a.node != h && side.binary_search(&a.node).is_err() {
+                if a.node != h && side.get(a.node as usize).is_none() {
                     out.push((names.arc(h), names.arc(a.node), a.weight()));
                 }
             }
@@ -954,6 +965,12 @@ impl MaxFlow {
     /// Work counters of the operation that produced this index.
     pub fn stats(&self) -> &FlowStats {
         &self.inner.stats
+    }
+
+    /// `(leaves, leaves shared with other)` of the source-side set (tests).
+    #[cfg(test)]
+    pub(crate) fn side_sharing(&self, other: &MaxFlow) -> (u64, u64) {
+        self.inner.side.leaf_sharing(&other.inner.side)
     }
 
     /// Checks that the stored flow is feasible, conserved and maximal for the indexed version

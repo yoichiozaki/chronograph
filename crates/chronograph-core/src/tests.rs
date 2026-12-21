@@ -1123,3 +1123,52 @@ fn max_flows_stay_feasible_conserved_and_maximal_across_updates() {
     }
     assert!(reused > 20, "the cut-reuse path ran {reused} times");
 }
+
+#[test]
+fn a_reused_cut_grows_by_path_copying() {
+    // s reaches 2,000 nodes and the sink none: the source side holds them all. Every sibling
+    // gains one more reachable node; its cut shares every block with the parent's but the paths
+    // to that node, and the siblings and the parent stay independent.
+    let mut g = Graph::directed();
+    let ids: Vec<String> = (0..2_000).map(|i| format!("n{i:04}")).collect();
+    let extra: Vec<String> = (0..20).map(|i| format!("x{i:02}")).collect();
+    g.add_nodes(["s", "t"]).unwrap();
+    g.add_nodes(&ids).unwrap();
+    g.add_nodes(&extra).unwrap();
+    for id in &ids {
+        g.add_edge("s", id, 1).unwrap();
+    }
+    let base = g.commit("wide source side");
+    let index = MaxFlow::build(&base, "s", "t").unwrap();
+    assert_eq!(index.source_side().len(), 2_001);
+    let mut siblings = Vec::new();
+    for x in &extra {
+        let mut w = base.branch();
+        w.add_edge("s", x, 1).unwrap();
+        let v = w.commit("one more");
+        let grown = index.at(&v).unwrap();
+        let stats = grown.stats();
+        assert!(
+            stats.reused_cut && stats.mode == UpdateMode::Incremental,
+            "{stats:?}"
+        );
+        assert!((1..=4).contains(&stats.copied_blocks), "{stats:?}");
+        let (leaves, shared) = grown.side_sharing(&index);
+        assert!(
+            leaves > 60 && shared + 1 >= leaves,
+            "{leaves} leaves, {shared} shared"
+        );
+        assert_eq!(
+            grown.source_side(),
+            MaxFlow::build(&v, "s", "t").unwrap().source_side()
+        );
+        siblings.push((x.clone(), grown));
+    }
+    assert_eq!(index.source_side().len(), 2_001);
+    for (x, grown) in &siblings {
+        assert_eq!(grown.source_side().len(), 2_002);
+        for (y, _) in &siblings {
+            assert_eq!(grown.on_source_side(y).unwrap(), x == y);
+        }
+    }
+}
