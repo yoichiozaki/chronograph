@@ -395,9 +395,10 @@ of guessing between weak and strong connectivity.
   rules as `Paths.at`. Weights never matter.
 - Conservative: any node or edge removal on the way rebuilds with a reason.
 - Dynamic: a removed edge keeps the update incremental if its endpoints are still connected in the
-  target (verified by a bounded search), and a removed node does if it had no incident edges.
-  A removal that disconnects a component, a removed node with edges, or a search that exceeds its
-  budget rebuilds with a reason.
+  target (verified by a bounded search), and a removed node does if it was isolated in the
+  previous version (no edge to another node; a self-loop does not count). A removal that
+  disconnects a component, a removed node with an edge to another node, or searches that exceed
+  their [work budget](#work-budgets) rebuild with a reason.
 
 ### Analytics indexes
 
@@ -417,24 +418,24 @@ fresh build's and are not exposed.
   rebuilds with a reason. Dynamic: removing an arc between components changes nothing; removing
   one inside a component triggers a bounded bidirectional search for a bypass, and the component is
   recomputed locally if none exists. The index rebuilds with a reason when the ordered searches of
-  inserted arcs or the bypass searches of one update exceed a quarter of the graph, when the
-  recomputed components hold more than half of the target version's nodes (live nodes, whatever
-  IDs other branches or removed nodes left behind), or when a component's label interval is
-  exhausted.
+  inserted arcs or the bypass searches of one update exceed their [work budget](#work-budgets),
+  when the recomputed components hold more than half of the target version's nodes (live nodes,
+  whatever IDs other branches or removed nodes left behind), or when a component's label interval
+  is exhausted.
 - **`Triangles`** (undirected graphs): `triangle_count`, `triangles(node)`, `node_triangles()`,
   `clustering(node)` = `2t / (d (d - 1))` with `d` the number of neighbors other than the node
   itself (`0.0` when `d < 2`), `average_clustering()` (mean over all nodes, `0.0` without nodes)
   and `transitivity()` (three times the triangles divided by the connected triples, `0.0` without
   triples). Self-loops and weights are ignored. Insertions are incremental under both policies and
-  removals under `"dynamic"`; an update whose adjacency scans exceed twice the size of the graph
-  rebuilds with a reason.
+  removals under `"dynamic"`; an update whose adjacency scans exceed its
+  [work budget](#work-budgets) rebuilds with a reason.
 - **`CoreNumbers`** (undirected graphs): the core number of a node is the largest `k` such that it
   belongs to a subgraph in which every node has at least `k` neighbors (self-loops and weights
   ignored; isolated nodes have `0`). `core_number(node)`, `degeneracy` (largest core number, `0`
   without edges), `k_core(k)` (sorted IDs with core number at least `k`), `k_core_size(k)` and
   `core_numbers()`. Insertions are incremental under both policies and removals under
   `"dynamic"`; an update whose work (adjacency entries scanned plus k-order positions reassigned)
-  exceeds the size of the graph rebuilds with a reason.
+  exceeds its [work budget](#work-budgets) rebuilds with a reason.
 - **`MaxFlow`** (both graph kinds): weights are capacities; an undirected edge carries up to its
   capacity in either direction; self-loops carry nothing. `value` (an `int`), `source_side()` (the
   source side of the **minimal** minimum cut: the nodes reachable from the source in the residual
@@ -445,9 +446,30 @@ fresh build's and are not exposed.
   Insertions and capacity increases are incremental under both policies (`stats["reused_cut"]` is
   `True` when the previous cut was proved still minimal by a local search); conservative rebuilds
   on any removal or capacity decrease, dynamic repairs them by cutting the flow back and rerouting
-  it. Repairs whose rerouting searches exceed four times the size of the graph rebuild with a
+  it. Repairs whose rerouting searches exceed their [work budget](#work-budgets) rebuild with a
   reason; the Dinic phases that follow are not budgeted, and a warm start can need more of them
   than a fresh solve on the same version.
+
+#### Work budgets
+
+Bounded searches and scans count adjacency entries: every edge has two, one in the list of each
+endpoint if undirected, one in the tail's outgoing and one in the head's incoming list if directed.
+The budgets are computed from the target version: `m` is its number of edges and `bound` is one
+past the largest node handle its history ever stored, that is its node count plus the handles
+below it that are not in use (removed nodes, or IDs that other branches of the lineage interned
+first). One update rebuilds with a reason as soon as its work would exceed:
+
+| Index | Work | Budget |
+|---|---|---|
+| `Components` (dynamic) | entries examined by all reconnection searches | `max(1024, ⌊(bound + m) / 4⌋)` |
+| `StrongComponents` | entries examined by the ordered searches of inserted arcs; separately, by the bypass searches of removed arcs | `max(1024, ⌊(bound + m) / 4⌋)` each |
+| `Triangles` | entries scanned | `max(4096, 2 (bound + 2m))` |
+| `CoreNumbers` | entries scanned plus k-order positions reassigned | `max(4096, bound + 2m)` |
+| `MaxFlow` (dynamic repairs) | entries examined by the rerouting searches | `max(4096, 4 (bound + 2m))` |
+
+Because of the floors, work below 1,024 (or 4,096) entries never exhausts a budget, however small
+the graph: inserting every edge of a 10-node graph does not make `Triangles` or `CoreNumbers`
+rebuild.
 
 ### Incremental PageRank and local measures
 

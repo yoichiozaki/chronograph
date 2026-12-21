@@ -15,8 +15,9 @@
 //! smaller neighborhood and binary-searching the larger one, so each edge costs
 //! `O(min(deg u, deg v) · log max(deg u, deg v))`; only nodes whose count changes are written.
 //! `Conservative` (default) rebuilds on any node or edge removal with a reason; `Dynamic`
-//! repairs removals the same way. An update whose adjacency scans exceed twice the size of the
-//! graph rebuilds with a reason instead.
+//! repairs removals the same way. An update whose adjacency scans exceed
+//! `max(4096, 2 (bound + 2m))` entries (`bound`: one past the largest node handle the target's
+//! history stored) rebuilds with a reason instead.
 //!
 //! Counts are unique, so every incremental result equals a fresh build.
 

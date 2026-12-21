@@ -27,7 +27,8 @@
 //!   restores maximality.
 //!
 //! The flow value and the cut are unique, so every incremental result equals a fresh build.
-//! Repairs whose rerouting searches exceed four times the size of the graph rebuild with a
+//! Repairs whose rerouting searches exceed `max(4096, 4 (bound + 2m))` adjacency entries
+//! (`bound`: one past the largest node handle the target's history stored) rebuild with a
 //! reason. Dinic phases are not budgeted. Continuing from a feasible flow keeps Dinic's own
 //! bound (at most `n − 1` phases, each a BFS and a blocking flow), but not the work of a solve
 //! from zero on the same version: the previous flow can force augmenting paths of many

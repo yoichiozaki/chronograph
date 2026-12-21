@@ -152,9 +152,11 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     compared with the size of the graph. Steps over persistent structures cost a few times a step
     of a fresh build over dense arrays (measured on the smoke profile), so SCC searches give up at a
     quarter of the graph, core maintenance at the size of the graph, triangles at twice and flow
-    repairs at four times; past the budget the index rebuilds with a reason. Dinic phases are not
-    budgeted: an early version charged them too, and the benchmark showed updates that rebuilt
-    after doing most of the work of a solve. Budgets change performance, never results.
+    repairs at four times, each with a floor of 1,024 or 4,096 entries so that small graphs are
+    not rebuilt for lack of budget (formulas in [semantics](semantics.md#work-budgets)); past the
+    budget the index rebuilds with a reason. Dinic phases are not budgeted: an early version
+    charged them too, and the benchmark showed updates that rebuilt after doing most of the work
+    of a solve. Budgets change performance, never results.
 33. **Cut reuse in max flow.** Insertion-only updates first search from the new residual arcs that
     leave the previous minimal cut. This keeps the previous flow (it stays maximum when the search
     misses the sink) instead of rerunning a residual search over the whole source side; the minimal

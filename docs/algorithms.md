@@ -1,8 +1,10 @@
 # Algorithms, correctness and complexity
 
 Notation: `n` nodes and `m` logical edges in the version at hand, `N` the lineage's handle bound
-(distinct IDs ever interned; `N ≥ n`), `d(x)` the degree of `x`, `W = 32` the trie fanout and
-`h = ⌈log_32 N⌉` the trie height. Costs exclude converting results to Python objects.
+(distinct IDs ever interned; `N ≥ n`), `bound` one past the largest handle the version's history
+stored (`n ≤ bound ≤ N`; the update budgets use the target's), `d(x)` the degree of `x`, `W = 32`
+the trie fanout and `h = ⌈log_32 N⌉` the trie height. Costs exclude converting results to Python
+objects.
 
 ## Storage
 
@@ -297,8 +299,8 @@ reconnect its endpoints.
 **Correctness:** if every removed edge's endpoints stay connected in the target, any old path can be
 rerouted around each removed edge, so every old component is still connected; inserted edges are
 then unioned as usual, and no target component can be larger than the old components merged by the
-inserted edges. A disconnecting removal, a removed node with edges or an exhausted budget rebuilds
-with a reason.
+inserted edges. A disconnecting removal, a removed node with an edge to another node or an exhausted
+budget rebuilds with a reason.
 
 ## Strongly connected components (incremental)
 
@@ -324,8 +326,9 @@ is cheaper, and the index rebuilds with a reason.
 
 **Removals** (dynamic policy). An arc between two components never changes the partition and keeps
 the order valid. For an arc `x → y` removed inside component `C`, a bidirectional BFS restricted to
-`C` (sharing the same kind of budget) looks for another path `x ⇝ y`; if every removed arc of `C`
-has one, `C` is still strongly connected, because any path through a removed arc can be rerouted.
+`C` (the searches of one update share a second budget of `max(1024, (bound + m) / 4)` entries)
+looks for another path `x ⇝ y`; if every removed arc of `C` has one, `C` is still strongly
+connected, because any path through a removed arc can be rerouted.
 Otherwise (and when a member node is removed) Tarjan's algorithm runs on `C`'s surviving members
 only; the pieces, in topological order, receive consecutive sub-intervals of `C`'s interval, so
 arcs between pieces and to the rest of the graph stay ordered. Recomputing components that hold

@@ -39,8 +39,9 @@
 //! Position labels are `u64` values with gaps; when the gap after a node runs out, the nodes
 //! that follow it in its level are spread out again ([`CoreStats::relabeled_nodes`]).
 //! `Conservative` (default) rebuilds on any node or edge removal with a reason. An update whose
-//! work (adjacency entries scanned plus nodes relabeled) exceeds the size of the graph rebuilds
-//! with a reason instead. Core numbers are unique, so every incremental result equals a fresh
+//! work (adjacency entries scanned plus nodes relabeled) would exceed `max(4096, bound + 2m)`
+//! (`bound`: one past the largest node handle the target's history stored) rebuilds with a
+//! reason instead. Core numbers are unique, so every incremental result equals a fresh
 //! build; the k-order itself is an internal certificate and may differ from a fresh build's.
 
 use std::cmp::Reverse;

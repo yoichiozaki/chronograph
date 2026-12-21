@@ -22,16 +22,18 @@
 //!   in order to `B \ M` (old relative order), `M`, then `F \ M` (old relative order). Members
 //!   of `B` never move up and members of `F` never move down, which keeps every arc to or from
 //!   the rest of the graph correctly ordered. Cost: the nodes and arcs of `F ∪ B`. The searches
-//!   of one update share a budget of a quarter of the nodes plus arcs (a search step costs a
-//!   few times a step of Tarjan's algorithm); past it, for insertions that close cycles through
-//!   much of the graph, the index rebuilds with a recorded reason.
+//!   of one update share a budget of `max(1024, (bound + m) / 4)` adjacency entries (`bound`:
+//!   one past the largest node handle the target's history stored; `m`: its arcs), since a
+//!   search step costs a few times a step of Tarjan's algorithm; past it, for insertions that
+//!   close cycles through much of the graph, the index rebuilds with a recorded reason.
 //!
 //! **Removals** depend on the [`UpdatePolicy`]. `Conservative` (default) rebuilds on any node
 //! or edge removal with a reason. `Dynamic` repairs them: an arc between two components never
 //! changes the components (and keeps the order valid); for an arc `x → y` removed inside a
-//! component `C` the index searches for another path `x ⇝ y` inside `C` (bidirectional, with a
-//! budget of a quarter of the nodes plus edges). If every removed arc of `C` is bypassed this
-//! way, `C` stays strongly connected (any path through a removed arc can be rerouted).
+//! component `C` the index searches for another path `x ⇝ y` inside `C` (bidirectional; the
+//! searches of one update share a second budget of the same size). If every removed arc of `C`
+//! is bypassed this way, `C` stays strongly connected (any path through a removed arc can be
+//! rerouted).
 //! Otherwise, and when a node of a multi-node component is removed, `C` is recomputed with
 //! Tarjan's algorithm restricted to its members; the pieces receive consecutive sub-intervals
 //! of `C`'s label interval in topological order, so the order of the whole graph stays valid.

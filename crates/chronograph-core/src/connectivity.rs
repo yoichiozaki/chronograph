@@ -18,8 +18,10 @@
 //!   union-find; a self-loop does not count). If every removed edge's endpoints stay connected, the
 //!   components of the target are exactly the old components merged by the inserted edges (any
 //!   old path can be rerouted around each removed edge), so the update stays incremental.
-//!   A removal that disconnects a component, a removed node with incident edges, or a search
-//!   exceeding its budget (a quarter of the target's nodes plus edges) rebuilds with a reason.
+//!   A removal that disconnects a component, a removed node with an edge to another node, or
+//!   searches exceeding their budget rebuild with a reason. The searches of one update share
+//!   `max(1024, (bound + m) / 4)` adjacency entries, `bound` being one past the largest node
+//!   handle the target's history stored and `m` its number of edges.
 
 use std::collections::{HashSet, VecDeque};
 use std::fmt;
