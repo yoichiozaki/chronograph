@@ -188,6 +188,13 @@ class Semantics(unittest.TestCase):
             self.assertNotIsInstance(caught.exception, cg.QuerySyntaxError)
         self.assertEqual(self.rows("RETURN coalesce(null, 1), count(*)"), ((1, 1),))
 
+    def test_unicode_escapes_take_exactly_four_hex_digits(self) -> None:
+        self.assertEqual(self.rows(r"RETURN '\u0041', '\u00e9\u00E9'"), (("A", "éé"),))
+        for q, position in [(r"RETURN '\u+041'", 8), (r"RETURN '\u-041'", 8), (r"RETURN 'é\u+041'", 9)]:
+            with self.subTest(q=q), self.assertRaises(cg.QuerySyntaxError) as caught:
+                cg.query(self.empty, q)
+            self.assertEqual(caught.exception.position, position)
+
     def test_grouped_results_read_only_grouping_keys(self) -> None:
         for xs in ([3, 2, 1], [1, 2, 3]):
             g = cg.Graph()

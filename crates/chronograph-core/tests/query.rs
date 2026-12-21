@@ -1021,6 +1021,32 @@ fn malformed_calls_are_rejected_before_evaluation() {
     );
 }
 
+#[test]
+fn unicode_escapes_take_exactly_four_hex_digits() {
+    let snap = Graph::directed().commit("");
+    for (text, expected) in [
+        (r"RETURN '\u0041'", "A"),
+        (r"RETURN '\u00e9\u00E9'", "éé"),
+        (r"RETURN 'é\u0041'", "éA"),
+    ] {
+        assert_eq!(run(&snap, text).rows, [vec![s(expected)]], "{text}");
+    }
+    // The position is the byte offset of the backslash (`é` takes two bytes).
+    for (text, position) in [
+        (r"RETURN '\u+041'", 8),
+        (r"RETURN '\u-041'", 8),
+        (r"RETURN '\u 041'", 8),
+        (r"RETURN '\u004'", 8),
+        (r"RETURN 'é\u+041'", 10),
+        (r"RETURN '\uD800'", 8),
+    ] {
+        match query(&snap, text, &BTreeMap::new()) {
+            Err(Error::QuerySyntax { position: p, .. }) => assert_eq!(p, position, "{text}"),
+            other => panic!("{text}: {other:?}"),
+        }
+    }
+}
+
 /// The same expectations as the wasm32 smoke test (tests/wasm/smoke.mjs), where `usize` has 32
 /// bits: counts and bounds at and beyond `2^32` must not wrap.
 #[test]
