@@ -1227,7 +1227,8 @@ plain!(
 );
 
 /// ``(cost, [(u, v, flow)])`` of a minimum-cost flow meeting ``demand`` (negative = supply);
-/// weights are unit costs, ``capacity`` maps edges to capacities (default unbounded).
+/// weights are unit costs, ``capacity`` maps edges to capacities (default unbounded). A
+/// capacity key must name an edge (in either orientation if undirected).
 #[pyfunction]
 #[pyo3(signature = (snapshot, demand, capacity = None))]
 fn min_cost_flow<'py>(
@@ -1241,14 +1242,29 @@ fn min_cost_flow<'py>(
         need.push((check_id(&k, "node")?, v.extract::<i128>()?));
     }
     let mut caps: HashMap<(String, String), u128> = HashMap::new();
+    let mut keys: Vec<(String, String)> = Vec::new();
     if let Some(c) = capacity {
         for (k, v) in dict_items(c)? {
-            caps.insert(extract_pair(&k)?, v.extract::<u128>()?);
+            let key = extract_pair(&k)?;
+            caps.insert(key.clone(), v.extract::<u128>()?);
+            keys.push(key);
         }
     }
     let g = snapshot.inner.clone();
     let directed = g.is_directed();
     py.detach(move || {
+        // A key that names no edge would be ignored, leaving that capacity unbounded.
+        for (u, v) in &keys {
+            g.weight(u, v)?;
+            if !directed
+                && let Some(back) = caps.get(&(v.clone(), u.clone()))
+                && Some(back) != caps.get(&(u.clone(), v.clone()))
+            {
+                return Err(core::Error::InvalidArgument(format!(
+                    "conflicting capacities for edge ({u:?}, {v:?})"
+                )));
+            }
+        }
         let refs: Vec<(&str, i128)> = need.iter().map(|(a, d)| (a.as_str(), *d)).collect();
         let lookup = |u: &str, v: &str| {
             caps.get(&(u.to_owned(), v.to_owned()))

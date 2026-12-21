@@ -305,7 +305,7 @@ assert morning.edge_attr("HND", "ITM", "time") == [480]
 |---|---|---|
 | `maximum_flow`, `maximum_flow_value`, `minimum_cut`, `minimum_cut_value` | Dinic (iterative), exact integer capacities | `O(n^2 m)` |
 | `stoer_wagner`, `gomory_hu_tree` | Stoer–Wagner global minimum cut; Gusfield's cut tree (with the swap step) | `O(n m + n^2 log n)`; `n - 1` flows |
-| `min_cost_flow` | Successive shortest paths with potentials; exact demands, flows and total cost (`LimitExceededError` when one does not fit 128 bits) | `O(F · m log n)` |
+| `min_cost_flow` | Successive shortest paths with potentials; exact demands, flows and total cost (`LimitExceededError` when one does not fit 128 bits); every `capacity` key must name an edge, in either orientation if undirected (`NodeNotFoundError`, `EdgeNotFoundError`; `InvalidValueError` for two different capacities of one undirected edge) | `O(F · m log n)` |
 | `cut_size`, `volume`, `normalized_cut_size`, `conductance`, `edge_expansion`, `mixing_expansion`, `node_expansion`, `boundary_expansion`, `edge_boundary`, `node_boundary` | Cut measures | `O(n + m)` |
 
 ## Communities
