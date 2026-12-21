@@ -27,6 +27,7 @@ const S = {
   cache: new Map(), // snapshot handle -> content
   diffs: new Map(), // "old->new" -> diff
   derived: new Set(), // handles of operator results not kept as branches
+  resultDerived: null, // the operator result the algorithm panel shows (kept until the next run)
   index: null,
   order: 0,
   transform: { x: 0, y: 0, k: 1 },
@@ -205,7 +206,7 @@ function freshState() {
   return {
     commits: new Map(), byHandle: new Map(), branches: new Map(), branchOrder: ["main"], branch: "main", view: null,
     compare: null, pending: [], failedEdit: -1, positions: new Map(), selected: [], marks: emptyMarks(), cache: new Map(),
-    diffs: new Map(), derived: new Set(), index: null, order: 0,
+    diffs: new Map(), derived: new Set(), resultDerived: null, index: null, order: 0,
   };
 }
 
@@ -276,11 +277,15 @@ function branchAt(name, version) {
 
 // ---------------------------------------------------------------- viewing
 
-/** Releases derived graphs (operator results) that are neither viewed nor kept as a branch. */
+/** Releases derived graphs (operator results) that are neither viewed (`keep`), shown in the
+ * algorithm panel (which owns its result until the next run) nor kept as a branch, and forgets
+ * their cached content. */
 function collectDerived(keep) {
-  const drop = [...S.derived].filter((h) => h !== keep && !S.byHandle.has(h));
+  const live = (h) => h === keep || h === S.resultDerived || S.byHandle.has(h);
+  const drop = [...S.derived].filter((h) => !live(h));
   if (drop.length) cg.release(drop);
-  S.derived = new Set([...S.derived].filter((h) => h === keep || S.byHandle.has(h)));
+  for (const h of drop) S.cache.delete(h);
+  S.derived = new Set([...S.derived].filter(live));
 }
 
 function viewVersion(version) {
@@ -1180,11 +1185,22 @@ function runAlgorithm() {
     const ms = performance.now() - t0;
     $("algorithm-time").textContent = `${ms.toFixed(1)} ms`;
     const out = [];
-    if (result && typeof result === "object" && "digest" in result && "snapshot" in result) {
-      collectDerived(S.view?.derived?.snapshot ?? null);
+    const derived = result && typeof result === "object" && "digest" in result && "snapshot" in result;
+    // The panel now shows this result: a derived graph it showed before can be released (unless
+    // it is viewed or kept as a branch), and a new one belongs to the panel until the next run.
+    S.resultDerived = derived ? result.snapshot : null;
+    collectDerived(S.view?.derived?.snapshot ?? null);
+    if (derived) {
       S.derived.add(result.snapshot);
+      const view = () => {
+        if (!S.derived.has(result.snapshot) && !S.byHandle.has(result.snapshot)) {
+          return setStatus("That graph was released; run the algorithm again to view it.", true);
+        }
+        viewDerived(result, name);
+        relayout(false);
+      };
       out.push(h("p", {}, `Built a new graph: ${result.nodes} nodes, ${result.edges} edges.`),
-        h("button", { type: "button", class: "primary", onclick: () => { viewDerived(result, name); relayout(false); } }, "View it"));
+        h("button", { type: "button", class: "primary", onclick: view }, "View it"));
     } else {
       S.marks = visualize(name, result, rec);
       render();
