@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use super::frozen::Frozen;
-use super::search::{INF, search};
+use super::search::INF;
 use super::{NodeMap, check_probability, require_undirected, to_ids, to_map};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
@@ -136,7 +136,10 @@ pub fn preferential_attachment(
 
 /// Common-neighbor and centrality based parameterized algorithm (CCPA, Ahmad et al.):
 /// `alpha * |CN(u, v)| + (1 - alpha) * n / d(u, v)` with hop distance `d` (`u != v`). An
-/// unreachable pair scores only its common-neighbor term.
+/// unreachable pair scores only its common-neighbor term. Besides the `O(d(u) + d(v))`
+/// intersection per pair, `alpha < 1` costs one breadth-first search per distinct first node,
+/// which stops once that node's pairs are all reached and reuses one distance buffer
+/// (`O(n)` memory); `alpha = 1` searches nothing.
 pub fn common_neighbor_centrality(
     snapshot: &Snapshot,
     pairs: Option<&[(&str, &str)]>,
@@ -152,14 +155,52 @@ pub fn common_neighbor_centrality(
         ));
     }
     let n = g.n() as f64;
-    let mut cache: NodeMap<Vec<u128>> = NodeMap::new();
+    let mut dist_of = vec![INF; pairs.len()];
+    if alpha < 1.0 {
+        // The pairs of each first node, searched together.
+        let mut order: Vec<usize> = (0..pairs.len()).collect();
+        order.sort_by_key(|&i| pairs[i].0);
+        let mut dist = vec![INF; g.n()];
+        let mut wanted = vec![false; g.n()];
+        let mut reached: Vec<usize> = Vec::new();
+        for group in order.chunk_by(|&a, &b| pairs[a].0 == pairs[b].0) {
+            let source = pairs[group[0]].0;
+            let mut missing = 0;
+            for &i in group {
+                let v = pairs[i].1;
+                if !std::mem::replace(&mut wanted[v], true) {
+                    missing += 1;
+                }
+            }
+            dist[source] = 0;
+            reached.push(source);
+            let mut head = 0;
+            while head < reached.len() && missing > 0 {
+                let x = reached[head];
+                head += 1;
+                for &y in g.out(x) {
+                    let y = y as usize;
+                    if dist[y] == INF {
+                        dist[y] = dist[x] + 1;
+                        reached.push(y);
+                        if wanted[y] {
+                            missing -= 1;
+                        }
+                    }
+                }
+            }
+            for &i in group {
+                dist_of[i] = dist[pairs[i].1];
+                wanted[pairs[i].1] = false;
+            }
+            for x in reached.drain(..) {
+                dist[x] = INF;
+            }
+        }
+    }
     let mut out = Vec::with_capacity(pairs.len());
-    for (u, v) in pairs {
-        let dist = cache
-            .entry(g.id(u))
-            .or_insert_with(|| search(&g, &[u], false, false, None, None).dist);
+    for (&(u, v), &d) in pairs.iter().zip(&dist_of) {
         let cn = common_list(&g, u, v).len() as f64;
-        let d = dist[v];
         let score = if d == INF {
             alpha * cn
         } else {
