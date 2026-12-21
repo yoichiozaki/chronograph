@@ -136,7 +136,8 @@ lists the remaining limits and their reasons.
   against the listed history, list histories in pages and copy objects in batches (pushing 1,000
   commits over the loopback costs about as much as between two directories, 1.3 s; a request per
   commit was 3.9 times slower); the server checks a bearer token before reading any body and
-  bounds connections, headers, lists and uploads. Concurrent pushes to one ref (threads,
+  bounds connections, headers, lists and uploads, and clients retry a busy server or a broken
+  connection (every request is idempotent). Concurrent pushes to one ref (threads,
   processes and remote clients together) never lose a commit. Uses only the standard library.
   `python -m chronograph serve PATH` runs a server from the shell (token from
   `CHRONOGRAPH_TOKEN`).

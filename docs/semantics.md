@@ -609,7 +609,9 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
 - The [protocol](format.md#replication-protocol) is plain HTTP/1.1 without TLS. Across untrusted
   networks, serve on the loopback behind a TLS-terminating reverse proxy or an SSH tunnel; the
   client accepts a path prefix for proxies that route by path. The server bounds what clients can
-  make it hold: at most 64 connections at a time (further ones get `503`, which clients retry),
+  make it hold: at most 64 connections at a time (further ones get `503`; clients retry it, and
+  connections that break before the response is complete, up to five attempts with doubling
+  pauses, which is safe because every request of the protocol is idempotent),
   16 KiB of headers sent within 30 seconds, 4096 IDs per list, 4 GiB per upload, and connections
   idle for 60 seconds are dropped; it checks the token, the path and the declared size before it
   reads a body.

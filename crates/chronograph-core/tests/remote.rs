@@ -248,6 +248,27 @@ fn racing_pushes_fail_as_not_fast_forward() {
     server.stop();
 }
 
+#[test]
+fn a_full_server_answers_busy_and_clients_retry() {
+    let tmp = TempDir::new();
+    let (server, remote, v1) = serve(&tmp, None);
+    let addr = server.local_addr();
+    // Idle connections hold the 64 slots while the server waits for their request lines.
+    let idle: Vec<TcpStream> = (0..64).map(|_| TcpStream::connect(addr).unwrap()).collect();
+    let busy = (0..100).find_map(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let (status, body) = raw(addr, b"GET /refs HTTP/1.1\r\n\r\n");
+        (status == 503).then_some(body)
+    });
+    assert_eq!(busy.as_deref().and_then(|b| b.lines().next()), Some("Busy"));
+    // A client that arrives now retries until slots free up.
+    let client = std::thread::spawn(move || remote.remote_ref("main"));
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    drop(idle);
+    assert_eq!(client.join().unwrap().unwrap(), Some(v1));
+    server.stop();
+}
+
 /// Sends raw bytes to the server and returns the status and body.
 fn raw(addr: SocketAddr, request: &[u8]) -> (u16, String) {
     let mut stream = TcpStream::connect(addr).unwrap();
@@ -532,6 +553,30 @@ fn a_dishonest_history_listing_is_detected() {
     let requests = done.join().unwrap();
     assert!(requests[1].starts_with("GET /chain/"), "{requests:?}");
     assert!(!local.contains(tip), "nothing was stored");
+}
+
+#[test]
+fn clients_retry_connections_that_break() {
+    let id = CommitId::from_str(&"9a".repeat(32)).unwrap();
+    // The first two connections close without an answer; the third answers.
+    let (url, done) = mock(3, move |i, s| {
+        let head = head_of(s);
+        if i == 2 {
+            reply(s, "200 OK", &format!("{id}\n"));
+        }
+        head.lines().next().unwrap().to_string()
+    });
+    let remote = RemoteRepository::new(&url).unwrap();
+    assert_eq!(remote.remote_ref("main").unwrap(), Some(id));
+    assert_eq!(done.join().unwrap().len(), 3);
+    // A server that never answers is given up on after five attempts.
+    let (url, done) = mock(5, |_, s| head_of(s));
+    let err = RemoteRepository::new(&url)
+        .unwrap()
+        .remote_ref("main")
+        .unwrap_err();
+    assert!(matches!(err, Error::Io { .. }), "{err:?}");
+    assert_eq!(done.join().unwrap().len(), 5);
 }
 
 #[test]

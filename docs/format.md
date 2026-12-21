@@ -208,7 +208,10 @@ first line and its fields on the following ones (`NotFastForward`: name, current
 errors. Other statuses: `400` `BadRequest` (malformed request line, headers or body, invalid ref
 name), `401` `Unauthorized` (missing or wrong `Authorization: Bearer <token>`), `404` `NotFound`,
 `405` `MethodNotAllowed` (with `Allow`), `413` `TooLarge`, `500` `Io` (server-side details stay
-in the server), `503` `Busy` (too many connections; clients retry) or `Locked`.
+in the server), `503` `Busy` (too many connections) or `Locked`. Every request is idempotent
+(objects are content-addressed, and a fast-forward to the commit a ref already holds changes
+nothing), so clients send a request again after `503` `Busy` or a connection that breaks before
+the response is complete, up to five attempts with pauses of 50, 100, 200 and 400 ms.
 
 The server reads the request line and headers (at most 16 KiB, within 30 seconds), checks the
 token, the path and the declared body size (1 KiB for ref updates, 4096 IDs for lists, 4 GiB for
