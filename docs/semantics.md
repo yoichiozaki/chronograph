@@ -158,7 +158,7 @@ its own attributes. Multigraph-ness is fixed for the lineage like directedness.
 - Two snapshots are in the same lineage if they descend from the same root. Operations across
   lineages raise `LineageError`.
 - `snapshot.history()` lists `(version_id, message)` from the root to the snapshot, oldest first.
-  It is metadata only: ancestor graph states are not retained, but ncestor rebuilds them (below).
+  It is metadata only: ancestor graph states are not retained, but `ancestor` rebuilds them (below).
 - `a.is_ancestor_of(b)` is true when `a` is `b` or one of its ancestors (false across lineages).
 - `common_ancestor(a, b)` returns the version ID of the lowest common ancestor (one of the two if
   one descends from the other).
