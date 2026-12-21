@@ -1,6 +1,7 @@
 //! Graph polynomials: the Tutte polynomial by deletion–contraction and the chromatic polynomial
-//! derived from it. Exponential time in the cyclomatic number `m - n + c`; meant for small
-//! graphs (tens of edges).
+//! derived from it. Each block (biconnected component) is expanded separately, in time
+//! proportional to its number of spanning trees, and the block polynomials are multiplied; meant
+//! for blocks of tens of edges.
 
 use std::collections::BTreeMap;
 
@@ -129,29 +130,145 @@ fn tutte_of(edges: Vec<(usize, usize)>) -> BTreeMap<(u32, u32), u128> {
     result
 }
 
+/// The edges of every block (biconnected component) of a multigraph on nodes `0..n`, each
+/// loop in a block of its own (iterative Tarjan with an edge stack).
+fn blocks(n: usize, edges: &[(usize, usize)]) -> Vec<Vec<(usize, usize)>> {
+    let mut out = Vec::new();
+    let mut adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n];
+    for (i, &(u, v)) in edges.iter().enumerate() {
+        if u == v {
+            out.push(vec![(u, v)]);
+        } else {
+            adj[u].push((v, i));
+            adj[v].push((u, i));
+        }
+    }
+    let mut disc = vec![usize::MAX; n];
+    let mut low = vec![0usize; n];
+    let mut time = 0;
+    let mut pending: Vec<usize> = Vec::new();
+    for root in 0..n {
+        if disc[root] != usize::MAX {
+            continue;
+        }
+        disc[root] = time;
+        low[root] = time;
+        time += 1;
+        // (node, edge from its parent, next adjacency position)
+        let mut stack: Vec<(usize, usize, usize)> = vec![(root, usize::MAX, 0)];
+        while let Some(&mut (v, parent, ref mut pos)) = stack.last_mut() {
+            if *pos < adj[v].len() {
+                let (u, e) = adj[v][*pos];
+                *pos += 1;
+                if e == parent {
+                    continue;
+                }
+                if disc[u] == usize::MAX {
+                    pending.push(e);
+                    disc[u] = time;
+                    low[u] = time;
+                    time += 1;
+                    stack.push((u, e, 0));
+                } else if disc[u] < disc[v] {
+                    pending.push(e);
+                    low[v] = low[v].min(disc[u]);
+                }
+                continue;
+            }
+            stack.pop();
+            if let Some(&(p, _, _)) = stack.last() {
+                low[p] = low[p].min(low[v]);
+                if low[v] >= disc[p] {
+                    let mut block = Vec::new();
+                    while let Some(e) = pending.pop() {
+                        block.push(edges[e]);
+                        if e == parent {
+                            break;
+                        }
+                    }
+                    out.push(block);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The product of two polynomials in `x` and `y`; `Overflow(what)` if a coefficient exceeds
+/// u128.
+fn multiply(
+    a: &BTreeMap<(u32, u32), u128>,
+    b: &BTreeMap<(u32, u32), u128>,
+    what: &'static str,
+) -> Result<BTreeMap<(u32, u32), u128>> {
+    let overflow = || Error::Overflow(what);
+    let mut out: BTreeMap<(u32, u32), u128> = BTreeMap::new();
+    for (&(i, j), &c) in a {
+        for (&(k, l), &d) in b {
+            let term = c.checked_mul(d).ok_or_else(overflow)?;
+            let entry = out.entry((i + k, j + l)).or_insert(0);
+            *entry = entry.checked_add(term).ok_or_else(overflow)?;
+        }
+    }
+    Ok(out)
+}
+
+/// The Tutte polynomial of the multigraph on nodes `0..n` given by `edges`, as the product of
+/// those of its blocks; with `y_free` only its terms without `y`, `T(x, 0)`, the product of the
+/// blocks' `T(x, 0)`. Every block polynomial has a nonzero term and no negative coefficient, so
+/// a partial product exceeding u128 means the result does too: `Overflow(what)`.
+fn tutte_product(
+    n: usize,
+    edges: &[(usize, usize)],
+    y_free: bool,
+    what: &'static str,
+) -> Result<BTreeMap<(u32, u32), u128>> {
+    let mut product = BTreeMap::from([((0, 0), 1u128)]);
+    // Loops come first: with `y_free` a loop makes the product zero at once.
+    for block in blocks(n, edges) {
+        let mut factor = tutte_of(block);
+        if y_free {
+            factor.retain(|&(_, j), _| j == 0);
+        }
+        product = multiply(&product, &factor, what)?;
+        if product.is_empty() {
+            break;
+        }
+    }
+    Ok(product)
+}
+
 /// Tutte polynomial of an undirected graph (self-loops are loops; weights ignored) as
 /// `{(i, j): coefficient of x^i y^j}` (nonzero terms only), by deletion–contraction as NetworkX's
-/// `tutte_polynomial`, with loops and bridges factored out at every step. `T(1, 1)` counts the
-/// spanning forests of maximal size, `T(2, 1)` the forests and `T(1, 2)` the connected
-/// spanning subgraphs.
+/// `tutte_polynomial`, with loops and bridges factored out at every step. The polynomial is the
+/// product of those of the blocks (biconnected components, which include the components), so
+/// each block is expanded on its own: `O(m log m)` work per spanning tree of each block
+/// instead of per spanning tree of the graph. `T(1, 1)` counts the spanning forests of maximal
+/// size, `T(2, 1)` the forests and `T(1, 2)` the connected spanning subgraphs. `Overflow` if a
+/// coefficient exceeds u128.
 pub fn tutte_polynomial(snapshot: &Snapshot) -> Result<BTreeMap<(u32, u32), u128>> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
     let edges: Vec<(usize, usize)> = g.edge_list().into_iter().map(|(u, v, _)| (u, v)).collect();
-    Ok(tutte_of(edges))
+    tutte_product(g.n(), &edges, false, "Tutte polynomial coefficient")
 }
 
 /// Chromatic polynomial of an undirected graph as coefficients `[a_0, a_1, ...]` of
 /// `P(k) = sum a_i k^i` (the number of proper colorings with `k` colors), from
-/// `P(k) = (-1)^(n - c) k^c T(1 - k, 0)` for `n` nodes and `c` components. A self-loop makes it
-/// zero. Weights are ignored. Exact; `Overflow` if a coefficient does not fit `i128`.
+/// `P(k) = (-1)^(n - c) k^c T(1 - k, 0)` for `n` nodes and `c` components, where `T(x, 0)` is
+/// the product of the blocks' (see [`tutte_polynomial`]). A self-loop makes it zero. Weights are
+/// ignored. Exact; `Overflow` if a coefficient does not fit `i128`.
 pub fn chromatic_polynomial(snapshot: &Snapshot) -> Result<Vec<i128>> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
     let n = g.n();
     let c = weak_components(&g).len();
-    let tutte = tutte_polynomial(snapshot)?;
-    let overflow = || Error::Overflow("chromatic polynomial coefficient");
+    let edges: Vec<(usize, usize)> = g.edge_list().into_iter().map(|(u, v, _)| (u, v)).collect();
+    // The coefficient of k^(i + c) is at least t_i0 in magnitude, so T(x, 0) exceeding u128
+    // means the chromatic polynomial exceeds i128.
+    let what = "chromatic polynomial coefficient";
+    let tutte = tutte_product(n, &edges, true, what)?;
+    let overflow = || Error::Overflow(what);
     // T(1 - k, 0) = sum_i t_i0 (1 - k)^i = sum_p (-1)^p k^p sum_i C(i, p) t_i0: for each p the
     // terms share one sign, so the magnitudes add up without cancellation.
     let mut magnitude = vec![0u128; n + 1];
@@ -211,6 +328,156 @@ mod tests {
         g.add_edges(names.windows(2).map(|w| (w[0].as_str(), w[1].as_str(), 1)))
             .unwrap();
         g.commit("path")
+    }
+
+    /// `(x^2 + x + y)^r`, the Tutte polynomial of `r` triangles joined at most at a node.
+    fn triangles(r: usize) -> BTreeMap<(u32, u32), u128> {
+        let one = BTreeMap::from([((2, 0), 1), ((1, 0), 1), ((0, 1), 1)]);
+        (0..r).fold(BTreeMap::from([((0, 0), 1)]), |p, _| {
+            multiply(&p, &one, "test").unwrap()
+        })
+    }
+
+    fn snapshot(edges: &[(String, String)]) -> Snapshot {
+        let mut names: Vec<&str> = edges
+            .iter()
+            .flat_map(|(u, v)| [u.as_str(), v.as_str()])
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        let mut g = Graph::undirected();
+        g.add_nodes(names).unwrap();
+        g.add_edges(edges.iter().map(|(u, v)| (u.as_str(), v.as_str(), 1)))
+            .unwrap();
+        g.commit("triangles")
+    }
+
+    #[test]
+    fn tutte_polynomials_multiply_over_blocks() {
+        // Disjoint triangles and a chain of triangles sharing nodes: 3^30 spanning trees, but
+        // only three per block.
+        for r in [1, 2, 5, 30] {
+            let disjoint: Vec<(String, String)> = (0..r)
+                .flat_map(|i| {
+                    let t = |k: usize| format!("{i:02}{k}");
+                    [(t(0), t(1)), (t(1), t(2)), (t(0), t(2))]
+                })
+                .collect();
+            let chain: Vec<(String, String)> = (0..r)
+                .flat_map(|i| {
+                    let (a, b, c) = (
+                        format!("{i:02}"),
+                        format!("{i:02}m"),
+                        format!("{:02}", i + 1),
+                    );
+                    [(a.clone(), b.clone()), (b, c.clone()), (a, c)]
+                })
+                .collect();
+            for edges in [disjoint, chain] {
+                assert_eq!(
+                    tutte_polynomial(&snapshot(&edges)).unwrap(),
+                    triangles(r),
+                    "{r}"
+                );
+            }
+        }
+        // A cycle with a chord, a loop and a pendant edge: blocks of 2, 1, 1 cycles.
+        let mut g = Graph::undirected();
+        g.add_nodes(["a", "b", "c", "d", "e"]).unwrap();
+        g.add_edges([
+            ("a", "b", 1),
+            ("b", "c", 1),
+            ("c", "d", 1),
+            ("a", "d", 1),
+            ("a", "c", 1),
+        ])
+        .unwrap();
+        g.add_edges([("d", "d", 1), ("d", "e", 1)]).unwrap();
+        let s = g.commit("mixed");
+        // T(diamond) = x^3 + 2x^2 + x + 2xy + y + y^2, times y (loop) and x (bridge).
+        let diamond = BTreeMap::from([
+            ((3, 0), 1),
+            ((2, 0), 2),
+            ((1, 0), 1),
+            ((1, 1), 2),
+            ((0, 1), 1),
+            ((0, 2), 1),
+        ]);
+        let want = multiply(&diamond, &BTreeMap::from([((1, 1), 1)]), "test").unwrap();
+        assert_eq!(tutte_polynomial(&s).unwrap(), want);
+        assert_eq!(chromatic_polynomial(&s).unwrap(), vec![0]);
+        // Coefficients of 100 disjoint triangles exceed u128.
+        let many: Vec<(String, String)> = (0..100)
+            .flat_map(|i| {
+                let t = |k: usize| format!("{i:03}{k}");
+                [(t(0), t(1)), (t(1), t(2)), (t(0), t(2))]
+            })
+            .collect();
+        assert_eq!(
+            tutte_polynomial(&snapshot(&many)).unwrap_err(),
+            Error::Overflow("Tutte polynomial coefficient")
+        );
+    }
+
+    #[test]
+    fn block_products_match_the_whole_expansion() {
+        // Random multigraphs with loops and parallel edges, against deletion–contraction of the
+        // whole graph.
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |k: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % k as u64) as usize
+        };
+        for _ in 0..300 {
+            let n = 1 + next(7);
+            let m = next(11);
+            let edges: Vec<(usize, usize)> = (0..m).map(|_| (next(n), next(n))).collect();
+            let whole = tutte_of(edges.clone());
+            assert_eq!(tutte_product(n, &edges, false, "test").unwrap(), whole);
+            let mut free = whole.clone();
+            free.retain(|&(_, j), _| j == 0);
+            assert_eq!(tutte_product(n, &edges, true, "test").unwrap(), free);
+        }
+    }
+
+    #[test]
+    fn chromatic_polynomials_multiply_over_blocks() {
+        fn times(p: &[i128], q: &[i128]) -> Vec<i128> {
+            let mut out = vec![0i128; p.len() + q.len() - 1];
+            for (i, &a) in p.iter().enumerate() {
+                for (j, &b) in q.iter().enumerate() {
+                    out[i + j] += a * b;
+                }
+            }
+            out
+        }
+        // 30 triangles in a chain: k (k - 1)^30 (k - 2)^30; disjoint: k^30 (k - 1)^30 (k - 2)^30.
+        let factor = (0..30).fold(vec![1i128], |p, _| times(&p, &[2, -3, 1]));
+        let chain: Vec<(String, String)> = (0..30)
+            .flat_map(|i| {
+                let (a, b, c) = (
+                    format!("{i:02}"),
+                    format!("{i:02}m"),
+                    format!("{:02}", i + 1),
+                );
+                [(a.clone(), b.clone()), (b, c.clone()), (a, c)]
+            })
+            .collect();
+        let disjoint: Vec<(String, String)> = (0..30)
+            .flat_map(|i| {
+                let t = |k: usize| format!("{i:02}{k}");
+                [(t(0), t(1)), (t(1), t(2)), (t(0), t(2))]
+            })
+            .collect();
+        let mut shifted = vec![0i128; 30];
+        shifted.extend(&factor);
+        assert_eq!(
+            chromatic_polynomial(&snapshot(&chain)).unwrap(),
+            times(&[0, 1], &factor)
+        );
+        assert_eq!(chromatic_polynomial(&snapshot(&disjoint)).unwrap(), shifted);
     }
 
     #[test]
