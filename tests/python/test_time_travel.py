@@ -146,5 +146,69 @@ class TimeTravel(unittest.TestCase):
         self.assertEqual(plain.to_bytes()[8:10], b"\x01\x00")
 
 
+class Corrections(unittest.TestCase):
+    def test_amend_reaches_later_versions_and_keeps_the_original(self) -> None:
+        versions = history(11)
+        tip = versions[-1]
+        original = tip.to_bytes()
+        fix = cg.Diff(added_nodes=["audited"], node_attr_changes=[("audited", "by", None, "ops")])
+        fixed = cg.amend(tip, versions[3].version_id, fix, "audit")
+        self.assertEqual(tip.to_bytes(), original)
+        self.assertEqual(fixed.node_attr("audited", "by"), "ops")
+        old_timeline, new_timeline = tip.timeline(), fixed.timeline()
+        self.assertEqual(new_timeline[:4], old_timeline[:4])
+        self.assertEqual(new_timeline[4][2], "audit")
+        self.assertEqual([(t, m) for _, t, m in new_timeline[5:]], [(t, m) for _, t, m in old_timeline[4:]])
+        for (new_id, _, _), (old_id, _, _) in zip(new_timeline[5:], old_timeline[4:], strict=True):
+            self.assertEqual(cg.diff(tip.ancestor(old_id), fixed.ancestor(new_id)), fix)
+
+    def test_rebase_conflicts_name_the_commit(self) -> None:
+        g = cg.Graph(directed=False)
+        g.add_nodes(["a", "b"])
+        g.add_edge("a", "b", 1)
+        base = g.commit("base")
+        mine = base.branch()
+        mine.add_node("c")
+        mine.commit("add c")
+        mine.set_weight("a", "b", 5)
+        slower = mine.commit("slower")
+        theirs = base.branch()
+        theirs.set_weight("a", "b", 3)
+        faster = theirs.commit("faster")
+        with self.assertRaises(cg.ReplayConflictError) as caught:
+            cg.rebase(slower, faster)
+        err = caught.exception
+        self.assertEqual(err.version_id, slower.version_id)
+        self.assertEqual(err.conflicts, [cg.Conflict(kind="edge", edge=("a", "b"), base=1, ours=3, theirs=5)])
+        self.assertIsInstance(err, cg.MergeConflictError)
+        clone = pickle.loads(pickle.dumps(err))
+        self.assertEqual((clone.version_id, clone.conflicts), (err.version_id, err.conflicts))
+        other = base.branch()
+        other.add_node("d")
+        moved = cg.rebase(slower, other.commit("add d"))
+        self.assertEqual([m for _, m in moved.history()], ["base", "add d", "add c", "slower"])
+        self.assertEqual(moved.weight("a", "b"), 5)
+
+    def test_revert(self) -> None:
+        g = cg.Graph()
+        g.add_nodes(["a", "b"])
+        root = g.commit("root")
+        g.add_edge("a", "b", 4)
+        link = g.commit("link")
+        g.add_node("c")
+        tip = g.commit("add c")
+        undone = cg.revert(tip, link.version_id, "unlink")
+        self.assertFalse(undone.has_edge("a", "b"))
+        self.assertTrue(undone.has_node("c"))
+        self.assertEqual(undone.message, "unlink")
+        with self.assertRaises(cg.InvalidValueError):
+            cg.revert(tip, root.version_id)
+        g.set_weight("a", "b", 9)
+        with self.assertRaises(cg.MergeConflictError):
+            cg.revert(g.commit("reweigh"), link.version_id)
+        with self.assertRaises(cg.InvalidValueError):
+            cg.amend(tip, "not an id", cg.Diff())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -110,6 +110,13 @@ pub enum Error {
     /// Shortest paths are undefined because of a cycle of negative total cost; `cycle` lists
     /// its nodes, starting and ending at the same node.
     NegativeCycle(Vec<String>),
+    /// A commit replayed by [`crate::rebase`] or [`crate::amend`] does not apply on its new base.
+    ReplayConflict {
+        /// The original version that could not be replayed.
+        version: String,
+        /// Its conflicts.
+        conflicts: Vec<Conflict>,
+    },
 }
 
 /// The node or edge an attribute error refers to (edges as given by the caller).
@@ -229,19 +236,32 @@ impl fmt::Display for Error {
             }
             Error::MergeConflict(conflicts) => {
                 write!(f, "{} merge conflict(s): ", conflicts.len())?;
-                for (i, c) in conflicts.iter().take(3).enumerate() {
-                    if i > 0 {
-                        write!(f, "; ")?;
-                    }
-                    write!(f, "{c}")?;
-                }
-                if conflicts.len() > 3 {
-                    write!(f, "; and {} more", conflicts.len() - 3)?;
-                }
-                Ok(())
+                write_conflicts(f, conflicts)
+            }
+            Error::ReplayConflict { version, conflicts } => {
+                write!(
+                    f,
+                    "version {version} does not apply on the new base: {} conflict(s): ",
+                    conflicts.len()
+                )?;
+                write_conflicts(f, conflicts)
             }
         }
     }
+}
+
+/// Up to three conflicts, then the number of the others.
+fn write_conflicts(f: &mut fmt::Formatter<'_>, conflicts: &[Conflict]) -> fmt::Result {
+    for (i, c) in conflicts.iter().take(3).enumerate() {
+        if i > 0 {
+            write!(f, "; ")?;
+        }
+        write!(f, "{c}")?;
+    }
+    if conflicts.len() > 3 {
+        write!(f, "; and {} more", conflicts.len() - 3)?;
+    }
+    Ok(())
 }
 
 impl std::error::Error for Error {}

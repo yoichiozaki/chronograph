@@ -256,4 +256,13 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     original. Cost is proportional to the changes undone and untouched storage is shared.
     Rejected: retaining every version's state (memory grows with history) and periodic
     checkpoints (no need while undo is proportional to the changes).
+48. **Corrections append, never rewrite.** `rebase`, `amend` and `revert` create new commits;
+    the original versions stay valid and diffable, which keeps indexes, snapshots held elsewhere
+    and audit trails intact (a bitemporal reading: commit order is when a fact was recorded,
+    timestamps are when it held). Replays reuse the three-way rule of `apply_diff` commit by
+    commit, so a correction that interacts with a later change stops with `ReplayConflict` naming
+    that commit instead of guessing. `amend` places the correction directly after the corrected
+    version (so `as_of` sees it from that time on), which also makes the root correctable.
+    Rejected: mutating stored deltas in place (breaks every existing snapshot and index) and
+    silently dropping conflicting replays.
 

@@ -204,6 +204,23 @@ assert cg.diff(in_august, closure).removed_edges == [("Tokyo", "Osaka", 150)]
 Timestamps must not decrease along history (`InvalidValueError`); a commit without one takes its
 parent's time for `as_of`. Rebuilding costs time proportional to the changes undone.
 
+### Corrections: `rebase`, `amend`, `revert`
+
+Corrections add commits instead of rewriting old ones, so the original history stays available:
+
+```python
+audited = cg.amend(closure, spring.version_id, cg.Diff(node_attr_changes=[("Osaka", "audited", None, True)]), "audit")
+assert closure.ancestor(summer.version_id).node_attr("Osaka", "audited") is None   # original kept
+assert [m for _, m in audited.history()] == ["spring timetable", "audit", "faster trains", "closure"]
+assert audited.as_of(20_260_815).node_attr("Osaka", "audited") is True           # corrected past
+
+reopened = cg.revert(closure, closure.version_id, "reopen")                       # undo the closure
+assert reopened.weight("Tokyo", "Osaka") == 150
+```
+
+`rebase(snapshot, onto)` replays commits on another base; a commit that does not apply raises
+`ReplayConflictError` with its `version_id` and `conflicts`.
+
 ## Shortest paths: `sssp` and `Paths`
 
 ```python
@@ -409,6 +426,7 @@ matching built-in exception:
 | `NegativeCycleError` | `ValueError` | cycle of negative cost in the Bellman–Ford and Johnson functions | `.cycle` |
 | `SnapshotFormatError` | `ValueError` | invalid serialized data | |
 | `MergeConflictError` | `ValueError` | conflicting change set or merge | `.conflicts` |
+| `ReplayConflictError` | `ValueError` | a commit that does not apply during `rebase` or `amend` (a `MergeConflictError`) | `.version_id`, `.conflicts` |
 | `NotConnectedError` | `ValueError` | an algorithm-library measure that needs a connected (strongly connected) graph | |
 | `ConvergenceError` | `RuntimeError` | an iteration of the algorithm library that misses its tolerance within `max_iter` | `.iterations` |
 | `LimitExceededError` | `OverflowError` | weight above `2**64 - 1`, attribute integer outside 64 bits, distance or size overflow, too many IDs | |

@@ -50,6 +50,7 @@ __all__ = [
     "NotAcyclicError",
     "NotConnectedError",
     "NotFoundError",
+    "ReplayConflictError",
     "SinkMissingError",
     "SnapshotFormatError",
     "SourceMissingError",
@@ -311,6 +312,17 @@ class MergeConflictError(InvalidValueError):
                 )
             )
         return out
+
+
+class ReplayConflictError(MergeConflictError):
+    """``rebase`` or ``amend`` could not replay a commit on its new base: :attr:`version_id`
+    names the original commit and :attr:`conflicts` lists its conflicts. Nothing was returned;
+    the original history is unchanged."""
+
+    @property
+    def version_id(self) -> str:
+        """The version ID of the commit that does not apply."""
+        return str(self.args[2])
 
 
 class LimitExceededError(ChronographError, OverflowError):

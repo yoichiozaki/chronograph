@@ -47,6 +47,11 @@ lists the remaining limits and their reasons.
   `ancestor(version_id)` and `as_of(t)`, which rebuild earlier versions exactly from the deltas
   as those very versions. `VersionId` parses its display form (`FromStr`). Format version 2
   stores the timestamp.
+- **Historical corrections** ([semantics](docs/semantics.md#corrections-rebase-amend-and-revert);
+  [decision 48](docs/decisions.md)): `rebase(snapshot, onto)`, `amend(snapshot, version_id,
+  changes, message)` and `revert(snapshot, version_id, message)` append new commits and keep the
+  original history; `ReplayConflictError` (`MergeConflictError`, `.version_id`; Rust
+  `Error::ReplayConflict`) names a commit that does not apply.
 - **Temporal paths and time windows** ([library](docs/library.md#temporal-paths-and-time-windows)):
   edges carry contacts in a `time` attribute (a number or a list) with optional durations;
   `earliest_arrival_times`, `earliest_arrival_path`, `latest_departure_times`,

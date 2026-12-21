@@ -48,6 +48,7 @@ mod exc {
     pyo3::import_exception!(chronograph._errors, NotConnectedError);
     pyo3::import_exception!(chronograph._errors, ConvergenceError);
     pyo3::import_exception!(chronograph._errors, NegativeCycleError);
+    pyo3::import_exception!(chronograph._errors, ReplayConflictError);
 }
 
 fn to_py_err(e: core::Error) -> PyErr {
@@ -83,6 +84,10 @@ fn to_py_err(e: core::Error) -> PyErr {
         E::MergeConflict(conflicts) => {
             let details: Vec<ConflictTuple> = conflicts.into_iter().map(conflict_tuple).collect();
             exc::MergeConflictError::new_err((msg, details))
+        }
+        E::ReplayConflict { version, conflicts } => {
+            let details: Vec<ConflictTuple> = conflicts.into_iter().map(conflict_tuple).collect();
+            exc::ReplayConflictError::new_err((msg, details, version))
         }
         other => match other.kind() {
             core::ErrorKind::NotFound => exc::NotFoundError::new_err((msg,)),
@@ -1879,6 +1884,62 @@ fn common_ancestor(a: PyRef<'_, PySnapshot>, b: PyRef<'_, PySnapshot>) -> PyResu
     Ok(core::common_ancestor(&a.inner, &b.inner).py()?.to_string())
 }
 
+/// Replays the commits made on ``snapshot`` since its common ancestor with ``onto`` on top of
+/// ``onto``, oldest first, keeping their messages and timestamps; returns the new tip (``onto``
+/// itself when there is nothing to replay). ReplayConflictError (with ``.version_id`` and
+/// ``.conflicts``) names the first commit that does not apply; InvalidValueError if a replayed
+/// timestamp would precede the new base. The original versions are unchanged.
+#[pyfunction]
+fn rebase(
+    py: Python<'_>,
+    snapshot: PyRef<'_, PySnapshot>,
+    onto: PyRef<'_, PySnapshot>,
+) -> PyResult<PySnapshot> {
+    let (a, b) = (snapshot.inner.clone(), onto.inner.clone());
+    let inner = py.detach(move || core::rebase(&a, &b)).py()?;
+    Ok(PySnapshot { inner })
+}
+
+/// Corrects version ``version_id`` of ``snapshot``'s history: a new commit on top of it applies
+/// ``changes`` (a Diff, three-way rule) with ``message``, and the later commits up to
+/// ``snapshot`` are replayed on it (see ``rebase``). Returns the corrected tip; the original
+/// history is unchanged.
+#[pyfunction]
+#[pyo3(signature = (snapshot, version_id, changes, message = "amend"))]
+fn amend(
+    py: Python<'_>,
+    snapshot: PyRef<'_, PySnapshot>,
+    version_id: &str,
+    changes: PyRef<'_, PyDiff>,
+    message: &str,
+) -> PyResult<PySnapshot> {
+    let id: core::VersionId = version_id.parse().py()?;
+    let (s, d, m) = (
+        snapshot.inner.clone(),
+        changes.inner.clone(),
+        message.to_owned(),
+    );
+    let inner = py.detach(move || core::amend(&s, id, &d, &m)).py()?;
+    Ok(PySnapshot { inner })
+}
+
+/// Undoes commit ``version_id`` of ``snapshot``'s history with a new commit on top of
+/// ``snapshot`` (the inverse of that commit's own changes, three-way rule: later changes to the
+/// same elements raise MergeConflictError). InvalidValueError for the root.
+#[pyfunction]
+#[pyo3(signature = (snapshot, version_id, message = "revert"))]
+fn revert(
+    py: Python<'_>,
+    snapshot: PyRef<'_, PySnapshot>,
+    version_id: &str,
+    message: &str,
+) -> PyResult<PySnapshot> {
+    let id: core::VersionId = version_id.parse().py()?;
+    let (s, m) = (snapshot.inner.clone(), message.to_owned());
+    let inner = py.detach(move || core::revert(&s, id, &m)).py()?;
+    Ok(PySnapshot { inner })
+}
+
 /// Breadth-first visit order from source (source first, neighbors in ID order).
 #[pyfunction]
 fn bfs<'py>(
@@ -2709,6 +2770,9 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(common_ancestor, m)?)?;
     m.add_function(wrap_pyfunction!(diff_since_common_ancestor, m)?)?;
     m.add_function(wrap_pyfunction!(merge, m)?)?;
+    m.add_function(wrap_pyfunction!(rebase, m)?)?;
+    m.add_function(wrap_pyfunction!(amend, m)?)?;
+    m.add_function(wrap_pyfunction!(revert, m)?)?;
     m.add_function(wrap_pyfunction!(bfs, m)?)?;
     m.add_function(wrap_pyfunction!(dfs, m)?)?;
     m.add_function(wrap_pyfunction!(shortest_path, m)?)?;

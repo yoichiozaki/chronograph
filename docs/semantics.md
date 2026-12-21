@@ -154,6 +154,26 @@ graph (diffs, merges, histories, serialization and digests include them).
 - Serialization keeps the timestamp ([format](format.md) version 2); the content digest ignores
   it.
 
+### Corrections: rebase, amend and revert
+
+History is append-only: corrections create new commits and leave the original versions as they
+were, so the uncorrected and the corrected history can be compared with `diff`.
+
+- `rebase(snapshot, onto)` replays the commits made on `snapshot` since its lowest common
+  ancestor with `onto` on top of `onto`, oldest first: each commit's own changes are applied with
+  the three-way rule of `apply_diff` and committed with the original message and timestamp. It
+  returns the new tip (`onto` itself when there is nothing to replay). `ReplayConflictError`
+  (a `MergeConflictError` with `.version_id` and `.conflicts`) names the first commit that does
+  not apply; `InvalidValueError` if a replayed timestamp would precede the new base.
+- `amend(snapshot, version_id, changes, message="amend")` corrects an earlier version (the root
+  included): a new commit on top of `version_id` applies the change set `changes`, and the later
+  commits up to `snapshot` are replayed on it with `rebase`. Every replayed version therefore
+  differs from its original exactly by the correction when the two do not interact. The
+  correction commit takes the time of `version_id`.
+- `revert(snapshot, version_id, message="revert")` undoes one commit with a new commit on top of
+  `snapshot` that applies the inverse of that commit's own changes with the three-way rule (later
+  changes to the same elements are conflicts). The root cannot be reverted (`InvalidValueError`).
+
 ## Structural diff
 
 `diff(old, new)` works for any two snapshots of one lineage: ancestor → descendant, the reverse,
@@ -465,6 +485,7 @@ built-in exception in parentheses, so code written against the built-ins keeps w
 | Cycle of negative cost under real-valued costs | `NegativeCycle(cycle)` | `NegativeCycleError` (`ValueError`; `.cycle`) |
 | Invalid serialized data | `InvalidFormat` | `SnapshotFormatError` (`ValueError`) |
 | Conflicting change set or merge | `MergeConflict(conflicts)` | `MergeConflictError` (`ValueError`; `.conflicts`) |
+| Commit that does not apply during `rebase` or `amend` | `ReplayConflict { version, conflicts }` | `ReplayConflictError` (`MergeConflictError`; `.version_id`, `.conflicts`) |
 | Unknown `policy` / `direction` value | (enums) | `InvalidValueError` (`ValueError`) |
 | Algorithm-library measure on a disconnected graph | `NotConnected` | `NotConnectedError` (`InvalidValueError`, `ValueError`) |
 | Iteration without convergence | `NoConvergence(iterations)` | `ConvergenceError` (`RuntimeError`; `.iterations`) |

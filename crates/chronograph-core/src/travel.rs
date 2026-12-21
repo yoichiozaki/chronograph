@@ -43,13 +43,20 @@ impl Snapshot {
     /// `UnrelatedLineage` for a version of another lineage, `NotDescendant` for one of this
     /// lineage that is not on this history (for example a sibling).
     pub fn ancestor(&self, version: VersionId) -> Result<Snapshot> {
+        let meta = self.find_version(version)?;
+        Ok(self.rewind(meta))
+    }
+
+    /// The metadata of version `version` of this history (see [`Snapshot::ancestor`] for the
+    /// errors).
+    pub(crate) fn find_version(&self, version: VersionId) -> Result<&Arc<VersionMeta>> {
         if version.lineage() != self.inner.meta.lineage_id {
             return Err(Error::UnrelatedLineage);
         }
         let mut cur = &self.inner.meta;
         loop {
             if cur.id() == version {
-                return Ok(self.rewind(cur));
+                return Ok(cur);
             }
             match &cur.parent {
                 Some(parent) => cur = parent,

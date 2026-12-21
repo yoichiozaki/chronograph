@@ -721,6 +721,38 @@ fn every_error_has_a_binding_class_and_a_specific_message() {
             "5 merge conflict(s): edge (\"a\", \"b\") is 2 here, but the change goes from 1 to \
              absent; edge",
         ),
+        (
+            Error::AttributeNotFound {
+                target: crate::AttrTarget::Edge("a".into(), "b".into()),
+                key: "k".into(),
+            },
+            NotFound,
+            "edge (\"a\", \"b\") has no attribute \"k\"",
+        ),
+        (
+            Error::DuplicateAttribute {
+                target: crate::AttrTarget::Node("a".into()),
+                key: "k".into(),
+            },
+            InvalidValue,
+            "attribute \"k\" of node \"a\" appears more than once",
+        ),
+        (
+            Error::NegativeCycle(vec!["a".into(), "b".into(), "a".into()]),
+            InvalidValue,
+            "negative cost: \"a\" -> \"b\" -> \"a\"",
+        ),
+        (
+            Error::ReplayConflict {
+                version: "1:4".into(),
+                conflicts: vec![crate::Conflict::NodeInUse {
+                    node: "a".into(),
+                    edges: vec![("a".into(), "b".into())],
+                }],
+            },
+            InvalidValue,
+            "version 1:4 does not apply on the new base: 1 conflict(s): node \"a\" cannot be removed",
+        ),
     ];
     for (err, kind, message) in cases {
         assert_eq!(err.kind(), kind, "{err:?}");

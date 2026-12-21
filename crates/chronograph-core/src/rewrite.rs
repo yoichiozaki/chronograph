@@ -1,0 +1,95 @@
+//! Historical corrections without losing history: replaying commits on another base
+//! ([`rebase`]), correcting an earlier version ([`amend`]) and undoing one commit ([`revert`]).
+//!
+//! Every function creates new commits and returns the new tip; the original versions stay as
+//! they are, so the uncorrected history remains available (and diffable) next to the corrected
+//! one. Replayed commits keep their messages and timestamps.
+
+use crate::diff::{GraphDiff, commit_diff};
+use crate::error::{Error, Result};
+use crate::graph::Snapshot;
+use crate::version::{VersionId, paths_from_lca};
+
+/// Replays the commits made on `snapshot` since its lowest common ancestor with `onto` on top of
+/// `onto`, oldest first. Each commit's own changes are applied with the three-way rule of
+/// [`crate::Graph::apply_diff`] and committed with its original message and timestamp. Returns
+/// the new tip, or `onto` itself when there is nothing to replay. [`Error::ReplayConflict`]
+/// names the first commit that does not apply; `InvalidArgument` if a replayed timestamp would be
+/// earlier than the time of the version it now follows; `UnrelatedLineage` across lineages.
+///
+/// ```
+/// use chronograph_core::{Graph, rebase};
+///
+/// let mut g = Graph::directed();
+/// g.add_nodes(["a", "b"])?;
+/// let base = g.commit("base");
+/// let mut fix = base.branch();
+/// fix.add_edge("a", "b", 1)?;
+/// let fixed = fix.commit("hotfix");
+/// let mut feature = base.branch();
+/// feature.add_node("c")?;
+/// let feature = feature.commit("feature");
+/// let moved = rebase(&feature, &fixed)?;
+/// assert_eq!(moved.message(), "feature");
+/// assert_eq!(moved.parent_id(), Some(fixed.version_id()));
+/// assert!(moved.has_edge("a", "b") && moved.has_node("c"));
+/// # Ok::<(), chronograph_core::Error>(())
+/// ```
+pub fn rebase(snapshot: &Snapshot, onto: &Snapshot) -> Result<Snapshot> {
+    if !snapshot.same_lineage(onto) {
+        return Err(Error::UnrelatedLineage);
+    }
+    let (_, path) = paths_from_lca(onto.meta(), snapshot.meta())?;
+    let mut tip = onto.clone();
+    for meta in path {
+        let changes = commit_diff(snapshot, meta);
+        let mut w = tip.branch();
+        w.apply_diff(&changes).map_err(|e| match e {
+            Error::MergeConflict(conflicts) => Error::ReplayConflict {
+                version: meta.id().to_string(),
+                conflicts,
+            },
+            other => other,
+        })?;
+        tip = match meta.timestamp {
+            Some(t) => w.commit_at(&meta.message, t)?,
+            None => w.commit(&meta.message),
+        };
+    }
+    Ok(tip)
+}
+
+/// Corrects version `version` of `snapshot`'s history (itself or an ancestor, the root
+/// included): a new commit on top of it applies `changes` with the three-way rule, and the
+/// commits after `version` up to `snapshot` are replayed on the correction ([`rebase`]). The
+/// correction commit has `message` and takes the time of `version`. Returns the corrected tip;
+/// the errors of [`Snapshot::ancestor`], [`crate::Graph::apply_diff`] and [`rebase`].
+pub fn amend(
+    snapshot: &Snapshot,
+    version: VersionId,
+    changes: &GraphDiff,
+    message: &str,
+) -> Result<Snapshot> {
+    let base = snapshot.ancestor(version)?;
+    let mut w = base.branch();
+    w.apply_diff(changes)?;
+    let corrected = w.commit(message);
+    rebase(snapshot, &corrected)
+}
+
+/// Undoes commit `version` of `snapshot`'s history: a new commit on top of `snapshot` applies the
+/// inverse of that commit's own changes with the three-way rule, so later changes to the same
+/// elements are conflicts ([`Error::MergeConflict`]). `InvalidArgument` for the root, which has no
+/// earlier state to return to; the errors of [`Snapshot::ancestor`] otherwise.
+pub fn revert(snapshot: &Snapshot, version: VersionId, message: &str) -> Result<Snapshot> {
+    let meta = snapshot.find_version(version)?;
+    if meta.parent.is_none() {
+        return Err(Error::InvalidArgument(format!(
+            "version {version} is the root of its lineage; there is no earlier state to revert to"
+        )));
+    }
+    let changes = commit_diff(snapshot, meta).inverse();
+    let mut w = snapshot.branch();
+    w.apply_diff(&changes)?;
+    Ok(w.commit(message))
+}

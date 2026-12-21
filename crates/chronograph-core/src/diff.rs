@@ -675,6 +675,21 @@ fn net_changes<K, V: PartialEq>(side: HashMap<K, (V, V)>) -> Vec<(K, V, V)> {
         .collect()
 }
 
+/// The change set of one commit (its delta relative to its parent), named through any snapshot
+/// of the same lineage.
+pub(crate) fn commit_diff(snapshot: &Snapshot, meta: &VersionMeta) -> GraphDiff {
+    let side = compose_all(&[meta]);
+    assemble(
+        snapshot,
+        Nets {
+            nodes: net_changes(side.nodes),
+            edges: net_changes(side.edges),
+            node_attrs: net_changes(side.node_attrs),
+            edge_attrs: net_changes(side.edge_attrs),
+        },
+    )
+}
+
 /// Net per-key changes `(key, before, after)` of every kind.
 struct Nets {
     nodes: Vec<(Handle, bool, bool)>,
