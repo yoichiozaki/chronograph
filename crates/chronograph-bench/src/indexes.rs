@@ -17,7 +17,7 @@ use chronograph_core::{
 };
 use serde_json::{Value, json};
 
-use crate::workload::{self, BaseGraph, Profile};
+use crate::workload::{self, BaseGraph, Generator, Profile};
 use crate::{Named, apply_lib, ns};
 
 /// The index kinds measured by this command.
@@ -109,6 +109,7 @@ impl Built {
 /// Runs one (index, workload) process.
 #[allow(clippy::too_many_arguments)]
 pub fn run(
+    generator: Generator,
     profile: Profile,
     workload_name: &str,
     index: &str,
@@ -120,6 +121,7 @@ pub fn run(
     let directed = matches!(index, "scc" | "flow");
     let t = Instant::now();
     let graph: BaseGraph = workload::generate(
+        generator,
         workload_name,
         profile.vertices,
         profile.edges,
@@ -201,9 +203,10 @@ pub fn run(
     }
     json!({
         "schema": "chronograph-bench-indexes/1",
-        "generator": workload::GENERATOR_VERSION,
+        "generator": generator.as_str(),
         "profile": profile.name, "workload": workload_name, "index": index, "rep": rep,
         "seed": seed, "directed": directed, "vertices": graph.n, "edges": graph.edges.len(),
+        "requested_edges": profile.edges,
         "edits_per_scenario": profile.edits, "policy": "dynamic", "verified": verify,
         "generation_ns": generation_ns, "ingest_ns": ingest_ns, "first_index_ns": first_index_ns,
         "chronograph_core": chronograph_core::VERSION,

@@ -25,7 +25,11 @@ class PythonRun:
 
     def __init__(self) -> None:
         scenario = [[["add", 0, 1, 1]]]
-        self.plan = {"vertices": 5, "cohorts": {"delete": [scenario] * 3, "local": [scenario] * 3}}
+        self.plan = {
+            "vertices": 5,
+            "edges": [[0, 1, 1], [1, 2, 1]],
+            "cohorts": {"delete": [scenario] * 3, "local": [scenario] * 3},
+        }
         self.plan_bytes = json.dumps(self.plan).encode()
         sha = hashlib.sha256(self.plan_bytes).hexdigest()
         self.manifest: dict[str, Any] = {

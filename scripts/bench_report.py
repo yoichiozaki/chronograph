@@ -144,6 +144,9 @@ def slot_problems(
         "policy": manifest.get("policy") or "conservative",
     }
     got = {key: doc.get(key) for key in want} | {"policy": doc.get("policy") or "conservative"}
+    if "generator" in manifest:  # runs before 0.4 did not record it (gen-v1)
+        want["generator"] = manifest["generator"]
+        got["generator"] = str(doc.get("generator")).split("/")[0]
     diffs = [f"{key} {got[key]!r} instead of {value!r}" for key, value in want.items() if got[key] != value]
     meta = doc["_meta"]
     if (meta.get("tag"), meta.get("rep"), meta.get("warmup")) != (tag, rep, rep < manifest["warmup"]):
@@ -268,6 +271,18 @@ def analyze(manifest: dict[str, Any], docs: list[dict[str, Any]]) -> dict[str, A
             for i, r in enumerate(c["records"]):
                 rec[(d["kind"], d["workload"], d["family"], c["cohort"], d["method"])].append((rep, i, r))
     graph_n = {(d["kind"], d["workload"]): d["graph"]["vertices"] for d in measured}
+    out["generator"] = sorted({str(d.get("generator")) for d in measured})
+    out["graphs"] = [
+        {
+            "kind": kind,
+            "workload": workload,
+            "directed": d["graph"]["directed"],
+            "vertices": d["graph"]["vertices"],
+            "edges": d["graph"]["edges"],
+            "requested_edges": d["graph"].get("requested_edges"),
+        }
+        for (kind, workload), d in {(d["kind"], d["workload"]): d for d in measured}.items()
+    ]
     rows = []
     for (kind, workload, family, cohort, method), items in sorted(rec.items()):
         per_proc: dict[int, list[float]] = defaultdict(list)
@@ -473,15 +488,34 @@ def hypotheses(a: dict[str, Any]) -> list[dict[str, Any]]:
     return res
 
 
+def graphs_line(a: dict[str, Any], workloads: list[str]) -> str:
+    """The logical edge count of every generated graph (not the profile's nominal size)."""
+    parts = []
+    for kind, title in (("sssp", "shortest paths (directed)"), ("conn", "connectivity (undirected)")):
+        cells = {g["workload"]: g for g in a.get("graphs", []) if g["kind"] == kind}
+        if cells:
+            parts.append(f"{title}: " + ", ".join(f"{w} {cells[w]['edges']:,}" for w in workloads if w in cells))
+    requested = sorted({g["requested_edges"] for g in a.get("graphs", []) if g.get("requested_edges")})
+    note = (
+        f"requested {', '.join(f'{r:,}' for r in requested)}"
+        if requested
+        else "the request was not recorded before schema 2"
+    )
+    return f"- Logical edges of the generated graphs ({note}): " + "; ".join(parts) + "."
+
+
 def markdown(manifest: dict[str, Any], a: dict[str, Any], hyps: list[dict[str, Any]]) -> str:
     lines = []
     m = manifest
     policy = m.get("policy", "conservative")
+    generator = ", ".join(f"`{g}`" for g in a.get("generator", [])) or "unknown"
     lines.append(f"### Run `{m['run_id']}` — profile `{m['profile']}`, method C policy `{policy}`\n")
     lines.append(
         f"- Platform: {m['platform']}, {m['processor'] or m['machine']}, {m['cpu_count']} logical CPUs; "
-        f"toolchain: {m['toolchain']}; generator seed {m['seed']}; release profile: {m['release_profile']}."
+        f"toolchain: {m['toolchain']}; generator {generator}, seed {m['seed']}; "
+        f"release profile: {m['release_profile']}."
     )
+    lines.append(graphs_line(a, m["workloads"]))
     lines.append(
         f"- Processes: {m['_expected_processes']} ({m['warmup']} warm-up + {m['reps']} measured repetitions × "
         f"methods A/B/C × workloads × families × kinds), method order rotated per repetition. "

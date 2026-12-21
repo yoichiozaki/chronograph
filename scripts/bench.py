@@ -36,6 +36,8 @@ WORKLOADS = ("ring", "grid", "components", "hub", "chain")
 METHODS = ("A", "B", "C")
 FAMILIES = ("stream", "retain")
 KINDS = ("sssp", "conn")
+# Workload generator versions of chronograph-bench (see crates/chronograph-bench/src/workload.rs).
+GENERATORS = ("gen-v1", "gen-v2")
 
 
 def physical_memory_available() -> tuple[int, str]:
@@ -282,6 +284,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         default="conservative",
         help="update policy of method C's indexes (default conservative)",
     )
+    ap.add_argument(
+        "--generator",
+        choices=GENERATORS,
+        default=GENERATORS[-1],
+        help="workload generator version (default %(default)s; gen-v1 reproduces the 0.1-0.3 runs)",
+    )
     args = ap.parse_args(argv)
     check_counts(ap, args)
     workloads = selection(ap, "--workloads", args.workloads, WORKLOADS)
@@ -343,6 +351,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     str(args.seed),
                     "--policy",
                     args.policy,
+                    "--generator",
+                    args.generator,
                 ]
                 code, wall, peak, out, err = measure(cmd, args.timeout)
                 if code != 0:
@@ -374,6 +384,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "families": families,
         "methods": list(METHODS),
         "policy": args.policy,
+        "generator": args.generator,
         "verify": verify_mode,
         "scenario_override": args.scenarios,
         "retain_limit": retain_limit,
@@ -436,6 +447,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                             verify_mode,
                             "--policy",
                             args.policy,
+                            "--generator",
+                            args.generator,
                         ]
                         if args.scenarios:
                             cmd += ["--scenarios", str(args.scenarios)]

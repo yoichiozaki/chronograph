@@ -21,7 +21,9 @@ extrapolated. If a section says "not run", there is no measurement behind it.
 
 ## Findings
 
-Standard profile (50,000 vertices, 300,000 arcs, 100 branches × 30 edits per cohort) with 0.2.0:
+Standard profile (50,000 vertices, 300,000 requested edges — the generated graphs have 191,248 to
+300,000 logical edges, see [graph sizes](#graph-sizes-of-the-published-runs) — 100 branches × 30
+edits per cohort) with 0.2.0:
 run `standard-20261221` (method C with the default `conservative` policy) and
 `standard-20261221-dynamic` (method C with `policy="dynamic"`, stream family); Windows 11,
 i7-12700K, `x86_64-pc-windows-gnu` toolchain. Ratios are medians of per-scenario pairs over 5
@@ -122,13 +124,23 @@ ranges show them.
   scenario's edit and commit counts and the oracle's view of it (improved and changed distances,
   component counts) across all documents. `--compare` refuses runs that differ in seeds, flags,
   machine, generator or plans.
-- **Generator** `gen-v1/splitmix64` (seed 20261220): five workloads — `ring` (ring + random
+- **Generator** (seed 20261220): five workloads — `ring` (ring + random
   shortcuts), `grid` (directed grid + local arcs), `components` (ten components; the source reaches
   10%), `hub` (hub ring with spokes and spoke–spoke arcs) and `chain` (weighted chain whose extra
   arcs are never shortcuts). IDs are `v` + 7 digits, so ID order equals numeric order for every
-  method.
-- **Profiles**: smoke 1,000 vertices / 5,000 edges / 10 siblings × 5 edits; standard 50,000 /
-  300,000 / 100 × 30; target 1,000,000 / 10,000,000 / 1,000 × 100 (stretch).
+  method. Every result records its generator version, and `--generator` selects it. Every run
+  quoted on this page used `gen-v1/splitmix64`, which drew 2% more raw edges than requested and
+  then only removed self-loops and duplicates, so several workloads have fewer logical edges than
+  the profile requests (undirected grids collapse both orientations of every lattice edge); the
+  table below lists the actual counts, which every report now prints. The default
+  `gen-v2/splitmix64` keeps drawing distinct non-loop edges until the requested count is reached
+  (`gen-v1` stays available to reproduce the published runs; a seed reproduces graphs and plans
+  only within one version).
+- **Profiles** (requested sizes): smoke 1,000 vertices / 5,000 logical edges / 10 siblings × 5
+  edits; standard 50,000 / 300,000 / 100 × 30; target 1,000,000 / 10,000,000 / 1,000 × 100
+  (stretch).
+
+
 - **Cohorts** (each scenario is a branch of the same baseline): `nonimproving` (insertions that
   cannot shorten anything), `local` (each edit lowers one distance by one where the improvement
   region — vertices reachable over tight arcs — is at most 1% of the graph divided by the number of
@@ -171,6 +183,24 @@ ranges show them.
 - **Policy**: method C advances with the default `conservative` policy unless a run header says
   `policy dynamic` (`scripts/bench.py --policy dynamic`, stream family). Methods A and B do not
   depend on the policy and are measured again in every run.
+
+#### Graph sizes of the published runs
+
+Logical edges (after removing self-loops and duplicates) of the `gen-v1` graphs, read from the raw
+data of `smoke-20261221` and `standard-20261221` (the same graphs as `standard-20261220`,
+`standard-20261220-opt`, `standard-20261221-dynamic`, the Python and the analytics index runs of
+the same profile and seed); `target-20261221` (ring, directed) has 10,000,000.
+
+| Workload | smoke, directed | smoke, undirected | standard, directed | standard, undirected |
+|---|---:|---:|---:|---:|
+| ring | 4,948 | 4,948 | 300,000 | 300,000 |
+| grid | 4,971 | 3,021 | 292,884 | 191,248 |
+| components | 4,924 | 4,801 | 300,000 | 300,000 |
+| hub | 5,000 | 4,090 | 300,000 | 256,035 |
+| chain | 4,840 | 4,840 | 290,000 | 290,000 |
+
+Directed graphs serve shortest paths, strong components and flows; undirected graphs serve
+connectivity, triangles and core numbers.
 
 Hypotheses declared before measuring (not facts): on the standard `local` cohort at least 90% of
 scenarios improve at least one and at most 1% of distances; median paired branch→probe B/C ≥ 2.0;
@@ -1156,8 +1186,10 @@ Live bytes are allocator-requested sizes from a counting allocator in the benchm
 ## Analytics indexes (0.3)
 
 Runs `indexes-standard-20261221` (strong components, triangles, core numbers) and
-`indexes-standard-flow-20261221b` (maximum flow). Profile `standard`: 50,000 vertices and about
-300,000 edges (directed for strong components and flows, undirected for triangles and cores), 100
+`indexes-standard-flow-20261221b` (maximum flow). Profile `standard`: 50,000 vertices and 300,000
+requested edges, 191,248–300,000 logical ones depending on the workload ([graph
+sizes](#graph-sizes-of-the-published-runs); directed for strong components and flows, undirected
+for triangles and cores), 100
 scenarios per cohort with 30 random edge insertions (`insert`) or deletions (`delete`) each, seed
 20261220, 1 warm-up and 5 measured process repetitions; Windows 11, i7-12700K (20 threads),
 `x86_64-pc-windows-gnu`. The source of `max flow` is the workload's source vertex and the sink the

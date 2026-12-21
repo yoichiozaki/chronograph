@@ -1,13 +1,48 @@
-//! Deterministic workload and edit-plan generation (generator version `gen-v1`).
+//! Deterministic workload and edit-plan generation.
 //!
 //! RNG: SplitMix64 (Steele, Lea & Flood 2014) with the constants below; every random choice is
 //! derived from `(seed, purpose, index)` so plans are reproducible across platforms. Node IDs
 //! are `v` followed by a 7-digit zero-padded index, so lexicographic order equals numeric order
 //! and every method uses the same tie order.
+//!
+//! Generator versions (`--generator`); a seed reproduces the same graphs and plans only within
+//! one version, so every result records the version that produced it:
+//!
+//! * `gen-v1` (the runs of 0.1–0.3): generates 2% more raw edges than requested, then
+//!   normalizes, removes self-loops and duplicates and only trims an excess, so a workload can
+//!   end up with fewer logical edges than requested (undirected grids collapse both orientations
+//!   of every structural pair).
+//! * `gen-v2` (the default): keeps drawing distinct non-loop edges until the requested number of
+//!   logical edges is reached; a workload whose structure alone exceeds the request, or whose
+//!   candidates run out, keeps its actual count, which every result reports next to the request.
 
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
-pub const GENERATOR_VERSION: &str = "gen-v1/splitmix64";
+/// A generator version (see the module documentation).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Generator {
+    V1,
+    V2,
+}
+
+impl Generator {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "gen-v1" | "gen-v1/splitmix64" => Ok(Generator::V1),
+            "gen-v2" | "gen-v2/splitmix64" => Ok(Generator::V2),
+            other => Err(format!(
+                "--generator must be gen-v1 or gen-v2, not {other:?}"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Generator::V1 => "gen-v1/splitmix64",
+            Generator::V2 => "gen-v2/splitmix64",
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Rng(u64);
@@ -144,21 +179,16 @@ fn finish(n: usize, directed: bool, source: u32, mut edges: Vec<(u32, u32, u64)>
     }
 }
 
-/// Generates one of [`WORKLOADS`] with `n` vertices and about `m` logical edges.
-pub fn generate(workload: &str, n: usize, m: usize, seed: u64, directed: bool) -> BaseGraph {
-    let mut rng = Rng::new(seed, 1, workload.len() as u64);
+/// The structural edges of a workload (rings, chains, grid lattice, hub links), drawing their
+/// weights from `rng` in the order `gen-v1` always used.
+fn structural(workload: &str, n: usize, rng: &mut Rng) -> Vec<(u32, u32, u64)> {
     let n32 = n as u32;
-    let mut edges = Vec::with_capacity(m + m / 20);
+    let mut edges = Vec::new();
     match workload {
         // Sparse ring (source reaches everything) plus random forward shortcuts.
         "ring" => {
             for i in 0..n32 {
                 edges.push((i, (i + 1) % n32, rng.range(1, 10)));
-            }
-            while edges.len() < m + m / 50 {
-                let u = rng.below(n as u64) as u32;
-                let hop = rng.range(2, (n as u64 / 20).max(3));
-                edges.push((u, ((u as u64 + hop) % n as u64) as u32, rng.range(5, 60)));
             }
         }
         // Directed grid (right/down/left/up) plus local random arcs within a 3x3 window.
@@ -177,35 +207,14 @@ pub fn generate(workload: &str, n: usize, m: usize, seed: u64, directed: bool) -
                     }
                 }
             }
-            while edges.len() < m + m / 50 {
-                let i = rng.below(n as u64) as u32;
-                let (r, c) = ((i / side) as i64, (i % side) as i64);
-                let (nr, nc) = (
-                    r + rng.range(0, 6) as i64 - 3,
-                    c + rng.range(0, 6) as i64 - 3,
-                );
-                if nr >= 0 && nc >= 0 && (nr as u32) < side && (nc as u32) < side {
-                    let j = at(nr as u32, nc as u32);
-                    if j < n32 {
-                        edges.push((i, j, rng.range(3, 30)));
-                    }
-                }
-            }
         }
         // Ten disconnected components; the source's component holds 10% of the vertices.
         "components" => {
-            let parts = 10u32;
-            let size = n32.div_ceil(parts);
+            let size = n32.div_ceil(10);
             for i in 0..n32 {
                 let base = (i / size) * size;
                 let len = size.min(n32 - base);
                 edges.push((i, base + (i - base + 1) % len, rng.range(1, 10)));
-            }
-            while edges.len() < m + m / 50 {
-                let i = rng.below(n as u64) as u32;
-                let base = (i / size) * size;
-                let len = size.min(n32 - base);
-                edges.push((i, base + rng.below(len as u64) as u32, rng.range(5, 60)));
             }
         }
         // Hubs in a ring; every spoke links to and from one hub; random spoke-spoke arcs.
@@ -219,25 +228,123 @@ pub fn generate(workload: &str, n: usize, m: usize, seed: u64, directed: bool) -
                 edges.push((h, s, rng.range(1, 20)));
                 edges.push((s, h, rng.range(1, 20)));
             }
-            while edges.len() < m + m / 50 {
-                let u = rng.range(hubs as u64, n as u64 - 1) as u32;
-                let v = rng.range(hubs as u64, n as u64 - 1) as u32;
-                edges.push((u, v, rng.range(10, 80)));
-            }
         }
         // A weighted chain plus forward jumps that are never shortcuts (weight > chain cost).
         "chain" => {
             for i in 1..n32 {
                 edges.push((i - 1, i, rng.range(1, 3)));
             }
-            while edges.len() < m + m / 50 {
-                let u = rng.below(n as u64 - 2) as u32;
-                let hop = rng.range(2, 40);
-                let v = (u as u64 + hop).min(n as u64 - 1) as u32;
-                edges.push((u, v, hop * 3 + rng.range(1, 10)));
-            }
         }
         other => panic!("unknown workload {other}"),
+    }
+    edges
+}
+
+/// One random extra edge candidate of a workload (`None`: the draw fell outside the grid).
+fn extra(workload: &str, n: usize, rng: &mut Rng) -> Option<(u32, u32, u64)> {
+    let n32 = n as u32;
+    match workload {
+        "ring" => {
+            let u = rng.below(n as u64) as u32;
+            let hop = rng.range(2, (n as u64 / 20).max(3));
+            Some((u, ((u as u64 + hop) % n as u64) as u32, rng.range(5, 60)))
+        }
+        "grid" => {
+            let side = (n as f64).sqrt().ceil() as u32;
+            let i = rng.below(n as u64) as u32;
+            let (r, c) = ((i / side) as i64, (i % side) as i64);
+            let (nr, nc) = (
+                r + rng.range(0, 6) as i64 - 3,
+                c + rng.range(0, 6) as i64 - 3,
+            );
+            if nr >= 0 && nc >= 0 && (nr as u32) < side && (nc as u32) < side {
+                let j = nr as u32 * side + nc as u32;
+                if j < n32 {
+                    return Some((i, j, rng.range(3, 30)));
+                }
+            }
+            None
+        }
+        "components" => {
+            let size = n32.div_ceil(10);
+            let i = rng.below(n as u64) as u32;
+            let base = (i / size) * size;
+            let len = size.min(n32 - base);
+            Some((i, base + rng.below(len as u64) as u32, rng.range(5, 60)))
+        }
+        "hub" => {
+            let hubs = (n32 / 1000).max(2);
+            let u = rng.range(hubs as u64, n as u64 - 1) as u32;
+            let v = rng.range(hubs as u64, n as u64 - 1) as u32;
+            Some((u, v, rng.range(10, 80)))
+        }
+        "chain" => {
+            let u = rng.below(n as u64 - 2) as u32;
+            let hop = rng.range(2, 40);
+            let v = (u as u64 + hop).min(n as u64 - 1) as u32;
+            Some((u, v, hop * 3 + rng.range(1, 10)))
+        }
+        other => panic!("unknown workload {other}"),
+    }
+}
+
+/// Generates one of [`WORKLOADS`] with `n` vertices and `m` requested logical edges (exactly `m`
+/// under `gen-v2` when the workload allows it; see the module documentation).
+pub fn generate(
+    generator: Generator,
+    workload: &str,
+    n: usize,
+    m: usize,
+    seed: u64,
+    directed: bool,
+) -> BaseGraph {
+    match generator {
+        Generator::V1 => generate_v1(workload, n, m, seed, directed),
+        Generator::V2 => generate_v2(workload, n, m, seed, directed),
+    }
+}
+
+/// Upper bound on extra-edge draws per requested edge under `gen-v2` before a workload is
+/// reported with fewer edges than requested.
+const DRAWS_PER_EDGE: usize = 64;
+
+fn generate_v2(workload: &str, n: usize, m: usize, seed: u64, directed: bool) -> BaseGraph {
+    let mut rng = Rng::new(seed, 1, workload.len() as u64);
+    let mut seen = HashSet::new();
+    let mut edges = Vec::with_capacity(m);
+    let mut add = |(u, v, w): (u32, u32, u64), edges: &mut Vec<(u32, u32, u64)>| {
+        let key = if directed || u < v { (u, v) } else { (v, u) };
+        if u != v && seen.insert(key) {
+            edges.push((key.0, key.1, w));
+        }
+    };
+    for e in structural(workload, n, &mut rng) {
+        add(e, &mut edges);
+    }
+    let mut draws = 0;
+    while edges.len() < m && draws < m.saturating_mul(DRAWS_PER_EDGE) {
+        draws += 1;
+        if let Some(e) = extra(workload, n, &mut rng) {
+            add(e, &mut edges);
+        }
+    }
+    edges.sort_unstable_by_key(|e| (e.0, e.1));
+    BaseGraph {
+        n,
+        directed,
+        source: 0,
+        edges,
+    }
+}
+
+fn generate_v1(workload: &str, n: usize, m: usize, seed: u64, directed: bool) -> BaseGraph {
+    let mut rng = Rng::new(seed, 1, workload.len() as u64);
+    let mut edges = structural(workload, n, &mut rng);
+    edges.reserve((m + m / 20).saturating_sub(edges.len()));
+    while edges.len() < m + m / 50 {
+        if let Some(e) = extra(workload, n, &mut rng) {
+            edges.push(e);
+        }
     }
     let mut g = finish(n, directed, 0, edges);
     // Trim to the requested edge count while keeping the structural edges (the first ones
@@ -769,25 +876,69 @@ mod tests {
     #[test]
     fn generation_is_deterministic_and_unique() {
         let _serial = crate::serial();
-        for w in WORKLOADS {
-            let a = generate(w, 500, 2500, 7, true);
-            let b = generate(w, 500, 2500, 7, true);
-            assert_eq!(a.edges, b.edges, "{w}");
-            assert!(
-                a.edges.len() <= 2500 && a.edges.len() > 1500,
-                "{w}: {}",
-                a.edges.len()
-            );
-            let mut keys: Vec<_> = a.edges.iter().map(|e| (e.0, e.1)).collect();
-            keys.dedup();
-            assert_eq!(keys.len(), a.edges.len());
+        for generator in [Generator::V1, Generator::V2] {
+            for directed in [true, false] {
+                for w in WORKLOADS {
+                    let a = generate(generator, w, 500, 2500, 7, directed);
+                    let b = generate(generator, w, 500, 2500, 7, directed);
+                    assert_eq!(a.edges, b.edges, "{w}");
+                    assert!(
+                        a.edges.len() <= 2500 && a.edges.len() > 1500,
+                        "{w}: {}",
+                        a.edges.len()
+                    );
+                    let mut keys: Vec<_> = a.edges.iter().map(|e| (e.0, e.1)).collect();
+                    keys.dedup();
+                    assert_eq!(keys.len(), a.edges.len());
+                    assert!(
+                        a.edges
+                            .iter()
+                            .all(|e| e.0 != e.1 && (directed || e.0 < e.1))
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gen_v2_reaches_the_requested_edge_count() {
+        let _serial = crate::serial();
+        // The smoke profile and the standard profile's density (6 edges per vertex).
+        for (n, m) in [(1_000, 5_000), (2_500, 15_000)] {
+            for directed in [true, false] {
+                for w in WORKLOADS {
+                    let g = generate(Generator::V2, w, n, m, 20261220, directed);
+                    assert_eq!(g.edges.len(), m, "{w} directed={directed}");
+                }
+            }
+        }
+        // gen-v1 is kept unchanged for the published runs, shortfall included: the undirected
+        // grid lost a third of its edges to collapsed orientations (3,021 of 5,000 on smoke).
+        let v1 = generate(Generator::V1, "grid", 1_000, 5_000, 20261220, false);
+        assert_eq!(v1.edges.len(), 3_021);
+    }
+
+    #[test]
+    fn gen_v1_is_reproduced_exactly() {
+        let _serial = crate::serial();
+        // Fingerprints of the graphs of the published runs' generator, computed from the
+        // `export` output of the implementation before gen-v2 existed (smoke size, seed
+        // 20261220): the refactoring must not change a single edge or weight.
+        let expected = [
+            ("ring", true, "7809b98cadeaafeb"),
+            ("grid", false, "c713d2829b51e1c3"),
+            ("hub", true, "56b48367330b184f"),
+        ];
+        for (w, directed, digest) in expected {
+            let g = generate(Generator::V1, w, 1_000, 5_000, 20261220, directed);
+            assert_eq!(plan_digest(&g, &[], &[]), digest, "{w} directed={directed}");
         }
     }
 
     #[test]
     fn plans_are_valid_against_the_base_graph() {
         let _serial = crate::serial();
-        let g = generate("ring", 400, 2000, 3, true);
+        let g = generate(Generator::V2, "ring", 400, 2000, 3, true);
         let t = shortest_path_tree(&g);
         for cohort in SSSP_COHORTS {
             for sc in sssp_plan(&g, &t, cohort, 5, 6, 11) {
@@ -808,7 +959,7 @@ mod tests {
     #[test]
     fn fingerprints_change_with_any_input() {
         let _serial = crate::serial();
-        let g = generate("ring", 400, 2000, 3, true);
+        let g = generate(Generator::V2, "ring", 400, 2000, 3, true);
         let t = shortest_path_tree(&g);
         let plan = vec![("local".to_string(), sssp_plan(&g, &t, "local", 4, 6, 11))];
         let probes = [1, 2, 3];

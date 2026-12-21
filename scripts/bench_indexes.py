@@ -50,7 +50,9 @@ def quantile(values: Sequence[float], q: float) -> float:
 def summarize(docs: list[dict]) -> list[dict]:
     """One row per (index, workload, cohort) over the measured repetitions."""
     groups: dict[tuple[str, str, str], list[dict]] = defaultdict(list)
+    graphs: dict[tuple[str, str], dict] = {}
     for doc in docs:
+        graphs[(doc["index"], doc["workload"])] = doc
         for cohort in doc["cohorts"]:
             groups[(doc["index"], doc["workload"], cohort["cohort"])].append(cohort)
     rows = []
@@ -64,11 +66,16 @@ def summarize(docs: list[dict]) -> list[dict]:
             records.extend(run["records"])
         modes = Counter(r["mode"] for r in records)
         reasons = Counter(r["reason"] for r in records if r["reason"])
+        graph = graphs[(index, workload)]
         rows.append(
             {
                 "index": index,
                 "workload": workload,
                 "cohort": cohort,
+                "directed": graph["directed"],
+                "vertices": graph["vertices"],
+                "edges": graph["edges"],
+                "requested_edges": graph.get("requested_edges"),
                 "reps": len(runs),
                 "scenarios": len(records),
                 "speedup_median": statistics.median(ratios),
@@ -85,6 +92,20 @@ def summarize(docs: list[dict]) -> list[dict]:
     return rows
 
 
+def graph_description(docs: list[dict]) -> str:
+    """Vertices and edits of the measured graphs; their logical edge counts differ per workload
+    and directedness and are listed per row."""
+    if not docs:
+        return "no measured runs"
+    vertices = sorted({d["vertices"] for d in docs})
+    edits = sorted({d["edits_per_scenario"] for d in docs})
+    requested = sorted({d["requested_edges"] for d in docs if d.get("requested_edges")})
+    text = f"{', '.join(map(str, vertices))} vertices, {', '.join(map(str, edits))} edits per scenario"
+    if requested:
+        text += f", {', '.join(f'{r:,}' for r in requested)} edges requested"
+    return text + ", logical edges per workload in the table"
+
+
 def markdown(rows: list[dict], manifest: dict) -> str:
     lines = [
         f"# Index benchmark `{manifest['run_id']}`",
@@ -95,14 +116,15 @@ def markdown(rows: list[dict], manifest: dict) -> str:
         "",
         "Speedup = sum of fresh-build times (B) / sum of incremental `at()` times (C) over the "
         "cohort's scenarios in one process; median (min-max) over repetitions. Times are "
-        "per-scenario percentiles pooled over repetitions.",
+        "per-scenario percentiles pooled over repetitions. Edges are the logical edges of the "
+        "generated graph (directed for scc and flow, undirected for triangles and cores).",
         "",
-        "| index | workload | cohort | speedup B/C | B p50 (us) | C p50 (us) | C p95 (us) | incremental |",
-        "|---|---|---|---:|---:|---:|---:|---:|",
+        "| index | workload | edges | cohort | speedup B/C | B p50 (us) | C p50 (us) | C p95 (us) | incremental |",
+        "|---|---|---:|---|---:|---:|---:|---:|---:|",
     ]
     for r in rows:
         lines.append(
-            f"| {r['index']} | {r['workload']} | {r['cohort']} | "
+            f"| {r['index']} | {r['workload']} | {r['edges']:,} | {r['cohort']} | "
             f"{r['speedup_median']:.2f} ({r['speedup_min']:.2f}-{r['speedup_max']:.2f}) | "
             f"{r['b_p50_us']:.0f} | {r['c_p50_us']:.0f} | {r['c_p95_us']:.0f} | "
             f"{r['incremental_share']:.0%} |"
@@ -126,6 +148,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--scenarios", type=int, default=None, help="override siblings per cohort (labelled)")
     ap.add_argument("--timeout", type=float, default=3600.0)
     ap.add_argument("--run-id", default=None)
+    ap.add_argument(
+        "--generator",
+        choices=bench.GENERATORS,
+        default=bench.GENERATORS[-1],
+        help="workload generator version (default %(default)s; gen-v1 reproduces the 0.3 runs)",
+    )
     args = ap.parse_args(argv)
     if args.reps < 1 or args.warmup < 0:
         ap.error("--reps must be at least 1 and --warmup at least 0")
@@ -170,6 +198,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "workloads": workloads,
         "policy": "dynamic",
         "verify": "all",
+        "generator": args.generator,
         "scenario_override": args.scenarios,
         "peak_rss_method": bench.peak_rss_method(),
         "platform": platform.platform(),
@@ -205,6 +234,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     str(args.seed),
                     "--verify",
                     "all",
+                    "--generator",
+                    args.generator,
                 ]
                 if args.scenarios:
                     cmd += ["--scenarios", str(args.scenarios)]
@@ -219,13 +250,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 (raw / f"{tag}.json").write_text(json.dumps(doc), encoding="utf-8")
                 if rep >= args.warmup:
                     docs.append(doc)
-    if docs:
-        first = docs[0]
-        manifest["graph"] = f"{first['vertices']} vertices, about {first['edges']} edges, " + (
-            f"{first['edits_per_scenario']} edits per scenario"
-        )
-    else:
-        manifest["graph"] = "no measured runs"
+    manifest["graph"] = graph_description(docs)
     manifest["finished_utc"] = _dt.datetime.now(_dt.UTC).isoformat()
     manifest["failures"] = failures
     rows = summarize(docs)

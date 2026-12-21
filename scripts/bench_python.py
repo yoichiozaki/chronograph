@@ -266,6 +266,8 @@ def driver(args: argparse.Namespace) -> int:
             "sssp",
             "--cohorts",
             args.cohorts,
+            "--generator",
+            args.generator,
             "--out",
             str(plan),
         ],
@@ -280,6 +282,7 @@ def driver(args: argparse.Namespace) -> int:
         "cohorts": args.cohorts,
         "methods": methods,
         "policy": args.policy,
+        "generator": args.generator,
         "reps": args.reps,
         "warmup": args.warmup,
         "python": sys.version,
@@ -364,6 +367,7 @@ def load_run(out: Path) -> tuple[dict[str, Any], dict[tuple[str, int], dict[str,
         return manifest, {}, problems or ["missing plan.json"]
     plan_bytes = plan_path.read_bytes()
     plan = json.loads(plan_bytes)
+    manifest["_plan_edges"] = len(plan["edges"])
     plan_sha = hashlib.sha256(plan_bytes).hexdigest()
     if manifest.get("plan_sha256", plan_sha) != plan_sha:
         problems.append("plan.json differs from the plan the run started with")
@@ -482,7 +486,8 @@ def report(out: Path) -> bool:
         f"- {manifest['python'].split()[0]} on {manifest['platform']}; {manifest['warmup']} warm-up + "
         f"{manifest['reps']} measured processes per method; scenario limits {manifest['limit_by_method']}; "
         f"each process verified its first {manifest['verify_limit']} scenarios per cohort against NetworkX "
-        "on all vertices (outside timing).\n",
+        f"on all vertices (outside timing); generator {manifest.get('generator', 'gen-v1')}, "
+        f"{manifest['_plan_edges']:,} logical edges.\n",
         "| Method | ingest ms | first index ms |",
         "|---|---|---|",
     ]
@@ -534,6 +539,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         choices=("conservative", "dynamic"),
         default="conservative",
         help="update policy of method C's index",
+    )
+    ap.add_argument(
+        "--generator",
+        choices=("gen-v1", "gen-v2"),
+        default="gen-v2",
+        help="workload generator of the exported plan (default %(default)s; gen-v1 reproduces the 0.2 runs)",
     )
     args = ap.parse_args(argv)
     if args.report:

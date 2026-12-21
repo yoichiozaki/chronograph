@@ -3,7 +3,7 @@
 //! ```text
 //! chronograph-bench run --profile standard --workload ring --method C --family stream --rep 1
 //!        [--kind sssp|conn] [--seed N] [--scenarios K] [--retain-limit K] [--verify all|sample|none]
-//!        [--cohorts local,delete]
+//!        [--cohorts local,delete] [--generator gen-v1|gen-v2]
 //! chronograph-bench export --profile smoke --workload ring --kind sssp --out plan.json
 //! chronograph-bench indexes --profile standard --workload ring --index scc|triangles|cores|flow
 //!        [--rep N] [--seed N] [--scenarios K] [--verify all|none]
@@ -32,7 +32,7 @@ use chronograph_core::{
 use serde_json::{Value, json};
 
 use conventional::{Conventional, Oracle, UNREACHABLE};
-use workload::{BaseGraph, Edit, PROFILES, Profile, Rng, Scenario};
+use workload::{BaseGraph, Edit, Generator, PROFILES, Profile, Rng, Scenario};
 
 #[global_allocator]
 static ALLOC: memory::Counting = memory::Counting;
@@ -111,6 +111,8 @@ struct Args {
     policy: UpdatePolicy,
     /// Index kind of the `indexes` command.
     index: String,
+    /// Workload and plan generator version.
+    generator: Generator,
 }
 
 fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
@@ -134,6 +136,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
         out: None,
         policy: UpdatePolicy::Conservative,
         index: "scc".into(),
+        generator: Generator::V2,
     };
     while let Some(flag) = it.next() {
         let val = it.next().ok_or(format!("missing value for {flag}"))?;
@@ -195,6 +198,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
                     _ => return Err("policy must be conservative or dynamic".into()),
                 }
             }
+            "--generator" => a.generator = Generator::parse(&val)?,
             other => return Err(format!("unknown flag {other}")),
         }
     }
@@ -608,7 +612,14 @@ fn run(a: &Args) -> Value {
     let p = a.profile;
     let directed = a.kind == Kind::Sssp;
     let t = Instant::now();
-    let graph = workload::generate(&a.workload, p.vertices, p.edges, a.seed, directed);
+    let graph = workload::generate(
+        a.generator,
+        &a.workload,
+        p.vertices,
+        p.edges,
+        a.seed,
+        directed,
+    );
     let tree = workload::shortest_path_tree(&graph);
     let siblings = a.scenarios.unwrap_or(p.siblings);
     let cohort_names: Vec<String> = a.cohorts.clone().unwrap_or_else(|| match a.kind {
@@ -706,7 +717,7 @@ fn run(a: &Args) -> Value {
     }
     json!({
         "schema": "chronograph-bench/2",
-        "generator": workload::GENERATOR_VERSION,
+        "generator": a.generator.as_str(),
         "chronograph_core": chronograph_core::VERSION,
         "profile": p.name,
         "workload": a.workload,
@@ -726,6 +737,7 @@ fn run(a: &Args) -> Value {
             "edits_per_scenario": p.edits,
             "siblings": siblings,
             "profile_siblings": p.siblings,
+            "requested_edges": p.edges,
         },
         "generation_ns": generation_ns,
         "setup": setup,
@@ -743,7 +755,14 @@ fn run(a: &Args) -> Value {
 fn export(a: &Args) -> Value {
     let p = a.profile;
     let directed = a.kind == Kind::Sssp;
-    let graph = workload::generate(&a.workload, p.vertices, p.edges, a.seed, directed);
+    let graph = workload::generate(
+        a.generator,
+        &a.workload,
+        p.vertices,
+        p.edges,
+        a.seed,
+        directed,
+    );
     let tree = workload::shortest_path_tree(&graph);
     let siblings = a.scenarios.unwrap_or(p.siblings);
     let cohorts: Vec<String> = a
@@ -776,7 +795,7 @@ fn export(a: &Args) -> Value {
     }
     json!({
         "schema": "chronograph-bench-plan/1",
-        "generator": workload::GENERATOR_VERSION,
+        "generator": a.generator.as_str(),
         "profile": p.name, "workload": a.workload, "seed": a.seed, "directed": directed,
         "vertices": graph.n, "source": graph.source,
         "edges": graph.edges.iter().map(|&(u, v, w)| json!([u, v, w])).collect::<Vec<_>>(),
@@ -797,6 +816,7 @@ fn main() {
         "run" => run(&args),
         "export" => export(&args),
         "indexes" => indexes::run(
+            args.generator,
             args.profile,
             &args.workload,
             &args.index,
@@ -844,6 +864,10 @@ mod tests {
         }
         assert!(args(&["indexes", "--verify", "sample"]).is_err());
         assert_eq!(args(&["run"]).unwrap().verify, Verify::All);
+        assert_eq!(args(&["run"]).unwrap().generator, Generator::V2);
+        let v1 = args(&["run", "--generator", "gen-v1"]).unwrap().generator;
+        assert_eq!(v1.as_str(), "gen-v1/splitmix64");
+        assert!(args(&["run", "--generator", "gen-v3"]).is_err());
     }
 
     #[test]

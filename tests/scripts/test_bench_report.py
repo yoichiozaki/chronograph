@@ -163,6 +163,8 @@ class Run:
         }
         if schema >= 2:
             doc["plan_digest"] = f"{kind}-ring-plan"
+            doc["generator"] = "gen-v2/splitmix64"
+            doc["graph"].update(profile_siblings=scenarios, requested_edges=3 * vertices)
         return doc
 
     def records(self, tag: str | None = None) -> list[dict[str, Any]]:
@@ -279,8 +281,24 @@ class PlanIdentity(ReportTestCase):
 
     def test_generator_change_is_refused(self) -> None:
         run = Run()
-        run.docs[C_DOC]["generator"] = "gen-v2/splitmix64"
+        run.docs[C_DOC]["generator"] = "gen-v1/splitmix64"
         self.assertRefused(run, "documents disagree on generator")
+        run = Run()
+        run.manifest["generator"] = "gen-v1"
+        self.assertRefused(run, f"{C_DOC}: generator 'gen-v2' instead of 'gen-v1'")
+
+    def test_report_lists_every_graph_size(self) -> None:
+        run = Run(kinds=("sssp", "conn"))
+        for d in run.docs.values():
+            if d["kind"] == "conn":
+                d["graph"]["edges"] = 21
+        text = self.report(run)
+        self.assertIn(
+            "- Logical edges of the generated graphs (requested 30): shortest paths (directed): ring 30; "
+            "connectivity (undirected): ring 21.",
+            text,
+        )
+        self.assertIn("generator `gen-v2/splitmix64`, seed 20261220", text)
 
     def test_missing_first_record_is_refused(self) -> None:
         for schema in (1, 2):
@@ -364,12 +382,16 @@ class Compare(ReportTestCase):
 
     def test_identical_setup_compares(self) -> None:
         after = Run()
+        for d in after.docs.values():
+            d["generator"] = "gen-v1/splitmix64"  # a schema-2 rerun of the schema-1 run's generator
         for r in after.records():
             r["branch_to_probe_ns"] //= 2
         code, err = self.compare(Run(schema=1), after)
         self.assertEqual(code, 0, err)
         text = (self.dir / "compare.md").read_text(encoding="utf-8")
         self.assertIn("| sssp | C | 2 | 0.5", text)
+        code, err = self.compare(Run(schema=1), Run())
+        self.assertIn("generator differs", err)
 
     def test_incompatible_runs_are_refused(self) -> None:
         def changed(**fields: Any) -> Run:
