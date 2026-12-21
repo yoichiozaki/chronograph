@@ -197,6 +197,13 @@ class Semantics(unittest.TestCase):
         self.assertEqual(cg.query(s, "MATCH (n) WHERE n.x > [1, 2] RETURN n").rows, ())
         self.assertEqual(cg.query(s, "MATCH (n) RETURN n ORDER BY n.x").column("n"), ["b", "a"])
 
+    def test_inequalities_with_nan_are_false(self) -> None:
+        nan = {"v": float("nan")}
+        text = "RETURN $v > 1, $v >= 1, $v < 1, $v <= 1, NOT ($v > 1)"
+        self.assertEqual(self.rows(text, nan), ((False, False, False, False, True),))
+        self.assertEqual(self.rows("RETURN 1 < $v, $v < $v, $v >= 1.5, $v = $v", nan), ((False,) * 4,))
+        self.assertEqual(self.rows("RETURN $v < 'a', $v < null", nan), ((None, None),))
+
 
 if __name__ == "__main__":
     unittest.main()

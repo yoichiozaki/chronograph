@@ -241,29 +241,39 @@ fn equal(a: &V, b: &V) -> Option<bool> {
     }
 }
 
+/// The outcome of comparing two values with `<`, `<=`, `>` or `>=` (null aside).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Order {
+    /// The values are ordered this way.
+    Is(Ordering),
+    /// Numbers that are not ordered, because one is NaN: every inequality is false.
+    Unordered,
+}
+
 /// Ordering comparison of `<`, `<=`, `>` and `>=`: `None` (null) for null operands and values
-/// of incomparable types. Lists compare element by element: the first pair that is not equal
-/// decides, a pair that cannot be compared makes the result null, and after an equal prefix the
-/// shorter list is smaller (unlike the total order of `ORDER BY`, where null sorts last).
-fn compare(a: &V, b: &V) -> Option<Ordering> {
+/// of incomparable types; `Unordered` for numbers when one is NaN. Lists compare element by
+/// element: the first pair that is not equal decides, a pair that cannot be compared makes the
+/// result null, and after an equal prefix the shorter list is smaller (unlike the total order of
+/// `ORDER BY`, where null sorts last and NaN after every number).
+fn compare(a: &V, b: &V) -> Option<Order> {
     match (a, b) {
         (V::Int(_) | V::Float(_), V::Int(_) | V::Float(_)) => {
             if matches!(a, V::Float(x) if x.is_nan()) || matches!(b, V::Float(x) if x.is_nan()) {
-                None
+                Some(Order::Unordered)
             } else {
-                Some(cmp_numbers(a, b))
+                Some(Order::Is(cmp_numbers(a, b)))
             }
         }
-        (V::Str(x), V::Str(y)) => Some(x.as_bytes().cmp(y.as_bytes())),
-        (V::Bool(x), V::Bool(y)) => Some(x.cmp(y)),
+        (V::Str(x), V::Str(y)) => Some(Order::Is(x.as_bytes().cmp(y.as_bytes()))),
+        (V::Bool(x), V::Bool(y)) => Some(Order::Is(x.cmp(y))),
         (V::List(x), V::List(y)) => {
             for (p, q) in x.iter().zip(y) {
                 match compare(p, q)? {
-                    Ordering::Equal => {}
+                    Order::Is(Ordering::Equal) => {}
                     decided => return Some(decided),
                 }
             }
-            Some(x.len().cmp(&y.len()))
+            Some(Order::Is(x.len().cmp(&y.len())))
         }
         _ => None,
     }
@@ -650,11 +660,14 @@ impl<'a> Cx<'a> {
             BinOp::Ne => Ok(bool_or_null(equal(&ev(a)?, &ev(b)?).map(|e| !e))),
             BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                 let o = compare(&ev(a)?, &ev(b)?);
-                Ok(bool_or_null(o.map(|o| match op {
-                    BinOp::Lt => o == Ordering::Less,
-                    BinOp::Le => o != Ordering::Greater,
-                    BinOp::Gt => o == Ordering::Greater,
-                    _ => o != Ordering::Less,
+                Ok(bool_or_null(o.map(|o| match o {
+                    Order::Unordered => false,
+                    Order::Is(o) => match op {
+                        BinOp::Lt => o == Ordering::Less,
+                        BinOp::Le => o != Ordering::Greater,
+                        BinOp::Gt => o == Ordering::Greater,
+                        _ => o != Ordering::Less,
+                    },
                 })))
             }
             BinOp::In => {

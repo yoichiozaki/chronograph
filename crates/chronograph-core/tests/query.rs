@@ -733,6 +733,65 @@ fn list_inequalities_are_null_when_an_element_is_undecided() {
     }
 }
 
+#[test]
+fn inequalities_with_nan_are_false() {
+    let snap = Graph::directed().commit("");
+    let nan = Value::Float(f64::NAN);
+    let row = |text: &str, v: &Value| with(&snap, text, &[("v", v.clone())]).rows;
+    let all = |b: Option<bool>| vec![vec![b.map_or(Value::Null, Value::Bool); 4]];
+    let four = |lhs: &str, rhs: &str| {
+        format!("RETURN {lhs} > {rhs}, {lhs} >= {rhs}, {lhs} < {rhs}, {lhs} <= {rhs}")
+    };
+    // openCypher TCK Comparison2, example 5, on both sides.
+    for (lhs, rhs, expected) in [
+        ("0.0 / 0.0", "1", Some(false)),
+        ("0.0 / 0.0", "1.0", Some(false)),
+        ("1", "0.0 / 0.0", Some(false)),
+        ("0.0 / 0.0", "0.0 / 0.0", Some(false)),
+        ("$v", "-1", Some(false)),
+        ("0.0 / 0.0", "'a'", None),
+        ("0.0 / 0.0", "null", None),
+        ("[0.0 / 0.0]", "[1]", Some(false)),
+    ] {
+        assert_eq!(row(&four(lhs, rhs), &nan), all(expected), "{lhs} vs {rhs}");
+    }
+    assert_eq!(
+        row(
+            "RETURN $v > 1, $v >= 1, $v < 1, $v <= 1, NOT ($v > 1)",
+            &nan
+        ),
+        [vec![
+            Value::Bool(false),
+            Value::Bool(false),
+            Value::Bool(false),
+            Value::Bool(false),
+            Value::Bool(true)
+        ]]
+    );
+    assert_eq!(
+        row("RETURN [1, $v] < [2, 0], $v = $v, $v <> 1", &nan),
+        [vec![
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::Bool(true)
+        ]]
+    );
+    // Sorting keeps NaN after every other number.
+    let mut g = Graph::directed();
+    for (id, x) in [("a", f64::NAN), ("b", 2.0), ("c", f64::INFINITY)] {
+        g.add_node_with_attrs(id, [("x", Value::Float(x))]).unwrap();
+    }
+    let snap = g.commit("");
+    assert_eq!(
+        run(&snap, "MATCH (n) RETURN n ORDER BY n.x").rows,
+        [vec![s("b")], vec![s("c")], vec![s("a")]]
+    );
+    assert_eq!(
+        run(&snap, "MATCH (n) WHERE NOT (n.x < 3) RETURN n").rows,
+        [vec![s("a")], vec![s("c")]]
+    );
+}
+
 /// The same expectations as the wasm32 smoke test (tests/wasm/smoke.mjs), where `usize` has 32
 /// bits: counts and bounds at and beyond `2^32` must not wrap.
 #[test]
