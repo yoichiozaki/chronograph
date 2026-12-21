@@ -18,15 +18,7 @@ use crate::graph::Snapshot;
 /// sum. If the values or their sum overflow, they are summed again scaled by a power of two
 /// (exact, and the same probabilities) that brings the largest one below 4.
 fn distribution(g: &Frozen, what: &str, values: &[(&str, f64)]) -> Result<Vec<f64>> {
-    let mut entries = Vec::with_capacity(values.len());
-    for &(node, value) in values {
-        if !(value >= 0.0 && value.is_finite()) {
-            return Err(Error::InvalidArgument(format!(
-                "{what} values must be nonnegative and finite, got {value} for {node:?}"
-            )));
-        }
-        entries.push((g.index(node)?, value));
-    }
+    let entries = checked_entries(g, what, values)?;
     let gather = |scale: f64| {
         let mut x = vec![0.0; g.n()];
         for &(v, value) in &entries {
@@ -49,6 +41,22 @@ fn distribution(g: &Frozen, what: &str, values: &[(&str, f64)]) -> Result<Vec<f6
     }
     x.iter_mut().for_each(|v| *v /= total);
     Ok(x)
+}
+
+/// The `(node index, value)` pairs of a distribution, in input order; `InvalidArgument` for a
+/// negative or non-finite value and `NodeNotFound` for an unknown node, the first in input order.
+fn checked_entries(g: &Frozen, what: &str, values: &[(&str, f64)]) -> Result<Vec<(usize, f64)>> {
+    values
+        .iter()
+        .map(|&(node, value)| {
+            if !(value >= 0.0 && value.is_finite()) {
+                return Err(Error::InvalidArgument(format!(
+                    "{what} values must be nonnegative and finite, got {value} for {node:?}"
+                )));
+            }
+            Ok((g.index(node)?, value))
+        })
+        .collect()
 }
 
 /// PageRank with optional personalization, start and dangling vectors, computed exactly as
@@ -78,6 +86,16 @@ pub fn personalized_pagerank(
     }
     let n = g.n();
     if n == 0 {
+        // Nothing to rank, but the mappings must still name existing nodes.
+        for (what, values) in [
+            ("personalization", personalization),
+            ("dangling", dangling),
+            ("nstart", nstart),
+        ] {
+            if let Some(values) = values {
+                checked_entries(&g, what, values)?;
+            }
+        }
         return Ok(NodeMap::new());
     }
     let uniform = vec![1.0 / n as f64; n];
@@ -731,6 +749,35 @@ mod tests {
                 personalized_pagerank(&s, Some(bad), 0.85, 100, 1e-10, None, None, false),
                 Err(Error::InvalidArgument(_))
             ));
+        }
+    }
+
+    #[test]
+    fn pagerank_mappings_are_checked_on_empty_graphs() {
+        let empty = snapshot(true, &[], &[]);
+        let unknown: &[(&str, f64)] = &[("unknown", 1.0)];
+        for (p, start, dangling) in [
+            (Some(unknown), None, None),
+            (None, Some(unknown), None),
+            (None, None, Some(unknown)),
+        ] {
+            assert_eq!(
+                personalized_pagerank(&empty, p, 0.85, 100, 1e-6, start, dangling, false),
+                Err(Error::NodeNotFound("unknown".into()))
+            );
+        }
+        let bad: &[(&str, f64)] = &[("x", -1.0)];
+        assert!(matches!(
+            personalized_pagerank(&empty, Some(bad), 0.85, 100, 1e-6, None, None, false),
+            Err(Error::InvalidArgument(_))
+        ));
+        let none: &[(&str, f64)] = &[];
+        for p in [None, Some(none)] {
+            assert!(
+                personalized_pagerank(&empty, p, 0.85, 100, 1e-6, p, p, false)
+                    .unwrap()
+                    .is_empty()
+            );
         }
     }
 
