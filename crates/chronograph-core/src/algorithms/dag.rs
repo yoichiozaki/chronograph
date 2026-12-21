@@ -359,7 +359,10 @@ pub fn all_pairs_lowest_common_ancestor(
 }
 
 /// Moral graph of the ancestral set `keep`: arcs as undirected edges plus edges between the
-/// parents of every node, as adjacency lists over all node indexes.
+/// parents of every node, as adjacency lists. The parents of a node with several of them are
+/// joined through one extra vertex of their own (indexes from `g.n()` on), never blocked,
+/// instead of a clique: reachability between graph nodes is the same, and the lists hold
+/// `O(n + m)` entries rather than a quadratic number.
 fn moral_ancestral(g: &Frozen, keep: &[bool]) -> Vec<Vec<usize>> {
     let n = g.n();
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
@@ -377,11 +380,12 @@ fn moral_ancestral(g: &Frozen, keep: &[bool]) -> Vec<Vec<usize>> {
             adj[p].push(v);
             adj[v].push(p);
         }
-        for (i, &p) in parents.iter().enumerate() {
-            for &q in &parents[i + 1..] {
-                adj[p].push(q);
-                adj[q].push(p);
+        if parents.len() >= 2 {
+            let family = adj.len();
+            for &p in &parents {
+                adj[p].push(family);
             }
+            adj.push(parents);
         }
     }
     for list in &mut adj {
@@ -392,28 +396,31 @@ fn moral_ancestral(g: &Frozen, keep: &[bool]) -> Vec<Vec<usize>> {
 }
 
 /// Nodes reachable in `adj` from `from`, not expanding nodes of `stop` (which are reached and
-/// included), restricted to `keep`.
+/// included), restricted to `keep`; the extra vertices of [`moral_ancestral`] are kept and never
+/// stop.
 fn closure(adj: &[Vec<usize>], from: &[usize], stop: &[bool], keep: &[bool]) -> Vec<bool> {
+    let n = keep.len();
     let mut seen = vec![false; adj.len()];
     let mut stack: Vec<usize> = from.to_vec();
     for &x in from {
         seen[x] = true;
     }
-    let mut start = vec![false; adj.len()];
+    let mut start = vec![false; n];
     for &x in from {
         start[x] = true;
     }
     while let Some(x) = stack.pop() {
-        if stop[x] && !start[x] {
+        if x < n && stop[x] && !start[x] {
             continue;
         }
         for &y in &adj[x] {
-            if keep[y] && !seen[y] {
+            if (y >= n || keep[y]) && !seen[y] {
                 seen[y] = true;
                 stack.push(y);
             }
         }
     }
+    seen.truncate(n);
     seen
 }
 
@@ -627,6 +634,67 @@ mod tests {
                 other => panic!("expected NotAcyclic, got {other:?}"),
             })
             .collect()
+    }
+
+    #[test]
+    fn moral_graphs_join_co_parents_in_linear_space() {
+        // The former moral graph, with a clique on every set of co-parents.
+        fn cliques(g: &Frozen, keep: &[bool]) -> Vec<Vec<usize>> {
+            let n = g.n();
+            let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+            for v in (0..n).filter(|&v| keep[v]) {
+                let parents: Vec<usize> = g
+                    .inc(v)
+                    .iter()
+                    .map(|&p| p as usize)
+                    .filter(|&p| keep[p] && p != v)
+                    .collect();
+                for &p in &parents {
+                    adj[p].push(v);
+                    adj[v].push(p);
+                }
+                for (i, &p) in parents.iter().enumerate() {
+                    for &q in &parents[i + 1..] {
+                        adj[p].push(q);
+                        adj[q].push(p);
+                    }
+                }
+            }
+            adj
+        }
+        let mut rng = Rng::new(111);
+        for _ in 0..300 {
+            let n = 1 + rng.below(8) as usize;
+            let names: Vec<String> = (0..n).map(|i| format!("v{i}")).collect();
+            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+            let mut edges = Vec::new();
+            for u in 0..n {
+                for v in u + 1..n {
+                    if rng.below(3) == 0 {
+                        edges.push((refs[u], refs[v]));
+                    }
+                }
+            }
+            let s = snapshot(&refs, &edges);
+            let g = s.frozen();
+            let keep: Vec<bool> = (0..n).map(|_| rng.below(4) != 0).collect();
+            let stop: Vec<bool> = (0..n).map(|_| rng.below(3) == 0).collect();
+            let from: Vec<usize> = (0..n).filter(|&v| keep[v] && rng.below(3) == 0).collect();
+            assert_eq!(
+                closure(&moral_ancestral(&g, &keep), &from, &stop, &keep),
+                closure(&cliques(&g, &keep), &from, &stop, &keep)
+            );
+        }
+        // One child with k parents: about 4k adjacency entries instead of k^2.
+        let k = 2000;
+        let names: Vec<String> = (0..k).map(|i| format!("p{i:04}")).collect();
+        let edges: Vec<(&str, &str)> = names.iter().map(|p| (p.as_str(), "z")).collect();
+        let s = snapshot(&[], &edges);
+        let g = s.frozen();
+        let adj = moral_ancestral(&g, &vec![true; g.n()]);
+        assert!(adj.iter().map(Vec::len).sum::<usize>() <= 4 * k);
+        assert!(!is_d_separator(&s, &["p0000"], &["p0001"], &["z"]).unwrap());
+        assert!(is_d_separator(&s, &["p0000"], &["p0001"], &[]).unwrap());
     }
 
     #[test]
