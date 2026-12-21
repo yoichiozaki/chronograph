@@ -16,8 +16,8 @@ replays any event. It uses only the public Python API of 0.3.0; no library code 
 | Implementation: `examples/resilience_lab` (8 modules, about 1,800 lines), `scripts/resilience_data.py` | PASS | ruff, `mypy --strict` (examples and tests) |
 | Correctness: incremental evaluation equals recomputation | PASS | reference run 360/360 recomputations equal (the run aborts on a mismatch); the test run recomputes every evaluation |
 | Tests | PASS | `tests/python/test_resilience_lab.py` 8 tests in about 4 s; the page's Python example runs in `test_docs.py`; local dist profile 91/91 with 91 Python tests per interpreter |
-| Interactive page `site/demo/resilience/` | PASS (local) | browser checks of all five tabs, event replay and zoom, history and plan maps, light and dark themes, 390 px width, no console errors |
-| Pages build and deployment | PENDING | after the push |
+| Interactive page `site/demo/resilience/` | PASS | local browser checks of all five tabs, event replay and zoom, history and plan maps, light and dark themes, 390 px width, no console errors; the deployed page rechecked over HTTPS |
+| Pages build and deployment | PASS | Pages run 50701762061 (5e1ed1b) generated the data on Linux (60.18 s) and deployed it; the live page, data and docs page return 200 and render without console errors |
 
 - Reference run (Windows 11, i7-12700K, CPython 3.13.17, chronograph 0.3.0;
   `python scripts/resilience_data.py`): 55.0 s for the whole pipeline, 34,000 event evaluations,
@@ -47,6 +47,15 @@ replays any event. It uses only the public Python API of 0.3.0; no library code 
   CPython 3.11, 3.12, 3.13, 3.14, 3.15, 3.14t and 3.15t from the built wheels: 91 Python tests each
   (83 before, plus the 8 lab tests), acceptance 8/8, stubtest, examples, `mypy --strict` over
   `examples` (the lab included) and `tests/python`; sdist; external Cargo consumers.
+- CI run 50701762091 (5e1ed1b): **all 23 jobs green**; the wheel legs ran 91 Python tests each
+  against the installed wheel (for example ubuntu × CPython 3.11: 91 ran, 1 skipped, the
+  free-threaded-only test).
+- Cross-platform determinism: the site build (Linux x86-64, CPython 3.13.18) produced the same
+  report as the local Windows run in every figure except the timings — all 2,000 event rows,
+  quarterly risks, criticality and the portfolio. Its engine timings: 1,014.1 µs incremental
+  against 3,725.6 µs from scratch per paired evaluation (3.67×).
+- Open follow-ups: issue #12 (rare-event sampling, annual frequencies, recovery over time,
+  portfolio search, multiple commodities).
 
 Next commands: `python scripts/resilience_data.py` then `python scripts/build_site.py` (site, the
 latter with the `markdown` package from requirements-dev.txt);
