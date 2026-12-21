@@ -4,7 +4,8 @@
 use std::sync::Mutex;
 
 use chronograph_core::{
-    DeltaPath, Error, Graph, IncrementalAlgorithm, Index, Result, Snapshot, UpdateMode, Updated,
+    AttrChange, DeltaPath, Error, Graph, IncrementalAlgorithm, Index, Result, Snapshot, UpdateMode,
+    Updated, Value,
 };
 
 /// Total edge weight. It must not be advanced across any weight increase, even one that a
@@ -165,4 +166,131 @@ fn index_bookkeeping_and_update_outcomes() {
         (advanced.mode(), advanced.reason()),
         (UpdateMode::Incremental, None)
     );
+}
+
+/// Logs the attribute changes of every step, and the net ones (sorted, their order being
+/// unspecified).
+#[derive(Default)]
+struct AttrLog {
+    steps: Mutex<Vec<Vec<String>>>,
+    net: Mutex<Vec<String>>,
+}
+
+fn show(c: &AttrChange<'_>) -> String {
+    let element = match c.v {
+        Some(v) => format!("{}-{v}", c.u),
+        None => c.u.to_string(),
+    };
+    format!("{element}.{} {:?}->{:?}", c.key, c.before, c.after)
+}
+
+impl IncrementalAlgorithm for AttrLog {
+    type State = ();
+
+    fn build(&self, _view: &Snapshot) -> Result<()> {
+        Ok(())
+    }
+
+    fn advance(&self, _: &(), delta: &DeltaPath<'_>, _: &Snapshot) -> Result<Updated<()>> {
+        for step in delta.steps() {
+            let changes = step.attrs().map(|c| show(&c)).collect();
+            self.steps.lock().unwrap().push(changes);
+        }
+        // Unordered pairs of undirected edges are written with the smaller ID first.
+        let directed = delta.is_directed();
+        let mut net: Vec<String> = delta
+            .net_attrs()
+            .into_iter()
+            .map(|mut c| {
+                if let Some(v) = c.v
+                    && !directed
+                    && v < c.u
+                {
+                    (c.u, c.v) = (v, Some(c.u));
+                }
+                show(&c)
+            })
+            .collect();
+        net.sort();
+        *self.net.lock().unwrap() = net;
+        Ok(Updated::incremental(()))
+    }
+}
+
+/// The same edits on a lineage whose nodes were interned in `order`.
+fn attr_log(directed: bool, order: [&str; 3]) -> (Vec<Vec<String>>, Vec<String>) {
+    let mut g = Graph::new(directed);
+    g.add_nodes(order).unwrap();
+    g.add_edges([("z", "a", 1), ("m", "z", 2)]).unwrap();
+    let base = g.commit("base");
+    let idx = Index::build(AttrLog::default(), &base).unwrap();
+    let int = Value::Int;
+    g.set_node_attrs([
+        ("z", "k1", int(3)),
+        ("a", "k2", int(1)),
+        ("m", "k1", int(4)),
+        ("a", "k1", int(2)),
+    ])
+    .unwrap();
+    g.set_edge_attrs([
+        ("z", "a", "w", int(1)),
+        ("m", "z", "w", int(2)),
+        ("z", "a", "v", int(3)),
+    ])
+    .unwrap();
+    g.commit("set");
+    // Changes that cancel out over the two commits disappear from the net changes only.
+    g.remove_node_attr("a", "k2").unwrap();
+    g.remove_edge_attr("z", "a", "v").unwrap();
+    g.set_node_attr("z", "k1", 5).unwrap();
+    let tip = g.commit("partly undone");
+    let moved = idx.at(&tip).unwrap();
+    let algorithm = moved.algorithm();
+    let steps = algorithm.steps.lock().unwrap().clone();
+    let net = algorithm.net.lock().unwrap().clone();
+    (steps, net)
+}
+
+#[test]
+fn per_commit_attribute_changes_are_sorted_by_id_whatever_the_interning_order() {
+    for directed in [true, false] {
+        let (steps, net) = attr_log(directed, ["z", "m", "a"]);
+        assert_eq!(
+            attr_log(directed, ["a", "m", "z"]),
+            (steps.clone(), net.clone())
+        );
+        let (za, mz) = if directed {
+            ("z-a", "m-z")
+        } else {
+            ("a-z", "m-z")
+        };
+        let set =
+            |e: &str, k: &str, before: &str, after: &str| format!("{e}.{k} {before}->{after}");
+        let mut first = vec![
+            set("a", "k1", "None", "Some(2)"),
+            set("a", "k2", "None", "Some(1)"),
+            set("m", "k1", "None", "Some(4)"),
+            set("z", "k1", "None", "Some(3)"),
+            set(za, "v", "None", "Some(3)"),
+            set(za, "w", "None", "Some(1)"),
+            set(mz, "w", "None", "Some(2)"),
+        ];
+        // Edges sort by their (u, v) IDs: "a-z" < "m-z" < "z-a".
+        first[4..].sort();
+        let second = vec![
+            set("a", "k2", "Some(1)", "None"),
+            set("z", "k1", "Some(3)", "Some(5)"),
+            set(za, "v", "Some(3)", "None"),
+        ];
+        assert_eq!(steps, [first, second]);
+        let mut expected = vec![
+            set("a", "k1", "None", "Some(2)"),
+            set("m", "k1", "None", "Some(4)"),
+            set("z", "k1", "None", "Some(5)"),
+            set(za, "w", "None", "Some(1)"),
+            set(mz, "w", "None", "Some(2)"),
+        ];
+        expected.sort();
+        assert_eq!(net, expected);
+    }
 }
