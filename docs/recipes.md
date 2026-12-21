@@ -24,34 +24,55 @@ base = road_network()
 ## Rank what-if scenarios against one baseline
 
 Branch once per scenario (`O(1)` each), advance one baseline index into every branch and rank the
-scenarios by how much they change the distances. Insertions and cost decreases update
-incrementally under either policy; the dynamic policy also repairs closures and slowdowns.
+scenarios by how much they change the travel times. `distances()` lists only the reachable
+destinations, so a sum over it would count a closure that cuts destinations off as a saving:
+compare travel times only between scenarios that reach the same destinations as the baseline, and
+report the scenarios that lose or gain destinations separately instead of ranking them. Insertions
+and cost decreases update incrementally under either policy; the dynamic policy also repairs
+closures and slowdowns.
 
 ```python
 candidates = {
     "new bridge depot-harbor": [("add_edge", "depot", "harbor", 3)],
     "faster north road": [("set_weight", "depot", "north", 2)],
     "harbor closure": [("remove_edge", "north", "harbor"), ("remove_edge", "south", "harbor")],
+    "airport and mall closed": [
+        ("remove_edge", "north", "airport"), ("remove_edge", "harbor", "airport"),
+        ("remove_edge", "mall", "airport"), ("remove_edge", "south", "mall"),
+    ],
+    "ferry to a new island": [("add_node", "island"), ("add_edge", "harbor", "island", 7)],
 }
 baseline = cg.sssp(base, "depot", policy="dynamic")
-total_before = sum(baseline.distances().values())
-results = []
+before = baseline.distances()                              # reachable destinations only
+ranked, reach_changed = [], {}
 for name, edits in candidates.items():
     work = base.branch()
     for op, *args in edits:
         getattr(work, op)(*args)
     scenario = baseline.at(work.commit(name))
-    total_after = sum(scenario.distances().values())
-    results.append((total_after - total_before, name, scenario.mode, scenario.reachable_count))
+    assert scenario.mode == "incremental"
+    after = scenario.distances()
+    lost, gained = sorted(before.keys() - after.keys()), sorted(after.keys() - before.keys())
+    if lost or gained:                                     # other destinations: not a time change
+        reach_changed[name] = (lost, gained)
+    else:
+        ranked.append((sum(after.values()) - sum(before.values()), name))
 
-results.sort()
-assert results[0][1] == "new bridge depot-harbor"         # biggest total saving first
-assert all(mode == "incremental" for _, _, mode, _ in results)
-for delta, name, mode, reachable in results:
-    print(f"{name:26} total distance change {delta:+4d}  ({mode}, {reachable} reachable)")
+ranked.sort()                                              # biggest total saving first
+assert [name for _, name in ranked] == ["new bridge depot-harbor", "faster north road", "harbor closure"]
+assert reach_changed == {
+    "airport and mall closed": (["airport", "mall"], []),
+    "ferry to a new island": ([], ["island"]),
+}
+for delta, name in ranked:
+    print(f"{name:26} total travel time change {delta:+4d} min")
+for name, (lost, gained) in reach_changed.items():
+    print(f"{name:26} no longer reaches {lost}, newly reaches {gained}")
 ```
 
-`baseline.diff(scenario)` lists exactly which destinations got closer or farther.
+`baseline.diff(scenario)` lists exactly which destinations got closer or farther, with `None` for
+one that is not reachable in one of the two versions; nodes that only one version has are not in
+it, which is why the example compares the reachable sets.
 
 ## Keep a live index over a stream of changes
 
