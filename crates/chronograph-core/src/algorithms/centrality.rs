@@ -605,8 +605,44 @@ fn in_products(g: &Frozen, x: &[f64], weighted: bool, out: &mut [f64]) {
     }
 }
 
+/// The binary exponent `floor(log2 x)` of a finite `x > 0`.
+fn exponent(x: f64) -> i64 {
+    let bits = x.to_bits();
+    match ((bits >> 52) & 0x7ff) as i64 {
+        0 => -1011 - i64::from((bits & ((1 << 52) - 1)).leading_zeros()),
+        e => e - 1023,
+    }
+}
+
+/// `x · 2^k`, exact unless the result leaves the normal range.
+fn times_pow2(mut x: f64, mut k: i64) -> f64 {
+    while k > 1023 {
+        x *= pow2(1023);
+        k -= 1023;
+    }
+    while k < -1022 {
+        x *= pow2(-1022);
+        k += 1022;
+    }
+    x * pow2(k)
+}
+
+/// Euclidean norm, with the squares summed at the scale of the largest entry so that they
+/// neither overflow nor underflow; where they would not, the result is that of the plain sum.
 fn norm2(x: &[f64]) -> f64 {
-    x.iter().map(|v| v * v).sum::<f64>().sqrt()
+    let top = x.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    if top == 0.0 || !top.is_finite() {
+        return top;
+    }
+    let k = exponent(top);
+    let sum: f64 = x
+        .iter()
+        .map(|&v| {
+            let y = times_pow2(v, -k);
+            y * y
+        })
+        .sum();
+    times_pow2(sum.sqrt(), k)
 }
 
 /// Eigenvector centrality by power iteration on `A + I` (in-edges, so a node is central when
@@ -673,9 +709,15 @@ pub fn katz_centrality(
         std::mem::swap(&mut x, &mut next);
         if err < n as f64 * tol {
             if normalized {
-                let s = norm2(&x);
-                let s = if s == 0.0 { 1.0 } else { 1.0 / s };
-                x.iter_mut().for_each(|y| *y *= s);
+                // Scale by a power of two first, so that neither the norm nor its reciprocal
+                // overflows or underflows; exact where the plain computation was.
+                let top = x.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+                if top > 0.0 && top.is_finite() {
+                    let k = exponent(top);
+                    x.iter_mut().for_each(|y| *y = times_pow2(*y, -k));
+                    let s = 1.0 / norm2(&x);
+                    x.iter_mut().for_each(|y| *y *= s);
+                }
             }
             return Ok(to_map(&g, x.into_iter().enumerate()));
         }
@@ -911,6 +953,33 @@ mod tests {
         assert!(bc["0500a"] > 0.0);
         let eb = edge_betweenness_centrality(&s, true, false);
         assert!(eb.values().all(|x| x.is_finite() && *x > 0.0));
+    }
+
+    #[test]
+    fn katz_normalization_is_independent_of_the_scale_of_beta() {
+        let mut g = Graph::directed();
+        g.add_nodes(["x", "y"]).unwrap();
+        let s = g.commit("pair");
+        let half = std::f64::consts::FRAC_1_SQRT_2;
+        for beta in [1e200, 1e-200, 1e-310, 1.0, 3.0] {
+            let k = katz_centrality(&s, 0.1, beta, false, 100, 1e-6, true).unwrap();
+            for &x in k.values() {
+                assert!((x - half).abs() <= 2.0 * f64::EPSILON, "beta {beta}: {x}");
+            }
+            let norm: f64 = k.values().map(|x| x * x).sum();
+            assert!((norm - 1.0).abs() <= 4.0 * f64::EPSILON);
+            let raw = katz_centrality(&s, 0.1, beta, false, 100, 1e-6, false).unwrap();
+            assert!(raw.values().all(|&x| x == beta));
+        }
+        // Unchanged where the plain sum of squares neither overflows nor underflows.
+        let plain = |x: &[f64]| x.iter().map(|v| v * v).sum::<f64>().sqrt();
+        for x in [[3.0, 4.0], [0.1, 0.7], [3e100, -4e100], [1e-100, 2e-100]] {
+            assert_eq!(norm2(&x), plain(&x));
+        }
+        for (x, want) in [([3e200, 4e200], 5e200), ([3e-200, 4e-200], 5e-200)] {
+            assert!((norm2(&x) / want - 1.0).abs() <= 2.0 * f64::EPSILON);
+        }
+        assert_eq!(norm2(&[0.0, -0.0]), 0.0);
     }
 
     #[test]
