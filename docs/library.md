@@ -153,9 +153,10 @@ contacts work both ways, and edges without `time` have none. A **temporal path**
 time order, each departing no earlier than the previous one arrives (zero-duration contacts may
 chain at one instant), within `[start, end]`: departures at or after `start`, arrivals at or
 before `end`. Times stay exact `int`s when every time, duration and bound is an `int` (64-bit),
-and become `float`s otherwise. The path algorithms are the one-pass methods of Wu et al.,
-"Path Problems in Temporal Graphs" (PVLDB 2014), verified against brute-force enumeration of
-journeys.
+and become `float`s otherwise; an arrival, elapsed time or total duration beyond that range
+(including float overflow to infinity) raises `LimitExceededError`. The path algorithms are the
+one-pass methods of Wu et al., "Path Problems in Temporal Graphs" (PVLDB 2014), verified against
+brute-force enumeration of journeys.
 
 | Function | Method | Cost |
 |---|---|---|

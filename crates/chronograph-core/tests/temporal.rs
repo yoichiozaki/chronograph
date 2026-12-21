@@ -479,3 +479,81 @@ fn modes_bounds_and_validation() {
             .is_empty()
     );
 }
+
+#[test]
+fn derived_times_beyond_the_range_overflow_in_both_modes() {
+    let snapshot = |arcs: &[(&str, &str, Value, Value)]| {
+        let mut g = Graph::directed();
+        g.add_nodes(["a", "b", "c"]).unwrap();
+        for (u, v, t, len) in arcs {
+            g.add_edge(u, v, 1).unwrap();
+            g.set_edge_attr(u, v, "time", t.clone()).unwrap();
+            g.set_edge_attr(u, v, "duration", len.clone()).unwrap();
+        }
+        g.commit("far")
+    };
+    let overflow = |r: Result<_, Error>| {
+        assert_eq!(
+            r.map(|_: BTreeMap<String, Value>| ()),
+            Err(Error::Overflow("time"))
+        )
+    };
+    // One contact whose arrival is not representable, with and without an upper bound.
+    for (t, len, end) in [
+        (
+            Value::Float(1e308),
+            Value::Float(1e308),
+            Value::Float(f64::MAX),
+        ),
+        (
+            Value::Int(i64::MAX - 1),
+            Value::Int(2),
+            Value::Int(i64::MAX),
+        ),
+    ] {
+        let s = snapshot(&[("a", "b", t, len)]);
+        for end in [None, Some(&end)] {
+            let zero = Value::Int(0);
+            overflow(earliest_arrival_times(&s, "a", &zero, end, "time", "duration").map(actual));
+            overflow(
+                fastest_temporal_durations(&s, "a", None, end, "time", "duration").map(actual),
+            );
+            for hops in [false, true] {
+                overflow(
+                    shortest_temporal_distances(&s, "a", None, end, "time", "duration", hops)
+                        .map(actual),
+                );
+            }
+        }
+    }
+    // Representable arrivals, but the elapsed time and the total duration are not.
+    for (low, high) in [
+        (Value::Float(-1e308), Value::Float(1e308)),
+        (Value::Int(i64::MIN + 1), Value::Int(i64::MAX - 1)),
+    ] {
+        let zero = if matches!(low, Value::Int(_)) {
+            Value::Int(0)
+        } else {
+            Value::Float(0.0)
+        };
+        let s = snapshot(&[
+            ("a", "b", low.clone(), zero.clone()),
+            ("b", "c", high.clone(), zero.clone()),
+        ]);
+        overflow(fastest_temporal_durations(&s, "a", None, None, "time", "duration").map(actual));
+    }
+    let s = snapshot(&[
+        ("a", "b", Value::Float(-1e308), Value::Float(1e308)),
+        ("b", "c", Value::Float(0.0), Value::Float(1e308)),
+    ]);
+    overflow(
+        shortest_temporal_distances(&s, "a", None, None, "time", "duration", false).map(actual),
+    );
+    overflow(fastest_temporal_durations(&s, "a", None, None, "time", "duration").map(actual));
+    // Hop counts and arrivals stay representable.
+    assert_eq!(
+        actual(shortest_temporal_distances(&s, "a", None, None, "time", "duration", true).unwrap())
+            ["c"],
+        Value::Int(2)
+    );
+}

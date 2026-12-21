@@ -15,7 +15,9 @@
 //! ID), and a group of contacts departing at the same instant is repeated while instantaneous
 //! contacts keep improving it. Times are exact `i64` values when every time, duration and bound
 //! is an integer and `f64` otherwise; results are [`Value::Int`] or [`Value::Float`] accordingly.
-//! Times must be finite and durations nonnegative ([`Error::InvalidArgument`] otherwise).
+//! Times must be finite and durations nonnegative ([`Error::InvalidArgument`] otherwise); an
+//! arrival, elapsed time or total duration outside the `i64` or finite `f64` range is an
+//! [`Error::Overflow`] in both modes.
 
 use std::sync::Arc;
 
@@ -63,11 +65,12 @@ impl Instant for f64 {
     const EARLIEST: f64 = f64::NEG_INFINITY;
     const LATEST: f64 = f64::INFINITY;
     const ZERO: f64 = 0.0;
+    // Inputs are finite, so an infinite result is an overflow, as for integers.
     fn plus(self, d: f64) -> Result<f64> {
-        Ok(self + d)
+        finite_time(self + d)
     }
     fn minus(self, d: f64) -> Result<f64> {
-        Ok(self - d)
+        finite_time(self - d)
     }
     fn value(self) -> Value {
         Value::Float(self)
@@ -78,6 +81,15 @@ impl Instant for f64 {
             Value::Float(x) => *x,
             _ => unreachable!("times are numbers"),
         }
+    }
+}
+
+/// A derived float time, or `Overflow` if it left the `f64` range.
+fn finite_time(x: f64) -> Result<f64> {
+    if x.is_finite() {
+        Ok(x)
+    } else {
+        Err(Error::Overflow("time"))
     }
 }
 
