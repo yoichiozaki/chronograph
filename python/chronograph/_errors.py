@@ -24,10 +24,11 @@ All details live in ``args``, so every exception pickles and compares like a bui
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
+from typing import Literal
 
-if TYPE_CHECKING:
-    from chronograph._types import AttrValue
+# Imported at run time (not only for type checking) so that typing.get_type_hints resolves the
+# annotations of Conflict; _types imports nothing from chronograph.
+from chronograph._types import AttrValue
 
 __all__ = [
     "AttributeNotFoundError",

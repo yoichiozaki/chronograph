@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import copy
+import dataclasses
 import itertools
 import pickle
+import typing
 import unittest
 from collections.abc import Callable
 
@@ -242,6 +244,18 @@ class Hierarchy(unittest.TestCase):
                     self.assertIs(type(clone), type(exc))
                     self.assertEqual(clone.args, exc.args)
                     self.assertEqual(str(clone), str(exc))
+
+    def test_conflict_annotations_resolve_at_run_time(self) -> None:
+        # Tools that inspect the public dataclass with the standard typing API must resolve
+        # every annotation, AttrValue included.
+        hints = typing.get_type_hints(cg.Conflict)
+        self.assertEqual(set(hints), {field.name for field in dataclasses.fields(cg.Conflict)})
+        for name in ("base", "ours", "theirs"):
+            with self.subTest(field=name):
+                members = typing.get_args(hints[name])
+                self.assertEqual(members[:4] + members[-1:], (bool, int, float, str, type(None)))
+                self.assertEqual([typing.get_origin(member) for member in members[4:-1]], [list, dict])
+        self.assertEqual(hints["edge"], tuple[str, str] | None)
 
     def test_type_errors_stay_builtin(self) -> None:
         g = cg.Graph()
