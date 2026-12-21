@@ -634,12 +634,6 @@ impl Graph {
         self.storage.trie_nodes_created += copies.created;
     }
 
-    /// Stores the attributes of the edge with canonical key `edge` (an empty map or `None`
-    /// removes the entry). Rebuilds the owner's attribute bucket (`O(entries of the owner)`).
-    fn write_edge_attrs(&mut self, edge: (Handle, Handle), attrs: Option<Arc<Attrs>>) {
-        self.write_edge_attrs_of(edge.0, &[(edge.1, attrs)]);
-    }
-
     /// Stores the attributes of edges whose canonical keys start with `owner`: `changes` holds
     /// `(second handle, attributes)` sorted by handle, an empty map or `None` removing the
     /// entry. The owner's attribute bucket is rebuilt at most once, in `O(entries of the owner +
@@ -1682,25 +1676,36 @@ impl Graph {
     /// Undoes one commit on the working state, without recording changes: afterwards the state
     /// equals the commit's parent. Deltas are complete (every attribute of an added or removed
     /// node or edge is listed), so restoring removed nodes, then edges, then attributes, and
-    /// finally dropping the nodes the commit added reproduces the parent exactly.
+    /// finally dropping the nodes the commit added reproduces the parent exactly. Every touched
+    /// adjacency bucket and edge-attribute bucket is rebuilt once: `O(changes · log changes +
+    /// sizes of the touched buckets)`.
     fn undo(&mut self, delta: &CommitDelta, names: &NamesView) {
         for c in delta.nodes.iter().filter(|c| c.before && !c.after) {
             self.put_node(c.node);
         }
+        let directed = self.lineage.directed;
+        let mut ops = Vec::with_capacity(2 * delta.edges.len());
         for c in delta.edges.iter() {
-            match (c.before, c.after) {
+            let op = match (c.before, c.after) {
                 (Some(w), None) => {
-                    self.link(c.u, c.v, w, names);
                     self.state.edge_count += 1;
+                    BucketOp::Insert(w)
                 }
                 (None, Some(_)) => {
-                    self.unlink(c.u, c.v, names);
                     self.state.edge_count -= 1;
+                    BucketOp::Remove
                 }
-                (Some(w), Some(_)) => self.reweigh(c.u, c.v, w, names),
-                (None, None) => {}
+                (Some(w), Some(_)) => BucketOp::Reweigh(w),
+                (None, None) => continue,
+            };
+            ops.push((c.u, false, c.v, op));
+            if directed {
+                ops.push((c.v, true, c.u, op));
+            } else if c.u != c.v {
+                ops.push((c.v, false, c.u, op));
             }
         }
+        self.apply_bucket_ops(ops, names);
         for group in delta.node_attrs.chunk_by(|a, b| a.node == b.node) {
             let h = group[0].node;
             let mut map: Attrs = self
@@ -1713,17 +1718,22 @@ impl Graph {
             }
             self.write_node_attrs(h, Some(Arc::new(map)));
         }
-        for group in delta.edge_attrs.chunk_by(|a, b| (a.u, a.v) == (b.u, b.v)) {
-            let edge = (group[0].u, group[0].v);
-            let mut map: Attrs = self
-                .state
-                .edge_attr_map(edge)
-                .map(|m| (**m).clone())
-                .unwrap_or_default();
-            for c in group {
-                restore(&mut map, &c.key, &c.before);
+        // Sorted by (u, v, key): the edges of one owner are adjacent.
+        for owner in delta.edge_attrs.chunk_by(|a, b| a.u == b.u) {
+            let mut maps = Vec::new();
+            for group in owner.chunk_by(|a, b| a.v == b.v) {
+                let edge = (group[0].u, group[0].v);
+                let mut map: Attrs = self
+                    .state
+                    .edge_attr_map(edge)
+                    .map(|m| (**m).clone())
+                    .unwrap_or_default();
+                for c in group {
+                    restore(&mut map, &c.key, &c.before);
+                }
+                maps.push((edge.1, Some(Arc::new(map))));
             }
-            self.write_edge_attrs(edge, Some(Arc::new(map)));
+            self.write_edge_attrs_of(owner[0].u, &maps);
         }
         for c in delta.nodes.iter().filter(|c| !c.before && c.after) {
             debug_assert!(
@@ -1734,8 +1744,78 @@ impl Graph {
             );
             let mut copies = CopyStats::default();
             self.state.nodes.set(c.node as usize, None, &mut copies);
+            self.storage.trie_nodes_copied += copies.copied;
         }
     }
+
+    /// Applies insertions, removals and reweights to adjacency buckets, rebuilding each touched
+    /// bucket once. `ops` holds `(owner, incoming bucket?, neighbor, operation)` in any order and
+    /// at most once per bucket and neighbor; removals and reweights name present entries,
+    /// insertions absent ones.
+    fn apply_bucket_ops(
+        &mut self,
+        mut ops: Vec<(Handle, bool, Handle, BucketOp)>,
+        names: &NamesView,
+    ) {
+        if ops.is_empty() {
+            return;
+        }
+        let order = self.neighbor_order(ops.len());
+        match &order {
+            NeighborOrder::Ranks(ranks) => {
+                ops.sort_unstable_by_key(|&(o, incoming, n, _)| (o, incoming, ranks[n as usize]));
+            }
+            NeighborOrder::Names => ops.sort_unstable_by(|x, y| {
+                (x.0, x.1)
+                    .cmp(&(y.0, y.1))
+                    .then_with(|| names.get(x.2).cmp(names.get(y.2)))
+            }),
+        }
+        let before = |x: Handle, y: Handle| match &order {
+            NeighborOrder::Ranks(ranks) => ranks[x as usize] < ranks[y as usize],
+            NeighborOrder::Names => names.get(x) < names.get(y),
+        };
+        for group in ops.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+            let (owner, incoming) = (group[0].0, group[0].1);
+            self.update_entry(owner, |e, st| {
+                let b = if incoming { &mut e.inc } else { &mut e.out };
+                let mut out = Vec::with_capacity(b.len() + group.len());
+                let mut x = 0;
+                for &(_, _, n, op) in group {
+                    while x < b.len() && before(b[x].node, n) {
+                        out.push(b[x]);
+                        x += 1;
+                    }
+                    let present = b.get(x).is_some_and(|a| a.node == n);
+                    debug_assert_eq!(present, !matches!(op, BucketOp::Insert(_)));
+                    match op {
+                        BucketOp::Insert(w) | BucketOp::Reweigh(w) => out.push(Adj::new(n, w)),
+                        BucketOp::Remove => {}
+                    }
+                    x += usize::from(present);
+                }
+                out.extend_from_slice(&b[x..]);
+                st.buckets_rebuilt += 1;
+                st.bucket_entries_written += out.len() as u64;
+                *b = if out.is_empty() {
+                    empty_bucket()
+                } else {
+                    Arc::from(out)
+                };
+            });
+        }
+    }
+}
+
+/// One change to an adjacency bucket entry (see [`Graph::apply_bucket_ops`]).
+#[derive(Clone, Copy)]
+enum BucketOp {
+    /// Add an entry with this weight.
+    Insert(u64),
+    /// Remove the entry.
+    Remove,
+    /// Give the entry this weight.
+    Reweigh(u64),
 }
 
 /// Sets `key` in `map` to `value`, or removes it for `None`.
@@ -1752,11 +1832,17 @@ fn restore(map: &mut Attrs, key: &Arc<str>, value: &Option<Value>) {
 
 impl Snapshot {
     /// The version `target` of this snapshot's history, rebuilt by undoing the commits after it,
-    /// newest first: `O(changes)` over those commits, sharing all untouched storage with this
-    /// snapshot. `target` must be this version or one of its ancestors.
+    /// newest first, sharing all untouched storage with this snapshot: per commit
+    /// `O(changes · log changes)` plus the sizes of the buckets it touches, each rebuilt once.
+    /// `target` must be this version or one of its ancestors.
     pub(crate) fn rewind(&self, target: &Arc<VersionMeta>) -> Snapshot {
+        self.rewind_counted(target).0
+    }
+
+    /// [`Snapshot::rewind`] with the copy-on-write counters of the rebuild.
+    pub(crate) fn rewind_counted(&self, target: &Arc<VersionMeta>) -> (Snapshot, StorageStats) {
         if Arc::ptr_eq(target, &self.inner.meta) {
-            return self.clone();
+            return (self.clone(), StorageStats::default());
         }
         let lineage = self.inner.lineage.clone();
         let names = lineage.symbols.view();
@@ -1780,7 +1866,7 @@ impl Snapshot {
         // Undoing restores the content; the bounds are those the version had when committed.
         g.state.bound = target.bound;
         g.state.weight_bound = target.weight_bound;
-        Snapshot {
+        let snapshot = Snapshot {
             inner: Arc::new(SnapshotInner {
                 lineage,
                 meta: target.clone(),
@@ -1788,7 +1874,8 @@ impl Snapshot {
                 digest: OnceLock::new(),
                 frozen: OnceLock::new(),
             }),
-        }
+        };
+        (snapshot, g.storage)
     }
 }
 

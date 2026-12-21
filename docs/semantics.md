@@ -189,9 +189,11 @@ its own attributes. Multigraph-ness is fixed for the lineage like directedness.
   the version `version_id` of this history (itself or an ancestor) as a snapshot of **that same
   version** (same ID and lineage, equal content, bytes and digest): it diffs, merges, branches
   and moves indexes forward like the original. `snapshot.parent()` is the parent version (`None`
-  for a root). Rebuilding undoes the commits after the target, newest first, in time proportional
-  to the changes undone, sharing all untouched storage. A version of another lineage or one not on
-  this history (a sibling) raises `LineageError`.
+  for a root). Rebuilding undoes the commits after the target, newest first, sharing all
+  untouched storage: per commit it sorts the changes undone (`O(k log k)` for `k` changes) and
+  rebuilds every adjacency and edge-attribute bucket they touch once, so the cost also includes
+  the sizes of those buckets and the trie paths to the touched nodes. A version of another lineage
+  or one not on this history (a sibling) raises `LineageError`.
 - `snapshot.as_of(t)` is the newest version of this history whose time is at most `t` (versions
   with no timestamp on their history count as earliest), or `None` if every version is later.
   `snapshot.timeline()` lists `(version_id, timestamp, message)` from the root, oldest first.

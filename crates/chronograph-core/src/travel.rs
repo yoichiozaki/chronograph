@@ -2,9 +2,11 @@
 //!
 //! A snapshot keeps the deltas of its history but not the graphs of its ancestors. Every delta
 //! records the state before and after each change, so any ancestor can be rebuilt exactly by
-//! undoing the commits after it, newest first, in time proportional to the number of changes
-//! undone. The result is the ancestor version itself (same version ID, same lineage), so it
-//! diffs, merges, branches and moves indexes like any snapshot of that version.
+//! undoing the commits after it, newest first. Each undone commit sorts its changes and rebuilds
+//! every adjacency and edge-attribute bucket they touch once, so the cost is `O(k log k)` for `k`
+//! changes plus the sizes of the touched buckets. The result is the ancestor version itself
+//! (same version ID, same lineage), so it diffs, merges, branches and moves indexes like any
+//! snapshot of that version.
 
 use std::sync::Arc;
 
@@ -19,8 +21,8 @@ impl Snapshot {
         self.inner.meta.timestamp
     }
 
-    /// The parent version, rebuilt by undoing this commit (`O(changes of this commit)`), or
-    /// `None` for a root.
+    /// The parent version, rebuilt by undoing this commit (`O(k log k)` for its `k` changes,
+    /// plus the sizes of the buckets they touch), or `None` for a root.
     ///
     /// ```
     /// use chronograph_core::Graph;
@@ -39,7 +41,8 @@ impl Snapshot {
     }
 
     /// The version `version` of this snapshot's history (this version or an ancestor), rebuilt
-    /// by undoing the commits after it: `O(depth)` to find it plus `O(changes)` undone.
+    /// by undoing the commits after it: `O(depth)` to find it plus the cost of undoing each
+    /// commit (see [`Snapshot::parent`]).
     /// `UnrelatedLineage` for a version of another lineage, `NotDescendant` for one of this
     /// lineage that is not on this history (for example a sibling).
     pub fn ancestor(&self, version: VersionId) -> Result<Snapshot> {

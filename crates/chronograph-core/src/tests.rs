@@ -464,6 +464,58 @@ fn edge_attribute_batches_rebuild_each_owner_bucket_once() {
 }
 
 #[test]
+fn rebuilding_an_ancestor_rebuilds_each_bucket_once() {
+    use crate::graph::work::{EDGE_ATTR_ENTRIES_WRITTEN as WRITTEN, take};
+    let k = 200usize;
+    for directed in [true, false] {
+        let leaves: Vec<String> = (0..k).map(|i| format!("leaf{i:03}")).collect();
+        let mut g = Graph::new(directed);
+        g.add_nodes(["hub", "x", "y"]).unwrap();
+        g.add_nodes(&leaves).unwrap();
+        g.add_edges(leaves.iter().map(|l| ("hub", l.as_str(), 1)))
+            .unwrap();
+        g.add_edges([("hub", "hub", 7), ("x", "y", 2)]).unwrap();
+        g.set_edge_attrs(
+            leaves
+                .iter()
+                .map(|l| ("hub", l.as_str(), "k", Value::Int(1))),
+        )
+        .unwrap();
+        let base = g.commit("attributed star");
+        let mut w = base.branch();
+        w.remove_node("hub").unwrap();
+        let tip = w.commit("hub removed");
+        take(&WRITTEN);
+        let (rebuilt, stats) = tip.rewind_counted(&base.inner.meta);
+        // The hub's out bucket (and in bucket, for the directed loop) once each, plus one
+        // insertion into every leaf's bucket; the hub's attribute bucket once.
+        let (rebuilds, written) = if directed {
+            (k + 2, 2 * k + 2)
+        } else {
+            (k + 1, 2 * k + 1)
+        };
+        assert_eq!(
+            (stats.buckets_rebuilt, stats.bucket_entries_written),
+            (rebuilds as u64, written as u64)
+        );
+        assert_eq!(take(&WRITTEN), k);
+        assert_eq!(rebuilt.to_bytes(), base.to_bytes());
+        assert!(rebuilt.same_version(&base));
+        // Buckets the commit did not touch stay shared with the descendant.
+        let x = handle(&tip, "x");
+        let out = |s: &Snapshot| s.state().entry(x).unwrap().out.clone();
+        assert!(Arc::ptr_eq(&out(&rebuilt), &out(&tip)));
+        // One reweighted edge at the hub: its two buckets, once each.
+        let mut w = base.branch();
+        w.set_weight("hub", "leaf000", 9).unwrap();
+        let tip = w.commit("reweighted");
+        let (rebuilt, stats) = tip.rewind_counted(&base.inner.meta);
+        assert_eq!(stats.buckets_rebuilt, 2);
+        assert_eq!(rebuilt.to_bytes(), base.to_bytes());
+    }
+}
+
+#[test]
 fn node_batches_report_the_first_invalid_id_in_input_order() {
     let mut g = Graph::directed();
     g.add_node("x").unwrap();
