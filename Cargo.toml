@@ -4,6 +4,7 @@ members = [
     "crates/chronograph-core",
     "crates/chronograph-python",
     "crates/chronograph-ext-example",
+    "crates/chronograph-wasm",
 ]
 # The benchmark harness is a separate workspace with its own Cargo.lock, so its output-only
 # dependencies never enter the lockfile that ships in the source distribution.
@@ -12,6 +13,7 @@ exclude = ["crates/chronograph-bench"]
 default-members = [
     "crates/chronograph-core",
     "crates/chronograph-ext-example",
+    "crates/chronograph-wasm",
 ]
 [workspace.package]
 version = "0.4.0"
@@ -40,3 +42,10 @@ lto = "thin"
 
 [profile.bench]
 inherits = "release"
+
+# The WebAssembly module for browsers: no debug info, symbols stripped, whole-program LTO.
+[profile.wasm]
+inherits = "release"
+debug = false
+strip = true
+lto = true

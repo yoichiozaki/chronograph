@@ -1,0 +1,189 @@
+// Chronograph for JavaScript: a small wrapper over the WebAssembly module's JSON protocol.
+//
+//   import { load } from "./chronograph.js";
+//   const cg = await load(new URL("./chronograph.wasm", import.meta.url));
+//   const v1 = cg.create({ directed: true, message: "v1", edits: [
+//     { op: "add_node", id: "a" }, { op: "add_node", id: "b" },
+//     { op: "add_edge", u: "a", v: "b", weight: 3 } ] });
+//   cg.run(v1.snapshot, "shortest_path_length", { source: "a", target: "b" }); // 3
+//
+// Every operation of docs/wasm.md is available through `call(op, fields)`; the methods below
+// are shorthands. Integers outside Number.MAX_SAFE_INTEGER come back as BigInt and may be
+// passed as BigInt; NaN, infinities and -0 round-trip as numbers; integral numbers are sent as
+// integers unless wrapped with `float(x)`. Failures throw ChronographError.
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+const TAGS = new Set(["$int", "$float", "$map"]);
+
+/** An error reported by Chronograph: `name` is the error class (as in the Python bindings),
+ * `kind` the broad category and `details` every structured field of the error. */
+export class ChronographError extends Error {
+  constructor(error) {
+    super(error.message);
+    this.name = error.name;
+    this.kind = error.kind;
+    this.details = error;
+  }
+}
+
+function soleKey(object) {
+  let only;
+  for (const key in object) {
+    if (!Object.hasOwn(object, key)) continue;
+    if (only !== undefined) return undefined;
+    only = key;
+  }
+  return only;
+}
+
+function floatTag(x) {
+  if (Number.isNaN(x)) return "NaN";
+  if (!Number.isFinite(x)) return x > 0 ? "inf" : "-inf";
+  const view = new DataView(new ArrayBuffer(8));
+  view.setFloat64(0, x);
+  return `0x${view.getBigUint64(0).toString(16).padStart(16, "0")}`;
+}
+
+/** A number to send as a float even when its value is integral (JavaScript has one number
+ * type, so integral numbers are sent as integers): `float(1)` is the float `1.0`. */
+export class Float64 {
+  constructor(value) {
+    this.value = Number(value);
+  }
+}
+
+/** Shorthand for `new Float64(value)`. */
+export const float = (value) => new Float64(value);
+
+/** Converts a JavaScript value into the protocol's JSON form (BigInt, non-finite numbers, `-0`
+ * and Float64 become tags; maps whose only key is a tag name are escaped). */
+export function encode(value) {
+  switch (typeof value) {
+    case "bigint":
+      return { $int: value.toString() };
+    case "number":
+      // JSON.stringify would turn -0 into 0, an integer.
+      return Number.isFinite(value) && !Object.is(value, -0) ? value : { $float: floatTag(value) };
+    case "string":
+    case "boolean":
+      return value;
+    case "undefined":
+      return null;
+    case "object": {
+      if (value === null) return null;
+      if (value instanceof Float64) return { $float: floatTag(value.value) };
+      if (Array.isArray(value)) return value.map(encode);
+      const entries = value instanceof Map ? [...value.entries()] : Object.entries(value);
+      const out = {};
+      for (const [key, item] of entries) {
+        if (typeof key !== "string") throw new TypeError("object keys must be strings");
+        if (item === undefined) continue;
+        Object.defineProperty(out, key, { value: encode(item), enumerable: true, writable: true, configurable: true });
+      }
+      const only = soleKey(out);
+      return only !== undefined && TAGS.has(only) ? { $map: out } : out;
+    }
+    default:
+      throw new TypeError(`cannot encode a ${typeof value}`);
+  }
+}
+
+function decodeFloat(tag) {
+  if (tag === "NaN") return NaN;
+  if (tag === "inf") return Infinity;
+  if (tag === "-inf") return -Infinity;
+  const view = new DataView(new ArrayBuffer(8));
+  view.setBigUint64(0, BigInt(tag));
+  return view.getFloat64(0);
+}
+
+/** Converts a protocol value (as parsed by JSON.parse) back into JavaScript values, in place:
+ * `$int` tags become BigInt, `$float` tags numbers and `$map` escapes plain objects. */
+export function decode(value) {
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) value[i] = decode(value[i]);
+    return value;
+  }
+  if (value === null || typeof value !== "object") return value;
+  const only = soleKey(value);
+  if (only === "$int") return BigInt(value.$int);
+  if (only === "$float") return decodeFloat(value.$float);
+  const target = only === "$map" ? value.$map : value;
+  for (const key of Object.keys(target)) target[key] = decode(target[key]);
+  return target;
+}
+
+/** One instance of the WebAssembly module and its session (snapshot and index handles). */
+export class Chronograph {
+  #exports;
+  #encoder = new TextEncoder();
+  #decoder = new TextDecoder("utf-8", { fatal: true });
+
+  constructor(instance) {
+    this.#exports = instance.exports;
+  }
+
+  /** Sends one request and returns its decoded result, or throws ChronographError. */
+  call(op, fields = {}) {
+    const bytes = this.#encoder.encode(JSON.stringify(encode({ ...fields, op })));
+    const wasm = this.#exports;
+    const input = wasm.cg_input(bytes.length) >>> 0;
+    new Uint8Array(wasm.memory.buffer, input, bytes.length).set(bytes);
+    const length = wasm.cg_call(bytes.length) >>> 0;
+    // Handling the request may have grown the memory, so take a fresh view of it.
+    const output = new Uint8Array(wasm.memory.buffer, wasm.cg_output() >>> 0, length);
+    const reply = JSON.parse(this.#decoder.decode(output));
+    if (reply.error) throw new ChronographError(decode(reply.error));
+    return decode(reply.ok);
+  }
+
+  version() {
+    return this.call("version");
+  }
+  create({ directed = true, multigraph = false, edits = [], message = "", timestamp } = {}) {
+    return this.call("create", { directed, multigraph, edits, message, timestamp });
+  }
+  commit(parent, edits = [], message = "", timestamp) {
+    return this.call("commit", { parent, edits, message, timestamp });
+  }
+  merge(ours, theirs, message = "merge", timestamp) {
+    return this.call("merge", { ours, theirs, message, timestamp });
+  }
+  diff(old, current) {
+    return this.call("diff", { old, new: current });
+  }
+  content(snapshot) {
+    return this.call("content", { snapshot });
+  }
+  history(snapshot) {
+    return this.call("history", { snapshot });
+  }
+  query(snapshot, query, params = {}) {
+    return this.call("query", { snapshot, query, params });
+  }
+  run(snapshot, algorithm, args = {}) {
+    return this.call("run", { snapshot, algorithm, args });
+  }
+  release(snapshots = [], indexes = []) {
+    return this.call("release", { snapshots, indexes });
+  }
+}
+
+/** Compiles and instantiates the module from a URL, a Response, bytes or a compiled module. */
+export async function load(source) {
+  let module;
+  if (source instanceof WebAssembly.Module) {
+    module = source;
+  } else if (source instanceof ArrayBuffer || ArrayBuffer.isView(source)) {
+    module = await WebAssembly.compile(source);
+  } else {
+    const response = source instanceof Response ? source : await fetch(source);
+    if (!response.ok) throw new Error(`cannot load ${response.url}: HTTP ${response.status}`);
+    const streaming = response.headers.get("content-type")?.startsWith("application/wasm");
+    module = streaming
+      ? await WebAssembly.compileStreaming(response)
+      : await WebAssembly.compile(await response.arrayBuffer());
+  }
+  return new Chronograph(await WebAssembly.instantiate(module, {}));
+}

@@ -1,0 +1,951 @@
+//! End-to-end tests of the protocol through [`Session::handle`].
+
+use std::sync::Arc;
+
+use chronograph_core::algorithms as alg;
+use chronograph_core::{Graph, Snapshot, Value};
+
+use crate::Session;
+use crate::json::{Json, parse};
+use crate::library::{NAMES, ToJson};
+
+/// Sends `request` and returns the `ok` value, failing on an error response.
+fn ok(s: &mut Session, request: &str) -> Json {
+    let reply = parse(&s.handle(request)).expect("responses are valid JSON");
+    match (reply.get("ok"), reply.get("error")) {
+        (Some(v), None) => v.clone(),
+        _ => panic!("{request} failed: {}", reply.to_text()),
+    }
+}
+
+/// Sends `request` and returns the `error` object, failing on success.
+fn err(s: &mut Session, request: &str) -> Json {
+    let reply = parse(&s.handle(request)).expect("responses are valid JSON");
+    match reply.get("error") {
+        Some(e) => e.clone(),
+        None => panic!("{request} unexpectedly succeeded: {}", reply.to_text()),
+    }
+}
+
+fn name(e: &Json) -> &str {
+    match e.at("name") {
+        Json::Str(n) => n,
+        other => panic!("bad error name {other:?}"),
+    }
+}
+
+fn int(j: &Json) -> i128 {
+    match j {
+        Json::Int(i) => *i,
+        other => panic!("expected an integer, got {}", other.to_text()),
+    }
+}
+
+fn text(j: &Json) -> &str {
+    match j {
+        Json::Str(s) => s,
+        other => panic!("expected a string, got {}", other.to_text()),
+    }
+}
+
+fn handle(j: &Json) -> i128 {
+    int(j.at("snapshot"))
+}
+
+/// `j` with every object's entries sorted by key (attribute maps come back in key order).
+fn sorted(j: &Json) -> Json {
+    match j {
+        Json::Arr(items) => Json::Arr(items.iter().map(sorted).collect()),
+        Json::Obj(entries) => {
+            let mut entries: Vec<(String, Json)> = entries
+                .iter()
+                .map(|(k, v)| (k.clone(), sorted(v)))
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            Json::Obj(entries)
+        }
+        other => other.clone(),
+    }
+}
+
+fn edits(nodes: &[&str], edges: &[(&str, &str, u64)]) -> String {
+    let mut items: Vec<String> = nodes
+        .iter()
+        .map(|n| format!(r#"{{"op":"add_node","id":"{n}"}}"#))
+        .collect();
+    items.extend(edges.iter().enumerate().map(|(i, (u, v, w))| {
+        format!(
+            r#"{{"op":"add_edge","u":"{u}","v":"{v}","weight":{w},"attrs":{{"cost":{}.5,"time":{i},"duration":1}}}}"#,
+            w
+        )
+    }));
+    format!("[{}]", items.join(","))
+}
+
+const NODES: [&str; 6] = ["a", "b", "c", "d", "e", "f"];
+const EDGES: [(&str, &str, u64); 7] = [
+    ("a", "b", 1),
+    ("b", "c", 2),
+    ("a", "c", 2),
+    ("c", "d", 1),
+    ("d", "e", 3),
+    ("e", "f", 1),
+    ("d", "f", 1),
+];
+const DAG: [(&str, &str, u64); 6] = [
+    ("a", "b", 1),
+    ("a", "c", 2),
+    ("b", "d", 1),
+    ("c", "d", 1),
+    ("d", "e", 2),
+    ("e", "f", 1),
+];
+
+fn create(s: &mut Session, directed: bool, edges: &[(&str, &str, u64)]) -> i128 {
+    let request = format!(
+        r#"{{"op":"create","directed":{directed},"message":"base","edits":{}}}"#,
+        edits(&NODES, edges)
+    );
+    handle(&ok(s, &request))
+}
+
+/// The same graph built directly with the core library.
+fn core_graph(directed: bool, edges: &[(&str, &str, u64)]) -> Snapshot {
+    let mut g = Graph::new(directed);
+    g.add_nodes(NODES).unwrap();
+    for (i, (u, v, w)) in edges.iter().enumerate() {
+        let attrs = [
+            ("cost", Value::Float(*w as f64 + 0.5)),
+            ("time", Value::Int(i as i64)),
+            ("duration", Value::Int(1)),
+        ];
+        g.add_edge_with_attrs(u, v, *w, attrs).unwrap();
+    }
+    g.commit("base")
+}
+
+#[test]
+fn versions_branch_diff_and_merge() {
+    let mut s = Session::new();
+    let base = create(&mut s, false, &EDGES);
+    let left = ok(
+        &mut s,
+        &format!(
+            r#"{{"op":"commit","parent":{base},"message":"left","timestamp":10,
+               "edits":[{{"op":"set_weight","u":"a","v":"b","weight":5}},
+                        {{"op":"add_node","id":"g","attrs":{{"kind":"depot"}}}}]}}"#
+        ),
+    );
+    assert_eq!(
+        text(left.at("parent")),
+        text(ok(&mut s, &format!(r#"{{"op":"info","snapshot":{base}}}"#)).at("version"))
+    );
+    assert_eq!(int(left.at("depth")), 1);
+    assert_eq!(int(left.at("timestamp")), 10);
+    let right = ok(
+        &mut s,
+        &format!(
+            r#"{{"op":"commit","parent":{base},"message":"right",
+               "edits":[{{"op":"remove_edge","u":"e","v":"f"}}]}}"#
+        ),
+    );
+    let (l, r) = (handle(&left), handle(&right));
+    let d = ok(
+        &mut s,
+        &format!(r#"{{"op":"diff","old":{base},"new":{l}}}"#),
+    );
+    assert_eq!(d.at("added_nodes").to_text(), r#"["g"]"#);
+    assert_eq!(d.at("weight_changes").to_text(), r#"[["a","b",1,5]]"#);
+    assert_eq!(
+        d.at("node_attr_changes").to_text(),
+        r#"[["g","kind",null,"depot"]]"#
+    );
+    let merged = ok(
+        &mut s,
+        &format!(r#"{{"op":"merge","ours":{l},"theirs":{r},"message":"both"}}"#),
+    );
+    assert_eq!(int(merged.at("nodes")), 7);
+    assert_eq!(int(merged.at("edges")), 6);
+    let m = handle(&merged);
+    let history = ok(&mut s, &format!(r#"{{"op":"history","snapshot":{m}}}"#));
+    let messages: Vec<&str> = match &history {
+        Json::Arr(items) => items.iter().map(|e| text(e.at("message"))).collect(),
+        _ => panic!(),
+    };
+    assert_eq!(messages, ["base", "left", "both"]);
+    let ancestor = ok(
+        &mut s,
+        &format!(r#"{{"op":"common_ancestor","a":{l},"b":{r}}}"#),
+    );
+    let base_version = ok(&mut s, &format!(r#"{{"op":"info","snapshot":{base}}}"#));
+    assert_eq!(ancestor, *base_version.at("version"));
+    let back = ok(
+        &mut s,
+        &format!(
+            r#"{{"op":"ancestor","snapshot":{m},"version":{}}}"#,
+            base_version.at("version").to_text()
+        ),
+    );
+    assert_eq!(back.at("digest"), base_version.at("digest"));
+    assert_eq!(
+        ok(
+            &mut s,
+            &format!(r#"{{"op":"as_of","snapshot":{l},"time":9}}"#)
+        )
+        .at("version"),
+        base_version.at("version")
+    );
+    assert_eq!(
+        ok(&mut s, &format!(r#"{{"op":"parent","snapshot":{base}}}"#)),
+        Json::Null
+    );
+    let events = ok(
+        &mut s,
+        &format!(r#"{{"op":"edge_history","snapshot":{l},"u":"b","v":"a"}}"#),
+    );
+    assert_eq!(
+        events.to_text().matches("\"before\"").count(),
+        2,
+        "added by the root, then reweighted: {}",
+        events.to_text()
+    );
+    assert_eq!(
+        ok(
+            &mut s,
+            &format!(r#"{{"op":"is_ancestor","a":{base},"b":{m}}}"#)
+        ),
+        Json::Bool(true)
+    );
+}
+
+#[test]
+fn conflicts_are_reported_and_nothing_is_registered() {
+    let mut s = Session::new();
+    let base = create(&mut s, true, &DAG);
+    let commit = |s: &mut Session, w: u64| {
+        handle(&ok(
+            s,
+            &format!(
+                r#"{{"op":"commit","parent":{base},"edits":[{{"op":"set_weight","u":"a","v":"b","weight":{w}}}]}}"#
+            ),
+        ))
+    };
+    let (x, y) = (commit(&mut s, 7), commit(&mut s, 8));
+    let before = s.live_handles();
+    let e = err(
+        &mut s,
+        &format!(r#"{{"op":"merge","ours":{x},"theirs":{y}}}"#),
+    );
+    assert_eq!(name(&e), "MergeConflictError");
+    let conflict = match e.at("conflicts") {
+        Json::Arr(items) => items[0].clone(),
+        _ => panic!(),
+    };
+    assert_eq!(text(conflict.at("kind")), "edge");
+    assert_eq!(conflict.at("edge").to_text(), r#"["a","b"]"#);
+    assert_eq!(
+        [
+            conflict.at("base"),
+            conflict.at("ours"),
+            conflict.at("theirs")
+        ]
+        .map(int),
+        [1, 7, 8]
+    );
+    assert_eq!(s.live_handles(), before);
+    let e = err(
+        &mut s,
+        &format!(r#"{{"op":"rebase","snapshot":{y},"onto":{x}}}"#),
+    );
+    assert_eq!(name(&e), "ReplayConflictError");
+}
+
+#[test]
+fn edits_apply_all_or_nothing() {
+    let mut s = Session::new();
+    let base = create(&mut s, false, &EDGES);
+    let before = s.live_handles();
+    let e = err(
+        &mut s,
+        &format!(
+            r#"{{"op":"commit","parent":{base},"edits":[
+                {{"op":"add_node","id":"x"}},
+                {{"op":"add_edge","u":"x","v":"a","weight":1}},
+                {{"op":"add_edge","u":"x","v":"missing","weight":1}}]}}"#
+        ),
+    );
+    assert_eq!(name(&e), "NodeNotFoundError");
+    assert_eq!(int(e.at("index")), 2);
+    assert_eq!(text(e.at("node")), "missing");
+    assert_eq!(text(e.at("kind")), "NotFound");
+    assert_eq!(s.live_handles(), before);
+    let content = ok(&mut s, &format!(r#"{{"op":"content","snapshot":{base}}}"#));
+    assert!(!content.to_text().contains(r#""x""#));
+}
+
+#[test]
+fn weights_stay_exact_unsigned_integers() {
+    let mut s = Session::new();
+    let created = ok(
+        &mut s,
+        r#"{"op":"create","edits":[{"op":"add_node","id":"a"},{"op":"add_node","id":"b"},
+            {"op":"add_edge","u":"a","v":"b","weight":18446744073709551615}]}"#,
+    );
+    let h = handle(&created);
+    let content = ok(&mut s, &format!(r#"{{"op":"content","snapshot":{h}}}"#));
+    assert!(
+        content
+            .to_text()
+            .contains(r#""weight":{"$int":"18446744073709551615"}"#),
+        "{}",
+        content.to_text()
+    );
+    for bad in [
+        "-1",
+        "18446744073709551616",
+        "3.0",
+        "true",
+        r#""3""#,
+        r#"{"$int":"-1"}"#,
+        r#"{"$int":"18446744073709551616"}"#,
+    ] {
+        let request = format!(
+            r#"{{"op":"commit","parent":{h},"edits":[{{"op":"set_weight","u":"a","v":"b","weight":{bad}}}]}}"#
+        );
+        let e = err(&mut s, &request);
+        assert_eq!(name(&e), "RequestError", "{bad}: {}", e.to_text());
+    }
+    let tagged = format!(
+        r#"{{"op":"commit","parent":{h},"edits":[{{"op":"set_weight","u":"a","v":"b","weight":{{"$int":"9007199254740993"}}}}]}}"#
+    );
+    let h2 = handle(&ok(&mut s, &tagged));
+    let w = ok(
+        &mut s,
+        &format!(
+            r#"{{"op":"query","snapshot":{h2},"query":"MATCH (a)-[r]->(b) RETURN weight(r) AS w"}}"#
+        ),
+    );
+    assert_eq!(w.at("rows").to_text(), r#"[[{"$int":"9007199254740993"}]]"#);
+}
+
+#[test]
+fn attribute_values_and_query_parameters_round_trip() {
+    let mut s = Session::new();
+    let value = r#"{"big":{"$int":"-9223372036854775808"},"nan":{"$float":"NaN"},"neg":{"$float":"-inf"},
+                    "esc":{"$map":{"$int":"not a tag"}},"list":[1,2.5,null,"x",true],"f":1.0}"#;
+    let h = handle(&ok(
+        &mut s,
+        &format!(
+            r#"{{"op":"create","edits":[{{"op":"add_node","id":"n","attrs":{{"v":{value}}}}}]}}"#
+        ),
+    ));
+    let content = ok(&mut s, &format!(r#"{{"op":"content","snapshot":{h}}}"#));
+    let attrs = match content.at("nodes") {
+        Json::Arr(nodes) => nodes[0].at("attrs").at("v").clone(),
+        _ => panic!(),
+    };
+    assert_eq!(attrs, sorted(&parse(value).unwrap()));
+    let rows = ok(
+        &mut s,
+        &format!(
+            r#"{{"op":"query","snapshot":{h},"query":"MATCH (n) WHERE n.v.f = $f RETURN n.v.big AS big, id(n) AS id","params":{{"f":1.0}}}}"#
+        ),
+    );
+    assert_eq!(rows.at("columns").to_text(), r#"["big","id"]"#);
+    assert_eq!(
+        rows.at("rows").to_text(),
+        r#"[[{"$int":"-9223372036854775808"},"n"]]"#
+    );
+    // `null` means "absent" in requests, so a null attribute value is a missing field ...
+    let e = err(
+        &mut s,
+        &format!(
+            r#"{{"op":"commit","parent":{h},"edits":[{{"op":"set_node_attr","id":"n","key":"k","value":null}}]}}"#
+        ),
+    );
+    assert!(
+        text(e.at("message")).contains("missing field"),
+        "{}",
+        e.to_text()
+    );
+    // ... and inside an attribute object the core rejects it (null only nests in lists/maps).
+    let e = err(
+        &mut s,
+        &format!(
+            r#"{{"op":"commit","parent":{h},"edits":[{{"op":"add_node","id":"m","attrs":{{"k":null}}}}]}}"#
+        ),
+    );
+    assert_eq!(name(&e), "InvalidValueError", "{}", e.to_text());
+}
+
+#[test]
+fn query_syntax_errors_report_utf16_offsets() {
+    let mut s = Session::new();
+    let h = create(&mut s, true, &DAG);
+    let query = "MATCH (n) WHERE n.name = '😀é' RETURN n +";
+    let snapshot = core_graph(true, &DAG);
+    let byte = match chronograph_core::query(&snapshot, query, &Default::default()) {
+        Err(chronograph_core::Error::QuerySyntax { position, .. }) => position,
+        other => panic!("expected a syntax error, got {other:?}"),
+    };
+    let request = format!(
+        r#"{{"op":"query","snapshot":{h},"query":{}}}"#,
+        Json::Str(query.into()).to_text()
+    );
+    let e = err(&mut s, &request);
+    assert_eq!(name(&e), "QuerySyntaxError");
+    let utf16 = query[..byte].encode_utf16().count();
+    assert_eq!(int(e.at("position")) as usize, utf16);
+    assert_ne!(
+        utf16, byte,
+        "the test query must contain non-ASCII text before the error"
+    );
+}
+
+#[test]
+fn bytes_round_trip_and_corruption_is_detected() {
+    let mut s = Session::new();
+    let h = create(&mut s, false, &EDGES);
+    let data = ok(&mut s, &format!(r#"{{"op":"to_bytes","snapshot":{h}}}"#));
+    let encoded = text(data.at("data")).to_string();
+    let loaded = ok(
+        &mut s,
+        &format!(r#"{{"op":"from_bytes","data":"{encoded}"}}"#),
+    );
+    let original = ok(&mut s, &format!(r#"{{"op":"info","snapshot":{h}}}"#));
+    assert_eq!(loaded.at("digest"), original.at("digest"));
+    let mut corrupt = encoded.into_bytes();
+    let middle = corrupt.len() / 2;
+    corrupt[middle] = if corrupt[middle] == b'A' { b'B' } else { b'A' };
+    let corrupt = String::from_utf8(corrupt).unwrap();
+    let e = err(
+        &mut s,
+        &format!(r#"{{"op":"from_bytes","data":"{corrupt}"}}"#),
+    );
+    assert_eq!(name(&e), "SnapshotFormatError");
+    let e = err(&mut s, r#"{"op":"from_bytes","data":"not base64"}"#);
+    assert_eq!(name(&e), "RequestError");
+}
+
+#[test]
+fn multigraphs_keep_parallel_edges() {
+    let mut s = Session::new();
+    let h = handle(&ok(
+        &mut s,
+        r#"{"op":"create","multigraph":true,"edits":[
+            {"op":"add_node","id":"a"},{"op":"add_node","id":"b"},
+            {"op":"add_parallel_edge","u":"a","v":"b","key":"bus","weight":7,"attrs":{"line":"9"}},
+            {"op":"add_parallel_edge","u":"a","v":"b","key":"train","weight":3}]}"#,
+    ));
+    let content = ok(&mut s, &format!(r#"{{"op":"content","snapshot":{h}}}"#));
+    assert_eq!(content.at("multigraph"), &Json::Bool(true));
+    let parallel = content.at("parallel").to_text();
+    assert!(
+        parallel.contains(r#""key":"bus","weight":7,"attrs":{"line":"9"}"#),
+        "{parallel}"
+    );
+    assert_eq!(
+        ok(
+            &mut s,
+            &format!(
+                r#"{{"op":"run","snapshot":{h},"algorithm":"shortest_path_length","args":{{"source":"a","target":"b"}}}}"#
+            )
+        ),
+        Json::Int(3),
+        "the projected edge has the cheapest parallel weight"
+    );
+    let e = err(
+        &mut s,
+        &format!(
+            r#"{{"op":"commit","parent":{h},"edits":[{{"op":"set_weight","u":"a","v":"b","weight":1}}]}}"#
+        ),
+    );
+    assert_eq!(name(&e), "GraphKindError");
+    let e = err(
+        &mut s,
+        &format!(
+            r#"{{"op":"commit","parent":{h},"edits":[{{"op":"remove_parallel_edge","u":"a","v":"b","key":"car"}}]}}"#
+        ),
+    );
+    assert_eq!(name(&e), "ParallelEdgeNotFoundError");
+    assert_eq!(text(e.at("key")), "car");
+}
+
+#[test]
+fn history_rewrites_work_through_the_protocol() {
+    let mut s = Session::new();
+    let base = create(&mut s, true, &DAG);
+    let commit = |s: &mut Session, parent: i128, edits: &str, message: &str| {
+        handle(&ok(
+            s,
+            &format!(
+                r#"{{"op":"commit","parent":{parent},"message":"{message}","edits":{edits}}}"#
+            ),
+        ))
+    };
+    let fix = commit(
+        &mut s,
+        base,
+        r#"[{"op":"add_edge","u":"f","v":"a","weight":9}]"#,
+        "fix",
+    );
+    let feature = commit(&mut s, base, r#"[{"op":"add_node","id":"g"}]"#, "feature");
+    let moved = ok(
+        &mut s,
+        &format!(r#"{{"op":"rebase","snapshot":{feature},"onto":{fix}}}"#),
+    );
+    assert_eq!(text(moved.at("message")), "feature");
+    assert_eq!(int(moved.at("nodes")), 7);
+    assert_eq!(int(moved.at("edges")), 7);
+    let fix_version = ok(&mut s, &format!(r#"{{"op":"info","snapshot":{fix}}}"#));
+    let reverted = ok(
+        &mut s,
+        &format!(
+            r#"{{"op":"revert","snapshot":{},"version":{}}}"#,
+            handle(&moved),
+            fix_version.at("version").to_text()
+        ),
+    );
+    assert_eq!(int(reverted.at("edges")), 6);
+    assert_eq!(int(reverted.at("nodes")), 7);
+    let patch = ok(
+        &mut s,
+        &format!(r#"{{"op":"diff","old":{base},"new":{feature}}}"#),
+    );
+    let applied = ok(
+        &mut s,
+        &format!(
+            r#"{{"op":"apply_diff","snapshot":{fix},"diff":{},"message":"cherry-pick"}}"#,
+            patch.to_text()
+        ),
+    );
+    assert_eq!(int(applied.at("nodes")), 7);
+    let base_version = ok(&mut s, &format!(r#"{{"op":"info","snapshot":{base}}}"#))
+        .at("version")
+        .to_text();
+    let amended = ok(
+        &mut s,
+        &format!(
+            r#"{{"op":"amend","snapshot":{feature},"version":{base_version},"diff":{{"added_nodes":["z"]}}}}"#
+        ),
+    );
+    assert_eq!(int(amended.at("nodes")), 8);
+}
+
+#[test]
+fn malformed_requests_are_rejected_without_side_effects() {
+    let mut s = Session::new();
+    let h = create(&mut s, true, &DAG);
+    for (request, expected) in [
+        ("", "RequestError"),
+        ("[]", "RequestError"),
+        (r#"{"op":"nope"}"#, "RequestError"),
+        (r#"{"op":"info"}"#, "HandleError"),
+        (r#"{"op":"info","snapshot":999}"#, "HandleError"),
+        (r#"{"op":"info","snapshot":"1"}"#, "HandleError"),
+        (r#"{"op":"create","directed":1}"#, "RequestError"),
+        (r#"{"op":"create","colour":"red"}"#, "RequestError"),
+        (
+            r#"{"op":"create","edits":[{"op":"add_node","id":"a","weight":1}]}"#,
+            "RequestError",
+        ),
+        (
+            r#"{"op":"create","edits":[{"op":"paint"}]}"#,
+            "RequestError",
+        ),
+        (r#"{"op":"create","edits":{}}"#, "RequestError"),
+        (
+            r#"{"op":"create","edits":[{"op":"add_node","id":""}]}"#,
+            "InvalidNodeIdError",
+        ),
+        (
+            r#"{"op":"index","snapshot":1,"kind":"pagerank","policy":"dynamic"}"#,
+            "RequestError",
+        ),
+        (
+            r#"{"op":"ancestor","snapshot":1,"version":"x"}"#,
+            "InvalidValueError",
+        ),
+    ] {
+        let before = s.live_handles();
+        let e = err(&mut s, request);
+        assert_eq!(name(&e), expected, "{request}: {}", e.to_text());
+        assert_eq!(s.live_handles(), before, "{request}");
+    }
+    let e = err(
+        &mut s,
+        &format!(r#"{{"op":"run","snapshot":{h},"algorithm":"pagerank","args":{{"dampng":0.5}}}}"#),
+    );
+    assert!(text(e.at("message")).contains("dampng"));
+    // Every truncation of a valid request is answered with a well-formed error.
+    let request = format!(
+        r#"{{"op":"commit","parent":{h},"message":"é😀","edits":[{{"op":"add_node","id":"\u00e9"}}]}}"#
+    );
+    for (cut, _) in request.char_indices().skip(1) {
+        let reply = parse(&s.handle(&request[..cut])).unwrap();
+        assert!(reply.get("error").is_some(), "{}", &request[..cut]);
+    }
+}
+
+#[test]
+fn releasing_handles_frees_them() {
+    let mut s = Session::new();
+    let h = create(&mut s, true, &DAG);
+    let i = int(ok(
+        &mut s,
+        &format!(r#"{{"op":"index","snapshot":{h},"kind":"components","weak":true}}"#),
+    )
+    .at("index"));
+    assert_eq!(s.live_handles(), (1, 1));
+    let released = ok(
+        &mut s,
+        &format!(r#"{{"op":"release","snapshots":[{h},12345],"indexes":[{i}]}}"#),
+    );
+    assert_eq!(int(released.at("released")), 2);
+    assert_eq!(s.live_handles(), (0, 0));
+    let e = err(&mut s, &format!(r#"{{"op":"info","snapshot":{h}}}"#));
+    assert_eq!(name(&e), "HandleError");
+    let next = create(&mut s, true, &DAG);
+    assert!(next > i, "handles are never reused");
+}
+
+#[test]
+fn incremental_indexes_follow_versions() {
+    let mut s = Session::new();
+    let base = create(&mut s, true, &DAG);
+    let paths = ok(
+        &mut s,
+        &format!(r#"{{"op":"index","snapshot":{base},"kind":"shortest_paths","source":"a"}}"#),
+    );
+    assert_eq!(text(paths.at("mode")), "build");
+    let p = int(paths.at("index"));
+    let next = handle(&ok(
+        &mut s,
+        &format!(
+            r#"{{"op":"commit","parent":{base},"edits":[{{"op":"add_edge","u":"a","v":"e","weight":1}}]}}"#
+        ),
+    ));
+    let moved = ok(
+        &mut s,
+        &format!(r#"{{"op":"index_at","index":{p},"snapshot":{next}}}"#),
+    );
+    assert_eq!(text(moved.at("mode")), "incremental");
+    let m = int(moved.at("index"));
+    let read = ok(
+        &mut s,
+        &format!(r#"{{"op":"index_read","index":{m},"node":"f"}}"#),
+    );
+    assert_eq!(int(read.at("distance")), 2);
+    assert_eq!(read.at("path").to_text(), r#"["a","e","f"]"#);
+    let all = ok(&mut s, &format!(r#"{{"op":"index_read","index":{p}}}"#));
+    assert_eq!(
+        all.at("distances").to_text(),
+        r#"[["a",0],["b",1],["c",2],["d",2],["e",4],["f",5]]"#
+    );
+    let pr = ok(
+        &mut s,
+        &format!(r#"{{"op":"index","snapshot":{base},"kind":"pagerank","tolerance":1e-9}}"#),
+    );
+    let moved = ok(
+        &mut s,
+        &format!(
+            r#"{{"op":"index_at","index":{},"snapshot":{next}}}"#,
+            int(pr.at("index"))
+        ),
+    );
+    let scores = ok(
+        &mut s,
+        &format!(
+            r#"{{"op":"index_read","index":{}}}"#,
+            int(moved.at("index"))
+        ),
+    );
+    let exact = chronograph_core::pagerank(
+        &{
+            let mut g = core_graph(true, &DAG).branch();
+            g.add_edge("a", "e", 1).unwrap();
+            g.commit("next")
+        },
+        chronograph_core::PageRankOptions::default().with_tolerance(0.0),
+    )
+    .unwrap();
+    let Json::Arr(pairs) = scores.at("scores") else {
+        panic!()
+    };
+    let bound = match scores.at("error_bound") {
+        Json::Float(x) => *x,
+        other => panic!("{other:?}"),
+    };
+    let total: f64 = pairs
+        .iter()
+        .zip(exact.scores())
+        .map(|(p, (_, x))| match p {
+            Json::Arr(pair) => match pair[1] {
+                Json::Float(y) => (y - x).abs(),
+                _ => panic!(),
+            },
+            _ => panic!(),
+        })
+        .sum();
+    assert!(
+        total <= bound + 1e-12,
+        "L1 error {total} exceeds the bound {bound}"
+    );
+}
+
+/// Arguments for running every algorithm: `(name, directed graph?, args)`.
+fn algorithm_cases(other: i128) -> Vec<(&'static str, bool, String)> {
+    let dag = [
+        "in_degree_centrality",
+        "out_degree_centrality",
+        "weakly_connected_components",
+        "is_weakly_connected",
+        "strongly_connected_components",
+        "number_strongly_connected_components",
+        "is_strongly_connected",
+        "dominator_tree",
+        "descendants",
+        "ancestors",
+        "is_directed_acyclic_graph",
+        "topological_sort",
+        "topological_generations",
+        "dag_longest_path",
+        "dag_longest_path_length",
+        "minimum_spanning_arborescence",
+        "overall_reciprocity",
+        "triadic_census",
+        "transitive_closure",
+        "transitive_reduction",
+        "reverse",
+        "earliest_arrival_times",
+        "earliest_arrival_path",
+        "shortest_temporal_distances",
+        "maximum_flow",
+        "maximum_flow_value",
+        "minimum_cut",
+        "hits",
+    ];
+    let args = |name: &str| -> String {
+        match name {
+            "dominator_tree" => r#"{"root":"a"}"#.into(),
+            "descendants" | "ancestors" => r#"{"node":"d"}"#.into(),
+            "k_clique_communities" | "k_truss" => r#"{"k":3}"#.into(),
+            "modularity" => r#"{"communities":[["a","b","c"],["d","e","f"]]}"#.into(),
+            "shortest_path"
+            | "shortest_path_length"
+            | "all_shortest_paths"
+            | "bidirectional_dijkstra"
+            | "has_path" => r#"{"source":"a","target":"f"}"#.into(),
+            "k_shortest_paths" => r#"{"source":"a","target":"f","k":2}"#.into(),
+            "dijkstra_path" | "dijkstra_path_length" | "bellman_ford_path" => {
+                r#"{"source":"a","target":"f","weight":"cost"}"#.into()
+            }
+            "negative_edge_cycle" | "minimum_spanning_edges" | "maximum_spanning_edges" => {
+                r#"{"weight":"cost"}"#.into()
+            }
+            "single_source_shortest_path_length" | "bfs" | "dfs" | "bfs_edges" => {
+                r#"{"source":"a"}"#.into()
+            }
+            "voronoi_cells" => r#"{"centers":["a","f"]}"#.into(),
+            "bfs_layers" => r#"{"sources":["a"]}"#.into(),
+            "random_walks" => r#"{"walk_length":3,"seed":7}"#.into(),
+            "maximum_flow" | "maximum_flow_value" | "minimum_cut" => {
+                r#"{"source":"a","sink":"f"}"#.into()
+            }
+            "steiner_tree" => r#"{"terminals":["a","e","f"]}"#.into(),
+            "common_neighbors" => r#"{"u":"a","v":"b"}"#.into(),
+            "jaccard_coefficient" => r#"{"pairs":[["a","d"],["b","c"]]}"#.into(),
+            "is_isomorphic" => format!(r#"{{"other":{other}}}"#),
+            "earliest_arrival_times" => r#"{"source":"a","start":0}"#.into(),
+            "earliest_arrival_path" => r#"{"source":"a","target":"f","start":0}"#.into(),
+            "shortest_temporal_distances" => r#"{"source":"a","start":0}"#.into(),
+            "subgraph" => r#"{"nodes":["a","b","c"]}"#.into(),
+            "ego_graph" => r#"{"n":"c","radius":1}"#.into(),
+            "personalized_pagerank" => r#"{"personalization":{"a":1}}"#.into(),
+            "kernighan_lin_bisection" => r#"{"side":["a","b","c"]}"#.into(),
+            "shell_layout" => r#"{"nlist":[["a"],["b","c","d","e","f"]]}"#.into(),
+            "weisfeiler_lehman_graph_hash" => {
+                r#"{"node_labels":{"a":"x","b":"y","c":"x","d":"y","e":"x","f":"y"}}"#.into()
+            }
+            _ => "{}".into(),
+        }
+    };
+    NAMES
+        .iter()
+        .map(|&n| (n, dag.contains(&n), args(n)))
+        .collect()
+}
+
+#[test]
+fn every_listed_algorithm_runs_with_documented_arguments() {
+    let mut s = Session::new();
+    let u = create(&mut s, false, &EDGES);
+    let d = create(&mut s, true, &DAG);
+    // Errors a valid call may legitimately raise on these small graphs.
+    let allowed = |algorithm: &str| -> &'static [&'static str] {
+        match algorithm {
+            "is_eulerian" | "eulerian_circuit" | "eulerian_path" => &["InvalidValueError"],
+            "hamiltonian_path" | "number_of_spanning_trees" | "christofides" | "greedy_tsp" => {
+                &["InvalidValueError"]
+            }
+            _ => &[],
+        }
+    };
+    for (algorithm, directed, args) in algorithm_cases(u) {
+        let h = if directed { d } else { u };
+        let request =
+            format!(r#"{{"op":"run","snapshot":{h},"algorithm":"{algorithm}","args":{args}}}"#);
+        let reply = parse(&s.handle(&request)).unwrap();
+        if let Some(e) = reply.get("error") {
+            assert!(
+                allowed(algorithm).contains(&name(e)),
+                "{algorithm} failed: {}",
+                e.to_text()
+            );
+        }
+    }
+    let e = err(
+        &mut s,
+        &format!(r#"{{"op":"run","snapshot":{u},"algorithm":"no_such_thing"}}"#),
+    );
+    assert!(text(e.at("message")).contains("unknown algorithm"));
+}
+
+#[test]
+fn algorithm_results_match_the_core_library_with_python_defaults() {
+    let mut s = Session::new();
+    let h = create(&mut s, false, &EDGES);
+    let snapshot = core_graph(false, &EDGES);
+    let run = |s: &mut Session, algorithm: &str, args: &str| {
+        ok(
+            s,
+            &format!(r#"{{"op":"run","snapshot":{h},"algorithm":"{algorithm}","args":{args}}}"#),
+        )
+    };
+    assert_eq!(
+        run(&mut s, "betweenness_centrality", "{}"),
+        alg::betweenness_centrality(&snapshot, true, true, false).to_json()
+    );
+    assert_eq!(
+        run(&mut s, "closeness_centrality", "{}"),
+        alg::closeness_centrality(&snapshot, true, true).to_json()
+    );
+    assert_eq!(
+        run(&mut s, "louvain_communities", r#"{"seed":3}"#),
+        alg::louvain_communities(&snapshot, 1.0, 1e-7, 3, false)
+            .unwrap()
+            .to_json()
+    );
+    assert_eq!(
+        run(&mut s, "spring_layout", "{}"),
+        alg::spring_layout(&snapshot, None, 50, 1e-4, false, 1.0, (0.0, 0.0), 0)
+            .unwrap()
+            .to_json()
+    );
+    assert_eq!(
+        run(
+            &mut s,
+            "dijkstra_path_length",
+            r#"{"source":"a","target":"f","weight":"cost"}"#
+        ),
+        Json::Float(2.5 + 1.5 + 1.5)
+    );
+    let pr = run(&mut s, "pagerank", "{}");
+    assert_eq!(
+        pr.at("scores"),
+        &chronograph_core::pagerank(&snapshot, Default::default())
+            .unwrap()
+            .scores()
+            .to_vec()
+            .to_json()
+    );
+    let ego = run(&mut s, "ego_graph", r#"{"n":"a"}"#);
+    assert_eq!(int(ego.at("nodes")), 3);
+    let sub: Arc<str> = Arc::from("a");
+    assert_eq!(
+        run(
+            &mut s,
+            "shortest_path",
+            r#"{"source":"a","target":"f","weighted":false}"#
+        )
+        .to_text(),
+        alg::shortest_path(&snapshot, &sub, "f", false)
+            .unwrap()
+            .to_json()
+            .to_text()
+    );
+}
+
+#[test]
+fn version_lists_every_algorithm_once() {
+    let mut s = Session::new();
+    let v = ok(&mut s, r#"{"op":"version"}"#);
+    assert_eq!(text(v.at("version")), chronograph_core::VERSION);
+    let Json::Arr(names) = v.at("algorithms") else {
+        panic!()
+    };
+    let mut listed: Vec<&str> = names.iter().map(text).collect();
+    assert_eq!(listed.len(), NAMES.len());
+    listed.sort_unstable();
+    listed.dedup();
+    assert_eq!(listed.len(), NAMES.len(), "duplicate algorithm names");
+}
+
+#[test]
+fn every_generator_builds_a_graph() {
+    let mut s = Session::new();
+    let args = |name: &str| -> &'static str {
+        match name {
+            "empty_graph" | "star_graph" | "path_graph" => r#"{"n":4}"#,
+            "complete_graph" => r#"{"n":4,"directed":true}"#,
+            "cycle_graph" | "wheel_graph" => r#"{"n":5}"#,
+            "complete_bipartite_graph" => r#"{"n1":2,"n2":3}"#,
+            "complete_multipartite_graph" => r#"{"sizes":[1,2,3]}"#,
+            "turan_graph" => r#"{"n":6,"r":2}"#,
+            "circulant_graph" => r#"{"n":6,"offsets":[1,2]}"#,
+            "grid_2d_graph" => r#"{"m":2,"n":3}"#,
+            "hypercube_graph" | "ladder_graph" | "circular_ladder_graph" | "binomial_tree" => {
+                r#"{"n":3}"#
+            }
+            "barbell_graph" => r#"{"m1":3,"m2":1}"#,
+            "lollipop_graph" => r#"{"m":3,"n":2}"#,
+            "balanced_tree" => r#"{"r":2,"h":2}"#,
+            "full_rary_tree" => r#"{"r":2,"n":7}"#,
+            "karate_club_graph" => r#"{"weighted":true}"#,
+            "caveman_graph" | "connected_caveman_graph" => r#"{"l":2,"k":3}"#,
+            "gnp_random_graph" => r#"{"n":10,"p":0.3,"seed":4}"#,
+            "gnm_random_graph" => r#"{"n":10,"m":15,"directed":true}"#,
+            "barabasi_albert_graph" => r#"{"n":10,"m":2}"#,
+            "powerlaw_cluster_graph" => r#"{"n":10,"m":2,"p":0.3}"#,
+            "watts_strogatz_graph" | "newman_watts_strogatz_graph" => r#"{"n":10,"k":4,"p":0.2}"#,
+            "random_regular_graph" => r#"{"d":3,"n":6}"#,
+            "stochastic_block_model" => r#"{"sizes":[3,3],"p":[[0.9,0.1],[0.1,0.9]]}"#,
+            "planted_partition_graph" => r#"{"l":2,"k":3,"p_in":0.9,"p_out":0.1}"#,
+            "random_geometric_graph" => r#"{"n":10,"radius":0.4}"#,
+            "random_tournament" => r#"{"n":5}"#,
+            "random_labeled_tree" => r#"{"n":6}"#,
+            "havel_hakimi_graph" => r#"{"degrees":[2,2,2]}"#,
+            _ => "{}",
+        }
+    };
+    for name in crate::library::GENERATORS {
+        let request = format!(
+            r#"{{"op":"generate","generator":"{name}","args":{}}}"#,
+            args(name)
+        );
+        let created = ok(&mut s, &request);
+        assert!(int(created.at("nodes")) > 0, "{name}");
+    }
+    let karate = ok(
+        &mut s,
+        r#"{"op":"generate","generator":"karate_club_graph"}"#,
+    );
+    assert_eq!((int(karate.at("nodes")), int(karate.at("edges"))), (34, 78));
+    let e = err(
+        &mut s,
+        r#"{"op":"generate","generator":"gnp_random_graph","args":{"n":5}}"#,
+    );
+    assert!(text(e.at("message")).contains("args.p"), "{}", e.to_text());
+    let e = err(&mut s, r#"{"op":"generate","generator":"moebius"}"#);
+    assert!(text(e.at("message")).contains("unknown generator"));
+}

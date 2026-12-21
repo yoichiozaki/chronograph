@@ -95,9 +95,10 @@ extension) followed by acceptance, and an external Cargo project that depends on
 | Queries | `tests/query.rs`, `tests/python/test_query.py` | single-edge filters with parameters, cycles under relationship uniqueness, variable-length trails, aggregation and multi-clause joins against brute force on random graphs; Cypher three-valued logic, arithmetic and functions; labels, types, ordering and paging; syntax errors with positions and runtime errors; NetworkX as the oracle in Python |
 | Multigraphs | `tests/multigraph.rs`, `tests/python/test_multigraph.py` | random parallel-edge edits vs a model (480 versions, round trips and digests), 300 random merges vs a per-key three-way model, refused single-edge edits, node-removal conflicts, history operations, forged encodings, the library on parallel edges; NetworkX `MultiGraph`/`MultiDiGraph` as the oracle in Python |
 | Repositories | `tests/repository.rs`, `tests/python/test_repository.py` | commit IDs equal for equal histories and distinct otherwise; store and load of random histories across handles; loaded branches merge; compare-and-swap refs; 6 threads × 15 concurrent publishes and 6 × 12 serializable increments with no lost update; 4 processes × 12 updates and transactions; every corrupted object detected; push, fetch, pull, clone and divergence; stale locks and timeouts |
+| WebAssembly | `crates/chronograph-wasm/src/{json,convert,tests}.rs`, `tests/wasm/smoke.mjs` | natively: a strict JSON reader (everything RFC 8259 rejects, duplicate keys, depth), exact values across the tagged forms, RFC 4648 base64 vectors, every operation end to end, atomic edit lists, rejected requests leave no handle, every truncation of a request answered with an error, all 162 algorithms with their documented arguments, results equal to direct core calls with the Python defaults, all 38 generators; on the real `wasm32` module under Node.js: the export protocol, memory growth inside a request, the single-threaded fallback of the parallel algorithms, `BigInt` weights, `-0`, NaN and tag-like keys round-tripping through the JavaScript wrapper, incremental indexes and errors |
 | Threads | `tests/threads.rs` | concurrent branches and queries, `Send + Sync` |
 | Properties | `tests/properties.rs` | proptest version trees vs model oracles (see below); quick subset in every run, 1,000 + 1,000 histories in `full` |
-| Controls | `tests/controls.rs` + `scripts/mutation_controls.py` | 32 deliberate mutants, each caught by a named test |
+| Controls | `tests/controls.rs`, `crates/chronograph-wasm/src/tests.rs` + `scripts/mutation_controls.py` | 35 deliberate mutants, each caught by a named test |
 | Stress | `tests/stress.rs` | 1,000,000-commit drop and 100,000-vertex chain traversals on 256 KiB stacks in child processes |
 | External algorithm | `crates/chronograph-ext-example/tests` | public extension API on branches and deletions; failing user algorithm |
 | Algorithm library | `tests/python/test_alg_*.py`, `crates/chronograph-core/src/algorithms/hashing.rs` (BLAKE2b vectors) | more than 300 static algorithms against NetworkX's pure-Python implementations (exact equality where NetworkX is deterministic: WL hashes, planar embeddings, Kuratowski subgraphs, Kernighan–Lin, label propagation, triadic census, PageRank, generators), brute force (orderings, colorings, subsets, permutations, Hamiltonian paths, treewidth, feedback arc sets, Tutte evaluations), exact rational elimination (resistance distances), an independent Jacobi eigen-solver and Taylor-series exponentials (spectra, communicability), the push algorithm's error bound and closed forms |
@@ -147,8 +148,8 @@ promoted as `regression_reduction_*` tests.
 ## Mutation controls
 
 `python scripts/mutation_controls.py` copies the sources to a temporary directory (the checkout is
-never modified), checks that the control tests pass there, then applies each mutant and requires its
-named test to fail:
+never modified), checks that the control tests and the WebAssembly protocol tests pass there, then
+applies each mutant and requires its named test to fail:
 
 | Mutant | Caught by |
 |---|---|
@@ -184,6 +185,9 @@ named test to fail:
 | variable-length patterns stop at their minimum length | `query_variable_length_reaches_the_maximum` |
 | the PageRank index ignores the uniform residual of a changed node count | `pagerank_index_tracks_node_additions` |
 | a local index looks one hop less around every change | `local_index_recomputes_the_whole_radius` |
+| the WebAssembly protocol accepts integral floats as weights | `tests::weights_stay_exact_unsigned_integers` (wasm) |
+| the WebAssembly protocol does not escape tag-like attribute maps | `tests::attribute_values_and_query_parameters_round_trip` (wasm) |
+| a WebAssembly commit keeps the edits before a failing one | `tests::edits_apply_all_or_nothing` (wasm) |
 
 It also runs the quick property campaign against one mutant and checks that the campaign fails and
 writes minimized reports, and that the promoted reductions fail on that mutant.

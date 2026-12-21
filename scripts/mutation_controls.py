@@ -31,6 +31,13 @@ class Mutation:
     old: str
     new: str
     test: str
+    # The test binary: a `--test` target of `package`, or "lib" for its unit tests.
+    package: str = "chronograph-core"
+    target: str = "controls"
+
+    def command(self) -> list[str]:
+        binary = ["--lib"] if self.target == "lib" else ["--test", self.target]
+        return ["cargo", "test", "--locked", "-p", self.package, *binary, "--", "--exact", self.test]
 
 
 SSSP = "crates/chronograph-core/src/sssp.rs"
@@ -48,6 +55,8 @@ REPO = "crates/chronograph-core/src/repo.rs"
 MULTI = "crates/chronograph-core/src/multi.rs"
 QUERY = "crates/chronograph-core/src/query/exec.rs"
 INCREMENTAL = "crates/chronograph-core/src/incremental.rs"
+WASM_CONVERT = "crates/chronograph-wasm/src/convert.rs"
+WASM_API = "crates/chronograph-wasm/src/api.rs"
 
 MUTATIONS = [
     Mutation(
@@ -290,6 +299,35 @@ MUTATIONS = [
         "    for _ in 1..radius {",
         "local_index_recomputes_the_whole_radius",
     ),
+    Mutation(
+        "the WebAssembly protocol accepts integral floats as weights",
+        WASM_CONVERT,
+        "        Json::Int(i) => Ok(*i),\n",
+        "        Json::Int(i) => Ok(*i),\n        Json::Float(x) => Ok(*x as i128),\n",
+        "tests::weights_stay_exact_unsigned_integers",
+        package="chronograph-wasm",
+        target="lib",
+    ),
+    Mutation(
+        "the WebAssembly protocol does not escape tag-like attribute maps",
+        WASM_CONVERT,
+        "    if tag(&entries).is_some() {",
+        "    if false && tag(&entries).is_some() {",
+        "tests::attribute_values_and_query_parameters_round_trip",
+        package="chronograph-wasm",
+        target="lib",
+    ),
+    Mutation(
+        "a WebAssembly commit keeps the edits before a failing one",
+        WASM_API,
+        '                let mut g = self.snapshot(a, "parent")?.branch();\n'
+        '                edit(&mut g, a.opt("edits"))?;',
+        '                let mut g = self.snapshot(a, "parent")?.branch();\n'
+        '                let _ = edit(&mut g, a.opt("edits"));',
+        "tests::edits_apply_all_or_nothing",
+        package="chronograph-wasm",
+        target="lib",
+    ),
 ]
 
 CAMPAIGN_MUTANT = 1  # skipped decrease propagation
@@ -326,6 +364,13 @@ def run_mutants(runner: verify.Runner, env: dict[str, str], tmp: Path) -> int:
         env=env,
         parse=verify.cargo_test_counts,
     )
+    base_wasm = runner.run(
+        "baseline: WebAssembly protocol tests pass on the unmodified copy",
+        ["cargo", "test", "--locked", "-p", "chronograph-wasm", "--lib"],
+        cwd=tmp,
+        env=env,
+        parse=verify.cargo_test_counts,
+    )
     results = []
     for i, m in enumerate(MUTATIONS):
         path = tmp / m.file
@@ -337,7 +382,7 @@ def run_mutants(runner: verify.Runner, env: dict[str, str], tmp: Path) -> int:
         try:
             step = runner.run(
                 f"mutant {i + 1}: {m.name} -> expect {m.test} to FAIL",
-                ["cargo", "test", "--locked", "-p", "chronograph-core", "--test", "controls", "--", "--exact", m.test],
+                m.command(),
                 cwd=tmp,
                 env=env,
                 mandatory=False,
@@ -381,6 +426,7 @@ def run_mutants(runner: verify.Runner, env: dict[str, str], tmp: Path) -> int:
             path.write_text(original, encoding="utf-8")
     runner.extra["mutations"] = results
     runner.extra["baseline"] = base.status
+    runner.extra["baseline_wasm"] = base_wasm.status
     return runner.finish()
 
 

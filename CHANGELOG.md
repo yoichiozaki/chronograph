@@ -102,7 +102,23 @@ lists the remaining limits and their reasons.
   to any version of the lineage and share their per-node storage between versions. Checked along
   random branching histories against recomputation and NetworkX; the
   `pagerank_updates` example reports update work against builds.
-- Five more mutation controls (24 in total) for the new features.
+- **WebAssembly and the browser Playground** ([docs/wasm.md](docs/wasm.md);
+  [decision 56](docs/decisions.md)): the `chronograph-wasm` crate compiles the core to
+  `wasm32-unknown-unknown` with no dependencies and no imports, behind one JSON request/response
+  protocol (Rust `Session::handle`; exports `cg_input`, `cg_call`, `cg_output`): create, commit,
+  merge, rebase, amend, revert, diff, history and time travel, queries, 162 library algorithms,
+  38 generators, incremental indexes moved with `index_at`, and the snapshot format in base64.
+  Values stay exact across JavaScript (`$int`, `$float` and `$map` tags; `BigInt` in the
+  wrapper), requests are validated strictly (unknown fields are errors), edit lists commit all or
+  nothing, and handles are never reused. `site/playground/chronograph.js` is a dependency-free
+  ES-module wrapper, and the **Playground** on the documentation site is a browser application
+  built on it: stage edits and commit, branch and merge on a commit graph, scrub through
+  history, diff overlays, queries, any algorithm with visualizations, a live incremental index
+  log, node and edge histories, and `.cgs` download and upload. Tested natively (protocol tests
+  in `cargo test`) and on the real module under Node.js (`tests/wasm/smoke.mjs`) in a new CI job;
+  the Pages workflow builds the module.
+- Sixteen more mutation controls (35 in total) for the new features, three of them in the
+  WebAssembly protocol.
 
 ### Changed
 

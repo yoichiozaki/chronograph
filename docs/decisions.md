@@ -5,8 +5,8 @@ Short record of reversible decisions and their tradeoffs. Newest last.
 1. **Names.** Python import name is `chronograph` (mandated). PyPI `chronograph` (1.0.1, 2021) and
    crates.io `chronograph` (0.1.2, 2025) belong to unrelated projects (checked 2026-12-20), so the
    local Python distribution is `chronograph-vg` and the crates are `chronograph-core`,
-   `chronograph-python`, `chronograph-bench` and `chronograph-ext-example` (all unpublished,
-   `publish = false`). The registry names were decided in 37.
+   `chronograph-python`, `chronograph-bench`, `chronograph-ext-example` and `chronograph-wasm`
+   (all unpublished, `publish = false`). The registry names were decided in 37.
 2. **Toolchain.** Rust pinned to 1.100.1 via `rust-toolchain.toml`. MSRV of `chronograph-core` is
    1.88 (let-chains); it was first declared as 1.85 and corrected before CI verified it. PyO3 0.30.1
    with `abi3-py311` produces one wheel per platform for GIL-enabled CPython 3.11 and later (see 27
@@ -333,3 +333,17 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     Monte-Carlo random-walk maintenance (randomized results) and incremental betweenness
     (exact incremental algorithms keep shortest-path data per source: at least quadratic memory).
 
+56. **WebAssembly through a JSON protocol, not generated bindings.** The browser build compiles
+    the unchanged core to `wasm32-unknown-unknown` in a separate crate (`chronograph-wasm`) with
+    no dependencies and no imports, and exposes one request/response protocol over three exports
+    instead of per-function bindings. One dispatcher keeps the surface (versions, queries, 162
+    algorithms, 38 generators, indexes, serialization) usable from any WebAssembly host, makes
+    every boundary check testable natively, and adds nothing to the supply chain or the
+    third-party notices. Exactness across JavaScript is explicit: integers beyond 2^53 − 1 and
+    non-finite floats travel as tagged values (`$int`, `$float`, escaped with `$map`), weights
+    must be integer literals, and requests with unknown fields are errors. Objects live behind
+    never-reused handles; an edit list builds a fresh workspace, so a failing edit commits
+    nothing. Threads fall back to the calling thread (the library already guarantees identical
+    results for any thread count). Rejected: `wasm-bindgen` (a dependency tree and generated JS
+    glue for a few hundred functions), exposing the mutable workspace object (atomicity would
+    depend on the host) and a WASI build (a file system for repositories, but no browser support).

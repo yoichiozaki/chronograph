@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Chronograph Playground — versioned graphs in your browser (WebAssembly)</title>
+  <meta name="description" content="Edit, branch, merge, diff, query and analyze versioned graphs in the browser with Chronograph compiled to WebAssembly.">
+  <link rel="stylesheet" href="../assets/style.css">
+  <link rel="stylesheet" href="playground.css">
+  <script type="module" src="playground.js"></script>
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="../index.html">Chronograph</a>
+  <nav><a href="../index.html">Overview</a><a href="../demo/index.html">Demo</a><a href="../demo/resilience/index.html">Resilience Lab</a><a href="../docs/wasm.html">WebAssembly API</a><a href="../docs/query.html">Query</a><a href="../docs/library.html">Library</a><a href="https://github.com/yoichiozaki/chronograph">GitHub</a></nav>
+</header>
+<main class="pg">
+  <section class="pg-intro">
+    <div>
+      <h1>Playground</h1>
+      <p>The real Chronograph engine, compiled to WebAssembly, running in this tab: nothing is sent to
+        a server. Edit a graph, commit versions, branch and merge, scrub through history, compare
+        versions, run graph queries and any of the library's algorithms, and watch an incremental
+        index follow your commits.</p>
+    </div>
+    <div class="pg-toolbar">
+      <label>Start from <select id="sample"></select></label>
+      <button id="load-sample" type="button">Load</button>
+      <button id="export" type="button" title="Download the viewed version in the binary snapshot format">Download .cgs</button>
+      <label class="file-button" title="Open a snapshot file written by any Chronograph binding">Open .cgs<input id="import" type="file" accept=".cgs,application/octet-stream"></label>
+      <span id="engine" class="pg-engine">loading engine…</span>
+    </div>
+  </section>
+
+  <div id="banner" class="pg-banner" hidden></div>
+
+  <section class="pg-layout">
+    <aside class="pg-panel pg-history" aria-label="Versions">
+      <header><h2>Versions</h2>
+        <div class="pg-branch">Branch <select id="branch" aria-label="Checked-out branch"></select></div>
+        <form id="form-branch" class="pg-branch">
+          <input name="name" placeholder="new branch name" aria-label="New branch name" required>
+          <button title="Create a branch at the viewed version and check it out">+ branch</button>
+        </form>
+      </header>
+      <div id="graph-log" class="pg-log"></div>
+      <div class="pg-scrub">
+        <label for="scrub">Time travel along <b id="scrub-branch">main</b></label>
+        <input id="scrub" type="range" min="0" max="0" value="0">
+        <div id="scrub-label" class="muted"></div>
+      </div>
+      <div class="pg-actions">
+        <div class="pg-branch"><select id="merge-from" aria-label="Branch to merge"></select>
+          <button id="merge" type="button" title="Three-way merge the selected branch into the checked-out branch">Merge in</button></div>
+        <button id="revert" type="button" title="Undo the viewed commit on the checked-out branch">Revert viewed</button>
+        <button id="compare" type="button" title="Show the structural diff between the viewed version and the branch head">Diff vs head</button>
+      </div>
+    </aside>
+
+    <section class="pg-canvas-wrap" aria-label="Graph">
+      <div class="pg-canvas-bar">
+        <span id="view-title" class="pg-view-title"></span>
+        <span class="pg-canvas-tools">
+          <label><input id="show-weights" type="checkbox" checked> weights</label>
+          <label><input id="show-labels" type="checkbox" checked> labels</label>
+          <button id="relayout" type="button" title="Recompute positions with the library's spring layout">Re-layout</button>
+          <button id="fit" type="button">Fit</button>
+          <button id="clear-highlight" type="button">Clear marks</button>
+        </span>
+      </div>
+      <svg id="canvas" class="pg-canvas" role="img" aria-label="Graph view"></svg>
+      <div id="legend" class="pg-legend"></div>
+      <p class="pg-hint muted">Click a node to inspect it, shift-click a second node to pick an edge, drag to move,
+        double-click empty space to stage a new node, scroll to zoom, drag the background to pan.</p>
+    </section>
+
+    <aside class="pg-panel pg-tools" aria-label="Tools">
+      <nav class="pg-tabs" role="tablist">
+        <button role="tab" data-tab="edit" class="active">Edit</button>
+        <button role="tab" data-tab="query">Query</button>
+        <button role="tab" data-tab="algorithms">Algorithms</button>
+        <button role="tab" data-tab="index">Live index</button>
+        <button role="tab" data-tab="inspect">Inspect</button>
+      </nav>
+
+      <section data-panel="edit" class="pg-tab-panel">
+        <form id="form-node" class="pg-form">
+          <h3>Node</h3>
+          <label>ID <input name="node" required placeholder="Tokyo"></label>
+          <label>Attributes (JSON) <input name="attrs" placeholder='{"kind": "hub"}'></label>
+          <div class="row"><button name="add">Add</button><button name="remove" class="danger">Remove</button></div>
+        </form>
+        <form id="form-edge" class="pg-form">
+          <h3>Edge</h3>
+          <div class="row"><label>From <input name="u" required></label><label>To <input name="v" required></label></div>
+          <label>Weight (nonnegative integer) <input name="weight" inputmode="numeric" value="1"></label>
+          <div class="row"><button name="add">Add</button><button name="set">Set weight</button><button name="remove" class="danger">Remove</button></div>
+        </form>
+        <form id="form-attr" class="pg-form">
+          <h3>Attribute</h3>
+          <label>Node ID, or edge as <code>u -&gt; v</code> <input name="element" required></label>
+          <div class="row"><label>Key <input name="key" required></label><label>Value (JSON) <input name="value" placeholder='"blue"'></label></div>
+          <div class="row"><button name="set">Set</button><button name="remove" class="danger">Remove</button></div>
+        </form>
+        <div class="pg-pending">
+          <h3>Staged edits <span id="pending-count" class="pill">0</span></h3>
+          <ol id="pending"></ol>
+          <form id="form-commit" class="pg-form">
+            <label>Message <input name="message" placeholder="Describe this version"></label>
+            <label>Timestamp (optional integer) <input name="timestamp" inputmode="numeric"></label>
+            <div class="row"><button name="commit" class="primary">Commit</button><button name="discard" type="button">Discard</button></div>
+          </form>
+          <p class="muted small">A commit applies every staged edit atomically on the head of the checked-out
+            branch: if any edit fails, nothing changes and the failing edit is marked.</p>
+        </div>
+      </section>
+
+      <section data-panel="query" class="pg-tab-panel" hidden>
+        <label>Example <select id="query-examples"></select></label>
+        <textarea id="query-text" rows="6" spellcheck="false"></textarea>
+        <label>Parameters (JSON) <input id="query-params" value="{}"></label>
+        <div class="row"><button id="run-query" class="primary">Run on viewed version</button></div>
+        <div id="query-error" class="pg-error" hidden></div>
+        <div id="query-result" class="pg-result"></div>
+      </section>
+
+      <section data-panel="algorithms" class="pg-tab-panel" hidden>
+        <label>Algorithm <select id="algorithm"></select></label>
+        <label>Arguments (JSON) <textarea id="algorithm-args" rows="3" spellcheck="false">{}</textarea></label>
+        <div class="row"><button id="run-algorithm" class="primary">Run on viewed version</button><button id="fill-args" type="button" title="Reset the arguments from the selected nodes">Use selection</button><span id="algorithm-time" class="muted small"></span></div>
+        <div id="algorithm-error" class="pg-error" hidden></div>
+        <div id="algorithm-result" class="pg-result"></div>
+      </section>
+
+      <section data-panel="index" class="pg-tab-panel" hidden>
+        <p class="small">An incremental index is built once and then moved to each new version with
+          <code>at()</code>: Chronograph replays only the commit deltas and reports whether it repaired the
+          result incrementally or rebuilt it, with its work counters.</p>
+        <label>Index <select id="index-kind">
+          <option value="shortest_paths">Shortest paths from a source</option>
+          <option value="components">Connected components</option>
+          <option value="pagerank">PageRank (dynamic push)</option>
+        </select></label>
+        <label>Source node (shortest paths) <input id="index-source"></label>
+        <label>Update policy <select id="index-policy"><option>conservative</option><option>dynamic</option></select></label>
+        <div class="row"><button id="build-index" class="primary">Build on branch head</button><button id="drop-index" type="button">Stop</button></div>
+        <div id="index-error" class="pg-error" hidden></div>
+        <ol id="index-log" class="pg-index-log"></ol>
+      </section>
+
+      <section data-panel="inspect" class="pg-tab-panel" hidden>
+        <div id="inspector" class="pg-inspector"><p class="muted">Select a node or an edge in the graph.</p></div>
+      </section>
+    </aside>
+  </section>
+  <section class="pg-status" aria-live="polite"><span id="status"></span></section>
+</main>
+<footer class="foot">Chronograph Playground · the engine is <code>crates/chronograph-wasm</code> compiled to WebAssembly
+  (no server, no telemetry). API: <a href="../docs/wasm.html">WebAssembly API</a>. Source:
+  <a href="https://github.com/yoichiozaki/chronograph/tree/main/site/playground">site/playground</a>.</footer>
+</body>
+</html>

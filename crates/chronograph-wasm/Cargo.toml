@@ -1,0 +1,22 @@
+[package]
+name = "chronograph-wasm"
+description = "WebAssembly build of Chronograph: a JSON request/response API over chronograph-core for browsers and JavaScript runtimes."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+keywords = ["graph", "wasm", "versioning", "persistent"]
+categories = ["data-structures", "wasm"]
+
+[lib]
+name = "chronograph_wasm"
+# `cdylib` is the WebAssembly module; `rlib` lets the native test suite drive the same API.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+chronograph-core.workspace = true
+
+[lints]
+workspace = true

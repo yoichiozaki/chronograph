@@ -1,0 +1,204 @@
+# WebAssembly and JavaScript
+
+Chronograph runs in browsers and JavaScript runtimes as a WebAssembly module built from the
+`chronograph-wasm` crate: the same core library, compiled for `wasm32-unknown-unknown`, behind a
+JSON request/response protocol. The module has no dependencies and imports nothing from its host,
+so it runs in any WebAssembly engine with no access to the network, files or clock. The
+[Playground](https://yoichiozaki.github.io/chronograph/playground/) is a complete application
+built on it.
+
+```js
+import { load } from "./chronograph.js";
+
+const cg = await load(new URL("./chronograph.wasm", import.meta.url));
+const v1 = cg.create({
+  directed: true,
+  message: "v1",
+  edits: [
+    { op: "add_node", id: "Tokyo" },
+    { op: "add_node", id: "Osaka" },
+    { op: "add_edge", u: "Tokyo", v: "Osaka", weight: 3 },
+  ],
+});
+const v2 = cg.commit(v1.snapshot, [{ op: "set_weight", u: "Tokyo", v: "Osaka", weight: 2 }], "faster");
+cg.diff(v1.snapshot, v2.snapshot).weight_changes; // [["Tokyo", "Osaka", 3, 2]]
+cg.run(v2.snapshot, "shortest_path_length", { source: "Tokyo", target: "Osaka" }); // 2
+cg.query(v2.snapshot, "MATCH (a)-[r]->(b) RETURN id(a), weight(r)").rows; // [["Tokyo", 2]]
+```
+
+## Building and loading
+
+```bash
+rustup target add wasm32-unknown-unknown
+cargo build --locked --profile wasm --target wasm32-unknown-unknown -p chronograph-wasm
+# -> target/wasm32-unknown-unknown/wasm/chronograph_wasm.wasm
+node tests/wasm/smoke.mjs   # checks the module through the JavaScript wrapper
+```
+
+The `wasm` profile is the release profile without debug information, with symbols stripped and
+whole-program LTO. The wrapper, [`site/playground/chronograph.js`](../site/playground/chronograph.js),
+is a dependency-free ES module (MIT OR Apache-2.0): `load(source)` accepts a URL, a `Response`, bytes
+or a compiled `WebAssembly.Module` and returns a `Chronograph` object whose `call(op, fields)` sends
+one request. Shorthands: `version()`, `create({...})`, `commit(parent, edits, message, timestamp)`,
+`merge(ours, theirs, message, timestamp)`, `diff(old, new)`, `content(snapshot)`,
+`history(snapshot)`, `query(snapshot, text, params)`, `run(snapshot, algorithm, args)` and
+`release(snapshots, indexes)`. In Node.js: `load(await readFile("chronograph_wasm.wasm"))`.
+
+The raw ABI, for hosts without the wrapper: the module exports `memory` and three functions.
+`cg_input(len)` reserves `len` bytes and returns their address; the host writes a UTF-8 request
+there; `cg_call(len)` handles it and returns the response length; `cg_output()` returns the
+response address. Re-read `memory.buffer` after every call, because handling a request may grow
+the memory.
+
+## Protocol
+
+A request is a JSON object with an `op` field; the response is `{"ok": result}` or
+`{"error": {"name", "kind", "message", ...details}}`. The wrapper returns `result` or throws a
+`ChronographError` with `name`, `kind` and `details`. Requests are checked strictly: unknown
+fields, unknown operations and mistyped values are errors (`RequestError`), never ignored, and a
+rejected request changes nothing.
+
+**Handles.** Snapshots and incremental indexes live in the module and are addressed by integer
+handles. Handles are never reused, so a released or unknown handle is a `HandleError`. Release
+handles you no longer need with `release`; `handles` reports how many are alive.
+
+**Values.** Requests and responses are standard JSON with three tagged forms, each an object with
+exactly one key, that keep values exact where JSON or JavaScript cannot:
+
+| Form | Meaning |
+|---|---|
+| `{"$int": "<decimal>"}` | an integer outside ±(2^53 − 1) (JavaScript's safe range), for example a `u64` weight or a distance; accepted on input for any integer |
+| `{"$float": "NaN" \| "inf" \| "-inf" \| "0x<16 hex digits>"}` | a non-finite float; the hex form carries exact IEEE 754 bits (output: NaNs with a nonstandard payload; input: any float) |
+| `{"$map": {...}}` | an attribute map whose only key is itself one of the three tag names |
+
+The wrapper converts `$int` to `BigInt` and `$float` to numbers, and encodes `BigInt`,
+non-finite numbers and `-0` the same way. JavaScript has one number type, so integral numbers are
+sent as integers: wrap a value with `float(x)` to store an attribute as the float `x.0`.
+Integer literals stay integers and literals with a fraction or exponent are floats, so `3.0` is
+not a valid weight. Attribute values follow [the core rules](semantics.md#attributes): `null`
+only inside lists and maps, nesting at most 32 levels; integers are signed 64-bit.
+
+**Results.** Node maps (centralities, distances, layouts) are arrays of `[id, value]` pairs in
+the library's ID order, which `new Map(result)` turns into a JavaScript `Map`; edge maps are
+arrays of `[u, v, value]`; tuples are arrays; node IDs are strings.
+
+**Errors.** `name` is the error class of the [Python bindings](python-api.md#errors)
+(`NodeNotFoundError`, `MergeConflictError`, `QuerySyntaxError`, `GraphKindError`, …) plus
+`RequestError` (malformed request) and `HandleError` (unknown handle); `kind` is `InvalidValue`,
+`NotFound`, `Overflow` or `Io`. Details carry the structured fields: `node`, `edge`, `key`,
+`cycle`, `iterations`, `conflicts` (each with `kind` = `edge`, `node_in_use`, `missing_endpoint`,
+`attribute`, `missing_attribute_target` or `attributes_in_use`, the values involved and a
+`message`), `version`, the failing edit's `index`, and for query syntax errors the `position` as
+a UTF-16 offset (a JavaScript string index).
+
+## Operations
+
+Snapshot results are summaries: `{snapshot, version, parent, depth, message, timestamp, directed,
+multigraph, nodes, edges, digest}` (`digest` is the hex content digest).
+
+| `op` | Fields | Result |
+|---|---|---|
+| `version` | | `{version, snapshot_format, algorithms, generators}` |
+| `create` | `directed` (true), `multigraph` (false), `edits` ([]), `message` (""), `timestamp` | root snapshot of a new lineage |
+| `commit` | `parent`, `edits`, `message`, `timestamp` | child snapshot of `parent` |
+| `apply_diff` | `snapshot`, `diff`, `message`, `timestamp` | `diff` applied with the three-way rule |
+| `merge` | `ours`, `theirs`, `message` ("merge"), `timestamp` | three-way merge commit |
+| `rebase` | `snapshot`, `onto` | `snapshot`'s commits replayed onto `onto` |
+| `amend` | `snapshot`, `version`, `diff`, `message` ("amend") | history corrected at `version` |
+| `revert` | `snapshot`, `version`, `message` ("revert") | commit undoing `version` |
+| `ancestor` | `snapshot`, `version` | that version of the history |
+| `parent` | `snapshot` | the parent version, or `null` |
+| `as_of` | `snapshot`, `time` | newest version at or before `time`, or `null` |
+| `info` | `snapshot` | the summary without `snapshot` |
+| `content` | `snapshot` | `{directed, multigraph, nodes: [{id, attrs}], edges: [{u, v, weight, attrs}], parallel}` (`parallel` for multigraphs: `[{u, v, key, weight, attrs}]`) |
+| `history` | `snapshot` | `[{version, timestamp, message}]`, root first |
+| `node_history` | `snapshot`, `id` | `[{version, before, after}]` presence changes |
+| `edge_history` | `snapshot`, `u`, `v` | `[{version, before, after}]` weights (`null` = absent) |
+| `diff`, `diff_by_content` | `old`, `new` | change set (below) |
+| `common_ancestor` | `a`, `b` | version ID |
+| `is_ancestor` | `a`, `b` | whether `a` is an ancestor of (or equal to) `b` |
+| `query` | `snapshot`, `query`, `params` ({}) | `{columns, rows}` ([query language](query.md)) |
+| `run` | `snapshot`, `algorithm`, `args` ({}) | the algorithm's result; operators return a snapshot |
+| `generate` | `generator`, `args` ({}) | snapshot of a generated graph |
+| `to_bytes` | `snapshot` | `{data}`: the [snapshot format](format.md), base64 |
+| `from_bytes` | `data` | snapshot read from base64 bytes |
+| `index` | `snapshot`, `kind`, and per kind: `source`, `direction` ("forward"), `policy` ("conservative") for `shortest_paths`; `weak` (false), `policy` for `components`; `damping` (0.85), `tolerance` (1e-6) for `pagerank` | index summary `{index, kind, version, mode, stats, ...}` |
+| `index_at` | `index`, `snapshot` | the index moved to a descendant version (`mode` = `incremental` or `rebuild`, with work counters) |
+| `index_read` | `index`, `node` (optional) | distances and tree, or one `{distance, path}`; components or one `component_size`; PageRank `{scores, error_bound}` |
+| `release` | `snapshots` ([]), `indexes` ([]) | `{released}` |
+| `handles` | | `{snapshots, indexes}` |
+
+Version IDs are strings (`"3:7"`), valid within the module instance.
+
+**Edits** (the `edits` list of `create` and `commit`) apply in order to a fresh workspace and then
+commit; if one fails, the error names its `index` and nothing is committed:
+
+| `op` | Fields |
+|---|---|
+| `add_node` | `id`, `attrs` |
+| `remove_node` | `id` |
+| `add_edge` | `u`, `v`, `weight`, `attrs` |
+| `remove_edge` | `u`, `v` |
+| `set_weight` | `u`, `v`, `weight` |
+| `set_node_attr`, `remove_node_attr` | `id`, `key`, `value` (set only) |
+| `set_edge_attr`, `remove_edge_attr` | `u`, `v`, `key`, `value` (set only) |
+| `add_parallel_edge` | `u`, `v`, `key` (generated if omitted), `weight`, `attrs` (multigraphs) |
+| `set_parallel_edge` | `u`, `v`, `key`, `weight`, `attrs` |
+| `remove_parallel_edge` | `u`, `v`, `key` |
+
+**Change sets** (`diff` results, `apply_diff` and `amend` input):
+`{added_nodes, removed_nodes, added_edges: [[u, v, w]], removed_edges, weight_changes: [[u, v,
+old, new]], node_attr_changes: [[node, key, old, new]], edge_attr_changes: [[u, v, key, old,
+new]]}`, with `null` for "not set"; missing lists are empty.
+
+## Algorithms and generators
+
+`run` exposes 162 functions of the [algorithm library](library.md) with the argument names and
+defaults of the Python bindings (`version` lists them): centralities and PageRank, components and
+structure, communities (Louvain, Leiden, label propagation, Girvan–Newman, …), clustering and
+cores, cliques, coloring and covers, shortest paths (integer weights, or Dijkstra and
+Bellman–Ford on an attribute), distances, traversals and random walks, cycles and DAGs, flows and
+cuts, spanning trees, matchings and tours, spectral measures, statistics and link prediction,
+isomorphism and hashing, time-respecting paths, the layouts, and the operators that build a new
+graph (`subgraph`, `ego_graph`, `complement`, `reverse`, `line_graph`, `transitive_closure`,
+`transitive_reduction`). Required arguments:
+
+| Algorithms | Required `args` |
+|---|---|
+| `shortest_path`, `shortest_path_length`, `all_shortest_paths`, `bidirectional_dijkstra`, `has_path`, `dijkstra_path`, `dijkstra_path_length`, `bellman_ford_path` | `source`, `target` |
+| `k_shortest_paths` | `source`, `target`, `k` |
+| `single_source_shortest_path_length`, `bfs`, `dfs`, `bfs_edges` | `source` |
+| `bfs_layers` | `sources` |
+| `descendants`, `ancestors` | `node` |
+| `dominator_tree` | `root` |
+| `maximum_flow`, `maximum_flow_value`, `minimum_cut` | `source`, `sink` |
+| `voronoi_cells` | `centers` |
+| `steiner_tree` | `terminals` |
+| `common_neighbors` | `u`, `v` |
+| `k_clique_communities`, `k_truss` | `k` |
+| `modularity` | `communities` |
+| `random_walks` | `walk_length` |
+| `is_isomorphic` | `other` (a snapshot handle) |
+| `earliest_arrival_times` | `source`, `start` |
+| `earliest_arrival_path` | `source`, `target`, `start` |
+| `shortest_temporal_distances` | `source` |
+| `subgraph` | `nodes` |
+| `ego_graph` | `n` |
+
+`kernighan_lin_bisection` takes the optional initial `side` (one half) instead of Python's
+`partition` pair. `generate` builds the 38 graphs of the generator module (`karate_club_graph`,
+`barabasi_albert_graph`, `stochastic_block_model`, …) with the Python argument names; generated
+graphs are root snapshots of new lineages.
+
+## Limits
+
+- **One thread.** WebAssembly without shared memory has no threads, so the algorithms that use
+  scoped threads natively run their 16 fixed chunks on the calling thread; results are
+  bit-identical to native builds. Long computations block the calling JavaScript thread: run the
+  module in a Web Worker to keep a page responsive.
+- **Memory.** `wasm32` addresses at most 4 GiB; every live handle keeps its snapshot alive.
+- **Not available:** [repositories](semantics.md#repositories) (no file system), local indexes
+  with a host callback, and the extension API (`IncrementalAlgorithm` is a Rust trait; compile it
+  into your own module instead).
+- **Failures.** The API never panics on malformed input; a trap (for example running out of
+  memory) leaves the instance unusable, so instantiate the module again.

@@ -26,8 +26,8 @@ jobs:
         with:
           version: "0.14.0"
           enable-cache: false
-      - name: Install pinned Rust toolchain (rust-toolchain.toml)
-        run: rustup toolchain install && rustup show active-toolchain
+      - name: Install pinned Rust toolchain (rust-toolchain.toml) with the wasm32 target
+        run: rustup toolchain install && rustup target add wasm32-unknown-unknown && rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build the wheel and install it with the site tools
         run: |
@@ -37,7 +37,11 @@ jobs:
       - name: Rust API docs
         env:
           RUSTDOCFLAGS: -D warnings
-        run: cargo doc --no-deps --locked -p chronograph-core -p chronograph-ext-example
+        run: cargo doc --no-deps --locked -p chronograph-core -p chronograph-ext-example -p chronograph-wasm
+      - name: Playground engine (WebAssembly) and its smoke test
+        run: |
+          cargo build --locked --profile wasm --target wasm32-unknown-unknown -p chronograph-wasm
+          node tests/wasm/smoke.mjs
       - name: Demo data from the real library, then the site
         run: |
           .site-venv/bin/python scripts/demo_data.py build/site/demo/data.json

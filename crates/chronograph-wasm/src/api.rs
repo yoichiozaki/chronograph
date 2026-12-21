@@ -1,0 +1,786 @@
+//! The session state (snapshot and index handles) and the operations of the protocol.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use chronograph_core::{
+    Components, ConnectivityOptions, Direction, Error, Graph, PageRankIndex,
+    SNAPSHOT_FORMAT_VERSION, ShortestPaths, Snapshot, SsspOptions, UpdatePolicy, VERSION,
+    VersionId, amend, common_ancestor, diff, diff_by_content, merge, merge_at, query, rebase,
+    revert,
+};
+
+use crate::args::Args;
+use crate::convert::{
+    ApiError, attrs_json, base64_decode, base64_encode, diff_json, float, int, read_attrs,
+    read_diff, read_params, uint, value_json,
+};
+use crate::json::{self, Json, obj};
+use crate::library;
+
+/// An incremental index held by the session.
+enum Index {
+    Paths(ShortestPaths),
+    Components(Components),
+    PageRank(PageRankIndex),
+}
+
+/// What an operation produced, registered in the session only after the request passed every
+/// check (so a rejected request never leaks a handle).
+enum Out {
+    Value(Json),
+    Snapshot(Snapshot),
+    MaybeSnapshot(Option<Snapshot>),
+    Index(Index),
+    Release(Vec<u64>, Vec<u64>),
+}
+
+/// The state of one module instance: immutable snapshots and incremental indexes addressed by
+/// integer handles, and the request dispatcher.
+///
+/// Every request is a JSON object with an `"op"` field; every response is `{"ok": result}` or
+/// `{"error": {"name", "kind", "message", ...details}}`. The repository's `docs/wasm.md`
+/// documents the operations. Handles are never reused, so a released or unknown handle is an
+/// error (`HandleError`) rather than a different object.
+///
+/// ```
+/// use chronograph_wasm::Session;
+///
+/// let mut s = Session::new();
+/// let created = s.handle(
+///     r#"{"op":"create","directed":false,"message":"v1",
+///        "edits":[{"op":"add_node","id":"a"},{"op":"add_node","id":"b"},
+///                 {"op":"add_edge","u":"a","v":"b","weight":3}]}"#,
+/// );
+/// assert!(created.starts_with(r#"{"ok":{"snapshot":1,"#));
+/// let path = s.handle(
+///     r#"{"op":"run","snapshot":1,"algorithm":"shortest_path_length",
+///        "args":{"source":"a","target":"b"}}"#,
+/// );
+/// assert_eq!(path, r#"{"ok":3}"#);
+/// ```
+#[derive(Default)]
+pub struct Session {
+    next: u64,
+    snapshots: BTreeMap<u64, Snapshot>,
+    indexes: BTreeMap<u64, Index>,
+}
+
+impl fmt::Debug for Session {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Session")
+            .field("snapshots", &self.snapshots.len())
+            .field("indexes", &self.indexes.len())
+            .finish()
+    }
+}
+
+fn handle_error(field: String, handle: Option<u64>) -> ApiError {
+    let mut e = ApiError::request(match handle {
+        Some(h) => format!("{field}: {h} is not a live handle"),
+        None => format!("{field} must be a handle"),
+    });
+    e.name = "HandleError";
+    e.kind = "NotFound";
+    e
+}
+
+fn opt_str_json(s: Option<String>) -> Json {
+    s.map_or(Json::Null, Json::Str)
+}
+
+fn opt_int(x: Option<i64>) -> Json {
+    x.map_or(Json::Null, |x| int(i128::from(x)))
+}
+
+/// The metadata of a snapshot (without its handle).
+fn info(s: &Snapshot) -> Vec<(String, Json)> {
+    [
+        ("version", Json::Str(s.version_id().to_string())),
+        ("parent", opt_str_json(s.parent_id().map(|p| p.to_string()))),
+        ("depth", uint(u128::from(s.depth()))),
+        ("message", Json::Str(s.message().to_string())),
+        ("timestamp", opt_int(s.timestamp())),
+        ("directed", Json::Bool(s.is_directed())),
+        ("multigraph", Json::Bool(s.is_multigraph())),
+        ("nodes", uint(s.node_count() as u128)),
+        ("edges", uint(s.edge_count() as u128)),
+        ("digest", Json::Str(s.content_digest_hex())),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect()
+}
+
+fn summary(handle: u64, s: &Snapshot) -> Json {
+    let mut entries = vec![("snapshot".to_string(), uint(u128::from(handle)))];
+    entries.extend(info(s));
+    Json::Obj(entries)
+}
+
+fn content(s: &Snapshot) -> Result<Json, ApiError> {
+    let nodes = s
+        .nodes_with_attrs()
+        .into_iter()
+        .map(|(id, attrs)| {
+            obj([
+                ("id", Json::Str(id.to_string())),
+                ("attrs", attrs_json(&attrs)),
+            ])
+        })
+        .collect();
+    let edges = s
+        .edges_with_attrs()
+        .into_iter()
+        .map(|(u, v, w, attrs)| {
+            obj([
+                ("u", Json::Str(u.to_string())),
+                ("v", Json::Str(v.to_string())),
+                ("weight", uint(u128::from(w))),
+                ("attrs", attrs_json(&attrs)),
+            ])
+        })
+        .collect();
+    let mut entries = vec![
+        ("directed".to_string(), Json::Bool(s.is_directed())),
+        ("multigraph".to_string(), Json::Bool(s.is_multigraph())),
+        ("nodes".to_string(), Json::Arr(nodes)),
+        ("edges".to_string(), Json::Arr(edges)),
+    ];
+    if s.is_multigraph() {
+        let parallel = s
+            .parallel_edges()?
+            .into_iter()
+            .map(|e| {
+                obj([
+                    ("u", Json::Str(e.u.to_string())),
+                    ("v", Json::Str(e.v.to_string())),
+                    ("key", Json::Str(e.key.to_string())),
+                    ("weight", uint(u128::from(e.weight))),
+                    ("attrs", attrs_json(&e.attrs)),
+                ])
+            })
+            .collect();
+        entries.push(("parallel".to_string(), Json::Arr(parallel)));
+    }
+    Ok(Json::Obj(entries))
+}
+
+/// Applies the `edits` list of a request to a fresh workspace. An error names the index of the
+/// failing edit; the caller then drops the workspace, so a request applies all edits or none.
+fn edit(g: &mut Graph, edits: Option<&Json>) -> Result<(), ApiError> {
+    let Some(edits) = edits else {
+        return Ok(());
+    };
+    let Json::Arr(items) = edits else {
+        return Err(ApiError::request(format!(
+            "request.edits must be an array, not {}",
+            edits.type_name()
+        )));
+    };
+    for (i, item) in items.iter().enumerate() {
+        apply_edit(g, item, i).map_err(|e| e.with("index", uint(i as u128)))?;
+    }
+    Ok(())
+}
+
+fn apply_edit(g: &mut Graph, item: &Json, index: usize) -> Result<(), ApiError> {
+    let a = Args::new(item, format!("edits[{index}]"))?;
+    let attrs = |a: &Args| -> Result<Vec<(String, chronograph_core::Value)>, ApiError> {
+        a.opt("attrs")
+            .map(|j| read_attrs(j, &a.field("attrs")))
+            .transpose()
+            .map(Option::unwrap_or_default)
+    };
+    match a.str("op")? {
+        "add_node" => {
+            let (id, attrs) = (a.str("id")?, attrs(&a)?);
+            a.finish()?;
+            g.add_node_with_attrs(id, attrs)?;
+        }
+        "remove_node" => {
+            let id = a.str("id")?;
+            a.finish()?;
+            g.remove_node(id)?;
+        }
+        "add_edge" => {
+            let (u, v, w, attrs) = (a.str("u")?, a.str("v")?, a.u64("weight")?, attrs(&a)?);
+            a.finish()?;
+            g.add_edge_with_attrs(u, v, w, attrs)?;
+        }
+        "remove_edge" => {
+            let (u, v) = (a.str("u")?, a.str("v")?);
+            a.finish()?;
+            g.remove_edge(u, v)?;
+        }
+        "set_weight" => {
+            let (u, v, w) = (a.str("u")?, a.str("v")?, a.u64("weight")?);
+            a.finish()?;
+            g.set_weight(u, v, w)?;
+        }
+        "set_node_attr" => {
+            let (id, key) = (a.str("id")?, a.str("key")?);
+            let value = crate::convert::read_value(a.req("value")?, &a.field("value"))?;
+            a.finish()?;
+            g.set_node_attr(id, key, value)?;
+        }
+        "remove_node_attr" => {
+            let (id, key) = (a.str("id")?, a.str("key")?);
+            a.finish()?;
+            g.remove_node_attr(id, key)?;
+        }
+        "set_edge_attr" => {
+            let (u, v, key) = (a.str("u")?, a.str("v")?, a.str("key")?);
+            let value = crate::convert::read_value(a.req("value")?, &a.field("value"))?;
+            a.finish()?;
+            g.set_edge_attr(u, v, key, value)?;
+        }
+        "remove_edge_attr" => {
+            let (u, v, key) = (a.str("u")?, a.str("v")?, a.str("key")?);
+            a.finish()?;
+            g.remove_edge_attr(u, v, key)?;
+        }
+        "add_parallel_edge" => {
+            let (u, v, key) = (a.str("u")?, a.str("v")?, a.opt_str("key")?);
+            let (w, attrs) = (a.u64("weight")?, attrs(&a)?);
+            a.finish()?;
+            g.add_parallel_edge(u, v, key, w, attrs)?;
+        }
+        "set_parallel_edge" => {
+            let (u, v, key) = (a.str("u")?, a.str("v")?, a.str("key")?);
+            let (w, attrs) = (a.u64("weight")?, attrs(&a)?);
+            a.finish()?;
+            g.set_parallel_edge(u, v, key, w, attrs)?;
+        }
+        "remove_parallel_edge" => {
+            let (u, v, key) = (a.str("u")?, a.str("v")?, a.str("key")?);
+            a.finish()?;
+            g.remove_parallel_edge(u, v, key)?;
+        }
+        other => {
+            return Err(ApiError::request(format!(
+                "edits[{index}]: unknown edit {other:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn commit(g: &mut Graph, message: &str, timestamp: Option<i64>) -> Result<Snapshot, ApiError> {
+    Ok(match timestamp {
+        Some(t) => g.commit_at(message, t)?,
+        None => g.commit(message),
+    })
+}
+
+fn version(a: &Args, key: &str) -> Result<VersionId, ApiError> {
+    Ok(a.str(key)?.parse::<VersionId>()?)
+}
+
+fn policy(a: &Args) -> Result<UpdatePolicy, ApiError> {
+    match a.str_or("policy", "conservative")? {
+        "conservative" => Ok(UpdatePolicy::Conservative),
+        "dynamic" => Ok(UpdatePolicy::Dynamic),
+        other => Err(ApiError::request(format!(
+            "{} must be \"conservative\" or \"dynamic\", not {other:?}",
+            a.field("policy")
+        ))),
+    }
+}
+
+/// A query syntax error with the position as a UTF-16 offset (JavaScript string index).
+fn query_error(text: &str, e: Error) -> ApiError {
+    match e {
+        Error::QuerySyntax { message, position } => {
+            let offset = text
+                .get(..position)
+                .map_or(position, |head| head.encode_utf16().count());
+            let mut err = ApiError::from(Error::QuerySyntax {
+                message: message.clone(),
+                position,
+            });
+            err.message = format!("query syntax error at offset {offset}: {message}");
+            err.details = vec![("position", uint(offset as u128))];
+            err
+        }
+        other => other.into(),
+    }
+}
+
+fn index_summary(handle: u64, index: &Index) -> Json {
+    let mode = |m: chronograph_core::UpdateMode| Json::Str(m.as_str().to_string());
+    let opt_reason = |r: &Option<String>| opt_str_json(r.clone());
+    let n = |x: u64| uint(u128::from(x));
+    match index {
+        Index::Paths(p) => {
+            let st = p.stats();
+            obj([
+                ("index", n(handle)),
+                ("kind", Json::Str("shortest_paths".into())),
+                ("version", Json::Str(p.version_id().to_string())),
+                ("source", Json::Str(p.source().to_string())),
+                ("mode", mode(p.mode())),
+                ("reachable", uint(p.reachable_count() as u128)),
+                (
+                    "stats",
+                    obj([
+                        ("reason", opt_reason(&st.reason)),
+                        ("version_steps", n(st.version_steps)),
+                        ("changed_edges", n(st.changed_edges)),
+                        ("scanned_edges", n(st.scanned_edges)),
+                        ("successful_relaxations", n(st.successful_relaxations)),
+                        ("changed_labels", n(st.changed_labels)),
+                        ("heap_pushes", n(st.heap_pushes)),
+                        ("heap_pops", n(st.heap_pops)),
+                        ("copied_blocks", n(st.copied_blocks)),
+                        ("invalidated_labels", n(st.invalidated_labels)),
+                    ]),
+                ),
+            ])
+        }
+        Index::Components(c) => {
+            let st = c.stats();
+            obj([
+                ("index", n(handle)),
+                ("kind", Json::Str("components".into())),
+                ("version", Json::Str(c.version_id().to_string())),
+                ("mode", mode(c.mode())),
+                ("count", uint(c.component_count() as u128)),
+                (
+                    "stats",
+                    obj([
+                        ("reason", opt_reason(&st.reason)),
+                        ("version_steps", n(st.version_steps)),
+                        ("changed_edges", n(st.changed_edges)),
+                        ("scanned_edges", n(st.scanned_edges)),
+                        ("verified_removals", n(st.verified_removals)),
+                        ("unions", n(st.unions)),
+                        ("copied_blocks", n(st.copied_blocks)),
+                    ]),
+                ),
+            ])
+        }
+        Index::PageRank(p) => {
+            let st = p.stats();
+            obj([
+                ("index", n(handle)),
+                ("kind", Json::Str("pagerank".into())),
+                ("version", Json::Str(p.snapshot().version_id().to_string())),
+                ("mode", mode(p.mode())),
+                ("error_bound", float(p.error_bound())),
+                (
+                    "stats",
+                    obj([
+                        ("touched_nodes", uint(st.touched_nodes as u128)),
+                        ("pushes", n(st.pushes)),
+                        ("cleanup", Json::Bool(st.cleanup)),
+                    ]),
+                ),
+            ])
+        }
+    }
+}
+
+fn pairs<T>(items: Vec<(std::sync::Arc<str>, T)>, f: impl Fn(T) -> Json) -> Json {
+    Json::Arr(
+        items
+            .into_iter()
+            .map(|(id, x)| Json::Arr(vec![Json::Str(id.to_string()), f(x)]))
+            .collect(),
+    )
+}
+
+impl Session {
+    /// An empty session.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Handles one request (a JSON object with an `"op"` field) and returns the JSON response.
+    /// Never panics on malformed input: every problem becomes an error response.
+    pub fn handle(&mut self, request: &str) -> String {
+        let response = match json::parse(request) {
+            Ok(req) => self.dispatch(&req),
+            Err(message) => Err(ApiError::request(message)),
+        };
+        let mut out = String::new();
+        match response {
+            Ok(value) => obj([("ok", value)]).write(&mut out),
+            Err(e) => obj([("error", e.to_json())]).write(&mut out),
+        }
+        out
+    }
+
+    /// Number of live snapshot and index handles.
+    pub fn live_handles(&self) -> (usize, usize) {
+        (self.snapshots.len(), self.indexes.len())
+    }
+
+    fn dispatch(&mut self, req: &Json) -> Result<Json, ApiError> {
+        let a = Args::new(req, "request")?;
+        let op = a.str("op")?;
+        let out = self.run(op, &a)?;
+        a.finish()?;
+        Ok(self.register(out))
+    }
+
+    fn register(&mut self, out: Out) -> Json {
+        match out {
+            Out::Value(v) => v,
+            Out::Snapshot(s) => self.add_snapshot(s),
+            Out::MaybeSnapshot(s) => s.map_or(Json::Null, |s| self.add_snapshot(s)),
+            Out::Index(index) => {
+                self.next += 1;
+                let summary = index_summary(self.next, &index);
+                self.indexes.insert(self.next, index);
+                summary
+            }
+            Out::Release(snapshots, indexes) => {
+                let mut released = 0u64;
+                for h in snapshots {
+                    released += u64::from(self.snapshots.remove(&h).is_some());
+                }
+                for h in indexes {
+                    released += u64::from(self.indexes.remove(&h).is_some());
+                }
+                obj([("released", uint(u128::from(released)))])
+            }
+        }
+    }
+
+    fn add_snapshot(&mut self, s: Snapshot) -> Json {
+        self.next += 1;
+        let summary = summary(self.next, &s);
+        self.snapshots.insert(self.next, s);
+        summary
+    }
+
+    fn snapshot(&self, a: &Args, key: &str) -> Result<Snapshot, ApiError> {
+        let h = a.u64(key).map_err(|_| handle_error(a.field(key), None))?;
+        self.snapshots
+            .get(&h)
+            .cloned()
+            .ok_or_else(|| handle_error(a.field(key), Some(h)))
+    }
+
+    fn index(&self, a: &Args, key: &str) -> Result<&Index, ApiError> {
+        let h = a.u64(key).map_err(|_| handle_error(a.field(key), None))?;
+        self.indexes
+            .get(&h)
+            .ok_or_else(|| handle_error(a.field(key), Some(h)))
+    }
+
+    fn handles(a: &Args, key: &str) -> Result<Vec<u64>, ApiError> {
+        let Some(j) = a.opt(key) else {
+            return Ok(Vec::new());
+        };
+        let Json::Arr(items) = j else {
+            return Err(handle_error(a.field(key), None));
+        };
+        items
+            .iter()
+            .map(|x| match x {
+                Json::Int(i) => u64::try_from(*i).map_err(|_| handle_error(a.field(key), None)),
+                _ => Err(handle_error(a.field(key), None)),
+            })
+            .collect()
+    }
+
+    fn run(&self, op: &str, a: &Args) -> Result<Out, ApiError> {
+        Ok(match op {
+            "version" => Out::Value(obj([
+                ("version", Json::Str(VERSION.into())),
+                ("snapshot_format", uint(u128::from(SNAPSHOT_FORMAT_VERSION))),
+                (
+                    "algorithms",
+                    Json::Arr(
+                        library::NAMES
+                            .iter()
+                            .map(|n| Json::Str((*n).into()))
+                            .collect(),
+                    ),
+                ),
+                (
+                    "generators",
+                    Json::Arr(
+                        library::GENERATORS
+                            .iter()
+                            .map(|n| Json::Str((*n).into()))
+                            .collect(),
+                    ),
+                ),
+            ])),
+            "generate" => {
+                let name = a.str("generator")?;
+                let empty = Json::Obj(Vec::new());
+                let args = Args::new(a.opt("args").unwrap_or(&empty), "request.args")?;
+                let s = library::generate(name, &args)?;
+                args.finish()?;
+                Out::Snapshot(s)
+            }
+            "handles" => {
+                let (snapshots, indexes) = self.live_handles();
+                Out::Value(obj([
+                    ("snapshots", uint(snapshots as u128)),
+                    ("indexes", uint(indexes as u128)),
+                ]))
+            }
+            "release" => Out::Release(Self::handles(a, "snapshots")?, Self::handles(a, "indexes")?),
+            "create" => {
+                let directed = a.bool_or("directed", true)?;
+                let mut g = if a.bool_or("multigraph", false)? {
+                    Graph::new_multi(directed)
+                } else {
+                    Graph::new(directed)
+                };
+                edit(&mut g, a.opt("edits"))?;
+                let (message, t) = (a.str_or("message", "")?, a.opt_i64("timestamp")?);
+                Out::Snapshot(commit(&mut g, message, t)?)
+            }
+            "commit" => {
+                let mut g = self.snapshot(a, "parent")?.branch();
+                edit(&mut g, a.opt("edits"))?;
+                let (message, t) = (a.str_or("message", "")?, a.opt_i64("timestamp")?);
+                Out::Snapshot(commit(&mut g, message, t)?)
+            }
+            "apply_diff" => {
+                let mut g = self.snapshot(a, "snapshot")?.branch();
+                g.apply_diff(&read_diff(a.req("diff")?)?)?;
+                let (message, t) = (a.str_or("message", "")?, a.opt_i64("timestamp")?);
+                Out::Snapshot(commit(&mut g, message, t)?)
+            }
+            "merge" => {
+                let (ours, theirs) = (self.snapshot(a, "ours")?, self.snapshot(a, "theirs")?);
+                let message = a.str_or("message", "merge")?;
+                Out::Snapshot(match a.opt_i64("timestamp")? {
+                    Some(t) => merge_at(&ours, &theirs, message, t)?,
+                    None => merge(&ours, &theirs, message)?,
+                })
+            }
+            "rebase" => {
+                let (s, onto) = (self.snapshot(a, "snapshot")?, self.snapshot(a, "onto")?);
+                Out::Snapshot(rebase(&s, &onto)?)
+            }
+            "amend" => {
+                let s = self.snapshot(a, "snapshot")?;
+                let (v, changes) = (version(a, "version")?, read_diff(a.req("diff")?)?);
+                let message = a.str_or("message", "amend")?;
+                Out::Snapshot(amend(&s, v, &changes, message)?)
+            }
+            "revert" => {
+                let (s, v) = (self.snapshot(a, "snapshot")?, version(a, "version")?);
+                let message = a.str_or("message", "revert")?;
+                Out::Snapshot(revert(&s, v, message)?)
+            }
+            "ancestor" => {
+                let (s, v) = (self.snapshot(a, "snapshot")?, version(a, "version")?);
+                Out::Snapshot(s.ancestor(v)?)
+            }
+            "parent" => Out::MaybeSnapshot(self.snapshot(a, "snapshot")?.parent()),
+            "as_of" => {
+                let (s, t) = (self.snapshot(a, "snapshot")?, a.i64("time")?);
+                Out::MaybeSnapshot(s.as_of(t))
+            }
+            "info" => Out::Value(Json::Obj(info(&self.snapshot(a, "snapshot")?))),
+            "content" => Out::Value(content(&self.snapshot(a, "snapshot")?)?),
+            "history" => {
+                let s = self.snapshot(a, "snapshot")?;
+                Out::Value(Json::Arr(
+                    s.timeline()
+                        .into_iter()
+                        .map(|(v, t, m)| {
+                            obj([
+                                ("version", Json::Str(v.to_string())),
+                                ("timestamp", opt_int(t)),
+                                ("message", Json::Str(m.to_string())),
+                            ])
+                        })
+                        .collect(),
+                ))
+            }
+            "node_history" => {
+                let (s, id) = (self.snapshot(a, "snapshot")?, a.str("id")?);
+                Out::Value(Json::Arr(
+                    s.node_history(id)
+                        .into_iter()
+                        .map(|(v, before, after)| {
+                            obj([
+                                ("version", Json::Str(v.to_string())),
+                                ("before", Json::Bool(before)),
+                                ("after", Json::Bool(after)),
+                            ])
+                        })
+                        .collect(),
+                ))
+            }
+            "edge_history" => {
+                let s = self.snapshot(a, "snapshot")?;
+                let (u, v) = (a.str("u")?, a.str("v")?);
+                let w = |x: Option<u64>| x.map_or(Json::Null, |x| uint(u128::from(x)));
+                Out::Value(Json::Arr(
+                    s.edge_history(u, v)
+                        .into_iter()
+                        .map(|(version, before, after)| {
+                            obj([
+                                ("version", Json::Str(version.to_string())),
+                                ("before", w(before)),
+                                ("after", w(after)),
+                            ])
+                        })
+                        .collect(),
+                ))
+            }
+            "diff" => {
+                let (old, new) = (self.snapshot(a, "old")?, self.snapshot(a, "new")?);
+                Out::Value(diff_json(&diff(&old, &new)?))
+            }
+            "diff_by_content" => {
+                let (old, new) = (self.snapshot(a, "old")?, self.snapshot(a, "new")?);
+                Out::Value(diff_json(&diff_by_content(&old, &new)?))
+            }
+            "common_ancestor" => {
+                let (x, y) = (self.snapshot(a, "a")?, self.snapshot(a, "b")?);
+                Out::Value(Json::Str(common_ancestor(&x, &y)?.to_string()))
+            }
+            "is_ancestor" => {
+                let (x, y) = (self.snapshot(a, "a")?, self.snapshot(a, "b")?);
+                Out::Value(Json::Bool(x.is_ancestor_of(&y)))
+            }
+            "query" => {
+                let (s, text) = (self.snapshot(a, "snapshot")?, a.str("query")?);
+                let params = a
+                    .opt("params")
+                    .map(read_params)
+                    .transpose()?
+                    .unwrap_or_default();
+                let result = query(&s, text, &params).map_err(|e| query_error(text, e))?;
+                Out::Value(obj([
+                    (
+                        "columns",
+                        Json::Arr(result.columns.into_iter().map(Json::Str).collect()),
+                    ),
+                    (
+                        "rows",
+                        Json::Arr(
+                            result
+                                .rows
+                                .iter()
+                                .map(|row| Json::Arr(row.iter().map(value_json).collect()))
+                                .collect(),
+                        ),
+                    ),
+                ]))
+            }
+            "run" => {
+                let s = self.snapshot(a, "snapshot")?;
+                let name = a.str("algorithm")?;
+                let empty = Json::Obj(Vec::new());
+                let args = Args::new(a.opt("args").unwrap_or(&empty), "request.args")?;
+                let resolve = |h: u64| self.snapshots.get(&h).cloned();
+                let out = library::run(&s, name, &args, &resolve)?;
+                args.finish()?;
+                match out {
+                    library::Output::Value(v) => Out::Value(v),
+                    library::Output::Snapshot(s) => Out::Snapshot(s),
+                }
+            }
+            "to_bytes" => {
+                let s = self.snapshot(a, "snapshot")?;
+                Out::Value(obj([("data", Json::Str(base64_encode(&s.to_bytes())))]))
+            }
+            "from_bytes" => Out::Snapshot(Snapshot::from_bytes(&base64_decode(a.str("data")?)?)?),
+            "index" => {
+                let s = self.snapshot(a, "snapshot")?;
+                Out::Index(match a.str("kind")? {
+                    "shortest_paths" => {
+                        let source = a.str("source")?;
+                        let direction = match a.str_or("direction", "forward")? {
+                            "forward" => Direction::Forward,
+                            "reverse" => Direction::Reverse,
+                            other => {
+                                return Err(ApiError::request(format!(
+                                    "request.direction must be \"forward\" or \"reverse\", not {other:?}"
+                                )));
+                            }
+                        };
+                        let options = SsspOptions::new()
+                            .with_policy(policy(a)?)
+                            .with_direction(direction);
+                        Index::Paths(ShortestPaths::build_with(&s, source, options)?)
+                    }
+                    "components" => {
+                        let options = ConnectivityOptions::new()
+                            .with_policy(policy(a)?)
+                            .with_weak(a.bool_or("weak", false)?);
+                        Index::Components(Components::build_with(&s, options)?)
+                    }
+                    "pagerank" => Index::PageRank(PageRankIndex::build(
+                        &s,
+                        a.f64_or("damping", 0.85)?,
+                        a.f64_or("tolerance", 1e-6)?,
+                    )?),
+                    other => {
+                        return Err(ApiError::request(format!(
+                            "request.kind must be \"shortest_paths\", \"components\" or \"pagerank\", not {other:?}"
+                        )));
+                    }
+                })
+            }
+            "index_at" => {
+                let target = self.snapshot(a, "snapshot")?;
+                Out::Index(match self.index(a, "index")? {
+                    Index::Paths(p) => Index::Paths(p.at(&target)?),
+                    Index::Components(c) => Index::Components(c.at(&target)?),
+                    Index::PageRank(p) => Index::PageRank(p.at(&target)?),
+                })
+            }
+            "index_read" => Out::Value(match self.index(a, "index")? {
+                Index::Paths(p) => match a.opt_str("node")? {
+                    Some(node) => obj([
+                        ("distance", p.distance_to(node)?.map_or(Json::Null, uint)),
+                        (
+                            "path",
+                            p.path_to(node)?.map_or(Json::Null, |path| {
+                                Json::Arr(path.iter().map(|n| Json::Str(n.to_string())).collect())
+                            }),
+                        ),
+                    ]),
+                    None => obj([
+                        ("distances", pairs(p.distances(), uint)),
+                        (
+                            "tree",
+                            pairs(p.tree(), |parent| Json::Str(parent.to_string())),
+                        ),
+                    ]),
+                },
+                Index::Components(c) => match a.opt_str("node")? {
+                    Some(node) => obj([("component_size", uint(c.component_size(node)? as u128))]),
+                    None => obj([
+                        (
+                            "components",
+                            Json::Arr(
+                                c.components()
+                                    .iter()
+                                    .map(|group| {
+                                        Json::Arr(
+                                            group
+                                                .iter()
+                                                .map(|n| Json::Str(n.to_string()))
+                                                .collect(),
+                                        )
+                                    })
+                                    .collect(),
+                            ),
+                        ),
+                        ("count", uint(c.component_count() as u128)),
+                    ]),
+                },
+                Index::PageRank(p) => obj([
+                    ("scores", pairs(p.scores(), float)),
+                    ("error_bound", float(p.error_bound())),
+                ]),
+            }),
+            other => return Err(ApiError::request(format!("unknown op {other:?}"))),
+        })
+    }
+}

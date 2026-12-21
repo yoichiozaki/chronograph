@@ -1,0 +1,1342 @@
+// Chronograph Playground: a versioned-graph editor running the real engine (WebAssembly).
+// Everything here talks to the engine through chronograph.js; see docs/wasm.md for the protocol.
+
+import { ChronographError, load } from "./chronograph.js";
+
+const $ = (id) => document.getElementById(id);
+const NS = "http://www.w3.org/2000/svg";
+const PALETTE = ["#2563eb", "#db2777", "#059669", "#d97706", "#7c3aed", "#0891b2", "#dc2626", "#65a30d", "#9333ea", "#0d9488", "#ea580c", "#4f46e5"];
+const LANES = ["var(--lane-0)", "var(--lane-1)", "var(--lane-2)", "var(--lane-3)", "var(--lane-4)", "var(--lane-5)"];
+const MAX_SAFE = BigInt(Number.MAX_SAFE_INTEGER);
+
+let cg = null;
+
+const S = {
+  commits: new Map(), // version -> record (summary + branch, mergeOf, order)
+  byHandle: new Map(), // snapshot handle -> version
+  branches: new Map(), // branch name -> head version
+  branchOrder: [],
+  branch: "main",
+  view: null, // { version } or { derived: summary, title }
+  compare: null, // version diffed against the viewed one
+  pending: [],
+  failedEdit: -1,
+  positions: new Map(),
+  selected: [],
+  marks: emptyMarks(),
+  cache: new Map(), // snapshot handle -> content
+  diffs: new Map(), // "old->new" -> diff
+  derived: new Set(), // handles of operator results not kept as branches
+  index: null,
+  order: 0,
+  transform: { x: 0, y: 0, k: 1 },
+};
+
+function emptyMarks() {
+  return { nodes: new Set(), edges: new Set(), path: [], values: null, groups: null, edgeLabels: new Map(), label: "" };
+}
+
+// ---------------------------------------------------------------- helpers
+
+function h(tag, props = {}, ...children) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (k === "class") e.className = v;
+    else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else if (v !== undefined && v !== null && v !== false) e.setAttribute(k, v === true ? "" : v);
+  }
+  for (const c of children.flat()) if (c !== null && c !== undefined) e.append(c instanceof Node ? c : String(c));
+  return e;
+}
+
+function svg(tag, attrs = {}, parent) {
+  const e = document.createElementNS(NS, tag);
+  for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+  if (parent) parent.appendChild(e);
+  return e;
+}
+
+function show(value, limit = 4000) {
+  const text = JSON.stringify(value, (_, v) => (typeof v === "bigint" ? `${v}n` : Number.isNaN(v) ? "NaN" : v), 2);
+  return text.length > limit ? `${text.slice(0, limit)}\n… (${text.length - limit} more characters)` : text;
+}
+
+function fmt(x) {
+  if (typeof x === "number" && !Number.isInteger(x)) return Math.abs(x) >= 1000 || Math.abs(x) < 0.001 ? x.toExponential(3) : x.toFixed(4);
+  return String(x);
+}
+
+function describe(e) {
+  if (!(e instanceof ChronographError)) return String(e?.message ?? e);
+  let text = `${e.name}: ${e.message}`;
+  for (const c of e.details.conflicts ?? []) text += `\n  • ${c.message}`;
+  return text;
+}
+
+function setStatus(text, error = false) {
+  const s = $("status");
+  s.textContent = text;
+  s.className = error ? "error" : "";
+}
+
+function showError(box, e) {
+  const el = $(box);
+  el.hidden = !e;
+  el.textContent = e ? describe(e) : "";
+}
+
+const edgeKey = (u, v, directed) => (directed || u <= v ? `${u}\u0000${v}` : `${v}\u0000${u}`);
+const field = (form, name) => form.elements.namedItem(name);
+const head = (branch = S.branch) => S.commits.get(S.branches.get(branch));
+const viewed = () => (S.view?.derived ? S.view.derived : S.commits.get(S.view?.version));
+const isHeadView = () => !S.view?.derived && S.view?.version === S.branches.get(S.branch);
+
+function remember(summary, extra = {}) {
+  const rec = { ...summary, branch: S.branch, mergeOf: null, order: S.order++, ...extra };
+  S.commits.set(rec.version, rec);
+  S.byHandle.set(rec.snapshot, rec.version);
+  return rec;
+}
+
+function content(rec) {
+  if (!S.cache.has(rec.snapshot)) S.cache.set(rec.snapshot, cg.content(rec.snapshot));
+  return S.cache.get(rec.snapshot);
+}
+
+function weightInput(text) {
+  const t = String(text).trim();
+  if (!/^\d+$/.test(t)) throw new Error("the weight must be a nonnegative integer");
+  const big = BigInt(t);
+  return big <= MAX_SAFE ? Number(big) : big;
+}
+
+function jsonInput(text, what) {
+  if (!text.trim()) return undefined;
+  try {
+    return JSON.parse(text);
+  } catch (e) {
+    throw new Error(`${what} is not valid JSON: ${e.message}`);
+  }
+}
+
+// ---------------------------------------------------------------- samples
+
+const RAIL = [
+  ["Tokyo", "Shinagawa", 7, "Tokaido"], ["Shinagawa", "Shin-Yokohama", 11, "Tokaido"], ["Shin-Yokohama", "Odawara", 16, "Tokaido"],
+  ["Odawara", "Atami", 9, "Tokaido"], ["Atami", "Mishima", 8, "Tokaido"], ["Mishima", "Shizuoka", 19, "Tokaido"],
+  ["Shizuoka", "Hamamatsu", 23, "Tokaido"], ["Hamamatsu", "Toyohashi", 11, "Tokaido"], ["Toyohashi", "Nagoya", 19, "Tokaido"],
+  ["Nagoya", "Kyoto", 35, "Tokaido"], ["Nagoya", "Gifu-Hashima", 11, "Tokaido local"], ["Gifu-Hashima", "Maibara", 15, "Tokaido local"],
+  ["Maibara", "Kyoto", 20, "Tokaido local"], ["Kyoto", "Shin-Osaka", 14, "Tokaido"], ["Shin-Osaka", "Shin-Kobe", 13, "Sanyo"],
+  ["Shin-Kobe", "Okayama", 32, "Sanyo"], ["Okayama", "Hiroshima", 36, "Sanyo"], ["Hiroshima", "Kokura", 44, "Sanyo"],
+  ["Kokura", "Hakata", 17, "Sanyo"], ["Tokyo", "Omiya", 24, "Tohoku"], ["Omiya", "Sendai", 65, "Tohoku"],
+  ["Omiya", "Takasaki", 26, "Joetsu"], ["Takasaki", "Karuizawa", 16, "Hokuriku"], ["Karuizawa", "Nagano", 19, "Hokuriku"],
+  ["Nagano", "Toyama", 48, "Hokuriku"], ["Toyama", "Kanazawa", 22, "Hokuriku"],
+];
+const HUBS = new Set(["Tokyo", "Nagoya", "Shin-Osaka", "Hakata", "Omiya", "Kyoto"]);
+
+const SUPPLY = [
+  ["Mine-North", "Smelter", 9], ["Mine-South", "Smelter", 7], ["Port", "Smelter", 5], ["Smelter", "Mill", 12],
+  ["Port", "Mill", 4], ["Mill", "Factory-A", 8], ["Mill", "Factory-B", 7], ["Smelter", "Factory-B", 3],
+  ["Factory-A", "Hub-East", 6], ["Factory-A", "Hub-West", 4], ["Factory-B", "Hub-West", 8], ["Hub-East", "Store-1", 5],
+  ["Hub-East", "Store-2", 4], ["Hub-West", "Store-3", 6], ["Hub-West", "Store-4", 5], ["Hub-East", "Store-3", 2],
+];
+
+const nodeEdits = (ids, attrs = () => undefined) => ids.map((id) => ({ op: "add_node", id, attrs: attrs(id) }));
+
+const SAMPLES = {
+  rail: {
+    title: "Rail network with branches (scenario)",
+    build() {
+      const stations = [...new Set(RAIL.flatMap(([u, v]) => [u, v]))].filter((s) => s !== "Kanazawa");
+      const v1 = remember(cg.create({
+        directed: false,
+        message: "2024 timetable",
+        timestamp: 2024,
+        edits: [
+          ...nodeEdits(stations, (id) => ({ label: "Station", kind: HUBS.has(id) ? "hub" : "station" })),
+          ...RAIL.filter(([, v]) => v !== "Kanazawa").map(([u, v, w, line]) => ({ op: "add_edge", u, v, weight: w, attrs: { type: "SHINKANSEN", line } })),
+        ],
+      }));
+      S.branches.set("main", v1.version);
+      const v2 = commitOn("main", [
+        { op: "add_node", id: "Kanazawa", attrs: { label: "Station", kind: "station" } },
+        { op: "add_edge", u: "Toyama", v: "Kanazawa", weight: 22, attrs: { type: "SHINKANSEN", line: "Hokuriku" } },
+      ], "Hokuriku line reaches Kanazawa", 2025);
+      branchAt("storm", v1.version);
+      commitOn("storm", [{ op: "remove_edge", u: "Atami", v: "Mishima" }], "Typhoon closes Atami–Mishima", 2025);
+      branchAt("maglev", v2.version);
+      commitOn("maglev", [
+        { op: "add_edge", u: "Shinagawa", v: "Nagoya", weight: 40, attrs: { type: "MAGLEV", line: "Chuo" } },
+      ], "Chuo maglev Shinagawa–Nagoya (40 min)", 2034);
+      commitOn("main", [{ op: "set_weight", u: "Nagoya", v: "Kyoto", weight: 33 }], "Faster Nozomi: Nagoya–Kyoto 33 min", 2026);
+      S.branch = "main";
+      return "Try: merge the storm and maglev branches into main, scrub the timeline, or run shortest paths from Tokyo.";
+    },
+  },
+  supply: {
+    title: "Supply chain with capacities (directed)",
+    build() {
+      const sites = [...new Set(SUPPLY.flatMap(([u, v]) => [u, v]))];
+      const v1 = remember(cg.create({
+        directed: true,
+        message: "Baseline network",
+        edits: [...nodeEdits(sites, (id) => ({ label: id.split("-")[0] })), ...SUPPLY.map(([u, v, w]) => ({ op: "add_edge", u, v, weight: w }))],
+      }));
+      S.branches.set("main", v1.version);
+      commitOn("main", [{ op: "add_edge", u: "Mine-South", v: "Mill", weight: 6 }], "New rail spur Mine-South → Mill");
+      return "Try the maximum_flow or minimum_cut algorithm from Mine-North to Store-3, or a topological sort.";
+    },
+  },
+  karate: { title: "Zachary's karate club", generator: ["karate_club_graph", { weighted: true }] },
+  florentine: { title: "Florentine families", generator: ["florentine_families_graph", {}] },
+  scalefree: { title: "Scale-free network (Barabási–Albert, 80 nodes)", generator: ["barabasi_albert_graph", { n: 80, m: 2, seed: 7 }] },
+  smallworld: { title: "Small world (Watts–Strogatz, 40 nodes)", generator: ["watts_strogatz_graph", { n: 40, k: 4, p: 0.15, seed: 3 }] },
+  grid: { title: "Grid 6 × 8", generator: ["grid_2d_graph", { m: 6, n: 8 }] },
+  empty: {
+    title: "Empty directed graph",
+    build() {
+      const v1 = remember(cg.create({ directed: true, message: "empty" }));
+      S.branches.set("main", v1.version);
+      return "Double-click the canvas to stage nodes, then commit.";
+    },
+  },
+  emptyu: {
+    title: "Empty undirected graph",
+    build() {
+      const v1 = remember(cg.create({ directed: false, message: "empty" }));
+      S.branches.set("main", v1.version);
+      return "Double-click the canvas to stage nodes, then commit.";
+    },
+  },
+};
+
+function reset() {
+  const snapshots = [...S.byHandle.keys(), ...S.derived];
+  const indexes = S.index ? [S.index.index] : [];
+  if (cg && (snapshots.length || indexes.length)) cg.release(snapshots, indexes);
+  Object.assign(S, {
+    commits: new Map(), byHandle: new Map(), branches: new Map(), branchOrder: ["main"], branch: "main", view: null,
+    compare: null, pending: [], failedEdit: -1, positions: new Map(), selected: [], marks: emptyMarks(), cache: new Map(),
+    diffs: new Map(), derived: new Set(), index: null, order: 0,
+  });
+  $("index-log").replaceChildren();
+}
+
+function loadSample(key) {
+  const sample = SAMPLES[key];
+  reset();
+  let hint = "";
+  if (sample.generator) {
+    const [generator, args] = sample.generator;
+    const rec = remember({ ...cg.call("generate", { generator, args }), message: sample.title });
+    S.branches.set("main", rec.version);
+    hint = "Generated by the library's graph generators. Run an algorithm, or edit and commit.";
+  } else {
+    hint = sample.build();
+  }
+  viewVersion(S.branches.get(S.branch));
+  relayout(false);
+  refreshAll();
+  setStatus(`${sample.title} loaded. ${hint}`);
+}
+
+function commitOn(branch, edits, message, timestamp) {
+  const parent = S.commits.get(S.branches.get(branch));
+  const previous = S.branch;
+  S.branch = branch;
+  const rec = remember(cg.commit(parent.snapshot, edits, message, timestamp));
+  S.branch = previous;
+  S.branches.set(branch, rec.version);
+  return rec;
+}
+
+function branchAt(name, version) {
+  S.branches.set(name, version);
+  if (!S.branchOrder.includes(name)) S.branchOrder.push(name);
+}
+
+// ---------------------------------------------------------------- viewing
+
+/** Releases derived graphs (operator results) that are neither viewed nor kept as a branch. */
+function collectDerived(keep) {
+  const drop = [...S.derived].filter((h) => h !== keep && !S.byHandle.has(h));
+  if (drop.length) cg.release(drop);
+  S.derived = new Set([...S.derived].filter((h) => h === keep || S.byHandle.has(h)));
+}
+
+function viewVersion(version) {
+  S.view = { version };
+  S.compare = null;
+  collectDerived(null);
+  refreshView();
+}
+
+function viewDerived(summary, title) {
+  S.view = { derived: summary, title };
+  S.compare = null;
+  S.marks = emptyMarks();
+  collectDerived(summary.snapshot);
+  refreshView();
+}
+
+function refreshView() {
+  const rec = viewed();
+  if (!rec) return;
+  const placed = placeNewNodes(content(rec));
+  render();
+  if (placed && S.positions.size > placed) fit();
+  renderTitle();
+  renderBanner();
+  renderLog();
+  renderScrub();
+  renderInspector();
+}
+
+function refreshAll() {
+  renderBranches();
+  renderPending();
+  refreshView();
+}
+
+function renderTitle() {
+  const rec = viewed();
+  const t = $("view-title");
+  t.replaceChildren(
+    S.view.derived ? `Derived: ${S.view.title}` : rec.message || "(no message)",
+    " ",
+    h("span", { class: "meta" }, `${rec.directed ? "directed" : "undirected"}${rec.multigraph ? " multigraph" : ""} · ${rec.nodes} nodes · ${rec.edges} edges · v${rec.version}${rec.timestamp !== null && rec.timestamp !== undefined ? ` · t=${rec.timestamp}` : ""}`),
+  );
+}
+
+function renderBanner() {
+  const b = $("banner");
+  b.replaceChildren();
+  b.hidden = true;
+  if (S.view.derived) {
+    b.hidden = false;
+    b.append(
+      `Viewing a graph derived by ${S.view.title}; it is a new lineage, not part of the branches.`,
+      h("button", { type: "button", onclick: () => viewVersion(S.branches.get(S.branch)) }, "Back to branch head"),
+      h("button", { type: "button", onclick: () => newBranch(S.view.derived) }, "Start a branch from it"),
+    );
+  } else if (S.compare) {
+    b.hidden = false;
+    b.append(`Showing the diff from v${S.compare} to v${S.view.version}: added, removed and changed elements are marked.`,
+      h("button", { type: "button", onclick: () => { S.compare = null; refreshView(); } }, "Hide diff"));
+  } else if (!isHeadView()) {
+    b.hidden = false;
+    b.append(
+      `Viewing past version v${S.view.version}. New commits go on top of the head of “${S.branch}”.`,
+      h("button", { type: "button", onclick: () => viewVersion(S.branches.get(S.branch)) }, "Back to head"),
+      h("button", { type: "button", onclick: () => newBranch() }, "Branch from here"),
+    );
+  }
+}
+
+// ---------------------------------------------------------------- history panel
+
+function renderBranches() {
+  const names = S.branchOrder.filter((b) => S.branches.has(b));
+  $("branch").replaceChildren(...names.map((b) => h("option", { value: b, selected: b === S.branch }, b)));
+  const others = names.filter((b) => b !== S.branch);
+  const merge = $("merge-from");
+  const keep = merge.value;
+  merge.replaceChildren(...(others.length ? others.map((b) => h("option", { value: b, selected: b === keep }, b)) : [h("option", { value: "" }, "(no other branch)")]));
+  $("merge").disabled = !others.length;
+  $("scrub-branch").textContent = S.branch;
+}
+
+function laneOf(rec) {
+  const i = S.branchOrder.indexOf(rec.branch);
+  return i < 0 ? 0 : i;
+}
+
+function renderLog() {
+  const box = $("graph-log");
+  const commits = [...S.commits.values()].filter((c) => !c.hidden).sort((a, b) => b.order - a.order);
+  const lanes = Math.max(1, S.branchOrder.length);
+  const rowH = 36;
+  const x0 = 12;
+  const laneW = 14;
+  const textX = x0 + lanes * laneW + 6;
+  const width = Math.max(180, (box.clientWidth || 240) - 2);
+  const chars = Math.max(12, Math.floor((width - textX - 4) / 6.6));
+  const clip = (text) => (text.length > chars ? `${text.slice(0, chars - 1)}…` : text);
+  const s = svg("svg", { width, height: commits.length * rowH + 8 });
+  const row = new Map(commits.map((c, i) => [c.version, i]));
+  const cx = (c) => x0 + laneOf(c) * laneW;
+  const cy = (c) => row.get(c.version) * rowH + 18;
+  const links = svg("g", {}, s);
+  for (const c of commits) {
+    for (const [target, dashed] of [[c.parent, false], [c.mergeOf, true]]) {
+      const p = target && S.commits.get(target);
+      if (!p || !row.has(p.version)) continue;
+      const d = `M${cx(c)},${cy(c)} C${cx(c)},${cy(c) + rowH * 0.6} ${cx(p)},${cy(p) - rowH * 0.6} ${cx(p)},${cy(p)}`;
+      svg("path", { d, fill: "none", stroke: LANES[laneOf(dashed ? p : c) % LANES.length], "stroke-width": 2, "stroke-dasharray": dashed ? "4 3" : "" }, links);
+    }
+  }
+  const heads = new Map();
+  for (const [b, v] of S.branches) heads.set(v, [...(heads.get(v) ?? []), b]);
+  for (const c of commits) {
+    const g = svg("g", { class: `commit${!S.view.derived && S.view.version === c.version ? " viewed" : ""}` }, s);
+    svg("rect", { class: "hit", x: 0, y: cy(c) - rowH / 2, width, height: rowH, fill: "transparent" }, g);
+    svg("circle", { cx: cx(c), cy: cy(c), r: 5, fill: LANES[laneOf(c) % LANES.length], stroke: "var(--panel)", "stroke-width": 2 }, g);
+    const label = svg("text", { x: textX, y: cy(c) - 2 }, g);
+    label.textContent = clip(c.message || "(no message)");
+    const names = heads.get(c.version);
+    const meta = svg("text", { class: "meta", x: textX, y: cy(c) + 11 }, g);
+    meta.textContent = clip(`v${c.version}${c.timestamp !== null && c.timestamp !== undefined ? ` · t=${c.timestamp}` : ""} · ${c.nodes}n ${c.edges}e`);
+    if (names) {
+      const tag = svg("tspan", { class: "head-label", dx: 6, fill: LANES[laneOf(c) % LANES.length] }, meta);
+      tag.textContent = `⟵ ${names.join(", ")}`;
+    }
+    const title = svg("title", {}, g);
+    title.textContent = `${c.message}\nversion ${c.version}${c.parent ? `, parent ${c.parent}` : " (root)"}\ndigest ${c.digest.slice(0, 16)}…`;
+    g.addEventListener("click", () => viewVersion(c.version));
+  }
+  box.replaceChildren(s);
+}
+
+let scrubHistory = [];
+function renderScrub() {
+  const rec = head();
+  if (!rec) return;
+  scrubHistory = cg.history(rec.snapshot);
+  const scrub = $("scrub");
+  scrub.max = String(scrubHistory.length - 1);
+  const at = scrubHistory.findIndex((e) => !S.view.derived && e.version === S.view.version);
+  scrub.value = String(at < 0 ? scrubHistory.length - 1 : at);
+  scrub.disabled = scrubHistory.length < 2;
+  const e = scrubHistory[Number(scrub.value)];
+  $("scrub-label").textContent = e ? `${Number(scrub.value) + 1}/${scrubHistory.length}: ${e.message || "(no message)"}${e.timestamp !== null ? ` (t=${e.timestamp})` : ""}` : "";
+}
+
+function ensureVersion(version) {
+  if (S.commits.has(version)) return version;
+  const summary = cg.call("ancestor", { snapshot: head().snapshot, version });
+  remember(summary, { hidden: true });
+  return version;
+}
+
+// ---------------------------------------------------------------- branches, merges
+
+function newBranch(fromDerived) {
+  const input = field($("form-branch"), "name");
+  const name = input.value.trim() || `branch-${S.branchOrder.length}`;
+  if (S.branches.has(name)) return setStatus(`A branch named “${name}” already exists.`, true);
+  if (fromDerived) {
+    const prev = S.branch;
+    S.branch = name;
+    const rec = remember(fromDerived, { message: `${S.view.title} (derived)` });
+    S.branch = prev;
+    branchAt(name, rec.version);
+  } else {
+    branchAt(name, S.view.version);
+  }
+  input.value = "";
+  S.branch = name;
+  viewVersion(S.branches.get(name));
+  renderBranches();
+  setStatus(`Created and checked out branch “${name}”. Commits now go on top of it.`);
+}
+
+function mergeBranch() {
+  const other = $("merge-from").value;
+  if (!other || !S.branches.has(other)) return setStatus("Create another branch first.", true);
+  const ours = head();
+  const theirs = head(other);
+  try {
+    const rec = remember(cg.merge(ours.snapshot, theirs.snapshot, `Merge ${other} into ${S.branch}`), { mergeOf: theirs.version });
+    S.branches.set(S.branch, rec.version);
+    advanceIndex(rec);
+    viewVersion(rec.version);
+    setStatus(`Merged “${other}” into “${S.branch}” (three-way merge from their common ancestor).`);
+  } catch (e) {
+    setStatus(describe(e), true);
+  }
+}
+
+function revertViewed() {
+  if (S.view.derived) return;
+  try {
+    const rec = remember(cg.call("revert", { snapshot: head().snapshot, version: S.view.version, message: `Revert “${S.commits.get(S.view.version).message}”` }));
+    S.branches.set(S.branch, rec.version);
+    advanceIndex(rec);
+    viewVersion(rec.version);
+    setStatus("Reverted: a new commit applies the inverse of that commit's own changes.");
+  } catch (e) {
+    setStatus(describe(e), true);
+  }
+}
+
+function compareWithHead() {
+  if (S.view.derived) return;
+  const from = S.view.version;
+  const to = S.branches.get(S.branch);
+  if (from === to) return setStatus("Select an older version first; the diff goes from it to the head.", true);
+  S.view = { version: to };
+  S.compare = from;
+  refreshView();
+}
+
+// ---------------------------------------------------------------- staging and committing
+
+function stage(edit) {
+  S.pending.push(edit);
+  S.failedEdit = -1;
+  renderPending();
+  render();
+}
+
+function describeEdit(e) {
+  const attrs = e.attrs && Object.keys(e.attrs).length ? ` ${JSON.stringify(e.attrs)}` : "";
+  switch (e.op) {
+    case "add_node": return `+ node ${e.id}${attrs}`;
+    case "remove_node": return `− node ${e.id}`;
+    case "add_edge": return `+ edge ${e.u} → ${e.v} (${e.weight})${attrs}`;
+    case "set_weight": return `~ weight ${e.u} → ${e.v} = ${e.weight}`;
+    case "remove_edge": return `− edge ${e.u} → ${e.v}`;
+    case "set_node_attr": return `~ ${e.id}.${e.key} = ${JSON.stringify(e.value)}`;
+    case "remove_node_attr": return `− ${e.id}.${e.key}`;
+    case "set_edge_attr": return `~ (${e.u} → ${e.v}).${e.key} = ${JSON.stringify(e.value)}`;
+    case "remove_edge_attr": return `− (${e.u} → ${e.v}).${e.key}`;
+    default: return JSON.stringify(e);
+  }
+}
+
+function renderPending() {
+  const list = $("pending");
+  list.replaceChildren(...S.pending.map((e, i) => h("li", { class: i === S.failedEdit ? "failed" : "" }, describeEdit(e),
+    h("button", { type: "button", title: "Unstage", onclick: () => { S.pending.splice(i, 1); S.failedEdit = -1; renderPending(); render(); } }, "✕"))));
+  $("pending-count").textContent = String(S.pending.length);
+}
+
+function commitPending(message, timestamp) {
+  const parent = head();
+  try {
+    const rec = remember(cg.commit(parent.snapshot, S.pending, message, timestamp));
+    S.branches.set(S.branch, rec.version);
+    S.pending = [];
+    S.failedEdit = -1;
+    renderPending();
+    advanceIndex(rec);
+    viewVersion(rec.version);
+    setStatus(`Committed v${rec.version} on “${S.branch}”: ${rec.nodes} nodes, ${rec.edges} edges.`);
+    return true;
+  } catch (e) {
+    S.failedEdit = e instanceof ChronographError && Number.isInteger(e.details.index) ? e.details.index : -1;
+    renderPending();
+    setStatus(`Nothing was committed. ${describe(e)}`, true);
+    return false;
+  }
+}
+
+function nextNodeId() {
+  const taken = new Set(content(viewed()).nodes.map((n) => n.id));
+  for (const e of S.pending) if (e.op === "add_node") taken.add(e.id);
+  for (let i = 1; ; i++) if (!taken.has(`n${i}`)) return `n${i}`;
+}
+
+// ---------------------------------------------------------------- layout and rendering
+
+function centroid(ids) {
+  let x = 0;
+  let y = 0;
+  let n = 0;
+  for (const id of ids) {
+    const p = S.positions.get(id);
+    if (p) { x += p.x; y += p.y; n++; }
+  }
+  return n ? { x: x / n, y: y / n } : null;
+}
+
+/** Positions nodes seen for the first time near their neighbors; returns how many were placed. */
+function placeNewNodes(data) {
+  let placed = 0;
+  const neighbors = new Map();
+  for (const e of data.edges) {
+    neighbors.set(e.u, [...(neighbors.get(e.u) ?? []), e.v]);
+    neighbors.set(e.v, [...(neighbors.get(e.v) ?? []), e.u]);
+  }
+  for (const n of data.nodes) {
+    if (S.positions.has(n.id)) continue;
+    const c = centroid(neighbors.get(n.id) ?? []);
+    const angle = Math.random() * Math.PI * 2;
+    S.positions.set(n.id, c ? { x: c.x + 40 * Math.cos(angle), y: c.y + 40 * Math.sin(angle) } : { x: 260 * Math.cos(angle), y: 260 * Math.sin(angle) });
+    placed++;
+  }
+  return placed;
+}
+
+function relayout(animate = true) {
+  const rec = viewed();
+  if (!rec || rec.nodes === 0) return;
+  let layout;
+  try {
+    layout = cg.run(rec.snapshot, rec.nodes <= 60 ? "kamada_kawai_layout" : "spring_layout", rec.nodes <= 60 ? { weighted: false } : { seed: 1, iterations: 120 });
+  } catch {
+    layout = cg.run(rec.snapshot, "circular_layout");
+  }
+  applyLayout(layout, animate);
+}
+
+function applyLayout(pairs, animate = true) {
+  const scale = 300 * Math.max(1, Math.sqrt(pairs.length / 30));
+  const target = new Map(pairs.map(([id, [x, y]]) => [id, { x: x * scale, y: y * scale }]));
+  if (!animate) {
+    for (const [id, p] of target) S.positions.set(id, p);
+    render();
+    fit();
+    return;
+  }
+  const start = new Map([...target.keys()].map((id) => [id, { ...(S.positions.get(id) ?? target.get(id)) }]));
+  const t0 = performance.now();
+  const step = (now) => {
+    const t = Math.min(1, (now - t0) / 500);
+    const ease = t * (2 - t);
+    for (const [id, p] of target) {
+      const s = start.get(id);
+      S.positions.set(id, { x: s.x + (p.x - s.x) * ease, y: s.y + (p.y - s.y) * ease });
+    }
+    render();
+    if (t < 1) requestAnimationFrame(step);
+    else fit();
+  };
+  requestAnimationFrame(step);
+}
+
+function model() {
+  const rec = viewed();
+  const data = content(rec);
+  const directed = rec.directed;
+  const nodes = new Map(data.nodes.map((n) => [n.id, { id: n.id, attrs: n.attrs, state: "" }]));
+  const edges = new Map(data.edges.map((e) => [edgeKey(e.u, e.v, directed), { ...e, state: "", label: String(e.weight) }]));
+  if (S.compare) {
+    const key = `${S.compare}->${rec.version}`;
+    if (!S.diffs.has(key)) S.diffs.set(key, cg.diff(S.commits.get(S.compare).snapshot, rec.snapshot));
+    const d = S.diffs.get(key);
+    for (const id of d.added_nodes) if (nodes.has(id)) nodes.get(id).state = "added";
+    for (const id of d.removed_nodes) nodes.set(id, { id, attrs: {}, state: "removed" });
+    for (const [u, v, w] of d.added_edges) { const e = edges.get(edgeKey(u, v, directed)); if (e) e.state = "added"; }
+    for (const [u, v, w] of d.removed_edges) edges.set(edgeKey(u, v, directed), { u, v, weight: w, attrs: {}, state: "removed", label: String(w) });
+    for (const [u, v, a, b] of d.weight_changes) { const e = edges.get(edgeKey(u, v, directed)); if (e) { e.state = "changed"; e.label = `${a}→${b}`; } }
+    for (const [id] of d.node_attr_changes) { const n = nodes.get(id); if (n && !n.state) n.state = "changed"; }
+    for (const [u, v] of d.edge_attr_changes) { const e = edges.get(edgeKey(u, v, directed)); if (e && !e.state) e.state = "changed"; }
+  }
+  if (isHeadView()) {
+    for (const e of S.pending) {
+      if (e.op === "add_node" && !nodes.has(e.id)) nodes.set(e.id, { id: e.id, attrs: e.attrs ?? {}, state: "staged" });
+      if (e.op === "add_edge") {
+        const key = edgeKey(e.u, e.v, directed);
+        if (!edges.has(key)) edges.set(key, { u: e.u, v: e.v, weight: e.weight, attrs: {}, state: "staged", label: String(e.weight) });
+      }
+    }
+  }
+  return { directed, nodes, edges };
+}
+
+function colorRamp(t) {
+  const a = [148, 163, 184];
+  const b = [37, 99, 235];
+  const c = [219, 39, 119];
+  const [p, q, s] = t < 0.5 ? [a, b, t * 2] : [b, c, (t - 0.5) * 2];
+  return `rgb(${p.map((x, i) => Math.round(x + (q[i] - x) * s)).join(",")})`;
+}
+
+let elements = { nodes: new Map(), edges: [] };
+
+function render() {
+  const canvas = $("canvas");
+  if (!viewed()) return;
+  const m = model();
+  const marks = S.marks;
+  const values = marks.values;
+  let lo = Infinity;
+  let hi = -Infinity;
+  if (values) for (const v of values.values()) if (Number.isFinite(v)) { lo = Math.min(lo, v); hi = Math.max(hi, v); }
+  const norm = (v) => (Number.isFinite(v) && hi > lo ? (v - lo) / (hi - lo) : Number.isFinite(v) ? 0.5 : 0);
+  const groupOf = new Map();
+  if (marks.groups) marks.groups.forEach((g, i) => g.forEach((id) => groupOf.set(id, i)));
+  const pathEdges = new Set();
+  for (let i = 0; i + 1 < marks.path.length; i++) pathEdges.add(edgeKey(marks.path[i], marks.path[i + 1], m.directed));
+  const radius = (id) => (values && values.has(id) ? 5 + 9 * Math.sqrt(norm(values.get(id))) : 8);
+
+  canvas.replaceChildren();
+  const defs = svg("defs", {}, canvas);
+  const marker = svg("marker", { id: "arrow", viewBox: "0 0 10 10", refX: 9, refY: 5, markerWidth: 7, markerHeight: 7, orient: "auto-start-reverse" }, defs);
+  svg("path", { d: "M0,0 L10,5 L0,10 z" }, marker);
+  const { x, y, k } = S.transform;
+  const world = svg("g", { id: "world", transform: `translate(${x},${y}) scale(${k})` }, canvas);
+  const edgeLayer = svg("g", {}, world);
+  const nodeLayer = svg("g", {}, world);
+  elements = { nodes: new Map(), edges: [] };
+  const showWeights = $("show-weights").checked;
+  const showLabels = $("show-labels").checked;
+  const [s0, s1] = S.selected;
+  const selectedEdge = s0 && s1 ? edgeKey(s0, s1, m.directed) : null;
+
+  for (const [key, e] of m.edges) {
+    const classes = ["edge"];
+    if (e.state) classes.push(e.state);
+    if (pathEdges.has(key) || (!m.directed && pathEdges.has(edgeKey(e.v, e.u, false)))) classes.push("path");
+    if (marks.edges.has(key)) classes.push("marked");
+    if (key === selectedEdge) classes.push("selected");
+    const g = svg("g", { class: classes.join(" ") }, edgeLayer);
+    const line = svg("line", { "marker-end": m.directed ? "url(#arrow)" : "" }, g);
+    if (e.state === "staged") line.setAttribute("stroke-dasharray", "5 4");
+    const extra = marks.edgeLabels.get(key);
+    const text = showWeights || extra !== undefined ? svg("text", { "text-anchor": "middle" }, g) : null;
+    if (text) text.textContent = extra !== undefined ? `${e.label} · ${extra}` : e.label;
+    elements.edges.push({ e, line, text });
+  }
+  for (const n of m.nodes.values()) {
+    const classes = ["node"];
+    if (n.state) classes.push(n.state);
+    if (marks.nodes.has(n.id)) classes.push("marked");
+    if (marks.path.includes(n.id)) classes.push("path");
+    if (S.selected.includes(n.id)) classes.push("selected");
+    const g = svg("g", { class: classes.join(" "), "data-id": n.id }, nodeLayer);
+    const r = radius(n.id);
+    const c = svg("circle", { r }, g);
+    if (values && values.has(n.id)) c.style.fill = colorRamp(norm(values.get(n.id)));
+    else if (groupOf.has(n.id)) c.style.fill = PALETTE[groupOf.get(n.id) % PALETTE.length];
+    if (showLabels) {
+      const t = svg("text", { x: r + 3, y: 4 }, g);
+      t.textContent = n.id;
+    }
+    if (values && values.has(n.id)) {
+      const t = svg("text", { class: "value", x: r + 3, y: 15 }, g);
+      t.textContent = fmt(values.get(n.id));
+    }
+    const title = svg("title", {}, g);
+    title.textContent = `${n.id}${Object.keys(n.attrs ?? {}).length ? `\n${JSON.stringify(n.attrs)}` : ""}`;
+    elements.nodes.set(n.id, { g, r });
+  }
+  updatePositions();
+  renderLegend(lo, hi);
+}
+
+function updatePositions() {
+  for (const [id, { g }] of elements.nodes) {
+    const p = S.positions.get(id) ?? { x: 0, y: 0 };
+    g.setAttribute("transform", `translate(${p.x},${p.y})`);
+  }
+  for (const { e, line, text } of elements.edges) {
+    const a = S.positions.get(e.u) ?? { x: 0, y: 0 };
+    const b = S.positions.get(e.v) ?? { x: 0, y: 0 };
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const len = Math.hypot(dx, dy) || 1;
+    const ra = elements.nodes.get(e.u)?.r ?? 9;
+    const rb = (elements.nodes.get(e.v)?.r ?? 9) + (line.getAttribute("marker-end") ? 2 : 0);
+    if (e.u === e.v) {
+      line.setAttribute("x1", a.x); line.setAttribute("y1", a.y - ra);
+      line.setAttribute("x2", a.x + 0.1); line.setAttribute("y2", a.y - ra - 0.1);
+    } else {
+      line.setAttribute("x1", a.x + (dx / len) * ra);
+      line.setAttribute("y1", a.y + (dy / len) * ra);
+      line.setAttribute("x2", b.x - (dx / len) * rb);
+      line.setAttribute("y2", b.y - (dy / len) * rb);
+    }
+    if (text) {
+      text.setAttribute("x", (a.x + b.x) / 2);
+      text.setAttribute("y", (a.y + b.y) / 2 - 3);
+    }
+  }
+}
+
+function renderLegend(lo, hi) {
+  const box = $("legend");
+  const items = [];
+  if (S.compare) {
+    items.push(h("span", {}, h("i", { style: "background:var(--added)" }), "added"), h("span", {}, h("i", { style: "background:var(--removed)" }), "removed"), h("span", {}, h("i", { style: "background:var(--changed)" }), "changed"));
+  }
+  if (S.marks.values) {
+    items.push(h("span", {}, `${S.marks.label}: ${fmt(lo)}`, h("span", { class: "ramp", style: `background:linear-gradient(90deg,${colorRamp(0)},${colorRamp(0.5)},${colorRamp(1)})` }), fmt(hi)));
+  } else if (S.marks.groups) {
+    items.push(h("span", {}, `${S.marks.label}: ${S.marks.groups.length} groups`));
+  } else if (S.marks.label) {
+    items.push(h("span", {}, S.marks.label));
+  }
+  if (S.pending.length && isHeadView()) items.push(h("span", {}, h("i", { style: "border:2px dashed var(--accent)" }), `${S.pending.length} staged edit(s)`));
+  if (!items.length) items.push(h("span", {}, "Marks from queries, algorithms, diffs and indexes appear here."));
+  box.replaceChildren(...items);
+}
+
+function fit() {
+  const canvas = $("canvas");
+  const ids = [...elements.nodes.keys()];
+  if (!ids.length) {
+    S.transform = { x: canvas.clientWidth / 2, y: canvas.clientHeight / 2, k: 1 };
+    render();
+    return;
+  }
+  let minX = Infinity; let minY = Infinity; let maxX = -Infinity; let maxY = -Infinity;
+  for (const id of ids) {
+    const p = S.positions.get(id);
+    if (!p) continue;
+    minX = Math.min(minX, p.x); minY = Math.min(minY, p.y); maxX = Math.max(maxX, p.x); maxY = Math.max(maxY, p.y);
+  }
+  const w = canvas.clientWidth || 800;
+  const hgt = canvas.clientHeight || 600;
+  const pad = 60;
+  const k = Math.min(2, Math.min((w - 2 * pad) / Math.max(1, maxX - minX), (hgt - 2 * pad) / Math.max(1, maxY - minY)));
+  S.transform = { k, x: w / 2 - ((minX + maxX) / 2) * k, y: hgt / 2 - ((minY + maxY) / 2) * k };
+  render();
+}
+
+// ---------------------------------------------------------------- canvas interaction
+
+function worldPoint(event) {
+  const rect = $("canvas").getBoundingClientRect();
+  const { x, y, k } = S.transform;
+  return { x: (event.clientX - rect.left - x) / k, y: (event.clientY - rect.top - y) / k };
+}
+
+function setupCanvas() {
+  const canvas = $("canvas");
+  let drag = null;
+  // Pointer capture retargets the following click events to the canvas, so remember what the
+  // pointer went down on.
+  let downOnNode = false;
+  canvas.addEventListener("pointerdown", (event) => {
+    const node = event.target.closest?.(".node");
+    downOnNode = Boolean(node);
+    canvas.setPointerCapture(event.pointerId);
+    if (node) {
+      drag = { kind: "node", id: node.dataset.id, start: { x: event.clientX, y: event.clientY }, moved: false, shift: event.shiftKey };
+    } else {
+      drag = { kind: "pan", start: { x: event.clientX, y: event.clientY }, origin: { ...S.transform } };
+      canvas.classList.add("panning");
+    }
+  });
+  canvas.addEventListener("pointermove", (event) => {
+    if (!drag) return;
+    const dx = event.clientX - drag.start.x;
+    const dy = event.clientY - drag.start.y;
+    if (drag.kind === "pan") {
+      S.transform = { ...drag.origin, x: drag.origin.x + dx, y: drag.origin.y + dy };
+      $("world")?.setAttribute("transform", `translate(${S.transform.x},${S.transform.y}) scale(${S.transform.k})`);
+    } else if (drag.moved || Math.hypot(dx, dy) > 4) {
+      drag.moved = true;
+      S.positions.set(drag.id, worldPoint(event));
+      updatePositions();
+    }
+  });
+  canvas.addEventListener("pointerup", () => {
+    canvas.classList.remove("panning");
+    if (drag?.kind === "node" && !drag.moved) select(drag.id, drag.shift);
+    drag = null;
+  });
+  canvas.addEventListener("wheel", (event) => {
+    event.preventDefault();
+    const rect = canvas.getBoundingClientRect();
+    const px = event.clientX - rect.left;
+    const py = event.clientY - rect.top;
+    const { x, y, k } = S.transform;
+    const nk = Math.min(6, Math.max(0.1, k * Math.exp(-event.deltaY * 0.0015)));
+    S.transform = { k: nk, x: px - ((px - x) / k) * nk, y: py - ((py - y) / k) * nk };
+    $("world")?.setAttribute("transform", `translate(${S.transform.x},${S.transform.y}) scale(${S.transform.k})`);
+  }, { passive: false });
+  canvas.addEventListener("dblclick", (event) => {
+    if (downOnNode || S.view?.derived) return;
+    const id = nextNodeId();
+    S.positions.set(id, worldPoint(event));
+    if (!isHeadView()) viewVersion(S.branches.get(S.branch));
+    stage({ op: "add_node", id });
+    setStatus(`Staged node ${id}. Select two nodes (shift-click) to fill in the edge form, then commit.`);
+  });
+}
+
+function select(id, add) {
+  if (add && S.selected.length && S.selected[0] !== id) S.selected = [S.selected[0], id];
+  else S.selected = S.selected.length === 1 && S.selected[0] === id ? [] : [id];
+  const [a, b] = S.selected;
+  const node = $("form-node");
+  const edge = $("form-edge");
+  const attr = $("form-attr");
+  if (a) { field(node, "node").value = a; field(edge, "u").value = a; field(attr, "element").value = a; }
+  if (b) {
+    field(edge, "v").value = b;
+    field(attr, "element").value = `${a} -> ${b}`;
+    const e = findEdge(a, b);
+    if (e) field(edge, "weight").value = String(e.weight);
+  }
+  render();
+  renderInspector();
+}
+
+function findEdge(u, v) {
+  const rec = viewed();
+  const key = edgeKey(u, v, rec.directed);
+  return content(rec).edges.find((e) => edgeKey(e.u, e.v, rec.directed) === key);
+}
+
+// ---------------------------------------------------------------- inspector
+
+function renderInspector() {
+  const box = $("inspector");
+  const rec = viewed();
+  const [a, b] = S.selected;
+  if (!rec || !a) {
+    box.replaceChildren(h("p", { class: "muted" }, "Select a node, or shift-click a second node to inspect the edge between them."));
+    return;
+  }
+  const data = content(rec);
+  const versionText = (v) => {
+    const c = S.commits.get(v);
+    return c ? `v${v} ${c.message}` : `v${v}`;
+  };
+  const parts = [];
+  const node = data.nodes.find((n) => n.id === a);
+  if (!b) {
+    if (!node) {
+      parts.push(h("p", {}, `Node ${a} is not in this version.`));
+    } else {
+      const degree = data.edges.filter((e) => e.u === a || e.v === a).length;
+      parts.push(h("h3", {}, `Node ${a}`), h("dl", {}, h("dt", {}, "edges"), h("dd", {}, String(degree)), h("dt", {}, "attributes"), h("dd", {}, JSON.stringify(node.attrs))));
+    }
+    if (!S.view.derived) {
+      const events = cg.call("node_history", { snapshot: rec.snapshot, id: a });
+      parts.push(h("h3", {}, "History on this version's lineage"), h("ol", {}, events.map((e) => h("li", {}, `${e.after ? "added" : "removed"} in ${versionText(e.version)}`))));
+    }
+  } else {
+    const e = findEdge(a, b);
+    parts.push(h("h3", {}, `Edge ${a} ${rec.directed ? "→" : "–"} ${b}`));
+    parts.push(e ? h("dl", {}, h("dt", {}, "weight"), h("dd", {}, String(e.weight)), h("dt", {}, "attributes"), h("dd", {}, JSON.stringify(e.attrs))) : h("p", {}, "No such edge in this version."));
+    if (!S.view.derived) {
+      const events = cg.call("edge_history", { snapshot: rec.snapshot, u: a, v: b });
+      parts.push(h("h3", {}, "Weight history"), h("ol", {}, events.map((x) => h("li", {}, `${x.before ?? "absent"} → ${x.after ?? "absent"} in ${versionText(x.version)}`))));
+    }
+  }
+  box.replaceChildren(...parts);
+}
+
+// ---------------------------------------------------------------- queries
+
+const QUERIES = [
+  ["Fastest links", "MATCH (a)-[r]-(b) WHERE id(a) < id(b)\nRETURN id(a) AS a, id(b) AS b, weight(r) AS weight\nORDER BY weight, a LIMIT 8", "{}"],
+  ["Degree ranking", "MATCH (n)--(m)\nRETURN id(n) AS node, count(m) AS degree\nORDER BY degree DESC, node LIMIT 10", "{}"],
+  ["Within two hops", "MATCH (a)-[p*1..2]-(b) WHERE id(a) = $from AND b <> a\nRETURN DISTINCT id(b) AS reachable ORDER BY reachable", '{"from": "Tokyo"}'],
+  ["Hubs (by attribute)", "MATCH (n) WHERE n.kind = 'hub'\nRETURN id(n) AS hub ORDER BY hub", "{}"],
+  ["Edges by type", "MATCH (a)-[r]->(b) WHERE startNode(r) = a\nRETURN type(r) AS type, count(*) AS edges, sum(weight(r)) AS total\nORDER BY edges DESC", "{}"],
+  ["Triangles", "MATCH (a)--(b)--(c)--(a) WHERE id(a) < id(b) AND id(b) < id(c)\nRETURN id(a) AS a, id(b) AS b, id(c) AS c", "{}"],
+];
+
+function runQuery() {
+  showError("query-error", null);
+  const rec = viewed();
+  let params;
+  try {
+    params = jsonInput($("query-params").value, "Parameters") ?? {};
+  } catch (e) {
+    showError("query-error", e);
+    return;
+  }
+  const text = $("query-text").value;
+  try {
+    const t0 = performance.now();
+    const result = cg.query(rec.snapshot, text, params);
+    const ms = performance.now() - t0;
+    const data = content(rec);
+    const ids = new Set(data.nodes.map((n) => n.id));
+    const marks = emptyMarks();
+    for (const row of result.rows) {
+      for (const v of row) {
+        if (typeof v === "string" && ids.has(v)) marks.nodes.add(v);
+        if (Array.isArray(v) && v.length === 2 && typeof v[0] === "string" && ids.has(v[0]) && ids.has(v[1])) marks.edges.add(edgeKey(v[0], v[1], rec.directed));
+      }
+    }
+    marks.label = `query: ${result.rows.length} row(s)`;
+    S.marks = marks;
+    render();
+    $("query-result").replaceChildren(
+      h("p", { class: "muted small" }, `${result.rows.length} row(s) in ${ms.toFixed(1)} ms`),
+      h("table", {}, h("thead", {}, h("tr", {}, result.columns.map((c) => h("th", {}, c)))),
+        h("tbody", {}, result.rows.slice(0, 500).map((row) => h("tr", {}, row.map((v) => h("td", {}, typeof v === "string" ? v : show(v, 200))))))),
+    );
+  } catch (e) {
+    showError("query-error", e);
+    if (e instanceof ChronographError && Number.isInteger(e.details.position)) {
+      const area = $("query-text");
+      area.focus();
+      area.setSelectionRange(e.details.position, Math.min(text.length, e.details.position + 1));
+    }
+  }
+}
+
+// ---------------------------------------------------------------- algorithms
+
+const FEATURED = [
+  "pagerank", "betweenness_centrality", "closeness_centrality", "louvain_communities", "leiden_communities", "label_propagation",
+  "core_number", "shortest_path", "k_shortest_paths", "minimum_spanning_forest", "maximum_flow", "minimum_cut", "articulation_points",
+  "bridges", "greedy_color", "max_clique", "topological_sort", "traveling_salesman_problem", "kamada_kawai_layout", "spring_layout",
+];
+
+function pick() {
+  const rec = viewed();
+  const ids = content(rec).nodes.map((n) => n.id);
+  const a = S.selected[0] ?? ids[0] ?? "a";
+  const b = S.selected[1] ?? ids[ids.length - 1] ?? "b";
+  return [a, b, ids];
+}
+
+function template(name) {
+  const [a, b, ids] = pick();
+  const rec = viewed();
+  switch (name) {
+    case "shortest_path": case "shortest_path_length": case "all_shortest_paths": case "bidirectional_dijkstra": case "has_path":
+    case "dijkstra_path": case "dijkstra_path_length": case "bellman_ford_path":
+      return { source: a, target: b };
+    case "k_shortest_paths": return { source: a, target: b, k: 3 };
+    case "single_source_shortest_path_length": case "bfs": case "dfs": case "bfs_edges": return { source: a };
+    case "descendants": case "ancestors": return { node: a };
+    case "dominator_tree": return { root: a };
+    case "bfs_layers": return { sources: [a] };
+    case "maximum_flow": case "maximum_flow_value": case "minimum_cut": return { source: a, sink: b };
+    case "voronoi_cells": return { centers: [a, b] };
+    case "steiner_tree": return { terminals: [a, b, ids[Math.floor(ids.length / 2)] ?? a] };
+    case "common_neighbors": return { u: a, v: b };
+    case "k_clique_communities": case "k_truss": return { k: 3 };
+    case "modularity": return { communities: [ids] };
+    case "random_walks": return { walk_length: 6, seed: 1 };
+    case "is_isomorphic": return { other: rec.snapshot };
+    case "earliest_arrival_times": return { source: a, start: 0 };
+    case "earliest_arrival_path": return { source: a, target: b, start: 0 };
+    case "shortest_temporal_distances": return { source: a };
+    case "subgraph": return { nodes: [a, b] };
+    case "ego_graph": return { n: a, radius: 1 };
+    case "personalized_pagerank": return { personalization: { [a]: 1 } };
+    case "spring_layout": return { seed: 1 };
+    case "louvain_communities": case "leiden_communities": return name === "leiden_communities" ? { metric: "modularity" } : {};
+    default: return {};
+  }
+}
+
+const isNodeList = (x, ids) => Array.isArray(x) && x.every((v) => typeof v === "string" && ids.has(v));
+const isGroups = (x, ids) => Array.isArray(x) && x.length > 0 && x.every((g) => isNodeList(g, ids));
+const isNodeValues = (x, ids) => Array.isArray(x) && x.length > 0 && x.every((p) => Array.isArray(p) && p.length === 2 && ids.has(p[0]) && (typeof p[1] === "number" || typeof p[1] === "bigint"));
+const isLayout = (x, ids) => Array.isArray(x) && x.length > 0 && x.every((p) => Array.isArray(p) && ids.has(p[0]) && Array.isArray(p[1]) && p[1].length === 2);
+const isEdgeList = (x, ids) => Array.isArray(x) && x.length > 0 && x.every((p) => Array.isArray(p) && p.length >= 2 && ids.has(p[0]) && ids.has(p[1]));
+
+const EDGE_RESULTS = /^(find_cycle|eulerian_circuit|eulerian_path|bridges|max_weight_matching|min_weight_matching|maximal_matching|minimum_spanning_forest|minimum_spanning_edges|maximum_spanning_edges|minimum_spanning_arborescence|bfs_edges|dominator_tree|k_truss|minimum_edge_cut|steiner_tree|truss_numbers|edge_betweenness_centrality)$/;
+
+function visualize(name, result, rec) {
+  const ids = new Set(content(rec).nodes.map((n) => n.id));
+  const marks = emptyMarks();
+  marks.label = name;
+  const asPath = /path|tsp|christofides|traveling|hamiltonian|walk|cycle|dijkstra/.test(name);
+  let r = result;
+  if (EDGE_RESULTS.test(name) && isEdgeList(r, ids)) {
+    for (const e of r) {
+      const key = edgeKey(e[0], e[1], rec.directed);
+      marks.edges.add(key);
+      if (e.length > 2 && typeof e[2] !== "object") marks.edgeLabels.set(key, fmt(Number(e[2])));
+    }
+    return marks;
+  }
+  if (r && typeof r === "object" && !Array.isArray(r)) {
+    if (r.scores) r = r.scores;
+    else if (r.authorities) r = r.authorities;
+    else if (r.communities) r = r.communities;
+    else if (r.cells) r = r.cells.map(([, members]) => members);
+    else if (r.partition) r = r.partition;
+    else if (r.flows) {
+      for (const [u, v, f] of r.flows) if (f > 0) { const key = edgeKey(u, v, rec.directed); marks.edges.add(key); marks.edgeLabels.set(key, `flow ${f}`); }
+      marks.label = `${name}: value ${r.value}`;
+      return marks;
+    } else if (r.path) r = r.path;
+    else if (r.nodes) r = r.nodes;
+  }
+  if (isLayout(r, ids)) {
+    applyLayout(r);
+    marks.label = `${name} applied to the canvas`;
+  } else if (isNodeValues(r, ids)) {
+    marks.values = new Map(r.map(([id, v]) => [id, Number(v)]));
+  } else if (asPath && isNodeList(r, ids)) {
+    marks.path = r;
+  } else if (asPath && Array.isArray(r) && r.length && Array.isArray(r[0]) && (isNodeList(r[0], ids) || isNodeList(r[0][1], ids))) {
+    marks.path = isNodeList(r[0], ids) ? r[0] : r[0][1];
+    marks.label = `${name}: first of ${r.length} shown`;
+  } else if (isGroups(r, ids)) {
+    marks.groups = r;
+  } else if (isNodeList(r, ids)) {
+    r.forEach((id) => marks.nodes.add(id));
+  } else if (isEdgeList(r, ids)) {
+    for (const e of r) {
+      const key = edgeKey(e[0], e[1], rec.directed);
+      marks.edges.add(key);
+      if (e.length > 2 && typeof e[2] !== "object") marks.edgeLabels.set(key, fmt(Number(e[2])));
+    }
+  } else {
+    marks.label = "";
+  }
+  return marks;
+}
+
+function runAlgorithm() {
+  showError("algorithm-error", null);
+  const rec = viewed();
+  const name = $("algorithm").value;
+  let args;
+  try {
+    args = jsonInput($("algorithm-args").value, "Arguments") ?? {};
+  } catch (e) {
+    showError("algorithm-error", e);
+    return;
+  }
+  try {
+    const t0 = performance.now();
+    const result = cg.run(rec.snapshot, name, args);
+    const ms = performance.now() - t0;
+    $("algorithm-time").textContent = `${ms.toFixed(1)} ms`;
+    const out = [];
+    if (result && typeof result === "object" && "digest" in result && "snapshot" in result) {
+      collectDerived(S.view?.derived?.snapshot ?? null);
+      S.derived.add(result.snapshot);
+      out.push(h("p", {}, `Built a new graph: ${result.nodes} nodes, ${result.edges} edges.`),
+        h("button", { type: "button", class: "primary", onclick: () => { viewDerived(result, name); relayout(false); } }, "View it"));
+    } else {
+      S.marks = visualize(name, result, rec);
+      render();
+      if (isNodeValues(result?.scores ?? result, new Set(content(rec).nodes.map((n) => n.id)))) {
+        const pairs = [...(result.scores ?? result)].sort((p, q) => Number(q[1]) - Number(p[1])).slice(0, 15);
+        out.push(h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "node"), h("th", {}, "value"))), h("tbody", {}, pairs.map(([id, v]) => h("tr", {}, h("td", {}, id), h("td", {}, fmt(Number(v))))))));
+      }
+      out.push(h("pre", {}, show(result)));
+    }
+    $("algorithm-result").replaceChildren(...out);
+  } catch (e) {
+    showError("algorithm-error", e);
+  }
+}
+
+// ---------------------------------------------------------------- live index
+
+function logIndex(label, info) {
+  const s = info.stats ?? {};
+  const counters = Object.entries(s).filter(([k, v]) => k !== "reason" && v !== 0 && v !== false).map(([k, v]) => `${k}=${v}`).join(" ");
+  $("index-log").prepend(h("li", {}, h("span", { class: `mode ${info.mode}` }, info.mode), ` v${info.version} — ${label}`,
+    s.reason ? h("div", { class: "stats" }, `reason: ${s.reason}`) : null,
+    h("div", { class: "stats" }, counters || "no work counters"),
+    info.error_bound !== undefined ? h("div", { class: "stats" }, `L1 error bound ${info.error_bound.toExponential(2)}`) : null));
+}
+
+function indexOverlay() {
+  if (!S.index) return;
+  const data = cg.call("index_read", { index: S.index.index });
+  const marks = emptyMarks();
+  if (S.index.kind === "shortest_paths") {
+    marks.values = new Map(data.distances.map(([id, d]) => [id, Number(d)]));
+    for (const [child, parent] of data.tree) marks.edges.add(edgeKey(parent, child, viewed().directed));
+    marks.label = `distance from ${S.index.source} (index)`;
+  } else if (S.index.kind === "components") {
+    marks.groups = data.components;
+    marks.label = "components (index)";
+  } else {
+    marks.values = new Map(data.scores);
+    marks.label = "PageRank (index)";
+  }
+  S.marks = marks;
+  render();
+}
+
+function buildIndex() {
+  showError("index-error", null);
+  dropIndex();
+  const rec = head();
+  const kind = $("index-kind").value;
+  const fields = { snapshot: rec.snapshot, kind };
+  const [a] = pick();
+  const source = $("index-source").value.trim() || a;
+  if (kind === "shortest_paths") Object.assign(fields, { source, policy: $("index-policy").value });
+  if (kind === "components") Object.assign(fields, { policy: $("index-policy").value, weak: rec.directed });
+  try {
+    const info = cg.call("index", fields);
+    S.index = { ...info, kind, source, branch: S.branch };
+    $("index-source").value = kind === "shortest_paths" ? source : $("index-source").value;
+    logIndex(`built on “${rec.message}”`, info);
+    viewVersion(rec.version);
+    indexOverlay();
+    setStatus(`Index built on the head of “${S.branch}”. Commit, merge or revert on this branch to watch it update.`);
+  } catch (e) {
+    showError("index-error", e);
+  }
+}
+
+function advanceIndex(rec) {
+  if (!S.index || S.index.branch !== S.branch) return;
+  try {
+    const info = cg.call("index_at", { index: S.index.index, snapshot: rec.snapshot });
+    cg.release([], [S.index.index]);
+    S.index = { ...S.index, ...info };
+    logIndex(rec.message || "(no message)", info);
+    queueMicrotask(indexOverlay);
+  } catch (e) {
+    showError("index-error", e);
+    dropIndex();
+  }
+}
+
+function dropIndex() {
+  if (S.index) cg.release([], [S.index.index]);
+  S.index = null;
+}
+
+// ---------------------------------------------------------------- files
+
+function download() {
+  const rec = viewed();
+  const { data } = cg.call("to_bytes", { snapshot: rec.snapshot });
+  const bytes = Uint8Array.from(atob(data), (c) => c.charCodeAt(0));
+  const url = URL.createObjectURL(new Blob([bytes], { type: "application/octet-stream" }));
+  const a = h("a", { href: url, download: `chronograph-v${rec.version.replace(":", "-")}.cgs` });
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  setStatus(`Downloaded ${bytes.length} bytes (snapshot format, readable by the Rust and Python bindings).`);
+}
+
+async function importFile(file) {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  try {
+    const summary = cg.call("from_bytes", { data: btoa(binary) });
+    reset();
+    const rec = remember({ ...summary, message: summary.message || file.name });
+    S.branches.set("main", rec.version);
+    viewVersion(rec.version);
+    relayout(false);
+    refreshAll();
+    setStatus(`Opened ${file.name}: ${rec.nodes} nodes, ${rec.edges} edges (content digest ${rec.digest.slice(0, 12)}…).`);
+  } catch (e) {
+    setStatus(`Cannot open ${file.name}: ${describe(e)}`, true);
+  }
+}
+
+// ---------------------------------------------------------------- wiring
+
+function setupForms() {
+  const formError = (e) => setStatus(describe(e), true);
+  const button = (event) => event.submitter?.name;
+  $("form-node").addEventListener("submit", (event) => {
+    event.preventDefault();
+    const f = event.target;
+    try {
+      const id = field(f, "node").value.trim();
+      if (button(event) === "remove") stage({ op: "remove_node", id });
+      else stage({ op: "add_node", id, attrs: jsonInput(field(f, "attrs").value, "Attributes") });
+    } catch (e) { formError(e); }
+  });
+  $("form-edge").addEventListener("submit", (event) => {
+    event.preventDefault();
+    const f = event.target;
+    try {
+      const [u, v] = [field(f, "u").value.trim(), field(f, "v").value.trim()];
+      const which = button(event);
+      if (which === "remove") stage({ op: "remove_edge", u, v });
+      else stage({ op: which === "set" ? "set_weight" : "add_edge", u, v, weight: weightInput(field(f, "weight").value) });
+    } catch (e) { formError(e); }
+  });
+  $("form-attr").addEventListener("submit", (event) => {
+    event.preventDefault();
+    const f = event.target;
+    try {
+      const target = field(f, "element").value.split("->").map((s) => s.trim());
+      const key = field(f, "key").value.trim();
+      const remove = button(event) === "remove";
+      const value = remove ? undefined : jsonInput(field(f, "value").value, "Value");
+      if (!remove && value === undefined) throw new Error("enter a JSON value, for example \"blue\" or 3");
+      if (target.length === 2) stage(remove ? { op: "remove_edge_attr", u: target[0], v: target[1], key } : { op: "set_edge_attr", u: target[0], v: target[1], key, value });
+      else stage(remove ? { op: "remove_node_attr", id: target[0], key } : { op: "set_node_attr", id: target[0], key, value });
+    } catch (e) { formError(e); }
+  });
+  $("form-commit").addEventListener("submit", (event) => {
+    event.preventDefault();
+    const f = event.target;
+    let timestamp;
+    try {
+      const t = field(f, "timestamp").value.trim();
+      if (t && !/^-?\d+$/.test(t)) throw new Error("the timestamp must be an integer");
+      timestamp = t ? Number(t) : undefined;
+    } catch (e) { formError(e); return; }
+    const message = field(f, "message");
+    if (commitPending(message.value.trim() || `${S.pending.length} edit(s)`, timestamp)) message.value = "";
+  });
+  field($("form-commit"), "discard").addEventListener("click", () => { S.pending = []; S.failedEdit = -1; renderPending(); render(); });
+}
+
+function setupTabs() {
+  for (const tab of document.querySelectorAll(".pg-tabs button")) {
+    tab.addEventListener("click", () => {
+      for (const t of document.querySelectorAll(".pg-tabs button")) t.classList.toggle("active", t === tab);
+      for (const p of document.querySelectorAll(".pg-tab-panel")) p.hidden = p.dataset.panel !== tab.dataset.tab;
+    });
+  }
+}
+
+function setup(version) {
+  const sample = $("sample");
+  sample.replaceChildren(...Object.entries(SAMPLES).map(([k, s]) => h("option", { value: k }, s.title)));
+  $("load-sample").addEventListener("click", () => loadSample(sample.value));
+  $("export").addEventListener("click", download);
+  $("import").addEventListener("change", (event) => { const f = event.target.files?.[0]; if (f) importFile(f); event.target.value = ""; });
+  $("branch").addEventListener("change", (event) => { S.branch = event.target.value; viewVersion(S.branches.get(S.branch)); renderBranches(); });
+  $("form-branch").addEventListener("submit", (event) => { event.preventDefault(); newBranch(); });
+  $("merge").addEventListener("click", mergeBranch);
+  $("revert").addEventListener("click", revertViewed);
+  $("compare").addEventListener("click", compareWithHead);
+  $("scrub").addEventListener("input", (event) => {
+    const e = scrubHistory[Number(event.target.value)];
+    if (e) viewVersion(ensureVersion(e.version));
+  });
+  $("relayout").addEventListener("click", () => relayout(true));
+  $("fit").addEventListener("click", fit);
+  $("clear-highlight").addEventListener("click", () => { S.marks = emptyMarks(); S.compare = null; S.selected = []; refreshView(); });
+  $("show-weights").addEventListener("change", render);
+  $("show-labels").addEventListener("change", render);
+  $("query-examples").replaceChildren(...QUERIES.map(([title], i) => h("option", { value: i }, title)));
+  const setQuery = (i) => { $("query-text").value = QUERIES[i][1]; $("query-params").value = QUERIES[i][2]; };
+  $("query-examples").addEventListener("change", (event) => setQuery(Number(event.target.value)));
+  setQuery(0);
+  $("run-query").addEventListener("click", runQuery);
+  const algorithms = $("algorithm");
+  const rest = version.algorithms.filter((a) => !FEATURED.includes(a)).sort();
+  algorithms.replaceChildren(
+    h("optgroup", { label: "Featured" }, FEATURED.filter((a) => version.algorithms.includes(a)).map((a) => h("option", { value: a }, a))),
+    h("optgroup", { label: `All ${version.algorithms.length} algorithms` }, rest.map((a) => h("option", { value: a }, a))),
+  );
+  const fill = () => { $("algorithm-args").value = JSON.stringify(template(algorithms.value)); };
+  algorithms.addEventListener("change", fill);
+  $("fill-args").addEventListener("click", fill);
+  $("run-algorithm").addEventListener("click", runAlgorithm);
+  $("build-index").addEventListener("click", buildIndex);
+  $("drop-index").addEventListener("click", () => { dropIndex(); S.marks = emptyMarks(); render(); setStatus("Index stopped."); });
+  setupForms();
+  setupTabs();
+  setupCanvas();
+  window.addEventListener("resize", () => renderLog());
+}
+
+async function main() {
+  const engine = $("engine");
+  try {
+    const t0 = performance.now();
+    cg = await load(new URL("./chronograph.wasm", import.meta.url));
+    const version = cg.version();
+    engine.textContent = `engine ${version.version} · ${version.algorithms.length} algorithms · loaded in ${(performance.now() - t0).toFixed(0)} ms`;
+    engine.classList.add("ready");
+    setup(version);
+    loadSample("rail");
+    $("algorithm-args").value = JSON.stringify(template($("algorithm").value));
+    window.chronograph = cg; // for exploration from the developer console
+  } catch (e) {
+    engine.textContent = `engine failed to load: ${e.message}`;
+    engine.classList.add("failed");
+    setStatus(`The WebAssembly engine could not be loaded (${e.message}). The playground needs a browser with WebAssembly and BigInt support.`, true);
+  }
+}
+
+main();

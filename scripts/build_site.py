@@ -2,9 +2,12 @@
 """Builds the static documentation site into ``build/site`` (used by the Pages workflow).
 
 Requires the ``markdown`` package (pinned in requirements-dev.txt). Inputs: README.md, docs/*.md,
-site/ (assets and the demo pages), target/doc (rustdoc, optional), build/site/demo/data.json
-(written by scripts/demo_data.py) and build/site/demo/resilience/data.json (written by
-scripts/resilience_data.py), both with the installed library.
+site/ (assets, the demo pages and the playground), target/doc (rustdoc, optional), the playground
+engine (target/wasm32-unknown-unknown/wasm/chronograph_wasm.wasm, built with
+``cargo build --profile wasm --target wasm32-unknown-unknown -p chronograph-wasm``),
+build/site/demo/data.json (written by scripts/demo_data.py) and
+build/site/demo/resilience/data.json (written by scripts/resilience_data.py), both with the
+installed library.
 
     python scripts/build_site.py [--out build/site]
 """
@@ -24,11 +27,13 @@ ROOT = Path(__file__).resolve().parents[1]
 REPO = "https://github.com/yoichiozaki/chronograph"
 NAV = [
     ("Overview", "index.html"),
+    ("Playground", "playground/index.html"),
     ("Demo", "demo/index.html"),
     ("Resilience Lab", "demo/resilience/index.html"),
     ("Python API", "docs/python-api.html"),
     ("Library", "docs/library.html"),
     ("Query", "docs/query.html"),
+    ("WebAssembly", "docs/wasm.html"),
     ("Recipes", "docs/recipes.html"),
     ("Semantics", "docs/semantics.html"),
     ("Algorithms", "docs/algorithms.html"),
@@ -48,6 +53,7 @@ PAGES = {
     "docs/python-api.md": "docs/python-api.html",
     "docs/library.md": "docs/library.html",
     "docs/query.md": "docs/query.html",
+    "docs/wasm.md": "docs/wasm.html",
     "docs/recipes.md": "docs/recipes.html",
     "docs/semantics.md": "docs/semantics.html",
     "docs/algorithms.md": "docs/algorithms.html",
@@ -119,7 +125,7 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     out: Path = args.out
     out.mkdir(parents=True, exist_ok=True)
-    for sub in ("assets", "demo"):
+    for sub in ("assets", "demo", "playground"):
         shutil.copytree(ROOT / "site" / sub, out / sub, dirs_exist_ok=True)
     for source in PAGES:
         render(source, out)
@@ -128,6 +134,17 @@ def main(argv: list[str] | None = None) -> int:
         shutil.copytree(rustdoc, out / "rustdoc", dirs_exist_ok=True)
     else:
         print("warning: target/doc missing; run `cargo doc --no-deps -p chronograph-core` first", file=sys.stderr)
+    wasm = out / "playground" / "chronograph.wasm"
+    built = ROOT / "target" / "wasm32-unknown-unknown" / "wasm" / "chronograph_wasm.wasm"
+    if built.exists():
+        shutil.copyfile(built, wasm)
+    if not wasm.exists():
+        print(
+            "error: the playground engine is missing; run `cargo build --locked --profile wasm "
+            "--target wasm32-unknown-unknown -p chronograph-wasm` first",
+            file=sys.stderr,
+        )
+        return 1
     if not (out / "demo" / "data.json").exists():
         print("error: demo data missing; run `python scripts/demo_data.py` first", file=sys.stderr)
         return 1

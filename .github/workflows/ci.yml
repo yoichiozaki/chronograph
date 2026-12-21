@@ -46,8 +46,8 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
         run: |
-          cargo doc --no-deps --locked -p chronograph-core -p chronograph-ext-example
-          cargo test --doc --locked -p chronograph-core -p chronograph-ext-example
+          cargo doc --no-deps --locked -p chronograph-core -p chronograph-ext-example -p chronograph-wasm
+          cargo test --doc --locked -p chronograph-core -p chronograph-ext-example -p chronograph-wasm
       - name: Release-mode test suite
         run: cargo test --release --locked
       - if: always()
@@ -123,6 +123,26 @@ jobs:
         run: |
           cargo +1.88.0 build --locked -p chronograph-core
           cargo +1.88.0 test --locked -p chronograph-core --lib
+
+  wasm:
+    # The protocol tests run natively in every `cargo test`; this job checks the real wasm32
+    # build (single-threaded fallback, memory growth, the JavaScript wrapper) under Node.js.
+    name: WebAssembly module + JavaScript smoke test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust toolchain (rust-toolchain.toml) with the wasm32 target
+        run: rustup toolchain install && rustup target add wasm32-unknown-unknown && rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build the module
+        run: cargo build --locked --profile wasm --target wasm32-unknown-unknown -p chronograph-wasm
+      - name: Smoke test through the JavaScript wrapper (runner's Node.js)
+        run: |
+          node --version
+          ls -l target/wasm32-unknown-unknown/wasm/chronograph_wasm.wasm
+          node tests/wasm/smoke.mjs
 
   python:
     # Each leg builds the wheel family an installer would pick for its interpreter (cp311-abi3,

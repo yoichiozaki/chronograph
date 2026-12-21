@@ -1,0 +1,308 @@
+//! Typed access to the fields of a request object. Every field must be read: a field the
+//! operation does not know (usually a typo) is an error rather than silently ignored.
+
+use std::cell::RefCell;
+
+use crate::convert::{ApiError, read_float, read_int};
+use crate::json::Json;
+
+pub(crate) struct Args<'a> {
+    what: String,
+    entries: &'a [(String, Json)],
+    used: RefCell<Vec<bool>>,
+}
+
+fn mistyped(field: &str, expected: &str, got: &Json) -> ApiError {
+    ApiError::request(format!(
+        "{field} must be {expected}, not {}",
+        got.type_name()
+    ))
+}
+
+impl<'a> Args<'a> {
+    /// The fields of `j`, which must be an object; `what` names it in error messages.
+    pub(crate) fn new(j: &'a Json, what: impl Into<String>) -> Result<Self, ApiError> {
+        let what = what.into();
+        match j {
+            Json::Obj(entries) => Ok(Args {
+                what,
+                entries,
+                used: RefCell::new(vec![false; entries.len()]),
+            }),
+            other => Err(mistyped(&what, "an object", other)),
+        }
+    }
+
+    /// The name of `key` in error messages.
+    pub(crate) fn field(&self, key: &str) -> String {
+        format!("{}.{key}", self.what)
+    }
+
+    /// The value of `key`; an explicit `null` counts as absent.
+    pub(crate) fn opt(&self, key: &str) -> Option<&'a Json> {
+        let i = self.entries.iter().position(|(k, _)| k == key)?;
+        self.used.borrow_mut()[i] = true;
+        match &self.entries[i].1 {
+            Json::Null => None,
+            value => Some(value),
+        }
+    }
+
+    pub(crate) fn req(&self, key: &str) -> Result<&'a Json, ApiError> {
+        self.opt(key)
+            .ok_or_else(|| ApiError::request(format!("missing field {}", self.field(key))))
+    }
+
+    pub(crate) fn str(&self, key: &str) -> Result<&'a str, ApiError> {
+        match self.req(key)? {
+            Json::Str(s) => Ok(s),
+            other => Err(mistyped(&self.field(key), "a string", other)),
+        }
+    }
+
+    pub(crate) fn opt_str(&self, key: &str) -> Result<Option<&'a str>, ApiError> {
+        match self.opt(key) {
+            None => Ok(None),
+            Some(Json::Str(s)) => Ok(Some(s)),
+            Some(other) => Err(mistyped(&self.field(key), "a string", other)),
+        }
+    }
+
+    pub(crate) fn str_or(&self, key: &str, default: &'a str) -> Result<&'a str, ApiError> {
+        Ok(self.opt_str(key)?.unwrap_or(default))
+    }
+
+    pub(crate) fn bool_or(&self, key: &str, default: bool) -> Result<bool, ApiError> {
+        match self.opt(key) {
+            None => Ok(default),
+            Some(Json::Bool(b)) => Ok(*b),
+            Some(other) => Err(mistyped(&self.field(key), "a boolean", other)),
+        }
+    }
+
+    pub(crate) fn opt_bool(&self, key: &str) -> Result<Option<bool>, ApiError> {
+        match self.opt(key) {
+            None => Ok(None),
+            Some(Json::Bool(b)) => Ok(Some(*b)),
+            Some(other) => Err(mistyped(&self.field(key), "a boolean", other)),
+        }
+    }
+
+    pub(crate) fn opt_f64(&self, key: &str) -> Result<Option<f64>, ApiError> {
+        self.opt(key)
+            .map(|j| read_float(j, &self.field(key)))
+            .transpose()
+    }
+
+    pub(crate) fn f64_or(&self, key: &str, default: f64) -> Result<f64, ApiError> {
+        Ok(self.opt_f64(key)?.unwrap_or(default))
+    }
+
+    pub(crate) fn f64(&self, key: &str) -> Result<f64, ApiError> {
+        self.opt_f64(key)?
+            .ok_or_else(|| ApiError::request(format!("missing field {}", self.field(key))))
+    }
+
+    fn opt_int<T: TryFrom<i128>>(&self, key: &str, range: &str) -> Result<Option<T>, ApiError> {
+        let Some(j) = self.opt(key) else {
+            return Ok(None);
+        };
+        let field = self.field(key);
+        let i = read_int(j, &field)?;
+        T::try_from(i)
+            .map(Some)
+            .map_err(|_| ApiError::request(format!("{field} must be {range}, not {i}")))
+    }
+
+    fn int<T: TryFrom<i128>>(&self, key: &str, range: &str) -> Result<T, ApiError> {
+        self.opt_int(key, range)?
+            .ok_or_else(|| ApiError::request(format!("missing field {}", self.field(key))))
+    }
+
+    pub(crate) fn u64(&self, key: &str) -> Result<u64, ApiError> {
+        self.int(key, "an unsigned 64-bit integer")
+    }
+
+    pub(crate) fn i64(&self, key: &str) -> Result<i64, ApiError> {
+        self.int(key, "a signed 64-bit integer")
+    }
+
+    pub(crate) fn opt_i64(&self, key: &str) -> Result<Option<i64>, ApiError> {
+        self.opt_int(key, "a signed 64-bit integer")
+    }
+
+    pub(crate) fn usize(&self, key: &str) -> Result<usize, ApiError> {
+        self.int(key, "a nonnegative integer")
+    }
+
+    pub(crate) fn opt_usize(&self, key: &str) -> Result<Option<usize>, ApiError> {
+        self.opt_int(key, "a nonnegative integer")
+    }
+
+    pub(crate) fn usize_or(&self, key: &str, default: usize) -> Result<usize, ApiError> {
+        Ok(self.opt_usize(key)?.unwrap_or(default))
+    }
+
+    pub(crate) fn u32_or(&self, key: &str, default: u32) -> Result<u32, ApiError> {
+        Ok(self
+            .opt_int(key, "a nonnegative 32-bit integer")?
+            .unwrap_or(default))
+    }
+
+    pub(crate) fn u64_or(&self, key: &str, default: u64) -> Result<u64, ApiError> {
+        Ok(self
+            .opt_int(key, "an unsigned 64-bit integer")?
+            .unwrap_or(default))
+    }
+
+    pub(crate) fn opt_u128(&self, key: &str) -> Result<Option<u128>, ApiError> {
+        self.opt_int(key, "a nonnegative integer")
+    }
+
+    pub(crate) fn u128_or(&self, key: &str, default: u128) -> Result<u128, ApiError> {
+        Ok(self.opt_u128(key)?.unwrap_or(default))
+    }
+
+    /// An array of strings (node IDs).
+    pub(crate) fn opt_strings(&self, key: &str) -> Result<Option<Vec<&'a str>>, ApiError> {
+        let Some(j) = self.opt(key) else {
+            return Ok(None);
+        };
+        let field = self.field(key);
+        match j {
+            Json::Arr(items) => items
+                .iter()
+                .map(|x| match x {
+                    Json::Str(s) => Ok(s.as_str()),
+                    other => Err(mistyped(&format!("{field}[]"), "a string", other)),
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map(Some),
+            other => Err(mistyped(&field, "an array of strings", other)),
+        }
+    }
+
+    pub(crate) fn strings(&self, key: &str) -> Result<Vec<&'a str>, ApiError> {
+        self.opt_strings(key)?
+            .ok_or_else(|| ApiError::request(format!("missing field {}", self.field(key))))
+    }
+
+    /// An array of arrays of strings (groups of node IDs).
+    pub(crate) fn opt_groups(&self, key: &str) -> Result<Option<Vec<Vec<&'a str>>>, ApiError> {
+        let Some(j) = self.opt(key) else {
+            return Ok(None);
+        };
+        let field = self.field(key);
+        let bad = || ApiError::request(format!("{field} must be an array of arrays of strings"));
+        let Json::Arr(groups) = j else {
+            return Err(bad());
+        };
+        groups
+            .iter()
+            .map(|g| match g {
+                Json::Arr(items) => items
+                    .iter()
+                    .map(|x| match x {
+                        Json::Str(s) => Ok(s.as_str()),
+                        _ => Err(bad()),
+                    })
+                    .collect::<Result<Vec<_>, _>>(),
+                _ => Err(bad()),
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some)
+    }
+
+    /// Node pairs: an array of two-string arrays.
+    pub(crate) fn opt_pairs(&self, key: &str) -> Result<Option<Vec<(&'a str, &'a str)>>, ApiError> {
+        let Some(groups) = self.opt_groups(key)? else {
+            return Ok(None);
+        };
+        groups
+            .into_iter()
+            .map(|g| match g[..] {
+                [u, v] => Ok((u, v)),
+                _ => Err(ApiError::request(format!(
+                    "{} must hold pairs of node IDs",
+                    self.field(key)
+                ))),
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some)
+    }
+
+    /// An object mapping node IDs to numbers.
+    pub(crate) fn opt_weights(&self, key: &str) -> Result<Option<Vec<(&'a str, f64)>>, ApiError> {
+        let Some(j) = self.opt(key) else {
+            return Ok(None);
+        };
+        let field = self.field(key);
+        match j {
+            Json::Obj(entries) => entries
+                .iter()
+                .map(|(k, v)| Ok((k.as_str(), read_float(v, &field)?)))
+                .collect::<Result<Vec<_>, _>>()
+                .map(Some),
+            other => Err(mistyped(&field, "an object of numbers", other)),
+        }
+    }
+
+    /// An array of nonnegative integers.
+    pub(crate) fn usizes(&self, key: &str) -> Result<Vec<usize>, ApiError> {
+        let field = self.field(key);
+        match self.req(key)? {
+            Json::Arr(items) => items
+                .iter()
+                .map(|x| {
+                    let i = read_int(x, &field)?;
+                    usize::try_from(i).map_err(|_| {
+                        ApiError::request(format!("{field} must hold nonnegative integers"))
+                    })
+                })
+                .collect(),
+            other => Err(mistyped(&field, "an array of integers", other)),
+        }
+    }
+
+    /// A matrix of numbers (an array of arrays).
+    pub(crate) fn matrix(&self, key: &str) -> Result<Vec<Vec<f64>>, ApiError> {
+        let field = self.field(key);
+        let bad = || ApiError::request(format!("{field} must be an array of arrays of numbers"));
+        let Json::Arr(rows) = self.req(key)? else {
+            return Err(bad());
+        };
+        rows.iter()
+            .map(|row| match row {
+                Json::Arr(items) => items.iter().map(|x| read_float(x, &field)).collect(),
+                _ => Err(bad()),
+            })
+            .collect()
+    }
+
+    /// A 2D point `[x, y]`.
+    pub(crate) fn point_or(&self, key: &str, default: (f64, f64)) -> Result<(f64, f64), ApiError> {
+        let Some(j) = self.opt(key) else {
+            return Ok(default);
+        };
+        let field = self.field(key);
+        match j {
+            Json::Arr(items) if items.len() == 2 => Ok((
+                read_float(&items[0], &field)?,
+                read_float(&items[1], &field)?,
+            )),
+            other => Err(mistyped(&field, "an array [x, y]", other)),
+        }
+    }
+
+    /// Fails on the first field nobody read.
+    pub(crate) fn finish(&self) -> Result<(), ApiError> {
+        let used = self.used.borrow();
+        match self.entries.iter().zip(used.iter()).find(|(_, u)| !**u) {
+            Some(((key, _), _)) => Err(ApiError::request(format!(
+                "unknown field {}",
+                self.field(key)
+            ))),
+            None => Ok(()),
+        }
+    }
+}

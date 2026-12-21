@@ -1,0 +1,165 @@
+// Smoke test of the real WebAssembly module through the JavaScript wrapper (run by CI and by
+// `python scripts/verify.py`): node tests/wasm/smoke.mjs [path/to/chronograph_wasm.wasm]
+//
+// It exercises what only the wasm32 build can get wrong: the exports and memory protocol,
+// memory growth during a request, the single-threaded fallback of the parallel algorithms,
+// hashing and allocation at runtime, exact integers through BigInt, and error reporting.
+
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { ChronographError, decode, encode, float, load } from "../../site/playground/chronograph.js";
+
+const path = process.argv[2] ?? "target/wasm32-unknown-unknown/wasm/chronograph_wasm.wasm";
+const cg = await load(await readFile(path));
+let checks = 0;
+const check = (label, fn) => {
+  fn();
+  checks += 1;
+  console.log(`ok - ${label}`);
+};
+
+check("version and algorithm list", () => {
+  const v = cg.version();
+  assert.match(v.version, /^\d+\.\d+\.\d+/);
+  assert.ok(v.algorithms.length >= 150, `${v.algorithms.length} algorithms`);
+  assert.ok(v.algorithms.includes("pagerank"));
+});
+
+const base = cg.create({
+  directed: false,
+  message: "base",
+  edits: [
+    ..."abcdef".split("").map((id) => ({ op: "add_node", id })),
+    { op: "add_edge", u: "a", v: "b", weight: 1 },
+    { op: "add_edge", u: "b", v: "c", weight: 2 },
+    { op: "add_edge", u: "a", v: "c", weight: 2 },
+    { op: "add_edge", u: "c", v: "d", weight: 1 },
+    { op: "add_edge", u: "d", v: "e", weight: 3 },
+    { op: "add_edge", u: "e", v: "f", weight: 1 },
+  ],
+});
+
+check("create, commit, diff and merge", () => {
+  assert.equal(base.nodes, 6);
+  assert.equal(base.edges, 6);
+  const left = cg.commit(base.snapshot, [{ op: "set_weight", u: "a", v: "b", weight: 9 }], "left");
+  const right = cg.commit(base.snapshot, [{ op: "add_node", id: "g" }], "right");
+  const d = cg.diff(base.snapshot, left.snapshot);
+  assert.deepEqual(d.weight_changes, [["a", "b", 1, 9]]);
+  const merged = cg.merge(left.snapshot, right.snapshot, "both");
+  assert.equal(merged.nodes, 7);
+  assert.deepEqual(
+    cg.history(merged.snapshot).map((e) => e.message),
+    ["base", "left", "both"],
+  );
+});
+
+check("merge conflicts throw ChronographError with details", () => {
+  const x = cg.commit(base.snapshot, [{ op: "set_weight", u: "a", v: "b", weight: 5 }]);
+  const y = cg.commit(base.snapshot, [{ op: "set_weight", u: "a", v: "b", weight: 6 }]);
+  assert.throws(
+    () => cg.merge(x.snapshot, y.snapshot),
+    (e) =>
+      e instanceof ChronographError &&
+      e.name === "MergeConflictError" &&
+      e.details.conflicts[0].kind === "edge" &&
+      e.details.conflicts[0].ours === 5,
+  );
+});
+
+check("exact 64-bit weights through BigInt", () => {
+  const max = 18446744073709551615n;
+  const s = cg.commit(base.snapshot, [{ op: "set_weight", u: "e", v: "f", weight: max }]);
+  const edge = cg.content(s.snapshot).edges.find((e) => e.u === "e" && e.v === "f");
+  assert.equal(edge.weight, max);
+  assert.throws(
+    () => cg.commit(base.snapshot, [{ op: "set_weight", u: "e", v: "f", weight: max + 1n }]),
+    (e) => e.name === "RequestError",
+  );
+  assert.throws(
+    () => cg.commit(base.snapshot, [{ op: "set_weight", u: "e", v: "f", weight: 1.5 }]),
+    (e) => e.name === "RequestError",
+  );
+});
+
+check("attribute values round-trip (BigInt, NaN, -0, tag-like keys)", () => {
+  const value = { big: -9223372036854775808n, nan: NaN, inf: -Infinity, zero: -0, esc: { $int: "x" }, list: [1, 2.5, null] };
+  const s = cg.commit(base.snapshot, [{ op: "set_node_attr", id: "a", key: "v", value }]);
+  const node = cg.content(s.snapshot).nodes.find((n) => n.id === "a");
+  assert.deepEqual(node.attrs.v, value);
+  assert.ok(Object.is(node.attrs.v.zero, -0));
+  assert.deepEqual(decode(JSON.parse(JSON.stringify(encode(value)))), value);
+  const asInt = cg.commit(base.snapshot, [{ op: "set_node_attr", id: "a", key: "k", value: 1 }]);
+  const asFloat = cg.commit(base.snapshot, [{ op: "set_node_attr", id: "a", key: "k", value: float(1) }]);
+  assert.notEqual(asInt.digest, asFloat.digest, "Int(1) and Float(1.0) are different values");
+});
+
+check("queries with parameters", () => {
+  const r = cg.query(base.snapshot, "MATCH (a)-[r]-(b) WHERE weight(r) >= $min AND id(a) < id(b) RETURN id(a) AS a, id(b) AS b ORDER BY a", { min: 2 });
+  assert.deepEqual(r.columns, ["a", "b"]);
+  assert.deepEqual(r.rows, [["a", "c"], ["b", "c"], ["d", "e"]]);
+  assert.throws(() => cg.query(base.snapshot, "MATCH (n) RETURN 😀"), (e) => e.name === "QuerySyntaxError" && e.details.position === 17);
+});
+
+check("time travel and snapshots as bytes", () => {
+  const t1 = cg.commit(base.snapshot, [{ op: "add_node", id: "x" }], "t1", 100);
+  const t2 = cg.commit(t1.snapshot, [{ op: "remove_node", id: "x" }], "t2", 200);
+  assert.equal(cg.call("as_of", { snapshot: t2.snapshot, time: 150 }).nodes, 7);
+  const { data } = cg.call("to_bytes", { snapshot: t2.snapshot });
+  const back = cg.call("from_bytes", { data });
+  assert.equal(back.digest, t2.digest);
+});
+
+check("parallel algorithms fall back to one thread; results are deterministic", () => {
+  // Large enough to take the threaded path of betweenness on native targets.
+  const n = 400;
+  const edits = [];
+  for (let i = 0; i < n; i++) edits.push({ op: "add_node", id: `n${i}` });
+  for (let i = 0; i < n; i++) {
+    for (const step of [1, 7, 31]) edits.push({ op: "add_edge", u: `n${i}`, v: `n${(i + step) % n}`, weight: 1 + ((i * step) % 5) });
+  }
+  const big = cg.create({ directed: false, edits });
+  const a = cg.run(big.snapshot, "betweenness_centrality");
+  const b = cg.run(big.snapshot, "betweenness_centrality");
+  assert.equal(a.length, n);
+  assert.deepEqual(a, b);
+  const pr = cg.run(big.snapshot, "pagerank");
+  assert.ok(pr.converged);
+  const total = pr.scores.reduce((sum, [, x]) => sum + x, 0);
+  assert.ok(Math.abs(total - 1) < 1e-9, `PageRank sums to ${total}`);
+  cg.release([big.snapshot]);
+});
+
+check("memory growth during a request", () => {
+  const edits = [];
+  for (let i = 0; i < 30000; i++) edits.push({ op: "add_node", id: `node-${i}-${"x".repeat(20)}` });
+  const before = cg.call("handles").snapshots;
+  const huge = cg.create({ edits });
+  assert.equal(huge.nodes, 30000);
+  assert.equal(cg.content(huge.snapshot).nodes.length, 30000);
+  cg.release([huge.snapshot]);
+  assert.equal(cg.call("handles").snapshots, before);
+});
+
+check("incremental shortest paths move between versions", () => {
+  const index = cg.call("index", { snapshot: base.snapshot, kind: "shortest_paths", source: "a" });
+  const next = cg.commit(base.snapshot, [{ op: "add_edge", u: "a", v: "e", weight: 1 }]);
+  const moved = cg.call("index_at", { index: index.index, snapshot: next.snapshot });
+  assert.equal(moved.mode, "incremental");
+  assert.deepEqual(cg.call("index_read", { index: moved.index, node: "f" }), { distance: 2, path: ["a", "e", "f"] });
+});
+
+check("layouts and operators", () => {
+  const layout = new Map(cg.run(base.snapshot, "spring_layout", { seed: 1 }));
+  assert.equal(layout.size, 6);
+  const ego = cg.run(base.snapshot, "ego_graph", { n: "c" });
+  assert.equal(ego.nodes, 4);
+});
+
+check("malformed requests never break the instance", () => {
+  assert.throws(() => cg.call("no_such_op"), (e) => e.name === "RequestError");
+  assert.throws(() => cg.call("info", { snapshot: 99999 }), (e) => e.name === "HandleError");
+  assert.equal(cg.version().algorithms.length > 0, true);
+});
+
+console.log(`${checks} checks passed`);
