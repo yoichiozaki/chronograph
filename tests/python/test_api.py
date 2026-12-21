@@ -9,7 +9,7 @@ import time
 import unittest
 import weakref
 from collections.abc import Callable, Iterator
-from typing import Any
+from typing import Any, assert_type
 
 import chronograph as cg
 
@@ -485,6 +485,39 @@ class Lifetimes(unittest.TestCase):
 
 
 class Interpreter(unittest.TestCase):
+    def test_returned_classes_cannot_be_constructed(self) -> None:
+        # Snapshots, indexes and repository records come from functions and methods only; the
+        # stubs reject direct construction too (strict mypy reports an unused ignore otherwise).
+        calls: list[Callable[[], object]] = [
+            lambda: cg.Snapshot(),  # type: ignore[call-arg]
+            lambda: cg.Paths(),  # type: ignore[call-arg]
+            lambda: cg.Components(),  # type: ignore[call-arg]
+            lambda: cg.StrongComponents(),  # type: ignore[call-arg]
+            lambda: cg.Triangles(),  # type: ignore[call-arg]
+            lambda: cg.CoreNumbers(),  # type: ignore[call-arg]
+            lambda: cg.MaxFlow(),  # type: ignore[call-arg]
+            lambda: cg.PageRankIndex(),  # type: ignore[call-arg]
+            lambda: cg.LocalIndex(),  # type: ignore[call-arg]
+            lambda: cg.CommitInfo(),  # type: ignore[call-arg]
+            lambda: cg.RepositoryServer(),  # type: ignore[call-arg]
+            lambda: cg.Transaction(),  # type: ignore[call-arg]
+        ]
+        for call in calls:
+            with self.assertRaisesRegex(TypeError, "cannot create"):
+                call()
+        s = cg.from_edges([("a", "b")], directed=False)
+        assert_type(s, cg.Snapshot)
+        assert_type(cg.sssp(s, "a"), cg.Paths)
+        assert_type(cg.connectivity(s), cg.Components)
+        assert_type(cg.strong_components(cg.from_edges([("a", "b")])), cg.StrongComponents)
+        assert_type(cg.triangles(s), cg.Triangles)
+        assert_type(cg.core_numbers(s), cg.CoreNumbers)
+        assert_type(cg.max_flow(s, "a", "b"), cg.MaxFlow)
+        assert_type(cg.pagerank_index(s), cg.PageRankIndex)
+        assert_type(cg.local_index(s, lambda snapshot, node: 1), cg.LocalIndex)
+        assert_type(cg.Graph(), cg.Graph)
+        assert_type(cg.Diff(), cg.Diff)
+
     def test_keyword_arguments_and_signatures(self) -> None:
         import inspect
 
