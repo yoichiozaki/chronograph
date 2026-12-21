@@ -59,7 +59,9 @@ Then, per version: fresh venv under a temporary path containing spaces,
 wheel install, provenance check (the loaded native module lives in that venv),
 `python -I <absolute path>/acceptance/test_public.py` from outside the checkout, the examples
 (`what_if.py`, `quickstart.py`, `typed_consumer.py`), installation of `requirements-test.txt`, the
-whole Python test suite (`python -I -m unittest discover tests/python`, NetworkX required), and
+whole Python test suite (`python -I -m unittest discover tests/python`, NetworkX required, and on
+CPython 3.13 NumPy too, so that the NumPy conversions of `from_networkx` run on one version while
+the others test the package without it), and
 `mypy.stubtest` comparing `_native.pyi` with the compiled module. Finally `mypy --strict` over the
 examples and the Python tests against an installed wheel, an install from the sdist (compiles the
 extension) followed by acceptance, and an external Cargo project that depends on

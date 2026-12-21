@@ -43,6 +43,8 @@ EVIDENCE_ROOT = ROOT / "build" / "evidence"
 PINNED_RUST = "1.100.1"
 # Tested CPython versions: GIL-enabled 3.11-3.15 and the free-threaded builds 3.14t and 3.15t.
 PYTHONS = ("3.11", "3.12", "3.13", "3.14", "3.15", "3.14t", "3.15t")
+# The version whose installed-wheel tests require NumPy (requirements-test.txt installs it there).
+NUMPY_PYTHON = "3.13"
 FINGERPRINT_INPUTS = (
     "Cargo.toml",
     "Cargo.lock",
@@ -690,15 +692,19 @@ def install_test_requirements(r: Runner, py: Path, label: str) -> bool:
     )
 
 
-def python_tests(r: Runner, py: Path, cwd: Path, label: str) -> None:
+def python_tests(r: Runner, py: Path, cwd: Path, label: str, *, numpy: bool = False) -> None:
     """Runs every tests/python module against the installed package; NetworkX must be present
-    (CHRONOGRAPH_REQUIRE_NETWORKX=1 turns a missing oracle into a failure instead of a skip). A
-    suite that hangs fails after 30 minutes instead of blocking the run."""
+    (CHRONOGRAPH_REQUIRE_NETWORKX=1 turns a missing oracle into a failure instead of a skip), and
+    with ``numpy`` NumPy too (CHRONOGRAPH_REQUIRE_NUMPY=1). A suite that hangs fails after 30
+    minutes instead of blocking the run."""
+    env = dict(r.env, CHRONOGRAPH_REQUIRE_NETWORKX="1")
+    if numpy:
+        env["CHRONOGRAPH_REQUIRE_NUMPY"] = "1"
     r.run(
-        f"{label}Python test suite (installed wheel, -I, unittest discover)",
+        f"{label}Python test suite (installed wheel, -I, unittest discover{', NumPy required' if numpy else ''})",
         [py, "-I", "-m", "unittest", "discover", "-s", PY_TESTS, "-t", PY_TESTS],
         cwd=cwd,
-        env=dict(r.env, CHRONOGRAPH_REQUIRE_NETWORKX="1"),
+        env=env,
         parse=unittest_counts,
         timeout=1800,
     )
@@ -800,7 +806,7 @@ def _profile_dist(r: Runner, pythons: Sequence[str], tmp: Path) -> None:
         for ex in ("what_if.py", "quickstart.py", "typed_consumer.py"):
             r.run(f"[{version}] example {ex}", [py, "-I", ROOT / "examples" / ex], cwd=outside)
         if install_test_requirements(r, py, f"[{version}] "):
-            python_tests(r, py, outside, f"[{version}] ")
+            python_tests(r, py, outside, f"[{version}] ", numpy=version == NUMPY_PYTHON)
         stubtest(r, py, outside, f"[{version}] ")
         typed_target = py
     tools = tool_python(r)

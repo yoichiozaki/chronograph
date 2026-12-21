@@ -18,7 +18,8 @@ that script after changing `Cargo.lock`.
 - CPython 3.11–3.15 (and optionally the free-threaded 3.14t / 3.15t builds) and
   [uv](https://docs.astral.sh/uv/) (`uv python install 3.11 3.15 3.15t` fetches interpreters).
   Development tools are pinned in `requirements-dev.txt` and installed automatically into
-  `build/tools/venv` by `scripts/verify.py`; test-only dependencies (NetworkX) are pinned in
+  `build/tools/venv` by `scripts/verify.py`; test-only dependencies (NetworkX, and NumPy for
+  CPython 3.13, the version whose installed-wheel tests require it) are pinned in
   `requirements-test.txt`.
 
 ## Workflow

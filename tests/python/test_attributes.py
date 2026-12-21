@@ -21,6 +21,8 @@ except ImportError:  # pragma: no cover - depends on the environment
     nx = None
 
 REQUIRE_NETWORKX = os.environ.get("CHRONOGRAPH_REQUIRE_NETWORKX") == "1"
+# Set by scripts/verify.py on the interpreter where requirements-test.txt installs NumPy.
+REQUIRE_NUMPY = os.environ.get("CHRONOGRAPH_REQUIRE_NUMPY") == "1"
 
 
 def social(directed: bool = False) -> cg.Snapshot:
@@ -508,6 +510,8 @@ class NetworkXAttributes(unittest.TestCase):
         try:
             import numpy as np
         except ImportError:
+            if REQUIRE_NUMPY:
+                self.fail("numpy is required (CHRONOGRAPH_REQUIRE_NUMPY=1) but not installed")
             self.skipTest("numpy is not installed")
         g = nx.Graph()
         g.add_node("a", n=np.int64(3), flag=np.bool_(True), vec=np.array([1.5, 2.5]))
@@ -515,6 +519,17 @@ class NetworkXAttributes(unittest.TestCase):
         s = cg.from_networkx(g, attributes=True)
         self.assertEqual(s.node_attrs("a"), {"flag": True, "n": 3, "vec": [1.5, 2.5]})
         self.assertEqual(s.edges(data=True), [("a", "b", 2, {"f": 0.5})])
+        # Weights at the boundaries of the exact u64 range, as NumPy scalars.
+        bounds = nx.DiGraph()
+        bounds.add_edge("a", "b", weight=np.uint64(2**64 - 1))
+        bounds.add_edge("b", "c", weight=np.uint8(0))
+        self.assertEqual(cg.from_networkx(bounds).edges(), [("a", "b", 2**64 - 1), ("b", "c", 0)])
+        bounds.add_edge("c", "a", weight=np.int64(-1))
+        with self.assertRaises(cg.InvalidWeightError):
+            cg.from_networkx(bounds)
+        bounds.add_edge("c", "a", weight=np.float64(1.0))
+        with self.assertRaises(TypeError):
+            cg.from_networkx(bounds)
         # Object arrays (common in tabular data) may hold NumPy scalars and arrays themselves.
         mixed = np.array([np.int64(7), "x", np.array([np.int32(1), np.float64(0.5)], dtype=object)], dtype=object)
         boxed = np.array(np.uint8(4), dtype=object)
