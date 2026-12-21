@@ -516,6 +516,36 @@ class SpectralTests(unittest.TestCase):
                 got = alg.effective_graph_resistance(s, weighted=weighted)
                 self.assertAlmostEqual(got / float(total), 1.0, places=9)
 
+    def test_resistance_is_exact_at_every_weight_scale(self) -> None:
+        # Large or mixed resistances put the small Laplacian eigenvalues below the rounding
+        # error of the large ones; a single 2**44 resistor once came out as 0.
+        rng = random.Random(7)
+        scales: list[Callable[[int], int]] = [
+            lambda w: w * 2**44,
+            lambda w: w * 3**30,
+            lambda w: rng.choice([1, 7, 2**31, 2**60, 2**63 + 1]),
+        ]
+        for s in [c for c in self.cases() if c.node_count <= 9][:6]:
+            for scale in scales:
+                g = cg.Graph(directed=False)
+                g.add_nodes(s.nodes())
+                g.add_edges([(u, v, scale(w)) for u, v, w in s.edges()])
+                t = g.commit("scaled")
+                nodes = sorted(t.nodes())
+                total = Fraction(0)
+                for u, v in itertools.combinations(nodes, 2):
+                    want = exact_resistance(t, u, v, True)
+                    total += want
+                    self.assertAlmostEqual(alg.resistance_distance(t, u, v, weighted=True) / float(want), 1.0, places=9)
+                got = alg.effective_graph_resistance(t, weighted=True)
+                self.assertAlmostEqual(got / float(total), 1.0, places=9)
+        g = cg.Graph(directed=False)
+        g.add_nodes(["a", "b"])
+        g.add_edge("a", "b", 2**44)
+        one = g.commit("one resistor")
+        self.assertEqual(alg.resistance_distance(one, "a", "b", weighted=True), 2**44)
+        self.assertEqual(alg.effective_graph_resistance(one, weighted=True), 2**44)
+
     def test_kemeny_constant_matches_an_independent_solver(self) -> None:
         for s in self.cases():
             for weighted in (False, True):

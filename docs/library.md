@@ -188,7 +188,8 @@ assert morning.edge_attr("HND", "ITM", "time") == [480]
 | `barycenter`, `average_shortest_path_length`, `wiener_index` | All pairs | `O(n (m + n log n))` |
 | `efficiency`, `global_efficiency`, `local_efficiency` | Inverse distances (hops) | `O(n m)`, local: `O(Σ d(v) m)` |
 | `neighborhood_function`, `effective_diameter` | Exact BFS from every node, or HyperANF (HyperLogLog counters, seeded) | exact `O(n m)`; HyperANF `O(2^log2m · m · diameter)` |
-| `resistance_distance`, `effective_graph_resistance`, `kemeny_constant` | Laplacian pseudo-inverse from a dense eigen-decomposition | `O(n^3)` |
+| `resistance_distance`, `effective_graph_resistance` | Gaussian elimination of the grounded Laplacian without subtractions (the star-mesh transform), so results keep a small relative error at any weight scale | `O(n^3)` |
+| `kemeny_constant` | Eigenvalues of `D^-1/2 A D^-1/2` from a dense eigen-decomposition | `O(n^3)` |
 
 ## Components and connectivity
 
