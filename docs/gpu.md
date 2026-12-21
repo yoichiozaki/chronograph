@@ -72,7 +72,9 @@ grid width).
 ## Performance
 
 `cargo run --release --locked --manifest-path crates/chronograph-gpu/Cargo.toml --target-dir
-target --example gpu_bench -- [nodes] [arcs]` builds a random directed graph (weights 1–100),
+target --example gpu_bench -- [nodes] [arcs]` builds a random directed graph (weights 1–100;
+1,000,000 nodes and five arcs per node by default, arcs between distinct nodes and never
+repeated, so at most `nodes × (nodes − 1)`: larger requests are rejected before any work),
 checks every GPU result against the CPU and prints the best of three runs. Measured
 2026-12-21 on an NVIDIA GeForce GTX 1650 (4 GiB, Vulkan, driver 610.88) against one core of an
 Intel Core i7-12700K (the CPU functions are single-threaded), Windows 11, Rust 1.100.1
