@@ -311,7 +311,7 @@ assert morning.edge_attr("HND", "ITM", "time") == [480]
 | `louvain_communities` | Louvain with NetworkX's local moving and aggregation (seeded) | ~`O(m log n)` |
 | `leiden_communities` | Leiden: fast local moving, refinement into well-connected subcommunities, aggregation; `metric` CPM (default, as NetworkX) or modularity; every community connected (seeded) | ~`O(m log n)` |
 | `greedy_modularity_communities` | Clauset–Newman–Moore with lazy heaps, merge for merge equal to NetworkX (`cutoff`, `best_n`) | `O(m d log n)` |
-| `label_propagation_communities`, `asyn_lpa_communities`, `fast_label_propagation_communities`, `label_propagation` | Semi-synchronous (deterministic, equal to NetworkX), asynchronous and fast label propagation (seeded); LDBC CDLP | `O(iterations · m)` |
+| `label_propagation_communities`, `asyn_lpa_communities`, `fast_label_propagation_communities`, `label_propagation` | Semi-synchronous (deterministic, equal to NetworkX), asynchronous and fast label propagation (seeded); LDBC CDLP. The first two raise `ConvergenceError` instead of returning labels that are not all most frequent after `10 n + 100` rounds or `100 n + 100` sweeps | `O(iterations · m)` |
 | `k_clique_communities`, `girvan_newman`, `kernighan_lin_bisection` | Clique percolation; edge-betweenness removal hierarchy; Kernighan–Lin with NetworkX's heap tie-breaking | output-sensitive; `O(m^2 n)`; `O(iterations · m log n)` |
 
 ## Isomorphism and hashing

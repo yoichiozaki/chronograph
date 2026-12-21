@@ -644,11 +644,19 @@ pub fn label_propagation_communities(snapshot: &Snapshot) -> Result<Groups> {
                 .unwrap_or(label[v])
         }
     };
+    let budget = n.saturating_mul(10).saturating_add(100);
     let mut rounds = 0;
     loop {
         let complete = (0..n).all(|v| g.out(v).is_empty() || choose(v, &label) == label[v]);
-        if complete || rounds >= 10 * n + 100 {
+        if complete {
             break;
+        }
+        if rounds >= budget {
+            // Cordasco and Gargano prove convergence well within this budget; never return
+            // labels that are not all most frequent.
+            return Err(Error::NoConvergence(
+                u32::try_from(budget).unwrap_or(u32::MAX),
+            ));
         }
         rounds += 1;
         for class in &classes {
@@ -669,7 +677,8 @@ pub fn label_propagation_communities(snapshot: &Snapshot) -> Result<Groups> {
 /// Asynchronous label propagation (Raghavan, Albert and Kumara, as NetworkX's
 /// `asyn_lpa_communities`): nodes in a random order (from `seed`) adopt a label of greatest
 /// total neighbor weight (out-neighbors if directed), ties broken at random, until every node
-/// holds a most frequent label.
+/// holds a most frequent label. `NoConvergence` if `100 n + 100` sweeps all change some label
+/// and the last labels are still not all most frequent (NetworkX would keep going).
 pub fn asyn_lpa_communities(snapshot: &Snapshot, seed: u64, weighted: bool) -> Result<Groups> {
     let g = snapshot.frozen();
     let n = g.n();
@@ -677,19 +686,25 @@ pub fn asyn_lpa_communities(snapshot: &Snapshot, seed: u64, weighted: bool) -> R
     let mut label: Vec<usize> = (0..n).collect();
     let mut order: Vec<usize> = (0..n).collect();
     let mut freq = Tally::new(n);
-    for _ in 0..(100 * n + 100) {
+    // Whether `v` holds a label of greatest total weight among its neighbors (filling `freq`).
+    let holds_top = |v: usize, label: &[usize], freq: &mut Tally| -> bool {
+        freq.clear();
+        for (&u, &x) in g.out(v).iter().zip(g.out_w(v)) {
+            freq.add(label[u as usize], w(weighted, x));
+        }
+        freq.get(label[v]) == Some(freq.top())
+    };
+    let budget = n.saturating_mul(100).saturating_add(100);
+    let mut converged = false;
+    for _ in 0..budget {
         let mut changing = false;
         rng.shuffle(&mut order);
         for &v in &order {
             if g.out(v).is_empty() {
                 continue;
             }
-            freq.clear();
-            for (&u, &x) in g.out(v).iter().zip(g.out_w(v)) {
-                freq.add(label[u as usize], w(weighted, x));
-            }
-            let top = freq.top();
-            if freq.get(label[v]) != Some(top) {
+            if !holds_top(v, &label, &mut freq) {
+                let top = freq.top();
                 let best: Vec<usize> = freq
                     .items
                     .iter()
@@ -701,8 +716,14 @@ pub fn asyn_lpa_communities(snapshot: &Snapshot, seed: u64, weighted: bool) -> R
             }
         }
         if !changing {
+            converged = true;
             break;
         }
+    }
+    if !converged && !(0..n).all(|v| g.out(v).is_empty() || holds_top(v, &label, &mut freq)) {
+        return Err(Error::NoConvergence(
+            u32::try_from(budget).unwrap_or(u32::MAX),
+        ));
     }
     let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for v in 0..n {
