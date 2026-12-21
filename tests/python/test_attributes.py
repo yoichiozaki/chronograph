@@ -115,6 +115,29 @@ class Values(unittest.TestCase):
         g.set_node_attr("n", "k", nested)
         self.assertEqual(g.commit().node_attr("n", "k"), nested)
 
+    def test_edge_attribute_keys_are_diagnosed_as_attribute_keys(self) -> None:
+        # On a simple graph, a non-str key of an edge attribute is an attribute key error (not
+        # a parallel edge key error), and a rejected edit keeps the pending ones.
+        g = cg.Graph()
+        g.add_nodes(["a", "b"])
+        g.add_edge("a", "b")
+        s = g.commit()
+        w = s.branch()
+        w.set_edge_attr("a", "b", "k", 1)
+        for call in (
+            lambda: w.set_edge_attr("a", "b", 2, 1),  # type: ignore[arg-type]
+            lambda: w.del_edge_attr("a", "b", 2),  # type: ignore[arg-type]
+            lambda: s.edge_attr("a", "b", 2),  # type: ignore[call-overload]
+            lambda: w.set_node_attr("a", 2, 1),  # type: ignore[arg-type]
+        ):
+            with self.assertRaises(TypeError) as caught:
+                call()
+            self.assertIs(type(caught.exception), TypeError)
+            self.assertEqual(str(caught.exception), "attribute keys must be str, not int")
+        self.assertTrue(w.uncommitted)
+        self.assertEqual((w.edge_attrs("a", "b"), w.node_attrs("a")), ({"k": 1}, {}))
+        self.assertEqual(w.commit().edge_attrs("a", "b"), {"k": 1})
+
 
 class Editing(unittest.TestCase):
     def test_graph_and_snapshot_accessors(self) -> None:

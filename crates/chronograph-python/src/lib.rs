@@ -1015,7 +1015,7 @@ impl PyGraph {
         key: &Bound<'_, PyAny>,
         value: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
-        let (u, v, key) = (check_id(u, "u")?, check_id(v, "v")?, multi::key(key)?);
+        let (u, v, key) = (check_id(u, "u")?, check_id(v, "v")?, check_key(key)?);
         let value = to_value(value, 0)?;
         self.lock(py)?.set_edge_attr(&u, &v, &key, value).py()
     }
@@ -1028,7 +1028,7 @@ impl PyGraph {
         v: &Bound<'_, PyAny>,
         key: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
-        let (u, v, key) = (check_id(u, "u")?, check_id(v, "v")?, multi::key(key)?);
+        let (u, v, key) = (check_id(u, "u")?, check_id(v, "v")?, check_key(key)?);
         self.lock(py)?.remove_edge_attr(&u, &v, &key).py()
     }
 
