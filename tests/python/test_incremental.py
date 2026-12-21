@@ -8,6 +8,7 @@ import os
 import random
 import unittest
 import weakref
+from typing import Any
 
 import chronograph as cg
 
@@ -162,6 +163,27 @@ class LocalIndexes(unittest.TestCase):
         with self.assertRaises(TypeError):
             cg.local_index(base, lambda s, n: object())  # type: ignore[arg-type, return-value]
         self.assertEqual(cg.local_index(base, lambda s, n: None).value("v000"), None)
+
+    def test_non_callables_are_rejected_up_front(self) -> None:
+        empty = cg.Graph().commit()
+        one = cg.from_edges([], nodes=["a"])
+        bad: list[Any] = [None, 7, "len"]
+        for snapshot in (empty, one):
+            for function in bad:
+                with self.subTest(nodes=snapshot.node_count, function=function), self.assertRaises(TypeError):
+                    cg.local_index(snapshot, function)
+        calls: list[str] = []
+
+        def counted(s: cg.Snapshot, node: str) -> int:
+            calls.append(node)
+            return 1
+
+        index = cg.local_index(empty, counted)
+        self.assertEqual((calls, index.values()), ([], {}))
+        w = empty.branch()
+        w.add_node("a")
+        self.assertEqual(index.at(w.commit()).values(), {"a": 1})
+        self.assertEqual(calls, ["a"])
 
     def test_callback_cycles_are_collected(self) -> None:
         class Service:

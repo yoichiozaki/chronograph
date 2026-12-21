@@ -284,7 +284,8 @@ impl PyLocalIndex {
 /// ``at(target)`` calls the function again only for the nodes within ``radius`` hops of a change
 /// (in either version, ignoring direction) and shares every other value. The function must
 /// depend only on the graph within ``radius`` hops of the node (nodes, edges, weights and
-/// attributes) and return an attribute value (or None); its exceptions propagate.
+/// attributes) and return an attribute value (or None); its exceptions propagate. TypeError if
+/// ``function`` is not callable (also for an empty snapshot, where it is not called yet).
 #[pyfunction]
 #[pyo3(signature = (snapshot, function, *, radius = 1))]
 pub(crate) fn local_index(
@@ -293,6 +294,12 @@ pub(crate) fn local_index(
     function: Py<PyAny>,
     radius: usize,
 ) -> PyResult<PyLocalIndex> {
+    if !function.bind(py).is_callable() {
+        return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+            "function must be callable, not {}",
+            crate::type_name(function.bind(py))
+        )));
+    }
     let view = Py::new(
         py,
         PySnapshot {
