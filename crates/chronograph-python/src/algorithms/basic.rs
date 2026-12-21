@@ -430,8 +430,9 @@ fn k_shortest_paths<'py>(
 // ---------------------------------------------------------------------------------------------
 // Distance measures
 
-/// ``{node: eccentricity}``, or the eccentricity of ``v`` if given. NotConnectedError if some
-/// node cannot reach another.
+/// ``{node: eccentricity}``, or the eccentricity of ``v`` if given (one search from ``v``).
+/// NotConnectedError if some node cannot reach another, or, for ``v``, if ``v`` cannot reach
+/// every node.
 #[pyfunction]
 #[pyo3(signature = (snapshot, v = None, *, weighted = true))]
 fn eccentricity<'py>(
@@ -441,14 +442,15 @@ fn eccentricity<'py>(
     weighted: bool,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
-    let node = opt_id(v, "v")?;
-    let all = py.detach(move || alg::eccentricity(&g, weighted)).py()?;
-    match node {
-        None => all.to_py(py),
-        Some(id) => match all.get(id.as_str()) {
-            Some(e) => e.to_py(py),
-            None => Err(exc::NodeNotFoundError::new_err((id,))),
-        },
+    match opt_id(v, "v")? {
+        None => py
+            .detach(move || alg::eccentricity(&g, weighted))
+            .py()?
+            .to_py(py),
+        Some(id) => py
+            .detach(move || alg::node_eccentricity(&g, &id, weighted))
+            .py()?
+            .to_py(py),
     }
 }
 

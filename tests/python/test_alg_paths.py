@@ -290,6 +290,20 @@ class DistanceMeasures(OracleCase):
         self.assertNotIsInstance(cg.InvalidValueError("x"), cg.NotConnectedError)
         self.assertIsInstance(cg.NotConnectedError("x"), cg.InvalidValueError)
 
+    def test_eccentricity_of_one_node_needs_only_its_own_reach(self) -> None:
+        for weight in (1, 3):
+            s = cg.from_edges([("a", "b", weight)])
+            g = cg.to_networkx(s)
+            for weighted in (False, True):
+                want = nx.eccentricity(g, "a", weight="weight" if weighted else None)
+                self.assertEqual(alg.eccentricity(s, "a", weighted=weighted), want)
+                with self.assertRaises(cg.NotConnectedError):
+                    alg.eccentricity(s, "b", weighted=weighted)
+                with self.assertRaises(cg.NotConnectedError):
+                    alg.eccentricity(s, weighted=weighted)
+                with self.assertRaises(cg.NodeNotFoundError):
+                    alg.eccentricity(s, "z", weighted=weighted)
+
     def test_efficiency(self) -> None:
         for seed in SEEDS:
             s, g = random_pair(seed, 20, 35, directed=False, loops=True)
