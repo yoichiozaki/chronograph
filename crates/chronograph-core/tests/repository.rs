@@ -509,6 +509,307 @@ fn update_creates_refs_skips_no_ops_and_rejects_foreign_versions() {
 }
 
 #[test]
+fn one_handle_keeps_one_lineage_per_history() {
+    let tmp = TempDir::new("lineage");
+    let repo = Repository::init(tmp.path("r")).unwrap();
+    // Two independently built roots with equal commits, and a child of the second.
+    let r1 = Graph::directed().commit("root");
+    let r2 = Graph::directed().commit("root");
+    let mut w = r2.branch();
+    w.add_node("A").unwrap();
+    let child = w.commit("child");
+    assert_eq!(r1.commit_id(), child.parent().unwrap().commit_id());
+    assert!(!r1.same_lineage(&child));
+    repo.store(&r1).unwrap();
+    repo.store(&child).unwrap();
+    let check = |root: &Snapshot, tip: &Snapshot| {
+        assert!(root.is_ancestor_of(tip));
+        assert_eq!(diff(root, tip).unwrap().added_nodes, [Arc::from("A")]);
+        assert_eq!(tip.parent().unwrap().version_id(), root.version_id());
+    };
+    let root = repo.load(r1.commit_id()).unwrap();
+    let tip = repo.load(child.commit_id()).unwrap();
+    assert!(root.same_version(&r1), "the lineage stored first is kept");
+    check(&root, &tip);
+    // Publishing on the loaded tip continues the same lineage.
+    let mut w = tip.branch();
+    w.add_node("B").unwrap();
+    let next = repo.publish("main", &w.commit("next"), None).unwrap();
+    let loaded = repo.load(next.commit_id()).unwrap();
+    assert!(tip.is_ancestor_of(&loaded) && root.is_ancestor_of(&loaded));
+    // Cold loads running at the same time through one handle agree on one lineage.
+    for round in 0..20 {
+        repo.forget();
+        let ids = [r1.commit_id(), child.commit_id(), next.commit_id()];
+        let loads: Vec<[Snapshot; 3]> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..4)
+                .map(|k| {
+                    let repo = &repo;
+                    scope.spawn(move || {
+                        // Each worker loads the history in another order.
+                        let order = [[0, 1, 2], [2, 1, 0], [1, 2, 0], [2, 0, 1]][k];
+                        let mut out: [Option<Snapshot>; 3] = [None, None, None];
+                        for i in order {
+                            out[i] = Some(repo.load(ids[i]).unwrap());
+                        }
+                        out.map(Option::unwrap)
+                    })
+                })
+                .collect();
+            workers.into_iter().map(|w| w.join().unwrap()).collect()
+        });
+        for [root, tip, last] in &loads {
+            check(root, tip);
+            assert!(tip.is_ancestor_of(last), "round {round}");
+            assert_eq!(root.version_id(), loads[0][0].version_id(), "round {round}");
+            assert_eq!(tip.version_id(), loads[0][1].version_id(), "round {round}");
+            assert_eq!(last.version_id(), loads[0][2].version_id(), "round {round}");
+        }
+    }
+}
+
+/// Run in a child process (the working directory is process-wide): a handle opened with a
+/// relative path keeps addressing that repository after the working directory changes.
+#[test]
+fn relative_paths_are_resolved_when_a_handle_is_created() {
+    const CHILD: &str = "CHRONOGRAPH_TEST_CWD_CHILD";
+    let name = "relative_paths_are_resolved_when_a_handle_is_created";
+    if let Ok(other) = std::env::var(CHILD) {
+        let first = std::env::current_dir().unwrap();
+        let opened = Repository::open("repo").unwrap();
+        let created = Repository::init("repo").unwrap();
+        assert_eq!(opened.path(), first.join("repo"));
+        assert_eq!(created.path(), first.join("repo"));
+        let main = opened.get_ref("main").unwrap();
+        std::env::set_current_dir(&other).unwrap();
+        for repo in [&opened, &created] {
+            assert_eq!(repo.path(), first.join("repo"));
+            assert_eq!(repo.get_ref("main").unwrap(), main);
+            assert_eq!(repo.refs().unwrap().len(), 1);
+        }
+        let tip = opened.checkout("main").unwrap();
+        let mut w = tip.branch();
+        w.add_node("published").unwrap();
+        opened
+            .publish("main", &w.commit("from the child"), main)
+            .unwrap();
+        // A handle opened now addresses the directory of the new working directory.
+        assert_eq!(
+            Repository::open("repo").unwrap().get_ref("main").unwrap(),
+            {
+                Repository::open(std::path::Path::new(&other).join("repo"))
+                    .unwrap()
+                    .get_ref("main")
+                    .unwrap()
+            }
+        );
+        return;
+    }
+    let tmp = TempDir::new("cwd");
+    let (a, b) = (tmp.path("a"), tmp.path("b"));
+    let mut tips = Vec::new();
+    for (dir, node) in [(&a, "in-a"), (&b, "in-b")] {
+        let repo = Repository::init(dir.join("repo")).unwrap();
+        let mut g = Graph::directed();
+        g.add_node(node).unwrap();
+        tips.push(repo.publish("main", &g.commit(node), None).unwrap());
+    }
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([name, "--exact", "--test-threads=1", "--nocapture"])
+        .env(CHILD, &b)
+        .current_dir(&a)
+        .status()
+        .unwrap();
+    assert!(status.success(), "the child process failed");
+    let in_a = Repository::open(a.join("repo"))
+        .unwrap()
+        .checkout("main")
+        .unwrap();
+    assert!(in_a.has_node("in-a") && in_a.has_node("published"));
+    let in_b = Repository::open(b.join("repo")).unwrap();
+    assert_eq!(in_b.get_ref("main").unwrap(), Some(tips[1].commit_id()));
+    assert!(!in_b.checkout("main").unwrap().has_node("published"));
+}
+
+#[test]
+fn clones_use_the_lock_timeout_of_the_destination_handle() {
+    let tmp = TempDir::new("clone-lock");
+    let source = Repository::init(tmp.path("source"))
+        .unwrap()
+        .with_lock_timeout(Duration::ZERO);
+    let versions = history(4, 3);
+    source.publish("main", &versions[2], None).unwrap();
+    // An empty destination whose ref is locked by another writer.
+    let dest = tmp.path("dest");
+    Repository::init(&dest).unwrap();
+    let lock = dest.join("refs").join("main.lock");
+    std::fs::write(&lock, "other writer").unwrap();
+    let started = std::time::Instant::now();
+    assert!(matches!(source.clone_to(&dest), Err(Error::Locked(_))));
+    let impatient = Repository::open(&dest)
+        .unwrap()
+        .with_lock_timeout(Duration::ZERO);
+    assert!(matches!(
+        impatient.copy_refs_from(&source),
+        Err(Error::Locked(_))
+    ));
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the default timeout of 10 seconds was used"
+    );
+    std::fs::remove_file(&lock).unwrap();
+    let copy = source.clone_to(&dest).unwrap();
+    assert_eq!(copy.get_ref("main").unwrap(), Some(versions[2].commit_id()));
+    // The copy keeps the timeout of the handle it was cloned from.
+    std::fs::write(&lock, "other writer").unwrap();
+    let started = std::time::Instant::now();
+    assert!(matches!(
+        copy.update_ref("main", None, Some(versions[2].commit_id())),
+        Err(Error::Locked(_))
+    ));
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn nested_ref_directories_do_not_outlive_their_refs() {
+    let tmp = TempDir::new("nested");
+    let repo = Repository::init(tmp.path("r")).unwrap();
+    let refs = tmp.path("r").join("refs");
+    let a = repo.store(&history(9, 2)[1]).unwrap();
+    // Deleting the last nested ref frees the parent name.
+    repo.update_ref("team/main", Some(a), None).unwrap();
+    repo.update_ref("team/main", None, Some(a)).unwrap();
+    assert!(!refs.join("team").exists());
+    assert_eq!(repo.get_ref("team").unwrap(), None);
+    repo.update_ref("team", Some(a), None).unwrap();
+    repo.update_ref("team", None, Some(a)).unwrap();
+    // Deleting an absent nested ref creates nothing.
+    repo.update_ref("team/main", None, None).unwrap();
+    assert!(!refs.join("team").exists());
+    assert!(matches!(
+        repo.update_ref("team/main", None, Some(a)),
+        Err(Error::RefConflict { actual: None, .. })
+    ));
+    // Empty directories left behind (by an earlier version, or a crash) are no refs and are
+    // reclaimed.
+    std::fs::create_dir_all(refs.join("team").join("deep")).unwrap();
+    assert_eq!(repo.get_ref("team").unwrap(), None);
+    assert_eq!(repo.get_ref("team/deep/x").unwrap(), None);
+    assert_eq!(repo.refs().unwrap(), []);
+    repo.update_ref("team", Some(a), None).unwrap();
+    assert_eq!(repo.refs().unwrap(), [("team".to_string(), a)]);
+    // A ref and a ref nested below it cannot coexist, in either order.
+    assert_eq!(repo.get_ref("team/x").unwrap(), None);
+    assert!(matches!(
+        repo.update_ref("team/x", Some(a), None),
+        Err(Error::Io { .. })
+    ));
+    repo.update_ref("crew/x", Some(a), None).unwrap();
+    repo.update_ref("crew/y/z", Some(a), None).unwrap();
+    assert!(matches!(
+        repo.update_ref("crew", Some(a), None),
+        Err(Error::Io { .. })
+    ));
+    repo.update_ref("crew/y/z", None, Some(a)).unwrap();
+    assert!(refs.join("crew").is_dir() && !refs.join("crew").join("y").exists());
+    assert_eq!(
+        repo.refs().unwrap(),
+        [("crew/x".to_string(), a), ("team".to_string(), a)]
+    );
+}
+
+#[test]
+fn parent_and_nested_refs_race_without_spurious_failures() {
+    let tmp = TempDir::new("nested-race");
+    let path = tmp.path("r");
+    let repo = Repository::init(&path).unwrap();
+    let a = repo.store(&history(10, 1)[0]).unwrap();
+    let rounds = 150;
+    let workers: Vec<_> = ["p", "p/c", "p/d/e"]
+        .into_iter()
+        .map(|name| {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                let repo = Repository::open(&path).unwrap();
+                let mut created = 0;
+                for _ in 0..rounds {
+                    match repo.update_ref(name, Some(a), None) {
+                        Ok(()) => {
+                            created += 1;
+                            repo.update_ref(name, None, Some(a)).unwrap();
+                        }
+                        // The parent or a nested ref exists at that moment.
+                        Err(Error::Io { .. }) => {}
+                        Err(e) => panic!("{name}: {e}"),
+                    }
+                }
+                created
+            })
+        })
+        .collect();
+    let created: Vec<usize> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+    assert!(created.iter().sum::<usize>() > 0, "{created:?}");
+    assert_eq!(repo.refs().unwrap(), []);
+    // Every name is usable again.
+    for name in ["p/c", "p"] {
+        repo.update_ref(name, Some(a), None).unwrap();
+        repo.update_ref(name, None, Some(a)).unwrap();
+    }
+}
+
+#[test]
+fn loads_read_only_what_the_handle_does_not_remember() {
+    let tmp = TempDir::new("warm");
+    let repo = Repository::init(tmp.path("r")).unwrap();
+    let versions = history(12, 4);
+    let tip = versions.last().unwrap().commit_id();
+    repo.store(versions.last().unwrap()).unwrap();
+    let object = |id: CommitId| {
+        let hex = id.to_string();
+        tmp.path("r")
+            .join("objects")
+            .join(&hex[..2])
+            .join(&hex[2..])
+    };
+    // Damage the tip's object and an ancestor's after storing them through `repo`.
+    let middle = versions[1].commit_id();
+    for id in [tip, middle] {
+        let mut bytes = std::fs::read(object(id)).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        std::fs::write(object(id), bytes).unwrap();
+    }
+    // The handle that stored them returns both from memory, without reading the disk.
+    assert_eq!(repo.load(tip).unwrap().commit_id(), tip);
+    assert_eq!(repo.load(middle).unwrap().commit_id(), middle);
+    // A fresh handle, and the same handle after forget(), read the objects and see the damage.
+    for handle in [Repository::open(tmp.path("r")).unwrap(), {
+        repo.forget();
+        repo
+    }] {
+        for id in [tip, middle] {
+            assert!(
+                matches!(handle.load(id), Err(Error::InvalidFormat(ref m)) if m.contains("corrupted")),
+                "{id}"
+            );
+        }
+        // Unharmed versions still load.
+        let first = versions[0].commit_id();
+        assert_eq!(handle.load(first).unwrap().commit_id(), first);
+    }
+    // A missing object is likewise noticed only by a handle that reads it.
+    let fresh = Repository::open(tmp.path("r")).unwrap();
+    let root = versions[0].commit_id();
+    assert_eq!(fresh.load(root).unwrap().commit_id(), root);
+    std::fs::remove_file(object(root)).unwrap();
+    assert_eq!(fresh.load(root).unwrap().commit_id(), root);
+    assert!(matches!(
+        Repository::open(tmp.path("r")).unwrap().load(root),
+        Err(Error::CommitNotFound(_))
+    ));
+}
+
+#[test]
 fn head_is_the_clean_workspace_version() {
     let mut g = Graph::directed();
     assert!(g.head().is_none());

@@ -102,8 +102,10 @@ impl PyCommitInfo {
 /// ``Repository(path)`` opens an existing repository (RepositoryError if ``path`` is not one);
 /// ``Repository.init(path)`` creates one. ``lock_timeout`` (seconds) bounds how long a ref
 /// update waits for another writer (RepositoryLockedError). A handle remembers the versions it
-/// stored or loaded, so versions it loads share lineages with them and can be diffed, merged
-/// and rebased together. Repositories pickle by path.
+/// stored or loaded and keeps one lineage per history, so versions it loads share a lineage and
+/// can be diffed, merged and rebased together (a snapshot built independently with equal
+/// commits is stored as given, but loads return the remembered lineage). Repositories pickle
+/// by path.
 #[pyclass(name = "Repository", module = "chronograph", frozen, weakref)]
 pub(crate) struct PyRepository {
     inner: core::Repository,
@@ -165,7 +167,8 @@ impl PyRepository {
         PyRepository::open_at(py, path, lock_timeout, true)
     }
 
-    /// The repository directory, as a ``pathlib.Path``.
+    /// The repository directory, as an absolute ``pathlib.Path`` (a relative path is resolved
+    /// against the working directory when the handle is created).
     #[getter]
     fn path<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         py.import("pathlib")?
@@ -179,15 +182,17 @@ impl PyRepository {
         self.lock_timeout
     }
 
-    /// Whether commit ``commit_id`` (and therefore its whole history) is stored.
-    fn __contains__(&self, commit_id: &Bound<'_, PyAny>) -> PyResult<bool> {
+    /// Whether commit ``commit_id`` (and therefore its whole history) is stored. The lookup runs
+    /// with the interpreter detached.
+    fn __contains__(&self, py: Python<'_>, commit_id: &Bound<'_, PyAny>) -> PyResult<bool> {
         let Ok(id) = commit_id.cast::<PyString>() else {
             return Ok(false);
         };
-        Ok(match id.to_str()?.parse::<core::CommitId>() {
-            Ok(id) => self.inner.contains(id),
-            Err(_) => false,
-        })
+        let Ok(id) = id.to_str()?.parse::<core::CommitId>() else {
+            return Ok(false);
+        };
+        let repo = &self.inner;
+        Ok(py.detach(move || repo.contains(id)))
     }
 
     /// Stores every commit of ``snapshot``'s history that is not stored yet (ancestors first)
@@ -197,9 +202,11 @@ impl PyRepository {
         Ok(py.detach(move || repo.store(&snap)).py()?.to_string())
     }
 
-    /// The version ``commit_id`` as a Snapshot. Every commit object is verified against its ID
-    /// (SnapshotFormatError for a corrupted repository); CommitNotFoundError if it is not
-    /// stored.
+    /// The version ``commit_id`` as a Snapshot. Every commit object read is verified against its
+    /// ID (SnapshotFormatError for a corrupted repository); CommitNotFoundError if it is not
+    /// stored. Versions this handle remembers (stored or loaded through it) come from memory,
+    /// and a history is read only back to the newest remembered version: to check what is on
+    /// disk, load through a fresh handle or after ``forget()``.
     fn load(&self, py: Python<'_>, commit_id: &str) -> PyResult<PySnapshot> {
         let (repo, id) = (&self.inner, parse_id(commit_id)?);
         let inner = py.detach(move || repo.load(id)).py()?;
@@ -328,7 +335,8 @@ impl PyRepository {
     /// True for it, and must match the tip when given). On a normal exit the edits are
     /// committed with ``message`` and ``timestamp`` and published like ``publish`` (concurrent
     /// changes are combined, ReplayConflictError if they conflict); nothing is written if
-    /// nothing changed, and nothing at all if the block raises. ``Transaction.snapshot`` is the
+    /// nothing changed (for a ref that does not exist: if the block neither edited the graph nor
+    /// committed it), and nothing at all if the block raises. ``Transaction.snapshot`` is the
     /// published version afterwards.
     #[pyo3(signature = (name, *, message = "", timestamp = None, directed = None))]
     fn transaction(
@@ -373,13 +381,11 @@ impl PyRepository {
     }
 
     /// Creates (or opens) a repository at ``path`` and copies every ref with its history into
-    /// it (fast-forward only); returns it, with this handle's lock timeout.
+    /// it (fast-forward only); returns it, with this handle's lock timeout, which already
+    /// applies to the ref updates of the copy.
     fn clone_to(&self, py: Python<'_>, path: PathBuf) -> PyResult<PyRepository> {
-        let (repo, duration) = (&self.inner, lock_timeout(self.lock_timeout)?);
-        let inner = py
-            .detach(move || repo.clone_to(path))
-            .py()?
-            .with_lock_timeout(duration);
+        let repo = &self.inner;
+        let inner = py.detach(move || repo.clone_to(path)).py()?;
         Ok(PyRepository {
             inner,
             lock_timeout: self.lock_timeout,
@@ -388,6 +394,7 @@ impl PyRepository {
 
     /// Creates (or opens) a repository at ``path`` and copies every ref of ``remote`` (a
     /// Repository or a RemoteRepository) with its history into it (fast-forward only).
+    /// ``lock_timeout`` applies to the ref updates of the copy and to the returned handle.
     #[staticmethod]
     #[pyo3(signature = (remote, path, *, lock_timeout = 10.0))]
     fn clone_from(
@@ -397,8 +404,11 @@ impl PyRepository {
         lock_timeout: f64,
     ) -> PyResult<PyRepository> {
         let duration = self::lock_timeout(lock_timeout)?;
-        let inner = with_remote(py, remote, move |r| core::Repository::clone_from(r, path))?
-            .with_lock_timeout(duration);
+        let inner = with_remote(py, remote, move |r| {
+            let dest = core::Repository::init(path)?.with_lock_timeout(duration);
+            dest.copy_refs_from(r)?;
+            Ok(dest)
+        })?;
         Ok(PyRepository {
             inner,
             lock_timeout,
@@ -562,8 +572,10 @@ pub(crate) fn _open_remote_repository(
 
 /// A running ``Repository.serve`` server. ``url`` is what clients pass to
 /// ``RemoteRepository``; ``stop()``, leaving a ``with`` block, or garbage collection stops it
-/// (requests in progress complete). ``wait()`` blocks until another thread stops it, so a
-/// program whose only job is to serve can end with ``server.wait()`` (Ctrl+C interrupts it).
+/// (requests in progress complete on their own threads), and ``drain()`` stops it and waits for
+/// the requests in progress. ``wait()`` blocks until another thread stops it, so a program whose
+/// only job is to serve can end with ``server.wait()`` (Ctrl+C interrupts it) followed by
+/// ``server.drain()``.
 #[pyclass(name = "RepositoryServer", module = "chronograph", frozen)]
 pub(crate) struct PyRepositoryServer {
     server: Mutex<Option<core::RepositoryServer>>,
@@ -601,7 +613,8 @@ impl PyRepositoryServer {
         self.is_running()
     }
 
-    /// Stops accepting connections (idempotent).
+    /// Stops accepting connections (idempotent). Requests in progress complete on their own
+    /// threads; see ``drain`` to wait for them.
     fn stop(&self, py: Python<'_>) {
         let server = self
             .server
@@ -611,6 +624,26 @@ impl PyRepositoryServer {
         if let Some(server) = server {
             py.detach(move || server.stop());
         }
+    }
+
+    /// Stops gracefully, for example before the process exits: stops accepting connections,
+    /// refuses the requests that are not being executed yet (clients retry them; idle
+    /// connections are closed and not waited for), and waits up to ``timeout`` seconds for the
+    /// requests being executed to complete, with their replies, ref updates and lock files.
+    /// Returns whether they all completed in time. A server stopped already (by ``stop()``,
+    /// which does not wait) returns True at once.
+    #[pyo3(signature = (timeout = 30.0))]
+    fn drain(&self, py: Python<'_>, timeout: f64) -> PyResult<bool> {
+        let timeout = seconds("timeout", timeout, false)?;
+        let server = self
+            .server
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        Ok(match server {
+            Some(server) => py.detach(move || server.drain(timeout)),
+            None => true,
+        })
     }
 
     /// Blocks until the server is stopped (by another thread), or for at most ``timeout``
@@ -674,7 +707,11 @@ enum TxState {
         base: Option<core::Snapshot>,
         graph: Py<PyGraph>,
     },
-    Closed(Option<core::Snapshot>),
+    /// After a normal exit: the published version, or the unchanged tip (`None` if the ref
+    /// does not exist and the block changed nothing).
+    Committed(Option<core::Snapshot>),
+    /// After the block raised, or publishing failed.
+    Aborted,
 }
 
 /// One change of a repository ref as a context manager (see ``Repository.transaction``).
@@ -738,7 +775,7 @@ impl PyTransaction {
         traceback: &Bound<'_, PyAny>,
     ) -> PyResult<bool> {
         let _ = (exc_value, traceback);
-        let state = std::mem::replace(&mut self.state, TxState::Closed(None));
+        let state = std::mem::replace(&mut self.state, TxState::Aborted);
         let TxState::Open { base, graph } = state else {
             self.state = state;
             return Err(PyRuntimeError::new_err("the Transaction is not active"));
@@ -751,7 +788,14 @@ impl PyTransaction {
         let mut guard = graph.get().lock(py)?;
         let workspace: &mut core::Graph = &mut guard;
         let published = py
-            .detach(move || -> core::Result<core::Snapshot> {
+            .detach(move || -> core::Result<Option<core::Snapshot>> {
+                // A new ref whose block neither edited nor committed: nothing to publish.
+                if base.is_none()
+                    && workspace.parent_id().is_none()
+                    && !workspace.has_uncommitted_edits()
+                {
+                    return Ok(None);
+                }
                 let next = match workspace.head() {
                     Some(head) => head,
                     None => match timestamp {
@@ -760,21 +804,24 @@ impl PyTransaction {
                     },
                 };
                 match &base {
-                    Some(b) if b.version_id() == next.version_id() => Ok(next),
-                    _ => repo.publish(name, &next, base.as_ref().map(|b| b.commit_id())),
+                    Some(b) if b.version_id() == next.version_id() => Ok(Some(next)),
+                    _ => repo
+                        .publish(name, &next, base.as_ref().map(|b| b.commit_id()))
+                        .map(Some),
                 }
             })
             .py()?;
-        self.state = TxState::Closed(Some(published));
+        self.state = TxState::Committed(published);
         Ok(false)
     }
 
     /// The published version after a successful ``with`` block (the unchanged tip if nothing
-    /// changed), None before that or if the block raised.
+    /// changed), None before that, if the block raised, or if the ref does not exist and the
+    /// block changed nothing (then nothing is written).
     #[getter]
     fn snapshot(&self) -> Option<PySnapshot> {
         match &self.state {
-            TxState::Closed(Some(s)) => Some(PySnapshot { inner: s.clone() }),
+            TxState::Committed(Some(s)) => Some(PySnapshot { inner: s.clone() }),
             _ => None,
         }
     }
@@ -789,8 +836,8 @@ impl PyTransaction {
         let state = match self.state {
             TxState::Ready => "ready",
             TxState::Open { .. } => "open",
-            TxState::Closed(Some(_)) => "committed",
-            TxState::Closed(None) => "aborted",
+            TxState::Committed(_) => "committed",
+            TxState::Aborted => "aborted",
         };
         format!("Transaction(ref={:?}, state={state})", self.name)
     }

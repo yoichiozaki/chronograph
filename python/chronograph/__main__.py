@@ -9,6 +9,9 @@ from collections.abc import Sequence
 
 import chronograph as cg
 
+#: Seconds an interrupted server waits for the requests it is executing (ref updates included).
+DRAIN_SECONDS = 30.0
+
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
@@ -20,10 +23,10 @@ def _parser() -> argparse.ArgumentParser:
         "serve",
         help="serve a repository over HTTP",
         description=(
-            "Serve a repository to RemoteRepository clients until interrupted (Ctrl+C). The "
-            "first line of output is the URL. There is no TLS: across untrusted networks, keep "
-            "the default host and reach the server through an SSH tunnel or a TLS-terminating "
-            "reverse proxy."
+            "Serve a repository to RemoteRepository clients until interrupted (Ctrl+C), then "
+            "complete the requests in progress (for at most 30 seconds) and exit. The first line "
+            "of output is the URL. There is no TLS: across untrusted networks, keep the default "
+            "host and reach the server through an SSH tunnel or a TLS-terminating reverse proxy."
         ),
     )
     serve.add_argument("path", help="the repository directory")
@@ -58,9 +61,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         server.wait()
     except KeyboardInterrupt:
-        pass
+        print("stopping: completing the requests in progress", file=sys.stderr, flush=True)
     finally:
-        server.stop()
+        # Stop accepting, then let the requests being executed finish their ref updates (and
+        # release their lock files) before the process exits.
+        drained = server.drain(DRAIN_SECONDS)
+    if not drained:
+        print(
+            f"error: requests still in progress after {DRAIN_SECONDS:g} seconds were abandoned",
+            file=sys.stderr,
+        )
+        return 1
     return 0
 
 

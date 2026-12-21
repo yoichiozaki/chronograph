@@ -562,23 +562,37 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   difference anywhere in the history changes the ID. Version IDs stay process-local. A merge
   commit's only parent is `ours`: its ID covers the merged changes, not the history of `theirs`.
 - `Repository.init(path)` creates a repository (or opens the one at `path`); `Repository(path)`
-  opens an existing one (`RepositoryError`, an `OSError`, if `path` is not a repository). The
+  opens an existing one (`RepositoryError`, an `OSError`, if `path` is not a repository). A
+  relative `path` is resolved against the working directory when the handle is created:
+  `repo.path` is absolute, and the handle, its pickles and its servers keep addressing that
+  directory when the working directory changes. The
   [layout and object encoding](format.md#repositories) are documented.
 - `store(snapshot)` writes every commit of the snapshot's history that the repository lacks,
   ancestors first, each as an immutable object file named by its commit ID, and returns the commit
-  ID. `load(commit_id)` reads a version back, checking every object against its ID and every
-  rebuilt commit against its object (`SnapshotFormatError` for corrupted data,
-  `CommitNotFoundError` for a missing commit). `log(commit_id)` lists the commits of a history,
-  oldest first; `is_ancestor(a, b)` compares two stored commits. Objects are never modified or
-  deleted.
-- A handle remembers the versions it stored or loaded: loading a version whose history contains a
-  remembered one continues that lineage, so versions loaded through one handle can be diffed,
-  merged and rebased with each other and with the snapshots stored through it. Other handles and
-  processes build their own lineages. `forget()` drops the memory.
+  ID. `load(commit_id)` reads a version back, checking every object it reads against its ID and
+  every rebuilt commit against its object (`SnapshotFormatError` for corrupted data,
+  `CommitNotFoundError` for a missing commit). It reads only what the handle does not remember
+  (see below): a version stored or loaded through the handle is returned from memory, and a
+  history is read back only to the newest remembered version, so `store(s)` followed by
+  `load(s.commit_id)` on one handle is no read-back check; load through a fresh handle (or after
+  `forget()`) to check what is on disk. `log(commit_id)` reads and checks every object of a
+  history, oldest first; `is_ancestor(a, b)` compares two stored commits. Objects are never
+  modified or deleted.
+- A handle remembers the versions it stored or loaded and keeps **one lineage per history**:
+  loading a version that shares a stored commit with a remembered one continues the remembered
+  lineage (newer commits are rebuilt on it), so versions loaded through one handle can be
+  diffed, merged and rebased with each other and with the snapshots of that lineage stored
+  through it. A snapshot of a lineage built independently with equal commits (two
+  `Graph().commit("root")` calls give equal commit IDs) is stored as given, but loading its
+  commits returns versions of the remembered lineage. Loads that run at the same time through
+  one handle return the same lineage. Other handles and processes build their own lineages.
+  `forget()` drops the memory.
 - **Refs** are named pointers to commits: `/`-separated parts of ASCII letters, digits, `-`, `_`
   and `.`, not starting or ending with `.`, not ending with `.lock`, not a Windows device name, at
-  most 200 bytes. A ref and a ref nested below it (`a` and `a/b`) cannot coexist, and on
-  case-insensitive file systems names that differ only in case denote the same ref.
+  most 200 bytes. A ref and a ref nested below it (`a` and `a/b`) cannot coexist (creating one
+  while the other exists raises `RepositoryError`); deleting the last ref nested below a name
+  removes its directories, so the name can become a ref again. On case-insensitive file systems
+  names that differ only in case denote the same ref.
 - `update_ref(name, commit_id, *, expected)` is a **compare-and-swap**: under the ref's lock file
   (`<name>.lock`, created exclusively) it checks that the ref holds `expected` (`None`: no ref) and
   replaces it atomically (`commit_id=None` deletes the ref); otherwise it raises
@@ -599,38 +613,55 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
 - `transaction(name, *, message="", timestamp=None, directed=None)` is a context manager around
   `publish`: the block edits a workspace branched from the tip (a new lineage if the ref does not
   exist), which is committed and published on a normal exit. Nothing is written if nothing changed
-  or if the block raises.
+  or if the block raises; for a ref that does not exist, a block that neither edits nor commits
+  creates nothing (no ref, no object, and `snapshot` stays `None`), while a block that commits
+  explicitly, even an empty graph, creates the ref.
 - `publish` and `update` retry up to 1000 times when they keep losing races, then raise the last
   `RefConflictError`. Every ref update is atomic and linearizable; any number of threads, handles
   and processes may use one repository at once.
 - **Replication** between repositories: `push(remote, name)` copies the objects the remote lacks
   and fast-forwards the remote ref; `fetch(remote, name)` copies without moving local refs and
   returns the remote commit ID; `pull(remote, name)` fetches and fast-forwards the local ref;
-  `clone_to(path)` copies every ref, and `Repository.clone_from(remote, path)` creates a
-  repository from every ref of `remote`. The remote is another `Repository` (a directory on a
-  local, shared or network file system) or a `RemoteRepository` reached over HTTP (see
-  [below](#replication-over-http)). Every copied object is checked against its ID and against
-  the history the source listed, and objects arrive ancestors first. A move that is not a
-  fast-forward raises `NotFastForwardError` (`.current`, `.new`): load the fetched tip, then
-  `merge(remote_tip, local)` (which descends from the remote tip) or `rebase(local, remote_tip)`,
-  publish and push again. Concurrent pushes to one ref never lose a commit: each is either a
-  fast-forward of the tip it finds or a `NotFastForwardError`.
-- Durability: objects and refs are written to a temporary file, synced and renamed into place (on
-  POSIX the directory is synced too), and objects are written ancestors first, so a crash leaves
-  whole files and every stored commit's history present. The guarantees rely on exclusive file
-  creation and atomic rename, which local file systems provide.
+  `clone_to(path)` copies every ref, and `Repository.clone_from(remote, path, *, lock_timeout=10)`
+  creates a repository from every ref of `remote` (the returned handle's lock timeout, the one
+  given or the source handle's for `clone_to`, already applies to the ref updates of the copy).
+  The remote is another `Repository` (a directory on a local, shared or network file system) or
+  a `RemoteRepository` reached over HTTP (see [below](#replication-over-http)). Every copied
+  object is checked against its ID and against the history the source listed, and objects
+  arrive ancestors first. A move that is not a fast-forward raises `NotFastForwardError`
+  (`.current`, `.new`): load the fetched tip, then `merge(remote_tip, local)` (which descends
+  from the remote tip) or `rebase(local, remote_tip)`, publish and push again. Concurrent pushes
+  to one ref never lose a commit: each is either a fast-forward of the tip it finds or a
+  `NotFastForwardError`.
+- Durability: objects and refs are written to a temporary file, synced and renamed into place.
+  On POSIX the directory is synced too, and so is the parent of every directory created (the
+  repository, object fan-out directories, nested ref directories) and the directory of a deleted
+  ref; a write or deletion is reported as done only once these syncs succeed, and a failed sync
+  raises `RepositoryError` (the change may or may not survive a crash). Objects are written
+  ancestors first, each durable before the next, so a crash leaves whole files and every stored
+  commit's history present. Windows offers no directory sync through the standard library, so
+  there the file system's metadata journal is relied upon. An object that another process is
+  still writing when this one finds it already stored is made durable by that process. The
+  guarantees rely on exclusive file creation and atomic rename, which local file systems
+  provide.
 - Repositories pickle by path and lock timeout.
 
 ### Replication over HTTP
 
 - `repo.serve(host="127.0.0.1", port=0, *, token=None)` serves a repository from background
   threads and returns a `RepositoryServer` (`.url`, `.address`, `.running`, `stop()`,
-  `wait(timeout=None)`, a context manager that stops it on exit). Port 0 picks a free port; the
-  default host accepts local connections only. With a `token` (visible ASCII without spaces),
-  every request must send it as `Authorization: Bearer <token>`. From a shell,
+  `drain(timeout=30.0)`, `wait(timeout=None)`, a context manager that stops it on exit). Port 0
+  picks a free port; the default host accepts local connections only. With a `token` (visible
+  ASCII without spaces), every request must send it as `Authorization: Bearer <token>`. `stop()`
+  only stops accepting connections (requests in progress complete on their own threads);
+  `drain()` also refuses the requests not executing yet (clients retry them), closes idle
+  connections, and waits up to `timeout` seconds for the requests being executed, ref updates
+  and lock files included, returning whether they all completed. From a shell,
   `python -m chronograph serve PATH [--host H] [--port P] [--init]` serves until interrupted,
-  prints the URL as its first line, and takes the token from the environment variable
-  `CHRONOGRAPH_TOKEN` (`--token-env` names another), so it never appears in process listings.
+  then drains for at most 30 seconds before it exits (exit status 1 if requests had to be
+  abandoned); it prints the URL as its first line, and takes the token from the environment
+  variable `CHRONOGRAPH_TOKEN` (`--token-env` names another), so it never appears in process
+  listings.
 - `RemoteRepository(url, *, token=None, timeout=30.0)` names a served repository
   (`http://host[:port][/prefix]`); it connects only when used, and every `push`, `fetch`, `pull`
   and `clone_from` accepts it in place of a `Repository`. `refs()` and `get_ref(name)` read the
@@ -642,10 +673,16 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   hash to its ID and decode, and its parent must be stored) and moves refs only by fast-forward,
   under the same lock files as local writers, so local processes and remote clients can write to
   one repository at the same time.
-- A transfer lists the source's history in pages of growing size (16, 32, ... up to 4096 commits)
-  until it meets a commit the destination stores, then copies the missing commits in batches of
-  up to 4096 objects or 64 MiB, so a push or fetch takes a few requests whatever the number of
-  commits.
+- A transfer lists the source's history in pages of 16, 32, 64, ... commits, doubling up to 4096,
+  until it meets a commit the destination stores, then copies the missing commits, ancestors
+  first, in batches of at most 4096 objects. A batch read stops once it holds 64 MiB of objects,
+  so its last object can take it past 64 MiB; an upload stays within about 64 MiB, objects and
+  their framing included, and an object larger than that travels alone. Each page and each batch
+  is a request to the remote side, so the number of requests grows with the history copied: the
+  first 9 pages list 8,176 commits and every further page 4,096, and copying takes at least one
+  batch per 4,096 commits, more when the objects are large (a million missing commits take 252
+  pages and at least 245 batches). The [protocol](format.md#replication-protocol) gives the exact
+  rules.
 - The [protocol](format.md#replication-protocol) is plain HTTP/1.1 without TLS. Across untrusted
   networks, serve on the loopback behind a TLS-terminating reverse proxy or an SSH tunnel; the
   client accepts a path prefix for proxies that route by path. The server bounds what clients can

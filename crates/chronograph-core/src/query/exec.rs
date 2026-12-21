@@ -1,11 +1,11 @@
 //! Evaluation of parsed queries on one snapshot (see the [module docs](super)).
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use super::QueryResult;
-use super::syntax::{BinOp, Dir, Expr, NodePat, Query, RelPat};
+use super::syntax::{BinOp, Dir, Expr, NodePat, Query, RelPat, Return};
 use crate::algorithms::frozen::Frozen;
 use crate::attrs::{Attrs, Value};
 use crate::error::{Error, Result};
@@ -70,17 +70,30 @@ impl V {
     }
 }
 
+/// `2^63` as a float: the floats whose integer part is an `i64` are exactly those in
+/// `[-2^63, 2^63)`.
+const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
+
+/// The integer part of `f` if it is an `i64`; `None` for NaN, infinities and values outside
+/// `[-2^63, 2^63)`.
+fn float_to_int(f: f64) -> Option<i64> {
+    (-TWO_POW_63..TWO_POW_63)
+        .contains(&f)
+        .then(|| f.trunc() as i64)
+}
+
 /// Exact order of an integer and a float (NaN after every number).
 fn cmp_int_float(i: i64, f: f64) -> Ordering {
     if f.is_nan() {
         return Ordering::Less;
     }
-    if f >= 9.3e18 {
+    if f >= TWO_POW_63 {
         return Ordering::Less;
     }
-    if f <= -9.3e18 {
+    if f < -TWO_POW_63 {
         return Ordering::Greater;
     }
+    // Exact: `f` lies in [-2^63, 2^63), so its integer part is an i64.
     let t = f.trunc();
     match i.cmp(&(t as i64)) {
         Ordering::Equal if f > t => Ordering::Less,
@@ -228,19 +241,40 @@ fn equal(a: &V, b: &V) -> Option<bool> {
     }
 }
 
-/// Ordering comparison: `None` (null) for null operands or incomparable types.
-fn compare(a: &V, b: &V) -> Option<Ordering> {
+/// The outcome of comparing two values with `<`, `<=`, `>` or `>=` (null aside).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Order {
+    /// The values are ordered this way.
+    Is(Ordering),
+    /// Numbers that are not ordered, because one is NaN: every inequality is false.
+    Unordered,
+}
+
+/// Ordering comparison of `<`, `<=`, `>` and `>=`: `None` (null) for null operands and values
+/// of incomparable types; `Unordered` for numbers when one is NaN. Lists compare element by
+/// element: the first pair that is not equal decides, a pair that cannot be compared makes the
+/// result null, and after an equal prefix the shorter list is smaller (unlike the total order of
+/// `ORDER BY`, where null sorts last and NaN after every number).
+fn compare(a: &V, b: &V) -> Option<Order> {
     match (a, b) {
         (V::Int(_) | V::Float(_), V::Int(_) | V::Float(_)) => {
             if matches!(a, V::Float(x) if x.is_nan()) || matches!(b, V::Float(x) if x.is_nan()) {
-                None
+                Some(Order::Unordered)
             } else {
-                Some(cmp_numbers(a, b))
+                Some(Order::Is(cmp_numbers(a, b)))
             }
         }
-        (V::Str(x), V::Str(y)) => Some(x.as_bytes().cmp(y.as_bytes())),
-        (V::Bool(x), V::Bool(y)) => Some(x.cmp(y)),
-        (V::List(_), V::List(_)) => Some(cmp_total(a, b)),
+        (V::Str(x), V::Str(y)) => Some(Order::Is(x.as_bytes().cmp(y.as_bytes()))),
+        (V::Bool(x), V::Bool(y)) => Some(Order::Is(x.cmp(y))),
+        (V::List(x), V::List(y)) => {
+            for (p, q) in x.iter().zip(y) {
+                match compare(p, q)? {
+                    Order::Is(Ordering::Equal) => {}
+                    decided => return Some(decided),
+                }
+            }
+            Some(Order::Is(x.len().cmp(&y.len())))
+        }
         _ => None,
     }
 }
@@ -317,12 +351,41 @@ const FUNCTIONS: [&str; 35] = [
     "trim",
 ];
 
-/// `Error` for a call of an unknown function anywhere in `e`.
+/// `Error` for a call of an unknown function anywhere in `e`, or a call with the wrong number of
+/// arguments or a `*` or `DISTINCT` the function does not take: checked before any row is
+/// evaluated.
 fn check_functions(e: &Expr) -> Result<()> {
     match e {
-        Expr::Call { name, args, .. } => {
-            if !FUNCTIONS.contains(&name.as_str()) && !is_aggregate(name) {
+        Expr::Call {
+            name,
+            distinct,
+            star,
+            args,
+        } => {
+            let aggregate = is_aggregate(name);
+            if !FUNCTIONS.contains(&name.as_str()) && !aggregate {
                 return Err(err(format!("unknown function {name}()")));
+            }
+            if *star && (name != "count" || !args.is_empty()) {
+                return Err(err("only count(*) takes *"));
+            }
+            if *distinct && !aggregate {
+                return Err(err(format!("{name}() does not take DISTINCT")));
+            }
+            let expected = match name.as_str() {
+                _ if *star => None,
+                "coalesce" if args.is_empty() => Some("at least 1 argument"),
+                "coalesce" => None,
+                "range" if !(2..=3).contains(&args.len()) => Some("2 or 3 arguments"),
+                "range" => None,
+                _ if args.len() != 1 => Some("1 argument"),
+                _ => None,
+            };
+            if let Some(expected) = expected {
+                return Err(err(format!(
+                    "{name}() takes {expected}, got {}",
+                    args.len()
+                )));
             }
             args.iter().try_for_each(check_functions)
         }
@@ -365,6 +428,102 @@ fn variables<'e>(e: &'e Expr, out: &mut Vec<&'e str>) {
         Expr::List(items) => items.iter().for_each(|x| variables(x, out)),
         Expr::Map(items) => items.iter().for_each(|(_, x)| variables(x, out)),
         Expr::Lit(_) | Expr::Null | Expr::Param(_) => {}
+    }
+}
+
+/// The first parameter `e` mentions that `params` lacks.
+fn missing_param<'e>(e: &'e Expr, params: &BTreeMap<String, Value>) -> Option<&'e str> {
+    let sub = |x: &'e Expr| missing_param(x, params);
+    match e {
+        Expr::Param(name) => (!params.contains_key(name)).then_some(name.as_str()),
+        Expr::Call { args, .. } => args.iter().find_map(sub),
+        Expr::Prop(x, _) | Expr::Neg(x) | Expr::Not(x) | Expr::IsNull(x, _) => sub(x),
+        Expr::Index(a, b) | Expr::Binary(_, a, b) => sub(a).or_else(|| sub(b)),
+        Expr::List(items) => items.iter().find_map(sub),
+        Expr::Map(items) => items.iter().find_map(|(_, x)| sub(x)),
+        Expr::Lit(_) | Expr::Null | Expr::Var(_) => None,
+    }
+}
+
+/// Every expression of a query: pattern properties, `WHERE`, `RETURN` items, `ORDER BY`,
+/// `SKIP` and `LIMIT`.
+fn expressions(q: &Query) -> Vec<&Expr> {
+    let mut out = Vec::new();
+    for clause in &q.matches {
+        for p in &clause.patterns {
+            out.extend(p.start.props.iter().map(|(_, e)| e));
+            for (rel, node) in &p.steps {
+                out.extend(rel.props.iter().map(|(_, e)| e));
+                out.extend(node.props.iter().map(|(_, e)| e));
+            }
+        }
+        out.extend(&clause.filter);
+    }
+    let ret = &q.ret;
+    out.extend(ret.items.iter().map(|(e, _)| e));
+    out.extend(ret.order.iter().map(|(e, _)| e));
+    out.extend(ret.skip.iter().chain(&ret.limit));
+    out
+}
+
+/// The first variable that `e` reads outside aggregate calls, outside the subexpressions equal
+/// to one of `keys`, and for which `allowed` is false: a value that one result row cannot
+/// determine after aggregation or `DISTINCT`.
+fn ungrouped<'e>(e: &'e Expr, keys: &[&Expr], allowed: &dyn Fn(&str) -> bool) -> Option<&'e str> {
+    if keys.contains(&e) {
+        return None;
+    }
+    let sub = |x: &'e Expr| ungrouped(x, keys, allowed);
+    match e {
+        Expr::Var(v) => (!allowed(v)).then_some(v.as_str()),
+        Expr::Call { name, args, .. } => {
+            if is_aggregate(name) {
+                None
+            } else {
+                args.iter().find_map(sub)
+            }
+        }
+        Expr::Prop(x, _) | Expr::Neg(x) | Expr::Not(x) | Expr::IsNull(x, _) => sub(x),
+        Expr::Index(a, b) | Expr::Binary(_, a, b) => sub(a).or_else(|| sub(b)),
+        Expr::List(items) => items.iter().find_map(sub),
+        Expr::Map(items) => items.iter().find_map(|(_, x)| sub(x)),
+        Expr::Lit(_) | Expr::Null | Expr::Param(_) => None,
+    }
+}
+
+/// `e` with every subexpression (outside aggregate calls) that equals the expression of a
+/// `RETURN` item replaced by a reference to that item's column, so that `ORDER BY` after
+/// aggregation or `DISTINCT` reads the returned value.
+fn to_columns(e: &Expr, items: &[(Expr, String)]) -> Expr {
+    if let Some((_, column)) = items.iter().find(|(x, _)| x == e) {
+        return Expr::Var(column.clone());
+    }
+    let sub = |x: &Expr| Box::new(to_columns(x, items));
+    match e {
+        Expr::Call {
+            name,
+            distinct,
+            star,
+            args,
+        } if !is_aggregate(name) => Expr::Call {
+            name: name.clone(),
+            distinct: *distinct,
+            star: *star,
+            args: args.iter().map(|a| to_columns(a, items)).collect(),
+        },
+        Expr::Prop(x, key) => Expr::Prop(sub(x), key.clone()),
+        Expr::Index(a, b) => Expr::Index(sub(a), sub(b)),
+        Expr::List(xs) => Expr::List(xs.iter().map(|x| to_columns(x, items)).collect()),
+        Expr::Map(xs) => Expr::Map(
+            xs.iter()
+                .map(|(k, x)| (k.clone(), to_columns(x, items)))
+                .collect(),
+        ),
+        Expr::Neg(x) => Expr::Neg(sub(x)),
+        Expr::Not(x) => Expr::Not(sub(x)),
+        Expr::Binary(op, a, b) => Expr::Binary(*op, sub(a), sub(b)),
+        Expr::IsNull(x, negated) => Expr::IsNull(sub(x), *negated),
+        Expr::Call { .. } | Expr::Lit(_) | Expr::Null | Expr::Param(_) | Expr::Var(_) => e.clone(),
     }
 }
 
@@ -565,11 +724,14 @@ impl<'a> Cx<'a> {
             BinOp::Ne => Ok(bool_or_null(equal(&ev(a)?, &ev(b)?).map(|e| !e))),
             BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                 let o = compare(&ev(a)?, &ev(b)?);
-                Ok(bool_or_null(o.map(|o| match op {
-                    BinOp::Lt => o == Ordering::Less,
-                    BinOp::Le => o != Ordering::Greater,
-                    BinOp::Gt => o == Ordering::Greater,
-                    _ => o != Ordering::Less,
+                Ok(bool_or_null(o.map(|o| match o {
+                    Order::Unordered => false,
+                    Order::Is(o) => match op {
+                        BinOp::Lt => o == Ordering::Less,
+                        BinOp::Le => o != Ordering::Greater,
+                        BinOp::Gt => o == Ordering::Greater,
+                        _ => o != Ordering::Less,
+                    },
                 })))
             }
             BinOp::In => {
@@ -655,16 +817,21 @@ impl<'a> Cx<'a> {
             if step == 0 {
                 return Err(err("range() step must not be zero"));
             }
-            let count = if step > 0 {
-                (end as i128 - start as i128) / step as i128 + 1
+            // The distance to the end in the direction of the step.
+            let (gap, stride) = if step > 0 {
+                (end as i128 - start as i128, step as i128)
             } else {
-                (start as i128 - end as i128) / (-(step as i128)) + 1
+                (start as i128 - end as i128, -(step as i128))
             };
+            if gap < 0 {
+                return Ok(V::List(Vec::new()));
+            }
+            let count = gap / stride + 1;
             if count > 10_000_000 {
                 return Err(err("range() would produce more than 10,000,000 values"));
             }
             return Ok(V::List(
-                (0..count.max(0))
+                (0..count)
                     .map(|k| V::Int((start as i128 + k * step as i128) as i64))
                     .collect(),
             ));
@@ -828,14 +995,14 @@ impl<'a> Cx<'a> {
             }
             "tointeger" => match x {
                 V::Int(_) => x.clone(),
-                V::Float(f) if f.is_finite() && f.abs() < 9.2e18 => V::Int(f.trunc() as i64),
+                V::Float(f) => float_to_int(*f).map_or(V::Null, V::Int),
                 V::Str(s) => s.trim().parse::<i64>().map_or_else(
                     |_| {
                         s.trim()
                             .parse::<f64>()
                             .ok()
-                            .filter(|f| f.is_finite() && f.abs() < 9.2e18)
-                            .map_or(V::Null, |f| V::Int(f.trunc() as i64))
+                            .and_then(float_to_int)
+                            .map_or(V::Null, V::Int)
                     },
                     V::Int,
                 ),
@@ -927,18 +1094,21 @@ impl<'a> Cx<'a> {
             "min" => values.into_iter().min_by(cmp_total).unwrap_or(V::Null),
             "max" => values.into_iter().max_by(cmp_total).unwrap_or(V::Null),
             "sum" | "avg" => {
-                let mut int_sum: Option<i64> = Some(0);
-                let mut float_sum = 0.0;
-                let n = values.len();
+                // Integers are added exactly (an i128 holds any realistic number of i64 values),
+                // floats on their own, so that integer cancellation is never lost to rounding.
+                let mut ints: i128 = 0;
+                let mut floats = 0.0;
+                let mut any_float = false;
                 for v in &values {
                     match v {
                         V::Int(i) => {
-                            int_sum = int_sum.and_then(|s| s.checked_add(*i));
-                            float_sum += *i as f64;
+                            ints = ints
+                                .checked_add(i128::from(*i))
+                                .ok_or_else(|| err(format!("{name}() overflows")))?;
                         }
                         V::Float(f) => {
-                            int_sum = None;
-                            float_sum += f;
+                            any_float = true;
+                            floats += f;
                         }
                         other => {
                             return Err(err(format!(
@@ -948,17 +1118,32 @@ impl<'a> Cx<'a> {
                         }
                     }
                 }
-                let all_int = values.iter().all(|v| matches!(v, V::Int(_)));
                 if name == "avg" {
-                    if n == 0 {
-                        V::Null
-                    } else {
-                        V::Float(float_sum / n as f64)
+                    if values.is_empty() {
+                        return Ok(V::Null);
                     }
-                } else if all_int {
-                    V::Int(int_sum.ok_or_else(|| err("sum() overflows 64-bit integers"))?)
+                    let n = values.len() as f64;
+                    let mean = (ints as f64 + floats) / n;
+                    let finite = values
+                        .iter()
+                        .all(|v| !matches!(v, V::Float(f) if !f.is_finite()));
+                    if mean.is_finite() || !finite {
+                        V::Float(mean)
+                    } else {
+                        // The total of finite values overflowed: add the values divided by n.
+                        let scaled: f64 = values
+                            .iter()
+                            .map(|v| match v {
+                                V::Float(f) => f / n,
+                                _ => 0.0,
+                            })
+                            .sum();
+                        V::Float(ints as f64 / n + scaled)
+                    }
+                } else if any_float {
+                    V::Float(ints as f64 + floats)
                 } else {
-                    V::Float(float_sum)
+                    V::Int(i64::try_from(ints).map_err(|_| err("sum() overflows 64-bit integers"))?)
                 }
             }
             _ => unreachable!("aggregate names are checked"),
@@ -1085,17 +1270,52 @@ fn conjuncts<'q>(e: &'q Expr, out: &mut Vec<&'q Expr>) {
     }
 }
 
+/// Finds the matches of every `MATCH` clause in one depth-first search: a row that completes a
+/// clause continues into the next, so no clause's matches are collected in between.
 struct Matcher<'c, 'a, 'q> {
     cx: &'c Cx<'a>,
-    plan: &'c ClausePlan<'q>,
+    plans: &'c [ClausePlan<'q>],
+    /// The complete rows kept.
     out: Vec<Row>,
-    /// Edges bound in this clause (relationship uniqueness).
-    used: Vec<(u32, u32)>,
+    /// Per clause, the edges bound in it so far, the edges of the variable-length trail being
+    /// extended included (relationship uniqueness): `O(1)` to test, add and remove.
+    used: Vec<HashSet<(u32, u32)>>,
+    /// Complete rows still to drop before `out` keeps any (a streamed `SKIP`).
+    skip: usize,
+    /// Complete rows to keep at most (a streamed `LIMIT`): the search stops once `out` has them.
+    limit: Option<usize>,
 }
 
 impl Matcher<'_, '_, '_> {
     fn slot(&self, var: &Option<String>) -> Option<usize> {
         var.as_ref().map(|v| self.cx.slots[v])
+    }
+
+    /// Whether every row wanted has been found.
+    fn done(&self) -> bool {
+        self.limit.is_some_and(|l| self.out.len() >= l)
+    }
+
+    /// Starts clause `c` on `row`, or keeps `row` after the last clause.
+    fn enter(&mut self, c: usize, row: &mut Row) -> Result<()> {
+        let plans = self.plans;
+        match plans.get(c) {
+            Some(plan) => {
+                if self.holds(&plan.before, row)? {
+                    self.step(c, 0, 0, row)?;
+                }
+            }
+            None => {
+                if self.skip > 0 {
+                    self.skip -= 1;
+                } else {
+                    #[cfg(test)]
+                    tests::count_kept();
+                    self.out.push(row.clone());
+                }
+            }
+        }
+        Ok(())
     }
 
     fn holds(&self, conditions: &[&Expr], row: &Row) -> Result<bool> {
@@ -1150,31 +1370,40 @@ impl Matcher<'_, '_, '_> {
         Ok(true)
     }
 
-    /// Neighbors of `v` along `dir` as `(next node, edge as (tail, head))`.
+    /// Neighbors of `v` along `dir` as `(next node, edge as (tail, head))`, in neighbor ID order
+    /// (on a directed graph, `Both` merges the outgoing and incoming arcs, the outgoing one
+    /// first for antiparallel arcs, and lists a self-loop once).
     fn neighbors(&self, v: u32, dir: Dir) -> Vec<(u32, (u32, u32))> {
         let g = self.cx.g;
         let vi = v as usize;
-        let mut out = Vec::new();
         if !g.directed {
-            for &n in g.out(vi) {
-                out.push((n, (v.min(n), v.max(n))));
-            }
-            return out;
+            return g
+                .out(vi)
+                .iter()
+                .map(|&n| (n, (v.min(n), v.max(n))))
+                .collect();
         }
-        if dir != Dir::In {
-            for &n in g.out(vi) {
-                out.push((n, (v, n)));
-            }
-        }
-        if dir != Dir::Out {
-            for &n in g.inc(vi) {
-                if dir == Dir::Both && n == v {
-                    continue;
+        match dir {
+            Dir::Out => g.out(vi).iter().map(|&n| (n, (v, n))).collect(),
+            Dir::In => g.inc(vi).iter().map(|&n| (n, (n, v))).collect(),
+            Dir::Both => {
+                let (outs, ins) = (g.out(vi), g.inc(vi));
+                let mut out = Vec::with_capacity(outs.len() + ins.len());
+                let (mut i, mut j) = (0, 0);
+                while i < outs.len() || j < ins.len() {
+                    if j == ins.len() || (i < outs.len() && outs[i] <= ins[j]) {
+                        out.push((outs[i], (v, outs[i])));
+                        i += 1;
+                    } else {
+                        if ins[j] != v {
+                            out.push((ins[j], (ins[j], v)));
+                        }
+                        j += 1;
+                    }
                 }
-                out.push((n, (n, v)));
+                out
             }
         }
-        out
     }
 
     /// Binds `slot` to `value` in `row`, or checks it against an earlier binding.
@@ -1193,17 +1422,19 @@ impl Matcher<'_, '_, '_> {
         }
     }
 
-    fn step(&mut self, i: usize, cur: u32, row: &mut Row) -> Result<()> {
-        if i == self.plan.steps.len() {
-            self.out.push(row.clone());
-            return Ok(());
+    /// Continues clause `c` on `row` at step `i` (`cur` is the node the previous step reached);
+    /// past the clause's last step, the next clause starts.
+    fn step(&mut self, c: usize, i: usize, cur: u32, row: &mut Row) -> Result<()> {
+        let plans = self.plans;
+        let plan = &plans[c];
+        if i == plan.steps.len() {
+            return self.enter(c + 1, row);
         }
-        let plan = self.plan;
         match &plan.steps[i] {
             Step::Start(pat) => {
                 let slot = self.slot(&pat.var);
-                let candidates: Vec<u32> = match slot.and_then(|s| row[s].clone()) {
-                    Some(V::Node(n)) => vec![n],
+                let candidates = match slot.and_then(|s| row[s].clone()) {
+                    Some(V::Node(n)) => n as usize..n as usize + 1,
                     Some(other) => {
                         return Err(err(format!(
                             "variable `{}` is a {}, not a node",
@@ -1211,17 +1442,23 @@ impl Matcher<'_, '_, '_> {
                             other.type_name()
                         )));
                     }
-                    None => (0..self.cx.g.n() as u32).collect(),
+                    None => 0..self.cx.g.n(),
                 };
                 for v in candidates {
-                    self.try_node(i, pat, slot, v, row)?;
+                    if self.done() {
+                        break;
+                    }
+                    self.try_node(c, i, pat, slot, v as u32, row)?;
                 }
                 Ok(())
             }
             Step::Expand(rel, pat) => match rel.hops {
                 None => {
                     for (next, (tail, head)) in self.neighbors(cur, rel.dir) {
-                        if self.used.contains(&(tail, head))
+                        if self.done() {
+                            break;
+                        }
+                        if self.used[c].contains(&(tail, head))
                             || !self.edge_fits(rel, tail, head, row)?
                         {
                             continue;
@@ -1230,10 +1467,10 @@ impl Matcher<'_, '_, '_> {
                         let Some(previous) = Self::bind(row, rel_slot, V::Edge(tail, head)) else {
                             continue;
                         };
-                        self.used.push((tail, head));
+                        self.used[c].insert((tail, head));
                         let node_slot = self.slot(&pat.var);
-                        let outcome = self.try_node(i, pat, node_slot, next, row);
-                        self.used.pop();
+                        let outcome = self.try_node(c, i, pat, node_slot, next, row);
+                        self.used[c].remove(&(tail, head));
                         if let (Some(s), None) = (rel_slot, previous) {
                             row[s] = None;
                         }
@@ -1241,30 +1478,33 @@ impl Matcher<'_, '_, '_> {
                     }
                     Ok(())
                 }
-                Some((min, max)) => self.expand_variable(i, rel, pat, cur, min, max, row),
+                Some((min, max)) => self.expand_variable(c, i, rel, pat, cur, min, max, row),
             },
         }
     }
 
-    /// Checks node `v` against the pattern, binds it, checks the conditions of step `i` and
-    /// continues with the next step.
+    /// Checks node `v` against the pattern, binds it, checks the conditions of step `i` of
+    /// clause `c` and continues with the next step.
     fn try_node(
         &mut self,
+        c: usize,
         i: usize,
         pat: &NodePat,
         slot: Option<usize>,
         v: u32,
         row: &mut Row,
     ) -> Result<()> {
+        #[cfg(test)]
+        tests::count_tried();
         if !self.node_fits(pat, v, row)? {
             return Ok(());
         }
         let Some(previous) = Self::bind(row, slot, V::Node(v)) else {
             return Ok(());
         };
-        let plan = self.plan;
-        let outcome = if self.holds(&plan.after[i], row)? {
-            self.step(i + 1, v, row)
+        let plans = self.plans;
+        let outcome = if self.holds(&plans[c].after[i], row)? {
+            self.step(c, i + 1, v, row)
         } else {
             Ok(())
         };
@@ -1274,33 +1514,48 @@ impl Matcher<'_, '_, '_> {
         outcome
     }
 
-    /// Trails of `min..=max` edges from `start` (no edge twice, none bound elsewhere in the
-    /// clause), depth first with an explicit stack.
+    /// Trails of `min..=max` edges from `start` (no edge twice, none bound elsewhere in clause
+    /// `c`), depth first with an explicit stack. The bounds stay 64-bit: a trail uses each
+    /// edge at most once, so a minimum above the number of edges matches nothing and a larger
+    /// maximum changes nothing.
     #[allow(clippy::too_many_arguments)]
     fn expand_variable(
         &mut self,
+        c: usize,
         i: usize,
         rel: &RelPat,
         pat: &NodePat,
         start: u32,
-        min: usize,
-        max: Option<usize>,
+        min: u64,
+        max: Option<u64>,
         row: &mut Row,
     ) -> Result<()> {
+        if min > self.cx.g.edges as u64 {
+            return Ok(());
+        }
         let rel_slot = self.slot(&rel.var);
         let node_slot = self.slot(&pat.var);
         // (node, its neighbors, next neighbor to try)
         let mut stack: Vec<Frame> = Vec::new();
+        // The trail being extended. Its edges are in `self.used[c]` too while they are on it, so
+        // that testing an edge against both the trail and the rest of the clause is `O(1)`, and
+        // the steps after this one see them without a copy.
         let mut path: Vec<(u32, u32)> = Vec::new();
         let visit = |me: &mut Self, path: &[(u32, u32)], end: u32, row: &mut Row| -> Result<()> {
-            let edges = V::List(path.iter().map(|&(a, b)| V::Edge(a, b)).collect());
-            let Some(previous) = Self::bind(row, rel_slot, edges) else {
-                return Ok(());
+            // Only a relationship variable needs the trail as a value.
+            let previous = match rel_slot {
+                Some(_) => {
+                    #[cfg(test)]
+                    tests::count_materialized(path.len());
+                    let edges = V::List(path.iter().map(|&(a, b)| V::Edge(a, b)).collect());
+                    let Some(previous) = Self::bind(row, rel_slot, edges) else {
+                        return Ok(());
+                    };
+                    previous
+                }
+                None => None,
             };
-            let mark = me.used.len();
-            me.used.extend_from_slice(path);
-            let outcome = me.try_node(i, pat, node_slot, end, row);
-            me.used.truncate(mark);
+            let outcome = me.try_node(c, i, pat, node_slot, end, row);
             if let (Some(s), None) = (rel_slot, previous) {
                 row[s] = None;
             }
@@ -1314,29 +1569,38 @@ impl Matcher<'_, '_, '_> {
         }
         stack.push((start, self.neighbors(start, rel.dir), 0));
         while let Some(top) = stack.last_mut() {
+            if self.done() {
+                // Every row wanted is found: leave the clause's edges as they were.
+                for edge in &path {
+                    self.used[c].remove(edge);
+                }
+                break;
+            }
             let (_, ref neighbors, ref mut k) = *top;
             if *k == neighbors.len() {
                 stack.pop();
-                path.pop();
+                if let Some(edge) = path.pop() {
+                    self.used[c].remove(&edge);
+                }
                 continue;
             }
             let (next, edge) = neighbors[*k];
             *k += 1;
-            if path.contains(&edge)
-                || self.used.contains(&edge)
-                || !self.edge_fits(rel, edge.0, edge.1, row)?
-            {
+            if self.used[c].contains(&edge) || !self.edge_fits(rel, edge.0, edge.1, row)? {
                 continue;
             }
             path.push(edge);
-            if path.len() >= min {
+            self.used[c].insert(edge);
+            let len = path.len() as u64;
+            if len >= min {
                 visit(self, &path, next, row)?;
             }
-            if max.is_none_or(|m| path.len() < m) {
+            if max.is_none_or(|m| len < m) {
                 let around = self.neighbors(next, rel.dir);
                 stack.push((next, around, 0));
             } else {
                 path.pop();
+                self.used[c].remove(&edge);
             }
         }
         Ok(())
@@ -1349,6 +1613,22 @@ pub(crate) fn run(
     q: &Query,
     params: &BTreeMap<String, Value>,
 ) -> Result<QueryResult> {
+    // Results are read by column name (and rows as name-to-value maps), so names are unique.
+    let mut columns: HashSet<&str> = HashSet::new();
+    for (_, name) in &q.ret.items {
+        if !columns.insert(name) {
+            return Err(err(format!(
+                "two RETURN items are named `{name}`; give them different names with AS"
+            )));
+        }
+    }
+    // Parameters and function calls are checked before anything runs, so that a missing
+    // parameter or a malformed call is an error whether or not any row reaches it.
+    let all = expressions(q);
+    if let Some(name) = all.iter().find_map(|e| missing_param(e, params)) {
+        return Err(err(format!("missing parameter ${name}")));
+    }
+    all.into_iter().try_for_each(check_functions)?;
     let g = snapshot.frozen();
     // Slots: every pattern variable, in order of first appearance.
     let mut slots: HashMap<String, usize> = HashMap::new();
@@ -1392,6 +1672,7 @@ pub(crate) fn run(
         params,
         slots,
     };
+    let empty: Row = vec![None; names.len()];
     // Unknown variables are errors before anything runs.
     let check = |e: &Expr, extra: &[&str]| -> Result<()> {
         check_functions(e)?;
@@ -1405,7 +1686,7 @@ pub(crate) fn run(
             None => Ok(()),
         }
     };
-    let mut rows: Vec<Row> = vec![vec![None; names.len()]];
+    let mut plans: Vec<ClausePlan<'_>> = Vec::with_capacity(q.matches.len());
     let mut bound: BTreeSet<usize> = BTreeSet::new();
     for clause in &q.matches {
         let mut steps = Vec::new();
@@ -1471,28 +1752,118 @@ pub(crate) fn run(
             }
         }
         bound = known;
-        let plan = ClausePlan {
+        plans.push(ClausePlan {
             steps,
             before,
             after,
-        };
-        let mut matcher = Matcher {
-            cx: &cx,
-            plan: &plan,
-            out: Vec::new(),
-            used: Vec::new(),
-        };
-        for mut row in rows {
-            if matcher.holds(&plan.before, &row)? {
-                matcher.step(0, 0, &mut row)?;
-            }
-        }
-        rows = matcher.out;
+        });
     }
-    project(&cx, q, &names, rows)
+    // The page is known before anything is matched. Without ORDER BY, DISTINCT or aggregation,
+    // which need every row, the matcher keeps only the rows of the page and stops once it has
+    // them; otherwise it keeps every row and the page is taken after sorting or grouping.
+    let page = (
+        page_count(&cx, &q.ret.skip, "SKIP", &empty)?.unwrap_or(0),
+        page_count(&cx, &q.ret.limit, "LIMIT", &empty)?,
+    );
+    let streamed = !q.ret.distinct
+        && q.ret.order.is_empty()
+        && !q.ret.items.iter().any(|(e, _)| has_aggregate(e));
+    let (skip, limit) = if streamed { page } else { (0, None) };
+    let mut matcher = Matcher {
+        cx: &cx,
+        plans: &plans,
+        out: Vec::new(),
+        used: vec![HashSet::new(); plans.len()],
+        skip,
+        limit,
+    };
+    let mut row = empty.clone();
+    if !matcher.done() {
+        matcher.enter(0, &mut row)?;
+    }
+    let rows = matcher.out;
+    let page = if streamed { (0, None) } else { page };
+    project(&cx, q, &names, rows, page)
 }
 
-fn project(cx: &Cx<'_>, q: &Query, names: &[String], rows: Vec<Row>) -> Result<QueryResult> {
+/// The value of `SKIP` or `LIMIT` (`None` without one): a nonnegative integer.
+fn page_count(cx: &Cx<'_>, e: &Option<Expr>, what: &str, empty: &Row) -> Result<Option<usize>> {
+    let Some(e) = e else { return Ok(None) };
+    let scope = Scope {
+        row: empty,
+        aliases: None,
+    };
+    match cx.eval(e, &scope, None)? {
+        // No result has more than `usize::MAX` rows, so a larger count (possible where `usize`
+        // has 32 bits) means the same as `usize::MAX`.
+        V::Int(n) if n >= 0 => Ok(Some(usize::try_from(n).unwrap_or(usize::MAX))),
+        other => Err(err(format!(
+            "{what} needs a nonnegative integer, got {}",
+            match other {
+                V::Int(n) => n.to_string(),
+                other => format!("a {}", other.type_name()),
+            }
+        ))),
+    }
+}
+
+/// The `ORDER BY` expressions, checked before any row is evaluated. Without aggregation or
+/// `DISTINCT` they may read the pattern variables and the columns. After aggregation or
+/// `DISTINCT` only the returned values are left: subexpressions equal to a `RETURN` item are
+/// rewritten to read its column, and any other variable outside an aggregate is an error.
+fn sort_keys(
+    cx: &Cx<'_>,
+    ret: &Return,
+    items: &[(Expr, String)],
+    columns: &[String],
+    aggregating: bool,
+) -> Result<Vec<Expr>> {
+    let column = |v: &str| columns.iter().any(|c| c == v);
+    let mut out = Vec::with_capacity(ret.order.len());
+    for (e, _) in &ret.order {
+        let mut vars = Vec::new();
+        variables(e, &mut vars);
+        if let Some(v) = vars
+            .iter()
+            .find(|v| !cx.slots.contains_key(**v) && !column(v))
+        {
+            return Err(err(format!("unknown variable `{v}`")));
+        }
+        if !aggregating && has_aggregate(e) {
+            return Err(err(
+                "ORDER BY can use aggregates only when a RETURN item aggregates",
+            ));
+        }
+        if !aggregating && !ret.distinct {
+            out.push(e.clone());
+            continue;
+        }
+        let e = to_columns(e, items);
+        if let Some(v) = ungrouped(&e, &[], &column) {
+            return Err(err(format!(
+                "after {} ORDER BY can only use the returned columns (or expressions equal to \
+                 RETURN items), and `{v}` is not one",
+                if aggregating {
+                    "aggregation"
+                } else {
+                    "RETURN DISTINCT"
+                }
+            )));
+        }
+        out.push(e);
+    }
+    Ok(out)
+}
+
+/// Evaluates the `RETURN` items over `rows`, then sorts, removes duplicates and takes the page
+/// `(skip, limit)`.
+fn project(
+    cx: &Cx<'_>,
+    q: &Query,
+    names: &[String],
+    rows: Vec<Row>,
+    (skip, limit): (usize, Option<usize>),
+) -> Result<QueryResult> {
     let ret = &q.ret;
     let star_items: Vec<(Expr, String)>;
     let items: &[(Expr, String)] = if ret.star {
@@ -1523,6 +1894,24 @@ fn project(cx: &Cx<'_>, q: &Query, names: &[String], rows: Vec<Row>) -> Result<Q
         }
     }
     let aggregating = items.iter().any(|(e, _)| has_aggregate(e));
+    if aggregating {
+        // Outside its aggregates, an aggregating item may only read the grouping keys (the items
+        // without aggregates): anything else differs between the rows of a group.
+        let keys: Vec<&Expr> = items
+            .iter()
+            .filter(|(e, _)| !has_aggregate(e))
+            .map(|(e, _)| e)
+            .collect();
+        for (e, column) in items.iter().filter(|(e, _)| has_aggregate(e)) {
+            if let Some(v) = ungrouped(e, &keys, &|_| false) {
+                return Err(err(format!(
+                    "RETURN item `{column}` reads `{v}` outside its aggregates, but `{v}` is not \
+                     a grouping key; return it as an item of its own, or aggregate it"
+                )));
+            }
+        }
+    }
+    let order = sort_keys(cx, ret, items, &columns, aggregating)?;
     let empty: Row = vec![None; names.len()];
     // Projected rows with the source rows they came from.
     let mut projected: Vec<(Vec<V>, Vec<usize>)> = Vec::new();
@@ -1574,7 +1963,10 @@ fn project(cx: &Cx<'_>, q: &Query, names: &[String], rows: Vec<Row>) -> Result<Q
         let mut seen = BTreeSet::new();
         projected.retain(|(values, _)| seen.insert(Key(values.clone())));
     }
-    if !ret.order.is_empty() {
+    if !order.is_empty() {
+        // After aggregation or DISTINCT the sort keys read only the returned columns (and the
+        // aggregates of each group); otherwise they read the row as well.
+        let projection_only = aggregating || ret.distinct;
         let mut keyed = Vec::with_capacity(projected.len());
         for (values, sources) in projected {
             let aliases: HashMap<String, V> = columns
@@ -1583,25 +1975,17 @@ fn project(cx: &Cx<'_>, q: &Query, names: &[String], rows: Vec<Row>) -> Result<Q
                 .zip(values.iter().cloned())
                 .collect();
             let group: Vec<&Row> = sources.iter().map(|&r| &rows[r]).collect();
-            let first = group.first().copied().unwrap_or(&empty);
+            let row = match group.first() {
+                Some(&first) if !projection_only => first,
+                _ => &empty,
+            };
             let scope = Scope {
-                row: first,
+                row,
                 aliases: Some(&aliases),
             };
-            let keys = ret
-                .order
+            let keys = order
                 .iter()
-                .map(|(e, _)| {
-                    let mut vars = Vec::new();
-                    variables(e, &mut vars);
-                    if let Some(v) = vars
-                        .iter()
-                        .find(|v| !cx.slots.contains_key(**v) && !aliases.contains_key(**v))
-                    {
-                        return Err(err(format!("unknown variable `{v}`")));
-                    }
-                    cx.eval(e, &scope, aggregating.then_some(&group[..]))
-                })
+                .map(|e| cx.eval(e, &scope, aggregating.then_some(&group[..])))
                 .collect::<Result<Vec<_>>>()?;
             keyed.push((keys, values, sources));
         }
@@ -1617,25 +2001,6 @@ fn project(cx: &Cx<'_>, q: &Query, names: &[String], rows: Vec<Row>) -> Result<Q
         });
         projected = keyed.into_iter().map(|(_, v, s)| (v, s)).collect();
     }
-    let count = |e: &Option<Expr>, what: &str| -> Result<Option<usize>> {
-        let Some(e) = e else { return Ok(None) };
-        let scope = Scope {
-            row: &empty,
-            aliases: None,
-        };
-        match cx.eval(e, &scope, None)? {
-            V::Int(n) if n >= 0 => Ok(Some(n as usize)),
-            other => Err(err(format!(
-                "{what} needs a nonnegative integer, got {}",
-                match other {
-                    V::Int(n) => n.to_string(),
-                    other => format!("a {}", other.type_name()),
-                }
-            ))),
-        }
-    };
-    let skip = count(&ret.skip, "SKIP")?.unwrap_or(0);
-    let limit = count(&ret.limit, "LIMIT")?;
     let rows = projected
         .into_iter()
         .skip(skip)
@@ -1643,4 +2008,99 @@ fn project(cx: &Cx<'_>, q: &Query, names: &[String], rows: Vec<Row>) -> Result<Q
         .map(|(values, _)| values.iter().map(|v| cx.to_value(v)).collect())
         .collect();
     Ok(QueryResult { columns, rows })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::collections::BTreeMap;
+
+    use crate::graph::Graph;
+
+    thread_local! {
+        static MATERIALIZED: Cell<usize> = const { Cell::new(0) };
+        static TRIED: Cell<usize> = const { Cell::new(0) };
+        static KEPT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Counts the trail edges copied into relationship values.
+    pub(super) fn count_materialized(edges: usize) {
+        MATERIALIZED.with(|m| m.set(m.get() + edges));
+    }
+
+    /// Counts the candidate nodes that pattern steps try.
+    pub(super) fn count_tried() {
+        TRIED.with(|t| t.set(t.get() + 1));
+    }
+
+    /// Counts the complete rows kept for `RETURN`.
+    pub(super) fn count_kept() {
+        KEPT.with(|k| k.set(k.get() + 1));
+    }
+
+    #[test]
+    fn a_page_stops_the_search_once_complete() {
+        let n = 100;
+        let ids: Vec<String> = (0..n).map(|i| format!("v{i:03}")).collect();
+        let mut g = Graph::directed();
+        g.add_nodes(&ids).unwrap();
+        for pair in ids.windows(2) {
+            g.add_edge(&pair[0], &pair[1], 1).unwrap();
+        }
+        let snap = g.commit("chain");
+        // (rows returned, nodes tried, rows kept for RETURN)
+        let run = |text: &str| {
+            TRIED.with(|t| t.set(0));
+            KEPT.with(|k| k.set(0));
+            let params = BTreeMap::from([("k".to_string(), crate::attrs::Value::Int(3))]);
+            let rows = crate::query::query(&snap, text, &params)
+                .unwrap()
+                .rows
+                .len();
+            (rows, TRIED.with(Cell::get), KEPT.with(Cell::get))
+        };
+        assert_eq!(run("MATCH (n) RETURN n"), (n, n, n));
+        assert_eq!(run("MATCH (n) RETURN n LIMIT 1"), (1, 1, 1));
+        assert_eq!(run("MATCH (n) RETURN n LIMIT 0"), (0, 0, 0));
+        assert_eq!(run("MATCH (n) RETURN n LIMIT $k"), (3, 3, 3));
+        // Skipped rows are found but not kept.
+        assert_eq!(run("MATCH (n) RETURN n SKIP 5 LIMIT 2"), (2, 7, 2));
+        assert_eq!(run("MATCH (n) RETURN n SKIP 98"), (2, n, 2));
+        assert_eq!(run("MATCH (n) RETURN n SKIP 200 LIMIT 1"), (0, n, 0));
+        // Later clauses continue each row of earlier ones instead of waiting for all of them.
+        assert_eq!(run("MATCH (a) MATCH (b) RETURN a, b LIMIT 1"), (1, 2, 1));
+        assert_eq!(run("MATCH (a), (b) RETURN a, b LIMIT 1"), (1, 2, 1));
+        assert_eq!(run("MATCH (a)-[*]->(b) RETURN a, b LIMIT 1"), (1, 2, 1));
+        assert_eq!(run("MATCH (a)-->(b) RETURN a, b LIMIT 1"), (1, 2, 1));
+        // Sorting, removing duplicates and aggregating need every row.
+        assert_eq!(run("MATCH (n) RETURN n ORDER BY n LIMIT 1"), (1, n, n));
+        assert_eq!(run("MATCH (n) RETURN DISTINCT n LIMIT 1"), (1, n, n));
+        assert_eq!(run("MATCH (n) RETURN count(*) LIMIT 1"), (1, n, n));
+    }
+
+    #[test]
+    fn anonymous_trails_copy_no_prefix() {
+        let n = 300;
+        let ids: Vec<String> = (0..=n).map(|i| format!("v{i:04}")).collect();
+        let mut g = Graph::directed();
+        g.add_nodes(&ids).unwrap();
+        for pair in ids.windows(2) {
+            g.add_edge(&pair[0], &pair[1], 1).unwrap();
+        }
+        let snap = g.commit("chain");
+        let run = |text: String| {
+            MATERIALIZED.with(|m| m.set(0));
+            let rows = crate::query::query(&snap, &text, &BTreeMap::new())
+                .unwrap()
+                .rows
+                .len();
+            (rows, MATERIALIZED.with(Cell::get))
+        };
+        // n trails, one per length; an anonymous pattern needs none of them as a value.
+        let anonymous = format!("MATCH (s)-[*1..{n}]->(t) WHERE id(s) = 'v0000' RETURN t");
+        assert_eq!(run(anonymous), (n, 0));
+        // A relationship variable needs each trail: 1 + 2 + ... + n edges.
+        let named = format!("MATCH (s)-[p*1..{n}]->(t) WHERE id(s) = 'v0000' RETURN t");
+        assert_eq!(run(named), (n, n * (n + 1) / 2));
+    }
 }

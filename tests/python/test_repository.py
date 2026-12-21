@@ -5,6 +5,7 @@ updates, transactions, replication, corruption detection and errors."""
 from __future__ import annotations
 
 import hashlib
+import http.server
 import os
 import pathlib
 import pickle
@@ -15,6 +16,7 @@ import sys
 import tempfile
 import textwrap
 import threading
+import time
 import unittest
 
 import chronograph as cg
@@ -254,6 +256,44 @@ class StoreAndLoad(RepoTest):
         fresh.forget()
         self.assertRaises(cg.LineageError, cg.diff, la, fresh.load(idb))
 
+    def test_independently_built_histories_load_on_one_lineage(self) -> None:
+        repo = self.repo()
+        r1 = cg.Graph().commit("root")
+        r2 = cg.Graph().commit("root")
+        w = r2.branch()
+        w.add_node("A")
+        child = w.commit("child")
+        parent = child.parent()
+        assert parent is not None
+        self.assertEqual(r1.commit_id, parent.commit_id)
+        self.assertFalse(r1.is_ancestor_of(child))
+        repo.store(r1)
+        repo.store(child)
+        for attempt in range(2):
+            root, tip = repo.load(r1.commit_id), repo.load(child.commit_id)
+            self.assertTrue(root.is_ancestor_of(tip), attempt)
+            self.assertEqual(cg.diff(root, tip).added_nodes, ["A"])
+            repo.forget()
+        # Simultaneous cold loads through one handle agree on one lineage.
+        results: list[tuple[cg.Snapshot, cg.Snapshot]] = []
+
+        def load(reverse: bool) -> None:
+            ids = [r1.commit_id, child.commit_id]
+            loaded = [repo.load(i) for i in (reversed(ids) if reverse else ids)]
+            pair = (loaded[1], loaded[0]) if reverse else (loaded[0], loaded[1])
+            results.append(pair)
+
+        threads = [threading.Thread(target=load, args=(k % 2 == 1,)) for k in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(len(results), 4)
+        for root, tip in results:
+            self.assertEqual(root.version_id, results[0][0].version_id)
+            self.assertEqual(tip.version_id, results[0][1].version_id)
+            self.assertTrue(root.is_ancestor_of(tip))
+
     def test_log_and_ancestry(self) -> None:
         repo = self.repo()
         versions = history(2, commits=6)
@@ -290,6 +330,27 @@ class Refs(RepoTest):
         repo.update_ref("feature/x", None, expected=v[2].commit_id)
         self.assertIsNone(repo.get_ref("feature/x"))
         self.assertEqual(list(repo.refs()), ["main"])
+
+    def test_deleted_nested_refs_free_their_prefix(self) -> None:
+        repo = self.repo()
+        tip = repo.store(history(4, commits=2)[-1])
+        repo.update_ref("team/main", tip, expected=None)
+        repo.update_ref("team/main", None, expected=tip)
+        self.assertIsNone(repo.get_ref("team"))
+        repo.update_ref("team", tip, expected=None)
+        self.assertEqual(repo.refs(), {"team": tip})
+        repo.update_ref("team", None, expected=tip)
+        # A no-op deletion of an absent nested ref leaves the prefix usable too.
+        repo.update_ref("crew/main", None, expected=None)
+        self.assertFalse((repo.path / "refs" / "crew").exists())
+        repo.update_ref("crew", tip, expected=None)
+        # A live nested ref still prevents creating its prefix, and the other way round.
+        repo.update_ref("ops/x", tip, expected=None)
+        with self.assertRaises(cg.RepositoryError):
+            repo.update_ref("ops", tip, expected=None)
+        with self.assertRaises(cg.RepositoryError):
+            repo.update_ref("crew/x", tip, expected=None)
+        self.assertEqual(repo.refs(), {"crew": tip, "ops/x": tip})
 
     def test_invalid_names_and_ids(self) -> None:
         repo = self.repo()
@@ -474,6 +535,41 @@ class Transactions(RepoTest):
             g.add_node("too-early")
         self.assertFalse(repo.checkout("main").has_node("too-early"))
 
+    def test_untouched_transaction_on_a_missing_ref_writes_nothing(self) -> None:
+        repo = self.repo()
+        untouched = repo.transaction("new")
+        with untouched:
+            pass
+        self.assertIsNone(repo.get_ref("new"))
+        self.assertIsNone(untouched.snapshot)
+        self.assertIn("committed", repr(untouched))
+        self.assertEqual(list((repo.path / "objects").iterdir()), [])
+        self.assertEqual(repo.refs(), {})
+        # A read-only block on a missing ref writes nothing either.
+        with repo.transaction("new") as g:
+            self.assertEqual(g.node_count, 0)
+        self.assertIsNone(repo.get_ref("new"))
+        # An explicit commit creates the ref, even of an empty graph.
+        explicit = repo.transaction("empty")
+        with explicit as g:
+            g.commit("empty root")
+        assert explicit.snapshot is not None
+        self.assertEqual(repo.get_ref("empty"), explicit.snapshot.commit_id)
+        self.assertEqual(explicit.snapshot.message, "empty root")
+        # Edits on a missing ref are published.
+        edited = repo.transaction("new", message="created")
+        with edited as g:
+            g.add_node("x")
+        assert edited.snapshot is not None
+        self.assertEqual(repo.get_ref("new"), edited.snapshot.commit_id)
+        # An untouched existing ref is left as it is.
+        same = repo.transaction("new")
+        with same:
+            pass
+        assert same.snapshot is not None
+        self.assertEqual(same.snapshot.commit_id, edited.snapshot.commit_id)
+        self.assertEqual(len(repo.log(edited.snapshot.commit_id)), 1)
+
     def test_processes_never_lose_updates(self) -> None:
         repo = self.repo()
         g = cg.Graph()
@@ -555,6 +651,29 @@ class Replication(RepoTest):
         with self.assertRaises(cg.RefNotFoundError):
             mine.push(origin, "missing")
 
+    def test_clones_apply_the_lock_timeout_while_copying(self) -> None:
+        origin = self.repo("origin", lock_timeout=0)
+        g = cg.Graph()
+        g.add_node("a")
+        tip = origin.publish("main", g.commit("tip"), base=None).commit_id
+        with origin.serve() as server:
+            for source in (origin, cg.RemoteRepository(server.url)):
+                with self.subTest(source=source):
+                    dest = self.root / f"dest-{type(source).__name__}"
+                    cg.Repository.init(dest)
+                    lock = dest / "refs" / "main.lock"
+                    lock.write_text("held by another writer\n")
+                    started = time.monotonic()
+                    with self.assertRaises(cg.RepositoryLockedError):
+                        cg.Repository.clone_from(source, dest, lock_timeout=0)
+                    if isinstance(source, cg.Repository):
+                        with self.assertRaises(cg.RepositoryLockedError):
+                            source.clone_to(dest)
+                    self.assertLess(time.monotonic() - started, 5, "the default timeout of 10 s was used")
+                    lock.unlink()
+                    clone = cg.Repository.clone_from(source, dest, lock_timeout=0)
+                    self.assertEqual((clone.get_ref("main"), clone.lock_timeout), (tip, 0))
+
 
 class RemoteReplication(RepoTest):
     def test_replication_over_http(self) -> None:
@@ -608,6 +727,32 @@ class RemoteReplication(RepoTest):
         server.stop()
         with self.assertRaises(cg.RepositoryError):
             cg.RemoteRepository(server.url, timeout=2).refs()
+
+    def test_unexpected_replies_raise_repository_errors(self) -> None:
+        class Page(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                data = b"Welcome!"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        with http.server.HTTPServer(("127.0.0.1", 0), Page) as page:
+            thread = threading.Thread(target=page.serve_forever, args=(0.01,))
+            thread.start()
+            try:
+                remote = cg.RemoteRepository(f"http://127.0.0.1:{page.server_port}", timeout=5)
+                for call in (remote.refs, lambda: remote.get_ref("main")):
+                    with self.subTest(call=call), self.assertRaisesRegex(cg.RepositoryError, "unexpected response"):
+                        call()
+                with self.assertRaises(cg.RepositoryError):
+                    self.repo("local").fetch(remote, "main")
+            finally:
+                page.shutdown()
+                thread.join()
 
     def test_arguments_are_validated(self) -> None:
         repo = self.repo()
@@ -672,6 +817,82 @@ class RemoteReplication(RepoTest):
         )
         self.assertEqual(port.returncode, 2, port.stderr)
 
+    def test_interrupted_command_line_completes_requests_in_progress(self) -> None:
+        origin = self.repo("origin")
+        g = cg.Graph()
+        g.add_node("a")
+        base = origin.publish("main", g.commit("base"), base=None).commit_id
+        local = cg.Repository.clone_from(origin, self.root / "local")
+        with local.transaction("main", message="next") as w:
+            w.add_node("b")
+        new = local.get_ref("main")
+        # The child runs the command line in its main thread. Once a push waits inside the server
+        # for a ref lock held by "another writer", Ctrl+C interrupts `wait()`; the lock is
+        # released only afterwards, so the push completes only if the command line drains.
+        script = textwrap.dedent(
+            """
+            import _thread
+            import socket
+            import sys
+            import threading
+            import time
+
+            import chronograph as cg
+            from chronograph.__main__ import main
+
+            origin, local = cg.Repository(sys.argv[1]), cg.Repository(sys.argv[2])
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", 0))
+                port = probe.getsockname()[1]
+            remote = cg.RemoteRepository(f"http://127.0.0.1:{port}", timeout=60)
+            lock = origin.path / "refs" / "main.lock"
+            lock.write_text("another writer\\n")
+            pushed = []
+
+            def push():
+                for _ in range(400):
+                    try:
+                        remote.refs()
+                        break
+                    except cg.RepositoryError:
+                        time.sleep(0.05)
+                pushed.append(local.push(remote, "main"))
+
+            def interrupt():
+                new = local.get_ref("main")
+                while new not in origin:
+                    time.sleep(0.01)
+                time.sleep(1.0)
+                _thread.interrupt_main()
+                time.sleep(0.5)
+                lock.unlink()
+
+            threads = [threading.Thread(target=push), threading.Thread(target=interrupt)]
+            for t in threads:
+                t.start()
+            code = main(["serve", str(origin.path), "--port", str(port)])
+            state = (code, origin.get_ref("main"), lock.exists())
+            for t in threads:
+                t.join()
+            print(*state, *pushed)
+            """
+        )
+        child = subprocess.run(
+            [sys.executable, "-I", "-c", script, str(origin.path), str(local.path)],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        self.assertEqual(child.returncode, 0, child.stderr)
+        self.assertIn("completing the requests in progress", child.stderr)
+        # At the moment the command line returned, the push had completed and left no lock.
+        url, result = child.stdout.splitlines()
+        self.assertTrue(url.startswith("http://127.0.0.1:"), url)
+        self.assertEqual(result.split(), ["0", str(new), "False", str(new)], child.stderr)
+        self.assertEqual(origin.get_ref("main"), new)
+        self.assertNotEqual(new, base)
+
     def test_processes_push_to_one_server(self) -> None:
         origin = self.repo("origin")
         g = cg.Graph()
@@ -730,6 +951,11 @@ class Failures(RepoTest):
         victim.write_bytes(bytes(data))
         with self.assertRaises(cg.SnapshotFormatError):
             cg.Repository(repo.path).load(tip.commit_id)
+        # The handle that stored the history returns it from memory until it forgets it.
+        self.assertEqual(repo.load(tip.commit_id).commit_id, tip.commit_id)
+        repo.forget()
+        with self.assertRaises(cg.SnapshotFormatError):
+            repo.load(tip.commit_id)
         repo.update_ref("main", tip.commit_id, expected=None)
         (repo.path / "refs" / "main").write_text("not a commit id\n")
         with self.assertRaises(cg.SnapshotFormatError):
@@ -770,6 +996,60 @@ class Failures(RepoTest):
                 cg.Repository(repo.path).load(plant(bad, "bad"))
         self.assertEqual(cg.Repository(repo.path).load(plant(empty, "empty")).message, "empty")
 
+    def test_a_decreasing_stored_timestamp_is_a_format_error(self) -> None:
+        repo = self.repo()
+        root = cg.Graph().commit("root", timestamp=3)
+        repo.store(root)
+        # A well-formed, correctly named change object at time 1 on a parent at time 3.
+        data = b"CHRCOMIT" + struct.pack("<H", 1) + b"\x01" + bytes.fromhex(root.commit_id)
+        data += text("child") + b"\x01" + varint(zigzag(1)) + varint(0) * 7
+        commit_id = hashlib.sha256(data).hexdigest()
+        target = repo.path / "objects" / commit_id[:2] / commit_id[2:]
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        with self.assertRaisesRegex(cg.SnapshotFormatError, commit_id):
+            cg.Repository(repo.path).load(commit_id)
+        # The same timestamp in a direct commit is still an argument error.
+        with self.assertRaises(cg.InvalidValueError) as caught:
+            root.branch().commit("child", timestamp=1)
+        self.assertNotIsInstance(caught.exception, cg.SnapshotFormatError)
+
+    def test_membership_checks_release_the_interpreter(self) -> None:
+        repo = self.repo()
+        ids = [repo.store(s) for s in history(6, commits=3)]
+        self.assertIn(ids[-1], repo)
+        self.assertNotIn("f" * 64, repo)
+        self.assertNotIn("not an id", repo)
+        self.assertNotIn(42, repo)
+        if not getattr(sys, "_is_gil_enabled", lambda: True)():
+            self.skipTest("no GIL to release")
+        # With a long switch interval, a thread waiting for the GIL runs only when the checking
+        # thread releases it, which the file-system lookup inside `in` does.
+        progress = [0]
+        stop = threading.Event()
+
+        def count() -> None:
+            while not stop.is_set():
+                progress[0] += 1
+                time.sleep(0)
+
+        interval = sys.getswitchinterval()
+        sys.setswitchinterval(10.0)
+        counter = threading.Thread(target=count)
+        counter.start()
+        try:
+            time.sleep(0.05)
+            before = progress[0]
+            for _ in range(2000):
+                for commit_id in ids:
+                    _ = commit_id in repo
+            during = progress[0] - before
+        finally:
+            stop.set()
+            sys.setswitchinterval(interval)
+            counter.join()
+        self.assertGreater(during, 0)
+
     def test_paths_locks_and_timeouts(self) -> None:
         with self.assertRaises(cg.RepositoryError) as caught:
             cg.Repository(self.root / "missing")
@@ -788,6 +1068,51 @@ class Failures(RepoTest):
         for bad in [-1.0, float("nan"), float("inf")]:
             with self.subTest(timeout=bad), self.assertRaises(cg.InvalidValueError):
                 cg.Repository(repo.path, lock_timeout=bad)
+
+    def test_relative_paths_are_resolved_once(self) -> None:
+        tips = {}
+        for name in ("a", "b"):
+            g = cg.Graph()
+            g.add_node(f"in-{name}")
+            tips[name] = self.repo(f"{name}/repo").publish("main", g.commit(name), base=None).commit_id
+        # The working directory is process-wide: change it in a child process only.
+        script = textwrap.dedent(
+            """
+            import os
+            import pickle
+            import sys
+            import chronograph as cg
+
+            first = os.getcwd()
+            repo = cg.Repository("repo")
+            assert repo.path.is_absolute() and str(repo.path) == os.path.join(first, "repo"), repo.path
+            main = repo.get_ref("main")
+            os.chdir(sys.argv[1])
+            assert repo.refs() == {"main": main}
+            g = repo.checkout("main").branch()
+            g.add_node("published")
+            published = repo.publish("main", g.commit("from the child"), base=main).commit_id
+            copy = pickle.loads(pickle.dumps(repo))
+            assert copy.path == repo.path and copy.get_ref("main") == published
+            with repo.serve() as server:
+                assert cg.RemoteRepository(server.url).refs() == {"main": published}
+            assert cg.Repository("repo").get_ref("main") != published
+            print(published)
+            """
+        )
+        child = subprocess.run(
+            [sys.executable, "-I", "-c", script, str(self.root / "b")],
+            cwd=self.root / "a",
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        self.assertEqual(child.returncode, 0, child.stderr)
+        published = child.stdout.strip()
+        self.assertEqual(cg.Repository(self.root / "a" / "repo").get_ref("main"), published)
+        self.assertTrue(cg.Repository(self.root / "a" / "repo").checkout("main").has_node("published"))
+        self.assertEqual(cg.Repository(self.root / "b" / "repo").get_ref("main"), tips["b"])
 
     def test_pickle_and_repr(self) -> None:
         repo = self.repo(lock_timeout=2.5)

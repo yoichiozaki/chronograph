@@ -156,13 +156,18 @@ CHRONOGRAPH-REPOSITORY      the text "chronograph repository, format 1" and a ne
 objects/ab/cdef…            one commit object per file, named by its commit ID in hex
                             (the first two digits name the subdirectory)
 refs/<name>                 a ref: its commit ID in hex and a newline (nested names are
-                            subdirectories, for example refs/feature/x)
+                            subdirectories, for example refs/feature/x; a directory is
+                            removed with the last ref nested in it, and an empty one left
+                            behind is not a ref)
 refs/<name>.lock            exists only while a writer updates the ref
 ```
 
 Every file is written to a temporary file in the same directory (a name starting with `.` and
-ending with `.tmp`, never a valid object or ref name), synced and renamed into place. Object files
-never change once written; a writer that finds an object already present keeps it.
+ending with `.tmp`, never a valid object or ref name, made of the process ID, a random number and
+a counter; a writer that finds a name taken tries another and never touches a file it did not
+create), synced and renamed into place; on POSIX the directory is then synced, as is the parent
+of every directory created and the directory of a deleted ref. Object files never change once
+written; a writer that finds an object already present keeps it.
 
 A **commit object** encodes one commit. Varints and zigzag encoding are as in the snapshot format;
 a *string* is a varint byte length followed by UTF-8 bytes.
@@ -181,11 +186,14 @@ a *string* is a varint byte length followed by UTF-8 bytes.
 The **commit ID** is the SHA-256 of the object. Because a change commit's object contains its
 parent's ID, the ID covers the whole history, and because the changes are net and sorted, it does
 not depend on the order of the edits inside a commit. `Repository.load` rejects
-(`SnapshotFormatError`) an object whose SHA-256 is not its file name, any violation of the encoding
-above (unknown magic, format, kind or presence byte, truncation, trailing bytes, invalid UTF-8 or
-values), a root whose content does not reproduce its message, timestamp and ID, and a change that
-does not apply to its parent or does not reproduce its ID. A ref file that does not hold a commit
-ID is reported the same way.
+(`SnapshotFormatError`) an object it reads whose SHA-256 is not its file name, any violation of
+the encoding above (unknown magic, format, kind or presence byte, truncation, trailing bytes,
+invalid UTF-8 or values), a root whose content does not reproduce its message, timestamp and ID,
+and a change that does not apply to its parent, has a timestamp earlier than its parent's time
+or does not reproduce its ID. It reads only the
+objects of commits its handle does not remember already (see
+[semantics](semantics.md#repositories)); a fresh handle reads the whole history. A ref file that
+does not hold a commit ID is reported the same way.
 
 ### Replication protocol
 
@@ -200,7 +208,7 @@ are refused (`501`). Commit IDs are 64 lowercase hex digits; *ID lists* are IDs 
 | `POST /refs/<name>` | a commit ID | fast-forwards the ref to the stored commit under its lock: `200` with the ID; `404` `CommitNotFound`; `409` `NotFastForward` |
 | `GET /chain/<id>/<limit>` | | `200`: `id` and up to `limit - 1` of its ancestors (`1 ≤ limit ≤ 4096`), newest first, one per line, then `next <id>` (the parent of the last one) unless the root was listed |
 | `POST /objects/has` | an ID list (at most 4096) | `200`: `1` (stored) or `0` for each ID, in order, then a newline |
-| `POST /objects/batch` | an ID list (at most 4096) | `200`: the objects in order, each an 8-byte little-endian length and the object; once the total exceeds 64 MiB the rest is left out (at least one object is sent) |
+| `POST /objects/batch` | an ID list (at most 4096) | `200`: the objects in order, each an 8-byte little-endian length and the object; once the objects sent total 64 MiB or more the rest is left out (at least one object is sent, and the last one sent can take the total past 64 MiB) |
 | `POST /objects` | objects, each a 32-byte binary commit ID, an 8-byte little-endian length and the object | `201` once every object is stored, in order |
 | `HEAD /objects/<id>` | | `200` if stored, else `404` |
 | `GET /objects/<id>` | | `200`: the object |
@@ -209,21 +217,56 @@ are refused (`501`). Commit IDs are 64 lowercase hex digits; *ID lists* are IDs 
 A received object must hash to its ID, decode as a commit object, and have its parent stored
 already (or earlier in the same batch): `400` `InvalidFormat` or `404` `CommitNotFound`
 otherwise, and the object is not stored. Error replies are `text/plain`: the error kind on the
-first line and its fields on the following ones (`NotFastForward`: name, current, new;
-`RefConflict`: name, expected, actual, with `-` for none), which clients turn back into the same
-errors. Other statuses: `400` `BadRequest` (malformed request line, headers or body, invalid ref
-name), `401` `Unauthorized` (missing or wrong `Authorization: Bearer <token>`), `404` `NotFound`,
-`405` `MethodNotAllowed` (with `Allow`), `413` `TooLarge`, `500` `Io` (server-side details stay
-in the server), `503` `Busy` (too many connections) or `Locked`. Every request is idempotent
-(objects are content-addressed, and a fast-forward to the commit a ref already holds changes
-nothing), so clients send a request again after `503` `Busy` or a connection that breaks before
-the response is complete, up to five attempts with pauses of 50, 100, 200 and 400 ms.
+first line and its fields on the following ones, which clients turn back into the same errors:
 
-The server reads the request line and headers (at most 16 KiB, within 30 seconds), checks the
-token, the path and the declared body size (1 KiB for ref updates, 4096 IDs for lists, 4 GiB for
-uploads), and answers `100 Continue` to `Expect: 100-continue` before it reads a body. Clients
-send `Expect: 100-continue` with uploads of 1 MiB or more and send the body after `100 Continue`,
-or after one second without an answer.
+| Status | First line | Cause |
+|---|---|---|
+| `400` | `BadRequest` | malformed HTTP: request line, header line or `Content-Length`, request line or headers over the limits below, a body shorter than declared, a `/chain` path without a limit or with a limit outside `1..=4096` |
+| `400` | `InvalidArgument` | an invalid ref name or commit ID in the path, a ref update body that is not a commit ID, an entry of an ID list that is not one |
+| `400` | `InvalidFormat` | an object that does not hash to its ID or does not decode, a malformed object batch, a non-UTF-8 ref update body, a corrupted ref on the server |
+| `401` | `Unauthorized` | missing or wrong `Authorization: Bearer <token>` (with `WWW-Authenticate: Bearer`) |
+| `404` | `CommitNotFound`, `RefNotFound` | the commit ID, or the ref name, on the next line |
+| `404` | `NotFound` | an unknown path |
+| `405` | `MethodNotAllowed` | a method the path does not take (with `Allow`) |
+| `409` | `NotFastForward` | name, current and new commit on the next lines |
+| `409` | `RefConflict` | name, expected and actual commit on the next lines (`-` for none) |
+| `413` | `TooLarge` | a declared body larger than the path accepts |
+| `500` | `Io` | a failure of the server's file system (details stay in the server) |
+| `501` | `NotImplemented` | a transfer encoding |
+| `503` | `Busy` | too many connections, or a server that is shutting down |
+| `503` | `Locked` | the ref's lock was held by another writer past the server's lock timeout |
+
+Every request is idempotent (objects are content-addressed, and a fast-forward to the commit a
+ref already holds changes nothing), so clients send a request again after `503` `Busy` or a
+connection that breaks before the response is complete, up to five attempts with pauses of 50,
+100, 200 and 400 ms.
+
+A transfer (`push`, `fetch`, `pull`, `clone_from`) lists the source's history with
+`/chain` pages of 16, 32, 64, ... commits, doubling up to 4096, and checks each page with
+`/objects/has` until it reaches a commit the destination stores (or the root). It then copies
+the missing commits, ancestors first, in batches of at most 4096: each batch is read from the
+source by the rule of `/objects/batch` (the objects stop once they total 64 MiB or more) and
+written to the destination. A client writes with `POST /objects` requests of at most 4096
+objects, adding an object while the body so far plus the object's bytes stays within 64 MiB
+(each object also takes 40 bytes of framing: its ID and its length); an object larger than that
+is sent alone, up to the 4 GiB body limit. One side of a transfer is local, so a fetch sends one
+`/chain` request per page and one `/objects/batch` request per batch, and a push one
+`/objects/has` request per page and at least one `POST /objects` request per batch. The number
+of requests therefore grows with the history copied: finding `n` missing commits takes 9 pages
+for the first 8,176 commits listed and one more page per further 4,096, and copying them takes
+at least `⌈n / 4096⌉` batches, more when a batch reaches 64 MiB first (a million missing commits
+take 252 pages and at least 245 batches).
+
+Within 30 seconds of connecting, the server reads the request line and the header lines. Each of
+them may hold at most 8 KiB (8,192 bytes, counting a carriage return but not the line feed that
+ends the line); the header lines together, each counted with 2 bytes for its line break and
+including the empty line that ends them, at most 16 KiB (16,384 bytes); the request line is not
+part of that total. Longer lines or headers get `400` `BadRequest`. The server then checks the
+token, the path and the declared body size (1 KiB for ref updates, 4096 IDs for lists, 4 GiB
+for uploads), and answers `100 Continue` to `Expect: 100-continue` before it reads a body.
+Clients send `Expect: 100-continue` with uploads of 1 MiB or more and send the body after
+`100 Continue`, or after one second without an answer. Clients accept response lines of up to
+8 KiB and response headers of up to 16 KiB.
 
 ## Content digest
 

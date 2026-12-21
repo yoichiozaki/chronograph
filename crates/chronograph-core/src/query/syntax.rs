@@ -44,8 +44,9 @@ pub(crate) struct RelPat {
     pub(crate) types: Vec<String>,
     pub(crate) props: Vec<(String, Expr)>,
     pub(crate) dir: Dir,
-    /// Variable length: minimum and optional maximum number of edges.
-    pub(crate) hops: Option<(usize, Option<usize>)>,
+    /// Variable length: minimum and optional maximum number of edges (64-bit on every target,
+    /// so that bounds never wrap where `usize` is narrower).
+    pub(crate) hops: Option<(u64, Option<u64>)>,
 }
 
 #[derive(Debug)]
@@ -83,7 +84,7 @@ pub(crate) enum BinOp {
     Mod,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Expr {
     Lit(Value),
     Null,
@@ -139,14 +140,15 @@ struct Lexer<'a> {
 }
 
 impl<'a> Lexer<'a> {
-    fn tokens(src: &'a str) -> Result<Vec<(Tok, usize)>> {
+    /// The tokens with the byte offsets where each starts and ends.
+    fn tokens(src: &'a str) -> Result<Vec<(Tok, usize, usize)>> {
         let mut lx = Lexer { src, pos: 0 };
         let mut out = Vec::new();
         loop {
             lx.skip_space()?;
             let start = lx.pos;
             let Some(c) = lx.peek() else {
-                out.push((Tok::End, start));
+                out.push((Tok::End, start, start));
                 return Ok(out);
             };
             let tok = if c.is_ascii_digit() {
@@ -188,7 +190,7 @@ impl<'a> Lexer<'a> {
                     }
                 }
             };
-            out.push((tok, start));
+            out.push((tok, start, lx.pos));
         }
     }
 
@@ -293,12 +295,15 @@ impl<'a> Lexer<'a> {
                         '0' => '\0',
                         '\\' | '\'' | '"' => e,
                         'u' => {
+                            // Exactly four hexadecimal digits (`from_str_radix` alone would
+                            // also take a sign).
                             let hex = self.src.get(self.pos..self.pos + 4).unwrap_or("");
-                            let code = (hex.len() == 4)
-                                .then(|| u32::from_str_radix(hex, 16).ok())
-                                .flatten()
-                                .and_then(char::from_u32)
-                                .ok_or_else(|| syntax_error("invalid \\u escape", at))?;
+                            let code = (hex.len() == 4
+                                && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+                            .then(|| u32::from_str_radix(hex, 16).ok())
+                            .flatten()
+                            .and_then(char::from_u32)
+                            .ok_or_else(|| syntax_error("invalid \\u escape", at))?;
                             self.pos += 4;
                             code
                         }
@@ -326,7 +331,8 @@ pub(crate) fn parse(text: &str) -> Result<Query> {
 
 struct Parser<'a> {
     src: &'a str,
-    toks: Vec<(Tok, usize)>,
+    /// Tokens with their start and end offsets.
+    toks: Vec<(Tok, usize, usize)>,
     i: usize,
 }
 
@@ -366,17 +372,22 @@ impl Parser<'_> {
         &self.toks[self.i].0
     }
 
+    /// Where the current token starts.
     fn pos(&self) -> usize {
         self.toks[self.i].1
+    }
+
+    /// Where the last token consumed ends (before any comment or terminator after it).
+    fn end_of_last(&self) -> usize {
+        self.i.checked_sub(1).map_or(0, |last| self.toks[last].2)
     }
 
     fn error<T>(&self, expected: &str) -> Result<T> {
         let found = match self.tok() {
             Tok::End => "the end of the query".to_owned(),
             _ => {
-                let start = self.pos();
-                let end = self.toks.get(self.i + 1).map_or(self.src.len(), |t| t.1);
-                format!("{:?}", self.src[start..end].trim_end())
+                let (_, start, end) = &self.toks[self.i];
+                format!("{:?}", &self.src[*start..*end])
             }
         };
         Err(syntax_error(
@@ -499,11 +510,12 @@ impl Parser<'_> {
             loop {
                 let start = self.pos();
                 let expr = self.expr()?;
-                let end = self.pos();
+                // The item's own text: no comment or terminator that follows it.
+                let end = self.end_of_last();
                 let column = if self.eat_keyword("as") {
                     self.name("a column name")?
                 } else {
-                    self.src[start..end].trim().to_owned()
+                    self.src[start..end].to_owned()
                 };
                 items.push((expr, column));
                 if !self.eat(",") {
@@ -606,11 +618,12 @@ impl Parser<'_> {
                 }
             }
             if self.eat("*") {
-                let bound = |p: &mut Self| -> Option<usize> {
+                let bound = |p: &mut Self| -> Option<u64> {
                     match *p.tok() {
-                        Tok::Int(n) if n >= 0 => {
+                        Tok::Int(n) => {
+                            let n = u64::try_from(n).ok()?;
                             p.i += 1;
-                            Some(n as usize)
+                            Some(n)
                         }
                         _ => None,
                     }
@@ -678,9 +691,38 @@ impl Parser<'_> {
         self.comparison()
     }
 
+    /// Comparisons: `=`, `<>`, `<`, `<=`, `>`, `>=` between predicate expressions; a chain like
+    /// `a < b < c` means `a < b AND b < c`.
     fn comparison(&mut self) -> Result<Expr> {
-        let mut left = self.additive()?;
+        let mut left = self.predicate()?;
         let mut chain: Vec<Expr> = Vec::new();
+        loop {
+            let op = match self.tok() {
+                Tok::Sym("=") => BinOp::Eq,
+                Tok::Sym("<>") | Tok::Sym("!=") => BinOp::Ne,
+                Tok::Sym("<") => BinOp::Lt,
+                Tok::Sym("<=") => BinOp::Le,
+                Tok::Sym(">") => BinOp::Gt,
+                Tok::Sym(">=") => BinOp::Ge,
+                _ => break,
+            };
+            self.i += 1;
+            let right = self.predicate()?;
+            chain.push(Expr::Binary(op, Box::new(left), Box::new(right.clone())));
+            left = right;
+        }
+        Ok(chain
+            .into_iter()
+            .reduce(|a, b| Expr::Binary(BinOp::And, Box::new(a), Box::new(b)))
+            .unwrap_or(left))
+    }
+
+    /// The string, list and null predicates (`IN`, `STARTS WITH`, `ENDS WITH`, `CONTAINS`,
+    /// `IS [NOT] NULL`), applied left to right and binding tighter than comparisons, as in
+    /// openCypher: `x IN list IS NULL` is `(x IN list) IS NULL`, and `a = x IN list` is
+    /// `a = (x IN list)`.
+    fn predicate(&mut self) -> Result<Expr> {
+        let mut left = self.additive()?;
         loop {
             if self.eat_keyword("is") {
                 let negated = self.eat_keyword("not");
@@ -689,31 +731,19 @@ impl Parser<'_> {
                 continue;
             }
             let op = match self.tok() {
-                Tok::Sym("=") => BinOp::Eq,
-                Tok::Sym("<>") | Tok::Sym("!=") => BinOp::Ne,
-                Tok::Sym("<") => BinOp::Lt,
-                Tok::Sym("<=") => BinOp::Le,
-                Tok::Sym(">") => BinOp::Gt,
-                Tok::Sym(">=") => BinOp::Ge,
                 Tok::Ident(s) if s.eq_ignore_ascii_case("in") => BinOp::In,
                 Tok::Ident(s) if s.eq_ignore_ascii_case("contains") => BinOp::Contains,
                 Tok::Ident(s) if s.eq_ignore_ascii_case("starts") => BinOp::StartsWith,
                 Tok::Ident(s) if s.eq_ignore_ascii_case("ends") => BinOp::EndsWith,
-                _ => break,
+                _ => return Ok(left),
             };
             self.i += 1;
             if matches!(op, BinOp::StartsWith | BinOp::EndsWith) {
                 self.expect_keyword("with")?;
             }
             let right = self.additive()?;
-            // A chain `a < b < c` means `a < b AND b < c`.
-            chain.push(Expr::Binary(op, Box::new(left), Box::new(right.clone())));
-            left = right;
+            left = Expr::Binary(op, Box::new(left), Box::new(right));
         }
-        Ok(chain
-            .into_iter()
-            .reduce(|a, b| Expr::Binary(BinOp::And, Box::new(a), Box::new(b)))
-            .unwrap_or(left))
     }
 
     fn additive(&mut self) -> Result<Expr> {
@@ -843,10 +873,17 @@ impl Parser<'_> {
                 self.i += 1;
                 Ok(Expr::Null)
             }
-            Tok::Ident(name) if matches!(self.toks.get(self.i + 1), Some((Tok::Sym("("), _))) => {
+            Tok::Ident(name) if matches!(self.toks.get(self.i + 1), Some((Tok::Sym("("), ..))) => {
                 self.i += 2;
                 let distinct = self.eat_keyword("distinct");
+                let star_at = self.pos();
                 let star = self.eat("*");
+                if distinct && star {
+                    return Err(syntax_error(
+                        "DISTINCT cannot be combined with *: use count(*) or count(DISTINCT x)",
+                        star_at,
+                    ));
+                }
                 let mut args = Vec::new();
                 if !star && !self.sym(")") {
                     loop {

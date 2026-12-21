@@ -32,11 +32,13 @@
 //! <repository>/refs/<name>.lock         held while the ref is updated
 //! ```
 //!
-//! Files are written to a temporary file, synced and renamed into place, and objects are written
-//! ancestors first, so the presence of an object implies that its whole history is present. A
-//! ref changes only through a compare-and-swap under its lock file, so concurrent writers in
-//! different processes never lose an update: [`Repository::publish`] replays its commits on the
-//! new tip ([`crate::rebase`]) when another writer got there first. Reading needs no lock.
+//! Files are written to a temporary file, synced and renamed into place (on POSIX their directory
+//! is synced as well, and so is the parent of every directory created), and objects are written
+//! ancestors first, each durable before the next, so the presence of an object implies that its
+//! whole history is present. A ref changes only through a compare-and-swap under its lock file,
+//! so concurrent writers in different processes never lose an update: [`Repository::publish`]
+//! replays its commits on the new tip ([`crate::rebase`]) when another writer got there first.
+//! Reading needs no lock.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -375,17 +377,44 @@ fn io_error(path: &Path, e: io::Error) -> Error {
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// A fresh temporary path next to `path` (never a valid ref or object name).
+/// A temporary path next to `path` (never a valid ref or object name): the process ID, a random
+/// number drawn once per process (processes on other machines or in other PID namespaces can
+/// share the directory) and a counter.
 fn temp_path(path: &Path) -> PathBuf {
+    static NONCE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let nonce = *NONCE.get_or_init(|| {
+        use std::hash::BuildHasher;
+        std::hash::RandomState::new().hash_one(std::process::id())
+    });
     let base = path
         .file_name()
         .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
     let unique = format!(
-        ".{base}.{}.{}.tmp",
+        ".{base}.{}.{nonce:016x}.{}.tmp",
         std::process::id(),
         TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
     );
     path.with_file_name(unique)
+}
+
+/// Creates a new temporary file next to `path`, trying other names while one is taken (by
+/// another writer, or a stale file); returns its path and the open file. A name that is taken is
+/// never touched.
+fn create_temp(path: &Path) -> io::Result<(PathBuf, fs::File)> {
+    let mut attempts = 0;
+    loop {
+        #[cfg(test)]
+        let tmp = tests::forced_temp_name().unwrap_or_else(|| temp_path(path));
+        #[cfg(not(test))]
+        let tmp = temp_path(path);
+        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(file) => return Ok((tmp, file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempts < 100 => {
+                attempts += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// Whether an I/O error means "try again shortly" (Windows reports files being deleted or held
@@ -409,23 +438,25 @@ fn read_retrying(path: &Path) -> io::Result<Vec<u8>> {
 }
 
 /// Writes `data` to `path` atomically: temporary file, sync, rename (retried briefly when the
-/// platform reports a transient sharing violation), then a directory sync on POSIX.
+/// platform reports a transient sharing violation), then [`sync_dir`] of the directory, so that
+/// the new entry is durable when this returns. With `keep_existing`, a file already at `path`
+/// (content-addressed, so equal) is kept; its directory is synced all the same, because the
+/// writer that put it there may not have synced it yet.
 fn write_atomic(path: &Path, data: &[u8], keep_existing: bool) -> Result<()> {
-    let tmp = temp_path(path);
-    let written = (|| -> io::Result<()> {
-        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-        f.write_all(data)?;
-        f.sync_all()
-    })();
-    if let Err(e) = written {
+    let dir = parent_dir(path);
+    // Only a temporary file this call created is ever removed.
+    let (tmp, mut file) = create_temp(path).map_err(|e| io_error(dir, e))?;
+    if let Err(e) = file.write_all(data).and_then(|()| file.sync_all()) {
+        drop(file);
         let _ = fs::remove_file(&tmp);
         return Err(io_error(&tmp, e));
     }
+    drop(file);
     let mut attempts = 0;
     loop {
         if keep_existing && path.exists() {
             let _ = fs::remove_file(&tmp);
-            return Ok(());
+            return sync_dir(dir);
         }
         match fs::rename(&tmp, path) {
             Ok(()) => break,
@@ -439,19 +470,82 @@ fn write_atomic(path: &Path, data: &[u8], keep_existing: bool) -> Result<()> {
             }
         }
     }
-    sync_dir(path.parent().unwrap_or(path));
-    Ok(())
+    #[cfg(test)]
+    tests::observe(tests::Event::Renamed(path.to_path_buf()));
+    sync_dir(dir)
 }
 
-#[cfg(unix)]
-fn sync_dir(dir: &Path) {
-    if let Ok(d) = fs::File::open(dir) {
-        let _ = d.sync_all();
+/// The directory holding `path` (`.` for a bare file name).
+fn parent_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
     }
 }
 
-#[cfg(not(unix))]
-fn sync_dir(_: &Path) {}
+/// `path` made absolute against the current directory (without resolving links).
+fn absolute(path: &Path) -> Result<PathBuf> {
+    std::path::absolute(path).map_err(|e| io_error(path, e))
+}
+
+/// Makes the entries of directory `dir` (files and directories created, renamed or removed in
+/// it) durable. On POSIX the directory is synced and a failure is an error, so that no write is
+/// reported as done before it would survive a crash. Elsewhere (Windows) the standard library
+/// cannot sync a directory, and the file system's metadata journal is relied upon.
+fn sync_dir(dir: &Path) -> Result<()> {
+    #[cfg(test)]
+    tests::observe_sync(dir)?;
+    if cfg!(unix) {
+        fs::File::open(dir)
+            .and_then(|d| d.sync_all())
+            .map_err(|e| io_error(dir, e))?;
+    }
+    Ok(())
+}
+
+/// Creates directory `dir` and its missing ancestors, syncing the parent of every directory it
+/// creates (see [`sync_dir`]), so that each new directory is durable before anything is written
+/// into it.
+fn create_dirs(dir: &Path) -> Result<()> {
+    let mut missing = Vec::new();
+    let mut cur = dir;
+    while !cur.as_os_str().is_empty() && !cur.is_dir() {
+        missing.push(cur);
+        match cur.parent() {
+            Some(parent) => cur = parent,
+            None => break,
+        }
+    }
+    for d in missing.into_iter().rev() {
+        match fs::create_dir(d) {
+            Ok(()) => {}
+            // Created by another writer at the same moment: sync its entry all the same.
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && d.is_dir() => {}
+            Err(e) => return Err(io_error(d, e)),
+        }
+        #[cfg(test)]
+        tests::observe(tests::Event::Created(d.to_path_buf()));
+        sync_dir(parent_dir(d))?;
+    }
+    Ok(())
+}
+
+/// Removes directory `dir` and its subdirectories if none of them holds a file; otherwise fails,
+/// keeping every directory that holds one.
+fn remove_empty_dirs(dir: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            remove_empty_dirs(&entry.path())?;
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::DirectoryNotEmpty,
+                "the directory holds a ref or a lock",
+            ));
+        }
+    }
+    fs::remove_dir(dir)
+}
 
 /// An exclusive lock file, removed on drop.
 struct LockFile(PathBuf);
@@ -516,8 +610,11 @@ pub(crate) fn check_ref_name(name: &str) -> Result<()> {
 /// A repository of version histories on disk (see the module documentation). `Send + Sync`;
 /// several handles, threads and processes may use one repository at the same time.
 ///
-/// A handle remembers the versions it stored or loaded, so every version it loads that shares a
-/// root with them belongs to the same lineage and can be diffed, merged and rebased with them.
+/// A handle remembers the versions it stored or loaded and keeps one lineage per history: every
+/// version it loads that shares a stored commit with them belongs to the lineage remembered
+/// first, so the versions it loads can be diffed, merged and rebased with each other and with
+/// the snapshots of that lineage. A snapshot of an independently built lineage with equal
+/// commits is stored as given, but its commits load on the remembered lineage.
 ///
 /// ```
 /// use chronograph_core::{Graph, Repository};
@@ -551,10 +648,12 @@ impl fmt::Debug for Repository {
 
 impl Repository {
     /// Creates a repository at `path` (and missing parent directories), or opens the one there.
+    /// A relative `path` is resolved against the current directory now (see
+    /// [`Repository::path`]).
     pub fn init(path: impl AsRef<Path>) -> Result<Repository> {
-        let root = path.as_ref().to_path_buf();
+        let root = absolute(path.as_ref())?;
         for dir in [root.join("objects"), root.join("refs")] {
-            fs::create_dir_all(&dir).map_err(|e| io_error(&dir, e))?;
+            create_dirs(&dir)?;
         }
         let marker = root.join(MARKER);
         if !marker.exists() {
@@ -563,9 +662,10 @@ impl Repository {
         Repository::open(root)
     }
 
-    /// Opens an existing repository; `Io` if `path` is not one.
+    /// Opens an existing repository; `Io` if `path` is not one. A relative `path` is resolved
+    /// against the current directory now (see [`Repository::path`]).
     pub fn open(path: impl AsRef<Path>) -> Result<Repository> {
-        let root = path.as_ref().to_path_buf();
+        let root = absolute(path.as_ref())?;
         let marker = root.join(MARKER);
         match fs::read_to_string(&marker) {
             Ok(text) if text == MARKER_TEXT => Ok(Repository {
@@ -591,7 +691,9 @@ impl Repository {
         self
     }
 
-    /// The repository directory.
+    /// The repository directory, always absolute: a relative path given to [`Repository::init`]
+    /// or [`Repository::open`] is resolved against the current directory when the handle is
+    /// created, so a later change of the working directory does not move the handle.
     pub fn path(&self) -> &Path {
         &self.root
     }
@@ -674,13 +776,15 @@ impl Repository {
         }
     }
 
+    /// Writes object `id` (ancestors must be stored already) and returns once it is durable.
     fn write_object(&self, id: CommitId, bytes: &[u8]) -> Result<()> {
         let path = self.object_path(id);
-        if path.is_file() {
-            return Ok(());
-        }
         let dir = path.parent().expect("objects live in a directory");
-        fs::create_dir_all(dir).map_err(|e| io_error(dir, e))?;
+        if path.is_file() {
+            // Another writer got there first and may not have synced it yet.
+            return sync_dir(dir);
+        }
+        create_dirs(dir)?;
         write_atomic(&path, bytes, true)
     }
 
@@ -692,20 +796,34 @@ impl Repository {
             .cloned()
     }
 
-    /// Remembers every identified version of `snapshot`'s history not remembered yet.
-    fn remember(&self, snapshot: &Snapshot) {
+    /// Remembers the identified versions of `snapshot`'s history that are not remembered yet, and
+    /// returns the remembered version of its tip. A handle keeps one lineage per history: if
+    /// `snapshot` reaches a remembered commit through another in-memory version (a history built
+    /// independently, with equal commits), its newer commits are not remembered, so that `load`
+    /// rebuilds them on the remembered lineage, and `None` is returned (unless its tip itself
+    /// is remembered).
+    fn remember(&self, snapshot: &Snapshot) -> Option<(Snapshot, VersionId)> {
         let mut loaded = self.loaded.lock().unwrap_or_else(|e| e.into_inner());
+        let mut new = Vec::new();
         let mut cur = Some(&snapshot.inner.meta);
         while let Some(meta) = cur {
             let Some(&id) = meta.commit_id.get() else {
                 break;
             };
-            if loaded.contains_key(&CommitId(id)) {
+            if let Some(entry) = loaded.get(&CommitId(id)) {
+                if entry.1 != meta.id() {
+                    return new.is_empty().then(|| entry.clone());
+                }
                 break;
             }
-            loaded.insert(CommitId(id), (snapshot.clone(), meta.id()));
+            new.push((CommitId(id), meta.id()));
             cur = meta.parent.as_ref();
         }
+        for (id, version) in new {
+            loaded.insert(id, (snapshot.clone(), version));
+        }
+        let tip = CommitId(*snapshot.inner.meta.commit_id.get()?);
+        loaded.get(&tip).cloned()
     }
 
     /// Forgets the remembered versions (see the type documentation), releasing their memory.
@@ -736,15 +854,32 @@ impl Repository {
         Ok(id)
     }
 
-    /// The version `id` as a snapshot. A version remembered by this handle (or one descending
-    /// from a remembered version) belongs to that version's lineage; otherwise the history is
-    /// rebuilt from its root object as a new lineage. Every commit object is checked against its
-    /// ID, and every rebuilt commit must reproduce it. `CommitNotFound` if `id` is not stored,
+    /// The version `id` as a snapshot. A handle keeps one lineage per history: a version
+    /// remembered by this handle (stored or loaded through it), or one sharing a stored commit
+    /// with a remembered version, belongs to the remembered lineage (its newer commits are
+    /// rebuilt on it); otherwise the history is rebuilt from its root object as a new lineage.
+    /// Only the objects of the commits not remembered are read: every object read is checked
+    /// against its ID, and every rebuilt commit must reproduce it, but a remembered version is
+    /// returned from memory without touching the disk. To check what is stored, load through a
+    /// fresh handle or after [`Repository::forget`]. `CommitNotFound` if `id` is not stored,
     /// `InvalidFormat` for a corrupted repository.
     pub fn load(&self, id: CommitId) -> Result<Snapshot> {
-        if let Some((s, v)) = self.lookup(id) {
-            return s.ancestor(v);
+        loop {
+            if let Some((s, v)) = self.lookup(id) {
+                return s.ancestor(v);
+            }
+            let tip = self.rebuild(id)?;
+            // A concurrent load may have remembered another lineage of this history meanwhile:
+            // that lineage wins, and the history is rebuilt again on it.
+            if let Some((s, v)) = self.remember(&tip) {
+                return s.ancestor(v);
+            }
         }
+    }
+
+    /// Rebuilds the history of `id` from its objects, back to its root or to the newest
+    /// remembered version on it (whose lineage it continues).
+    fn rebuild(&self, id: CommitId) -> Result<Snapshot> {
         let mut chain: Vec<(CommitId, Object)> = Vec::new();
         let mut base = None;
         let mut cur = id;
@@ -788,7 +923,14 @@ impl Repository {
             w.apply_diff(&changes)
                 .map_err(|e| invalid(format!("commit {cid} does not apply to its parent: {e}")))?;
             let next = match object.timestamp {
-                Some(t) => w.commit_at(&object.message, t)?,
+                Some(t) => w.commit_at(&object.message, t).map_err(|e| {
+                    // A stored history that cannot be replayed is corrupted, not a bad argument.
+                    let why = match e {
+                        Error::InvalidArgument(m) => m,
+                        other => other.to_string(),
+                    };
+                    invalid(format!("commit {cid} cannot follow its parent: {why}"))
+                })?,
                 None => w.commit(&object.message),
             };
             if next.commit_id() != cid {
@@ -796,7 +938,6 @@ impl Repository {
             }
             tip = next;
         }
-        self.remember(&tip);
         Ok(tip)
     }
 
@@ -846,13 +987,26 @@ impl Repository {
     /// The commit a ref points to, `None` if there is no such ref.
     pub fn get_ref(&self, name: &str) -> Result<Option<CommitId>> {
         let path = self.ref_path(name)?;
+        // A directory holds the refs nested below `name`, which is not a ref itself.
+        if path.is_dir() {
+            return Ok(None);
+        }
         match read_retrying(&path) {
             Ok(bytes) => std::str::from_utf8(&bytes)
                 .ok()
                 .and_then(|text| text.trim_end().parse().ok())
                 .map(Some)
                 .ok_or_else(|| invalid(format!("ref {name:?} is corrupted"))),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            // Absent, or below a ref (a file where a directory would be).
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(_) if path.is_dir() => Ok(None),
             Err(e) => Err(io_error(&path, e)),
         }
     }
@@ -860,7 +1014,14 @@ impl Repository {
     /// Every ref and the commit it points to, sorted by name.
     pub fn refs(&self) -> Result<Vec<(String, CommitId)>> {
         fn walk(dir: &Path, prefix: &str, out: &mut Vec<String>) -> io::Result<()> {
-            for entry in fs::read_dir(dir)? {
+            let entries = match fs::read_dir(dir) {
+                // A directory of nested refs removed meanwhile (see `prune_ref_dirs`).
+                Err(e) if e.kind() == io::ErrorKind::NotFound && !prefix.is_empty() => {
+                    return Ok(());
+                }
+                other => other?,
+            };
+            for entry in entries {
                 let entry = entry?;
                 let name = entry.file_name().to_string_lossy().into_owned();
                 if name.starts_with('.') || name.ends_with(".lock") {
@@ -871,10 +1032,11 @@ impl Repository {
                 } else {
                     format!("{prefix}/{name}")
                 };
-                if entry.file_type()?.is_dir() {
-                    walk(&entry.path(), &full, out)?;
-                } else {
-                    out.push(full);
+                match entry.file_type() {
+                    Ok(kind) if kind.is_dir() => walk(&entry.path(), &full, out)?,
+                    Ok(_) => out.push(full),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
                 }
             }
             Ok(())
@@ -898,7 +1060,8 @@ impl Repository {
     /// Compare-and-swap: points ref `name` at `new` (`None` deletes it) if it currently points at
     /// `expected` (`None`: the ref must not exist); `RefConflict` otherwise. Runs under the ref's
     /// lock file (`Locked` if another writer holds it longer than the lock timeout).
-    /// `CommitNotFound` if `new` is not stored.
+    /// `CommitNotFound` if `new` is not stored. A ref and a ref nested below it (`a` and `a/b`)
+    /// cannot coexist (`Io`); the directories of nested refs are removed with their last ref.
     pub fn update_ref(
         &self,
         name: &str,
@@ -912,10 +1075,29 @@ impl Repository {
             return Err(Error::CommitNotFound(id.to_string()));
         }
         let dir = path.parent().expect("refs live in a directory");
-        fs::create_dir_all(dir).map_err(|e| io_error(dir, e))?;
+        if new.is_none() && !dir.is_dir() {
+            // Without its directory the ref does not exist: nothing to lock or delete.
+            return match expected {
+                None => Ok(()),
+                Some(e) => Err(Error::RefConflict {
+                    name: name.into(),
+                    expected: Some(e.to_string()),
+                    actual: None,
+                }),
+            };
+        }
         let mut lock = path.clone().into_os_string();
         lock.push(".lock");
-        let _lock = LockFile::acquire(PathBuf::from(lock), self.lock_timeout)?;
+        let lock = PathBuf::from(lock);
+        let mut attempts = 0;
+        let held = loop {
+            create_dirs(dir)?;
+            match LockFile::acquire(lock.clone(), self.lock_timeout) {
+                // A writer removed the (empty) directory meanwhile: create it again.
+                Err(Error::Io { .. }) if !dir.is_dir() && attempts < 100 => attempts += 1,
+                other => break other?,
+            }
+        };
         let actual = self.get_ref(name)?;
         if actual != expected {
             return Err(Error::RefConflict {
@@ -925,12 +1107,46 @@ impl Repository {
             });
         }
         match new {
-            Some(id) => write_atomic(&path, format!("{id}\n").as_bytes(), false),
-            None => match fs::remove_file(&path) {
-                Ok(()) => Ok(()),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-                Err(e) => Err(io_error(&path, e)),
-            },
+            Some(id) => {
+                if path.is_dir() {
+                    // Left by nested refs that no longer exist: reclaim it if it holds no file.
+                    remove_empty_dirs(&path).map_err(|_| Error::Io {
+                        path: path.display().to_string(),
+                        message: format!(
+                            "ref {name:?} cannot be created while refs nested below it exist"
+                        ),
+                    })?;
+                }
+                write_atomic(&path, format!("{id}\n").as_bytes(), false)
+            }
+            None => {
+                match fs::remove_file(&path) {
+                    Ok(()) => {
+                        #[cfg(test)]
+                        tests::observe(tests::Event::Removed(path.clone()));
+                        sync_dir(dir)?;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(io_error(&path, e)),
+                }
+                drop(held);
+                self.prune_ref_dirs(dir);
+                Ok(())
+            }
+        }
+    }
+
+    /// Removes the empty directories from `dir` up to the `refs` directory, left behind once
+    /// the last ref nested in them is gone. Best effort: a directory holding a ref or a lock
+    /// stays, and a writer whose directory disappears creates it again.
+    fn prune_ref_dirs(&self, dir: &Path) {
+        let refs = self.root.join("refs");
+        let mut cur = dir;
+        while cur != refs && cur.starts_with(&refs) && fs::remove_dir(cur).is_ok() {
+            match cur.parent() {
+                Some(parent) => cur = parent,
+                None => break,
+            }
         }
     }
 
@@ -948,8 +1164,10 @@ impl Repository {
     /// new tip are replayed on that tip ([`crate::rebase`]) and the update is retried, so no
     /// update is ever lost. Returns the published version (`snapshot` itself or its replay).
     /// [`Error::ReplayConflict`] if a commit does not apply on the new tip; `UnrelatedLineage` if
-    /// the ref was moved to a history that does not share a root with `snapshot` (versions
-    /// loaded through this handle share lineages with the versions it stored).
+    /// the ref was moved meanwhile and the new tip, as loaded through this handle, does not
+    /// share a lineage with `snapshot` (a history without a common root, or a snapshot of
+    /// another lineage than the one this handle keeps for the history: build snapshots from
+    /// versions loaded through the handle).
     pub fn publish(
         &self,
         name: &str,
@@ -1129,23 +1347,36 @@ impl Repository {
     }
 
     /// Creates (or opens) the repository at `path` and copies every ref with its history into
-    /// it (fast-forward only).
+    /// it (fast-forward only). The new handle has this handle's lock timeout, which already
+    /// applies to the ref updates of the copy.
     pub fn clone_to(&self, path: impl AsRef<Path>) -> Result<Repository> {
-        Repository::clone_from(self, path)
+        let dest = Repository::init(path)?.with_lock_timeout(self.lock_timeout);
+        dest.copy_refs_from(self)?;
+        Ok(dest)
     }
 
     /// Creates (or opens) the repository at `path` and copies every ref of `remote` with its
     /// history into it (fast-forward only) — for example from a [`crate::RemoteRepository`].
+    /// The ref updates use the default lock timeout; to choose another, open the destination
+    /// with [`Repository::with_lock_timeout`] and call [`Repository::copy_refs_from`].
     pub fn clone_from<R: Remote + ?Sized>(
         remote: &R,
         path: impl AsRef<Path>,
     ) -> Result<Repository> {
         let dest = Repository::init(path)?;
-        for (name, id) in remote.remote_refs()? {
-            transfer(remote, &dest, id)?;
-            Repository::fast_forward(&dest, &name, id)?;
-        }
+        dest.copy_refs_from(remote)?;
         Ok(dest)
+    }
+
+    /// Copies every ref of `remote` with its history into this repository, fast-forward only
+    /// (`NotFastForward` for a ref that diverged here), with this handle's lock timeout for the
+    /// ref updates. [`Repository::clone_from`] is [`Repository::init`] followed by this.
+    pub fn copy_refs_from<R: Remote + ?Sized>(&self, remote: &R) -> Result<()> {
+        for (name, id) in remote.remote_refs()? {
+            transfer(remote, self, id)?;
+            Repository::fast_forward(self, &name, id)?;
+        }
+        Ok(())
     }
 }
 
@@ -1161,7 +1392,8 @@ pub(crate) fn verify_object(id: CommitId, bytes: &[u8]) -> Result<Option<CommitI
 
 /// Commit IDs per request of the replication protocol (chain pages, presence checks, reads).
 pub(crate) const MAX_BATCH: usize = 4096;
-/// Object bytes per batch read or write (a single larger object travels alone).
+/// Object bytes per batch: a batch read stops once its objects reach it (the last one may pass
+/// it), and an upload stays within it, framing included, unless a single object is larger.
 pub(crate) const BATCH_BYTES: usize = 64 << 20;
 /// Size of the first chain page [`transfer`] asks for; later pages double up to [`MAX_BATCH`].
 const FIRST_PAGE: usize = 16;
@@ -1314,5 +1546,278 @@ impl Remote for Repository {
 
     fn remote_fast_forward(&self, name: &str, id: CommitId) -> Result<CommitId> {
         Repository::fast_forward(self, name, id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+    use crate::graph::Graph;
+
+    /// File-system steps of repository operations on this thread, recorded while traced.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(super) enum Event {
+        Created(PathBuf),
+        Renamed(PathBuf),
+        Removed(PathBuf),
+        Synced(PathBuf),
+    }
+
+    thread_local! {
+        static EVENTS: RefCell<Option<Vec<Event>>> = const { RefCell::new(None) };
+        static FAIL_SYNC: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+        static FORCED_TEMP: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// The name the next temporary file must try first, if a test chose one.
+    pub(super) fn forced_temp_name() -> Option<PathBuf> {
+        FORCED_TEMP.with(|names| names.borrow_mut().pop())
+    }
+
+    pub(super) fn observe(event: Event) {
+        EVENTS.with(|events| {
+            if let Some(log) = events.borrow_mut().as_mut() {
+                log.push(event);
+            }
+        });
+    }
+
+    /// Records a directory sync, or fails it if the test asked for that.
+    pub(super) fn observe_sync(dir: &Path) -> Result<()> {
+        if FAIL_SYNC.with(|f| f.borrow().as_deref() == Some(dir)) {
+            return Err(io_error(dir, io::Error::other("injected sync failure")));
+        }
+        observe(Event::Synced(dir.to_path_buf()));
+        Ok(())
+    }
+
+    /// Runs `f` and returns its result with the steps it took.
+    fn traced<T>(f: impl FnOnce() -> T) -> (T, Vec<Event>) {
+        EVENTS.with(|events| *events.borrow_mut() = Some(Vec::new()));
+        let out = f();
+        let events = EVENTS.with(|events| events.borrow_mut().take());
+        (out, events.unwrap_or_default())
+    }
+
+    /// Runs `f` with every sync of `dir` failing.
+    fn failing_sync<T>(dir: &Path, f: impl FnOnce() -> T) -> T {
+        FAIL_SYNC.with(|fail| *fail.borrow_mut() = Some(dir.to_path_buf()));
+        let out = f();
+        FAIL_SYNC.with(|fail| *fail.borrow_mut() = None);
+        out
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> TempDir {
+            let dir = std::env::temp_dir().join(format!(
+                "chronograph-repo-unit-{tag}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            TempDir(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A root and a child commit whose objects land in different fan-out directories.
+    fn two_commits() -> (Snapshot, Snapshot) {
+        for k in 0.. {
+            let mut g = Graph::directed();
+            g.add_node("a").unwrap();
+            let root = g.commit(&format!("root {k}"));
+            g.add_node("b").unwrap();
+            let child = g.commit("child");
+            if root.commit_id().to_string()[..2] != child.commit_id().to_string()[..2] {
+                return (root, child);
+            }
+        }
+        unreachable!()
+    }
+
+    #[test]
+    fn new_entries_are_synced_into_their_directories_in_order() {
+        use Event::{Created, Removed, Renamed, Synced};
+        let tmp = TempDir::new("durable");
+        let root = tmp.0.join("r");
+        let (repo, events) = traced(|| Repository::init(&root).unwrap());
+        assert_eq!(
+            events,
+            [
+                Created(root.clone()),
+                Synced(tmp.0.clone()),
+                Created(root.join("objects")),
+                Synced(root.clone()),
+                Created(root.join("refs")),
+                Synced(root.clone()),
+                Renamed(root.join(MARKER)),
+                Synced(root.clone()),
+            ]
+        );
+        // The parent's object, including the entry of its new fan-out directory, is durable
+        // before anything of the child is written.
+        let (parent, child) = two_commits();
+        let (stored, events) = traced(|| repo.store(&child).unwrap());
+        assert_eq!(stored, child.commit_id());
+        let objects = root.join("objects");
+        let mut expected = Vec::new();
+        for id in [parent.commit_id(), child.commit_id()] {
+            let file = repo.object_path(id);
+            let fan_out = file.parent().unwrap().to_path_buf();
+            expected.extend([
+                Created(fan_out.clone()),
+                Synced(objects.clone()),
+                Renamed(file),
+                Synced(fan_out),
+            ]);
+        }
+        assert_eq!(events, expected);
+        // A nested ref creates its directory durably; writing and deleting it sync it.
+        let refs = root.join("refs");
+        let team = refs.join("team");
+        let (result, events) = traced(|| repo.update_ref("team/main", Some(stored), None));
+        result.unwrap();
+        assert_eq!(
+            events,
+            [
+                Created(team.clone()),
+                Synced(refs.clone()),
+                Renamed(team.join("main")),
+                Synced(team.clone()),
+            ]
+        );
+        let (result, events) = traced(|| repo.update_ref("team/main", None, Some(stored)));
+        result.unwrap();
+        assert_eq!(events, [Removed(team.join("main")), Synced(team.clone())]);
+        // Deleting a ref that does not exist changes nothing and syncs nothing.
+        let (result, events) = traced(|| repo.update_ref("team/main", None, None));
+        result.unwrap();
+        assert_eq!(events, []);
+    }
+
+    #[test]
+    fn a_taken_temporary_name_is_left_alone() {
+        let tmp = TempDir::new("temp-collision");
+        let repo = Repository::init(tmp.0.join("r")).unwrap();
+        let snap = Graph::directed().commit("x");
+        let id = snap.commit_id();
+        // Another writer's temporary file, still open, has the name this writer tries first:
+        // once for the object and once for the ref.
+        let object = repo.object_path(id);
+        fs::create_dir_all(object.parent().unwrap()).unwrap();
+        let taken = [
+            object.with_file_name(".taken-object.tmp"),
+            tmp.0.join("r").join("refs").join(".taken-ref.tmp"),
+        ];
+        let mut others = Vec::new();
+        for path in &taken {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .unwrap();
+            file.write_all(b"in progress").unwrap();
+            others.push(file);
+        }
+        FORCED_TEMP.with(|names| names.borrow_mut().extend(taken.iter().rev().cloned()));
+        repo.publish("main", &snap, None).unwrap();
+        assert!(FORCED_TEMP.with(|names| names.borrow().is_empty()));
+        for path in &taken {
+            assert_eq!(fs::read(path).unwrap(), b"in progress", "{path:?}");
+        }
+        assert_eq!(repo.get_ref("main").unwrap(), Some(id));
+        assert_eq!(
+            Repository::open(tmp.0.join("r"))
+                .unwrap()
+                .load(id)
+                .unwrap()
+                .message(),
+            "x"
+        );
+        drop(others);
+    }
+
+    #[test]
+    fn a_decreasing_timestamp_in_stored_history_is_a_format_error() {
+        let tmp = TempDir::new("timestamps");
+        let repo = Repository::init(tmp.0.join("r")).unwrap();
+        let root = Graph::directed().commit_at("root", 3).unwrap();
+        let root_id = repo.store(&root).unwrap();
+        // A well-formed, correctly named change object at time 1 on a parent at time 3.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(OBJECT_MAGIC);
+        bytes.extend_from_slice(&OBJECT_FORMAT.to_le_bytes());
+        bytes.push(KIND_CHANGE);
+        bytes.extend_from_slice(root_id.as_bytes());
+        put_bytes(&mut bytes, b"child");
+        bytes.push(1);
+        put_varint(&mut bytes, zigzag(1));
+        for _ in 0..7 {
+            put_varint(&mut bytes, 0);
+        }
+        let id = CommitId(sha256(&bytes));
+        repo.receive_object(id, &bytes).unwrap();
+        match Repository::open(tmp.0.join("r")).unwrap().load(id) {
+            Err(Error::InvalidFormat(m)) => {
+                assert!(m.contains(&id.to_string()) && m.contains("earlier"), "{m}");
+            }
+            other => panic!("{other:?}"),
+        }
+        // Committing with an early timestamp yourself is still an argument error.
+        assert!(matches!(
+            root.branch().commit_at("child", 1),
+            Err(Error::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn a_failed_directory_sync_is_an_error() {
+        let tmp = TempDir::new("sync-failure");
+        let root = tmp.0.join("r");
+        assert!(matches!(
+            failing_sync(&tmp.0, || Repository::init(&root)),
+            Err(Error::Io { .. })
+        ));
+        let repo = Repository::init(&root).unwrap();
+        let (parent, child) = two_commits();
+        let objects = root.join("objects");
+        // The new fan-out directory is not durable: nothing is written into it.
+        assert!(matches!(
+            failing_sync(&objects, || repo.publish("main", &parent, None)),
+            Err(Error::Io { .. })
+        ));
+        assert!(!repo.contains(parent.commit_id()));
+        assert_eq!(repo.get_ref("main").unwrap(), None);
+        // The object's own entry is not durable: the ref is not moved to it.
+        let fan_out = repo.object_path(parent.commit_id());
+        let fan_out = fan_out.parent().unwrap();
+        assert!(matches!(
+            failing_sync(fan_out, || repo.publish("main", &parent, None)),
+            Err(Error::Io { .. })
+        ));
+        assert_eq!(repo.get_ref("main").unwrap(), None);
+        repo.publish("main", &parent, None).unwrap();
+        // Ref updates and deletions report a failed sync of the refs directory.
+        let refs = root.join("refs");
+        let id = parent.commit_id();
+        assert!(matches!(
+            failing_sync(&refs, || repo.publish("main", &child, Some(id))),
+            Err(Error::Io { .. })
+        ));
+        let tip = repo.get_ref("main").unwrap();
+        assert!(matches!(
+            failing_sync(&refs, || repo.update_ref("main", None, tip)),
+            Err(Error::Io { .. })
+        ));
     }
 }

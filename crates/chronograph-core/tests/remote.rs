@@ -354,6 +354,123 @@ fn malformed_and_hostile_requests_are_rejected() {
     server.stop();
 }
 
+/// The error kinds and header limits published in docs/format.md ("Replication protocol").
+#[test]
+fn error_kinds_and_header_limits_match_the_protocol_page() {
+    let tmp = TempDir::new();
+    let (server, _, v1) = serve(&tmp, None);
+    let addr = server.local_addr();
+    let kind = |request: &str| {
+        let (status, body) = raw(addr, request.as_bytes());
+        (status, body.lines().next().unwrap_or("").to_string())
+    };
+    let post = |path: &str, body: &str| {
+        format!(
+            "POST {path} HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    };
+    let cases = [
+        // Malformed HTTP.
+        ("GARBAGE\r\n\r\n".to_string(), 400, "BadRequest"),
+        (
+            "GET /refs HTTP/1.1\r\nno colon\r\n\r\n".into(),
+            400,
+            "BadRequest",
+        ),
+        (
+            format!("GET /chain/{v1} HTTP/1.1\r\n\r\n"),
+            400,
+            "BadRequest",
+        ),
+        (
+            format!("GET /chain/{v1}/0 HTTP/1.1\r\n\r\n"),
+            400,
+            "BadRequest",
+        ),
+        (
+            "POST /objects/has HTTP/1.1\r\nContent-Length: 70\r\n\r\nshort".into(),
+            400,
+            "BadRequest",
+        ),
+        // Repository arguments.
+        (
+            "GET /refs/../../etc HTTP/1.1\r\n\r\n".into(),
+            400,
+            "InvalidArgument",
+        ),
+        (
+            "GET /refs/a.lock HTTP/1.1\r\n\r\n".into(),
+            400,
+            "InvalidArgument",
+        ),
+        (
+            "GET /objects/zz HTTP/1.1\r\n\r\n".into(),
+            400,
+            "InvalidArgument",
+        ),
+        (
+            "GET /chain/zz/4 HTTP/1.1\r\n\r\n".into(),
+            400,
+            "InvalidArgument",
+        ),
+        (post("/refs/main", "not an id"), 400, "InvalidArgument"),
+        (post("/objects/has", "zz\n"), 400, "InvalidArgument"),
+        // Object formats.
+        (post("/objects", "\u{1}\u{2}\u{3}"), 400, "InvalidFormat"),
+        (
+            format!(
+                "PUT /objects/{} HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello",
+                "cd".repeat(32)
+            ),
+            400,
+            "InvalidFormat",
+        ),
+        // Everything else.
+        ("GET /nowhere HTTP/1.1\r\n\r\n".into(), 404, "NotFound"),
+        (
+            format!("GET /objects/{} HTTP/1.1\r\n\r\n", "ab".repeat(32)),
+            404,
+            "CommitNotFound",
+        ),
+        ("GET /refs/nope HTTP/1.1\r\n\r\n".into(), 404, "RefNotFound"),
+        (
+            "DELETE /refs/main HTTP/1.1\r\n\r\n".into(),
+            405,
+            "MethodNotAllowed",
+        ),
+        (
+            "PUT /objects/x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n".into(),
+            501,
+            "NotImplemented",
+        ),
+    ];
+    for (request, status, first) in cases {
+        assert_eq!(kind(&request), (status, first.to_string()), "{request:?}");
+    }
+    // Lines: 8,192 bytes counting the CR; the request line apart from the header total.
+    let path_of = |len: usize| format!("/{}", "a".repeat(len - "GET / HTTP/1.1\r".len()));
+    assert_eq!(
+        kind(&format!("GET {} HTTP/1.1\r\n\r\n", path_of(8192))).0,
+        404
+    );
+    assert_eq!(
+        kind(&format!("GET {} HTTP/1.1\r\n\r\n", path_of(8193))).0,
+        400
+    );
+    let header = |len: usize| format!("X: {}\r\n", "a".repeat(len - "X: \r".len()));
+    let get = |headers: &str| kind(&format!("GET /refs HTTP/1.1\r\n{headers}\r\n")).0;
+    assert_eq!(get(&header(8192)), 200);
+    assert_eq!(get(&header(8193)), 400);
+    // Headers: 16,384 bytes in all, each line with its CRLF, the final empty line included.
+    let pair = |a: usize, b: usize| format!("{}{}", header(a + 1), header(b + 1));
+    assert_eq!(get(&pair(8189, 8189)), 200, "8191 + 8191 + 2 bytes");
+    assert_eq!(get(&pair(8189, 8190)), 400, "16,385 bytes");
+    let long_line = format!("GET {} HTTP/1.1\r\n{}\r\n", path_of(8192), pair(8189, 8189));
+    assert_eq!(kind(&long_line).0, 404);
+    server.stop();
+}
+
 #[test]
 #[ignore = "measurement: cargo test --release --test remote -- --ignored --nocapture"]
 fn replication_throughput() {
@@ -402,6 +519,78 @@ fn replication_throughput() {
     origin.push(&remote, "main").unwrap();
     println!("nothing new: push {:?}", start.elapsed());
     server.stop();
+}
+
+/// Starts pushing a new commit of a clone to `remote`'s `main` while another writer holds the
+/// ref lock of the served repository at `origin`, and returns once the server is executing the
+/// ref update: the pushing thread, the commit, and the lock file.
+fn push_into_held_lock(
+    tmp: &TempDir,
+    remote: RemoteRepository,
+    origin: &Repository,
+    clone: &str,
+) -> (
+    std::thread::JoinHandle<chronograph_core::Result<CommitId>>,
+    CommitId,
+    PathBuf,
+) {
+    let local = Repository::clone_from(&remote, tmp.join(clone)).unwrap();
+    let new = commit_on_main(&local, clone, |g| g.add_node(clone).unwrap());
+    let lock = origin.path().join("refs").join("main.lock");
+    std::fs::write(&lock, "another writer").unwrap();
+    let pusher = std::thread::spawn(move || local.push(&remote, "main"));
+    // The objects arrive first; the ref update follows at once and waits for the lock.
+    while !origin.contains(new) {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    (pusher, new, lock)
+}
+
+#[test]
+fn draining_completes_requests_in_progress_and_closes_idle_connections() {
+    use std::time::{Duration, Instant};
+    let tmp = TempDir::new();
+    let (server, remote, v1) = serve(&tmp, None);
+    let origin = Repository::open(tmp.join("origin")).unwrap();
+    // A connection that never sends its request is closed, not waited for (it could hold the
+    // server for 30 seconds).
+    let mut idle = TcpStream::connect(server.local_addr()).unwrap();
+    let (pusher, new, lock) = push_into_held_lock(&tmp, remote, &origin, "late");
+    let released = lock.clone();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        std::fs::remove_file(released).unwrap();
+    });
+    let started = Instant::now();
+    assert!(server.drain(Duration::from_secs(20)));
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "idle connection waited for"
+    );
+    // The ref update completed and released its lock before drain returned.
+    assert_eq!(origin.get_ref("main").unwrap(), Some(new));
+    assert!(!lock.exists());
+    assert_eq!(pusher.join().unwrap().unwrap(), new);
+    release.join().unwrap();
+    let mut rest = Vec::new();
+    let _ = idle.read_to_end(&mut rest);
+    assert!(
+        rest.is_empty() || rest.starts_with(b"HTTP/1.1 400"),
+        "{rest:?}"
+    );
+    assert_ne!(new, v1);
+
+    // A request that outlasts the timeout is reported, and the server stays stopped.
+    let tmp = TempDir::new();
+    let (server, remote, _) = serve(&tmp, None);
+    let url = server.url();
+    let origin = Repository::open(tmp.join("origin")).unwrap();
+    let (pusher, new, lock) = push_into_held_lock(&tmp, remote, &origin, "stuck");
+    assert!(!server.drain(Duration::from_millis(200)));
+    assert!(TcpStream::connect(url.trim_start_matches("http://")).is_err());
+    std::fs::remove_file(&lock).unwrap();
+    assert_eq!(pusher.join().unwrap().unwrap(), new);
 }
 
 #[test]
@@ -577,6 +766,89 @@ fn clients_retry_connections_that_break() {
         .unwrap_err();
     assert!(matches!(err, Error::Io { .. }), "{err:?}");
     assert_eq!(done.join().unwrap().len(), 5);
+    // Connections that break inside the status line or a header line are retried as well.
+    let full = format!("HTTP/1.1 200 OK\r\nContent-Length: 65\r\nConnection: close\r\n\r\n{id}\n");
+    for cut in [8, 13, 17, 23, 40] {
+        let text = full.clone();
+        let (url, done) = mock(2, move |i, s| {
+            head_of(s);
+            let bytes = if i == 0 { &text[..cut] } else { &text[..] };
+            s.write_all(bytes.as_bytes()).unwrap();
+            String::new()
+        });
+        let remote = RemoteRepository::new(&url).unwrap();
+        assert_eq!(remote.remote_ref("main").unwrap(), Some(id), "cut at {cut}");
+        assert_eq!(done.join().unwrap().len(), 2);
+    }
+    // A complete line longer than the limit is not retried.
+    let (url, done) = mock(1, |_, s| {
+        head_of(s);
+        let long = format!("HTTP/1.1 200 OK\r\nX-Long: {}\r\n\r\n", "a".repeat(10_000));
+        s.write_all(long.as_bytes()).unwrap();
+        String::new()
+    });
+    let err = RemoteRepository::new(&url)
+        .unwrap()
+        .remote_ref("main")
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::Io { message, .. } if message.contains("line too long")),
+        "{err:?}"
+    );
+    assert_eq!(done.join().unwrap().len(), 1);
+}
+
+#[test]
+fn unexpected_successful_replies_are_transport_errors() {
+    let id = CommitId::from_str(&"ab".repeat(32)).unwrap();
+    // A web server that greets every request with a page instead of the protocol.
+    let calls = 6;
+    let (url, done) = mock(calls, |_, s| {
+        let head = head_of(s);
+        drain_body(s, &head);
+        reply(s, "200 OK", "<html>Welcome!</html>\n");
+        String::new()
+    });
+    let remote = RemoteRepository::new(&url).unwrap();
+    let failures: Vec<(&str, Error)> = vec![
+        ("refs", remote.remote_refs().unwrap_err()),
+        ("ref", remote.remote_ref("main").unwrap_err()),
+        ("chain", remote.remote_chain(id, 4).unwrap_err()),
+        ("has", remote.remote_has(&[id]).unwrap_err()),
+        ("read", remote.remote_read(&[id]).unwrap_err()),
+        (
+            "fast-forward",
+            remote.remote_fast_forward("main", id).unwrap_err(),
+        ),
+    ];
+    for (what, err) in failures {
+        assert!(
+            matches!(&err, Error::Io { path, message } if *path == url && message.starts_with("unexpected response")),
+            "{what}: {err:?}"
+        );
+    }
+    assert_eq!(done.join().unwrap().len(), calls);
+    // Errors the server reports keep their kinds, and invalid local arguments are rejected
+    // before any request.
+    let (url, done) = mock(1, |_, s| {
+        head_of(s);
+        reply(
+            s,
+            "404 Not Found",
+            &format!("CommitNotFound\n{}", "cd".repeat(32)),
+        );
+        String::new()
+    });
+    let remote = RemoteRepository::new(&url).unwrap();
+    assert!(matches!(
+        remote.remote_chain(id, 4),
+        Err(Error::CommitNotFound(_))
+    ));
+    done.join().unwrap();
+    assert!(matches!(
+        remote.remote_ref("bad name"),
+        Err(Error::InvalidArgument(_))
+    ));
 }
 
 #[test]

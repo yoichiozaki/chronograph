@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import random
+import statistics
 import unittest
 from typing import Any
 
@@ -110,6 +111,147 @@ class Basics(unittest.TestCase):
         for text in ("MATCH (a) RETURN b", "RETURN 1 / 0", "RETURN $missing", "RETURN nope(1)", "DELETE (a)"):
             with self.subTest(text=text), self.assertRaises(cg.InvalidValueError):
                 cg.query(self.v2, text)
+
+
+class Semantics(unittest.TestCase):
+    """Regression tests of expression and result semantics."""
+
+    def setUp(self) -> None:
+        self.empty = cg.Graph().commit()
+
+    def rows(self, text: str, params: dict[str, Any] | None = None) -> tuple[tuple[Any, ...], ...]:
+        return cg.query(self.empty, text, params).rows
+
+    def test_numbers_compare_exactly_at_the_64_bit_limits(self) -> None:
+        self.assertEqual(
+            self.rows(
+                "RETURN 9223372036854775807 = 9223372036854775808.0, 9223372036854775807 < 9223372036854775808.0, "
+                "9223372036854775808.0 > 9223372036854775807, -9223372036854775808 = -9223372036854775808.0"
+            ),
+            ((False, True, True, True),),
+        )
+        self.assertEqual(
+            self.rows("RETURN toInteger(9.2e18), toInteger(-9223372036854775808.0), toInteger(9223372036854775808.0)"),
+            ((9_200_000_000_000_000_000, -(2**63), None),),
+        )
+        g = cg.Graph()
+        for n, x in [("a", 2**63 - 1), ("b", float(2**63)), ("c", float(2**63 + 2048))]:
+            g.add_node(n, {"x": x})
+        s = g.commit()
+        self.assertEqual(cg.query(s, "MATCH (n) RETURN count(DISTINCT n.x)").value(), 3)
+        self.assertEqual(cg.query(s, "MATCH (n) RETURN n ORDER BY n.x DESC").column("n"), ["c", "b", "a"])
+
+    def test_predicates_bind_tighter_than_comparisons(self) -> None:
+        texts = [
+            "1 IN [] IS NOT NULL",
+            "(1 IN []) IS NOT NULL",
+            "1 IN [null] IS NULL",
+            "(1 IN [null]) IS NULL",
+            "false = 1 IN [2]",
+            "false = (1 IN [2])",
+            "'ab' STARTS WITH 'a' = true",
+        ]
+        self.assertEqual(self.rows("RETURN " + ", ".join(texts)), ((True,) * len(texts),))
+        g = cg.Graph()
+        g.add_nodes(["a", "b"])
+        s = g.commit()
+        for text in texts:
+            with self.subTest(text=text):
+                self.assertEqual(cg.query(s, f"MATCH (n) WHERE {text} RETURN count(*)").value(), 2)
+
+    def test_column_names_are_unique(self) -> None:
+        for text in ("RETURN 1 AS c, 2 AS c", "RETURN 1, 1", "MATCH (n) RETURN n, n.x AS n"):
+            with self.subTest(text=text), self.assertRaisesRegex(cg.InvalidValueError, "named `"):
+                cg.query(self.empty, text)
+        g = cg.Graph()
+        g.add_node("a", {"x": 1})
+        g.add_node("b", {"x": 2})
+        r = cg.query(g.commit(), "MATCH (n) RETURN n, n.x AS x, n.x, 1 AS c")
+        self.assertEqual(r.columns, ("n", "x", "n.x", "c"))
+        for name in r.columns:
+            self.assertEqual(r.column(name), [row[name] for row in r])
+
+    def test_implicit_column_names_ignore_trailing_comments(self) -> None:
+        for q in ["RETURN 42", "RETURN 42;", "RETURN 42 //note", "RETURN 42 /*note*/"]:
+            with self.subTest(q=q):
+                r = cg.query(self.empty, q)
+                self.assertEqual((r.columns, r.column("42")), (("42",), [42]))
+
+    def test_malformed_calls_are_rejected(self) -> None:
+        g = cg.Graph()
+        g.add_nodes(["a", "b"])
+        for s in (self.empty, g.commit()):
+            with self.assertRaises(cg.QuerySyntaxError):
+                cg.query(s, "MATCH (n) RETURN count(DISTINCT *), count(*)")
+            with self.assertRaises(cg.InvalidValueError) as caught:
+                cg.query(s, "MATCH (n) RETURN coalesce()")
+            self.assertNotIsInstance(caught.exception, cg.QuerySyntaxError)
+        self.assertEqual(self.rows("RETURN coalesce(null, 1), count(*)"), ((1, 1),))
+
+    def test_unicode_escapes_take_exactly_four_hex_digits(self) -> None:
+        self.assertEqual(self.rows(r"RETURN '\u0041', '\u00e9\u00E9'"), (("A", "éé"),))
+        for q, position in [(r"RETURN '\u+041'", 8), (r"RETURN '\u-041'", 8), (r"RETURN 'é\u+041'", 9)]:
+            with self.subTest(q=q), self.assertRaises(cg.QuerySyntaxError) as caught:
+                cg.query(self.empty, q)
+            self.assertEqual(caught.exception.position, position)
+
+    def test_grouped_results_read_only_grouping_keys(self) -> None:
+        for xs in ([3, 2, 1], [1, 2, 3]):
+            g = cg.Graph()
+            for n, x in zip("abc", xs, strict=True):
+                g.add_node(n, {"x": x})
+            s = g.commit()
+            for text in ("MATCH (n) RETURN n.x + count(*)", "MATCH (n) RETURN DISTINCT n.x % 2 AS p ORDER BY n.x"):
+                with self.subTest(xs=xs, text=text), self.assertRaises(cg.InvalidValueError):
+                    cg.query(s, text)
+            grouped = cg.query(s, "MATCH (n) RETURN n.x AS x, n.x + count(*) AS y ORDER BY x")
+            self.assertEqual(grouped.rows, ((1, 2), (2, 3), (3, 4)))
+            parity = cg.query(s, "MATCH (n) RETURN DISTINCT n.x % 2 AS p ORDER BY p")
+            self.assertEqual(parity.column("p"), [0, 1])
+
+    def test_missing_names_fail_without_rows(self) -> None:
+        g = cg.Graph()
+        g.add_node("a", {"x": 1})
+        for s in (self.empty, g.commit()):
+            for q in (
+                "MATCH (n) RETURN $missing",
+                "MATCH (n {x: $missing}) RETURN count(*)",
+                "MATCH (n) RETURN n ORDER BY missing",
+                "MATCH (n) RETURN n ORDER BY $missing",
+            ):
+                with self.subTest(q=q, nodes=s.node_count), self.assertRaises(cg.InvalidValueError):
+                    cg.query(s, q)
+            self.assertEqual(cg.query(s, "MATCH (n {x: $x}) RETURN count(*)", {"x": None}).value(), 0)
+            self.assertEqual(cg.query(s, "MATCH (n) RETURN n.x AS y ORDER BY y").columns, ("y",))
+
+    def test_list_inequalities_propagate_null(self) -> None:
+        self.assertEqual(
+            self.rows("RETURN [1, 2] >= [1, null], [1, 2] >= [3, null], [1, null] >= [1]"), ((None, False, True),)
+        )
+        self.assertEqual(self.rows("RETURN [1, null] > [1, 2], [1, null] < [1, 2]"), ((None, None),))
+        self.assertEqual(self.rows("RETURN [[1, null]] < [[1, 2]], [[1], 2] < [[1], 3]"), ((None, True),))
+        g = cg.Graph()
+        g.add_node("a", {"x": [1, None]})
+        g.add_node("b", {"x": [1, 2]})
+        s = g.commit()
+        self.assertEqual(cg.query(s, "MATCH (n) WHERE n.x > [1, 2] RETURN n").rows, ())
+        self.assertEqual(cg.query(s, "MATCH (n) RETURN n ORDER BY n.x").column("n"), ["b", "a"])
+
+    def test_inequalities_with_nan_are_false(self) -> None:
+        nan = {"v": float("nan")}
+        text = "RETURN $v > 1, $v >= 1, $v < 1, $v <= 1, NOT ($v > 1)"
+        self.assertEqual(self.rows(text, nan), ((False, False, False, False, True),))
+        self.assertEqual(self.rows("RETURN 1 < $v, $v < $v, $v >= 1.5, $v = $v", nan), ((False,) * 4,))
+        self.assertEqual(self.rows("RETURN $v < 'a', $v < null", nan), ((None, None),))
+
+    def test_averages_are_exact(self) -> None:
+        for xs in ([2**62 + 1, -(2**62)], [1e308, 1e308], [2**53, 1, -(2**53)], [2**53, -(2**53), 1]):
+            g = cg.Graph()
+            for i, x in enumerate(xs):
+                g.add_node(str(i), {"x": x})
+            g.add_node("no value")
+            with self.subTest(xs=xs):
+                self.assertEqual(cg.query(g.commit(), "MATCH (n) RETURN avg(n.x)").value(), statistics.mean(xs))
 
 
 if __name__ == "__main__":

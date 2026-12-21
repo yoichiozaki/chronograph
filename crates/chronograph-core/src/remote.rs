@@ -14,16 +14,18 @@
 //! | `POST /refs/<name>` with a commit ID | the ref fast-forwards to the stored commit (compare-and-swap under the server's lock): `200`, `404` or `409` |
 //! | `GET /chain/<id>/<limit>` | `200`: `id` and up to `limit - 1` of its ancestors (`limit` at most 4096), newest first, one per line, then `next <id>` (the parent of the last one) unless the root was listed |
 //! | `POST /objects/has` with commit IDs, one per line (at most 4096) | `200`: `1` (stored) or `0` for each ID, in order |
-//! | `POST /objects/batch` with commit IDs, one per line (at most 4096) | `200`: their objects in order, each an 8-byte little-endian length followed by the bytes; only a (nonempty) prefix once 64 MiB is exceeded |
+//! | `POST /objects/batch` with commit IDs, one per line (at most 4096) | `200`: their objects in order, each an 8-byte little-endian length followed by the bytes; the objects stop once they total 64 MiB or more (at least one is sent, and the last can take the total past 64 MiB) |
 //! | `POST /objects` with objects, each a 32-byte commit ID, an 8-byte little-endian length and the bytes | `201` once all are stored, in order, each checked as for `PUT /objects/<id>` |
 //! | `HEAD /objects/<id>` | `200` if the commit is stored, else `404` |
 //! | `GET /objects/<id>` | `200` with the commit object |
 //! | `PUT /objects/<id>` with a commit object | `201` once stored; the content must hash to `id`, decode as a commit object, and its parent must be stored (`400`, `404`) |
 //!
-//! Clients use the batch requests: replication lists the source's history in pages of growing
-//! size until it reaches a commit the destination stores, then copies the missing commits
-//! ancestors first in batches, so a push or fetch takes a few requests however many commits it
-//! copies.
+//! Clients use the batch requests: replication lists the source's history in pages of 16, 32,
+//! ... commits, doubling up to 4096, until it reaches a commit the destination stores, then
+//! copies the missing commits ancestors first in batches of at most 4096 objects (uploads within
+//! 64 MiB, objects and framing included, unless one object is larger). Each page and each batch
+//! is a request, so the number of requests grows with the history copied: 9 pages for the first
+//! 8,176 commits and one per further 4,096, and at least one batch per 4,096 commits or 64 MiB.
 //!
 //! Error bodies are text: the error kind on the first line, its fields on the following lines;
 //! clients turn them back into the [`Error`] the server saw (`NotFastForward`, `RefConflict`,
@@ -54,14 +56,15 @@
 //! # Ok::<(), chronograph_core::Error>(())
 //! ```
 
+use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{
     IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs,
 };
 use std::str::FromStr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -151,6 +154,8 @@ fn same_secret(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// Reads one CRLF- (or LF-) terminated line of at most `limit` bytes, without the terminator.
+/// `UnexpectedEof` if the connection closes before the end of the line (so that a request whose
+/// response breaks off mid-line is retried), `InvalidData` for a longer line.
 fn read_line(reader: &mut impl BufRead, limit: usize) -> io::Result<String> {
     let mut line = Vec::new();
     let read = reader.take(limit as u64 + 1).read_until(b'\n', &mut line)?;
@@ -161,7 +166,14 @@ fn read_line(reader: &mut impl BufRead, limit: usize) -> io::Result<String> {
         ));
     }
     if line.last() != Some(&b'\n') {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "line too long"));
+        return Err(if line.len() > limit {
+            io::Error::new(io::ErrorKind::InvalidData, "line too long")
+        } else {
+            io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "connection closed in the middle of a line",
+            )
+        });
     }
     line.pop();
     if line.last() == Some(&b'\r') {
@@ -560,6 +572,24 @@ impl RemoteRepository {
             Err(self.error(status, &body))
         }
     }
+
+    /// The error for a successful reply that the protocol does not allow (for example a web
+    /// page served at the URL instead of a repository): a transport failure, like a reply
+    /// that is not HTTP.
+    fn unexpected(&self, what: &str) -> Error {
+        Error::Io {
+            path: self.url(),
+            message: format!("unexpected response: {what}"),
+        }
+    }
+
+    /// A reply holding one commit ID.
+    fn reply_id(&self, body: &[u8]) -> Result<CommitId> {
+        std::str::from_utf8(body)
+            .ok()
+            .and_then(|text| CommitId::from_str(text.trim()).ok())
+            .ok_or_else(|| self.unexpected("the body is not a commit ID"))
+    }
 }
 
 fn parse_id(text: &[u8], source: &str) -> Result<CommitId> {
@@ -645,8 +675,7 @@ impl Remote for RemoteRepository {
     ) -> Result<(Vec<CommitId>, Option<CommitId>)> {
         let limit = limit.clamp(1, MAX_BATCH);
         let body = self.expect("GET", &format!("/chain/{id}/{limit}"), &[], &[200])?;
-        let malformed =
-            || Error::InvalidFormat(format!("{}: malformed history listing", self.url()));
+        let malformed = || self.unexpected("malformed history listing");
         let text = String::from_utf8(body).map_err(|_| malformed())?;
         let mut chain = Vec::new();
         let mut next = None;
@@ -655,8 +684,8 @@ impl Remote for RemoteRepository {
                 return Err(malformed());
             }
             match line.strip_prefix("next ") {
-                Some(after) => next = Some(CommitId::from_str(after)?),
-                None => chain.push(CommitId::from_str(line)?),
+                Some(after) => next = Some(CommitId::from_str(after).map_err(|_| malformed())?),
+                None => chain.push(CommitId::from_str(line).map_err(|_| malformed())?),
             }
         }
         Ok((chain, next))
@@ -668,10 +697,7 @@ impl Remote for RemoteRepository {
             let body = self.expect("POST", "/objects/has", &id_lines(part), &[200])?;
             let flags = body.trim_ascii();
             if flags.len() != part.len() || !flags.iter().all(|b| matches!(b, b'0' | b'1')) {
-                return Err(Error::InvalidFormat(format!(
-                    "{}: malformed presence answer",
-                    self.url()
-                )));
+                return Err(self.unexpected("malformed presence answer"));
             }
             out.extend(flags.iter().map(|&b| b == b'1'));
         }
@@ -684,14 +710,17 @@ impl Remote for RemoteRepository {
             return Ok(Vec::new());
         }
         let body = self.expect("POST", "/objects/batch", &id_lines(ids), &[200])?;
-        let objects: Vec<Vec<u8>> = frames(&body, false)?
+        let objects: Vec<Vec<u8>> = frames(&body, false)
+            .map_err(|e| match e {
+                Error::InvalidFormat(why) => self.unexpected(&why),
+                other => other,
+            })?
             .into_iter()
             .map(|(_, bytes)| bytes.to_vec())
             .collect();
         if objects.is_empty() || objects.len() > ids.len() {
-            return Err(Error::InvalidFormat(format!(
-                "{}: a batch read returned {} objects for {} IDs",
-                self.url(),
+            return Err(self.unexpected(&format!(
+                "a batch read returned {} objects for {} IDs",
                 objects.len(),
                 ids.len()
             )));
@@ -721,7 +750,7 @@ impl Remote for RemoteRepository {
         check_ref_name(name)?;
         let (status, body) = self.request("GET", &format!("/refs/{name}"), &[])?;
         match status {
-            200 => parse_id(&body, &self.url()).map(Some),
+            200 => self.reply_id(&body).map(Some),
             404 if body.starts_with(b"RefNotFound") => Ok(None),
             _ => Err(self.error(status, &body)),
         }
@@ -729,16 +758,15 @@ impl Remote for RemoteRepository {
 
     fn remote_refs(&self) -> Result<Vec<(String, CommitId)>> {
         let body = self.expect("GET", "/refs", &[], &[200])?;
-        let text = String::from_utf8(body)
-            .map_err(|_| Error::InvalidFormat(format!("{}: ref list is not UTF-8", self.url())))?;
+        let text =
+            String::from_utf8(body).map_err(|_| self.unexpected("the ref list is not UTF-8"))?;
         text.lines()
             .filter(|l| !l.is_empty())
             .map(|line| {
-                let (name, id) = line.split_once(' ').ok_or_else(|| {
-                    Error::InvalidFormat(format!("{}: malformed ref line {line:?}", self.url()))
-                })?;
-                check_ref_name(name)?;
-                Ok((name.to_string(), CommitId::from_str(id)?))
+                line.split_once(' ')
+                    .filter(|(name, _)| check_ref_name(name).is_ok())
+                    .and_then(|(name, id)| Some((name.to_string(), CommitId::from_str(id).ok()?)))
+                    .ok_or_else(|| self.unexpected(&format!("malformed ref line {line:?}")))
             })
             .collect()
     }
@@ -751,7 +779,7 @@ impl Remote for RemoteRepository {
             id.to_string().as_bytes(),
             &[200],
         )?;
-        parse_id(&body, &self.url())
+        self.reply_id(&body)
     }
 }
 
@@ -760,7 +788,56 @@ struct Shared {
     repo: Repository,
     token: Option<String>,
     stop: AtomicBool,
-    active: AtomicUsize,
+    /// Set by [`RepositoryServer::drain`]: requests not yet executing are refused.
+    draining: AtomicBool,
+    connections: Mutex<Connections>,
+    /// Notified whenever a connection ends.
+    ended: Condvar,
+}
+
+/// The connections being served: a handle to cut each one short and whether it is executing
+/// its request.
+#[derive(Default)]
+struct Connections {
+    open: HashMap<u64, (Option<TcpStream>, bool)>,
+    next: u64,
+}
+
+impl Shared {
+    fn connections(&self) -> MutexGuard<'_, Connections> {
+        self.connections
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Registers a new connection; `None` if the server is full.
+    fn open(&self, stream: &TcpStream) -> Option<u64> {
+        let mut c = self.connections();
+        if c.open.len() >= MAX_CONNECTIONS {
+            return None;
+        }
+        let id = c.next;
+        c.next += 1;
+        c.open.insert(id, (stream.try_clone().ok(), false));
+        Some(id)
+    }
+
+    /// Marks connection `id` as executing its request, unless the server is draining.
+    fn begin(&self, id: u64) -> bool {
+        let mut c = self.connections();
+        if self.draining.load(Ordering::SeqCst) {
+            return false;
+        }
+        if let Some(entry) = c.open.get_mut(&id) {
+            entry.1 = true;
+        }
+        true
+    }
+
+    fn close(&self, id: u64) {
+        self.connections().open.remove(&id);
+        self.ended.notify_all();
+    }
 }
 
 /// Serves a [`Repository`] over HTTP to [`RemoteRepository`] clients (see the module
@@ -812,7 +889,9 @@ impl RepositoryServer {
             repo,
             token,
             stop: AtomicBool::new(false),
-            active: AtomicUsize::new(0),
+            draining: AtomicBool::new(false),
+            connections: Mutex::new(Connections::default()),
+            ended: Condvar::new(),
         });
         let worker = Arc::clone(&shared);
         let acceptor = thread::Builder::new()
@@ -838,9 +917,51 @@ impl RepositoryServer {
 
     /// Stops accepting connections; requests in progress complete on their own threads. Returns
     /// once the accepting thread has ended and the port is released (unless the server cannot
-    /// reach its own address, in which case the thread ends at its next connection).
+    /// reach its own address, in which case the thread ends at its next connection). See
+    /// [`RepositoryServer::drain`] to wait for the requests in progress.
     pub fn stop(mut self) {
         self.shutdown();
+    }
+
+    /// Stops gracefully, for example before a serving process exits: stops accepting
+    /// connections like [`RepositoryServer::stop`], refuses the requests that are not being
+    /// executed yet (nothing was done for them, and clients retry; idle connections are closed
+    /// where the platform allows, and are not waited for), and waits up to `timeout` for the
+    /// requests being executed to complete, their replies, ref updates and the release of their
+    /// lock files included. Returns whether they all completed in time.
+    pub fn drain(mut self, timeout: Duration) -> bool {
+        self.shutdown();
+        let deadline = Instant::now().checked_add(timeout);
+        let mut c = self.shared.connections();
+        self.shared.draining.store(true, Ordering::SeqCst);
+        for (stream, executing) in c.open.values() {
+            if let (Some(stream), false) = (stream, executing) {
+                // Wakes a blocked read on POSIX; Windows leaves it blocked until its deadline,
+                // which is harmless, as such a connection can no longer execute anything.
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+        }
+        while c.open.values().any(|&(_, executing)| executing) {
+            c = match deadline {
+                Some(deadline) => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return false;
+                    }
+                    self.shared
+                        .ended
+                        .wait_timeout(c, left)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0
+                }
+                None => self
+                    .shared
+                    .ended
+                    .wait(c)
+                    .unwrap_or_else(PoisonError::into_inner),
+            };
+        }
+        true
     }
 
     /// Serves until the process ends, for programs whose only job is to serve (nothing can stop
@@ -884,20 +1005,19 @@ fn accept(listener: TcpListener, shared: Arc<Shared>) {
                 continue;
             }
         };
-        if shared.active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
-            shared.active.fetch_sub(1, Ordering::SeqCst);
+        let Some(id) = shared.open(&stream) else {
             refuse_busy(&stream);
             continue;
-        }
+        };
         let worker = Arc::clone(&shared);
         let spawned = thread::Builder::new()
             .name("chronograph-connection".into())
             .spawn(move || {
-                serve_connection(&stream, &worker);
-                worker.active.fetch_sub(1, Ordering::SeqCst);
+                serve_connection(&stream, &worker, id);
+                worker.close(id);
             });
         if spawned.is_err() {
-            shared.active.fetch_sub(1, Ordering::SeqCst);
+            shared.close(id);
         }
     }
 }
@@ -1088,14 +1208,14 @@ fn respond(mut stream: &TcpStream, method: &str, reply: Reply) -> io::Result<()>
     stream.flush()
 }
 
-fn serve_connection(stream: &TcpStream, shared: &Shared) {
+fn serve_connection(stream: &TcpStream, shared: &Shared, id: u64) {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_write_timeout(Some(SERVER_TIMEOUT));
     let mut reader = BufReader::new(DeadlineReader {
         stream,
         deadline: Some(Instant::now() + HEAD_DEADLINE),
     });
-    let (method, reply, read_all) = handle(stream, &mut reader, shared);
+    let (method, reply, read_all) = handle(stream, &mut reader, shared, id);
     let _ = respond(stream, &method, reply);
     if !read_all {
         reader.get_mut().deadline = Some(Instant::now() + LINGER_TIME);
@@ -1103,12 +1223,13 @@ fn serve_connection(stream: &TcpStream, shared: &Shared) {
     }
 }
 
-/// Answers one request. Returns the method, the reply, and whether the whole request was read.
-/// The token, the path and the body size are checked before the body is read.
+/// Answers one request on connection `id`. Returns the method, the reply, and whether the whole
+/// request was read. The token, the path and the body size are checked before the body is read.
 fn handle(
     stream: &TcpStream,
     reader: &mut BufReader<DeadlineReader<'_>>,
     shared: &Shared,
+    id: u64,
 ) -> (String, Reply, bool) {
     let head = match read_head(reader) {
         Ok(head) => head,
@@ -1148,6 +1269,14 @@ fn handle(
         Ok(body) => body,
         Err(_) => return (method, Reply::bad_request("incomplete body"), false),
     };
+    if !shared.begin(id) {
+        // Draining: nothing was done; clients retry `Busy`.
+        return (
+            method,
+            Reply::text(503, "Busy\nthe server is shutting down"),
+            true,
+        );
+    }
     let reply = execute(action, &body, &shared.repo).unwrap_or_else(|e| Reply::error(&e));
     (method, reply, true)
 }
@@ -1390,7 +1519,21 @@ mod tests {
         let mut ok = io::Cursor::new(b"GET / HTTP/1.1\r\nrest".to_vec());
         assert_eq!(read_line(&mut ok, 64).unwrap(), "GET / HTTP/1.1");
         let mut long = io::Cursor::new(vec![b'a'; 100]);
-        assert!(read_line(&mut long, 64).is_err());
+        assert_eq!(
+            read_line(&mut long, 64).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        // A line cut short by the end of the stream is a broken connection, not a long line.
+        for cut in [b"HTTP/1.1 2".as_slice(), b"HTTP/1.1 200 OK\r", &[b'a'; 64]] {
+            let mut short = io::Cursor::new(cut.to_vec());
+            assert_eq!(
+                read_line(&mut short, 64).unwrap_err().kind(),
+                io::ErrorKind::UnexpectedEof,
+                "{cut:?}"
+            );
+        }
+        let mut exact = io::Cursor::new([vec![b'a'; 64], b"\n".to_vec()].concat());
+        assert_eq!(read_line(&mut exact, 64).unwrap().len(), 64);
         assert_eq!(parse_length(" 42 "), Some(42));
         for bad in ["", "-1", "1e3", "99999999999999999999", "+5"] {
             assert_eq!(parse_length(bad), None, "{bad}");

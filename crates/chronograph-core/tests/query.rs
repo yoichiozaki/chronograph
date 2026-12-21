@@ -171,6 +171,81 @@ fn variable_length_patterns_enumerate_trails() {
     }
 }
 
+/// Every trail of `lo..=hi` arcs from `start` avoiding the edges in `used`, as its end node and
+/// edge keys.
+fn trails(
+    snap: &Snapshot,
+    start: &str,
+    lo: usize,
+    hi: usize,
+    used: &[(String, String)],
+) -> Vec<(String, Vec<(String, String)>)> {
+    fn walk(
+        snap: &Snapshot,
+        arcs: &[(String, String, u64)],
+        at: &str,
+        (lo, hi): (usize, usize),
+        used: &mut Vec<(String, String)>,
+        fixed: usize,
+        out: &mut Vec<(String, Vec<(String, String)>)>,
+    ) {
+        let len = used.len() - fixed;
+        if len >= lo {
+            out.push((at.to_string(), used[fixed..].to_vec()));
+        }
+        if len == hi {
+            return;
+        }
+        for (a, b, _) in arcs {
+            let key = edge_key(snap, a, b);
+            if a == at && !used.contains(&key) {
+                used.push(key);
+                walk(snap, arcs, b, (lo, hi), used, fixed, out);
+                used.pop();
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut used = used.to_vec();
+    let fixed = used.len();
+    walk(
+        snap,
+        &arcs(snap),
+        start,
+        (lo, hi),
+        &mut used,
+        fixed,
+        &mut out,
+    );
+    out
+}
+
+#[test]
+fn consecutive_variable_length_steps_share_no_edge() {
+    for seed in 0..60 {
+        let snap = random_graph(600 + seed);
+        let got = run(
+            &snap,
+            "MATCH (s)-[*1..2]->(m)-[*0..2]->(t) WHERE id(s) = 'n0' RETURN count(*)",
+        );
+        let mut expected = 0;
+        for (m, first) in trails(&snap, "n0", 1, 2, &[]) {
+            expected += trails(&snap, &m, 0, 2, &first).len();
+        }
+        assert_eq!(got.rows, [vec![Value::Int(expected as i64)]], "seed {seed}");
+        // A cycle back to the start may not reuse an edge either.
+        let back = run(
+            &snap,
+            "MATCH (s)-[*1..3]->(s) WHERE id(s) = 'n0' RETURN count(*)",
+        );
+        let cycles = trails(&snap, "n0", 1, 3, &[])
+            .into_iter()
+            .filter(|(end, _)| end == "n0")
+            .count();
+        assert_eq!(back.rows, [vec![Value::Int(cycles as i64)]], "seed {seed}");
+    }
+}
+
 #[test]
 fn aggregation_groups_like_brute_force() {
     for seed in 0..60 {
@@ -240,6 +315,96 @@ fn clauses_join_on_shared_variables() {
 }
 
 #[test]
+fn unsorted_pages_are_slices_of_the_whole_result() {
+    let queries = [
+        "MATCH (a)-[e]->(b) RETURN a, b, weight(e)",
+        "MATCH (a)-[*1..3]-(b) RETURN a, b",
+        "MATCH (a)-[p*0..2]->(b) RETURN p",
+        "MATCH (a)-->(b)-->(c)-->(a) RETURN a, b, c",
+        "MATCH (a), (b) WHERE a <> b RETURN a, b",
+        "MATCH (a)-->(b) MATCH (b)-[r]-(c) WHERE a <> c RETURN a, r, c",
+        "MATCH (a) WHERE id(a) <> 'n1' MATCH (a)-[*0..1]->(b) RETURN *",
+        "RETURN 1 AS one",
+    ];
+    for seed in 0..30 {
+        let snap = random_graph(700 + seed);
+        for text in queries {
+            let whole = run(&snap, text).rows;
+            let len = whole.len();
+            let counts = [0, 1, 2, len / 2, len.saturating_sub(1), len, len + 1];
+            for skip in counts {
+                let rest = &whole[skip.min(len)..];
+                let skipped = format!("{text} SKIP {skip}");
+                assert_eq!(run(&snap, &skipped).rows, rest, "{skipped}, seed {seed}");
+                for limit in counts {
+                    let paged = format!("{text} SKIP {skip} LIMIT {limit}");
+                    let page = &rest[..limit.min(rest.len())];
+                    assert_eq!(run(&snap, &paged).rows, page, "{paged}, seed {seed}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn unsorted_pages_evaluate_only_their_rows() {
+    let mut g = Graph::directed();
+    for (id, d) in [("a", 1), ("b", 0), ("c", 1)] {
+        g.add_node_with_attrs(id, [("d", Value::Int(d))]).unwrap();
+    }
+    let snap = g.commit("");
+    let one = [vec![Value::Int(1)]];
+    // `b` divides by zero, but only the rows of the page reach RETURN, and the search stops
+    // once the page is complete.
+    assert_eq!(run(&snap, "MATCH (n) RETURN 1 / n.d LIMIT 1").rows, one);
+    assert_eq!(run(&snap, "MATCH (n) RETURN 1 / n.d SKIP 2").rows, one);
+    assert!(
+        run(&snap, "MATCH (n) RETURN 1 / n.d LIMIT 0")
+            .rows
+            .is_empty()
+    );
+    assert!(run(&snap, "RETURN 1 / 0 LIMIT 0").rows.is_empty());
+    assert_eq!(
+        run(&snap, "MATCH (n) WHERE 1 / n.d > 0 RETURN n LIMIT 1").rows,
+        [vec![s("a")]]
+    );
+    let fails = |text: &str| {
+        matches!(
+            query(&snap, text, &BTreeMap::new()),
+            Err(Error::InvalidArgument(_))
+        )
+    };
+    for text in [
+        // The page reaches `b`.
+        "MATCH (n) RETURN 1 / n.d",
+        "MATCH (n) RETURN 1 / n.d SKIP 1 LIMIT 1",
+        // WHERE decides which rows the page skips.
+        "MATCH (n) WHERE 1 / n.d > 0 RETURN n SKIP 2",
+        // Sorting, removing duplicates and aggregating evaluate every row first.
+        "MATCH (n) RETURN 1 / n.d AS x ORDER BY n LIMIT 1",
+        "MATCH (n) RETURN DISTINCT 1 / n.d AS x LIMIT 1",
+        "MATCH (n) RETURN sum(1 / n.d) LIMIT 1",
+    ] {
+        assert!(fails(text), "{text}");
+    }
+    // Page counts are checked before matching, even when nothing matches.
+    let empty = Graph::directed().commit("");
+    for text in [
+        "MATCH (n) RETURN n LIMIT -1",
+        "MATCH (n) RETURN n SKIP 'x'",
+        "MATCH (n) RETURN n LIMIT n",
+    ] {
+        assert!(
+            matches!(
+                query(&empty, text, &BTreeMap::new()),
+                Err(Error::InvalidArgument(_))
+            ),
+            "{text}"
+        );
+    }
+}
+
+#[test]
 fn expressions_follow_cypher() {
     let snap = Graph::directed().commit("");
     let r = run(
@@ -281,6 +446,821 @@ fn expressions_follow_cypher() {
     ];
     assert_eq!(r.rows, [expected.to_vec()]);
     assert_eq!(r.columns.len(), 25);
+}
+
+#[test]
+fn integers_and_floats_compare_exactly_at_the_64_bit_limits() {
+    let snap = Graph::directed().commit("");
+    // 2^63 - 1 against 2^63 and the floats next to both limits, in both operand orders
+    // (9223372036854774784.0 is the float below 2^63, -9223372036854777856.0 the one below
+    // -2^63).
+    let r = run(
+        &snap,
+        "RETURN 9223372036854775807 = 9223372036854775808.0, \
+         9223372036854775807 < 9223372036854775808.0, \
+         9223372036854775808.0 = 9223372036854775807, \
+         9223372036854775808.0 > 9223372036854775807, \
+         9223372036854774784.0 < 9223372036854775807, \
+         9223372036854775807 > 9223372036854774784.0, \
+         -9223372036854775808 = -9223372036854775808.0, \
+         -9223372036854775808.0 = -9223372036854775808, \
+         -9223372036854777856.0 < -9223372036854775808, \
+         -9223372036854775808 > -9223372036854777856.0, \
+         -9223372036854775808 = -9223372036854777856.0",
+    );
+    let t = Value::Bool(true);
+    let f = Value::Bool(false);
+    assert_eq!(
+        r.rows,
+        [vec![
+            f.clone(),
+            t.clone(),
+            f.clone(),
+            t.clone(),
+            t.clone(),
+            t.clone(),
+            t.clone(),
+            t.clone(),
+            t.clone(),
+            t,
+            f
+        ]]
+    );
+    let r = run(
+        &snap,
+        "RETURN toInteger(9.2e18), toInteger(-9223372036854775808.0), \
+         toInteger(9223372036854774784.0), toInteger(9223372036854775808.0), \
+         toInteger(-9223372036854777856.0), toInteger('-9223372036854775808.0'), \
+         toInteger('9223372036854775808.0'), toInteger(' 9.2e18 ')",
+    );
+    assert_eq!(
+        r.rows,
+        [vec![
+            Value::Int(9_200_000_000_000_000_000),
+            Value::Int(i64::MIN),
+            Value::Int(9_223_372_036_854_774_784),
+            Value::Null,
+            Value::Null,
+            Value::Int(i64::MIN),
+            Value::Null,
+            Value::Int(9_200_000_000_000_000_000),
+        ]]
+    );
+    // Grouping, DISTINCT, ORDER BY, min and max agree on the same exact order.
+    let mut g = Graph::directed();
+    let two63 = 9_223_372_036_854_775_808.0;
+    let values = [
+        ("a", Value::Int(i64::MAX)),
+        ("b", Value::Float(two63)),
+        ("c", Value::Float(two63 + 2048.0)),
+        ("d", Value::Int(i64::MIN)),
+        ("e", Value::Float(-two63)),
+        ("f", Value::Float(-two63 - 2048.0)),
+    ];
+    for (id, x) in &values {
+        g.add_node_with_attrs(id, [("x", x.clone())]).unwrap();
+    }
+    let snap = g.commit("limits");
+    assert_eq!(
+        run(&snap, "MATCH (n) RETURN count(DISTINCT n.x)").rows,
+        [vec![Value::Int(5)]]
+    );
+    assert_eq!(
+        run(&snap, "MATCH (n) RETURN n.x AS x, count(*) AS c ORDER BY x").rows,
+        [
+            vec![Value::Float(-two63 - 2048.0), Value::Int(1)],
+            vec![Value::Int(i64::MIN), Value::Int(2)],
+            vec![Value::Int(i64::MAX), Value::Int(1)],
+            vec![Value::Float(two63), Value::Int(1)],
+            vec![Value::Float(two63 + 2048.0), Value::Int(1)],
+        ]
+    );
+    assert_eq!(
+        run(&snap, "MATCH (n) RETURN n ORDER BY n.x DESC, n").rows,
+        [
+            vec![s("c")],
+            vec![s("b")],
+            vec![s("a")],
+            vec![s("d")],
+            vec![s("e")],
+            vec![s("f")],
+        ]
+    );
+    assert_eq!(
+        run(
+            &snap,
+            "MATCH (n) WHERE id(n) < 'd' RETURN min(n.x), max(n.x)"
+        )
+        .rows,
+        [vec![Value::Int(i64::MAX), Value::Float(two63 + 2048.0)]]
+    );
+}
+
+#[test]
+fn ranges_follow_the_direction_of_the_step() {
+    let snap = Graph::directed().commit("");
+    let ints = |xs: &[i64]| Value::from(xs.iter().map(|&x| Value::Int(x)).collect::<Vec<_>>());
+    let cases: [(&str, &[i64]); 16] = [
+        // The end lies behind the start: empty, whether the gap is below, equal to or above
+        // the step's magnitude.
+        ("range(1, 2, -2)", &[]),
+        ("range(2, 1, 2)", &[]),
+        ("range(2, 1)", &[]),
+        ("range(1, 2, -1)", &[]),
+        ("range(1, 3, -2)", &[]),
+        ("range(5, 1, 2)", &[]),
+        ("range(-1, -9223372036854775808)", &[]),
+        // Equal endpoints: a singleton in both directions.
+        ("range(1, 1)", &[1]),
+        ("range(1, 1, -3)", &[1]),
+        // Ordinary inclusive ranges.
+        ("range(1, 2, 5)", &[1]),
+        ("range(1, 4, 2)", &[1, 3]),
+        ("range(1, 5, 2)", &[1, 3, 5]),
+        ("range(5, 1, -2)", &[5, 3, 1]),
+        ("range(2, 1, -5)", &[2]),
+        ("range(-2, 2)", &[-2, -1, 0, 1, 2]),
+        (
+            "range(-9223372036854775808, 9223372036854775807, 9223372036854775807)",
+            &[i64::MIN, -1, i64::MAX - 1],
+        ),
+    ];
+    for (call, expected) in cases {
+        let r = run(&snap, &format!("RETURN {call}, size({call}), 1 IN {call}"));
+        assert_eq!(
+            r.rows,
+            [vec![
+                ints(expected),
+                Value::Int(expected.len() as i64),
+                Value::Bool(expected.contains(&1)),
+            ]],
+            "{call}"
+        );
+    }
+}
+
+#[test]
+fn predicates_bind_tighter_than_comparisons() {
+    // Each pair is an expression and its explicitly parenthesized reading; all are true.
+    let pairs = [
+        ("1 IN [] IS NOT NULL", "(1 IN []) IS NOT NULL"),
+        ("1 IN [null] IS NULL", "(1 IN [null]) IS NULL"),
+        ("false = 1 IN [2]", "false = (1 IN [2])"),
+        (
+            "'ab' STARTS WITH 'a' = true",
+            "('ab' STARTS WITH 'a') = true",
+        ),
+        ("true = 'ab' ENDS WITH 'b'", "true = ('ab' ENDS WITH 'b')"),
+        (
+            "'abc' CONTAINS 'x' IS NOT NULL",
+            "('abc' CONTAINS 'x') IS NOT NULL",
+        ),
+        ("NOT (1 = null IS NULL)", "NOT (1 = (null IS NULL))"),
+        ("1 IN [1] IN [true]", "(1 IN [1]) IN [true]"),
+        ("1 IN [1, 2] = 2 IN [1, 2]", "(1 IN [1, 2]) = (2 IN [1, 2])"),
+    ];
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b"]).unwrap();
+    let snap = g.commit("");
+    for (bare, explicit) in pairs {
+        for text in [bare, explicit] {
+            assert_eq!(
+                run(&snap, &format!("RETURN {text}")).rows,
+                [vec![Value::Bool(true)]],
+                "{text}"
+            );
+            assert_eq!(
+                run(&snap, &format!("MATCH (n) WHERE {text} RETURN count(*)")).rows,
+                [vec![Value::Int(2)]],
+                "WHERE {text}"
+            );
+        }
+    }
+    // Comparison chains are unchanged.
+    for (x, inside) in [(0, false), (1, false), (3, true), (5, false)] {
+        assert_eq!(
+            with(&snap, "RETURN 1 < $x < 5", &[("x", Value::Int(x))]).rows,
+            [vec![Value::Bool(inside)]],
+            "{x}"
+        );
+    }
+}
+
+#[test]
+fn undirected_patterns_on_directed_graphs_list_neighbors_in_id_order() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "m", "z"]).unwrap();
+    g.add_edge("m", "z", 1).unwrap();
+    g.add_edge("a", "m", 1).unwrap();
+    let snap = g.commit("");
+    for text in [
+        "MATCH (x)--(y) WHERE id(x) = 'm' RETURN y LIMIT 1",
+        "MATCH (x)-[*1]-(y) WHERE id(x) = 'm' RETURN y LIMIT 1",
+    ] {
+        assert_eq!(run(&snap, text).rows, [vec![s("a")]], "{text}");
+    }
+    assert_eq!(
+        run(&snap, "MATCH (x)--(y) WHERE id(x) = 'm' RETURN collect(y)").rows,
+        [vec![Value::from(vec![s("a"), s("z")])]]
+    );
+    // Antiparallel arcs are two relationships (the outgoing one first); a self-loop is one.
+    let mut g = snap.branch();
+    g.add_edge("m", "a", 1).unwrap();
+    g.add_edge("m", "m", 1).unwrap();
+    let snap = g.commit("");
+    let edge = |u: &str, v: &str| Value::from(vec![s(u), s(v)]);
+    assert_eq!(
+        run(&snap, "MATCH (x)-[r]-(y) WHERE id(x) = 'm' RETURN y, r").rows,
+        [
+            vec![s("a"), edge("m", "a")],
+            vec![s("a"), edge("a", "m")],
+            vec![s("m"), edge("m", "m")],
+            vec![s("z"), edge("m", "z")],
+        ]
+    );
+    assert_eq!(
+        run(
+            &snap,
+            "MATCH (x)-[p*1]-(y) WHERE id(x) = 'm' RETURN y SKIP 2"
+        )
+        .rows,
+        [vec![s("m")], vec![s("z")]]
+    );
+    // On random graphs, (a)-[e]-(b) lists every arc from both ends (a self-loop once), with
+    // the rows in ID order of a and then b.
+    for seed in 0..40 {
+        let snap = random_graph(500 + seed * 2);
+        assert!(snap.is_directed());
+        let got: Vec<(String, String)> = run(&snap, "MATCH (a)-[e]-(b) RETURN a, b")
+            .rows
+            .into_iter()
+            .map(|r| (r[0].as_str().unwrap().into(), r[1].as_str().unwrap().into()))
+            .collect();
+        assert!(got.windows(2).all(|w| w[0] <= w[1]), "seed {seed}: {got:?}");
+        let mut expected: Vec<(String, String)> = Vec::new();
+        for (u, v, _) in arcs(&snap) {
+            if u != v {
+                expected.push((v.clone(), u.clone()));
+            }
+            expected.push((u, v));
+        }
+        expected.sort();
+        assert_eq!(got, expected, "seed {seed}");
+    }
+}
+
+#[test]
+fn column_names_are_unique() {
+    let empty = Graph::directed().commit("");
+    let mut g = Graph::directed();
+    g.add_node_with_attrs("a", [("x", Value::Int(1))]).unwrap();
+    let full = g.commit("");
+    // Explicit duplicates and collisions with implicit names, with and without matching rows.
+    for (text, name) in [
+        ("RETURN 1 AS c, 2 AS c", "c"),
+        ("RETURN 1, 1", "1"),
+        ("RETURN 2 AS `1`, 1", "1"),
+        ("MATCH (n) RETURN n, n.x AS n", "n"),
+        ("MATCH (n) RETURN n.x, n.x", "n.x"),
+        ("MATCH (n) WHERE false RETURN count(*) AS n, n", "n"),
+        ("MATCH (n) RETURN DISTINCT n AS m, n AS m ORDER BY m", "m"),
+    ] {
+        for snap in [&empty, &full] {
+            match query(snap, text, &BTreeMap::new()) {
+                Err(Error::InvalidArgument(m)) => assert!(m.contains(&format!("`{name}`")), "{m}"),
+                other => panic!("{text}: {other:?}"),
+            }
+        }
+    }
+    let r = run(&full, "MATCH (n) RETURN n, n.x AS x, n.x");
+    assert_eq!(r.columns, ["n", "x", "n.x"]);
+}
+
+#[test]
+fn grouped_and_distinct_results_read_only_what_they_determine() {
+    let mut graphs = Vec::new();
+    for xs in [[3, 2, 1], [1, 2, 3]] {
+        let mut g = Graph::directed();
+        for (n, x) in ["a", "b", "c"].into_iter().zip(xs) {
+            g.add_node_with_attrs(n, [("x", Value::Int(x))]).unwrap();
+        }
+        graphs.push(g.commit(""));
+    }
+    graphs.push(Graph::directed().commit("no rows"));
+    // Values that differ between the rows of a group (or of equal DISTINCT rows), whatever the
+    // number of rows.
+    let rejected = [
+        "MATCH (n) RETURN n.x + count(*)",
+        "MATCH (n) RETURN [n.x, count(*)]",
+        "MATCH (n) RETURN n.x % 2 AS p, n.x + count(*)",
+        "MATCH (n) RETURN DISTINCT n.x % 2 AS p ORDER BY n.x",
+        "MATCH (n) RETURN n.x % 2 AS p, count(*) ORDER BY n.x",
+        "MATCH (n) RETURN count(*) ORDER BY n",
+        "MATCH (n) RETURN n ORDER BY count(*)",
+        "MATCH (n) RETURN DISTINCT n.x AS x ORDER BY count(*)",
+    ];
+    for snap in &graphs {
+        for text in rejected {
+            assert!(
+                matches!(
+                    query(snap, text, &BTreeMap::new()),
+                    Err(Error::InvalidArgument(_))
+                ),
+                "{text} on {:?}",
+                snap.message()
+            );
+        }
+    }
+    let snap = &graphs[0];
+    let ints = |rows: &[&[i64]]| -> Vec<Vec<Value>> {
+        rows.iter()
+            .map(|r| r.iter().map(|&x| Value::Int(x)).collect())
+            .collect()
+    };
+    // Grouping keys may appear next to aggregates (also inside other expressions), and sorting
+    // may use the columns, expressions equal to RETURN items and aggregates of the groups.
+    assert_eq!(
+        run(snap, "MATCH (n) RETURN n.x, n.x + count(*)").rows,
+        ints(&[&[3, 4], &[2, 3], &[1, 2]])
+    );
+    assert_eq!(
+        run(snap, "MATCH (n) RETURN n, n.x + count(*) AS y ORDER BY y").rows,
+        [
+            vec![s("c"), Value::Int(2)],
+            vec![s("b"), Value::Int(3)],
+            vec![s("a"), Value::Int(4)],
+        ]
+    );
+    assert_eq!(
+        run(snap, "MATCH (n) RETURN DISTINCT n.x % 2 AS p ORDER BY p").rows,
+        ints(&[&[0], &[1]])
+    );
+    assert_eq!(
+        run(
+            snap,
+            "MATCH (n) RETURN DISTINCT n.x % 2 ORDER BY n.x % 2 DESC"
+        )
+        .rows,
+        ints(&[&[1], &[0]])
+    );
+    assert_eq!(
+        run(snap, "MATCH (n) RETURN DISTINCT n ORDER BY n.x").rows,
+        [vec![s("c")], vec![s("b")], vec![s("a")]]
+    );
+    assert_eq!(
+        run(
+            snap,
+            "MATCH (n) RETURN n.x % 2 AS p, count(*) AS c ORDER BY c DESC, p"
+        )
+        .rows,
+        ints(&[&[1, 2], &[0, 1]])
+    );
+    assert_eq!(
+        run(
+            snap,
+            "MATCH (n) RETURN n.x % 2 AS p, count(*) ORDER BY sum(n.x), count(*)"
+        )
+        .rows,
+        ints(&[&[0, 1], &[1, 2]])
+    );
+    assert_eq!(
+        run(snap, "MATCH (n) RETURN count(*) ORDER BY count(*)").rows,
+        ints(&[&[3]])
+    );
+    // Without aggregation or DISTINCT, sorting may read any variable of the row.
+    assert_eq!(
+        run(snap, "MATCH (n) RETURN n.x % 2 AS p ORDER BY n.x").rows,
+        ints(&[&[1], &[0], &[1]])
+    );
+}
+
+#[test]
+fn list_inequalities_are_null_when_an_element_is_undecided() {
+    let snap = Graph::directed().commit("");
+    let t = Value::Bool(true);
+    let f = Value::Bool(false);
+    let cases = [
+        ("[1, 2] >= [1, null]", Value::Null),
+        ("[1, 2] >= [3, null]", f.clone()),
+        ("[1, null] >= [1]", t.clone()),
+        ("[1, null] > [1, 2]", Value::Null),
+        ("[1, null] < [1, 2]", Value::Null),
+        ("[1, null] <= [1, null]", Value::Null),
+        ("[null] < []", f.clone()),
+        ("[] < [null]", t.clone()),
+        ("[1, 'a'] < [1, 2]", Value::Null),
+        ("[1, 'a'] < [2, 'b']", t.clone()),
+        ("[[1, null]] < [[1, 2]]", Value::Null),
+        ("[[1, null], 1] < [[2, null], 0]", t.clone()),
+        ("[[1], 2] < [[1], 3]", t.clone()),
+        ("[[1, 2]] > [[1]]", t.clone()),
+        ("NOT ([1, null] > [1, 2])", Value::Null),
+    ];
+    for (text, expected) in cases {
+        assert_eq!(
+            run(&snap, &format!("RETURN {text}")).rows,
+            [vec![expected]],
+            "{text}"
+        );
+    }
+    // Sorting and grouping keep their total order, in which null sorts last.
+    let mut g = Graph::directed();
+    g.add_node_with_attrs("a", [("x", Value::from(vec![Value::Int(1), Value::Null]))])
+        .unwrap();
+    g.add_node_with_attrs(
+        "b",
+        [("x", Value::from(vec![Value::Int(1), Value::Int(2)]))],
+    )
+    .unwrap();
+    let snap = g.commit("");
+    assert_eq!(
+        run(&snap, "MATCH (n) RETURN n ORDER BY n.x").rows,
+        [vec![s("b")], vec![s("a")]]
+    );
+    assert_eq!(
+        run(&snap, "MATCH (n) RETURN max(n.x)").rows,
+        [vec![Value::from(vec![Value::Int(1), Value::Null])]]
+    );
+    assert_eq!(
+        run(&snap, "MATCH (n) RETURN n ORDER BY n.x DESC LIMIT 1").rows,
+        [vec![s("a")]]
+    );
+    for (text, expected) in [
+        ("n.x > [1, 2]", vec![]),
+        ("n.x < [1, 3]", vec![vec![s("b")]]),
+        ("NOT (n.x >= [1, 3])", vec![vec![s("b")]]),
+    ] {
+        assert_eq!(
+            run(&snap, &format!("MATCH (n) WHERE {text} RETURN n")).rows,
+            expected,
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn inequalities_with_nan_are_false() {
+    let snap = Graph::directed().commit("");
+    let nan = Value::Float(f64::NAN);
+    let row = |text: &str, v: &Value| with(&snap, text, &[("v", v.clone())]).rows;
+    let all = |b: Option<bool>| vec![vec![b.map_or(Value::Null, Value::Bool); 4]];
+    let four = |lhs: &str, rhs: &str| {
+        format!("RETURN {lhs} > {rhs}, {lhs} >= {rhs}, {lhs} < {rhs}, {lhs} <= {rhs}")
+    };
+    // openCypher TCK Comparison2, example 5, on both sides.
+    for (lhs, rhs, expected) in [
+        ("0.0 / 0.0", "1", Some(false)),
+        ("0.0 / 0.0", "1.0", Some(false)),
+        ("1", "0.0 / 0.0", Some(false)),
+        ("0.0 / 0.0", "0.0 / 0.0", Some(false)),
+        ("$v", "-1", Some(false)),
+        ("0.0 / 0.0", "'a'", None),
+        ("0.0 / 0.0", "null", None),
+        ("[0.0 / 0.0]", "[1]", Some(false)),
+    ] {
+        assert_eq!(row(&four(lhs, rhs), &nan), all(expected), "{lhs} vs {rhs}");
+    }
+    assert_eq!(
+        row(
+            "RETURN $v > 1, $v >= 1, $v < 1, $v <= 1, NOT ($v > 1)",
+            &nan
+        ),
+        [vec![
+            Value::Bool(false),
+            Value::Bool(false),
+            Value::Bool(false),
+            Value::Bool(false),
+            Value::Bool(true)
+        ]]
+    );
+    assert_eq!(
+        row("RETURN [1, $v] < [2, 0], $v = $v, $v <> 1", &nan),
+        [vec![
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::Bool(true)
+        ]]
+    );
+    // Sorting keeps NaN after every other number.
+    let mut g = Graph::directed();
+    for (id, x) in [("a", f64::NAN), ("b", 2.0), ("c", f64::INFINITY)] {
+        g.add_node_with_attrs(id, [("x", Value::Float(x))]).unwrap();
+    }
+    let snap = g.commit("");
+    assert_eq!(
+        run(&snap, "MATCH (n) RETURN n ORDER BY n.x").rows,
+        [vec![s("b")], vec![s("c")], vec![s("a")]]
+    );
+    assert_eq!(
+        run(&snap, "MATCH (n) WHERE NOT (n.x < 3) RETURN n").rows,
+        [vec![s("a")], vec![s("c")]]
+    );
+}
+
+#[test]
+fn averages_are_exact_for_integers_and_do_not_overflow() {
+    let avg = |xs: &[Value]| -> Value {
+        let mut g = Graph::directed();
+        for (i, x) in xs.iter().enumerate() {
+            g.add_node_with_attrs(&format!("n{i}"), [("x", x.clone())])
+                .unwrap();
+        }
+        let r = run(&g.commit(""), "MATCH (n) RETURN avg(n.x)");
+        r.rows[0][0].clone()
+    };
+    let int = Value::Int;
+    let p53 = 1i64 << 53;
+    assert_eq!(
+        avg(&[int((1 << 62) + 1), int(-(1 << 62))]),
+        Value::Float(0.5)
+    );
+    for xs in [
+        [int(p53), int(1), int(-p53)],
+        [int(p53), int(-p53), int(1)],
+        [int(1), int(p53), int(-p53)],
+    ] {
+        assert_eq!(avg(&xs), Value::Float(1.0 / 3.0), "{xs:?}");
+    }
+    assert_eq!(
+        avg(&[int(i64::MAX), int(i64::MAX)]),
+        Value::Float(i64::MAX as f64)
+    );
+    assert_eq!(
+        avg(&[int(i64::MIN), int(i64::MIN), int(i64::MIN)]),
+        Value::Float(i64::MIN as f64)
+    );
+    // Floats: no overflow of an intermediate total of finite values.
+    assert_eq!(
+        avg(&[Value::Float(1e308), Value::Float(1e308)]),
+        Value::Float(1e308)
+    );
+    assert_eq!(
+        avg(&[
+            Value::Float(1e308),
+            Value::Float(1e308),
+            Value::Float(-1e308)
+        ]),
+        Value::Float(1e308 / 3.0)
+    );
+    assert_eq!(
+        avg(&[Value::Float(-1e308), Value::Float(-1e308)]),
+        Value::Float(-1e308)
+    );
+    // Integers and floats together: the integers still cancel exactly.
+    assert_eq!(
+        avg(&[int((1 << 62) + 1), int(-(1 << 62)), Value::Float(0.5)]),
+        Value::Float(0.5)
+    );
+    // Infinite inputs keep their IEEE meaning.
+    assert_eq!(
+        avg(&[Value::Float(f64::INFINITY), Value::Float(1.0)]),
+        Value::Float(f64::INFINITY)
+    );
+    let Value::Float(nan) = avg(&[Value::Float(f64::INFINITY), Value::Float(f64::NEG_INFINITY)])
+    else {
+        panic!("avg is a float")
+    };
+    assert!(nan.is_nan());
+    // DISTINCT, ignored nulls and empty groups.
+    let mut g = Graph::directed();
+    for (id, x) in [("a", Some(1)), ("b", Some(1)), ("c", Some(2)), ("d", None)] {
+        match x {
+            Some(x) => g.add_node_with_attrs(id, [("x", Value::Int(x))]).unwrap(),
+            None => g.add_node(id).unwrap(),
+        }
+    }
+    let snap = g.commit("");
+    assert_eq!(
+        run(
+            &snap,
+            "MATCH (n) RETURN avg(n.x), avg(DISTINCT n.x), sum(n.x), sum(DISTINCT n.x)"
+        )
+        .rows,
+        [vec![
+            Value::Float(4.0 / 3.0),
+            Value::Float(1.5),
+            Value::Int(4),
+            Value::Int(3)
+        ]]
+    );
+    assert_eq!(
+        run(&snap, "MATCH (n) WHERE n.x > 5 RETURN avg(n.x), sum(n.x)").rows,
+        [vec![Value::Null, Value::Int(0)]]
+    );
+    // sum() is exact as well: an intermediate overflow that cancels is no error, a total
+    // outside 64 bits is.
+    let mut g = Graph::directed();
+    for (id, x) in [("a", i64::MAX), ("b", 1), ("c", -1)] {
+        g.add_node_with_attrs(id, [("x", Value::Int(x))]).unwrap();
+    }
+    let snap = g.commit("");
+    assert_eq!(
+        run(&snap, "MATCH (n) RETURN sum(n.x)").rows,
+        [vec![Value::Int(i64::MAX)]]
+    );
+    assert!(matches!(
+        query(
+            &snap,
+            "MATCH (n) WHERE n.x > 0 RETURN sum(n.x)",
+            &BTreeMap::new()
+        ),
+        Err(Error::InvalidArgument(_))
+    ));
+}
+
+#[test]
+fn missing_parameters_and_sort_variables_fail_without_rows() {
+    let mut g = Graph::directed();
+    g.add_node_with_attrs("a", [("x", Value::Int(1))]).unwrap();
+    let full = g.commit("");
+    let empty = Graph::directed().commit("");
+    let texts = [
+        "MATCH (n) RETURN $missing",
+        "MATCH (n {x: $missing}) RETURN count(*)",
+        "MATCH (n) RETURN n ORDER BY missing",
+        "MATCH (n) RETURN n ORDER BY $missing",
+        "MATCH (n) WHERE n.x = $missing RETURN n",
+        "MATCH (n)-[r {w: $missing}]->(m) RETURN n",
+        "MATCH (n) RETURN n SKIP $missing",
+        "MATCH (n) WHERE false RETURN [n, $missing]",
+    ];
+    for snap in [&empty, &full] {
+        for text in texts {
+            match query(snap, text, &BTreeMap::new()) {
+                Err(Error::InvalidArgument(m)) => {
+                    assert!(m.contains("missing"), "{text}: {m}");
+                }
+                other => panic!("{text}: {other:?}"),
+            }
+        }
+        // Present parameters (null included) and sorting by output columns still work.
+        let null = with(
+            snap,
+            "MATCH (n) WHERE n.x = $p OR $p IS NULL RETURN count(*) AS c ORDER BY c",
+            &[("p", Value::Null)],
+        );
+        assert_eq!(null.rows.len(), 1);
+        let aliased = run(snap, "MATCH (n) RETURN n.x AS y ORDER BY y");
+        assert_eq!(aliased.columns, ["y"]);
+    }
+}
+
+#[test]
+fn implicit_column_names_are_the_item_text() {
+    let snap = Graph::directed().commit("");
+    for text in [
+        "RETURN 42",
+        "RETURN 42;",
+        "RETURN 42 ;",
+        "RETURN 42 //note",
+        "RETURN 42 /*note*/",
+        "RETURN 42/*note*/;",
+        "RETURN 42 // note\n",
+    ] {
+        assert_eq!(run(&snap, text).columns, ["42"], "{text:?}");
+    }
+    // Comments before a comma or ORDER BY stay out; spelling inside an item stays in.
+    let r = run(
+        &snap,
+        "RETURN 1 /* one */, 2 // two\n, '//not a comment' , 1 +  /* in */ 2 ORDER BY 1",
+    );
+    assert_eq!(
+        r.columns,
+        ["1", "2", "'//not a comment'", "1 +  /* in */ 2"]
+    );
+    let mut g = Graph::directed();
+    g.add_node_with_attrs("a", [("x", Value::Int(1))]).unwrap();
+    let r = run(&g.commit(""), "MATCH (n) RETURN n.x /* x */\nORDER BY n.x;");
+    assert_eq!(r.columns, ["n.x"]);
+}
+
+#[test]
+fn malformed_calls_are_rejected_before_evaluation() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b"]).unwrap();
+    let full = g.commit("");
+    let empty = Graph::directed().commit("");
+    for snap in [&empty, &full] {
+        match query(
+            snap,
+            "MATCH (n) RETURN count(DISTINCT *), count(*)",
+            &BTreeMap::new(),
+        ) {
+            Err(Error::QuerySyntax { position, .. }) => assert_eq!(position, 32),
+            other => panic!("{other:?}"),
+        }
+        for text in [
+            "MATCH (n) RETURN coalesce()",
+            "MATCH (n) RETURN n, sum(*)",
+            "MATCH (n) RETURN n, count(n, n)",
+            "MATCH (n) WHERE id() = 'a' RETURN n",
+            "MATCH (n) RETURN n ORDER BY range(1)",
+            "MATCH (n) RETURN DISTINCT n, toInteger(DISTINCT 1)",
+            "MATCH (n) RETURN n LIMIT abs(1, 2)",
+            "MATCH (n) WHERE false RETURN id(*)",
+        ] {
+            assert!(
+                matches!(
+                    query(snap, text, &BTreeMap::new()),
+                    Err(Error::InvalidArgument(_))
+                ),
+                "{text}"
+            );
+        }
+    }
+    // Valid forms.
+    assert_eq!(
+        run(
+            &full,
+            "MATCH (n) RETURN count(*), count(DISTINCT n), coalesce(null, 1), size(range(1, 2)), \
+             size(range(1, 5, 2))"
+        )
+        .rows,
+        [vec![
+            Value::Int(2),
+            Value::Int(2),
+            Value::Int(1),
+            Value::Int(2),
+            Value::Int(3)
+        ]]
+    );
+}
+
+#[test]
+fn unicode_escapes_take_exactly_four_hex_digits() {
+    let snap = Graph::directed().commit("");
+    for (text, expected) in [
+        (r"RETURN '\u0041'", "A"),
+        (r"RETURN '\u00e9\u00E9'", "éé"),
+        (r"RETURN 'é\u0041'", "éA"),
+    ] {
+        assert_eq!(run(&snap, text).rows, [vec![s(expected)]], "{text}");
+    }
+    // The position is the byte offset of the backslash (`é` takes two bytes).
+    for (text, position) in [
+        (r"RETURN '\u+041'", 8),
+        (r"RETURN '\u-041'", 8),
+        (r"RETURN '\u 041'", 8),
+        (r"RETURN '\u004'", 8),
+        (r"RETURN 'é\u+041'", 10),
+        (r"RETURN '\uD800'", 8),
+    ] {
+        match query(&snap, text, &BTreeMap::new()) {
+            Err(Error::QuerySyntax { position: p, .. }) => assert_eq!(p, position, "{text}"),
+            other => panic!("{text}: {other:?}"),
+        }
+    }
+}
+
+/// The same expectations as the wasm32 smoke test (tests/wasm/smoke.mjs), where `usize` has 32
+/// bits: counts and bounds at and beyond `2^32` must not wrap.
+#[test]
+fn counts_and_length_bounds_are_64_bit() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b"]).unwrap();
+    g.add_edge("a", "b", 1).unwrap();
+    let snap = g.commit("");
+    let pairs = |xs: &[(&str, &str)]| -> Vec<Vec<Value>> {
+        xs.iter().map(|(n, m)| vec![s(n), s(m)]).collect()
+    };
+    for k in [
+        "4294967295",
+        "4294967296",
+        "4294967297",
+        "9223372036854775807",
+    ] {
+        assert!(
+            run(&snap, &format!("MATCH (n) RETURN n SKIP {k}"))
+                .rows
+                .is_empty()
+        );
+        assert_eq!(
+            run(&snap, &format!("MATCH (n) RETURN n LIMIT {k}")).rows,
+            [vec![s("a")], vec![s("b")]]
+        );
+        for pattern in [format!("[*{k}]"), format!("[*{k}..]"), format!("[*2..{k}]")] {
+            let text = format!("MATCH (n)-{pattern}->(m) RETURN n, m");
+            assert!(run(&snap, &text).rows.is_empty(), "{text}");
+        }
+        assert_eq!(
+            run(&snap, &format!("MATCH (n)-[*0..{k}]->(m) RETURN n, m")).rows,
+            pairs(&[("a", "a"), ("a", "b"), ("b", "b")])
+        );
+        assert_eq!(
+            run(&snap, &format!("MATCH (n)-[*1..{k}]->(m) RETURN n, m")).rows,
+            pairs(&[("a", "b")])
+        );
+    }
+    let k = Value::Int(1 << 32);
+    assert!(
+        with(&snap, "MATCH (n) RETURN n SKIP $k", &[("k", k.clone())])
+            .rows
+            .is_empty()
+    );
+    assert_eq!(
+        with(&snap, "MATCH (n) RETURN n LIMIT $k", &[("k", k)]).rows,
+        [vec![s("a")], vec![s("b")]]
+    );
 }
 
 #[test]
