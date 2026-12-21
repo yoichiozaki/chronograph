@@ -152,10 +152,9 @@ impl<'a> Lr<'a> {
         }
     }
 
-    fn orient(&mut self, root: usize) {
-        let n = self.adj.len();
-        let mut ind = vec![0usize; n];
-        let mut resume = vec![false; n];
+    /// Orients the component of `root`. `ind` and `resume` are per-node scratch, shared by the
+    /// roots of one phase: each search leaves only its own component's entries changed.
+    fn orient(&mut self, root: usize, ind: &mut [usize], resume: &mut [bool]) {
         let mut dfs = vec![root];
         while let Some(v) = dfs.pop() {
             let e = self.parent[v];
@@ -330,10 +329,8 @@ impl<'a> Lr<'a> {
         }
     }
 
-    fn test(&mut self, root: usize) -> bool {
-        let n = self.adj.len();
-        let mut ind = vec![0usize; n];
-        let mut resume = vec![false; n];
+    /// Tests the component of `root`, with scratch as [`Lr::orient`].
+    fn test(&mut self, root: usize, ind: &mut [usize], resume: &mut [bool]) -> bool {
         let mut dfs = vec![root];
         while let Some(v) = dfs.pop() {
             let e = self.parent[v];
@@ -390,19 +387,21 @@ impl<'a> Lr<'a> {
         self.side[e]
     }
 
-    /// Runs the test; returns the embedding when planar.
-    fn run(mut self) -> Option<Rotation> {
+    /// The orientation and testing phases: whether the graph is planar. Leaves the depth-first
+    /// search roots in `roots` for [`Lr::run`].
+    fn planar(&mut self, roots: &mut Vec<usize>) -> bool {
         let n = self.adj.len();
         let m: usize = self.adj.iter().map(Vec::len).sum::<usize>() / 2;
         if n > 2 && m > 3 * n - 6 {
-            return None;
+            return false;
         }
-        let mut roots = Vec::new();
+        let mut ind = vec![0usize; n];
+        let mut resume = vec![false; n];
         for v in 0..n {
             if self.height[v] == NONE {
                 self.height[v] = 0;
                 roots.push(v);
-                self.orient(v);
+                self.orient(v, &mut ind, &mut resume);
             }
         }
         let edges = self.from.len();
@@ -415,10 +414,18 @@ impl<'a> Lr<'a> {
             list.sort_by_key(|&e| self.depth[e]);
             self.ordered[v] = list;
         }
-        for &root in &roots {
-            if !self.test(root) {
-                return None;
-            }
+        ind.fill(0);
+        roots
+            .iter()
+            .all(|&root| self.test(root, &mut ind, &mut resume))
+    }
+
+    /// Runs the test; returns the embedding when planar.
+    fn run(mut self) -> Option<Rotation> {
+        let n = self.adj.len();
+        let mut roots = Vec::new();
+        if !self.planar(&mut roots) {
+            return None;
         }
         for v in 0..n {
             for i in 0..self.out[v].len() {
@@ -440,8 +447,8 @@ impl<'a> Lr<'a> {
         }
         let mut left_ref = vec![NONE; n];
         let mut right_ref = vec![NONE; n];
+        let mut ind = vec![0usize; n];
         for &root in &roots {
-            let mut ind = vec![0usize; n];
             let mut dfs = vec![root];
             while let Some(v) = dfs.pop() {
                 while ind[v] < self.ordered[v].len() {
@@ -502,7 +509,7 @@ fn simple_lists(g: &Frozen) -> Vec<Vec<usize>> {
 pub fn is_planar(snapshot: &Snapshot) -> Result<bool> {
     let g = snapshot.frozen();
     let adj = simple_lists(&g);
-    Ok(Lr::new(&adj).run().is_some())
+    Ok(Lr::new(&adj).planar(&mut Vec::new()))
 }
 
 /// Planarity certificate of [`check_planarity`].
@@ -542,7 +549,7 @@ pub fn check_planarity(snapshot: &Snapshot, counterexample: bool) -> Result<Plan
             }
             lists[u].retain(|&x| x != v);
             lists[v].retain(|&x| x != u);
-            if Lr::new(&lists).run().is_some() {
+            if Lr::new(&lists).planar(&mut Vec::new()) {
                 lists[u].push(v);
                 lists[v].push(u);
                 kept.push((u.min(v), u.max(v)));

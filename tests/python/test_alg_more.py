@@ -715,6 +715,33 @@ class PlanarityTests(OracleCase):
         assert isinstance(embedding, dict)
         self.assertTrue(euler_ok(embedding))
 
+    def test_disconnected_inputs_match_networkx(self) -> None:
+        # Isolated nodes, single edges and random components side by side share the scratch
+        # arrays of every phase of the left-right test.
+        k5 = [(f"k{i}", f"k{j}", 1) for i in range(5) for j in range(i + 1, 5)]
+        for seed in range(30):
+            rng = random.Random(seed)
+            nodes = [f"i{i:02}" for i in range(rng.randint(0, 12))]
+            edges = [(f"e{i:02}a", f"e{i:02}b", 1) for i in range(rng.randint(0, 6))]
+            for c in range(rng.randint(1, 4)):
+                part = [f"c{c}{v:02}" for v in range(rng.randint(3, 9))]
+                nodes += part
+                edges += [(u, v, 1) for u, v in itertools.combinations(part, 2) if rng.random() < 0.5]
+            if seed % 3 == 0:
+                edges += k5
+            s, g = build(False, nodes, edges)
+            planar, cert = alg.check_planarity(s)
+            want_planar, want_cert = nx.check_planarity(g)
+            self.assertEqual(planar, want_planar, seed)
+            self.assertEqual(alg.is_planar(s), want_planar, seed)
+            if planar:
+                self.assertEqual(cert, want_cert.get_data(), seed)
+            else:
+                planar, found = alg.check_planarity(s, counterexample=True)
+                assert isinstance(found, list)
+                want = nx.algorithms.planarity.get_counterexample(g)
+                self.assertEqual(sorted(found), sorted(tuple(sorted(e)) for e in want.edges()), seed)
+
 
 class LayoutTests(unittest.TestCase):
     def test_closed_form_layouts(self) -> None:
