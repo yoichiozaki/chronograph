@@ -47,15 +47,20 @@ fn w(weighted: bool, x: u64) -> u128 {
     if weighted { u128::from(x) } else { 1 }
 }
 
-/// Total weight of the edges from `s` to `t` (plus `t` to `s` if directed).
+/// Total weight of the edges between `s` and `t`: an undirected edge once if one end is in
+/// `s` and the other in `t`; an arc once for each of the boundaries from `s` to `t` and from
+/// `t` to `s` it belongs to (both, if both ends are in both sets), as NetworkX.
 fn cut(g: &Frozen, sd: &Sides, weighted: bool) -> u128 {
     let mut total = 0;
     for (u, v, x) in g.edge_list() {
         let forward = sd.s[u] && sd.t[v];
         let backward = sd.t[u] && sd.s[v];
-        if forward || backward {
-            total += w(weighted, x);
-        }
+        let times = if g.directed {
+            u128::from(forward) + u128::from(backward)
+        } else {
+            u128::from(forward || backward)
+        };
+        total += times * w(weighted, x);
     }
     total
 }
@@ -191,7 +196,8 @@ pub fn boundary_expansion(snapshot: &Snapshot, s: &[&str]) -> Result<f64> {
 }
 
 /// Edges with one end in `s` and the other in `t` (default: outside `s`), as `(u, v)` with `u`
-/// in `s` (out-edges of `s` if directed), sorted.
+/// in `s` (out-edges of `s` if directed), sorted. An undirected edge appears once, as
+/// `(u, v)` with `u <= v` if both orientations qualify.
 pub fn edge_boundary(snapshot: &Snapshot, s: &[&str], t: Option<&[&str]>) -> Result<Vec<Edge>> {
     let g = snapshot.frozen();
     let sd = sides(&g, s, t)?;
@@ -199,7 +205,10 @@ pub fn edge_boundary(snapshot: &Snapshot, s: &[&str], t: Option<&[&str]>) -> Res
     for u in (0..g.n()).filter(|&v| sd.s[v]) {
         for &v in g.out(u) {
             let v = v as usize;
-            if sd.t[v] && !(t.is_none() && sd.s[v]) {
+            if sd.t[v]
+                && !(t.is_none() && sd.s[v])
+                && (g.directed || v >= u || !(sd.s[v] && sd.t[u]))
+            {
                 out.push((g.id(u), g.id(v)));
             }
         }
@@ -223,4 +232,85 @@ pub fn node_boundary(snapshot: &Snapshot, s: &[&str], t: Option<&[&str]>) -> Res
         }
     }
     Ok(to_ids(&g, (0..g.n()).filter(|&v| hit[v])))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::super::rng::Rng;
+    use super::*;
+    use crate::graph::Graph;
+
+    fn snapshot(directed: bool, nodes: &[&str], edges: &[(&str, &str, u64)]) -> Snapshot {
+        let mut names: BTreeSet<&str> = nodes.iter().copied().collect();
+        for &(u, v, _) in edges {
+            names.extend([u, v]);
+        }
+        let mut g = Graph::new(directed);
+        g.add_nodes(names).unwrap();
+        g.add_edges(edges.iter().copied()).unwrap();
+        g.commit("test")
+    }
+
+    fn pairs(edges: &[Edge]) -> Vec<(&str, &str)> {
+        edges.iter().map(|(u, v)| (&**u, &**v)).collect()
+    }
+
+    #[test]
+    fn overlapping_sets_count_edges_as_networkx() {
+        let both = ["a", "b"];
+        let s = snapshot(false, &[], &[("a", "b", 3)]);
+        assert_eq!(
+            pairs(&edge_boundary(&s, &both, Some(&both)).unwrap()),
+            [("a", "b")]
+        );
+        assert_eq!(cut_size(&s, &both, Some(&both), true).unwrap(), 3);
+        let s = snapshot(true, &[], &[("a", "b", 3)]);
+        assert_eq!(
+            pairs(&edge_boundary(&s, &both, Some(&both)).unwrap()),
+            [("a", "b")]
+        );
+        assert_eq!(cut_size(&s, &both, Some(&both), true).unwrap(), 6);
+        // Random graphs and sets against NetworkX's definitions.
+        let mut rng = Rng::new(77);
+        for round in 0..300 {
+            let directed = round % 2 == 0;
+            let n = 1 + rng.below(6) as usize;
+            let names: Vec<String> = (0..n).map(|i| format!("v{i}")).collect();
+            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+            let mut edges = Vec::new();
+            for u in 0..n {
+                for v in if directed { 0 } else { u }..n {
+                    if rng.below(3) == 0 {
+                        edges.push((refs[u], refs[v], 1 + rng.below(4)));
+                    }
+                }
+            }
+            let g = snapshot(directed, &refs, &edges);
+            let pick = |rng: &mut Rng| -> Vec<&str> {
+                refs.iter().copied().filter(|_| rng.below(2) == 0).collect()
+            };
+            let (set_s, set_t) = (pick(&mut rng), pick(&mut rng));
+            let (ins, int) = (|x: &str| set_s.contains(&x), |x: &str| set_t.contains(&x));
+            let mut want_edges = Vec::new();
+            let mut want_cut = 0u128;
+            for &(u, v, w) in &edges {
+                let (forward, backward) = (ins(u) && int(v), ins(v) && int(u));
+                if directed {
+                    if forward {
+                        want_edges.push((u, v));
+                    }
+                    want_cut += u128::from(w) * (u128::from(forward) + u128::from(backward));
+                } else if forward || backward {
+                    want_edges.push(if forward { (u, v) } else { (v, u) });
+                    want_cut += u128::from(w);
+                }
+            }
+            want_edges.sort_unstable();
+            let got = edge_boundary(&g, &set_s, Some(&set_t)).unwrap();
+            assert_eq!(pairs(&got), want_edges, "{edges:?} {set_s:?} {set_t:?}");
+            assert_eq!(cut_size(&g, &set_s, Some(&set_t), true).unwrap(), want_cut);
+        }
+    }
 }
