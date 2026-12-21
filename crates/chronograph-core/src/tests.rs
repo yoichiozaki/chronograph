@@ -781,6 +781,38 @@ fn ancestry_checks_and_one_sided_walks_collect_only_the_paths_they_use() {
 }
 
 #[test]
+fn new_trie_roots_count_as_created_nodes() {
+    let added = |base: &Snapshot, next: &Snapshot| {
+        next.storage_sharing(next).trie_nodes - base.storage_sharing(base).trie_nodes
+    };
+    // One node past a full trie of 1024 (height 1) or 32768 nodes (height 2): a new root, the
+    // branches below it and a leaf.
+    for (n, created) in [(1024usize, 3u64), (32_768, 4)] {
+        let mut g = Graph::directed();
+        g.add_nodes((0..n).map(|i| i.to_string())).unwrap();
+        let base = g.commit("full");
+        let mut child = base.branch();
+        child.add_node("new").unwrap();
+        let st = child.storage_stats();
+        let next = child.commit("grown");
+        assert_eq!((st.trie_nodes_created, st.trie_nodes_copied), (created, 0));
+        assert_eq!(added(&base, &next), created);
+    }
+    // A sparse insertion that adds two levels at once (handle 40000 into an empty trie).
+    let root = Graph::directed().commit("empty");
+    let mut sibling = root.branch();
+    sibling
+        .add_nodes((0..40_000).map(|i| format!("s{i}")))
+        .unwrap();
+    let mut w = root.branch();
+    w.add_node("far").unwrap();
+    let st = w.storage_stats();
+    let far = w.commit("far");
+    assert_eq!(st.trie_nodes_created, 5);
+    assert_eq!(added(&root, &far), 5);
+}
+
+#[test]
 fn node_batches_report_the_first_invalid_id_in_input_order() {
     let mut g = Graph::directed();
     g.add_node("x").unwrap();

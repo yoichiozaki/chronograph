@@ -66,7 +66,7 @@ impl<S> Branch<S> {
 pub(crate) struct CopyStats {
     /// Shared trie nodes (branches and leaves) that had to be copied.
     pub copied: u64,
-    /// Trie nodes newly allocated because the path did not exist yet.
+    /// Trie nodes newly allocated because the path did not exist yet (new roots included).
     pub created: u64,
 }
 
@@ -128,25 +128,29 @@ impl<S: Slot> PVec<S> {
         }
     }
 
-    fn grow_to(&mut self, i: usize) {
+    /// Adds root levels until index `i` fits; returns the number of roots allocated.
+    fn grow_to(&mut self, i: usize) -> u64 {
+        let mut grown = 0;
         while (i >> self.capacity_bits()) != 0 {
             let old = std::mem::replace(&mut self.root, Arc::new(Branch::empty(self.height + 1)));
             self.height += 1;
             if let Some(Branch::Inner(kids)) = Arc::get_mut(&mut self.root) {
                 kids[0] = Some(old);
             }
+            grown += 1;
         }
+        grown
     }
 
-    /// Path-copies down to slot `i` (creating missing nodes), applies `f` and keeps `len`
-    /// consistent. Copies are reported in `stats`.
+    /// Path-copies down to slot `i` (creating missing nodes, including new roots), applies `f`
+    /// and keeps `len` consistent. Copies are reported in `stats`.
     pub(crate) fn update<R>(
         &mut self,
         i: usize,
         stats: &mut CopyStats,
         f: impl FnOnce(&mut S) -> R,
     ) -> R {
-        self.grow_to(i);
+        stats.created += self.grow_to(i);
         let mut level = self.height;
         if Arc::get_mut(&mut self.root).is_none() {
             stats.copied += 1;

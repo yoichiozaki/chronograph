@@ -255,7 +255,8 @@ impl GraphState {
 pub struct StorageStats {
     /// Shared trie nodes copied by path copying.
     pub trie_nodes_copied: u64,
-    /// Trie nodes allocated for previously empty regions.
+    /// Trie nodes allocated for previously empty regions, including the new roots of a trie
+    /// that grows a level.
     pub trie_nodes_created: u64,
     /// Adjacency buckets rebuilt (each rebuild allocates one bucket of the node's degree).
     pub buckets_rebuilt: u64,
