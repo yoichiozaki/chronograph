@@ -510,15 +510,36 @@ pub fn steiner_tree(
     match method {
         Method::Mehlhorn => {
             let tree = search(&g, &terms, true, false, None, None);
-            let base: Vec<usize> = (0..n)
-                .map(|v| {
-                    if tree.dist[v] == INF {
-                        NONE as usize
-                    } else {
-                        tree.path(v)[0]
-                    }
-                })
-                .collect();
+            // The terminal whose region holds each reached node, where its predecessor chain
+            // starts: every chain is walked once, then its nodes are resolved.
+            let mut base = vec![NONE as usize; n];
+            let mut chain = Vec::new();
+            for v in 0..n {
+                if tree.dist[v] == INF {
+                    continue;
+                }
+                let mut x = v;
+                while base[x] == NONE as usize && tree.pred[x] != NONE {
+                    chain.push(x);
+                    x = tree.pred[x] as usize;
+                }
+                let root = if base[x] == NONE as usize { x } else { base[x] };
+                base[x] = root;
+                for y in chain.drain(..) {
+                    base[y] = root;
+                }
+            }
+            // Bridges share the chains near their terminals: a walk stops at a node whose
+            // chain is already in, so each tree edge is taken once.
+            let mut walked = vec![false; n];
+            let mut walk = |mut v: usize, out: &mut Vec<(usize, usize, u64)>| {
+                while tree.pred[v] != NONE && !walked[v] {
+                    walked[v] = true;
+                    let p = tree.pred[v] as usize;
+                    out.push((p.min(v), p.max(v), g.weight(p, v).unwrap_or(0)));
+                    v = p;
+                }
+            };
             // Cheapest bridge edge between the regions of every pair of terminals.
             let mut bridges: std::collections::BTreeMap<(usize, usize), (u128, usize, usize)> =
                 Default::default();
@@ -543,8 +564,8 @@ pub fn steiner_tree(
                 if dsu.union(a, b) {
                     joined += 1;
                     expanded.push((u.min(v), u.max(v), g.weight(u, v).unwrap_or(0)));
-                    path_edges(&tree, u, &mut expanded);
-                    path_edges(&tree, v, &mut expanded);
+                    walk(u, &mut expanded);
+                    walk(v, &mut expanded);
                 }
             }
             if joined + 1 != terms.len() {
@@ -704,5 +725,37 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn mehlhorn_regions_and_bridge_paths_take_linear_work() {
+        // Terminals at both ends of a long path: rebuilding every node's chain to find its
+        // region took quadratic work.
+        let n = 100_001;
+        let names: Vec<String> = (0..n).map(|i| format!("{i:06}")).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let edges: Vec<(&str, &str, u64)> = refs.windows(2).map(|w| (w[0], w[1], 1)).collect();
+        let s = snapshot(false, &refs, &edges);
+        let tree = steiner_tree(&s, &[refs[0], refs[n - 1]], None).unwrap();
+        assert_eq!(tree.len(), n - 1);
+        // Terminals one heavy edge from the end of a chain out of `t`: every bridge's path
+        // shares the chain.
+        let k = 2_000;
+        let chain: Vec<String> = (0..k).map(|i| format!("c{i:04}")).collect();
+        let leaves: Vec<String> = (0..k).map(|i| format!("x{i:04}")).collect();
+        let mut nodes: Vec<&str> = vec!["t"];
+        nodes.extend(chain.iter().map(String::as_str));
+        nodes.extend(leaves.iter().map(String::as_str));
+        let mut edges: Vec<(&str, &str, u64)> =
+            nodes[..=k].windows(2).map(|w| (w[0], w[1], 1)).collect();
+        let hub = chain[k - 1].as_str();
+        edges.extend(leaves.iter().map(|x| (hub, x.as_str(), k as u64 + 1)));
+        let s = snapshot(false, &nodes, &edges);
+        let mut terminals = vec!["t"];
+        terminals.extend(leaves.iter().map(String::as_str));
+        let tree = steiner_tree(&s, &terminals, None).unwrap();
+        assert_eq!(tree.len(), 2 * k);
+        let weight: u64 = tree.iter().map(|e| e.2).sum();
+        assert_eq!(weight, k as u64 + k as u64 * (k as u64 + 1));
     }
 }
