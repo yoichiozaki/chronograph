@@ -151,7 +151,10 @@ pub fn k_corona(snapshot: &Snapshot, k: Option<usize>) -> Result<Vec<Arc<str>>> 
 }
 
 /// Onion decomposition (Hébert-Dufresne et al.): the layer of every node, peeling all nodes of
-/// minimum remaining degree at once. Undirected graphs without self-loops.
+/// minimum remaining degree at once. Undirected graphs without self-loops. `O(n + m)`: the
+/// nodes of each layer come from degree buckets (a layer either takes the nodes whose degree
+/// just fell to the current core or opens the next nonempty bucket), never from a scan of
+/// every node.
 pub fn onion_layers(snapshot: &Snapshot) -> Result<NodeMap<usize>> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
@@ -161,41 +164,67 @@ pub fn onion_layers(snapshot: &Snapshot) -> Result<NodeMap<usize>> {
     let mut deg: Vec<usize> = adj.iter().map(Vec::len).collect();
     let mut layer = vec![0usize; n];
     let mut alive = vec![true; n];
-    let mut left = n;
     let mut current_core = 0;
     let mut current_layer = 1;
-    // Isolated nodes form layer 0's first layer, as in NetworkX.
+    // Isolated nodes form the first layer, as in NetworkX.
+    let mut isolated = false;
     for v in 0..n {
         if deg[v] == 0 {
             layer[v] = current_layer;
             alive[v] = false;
-            left -= 1;
+            isolated = true;
         }
     }
-    if left < n {
+    if isolated {
         current_layer += 1;
     }
-    while left > 0 {
-        let min_deg = (0..n)
-            .filter(|&v| alive[v])
-            .map(|v| deg[v])
-            .min()
-            .unwrap_or(0);
-        if min_deg > current_core {
-            current_core = min_deg;
+    // bucket[d]: nodes that had degree d when pushed (stale entries are skipped); every alive
+    // node has an entry for its current degree unless it is pending.
+    let maxd = deg.iter().copied().max().unwrap_or(0);
+    let mut bucket: Vec<Vec<usize>> = vec![Vec::new(); maxd + 1];
+    for v in 0..n {
+        if alive[v] {
+            bucket[deg[v]].push(v);
         }
-        let this: Vec<usize> = (0..n)
-            .filter(|&v| alive[v] && deg[v] <= current_core)
-            .collect();
+    }
+    // Alive nodes whose degree fell to the current core or below: the next layer, if any.
+    let mut pending: Vec<usize> = Vec::new();
+    let mut d = 0;
+    loop {
+        let this = if pending.is_empty() {
+            // Every alive node has a degree above the current core: the layer is the
+            // nonempty bucket of smallest degree, which becomes the core.
+            let mut found = Vec::new();
+            while d <= maxd && found.is_empty() {
+                found = std::mem::take(&mut bucket[d])
+                    .into_iter()
+                    .filter(|&v| alive[v] && deg[v] == d)
+                    .collect();
+                if found.is_empty() {
+                    d += 1;
+                }
+            }
+            if found.is_empty() {
+                break;
+            }
+            current_core = current_core.max(d);
+            found
+        } else {
+            std::mem::take(&mut pending)
+        };
         for &v in &this {
             layer[v] = current_layer;
             alive[v] = false;
-            left -= 1;
         }
         for &v in &this {
             for &u in &adj[v] {
                 if alive[u] {
                     deg[u] -= 1;
+                    if deg[u] == current_core {
+                        pending.push(u);
+                    } else if deg[u] > current_core {
+                        bucket[deg[u]].push(u);
+                    }
                 }
             }
         }
