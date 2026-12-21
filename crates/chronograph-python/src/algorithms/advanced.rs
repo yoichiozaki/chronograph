@@ -7,7 +7,7 @@ use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyString};
 
-use super::{Out, ToPy, ids, one_or_many, refs};
+use super::{Out, ToPy, dict_items, ids, one_or_many, refs};
 use crate::{IntoPyResult, PySnapshot, check_id};
 
 /// `(node, value)` pairs of a mapping keyed by node ID.
@@ -987,7 +987,7 @@ fn multipartite_layout<'py>(
         .cast::<PyDict>()
         .map_err(|_| PyTypeError::new_err("subset_key must be a dict {layer: nodes}"))?;
     let mut layers: Vec<(i64, Vec<String>)> = Vec::new();
-    for (key, members) in dict.iter() {
+    for (key, members) in dict_items(dict)? {
         layers.push((key.extract::<i64>()?, ids(&members, "layer")?));
     }
     py.detach(move || {

@@ -616,7 +616,8 @@ pub fn gomory_hu_tree(snapshot: &Snapshot) -> Result<Vec<FlowEdge>> {
 /// per unit, `capacity(u, v)` the capacity of each edge (`None` = unbounded; both directions
 /// of an undirected edge). Successive shortest paths with potentials. Returns the total cost
 /// and the positive flows `(u, v, flow)`, sorted. `InvalidArgument` if the demands do not sum
-/// to zero or cannot be met.
+/// to zero or cannot be met; `Overflow` if a node's demand, the total supply or the total cost
+/// does not fit its type.
 pub fn min_cost_flow(
     snapshot: &Snapshot,
     demand: &[(&str, i128)],
@@ -626,14 +627,24 @@ pub fn min_cost_flow(
     let n = g.n();
     let mut need = vec![0i128; n];
     for (v, d) in demand {
-        need[g.index(v)?] += d;
+        let i = g.index(v)?;
+        need[i] = need[i].checked_add(*d).ok_or(Error::Overflow("demand"))?;
     }
-    if need.iter().sum::<i128>() != 0 {
-        return Err(Error::InvalidArgument(
-            "the demands must sum to zero".into(),
-        ));
-    }
-    let supply: u128 = need.iter().filter(|&&d| d < 0).map(|&d| (-d) as u128).sum();
+    // Total supply and total demand, each `None` if it exceeds u128.
+    let total = |positive: bool| {
+        need.iter()
+            .filter(|&&d| (d > 0) == positive && d != 0)
+            .try_fold(0u128, |sum, d| sum.checked_add(d.unsigned_abs()))
+    };
+    let supply = match (total(false), total(true)) {
+        (Some(supply), Some(demand)) if supply == demand => supply,
+        (None, None) => return Err(Error::Overflow("demand")),
+        _ => {
+            return Err(Error::InvalidArgument(
+                "the demands must sum to zero".into(),
+            ));
+        }
+    };
     // Residual graph with a super source S (n) and super sink T (n + 1).
     struct Arc2 {
         to: usize,
@@ -675,14 +686,13 @@ pub fn min_cost_flow(
     let (s, t) = (n, n + 1);
     for v in 0..n {
         if need[v] < 0 {
-            add(&mut arcs, &mut out, s, v, (-need[v]) as u128, 0);
+            add(&mut arcs, &mut out, s, v, need[v].unsigned_abs(), 0);
         } else if need[v] > 0 {
-            add(&mut arcs, &mut out, v, t, need[v] as u128, 0);
+            add(&mut arcs, &mut out, v, t, need[v].unsigned_abs(), 0);
         }
     }
     let mut pot = vec![0i128; n + 2];
     let mut sent = 0u128;
-    let mut cost = 0i128;
     while sent < supply {
         let mut dist = vec![i128::MAX; n + 2];
         let mut via = vec![usize::MAX; n + 2];
@@ -725,7 +735,6 @@ pub fn min_cost_flow(
             let a = via[v];
             arcs[a].cap -= push;
             arcs[a ^ 1].cap += push;
-            cost += arcs[a].cost * push as i128;
             v = arcs[a ^ 1].to;
         }
         sent += push;
@@ -739,38 +748,113 @@ pub fn min_cost_flow(
         .collect();
     // Cancel opposite flows on an undirected edge.
     if !g.directed {
-        flows.sort_unstable();
-        let mut net: std::collections::BTreeMap<(usize, usize), i128> = Default::default();
+        let mut net: std::collections::BTreeMap<(usize, usize), (u128, u128)> = Default::default();
         for (u, v, f) in flows {
-            let (a, b, f) = if u < v {
-                (u, v, f as i128)
+            let entry = net.entry((u.min(v), u.max(v))).or_insert((0, 0));
+            if u < v {
+                entry.0 = f;
             } else {
-                (v, u, -(f as i128))
-            };
-            *net.entry((a, b)).or_insert(0) += f;
+                entry.1 = f;
+            }
         }
         flows = net
             .into_iter()
-            .filter(|&(_, f)| f != 0)
-            .map(|((a, b), f)| {
-                if f > 0 {
-                    (a, b, f as u128)
-                } else {
-                    (b, a, (-f) as u128)
-                }
-            })
+            .filter(|&(_, (f, b))| f != b)
+            .map(|((a, b), (f, r))| if f > r { (a, b, f - r) } else { (b, a, r - f) })
             .collect();
-        cost = flows
-            .iter()
-            .map(|&(u, v, f)| i128::from(g.weight(u, v).unwrap_or(0)) * f as i128)
-            .sum();
     }
     flows.sort_unstable();
+    // The objective of the final flow; every flow and cost is nonnegative.
+    let cost = flows
+        .iter()
+        .try_fold(0u128, |sum, &(u, v, f)| {
+            u128::from(g.weight(u, v).unwrap_or(0))
+                .checked_mul(f)
+                .and_then(|c| sum.checked_add(c))
+        })
+        .ok_or(Error::Overflow("flow cost"))?;
     Ok((
-        cost as u128,
+        cost,
         flows
             .into_iter()
             .map(|(u, v, f)| (g.id(u), g.id(v), f))
             .collect(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::Graph;
+
+    fn snapshot(directed: bool, nodes: &[&str], edges: &[(&str, &str, u64)]) -> Snapshot {
+        let mut g = Graph::new(directed);
+        g.add_nodes(nodes.iter().copied()).unwrap();
+        g.add_edges(edges.iter().copied()).unwrap();
+        g.commit("test")
+    }
+
+    fn unbounded(_: &str, _: &str) -> Option<u128> {
+        None
+    }
+
+    #[test]
+    fn min_cost_flow_checks_its_arithmetic() {
+        let half = 1i128 << 126;
+        for directed in [true, false] {
+            // The cost 4 * 2**126 = 2**128 does not fit u128.
+            let s = snapshot(directed, &["a", "b"], &[("a", "b", 4)]);
+            assert_eq!(
+                min_cost_flow(&s, &[("a", -half), ("b", half)], &unbounded).unwrap_err(),
+                Error::Overflow("flow cost")
+            );
+            // Costs on both sides of i128::MAX that fit u128 are exact.
+            for (w, f, want) in [
+                (1, i128::MAX, i128::MAX as u128),
+                (2, half, 1u128 << 127),
+                (3, half, 3u128 << 126),
+            ] {
+                let s = snapshot(directed, &["a", "b"], &[("a", "b", w)]);
+                let (cost, flows) = min_cost_flow(&s, &[("a", -f), ("b", f)], &unbounded).unwrap();
+                assert_eq!(cost, want);
+                assert_eq!(flows, [(Arc::from("a"), Arc::from("b"), f as u128)]);
+            }
+        }
+        let s = snapshot(true, &["a", "b", "c"], &[]);
+        // Positive demands only, summing to 2**128: unbalanced, not zero.
+        let max = i128::MAX;
+        assert!(matches!(
+            min_cost_flow(&s, &[("a", max), ("b", max), ("c", 2)], &unbounded),
+            Err(Error::InvalidArgument(_))
+        ));
+        // Supply and demand both beyond u128.
+        assert_eq!(
+            min_cost_flow(
+                &s,
+                &[
+                    ("a", i128::MIN),
+                    ("b", i128::MIN),
+                    ("c", max),
+                    ("c", max),
+                    ("a", 0)
+                ],
+                &unbounded
+            )
+            .unwrap_err(),
+            Error::Overflow("demand")
+        );
+        // A repeated node whose total demand leaves i128.
+        assert_eq!(
+            min_cost_flow(&s, &[("a", max), ("a", 1)], &unbounded).unwrap_err(),
+            Error::Overflow("demand")
+        );
+        // i128::MIN as a supply.
+        let s = snapshot(true, &["a", "b", "c"], &[("a", "b", 1), ("a", "c", 0)]);
+        let demand = [("a", i128::MIN), ("b", half), ("c", half)];
+        let (cost, flows) = min_cost_flow(&s, &demand, &unbounded).unwrap();
+        assert_eq!(cost, half as u128);
+        let ends: Vec<(&str, &str, u128)> =
+            flows.iter().map(|(u, v, f)| (&**u, &**v, *f)).collect();
+        assert_eq!(ends, [("a", "b", half as u128), ("a", "c", half as u128)]);
+    }
 }

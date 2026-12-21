@@ -127,6 +127,16 @@ pub fn eccentricity(snapshot: &Snapshot, weighted: bool) -> Result<NodeMap<u128>
     Ok(to_map(&g, ecc.into_iter().enumerate()))
 }
 
+/// Eccentricity of the node `v` alone: its largest distance to another node, from one search.
+/// Only `v` must reach every node ([`Error::NotConnected`] otherwise); other nodes need not
+/// reach it, as they must for [`eccentricity`] of every node.
+pub fn node_eccentricity(snapshot: &Snapshot, v: &str, weighted: bool) -> Result<u128> {
+    let g = snapshot.frozen();
+    let v = g.index(v)?;
+    let tree = search(&g, &[v], weighted, false, None, None);
+    ecc_from(&tree.dist).ok_or_else(|| not_connected(&g))
+}
+
 /// Largest eccentricity.
 pub fn diameter(snapshot: &Snapshot, weighted: bool) -> Result<u128> {
     let g = snapshot.frozen();

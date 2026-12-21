@@ -7,12 +7,10 @@
 //! exact Held–Karp dynamic program. [`christofides`] and [`greedy_tsp`] run directly on a
 //! complete graph's edge weights.
 
-use std::sync::Arc;
-
 use super::frozen::Frozen;
 use super::rng::Rng;
 use super::search::{INF, search};
-use super::{Path, new_snapshot, not_connected, require_directed, require_undirected, to_ids};
+use super::{Path, not_connected, require_directed, require_undirected, to_ids};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
@@ -137,21 +135,17 @@ fn christofides_tour(dist: &Dist, start: usize) -> Result<Vec<usize>> {
     }
     let odd: Vec<usize> = (0..k).filter(|&v| degree[v] % 2 == 1).collect();
     if !odd.is_empty() {
-        let names: Vec<Arc<str>> = odd.iter().map(|v| Arc::from(format!("{v:020}"))).collect();
+        // Closure distances are sums of at most `k` u64 weights, far below the matching's
+        // limit, so they enter it unnarrowed.
         let mut wedges = Vec::new();
         for (i, &a) in odd.iter().enumerate() {
             for (j, &b) in odd.iter().enumerate().skip(i + 1) {
-                let w = u64::try_from(dist.at(a, b)).map_err(|_| {
-                    Error::InvalidArgument("distances exceed the matching's weight range".into())
-                })?;
-                wedges.push((names[i].clone(), names[j].clone(), w));
+                let w = i128::try_from(dist.at(a, b)).map_err(|_| Error::Overflow("distance"))?;
+                wedges.push((i, j, w));
             }
         }
-        let sub = new_snapshot(false, &names, &wedges, "christofides matching")?;
-        for (a, b) in super::matching::min_weight_matching(&sub, true)? {
-            let a: usize = a.parse().expect("matching node names are numbers");
-            let b: usize = b.parse().expect("matching node names are numbers");
-            edges.push((a, b));
+        for (i, j) in super::matching::min_weight_pairs(odd.len(), wedges) {
+            edges.push((odd[i], odd[j]));
         }
     }
     // Hierholzer on the multigraph, iterative.
@@ -193,10 +187,10 @@ fn christofides_tour(dist: &Dist, start: usize) -> Result<Vec<usize>> {
 /// Local search from a closed tour: first-improvement 2-opt (reversing a stretch of the tour)
 /// and relocation of a single node, until no move lowers the cost. Moves are priced in `O(1)`
 /// with prefix sums of the forward and backward leg costs, so asymmetric distances are handled
-/// exactly.
+/// exactly; with three nodes the only move reverses the tour, which can help only then.
 fn local_search(dist: &Dist, mut tour: Vec<usize>) -> Vec<usize> {
     let k = dist.k;
-    if k < 4 {
+    if k < 3 {
         return tour;
     }
     let d = |a: usize, b: usize| dist.at(a, b) as i128;
@@ -321,14 +315,21 @@ fn threshold_accepting(dist: &Dist, mut tour: Vec<usize>, rng: &mut Rng) -> Vec<
     best
 }
 
+/// Largest number of nodes of the exact method.
+const EXACT_LIMIT: usize = 16;
+
+fn exact_limit(k: usize) -> Error {
+    Error::InvalidArgument(format!(
+        "the exact method supports at most {EXACT_LIMIT} nodes, got {k}"
+    ))
+}
+
 /// Held–Karp: an optimal closed tour from `start`, or an optimal path (any endpoints) when
 /// `!cycle`. At most 16 nodes.
 fn held_karp(dist: &Dist, start: usize, cycle: bool) -> Result<Vec<usize>> {
     let k = dist.k;
-    if k > 16 {
-        return Err(Error::InvalidArgument(format!(
-            "the exact method supports at most 16 nodes, got {k}"
-        )));
+    if k > EXACT_LIMIT {
+        return Err(exact_limit(k));
     }
     let full = (1usize << k) - 1;
     let mut dp = vec![INF; (1 << k) * k];
@@ -438,6 +439,14 @@ pub fn traveling_salesman_problem(
     chosen.sort_unstable();
     chosen.dedup();
     let k = chosen.len();
+    // Unsupported requests fail before the metric closure, which takes k searches and k^2
+    // distances.
+    if method == TspMethod::Christofides && g.directed {
+        return Err(Error::RequiresUndirected);
+    }
+    if method == TspMethod::Exact && k > EXACT_LIMIT {
+        return Err(exact_limit(k));
+    }
     if k <= 1 {
         return Ok(to_ids(&g, chosen));
     }
@@ -682,4 +691,166 @@ pub fn score_sequence(snapshot: &Snapshot) -> Result<Vec<usize>> {
     let mut scores: Vec<usize> = (0..g.n()).map(|v| g.out(v).len()).collect();
     scores.sort_unstable();
     Ok(scores)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::Graph;
+
+    /// Whether some 2-opt reversal or single relocation lowers the cost of a closed tour.
+    fn improvable(dist: &Dist, tour: &[usize]) -> bool {
+        let k = dist.k;
+        let cost = dist.tour_cost(tour);
+        for i in 1..k {
+            for j in i + 1..k {
+                let mut t = tour.to_vec();
+                t[i..=j].reverse();
+                if dist.tour_cost(&t) < cost {
+                    return true;
+                }
+            }
+            for at in 1..k {
+                let mut t = tour.to_vec();
+                let x = t.remove(i);
+                t.insert(at, x);
+                if dist.tour_cost(&t) < cost {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn christofides_matches_odd_nodes_beyond_u64_distances() {
+        let big = u64::MAX;
+        for edges in [
+            vec![("a", "b", big), ("b", "c", 1)],
+            vec![("a", "b", big), ("b", "c", big), ("c", "d", big)],
+            vec![
+                ("o", "a", big),
+                ("o", "b", big),
+                ("o", "c", big),
+                ("o", "d", big - 1),
+            ],
+        ] {
+            let mut g = Graph::undirected();
+            let mut names: Vec<&str> = edges.iter().flat_map(|&(u, v, _)| [u, v]).collect();
+            names.sort_unstable();
+            names.dedup();
+            g.add_nodes(names.iter().copied()).unwrap();
+            g.add_edges(edges.iter().copied()).unwrap();
+            let s = g.commit("wide");
+            let tour = traveling_salesman_problem(&s, None, true, TspMethod::Christofides, true, 0)
+                .unwrap();
+            let ids: Vec<&str> = tour.iter().map(|x| &**x).collect();
+            assert_eq!(ids.first(), ids.last());
+            assert!(names.iter().all(|v| ids.contains(v)));
+            // Every edge of these trees is walked once in each direction.
+            let twice: u128 = edges.iter().map(|&(_, _, w)| 2 * u128::from(w)).sum();
+            assert_eq!(path_weight(&s, &ids, true).unwrap(), twice, "{ids:?}");
+        }
+    }
+
+    #[test]
+    fn unsupported_requests_fail_before_the_closure() {
+        let empty = |n: usize, directed: bool| {
+            let mut g = Graph::new(directed);
+            g.add_nodes((0..n).map(|i| format!("{i:02}"))).unwrap();
+            g.commit("empty")
+        };
+        // Disconnected, so a closure would fail with NotConnected first.
+        assert!(matches!(
+            traveling_salesman_problem(&empty(17, true), None, true, TspMethod::Exact, true, 0),
+            Err(Error::InvalidArgument(_))
+        ));
+        for n in [1, 2] {
+            assert_eq!(
+                traveling_salesman_problem(
+                    &empty(n, true),
+                    None,
+                    true,
+                    TspMethod::Christofides,
+                    true,
+                    0
+                ),
+                Err(Error::RequiresUndirected)
+            );
+        }
+        // The limit counts the chosen nodes, not the graph.
+        let mut g = Graph::undirected();
+        let names: Vec<String> = (0..20).map(|i| format!("{i:02}")).collect();
+        g.add_nodes(names.iter().map(String::as_str)).unwrap();
+        g.add_edges(names.windows(2).map(|w| (w[0].as_str(), w[1].as_str(), 1)))
+            .unwrap();
+        let path = g.commit("path");
+        let tour = traveling_salesman_problem(
+            &path,
+            Some(&["00", "05", "09"]),
+            true,
+            TspMethod::Exact,
+            true,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            path_weight(&path, &tour.iter().map(|x| &**x).collect::<Vec<_>>(), true).unwrap(),
+            18
+        );
+        let all: Vec<&str> = names.iter().map(String::as_str).collect();
+        assert!(matches!(
+            traveling_salesman_problem(&path, Some(&all[..17]), true, TspMethod::Exact, true, 0),
+            Err(Error::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn two_opt_leaves_no_improving_move_even_on_three_nodes() {
+        let mut g = Graph::directed();
+        g.add_nodes(["a", "b", "c"]).unwrap();
+        g.add_edges([
+            ("a", "b", 1),
+            ("a", "c", 2),
+            ("b", "a", 1),
+            ("b", "c", 3),
+            ("c", "a", 2),
+            ("c", "b", 1),
+        ])
+        .unwrap();
+        let s = g.commit("asymmetric");
+        let tour = traveling_salesman_problem(&s, None, true, TspMethod::TwoOpt, true, 0).unwrap();
+        let ids: Vec<&str> = tour.iter().map(|x| &**x).collect();
+        assert_eq!(ids, ["a", "c", "b", "a"]);
+        assert_eq!(path_weight(&s, &ids, true).unwrap(), 4);
+        // Random asymmetric and symmetric matrices of 2 to 7 nodes.
+        let mut rng = Rng::new(127);
+        for round in 0..400 {
+            let k = 2 + rng.below(6) as usize;
+            let mut d = vec![0u128; k * k];
+            for i in 0..k {
+                for j in 0..k {
+                    if i < j || (round % 2 == 0 && i != j) {
+                        d[i * k + j] = u128::from(1 + rng.below(9));
+                    }
+                }
+            }
+            if round % 2 == 1 {
+                for i in 0..k {
+                    for j in 0..i {
+                        d[i * k + j] = d[j * k + i];
+                    }
+                }
+            }
+            let dist = Dist { k, d };
+            let start = greedy(&dist, 0);
+            let tour = local_search(&dist, start.clone());
+            assert!(!improvable(&dist, &tour), "{tour:?}");
+            assert!(dist.tour_cost(&tour) <= dist.tour_cost(&start));
+            let mut sorted = tour[..k].to_vec();
+            sorted.sort_unstable();
+            assert_eq!(sorted, (0..k).collect::<Vec<_>>());
+            assert_eq!((tour[0], tour[k]), (0, 0));
+        }
+    }
 }

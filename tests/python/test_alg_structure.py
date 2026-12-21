@@ -8,7 +8,7 @@ import math
 import random
 import statistics
 import unittest
-from typing import Any
+from typing import Any, ClassVar
 
 import chronograph as cg
 from _oracle import OracleCase, build, connected_pair, names, needs_networkx, nx, nx_weight, random_pair
@@ -452,6 +452,70 @@ class Trees(OracleCase):
                 cost = sum(w for _, _, w in tree)
                 self.assertGreaterEqual(cost, best)
                 self.assertLessEqual(cost, 2 * best)
+
+
+class ReentrantMappings(unittest.TestCase):
+    """Converting a mapping's values may run Python code that mutates the mapping; the
+    bindings read a snapshot of its items and never panic."""
+
+    def test_mutation_during_conversion_is_not_a_panic(self) -> None:
+        s = cg.from_edges([("a", "b")], directed=False)
+        d = cg.from_edges([("a", "b", 1)])
+        layers: dict[int, Any] = {}
+
+        def members() -> Any:
+            layers[2] = ["b"]
+            yield "a"
+
+        layers[0] = members()
+        self.assertEqual(sorted(alg.multipartite_layout(s, layers)), ["a"])
+
+        class Mutating:
+            def __init__(self, target: dict[Any, Any], value: int) -> None:
+                self.target, self.value = target, value
+
+            def __float__(self) -> float:
+                self.target.clear()
+                return float(self.value)
+
+            def __index__(self) -> int:
+                self.target.clear()
+                return self.value
+
+            def __hash__(self) -> int:
+                self.target.clear()
+                return self.value
+
+            def __eq__(self, other: object) -> bool:
+                return self is other
+
+        values: dict[str, Any] = {"a": 1.0, "b": 2.0}
+        values["a"] = Mutating(values, 1)
+        self.assertEqual(alg.numeric_assortativity_coefficient(s, values), -1.0)
+        labels: dict[str, Any] = {"a": 0, "b": 1}
+        labels["a"] = Mutating(labels, 7)
+        self.assertEqual(alg.attribute_assortativity_coefficient(s, labels), -1.0)
+        coloring: dict[str, Any] = {"a": 0, "b": 1}
+        coloring["a"] = Mutating(coloring, 1)
+        self.assertFalse(alg.is_proper_coloring(s, coloring))
+
+        class Shifting(int):
+            """An int whose 128-bit conversion (a right shift) mutates ``target``."""
+
+            target: ClassVar[dict[Any, Any]] = {}
+
+            def __rshift__(self, other: int) -> int:
+                self.target.clear()
+                return int(self) >> other
+
+        demand: dict[str, Any] = {"a": -1, "b": 1}
+        Shifting.target = demand
+        demand["a"] = Shifting(-1)
+        self.assertEqual(alg.min_cost_flow(d, demand), (1, [("a", "b", 1)]))
+        capacity: dict[Any, Any] = {}
+        Shifting.target = capacity
+        capacity[("a", "b")] = Shifting(1)
+        self.assertEqual(alg.min_cost_flow(d, {"a": -1, "b": 1}, capacity), (1, [("a", "b", 1)]))
 
 
 if __name__ == "__main__":

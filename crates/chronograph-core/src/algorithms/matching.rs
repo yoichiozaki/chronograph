@@ -602,24 +602,24 @@ pub fn max_weight_matching(
 pub fn min_weight_matching(snapshot: &Snapshot, weighted: bool) -> Result<Vec<Edge>> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
-    let list: Vec<(usize, usize, u64)> = g
+    let edges: Vec<(usize, usize, i128)> = g
         .edge_list()
         .into_iter()
         .filter(|&(u, v, _)| u != v)
+        .map(|(u, v, w)| (u, v, if weighted { i128::from(w) } else { 1 }))
         .collect();
-    let top = list
-        .iter()
-        .map(|&(_, _, w)| if weighted { i128::from(w) } else { 1 })
-        .max()
-        .unwrap_or(0)
-        + 1;
-    let edges = list
-        .into_iter()
-        .map(|(u, v, w)| (u, v, top - if weighted { i128::from(w) } else { 1 }))
-        .collect();
-    let mut b = Blossoms::new(g.n(), edges);
+    Ok(matching_edges(&g, min_weight_pairs(g.n(), edges)))
+}
+
+/// [`min_weight_matching`] on vertices `0..n` and edges `(u, v, w)` with `u < v` and
+/// `0 <= w < 2^120`, for weights wider than an edge weight (such as metric-closure distances):
+/// the matched pairs `(u, v)` with `u < v`.
+pub(crate) fn min_weight_pairs(n: usize, edges: Vec<(usize, usize, i128)>) -> Vec<(usize, usize)> {
+    let top = edges.iter().map(|e| e.2).max().unwrap_or(0) + 1;
+    let edges = edges.into_iter().map(|(u, v, w)| (u, v, top - w)).collect();
+    let mut b = Blossoms::new(n, edges);
     b.solve(true);
-    Ok(matching_edges(&g, b.pairs()))
+    b.pairs()
 }
 
 /// Greedy maximal matching: edges in ID order, each taken when both endpoints are free.

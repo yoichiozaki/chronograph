@@ -385,6 +385,30 @@ class Flows(OracleCase):
             uncapped, _ = alg.min_cost_flow(s, demand)
             self.assertEqual(uncapped, 5 * nx.shortest_path_length(g, supply, sink, weight="weight"))
 
+    def test_min_cost_flow_capacity_keys_name_edges(self) -> None:
+        demand = {"0": -1, "2": 1}
+        d = gen.path_graph(3, directed=True)
+        flow = (2, [("0", "1", 1), ("1", "2", 1)])
+        with self.assertRaises(cg.NodeNotFoundError):
+            alg.min_cost_flow(d, demand, {("0", "x"): 0})
+        for key in [("0", "2"), ("1", "0")]:
+            with self.assertRaises(cg.EdgeNotFoundError):
+                alg.min_cost_flow(d, demand, {key: 0})
+        with self.assertRaises(cg.InvalidValueError):
+            alg.min_cost_flow(d, demand, {("0", "1"): 0})
+        self.assertEqual(alg.min_cost_flow(d, demand, {("0", "1"): 1}), flow)
+        self.assertEqual(alg.min_cost_flow(d, demand, {}), flow)
+        # Undirected keys work in either orientation, but not with two different capacities.
+        u = gen.path_graph(3)
+        self.assertEqual(alg.min_cost_flow(u, demand, {("1", "0"): 1, ("1", "2"): 1})[0], 2)
+        self.assertEqual(alg.min_cost_flow(u, demand, {("1", "0"): 1, ("0", "1"): 1})[0], 2)
+        with self.assertRaises(cg.InvalidValueError):
+            alg.min_cost_flow(u, demand, {("1", "0"): 0})
+        with self.assertRaises(cg.InvalidValueError):
+            alg.min_cost_flow(u, demand, {("1", "0"): 1, ("0", "1"): 2})
+        with self.assertRaises(cg.EdgeNotFoundError):
+            alg.min_cost_flow(u, demand, {("2", "0"): 1})
+
     def test_cut_measures(self) -> None:
         for seed, directed in itertools.product(SEEDS, (False, True)):
             s, g = random_pair(seed, 16, 40, directed=directed, loops=True)

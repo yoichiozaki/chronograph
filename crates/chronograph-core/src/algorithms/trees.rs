@@ -151,13 +151,16 @@ fn bareiss(mut a: Vec<i128>, n: usize) -> Option<i128> {
     if n == 0 {
         return Some(1);
     }
-    Some(sign * a[(n - 1) * n + (n - 1)])
+    a[(n - 1) * n + (n - 1)].checked_mul(sign)
 }
 
 /// Number of spanning trees (Kirchhoff's matrix-tree theorem), or for a directed graph the
 /// number of spanning arborescences rooted at `root` (Tutte), which is then required. With
 /// `weighted`, the sum over spanning trees of the product of their weights. Self-loops are
-/// ignored. Exact for unweighted counts up to `2**53`, otherwise a floating-point estimate.
+/// ignored. Exactly 0 when some node cannot be reached from the root (along edges of positive
+/// weight when `weighted`); otherwise the determinant is computed exactly with 128-bit integers
+/// (Bareiss) whenever the elimination fits them, and estimated by floating-point elimination
+/// when it does not; `Overflow` if that estimate leaves the `f64` range or loses the count.
 pub fn number_of_spanning_trees(
     snapshot: &Snapshot,
     root: Option<&str>,
@@ -176,6 +179,23 @@ pub fn number_of_spanning_trees(
         (false, Some(r)) => g.index(r)?,
         (false, None) => 0,
     };
+    // Without a spanning tree (arborescence) the count is exactly 0; elimination of the
+    // singular minor could round to anything. Weight-0 edges add nothing to a weighted count.
+    let mut seen = vec![false; n];
+    let mut stack = vec![r];
+    seen[r] = true;
+    while let Some(x) = stack.pop() {
+        for (&y, &w) in g.out(x).iter().zip(g.out_w(x)) {
+            let y = y as usize;
+            if !seen[y] && (!weighted || w > 0) {
+                seen[y] = true;
+                stack.push(y);
+            }
+        }
+    }
+    if seen.contains(&false) {
+        return Ok(0.0);
+    }
     // Laplacian (in-degree Laplacian if directed) without the root's row and column.
     let m = n - 1;
     let idx = |v: usize| if v < r { v } else { v - 1 };
@@ -204,10 +224,15 @@ pub fn number_of_spanning_trees(
             add(v, u, -w);
         }
     }
-    if !weighted && let Some(d) = bareiss(lap, m) {
+    if let Some(d) = bareiss(lap, m) {
         return Ok(d as f64);
     }
-    Ok(determinant(lapf, m).max(0.0))
+    let d = determinant(lapf, m);
+    if d.is_finite() && d > 0.0 {
+        Ok(d)
+    } else {
+        Err(Error::Overflow("spanning tree count"))
+    }
 }
 
 /// Minimum arborescence rooted at `root` over `arcs` (`(u, v, cost)`) of a graph with `n`
@@ -440,14 +465,28 @@ fn prune(n: usize, edges: Vec<(usize, usize, u64)>, terminal: &[bool]) -> Vec<(u
 /// `method` is `"mehlhorn"` (default; one multi-source search, `O(m + n log n)`) or `"kou"`
 /// (metric closure over the terminals, one search per terminal). Both are within
 /// `2 (1 - 1/l)` of optimal for `l` leaves. Edges as `(u, v, weight)` with `u <= v`, sorted;
-/// `NotConnected` if the terminals are not in one component.
+/// `NotConnected` if the terminals are not in one component, `InvalidArgument` for another
+/// method (whatever the terminals).
 pub fn steiner_tree(
     snapshot: &Snapshot,
     terminals: &[&str],
     method: Option<&str>,
 ) -> Result<Vec<WeightedEdge>> {
+    enum Method {
+        Mehlhorn,
+        Kou,
+    }
     let g = snapshot.frozen();
     require_undirected(&g)?;
+    let method = match method.unwrap_or("mehlhorn") {
+        "mehlhorn" => Method::Mehlhorn,
+        "kou" => Method::Kou,
+        other => {
+            return Err(Error::InvalidArgument(format!(
+                "method must be \"mehlhorn\" or \"kou\", not {other:?}"
+            )));
+        }
+    };
     let n = g.n();
     let mut terms = g.indexes(terminals)?;
     terms.sort_unstable();
@@ -468,18 +507,39 @@ pub fn steiner_tree(
             }
         };
     let mut expanded: Vec<(usize, usize, u64)> = Vec::new();
-    match method.unwrap_or("mehlhorn") {
-        "mehlhorn" => {
+    match method {
+        Method::Mehlhorn => {
             let tree = search(&g, &terms, true, false, None, None);
-            let base: Vec<usize> = (0..n)
-                .map(|v| {
-                    if tree.dist[v] == INF {
-                        NONE as usize
-                    } else {
-                        tree.path(v)[0]
-                    }
-                })
-                .collect();
+            // The terminal whose region holds each reached node, where its predecessor chain
+            // starts: every chain is walked once, then its nodes are resolved.
+            let mut base = vec![NONE as usize; n];
+            let mut chain = Vec::new();
+            for v in 0..n {
+                if tree.dist[v] == INF {
+                    continue;
+                }
+                let mut x = v;
+                while base[x] == NONE as usize && tree.pred[x] != NONE {
+                    chain.push(x);
+                    x = tree.pred[x] as usize;
+                }
+                let root = if base[x] == NONE as usize { x } else { base[x] };
+                base[x] = root;
+                for y in chain.drain(..) {
+                    base[y] = root;
+                }
+            }
+            // Bridges share the chains near their terminals: a walk stops at a node whose
+            // chain is already in, so each tree edge is taken once.
+            let mut walked = vec![false; n];
+            let mut walk = |mut v: usize, out: &mut Vec<(usize, usize, u64)>| {
+                while tree.pred[v] != NONE && !walked[v] {
+                    walked[v] = true;
+                    let p = tree.pred[v] as usize;
+                    out.push((p.min(v), p.max(v), g.weight(p, v).unwrap_or(0)));
+                    v = p;
+                }
+            };
             // Cheapest bridge edge between the regions of every pair of terminals.
             let mut bridges: std::collections::BTreeMap<(usize, usize), (u128, usize, usize)> =
                 Default::default();
@@ -504,8 +564,8 @@ pub fn steiner_tree(
                 if dsu.union(a, b) {
                     joined += 1;
                     expanded.push((u.min(v), u.max(v), g.weight(u, v).unwrap_or(0)));
-                    path_edges(&tree, u, &mut expanded);
-                    path_edges(&tree, v, &mut expanded);
+                    walk(u, &mut expanded);
+                    walk(v, &mut expanded);
                 }
             }
             if joined + 1 != terms.len() {
@@ -514,7 +574,7 @@ pub fn steiner_tree(
                 ));
             }
         }
-        "kou" => {
+        Method::Kou => {
             let trees: Vec<super::search::Tree> = terms
                 .iter()
                 .map(|&t| search(&g, &[t], true, false, None, None))
@@ -543,11 +603,6 @@ pub fn steiner_tree(
                 ));
             }
         }
-        other => {
-            return Err(Error::InvalidArgument(format!(
-                "method must be \"mehlhorn\" or \"kou\", not {other:?}"
-            )));
-        }
     }
     expanded.sort_unstable();
     expanded.dedup();
@@ -557,4 +612,150 @@ pub fn steiner_tree(
     let mut pruned = prune(n, mst, &is_term);
     pruned.sort_unstable();
     Ok(to_weighted(&g, pruned))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::Graph;
+
+    fn snapshot(directed: bool, nodes: &[&str], edges: &[(&str, &str, u64)]) -> Snapshot {
+        let mut g = Graph::new(directed);
+        g.add_nodes(nodes.iter().copied()).unwrap();
+        g.add_edges(edges.iter().copied()).unwrap();
+        g.commit("test")
+    }
+
+    fn complete(n: usize, extra: &[&str]) -> Snapshot {
+        let names: Vec<String> = (0..n).map(|i| format!("{i:02}")).collect();
+        let mut nodes: Vec<&str> = names.iter().map(String::as_str).collect();
+        nodes.extend_from_slice(extra);
+        let mut edges = Vec::new();
+        for i in 0..n {
+            for j in i + 1..n {
+                edges.push((nodes[i], nodes[j], 1));
+            }
+        }
+        snapshot(false, &nodes, &edges)
+    }
+
+    #[test]
+    fn spanning_tree_counts_are_exact_where_they_can_be() {
+        // One tree whose weight product is 2**54, whichever row is dropped.
+        let path = snapshot(
+            false,
+            &["a", "b", "c"],
+            &[("a", "b", 1), ("b", "c", 1 << 54)],
+        );
+        for root in ["a", "b", "c"] {
+            assert_eq!(
+                number_of_spanning_trees(&path, Some(root), true).unwrap(),
+                2f64.powi(54)
+            );
+            assert_eq!(
+                number_of_spanning_trees(&path, Some(root), false).unwrap(),
+                1.0
+            );
+        }
+        // An isolated node leaves no spanning tree, in either ID order.
+        for extra in ["!", "~"] {
+            let g = complete(24, &[extra]);
+            assert_eq!(number_of_spanning_trees(&g, None, false).unwrap(), 0.0);
+            assert_eq!(
+                number_of_spanning_trees(&g, Some(extra), true).unwrap(),
+                0.0
+            );
+        }
+        // Cayley's formula: exact while the elimination fits 128 bits, then estimated.
+        for n in 2..=40 {
+            let got = number_of_spanning_trees(&complete(n, &[]), None, false).unwrap();
+            let want = (n as f64).powi(n as i32 - 2);
+            if n <= 17 {
+                assert_eq!(got, want, "{n}");
+            } else {
+                assert!((got / want - 1.0).abs() < 1e-12, "{n}");
+            }
+        }
+        // Weight-0 edges carry no weighted tree.
+        let zero = snapshot(false, &["a", "b"], &[("a", "b", 0)]);
+        assert_eq!(number_of_spanning_trees(&zero, None, true).unwrap(), 0.0);
+        assert_eq!(number_of_spanning_trees(&zero, None, false).unwrap(), 1.0);
+        // Directed: arborescences point away from the root.
+        let arcs = snapshot(
+            true,
+            &["a", "b", "c"],
+            &[("a", "b", 2), ("b", "c", 3), ("c", "b", 1)],
+        );
+        assert_eq!(
+            number_of_spanning_trees(&arcs, Some("a"), true).unwrap(),
+            6.0
+        );
+        assert_eq!(
+            number_of_spanning_trees(&arcs, Some("b"), true).unwrap(),
+            0.0
+        );
+        assert_eq!(
+            number_of_spanning_trees(&arcs, Some("c"), false).unwrap(),
+            0.0
+        );
+    }
+
+    #[test]
+    fn steiner_methods_are_checked_for_any_terminals() {
+        let s = snapshot(
+            false,
+            &["a", "b", "c"],
+            &[("a", "b", 1), ("b", "c", 1 << 54)],
+        );
+        let terminals: [&[&str]; 4] = [&[], &["a"], &["a", "a"], &["a", "c"]];
+        for terms in terminals {
+            assert!(matches!(
+                steiner_tree(&s, terms, Some("bad")),
+                Err(Error::InvalidArgument(_))
+            ));
+            for method in [None, Some("mehlhorn"), Some("kou")] {
+                let tree = steiner_tree(&s, terms, method).unwrap();
+                assert_eq!(
+                    tree.len(),
+                    if terms.len() == 2 && terms[0] != terms[1] {
+                        2
+                    } else {
+                        0
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mehlhorn_regions_and_bridge_paths_take_linear_work() {
+        // Terminals at both ends of a long path: rebuilding every node's chain to find its
+        // region took quadratic work.
+        let n = 100_001;
+        let names: Vec<String> = (0..n).map(|i| format!("{i:06}")).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let edges: Vec<(&str, &str, u64)> = refs.windows(2).map(|w| (w[0], w[1], 1)).collect();
+        let s = snapshot(false, &refs, &edges);
+        let tree = steiner_tree(&s, &[refs[0], refs[n - 1]], None).unwrap();
+        assert_eq!(tree.len(), n - 1);
+        // Terminals one heavy edge from the end of a chain out of `t`: every bridge's path
+        // shares the chain.
+        let k = 2_000;
+        let chain: Vec<String> = (0..k).map(|i| format!("c{i:04}")).collect();
+        let leaves: Vec<String> = (0..k).map(|i| format!("x{i:04}")).collect();
+        let mut nodes: Vec<&str> = vec!["t"];
+        nodes.extend(chain.iter().map(String::as_str));
+        nodes.extend(leaves.iter().map(String::as_str));
+        let mut edges: Vec<(&str, &str, u64)> =
+            nodes[..=k].windows(2).map(|w| (w[0], w[1], 1)).collect();
+        let hub = chain[k - 1].as_str();
+        edges.extend(leaves.iter().map(|x| (hub, x.as_str(), k as u64 + 1)));
+        let s = snapshot(false, &nodes, &edges);
+        let mut terminals = vec!["t"];
+        terminals.extend(leaves.iter().map(String::as_str));
+        let tree = steiner_tree(&s, &terminals, None).unwrap();
+        assert_eq!(tree.len(), 2 * k);
+        let weight: u64 = tree.iter().map(|e| e.2).sum();
+        assert_eq!(weight, k as u64 + k as u64 * (k as u64 + 1));
+    }
 }

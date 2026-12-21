@@ -8,7 +8,9 @@ use core::algorithms as alg;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyString};
 
-use super::{Out, ToPy, ids, one_or_many, opt_id, pair_refs, pairs, refs, snapshot_result};
+use super::{
+    Out, ToPy, dict_items, ids, one_or_many, opt_id, pair_refs, pairs, refs, snapshot_result,
+};
 use crate::{IntoPyResult, PySnapshot, check_id, extract_pair};
 
 macro_rules! plain {
@@ -102,7 +104,7 @@ macro_rules! optional_node {
 fn matching_pairs(obj: &Bound<'_, PyAny>) -> PyResult<Vec<(String, String)>> {
     if let Ok(d) = obj.cast::<PyDict>() {
         let mut seen = std::collections::BTreeSet::new();
-        for (k, v) in d.iter() {
+        for (k, v) in dict_items(d)? {
             let (a, b) = (check_id(&k, "u")?, check_id(&v, "v")?);
             seen.insert(if a <= b { (a, b) } else { (b, a) });
         }
@@ -350,7 +352,7 @@ fn numeric_assortativity_coefficient(
     values: &Bound<'_, PyDict>,
 ) -> PyResult<f64> {
     let mut map: HashMap<String, f64> = HashMap::new();
-    for (k, v) in values.iter() {
+    for (k, v) in dict_items(values)? {
         map.insert(check_id(&k, "node")?, v.extract::<f64>()?);
     }
     let g = snapshot.inner.clone();
@@ -367,7 +369,7 @@ fn attribute_assortativity_coefficient(
 ) -> PyResult<f64> {
     let categories = PyDict::new(py);
     let mut map: HashMap<String, usize> = HashMap::new();
-    for (k, v) in labels.iter() {
+    for (k, v) in dict_items(labels)? {
         let next = categories.len();
         let id = match categories.get_item(&v)? {
             Some(c) => c.extract::<usize>()?,
@@ -1006,7 +1008,7 @@ fn is_proper_coloring(
     coloring: &Bound<'_, PyDict>,
 ) -> PyResult<bool> {
     let mut items: Vec<(String, usize)> = Vec::new();
-    for (k, v) in coloring.iter() {
+    for (k, v) in dict_items(coloring)? {
         items.push((check_id(&k, "node")?, v.extract::<usize>()?));
     }
     let g = snapshot.inner.clone();
@@ -1225,7 +1227,8 @@ plain!(
 );
 
 /// ``(cost, [(u, v, flow)])`` of a minimum-cost flow meeting ``demand`` (negative = supply);
-/// weights are unit costs, ``capacity`` maps edges to capacities (default unbounded).
+/// weights are unit costs, ``capacity`` maps edges to capacities (default unbounded). A
+/// capacity key must name an edge (in either orientation if undirected).
 #[pyfunction]
 #[pyo3(signature = (snapshot, demand, capacity = None))]
 fn min_cost_flow<'py>(
@@ -1235,18 +1238,33 @@ fn min_cost_flow<'py>(
     capacity: Option<&Bound<'_, PyDict>>,
 ) -> Out<'py> {
     let mut need: Vec<(String, i128)> = Vec::new();
-    for (k, v) in demand.iter() {
+    for (k, v) in dict_items(demand)? {
         need.push((check_id(&k, "node")?, v.extract::<i128>()?));
     }
     let mut caps: HashMap<(String, String), u128> = HashMap::new();
+    let mut keys: Vec<(String, String)> = Vec::new();
     if let Some(c) = capacity {
-        for (k, v) in c.iter() {
-            caps.insert(extract_pair(&k)?, v.extract::<u128>()?);
+        for (k, v) in dict_items(c)? {
+            let key = extract_pair(&k)?;
+            caps.insert(key.clone(), v.extract::<u128>()?);
+            keys.push(key);
         }
     }
     let g = snapshot.inner.clone();
     let directed = g.is_directed();
     py.detach(move || {
+        // A key that names no edge would be ignored, leaving that capacity unbounded.
+        for (u, v) in &keys {
+            g.weight(u, v)?;
+            if !directed
+                && let Some(back) = caps.get(&(v.clone(), u.clone()))
+                && Some(back) != caps.get(&(u.clone(), v.clone()))
+            {
+                return Err(core::Error::InvalidArgument(format!(
+                    "conflicting capacities for edge ({u:?}, {v:?})"
+                )));
+            }
+        }
         let refs: Vec<(&str, i128)> = need.iter().map(|(a, d)| (a.as_str(), *d)).collect();
         let lookup = |u: &str, v: &str| {
             caps.get(&(u.to_owned(), v.to_owned()))

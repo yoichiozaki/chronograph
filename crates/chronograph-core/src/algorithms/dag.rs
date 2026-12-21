@@ -13,7 +13,10 @@ use super::{Edge, Path, new_snapshot, require_directed, to_ids};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
-/// One directed cycle among `alive` nodes (each of which has an alive successor).
+/// One directed cycle among `alive` nodes, as `[x, ..., x]` in arc order. Every alive node
+/// must have an alive predecessor, as every node Kahn's algorithm leaves does (its remaining
+/// in-degree counts them); successors need not be alive. Follows the smallest alive
+/// predecessor from the smallest alive node until a node repeats, then reverses.
 fn find_cycle_among(g: &Frozen, alive: &[bool]) -> Vec<usize> {
     let Some(start) = (0..g.n()).find(|&v| alive[v]) else {
         return Vec::new();
@@ -24,15 +27,15 @@ fn find_cycle_among(g: &Frozen, alive: &[bool]) -> Vec<usize> {
     while pos[v] == usize::MAX {
         pos[v] = walk.len();
         walk.push(v);
-        v = g
-            .out(v)
-            .iter()
-            .map(|&u| u as usize)
-            .find(|&u| alive[u])
-            .unwrap_or(v);
+        match g.inc(v).iter().map(|&u| u as usize).find(|&u| alive[u]) {
+            Some(u) => v = u,
+            None => return Vec::new(),
+        }
     }
+    // The walk runs against the arcs: walk[i + 1] -> walk[i].
     let mut cycle = walk[pos[v]..].to_vec();
-    cycle.push(v);
+    cycle.reverse();
+    cycle.push(cycle[0]);
     cycle
 }
 
@@ -334,29 +337,79 @@ pub fn lowest_common_ancestor(snapshot: &Snapshot, u: &str, v: &str) -> Result<O
     Ok(lca(&g, &ancestor_marks(&g, a), &ancestor_marks(&g, b)).map(|x| g.id(x)))
 }
 
-/// [`lowest_common_ancestor`] of each pair, `((u, v), lca)` for the pairs that have one.
+/// Entries of the ancestor marks [`all_pairs_lowest_common_ancestor`] may keep between pairs.
+const LCA_CACHE_ENTRIES: usize = 1 << 24;
+
+/// [`lowest_common_ancestor`] of each pair, `((u, v), lca)` for the pairs that have one, in
+/// order. `O(n + m)` per pair; a node with itself needs no search. Pairs sharing an endpoint
+/// reuse its ancestor marks, kept until their last use but at most `max(2, 2^24 / n)` at once
+/// (least recently used first out): rebuilding a mask costs no more than the pair's own walk,
+/// so the extra memory stays `O(n + 2^24)` whatever the number of pairs.
 pub fn all_pairs_lowest_common_ancestor(
     snapshot: &Snapshot,
     pairs: &[(&str, &str)],
 ) -> Result<Vec<(Edge, Arc<str>)>> {
     let g = snapshot.frozen();
     require_dag(&g)?;
-    let mut cache: std::collections::HashMap<usize, Vec<bool>> = Default::default();
-    let mut out = Vec::new();
-    for (u, v) in pairs {
-        let (a, b) = (g.index(u)?, g.index(v)?);
-        for x in [a, b] {
-            cache.entry(x).or_insert_with(|| ancestor_marks(&g, x));
+    let idx = pairs
+        .iter()
+        .map(|(u, v)| Ok((g.index(u)?, g.index(v)?)))
+        .collect::<Result<Vec<(usize, usize)>>>()?;
+    let capacity = (LCA_CACHE_ENTRIES / g.n().max(1)).max(2);
+    let (found, _) = lca_pairs(&g, &idx, capacity);
+    Ok(idx
+        .iter()
+        .zip(found)
+        .filter_map(|(&(a, b), c)| c.map(|c| ((g.id(a), g.id(b)), g.id(c))))
+        .collect())
+}
+
+/// The lowest common ancestor of each pair, with at most `capacity >= 2` ancestor marks alive
+/// at once, each dropped after its last use or when it is the least recently used one; also
+/// the most marks that were alive at once.
+fn lca_pairs(g: &Frozen, pairs: &[(usize, usize)], capacity: usize) -> (Vec<Option<usize>>, usize) {
+    let mut last = std::collections::HashMap::new();
+    for (i, &(a, b)) in pairs.iter().enumerate() {
+        last.insert(a, i);
+        last.insert(b, i);
+    }
+    // node -> (its marks, the last pair that used them)
+    let mut cache: std::collections::HashMap<usize, (Vec<bool>, usize)> = Default::default();
+    let mut peak = 0;
+    let mut out = Vec::with_capacity(pairs.len());
+    for (i, &(a, b)) in pairs.iter().enumerate() {
+        if a == b {
+            out.push(Some(a));
+        } else {
+            for x in [a, b] {
+                if let Some(entry) = cache.get_mut(&x) {
+                    entry.1 = i;
+                    continue;
+                }
+                if cache.len() >= capacity
+                    && let Some(old) = cache.iter().map(|(&k, e)| (e.1, k)).min()
+                {
+                    cache.remove(&old.1);
+                }
+                cache.insert(x, (ancestor_marks(g, x), i));
+            }
+            peak = peak.max(cache.len());
+            out.push(lca(g, &cache[&a].0, &cache[&b].0));
         }
-        if let Some(c) = lca(&g, &cache[&a], &cache[&b]) {
-            out.push(((g.id(a), g.id(b)), g.id(c)));
+        for x in [a, b] {
+            if last[&x] == i {
+                cache.remove(&x);
+            }
         }
     }
-    Ok(out)
+    (out, peak)
 }
 
 /// Moral graph of the ancestral set `keep`: arcs as undirected edges plus edges between the
-/// parents of every node, as adjacency lists over all node indexes.
+/// parents of every node, as adjacency lists. The parents of a node with several of them are
+/// joined through one extra vertex of their own (indexes from `g.n()` on), never blocked,
+/// instead of a clique: reachability between graph nodes is the same, and the lists hold
+/// `O(n + m)` entries rather than a quadratic number.
 fn moral_ancestral(g: &Frozen, keep: &[bool]) -> Vec<Vec<usize>> {
     let n = g.n();
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
@@ -374,11 +427,12 @@ fn moral_ancestral(g: &Frozen, keep: &[bool]) -> Vec<Vec<usize>> {
             adj[p].push(v);
             adj[v].push(p);
         }
-        for (i, &p) in parents.iter().enumerate() {
-            for &q in &parents[i + 1..] {
-                adj[p].push(q);
-                adj[q].push(p);
+        if parents.len() >= 2 {
+            let family = adj.len();
+            for &p in &parents {
+                adj[p].push(family);
             }
+            adj.push(parents);
         }
     }
     for list in &mut adj {
@@ -389,28 +443,31 @@ fn moral_ancestral(g: &Frozen, keep: &[bool]) -> Vec<Vec<usize>> {
 }
 
 /// Nodes reachable in `adj` from `from`, not expanding nodes of `stop` (which are reached and
-/// included), restricted to `keep`.
+/// included), restricted to `keep`; the extra vertices of [`moral_ancestral`] are kept and never
+/// stop.
 fn closure(adj: &[Vec<usize>], from: &[usize], stop: &[bool], keep: &[bool]) -> Vec<bool> {
+    let n = keep.len();
     let mut seen = vec![false; adj.len()];
     let mut stack: Vec<usize> = from.to_vec();
     for &x in from {
         seen[x] = true;
     }
-    let mut start = vec![false; adj.len()];
+    let mut start = vec![false; n];
     for &x in from {
         start[x] = true;
     }
     while let Some(x) = stack.pop() {
-        if stop[x] && !start[x] {
+        if x < n && stop[x] && !start[x] {
             continue;
         }
         for &y in &adj[x] {
-            if keep[y] && !seen[y] {
+            if (y >= n || keep[y]) && !seen[y] {
                 seen[y] = true;
                 stack.push(y);
             }
         }
     }
+    seen.truncate(n);
     seen
 }
 
@@ -582,4 +639,191 @@ pub fn is_minimal_d_separator(
     }
     let y_closure = closure(&adj, &s.y, &s.z, &keep);
     Ok((0..n).all(|v| !s.z[v] || inc[v] || (x_closure[v] && y_closure[v])))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::super::rng::Rng;
+    use super::*;
+    use crate::graph::Graph;
+
+    fn snapshot(nodes: &[&str], edges: &[(&str, &str)]) -> Snapshot {
+        let mut names: BTreeSet<&str> = nodes.iter().copied().collect();
+        for &(u, v) in edges {
+            names.extend([u, v]);
+        }
+        let mut g = Graph::directed();
+        g.add_nodes(names).unwrap();
+        g.add_edges(edges.iter().map(|&(u, v)| (u, v, 1))).unwrap();
+        g.commit("test")
+    }
+
+    /// The cycle each DAG function reports, which must be closed and use only real arcs.
+    fn check_cycles(s: &Snapshot) -> Vec<Vec<String>> {
+        let results = [
+            topological_generations(s).map(|_| ()),
+            dag_longest_path(s, true).map(|_| ()),
+            transitive_reduction(s).map(|_| ()),
+            all_topological_sorts(s, Some(1)).map(|_| ()),
+        ];
+        results
+            .into_iter()
+            .map(|r| match r {
+                Err(Error::NotAcyclic { cycle }) => {
+                    assert!(cycle.len() >= 2 && cycle[0] == cycle[cycle.len() - 1]);
+                    for e in cycle.windows(2) {
+                        assert!(s.has_edge(&e[0], &e[1]), "{cycle:?}");
+                    }
+                    cycle
+                }
+                other => panic!("expected NotAcyclic, got {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn moral_graphs_join_co_parents_in_linear_space() {
+        // The former moral graph, with a clique on every set of co-parents.
+        fn cliques(g: &Frozen, keep: &[bool]) -> Vec<Vec<usize>> {
+            let n = g.n();
+            let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+            for v in (0..n).filter(|&v| keep[v]) {
+                let parents: Vec<usize> = g
+                    .inc(v)
+                    .iter()
+                    .map(|&p| p as usize)
+                    .filter(|&p| keep[p] && p != v)
+                    .collect();
+                for &p in &parents {
+                    adj[p].push(v);
+                    adj[v].push(p);
+                }
+                for (i, &p) in parents.iter().enumerate() {
+                    for &q in &parents[i + 1..] {
+                        adj[p].push(q);
+                        adj[q].push(p);
+                    }
+                }
+            }
+            adj
+        }
+        let mut rng = Rng::new(111);
+        for _ in 0..300 {
+            let n = 1 + rng.below(8) as usize;
+            let names: Vec<String> = (0..n).map(|i| format!("v{i}")).collect();
+            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+            let mut edges = Vec::new();
+            for u in 0..n {
+                for v in u + 1..n {
+                    if rng.below(3) == 0 {
+                        edges.push((refs[u], refs[v]));
+                    }
+                }
+            }
+            let s = snapshot(&refs, &edges);
+            let g = s.frozen();
+            let keep: Vec<bool> = (0..n).map(|_| rng.below(4) != 0).collect();
+            let stop: Vec<bool> = (0..n).map(|_| rng.below(3) == 0).collect();
+            let from: Vec<usize> = (0..n).filter(|&v| keep[v] && rng.below(3) == 0).collect();
+            assert_eq!(
+                closure(&moral_ancestral(&g, &keep), &from, &stop, &keep),
+                closure(&cliques(&g, &keep), &from, &stop, &keep)
+            );
+        }
+        // One child with k parents: about 4k adjacency entries instead of k^2.
+        let k = 2000;
+        let names: Vec<String> = (0..k).map(|i| format!("p{i:04}")).collect();
+        let edges: Vec<(&str, &str)> = names.iter().map(|p| (p.as_str(), "z")).collect();
+        let s = snapshot(&[], &edges);
+        let g = s.frozen();
+        let adj = moral_ancestral(&g, &vec![true; g.n()]);
+        assert!(adj.iter().map(Vec::len).sum::<usize>() <= 4 * k);
+        assert!(!is_d_separator(&s, &["p0000"], &["p0001"], &["z"]).unwrap());
+        assert!(is_d_separator(&s, &["p0000"], &["p0001"], &[]).unwrap());
+    }
+
+    #[test]
+    fn reported_cycles_use_real_arcs() {
+        // The cycle feeds a smaller sink and a smaller source with a chain into it.
+        let s = snapshot(&[], &[("b", "c"), ("c", "b"), ("b", "a")]);
+        for cycle in check_cycles(&s) {
+            assert_eq!(cycle, ["c", "b", "c"]);
+        }
+        let s = snapshot(
+            &[],
+            &[("0", "x"), ("x", "y"), ("y", "x"), ("y", "1"), ("1", "2")],
+        );
+        check_cycles(&s);
+        let s = snapshot(&[], &[("a", "a")]);
+        for cycle in check_cycles(&s) {
+            assert_eq!(cycle, ["a", "a"]);
+        }
+        let mut rng = Rng::new(110);
+        let mut cyclic = 0;
+        for _ in 0..300 {
+            let n = 1 + rng.below(7) as usize;
+            let names: Vec<String> = (0..n).map(|i| format!("v{i}")).collect();
+            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+            let mut edges = Vec::new();
+            for u in 0..n {
+                for v in 0..n {
+                    if rng.below(6) == 0 {
+                        edges.push((refs[u], refs[v]));
+                    }
+                }
+            }
+            let s = snapshot(&refs, &edges);
+            if !is_directed_acyclic_graph(&s) {
+                cyclic += 1;
+                check_cycles(&s);
+            }
+        }
+        assert!(cyclic > 50);
+    }
+
+    #[test]
+    fn lca_marks_are_released_and_bounded() {
+        // A chain 0 -> 1 -> ... and isolated nodes.
+        let names: Vec<String> = (0..40).map(|i| format!("{i:02}")).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let chain: Vec<(&str, &str)> = refs[..20].windows(2).map(|w| (w[0], w[1])).collect();
+        let s = snapshot(&refs, &chain);
+        let g = s.frozen();
+        let single = |a: usize, b: usize| {
+            lowest_common_ancestor(&s, refs[a], refs[b])
+                .unwrap()
+                .map(|x| g.index(&x).unwrap())
+        };
+        // Identities need no marks; disjoint pairs keep only their own.
+        let same: Vec<(usize, usize)> = (0..40).map(|v| (v, v)).collect();
+        let (found, peak) = lca_pairs(&g, &same, 1000);
+        assert_eq!(peak, 0);
+        assert_eq!(found, (0..40).map(Some).collect::<Vec<_>>());
+        let disjoint: Vec<(usize, usize)> = (0..20).map(|i| (2 * i, 2 * i + 1)).collect();
+        let (found, peak) = lca_pairs(&g, &disjoint, 1000);
+        assert_eq!(peak, 2);
+        let want: Vec<Option<usize>> = disjoint.iter().map(|&(a, b)| single(a, b)).collect();
+        assert_eq!(found, want);
+        // Shared endpoints in any order, with as few marks as allowed.
+        let mut rng = Rng::new(252);
+        let pairs: Vec<(usize, usize)> = (0..300)
+            .map(|_| (rng.below(40) as usize, rng.below(40) as usize))
+            .collect();
+        let want: Vec<Option<usize>> = pairs.iter().map(|&(a, b)| single(a, b)).collect();
+        for capacity in [2, 3, 7, 1000] {
+            let (found, peak) = lca_pairs(&g, &pairs, capacity);
+            assert_eq!(found, want, "capacity {capacity}");
+            assert!(peak <= capacity.max(2), "{peak} > {capacity}");
+        }
+        let ids: Vec<(&str, &str)> = pairs.iter().map(|&(a, b)| (refs[a], refs[b])).collect();
+        let all = all_pairs_lowest_common_ancestor(&s, &ids).unwrap();
+        let expected: Vec<(Edge, Arc<str>)> = pairs
+            .iter()
+            .zip(&want)
+            .filter_map(|(&(a, b), c)| c.map(|c| ((g.id(a), g.id(b)), g.id(c))))
+            .collect();
+        assert_eq!(all, expected);
+    }
 }

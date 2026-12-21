@@ -509,3 +509,274 @@ fn negative_undirected_edges_and_self_loops_are_negative_cycles() {
     );
     assert!(!negative_edge_cycle(&e, "cost").unwrap());
 }
+
+/// A directed graph with the given extra nodes and `(u, v, cost)` arcs (integer weight 1).
+fn costed(nodes: &[&str], arcs: &[(&str, &str, f64)]) -> Snapshot {
+    let mut g = Graph::directed();
+    let mut names: Vec<&str> = nodes.to_vec();
+    names.extend(arcs.iter().flat_map(|&(u, v, _)| [u, v]));
+    names.sort_unstable();
+    names.dedup();
+    g.add_nodes(names).unwrap();
+    for &(u, v, c) in arcs {
+        g.add_edge(u, v, 1).unwrap();
+        g.set_edge_attr(u, v, "cost", c).unwrap();
+    }
+    g.commit("costs")
+}
+
+fn ids(path: &[&str]) -> Vec<Arc<str>> {
+    path.iter().map(|&x| Arc::from(x)).collect()
+}
+
+#[test]
+fn bellman_ford_detects_negative_cycles_that_float_sums_lose() {
+    // A self-loop of -1e308 saturates float sums at -inf; -1 next to -2**54 rounds away; so do
+    // longer cycles at any magnitude, including those beyond 128-bit fixed point.
+    let tiny = 2f64.powi(-1000);
+    type Case<'a> = (&'a [&'a str], Vec<(&'a str, &'a str, f64)>, &'a [&'a str]);
+    let cases: [Case; 7] = [
+        (&[], vec![("a", "a", -1e308)], &["a", "a"]),
+        (&["b", "c"], vec![("a", "a", -1e308)], &["a", "a"]),
+        (
+            &[],
+            vec![("a", "b", -(2f64.powi(54))), ("b", "b", -1.0)],
+            &["b", "b"],
+        ),
+        (
+            &[],
+            vec![
+                ("a", "b", -(2f64.powi(54))),
+                ("b", "c", -1.0),
+                ("c", "b", 0.0),
+            ],
+            &["b", "c", "b"],
+        ),
+        (
+            &[],
+            vec![
+                ("a", "b", -(2f64.powi(100))),
+                ("b", "c", -(2f64.powi(-30))),
+                ("c", "b", 0.0),
+            ],
+            &["b", "c", "b"],
+        ),
+        (
+            &[],
+            vec![
+                ("a", "b", -(2f64.powi(1000))),
+                ("b", "c", -tiny),
+                ("c", "b", 0.0),
+            ],
+            &["b", "c", "b"],
+        ),
+        // Zero only up to rounding: 0.1 + 0.2 - fl(0.1 + 0.2) is -2**-55 exactly.
+        (
+            &[],
+            vec![("a", "b", 0.1), ("b", "c", 0.2), ("c", "a", -(0.1 + 0.2))],
+            &["a", "b", "c", "a"],
+        ),
+    ];
+    for (nodes, arcs, cycle) in &cases {
+        let s = costed(nodes, arcs);
+        assert!(negative_edge_cycle(&s, "cost").unwrap(), "{arcs:?}");
+        assert_eq!(
+            find_negative_cycle(&s, "a", "cost").unwrap(),
+            Some(ids(cycle))
+        );
+        let err = single_source_bellman_ford_path_length(&s, "a", "cost").unwrap_err();
+        assert_eq!(
+            err,
+            Error::NegativeCycle(cycle.iter().map(|x| x.to_string()).collect())
+        );
+        assert!(matches!(johnson(&s, "cost"), Err(Error::NegativeCycle(_))));
+    }
+    // Unreachable from an isolated source.
+    let s = costed(&["b", "c"], &[("a", "a", -1e308)]);
+    assert_eq!(find_negative_cycle(&s, "b", "cost").unwrap(), None);
+    assert_eq!(
+        single_source_bellman_ford_path_length(&s, "b", "cost").unwrap(),
+        [(Arc::from("b"), 0.0)].into_iter().collect()
+    );
+    // Positive only up to rounding: 0.1 + 0.2 - 0.3 is 2**-55 exactly, not a negative cycle.
+    let s = costed(&[], &[("a", "b", 0.1), ("b", "c", 0.2), ("c", "a", -0.3)]);
+    assert!(!negative_edge_cycle(&s, "cost").unwrap());
+    assert_eq!(
+        bellman_ford_path_length(&s, "a", "c", "cost").unwrap(),
+        Some(0.1 + 0.2)
+    );
+    // Exactly zero after a huge prefix: no cycle, and float sums along the tree.
+    let big = 2f64.powi(1000);
+    let s = costed(&[], &[("a", "b", big), ("b", "c", tiny), ("c", "b", -tiny)]);
+    assert!(!negative_edge_cycle(&s, "cost").unwrap());
+    assert_eq!(
+        bellman_ford_path(&s, "a", "c", "cost").unwrap(),
+        Some(ids(&["a", "b", "c"]))
+    );
+    assert_eq!(
+        bellman_ford_path_length(&s, "a", "c", "cost").unwrap(),
+        Some(big)
+    );
+}
+
+#[test]
+fn bellman_ford_reports_unrepresentable_distances() {
+    // No cycle, but the cheapest cost to c is -2e308.
+    let s = costed(&[], &[("a", "b", -1e308), ("b", "c", -1e308)]);
+    assert!(!negative_edge_cycle(&s, "cost").unwrap());
+    assert_eq!(
+        bellman_ford_path(&s, "a", "c", "cost").unwrap(),
+        Some(ids(&["a", "b", "c"]))
+    );
+    assert_eq!(
+        bellman_ford_path_length(&s, "a", "b", "cost").unwrap(),
+        Some(-1e308)
+    );
+    for err in [
+        bellman_ford_path_length(&s, "a", "c", "cost").unwrap_err(),
+        single_source_bellman_ford(&s, "a", "cost").unwrap_err(),
+        all_pairs_bellman_ford_path_length(&s, "cost").unwrap_err(),
+    ] {
+        assert_eq!(err, Error::Overflow("distance"));
+    }
+}
+
+#[test]
+fn finite_costs_whose_sum_overflows_keep_their_route() {
+    let chain = [("a", "b", 1e308), ("b", "c", 1e308)];
+    let s = costed(&[], &chain);
+    let route = Some(ids(&["a", "b", "c"]));
+    assert_eq!(dijkstra_path(&s, "a", "c", "cost").unwrap(), route);
+    assert_eq!(bellman_ford_path(&s, "a", "c", "cost").unwrap(), route);
+    for err in [
+        dijkstra_path_length(&s, "a", "c", "cost").unwrap_err(),
+        bellman_ford_path_length(&s, "a", "c", "cost").unwrap_err(),
+        single_source_dijkstra_path_length(&s, "a", "cost", None).unwrap_err(),
+        single_source_dijkstra(&s, "a", "cost", Some(f64::INFINITY)).unwrap_err(),
+        multi_source_dijkstra_path_length(&s, &["a"], "cost", None).unwrap_err(),
+        all_pairs_dijkstra_path_length(&s, "cost", None).unwrap_err(),
+    ] {
+        assert_eq!(err, Error::Overflow("distance"));
+    }
+    assert_eq!(
+        dijkstra_path_length(&s, "a", "b", "cost").unwrap(),
+        Some(1e308)
+    );
+    // A finite cutoff excludes the unrepresentable cost.
+    assert_eq!(
+        single_source_dijkstra_path_length(&s, "a", "cost", Some(1e308)).unwrap(),
+        [(Arc::from("a"), 0.0), (Arc::from("b"), 1e308)]
+            .into_iter()
+            .collect()
+    );
+    // A cheaper representable route wins; only an explicit barrier leaves no route.
+    let s = costed(&[], &[chain[0], chain[1], ("a", "c", 5.0)]);
+    assert_eq!(
+        dijkstra_path(&s, "a", "c", "cost").unwrap(),
+        Some(ids(&["a", "c"]))
+    );
+    assert_eq!(
+        dijkstra_path_length(&s, "a", "c", "cost").unwrap(),
+        Some(5.0)
+    );
+    assert_eq!(
+        bellman_ford_path_length(&s, "a", "c", "cost").unwrap(),
+        Some(5.0)
+    );
+    let s = costed(&[], &[chain[0], ("b", "c", f64::INFINITY)]);
+    assert_eq!(dijkstra_path(&s, "a", "c", "cost").unwrap(), None);
+    assert_eq!(dijkstra_path_length(&s, "a", "c", "cost").unwrap(), None);
+    assert_eq!(bellman_ford_path(&s, "a", "c", "cost").unwrap(), None);
+}
+
+#[test]
+fn johnson_keeps_cost_differences_that_reweighting_rounds_away() {
+    // The potential -2**54 of t lifts s -> t to 2**54 + 2 and s -> a -> t to 2**54 + 1,
+    // which round to the same float.
+    let big = 2f64.powi(54);
+    for x in [false, true] {
+        let mut arcs = vec![("s", "t", 2.0), ("s", "a", 1.0), ("a", "t", 0.0)];
+        if x {
+            arcs.push(("x", "t", -big));
+        }
+        let s = costed(&[], &arcs);
+        assert_eq!(
+            johnson(&s, "cost").unwrap()["s"]["t"],
+            ids(&["s", "a", "t"])
+        );
+        assert_eq!(
+            bellman_ford_path(&s, "s", "t", "cost").unwrap(),
+            Some(ids(&["s", "a", "t"]))
+        );
+    }
+    // Random DAGs mixing costs of magnitude 2**54 with small ones: every path Johnson returns
+    // has exactly the minimum cost, computed exactly in integers.
+    let mut rng = Rng::new(24);
+    for _ in 0..300 {
+        let n = 2 + rng.below(6) as usize;
+        let mut cost = vec![vec![None; n]; n];
+        let mut arcs = Vec::new();
+        let names: Vec<String> = (0..n).map(name).collect();
+        for u in 0..n {
+            for v in u + 1..n {
+                if rng.below(2) == 0 {
+                    let c: i64 = match rng.below(4) {
+                        0 => -(1 << 54),
+                        1 => 1 << 54,
+                        _ => rng.below(4) as i64 - 1,
+                    };
+                    cost[u][v] = Some(i128::from(c));
+                    arcs.push((names[u].as_str(), names[v].as_str(), c as f64));
+                }
+            }
+        }
+        let snapshot = costed(&names.iter().map(String::as_str).collect::<Vec<_>>(), &arcs);
+        let paths = johnson(&snapshot, "cost").unwrap();
+        for s in 0..n {
+            // Index order is a topological order.
+            let mut best: Vec<Option<i128>> = vec![None; n];
+            best[s] = Some(0);
+            for u in s..n {
+                let Some(d) = best[u] else { continue };
+                for v in u + 1..n {
+                    if let Some(c) = cost[u][v]
+                        && best[v].is_none_or(|b| d + c < b)
+                    {
+                        best[v] = Some(d + c);
+                    }
+                }
+            }
+            let from = &paths[names[s].as_str()];
+            assert_eq!(from.len(), best.iter().flatten().count());
+            for (t, path) in from {
+                let walk: Vec<usize> = path.iter().map(|x| x[1..].parse().unwrap()).collect();
+                let total: i128 = walk.windows(2).map(|w| cost[w[0]][w[1]].unwrap()).sum();
+                let t: usize = t[1..].parse().unwrap();
+                assert_eq!(Some(total), best[t], "{path:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn spanning_edges_tie_equal_costs_whatever_the_sign_of_zero() {
+    for (zero, other) in [(0.0, -0.0), (-0.0, 0.0)] {
+        for order in [["a", "b", "c"], ["c", "b", "a"]] {
+            let mut g = Graph::undirected();
+            g.add_nodes(order).unwrap();
+            for (u, v, c) in [("b", "c", other), ("a", "c", zero), ("a", "b", zero)] {
+                g.add_edge(u, v, 1).unwrap();
+                g.set_edge_attr(u, v, "cost", c).unwrap();
+            }
+            let s = g.commit("zeros");
+            for forest in [
+                minimum_spanning_edges(&s, "cost").unwrap(),
+                maximum_spanning_edges(&s, "cost").unwrap(),
+            ] {
+                let pairs: Vec<(&str, &str)> =
+                    forest.iter().map(|(u, v, _)| (&**u, &**v)).collect();
+                assert_eq!(pairs, [("a", "b"), ("a", "c")]);
+            }
+        }
+    }
+}

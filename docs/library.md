@@ -95,7 +95,7 @@ Notation below: `n` nodes, `m` edges, `k` the size of a chosen subset, `Δ` the 
 | `astar_path`, `astar_path_length` | A* with a Python heuristic (called with the GIL) | `O(m + n log n)` heuristic calls |
 | `all_pairs_shortest_path`, `all_pairs_shortest_path_length` | One search per source | `O(n (m + n log n))` |
 | `floyd_warshall` | Floyd–Warshall | `O(n^3)` |
-| `all_shortest_paths` | All equal-cost paths from the predecessor DAG | output-sensitive |
+| `all_shortest_paths` | All equal-cost simple paths, backwards through the tight predecessor arcs (zero-cost arcs can make them cyclic); a predecessor is taken only if the source stays reachable without revisiting the path, as a reachability search kept while it stays valid shows | one shortest-path search plus at most `O(n + m)` per node of each path |
 | `k_shortest_paths` | Yen's algorithm (loopless) | `O(k n (m + n log n))` |
 | `voronoi_cells` | Multi-source Dijkstra, ties to the smaller center | `O(m + n log n)` |
 | `path_weight` | Total weight of a given path | `O(len · log Δ)` |
@@ -108,16 +108,20 @@ costs its integer weight), so costs may be fractional or negative. Costs are `in
 attributes (`+inf` makes an edge impassable; `NaN`, `-inf` and other values raise
 `InvalidValueError`), results are floats summed along each path, and ties are broken by ID. A
 negative undirected edge is a negative cycle, as in NetworkX; a cycle of negative total cost
-raises `NegativeCycleError` (with `.cycle`) where shortest paths become undefined.
+raises `NegativeCycleError` (with `.cycle`) where shortest paths become undefined. Bellman–Ford
+compares path costs exactly, so a reachable cycle is negative exactly when its costs add up to
+less than zero, even where float sums would round the difference away (NetworkX's float
+comparisons miss such cycles). A cost whose float sum leaves the `float` range raises
+`LimitExceededError` where it is reported; the path functions still return such a path.
 
 | Function | Method | Cost |
 |---|---|---|
 | `dijkstra_path`, `dijkstra_path_length`, `single_source_dijkstra`, `single_source_dijkstra_path_length`, `multi_source_dijkstra_path_length` | Dijkstra on nonnegative costs (a negative one raises `InvalidValueError`), with `cutoff` | `O(m + n log n)` |
 | `all_pairs_dijkstra_path_length` | Dijkstra from every node | `O(n (m + n log n))` |
-| `bellman_ford_path`, `bellman_ford_path_length`, `single_source_bellman_ford`, `single_source_bellman_ford_path_length` | Bellman–Ford in rounds over the improved nodes; after round `n` the predecessor graph yields the negative cycle | `O(n m)` worst case |
+| `bellman_ford_path`, `bellman_ford_path_length`, `single_source_bellman_ford`, `single_source_bellman_ford_path_length` | Bellman–Ford in rounds over the improved nodes on exact costs; after round `n` the predecessor graph yields the negative cycle | `O(n m)` worst case |
 | `all_pairs_bellman_ford_path_length` | Bellman–Ford from every node | `O(n² m)` worst case |
 | `negative_edge_cycle`, `find_negative_cycle` | Bellman–Ford from every node at once, or from `source`; the cycle starts at its smallest ID | `O(n m)` worst case |
-| `johnson` | Johnson: Bellman–Ford potentials, then Dijkstra on reweighted costs | `O(n m + n (m + n log n))` |
+| `johnson` | Johnson: Bellman–Ford potentials, then Dijkstra on the reweighted costs, all in exact arithmetic | `O(n m + n (m + n log n))` |
 | `minimum_spanning_edges`, `maximum_spanning_edges` | Kruskal on the costs, ties by `(u, v)` | `O(m log m)` |
 
 ```python
@@ -149,9 +153,10 @@ contacts work both ways, and edges without `time` have none. A **temporal path**
 time order, each departing no earlier than the previous one arrives (zero-duration contacts may
 chain at one instant), within `[start, end]`: departures at or after `start`, arrivals at or
 before `end`. Times stay exact `int`s when every time, duration and bound is an `int` (64-bit),
-and become `float`s otherwise. The path algorithms are the one-pass methods of Wu et al.,
-"Path Problems in Temporal Graphs" (PVLDB 2014), verified against brute-force enumeration of
-journeys.
+and become `float`s otherwise; an arrival, elapsed time or total duration beyond that range
+(including float overflow to infinity) raises `LimitExceededError`. The path algorithms are the
+one-pass methods of Wu et al., "Path Problems in Temporal Graphs" (PVLDB 2014), verified against
+brute-force enumeration of journeys.
 
 | Function | Method | Cost |
 |---|---|---|
@@ -161,7 +166,9 @@ journeys.
 | `shortest_temporal_distances` | Smallest total duration, or with `hops=True` fewest contacts; non-dominated `(arrival, distance)` pairs | `O(n + c log c + c d)` |
 | `time_window` | The graph of the contacts with `start <= time < end` (a new lineage) | `O(n + m)` |
 
-`d` is the number of non-dominated pairs kept per node (at most the contacts reaching it).
+`d` is the number of non-dominated pairs kept per node (at most the contacts reaching it). Within
+one instant, a contact is revisited only when an instantaneous contact improves the node it
+leaves (enters, for latest departures), so a chain of same-instant contacts costs linear work.
 
 ```python
 flights = cg.Graph(directed=True)                       # minutes since midnight
@@ -184,7 +191,7 @@ assert morning.edge_attr("HND", "ITM", "time") == [480]
 
 | Function | Method | Cost |
 |---|---|---|
-| `eccentricity`, `diameter`, `radius`, `center`, `periphery` | Takes–Kosters bounding on undirected graphs (exact), all-pairs otherwise | `O(n (m + n log n))` worst case, usually far fewer searches |
+| `eccentricity`, `diameter`, `radius`, `center`, `periphery` | Takes–Kosters bounding on undirected graphs (exact), all-pairs otherwise; the eccentricity of one given node takes one search from it and needs only that node to reach every other | `O(n (m + n log n))` worst case, usually far fewer searches; `O(m + n log n)` for one node |
 | `barycenter`, `average_shortest_path_length`, `wiener_index` | All pairs | `O(n (m + n log n))` |
 | `efficiency`, `global_efficiency`, `local_efficiency` | Inverse distances (hops) | `O(n m)`, local: `O(Σ d(v) m)` |
 | `neighborhood_function`, `effective_diameter` | Exact BFS from every node, or HyperANF (HyperLogLog counters, seeded) | exact `O(n m)`; HyperANF `O(2^log2m · m · diameter)` |
@@ -208,7 +215,7 @@ assert morning.edge_attr("HND", "ITM", "time") == [480]
 |---|---|---|
 | `degree_centrality`, `in_degree_centrality`, `out_degree_centrality` | Degree / `(n - 1)` | `O(n)` |
 | `closeness_centrality`, `harmonic_centrality` | Wasserman–Faust closeness (incoming distances, as NetworkX), harmonic sums | `O(n (m + n log n))` |
-| `betweenness_centrality`, `edge_betweenness_centrality`, `betweenness_centrality_subset` | Brandes, sources in parallel; `k` + `seed` samples sources (Brandes–Pich) with NetworkX 3.5+ rescaling | `O(n m + n^2 log n)` |
+| `betweenness_centrality`, `edge_betweenness_centrality`, `betweenness_centrality_subset` | Brandes, sources in parallel; `k` + `seed` samples sources (Brandes–Pich) with NetworkX 3.5+ rescaling. Every equal-cost path counts, including those along zero-weight edges between equally distant nodes; only inside a cycle of such edges (every zero-weight undirected edge is one), where counting simple paths is #P-hard, an edge counts just from the endpoint the search settles first | `O(n m + n^2 log n)` |
 | `eigenvector_centrality`, `katz_centrality`, `hits` | Power iteration as NetworkX's pure-Python versions; `ConvergenceError` past `max_iter` | `O(iterations · m)` |
 | `pagerank` | LDBC Graphalytics PageRank (returns `PageRankResult`) | `O(iterations · m)` |
 | `personalized_pagerank` | NetworkX's `pagerank` (personalization, `nstart`, dangling vectors, weights), same iteration order | `O(iterations · m)` |
@@ -233,7 +240,7 @@ assert morning.edge_attr("HND", "ITM", "time") == [480]
 | `topological_sort`, `lexicographical_topological_sort`, `is_directed_acyclic_graph`, `topological_generations`, `all_topological_sorts` | Kahn's algorithm (lexicographically smallest order; `NotAcyclicError` with a cycle) | `O(n + m)`; all sorts output-sensitive with `limit` |
 | `dag_longest_path`, `dag_longest_path_length` | Dynamic programming in topological order | `O(n + m)` |
 | `transitive_closure`, `transitive_reduction` | Reachability per node (new snapshots) | `O(n m)` |
-| `lowest_common_ancestor`, `all_pairs_lowest_common_ancestor` | Ancestor sets | `O(n + m)` per pair |
+| `lowest_common_ancestor`, `all_pairs_lowest_common_ancestor` | Ancestor sets; a batch keeps an endpoint's set until its last use, at most `max(2, 2^24 / n)` sets at once (least recently used out) | `O(n + m)` per pair, `O(n + 2^24)` extra memory |
 | `is_d_separator`, `is_minimal_d_separator`, `find_minimal_d_separator` | Moralized ancestral graph | `O(n + m)` |
 | `markov_blanket` | Parents, children and the children's other parents | `O(Σ d(child))` |
 | `dominator_tree` | Cooper–Harvey–Kennedy (versioned API) | `O(n m)` worst case |
@@ -246,7 +253,7 @@ assert morning.edge_attr("HND", "ITM", "time") == [480]
 | `simple_cycles` | Johnson's algorithm (directed), with `length_bound` and `limit` | output-sensitive |
 | `cycle_basis`, `minimum_cycle_basis` | Paton (exact NetworkX port); de Pina with the lifted-graph search | `O(n m)`; `O(m^2 n)` |
 | `is_eulerian`, `is_semieulerian`, `has_eulerian_path`, `eulerian_circuit`, `eulerian_path` | Hierholzer | `O(n + m)` |
-| `all_simple_paths`, `is_simple_path` | Iterative DFS with `cutoff` (NetworkX ≥ 3.4 semantics) | output-sensitive |
+| `all_simple_paths`, `is_simple_path` | Iterative DFS with `cutoff` (NetworkX ≥ 3.4 semantics), continuing only through neighbors from which a target off the path is within the remaining edges, as a reachability search kept while it stays valid shows | at most `O(n + m)` per node of each path |
 | `hamiltonian_path`, `hamiltonian_cycle` | Exact dynamic programming over subsets; at most 22 nodes | `O(2^n n)` word operations |
 | `feedback_arc_set` | Eades–Lin–Smyth ordering, or exact (minimum) by subset DP per strongly connected component of at most 20 nodes | `O(n + m)` per pass; exact `O(2^k k^2)` |
 | `traveling_salesman_problem` | Tour over chosen nodes on the metric closure, expanded into paths; `method`: `christofides`, `greedy`, `two_opt` (2-opt + relocation, `O(1)` move pricing), `simulated_annealing`, `threshold_accepting` (seeded), `exact` (Held–Karp, ≤ 16 nodes) | closure `O(k (m + n log n))` + method |
@@ -259,7 +266,7 @@ assert morning.edge_attr("HND", "ITM", "time") == [480]
 |---|---|---|
 | `minimum_spanning_forest`, `maximum_spanning_forest` | Kruskal (unique by ID tie-breaking) | `O(m log m)` |
 | `is_tree`, `is_forest`, `is_arborescence`, `is_branching` | Counts and reachability | `O(n + m)` |
-| `number_of_spanning_trees` | Matrix-tree theorem: exact Bareiss determinant, float fallback for weights | `O(n^3)` |
+| `number_of_spanning_trees` | Matrix-tree theorem: exactly 0 without a spanning tree (arborescence), else the exact Bareiss determinant in 128-bit integers, weighted or not, with a float estimate when that overflows (`LimitExceededError` beyond the float range) | `O(n^3)` |
 | `minimum_spanning_arborescence`, `maximum_spanning_arborescence`, `maximum_branching` | Chu–Liu/Edmonds (iterative contraction) | `O(n m)` |
 | `steiner_tree` | Mehlhorn or Kou approximation | `O(m + n log n)` / `O(k (m + n log n))` |
 | `is_chordal`, `chordal_graph_cliques`, `chordal_graph_treewidth` | Maximum cardinality search and the Tarjan–Yannakakis test | `O(n + m log n)` |
@@ -287,7 +294,7 @@ assert morning.edge_attr("HND", "ITM", "time") == [480]
 | `max_weight_clique` | NetworkX's branch and bound with greedy independent-set bounds | exponential worst case |
 | `greedy_color`, `is_proper_coloring` | Greedy with NetworkX's strategies (largest first, smallest last, DSatur, independent set, connected sequential, random) | `O(n + m)`–`O(n^2)` |
 | `chromatic_number`, `optimal_coloring` | DSatur branch and bound | exponential worst case |
-| `chromatic_polynomial`, `tutte_polynomial` | Deletion–contraction with loops and bridges factored out | `O(2^{m - n + c} m)` |
+| `chromatic_polynomial`, `tutte_polynomial` | Deletion–contraction with loops and bridges factored out, on each block (biconnected component) separately, the block polynomials multiplied; exact integer coefficients (`LimitExceededError` if a coefficient does not fit 128 bits) | `O(Σ_B τ_B m_B log m_B)` for the blocks `B`, with `τ_B ≤ C(m_B, n_B − 1)` spanning trees, plus `O(n (n + m) (r + 1)² log(n + m))` for the products, `r = m − n + c` |
 | `core_number`, `k_core`, `k_shell`, `k_crust`, `k_corona`, `onion_layers` | Batagelj–Zaveršnik peeling | `O(n + m)` |
 | `truss_numbers`, `k_truss` | Triangle-support peeling | `O(m^{1.5})` |
 | `densest_subgraph` | Charikar's peeling and Greedy++ iterations | `O(iterations · m log n)` |
@@ -298,7 +305,7 @@ assert morning.edge_attr("HND", "ITM", "time") == [480]
 |---|---|---|
 | `maximum_flow`, `maximum_flow_value`, `minimum_cut`, `minimum_cut_value` | Dinic (iterative), exact integer capacities | `O(n^2 m)` |
 | `stoer_wagner`, `gomory_hu_tree` | Stoer–Wagner global minimum cut; Gusfield's cut tree (with the swap step) | `O(n m + n^2 log n)`; `n - 1` flows |
-| `min_cost_flow` | Successive shortest paths with potentials | `O(F · m log n)` |
+| `min_cost_flow` | Successive shortest paths with potentials; exact demands, flows and total cost (`LimitExceededError` when one does not fit 128 bits); every `capacity` key must name an edge, in either orientation if undirected (`NodeNotFoundError`, `EdgeNotFoundError`; `InvalidValueError` for two different capacities of one undirected edge) | `O(F · m log n)` |
 | `cut_size`, `volume`, `normalized_cut_size`, `conductance`, `edge_expansion`, `mixing_expansion`, `node_expansion`, `boundary_expansion`, `edge_boundary`, `node_boundary` | Cut measures | `O(n + m)` |
 
 ## Communities
@@ -340,7 +347,7 @@ assert morning.edge_attr("HND", "ITM", "time") == [480]
 | Function | Method | Cost |
 |---|---|---|
 | `random_walks`, `node2vec_walks` | Uniform or weighted walks (DeepWalk); node2vec's `p`/`q` second-order bias (seeded) | `O(walks · length · log Δ)` |
-| `approximate_personalized_pagerank` | Andersen–Chung–Lang push on the lazy walk; residual below `epsilon · d(v)` | `O(1 / (epsilon · alpha))` |
+| `approximate_personalized_pagerank` | Andersen–Chung–Lang push on the lazy walk; residual below `epsilon · d(v)`; `alpha` in `(0, 1]` with `1 - alpha` rounding below 1 (`ConvergenceError` if rounding stalls the pushes past twice the bound) | `O(1 / (epsilon · alpha))` |
 | `sweep_cut`, `pagerank_nibble` | Best-conductance prefix of a score order; PageRank-Nibble local cluster | `O(Σ d(v) + k log k)` |
 
 ## Planarity and layouts

@@ -13,19 +13,27 @@ use super::{
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
-/// A dense probability vector from `(node, value)` pairs (missing nodes 0), normalized to sum
-/// 1; `InvalidArgument` for negative or non-finite values or a zero sum.
+/// A dense probability vector from `(node, value)` pairs (missing nodes 0, repeated nodes
+/// summed), normalized to sum 1; `InvalidArgument` for negative or non-finite values or a zero
+/// sum. If the values or their sum overflow, they are summed again scaled by a power of two
+/// (exact, and the same probabilities) that brings the largest one below 4.
 fn distribution(g: &Frozen, what: &str, values: &[(&str, f64)]) -> Result<Vec<f64>> {
-    let mut x = vec![0.0; g.n()];
-    for &(node, value) in values {
-        if !(value >= 0.0 && value.is_finite()) {
-            return Err(Error::InvalidArgument(format!(
-                "{what} values must be nonnegative and finite, got {value} for {node:?}"
-            )));
+    let entries = checked_entries(g, what, values)?;
+    let gather = |scale: f64| {
+        let mut x = vec![0.0; g.n()];
+        for &(v, value) in &entries {
+            x[v] += value * scale;
         }
-        x[g.index(node)?] += value;
+        let total: f64 = x.iter().sum();
+        (x, total)
+    };
+    let (mut x, mut total) = gather(1.0);
+    if !total.is_finite() {
+        let top = entries.iter().fold(0.0f64, |m, e| m.max(e.1));
+        // 2^-e for the binary exponent e of `top` (at most 1023), as a normal float.
+        let e = ((top.to_bits() >> 52) & 0x7ff) as i64 - 1023;
+        (x, total) = gather(f64::from_bits(((1023 - e.min(1022)) as u64) << 52));
     }
-    let total: f64 = x.iter().sum();
     if total <= 0.0 {
         return Err(Error::InvalidArgument(format!(
             "{what} must have a positive sum"
@@ -33,6 +41,22 @@ fn distribution(g: &Frozen, what: &str, values: &[(&str, f64)]) -> Result<Vec<f6
     }
     x.iter_mut().for_each(|v| *v /= total);
     Ok(x)
+}
+
+/// The `(node index, value)` pairs of a distribution, in input order; `InvalidArgument` for a
+/// negative or non-finite value and `NodeNotFound` for an unknown node, the first in input order.
+fn checked_entries(g: &Frozen, what: &str, values: &[(&str, f64)]) -> Result<Vec<(usize, f64)>> {
+    values
+        .iter()
+        .map(|&(node, value)| {
+            if !(value >= 0.0 && value.is_finite()) {
+                return Err(Error::InvalidArgument(format!(
+                    "{what} values must be nonnegative and finite, got {value} for {node:?}"
+                )));
+            }
+            Ok((g.index(node)?, value))
+        })
+        .collect()
 }
 
 /// PageRank with optional personalization, start and dangling vectors, computed exactly as
@@ -62,6 +86,16 @@ pub fn personalized_pagerank(
     }
     let n = g.n();
     if n == 0 {
+        // Nothing to rank, but the mappings must still name existing nodes.
+        for (what, values) in [
+            ("personalization", personalization),
+            ("dangling", dangling),
+            ("nstart", nstart),
+        ] {
+            if let Some(values) = values {
+                checked_entries(&g, what, values)?;
+            }
+        }
         return Ok(NodeMap::new());
     }
     let uniform = vec![1.0 / n as f64; n];
@@ -145,10 +179,22 @@ impl Sampler {
         if total <= 0.0 {
             return None;
         }
-        let target = rng.unit() * total;
-        let i = acc.partition_point(|&c| c <= target).min(acc.len() - 1);
-        Some(self.nbrs[v][i] as usize)
+        Some(self.nbrs[v][pick(acc, rng.unit() * total)] as usize)
     }
+}
+
+/// The entry of `cumulative` (running sums of nonnegative weights with a positive total) that
+/// `target`, drawn from `[0, total)`, falls in. Never an entry of weight zero: if rounding
+/// carried `target` up to the total, the last entry of positive weight.
+fn pick(cumulative: &[f64], target: f64) -> usize {
+    let i = cumulative.partition_point(|&c| c <= target);
+    if i < cumulative.len() {
+        return i;
+    }
+    (0..cumulative.len())
+        .rev()
+        .find(|&j| cumulative[j] > if j == 0 { 0.0 } else { cumulative[j - 1] })
+        .unwrap_or(cumulative.len() - 1)
 }
 
 fn starts(g: &Frozen, start: Option<&[&str]>) -> Result<Vec<usize>> {
@@ -156,6 +202,19 @@ fn starts(g: &Frozen, start: Option<&[&str]>) -> Result<Vec<usize>> {
         Some(ids) => g.indexes(ids),
         None => Ok((0..g.n()).collect()),
     }
+}
+
+/// Room for `starts * walks_per_node` walks: `Overflow` if that count or its allocation is
+/// not possible, before any walk is drawn.
+fn walk_buffer(starts: usize, walks_per_node: usize) -> Result<Vec<Path>> {
+    let count = starts
+        .checked_mul(walks_per_node)
+        .ok_or(Error::Overflow("walk count"))?;
+    let mut walks = Vec::new();
+    walks
+        .try_reserve_exact(count)
+        .map_err(|_| Error::Overflow("walk count"))?;
+    Ok(walks)
 }
 
 /// Random walks (DeepWalk): `walks_per_node` rounds, each starting one walk at every node of
@@ -173,9 +232,12 @@ pub fn random_walks(
 ) -> Result<Vec<Path>> {
     let g = snapshot.frozen();
     let sources = starts(&g, start)?;
+    let mut walks = walk_buffer(sources.len(), walks_per_node)?;
+    if sources.is_empty() {
+        return Ok(walks);
+    }
     let sampler = Sampler::new(&g, weighted);
     let mut rng = Rng::new(seed);
-    let mut walks = Vec::with_capacity(sources.len() * walks_per_node);
     for _ in 0..walks_per_node {
         for &s in &sources {
             if walk_length == 0 {
@@ -214,9 +276,12 @@ pub fn node2vec_walks(
     check_positive("q", q)?;
     let g = snapshot.frozen();
     let sources = starts(&g, start)?;
+    let mut walks = walk_buffer(sources.len(), walks_per_node)?;
+    if sources.is_empty() {
+        return Ok(walks);
+    }
     let sampler = Sampler::new(&g, weighted);
     let mut rng = Rng::new(seed);
-    let mut walks = Vec::with_capacity(sources.len() * walks_per_node);
     let mut bias: Vec<f64> = Vec::new();
     for _ in 0..walks_per_node {
         for &s in &sources {
@@ -231,27 +296,48 @@ pub fn node2vec_walks(
                     sampler.step(v, &mut rng)
                 } else {
                     let t = walk[walk.len() - 2];
-                    bias.clear();
-                    let mut total = 0.0;
-                    for (&x, &w) in g.out(v).iter().zip(g.out_w(v)) {
-                        let x = x as usize;
-                        let base = if weighted { w as f64 } else { 1.0 };
-                        let factor = if x == t {
-                            1.0 / p
+                    // The bias of a step to `x` is its weight divided by `p` (back to `t`), 1
+                    // (to a neighbor of `t`) or `q` (further away).
+                    let divisor = |x: usize| {
+                        if x == t {
+                            p
                         } else if g.has_edge(t, x) {
                             1.0
                         } else {
-                            1.0 / q
-                        };
-                        total += base * factor;
+                            q
+                        }
+                    };
+                    let base = |w: u64| if weighted { w as f64 } else { 1.0 };
+                    bias.clear();
+                    let mut total = 0.0;
+                    for (&x, &w) in g.out(v).iter().zip(g.out_w(v)) {
+                        total += base(w) * (1.0 / divisor(x as usize));
                         bias.push(total);
                     }
-                    if total <= 0.0 {
-                        None
+                    if !total.is_finite() {
+                        // 1/p, 1/q or a weight times them overflowed. Dividing every bias by the
+                        // largest one among the steps of positive weight keeps the probabilities
+                        // and caps each bias at the step's weight; weight zero stays zero.
+                        let least = g
+                            .out(v)
+                            .iter()
+                            .zip(g.out_w(v))
+                            .filter(|&(_, &w)| base(w) > 0.0)
+                            .map(|(&x, _)| divisor(x as usize))
+                            .fold(f64::INFINITY, f64::min);
+                        bias.clear();
+                        total = 0.0;
+                        for (&x, &w) in g.out(v).iter().zip(g.out_w(v)) {
+                            if base(w) > 0.0 {
+                                total += base(w) * (least / divisor(x as usize));
+                            }
+                            bias.push(total);
+                        }
+                    }
+                    if total > 0.0 {
+                        Some(g.out(v)[pick(&bias, rng.unit() * total)] as usize)
                     } else {
-                        let target = rng.unit() * total;
-                        let i = bias.partition_point(|&c| c <= target).min(bias.len() - 1);
-                        Some(g.out(v)[i] as usize)
+                        None
                     }
                 };
                 let Some(next) = next else { break };
@@ -290,7 +376,9 @@ fn walk_rows(g: &Frozen, weighted: bool) -> (Vec<Vec<(usize, f64)>>, Vec<f64>) {
 /// probability `alpha` to the uniform distribution on `seeds`, such that the exact vector minus
 /// `p` is nonnegative and the residual of every node `v` is below `epsilon * d(v)`. Pushes are
 /// processed first in, first out. Returns the nodes with a positive score. Undirected graphs
-/// only; `alpha` in `(0, 1]`, `epsilon > 0`; work `O(1 / (epsilon * alpha))`.
+/// only; `alpha` in `(0, 1]` with `1 - alpha` rounding below 1, `epsilon > 0`; work
+/// `O(1 / (epsilon * alpha))` pushes, and [`Error::NoConvergence`] if rounding stalls them
+/// beyond twice that bound.
 pub fn approximate_personalized_pagerank(
     snapshot: &Snapshot,
     seeds: &[&str],
@@ -308,9 +396,11 @@ pub fn approximate_personalized_pagerank(
 }
 
 fn appr(g: &Frozen, seeds: &[&str], alpha: f64, epsilon: f64, weighted: bool) -> Result<Vec<f64>> {
-    if !(alpha > 0.0 && alpha <= 1.0) {
+    // Each push moves the share `alpha` of a residual into the estimate, which needs
+    // `1 - alpha < 1` in floating point; otherwise a residual can be pushed forever.
+    if !(alpha > 0.0 && alpha <= 1.0 && 1.0 - alpha < 1.0) {
         return Err(Error::InvalidArgument(format!(
-            "alpha must be in (0, 1], got {alpha}"
+            "alpha must be in (0, 1] and 1 - alpha must round below 1, got {alpha}"
         )));
     }
     check_positive("epsilon", epsilon)?;
@@ -333,6 +423,11 @@ fn appr(g: &Frozen, seeds: &[&str], alpha: f64, epsilon: f64, weighted: bool) ->
             queue.push_back(v);
         }
     }
+    // A push at `u` moves at least `alpha * epsilon * d(u) >= alpha * epsilon` of the total
+    // residual 1 into the estimate, so exact arithmetic needs at most `1 / (alpha * epsilon)`
+    // pushes besides one per isolated node. Twice that means rounding has stalled the push.
+    let budget = 2.0 / (alpha * epsilon) + 2.0 * n as f64 + 16.0;
+    let mut pushes = 0.0f64;
     while let Some(u) = queue.pop_front() {
         queued[u] = false;
         let ru = r[u];
@@ -344,6 +439,12 @@ fn appr(g: &Frozen, seeds: &[&str], alpha: f64, epsilon: f64, weighted: bool) ->
         }
         if ru < epsilon * degree[u] {
             continue;
+        }
+        pushes += 1.0;
+        if pushes > budget {
+            return Err(Error::NoConvergence(
+                u32::try_from(budget as u64).unwrap_or(u32::MAX),
+            ));
         }
         p[u] += alpha * ru;
         r[u] = (1.0 - alpha) * ru / 2.0;
@@ -363,29 +464,42 @@ fn appr(g: &Frozen, seeds: &[&str], alpha: f64, epsilon: f64, weighted: bool) ->
 
 /// The best prefix of `order` by conductance (volume with self-loops counted twice, as
 /// [`super::conductance`]), ties to the shortest prefix; `None` if no prefix has a positive
-/// volume on both sides.
+/// volume on both sides. Volumes and cuts are exact integers, and each prefix's conductance
+/// is the float ratio [`super::conductance`] reports for it.
 fn sweep(g: &Frozen, order: &[usize], weighted: bool) -> Option<(f64, Vec<usize>)> {
-    let (rows, degree) = walk_rows(g, weighted);
-    let total: f64 = degree.iter().sum();
+    let w = |x: u64| if weighted { u128::from(x) } else { 1 };
+    let degree: Vec<u128> = (0..g.n())
+        .map(|v| {
+            let loops = if g.has_self_loop(v) {
+                g.weight(v, v).map_or(0, w)
+            } else {
+                0
+            };
+            g.out_w(v).iter().map(|&x| w(x)).sum::<u128>() + loops
+        })
+        .collect();
+    let total: u128 = degree.iter().sum();
     let mut inside = vec![false; g.n()];
-    let (mut vol, mut cut) = (0.0f64, 0.0f64);
+    let (mut vol, mut cut) = (0u128, 0u128);
     let mut best: Option<(f64, usize)> = None;
     for (i, &v) in order.iter().enumerate() {
         inside[v] = true;
         vol += degree[v];
-        for &(u, w) in &rows[v] {
+        for (&u, &x) in g.out(v).iter().zip(g.out_w(v)) {
+            let u = u as usize;
             if u == v {
                 continue;
             }
+            // An edge to the prefix joined the cut when its other end did.
             if inside[u] {
-                cut -= w;
+                cut -= w(x);
             } else {
-                cut += w;
+                cut += w(x);
             }
         }
         let denominator = vol.min(total - vol);
-        if denominator > 0.0 {
-            let phi = cut / denominator;
+        if denominator > 0 {
+            let phi = cut as f64 / denominator as f64;
             if best.is_none_or(|(b, _)| phi < b) {
                 best = Some((phi, i + 1));
             }
@@ -446,4 +560,242 @@ pub fn pagerank_nibble(
         .ok_or_else(|| {
             Error::InvalidArgument("no prefix has a positive volume on both sides".into())
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::graph::Graph;
+
+    fn snapshot(directed: bool, nodes: &[&str], edges: &[(&str, &str, u64)]) -> Snapshot {
+        let mut names: BTreeSet<&str> = nodes.iter().copied().collect();
+        for &(u, v, _) in edges {
+            names.extend([u, v]);
+        }
+        let mut g = Graph::new(directed);
+        g.add_nodes(names).unwrap();
+        g.add_edges(edges.iter().copied()).unwrap();
+        g.commit("test")
+    }
+
+    #[test]
+    fn walk_counts_beyond_memory_are_size_errors() {
+        let s = snapshot(false, &["y"], &[("x", "x", 1)]);
+        let huge = 1usize << (usize::BITS - 1);
+        for start in [Some(&["x"][..]), None] {
+            assert_eq!(
+                random_walks(&s, 1, huge, 0, false, start).unwrap_err(),
+                Error::Overflow("walk count")
+            );
+            assert_eq!(
+                node2vec_walks(&s, 1, huge, 1.0, 1.0, 0, false, start).unwrap_err(),
+                Error::Overflow("walk count")
+            );
+        }
+        // No start: nothing to walk, whatever the count.
+        assert_eq!(
+            random_walks(&s, 3, huge, 0, false, Some(&[])).unwrap(),
+            Vec::<Path>::new()
+        );
+        assert_eq!(
+            node2vec_walks(&s, 3, huge, 1.0, 1.0, 0, false, Some(&[])).unwrap(),
+            Vec::<Path>::new()
+        );
+        // Ordinary counts are unchanged.
+        let walks = random_walks(&s, 3, 2, 7, false, None).unwrap();
+        assert_eq!(walks.len(), 4);
+        assert_eq!(walks, random_walks(&s, 3, 2, 7, false, None).unwrap());
+    }
+
+    #[test]
+    fn node2vec_never_takes_a_step_of_weight_zero() {
+        // From b, the only step of positive weight leads back to a; the zero-weight edge leads
+        // to c (after a in ID order) or to 0 (before it). 1/p or 1/q overflows.
+        for zero in ["c", "0"] {
+            let s = snapshot(true, &[], &[("a", "b", 1), ("b", "a", 1), ("b", zero, 0)]);
+            for (p, q) in [
+                (1.0, 1.0),
+                (1e-310, 1.0),
+                (1.0, 1e-310),
+                (1e-310, 1e-310),
+                (5e-324, 1e300),
+            ] {
+                for seed in 0..20 {
+                    let walks = node2vec_walks(&s, 6, 1, p, q, seed, true, Some(&["a"])).unwrap();
+                    let walk: Vec<&str> = walks[0].iter().map(|x| &**x).collect();
+                    assert_eq!(
+                        walk,
+                        ["a", "b", "a", "b", "a", "b"],
+                        "{zero} {p} {q} {seed}"
+                    );
+                }
+            }
+        }
+        // Overflowing biases still give deterministic walks along existing edges.
+        let s = snapshot(
+            false,
+            &[],
+            &[("a", "b", 2), ("b", "c", 3), ("c", "a", 1), ("c", "d", 1)],
+        );
+        let tiny = node2vec_walks(&s, 8, 3, 1e-310, 1e-310, 5, true, None).unwrap();
+        let same = node2vec_walks(&s, 8, 3, 1e-310, 1e-310, 5, true, None).unwrap();
+        assert_eq!(tiny, same);
+        assert!(
+            tiny.iter()
+                .all(|w| w.windows(2).all(|e| s.has_edge(&e[0], &e[1])))
+        );
+    }
+
+    #[test]
+    fn sampling_never_lands_on_a_trailing_zero_weight() {
+        assert_eq!(pick(&[1.0, 2.0, 3.0, 3.0], 3.0), 2);
+        assert_eq!(pick(&[0.0, 2.0, 2.0], 2.0), 1);
+        assert_eq!(pick(&[0.0, 2.0, 2.0], 1.5), 1);
+        assert_eq!(pick(&[1.0, 1.0, 3.0], 0.5), 0);
+    }
+
+    #[test]
+    fn sweeps_use_exact_volumes() {
+        let s = snapshot(
+            false,
+            &[],
+            &[("a", "b", 1 << 54), ("b", "c", 1), ("c", "d", 1)],
+        );
+        let (phi, nodes) = sweep_cut(&s, &[("a", 2.0), ("b", 1.0)], true).unwrap();
+        assert_eq!(phi, 1.0 / 3.0);
+        assert_eq!(nodes, [Arc::from("a"), Arc::from("b")]);
+        // Every sweep reports the best prefix conductance, ties to the shortest prefix.
+        let mut rng = super::super::rng::Rng::new(66);
+        for _ in 0..200 {
+            let n = 2 + rng.below(6) as usize;
+            let names: Vec<String> = (0..n).map(|i| format!("v{i}")).collect();
+            let mut edges = Vec::new();
+            for u in 0..n {
+                for v in u..n {
+                    if rng.below(3) == 0 {
+                        let w = match rng.below(4) {
+                            0 => 0,
+                            1 => u64::MAX - rng.below(3),
+                            _ => 1 + rng.below(3),
+                        };
+                        edges.push((names[u].as_str(), names[v].as_str(), w));
+                    }
+                }
+            }
+            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+            let s = snapshot(false, &refs, &edges);
+            let scores: Vec<(&str, f64)> = refs
+                .iter()
+                .map(|&v| (v, 1.0 + rng.below(4) as f64))
+                .collect();
+            let mut order: Vec<&str> = refs.clone();
+            order.sort_by(|a, b| {
+                let (x, y) = (
+                    scores.iter().find(|p| p.0 == *a),
+                    scores.iter().find(|p| p.0 == *b),
+                );
+                y.unwrap().1.total_cmp(&x.unwrap().1).then(a.cmp(b))
+            });
+            let mut best: Option<(f64, usize)> = None;
+            for len in 1..=n {
+                if let Ok(phi) = super::super::conductance(&s, &order[..len], None, true)
+                    && best.is_none_or(|(b, _)| phi < b)
+                {
+                    best = Some((phi, len));
+                }
+            }
+            match (sweep_cut(&s, &scores, true), best) {
+                (Ok((phi, nodes)), Some((want, len))) => {
+                    let mut prefix: Vec<&str> = order[..len].to_vec();
+                    prefix.sort_unstable();
+                    assert_eq!(phi, want);
+                    assert_eq!(nodes.iter().map(|x| &**x).collect::<Vec<_>>(), prefix);
+                }
+                (Err(_), None) => {}
+                (got, want) => panic!("{edges:?}: {got:?} vs {want:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn pagerank_distributions_are_invariant_under_common_scaling() {
+        let s = snapshot(true, &["a", "b"], &[]);
+        let half = |r: NodeMap<f64>| r.values().all(|&x| x == 0.5);
+        for x in [1.0, 1e300, 1e308, f64::MAX, 1e-320] {
+            let v: &[(&str, f64)] = &[("a", x), ("b", x)];
+            for (p, start, dangling) in [
+                (Some(v), None, None),
+                (None, Some(v), None),
+                (None, None, Some(v)),
+            ] {
+                let r =
+                    personalized_pagerank(&s, p, 0.85, 100, 1e-10, start, dangling, false).unwrap();
+                assert!(half(r), "{x}");
+            }
+        }
+        // Repeated nodes add up, even beyond the float range.
+        let v: &[(&str, f64)] = &[("a", 1e308), ("a", 1e308), ("b", 1e308)];
+        let r = personalized_pagerank(&s, Some(v), 0.85, 200, 1e-12, None, None, false).unwrap();
+        assert!((r["a"] - 2.0 / 3.0).abs() < 1e-9 && (r["b"] - 1.0 / 3.0).abs() < 1e-9);
+        for bad in [
+            &[("a", -1.0)][..],
+            &[("a", 0.0), ("b", 0.0)],
+            &[("a", f64::INFINITY)],
+        ] {
+            assert!(matches!(
+                personalized_pagerank(&s, Some(bad), 0.85, 100, 1e-10, None, None, false),
+                Err(Error::InvalidArgument(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn pagerank_mappings_are_checked_on_empty_graphs() {
+        let empty = snapshot(true, &[], &[]);
+        let unknown: &[(&str, f64)] = &[("unknown", 1.0)];
+        for (p, start, dangling) in [
+            (Some(unknown), None, None),
+            (None, Some(unknown), None),
+            (None, None, Some(unknown)),
+        ] {
+            assert_eq!(
+                personalized_pagerank(&empty, p, 0.85, 100, 1e-6, start, dangling, false),
+                Err(Error::NodeNotFound("unknown".into()))
+            );
+        }
+        let bad: &[(&str, f64)] = &[("x", -1.0)];
+        assert!(matches!(
+            personalized_pagerank(&empty, Some(bad), 0.85, 100, 1e-6, None, None, false),
+            Err(Error::InvalidArgument(_))
+        ));
+        let none: &[(&str, f64)] = &[];
+        for p in [None, Some(none)] {
+            assert!(
+                personalized_pagerank(&empty, p, 0.85, 100, 1e-6, p, p, false)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn push_rejects_a_decay_that_rounds_to_one() {
+        let s = snapshot(false, &[], &[("x", "x", 1)]);
+        for alpha in [1e-20, f64::EPSILON / 4.0] {
+            for result in [
+                approximate_personalized_pagerank(&s, &["x"], alpha, 1e-4, false).map(|_| ()),
+                pagerank_nibble(&s, &["x"], alpha, 1e-4, false).map(|_| ()),
+            ] {
+                assert!(matches!(result, Err(Error::InvalidArgument(_))), "{alpha}");
+            }
+        }
+        let p = approximate_personalized_pagerank(&s, &["x"], 0.15, 1e-4, false).unwrap();
+        assert!(p["x"] > 0.99 && p["x"] <= 1.0);
+        // A small decay that does not round to one still finishes.
+        let p = approximate_personalized_pagerank(&s, &["x"], 1e-3, 0.1, false).unwrap();
+        assert!(p["x"] > 0.0);
+    }
 }

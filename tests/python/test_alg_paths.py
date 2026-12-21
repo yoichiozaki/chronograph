@@ -223,6 +223,26 @@ class ShortestPaths(OracleCase):
             alg.astar_path(snap, "00", "55", 3)  # type: ignore[arg-type]
 
 
+class HeuristicValues(unittest.TestCase):
+    def test_huge_heuristic_values_keep_their_error_classes(self) -> None:
+        # More digits than Python converts to str by default (4300): the message must not.
+        s = cg.from_edges([("a", "b", 1)])
+
+        def constant(value: int) -> Callable[[str, str], int]:
+            return lambda u, t: value
+
+        below = "got an int below -2**127"
+        cases = [(-1, "got -1"), (-(2**127), f"got {-(2**127)}"), (-(2**127) - 1, below), (-(10**5000), below)]
+        for astar in (alg.astar_path, alg.astar_path_length):
+            for value, got in cases:
+                with self.subTest(astar=astar.__name__, bits=value.bit_length()):
+                    with self.assertRaises(cg.InvalidValueError) as caught:
+                        astar(s, "a", "b", constant(value))
+                    self.assertTrue(str(caught.exception).endswith(got), caught.exception)
+            with self.assertRaises(cg.LimitExceededError):
+                astar(s, "a", "b", constant(10**5000))
+
+
 @needs_networkx
 class DistanceMeasures(OracleCase):
     def test_connected_measures(self) -> None:
@@ -289,6 +309,20 @@ class DistanceMeasures(OracleCase):
                 check(empty)
         self.assertNotIsInstance(cg.InvalidValueError("x"), cg.NotConnectedError)
         self.assertIsInstance(cg.NotConnectedError("x"), cg.InvalidValueError)
+
+    def test_eccentricity_of_one_node_needs_only_its_own_reach(self) -> None:
+        for weight in (1, 3):
+            s = cg.from_edges([("a", "b", weight)])
+            g = cg.to_networkx(s)
+            for weighted in (False, True):
+                want = nx.eccentricity(g, "a", weight="weight" if weighted else None)
+                self.assertEqual(alg.eccentricity(s, "a", weighted=weighted), want)
+                with self.assertRaises(cg.NotConnectedError):
+                    alg.eccentricity(s, "b", weighted=weighted)
+                with self.assertRaises(cg.NotConnectedError):
+                    alg.eccentricity(s, weighted=weighted)
+                with self.assertRaises(cg.NodeNotFoundError):
+                    alg.eccentricity(s, "z", weighted=weighted)
 
     def test_efficiency(self) -> None:
         for seed in SEEDS:

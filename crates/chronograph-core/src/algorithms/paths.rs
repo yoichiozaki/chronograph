@@ -7,7 +7,7 @@
 //! (by node ID), which may select a different one of several shortest paths than NetworkX.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, BinaryHeap, HashSet};
+use std::collections::{BTreeSet, BinaryHeap, HashSet, VecDeque};
 
 use super::frozen::{Frozen, NONE};
 use super::search::{INF, search, step};
@@ -122,33 +122,93 @@ pub fn multi_source_shortest_path_length(
     ))
 }
 
-/// Graph Voronoi cells: every node reached from `centers` is assigned to its nearest center
-/// (ties by the deterministic search order). Returns the cells, each center's list sorted and
-/// including the center, and the sorted list of nodes no center reaches.
+/// Multi-source search labelling every reached node with `(distance, owner)`: its distance to
+/// the nearest of `starts` (sorted, deduplicated) and the smallest such start. Labels compare
+/// lexicographically, which adding a nonnegative step preserves, so Dijkstra on the pair is
+/// exact even with zero weights. `NONE` marks unreached nodes.
+fn nearest_starts(g: &Frozen, starts: &[usize], weighted: bool) -> (Vec<u128>, Vec<u32>) {
+    let n = g.n();
+    let mut dist = vec![INF; n];
+    let mut owner = vec![NONE; n];
+    if !weighted {
+        // Starts enter in index order, so every level is dequeued in order of owners and a
+        // node is first discovered from its smallest nearest start.
+        let mut queue = VecDeque::new();
+        for &c in starts {
+            dist[c] = 0;
+            owner[c] = c as u32;
+            queue.push_back(c);
+        }
+        while let Some(x) = queue.pop_front() {
+            for &y in g.adj(x, false).0 {
+                let y = y as usize;
+                if dist[y] == INF {
+                    dist[y] = dist[x] + 1;
+                    owner[y] = owner[x];
+                    queue.push_back(y);
+                }
+            }
+        }
+        return (dist, owner);
+    }
+    let mut heap = BinaryHeap::new();
+    for &c in starts {
+        dist[c] = 0;
+        owner[c] = c as u32;
+        heap.push(Reverse((0u128, c as u32, c as u32)));
+    }
+    while let Some(Reverse((d, o, x))) = heap.pop() {
+        let x = x as usize;
+        if (d, o) != (dist[x], owner[x]) {
+            continue;
+        }
+        let (to, ws) = g.adj(x, false);
+        for (&y, &w) in to.iter().zip(ws) {
+            let y = y as usize;
+            let nd = d + u128::from(w);
+            if (nd, o) < (dist[y], owner[y]) {
+                dist[y] = nd;
+                owner[y] = o;
+                heap.push(Reverse((nd, o, y as u32)));
+            }
+        }
+    }
+    (dist, owner)
+}
+
+/// Graph Voronoi cells: every reached node other than a center is assigned to the center with
+/// the smallest `(distance, ID)`, so ties go to the smaller center ID; every center keeps its
+/// own cell. Returns the cells, each center's list sorted and including the center, and the
+/// sorted list of nodes no center reaches.
 pub fn voronoi_cells(
     snapshot: &Snapshot,
     centers: &[&str],
     weighted: bool,
 ) -> Result<(NodeMap<Nodes>, Nodes)> {
     let g = snapshot.frozen();
-    let starts = g.indexes(centers)?;
+    let mut starts = g.indexes(centers)?;
     if starts.is_empty() {
         return Err(Error::InvalidArgument("centers must not be empty".into()));
     }
-    let tree = search(&g, &starts, weighted, false, None, None);
+    starts.sort_unstable();
+    starts.dedup();
+    let (dist, owner) = nearest_starts(&g, &starts, weighted);
+    let mut is_center = vec![false; g.n()];
+    for &c in &starts {
+        is_center[c] = true;
+    }
     let mut cells: Vec<Vec<usize>> = vec![Vec::new(); g.n()];
     let mut unreachable = Vec::new();
     for v in 0..g.n() {
-        if tree.dist[v] == INF {
+        if dist[v] == INF {
             unreachable.push(v);
+        } else if is_center[v] {
+            cells[v].push(v);
         } else {
-            cells[tree.path(v)[0]].push(v);
+            cells[owner[v] as usize].push(v);
         }
     }
     let mut out = NodeMap::new();
-    let mut starts = starts;
-    starts.sort_unstable();
-    starts.dedup();
     for c in starts {
         out.insert(g.id(c), to_ids(&g, std::mem::take(&mut cells[c])));
     }
@@ -392,6 +452,16 @@ pub fn floyd_warshall(snapshot: &Snapshot, weighted: bool) -> Result<NodeMap<Nod
 
 /// Every shortest simple path `source → target`, sorted by their ID sequences; empty if
 /// unreachable. The number of paths can grow exponentially with the graph.
+///
+/// The paths are enumerated backwards from `target` through tight predecessors (`d(x) + w(x, y)
+/// = d(y)`). A positive tight arc leads to a node closer to `source` than every node on the
+/// path, from which a tight path to `source` always remains. Zero-cost tight arcs join nodes at
+/// one distance and may form cycles, so a zero-cost predecessor is only taken if `source` stays
+/// reachable without revisiting the path, as a search of that distance level from its nodes
+/// with a positive tight predecessor shows. Such a search is kept and reused while the path
+/// changes (see below), so a long run of zero-cost steps takes one search, not one per step.
+/// Every partial path thus completes, and each node of an output path costs `O(n + m)` at
+/// most.
 pub fn all_shortest_paths(
     snapshot: &Snapshot,
     source: &str,
@@ -401,46 +471,154 @@ pub fn all_shortest_paths(
     let g = snapshot.frozen();
     let (s, t) = (g.index(source)?, g.index(target)?);
     let tree = search(&g, &[s], weighted, false, None, None);
-    if tree.dist[t] == INF {
+    let dist = &tree.dist;
+    if dist[t] == INF {
         return Ok(Vec::new());
     }
+    if s == t {
+        return Ok(vec![ids_path(&g, &[s])]);
+    }
+    let n = g.n();
     // Every node on a shortest path to t has distance <= dist(t); its tight predecessors are
-    // the in-neighbors x with dist(x) + w(x, y) = dist(y).
-    let limit = tree.dist[t];
-    let mut preds: Vec<Vec<u32>> = vec![Vec::new(); g.n()];
-    for y in 0..g.n() {
-        let dy = tree.dist[y];
+    // the in-neighbors x with dist(x) + w(x, y) = dist(y). `zero[x]` lists the heads of the
+    // zero-cost tight arcs out of x; `exit[y]` holds for s and for nodes with a positive tight
+    // predecessor.
+    let limit = dist[t];
+    let mut preds: Vec<Vec<u32>> = vec![Vec::new(); n];
+    let mut zero: Vec<Vec<u32>> = vec![Vec::new(); n];
+    let mut exit = vec![false; n];
+    exit[s] = true;
+    for y in 0..n {
+        let dy = dist[y];
         if dy == INF || dy > limit || y == s {
             continue;
         }
         let (to, ws) = g.adj(y, g.directed);
         for (&x, &w) in to.iter().zip(ws) {
-            let dx = tree.dist[x as usize];
+            let dx = dist[x as usize];
             if dx != INF && dx + step(weighted, w) == dy {
                 preds[y].push(x);
+                if dx == dy {
+                    zero[x as usize].push(y as u32);
+                } else {
+                    exit[y] = true;
+                }
             }
         }
     }
-    // Enumerate simple paths backwards from t through tight predecessors.
+    let mut exits: Vec<usize> = (0..n).filter(|&x| exit[x] && dist[x] <= limit).collect();
+    exits.sort_by_key(|&x| dist[x]);
+    // Enumerate simple paths backwards from t. Each frame is (node, start of its candidate
+    // predecessors in `cands`, next candidate); the top frame's candidates end `cands`.
+    //
+    // The kept level search (stamp `search`) gives every node it reaches a witness: `depth`
+    // zero-cost arcs back to an exit through nodes of smaller depth, all off the path when it
+    // ran (`blocked` marks that path). A witness still avoids the current path if no node added
+    // to the path since, other than in `blocked`, has a smaller depth: `trust` holds, per frame,
+    // the smallest depth of such a node up to it.
     let mut out: Vec<Vec<usize>> = Vec::new();
-    let mut on_path = vec![false; g.n()];
-    let mut stack: Vec<(usize, usize)> = vec![(t, 0)];
-    on_path[t] = true;
-    while let Some(&(y, pos)) = stack.last() {
-        if y == s {
-            out.push(stack.iter().rev().map(|&(v, _)| v).collect());
+    let mut on_path = vec![false; n];
+    let mut search = 0usize;
+    let (mut reached, mut depth, mut blocked) = (vec![0usize; n], vec![0usize; n], vec![0usize; n]);
+    let mut want = vec![0usize; n];
+    let mut trust: Vec<usize> = Vec::new();
+    let mut queue: Vec<usize> = Vec::new();
+    let mut cands: Vec<u32> = Vec::new();
+    let mut stack: Vec<(usize, usize, usize)> = Vec::new();
+    let mut enter = Some(t);
+    loop {
+        if let Some(y) = enter.take() {
+            if y == s {
+                out.push(
+                    std::iter::once(s)
+                        .chain(stack.iter().rev().map(|f| f.0))
+                        .collect(),
+                );
+            } else {
+                on_path[y] = true;
+                let added = if search != 0 && reached[y] == search && blocked[y] != search {
+                    depth[y]
+                } else {
+                    usize::MAX
+                };
+                trust.push(trust.last().map_or(added, |&t| t.min(added)));
+                let dy = dist[y];
+                let witnessed = |x: usize, trust: usize| {
+                    search != 0 && reached[x] == search && depth[x] <= trust
+                };
+                let top = trust[trust.len() - 1];
+                if preds[y].iter().any(|&x| {
+                    let x = x as usize;
+                    dist[x] == dy && !on_path[x] && !witnessed(x, top)
+                }) {
+                    // A new search of the level from its exits off the path, until every
+                    // zero-cost candidate is settled; it witnesses for the whole path.
+                    search += 1;
+                    for &(v, _, _) in &stack {
+                        blocked[v] = search;
+                    }
+                    blocked[y] = search;
+                    trust.fill(usize::MAX);
+                    let mut pending = 0;
+                    for &x in &preds[y] {
+                        let x = x as usize;
+                        if dist[x] == dy && !on_path[x] && want[x] != search {
+                            want[x] = search;
+                            pending += 1;
+                        }
+                    }
+                    let lo = exits.partition_point(|&e| dist[e] < dy);
+                    let hi = exits.partition_point(|&e| dist[e] <= dy);
+                    queue.clear();
+                    for &e in &exits[lo..hi] {
+                        if !on_path[e] {
+                            reached[e] = search;
+                            depth[e] = 0;
+                            queue.push(e);
+                            pending -= usize::from(want[e] == search);
+                        }
+                    }
+                    let mut head = 0;
+                    while head < queue.len() && pending > 0 {
+                        let x = queue[head];
+                        head += 1;
+                        for &z in &zero[x] {
+                            let z = z as usize;
+                            if !on_path[z] && reached[z] != search {
+                                reached[z] = search;
+                                depth[z] = depth[x] + 1;
+                                queue.push(z);
+                                pending -= usize::from(want[z] == search);
+                            }
+                        }
+                    }
+                }
+                let top = trust[trust.len() - 1];
+                let start = cands.len();
+                for &x in &preds[y] {
+                    let xu = x as usize;
+                    if dist[xu] < dy
+                        || (!on_path[xu]
+                            && search != 0
+                            && reached[xu] == search
+                            && depth[xu] <= top)
+                    {
+                        cands.push(x);
+                    }
+                }
+                stack.push((y, start, start));
+            }
         }
-        if y != s && pos < preds[y].len() {
-            if let Some(top) = stack.last_mut() {
-                top.1 += 1;
-            }
-            let x = preds[y][pos] as usize;
-            if !on_path[x] {
-                on_path[x] = true;
-                stack.push((x, 0));
-            }
+        let Some(&mut (y, start, ref mut pos)) = stack.last_mut() else {
+            break;
+        };
+        if *pos < cands.len() {
+            enter = Some(cands[*pos] as usize);
+            *pos += 1;
         } else {
             on_path[y] = false;
+            cands.truncate(start);
+            trust.pop();
             stack.pop();
         }
     }
@@ -448,7 +626,15 @@ pub fn all_shortest_paths(
     Ok(out.iter().map(|p| ids_path(&g, p)).collect())
 }
 
-/// Dijkstra (or BFS) from `s` to `t` avoiding blocked nodes and arcs; deterministic ties.
+/// The shortest simple path `s → t` avoiding blocked nodes and arcs that comes first by its ID
+/// sequence, with its length; `None` if `t` is unreachable.
+///
+/// A reverse search gives every node's distance to `t`; the tight arcs (`w(x, y) + d(y) =
+/// d(x)`) are exactly the arcs of shortest paths. The walk from `s` takes the smallest tight
+/// successor from which `t` stays reachable without revisiting the path, so it never
+/// backtracks. Only zero-cost arcs need that check: a positive tight arc leads strictly closer
+/// to `t` than every node already on the path. A failed check marks every node it explored
+/// as dead for the rest of the walk, since the path only grows.
 fn masked(
     g: &Frozen,
     s: usize,
@@ -458,41 +644,104 @@ fn masked(
     blocked_arcs: &HashSet<(u32, u32)>,
 ) -> Option<(u128, Vec<usize>)> {
     let n = g.n();
-    let mut dist = vec![INF; n];
-    let mut pred = vec![NONE; n];
+    if blocked_nodes[s] || blocked_nodes[t] {
+        return None;
+    }
+    let mut dt = vec![INF; n];
     let mut heap = BinaryHeap::new();
-    dist[s] = 0;
-    heap.push(Reverse((0u128, s as u32)));
-    while let Some(Reverse((d, x))) = heap.pop() {
-        let x = x as usize;
-        if d > dist[x] {
+    dt[t] = 0;
+    heap.push(Reverse((0u128, t as u32)));
+    while let Some(Reverse((d, y))) = heap.pop() {
+        if d > dt[s] {
+            break;
+        }
+        let y = y as usize;
+        if d > dt[y] {
             continue;
         }
-        if x == t {
-            let mut path = vec![t];
-            let mut cur = t;
-            while pred[cur] != NONE {
-                cur = pred[cur] as usize;
-                path.push(cur);
-            }
-            path.reverse();
-            return Some((d, path));
-        }
-        let (to, ws) = g.adj(x, false);
-        for (&y, &w) in to.iter().zip(ws) {
-            let yu = y as usize;
-            if blocked_nodes[yu] || blocked_arcs.contains(&(x as u32, y)) {
+        let (from, ws) = g.adj(y, g.directed);
+        for (&x, &w) in from.iter().zip(ws) {
+            let xu = x as usize;
+            if blocked_nodes[xu] || blocked_arcs.contains(&(x, y as u32)) {
                 continue;
             }
             let nd = d + step(weighted, w);
-            if nd < dist[yu] {
-                dist[yu] = nd;
-                pred[yu] = x as u32;
-                heap.push(Reverse((nd, y)));
+            if nd < dt[xu] {
+                dt[xu] = nd;
+                heap.push(Reverse((nd, x)));
             }
         }
     }
-    None
+    if dt[s] == INF {
+        return None;
+    }
+    // The cost of arc `x -> y` if it is usable and tight.
+    let tight = |x: usize, y: u32, w: u64| -> Option<u128> {
+        let (yu, c) = (y as usize, step(weighted, w));
+        (!blocked_nodes[yu]
+            && dt[yu] != INF
+            && c + dt[yu] == dt[x]
+            && !blocked_arcs.contains(&(x as u32, y)))
+        .then_some(c)
+    };
+    let mut on_path = vec![false; n];
+    let mut dead = vec![false; n];
+    let mut mark = vec![0u32; n];
+    let mut stamp = 0u32;
+    let mut path = vec![s];
+    on_path[s] = true;
+    let mut cur = s;
+    while cur != t {
+        let (to, ws) = g.adj(cur, false);
+        let mut next = None;
+        for (&y, &w) in to.iter().zip(ws) {
+            let yu = y as usize;
+            if on_path[yu] || dead[yu] {
+                continue;
+            }
+            let Some(c) = tight(cur, y, w) else {
+                continue;
+            };
+            if c == 0 && yu != t {
+                // Search the zero-cost tight arcs off the path for `t` or a positive tight arc.
+                stamp += 1;
+                mark[yu] = stamp;
+                let (mut stack, mut seen) = (vec![yu], vec![yu]);
+                let mut found = false;
+                'explore: while let Some(z) = stack.pop() {
+                    let (zt, zw) = g.adj(z, false);
+                    for (&u, &wu) in zt.iter().zip(zw) {
+                        let uu = u as usize;
+                        let Some(cu) = tight(z, u, wu) else {
+                            continue;
+                        };
+                        if cu > 0 || uu == t {
+                            found = true;
+                            break 'explore;
+                        }
+                        if !on_path[uu] && !dead[uu] && mark[uu] != stamp {
+                            mark[uu] = stamp;
+                            seen.push(uu);
+                            stack.push(uu);
+                        }
+                    }
+                }
+                if !found {
+                    for z in seen {
+                        dead[z] = true;
+                    }
+                    continue;
+                }
+            }
+            next = Some(yu);
+            break;
+        }
+        let y = next?;
+        on_path[y] = true;
+        path.push(y);
+        cur = y;
+    }
+    Some((dt[s], path))
 }
 
 fn path_cost(g: &Frozen, path: &[usize], weighted: bool) -> u128 {
@@ -563,4 +812,404 @@ pub fn k_shortest_paths(
         .into_iter()
         .map(|(c, p)| (c, ids_path(&g, &p)))
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use super::super::cycles::all_simple_paths;
+    use super::super::rng::Rng;
+    use super::*;
+    use crate::graph::Graph;
+
+    fn snapshot(directed: bool, nodes: &[&str], edges: &[(&str, &str, u64)]) -> Snapshot {
+        let mut names: BTreeSet<&str> = nodes.iter().copied().collect();
+        for &(u, v, _) in edges {
+            names.extend([u, v]);
+        }
+        let mut g = Graph::new(directed);
+        g.add_nodes(names).unwrap();
+        g.add_edges(edges.iter().copied()).unwrap();
+        g.commit("test")
+    }
+
+    fn strs(nodes: &[std::sync::Arc<str>]) -> Vec<&str> {
+        nodes.iter().map(|s| &**s).collect()
+    }
+
+    /// A random graph on `n` nodes `"0"`, `"1"`, ... with weights in `0..=wmax`.
+    fn random_snapshot(
+        rng: &mut Rng,
+        directed: bool,
+        n: usize,
+        m: usize,
+        wmax: u64,
+    ) -> (Snapshot, Vec<(usize, usize, u64)>) {
+        let names: Vec<String> = (0..n).map(|i| format!("{i:02}")).collect();
+        let mut seen = BTreeSet::new();
+        let mut edges = Vec::new();
+        for _ in 0..m {
+            let (u, v) = (rng.below(n as u64) as usize, rng.below(n as u64) as usize);
+            let key = if directed {
+                (u, v)
+            } else {
+                (u.min(v), u.max(v))
+            };
+            if u != v && seen.insert(key) {
+                edges.push((u, v, rng.below(wmax + 1)));
+            }
+        }
+        let refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+        let named: Vec<(&str, &str, u64)> = edges
+            .iter()
+            .map(|&(u, v, w)| (refs[u], refs[v], w))
+            .collect();
+        (snapshot(directed, &refs, &named), edges)
+    }
+
+    /// All-pairs distances by Floyd–Warshall (`None` if unreachable).
+    fn all_pairs(
+        n: usize,
+        directed: bool,
+        edges: &[(usize, usize, u64)],
+        weighted: bool,
+    ) -> Vec<Vec<Option<u128>>> {
+        let mut d = vec![vec![None; n]; n];
+        for (v, row) in d.iter_mut().enumerate() {
+            row[v] = Some(0);
+        }
+        for &(u, v, w) in edges {
+            let w = if weighted { u128::from(w) } else { 1 };
+            for (a, b) in [(u, v), (v, u)]
+                .into_iter()
+                .take(if directed { 1 } else { 2 })
+            {
+                if d[a][b].is_none_or(|x| w < x) {
+                    d[a][b] = Some(w);
+                }
+            }
+        }
+        for k in 0..n {
+            for i in 0..n {
+                for j in 0..n {
+                    if let (Some(a), Some(b)) = (d[i][k], d[k][j])
+                        && d[i][j].is_none_or(|x| a + b < x)
+                    {
+                        d[i][j] = Some(a + b);
+                    }
+                }
+            }
+        }
+        d
+    }
+
+    #[test]
+    fn voronoi_ties_go_to_the_smaller_center() {
+        let s = snapshot(true, &[], &[("a", "x", 1), ("x", "t", 1), ("b", "t", 2)]);
+        for centers in [["a", "b"], ["b", "a"]] {
+            let (cells, unreachable) = voronoi_cells(&s, &centers, true).unwrap();
+            assert_eq!(strs(&cells["a"]), ["a", "t", "x"]);
+            assert_eq!(strs(&cells["b"]), ["b"]);
+            assert!(unreachable.is_empty());
+        }
+        // A zero-cost arc between centers keeps both cells; `y` is equally far from both.
+        let s = snapshot(true, &[], &[("a", "b", 0), ("b", "y", 1)]);
+        let (cells, _) = voronoi_cells(&s, &["b", "a"], true).unwrap();
+        assert_eq!(strs(&cells["a"]), ["a", "y"]);
+        assert_eq!(strs(&cells["b"]), ["b"]);
+    }
+
+    #[test]
+    fn voronoi_cells_match_the_smallest_distance_and_center() {
+        let mut rng = Rng::new(13);
+        for round in 0..300 {
+            let directed = round % 2 == 0;
+            let weighted = round % 3 != 0;
+            let n = 2 + rng.below(9) as usize;
+            let (s, edges) = random_snapshot(&mut rng, directed, n, 2 * n, 3);
+            let d = all_pairs(n, directed, &edges, weighted);
+            let k = 1 + rng.below(3) as usize;
+            let mut centers = rng.sample(n, k);
+            rng.shuffle(&mut centers);
+            let ids: Vec<String> = centers.iter().map(|c| format!("{c:02}")).collect();
+            let refs: Vec<&str> = ids.iter().map(|s| s.as_str()).collect();
+            let (cells, unreachable) = voronoi_cells(&s, &refs, weighted).unwrap();
+            let mut owner = BTreeMap::new();
+            for (c, members) in &cells {
+                for v in members {
+                    assert!(owner.insert(v.to_string(), c.to_string()).is_none());
+                }
+            }
+            for v in 0..n {
+                let best = centers
+                    .iter()
+                    .filter_map(|&c| d[c][v].map(|x| (x, c)))
+                    .min()
+                    .map(|(_, c)| if centers.contains(&v) { v } else { c });
+                let id = format!("{v:02}");
+                match best {
+                    Some(c) => assert_eq!(owner[&id], format!("{c:02}"), "round {round} node {v}"),
+                    None => assert!(unreachable.iter().any(|u| **u == *id)),
+                }
+            }
+        }
+    }
+
+    /// Every simple path `s → t` with its cost, sorted by cost, then by its nodes.
+    fn simple_paths(
+        n: usize,
+        directed: bool,
+        edges: &[(usize, usize, u64)],
+        weighted: bool,
+        s: usize,
+        t: usize,
+    ) -> Vec<(u128, Vec<usize>)> {
+        fn extend(
+            adj: &[Vec<(usize, u128)>],
+            t: usize,
+            path: &mut Vec<usize>,
+            cost: u128,
+            out: &mut Vec<(u128, Vec<usize>)>,
+        ) {
+            let x = path[path.len() - 1];
+            if x == t {
+                out.push((cost, path.clone()));
+                return;
+            }
+            for &(y, c) in &adj[x] {
+                if !path.contains(&y) {
+                    path.push(y);
+                    extend(adj, t, path, cost + c, out);
+                    path.pop();
+                }
+            }
+        }
+        let mut adj = vec![Vec::new(); n];
+        for &(u, v, w) in edges {
+            let c = if weighted { u128::from(w) } else { 1 };
+            adj[u].push((v, c));
+            if !directed {
+                adj[v].push((u, c));
+            }
+        }
+        let mut out = Vec::new();
+        extend(&adj, t, &mut vec![s], 0, &mut out);
+        out.sort_unstable();
+        out
+    }
+
+    #[test]
+    fn k_shortest_paths_order_equal_lengths_by_ids() {
+        let s = snapshot(true, &[], &[("s", "a", 1), ("a", "t", 1), ("s", "t", 2)]);
+        let got = |k| -> Vec<(u128, String)> {
+            k_shortest_paths(&s, "s", "t", k, true)
+                .unwrap()
+                .into_iter()
+                .map(|(c, p)| (c, strs(&p).join("-")))
+                .collect()
+        };
+        assert_eq!(got(1), [(2, "s-a-t".to_string())]);
+        assert_eq!(got(2), [(2, "s-a-t".to_string()), (2, "s-t".to_string())]);
+        // Zero-cost cycles: `0 -> 1 -> 0` must not trap the walk, and `0 -> 2 -> 3` follows.
+        let s = snapshot(
+            true,
+            &[],
+            &[
+                ("0", "1", 0),
+                ("1", "0", 0),
+                ("0", "2", 0),
+                ("2", "3", 1),
+                ("1", "3", 2),
+            ],
+        );
+        let paths = k_shortest_paths(&s, "0", "3", 3, true).unwrap();
+        let paths: Vec<(u128, Vec<&str>)> = paths.iter().map(|(c, p)| (*c, strs(p))).collect();
+        assert_eq!(paths, [(1, vec!["0", "2", "3"]), (2, vec!["0", "1", "3"])]);
+    }
+
+    #[test]
+    fn k_shortest_paths_match_exhaustive_enumeration() {
+        let mut rng = Rng::new(14);
+        for round in 0..400 {
+            let directed = round % 2 == 0;
+            let weighted = round % 4 != 0;
+            let n = 2 + rng.below(6) as usize;
+            let (snap, edges) = random_snapshot(&mut rng, directed, n, 2 * n, 3);
+            let (s, t) = (rng.below(n as u64) as usize, rng.below(n as u64) as usize);
+            let want = simple_paths(n, directed, &edges, weighted, s, t);
+            for k in [1, 2, 3, 8] {
+                let got =
+                    k_shortest_paths(&snap, &format!("{s:02}"), &format!("{t:02}"), k, weighted)
+                        .unwrap();
+                let got: Vec<(u128, Vec<String>)> = got
+                    .into_iter()
+                    .map(|(c, p)| (c, p.iter().map(|x| x.to_string()).collect()))
+                    .collect();
+                let want: Vec<(u128, Vec<String>)> = want
+                    .iter()
+                    .take(k)
+                    .map(|(c, p)| (*c, p.iter().map(|v| format!("{v:02}")).collect()))
+                    .collect();
+                assert_eq!(got, want, "round {round}, k {k}");
+            }
+        }
+    }
+
+    /// A complete zero-cost digraph on `0..k`, entered and left only through `0`: the only
+    /// simple path `s → t` is `s, 0, t`, but an unpruned enumeration tries every order of the
+    /// other `k - 1` nodes.
+    fn trap(k: usize, directed: bool) -> Snapshot {
+        let names: Vec<String> = (0..k).map(|i| i.to_string()).collect();
+        let mut edges: Vec<(&str, &str, u64)> = vec![("s", "0", 1), ("0", "t", 1)];
+        for u in &names {
+            for v in &names {
+                if u != v && (directed || u < v) {
+                    edges.push((u, v, 0));
+                }
+            }
+        }
+        snapshot(directed, &[], &edges)
+    }
+
+    #[test]
+    fn path_enumerations_skip_dead_zero_cost_cycles() {
+        for directed in [true, false] {
+            let s = trap(13, directed);
+            for weighted in [true, false] {
+                let paths = all_shortest_paths(&s, "s", "t", weighted).unwrap();
+                assert_eq!(
+                    paths.iter().map(|p| strs(p)).collect::<Vec<_>>(),
+                    [["s", "0", "t"]]
+                );
+            }
+            for cutoff in [None, Some(2), Some(5)] {
+                let paths = all_simple_paths(&s, "s", &["t"], cutoff).unwrap();
+                assert_eq!(
+                    paths.iter().map(|p| strs(p)).collect::<Vec<_>>(),
+                    [["s", "0", "t"]]
+                );
+            }
+            let paths = all_simple_paths(&s, "s", &["t", "s", "0"], None).unwrap();
+            let want: [&[&str]; 3] = [&["s"], &["s", "0"], &["s", "0", "t"]];
+            assert_eq!(paths.iter().map(|p| strs(p)).collect::<Vec<_>>(), want);
+        }
+    }
+
+    #[test]
+    fn path_enumerations_reuse_their_searches_along_long_paths() {
+        // One search for the whole path rather than one per step (quadratic work).
+        let n = 40_000;
+        let names: Vec<String> = (0..n).map(|i| format!("{i:06}")).collect();
+        let edges: Vec<(&str, &str, u64)> = names
+            .windows(2)
+            .map(|w| (w[0].as_str(), w[1].as_str(), 0))
+            .collect();
+        for directed in [true, false] {
+            let s = snapshot(directed, &[], &edges);
+            let (first, last) = (names[0].as_str(), names[n - 1].as_str());
+            let paths = all_simple_paths(&s, first, &[last], None).unwrap();
+            assert_eq!(paths.len(), 1);
+            assert_eq!(paths[0].len(), n);
+            let paths = all_shortest_paths(&s, first, last, true).unwrap();
+            assert_eq!(paths.len(), 1);
+            assert_eq!(paths[0].len(), n);
+        }
+    }
+
+    #[test]
+    fn all_shortest_paths_match_exhaustive_enumeration() {
+        let mut rng = Rng::new(15);
+        for round in 0..600 {
+            let directed = round % 2 == 0;
+            let weighted = round % 4 != 0;
+            let n = 2 + rng.below(7) as usize;
+            // Weights in 0..=1 make zero-cost cycles common.
+            let (snap, edges) = random_snapshot(&mut rng, directed, n, 3 * n, 1 + round as u64 % 2);
+            let (s, t) = (rng.below(n as u64) as usize, rng.below(n as u64) as usize);
+            let all = simple_paths(n, directed, &edges, weighted, s, t);
+            let want: Vec<Vec<String>> = all
+                .iter()
+                .take_while(|(c, _)| *c == all[0].0)
+                .map(|(_, p)| p.iter().map(|v| format!("{v:02}")).collect())
+                .collect();
+            let got = all_shortest_paths(&snap, &format!("{s:02}"), &format!("{t:02}"), weighted)
+                .unwrap();
+            let got: Vec<Vec<String>> = got
+                .iter()
+                .map(|p| p.iter().map(|x| x.to_string()).collect())
+                .collect();
+            assert_eq!(got, want, "round {round}");
+        }
+    }
+
+    #[test]
+    fn all_simple_paths_match_the_unpruned_search() {
+        /// NetworkX's depth-first enumeration without pruning.
+        fn unpruned(
+            adj: &[Vec<usize>],
+            targets: &BTreeSet<usize>,
+            cutoff: usize,
+            path: &mut Vec<usize>,
+            out: &mut Vec<Vec<usize>>,
+        ) {
+            let v = path[path.len() - 1];
+            for &u in &adj[v] {
+                if path.contains(&u) {
+                    continue;
+                }
+                if targets.contains(&u) {
+                    out.push(path.iter().copied().chain([u]).collect());
+                }
+                let more = targets.iter().any(|t| *t != u && !path.contains(t));
+                if path.len() < cutoff && more {
+                    path.push(u);
+                    unpruned(adj, targets, cutoff, path, out);
+                    path.pop();
+                }
+            }
+        }
+        let mut rng = Rng::new(16);
+        for round in 0..600 {
+            let directed = round % 2 == 0;
+            let n = 1 + rng.below(8) as usize;
+            let m = rng.below(3 * n as u64 + 1) as usize;
+            let (snap, edges) = random_snapshot(&mut rng, directed, n, m, 1);
+            let mut adj = vec![Vec::new(); n];
+            for &(u, v, _) in &edges {
+                adj[u].push(v);
+                if !directed {
+                    adj[v].push(u);
+                }
+            }
+            for list in &mut adj {
+                list.sort_unstable();
+            }
+            let s = rng.below(n as u64) as usize;
+            let k = 1 + rng.below(3) as usize;
+            let targets: BTreeSet<usize> = (0..k).map(|_| rng.below(n as u64) as usize).collect();
+            let names: Vec<String> = targets.iter().map(|t| format!("{t:02}")).collect();
+            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+            for cutoff in [None, Some(0), Some(1), Some(2), Some(3)] {
+                let limit = cutoff.unwrap_or(n - 1);
+                let mut want = Vec::new();
+                if targets.contains(&s) {
+                    want.push(vec![s]);
+                }
+                if limit > 0 && targets.iter().any(|&t| t != s) {
+                    unpruned(&adj, &targets, limit, &mut vec![s], &mut want);
+                }
+                let want: Vec<Vec<String>> = want
+                    .iter()
+                    .map(|p| p.iter().map(|v| format!("{v:02}")).collect())
+                    .collect();
+                let got = all_simple_paths(&snap, &format!("{s:02}"), &refs, cutoff).unwrap();
+                let got: Vec<Vec<String>> = got
+                    .iter()
+                    .map(|p| p.iter().map(|x| x.to_string()).collect())
+                    .collect();
+                assert_eq!(got, want, "round {round}, cutoff {cutoff:?}");
+            }
+        }
+    }
 }

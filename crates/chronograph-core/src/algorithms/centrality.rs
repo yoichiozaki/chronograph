@@ -116,6 +116,107 @@ struct Brandes<'g> {
     pos: Vec<u32>,
     order: Vec<u32>,
     heap: BinaryHeap<Reverse<(u128, u32)>>,
+    /// Path counts with an unbounded exponent, used instead of `sigma` for a source whose
+    /// counts exceed [`WIDE_COUNTS`].
+    wide: Vec<Count>,
+    use_wide: bool,
+    /// Whether the graph has zero-weight arcs between distinct nodes (weighted searches).
+    zero_weights: bool,
+    /// Whether the current source reaches a zero-weight arc between two equally distant
+    /// nodes; then `topo` orders the counting arcs and `comp` holds the strongly connected
+    /// components of those zero-weight arcs.
+    plateaus: bool,
+    source: usize,
+    topo: Vec<u32>,
+    comp: Vec<u32>,
+}
+
+/// Path counts above `2^512` switch to [`Count`]. Below it every quotient and product of the
+/// accumulation is a normal `f64`, where both representations round identically.
+const WIDE_COUNTS: f64 = f64::from_bits(1535 << 52);
+
+/// `2^e` for `-1022 <= e <= 1023`.
+fn pow2(e: i64) -> f64 {
+    f64::from_bits(((e + 1023) as u64) << 52)
+}
+
+/// A nonnegative path count `m · 2^e` with `m` in `[1, 2)` (or zero) and an exponent that
+/// cannot overflow. Its sums, quotients and products round exactly like `f64` arithmetic on
+/// the same values whenever that stays in the normal range.
+#[derive(Clone, Copy, Debug)]
+struct Count {
+    m: f64,
+    e: i64,
+}
+
+impl Count {
+    const ZERO: Count = Count { m: 0.0, e: 0 };
+    const ONE: Count = Count { m: 1.0, e: 0 };
+
+    /// `x · 2^e` for a finite `x >= 0`.
+    fn of(x: f64, e: i64) -> Count {
+        if x == 0.0 {
+            return Count::ZERO;
+        }
+        let (x, e) = if x < f64::MIN_POSITIVE {
+            (x * pow2(64), e - 64)
+        } else {
+            (x, e)
+        };
+        let bits = x.to_bits();
+        let exponent = ((bits >> 52) & 0x7ff) as i64 - 1023;
+        Count {
+            m: f64::from_bits((bits & ((1 << 52) - 1)) | (1023 << 52)),
+            e: e + exponent,
+        }
+    }
+
+    fn add(self, other: Count) -> Count {
+        if self.m == 0.0 {
+            return other;
+        }
+        if other.m == 0.0 {
+            return self;
+        }
+        let (a, b) = if self.e >= other.e {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        // Beyond 64 binary places `b` is below half an ulp of `a` and rounds away.
+        let gap = a.e - b.e;
+        if gap > 64 {
+            return a;
+        }
+        Count::of(a.m + b.m * pow2(-gap), a.e)
+    }
+
+    /// `x / self` for a finite `x >= 0` (`self` is not zero).
+    fn divide(self, x: f64) -> Count {
+        let x = Count::of(x, 0);
+        if x.m == 0.0 {
+            return Count::ZERO;
+        }
+        Count::of(x.m / self.m, x.e - self.e)
+    }
+
+    /// `self · other` as an `f64` (rounded once; `inf` or `0` outside its range).
+    fn times(self, other: Count) -> f64 {
+        if self.m == 0.0 || other.m == 0.0 {
+            return 0.0;
+        }
+        let (m, e) = (self.m * other.m, self.e + other.e);
+        if e > 1023 {
+            f64::INFINITY
+        } else if e >= -1022 {
+            m * pow2(e)
+        } else if e >= -2044 {
+            // Exact into the lowest normal binade, then one rounding into the subnormals.
+            m * pow2(-1022) * pow2(e + 1022)
+        } else {
+            0.0
+        }
+    }
 }
 
 impl<'g> Brandes<'g> {
@@ -130,12 +231,210 @@ impl<'g> Brandes<'g> {
             pos: vec![NONE; n],
             order: Vec::new(),
             heap: BinaryHeap::new(),
+            wide: Vec::new(),
+            use_wide: false,
+            zero_weights: weighted
+                && (0..n).any(|v| {
+                    g.out(v)
+                        .iter()
+                        .zip(g.out_w(v))
+                        .any(|(&y, &w)| w == 0 && y as usize != v)
+                }),
+            plateaus: false,
+            source: 0,
+            topo: Vec::new(),
+            comp: vec![NONE; n],
         }
     }
 
-    /// Counts shortest paths from `s`: `sigma[v]` paths reach `v`, settled in `order`. With
-    /// zero-weight edges, an edge between equally distant nodes counts only in settle order.
+    /// Counts shortest paths from `s`: `sigma[v]` paths reach `v`; `sequence()` orders the
+    /// reached nodes so that every counting arc goes forward.
+    ///
+    /// A shortest path may run along zero-weight arcs between equally distant nodes. Where
+    /// those arcs form no cycle, all of them count, in a topological order of the counting
+    /// arcs. Inside a strongly connected set of them (every zero-weight undirected edge is
+    /// one) the number of simple paths is #P-hard to count, so there an arc counts only from
+    /// the endpoint the search settled first.
     fn count(&mut self, s: usize) {
+        self.search(s);
+        self.source = s;
+        self.plateaus = self.zero_weights && self.reaches_plateau();
+        if self.plateaus {
+            self.order_plateaus();
+            self.recount();
+        }
+        self.use_wide = self
+            .order
+            .iter()
+            .any(|&v| self.sigma[v as usize] > WIDE_COUNTS);
+        if self.use_wide {
+            self.widen();
+        }
+    }
+
+    /// The reached nodes, ordered so that every counting arc goes forward.
+    fn sequence(&self) -> &[u32] {
+        if self.plateaus {
+            &self.topo
+        } else {
+            &self.order
+        }
+    }
+
+    /// Whether arc `x -> y` of weight `w` lies on the counted shortest paths.
+    fn counts(&self, x: usize, y: usize, w: u64) -> bool {
+        if x == y
+            || y == self.source
+            || self.pos[x] == NONE
+            || self.pos[y] == NONE
+            || self.dist[x] + step(self.weighted, w) != self.dist[y]
+        {
+            return false;
+        }
+        (self.plateaus && self.comp[x] != self.comp[y]) || self.pos[x] < self.pos[y]
+    }
+
+    /// Whether some zero-weight arc joins two distinct reached nodes at equal distance.
+    fn reaches_plateau(&self) -> bool {
+        self.order.iter().any(|&x| {
+            let x = x as usize;
+            self.g.out(x).iter().zip(self.g.out_w(x)).any(|(&y, &w)| {
+                let y = y as usize;
+                w == 0 && y != x && y != self.source && self.dist[y] == self.dist[x]
+            })
+        })
+    }
+
+    /// Strongly connected components of the zero-weight arcs between reached nodes at equal
+    /// distance (iterative Tarjan) into `comp`, then a topological order of the counting arcs
+    /// into `topo` (Kahn's algorithm, ties by settle order).
+    fn order_plateaus(&mut self) {
+        let n = self.g.n();
+        let zero = |b: &Self, x: usize, y: usize, w: u64| {
+            w == 0 && x != y && y != b.source && b.pos[y] != NONE && b.dist[y] == b.dist[x]
+        };
+        let mut index = vec![NONE; n];
+        let mut low = vec![0u32; n];
+        let mut on_stack = vec![false; n];
+        let mut stack: Vec<u32> = Vec::new();
+        let mut calls: Vec<(u32, u32)> = Vec::new();
+        let (mut next_index, mut next_comp) = (0u32, 0u32);
+        for i in 0..self.order.len() {
+            let root = self.order[i] as usize;
+            if index[root] != NONE {
+                continue;
+            }
+            index[root] = next_index;
+            low[root] = next_index;
+            next_index += 1;
+            stack.push(root as u32);
+            on_stack[root] = true;
+            calls.push((root as u32, 0));
+            while let Some(&mut (x, ref mut k)) = calls.last_mut() {
+                let x = x as usize;
+                let (to, ws) = (self.g.out(x), self.g.out_w(x));
+                if (*k as usize) < to.len() {
+                    let (y, w) = (to[*k as usize] as usize, ws[*k as usize]);
+                    *k += 1;
+                    if !zero(self, x, y, w) {
+                        continue;
+                    }
+                    if index[y] == NONE {
+                        index[y] = next_index;
+                        low[y] = next_index;
+                        next_index += 1;
+                        stack.push(y as u32);
+                        on_stack[y] = true;
+                        calls.push((y as u32, 0));
+                    } else if on_stack[y] {
+                        low[x] = low[x].min(index[y]);
+                    }
+                    continue;
+                }
+                calls.pop();
+                if let Some(&(parent, _)) = calls.last() {
+                    let parent = parent as usize;
+                    low[parent] = low[parent].min(low[x]);
+                }
+                if low[x] == index[x] {
+                    while let Some(y) = stack.pop() {
+                        on_stack[y as usize] = false;
+                        self.comp[y as usize] = next_comp;
+                        if y as usize == x {
+                            break;
+                        }
+                    }
+                    next_comp += 1;
+                }
+            }
+        }
+        // Kahn's algorithm over the counting arcs; the source is the only node without one.
+        let mut indegree = vec![0u32; n];
+        for &x in &self.order {
+            let x = x as usize;
+            for (&y, &w) in self.g.out(x).iter().zip(self.g.out_w(x)) {
+                if self.counts(x, y as usize, w) {
+                    indegree[y as usize] += 1;
+                }
+            }
+        }
+        self.topo.clear();
+        let mut ready = BinaryHeap::from([Reverse(self.pos[self.source])]);
+        while let Some(Reverse(p)) = ready.pop() {
+            let x = self.order[p as usize] as usize;
+            self.topo.push(x as u32);
+            for (&y, &w) in self.g.out(x).iter().zip(self.g.out_w(x)) {
+                let y = y as usize;
+                if self.counts(x, y, w) {
+                    indegree[y] -= 1;
+                    if indegree[y] == 0 {
+                        ready.push(Reverse(self.pos[y]));
+                    }
+                }
+            }
+        }
+        if self.topo.len() != self.order.len() {
+            // The counting arcs are acyclic; this only guards the accumulation.
+            self.topo.clone_from(&self.order);
+        }
+    }
+
+    /// Counts the paths again in `topo` order over the counting arcs.
+    fn recount(&mut self) {
+        for &v in &self.order {
+            self.sigma[v as usize] = 0.0;
+        }
+        self.sigma[self.source] = 1.0;
+        for i in 0..self.topo.len() {
+            let x = self.topo[i] as usize;
+            for (&y, &w) in self.g.out(x).iter().zip(self.g.out_w(x)) {
+                if self.counts(x, y as usize, w) {
+                    self.sigma[y as usize] += self.sigma[x];
+                }
+            }
+        }
+    }
+
+    /// Recounts the paths of the current search as [`Count`]s, adding the same terms in the
+    /// same order as the search (or [`Brandes::recount`]) did, so the counts are those `f64`
+    /// would give without overflow.
+    fn widen(&mut self) {
+        self.wide.clear();
+        self.wide.resize(self.g.n(), Count::ZERO);
+        self.wide[self.source] = Count::ONE;
+        for i in 0..self.sequence().len() {
+            let x = self.sequence()[i] as usize;
+            let (to, ws) = self.g.adj(x, false);
+            for (&y, &w) in to.iter().zip(ws) {
+                let y = y as usize;
+                if self.counts(x, y, w) {
+                    self.wide[y] = self.wide[y].add(self.wide[x]);
+                }
+            }
+        }
+    }
+
+    fn search(&mut self, s: usize) {
         for &v in &self.order {
             let v = v as usize;
             self.dist[v] = INF;
@@ -191,25 +490,32 @@ impl<'g> Brandes<'g> {
         }
     }
 
-    /// Accumulates dependencies in reverse settle order: `plus(w)` is the share of paths that
-    /// end at `w` (1 for all pairs). Calls `arc(entry, c)` for the in-adjacency entry of every
-    /// shortest-path arc with the dependency `c` it carries.
+    /// Accumulates dependencies in reverse `sequence()` order: `plus(w)` is the share of paths
+    /// that end at `w` (1 for all pairs). Calls `arc(entry, c)` for the in-adjacency entry of
+    /// every counting arc with the dependency `c` it carries.
     fn accumulate(&mut self, plus: impl Fn(usize) -> f64, mut arc: impl FnMut(usize, f64)) {
         let directed = self.g.directed;
         for i in (0..self.order.len()).rev() {
-            let w = self.order[i] as usize;
-            let coeff = (plus(w) + self.delta[w]) / self.sigma[w];
+            let w = self.sequence()[i] as usize;
+            let total = plus(w) + self.delta[w];
+            let coeff = total / self.sigma[w];
+            let wide_coeff = if self.use_wide {
+                self.wide[w].divide(total)
+            } else {
+                Count::ZERO
+            };
             let start = self.g.inc_start(w);
             let (from, ws) = self.g.adj(w, directed);
             for (k, (&v, &wt)) in from.iter().zip(ws).enumerate() {
                 let v = v as usize;
-                if self.pos[v] == NONE
-                    || self.pos[v] >= self.pos[w]
-                    || self.dist[v] + step(self.weighted, wt) != self.dist[w]
-                {
+                if !self.counts(v, w, wt) {
                     continue;
                 }
-                let c = self.sigma[v] * coeff;
+                let c = if self.use_wide {
+                    self.wide[v].times(wide_coeff)
+                } else {
+                    self.sigma[v] * coeff
+                };
                 self.delta[v] += c;
                 arc(start + k, c);
             }
@@ -468,8 +774,44 @@ fn in_products(g: &Frozen, x: &[f64], weighted: bool, out: &mut [f64]) {
     }
 }
 
+/// The binary exponent `floor(log2 x)` of a finite `x > 0`.
+fn exponent(x: f64) -> i64 {
+    let bits = x.to_bits();
+    match ((bits >> 52) & 0x7ff) as i64 {
+        0 => -1011 - i64::from((bits & ((1 << 52) - 1)).leading_zeros()),
+        e => e - 1023,
+    }
+}
+
+/// `x · 2^k`, exact unless the result leaves the normal range.
+fn times_pow2(mut x: f64, mut k: i64) -> f64 {
+    while k > 1023 {
+        x *= pow2(1023);
+        k -= 1023;
+    }
+    while k < -1022 {
+        x *= pow2(-1022);
+        k += 1022;
+    }
+    x * pow2(k)
+}
+
+/// Euclidean norm, with the squares summed at the scale of the largest entry so that they
+/// neither overflow nor underflow; where they would not, the result is that of the plain sum.
 fn norm2(x: &[f64]) -> f64 {
-    x.iter().map(|v| v * v).sum::<f64>().sqrt()
+    let top = x.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    if top == 0.0 || !top.is_finite() {
+        return top;
+    }
+    let k = exponent(top);
+    let sum: f64 = x
+        .iter()
+        .map(|&v| {
+            let y = times_pow2(v, -k);
+            y * y
+        })
+        .sum();
+    times_pow2(sum.sqrt(), k)
 }
 
 /// Eigenvector centrality by power iteration on `A + I` (in-edges, so a node is central when
@@ -536,9 +878,15 @@ pub fn katz_centrality(
         std::mem::swap(&mut x, &mut next);
         if err < n as f64 * tol {
             if normalized {
-                let s = norm2(&x);
-                let s = if s == 0.0 { 1.0 } else { 1.0 / s };
-                x.iter_mut().for_each(|y| *y *= s);
+                // Scale by a power of two first, so that neither the norm nor its reciprocal
+                // overflows or underflows; exact where the plain computation was.
+                let top = x.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+                if top > 0.0 && top.is_finite() {
+                    let k = exponent(top);
+                    x.iter_mut().for_each(|y| *y = times_pow2(*y, -k));
+                    let s = 1.0 / norm2(&x);
+                    x.iter_mut().for_each(|y| *y *= s);
+                }
             }
             return Ok(to_map(&g, x.into_iter().enumerate()));
         }
@@ -725,4 +1073,241 @@ pub fn voterank(snapshot: &Snapshot, number_of_nodes: Option<usize>) -> Vec<Arc<
         }
     }
     to_ids(&g, winners)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::graph::Graph;
+
+    /// `s`, then `layers` layers of two nodes, then `t`, every node joined to both nodes of
+    /// the next layer: `2^layers` shortest `s`-`t` paths, half of them through each node.
+    fn ladder(layers: usize) -> Snapshot {
+        let mut levels = vec![vec!["s".to_string()]];
+        for i in 0..layers {
+            levels.push(vec![format!("{i:04}a"), format!("{i:04}b")]);
+        }
+        levels.push(vec!["t".to_string()]);
+        let mut g = Graph::directed();
+        g.add_nodes(levels.iter().flatten().map(String::as_str))
+            .unwrap();
+        for pair in levels.windows(2) {
+            for u in &pair[0] {
+                for v in &pair[1] {
+                    g.add_edge(u, v, 1).unwrap();
+                }
+            }
+        }
+        g.commit("ladder")
+    }
+
+    #[test]
+    fn path_counts_beyond_the_float_range_keep_their_ratios() {
+        for layers in [20, 1024, 1025, 1100] {
+            let s = ladder(layers);
+            for weighted in [false, true] {
+                let bc =
+                    betweenness_centrality_subset(&s, &["s"], &["t"], weighted, false).unwrap();
+                for (v, &x) in &bc {
+                    let want = if &**v == "s" || &**v == "t" { 0.0 } else { 0.5 };
+                    assert_eq!(x, want, "{layers} layers, node {v}");
+                }
+            }
+        }
+        let s = ladder(1100);
+        let bc = betweenness_centrality(&s, false, false, false);
+        assert!(bc.values().all(|x| x.is_finite()));
+        // Both nodes of a layer are symmetric.
+        assert_eq!(bc["0500a"], bc["0500b"]);
+        assert!(bc["0500a"] > 0.0);
+        let eb = edge_betweenness_centrality(&s, true, false);
+        assert!(eb.values().all(|x| x.is_finite() && *x > 0.0));
+    }
+
+    #[test]
+    fn katz_normalization_is_independent_of_the_scale_of_beta() {
+        let mut g = Graph::directed();
+        g.add_nodes(["x", "y"]).unwrap();
+        let s = g.commit("pair");
+        let half = std::f64::consts::FRAC_1_SQRT_2;
+        for beta in [1e200, 1e-200, 1e-310, 1.0, 3.0] {
+            let k = katz_centrality(&s, 0.1, beta, false, 100, 1e-6, true).unwrap();
+            for &x in k.values() {
+                assert!((x - half).abs() <= 2.0 * f64::EPSILON, "beta {beta}: {x}");
+            }
+            let norm: f64 = k.values().map(|x| x * x).sum();
+            assert!((norm - 1.0).abs() <= 4.0 * f64::EPSILON);
+            let raw = katz_centrality(&s, 0.1, beta, false, 100, 1e-6, false).unwrap();
+            assert!(raw.values().all(|&x| x == beta));
+        }
+        // Unchanged where the plain sum of squares neither overflows nor underflows.
+        let plain = |x: &[f64]| x.iter().map(|v| v * v).sum::<f64>().sqrt();
+        for x in [[3.0, 4.0], [0.1, 0.7], [3e100, -4e100], [1e-100, 2e-100]] {
+            assert_eq!(norm2(&x), plain(&x));
+        }
+        for (x, want) in [([3e200, 4e200], 5e200), ([3e-200, 4e-200], 5e-200)] {
+            assert!((norm2(&x) / want - 1.0).abs() <= 2.0 * f64::EPSILON);
+        }
+        assert_eq!(norm2(&[0.0, -0.0]), 0.0);
+    }
+
+    /// Node and arc betweenness (unnormalized, ordered pairs from `sources` to `targets`) by
+    /// enumerating every shortest simple path of a small directed graph.
+    fn brute_force(
+        n: usize,
+        arcs: &[(usize, usize, u64)],
+        sources: &[usize],
+        targets: &[usize],
+    ) -> (Vec<f64>, BTreeMap<(usize, usize), f64>) {
+        fn paths(
+            arcs: &[(usize, usize, u64)],
+            t: usize,
+            path: &mut Vec<usize>,
+            cost: u64,
+            out: &mut Vec<(u64, Vec<usize>)>,
+        ) {
+            let x = path[path.len() - 1];
+            if x == t {
+                out.push((cost, path.clone()));
+                return;
+            }
+            for &(u, v, w) in arcs {
+                if u == x && !path.contains(&v) {
+                    path.push(v);
+                    paths(arcs, t, path, cost + w, out);
+                    path.pop();
+                }
+            }
+        }
+        let mut node = vec![0.0; n];
+        let mut arc = BTreeMap::new();
+        for &s in sources {
+            for &t in targets {
+                if s == t {
+                    continue;
+                }
+                let mut all = Vec::new();
+                paths(arcs, t, &mut vec![s], 0, &mut all);
+                let Some(best) = all.iter().map(|p| p.0).min() else {
+                    continue;
+                };
+                let shortest: Vec<&Vec<usize>> =
+                    all.iter().filter(|p| p.0 == best).map(|p| &p.1).collect();
+                let share = 1.0 / shortest.len() as f64;
+                for p in shortest {
+                    for &v in &p[1..p.len() - 1] {
+                        node[v] += share;
+                    }
+                    for e in p.windows(2) {
+                        *arc.entry((e[0], e[1])).or_insert(0.0) += share;
+                    }
+                }
+            }
+        }
+        (node, arc)
+    }
+
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() <= 1e-9 * (1.0 + b.abs())
+    }
+
+    #[test]
+    fn zero_weight_arcs_between_equally_distant_nodes_count_every_path() {
+        // s -> a directly and through b at the same cost, whichever of a and b sorts first.
+        for (a, b) in [("a", "b"), ("b", "a")] {
+            let mut g = Graph::directed();
+            g.add_nodes(["s", a, b]).unwrap();
+            g.add_edges([("s", a, 1), ("s", b, 1), (b, a, 0)]).unwrap();
+            let snap = g.commit("dag");
+            let bc = betweenness_centrality_subset(&snap, &["s"], &[a], true, false).unwrap();
+            assert_eq!((bc[a], bc[b], bc["s"]), (0.0, 0.5, 0.0));
+            let eb = edge_betweenness_centrality(&snap, true, false);
+            let arc = |u: &str, v: &str| eb[&(Arc::from(u), Arc::from(v))];
+            assert_eq!((arc(b, a), arc("s", a), arc("s", b)), (1.5, 0.5, 1.5));
+            assert_eq!(betweenness_centrality(&snap, true, false, false)[b], 0.5);
+        }
+        // Random DAGs with zero weights and shuffled IDs against enumeration.
+        let mut rng = Rng::new(50);
+        for _ in 0..300 {
+            let n = 2 + rng.below(6) as usize;
+            let mut names: Vec<String> = (0..n).map(|i| format!("v{i}")).collect();
+            rng.shuffle(&mut names);
+            let mut arcs = Vec::new();
+            for u in 0..n {
+                for v in u + 1..n {
+                    if rng.below(3) != 0 {
+                        arcs.push((u, v, rng.below(3)));
+                    }
+                }
+            }
+            let mut g = Graph::directed();
+            g.add_nodes(names.iter().map(String::as_str)).unwrap();
+            g.add_edges(
+                arcs.iter()
+                    .map(|&(u, v, w)| (names[u].as_str(), names[v].as_str(), w)),
+            )
+            .unwrap();
+            let snap = g.commit("dag");
+            let all: Vec<usize> = (0..n).collect();
+            let (node, arc) = brute_force(n, &arcs, &all, &all);
+            let bc = betweenness_centrality(&snap, true, false, false);
+            for v in 0..n {
+                assert!(close(bc[names[v].as_str()], node[v]), "{arcs:?} {v}");
+            }
+            let eb = edge_betweenness_centrality(&snap, true, false);
+            for &(u, v, _) in &arcs {
+                let key = (Arc::from(names[u].as_str()), Arc::from(names[v].as_str()));
+                let want = arc.get(&(u, v)).copied().unwrap_or(0.0);
+                assert!(close(eb[&key], want), "{arcs:?} ({u}, {v})");
+            }
+            let (sources, targets) = (vec![0, n / 2], vec![n - 1, n / 2]);
+            let (node, _) = brute_force(n, &arcs, &sources, &targets);
+            let ids = |vs: &[usize]| vs.iter().map(|&v| names[v].clone()).collect::<Vec<_>>();
+            let (s, t) = (ids(&sources), ids(&targets));
+            let s: Vec<&str> = s.iter().map(String::as_str).collect();
+            let t: Vec<&str> = t.iter().map(String::as_str).collect();
+            let sub = betweenness_centrality_subset(&snap, &s, &t, true, false).unwrap();
+            for v in 0..n {
+                assert!(close(sub[names[v].as_str()], node[v]), "{arcs:?} {v}");
+            }
+        }
+        // Zero-weight cycles (every zero-weight undirected edge) stay finite and deterministic.
+        let mut g = Graph::undirected();
+        g.add_nodes(["a", "b", "c", "d"]).unwrap();
+        g.add_edges([
+            ("a", "b", 1),
+            ("a", "c", 1),
+            ("b", "c", 0),
+            ("b", "d", 1),
+            ("c", "d", 0),
+        ])
+        .unwrap();
+        let snap = g.commit("cycle");
+        let bc = betweenness_centrality(&snap, true, false, false);
+        assert!(bc.values().all(|x| x.is_finite() && *x >= 0.0));
+        assert_eq!(bc, betweenness_centrality(&snap, true, false, false));
+        assert!(
+            edge_betweenness_centrality(&snap, true, true)
+                .values()
+                .all(|x| x.is_finite())
+        );
+    }
+
+    #[test]
+    fn counts_round_like_floats() {
+        let x = Count::of(3.0, 0).add(Count::of(1.0, 60));
+        assert_eq!(x.times(Count::ONE), 3.0 + 2f64.powi(60));
+        let big = Count::of(1.5, 5000);
+        assert_eq!(big.divide(3.0).times(big), 3.0);
+        assert_eq!(Count::of(1.0, 3000).times(Count::of(1.0, -3001)), 0.5);
+        assert_eq!(Count::of(1.0, 1024).times(Count::ONE), f64::INFINITY);
+        assert_eq!(Count::of(1.0, -1074).times(Count::ONE), 2f64.powi(-1074));
+        assert_eq!(
+            Count::of(f64::MIN_POSITIVE / 4.0, 0).times(Count::ONE),
+            f64::MIN_POSITIVE / 4.0
+        );
+        assert_eq!(Count::of(0.1, 0).divide(0.3).times(Count::ONE), 0.3 / 0.1);
+    }
 }
