@@ -6,6 +6,7 @@ from __future__ import annotations
 import contextlib
 import io
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -48,6 +49,51 @@ class Arguments(unittest.TestCase):
             (["--workloads", "torus"], "--workloads must list distinct values"),
         ):
             self.assertRejected(bench_indexes.main, ["--profile", "smoke", *extra], fragment)
+
+
+def pilot(method: str = "A", workload: str = "ring", peak: int = 1_000, per: float = 100.0, requested: int = 100):
+    return bench.Pilot("sssp", workload, method, peak, per, requested)
+
+
+class RetentionPilot(unittest.TestCase):
+    """The memory pilot's estimate on stub data: 1,000 bytes of base peak plus 100 bytes per
+    retained sibling with the 1.25 margin, under a cap of 2,000 bytes, fits 8 siblings."""
+
+    def test_profile_counts_that_do_not_fit_are_limited(self) -> None:
+        self.assertTrue(pilot().estimate(3) <= 2_000 < pilot().estimate(100))
+        for requested in (100, 1_000):  # the standard and target defaults
+            self.assertEqual(bench.retention_limits([pilot(requested=requested)], 2_000), ({"sssp": 8}, []))
+
+    def test_explicit_smaller_counts_are_honoured(self) -> None:
+        self.assertEqual(bench.retention_limits([pilot(requested=5)], 2_000), ({"sssp": None}, []))
+        self.assertEqual(bench.retention_limits([pilot(requested=8)], 2_000), ({"sssp": None}, []))
+
+    def test_one_common_limit_for_every_method_and_workload(self) -> None:
+        pilots = [pilot("A"), pilot("C", per=10.0), pilot("A", "hub", per=200.0)]
+        self.assertEqual(bench.retention_limits(pilots, 2_000), ({"sssp": 4}, []))
+
+    def test_a_base_over_the_cap_refuses_the_run(self) -> None:
+        _, refusals = bench.retention_limits([pilot(), pilot("B", peak=3_000)], 2_000)
+        self.assertEqual(refusals, ["sssp/ring method B: the base process peaks at 3,000 bytes"])
+        _, refusals = bench.retention_limits([pilot(peak=3_000)], 2_000, retain=False)
+        self.assertEqual(len(refusals), 1)
+
+    def test_no_room_for_one_sibling_refuses_the_retain_family(self) -> None:
+        _, refusals = bench.retention_limits([pilot(peak=1_950)], 2_000)
+        self.assertIn("cannot hold one sibling per cohort", refusals[0])
+        self.assertEqual(bench.retention_limits([pilot(peak=1_950)], 2_000, retain=False), ({"sssp": None}, []))
+
+
+class MemoryLimits(unittest.TestCase):
+    def test_container_limits_are_read(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertEqual(bench.container_limits(root), [])
+            (root / "memory.max").write_text("1000000\n")
+            (root / "memory.current").write_text("200000\n")
+            self.assertEqual(bench.container_limits(root)[0][0], 800_000)
+            (root / "memory.max").write_text("max\n")
+            self.assertEqual(bench.container_limits(root), [])
 
 
 if __name__ == "__main__":

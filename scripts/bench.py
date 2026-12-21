@@ -3,7 +3,10 @@
 
 Runs ``chronograph-bench`` (release build) in independent processes: one method per process,
 1 warm-up + N measured repetitions, method order rotated per repetition, peak RSS measured by
-the OS for every child process. Raw JSON, a manifest (environment, commands, seeds, limits,
+the OS for every child process. A memory pilot first estimates every retained-sibling process for
+the requested sibling count and limits the retain family (one common count for all methods) or
+refuses the run when it would not fit under ``--memory-share`` of the available memory. Raw
+JSON, a manifest (environment, commands, seeds, limits,
 toolchain, source fingerprint) and per-process metadata are written under
 ``build/bench/<run-id>/``. Tables are produced separately by ``scripts/bench_report.py``.
 
@@ -14,6 +17,7 @@ PowerShell:  python scripts\\bench.py --profile standard --reps 5
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import datetime as _dt
 import json
 import os
@@ -34,7 +38,7 @@ FAMILIES = ("stream", "retain")
 KINDS = ("sssp", "conn")
 
 
-def available_memory_bytes() -> tuple[int, str]:
+def physical_memory_available() -> tuple[int, str]:
     if os.name == "nt":
         import ctypes
 
@@ -62,6 +66,45 @@ def available_memory_bytes() -> tuple[int, str]:
                 return int(line.split()[1]) * 1024, "/proc/meminfo MemAvailable"
     total = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
     return total // 2, "half of physical memory (no availability API)"
+
+
+def container_limits(root: Path = Path("/sys/fs/cgroup")) -> list[tuple[int, str]]:
+    """Room left under a cgroup memory limit (v2 `memory.max`, v1 `memory.limit_in_bytes`) of
+    this process's container, if any."""
+    found = []
+    for limit_file, usage_file in (
+        ("memory.max", "memory.current"),
+        ("memory/memory.limit_in_bytes", "memory/memory.usage_in_bytes"),
+    ):
+        try:
+            limit = (root / limit_file).read_text().strip()
+            usage = int((root / usage_file).read_text().strip())
+        except (OSError, ValueError):
+            continue
+        # cgroup v1 reports "no limit" as a number near 2**63.
+        if limit.isdigit() and int(limit) < 1 << 60:
+            found.append((max(int(limit) - usage, 0), f"cgroup {root / limit_file} minus usage"))
+    return found
+
+
+def process_limits() -> list[tuple[int, str]]:
+    """Address-space and data-segment limits (RLIMIT_AS, RLIMIT_DATA) the children inherit."""
+    try:
+        import resource
+    except ImportError:  # Windows
+        return []
+    found = []
+    for name in ("RLIMIT_AS", "RLIMIT_DATA"):
+        soft = resource.getrlimit(getattr(resource, name))[0]
+        if soft != resource.RLIM_INFINITY and soft > 0:
+            found.append((int(soft), f"{name} soft limit"))
+    return found
+
+
+def available_memory_bytes() -> tuple[int, str]:
+    """The most restrictive of available physical memory, the container's memory limit and the
+    process limits, with the source it came from."""
+    return min([physical_memory_available(), *container_limits(), *process_limits()], key=lambda x: x[0])
 
 
 def run_measured(argv: Sequence[str], timeout: float) -> tuple[int, float, int | None, str, str]:
@@ -130,6 +173,59 @@ def run_measured_posix(argv: Sequence[str], timeout: float) -> tuple[int, float,
 
 def measure(argv: Sequence[str], timeout: float) -> tuple[int, float, int | None, str, str]:
     return run_measured(argv, timeout) if os.name == "nt" else run_measured_posix(argv, timeout)
+
+
+# Siblings of every cohort the memory pilot retains, and the margin on its estimates.
+PILOT_SIBLINGS = 3
+SAFETY = 1.25
+
+
+@dataclasses.dataclass(frozen=True)
+class Pilot:
+    """One pilot process (retain family, PILOT_SIBLINGS siblings of every cohort)."""
+
+    kind: str
+    workload: str
+    method: str
+    peak: int  # bytes: the process's peak RSS (live heap after setup if the OS reported none)
+    per_sibling: float  # largest retained bytes per sibling over the cohorts
+    requested: int  # siblings per cohort the measured run asks for (override or profile)
+    wall_s: float = 0.0
+
+    def estimate(self, siblings: int) -> float:
+        """Peak of a process that retains `siblings` siblings of one cohort, with margin."""
+        return self.peak + self.per_sibling * siblings * SAFETY
+
+
+def retention_limits(pilots: Sequence[Pilot], cap: int, retain: bool = True) -> tuple[dict[str, int | None], list[str]]:
+    """The retained siblings per cohort that fit under `cap` for each kind, one common limit
+    for every method and workload of the kind (None: the requested count fits), and the reasons
+    to refuse the run: a pilot whose base process alone exceeds the cap (no family can run), or
+    a retain family that cannot hold even one sibling."""
+    limits: dict[str, int | None] = {}
+    refusals = []
+    for kind in dict.fromkeys(p.kind for p in pilots):
+        group = [p for p in pilots if p.kind == kind]
+        over = [p for p in group if p.peak > cap]
+        for p in over:
+            refusals.append(f"{kind}/{p.workload} method {p.method}: the base process peaks at {p.peak:,} bytes")
+        requested = max(p.requested for p in group)
+        if over or not retain:
+            limits[kind] = None
+            continue
+        fits = min(
+            (int((cap - p.peak) / (p.per_sibling * SAFETY)) for p in group if p.per_sibling > 0),
+            default=requested,
+        )
+        if fits < 1:
+            refusals.append(
+                f"{kind}: the retain family cannot hold one sibling per cohort under the cap "
+                "(--families stream measures the stream family alone)"
+            )
+            limits[kind] = None
+        else:
+            limits[kind] = None if fits >= requested else fits
+    return limits, refusals
 
 
 def peak_rss_method() -> str:
@@ -220,13 +316,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     avail, avail_src = available_memory_bytes()
     cap = int(avail * args.memory_share)
 
-    # Pilot: measure retained-memory growth per sibling with a few scenarios, estimate the full run.
-    retain_limit: dict[str, int | None] = {}
-    pilot_rows = []
+    # Pilot: every (kind, workload, method) retains PILOT_SIBLINGS siblings of every cohort; the
+    # largest retained growth per sibling and the process peak estimate the measured run.
+    pilots: list[Pilot] = []
     for kind in kinds:
-        limit = None
-        for method in METHODS:
-            for workload in workloads[:1] if args.profile != "target" else workloads:
+        for workload in workloads:
+            for method in METHODS:
                 cmd = [
                     str(exe),
                     "run",
@@ -241,13 +336,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "--family",
                     "retain",
                     "--scenarios",
-                    "3",
+                    str(PILOT_SIBLINGS),
                     "--verify",
                     "none",
                     "--seed",
                     str(args.seed),
-                    "--cohorts",
-                    "local" if kind == "sssp" else "insert",
                     "--policy",
                     args.policy,
                 ]
@@ -256,26 +349,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                     print(f"pilot failed: {' '.join(cmd)}\n{err}", file=sys.stderr)
                     return 1
                 doc = json.loads(out)
-                cohort = doc["cohorts"][0]["memory"]
-                per = cohort["bytes_per_retained_sibling"]
-                base = doc["memory"]["live_after_setup"]
-                siblings = args.scenarios or doc["graph"]["siblings"]
-                estimate = (peak or base) + per * siblings * 1.25
-                pilot_rows.append(
-                    {
-                        "kind": kind,
-                        "method": method,
-                        "workload": workload,
-                        "pilot_peak_rss": peak,
-                        "bytes_per_retained_sibling": per,
-                        "estimated_peak": estimate,
-                        "wall_s": wall,
-                    }
+                pilots.append(
+                    Pilot(
+                        kind=kind,
+                        workload=workload,
+                        method=method,
+                        peak=peak or doc["memory"]["live_after_setup"],
+                        per_sibling=max(c["memory"]["bytes_per_retained_sibling"] for c in doc["cohorts"]),
+                        requested=args.scenarios or doc["graph"]["profile_siblings"],
+                        wall_s=wall,
+                    )
                 )
-                if estimate > cap:
-                    safe = max(1, int((cap - (peak or base)) / max(per * 1.25, 1)))
-                    limit = min(limit or safe, safe)
-        retain_limit[kind] = limit
+    retain_limit, refusals = retention_limits(pilots, cap, "retain" in families)
 
     manifest = {
         "run_id": run_id,
@@ -293,7 +378,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "scenario_override": args.scenarios,
         "retain_limit": retain_limit,
         "memory": {"available_bytes": avail, "source": avail_src, "share": args.memory_share, "cap_bytes": cap},
-        "pilot": pilot_rows,
+        "pilot": [dataclasses.asdict(p) | {"estimated_peak": p.estimate(p.requested)} for p in pilots],
+        "refused": refusals,
         "peak_rss_method": peak_rss_method(),
         "platform": platform.platform(),
         "machine": platform.machine(),
@@ -307,6 +393,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         "command": [sys.executable, *sys.argv],
     }
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    if refusals:
+        print(
+            "[bench] refusing to run on this host (memory cap "
+            f"{cap:,} bytes = {args.memory_share} x {avail:,} available, {avail_src}):\n  "
+            + "\n  ".join(refusals)
+            + f"\n[bench] rerun on a larger host: {' '.join([sys.executable, *sys.argv])}",
+            file=sys.stderr,
+        )
+        return 1
+    for kind, limit in retain_limit.items():
+        if limit:
+            print(f"[bench] {kind}: retain family limited to {limit} siblings per cohort (memory cap)", flush=True)
     total = (args.warmup + args.reps) * len(kinds) * len(workloads) * len(families) * len(METHODS)
     done = 0
     failures = 0

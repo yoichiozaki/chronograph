@@ -156,6 +156,16 @@ ranges show them.
   sizes) before/after setup, the peak during each cohort, bytes per retained sibling (retain family:
   all siblings of a cohort kept alive) and bytes left after dropping them. Peak RSS of every process
   is read from the OS by the runner. Live bytes and RSS are different quantities.
+- **Resource limits**: before measuring, `scripts/bench.py` pilots every kind × workload × method
+  with 3 retained siblings of every cohort and estimates each process's peak for the requested
+  number of siblings (the profile's count, or `--scenarios`) with a 25% margin. The retain family
+  is limited to one common sibling count for all methods and workloads of a kind when the estimate
+  exceeds `--memory-share` (default 0.5) of the available memory — the smallest of available
+  physical memory, a container (cgroup) limit and the process limits — and the run is refused, with
+  the reason and the command for a larger host, when the base process alone or a single retained
+  sibling would not fit. The runs quoted on this page were planned by an earlier pilot that
+  estimated against 3 siblings instead of the requested count; none of them was limited (their
+  manifests record no retain limit), so they retained every requested sibling.
 - **One-time vs per-scenario**: ingestion and the first index are reported separately from
   per-scenario costs.
 - **Policy**: method C advances with the default `conservative` policy unless a run header says

@@ -725,6 +725,7 @@ fn run(a: &Args) -> Value {
             "reachable_from_source": reachable,
             "edits_per_scenario": p.edits,
             "siblings": siblings,
+            "profile_siblings": p.siblings,
         },
         "generation_ns": generation_ns,
         "setup": setup,
