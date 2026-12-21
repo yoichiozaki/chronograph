@@ -116,6 +116,98 @@ struct Brandes<'g> {
     pos: Vec<u32>,
     order: Vec<u32>,
     heap: BinaryHeap<Reverse<(u128, u32)>>,
+    /// Path counts with an unbounded exponent, used instead of `sigma` for a source whose
+    /// counts exceed [`WIDE_COUNTS`].
+    wide: Vec<Count>,
+    use_wide: bool,
+}
+
+/// Path counts above `2^512` switch to [`Count`]. Below it every quotient and product of the
+/// accumulation is a normal `f64`, where both representations round identically.
+const WIDE_COUNTS: f64 = f64::from_bits(1535 << 52);
+
+/// `2^e` for `-1022 <= e <= 1023`.
+fn pow2(e: i64) -> f64 {
+    f64::from_bits(((e + 1023) as u64) << 52)
+}
+
+/// A nonnegative path count `m · 2^e` with `m` in `[1, 2)` (or zero) and an exponent that
+/// cannot overflow. Its sums, quotients and products round exactly like `f64` arithmetic on
+/// the same values whenever that stays in the normal range.
+#[derive(Clone, Copy, Debug)]
+struct Count {
+    m: f64,
+    e: i64,
+}
+
+impl Count {
+    const ZERO: Count = Count { m: 0.0, e: 0 };
+    const ONE: Count = Count { m: 1.0, e: 0 };
+
+    /// `x · 2^e` for a finite `x >= 0`.
+    fn of(x: f64, e: i64) -> Count {
+        if x == 0.0 {
+            return Count::ZERO;
+        }
+        let (x, e) = if x < f64::MIN_POSITIVE {
+            (x * pow2(64), e - 64)
+        } else {
+            (x, e)
+        };
+        let bits = x.to_bits();
+        let exponent = ((bits >> 52) & 0x7ff) as i64 - 1023;
+        Count {
+            m: f64::from_bits((bits & ((1 << 52) - 1)) | (1023 << 52)),
+            e: e + exponent,
+        }
+    }
+
+    fn add(self, other: Count) -> Count {
+        if self.m == 0.0 {
+            return other;
+        }
+        if other.m == 0.0 {
+            return self;
+        }
+        let (a, b) = if self.e >= other.e {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        // Beyond 64 binary places `b` is below half an ulp of `a` and rounds away.
+        let gap = a.e - b.e;
+        if gap > 64 {
+            return a;
+        }
+        Count::of(a.m + b.m * pow2(-gap), a.e)
+    }
+
+    /// `x / self` for a finite `x >= 0` (`self` is not zero).
+    fn divide(self, x: f64) -> Count {
+        let x = Count::of(x, 0);
+        if x.m == 0.0 {
+            return Count::ZERO;
+        }
+        Count::of(x.m / self.m, x.e - self.e)
+    }
+
+    /// `self · other` as an `f64` (rounded once; `inf` or `0` outside its range).
+    fn times(self, other: Count) -> f64 {
+        if self.m == 0.0 || other.m == 0.0 {
+            return 0.0;
+        }
+        let (m, e) = (self.m * other.m, self.e + other.e);
+        if e > 1023 {
+            f64::INFINITY
+        } else if e >= -1022 {
+            m * pow2(e)
+        } else if e >= -2044 {
+            // Exact into the lowest normal binade, then one rounding into the subnormals.
+            m * pow2(-1022) * pow2(e + 1022)
+        } else {
+            0.0
+        }
+    }
 }
 
 impl<'g> Brandes<'g> {
@@ -130,12 +222,47 @@ impl<'g> Brandes<'g> {
             pos: vec![NONE; n],
             order: Vec::new(),
             heap: BinaryHeap::new(),
+            wide: Vec::new(),
+            use_wide: false,
         }
     }
 
     /// Counts shortest paths from `s`: `sigma[v]` paths reach `v`, settled in `order`. With
     /// zero-weight edges, an edge between equally distant nodes counts only in settle order.
     fn count(&mut self, s: usize) {
+        self.search(s);
+        self.use_wide = self
+            .order
+            .iter()
+            .any(|&v| self.sigma[v as usize] > WIDE_COUNTS);
+        if self.use_wide {
+            self.widen(s);
+        }
+    }
+
+    /// Recounts the paths of the current search as [`Count`]s, adding the same terms in the
+    /// same order as the search did, so the counts are those `f64` would give without
+    /// overflow.
+    fn widen(&mut self, s: usize) {
+        self.wide.clear();
+        self.wide.resize(self.g.n(), Count::ZERO);
+        self.wide[s] = Count::ONE;
+        for i in 0..self.order.len() {
+            let x = self.order[i] as usize;
+            let (to, ws) = self.g.adj(x, false);
+            for (&y, &w) in to.iter().zip(ws) {
+                let y = y as usize;
+                if self.pos[y] != NONE
+                    && self.pos[y] > self.pos[x]
+                    && self.dist[x] + step(self.weighted, w) == self.dist[y]
+                {
+                    self.wide[y] = self.wide[y].add(self.wide[x]);
+                }
+            }
+        }
+    }
+
+    fn search(&mut self, s: usize) {
         for &v in &self.order {
             let v = v as usize;
             self.dist[v] = INF;
@@ -198,7 +325,13 @@ impl<'g> Brandes<'g> {
         let directed = self.g.directed;
         for i in (0..self.order.len()).rev() {
             let w = self.order[i] as usize;
-            let coeff = (plus(w) + self.delta[w]) / self.sigma[w];
+            let total = plus(w) + self.delta[w];
+            let coeff = total / self.sigma[w];
+            let wide_coeff = if self.use_wide {
+                self.wide[w].divide(total)
+            } else {
+                Count::ZERO
+            };
             let start = self.g.inc_start(w);
             let (from, ws) = self.g.adj(w, directed);
             for (k, (&v, &wt)) in from.iter().zip(ws).enumerate() {
@@ -209,7 +342,11 @@ impl<'g> Brandes<'g> {
                 {
                     continue;
                 }
-                let c = self.sigma[v] * coeff;
+                let c = if self.use_wide {
+                    self.wide[v].times(wide_coeff)
+                } else {
+                    self.sigma[v] * coeff
+                };
                 self.delta[v] += c;
                 arc(start + k, c);
             }
@@ -725,4 +862,70 @@ pub fn voterank(snapshot: &Snapshot, number_of_nodes: Option<usize>) -> Vec<Arc<
         }
     }
     to_ids(&g, winners)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::Graph;
+
+    /// `s`, then `layers` layers of two nodes, then `t`, every node joined to both nodes of
+    /// the next layer: `2^layers` shortest `s`-`t` paths, half of them through each node.
+    fn ladder(layers: usize) -> Snapshot {
+        let mut levels = vec![vec!["s".to_string()]];
+        for i in 0..layers {
+            levels.push(vec![format!("{i:04}a"), format!("{i:04}b")]);
+        }
+        levels.push(vec!["t".to_string()]);
+        let mut g = Graph::directed();
+        g.add_nodes(levels.iter().flatten().map(String::as_str))
+            .unwrap();
+        for pair in levels.windows(2) {
+            for u in &pair[0] {
+                for v in &pair[1] {
+                    g.add_edge(u, v, 1).unwrap();
+                }
+            }
+        }
+        g.commit("ladder")
+    }
+
+    #[test]
+    fn path_counts_beyond_the_float_range_keep_their_ratios() {
+        for layers in [20, 1024, 1025, 1100] {
+            let s = ladder(layers);
+            for weighted in [false, true] {
+                let bc =
+                    betweenness_centrality_subset(&s, &["s"], &["t"], weighted, false).unwrap();
+                for (v, &x) in &bc {
+                    let want = if &**v == "s" || &**v == "t" { 0.0 } else { 0.5 };
+                    assert_eq!(x, want, "{layers} layers, node {v}");
+                }
+            }
+        }
+        let s = ladder(1100);
+        let bc = betweenness_centrality(&s, false, false, false);
+        assert!(bc.values().all(|x| x.is_finite()));
+        // Both nodes of a layer are symmetric.
+        assert_eq!(bc["0500a"], bc["0500b"]);
+        assert!(bc["0500a"] > 0.0);
+        let eb = edge_betweenness_centrality(&s, true, false);
+        assert!(eb.values().all(|x| x.is_finite() && *x > 0.0));
+    }
+
+    #[test]
+    fn counts_round_like_floats() {
+        let x = Count::of(3.0, 0).add(Count::of(1.0, 60));
+        assert_eq!(x.times(Count::ONE), 3.0 + 2f64.powi(60));
+        let big = Count::of(1.5, 5000);
+        assert_eq!(big.divide(3.0).times(big), 3.0);
+        assert_eq!(Count::of(1.0, 3000).times(Count::of(1.0, -3001)), 0.5);
+        assert_eq!(Count::of(1.0, 1024).times(Count::ONE), f64::INFINITY);
+        assert_eq!(Count::of(1.0, -1074).times(Count::ONE), 2f64.powi(-1074));
+        assert_eq!(
+            Count::of(f64::MIN_POSITIVE / 4.0, 0).times(Count::ONE),
+            f64::MIN_POSITIVE / 4.0
+        );
+        assert_eq!(Count::of(0.1, 0).divide(0.3).times(Count::ONE), 0.3 / 0.1);
+    }
 }
