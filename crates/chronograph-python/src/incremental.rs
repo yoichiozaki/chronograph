@@ -41,8 +41,8 @@ impl PyPageRankIndex {
         Ok(out)
     }
 
-    /// Guaranteed bound on the L1 distance of the scores from the exact PageRank (at most
-    /// ``tolerance``, up to floating-point rounding).
+    /// Guaranteed bound on the L1 distance of the scores from the exact PageRank, at most
+    /// ``tolerance``; it covers the rounding errors of the computation.
     #[getter]
     fn error_bound(&self) -> f64 {
         self.inner.error_bound()
@@ -66,12 +66,13 @@ impl PyPageRankIndex {
         self.inner.mode().as_str()
     }
 
-    /// ``{"mode", "touched_nodes", "pushes", "cleanup"}`` of the last build or update.
+    /// ``{"mode", "reason", "touched_nodes", "pushes", "cleanup"}`` of the last build or update.
     #[getter]
     fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let s = self.inner.stats();
         let out = PyDict::new(py);
         out.set_item("mode", self.inner.mode().as_str())?;
+        out.set_item("reason", s.reason.as_deref())?;
         out.set_item("touched_nodes", s.touched_nodes)?;
         out.set_item("pushes", s.pushes)?;
         out.set_item("cleanup", s.cleanup)?;
@@ -113,7 +114,8 @@ impl PyPageRankIndex {
 /// PageRank of ``snapshot`` (as ``pagerank``: uniform teleport, dangling nodes spread evenly,
 /// weights ignored) as an index whose ``at(target)`` updates the scores incrementally by
 /// residual push, keeping the L1 distance from the exact scores within ``tolerance``.
-/// InvalidValueError unless ``0 <= damping < 1`` and ``tolerance > 0``.
+/// InvalidValueError unless ``0 <= damping < 1`` and ``tolerance > 0``; ConvergenceError when a
+/// damping factor very close to 1 makes the tolerance unattainable in reasonable work.
 #[pyfunction]
 #[pyo3(signature = (snapshot, *, damping = 0.85, tolerance = 1e-6))]
 pub(crate) fn pagerank_index(

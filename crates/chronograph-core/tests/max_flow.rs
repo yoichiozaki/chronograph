@@ -112,11 +112,160 @@ fn repairs_that_reroute_many_paths_stay_within_the_budget() {
     let index = MaxFlow::build_with(&g.commit(""), "s", "t", UpdatePolicy::Dynamic).unwrap();
     assert_eq!(index.value(), u128::from(k));
     g.set_weight("x", "y", 0).unwrap();
-    let next = index.at(&g.commit("closed")).unwrap();
+    let target = g.commit("closed");
+    let next = index.at(&target).unwrap();
     let s = next.stats();
     assert_eq!(next.mode(), UpdateMode::Rebuild, "{s:?}");
     assert!(s.reason.as_deref().unwrap().contains("repairs"), "{s:?}");
     assert_eq!(next.value(), u128::from(k));
+    // The stats count the abandoned repair (one cutback, its searches and rerouting paths) on
+    // top of the fresh solve's work.
+    let fresh = max_flow(&target, "s", "t").unwrap();
+    let f = fresh.stats();
+    assert_eq!((s.repaired_pairs, f.repaired_pairs), (1, 0), "{s:?}");
+    assert!(s.scanned_edges > f.scanned_edges + 4096, "{s:?} vs {f:?}");
+    assert!(s.augmenting_paths > f.augmenting_paths, "{s:?} vs {f:?}");
+    assert_eq!(s.phases, f.phases, "{s:?} vs {f:?}");
+    assert_eq!(side(&next), side(&fresh));
+}
+
+#[test]
+fn blocking_flows_count_every_entry_they_test() {
+    // A chain s -> p0 -> ... -> p(k-1) of capacity k, then k unit routes p(k-1) -> t_i -> t.
+    // Each of the k augmenting paths restarts at the source and re-tests the current arc of
+    // every chain node: about k^2 entries, which a count of adjacency reads and level searches
+    // (12k + 1 here) misses.
+    for k in [10u64, 50, 200] {
+        let mut g = Graph::directed();
+        let chain: Vec<String> = std::iter::once("s".to_string())
+            .chain((0..k).map(|i| format!("p{i:03}")))
+            .collect();
+        let tails: Vec<String> = (0..k).map(|i| format!("t{i:03}")).collect();
+        g.add_nodes(chain.iter().chain(&tails)).unwrap();
+        g.add_node("t").unwrap();
+        for pair in chain.windows(2) {
+            g.add_edge(&pair[0], &pair[1], k).unwrap();
+        }
+        for tail in &tails {
+            g.add_edge(chain.last().unwrap(), tail, 1).unwrap();
+            g.add_edge(tail, "t", 1).unwrap();
+        }
+        let flow = max_flow(&g.commit("shared prefix"), "s", "t").unwrap();
+        assert_eq!(
+            (flow.value(), side(&flow)),
+            (u128::from(k), vec!["s".to_string()])
+        );
+        let s = flow.stats();
+        assert_eq!((s.phases, s.augmenting_paths), (2, k));
+        // 6k adjacency entries read, 6k tested by the first level search and 1 by the second,
+        // and k^2 + 3k by the blocking flow.
+        assert_eq!(s.scanned_edges, k * k + 15 * k + 1, "{s:?}");
+    }
+}
+
+#[test]
+fn a_warm_start_may_take_more_phases_than_a_fresh_solve() {
+    // k disjoint unit-capacity matching chains: the old flow matches a_i_j with b_i_{j+1}, the
+    // new arcs allow the diagonal a_i_j -> b_i_j. Continuing from the old matching needs one
+    // alternating path per chain, all of different lengths, so one Dinic phase each; a fresh
+    // solve augments every diagonal path in a single blocking flow.
+    let k = 8;
+    let (mut old, mut new) = (Vec::new(), Vec::new());
+    for i in 0..k {
+        for j in 0..=i {
+            let (a, b) = (format!("a{i}_{j}"), format!("b{i}_{j}"));
+            if j < i {
+                old.push(("s".to_string(), a.clone()));
+                old.push((a.clone(), format!("b{i}_{}", j + 1)));
+            }
+            if j > 0 {
+                old.push((b.clone(), "t".to_string()));
+            }
+            new.push((a.clone(), b.clone()));
+            if j == 0 {
+                new.push((b.clone(), "t".to_string()));
+            }
+            if j == i {
+                new.push(("s".to_string(), a));
+            }
+        }
+    }
+    let mut g = Graph::directed();
+    let mut nodes: Vec<&String> = old.iter().chain(&new).flat_map(|(u, v)| [u, v]).collect();
+    nodes.sort();
+    nodes.dedup();
+    g.add_nodes(nodes).unwrap();
+    for (u, v) in &old {
+        g.add_edge(u, v, 1).unwrap();
+    }
+    let p = g.commit("shifted matching");
+    for (u, v) in &new {
+        g.add_edge(u, v, 1).unwrap();
+    }
+    let q = g.commit("diagonal");
+    let warm = max_flow(&p, "s", "t").unwrap().at(&q).unwrap();
+    let fresh = max_flow(&q, "s", "t").unwrap();
+    assert_eq!(warm.mode(), UpdateMode::Incremental);
+    assert_eq!((warm.value(), fresh.value()), (36, 36));
+    assert_eq!(warm.source_side(), fresh.source_side());
+    assert_eq!(warm.cut_edges(), fresh.cut_edges());
+    assert_eq!((warm.stats().phases, fresh.stats().phases), (k + 1, 2));
+}
+
+#[test]
+fn simultaneous_deletions_on_one_path_repair_without_a_rebuild() {
+    for directed in [true, false] {
+        for reversed in [false, true] {
+            // Both arcs of s -> a -> t go in one commit: their cutbacks cancel at a.
+            let mut ids = vec!["s", "a", "t"];
+            if reversed {
+                ids.reverse();
+            }
+            let mut g = Graph::new(directed);
+            g.add_nodes(ids).unwrap();
+            g.add_edges([("s", "a", 1), ("a", "t", 1)]).unwrap();
+            let base = g.commit("path");
+            let index = MaxFlow::build_with(&base, "s", "t", UpdatePolicy::Dynamic).unwrap();
+            g.remove_edges([("s", "a"), ("a", "t")]).unwrap();
+            let moved = index.at(&g.commit("no path")).unwrap();
+            let ctx = format!("directed {directed}, reversed {reversed}");
+            assert_eq!(moved.mode(), UpdateMode::Incremental, "{ctx}");
+            assert_eq!(moved.stats().reason, None, "{ctx}");
+            assert_eq!(moved.stats().repaired_pairs, 2, "{ctx}");
+            assert_eq!(
+                (moved.value(), side(&moved)),
+                (0, vec!["s".to_string()]),
+                "{ctx}"
+            );
+            // A longer path losing two of its arcs, next to a second route through x.
+            let mut ids = vec!["s", "a", "b", "c", "x", "t"];
+            if reversed {
+                ids.reverse();
+            }
+            let mut g = Graph::new(directed);
+            g.add_nodes(ids).unwrap();
+            g.add_edges([
+                ("s", "a", 2),
+                ("a", "b", 2),
+                ("b", "c", 2),
+                ("c", "t", 2),
+                ("s", "x", 1),
+                ("x", "t", 1),
+            ])
+            .unwrap();
+            let base = g.commit("two routes");
+            let index = MaxFlow::build_with(&base, "s", "t", UpdatePolicy::Dynamic).unwrap();
+            assert_eq!(index.value(), 3);
+            g.remove_edges([("a", "b"), ("c", "t")]).unwrap();
+            let target = g.commit("one route");
+            let moved = index.at(&target).unwrap();
+            let fresh = max_flow(&target, "s", "t").unwrap();
+            assert_eq!(moved.mode(), UpdateMode::Incremental, "{ctx}");
+            assert_eq!(moved.stats().reason, None, "{ctx}");
+            assert_eq!((moved.value(), side(&moved)), (1, side(&fresh)), "{ctx}");
+            assert_eq!(moved.cut_edges(), fresh.cut_edges(), "{ctx}");
+        }
+    }
 }
 
 #[test]

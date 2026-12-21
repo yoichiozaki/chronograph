@@ -11,9 +11,11 @@
 //! `k + 1`, and every node has at most `core` neighbors after it. A persistent trie
 //! ([`crate::pvec`]) stores, per node, the core number, the number of neighbors after the node
 //! (`deg+` in the paper), a position label inside its level and its neighbors in the level's
-//! doubly linked list; a small map holds each level's size and endpoints. Builds peel a node of
-//! minimum remaining degree at every step (smallest-last order, the paper's "small `deg+`
-//! first" heuristic), which yields the core numbers, a k-order and every `deg+` in `O(n + m)`.
+//! doubly linked list; a second persistent trie, indexed by core number, holds each level's size
+//! and endpoints, so an update path-copies only the levels it changes and shares the others
+//! (all of them when no core number changes). Builds peel a node of minimum remaining degree at
+//! every step (smallest-last order, the paper's "small `deg+` first" heuristic), which yields
+//! the core numbers, a k-order and every `deg+` in `O(n + m)`.
 //!
 //! Advancing to a descendant processes the changed edges one at a time against the graph
 //! "previous version, minus the removals processed so far, plus the insertions processed so
@@ -37,12 +39,13 @@
 //! Position labels are `u64` values with gaps; when the gap after a node runs out, the nodes
 //! that follow it in its level are spread out again ([`CoreStats::relabeled_nodes`]).
 //! `Conservative` (default) rebuilds on any node or edge removal with a reason. An update whose
-//! work (adjacency entries scanned plus nodes relabeled) exceeds the size of the graph rebuilds
-//! with a reason instead. Core numbers are unique, so every incremental result equals a fresh
+//! work (adjacency entries scanned plus nodes relabeled) would exceed `max(4096, bound + 2m)`
+//! (`bound`: one past the largest node handle the target's history stored) rebuilds with a
+//! reason instead. Core numbers are unique, so every incremental result equals a fresh
 //! build; the k-order itself is an internal certificate and may differ from a fresh build's.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque};
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 
@@ -80,7 +83,9 @@ pub struct CoreStats {
     pub demoted: u64,
     /// Nodes whose k-order position label was reassigned to make room (incremental only).
     pub relabeled_nodes: u64,
-    /// Shared trie nodes copied by path copying (incremental only).
+    /// Trie nodes newly allocated by the update, in the per-node trie and in the table of
+    /// levels: copies of shared nodes and new nodes, a grown root included (incremental only;
+    /// every other block is shared with the previous index).
     pub copied_blocks: u64,
 }
 
@@ -142,13 +147,14 @@ struct CoreInner {
     snapshot: Snapshot,
     policy: UpdatePolicy,
     nodes: PVec<Option<Entry>>,
-    /// Core number → level (no empty levels).
-    levels: BTreeMap<u32, Level>,
+    /// Core number → level (vacant when no node has that core number).
+    levels: PVec<Option<Level>>,
+    /// The largest core number with a level (`0` without nodes).
+    top: u32,
     stats: CoreStats,
 }
 
-/// Immutable core-number index of one undirected version. Cloning is `O(1)` plus the map of
-/// distinct core numbers.
+/// Immutable core-number index of one undirected version. Cloning is `O(1)`.
 ///
 /// ```
 /// use chronograph_core::{CoreNumbers, Graph, UpdateMode};
@@ -209,7 +215,12 @@ type Step<T> = std::result::Result<T, Abort>;
 struct Cx<'a> {
     base: &'a PVec<Option<Entry>>,
     changed: HashMap<Handle, Option<Entry>>,
-    levels: BTreeMap<u32, Level>,
+    /// The previous index's levels, path-copied where the update changes them.
+    levels: PVec<Option<Level>>,
+    /// Trie nodes allocated by the level updates.
+    level_copies: CopyStats,
+    /// The largest core number given a level by the update.
+    raised: u32,
     stats: CoreStats,
     budget: u64,
 }
@@ -227,19 +238,41 @@ impl Cx<'_> {
         self.changed.insert(h, Some(e));
     }
 
+    /// The level of core number `k`, if some node has it.
+    fn level(&self, k: u32) -> Option<Level> {
+        self.levels.get(k as usize).copied().flatten()
+    }
+
+    /// Replaces the level of core number `k` (`None`: no node has it any more).
+    fn set_level(&mut self, k: u32, lv: Option<Level>) {
+        if self.level(k) == lv {
+            return;
+        }
+        if lv.is_some() {
+            self.raised = self.raised.max(k);
+        }
+        self.levels.set(k as usize, lv, &mut self.level_copies);
+    }
+
+    /// The largest core number with a level once the update is done, given the previous one.
+    /// The scan is bounded by the update's work: an emptied top level `K >= 1` held at least
+    /// `K + 1` nodes, each of which the update moved or removed, and every level above the
+    /// previous top was created by a promotion.
+    fn top(&self, previous: u32) -> u32 {
+        let mut top = previous.max(self.raised);
+        while top > 0 && self.level(top).is_none() {
+            top -= 1;
+        }
+        top
+    }
+
     fn core(&self, h: Handle) -> u32 {
         self.entry(h).core
     }
 
-    fn charge(&self) -> Step<()> {
-        if self.stats.scanned_edges + self.stats.relabeled_nodes > self.budget {
-            Err(Abort::Budget)
-        } else {
-            Ok(())
-        }
-    }
-
-    /// Neighbors of `h` other than itself in `state` without the edges in `skip`.
+    /// Neighbors of `h` other than itself in `state` without the edges in `skip`. The whole list
+    /// is reserved against the budget first: a list the budget cannot cover is neither read nor
+    /// counted as scanned.
     fn neighbors(
         &mut self,
         state: &GraphState,
@@ -247,13 +280,22 @@ impl Cx<'_> {
         h: Handle,
     ) -> Step<Vec<Handle>> {
         let adj = state.out(h);
+        self.reserve(adj.len() as u64)?;
         self.stats.scanned_edges += adj.len() as u64;
-        self.charge()?;
         Ok(adj
             .iter()
             .map(|a| a.node)
             .filter(|&w| w != h && !skip.contains(&key(h, w)))
             .collect())
+    }
+
+    /// `Err` if `work` more units would exceed the budget.
+    fn reserve(&self, work: u64) -> Step<()> {
+        if self.stats.scanned_edges + self.stats.relabeled_nodes + work > self.budget {
+            Err(Abort::Budget)
+        } else {
+            Ok(())
+        }
     }
 
     /// Neighbors of `h` with core number at least `k`.
@@ -271,7 +313,7 @@ impl Cx<'_> {
     /// Takes `h` out of the list of `level`; its own links become stale.
     fn unlink(&mut self, h: Handle, level: u32) {
         let e = self.entry(h);
-        let mut lv = self.levels[&level];
+        let mut lv = self.level(level).expect("a linked node's level exists");
         if e.prev == NONE {
             lv.head = e.next;
         } else {
@@ -287,11 +329,7 @@ impl Cx<'_> {
             self.put(e.next, n);
         }
         lv.count -= 1;
-        if lv.count == 0 {
-            self.levels.remove(&level);
-        } else {
-            self.levels.insert(level, lv);
-        }
+        self.set_level(level, (lv.count > 0).then_some(lv));
     }
 
     /// Appends `h` to the end of `level`, giving it that core number.
@@ -299,17 +337,17 @@ impl Cx<'_> {
         let mut e = self.entry(h);
         e.core = level;
         e.next = NONE;
-        match self.levels.get(&level).copied() {
+        match self.level(level) {
             None => {
                 e.prev = NONE;
                 e.label = START;
-                self.levels.insert(
+                self.set_level(
                     level,
-                    Level {
+                    Some(Level {
                         count: 1,
                         head: h,
                         tail: h,
-                    },
+                    }),
                 );
             }
             Some(mut lv) => {
@@ -320,7 +358,7 @@ impl Cx<'_> {
                 self.put(lv.tail, t);
                 lv.tail = h;
                 lv.count += 1;
-                self.levels.insert(level, lv);
+                self.set_level(level, Some(lv));
             }
         }
         self.put(h, e);
@@ -333,7 +371,7 @@ impl Cx<'_> {
             return Ok(());
         };
         let n = hs.len() as u64;
-        let old = self.levels.get(&level).copied();
+        let old = self.level(level);
         let base = match old {
             None => START,
             Some(lv) => self
@@ -370,7 +408,7 @@ impl Cx<'_> {
                 }
             }
         };
-        self.levels.insert(level, lv);
+        self.set_level(level, Some(lv));
         Ok(())
     }
 
@@ -402,9 +440,9 @@ impl Cx<'_> {
             if room >= slots * spread {
                 break c.label;
             }
+            self.reserve(1)?;
             moved.push(cursor);
             self.stats.relabeled_nodes += 1;
-            self.charge()?;
             cursor = c.next;
         };
         let step = (hi - a.label) / (n + moved.len() as u64 + 1);
@@ -423,7 +461,7 @@ impl Cx<'_> {
         let mut an = self.entry(anchor);
         an.next = first;
         self.put(anchor, an);
-        let mut lv = self.levels[&level];
+        let mut lv = self.level(level).expect("the anchor's level exists");
         lv.count += n;
         if succ == NONE {
             lv.tail = last;
@@ -432,7 +470,7 @@ impl Cx<'_> {
             s.prev = last;
             self.put(succ, s);
         }
-        self.levels.insert(level, lv);
+        self.set_level(level, Some(lv));
         for (j, &m) in moved.iter().enumerate() {
             let mut e = self.entry(m);
             e.label = a.label + step * (n + j as u64 + 1);
@@ -725,8 +763,9 @@ impl Cx<'_> {
 /// Smallest-last peeling (Matula and Beck) over the present nodes, ignoring self-loops: removes
 /// a node of minimum remaining degree at every step. The running maximum of those degrees is
 /// the core number, the removal order is a k-order and each node's remaining degree when it is
-/// removed is its number of neighbors after it. `O(n + m)` with a bucket queue.
-fn decompose(state: &GraphState, scanned: &mut u64) -> (Vec<Option<Entry>>, BTreeMap<u32, Level>) {
+/// removed is its number of neighbors after it. Returns the entries and the levels indexed by
+/// core number (the last one is the largest core number). `O(n + m)` with a bucket queue.
+fn decompose(state: &GraphState, scanned: &mut u64) -> (Vec<Option<Entry>>, Vec<Option<Level>>) {
     let n = state.bound;
     let mut degree = vec![0u32; n];
     let mut present = Vec::new();
@@ -749,7 +788,7 @@ fn decompose(state: &GraphState, scanned: &mut u64) -> (Vec<Option<Entry>>, BTre
     }
     let mut done = vec![false; n];
     let mut entries: Vec<Option<Entry>> = vec![None; n];
-    let mut levels: BTreeMap<u32, Level> = BTreeMap::new();
+    let mut levels: Vec<Option<Level>> = Vec::new();
     let (mut k, mut d) = (0u32, 0usize);
     for _ in 0..present.len() {
         let h = loop {
@@ -761,7 +800,10 @@ fn decompose(state: &GraphState, scanned: &mut u64) -> (Vec<Option<Entry>>, BTre
         };
         done[h as usize] = true;
         k = k.max(d as u32);
-        let lv = levels.entry(k).or_insert(Level {
+        if levels.len() <= k as usize {
+            levels.resize(k as usize + 1, None);
+        }
+        let lv = levels[k as usize].get_or_insert(Level {
             count: 0,
             head: NONE,
             tail: NONE,
@@ -822,7 +864,8 @@ impl CoreNumbers {
                 snapshot: snapshot.clone(),
                 policy,
                 nodes: PVec::from_dense(&dense),
-                levels,
+                top: levels.len().saturating_sub(1) as u32,
+                levels: PVec::from_dense(&levels),
                 stats,
             }),
         }
@@ -839,7 +882,8 @@ impl CoreNumbers {
         self.inner.policy
     }
 
-    /// The same index with another update policy for future [`CoreNumbers::at`] calls.
+    /// The same index with another update policy for future [`CoreNumbers::at`] calls. `O(1)`:
+    /// the new index shares all its data with this one.
     pub fn with_policy(&self, policy: UpdatePolicy) -> Self {
         let inner = &self.inner;
         CoreNumbers {
@@ -848,6 +892,7 @@ impl CoreNumbers {
                 policy,
                 nodes: inner.nodes.clone(),
                 levels: inner.levels.clone(),
+                top: inner.top,
                 stats: inner.stats.clone(),
             }),
         }
@@ -911,6 +956,8 @@ impl CoreNumbers {
             base: &self.inner.nodes,
             changed: HashMap::new(),
             levels: self.inner.levels.clone(),
+            level_copies: CopyStats::default(),
+            raised: 0,
             stats,
             budget: ((state.bound + 2 * state.edge_count) as u64).max(4096),
         };
@@ -924,23 +971,31 @@ impl CoreNumbers {
         ) {
             return Ok(self.rebuild(target, cx.stats, abort.reason()));
         }
+        let top = cx.top(self.inner.top);
+        let Cx {
+            changed,
+            levels,
+            level_copies,
+            mut stats,
+            ..
+        } = cx;
         let mut nodes = self.inner.nodes.clone();
-        let mut copies = CopyStats::default();
-        let mut changed: Vec<(Handle, Option<Entry>)> = cx.changed.into_iter().collect();
+        let mut copies = level_copies;
+        let mut changed: Vec<(Handle, Option<Entry>)> = changed.into_iter().collect();
         changed.sort_unstable_by_key(|&(h, _)| h);
         for (h, e) in changed {
             if nodes.get(h as usize).copied().flatten() != e {
                 nodes.set(h as usize, e, &mut copies);
             }
         }
-        let mut stats = cx.stats;
-        stats.copied_blocks = copies.copied;
+        stats.copied_blocks = copies.copied + copies.created;
         Ok(CoreNumbers {
             inner: Arc::new(CoreInner {
                 snapshot: target.clone(),
                 policy: self.inner.policy,
                 nodes,
-                levels: cx.levels,
+                levels,
+                top,
                 stats,
             }),
         })
@@ -960,7 +1015,7 @@ impl CoreNumbers {
 
     /// The largest core number (the degeneracy of the graph); `0` without edges. `O(1)`.
     pub fn degeneracy(&self) -> u32 {
-        self.inner.levels.keys().next_back().copied().unwrap_or(0)
+        self.inner.top
     }
 
     /// Nodes of the `k`-core (core number at least `k`), sorted by ID. `O(n log n)`.
@@ -977,12 +1032,12 @@ impl CoreNumbers {
         out
     }
 
-    /// Number of nodes in the `k`-core. `O(number of distinct core numbers)`.
+    /// Number of nodes in the `k`-core. At most `d + 1` lookups for the degeneracy `d`.
     pub fn k_core_size(&self, k: u32) -> usize {
-        self.inner
-            .levels
-            .range(k..)
-            .map(|(_, lv)| lv.count as usize)
+        let levels = &self.inner.levels;
+        (k..=self.inner.top)
+            .filter_map(|level| levels.get(level as usize).copied().flatten())
+            .map(|lv| lv.count as usize)
             .sum()
     }
 
@@ -1042,7 +1097,11 @@ impl CoreNumbers {
             }
         }
         let mut seen = 0u64;
-        for (&level, lv) in &inner.levels {
+        let mut top = 0;
+        for (level, lv) in inner.levels.iter() {
+            let Some(lv) = *lv else { continue };
+            let level = level as u32;
+            top = level;
             let (mut prev, mut cur, mut count, mut last) = (NONE, lv.head, 0u64, None);
             while cur != NONE {
                 let e = entries
@@ -1068,6 +1127,12 @@ impl CoreNumbers {
         if seen != present {
             return Err(format!("levels hold {seen} of {present} nodes"));
         }
+        if inner.top != top {
+            return Err(format!(
+                "top level {} but the largest level is {top}",
+                inner.top
+            ));
+        }
         for (h, e) in entries.iter().enumerate() {
             let Some(e) = e else { continue };
             let after = state
@@ -1082,6 +1147,16 @@ impl CoreNumbers {
         }
         Ok(())
     }
+
+    /// Whether both indexes hold the very same table of levels (one shared allocation).
+    pub(crate) fn shares_levels_with(&self, other: &CoreNumbers) -> bool {
+        self.inner.levels.ptr_eq(&other.inner.levels)
+    }
+
+    /// Leaves of this index's table of levels, and how many are shared with `other`'s.
+    pub(crate) fn level_sharing(&self, other: &CoreNumbers) -> (u64, u64) {
+        self.inner.levels.leaf_sharing(&other.inner.levels)
+    }
 }
 
 /// Builds a [`CoreNumbers`] index with the conservative policy (same as
@@ -1095,7 +1170,7 @@ mod tests {
     use super::*;
 
     /// A context over one level `0` holding handles `0..n` with the given labels.
-    fn level_with(labels: &[u64]) -> (PVec<Option<Entry>>, BTreeMap<u32, Level>) {
+    fn level_with(labels: &[u64]) -> (PVec<Option<Entry>>, PVec<Option<Level>>) {
         let n = labels.len() as Handle;
         let dense: Vec<Option<Entry>> = labels
             .iter()
@@ -1120,21 +1195,29 @@ mod tests {
                 })
             }))
             .collect();
-        let mut levels = BTreeMap::new();
-        levels.insert(
-            0,
-            Level {
-                count: n as u64,
-                head: 0,
-                tail: n - 1,
-            },
-        );
-        (PVec::from_dense(&dense), levels)
+        let levels = [Some(Level {
+            count: n as u64,
+            head: 0,
+            tail: n - 1,
+        })];
+        (PVec::from_dense(&dense), PVec::from_dense(&levels))
+    }
+
+    fn context(base: &PVec<Option<Entry>>, levels: PVec<Option<Level>>, budget: u64) -> Cx<'_> {
+        Cx {
+            base,
+            changed: HashMap::new(),
+            levels,
+            level_copies: CopyStats::default(),
+            raised: 0,
+            stats: CoreStats::new(UpdateMode::Incremental),
+            budget,
+        }
     }
 
     fn walk(cx: &Cx<'_>) -> Vec<(Handle, u64)> {
         let mut out = Vec::new();
-        let mut cur = cx.levels[&0].head;
+        let mut cur = cx.level(0).unwrap().head;
         while cur != NONE {
             let e = cx.entry(cur);
             out.push((cur, e.label));
@@ -1149,30 +1232,18 @@ mod tests {
         // and the walk spreads nodes 4.. out until the stretch is sparse (the level's end).
         let labels: Vec<u64> = (100..110).collect();
         let (base, levels) = level_with(&labels);
-        let mut cx = Cx {
-            base: &base,
-            changed: HashMap::new(),
-            levels,
-            stats: CoreStats::new(UpdateMode::Incremental),
-            budget: 1_000,
-        };
+        let mut cx = context(&base, levels, 1_000);
         cx.insert_after(3, &[10, 11, 12], 0).unwrap();
         let order = walk(&cx);
         let handles: Vec<Handle> = order.iter().map(|&(h, _)| h).collect();
         assert_eq!(handles, [0, 1, 2, 3, 10, 11, 12, 4, 5, 6, 7, 8, 9]);
         assert!(order.windows(2).all(|p| p[0].1 < p[1].1), "{order:?}");
         assert_eq!(cx.stats.relabeled_nodes, 6);
-        assert_eq!(cx.levels[&0].count, 13);
-        assert_eq!(cx.levels[&0].tail, 9);
+        assert_eq!(cx.level(0).unwrap().count, 13);
+        assert_eq!(cx.level(0).unwrap().tail, 9);
         // A gap that fits the new nodes is used without relabeling anything.
         let (base, levels) = level_with(&[100, 200, 300]);
-        let mut cx = Cx {
-            base: &base,
-            changed: HashMap::new(),
-            levels,
-            stats: CoreStats::new(UpdateMode::Incremental),
-            budget: 1_000,
-        };
+        let mut cx = context(&base, levels, 1_000);
         cx.insert_after(0, &[3, 4], 0).unwrap();
         assert_eq!(
             walk(&cx),
@@ -1184,23 +1255,11 @@ mod tests {
     #[test]
     fn label_exhaustion_and_budget_abort_the_update() {
         let (base, levels) = level_with(&[u64::MAX - 5, u64::MAX]);
-        let mut cx = Cx {
-            base: &base,
-            changed: HashMap::new(),
-            levels,
-            stats: CoreStats::new(UpdateMode::Incremental),
-            budget: 1_000,
-        };
+        let mut cx = context(&base, levels, 1_000);
         assert!(matches!(cx.push_back(2, 0), Err(Abort::Labels)));
         assert!(matches!(cx.insert_after(1, &[2], 0), Err(Abort::Labels)));
         let (base, levels) = level_with(&[0, 1, 2, 3, 4, 5]);
-        let mut cx = Cx {
-            base: &base,
-            changed: HashMap::new(),
-            levels,
-            stats: CoreStats::new(UpdateMode::Incremental),
-            budget: 2,
-        };
+        let mut cx = context(&base, levels, 2);
         assert!(matches!(cx.insert_after(0, &[6], 0), Err(Abort::Budget)));
         assert!(matches!(cx.push_front(&[7], 0), Err(Abort::Labels)));
     }

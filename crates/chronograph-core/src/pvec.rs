@@ -143,7 +143,8 @@ impl<S: Slot> PVec<S> {
     }
 
     /// Path-copies down to slot `i` (creating missing nodes, including new roots), applies `f`
-    /// and keeps `len` consistent. Copies are reported in `stats`.
+    /// and keeps `len` consistent. Copies are reported in `stats`, new nodes (grown roots
+    /// included) as created.
     pub(crate) fn update<R>(
         &mut self,
         i: usize,

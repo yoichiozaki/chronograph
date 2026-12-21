@@ -414,7 +414,8 @@ along arc direction (a single-target index; identical to forward on undirected g
 - Indexes derived with `at` inherit their policy and direction. Repeated `at` calls from the same
   index are independent.
 - Distances are always identical to a fresh build. An incremental result may keep a different
-  equal-cost witness than a fresh build; the same schedule always yields the same witnesses.
+  equal-cost witness than a fresh build; the same schedule always yields the same witnesses,
+  whatever IDs other branches of the lineage interned (improvement seeds are tried in ID order).
 
 `Paths.diff(other)` requires the same root, direction and lineage (siblings are fine;
 `IndexMismatchError` or `LineageError` otherwise). It returns `{node: (old, new)}` sorted by ID for
@@ -434,9 +435,10 @@ of guessing between weak and strong connectivity.
   rules as `Paths.at`. Weights never matter.
 - Conservative: any node or edge removal on the way rebuilds with a reason.
 - Dynamic: a removed edge keeps the update incremental if its endpoints are still connected in the
-  target (verified by a bounded search), and a removed node does if it had no incident edges.
-  A removal that disconnects a component, a removed node with edges, or a search that exceeds its
-  budget rebuilds with a reason.
+  target (verified by a bounded search), and a removed node does if it was isolated in the
+  previous version (no edge to another node; a self-loop does not count). A removal that
+  disconnects a component, a removed node with an edge to another node, or searches that exceed
+  their [work budget](#work-budgets) rebuild with a reason.
 
 ### Analytics indexes
 
@@ -456,23 +458,24 @@ fresh build's and are not exposed.
   rebuilds with a reason. Dynamic: removing an arc between components changes nothing; removing
   one inside a component triggers a bounded bidirectional search for a bypass, and the component is
   recomputed locally if none exists. The index rebuilds with a reason when the ordered searches of
-  inserted arcs or the bypass searches of one update exceed a quarter of the graph, when the
-  recomputed components hold more than half of the nodes, or when a component's label interval is
-  exhausted.
+  inserted arcs or the bypass searches of one update exceed their [work budget](#work-budgets),
+  when the recomputed components hold more than half of the target version's nodes (live nodes,
+  whatever IDs other branches or removed nodes left behind), or when a component's label interval
+  is exhausted.
 - **`Triangles`** (undirected graphs): `triangle_count`, `triangles(node)`, `node_triangles()`,
   `clustering(node)` = `2t / (d (d - 1))` with `d` the number of neighbors other than the node
   itself (`0.0` when `d < 2`), `average_clustering()` (mean over all nodes, `0.0` without nodes)
   and `transitivity()` (three times the triangles divided by the connected triples, `0.0` without
   triples). Self-loops and weights are ignored. Insertions are incremental under both policies and
-  removals under `"dynamic"`; an update whose adjacency scans exceed twice the size of the graph
-  rebuilds with a reason.
+  removals under `"dynamic"`; an update whose adjacency scans exceed its
+  [work budget](#work-budgets) rebuilds with a reason.
 - **`CoreNumbers`** (undirected graphs): the core number of a node is the largest `k` such that it
   belongs to a subgraph in which every node has at least `k` neighbors (self-loops and weights
   ignored; isolated nodes have `0`). `core_number(node)`, `degeneracy` (largest core number, `0`
   without edges), `k_core(k)` (sorted IDs with core number at least `k`), `k_core_size(k)` and
   `core_numbers()`. Insertions are incremental under both policies and removals under
   `"dynamic"`; an update whose work (adjacency entries scanned plus k-order positions reassigned)
-  exceeds the size of the graph rebuilds with a reason.
+  exceeds its [work budget](#work-budgets) rebuilds with a reason.
 - **`MaxFlow`** (both graph kinds): weights are capacities; an undirected edge carries up to its
   capacity in either direction; self-loops carry nothing. `value` (an `int`), `source_side()` (the
   source side of the **minimal** minimum cut: the nodes reachable from the source in the residual
@@ -483,24 +486,62 @@ fresh build's and are not exposed.
   Insertions and capacity increases are incremental under both policies (`stats["reused_cut"]` is
   `True` when the previous cut was proved still minimal by a local search); conservative rebuilds
   on any removal or capacity decrease, dynamic repairs them by cutting the flow back and rerouting
-  it. Repairs whose rerouting searches exceed four times the size of the graph rebuild with a
-  reason; the Dinic phases that follow are not budgeted.
+  it. Repairs whose rerouting searches exceed their [work budget](#work-budgets) rebuild with a
+  reason; the Dinic phases that follow are not budgeted, and a warm start can need more of them
+  than a fresh solve on the same version.
+
+#### Work budgets
+
+Bounded searches and scans count adjacency entries: every edge has two, one in the list of each
+endpoint if undirected, one in the tail's outgoing and one in the head's incoming list if directed.
+The budgets are computed from the target version: `m` is its number of edges and `bound` is one
+past the largest node handle its history ever stored, that is its node count plus the handles
+below it that are not in use (removed nodes, or IDs that other branches of the lineage interned
+first). One update rebuilds with a reason as soon as its work would exceed:
+
+| Index | Work | Budget |
+|---|---|---|
+| `Components` (dynamic) | entries examined by all reconnection searches | `max(1024, ⌊(bound + m) / 4⌋)` |
+| `StrongComponents` | entries examined by the ordered searches of inserted arcs; separately, by the bypass searches of removed arcs | `max(1024, ⌊(bound + m) / 4⌋)` each |
+| `Triangles` | entries scanned | `max(4096, 2 (bound + 2m))` |
+| `CoreNumbers` | entries scanned plus k-order positions reassigned | `max(4096, bound + 2m)` |
+| `MaxFlow` (dynamic repairs) | entries examined by the rerouting searches | `max(4096, 4 (bound + 2m))` |
+
+Because of the floors, work below 1,024 (or 4,096) entries never exhausts a budget, however small
+the graph: inserting every edge of a 10-node graph does not make `Triangles` or `CoreNumbers`
+rebuild.
 
 ### Incremental PageRank and local measures
 
 - `pagerank_index(s, *, damping=0.85, tolerance=1e-6)` holds the PageRank of `pagerank` (uniform
   teleport, dangling nodes spread evenly, weights ignored) with a guaranteed bound:
-  `error_bound`, the L1 distance from the exact scores, never exceeds `tolerance` (up to
-  floating-point rounding). It keeps the estimate's exact residual and, on `at(target)`, changes
-  the residual only at the out-neighbors of nodes whose arcs changed, folds the uniform effect of a
-  changed node count or dangling mass in by an `O(1)` rescaling, and pushes residuals above
+  `error_bound` bounds the L1 distance from the exact scores, never exceeds `tolerance` and
+  covers the rounding errors of the computation, which grow like `1/(1 − damping)`. It keeps the
+  estimate's residual and, on `at(target)`, changes the residual only at the out-neighbors of
+  nodes whose arcs changed, folds the uniform effect of a changed node count or dangling mass in
+  by an `O(1)` rescaling (derived from running sums of the scores and residuals, so it stays
+  accurate when a change moves almost all the mass), and pushes residuals above
   `tolerance · (1 − damping) / (2n)` along out-arcs (signed forward push; Zhang, Lofgren and Goel,
-  KDD 2016). If the residual total would exceed `tolerance · (1 − damping)`, a cleanup pass pushes
-  every node (`stats["cleanup"]`). A change moves every score a little, so the work grows as the
-  tolerance shrinks: on a random 30,000-node graph at tolerance `1e-4`, adding one node with an arc
-  took 2,705 pushes against 340,484 for the build (measured with
+  KDD 2016); a self-loop is pushed in closed form (the geometric series of its returns). Nodes
+  are seeded and rechecked in ID order, so the scores, bound and stats depend only on the
+  versions the index went through. If the bound would then exceed `tolerance`, a cleanup pass
+  recomputes the residual from the scores and pushes every node (`stats["cleanup"]`). A change
+  moves every score a little, so the work grows as the tolerance shrinks: on a random
+  30,000-node graph at tolerance `1e-4`, adding one node with an arc took 2,711 pushes against
+  344,264 for the build (measured with
   `cargo run --release -p chronograph-core --example pagerank_updates`). `damping` must lie in
-  `[0, 1)` and `tolerance` be positive; a version without nodes rebuilds (`mode == "rebuild"`).
+  `[0, 1)` and `tolerance` be positive. The residual of a cycle shrinks only by a factor
+  `damping` per round, so a damping factor very close to 1 cannot always be certified: an update
+  stops when the rounding errors alone exceed half the tolerance, when the decay observed over
+  the last pass predicts more than four times the remaining work, or after about a million
+  rounds of pushes over the graph (`2²⁰`). `at(target)` then rebuilds (`mode == "rebuild"`), as
+  it does when either version has no nodes, and `stats["reason"]` names the cause (`"the
+  previous version has no nodes"`, `"the target version has no nodes"`, `"the update exceeded
+  its limit of pushes"`, `"the residual decayed too slowly to converge within the limit of
+  pushes"`, `"the rounding errors exceeded half the tolerance"` or `"the uniform part of the
+  residual could not be folded in"`); `stats["pushes"]` then counts the abandoned attempt too.
+  A build that stops this way raises `ConvergenceError` (`NoConvergence`) promptly instead of
+  running for hours.
 - `local_index(s, function, *, radius=1)` stores `function(snapshot, node)` for every node. The
   function must depend only on the graph within `radius` hops of the node, ignoring direction
   (nodes, edges, weights and attributes there). `at(target)` calls it again only for the nodes
@@ -516,25 +557,27 @@ fresh build's and are not exposed.
 
 `stats` returns a new dict on every access (mutating it does not affect the index). Counters
 describe only the operation that produced that index version and are exact (asserted on small
-graphs in the test suite).
+graphs in the test suite); when an update falls back to a rebuild, they count the work of the
+abandoned incremental attempt as well as the rebuild's.
 
 | Key | Meaning |
 |---|---|
 | `mode`, `reason` | How the index was produced; the rebuild reason or `None`. |
 | `version_steps` | Commits between the previous index version and this one (0 for a build). |
 | `changed_edges` | Distinct logical edges changed on those commits (any kind). |
-| `scanned_edges` | Adjacency entries examined (relaxations, affected-region and re-seeding scans, reconnection searches, BFS of builds). |
+| `scanned_edges` | Adjacency entries examined (relaxations, affected-region and re-seeding scans, reconnection searches, BFS of builds, and for max flow every entry its level searches and blocking-flow DFS test). |
 | `successful_relaxations` | Label writes with a finite distance (SSSP). |
 | `changed_labels` | Distinct nodes whose label was written or invalidated (SSSP). |
 | `seed_checks` | Changed arcs examined as improvement seeds (SSSP). |
 | `heap_pushes`, `heap_pops` | Priority-queue operations; pops include stale entries (SSSP). |
-| `copied_blocks` | Label- or union-find-trie nodes newly allocated by the update; every other block is shared with the previous index. |
+| `copied_blocks` | Persistent-trie nodes (labels, union-find entries, per-node counts, the k-order and its table of levels, flows, cut sets) newly allocated by an incremental update: copies of shared nodes and new nodes, a grown root included; every other block is shared with the previous index. 0 for builds and rebuilds. |
 | `invalidated_labels`, `densified` | SSSP, dynamic policy: labels invalidated by removed or more expensive arcs; whether the update continued on a dense working array (results are identical either way). |
 | `added_nodes`, `removed_nodes`, `verified_removals`, `unions`, `find_steps` | Connectivity: singleton components added and removed, removed edges verified to keep their endpoints connected, successful unions, parent links followed. |
 | `ordered_insertions`, `searched_insertions`, `merged_components`, `relabelled_components`, `recomputed_components` | Strong components: inserted arcs that respected the topological order or needed searches, components absorbed by cycles, components whose topological label moved, components recomputed after removals (also `added_nodes`, `removed_nodes`, `verified_removals`, `find_steps`). |
 | `inserted_edges`, `removed_edges`, `changed_triangles`, `changed_nodes` | Triangles: edges processed, triangles created or destroyed, nodes whose count changed. |
 | `candidates`, `promoted`, `demoted`, `relabeled_nodes` | Core numbers: nodes that became candidates for a higher core number, core numbers raised and lowered by one, k-order positions reassigned. |
 | `phases`, `augmenting_paths`, `repaired_pairs`, `reused_cut` | Max flow: Dinic phases (including the one proving maximality), augmenting and rerouting paths, node pairs whose flow exceeded a reduced capacity, whether the previous cut was reused. |
+| `touched_nodes`, `pushes`, `cleanup` | PageRank index: distinct nodes whose arcs, existence or residual the change itself altered (not those the pushes reach), push operations (including those of an update abandoned for a rebuild), whether a cleanup recomputed the residual and pushed every node. |
 
 ## Persistence
 

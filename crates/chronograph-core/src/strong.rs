@@ -22,21 +22,24 @@
 //!   in order to `B \ M` (old relative order), `M`, then `F \ M` (old relative order). Members
 //!   of `B` never move up and members of `F` never move down, which keeps every arc to or from
 //!   the rest of the graph correctly ordered. Cost: the nodes and arcs of `F ∪ B`. The searches
-//!   of one update share a budget of a quarter of the nodes plus arcs (a search step costs a
-//!   few times a step of Tarjan's algorithm); past it, for insertions that close cycles through
-//!   much of the graph, the index rebuilds with a recorded reason.
+//!   of one update share a budget of `max(1024, (bound + m) / 4)` adjacency entries (`bound`:
+//!   one past the largest node handle the target's history stored; `m`: its arcs), since a
+//!   search step costs a few times a step of Tarjan's algorithm; past it, for insertions that
+//!   close cycles through much of the graph, the index rebuilds with a recorded reason.
 //!
 //! **Removals** depend on the [`UpdatePolicy`]. `Conservative` (default) rebuilds on any node
 //! or edge removal with a reason. `Dynamic` repairs them: an arc between two components never
 //! changes the components (and keeps the order valid); for an arc `x → y` removed inside a
-//! component `C` the index searches for another path `x ⇝ y` inside `C` (bidirectional, with a
-//! budget of a quarter of the nodes plus edges). If every removed arc of `C` is bypassed this
-//! way, `C` stays strongly connected (any path through a removed arc can be rerouted).
+//! component `C` the index searches for another path `x ⇝ y` inside `C` (bidirectional; the
+//! searches of one update share a second budget of the same size). If every removed arc of `C`
+//! is bypassed this way, `C` stays strongly connected (any path through a removed arc can be
+//! rerouted).
 //! Otherwise, and when a node of a multi-node component is removed, `C` is recomputed with
 //! Tarjan's algorithm restricted to its members; the pieces receive consecutive sub-intervals
 //! of `C`'s label interval in topological order, so the order of the whole graph stays valid.
-//! Recomputing components that hold more than half of the nodes, an exhausted label interval or
-//! a search over budget rebuilds with a recorded reason.
+//! Recomputing components that hold more than half of the target's live nodes (not of its
+//! handle bound), an exhausted label interval or a search over budget rebuilds with a recorded
+//! reason.
 //!
 //! Partitions are unique, so every incremental result equals a fresh build: the same
 //! components, counts, acyclicity and reachability answers. Labels are internal.
@@ -137,7 +140,8 @@ pub struct StrongStats {
     pub recomputed_components: u64,
     /// Parent links followed by finds during the update.
     pub find_steps: u64,
-    /// Shared trie nodes copied by path copying (incremental only).
+    /// Trie nodes newly allocated by the update: copies of shared nodes and new nodes, a grown
+    /// root included (incremental only; every other block is shared with the previous index).
     pub copied_blocks: u64,
 }
 
@@ -336,7 +340,10 @@ impl Cx<'_> {
             .iter()
             .map(|&r| u64::from(root_entry(&self.old.dsu, r).size))
             .sum();
-        if size as usize > self.state.bound / 2 {
+        // Compare with the nodes of the target version, not the handle bound: handles of other
+        // branches and of removed nodes leave holes that must not change the decision.
+        let nodes = self.state.node_count();
+        if size as usize > nodes / 2 {
             return Ok(Some(format!(
                 "removals split strongly connected components holding {size} nodes (more than \
                  half of the graph)"
@@ -357,7 +364,9 @@ impl Cx<'_> {
 
     /// Whether another path `x ⇝ y` exists inside the old component `root` of the graph without
     /// the removed arcs and without the pending insertions: bidirectional BFS growing the
-    /// smaller frontier, one budget unit per adjacency entry.
+    /// smaller frontier. Each adjacency entry examined costs one budget unit and counts as
+    /// scanned; the search stops at the first entry meeting the other side, or when the budget
+    /// is spent.
     fn reconnects(&mut self, x: Handle, y: Handle, root: Handle, budget: &mut u64) -> Reach {
         let mut seen = [HashSet::from([x]), HashSet::from([y])];
         let mut frontier = [vec![x], vec![y]];
@@ -374,13 +383,12 @@ impl Cx<'_> {
                 } else {
                     state.inc(z)
                 };
-                let cost = adj.len() as u64;
-                self.stats.scanned_edges += cost;
-                if cost > *budget {
-                    return Reach::OverBudget;
-                }
-                *budget -= cost;
                 for a in adj {
+                    if *budget == 0 {
+                        return Reach::OverBudget;
+                    }
+                    *budget -= 1;
+                    self.stats.scanned_edges += 1;
                     let w = a.node;
                     let arc = if side == 0 { (z, w) } else { (w, z) };
                     if self.pending.contains(&arc) {
@@ -499,8 +507,9 @@ impl Cx<'_> {
             }
             found.insert(root, e);
             let adj = if forward { state.out(z) } else { state.inc(z) };
-            self.stats.scanned_edges += adj.len() as u64;
+            // The whole list is reserved first: one the budget cannot cover is not counted.
             self.search_budget = self.search_budget.checked_sub(adj.len() as u64)?;
+            self.stats.scanned_edges += adj.len() as u64;
             for a in adj {
                 let w = a.node;
                 let arc = if forward { (z, w) } else { (w, z) };
@@ -791,7 +800,7 @@ impl StrongComponents {
                 return Ok(self.rebuild(target, cx.stats, reason));
             }
         }
-        cx.stats.copied_blocks = cx.copies.copied;
+        cx.stats.copied_blocks = cx.copies.copied + cx.copies.created;
         Ok(StrongComponents {
             inner: Arc::new(StrongInner {
                 snapshot: target.clone(),

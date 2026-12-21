@@ -4,8 +4,9 @@
 //! ([`crate::pvec`]) plus the total. Self-loops never belong to a triangle and are ignored
 //! (they do not count towards degrees either). Builds use the degree-ordered "forward"
 //! algorithm: every edge is directed from the endpoint of smaller `(degree, handle)` to the
-//! larger one, and each triangle is found once from its smallest vertex by intersecting
-//! out-neighborhoods, `O(m^{3/2})` in total.
+//! larger one (one pass over the adjacency builds these forward lists), and each triangle is
+//! found once from its smallest vertex by intersecting forward lists, which hold at most
+//! `√(2m)` entries each: `O(n + m^{3/2})` in total, `O(n + m)` on a star.
 //!
 //! Advancing to a descendant processes the changed edges one at a time, each against the graph
 //! "previous version, minus the removals processed so far, plus the insertions processed so
@@ -14,8 +15,9 @@
 //! smaller neighborhood and binary-searching the larger one, so each edge costs
 //! `O(min(deg u, deg v) · log max(deg u, deg v))`; only nodes whose count changes are written.
 //! `Conservative` (default) rebuilds on any node or edge removal with a reason; `Dynamic`
-//! repairs removals the same way. An update whose adjacency scans exceed twice the size of the
-//! graph rebuilds with a reason instead.
+//! repairs removals the same way. An update whose adjacency scans exceed
+//! `max(4096, 2 (bound + 2m))` entries (`bound`: one past the largest node handle the target's
+//! history stored) rebuilds with a reason instead.
 //!
 //! Counts are unique, so every incremental result equals a fresh build.
 
@@ -53,7 +55,8 @@ pub struct TriangleStats {
     pub changed_triangles: u64,
     /// Nodes whose triangle count changed.
     pub changed_nodes: u64,
-    /// Shared trie nodes copied by path copying (incremental only).
+    /// Trie nodes newly allocated by the update: copies of shared nodes and new nodes, a grown
+    /// root included (incremental only; every other block is shared with the previous index).
     pub copied_blocks: u64,
 }
 
@@ -180,28 +183,33 @@ impl Triangles {
         let n = state.bound;
         let degree: Vec<usize> = (0..n).map(|h| state.out(h as Handle).len()).collect();
         let higher = |a: Handle, b: Handle| (degree[a as usize], a) < (degree[b as usize], b);
+        // Forward lists (compressed): the neighbors of larger (degree, handle), so each edge
+        // appears once and self-loops never. Reading every adjacency entry once builds them.
+        let mut start = Vec::with_capacity(n + 1);
+        let mut forward: Vec<Handle> = Vec::with_capacity(state.edge_count);
+        for h in 0..n as Handle {
+            start.push(forward.len());
+            let adj = state.out(h);
+            stats.scanned_edges += adj.len() as u64;
+            forward.extend(adj.iter().map(|a| a.node).filter(|&x| higher(h, x)));
+        }
+        start.push(forward.len());
+        let fwd = |h: Handle| &forward[start[h as usize]..start[h as usize + 1]];
         let mut count = vec![0u64; n];
         let mut stamp = vec![u32::MAX; n];
         let mut total = 0u64;
+        // Each triangle u < v < x is found once, from u: x is a forward neighbor of both u and
+        // v. Only forward lists are intersected, at most √(2m) entries each.
         for (u, _) in state.nodes.iter() {
             let u = u as Handle;
-            let adj = state.out(u);
-            stats.scanned_edges += adj.len() as u64;
-            for a in adj {
-                if higher(u, a.node) {
-                    stamp[a.node as usize] = u;
-                }
+            for &v in fwd(u) {
+                stamp[v as usize] = u;
             }
-            for a in adj {
-                let v = a.node;
-                if !higher(u, v) {
-                    continue;
-                }
-                let next = state.out(v);
+            for &v in fwd(u) {
+                let next = fwd(v);
                 stats.scanned_edges += next.len() as u64;
-                for b in next {
-                    let x = b.node;
-                    if higher(v, x) && stamp[x as usize] == u {
+                for &x in next {
+                    if stamp[x as usize] == u {
                         count[u as usize] += 1;
                         count[v as usize] += 1;
                         count[x as usize] += 1;
@@ -374,7 +382,7 @@ impl Triangles {
             per_node.set(h as usize, Some(next), &mut copies);
             stats.changed_nodes += 1;
         }
-        stats.copied_blocks = copies.copied;
+        stats.copied_blocks = copies.copied + copies.created;
         let total = u64::try_from(total).map_err(|_| Error::Overflow("triangle count"))?;
         Ok(Triangles {
             inner: Arc::new(TrianglesInner {
@@ -409,7 +417,8 @@ impl Triangles {
 
     /// Local clustering coefficient of `node`: triangles at the node divided by the number of
     /// pairs of its neighbors, `2t / (d (d - 1))` with `d` the number of neighbors other than
-    /// itself; `0.0` when `d < 2`. `NodeNotFound` if missing.
+    /// itself; `0.0` when `d < 2`. `NodeNotFound` if missing. `O(d)`: the neighbors are counted
+    /// from the node's adjacency list.
     pub fn clustering(&self, node: &str) -> Result<f64> {
         let h = self.inner.snapshot.resolve(node)?;
         Ok(self.local(h))
@@ -425,7 +434,9 @@ impl Triangles {
     }
 
     /// Mean local clustering coefficient over all nodes (nodes with fewer than two neighbors
-    /// count as `0.0`); `0.0` for a graph without nodes. `O(n)`.
+    /// count as `0.0`); `0.0` for a graph without nodes. `O(n log n + m)`: the coefficients are
+    /// summed in ID order (a sort) and every node's neighbors are counted from its adjacency
+    /// list.
     pub fn average_clustering(&self) -> f64 {
         let state = self.inner.snapshot.state();
         let n = state.node_count();
@@ -446,7 +457,8 @@ impl Triangles {
 
     /// Transitivity (global clustering coefficient): three times the number of triangles
     /// divided by the number of connected triples (pairs of neighbors at a common node);
-    /// `0.0` without triples. `O(n)`.
+    /// `0.0` without triples. `O(n + m)`: every node's neighbors are counted from its adjacency
+    /// list.
     pub fn transitivity(&self) -> f64 {
         let state = self.inner.snapshot.state();
         let triples: u128 = state

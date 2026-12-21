@@ -393,6 +393,7 @@ fn index_summary(handle: u64, index: &Index) -> Json {
                 (
                     "stats",
                     obj([
+                        ("reason", opt_reason(&st.reason)),
                         ("touched_nodes", uint(st.touched_nodes as u128)),
                         ("pushes", n(st.pushes)),
                         ("cleanup", Json::Bool(st.cleanup)),

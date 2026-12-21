@@ -2,7 +2,7 @@
 
 mod common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chronograph_core::{
     Error, Graph, LocalIndex, PageRankIndex, PageRankOptions, Snapshot, UpdateMode, Value, pagerank,
@@ -62,6 +62,55 @@ fn l1(index: &PageRankIndex, reference: &BTreeMap<String, f64>) -> f64 {
     got.iter().map(|(k, x)| (x - reference[k]).abs()).sum()
 }
 
+/// PageRank by Gaussian elimination with partial pivoting, the reference for damping factors
+/// close to 1 where power iteration converges too slowly (accurate to about `1e-16 / (1 − d)`).
+fn solved(s: &Snapshot, damping: f64) -> BTreeMap<String, f64> {
+    let ids: Vec<String> = s.nodes().iter().map(|x| x.to_string()).collect();
+    let n = ids.len();
+    let at: BTreeMap<&str, usize> = ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| (id.as_str(), i))
+        .collect();
+    // (I − d·Pᵀ)·π = (1 − d)/n, where column j holds the walk leaving node j.
+    let mut a = vec![vec![0.0; n + 1]; n];
+    for (i, row) in a.iter_mut().enumerate() {
+        row[i] = 1.0;
+        row[n] = (1.0 - damping) / n as f64;
+    }
+    for (j, u) in ids.iter().enumerate() {
+        let out = s.neighbors(u).unwrap();
+        if out.is_empty() {
+            for row in a.iter_mut() {
+                row[j] -= damping / n as f64;
+            }
+        } else {
+            for (v, _) in &out {
+                a[at[&**v]][j] -= damping / out.len() as f64;
+            }
+        }
+    }
+    for col in 0..n {
+        let pivot = (col..n)
+            .max_by(|&x, &y| a[x][col].abs().total_cmp(&a[y][col].abs()))
+            .unwrap();
+        a.swap(col, pivot);
+        let pivot_row = a[col].clone();
+        for (i, row) in a.iter_mut().enumerate() {
+            let f = row[col] / pivot_row[col];
+            if i != col && f != 0.0 {
+                for (x, p) in row.iter_mut().zip(&pivot_row).skip(col) {
+                    *x -= f * p;
+                }
+            }
+        }
+    }
+    ids.iter()
+        .enumerate()
+        .map(|(i, id)| (id.clone(), a[i][n] / a[i][i]))
+        .collect()
+}
+
 #[test]
 fn pagerank_index_stays_within_tolerance_along_histories() {
     let tolerance = 1e-9;
@@ -112,7 +161,18 @@ fn pagerank_updates_are_local() {
     let updated = index.at(&next).unwrap();
     assert_eq!(updated.mode(), UpdateMode::Incremental);
     let stats = updated.stats();
-    assert!(stats.touched_nodes <= 4, "{stats:?}");
+    // The new node and, if the arc is new, v00001 and its old and new out-neighbors, whose
+    // residual the row change moved.
+    let out = |s: &Snapshot| -> BTreeSet<String> {
+        let around = s.neighbors("v00001").unwrap();
+        around.into_iter().map(|(v, _)| v.to_string()).collect()
+    };
+    let mut direct: BTreeSet<String> = ["newcomer".to_string()].into();
+    if out(&base) != out(&next) {
+        direct.insert("v00001".into());
+        direct.extend(out(&base).into_iter().chain(out(&next)));
+    }
+    assert_eq!(stats.touched_nodes, direct.len(), "{stats:?}");
     // A small change costs a fraction of a build (every score moves a little, so the work
     // grows as the tolerance shrinks).
     assert!(
@@ -137,6 +197,265 @@ fn pagerank_updates_are_local() {
             .is_empty()
     );
     assert!(matches!(updated.at(&empty), Err(Error::UnrelatedLineage)));
+}
+
+/// Asserts that `index` is within its certificate of `reference` and the certificate within the
+/// tolerance; `slack` covers the reference's own error.
+fn assert_certified(index: &PageRankIndex, reference: &BTreeMap<String, f64>, slack: f64) {
+    let (bound, distance) = (index.error_bound(), l1(index, reference));
+    assert!(
+        bound <= index.tolerance() && distance <= bound + slack,
+        "damping {}: L1 distance {distance}, bound {bound}, {:?} {:?}",
+        index.damping(),
+        index.mode(),
+        index.stats()
+    );
+}
+
+#[test]
+fn pagerank_certificate_covers_updates_near_unit_damping() {
+    // One node: deleting its self-loop leaves the walk unchanged (a dangling node spreads to
+    // itself), so the score stays exactly 1. The update moves all the mass at once, which an
+    // estimate rescaled by a factor computed with cancellation got wrong by 10% while
+    // certifying a zero error.
+    let mut g = Graph::directed();
+    g.add_node("a").unwrap();
+    g.add_edge("a", "a", 1).unwrap();
+    let looped = g.commit("loop");
+    g.remove_edge("a", "a").unwrap();
+    let bare = g.commit("no loop");
+    let one: BTreeMap<String, f64> = [("a".to_string(), 1.0)].into();
+    for damping in [0.5, 0.85, 0.99, 0.9999, 0.999_999, 0.999_999_99] {
+        let index = PageRankIndex::build(&looped, damping, 1e-6).unwrap();
+        assert_certified(&index, &one, 4.0 * f64::EPSILON);
+        let moved = index.at(&bare).unwrap();
+        assert_eq!(moved.mode(), UpdateMode::Incremental);
+        assert_certified(&moved, &one, 4.0 * f64::EPSILON);
+        assert_certified(&moved.at(&looped).unwrap(), &one, 4.0 * f64::EPSILON);
+    }
+    // Random small histories against an exact solve.
+    for seed in 0..6 {
+        let versions = history(900 + seed, seed % 2 == 0, 12);
+        for damping in [0.95, 0.995] {
+            let mut index = PageRankIndex::build(&versions[0], damping, 1e-8).unwrap();
+            let mut rng = Rng::new(seed);
+            for _ in 0..12 {
+                let target = &versions[rng.below(versions.len() as u64) as usize];
+                index = index.at(target).unwrap();
+                assert_certified(&index, &solved(target, damping), 1e-12);
+            }
+        }
+    }
+}
+
+#[test]
+fn pagerank_index_ends_promptly_near_unit_damping() {
+    let damping = 1.0 - 2f64.powi(-40);
+    // a → b and a self-loop on b: the self-loop is pushed in closed form, so the build takes
+    // a few pushes instead of about 10¹³ and finds ((1 − d)/2, (1 + d)/2).
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b"]).unwrap();
+    g.add_edges([("a", "b", 1), ("b", "b", 1)]).unwrap();
+    let pair = g.commit("pair");
+    // b → c → b instead: a recurrent component of two nodes. Each round only loses a factor d,
+    // and the rounding errors, amplified by 1/(1 − d) ≈ 10¹², exceed the tolerance after a few
+    // pushes: a prompt convergence error.
+    g.remove_edge("b", "b").unwrap();
+    g.add_node("c").unwrap();
+    g.add_edges([("b", "c", 1), ("c", "b", 1)]).unwrap();
+    let cycle = g.commit("cycle");
+    let (p, c) = (pair.clone(), cycle.clone());
+    let (pair_index, cycle_build, cycle_move) = finishes_within(60, move || {
+        let index = PageRankIndex::build(&p, damping, 1e-6).unwrap();
+        let built = PageRankIndex::build(&c, damping, 1e-6).map(|i| i.stats());
+        let moved = index.at(&c).map(|i| i.stats());
+        (index, built, moved)
+    });
+    let exact: BTreeMap<String, f64> = [
+        ("a".to_string(), (1.0 - damping) / 2.0),
+        ("b".to_string(), (1.0 + damping) / 2.0),
+    ]
+    .into();
+    assert_certified(&pair_index, &exact, 4.0 * f64::EPSILON);
+    assert!(pair_index.stats().pushes <= 4, "{:?}", pair_index.stats());
+    assert!(
+        matches!(cycle_build, Err(Error::NoConvergence(_))),
+        "{cycle_build:?}"
+    );
+    assert!(
+        matches!(cycle_move, Err(Error::NoConvergence(_))),
+        "{cycle_move:?}"
+    );
+    // The same cycle at damping factors whose rounding the tolerance absorbs.
+    for damping in [0.999, 0.9999] {
+        let index = PageRankIndex::build(&cycle, damping, 1e-6).unwrap();
+        assert_certified(&index, &solved(&cycle, damping), 1e-9);
+        let moved = PageRankIndex::build(&pair, damping, 1e-6)
+            .unwrap()
+            .at(&cycle)
+            .unwrap();
+        assert_eq!(moved.mode(), UpdateMode::Incremental);
+        assert_certified(&moved, &solved(&cycle, damping), 1e-9);
+    }
+}
+
+/// Scores (as bits), error bound (as bits), mode and stats of an index, for exact comparisons.
+type Fingerprint = (Vec<(String, u64)>, u64, String);
+
+fn fingerprint(index: &PageRankIndex) -> Fingerprint {
+    (
+        index
+            .scores()
+            .into_iter()
+            .map(|(id, x)| (id.to_string(), x.to_bits()))
+            .collect(),
+        index.error_bound().to_bits(),
+        format!("{:?} {:?}", index.mode(), index.stats()),
+    )
+}
+
+#[test]
+fn pagerank_results_depend_only_on_the_versions() {
+    // Random arcs among 40 nodes, a fifth of them dangling, then a few more arcs and a new
+    // node: pushing reaches dangling nodes, so rescaling rechecks the touched nodes.
+    let mut rng = Rng::new(27);
+    let ids: Vec<String> = (0..40).map(|i| format!("n{i:02}")).collect();
+    let mut arcs: Vec<(String, String)> = Vec::new();
+    for _ in 0..90 {
+        let (u, v) = (rng.pick(&ids[..32]), rng.pick(&ids));
+        arcs.push((u.clone(), v.clone()));
+    }
+    let mut more: Vec<(String, String)> = (0..6)
+        .map(|_| (rng.pick(&ids[..32]).clone(), rng.pick(&ids).clone()))
+        .collect();
+    more.push(("new".into(), "n01".into()));
+    more.push(("n02".into(), "new".into()));
+    let mut seen = Vec::new();
+    for variant in 0..4u64 {
+        // The same versions, inserted in different orders; odd variants first intern the IDs in
+        // reverse order in a discarded sibling, which reverses the handle order.
+        let mut g = Graph::directed();
+        let root = g.commit("root");
+        if variant % 2 == 1 {
+            let mut sibling = root.branch();
+            let reversed: Vec<&String> = ids.iter().rev().collect();
+            sibling.add_nodes(reversed).unwrap();
+            sibling.add_node("new").unwrap();
+        }
+        let mut order = Rng::new(variant);
+        let (mut nodes, mut first, mut second) = (ids.clone(), arcs.clone(), more.clone());
+        order.shuffle(&mut nodes);
+        order.shuffle(&mut first);
+        order.shuffle(&mut second);
+        g.add_nodes(&nodes).unwrap();
+        for (u, v) in &first {
+            let _ = g.add_edge(u, v, 1);
+        }
+        let p = g.commit("p");
+        g.add_node("new").unwrap();
+        for (u, v) in &second {
+            let _ = g.add_edge(u, v, 1);
+        }
+        let q = g.commit("q");
+        let index = PageRankIndex::build(&p, 0.85, 1e-6).unwrap();
+        let moved = fingerprint(&index.at(&q).unwrap());
+        // Repeating the update from the same index gives the same bits and work.
+        for _ in 0..16 {
+            assert_eq!(fingerprint(&index.at(&q).unwrap()), moved);
+        }
+        seen.push((fingerprint(&index), moved));
+    }
+    assert!(seen.windows(2).all(|w| w[0] == w[1]));
+}
+
+#[test]
+fn pagerank_rebuilds_report_their_reason_and_work() {
+    let reason = |i: &PageRankIndex| (i.mode(), i.stats().reason);
+    let mut g = Graph::directed();
+    let empty = g.commit("empty");
+    g.add_nodes(["a", "b"]).unwrap();
+    g.add_edge("a", "b", 1).unwrap();
+    let pair = g.commit("pair");
+    g.add_edge("b", "a", 1).unwrap();
+    let cycle = g.commit("cycle");
+    let built = PageRankIndex::build(&pair, 0.85, 1e-6).unwrap();
+    assert_eq!(reason(&built), (UpdateMode::Build, None));
+    let moved = built.at(&cycle).unwrap();
+    assert_eq!(reason(&moved), (UpdateMode::Incremental, None));
+    // Versions without nodes.
+    let grown = PageRankIndex::build(&empty, 0.85, 1e-6)
+        .unwrap()
+        .at(&pair)
+        .unwrap();
+    let previous = Some("the previous version has no nodes".to_string());
+    assert_eq!(reason(&grown), (UpdateMode::Rebuild, previous));
+    assert_eq!(grown.stats().pushes, built.stats().pushes);
+    let emptied = built.at(&empty).unwrap();
+    let target = Some("the target version has no nodes".to_string());
+    assert_eq!(reason(&emptied), (UpdateMode::Rebuild, target));
+    assert_eq!(emptied.stats().pushes, 0);
+    // An abandoned attempt: at damping 1 − 2⁻⁴⁰ the thirds carried over from three isolated
+    // nodes give shares whose rounding, amplified by 1/(1 − d), exceeds the tolerance even
+    // after recomputing the residual; a build on the target starts from exact halves.
+    let damping = 1.0 - 2f64.powi(-40);
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b", "c"]).unwrap();
+    let three = g.commit("three");
+    g.remove_node("c").unwrap();
+    g.add_edges([("a", "b", 1), ("b", "b", 1)]).unwrap();
+    let looped = g.commit("looped");
+    let moved = PageRankIndex::build(&three, damping, 1e-6)
+        .unwrap()
+        .at(&looped)
+        .unwrap();
+    let fresh = PageRankIndex::build(&looped, damping, 1e-6).unwrap();
+    let rounding = Some("the rounding errors exceeded half the tolerance".to_string());
+    assert_eq!(reason(&moved), (UpdateMode::Rebuild, rounding));
+    assert!(
+        moved.stats().pushes > fresh.stats().pushes,
+        "{:?}",
+        moved.stats()
+    );
+    assert_eq!(moved.scores(), fresh.scores());
+}
+
+#[test]
+fn pagerank_counts_each_directly_changed_node_once() {
+    let touched = |from: &Snapshot, to: &Snapshot| {
+        let moved = PageRankIndex::build(from, 0.85, 1e-6)
+            .unwrap()
+            .at(to)
+            .unwrap();
+        assert_eq!(moved.mode(), UpdateMode::Incremental);
+        moved.stats().touched_nodes
+    };
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b"]).unwrap();
+    let s = g.commit("s");
+    g.add_edge("a", "b", 1).unwrap();
+    let t = g.commit("t");
+    g.add_node("c").unwrap();
+    g.add_edge("c", "c", 1).unwrap();
+    let u = g.commit("u");
+    // The row of a and the residual of b; then c, added with a self-loop, counted once.
+    assert_eq!((touched(&s, &t), touched(&t, &u)), (2, 1));
+    assert_eq!((touched(&t, &s), touched(&u, &t)), (2, 1));
+    // A hub with 50 out-arcs gaining a 51st: its row and the residuals of all 51 leaves.
+    let mut g = Graph::directed();
+    let leaves: Vec<String> = (0..51).map(|i| format!("l{i:02}")).collect();
+    g.add_node("hub").unwrap();
+    g.add_nodes(&leaves).unwrap();
+    for leaf in &leaves[..50] {
+        g.add_edge("hub", leaf, 1).unwrap();
+    }
+    let p = g.commit("p");
+    g.add_edge("hub", &leaves[50], 1).unwrap();
+    let q = g.commit("q");
+    assert_eq!((touched(&p, &q), touched(&q, &p)), (52, 52));
+    // Weights are ignored: a reweight changes nothing directly.
+    g.set_weight("hub", "l00", 7).unwrap();
+    let r = g.commit("r");
+    assert_eq!(touched(&q, &r), 0);
 }
 
 /// Average degree of the neighbors (direction ignored) and the sum of their "w" attributes.
@@ -277,5 +596,61 @@ fn local_updates_recompute_only_the_neighborhood() {
             Value::Int(8),
             Value::Int(0)
         ]))
+    );
+}
+
+/// Runs `work` on a helper thread and fails instead of hanging when it does not finish within
+/// `seconds` (the work itself takes microseconds).
+fn finishes_within<T: Send + 'static>(
+    seconds: u64,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(work());
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(seconds))
+        .expect("the computation did not finish within its deadline")
+}
+
+#[test]
+fn local_indexes_accept_radii_beyond_the_diameter() {
+    // Two components, a - b - c and x - y, plus the isolated node z.
+    let mut g = Graph::undirected();
+    g.add_nodes(["a", "b", "c", "x", "y", "z"]).unwrap();
+    g.add_edge("a", "b", 1).unwrap();
+    g.add_edge("b", "c", 1).unwrap();
+    g.add_edge("x", "y", 1).unwrap();
+    let base = g.commit("base");
+    let empty = g.commit("no change");
+    g.set_node_attr("x", "w", 1).unwrap();
+    let changed = g.commit("attribute");
+    let mut lone = Graph::directed();
+    lone.add_node("x").unwrap();
+    let lone_base = lone.commit("one node");
+    let lone_empty = lone.commit("no change");
+    let (updates, lone_update) = finishes_within(60, move || {
+        let index = LocalIndex::build(&base, usize::MAX, neighborhood).unwrap();
+        let lone_index = LocalIndex::build(&lone_base, usize::MAX, neighborhood).unwrap();
+        (
+            [
+                index.at(&empty, neighborhood).unwrap(),
+                index.at(&changed, neighborhood).unwrap(),
+            ],
+            lone_index.at(&lone_empty, neighborhood).unwrap(),
+        )
+    });
+    let [same, attribute] = updates;
+    assert_eq!((same.stats().seeds, same.stats().recomputed), (0, 0));
+    assert_eq!(lone_update.stats().recomputed, 0);
+    // Exactly the component of the change, however large the radius.
+    assert_eq!(attribute.stats().seeds, 1);
+    assert_eq!(attribute.stats().recomputed, 2);
+    assert_eq!(attribute.mode(), UpdateMode::Incremental);
+    assert_eq!(
+        attribute.values(),
+        LocalIndex::build(attribute.snapshot(), usize::MAX, neighborhood)
+            .unwrap()
+            .values()
     );
 }

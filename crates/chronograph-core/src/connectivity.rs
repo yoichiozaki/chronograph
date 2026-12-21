@@ -14,11 +14,14 @@
 //! * `Conservative` (default, the 0.1 contract): any node or edge removal rebuilds with a reason.
 //! * `Dynamic`: for every removed edge the index searches the target version (bidirectional BFS,
 //!   alternately growing the smaller frontier) for another connection between its endpoints;
-//!   removed nodes must have been isolated. If every removed edge's endpoints stay connected, the
+//!   removed nodes must have been isolated (alone in their old component, read from the
+//!   union-find; a self-loop does not count). If every removed edge's endpoints stay connected, the
 //!   components of the target are exactly the old components merged by the inserted edges (any
 //!   old path can be rerouted around each removed edge), so the update stays incremental.
-//!   A removal that disconnects a component, a removed node with incident edges, or a search
-//!   exceeding its budget (a quarter of the target's nodes plus edges) rebuilds with a reason.
+//!   A removal that disconnects a component, a removed node with an edge to another node, or
+//!   searches exceeding their budget rebuild with a reason. The searches of one update share
+//!   `max(1024, (bound + m) / 4)` adjacency entries, `bound` being one past the largest node
+//!   handle the target's history stored and `m` its number of edges.
 
 use std::collections::{HashSet, VecDeque};
 use std::fmt;
@@ -26,7 +29,7 @@ use std::sync::Arc;
 
 use crate::diff::compose;
 use crate::error::{Error, Result};
-use crate::graph::{GraphState, SharingReport, Snapshot};
+use crate::graph::{Adj, GraphState, SharingReport, Snapshot};
 use crate::pvec::{CopyStats, PVec, Slot};
 use crate::sssp::{UpdateMode, UpdatePolicy, classify};
 use crate::symbols::{Handle, NO_HANDLE};
@@ -115,7 +118,8 @@ pub struct ConnectivityStats {
     pub unions: u64,
     /// Parent links followed by finds during the update.
     pub find_steps: u64,
-    /// Shared trie nodes copied by path copying (incremental only).
+    /// Trie nodes newly allocated by the update: copies of shared nodes and new nodes, a grown
+    /// root included (incremental only; every other block is shared with the previous index).
     pub copied_blocks: u64,
 }
 
@@ -220,7 +224,8 @@ enum Reach {
 
 /// Whether `u` and `v` are connected in `state` (orientation ignored), growing the smaller of
 /// two BFS frontiers one level at a time. Every adjacency entry examined costs one unit of
-/// `budget`.
+/// `budget` and counts in `scanned`, successful or not; the search stops at the first entry
+/// that meets the other side, and as soon as the budget is spent.
 fn reconnects(
     state: &GraphState,
     directed: bool,
@@ -240,23 +245,21 @@ fn reconnects(
             return Reach::Disconnected;
         }
         let mut next = Vec::new();
-        let mut met = false;
         for x in std::mem::take(&mut frontier[side]) {
-            let cost = for_each_neighbor(state, directed, x, |y| {
-                if seen[1 - side].contains(&y) {
-                    met = true;
-                } else if seen[side].insert(y) {
-                    next.push(y);
+            let inc: &[Adj] = if directed { state.inc(x) } else { &[] };
+            for a in state.out(x).iter().chain(inc) {
+                if *budget == 0 {
+                    return Reach::OverBudget;
                 }
-            });
-            *scanned += cost;
-            if met {
-                return Reach::Connected;
+                *budget -= 1;
+                *scanned += 1;
+                if seen[1 - side].contains(&a.node) {
+                    return Reach::Connected;
+                }
+                if seen[side].insert(a.node) {
+                    next.push(a.node);
+                }
             }
-            if cost > *budget {
-                return Reach::OverBudget;
-            }
-            *budget -= cost;
         }
         frontier[side] = next;
     }
@@ -398,17 +401,18 @@ impl Components {
                 let (nodes, edges) = compose(&path);
                 stats.changed_edges = edges.len() as u64;
                 let names = target.names();
-                let old = me.state();
                 let directed = me.is_directed();
                 let mut nodes: Vec<_> = nodes.into_iter().collect();
                 nodes.sort_unstable_by_key(|&(h, _)| h);
                 let (mut added, mut removed) = (Vec::new(), Vec::new());
                 for (h, (before, after)) in nodes {
                     if before && !after {
-                        // A self-loop alone keeps a node isolated.
-                        let mut linked = false;
-                        for_each_neighbor(old, directed, h, |y| linked |= y != h);
-                        if linked {
+                        // A node alone in its old component has no incident edge but a
+                        // possible self-loop (which keeps it isolated); in a larger component
+                        // it has one. The union-find answers without reading the adjacency.
+                        let root = find(&self.inner.dsu, h, &mut stats.find_steps);
+                        let size = self.inner.dsu.get(root as usize).map_or(1, |e| e.size);
+                        if size > 1 {
                             let reason =
                                 format!("node {:?} with incident edges removed", names.get(h));
                             return Ok(self.rebuild(target, stats, reason));
@@ -522,7 +526,7 @@ impl Components {
             count -= 1;
             stats.unions += 1;
         }
-        stats.copied_blocks = copies.copied;
+        stats.copied_blocks = copies.copied + copies.created;
         Ok(Components {
             inner: Arc::new(ComponentsInner {
                 snapshot: target.clone(),

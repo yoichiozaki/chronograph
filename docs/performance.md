@@ -40,33 +40,44 @@ independent oracle (0 mismatches).
    A copies everything. For connectivity B is 1.8–2.7× faster than A.
 2. **Incremental updates (B vs C), default policy.** When edits improve nothing or at most 1% of
    the distances, advancing the index is 9.8–220× faster than recomputing on the same branch
-   (`nonimproving` 9.8–79×, `local` 11.7–220×, `decrease` 9.9–71× except `chain`; the 220× of
-   `chain` `local` was measured on scenarios of 16–26 edits, median 21, not 30); connectivity
-   insertions 22–29×. A global improvement is still faster incrementally on `ring` (1.36×, 72% of
-   the distances change), `components` (2.0×) and `hub` (4.9×). The losses are equally real: when
-   one edit improves almost every distance (`chain` global and decrease, `grid` global; a median of
-   97–100% of the distances change) the update is 1.1–1.2× slower than a fresh build (B/C =
-   0.81–0.91, up from 0.43–0.63 in 0.1 thanks to the dense working array). Deletions and weight
-   increases are rebuilds under the default policy: B/C = 0.99–1.04, no gain and no measurable
-   penalty.
+   (`nonimproving` 9.8–79×, `local` 11.7–220×; the 220× of `chain` `local` was measured on
+   scenarios of 16–26 edits, median 21, not 30); connectivity insertions 22–29×. Halving random
+   weights (`decrease`) is 9.9–71× faster except on `chain`, but that ratio is the median over the
+   whole cohort, not over its small changes: the median scenario changes 0.002–0.26% of the
+   distances, yet 10 (`hub`), 40 (`ring`) and 140 (`grid`) of the 500 scenarios change more than
+   1%, up to 5.9%, 21% and 43%. A global improvement is still faster incrementally on `ring`
+   (1.36×, 72% of the distances change), `components` (2.0×) and `hub` (4.9×). The losses are
+   equally real: when one edit improves almost every distance (`chain` global and decrease, `grid`
+   global; a median of 97–100% of the distances change) the update is 1.1–1.2× slower than a fresh
+   build (B/C = 0.81–0.91, up from 0.43–0.63 in 0.1 thanks to the dense working array). Deletions
+   and weight increases are rebuilds under the default policy: the `delete` cohorts of shortest
+   paths and connectivity measure B/C = 0.99–1.04, no gain and no measurable penalty.
 3. **Dynamic policy.** With `policy="dynamic"` deletions are repaired incrementally: the `delete`
    cohorts become 55–69× faster than a fresh build on `ring`, `grid` and `hub` and 9.4× on
    `components`; `mixed` histories (a weight increase in about half of the scenarios) 5.4–65×
    instead of 1.2–53×; connectivity deletions 1.9–17.6× instead of about 1.0×. The policy's bound
    shows on `chain`, where removing a tree arc detaches most of the graph: 485 of 500 scenarios
    exceed the half-of-the-labels limit and rebuild after the bounded region search, which makes them
-   0.88× of a fresh build (12% slower) instead of 0.99×. Cohorts without removals or increases stay
-   within ±5% of the default-policy run. Over the whole workflow (setup plus all six cohorts), C with
+   0.88× of a fresh build (12% slower) instead of 0.99×. The shortest-path cohorts without removals
+   or increases stay within ±5% of the default-policy run (C medians and paired B/C ratios). The
+   connectivity insertions moved more between the two runs: C medians by −8% to +2% (`chain`
+   126 → 116 µs) and paired B/C ratios by −10.5% to +2% (`components` 26.39× → 23.62×), while the
+   fresh builds B, which do not depend on the policy, moved by −15% to +2% (`components`
+   3,505 → 2,985 µs). Over the whole workflow (setup plus all six cohorts), C with
    the dynamic policy finishes 3.7–13.8× faster than A on `ring`, `grid`, `components` and `hub`
    (1.54× on `chain`; 2.1–8.2× and 1.45× with the default policy) and 6.7–21× for connectivity
    (4.0–5.7×). These workflow totals predate matched materialization (see item 5).
-4. **Retention.** With all 100 siblings of a cohort alive, one sibling costs 99.6–734.6 KiB of live
-   heap for C versus 6.0–6.1 MiB for an adjacency copy (88–98% less; both figures include about
-   2–3 KB of the harness's own records per sibling, see [memory](#methodology)); peak RSS 74–155 MiB
-   versus 714–735 MiB (shortest paths). A single version is the other way round: for directed graphs the
-   persistent structure needs 1.9–2.0× the live heap of plain adjacency arrays (14.3–15.1 MiB vs
-   7.4–7.6 MiB), for undirected graphs 1.0–1.2×, so the memory advantage starts with the first
-   retained branch.
+4. **Retention.** Each additional retained sibling costs C far less than an adjacency copy: with all
+   100 siblings of a cohort alive, one sibling adds 99.6–734.6 KiB of live heap for C on average
+   versus 6.0–6.1 MiB for A (88–98% less; both figures include about 2–3 KB of the harness's own
+   records per sibling, see [memory](#methodology)); peak RSS 74–155 MiB versus 714–735 MiB (shortest paths).
+   The base version is the other way round: for directed graphs the persistent structure needs
+   1.9–2.0× the live heap of plain adjacency arrays (14.3–15.1 MiB vs 7.4–7.6 MiB), for undirected
+   graphs 1.0–1.2×. The per-sibling averages, measured with 100 live siblings, do not show how many
+   retained versions it takes to make up that premium, and that point was not measured. With one
+   live branch at a time (stream family, directed `ring`), A stayed below C: its live heap peaked at
+   35.2 MiB during the first cohort, less than the 35.6 MiB C held after setup before any branch
+   (both counts include the same 20.6 MiB of generated input).
 5. **Ingestion and the whole workflow.** Bulk ingestion into the persistent structure is 1.8–2.0×
    faster than in 0.1 (directed ring: 93.7 → 46.9 ms) but still 8–12× slower than building adjacency
    arrays for directed graphs (42–59 ms vs 5.0–5.4 ms) and 3.9–4.4× for undirected graphs.
@@ -101,7 +112,7 @@ independent oracle (0 mismatches).
    of the graph (0.66–0.77×) or a deletion cuts a ring (0.64×), and flow insertions that connect a
    source and sink that were disconnected (0.89×). See
    [Analytics indexes (0.3)](#analytics-indexes-03).
-9. **Algorithm library (0.3).** On 22 functions with NetworkX 3.7 counterparts (graphs of 1,000 to
+9. **Algorithm library (0.3).** On 22 functions with NetworkX 3.7 counterparts (graphs of 200 to
    20,000 nodes and up to 80,000 edges), `chronograph.algorithms` returned the same results
    (equal, within `1e-9`, or equally valid) 3.1–152× faster; the smallest gaps are maximal cliques
    (3.1×, large outputs) and Weisfeiler–Lehman hashing (3.6×, BLAKE2b on both sides). See
@@ -181,7 +192,8 @@ ranges show them.
   scenario, which its report states.
 - **Memory**: a counting global allocator in the benchmark binary reports live bytes (requested
   sizes) before/after setup, the peak during each cohort, bytes per retained sibling (retain family:
-  all siblings of a cohort kept alive) and bytes left after dropping them. Peak RSS of every process
+  all siblings of a cohort kept alive; an average marginal cost, not the footprint of the base
+  plus one sibling) and bytes left after dropping them. Peak RSS of every process
   is read from the OS by the runner. Live bytes and RSS are different quantities. Bytes per retained
   sibling are what dropping only the retained siblings frees while the harness's per-scenario
   records stay allocated, so record sizes do not enter them; the records (size of a copy), the
@@ -1275,7 +1287,11 @@ vertex `n/2` positions further on. The flow results of the first run were supers
 `indexes-standard-flow-20261221` after Dinic phases stopped counting against the update budget,
 then by `indexes-standard-flow-20261221b` after a review found that repair searches over cached
 adjacency lists were not charged to the budget and that the cut-reuse search order depended on
-hash order (both fixed and covered by tests); the last two runs agree within run-to-run noise.
+hash order (both fixed and covered by tests). In the last two runs every flow scenario was
+incremental and the speedup ranges of eight of the ten cells overlap; the insertion speedups on
+`grid` and `ring` were lower in the second run, beyond the spread of either run: 11,011×
+(10,683–11,545) → 9,739× (9,219–10,224) and 10,208× (9,609–10,553) → 9,200× (8,834–9,372), with
+the median update at 9 and 10 µs instead of 8 µs. The table shows the second run.
 
 Method: each process (`chronograph-bench indexes`) builds the base version and its index once;
 per scenario it branches the base, applies the edits, commits, then times a fresh build on the

@@ -162,15 +162,21 @@ edits. After every commit the campaign checks:
 
 - content and atomicity of failing edits;
 - distances and witnesses of three indexes advanced along the branch — conservative forward,
-  dynamic forward, dynamic reverse — and of the same three jumped directly from the root;
+  dynamic forward, dynamic reverse;
 - connectivity (conservative for undirected lineages; dynamic, weak for directed ones);
 - strong components and a maximum flow (directed lineages) or triangles, core numbers and a
   maximum flow (undirected lineages), all with the dynamic policy, against the model;
+- every one of these indexes again after a jump straight from the root;
 - a canonical serialization round trip;
 - `A diff A = ∅`, inverse diffs, monotonicity under insertions and the absence of component splits.
 
 After each branch it rechecks a retained ancestor or sibling and merges the branch tip with it in
-both directions, comparing the result (or the conflict) with an independent three-way model.
+both directions, comparing the result (or the conflict) with an independent three-way model. Every
+index of `ours` is then advanced to each successful merge commit and checked like any other
+version (counted as `merge_index_checks`); the indexes of `theirs` advance to it too when `theirs`
+is an ancestor of `ours`, and must refuse it with `NotDescendant` otherwise (`merge_rejections`).
+`indexes_advance_to_a_keyed_multigraph_merge` covers a keyed multigraph merge that lowers a
+projected weight and inserts a projected edge at once, for both graph kinds.
 
 ```bash
 cargo test -p chronograph-core --test properties                                   # quick: 64 + 64, fixed seeds
@@ -226,7 +232,7 @@ tests pass there, then applies each mutant and requires its named test to fail:
 | multigraph change sets are applied to the projected edges directly | `multigraph_merges_recompute_the_projection` |
 | a query binds the same edge twice in one MATCH | `query_relationships_are_used_once` |
 | variable-length patterns stop at their minimum length | `query_variable_length_reaches_the_maximum` |
-| the PageRank index ignores the uniform residual of a changed node count | `pagerank_index_tracks_node_additions` |
+| the PageRank index gives an added node no residual (teleport and dangling share) | `pagerank_index_tracks_node_additions` |
 | a local index looks one hop less around every change | `local_index_recomputes_the_whole_radius` |
 | the WebAssembly protocol accepts integral floats as weights | `tests::weights_stay_exact_unsigned_integers` (wasm) |
 | the WebAssembly protocol does not escape tag-like attribute maps | `tests::attribute_values_and_query_parameters_round_trip` (wasm) |

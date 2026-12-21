@@ -151,6 +151,92 @@ fn large_removal_batches_rebuild_triangles_with_a_reason() {
 }
 
 #[test]
+fn builds_intersect_only_forward_lists() {
+    // A star has no triangles; every leaf points to the hub, which has no forward neighbor,
+    // so a build reads each adjacency entry once instead of the hub's list once per leaf.
+    for leaves in [100usize, 200, 1000] {
+        let mut g = Graph::undirected();
+        let ids: Vec<String> = (0..leaves).map(|i| format!("l{i:04}")).collect();
+        g.add_node("hub").unwrap();
+        g.add_nodes(&ids).unwrap();
+        for leaf in &ids {
+            g.add_edge("hub", leaf, 1).unwrap();
+        }
+        let star = triangles(&g.commit("star")).unwrap();
+        assert_eq!(star.triangle_count(), 0);
+        assert_eq!(star.stats().scanned_edges, 2 * leaves as u64);
+    }
+    // Joining some leaves in pairs (and a self-loop on the hub) makes a fan of triangles; a
+    // build and a conservative rebuild after a removal still take a linear pass plus forward
+    // lists of at most two entries, and match the enumeration of all triples.
+    let mut g = Graph::undirected();
+    let mut model = Model::new(false);
+    let ids: Vec<String> = (0..100).map(|i| format!("l{i:04}")).collect();
+    g.add_node("hub").unwrap();
+    g.add_nodes(&ids).unwrap();
+    model.nodes.extend(ids.iter().cloned());
+    model.nodes.insert("hub".into());
+    let mut edges: Vec<(&str, &str)> = ids.iter().map(|l| ("hub", l.as_str())).collect();
+    edges.extend(
+        ids.windows(2)
+            .step_by(3)
+            .map(|p| (p[0].as_str(), p[1].as_str())),
+    );
+    edges.push(("hub", "hub"));
+    for (u, v) in edges {
+        g.add_edge(u, v, 1).unwrap();
+        model.edges.insert(model.key(u, v), 1);
+    }
+    let fan = g.commit("fan");
+    let m = fan.edge_count() as u64;
+    let built = triangles(&fan).unwrap();
+    check_triangles(&model, &built, "fan");
+    assert!(built.stats().scanned_edges <= 4 * m, "{:?}", built.stats());
+    g.remove_edge(&ids[0], &ids[1]).unwrap();
+    model.edges.remove(&model.key(&ids[0], &ids[1]));
+    let rebuilt = built.at(&g.commit("thinner")).unwrap();
+    assert_eq!(rebuilt.mode(), UpdateMode::Rebuild);
+    check_triangles(&model, &rebuilt, "rebuilt fan");
+    assert!(
+        rebuilt.stats().scanned_edges <= 4 * m,
+        "{:?}",
+        rebuilt.stats()
+    );
+}
+
+#[test]
+fn core_updates_do_not_count_lists_their_budget_rejects() {
+    // Removing the hub of a 1,000-leaf star: each removed edge reads the hub's list, and the
+    // fifth read would exceed the budget of max(4096, bound + 2m) entries. That list is not
+    // read, so it is not counted either; the rebuild that follows scans nothing (no edges).
+    let leaves: Vec<String> = (0..1000).map(|i| format!("l{i:04}")).collect();
+    let mut g = Graph::undirected();
+    g.add_node("hub").unwrap();
+    g.add_nodes(&leaves).unwrap();
+    for leaf in &leaves {
+        g.add_edge("hub", leaf, 1).unwrap();
+    }
+    let index = CoreNumbers::build_with(&g.commit("star"), UpdatePolicy::Dynamic).unwrap();
+    g.remove_node("hub").unwrap();
+    let target = g.commit("no hub");
+    let moved = index.at(&target).unwrap();
+    let s = moved.stats();
+    assert_eq!(s.mode, UpdateMode::Rebuild);
+    assert!(
+        s.reason.as_deref().unwrap_or("").contains("exceeded"),
+        "{s:?}"
+    );
+    assert!(
+        s.scanned_edges <= 4096 && s.scanned_edges + 1000 > 4096,
+        "{s:?}"
+    );
+    assert_eq!(
+        moved.core_numbers(),
+        core_numbers(&target).unwrap().core_numbers()
+    );
+}
+
+#[test]
 fn core_numbers_follow_insertions_and_removals() {
     let mut g = undirected(&[("a", "b"), ("b", "c"), ("c", "a"), ("c", "d")]);
     let v1 = CoreNumbers::build_with(&g.commit("triangle"), UpdatePolicy::Dynamic).unwrap();

@@ -1544,6 +1544,39 @@ fn dense_and_path_copied_updates_are_identical() {
 }
 
 #[test]
+fn copied_blocks_count_every_allocated_label_trie_node() {
+    // s alone (handle 0), then 1,024 more nodes and the edge s - "1023": the new label sits at
+    // handle 1,024, beyond the capacity of the parent's trie, which grows a root above the old
+    // one and allocates a branch and a leaf. Then s - "39": handle 40 lies in a leaf that does
+    // not exist yet, under the copied root and branch.
+    let mut g = Graph::undirected();
+    g.add_node("s").unwrap();
+    let a = g.commit("s");
+    let ids: Vec<String> = (0..1024).map(|i| i.to_string()).collect();
+    g.add_nodes(&ids).unwrap();
+    g.add_edge("s", "1023", 1).unwrap();
+    let b = g.commit("far node");
+    g.add_edge("s", "39", 1).unwrap();
+    let c = g.commit("new leaf");
+    for (from, to, expected) in [(&a, &b, 3), (&b, &c, 3)] {
+        let index = ShortestPaths::build(from, "s").unwrap();
+        let sparse = index.at_with_threshold(to, usize::MAX).unwrap();
+        let dense = index.at_with_threshold(to, 0).unwrap();
+        assert!(!sparse.stats().densified && dense.stats().densified);
+        for moved in [&sparse, &dense] {
+            assert_eq!(moved.stats().copied_blocks, expected, "{:?}", moved.stats());
+            // One new leaf; every leaf of the parent is still shared.
+            let report = moved.label_sharing(&index);
+            assert_eq!(report.leaves, report.shared_leaves + 1, "{report:?}");
+            assert_eq!(
+                index.label_sharing(moved).shared_leaves,
+                index.label_sharing(moved).leaves
+            );
+        }
+    }
+}
+
+#[test]
 fn densified_updates_keep_untouched_label_blocks_shared() {
     // Two 6,000-node chains from the root; a cheaper first arc improves every label of the first
     // chain (more than the 4,096-label dense threshold) and none of the second.
@@ -1664,6 +1697,62 @@ fn core_numbers_keep_a_valid_k_order_across_updates() {
 }
 
 #[test]
+fn core_levels_stay_shared_until_a_level_changes() {
+    // A (k + 1)-clique and k outsiders, outsider i joined to the first i clique nodes: its core
+    // number is exactly i, so the index holds k + 1 levels (four leaves of the level table).
+    let k = 100;
+    let clique: Vec<String> = (0..=k).map(|i| format!("h{i:03}")).collect();
+    let outsiders: Vec<String> = (0..k).map(|i| format!("o{i:03}")).collect();
+    let mut g = Graph::undirected();
+    g.add_nodes(clique.iter().chain(&outsiders)).unwrap();
+    for (i, a) in clique.iter().enumerate() {
+        for b in &clique[i + 1..] {
+            g.add_edge(a, b, 1).unwrap();
+        }
+    }
+    for (i, o) in outsiders.iter().enumerate() {
+        for h in &clique[..i] {
+            g.add_edge(o, h, 1).unwrap();
+        }
+    }
+    let base = g.commit("clique and outsiders");
+    let index = CoreNumbers::build(&base).unwrap();
+    assert_eq!(index.degeneracy(), k as u32);
+    assert_eq!(index.k_core_size(6), 101 + 94);
+    // An empty commit, a reweight and a policy switch change no level: the table is not copied.
+    let mut w = base.branch();
+    let empty = index.at(&w.commit("empty")).unwrap();
+    w.set_weight(&clique[0], &clique[1], 2).unwrap();
+    let reweighted = index.at(&w.commit("reweight")).unwrap();
+    let dynamic = index.with_policy(UpdatePolicy::Dynamic);
+    for same in [&empty, &reweighted, &dynamic] {
+        assert!(same.shares_levels_with(&index), "{:?}", same.stats());
+        assert_eq!(same.stats().copied_blocks, 0, "{:?}", same.stats());
+    }
+    assert_eq!(reweighted.mode(), UpdateMode::Incremental);
+    // A sibling that raises outsider 5 to core 6 copies the one leaf holding levels 5 and 6.
+    let mut s = base.branch();
+    s.add_edge(&outsiders[5], &clique[5], 1).unwrap();
+    let raised = index.at(&s.commit("raise outsider 5")).unwrap();
+    assert_eq!(raised.mode(), UpdateMode::Incremental);
+    assert!(!raised.shares_levels_with(&index));
+    assert_eq!(raised.level_sharing(&index), (4, 3));
+    assert_eq!(raised.core_number(&outsiders[5]).unwrap(), 6);
+    assert_eq!(raised.k_core_size(6), 101 + 95);
+    raised.check_invariants().unwrap();
+    // The parent is intact.
+    index.check_invariants().unwrap();
+    assert_eq!(index.core_number(&outsiders[5]).unwrap(), 5);
+    assert_eq!(index.k_core_size(6), 101 + 94);
+    assert_eq!(
+        raised.core_numbers(),
+        CoreNumbers::build(raised.snapshot())
+            .unwrap()
+            .core_numbers()
+    );
+}
+
+#[test]
 fn max_flows_stay_feasible_conserved_and_maximal_across_updates() {
     let mut rng = 9090;
     let mut reused = 0;
@@ -1704,4 +1793,53 @@ fn max_flows_stay_feasible_conserved_and_maximal_across_updates() {
         }
     }
     assert!(reused > 20, "the cut-reuse path ran {reused} times");
+}
+
+#[test]
+fn a_reused_cut_grows_by_path_copying() {
+    // s reaches 2,000 nodes and the sink none: the source side holds them all. Every sibling
+    // gains one more reachable node; its cut shares every block with the parent's but the paths
+    // to that node, and the siblings and the parent stay independent.
+    let mut g = Graph::directed();
+    let ids: Vec<String> = (0..2_000).map(|i| format!("n{i:04}")).collect();
+    let extra: Vec<String> = (0..20).map(|i| format!("x{i:02}")).collect();
+    g.add_nodes(["s", "t"]).unwrap();
+    g.add_nodes(&ids).unwrap();
+    g.add_nodes(&extra).unwrap();
+    for id in &ids {
+        g.add_edge("s", id, 1).unwrap();
+    }
+    let base = g.commit("wide source side");
+    let index = MaxFlow::build(&base, "s", "t").unwrap();
+    assert_eq!(index.source_side().len(), 2_001);
+    let mut siblings = Vec::new();
+    for x in &extra {
+        let mut w = base.branch();
+        w.add_edge("s", x, 1).unwrap();
+        let v = w.commit("one more");
+        let grown = index.at(&v).unwrap();
+        let stats = grown.stats();
+        assert!(
+            stats.reused_cut && stats.mode == UpdateMode::Incremental,
+            "{stats:?}"
+        );
+        assert!((1..=4).contains(&stats.copied_blocks), "{stats:?}");
+        let (leaves, shared) = grown.side_sharing(&index);
+        assert!(
+            leaves > 60 && shared + 1 >= leaves,
+            "{leaves} leaves, {shared} shared"
+        );
+        assert_eq!(
+            grown.source_side(),
+            MaxFlow::build(&v, "s", "t").unwrap().source_side()
+        );
+        siblings.push((x.clone(), grown));
+    }
+    assert_eq!(index.source_side().len(), 2_001);
+    for (x, grown) in &siblings {
+        assert_eq!(grown.source_side().len(), 2_002);
+        for (y, _) in &siblings {
+            assert_eq!(grown.on_source_side(y).unwrap(), x == y);
+        }
+    }
 }

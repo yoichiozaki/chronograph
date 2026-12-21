@@ -208,8 +208,9 @@ pub struct SsspStats {
     pub heap_pushes: u64,
     /// Priority-queue removals (including stale entries).
     pub heap_pops: u64,
-    /// Label-trie nodes newly allocated for this version (incremental only; every other block
-    /// is shared with the previous index).
+    /// Label-trie nodes newly allocated for this version: copies of shared nodes and new nodes,
+    /// a grown root included (incremental only; every other block is shared with the previous
+    /// index).
     pub copied_blocks: u64,
     /// Labels invalidated because their tree path used a removed or more expensive arc
     /// (dynamic policy only).
@@ -687,8 +688,14 @@ impl ShortestPaths {
         for (x, (d, from)) in restart {
             cx.write(x, d, from)?;
         }
-        // 3. Seed improvements from changed arcs.
-        for &(a, b, w) in seeds {
+        // 3. Seed improvements from changed arcs in ID order of (tail, head): seeds of equal cost
+        //    race for a label (only strict improvements write), so their order must not follow
+        //    handles, which reflect the order in which the lineage first saw each ID.
+        let mut ordered: Vec<&(Handle, Handle, u64)> = seeds.iter().collect();
+        ordered.sort_unstable_by(|x, y| {
+            (tie.key(x.0), tie.key(x.1)).cmp(&(tie.key(y.0), tie.key(y.1)))
+        });
+        for &&(a, b, w) in &ordered {
             stats.seed_checks += 1;
             if let Some(l) = cx.labels.get(a) {
                 cx.relax(a, D::narrow(l.dist()), b, w)?;
@@ -952,7 +959,7 @@ impl Labels {
             None => Finished {
                 labels: self.trie,
                 changed: self.changed,
-                copied: self.copies.copied,
+                copied: self.copies.copied + self.copies.created,
                 densified: false,
             },
             Some(dense) => {
@@ -961,7 +968,7 @@ impl Labels {
                 Finished {
                     labels,
                     changed: self.changed,
-                    copied: copies.copied,
+                    copied: copies.copied + copies.created,
                     densified: true,
                 }
             }

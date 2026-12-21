@@ -10,7 +10,9 @@
 //!   core numbers vs the k-core definition (undirected), maximum flow value and minimal cut vs
 //!   Edmonds-Karp (both),
 //! * canonical serialization round trips of every version,
-//! * three-way merges of each branch tip with a retained version vs an independent model,
+//! * three-way merges of each branch tip with a retained version vs an independent model, with
+//!   every index of `ours` advanced to each successful merge commit and checked like any other
+//!   version (the indexes of a `theirs` that is not an ancestor must refuse the merge commit),
 //! * algebraic identities (monotonicity under insertions, no component splits under
 //!   insertions, inverse diffs, empty self diffs, commuting edits).
 //!
@@ -28,7 +30,7 @@ use std::fmt::Write as _;
 use chronograph_core::{
     Components, ConnectivityOptions, CoreNumbers, Direction, Error, ErrorKind, Graph, GraphDiff,
     MaxFlow, ShortestPaths, Snapshot, SsspOptions, StrongComponents, Triangles, UpdateMode,
-    UpdatePolicy, common_ancestor, connectivity, diff, merge, sssp,
+    UpdatePolicy, Value, common_ancestor, connectivity, diff, merge, sssp,
 };
 use common::{Model, assert_witness, content, model_content, three_way};
 use proptest::prelude::*;
@@ -54,6 +56,11 @@ struct Counters {
     dynamic_rebuild: Cell<u64>,
     merges: Cell<u64>,
     merge_conflicts: Cell<u64>,
+    /// Successful merges whose commit every index of `ours` was advanced to and checked against
+    /// the model.
+    merge_index_checks: Cell<u64>,
+    /// Successful merges that every index of a non-ancestor `theirs` refused.
+    merge_rejections: Cell<u64>,
     max_depth: Cell<u64>,
     strong_incremental: Cell<u64>,
     triangles_incremental: Cell<u64>,
@@ -318,6 +325,9 @@ fn apply(g: &mut Graph, m: &mut Model, op: &Op) -> Result<(), String> {
 struct Version {
     snap: Snapshot,
     model: Model,
+    /// Index of the parent in the campaign's version list (recorded by the campaign itself, so
+    /// ancestry checks do not rely on the library).
+    parent: Option<usize>,
     /// Conservative policy, forward.
     paths: Option<ShortestPaths>,
     /// Dynamic policy, forward.
@@ -581,7 +591,158 @@ fn advance_paths(
     }
 }
 
-/// Merges `ours` with `theirs` and compares the outcome with the three-way model.
+/// Builds every index of the campaign on `snap`, whose content is `model`.
+fn build_version(snap: Snapshot, model: Model) -> Result<Version, String> {
+    let directed = model.directed;
+    let paths = Some(sssp(&snap, SOURCE).map_err(|e| e.to_string())?);
+    let dynamic = Some(
+        ShortestPaths::build_with(&snap, SOURCE, dynamic_options()).map_err(|e| e.to_string())?,
+    );
+    let reverse = Some(
+        ShortestPaths::build_with(&snap, SOURCE, reverse_options()).map_err(|e| e.to_string())?,
+    );
+    let comps = if directed {
+        None
+    } else {
+        Some(connectivity(&snap).map_err(|e| e.to_string())?)
+    };
+    let dyn_options = ConnectivityOptions::new()
+        .with_policy(UpdatePolicy::Dynamic)
+        .with_weak(directed);
+    let dyn_comps = Some(Components::build_with(&snap, dyn_options).map_err(|e| e.to_string())?);
+    let dynamic_policy = UpdatePolicy::Dynamic;
+    let strong = if directed {
+        Some(StrongComponents::build_with(&snap, dynamic_policy).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+    let (triangles, cores) = if directed {
+        (None, None)
+    } else {
+        (
+            Some(Triangles::build_with(&snap, dynamic_policy).map_err(|e| e.to_string())?),
+            Some(CoreNumbers::build_with(&snap, dynamic_policy).map_err(|e| e.to_string())?),
+        )
+    };
+    let flow = advance_flow(None, &snap, &model)?;
+    Ok(Version {
+        snap,
+        model,
+        parent: None,
+        paths,
+        dynamic,
+        reverse,
+        comps,
+        dyn_comps,
+        strong,
+        triangles,
+        cores,
+        flow,
+    })
+}
+
+/// Advances every index of `from` to `snap`, a descendant whose content is `model`.
+fn advance_version(
+    from: &Version,
+    snap: &Snapshot,
+    model: &Model,
+    what: &str,
+) -> Result<Version, String> {
+    let at_err = |e: Error| format!("{what}: index.at failed: {e}");
+    Ok(Version {
+        snap: snap.clone(),
+        model: model.clone(),
+        parent: None,
+        paths: advance_paths(from.paths.as_ref(), snap, model, SsspOptions::new())
+            .map_err(|e| format!("{what}: {e}"))?,
+        dynamic: advance_paths(from.dynamic.as_ref(), snap, model, dynamic_options())
+            .map_err(|e| format!("{what}: dynamic: {e}"))?,
+        reverse: advance_paths(from.reverse.as_ref(), snap, model, reverse_options())
+            .map_err(|e| format!("{what}: reverse: {e}"))?,
+        comps: from
+            .comps
+            .as_ref()
+            .map(|c| c.at(snap))
+            .transpose()
+            .map_err(|e| format!("{what}: comps.at failed: {e}"))?,
+        dyn_comps: from
+            .dyn_comps
+            .as_ref()
+            .map(|c| c.at(snap))
+            .transpose()
+            .map_err(|e| format!("{what}: dynamic comps.at failed: {e}"))?,
+        strong: from
+            .strong
+            .as_ref()
+            .map(|x| x.at(snap))
+            .transpose()
+            .map_err(at_err)?,
+        triangles: from
+            .triangles
+            .as_ref()
+            .map(|x| x.at(snap))
+            .transpose()
+            .map_err(at_err)?,
+        cores: from
+            .cores
+            .as_ref()
+            .map(|x| x.at(snap))
+            .transpose()
+            .map_err(at_err)?,
+        flow: advance_flow(from.flow.as_ref(), snap, model).map_err(|e| format!("{what}: {e}"))?,
+    })
+}
+
+/// Whether version `a` is version `b` or one of its ancestors, by the campaign's own records.
+fn is_ancestor(versions: &[Version], a: usize, b: usize) -> bool {
+    let mut at = Some(b);
+    while let Some(i) = at {
+        if i == a {
+            return true;
+        }
+        at = versions[i].parent;
+    }
+    false
+}
+
+/// Every index of `from` must refuse to advance to `target`, which is not its descendant.
+fn check_rejects(from: &Version, target: &Snapshot, what: &str) -> Result<(), String> {
+    fn refused<T>(
+        what: &str,
+        label: &str,
+        result: Option<chronograph_core::Result<T>>,
+    ) -> Result<(), String> {
+        match result {
+            None | Some(Err(Error::NotDescendant { .. })) => Ok(()),
+            Some(Err(e)) => Err(format!(
+                "{what}: {label}.at(non-descendant) failed with {e}, not NotDescendant"
+            )),
+            Some(Ok(_)) => Err(format!(
+                "{what}: {label}.at accepted a version that is not a descendant"
+            )),
+        }
+    }
+    refused(what, "paths", from.paths.as_ref().map(|x| x.at(target)))?;
+    refused(what, "dynamic", from.dynamic.as_ref().map(|x| x.at(target)))?;
+    refused(what, "reverse", from.reverse.as_ref().map(|x| x.at(target)))?;
+    refused(what, "comps", from.comps.as_ref().map(|x| x.at(target)))?;
+    refused(
+        what,
+        "dyn_comps",
+        from.dyn_comps.as_ref().map(|x| x.at(target)),
+    )?;
+    refused(what, "strong", from.strong.as_ref().map(|x| x.at(target)))?;
+    refused(
+        what,
+        "triangles",
+        from.triangles.as_ref().map(|x| x.at(target)),
+    )?;
+    refused(what, "cores", from.cores.as_ref().map(|x| x.at(target)))?;
+    refused(what, "flow", from.flow.as_ref().map(|x| x.at(target)))
+}
+
+/// Merges `ours` with `theirs`, compares the outcome with the three-way model and, on success,
+/// advances the indexes of `ours` (and of `theirs` when it is an ancestor) to the merge commit.
 fn check_merge(versions: &[Version], ours: usize, theirs: usize, what: &str) -> Result<(), String> {
     let (o, t) = (&versions[ours], &versions[theirs]);
     let lca_id = common_ancestor(&o.snap, &t.snap).map_err(|e| e.to_string())?;
@@ -600,6 +761,19 @@ fn check_merge(versions: &[Version], ours: usize, theirs: usize, what: &str) -> 
             }
             if m.parent_id() != Some(o.snap.version_id()) {
                 return Err(format!("{what}: merge commit is not a child of ours"));
+            }
+            // The merge commit is an ordinary child of `ours`: its indexes advance through the
+            // merge's delta, so a delta that misses a change leaves them stale.
+            let label = format!("{what}: merge of versions {ours} and {theirs}");
+            let merged = advance_version(o, &m, &model, &label)?;
+            check_version(&merged, &label)?;
+            bump(|c| &c.merge_index_checks);
+            if is_ancestor(versions, theirs, ours) {
+                let label = format!("{label}, advanced from theirs");
+                check_version(&advance_version(t, &m, &model, &label)?, &label)?;
+            } else {
+                check_rejects(t, &m, &label)?;
+                bump(|c| &c.merge_rejections);
             }
         }
         (Err(Error::MergeConflict(c)), None) if !c.is_empty() => bump(|c| &c.merge_conflicts),
@@ -666,50 +840,7 @@ pub fn run_history(directed: bool, h: &History) -> Result<(), String> {
     bump(|c| &c.histories);
     let model = base_model(directed);
     let root = model.build().commit("root");
-    let paths = Some(sssp(&root, SOURCE).map_err(|e| e.to_string())?);
-    let dynamic = Some(
-        ShortestPaths::build_with(&root, SOURCE, dynamic_options()).map_err(|e| e.to_string())?,
-    );
-    let reverse = Some(
-        ShortestPaths::build_with(&root, SOURCE, reverse_options()).map_err(|e| e.to_string())?,
-    );
-    let comps = if directed {
-        None
-    } else {
-        Some(connectivity(&root).map_err(|e| e.to_string())?)
-    };
-    let dyn_options = ConnectivityOptions::new()
-        .with_policy(UpdatePolicy::Dynamic)
-        .with_weak(directed);
-    let dyn_comps = Some(Components::build_with(&root, dyn_options).map_err(|e| e.to_string())?);
-    let dynamic_policy = UpdatePolicy::Dynamic;
-    let strong = if directed {
-        Some(StrongComponents::build_with(&root, dynamic_policy).map_err(|e| e.to_string())?)
-    } else {
-        None
-    };
-    let (triangles, cores) = if directed {
-        (None, None)
-    } else {
-        (
-            Some(Triangles::build_with(&root, dynamic_policy).map_err(|e| e.to_string())?),
-            Some(CoreNumbers::build_with(&root, dynamic_policy).map_err(|e| e.to_string())?),
-        )
-    };
-    let flow = advance_flow(None, &root, &model)?;
-    let mut versions = vec![Version {
-        snap: root,
-        model,
-        paths,
-        dynamic,
-        reverse,
-        comps,
-        dyn_comps,
-        strong,
-        triangles,
-        cores,
-        flow,
-    }];
+    let mut versions = vec![build_version(root, model)?];
     for (bi, branch) in h.branches.iter().enumerate() {
         let start = branch.parent % versions.len();
         let mut work = versions[start].snap.branch();
@@ -724,117 +855,37 @@ pub fn run_history(directed: bool, h: &History) -> Result<(), String> {
             bump(|c| &c.commits);
             COUNTERS.with(|c| c.max_depth.set(c.max_depth.get().max(snap.depth())));
             let parent = &versions[prev];
-            let paths = advance_paths(parent.paths.as_ref(), &snap, &model, SsspOptions::new())
-                .map_err(|e| format!("{what}: {e}"))?;
-            match paths.as_ref().map(ShortestPaths::mode) {
+            let mut v = advance_version(parent, &snap, &model, &what)?;
+            v.parent = Some(prev);
+            match v.paths.as_ref().map(ShortestPaths::mode) {
                 Some(UpdateMode::Incremental) => bump(|c| &c.incremental),
                 Some(UpdateMode::Rebuild) => bump(|c| &c.rebuild),
                 _ => {}
             }
-            let dynamic = advance_paths(parent.dynamic.as_ref(), &snap, &model, dynamic_options())
-                .map_err(|e| format!("{what}: dynamic: {e}"))?;
-            match dynamic.as_ref().map(ShortestPaths::mode) {
+            match v.dynamic.as_ref().map(ShortestPaths::mode) {
                 Some(UpdateMode::Incremental) => bump(|c| &c.dynamic_incremental),
                 Some(UpdateMode::Rebuild) => bump(|c| &c.dynamic_rebuild),
                 _ => {}
             }
-            let reverse = advance_paths(parent.reverse.as_ref(), &snap, &model, reverse_options())
-                .map_err(|e| format!("{what}: reverse: {e}"))?;
-            let comps = match &parent.comps {
-                Some(c) => Some(
-                    c.at(&snap)
-                        .map_err(|e| format!("{what}: comps.at failed: {e}"))?,
-                ),
-                None => None,
-            };
-            let dyn_comps = match &parent.dyn_comps {
-                Some(c) => Some(
-                    c.at(&snap)
-                        .map_err(|e| format!("{what}: dynamic comps.at failed: {e}"))?,
-                ),
-                None => None,
-            };
-            let at_err = |e: Error| format!("{what}: index.at failed: {e}");
-            let strong = match &parent.strong {
-                Some(x) => Some(x.at(&snap).map_err(at_err)?),
-                None => None,
-            };
-            let triangles = match &parent.triangles {
-                Some(x) => Some(x.at(&snap).map_err(at_err)?),
-                None => None,
-            };
-            let cores = match &parent.cores {
-                Some(x) => Some(x.at(&snap).map_err(at_err)?),
-                None => None,
-            };
-            let flow = advance_flow(parent.flow.as_ref(), &snap, &model)
-                .map_err(|e| format!("{what}: {e}"))?;
             let incremental = |mode: Option<UpdateMode>| mode == Some(UpdateMode::Incremental);
-            if incremental(strong.as_ref().map(StrongComponents::mode)) {
+            if incremental(v.strong.as_ref().map(StrongComponents::mode)) {
                 bump(|c| &c.strong_incremental);
             }
-            if incremental(triangles.as_ref().map(Triangles::mode)) {
+            if incremental(v.triangles.as_ref().map(Triangles::mode)) {
                 bump(|c| &c.triangles_incremental);
             }
-            if incremental(cores.as_ref().map(CoreNumbers::mode)) {
+            if incremental(v.cores.as_ref().map(CoreNumbers::mode)) {
                 bump(|c| &c.cores_incremental);
             }
-            if incremental(flow.as_ref().map(MaxFlow::mode)) {
+            if incremental(v.flow.as_ref().map(MaxFlow::mode)) {
                 bump(|c| &c.flow_incremental);
             }
-            let v = Version {
-                snap,
-                model: model.clone(),
-                paths,
-                dynamic,
-                reverse,
-                comps,
-                dyn_comps,
-                strong,
-                triangles,
-                cores,
-                flow,
-            };
             check_version(&v, &what)?;
             check_identities(parent, &v, &what)?;
             // Multi-commit jumps from the root indexes straight to this version.
-            let root = &versions[0];
-            let jumped = Version {
-                snap: v.snap.clone(),
-                model: v.model.clone(),
-                paths: advance_paths(root.paths.as_ref(), &v.snap, &v.model, SsspOptions::new())?,
-                dynamic: advance_paths(
-                    root.dynamic.as_ref(),
-                    &v.snap,
-                    &v.model,
-                    dynamic_options(),
-                )?,
-                reverse: advance_paths(
-                    root.reverse.as_ref(),
-                    &v.snap,
-                    &v.model,
-                    reverse_options(),
-                )?,
-                comps: None,
-                dyn_comps: match &root.dyn_comps {
-                    Some(c) => Some(c.at(&v.snap).map_err(|e| e.to_string())?),
-                    None => None,
-                },
-                strong: match &root.strong {
-                    Some(x) => Some(x.at(&v.snap).map_err(|e| e.to_string())?),
-                    None => None,
-                },
-                triangles: match &root.triangles {
-                    Some(x) => Some(x.at(&v.snap).map_err(|e| e.to_string())?),
-                    None => None,
-                },
-                cores: match &root.cores {
-                    Some(x) => Some(x.at(&v.snap).map_err(|e| e.to_string())?),
-                    None => None,
-                },
-                flow: advance_flow(root.flow.as_ref(), &v.snap, &v.model)?,
-            };
-            check_version(&jumped, &format!("{what} (jump from root)"))?;
+            let what = format!("{what} (jump from root)");
+            let jumped = advance_version(&versions[0], &v.snap, &v.model, &what)?;
+            check_version(&jumped, &what)?;
             versions.push(v);
             prev = versions.len() - 1;
         }
@@ -911,8 +962,9 @@ fn campaign(test: &str, directed: bool, default_seed: u64) {
         eprintln!(
             "[campaign] {test}: seed={seed} histories_run={} edits={} failing_edits={} commits={} \
              sssp_incremental={} sssp_rebuild={} max_depth={} dynamic_incremental={} \
-             dynamic_rebuild={} merges={} merge_conflicts={} strong_incremental={} \
-             triangles_incremental={} cores_incremental={} flow_incremental={}",
+             dynamic_rebuild={} merges={} merge_conflicts={} merge_index_checks={} \
+             merge_rejections={} strong_incremental={} triangles_incremental={} \
+             cores_incremental={} flow_incremental={}",
             c.histories.get(),
             c.edits.get(),
             c.failed_edits.get(),
@@ -924,6 +976,8 @@ fn campaign(test: &str, directed: bool, default_seed: u64) {
             c.dynamic_rebuild.get(),
             c.merges.get(),
             c.merge_conflicts.get(),
+            c.merge_index_checks.get(),
+            c.merge_rejections.get(),
             c.strong_incremental.get(),
             c.triangles_incremental.get(),
             c.cores_incremental.get(),
@@ -943,6 +997,80 @@ fn directed_version_tree_histories() {
 #[test]
 fn undirected_version_tree_histories() {
     campaign("undirected_version_tree_histories", false, 0xBEEF);
+}
+
+/// A keyed multigraph merge that at once lowers a projected weight (a cheaper parallel edge
+/// from `theirs`) and inserts a projected edge: every index of `ours` advances to the merge
+/// commit through its delta, without a rebuild, and matches the model of the projection, while
+/// the indexes of the sibling `theirs`, which is not an ancestor of the merge commit, refuse it.
+#[test]
+fn indexes_advance_to_a_keyed_multigraph_merge() {
+    let (s, t, a) = (SOURCE, SINK, "n2");
+    let none = Vec::<(&str, Value)>::new;
+    for directed in [true, false] {
+        let what = format!("directed {directed}");
+        let projection = |edges: &[(&str, &str, u64)]| {
+            let mut m = Model::new(directed);
+            m.nodes.extend([s, t, a].map(String::from));
+            for &(u, v, w) in edges {
+                m.edges.insert(m.key(u, v), w);
+            }
+            m
+        };
+        let mut g = Graph::new_multi(directed);
+        g.add_nodes([s, t, a]).unwrap();
+        g.add_parallel_edge(s, a, Some("base"), 6, none()).unwrap();
+        g.add_parallel_edge(a, t, Some("a"), 9, none()).unwrap();
+        let base = g.commit("base");
+        let mut ours = base.branch();
+        ours.add_parallel_edge(s, a, Some("o"), 5, none()).unwrap();
+        let mut theirs = base.branch();
+        theirs
+            .add_parallel_edge(s, a, Some("t"), 2, none())
+            .unwrap();
+        theirs
+            .add_parallel_edge(t, s, Some("cycle"), 7, none())
+            .unwrap();
+        let (p, q) = (ours.commit("ours"), theirs.commit("theirs"));
+        let merged = merge(&p, &q, "merge").unwrap();
+        let expected = projection(&[(s, a, 2), (a, t, 9), (t, s, 7)]);
+        assert_eq!(merged.parallel_edges_between(s, a).unwrap().len(), 3);
+
+        let from = build_version(p, projection(&[(s, a, 5), (a, t, 9)])).unwrap();
+        check_version(&from, &what).unwrap();
+        assert_eq!(from.flow.as_ref().unwrap().value(), 5);
+        let v = advance_version(&from, &merged, &expected, &what).unwrap();
+        check_version(&v, &what).unwrap();
+        // The cheaper parallel edge lowers the capacity of the only s-t path in the directed
+        // graph; undirected, the new edge adds a second path.
+        assert_eq!(
+            v.flow.as_ref().unwrap().value(),
+            if directed { 2 } else { 9 }
+        );
+        let distance = v.dynamic.as_ref().unwrap().distance_to(t).unwrap();
+        assert_eq!(distance, Some(if directed { 11 } else { 7 }));
+        let modes = [
+            v.paths.as_ref().map(ShortestPaths::mode),
+            v.dynamic.as_ref().map(ShortestPaths::mode),
+            v.reverse.as_ref().map(ShortestPaths::mode),
+            v.comps.as_ref().map(Components::mode),
+            v.dyn_comps.as_ref().map(Components::mode),
+            v.strong.as_ref().map(StrongComponents::mode),
+            v.triangles.as_ref().map(Triangles::mode),
+            v.cores.as_ref().map(CoreNumbers::mode),
+            v.flow.as_ref().map(MaxFlow::mode),
+        ];
+        assert!(
+            modes
+                .iter()
+                .flatten()
+                .all(|m| *m == UpdateMode::Incremental),
+            "{what}: {modes:?}"
+        );
+
+        let sibling = build_version(q, expected.clone()).unwrap();
+        check_rejects(&sibling, &merged, &what).unwrap();
+    }
 }
 
 /// Independent edit sets on disjoint keys commute: applying them in either order, or in one

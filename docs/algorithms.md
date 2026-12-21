@@ -1,8 +1,10 @@
 # Algorithms, correctness and complexity
 
 Notation: `n` nodes and `m` logical edges in the version at hand, `N` the lineage's handle bound
-(distinct IDs ever interned; `N ≥ n`), `d(x)` the degree of `x`, `W = 32` the trie fanout and
-`h = ⌈log_32 N⌉` the trie height. Costs exclude converting results to Python objects.
+(distinct IDs ever interned; `N ≥ n`), `bound` one past the largest handle the version's history
+stored (`n ≤ bound ≤ N`; the update budgets use the target's), `d(x)` the degree of `x`, `W = 32`
+the trie fanout and `h = ⌈log_32 N⌉` the trie height. Costs exclude converting results to Python
+objects.
 
 ## Storage
 
@@ -290,14 +292,18 @@ incoming buckets are both followed).
 
 Removals cannot be undone in a union-find. The conservative policy rebuilds on any removal. The
 dynamic policy keeps the update incremental when it can prove the components are unchanged by the
-removals: every removed node must have been isolated, and for every removed edge a
+removals: every removed node must have been isolated (alone in its old component, which the
+union-find answers in `O(log n)` finds without reading the node's adjacency; a self-loop does not
+count), and for every removed edge a
 **bidirectional BFS** in the target version (expanding the smaller frontier, sharing one budget of
-`max(1024, (bound + m) / 4)` adjacency entries per update) must reconnect its endpoints.
+`max(1024, (bound + m) / 4)` adjacency entries per update; every entry examined is charged, also by
+searches that succeed, and a search stops at the first entry that meets the other side) must
+reconnect its endpoints.
 **Correctness:** if every removed edge's endpoints stay connected in the target, any old path can be
 rerouted around each removed edge, so every old component is still connected; inserted edges are
 then unioned as usual, and no target component can be larger than the old components merged by the
-inserted edges. A disconnecting removal, a removed node with edges or an exhausted budget rebuilds
-with a reason.
+inserted edges. A disconnecting removal, a removed node with an edge to another node or an exhausted
+budget rebuilds with a reason.
 
 ## Strongly connected components (incremental)
 
@@ -323,26 +329,30 @@ is cheaper, and the index rebuilds with a reason.
 
 **Removals** (dynamic policy). An arc between two components never changes the partition and keeps
 the order valid. For an arc `x → y` removed inside component `C`, a bidirectional BFS restricted to
-`C` (sharing the same kind of budget) looks for another path `x ⇝ y`; if every removed arc of `C`
-has one, `C` is still strongly connected, because any path through a removed arc can be rerouted.
+`C` (the searches of one update share a second budget of `max(1024, (bound + m) / 4)` entries)
+looks for another path `x ⇝ y`; if every removed arc of `C` has one, `C` is still strongly
+connected, because any path through a removed arc can be rerouted.
 Otherwise (and when a member node is removed) Tarjan's algorithm runs on `C`'s surviving members
 only; the pieces, in topological order, receive consecutive sub-intervals of `C`'s interval, so
 arcs between pieces and to the rest of the graph stay ordered. Recomputing components that hold
-more than half of the nodes, or an interval too small to split, rebuilds with a reason.
+more than half of the target's live nodes, or an interval too small to split, rebuilds with a
+reason.
 `reaches(u, v)` answers `false` in `O(log n)` when `label(u's component) > label(v's)`, and
 otherwise searches forward from `u` through components whose labels lie between the two.
 
 ## Triangles (incremental)
 
-Builds use the degree-ordered "forward" algorithm (each triangle found once from its smallest
-vertex by intersecting out-neighborhoods after orienting edges from smaller to larger `(degree,
-handle)`): `O(m^{3/2})`. Inserting or removing an edge `{u, v}` creates or destroys exactly the
-triangles `{u, v, w}` for the common neighbors `w` of `u` and `v` in the graph "previous version,
-minus the removals processed so far, plus the insertions processed so far"; edges of one batch are
-processed one at a time against that graph, so a triangle formed by several new edges is counted
-once (by the last of them). Common neighbors come from walking the smaller neighborhood and binary
-searching the larger: `O(min(d_u, d_v) · log max(d_u, d_v))` per edge. Only the nodes whose count
-changes are written. An update scanning more than `max(4096, 2 (bound + 2m))` entries rebuilds.
+Builds use the degree-ordered "forward" algorithm (each triangle found once from its smallest vertex
+by intersecting forward lists after orienting edges from smaller to larger `(degree, handle)`; one
+pass over the adjacency builds the lists, and only they are intersected, each at most `√(2m)` long):
+`O(n + m^{3/2})`, and `O(n + m)` on a star. Inserting or removing an edge `{u, v}` creates or
+destroys exactly the triangles `{u, v, w}` for the common neighbors `w` of `u` and `v` in the graph
+"previous version, minus the removals processed so far, plus the insertions processed so far"; edges
+of one batch are processed one at a time against that graph, so a triangle formed by several new
+edges is counted once (by the last of them). Common neighbors come from walking the smaller
+neighborhood and binary searching the larger: `O(min(d_u, d_v) · log max(d_u, d_v))` per edge. Only
+the nodes whose count changes are written. An update scanning more than `max(4096, 2 (bound + 2m))`
+entries rebuilds.
 
 ## Core numbers (incremental)
 
@@ -357,7 +367,9 @@ remaining degree when removed is its `deg⁺`. `O(n + m)` with a bucket queue.
 
 Each node's entry (core number, `deg⁺`, a `u64` position label inside its level, and the previous
 and next node of its level) lives in a persistent trie; each level is a doubly linked list whose
-endpoints and size live in a small map. Labels start `2^20` apart; inserting after a node whose
+endpoints and size live in a second persistent trie indexed by core number, so an update copies
+the paths of the levels it changes and shares every other level (all of them after an empty
+commit, a reweight or `with_policy`). Labels start `2^20` apart; inserting after a node whose
 gap is exhausted spreads the following nodes of the level out again until the stretch averages at
 least `2^12` per node (or the level ends). Exhausting the `u64` range at a level's end rebuilds.
 
@@ -407,22 +419,31 @@ blocking flows by iterative DFS with current-arc pointers).
   the update such an arc had no residual capacity, otherwise its head would have been in `S`). If
   that search misses the sink, no augmenting path exists: the previous flow is still maximum and
   `S` grows by the nodes found. The cost is proportional to the growth instead of a search over
-  the whole source side; this is the reuse of the previous solution's search trees that Kohli and
+  the whole source side, and `S` is a persistent set of handles, so growing it copies only the
+  trie paths to the new members (`O(g log n)` for `g` new nodes) and shares every other block with
+  the previous index; this is the reuse of the previous solution's search trees that Kohli and
   Torr use for dynamic graph cuts. If the search reaches the sink, Dinic continues from the previous
   flow.
 - **Removals and capacity decreases** rebuild under the conservative policy. Under the dynamic
-  policy the flow on every pair whose new capacity is too small is cut back; the excess this
-  creates at the tail and the deficit at the head are rerouted along residual paths (surplus to the
-  deficit or to a terminal, deficit from a terminal; removed nodes need no conservation). A positive
-  excess always has a residual path to a deficit or a terminal (flow decomposition), so the repair
-  succeeds and leaves a feasible flow; Dinic then restores maximality.
+  policy the flow on every pair whose new capacity is too small is cut back first, all pairs before
+  any rerouting, so that the surplus and deficit one node gets from different pairs cancel (cutting
+  both arcs of a path leaves its middle balanced). Then each node's net surplus is sent along
+  residual paths to a node with a deficit or to a terminal, and the remaining deficits are filled
+  from a terminal (removed nodes need no conservation). By flow decomposition a surplus always has
+  a residual path to a deficit or a terminal, and a deficit one from a terminal, so the repair
+  leaves a feasible flow; Dinic then restores maximality. A search that found no path would
+  rebuild with its own reason, distinct from the budget's.
 
 The value is recomputed as the net flow out of the source, and `src/tests.rs` checks capacity,
 conservation, maximality (no residual source–sink path) and the cut against fresh builds after
 every step of random histories. Repairs whose rerouting searches exceed
-`max(4096, 4 (bound + 2m))` adjacency entries rebuild with a reason. Dinic phases are not budgeted:
-continuing from a feasible flow costs at most what a solve from zero costs, plus the work already
-spent on the update (the cut-reuse search hands its adjacency lists to Dinic).
+`max(4096, 4 (bound + 2m))` adjacency entries rebuild with a reason. Dinic phases are not budgeted
+(the cut-reuse search hands the adjacency lists it read to Dinic). Continuing from a feasible flow
+keeps Dinic's worst case, at most `n − 1` phases of a BFS and a blocking flow (`O(n² m)`), but it
+can cost more than a solve from zero on the same version: the previous flow may force augmenting
+paths of many different lengths, one phase each. With `k` disjoint unit-capacity matching chains
+whose old matching is shifted by one position, the warm start needs `k + 1` phases and a fresh
+solve two (`a_warm_start_may_take_more_phases_than_a_fresh_solve` in `tests/max_flow.rs`).
 
 ## Determinism
 
