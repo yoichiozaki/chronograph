@@ -1168,31 +1168,40 @@ impl Matcher<'_, '_, '_> {
         Ok(true)
     }
 
-    /// Neighbors of `v` along `dir` as `(next node, edge as (tail, head))`.
+    /// Neighbors of `v` along `dir` as `(next node, edge as (tail, head))`, in neighbor ID order
+    /// (on a directed graph, `Both` merges the outgoing and incoming arcs, the outgoing one
+    /// first for antiparallel arcs, and lists a self-loop once).
     fn neighbors(&self, v: u32, dir: Dir) -> Vec<(u32, (u32, u32))> {
         let g = self.cx.g;
         let vi = v as usize;
-        let mut out = Vec::new();
         if !g.directed {
-            for &n in g.out(vi) {
-                out.push((n, (v.min(n), v.max(n))));
-            }
-            return out;
+            return g
+                .out(vi)
+                .iter()
+                .map(|&n| (n, (v.min(n), v.max(n))))
+                .collect();
         }
-        if dir != Dir::In {
-            for &n in g.out(vi) {
-                out.push((n, (v, n)));
-            }
-        }
-        if dir != Dir::Out {
-            for &n in g.inc(vi) {
-                if dir == Dir::Both && n == v {
-                    continue;
+        match dir {
+            Dir::Out => g.out(vi).iter().map(|&n| (n, (v, n))).collect(),
+            Dir::In => g.inc(vi).iter().map(|&n| (n, (n, v))).collect(),
+            Dir::Both => {
+                let (outs, ins) = (g.out(vi), g.inc(vi));
+                let mut out = Vec::with_capacity(outs.len() + ins.len());
+                let (mut i, mut j) = (0, 0);
+                while i < outs.len() || j < ins.len() {
+                    if j == ins.len() || (i < outs.len() && outs[i] <= ins[j]) {
+                        out.push((outs[i], (v, outs[i])));
+                        i += 1;
+                    } else {
+                        if ins[j] != v {
+                            out.push((ins[j], (ins[j], v)));
+                        }
+                        j += 1;
+                    }
                 }
-                out.push((n, (n, v)));
+                out
             }
         }
-        out
     }
 
     /// Binds `slot` to `value` in `row`, or checks it against an earlier binding.

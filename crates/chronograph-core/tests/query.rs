@@ -481,6 +481,69 @@ fn predicates_bind_tighter_than_comparisons() {
     }
 }
 
+#[test]
+fn undirected_patterns_on_directed_graphs_list_neighbors_in_id_order() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "m", "z"]).unwrap();
+    g.add_edge("m", "z", 1).unwrap();
+    g.add_edge("a", "m", 1).unwrap();
+    let snap = g.commit("");
+    for text in [
+        "MATCH (x)--(y) WHERE id(x) = 'm' RETURN y LIMIT 1",
+        "MATCH (x)-[*1]-(y) WHERE id(x) = 'm' RETURN y LIMIT 1",
+    ] {
+        assert_eq!(run(&snap, text).rows, [vec![s("a")]], "{text}");
+    }
+    assert_eq!(
+        run(&snap, "MATCH (x)--(y) WHERE id(x) = 'm' RETURN collect(y)").rows,
+        [vec![Value::from(vec![s("a"), s("z")])]]
+    );
+    // Antiparallel arcs are two relationships (the outgoing one first); a self-loop is one.
+    let mut g = snap.branch();
+    g.add_edge("m", "a", 1).unwrap();
+    g.add_edge("m", "m", 1).unwrap();
+    let snap = g.commit("");
+    let edge = |u: &str, v: &str| Value::from(vec![s(u), s(v)]);
+    assert_eq!(
+        run(&snap, "MATCH (x)-[r]-(y) WHERE id(x) = 'm' RETURN y, r").rows,
+        [
+            vec![s("a"), edge("m", "a")],
+            vec![s("a"), edge("a", "m")],
+            vec![s("m"), edge("m", "m")],
+            vec![s("z"), edge("m", "z")],
+        ]
+    );
+    assert_eq!(
+        run(
+            &snap,
+            "MATCH (x)-[p*1]-(y) WHERE id(x) = 'm' RETURN y SKIP 2"
+        )
+        .rows,
+        [vec![s("m")], vec![s("z")]]
+    );
+    // On random graphs, (a)-[e]-(b) lists every arc from both ends (a self-loop once), with
+    // the rows in ID order of a and then b.
+    for seed in 0..40 {
+        let snap = random_graph(500 + seed * 2);
+        assert!(snap.is_directed());
+        let got: Vec<(String, String)> = run(&snap, "MATCH (a)-[e]-(b) RETURN a, b")
+            .rows
+            .into_iter()
+            .map(|r| (r[0].as_str().unwrap().into(), r[1].as_str().unwrap().into()))
+            .collect();
+        assert!(got.windows(2).all(|w| w[0] <= w[1]), "seed {seed}: {got:?}");
+        let mut expected: Vec<(String, String)> = Vec::new();
+        for (u, v, _) in arcs(&snap) {
+            if u != v {
+                expected.push((v.clone(), u.clone()));
+            }
+            expected.push((u, v));
+        }
+        expected.sort();
+        assert_eq!(got, expected, "seed {seed}");
+    }
+}
+
 /// The same expectations as the wasm32 smoke test (tests/wasm/smoke.mjs), where `usize` has 32
 /// bits: counts and bounds at and beyond `2^32` must not wrap.
 #[test]

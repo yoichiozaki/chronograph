@@ -116,8 +116,9 @@ no rows returns one row (`count(*) = 0`, `sum = 0`, `avg`, `min`, `max = null`, 
 `rows`; iterating yields `{column: value}` dicts, `column(name)` one column and `value()` the
 single value of a one-by-one result. Nodes are returned as IDs, edges as `[u, v]` lists (the tail
 first; the smaller ID first if undirected), variable-length relationships as lists of edges.
-Without `ORDER BY` rows come in a deterministic order: nodes and neighbors in ID order, groups in
-order of first appearance.
+Without `ORDER BY` rows come in a deterministic order: nodes and neighbors in ID order (an
+undirected pattern on a directed graph merges outgoing and incoming arcs by neighbor ID, the
+outgoing arc first when both exist), groups in order of first appearance.
 
 ```python
 try:
