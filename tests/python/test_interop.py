@@ -11,6 +11,8 @@ from __future__ import annotations
 import os
 import random
 import unittest
+from collections.abc import Iterator
+from types import MappingProxyType
 from typing import Any
 from unittest import mock
 
@@ -80,6 +82,115 @@ class EdgeLists(unittest.TestCase):
         with mock.patch.object(_interop, "_CHUNK", 1):
             s = cg.from_edges([("a", "b"), ("b", "a"), ("b", "c")])
         self.assertEqual(s.edges(), [("a", "b", 1), ("b", "a", 1), ("b", "c", 1)])
+
+    def test_from_edges_imports_each_chunk_before_reading_on(self) -> None:
+        # Only one chunk is staged at a time: it is imported, with the nodes it introduces,
+        # before the next items are read (for both inputs and both graph kinds).
+        calls: list[tuple[str, int, int | None]] = []
+        read = [0]
+
+        class Recording:
+            def __init__(self, **options: bool) -> None:
+                self.graph = cg.Graph(**options)
+
+            def __getattr__(self, name: str) -> Any:
+                method = getattr(self.graph, name)
+
+                def call(*args: Any, **kwargs: Any) -> Any:
+                    size = len(args[0]) if args and isinstance(args[0], list) else None
+                    calls.append((name, read[0], size))
+                    return method(*args, **kwargs)
+
+                return call
+
+        def counted(items: list[Any]) -> Iterator[Any]:
+            for item in items:
+                read[0] += 1
+                yield item
+
+        def run(**options: Any) -> tuple[cg.Snapshot, dict[str, list[tuple[int, int | None]]]]:
+            calls.clear()
+            read[0] = 0
+            with mock.patch.object(_interop, "Graph", Recording), mock.patch.object(_interop, "_CHUNK", 2):
+                snapshot = cg.from_edges(**options)
+            seen: dict[str, list[tuple[int, int | None]]] = {}
+            for name, when, size in calls:
+                seen.setdefault(name, []).append((when, size))
+            return snapshot, seen
+
+        path = [("a", "b"), ("b", "c"), ("c", "d"), ("d", "e"), ("e", "f")]
+        for multigraph in (False, True):
+            with self.subTest(multigraph=multigraph):
+                s, seen = run(edges=counted(path), multigraph=multigraph)
+                self.assertEqual(seen["add_nodes"], [(2, 3), (4, 2), (5, 1)])
+                if multigraph:
+                    self.assertEqual([when for when, _ in seen["add_parallel_edge"]], [2, 2, 4, 4, 5])
+                    self.assertEqual(s.parallel_edge_count, 5)
+                else:
+                    self.assertEqual(seen["add_edges"], [(2, 2), (4, 2), (5, 1)])
+                self.assertEqual(s.edges(), [(u, v, 1) for u, v in path])
+        s, seen = run(edges=[], nodes=counted(["v1", "v2", "v3", "v4", "v5"]))
+        self.assertEqual(seen["add_nodes"], [(2, 2), (4, 2), (5, 1)])
+        self.assertEqual(s.nodes(), ["v1", "v2", "v3", "v4", "v5"])
+
+    def test_from_edges_copies_attributes_when_it_reads_them(self) -> None:
+        # A generator may reuse one attribute mapping, and the containers inside it, for every
+        # item: each edge gets the values its item had when it was read.
+        def rows() -> Iterator[tuple[str, str, int, Any]]:
+            buffer: dict[str, Any] = {"seen": [], "inner": {"last": None}}
+            for i in range(3):
+                buffer["i"] = i
+                buffer["seen"].append(i)
+                buffer["inner"]["last"] = i
+                yield "a", f"b{i}", 1, MappingProxyType(buffer) if i == 1 else buffer
+
+        expected = [{"i": i, "seen": list(range(i + 1)), "inner": {"last": i}} for i in range(3)]
+        cyclic: list[Any] = []
+        cyclic.append(cyclic)
+        for multigraph in (False, True):
+            for chunk in (1, 2, 1_000_000):
+                with self.subTest(multigraph=multigraph, chunk=chunk), mock.patch.object(_interop, "_CHUNK", chunk):
+                    s = cg.from_edges(rows(), multigraph=multigraph)
+                    edges = s.parallel_edges(data=True) if multigraph else s.edges(data=True)
+                    self.assertEqual([edge[-1] for edge in edges], expected)
+            with self.subTest(multigraph=multigraph, limits=True):
+                # Copying keeps the limits of the conversion: the deepest nesting allowed (32
+                # levels, 30 for parallel edges, whose attributes nest inside the edge's), no cycles.
+                deepest: Any = 0
+                for _ in range(30 if multigraph else 32):
+                    deepest = [deepest]
+                s = cg.from_edges([("a", "b", 1, {"k": deepest})], multigraph=multigraph)
+                self.assertEqual(
+                    s.parallel_edge("a", "b", "0")[1] if multigraph else s.edge_attrs("a", "b"), {"k": deepest}
+                )
+                for value in ([deepest], cyclic):
+                    with self.assertRaises(cg.InvalidValueError):
+                        cg.from_edges([("a", "b", 1, {"k": value})], multigraph=multigraph)
+
+    def test_from_edges_fails_on_late_invalid_input(self) -> None:
+        def rows(last: Any) -> Iterator[Any]:
+            yield from [("a", "b"), ("b", "c"), ("c", "d"), ("d", "e")]
+            if isinstance(last, Exception):
+                raise last
+            yield last
+
+        cases: list[tuple[Any, type[Exception]]] = [
+            (("e", "f", -1), cg.InvalidWeightError),
+            (("e", ""), cg.InvalidNodeIdError),
+            (("e", 1), TypeError),
+            (("e",), TypeError),
+            (("e", "f", 1, 7), TypeError),
+            (("e", "f", 1, {"k": {1}}), TypeError),
+            (RuntimeError("the source failed"), RuntimeError),
+        ]
+        for multigraph in (False, True):
+            for last, error in cases:
+                with (
+                    self.subTest(multigraph=multigraph, last=last),
+                    mock.patch.object(_interop, "_CHUNK", 2),
+                    self.assertRaises(error),
+                ):
+                    cg.from_edges(rows(last), multigraph=multigraph)
 
     def test_str_subclass_ids_keep_their_identity(self) -> None:
         upper, lower = Folded("A"), Folded("a")

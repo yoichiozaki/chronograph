@@ -70,6 +70,56 @@ def _plain(value: Any, level: int = 0) -> Any:
     return value
 
 
+#: Attribute values that the native conversion reads without calling back into Python code.
+_SCALARS = frozenset({str, int, float, bool, type(None)})
+
+
+def _captured(value: Any, level: int) -> Any:
+    """``value``, an attribute value nested ``level`` containers deep, as the native conversion
+    reads it now: mappings become new dicts (``dict`` contents as stored, other mappings through
+    ``items()``) and sequences new tuples (read by iteration), as the conversion reads them, so
+    that later changes to ``value`` do not affect the copy. Scalars and tuples of scalars, which
+    cannot change, and the objects that the conversion rejects whatever their contents (other
+    types and values nested deeper than it reads) stay as they are."""
+    if level > _MAX_DEPTH + 1:
+        return value
+    kind = type(value)
+    entries: dict[Any, Any] | tuple[Any, ...]
+    if kind is dict:
+        entries = value.copy()
+    elif kind is list or kind is tuple:
+        entries = tuple(value)
+    elif kind in _SCALARS or isinstance(value, (str, int, float)):
+        return value
+    elif isinstance(value, dict):
+        entries = dict.copy(value)
+    elif isinstance(value, (list, tuple)):
+        entries = tuple(value)
+    elif isinstance(value, (bytes, bytearray, memoryview)):
+        return value
+    elif isinstance(value, Mapping):
+        entries = dict(value.items())
+    elif isinstance(value, Sequence):
+        entries = tuple(value)
+    else:
+        return value
+    if type(entries) is dict:
+        for key, item in entries.items():
+            if type(item) not in _SCALARS:
+                entries[key] = _captured(item, level + 1)
+        return entries
+    for item in entries:
+        if type(item) not in _SCALARS:
+            return tuple([i if type(i) in _SCALARS else _captured(i, level + 1) for i in entries])
+    return entries
+
+
+def _captured_attrs(attrs: Any) -> Any:
+    """A copy of the attribute mapping ``attrs`` as the native conversion reads it now (see
+    :func:`_captured`); anything other than a mapping, which it rejects, as it is."""
+    return _captured(attrs, -1) if isinstance(attrs, (dict, Mapping)) else attrs
+
+
 def _exact_id(value: Any) -> Any:
     """A ``str`` (or ``str`` subclass) as an exact ``str`` with the same characters, anything else
     unchanged. The native graph compares IDs by their characters, so the sets and dicts of IDs
@@ -112,26 +162,55 @@ def from_edges(
     :class:`~chronograph.DuplicateEdgeError` (for undirected graphs in either orientation), unless
     ``multigraph=True``: then every item becomes a parallel edge with an automatic key.
 
+    The input is read once and imported as it is read, in chunks of at most 1,000,000 items
+    (with the nodes they introduce), so a generator can stream a large edge list: only one chunk
+    is staged at a time. Each ``attrs`` mapping is copied when its item is read, so a generator
+    may reuse one mapping (and the lists or mappings inside it) for every item. An error stops
+    the import and discards what it added: no snapshot is created.
+
     Example::
 
         snap = cg.from_edges([("a", "b", 2), ("b", "c")], directed=False, message="import")
     """
     graph = Graph(directed=directed, multigraph=multigraph)
+    size = _CHUNK
     known: set[str] = set()
-    pending: list[str] = []
+    # The staged chunk: the nodes it introduces, its edges and their attributes (multigraphs:
+    # one entry per edge, None for none; simple graphs: the edges with any).
+    new_nodes: list[str] = []
+    triples: list[tuple[Any, Any, Any]] = []
+    extras: list[Any] = []
+    attributes: dict[tuple[Any, Any], Any] = {}
 
     def note(node: Any) -> None:
         if isinstance(node, str) and node not in known:
             known.add(node)
-            pending.append(node)
+            new_nodes.append(node)
+
+    def flush() -> None:
+        if new_nodes:
+            graph.add_nodes(new_nodes)
+            new_nodes.clear()
+        if multigraph:
+            for (u, v, w), attrs in zip(triples, extras, strict=True):
+                graph.add_parallel_edge(u, v, w, attrs)
+            extras.clear()
+        elif triples:
+            try:
+                graph.add_edges(triples)
+            except EdgeExistsError as exc:
+                raise _repeated(exc) from None
+            if attributes:
+                graph.set_edge_attributes(attributes)
+                attributes.clear()
+        triples.clear()
 
     for node in nodes:
         if not isinstance(node, str):
             raise TypeError(f"node id must be a str, not {type(node).__name__}")
         note(_exact_id(node))
-    triples: list[tuple[Any, Any, Any]] = []
-    attributes: dict[tuple[Any, Any], Any] = {}
-    multi_attrs: list[Any] = []
+        if len(new_nodes) >= size:
+            flush()
     for edge in edges:
         attrs: Any = None
         if len(edge) == 2:
@@ -141,30 +220,24 @@ def from_edges(
             u, v, w = edge
         elif len(edge) == 4:
             u, v, w, attrs = edge
+            if attrs is not None:
+                attrs = _captured_attrs(attrs)
         else:
             raise TypeError(
                 f"edges must be (u, v) pairs, (u, v, weight) triples or (u, v, weight, attrs) "
                 f"quadruples, got length {len(edge)}"
             )
         u, v = _exact_id(u), _exact_id(v)
-        if attrs is not None and not multigraph:
-            attributes[(u, v)] = attrs
         note(u)
         note(v)
         triples.append((u, v, w))
-        multi_attrs.append(attrs)
-    graph.add_nodes(pending)
-    if multigraph:
-        for i, (u, v, w) in enumerate(triples):
-            graph.add_parallel_edge(u, v, w, multi_attrs[i])
-        return graph.commit(message)
-    for chunk in _chunks(triples):
-        try:
-            graph.add_edges(chunk)
-        except EdgeExistsError as exc:
-            raise _repeated(exc) from None
-    if attributes:
-        graph.set_edge_attributes(attributes)
+        if multigraph:
+            extras.append(attrs)
+        elif attrs is not None:
+            attributes[(u, v)] = attrs
+        if len(triples) >= size:
+            flush()
+    flush()
     return graph.commit(message)
 
 
