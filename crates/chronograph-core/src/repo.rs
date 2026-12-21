@@ -505,6 +505,23 @@ fn create_dirs(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Removes directory `dir` and its subdirectories if none of them holds a file; otherwise fails,
+/// keeping every directory that holds one.
+fn remove_empty_dirs(dir: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            remove_empty_dirs(&entry.path())?;
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::DirectoryNotEmpty,
+                "the directory holds a ref or a lock",
+            ));
+        }
+    }
+    fs::remove_dir(dir)
+}
+
 /// An exclusive lock file, removed on drop.
 struct LockFile(PathBuf);
 
@@ -936,13 +953,26 @@ impl Repository {
     /// The commit a ref points to, `None` if there is no such ref.
     pub fn get_ref(&self, name: &str) -> Result<Option<CommitId>> {
         let path = self.ref_path(name)?;
+        // A directory holds the refs nested below `name`, which is not a ref itself.
+        if path.is_dir() {
+            return Ok(None);
+        }
         match read_retrying(&path) {
             Ok(bytes) => std::str::from_utf8(&bytes)
                 .ok()
                 .and_then(|text| text.trim_end().parse().ok())
                 .map(Some)
                 .ok_or_else(|| invalid(format!("ref {name:?} is corrupted"))),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            // Absent, or below a ref (a file where a directory would be).
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(_) if path.is_dir() => Ok(None),
             Err(e) => Err(io_error(&path, e)),
         }
     }
@@ -950,7 +980,14 @@ impl Repository {
     /// Every ref and the commit it points to, sorted by name.
     pub fn refs(&self) -> Result<Vec<(String, CommitId)>> {
         fn walk(dir: &Path, prefix: &str, out: &mut Vec<String>) -> io::Result<()> {
-            for entry in fs::read_dir(dir)? {
+            let entries = match fs::read_dir(dir) {
+                // A directory of nested refs removed meanwhile (see `prune_ref_dirs`).
+                Err(e) if e.kind() == io::ErrorKind::NotFound && !prefix.is_empty() => {
+                    return Ok(());
+                }
+                other => other?,
+            };
+            for entry in entries {
                 let entry = entry?;
                 let name = entry.file_name().to_string_lossy().into_owned();
                 if name.starts_with('.') || name.ends_with(".lock") {
@@ -961,10 +998,11 @@ impl Repository {
                 } else {
                     format!("{prefix}/{name}")
                 };
-                if entry.file_type()?.is_dir() {
-                    walk(&entry.path(), &full, out)?;
-                } else {
-                    out.push(full);
+                match entry.file_type() {
+                    Ok(kind) if kind.is_dir() => walk(&entry.path(), &full, out)?,
+                    Ok(_) => out.push(full),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
                 }
             }
             Ok(())
@@ -988,7 +1026,8 @@ impl Repository {
     /// Compare-and-swap: points ref `name` at `new` (`None` deletes it) if it currently points at
     /// `expected` (`None`: the ref must not exist); `RefConflict` otherwise. Runs under the ref's
     /// lock file (`Locked` if another writer holds it longer than the lock timeout).
-    /// `CommitNotFound` if `new` is not stored.
+    /// `CommitNotFound` if `new` is not stored. A ref and a ref nested below it (`a` and `a/b`)
+    /// cannot coexist (`Io`); the directories of nested refs are removed with their last ref.
     pub fn update_ref(
         &self,
         name: &str,
@@ -1002,10 +1041,29 @@ impl Repository {
             return Err(Error::CommitNotFound(id.to_string()));
         }
         let dir = path.parent().expect("refs live in a directory");
-        create_dirs(dir)?;
+        if new.is_none() && !dir.is_dir() {
+            // Without its directory the ref does not exist: nothing to lock or delete.
+            return match expected {
+                None => Ok(()),
+                Some(e) => Err(Error::RefConflict {
+                    name: name.into(),
+                    expected: Some(e.to_string()),
+                    actual: None,
+                }),
+            };
+        }
         let mut lock = path.clone().into_os_string();
         lock.push(".lock");
-        let _lock = LockFile::acquire(PathBuf::from(lock), self.lock_timeout)?;
+        let lock = PathBuf::from(lock);
+        let mut attempts = 0;
+        let held = loop {
+            create_dirs(dir)?;
+            match LockFile::acquire(lock.clone(), self.lock_timeout) {
+                // A writer removed the (empty) directory meanwhile: create it again.
+                Err(Error::Io { .. }) if !dir.is_dir() && attempts < 100 => attempts += 1,
+                other => break other?,
+            }
+        };
         let actual = self.get_ref(name)?;
         if actual != expected {
             return Err(Error::RefConflict {
@@ -1015,16 +1073,46 @@ impl Repository {
             });
         }
         match new {
-            Some(id) => write_atomic(&path, format!("{id}\n").as_bytes(), false),
-            None => match fs::remove_file(&path) {
-                Ok(()) => {
-                    #[cfg(test)]
-                    tests::observe(tests::Event::Removed(path.clone()));
-                    sync_dir(dir)
+            Some(id) => {
+                if path.is_dir() {
+                    // Left by nested refs that no longer exist: reclaim it if it holds no file.
+                    remove_empty_dirs(&path).map_err(|_| Error::Io {
+                        path: path.display().to_string(),
+                        message: format!(
+                            "ref {name:?} cannot be created while refs nested below it exist"
+                        ),
+                    })?;
                 }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-                Err(e) => Err(io_error(&path, e)),
-            },
+                write_atomic(&path, format!("{id}\n").as_bytes(), false)
+            }
+            None => {
+                match fs::remove_file(&path) {
+                    Ok(()) => {
+                        #[cfg(test)]
+                        tests::observe(tests::Event::Removed(path.clone()));
+                        sync_dir(dir)?;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(io_error(&path, e)),
+                }
+                drop(held);
+                self.prune_ref_dirs(dir);
+                Ok(())
+            }
+        }
+    }
+
+    /// Removes the empty directories from `dir` up to the `refs` directory, left behind once
+    /// the last ref nested in them is gone. Best effort: a directory holding a ref or a lock
+    /// stays, and a writer whose directory disappears creates it again.
+    fn prune_ref_dirs(&self, dir: &Path) {
+        let refs = self.root.join("refs");
+        let mut cur = dir;
+        while cur != refs && cur.starts_with(&refs) && fs::remove_dir(cur).is_ok() {
+            match cur.parent() {
+                Some(parent) => cur = parent,
+                None => break,
+            }
         }
     }
 

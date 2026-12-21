@@ -545,8 +545,10 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   `forget()` drops the memory.
 - **Refs** are named pointers to commits: `/`-separated parts of ASCII letters, digits, `-`, `_`
   and `.`, not starting or ending with `.`, not ending with `.lock`, not a Windows device name, at
-  most 200 bytes. A ref and a ref nested below it (`a` and `a/b`) cannot coexist, and on
-  case-insensitive file systems names that differ only in case denote the same ref.
+  most 200 bytes. A ref and a ref nested below it (`a` and `a/b`) cannot coexist (creating one
+  while the other exists raises `RepositoryError`); deleting the last ref nested below a name
+  removes its directories, so the name can become a ref again. On case-insensitive file systems
+  names that differ only in case denote the same ref.
 - `update_ref(name, commit_id, *, expected)` is a **compare-and-swap**: under the ref's lock file
   (`<name>.lock`, created exclusively) it checks that the ref holds `expected` (`None`: no ref) and
   replaces it atomically (`commit_id=None` deletes the ref); otherwise it raises

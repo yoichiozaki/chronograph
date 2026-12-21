@@ -150,7 +150,9 @@ CHRONOGRAPH-REPOSITORY      the text "chronograph repository, format 1" and a ne
 objects/ab/cdef…            one commit object per file, named by its commit ID in hex
                             (the first two digits name the subdirectory)
 refs/<name>                 a ref: its commit ID in hex and a newline (nested names are
-                            subdirectories, for example refs/feature/x)
+                            subdirectories, for example refs/feature/x; a directory is
+                            removed with the last ref nested in it, and an empty one left
+                            behind is not a ref)
 refs/<name>.lock            exists only while a writer updates the ref
 ```
 

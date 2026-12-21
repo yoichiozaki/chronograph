@@ -330,6 +330,27 @@ class Refs(RepoTest):
         self.assertIsNone(repo.get_ref("feature/x"))
         self.assertEqual(list(repo.refs()), ["main"])
 
+    def test_deleted_nested_refs_free_their_prefix(self) -> None:
+        repo = self.repo()
+        tip = repo.store(history(4, commits=2)[-1])
+        repo.update_ref("team/main", tip, expected=None)
+        repo.update_ref("team/main", None, expected=tip)
+        self.assertIsNone(repo.get_ref("team"))
+        repo.update_ref("team", tip, expected=None)
+        self.assertEqual(repo.refs(), {"team": tip})
+        repo.update_ref("team", None, expected=tip)
+        # A no-op deletion of an absent nested ref leaves the prefix usable too.
+        repo.update_ref("crew/main", None, expected=None)
+        self.assertFalse((repo.path / "refs" / "crew").exists())
+        repo.update_ref("crew", tip, expected=None)
+        # A live nested ref still prevents creating its prefix, and the other way round.
+        repo.update_ref("ops/x", tip, expected=None)
+        with self.assertRaises(cg.RepositoryError):
+            repo.update_ref("ops", tip, expected=None)
+        with self.assertRaises(cg.RepositoryError):
+            repo.update_ref("crew/x", tip, expected=None)
+        self.assertEqual(repo.refs(), {"crew": tip, "ops/x": tip})
+
     def test_invalid_names_and_ids(self) -> None:
         repo = self.repo()
         for bad in ["", "a//b", ".hidden", "x.lock", "con", "a b", "..", "a/./b", "x" * 201, "ü"]:

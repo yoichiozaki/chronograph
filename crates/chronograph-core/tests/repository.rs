@@ -671,6 +671,93 @@ fn clones_use_the_lock_timeout_of_the_destination_handle() {
 }
 
 #[test]
+fn nested_ref_directories_do_not_outlive_their_refs() {
+    let tmp = TempDir::new("nested");
+    let repo = Repository::init(tmp.path("r")).unwrap();
+    let refs = tmp.path("r").join("refs");
+    let a = repo.store(&history(9, 2)[1]).unwrap();
+    // Deleting the last nested ref frees the parent name.
+    repo.update_ref("team/main", Some(a), None).unwrap();
+    repo.update_ref("team/main", None, Some(a)).unwrap();
+    assert!(!refs.join("team").exists());
+    assert_eq!(repo.get_ref("team").unwrap(), None);
+    repo.update_ref("team", Some(a), None).unwrap();
+    repo.update_ref("team", None, Some(a)).unwrap();
+    // Deleting an absent nested ref creates nothing.
+    repo.update_ref("team/main", None, None).unwrap();
+    assert!(!refs.join("team").exists());
+    assert!(matches!(
+        repo.update_ref("team/main", None, Some(a)),
+        Err(Error::RefConflict { actual: None, .. })
+    ));
+    // Empty directories left behind (by an earlier version, or a crash) are no refs and are
+    // reclaimed.
+    std::fs::create_dir_all(refs.join("team").join("deep")).unwrap();
+    assert_eq!(repo.get_ref("team").unwrap(), None);
+    assert_eq!(repo.get_ref("team/deep/x").unwrap(), None);
+    assert_eq!(repo.refs().unwrap(), []);
+    repo.update_ref("team", Some(a), None).unwrap();
+    assert_eq!(repo.refs().unwrap(), [("team".to_string(), a)]);
+    // A ref and a ref nested below it cannot coexist, in either order.
+    assert_eq!(repo.get_ref("team/x").unwrap(), None);
+    assert!(matches!(
+        repo.update_ref("team/x", Some(a), None),
+        Err(Error::Io { .. })
+    ));
+    repo.update_ref("crew/x", Some(a), None).unwrap();
+    repo.update_ref("crew/y/z", Some(a), None).unwrap();
+    assert!(matches!(
+        repo.update_ref("crew", Some(a), None),
+        Err(Error::Io { .. })
+    ));
+    repo.update_ref("crew/y/z", None, Some(a)).unwrap();
+    assert!(refs.join("crew").is_dir() && !refs.join("crew").join("y").exists());
+    assert_eq!(
+        repo.refs().unwrap(),
+        [("crew/x".to_string(), a), ("team".to_string(), a)]
+    );
+}
+
+#[test]
+fn parent_and_nested_refs_race_without_spurious_failures() {
+    let tmp = TempDir::new("nested-race");
+    let path = tmp.path("r");
+    let repo = Repository::init(&path).unwrap();
+    let a = repo.store(&history(10, 1)[0]).unwrap();
+    let rounds = 150;
+    let workers: Vec<_> = ["p", "p/c", "p/d/e"]
+        .into_iter()
+        .map(|name| {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                let repo = Repository::open(&path).unwrap();
+                let mut created = 0;
+                for _ in 0..rounds {
+                    match repo.update_ref(name, Some(a), None) {
+                        Ok(()) => {
+                            created += 1;
+                            repo.update_ref(name, None, Some(a)).unwrap();
+                        }
+                        // The parent or a nested ref exists at that moment.
+                        Err(Error::Io { .. }) => {}
+                        Err(e) => panic!("{name}: {e}"),
+                    }
+                }
+                created
+            })
+        })
+        .collect();
+    let created: Vec<usize> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+    assert!(created.iter().sum::<usize>() > 0, "{created:?}");
+    assert_eq!(repo.refs().unwrap(), []);
+    // Every name is usable again.
+    for name in ["p/c", "p"] {
+        repo.update_ref(name, Some(a), None).unwrap();
+        repo.update_ref(name, None, Some(a)).unwrap();
+    }
+}
+
+#[test]
 fn head_is_the_clean_workspace_version() {
     let mut g = Graph::directed();
     assert!(g.head().is_none());
