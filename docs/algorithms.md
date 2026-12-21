@@ -422,9 +422,13 @@ blocking flows by iterative DFS with current-arc pointers).
 The value is recomputed as the net flow out of the source, and `src/tests.rs` checks capacity,
 conservation, maximality (no residual source–sink path) and the cut against fresh builds after
 every step of random histories. Repairs whose rerouting searches exceed
-`max(4096, 4 (bound + 2m))` adjacency entries rebuild with a reason. Dinic phases are not budgeted:
-continuing from a feasible flow costs at most what a solve from zero costs, plus the work already
-spent on the update (the cut-reuse search hands its adjacency lists to Dinic).
+`max(4096, 4 (bound + 2m))` adjacency entries rebuild with a reason. Dinic phases are not budgeted
+(the cut-reuse search hands the adjacency lists it read to Dinic). Continuing from a feasible flow
+keeps Dinic's worst case, at most `n − 1` phases of a BFS and a blocking flow (`O(n² m)`), but it
+can cost more than a solve from zero on the same version: the previous flow may force augmenting
+paths of many different lengths, one phase each. With `k` disjoint unit-capacity matching chains
+whose old matching is shifted by one position, the warm start needs `k + 1` phases and a fresh
+solve two (`a_warm_start_may_take_more_phases_than_a_fresh_solve` in `tests/max_flow.rs`).
 
 ## Determinism
 

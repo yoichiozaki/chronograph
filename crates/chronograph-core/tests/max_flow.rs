@@ -120,6 +120,55 @@ fn repairs_that_reroute_many_paths_stay_within_the_budget() {
 }
 
 #[test]
+fn a_warm_start_may_take_more_phases_than_a_fresh_solve() {
+    // k disjoint unit-capacity matching chains: the old flow matches a_i_j with b_i_{j+1}, the
+    // new arcs allow the diagonal a_i_j -> b_i_j. Continuing from the old matching needs one
+    // alternating path per chain, all of different lengths, so one Dinic phase each; a fresh
+    // solve augments every diagonal path in a single blocking flow.
+    let k = 8;
+    let (mut old, mut new) = (Vec::new(), Vec::new());
+    for i in 0..k {
+        for j in 0..=i {
+            let (a, b) = (format!("a{i}_{j}"), format!("b{i}_{j}"));
+            if j < i {
+                old.push(("s".to_string(), a.clone()));
+                old.push((a.clone(), format!("b{i}_{}", j + 1)));
+            }
+            if j > 0 {
+                old.push((b.clone(), "t".to_string()));
+            }
+            new.push((a.clone(), b.clone()));
+            if j == 0 {
+                new.push((b.clone(), "t".to_string()));
+            }
+            if j == i {
+                new.push(("s".to_string(), a));
+            }
+        }
+    }
+    let mut g = Graph::directed();
+    let mut nodes: Vec<&String> = old.iter().chain(&new).flat_map(|(u, v)| [u, v]).collect();
+    nodes.sort();
+    nodes.dedup();
+    g.add_nodes(nodes).unwrap();
+    for (u, v) in &old {
+        g.add_edge(u, v, 1).unwrap();
+    }
+    let p = g.commit("shifted matching");
+    for (u, v) in &new {
+        g.add_edge(u, v, 1).unwrap();
+    }
+    let q = g.commit("diagonal");
+    let warm = max_flow(&p, "s", "t").unwrap().at(&q).unwrap();
+    let fresh = max_flow(&q, "s", "t").unwrap();
+    assert_eq!(warm.mode(), UpdateMode::Incremental);
+    assert_eq!((warm.value(), fresh.value()), (36, 36));
+    assert_eq!(warm.source_side(), fresh.source_side());
+    assert_eq!(warm.cut_edges(), fresh.cut_edges());
+    assert_eq!((warm.stats().phases, fresh.stats().phases), (k + 1, 2));
+}
+
+#[test]
 fn update_stats_do_not_depend_on_hash_order() {
     // Two new routes leave the source; which one the cut-reuse search expands first decides
     // whether x1's fifty arcs are scanned before the sink is found. Seeds are sorted, so every

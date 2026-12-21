@@ -446,7 +446,8 @@ fresh build's and are not exposed.
   `True` when the previous cut was proved still minimal by a local search); conservative rebuilds
   on any removal or capacity decrease, dynamic repairs them by cutting the flow back and rerouting
   it. Repairs whose rerouting searches exceed four times the size of the graph rebuild with a
-  reason; the Dinic phases that follow are not budgeted.
+  reason; the Dinic phases that follow are not budgeted, and a warm start can need more of them
+  than a fresh solve on the same version.
 
 ### Incremental PageRank and local measures
 
