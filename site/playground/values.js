@@ -63,6 +63,13 @@ export function formatValue(value) {
 
 const plain = (v) => (v instanceof Float64 ? v.value : v);
 
+/** A key for the edge between `u` and `v` (in either order when undirected). Node IDs may hold
+ * any character, the separators of a joined string included, so the key is the JSON text of
+ * the pair, which is unique for every pair of strings. */
+export function edgeKey(u, v, directed) {
+  return JSON.stringify(directed || u <= v ? [u, v] : [v, u]);
+}
+
 /** A number for scales and colors only (BigInt beyond 2^53 rounds): never show or compare it. */
 export function toNumber(value) {
   return Number(plain(value));

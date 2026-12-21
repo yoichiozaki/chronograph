@@ -2,7 +2,7 @@
 // Everything here talks to the engine through chronograph.js; see docs/wasm.md for the protocol.
 
 import { ChronographError, load } from "./chronograph.js";
-import { compareValues, formatNumber, formatValue, parseInteger, parseJson, parseWeight, toNumber } from "./values.js";
+import { compareValues, edgeKey, formatNumber, formatValue, parseInteger, parseJson, parseWeight, toNumber } from "./values.js";
 
 const $ = (id) => document.getElementById(id);
 const NS = "http://www.w3.org/2000/svg";
@@ -84,7 +84,6 @@ function showError(box, e) {
   el.textContent = e ? describe(e) : "";
 }
 
-const edgeKey = (u, v, directed) => (directed || u <= v ? `${u}\u0000${v}` : `${v}\u0000${u}`);
 const field = (form, name) => form.elements.namedItem(name);
 const head = (branch = S.branch) => S.commits.get(S.branches.get(branch));
 const viewed = () => (S.view?.derived ? S.view.derived : S.commits.get(S.view?.version));

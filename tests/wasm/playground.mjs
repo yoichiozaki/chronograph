@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { float, Float64, load } from "../../site/playground/chronograph.js";
-import { compareValues, formatNumber, formatValue, parseInteger, parseJson, parseWeight, toNumber } from "../../site/playground/values.js";
+import { compareValues, edgeKey, formatNumber, formatValue, parseInteger, parseJson, parseWeight, toNumber } from "../../site/playground/values.js";
 
 const path = process.argv[2] ?? "target/wasm32-unknown-unknown/wasm/chronograph_wasm.wasm";
 const cg = await load(await readFile(path));
@@ -125,5 +125,28 @@ check("attributes of any size display without throwing", () => {
   const copy = cg.call("from_bytes", cg.call("to_bytes", { snapshot: s.snapshot }));
   assert.equal(formatValue(cg.content(copy.snapshot).nodes[0].attrs), formatValue(data.nodes[0].attrs));
   cg.release([s.snapshot, copy.snapshot]);
+});
+check("edge keys never collide, whatever the node IDs contain", () => {
+  const ids = ["a", "b\0c", "a\0b", "c", 'x","y', "x", "y", "\u0000", ""];
+  const keys = new Map();
+  for (const directed of [true, false]) {
+    for (const u of ids) {
+      for (const v of ids) {
+        const key = edgeKey(u, v, directed);
+        const pair = directed || u <= v ? `${u}|${v}` : `${v}|${u}`;
+        assert.equal(keys.get(`${directed}:${key}`) ?? pair, pair, `${JSON.stringify([u, v])} collides`);
+        keys.set(`${directed}:${key}`, pair);
+      }
+    }
+    assert.notEqual(edgeKey("a", "b\0c", directed), edgeKey("a\0b", "c", directed));
+  }
+  assert.equal(edgeKey("b", "a", false), edgeKey("a", "b", false));
+  assert.notEqual(edgeKey("b", "a", true), edgeKey("a", "b", true));
+  // The engine keeps both edges of the issue's graph; their keys stay apart.
+  const s = cg.create({ edits: [...["a", "b\0c", "a\0b", "c"].map((id) => ({ op: "add_node", id })),
+    { op: "add_edge", u: "a", v: "b\0c", weight: 1 }, { op: "add_edge", u: "a\0b", v: "c", weight: 2 }] });
+  const edges = cg.content(s.snapshot).edges;
+  assert.equal(new Map(edges.map((e) => [edgeKey(e.u, e.v, true), e.weight])).size, 2);
+  cg.release([s.snapshot]);
 });
 console.log(`${checks} playground checks passed`);
