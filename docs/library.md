@@ -72,8 +72,9 @@ assert width >= alg.clique_number(club) - 1
   distance of `tolerance` from the exact scores, reported as `error_bound`
   ([semantics](semantics.md#incremental-pagerank-and-local-measures)).
 - **Cost.** The first call on a snapshot builds a compressed adjacency view in ID order
-  (`O(n log n + m)` time, about `24(n + m)` bytes), cached in the snapshot and freed with it
-  ([semantics](semantics.md#algorithm-library-cache)). Native work runs without the GIL.
+  (`O(N + n log n + m)` time and a transient `4N`-byte index, where `N ≥ n` counts the IDs
+  ever interned in the lineage; about `24(n + m)` bytes kept), cached in the snapshot and freed
+  with it ([semantics](semantics.md#algorithm-library-cache)). Native work runs without the GIL.
 - **Threads.** Closeness, harmonic and betweenness centralities (and the edge betweenness behind
   `girvan_newman`) split their sources into 16 fixed chunks that run on several threads for large
   inputs and are combined in order, so results are bit-identical whatever the thread count. Set
@@ -87,7 +88,7 @@ Notation below: `n` nodes, `m` edges, `k` the size of a chosen subset, `Δ` the 
 
 | Function | Method | Cost |
 |---|---|---|
-| `bfs`, `dfs` | Versioned-API traversals (also `chronograph.bfs`/`dfs`) | `O(n + m)` |
+| `bfs`, `dfs` | Versioned-API traversals (also `chronograph.bfs`/`dfs`) on the persistent adjacency, not the compressed view | `O(N + n h + m)` ([dense marks and trie walks](algorithms.md#traversals)) |
 | `bfs_edges`, `bfs_layers`, `bfs_predecessors`, `bfs_successors` | Breadth-first search with NetworkX's `depth_limit`, `reverse` and multi-source semantics | `O(n + m)` |
 | `dfs_edges`, `dfs_preorder_nodes`, `dfs_postorder_nodes`, `dfs_predecessors`, `dfs_successors` | Iterative depth-first search (NetworkX depth semantics) | `O(n + m)` |
 | `descendants`, `ancestors`, `has_path`, `node_connected_component` | Reachability | `O(n + m)` |
@@ -96,15 +97,16 @@ Notation below: `n` nodes, `m` edges, `k` the size of a chosen subset, `Δ` the 
 
 | Function | Method | Cost |
 |---|---|---|
-| `shortest_path`, `shortest_path_length` | Dijkstra (`weighted=False`: BFS), early exit at the target | `O(m + n log n)` |
-| `single_source_shortest_path`, `single_source_shortest_path_length`, `single_target_shortest_path_length`, `multi_source_shortest_path_length` | One search, with `cutoff` | `O(m + n log n)` |
-| `bidirectional_dijkstra` | Bidirectional Dijkstra | `O(m + n log n)` |
-| `astar_path`, `astar_path_length` | A* with a Python heuristic (called with the GIL) | `O(m + n log n)` heuristic calls |
-| `all_pairs_shortest_path`, `all_pairs_shortest_path_length` | One search per source | `O(n (m + n log n))` |
+| `shortest_path`, `shortest_path_length` | Dijkstra on a binary heap with a push per strict improvement (`weighted=False`: BFS), early exit at the target | `O((n + m) log n)`; BFS `O(n + m)` |
+| `single_source_shortest_path_length`, `single_target_shortest_path_length`, `multi_source_shortest_path_length` | One search, with `cutoff` | `O((n + m) log n)`; BFS `O(n + m)` |
+| `single_source_shortest_path` | One search, then every path built from the tree | the search + the total path length `L` (`Θ(n^2)` on a path graph) |
+| `bidirectional_dijkstra` | Bidirectional Dijkstra | `O((n + m) log n)` |
+| `astar_path`, `astar_path_length` | A* with a Python heuristic (called with the GIL, at most once per node) | `O((n + m) log n)` and `n` heuristic calls |
+| `all_pairs_shortest_path_length`, `all_pairs_shortest_path` | One search per source; the path form builds every path | `O(n (n + m) log n)`; paths add their total length (`Θ(n^3)` on a path graph) |
 | `floyd_warshall` | Floyd–Warshall | `O(n^3)` |
 | `all_shortest_paths` | All equal-cost paths from the predecessor DAG | output-sensitive |
-| `k_shortest_paths` | Yen's algorithm (loopless) | `O(k n (m + n log n))` |
-| `voronoi_cells` | Multi-source Dijkstra, ties to the smaller center | `O(m + n log n)` |
+| `k_shortest_paths` | Yen's algorithm (loopless) | `O(k n (n + m) log n)` |
+| `voronoi_cells` | Multi-source Dijkstra, ties to the smaller center | `O((n + m) log n)` |
 | `path_weight` | Total weight of a given path | `O(len · log Δ)` |
 
 ## Fractional and negative costs
@@ -166,7 +168,7 @@ journeys.
 | `latest_departure_times` | One reverse pass towards a target | `O(n + c log c)` |
 | `fastest_temporal_durations` | Shortest duration (arrival minus departure), non-dominated `(start, arrival)` pairs per node | `O(n + c log c + c d)` |
 | `shortest_temporal_distances` | Smallest total duration, or with `hops=True` fewest contacts; non-dominated `(arrival, distance)` pairs | `O(n + c log c + c d)` |
-| `time_window` | The graph of the contacts with `start <= time < end` (a new lineage) | `O(n + m)` |
+| `time_window` | The graph of the contacts with `start <= time < end` (a new lineage) | `O(n + m + c)` for `c` contacts, plus copying the kept attributes |
 
 `d` is the number of non-dominated pairs kept per node (at most the contacts reaching it).
 
@@ -208,7 +210,8 @@ assert morning.edge_attr("HND", "ITM", "time") == [480]
 | `attracting_components`, `number_attracting_components`, `is_attracting_component`, `is_semiconnected` | On the condensation | `O(n + m)` |
 | `biconnected_components`, `biconnected_component_edges`, `is_biconnected`, `articulation_points`, `bridges` | Iterative Hopcroft–Tarjan | `O(n + m)` |
 | `isolates`, `is_isolate`, `number_of_isolates` | Degree scan | `O(n)` |
-| `edge_connectivity`, `node_connectivity`, `minimum_edge_cut`, `minimum_node_cut` | Esfahanian–Hakimi on undirected graphs, exact pairwise search on directed ones; node cuts on the split network | `O(n · maxflow)` |
+| `edge_connectivity`, `minimum_edge_cut` | Unit-capacity flows from one node to every other (`n - 1`; `n` around a cycle of all nodes if directed), or one flow between `s` and `t` | `O(n · maxflow)` |
+| `node_connectivity`, `minimum_node_cut` | Flows on the split network: Esfahanian–Hakimi on undirected graphs (`n - 1 - δ + δ(δ - 1)/2` pairs for the minimum degree `δ`), every ordered non-adjacent pair on directed ones, or one flow between `s` and `t` | `O((n + δ^2) · maxflow)` undirected, `O(n^2 · maxflow)` directed |
 
 ## Centrality
 
@@ -256,7 +259,7 @@ assert morning.edge_attr("HND", "ITM", "time") == [480]
 | `cycle_basis`, `minimum_cycle_basis` | Paton (exact NetworkX port); de Pina with the lifted-graph search | `O(n m)`; `O(m^2 n)` |
 | `is_eulerian`, `is_semieulerian`, `has_eulerian_path`, `eulerian_circuit`, `eulerian_path` | Hierholzer | `O(n + m)` |
 | `all_simple_paths`, `is_simple_path` | Iterative DFS with `cutoff` (NetworkX ≥ 3.4 semantics) | output-sensitive |
-| `hamiltonian_path`, `hamiltonian_cycle` | Exact dynamic programming over subsets; at most 22 nodes | `O(2^n n)` word operations |
+| `hamiltonian_path`, `hamiltonian_cycle` | Exact dynamic programming over subsets; at most 22 nodes | `O(2^n n^2)` bit operations (`n (n - 1) 2^(n - 2)` extensions on a complete graph), `4 · 2^n` bytes |
 | `feedback_arc_set` | Eades–Lin–Smyth ordering, or exact (minimum) by subset DP per strongly connected component of at most 20 nodes | `O(n + m)` per pass; exact `O(2^k k^2)` |
 | `traveling_salesman_problem` | Tour over chosen nodes on the metric closure, expanded into paths; `method`: `christofides`, `greedy`, `two_opt` (2-opt + relocation, `O(1)` move pricing), `simulated_annealing`, `threshold_accepting` (seeded), `exact` (Held–Karp, ≤ 16 nodes) | closure `O(k (m + n log n))` + method |
 | `christofides`, `greedy_tsp` | On a complete graph's weights, as NetworkX | `O(n^3)`, `O(n^2)` |
@@ -280,8 +283,10 @@ assert morning.edge_attr("HND", "ITM", "time") == [480]
 | Function | Method | Cost |
 |---|---|---|
 | `max_weight_matching`, `min_weight_matching` | Galil's blossom algorithm (iterative port of Van Rantwijk's), `maxcardinality` | `O(n^3)` |
-| `maximal_matching`, `min_edge_cover`, `is_matching`, `is_maximal_matching`, `is_perfect_matching` | Greedy and checks | `O(n + m)` |
-| `is_bipartite`, `bipartite_color`, `is_bipartite_node_set`, `bipartite_sets`, `bipartite_density`, `bipartite_projected_graph` | Two-coloring; projections as new snapshots | `O(n + m)` |
+| `maximal_matching`, `is_matching`, `is_maximal_matching`, `is_perfect_matching` | Greedy and checks | `O(n + m)` |
+| `min_edge_cover` | Maximum-cardinality matching (the blossom algorithm), plus the edge to its smallest neighbor for every node it leaves uncovered | `O(n^3)` |
+| `is_bipartite`, `bipartite_color`, `is_bipartite_node_set`, `bipartite_sets`, `bipartite_density` | Two-coloring | `O(n + m)` |
+| `bipartite_projected_graph` | Shared neighbors counted per node of `nodes` (a new snapshot) | `O(Σ d(x)^2 + p log p)` over the other side's nodes `x`, for `p` projected edges (a star projects to a clique) |
 | `hopcroft_karp_matching`, `bipartite_vertex_cover`, `minimum_weight_full_matching` | Hopcroft–Karp; König's theorem; successive shortest paths with potentials | `O(m √n)`; `O(n m log n)` |
 | `linear_sum_assignment` | Hungarian algorithm on a cost matrix (SciPy's interface) | `O(r^2 c)` |
 | `maximal_independent_set`, `maximum_independent_set`, `minimum_vertex_cover`, `approximate_vertex_cover`, `is_vertex_cover`, `is_independent_set` | Seeded greedy; exact via the complement's maximum clique; local-ratio 2-approximation | exact: exponential |
@@ -352,7 +357,7 @@ A non-finite `resolution` (and Louvain's `threshold`) raises `InvalidValueError`
 
 | Function | Method | Cost |
 |---|---|---|
-| `random_walks`, `node2vec_walks` | Uniform or weighted walks (DeepWalk); node2vec's `p`/`q` second-order bias (seeded) | `O(walks · length · log Δ)` |
+| `random_walks`, `node2vec_walks` | Uniform or weighted walks (DeepWalk); node2vec's `p`/`q` second-order bias, recomputed over the current node's neighbors at every step (seeded) | `O(n + m + walks · length · log Δ)`; node2vec `O(n + m + walks · length · Δ log Δ)` |
 | `approximate_personalized_pagerank` | Andersen–Chung–Lang push on the lazy walk; residual below `epsilon · d(v)` | `O(1 / (epsilon · alpha))` |
 | `sweep_cut`, `pagerank_nibble` | Best-conductance prefix of a score order; PageRank-Nibble local cluster | `O(Σ d(v) + k log k)` |
 
@@ -430,8 +435,11 @@ assert alg.sigma(a, niter=2, nrand=2, seed=1) > 1               # a small world
 
 ## Compressed adjacency (Rust)
 
-Every function above runs on a compressed sparse row (CSR) view of the snapshot, built once per
-snapshot in `O(n log n + m)` and cached. Rust code can read it without copying through
+Every function above that takes a snapshot runs on a compressed sparse row (CSR) view of it,
+except the versioned-API ones (`bfs`, `dfs`, `dominator_tree`), which read the persistent
+adjacency; `linear_sum_assignment` and the generators take no snapshot. The view is built once
+per snapshot in `O(N + n log n + m)` (`N` the lineage's handle bound, for a transient index)
+and cached. Rust code can read it without copying through
 `chronograph_core::algorithms::compressed_adjacency(&snapshot)`: `ids()` (node `i` is the `i`-th
 ID in UTF-8 byte order), `node_index(id)`, `out_offsets()`, `out_targets()` and `out_weights()`
 for the outgoing arcs, and `in_offsets()`, `in_sources()` and `in_weights()` for the incoming
