@@ -1222,53 +1222,98 @@ def coverage_pass(r: Runner, cov_json: Path) -> bool:
     return measured.status == "PASS"
 
 
-COPYLEFT = re.compile(r"\b(A?GPL|LGPL|SSPL|EUPL|MPL)\b")
+# The license policy for third-party crates of every workspace: licenses reviewed as permissive and
+# compatible with distributing Chronograph under MIT OR Apache-2.0. A crate passes only when one
+# alternative of its SPDX expression uses these alone; any other identifier (copyleft or not,
+# LicenseRef-* included), exception or malformed expression needs a review and an entry here.
+APPROVED_LICENSES = frozenset({"MIT", "Apache-2.0", "BSD-2-Clause", "ISC", "Zlib", "Unicode-3.0"})
+# Reviewed exceptions, each with the license it modifies.
+APPROVED_EXCEPTIONS = frozenset({("Apache-2.0", "LLVM-exception")})
+SPDX_ID = re.compile(r"(?:DocumentRef-[A-Za-z0-9.\-]+:)?[A-Za-z0-9.\-]+\+?")
+SPDX_OPERATORS = ("AND", "OR", "WITH")
 
 
-def license_ok(expr: str) -> bool:
-    """Whether an SPDX expression can be satisfied without a copyleft license.
+class MalformedLicense(ValueError):
+    """An SPDX expression that does not parse."""
 
-    ``A OR B`` needs one acceptable alternative, ``A AND B`` needs both; ``WITH`` exceptions are
-    skipped and the legacy ``A/B`` form means ``OR``.
+
+def license_terms(expr: str) -> tuple[bool, list[str]]:
+    """Evaluates an SPDX expression against the policy: whether it can be satisfied with approved
+    licenses only, and the unapproved licenses or exceptions it names.
+
+    ``A OR B`` needs one approved alternative, ``A AND B`` needs both, ``A WITH E`` needs the
+    approved pair, and the legacy ``A/B`` form means ``OR``. Operators are case-sensitive and
+    identifiers must match exactly; raises ``MalformedLicense`` for anything that does not parse.
     """
     tokens = re.findall(r"\(|\)|[^\s()]+", expr.replace("/", " OR "))
-    if not tokens or expr == "UNKNOWN":
-        return False
     pos = 0
+    unapproved: list[str] = []
 
-    def atom() -> bool:
+    def peek() -> str | None:
+        return tokens[pos] if pos < len(tokens) else None
+
+    def take(what: str) -> str:
         nonlocal pos
-        tok = tokens[pos]
+        if pos == len(tokens):
+            raise MalformedLicense(f"expected {what} at the end")
         pos += 1
-        if tok == "(":
+        return tokens[pos - 1]
+
+    def identifier(what: str) -> str:
+        tok = take(what)
+        if tok in SPDX_OPERATORS or not SPDX_ID.fullmatch(tok):
+            raise MalformedLicense(f"expected {what}, found {tok!r}")
+        return tok
+
+    def term() -> bool:
+        if peek() == "(":
+            take("(")
             ok = any_of()
-            pos += 1  # ")"
+            if (tok := take("')'")) != ")":
+                raise MalformedLicense(f"expected ')', found {tok!r}")
             return ok
-        if pos < len(tokens) and tokens[pos] == "WITH":
-            pos += 2
-        return not COPYLEFT.search(tok)
+        name = identifier("a license")
+        if peek() != "WITH":
+            if name not in APPROVED_LICENSES:
+                unapproved.append(name)
+            return name in APPROVED_LICENSES
+        take("WITH")
+        exception = identifier("an exception")
+        if (name, exception) not in APPROVED_EXCEPTIONS:
+            unapproved.append(f"{name} WITH {exception}")
+        return (name, exception) in APPROVED_EXCEPTIONS
 
     def all_of() -> bool:
-        nonlocal pos
-        ok = atom()
-        while pos < len(tokens) and tokens[pos] == "AND":
-            pos += 1
-            ok = atom() and ok
+        ok = term()
+        while peek() == "AND":
+            take("AND")
+            ok = term() and ok
         return ok
 
     def any_of() -> bool:
-        nonlocal pos
         ok = all_of()
-        while pos < len(tokens) and tokens[pos] == "OR":
-            pos += 1
+        while peek() == "OR":
+            take("OR")
             ok = all_of() or ok
         return ok
 
+    ok = any_of()
+    if pos != len(tokens):
+        raise MalformedLicense(f"unexpected {tokens[pos]!r}")
+    return ok, list(dict.fromkeys(unapproved))
+
+
+def license_review(expr: str) -> str | None:
+    """Why a crate's license expression needs a review, or None when the policy accepts it."""
     try:
-        ok = any_of()
-    except IndexError:
-        return False
-    return ok and pos == len(tokens)
+        ok, unapproved = license_terms(expr)
+    except MalformedLicense as e:
+        return f"malformed SPDX expression ({e})"
+    return None if ok else "not approved: " + ", ".join(unapproved)
+
+
+def license_ok(expr: str) -> bool:
+    return license_review(expr) is None
 
 
 def cargo_lockfiles(root: Path) -> list[Path]:
@@ -1313,12 +1358,18 @@ def license_inventory(r: Runner, workspaces: Sequence[tuple[str, Path]] = CARGO_
         {"name": n, "version": v, "license": lic, "workspaces": sorted(found[n, v, lic])} for n, v, lic in rows
     ]
     (r.out_dir / "licenses-cargo.json").write_text(json.dumps(inventory, indent=1), encoding="utf-8")
-    flagged = [row for row in rows if not license_ok(row[2])]
-    optional = [f"{n} {v}" for n, v, lic in rows if license_ok(lic) and COPYLEFT.search(lic)]
+    flagged = [f"{n} {v} ({reason})" for n, v, lic in rows if (reason := license_review(lic))]
+    optional = [
+        f"{n} {v} ({', '.join(license_terms(lic)[1])})"
+        for n, v, lic in rows
+        if license_ok(lic) and license_terms(lic)[1]
+    ]
     lines = [f"{n} {v}: {lic} [{', '.join(sorted(found[n, v, lic]))}]" for n, v, lic in rows]
+    exceptions = ", ".join(" WITH ".join(pair) for pair in sorted(APPROVED_EXCEPTIONS))
     note = (
-        f"{len(rows)} third-party crates ({', '.join(counts)}); flagged (unknown or copyleft-only): "
-        f"{flagged or 'none'}; copyleft offered only as an alternative: {optional or 'none'}"
+        f"{len(rows)} third-party crates ({', '.join(counts)}); approved licenses: "
+        f"{', '.join(sorted(APPROVED_LICENSES))} (and {exceptions}); "
+        f"need review: {flagged or 'none'}; unapproved licenses offered only as alternatives: {optional or 'none'}"
     )
     return not flagged and not problems, "\n".join([*problems, note, *lines])
 
@@ -1433,7 +1484,7 @@ def dependency_checks(r: Runner) -> None:
             f"dependency advisories, {workspace} workspace (cargo audit)",
             ["cargo", "audit", "--deny", "warnings", "--file", manifest.parent / "Cargo.lock"],
         )
-    r.check("dependency license inventory, all workspaces (no unknown/copyleft crates)", lambda: license_inventory(r))
+    r.check("dependency license inventory, all workspaces (approved licenses only)", lambda: license_inventory(r))
 
 
 def profile_bench(r: Runner, with_target: bool) -> None:

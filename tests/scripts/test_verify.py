@@ -259,5 +259,75 @@ class DependencyChecks(unittest.TestCase):
         self.assertEqual(len(checks), 1)
 
 
+class LicensePolicy(unittest.TestCase):
+    """Only reviewed licenses and exceptions pass; alternatives and combinations keep their meaning."""
+
+    def test_reviewed_expressions_pass(self) -> None:
+        # Every distinct expression of the three workspaces' lockfiles, and an approved alternative
+        # next to copyleft ones.
+        for expr in (
+            "MIT OR Apache-2.0",
+            "Apache-2.0 OR MIT",
+            "MIT",
+            "Apache-2.0",
+            "Zlib",
+            "ISC",
+            "MIT/Apache-2.0",
+            "Apache-2.0/MIT",
+            "Zlib OR Apache-2.0 OR MIT",
+            "BSD-2-Clause OR Apache-2.0 OR MIT",
+            "MIT OR Apache-2.0 OR LGPL-2.1-or-later",
+            "Apache-2.0 WITH LLVM-exception",
+            "(MIT OR Apache-2.0) AND Unicode-3.0",
+            "Unlicense OR MIT",
+            "MIT OR GPL-3.0-only",
+            "((MIT))",
+        ):
+            with self.subTest(expr=expr):
+                self.assertIsNone(verify.license_review(expr))
+
+    def test_unreviewed_licenses_and_exceptions_need_a_review(self) -> None:
+        for expr, named in (
+            ("LicenseRef-Custom", "LicenseRef-Custom"),
+            ("EPL-2.0", "EPL-2.0"),
+            ("CDDL-1.0", "CDDL-1.0"),
+            ("MIT AND EPL-2.0", "EPL-2.0"),
+            ("GPL-3.0-only", "GPL-3.0-only"),
+            ("EPL-2.0 OR CDDL-1.0", "EPL-2.0, CDDL-1.0"),
+            ("(MIT OR Apache-2.0) AND MPL-2.0", "MPL-2.0"),
+            ("UNKNOWN", "UNKNOWN"),
+            ("mit", "mit"),
+            ("Apache-2.0+", "Apache-2.0+"),
+            ("Apache-2.0 WITH Classpath-exception-2.0", "Apache-2.0 WITH Classpath-exception-2.0"),
+            ("MIT WITH LLVM-exception", "MIT WITH LLVM-exception"),
+            ("DocumentRef-spdx:LicenseRef-Mine", "DocumentRef-spdx:LicenseRef-Mine"),
+        ):
+            with self.subTest(expr=expr):
+                self.assertEqual(verify.license_review(expr), f"not approved: {named}")
+
+    def test_malformed_expressions_need_a_review(self) -> None:
+        for expr in (
+            "",
+            "MIT OR",
+            "OR MIT",
+            "MIT AND AND Apache-2.0",
+            "(MIT OR Apache-2.0",
+            "MIT OR Apache-2.0)",
+            "MIT Apache-2.0",
+            "(MIT Apache-2.0)",
+            "MIT WITH",
+            "MIT, Apache-2.0",
+            "MIT or Apache-2.0",
+            "()",
+        ):
+            with self.subTest(expr=expr):
+                self.assertTrue((verify.license_review(expr) or "").startswith("malformed SPDX expression"))
+                self.assertFalse(verify.license_ok(expr))
+
+    def test_alternatives_are_listed_separately(self) -> None:
+        self.assertEqual(verify.license_terms("MIT OR Apache-2.0 OR LGPL-2.1-or-later"), (True, ["LGPL-2.1-or-later"]))
+        self.assertEqual(verify.license_terms("MIT AND (EPL-2.0 OR CDDL-1.0)"), (False, ["EPL-2.0", "CDDL-1.0"]))
+
+
 if __name__ == "__main__":
     unittest.main()
