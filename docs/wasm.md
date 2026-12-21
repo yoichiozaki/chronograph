@@ -80,7 +80,8 @@ an attribute as the float `x.0`. An integral number outside the safe range is se
 the exact integer it holds (never its shortest decimal form, which names a different integer);
 such numbers are often already rounded (`Number("9007199254740993")` is 2^53), so pass exact
 integers as `BigInt`. Float fields accept integers of any size and convert them to the nearest
-float.
+float; distance bounds (`cutoff`, `radius`) accept every unsigned 128-bit integer, like the
+distances they bound.
 Integer literals stay integers and literals with a fraction or exponent are floats, so `3.0` is
 not a valid weight. Attribute values follow [the core rules](semantics.md#attributes): `null`
 only inside lists and maps, nesting at most 32 levels; integers are signed 64-bit.

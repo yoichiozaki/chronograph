@@ -329,6 +329,24 @@ fn is_decimal(s: &str) -> bool {
         && s != "-0"
 }
 
+/// Reads an unsigned 128-bit integer (a distance bound): a JSON integer or the `$int` tag. Tags
+/// are parsed directly as `u128`, so values above `i128::MAX` are accepted too.
+pub(crate) fn read_u128(j: &Json, what: &str) -> Result<u128, ApiError> {
+    let out_of_range = |value: &dyn std::fmt::Display| {
+        ApiError::request(format!(
+            "{what} must be an unsigned 128-bit integer, not {value}"
+        ))
+    };
+    if let Json::Obj(entries) = j
+        && let Some(("$int", Json::Str(digits))) = tag(entries)
+        && is_decimal(digits)
+    {
+        return digits.parse::<u128>().map_err(|_| out_of_range(digits));
+    }
+    let i = read_int(j, what)?;
+    u128::try_from(i).map_err(|_| out_of_range(&i))
+}
+
 /// Reads a float: any JSON number or the `$float` tag (integers, including `$int` tags of any
 /// size, convert to the nearest float).
 pub(crate) fn read_float(j: &Json, what: &str) -> Result<f64, ApiError> {

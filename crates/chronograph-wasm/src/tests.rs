@@ -1108,6 +1108,69 @@ fn transitive_closure_defaults_to_python_reflexive_false() {
 }
 
 #[test]
+fn distance_bounds_accept_the_whole_u128_range() {
+    let mut s = Session::new();
+    let h = handle(&ok(
+        &mut s,
+        r#"{"op":"create","edits":[{"op":"add_node","id":"a"},{"op":"add_node","id":"b"},
+            {"op":"add_edge","u":"a","v":"b","weight":1},{"op":"add_edge","u":"b","v":"a","weight":1}]}"#,
+    ));
+    let run = |s: &mut Session, algorithm: &str, args: String| {
+        s.handle(&format!(
+            r#"{{"op":"run","snapshot":{h},"algorithm":"{algorithm}","args":{args}}}"#
+        ))
+    };
+    let max = u128::MAX;
+    for bound in [(1u128 << 127) - 1, 1u128 << 127, max, u128::from(u64::MAX)] {
+        let tagged = format!(r#"{{"$int":"{bound}"}}"#);
+        let lengths = run(
+            &mut s,
+            "single_source_shortest_path_length",
+            format!(r#"{{"source":"a","cutoff":{tagged}}}"#),
+        );
+        assert_eq!(lengths, r#"{"ok":[["a",0],["b",1]]}"#, "cutoff {bound}");
+        let ego = run(
+            &mut s,
+            "ego_graph",
+            format!(r#"{{"n":"a","radius":{tagged}}}"#),
+        );
+        assert!(ego.contains(r#""nodes":2"#), "radius {bound}: {ego}");
+    }
+    assert_eq!(
+        run(
+            &mut s,
+            "single_source_shortest_path_length",
+            r#"{"source":"a","cutoff":0}"#.into()
+        ),
+        r#"{"ok":[["a",0]]}"#
+    );
+    for bad in [
+        "-1".to_string(),
+        r#"{"$int":"-1"}"#.to_string(),
+        format!(r#"{{"$int":"{}0"}}"#, max),
+        r#"{"$int":"340282366920938463463374607431768211456"}"#.to_string(),
+        r#"{"$int":"01"}"#.to_string(),
+        "1.0".to_string(),
+    ] {
+        for (algorithm, field) in [
+            ("single_source_shortest_path_length", "cutoff"),
+            ("ego_graph", "radius"),
+        ] {
+            let node = if field == "cutoff" { "source" } else { "n" };
+            let reply = run(
+                &mut s,
+                algorithm,
+                format!(r#"{{"{node}":"a","{field}":{bad}}}"#),
+            );
+            assert!(
+                reply.contains(r#""name":"RequestError""#),
+                "{field} {bad}: {reply}"
+            );
+        }
+    }
+}
+
+#[test]
 fn version_lists_every_algorithm_once() {
     let mut s = Session::new();
     let v = ok(&mut s, r#"{"op":"version"}"#);

@@ -3,7 +3,7 @@
 
 use std::cell::RefCell;
 
-use crate::convert::{ApiError, dict, read_float, read_int};
+use crate::convert::{ApiError, dict, read_float, read_int, read_u128};
 use crate::json::Json;
 
 pub(crate) struct Args<'a> {
@@ -164,7 +164,9 @@ impl<'a> Args<'a> {
     }
 
     pub(crate) fn opt_u128(&self, key: &str) -> Result<Option<u128>, ApiError> {
-        self.opt_int(key, "a nonnegative integer")
+        self.opt(key)
+            .map(|j| read_u128(j, &self.field(key)))
+            .transpose()
     }
 
     pub(crate) fn u128_or(&self, key: &str, default: u128) -> Result<u128, ApiError> {

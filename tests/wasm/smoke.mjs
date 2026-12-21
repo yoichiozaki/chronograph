@@ -241,6 +241,20 @@ check("layouts and operators", () => {
   assert.equal(ego.nodes, 4);
 });
 
+check("distance bounds take any unsigned 128-bit BigInt", () => {
+  const cycle = cg.create({ edits: [{ op: "add_node", id: "a" }, { op: "add_node", id: "b" },
+    { op: "add_edge", u: "a", v: "b", weight: 1 }, { op: "add_edge", u: "b", v: "a", weight: 1 }] });
+  for (const bound of [2n ** 127n - 1n, 2n ** 127n, 2n ** 128n - 1n]) {
+    assert.deepEqual(cg.run(cycle.snapshot, "single_source_shortest_path_length", { source: "a", cutoff: bound }), [["a", 0], ["b", 1]]);
+    assert.equal(cg.run(cycle.snapshot, "ego_graph", { n: "a", radius: bound }).nodes, 2);
+  }
+  for (const bad of [-1n, -1, 2n ** 128n]) {
+    assert.throws(() => cg.run(cycle.snapshot, "single_source_shortest_path_length", { source: "a", cutoff: bad }), (e) => e.name === "RequestError");
+    assert.throws(() => cg.run(cycle.snapshot, "ego_graph", { n: "a", radius: bad }), (e) => e.name === "RequestError");
+  }
+  cg.release([cycle.snapshot]);
+});
+
 check("create() reports unknown options instead of ignoring them", () => {
   const before = cg.call("handles").snapshots;
   for (const options of [{ directd: false }, { edit: [{ op: "add_node", id: "a" }] }, { directed: false, mesage: "x" }]) {
