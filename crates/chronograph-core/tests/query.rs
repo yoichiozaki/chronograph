@@ -940,6 +940,35 @@ fn missing_parameters_and_sort_variables_fail_without_rows() {
     }
 }
 
+#[test]
+fn implicit_column_names_are_the_item_text() {
+    let snap = Graph::directed().commit("");
+    for text in [
+        "RETURN 42",
+        "RETURN 42;",
+        "RETURN 42 ;",
+        "RETURN 42 //note",
+        "RETURN 42 /*note*/",
+        "RETURN 42/*note*/;",
+        "RETURN 42 // note\n",
+    ] {
+        assert_eq!(run(&snap, text).columns, ["42"], "{text:?}");
+    }
+    // Comments before a comma or ORDER BY stay out; spelling inside an item stays in.
+    let r = run(
+        &snap,
+        "RETURN 1 /* one */, 2 // two\n, '//not a comment' , 1 +  /* in */ 2 ORDER BY 1",
+    );
+    assert_eq!(
+        r.columns,
+        ["1", "2", "'//not a comment'", "1 +  /* in */ 2"]
+    );
+    let mut g = Graph::directed();
+    g.add_node_with_attrs("a", [("x", Value::Int(1))]).unwrap();
+    let r = run(&g.commit(""), "MATCH (n) RETURN n.x /* x */\nORDER BY n.x;");
+    assert_eq!(r.columns, ["n.x"]);
+}
+
 /// The same expectations as the wasm32 smoke test (tests/wasm/smoke.mjs), where `usize` has 32
 /// bits: counts and bounds at and beyond `2^32` must not wrap.
 #[test]

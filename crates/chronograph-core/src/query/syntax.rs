@@ -140,14 +140,15 @@ struct Lexer<'a> {
 }
 
 impl<'a> Lexer<'a> {
-    fn tokens(src: &'a str) -> Result<Vec<(Tok, usize)>> {
+    /// The tokens with the byte offsets where each starts and ends.
+    fn tokens(src: &'a str) -> Result<Vec<(Tok, usize, usize)>> {
         let mut lx = Lexer { src, pos: 0 };
         let mut out = Vec::new();
         loop {
             lx.skip_space()?;
             let start = lx.pos;
             let Some(c) = lx.peek() else {
-                out.push((Tok::End, start));
+                out.push((Tok::End, start, start));
                 return Ok(out);
             };
             let tok = if c.is_ascii_digit() {
@@ -189,7 +190,7 @@ impl<'a> Lexer<'a> {
                     }
                 }
             };
-            out.push((tok, start));
+            out.push((tok, start, lx.pos));
         }
     }
 
@@ -327,7 +328,8 @@ pub(crate) fn parse(text: &str) -> Result<Query> {
 
 struct Parser<'a> {
     src: &'a str,
-    toks: Vec<(Tok, usize)>,
+    /// Tokens with their start and end offsets.
+    toks: Vec<(Tok, usize, usize)>,
     i: usize,
 }
 
@@ -367,17 +369,22 @@ impl Parser<'_> {
         &self.toks[self.i].0
     }
 
+    /// Where the current token starts.
     fn pos(&self) -> usize {
         self.toks[self.i].1
+    }
+
+    /// Where the last token consumed ends (before any comment or terminator after it).
+    fn end_of_last(&self) -> usize {
+        self.i.checked_sub(1).map_or(0, |last| self.toks[last].2)
     }
 
     fn error<T>(&self, expected: &str) -> Result<T> {
         let found = match self.tok() {
             Tok::End => "the end of the query".to_owned(),
             _ => {
-                let start = self.pos();
-                let end = self.toks.get(self.i + 1).map_or(self.src.len(), |t| t.1);
-                format!("{:?}", self.src[start..end].trim_end())
+                let (_, start, end) = &self.toks[self.i];
+                format!("{:?}", &self.src[*start..*end])
             }
         };
         Err(syntax_error(
@@ -500,11 +507,12 @@ impl Parser<'_> {
             loop {
                 let start = self.pos();
                 let expr = self.expr()?;
-                let end = self.pos();
+                // The item's own text: no comment or terminator that follows it.
+                let end = self.end_of_last();
                 let column = if self.eat_keyword("as") {
                     self.name("a column name")?
                 } else {
-                    self.src[start..end].trim().to_owned()
+                    self.src[start..end].to_owned()
                 };
                 items.push((expr, column));
                 if !self.eat(",") {
@@ -862,7 +870,7 @@ impl Parser<'_> {
                 self.i += 1;
                 Ok(Expr::Null)
             }
-            Tok::Ident(name) if matches!(self.toks.get(self.i + 1), Some((Tok::Sym("("), _))) => {
+            Tok::Ident(name) if matches!(self.toks.get(self.i + 1), Some((Tok::Sym("("), ..))) => {
                 self.i += 2;
                 let distinct = self.eat_keyword("distinct");
                 let star = self.eat("*");

@@ -171,6 +171,12 @@ class Semantics(unittest.TestCase):
         for name in r.columns:
             self.assertEqual(r.column(name), [row[name] for row in r])
 
+    def test_implicit_column_names_ignore_trailing_comments(self) -> None:
+        for q in ["RETURN 42", "RETURN 42;", "RETURN 42 //note", "RETURN 42 /*note*/"]:
+            with self.subTest(q=q):
+                r = cg.query(self.empty, q)
+                self.assertEqual((r.columns, r.column("42")), (("42",), [42]))
+
     def test_grouped_results_read_only_grouping_keys(self) -> None:
         for xs in ([3, 2, 1], [1, 2, 3]):
             g = cg.Graph()

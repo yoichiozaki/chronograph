@@ -124,11 +124,12 @@ no rows returns one row (`count(*) = 0`, `sum = 0`, `avg`, `min`, `max = null`, 
 
 ## Results and errors
 
-`query` returns a `QueryResult` with `columns` (the `AS` names, otherwise the item texts; the
-names must be distinct, so `RETURN n.x, n.x` needs an `AS` on one item) and `rows`; iterating
-yields `{column: value}` dicts, `column(name)` one column and `value()` the single value of a
-one-by-one result. Nodes are returned as IDs, edges as `[u, v]` lists (the tail first; the
-smaller ID first if undirected), variable-length relationships as lists of edges.
+`query` returns a `QueryResult` with `columns` (the `AS` names, otherwise the item texts as
+written, without a comment or `;` that follows them; the names must be distinct, so
+`RETURN n.x, n.x` needs an `AS` on one item) and `rows`; iterating yields `{column: value}`
+dicts, `column(name)` one column and `value()` the single value of a one-by-one result. Nodes are
+returned as IDs, edges as `[u, v]` lists (the tail first; the smaller ID first if undirected),
+variable-length relationships as lists of edges.
 Without `ORDER BY` rows come in a deterministic order: nodes and neighbors in ID order (an
 undirected pattern on a directed graph merges outgoing and incoming arcs by neighbor ID, the
 outgoing arc first when both exist), groups in order of first appearance.
