@@ -62,6 +62,7 @@ __all__ = [
     "binomial_tree",
     "bipartite_color",
     "bipartite_density",
+    "bipartite_layout",
     "bipartite_projected_graph",
     "bipartite_sets",
     "bipartite_vertex_cover",
@@ -70,6 +71,7 @@ __all__ = [
     "cartesian_product",
     "caveman_graph",
     "center",
+    "check_planarity",
     "chordal_graph_cliques",
     "chordal_graph_treewidth",
     "christofides",
@@ -77,6 +79,7 @@ __all__ = [
     "chromatic_polynomial",
     "circulant_graph",
     "circular_ladder_graph",
+    "circular_layout",
     "clique_number",
     "closeness_centrality",
     "clustering",
@@ -203,6 +206,7 @@ __all__ = [
     "is_minimal_d_separator",
     "is_partition",
     "is_perfect_matching",
+    "is_planar",
     "is_proper_coloring",
     "is_regular",
     "is_semiconnected",
@@ -223,6 +227,7 @@ __all__ = [
     "k_shell",
     "k_shortest_paths",
     "k_truss",
+    "kamada_kawai_layout",
     "karate_club_graph",
     "karate_club_mr_hi",
     "katz_centrality",
@@ -273,6 +278,7 @@ __all__ = [
     "mixing_expansion",
     "modularity",
     "multi_source_shortest_path_length",
+    "multipartite_layout",
     "neighborhood_function",
     "newman_watts_strogatz_graph",
     "node2vec_walks",
@@ -312,6 +318,7 @@ __all__ = [
     "radius",
     "random_geometric_graph",
     "random_labeled_tree",
+    "random_layout",
     "random_reference",
     "random_regular_graph",
     "random_tournament",
@@ -323,6 +330,7 @@ __all__ = [
     "reverse",
     "rich_club_coefficient",
     "score_sequence",
+    "shell_layout",
     "shortest_path",
     "shortest_path_length",
     "sigma",
@@ -331,7 +339,10 @@ __all__ = [
     "single_source_shortest_path",
     "single_source_shortest_path_length",
     "single_target_shortest_path_length",
+    "spectral_layout",
     "spectral_ordering",
+    "spiral_layout",
+    "spring_layout",
     "square_clustering",
     "sssp",
     "star_graph",
@@ -1424,6 +1435,82 @@ def leiden_communities(
     seed: int = 0,
     weighted: bool = False,
 ) -> Groups: ...
+
+# Planarity
+def is_planar(snapshot: Snapshot) -> bool: ...
+@overload
+def check_planarity(
+    snapshot: Snapshot, counterexample: Literal[False] = False
+) -> tuple[Literal[True], dict[str, list[str]]] | tuple[Literal[False], None]: ...
+@overload
+def check_planarity(
+    snapshot: Snapshot, counterexample: bool
+) -> tuple[Literal[True], dict[str, list[str]]] | tuple[Literal[False], list[Edge] | None]: ...
+
+# Layouts
+Position = tuple[float, float]
+
+def circular_layout(
+    snapshot: Snapshot, *, scale: float = 1.0, center: tuple[float, float] | None = None
+) -> dict[str, Position]: ...
+def shell_layout(
+    snapshot: Snapshot,
+    nlist: Iterable[Iterable[str]] | None = None,
+    *,
+    scale: float = 1.0,
+    center: tuple[float, float] | None = None,
+    rotate: float | None = None,
+) -> dict[str, Position]: ...
+def random_layout(
+    snapshot: Snapshot, *, center: tuple[float, float] | None = None, seed: int = 0
+) -> dict[str, Position]: ...
+def spring_layout(
+    snapshot: Snapshot,
+    *,
+    k: float | None = None,
+    iterations: int = 50,
+    threshold: float = 0.0001,
+    weighted: bool = False,
+    scale: float = 1.0,
+    center: tuple[float, float] | None = None,
+    seed: int = 0,
+) -> dict[str, Position]: ...
+def kamada_kawai_layout(
+    snapshot: Snapshot,
+    *,
+    iterations: int = 300,
+    weighted: bool = True,
+    scale: float = 1.0,
+    center: tuple[float, float] | None = None,
+) -> dict[str, Position]: ...
+def spectral_layout(
+    snapshot: Snapshot, *, weighted: bool = False, scale: float = 1.0, center: tuple[float, float] | None = None
+) -> dict[str, Position]: ...
+def bipartite_layout(
+    snapshot: Snapshot,
+    nodes: Iterable[str],
+    *,
+    align: Literal["vertical", "horizontal"] = "vertical",
+    scale: float = 1.0,
+    center: tuple[float, float] | None = None,
+    aspect_ratio: float = 1.3333333333333333,
+) -> dict[str, Position]: ...
+def multipartite_layout(
+    snapshot: Snapshot,
+    subset_key: Mapping[int, Iterable[str]],
+    *,
+    align: Literal["vertical", "horizontal"] = "vertical",
+    scale: float = 1.0,
+    center: tuple[float, float] | None = None,
+) -> dict[str, Position]: ...
+def spiral_layout(
+    snapshot: Snapshot,
+    *,
+    scale: float = 1.0,
+    center: tuple[float, float] | None = None,
+    resolution: float = 0.35,
+    equidistant: bool = False,
+) -> dict[str, Position]: ...
 
 # Generators
 def empty_graph(n: int, *, directed: bool = False) -> Snapshot: ...

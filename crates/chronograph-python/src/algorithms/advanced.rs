@@ -772,6 +772,250 @@ fn leiden_communities<'py>(
     .to_py(py)
 }
 
+// ---------------------------------------------------------------------------------------------
+// Planarity
+
+plain!(
+    /// Whether the graph is planar.
+    is_planar
+);
+
+/// ``(True, {node: clockwise neighbors})`` or ``(False, Kuratowski edges or None)``.
+#[pyfunction]
+#[pyo3(signature = (snapshot, counterexample = false))]
+fn check_planarity<'py>(
+    py: Python<'py>,
+    snapshot: PyRef<'_, PySnapshot>,
+    counterexample: bool,
+) -> Out<'py> {
+    let g = snapshot.inner.clone();
+    let result = py
+        .detach(move || alg::check_planarity(&g, counterexample))
+        .py()?;
+    let (flag, data) = match result {
+        alg::Planarity::Planar(embedding) => (true, embedding.to_py(py)?),
+        alg::Planarity::NonPlanar(edges) => (false, edges.to_py(py)?),
+    };
+    Ok(pyo3::types::PyTuple::new(py, [flag.to_py(py)?, data])?.into_any())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Layouts
+
+type Center = (f64, f64);
+
+fn align_horizontal(align: &str) -> PyResult<bool> {
+    match align {
+        "vertical" => Ok(false),
+        "horizontal" => Ok(true),
+        other => Err(core::Error::InvalidArgument(format!(
+            "align must be \"vertical\" or \"horizontal\", got {other:?}"
+        )))
+        .py(),
+    }
+}
+
+/// Nodes evenly spaced on a circle.
+#[pyfunction]
+#[pyo3(signature = (snapshot, *, scale = 1.0, center = None))]
+fn circular_layout<'py>(
+    py: Python<'py>,
+    snapshot: PyRef<'_, PySnapshot>,
+    scale: f64,
+    center: Option<Center>,
+) -> Out<'py> {
+    let g = snapshot.inner.clone();
+    let center = center.unwrap_or((0.0, 0.0));
+    py.detach(move || alg::circular_layout(&g, scale, center))
+        .py()?
+        .to_py(py)
+}
+
+/// Nodes on concentric circles, one per shell of ``nlist``.
+#[pyfunction]
+#[pyo3(signature = (snapshot, nlist = None, *, scale = 1.0, center = None, rotate = None))]
+fn shell_layout<'py>(
+    py: Python<'py>,
+    snapshot: PyRef<'_, PySnapshot>,
+    nlist: Option<&Bound<'_, PyAny>>,
+    scale: f64,
+    center: Option<Center>,
+    rotate: Option<f64>,
+) -> Out<'py> {
+    let g = snapshot.inner.clone();
+    let center = center.unwrap_or((0.0, 0.0));
+    let shells = nlist.map(|n| super::groups(n, "nlist")).transpose()?;
+    py.detach(move || {
+        let shells = shells.as_deref().map(super::group_refs);
+        alg::shell_layout(&g, shells.as_deref(), scale, center, rotate)
+    })
+    .py()?
+    .to_py(py)
+}
+
+/// Uniformly random positions in the unit square (seeded).
+#[pyfunction]
+#[pyo3(signature = (snapshot, *, center = None, seed = 0))]
+fn random_layout<'py>(
+    py: Python<'py>,
+    snapshot: PyRef<'_, PySnapshot>,
+    center: Option<Center>,
+    seed: u64,
+) -> Out<'py> {
+    let g = snapshot.inner.clone();
+    let center = center.unwrap_or((0.0, 0.0));
+    py.detach(move || alg::random_layout(&g, center, seed))
+        .py()?
+        .to_py(py)
+}
+
+/// Fruchterman-Reingold force-directed positions (seeded).
+#[pyfunction]
+#[pyo3(signature = (
+    snapshot,
+    *,
+    k = None,
+    iterations = 50,
+    threshold = 1e-4,
+    weighted = false,
+    scale = 1.0,
+    center = None,
+    seed = 0
+))]
+#[allow(clippy::too_many_arguments)]
+fn spring_layout<'py>(
+    py: Python<'py>,
+    snapshot: PyRef<'_, PySnapshot>,
+    k: Option<f64>,
+    iterations: usize,
+    threshold: f64,
+    weighted: bool,
+    scale: f64,
+    center: Option<Center>,
+    seed: u64,
+) -> Out<'py> {
+    let g = snapshot.inner.clone();
+    let center = center.unwrap_or((0.0, 0.0));
+    py.detach(move || {
+        alg::spring_layout(&g, k, iterations, threshold, weighted, scale, center, seed)
+    })
+    .py()?
+    .to_py(py)
+}
+
+/// Kamada-Kawai positions (stress majorization of graph distances).
+#[pyfunction]
+#[pyo3(signature = (snapshot, *, iterations = 300, weighted = true, scale = 1.0, center = None))]
+fn kamada_kawai_layout<'py>(
+    py: Python<'py>,
+    snapshot: PyRef<'_, PySnapshot>,
+    iterations: usize,
+    weighted: bool,
+    scale: f64,
+    center: Option<Center>,
+) -> Out<'py> {
+    let g = snapshot.inner.clone();
+    let center = center.unwrap_or((0.0, 0.0));
+    py.detach(move || alg::kamada_kawai_layout(&g, iterations, weighted, scale, center))
+        .py()?
+        .to_py(py)
+}
+
+/// Positions from the Laplacian eigenvectors.
+#[pyfunction]
+#[pyo3(signature = (snapshot, *, weighted = false, scale = 1.0, center = None))]
+fn spectral_layout<'py>(
+    py: Python<'py>,
+    snapshot: PyRef<'_, PySnapshot>,
+    weighted: bool,
+    scale: f64,
+    center: Option<Center>,
+) -> Out<'py> {
+    let g = snapshot.inner.clone();
+    let center = center.unwrap_or((0.0, 0.0));
+    py.detach(move || alg::spectral_layout(&g, weighted, scale, center))
+        .py()?
+        .to_py(py)
+}
+
+/// ``nodes`` on one line, the rest on a parallel line.
+#[pyfunction]
+#[pyo3(signature = (
+    snapshot,
+    nodes,
+    *,
+    align = "vertical",
+    scale = 1.0,
+    center = None,
+    aspect_ratio = 1.3333333333333333
+))]
+fn bipartite_layout<'py>(
+    py: Python<'py>,
+    snapshot: PyRef<'_, PySnapshot>,
+    nodes: &Bound<'_, PyAny>,
+    align: &str,
+    scale: f64,
+    center: Option<Center>,
+    aspect_ratio: f64,
+) -> Out<'py> {
+    let g = snapshot.inner.clone();
+    let center = center.unwrap_or((0.0, 0.0));
+    let nodes = ids(nodes, "nodes")?;
+    let horizontal = align_horizontal(align)?;
+    py.detach(move || {
+        alg::bipartite_layout(&g, &refs(&nodes), horizontal, scale, center, aspect_ratio)
+    })
+    .py()?
+    .to_py(py)
+}
+
+/// One line per layer of ``subset_key`` (``{layer: nodes}``).
+#[pyfunction]
+#[pyo3(signature = (snapshot, subset_key, *, align = "vertical", scale = 1.0, center = None))]
+fn multipartite_layout<'py>(
+    py: Python<'py>,
+    snapshot: PyRef<'_, PySnapshot>,
+    subset_key: &Bound<'_, PyAny>,
+    align: &str,
+    scale: f64,
+    center: Option<Center>,
+) -> Out<'py> {
+    let g = snapshot.inner.clone();
+    let center = center.unwrap_or((0.0, 0.0));
+    let horizontal = align_horizontal(align)?;
+    let dict = subset_key
+        .cast::<PyDict>()
+        .map_err(|_| PyTypeError::new_err("subset_key must be a dict {layer: nodes}"))?;
+    let mut layers: Vec<(i64, Vec<String>)> = Vec::new();
+    for (key, members) in dict.iter() {
+        layers.push((key.extract::<i64>()?, ids(&members, "layer")?));
+    }
+    py.detach(move || {
+        let layers: Vec<(i64, Vec<&str>)> = layers.iter().map(|(k, v)| (*k, refs(v))).collect();
+        alg::multipartite_layout(&g, &layers, horizontal, scale, center)
+    })
+    .py()?
+    .to_py(py)
+}
+
+/// Nodes along a spiral.
+#[pyfunction]
+#[pyo3(signature = (snapshot, *, scale = 1.0, center = None, resolution = 0.35, equidistant = false))]
+fn spiral_layout<'py>(
+    py: Python<'py>,
+    snapshot: PyRef<'_, PySnapshot>,
+    scale: f64,
+    center: Option<Center>,
+    resolution: f64,
+    equidistant: bool,
+) -> Out<'py> {
+    let g = snapshot.inner.clone();
+    let center = center.unwrap_or((0.0, 0.0));
+    py.detach(move || alg::spiral_layout(&g, scale, center, resolution, equidistant))
+        .py()?
+        .to_py(py)
+}
+
 /// Registers the functions of this module.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     macro_rules! add {
@@ -823,6 +1067,17 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         neighborhood_function,
         effective_diameter,
         leiden_communities,
+        is_planar,
+        check_planarity,
+        circular_layout,
+        shell_layout,
+        random_layout,
+        spring_layout,
+        kamada_kawai_layout,
+        spectral_layout,
+        bipartite_layout,
+        multipartite_layout,
+        spiral_layout,
     );
     Ok(())
 }

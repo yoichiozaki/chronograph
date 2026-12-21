@@ -1,0 +1,502 @@
+//! Graph layouts: node positions in the plane, as NetworkX's layout functions compute them
+//! (circular, shell, random, spring, Kamada–Kawai, spectral, bipartite, multipartite and
+//! spiral). Positions are `(x, y)` pairs; most layouts are rescaled as NetworkX's
+//! `rescale_layout` does (centered on the mean, the largest absolute coordinate equal to
+//! `scale`) and then shifted to `center`.
+
+use super::frozen::Frozen;
+use super::rng::Rng;
+use super::search::{INF, search};
+use super::spectral::symmetric_eigen;
+use super::{NodeMap, check_positive, to_map};
+use crate::error::{Error, Result};
+use crate::graph::Snapshot;
+
+/// A position in the plane.
+pub type Point = (f64, f64);
+
+/// NetworkX's `rescale_layout`: subtract the mean, then scale so that the largest absolute
+/// coordinate is `scale` (unless every coordinate is 0).
+fn rescale(pos: &mut [Point], scale: f64) {
+    if pos.is_empty() {
+        return;
+    }
+    let n = pos.len() as f64;
+    let (mx, my) = pos
+        .iter()
+        .fold((0.0, 0.0), |(a, b), &(x, y)| (a + x, b + y));
+    let (mx, my) = (mx / n, my / n);
+    let mut lim = 0.0f64;
+    for p in pos.iter_mut() {
+        p.0 -= mx;
+        p.1 -= my;
+        lim = lim.max(p.0.abs()).max(p.1.abs());
+    }
+    if lim > 0.0 {
+        for p in pos.iter_mut() {
+            p.0 *= scale / lim;
+            p.1 *= scale / lim;
+        }
+    }
+}
+
+fn shifted(g: &Frozen, nodes: &[usize], pos: Vec<Point>, center: Point) -> NodeMap<Point> {
+    to_map(
+        g,
+        nodes
+            .iter()
+            .copied()
+            .zip(pos.into_iter().map(|(x, y)| (x + center.0, y + center.1))),
+    )
+}
+
+/// Circular layout: the nodes in ID order evenly spaced on a circle of radius `scale` around
+/// `center`, starting at angle 0 (a single node at `center`).
+pub fn circular_layout(snapshot: &Snapshot, scale: f64, center: Point) -> Result<NodeMap<Point>> {
+    let g = snapshot.frozen();
+    let n = g.n();
+    let nodes: Vec<usize> = (0..n).collect();
+    if n == 1 {
+        return Ok(shifted(&g, &nodes, vec![(0.0, 0.0)], center));
+    }
+    let mut pos: Vec<Point> = (0..n)
+        .map(|i| {
+            let t = 2.0 * std::f64::consts::PI * i as f64 / n as f64;
+            (t.cos(), t.sin())
+        })
+        .collect();
+    rescale(&mut pos, scale);
+    Ok(shifted(&g, &nodes, pos, center))
+}
+
+/// Shell layout: concentric circles, one per shell of `shells` (default: one shell of all
+/// nodes), radii `scale / len(shells)` apart, the first shell at the center if it has one node.
+/// Shell `i` starts at angle `(i + 1) * rotate` (default `rotate = pi / len(shells)`), as
+/// NetworkX's `shell_layout`. Nodes in no shell are not placed.
+pub fn shell_layout(
+    snapshot: &Snapshot,
+    shells: Option<&[Vec<&str>]>,
+    scale: f64,
+    center: Point,
+    rotate: Option<f64>,
+) -> Result<NodeMap<Point>> {
+    let g = snapshot.frozen();
+    let n = g.n();
+    if n == 0 {
+        return Ok(NodeMap::new());
+    }
+    if n == 1 {
+        return Ok(shifted(&g, &[0], vec![(0.0, 0.0)], center));
+    }
+    let groups: Vec<Vec<usize>> = match shells {
+        Some(list) => list.iter().map(|s| g.indexes(s)).collect::<Result<_>>()?,
+        None => vec![(0..n).collect()],
+    };
+    if groups.is_empty() {
+        return Ok(NodeMap::new());
+    }
+    let bump = scale / groups.len() as f64;
+    let mut radius = if groups[0].len() == 1 { 0.0 } else { bump };
+    let rotate = rotate.unwrap_or(std::f64::consts::PI / groups.len() as f64);
+    let mut first = rotate;
+    let mut out = NodeMap::new();
+    for shell in &groups {
+        let k = shell.len();
+        for (i, &v) in shell.iter().enumerate() {
+            let t = 2.0 * std::f64::consts::PI * i as f64 / k as f64 + first;
+            out.insert(
+                g.id(v),
+                (radius * t.cos() + center.0, radius * t.sin() + center.1),
+            );
+        }
+        radius += bump;
+        first += rotate;
+    }
+    Ok(out)
+}
+
+/// Random layout: independent uniform coordinates in `[0, 1)` shifted by `center`, seeded.
+pub fn random_layout(snapshot: &Snapshot, center: Point, seed: u64) -> Result<NodeMap<Point>> {
+    let g = snapshot.frozen();
+    let mut rng = Rng::new(seed);
+    Ok(to_map(
+        &g,
+        (0..g.n()).map(|v| (v, (rng.unit() + center.0, rng.unit() + center.1))),
+    ))
+}
+
+/// Symmetric adjacency weights (both directions of an arc), self-loops excluded.
+fn weights(g: &Frozen, weighted: bool) -> Vec<Vec<(usize, f64)>> {
+    let n = g.n();
+    let mut rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
+    for (u, v, w) in g.edge_list() {
+        if u == v {
+            continue;
+        }
+        let x = if weighted { w as f64 } else { 1.0 };
+        rows[u].push((v, x));
+        rows[v].push((u, x));
+    }
+    rows
+}
+
+/// Spring layout by Fruchterman and Reingold's force-directed algorithm, as NetworkX's
+/// `spring_layout` (dense variant): random initial positions (seeded), optimal distance
+/// `k = 1 / sqrt(n)` by default, attraction along edges (weights as strengths when
+/// `weighted`), repulsion between all pairs, a temperature cooling linearly over `iterations`
+/// steps, stopping early once the mean displacement is below `threshold`; rescaled.
+#[allow(clippy::too_many_arguments)]
+pub fn spring_layout(
+    snapshot: &Snapshot,
+    k: Option<f64>,
+    iterations: usize,
+    threshold: f64,
+    weighted: bool,
+    scale: f64,
+    center: Point,
+    seed: u64,
+) -> Result<NodeMap<Point>> {
+    let g = snapshot.frozen();
+    let n = g.n();
+    let nodes: Vec<usize> = (0..n).collect();
+    if n == 0 {
+        return Ok(NodeMap::new());
+    }
+    if n == 1 {
+        return Ok(shifted(&g, &nodes, vec![(0.0, 0.0)], center));
+    }
+    if let Some(k) = k {
+        check_positive("k", k)?;
+    }
+    let k = k.unwrap_or_else(|| (1.0 / n as f64).sqrt());
+    let mut rng = Rng::new(seed);
+    let mut pos: Vec<Point> = (0..n).map(|_| (rng.unit(), rng.unit())).collect();
+    let rows = weights(&g, weighted);
+    let mut adj = vec![0.0f64; n * n];
+    for (u, row) in rows.iter().enumerate() {
+        for &(v, w) in row {
+            adj[u * n + v] = w;
+        }
+    }
+    let span = |p: &[Point]| {
+        let (mut x0, mut x1, mut y0, mut y1) = (f64::MAX, f64::MIN, f64::MAX, f64::MIN);
+        for &(x, y) in p {
+            x0 = x0.min(x);
+            x1 = x1.max(x);
+            y0 = y0.min(y);
+            y1 = y1.max(y);
+        }
+        (x1 - x0).max(y1 - y0)
+    };
+    let mut t = span(&pos) * 0.1;
+    let dt = t / (iterations as f64 + 1.0);
+    for _ in 0..iterations {
+        let mut moves = vec![(0.0f64, 0.0f64); n];
+        for i in 0..n {
+            let (mut fx, mut fy) = (0.0, 0.0);
+            for j in 0..n {
+                if i == j {
+                    continue;
+                }
+                let (dx, dy) = (pos[i].0 - pos[j].0, pos[i].1 - pos[j].1);
+                let d = (dx * dx + dy * dy).sqrt().max(0.01);
+                let f = k * k / (d * d) - adj[i * n + j] * d / k;
+                fx += dx * f;
+                fy += dy * f;
+            }
+            let len = (fx * fx + fy * fy).sqrt();
+            let len = if len < 0.01 { 0.1 } else { len };
+            moves[i] = (fx * t / len, fy * t / len);
+        }
+        let mut norm = 0.0;
+        for i in 0..n {
+            pos[i].0 += moves[i].0;
+            pos[i].1 += moves[i].1;
+            norm += moves[i].0 * moves[i].0 + moves[i].1 * moves[i].1;
+        }
+        t -= dt;
+        if norm.sqrt() / (n as f64) < threshold {
+            break;
+        }
+    }
+    rescale(&mut pos, scale);
+    Ok(shifted(&g, &nodes, pos, center))
+}
+
+/// Kamada–Kawai layout: positions whose Euclidean distances approximate the graph distances
+/// (path length with `weighted`, hops otherwise), minimizing the Kamada–Kawai energy
+/// `sum (|x_i - x_j| - d_ij)^2 / d_ij^2` by stress majorization (SMACOF) from the circular
+/// layout, for at most `iterations` rounds or until the relative improvement is below `1e-9`;
+/// rescaled. Unreachable pairs get the largest finite distance plus one (NetworkX uses 10^6).
+pub fn kamada_kawai_layout(
+    snapshot: &Snapshot,
+    iterations: usize,
+    weighted: bool,
+    scale: f64,
+    center: Point,
+) -> Result<NodeMap<Point>> {
+    let g = snapshot.frozen();
+    let n = g.n();
+    let nodes: Vec<usize> = (0..n).collect();
+    if n <= 1 {
+        return Ok(shifted(&g, &nodes, vec![(0.0, 0.0); n], center));
+    }
+    // Undirected distances.
+    let undirected = if g.directed {
+        super::to_undirected(snapshot, false)?.frozen()
+    } else {
+        g.clone()
+    };
+    let mut d = vec![0.0f64; n * n];
+    let mut longest = 0.0f64;
+    for s in 0..n {
+        let tree = search(&undirected, &[s], weighted, false, None, None);
+        for t in 0..n {
+            if tree.dist[t] != INF {
+                d[s * n + t] = tree.dist[t] as f64;
+                longest = longest.max(d[s * n + t]);
+            } else {
+                d[s * n + t] = f64::INFINITY;
+            }
+        }
+    }
+    for x in d.iter_mut() {
+        if !x.is_finite() {
+            *x = longest + 1.0;
+        }
+    }
+    let w = |i: usize, j: usize| -> f64 {
+        let x = d[i * n + j];
+        if i == j || x <= 0.0 {
+            0.0
+        } else {
+            1.0 / (x * x)
+        }
+    };
+    let mut pos: Vec<Point> = (0..n)
+        .map(|i| {
+            let t = 2.0 * std::f64::consts::PI * i as f64 / n as f64;
+            (longest.max(1.0) * t.cos(), longest.max(1.0) * t.sin())
+        })
+        .collect();
+    let stress = |p: &[Point]| -> f64 {
+        let mut s = 0.0;
+        for i in 0..n {
+            for j in i + 1..n {
+                let e =
+                    ((p[i].0 - p[j].0).powi(2) + (p[i].1 - p[j].1).powi(2)).sqrt() - d[i * n + j];
+                s += w(i, j) * e * e;
+            }
+        }
+        s
+    };
+    let wsum: Vec<f64> = (0..n).map(|i| (0..n).map(|j| w(i, j)).sum()).collect();
+    let mut current = stress(&pos);
+    for _ in 0..iterations {
+        // Localized SMACOF (Gauss-Seidel style) update of every node.
+        for i in 0..n {
+            if wsum[i] == 0.0 {
+                continue;
+            }
+            let (mut x, mut y) = (0.0, 0.0);
+            for j in 0..n {
+                if i == j || w(i, j) == 0.0 {
+                    continue;
+                }
+                let (dx, dy) = (pos[i].0 - pos[j].0, pos[i].1 - pos[j].1);
+                let dist = (dx * dx + dy * dy).sqrt().max(1e-12);
+                let wij = w(i, j);
+                x += wij * (pos[j].0 + d[i * n + j] * dx / dist);
+                y += wij * (pos[j].1 + d[i * n + j] * dy / dist);
+            }
+            pos[i] = (x / wsum[i], y / wsum[i]);
+        }
+        let next = stress(&pos);
+        let done = current - next <= 1e-9 * current.max(1e-300);
+        current = next;
+        if done {
+            break;
+        }
+    }
+    rescale(&mut pos, scale);
+    Ok(shifted(&g, &nodes, pos, center))
+}
+
+/// Spectral layout: the eigenvectors of the second and third smallest Laplacian eigenvalues as
+/// coordinates (signs chosen so that the first nonzero entry is positive; weights as strengths
+/// when `weighted`), as NetworkX's dense `spectral_layout`; rescaled. Two nodes or fewer are
+/// placed as NetworkX does (on a horizontal line).
+pub fn spectral_layout(
+    snapshot: &Snapshot,
+    weighted: bool,
+    scale: f64,
+    center: Point,
+) -> Result<NodeMap<Point>> {
+    let g = snapshot.frozen();
+    let n = g.n();
+    let nodes: Vec<usize> = (0..n).collect();
+    match n {
+        0 => return Ok(NodeMap::new()),
+        1 => return Ok(shifted(&g, &nodes, vec![(0.0, 0.0)], center)),
+        2 => {
+            let mut pos = vec![(0.0, 0.0), (1.0, 0.0)];
+            rescale(&mut pos, scale);
+            return Ok(shifted(&g, &nodes, pos, center));
+        }
+        _ => {}
+    }
+    let rows = weights(&g, weighted);
+    let mut lap = vec![0.0f64; n * n];
+    for (u, row) in rows.iter().enumerate() {
+        for &(v, w) in row {
+            lap[u * n + v] -= w;
+            lap[u * n + u] += w;
+        }
+    }
+    let (_, vecs) = symmetric_eigen(&lap, n);
+    let column = |c: usize| -> Vec<f64> {
+        let mut x: Vec<f64> = (0..n).map(|i| vecs[i * n + c]).collect();
+        if let Some(first) = x.iter().copied().find(|v| v.abs() > 1e-12)
+            && first < 0.0
+        {
+            x.iter_mut().for_each(|v| *v = -*v);
+        }
+        x
+    };
+    let (xs, ys) = (column(1), column(2));
+    let mut pos: Vec<Point> = xs.into_iter().zip(ys).collect();
+    rescale(&mut pos, scale);
+    Ok(shifted(&g, &nodes, pos, center))
+}
+
+/// Bipartite layout (NetworkX's `bipartite_layout`): `nodes` on one line (in the given order)
+/// and the rest on a parallel line (in ID order), each evenly spread, the lines `aspect_ratio`
+/// apart before rescaling; vertical lines, or horizontal ones with `horizontal`.
+pub fn bipartite_layout(
+    snapshot: &Snapshot,
+    nodes: &[&str],
+    horizontal: bool,
+    scale: f64,
+    center: Point,
+    aspect_ratio: f64,
+) -> Result<NodeMap<Point>> {
+    let g = snapshot.frozen();
+    let mut top: Vec<usize> = Vec::new();
+    let mut in_top = vec![false; g.n()];
+    for v in g.indexes(nodes)? {
+        if !in_top[v] {
+            in_top[v] = true;
+            top.push(v);
+        }
+    }
+    let bottom: Vec<usize> = (0..g.n()).filter(|&v| !in_top[v]).collect();
+    let (height, width) = (1.0, aspect_ratio);
+    let spaced = |k: usize, i: usize| {
+        if k <= 1 {
+            0.0
+        } else {
+            height * i as f64 / (k - 1) as f64
+        }
+    };
+    let mut pos: Vec<Point> = top
+        .iter()
+        .enumerate()
+        .map(|(i, _)| (0.0, spaced(top.len(), i)))
+        .collect();
+    pos.extend(
+        bottom
+            .iter()
+            .enumerate()
+            .map(|(i, _)| (width, spaced(bottom.len(), i))),
+    );
+    for p in pos.iter_mut() {
+        p.0 -= width / 2.0;
+        p.1 -= height / 2.0;
+    }
+    rescale(&mut pos, scale);
+    if horizontal {
+        pos.iter_mut().for_each(|p| *p = (p.1, p.0));
+    }
+    let order: Vec<usize> = top.into_iter().chain(bottom).collect();
+    Ok(shifted(&g, &order, pos, center))
+}
+
+/// Multipartite layout (NetworkX's `multipartite_layout` with a dict of layers): one line per
+/// layer, layers in ascending order of their key, nodes in the given order within a layer;
+/// only listed nodes are placed. `InvalidArgument` if a node is listed twice.
+pub fn multipartite_layout(
+    snapshot: &Snapshot,
+    layers: &[(i64, Vec<&str>)],
+    horizontal: bool,
+    scale: f64,
+    center: Point,
+) -> Result<NodeMap<Point>> {
+    let g = snapshot.frozen();
+    let mut sorted: Vec<&(i64, Vec<&str>)> = layers.iter().collect();
+    sorted.sort_by_key(|(key, _)| *key);
+    let mut placed = vec![false; g.n()];
+    let width = sorted.len() as f64;
+    let mut order = Vec::new();
+    let mut pos: Vec<Point> = Vec::new();
+    for (i, (_, members)) in sorted.iter().enumerate() {
+        let members = g.indexes(members)?;
+        let height = members.len() as f64;
+        for (j, &v) in members.iter().enumerate() {
+            if std::mem::replace(&mut placed[v], true) {
+                return Err(Error::InvalidArgument(format!(
+                    "node {:?} is in two layers",
+                    &*g.ids[v]
+                )));
+            }
+            order.push(v);
+            pos.push((
+                i as f64 - (width - 1.0) / 2.0,
+                j as f64 - (height - 1.0) / 2.0,
+            ));
+        }
+    }
+    rescale(&mut pos, scale);
+    if horizontal {
+        pos.iter_mut().for_each(|p| *p = (p.1, p.0));
+    }
+    Ok(shifted(&g, &order, pos, center))
+}
+
+/// Spiral layout (NetworkX's `spiral_layout`): node `i` (in ID order) at radius `i` and angle
+/// `resolution * i`, or, with `equidistant`, at unit spacing along an Archimedean spiral;
+/// rescaled.
+pub fn spiral_layout(
+    snapshot: &Snapshot,
+    scale: f64,
+    center: Point,
+    resolution: f64,
+    equidistant: bool,
+) -> Result<NodeMap<Point>> {
+    let g = snapshot.frozen();
+    let n = g.n();
+    let nodes: Vec<usize> = (0..n).collect();
+    if n == 0 {
+        return Ok(NodeMap::new());
+    }
+    if n == 1 {
+        return Ok(shifted(&g, &nodes, vec![(0.0, 0.0)], center));
+    }
+    let mut pos: Vec<Point> = Vec::with_capacity(n);
+    if equidistant {
+        let (chord, step) = (1.0, 0.5);
+        let mut theta = resolution;
+        theta += chord / (step * theta);
+        for _ in 0..n {
+            let r = step * theta;
+            theta += chord / r;
+            pos.push((theta.cos() * r, theta.sin() * r));
+        }
+    } else {
+        for i in 0..n {
+            let (r, a) = (i as f64, resolution * i as f64);
+            pos.push((r * a.cos(), r * a.sin()));
+        }
+    }
+    rescale(&mut pos, scale);
+    Ok(shifted(&g, &nodes, pos, center))
+}

@@ -597,5 +597,160 @@ class LeidenTests(OracleCase):
         self.assertEqual(alg.leiden_communities(gen.empty_graph(3)), [["0"], ["1"], ["2"]])
 
 
+def euler_ok(embedding: dict[str, list[str]]) -> bool:
+    """Checks a rotation system with Euler's formula, component by component (faces traced
+    with next(v -> w) = (w -> the neighbor of w counterclockwise from v))."""
+
+    def ccw(w: str, v: str) -> str:
+        order = embedding[w]
+        return order[order.index(v) - 1]
+
+    seen: set[str] = set()
+    for start in embedding:
+        if start in seen or not embedding[start]:
+            seen.add(start)
+            continue
+        comp = {start}
+        stack = [start]
+        while stack:
+            x = stack.pop()
+            for y in embedding[x]:
+                if y not in comp:
+                    comp.add(y)
+                    stack.append(y)
+        seen |= comp
+        half = [(v, w) for v in comp for w in embedding[v]]
+        marked: set[tuple[str, str]] = set()
+        faces = 0
+        for h in half:
+            if h in marked:
+                continue
+            faces += 1
+            v, w = h
+            while (v, w) not in marked:
+                marked.add((v, w))
+                v, w = w, ccw(w, v)
+        if len(comp) - len(half) // 2 + faces != 2:
+            return False
+    return True
+
+
+@needs_networkx
+class PlanarityTests(OracleCase):
+    def test_planarity_matches_networkx(self) -> None:
+        for seed in range(60):
+            n = 6 + seed % 7
+            s, g = random_pair(seed, n, n + seed % (2 * n), directed=seed % 5 == 0, loops=seed % 7 == 0)
+            planar, cert = alg.check_planarity(s)
+            want_planar, want_cert = nx.check_planarity(g)
+            self.assertEqual(planar, want_planar, seed)
+            self.assertEqual(alg.is_planar(s), want_planar)
+            if planar:
+                assert isinstance(cert, dict)
+                self.assertTrue(euler_ok(cert), seed)
+                self.assertEqual(cert, want_cert.get_data())
+            else:
+                self.assertIsNone(cert)
+
+    def test_kuratowski_subgraphs(self) -> None:
+        cases = [gen.complete_graph(5), gen.complete_bipartite_graph(3, 3), gen.petersen_graph()]
+        cases += [random_pair(seed, 10, 26, directed=False)[0] for seed in range(4)]
+        for s in cases:
+            if alg.is_planar(s):
+                continue
+            planar, edges = alg.check_planarity(s, counterexample=True)
+            self.assertFalse(planar)
+            assert isinstance(edges, list)
+            want = nx.algorithms.planarity.get_counterexample(nx_of(s))
+            self.assertEqual(sorted(edges), sorted(tuple(sorted(e)) for e in want.edges()))
+            sub = cg.from_edges(edges, directed=False)
+            self.assertFalse(alg.is_planar(sub))
+            for e in edges:
+                rest = cg.from_edges([x for x in edges if x != e], directed=False)
+                self.assertTrue(alg.is_planar(rest))
+
+    def test_known_graphs(self) -> None:
+        self.assertTrue(alg.is_planar(gen.complete_graph(4)))
+        self.assertFalse(alg.is_planar(gen.complete_graph(5)))
+        self.assertTrue(alg.is_planar(gen.grid_2d_graph(5, 6)))
+        self.assertTrue(alg.is_planar(gen.empty_graph(0)))
+        planar, embedding = alg.check_planarity(gen.wheel_graph(7))
+        self.assertTrue(planar)
+        assert isinstance(embedding, dict)
+        self.assertTrue(euler_ok(embedding))
+
+
+class LayoutTests(unittest.TestCase):
+    def test_closed_form_layouts(self) -> None:
+        s = gen.cycle_graph(6)
+        pos = alg.circular_layout(s, scale=2.0, center=(1.0, -1.0))
+        for i, v in enumerate(sorted(s.nodes())):
+            angle = 2 * math.pi * i / 6
+            self.assertAlmostEqual(pos[v][0], 1.0 + 2.0 * math.cos(angle), places=12)
+            self.assertAlmostEqual(pos[v][1], -1.0 + 2.0 * math.sin(angle), places=12)
+        self.assertEqual(alg.circular_layout(gen.empty_graph(1), center=(3.0, 4.0)), {"0": (3.0, 4.0)})
+        shells = alg.shell_layout(gen.star_graph(4), [["0"], ["1", "2", "3", "4"]])
+        self.assertEqual(shells["0"], (0.0, 0.0))
+        for v in "1234":
+            self.assertAlmostEqual(math.hypot(*shells[v]), 0.5, places=12)
+        rnd = alg.random_layout(s, seed=4)
+        self.assertEqual(rnd, alg.random_layout(s, seed=4))
+        self.assertTrue(all(0 <= x < 1 and 0 <= y < 1 for x, y in rnd.values()))
+        bip = alg.bipartite_layout(gen.complete_bipartite_graph(2, 3), ["0", "1"])
+        self.assertEqual(len({round(bip[v][0], 9) for v in ["0", "1"]}), 1)
+        self.assertEqual(len({round(bip[v][0], 9) for v in ["2", "3", "4"]}), 1)
+        self.assertLess(bip["0"][0], bip["2"][0])
+        horizontal = alg.bipartite_layout(gen.complete_bipartite_graph(2, 3), ["0", "1"], align="horizontal")
+        self.assertAlmostEqual(horizontal["0"][1], bip["0"][0])
+        multi = alg.multipartite_layout(gen.path_graph(5), {2: ["4"], 0: ["0", "1"], 1: ["2", "3"]})
+        self.assertLess(multi["0"][0], multi["2"][0])
+        self.assertLess(multi["2"][0], multi["4"][0])
+        self.assertAlmostEqual(max(abs(c) for p in multi.values() for c in p), 1.0)
+        spiral = alg.spiral_layout(gen.path_graph(5))
+        self.assertAlmostEqual(max(abs(c) for p in spiral.values() for c in p), 1.0)
+        self.assertEqual(len(alg.spiral_layout(gen.path_graph(9), equidistant=True)), 9)
+        with self.assertRaises(cg.InvalidValueError):
+            alg.bipartite_layout(gen.path_graph(3), ["0"], align="diagonal")  # type: ignore[arg-type]
+        with self.assertRaises(cg.InvalidValueError):
+            alg.multipartite_layout(gen.path_graph(3), {0: ["0"], 1: ["0"]})
+
+    def test_force_directed_layouts_separate_communities(self) -> None:
+        g = cg.Graph(directed=False)
+        for side in "ab":
+            g.add_nodes([f"{side}{i}" for i in range(6)])
+            g.add_edges([(f"{side}{i}", f"{side}{j}", 1) for i in range(6) for j in range(i + 1, 6)])
+        g.add_edge("a0", "b0", 1)
+        s = g.commit("two cliques")
+
+        def spread(pos: dict[str, tuple[float, float]], group: str) -> tuple[float, float]:
+            pts = [p for v, p in pos.items() if v.startswith(group)]
+            return (sum(x for x, _ in pts) / len(pts), sum(y for _, y in pts) / len(pts))
+
+        for pos in (alg.spring_layout(s, seed=1), alg.kamada_kawai_layout(s)):
+            self.assertEqual(set(pos), set(s.nodes()))
+            self.assertLessEqual(max(abs(c) for p in pos.values() for c in p), 1.0 + 1e-9)
+            ca, cb = spread(pos, "a"), spread(pos, "b")
+            between = math.dist(ca, cb)
+            within = max(math.dist(p, ca) for v, p in pos.items() if v.startswith("a"))
+            self.assertGreater(between, within)
+        # The spectral x axis is the Fiedler vector, which splits the two cliques.
+        spectral = alg.spectral_layout(s)
+        signs = {v: x > 0 for v, (x, _) in spectral.items()}
+        self.assertEqual(len({signs[f"a{i}"] for i in range(6)}), 1)
+        self.assertEqual(len({signs[f"b{i}"] for i in range(6)}), 1)
+        self.assertNotEqual(signs["a1"], signs["b1"])
+        self.assertEqual(alg.spring_layout(s, seed=1), alg.spring_layout(s, seed=1))
+
+    def test_kamada_kawai_reproduces_distances(self) -> None:
+        s = gen.path_graph(6)
+        pos = alg.kamada_kawai_layout(s, scale=5.0)
+        gaps = [math.dist(pos[str(i)], pos[str(i + 1)]) for i in range(5)]
+        self.assertLess(max(gaps) - min(gaps), 0.05 * max(gaps))
+        self.assertAlmostEqual(math.dist(pos["0"], pos["5"]), sum(gaps), delta=0.02 * sum(gaps))
+        spectral = alg.spectral_layout(gen.path_graph(7))
+        xs = [spectral[str(i)][0] for i in range(7)]
+        self.assertTrue(xs == sorted(xs) or xs == sorted(xs, reverse=True))
+
+
 if __name__ == "__main__":
     unittest.main()

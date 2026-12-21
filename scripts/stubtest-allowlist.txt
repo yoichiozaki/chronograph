@@ -16,3 +16,4 @@ chronograph._native.DegreeKind
 chronograph._native.ColoringStrategy
 chronograph._native.TreeDecomposition
 chronograph._native.TspMethod
+chronograph._native.Position
