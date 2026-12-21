@@ -15,6 +15,7 @@ import unittest
 import warnings
 from collections.abc import Callable
 from fractions import Fraction
+from types import MappingProxyType
 from typing import Any
 
 import chronograph as cg
@@ -995,6 +996,40 @@ class CommunityErrorTests(unittest.TestCase):
         self.assertTrue(math.isnan(alg.modularity(gen.empty_graph(2), [["0", "1"]])))
         with self.assertRaises(cg.GraphKindError):
             alg.is_isomorphic(gen.cycle_graph(3), gen.cycle_graph(3, directed=True))
+
+
+class MappingArgumentTests(unittest.TestCase):
+    def test_read_only_mappings_act_as_dicts(self) -> None:
+        # The stubs take any Mapping; a read-only proxy must give the dict's result.
+        s = cg.from_edges([("a", "b", 2), ("b", "c", 1), ("c", "d", 3), ("a", "d", 1)], directed=True)
+        values = {"a": 1.0, "b": 2.0, "c": 5.0, "d": 3.0}
+        labels = {"a": "x", "b": "y", "c": "x", "d": "y"}
+        coloring = {"a": 0, "b": 1, "c": 0, "d": 1}
+        layers = {0: ["a", "c"], 1: ["b"], 2: ["d"]}
+        demand = {"a": -2, "d": 2}
+        capacity = {("a", "b"): 1, ("a", "d"): 1, ("b", "c"): 1, ("c", "d"): 1}
+        calls: list[tuple[Callable[..., object], tuple[Any, ...]]] = [
+            (alg.numeric_assortativity_coefficient, (values,)),
+            (alg.attribute_assortativity_coefficient, (labels,)),
+            (alg.is_proper_coloring, (coloring,)),
+            (alg.is_proper_coloring, ({"a": 0, "b": 0},)),
+            (alg.multipartite_layout, (layers,)),
+            (alg.min_cost_flow, (demand,)),
+            (alg.min_cost_flow, (demand, capacity)),
+        ]
+        for f, args in calls:
+            want = f(s, *args)
+            got = f(s, *(MappingProxyType(a) for a in args))
+            self.assertEqual(repr(got), repr(want), f.__name__)
+        self.assertEqual(alg.min_cost_flow(s, MappingProxyType(demand), MappingProxyType(capacity))[0], 2 + 1 + 3 + 1)
+        not_mappings: list[Callable[..., object]] = [
+            alg.numeric_assortativity_coefficient,
+            alg.is_proper_coloring,
+            alg.multipartite_layout,
+        ]
+        for f in not_mappings:
+            with self.assertRaises(TypeError):
+                f(s, [("a", 1)])
 
 
 if __name__ == "__main__":

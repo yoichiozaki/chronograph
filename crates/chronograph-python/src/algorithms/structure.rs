@@ -8,6 +8,7 @@ use core::algorithms as alg;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyString};
 
+use super::advanced::mapping_pairs;
 use super::{Out, ToPy, ids, one_or_many, opt_id, pair_refs, pairs, refs, snapshot_result};
 use crate::{IntoPyResult, PySnapshot, check_id, extract_pair};
 
@@ -342,32 +343,32 @@ fn degree_assortativity_coefficient(
         .py()
 }
 
-/// Numeric assortativity of the node ``values`` (a dict from node to number).
+/// Numeric assortativity of the node ``values`` (a mapping from node to number).
 #[pyfunction]
 fn numeric_assortativity_coefficient(
     py: Python<'_>,
     snapshot: PyRef<'_, PySnapshot>,
-    values: &Bound<'_, PyDict>,
+    values: &Bound<'_, PyAny>,
 ) -> PyResult<f64> {
     let mut map: HashMap<String, f64> = HashMap::new();
-    for (k, v) in values.iter() {
+    for (k, v) in mapping_pairs(values, "values")? {
         map.insert(check_id(&k, "node")?, v.extract::<f64>()?);
     }
     let g = snapshot.inner.clone();
     Ok(py.detach(move || alg::numeric_assortativity_coefficient(&g, |id| map.get(id).copied())))
 }
 
-/// Attribute assortativity of the categorical node ``labels`` (a dict from node to any
+/// Attribute assortativity of the categorical node ``labels`` (a mapping from node to any
 /// hashable label).
 #[pyfunction]
 fn attribute_assortativity_coefficient(
     py: Python<'_>,
     snapshot: PyRef<'_, PySnapshot>,
-    labels: &Bound<'_, PyDict>,
+    labels: &Bound<'_, PyAny>,
 ) -> PyResult<f64> {
     let categories = PyDict::new(py);
     let mut map: HashMap<String, usize> = HashMap::new();
-    for (k, v) in labels.iter() {
+    for (k, v) in mapping_pairs(labels, "labels")? {
         let next = categories.len();
         let id = match categories.get_item(&v)? {
             Some(c) => c.extract::<usize>()?,
@@ -998,15 +999,15 @@ fn greedy_color<'py>(
         .to_py(py)
 }
 
-/// Whether ``coloring`` (a dict from node to color) is proper.
+/// Whether ``coloring`` (a mapping from node to color) is proper.
 #[pyfunction]
 fn is_proper_coloring(
     py: Python<'_>,
     snapshot: PyRef<'_, PySnapshot>,
-    coloring: &Bound<'_, PyDict>,
+    coloring: &Bound<'_, PyAny>,
 ) -> PyResult<bool> {
     let mut items: Vec<(String, usize)> = Vec::new();
-    for (k, v) in coloring.iter() {
+    for (k, v) in mapping_pairs(coloring, "coloring")? {
         items.push((check_id(&k, "node")?, v.extract::<usize>()?));
     }
     let g = snapshot.inner.clone();
@@ -1231,16 +1232,16 @@ plain!(
 fn min_cost_flow<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
-    demand: &Bound<'_, PyDict>,
-    capacity: Option<&Bound<'_, PyDict>>,
+    demand: &Bound<'_, PyAny>,
+    capacity: Option<&Bound<'_, PyAny>>,
 ) -> Out<'py> {
     let mut need: Vec<(String, i128)> = Vec::new();
-    for (k, v) in demand.iter() {
+    for (k, v) in mapping_pairs(demand, "demand")? {
         need.push((check_id(&k, "node")?, v.extract::<i128>()?));
     }
     let mut caps: HashMap<(String, String), u128> = HashMap::new();
     if let Some(c) = capacity {
-        for (k, v) in c.iter() {
+        for (k, v) in mapping_pairs(c, "capacity")? {
             caps.insert(extract_pair(&k)?, v.extract::<u128>()?);
         }
     }

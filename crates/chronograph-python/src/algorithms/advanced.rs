@@ -10,23 +10,34 @@ use pyo3::types::{PyDict, PyString};
 use super::{Out, ToPy, ids, one_or_many, refs};
 use crate::{IntoPyResult, PySnapshot, check_id};
 
-/// `(node, value)` pairs of a mapping keyed by node ID.
-fn mapping_items<'py>(
+/// `(key, value)` pairs of any mapping (a `dict` or an object with `items()`), in its order.
+pub(super) fn mapping_pairs<'py>(
     obj: &Bound<'py, PyAny>,
     what: &str,
-) -> PyResult<Vec<(String, Bound<'py, PyAny>)>> {
+) -> PyResult<Vec<(Bound<'py, PyAny>, Bound<'py, PyAny>)>> {
     let items = match obj.cast::<PyDict>() {
         Ok(d) => d.items().into_any(),
         Err(_) => obj
             .call_method0("items")
-            .map_err(|_| PyTypeError::new_err(format!("{what} must be a mapping of nodes")))?,
+            .map_err(|_| PyTypeError::new_err(format!("{what} must be a mapping")))?,
     };
     items
         .try_iter()?
         .map(|item| {
             let item = item?;
-            Ok((check_id(&item.get_item(0)?, what)?, item.get_item(1)?))
+            Ok((item.get_item(0)?, item.get_item(1)?))
         })
+        .collect()
+}
+
+/// `(node, value)` pairs of a mapping keyed by node ID.
+fn mapping_items<'py>(
+    obj: &Bound<'py, PyAny>,
+    what: &str,
+) -> PyResult<Vec<(String, Bound<'py, PyAny>)>> {
+    mapping_pairs(obj, what)?
+        .into_iter()
+        .map(|(k, v)| Ok((check_id(&k, what)?, v)))
         .collect()
 }
 
@@ -969,7 +980,7 @@ fn bipartite_layout<'py>(
     .to_py(py)
 }
 
-/// One line per layer of ``subset_key`` (``{layer: nodes}``).
+/// One line per layer of ``subset_key`` (a mapping ``{layer: nodes}``).
 #[pyfunction]
 #[pyo3(signature = (snapshot, subset_key, *, align = "vertical", scale = 1.0, center = None))]
 fn multipartite_layout<'py>(
@@ -983,11 +994,8 @@ fn multipartite_layout<'py>(
     let g = snapshot.inner.clone();
     let center = center.unwrap_or((0.0, 0.0));
     let horizontal = align_horizontal(align)?;
-    let dict = subset_key
-        .cast::<PyDict>()
-        .map_err(|_| PyTypeError::new_err("subset_key must be a dict {layer: nodes}"))?;
     let mut layers: Vec<(i64, Vec<String>)> = Vec::new();
-    for (key, members) in dict.iter() {
+    for (key, members) in mapping_pairs(subset_key, "subset_key")? {
         layers.push((key.extract::<i64>()?, ids(&members, "layer")?));
     }
     py.detach(move || {
