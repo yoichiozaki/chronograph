@@ -289,7 +289,9 @@ Removals cannot be undone in a union-find. The conservative policy rebuilds on a
 dynamic policy keeps the update incremental when it can prove the components are unchanged by the
 removals: every removed node must have been isolated, and for every removed edge a
 **bidirectional BFS** in the target version (expanding the smaller frontier, sharing one budget of
-`max(1024, (bound + m) / 4)` adjacency entries per update) must reconnect its endpoints.
+`max(1024, (bound + m) / 4)` adjacency entries per update; every entry examined is charged, also by
+searches that succeed, and a search stops at the first entry that meets the other side) must
+reconnect its endpoints.
 **Correctness:** if every removed edge's endpoints stay connected in the target, any old path can be
 rerouted around each removed edge, so every old component is still connected; inserted edges are
 then unioned as usual, and no target component can be larger than the old components merged by the

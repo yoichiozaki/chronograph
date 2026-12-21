@@ -26,7 +26,7 @@ use std::sync::Arc;
 
 use crate::diff::compose;
 use crate::error::{Error, Result};
-use crate::graph::{GraphState, SharingReport, Snapshot};
+use crate::graph::{Adj, GraphState, SharingReport, Snapshot};
 use crate::pvec::{CopyStats, PVec, Slot};
 use crate::sssp::{UpdateMode, UpdatePolicy, classify};
 use crate::symbols::{Handle, NO_HANDLE};
@@ -220,7 +220,8 @@ enum Reach {
 
 /// Whether `u` and `v` are connected in `state` (orientation ignored), growing the smaller of
 /// two BFS frontiers one level at a time. Every adjacency entry examined costs one unit of
-/// `budget`.
+/// `budget` and counts in `scanned`, successful or not; the search stops at the first entry
+/// that meets the other side, and as soon as the budget is spent.
 fn reconnects(
     state: &GraphState,
     directed: bool,
@@ -240,23 +241,21 @@ fn reconnects(
             return Reach::Disconnected;
         }
         let mut next = Vec::new();
-        let mut met = false;
         for x in std::mem::take(&mut frontier[side]) {
-            let cost = for_each_neighbor(state, directed, x, |y| {
-                if seen[1 - side].contains(&y) {
-                    met = true;
-                } else if seen[side].insert(y) {
-                    next.push(y);
+            let inc: &[Adj] = if directed { state.inc(x) } else { &[] };
+            for a in state.out(x).iter().chain(inc) {
+                if *budget == 0 {
+                    return Reach::OverBudget;
                 }
-            });
-            *scanned += cost;
-            if met {
-                return Reach::Connected;
+                *budget -= 1;
+                *scanned += 1;
+                if seen[1 - side].contains(&a.node) {
+                    return Reach::Connected;
+                }
+                if seen[side].insert(a.node) {
+                    next.push(a.node);
+                }
             }
-            if cost > *budget {
-                return Reach::OverBudget;
-            }
-            *budget -= cost;
         }
         frontier[side] = next;
     }

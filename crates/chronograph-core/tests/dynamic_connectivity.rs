@@ -240,3 +240,69 @@ fn random_version_trees_match_traversal_for_every_policy() {
     }
     assert!(incremental_removals > 50, "{incremental_removals}");
 }
+
+#[test]
+fn reconnection_searches_charge_every_entry_they_examine() {
+    // Removing every hub -> leaf arc of a reciprocal star: each search from the hub meets the
+    // leaf partway through the hub's 1,200 incoming arcs. Charged in full, successful searches
+    // exhaust the shared budget of max(1024, (bound + m) / 4) = 1,024 entries after a few
+    // removals and the index rebuilds, instead of scanning about 1,200² / 2 entries.
+    let leaves: Vec<String> = (0..1200).map(|i| format!("{i:04}")).collect();
+    let mut g = Graph::directed();
+    g.add_node("hub").unwrap();
+    g.add_nodes(&leaves).unwrap();
+    for leaf in &leaves {
+        g.add_edge("hub", leaf, 1).unwrap();
+        g.add_edge(leaf, "hub", 1).unwrap();
+    }
+    let star = g.commit("reciprocal star");
+    let index = Components::build_with(&star, opts(UpdatePolicy::Dynamic, true)).unwrap();
+    for leaf in &leaves {
+        g.remove_edge("hub", leaf).unwrap();
+    }
+    let target = g.commit("one direction");
+    let moved = index.at(&target).unwrap();
+    let fresh = Components::build_with(&target, opts(UpdatePolicy::Dynamic, true)).unwrap();
+    let stats = moved.stats();
+    assert_eq!(stats.mode, UpdateMode::Rebuild);
+    let reason = stats.reason.as_deref().unwrap_or("");
+    assert!(reason.contains("exceeded its budget"), "{reason}");
+    // The searches examined exactly the budget; the rebuild then read every entry once.
+    assert_eq!(stats.scanned_edges, 1024 + fresh.stats().scanned_edges);
+    assert_eq!(moved.components(), fresh.components());
+    // 400 triangles losing one edge each: every search succeeds after 3 entries (1 from one
+    // endpoint, then 2 from the third node), within the budget alone but not all together.
+    let mut g = Graph::undirected();
+    let mut triangles = Vec::new();
+    for i in 0..400 {
+        let (a, b, c) = (format!("a{i:03}"), format!("b{i:03}"), format!("c{i:03}"));
+        g.add_nodes([&a, &b, &c]).unwrap();
+        g.add_edges([(&*a, &*b, 1), (&*b, &*c, 1), (&*a, &*c, 1)])
+            .unwrap();
+        triangles.push((a, b));
+    }
+    let base = g.commit("triangles");
+    let index = Components::build_with(&base, opts(UpdatePolicy::Dynamic, false)).unwrap();
+    for (a, b) in &triangles[..300] {
+        g.remove_edge(a, b).unwrap();
+    }
+    let fits = g.commit("300 removals");
+    let kept = index.at(&fits).unwrap();
+    assert_eq!(kept.mode(), UpdateMode::Incremental);
+    assert_eq!(kept.stats().verified_removals, 300);
+    assert_eq!(kept.stats().scanned_edges, 900);
+    for (a, b) in &triangles[300..] {
+        g.remove_edge(a, b).unwrap();
+    }
+    let all = g.commit("400 removals");
+    let moved = index.at(&all).unwrap();
+    assert_eq!(moved.mode(), UpdateMode::Rebuild);
+    let reason = moved.stats().reason.as_deref().unwrap_or("");
+    assert!(reason.contains("exceeded its budget"), "{reason}");
+    let fresh = Components::build_with(&all, opts(UpdatePolicy::Dynamic, false)).unwrap();
+    assert_eq!(moved.components(), fresh.components());
+    assert_eq!(
+        moved.stats().scanned_edges,
+        1024 + fresh.stats().scanned_edges
+    );
+}
