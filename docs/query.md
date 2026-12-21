@@ -102,8 +102,10 @@ assert before is not None and cg.query(before, "MATCH (n:Port) RETURN n").value(
 | `toInteger`, `toFloat`, `toString`, `toLower`, `toUpper`, `trim` | conversions (`null` if impossible) |
 | `count(*)`, `count(x)`, `sum`, `avg`, `min`, `max`, `collect` | aggregates (`DISTINCT` allowed: `count(DISTINCT x)`), ignoring `null` |
 
-Function names are case-insensitive. A global aggregate over no rows returns one row
-(`count(*) = 0`, `sum = 0`, `avg`, `min`, `max = null`, `collect = []`).
+Function names are case-insensitive. `range(a, b, step)` lists `a`, `a + step`, ... as far as
+`b` inclusive (`step` defaults to 1 and must not be 0); it is empty when `b` lies behind `a` in
+the direction of `step` (`range(2, 1)` and `range(1, 2, -1)` are `[]`). A global aggregate over
+no rows returns one row (`count(*) = 0`, `sum = 0`, `avg`, `min`, `max = null`, `collect = []`).
 
 ## Results and errors
 

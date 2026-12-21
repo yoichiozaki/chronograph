@@ -392,6 +392,49 @@ fn integers_and_floats_compare_exactly_at_the_64_bit_limits() {
 }
 
 #[test]
+fn ranges_follow_the_direction_of_the_step() {
+    let snap = Graph::directed().commit("");
+    let ints = |xs: &[i64]| Value::from(xs.iter().map(|&x| Value::Int(x)).collect::<Vec<_>>());
+    let cases: [(&str, &[i64]); 16] = [
+        // The end lies behind the start: empty, whether the gap is below, equal to or above
+        // the step's magnitude.
+        ("range(1, 2, -2)", &[]),
+        ("range(2, 1, 2)", &[]),
+        ("range(2, 1)", &[]),
+        ("range(1, 2, -1)", &[]),
+        ("range(1, 3, -2)", &[]),
+        ("range(5, 1, 2)", &[]),
+        ("range(-1, -9223372036854775808)", &[]),
+        // Equal endpoints: a singleton in both directions.
+        ("range(1, 1)", &[1]),
+        ("range(1, 1, -3)", &[1]),
+        // Ordinary inclusive ranges.
+        ("range(1, 2, 5)", &[1]),
+        ("range(1, 4, 2)", &[1, 3]),
+        ("range(1, 5, 2)", &[1, 3, 5]),
+        ("range(5, 1, -2)", &[5, 3, 1]),
+        ("range(2, 1, -5)", &[2]),
+        ("range(-2, 2)", &[-2, -1, 0, 1, 2]),
+        (
+            "range(-9223372036854775808, 9223372036854775807, 9223372036854775807)",
+            &[i64::MIN, -1, i64::MAX - 1],
+        ),
+    ];
+    for (call, expected) in cases {
+        let r = run(&snap, &format!("RETURN {call}, size({call}), 1 IN {call}"));
+        assert_eq!(
+            r.rows,
+            [vec![
+                ints(expected),
+                Value::Int(expected.len() as i64),
+                Value::Bool(expected.contains(&1)),
+            ]],
+            "{call}"
+        );
+    }
+}
+
+#[test]
 fn labels_types_properties_ordering_and_paging() {
     let mut g = Graph::directed();
     g.add_node_with_attrs("tokyo", [("label", s("City")), ("pop", Value::Int(37))])

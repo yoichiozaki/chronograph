@@ -668,16 +668,21 @@ impl<'a> Cx<'a> {
             if step == 0 {
                 return Err(err("range() step must not be zero"));
             }
-            let count = if step > 0 {
-                (end as i128 - start as i128) / step as i128 + 1
+            // The distance to the end in the direction of the step.
+            let (gap, stride) = if step > 0 {
+                (end as i128 - start as i128, step as i128)
             } else {
-                (start as i128 - end as i128) / (-(step as i128)) + 1
+                (start as i128 - end as i128, -(step as i128))
             };
+            if gap < 0 {
+                return Ok(V::List(Vec::new()));
+            }
+            let count = gap / stride + 1;
             if count > 10_000_000 {
                 return Err(err("range() would produce more than 10,000,000 values"));
             }
             return Ok(V::List(
-                (0..count.max(0))
+                (0..count)
                     .map(|k| V::Int((start as i128 + k * step as i128) as i64))
                     .collect(),
             ));
