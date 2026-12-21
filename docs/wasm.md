@@ -73,7 +73,11 @@ exactly one key, that keep values exact where JSON or JavaScript cannot:
 
 The wrapper converts `$int` to `BigInt` and `$float` to numbers, and encodes `BigInt`,
 non-finite numbers and `-0` the same way. JavaScript has one number type, so integral numbers are
-sent as integers: wrap a value with `float(x)` to store an attribute as the float `x.0`.
+sent as integers: wrap a value with `float(x)` to store an attribute as the float `x.0`. An
+integral number outside the safe range is sent as `$int` with the exact integer it holds (never
+its shortest decimal form, which names a different integer); such numbers are often already
+rounded (`Number("9007199254740993")` is 2^53), so pass exact integers as `BigInt`. Float fields
+accept integers of any size and convert them to the nearest float.
 Integer literals stay integers and literals with a fraction or exponent are floats, so `3.0` is
 not a valid weight. Attribute values follow [the core rules](semantics.md#attributes): `null`
 only inside lists and maps, nesting at most 32 levels; integers are signed 64-bit.

@@ -10,7 +10,7 @@
 // Every operation of docs/wasm.md is available through `call(op, fields)`; the methods below
 // are shorthands. Integers outside Number.MAX_SAFE_INTEGER come back as BigInt and may be
 // passed as BigInt; NaN, infinities and -0 round-trip as numbers; integral numbers are sent as
-// integers unless wrapped with `float(x)`. Failures throw ChronographError.
+// the exact integers they hold unless wrapped with `float(x)`. Failures throw ChronographError.
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
@@ -56,15 +56,20 @@ export class Float64 {
 /** Shorthand for `new Float64(value)`. */
 export const float = (value) => new Float64(value);
 
-/** Converts a JavaScript value into the protocol's JSON form (BigInt, non-finite numbers, `-0`
- * and Float64 become tags; maps whose only key is a tag name are escaped). */
+/** Converts a JavaScript value into the protocol's JSON form (BigInt, integral numbers outside
+ * the safe range, non-finite numbers, `-0` and Float64 become tags; maps whose only key is a tag
+ * name are escaped). */
 export function encode(value) {
   switch (typeof value) {
     case "bigint":
       return { $int: value.toString() };
     case "number":
       // JSON.stringify would turn -0 into 0, an integer.
-      return Number.isFinite(value) && !Object.is(value, -0) ? value : { $float: floatTag(value) };
+      if (!Number.isFinite(value) || Object.is(value, -0)) return { $float: floatTag(value) };
+      // Beyond the safe range JSON.stringify writes the shortest decimal that reads back as the
+      // same double (1000000000000000128 becomes "1000000000000000100"), which is a different
+      // integer: send the exact integer the number holds instead.
+      return Number.isInteger(value) && !Number.isSafeInteger(value) ? { $int: BigInt(value).toString() } : value;
     case "string":
     case "boolean":
       return value;

@@ -299,8 +299,14 @@ pub(crate) fn read_int(j: &Json, what: &str) -> Result<i128, ApiError> {
     match j {
         Json::Int(i) => Ok(*i),
         Json::Obj(entries) => match tag(entries) {
-            Some(("$int", Json::Str(digits))) => parse_decimal(digits)
-                .ok_or_else(|| ApiError::request(format!("{what}: invalid $int {digits:?}"))),
+            Some(("$int", Json::Str(digits))) if is_decimal(digits) => {
+                digits.parse().map_err(|_| {
+                    ApiError::request(format!("{what}: integer {digits} is out of range"))
+                })
+            }
+            Some(("$int", Json::Str(digits))) => Err(ApiError::request(format!(
+                "{what}: invalid $int {digits:?}"
+            ))),
             _ => Err(ApiError::request(format!(
                 "{what} must be an integer, not an object"
             ))),
@@ -312,17 +318,17 @@ pub(crate) fn read_int(j: &Json, what: &str) -> Result<i128, ApiError> {
     }
 }
 
-/// A canonical decimal integer: optional `-`, no leading zeros, no `-0`.
-fn parse_decimal(s: &str) -> Option<i128> {
+/// Whether `s` is a canonical decimal integer: optional `-`, no leading zeros, no `-0`.
+fn is_decimal(s: &str) -> bool {
     let digits = s.strip_prefix('-').unwrap_or(s);
-    let canonical = !digits.is_empty()
+    !digits.is_empty()
         && digits.bytes().all(|b| b.is_ascii_digit())
         && (digits == "0" || !digits.starts_with('0'))
-        && s != "-0";
-    if canonical { s.parse().ok() } else { None }
+        && s != "-0"
 }
 
-/// Reads a float: any JSON number or the `$float` tag (integers convert to the nearest float).
+/// Reads a float: any JSON number or the `$float` tag (integers, including `$int` tags of any
+/// size, convert to the nearest float).
 pub(crate) fn read_float(j: &Json, what: &str) -> Result<f64, ApiError> {
     match j {
         Json::Float(x) => Ok(*x),
@@ -330,6 +336,15 @@ pub(crate) fn read_float(j: &Json, what: &str) -> Result<f64, ApiError> {
         Json::Obj(entries) => match tag(entries) {
             Some(("$float", Json::Str(s))) => parse_special_float(s)
                 .ok_or_else(|| ApiError::request(format!("{what}: invalid $float {s:?}"))),
+            // JavaScript sends integral numbers beyond 2^53 as their exact integers, which can
+            // exceed the i128 range of integer fields (1e300 is an integral double).
+            Some(("$int", Json::Str(digits))) if is_decimal(digits) => digits
+                .parse::<f64>()
+                .ok()
+                .filter(|x| x.is_finite())
+                .ok_or_else(|| {
+                    ApiError::request(format!("{what}: integer {digits} is out of range"))
+                }),
             Some(("$int", _)) => read_int(j, what).map(|i| i as f64),
             _ => Err(ApiError::request(format!(
                 "{what} must be a number, not an object"
@@ -785,6 +800,21 @@ mod tests {
         ] {
             assert!(read_float(&parse(bad).unwrap(), "x").is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn float_fields_accept_integers_of_any_size() {
+        // JavaScript sends the integral double 1e300 as the exact integer it holds.
+        let digits = format!("{:.0}", 1e300_f64);
+        let j = parse(&format!(r#"{{"$int":"{digits}"}}"#)).unwrap();
+        assert_eq!(read_float(&j, "x").unwrap(), 1e300);
+        let negative = parse(&format!(r#"{{"$int":"-{digits}"}}"#)).unwrap();
+        assert_eq!(read_float(&negative, "x").unwrap(), -1e300);
+        let e = read_int(&j, "w").unwrap_err();
+        assert!(e.message.contains("out of range"), "{}", e.message);
+        let huge = parse(&format!(r#"{{"$int":"1{}"}}"#, "0".repeat(400))).unwrap();
+        assert!(read_float(&huge, "x").is_err(), "beyond the float range");
+        assert!(read_float(&parse(r#"{"$int":"01"}"#).unwrap(), "x").is_err());
     }
 
     #[test]

@@ -82,6 +82,34 @@ check("exact 64-bit weights through BigInt", () => {
   );
 });
 
+check("integral numbers beyond the safe range are sent as the integers they hold", () => {
+  for (const sign of [1n, -1n]) {
+    const exact = sign * 1000000000000000128n;
+    const w = Number(exact);
+    assert.equal(BigInt(w), exact, "the number holds this integer exactly");
+    assert.deepEqual(encode(w), { $int: exact.toString() });
+    const s = cg.commit(base.snapshot, [{ op: "set_node_attr", id: "a", key: "num", value: { n: w, list: [w] } }]);
+    const num = cg.content(s.snapshot).nodes.find((n) => n.id === "a").attrs.num;
+    assert.equal(num.n, exact);
+    assert.equal(num.list[0], exact);
+  }
+  const s = cg.commit(base.snapshot, [{ op: "set_weight", u: "e", v: "f", weight: Number(1000000000000000128n) }]);
+  assert.equal(cg.content(s.snapshot).edges.find((e) => e.u === "e" && e.v === "f").weight, 1000000000000000128n);
+  assert.equal(encode(Number.MAX_SAFE_INTEGER), Number.MAX_SAFE_INTEGER);
+  assert.equal(encode(-Number.MAX_SAFE_INTEGER), -Number.MAX_SAFE_INTEGER);
+  assert.deepEqual(encode(2 ** 53), { $int: "9007199254740992" });
+  assert.deepEqual(encode(-0), { $float: "0x8000000000000000" });
+  assert.equal(encode(2.5), 2.5);
+  // float() keeps an integral value a float, and float fields accept integral numbers of any size.
+  const f = cg.commit(base.snapshot, [{ op: "set_node_attr", id: "a", key: "f", value: float(2 ** 60) }]);
+  const stored = cg.content(f.snapshot).nodes.find((n) => n.id === "a").attrs.f;
+  assert.equal(typeof stored, "number", "a float comes back as a number, an integer beyond 2^53 as a BigInt");
+  assert.equal(stored, 2 ** 60);
+  const layout = cg.run(base.snapshot, "circular_layout", { scale: 1e300 });
+  assert.ok(layout.every(([, [x, y]]) => Number.isFinite(x) && Number.isFinite(y) && Math.abs(x) <= 1e300));
+  assert.ok(layout.some(([, [x]]) => Math.abs(x) > 1e299));
+});
+
 check("attribute values round-trip (BigInt, NaN, -0, tag-like keys)", () => {
   const value = { big: -9223372036854775808n, nan: NaN, inf: -Infinity, zero: -0, esc: { $int: "x" }, list: [1, 2.5, null] };
   const s = cg.commit(base.snapshot, [{ op: "set_node_attr", id: "a", key: "v", value }]);
