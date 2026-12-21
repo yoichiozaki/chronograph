@@ -45,7 +45,12 @@ def _plain(value: Any, level: int = 0) -> Any:
     if kind is int or kind is str or kind is float or kind is bool:
         return value
     if kind.__module__ == "numpy" and hasattr(value, "tolist"):
-        return value.tolist()
+        converted = value.tolist()
+        # An object array holds arbitrary objects, NumPy scalars and arrays among them, which
+        # tolist() leaves as they are: convert them too (the level bounds self-containing ones).
+        if getattr(getattr(value, "dtype", None), "kind", None) == "O" and converted is not value:
+            return _plain(converted, level)
+        return converted
     if isinstance(value, (list, tuple, dict)) and level >= _MAX_DEPTH:
         raise InvalidValueError(f"invalid argument: attribute values may nest at most {_MAX_DEPTH} levels deep")
     if isinstance(value, (list, tuple)):

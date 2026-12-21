@@ -515,6 +515,27 @@ class NetworkXAttributes(unittest.TestCase):
         s = cg.from_networkx(g, attributes=True)
         self.assertEqual(s.node_attrs("a"), {"flag": True, "n": 3, "vec": [1.5, 2.5]})
         self.assertEqual(s.edges(data=True), [("a", "b", 2, {"f": 0.5})])
+        # Object arrays (common in tabular data) may hold NumPy scalars and arrays themselves.
+        mixed = np.array([np.int64(7), "x", np.array([np.int32(1), np.float64(0.5)], dtype=object)], dtype=object)
+        boxed = np.array(np.uint8(4), dtype=object)
+        h = nx.MultiDiGraph()
+        h.add_node("a", data=mixed, one=boxed)
+        h.add_edge("a", "b", data=[mixed], one=np.array([boxed, None], dtype=object))
+        t = cg.from_networkx(h, attributes=True)
+        self.assertEqual(t.node_attrs("a"), {"data": [7, "x", [1, 0.5]], "one": 4})
+        self.assertEqual(t.parallel_edge("a", "b", "0"), (1, {"data": [[7, "x", [1, 0.5]]], "one": [4, None]}))
+        data = t.node_attrs("a")["data"]
+        assert isinstance(data, list)
+        self.assertEqual([type(x) for x in [*data, t.node_attrs("a")["one"]]], [int, str, list, int])
+        unsupported = nx.Graph()
+        unsupported.add_node("a", data=np.array([np.int64(1), {1, 2}], dtype=object))
+        with self.assertRaises(TypeError):
+            cg.from_networkx(unsupported, attributes=True)
+        cyclic = np.empty(1, dtype=object)
+        cyclic[0] = cyclic
+        unsupported.nodes["a"]["data"] = cyclic
+        with self.assertRaises(cg.InvalidValueError):
+            cg.from_networkx(unsupported, attributes=True)
 
     def test_invalid_attributes_are_rejected(self) -> None:
         g = nx.Graph()
