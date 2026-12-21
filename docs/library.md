@@ -35,11 +35,15 @@ assert width >= alg.clique_number(club) - 1
   methods take a `seed` (default 0) and return the same result on every platform — but not the
   result NetworkX draws for the same seed.
 - **Weights** are the nonnegative integer edge weights. Functions built on path lengths
-  (distances, closeness, betweenness, shortest paths, Steiner trees, TSP, Kamada–Kawai) use them
-  as costs by default (`weighted=True`; `False` counts hops). Functions that use weights as
-  strengths (eigenvector, Katz, HITS, clustering, modularity and communities, cuts, spectra,
-  walks, classification) default to `weighted=False`. Flows always use them as capacities.
-  Distances are exact integers. The functions under
+  (distances, closeness, betweenness, shortest paths, TSP, Kamada–Kawai) use them as costs by
+  default (`weighted=True`; `False` counts hops); `steiner_tree` has no `weighted` option and
+  always uses them as costs. Functions that use weights as strengths (eigenvector, Katz, HITS,
+  clustering, modularity and communities, cut measures, spectra, walks, classification) default
+  to `weighted=False`, except `stoer_wagner` (`weighted=True`; `False` counts edges);
+  `edge_connectivity` and `minimum_edge_cut` always count edges. The maximum-flow functions
+  (`maximum_flow`, `minimum_cut`, their `_value` forms and `gomory_hu_tree`) use weights as
+  capacities, while `min_cost_flow` uses them as unit costs and takes capacities from its
+  `capacity` mapping (unbounded by default). Distances are exact integers. The functions under
   [fractional and negative costs](#fractional-and-negative-costs) read real-valued costs from an
   edge attribute instead.
 - **Degrees** count edge ends: an undirected self-loop adds 2; a directed degree is in-degree
@@ -61,8 +65,11 @@ assert width >= alg.clique_number(club) - 1
   undefined. Exact exponential algorithms refuse inputs beyond their documented size limit with
   `InvalidValueError` instead of running for hours.
 - **Versions.** Every function computes on one snapshot. To follow versions, use the incremental
-  indexes: `sssp`, `connectivity`, `strong_components`, `triangles`, `core_numbers`, `max_flow`,
-  and for the library's PageRank and any node-local measure `pagerank_index` and `local_index`
+  indexes: `sssp`, `connectivity`, `strong_components`, `triangles`, `core_numbers`, `max_flow`
+  and, for any node-local measure, `local_index`, whose values always equal a fresh computation.
+  `pagerank_index` follows the scores of the batch `chronograph.pagerank` (uniform teleport,
+  dangling nodes spread evenly, weights ignored) approximately: by residual push, within an L1
+  distance of `tolerance` from the exact scores, reported as `error_bound`
   ([semantics](semantics.md#incremental-pagerank-and-local-measures)).
 - **Cost.** The first call on a snapshot builds a compressed adjacency view in ID order
   (`O(n log n + m)` time, about `24(n + m)` bytes), cached in the snapshot and freed with it
@@ -238,7 +245,7 @@ assert morning.edge_attr("HND", "ITM", "time") == [480]
 | `lowest_common_ancestor`, `all_pairs_lowest_common_ancestor` | Ancestor sets | `O(n + m)` per pair |
 | `is_d_separator`, `is_minimal_d_separator`, `find_minimal_d_separator` | Moralized ancestral graph | `O(n + m)` |
 | `markov_blanket` | Parents, children and the children's other parents | `O(Σ d(child))` |
-| `dominator_tree` | Cooper–Harvey–Kennedy (versioned API) | `O(n m)` worst case |
+| `dominator_tree` | Lengauer–Tarjan with path compression, iterative (versioned API) | `O(m log n)` |
 
 ## Cycles, paths and tours
 
@@ -298,9 +305,9 @@ assert morning.edge_attr("HND", "ITM", "time") == [480]
 
 | Function | Method | Cost |
 |---|---|---|
-| `maximum_flow`, `maximum_flow_value`, `minimum_cut`, `minimum_cut_value` | Dinic (iterative), exact integer capacities | `O(n^2 m)` |
-| `stoer_wagner`, `gomory_hu_tree` | Stoer–Wagner global minimum cut; Gusfield's cut tree (with the swap step) | `O(n m + n^2 log n)`; `n - 1` flows |
-| `min_cost_flow` | Successive shortest paths with potentials | `O(F · m log n)` |
+| `maximum_flow`, `maximum_flow_value`, `minimum_cut`, `minimum_cut_value` | Dinic (iterative); the weights are the exact integer capacities | `O(n^2 m)` |
+| `stoer_wagner`, `gomory_hu_tree` | Stoer–Wagner global minimum cut (`weighted=True` by default); Gusfield's cut tree on the weights as capacities (with the swap step) | `O(n m + n^2 log n)`; `n - 1` flows |
+| `min_cost_flow` | Successive shortest paths with potentials; the weights are unit costs, capacities come from the `capacity` mapping (default unbounded) | `O(F · m log n)` |
 | `cut_size`, `volume`, `normalized_cut_size`, `conductance`, `edge_expansion`, `mixing_expansion`, `node_expansion`, `boundary_expansion`, `edge_boundary`, `node_boundary` | Cut measures | `O(n + m)` |
 
 ## Communities
@@ -449,6 +456,11 @@ walks = alg.random_walks(net, 5, walks_per_node=2, seed=3)
 assert all(net.has_edge(x, y) for walk in walks for x, y in zip(walk, walk[1:]))
 labels = alg.harmonic_function(gen.barbell_graph(4, 0), {"0": "left", "7": "right"})
 assert labels["1"] == "left" and labels["6"] == "right"
+# Maximum flows read the weights as capacities, min_cost_flow as unit costs.
+supply = cg.from_edges([("s", "a", 1), ("a", "t", 1), ("s", "t", 5)], directed=True)
+assert alg.maximum_flow_value(supply, "s", "t") == 6
+cost, flow = alg.min_cost_flow(supply, {"s": -2, "t": 2}, {("s", "a"): 1, ("a", "t"): 1})
+assert cost == 7 and flow == [("a", "t", 1), ("s", "a", 1), ("s", "t", 1)]
 ```
 
 ## Deliberate differences from NetworkX

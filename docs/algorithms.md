@@ -155,8 +155,10 @@ the remaining input before allocation, and builds the graph through the bulk `ad
   every score, is the same for the same content; each iteration is `O(n + m)`. CDLP counts the
   labels of all neighbors (both arc directions on directed graphs) in a sorted buffer per node and
   takes the most frequent, smallest label on ties: `O(n + m log d)` per iteration. Both are batch
-  computations over one snapshot; no incremental PageRank is offered because the known dynamic
-  algorithms are approximate (see [research](research.md)).
+  computations over one snapshot. `pagerank_index` follows the same PageRank across versions
+  approximately, by signed residual push: the L1 distance from the exact scores stays within its
+  `tolerance`, reported as `error_bound` (see
+  [semantics](semantics.md#incremental-pagerank-and-local-measures)).
 
 ## Dijkstra (builds)
 
