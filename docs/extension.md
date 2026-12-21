@@ -78,7 +78,14 @@ built-in indexes under `UpdatePolicy::Dynamic`).
 ## Example crate
 
 [`crates/chronograph-ext-example`](../crates/chronograph-ext-example) depends only on the public
-API and implements `SelfLoopCount` and `OutDegreeHistogram`. Its tests run both on two branches
-and on deletions against fresh builds, check that a failing user algorithm leaves everything
-intact, and that an explicit rebuild request is honored. `scripts/verify.py --profile dist` also
-compiles a separate Cargo project outside the workspace against `chronograph-core`.
+API and implements `SelfLoopCount` and `OutDegreeHistogram`. Both keep branching cheap: an update
+costs time and memory in proportion to the change, never to the graph. The histogram stores only
+`degree -> count` (no per-node map): `advance` collects the net degree change of each node the
+delta touches, reads those nodes' new degrees from `target` and moves them between buckets, and a
+version whose net changes leave every degree as it was (an empty or reweight-only commit) shares
+its parent's histogram allocation. Its tests run both on two branches and on deletions against
+fresh builds and an independent count from the edge list, check that retained empty,
+reweight-only, one-edge and node-removal siblings of a 20,000-node base stay correct without
+copying, check that a failing user algorithm leaves everything intact, and that an explicit
+rebuild request is honored. `scripts/verify.py --profile dist` also compiles a separate Cargo
+project outside the workspace against `chronograph-core`.
