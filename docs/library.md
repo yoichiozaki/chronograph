@@ -213,7 +213,7 @@ assert morning.edge_attr("HND", "ITM", "time") == [480]
 |---|---|---|
 | `degree_centrality`, `in_degree_centrality`, `out_degree_centrality` | Degree / `(n - 1)` | `O(n)` |
 | `closeness_centrality`, `harmonic_centrality` | Wasserman–Faust closeness (incoming distances, as NetworkX), harmonic sums | `O(n (m + n log n))` |
-| `betweenness_centrality`, `edge_betweenness_centrality`, `betweenness_centrality_subset` | Brandes, sources in parallel; `k` + `seed` samples sources (Brandes–Pich) with NetworkX 3.5+ rescaling | `O(n m + n^2 log n)` |
+| `betweenness_centrality`, `edge_betweenness_centrality`, `betweenness_centrality_subset` | Brandes, sources in parallel; `k` + `seed` samples sources (Brandes–Pich) with NetworkX 3.5+ rescaling. Every equal-cost path counts, including those along zero-weight edges between equally distant nodes; only inside a cycle of such edges (every zero-weight undirected edge is one), where counting simple paths is #P-hard, an edge counts just from the endpoint the search settles first | `O(n m + n^2 log n)` |
 | `eigenvector_centrality`, `katz_centrality`, `hits` | Power iteration as NetworkX's pure-Python versions; `ConvergenceError` past `max_iter` | `O(iterations · m)` |
 | `pagerank` | LDBC Graphalytics PageRank (returns `PageRankResult`) | `O(iterations · m)` |
 | `personalized_pagerank` | NetworkX's `pagerank` (personalization, `nstart`, dangling vectors, weights), same iteration order | `O(iterations · m)` |
