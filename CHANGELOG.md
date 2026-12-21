@@ -171,6 +171,25 @@ lists the remaining limits and their reasons.
   `create` rejects unknown options (#41); `release` checks every handle before releasing any
   (#43); every operation that returns a snapshot accepts `"digest": false` to skip the content
   digest (#53).
+- Queries follow openCypher more closely: `IN`, `STARTS WITH`, `ENDS WITH`, `CONTAINS` and
+  `IS NULL` bind tighter than comparisons (#47); duplicate `RETURN` column names are an error
+  (#59); inequalities with NaN are false and list inequalities propagate null (#116, #117);
+  `count(DISTINCT *)` is a syntax error, and unknown functions, misplaced `*` or `DISTINCT` and
+  wrong argument counts are rejected before anything is matched (#163); a `\u` escape needs
+  exactly four hexadecimal digits (#164). Without `ORDER BY`, `DISTINCT` or
+  aggregation, a `LIMIT`ed query stops once its page is complete and evaluates `RETURN` only for
+  the rows it returns, so an error in a row beyond the page is no longer raised (#187).
+- Rust: `PageRankStats` reports the rebuild `reason` and is no longer `Copy` (#38);
+  `RepositoryServer::drain` (Python `RepositoryServer.drain()`) waits for the requests in
+  progress (#134).
+- Python: `to_networkx` of a multigraph adds parallel edges as `(u, v, key, data)` records, so
+  attributes named like `add_edge` arguments survive (#19); timestamps, `k` and `radius` out of
+  range raise `LimitExceededError` (#173); the stubs mark classes that cannot be constructed
+  directly (#62).
+- Library: `min_cost_flow` rejects different capacities for the two directions of an undirected
+  edge (#227); `normalized_cut_size` rejects a zero volume (#79); Tutte and chromatic polynomial
+  coefficients that do not fit 128 bits raise `LimitExceededError` instead of wrapping (#140,
+  #225).
 
 ### Fixed
 
@@ -212,6 +231,81 @@ that fails without it.
   are as accurate as the others (#88); `gpu_bench` rejects impossible sizes (#89) and fails when a
   timed run disagrees with the CPU (#90); without an adapter the GPU tests report themselves as
   ignored instead of passed (#87).
+- **Incremental indexes.** PageRankIndex: the uniform component is derived from the mass identity
+  and the error certificate covers it and the rounding error, so deleting a self-loop no longer
+  certifies a wrong score (#26); self-loops are pushed in closed form with guards for damping
+  near 1 (#37); work is ordered by ID, so scores do not depend on update history (#27); rebuilds
+  report their reason and the attempted work (#38, #137); `touched_nodes` counts each node once
+  (#39). LocalIndex stops when the frontier is empty, whatever the radius (#25). Shortest-path
+  witnesses no longer depend on interning order (#72). Work accounting and bounds: triangle builds
+  intersect forward lists only (#73), the strong-components rebuild rule compares with live nodes
+  (#74), reconnection searches and removed-node checks charge everything they scan (#75, #181),
+  budgets count only examined entries (#180), blocking-flow searches count their scans (#138),
+  copied blocks include new nodes (#136), flow repairs cancel all affected pairs before balancing
+  (#95), cut sides and core levels are persistent and shared between versions (#96, #204). The
+  property campaign also advances every index after successful merges (#203). Documentation: no
+  claim that a warm start beats a fresh solve (#94), the exact fallback rules (#179), triangle
+  query costs (#202) and the performance findings, scoped to the stored measurements (#182).
+- **Algorithm library (part A).** Exact or overflow-checked arithmetic where results were silently
+  wrong: Bellman–Ford, Johnson and Dijkstra on real costs (#21, #22, #24), temporal arrivals
+  (#36), betweenness path counts (#48), Katz normalization (#49), assortativity (#51), personalized
+  PageRank (#67), node2vec biases (#65), sweep cuts (#66), minimum-cost flow (#91), spanning-tree
+  counts (#128), chromatic and Tutte polynomials (#140, #225). Ties and correctness: Voronoi cells
+  and k shortest paths break ties by ID (#13, #14), Kruskal treats `-0.0` as `0.0` (#35), Brandes
+  counts zero-weight paths (#50), cut sizes count each edge once (#77), maximal independent sets
+  exclude self-loops (#104), reported cycles use real arcs (#110), directed 2-opt starts at three
+  nodes (#127), the assignment solver terminates (#139). Panics and hangs: walk buffers are checked
+  (#64), approximate personalized PageRank rejects `1 − α == 1` and bounds its pushes (#63), Python
+  dictionaries are snapshotted before conversion (#78). Validation: eccentricity of one node (#23),
+  empty graphs (#93, #251), Steiner methods (#249), capacities (#227), zero volumes (#79),
+  Christofides distances (#218), size guards before allocation (#126). Removed quadratic work in
+  temporal settling (#34), assortativity (#52), d-separation (#111), simple paths (#226), lowest
+  common ancestors (#252) and Mehlhorn's Steiner trees (#253).
+- **Repositories, replication and queries.** Repositories sync directories on POSIX and report
+  failures (#80), keep one lineage per history (#81), resolve relative paths once (#82), write
+  nothing for an untouched transaction (#97), use the lock timeout while cloning (#101), remove
+  empty ref directories (#102), never delete another writer's temporary file (#103), report a
+  decreasing stored timestamp as corrupt data (#155) and release the interpreter while checking
+  membership (#156). Replication retries replies cut off inside a line (#129) and reports
+  malformed replies as I/O errors (#132); the command-line server drains requests on Ctrl+C
+  (#134). Queries: exact comparisons at the 64-bit limits (#45), empty `range()` for a step away
+  from the end (#46), 64-bit `SKIP`, `LIMIT` and hop bounds on every target (#57), neighbors in
+  ID order for undirected patterns (#58), aggregates that read only grouping keys (#60), exact
+  integer `sum` and `avg` (#118), missing parameters reported even when nothing matches (#119),
+  implicit column names without comments (#162), linear variable-length trails (#186) and one
+  search for all `MATCH` clauses (#187). Documentation: SECURITY.md for 0.4 (#135), which loads
+  read the disk (#154), protocol error kinds and limits (#157), query integers and conversions
+  (#188), replication batches (#189).
+- **Python bindings and packaging.** `from_edges` keeps false-valued attribute mappings (#31),
+  reports duplicates the same way across chunks (#146), streams its input and copies attributes
+  (#198); interop compares `str`-subclass IDs by value (#201), stops at the nesting limit (#32),
+  rejects non-string keys after skipping `None` values (#33), converts NumPy scalars inside object
+  arrays and with `weight=None` (#121, #206) and exports multigraph attributes named like
+  `add_edge` arguments (#19). Diff pickles keep NaN payloads (#200) and diff operations run without
+  the interpreter (#143). LocalIndex copies itself (#18), is traversed by the garbage collector
+  (#20), checks its function (#120) and the nesting of its results (#122). Errors keep the
+  documented hierarchy for huge negative weights (#54), batch order (#56), invalid UTF-8
+  membership checks (#205), out-of-range sizes and timestamps (#173) and edge-attribute keys
+  (#207); `from_bytes` accepts any bytes-like object (#55). Stubs and typing: `parallel_edges`
+  overloads (#61), non-constructible classes (#62), `from_networkx` node-ID callbacks (#199),
+  `get_type_hints(Conflict)` (#208). Tests and packaging: the interpreter-release probe cannot hang
+  (#144), the NumPy path is tested on one interpreter (#145), evidence fingerprints include the
+  shipped metadata (#171). Resilience Lab: the reported sample counts (#98), lanes crossing a
+  typhoon band (#99), replayed outages (#100), zero counts (#123) and the held-out results and
+  recomputation in its documentation (#169). Documentation: keyword names, content equality and
+  diff costs (#170), the fresh-build equality promise (#172), serialized `Graph` calls (#209).
+- **Benchmarks, verification and CI.** Reports refuse missing verification, mismatched plans,
+  failed repetitions, zero measured repetitions, NaN scores, infeasible results and failed child
+  processes (#210, #214, #223, #231, #234, #243, #244); the memory pilot estimates the requested
+  sibling count (#211), graphs have the declared edge counts (#212), scenarios the declared edits
+  (#213), retained bytes exclude harness records (#220), the process peak covers every cohort
+  (#221), materialization does the same work for every method (#222), Python results are freed at
+  their drop phase (#224). `scripts/verify.py` reports steps without executed tests or expected
+  counts as INCOMPLETE (#230), inventories and audits all three workspaces (#232) and accepts only
+  known permissive licenses (#233); CI builds the free-threaded 3.14 and Linux arm64 wheels it
+  promised (#167). Documentation: the FAQ for 0.4 (#165), content-based deduplication and
+  reachability-aware what-if ranking in the recipes (#246, #247), the WebAssembly smoke test
+  (#254); the extension example keeps one shared histogram (#166).
 
 ## 0.3.0 — unreleased
 
@@ -286,7 +380,7 @@ for the sources and for what was deferred or rejected.
 - `scripts/bench_library.py`: 22 algorithm-library functions against NetworkX on the same graphs,
   results verified before timing, default and single-thread runs. Run `library-standard-20261221`
   ([docs/performance.md](docs/performance.md#algorithm-library-against-networkx-03)): 3.1–152×
-  faster than NetworkX 3.7 on graphs of 1,000–20,000 nodes.
+  faster than NetworkX 3.7 on graphs of 200–20,000 nodes.
 - Verification: oracles for every new feature (definitions on map models, Edmonds–Karp,
   NetworkX), invariant tests of the SCC labels, the k-order and flow feasibility after every step
   of random histories, the property campaign extended to the new indexes, 19 mutation controls

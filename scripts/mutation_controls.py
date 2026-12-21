@@ -240,8 +240,8 @@ MUTATIONS = [
     Mutation(
         "contacts of one instant are scanned once (no same-instant chains)",
         TEMPORAL,
-        "    while pass()? && instantaneous {}",
-        "    let _ = pass()? && instantaneous;",
+        "    while let Some(Reverse((pass, k))) = heap.pop() {",
+        "    while let Some(Reverse((pass, k))) = heap.pop().filter(|_| false) {",
         "instantaneous_contacts_chain_at_one_instant",
     ),
     Mutation(
@@ -275,7 +275,7 @@ MUTATIONS = [
     Mutation(
         "a query binds the same edge twice in one MATCH",
         QUERY,
-        "                        if self.used.contains(&(tail, head))\n"
+        "                        if self.used[c].contains(&(tail, head))\n"
         "                            || !self.edge_fits(rel, tail, head, row)?",
         "                        if false\n                            || !self.edge_fits(rel, tail, head, row)?",
         "query_relationships_are_used_once",
@@ -283,8 +283,8 @@ MUTATIONS = [
     Mutation(
         "variable-length patterns stop at their minimum length",
         QUERY,
-        "            if max.is_none_or(|m| path.len() < m) {",
-        "            if max.is_none_or(|m| path.len() < m) && path.len() < min {",
+        "            if max.is_none_or(|m| len < m) {",
+        "            if max.is_none_or(|m| len < m) && len < min {",
         "query_variable_length_reaches_the_maximum",
     ),
     Mutation(

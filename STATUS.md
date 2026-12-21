@@ -365,7 +365,7 @@ user-level windows-gnu toolchain, which has no profiler runtime; line coverage t
   than a rebuild (issue #5; measured and documented).
 - One directed version needs 1.9–2.0× the live heap of adjacency arrays, ingestion is 8–12× slower
   (16–17× at 1M nodes) and a fresh Dijkstra about 1.5× slower; the persistent structure pays off from
-  the first retained branch and after 5–11 what-if scenarios.
+  the first retained branch and after 5–11 what-if scenarios. (*stale*: review issue #182 found that the stored measurements do not show where the memory premium is recovered; finding 4 of docs/performance.md now says so)
 - All benchmark numbers come from one Windows workstation with the gnu toolchain (issue #7).
 - Free-threaded builds: calls on one `Graph` are serialized by a lock (no parallel speedup on a single
   workspace; snapshots and indexes are immutable and shared freely). The `cp315-abi3.abi3t` wheel needs
