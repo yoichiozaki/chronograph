@@ -762,6 +762,8 @@ serialization never stores it.
 - A snapshot keeps its graph state (shared with other versions), the chain of commit deltas and
   messages back to the root, and the lineage symbol table alive — but not the materialized graphs of
   its ancestors.
+- A version's own storage follows its live nodes, edges and attributes: removing them frees the
+  storage pages they leave empty, which earlier versions keep only while they are alive.
 - An index keeps its snapshot. A workspace keeps its parent version's metadata.
 - IDs introduced by dropped branches stay in the lineage symbol table until every object of the
   lineage is gone. A failed edit interns no ID.

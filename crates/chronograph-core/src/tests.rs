@@ -708,6 +708,37 @@ fn versions_hold_no_more_nodes_than_a_snapshot_stores() {
 }
 
 #[test]
+fn removed_nodes_leave_no_vacant_trie_leaves() {
+    let ids: Vec<String> = (0..1024).map(|i| format!("n{i:04}")).collect();
+    let mut g = Graph::directed();
+    g.add_nodes(&ids).unwrap();
+    g.set_node_attrs(ids.iter().map(|n| (n.as_str(), "k", Value::Int(1))))
+        .unwrap();
+    let base = g.commit("full");
+    let leaves = |s: &Snapshot| s.storage_sharing(s).leaves;
+    assert_eq!(leaves(&base), 32);
+    let mut half = base.branch();
+    half.remove_nodes(&ids[..512]).unwrap();
+    let half = half.commit("half");
+    let mut none = base.branch();
+    none.remove_nodes(&ids).unwrap();
+    let none = none.commit("none");
+    assert_eq!((leaves(&half), leaves(&none)), (16, 0));
+    assert_eq!(none.state().nodes.node_count(), 1);
+    assert_eq!(none.state().node_attrs.node_count(), 1);
+    assert_eq!(none.to_bytes(), Graph::directed().commit("none").to_bytes());
+    // The original and the partly retained sibling are intact.
+    assert_eq!(
+        (leaves(&base), base.node_count(), half.node_count()),
+        (32, 1024, 512)
+    );
+    assert_eq!(half.node_attr(&ids[600], "k").unwrap(), Some(Value::Int(1)));
+    // Rebuilding the full version from the empty one restores its storage.
+    let back = none.parent().unwrap();
+    assert_eq!((leaves(&back), back.to_bytes()), (32, base.to_bytes()));
+}
+
+#[test]
 fn node_batches_report_the_first_invalid_id_in_input_order() {
     let mut g = Graph::directed();
     g.add_node("x").unwrap();
