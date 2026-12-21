@@ -3,7 +3,7 @@
 
 use chronograph_core::Snapshot;
 use chronograph_core::algorithms::generators::{
-    gnp_random_graph, planted_partition_graph, stochastic_block_model,
+    gnp_random_graph, planted_partition_graph, random_geometric_graph, stochastic_block_model,
 };
 
 fn no_self_loops(s: &Snapshot) -> bool {
@@ -60,4 +60,20 @@ fn small_probabilities_keep_the_expected_density() {
     // 2 * 4950 * 2e-3 + 10000 * 1e-3 = 29.8 edges per graph.
     let mean = total as f64 / 50.0;
     assert!((mean - 29.8).abs() < 0.2 * 29.8, "mean {mean}");
+}
+
+/// Two points 0.418 apart (seed 9) must be joined at radius 0.45: cells of width 1/3 put them
+/// two cells apart, outside the searched neighborhood.
+#[test]
+fn geometric_graphs_join_points_two_narrow_cells_apart() {
+    let s = random_geometric_graph(2, 0.45, 9).unwrap();
+    assert_eq!(s.edge_count(), 1);
+    for radius in [0.3, 0.4, 0.45] {
+        let mut last = 0;
+        for n in [50, 100, 200] {
+            let s = random_geometric_graph(n, radius, 1).unwrap();
+            assert!(s.edge_count() >= last);
+            last = s.edge_count();
+        }
+    }
 }

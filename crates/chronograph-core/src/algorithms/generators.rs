@@ -755,8 +755,8 @@ pub fn planted_partition_graph(
 }
 
 /// Random geometric graph: `n` uniform points in the unit square, an edge between points at
-/// Euclidean distance at most `radius` (found through a grid of `radius`-sized cells, expected
-/// `O(n + m)`).
+/// Euclidean distance at most `radius` (found through a grid of cells at least `radius` wide,
+/// expected `O(n + m)`).
 pub fn random_geometric_graph(n: usize, radius: f64, seed: u64) -> Result<Snapshot> {
     if radius.is_nan() || radius < 0.0 {
         return Err(Error::InvalidArgument(format!(
@@ -765,10 +765,21 @@ pub fn random_geometric_graph(n: usize, radius: f64, seed: u64) -> Result<Snapsh
     }
     let mut rng = Rng::new(seed);
     let pos: Vec<(f64, f64)> = (0..n).map(|_| (rng.unit(), rng.unit())).collect();
+    build(
+        false,
+        n,
+        geometric_pairs(&pos, radius),
+        "random geometric graph",
+    )
+}
+
+/// The pairs `u < v` of points in the unit square at Euclidean distance at most `radius`.
+/// Points are bucketed in a grid of at most 4096 cells per axis, each at least `radius` wide
+/// (with a margin against rounding), so two points within `radius` share or neighbor a cell.
+fn geometric_pairs(pos: &[(f64, f64)], radius: f64) -> Vec<(usize, usize)> {
     let r2 = radius * radius;
-    // Cells of side `radius` (at most 4096 per axis): close points share or neighbor a cell.
-    let side = (1.0 / radius.max(1.0 / 4096.0)).ceil().max(1.0) as i64;
-    let cell = |x: f64| ((x * side as f64) as i64).min(side - 1);
+    let side = (1.0 / (radius * (1.0 + 1e-9))).floor().clamp(1.0, 4096.0) as i64;
+    let cell = |x: f64| ((x * side as f64) as i64).clamp(0, side - 1);
     let mut grid: std::collections::HashMap<(i64, i64), Vec<usize>> = Default::default();
     for (v, &(x, y)) in pos.iter().enumerate() {
         grid.entry((cell(x), cell(y))).or_default().push(v);
@@ -790,7 +801,7 @@ pub fn random_geometric_graph(n: usize, radius: f64, seed: u64) -> Result<Snapsh
             }
         }
     }
-    build(false, n, pairs, "random geometric graph")
+    pairs
 }
 
 /// Random tournament on `n` nodes: for every pair `i < j`, the arc `i -> j` or `j -> i` with
@@ -1038,3 +1049,65 @@ const KITE: &[(&str, &str, u64)] = &[
     ("7", "8", 1),
     ("8", "9", 1),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn brute_force(pos: &[(f64, f64)], radius: f64) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        for u in 0..pos.len() {
+            for v in u + 1..pos.len() {
+                let (dx, dy) = (pos[v].0 - pos[u].0, pos[v].1 - pos[u].1);
+                if dx * dx + dy * dy <= radius * radius {
+                    out.push((u, v));
+                }
+            }
+        }
+        out
+    }
+
+    /// Cells narrower than the radius once hid pairs two cells apart (`ceil(1 / 0.45) = 3` cells
+    /// of width 1/3 for radius 0.45).
+    #[test]
+    fn geometric_pairs_match_brute_force() {
+        let mut rng = Rng::new(3);
+        let radii = [
+            0.0,
+            1e-4,
+            0.01,
+            0.1,
+            0.2,
+            0.25,
+            0.3,
+            1.0 / 3.0,
+            0.4,
+            0.45,
+            0.5,
+            0.7,
+            1.0,
+            2.0,
+            f64::INFINITY,
+        ];
+        for radius in radii {
+            for n in [2, 10, 300] {
+                let pos: Vec<(f64, f64)> = (0..n).map(|_| (rng.unit(), rng.unit())).collect();
+                let mut got = geometric_pairs(&pos, radius);
+                got.sort_unstable();
+                assert_eq!(got, brute_force(&pos, radius), "radius {radius}, n {n}");
+            }
+            // Points exactly `radius` apart across cell borders.
+            if radius.is_finite() && radius < 1.0 {
+                let pos: Vec<(f64, f64)> = (0..50)
+                    .flat_map(|i| {
+                        let x = (i as f64 / 50.0) * (1.0 - radius);
+                        [(x, 0.5), (x + radius, 0.5), (0.5, x), (0.5, x + radius)]
+                    })
+                    .collect();
+                let mut got = geometric_pairs(&pos, radius);
+                got.sort_unstable();
+                assert_eq!(got, brute_force(&pos, radius), "radius {radius} on borders");
+            }
+        }
+    }
+}
