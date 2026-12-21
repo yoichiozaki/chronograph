@@ -1245,11 +1245,14 @@ snapshot converted with `chronograph.to_networkx`): seeded Barabási–Albert gr
 DAG that orients its arcs from lower to higher node number (`dag`), a 100 × 100 grid (`grid`), and
 copies with weights drawn uniformly from 1–100 (`ba-w`, `flow`, `ba-match`). Before anything is
 timed, both results are compared: exactly, within the stated tolerance where floating-point sums
-differ, or by validity and quality where the methods legitimately differ (topological orders;
+differ (every score on both sides must be a finite number; a NaN or infinite score is a
+mismatch), or by validity and quality where the methods legitimately differ (topological orders;
 Louvain with different random streams). A mismatch aborts the run, and the chronograph results of
 the default and the single-thread process must be identical. NetworkX runs its default code paths:
 `pagerank` uses SciPy, everything else in the table is pure Python. The compressed adjacency view
-of every snapshot is built before timing; its one-time cost is the last line.
+of every snapshot is built before timing; its one-time cost is the last line. The run below was
+checked by the earlier version of these comparisons, whose tolerance check could miss a NaN score
+depending on the order of the keys; it has not been rerun since.
 
 ### Run `library-standard-20261221` — profile `standard`, commit `277e3c5`
 

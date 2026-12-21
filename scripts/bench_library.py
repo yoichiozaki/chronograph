@@ -32,6 +32,7 @@ import gc
 import hashlib
 import io
 import json
+import math
 import os
 import platform
 import random
@@ -68,13 +69,28 @@ class Mismatch(AssertionError):
     pass
 
 
+def finite_real(x: object) -> bool:
+    return isinstance(x, int | float) and not isinstance(x, bool) and math.isfinite(x)
+
+
 def max_abs_diff(a: dict[str, float], b: dict[str, float]) -> float:
+    """Largest absolute difference between two score maps with the same keys. Every score on
+    both sides must be a finite real number: none of the compared measures (PageRank,
+    eigenvector, clustering, betweenness, closeness) can be NaN or infinite, so a non-finite
+    value is a mismatch, whichever side and key order it appears in."""
     if a.keys() != b.keys():
         raise Mismatch(f"different keys: {len(a)} vs {len(b)}")
+    for side, scores in (("chronograph", a), ("NetworkX", b)):
+        bad = [k for k, x in scores.items() if not finite_real(x)]
+        if bad:
+            raise Mismatch(f"{side} returned {len(bad)} non-finite or non-numeric scores (first: {bad[0]!r})")
     return max((abs(a[k] - b[k]) for k in a), default=0.0)
 
 
 def close(tol: float) -> Callable[[Any, Any], str]:
+    if not math.isfinite(tol) or tol < 0:
+        raise ValueError(f"tolerance must be finite and non-negative, not {tol!r}")
+
     def check(a: Any, b: Any) -> str:
         d = max_abs_diff(a, b)
         if d > tol:
