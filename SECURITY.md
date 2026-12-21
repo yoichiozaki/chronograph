@@ -2,8 +2,9 @@
 
 ## Supported versions
 
-Chronograph 0.2 is unreleased; only the `main` branch receives fixes. Once releases exist, the
-latest minor release receives security fixes (see [docs/stability.md](docs/stability.md)).
+Chronograph 0.4 is unreleased: nothing is published to PyPI or crates.io yet, and only the
+`main` branch receives fixes. Once releases exist, the latest minor release receives security
+fixes (see [docs/stability.md](docs/stability.md)).
 
 ## Reporting a vulnerability
 
@@ -13,9 +14,27 @@ affected version or commit. You will get an acknowledgement as soon as possible.
 
 ## Scope and design notes
 
-- The library performs no network or process access and has no telemetry. The only file access
-  is explicit: `chronograph.save` / `chronograph.load` (Python helpers) read and write the path
-  they are given; `save` writes a temporary file next to it and renames it atomically.
+- Graphs, snapshots, indexes, diffs, queries and the algorithm library work in memory: they
+  access no file, network or other process, and the library has no telemetry.
+- File access is explicit and opt-in. `chronograph.save` / `chronograph.load` (Python helpers)
+  read and write the path they are given; `save` writes a temporary file next to it and renames
+  it atomically. A `Repository` ([semantics](docs/semantics.md#repositories),
+  [layout](docs/format.md#repositories)) reads and writes only below the directory it is opened
+  or created at: its marker, commit objects, refs, ref lock files and temporary files. Anyone who
+  can write to a repository directory can move its refs; commit objects are checked against
+  their content-addressed IDs whenever they are read in full.
+- Network access is explicit and opt-in ([replication](docs/semantics.md#replication-over-http),
+  [protocol](docs/format.md#replication-protocol)). A `RemoteRepository` connects to the
+  `http://` URL it is given when it is used. `Repository.serve` (Rust:
+  `RepositoryServer::start`) and `python -m chronograph serve` listen on the given address
+  (default `127.0.0.1`, local connections only) and serve connections on threads; nothing starts
+  other processes. The protocol is plain HTTP without TLS: require a token (it travels in
+  `Authorization: Bearer`, is compared in constant time and never appears in `repr` or logs),
+  and across untrusted networks keep the default host and reach the server through an SSH tunnel
+  or a TLS-terminating reverse proxy. The server checks the token, the path and the declared size
+  before it reads a body, bounds connections, header size and time, list lengths and upload
+  sizes, and checks every received object against its ID and its parent's presence before it
+  stores it; refs move only by fast-forward.
 - **Untrusted serialized data.** `Snapshot.from_bytes` / `load` validate every field (magic,
   version, flags, CRC-32, minimal varints, ordering, ranges, UTF-8) before building anything,
   bound every declared count by the remaining input before allocating, and never panic on
