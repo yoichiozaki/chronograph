@@ -325,6 +325,33 @@ class PlanIdentity(ReportTestCase):
         self.assertRefused(run, "3 scenarios per cohort, the manifest overrides 5")
 
 
+class EmptyRuns(ReportTestCase):
+    def test_zero_or_negative_repetitions_are_refused(self) -> None:
+        for reps in (0, -1):
+            run = Run(reps=1)
+            run.manifest["reps"] = reps
+            self.assertRefused(run, f"{reps} measured repetitions: nothing was measured")
+
+    def test_warmup_only_records_are_refused(self) -> None:
+        run = Run(reps=1, warmup=1)
+        run.manifest["reps"] = 0
+        self.assertRefused(run, "0 measured repetitions")
+
+    def test_empty_workload_sets_are_refused(self) -> None:
+        for key in ("workloads", "kinds", "families", "methods"):
+            run = Run()
+            run.manifest[key] = []
+            self.assertRefused(run, f"{key} []: no (or repeated) configurations")
+
+    def test_cohorts_without_scenarios_are_refused(self) -> None:
+        run = Run(scenarios=0)
+        self.assertRefused(run, "10 vertices, 0 scenarios per cohort")
+
+    def test_single_measured_repetition_still_reports(self) -> None:
+        text = self.report(Run(reps=1, warmup=0))
+        self.assertIn("0 warm-up + 1 measured repetitions", text)
+
+
 class Compare(ReportTestCase):
     def compare(self, before: Run, after: Run) -> tuple[int, str]:
         self.problems(before)

@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import bench_python
@@ -181,7 +182,8 @@ class Arguments(unittest.TestCase):
             ["--driver", "--methods", "B,B"],
             ["--driver", "--methods", "A"],
         ):
-            with self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()):
+            never = mock.patch("subprocess.run", side_effect=AssertionError("the run was started"))
+            with self.subTest(argv=argv), never, contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit) as caught:
                     bench_python.main(argv)
                 self.assertEqual(caught.exception.code, 2)

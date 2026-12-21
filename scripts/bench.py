@@ -138,10 +138,32 @@ def peak_rss_method() -> str:
     return "ru_maxrss from wait4() of the child (macOS bytes, Linux KiB*1024)"
 
 
+def selection(ap: argparse.ArgumentParser, flag: str, value: str, allowed: Sequence[str]) -> list[str]:
+    """A nonempty comma-separated subset of `allowed`, without repetitions."""
+    items = [x for x in value.split(",") if x]
+    if not items or len(set(items)) != len(items) or not set(items) <= set(allowed):
+        ap.error(f"{flag} must list distinct values among {','.join(allowed)}, not {value!r}")
+    return items
+
+
+def check_counts(ap: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    """Refuses settings that cannot produce a measured result, before anything is built."""
+    if args.reps < 1:
+        ap.error(f"--reps must be at least 1 measured repetition, not {args.reps}")
+    if args.warmup < 0:
+        ap.error(f"--warmup cannot be negative ({args.warmup})")
+    if args.scenarios is not None and args.scenarios < 1:
+        ap.error(f"--scenarios must be at least 1, not {args.scenarios}")
+    if not 0 < args.memory_share <= 1:
+        ap.error(f"--memory-share must be in (0, 1], not {args.memory_share}")
+    if args.timeout <= 0:
+        ap.error(f"--timeout must be positive, not {args.timeout}")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--profile", choices=("smoke", "standard", "target"), required=True)
-    ap.add_argument("--reps", type=int, default=5, help="measured repetitions (default 5)")
+    ap.add_argument("--reps", type=int, default=5, help="measured repetitions (default 5, at least 1)")
     ap.add_argument("--warmup", type=int, default=1, help="warm-up repetitions (default 1)")
     ap.add_argument("--workloads", default=",".join(WORKLOADS))
     ap.add_argument("--kinds", default=",".join(KINDS))
@@ -165,6 +187,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="update policy of method C's indexes (default conservative)",
     )
     args = ap.parse_args(argv)
+    check_counts(ap, args)
+    workloads = selection(ap, "--workloads", args.workloads, WORKLOADS)
+    kinds = selection(ap, "--kinds", args.kinds, KINDS)
+    families = selection(ap, "--families", args.families, FAMILIES)
 
     env, toolchain = verify.toolchain_environment()
     build = subprocess.run(
@@ -193,9 +219,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     verify_mode = args.verify or ("sample" if args.profile == "target" else "all")
     avail, avail_src = available_memory_bytes()
     cap = int(avail * args.memory_share)
-    workloads = [w for w in args.workloads.split(",") if w]
-    kinds = [k for k in args.kinds.split(",") if k]
-    families = [f for f in args.families.split(",") if f]
 
     # Pilot: measure retained-memory growth per sibling with a few scenarios, estimate the full run.
     retain_limit: dict[str, int | None] = {}

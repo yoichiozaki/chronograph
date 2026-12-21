@@ -127,6 +127,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--timeout", type=float, default=3600.0)
     ap.add_argument("--run-id", default=None)
     args = ap.parse_args(argv)
+    if args.reps < 1 or args.warmup < 0:
+        ap.error("--reps must be at least 1 and --warmup at least 0")
+    if args.scenarios is not None and args.scenarios < 1:
+        ap.error("--scenarios must be at least 1")
+    indexes = bench.selection(ap, "--indexes", args.indexes, INDEXES)
+    workloads = bench.selection(ap, "--workloads", args.workloads, WORKLOADS)
 
     env, toolchain = verify.toolchain_environment()
     build = subprocess.run(
@@ -153,8 +159,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     out_dir = ROOT / "build" / "bench" / run_id
     raw = out_dir / "raw"
     raw.mkdir(parents=True, exist_ok=True)
-    indexes = [i for i in args.indexes.split(",") if i]
-    workloads = [w for w in args.workloads.split(",") if w]
     manifest = {
         "run_id": run_id,
         "started_utc": _dt.datetime.now(_dt.UTC).isoformat(),
@@ -229,7 +233,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     (out_dir / "summary.json").write_text(json.dumps({"manifest": manifest, "rows": rows}, indent=2), encoding="utf-8")
     (out_dir / "summary.md").write_text(markdown(rows, manifest), encoding="utf-8")
     print(f"summary: {out_dir / 'summary.md'} ({len(failures)} failed processes)")
-    return 1 if failures else 0
+    return 1 if failures or not docs else 0
 
 
 if __name__ == "__main__":

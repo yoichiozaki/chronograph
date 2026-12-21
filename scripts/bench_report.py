@@ -84,7 +84,10 @@ def slot_tag(profile: str, slot: tuple[int, str, str, str, str]) -> str:
 
 def load(run: Path) -> tuple[dict[str, Any], list[dict[str, Any]], list[str]]:
     manifest = json.loads((run / "manifest.json").read_text(encoding="utf-8"))
-    problems: list[str] = []
+    problems = manifest_problems(manifest)
+    if problems:
+        manifest["_expected_processes"] = 0
+        return manifest, [], problems
     docs = []
     expected = slots(manifest)
     for slot in expected:
@@ -103,8 +106,25 @@ def load(run: Path) -> tuple[dict[str, Any], list[dict[str, Any]], list[str]]:
         docs.append(doc)
     problems += verification_problems(manifest, docs)
     problems += plan_problems(manifest, docs)
+    if not any(not d["_meta"].get("warmup") for d in docs):
+        problems.append("no measured process: nothing to report")
     manifest["_expected_processes"] = len(expected)
     return manifest, docs, problems
+
+
+def manifest_problems(manifest: dict[str, Any]) -> list[str]:
+    """A run must promise at least one measured repetition of at least one configuration."""
+    problems = []
+    reps, warmup = manifest.get("reps"), manifest.get("warmup")
+    if not isinstance(reps, int) or reps < 1:
+        problems.append(f"{reps!r} measured repetitions: nothing was measured")
+    if not isinstance(warmup, int) or warmup < 0:
+        problems.append(f"{warmup!r} warm-up repetitions")
+    for key in ("workloads", "kinds", "families", "methods"):
+        values = manifest.get(key)
+        if not isinstance(values, list) or not values or len(set(values)) != len(values):
+            problems.append(f"{key} {values!r}: no (or repeated) configurations")
+    return problems
 
 
 def slot_problems(
@@ -169,6 +189,8 @@ def plan_problems(manifest: dict[str, Any], docs: list[dict[str, Any]]) -> list[
         for d in group:
             tag = d["_meta"]["tag"]
             siblings = d["graph"]["siblings"]
+            if d["graph"]["vertices"] < 1 or siblings < 1:
+                problems.append(f"{tag}: {d['graph']['vertices']} vertices, {siblings} scenarios per cohort")
             if override and siblings != override:
                 problems.append(f"{tag}: {siblings} scenarios per cohort, the manifest overrides {override}")
             want = min(siblings, limit) if d["family"] == "retain" and limit else siblings
