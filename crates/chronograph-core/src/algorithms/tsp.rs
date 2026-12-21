@@ -193,10 +193,10 @@ fn christofides_tour(dist: &Dist, start: usize) -> Result<Vec<usize>> {
 /// Local search from a closed tour: first-improvement 2-opt (reversing a stretch of the tour)
 /// and relocation of a single node, until no move lowers the cost. Moves are priced in `O(1)`
 /// with prefix sums of the forward and backward leg costs, so asymmetric distances are handled
-/// exactly.
+/// exactly; with three nodes the only move reverses the tour, which can help only then.
 fn local_search(dist: &Dist, mut tour: Vec<usize>) -> Vec<usize> {
     let k = dist.k;
-    if k < 4 {
+    if k < 3 {
         return tour;
     }
     let d = |a: usize, b: usize| dist.at(a, b) as i128;
@@ -682,4 +682,83 @@ pub fn score_sequence(snapshot: &Snapshot) -> Result<Vec<usize>> {
     let mut scores: Vec<usize> = (0..g.n()).map(|v| g.out(v).len()).collect();
     scores.sort_unstable();
     Ok(scores)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::Graph;
+
+    /// Whether some 2-opt reversal or single relocation lowers the cost of a closed tour.
+    fn improvable(dist: &Dist, tour: &[usize]) -> bool {
+        let k = dist.k;
+        let cost = dist.tour_cost(tour);
+        for i in 1..k {
+            for j in i + 1..k {
+                let mut t = tour.to_vec();
+                t[i..=j].reverse();
+                if dist.tour_cost(&t) < cost {
+                    return true;
+                }
+            }
+            for at in 1..k {
+                let mut t = tour.to_vec();
+                let x = t.remove(i);
+                t.insert(at, x);
+                if dist.tour_cost(&t) < cost {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn two_opt_leaves_no_improving_move_even_on_three_nodes() {
+        let mut g = Graph::directed();
+        g.add_nodes(["a", "b", "c"]).unwrap();
+        g.add_edges([
+            ("a", "b", 1),
+            ("a", "c", 2),
+            ("b", "a", 1),
+            ("b", "c", 3),
+            ("c", "a", 2),
+            ("c", "b", 1),
+        ])
+        .unwrap();
+        let s = g.commit("asymmetric");
+        let tour = traveling_salesman_problem(&s, None, true, TspMethod::TwoOpt, true, 0).unwrap();
+        let ids: Vec<&str> = tour.iter().map(|x| &**x).collect();
+        assert_eq!(ids, ["a", "c", "b", "a"]);
+        assert_eq!(path_weight(&s, &ids, true).unwrap(), 4);
+        // Random asymmetric and symmetric matrices of 2 to 7 nodes.
+        let mut rng = Rng::new(127);
+        for round in 0..400 {
+            let k = 2 + rng.below(6) as usize;
+            let mut d = vec![0u128; k * k];
+            for i in 0..k {
+                for j in 0..k {
+                    if i < j || (round % 2 == 0 && i != j) {
+                        d[i * k + j] = u128::from(1 + rng.below(9));
+                    }
+                }
+            }
+            if round % 2 == 1 {
+                for i in 0..k {
+                    for j in 0..i {
+                        d[i * k + j] = d[j * k + i];
+                    }
+                }
+            }
+            let dist = Dist { k, d };
+            let start = greedy(&dist, 0);
+            let tour = local_search(&dist, start.clone());
+            assert!(!improvable(&dist, &tour), "{tour:?}");
+            assert!(dist.tour_cost(&tour) <= dist.tour_cost(&start));
+            let mut sorted = tour[..k].to_vec();
+            sorted.sort_unstable();
+            assert_eq!(sorted, (0..k).collect::<Vec<_>>());
+            assert_eq!((tour[0], tour[k]), (0, 0));
+        }
+    }
 }
