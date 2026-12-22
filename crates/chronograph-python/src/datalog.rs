@@ -9,7 +9,10 @@ use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 use crate::attrs::{to_value, value_to_py};
 use crate::{IntoPyResult, PySnapshot, exc, parse_policy, type_name};
 
-fn datalog_stats<'py>(py: Python<'py>, s: &DatalogStats) -> PyResult<Bound<'py, PyDict>> {
+pub(crate) fn datalog_stats<'py>(
+    py: Python<'py>,
+    s: &DatalogStats,
+) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
     d.set_item("mode", s.mode.as_str())?;
     d.set_item("reason", s.reason.as_deref())?;

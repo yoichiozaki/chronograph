@@ -1,0 +1,851 @@
+"""Black-box tests of ``chronograph.ontology`` in the installed package.
+
+owlrl (the OWL 2 RL implementation on rdflib) is the independent oracle of the reasoner: on
+randomly generated ontologies the RDFS and OWL 2 RL entailments, the inconsistencies, and the
+types owlrl gives a fresh instance of each class must equal chronograph's. The comparisons
+leave out what owlrl does differently by design or by mistake, each checked separately:
+
+* owlrl applies rdfs4a/rdfs4b (``rdf:type rdfs:Resource``) only to the triples of its first
+  round, so those triples are compared with a direct closure check instead;
+* the OWL 2 RL datatype rules (table 8), which chronograph excludes: owlrl types datatype IRIs
+  and literals and adds disjointness between the datatypes in use;
+* owlrl skips the last list member in prp-key, eq-diff2, eq-diff3 and prp-adp (``range(i + 1,
+  len(zis) - 1)``), so the generator avoids those constructs and the tests check that
+  chronograph's results are closed under the rules as the specification states them.
+
+The alignment, repair and integration tests use the seeded generator's reference alignments,
+an enumeration of every subset of small alignments, and RDF round trips.
+"""
+
+from __future__ import annotations
+
+import pathlib
+import random
+import re
+import threading
+import unittest
+from collections.abc import Callable
+from collections.abc import Set as AbstractSet
+
+import chronograph as cg
+from chronograph import ontology, rdf
+
+try:
+    import owlrl
+    import rdflib
+except ImportError:  # pragma: no cover - requirements-test.txt installs both
+    owlrl = None
+    rdflib = None  # type: ignore[assignment]
+
+EX = "http://ex/"
+RDF, RDFS, OWL, XSD = rdf.RDF, rdf.RDFS, rdf.OWL, rdf.XSD
+TYPE = RDF + "type"
+NNI = XSD + "nonNegativeInteger"
+DOCS = pathlib.Path(__file__).resolve().parents[2] / "docs"
+
+Triple3 = tuple[str, str, str]
+
+
+def literal(value: str, datatype: str | None = None) -> str:
+    return f'"{value}"' if datatype is None else f'"{value}"^^<{datatype}>'
+
+
+def generate(seed: int, profile: str, *, values: bool = True, keys: bool = False) -> set[Triple3]:
+    """A random ontology over a few classes, properties and individuals (IRIs only, so that
+    both libraries see the same terms). ``values`` allows owl:hasValue; ``keys`` adds
+    owl:hasKey, owl:AllDifferent and owl:AllDisjointProperties, which owlrl gets wrong."""
+    rnd = random.Random(seed)
+    nc, npr, ni = rnd.randint(3, 7), rnd.randint(2, 5), rnd.randint(2, 7)
+    classes = [f"{EX}C{i}" for i in range(nc)]
+    props = [f"{EX}p{i}" for i in range(npr)]
+    inds = [f"{EX}i{i}" for i in range(ni)]
+    t: set[Triple3] = set()
+    counter = [0]
+
+    def fresh(kind: str) -> str:
+        counter[0] += 1
+        return f"{EX}{kind}{counter[0]}"
+
+    def lst(items: list[str]) -> str:
+        head = cur = fresh("l")
+        for k, item in enumerate(items):
+            t.add((cur, RDF + "first", item))
+            nxt = RDF + "nil" if k == len(items) - 1 else fresh("l")
+            t.add((cur, RDF + "rest", nxt))
+            cur = nxt
+        return head
+
+    if profile == "rdfs":
+        for c in classes:
+            if rnd.random() < 0.5:
+                t.add((c, TYPE, RDFS + "Class"))
+        for p in props:
+            if rnd.random() < 0.5:
+                t.add((p, TYPE, RDF + "Property"))
+        for _ in range(rnd.randint(0, 2 * nc)):
+            t.add((rnd.choice(classes), RDFS + "subClassOf", rnd.choice(classes)))
+        for _ in range(rnd.randint(0, npr)):
+            t.add((rnd.choice(props), RDFS + "subPropertyOf", rnd.choice(props)))
+        for prop in ("domain", "range"):
+            for _ in range(rnd.randint(0, npr)):
+                t.add((rnd.choice(props), RDFS + prop, rnd.choice(classes)))
+        if rnd.random() < 0.3:
+            t.add((rnd.choice(props), TYPE, RDFS + "ContainerMembershipProperty"))
+        if rnd.random() < 0.2:
+            t.add((rnd.choice(classes), TYPE, RDFS + "Datatype"))
+        for _ in range(rnd.randint(0, 2 * ni)):
+            t.add((rnd.choice(inds), TYPE, rnd.choice(classes)))
+        for _ in range(rnd.randint(0, 2 * ni)):
+            t.add((rnd.choice(inds), rnd.choice(props), rnd.choice(inds)))
+        for k in range(rnd.randint(0, 2)):
+            t.add((rnd.choice(inds), RDFS + "label", literal(f"label{k}")))
+        return t
+
+    all_classes = list(classes)
+    for c in classes:
+        t.add((c, TYPE, OWL + "Class"))
+    for p in props:
+        t.add((p, TYPE, OWL + "ObjectProperty"))
+    for _ in range(rnd.randint(0, nc)):
+        t.add((rnd.choice(classes), RDFS + "subClassOf", rnd.choice(classes)))
+    if rnd.random() < 0.4:
+        t.add((rnd.choice(classes), OWL + "equivalentClass", rnd.choice(classes)))
+    if rnd.random() < 0.5:
+        x, y = rnd.sample(classes, 2)
+        t.add((x, OWL + "disjointWith", y))
+    if rnd.random() < 0.2:
+        x, y = rnd.sample(classes, 2)
+        t.add((x, OWL + "complementOf", y))
+    if rnd.random() < 0.2:
+        x = fresh("adc")
+        t.add((x, TYPE, OWL + "AllDisjointClasses"))
+        t.add((x, OWL + "members", lst(rnd.sample(classes, min(3, nc)))))
+    for _ in range(rnd.randint(0, npr)):
+        t.add((rnd.choice(props), RDFS + "subPropertyOf", rnd.choice(props)))
+    if rnd.random() < 0.3:
+        t.add((rnd.choice(props), OWL + "equivalentProperty", rnd.choice(props)))
+    if rnd.random() < 0.3:
+        t.add((rnd.choice(props), OWL + "inverseOf", rnd.choice(props)))
+    for prop in ("domain", "range"):
+        for _ in range(rnd.randint(0, npr)):
+            t.add((rnd.choice(props), RDFS + prop, rnd.choice(classes)))
+    for kind in (
+        "TransitiveProperty",
+        "SymmetricProperty",
+        "FunctionalProperty",
+        "InverseFunctionalProperty",
+        "IrreflexiveProperty",
+        "AsymmetricProperty",
+    ):
+        if rnd.random() < 0.15:
+            t.add((rnd.choice(props), TYPE, OWL + kind))
+    if rnd.random() < 0.2:
+        x, y = rnd.sample(props, 2)
+        t.add((x, OWL + "propertyDisjointWith", y))
+    if rnd.random() < 0.3:
+        chain = [rnd.choice(props) for _ in range(rnd.randint(1, 3))]
+        t.add((rnd.choice(props), OWL + "propertyChainAxiom", lst(chain)))
+    kinds = ["svf", "svf", "avf", "maxc", "maxqc", "int", "uni", "oo"] + (["hv"] if values else [])
+    for _ in range(rnd.randint(0, 4)):
+        r = fresh("r")
+        t.add((r, TYPE, OWL + "Class"))
+        kind = rnd.choice(kinds)
+        p = rnd.choice(props)
+        if kind == "svf":
+            t.add((r, OWL + "someValuesFrom", rnd.choice([*all_classes, OWL + "Thing"])))
+            t.add((r, OWL + "onProperty", p))
+        elif kind == "avf":
+            t.add((r, OWL + "allValuesFrom", rnd.choice(all_classes)))
+            t.add((r, OWL + "onProperty", p))
+        elif kind == "hv":
+            t.add((r, OWL + "hasValue", rnd.choice(inds)))
+            t.add((r, OWL + "onProperty", p))
+        elif kind == "maxc":
+            t.add((r, OWL + "maxCardinality", literal(rnd.choice("01"), NNI)))
+            t.add((r, OWL + "onProperty", p))
+        elif kind == "maxqc":
+            t.add((r, OWL + "maxQualifiedCardinality", literal(rnd.choice("01"), NNI)))
+            t.add((r, OWL + "onProperty", p))
+            t.add((r, OWL + "onClass", rnd.choice([*all_classes, OWL + "Thing"])))
+        elif kind in ("int", "uni"):
+            members = rnd.sample(all_classes, min(len(all_classes), rnd.randint(1, 3)))
+            t.add((r, OWL + ("intersectionOf" if kind == "int" else "unionOf"), lst(members)))
+        else:
+            t.add((r, OWL + "oneOf", lst(rnd.sample(inds, min(ni, rnd.randint(1, 3))))))
+        c = rnd.choice(classes)
+        how = rnd.random()
+        if how < 0.4:
+            t.add((c, RDFS + "subClassOf", r))
+        elif how < 0.8:
+            t.add((r, RDFS + "subClassOf", c))
+        else:
+            t.add((r, OWL + "equivalentClass", c))
+        all_classes.append(r)
+    for _ in range(rnd.randint(1, 2 * ni)):
+        t.add((rnd.choice(inds), TYPE, rnd.choice(all_classes)))
+    for _ in range(rnd.randint(0, 2 * ni)):
+        t.add((rnd.choice(inds), rnd.choice(props), rnd.choice(inds)))
+    if rnd.random() < 0.3:
+        t.add((rnd.choice(inds), OWL + "sameAs", rnd.choice(inds)))
+    if rnd.random() < 0.3:
+        x, y = rnd.sample(inds, 2)
+        t.add((x, OWL + "differentFrom", y))
+    if rnd.random() < 0.15:
+        x = fresh("npa")
+        t.add((x, OWL + "sourceIndividual", rnd.choice(inds)))
+        t.add((x, OWL + "assertionProperty", rnd.choice(props)))
+        t.add((x, OWL + "targetIndividual", rnd.choice(inds)))
+    if rnd.random() < 0.3:
+        t.add((rnd.choice(inds), RDFS + "label", literal("x")))
+    if keys:
+        if rnd.random() < 0.6:
+            c = rnd.choice(classes)
+            t.add((c, OWL + "hasKey", lst(rnd.sample(props, min(npr, rnd.randint(1, 2))))))
+        for kind, prop, pool in (
+            ("AllDifferent", "members", inds),
+            ("AllDifferent", "distinctMembers", inds),
+            ("AllDisjointProperties", "members", props),
+        ):
+            if rnd.random() < 0.5:
+                x = fresh("all")
+                t.add((x, TYPE, OWL + kind))
+                t.add((x, OWL + prop, lst(rnd.sample(pool, min(len(pool), rnd.randint(2, 3))))))
+    return t
+
+
+def ntriples(t: set[Triple3]) -> str:
+    lines = []
+    for s, p, o in sorted(t):
+        obj = o if o.startswith('"') else f"<{o}>"
+        lines.append(f"<{s}> <{p}> {obj} .")
+    return "\n".join(lines) + "\n"
+
+
+ERRORS = "http://www.daml.org/2002/03/agents/agent-ont#"
+
+
+def owlrl_closure(text: str, profile: str) -> tuple[set[Triple3], list[str]]:
+    """owlrl's closure as node IDs: RDF triples only (no literal subjects, IRI predicates),
+    without its error-message triples and, for OWL 2 RL, without the triples of the datatype
+    rules (those that mention a datatype IRI or rdfs:Datatype)."""
+    g = rdflib.Graph()
+    g.parse(data=text, format="nt")
+    semantics = owlrl.RDFS_Semantics if profile == "rdfs" else owlrl.OWLRL_Semantics
+    owlrl.DeductiveClosure(semantics).expand(g)
+    datatypes = {str(d) for d in owlrl.OWLRL.OWL_RL_Datatypes} | {RDFS + "Datatype"}
+    out: set[Triple3] = set()
+    errors: list[str] = []
+    for s, p, o in g:
+        if str(p) == ERRORS + "error":
+            errors.append(str(o))
+            continue
+        if isinstance(s, rdflib.Literal) or not isinstance(p, rdflib.URIRef) or str(o) == ERRORS + "ErrorMessage":
+            continue
+        if profile != "rdfs" and (str(s) in datatypes or str(o) in datatypes):
+            continue
+        obj = o.n3() if isinstance(o, rdflib.Literal) else str(o)
+        out.add((str(s), str(p), obj))
+    return out, errors
+
+
+def ours(text: str, profile: ontology.Profile) -> ontology.Reasoner:
+    return ontology.reasoner(rdf.parse(text, "ntriples"), profile)
+
+
+# owlrl's error messages, mapped to (rule family, terms) as chronograph reports them. owlrl's
+# cls-com message names the second class where the individual should be, and its cardinality
+# messages leave the individual out, so those compare without it.
+MESSAGES: list[tuple[str, re.Pattern[str], Callable[[tuple[str, ...]], object]]] = [
+    (
+        "eq-diff1",
+        re.compile(r"'sameAs' and 'differentFrom' cannot be used on the same subject-object pair: \((.*), (.*)\)$"),
+        lambda m: frozenset(m),
+    ),
+    ("cls-nothing2", re.compile(r"(.*) is defined of type 'Nothing'$"), lambda m: m),
+    ("prp-irp", re.compile(r"Irreflexive property used on (.*) with (.*)$"), lambda m: m),
+    (
+        "prp-asyp",
+        re.compile(r"Erroneous usage of asymmetric property (.*) on (.*) and (.*)$"),
+        lambda m: (m[1], m[0], m[2]),
+    ),
+    (
+        "prp-pdw",
+        re.compile(r"Erroneous usage of disjoint properties (.*) and (.*) on (.*) and (.*)$"),
+        lambda m: (m[2], m[0], m[1], m[3]),
+    ),
+    (
+        "prp-npa1",
+        re.compile(r"Negative \(object\) property assertion violated for: \((.*), (.*), (.*)\)$"),
+        lambda m: m,
+    ),
+    (
+        "cls-com",
+        re.compile(r"Violation of complementarity for classes (.*) and (.*) on element (.*)$"),
+        lambda m: m[:2],
+    ),
+    (
+        "cax-dw",
+        re.compile(r"Disjoint classes (.*) and (.*) have a common individual (.*)$"),
+        lambda m: (m[2], m[0], m[1]),
+    ),
+    ("cls-maxc1", re.compile(r"Erroneous usage of maximum cardinality with (.*) and (.*)$"), lambda m: m),
+    (
+        "cls-maxqc",
+        re.compile(r"Erroneous usage of maximum qualified cardinality with (.*), (.*) and (.*)$"),
+        lambda m: (m[0], m[2]),
+    ),
+]
+
+
+def owlrl_inconsistencies(errors: list[str]) -> set[tuple[str, object]]:
+    out: set[tuple[str, object]] = set()
+    for e in errors:
+        for name, pattern, terms in MESSAGES:
+            m = pattern.match(e)
+            if m:
+                out.add((name, terms(m.groups())))
+                break
+        else:
+            raise AssertionError(f"unknown owlrl message {e!r}")
+    return out
+
+
+def our_inconsistencies(found: list[ontology.Inconsistency]) -> set[tuple[str, object]]:
+    out: set[tuple[str, object]] = set()
+    for rule, t in found:
+        if rule == "eq-diff1":
+            out.add((rule, frozenset(t)))
+        elif rule in ("prp-npa1", "cls-com"):
+            out.add((rule, t[1:]))
+        elif rule in ("cax-dw", "cax-adc"):
+            out.add(("cax-dw", t))
+        elif rule == "cls-maxc1":
+            out.add((rule, (t[1], t[3])))
+        elif rule in ("cls-maxqc1", "cls-maxqc2"):
+            out.add(("cls-maxqc", (t[1], t[3])))
+        else:
+            out.add((rule, t))
+    return out
+
+
+def resource_closed(r: ontology.Reasoner) -> bool:
+    """rdfs4a and rdfs4b on chronograph's RDF triples: every subject, and every object that is
+    not a literal, is typed rdfs:Resource."""
+    triples = set(r.triples())
+    for s, _, o in triples:
+        if (s, TYPE, RDFS + "Resource") not in triples:
+            return False
+        if not o.startswith('"') and (o, TYPE, RDFS + "Resource") not in triples:
+            return False
+    return True
+
+
+@unittest.skipIf(owlrl is None, "owlrl is not installed")
+class AgainstOwlrl(unittest.TestCase):
+    normalize: bool
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.normalize = rdflib.NORMALIZE_LITERALS
+        rdflib.NORMALIZE_LITERALS = False
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        rdflib.NORMALIZE_LITERALS = cls.normalize
+
+    def test_rdfs_entailments_equal_owlrl(self) -> None:
+        resource = RDFS + "Resource"
+        for seed in range(150):
+            text = ntriples(generate(seed, "rdfs"))
+            theirs, errors = owlrl_closure(text, "rdfs")
+            r = ours(text, "rdfs")
+            mine = set(r.triples())
+            self.assertEqual(errors, [])
+            self.assertTrue(resource_closed(r), seed)
+            not_resource = {t for t in mine if not (t[1] == TYPE and t[2] == resource)}
+            self.assertEqual(not_resource, {t for t in theirs if not (t[1] == TYPE and t[2] == resource)}, seed)
+            # owlrl types the terms of its first round's triples: those are ours too.
+            self.assertLessEqual(theirs, mine, seed)
+
+    def test_owl_rl_entailments_and_inconsistencies_equal_owlrl(self) -> None:
+        inconsistent = 0
+        for seed in range(150):
+            text = ntriples(generate(seed, "owl-rl"))
+            theirs, errors = owlrl_closure(text, "owl-rl")
+            r = ours(text, "owl-rl")
+            self.assertEqual(set(r.triples()), theirs, seed)
+            found = r.inconsistencies()
+            self.assertEqual(our_inconsistencies(found), owlrl_inconsistencies(errors), seed)
+            inconsistent += bool(found)
+        # The generator makes both consistent and inconsistent ontologies.
+        self.assertTrue(20 < inconsistent < 130, inconsistent)
+
+    def fresh_individuals(self, t: set[Triple3], classes: list[str]) -> dict[str, tuple[set[str], bool]]:
+        """owlrl's types of a fresh instance of each class, and whether it clashes, from one
+        closure with a fresh individual per class (they cannot interact without values)."""
+        fresh = {c: f"{EX}fresh{k}" for k, c in enumerate(classes)}
+        closure, _ = owlrl_closure(ntriples(t | {(f, TYPE, c) for c, f in fresh.items()}), "owl-rl")
+        out: dict[str, tuple[set[str], bool]] = {}
+        for c, f in fresh.items():
+            types = {o for s, p, o in closure if s == f and p == TYPE}
+            clash = OWL + "Nothing" in types or any(
+                p in (OWL + "disjointWith", OWL + "complementOf") and s in types and o in types for s, p, o in closure
+            )
+            for x, p, members in closure:
+                if p == OWL + "members" and (x, TYPE, OWL + "AllDisjointClasses") in closure:
+                    listed = list_items(closure, members)
+                    clash |= any(a in types and b in types for i, a in enumerate(listed) for b in listed[i + 1 :])
+            out[c] = (types, clash)
+        return out
+
+    def test_class_level_reasoning_equals_fresh_individuals_in_owlrl(self) -> None:
+        checked = unsat = 0
+        for seed in range(60):
+            t = generate(seed, "owl-rl", values=False)
+            r = ours(ntriples(t), "owl-rl")
+            classes = [c for c in r.classes() if c != OWL + "Nothing"]
+            for c, (types, clash) in self.fresh_individuals(t, classes).items():
+                self.assertEqual(r.is_unsatisfiable(c), clash, (seed, c))
+                self.assertEqual(
+                    {d for d in classes if r.is_subclass(c, d)}, {d for d in classes if d in types}, (seed, c)
+                )
+                checked += 1
+                unsat += clash
+        self.assertGreater(unsat, 10)
+        self.assertGreater(checked, 300)
+
+    def test_class_level_reasoning_is_sound_with_values(self) -> None:
+        # With owl:hasValue a fresh instance has values, whose consequences the class-level rules
+        # follow only in part: what they derive must hold for a fresh instance in owlrl.
+        for seed in range(15):
+            t = generate(seed, "owl-rl")
+            r = ours(ntriples(t), "owl-rl")
+            for c in r.classes():
+                if c == OWL + "Nothing":
+                    continue
+                types, clash = self.fresh_individuals(t, [c])[c]
+                if r.is_unsatisfiable(c):
+                    closure, errors = owlrl_closure(ntriples(t | {(EX + "fresh0", TYPE, c)}), "owl-rl")
+                    _, base = owlrl_closure(ntriples(t), "owl-rl")
+                    self.assertTrue(clash or set(errors) - set(base) or cardinality_clash(closure), (seed, c))
+                for d in r.superclasses(c):
+                    self.assertIn(d, types, (seed, c, d))
+
+
+def list_items(closure: AbstractSet[Triple3], head: str) -> list[str]:
+    items = []
+    while head != RDF + "nil":
+        firsts = [o for s, p, o in closure if s == head and p == RDF + "first"]
+        rests = [o for s, p, o in closure if s == head and p == RDF + "rest"]
+        if not firsts or not rests:
+            return []
+        items.append(firsts[0])
+        head = rests[0]
+    return items
+
+
+def cardinality_clash(closure: set[Triple3]) -> bool:
+    """Whether owlrl's closure has a fresh individual with a value it may not have."""
+    f = EX + "fresh0"
+    zero = literal("0", NNI)
+    types = {o for s, p, o in closure if s == f and p == TYPE}
+    values = {(p, o) for s, p, o in closure if s == f}
+    on = {s: o for s, p, o in closure if p == OWL + "onProperty"}
+    for s, p, o in closure:
+        if p in (OWL + "maxCardinality", OWL + "maxQualifiedCardinality") and o == zero and s in types:
+            on_class = next((x for y, q, x in closure if y == s and q == OWL + "onClass"), OWL + "Thing")
+            for q, v in values:
+                if q == on.get(s) and (on_class == OWL + "Thing" or (v, TYPE, on_class) in closure):
+                    return True
+    return False
+
+
+class RulesOwlrlGetsWrong(unittest.TestCase):
+    """prp-key, eq-diff2, eq-diff3 and prp-adp as the specification states them, on random
+    ontologies: the entailments are closed under the rules and every violation is reported."""
+
+    def test_keys_and_all_different_follow_the_specification(self) -> None:
+        clashes = sames = 0
+        for seed in range(60):
+            t = generate(seed, "owl-rl", keys=True)
+            r = ours(ntriples(t), "owl-rl")
+            triples = set(r.triples())
+            found = set(r.inconsistencies())
+            same = {(s, o) for s, p, o in triples if p == OWL + "sameAs"}
+            for c, p, head in triples:
+                if p != OWL + "hasKey":
+                    continue
+                keys = list_items(triples, head)
+                members = [s for s, q, o in triples if q == TYPE and o == c]
+                for x in members:
+                    for y in members:
+                        values = [
+                            {o for s, q, o in triples if s == x and q == k}
+                            & {o for s, q, o in triples if s == y and q == k}
+                            for k in keys
+                        ]
+                        if keys and all(values):
+                            self.assertIn((x, y), same, (seed, c, x, y))
+                            sames += x != y
+            for x, p, head in triples:
+                if (x, TYPE, OWL + "AllDifferent") in triples and p in (OWL + "members", OWL + "distinctMembers"):
+                    rule = "eq-diff2" if p == OWL + "members" else "eq-diff3"
+                    items = list_items(triples, head)
+                    for i, a in enumerate(items):
+                        for b in items[i + 1 :]:
+                            if (a, b) in same:
+                                self.assertIn(ontology.Inconsistency(rule, (x, a, b)), found, seed)
+                                clashes += 1
+                if (x, TYPE, OWL + "AllDisjointProperties") in triples and p == OWL + "members":
+                    items = list_items(triples, head)
+                    for i, p1 in enumerate(items):
+                        for p2 in items[i + 1 :]:
+                            for u, q, v in triples:
+                                if q == p1 and (u, p2, v) in triples:
+                                    self.assertIn(ontology.Inconsistency("prp-adp", (u, p1, p2, v)), found, seed)
+                                    clashes += 1
+            # Every reported violation of these rules is a real one.
+            for violation in found:
+                if violation.rule in ("eq-diff2", "eq-diff3"):
+                    self.assertIn((violation.terms[1], violation.terms[2]), same)
+        self.assertGreater(clashes, 5)
+        self.assertGreater(sames, 5)
+
+
+class Reasoning(unittest.TestCase):
+    def setUp(self) -> None:
+        self.doc = f"""PREFIX : <{EX}>
+PREFIX owl: <{OWL}>
+PREFIX rdfs: <{RDFS}>
+:Cat rdfs:subClassOf :Mammal . :Mammal rdfs:subClassOf :Animal .
+:Cat owl:disjointWith :Dog . :CatDog rdfs:subClassOf :Cat, :Dog .
+:tom a :Cat ; :owns :rex . :owns rdfs:range :Dog .
+"""
+        self.s = rdf.parse(self.doc, "turtle", message="v1")
+
+    def test_queries_explanations_and_materialization(self) -> None:
+        r = ontology.reasoner(self.s)
+        self.assertEqual((r.profile, r.mode, r.policy), ("owl-rl", "build", "conservative"))
+        self.assertEqual(r.version_id, self.s.version_id)
+        self.assertTrue(r.is_subclass(EX + "Cat", EX + "Animal"))
+        self.assertFalse(r.is_subclass(EX + "Animal", EX + "Cat"))
+        self.assertIn((EX + "tom", TYPE, EX + "Animal"), r)
+        self.assertIn(rdf.Triple(EX + "rex", TYPE, EX + "Dog"), r.inferred())
+        self.assertNotIn((EX + "tom", TYPE, EX + "Dog"), r)
+        self.assertNotIn("not a triple", r)
+        self.assertEqual(r.unsatisfiable_classes(), [EX + "CatDog"])
+        self.assertEqual(r.inconsistencies(), [])
+        self.assertEqual(r.superclasses(EX + "Cat"), [EX + "Animal", EX + "Cat", EX + "Mammal"])
+        steps = r.explain((EX + "tom", TYPE, EX + "Animal"))
+        assert steps is not None
+        self.assertEqual(steps[0].fact, (EX + "tom", TYPE, EX + "Animal"))
+        self.assertEqual(steps[0].rule, "cax-sco")
+        self.assertTrue(all(s.kind in ("asserted", "axiom", "inferred") for s in steps))
+        self.assertTrue(any(s.kind == "asserted" and s.fact == (EX + "tom", TYPE, EX + "Cat") for s in steps))
+        self.assertIsNone(r.explain((EX + "tom", TYPE, EX + "Dog")))
+        why = r.explain_unsatisfiable(EX + "CatDog")
+        assert why is not None
+        self.assertEqual((why[0].relation, why[0].rule), ("unsat", "class:cax-dw"))
+        with self.assertRaises(TypeError):
+            r.explain("abc")  # type: ignore[arg-type]
+        m = r.materialize("materialized")
+        self.assertEqual(m.parent_id, self.s.version_id)
+        change = cg.diff(self.s, m)
+        self.assertEqual(len(change.edge_attr_changes), len(r.inferred()))
+        self.assertEqual(m.parallel_edge(EX + "rex", EX + "Dog", TYPE), (1, {"inferred": True}))
+        self.assertIn("attr:inferred true", rdf.serialize(m, "turtle"))
+        self.assertTrue(repr(r).startswith("Reasoner(profile='owl-rl'"))
+        stats = r.stats
+        self.assertEqual(stats["mode"], "build")
+        self.assertGreater(stats["inserted_facts"], 0)
+        rdfs = ontology.reasoner(self.s, "rdfs")
+        self.assertIn((EX + "tom", TYPE, RDFS + "Resource"), rdfs)
+        self.assertEqual(rdfs.unsatisfiable_classes(), [])
+        self.assertIsNone(rdfs.explain_unsatisfiable(EX + "CatDog"))
+
+    def test_inconsistencies_and_their_explanations(self) -> None:
+        s = rdf.parse(self.doc + f":felix a <{EX}Cat>, <{EX}Dog> .", "turtle")
+        r = ontology.reasoner(s)
+        self.assertIn(ontology.Inconsistency("cax-dw", (EX + "felix", EX + "Cat", EX + "Dog")), r.inconsistencies())
+        steps = r.explain_inconsistency(r.inconsistencies()[0])
+        assert steps is not None
+        self.assertEqual(steps[0].relation, "inconsistent")
+        self.assertIsNone(r.explain_inconsistency(ontology.Inconsistency("cax-dw", (EX + "x",))))
+
+    def test_versions_policies_and_errors(self) -> None:
+        g = self.s.branch()
+        rdf.load_into(g, self.doc + f":kitty a <{EX}Cat> .", "turtle")
+        v2 = g.commit("v2")
+        r = ontology.reasoner(self.s)
+        moved = r.at(v2)
+        self.assertEqual(moved.mode, "incremental")
+        self.assertIn((EX + "kitty", TYPE, EX + "Animal"), moved)
+        self.assertNotIn((EX + "kitty", TYPE, EX + "Animal"), r)
+        rdf.load_into(g, self.doc.replace(":Mammal rdfs:subClassOf :Animal .", ""), "turtle")
+        v3 = g.commit("v3")
+        rebuilt = moved.at(v3)
+        self.assertEqual(rebuilt.mode, "rebuild")
+        self.assertIn("snapshot facts deleted", str(rebuilt.stats["reason"]))
+        dynamic = moved.with_policy("dynamic").at(v3)
+        self.assertEqual(dynamic.mode, "incremental")
+        self.assertEqual(dynamic.triples(), ontology.reasoner(v3).triples())
+        with self.assertRaises(cg.LineageError):
+            r.at(rdf.parse(self.doc, "turtle"))
+        with self.assertRaises(cg.LineageError):
+            moved.at(self.s)
+        simple = cg.Graph(directed=True)
+        simple.add_node("a")
+        with self.assertRaises(cg.GraphKindError):
+            ontology.reasoner(simple.commit())
+        with self.assertRaisesRegex(cg.InvalidValueError, "profile"):
+            ontology.reasoner(self.s, "owl-dl")  # type: ignore[arg-type]
+        with self.assertRaises(cg.InvalidValueError):
+            ontology.reasoner(self.s, policy="eager")  # type: ignore[arg-type]
+        with self.assertRaises(cg.LimitExceededError):
+            ontology.reasoner(self.s, max_facts=10)
+
+    def test_incremental_reasoning_equals_fresh_reasoning(self) -> None:
+        rnd = random.Random(5)
+        pool = sorted(generate(3, "owl-rl") | generate(4, "owl-rl"))
+        for profile in ("rdfs", "owl-rl"):
+            current: set[Triple3] = set(rnd.sample(pool, min(30, len(pool))))
+            base = rdf.parse(ntriples(current), "ntriples")
+            dynamic = ontology.reasoner(base, profile, policy="dynamic")
+            conservative = ontology.reasoner(base, profile)
+            tip = base
+            for _ in range(8):
+                for _ in range(3):
+                    if rnd.random() < 0.6:
+                        current.add(rnd.choice(pool))
+                    elif current:
+                        current.discard(rnd.choice(sorted(current)))
+                g = tip.branch()
+                rdf.load_into(g, ntriples(current), "ntriples")
+                tip = g.commit()
+                fresh = ontology.reasoner(tip, profile)
+                dynamic, conservative = dynamic.at(tip), conservative.at(tip)
+                for r in (dynamic, conservative):
+                    self.assertEqual(r.triples(), fresh.triples())
+                    self.assertEqual(r.unsatisfiable_classes(), fresh.unsatisfiable_classes())
+                    self.assertEqual(r.inconsistencies(), fresh.inconsistencies())
+                    self.assertEqual(r.equivalent_classes(), fresh.equivalent_classes())
+
+    def test_rules_table(self) -> None:
+        owl = ontology.rules("owl-rl")
+        names = [r.name for r in owl]
+        for table, rules in {
+            "OWL 2 RL table 4": [
+                "eq-ref",
+                "eq-sym",
+                "eq-trans",
+                "eq-rep-s",
+                "eq-rep-p",
+                "eq-rep-o",
+                "eq-diff1",
+                "eq-diff2",
+                "eq-diff3",
+            ],
+            "OWL 2 RL table 8": ["dt-type1", "dt-type2", "dt-eq", "dt-diff", "dt-not-type"],
+        }.items():
+            self.assertEqual([r.name for r in owl if r.table == table], rules)
+        self.assertEqual(len([n for n in names if not n.startswith("class:")]), 78)
+        self.assertEqual(
+            [r.name for r in owl if not r.covered], ["dt-type1", "dt-type2", "dt-eq", "dt-diff", "dt-not-type"]
+        )
+        rdfs = ontology.rules("rdfs")
+        self.assertEqual([r.name for r in rdfs if not r.covered], ["rdfD1", "rdfs1", "axiomatic triples"])
+        # The documentation lists every rule with the same coverage.
+        doc = (DOCS / "ontology.md").read_text(encoding="utf-8")
+        rows = dict(re.findall(r"^\| `([^`]+)` \| ([^|]+) \|", doc, flags=re.MULTILINE))
+        for rule in owl + rdfs:
+            self.assertIn(rule.name, rows, rule.name)
+            self.assertEqual(rows[rule.name].strip().startswith("covered"), rule.covered, rule.name)
+
+    def test_reasoners_are_shared_across_threads(self) -> None:
+        r = ontology.reasoner(self.s)
+        expected = r.triples()
+        results: list[bool] = []
+
+        def work() -> None:
+            for _ in range(20):
+                results.append(r.triples() == expected and r.is_subclass(EX + "Cat", EX + "Animal"))
+
+        threads = [threading.Thread(target=work) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(results, [True] * 80)
+
+
+def coherent(a: cg.Snapshot, b: cg.Snapshot, kept: list[ontology.Correspondence]) -> bool:
+    """Whether the kept correspondences make no class unsatisfiable that a and b leave
+    satisfiable, from fresh reasoners."""
+    union = rdf.serialize(a, "ntriples") + rdf.serialize(b, "ntriples")
+    before = set(ontology.reasoner(rdf.parse(union, "ntriples")).unsatisfiable_classes())
+    extra = "".join(f"<{s}> <{p}> <{o}> .\n" for s, p, o in (c.triple() for c in kept))
+    after = set(ontology.reasoner(rdf.parse(union + extra, "ntriples")).unsatisfiable_classes())
+    return after <= before
+
+
+class Alignment(unittest.TestCase):
+    def test_generated_pairs_are_aligned_and_scored(self) -> None:
+        pair = ontology.generate_pair(11, classes=50)
+        again = ontology.generate_pair(11, classes=50)
+        self.assertEqual(
+            (pair.a.content_digest(), pair.b.content_digest(), pair.reference),
+            (again.a.content_digest(), again.b.content_digest(), again.reference),
+        )
+        self.assertNotEqual(pair.b.content_digest(), ontology.generate_pair(12, classes=50).b.content_digest())
+        found = ontology.align(pair.a, pair.b)
+        self.assertEqual(found, ontology.align(pair.a, pair.b))
+        e = ontology.evaluate(found, pair.reference)
+        self.assertGreaterEqual(e.f1, 0.8, e)
+        self.assertEqual(e.true_positives + e.false_negatives, len(pair.reference))
+        self.assertTrue(all(c.source.startswith("http://example.org/a/") for c in found))
+        self.assertTrue(all(c.matcher in ("label", "synonym", "lexical", "structural") for c in found))
+        self.assertTrue(all(0.6 <= c.confidence <= 1.0 for c in found))
+        clean = ontology.generate_pair(11, classes=50, label_noise=0.0)
+        self.assertGreaterEqual(ontology.evaluate(ontology.align(clean.a, clean.b), clean.reference).f1, 0.97)
+        self.assertEqual(ontology.evaluate([], []), ontology.Evaluation(1.0, 1.0, 1.0, 0, 0, 0))
+        self.assertEqual(ontology.evaluate([("x:a", "x:b")], [("x:a", "x:b", "=", 0.2)]).f1, 1.0)
+        with self.assertRaises(cg.InvalidValueError):
+            ontology.generate_pair(1, label_noise=2.0)
+        with self.assertRaises(cg.InvalidValueError):
+            ontology.align(pair.a, pair.b, threshold=1.5)
+
+    def test_correspondences_are_triples(self) -> None:
+        c = ontology.Correspondence("http://a/x", "http://b/y")
+        self.assertEqual(c.triple(), rdf.Triple("http://a/x", OWL + "equivalentClass", "http://b/y"))
+        narrower = c._replace(relation="<", kind="property")
+        self.assertEqual(narrower.triple(), rdf.Triple("http://a/x", RDFS + "subPropertyOf", "http://b/y"))
+        broader = c._replace(relation=">")
+        self.assertEqual(broader.triple(), rdf.Triple("http://b/y", RDFS + "subClassOf", "http://a/x"))
+        self.assertEqual(broader.triple("skos").predicate, "http://www.w3.org/2004/02/skos/core#narrowMatch")
+        with self.assertRaises(ValueError):
+            c.triple("rdf")  # type: ignore[arg-type]
+
+
+class Repairs(unittest.TestCase):
+    def setUp(self) -> None:
+        self.a = rdf.parse(
+            f"PREFIX : <{EX}> PREFIX owl: <{OWL}>\n"
+            ":X1 a owl:Class ; owl:disjointWith :X2, :X3 . :X2 a owl:Class . :X3 a owl:Class .",
+            "turtle",
+        )
+        self.b = rdf.parse(f"PREFIX : <{EX}> PREFIX owl: <{OWL}>\n:Z a owl:Class .", "turtle")
+        self.alignment = [
+            ontology.Correspondence(EX + "X1", EX + "Z", "=", 0.9),
+            ontology.Correspondence(EX + "X2", EX + "Z", "=", 0.5),
+            ontology.Correspondence(EX + "X3", EX + "Z", "=", 0.5),
+        ]
+
+    def test_exact_and_greedy_repairs(self) -> None:
+        exact = ontology.repair(self.a, self.b, self.alignment)
+        self.assertEqual((exact.method, exact.optimal, exact.loss), ("exact", True, 0.9))
+        self.assertEqual([r.correspondence for r in exact.removed], [self.alignment[0]])
+        self.assertEqual(sorted(exact.unsatisfiable), [EX + "X1", EX + "X2", EX + "X3", EX + "Z"])
+        for removal in exact.removed:
+            self.assertTrue(removal.conflicts)
+            for conflict in removal.conflicts:
+                self.assertIn(removal.correspondence, conflict.correspondences)
+                self.assertEqual(conflict.explanation[0].relation, "unsat")
+                self.assertIn(removal.correspondence.triple(), [s.fact for s in conflict.explanation])
+        self.assertTrue(coherent(self.a, self.b, list(exact.kept)))
+        greedy = ontology.repair(self.a, self.b, self.alignment, method="greedy")
+        self.assertEqual((greedy.method, greedy.optimal, greedy.loss), ("greedy", False, 1.0))
+        self.assertTrue(coherent(self.a, self.b, list(greedy.kept)))
+        auto = ontology.repair(self.a, self.b, self.alignment, exact_limit=1)
+        self.assertEqual(auto.method, "greedy")
+        self.assertIn("exact_limit", str(auto.reason))
+        with self.assertRaises(cg.LimitExceededError):
+            ontology.repair(self.a, self.b, self.alignment, method="exact", exact_limit=1)
+        with self.assertRaises(cg.InvalidValueError):
+            ontology.repair(self.a, self.b, [(EX + "X1", EX + "Z", "=", 1.5)])
+        with self.assertRaises(cg.InvalidValueError):
+            ontology.repair(self.a, self.b, [(EX + "X1", EX + "Z", "~")])
+        with self.assertRaises(TypeError):
+            ontology.repair(self.a, self.b, [(EX + "X1", EX + "Z", "=", "high")])
+        with self.assertRaises(cg.InvalidValueError):
+            ontology.repair(self.a, self.b, self.alignment, method="optimal")  # type: ignore[arg-type]
+
+    def test_exact_repairs_are_minimal_against_enumeration(self) -> None:
+        rnd = random.Random(2)
+        repaired = 0
+        for _ in range(6):
+            names = [f"{EX}a{i}" for i in range(4)] + [f"{EX}b{i}" for i in range(3)]
+            sides = (names[:4], names[4:])
+            docs = []
+            for side in sides:
+                lines = [f"<{c}> <{TYPE}> <{OWL}Class> ." for c in side]
+                for k in range(1, len(side)):
+                    lines.append(f"<{side[k]}> <{RDFS}subClassOf> <{side[rnd.randrange(k)]}> .")
+                x, y = rnd.sample(side, 2)
+                lines.append(f"<{x}> <{OWL}disjointWith> <{y}> .")
+                docs.append(rdf.parse("\n".join(lines), "ntriples"))
+            a, b = docs
+            alignment: list[ontology.Correspondence] = []
+            while len(alignment) < 5:
+                c = ontology.Correspondence(
+                    rnd.choice(sides[0]), rnd.choice(sides[1]), rnd.choice(["=", "=", "<", ">"]), rnd.randint(1, 9) / 10
+                )
+                if all(d.triple() != c.triple() for d in alignment):
+                    alignment.append(c)
+            r = ontology.repair(a, b, alignment)
+            self.assertTrue(r.optimal)
+            best: tuple[float, int] | None = None
+            for mask in range(1 << len(alignment)):
+                removed = [c for i, c in enumerate(alignment) if mask >> i & 1]
+                kept = [c for i, c in enumerate(alignment) if not mask >> i & 1]
+                key = (round(sum(c.confidence for c in removed), 6), len(removed))
+                if (best is None or key < best) and coherent(a, b, kept):
+                    best = key
+            assert best is not None
+            self.assertEqual((round(r.loss, 6), len(r.removed)), best)
+            self.assertTrue(coherent(a, b, list(r.kept)))
+            repaired += bool(r.removed)
+        self.assertGreater(repaired, 1)
+
+
+class Integrations(unittest.TestCase):
+    def test_integration_keeps_provenance_through_rdf(self) -> None:
+        pair = ontology.generate_pair(4, classes=30)
+        found = ontology.align(pair.a, pair.b)
+        out = ontology.integrate(pair.a, pair.b, found, provenance="unit test", message="merged")
+        self.assertEqual(out.snapshot.parent_id, pair.a.version_id)
+        self.assertEqual(out.snapshot.message, "merged")
+        assert out.repair is not None
+        self.assertEqual(len(out.correspondences) + len(out.repair.removed), len(found))
+        self.assertEqual(out.report["written"], len(out.correspondences))
+        self.assertEqual(out.report["unsatisfiable"], [])
+        c = out.correspondences[0]
+        s, p, o = c.triple()
+        _, attrs = out.snapshot.parallel_edge(s, o, p)
+        self.assertEqual(attrs, {"confidence": c.confidence, "matcher": c.matcher, "provenance": "unit test"})
+        # The annotations survive Turtle and N-Triples.
+        for fmt in ("turtle", "ntriples"):
+            text = rdf.serialize(out.snapshot, fmt)
+            self.assertEqual(rdf.parse(text, fmt).content_digest(), out.snapshot.content_digest())
+        self.assertIn('attr:provenance "unit test"', rdf.serialize(out.snapshot, "turtle"))
+        # The taxonomy is a DAG without transitive edges whose nodes hold their members.
+        t = out.taxonomy
+        self.assertEqual(cg.algorithms.transitive_reduction(t).edges(), t.edges())
+        members = [m for n in t.nodes() for m in t.node_attrs(n)["members"]]  # type: ignore[union-attr]
+        self.assertEqual(len(members), len(set(members)))
+        self.assertEqual(out.report["groups"], t.node_count)
+        merged = [n for n in t.nodes() if t.node_attrs(n)["ontologies"] == ["a", "b"]]
+        self.assertEqual(len(merged), out.report["merged_groups"])
+        r = ontology.reasoner(out.snapshot)
+        for n in merged:
+            group = t.node_attrs(n)["members"]
+            assert isinstance(group, list)
+            self.assertIn(sorted(group), r.equivalent_classes())
+        skos = ontology.integrate(pair.a, pair.b, found, vocabulary="skos", repair=False)
+        self.assertIsNone(skos.repair)
+        self.assertEqual(skos.report["merged_groups"], 0)
+        with self.assertRaises(cg.InvalidValueError):
+            ontology.integrate(pair.a, pair.b, found, vocabulary="rdf")  # type: ignore[arg-type]
+
+
+if __name__ == "__main__":
+    unittest.main()

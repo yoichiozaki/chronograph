@@ -16,3 +16,7 @@ scipy==1.18.1; python_version == "3.13"
 # is within the 7-day cooldown.
 rdflib==7.6.0
 pyparsing==3.3.3
+# owlrl is the independent OWL 2 RL and RDFS oracle of tests/python/test_ontology.py (published
+# 2026-07-08, outside the cooldown; it needs rdflib >= 7.6.0, pinned above). It is pure Python, so
+# one pin serves every interpreter, free-threaded ones included.
+owlrl==7.6.2

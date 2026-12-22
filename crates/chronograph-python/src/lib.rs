@@ -24,6 +24,7 @@ mod dominators;
 mod incremental;
 mod lp;
 mod multi;
+mod ontology;
 mod query;
 mod rdf;
 mod repo;
@@ -3297,5 +3298,6 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     algorithms::register(m)?;
     lp::register(m)?;
     rdf::register(m)?;
+    ontology::register(m)?;
     Ok(())
 }

@@ -19,6 +19,7 @@ from chronograph._types import AttrInput, AttrValue
 __all__ = [
     "SNAPSHOT_FORMAT_VERSION",
     "_RDF_ATTRIBUTE_NAMESPACE",
+    "_Reasoner",
     "CommitInfo",
     "Components",
     "CoreNumbers",
@@ -45,6 +46,13 @@ __all__ = [
     "_execute",
     "_float_from_bits",
     "_label_propagation",
+    "_ontology_align",
+    "_ontology_evaluate",
+    "_ontology_generate",
+    "_ontology_integrate",
+    "_ontology_reasoner",
+    "_ontology_repair",
+    "_ontology_rules",
     "_open_remote_repository",
     "_open_repository",
     "_pagerank",
@@ -1332,6 +1340,103 @@ def _rdf_compare(a: str, b: str) -> Literal[-1, 0, 1] | None: ...
 def _rdf_double(x: float) -> str: ...
 def _rdf_expand(curie: str, prefixes: Sequence[tuple[str, str]]) -> str: ...
 def _rdf_compact(iri: str, prefixes: Sequence[tuple[str, str]]) -> str | None: ...
+
+# Ontology toolkit (wrapped by chronograph.ontology).
+
+_OntologyStep = tuple[str, list[str], str | None, str, list[int]]
+_OntologyCorrespondence = tuple[str, str, str, float, str, str]
+_OntologyRepair = tuple[
+    list[_OntologyCorrespondence],
+    list[int],
+    list[tuple[int, list[int]]],
+    list[tuple[str, list[int], list[_OntologyStep]]],
+    str,
+    bool,
+    int,
+    list[str],
+    list[str],
+    str | None,
+    int,
+]
+
+@final
+class _Reasoner:
+    """The native reasoner (wrapped by ``chronograph.ontology.Reasoner``)."""
+
+    def __new__(cls, _: Never, /) -> Self: ...
+    @property
+    def profile(self) -> str: ...
+    @property
+    def snapshot(self) -> Snapshot: ...
+    @property
+    def version_id(self) -> str: ...
+    @property
+    def mode(self) -> Mode: ...
+    @property
+    def policy(self) -> Policy: ...
+    @property
+    def fact_count(self) -> int: ...
+    @property
+    def stats(self) -> DatalogStats: ...
+    def triples(self) -> list[tuple[str, str, str]]: ...
+    def inferred(self) -> list[tuple[str, str, str]]: ...
+    def contains(self, s: str, p: str, o: str) -> bool: ...
+    def classes(self) -> list[str]: ...
+    def is_subclass(self, a: str, b: str) -> bool: ...
+    def superclasses(self, c: str) -> list[str]: ...
+    def subsumptions(self) -> list[tuple[str, str]]: ...
+    def equivalent_classes(self) -> list[list[str]]: ...
+    def unsatisfiable_classes(self) -> list[str]: ...
+    def is_unsatisfiable(self, c: str) -> bool: ...
+    def inconsistencies(self) -> list[tuple[str, list[str]]]: ...
+    def explain(self, s: str, p: str, o: str) -> list[_OntologyStep] | None: ...
+    def explain_unsatisfiable(self, c: str) -> list[_OntologyStep] | None: ...
+    def explain_inconsistency(self, rule: str, terms: Sequence[str]) -> list[_OntologyStep] | None: ...
+    def materialize(self, message: str = "") -> Snapshot: ...
+    def at(self, target: Snapshot) -> _Reasoner: ...
+    def with_policy(self, policy: str) -> _Reasoner: ...
+
+def _ontology_reasoner(snapshot: Snapshot, profile: str, policy: str, max_facts: int, max_work: int) -> _Reasoner: ...
+def _ontology_rules(profile: str) -> list[tuple[str, str, bool, str]]: ...
+def _ontology_align(
+    a: Snapshot, b: Snapshot, threshold: float, structural: bool, properties: bool, subsumptions: bool
+) -> list[_OntologyCorrespondence]: ...
+def _ontology_evaluate(
+    found: Sequence[_OntologyCorrespondence], reference: Sequence[_OntologyCorrespondence]
+) -> tuple[float, float, float, int, int, int]: ...
+def _ontology_repair(
+    a: Snapshot,
+    b: Snapshot,
+    alignment: Sequence[_OntologyCorrespondence],
+    method: str,
+    profile: str,
+    exact_limit: int,
+    max_nodes: int,
+) -> _OntologyRepair: ...
+def _ontology_integrate(
+    a: Snapshot,
+    b: Snapshot,
+    alignment: Sequence[_OntologyCorrespondence],
+    repair: bool,
+    method: str,
+    profile: str,
+    exact_limit: int,
+    max_nodes: int,
+    vocabulary: str,
+    provenance: str,
+    message: str,
+) -> tuple[Snapshot, Snapshot, list[_OntologyCorrespondence], _OntologyRepair | None, dict[str, int | list[str]]]: ...
+def _ontology_generate(
+    seed: int,
+    classes: int,
+    properties: int,
+    synonyms: float,
+    label_noise: float,
+    structure_noise: float,
+    drop: float,
+    extra: float,
+    disjointness: float,
+) -> tuple[Snapshot, Snapshot, list[_OntologyCorrespondence]]: ...
 
 # Algorithm library (re-exported by chronograph.algorithms).
 

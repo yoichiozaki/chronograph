@@ -1,0 +1,502 @@
+//! Bindings of the ontology toolkit used by `chronograph.ontology`: the reasoner, alignment,
+//! repair, integration and the synthetic generator. The documented API is the Python module;
+//! these are its native half.
+
+use chronograph_core as core;
+use core::datalog::DatalogOptions;
+use core::ontology::{
+    AlignOptions, Correspondence, EntityKind, Explanation, Inconsistency, IntegrateOptions,
+    PairOptions, Profile, Reasoner, Relation, Repair, RepairMethod, RepairOptions, Vocabulary,
+    align, evaluate, generate_pair, integrate, repair, rule_table,
+};
+use pyo3::prelude::*;
+use pyo3::types::PyDict;
+
+use crate::datalog::datalog_stats;
+use crate::{IntoPyResult, PySnapshot, exc, parse_policy, to_py_err};
+
+fn profile_arg(name: &str) -> PyResult<Profile> {
+    Profile::from_name(name).ok_or_else(|| {
+        exc::InvalidValueError::new_err((format!(
+            "profile must be 'rdfs' or 'owl-rl', not '{name}'"
+        ),))
+    })
+}
+
+type Triple = (String, String, String);
+/// `(relation, fact, rule, kind, premises)`.
+type StepTuple = (
+    &'static str,
+    Vec<String>,
+    Option<&'static str>,
+    &'static str,
+    Vec<usize>,
+);
+
+fn steps(e: Option<Explanation>) -> Option<Vec<StepTuple>> {
+    e.map(|steps| {
+        steps
+            .into_iter()
+            .map(|s| (s.relation, s.fact, s.rule, s.kind.as_str(), s.premises))
+            .collect()
+    })
+}
+
+/// The native reasoner (see ``chronograph.ontology.Reasoner``).
+#[pyclass(name = "_Reasoner", module = "chronograph._native", frozen, weakref)]
+pub(crate) struct PyReasoner {
+    inner: Reasoner,
+}
+
+#[pymethods]
+impl PyReasoner {
+    #[getter]
+    fn profile(&self) -> &'static str {
+        self.inner.profile().as_str()
+    }
+
+    #[getter]
+    fn snapshot(&self) -> PySnapshot {
+        PySnapshot {
+            inner: self.inner.snapshot().clone(),
+        }
+    }
+
+    #[getter]
+    fn version_id(&self) -> String {
+        self.inner.version_id().to_string()
+    }
+
+    #[getter]
+    fn mode(&self) -> &'static str {
+        self.inner.mode().as_str()
+    }
+
+    #[getter]
+    fn policy(&self) -> &'static str {
+        self.inner.policy().as_str()
+    }
+
+    #[getter]
+    fn fact_count(&self) -> u64 {
+        self.inner.fact_count()
+    }
+
+    #[getter]
+    fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        datalog_stats(py, self.inner.stats())
+    }
+
+    fn triples(&self, py: Python<'_>) -> Vec<Triple> {
+        let me = self.inner.clone();
+        py.detach(move || me.triples())
+    }
+
+    fn inferred(&self, py: Python<'_>) -> Vec<Triple> {
+        let me = self.inner.clone();
+        py.detach(move || me.inferred())
+    }
+
+    fn contains(&self, s: &str, p: &str, o: &str) -> bool {
+        self.inner.contains(s, p, o)
+    }
+
+    fn classes(&self, py: Python<'_>) -> Vec<String> {
+        let me = self.inner.clone();
+        py.detach(move || me.classes())
+    }
+
+    fn is_subclass(&self, a: &str, b: &str) -> bool {
+        self.inner.is_subclass(a, b)
+    }
+
+    fn superclasses(&self, py: Python<'_>, c: &str) -> Vec<String> {
+        let (me, c) = (self.inner.clone(), c.to_owned());
+        py.detach(move || me.superclasses(&c))
+    }
+
+    fn subsumptions(&self, py: Python<'_>) -> Vec<(String, String)> {
+        let me = self.inner.clone();
+        py.detach(move || me.subsumptions())
+    }
+
+    fn equivalent_classes(&self, py: Python<'_>) -> Vec<Vec<String>> {
+        let me = self.inner.clone();
+        py.detach(move || me.equivalent_classes())
+    }
+
+    fn unsatisfiable_classes(&self, py: Python<'_>) -> Vec<String> {
+        let me = self.inner.clone();
+        py.detach(move || me.unsatisfiable_classes())
+    }
+
+    fn is_unsatisfiable(&self, c: &str) -> bool {
+        self.inner.is_unsatisfiable(c)
+    }
+
+    fn inconsistencies(&self, py: Python<'_>) -> Vec<(String, Vec<String>)> {
+        let me = self.inner.clone();
+        py.detach(move || {
+            me.inconsistencies()
+                .into_iter()
+                .map(|i| (i.rule, i.terms))
+                .collect()
+        })
+    }
+
+    fn explain(
+        &self,
+        py: Python<'_>,
+        s: &str,
+        p: &str,
+        o: &str,
+    ) -> PyResult<Option<Vec<StepTuple>>> {
+        let (me, s, p, o) = (self.inner.clone(), s.to_owned(), p.to_owned(), o.to_owned());
+        py.detach(move || me.explain(&s, &p, &o)).py().map(steps)
+    }
+
+    fn explain_unsatisfiable(&self, py: Python<'_>, c: &str) -> PyResult<Option<Vec<StepTuple>>> {
+        let (me, c) = (self.inner.clone(), c.to_owned());
+        py.detach(move || me.explain_unsatisfiable(&c))
+            .py()
+            .map(steps)
+    }
+
+    fn explain_inconsistency(
+        &self,
+        py: Python<'_>,
+        rule: &str,
+        terms: Vec<String>,
+    ) -> PyResult<Option<Vec<StepTuple>>> {
+        let me = self.inner.clone();
+        let i = Inconsistency::new(rule, terms);
+        py.detach(move || me.explain_inconsistency(&i))
+            .py()
+            .map(steps)
+    }
+
+    #[pyo3(signature = (message = ""))]
+    fn materialize(&self, py: Python<'_>, message: &str) -> PyResult<PySnapshot> {
+        let (me, message) = (self.inner.clone(), message.to_owned());
+        let inner = py.detach(move || me.materialize(&message)).py()?;
+        Ok(PySnapshot { inner })
+    }
+
+    fn at(&self, py: Python<'_>, target: PyRef<'_, PySnapshot>) -> PyResult<PyReasoner> {
+        let (me, snap) = (self.inner.clone(), target.inner.clone());
+        let inner = py.detach(move || me.at(&snap)).py()?;
+        Ok(PyReasoner { inner })
+    }
+
+    fn with_policy(&self, policy: &str) -> PyResult<PyReasoner> {
+        Ok(PyReasoner {
+            inner: self.inner.with_policy(parse_policy(policy)?),
+        })
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (snapshot, profile, policy, max_facts, max_work))]
+fn _ontology_reasoner(
+    py: Python<'_>,
+    snapshot: PyRef<'_, PySnapshot>,
+    profile: &str,
+    policy: &str,
+    max_facts: u64,
+    max_work: u64,
+) -> PyResult<PyReasoner> {
+    let profile = profile_arg(profile)?;
+    let options = DatalogOptions::new()
+        .with_policy(parse_policy(policy)?)
+        .with_max_facts(max_facts)
+        .with_max_work(max_work);
+    let snap = snapshot.inner.clone();
+    let inner = py
+        .detach(move || Reasoner::build_with(&snap, profile, options))
+        .map_err(to_py_err)?;
+    Ok(PyReasoner { inner })
+}
+
+/// `(name, table, covered, note)` for every rule of a profile.
+#[pyfunction]
+fn _ontology_rules(
+    profile: &str,
+) -> PyResult<Vec<(&'static str, &'static str, bool, &'static str)>> {
+    Ok(rule_table(profile_arg(profile)?)
+        .into_iter()
+        .map(|r| (r.name, r.table.as_str(), r.covered, r.note))
+        .collect())
+}
+
+/// `(source, target, relation, confidence, kind, matcher)`.
+type CorrespondenceTuple = (String, String, &'static str, f64, &'static str, String);
+/// A correspondence given from Python, its fields' types checked by the Python module.
+type CorrespondenceArg = (String, String, String, f64, String, String);
+
+fn correspondence_tuple(c: &Correspondence) -> CorrespondenceTuple {
+    (
+        c.source.clone(),
+        c.target.clone(),
+        c.relation.as_str(),
+        c.confidence,
+        c.kind.as_str(),
+        c.matcher.clone(),
+    )
+}
+
+fn invalid(message: String) -> PyErr {
+    exc::InvalidValueError::new_err((message,))
+}
+
+fn alignment_arg(items: Vec<CorrespondenceArg>) -> PyResult<Vec<Correspondence>> {
+    items
+        .into_iter()
+        .map(|(source, target, relation, confidence, kind, matcher)| {
+            let relation = Relation::from_name(&relation).ok_or_else(|| {
+                invalid(format!("a relation is '=', '<' or '>', not '{relation}'"))
+            })?;
+            let kind = EntityKind::from_name(&kind)
+                .ok_or_else(|| invalid(format!("a kind is 'class' or 'property', not '{kind}'")))?;
+            Ok(Correspondence::new(
+                source, target, relation, kind, confidence, matcher,
+            ))
+        })
+        .collect()
+}
+
+#[pyfunction]
+#[pyo3(signature = (a, b, threshold, structural, properties, subsumptions))]
+fn _ontology_align(
+    py: Python<'_>,
+    a: PyRef<'_, PySnapshot>,
+    b: PyRef<'_, PySnapshot>,
+    threshold: f64,
+    structural: bool,
+    properties: bool,
+    subsumptions: bool,
+) -> PyResult<Vec<CorrespondenceTuple>> {
+    let (a, b) = (a.inner.clone(), b.inner.clone());
+    let options = AlignOptions::new()
+        .with_threshold(threshold)
+        .with_structural(structural)
+        .with_properties(properties)
+        .with_subsumptions(subsumptions);
+    let found = py.detach(move || align(&a, &b, &options)).py()?;
+    Ok(found.iter().map(correspondence_tuple).collect())
+}
+
+/// `(precision, recall, f1, true positives, false positives, false negatives)`.
+#[pyfunction]
+fn _ontology_evaluate(
+    found: Vec<CorrespondenceArg>,
+    reference: Vec<CorrespondenceArg>,
+) -> PyResult<(f64, f64, f64, usize, usize, usize)> {
+    let e = evaluate(&alignment_arg(found)?, &alignment_arg(reference)?);
+    Ok((
+        e.precision,
+        e.recall,
+        e.f1,
+        e.true_positives,
+        e.false_positives,
+        e.false_negatives,
+    ))
+}
+
+/// `(class, correspondence indexes, explanation)`.
+type ConflictTuple = (String, Vec<usize>, Vec<StepTuple>);
+/// `(alignment, kept, removed [(index, conflicts)], conflicts, method, optimal, loss,
+/// unsatisfiable, preexisting, reason, updates)`.
+type RepairTuple = (
+    Vec<CorrespondenceTuple>,
+    Vec<usize>,
+    Vec<(usize, Vec<usize>)>,
+    Vec<ConflictTuple>,
+    &'static str,
+    bool,
+    u64,
+    Vec<String>,
+    Vec<String>,
+    Option<String>,
+    u64,
+);
+
+fn repair_tuple(r: Repair) -> RepairTuple {
+    (
+        r.alignment.iter().map(correspondence_tuple).collect(),
+        r.kept,
+        r.removed
+            .into_iter()
+            .map(|x| (x.index, x.conflicts))
+            .collect(),
+        r.conflicts
+            .into_iter()
+            .map(|c| {
+                let steps = steps(Some(c.explanation)).unwrap_or_default();
+                (c.class, c.correspondences, steps)
+            })
+            .collect(),
+        r.method.as_str(),
+        r.optimal,
+        r.loss,
+        r.unsatisfiable,
+        r.preexisting,
+        r.reason,
+        r.updates,
+    )
+}
+
+fn repair_options(
+    method: &str,
+    profile: &str,
+    exact_limit: usize,
+    max_nodes: u64,
+) -> PyResult<RepairOptions> {
+    let method = RepairMethod::from_name(method).ok_or_else(|| {
+        invalid(format!(
+            "method must be 'auto', 'greedy' or 'exact', not '{method}'"
+        ))
+    })?;
+    Ok(RepairOptions::new()
+        .with_method(method)
+        .with_profile(profile_arg(profile)?)
+        .with_exact_limit(exact_limit)
+        .with_max_nodes(max_nodes))
+}
+
+#[pyfunction]
+#[pyo3(signature = (a, b, alignment, method, profile, exact_limit, max_nodes))]
+#[allow(clippy::too_many_arguments)]
+fn _ontology_repair(
+    py: Python<'_>,
+    a: PyRef<'_, PySnapshot>,
+    b: PyRef<'_, PySnapshot>,
+    alignment: Vec<CorrespondenceArg>,
+    method: &str,
+    profile: &str,
+    exact_limit: usize,
+    max_nodes: u64,
+) -> PyResult<RepairTuple> {
+    let (a, b) = (a.inner.clone(), b.inner.clone());
+    let alignment = alignment_arg(alignment)?;
+    let options = repair_options(method, profile, exact_limit, max_nodes)?;
+    let r = py
+        .detach(move || repair(&a, &b, &alignment, &options))
+        .py()?;
+    Ok(repair_tuple(r))
+}
+
+/// `(snapshot, taxonomy, correspondences, repair, report)`.
+type IntegrationTuple<'py> = (
+    PySnapshot,
+    PySnapshot,
+    Vec<CorrespondenceTuple>,
+    Option<RepairTuple>,
+    Bound<'py, PyDict>,
+);
+
+#[pyfunction]
+#[pyo3(signature = (a, b, alignment, repair, method, profile, exact_limit, max_nodes, vocabulary, provenance, message))]
+#[allow(clippy::too_many_arguments)]
+fn _ontology_integrate<'py>(
+    py: Python<'py>,
+    a: PyRef<'_, PySnapshot>,
+    b: PyRef<'_, PySnapshot>,
+    alignment: Vec<CorrespondenceArg>,
+    repair: bool,
+    method: &str,
+    profile: &str,
+    exact_limit: usize,
+    max_nodes: u64,
+    vocabulary: &str,
+    provenance: String,
+    message: String,
+) -> PyResult<IntegrationTuple<'py>> {
+    let (a, b) = (a.inner.clone(), b.inner.clone());
+    let alignment = alignment_arg(alignment)?;
+    let vocabulary = Vocabulary::from_name(vocabulary).ok_or_else(|| {
+        invalid(format!(
+            "vocabulary must be 'owl' or 'skos', not '{vocabulary}'"
+        ))
+    })?;
+    let options = IntegrateOptions::new()
+        .with_repair(repair)
+        .with_repair_options(repair_options(method, profile, exact_limit, max_nodes)?)
+        .with_vocabulary(vocabulary)
+        .with_provenance(provenance)
+        .with_message(message);
+    let out = py
+        .detach(move || integrate(&a, &b, &alignment, &options))
+        .py()?;
+    let r = &out.report;
+    let report = PyDict::new(py);
+    report.set_item("triples", r.triples)?;
+    report.set_item("classes", r.classes)?;
+    report.set_item("groups", r.groups)?;
+    report.set_item("merged_groups", r.merged_groups)?;
+    report.set_item("taxonomy_edges", r.taxonomy_edges)?;
+    report.set_item("correspondences", r.correspondences)?;
+    report.set_item("removed", r.removed)?;
+    report.set_item("written", r.written)?;
+    report.set_item("already_asserted", r.already_asserted)?;
+    report.set_item("cross_subsumptions", r.cross_subsumptions)?;
+    report.set_item("unsatisfiable", r.unsatisfiable.clone())?;
+    report.set_item("inconsistencies", r.inconsistencies)?;
+    Ok((
+        PySnapshot {
+            inner: out.snapshot,
+        },
+        PySnapshot {
+            inner: out.taxonomy,
+        },
+        out.correspondences
+            .iter()
+            .map(correspondence_tuple)
+            .collect(),
+        out.repair.map(repair_tuple),
+        report,
+    ))
+}
+
+#[pyfunction]
+#[pyo3(signature = (seed, classes, properties, synonyms, label_noise, structure_noise, drop, extra, disjointness))]
+#[allow(clippy::too_many_arguments)]
+fn _ontology_generate(
+    py: Python<'_>,
+    seed: u64,
+    classes: usize,
+    properties: usize,
+    synonyms: f64,
+    label_noise: f64,
+    structure_noise: f64,
+    drop: f64,
+    extra: f64,
+    disjointness: f64,
+) -> PyResult<(PySnapshot, PySnapshot, Vec<CorrespondenceTuple>)> {
+    let options = PairOptions::new()
+        .with_classes(classes)
+        .with_properties(properties)
+        .with_synonyms(synonyms)
+        .with_label_noise(label_noise)
+        .with_structure_noise(structure_noise)
+        .with_drop(drop, extra)
+        .with_disjointness(disjointness);
+    let pair = py.detach(move || generate_pair(seed, &options)).py()?;
+    Ok((
+        PySnapshot { inner: pair.a },
+        PySnapshot { inner: pair.b },
+        pair.reference.iter().map(correspondence_tuple).collect(),
+    ))
+}
+
+/// Adds the ontology functions to the extension module.
+pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<PyReasoner>()?;
+    m.add_function(wrap_pyfunction!(_ontology_reasoner, m)?)?;
+    m.add_function(wrap_pyfunction!(_ontology_rules, m)?)?;
+    m.add_function(wrap_pyfunction!(_ontology_align, m)?)?;
+    m.add_function(wrap_pyfunction!(_ontology_evaluate, m)?)?;
+    m.add_function(wrap_pyfunction!(_ontology_repair, m)?)?;
+    m.add_function(wrap_pyfunction!(_ontology_integrate, m)?)?;
+    m.add_function(wrap_pyfunction!(_ontology_generate, m)?)?;
+    Ok(())
+}
