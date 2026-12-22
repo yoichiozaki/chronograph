@@ -5,7 +5,8 @@ Chronograph runs in browsers and JavaScript runtimes as a WebAssembly module bui
 JSON request/response protocol. The module has no dependencies and imports nothing from its host,
 so it runs in any WebAssembly engine with no access to the network, files or clock. The
 [Playground](https://yoichiozaki.github.io/chronograph/playground/) is a complete application
-built on it.
+built on it, and so is the [Ontology Studio](ontology-studio.md), which integrates two
+ontologies with the RDF, ontology, SHACL, SPARQL and standing-query operations.
 
 ```js
 import { load } from "./chronograph.js";

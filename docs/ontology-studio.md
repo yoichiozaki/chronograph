@@ -1,0 +1,354 @@
+# Ontology Studio
+
+A browser application that integrates two ontologies end to end on Chronograph's WebAssembly
+build: it loads the sources, aligns them, reasons over the result, finds and repairs incoherence,
+validates instance data with SHACL, lets two curators work on branches, merges their work with
+its conflicts, queries with SPARQL, Cypher and Datalog, and exports with provenance. Every step
+is a commit of one versioned knowledge graph, and three incremental indexes — an OWL 2 RL
+reasoner, a SHACL validator and a standing query that lists the alignment — follow every version
+with `at()`. Everything runs in the tab: there is no server, and every number on the
+[interactive page](https://yoichiozaki.github.io/chronograph/demo/ontology/) is computed by the
+engine when you open it.
+
+> **Synthetic data.** The two ontologies, the case reports and the shapes come from a seeded
+> generator in this repository (`scripts/ontology_studio_data.py`); the medical terms are common
+> words arranged for the demonstration. It is not a medical classification, and no third-party
+> ontology data is used.
+
+## The workflow
+
+| View | What it shows | Engine operations |
+|---|---|---|
+| Sources | the clinic's classification and the registry's, their figures and class trees; the case reports and the shapes | `rdf_parse`, `rdf_commit`, `content`, `query` |
+| Alignment | the aligner's candidates with their confidence and evidence (the matcher), scored against the reference; the correspondences a version holds; accepting or rejecting one is a commit on the selected branch | `ontology_align`, `ontology_evaluate`, `commit`, `standing_query` |
+| Reasoning | the unsatisfiable classes and inconsistencies of the viewed version with their derivations; how the reasoner reached the version (build, incremental update or rebuild, with its counters and time); a comparison with a fresh reasoner | `index` (`reasoner`), `index_at`, `index_read`, `explain`, `ontology_rules` |
+| Repair | the correspondences to remove so that no class is unsatisfiable, with the conflicts and their derivations; applying it is a commit | `ontology_repair`, `commit` |
+| Validation | the SHACL report of the viewed version, kept current by `index_at`, with the update's counters; the report graph as Turtle | `index` (`shacl`), `index_at`, `index_read`, `shacl_report`, `rdf_serialize` |
+| Curators | Alice's and Bob's branches with their scenario, a three-way merge and its conflict view, the semantic conflict the reasoner finds after the merge, and undo | `commit`, `merge`, `revert`, `apply_diff`, `diff` |
+| Query | SPARQL queries and updates, Cypher (and a watched Cypher query that follows the branch as a standing query), Datalog with explanations | `sparql_query`, `sparql_update`, `query`, `index` (`standing_query`, `datalog`), `standing_changes`, `explain` |
+| Export | the viewed version as Turtle, TriG, N-Triples or N-Quads, with the correspondences' provenance as RDF 1.2 annotations and, optionally, the entailments marked `attr:inferred` | `rdf_serialize`, `ontology_materialize` |
+| History | every commit of every branch with its figures and how each index reached it, a chart, and the triple-level difference between two versions | `diff` and the indexes above |
+
+The views read the version chosen in the bar at the top; actions commit on the head of the
+selected branch and then show the new version. Version IDs (`1:25`) count every snapshot of the
+lineage, including the scratch versions a repair creates, so they are not consecutive.
+
+## The data
+
+`scripts/ontology_studio_data.py` writes the bundle into `site/demo/ontology/data`, where it is
+committed and served with the page: `clinic.ttl`, `registry.ttl`, `cases.ttl`, `shapes.ttl` and
+`bundle.json`, the manifest with the reference alignment, the deliberate errors, the injected
+case errors and the curators' scenario. It uses the standard library only and its own
+pseudo-random generator (SplitMix64), so a seed gives the same bytes on every platform and Python
+version; `--check` compares the committed bundle with the generator's output, and the site build
+refuses a bundle that differs from it.
+
+- **Two ontologies of one inventory.** About 330 concepts of anatomy, diseases, injuries and
+  pathogens, written for this demo, are the common ground. The *clinic*
+  (`http://clinic.example/onto#`) names its classes after their labels
+  (`clinic:MyocardialInfarction`), uses `rdfs:label` and `skos:altLabel`, and keeps some
+  categories disjoint: anatomical entities, diseases, injuries and organisms, and the four kinds
+  of infection. The *registry* (`http://registry.example/rd/`) uses opaque codes (`rd:R10941`),
+  British spelling, inverted labels ("Pancreatitis, acute"), synonyms as preferred labels,
+  `skos:prefLabel` or `rdfs:label`, `oboInOwl` synonyms, a coarser hierarchy in places, and a few
+  classes the other lacks. The seed decides which labels are perturbed (typos, inversions,
+  swapped synonyms), which classes lose their label, and some structure noise. Diseases carry
+  `owl:someValuesFrom` restrictions for their location and their agent.
+- **The reference alignment** pairs the classes and properties that come from the same concept.
+- **Three deliberate modelling errors.** The registry files tuberculosis under viral infections
+  and the vermiform appendix under digestive system diseases; and the clinic's *Shock*
+  (circulatory) shares its name with the registry's *Electric shock* (synonym "Shock"), an
+  injury. Each makes the integrated ontology incoherent through the clinic's disjointness axioms.
+- **Case reports.** 160 cases, half coded with the clinic's classes and half with the registry's,
+  each with an ID, a patient, an onset date, a diagnosis and usually a site. Sixteen carry an
+  injected error (a missing onset, a malformed ID, an invalid date, a birth year before 1900, an
+  uncoded sex, two diagnoses, an anatomical structure or an unknown code as diagnosis, a missing
+  patient, a disease as site), and one registry case is coded with the registry's appendix: an
+  error that the registry's own misclassification hides.
+- **Shapes.** A case has one ID of the form `C-0000`, one patient, one onset date, one diagnosis
+  and at most one site; a patient has a birth year between 1900 and 2026 and a coded sex. A
+  diagnosis must lead to the clinic's *Disease* or *Injury*, and a site to its *Anatomical
+  entity*, along the path `(rdfs:subClassOf | owl:equivalentClass | ^owl:equivalentClass)*`, so a
+  registry code conforms only once the alignment connects it. A warning asks for a label on every
+  class.
+- **The curators' scenario.** Alice and Bob both fix the tuberculosis error and accept
+  *Tuberculosis = TB* again, with different provenance; Alice also states that every pneumonia is
+  an infectious disease, and Bob fixes the appendix, accepts it again and states that chemical
+  pneumonitis is not infectious.
+
+## What the engine finds on the bundled data
+
+Observed with the bundled data (seed 7) in Node.js and in headless Chrome. The checks in
+`tests/wasm/ontology_studio.mjs` and `tests/python/test_ontology_studio.py` assert every
+qualitative claim below against the manifest (the claims about the errors and the repair for
+seeds 1–3 too), never against numbers copied from a run.
+
+- **Sources.** The clinic has 323 classes in 1,762 triples, the registry 316 classes in 1,584
+  triples, 7 of them without a label. The reference alignment has 313 pairs (2 of them between
+  properties).
+- **Alignment.** The aligner proposes 297 candidates (239 by equal labels, 35 by synonyms, 23 by
+  lexical similarity): precision 0.997, recall 0.946, F1 0.970. The one false positive is the
+  homonym *Shock = Electric shock* (0.9, a synonym). The 17 pairs it misses are the unlabeled
+  registry codes, typos ("Renal glomeurlus", "Artery, pumlonary"), British spellings of words it
+  cannot pair ("Leukaemia") and synonyms the other side lacks ("Cranium", "Gluten enteropathy").
+- **Integration and reasoning.** Integrating the registry through every candidate, without
+  repair, gives 5,204 triples. The reasoner finds exactly six unsatisfiable classes, the two
+  sides of each error, and explains each: for *Tuberculosis*, the registry's
+  `rd:R11914 rdfs:subClassOf rd:R12194` (TB under viral infection), the correspondence
+  *Tuberculosis = TB* and the disjointness of viral and bacterial infections.
+- **Repair.** The exact repair removes three correspondences of confidence 0.9 (a loss of 2.7,
+  optimal, after 20 reasoner updates): the false positive, and two correct correspondences that
+  the registry's errors make incoherent. Committing it leaves the ontology coherent, and the
+  validator, updated incrementally (3 changed triples, 10 affected focus nodes), reports one new
+  violation: case C-0028's site is the registry's appendix, which, without its correspondence,
+  leads to a disease instead of an organ.
+- **Validation.** With the clinic alone, the 160 case reports give 159 results: the registry's
+  codes are unknown to the clinic. After the integration the validator reports exactly the 16
+  injected case errors as violations, and the 7 unlabeled registry classes as warnings.
+- **Curators.** Each step on each branch leaves the ontology coherent, and the reasoner follows
+  every commit incrementally. Merging Alice's branch into main is clean; merging Bob's gives one
+  conflict, because both accepted *Tuberculosis = TB* with different annotations, while their
+  identical fixes of the registry merge cleanly. After the conflict is resolved the merge
+  succeeds, and the reasoner finds what no change set shows: Alice's "every pneumonia is an
+  infectious disease" and Bob's "chemical pneumonitis is not infectious" make *Chemical
+  pneumonitis* unsatisfiable on both sides. Undoing Alice's axiom restores coherence. Bob's
+  appendix fix also makes case C-0028 conform again and reveals the error the registry hid:
+  case C-0127 is coded with the appendix, now an organ.
+- **Three engines agree.** The diagnoses that lead to no disease or injury are the same for SHACL
+  (its `sh:node` results), Datalog (the `unexplained` relation of the Query view's example) and
+  SPARQL (a property path inside `FILTER NOT EXISTS`).
+
+## How it works
+
+The application is three files next to its data:
+
+- [`studio.js`](../site/demo/ontology/studio.js) holds the logic and no DOM code, so that
+  `tests/wasm/ontology_studio.mjs` runs it under Node.js against the real module. It talks to the
+  engine through the Playground's wrapper ([`chronograph.js`](wasm.md#building-and-loading)) and
+  loads the same `chronograph.wasm`; every number it returns comes from an engine response or
+  from timing an engine call.
+- [`app.js`](../site/demo/ontology/app.js) renders the views and wires the controls;
+  [`index.html`](../site/demo/ontology/index.html) and `app.css` give the page its structure and
+  the site's look.
+
+**One lineage, three indexes.** The clinic's ontology is the root of the curated lineage, the case
+reports are its first commit (`rdf_commit` replaces the content with a document and records only
+the difference), and `ontology_integrate` with `repair: false` commits the registry and every
+candidate on top. The reasoner (OWL 2 RL, dynamic policy), the SHACL validator (dynamic policy)
+and a standing Cypher query that lists the correspondences with their annotations are built once,
+on the root. Every later version is a child of an earlier one, so `index_at` moves all three from
+the parent: an incremental update, or a rebuild whose reason is recorded when the update would
+exceed its work budget (the case reports do for the validator, and the integration of the whole
+registry for all three). Every later commit of the bundled scenario — the repair, curation, merges,
+resolutions, undo and SPARQL updates — is an incremental update of all three. The standing
+query's change feed (`standing_changes`) gives each commit's added and removed correspondences.
+
+**Repair on the current version.** `ontology_repair` takes two ontologies and an alignment. The
+studio passes the viewed version without its correspondences (a scratch commit that removes their
+axioms, never recorded and released at once), an empty ontology, and the correspondences the
+standing query lists, so that the repair sees the curators' fixes. Classes that the ontologies
+make unsatisfiable without any correspondence are `preexisting`, and no removal changes them.
+
+**Merges and undo.** `merge` is the engine's three-way merge; a conflict leaves both branches
+unchanged and returns the conflicts. To resolve them, the side that gives way commits the other
+side's value of each conflicting triple (its annotations, or its absence), and the merge runs
+again. Undo reverts a commit of the branch's history with `revert`. A commit that came in through
+a merge is not in the history of the merge result (a merge copies changes, not commits), so its
+inverse change is applied with `apply_diff` and the three-way rule. Both are new commits.
+
+**Pluggable queries.** The Query view lists its languages in `QUERY_BACKENDS`: each has examples
+and a `run(cg, snapshot, text, params)` that returns `{columns, rows}`. Cypher uses `query`;
+Datalog builds a `datalog` index and keeps it for `explain`; SPARQL is enabled when the engine
+has the `sparql_query` operation, reads its JSON results back into node IDs, and commits
+`sparql_update` requests on the selected branch (the update examples repair the malformed case
+IDs and the uncoded sexes, and the validator re-checks only the cases they touch). A new language
+is one more entry.
+
+The pipeline that runs when the page opens (load, align, integrate) runs on the page's thread in
+three steps, with the page updated between them, and takes about a second.
+
+## Measurements
+
+Median times on the bundled data, measured with `node scripts/bench_ontology_studio.mjs` (7
+repetitions after a warm-up, a fresh module instance each, Node.js 26.15.1) and in the page itself
+(`window.studio.timings`, three runs of the headless check in Chrome 159), on Windows 11 x86-64
+(i7-12700K). Other builds ran on the machine at the same time, so the numbers are indicative;
+[performance](performance.md#ontology-studio-05) has the full table and the method.
+
+| Step | Node.js | Chrome |
+|---|---:|---:|
+| load: parse both ontologies, the shapes and the case reports | 26 ms | 47 ms |
+| align | 28 ms | 42 ms |
+| integrate (without repair) | 162 ms | 180 ms |
+| reason over the integrated version (`index_at`, a rebuild) | 175 ms | 180 ms |
+| the page, from navigation to ready (fetches included) | — | 974 ms |
+| a curation commit: reasoner / validator / alignment query update | 18 / 0.06 / 0.09 ms | — |
+
+A fresh reasoner on the integrated version takes 144 ms, so the incremental update of a curation
+commit is about 8 times faster; a fresh validation takes 4.9 ms, against 0.06 ms for the update.
+Moving the reasoner onto the integration itself is slower than a fresh build (175 against
+144 ms): the update gives up when it exceeds its work budget and then rebuilds, which is the
+documented price of the budget.
+
+## Accessibility
+
+The views are an ARIA tab list: the arrow keys, Home and End move between them, and each panel is
+a labelled tab panel. Every control is a native button, link, select or input with a label;
+explanations open with buttons that report their state (`aria-expanded`); the class trees are
+`details` elements; tables have headers. Status messages go to a polite live region and errors to
+an alert. The page keeps the site's colours in light and dark mode, and focus is visible on every
+control. The headless check walks the tabs with the keyboard and audits every view for unnamed
+buttons, unlabelled fields, duplicate IDs and unnamed images.
+
+## Tests
+
+| Test | What it checks |
+|---|---|
+| `tests/scripts/test_ontology_studio_data.py` | the generator: the same seed gives the same bytes; the committed bundle is its output; SplitMix64's reference values; the manifest's hashes, reference pairs, errata, injected case errors and scenario against the generated documents (quick profile) |
+| `tests/python/test_ontology_studio.py` | the bundle read by the installed package: the errata make exactly their classes unsatisfiable, the exact repair removes exactly their correspondences, the validator finds exactly the injected errors once the alignment connects the registry, the curators' scenario (one conflict, one semantic conflict, coherent after the undo, incremental equal to fresh), SPARQL equal to SHACL; seeds 1–3 keep the story (dist profile) |
+| `tests/wasm/ontology_studio.mjs` | the application logic under Node.js with the real module: the pipeline, the candidates' scores as a set comparison, derivations, validation before and after the integration, repair, accepting and rejecting, merges, resolution, the semantic conflict, undo with every index equal to a fresh one, SHACL, Datalog and SPARQL agreeing, SPARQL updates, a watched query, lossless exports (run by `tests/wasm/smoke.mjs` and so by the CI job `wasm`) |
+| `tests/site/test_build_site.py` | the site build ships the page, its data and the engine it loads, with no external resource, and refuses a stale bundle |
+| `tests/site/ontology_studio_browser.mjs` | the built site in a headless Chromium-family browser: the pipeline, keyboard navigation of the tabs, the repair, the curators' scenario with its conflicts, SPARQL, the export and the history through the page's own controls; no request leaves the local server, none fails, no script error; accessible names (by hand, when a browser is installed) |
+
+## Run it
+
+```bash
+cargo build --locked --profile wasm --target wasm32-unknown-unknown -p chronograph-wasm
+node tests/wasm/smoke.mjs                         # the module, the Playground and the studio's logic
+python scripts/ontology_studio_data.py --check    # the bundled data is the generator's output
+python scripts/demo_data.py build/site/demo/data.json                 # with the installed library
+python scripts/resilience_data.py build/site/demo/resilience/data.json
+python scripts/build_site.py --out build/site     # needs markdown (requirements-dev.txt)
+python -m http.server --bind 127.0.0.1 --directory build/site 8000
+node tests/site/ontology_studio_browser.mjs build/site   # the headless check, with a local Chrome or Edge
+node scripts/bench_ontology_studio.mjs            # the timings above
+```
+
+Then open <http://127.0.0.1:8000/demo/ontology/>. Browsers do not load WebAssembly modules from
+`file:` URLs, so the page needs an HTTP server, but no network: every file it loads is part of the
+built site. `python scripts/ontology_studio_data.py --seed 3 --out build/studio-3` generates the
+data with another seed (the page reads the `data/` directory next to it).
+
+## The core loop in miniature
+
+The same steps with the Python API on two small ontologies: an alignment, an integration that the
+reasoner finds incoherent, the repair, and a validation that needs the alignment.
+
+```python
+import chronograph as cg
+from chronograph import ontology, rdf, shacl, sparql
+
+CLINIC_NS, REGISTRY_NS = "http://clinic.example/onto#", "http://registry.example/rd/"
+HEAD = """PREFIX owl: <http://www.w3.org/2002/07/owl#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX skos: <http://www.w3.org/2004/02/skos/core#>
+PREFIX clinic: <http://clinic.example/onto#>
+PREFIX rd: <http://registry.example/rd/>
+PREFIX case: <http://cases.example/ns#>
+"""
+CLINIC_TTL = HEAD + """
+clinic:Disease a owl:Class ; rdfs:label "Disease" .
+clinic:Infection a owl:Class ; rdfs:label "Infectious disease" ; rdfs:subClassOf clinic:Disease .
+clinic:Viral a owl:Class ; rdfs:label "Viral infection" ; rdfs:subClassOf clinic:Infection .
+clinic:Bacterial a owl:Class ; rdfs:label "Bacterial infection" ; rdfs:subClassOf clinic:Infection ;
+    owl:disjointWith clinic:Viral .
+clinic:Tuberculosis a owl:Class ; rdfs:label "Tuberculosis" ; skos:altLabel "TB" ;
+    rdfs:subClassOf clinic:Bacterial .
+clinic:Influenza a owl:Class ; rdfs:label "Influenza" ; rdfs:subClassOf clinic:Viral .
+"""
+REGISTRY_TTL = HEAD + """
+rd:R1 a owl:Class ; skos:prefLabel "Disorder" ; skos:altLabel "Disease" .
+rd:R2 a owl:Class ; skos:prefLabel "Infectious disease" ; rdfs:subClassOf rd:R1 .
+rd:R3 a owl:Class ; skos:prefLabel "Viral infection" ; rdfs:subClassOf rd:R2 .
+rd:R4 a owl:Class ; skos:prefLabel "Bacterial infection" ; rdfs:subClassOf rd:R2 .
+rd:R5 a owl:Class ; skos:prefLabel "TB" ; skos:altLabel "Tuberculosis" ; rdfs:subClassOf rd:R3 .
+rd:R6 a owl:Class ; skos:prefLabel "Influenza" ; rdfs:subClassOf rd:R3 .
+"""
+CASES_TTL = HEAD + """
+<http://cases.example/case/1> a case:Case ; case:diagnosis clinic:Influenza .
+<http://cases.example/case/2> a case:Case ; case:diagnosis rd:R5 .
+"""
+SHAPES_TTL = """PREFIX sh: <http://www.w3.org/ns/shacl#>
+PREFIX owl: <http://www.w3.org/2002/07/owl#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX case: <http://cases.example/ns#>
+[] a sh:NodeShape ; sh:targetClass case:Case ;
+   sh:property [ sh:path case:diagnosis ; sh:minCount 1 ;
+     sh:node [ sh:property [ sh:hasValue <http://clinic.example/onto#Disease> ;
+       sh:path [ sh:zeroOrMorePath [ sh:alternativePath (
+         rdfs:subClassOf owl:equivalentClass [ sh:inversePath owl:equivalentClass ] ) ] ] ] ] ] .
+"""
+
+clinic = rdf.parse(CLINIC_TTL, "turtle", message="clinic")
+registry = rdf.parse(REGISTRY_TTL, "turtle", message="registry")
+found = ontology.align(clinic, registry)
+by_source = {c.source.removeprefix(CLINIC_NS): c for c in found}
+assert by_source["Tuberculosis"].target == REGISTRY_NS + "R5"  # "Tuberculosis" is a registry synonym
+assert by_source["Disease"].matcher == "synonym" and len(found) == 6
+
+# The case reports are a commit on the clinic; the registry and the candidates are the next one.
+workspace = clinic.branch()
+rdf.load_into(workspace, CLINIC_TTL + CASES_TTL, "turtle")
+with_cases = workspace.commit("case reports")
+integration = ontology.integrate(with_cases, registry, found, repair=False, provenance="aligner")
+reasoner = ontology.reasoner(with_cases, policy="dynamic").at(integration.snapshot)
+assert reasoner.unsatisfiable_classes() == [CLINIC_NS + "Tuberculosis", REGISTRY_NS + "R5"]
+
+# The repair removes the least confident correspondence of the conflict.
+fix = ontology.repair(clinic, registry, found)
+assert [r.correspondence.target for r in fix.removed] == [REGISTRY_NS + "R5"]
+
+# The registry's code conforms once the alignment connects it to the clinic's Disease.
+case_shapes = shacl.Shapes(SHAPES_TTL)
+validator = shacl.validator(with_cases, case_shapes, policy="dynamic")
+assert [r.focus_node for r in validator.results] == ["http://cases.example/case/2"]
+assert validator.at(integration.snapshot).conforms
+```
+
+A curator fixes the registry on a branch and accepts the correspondence again, with her name on
+it. The reasoner and the validator follow the commit incrementally, SPARQL reads the annotations
+as reifier triples, and the export keeps them:
+
+```python
+EQUIVALENT = rdf.OWL + "equivalentClass"
+alice = integration.snapshot.branch()
+alice.remove_parallel_edge(REGISTRY_NS + "R5", REGISTRY_NS + "R3", rdf.RDFS + "subClassOf")
+alice.add_parallel_edge(REGISTRY_NS + "R5", REGISTRY_NS + "R4", key=rdf.RDFS + "subClassOf")
+alice.set_parallel_edge(
+    CLINIC_NS + "Tuberculosis",
+    REGISTRY_NS + "R5",
+    EQUIVALENT,
+    attrs={"confidence": 1.0, "matcher": "curator", "provenance": "alice"},
+)
+curated = alice.commit("TB is a bacterial infection")
+after_fix = reasoner.at(curated)
+assert (after_fix.mode, after_fix.unsatisfiable_classes()) == ("incremental", [])
+assert validator.at(integration.snapshot).at(curated).mode == "incremental"
+
+by_curator = sparql.query(curated, """
+    PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+    PREFIX attr: <https://yoichiozaki.github.io/chronograph/attr#>
+    SELECT ?who (COUNT(*) AS ?n) { ?r rdf:reifies ?t ; attr:provenance ?who } GROUP BY ?who ORDER BY ?who""")
+assert [(rdf.value(who), rdf.value(n)) for who, n in by_curator.rows] == [("alice", 1), ("aligner", 5)]
+exported = rdf.serialize(curated, "turtle", prefixes={"clinic": CLINIC_NS, "rd": REGISTRY_NS})
+assert 'attr:provenance "alice"' in exported
+assert rdf.parse(exported, "turtle").content_digest() == curated.content_digest()
+```
+
+## Limitations
+
+- **Synthetic, small data.** The bundle has a few hundred classes and cases so that the page opens
+  in about a second; the engine's
+  [ontology measurements](performance.md#ontology-reasoning-alignment-and-repair-05) cover larger
+  inputs. The generator's inventory is fixed: seeds vary labels, structure, codes and cases, not
+  the concepts or the errors.
+- **One thread.** The engine runs on the page's thread (WebAssembly without shared memory has no
+  threads); the slowest interactive steps, a repair and an export with entailments, block the
+  page for about a fifth of a second.
+- **The repair reads correspondences as equivalences** from a clinic entity to a registry entity,
+  as the aligner writes them; a correspondence written the other way round, or as a subsumption,
+  is an ordinary axiom to it.
+- **Conflict resolution** chooses a side for conflicting annotations and triples, the conflicts
+  this data produces; other kinds of merge conflict are shown but not resolved in the page.
+- **Session only.** Versions live in the tab: reloading the page starts again from the bundle.
+  The engine's [repositories](semantics.md#repositories) are not available in WebAssembly.

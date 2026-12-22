@@ -99,14 +99,18 @@ extension) followed by acceptance, and an external Cargo project that depends on
 
 **Outside the profiles: the real WebAssembly module.** No profile builds the `wasm32` module or
 runs the JavaScript wrapper; the profiles check the WebAssembly protocol natively only. The smoke
-test of the real module through the wrapper (`tests/wasm/smoke.mjs`) runs in the CI job `wasm` (see
-[below](#continuous-integration)) or by hand, with the `wasm32-unknown-unknown` Rust target and
-Node.js installed:
+test of the real module through the wrapper (`tests/wasm/smoke.mjs`, which also runs the
+Playground's and the [Ontology Studio](ontology-studio.md)'s application logic) runs in the CI
+job `wasm` (see [below](#continuous-integration)) or by hand, with the `wasm32-unknown-unknown`
+Rust target and Node.js installed. The headless browser check of the Ontology Studio on a built
+site (`tests/site/ontology_studio_browser.mjs`) needs a local Chrome, Edge or Chromium and runs by
+hand only:
 
 ```bash
 rustup target add wasm32-unknown-unknown
 cargo build --locked --profile wasm --target wasm32-unknown-unknown -p chronograph-wasm
 node tests/wasm/smoke.mjs   # or: node tests/wasm/smoke.mjs path/to/chronograph_wasm.wasm
+node tests/site/ontology_studio_browser.mjs build/site   # after scripts/build_site.py
 ```
 
 ## Test inventory
@@ -147,6 +151,7 @@ node tests/wasm/smoke.mjs   # or: node tests/wasm/smoke.mjs path/to/chronograph_
 | Repositories | `tests/repository.rs`, `tests/python/test_repository.py` | commit IDs equal for equal histories and distinct otherwise; store and load of random histories across handles; loaded branches merge; compare-and-swap refs; 6 threads × 15 concurrent publishes and 6 × 12 serializable increments with no lost update; 4 processes × 12 updates and transactions; every corrupted object detected; push, fetch, pull, clone and divergence; stale locks and timeouts |
 | Replication over HTTP | `tests/remote.rs`, `tests/python/test_repository.py` | clone, push, fetch and pull with equal commit IDs; divergence and merge; tokens; 4 threads × 5 pushes and 3 processes × 5 pushes through one server with no lost commit; 16 rounds of 8 simultaneous pushes, each with exactly one winner and `NotFastForward` for the others; objects above 1 MiB through `100 Continue`; a full server (64 idle connections) answering `503 Busy` and a waiting client getting through by retrying; malformed, oversized, unauthenticated and hostile raw requests (bad request lines, header floods, path traversal, forged and orphaned objects, chunked bodies, oversized lists) refused before their bodies are read; a server that lies about a history; scripted servers for early answers, ignored `Expect`, `503 Busy` and dropped connections (retried, given up after five attempts); the command-line server |
 | WebAssembly | `crates/chronograph-wasm/src/{json,convert,tests}.rs`, `tests/wasm/smoke.mjs` | natively: a strict JSON reader (everything RFC 8259 rejects, duplicate keys, depth), exact values across the tagged forms, RFC 4648 base64 vectors, every operation end to end, atomic edit lists, rejected requests leave no handle, every truncation of a request answered with an error, all 163 algorithms with their documented arguments, exact rationals as `p/q` strings and linear programs, results equal to direct core calls with the Python defaults, all 38 generators; on the real `wasm32` module under Node.js: the export protocol, memory growth inside a request, the single-threaded fallback of the parallel algorithms, `BigInt` weights, `-0`, NaN and tag-like keys round-tripping through the JavaScript wrapper, incremental indexes and errors |
+| Ontology Studio | `tests/scripts/test_ontology_studio_data.py`, `tests/python/test_ontology_studio.py`, `tests/wasm/ontology_studio.mjs`, `tests/site/test_build_site.py`, `tests/site/ontology_studio_browser.mjs` | the data generator (same seed, same bytes; the committed bundle is its output; the manifest against the documents); the bundle read by the installed package (the deliberate errors make exactly their classes unsatisfiable, the exact repair removes exactly their correspondences, the validator finds exactly the injected case errors, the curators' merge conflict and semantic conflict, SPARQL equal to SHACL; seeds 1–3 too); the application logic on the real module under Node.js (every index that followed the history equal to a fresh one; SHACL, Datalog and SPARQL agreeing; lossless exports); the site build ships the page offline; by hand, the built page in a headless browser through its own controls, with no request leaving the local server and an audit of accessible names ([Ontology Studio](ontology-studio.md#tests)) |
 | GPU kernels | `crates/chronograph-gpu/tests/gpu.rs` | breadth-first levels, shortest paths and components equal to the CPU functions, PageRank within 1e-5 (L1) of the CPU, on random directed and undirected graphs with isolated nodes, self-loops, zero weights and several components (1 to 20,000 nodes), at the default grid width and on two-dimensional grids; unknown nodes, invalid arguments, the 32-bit distance bound and empty graphs; run on the local GPU (Vulkan and DirectX 12) and on Mesa lavapipe in CI |
 | Threads | `tests/threads.rs` | concurrent branches and queries, `Send + Sync` |
 | Properties | `tests/properties.rs` | proptest version trees vs model oracles (see below); quick subset in every run, 1,000 + 1,000 histories in `full` |

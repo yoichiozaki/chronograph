@@ -2868,6 +2868,60 @@ running on the machine, so the times are indicative. The raw output is under the
   an arc (or, for the label-filtered query, changes a label), which costs an evaluation like the
   build.
 
+## Ontology Studio (0.5)
+
+The [Ontology Studio](ontology-studio.md)'s pipeline and interactive steps on its bundled data
+(seed 7: two ontologies of 323 and 316 classes, 160 case reports, 5,204 triples once integrated),
+with the WebAssembly module (`--profile wasm`). `node scripts/bench_ontology_studio.mjs` runs the
+studio's logic (`site/demo/ontology/studio.js`) 7 times after a warm-up, each time with a fresh
+module instance, and times every step around its engine calls with `performance.now()`. Outside
+the timed blocks it checks that the incremental reasoner and validator equal fresh ones, that the
+curation commits stayed incremental and that the merge finds the semantic conflict. The browser
+column is the page's own timing table (`window.studio.timings`) from three runs of
+`tests/site/ontology_studio_browser.mjs` in headless Chrome 159 on the built site. Windows 11,
+Intel Core i7-12700K, Node.js 26.15.1, Rust 1.100.1, 2026-12-23; other builds were running on the
+machine, so the times are indicative. The raw output is under the ignored
+`build/bench-ontology-studio/`.
+
+| Step | Node.js median | Range | Chrome median (3 runs) |
+|---|---:|---:|---:|
+| engine: compile and instantiate (Chrome: with the fetch) | 7.74 ms | 7.41–8.89 ms | 62.4 ms |
+| load: parse both ontologies, the shapes and the case reports | 26.2 ms | 24.8–28.1 ms | 47.0 ms |
+| reason: build on the clinic's ontology | 53.9 ms | 52.8–57.3 ms | 70.4 ms |
+| align | 27.9 ms | 27.3–29.0 ms | 41.6 ms |
+| integrate (without repair) | 161.6 ms | 158.2–165.5 ms | 180.2 ms |
+| reason: follow the integration (`index_at`, rebuilds) | 175.0 ms | 173.5–178.7 ms | 180.2 ms |
+| validate: follow the integration (`index_at`, rebuilds) | 6.87 ms | 6.65–7.53 ms | 7.8 ms |
+| reason: fresh build on the integrated version | 143.8 ms | 142.8–148.8 ms | |
+| validate: fresh validation of the integrated version | 4.91 ms | 4.65–5.22 ms | |
+| repair (exact, on the integrated version) | 207.2 ms | 205.1–209.1 ms | |
+| commit the repair: reasoner update | 22.6 ms | 21.7–23.5 ms | |
+| commit the repair: validator update | 0.33 ms | 0.29–0.37 ms | |
+| curation commit: reasoner update (mean of a reject and an accept) | 18.2 ms | 18.1–18.8 ms | |
+| curation commit: validator update | 0.06 ms | 0.06–0.06 ms | |
+| curation commit: alignment standing query update | 0.09 ms | 0.08–0.10 ms | |
+| reason: fresh build after the curation commit | 143.7 ms | 141.6–144.4 ms | |
+| merge alice into main (with the index updates) | 27.7 ms | 27.0–28.2 ms | |
+| resolve the conflict and merge bob (with the index updates) | 53.4 ms | 52.1–68.8 ms | |
+| SPARQL: the uncoded diagnoses (a property path) | 4.72 ms | 4.53–5.17 ms | |
+| export: Turtle with provenance | 9.10 ms | 8.85–9.70 ms | |
+| export: Turtle with the entailments | 149.7 ms | 143.7–164.4 ms | |
+| the page, from navigation to ready | | | 974 ms (931–1,222) |
+
+- The page is ready about a second after navigation, and the engine's share of that (load,
+  align, integrate, reason and validate, about 0.53 s in Chrome) is roughly half; the rest is
+  fetching the module and the data and rendering.
+- After the integration, every commit moves the three indexes incrementally: a curation commit
+  updates the reasoner in 18 ms against 144 ms for a fresh build (7.9 times faster), the validator
+  in 0.06 ms against 4.9 ms, and the alignment's standing query in 0.09 ms.
+- The adverse case: moving the reasoner onto the integration itself (1,881 changed facts) exceeds
+  the update's work budget, so it rebuilds, and the attempt costs 22% more than a fresh build
+  (175 against 144 ms). The validator's move rebuilds for the same reason (6.9 against 4.9 ms).
+- The exact repair costs about one and a half fresh reasoners: it builds one on the version's
+  ontologies and then makes 20 incremental updates while it minimizes the conflicts.
+- WebAssembly in Chrome took 1.0–1.8 times as long as in Node.js for the same steps (one thread
+  in both).
+
 ## Reproduce
 
 ```bash
@@ -2922,6 +2976,9 @@ cargo run --release --locked -p chronograph-core --example ontology_bench       
 target/release/chronograph-bench rdf --entities 200000 --rep 3 --out build/rdf-bench.json
 # SPARQL queries and updates on the same 1,090,000 triples as one snapshot:
 target/release/chronograph-bench sparql --entities 200000 --rep 5 --out build/sparql-bench.json
+# Ontology Studio: the page's pipeline and steps with the WebAssembly module (--profile wasm), then in a browser:
+node scripts/bench_ontology_studio.mjs --repetitions 7
+node tests/site/ontology_studio_browser.mjs build/site     # prints the page's own timings
 ```
 
 PowerShell: use `python scripts\bench.py ...` and `build\bench\...` paths. `bench_report.py
