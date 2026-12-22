@@ -64,8 +64,10 @@ Paths and algorithms run inside one version; time-respecting paths read contact 
 attributes of that version, and commit timestamps order the versions themselves.
 
 **See it at scale:** the [Resilience Lab](docs/resilience-lab.md) assesses a synthetic national
-supply network against 2,000 simulated disasters (one branch each), replays two years of network
-changes and plans investments with three-way merges —
+supply network against 2,000 simulated disasters (one branch each, and a chain of branches for
+every recovery), estimates its expected annual loss with illustrative hazard frequencies, replays
+two years of network changes and plans investments with three-way merges, checked against an exact
+branch-and-bound search —
 [interactive page](https://yoichiozaki.github.io/chronograph/demo/resilience/).
 
 Read next: [Python API](docs/python-api.md) · [algorithm library](docs/library.md) ·

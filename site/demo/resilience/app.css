@@ -136,6 +136,12 @@ main.lab { max-width: 1480px; padding-top: 1rem; }
 .bar-cell { position: relative; min-width: 90px; }
 .bar-cell i { position: absolute; left: 0; top: 22%; bottom: 22%; background: color-mix(in srgb, var(--fail) 45%, transparent); border-radius: 3px; }
 .bar-cell span { position: relative; }
+/* two bars per row: now (accent) and with the plan (green), on one scale */
+.panel th.bars { width: 38%; }
+.pair { min-width: 90px; }
+.pair i { display: block; height: 6px; margin: 2px 0; border-radius: 3px; background: color-mix(in srgb, var(--accent) 70%, transparent); }
+.pair i.after { background: color-mix(in srgb, var(--add) 75%, transparent); }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
 /* events list */
 .filters { display: flex; flex-wrap: wrap; gap: .35rem; align-items: center; margin: .3rem 0 .5rem; }
@@ -168,6 +174,7 @@ main.lab { max-width: 1480px; padding-top: 1rem; }
 .chart .bar.hover:hover { fill: var(--accent); cursor: pointer; }
 .chart .line { fill: none; stroke: var(--accent); stroke-width: 2; }
 .chart .line.after { fill: none; stroke: var(--add); }
+.chart .line.cutoff { fill: none; stroke: var(--iso); stroke-dasharray: 5 3; }
 .chart .line.base { stroke: var(--muted); stroke-dasharray: 4 3; }
 .chart .dot { fill: var(--accent); }
 .chart .val { fill: var(--text); font-size: 10px; font-weight: 600; }

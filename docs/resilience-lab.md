@@ -3,28 +3,35 @@
 A Monte Carlo disaster-resilience assessment and investment planner for a national supply
 network, built on Chronograph's persistent versions and incremental indexes. Thousands of
 simulated earthquakes, typhoons, snowstorms and floods are each applied as a *branch* of the
-network; two years of network changes are *commits* on a main line; candidate investments are
-*branches* that a planner combines with three-way *merges*. Every number on the
-[interactive page](https://yoichiozaki.github.io/chronograph/demo/resilience/) is computed by the
-real library when the site is built.
+network, and every event's recovery is a chain of branches, one per repair; two years of network
+changes are *commits* on a main line; candidate investments are *branches* that a planner combines
+with three-way *merges*, and a branch-and-bound search checks the planner's portfolio. Every
+number on the [interactive page](https://yoichiozaki.github.io/chronograph/demo/resilience/) is
+computed by the real library when the site is built.
 
 > **Synthetic data.** The geography is Japan's (47 prefectures, real towns), but capacities,
-> demand, hazard frequencies, damage probabilities and project costs are invented to demonstrate
-> the method. Nothing here describes a real logistics network or a real hazard assessment.
+> demand, hazard frequencies, damage probabilities, annual rates, repair times and project costs
+> are invented to demonstrate the method. Nothing here describes a real logistics network or a
+> real hazard assessment.
 
-The code is in [`examples/resilience_lab`](../examples/resilience_lab/) (about 1,800 lines of
+The code is in [`examples/resilience_lab`](../examples/resilience_lab/) (about 3,300 lines of
 typed Python on the public API only); [`scripts/resilience_data.py`](../scripts/resilience_data.py)
 runs it for the site.
 
 ## The questions
 
 1. **Risk.** If a hazard strikes the network as it is today, how much demand can no longer be
-   delivered? Which lanes limit what is left, which customers are cut off, and what are the
-   structural single points of failure?
-2. **History.** The network changed every quarter for two years (a new depot, a retired ferry, a
+   delivered, and for how long? Which lanes limit what is left, which customers are cut off, and
+   what are the structural single points of failure?
+2. **Annual loss.** With (illustrative) frequencies of each hazard in each region, how many
+   pallet-days does a year of hazards cost on average, and how large is the loss that comes once
+   in 10, 100 or 500 years?
+3. **History.** The network changed every quarter for two years (a new depot, a retired ferry, a
    new plant, a closed depot, demand growth, road works). How did each change move the risk?
-3. **Planning.** With ¥150 billion, which of 17 candidate projects should be built? Some are
-   mutually exclusive (a 4-lane or a 6-lane widening of the same road).
+4. **Planning.** With ¥150 billion, which of 17 candidate projects should be built to lower the
+   expected annual loss most? Some are mutually exclusive (a 4-lane or a 6-lane widening of the
+   same road), and some only matter in rare events. How far is the planner's heuristic from the
+   best portfolio?
 
 ## The model
 
@@ -50,8 +57,8 @@ layer) and every delivery point has an arc to `SINK` with its demand. Every lane
 opposite arcs, except the sea routes into Okinawa, which only receive: a single-commodity flow
 would otherwise route mainland freight *through* the island.
 
-**Hazards** ([`hazards.py`](../examples/resilience_lab/hazards.py)). Four kinds of equally likely
-events: earthquakes (six source regions plus scattered inland quakes; magnitudes from 6.0 to a
+**Hazards** ([`hazards.py`](../examples/resilience_lab/hazards.py)). Four kinds of events:
+earthquakes (six source regions plus scattered inland quakes; magnitudes from 6.0 to a
 per-region maximum, exponentially distributed and truncated; the footprint grows with magnitude),
 typhoons (a band from the south-west), heavy snow (in the snow belt) and floods (weighted by
 population). An event is *realized once* against every site and lane that exists in any version:
@@ -59,44 +66,113 @@ each element inside the footprint fails, degrades (capacity and transit time mul
 factors) or survives according to a deterministic draw keyed by the event and the element. The
 same event therefore hits the same lanes in every quarter or plan that contains them (common
 random numbers), so differences between versions come from the versions, not from sampling noise.
+The main sample of 2,000 events treats every event of the generator as equally likely.
+
+**Strata and stratified samples** ([`sampling.py`](../examples/resilience_lab/sampling.py)).
+Before it draws the continuous parameters of an event, the generator makes discrete choices: the
+hazard kind, the source zone or the prefecture of an earthquake, the prefecture and anchor town
+of snow and floods. With bands of magnitude (6–7, 7–8, 8 and up) and ranges of a typhoon's start
+point and track length, these choices define 299 *strata* whose probabilities under the generator
+are exact. `Hazards.draw` samples an event conditioned on a stratum. A stratified sample draws a
+fixed number of events per stratum: here 400 in proportion to the strata's probabilities, plus as
+many as needed for at least 4 in every stratum (1,351 events), so the rare places and the strong
+earthquakes are always there. Each event is weighted by what its stratum stands for — its
+probability divided by the stratum's sample size, or, per year, its annual rate — which makes
+every weighted total an unbiased estimate; the standard error follows from the spread within the
+strata.
+
+**Annual frequencies** (illustrative). Every hazard kind has an annual rate per area: earthquakes
+of magnitude 6.0 and more per source zone (from 0.2 a year at Noto to 2.5 off Tohoku) and, for the
+scattered inland ones, per region; typhoons on the sampled tracks for all of Japan (3 a year);
+heavy snow and floods per region (5.5 and 6.1 a year in all). Together 21 events of the
+generator's sizes a year, most of which cost nothing. Within an area the events follow the
+generator, except the magnitudes: the generator draws them with a flat Gutenberg–Richter slope
+(b ≈ 0.48) to see strong earthquakes often, and the annual model weights every earthquake by the
+ratio of the b = 1 density to the generator's, an importance weight with mean 1. These rates are
+plausible orders of magnitude for a demonstration, not a hazard assessment; the table is on the
+page and in `sampling.RATES`.
+
+**Recovery** ([`recovery.py`](../examples/resilience_lab/recovery.py)). Every element an event
+damages comes back on a repair day drawn once per event and element (log-uniform between bounds
+that depend on the hazard and the damage: days for a typhoon's sea route, weeks to months for a
+tunnel after an earthquake), rounded up to the next checkpoint: day 1, 3, 7, 14, 30, 60, 90 or
+180. The network at each checkpoint is a branch of the previous checkpoint with the repairs since
+(sites come back with their lanes, failed lanes and degraded lanes with their capacity and transit
+time); the indexes follow the chain with `at()`, and the last checkpoint has the content of the
+intact network. An event's *lost pallet-days* are the unserved demand of each checkpoint times the
+days until the next one, until the last repair of anything the event damaged.
 
 **Measures** ([`engine.py`](../examples/resilience_lab/engine.py)). *Unserved demand* is total
-demand minus the maximum flow; *cut off* is the demand of delivery points with no path from any
-plant; *lead time* is the demand-weighted distance from the nearest plant. Risk figures are over
-equally likely events (expected value, percentiles, worst case, share of events with any loss),
-not annual frequencies.
+demand minus the maximum flow on the day of the event; *cut off* is the demand of delivery points
+with no path from any plant; *lead time* is the demand-weighted distance from the nearest plant;
+*lost pallet-days* add the unserved demand up over the recovery. Per-event figures are over the
+2,000 equally likely events (expected value, percentiles, worst case, share of events with any
+loss). The *expected annual loss* (EAL) is the annual-weighted total of the lost pallet-days of a
+stratified sample, with its standard error; the *exceedance curve* gives, for every loss, the rate
+of events a year that lose at least as much, and a *return level* the loss exceeded once in so many
+years on average. The number of *fragments* after an event is derived from `Paths.diff`: every
+node a plant still reaches is in the fragment of `SRC`, so the others are the components of the
+nodes the event cut off, labelled in time proportional to the part cut off.
+
+**Critical lanes** ([`cuts.py`](../examples/resilience_lab/cuts.py)). A maximum flow can have many
+minimum cuts; they lie between the *minimal* one (the nodes the source reaches in the residual
+graph, `MaxFlow.source_side()`) and the *maximal* one (all nodes except those that reach the sink
+in the residual graph), both unique whatever maximum flow was found. The maximal cut is the
+minimal cut of the reversed network, so a second `max_flow` index on a reversed copy of the
+capacity layer, moved to each event's reversed state with `at()`, finds it. A lane lies in every
+minimum cut exactly when it lies in both; these *binding* lanes are where one more pallet per day
+of capacity delivers one more. The capacity shortfall of an event (unserved demand that still has a
+route) is split evenly over its binding lanes; an event without one (production short, or
+bottlenecks in series) keeps its shortfall unattributed.
 
 **History and projects** ([`plans.py`](../examples/resilience_lab/plans.py)). Seven quarterly
 commits on the main line (2025 Q2 to 2026 Q4) and 17 projects, each a branch of the latest
 version: new lanes, widened lanes, local stock points (new production arcs) and plant expansions.
 Two pairs are mutually exclusive because they change the same lanes differently.
 
-**Planner** ([`lab.py`](../examples/resilience_lab/lab.py)). Every project is first evaluated on
-its own on the first 400 events. A greedy portfolio then grows round by round: each remaining
-project (in the first round all 17, also those without a gain on their own, since a combination
-can need them) is merged into the plan with `merge` (three-way, both layers), the merged version
-is evaluated, and the project with the largest reduction of expected unserved demand per billion
-yen is kept. A project whose merge conflicts with the plan, or that no longer fits the budget,
-drops out; the rounds end when no remaining project lowers the expected unserved demand. The final
-portfolio is then assessed on all 2,000 events, 1,600 of which the planner never saw.
+**Planner** ([`planning.py`](../examples/resilience_lab/planning.py),
+[`lab.py`](../examples/resilience_lab/lab.py)). The planner minimises the EAL on a stratified
+planning sample (1,351 events). A project is merged into a plan with `merge` (three-way, both
+layers) and evaluated with *screening*: projects only add capacity, so where the plan serves all
+demand they gain nothing, and elsewhere a project can only help if one of its arcs leaves the
+source side of the plan's minimal minimum cut at that checkpoint — otherwise that cut keeps its
+capacity, which bounds the flow, and the cut stays the same. Where it does, the project's state is
+built as a branch of the plan's own state there (adding the project's arcs as the event and the
+repairs so far leave them) and the plan's flow index moves to it with `at()`, which only sees
+insertions. The result equals evaluating every event at every checkpoint; every tenth derived
+state is rebuilt from scratch and compared, and plans with the same set of projects are
+remembered. The *greedy* planner adds, round by round, the project with the largest EAL reduction
+per billion yen (every remaining project competes in every round, also those without a gain on
+their own; a project whose merge conflicts with the plan or that no longer fits the budget drops
+out). The *lazy greedy* (CELF) re-evaluates a project only when its gain from an earlier round
+could still lead; that shortcut is exact only if a project never gains more once others are built,
+which complementary projects violate. A *branch-and-bound* search finds the best portfolio for a
+quarter, half, three quarters and all of the budget: its bound adds, per project, the capacity its
+arcs add across the plan's cuts, capped by what the union of all projects (the larger of each
+alternative) saves, and fills the remaining budget fractionally — valid because a cut's capacity
+bounds the flow whatever else is built. The portfolio is assessed on a second, independent
+stratified sample (annual figures) and on the 2,000 main events (per event), none of which the
+planner used.
 
 ## How it uses Chronograph
 
 | Feature | Where in the lab |
 |---|---|
-| `Graph`, `commit`, `Snapshot.branch` | every version: the generated network, quarters, projects, plans and one branch per event evaluation (about 90,000 snapshots per run) |
-| `max_flow(..., policy="dynamic")`, `MaxFlow.at` | capacity KPI of every event branch, repaired from the parent version's flow; `cut_edges` attributes shortfalls to lanes |
-| `sssp(..., policy="dynamic")`, `Paths.at`, `Paths.diff` | lead times and cut-off customers; the KPIs are updated from the distances that changed, never by scanning every delivery point |
-| `connectivity(..., policy="dynamic")` | number of fragments after an event |
-| `merge`, `MergeConflictError.conflicts` | portfolio construction; exclusive alternatives conflict with base, plan and project values |
+| `Graph`, `commit`, `Snapshot.branch` | every version: the generated network, quarters, projects, plans, one branch per event evaluation, one per recovery checkpoint and one per derived project state (about 32,000 snapshots per run) |
+| `max_flow(..., policy="dynamic")`, `MaxFlow.at` | capacity KPI of every event branch, repaired from the parent version's flow; along every recovery chain (repairs are insertions); from a plan's event state to a project's derived state |
+| `MaxFlow.on_source_side`, `cut_edges`, `source_side` | screening of projects against a plan's cut; the minimal cut, and the maximal one from an index on the reversed capacity layer |
+| `sssp(..., policy="dynamic")`, `Paths.at`, `Paths.diff` | lead times, cut-off customers and fragments; the KPIs are updated from the distances that changed, never by scanning every delivery point |
+| `connectivity(..., policy="dynamic")` | fragments of the main line, the plans and the replayed events; a fresh index checks the derived count |
+| `merge`, `MergeConflictError.conflicts` | portfolio construction and search; exclusive alternatives conflict with base, plan and project values |
 | `diff`, `Snapshot.edge_history` | quarterly change sets and per-lane capacity histories |
-| `Snapshot.content_digest` | outcome cache: branches with identical content (events that hit nothing) reuse an earlier result |
+| `Snapshot.content_digest` | outcome cache (branches with identical content reuse an earlier result); the checks that a recovery chain and a derived state equal the states built from scratch |
 | `bridges`, `articulation_points`, `core_numbers`, `dominator_tree` | structural single points of failure of the physical network |
 | index `mode` and `stats` | the engine panel: incremental updates, rebuilds and their recorded reasons |
 
 Every tenth evaluation of the two full assessments is recomputed from scratch on the same
-snapshots and compared (KPIs and the set of cut-off customers), including evaluations whose
-outcome came from the digest cache; any difference aborts the run.
+snapshots and compared (KPIs, the set of cut-off customers and the fragment count), including
+evaluations whose outcome came from the digest cache; every tenth derived project state is
+rebuilt from the merged version and its flow recomputed. Any difference aborts the run.
 
 ## The core loop in miniature
 
@@ -134,53 +210,106 @@ hit_cap, hit_time = event_cap.commit("A–x fails"), event_time.commit("A–x fa
 after = flow.at(hit_cap)                     # repaired, not recomputed
 moved = paths.at(hit_time)
 assert after.value == 25                     # 15 pallets/day unserved
-assert after.cut_edges() == [("B", "y", 25)] # the lane that now limits delivery
+assert after.cut_edges() == [("B", "y", 25)] # the cut closest to the plants
 assert paths.diff(moved) == {"x": (80, 125), "y": (95, 110)}  # only what changed
 assert after.value == cg.max_flow(hit_cap, "SRC", "SINK").value
 ```
 
+The minimum cut of this event is not unique. The cut closest to the customers, found as the
+minimal cut of the reversed network, runs through the lane y–x and the demand of y instead: no
+arc lies in every minimum cut, so more capacity on B–y alone would deliver nothing. Recovery is a
+chain: the repaired network is a branch of the damaged one, the index follows it with an
+incremental update, and the repaired content equals the intact network's.
+
+```python
+rev = cg.Graph(directed=True)
+rev.add_nodes(hit_cap.nodes())
+rev.add_edges([(v, u, w) for u, v, w in hit_cap.edges()])
+back = cg.max_flow(rev.commit("reversed"), "SINK", "SRC")
+minimal = {(u, v) for u, v, _ in after.cut_edges()}
+maximal = {(v, u) for u, v, _ in back.cut_edges()}
+assert maximal == {("y", "x"), ("y", "SINK")} and not minimal & maximal
+
+day3 = hit_cap.branch()                      # three days later the lane A–x is back
+day3.add_edges([("A", "x", 25), ("x", "A", 25)])
+repaired = day3.commit("day 3: A–x repaired")
+again = after.at(repaired)                   # at() along the chain: an insertion
+assert (again.value, again.mode) == (40, "incremental")
+assert repaired.content_digest() == base_cap.content_digest()
+lost = (flow.value - after.value) * 3        # 15 pallets/day for three days
+assert lost == 45
+```
+
 ## What the reference run shows
 
-Figures from a local run with the default parameters (seed 7, 2,000 events; Chronograph 0.4.0,
-CPython 3.13, Windows x86-64). The live page shows the figures of the site build, which can
-differ slightly: floating-point library functions differ across platforms, and a draw that lands
-within a rounding error of a damage probability can go the other way.
+Figures from a local run with the default parameters (seed 7, 2,000 events, stratified samples
+of 1,351 events; Chronograph 0.4.0, CPython 3.13, Windows x86-64). The live page shows the
+figures of the site build, which can differ slightly: floating-point library functions differ
+across platforms, and a draw that lands within a rounding error of a damage probability can go
+the other way.
 
 - **Risk today.** Expected unserved demand is 248 pallets per day per event (0.39% of demand); 38%
   of the events cause some loss; the 99th percentile is 4,531 and the worst event, an M7.1 inland
-  earthquake under Tokyo, leaves 12,281 pallets per day (19.5%) undelivered. Okinawa has the most
-  demand cut off (its two sea routes fail together in typhoons), and the Kagoshima–Naha route is
-  the most frequent bottleneck: alone, it cannot carry Okinawa's demand.
+  earthquake under Tokyo, leaves 12,281 pallets per day (19.5%) undelivered on the day. With
+  recovery, an event costs 3,457 lost pallet-days on average; the Tokyo earthquake costs 280,754
+  (its shortfall barely changes in the first week, roughly halves on day 14 and ends on day 30).
+  Okinawa has the
+  most demand cut off (its two sea routes fail together in typhoons), and the Kagoshima–Naha
+  route is the most frequent bottleneck: alone, it cannot carry Okinawa's demand.
+- **Stable cuts.** In all 303 events with a capacity shortfall the minimum cut is unique (the
+  cuts closest to the plants and to the customers coincide), so the criticality ranking is the
+  same as with the cut closest to the plants, and now proved independent of that choice. In 3 of
+  them no lane is binding (2.8 pallets/day per event stay unattributed).
 - **Single points of failure.** `bridges` finds two trunk bridges (Fukuoka–Saga and Saga–Nagasaki)
   and `dominator_tree` shows that every supply path to Nagasaki crosses Saga and every path to Saga
   crosses Fukuoka.
+- **Annual loss.** With the illustrative rates the network loses 24,915 ± 5,159 pallet-days a year
+  on the independent sample (about 0.1% of a year's demand), in 5.9 loss events a year. Earthquakes
+  in Kanto bring 43% of it (10,629), typhoons 3,636 and floods in Kanto 3,621; 84% of the loss
+  accrues between days 1 and 30 of a recovery. The 10-year loss is 49,174 pallet-days and the
+  100-year loss 249,494; the 200- and 500-year levels are no larger, because the sample holds no
+  event between that one and its rarest (255,838 pallet-days, once in about 3,200 years).
 - **History.** Retiring the Osaka–Kitakyushu ferry (2025 Q3) raised expected unserved demand by
   almost 30% (268 → 347 on the first 400 events); the Kumamoto plant one quarter later more than
   undid it (→ 202), because Kyushu then needs less freight from Honshu. Okinawa's demand growth and
   the Tomei road works each added about 10%.
-- **Planning.** The portfolio (¥142 billion: a small Okinawa stock point, the Ken-O-Do ring road,
-  the Ariake ferry, the 4-lane Tomei widening, the reopened Osaka–Kitakyushu ferry and the San'in
-  upgrade) lowers expected unserved demand from 248 to 148 per event over all 2,000 events. On the
-  400 planning events it falls from 245 to 137; on the 1,600 events the planner never saw, from
-  249 to 151, so the gain holds out of sample. The large stock point and the 6-lane widening are
-  rejected by merge conflicts. The second Kagoshima–Naha vessel, fourth best per yen on its own,
-  adds nothing once the small stock point exists: the two are substitutes.
-- **Five projects show no gain at all** on the planning events, and a sixth almost none, neither
-  on their own nor in any round of the portfolio: their lanes never limit the flow when the sampled
-  hazards strike (Hokkaido's sea routes already back up the Seikan tunnel, for example). A planner
-  would weigh them on other criteria or with rarer events.
+- **Rare events in planning.** On the 400 equally likely planning events of the earlier version of
+  the lab, five projects showed no gain at all and a sixth almost none. On the stratified planning
+  sample every one of the 17 projects shows its value, with an honest standard error: the Shikoku
+  distribution centre saves 90 ± 80 pallet-days a year (in 4 of the 1,351 events), the Kisei
+  expressway 171 ± 118, the Sanriku coastal expressway 35 ± 31, the Hakodate RoRo 24 ± 24 (one
+  event), the Hokuriku widening 14 ± 10 and the Hokkaido plant 12 ± 12 — tens of pallet-days a
+  year against 2,387 for the Ken-O-Do ring road. Screening evaluated each project in 2 to 126
+  derived states; the other 1,300 to 1,500 event checkpoints with a loss were screened out.
+- **Planning.** The greedy portfolio (¥142 billion: the reopened Osaka–Kitakyushu ferry, the small
+  Okinawa stock point, the Ariake ferry, the Ken-O-Do ring road, the 4-lane Tomei widening and the
+  San'in upgrade) lowers the EAL from 18,069 to 10,916 pallet-days a year on the planning sample
+  and from 24,915 to 11,028 on the independent one (−56%); on the 2,000 main events it lowers
+  expected unserved demand from 248 to 148 per event and lost pallet-days from 3,457 to 1,453. The
+  large stock point and the 6-lane widening are rejected by merge conflicts.
+- **The greedy gap.** The branch-and-bound search proves the greedy portfolio optimal for ¥38 and
+  ¥75 billion; for ¥112 billion the best portfolio takes the 6-lane widening instead of the ring
+  road and the 4-lane widening (greedy gap 2.8%), and for ¥150 billion it is the reopened
+  ferry, the large Okinawa stock point, the Ariake ferry, the second Kagoshima–Naha vessel, the
+  6-lane widening and the Shikoku distribution centre (¥148 billion, EAL 10,100): the greedy
+  portfolio reaches 89.8% of the best reduction (gap 10.2%). The search evaluated 73 plans at the
+  full budget. The lazy greedy chose the greedy portfolio after 10 evaluations of merged plans
+  instead of 79.
 
-**Engine.** About 44,000 event evaluations, 89,723 snapshots and 83 merges in 82 s for the whole
-pipeline. Per evaluation, the median incremental update took 0.93 ms. Every tenth evaluation of
+**Engine.** 7,200 event evaluations, 4,982 recovery chain steps, 4,474 derived project states
+(177,516 checkpoints screened out), 32,082 snapshots and 154 merges in 42 s for the whole
+pipeline. Per evaluation, the median incremental update took 0.97 ms. Every tenth evaluation of
 the two full assessments, 400 in all, was recomputed from scratch and matched; 40 of them had
-reused an outcome from the digest cache, and on the other 360 the update took 1.25 ms
-incrementally against 3.89 ms from scratch (3.1×). Maximum flow dominates (1.15 ms against
-3.21 ms); shortest paths were 5.4× faster and the KPI update from `Paths.diff` 8.1× faster than a
-full scan. The connectivity index rebuilt in 32% of the updates, mostly because a removal
-disconnected a component, which its dynamic policy handles by rebuilding
-([semantics](semantics.md#connectivity-indexes)); a rebuild of this small graph costs about 29 µs.
-These timings are from one machine and one run; they are illustrations, not benchmarks
-([performance](performance.md) has the controlled measurements).
+reused an outcome from the digest cache, and on the other 360 the update took 1.11 ms
+incrementally against 3.39 ms from scratch (3.1×). Maximum flow dominates (1.05 ms against
+2.87 ms); shortest paths were 6.2× faster and the KPI update from `Paths.diff` 9.2× faster than a
+full scan. The derived fragment count took a median 2 µs per evaluation (13,722 cut-off nodes
+labelled in all), where a fresh connectivity index took 26 µs; the connectivity index itself now
+only follows the main line, the plans and the replayed events. Along the recovery chains and onto
+derived project states the flow index updated incrementally 9,454 times and rebuilt twice; 449
+derived states were rebuilt from scratch and matched. These timings are from one machine and one
+run; they are illustrations, not benchmarks ([performance](performance.md) has the controlled
+measurements).
 
 ## Run it
 
@@ -189,25 +318,44 @@ then, from the repository root:
 
 ```bash
 PYTHONPATH=examples .venv/bin/python -m resilience_lab --out report.json
-PYTHONPATH=examples .venv/bin/python -m resilience_lab --events 300 --plan-events 100 --out small.json
+PYTHONPATH=examples .venv/bin/python -m resilience_lab --events 300 --plan-floor 1 --out small.json
 python scripts/resilience_data.py   # the site's copy, with provenance: build/site/demo/resilience/data.json
 ```
 
 Options: `--seed`, `--density` (delivery points), `--events`, `--quarter-events`,
-`--plan-events`, `--budget` (billion yen) and `--check-every` (recompute every k-th evaluation of
-the full assessments; 1 checks all of them). The report is a JSON document with the sections
-`meta`, `geo`, `network`, `quarters`, `risk`, `events` (one compact row per event, enough to replay
-it, plus index statistics for the worst events), `plan` and `engine`; it is deterministic for given
-parameters except for the timings.
+`--plan-events` (events of each stratified sample in proportion to the strata), `--plan-floor`
+(events per stratum at least; 0 lets strata stay empty, and the report states the share of the
+generator they cover), `--budget` (billion yen), `--check-every` (recompute every k-th evaluation;
+1 checks all of them) and `--exact-limit` (plans the branch-and-bound search may evaluate per
+budget; 0 skips it, and a search that hits the limit reports an upper bound instead of a proof).
+The report is a JSON document with the sections `meta`, `geo`, `network`, `quarters`, `risk`,
+`events` (one compact row per event, enough to replay it, plus index statistics and the recovery
+of the worst events), `annual`, `plan` and `engine`; it is deterministic for given parameters
+except for the timings.
 
 ## Limitations
 
-- A single commodity: any plant can serve any customer, and flows are steady-state (no inventory,
-  no recovery over time, no congestion).
-- Events are independent and equally likely; there are no annual frequencies, so the figures are
-  expectations per event, not per year.
-- The greedy portfolio is a heuristic: projects interact, and the best portfolio for the budget
-  can differ.
-- A minimum cut is not unique; the lab uses the cut closest to the plants and splits a shortfall
-  evenly over its lanes.
-- 400 planning events cannot show the value of protection against rare events.
+- **A single commodity.** Any plant can serve any customer. Product families or contracted plant
+  regions were left out: commodities that share lane capacity make the flow a multi-commodity
+  linear program, which a single-commodity `max_flow` cannot answer exactly, and routing them one
+  after the other or splitting every lane's capacity into fixed shares would describe a different
+  network rather than constrain this one. They remain open in
+  [#12](https://github.com/yoichiozaki/chronograph/issues/12).
+- **Steady states between repairs.** Within a checkpoint span the flow is a steady state: no
+  inventory, no backlog carried over, no congestion. Repairs complete on the checkpoint days, take
+  synthetic durations that depend on neither the plan nor other events, and events do not overlap
+  or compound.
+- **Illustrative frequencies.** The annual rates are invented; events are independent. Within an
+  area the events follow the generator, typhoons have one national rate, and the annual magnitude
+  law only reweights the sampled magnitudes (truncated at each zone's maximum).
+- **Sampling error.** Stratification guarantees that every stratum is represented, not that the
+  rarest damage is: a project that helps in one sampled event has a standard error as large as
+  its gain, and losses rarer than the sample's rarest event do not appear (the return levels stop
+  growing). The exact search is optimal for the planning sample, not for the hazard model itself;
+  the independent sample shows how the portfolio fares outside it.
+- **Attribution.** Shortfalls are split evenly over the lanes in every minimum cut, a convention;
+  lanes in some minimum cuts but not all get nothing (none in the reference run).
+- **Connectivity rebuilds.** The fragment count no longer needs the connectivity index per event,
+  but the index itself still rebuilds when a removal disconnects a component (by design); a
+  decremental structure for large networks is library work
+  ([#8](https://github.com/yoichiozaki/chronograph/issues/8)).

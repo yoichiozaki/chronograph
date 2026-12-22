@@ -57,6 +57,13 @@ class Event:
     severity: float
     footprint: Footprint
     actions: tuple[Action, ...]
+    #: Seed of the event's per-element draws (damage and repair times).
+    seed: int = 0
+    #: The stratum of the generator's discrete choices the event fell in (see :mod:`.sampling`):
+    #: ``kind/zone/band`` or ``kind/inland/prefecture/band`` for earthquakes,
+    #: ``typhoon/latitude-longitude-length`` for typhoons, ``kind/prefecture/anchor`` for snow and
+    #: floods.
+    stratum: str = ""
 
 
 @dataclass(frozen=True)
@@ -98,6 +105,53 @@ SNOW_BELT = (
     "Shimane",
 )
 KINDS: tuple[tuple[str, float], ...] = (("earthquake", 0.30), ("typhoon", 0.35), ("snow", 0.20), ("flood", 0.15))
+#: Share of the earthquakes that are scattered inland events outside the source regions.
+INLAND_SHARE = 0.14
+#: Gutenberg–Richter-like rate of the sampled magnitudes per unit (b-value 1.1 / ln 10 ≈ 0.48):
+#: flatter than the b ≈ 1 of real catalogues, so strong earthquakes are deliberately oversampled.
+MAGNITUDE_RATE = 1.1
+#: Start box (latitude, longitude) and track length (km) of the sampled typhoons.
+TYPHOON_LAT = (24.5, 30.5)
+TYPHOON_LON = (124.5, 131.5)
+TYPHOON_LENGTH = (500.0, 1500.0)
+#: Strata of the typhoon parameters: latitude and longitude of the start, track length.
+TYPHOON_SPLITS = (2, 3, 2)
+#: Lower edges of the magnitude bands of the earthquake strata (the last band ends at the cap).
+MAGNITUDE_BANDS = (6.0, 7.0, 8.0)
+
+
+def anchors(pref: str) -> list[tuple[float, float]]:
+    """The places snow and floods are centred on: the capital, then the other towns."""
+    p = BY_NAME[pref]
+    return [(p.lat, p.lon)] + [(t[1], t[2]) for t in p.towns]
+
+
+def anchor_name(pref: str, index: int) -> str:
+    p = BY_NAME[pref]
+    return pref if index == 0 else p.towns[index - 1][0]
+
+
+def band_of(magnitude: float) -> str:
+    """The magnitude band of a stratum: ``M6`` (6.0–7.0), ``M7`` (7.0–8.0) or ``M8`` (8.0 and up)."""
+    return f"M{int(max(lo for lo in MAGNITUDE_BANDS if magnitude >= lo))}"
+
+
+def band_range(band: str, cap: float) -> tuple[float, float]:
+    """Magnitude range of a band below the cap ``cap``."""
+    lo = float(band[1:])
+    upper = [edge for edge in MAGNITUDE_BANDS if edge > lo]
+    return lo, min(cap, upper[0]) if upper else cap
+
+
+def typhoon_stratum(lat: float, lon: float, length: float) -> str:
+    """Typhoon stratum ``r-c-l``: row of the start latitude, column of its longitude and the
+    track-length half (0 shorter)."""
+    out = []
+    for value, (lo, hi), n in zip(
+        (lat, lon, length), (TYPHOON_LAT, TYPHOON_LON, TYPHOON_LENGTH), TYPHOON_SPLITS, strict=True
+    ):
+        out.append(min(n - 1, int((value - lo) / ((hi - lo) / n))))
+    return "-".join(map(str, out))
 
 
 def _uniforms(seed: int, name: str) -> tuple[float, float]:
@@ -106,11 +160,29 @@ def _uniforms(seed: int, name: str) -> tuple[float, float]:
     return int.from_bytes(h[:8], "little") / 2**64, int.from_bytes(h[8:], "little") / 2**64
 
 
-def _magnitude(rng: random.Random, cap: float, rate: float = 1.1) -> float:
+def _magnitude(rng: random.Random, cap: float, rate: float = MAGNITUDE_RATE) -> float:
     """A magnitude from 6.0 to ``cap``: exponential (Gutenberg–Richter-like) truncated at ``cap``
     by inverting its distribution function, so there is no pile-up at the cap."""
     u = rng.random()
     return 6.0 - math.log(1.0 - u * (1.0 - math.exp(-rate * (cap - 6.0)))) / rate
+
+
+def _banded_magnitude(rng: random.Random, lo: float, hi: float, rate: float = MAGNITUDE_RATE) -> float:
+    """A magnitude of the same truncated exponential law conditioned on ``lo <= M < hi`` (inverse
+    distribution function restricted to the band)."""
+    u = rng.random()
+    a, b = math.exp(-rate * (lo - 6.0)), math.exp(-rate * (hi - 6.0))
+    return max(lo, min(6.0 - math.log(a - u * (a - b)) / rate, math.nextafter(hi, lo)))
+
+
+def magnitude_density(m: float, cap: float, rate: float) -> float:
+    """Density at ``m`` of the exponential magnitude law with ``rate`` truncated to [6, ``cap``]."""
+    return rate * math.exp(-rate * (m - 6.0)) / (1.0 - math.exp(-rate * (cap - 6.0)))
+
+
+def magnitude_share(lo: float, hi: float, cap: float, rate: float = MAGNITUDE_RATE) -> float:
+    """Probability of ``lo <= M < hi`` under the truncated exponential law."""
+    return (math.exp(-rate * (lo - 6.0)) - math.exp(-rate * (hi - 6.0))) / (1.0 - math.exp(-rate * (cap - 6.0)))
 
 
 class Hazards:
@@ -151,47 +223,105 @@ class Hazards:
     def _event(self, i: int, kind: str, rng: random.Random) -> Event:
         seed = rng.getrandbits(48)
         if kind == "earthquake":
-            if rng.random() < 0.14:
-                p = rng.choice(list(BY_NAME.values()))
-                zone, lat, lon = "inland", p.lat + rng.gauss(0, 0.4), p.lon + rng.gauss(0, 0.4)
-                cap = INLAND_MAX_MAGNITUDE
-            else:
-                z = rng.choices(QUAKE_ZONES, [q[5] for q in QUAKE_ZONES])[0]
-                zone, lat, lon = z[0], z[1] + rng.gauss(0, z[3]), z[2] + rng.gauss(0, z[4])
-                cap = z[6]
-            magnitude = _magnitude(rng, cap)
-            radius = 18 * 2 ** (1.15 * (magnitude - 6))
-            fp = Footprint("circle", lat, lon, radius)
-            label = f"M{magnitude:.1f} earthquake near {self.nearest_place(lat, lon)} ({zone})"
-            return Event(i, kind, label, magnitude, fp, self._realize(seed, kind, fp, (magnitude - 6) / 3))
+            if rng.random() < INLAND_SHARE:
+                return self._inland(i, seed, rng, rng.choice(list(BY_NAME.values())).name)
+            zone = rng.choices(QUAKE_ZONES, [q[5] for q in QUAKE_ZONES])[0]
+            return self._zone(i, seed, rng, zone[0])
         if kind == "typhoon":
-            lat, lon = rng.uniform(24.5, 30.5), rng.uniform(124.5, 131.5)
-            bearing = math.radians(rng.gauss(35, 12))
-            length = rng.uniform(500, 1500)
-            lat2 = lat + length * math.cos(bearing) / 110.57
-            lon2 = lon + length * math.sin(bearing) / (111.32 * math.cos(math.radians((lat + lat2) / 2)))
-            intensity = rng.uniform(0.5, 1.0)
-            fp = Footprint("band", lat, lon, rng.uniform(70, 160), lat2, lon2)
-            start, end = self.nearest_place(lat, lon), self.nearest_place(lat2, lon2)
-            label = f"Typhoon {start} → {end} (intensity {intensity:.2f})"
-            return Event(i, kind, label, intensity, fp, self._realize(seed, kind, fp, intensity))
+            return self._typhoon(i, seed, rng, (TYPHOON_LAT, TYPHOON_LON, TYPHOON_LENGTH))
         if kind == "snow":
-            p = BY_NAME[rng.choice(SNOW_BELT)]
-            anchors = [(p.lat, p.lon)] + [(t[1], t[2]) for t in p.towns]
-            lat, lon = rng.choice(anchors)
+            pref = rng.choice(SNOW_BELT)
+            places = anchors(pref)
+            return self._local(i, seed, rng, "snow", pref, places.index(rng.choice(places)))
+        p = rng.choices(list(BY_NAME.values()), [q.population for q in BY_NAME.values()])[0]
+        places = anchors(p.name)
+        return self._local(i, seed, rng, "flood", p.name, places.index(rng.choice(places)))
+
+    def draw(self, i: int, stratum: str, rng: random.Random) -> Event:
+        """An event of the generator conditioned on its discrete choices falling in ``stratum``
+        (see :func:`.sampling.strata`): the choices that define the stratum are fixed, every
+        other parameter is drawn as in :meth:`sample`."""
+        seed = rng.getrandbits(48)
+        parts = stratum.split("/")
+        if parts[0] == "earthquake":
+            if parts[1] == "inland":
+                return self._inland(i, seed, rng, parts[2], band_range(parts[3], INLAND_MAX_MAGNITUDE))
+            cap = next(z[6] for z in QUAKE_ZONES if z[0] == parts[1])
+            return self._zone(i, seed, rng, parts[1], band_range(parts[2], cap))
+        if parts[0] == "typhoon":
+            ranges = []
+            for index, (lo, hi), n in zip(
+                map(int, parts[1].split("-")), (TYPHOON_LAT, TYPHOON_LON, TYPHOON_LENGTH), TYPHOON_SPLITS, strict=True
+            ):
+                width = (hi - lo) / n
+                ranges.append((lo + index * width, lo + (index + 1) * width))
+            event = self._typhoon(i, seed, rng, (ranges[0], ranges[1], ranges[2]), stratum)
+        elif parts[0] in ("snow", "flood"):
+            names = [anchor_name(parts[1], k) for k in range(len(anchors(parts[1])))]
+            event = self._local(i, seed, rng, parts[0], parts[1], names.index(parts[2]))
+        else:
+            raise ValueError(f"unknown stratum {stratum!r}")
+        return event
+
+    def _quake(self, i: int, seed: int, zone: str, lat: float, lon: float, magnitude: float, stratum: str) -> Event:
+        radius = 18 * 2 ** (1.15 * (magnitude - 6))
+        fp = Footprint("circle", lat, lon, radius)
+        label = f"M{magnitude:.1f} earthquake near {self.nearest_place(lat, lon)} ({zone})"
+        actions = self._realize(seed, "earthquake", fp, (magnitude - 6) / 3)
+        return Event(i, "earthquake", label, magnitude, fp, actions, seed, stratum)
+
+    def _inland(
+        self, i: int, seed: int, rng: random.Random, pref: str, band: tuple[float, float] | None = None
+    ) -> Event:
+        p = BY_NAME[pref]
+        lat, lon = p.lat + rng.gauss(0, 0.4), p.lon + rng.gauss(0, 0.4)
+        m = _magnitude(rng, INLAND_MAX_MAGNITUDE) if band is None else _banded_magnitude(rng, *band)
+        return self._quake(i, seed, "inland", lat, lon, m, f"earthquake/inland/{pref}/{band_of(m)}")
+
+    def _zone(self, i: int, seed: int, rng: random.Random, name: str, band: tuple[float, float] | None = None) -> Event:
+        z = next(q for q in QUAKE_ZONES if q[0] == name)
+        lat, lon = z[1] + rng.gauss(0, z[3]), z[2] + rng.gauss(0, z[4])
+        m = _magnitude(rng, z[6]) if band is None else _banded_magnitude(rng, *band)
+        return self._quake(i, seed, name, lat, lon, m, f"earthquake/{name}/{band_of(m)}")
+
+    def _typhoon(
+        self,
+        i: int,
+        seed: int,
+        rng: random.Random,
+        ranges: tuple[tuple[float, float], tuple[float, float], tuple[float, float]],
+        stratum: str | None = None,
+    ) -> Event:
+        """A typhoon whose start and track length are uniform in ``ranges``; a conditional draw
+        passes its ``stratum`` (a value rounded onto a range edge must not move it to the next)."""
+        lat, lon = rng.uniform(*ranges[0]), rng.uniform(*ranges[1])
+        bearing = math.radians(rng.gauss(35, 12))
+        length = rng.uniform(*ranges[2])
+        lat2 = lat + length * math.cos(bearing) / 110.57
+        lon2 = lon + length * math.sin(bearing) / (111.32 * math.cos(math.radians((lat + lat2) / 2)))
+        intensity = rng.uniform(0.5, 1.0)
+        fp = Footprint("band", lat, lon, rng.uniform(70, 160), lat2, lon2)
+        start, end = self.nearest_place(lat, lon), self.nearest_place(lat2, lon2)
+        label = f"Typhoon {start} → {end} (intensity {intensity:.2f})"
+        actions = self._realize(seed, "typhoon", fp, intensity)
+        stratum = stratum or f"typhoon/{typhoon_stratum(lat, lon, length)}"
+        return Event(i, "typhoon", label, intensity, fp, actions, seed, stratum)
+
+    def _local(self, i: int, seed: int, rng: random.Random, kind: str, pref: str, anchor: int) -> Event:
+        """Heavy snow or a flood centred near an anchor (the capital or a town) of ``pref``."""
+        lat, lon = anchors(pref)[anchor]
+        if kind == "snow":
             lat, lon = lat + rng.gauss(0, 0.3), lon + rng.gauss(0, 0.3)
             intensity = rng.uniform(0.4, 1.0)
             fp = Footprint("circle", lat, lon, rng.uniform(80, 220))
             label = f"Heavy snow around {self.nearest_place(lat, lon)} (intensity {intensity:.2f})"
-            return Event(i, kind, label, intensity, fp, self._realize(seed, kind, fp, intensity))
-        p = rng.choices(list(BY_NAME.values()), [q.population for q in BY_NAME.values()])[0]
-        anchors = [(p.lat, p.lon)] + [(t[1], t[2]) for t in p.towns]
-        lat, lon = rng.choice(anchors)
-        lat, lon = lat + rng.gauss(0, 0.15), lon + rng.gauss(0, 0.15)
-        intensity = rng.uniform(0.5, 1.0)
-        fp = Footprint("circle", lat, lon, rng.uniform(15, 60))
-        label = f"Flood near {self.nearest_place(lat, lon)} (intensity {intensity:.2f})"
-        return Event(i, "flood", label, intensity, fp, self._realize(seed, "flood", fp, intensity))
+        else:
+            lat, lon = lat + rng.gauss(0, 0.15), lon + rng.gauss(0, 0.15)
+            intensity = rng.uniform(0.5, 1.0)
+            fp = Footprint("circle", lat, lon, rng.uniform(15, 60))
+            label = f"Flood near {self.nearest_place(lat, lon)} (intensity {intensity:.2f})"
+        actions = self._realize(seed, kind, fp, intensity)
+        return Event(i, kind, label, intensity, fp, actions, seed, f"{kind}/{pref}/{anchor_name(pref, anchor)}")
 
     # -- realization ----------------------------------------------------------------------------
 
@@ -274,16 +404,21 @@ class Hazards:
     def apply(event: Event, version: Version, counters: Counters) -> Version:
         """The version after the event: a branch of ``version`` with the event's
         :meth:`effect`."""
-        effect = Hazards.effect(event, version)
-        ws = version.branch(counters)
-        ws.remove_sites(effect.outages)
-        ws.remove_lanes(effect.failed)
-        updates: list[tuple[str, str, int | None, int | None]] = []
-        for a in effect.degraded:
-            u, v = a.lane
-            updates.append((u, v, math.floor(ws.capacity(u, v) * a.capacity), math.ceil(ws.minutes(u, v) * a.minutes)))
-        ws.set_lanes(updates)
-        return ws.commit(event.label)
+        return apply_effect(Hazards.effect(event, version), version, counters, event.label)
+
+
+def apply_effect(effect: Effect, version: Version, counters: Counters, label: str) -> Version:
+    """A branch of ``version`` with ``effect``: its sites removed (with their lanes), its failed
+    lanes removed and its degraded lanes' capacity and transit time scaled (rounded down and up)."""
+    ws = version.branch(counters)
+    ws.remove_sites(effect.outages)
+    ws.remove_lanes(effect.failed)
+    updates: list[tuple[str, str, int | None, int | None]] = []
+    for a in effect.degraded:
+        u, v = a.lane
+        updates.append((u, v, math.floor(ws.capacity(u, v) * a.capacity), math.ceil(ws.minutes(u, v) * a.minutes)))
+    ws.set_lanes(updates)
+    return ws.commit(label)
 
 
 def _damage(kind: str, lane: str, x: float, intensity: float) -> tuple[float, float, float, float]:

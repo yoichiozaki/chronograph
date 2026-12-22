@@ -12,6 +12,9 @@
   const LON0 = 128;
   const COS = Math.cos((37.5 * Math.PI) / 180);
   const LABELS = ["Hokkaido", "Miyagi", "Tokyo", "Niigata", "Aichi", "Osaka", "Hiroshima", "Kochi", "Fukuoka", "Kagoshima", "Okinawa"];
+  // The hub that stands for each region on the map (the annual figures are by hazard and region).
+  const REGION_HUB = { Hokkaido: "Hokkaido", Tohoku: "Miyagi", Kanto: "Tokyo", Chubu: "Aichi", Kinki: "Osaka", Chugoku: "Hiroshima", Shikoku: "Ehime", Kyushu: "Fukuoka", Okinawa: "Okinawa" };
+  const REGIONS = [...Object.keys(REGION_HUB), "Japan"];
 
   const $ = (id) => document.getElementById(id);
   const esc = (s) =>
@@ -76,6 +79,7 @@
       unserved: r[c.unserved], isolated: r[c.isolated], lead: r[c.lead_mean], within: r[c.within_day],
       failed: r[c.failed], degraded: r[c.degraded], outages: r[c.outages], isoPoints: r[c.isolated_points],
       localFailed: r[c.local_failed], localDegraded: r[c.local_degraded], after: r[c.unserved_after], cached: !!r[c.cached],
+      lost: r[c.lost], lostAfter: r[c.lost_after], shortDays: r[c.short_days],
     }));
     eventById = new Map(events.map((e) => [e.id, e]));
     quarterByVid = new Map(D.quarters.map((q) => [q.version_id, q.label]));
@@ -97,7 +101,7 @@
     route(location.hash);
   }
 
-  // Hash routes: #risk, #events/<id>, #history/<quarter index>, #plan, #plan/<project>, #engine.
+  // Hash routes: #risk, #annual, #events/<id>, #history/<quarter index>, #plan, #plan/<project>, #engine.
   function route(hash) {
     const [tab, arg] = hash.replace(/^#/, "").split("/");
     if (tab === "events" && arg != null && eventById.has(Number(arg))) {
@@ -109,7 +113,7 @@
     }
     if (tab === "history" && arg != null && D.quarters[Number(arg)]) S.quarter = Number(arg);
     if (tab === "plan") S.project = arg && D.plan.projects.some((p) => p.id === arg) ? arg : null;
-    show(["risk", "events", "history", "plan", "engine"].includes(tab) ? tab : "risk");
+    show(["risk", "annual", "events", "history", "plan", "engine"].includes(tab) ? tab : "risk");
   }
 
   function go(tab, arg) {
@@ -121,21 +125,21 @@
   function show(tab) {
     S.tab = tab;
     for (const b of document.querySelectorAll("#tabs button")) b.setAttribute("aria-selected", String(b.dataset.tab === tab));
-    ({ risk: renderRisk, events: renderEvents, history: renderHistory, plan: renderPlan, engine: renderEngine })[tab]();
+    ({ risk: renderRisk, annual: renderAnnual, events: renderEvents, history: renderHistory, plan: renderPlan, engine: renderEngine })[tab]();
     if (S.lane != null) map.inspect(lanes[S.lane]);
   }
 
   // ------------------------------------------------------------------ header and footer
 
   function renderKpis() {
-    const n = D.network, r = D.risk, after = D.plan.risk_after, e = D.engine;
+    const n = D.network, r = D.risk, after = D.plan.risk_after, e = D.engine, a = D.annual;
     const items = [
       ["Network", fmt(n.delivery_points), `delivery points · ${fmt(n.lanes)} lanes`],
       ["Demand", fmt(n.demand), "pallets per day"],
       ["Hazard events", fmt(r.events), Object.entries(r.kinds).map(([k, v]) => `${v} ${k}`).join(" · ")],
-      ["Expected unserved", `${fmt(r.expected_unserved)} → ${fmt(after.expected_unserved)}`, "per event, before → after the plan"],
-      ["Snapshots", fmt(e.snapshots), `${fmt(e.merges)} merges · ${fmt(e.conflicts)} conflicts`],
-      ["Evaluations", fmt(e.evaluations), `${e.paired_speedup}× faster than recomputing (median)`],
+      ["Expected unserved", `${fmt(r.expected_unserved)} → ${fmt(after.expected_unserved)}`, "pallets/day per event, before → after the plan"],
+      ["Annual loss", `${fmt(a.before.eal)} → ${fmt(a.after.eal)}`, "pallet-days per year (illustrative rates)"],
+      ["Engine", fmt(e.snapshots), `snapshots · ${fmt(e.evaluations)} evaluations · ${e.paired_speedup}× faster than recomputing`],
     ];
     $("kpis").innerHTML = items.map(([t, v, s]) => `<div><dt>${esc(t)}</dt><dd>${esc(v)}<small>${esc(s)}</small></dd></div>`).join("");
   }
@@ -424,7 +428,7 @@
   }
 
   function laneTip(l) {
-    const crit = l.critical[0] ? `<br>in the minimum cut of ${fmt(l.critical[0])} events` : "";
+    const crit = l.critical[0] ? `<br>in every minimum cut of ${fmt(l.critical[0])} events` : "";
     const cap = l.present ? `${fmt(l.capacity)} pallets/day · ${fmt(l.minutes)} min` : "not in the current network";
     return `<b>${esc(laneName(l.u, l.v))}</b><br>${esc(kindLabel(l.kind))} · ${cap}${crit}<br><span style="opacity:.75">click for history</span>`;
   }
@@ -458,7 +462,7 @@
       <div class="stats">
         <div class="stat"><b>${l.present ? fmt(l.capacity) : "–"}</b><span>capacity, pallets/day</span></div>
         <div class="stat"><b>${l.present ? fmt(l.minutes) : "–"}</b><span>transit, minutes</span></div>
-        <div class="stat"><b>${fmt(l.critical[0])}</b><span>events where it is in the min cut</span></div>
+        <div class="stat"><b>${fmt(l.critical[0])}</b><span>events where it is in every min cut</span></div>
         <div class="stat"><b>${fmt(l.critical[1], 2)}</b><span>expected shortfall attributed</span></div>
       </div>
       <p class="muted small">Capacity history from <code>Snapshot.edge_history</code> along the main line:</p>
@@ -541,7 +545,7 @@
   // ------------------------------------------------------------------ Risk
 
   function renderRisk() {
-    const R = D.risk, demand = D.network.demand, st = R.structure;
+    const R = D.risk, demand = D.network.demand, st = R.structure, cutInfo = R.criticality;
     const crit = lanes.filter((l) => l.critical[1] > 0).sort((a, b) => b.critical[1] - a.critical[1]);
     const top = crit.slice(0, 12);
     const maxC = top.length ? top[0].critical[1] : 1;
@@ -553,7 +557,8 @@
       <div class="box">
         <h2>How much demand does a disaster cut off?</h2>
         <p class="muted small">${fmt(R.events)} equally likely events applied to the current network (${esc(D.quarters.at(-1).label)}).
-          Unserved demand is the shortfall of the maximum flow from the plants to the delivery points, in pallets per day.</p>
+          Unserved demand is the shortfall of the maximum flow from the plants to the delivery points, in pallets per day, on the day of the event;
+          lost pallet-days add it up over the event's recovery (see the Annual tab for frequencies).</p>
         <div class="stats">
           ${stat(fmt(R.expected_unserved, 1), "expected unserved", pct(R.expected_unserved / demand, 2))}
           ${stat(fmt(R.p95_unserved), "95th percentile")}
@@ -561,12 +566,15 @@
           ${stat(fmt(R.max_unserved), "worst event", pct(R.max_unserved / demand, 1))}
           ${stat(pct(R.share_with_loss, 1), "events with any loss")}
           ${stat(fmt(R.expected_isolated, 1), "expected cut off", "no route at all")}
+          ${stat(fmt(R.expected_lost), "expected lost pallet-days", "per event, until repaired")}
         </div>
         ${histogram([{ name: "events", values: R.histogram }], BUCKETS)}
       </div>
       <div class="box">
         <h3>Critical lanes</h3>
-        <p class="muted small">Lanes in the minimum cut when an event leaves capacity short (cut-off demand excluded); the shortfall is split evenly over the cut. Click a lane for its history.</p>
+        <p class="muted small">Lanes in <em>every</em> minimum cut when an event leaves capacity short (cut-off demand excluded): the minimal cut (closest to the plants) and the maximal one (closest to the customers, found on a reversed copy of the capacity layer) both contain them, so more capacity on any of them delivers more.
+          The shortfall is split evenly over them. ${cutInfo.shortfall_events === cutInfo.unique ? `The minimum cut was unique in all ${fmt(cutInfo.shortfall_events)} events with a shortfall.` : `The minimum cut was unique in ${fmt(cutInfo.unique)} of ${fmt(cutInfo.shortfall_events)} events with a shortfall.`}
+          ${cutInfo.unattributed ? `${fmt(cutInfo.unattributed, 2)} pallets/day per event stay unattributed: no lane lies in every minimum cut of those events (production rather than lane capacity was short, or bottlenecks lay in series).` : ""} Click a lane for its history.</p>
         <table><thead><tr><th>Lane</th><th class="num">Capacity</th><th class="num">Events</th><th>Expected shortfall</th></tr></thead><tbody>
         ${top.map((l) => `<tr class="clickable" data-lane="${l.i}"><td>${esc(laneName(l.u, l.v))} <span class="muted small">${esc(kindLabel(l.kind))}</span></td>
           <td class="num">${fmt(l.capacity)}</td><td class="num">${fmt(l.critical[0])}</td>
@@ -608,14 +616,148 @@
     ]);
   }
 
+  // ------------------------------------------------------------------ Annual
+
+  // Lost pallet-days against the return period (years between events that lose at least as much),
+  // both on log scales, as steps from each sampled event's annual exceedance rate.
+  function returnChart(series) {
+    const W = 440, H = 190, L = 50, B = 34, T = 8, R = 10;
+    const pts = series.map((s) => s.curve.map(([x, rate]) => [1 / rate, x]).reverse());
+    const all = pts.flat();
+    const tmin = Math.min(...all.map((p) => p[0])), tmax = Math.max(...all.map((p) => p[0]));
+    const ymax = Math.max(...all.map((p) => p[1])), ymin = Math.max(1, Math.min(...all.map((p) => p[1])));
+    const lt0 = Math.floor(Math.log10(tmin)), lt1 = Math.ceil(Math.log10(tmax));
+    const ly0 = Math.floor(Math.log10(ymin)), ly1 = Math.ceil(Math.log10(ymax));
+    const sx = (t) => L + ((Math.log10(t) - lt0) / Math.max(1e-9, lt1 - lt0)) * (W - L - R);
+    const sy = (y) => T + (1 - (Math.log10(Math.max(y, 1)) - ly0) / Math.max(1e-9, ly1 - ly0)) * (H - T - B);
+    let out = `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Lost pallet-days against the return period, before and after the plan">`;
+    out += `<line class="axis" x1="${L}" x2="${W - R}" y1="${H - B}" y2="${H - B}"/><line class="axis" x1="${L}" x2="${L}" y1="${T}" y2="${H - B}"/>`;
+    for (let e = lt0; e <= lt1; e++) out += `<text x="${sx(10 ** e)}" y="${H - B + 13}" text-anchor="middle">${fmt(10 ** e, e < 0 ? -e : 0)}</text>`;
+    for (let e = ly0; e <= ly1; e++) out += `<text x="${L - 4}" y="${sy(10 ** e) + 3}" text-anchor="end">${fmt(10 ** e)}</text>`;
+    out += `<text x="${(L + W) / 2}" y="${H - 2}" text-anchor="middle">return period in years (log scale) — lost pallet-days of one event (log scale)</text>`;
+    pts.forEach((p, j) => {
+      let d = `M${sx(p[0][0])},${sy(p[0][1])}`;
+      for (let i = 1; i < p.length; i++) d += ` H${sx(p[i][0])} V${sy(p[i][1])}`;
+      out += `<path class="line ${series[j].cls || ""}" d="${d}"><title>${esc(series[j].name)}</title></path>`;
+    });
+    return out + `</svg>`;
+  }
+
+  // Rows of two bars (before and after) with a label; values share one scale.
+  function pairBars(rows, unit) {
+    const max = Math.max(1e-9, ...rows.flatMap((r) => [r.before, r.after]));
+    return `<table><thead><tr><th>${esc(unit)}</th><th class="num">now</th><th class="num">with the plan</th><th class="bars"><span class="sr">bars</span></th></tr></thead><tbody>
+      ${rows.map((r) => `<tr><td>${r.label}</td><td class="num">${fmt(r.before)}</td><td class="num">${fmt(r.after)}</td>
+        <td class="pair" aria-hidden="true"><i style="width:${(r.before / max) * 100}%"></i><i class="after" style="width:${(r.after / max) * 100}%"></i></td></tr>`).join("")}
+    </tbody></table>`;
+  }
+
+  function renderAnnual() {
+    const A = D.annual, B = A.before, F = A.after, smp = A.sample, days = A.days;
+    const regionOf = (by) => {
+      const out = {};
+      for (const [k, v] of Object.entries(by)) {
+        const region = k.split("/")[1];
+        out[region] = (out[region] || 0) + v;
+      }
+      return out;
+    };
+    const rb = regionOf(B.by_area), ra = regionOf(F.by_area);
+    const areas = Object.keys(B.by_area).filter((k) => B.by_area[k] > 0 || F.by_area[k] > 0).sort((a, b) => B.by_area[b] - B.by_area[a]);
+    const areaRows = areas.slice(0, 12).map((k) => {
+      const [kind, region] = k.split("/");
+      return { label: `<span class="chip ${kind}">${KIND_LABEL[kind]}</span> ${esc(region === "Japan" ? "all regions" : region)}`, before: B.by_area[k], after: F.by_area[k] || 0 };
+    });
+    const spanRows = B.by_step.map((v, k) => ({ label: `days ${days[k]}–${days[k + 1]}`, before: v, after: F.by_step[k] })).filter((r) => r.before > 0 || r.after > 0);
+    const periods = Object.keys(B.return_levels).map(Number);
+    const maxSampled = Math.max(...B.curve.map((p) => p[0]));
+    const rateRows = [...A.rates].sort((a, b) => KINDS.indexOf(a.kind) - KINDS.indexOf(b.kind) || REGIONS.indexOf(a.region) - REGIONS.indexOf(b.region) || a.area.localeCompare(b.area));
+    const reduction = (F.eal - B.eal) / B.eal;
+    panel.innerHTML = `
+      <div class="box">
+        <h2>What does a year of hazards cost?</h2>
+        <p class="muted small">Expected annual loss (EAL): the demand left unserved while an event's damage is repaired, in pallet-days, times how often such events happen.
+          The frequencies are <b>illustrative</b> annual rates per hazard and region (below), not a hazard assessment. Estimated on a stratified sample of ${fmt(smp.events)} events
+          (all ${fmt(smp.strata)} strata of the event generator, at least ${fmt(smp.floor)} events each), independent of the sample the planner used.</p>
+        <div class="stats">
+          ${stat(`${fmt(B.eal)} ± ${fmt(B.eal_se)}`, "EAL now", "pallet-days per year ± standard error")}
+          ${stat(`${fmt(F.eal)} ± ${fmt(F.eal_se)}`, "EAL with the plan", `${signed(reduction * 100, 0)}%`)}
+          ${stat(fmt(B.loss_events_per_year, 1), "events per year with a loss", `of ${fmt(smp.events_per_year, 1)} modelled`)}
+          ${stat(`${fmt(B.return_levels["100"])} → ${fmt(F.return_levels["100"])}`, "100-year loss", "pallet-days, one event")}
+        </div>
+        ${returnChart([{ name: "current network", curve: B.curve, cls: "" }, { name: "with the portfolio", curve: F.curve, cls: "after" }])}
+        <p class="legend-inline small"><span style="color:var(--accent)">━</span> current network · <span style="color:var(--add)">━</span> with the portfolio — an event losing at least this much happens once in so many years on average</p>
+      </div>
+      <div class="box">
+        <h3>Return levels</h3>
+        <p class="muted small">Lost pallet-days of one event exceeded on average once in the given number of years. Beyond the rarest sampled events the levels stop growing (the largest sampled loss is ${fmt(maxSampled)}): the sample cannot show rarer losses.</p>
+        <table><thead><tr><th>Return period</th><th class="num">now</th><th class="num">with the plan</th></tr></thead><tbody>
+          ${periods.map((t) => `<tr><td>${fmt(t)} years</td><td class="num">${fmt(B.return_levels[t])}</td><td class="num">${fmt(F.return_levels[t])}</td></tr>`).join("")}
+        </tbody></table>
+      </div>
+      <div class="box">
+        <h3>Where the annual loss comes from</h3>
+        <p class="muted small">EAL by hazard and region of the event (the source zone's region for earthquakes; typhoon tracks cross several regions). The map's bubbles show the total by region.</p>
+        ${pairBars(areaRows, "Hazard and region")}
+      </div>
+      <div class="box">
+        <h3>How the loss spreads over the recovery</h3>
+        <p class="muted small">Every damaged lane and site comes back on a repair day drawn for the event (synthetic durations by hazard and damage). Each checkpoint after the event is a branch of the one before with the repairs since, and the flow index follows the chain with <code>at()</code>; the loss of a span is its unserved demand times its days.</p>
+        ${pairBars(spanRows, "Span after the event")}
+      </div>
+      <div class="box">
+        <h3>Illustrative annual rates</h3>
+        <p class="muted small">Events per year of each kind and area. The sampler draws magnitudes with a flat Gutenberg–Richter slope (b ≈ ${fmt(A.b_value.sampler, 2)}) to see strong earthquakes often; the annual model weights each earthquake back to b = ${fmt(A.b_value.annual, 1)}.
+          “Share” is the area's probability among the sampler's events.</p>
+        <table><thead><tr><th>Hazard</th><th>Area</th><th class="num">per year</th><th class="num">share</th></tr></thead><tbody>
+          ${rateRows.map((r) => `<tr><td>${KIND_LABEL[r.kind]}</td><td>${esc(r.area === "Japan" ? "all of Japan (sampled tracks)" : r.area)}</td><td class="num">${fmt(r.rate, 2)}</td><td class="num">${pct(r.generator_share, 2)}</td></tr>`).join("")}
+        </tbody></table>
+      </div>`;
+
+    map.reset();
+    map.dim(true);
+    const maxRegion = Math.max(1, ...Object.values(rb));
+    for (const [region, hubName] of Object.entries(REGION_HUB)) {
+      const hub = siteIndex.get(`hub:${hubName}`);
+      const v = rb[region] || 0;
+      if (hub && v > 0) {
+        map.bubble(hub, 8 + 46 * Math.sqrt(v / maxRegion), `<b>${esc(region)}</b><br>EAL ${fmt(v)} → ${fmt(ra[region] || 0)} pallet-days/year with the plan`);
+      }
+    }
+    map.legend([["var(--iso)", "bubble: EAL by region (typhoons not included)", "dot"]]);
+  }
+
   // ------------------------------------------------------------------ Events
+
+  // Unserved and cut-off demand of one event from the day of the event until it is repaired:
+  // steps over the checkpoint days (square-root day scale, so the first days stay readable).
+  function recoveryChart(rows) {
+    const W = 440, H = 150, L = 46, B = 30, T = 10, R = 12;
+    const end = Math.max(rows.at(-1)[0], 1);
+    const ymax = Math.max(1, ...rows.map((r) => r[1]));
+    const sx = (d) => L + (Math.sqrt(d) / Math.sqrt(end)) * (W - L - R);
+    const sy = (y) => T + (1 - y / ymax) * (H - T - B);
+    let out = `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Unserved and cut-off demand during the recovery">`;
+    out += `<line class="axis" x1="${L}" x2="${W - R}" y1="${H - B}" y2="${H - B}"/><line class="axis" x1="${L}" x2="${L}" y1="${T}" y2="${H - B}"/>`;
+    for (const [d] of rows) out += `<text x="${sx(d)}" y="${H - B + 13}" text-anchor="middle">${fmt(d)}</text>`;
+    for (const y of [0, ymax / 2, ymax]) out += `<text x="${L - 4}" y="${sy(y) + 3}" text-anchor="end">${fmt(y)}</text>`;
+    out += `<text x="${(L + W) / 2}" y="${H - 2}" text-anchor="middle">days after the event (square-root scale) — pallets/day</text>`;
+    for (const [col, cls, name] of [[1, "", "unserved"], [2, "cutoff", "cut off from every plant"]]) {
+      let d = `M${sx(rows[0][0])},${sy(rows[0][col])}`;
+      for (let i = 1; i < rows.length; i++) d += ` H${sx(rows[i][0])} V${sy(rows[i][col])}`;
+      out += `<path class="line ${cls}" d="${d}"><title>${name}</title></path>`;
+    }
+    for (const [d, u, c] of rows) out += `<circle class="dot" cx="${sx(d)}" cy="${sy(u)}" r="2.5"><title>day ${fmt(d)}: ${fmt(u)} unserved, ${fmt(c)} cut off</title></circle>`;
+    return out + `</svg><p class="legend-inline small"><span style="color:var(--accent)">━</span> unserved · <span style="color:var(--iso)">━</span> cut off from every plant</p>`;
+  }
+
 
   const passesKind = (e) => S.kind === "all" || e.kind === S.kind;
   const passesLoss = (e) => !S.lossOnly || e.unserved > 0;
 
   function filteredEvents() {
     const list = events.filter((e) => passesKind(e) && passesLoss(e));
-    const by = { loss: (a, b) => b.unserved - a.unserved || a.id - b.id, severity: (a, b) => b.severity - a.severity || a.id - b.id, id: (a, b) => a.id - b.id, gain: (a, b) => b.unserved - b.after - (a.unserved - a.after) || a.id - b.id };
+    const by = { loss: (a, b) => b.unserved - a.unserved || a.id - b.id, lost: (a, b) => b.lost - a.lost || a.id - b.id, severity: (a, b) => b.severity - a.severity || a.id - b.id, id: (a, b) => a.id - b.id, gain: (a, b) => b.lost - b.lostAfter - (a.lost - a.lostAfter) || a.id - b.id };
     return list.sort(by[S.sort]);
   }
 
@@ -634,7 +776,8 @@
         <p class="muted small">Each event was realised once against every element of the network and applied as its own branch of the current version.</p>
         <div class="filters">${kindButtons}
           <select id="sort" aria-label="Sort events">
-            <option value="loss">largest loss</option><option value="gain">largest gain from the plan</option>
+            <option value="loss">largest loss on the day</option><option value="lost">most lost pallet-days</option>
+            <option value="gain">largest gain from the plan</option>
             <option value="severity">severity</option><option value="id">event number</option></select>
           <button id="loss-only" aria-pressed="${S.lossOnly}">with loss only</button></div>
         <div class="event-list" id="event-list" role="listbox" aria-label="Events">
@@ -713,7 +856,11 @@
           (time layer <code>${esc(det.time_version_id)}</code>), content digest <code>${esc(det.content_digest)}…</code>.
           <code>Paths.diff</code> reported ${fmt(det.changed_distances)} changed distances, ${fmt(det.slower_points)} of them delivery points
           that became slower; the time layer split into ${fmt(det.fragments)} fragment${det.fragments === 1 ? "" : "s"}.</p>
-        ${det.bottlenecks.length ? `<p class="small"><b>Minimum cut</b> (trunk and depot lanes): ${names(det.bottlenecks)}${det.bottleneck_local ? ` and ${fmt(det.bottleneck_local)} last-mile lanes` : ""}.</p>` : ""}
+        ${det.bottlenecks.length || det.bottleneck_local ? `<p class="small"><b>Lanes in every minimum cut</b> (trunk and depot lanes): ${names(det.bottlenecks) || "none"}${det.bottleneck_local ? ` and ${fmt(det.bottleneck_local)} last-mile lanes` : ""}.
+          ${det.cut_unique ? "The minimum cut is unique." : `The minimum cut is not unique${det.other_cut_lanes.length ? `; these lanes lie in some minimum cut but not in all: ${names(det.other_cut_lanes)}` : ""}.`}</p>` : ""}
+        <h3>Recovery</h3>
+        <p class="muted small">Each checkpoint is a branch of the one before with the repairs completed since; the flow and path indexes follow the chain with <code>at()</code>. Fully repaired on day ${fmt(det.recovery.at(-1)[0])}.</p>
+        ${recoveryChart(det.recovery)}
         <table><thead><tr><th>Index</th><th>Update</th><th>Work</th></tr></thead><tbody>${rows}</tbody></table>`;
     }
     $("event-detail").innerHTML = `<div class="box">
@@ -727,6 +874,8 @@
         ${stat(`${fmt(e.lead, 1)} min`, "mean lead time", `${signed(e.lead - base.lead_mean, 1)} min`)}
         ${stat(pct(e.within, 1), "served within a day", `${signed((e.within - base.within_day) * 100, 1)} pt`)}
         ${stat(fmt(e.after), "unserved after the plan", signed(e.after - e.unserved))}
+        ${stat(fmt(e.lost), "lost pallet-days", e.shortDays ? `short for ${fmt(e.shortDays)} day${e.shortDays === 1 ? "" : "s"}` : "")}
+        ${stat(fmt(e.lostAfter), "lost after the plan", signed(e.lostAfter - e.lost))}
       </div>
       <p class="small"><b>${fmt(failedTrunk.length)} trunk lanes failed</b>${failedTrunk.length ? `: ${names(failedTrunk)}` : ""}${degradedTrunk.length ? `; <b>${fmt(degradedTrunk.length)} degraded</b>: ${names(degradedTrunk)}` : ""}.
         Local network: ${fmt(failedLocal)} lanes failed, ${fmt(degradedLocal)} degraded${e.outages.length ? `; <b>${fmt(e.outages.length)} sites down</b>: ${e.outages.map((i) => esc(siteName(sites[i].id))).join(", ")}` : ""}.</p>
@@ -753,7 +902,7 @@
       [`var(--${e.kind === "earthquake" ? "quake" : e.kind})`, "footprint", "area"],
       ["var(--fail)", "failed"],
       ["var(--warn)", "degraded", "dash"],
-      ...(det ? [["var(--cut)", "minimum cut"]] : []),
+      ...(det ? [["var(--cut)", "in every minimum cut"]] : []),
       ["var(--iso)", "cut off", "dot"],
       ["var(--fail)", "site down", "✕"],
     ]);
@@ -886,9 +1035,9 @@
           const top = s.candidates.slice(0, 6);
           const max = Math.max(...top.map((c) => c[2]), 0.001);
           return `<li class="merged"><span class="chip merged">round ${s.round} · merged</span> <b>${esc(p.name)}</b> (¥${p.cost}B)<br>
-            <span class="small">expected unserved ${fmt(s.expected_unserved_before, 1)} → ${fmt(s.expected_unserved_after, 1)}, ${fmt(s.gain_per_billion_yen, 3)} per ¥B · version <code>${esc(s.version_id)}</code></span>
-            <div class="small muted">${fmt(s.candidates.length)} candidates merged and evaluated this round:</div>
-            ${top.map((c) => `<div class="cand"><span>${esc(byId.get(c[0]).name)}</span><i class="${c[0] === s.project ? "win" : ""}" style="width:${Math.max(0, c[2] / max) * 100}%"></i><span class="num">${fmt(c[2], 3)}</span></div>`).join("")}</li>`;
+            <span class="small">EAL ${fmt(s.eal_before)} → ${fmt(s.eal_after)} pallet-days/year, ${fmt(s.gain_per_billion_yen, 1)} per ¥B · version <code>${esc(s.version_id)}</code></span>
+            <div class="small muted">${fmt(s.candidates.length)} candidates merged and evaluated this round (event states moved: ${fmt(s.candidates.reduce((n, c) => n + c[3], 0))}):</div>
+            ${top.map((c) => `<div class="cand"><span>${esc(byId.get(c[0]).name)}</span><i class="${c[0] === s.project ? "win" : ""}" style="width:${Math.max(0, c[2] / max) * 100}%"></i><span class="num">${fmt(c[2], 1)}</span></div>`).join("")}</li>`;
         }
         if (s.result === "conflict") {
           const rows = s.conflicts
@@ -902,31 +1051,52 @@
       .join("");
     const projects = [...P.projects].sort((a, b) => b.gain_per_billion_yen - a.gain_per_billion_yen);
     const label = (id) => (chosen.has(id) ? '<span class="chip merged">chosen</span>' : status.get(id) === "conflict" ? '<span class="chip conflict">conflict</span>' : status.get(id) === "over budget" ? '<span class="chip over">budget</span>' : byId.get(id).gain > 0 ? '<span class="chip">not picked</span>' : '<span class="chip">no gain</span>');
-    const baseLead = P.baseline.kpi.lead_mean;
+    const A = D.annual, smp = P.sample, X = P.exact, full = X.at(-1);
+    const names = (ids) => ids.map((id) => esc(byId.get(id) ? byId.get(id).name : id)).join(" · ");
+    const sameSet = (a, b) => a.length === b.length && a.every((x) => b.includes(x));
+    const exactRows = X.map((r) => `<tr><td class="num">¥${fmt(r.budget)}B</td><td class="num">${fmt(r.greedy.eal)}</td><td class="num">${fmt(r.best.eal)}</td>
+        <td class="num">${r.proved ? pct(r.gap, 1) : `≤ ${pct(r.gap, 1)}`}</td><td class="num">${fmt(r.nodes)}</td><td>${r.proved ? "optimal" : "search stopped: bound"}</td></tr>`).join("");
+    const screen = P.screening;
     panel.innerHTML = `
       <div class="box">
         <h2>Where should ¥${fmt(P.budget)} billion go?</h2>
-        <p class="muted small">Each project is a branch of the current network. The planner evaluates it on the first ${fmt(P.plan_events)} events, then builds a portfolio greedily:
-          every round it three-way merges each remaining project into the plan (<code>merge</code>), evaluates the merged version and keeps the best reduction of expected unserved demand per billion yen.
+        <p class="muted small">Each project is a branch of the current network. The planner minimises the expected annual loss (EAL, lost pallet-days per year with the
+          illustrative rates of the Annual tab) on a stratified sample of ${fmt(smp.events)} events: ${fmt(smp.size)} in proportion to the ${fmt(smp.strata)} strata of the event generator,
+          plus enough for at least ${fmt(smp.floor)} in every stratum, so rare places and strong earthquakes are always represented and weighted by how often they happen.
+          Every round three-way merges each remaining project into the plan (<code>merge</code>), evaluates the merged version and keeps the best EAL reduction per billion yen.
           Mutually exclusive alternatives change the same lanes, so their merge conflicts.</p>
         <div class="budget" role="img" aria-label="Budget spent">${budget}</div>
-        <p class="small">¥${fmt(P.spent)}B of ¥${fmt(P.budget)}B: ${P.portfolio.map((id) => esc(byId.get(id).name)).join(" · ")}</p>
+        <p class="small">¥${fmt(P.spent)}B of ¥${fmt(P.budget)}B: ${names(P.portfolio)}</p>
         <div class="stats">
-          ${stat(`${fmt(before.expected_unserved)} → ${fmt(after.expected_unserved)}`, "expected unserved", signed(((after.expected_unserved - before.expected_unserved) / before.expected_unserved) * 100, 0) + "%")}
+          ${stat(`${fmt(P.baseline.eal)} → ${fmt(P.eal_after)}`, "EAL, planning sample", "pallet-days/year")}
+          ${stat(`${fmt(A.before.eal)} → ${fmt(A.after.eal)}`, "EAL, independent sample", signed(((A.after.eal - A.before.eal) / A.before.eal) * 100, 0) + "%")}
+          ${stat(`${fmt(before.expected_unserved)} → ${fmt(after.expected_unserved)}`, "expected unserved", "per event, on the day")}
+          ${stat(`${fmt(P.lost_before)} → ${fmt(P.lost_after)}`, "lost pallet-days", "per event, until repaired")}
           ${stat(`${fmt(before.p99_unserved)} → ${fmt(after.p99_unserved)}`, "99th percentile")}
           ${stat(`${pct(before.share_with_loss, 0)} → ${pct(after.share_with_loss, 0)}`, "events with loss")}
-          ${stat(`${fmt(before.expected_isolated)} → ${fmt(after.expected_isolated)}`, "expected cut off")}
         </div>
-        <p class="muted small">Before/after over all ${fmt(before.events)} events, including the ${fmt(before.events - P.plan_events)} the planner never saw.</p>
+        <p class="muted small">Per-event figures over the ${fmt(before.events)} events of the main sample, none of which the planner used; the annual ones on a second stratified sample of ${fmt(A.sample.events)} events.</p>
         ${exceedance([{ name: "current network", values: events.map((e) => e.unserved), cls: "" }, { name: "with the portfolio", values: events.map((e) => e.after), cls: "after" }], demand)}
         <p class="legend-inline small"><span style="color:var(--accent)">━</span> current network · <span style="color:var(--add)">━</span> with the portfolio — share of events whose loss exceeds a value</p>
+      </div>
+      <div class="box">
+        <h3>How good is the greedy portfolio?</h3>
+        <p class="muted small">A branch-and-bound search over every portfolio within the budget (conflicting pairs excluded by their merges) finds the lowest EAL on the planning sample.
+          Its bound adds the capacity each project brings across the plan's minimum cuts, capped by what all projects together save: a cut's capacity bounds the flow, whatever else is built.</p>
+        <table><thead><tr><th class="num">Budget</th><th class="num">Greedy EAL</th><th class="num">Best EAL</th><th class="num">Greedy gap</th><th class="num">Plans evaluated</th><th></th></tr></thead><tbody>${exactRows}</tbody></table>
+        ${sameSet(full.best.portfolio, full.greedy.portfolio) ? `<p class="small">At ¥${fmt(full.budget)}B the greedy portfolio is the best one.</p>` : `<p class="small">At ¥${fmt(full.budget)}B the best portfolio (¥${fmt(full.best.spent)}B) is <b>${names(full.best.portfolio)}</b>, against the greedy <b>${names(full.greedy.portfolio)}</b> (¥${fmt(full.greedy.spent)}B).</p>`}
+        <p class="small">The lazy greedy (CELF), which re-evaluates a project only when its gain from an earlier round could still lead, evaluated ${fmt(P.lazy.trials)} merged plans after the standalone ones instead of ${fmt(P.greedy_trials)}, and ${P.lazy.same ? "chose the same portfolio" : `chose ${names(P.lazy.portfolio)} (EAL ${fmt(P.lazy.eal)})`}.
+          Its shortcut is exact only if a project never gains more once others are built, which projects that complement each other violate.</p>
+        <p class="muted small">Screening: a project can only help at a checkpoint where one of its lanes crosses the plan's minimum cut, so ${fmt(screen.screened)} event checkpoints were skipped and ${fmt(screen.evaluated)} evaluated,
+          each as a branch of the plan's own state there; ${fmt(screen.checked)} of them were rebuilt from scratch and compared.</p>
       </div>
       <div class="box"><h3>Greedy rounds</h3><ol class="steps">${steps}</ol></div>
       <div class="box">
         <h3>Candidate projects on their own</h3>
-        <p class="muted small">Gain = reduction of expected unserved pallets/day over the planning events; lead = change of the mean lead time of the intact network. Hover a row to see the project on the map.</p>
-        <table><thead><tr><th>Project</th><th class="num">¥B</th><th class="num">Gain</th><th class="num">per ¥B</th><th class="num">Lead</th><th></th></tr></thead><tbody>
-          ${projects.map((p) => `<tr class="clickable${S.project === p.id ? " active" : ""}" data-project="${p.id}" title="${esc(p.note)}"><td>${esc(p.name)}</td><td class="num">${fmt(p.cost)}</td><td class="num">${fmt(p.gain, 1)}</td><td class="num">${fmt(p.gain_per_billion_yen, 3)}</td><td class="num">${signed(p.kpi.lead_mean - baseLead, 1)}</td><td>${label(p.id)}</td></tr>`).join("")}
+        <p class="muted small">Gain = EAL reduction in pallet-days per year ± its standard error, from the events of the planning sample in which the project helps (rare ones included);
+          states = event checkpoints at which the project crossed the cut and was evaluated. Hover a row to see the project on the map.</p>
+        <table><thead><tr><th>Project</th><th class="num">¥B</th><th class="num">Gain</th><th class="num">per ¥B</th><th class="num">Events</th><th class="num">States</th><th></th></tr></thead><tbody>
+          ${projects.map((p) => `<tr class="clickable${S.project === p.id ? " active" : ""}" data-project="${p.id}" title="${esc(p.note)}"><td>${esc(p.name)}</td><td class="num">${fmt(p.cost)}</td><td class="num">${fmt(p.gain)} <span class="muted">± ${fmt(p.gain_se)}</span></td><td class="num">${fmt(p.gain_per_billion_yen, 1)}</td><td class="num">${fmt(p.events_with_gain)}</td><td class="num">${fmt(p.evaluated)}</td><td>${label(p.id)}</td></tr>`).join("")}
         </tbody></table>
       </div>`;
     for (const tr of panel.querySelectorAll("tr[data-project]")) {
@@ -983,7 +1153,8 @@
   function renderEngine() {
     const E = D.engine, M = D.meta, P = D.plan;
     const parts = E.parts_us_median;
-    const partName = { max_flow: "max flow (capacity layer)", sssp: "shortest paths (time layer)", connectivity: "connectivity (time layer)", kpi: "KPI update", total: "total per evaluation" };
+    const partName = { max_flow: "max flow (capacity layer)", sssp: "shortest paths (time layer)", connectivity: "fragments (derived; scratch: connectivity index)", kpi: "KPI update", total: "total per evaluation" };
+    const rec = E.recovery, chainModes = rec.modes, frag = E.fragments;
     const partRows = Object.entries(parts)
       .map(([k, v]) => `<tr${k === "total" ? ' style="font-weight:700"' : ""}><td>${partName[k]}</td><td class="num">${fmt(v.incremental, 1)}</td><td class="num">${fmt(v.paired, 1)}</td><td class="num">${fmt(v.fresh, 1)}</td><td class="num">${v.paired ? `${fmt(v.fresh / v.paired, 1)}×` : "–"}</td></tr>`)
       .join("");
@@ -1001,7 +1172,7 @@
     panel.innerHTML = `
       <div class="box">
         <h2>What the engine did</h2>
-        <p class="muted small">Every evaluation branches the network, applies the event, moves three persistent indexes to the branch with <code>at()</code> and updates the KPIs from <code>Paths.diff</code>. Nothing is copied: versions share structure.</p>
+        <p class="muted small">Every evaluation branches the network, applies the event, moves the flow and path indexes to the branch with <code>at()</code> and updates the KPIs from <code>Paths.diff</code>. Recovery adds a chain of branches per event, and the planner a branch per project and event state. Nothing is copied: versions share structure.</p>
         <div class="stats">
           ${stat(fmt(E.snapshots), "snapshots committed")}
           ${stat(fmt(E.evaluations), "event evaluations")}
@@ -1019,7 +1190,19 @@
         <p class="small muted">Applying an event (branch, edits, commit of both layers): ${fmt(E.apply_us_median, 1)} µs median. 95th percentile of an incremental evaluation: ${fmt(E.incremental_us_p95, 1)} µs. Flow repairs reused the previous minimum cut ${fmt(E.reused_cut)} times; shortest paths relabelled ${fmt(E.changed_labels)} nodes in total.</p>
       </div>
       <div class="box"><h3>How the indexes updated</h3>${modes}
-        <p class="muted small">A rebuild is the index's own decision when an incremental repair would cost more (or is unsupported); the reason is recorded in its statistics.</p></div>
+        <p class="muted small">A rebuild is the index's own decision when an incremental repair would cost more (or is unsupported); the reason is recorded in its statistics.
+          The connectivity index no longer follows every event: a removal that disconnects a component rebuilds it by design, while the lab only needs the number of fragments,
+          which it derives from the nodes <code>Paths.diff</code> reports as cut off (${fmt(frag.derived)} evaluations, ${fmt(frag.labelled)} cut-off nodes labelled in all). The index still follows the main line, the plans and the replayed events,
+          and every recomputed evaluation compares the derived count with a fresh index.</p></div>
+      <div class="box"><h3>Recovery chains and planning</h3>
+        <div class="stats">
+          ${stat(fmt(rec.chain_steps), "chain steps", "repairs, each a branch of the day before")}
+          ${stat(fmt(rec.candidate_states), "project states", "branches of a plan's own event state")}
+          ${stat(fmt(rec.screened), "states screened out", "no project lane across the cut")}
+          ${stat(`${fmt(rec.checked)} / ${fmt(rec.checked)}`, "rebuilt from scratch and equal")}
+        </div>
+        <p class="small"><code>max_flow</code> along the chains and onto project states: ${fmt(chainModes.incremental || 0)} incremental, ${fmt(chainModes.rebuild || 0)} rebuilt (${pct((chainModes.rebuild || 0) / Math.max(1, (chainModes.incremental || 0) + (chainModes.rebuild || 0)), 1)}).
+          Repairs and projects only add lanes and capacity, which the index handles incrementally under both policies.</p></div>
       <div class="box"><h3>Where the time went</h3>
         <table><tbody>${stages.map(([n, s]) => `<tr><td>${esc(n)}</td><td class="bar-cell" style="width:45%"><i style="width:${(s / smax) * 100}%;background:color-mix(in srgb, var(--accent) 45%, transparent)"></i><span>${fmt(s, 2)} s</span></td></tr>`).join("")}</tbody></table>
       </div>
@@ -1029,7 +1212,7 @@ uv build --wheel --out-dir dist                  # builds the Rust extension
 uv venv .venv &amp;&amp; uv pip install --python .venv dist/chronograph_vg-*.whl
 PYTHONPATH=examples .venv/bin/python -m resilience_lab --out report.json
 PYTHONPATH=examples .venv/bin/python -m resilience_lab --help   # seed, events, budget, …</code></pre>
-        <p class="muted small">Parameters of this report: seed ${esc(M.params.seed)}, ${fmt(M.params.events)} events, ${fmt(M.params.quarter_events)} per quarter, ${fmt(M.params.plan_events)} for planning, budget ¥${fmt(P.budget)}B, every ${fmt(M.params.check_every)}th main evaluation recomputed.</p></div>`;
+        <p class="muted small">Parameters of this report: seed ${esc(M.params.seed)}, ${fmt(M.params.events)} events, ${fmt(M.params.quarter_events)} per quarter, stratified samples of ${fmt(M.params.plan_events)} events plus at least ${fmt(M.params.plan_floor)} per stratum (${fmt(P.sample.events)} events each), budget ¥${fmt(P.budget)}B, every ${fmt(M.params.check_every)}th evaluation recomputed.</p></div>`;
     map.reset();
     map.legend([
       ["var(--edge)", "expressway"],
@@ -1060,7 +1243,7 @@ PYTHONPATH=examples .venv/bin/python -m resilience_lab --help   # seed, events, 
       s += `<line class="edge" x1="${last}" y1="${y0 + 7}" x2="${x}" y2="${py - 6}" opacity=".35"/>`;
       s += `<circle class="node proj" cx="${x}" cy="${py}" r="5"><title>${esc(P.projects[i].name)} · ${esc(P.projects[i].version_id)}</title></circle>`;
     }
-    s += `<text class="muted" x="${px0 - 10}" y="${py + 22}">${fmt(projects)} project branches, ${fmt(P.plan_events)} event branches each</text>`;
+    s += `<text class="muted" x="${px0 - 10}" y="${py + 22}">${fmt(projects)} project branches; their event states branch from the plan's own</text>`;
     const my = 215, merged = P.steps.filter((x) => x.result === "merged"), conflicts = P.steps.filter((x) => x.result === "conflict");
     const mx0 = 40, mdx = Math.min(80, (W - 140) / Math.max(1, merged.length));
     s += `<text class="muted" x="${mx0 - 10}" y="${my - 16}">portfolio: ${fmt(D.engine.merges)} three-way merges tried, ${fmt(merged.length)} kept, ${fmt(conflicts.length)} conflicts</text>`;
