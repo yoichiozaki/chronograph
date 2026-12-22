@@ -893,10 +893,11 @@ def install_test_requirements(r: Runner, py: Path, label: str) -> bool:
 
 
 def python_suite_skips(py: Path, *, numpy: bool = False) -> frozenset[str]:
-    """Skip reasons the Python suite may report under interpreter `py`: a missing NumPy (unless
-    ``numpy`` requires it), the GIL checks of test_threads.py, which run only on free-threaded
-    builds, and the GIL-release check of test_repository.py, which has no GIL to observe there."""
-    allowed = set() if numpy else {"numpy is not installed"}
+    """Skip reasons the Python suite may report under interpreter `py`: a missing NumPy or SciPy
+    (unless ``numpy`` requires both), the GIL checks of test_threads.py, which run only on
+    free-threaded builds, and the GIL-release check of test_repository.py, which has no GIL to
+    observe there."""
+    allowed = set() if numpy else {"numpy is not installed", "scipy is not installed"}
     allowed.add("no GIL to release" if free_threaded(py) else "free-threaded CPython only")
     return frozenset(allowed)
 
@@ -992,14 +993,15 @@ def compare_installed(site: Path | None, expected: dict[str, bytes]) -> tuple[bo
 def python_tests(r: Runner, py: Path, cwd: Path, label: str, *, numpy: bool = False) -> None:
     """Runs every tests/python module against the installed package; NetworkX must be present
     (CHRONOGRAPH_REQUIRE_NETWORKX=1 turns a missing oracle into a failure instead of a skip), and
-    with ``numpy`` NumPy too (CHRONOGRAPH_REQUIRE_NUMPY=1). Verbose output names every skip, so
-    that only the known platform skips can pass. A suite that hangs fails after 30 minutes
-    instead of blocking the run."""
+    with ``numpy`` NumPy and SciPy too (CHRONOGRAPH_REQUIRE_NUMPY=1, CHRONOGRAPH_REQUIRE_SCIPY=1).
+    Verbose output names every skip, so that only the known platform skips can pass. A suite that
+    hangs fails after 30 minutes instead of blocking the run."""
     env = dict(r.env, CHRONOGRAPH_REQUIRE_NETWORKX="1")
     if numpy:
         env["CHRONOGRAPH_REQUIRE_NUMPY"] = "1"
+        env["CHRONOGRAPH_REQUIRE_SCIPY"] = "1"
     r.run(
-        f"{label}Python test suite (installed wheel, -I, unittest discover{', NumPy required' if numpy else ''})",
+        f"{label}Python test suite (installed wheel, -I, unittest discover{', NumPy, SciPy required' if numpy else ''})",
         [py, "-I", "-m", "unittest", "discover", "-v", "-s", PY_TESTS, "-t", PY_TESTS],
         cwd=cwd,
         env=env,

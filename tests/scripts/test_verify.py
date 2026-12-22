@@ -134,6 +134,7 @@ class UnittestEvidence(unittest.TestCase):
         self.assertEqual(allowed, frozenset({gil}))
         self.assertNotIn(other, allowed)
         self.assertIn("numpy is not installed", verify.python_suite_skips(py))
+        self.assertIn("scipy is not installed", verify.python_suite_skips(py))
 
 
 class Interpreters(unittest.TestCase):

@@ -24,3 +24,8 @@ chronograph._native.Position
 chronograph._native.Attrs
 chronograph._native.AttrEvent
 chronograph._native.Time
+chronograph._native.ExactNumber
+chronograph._native.RelationKind
+chronograph._native.FlowObjectiveKind
+chronograph._native.LinearProgramStats
+chronograph._native.MulticommodityStats

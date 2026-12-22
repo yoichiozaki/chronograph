@@ -6,3 +6,7 @@ networkx==3.6.1; python_version < "3.12"
 # NumPy exercises the NumPy conversions of from_networkx on one interpreter, where scripts/verify.py
 # requires it (CHRONOGRAPH_REQUIRE_NUMPY=1); the other versions test the package without it.
 numpy==2.5.5; python_version == "3.13"
+# SciPy's HiGHS (scipy.optimize.linprog) is an independent oracle of the exact linear-programming
+# and multicommodity-flow tests on the same interpreter (CHRONOGRAPH_REQUIRE_SCIPY=1 there); the
+# other versions skip those comparisons.
+scipy==1.18.1; python_version == "3.13"
