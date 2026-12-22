@@ -37,6 +37,26 @@ Versioned knowledge graphs, live queries and exact optimization
   `chronograph_core::datalog` (`Datalog`, `DatalogOptions`, `DatalogStats`, `Step`, `StepKind`,
   `Term`) and `Error::LimitExceeded`; WebAssembly `index` kind `datalog`, `explain` and
   `datalog` operations.
+- **Ontology toolkit** ([ontologies](docs/ontology.md); [decision 68](docs/decisions.md)):
+  `chronograph.ontology` reasons over RDF snapshots with RDFS and the OWL 2 RL/RDF rules
+  (tables 4–7 and 9; the datatype rules are excluded), shipped as built-in Datalog programs.
+  `reasoner(snapshot, profile, *, policy=…)` returns a `Reasoner` with the entailed triples,
+  `is_subclass`, `subsumptions`, `equivalent_classes`, `unsatisfiable_classes` (a fresh
+  instance per class), `inconsistencies`, derivations that name the specifications' rules
+  (`explain`, `explain_unsatisfiable`, `explain_inconsistency`), `materialize` (inferred
+  triples marked `inferred: true`) and an incremental `at(target)` that equals a fresh
+  reasoner. `align` matches classes and properties with lexical (labels, synonyms, token
+  similarity, ISUB) and structural (similarity flooding, neighbourhood agreement) matchers and
+  a deterministic one-to-one selection; `evaluate` and the seeded `generate_pair` measure it
+  (F1 0.887 at label noise 0.4 on held-out seeds). `repair` removes the correspondences that
+  make classes unsatisfiable, greedily (ALCOMO, LogMap) or with the smallest confidence loss
+  (implicit hitting sets in exact millionths), and explains every removal. `integrate` merges
+  two ontologies on a branch, with each correspondence's confidence, matcher and provenance as
+  edge attributes (RDF 1.2 annotations on export), a taxonomy view and a report. Rust:
+  `chronograph_core::ontology`; WebAssembly: the `reasoner` index kind and the `ontology_*`
+  operations. owlrl 7.6.2, pinned in `requirements-test.txt`, is the Python tests' oracle; ten
+  mutation controls (91 in all); the `ontology_bench` example measures reasoning updates,
+  alignment quality and repairs.
 - **SHACL validation kept current across versions** ([SHACL](docs/shacl.md);
   [decision 69](docs/decisions.md)): `chronograph.shacl` validates the RDF a snapshot holds
   against a SHACL Core shapes graph (W3C Recommendation, 2017): every target kind (subclasses

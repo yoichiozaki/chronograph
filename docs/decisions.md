@@ -755,6 +755,81 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       events (84 flows, 53 s), not for the planning samples: at about 0.6 s per flow against
       about a millisecond per incremental single-commodity update, the planner stays
       single-commodity.
+68. **Ontologies: the rule sets as Datalog programs, class-level reasoning with fresh instances,
+    and exact repair by implicit hitting sets (issue #263).** `chronograph.ontology` reasons,
+    aligns, repairs and integrates over RDF snapshots ([ontologies](ontology.md)).
+    - **Reasoning.** RDFS entailment and the OWL 2 RL/RDF rules (tables 4–7 and 9) are built-in
+      Datalog programs over the `triple` relation of #260, one clause or more per rule, with a
+      table from clauses to rule names. A relation `t(S, P, O)` holds every asserted and
+      entailed triple, generalized ones included; the default graph alone is asserted (keys
+      with a space are named graphs). `LIST[...]` is a handful of helper relations over
+      well-formed lists. Rules that conclude `false` derive `inconsistent(rule, terms...)`
+      facts, so the closure stays the closure of the other rules and every violation is
+      listed. A `Reasoner` is therefore a Datalog index: `at` is `Datalog::at` (counting,
+      delete-and-rederive, budgets, rebuild reasons, shared persistent state), it equals a fresh
+      reasoner by construction, and `explain` is Datalog's derivation with the specification's
+      rule names. The datatype rules (table 8) are excluded, as the issue allowed: they need
+      every OWL 2 value space inside the rules and add a triple per literal, so cardinalities are
+      matched by their canonical literals. Rejected: a dedicated forward-chaining engine (a
+      second maintenance algorithm to verify), and writing entailments into the snapshot
+      (versions would mix asserted and inferred triples; `materialize` makes that an explicit,
+      marked commit).
+    - **Classes.** OWL 2 RL/RDF types individuals; it has no test for the subsumption or
+      satisfiability of classes without instances. The class-level rules apply the instance
+      rules that type an individual to one fresh instance of every named class (`ptype`,
+      `pval`, `pall`) and derive `unsat` when it violates a rule that concludes `false`, in the
+      same program, so they are incremental and explained like everything else. They are sound
+      and do not follow the fresh instances' interactions with other individuals. On 60
+      generated ontologies they give exactly the types owlrl derives for real fresh individuals
+      (15 more with `owl:hasValue` check soundness only). Rejected: adding fresh individuals to
+      the snapshot (they would show up in the triples and inconsistencies, one copy per class
+      and version), and a tableau reasoner for OWL 2 DL (out of scope; the issue asks for RL).
+    - **Oracle.** owlrl 7.6.2 on rdflib, pinned for every CI interpreter, compares entailments
+      and inconsistencies on 150 + 150 generated ontologies. Where owlrl departs from the
+      specification (`rdf:type rdfs:Resource` from its first round only, the last list member
+      skipped in `prp-key`, `eq-diff2`, `eq-diff3` and `prp-adp`) or implements the excluded
+      datatype rules, the tests leave those triples out and check the specification's rule
+      directly.
+    - **Alignment.** Lexical matchers (normalized labels and synonyms, equal names 1 or 0.9, a
+      soft token similarity with ISUB between tokens, ISUB between names) and structural ones
+      (similarity flooding and LogMap-style neighbourhood agreement around mutually best
+      anchors), combined as the larger of the equal-name score and `0.6 × lexical + 0.4 ×
+      structure`, then a greedy one-to-one selection whose ties go to the smaller source and
+      target IRIs. Every step uses sorted maps and platform-independent arithmetic, so results
+      do not depend on hash order or threads. The weights were tuned on seeds 0–4 of the
+      generator and are reported on seeds 100–119: F1 1.000, 0.956, 0.887 and 0.831 at label
+      noise 0, 0.2, 0.4 and 0.6, against 0.980, 0.930, 0.858 and 0.789 for the lexical
+      matchers alone. Rejected: learned matchers and external background knowledge
+      (dependencies, nondeterminism), and many-to-many alignments (repair and integration expect
+      one equivalent per class, as most evaluations do).
+    - **Repair.** A conflict is the set of correspondences among the asserted premises of an
+      `unsat` derivation, minimized by dropping one at a time while the class stays
+      unsatisfiable. The greedy repair (ALCOMO, LogMap) keeps a maximal coherent subset in
+      order of decreasing confidence. The exact one computes implicit hitting sets: a
+      minimum-weight hitting set of the conflicts found so far (branch and bound with a lower
+      bound from disjoint conflicts, weights in exact millionths, ties by count and then the
+      sorted indexes), then reasons again and adds the conflicts that remain, until none does.
+      The result is optimal because every repair hits every conflict found, so it weighs at
+      least as much as the minimum hitting set, which is itself a repair at the end. `auto`
+      falls back to greedy past `exact_limit` (40) correspondences in conflicts or `max_nodes`
+      (10⁶) search nodes, with the reason. Rejected: computing all justifications upfront
+      (exponentially many), MaxSAT solvers (dependencies), and floating-point weights (sums
+      that tie on one platform and not another).
+    - **Integration.** A commit on a branch of `a` with the triples of `b` and of the kept
+      correspondences; IRIs and namespaces stay as they are, and each correspondence's
+      `confidence`, `matcher` and `provenance` are edge attributes, which the RDF mapping of #259
+      writes as RDF 1.2 annotations. The taxonomy view groups equivalent classes and keeps the
+      transitive reduction of the entailed subsumptions between groups. Rejected: renaming the
+      classes of `b` into `a`'s namespace (loses where they came from and breaks references),
+      and `owl:sameAs` between classes (individual equality in RL, not class equivalence).
+    - **Costs** ([performance](performance.md#ontology-reasoning-alignment-and-repair-05)). On
+      a generated ontology of 24,798 asserted triples, a fresh OWL 2 RL reasoner took 2.2 s
+      (273,192 triples), one inserted or deleted triple 0.24 ms or 2.0 ms; 100 deletions
+      exhausted their budget and rebuilt. OWL 2 RL entails `owl:sameAs` for every term
+      (`eq-ref`), and the class-level rules add a fact per class and superclass. Aligning two
+      1,000-class ontologies took 82 ms; repairing 60-class alignments took a median of 35 ms
+      (greedy) and 43 ms (exact). The WebAssembly protocol exposes the same operations
+      (`reasoner` indexes and `ontology_*`) for the Ontology Studio demo (#267).
 69. **SHACL Core kept current by a backward dependency search over the target version, with a
     linear-time regular-expression engine of its own (issue #264).** `chronograph_core::shacl`
     implements SHACL Core in full ([SHACL](shacl.md)): every target kind (class targets through

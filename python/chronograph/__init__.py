@@ -31,7 +31,7 @@ operation is a :class:`ChronographError` (see ``chronograph._errors`` for the hi
 leaves all objects unchanged.
 """
 
-from chronograph import algorithms, generators, rdf, shacl
+from chronograph import algorithms, generators, ontology, rdf, shacl
 from chronograph._analytics import LabelPropagationResult, PageRankResult, label_propagation, pagerank
 from chronograph._errors import (
     AttributeNotFoundError,
@@ -222,6 +222,7 @@ __all__ = [
     "max_flow",
     "merge",
     "minimum_spanning_forest",
+    "ontology",
     "pagerank",
     "pagerank_index",
     "query",

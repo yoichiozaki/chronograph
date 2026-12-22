@@ -872,6 +872,9 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
 - RDF: `chronograph.rdf` reads and writes N-Triples, N-Quads, Turtle and TriG (RDF 1.2) as
   directed multigraphs (every triple a parallel edge keyed by its predicate) and canonicalizes
   with RDFC-1.0; see [RDF](rdf.md) for the mapping.
+- Ontologies: `chronograph.ontology` reasons over such snapshots with RDFS and OWL 2 RL (a
+  `Reasoner` is a Datalog index with the same `at(target)` rules), aligns and repairs ontologies
+  and integrates them with provenance; see [Ontologies](ontology.md).
 
 ## Errors
 

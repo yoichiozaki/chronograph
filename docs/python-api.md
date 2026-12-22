@@ -698,6 +698,28 @@ assert any(t.object == shacl.SH + "ValidationReport" for t in rdf.triples(check.
 | `Validator.at(target)`, `.with_policy(policy)`, `.mode`, `.policy`, `.stats`, `.version_id`, `.snapshot`, `.shapes`, `.graph` | As for the other indexes; `stats` adds `changed_triples`, `affected_focus_nodes`, `validated_focus_nodes`, `inserted_results`, `removed_results`, `search_steps` and `work`. |
 | `shacl.SH`, `shacl.VIOLATION`, `shacl.WARNING`, `shacl.INFO` | The SHACL namespace and the three severities. |
 
+## Ontologies: `chronograph.ontology`
+
+`chronograph.ontology` reasons over RDF snapshots with RDFS and OWL 2 RL, aligns ontologies,
+repairs the correspondences that make classes unsatisfiable and integrates ontologies with
+provenance; see [Ontologies](ontology.md) for the tutorial, the rule coverage and the guarantees.
+
+```python
+from chronograph import ontology
+
+zoo = rdf.parse("<http://ex/Cat> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <http://ex/Animal> .", "turtle")
+reasoner = ontology.reasoner(zoo, "owl-rl")
+assert reasoner.is_subclass("http://ex/Cat", "http://ex/Animal") and reasoner.unsatisfiable_classes() == []
+```
+
+| Member | Description |
+|---|---|
+| `ontology.reasoner(snapshot, profile="owl-rl", *, policy="conservative", max_facts=10_000_000, max_work=1_000_000_000)` | A `Reasoner` over the default graph: `triples()`, `inferred()`, `contains`, `classes()`, `is_subclass`, `subsumptions()`, `equivalent_classes()`, `unsatisfiable_classes()`, `inconsistencies()`, `explain`, `materialize`, and `at` / `with_policy` / `mode` / `stats` as for the other indexes. |
+| `ontology.align(a, b, *, threshold=0.6, structural=True, properties=True, subsumptions=False)`, `ontology.evaluate(found, reference)` | Scored `Correspondence(source, target, relation, confidence, kind, matcher)`s between two ontologies; precision, recall and F1 against a reference. |
+| `ontology.repair(a, b, alignment, *, method="auto", profile="owl-rl", exact_limit=40, max_nodes=1_000_000)` | The correspondences to remove so that no class becomes unsatisfiable (`Repair`: `kept`, `removed` with their conflicts, `optimal`, `loss`). |
+| `ontology.integrate(a, b, alignment, *, repair=True, vocabulary="owl", provenance="chronograph.ontology", message="integrate")` | An `Integration`: the integrated snapshot (correspondences annotated with `confidence`, `matcher`, `provenance`), a taxonomy view and a report. |
+| `ontology.generate_pair(seed=0, *, classes=60, label_noise=0.3, ...)`, `ontology.rules(profile="owl-rl")` | A seeded ontology pair with its reference alignment; the rules of a profile with their coverage. |
+
 ## Repositories: durable, shared histories
 
 A `Repository` stores whole histories on disk under their commit IDs, with named refs that any

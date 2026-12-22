@@ -16,7 +16,7 @@ use crate::convert::{
     read_diff, read_int, read_params, uint, value_json,
 };
 use crate::json::{self, Json, obj};
-use crate::{datalog, library};
+use crate::{datalog, library, ontology};
 
 /// An incremental index held by the session.
 enum Index {
@@ -26,6 +26,7 @@ enum Index {
     Datalog(chronograph_core::Datalog),
     Standing(chronograph_core::StandingQuery),
     Shacl(chronograph_core::shacl::Validator),
+    Reasoner(chronograph_core::ontology::Reasoner),
 }
 
 /// What an operation produced, registered in the session only after the request passed every
@@ -410,6 +411,7 @@ fn index_summary(handle: u64, index: &Index) -> Json {
         Index::Datalog(d) => datalog::summary(handle, d),
         Index::Standing(q) => crate::standing::summary(handle, q),
         Index::Shacl(v) => crate::shacl::summary(handle, v),
+        Index::Reasoner(r) => ontology::summary(handle, r),
     }
 }
 
@@ -841,9 +843,10 @@ impl Session {
                     "datalog" => Index::Datalog(datalog::build(&s, a)?),
                     "standing_query" => Index::Standing(crate::standing::build(&s, a)?),
                     "shacl" => Index::Shacl(crate::shacl::build(&s, a, &|k| self.snapshot(a, k))?),
+                    "reasoner" => Index::Reasoner(ontology::build(&s, a)?),
                     other => {
                         return Err(ApiError::request(format!(
-                            "request.kind must be \"shortest_paths\", \"components\", \"pagerank\", \"datalog\", \"standing_query\" or \"shacl\", not {other:?}"
+                            "request.kind must be \"shortest_paths\", \"components\", \"pagerank\", \"datalog\", \"standing_query\", \"shacl\" or \"reasoner\", not {other:?}"
                         )));
                     }
                 })
@@ -857,6 +860,7 @@ impl Session {
                     Index::Datalog(d) => Index::Datalog(d.at(&target)?),
                     Index::Standing(q) => Index::Standing(crate::standing::at(q, &target)?),
                     Index::Shacl(v) => Index::Shacl(v.at(&target)?),
+                    Index::Reasoner(r) => Index::Reasoner(r.at(&target)?),
                 })
             }
             "index_read" => Out::Value(match self.index(a, "index")? {
@@ -907,12 +911,14 @@ impl Session {
                 Index::Datalog(d) => datalog::read(d, a)?,
                 Index::Standing(q) => crate::standing::read(q),
                 Index::Shacl(v) => crate::shacl::read(v, a)?,
+                Index::Reasoner(r) => ontology::read(r, a)?,
             }),
             "explain" => Out::Value(match self.index(a, "index")? {
                 Index::Datalog(d) => datalog::explain(d, a)?,
+                Index::Reasoner(r) => ontology::explain(r, a)?,
                 _ => {
                     return Err(ApiError::request(
-                        "request.index: explain needs a datalog index",
+                        "request.index: explain needs a datalog or reasoner index",
                     ));
                 }
             }),
@@ -937,6 +943,20 @@ impl Session {
                     ));
                 }
             },
+            op if op.starts_with("ontology_") => {
+                let reasoner = |k: &str| match self.index(a, k)? {
+                    Index::Reasoner(r) => Ok(r.clone()),
+                    _ => Err(ApiError::request(format!(
+                        "{}: not a reasoner index",
+                        a.field(k)
+                    ))),
+                };
+                match ontology::run(op, a, &|k| self.snapshot(a, k), &reasoner)? {
+                    ontology::Output::Value(v) => Out::Value(v),
+                    ontology::Output::Snapshot(s) => Out::Snapshot(s),
+                    ontology::Output::SnapshotWith(s, extra) => Out::Executed(s, None, extra),
+                }
+            }
             op if op.starts_with("rdf_") => match crate::rdf::run(op, a, &|k| self.snapshot(a, k))?
             {
                 library::Output::Value(v) => Out::Value(v),

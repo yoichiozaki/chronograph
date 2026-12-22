@@ -3,7 +3,7 @@
 
 Each mutation re-introduces one realistic defect and must be caught by one specific named test
 (``crates/chronograph-core/tests/controls.rs``, the replication tests in
-``crates/chronograph-core/tests/remote.rs``, the core crate's unit tests (storage, arithmetic, RDF), or the
+``crates/chronograph-core/tests/remote.rs``, the core crate's unit tests (storage, arithmetic, RDF, ontologies), or the
 WebAssembly crate's unit tests). The
 original checkout is never modified. The script also runs the quick property campaign against
 one mutant to show that the campaign detects it and writes a minimized failure report.
@@ -87,6 +87,11 @@ SHACL_DEPS = "crates/chronograph-core/src/shacl/deps.rs"
 SHACL_EVAL = "crates/chronograph-core/src/shacl/eval.rs"
 REGEX_VM = "crates/chronograph-core/src/regex/vm.rs"
 REGEX_PARSE = "crates/chronograph-core/src/regex/parse.rs"
+ONTOLOGY_RULES = "crates/chronograph-core/src/ontology/rules.rs"
+ONTOLOGY_REASONER = "crates/chronograph-core/src/ontology/reasoner.rs"
+ONTOLOGY_ALIGN = "crates/chronograph-core/src/ontology/align.rs"
+ONTOLOGY_REPAIR = "crates/chronograph-core/src/ontology/repair.rs"
+ONTOLOGY_INTEGRATE = "crates/chronograph-core/src/ontology/integrate.rs"
 
 MUTATIONS = [
     Mutation(
@@ -878,6 +883,89 @@ MUTATIONS = [
         "                range.with_case_variants()",
         "                range",
         "regex::tests::case_insensitivity_follows_case_variants",
+        target="lib",
+    ),
+    Mutation(
+        "the reasoner reads the triples of named graphs (keyed by predicate and graph)",
+        ONTOLOGY_RULES,
+        '&["t(S, P, O) :- triple(S, P, O), !contains(P, \\" \\")."],',
+        '&["t(S, P, O) :- triple(S, P, O)."],',
+        "ontology::tests::named_graphs_are_not_reasoned_over",
+        target="lib",
+    ),
+    Mutation(
+        "list rules read lists that do not end in rdf:nil",
+        ONTOLOGY_RULES,
+        '"lmember(L, X) :- lcell(L, C), lend(C), t(C, rdf:first, X).",',
+        '"lmember(L, X) :- lcell(L, C), t(C, rdf:first, X).",',
+        "ontology::tests::rules_without_their_premises_derive_nothing",
+        target="lib",
+    ),
+    Mutation(
+        "a class under one of two disjoint classes is reported unsatisfiable",
+        ONTOLOGY_RULES,
+        '&["unsat(C) :- ptype(C, A), t(A, owl:disjointWith, B), ptype(C, B)."],',
+        '&["unsat(C) :- ptype(C, A), t(A, owl:disjointWith, B)."],',
+        "ontology::tests::class_level_rules_decide_subsumption_and_satisfiability",
+        target="lib",
+    ),
+    Mutation(
+        "generalized triples with literal subjects are reported as RDF triples",
+        ONTOLOGY_REASONER,
+        '!s.starts_with(\'"\') && !s.starts_with("<<(") && is_iri(p)',
+        '!s.starts_with("<<(") && is_iri(p)',
+        "ontology::tests::datatype_rules_and_axiomatic_triples_are_excluded",
+        target="lib",
+    ),
+    Mutation(
+        "a reasoner moved to another version keeps the entailments of its source",
+        ONTOLOGY_REASONER,
+        "            index: self.index.at(target)?,",
+        "            index: {\n"
+        "                self.index.at(target)?;\n"
+        "                self.index.clone()\n"
+        "            },",
+        "ontology::tests::incremental_reasoning_equals_fresh_reasoning_on_random_histories",
+        target="lib",
+    ),
+    Mutation(
+        "Datalog deletion never rederives facts that still have another derivation (ontology histories)",
+        DATALOG,
+        "                if found {\n                    fresh.entry(*r).or_default().insert(t.clone());",
+        "                if false && found {\n                    fresh.entry(*r).or_default().insert(t.clone());",
+        "ontology::tests::incremental_reasoning_equals_fresh_reasoning_on_random_histories",
+        target="lib",
+    ),
+    Mutation(
+        "the greedy repair adds correspondences by increasing confidence",
+        ONTOLOGY_REPAIR,
+        "order.sort_by_key(|&i| (std::cmp::Reverse(weight[i]), i));",
+        "order.sort_by_key(|&i| (weight[i], i));",
+        "ontology::tests::repair_removes_the_cheapest_conflicting_correspondence",
+        target="lib",
+    ),
+    Mutation(
+        "the hitting-set bound adds up conflicts that share correspondences (prunes the optimum)",
+        ONTOLOGY_REPAIR,
+        "if c.iter().all(|x| !used.contains(x)) {",
+        "if true {",
+        "ontology::tests::exact_repairs_are_minimal_against_brute_force",
+        target="lib",
+    ),
+    Mutation(
+        "alignment ties go to the larger source IRI",
+        ONTOLOGY_ALIGN,
+        ".then_with(|| a.iris[x.0.0].cmp(&a.iris[y.0.0]))",
+        ".then_with(|| a.iris[y.0.0].cmp(&a.iris[x.0.0]))",
+        "ontology::tests::alignment_breaks_ties_by_iri_and_is_deterministic",
+        target="lib",
+    ),
+    Mutation(
+        "integration records the matcher as the provenance",
+        ONTOLOGY_INTEGRATE,
+        "Value::Str(options.provenance.as_str().into()),",
+        "Value::Str(c.matcher.as_str().into()),",
+        "ontology::tests::integration_records_provenance_and_builds_a_taxonomy",
         target="lib",
     ),
 ]

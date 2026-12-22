@@ -78,6 +78,7 @@ pub mod lp;
 mod merge;
 mod msf;
 pub mod multi;
+pub mod ontology;
 mod pvec;
 pub mod query;
 mod rational;

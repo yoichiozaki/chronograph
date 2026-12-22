@@ -1,0 +1,706 @@
+# Ontologies
+
+`chronograph.ontology` (Rust `chronograph_core::ontology`, WebAssembly
+[`ontology_*` operations](#webassembly)) works on ontologies held as [RDF](rdf.md) snapshots,
+so that every step of an integration is a commit:
+
+- **Reasoning.** `ontology.reasoner(snapshot, profile)` computes the RDFS or OWL 2 RL/RDF
+  entailments of a snapshot with built-in [Datalog](datalog.md) programs, decides subsumption and
+  satisfiability of named classes, reports inconsistencies, explains every conclusion with the
+  rules of the specifications, and follows new versions incrementally with `at(target)`.
+- **Alignment.** `ontology.align(a, b)` matches the classes and properties of two ontologies with
+  lexical and structural matchers. `evaluate` scores an alignment against a reference, and
+  `generate_pair` makes seeded ontology pairs with reference alignments.
+- **Repair.** `ontology.repair(a, b, alignment)` removes the correspondences that make classes
+  unsatisfiable, with the smallest loss of confidence, and explains every removal.
+- **Integration.** `ontology.integrate(a, b, alignment)` merges two ontologies into one snapshot
+  whose correspondences keep their provenance as RDF 1.2 annotations, with a taxonomy view and a
+  report.
+
+## Tutorial: integrating two ontologies
+
+A zoo and a veterinary clinic describe animals in their own vocabularies. The clinic calls
+animals patients, writes "Avian" for birds, and files bats under birds. This tutorial aligns
+the two ontologies, repairs the alignment, integrates them with provenance, lets two curators
+work on branches, merges their work and exports the result. The examples run as tests.
+
+### Two ontologies
+
+```python
+import chronograph as cg
+from chronograph import ontology, rdf
+
+ZOO = "http://zoo.example/"
+VET = "http://vet.example/"
+TYPE, SUB = rdf.RDF + "type", rdf.RDFS + "subClassOf"
+
+zoo = rdf.parse("""
+PREFIX : <http://zoo.example/>
+PREFIX owl: <http://www.w3.org/2002/07/owl#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+:Animal a owl:Class ; rdfs:label "Animal" .
+:Mammal a owl:Class ; rdfs:label "Mammal" ; rdfs:subClassOf :Animal .
+:Bird a owl:Class ; rdfs:label "Bird" ; rdfs:subClassOf :Animal ; owl:disjointWith :Mammal .
+:Bat a owl:Class ; rdfs:label "Bat" ; rdfs:subClassOf :Mammal .
+:Penguin a owl:Class ; rdfs:label "Penguin" ; rdfs:subClassOf :Bird .
+:Carnivore a owl:Class ; rdfs:label "Carnivore" ;
+    owl:equivalentClass [ a owl:Restriction ; owl:onProperty :eats ; owl:someValuesFrom :Animal ] .
+:eats a owl:ObjectProperty ; rdfs:label "eats" ; rdfs:domain :Animal .
+:pingu a :Penguin ; :eats :fish1 .
+:fish1 a :Animal .
+""", "turtle", message="zoo 1.0")
+
+vet = rdf.parse("""
+PREFIX : <http://vet.example/>
+PREFIX owl: <http://www.w3.org/2002/07/owl#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX skos: <http://www.w3.org/2004/02/skos/core#>
+:Patient a owl:Class ; rdfs:label "Animal" ; skos:altLabel "Patient" .
+:Mammal a owl:Class ; rdfs:label "Mammal" ; rdfs:subClassOf :Patient .
+:Bird a owl:Class ; rdfs:label "Avian" ; skos:altLabel "Bird" ; rdfs:subClassOf :Patient .
+:FlyingAnimal a owl:Class ; rdfs:label "Flying animal" ; rdfs:subClassOf :Patient .
+:Bat a owl:Class ; rdfs:label "Bats" ; rdfs:subClassOf :Bird, :FlyingAnimal .
+:Parrot a owl:Class ; rdfs:label "Parrot" ; rdfs:subClassOf :Bird, :FlyingAnimal .
+:feedsOn a owl:ObjectProperty ; rdfs:label "eats" .
+""", "turtle", message="vet 1.0")
+
+# The zoo's entailments under OWL 2 RL, each explained by the rules of the specification.
+r = ontology.reasoner(zoo)
+assert r.is_subclass(ZOO + "Penguin", ZOO + "Animal")
+assert (ZOO + "pingu", TYPE, ZOO + "Carnivore") in r  # pingu eats an animal
+steps = r.explain((ZOO + "pingu", TYPE, ZOO + "Carnivore"))
+assert [s.rule for s in steps if s.kind == "inferred"] == ["cax-sco", "scm-eqc1", "cls-svf1"]
+assert r.unsatisfiable_classes() == [] and r.inconsistencies() == []
+```
+
+The explanation starts with the triple itself, derived by `cax-sco` from two premises: the
+restriction is a subclass of `:Carnivore` (`scm-eqc1`), and `:pingu` belongs to the restriction
+(`cls-svf1`, because it eats something of type `:Animal`). The other steps are asserted triples.
+
+### Aligning them
+
+```python
+found = ontology.align(zoo, vet)
+assert [(c.source, c.target, c.matcher) for c in found] == [
+    (ZOO + "Animal", VET + "Patient", "label"),  # equal labels
+    (ZOO + "Bat", VET + "Bat", "lexical"),  # "Bat" and "Bats"
+    (ZOO + "Bird", VET + "Bird", "synonym"),  # a label and a synonym
+    (ZOO + "Mammal", VET + "Mammal", "label"),
+    (ZOO + "eats", VET + "feedsOn", "label"),  # properties too
+]
+assert [round(c.confidence, 2) for c in found] == [1.0, 0.62, 0.9, 1.0, 1.0]
+```
+
+Equal labels score 1 and a label equal to a synonym 0.9. "Bat" and "Bats" differ, so their
+score is a string similarity. Each correspondence reads as an OWL axiom
+(`c.triple()`: here `owl:equivalentClass` or `owl:equivalentProperty`).
+
+### Repairing the alignment
+
+Read as axioms, the correspondences say that the zoo's bats are the clinic's bats, which are
+birds, while the zoo keeps birds and mammals disjoint. Both bat classes become unsatisfiable:
+
+```python
+fix = ontology.repair(zoo, vet, found)
+assert fix.unsatisfiable == (VET + "Bat", ZOO + "Bat")
+assert fix.method == "exact" and fix.optimal  # no repair loses less confidence
+(removal,) = fix.removed
+assert removal.correspondence == found[1]  # Bat = Bats, the least confident of its conflict
+conflict = removal.conflicts[0]
+assert conflict.correspondences == (found[1], found[2])  # Bat = Bats and Bird = Bird
+assert (conflict.explanation[0].relation, conflict.explanation[0].rule) == ("unsat", "class:cax-dw")
+assert fix.loss == 0.624476  # confidences add up exactly, in millionths
+```
+
+A **conflict** is a minimal set of correspondences that makes a class unsatisfiable, with the
+derivation that shows it. A repair removes at least one correspondence from every conflict; the
+exact repair removes the lightest such set.
+
+### Integrating with provenance
+
+```python
+merged = ontology.integrate(zoo, vet, found)  # repairs first, as above
+assert merged.report["removed"] == 1 and merged.report["unsatisfiable"] == []
+assert merged.report["merged_groups"] == 3  # Animal = Patient, Bird = Bird, Mammal = Mammal
+integrated = merged.snapshot
+assert integrated.parent().version_id == zoo.version_id  # one commit on top of the zoo
+# A correspondence is a triple whose edge attributes record where it comes from.
+assert integrated.parallel_edge(ZOO + "Bird", VET + "Bird", rdf.OWL + "equivalentClass") == (
+    1,
+    {"confidence": 0.9, "matcher": "synonym", "provenance": "chronograph.ontology"},
+)
+# The taxonomy view: a node per group of equivalent classes, edges to the direct superclasses.
+taxonomy = merged.taxonomy
+assert taxonomy.node_attrs(VET + "Bird") == {"members": [VET + "Bird", ZOO + "Bird"], "ontologies": ["a", "b"]}
+assert taxonomy.neighbors(ZOO + "Penguin") == [(VET + "Bird", 1)]
+assert taxonomy.neighbors(VET + "Parrot") == [(VET + "Bird", 1), (VET + "FlyingAnimal", 1)]
+```
+
+### Curating on branches
+
+The repair dropped the bats. Alice fixes the clinic's model on a branch, so the correspondence
+can come back with her name on it, and then decides that birds fly. Bob, on another branch,
+records that penguins do not:
+
+```python
+EQUIVALENT, DISJOINT = rdf.OWL + "equivalentClass", rdf.OWL + "disjointWith"
+
+alice = integrated.branch()
+alice.remove_parallel_edge(VET + "Bat", VET + "Bird", SUB)
+alice.add_parallel_edge(VET + "Bat", VET + "Mammal", key=SUB)
+alice.add_parallel_edge(
+    ZOO + "Bat", VET + "Bat", key=EQUIVALENT, attrs={"confidence": 1.0, "matcher": "curator", "provenance": "alice"}
+)
+alice.commit("Bats are mammals")
+alice.add_parallel_edge(VET + "Bird", VET + "FlyingAnimal", key=SUB)
+birds_fly = alice.commit("Birds fly")
+
+bob = integrated.branch()
+bob.add_parallel_edge(ZOO + "Penguin", VET + "FlyingAnimal", key=DISJOINT)
+no_flying_penguins = bob.commit("Penguins do not fly")
+
+# The merge has no conflict as a change set, but the reasoner finds one in its meaning.
+r = ontology.reasoner(integrated, policy="dynamic")
+curated = cg.merge(birds_fly, no_flying_penguins, "merge curation")
+r2 = r.at(curated)
+assert r2.mode == "incremental"
+assert r2.unsatisfiable_classes() == [ZOO + "Penguin"]
+(clash,) = r2.inconsistencies()
+assert clash == ("cax-dw", (ZOO + "pingu", ZOO + "Penguin", VET + "FlyingAnimal"))
+steps = r2.explain_inconsistency(clash)
+assert (ZOO + "pingu", TYPE, VET + "FlyingAnimal") in [s.fact for s in steps]
+
+# Reverting "Birds fly" restores coherence; the reasoner follows again.
+fixed = cg.revert(curated, birds_fly.version_id, "Not every bird flies")
+r3 = r2.at(fixed)
+assert r3.mode == "incremental" and r3.unsatisfiable_classes() == [] and r3.inconsistencies() == []
+assert r3.is_subclass(VET + "Bat", ZOO + "Mammal")
+assert r3.triples() == ontology.reasoner(fixed).triples()  # always equal to a fresh reasoner
+```
+
+### Exporting
+
+```python
+turtle = rdf.serialize(fixed, "turtle", prefixes={"zoo": ZOO, "vet": VET})
+assert 'attr:matcher "curator" ;\n        attr:provenance "alice" |}' in turtle
+assert rdf.parse(turtle, "turtle").content_digest() == fixed.content_digest()  # nothing lost
+
+# materialize() writes the entailments too, marked as inferred.
+closure = r3.materialize("closure")
+assert closure.parent().version_id == fixed.version_id
+assert sorted(rdf.triples(closure)) == r3.triples()
+closed = rdf.serialize(closure, "turtle", prefixes={"zoo": ZOO, "vet": VET})
+assert "vet:feedsOn zoo:fish1 {| attr:inferred true |}" in closed  # eats = feedsOn
+```
+
+Every step was a commit, and `cg.diff(zoo, fixed)` is everything the integration and the
+curators changed:
+
+```python
+assert [message for _, message in fixed.history()] == [
+    "zoo 1.0", "integrate", "Bats are mammals", "Birds fly", "merge curation", "Not every bird flies"
+]
+```
+
+## Reasoning
+
+`ontology.reasoner(snapshot, profile="owl-rl", *, policy="conservative", max_facts=10_000_000,
+max_work=1_000_000_000)` returns an immutable, thread-safe `Reasoner` over the **default graph**
+of a snapshot that holds RDF (a directed multigraph, as [`rdf.parse`](rdf.md#the-mapping) makes
+it; named graphs are ignored). `profile` is `"rdfs"` or `"owl-rl"`; `policy`, `max_facts` and
+`max_work` are those of [`cg.datalog`](datalog.md). The rule sets are Datalog programs over the
+`triple(S, P, O)` relation of the snapshot, and the reasoner is a [Datalog](datalog.md) index:
+
+| Member | Result |
+|---|---|
+| `triples()`, `inferred()` | every entailed RDF triple, or those the snapshot does not assert, sorted |
+| `contains(triple)`, `triple in r` | whether a triple `(subject, predicate, object)` of node IDs is entailed |
+| `classes()` | the named classes: IRIs typed as classes or used in class axioms |
+| `is_subclass(a, b)`, `superclasses(c)`, `subsumptions()` | entailed subsumptions between named classes (below) |
+| `equivalent_classes()` | groups of named classes that are subclasses of each other |
+| `unsatisfiable_classes()`, `is_unsatisfiable(c)` | named classes that can have no instance |
+| `inconsistencies()` | violations of the rules that conclude `false`, as `Inconsistency(rule, terms)` |
+| `explain(triple)`, `explain_unsatisfiable(c)`, `explain_inconsistency(i)` | a derivation (below), or `None` |
+| `materialize(message="")` | a child snapshot with every inferred triple added (below) |
+| `at(target)`, `with_policy(policy)` | the reasoner of a descendant version; another update policy |
+| `profile`, `snapshot`, `version_id`, `mode`, `policy`, `stats`, `fact_count` | as for a Datalog index |
+
+`ontology.rules(profile)` lists the rules of a profile with their coverage (the tables
+[below](#rule-coverage)).
+
+**Entailments.** The reasoner computes the closure of the snapshot's triples under the rules
+of the profile. Inside the closure, triples may be generalized (a literal as subject, as OWL 2
+RL/RDF allows); `triples()` reports only RDF triples (IRI predicates, subjects that are IRIs or
+blank nodes). Rules over lists read well-formed lists only (`rdf:first`/`rdf:rest` chains that
+end at `rdf:nil`). The datatype rules of OWL 2 RL are excluded, so literals are compared by their
+node IDs: a cardinality restriction is recognized when its value is the literal `"0"` or `"1"`
+typed `xsd:nonNegativeInteger`, as OWL tools write it (not `"00"`, nor an `xsd:integer`).
+
+**Classes.** `is_subclass(a, b)` decides `a ⊑ b` for a named class `a` with a fresh instance:
+the reasoner applies the instance rules that type an individual to one fresh instance of every
+named class (the `class:` rules of the tables), and `a ⊑ b` holds when the fresh instance of `a`
+becomes a member of `b`. A class is unsatisfiable when its fresh instance violates a rule that
+concludes `false`: it is a subclass of two disjoint classes, of `owl:Nothing`, of a class and
+its complement, or its values contradict a cardinality of 0 or disjoint properties. This is
+sound (every subsumption and every unsatisfiable class it reports is entailed) but not complete:
+it does not follow how a fresh instance would interact with other individuals (`owl:sameAs`, the
+types of the values of `owl:hasValue` restrictions), and OWL 2 RL itself omits inferences such
+as subsumptions by existential restrictions (`∃eats.⊤ ⊑ Animal` from a domain). With the RDFS
+profile only `rdfs:subClassOf` counts, and no class is ever unsatisfiable.
+
+**Inconsistencies.** `inconsistencies()` lists the instances of the rules that conclude `false`:
+members of `owl:Nothing` (`cls-nothing2`), members of disjoint classes (`cax-dw`, `cax-adc`),
+`owl:sameAs` against `owl:differentFrom` (`eq-diff1`, `eq-diff2`, `eq-diff3`), and the others
+marked with their terms in the [rule tables](#rule-coverage), such as `(x, c1, c2)` for `cax-dw`.
+They are reported, not resolved: the closure stays the closure of the rules, as the
+specification describes. The RDFS profile has none.
+
+```python
+pets = rdf.parse("""
+PREFIX : <http://ex/>
+PREFIX owl: <http://www.w3.org/2002/07/owl#>
+:Cat owl:disjointWith :Dog . :rex a :Cat, :Dog .
+""", "turtle")
+r = ontology.reasoner(pets)
+(i,) = r.inconsistencies()
+assert i == ontology.Inconsistency("cax-dw", ("http://ex/rex", "http://ex/Cat", "http://ex/Dog"))
+assert [s.kind for s in r.explain_inconsistency(i)] == ["inferred", "asserted", "asserted", "asserted"]
+```
+
+**Explanations.** `explain` returns one derivation as a list of `ExplanationStep`s, the
+conclusion first. Every step has a `relation`, a `fact`, the `rule` that derives it (`None` for
+asserted triples), a `kind` (`"asserted"`, `"inferred"`, or `"axiom"` for the facts a rule set
+states without premises, such as `owl:Thing a owl:Class`) and the indexes of its `premises`,
+which always come later in the list. Rules are named as in the specifications; the steps of
+other relations show how list and class-level rules got there:
+
+| Relation | Fact | Meaning |
+|---|---|---|
+| `triple` | `(s, p, o)` | an asserted or entailed triple |
+| `lhead`, `lcell`, `lend`, `lmember`, `lpair` | lists | a list a construct uses, its cells, the cells that reach `rdf:nil`, its members, two members in order |
+| `pairhead`, `lafter`, `chainhead`, `chain`, `inthead`, `inall`, `keymatch` | lists | how pairwise rules, property chains, intersections and keys walk their lists |
+| `class` | `(c,)` | a named class |
+| `ptype`, `pval`, `pall` | `(c, d)`, `(c, p, y)`, `(c, l)` | the fresh instance of `c` is a member of `d`, has the value `y` for `p`, is a member of every class from list cell `l` on |
+| `unsat` | `(c,)` | `c` is unsatisfiable |
+| `inconsistent` | `(rule, terms...)` | an inconsistency, padded with `""` to five values |
+
+**Materialization.** `materialize(message)` commits, as a child of the reasoner's version, the
+snapshot plus every inferred triple as a parallel edge with the attribute `inferred: True`
+(`INFERRED_ATTRIBUTE` in Rust), which RDF serialization writes as the annotation
+`{| attr:inferred true |}`. Its diff from the reasoner's version is exactly `inferred()`.
+
+**Versions.** `at(target)` moves the reasoner to a descendant version through
+[incremental Datalog maintenance](datalog.md#incremental-maintenance): the `"conservative"`
+policy maintains insertions and rebuilds after deletions (with the reason in `stats`), the
+`"dynamic"` policy maintains both. The result always equals a fresh reasoner on the target;
+[performance](performance.md#ontology-reasoning-alignment-and-repair-05) has measurements.
+
+## Rule coverage
+
+Every rule of RDFS entailment ([RDF 1.1 Semantics], §9.2) and of OWL 2 RL/RDF ([OWL 2 Profiles],
+§4.3, tables 4–9), with its coverage. Rules that conclude `false` list, after the colon, the
+terms of their inconsistencies.
+
+[RDF 1.1 Semantics]: https://www.w3.org/TR/rdf11-mt/
+[OWL 2 Profiles]: https://www.w3.org/TR/owl2-profiles/
+
+### RDFS
+
+| Rule | Coverage | What it does, or why it is excluded |
+|---|---|---|
+| `rdfD1` | excluded | datatype entailment: it would add a blank node for every literal |
+| `rdfD2` | covered | every predicate is a property |
+| `rdfs1` | excluded | datatype entailment: it types the IRIs of recognized datatypes |
+| `rdfs2` | covered | domains |
+| `rdfs3` | covered | ranges |
+| `rdfs4a` | covered | subjects are resources |
+| `rdfs4b` | covered | objects are resources |
+| `rdfs5` | covered | rdfs:subPropertyOf is transitive |
+| `rdfs6` | covered | rdfs:subPropertyOf is reflexive on properties |
+| `rdfs7` | covered | subproperties |
+| `rdfs8` | covered | classes are subclasses of rdfs:Resource |
+| `rdfs9` | covered | subclass membership |
+| `rdfs10` | covered | rdfs:subClassOf is reflexive on classes |
+| `rdfs11` | covered | rdfs:subClassOf is transitive |
+| `rdfs12` | covered | container membership properties |
+| `rdfs13` | covered | datatypes are subclasses of rdfs:Literal |
+| `axiomatic triples` | excluded | the RDF and RDFS axiomatic triples (infinitely many: rdf:_1, rdf:_2, ...) are not added, as in OWL 2 RL/RDF |
+
+### OWL 2 RL, table 4: equality
+
+| Rule | Coverage | What it does, or why it is excluded |
+|---|---|---|
+| `eq-ref` | covered | owl:sameAs is reflexive |
+| `eq-sym` | covered | owl:sameAs is symmetric |
+| `eq-trans` | covered | owl:sameAs is transitive |
+| `eq-rep-s` | covered | replacement of subjects |
+| `eq-rep-p` | covered | replacement of predicates |
+| `eq-rep-o` | covered | replacement of objects |
+| `eq-diff1` | covered | owl:sameAs and owl:differentFrom: (x, y) |
+| `eq-diff2` | covered | owl:AllDifferent with owl:members: (x, zi, zj) |
+| `eq-diff3` | covered | owl:AllDifferent with owl:distinctMembers: (x, zi, zj) |
+
+### OWL 2 RL, table 5: properties
+
+| Rule | Coverage | What it does, or why it is excluded |
+|---|---|---|
+| `prp-ap` | covered | the nine built-in annotation properties |
+| `prp-dom` | covered | domains |
+| `prp-rng` | covered | ranges |
+| `prp-fp` | covered | functional properties |
+| `prp-ifp` | covered | inverse-functional properties |
+| `prp-irp` | covered | irreflexive properties: (x, p) |
+| `prp-symp` | covered | symmetric properties |
+| `prp-asyp` | covered | asymmetric properties: (x, p, y) |
+| `prp-trp` | covered | transitive properties |
+| `prp-spo1` | covered | subproperties |
+| `prp-spo2` | covered | property chains |
+| `prp-eqp1` | covered | equivalent properties |
+| `prp-eqp2` | covered | equivalent properties |
+| `prp-pdw` | covered | disjoint properties: (x, p1, p2, y) |
+| `prp-adp` | covered | owl:AllDisjointProperties: (u, pi, pj, v) |
+| `prp-inv1` | covered | inverse properties |
+| `prp-inv2` | covered | inverse properties |
+| `prp-key` | covered | keys |
+| `prp-npa1` | covered | negative object property assertions: (x, i1, p, i2) |
+| `prp-npa2` | covered | negative data property assertions: (x, i, p, lt) |
+
+### OWL 2 RL, table 6: classes
+
+| Rule | Coverage | What it does, or why it is excluded |
+|---|---|---|
+| `cls-thing` | covered | owl:Thing is a class |
+| `cls-nothing1` | covered | owl:Nothing is a class |
+| `cls-nothing2` | covered | members of owl:Nothing: (x) |
+| `cls-int1` | covered | members of every conjunct are members of the intersection |
+| `cls-int2` | covered | members of an intersection are members of its conjuncts |
+| `cls-uni` | covered | members of a disjunct are members of the union |
+| `cls-com` | covered | a member of a class and its complement: (x, c1, c2) |
+| `cls-svf1` | covered | existential restrictions |
+| `cls-svf2` | covered | existential restrictions on owl:Thing |
+| `cls-avf` | covered | universal restrictions |
+| `cls-hv1` | covered | value restrictions |
+| `cls-hv2` | covered | value restrictions |
+| `cls-maxc1` | covered | maximum cardinality 0: (u, x, p, y) |
+| `cls-maxc2` | covered | maximum cardinality 1 |
+| `cls-maxqc1` | covered | maximum qualified cardinality 0: (u, x, p, y) |
+| `cls-maxqc2` | covered | maximum qualified cardinality 0 on owl:Thing: (u, x, p, y) |
+| `cls-maxqc3` | covered | maximum qualified cardinality 1 |
+| `cls-maxqc4` | covered | maximum qualified cardinality 1 on owl:Thing |
+| `cls-oo` | covered | enumerations |
+
+### OWL 2 RL, table 7: class axioms
+
+| Rule | Coverage | What it does, or why it is excluded |
+|---|---|---|
+| `cax-sco` | covered | subclass membership |
+| `cax-eqc1` | covered | equivalent classes |
+| `cax-eqc2` | covered | equivalent classes |
+| `cax-dw` | covered | a member of two disjoint classes: (x, c1, c2) |
+| `cax-adc` | covered | owl:AllDisjointClasses: (z, ci, cj) |
+
+### OWL 2 RL, table 8: datatypes
+
+The datatype rules are excluded, as the issue allowed: they need the value spaces and lexical
+mappings of every OWL 2 datatype inside the rules, and they would add a triple per literal.
+
+| Rule | Coverage | What it does, or why it is excluded |
+|---|---|---|
+| `dt-type1` | excluded | datatype rules are excluded: datatype IRIs are not typed rdfs:Datatype |
+| `dt-type2` | excluded | datatype rules are excluded: literals are not typed with their datatypes |
+| `dt-eq` | excluded | datatype rules are excluded: literals with equal values but different lexical forms stay different (cardinalities must be written "0" or "1" with xsd:nonNegativeInteger) |
+| `dt-diff` | excluded | datatype rules are excluded: no owl:differentFrom between literals |
+| `dt-not-type` | excluded | datatype rules are excluded: ill-typed literals are not reported |
+
+### OWL 2 RL, table 9: schema vocabulary
+
+| Rule | Coverage | What it does, or why it is excluded |
+|---|---|---|
+| `scm-cls` | covered | every class lies between owl:Nothing and owl:Thing |
+| `scm-sco` | covered | rdfs:subClassOf is transitive |
+| `scm-eqc1` | covered | equivalent classes are mutual subclasses |
+| `scm-eqc2` | covered | mutual subclasses are equivalent |
+| `scm-op` | covered | object properties are their own subproperties |
+| `scm-dp` | covered | data properties are their own subproperties |
+| `scm-spo` | covered | rdfs:subPropertyOf is transitive |
+| `scm-eqp1` | covered | equivalent properties are mutual subproperties |
+| `scm-eqp2` | covered | mutual subproperties are equivalent |
+| `scm-dom1` | covered | domains widen along subclasses |
+| `scm-dom2` | covered | subproperties inherit domains |
+| `scm-rng1` | covered | ranges widen along subclasses |
+| `scm-rng2` | covered | subproperties inherit ranges |
+| `scm-hv` | covered | value restrictions along subproperties |
+| `scm-svf1` | covered | existential restrictions along subclasses |
+| `scm-svf2` | covered | existential restrictions along subproperties |
+| `scm-avf1` | covered | universal restrictions along subclasses |
+| `scm-avf2` | covered | universal restrictions along subproperties |
+| `scm-int` | covered | an intersection is a subclass of its conjuncts |
+| `scm-uni` | covered | the disjuncts are subclasses of a union |
+
+### Class-level rules
+
+The rules behind `is_subclass` and `unsatisfiable_classes`: instance rules applied to the fresh
+instance of every named class (`ptype`, `pval`, `pall` in explanations), and the rules that make
+a class unsatisfiable (`unsat`). The RDFS profile has `class:classes` (IRIs typed `rdfs:Class`
+or used with `rdfs:subClassOf`), `class:self` and `class:rdfs9`; the OWL 2 RL profile has the
+others.
+
+| Rule | Coverage | What it does |
+|---|---|---|
+| `class:classes` | covered | named classes: IRIs typed owl:Class or rdfs:Class, or used with rdfs:subClassOf, owl:equivalentClass or owl:disjointWith |
+| `class:self` | covered | the fresh instance of C is a member of C |
+| `class:rdfs9` | covered | rdfs9 for the fresh instance |
+| `class:cax-sco` | covered | cax-sco for the fresh instance |
+| `class:cax-eqc1` | covered | cax-eqc1 for the fresh instance |
+| `class:cax-eqc2` | covered | cax-eqc2 for the fresh instance |
+| `class:cls-int1` | covered | cls-int1 for the fresh instance |
+| `class:cls-int2` | covered | cls-int2 for the fresh instance |
+| `class:cls-uni` | covered | cls-uni for the fresh instance |
+| `class:cls-hv1` | covered | cls-hv1 for the fresh instance |
+| `class:prp-spo1` | covered | prp-spo1 for the fresh instance |
+| `class:prp-eqp1` | covered | prp-eqp1 for the fresh instance |
+| `class:prp-eqp2` | covered | prp-eqp2 for the fresh instance |
+| `class:prp-dom` | covered | prp-dom for the fresh instance |
+| `class:cls-hv2` | covered | cls-hv2 for the fresh instance |
+| `class:cls-svf1` | covered | cls-svf1 for the fresh instance |
+| `class:cls-svf2` | covered | cls-svf2 for the fresh instance |
+| `class:cls-nothing2` | covered | unsatisfiable: a subclass of owl:Nothing |
+| `class:cax-dw` | covered | unsatisfiable: a subclass of two disjoint classes |
+| `class:cax-adc` | covered | unsatisfiable: a subclass of two members of owl:AllDisjointClasses |
+| `class:cls-com` | covered | unsatisfiable: a subclass of a class and its complement |
+| `class:cls-maxc1` | covered | unsatisfiable: a value for a property with maximum cardinality 0 |
+| `class:cls-maxqc1` | covered | unsatisfiable: a value of a class with maximum qualified cardinality 0 |
+| `class:cls-maxqc2` | covered | unsatisfiable: a value with maximum qualified cardinality 0 on owl:Thing |
+| `class:prp-pdw` | covered | unsatisfiable: one value for two disjoint properties |
+
+## Alignment
+
+`ontology.align(a, b, *, threshold=0.6, structural=True, properties=True, subsumptions=False)`
+returns `Correspondence(source, target, relation, confidence, kind, matcher)` tuples between the
+classes (`kind="class"`) and properties (`"property"`) of a source ontology `a` and a target
+ontology `b`, sorted by kind, source and target. `relation` is `"="`, or `"<"` / `">"` for
+subsumptions, as in the Alignment API; `c.triple("owl")` is the axiom it states
+(`owl:equivalentClass`, `owl:equivalentProperty`, `rdfs:subClassOf`, `rdfs:subPropertyOf`) and
+`c.triple("skos")` the SKOS mapping property (`skos:exactMatch`, `skos:broadMatch`,
+`skos:narrowMatch`).
+
+- **Names.** Labels (`rdfs:label`, `skos:prefLabel`), synonyms (`skos:altLabel`,
+  `oboInOwl:hasExactSynonym`, `oboInOwl:hasRelatedSynonym`, `oboInOwl:hasSynonym`) or, for an
+  entity without a label, the local name of its IRI. Names are normalized: camel case and
+  letter–digit boundaries split, lower case, everything that is not a letter or a digit a space.
+- **Lexical matchers.** Equal names score 1 (two labels) or 0.9 (a label and a synonym, or two
+  synonyms); matcher `"label"` or `"synonym"`. Other pairs of names score the mean of a soft
+  token similarity (a symmetric Monge–Elkan measure whose tokens, weighted `1/√df` by their
+  document frequency, match when equal or when their ISUB similarity is at least 0.75, a typo)
+  and the ISUB string similarity of Stoilos, Stamou and Kollias (ISWC 2005). Candidates are the
+  pairs of entities whose names share a token or enough character trigrams (Dice ≥ 0.4).
+- **Structural matchers.** Anchors are mutually best pairs with a lexical score of at least 0.8;
+  the neighbours (superclasses and subclasses) of anchored classes become candidates too.
+  Similarity flooding (Melnik, Garcia-Molina and Rahm, ICDE 2002; inverse-product propagation,
+  fixpoint formula C, at most 10 rounds) propagates lexical scores along subclass links, and
+  neighbourhood agreement, after LogMap's locality principle, is the fraction of neighbours that
+  anchors pair up. A pair's confidence is the larger of its equal-name score and
+  `0.6 × lexical + 0.4 × (flooding + agreement) / 2`; matcher `"structural"` when the structure
+  contributes more than the names, `"lexical"` otherwise. Properties use the anchors of their
+  domains and ranges. With `structural=False`, the confidence is the lexical score.
+- **Selection.** One-to-one and greedy by decreasing confidence, ties broken by the source and
+  then the target IRI, keeping confidences of at least `threshold`. With `subsumptions=True`,
+  classes left without an equivalent get `"<"` / `">"` correspondences (matcher
+  `"containment"`) when the tokens of one label are a proper subset of the other's and both end
+  with the same head word ("Flying animal" < "Animal").
+
+The result depends only on the two snapshots' triples and the options: no hash order, threads
+or clocks. `evaluate(found, reference)` compares two alignments by source, target, relation and
+kind (`Evaluation(precision, recall, f1, true_positives, false_positives, false_negatives)`).
+
+**Quality.** `generate_pair(seed, *, classes=60, properties=8, synonyms=0.3, label_noise=0.3,
+structure_noise=0.1, drop=0.1, extra=0.1, disjointness=0.3)` makes a pair of ontologies and
+their reference alignment, the same on every platform. Ontology `a` is a random taxonomy whose
+pseudo-word labels repeat head words down the hierarchy ("Feta Kamido" under "Kamido"), with
+synonyms, disjoint siblings and properties with domains and ranges. Ontology `b` is a perturbed
+copy with shuffled opaque IRIs: classes dropped and added, labels perturbed (a synonym, a typo,
+reordered or dropped words, another spelling style), some labels written as `skos:prefLabel`,
+subclass links moved up a level.
+
+```python
+pair = ontology.generate_pair(7, label_noise=0.3)
+scores = ontology.evaluate(ontology.align(pair.a, pair.b), pair.reference)
+assert scores.precision > 0.9 and scores.recall > 0.8
+```
+
+The means over 20 held-out seeds (100–119; the matchers were tuned on seeds 0–4) of 60-class
+pairs with the other options at their defaults, from the
+[ontology benchmark](performance.md#ontology-reasoning-alignment-and-repair-05):
+
+| Label noise | Matchers | Precision | Recall | F1 |
+|---:|---|---:|---:|---:|
+| 0.0 | lexical | 0.972 | 0.988 | 0.980 |
+| 0.0 | lexical + structural | 1.000 | 1.000 | 1.000 |
+| 0.2 | lexical | 0.945 | 0.917 | 0.930 |
+| 0.2 | lexical + structural | 0.989 | 0.925 | 0.956 |
+| 0.4 | lexical | 0.902 | 0.818 | 0.858 |
+| 0.4 | lexical + structural | 0.978 | 0.812 | 0.887 |
+| 0.6 | lexical | 0.847 | 0.740 | 0.789 |
+| 0.6 | lexical + structural | 0.957 | 0.735 | 0.831 |
+
+The structural matchers mostly buy precision: they veto lexical look-alikes whose neighbourhoods
+disagree. Recall falls with label noise because a perturbed label can share no token and few
+trigrams with the original; such pairs are found only when the structure around them is
+anchored.
+
+## Repair
+
+`ontology.repair(a, b, alignment, *, method="auto", profile="owl-rl", exact_limit=40,
+max_nodes=1_000_000)` reads every correspondence as its OWL axiom and reasons over the two
+ontologies with the alignment's axioms (class-level rules of the profile). The classes the
+alignment makes unsatisfiable, but the ontologies alone leave satisfiable, are `unsatisfiable`;
+the classes the ontologies alone make unsatisfiable are `preexisting`, and no repair changes
+them.
+
+**Conflicts.** For every new unsatisfiable class, the asserted premises of its derivation
+include some correspondences. They are minimized by dropping one at a time while the class stays
+unsatisfiable, so a conflict is a minimal set of correspondences that makes the class
+unsatisfiable (minimal as the reasoner decides). Every repair removes at least one
+correspondence of every conflict. A correspondence whose axiom one of the ontologies already
+asserts is never removed: removing it changes nothing.
+
+**Methods.**
+
+- `"greedy"`, in the style of ALCOMO and LogMap, adds the correspondences by decreasing
+  confidence (ties in sorted order) and keeps each one that makes no new class unsatisfiable:
+  a maximal coherent subset, after one reasoner update per correspondence.
+- `"exact"` computes a minimum-weight hitting set of the conflicts found so far by branch and
+  bound, with weights the confidences in millionths (exact integers), removes it and reasons
+  again; new unsatisfiable classes give new conflicts, until none is left (implicit hitting
+  sets). It raises `LimitExceededError` when the conflicts involve more than `exact_limit`
+  correspondences or the search visits more than `max_nodes` nodes.
+- `"auto"` is exact when it can be and greedy otherwise, with the `reason`.
+
+**Guarantees.** After any repair, no class is unsatisfiable except the `preexisting` ones: both
+methods end with a reasoner over the two ontologies and the kept correspondences that finds no
+other unsatisfiable class.
+An exact repair (`method == "exact"`, `optimal` true) is a minimum: no set of correspondences
+whose removal leaves no new unsatisfiable class (as the reasoner decides) has a smaller total
+confidence, because every such set hits every conflict and the hitting set is minimum over the
+conflicts. Among equally light repairs it removes the fewest correspondences, then the first in
+sorted order. A greedy repair is maximal (adding back any removed correspondence makes a class
+unsatisfiable) but may lose more confidence: a confident wrong correspondence kept early can
+push out several right ones. In the [benchmark](performance.md#ontology-reasoning-alignment-and-repair-05),
+on 20 generated pairs with three wrong correspondences added to each alignment, the exact repair
+removed 10 correspondences (confidence 8.375), all wrong by the reference, where the greedy one
+removed 28 (25.683), 21 of them right.
+
+Every `Removal` lists the conflicts it resolves; every `Conflict` names its class, its
+correspondences and the derivation of the class's unsatisfiability. `Repair.loss` is the removed
+confidence and `updates` the reasoner updates performed.
+
+## Integration
+
+`ontology.integrate(a, b, alignment, *, repair=True, method="auto", profile="owl-rl",
+exact_limit=40, max_nodes=1_000_000, vocabulary="owl", provenance="chronograph.ontology",
+message="integrate")` repairs the alignment (unless `repair=False`), then commits on a branch of
+`a` the triples of `b` and of the kept correspondences. IRIs, and so namespaces, stay as they
+are; a triple of both ontologies keeps the annotations of `a`. The result:
+
+- `snapshot`: the integrated ontology, a child of `a`, so `cg.diff(a, snapshot)` is what
+  integration added. Each correspondence's triple has the edge attributes `confidence`,
+  `matcher` and `provenance`, which [RDF serialization](rdf.md#the-mapping) writes as RDF 1.2
+  annotations (`attr:confidence`, `attr:matcher`, `attr:provenance`). A correspondence whose
+  triple an ontology already asserts is not written again (`already_asserted`).
+  `vocabulary="skos"` writes SKOS mapping properties instead of OWL axioms; they carry no OWL
+  semantics, so the taxonomy keeps the two ontologies apart.
+- `taxonomy`: a simple directed graph with a node per group of equivalent named classes (its
+  smallest IRI; attributes `members` and `ontologies`, `["a"]`, `["b"]` or `["a", "b"]`) and an
+  edge to each direct superclass group: the transitive reduction of the entailed subsumptions
+  between groups.
+- `correspondences`, `repair` and `report`: the correspondences kept, the repair, and the
+  counts `triples`, `classes`, `groups`, `merged_groups`, `taxonomy_edges`, `correspondences`,
+  `removed`, `written`, `already_asserted`, `cross_subsumptions` (entailed subsumptions between
+  classes of different ontologies that are not equivalences), `inconsistencies`, and the list
+  `unsatisfiable`.
+
+## WebAssembly
+
+The [WebAssembly protocol](wasm.md) has an index kind and seven operations. Snapshots come from
+`rdf_parse` and `rdf_commit`; correspondences are objects
+`{source, target, relation, confidence, kind, matcher}` (defaults `"="`, 1, `"class"`,
+`"manual"`).
+
+| `op` | Fields | Result |
+|---|---|---|
+| `index` with `kind: "reasoner"` | `snapshot`, `profile` ("owl-rl"), `policy` ("conservative"), `max_facts`, `max_work` | `{index, kind, version, mode, policy, profile, facts, triples, inferred, classes, unsatisfiable, inconsistencies, stats}` (counts) |
+| `index_at` | `index`, `snapshot` | the reasoner of a descendant version |
+| `index_read` | `index`, `query`: `"triples"` (default), `"inferred"`, `"classes"`, `"subsumptions"`, `"equivalent_classes"`, `"unsatisfiable"`, `"inconsistencies"`, `"contains"` (with `triple`), `"is_subclass"` (with `sub`, `sup`), `"superclasses"` (with `class`) | `{triples}`, `{classes}`, `{subsumptions}`, `{groups}`, `{inconsistencies: [{rule, terms}]}`, `{contains}` or `{is_subclass}` |
+| `explain` | `index`, and `triple`, `class` (unsatisfiable) or `inconsistency` (`{rule, terms}`) | `[{relation, fact, rule, kind, premises}]`, or `null` |
+| `ontology_materialize` | `index`, `message` ("materialize") | the summary of the materialized snapshot |
+| `ontology_rules` | `profile` ("owl-rl") | `[{name, table, covered, note}]` |
+| `ontology_align` | `a`, `b`, `threshold` (0.6), `structural` (true), `properties` (true), `subsumptions` (false) | correspondences |
+| `ontology_evaluate` | `found`, `reference` | `{precision, recall, f1, true_positives, false_positives, false_negatives}` |
+| `ontology_repair` | `a`, `b`, `alignment`, `method` ("auto"), `profile`, `exact_limit` (40), `max_nodes` | `{alignment, kept, removed: [{index, conflicts}], conflicts: [{class, correspondences, explanation}], method, optimal, loss, loss_millionths, unsatisfiable, preexisting, reason, updates}` (indexes into `alignment`) |
+| `ontology_integrate` | `a`, `b`, `alignment`, `repair` (true), `method`, `profile`, `exact_limit`, `max_nodes`, `vocabulary` ("owl"), `provenance`, `message` ("integrate") | the integrated snapshot's summary plus `taxonomy` (`{nodes: [{id, members, ontologies}], edges}`), `correspondences`, `repair` and `report` |
+| `ontology_generate` | `seed` (0) and the options of `generate_pair` | `{a, b, reference}`: two Turtle documents and the reference alignment |
+
+```js
+const zoo = cg.call("rdf_parse", { data: zooTurtle, format: "turtle" });
+const vet = cg.call("rdf_parse", { data: vetTurtle, format: "turtle" });
+const found = cg.call("ontology_align", { a: zoo.snapshot, b: vet.snapshot });
+const merged = cg.call("ontology_integrate", { a: zoo.snapshot, b: vet.snapshot, alignment: found });
+const reasoner = cg.call("index", { snapshot: merged.snapshot, kind: "reasoner", policy: "dynamic" });
+cg.call("index_read", { index: reasoner.index, query: "unsatisfiable" });   // {classes: []}
+```
+
+## Rust
+
+```rust
+use chronograph_core::ontology::{
+    align, integrate, repair, AlignOptions, IntegrateOptions, Profile, Reasoner, RepairOptions,
+};
+use chronograph_core::rdf::{self, Format, ParseOptions};
+
+let zoo = rdf::parse(zoo_turtle, Format::Turtle, &ParseOptions::default(), "zoo 1.0")?;
+let vet = rdf::parse(vet_turtle, Format::Turtle, &ParseOptions::default(), "vet 1.0")?;
+let r = Reasoner::build(&zoo, Profile::OwlRl)?;           // or build_with(.., DatalogOptions)
+assert!(r.is_subclass("http://zoo.example/Penguin", "http://zoo.example/Animal"));
+let found = align(&zoo, &vet, &AlignOptions::new())?;
+let fixed = repair(&zoo, &vet, &found, &RepairOptions::new())?;
+let merged = integrate(&zoo, &vet, &found, &IntegrateOptions::new())?;
+let moved = r.at(&later)?;                                 // incremental, like Datalog::at
+```
+
+## Verification
+
+- **owlrl as the oracle.** `tests/python/test_ontology.py` generates random ontologies (class
+  and property hierarchies, every OWL 2 RL construct, individuals) and compares the reasoner
+  with [owlrl] 7.6.2 on rdflib, a pinned test dependency: the RDFS entailments of 150 ontologies,
+  the OWL 2 RL entailments and inconsistencies of 150 more, and the types owlrl derives for a
+  fresh individual of each class against `is_subclass` (60 ontologies, equal; 15 more with
+  `owl:hasValue`, where the reasoner must be sound). The comparisons leave out what owlrl does
+  differently and check it separately: it adds `rdf:type rdfs:Resource` only for the triples of
+  its first round, implements the datatype rules, and skips the last list member in `prp-key`,
+  `eq-diff2`, `eq-diff3` and `prp-adp`. The tests skip when owlrl is not installed.
+- **Rules.** Every covered rule derives its conclusion on a minimal example and nothing without
+  its premises; explanations are well-formed derivations whose steps name the rules.
+- **Incremental equals fresh.** Random histories of insertions and deletions, under both
+  policies and profiles, check that `at` gives every relation of the underlying Datalog index,
+  the triples, the unsatisfiable classes and the inconsistencies of a fresh reasoner; so do the
+  Python tests and the [benchmark](performance.md#ontology-reasoning-alignment-and-repair-05).
+- **Repair.** Exact repairs are checked against an enumeration of every subset of small
+  alignments: they leave no new unsatisfiable class and no lighter subset does.
+- **Mutation controls.** [Verification](verification.md#mutation-controls) lists the deliberate
+  bugs in the rule sets, the incremental path, the repair search, the alignment's tie-breaking and
+  the integration's provenance that these tests must catch.
+
+[owlrl]: https://github.com/RDFLib/OWL-RL
+
+## Limitations
+
+- OWL 2 RL is a rule profile: it is sound for OWL 2 but leaves out inferences that need
+  reasoning by cases or existential individuals, and the class-level rules add a fresh instance
+  per class without following its interactions with other individuals (above).
+- The datatype rules are excluded, so literals with equal values and different lexical forms are
+  different individuals, and cardinalities must be written in canonical form.
+- The reasoner reads the default graph only.
+- Alignment compares names and the subclass structure; it does not use instances,
+  definitions written as restrictions, or external background knowledge.
+- The exact repair is limited to conflicts over `exact_limit` correspondences; larger ones get
+  the greedy repair.

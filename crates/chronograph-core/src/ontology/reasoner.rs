@@ -1,0 +1,534 @@
+//! The reasoner: a Datalog index of a profile's rules over the RDF view of a snapshot.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::sync::Arc;
+
+use crate::attrs::{Attrs, Value};
+use crate::datalog::{Datalog, DatalogOptions, DatalogStats, StepKind, Term};
+use crate::error::Result;
+use crate::graph::Snapshot;
+use crate::multi::record;
+use crate::rdf::RdfView;
+use crate::sssp::{UpdateMode, UpdatePolicy};
+use crate::version::VersionId;
+
+use super::rules::{self, ASSERTED, RuleInfo};
+use super::{OWL_NOTHING, Profile, is_iri};
+
+/// The attribute that [`Reasoner::materialize`] puts on inferred triples (`true`), written as
+/// the annotation `attr:inferred true`.
+pub const INFERRED_ATTRIBUTE: &str = "inferred";
+
+/// A violation of a rule whose conclusion is `false`: the ontology is inconsistent.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub struct Inconsistency {
+    /// The rule (`"cax-dw"`, `"eq-diff1"`, `"cls-nothing2"`, ...).
+    pub rule: String,
+    /// The terms that violate it, as node IDs, in the order the rule table documents (for
+    /// `cax-dw`: the individual and the two disjoint classes).
+    pub terms: Vec<String>,
+}
+
+impl Inconsistency {
+    /// The violation of `rule` by `terms`.
+    pub fn new(rule: impl Into<String>, terms: Vec<String>) -> Self {
+        Inconsistency {
+            rule: rule.into(),
+            terms,
+        }
+    }
+}
+
+/// How the fact of an [`ExplanationStep`] holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ExplanationKind {
+    /// A triple of the snapshot.
+    Asserted,
+    /// A fact of the rule set itself (`prp-ap`, `cls-thing`, `cls-nothing1`).
+    Axiom,
+    /// Derived by a rule from the steps of its premises.
+    Inferred,
+}
+
+impl ExplanationKind {
+    /// `"asserted"`, `"axiom"` or `"inferred"`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ExplanationKind::Asserted => "asserted",
+            ExplanationKind::Axiom => "axiom",
+            ExplanationKind::Inferred => "inferred",
+        }
+    }
+}
+
+/// One step of an [`Explanation`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ExplanationStep {
+    /// The relation: `"triple"` for a triple (asserted or entailed), otherwise one of the
+    /// reasoner's own relations (`"ptype"`, `"unsat"`, `"lmember"`, ...; see the documentation
+    /// of the rule sets).
+    pub relation: &'static str,
+    /// The fact: subject, predicate and object for a triple, node IDs otherwise.
+    pub fact: Vec<String>,
+    /// The rule that derived it (`None` for asserted triples).
+    pub rule: Option<&'static str>,
+    /// How it holds.
+    pub kind: ExplanationKind,
+    /// The steps of the premises (indexes into the explanation). A fact that several steps use
+    /// appears once, so a premise may come before its step, but the premises never form a
+    /// cycle.
+    pub premises: Vec<usize>,
+}
+
+/// A derivation, the explained fact first, down to asserted triples and axioms.
+pub type Explanation = Vec<ExplanationStep>;
+
+/// The relation names the reasoner's programs define (so that explanations can return
+/// `&'static str`).
+const RELATIONS: &[&str] = &[
+    "triple",
+    "inconsistent",
+    "class",
+    "ptype",
+    "pval",
+    "pall",
+    "unsat",
+    "lhead",
+    "lcell",
+    "lend",
+    "lmember",
+    "pairhead",
+    "lafter",
+    "lpair",
+    "chainhead",
+    "chain",
+    "keymatch",
+    "inthead",
+    "inall",
+];
+
+fn relation_name(name: &str) -> &'static str {
+    if name == "t" {
+        return "triple";
+    }
+    RELATIONS
+        .iter()
+        .find(|r| **r == name)
+        .copied()
+        .unwrap_or("other")
+}
+
+struct Shared {
+    profile: Profile,
+    clause_rules: Vec<&'static str>,
+}
+
+/// RDFS or OWL 2 RL/RDF reasoning over one version of a snapshot that holds RDF.
+///
+/// The reasoner is a [`Datalog`] index of the profile's rules ([`rule_table`](super::rule_table)
+/// lists them) over the triples of the snapshot's default graph, so it follows versions like
+/// the other indexes: [`Reasoner::at`] maintains the entailments incrementally from the
+/// commits' changes, under the conservative policy (insertions; deletions rebuild with the
+/// reason) or the dynamic one (every change), and the result always equals a fresh reasoner on
+/// the target. Cloning is `O(1)`.
+///
+/// Named classes are decided at the class level: a fresh instance of each named class `C` is
+/// typed by the instance rules, so `C ⊑ D` holds when that instance is a member of `D`
+/// ([`Reasoner::is_subclass`]) and `C` is unsatisfiable when the rules derive `false` for it
+/// ([`Reasoner::unsatisfiable_classes`]). This is sound but, as OWL 2 RL itself for class
+/// expressions, not complete.
+#[derive(Clone)]
+pub struct Reasoner {
+    index: Datalog,
+    shared: Arc<Shared>,
+}
+
+impl fmt::Debug for Reasoner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Reasoner")
+            .field("profile", &self.shared.profile)
+            .field("version_id", &self.version_id())
+            .field("mode", &self.mode())
+            .finish()
+    }
+}
+
+fn strings(t: &[Term]) -> Vec<String> {
+    t.iter()
+        .map(|x| match x {
+            Term::Str(s) => s.to_string(),
+            other => other.to_string(),
+        })
+        .collect()
+}
+
+fn triple_terms(s: &str, p: &str, o: &str) -> [Term; 3] {
+    [Term::from(s), Term::from(p), Term::from(o)]
+}
+
+/// Whether `(s, p, o)` is an RDF triple: an IRI or blank node subject and an IRI predicate.
+fn is_rdf(s: &str, p: &str) -> bool {
+    !s.starts_with('"') && !s.starts_with("<<(") && is_iri(p)
+}
+
+impl Reasoner {
+    /// The entailments of `snapshot` (a directed multigraph holding RDF; `RequiresDirected` /
+    /// `RequiresMultigraph` otherwise) under `profile`, with the default options (conservative
+    /// policy).
+    pub fn build(snapshot: &Snapshot, profile: Profile) -> Result<Self> {
+        Self::build_with(snapshot, profile, DatalogOptions::default())
+    }
+
+    /// [`Reasoner::build`] with explicit options (policy, limits). `LimitExceeded` when the
+    /// entailments exceed `max_facts` facts or `max_work` work units.
+    pub fn build_with(
+        snapshot: &Snapshot,
+        profile: Profile,
+        options: DatalogOptions,
+    ) -> Result<Self> {
+        RdfView::new(snapshot)?;
+        let program = rules::program(profile);
+        let index = Datalog::build_with(snapshot, &program.text, options)?;
+        Ok(Reasoner {
+            index,
+            shared: Arc::new(Shared {
+                profile,
+                clause_rules: program.clause_rules,
+            }),
+        })
+    }
+
+    /// The reasoner for `target`, a descendant of this version (or the same version), updated
+    /// incrementally when the policy allows it and rebuilt otherwise (see [`Datalog::at`]).
+    /// `UnrelatedLineage` / `NotDescendant` for other snapshots; this reasoner is unchanged.
+    pub fn at(&self, target: &Snapshot) -> Result<Self> {
+        Ok(Reasoner {
+            index: self.index.at(target)?,
+            shared: self.shared.clone(),
+        })
+    }
+
+    /// The same reasoner with another update policy for future [`Reasoner::at`] calls. `O(1)`.
+    pub fn with_policy(&self, policy: UpdatePolicy) -> Self {
+        Reasoner {
+            index: self.index.with_policy(policy),
+            shared: self.shared.clone(),
+        }
+    }
+
+    /// The rule set.
+    pub fn profile(&self) -> Profile {
+        self.shared.profile
+    }
+
+    /// The rules of the profile and their coverage.
+    pub fn rules(&self) -> Vec<RuleInfo> {
+        rules::rule_table(self.shared.profile)
+    }
+
+    /// The Datalog index that holds the entailments.
+    pub fn datalog(&self) -> &Datalog {
+        &self.index
+    }
+
+    /// The snapshot this reasoner describes.
+    pub fn snapshot(&self) -> &Snapshot {
+        self.index.snapshot()
+    }
+
+    /// Its version.
+    pub fn version_id(&self) -> VersionId {
+        self.index.version_id()
+    }
+
+    /// How this reasoner was produced: build, incremental update or rebuild.
+    pub fn mode(&self) -> UpdateMode {
+        self.index.mode()
+    }
+
+    /// The update policy of [`Reasoner::at`].
+    pub fn policy(&self) -> UpdatePolicy {
+        self.index.policy()
+    }
+
+    /// Work counters of the operation that produced this reasoner (see [`DatalogStats`]).
+    pub fn stats(&self) -> &DatalogStats {
+        self.index.stats()
+    }
+
+    /// Facts held: entailed triples (generalized ones included) and the reasoner's own
+    /// relations.
+    pub fn fact_count(&self) -> u64 {
+        self.index.fact_count()
+    }
+
+    fn relation(&self, name: &str) -> Vec<Vec<Term>> {
+        self.index.relation(name).unwrap_or_default()
+    }
+
+    /// Every entailed RDF triple (asserted ones included) as node IDs `(subject, predicate,
+    /// object)`, sorted. Generalized triples that the rules use internally (literal subjects,
+    /// non-IRI predicates) are not reported.
+    pub fn triples(&self) -> Vec<(String, String, String)> {
+        let mut out = Vec::new();
+        for f in self.relation("t") {
+            if let [Term::Str(s), Term::Str(p), Term::Str(o)] = &f[..]
+                && is_rdf(s, p)
+            {
+                out.push((s.to_string(), p.to_string(), o.to_string()));
+            }
+        }
+        out
+    }
+
+    /// The entailed RDF triples that the snapshot's default graph does not assert, sorted.
+    pub fn inferred(&self) -> Vec<(String, String, String)> {
+        let view = RdfView::new(self.snapshot()).expect("checked when built");
+        self.triples()
+            .into_iter()
+            .filter(|(s, p, o)| !view.contains(s, p, o, None))
+            .collect()
+    }
+
+    /// Whether the RDF triple `(s, p, o)` (node IDs) is entailed.
+    pub fn contains(&self, s: &str, p: &str, o: &str) -> bool {
+        is_rdf(s, p)
+            && self
+                .index
+                .contains("t", &triple_terms(s, p, o))
+                .unwrap_or(false)
+    }
+
+    /// The named classes (IRIs typed as classes or used in class axioms), sorted.
+    pub fn classes(&self) -> Vec<String> {
+        self.relation("class")
+            .iter()
+            .map(|f| strings(f).remove(0))
+            .collect()
+    }
+
+    /// Whether `a ⊑ b` is entailed: `a` is a named class whose fresh instance is a member of
+    /// `b` (so every class is a subclass of itself).
+    pub fn is_subclass(&self, a: &str, b: &str) -> bool {
+        self.index
+            .contains("ptype", &[Term::from(a), Term::from(b)])
+            .unwrap_or(false)
+    }
+
+    /// The named superclasses of a class (itself included), sorted; empty for a term that is
+    /// not a named class.
+    pub fn superclasses(&self, c: &str) -> Vec<String> {
+        let classes: BTreeSet<String> = self.classes().into_iter().collect();
+        self.relation("ptype")
+            .iter()
+            .map(|f| strings(f))
+            .filter(|f| f[0] == c && classes.contains(&f[1]))
+            .map(|mut f| f.remove(1))
+            .collect()
+    }
+
+    /// The pairs `(a, b)` of named classes with `a ⊑ b`, `a != b`, sorted.
+    pub fn subsumptions(&self) -> Vec<(String, String)> {
+        let classes: BTreeSet<String> = self.classes().into_iter().collect();
+        self.relation("ptype")
+            .iter()
+            .map(|f| strings(f))
+            .filter(|f| f[0] != f[1] && classes.contains(&f[1]))
+            .map(|mut f| {
+                let b = f.remove(1);
+                (f.remove(0), b)
+            })
+            .collect()
+    }
+
+    /// The groups of at least two named classes that are subclasses of each other, each sorted,
+    /// in the order of their first member.
+    pub fn equivalent_classes(&self) -> Vec<Vec<String>> {
+        // Subsumption between named classes is transitive (a class's fresh instance inherits
+        // everything derived for the instances of its superclasses), so mutual subsumption is
+        // an equivalence and each class's equivalents form its whole group.
+        let pairs: BTreeSet<(String, String)> = self.subsumptions().into_iter().collect();
+        let mut equivalents: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (a, b) in &pairs {
+            if pairs.contains(&(b.clone(), a.clone())) {
+                equivalents.entry(a).or_default().push(b);
+            }
+        }
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        let mut out = Vec::new();
+        for (a, others) in equivalents {
+            if seen.contains(a) {
+                continue;
+            }
+            let mut group: Vec<&str> = std::iter::once(a).chain(others).collect();
+            group.sort_unstable();
+            seen.extend(group.iter().copied());
+            out.push(group.into_iter().map(str::to_owned).collect());
+        }
+        out
+    }
+
+    /// The named classes that are unsatisfiable (no instance in any model), `owl:Nothing`
+    /// excluded, sorted. Always empty for the RDFS profile, which cannot express it.
+    pub fn unsatisfiable_classes(&self) -> Vec<String> {
+        self.relation("unsat")
+            .iter()
+            .map(|f| strings(f).remove(0))
+            .filter(|c| c != OWL_NOTHING)
+            .collect()
+    }
+
+    /// Whether a named class is unsatisfiable (see [`Reasoner::unsatisfiable_classes`]).
+    pub fn is_unsatisfiable(&self, c: &str) -> bool {
+        c != OWL_NOTHING
+            && self
+                .index
+                .contains("unsat", &[Term::from(c)])
+                .unwrap_or(false)
+    }
+
+    /// The violations of rules that conclude `false` (members of `owl:Nothing`, disjointness,
+    /// owl:sameAs against owl:differentFrom, ...), sorted. Empty when the snapshot is
+    /// consistent (as far as the rules can tell) and always for the RDFS profile.
+    pub fn inconsistencies(&self) -> Vec<Inconsistency> {
+        self.relation("inconsistent")
+            .iter()
+            .map(|f| {
+                let mut terms = strings(f);
+                let rule = terms.remove(0);
+                terms.retain(|t| !t.is_empty());
+                Inconsistency { rule, terms }
+            })
+            .collect()
+    }
+
+    fn convert(&self, raw: Vec<crate::datalog::Step>) -> Explanation {
+        // Asserted triples are `t` facts derived from the snapshot relation `triple`: one step.
+        let rules = &self.shared.clause_rules;
+        let mut keep = Vec::with_capacity(raw.len());
+        let mut index = vec![usize::MAX; raw.len()];
+        for (i, s) in raw.iter().enumerate() {
+            if matches!(s.kind, StepKind::Snapshot) {
+                continue;
+            }
+            index[i] = keep.len();
+            keep.push(i);
+        }
+        keep.iter()
+            .map(|&i| {
+                let s = &raw[i];
+                let (rule, kind, premises) = match &s.kind {
+                    StepKind::Fact { clause } => {
+                        (Some(rules[*clause]), ExplanationKind::Axiom, Vec::new())
+                    }
+                    StepKind::Rule { clause, .. } if rules[*clause] == ASSERTED => {
+                        (None, ExplanationKind::Asserted, Vec::new())
+                    }
+                    StepKind::Rule {
+                        clause, premises, ..
+                    } => (
+                        Some(rules[*clause]),
+                        ExplanationKind::Inferred,
+                        premises.iter().map(|p| index[*p]).collect(),
+                    ),
+                    _ => (None, ExplanationKind::Asserted, Vec::new()),
+                };
+                ExplanationStep {
+                    relation: relation_name(&s.relation),
+                    fact: strings(&s.tuple),
+                    rule,
+                    kind,
+                    premises,
+                }
+            })
+            .collect()
+    }
+
+    /// A derivation of the triple `(s, p, o)`, or `None` if it is not entailed: the triple
+    /// first, then the steps of its premises, down to asserted triples and axioms. Each step
+    /// names the rule of the specification that derives it.
+    pub fn explain(&self, s: &str, p: &str, o: &str) -> Result<Option<Explanation>> {
+        Ok(self
+            .index
+            .explain("t", &triple_terms(s, p, o))?
+            .map(|raw| self.convert(raw)))
+    }
+
+    /// A derivation of the unsatisfiability of a named class (`None` if it is satisfiable or
+    /// unknown): `unsat(C)` first, then the class-level facts and triples it rests on.
+    pub fn explain_unsatisfiable(&self, c: &str) -> Result<Option<Explanation>> {
+        if self.shared.profile == Profile::Rdfs {
+            return Ok(None);
+        }
+        Ok(self
+            .index
+            .explain("unsat", &[Term::from(c)])?
+            .map(|raw| self.convert(raw)))
+    }
+
+    /// A derivation of an inconsistency (`None` if it does not hold).
+    pub fn explain_inconsistency(&self, i: &Inconsistency) -> Result<Option<Explanation>> {
+        if self.shared.profile == Profile::Rdfs || i.terms.len() > 4 {
+            return Ok(None);
+        }
+        let mut fact = vec![Term::from(i.rule.as_str())];
+        fact.extend(i.terms.iter().map(|t| Term::from(t.as_str())));
+        fact.resize(5, Term::from(""));
+        Ok(self
+            .index
+            .explain("inconsistent", &fact)?
+            .map(|raw| self.convert(raw)))
+    }
+
+    /// The snapshot with every inferred triple added as a parallel edge of weight 1 keyed by
+    /// its predicate and marked with the attribute `inferred: true` (the annotation
+    /// `attr:inferred true` when serialized), committed as a child of this reasoner's version
+    /// with `message`. Its diff from that version is exactly the inferred triples.
+    pub fn materialize(&self, message: &str) -> Result<Snapshot> {
+        let inferred = self.inferred();
+        let mut g = self.snapshot().branch();
+        let marked: Arc<Attrs> = Arc::new(Attrs::from_iter([(
+            Arc::<str>::from(INFERRED_ATTRIBUTE),
+            Value::Bool(true),
+        )]));
+        let rec = record(1, marked);
+        let mut nodes: BTreeSet<&str> = BTreeSet::new();
+        for (s, _, o) in &inferred {
+            for n in [s.as_str(), o.as_str()] {
+                if !g.has_node(n) {
+                    nodes.insert(n);
+                }
+            }
+        }
+        let mut pairs: BTreeMap<(&str, &str), Vec<&str>> = BTreeMap::new();
+        for (s, p, o) in &inferred {
+            pairs.entry((s, o)).or_default().push(p);
+        }
+        g.unlocked(|g| {
+            g.add_nodes(nodes.iter().copied())?;
+            let mut added: Vec<(&str, &str, u64)> = Vec::new();
+            let mut reweighed: Vec<(&str, &str, u64)> = Vec::new();
+            for &(s, o) in pairs.keys() {
+                if !g.has_edge(s, o) {
+                    added.push((s, o, 1));
+                } else if g.weight(s, o)? != 1 {
+                    reweighed.push((s, o, 1));
+                }
+            }
+            g.add_edges(added)?;
+            g.set_weights(reweighed)?;
+            let mut records: Vec<(&str, &str, Arc<str>, Value)> = Vec::new();
+            for ((s, o), ps) in &pairs {
+                for p in ps {
+                    records.push((s, o, Arc::from(*p), rec.clone()));
+                }
+            }
+            g.set_edge_attrs(records)
+        })?;
+        Ok(g.commit(message))
+    }
+}

@@ -16,11 +16,14 @@ scipy==1.18.1; python_version == "3.13"
 # is within the 7-day cooldown.
 rdflib==7.6.0
 pyparsing==3.3.3
+# owlrl is the independent OWL 2 RL and RDFS oracle of tests/python/test_ontology.py (published
+# 2026-07-08, outside the cooldown; it needs rdflib >= 7.6.0, pinned above). It is pure Python, so
+# one pin serves every interpreter, free-threaded ones included; pyshacl depends on it too.
+owlrl==7.6.2
 # pyshacl is the independent SHACL oracle of tests/python/test_shacl.py (validation of generated
 # data). It and its dependencies are pure Python (any CPython >= 3.11, GIL or free-threaded), so
 # one pin serves every interpreter; importlib-metadata and zipp are needed on CPython 3.11 only.
 pyshacl==0.40.2
-owlrl==7.6.2
 html5rdf==1.2.1
 packaging==26.4
 prettytable==3.19.0

@@ -1,0 +1,717 @@
+//! The ontology operations of the protocol (see `docs/wasm.md`): `reasoner` indexes (built with
+//! `index`, moved with `index_at`, read with `index_read`, explained with `explain`) and
+//! `ontology_materialize`, `ontology_rules`, `ontology_align`, `ontology_evaluate`,
+//! `ontology_repair`, `ontology_integrate` and `ontology_generate`.
+
+use chronograph_core::datalog::DatalogOptions;
+use chronograph_core::ontology::{
+    AlignOptions, Correspondence, EntityKind, Explanation, Inconsistency, IntegrateOptions,
+    PairOptions, Profile, Reasoner, Relation, Repair, RepairMethod, RepairOptions, Vocabulary,
+    align, evaluate, generate_pair, integrate, repair, rule_table,
+};
+use chronograph_core::rdf::{self, Format, Prefixes};
+use chronograph_core::{Snapshot, UpdatePolicy};
+
+use crate::args::Args;
+use crate::convert::{ApiError, float, uint, value_json};
+use crate::json::{Json, obj};
+
+/// What an ontology operation produced.
+pub(crate) enum Output {
+    Value(Json),
+    Snapshot(Snapshot),
+    /// A snapshot whose summary gets these extra fields.
+    SnapshotWith(Snapshot, Vec<(String, Json)>),
+}
+
+fn strs<S: AsRef<str>>(items: &[S]) -> Json {
+    Json::Arr(
+        items
+            .iter()
+            .map(|s| Json::Str(s.as_ref().to_owned()))
+            .collect(),
+    )
+}
+
+fn profile(a: &Args) -> Result<Profile, ApiError> {
+    let name = a.str_or("profile", "owl-rl")?;
+    Profile::from_name(name).ok_or_else(|| {
+        ApiError::request(format!(
+            "{} must be \"rdfs\" or \"owl-rl\", not {name:?}",
+            a.field("profile")
+        ))
+    })
+}
+
+fn policy(a: &Args) -> Result<UpdatePolicy, ApiError> {
+    match a.str_or("policy", "conservative")? {
+        "conservative" => Ok(UpdatePolicy::Conservative),
+        "dynamic" => Ok(UpdatePolicy::Dynamic),
+        other => Err(ApiError::request(format!(
+            "{} must be \"conservative\" or \"dynamic\", not {other:?}",
+            a.field("policy")
+        ))),
+    }
+}
+
+/// The `reasoner` kind of `index`: `snapshot`, `profile` ("owl-rl"), `policy`
+/// ("conservative"), `max_facts`, `max_work`.
+pub(crate) fn build(s: &Snapshot, a: &Args) -> Result<Reasoner, ApiError> {
+    let d = DatalogOptions::new();
+    let options = DatalogOptions::new()
+        .with_policy(policy(a)?)
+        .with_max_facts(a.u64_or("max_facts", d.max_facts)?)
+        .with_max_work(a.u64_or("max_work", d.max_work)?);
+    Ok(Reasoner::build_with(s, profile(a)?, options)?)
+}
+
+/// The index summary of a reasoner.
+pub(crate) fn summary(handle: u64, r: &Reasoner) -> Json {
+    let st = r.stats();
+    let n = |x: u64| uint(u128::from(x));
+    let u = |x: usize| uint(x as u128);
+    obj([
+        ("index", n(handle)),
+        ("kind", Json::Str("reasoner".into())),
+        ("version", Json::Str(r.version_id().to_string())),
+        ("mode", Json::Str(r.mode().as_str().into())),
+        ("policy", Json::Str(r.policy().as_str().into())),
+        ("profile", Json::Str(r.profile().as_str().into())),
+        ("facts", n(r.fact_count())),
+        ("triples", u(r.triples().len())),
+        ("inferred", u(r.inferred().len())),
+        ("classes", u(r.classes().len())),
+        ("unsatisfiable", u(r.unsatisfiable_classes().len())),
+        ("inconsistencies", u(r.inconsistencies().len())),
+        (
+            "stats",
+            obj([
+                ("reason", st.reason.clone().map_or(Json::Null, Json::Str)),
+                ("version_steps", n(st.version_steps)),
+                ("changed_facts", n(st.changed_facts)),
+                ("inserted_facts", n(st.inserted_facts)),
+                ("deleted_facts", n(st.deleted_facts)),
+                ("overdeleted_facts", n(st.overdeleted_facts)),
+                ("rederived_facts", n(st.rederived_facts)),
+                ("derivations", n(st.derivations)),
+                ("iterations", n(st.iterations)),
+                ("work", n(st.work)),
+                ("copied_blocks", n(st.copied_blocks)),
+            ]),
+        ),
+    ])
+}
+
+fn triples_json(triples: &[(String, String, String)]) -> Json {
+    Json::Arr(triples.iter().map(|(s, p, o)| strs(&[s, p, o])).collect())
+}
+
+fn read_triple(a: &Args, key: &str) -> Result<(String, String, String), ApiError> {
+    let field = a.field(key);
+    match a.req(key)? {
+        Json::Arr(items) if items.len() == 3 => {
+            let mut out = Vec::with_capacity(3);
+            for (i, item) in items.iter().enumerate() {
+                match item {
+                    Json::Str(s) => out.push(s.clone()),
+                    _ => return Err(ApiError::request(format!("{field}[{i}] must be a string"))),
+                }
+            }
+            let mut it = out.into_iter();
+            let (s, p, o) = (it.next(), it.next(), it.next());
+            Ok((
+                s.unwrap_or_default(),
+                p.unwrap_or_default(),
+                o.unwrap_or_default(),
+            ))
+        }
+        _ => Err(ApiError::request(format!(
+            "{field} must be an array of three strings (subject, predicate, object)"
+        ))),
+    }
+}
+
+fn inconsistency_json(i: &Inconsistency) -> Json {
+    obj([
+        ("rule", Json::Str(i.rule.clone())),
+        ("terms", strs(&i.terms)),
+    ])
+}
+
+/// `index_read` on a reasoner: `query` (`"triples"` by default, `"inferred"`, `"classes"`,
+/// `"subsumptions"`, `"equivalent_classes"`, `"unsatisfiable"`, `"inconsistencies"`,
+/// `"contains"` with `triple`, `"is_subclass"` with `sub` and `sup`, `"superclasses"` with
+/// `class`).
+pub(crate) fn read(r: &Reasoner, a: &Args) -> Result<Json, ApiError> {
+    Ok(match a.str_or("query", "triples")? {
+        "triples" => obj([("triples", triples_json(&r.triples()))]),
+        "inferred" => obj([("triples", triples_json(&r.inferred()))]),
+        "classes" => obj([("classes", strs(&r.classes()))]),
+        "subsumptions" => obj([(
+            "subsumptions",
+            Json::Arr(
+                r.subsumptions()
+                    .iter()
+                    .map(|(x, y)| strs(&[x, y]))
+                    .collect(),
+            ),
+        )]),
+        "equivalent_classes" => obj([(
+            "groups",
+            Json::Arr(r.equivalent_classes().iter().map(|g| strs(g)).collect()),
+        )]),
+        "unsatisfiable" => obj([("classes", strs(&r.unsatisfiable_classes()))]),
+        "inconsistencies" => obj([(
+            "inconsistencies",
+            Json::Arr(r.inconsistencies().iter().map(inconsistency_json).collect()),
+        )]),
+        "contains" => {
+            let (s, p, o) = read_triple(a, "triple")?;
+            obj([("contains", Json::Bool(r.contains(&s, &p, &o)))])
+        }
+        "is_subclass" => {
+            let holds = r.is_subclass(a.str("sub")?, a.str("sup")?);
+            obj([("is_subclass", Json::Bool(holds))])
+        }
+        "superclasses" => obj([("classes", strs(&r.superclasses(a.str("class")?)))]),
+        other => {
+            return Err(ApiError::request(format!(
+                "{} must be \"triples\", \"inferred\", \"classes\", \"subsumptions\", \
+                 \"equivalent_classes\", \"unsatisfiable\", \"inconsistencies\", \"contains\", \
+                 \"is_subclass\" or \"superclasses\", not {other:?}",
+                a.field("query")
+            )));
+        }
+    })
+}
+
+fn steps_json(steps: &Explanation) -> Json {
+    Json::Arr(
+        steps
+            .iter()
+            .map(|s| {
+                obj([
+                    ("relation", Json::Str(s.relation.into())),
+                    ("fact", strs(&s.fact)),
+                    ("rule", s.rule.map_or(Json::Null, |r| Json::Str(r.into()))),
+                    ("kind", Json::Str(s.kind.as_str().into())),
+                    (
+                        "premises",
+                        Json::Arr(s.premises.iter().map(|p| uint(*p as u128)).collect()),
+                    ),
+                ])
+            })
+            .collect(),
+    )
+}
+
+/// `explain` on a reasoner: `triple` (an entailed triple), `class` (an unsatisfiable class) or
+/// `inconsistency` (`{rule, terms}`) → the steps of a derivation, or `null`.
+pub(crate) fn explain(r: &Reasoner, a: &Args) -> Result<Json, ApiError> {
+    let found = if a.opt("triple").is_some() {
+        let (s, p, o) = read_triple(a, "triple")?;
+        r.explain(&s, &p, &o)?
+    } else if let Some(c) = a.opt_str("class")? {
+        r.explain_unsatisfiable(c)?
+    } else if let Some(j) = a.opt("inconsistency") {
+        let i = Args::new(j, a.field("inconsistency"))?;
+        let rule = i.str("rule")?.to_owned();
+        let terms = i.strings("terms")?.into_iter().map(str::to_owned).collect();
+        i.finish()?;
+        r.explain_inconsistency(&Inconsistency::new(rule, terms))?
+    } else {
+        return Err(ApiError::request(
+            "request: explain on a reasoner needs triple, class or inconsistency",
+        ));
+    };
+    Ok(found.as_ref().map_or(Json::Null, steps_json))
+}
+
+fn correspondence_json(c: &Correspondence) -> Json {
+    obj([
+        ("source", Json::Str(c.source.clone())),
+        ("target", Json::Str(c.target.clone())),
+        ("relation", Json::Str(c.relation.as_str().into())),
+        ("confidence", float(c.confidence)),
+        ("kind", Json::Str(c.kind.as_str().into())),
+        ("matcher", Json::Str(c.matcher.clone())),
+    ])
+}
+
+fn correspondences_json(cs: &[Correspondence]) -> Json {
+    Json::Arr(cs.iter().map(correspondence_json).collect())
+}
+
+/// A list of correspondences: objects with `source`, `target`, `relation` ("="), `confidence`
+/// (1), `kind` ("class") and `matcher` ("manual").
+fn read_alignment(a: &Args, key: &str) -> Result<Vec<Correspondence>, ApiError> {
+    let field = a.field(key);
+    let Json::Arr(items) = a.req(key)? else {
+        return Err(ApiError::request(format!("{field} must be an array")));
+    };
+    items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| {
+            let c = Args::new(item, format!("{field}[{i}]"))?;
+            let relation = c.str_or("relation", "=")?;
+            let relation = Relation::from_name(relation).ok_or_else(|| {
+                ApiError::request(format!(
+                    "{} must be \"=\", \"<\" or \">\", not {relation:?}",
+                    c.field("relation")
+                ))
+            })?;
+            let kind = c.str_or("kind", "class")?;
+            let kind = EntityKind::from_name(kind).ok_or_else(|| {
+                ApiError::request(format!(
+                    "{} must be \"class\" or \"property\", not {kind:?}",
+                    c.field("kind")
+                ))
+            })?;
+            let out = Correspondence::new(
+                c.str("source")?,
+                c.str("target")?,
+                relation,
+                kind,
+                c.f64_or("confidence", 1.0)?,
+                c.str_or("matcher", "manual")?,
+            );
+            c.finish()?;
+            Ok(out)
+        })
+        .collect()
+}
+
+fn repair_options(a: &Args) -> Result<RepairOptions, ApiError> {
+    let name = a.str_or("method", "auto")?;
+    let method = RepairMethod::from_name(name).ok_or_else(|| {
+        ApiError::request(format!(
+            "{} must be \"auto\", \"greedy\" or \"exact\", not {name:?}",
+            a.field("method")
+        ))
+    })?;
+    let d = RepairOptions::new();
+    Ok(RepairOptions::new()
+        .with_method(method)
+        .with_profile(profile(a)?)
+        .with_exact_limit(a.usize_or("exact_limit", d.exact_limit)?)
+        .with_max_nodes(a.u64_or("max_nodes", d.max_nodes)?))
+}
+
+fn repair_json(r: &Repair) -> Json {
+    let u = |x: usize| uint(x as u128);
+    let indexes = |xs: &[usize]| Json::Arr(xs.iter().map(|&x| u(x)).collect());
+    obj([
+        ("alignment", correspondences_json(&r.alignment)),
+        ("kept", indexes(&r.kept)),
+        (
+            "removed",
+            Json::Arr(
+                r.removed
+                    .iter()
+                    .map(|x| obj([("index", u(x.index)), ("conflicts", indexes(&x.conflicts))]))
+                    .collect(),
+            ),
+        ),
+        (
+            "conflicts",
+            Json::Arr(
+                r.conflicts
+                    .iter()
+                    .map(|c| {
+                        obj([
+                            ("class", Json::Str(c.class.clone())),
+                            ("correspondences", indexes(&c.correspondences)),
+                            ("explanation", steps_json(&c.explanation)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        ("method", Json::Str(r.method.as_str().into())),
+        ("optimal", Json::Bool(r.optimal)),
+        ("loss", float(r.loss as f64 / 1e6)),
+        ("loss_millionths", uint(u128::from(r.loss))),
+        ("unsatisfiable", strs(&r.unsatisfiable)),
+        ("preexisting", strs(&r.preexisting)),
+        ("reason", r.reason.clone().map_or(Json::Null, Json::Str)),
+        ("updates", uint(u128::from(r.updates))),
+    ])
+}
+
+/// The taxonomy view as JSON: `{nodes: [{id, members, ontologies}], edges: [[child, parent]]}`.
+fn taxonomy_json(t: &Snapshot) -> Result<Json, ApiError> {
+    let mut nodes = Vec::new();
+    for id in t.nodes() {
+        let attrs = t.node_attrs(&id)?;
+        let get = |k: &str| attrs.get(k).map_or(Json::Null, value_json);
+        nodes.push(obj([
+            ("id", Json::Str(id.to_string())),
+            ("members", get("members")),
+            ("ontologies", get("ontologies")),
+        ]));
+    }
+    let edges = t
+        .edges()
+        .iter()
+        .map(|(u, v, _)| strs(&[&**u, &**v]))
+        .collect();
+    Ok(obj([
+        ("nodes", Json::Arr(nodes)),
+        ("edges", Json::Arr(edges)),
+    ]))
+}
+
+/// Runs an `ontology_*` operation; `snapshot(key)` and `reasoner(key)` resolve handles.
+pub(crate) fn run(
+    op: &str,
+    a: &Args,
+    snapshot: &dyn Fn(&str) -> Result<Snapshot, ApiError>,
+    reasoner: &dyn Fn(&str) -> Result<Reasoner, ApiError>,
+) -> Result<Output, ApiError> {
+    Ok(match op {
+        "ontology_materialize" => {
+            let r = reasoner("index")?;
+            Output::Snapshot(r.materialize(a.str_or("message", "materialize")?)?)
+        }
+        "ontology_rules" => Output::Value(Json::Arr(
+            rule_table(profile(a)?)
+                .iter()
+                .map(|r| {
+                    obj([
+                        ("name", Json::Str(r.name.into())),
+                        ("table", Json::Str(r.table.as_str().into())),
+                        ("covered", Json::Bool(r.covered)),
+                        ("note", Json::Str(r.note.into())),
+                    ])
+                })
+                .collect(),
+        )),
+        "ontology_align" => {
+            let (x, y) = (snapshot("a")?, snapshot("b")?);
+            let d = AlignOptions::new();
+            let options = AlignOptions::new()
+                .with_threshold(a.f64_or("threshold", d.threshold)?)
+                .with_structural(a.bool_or("structural", d.structural)?)
+                .with_properties(a.bool_or("properties", d.properties)?)
+                .with_subsumptions(a.bool_or("subsumptions", d.subsumptions)?);
+            Output::Value(correspondences_json(&align(&x, &y, &options)?))
+        }
+        "ontology_evaluate" => {
+            let e = evaluate(
+                &read_alignment(a, "found")?,
+                &read_alignment(a, "reference")?,
+            );
+            let u = |x: usize| uint(x as u128);
+            Output::Value(obj([
+                ("precision", float(e.precision)),
+                ("recall", float(e.recall)),
+                ("f1", float(e.f1)),
+                ("true_positives", u(e.true_positives)),
+                ("false_positives", u(e.false_positives)),
+                ("false_negatives", u(e.false_negatives)),
+            ]))
+        }
+        "ontology_repair" => {
+            let (x, y) = (snapshot("a")?, snapshot("b")?);
+            let alignment = read_alignment(a, "alignment")?;
+            Output::Value(repair_json(&repair(
+                &x,
+                &y,
+                &alignment,
+                &repair_options(a)?,
+            )?))
+        }
+        "ontology_integrate" => {
+            let (x, y) = (snapshot("a")?, snapshot("b")?);
+            let alignment = read_alignment(a, "alignment")?;
+            let name = a.str_or("vocabulary", "owl")?;
+            let vocabulary = Vocabulary::from_name(name).ok_or_else(|| {
+                ApiError::request(format!(
+                    "{} must be \"owl\" or \"skos\", not {name:?}",
+                    a.field("vocabulary")
+                ))
+            })?;
+            let options = IntegrateOptions::new()
+                .with_repair(a.bool_or("repair", true)?)
+                .with_repair_options(repair_options(a)?)
+                .with_vocabulary(vocabulary)
+                .with_provenance(a.str_or("provenance", "chronograph.ontology")?)
+                .with_message(a.str_or("message", "integrate")?);
+            let out = integrate(&x, &y, &alignment, &options)?;
+            let r = &out.report;
+            let u = |x: usize| uint(x as u128);
+            let report = obj([
+                ("triples", u(r.triples)),
+                ("classes", u(r.classes)),
+                ("groups", u(r.groups)),
+                ("merged_groups", u(r.merged_groups)),
+                ("taxonomy_edges", u(r.taxonomy_edges)),
+                ("correspondences", u(r.correspondences)),
+                ("removed", u(r.removed)),
+                ("written", u(r.written)),
+                ("already_asserted", u(r.already_asserted)),
+                ("cross_subsumptions", u(r.cross_subsumptions)),
+                ("unsatisfiable", strs(&r.unsatisfiable)),
+                ("inconsistencies", u(r.inconsistencies)),
+            ]);
+            let extra = vec![
+                ("taxonomy".to_string(), taxonomy_json(&out.taxonomy)?),
+                (
+                    "correspondences".to_string(),
+                    correspondences_json(&out.correspondences),
+                ),
+                (
+                    "repair".to_string(),
+                    out.repair.as_ref().map_or(Json::Null, repair_json),
+                ),
+                ("report".to_string(), report),
+            ];
+            Output::SnapshotWith(out.snapshot, extra)
+        }
+        "ontology_generate" => {
+            let d = PairOptions::new();
+            let options = PairOptions::new()
+                .with_classes(a.usize_or("classes", d.classes)?)
+                .with_properties(a.usize_or("properties", d.properties)?)
+                .with_synonyms(a.f64_or("synonyms", d.synonyms)?)
+                .with_label_noise(a.f64_or("label_noise", d.label_noise)?)
+                .with_structure_noise(a.f64_or("structure_noise", d.structure_noise)?)
+                .with_drop(a.f64_or("drop", d.drop)?, a.f64_or("extra", d.extra)?)
+                .with_disjointness(a.f64_or("disjointness", d.disjointness)?);
+            let pair = generate_pair(a.u64_or("seed", 0)?, &options)?;
+            let mut prefixes = Prefixes::new();
+            prefixes.insert("a", chronograph_core::ontology::NAMESPACE_A)?;
+            prefixes.insert("b", chronograph_core::ontology::NAMESPACE_B)?;
+            prefixes.insert("skos", chronograph_core::ontology::SKOS)?;
+            let turtle = |s: &Snapshot| -> Result<Json, ApiError> {
+                Ok(Json::Str(rdf::serialize(s, Format::Turtle, &prefixes)?))
+            };
+            Output::Value(obj([
+                ("a", turtle(&pair.a)?),
+                ("b", turtle(&pair.b)?),
+                ("reference", correspondences_json(&pair.reference)),
+            ]))
+        }
+        other => return Err(ApiError::request(format!("unknown op {other:?}"))),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Session;
+    use crate::json::{Json, parse};
+
+    fn reply(s: &mut Session, request: &str) -> Json {
+        parse(&s.handle(request)).expect("responses are valid JSON")
+    }
+
+    fn ok(s: &mut Session, request: &str) -> Json {
+        let r = reply(s, request);
+        match r.get("ok") {
+            Some(v) => v.clone(),
+            None => panic!("{request} failed: {}", r.to_text()),
+        }
+    }
+
+    fn err(s: &mut Session, request: &str) -> Json {
+        let r = reply(s, request);
+        match r.get("error") {
+            Some(e) => e.clone(),
+            None => panic!("{request} unexpectedly succeeded: {}", r.to_text()),
+        }
+    }
+
+    const DOC: &str = r#"PREFIX : <http://ex/>\nPREFIX owl: <http://www.w3.org/2002/07/owl#>\nPREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>\n:Cat rdfs:subClassOf :Animal ; owl:disjointWith :Dog .\n:CatDog rdfs:subClassOf :Cat, :Dog .\n:tom a :Cat ."#;
+
+    #[test]
+    fn reasoners_build_move_read_explain_and_materialize() {
+        let mut s = Session::new();
+        ok(
+            &mut s,
+            &format!(r#"{{"op":"rdf_parse","data":"{DOC}","format":"turtle"}}"#),
+        );
+        let idx = ok(
+            &mut s,
+            r#"{"op":"index","snapshot":1,"kind":"reasoner","policy":"dynamic"}"#,
+        );
+        assert_eq!(idx.at("kind"), &Json::Str("reasoner".into()));
+        assert_eq!(idx.at("profile"), &Json::Str("owl-rl".into()));
+        assert_eq!(idx.at("unsatisfiable"), &Json::Int(1));
+        let unsat = ok(
+            &mut s,
+            r#"{"op":"index_read","index":2,"query":"unsatisfiable"}"#,
+        );
+        assert_eq!(unsat.to_text(), r#"{"classes":["http://ex/CatDog"]}"#);
+        let sub = ok(
+            &mut s,
+            r#"{"op":"index_read","index":2,"query":"is_subclass","sub":"http://ex/CatDog","sup":"http://ex/Animal"}"#,
+        );
+        assert_eq!(sub.to_text(), r#"{"is_subclass":true}"#);
+        let has = ok(
+            &mut s,
+            r#"{"op":"index_read","index":2,"query":"contains","triple":["http://ex/tom","http://www.w3.org/1999/02/22-rdf-syntax-ns#type","http://ex/Animal"]}"#,
+        );
+        assert_eq!(has.to_text(), r#"{"contains":true}"#);
+        let steps = ok(
+            &mut s,
+            r#"{"op":"explain","index":2,"triple":["http://ex/tom","http://www.w3.org/1999/02/22-rdf-syntax-ns#type","http://ex/Animal"]}"#,
+        );
+        let Json::Arr(steps) = steps else {
+            panic!("steps")
+        };
+        assert_eq!(steps[0].at("rule"), &Json::Str("cax-sco".into()));
+        assert_eq!(steps[0].at("kind"), &Json::Str("inferred".into()));
+        let why = ok(
+            &mut s,
+            r#"{"op":"explain","index":2,"class":"http://ex/CatDog"}"#,
+        );
+        let Json::Arr(why) = why else { panic!("steps") };
+        assert_eq!(why[0].at("relation"), &Json::Str("unsat".into()));
+        let none = ok(
+            &mut s,
+            r#"{"op":"explain","index":2,"class":"http://ex/Cat"}"#,
+        );
+        assert_eq!(none, Json::Null);
+        // A new release moves the index incrementally; materialization makes a child snapshot.
+        ok(
+            &mut s,
+            &format!(
+                r#"{{"op":"rdf_commit","parent":1,"data":"{DOC}\n:kitty a :Cat .","format":"turtle"}}"#
+            ),
+        );
+        let moved = ok(&mut s, r#"{"op":"index_at","index":2,"snapshot":3}"#);
+        assert_eq!(moved.at("mode"), &Json::Str("incremental".into()));
+        let m = ok(
+            &mut s,
+            r#"{"op":"ontology_materialize","index":4,"message":"m"}"#,
+        );
+        assert_eq!(m.at("message"), &Json::Str("m".into()));
+        let rules = ok(&mut s, r#"{"op":"ontology_rules","profile":"rdfs"}"#);
+        let Json::Arr(rules) = rules else {
+            panic!("rules")
+        };
+        assert!(
+            rules
+                .iter()
+                .any(|r| r.at("name") == &Json::Str("rdfs9".into()))
+        );
+        // Errors.
+        let e = err(
+            &mut s,
+            r#"{"op":"index","snapshot":1,"kind":"reasoner","profile":"owl-dl"}"#,
+        );
+        assert_eq!(e.at("name"), &Json::Str("RequestError".into()));
+        let e = err(
+            &mut s,
+            r#"{"op":"index_read","index":2,"query":"everything"}"#,
+        );
+        assert_eq!(e.at("name"), &Json::Str("RequestError".into()));
+        let e = err(&mut s, r#"{"op":"explain","index":2}"#);
+        assert_eq!(e.at("name"), &Json::Str("RequestError".into()));
+        let e = err(&mut s, r#"{"op":"ontology_materialize","index":1}"#);
+        assert_eq!(e.at("name"), &Json::Str("HandleError".into()));
+    }
+
+    #[test]
+    fn alignment_repair_and_integration_through_the_protocol() {
+        let mut s = Session::new();
+        let pair = ok(
+            &mut s,
+            r#"{"op":"ontology_generate","seed":3,"classes":30,"label_noise":0.2}"#,
+        );
+        let (Json::Str(a), Json::Str(b)) = (pair.at("a"), pair.at("b")) else {
+            panic!("documents")
+        };
+        let a = a
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n");
+        let b = b
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n");
+        ok(
+            &mut s,
+            &format!(r#"{{"op":"rdf_parse","data":"{a}","format":"turtle"}}"#),
+        );
+        ok(
+            &mut s,
+            &format!(r#"{{"op":"rdf_parse","data":"{b}","format":"turtle"}}"#),
+        );
+        let found = ok(&mut s, r#"{"op":"ontology_align","a":1,"b":2}"#);
+        let reference = pair.at("reference").to_text();
+        let e = ok(
+            &mut s,
+            &format!(
+                r#"{{"op":"ontology_evaluate","found":{},"reference":{reference}}}"#,
+                found.to_text()
+            ),
+        );
+        let f1 = match e.at("f1") {
+            Json::Float(x) => *x,
+            Json::Int(x) => *x as f64,
+            other => panic!("f1 is a number: {}", other.to_text()),
+        };
+        assert!(f1 >= 0.8, "{}", e.to_text());
+        let alignment = r#"[{"source":"http://ex/X1","target":"http://ex/Z","confidence":0.9},
+            {"source":"http://ex/X2","target":"http://ex/Z","confidence":0.5},
+            {"source":"http://ex/X3","target":"http://ex/Z","confidence":0.5}]"#;
+        ok(
+            &mut s,
+            r#"{"op":"rdf_parse","data":"<http://ex/X1> <http://www.w3.org/2002/07/owl#disjointWith> <http://ex/X2>, <http://ex/X3> .","format":"turtle"}"#,
+        );
+        ok(
+            &mut s,
+            r#"{"op":"rdf_parse","data":"<http://ex/Z> a <http://www.w3.org/2002/07/owl#Class> .","format":"turtle"}"#,
+        );
+        let r = ok(
+            &mut s,
+            &format!(r#"{{"op":"ontology_repair","a":3,"b":4,"alignment":{alignment}}}"#),
+        );
+        assert_eq!(r.at("method"), &Json::Str("exact".into()));
+        assert_eq!(r.at("optimal"), &Json::Bool(true));
+        assert_eq!(r.at("loss_millionths"), &Json::Int(900_000));
+        assert_eq!(
+            r.at("removed").to_text(),
+            r#"[{"index":0,"conflicts":[0,1]}]"#
+        );
+        let integrated = ok(
+            &mut s,
+            &format!(
+                r#"{{"op":"ontology_integrate","a":3,"b":4,"alignment":{alignment},"provenance":"test"}}"#
+            ),
+        );
+        assert_eq!(integrated.at("report").at("removed"), &Json::Int(1));
+        assert_eq!(integrated.at("report").at("written"), &Json::Int(2));
+        let snapshot = integrated.at("snapshot").clone();
+        let ttl = ok(
+            &mut s,
+            &format!(
+                r#"{{"op":"rdf_serialize","snapshot":{}}}"#,
+                snapshot.to_text()
+            ),
+        );
+        let Json::Str(ttl) = ttl.at("data") else {
+            panic!("turtle")
+        };
+        assert!(ttl.contains("attr:provenance \"test\""), "{ttl}");
+        let taxonomy = integrated.at("taxonomy");
+        let Json::Arr(nodes) = taxonomy.at("nodes") else {
+            panic!("nodes")
+        };
+        assert_eq!(nodes.len(), 2);
+        let e = err(
+            &mut s,
+            r#"{"op":"ontology_repair","a":3,"b":4,"alignment":[{"source":"http://ex/X1","target":"http://ex/Z","confidence":2}]}"#,
+        );
+        assert_eq!(e.at("name"), &Json::Str("InvalidValueError".into()));
+        let e = err(
+            &mut s,
+            r#"{"op":"ontology_repair","a":3,"b":4,"alignment":[{"source":"http://ex/X1","target":"http://ex/Z","bogus":1}]}"#,
+        );
+        assert_eq!(e.at("name"), &Json::Str("RequestError".into()));
+        let e = err(&mut s, r#"{"op":"ontology_frobnicate"}"#);
+        assert_eq!(e.at("name"), &Json::Str("RequestError".into()));
+    }
+}
