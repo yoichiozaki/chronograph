@@ -1,10 +1,20 @@
 //! Ontology toolkit: RDFS and OWL 2 RL reasoning over RDF snapshots, ontology alignment,
-//! coherence repair and integration with provenance.
+//! coherence repair and integration with provenance (`docs/ontology.md` has the tutorial, the
+//! rule coverage and the guarantees).
 //!
 //! * [`Reasoner`] materializes the RDFS or OWL 2 RL/RDF entailments of a snapshot that holds
-//!   RDF (see [`crate::rdf`]) with the [Datalog engine](crate::datalog), follows versions
+//!   RDF (see [`crate::rdf`]) with the [Datalog engine](mod@crate::datalog), follows versions
 //!   incrementally with [`Reasoner::at`], explains every entailment, and decides subsumption
-//!   and satisfiability of named classes with a fresh instance per class.
+//!   and satisfiability of named classes with a fresh instance per class. [`rule_table`] lists
+//!   the rules of each [`Profile`] with their coverage.
+//! * [`align`] matches the classes and properties of two ontologies (lexical and structural
+//!   matchers, deterministic one-to-one selection); [`evaluate`] scores an alignment against a
+//!   reference, and [`generate_pair`] makes seeded ontology pairs with reference alignments.
+//! * [`repair`] removes the correspondences that make classes unsatisfiable, greedily or with
+//!   the smallest loss of confidence, and explains every removal.
+//! * [`integrate`] merges two ontologies through an alignment on a branch, with each
+//!   correspondence's confidence, matcher and provenance as edge attributes (RDF 1.2
+//!   annotations when serialized), a taxonomy view and a report.
 //!
 //! ```
 //! use chronograph_core::ontology::{Profile, Reasoner};

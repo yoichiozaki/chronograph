@@ -1,13 +1,4 @@
 //! A seeded generator of ontology pairs with a reference alignment, for evaluating matchers.
-//!
-//! Ontology A is a random taxonomy of named classes with pseudo-word labels (`"Feta Kamido"`
-//! under `"Kamido"`, as head words repeat down real taxonomies), synonyms (`skos:altLabel`),
-//! disjoint siblings and object properties with domains and ranges. Ontology B is a perturbed
-//! copy in another namespace with shuffled opaque IRIs: some classes are dropped and others
-//! added, some labels perturbed (a synonym, a typo, reordered or dropped words, another
-//! spelling style), some `rdfs:label`s written as `skos:prefLabel`, and some subclass links
-//! moved up one level. The reference alignment maps every class and property of A that B
-//! kept to its copy. The same seed and options give the same pair on every platform.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -302,9 +293,18 @@ struct Class {
     synonym: Option<Vec<String>>,
 }
 
-/// Generates two ontologies and their reference alignment (see the [module
-/// documentation](self)). `InvalidArgument` for probabilities outside `[0, 1]` or sizes out of
-/// range.
+/// Generates two ontologies and their reference alignment, for evaluating matchers.
+///
+/// Ontology A is a random taxonomy of named classes with pseudo-word labels (`"Feta Kamido"`
+/// under `"Kamido"`, as head words repeat down real taxonomies), synonyms (`skos:altLabel`),
+/// disjoint siblings and object properties with domains and ranges. Ontology B is a perturbed
+/// copy in another namespace with shuffled opaque IRIs: some classes are dropped and others
+/// added, some labels perturbed (a synonym, a typo, reordered or dropped words, another
+/// spelling style), some `rdfs:label`s written as `skos:prefLabel`, and some subclass links
+/// moved up one level. The reference alignment maps every class and property of A that B
+/// kept to its copy. The same seed and options give the same pair on every platform.
+///
+/// `InvalidArgument` for probabilities outside `[0, 1]` or sizes out of range.
 pub fn generate_pair(seed: u64, options: &PairOptions) -> Result<SyntheticPair> {
     options.check()?;
     let mut rng = Rng::new(seed);

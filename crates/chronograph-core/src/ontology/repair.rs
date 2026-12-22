@@ -1,23 +1,5 @@
 //! Coherence repair: the correspondences to remove so that an alignment leaves no class
-//! unsatisfiable, with the smallest loss of confidence.
-//!
-//! The two ontologies and the alignment's triples are reasoned over together (the class-level
-//! rules of the [`Reasoner`] decide unsatisfiability). A class that the ontologies alone leave
-//! satisfiable but the alignment makes unsatisfiable has a derivation of `unsat` whose asserted
-//! premises include some correspondences: a **conflict**, minimized by dropping its
-//! correspondences one at a time while the class stays unsatisfiable. Every repair must remove
-//! at least one correspondence of every conflict.
-//!
-//! * **Greedy** (in the style of ALCOMO and LogMap): correspondences are added in order of
-//!   decreasing confidence (ties by their order), each kept only if it makes no new class
-//!   unsatisfiable; the result is a maximal coherent subset.
-//! * **Exact**: implicit hitting sets. A minimum-weight hitting set of the conflicts found so far
-//!   (branch and bound, weights are confidences in millionths) is removed and the rest reasoned
-//!   over; new unsatisfiable classes give new conflicts, which that hitting set misses, until
-//!   none is left. The result is a minimum-weight repair: every repair hits every conflict, so
-//!   it weighs at least as much. It runs when the conflicts involve at most `exact_limit`
-//!   correspondences and the search stays within `max_nodes`; otherwise the greedy repair is
-//!   returned with the reason.
+//! unsatisfiable, with the smallest loss of confidence (described at `repair`).
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -429,11 +411,29 @@ pub(crate) fn check_alignment(alignment: &[Correspondence]) -> Result<Vec<Corres
     Ok(sorted)
 }
 
-/// Repairs `alignment` between `a` and `b` (see the [module documentation](self)): the
-/// correspondences to remove so that no class that `a` and `b` together leave satisfiable is
-/// unsatisfiable with the alignment. Correspondences are read as OWL axioms
+/// Repairs `alignment` between `a` and `b`: the correspondences to remove so that no class
+/// that `a` and `b` together leave satisfiable is unsatisfiable with the alignment, with the
+/// smallest loss of confidence. Correspondences are read as OWL axioms
 /// (`owl:equivalentClass`, `rdfs:subClassOf`, their property counterparts); a correspondence
 /// whose axiom the ontologies already assert is never removed.
+///
+/// The two ontologies and the alignment's triples are reasoned over together (the class-level
+/// rules of the [`Reasoner`] decide unsatisfiability). A class that the ontologies alone leave
+/// satisfiable but the alignment makes unsatisfiable has a derivation of `unsat` whose asserted
+/// premises include some correspondences: a **conflict**, minimized by dropping its
+/// correspondences one at a time while the class stays unsatisfiable. Every repair must remove
+/// at least one correspondence of every conflict.
+///
+/// * **Greedy** (in the style of ALCOMO and LogMap): correspondences are added in order of
+///   decreasing confidence (ties by their order), each kept only if it makes no new class
+///   unsatisfiable; the result is a maximal coherent subset.
+/// * **Exact**: implicit hitting sets. A minimum-weight hitting set of the conflicts found so far
+///   (branch and bound, weights are confidences in millionths) is removed and the rest reasoned
+///   over; new unsatisfiable classes give new conflicts, which that hitting set misses, until
+///   none is left. The result is a minimum-weight repair: every repair hits every conflict, so
+///   it weighs at least as much. It runs when the conflicts involve at most `exact_limit`
+///   correspondences and the search stays within `max_nodes`; otherwise [`RepairMethod::Auto`]
+///   returns the greedy repair with the reason.
 ///
 /// `InvalidArgument` for confidences outside `[0, 1]`, IRIs that are not IRIs or two
 /// correspondences with the same axiom; `LimitExceeded` when `method` is `Exact` and the exact
