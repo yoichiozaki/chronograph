@@ -1,0 +1,2054 @@
+//! Datalog: an independent naive evaluator as the oracle for random programs (recursion,
+//! negation, aggregates) along random version histories (insertions, deletions, attribute
+//! changes, branches), checked at every step for fresh evaluations, incremental updates under
+//! both policies, jumps from the root and the validity of explanations; then transitive
+//! closure, same-generation and reachability against other oracles, the RDF view of a
+//! multigraph with an OWL 2 RL-like rule set, errors, limits, policies and sharing.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+
+use chronograph_core::datalog::{Datalog, DatalogOptions, Step, StepKind, Term};
+use chronograph_core::{Error, Graph, Snapshot, UpdateMode, UpdatePolicy, Value, algorithms};
+use proptest::prelude::*;
+use proptest::test_runner::{Config, RngSeed, TestCaseError, TestRunner};
+
+// ---------------------------------------------------------------------------------------------
+// The oracle: programs as data, rendered to text for the engine and evaluated naively here.
+
+#[derive(Clone, Debug, PartialEq)]
+enum A {
+    V(String),
+    C(Term),
+    W,
+}
+
+#[derive(Clone, Debug)]
+enum E {
+    V(String),
+    C(Term),
+    Add(Box<E>, Box<E>),
+    Mul(Box<E>, Box<E>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Op {
+    Eq,
+    Ne,
+    Lt,
+    Ge,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Agg {
+    Count,
+    Sum,
+    Min,
+    Max,
+}
+
+#[derive(Clone, Debug)]
+enum L {
+    Pos(String, Vec<A>),
+    Neg(String, Vec<A>),
+    Cmp(E, Op, E),
+    Agg(String, Agg, Option<E>, Vec<L>),
+}
+
+#[derive(Clone, Debug)]
+struct Clause {
+    head: (String, Vec<A>),
+    body: Vec<L>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Prog {
+    clauses: Vec<Clause>,
+    /// Clause indices per stratum, lowest first.
+    strata: Vec<Vec<usize>>,
+    /// Defined relations and arities.
+    defined: BTreeMap<String, usize>,
+}
+
+fn render_arg(a: &A) -> String {
+    match a {
+        A::V(x) => x.clone(),
+        A::C(t) => t.to_string(),
+        A::W => "_".into(),
+    }
+}
+
+fn render_expr(e: &E) -> String {
+    match e {
+        E::V(x) => x.clone(),
+        E::C(t) => t.to_string(),
+        E::Add(a, b) => format!("({} + {})", render_expr(a), render_expr(b)),
+        E::Mul(a, b) => format!("({} * {})", render_expr(a), render_expr(b)),
+    }
+}
+
+fn render_atom(r: &str, args: &[A]) -> String {
+    if args.is_empty() {
+        return r.to_string();
+    }
+    let args: Vec<String> = args.iter().map(render_arg).collect();
+    format!("{r}({})", args.join(", "))
+}
+
+fn render_lit(l: &L) -> String {
+    match l {
+        L::Pos(r, args) => render_atom(r, args),
+        L::Neg(r, args) => format!("!{}", render_atom(r, args)),
+        L::Cmp(a, op, b) => {
+            let op = match op {
+                Op::Eq => "=",
+                Op::Ne => "!=",
+                Op::Lt => "<",
+                Op::Ge => ">=",
+            };
+            format!("{} {op} {}", render_expr(a), render_expr(b))
+        }
+        L::Agg(var, f, e, body) => {
+            let f = match f {
+                Agg::Count => "count".to_string(),
+                Agg::Sum => format!("sum {}", render_expr(e.as_ref().unwrap())),
+                Agg::Min => format!("min {}", render_expr(e.as_ref().unwrap())),
+                Agg::Max => format!("max {}", render_expr(e.as_ref().unwrap())),
+            };
+            let body: Vec<String> = body.iter().map(render_lit).collect();
+            format!("{var} = {f} : {{ {} }}", body.join(", "))
+        }
+    }
+}
+
+fn render(p: &Prog) -> String {
+    let mut out = String::new();
+    for c in &p.clauses {
+        let head = render_atom(&c.head.0, &c.head.1);
+        if c.body.is_empty() {
+            let _ = writeln!(out, "{head}.");
+        } else {
+            let body: Vec<String> = c.body.iter().map(render_lit).collect();
+            let _ = writeln!(out, "{head} :- {}.", body.join(", "));
+        }
+    }
+    out
+}
+
+type Db = BTreeMap<String, BTreeSet<Vec<Term>>>;
+type Env = BTreeMap<String, Term>;
+
+fn key(r: &str, arity: usize) -> String {
+    format!("{r}/{arity}")
+}
+
+/// The snapshot relations the random programs read, through the public snapshot API.
+fn snapshot_db(s: &Snapshot) -> Db {
+    let mut db = Db::new();
+    let mut add = |r: &str, t: Vec<Term>| {
+        db.entry(key(r, t.len())).or_default().insert(t);
+    };
+    for n in s.nodes() {
+        add("node", vec![Term::from(n.clone())]);
+        let attrs = s.node_attrs(&n).unwrap();
+        for (k, v) in attrs.iter() {
+            add(
+                "attr",
+                vec![
+                    Term::from(n.clone()),
+                    Term::from(k.clone()),
+                    Term::from_value(v).unwrap(),
+                ],
+            );
+        }
+        let mut labels = BTreeSet::new();
+        if let Some(Value::Str(l)) = attrs.get("label") {
+            labels.insert(l.clone());
+        }
+        if let Some(Value::List(items)) = attrs.get("labels") {
+            for item in items.iter() {
+                if let Value::Str(l) = item {
+                    labels.insert(l.clone());
+                }
+            }
+        }
+        for l in labels {
+            add("label", vec![Term::from(n.clone()), Term::from(l)]);
+        }
+    }
+    for (u, v, w) in s.edges() {
+        let mut both = vec![(u.clone(), v.clone())];
+        if !s.is_directed() && u != v {
+            both.push((v.clone(), u.clone()));
+        }
+        for (a, b) in both {
+            add("edge", vec![Term::from(a.clone()), Term::from(b.clone())]);
+            add("edge", vec![Term::from(a), Term::from(b), Term::from(w)]);
+        }
+    }
+    db
+}
+
+fn eval_expr(e: &E, env: &Env) -> Option<Term> {
+    match e {
+        E::V(x) => env.get(x).cloned(),
+        E::C(t) => Some(t.clone()),
+        E::Add(a, b) => match (eval_expr(a, env)?, eval_expr(b, env)?) {
+            (Term::Int(x), Term::Int(y)) => x.checked_add(y).map(Term::Int),
+            _ => None,
+        },
+        E::Mul(a, b) => match (eval_expr(a, env)?, eval_expr(b, env)?) {
+            (Term::Int(x), Term::Int(y)) => x.checked_mul(y).map(Term::Int),
+            _ => None,
+        },
+    }
+}
+
+fn holds(op: Op, a: &Term, b: &Term) -> bool {
+    match op {
+        Op::Eq => a == b,
+        Op::Ne => a != b,
+        _ => {
+            let ord = match (a, b) {
+                (Term::Int(x), Term::Int(y)) => x.cmp(y),
+                (Term::Str(x), Term::Str(y)) => x.as_bytes().cmp(y.as_bytes()),
+                _ => return false,
+            };
+            match op {
+                Op::Lt => ord.is_lt(),
+                _ => ord.is_ge(),
+            }
+        }
+    }
+}
+
+fn matches(args: &[A], t: &[Term], env: &mut Env) -> bool {
+    for (a, v) in args.iter().zip(t) {
+        match a {
+            A::W => {}
+            A::C(c) => {
+                if c != v {
+                    return false;
+                }
+            }
+            A::V(x) => match env.get(x) {
+                Some(bound) if bound != v => return false,
+                Some(_) => {}
+                None => {
+                    env.insert(x.clone(), v.clone());
+                }
+            },
+        }
+    }
+    true
+}
+
+fn tuples<'a>(db: &'a Db, r: &str, arity: usize) -> impl Iterator<Item = &'a Vec<Term>> {
+    db.get(&key(r, arity)).into_iter().flatten()
+}
+
+/// Wildcards of positive atoms become distinct hidden variables, so that matches differing
+/// only there are different assignments (what aggregates count).
+fn name_wildcards(body: &[L], next: &mut usize) -> Vec<L> {
+    body.iter()
+        .map(|l| match l {
+            L::Pos(r, args) => L::Pos(
+                r.clone(),
+                args.iter()
+                    .map(|a| match a {
+                        A::W => {
+                            *next += 1;
+                            A::V(format!("_w{next}"))
+                        }
+                        other => other.clone(),
+                    })
+                    .collect(),
+            ),
+            L::Agg(v, f, e, inner) => L::Agg(v.clone(), *f, e.clone(), name_wildcards(inner, next)),
+            other => other.clone(),
+        })
+        .collect()
+}
+
+fn aggregate(db: &Db, f: Agg, e: &Option<E>, body: &[L], env: &Env) -> Option<Term> {
+    let mut assignments: BTreeSet<Vec<(String, Term)>> = BTreeSet::new();
+    solve(db, body, 0, &mut env.clone(), &mut |m| {
+        assignments.insert(m.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
+    });
+    match f {
+        Agg::Count => Some(Term::Int(assignments.len() as i128)),
+        Agg::Sum => {
+            let mut s: i128 = 0;
+            for a in &assignments {
+                let m: Env = a.iter().cloned().collect();
+                match eval_expr(e.as_ref().unwrap(), &m)? {
+                    Term::Int(x) => s = s.checked_add(x)?,
+                    _ => return None,
+                }
+            }
+            Some(Term::Int(s))
+        }
+        Agg::Min | Agg::Max => {
+            let mut vals = Vec::new();
+            for a in &assignments {
+                let m: Env = a.iter().cloned().collect();
+                vals.push(eval_expr(e.as_ref().unwrap(), &m)?);
+            }
+            if f == Agg::Min {
+                vals.into_iter().min()
+            } else {
+                vals.into_iter().max()
+            }
+        }
+    }
+}
+
+/// Every assignment satisfying `body[i..]` (written order) extending `env`.
+fn solve(db: &Db, body: &[L], i: usize, env: &mut Env, out: &mut dyn FnMut(&Env)) {
+    let Some(lit) = body.get(i) else {
+        out(env);
+        return;
+    };
+    match lit {
+        L::Pos(r, args) => {
+            for t in tuples(db, r, args.len()) {
+                let mut e = env.clone();
+                if matches(args, t, &mut e) {
+                    solve(db, body, i + 1, &mut e, out);
+                }
+            }
+        }
+        L::Neg(r, args) => {
+            let blocked = tuples(db, r, args.len()).any(|t| {
+                let mut e = env.clone();
+                let before = e.len();
+                matches(args, t, &mut e) && e.len() == before
+            });
+            if !blocked {
+                solve(db, body, i + 1, env, out);
+            }
+        }
+        L::Cmp(a, op, b) => {
+            if let (Op::Eq, E::V(x)) = (op, a)
+                && !env.contains_key(x)
+            {
+                if let Some(v) = eval_expr(b, env) {
+                    let mut e = env.clone();
+                    e.insert(x.clone(), v);
+                    solve(db, body, i + 1, &mut e, out);
+                }
+                return;
+            }
+            if let (Some(x), Some(y)) = (eval_expr(a, env), eval_expr(b, env))
+                && holds(*op, &x, &y)
+            {
+                solve(db, body, i + 1, env, out);
+            }
+        }
+        L::Agg(var, f, e, inner) => {
+            if let Some(v) = aggregate(db, *f, e, inner, env) {
+                match env.get(var) {
+                    Some(bound) if *bound != v => {}
+                    Some(_) => solve(db, body, i + 1, env, out),
+                    None => {
+                        let mut en = env.clone();
+                        en.insert(var.clone(), v);
+                        solve(db, body, i + 1, &mut en, out);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn instantiate(args: &[A], env: &Env) -> Vec<Term> {
+    args.iter()
+        .map(|a| match a {
+            A::V(x) => env[x].clone(),
+            A::C(c) => c.clone(),
+            A::W => panic!("wildcard in a head"),
+        })
+        .collect()
+}
+
+/// The least fixpoint, stratum by stratum, by naive iteration.
+fn oracle(p: &Prog, s: &Snapshot) -> Db {
+    let mut db = snapshot_db(s);
+    for (r, arity) in &p.defined {
+        db.entry(key(r, *arity)).or_default();
+    }
+    for stratum in &p.strata {
+        loop {
+            let mut changed = false;
+            for &ci in stratum {
+                let c = &p.clauses[ci];
+                let body = name_wildcards(&c.body, &mut 0);
+                let mut heads = Vec::new();
+                solve(&db, &body, 0, &mut Env::new(), &mut |env| {
+                    heads.push(instantiate(&c.head.1, env));
+                });
+                let set = db.get_mut(&key(&c.head.0, c.head.1.len())).unwrap();
+                for h in heads {
+                    changed |= set.insert(h);
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+    db
+}
+
+// ---------------------------------------------------------------------------------------------
+// Random programs.
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+
+    fn chance(&mut self, percent: u64) -> bool {
+        self.next() % 100 < percent
+    }
+}
+
+fn v(x: &str) -> A {
+    A::V(x.into())
+}
+fn ev(x: &str) -> E {
+    E::V(x.into())
+}
+fn ei(x: i64) -> E {
+    E::C(Term::from(x))
+}
+fn pos(r: &str, args: Vec<A>) -> L {
+    L::Pos(r.into(), args)
+}
+fn rule(head: &str, args: Vec<A>, body: Vec<L>) -> Clause {
+    Clause {
+        head: (head.into(), args),
+        body,
+    }
+}
+
+/// A random stratified program over `node`, `edge/2`, `edge/3`, `attr` and `label`: up to five
+/// defined relations in up to four strata, with linear and non-linear recursion, mutual
+/// recursion, negation and aggregates over lower strata, comparisons, arithmetic and facts.
+fn random_program(seed: u64) -> Prog {
+    let mut rng = Rng(seed | 1);
+    let mut p = Prog::default();
+    // (name, arity, stratum)
+    let mut rels: Vec<(String, usize, usize)> = Vec::new();
+    let strata = 2 + rng.below(3);
+    for s in 0..strata {
+        let members = if rng.chance(25) { 2 } else { 1 };
+        let mut clauses = Vec::new();
+        let first = rels.len();
+        for m in 0..members {
+            let arity = if rng.chance(60) { 2 } else { 1 };
+            rels.push((format!("r{s}{m}"), arity, s));
+            p.defined.insert(format!("r{s}{m}"), arity);
+        }
+        let lower: Vec<(String, usize)> = rels[..first]
+            .iter()
+            .map(|(n, a, _)| (n.clone(), *a))
+            .collect();
+        let mine: Vec<(String, usize)> = rels[first..]
+            .iter()
+            .map(|(n, a, _)| (n.clone(), *a))
+            .collect();
+        let pick = |rng: &mut Rng, from: &[(String, usize)], arity: usize| -> Option<String> {
+            let c: Vec<&String> = from.iter().filter(|r| r.1 == arity).map(|r| &r.0).collect();
+            (!c.is_empty()).then(|| c[rng.below(c.len())].clone())
+        };
+        for (name, arity) in &mine {
+            let rules = 1 + rng.below(3);
+            let mut has_base = false;
+            for k in 0..rules + 1 {
+                // The last clause guarantees a non-recursive base when none was made.
+                if k == rules && has_base {
+                    break;
+                }
+                let base_only = k == rules;
+                let c = if *arity == 2 {
+                    gen2(&mut rng, name, &lower, &mine, base_only, &pick)
+                } else {
+                    gen1(&mut rng, name, &lower, &mine, base_only, &pick)
+                };
+                let recursive = c
+                    .body
+                    .iter()
+                    .any(|l| matches!(l, L::Pos(r, _) if mine.iter().any(|m| m.0 == *r)));
+                has_base |= !recursive;
+                clauses.push(p.clauses.len());
+                p.clauses.push(c);
+            }
+            if rng.chance(20) {
+                let head = if *arity == 2 {
+                    vec![A::C(Term::from("n0")), A::C(Term::from("n1"))]
+                } else {
+                    vec![A::C(Term::from("n2"))]
+                };
+                clauses.push(p.clauses.len());
+                p.clauses.push(rule(name, head, Vec::new()));
+            }
+        }
+        p.strata.push(clauses);
+    }
+    p
+}
+
+type Pick<'a> = dyn Fn(&mut Rng, &[(String, usize)], usize) -> Option<String> + 'a;
+
+fn gen2(
+    rng: &mut Rng,
+    name: &str,
+    lower: &[(String, usize)],
+    mine: &[(String, usize)],
+    base_only: bool,
+    pick: &Pick<'_>,
+) -> Clause {
+    let xy = || vec![v("X"), v("Y")];
+    let choice = if base_only {
+        rng.below(6)
+    } else {
+        rng.below(13)
+    };
+    match choice {
+        0 => rule(name, xy(), vec![pos("edge", xy())]),
+        1 => rule(
+            name,
+            xy(),
+            vec![
+                pos("edge", vec![v("X"), v("Y"), v("W")]),
+                L::Cmp(ev("W"), Op::Ge, ei(2)),
+            ],
+        ),
+        2 => rule(name, xy(), vec![pos("edge", vec![v("Y"), v("X")])]),
+        3 => rule(
+            name,
+            vec![v("X"), v("N")],
+            vec![
+                pos("attr", vec![v("X"), A::C(Term::from("k")), v("V")]),
+                L::Cmp(
+                    ev("N"),
+                    Op::Eq,
+                    E::Add(
+                        Box::new(E::Mul(Box::new(ev("V")), Box::new(ei(2)))),
+                        Box::new(ei(1)),
+                    ),
+                ),
+            ],
+        ),
+        4 => {
+            let agg = rng.below(7);
+            let (f, e, body) = match agg {
+                0 => (Agg::Count, None, vec![pos("edge", vec![v("X"), A::W])]),
+                1 => (
+                    Agg::Sum,
+                    Some(ev("W")),
+                    vec![pos("edge", vec![v("X"), A::W, v("W")])],
+                ),
+                2 => (
+                    Agg::Min,
+                    Some(ev("W")),
+                    vec![pos("edge", vec![A::W, v("X"), v("W")])],
+                ),
+                // Joins and negation inside an aggregate's body.
+                3 => (
+                    Agg::Count,
+                    None,
+                    vec![
+                        pos("edge", vec![v("X"), v("Y")]),
+                        pos("edge", vec![v("Y"), A::W]),
+                    ],
+                ),
+                4 => (
+                    Agg::Sum,
+                    Some(ev("W")),
+                    vec![
+                        pos("edge", vec![v("X"), v("Y"), v("W")]),
+                        L::Neg("label".into(), vec![v("Y"), A::W]),
+                    ],
+                ),
+                5 => match pick(rng, lower, 1) {
+                    Some(r) => (
+                        Agg::Max,
+                        Some(ev("W")),
+                        vec![
+                            pos("edge", vec![v("X"), v("Y"), v("W")]),
+                            pos(&r, vec![v("Y")]),
+                        ],
+                    ),
+                    None => (
+                        Agg::Count,
+                        None,
+                        vec![
+                            pos("edge", vec![v("X"), v("Y")]),
+                            pos("label", vec![v("Y"), A::W]),
+                        ],
+                    ),
+                },
+                _ => match pick(rng, lower, 2) {
+                    Some(r) => (Agg::Max, Some(ev("Z")), vec![pos(&r, vec![v("X"), v("Z")])]),
+                    None => (Agg::Count, None, vec![pos("label", vec![v("X"), A::W])]),
+                },
+            };
+            rule(
+                name,
+                vec![v("X"), v("N")],
+                vec![pos("node", vec![v("X")]), L::Agg("N".into(), f, e, body)],
+            )
+        }
+        5 => match pick(rng, lower, 2) {
+            Some(r) => rule(
+                name,
+                xy(),
+                vec![pos(&r, xy()), L::Neg("edge".into(), vec![v("Y"), v("X")])],
+            ),
+            None => rule(name, xy(), vec![pos("label", xy())]),
+        },
+        6 => match pick(rng, lower, 1) {
+            Some(r) => rule(name, xy(), vec![pos("edge", xy()), L::Neg(r, vec![v("Y")])]),
+            None => rule(
+                name,
+                xy(),
+                vec![pos("edge", xy()), L::Cmp(ev("X"), Op::Lt, ev("Y"))],
+            ),
+        },
+        7 => match pick(rng, lower, 2) {
+            Some(r) => rule(
+                name,
+                xy(),
+                vec![pos("edge", xy()), L::Neg(r, vec![v("X"), A::W])],
+            ),
+            None => rule(
+                name,
+                xy(),
+                vec![pos("edge", xy()), L::Cmp(ev("X"), Op::Ne, ev("Y"))],
+            ),
+        },
+        8 => rule(
+            name,
+            vec![v("X"), v("Z")],
+            vec![pos(name, xy()), pos("edge", vec![v("Y"), v("Z")])],
+        ),
+        9 => rule(
+            name,
+            vec![v("X"), v("Z")],
+            vec![pos(name, xy()), pos(name, vec![v("Y"), v("Z")])],
+        ),
+        10 => rule(
+            name,
+            vec![v("X"), v("Z")],
+            vec![
+                pos("edge", xy()),
+                pos(name, vec![v("Y"), v("Z")]),
+                L::Cmp(ev("X"), Op::Ne, ev("Z")),
+            ],
+        ),
+        11 => {
+            // Same generation through a sibling relation of the stratum, if any.
+            let other = mine
+                .iter()
+                .find(|m| m.0 != name && m.1 == 1)
+                .map(|m| m.0.clone());
+            match other {
+                Some(o) => rule(name, xy(), vec![pos(&o, vec![v("X")]), pos("edge", xy())]),
+                None => rule(
+                    name,
+                    xy(),
+                    vec![
+                        pos("edge", vec![v("A"), v("X")]),
+                        pos(name, vec![v("A"), v("B")]),
+                        pos("edge", vec![v("B"), v("Y")]),
+                    ],
+                ),
+            }
+        }
+        _ => rule(
+            name,
+            xy(),
+            vec![
+                pos("edge", vec![v("P"), v("X")]),
+                pos("edge", vec![v("P"), v("Y")]),
+                L::Cmp(ev("X"), Op::Ne, ev("Y")),
+            ],
+        ),
+    }
+}
+
+fn gen1(
+    rng: &mut Rng,
+    name: &str,
+    lower: &[(String, usize)],
+    mine: &[(String, usize)],
+    base_only: bool,
+    pick: &Pick<'_>,
+) -> Clause {
+    let x = || vec![v("X")];
+    let choice = if base_only {
+        rng.below(6)
+    } else {
+        rng.below(10)
+    };
+    match choice {
+        0 => rule(name, x(), vec![pos("edge", vec![v("X"), A::W])]),
+        1 => rule(
+            name,
+            x(),
+            vec![pos("label", vec![v("X"), A::C(Term::from("A"))])],
+        ),
+        2 => rule(
+            name,
+            x(),
+            vec![
+                pos("attr", vec![v("X"), A::C(Term::from("k")), v("V")]),
+                L::Cmp(ev("V"), Op::Ge, ei(2)),
+            ],
+        ),
+        3 => match pick(rng, lower, 2) {
+            Some(r) => rule(
+                name,
+                x(),
+                vec![pos("node", x()), L::Neg(r, vec![v("X"), A::W])],
+            ),
+            None => rule(
+                name,
+                x(),
+                vec![pos("node", x()), L::Neg("edge".into(), vec![A::W, v("X")])],
+            ),
+        },
+        4 => match pick(rng, lower, 1) {
+            Some(r) => rule(name, x(), vec![pos("node", x()), L::Neg(r, x())]),
+            None => rule(name, x(), vec![pos("edge", vec![A::W, v("X")])]),
+        },
+        5 => rule(
+            name,
+            x(),
+            vec![
+                pos("node", x()),
+                L::Agg(
+                    "N".into(),
+                    Agg::Count,
+                    None,
+                    match pick(rng, lower, 1) {
+                        Some(r) => vec![pos("edge", vec![v("Y"), v("X")]), L::Neg(r, vec![v("Y")])],
+                        None => vec![pos("edge", vec![A::W, v("X")])],
+                    },
+                ),
+                L::Cmp(ev("N"), Op::Ge, ei(2)),
+            ],
+        ),
+        6 => rule(
+            name,
+            x(),
+            vec![pos(name, vec![v("Y")]), pos("edge", vec![v("Y"), v("X")])],
+        ),
+        7 => {
+            let other = mine.iter().find(|m| m.0 != name).cloned();
+            match other {
+                Some((o, 1)) => rule(
+                    name,
+                    x(),
+                    vec![pos(&o, vec![v("Y")]), pos("edge", vec![v("X"), v("Y")])],
+                ),
+                Some((o, _)) => rule(name, x(), vec![pos(&o, vec![v("X"), A::W])]),
+                None => rule(
+                    name,
+                    x(),
+                    vec![pos(name, vec![v("Y")]), pos("edge", vec![v("X"), v("Y")])],
+                ),
+            }
+        }
+        8 => match pick(rng, lower, 2) {
+            Some(r) => rule(
+                name,
+                x(),
+                vec![
+                    pos(&r, vec![v("X"), v("N")]),
+                    L::Cmp(ev("N"), Op::Ge, ei(3)),
+                ],
+            ),
+            None => rule(name, x(), vec![pos("node", x())]),
+        },
+        _ => rule(
+            name,
+            x(),
+            vec![
+                pos(name, vec![v("Y")]),
+                pos("edge", vec![v("Y"), v("X"), v("W")]),
+                L::Cmp(ev("W"), Op::Lt, ei(4)),
+            ],
+        ),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Checks.
+
+fn relations(d: &Datalog, p: &Prog) -> BTreeMap<String, Vec<Vec<Term>>> {
+    p.defined
+        .keys()
+        .map(|r| (r.clone(), d.relation(r).unwrap()))
+        .collect()
+}
+
+fn expected(db: &Db, p: &Prog) -> BTreeMap<String, Vec<Vec<Term>>> {
+    p.defined
+        .iter()
+        .map(|(r, a)| (r.clone(), db[&key(r, *a)].iter().cloned().collect()))
+        .collect()
+}
+
+/// Every step is a fact that holds; every rule step is an instance of its clause whose
+/// premises are the facts of the body's positive atoms, whose negated atoms are absent and
+/// whose comparisons and aggregates hold; the premises form an acyclic graph.
+fn check_explanation(p: &Prog, db: &Db, steps: &[Step]) -> Result<(), String> {
+    let snapshot_rels = ["node", "edge", "attr", "label"];
+    for (i, st) in steps.iter().enumerate() {
+        let k = key(&st.relation, st.tuple.len());
+        if !db.get(&k).is_some_and(|s| s.contains(&st.tuple)) {
+            return Err(format!("step {i} ({k} {:?}) does not hold", st.tuple));
+        }
+        match &st.kind {
+            StepKind::Snapshot => {
+                if !snapshot_rels.contains(&&*st.relation) {
+                    return Err(format!(
+                        "step {i}: {} is not a snapshot relation",
+                        st.relation
+                    ));
+                }
+            }
+            StepKind::Fact { clause } => {
+                let c = &p.clauses[*clause];
+                if !c.body.is_empty() || instantiate(&c.head.1, &Env::new()) != st.tuple {
+                    return Err(format!("step {i}: clause {clause} is not this fact"));
+                }
+            }
+            StepKind::Rule {
+                clause,
+                bindings,
+                premises,
+            } => {
+                let c = &p.clauses[*clause];
+                let env: Env = bindings
+                    .iter()
+                    .map(|(n, t)| (n.to_string(), t.clone()))
+                    .collect();
+                if c.head.0 != *st.relation || instantiate(&c.head.1, &env) != st.tuple {
+                    return Err(format!(
+                        "step {i}: the head of clause {clause} is not the fact"
+                    ));
+                }
+                let mut k = 0;
+                for lit in &c.body {
+                    match lit {
+                        L::Pos(r, args) => {
+                            let Some(&pi) = premises.get(k) else {
+                                return Err(format!("step {i}: missing premise"));
+                            };
+                            k += 1;
+                            let prem = &steps[pi];
+                            let mut e = env.clone();
+                            if prem.relation.as_ref() != r
+                                || prem.tuple.len() != args.len()
+                                || !matches(args, &prem.tuple, &mut e)
+                                || e.len() != env.len()
+                            {
+                                return Err(format!("step {i}: premise {pi} is not {r}{args:?}"));
+                            }
+                        }
+                        L::Neg(r, args) => {
+                            let present = tuples(db, r, args.len()).any(|t| {
+                                let mut e = env.clone();
+                                matches(args, t, &mut e) && e.len() == env.len()
+                            });
+                            if present {
+                                return Err(format!("step {i}: negated {r} holds"));
+                            }
+                        }
+                        L::Cmp(a, op, b) => {
+                            let ok = match (eval_expr(a, &env), eval_expr(b, &env)) {
+                                (Some(x), Some(y)) => holds(*op, &x, &y),
+                                _ => false,
+                            };
+                            if !ok {
+                                return Err(format!("step {i}: a comparison fails"));
+                            }
+                        }
+                        L::Agg(var, f, e, inner) => {
+                            let inner = name_wildcards(inner, &mut 0);
+                            if aggregate(db, *f, e, &inner, &env).as_ref() != env.get(var) {
+                                return Err(format!("step {i}: aggregate {var} is wrong"));
+                            }
+                        }
+                    }
+                }
+                if k != premises.len() {
+                    return Err(format!("step {i}: extra premises"));
+                }
+            }
+            other => return Err(format!("unexpected step kind {other:?}")),
+        }
+    }
+    // Acyclic: a depth-first search over premise edges finds no back edge.
+    let mut state = vec![0u8; steps.len()];
+    for root in 0..steps.len() {
+        if state[root] != 0 {
+            continue;
+        }
+        let mut stack = vec![(root, 0usize)];
+        state[root] = 1;
+        while let Some(&mut (n, ref mut next)) = stack.last_mut() {
+            let prem = match &steps[n].kind {
+                StepKind::Rule { premises, .. } => premises.clone(),
+                _ => Vec::new(),
+            };
+            if *next < prem.len() {
+                let m = prem[*next];
+                *next += 1;
+                match state[m] {
+                    0 => {
+                        state[m] = 1;
+                        stack.push((m, 0));
+                    }
+                    1 => return Err(format!("the derivation is cyclic through step {m}")),
+                    _ => {}
+                }
+            } else {
+                state[n] = 2;
+                stack.pop();
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_explanations(d: &Datalog, p: &Prog, db: &Db, rng: &mut Rng) -> Result<(), String> {
+    for r in p.defined.keys() {
+        let facts = d.relation(r).unwrap();
+        if facts.is_empty() {
+            continue;
+        }
+        for _ in 0..2 {
+            let f = &facts[rng.below(facts.len())];
+            let steps = d
+                .explain(r, f)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("no explanation for {r}{f:?}"))?;
+            if steps[0].relation.as_ref() != r || steps[0].tuple != *f {
+                return Err("the first step is not the fact".into());
+            }
+            check_explanation(p, db, &steps).map_err(|e| format!("{r}{f:?}: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Random version histories.
+
+#[derive(Clone, Debug)]
+enum Edit {
+    AddNode(u8),
+    RemoveNode(u8),
+    AddEdge(u8, u8, u8),
+    RemoveEdge(u8, u8),
+    SetWeight(u8, u8, u8),
+    SetAttr(u8, i8),
+    RemoveAttr(u8),
+    SetLabel(u8, u8),
+    Commit,
+    Branch(u8),
+}
+
+fn edit() -> impl Strategy<Value = Edit> {
+    prop_oneof![
+        1 => (0u8..8).prop_map(Edit::AddNode),
+        1 => (0u8..8).prop_map(Edit::RemoveNode),
+        4 => (0u8..8, 0u8..8, 1u8..6).prop_map(|(a, b, w)| Edit::AddEdge(a, b, w)),
+        3 => (0u8..8, 0u8..8).prop_map(|(a, b)| Edit::RemoveEdge(a, b)),
+        1 => (0u8..8, 0u8..8, 1u8..6).prop_map(|(a, b, w)| Edit::SetWeight(a, b, w)),
+        1 => (0u8..8, -2i8..5).prop_map(|(a, k)| Edit::SetAttr(a, k)),
+        1 => (0u8..8).prop_map(Edit::RemoveAttr),
+        1 => (0u8..8, 0u8..3).prop_map(|(a, l)| Edit::SetLabel(a, l)),
+        3 => Just(Edit::Commit),
+        1 => (0u8..32).prop_map(Edit::Branch),
+    ]
+}
+
+fn node(i: u8) -> String {
+    format!("n{i}")
+}
+
+fn apply(g: &mut Graph, e: &Edit) {
+    let _ = match e {
+        Edit::AddNode(a) => g.add_node(&node(*a)),
+        Edit::RemoveNode(a) => g.remove_node(&node(*a)),
+        Edit::AddEdge(a, b, w) => g.add_edge(&node(*a), &node(*b), u64::from(*w)),
+        Edit::RemoveEdge(a, b) => g.remove_edge(&node(*a), &node(*b)),
+        Edit::SetWeight(a, b, w) => g.set_weight(&node(*a), &node(*b), u64::from(*w)),
+        Edit::SetAttr(a, k) => g.set_node_attr(&node(*a), "k", i64::from(*k)),
+        Edit::RemoveAttr(a) => g.remove_node_attr(&node(*a), "k"),
+        Edit::SetLabel(a, l) => {
+            let labels = ["A", "B", "C"];
+            if *l == 2 {
+                g.set_node_attr(
+                    &node(*a),
+                    "labels",
+                    Value::List(vec![Value::from("A"), Value::from("C")].into()),
+                )
+            } else {
+                g.set_node_attr(&node(*a), "label", labels[*l as usize])
+            }
+        }
+        Edit::Commit | Edit::Branch(_) => Ok(()),
+    };
+}
+
+#[derive(Default)]
+struct Tally {
+    histories: u64,
+    versions: u64,
+    dynamic_incremental: u64,
+    dynamic_rebuilds: u64,
+    conservative_incremental: u64,
+    conservative_rebuilds: u64,
+    overdeleted: u64,
+    rederived: u64,
+    explanations: u64,
+}
+
+thread_local! {
+    static TALLY: std::cell::RefCell<Tally> = std::cell::RefCell::new(Tally::default());
+}
+
+fn run_history(seed: u64, directed: bool, edits: &[Edit]) -> Result<(), String> {
+    let p = random_program(seed);
+    let text = render(&p);
+    let mut rng = Rng(seed.rotate_left(17) | 1);
+    let mut g = if directed {
+        Graph::directed()
+    } else {
+        Graph::undirected()
+    };
+    for i in 0..5 {
+        g.add_node(&node(i)).unwrap();
+    }
+    for i in 0..5u8 {
+        let _ = g.add_edge(&node(i), &node((i + 1) % 5), u64::from(i % 3 + 1));
+    }
+    g.set_node_attr("n0", "label", "A").unwrap();
+    g.set_node_attr("n1", "k", 3).unwrap();
+    let root = g.commit("root");
+    let options = |policy| DatalogOptions::new().with_policy(policy);
+    let ctx = |what: &str| format!("{what}\nprogram:\n{text}");
+    let build = |s: &Snapshot, policy| {
+        Datalog::build_with(s, &text, options(policy)).map_err(|e| ctx(&e.to_string()))
+    };
+    let root_dynamic = build(&root, UpdatePolicy::Dynamic)?;
+    // (snapshot, dynamic chain, conservative chain)
+    let mut versions = vec![(
+        root.clone(),
+        root_dynamic.clone(),
+        build(&root, UpdatePolicy::Conservative)?,
+    )];
+    let check = |s: &Snapshot, d: &Datalog, label: &str| -> Result<Db, String> {
+        let db = oracle(&p, s);
+        let want = expected(&db, &p);
+        let got = relations(d, &p);
+        if got != want {
+            return Err(ctx(&format!(
+                "{label}: relations differ from the oracle\nexpected {want:?}\nactual   {got:?}"
+            )));
+        }
+        Ok(db)
+    };
+    check(&root, &root_dynamic, "root build")?;
+    let mut current = 0;
+    let mut ws = root.branch();
+    let mut edits_left = edits.to_vec();
+    edits_left.push(Edit::Commit);
+    for e in &edits_left {
+        match e {
+            Edit::Branch(k) => {
+                current = *k as usize % versions.len();
+                ws = versions[current].0.branch();
+            }
+            Edit::Commit => {
+                let s = ws.commit("step");
+                let fresh = build(&s, UpdatePolicy::Dynamic)?;
+                let db = check(&s, &fresh, "fresh evaluation")?;
+                let (_, pd, pc) = &versions[current];
+                let d = pd.at(&s).map_err(|e| ctx(&e.to_string()))?;
+                let c = pc.at(&s).map_err(|e| ctx(&e.to_string()))?;
+                let jump = root_dynamic.at(&s).map_err(|e| ctx(&e.to_string()))?;
+                for (label, idx) in [
+                    ("dynamic update", &d),
+                    ("conservative update", &c),
+                    ("jump from the root", &jump),
+                ] {
+                    check(&s, idx, label)?;
+                    if idx.mode() == UpdateMode::Rebuild && idx.stats().reason.is_none() {
+                        return Err(ctx(&format!("{label}: a rebuild without a reason")));
+                    }
+                }
+                check_explanations(&d, &p, &db, &mut rng).map_err(|e| ctx(&e))?;
+                check_explanations(&fresh, &p, &db, &mut rng).map_err(|e| ctx(&e))?;
+                TALLY.with(|t| {
+                    let mut t = t.borrow_mut();
+                    t.versions += 1;
+                    t.explanations += 4;
+                    match d.mode() {
+                        UpdateMode::Incremental => t.dynamic_incremental += 1,
+                        _ => t.dynamic_rebuilds += 1,
+                    }
+                    match c.mode() {
+                        UpdateMode::Incremental => t.conservative_incremental += 1,
+                        _ => t.conservative_rebuilds += 1,
+                    }
+                    t.overdeleted += d.stats().overdeleted_facts;
+                    t.rederived += d.stats().rederived_facts;
+                });
+                versions.push((s.clone(), d, c));
+                current = versions.len() - 1;
+                ws = s.branch();
+            }
+            other => apply(&mut ws, other),
+        }
+    }
+    TALLY.with(|t| t.borrow_mut().histories += 1);
+    Ok(())
+}
+
+fn campaign(name: &str, directed: bool, default_seed: u64) {
+    let cases = std::env::var("CHRONOGRAPH_DATALOG_CASES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(40);
+    let seed = std::env::var("CHRONOGRAPH_PROPTEST_SEED")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default_seed);
+    let mut runner = TestRunner::new(Config {
+        cases,
+        rng_seed: RngSeed::Fixed(seed),
+        failure_persistence: None,
+        max_shrink_iters: 2048,
+        ..Config::default()
+    });
+    let strategy = (any::<u64>(), prop::collection::vec(edit(), 8..48));
+    let result = runner.run(&strategy, |(program_seed, edits)| {
+        run_history(program_seed, directed, &edits).map_err(TestCaseError::fail)
+    });
+    TALLY.with(|t| {
+        let t = t.borrow();
+        eprintln!(
+            "[datalog campaign] {name}: seed={seed} histories={} versions={} \
+             dynamic_incremental={} dynamic_rebuilds={} conservative_incremental={} \
+             conservative_rebuilds={} overdeleted={} rederived={} explanations={}",
+            t.histories,
+            t.versions,
+            t.dynamic_incremental,
+            t.dynamic_rebuilds,
+            t.conservative_incremental,
+            t.conservative_rebuilds,
+            t.overdeleted,
+            t.rederived,
+            t.explanations
+        );
+    });
+    if let Err(e) = result {
+        panic!("{name} failed (seed {seed}): {e}");
+    }
+}
+
+#[test]
+fn random_programs_on_directed_histories() {
+    campaign("random_programs_on_directed_histories", true, 0x0DA7_A106);
+}
+
+#[test]
+fn random_programs_on_undirected_histories() {
+    campaign(
+        "random_programs_on_undirected_histories",
+        false,
+        0x05EE_D260,
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Other oracles and deterministic checks.
+
+fn dynamic(s: &Snapshot, program: &str) -> Datalog {
+    Datalog::build_with(
+        s,
+        program,
+        DatalogOptions::new().with_policy(UpdatePolicy::Dynamic),
+    )
+    .unwrap()
+}
+
+fn strs(t: &[Term]) -> Vec<String> {
+    t.iter()
+        .map(|x| x.as_str().expect("string").to_string())
+        .collect()
+}
+
+fn pairs(d: &Datalog, r: &str) -> BTreeSet<(String, String)> {
+    d.relation(r)
+        .unwrap()
+        .iter()
+        .map(|t| {
+            let s = strs(t);
+            (s[0].clone(), s[1].clone())
+        })
+        .collect()
+}
+
+fn random_graph(seed: u64, directed: bool, n: usize, m: usize, dag: bool) -> Graph {
+    let mut rng = Rng(seed | 1);
+    let mut g = if directed {
+        Graph::directed()
+    } else {
+        Graph::undirected()
+    };
+    for i in 0..n {
+        g.add_node(&format!("v{i:02}")).unwrap();
+    }
+    for _ in 0..m {
+        let (mut a, mut b) = (rng.below(n), rng.below(n));
+        if dag {
+            if a == b {
+                continue;
+            }
+            if a > b {
+                std::mem::swap(&mut a, &mut b);
+            }
+        }
+        let _ = g.add_edge(
+            &format!("v{a:02}"),
+            &format!("v{b:02}"),
+            1 + rng.below(5) as u64,
+        );
+    }
+    g
+}
+
+const TC: &str = "tc(X, Y) :- edge(X, Y).\ntc(X, Z) :- tc(X, Y), edge(Y, Z).";
+
+fn library_closure(s: &Snapshot) -> BTreeSet<(String, String)> {
+    algorithms::transitive_closure(s, Some(false))
+        .unwrap()
+        .edges()
+        .iter()
+        .map(|(u, v, _)| (u.to_string(), v.to_string()))
+        .collect()
+}
+
+/// Random batches of insertions and deletions applied to `g`.
+fn mutate(g: &mut Graph, rng: &mut Rng, n: usize, edits: usize) {
+    for _ in 0..edits {
+        let (a, b) = (
+            format!("v{:02}", rng.below(n)),
+            format!("v{:02}", rng.below(n)),
+        );
+        if rng.chance(50) {
+            let _ = g.add_edge(&a, &b, 1);
+        } else {
+            let _ = g.remove_edge(&a, &b);
+        }
+    }
+}
+
+#[test]
+fn transitive_closure_matches_the_library_along_histories() {
+    for seed in 1..=6u64 {
+        let mut g = random_graph(seed, true, 40, 70, false);
+        let base = g.commit("base");
+        let mut idx = dynamic(&base, TC);
+        let mut rng = Rng(seed * 7919);
+        assert_eq!(pairs(&idx, "tc"), library_closure(&base));
+        for step in 0..8 {
+            mutate(&mut g, &mut rng, 40, 1 + step % 4);
+            let s = g.commit("step");
+            idx = idx.at(&s).unwrap();
+            let fresh = dynamic(&s, TC);
+            assert_eq!(
+                pairs(&idx, "tc"),
+                library_closure(&s),
+                "seed {seed} step {step}"
+            );
+            assert_eq!(idx.relation("tc").unwrap(), fresh.relation("tc").unwrap());
+        }
+    }
+}
+
+/// Pairs of nodes at the ends of two walks of equal length from a common node whose first
+/// steps differ: the same-generation relation, by enumeration on a DAG.
+fn brute_same_generation(s: &Snapshot) -> BTreeSet<(String, String)> {
+    let n = s.node_count();
+    let out = |x: &str| -> Vec<String> {
+        s.neighbors(x)
+            .unwrap()
+            .into_iter()
+            .map(|(y, _)| y.to_string())
+            .collect()
+    };
+    let mut result = BTreeSet::new();
+    for p in s.nodes() {
+        let kids = out(&p);
+        for c1 in &kids {
+            for c2 in &kids {
+                if c1 == c2 {
+                    continue;
+                }
+                let (mut l1, mut l2) = (BTreeSet::from([c1.clone()]), BTreeSet::from([c2.clone()]));
+                for _ in 0..n {
+                    for x in &l1 {
+                        for y in &l2 {
+                            result.insert((x.clone(), y.clone()));
+                        }
+                    }
+                    l1 = l1.iter().flat_map(|x| out(x)).collect();
+                    l2 = l2.iter().flat_map(|x| out(x)).collect();
+                    if l1.is_empty() || l2.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    result
+}
+
+const SG: &str = "sg(X, Y) :- edge(P, X), edge(P, Y), X != Y.\n\
+                  sg(X, Y) :- edge(A, X), sg(A, B), edge(B, Y).";
+
+#[test]
+fn same_generation_matches_brute_force_along_histories() {
+    for seed in 1..=5u64 {
+        let mut g = random_graph(seed, true, 24, 40, true);
+        let base = g.commit("base");
+        let mut idx = dynamic(&base, SG);
+        assert_eq!(pairs(&idx, "sg"), brute_same_generation(&base));
+        let mut rng = Rng(seed * 104729);
+        for step in 0..6 {
+            for _ in 0..3 {
+                let (mut a, mut b) = (rng.below(24), rng.below(24));
+                if a > b {
+                    std::mem::swap(&mut a, &mut b);
+                }
+                let (a, b) = (format!("v{a:02}"), format!("v{b:02}"));
+                if a != b && rng.chance(50) {
+                    let _ = g.add_edge(&a, &b, 1);
+                } else {
+                    let _ = g.remove_edge(&a, &b);
+                }
+            }
+            let s = g.commit("step");
+            idx = idx.at(&s).unwrap();
+            assert_eq!(
+                pairs(&idx, "sg"),
+                brute_same_generation(&s),
+                "seed {seed} step {step}"
+            );
+        }
+    }
+}
+
+#[test]
+fn reachability_matches_breadth_first_search() {
+    let program = "reach(X) :- start(X).\nreach(Y) :- reach(X), edge(X, Y).\nstart(\"v00\").";
+    for directed in [true, false] {
+        for seed in 1..=4u64 {
+            let mut g = random_graph(seed, directed, 30, 35, false);
+            let base = g.commit("base");
+            let mut idx = dynamic(&base, program);
+            let mut rng = Rng(seed * 31);
+            for step in 0..10 {
+                let s = if step == 0 {
+                    base.clone()
+                } else {
+                    mutate(&mut g, &mut rng, 30, 3);
+                    let s = g.commit("step");
+                    idx = idx.at(&s).unwrap();
+                    s
+                };
+                let want: BTreeSet<String> = chronograph_core::bfs(&s, "v00")
+                    .unwrap()
+                    .iter()
+                    .map(|x| x.to_string())
+                    .collect();
+                let got: BTreeSet<String> = idx
+                    .relation("reach")
+                    .unwrap()
+                    .iter()
+                    .map(|t| strs(t)[0].clone())
+                    .collect();
+                assert_eq!(got, want, "directed {directed} seed {seed} step {step}");
+            }
+        }
+    }
+}
+
+const RDFS: &str = "http://www.w3.org/2000/01/rdf-schema#";
+const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+const OWL: &str = "http://www.w3.org/2002/07/owl#";
+
+/// A small OWL 2 RL rule set (scm-sco, cax-sco, prp-trp, eq-sym, eq-trans, a list rule over
+/// rdf:first / rdf:rest and an inequality) over the RDF view of a multigraph.
+const OWL_RL: &str = r#"
+@prefix ex: <http://example.org/> .
+t(S, P, O) :- triple(S, P, O).
+t(C1, rdfs:subClassOf, C3) :- t(C1, rdfs:subClassOf, C2), t(C2, rdfs:subClassOf, C3).
+t(X, rdf:type, C2) :- t(X, rdf:type, C1), t(C1, rdfs:subClassOf, C2).
+t(X, P, Z) :- t(P, rdf:type, owl:TransitiveProperty), t(X, P, Y), t(Y, P, Z).
+t(Y, owl:sameAs, X) :- t(X, owl:sameAs, Y).
+t(X, owl:sameAs, Z) :- t(X, owl:sameAs, Y), t(Y, owl:sameAs, Z).
+member(L, X) :- t(L, rdf:first, X).
+member(L, X) :- t(L, rdf:rest, R), member(R, X).
+t(C, rdfs:subClassOf, D) :- t(C, owl:intersectionOf, L), member(L, D).
+clash(X, Y) :- t(X, owl:sameAs, Y), t(X, owl:differentFrom, Y), X != Y.
+"#;
+
+fn iri(local: &str) -> String {
+    if let Some(l) = local.strip_prefix("rdfs:") {
+        format!("{RDFS}{l}")
+    } else if let Some(l) = local.strip_prefix("rdf:") {
+        format!("{RDF}{l}")
+    } else if let Some(l) = local.strip_prefix("owl:") {
+        format!("{OWL}{l}")
+    } else if local.starts_with("_:") {
+        local.to_string()
+    } else {
+        format!("http://example.org/{local}")
+    }
+}
+
+fn add_triple(g: &mut Graph, s: &str, p: &str, o: &str) {
+    let (s, p, o) = (iri(s), iri(p), iri(o));
+    for n in [&s, &o] {
+        if !g.has_node(n) {
+            g.add_node(n).unwrap();
+        }
+    }
+    g.add_parallel_edge(&s, &o, Some(&p), 1, Vec::<(&str, Value)>::new())
+        .unwrap();
+}
+
+fn has_triple(d: &Datalog, s: &str, p: &str, o: &str) -> bool {
+    d.contains("t", &[iri(s).into(), iri(p).into(), iri(o).into()])
+        .unwrap()
+}
+
+#[test]
+fn an_owl_rl_rule_set_runs_on_the_rdf_view_of_a_multigraph() {
+    let mut g = Graph::new_multi(true);
+    add_triple(&mut g, "Cat", "rdfs:subClassOf", "Mammal");
+    add_triple(&mut g, "Mammal", "rdfs:subClassOf", "Animal");
+    add_triple(&mut g, "tom", "rdf:type", "Cat");
+    add_triple(&mut g, "partOf", "rdf:type", "owl:TransitiveProperty");
+    add_triple(&mut g, "a", "partOf", "b");
+    add_triple(&mut g, "b", "partOf", "c");
+    add_triple(&mut g, "x", "owl:sameAs", "y");
+    add_triple(&mut g, "y", "owl:sameAs", "z");
+    add_triple(&mut g, "Pet", "owl:intersectionOf", "_:l1");
+    add_triple(&mut g, "_:l1", "rdf:first", "Animal");
+    add_triple(&mut g, "_:l1", "rdf:rest", "_:l2");
+    add_triple(&mut g, "_:l2", "rdf:first", "Owned");
+    add_triple(&mut g, "_:l2", "rdf:rest", "rdf:nil");
+    add_triple(&mut g, "x", "owl:differentFrom", "z");
+    // The same subject and object with two predicates: two parallel edges.
+    add_triple(&mut g, "tom", "likes", "Cat");
+    let v1 = g.commit("ontology");
+    let d = dynamic(&v1, OWL_RL);
+    assert!(has_triple(&d, "Cat", "rdfs:subClassOf", "Animal"));
+    assert!(has_triple(&d, "tom", "rdf:type", "Animal"));
+    assert!(has_triple(&d, "a", "partOf", "c"));
+    assert!(has_triple(&d, "z", "owl:sameAs", "x"));
+    assert!(has_triple(&d, "x", "owl:sameAs", "x"));
+    assert!(has_triple(&d, "Pet", "rdfs:subClassOf", "Owned"));
+    assert!(has_triple(&d, "Pet", "rdfs:subClassOf", "Animal"));
+    assert!(
+        d.contains("clash", &[iri("x").into(), iri("z").into()])
+            .unwrap()
+    );
+    assert!(!has_triple(&d, "Animal", "rdfs:subClassOf", "Cat"));
+    // Explanations end in triples of the snapshot.
+    let steps = d
+        .explain(
+            "t",
+            &[
+                iri("tom").into(),
+                iri("rdf:type").into(),
+                iri("Animal").into(),
+            ],
+        )
+        .unwrap()
+        .unwrap();
+    assert!(steps.iter().any(|s| s.relation.as_ref() == "triple"));
+    // Remove a subClassOf triple: the inferences through it disappear, the others stay.
+    let mut g2 = v1.branch();
+    g2.remove_parallel_edge(&iri("Mammal"), &iri("Animal"), &iri("rdfs:subClassOf"))
+        .unwrap();
+    add_triple(&mut g2, "c", "partOf", "d");
+    let v2 = g2.commit("edit");
+    let d2 = d.at(&v2).unwrap();
+    assert_eq!(d2.mode(), UpdateMode::Incremental);
+    assert!(!has_triple(&d2, "tom", "rdf:type", "Animal"));
+    assert!(has_triple(&d2, "tom", "rdf:type", "Mammal"));
+    assert!(has_triple(&d2, "a", "partOf", "d"));
+    assert!(has_triple(&d2, "Pet", "rdfs:subClassOf", "Animal"));
+    assert_eq!(
+        d2.relation("t").unwrap(),
+        dynamic(&v2, OWL_RL).relation("t").unwrap()
+    );
+    // The parent version is unchanged.
+    assert!(has_triple(&d, "tom", "rdf:type", "Animal"));
+}
+
+#[test]
+fn snapshot_relations_follow_the_documented_mapping() {
+    let mut g = Graph::undirected();
+    g.add_nodes(["a", "b", "c"]).unwrap();
+    g.add_edge("a", "b", 5).unwrap();
+    g.add_edge("c", "c", 2).unwrap();
+    g.set_edge_attr("a", "b", "kind", "road").unwrap();
+    g.set_node_attr("a", "label", "City").unwrap();
+    g.set_node_attr(
+        "a",
+        "labels",
+        Value::List(vec![Value::from("Port"), Value::from(1), Value::from("City")].into()),
+    )
+    .unwrap();
+    g.set_node_attr("b", "tags", Value::List(vec![Value::from("x")].into()))
+        .unwrap();
+    let s = g.commit("");
+    let program = "e(X, Y, W) :- edge(X, Y, W).\nea(X, Y, K, V) :- eattr(X, Y, K, V).\n\
+                   l(X, L) :- label(X, L).\nat(X, K, V) :- attr(X, K, V).";
+    let d = dynamic(&s, program);
+    let t = |x: &[&str]| x.iter().map(|s| Term::from(*s)).collect::<Vec<Term>>();
+    assert_eq!(
+        d.relation("e").unwrap(),
+        vec![
+            vec![Term::from("a"), Term::from("b"), Term::from(5u64)],
+            vec![Term::from("b"), Term::from("a"), Term::from(5u64)],
+            vec![Term::from("c"), Term::from("c"), Term::from(2u64)],
+        ]
+    );
+    assert_eq!(
+        d.relation("ea").unwrap(),
+        vec![
+            t(&["a", "b", "kind", "road"]),
+            t(&["b", "a", "kind", "road"])
+        ]
+    );
+    assert_eq!(
+        d.relation("l").unwrap(),
+        vec![t(&["a", "City"]), t(&["a", "Port"])]
+    );
+    let tags = Term::List(vec![Value::from("x")].into());
+    assert!(
+        d.contains("at", &[Term::from("b"), Term::from("tags"), tags])
+            .unwrap()
+    );
+    // Multigraphs: parallel edges, their weights and attributes, and the RDF view.
+    let mut m = Graph::new_multi(false);
+    m.add_nodes(["p", "q"]).unwrap();
+    m.add_parallel_edge("p", "q", Some("k1"), 3, [("w", Value::from(1.5))])
+        .unwrap();
+    m.add_parallel_edge("p", "q", Some("k2"), u64::MAX, Vec::<(&str, Value)>::new())
+        .unwrap();
+    let ms = m.commit("");
+    let program = "pe(X, Y, K, W) :- pedge(X, Y, K, W).\ntr(S, P, O) :- triple(S, P, O).\n\
+                   pa(X, Y, K, A, V) :- pattr(X, Y, K, A, V).\nw(X, Y, W) :- edge(X, Y, W).";
+    let md = dynamic(&ms, program);
+    assert_eq!(md.count("pe").unwrap(), 4);
+    assert!(
+        md.contains(
+            "pe",
+            &[
+                Term::from("q"),
+                Term::from("p"),
+                Term::from("k2"),
+                Term::from(u64::MAX)
+            ]
+        )
+        .unwrap()
+    );
+    assert!(md.contains("tr", &t(&["p", "k1", "q"])).unwrap());
+    assert!(
+        md.contains(
+            "pa",
+            &[
+                Term::from("q"),
+                Term::from("p"),
+                Term::from("k1"),
+                Term::from("w"),
+                Term::from(1.5)
+            ]
+        )
+        .unwrap()
+    );
+    assert!(
+        md.contains("w", &[Term::from("p"), Term::from("q"), Term::from(3u64)])
+            .unwrap()
+    );
+    // pedge, triple and pattr are empty on simple graphs.
+    let sd = dynamic(&s, program);
+    assert_eq!((sd.count("pe").unwrap(), sd.count("tr").unwrap()), (0, 0));
+}
+
+fn syntax_error(program: &str) -> (String, usize) {
+    let mut g = Graph::directed();
+    g.add_node("a").unwrap();
+    match Datalog::build(&g.commit(""), program) {
+        Err(Error::QuerySyntax { message, position }) => (message, position),
+        Err(e) => panic!("unexpected error {e} for {program:?}"),
+        Ok(_) => panic!("{program:?} compiled"),
+    }
+}
+
+#[test]
+fn programs_are_checked_with_positions() {
+    // (program, the text the error points at, a phrase of the message)
+    let cases: [(&str, &str, &str); 14] = [
+        ("p(X, Y) :- node(X).", "Y)", "variable Y of the head"),
+        (
+            "p(X) :- node(X), !q(Y).\nq(X) :- node(X).",
+            "q(Y)",
+            "variable Y",
+        ),
+        ("p(X) :- node(X), Y > 2.", "Y >", "variable Y"),
+        (
+            "p(X) :- node(X), !q(X).\nq(X) :- node(X), !p(X).",
+            "q(X).",
+            "not stratifiable",
+        ),
+        (
+            "p(X, N) :- node(X), N = count : { p(X, _) }.",
+            "N = count",
+            "not stratifiable",
+        ),
+        (
+            "p(X) :- q(X, Y).\nq(X) :- node(X).",
+            "q(X, Y)",
+            "used with 2 argument(s)",
+        ),
+        ("p(X) :- missing(X).", "missing", "not defined"),
+        (
+            "edge(X, Y) :- node(X), node(Y).",
+            "edge",
+            "snapshot relation",
+        ),
+        ("p(_) :- node(X).", "_)", "'_' cannot appear in a rule head"),
+        ("p(X).", "X)", "only constants"),
+        ("p(X) :- node(X), Y = frob(X).", "frob", "unknown function"),
+        (
+            "p(X, N) :- node(X), N = count : { edge(X, Z), M = count : { node(Z) } }.",
+            "M = count",
+            "nested",
+        ),
+        (
+            "p(X, N) :- node(X), N = count : { edge(X, N) }.",
+            "N = count",
+            "result variable",
+        ),
+        (
+            "p(X, N) :- node(X), node(T), N = count : { edge(_, Y), Y > T }.",
+            "Y > T",
+            "variable T is not bound",
+        ),
+    ];
+    for (program, at, needle) in cases {
+        let (message, position) = syntax_error(program);
+        assert!(message.contains(needle), "{program:?}: {message}");
+        assert_eq!(
+            position,
+            program.find(at).unwrap(),
+            "{program:?}: {message}"
+        );
+    }
+    assert!(
+        syntax_error("p(X) :- edge(X).")
+            .0
+            .contains("2 or 3 arguments")
+    );
+}
+
+fn values(program: &str, rel: &str) -> Vec<Vec<Term>> {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b"]).unwrap();
+    g.add_edge("a", "b", 3).unwrap();
+    g.set_node_attr("a", "big", i64::MAX).unwrap();
+    g.set_node_attr("b", "big", i64::MAX).unwrap();
+    dynamic(&g.commit(""), program).relation(rel).unwrap()
+}
+
+#[test]
+fn arithmetic_is_exact_and_partial() {
+    let int = Term::Int;
+    // Overflow, division by zero and wrong types give no value.
+    assert_eq!(
+        values("p(N) :- attr(\"a\", \"big\", V), N = V * V * V * 4.", "p"),
+        Vec::<Vec<Term>>::new()
+    );
+    let big = i128::from(i64::MAX);
+    assert_eq!(
+        values("p(N) :- attr(\"a\", \"big\", V), N = V * V.", "p"),
+        vec![vec![int(big * big)]]
+    );
+    assert!(values("p(N) :- edge(_, _, W), N = W / (W - 3).", "p").is_empty());
+    assert!(values("p(N) :- node(X), N = X + 1.", "p").is_empty());
+    assert_eq!(
+        values("p(N, M) :- edge(_, _, W), N = -7 / 2, M = -7 % W.", "p"),
+        vec![vec![int(-3), int(-1)]]
+    );
+    // Typed equality, numeric ordering across integers and floats.
+    assert!(values("p(1) :- node(\"a\"), 1 = 1.0.", "p").is_empty());
+    assert_eq!(
+        values("p(1) :- node(\"a\"), 1 <= 1.0, 2 > 1.5.", "p"),
+        vec![vec![int(1)]]
+    );
+    assert!(values("p(1) :- node(\"a\"), \"1\" < 2.", "p").is_empty());
+    // Strings.
+    assert_eq!(
+        values(
+            "p(S, N, U, T, I) :- node(\"a\"), S = concat(\"ab\", \"cé\"), N = strlen(S), \
+             U = upper(substr(S, 1, 2)), T = to_string(N), I = to_int(\"-12\").",
+            "p"
+        ),
+        vec![vec![
+            Term::from("abcé"),
+            int(4),
+            Term::from("BC"),
+            Term::from("4"),
+            int(-12)
+        ]]
+    );
+    assert_eq!(
+        values(
+            "p(X) :- node(X), starts_with(X, \"a\"), !ends_with(X, \"z\"), contains(X, \"\").",
+            "p"
+        ),
+        vec![vec![Term::from("a")]]
+    );
+    // Aggregates: defaults, sums over distinct assignments, undefined sums.
+    assert_eq!(
+        values(
+            "p(X, N, S) :- node(X), N = count : { edge(X, _) }, S = sum W : { edge(X, _, W) }.",
+            "p"
+        ),
+        vec![
+            vec![Term::from("a"), int(1), int(3)],
+            vec![Term::from("b"), int(0), int(0)]
+        ]
+    );
+    assert_eq!(
+        values("p(X, M) :- node(X), M = min W : { edge(X, _, W) }.", "p"),
+        vec![vec![Term::from("a"), int(3)]]
+    );
+    assert!(
+        values(
+            "p(S) :- node(\"a\"), S = sum V * V * 2 : { attr(_, \"big\", V) }.",
+            "p"
+        )
+        .is_empty()
+    );
+    assert!(
+        values(
+            "p(S) :- node(\"a\"), S = sum V * V * 3 : { attr(\"a\", \"big\", V) }.",
+            "p"
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        values(
+            "p(S) :- node(\"a\"), S = sum V * V * 2 : { attr(\"a\", \"big\", V) }.",
+            "p"
+        ),
+        vec![vec![int(big * big * 2)]]
+    );
+}
+
+#[test]
+fn limits_raise_clear_errors() {
+    let mut g = Graph::directed();
+    for i in 0..60 {
+        g.add_node(&format!("v{i:02}")).unwrap();
+    }
+    for i in 0..59 {
+        g.add_edge(&format!("v{i:02}"), &format!("v{:02}", i + 1), 1)
+            .unwrap();
+    }
+    let s = g.commit("chain");
+    let small = DatalogOptions::new().with_max_facts(1000);
+    match Datalog::build_with(&s, TC, small) {
+        Err(Error::LimitExceeded(m)) => assert!(m.contains("max_facts"), "{m}"),
+        other => panic!("expected a fact limit error, got {other:?}"),
+    }
+    let tight = DatalogOptions::new().with_max_work(1000);
+    match Datalog::build_with(&s, TC, tight) {
+        Err(Error::LimitExceeded(m)) => assert!(m.contains("max_work"), "{m}"),
+        other => panic!("expected a work limit error, got {other:?}"),
+    }
+    // Within the limits, the same program evaluates.
+    let d = Datalog::build_with(&s, TC, DatalogOptions::new().with_max_facts(1770)).unwrap();
+    assert_eq!(d.count("tc").unwrap(), 1770);
+    // An update past the fact limit fails and leaves the index usable.
+    let mut g2 = s.branch();
+    g2.add_edge("v59", "v00", 1).unwrap();
+    let cyc = g2.commit("cycle");
+    assert!(matches!(d.at(&cyc), Err(Error::LimitExceeded(_))));
+    assert_eq!(d.count("tc").unwrap(), 1770);
+}
+
+#[test]
+fn the_conservative_policy_handles_insertions_into_monotone_programs() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b", "c"]).unwrap();
+    g.add_edges([("a", "b", 1), ("b", "c", 1)]).unwrap();
+    let base = g.commit("");
+    let tc = Datalog::build(&base, TC).unwrap();
+    // Insertions: incremental.
+    let mut ins = base.branch();
+    ins.add_node("d").unwrap();
+    ins.add_edge("c", "d", 1).unwrap();
+    let v = tc.at(&ins.commit("")).unwrap();
+    assert_eq!(v.mode(), UpdateMode::Incremental);
+    assert_eq!(v.count("tc").unwrap(), 6);
+    // A weight change does not touch edge/2: still incremental.
+    let mut w = base.branch();
+    w.set_weight("a", "b", 9).unwrap();
+    assert_eq!(
+        tc.at(&w.commit("")).unwrap().mode(),
+        UpdateMode::Incremental
+    );
+    // A deletion on the way rebuilds with a reason, even if re-added later.
+    let mut del = base.branch();
+    del.remove_edge("a", "b").unwrap();
+    let mid = del.commit("");
+    del.add_edge("a", "b", 1).unwrap();
+    let back = tc.at(&del.commit("")).unwrap();
+    assert_eq!(back.mode(), UpdateMode::Rebuild);
+    let reason = back.stats().reason.clone().unwrap();
+    assert!(
+        reason.contains("\"a\"") && reason.contains(&mid.version_id().to_string()),
+        "{reason}"
+    );
+    // The dynamic policy repairs the same path incrementally.
+    let dynamic = tc.with_policy(UpdatePolicy::Dynamic);
+    assert_eq!(dynamic.at(&mid).unwrap().mode(), UpdateMode::Incremental);
+    // Negation: the conservative policy rebuilds even for insertions.
+    let neg = Datalog::build(&base, "src(X) :- node(X), !edge(_, X).").unwrap();
+    let r = neg.at(&ins.head().unwrap()).unwrap();
+    assert_eq!(r.mode(), UpdateMode::Rebuild);
+    assert!(r.stats().reason.as_ref().unwrap().contains("negation"));
+}
+
+#[test]
+fn updates_rebuild_past_their_budget() {
+    let mut g = Graph::directed();
+    for i in 0..30 {
+        g.add_node(&format!("v{i:02}")).unwrap();
+    }
+    g.add_edge("v00", "v01", 1).unwrap();
+    let base = g.commit("sparse");
+    let idx = dynamic(&base, TC);
+    let mut dense = base.branch();
+    for i in 0..30 {
+        for j in 0..30 {
+            if i != j && (i, j) != (0, 1) {
+                dense
+                    .add_edge(&format!("v{i:02}"), &format!("v{j:02}"), 1)
+                    .unwrap();
+            }
+        }
+    }
+    let target = dense.commit("dense");
+    let r = idx.at(&target).unwrap();
+    assert_eq!(r.mode(), UpdateMode::Rebuild);
+    assert!(r.stats().reason.as_ref().unwrap().contains("budget"));
+    assert_eq!(
+        r.relation("tc").unwrap(),
+        dynamic(&target, TC).relation("tc").unwrap()
+    );
+}
+
+#[test]
+fn versions_share_storage_and_siblings_stay_independent() {
+    let mut g = Graph::directed();
+    let n = 20_000;
+    for i in 0..n {
+        g.add_node(&format!("v{i:05}")).unwrap();
+    }
+    for i in 0..n - 1 {
+        g.add_edge(&format!("v{i:05}"), &format!("v{:05}", i + 1), 1)
+            .unwrap();
+    }
+    let base = g.commit("chain");
+    let program = "two(X, Z) :- edge(X, Y), edge(Y, Z).\nend(X) :- node(X), !edge(X, _).";
+    let idx = dynamic(&base, program);
+    let mut left = base.branch();
+    left.add_edge("v00000", "v10000", 1).unwrap();
+    let left = left.commit("left");
+    let mut right = base.branch();
+    right.remove_edge("v09999", "v10000").unwrap();
+    let right = right.commit("right");
+    let l = idx.at(&left).unwrap();
+    let r = idx.at(&right).unwrap();
+    for (x, s) in [(&l, &left), (&r, &right)] {
+        assert_eq!(x.mode(), UpdateMode::Incremental);
+        let fresh = dynamic(s, program);
+        for rel in ["two", "end"] {
+            assert_eq!(x.relation(rel).unwrap(), fresh.relation(rel).unwrap());
+        }
+        // A one-edge update copies a few paths of the persistent trees, not the relations.
+        assert!(
+            x.stats().copied_blocks < 60,
+            "copied {}",
+            x.stats().copied_blocks
+        );
+    }
+    assert_eq!(l.count("two").unwrap(), n - 2 + 1);
+    assert_eq!(r.count("two").unwrap(), n - 2 - 2);
+    assert_eq!(r.count("end").unwrap(), 2);
+    // The base index is unchanged and the siblings do not see each other's changes.
+    assert_eq!(idx.count("two").unwrap(), n - 2);
+    assert!(
+        !r.contains("two", &[Term::from("v00000"), Term::from("v10001")])
+            .unwrap()
+    );
+    // Relations an update did not touch are shared objects.
+    let (shared, total) = idx.shared_relations(&l);
+    assert!(shared >= 1 && shared < total, "{shared}/{total}");
+}
+
+#[test]
+fn index_moves_are_checked() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b"]).unwrap();
+    let v1 = g.commit("");
+    g.add_edge("a", "b", 1).unwrap();
+    let v2 = g.commit("");
+    let d2 = dynamic(&v2, TC);
+    assert!(matches!(d2.at(&v1), Err(Error::NotDescendant { .. })));
+    let other = Graph::directed().commit("");
+    assert!(matches!(d2.at(&other), Err(Error::UnrelatedLineage)));
+    assert_eq!(d2.at(&v2).unwrap().version_id(), v2.version_id());
+    assert_eq!(d2.count("tc").unwrap(), 1);
+    // Relation names and arities are checked.
+    assert!(
+        matches!(d2.relation("edge"), Err(Error::InvalidArgument(m)) if m.contains("snapshot"))
+    );
+    assert!(matches!(
+        d2.relation("nope"),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        d2.contains("tc", &[Term::from("a")]),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert_eq!(
+        d2.explain("tc", &[Term::from("b"), Term::from("a")])
+            .unwrap(),
+        None
+    );
+    assert_eq!(d2.relations(), vec![("tc".into(), 2)]);
+}
+
+#[test]
+fn explanations_stay_well_founded_after_rederivation() {
+    // A cycle a -> b -> c -> a plus a chain into it: after removing and re-adding edges,
+    // DRed rederives facts with new ranks; every explanation still bottoms out in edges.
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b", "c", "s"]).unwrap();
+    g.add_edges([("a", "b", 1), ("b", "c", 1), ("c", "a", 1), ("s", "a", 1)])
+        .unwrap();
+    let v1 = g.commit("");
+    let mut idx = dynamic(&v1, TC);
+    for (i, edit) in [("s", "a"), ("b", "c"), ("s", "b")].iter().enumerate() {
+        if g.has_edge(edit.0, edit.1) {
+            g.remove_edge(edit.0, edit.1).unwrap();
+        } else {
+            g.add_edge(edit.0, edit.1, 1).unwrap();
+        }
+        if i == 1 {
+            g.add_edge("s", "c", 1).unwrap();
+        }
+        idx = idx.at(&g.commit("")).unwrap();
+        for f in idx.relation("tc").unwrap() {
+            let steps = idx.explain("tc", &f).unwrap().unwrap();
+            // Rule steps only point to later steps (a tree in breadth-first order), and every
+            // leaf is an edge of the snapshot.
+            for (k, st) in steps.iter().enumerate() {
+                match &st.kind {
+                    StepKind::Rule { premises, .. } => assert!(premises.iter().all(|p| *p > k)),
+                    StepKind::Snapshot => {
+                        let t = strs(&st.tuple);
+                        assert!(g.has_edge(&t[0], &t[1]));
+                    }
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn work_counters_are_exact_on_a_tiny_graph() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b", "c", "d"]).unwrap();
+    g.add_edges([("a", "b", 1), ("b", "c", 1), ("a", "c", 1)])
+        .unwrap();
+    let v1 = g.commit("");
+    let d1 = dynamic(&v1, TC);
+    let s = d1.stats();
+    assert_eq!(
+        (s.mode, s.version_steps, s.inserted_facts, s.copied_blocks),
+        (UpdateMode::Build, 0, 3, 0)
+    );
+    // Removing a -> c: tc(a, c) loses one of its two derivations. DRed overdeletes it (the only
+    // tc fact derived through edge(a, c)) and rederives it through b.
+    g.remove_edge("a", "c").unwrap();
+    let d2 = d1.at(&g.commit("")).unwrap();
+    let s = d2.stats();
+    assert_eq!(s.mode, UpdateMode::Incremental);
+    assert_eq!(
+        (
+            s.version_steps,
+            s.changed_facts,
+            s.overdeleted_facts,
+            s.rederived_facts
+        ),
+        (1, 1, 1, 1)
+    );
+    assert_eq!((s.inserted_facts, s.deleted_facts), (0, 0));
+    // Adding c -> d: tc(c, d), and through the gained edge directly tc(b, d) and tc(a, d), all
+    // in the first round; one more round finds nothing new.
+    g.add_edge("c", "d", 1).unwrap();
+    let d3 = d2.at(&g.commit("")).unwrap();
+    let s = d3.stats();
+    assert_eq!(
+        (
+            s.changed_facts,
+            s.inserted_facts,
+            s.deleted_facts,
+            s.overdeleted_facts
+        ),
+        (1, 3, 0, 0)
+    );
+    assert_eq!(s.iterations, 1);
+}

@@ -1,0 +1,1535 @@
+//! Evaluation: fresh materialization (semi-naive, stratum by stratum), incremental maintenance
+//! (counting for non-recursive strata, delete-and-rederive for recursive ones, recomputed
+//! groups for aggregates) and explanations.
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use crate::error::{Error, Result};
+use crate::graph::Snapshot;
+use crate::symbols::{Handle, NamesView};
+
+use super::compile::{
+    Arg, Bind, Builtin, Col, Expr, Lit, Program, RelId, RelInfo, RelKind, Step, Stratum,
+    StratumKind,
+};
+use super::edb::{self, Cell, TermFact, Used};
+use super::syntax::{AggFn, BinOp, CmpOp, Func, TestFn};
+use super::term::{Dict, Id, Term, UNDEFINED};
+use super::tree::Tree;
+
+/// The facts of one relation: the tuples in their natural column order with a payload (the
+/// number of derivations in a counting stratum, the rank in a recursive one, 1 otherwise), and
+/// a copy of the tuples in each other column order the program's plans scan.
+#[derive(Clone)]
+pub(crate) struct Rel {
+    pub(crate) facts: Tree<u64>,
+    alt: Vec<Tree<()>>,
+}
+
+fn permute(order: &[usize], t: &[Id], key: &mut Vec<Id>) {
+    key.clear();
+    key.extend(order.iter().map(|&c| t[c]));
+}
+
+impl Rel {
+    fn new(info: &RelInfo) -> Self {
+        Rel {
+            facts: Tree::new(info.arity),
+            alt: info.indexes[1..]
+                .iter()
+                .map(|_| Tree::new(info.arity))
+                .collect(),
+        }
+    }
+
+    /// Builds a relation from `metas.len()` sorted, distinct tuples (flat) and their payloads.
+    fn from_sorted(info: &RelInfo, tuples: &[Id], metas: Vec<u64>) -> Self {
+        let ar = info.arity;
+        let n = metas.len();
+        let facts = Tree::from_sorted(ar, tuples, metas);
+        let mut alt = Vec::with_capacity(info.indexes.len().saturating_sub(1));
+        let mut key = Vec::with_capacity(ar);
+        for order in &info.indexes[1..] {
+            let mut flat = Vec::with_capacity(n * ar);
+            for i in 0..n {
+                permute(order, &tuples[i * ar..(i + 1) * ar], &mut key);
+                flat.extend_from_slice(&key);
+            }
+            let flat = sort_tuples(ar, flat);
+            alt.push(Tree::from_sorted(ar, &flat, vec![(); n]));
+        }
+        Rel { facts, alt }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.facts.len()
+    }
+
+    /// Inserts a tuple (or replaces its payload); returns the previous payload.
+    fn insert(&mut self, info: &RelInfo, t: &[Id], meta: u64, copies: &mut u64) -> Option<u64> {
+        let old = self.facts.insert(t, meta, copies);
+        if old.is_none() {
+            let mut key = Vec::with_capacity(t.len());
+            for (i, order) in info.indexes[1..].iter().enumerate() {
+                permute(order, t, &mut key);
+                self.alt[i].insert(&key, (), copies);
+            }
+        }
+        old
+    }
+
+    fn remove(&mut self, info: &RelInfo, t: &[Id], copies: &mut u64) -> Option<u64> {
+        let old = self.facts.remove(t, copies);
+        if old.is_some() {
+            let mut key = Vec::with_capacity(t.len());
+            for (i, order) in info.indexes[1..].iter().enumerate() {
+                permute(order, t, &mut key);
+                self.alt[i].remove(&key, copies);
+            }
+        }
+        old
+    }
+
+    /// Visits the tuples starting with `prefix` in index `index` (in that index's column
+    /// order), with their payload when the index is the natural one.
+    fn scan(&self, index: usize, prefix: &[Id], f: &mut dyn FnMut(&[Id], Option<u64>) -> bool) {
+        if index == 0 {
+            self.facts.scan(prefix, &mut |k, m| f(k, Some(*m)));
+        } else {
+            self.alt[index - 1].scan(prefix, &mut |k, _| f(k, None));
+        }
+    }
+
+    fn has_prefix(&self, index: usize, prefix: &[Id]) -> bool {
+        if index == 0 {
+            self.facts.has_prefix(prefix)
+        } else {
+            self.alt[index - 1].has_prefix(prefix)
+        }
+    }
+}
+
+/// Sorts flat tuples of `ar` words and removes duplicates.
+fn sort_tuples(ar: usize, flat: Vec<Id>) -> Vec<Id> {
+    if ar == 0 {
+        return flat;
+    }
+    let n = flat.len() / ar;
+    let mut idx: Vec<usize> = (0..n).collect();
+    idx.sort_unstable_by(|&a, &b| flat[a * ar..(a + 1) * ar].cmp(&flat[b * ar..(b + 1) * ar]));
+    let mut out: Vec<Id> = Vec::with_capacity(flat.len());
+    for i in idx {
+        let t = &flat[i * ar..(i + 1) * ar];
+        if out.len() >= ar && &out[out.len() - ar..] == t {
+            continue;
+        }
+        out.extend_from_slice(t);
+    }
+    out
+}
+
+/// The materialization of one version: the dictionary and every relation the program reads or
+/// defines (snapshot relations, defined relations, aggregate groups).
+#[derive(Clone)]
+pub(crate) struct Store {
+    pub(crate) dict: Dict,
+    pub(crate) rels: Vec<Rel>,
+    /// The next unused rank (ranks only grow along the versions of an index).
+    pub(crate) next_rank: u64,
+}
+
+impl Store {
+    /// Derived facts: every relation but the snapshot ones (one fact per aggregate group).
+    pub(crate) fn derived(&self, prog: &Program) -> u64 {
+        prog.rels
+            .iter()
+            .zip(&self.rels)
+            .filter(|(info, _)| !matches!(info.kind, RelKind::Snapshot(_)))
+            .map(|(_, r)| r.len() as u64)
+            .sum()
+    }
+}
+
+/// Work and size counters of one evaluation or update.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Counters {
+    /// Tuples read by scans, probes of negated atoms and aggregate groups, and facts written.
+    pub(crate) work: u64,
+    pub(crate) derivations: u64,
+    pub(crate) iterations: u64,
+    pub(crate) inserted: u64,
+    pub(crate) deleted: u64,
+    pub(crate) overdeleted: u64,
+    pub(crate) rederived: u64,
+    pub(crate) changed_facts: u64,
+    pub(crate) copies: u64,
+}
+
+/// Why an evaluation stopped early.
+pub(crate) enum Stop {
+    /// An update exceeded its work budget: the caller rebuilds.
+    Budget,
+    Fail(Error),
+}
+
+impl From<Error> for Stop {
+    fn from(e: Error) -> Self {
+        Stop::Fail(e)
+    }
+}
+
+pub(crate) type R<T> = std::result::Result<T, Stop>;
+
+/// Resource limits of one evaluation.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Limits {
+    pub(crate) max_facts: u64,
+    pub(crate) max_work: u64,
+    /// Work after which an update stops so that the index rebuilds (`u64::MAX`: never).
+    pub(crate) budget: u64,
+}
+
+fn charge(c: &mut Counters, limits: Limits, n: u64) -> R<()> {
+    c.work = c.work.saturating_add(n);
+    if c.work > limits.budget {
+        return Err(Stop::Budget);
+    }
+    if c.work > limits.max_work {
+        return Err(Stop::Fail(Error::LimitExceeded(format!(
+            "the Datalog evaluation exceeded its work limit (max_work = {})",
+            limits.max_work
+        ))));
+    }
+    Ok(())
+}
+
+fn limit_facts(limits: Limits, count: u64) -> R<()> {
+    if count > limits.max_facts {
+        return Err(Stop::Fail(Error::LimitExceeded(format!(
+            "the Datalog program derives more than {} facts (max_facts)",
+            limits.max_facts
+        ))));
+    }
+    Ok(())
+}
+
+fn internal(what: &str) -> Stop {
+    Stop::Fail(Error::Algorithm(format!("Datalog internal error: {what}")))
+}
+
+/// Which version of the relations each literal reads.
+#[derive(Clone, Copy)]
+enum Split {
+    New,
+    Old,
+    /// Literals before this one read the new version, those after it the old one.
+    At(usize),
+}
+
+struct Ctx<'a> {
+    prog: &'a Program,
+    old: &'a [Rel],
+    new: &'a [Rel],
+    dict: &'a mut Dict,
+    c: &'a mut Counters,
+    limits: Limits,
+    split: Split,
+    /// Explanations: scans of the relations marked here skip facts of rank `>=` the bound.
+    ranks: Option<(&'a [bool], u64)>,
+}
+
+fn arg_value(a: &Arg, b: &[Id]) -> Id {
+    match a {
+        Arg::Var(v) => b[*v as usize],
+        Arg::Const(c) => *c,
+    }
+}
+
+/// Binds the values of a tuple; `false` if a check fails.
+fn bind(binds: &[Bind], vals: &[Id], b: &mut [Id]) -> bool {
+    for (op, &v) in binds.iter().zip(vals) {
+        match op {
+            Bind::Var(x) => b[*x as usize] = v,
+            Bind::Check(x) => {
+                if b[*x as usize] != v {
+                    return false;
+                }
+            }
+            Bind::Const(c) => {
+                if *c != v {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn arith(op: BinOp, a: &Term, b: &Term) -> Option<Term> {
+    let (Term::Int(x), Term::Int(y)) = (a, b) else {
+        return None;
+    };
+    let r = match op {
+        BinOp::Add => x.checked_add(*y),
+        BinOp::Sub => x.checked_sub(*y),
+        BinOp::Mul => x.checked_mul(*y),
+        BinOp::Div => x.checked_div(*y),
+        BinOp::Mod => x.checked_rem(*y),
+    };
+    r.map(Term::Int)
+}
+
+fn call(f: Func, args: &[Term]) -> Option<Term> {
+    let s = |i: usize| args[i].as_str();
+    Some(match f {
+        Func::Strlen => Term::Int(s(0)?.chars().count() as i128),
+        Func::Concat => {
+            let mut out = String::new();
+            for a in args {
+                out.push_str(a.as_str()?);
+            }
+            Term::from(out)
+        }
+        Func::Substr => {
+            let (start, len) = (args[1].as_int()?, args[2].as_int()?);
+            if start < 0 || len < 0 {
+                return None;
+            }
+            let start = usize::try_from(start).unwrap_or(usize::MAX);
+            let len = usize::try_from(len).unwrap_or(usize::MAX);
+            Term::from(s(0)?.chars().skip(start).take(len).collect::<String>())
+        }
+        Func::Lower => Term::from(s(0)?.to_lowercase()),
+        Func::Upper => Term::from(s(0)?.to_uppercase()),
+        Func::ToString => match &args[0] {
+            Term::Str(x) => Term::Str(x.clone()),
+            Term::Bool(b) => Term::from(b.to_string()),
+            Term::Int(i) => Term::from(i.to_string()),
+            Term::Float(x) => Term::from(format!("{x:?}")),
+            other => Term::from(other.to_string()),
+        },
+        Func::ToInt => match &args[0] {
+            Term::Int(i) => Term::Int(*i),
+            Term::Str(x) => Term::Int(x.parse::<i128>().ok()?),
+            _ => return None,
+        },
+    })
+}
+
+fn test(t: TestFn, a: &Term, b: &Term) -> bool {
+    let (Some(a), Some(b)) = (a.as_str(), b.as_str()) else {
+        return false;
+    };
+    match t {
+        TestFn::StartsWith => a.starts_with(b),
+        TestFn::EndsWith => a.ends_with(b),
+        TestFn::Contains => a.contains(b),
+    }
+}
+
+/// The value of an expression, `None` if undefined (an operation on values of the wrong type,
+/// an integer overflow, a division by zero).
+fn eval(dict: &Dict, e: &Expr, b: &[Id]) -> Option<Term> {
+    match e {
+        Expr::Var(v) => Some(dict.term(b[*v as usize]).clone()),
+        Expr::Const(c) => Some(dict.term(*c).clone()),
+        Expr::Neg(x) => match eval(dict, x, b)? {
+            Term::Int(i) => i.checked_neg().map(Term::Int),
+            _ => None,
+        },
+        Expr::Bin(op, x, y) => arith(*op, &eval(dict, x, b)?, &eval(dict, y, b)?),
+        Expr::Call(f, args) => {
+            let mut vals = Vec::with_capacity(args.len());
+            for a in args {
+                vals.push(eval(dict, a, b)?);
+            }
+            call(*f, &vals)
+        }
+    }
+}
+
+fn compare(dict: &Dict, op: CmpOp, lhs: &Expr, rhs: &Expr, b: &[Id]) -> bool {
+    let simple = |e: &Expr| match e {
+        Expr::Var(v) => Some(b[*v as usize]),
+        Expr::Const(c) => Some(*c),
+        _ => None,
+    };
+    if let (CmpOp::Eq | CmpOp::Ne, Some(x), Some(y)) = (op, simple(lhs), simple(rhs)) {
+        return (x == y) == (op == CmpOp::Eq);
+    }
+    let (Some(x), Some(y)) = (eval(dict, lhs, b), eval(dict, rhs, b)) else {
+        return false;
+    };
+    match op {
+        CmpOp::Eq => x == y,
+        CmpOp::Ne => x != y,
+        _ => match x.compare(&y) {
+            None => false,
+            Some(o) => match op {
+                CmpOp::Lt => o == Ordering::Less,
+                CmpOp::Le => o != Ordering::Greater,
+                CmpOp::Gt => o == Ordering::Greater,
+                _ => o != Ordering::Less,
+            },
+        },
+    }
+}
+
+/// The stored value of an aggregate group, if the group has matches.
+fn group_value(r: &Rel, key: &[Id]) -> Option<Id> {
+    let mut found = None;
+    r.facts.scan(key, &mut |t, _| {
+        found = Some(t[key.len()]);
+        false
+    });
+    found
+}
+
+fn head_tuple(args: &[Arg], b: &[Id]) -> Vec<Id> {
+    args.iter().map(|a| arg_value(a, b)).collect()
+}
+
+type Emit<'e> = dyn FnMut(&Dict, &[Id]) -> R<bool> + 'e;
+
+impl<'a> Ctx<'a> {
+    fn tick(&mut self, n: u64) -> R<()> {
+        charge(self.c, self.limits, n)
+    }
+
+    fn rel(&self, lit: usize, rel: RelId) -> &'a Rel {
+        let old = match self.split {
+            Split::New => false,
+            Split::Old => true,
+            Split::At(i) => lit > i,
+        };
+        if old { &self.old[rel] } else { &self.new[rel] }
+    }
+
+    /// Runs `steps[k..]` with bindings `b`, calling `emit` for every complete match; returns
+    /// `false` if `emit` stopped the enumeration.
+    fn run(&mut self, steps: &[Step], k: usize, b: &mut [Id], emit: &mut Emit<'_>) -> R<bool> {
+        let Some(step) = steps.get(k) else {
+            self.c.derivations += 1;
+            return emit(self.dict, b);
+        };
+        let prog: &'a Program = self.prog;
+        match step {
+            Step::Scan {
+                lit,
+                rel,
+                index,
+                prefix,
+                rest,
+            } => {
+                let r = self.rel(*lit, *rel);
+                let key: Vec<Id> = prefix.iter().map(|a| arg_value(a, b)).collect();
+                let order: &[usize] = &prog.rels[*rel].indexes[*index];
+                let limit = self
+                    .ranks
+                    .filter(|(rels, _)| rels[*rel])
+                    .map(|(_, max)| max);
+                let mut out: R<bool> = Ok(true);
+                let mut natural = Vec::new();
+                r.scan(*index, &key, &mut |t, meta| {
+                    if let Err(e) = self.tick(1) {
+                        out = Err(e);
+                        return false;
+                    }
+                    if let Some(max) = limit {
+                        let m = meta.unwrap_or_else(|| {
+                            natural.clear();
+                            natural.resize(t.len(), 0);
+                            for (j, &c) in order.iter().enumerate() {
+                                natural[c] = t[j];
+                            }
+                            r.facts.get(&natural).copied().unwrap_or(u64::MAX)
+                        });
+                        if m >= max {
+                            return true;
+                        }
+                    }
+                    for (j, col) in rest.iter().enumerate() {
+                        let v = t[key.len() + j];
+                        match col {
+                            Col::Bind(x) => b[*x as usize] = v,
+                            Col::Check(x) => {
+                                if b[*x as usize] != v {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                    match self.run(steps, k + 1, b, emit) {
+                        Ok(true) => true,
+                        other => {
+                            out = other;
+                            false
+                        }
+                    }
+                });
+                out
+            }
+            Step::Neg {
+                lit,
+                rel,
+                index,
+                prefix,
+            } => {
+                let r = self.rel(*lit, *rel);
+                let key: Vec<Id> = prefix.iter().map(|a| arg_value(a, b)).collect();
+                self.tick(1)?;
+                if r.has_prefix(*index, &key) {
+                    Ok(true)
+                } else {
+                    self.run(steps, k + 1, b, emit)
+                }
+            }
+            Step::Agg {
+                lit,
+                agg,
+                rel,
+                key,
+                out,
+                out_bound,
+            } => {
+                let r = self.rel(*lit, *rel);
+                let key: Vec<Id> = key.iter().map(|v| b[*v as usize]).collect();
+                self.tick(1)?;
+                match group_value(r, &key).or(prog.aggs[*agg].default) {
+                    None | Some(UNDEFINED) => Ok(true),
+                    Some(v) => {
+                        if *out_bound {
+                            if b[*out as usize] != v {
+                                return Ok(true);
+                            }
+                        } else {
+                            b[*out as usize] = v;
+                        }
+                        self.run(steps, k + 1, b, emit)
+                    }
+                }
+            }
+            Step::Test { neg, test: t, args } => {
+                let holds = match (eval(self.dict, &args[0], b), eval(self.dict, &args[1], b)) {
+                    (Some(x), Some(y)) => test(*t, &x, &y),
+                    _ => false,
+                };
+                if holds != *neg {
+                    self.run(steps, k + 1, b, emit)
+                } else {
+                    Ok(true)
+                }
+            }
+            Step::Cmp { op, lhs, rhs } => {
+                if compare(self.dict, *op, lhs, rhs, b) {
+                    self.run(steps, k + 1, b, emit)
+                } else {
+                    Ok(true)
+                }
+            }
+            Step::Assign { var, expr } => {
+                let id = match expr {
+                    Expr::Var(v) => Some(b[*v as usize]),
+                    Expr::Const(c) => Some(*c),
+                    _ => match eval(self.dict, expr, b) {
+                        Some(t) => Some(self.dict.intern(t, &mut self.c.copies)?),
+                        None => None,
+                    },
+                };
+                match id {
+                    Some(v) => {
+                        b[*var as usize] = v;
+                        self.run(steps, k + 1, b, emit)
+                    }
+                    None => Ok(true),
+                }
+            }
+        }
+    }
+
+    /// The change entries of a literal: `(values, sign)` with the values its delta plan binds
+    /// (see [`super::compile::DeltaPlan`]); `+1` where the literal became true for those
+    /// values, `-1` where it became false. `chg` holds the net changes of the relations.
+    fn entries(&mut self, lit: &Lit, chg: &Changes) -> R<Vec<(Vec<Id>, i8)>> {
+        let prog: &'a Program = self.prog;
+        Ok(match lit {
+            Lit::Pos { rel, .. } => chg[*rel].clone(),
+            Lit::Neg { rel, args } => {
+                let index = prog.neg_index(*rel, args);
+                let cols: Vec<usize> = (0..args.len()).filter(|c| args[*c].is_some()).collect();
+                let keys: BTreeSet<Vec<Id>> = chg[*rel]
+                    .iter()
+                    .map(|(t, _)| cols.iter().map(|&c| t[c]).collect())
+                    .collect();
+                let mut out = Vec::new();
+                for key in keys {
+                    self.tick(2)?;
+                    let was = !self.old[*rel].has_prefix(index, &key);
+                    let is = !self.new[*rel].has_prefix(index, &key);
+                    if was != is {
+                        out.push((key, if is { 1 } else { -1 }));
+                    }
+                }
+                out
+            }
+            Lit::Agg { agg, rel, key, .. } => {
+                let n = key.len();
+                let keys: BTreeSet<Vec<Id>> =
+                    chg[*rel].iter().map(|(t, _)| t[..n].to_vec()).collect();
+                let default = prog.aggs[*agg].default;
+                let mut out = Vec::new();
+                for g in keys {
+                    self.tick(2)?;
+                    let was = group_value(&self.old[*rel], &g).or(default);
+                    let is = group_value(&self.new[*rel], &g).or(default);
+                    if was == is {
+                        continue;
+                    }
+                    for (v, sign) in [(was, -1), (is, 1)] {
+                        if let Some(v) = v.filter(|v| *v != UNDEFINED) {
+                            let mut t = g.clone();
+                            t.push(v);
+                            out.push((t, sign));
+                        }
+                    }
+                }
+                out
+            }
+            _ => Vec::new(),
+        })
+    }
+}
+
+/// An aggregate's running value.
+enum Acc {
+    Count(u64),
+    Sum(Option<i128>),
+    Best {
+        min: bool,
+        best: Option<Term>,
+        undefined: bool,
+    },
+}
+
+impl Acc {
+    fn new(f: AggFn) -> Self {
+        match f {
+            AggFn::Count => Acc::Count(0),
+            AggFn::Sum => Acc::Sum(Some(0)),
+            AggFn::Min | AggFn::Max => Acc::Best {
+                min: f == AggFn::Min,
+                best: None,
+                undefined: false,
+            },
+        }
+    }
+
+    /// Adds one match whose aggregated value is `v` (`None`: undefined; ignored by `count`).
+    fn add(&mut self, v: Option<Term>) {
+        match self {
+            Acc::Count(n) => *n += 1,
+            Acc::Sum(s) => {
+                *s = match (*s, v) {
+                    (Some(s), Some(Term::Int(x))) => s.checked_add(x),
+                    _ => None,
+                }
+            }
+            Acc::Best {
+                min,
+                best,
+                undefined,
+            } => match v {
+                None => *undefined = true,
+                Some(v) => {
+                    let better = match best {
+                        None => true,
+                        Some(b) => match v.cmp(b) {
+                            Ordering::Less => *min,
+                            Ordering::Greater => !*min,
+                            Ordering::Equal => false,
+                        },
+                    };
+                    if better {
+                        *best = Some(v);
+                    }
+                }
+            },
+        }
+    }
+
+    fn finish(self, dict: &mut Dict, copies: &mut u64) -> Result<Id> {
+        Ok(match self {
+            Acc::Count(n) => dict.intern(Term::Int(i128::from(n)), copies)?,
+            Acc::Sum(Some(s)) => dict.intern(Term::Int(s), copies)?,
+            Acc::Sum(None) => UNDEFINED,
+            Acc::Best {
+                best: Some(b),
+                undefined: false,
+                ..
+            } => dict.intern(b, copies)?,
+            Acc::Best { .. } => UNDEFINED,
+        })
+    }
+}
+
+/// Everything an evaluation needs besides the stores.
+pub(crate) struct Env<'a> {
+    pub(crate) prog: &'a Program,
+    pub(crate) limits: Limits,
+    pub(crate) c: &'a mut Counters,
+}
+
+impl Env<'_> {
+    fn ctx<'b>(&'b mut self, old: &'b [Rel], new: &'b [Rel], dict: &'b mut Dict) -> Ctx<'b> {
+        Ctx {
+            prog: self.prog,
+            old,
+            new,
+            dict,
+            c: self.c,
+            limits: self.limits,
+            split: Split::New,
+            ranks: None,
+        }
+    }
+}
+
+fn stratum_size(store: &Store, stratum: &Stratum) -> u64 {
+    stratum
+        .rels
+        .iter()
+        .map(|&r| store.rels[r].len() as u64)
+        .sum()
+}
+
+/// Evaluates the program on `s` from scratch.
+pub(crate) fn evaluate(env: &mut Env<'_>, s: &Snapshot) -> R<Store> {
+    let prog = env.prog;
+    let mut dict = Dict::new();
+    for t in &prog.consts {
+        dict.intern(t.clone(), &mut 0)?;
+    }
+    let mut store = Store {
+        dict,
+        rels: prog.rels.iter().map(Rel::new).collect(),
+        next_rank: 0,
+    };
+    load(env, s, &mut store)?;
+    let mut done = 0u64;
+    for stratum in &prog.strata {
+        match stratum.kind {
+            StratumKind::Static => {
+                let r = stratum.rels[0];
+                let info = &prog.rels[r];
+                let mut flat = Vec::new();
+                for (vals, _) in &prog.facts[r] {
+                    flat.extend_from_slice(vals);
+                }
+                let flat = sort_tuples(info.arity, flat);
+                let n = flat
+                    .len()
+                    .checked_div(info.arity)
+                    .unwrap_or(usize::from(!prog.facts[r].is_empty()));
+                charge(env.c, env.limits, n as u64)?;
+                store.rels[r] = Rel::from_sorted(info, &flat, vec![1; n]);
+            }
+            StratumKind::Count => fresh_count(env, &mut store, stratum)?,
+            StratumKind::Recursive => fresh_recursive(env, &mut store, stratum, done)?,
+            StratumKind::Aggregate(a) => fresh_aggregate(env, &mut store, a)?,
+        }
+        done += stratum_size(&store, stratum);
+        limit_facts(env.limits, done)?;
+    }
+    env.c.inserted = done;
+    Ok(store)
+}
+
+/// Loads the snapshot relations of `s`.
+fn load(env: &mut Env<'_>, s: &Snapshot, store: &mut Store) -> R<()> {
+    let prog = env.prog;
+    if prog.builtins.is_empty() {
+        return Ok(());
+    }
+    let used = Used::new(prog.builtins.iter().map(|(b, _)| *b));
+    let rel_of = |b: Builtin| {
+        prog.builtins
+            .iter()
+            .find(|(x, _)| *x == b)
+            .map(|(_, r)| *r)
+            .expect("only the relations the program reads are produced")
+    };
+    let names = s.names();
+    let mut cache: Vec<Id> = vec![UNDEFINED; s.state().bound];
+    let mut flat: Vec<Vec<Id>> = vec![Vec::new(); prog.rels.len()];
+    let mut failure: Option<Error> = None;
+    let dict = &mut store.dict;
+    let copies = &mut env.c.copies;
+    edb::all_facts(s, used, &mut |facts| {
+        if failure.is_some() {
+            return;
+        }
+        for (b, cells) in facts.drain(..) {
+            let r = rel_of(b);
+            for cell in cells {
+                let id = match cell {
+                    Cell::Node(h) => node_id(&mut cache, dict, &names, h, copies),
+                    Cell::Term(t) => dict.intern(t, copies),
+                };
+                match id {
+                    Ok(id) => flat[r].push(id),
+                    Err(e) => {
+                        failure = Some(e);
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    if let Some(e) = failure {
+        return Err(e.into());
+    }
+    for (_, r) in &prog.builtins {
+        let info = &prog.rels[*r];
+        let tuples = sort_tuples(info.arity, std::mem::take(&mut flat[*r]));
+        let n = tuples.len() / info.arity;
+        charge(env.c, env.limits, (n * info.indexes.len()) as u64)?;
+        store.rels[*r] = Rel::from_sorted(info, &tuples, vec![1; n]);
+    }
+    Ok(())
+}
+
+fn node_id(
+    cache: &mut [Id],
+    dict: &mut Dict,
+    names: &NamesView,
+    h: Handle,
+    copies: &mut u64,
+) -> Result<Id> {
+    let slot = &mut cache[h as usize];
+    if *slot == UNDEFINED {
+        *slot = dict.intern(Term::Str(names.arc(h)), copies)?;
+    }
+    Ok(*slot)
+}
+
+fn fresh_count(env: &mut Env<'_>, store: &mut Store, stratum: &Stratum) -> R<()> {
+    let prog = env.prog;
+    let rel = stratum.rels[0];
+    let mut counts: BTreeMap<Vec<Id>, u64> = BTreeMap::new();
+    for (vals, _) in &prog.facts[rel] {
+        *counts.entry(vals.clone()).or_default() += 1;
+    }
+    {
+        let Store { dict, rels, .. } = &mut *store;
+        let mut ctx = env.ctx(rels, rels, dict);
+        for &ri in &stratum.rules {
+            let rule = &prog.rules[ri];
+            let mut b = vec![0; rule.nvars];
+            ctx.run(&rule.full, 0, &mut b, &mut |_, b| {
+                *counts.entry(head_tuple(&rule.head_args, b)).or_default() += 1;
+                Ok(true)
+            })?;
+        }
+    }
+    let info = &prog.rels[rel];
+    let mut flat = Vec::with_capacity(counts.len() * info.arity);
+    let mut metas = Vec::with_capacity(counts.len());
+    for (t, n) in counts {
+        flat.extend_from_slice(&t);
+        metas.push(n);
+    }
+    charge(env.c, env.limits, (metas.len() * info.indexes.len()) as u64)?;
+    store.rels[rel] = Rel::from_sorted(info, &flat, metas);
+    Ok(())
+}
+
+type Fresh = BTreeMap<RelId, BTreeSet<Vec<Id>>>;
+/// Receives the heads a round derives, with the current relations.
+type Sink<'a> = dyn FnMut(&[Rel], RelId, Vec<Id>) + 'a;
+type Frontier = BTreeMap<RelId, Vec<Vec<Id>>>;
+
+/// One semi-naive round: every match of the recursive rules' delta plans started from the
+/// `frontier` facts, handed to `sink` with the stratum's current relations.
+fn round(
+    env: &mut Env<'_>,
+    old: Option<&[Rel]>,
+    store: &mut Store,
+    stratum: &Stratum,
+    frontier: &Frontier,
+    split: Split,
+    sink: &mut Sink<'_>,
+) -> R<()> {
+    let prog = env.prog;
+    let Store { dict, rels, .. } = &mut *store;
+    let rels: &[Rel] = rels;
+    let mut ctx = env.ctx(old.unwrap_or(rels), rels, dict);
+    ctx.split = split;
+    for &ri in &stratum.rules {
+        let rule = &prog.rules[ri];
+        for (i, lit) in rule.lits.iter().enumerate() {
+            if !rule.recursive[i] {
+                continue;
+            }
+            let Lit::Pos { rel, .. } = lit else {
+                unreachable!("recursive literals are positive atoms")
+            };
+            let Some(delta) = frontier.get(rel) else {
+                continue;
+            };
+            let plan = rule.deltas[i].as_ref().expect("planned");
+            let mut b = vec![0; rule.nvars];
+            for t in delta {
+                if !bind(&plan.bind, t, &mut b) {
+                    continue;
+                }
+                ctx.run(&plan.steps, 0, &mut b, &mut |_, b| {
+                    sink(rels, rule.head, head_tuple(&rule.head_args, b));
+                    Ok(true)
+                })?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Inserts the facts of `fresh` with rank `rank`; returns those that were new.
+fn insert_round(env: &mut Env<'_>, store: &mut Store, fresh: Fresh, rank: u64) -> R<Frontier> {
+    let prog = env.prog;
+    let mut frontier: Frontier = BTreeMap::new();
+    for (r, set) in fresh {
+        let info = &prog.rels[r];
+        for t in set {
+            charge(env.c, env.limits, 1)?;
+            if store.rels[r]
+                .insert(info, &t, rank, &mut env.c.copies)
+                .is_none()
+            {
+                frontier.entry(r).or_default().push(t);
+            }
+        }
+    }
+    Ok(frontier)
+}
+
+/// Semi-naive evaluation of a recursive stratum. Facts derived in round `t` get rank
+/// `base + t`: every fact has a derivation whose premises in the stratum have lower ranks.
+fn fresh_recursive(env: &mut Env<'_>, store: &mut Store, stratum: &Stratum, done: u64) -> R<()> {
+    let prog = env.prog;
+    let base = store.next_rank;
+    let mut fresh: Fresh = BTreeMap::new();
+    for &r in &stratum.rels {
+        for (vals, _) in &prog.facts[r] {
+            fresh.entry(r).or_default().insert(vals.clone());
+        }
+    }
+    {
+        let Store { dict, rels, .. } = &mut *store;
+        let mut ctx = env.ctx(rels, rels, dict);
+        for &ri in &stratum.rules {
+            let rule = &prog.rules[ri];
+            if rule.recursive.iter().any(|x| *x) {
+                continue;
+            }
+            let mut b = vec![0; rule.nvars];
+            ctx.run(&rule.full, 0, &mut b, &mut |_, b| {
+                fresh
+                    .entry(rule.head)
+                    .or_default()
+                    .insert(head_tuple(&rule.head_args, b));
+                Ok(true)
+            })?;
+        }
+    }
+    let mut t = 0u64;
+    loop {
+        let frontier = insert_round(env, store, std::mem::take(&mut fresh), base + t)?;
+        limit_facts(env.limits, done + stratum_size(store, stratum))?;
+        if frontier.is_empty() {
+            break;
+        }
+        env.c.iterations += 1;
+        t += 1;
+        round(
+            env,
+            None,
+            store,
+            stratum,
+            &frontier,
+            Split::New,
+            &mut |rels, r, h| {
+                if !rels[r].facts.contains(&h) {
+                    fresh.entry(r).or_default().insert(h);
+                }
+            },
+        )?;
+    }
+    store.next_rank = base + t + 1;
+    Ok(())
+}
+
+fn fresh_aggregate(env: &mut Env<'_>, store: &mut Store, a: usize) -> R<()> {
+    let prog = env.prog;
+    let agg = &prog.aggs[a];
+    let mut groups: BTreeMap<Vec<Id>, Acc> = BTreeMap::new();
+    {
+        let Store { dict, rels, .. } = &mut *store;
+        let mut ctx = env.ctx(rels, rels, dict);
+        let mut b = vec![0; agg.nvars];
+        ctx.run(&agg.full, 0, &mut b, &mut |dict, b| {
+            let key: Vec<Id> = agg.key.iter().map(|v| b[*v as usize]).collect();
+            let v = agg.expr.as_ref().and_then(|e| eval(dict, e, b));
+            groups
+                .entry(key)
+                .or_insert_with(|| Acc::new(agg.func))
+                .add(v);
+            Ok(true)
+        })?;
+    }
+    let info = &prog.rels[agg.rel];
+    let n = groups.len();
+    let mut flat = Vec::with_capacity(n * info.arity);
+    for (key, acc) in groups {
+        flat.extend_from_slice(&key);
+        flat.push(acc.finish(&mut store.dict, &mut env.c.copies)?);
+    }
+    charge(env.c, env.limits, n as u64)?;
+    store.rels[agg.rel] = Rel::from_sorted(info, &flat, vec![1; n]);
+    Ok(())
+}
+
+/// Net changes per relation, `(tuple, +1 inserted / -1 deleted)`.
+pub(crate) type Changes = Vec<Vec<(Vec<Id>, i8)>>;
+
+/// Advances `old` to the version whose snapshot facts differ by `deleted` and `inserted`.
+pub(crate) fn update(
+    env: &mut Env<'_>,
+    old: &Store,
+    deleted: &[TermFact],
+    inserted: &[TermFact],
+) -> R<Store> {
+    let prog = env.prog;
+    let mut new = old.clone();
+    let mut chg: Changes = vec![Vec::new(); prog.rels.len()];
+    let rel_of = |b: Builtin| {
+        prog.builtins
+            .iter()
+            .find(|(x, _)| *x == b)
+            .map(|(_, r)| *r)
+            .expect("only the relations the program reads change")
+    };
+    for (b, terms) in deleted {
+        let r = rel_of(*b);
+        let ids: Option<Vec<Id>> = terms.iter().map(|t| new.dict.lookup(t)).collect();
+        let Some(ids) = ids else { continue };
+        charge(env.c, env.limits, 1)?;
+        if new.rels[r]
+            .remove(&prog.rels[r], &ids, &mut env.c.copies)
+            .is_some()
+        {
+            chg[r].push((ids, -1));
+            env.c.changed_facts += 1;
+        }
+    }
+    for (b, terms) in inserted {
+        let r = rel_of(*b);
+        let mut ids = Vec::with_capacity(terms.len());
+        for t in terms {
+            ids.push(new.dict.intern(t.clone(), &mut env.c.copies)?);
+        }
+        charge(env.c, env.limits, 1)?;
+        if new.rels[r]
+            .insert(&prog.rels[r], &ids, 1, &mut env.c.copies)
+            .is_none()
+        {
+            chg[r].push((ids, 1));
+            env.c.changed_facts += 1;
+        }
+    }
+    let mut done = 0u64;
+    for stratum in &prog.strata {
+        let touched = stratum.reads.iter().any(|r| !chg[*r].is_empty());
+        if touched {
+            match stratum.kind {
+                StratumKind::Static => {}
+                StratumKind::Count => update_count(env, old, &mut new, &mut chg, stratum)?,
+                StratumKind::Recursive => {
+                    update_recursive(env, old, &mut new, &mut chg, stratum, done)?
+                }
+                StratumKind::Aggregate(a) => update_aggregate(env, old, &mut new, &mut chg, a)?,
+            }
+        }
+        done += stratum_size(&new, stratum);
+        limit_facts(env.limits, done)?;
+    }
+    Ok(new)
+}
+
+/// Counting: the change of every fact's number of derivations is the sum, over the literals
+/// whose relation changed, of the derivations through that literal's changes, with the
+/// literals before it read in the new version and those after it in the old one (the
+/// telescoping identity of products), signed by the change.
+fn update_count(
+    env: &mut Env<'_>,
+    old: &Store,
+    new: &mut Store,
+    chg: &mut Changes,
+    stratum: &Stratum,
+) -> R<()> {
+    let prog = env.prog;
+    let rel = stratum.rels[0];
+    let mut delta: BTreeMap<Vec<Id>, i64> = BTreeMap::new();
+    {
+        let Store { dict, rels, .. } = &mut *new;
+        let mut ctx = env.ctx(&old.rels, rels, dict);
+        for &ri in &stratum.rules {
+            let rule = &prog.rules[ri];
+            for (i, lit) in rule.lits.iter().enumerate() {
+                match lit.reads() {
+                    Some(r) if !chg[r].is_empty() => {}
+                    _ => continue,
+                }
+                let entries = ctx.entries(lit, chg)?;
+                let plan = rule.deltas[i].as_ref().expect("planned");
+                ctx.split = Split::At(i);
+                let mut b = vec![0; rule.nvars];
+                for (vals, sign) in &entries {
+                    if !bind(&plan.bind, vals, &mut b) {
+                        continue;
+                    }
+                    ctx.run(&plan.steps, 0, &mut b, &mut |_, b| {
+                        *delta.entry(head_tuple(&rule.head_args, b)).or_default() +=
+                            i64::from(*sign);
+                        Ok(true)
+                    })?;
+                }
+            }
+        }
+    }
+    let info = &prog.rels[rel];
+    for (h, d) in delta {
+        if d == 0 {
+            continue;
+        }
+        charge(env.c, env.limits, 1)?;
+        let before = new.rels[rel].facts.get(&h).copied().unwrap_or(0);
+        let after = i64::try_from(before)
+            .ok()
+            .and_then(|x| x.checked_add(d))
+            .and_then(|x| u64::try_from(x).ok())
+            .ok_or_else(|| internal("a derivation count became negative"))?;
+        if after == 0 {
+            new.rels[rel].remove(info, &h, &mut env.c.copies);
+            chg[rel].push((h, -1));
+            env.c.deleted += 1;
+        } else {
+            new.rels[rel].insert(info, &h, after, &mut env.c.copies);
+            if before == 0 {
+                chg[rel].push((h, 1));
+                env.c.inserted += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Delete and rederive: overdelete every fact with a derivation through a lost fact (in the
+/// old materialization), rederive those still derivable from what remains in one step, then
+/// insert semi-naively from the rederived facts and the gained ones. Rederived and inserted
+/// facts get ranks above every rank in use, so the rank order stays well-founded.
+fn update_recursive(
+    env: &mut Env<'_>,
+    old: &Store,
+    new: &mut Store,
+    chg: &mut Changes,
+    stratum: &Stratum,
+    done: u64,
+) -> R<()> {
+    let prog = env.prog;
+    let srels = &stratum.rels;
+    let lower = |r: RelId| !srels.contains(&r);
+    // 1. Overdeletion, in the old materialization.
+    let mut gone: Fresh = BTreeMap::new();
+    let mut frontier: Frontier = BTreeMap::new();
+    {
+        let Store { dict, rels, .. } = &mut *new;
+        let mut ctx = env.ctx(&old.rels, rels, dict);
+        ctx.split = Split::Old;
+        for &ri in &stratum.rules {
+            let rule = &prog.rules[ri];
+            for (i, lit) in rule.lits.iter().enumerate() {
+                match lit.reads() {
+                    Some(r) if lower(r) && !chg[r].is_empty() => {}
+                    _ => continue,
+                }
+                let entries = ctx.entries(lit, chg)?;
+                let plan = rule.deltas[i].as_ref().expect("planned");
+                let mut b = vec![0; rule.nvars];
+                for (vals, sign) in &entries {
+                    if *sign > 0 || !bind(&plan.bind, vals, &mut b) {
+                        continue;
+                    }
+                    ctx.run(&plan.steps, 0, &mut b, &mut |_, b| {
+                        let h = head_tuple(&rule.head_args, b);
+                        if gone.entry(rule.head).or_default().insert(h.clone()) {
+                            frontier.entry(rule.head).or_default().push(h);
+                        }
+                        Ok(true)
+                    })?;
+                }
+            }
+        }
+    }
+    while !frontier.is_empty() {
+        let mut next: Frontier = BTreeMap::new();
+        round(
+            env,
+            Some(&old.rels),
+            new,
+            stratum,
+            &frontier,
+            Split::Old,
+            &mut |_, r, h| {
+                if gone.entry(r).or_default().insert(h.clone()) {
+                    next.entry(r).or_default().push(h);
+                }
+            },
+        )?;
+        frontier = next;
+    }
+    for (r, set) in &gone {
+        let info = &prog.rels[*r];
+        for t in set {
+            charge(env.c, env.limits, 1)?;
+            new.rels[*r].remove(info, t, &mut env.c.copies);
+            env.c.overdeleted += 1;
+        }
+    }
+    // 2. Rederivation: one step from what remains. 3. Facts gained through lower literals.
+    let mut fresh: Fresh = BTreeMap::new();
+    {
+        let Store { dict, rels, .. } = &mut *new;
+        let rels: &[Rel] = rels;
+        let mut ctx = env.ctx(&old.rels, rels, dict);
+        for (r, set) in &gone {
+            let inline: BTreeSet<&Vec<Id>> = prog.facts[*r].iter().map(|(v, _)| v).collect();
+            for t in set {
+                let mut found = inline.contains(t);
+                for &ri in &stratum.rules {
+                    let rule = &prog.rules[ri];
+                    if found || rule.head != *r {
+                        continue;
+                    }
+                    let mut b = vec![0; rule.nvars];
+                    if !bind(&rule.bound.bind, t, &mut b) {
+                        continue;
+                    }
+                    ctx.run(&rule.bound.steps, 0, &mut b, &mut |_, _| {
+                        found = true;
+                        Ok(false)
+                    })?;
+                }
+                if found {
+                    fresh.entry(*r).or_default().insert(t.clone());
+                    ctx.c.rederived += 1;
+                }
+            }
+        }
+        for &ri in &stratum.rules {
+            let rule = &prog.rules[ri];
+            for (i, lit) in rule.lits.iter().enumerate() {
+                match lit.reads() {
+                    Some(r) if lower(r) && !chg[r].is_empty() => {}
+                    _ => continue,
+                }
+                let entries = ctx.entries(lit, chg)?;
+                let plan = rule.deltas[i].as_ref().expect("planned");
+                let mut b = vec![0; rule.nvars];
+                for (vals, sign) in &entries {
+                    if *sign < 0 || !bind(&plan.bind, vals, &mut b) {
+                        continue;
+                    }
+                    let fresh = &mut fresh;
+                    ctx.run(&plan.steps, 0, &mut b, &mut |_, b| {
+                        let h = head_tuple(&rule.head_args, b);
+                        if !rels[rule.head].facts.contains(&h) {
+                            fresh.entry(rule.head).or_default().insert(h);
+                        }
+                        Ok(true)
+                    })?;
+                }
+            }
+        }
+    }
+    // 4. Semi-naive insertion.
+    let base = new.next_rank;
+    let mut added: Frontier = BTreeMap::new();
+    let mut t = 0u64;
+    loop {
+        let frontier = insert_round(env, new, std::mem::take(&mut fresh), base + t)?;
+        limit_facts(env.limits, done + stratum_size(new, stratum))?;
+        if frontier.is_empty() {
+            break;
+        }
+        for (r, ts) in &frontier {
+            added.entry(*r).or_default().extend(ts.iter().cloned());
+        }
+        env.c.iterations += 1;
+        t += 1;
+        round(
+            env,
+            None,
+            new,
+            stratum,
+            &frontier,
+            Split::New,
+            &mut |rels, r, h| {
+                if !rels[r].facts.contains(&h) {
+                    fresh.entry(r).or_default().insert(h);
+                }
+            },
+        )?;
+    }
+    new.next_rank = base + t + 1;
+    // Net changes.
+    for (r, set) in &gone {
+        for h in set {
+            if !new.rels[*r].facts.contains(h) {
+                chg[*r].push((h.clone(), -1));
+                env.c.deleted += 1;
+            }
+        }
+    }
+    for (r, ts) in added {
+        for h in ts {
+            if !old.rels[r].facts.contains(&h) {
+                chg[r].push((h, 1));
+                env.c.inserted += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Aggregates: the groups whose matches changed (found from the changes of the body's
+/// literals, in the old version for lost matches and the new one for gained ones) are
+/// recomputed in the new version.
+fn update_aggregate(
+    env: &mut Env<'_>,
+    old: &Store,
+    new: &mut Store,
+    chg: &mut Changes,
+    a: usize,
+) -> R<()> {
+    let prog = env.prog;
+    let agg = &prog.aggs[a];
+    let mut values: Vec<(Vec<Id>, Option<Id>)> = Vec::new();
+    {
+        let Store { dict, rels, .. } = &mut *new;
+        let mut ctx = env.ctx(&old.rels, rels, dict);
+        let mut affected: BTreeSet<Vec<Id>> = BTreeSet::new();
+        for (i, lit) in agg.lits.iter().enumerate() {
+            match lit.reads() {
+                Some(r) if !chg[r].is_empty() => {}
+                _ => continue,
+            }
+            let entries = ctx.entries(lit, chg)?;
+            let plan = agg.deltas[i].as_ref().expect("planned");
+            let mut b = vec![0; agg.nvars];
+            for (vals, sign) in &entries {
+                ctx.split = if *sign < 0 { Split::Old } else { Split::New };
+                if !bind(&plan.bind, vals, &mut b) {
+                    continue;
+                }
+                ctx.run(&plan.steps, 0, &mut b, &mut |_, b| {
+                    affected.insert(agg.key.iter().map(|v| b[*v as usize]).collect());
+                    Ok(true)
+                })?;
+            }
+        }
+        ctx.split = Split::New;
+        for g in affected {
+            let mut b = vec![0; agg.nvars];
+            if !bind(&agg.group.bind, &g, &mut b) {
+                continue;
+            }
+            let mut acc = Acc::new(agg.func);
+            let mut any = false;
+            ctx.run(&agg.group.steps, 0, &mut b, &mut |dict, b| {
+                any = true;
+                acc.add(agg.expr.as_ref().and_then(|e| eval(dict, e, b)));
+                Ok(true)
+            })?;
+            let v = if any {
+                Some(acc.finish(ctx.dict, &mut ctx.c.copies)?)
+            } else {
+                None
+            };
+            values.push((g, v));
+        }
+    }
+    let info = &prog.rels[agg.rel];
+    for (g, v) in values {
+        let was = group_value(&old.rels[agg.rel], &g);
+        if was == v {
+            continue;
+        }
+        charge(env.c, env.limits, 1)?;
+        if let Some(w) = was {
+            let mut t = g.clone();
+            t.push(w);
+            new.rels[agg.rel].remove(info, &t, &mut env.c.copies);
+            chg[agg.rel].push((t, -1));
+        }
+        if let Some(v) = v {
+            let mut t = g;
+            t.push(v);
+            new.rels[agg.rel].insert(info, &t, 1, &mut env.c.copies);
+            chg[agg.rel].push((t, 1));
+        }
+    }
+    Ok(())
+}
+
+/// One step of an explanation, with interned values.
+pub(crate) struct RawStep {
+    pub(crate) rel: RelId,
+    pub(crate) tuple: Vec<Id>,
+    pub(crate) kind: RawKind,
+}
+
+pub(crate) enum RawKind {
+    Snapshot,
+    Fact(usize),
+    Rule {
+        rule: usize,
+        bindings: Vec<Id>,
+        premises: Vec<usize>,
+    },
+}
+
+/// A derivation of `tuple` (a fact of `rel` in `store`) down to snapshot facts and program
+/// facts, each fact explained once: for a derived fact, the first rule (in program order) with
+/// an instance that derives it, and among its instances the one whose bindings are smallest in
+/// the order of terms. In a recursive stratum only instances whose premises in the stratum have
+/// a lower rank than the fact qualify, which makes the derivation well-founded. `dict` is a
+/// scratch copy of the store's dictionary (rules may compute values).
+pub(crate) fn explain(
+    prog: &Program,
+    store: &Store,
+    dict: &mut Dict,
+    rel: RelId,
+    tuple: Vec<Id>,
+) -> Result<Vec<RawStep>> {
+    let mut steps = vec![RawStep {
+        rel,
+        tuple: tuple.clone(),
+        kind: RawKind::Snapshot,
+    }];
+    let mut memo: BTreeMap<(RelId, Vec<Id>), usize> = BTreeMap::new();
+    memo.insert((rel, tuple), 0);
+    let mut queue = VecDeque::from([0usize]);
+    let mut counters = Counters::default();
+    let limits = Limits {
+        max_facts: u64::MAX,
+        max_work: u64::MAX,
+        budget: u64::MAX,
+    };
+    while let Some(i) = queue.pop_front() {
+        let (rel, tuple) = (steps[i].rel, steps[i].tuple.clone());
+        if !matches!(prog.rels[rel].kind, RelKind::Defined) {
+            continue;
+        }
+        if let Some((_, clause)) = prog.facts[rel].iter().find(|(v, _)| *v == tuple) {
+            steps[i].kind = RawKind::Fact(*clause);
+            continue;
+        }
+        let stratum = &prog.strata[prog.rels[rel].stratum.expect("defined relations")];
+        let in_s: Vec<bool> = (0..prog.rels.len())
+            .map(|r| stratum.rels.contains(&r))
+            .collect();
+        let ranks = match (stratum.kind, store.rels[rel].facts.get(&tuple)) {
+            (StratumKind::Recursive, Some(r)) => Some((&in_s[..], *r)),
+            _ => None,
+        };
+        let mut chosen = None;
+        for &ri in &stratum.rules {
+            let rule = &prog.rules[ri];
+            if rule.head != rel {
+                continue;
+            }
+            let mut b = vec![0; rule.nvars];
+            if !bind(&rule.bound.bind, &tuple, &mut b) {
+                continue;
+            }
+            let mut ctx = Ctx {
+                prog,
+                old: &store.rels,
+                new: &store.rels,
+                dict,
+                c: &mut counters,
+                limits,
+                split: Split::New,
+                ranks,
+            };
+            let mut best: Option<Vec<Id>> = None;
+            let run = ctx.run(&rule.bound.steps, 0, &mut b, &mut |dict, b| {
+                let better = match &best {
+                    None => true,
+                    Some(cur) => {
+                        let mut o = Ordering::Equal;
+                        for (x, y) in b.iter().zip(cur) {
+                            o = dict.term(*x).cmp(dict.term(*y));
+                            if o != Ordering::Equal {
+                                break;
+                            }
+                        }
+                        o == Ordering::Less
+                    }
+                };
+                if better {
+                    best = Some(b.to_vec());
+                }
+                Ok(true)
+            });
+            match run {
+                Ok(_) => {}
+                Err(Stop::Fail(e)) => return Err(e),
+                Err(Stop::Budget) => unreachable!("explanations have no budget"),
+            }
+            if let Some(b) = best {
+                chosen = Some((ri, b));
+                break;
+            }
+        }
+        let Some((ri, bindings)) = chosen else {
+            return Err(Error::Algorithm(
+                "Datalog internal error: a stored fact has no derivation".into(),
+            ));
+        };
+        let rule = &prog.rules[ri];
+        let mut premises = Vec::new();
+        for lit in &rule.lits {
+            if let Lit::Pos { rel: pr, args } = lit {
+                let t = head_tuple(args, &bindings);
+                let next = steps.len();
+                let idx = *memo.entry((*pr, t.clone())).or_insert(next);
+                if idx == next {
+                    steps.push(RawStep {
+                        rel: *pr,
+                        tuple: t,
+                        kind: RawKind::Snapshot,
+                    });
+                    queue.push_back(idx);
+                }
+                premises.push(idx);
+            }
+        }
+        steps[i].kind = RawKind::Rule {
+            rule: ri,
+            bindings,
+            premises,
+        };
+    }
+    Ok(steps)
+}

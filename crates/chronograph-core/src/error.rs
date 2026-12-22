@@ -184,6 +184,9 @@ pub enum Error {
         /// Byte offset of the problem in the query text.
         position: usize,
     },
+    /// A resource limit of an evaluation was exceeded (for example the facts or work a
+    /// [`crate::datalog::Datalog`] evaluation may spend); the message names the limit.
+    LimitExceeded(String),
 }
 
 /// The node or edge an attribute error refers to (edges as given by the caller).
@@ -220,7 +223,9 @@ impl Error {
             | Error::CommitNotFound(_)
             | Error::RefNotFound(_)
             | Error::ParallelEdgeNotFound { .. } => ErrorKind::NotFound,
-            Error::Overflow(_) | Error::CapacityExceeded => ErrorKind::Overflow,
+            Error::Overflow(_) | Error::CapacityExceeded | Error::LimitExceeded(_) => {
+                ErrorKind::Overflow
+            }
             Error::Io { .. } | Error::Locked(_) => ErrorKind::Io,
             _ => ErrorKind::InvalidValue,
         }
@@ -364,6 +369,7 @@ impl fmt::Display for Error {
             Error::QuerySyntax { message, position } => {
                 write!(f, "query syntax error at byte {position}: {message}")
             }
+            Error::LimitExceeded(message) => write!(f, "limit exceeded: {message}"),
         }
     }
 }
