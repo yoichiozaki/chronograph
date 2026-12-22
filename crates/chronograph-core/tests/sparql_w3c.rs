@@ -1083,4 +1083,24 @@ fn w3c_sparql11_suite() {
         EXCLUDED.len(),
         "excluded tests not found"
     );
+    // The numbers of tests of each kind, also counted independently with rdflib (see
+    // tests/python/test_sparql.py).
+    let counts: Vec<(&str, usize)> = report
+        .counts
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.0))
+        .collect();
+    assert_eq!(
+        counts,
+        [
+            ("CSVResultFormatTest", 4),
+            ("NegativeSyntaxTest11", 49),
+            ("NegativeUpdateSyntaxTest11", 13),
+            ("PositiveSyntaxTest11", 68),
+            ("PositiveUpdateSyntaxTest11", 42),
+            ("QueryEvaluationTest", 254),
+            ("UpdateEvaluationTest", 94),
+        ]
+    );
+    assert_eq!((total, passed), (524, 514));
 }
