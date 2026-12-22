@@ -157,8 +157,9 @@ The program is split into strata in dependency order. A stratum is a relation de
 facts, one non-recursive relation, a set of mutually recursive relations, or one aggregate
 literal, whose groups live in a hidden relation. Each rule is compiled to a join plan: every
 atom is read through an index on the columns bound before it (each relation keeps a primary
-index and the column orders its plans need), the most selective atom is joined next, and filters
-(negated atoms, comparisons, tests, aggregates) run as soon as their variables are bound.
+index and the column orders its plans need), the atom with the most bound columns is joined
+next (a snapshot relation on ties), and filters (negated atoms, comparisons, tests, aggregates)
+run as soon as their variables are bound.
 Recursive strata are evaluated semi-naively: every round joins only the facts derived by the
 previous round with the others, and a fact's **rank** is the round that first derived it.
 
@@ -294,7 +295,7 @@ safe range). Program errors carry the position as a UTF-16 offset.
 ## Rust
 
 ```rust
-use chronograph_core::datalog::{Datalog, DatalogOptions, StepKind, Term};
+use chronograph_core::datalog::{Datalog, DatalogOptions, Term};
 use chronograph_core::UpdatePolicy;
 
 let options = DatalogOptions::new().with_policy(UpdatePolicy::Dynamic).with_max_facts(1_000_000);
