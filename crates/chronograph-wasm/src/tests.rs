@@ -1035,6 +1035,7 @@ fn algorithm_cases(other: i128) -> Vec<(&'static str, bool, String)> {
             "maximum_flow" | "maximum_flow_value" | "minimum_cut" => {
                 r#"{"source":"a","sink":"f"}"#.into()
             }
+            "multicommodity_flow" => r#"{"commodities":[["a","f"],["b","e",2]]}"#.into(),
             "steiner_tree" => r#"{"terminals":["a","e","f"]}"#.into(),
             "common_neighbors" => r#"{"u":"a","v":"b"}"#.into(),
             "jaccard_coefficient" => r#"{"pairs":[["a","d"],["b","c"]]}"#.into(),
@@ -1290,6 +1291,96 @@ fn version_lists_every_algorithm_once() {
     listed.sort_unstable();
     listed.dedup();
     assert_eq!(listed.len(), NAMES.len(), "duplicate algorithm names");
+}
+
+#[test]
+fn exact_results_are_rational_strings() {
+    let mut s = Session::new();
+    let h = create(&mut s, false, &EDGES);
+    let snapshot = core_graph(false, &EDGES);
+    let run = |s: &mut Session, args: &str| {
+        ok(
+            s,
+            &format!(
+                r#"{{"op":"run","snapshot":{h},"algorithm":"multicommodity_flow","args":{args}}}"#
+            ),
+        )
+    };
+    // The same answer as the core, rationals as "p/q".
+    let flow = run(
+        &mut s,
+        r#"{"commodities":[["a","f",{"$int":"3"}],["b","e","3/2"]],"objective":"max_concurrent"}"#,
+    );
+    let list = [
+        alg::Commodity::new("a", "f", Some(3.into())),
+        alg::Commodity::new("b", "e", Some("3/2".parse().unwrap())),
+    ];
+    let core =
+        alg::multicommodity_flow(&snapshot, &list, alg::FlowObjective::MaxConcurrent).unwrap();
+    let v = core.value().unwrap();
+    assert_eq!(
+        text(flow.at("value")),
+        format!("{}/{}", v.numer(), v.denom())
+    );
+    assert_eq!(text(flow.at("bound")), text(flow.at("value")));
+    assert_eq!(text(flow.at("status")), "optimal");
+    let cost = run(
+        &mut s,
+        r#"{"commodities":[["a","f",1]],"objective":"min_cost","cost":"cost"}"#,
+    );
+    // The cheapest a-f route under the cost attribute (weight + 0.5 per edge): a-c-d-f.
+    assert_eq!(text(cost.at("value")), "11/2");
+    for bad in [
+        r#"{"commodities":[["a"]]}"#,
+        r#"{"commodities":[["a","f","x"]]}"#,
+        r#"{"commodities":[["a","f",1]],"objective":"fastest"}"#,
+        r#"{"commodities":[["a","f",1]],"costs":"cost"}"#,
+    ] {
+        let e = err(
+            &mut s,
+            &format!(
+                r#"{{"op":"run","snapshot":{h},"algorithm":"multicommodity_flow","args":{bad}}}"#
+            ),
+        );
+        assert_eq!(name(&e), "RequestError", "{bad}");
+    }
+    let e = err(
+        &mut s,
+        &format!(
+            r#"{{"op":"run","snapshot":{h},"algorithm":"multicommodity_flow","args":{{"commodities":[["a","a"]]}}}}"#
+        ),
+    );
+    assert_eq!(name(&e), "InvalidValueError");
+    // Linear programs, dense and sparse rows.
+    let lp = ok(
+        &mut s,
+        r#"{"op":"linear_program","objective":[3,2],"constraints":[[[1,1],"<=",4],[{"0":1,"1":3},"<=",9]],
+            "bounds":[[0,3],[0,null]],"maximize":true}"#,
+    );
+    assert_eq!(text(lp.at("status")), "optimal");
+    assert_eq!(text(lp.at("objective")), "11/1");
+    assert_eq!(lp.at("x").to_text(), r#"["3/1","1/1"]"#);
+    assert_eq!(lp.at("duals").to_text(), r#"["2/1","0/1"]"#);
+    let infeasible = ok(
+        &mut s,
+        r#"{"op":"linear_program","objective":["1/3"],"constraints":[[[1],">=",2.5]],"bounds":[0,1]}"#,
+    );
+    assert_eq!(text(infeasible.at("status")), "infeasible");
+    assert_eq!(infeasible.at("x").to_text(), "[]");
+    for bad in [
+        r#"{"op":"linear_program","objective":[1],"constraints":[[[1],"<",1]]}"#,
+        r#"{"op":"linear_program","objective":[1,2],"constraints":[[[1],"<=",1]]}"#,
+        r#"{"op":"linear_program","objective":["x"]}"#,
+        r#"{"op":"linear_program","objective":[1],"bounds":[[0,1],[0,1]]}"#,
+        r#"{"op":"linear_program","objective":[1],"maximise":true}"#,
+    ] {
+        assert_eq!(name(&err(&mut s, bad)), "RequestError", "{bad}");
+    }
+    let e = err(
+        &mut s,
+        r#"{"op":"linear_program","objective":[1],"bounds":[[2,1]]}"#,
+    );
+    assert_eq!(name(&e), "InvalidValueError");
 }
 
 /// Valid arguments for every generator.

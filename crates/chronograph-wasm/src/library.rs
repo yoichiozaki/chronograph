@@ -237,6 +237,7 @@ pub(crate) const NAMES: &[&str] = &[
     "minimum_edge_cut",
     "minimum_node_cut",
     "stoer_wagner",
+    "multicommodity_flow",
     // Trees, matching, tours
     "minimum_spanning_forest",
     "minimum_spanning_edges",
@@ -710,6 +711,7 @@ pub(crate) fn run(
             let (value, halves) = alg::stoer_wagner(s, weighted(true)?)?;
             cut(value, halves)
         }
+        "multicommodity_flow" => Output::Value(crate::exact::multicommodity_flow(s, a)?),
         "minimum_spanning_forest" => json(chronograph_core::minimum_spanning_forest(s)?),
         "minimum_spanning_edges" => json(alg::minimum_spanning_edges(
             s,

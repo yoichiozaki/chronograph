@@ -321,6 +321,24 @@ check("summaries skip the digest on request", () => {
   cg.release([quick.snapshot]);
 });
 
+check("exact rationals cross as p/q strings", () => {
+  const flow = cg.run(base.snapshot, "multicommodity_flow", {
+    commodities: [["a", "f", 3n], ["b", "e", "3/2"]],
+    objective: "max_concurrent",
+  });
+  // Both commodities cross c-d (capacity 1): 4.5 units of demand, so λ = 2/9.
+  assert.deepEqual([flow.status, flow.value, flow.bound], ["optimal", "2/9", "2/9"]);
+  const lp = cg.call("linear_program", {
+    objective: [3, 2],
+    constraints: [[[1, 1], "<=", 4], [{ 0: 1, 1: 3 }, "<=", 9]],
+    bounds: [[0, 3], [0, null]],
+    maximize: true,
+  });
+  assert.deepEqual([lp.status, lp.objective, lp.x], ["optimal", "11/1", ["3/1", "1/1"]]);
+  const [p, q] = lp.duals[0].split("/").map(BigInt);
+  assert.equal(p / q, 2n);
+});
+
 check("create() reports unknown options instead of ignoring them", () => {
   const before = cg.call("handles").snapshots;
   for (const options of [{ directd: false }, { edit: [{ op: "add_node", id: "a" }] }, { directed: false, mesage: "x" }]) {

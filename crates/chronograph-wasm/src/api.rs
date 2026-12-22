@@ -756,6 +756,7 @@ impl Session {
                     library::Output::Snapshot(s) => Out::Snapshot(s),
                 }
             }
+            "linear_program" => Out::Value(crate::exact::linear_program(a)?),
             "to_bytes" => {
                 let s = self.snapshot(a, "snapshot")?;
                 Out::Value(obj([("data", Json::Str(base64_encode(&s.to_bytes())))]))
