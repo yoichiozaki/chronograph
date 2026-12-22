@@ -506,11 +506,15 @@ fn first_removal(
                 continue;
             };
             if c.closed || c.predicates.contains(p) {
+                let term = |id: &str| {
+                    crate::rdf::Term::from_node_id(id)
+                        .map_or_else(|_| id.to_string(), |t| t.to_ntriples())
+                };
                 return Some(format!(
-                    "triple <{}> <{p}> {} removed in version {} (the conservative policy \
+                    "triple {} <{p}> {} removed in version {} (the conservative policy \
                      rebuilds after removals the shapes read)",
-                    names.get(ch.u),
-                    names.get(ch.v),
+                    term(names.get(ch.u)),
+                    term(names.get(ch.v)),
                     meta.id()
                 ));
             }

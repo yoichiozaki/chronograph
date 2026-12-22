@@ -1314,7 +1314,10 @@ fn shacl_inverse_steps_seed_the_dependency_search() {
     let v = shacl_history(
         "ex:S sh:targetNode ex:a ;
            sh:property [ sh:path [ sh:inversePath ex:knows ] ; sh:maxCount 1 ] .",
-        &["ex:b ex:knows ex:a .", "ex:b ex:knows ex:a . ex:c ex:knows ex:a ."],
+        &[
+            "ex:b ex:knows ex:a .",
+            "ex:b ex:knows ex:a . ex:c ex:knows ex:a .",
+        ],
     );
     assert_eq!(v.mode(), UpdateMode::Incremental);
     assert_eq!(v.result_count(), 1);
@@ -1340,7 +1343,10 @@ fn shacl_dependency_search_follows_nested_shapes() {
 fn shacl_target_objects_of_follow_their_predicate() {
     let v = shacl_history(
         "ex:S sh:targetObjectsOf ex:owns ; sh:property [ sh:path ex:serial ; sh:minCount 1 ] .",
-        &["ex:a ex:name \"A\" .", "ex:a ex:name \"A\" ; ex:owns ex:car ."],
+        &[
+            "ex:a ex:name \"A\" .",
+            "ex:a ex:name \"A\" ; ex:owns ex:car .",
+        ],
     );
     assert_eq!(v.focus_node_count(), 1);
     assert_eq!(v.result_count(), 1);
@@ -1364,9 +1370,8 @@ fn shacl_subclass_changes_reach_class_targets() {
 #[test]
 fn shacl_conservative_policy_rebuilds_after_a_removal() {
     use chronograph_core::shacl::Validator;
-    let shapes = shacl_shapes(
-        "ex:S sh:targetNode ex:a ; sh:property [ sh:path ex:name ; sh:minCount 1 ] .",
-    );
+    let shapes =
+        shacl_shapes("ex:S sh:targetNode ex:a ; sh:property [ sh:path ex:name ; sh:minCount 1 ] .");
     let mut g = Graph::new_multi(true);
     let first = shacl_load(&mut g, "ex:a ex:name \"A\" .");
     let v = Validator::build(&first, &shapes).unwrap();
@@ -1380,9 +1385,8 @@ fn shacl_conservative_policy_rebuilds_after_a_removal() {
 #[test]
 fn shacl_sibling_results_are_independent() {
     use chronograph_core::shacl::Validator;
-    let shapes = shacl_shapes(
-        "ex:S sh:targetNode ex:a ; sh:property [ sh:path ex:name ; sh:maxCount 1 ] .",
-    );
+    let shapes =
+        shacl_shapes("ex:S sh:targetNode ex:a ; sh:property [ sh:path ex:name ; sh:maxCount 1 ] .");
     let mut g = Graph::new_multi(true);
     let base = shacl_load(&mut g, "ex:a ex:name \"A\" .");
     let v = Validator::build_with(&base, &shapes, UpdatePolicy::Dynamic, None).unwrap();

@@ -3,7 +3,7 @@
 
 use chronograph_core as core;
 use core::rdf::{self, Format};
-use core::shacl::{Path, Shapes, ShaclStats, ValidationResult, Validator};
+use core::shacl::{Path, ShaclStats, Shapes, ValidationResult, Validator};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyString};
 
@@ -202,7 +202,11 @@ impl PyValidator {
 
     /// The results of one focus node, sorted.
     fn results_for(&self, node: &str) -> Vec<ResultTuple> {
-        self.inner.results_for(node).iter().map(result_tuple).collect()
+        self.inner
+            .results_for(node)
+            .iter()
+            .map(result_tuple)
+            .collect()
     }
 
     /// The report graph as the root snapshot of a new lineage.

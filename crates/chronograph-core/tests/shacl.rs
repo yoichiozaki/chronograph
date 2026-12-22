@@ -22,8 +22,13 @@ fn shapes(ttl: &str) -> Shapes {
 }
 
 fn load(g: &mut Graph, ttl: &str) {
-    rdf::load_into(g, &format!("{PREFIXES}{ttl}"), Format::Turtle, &ParseOptions::default())
-        .expect("data");
+    rdf::load_into(
+        g,
+        &format!("{PREFIXES}{ttl}"),
+        Format::Turtle,
+        &ParseOptions::default(),
+    )
+    .expect("data");
 }
 
 fn ex(local: &str) -> String {
@@ -195,16 +200,32 @@ fn pool() -> Vec<Triple> {
         }
         out.push((p.clone(), ex("email"), literal("\"x@example.org\"")));
         out.push((p.clone(), ex("school"), ex("s")));
-        out.push((p.clone(), ex("tag"), literal(["\"a\"", "\"b\"", "\"c\""][i % 3])));
+        out.push((
+            p.clone(),
+            ex("tag"),
+            literal(["\"a\"", "\"b\"", "\"c\""][i % 3]),
+        ));
     }
     for c in &companies {
         out.push((c.clone(), ex("label"), literal("\"ACME\"")));
         out.push((c.clone(), ex("founded"), literal("\"1999\"")));
     }
     out.push((ex("p0"), ex("tag"), literal("\"a\"")));
-    out.push((ex("Student"), rdf::RDF_TYPE.to_string(), "http://www.w3.org/2000/01/rdf-schema#Class".into()));
-    out.push((ex("Student"), "http://www.w3.org/2000/01/rdf-schema#subClassOf".into(), ex("Person")));
-    out.push((ex("Company"), "http://www.w3.org/2000/01/rdf-schema#subClassOf".into(), ex("Thing")));
+    out.push((
+        ex("Student"),
+        rdf::RDF_TYPE.to_string(),
+        "http://www.w3.org/2000/01/rdf-schema#Class".into(),
+    ));
+    out.push((
+        ex("Student"),
+        "http://www.w3.org/2000/01/rdf-schema#subClassOf".into(),
+        ex("Person"),
+    ));
+    out.push((
+        ex("Company"),
+        "http://www.w3.org/2000/01/rdf-schema#subClassOf".into(),
+        ex("Thing"),
+    ));
     out
 }
 
@@ -224,8 +245,13 @@ fn ntriples(model: &BTreeSet<Triple>) -> String {
 
 fn commit(parent: &Snapshot, model: &BTreeSet<Triple>, message: &str) -> Snapshot {
     let mut g = parent.branch();
-    rdf::load_into(&mut g, &ntriples(model), Format::NTriples, &ParseOptions::default())
-        .expect("load");
+    rdf::load_into(
+        &mut g,
+        &ntriples(model),
+        Format::NTriples,
+        &ParseOptions::default(),
+    )
+    .expect("load");
     g.commit(message)
 }
 
@@ -241,9 +267,8 @@ fn random_histories_match_fresh_validation() {
         let mut models: Vec<BTreeSet<Triple>> = vec![BTreeSet::new()];
         let mut snapshots = vec![root.clone()];
         let policies = [UpdatePolicy::Dynamic, UpdatePolicy::Conservative];
-        let mut validators: Vec<[Validator; 2]> = vec![policies.map(|p| {
-            Validator::build_with(&root, &shapes, p, None).expect("build")
-        })];
+        let mut validators: Vec<[Validator; 2]> =
+            vec![policies.map(|p| Validator::build_with(&root, &shapes, p, None).expect("build"))];
         for step in 0..30 {
             let parent = if rng.below(4) == 0 {
                 rng.below(snapshots.len())
@@ -277,14 +302,19 @@ fn random_histories_match_fresh_validation() {
             }
             // A jump from the root of the history.
             let jumped = validators[0][0].at(&snap).expect("jump");
-            check_equal_to_fresh(&jumped, &format!("history {history} step {step} from the root"));
+            check_equal_to_fresh(
+                &jumped,
+                &format!("history {history} step {step} from the root"),
+            );
             versions += 1;
             models.push(model);
             snapshots.push(snap);
             validators.push([next[0].clone(), next[1].clone()]);
         }
     }
-    println!("{versions} versions: {incremental} incremental updates, {rebuilds} rebuilds ({reasons:?})");
+    println!(
+        "{versions} versions: {incremental} incremental updates, {rebuilds} rebuilds ({reasons:?})"
+    );
     assert_eq!(versions, 720);
     assert!(incremental > 800, "{incremental} incremental updates");
     assert!(rebuilds > 20, "{rebuilds} rebuilds");
@@ -298,11 +328,17 @@ fn changes_deep_in_paths_revalidate_their_focus_nodes() {
                          sh:class ex:C ] .",
     );
     let mut g = Graph::new_multi(true);
-    load(&mut g, "ex:a ex:p ex:b . ex:c ex:q ex:b . ex:c ex:r ex:d . ex:c a ex:C . ex:d a ex:C .");
+    load(
+        &mut g,
+        "ex:a ex:p ex:b . ex:c ex:q ex:b . ex:c ex:r ex:d . ex:c a ex:C . ex:d a ex:C .",
+    );
     let v1 = Validator::build_with(&g.commit("v1"), &s, UpdatePolicy::Dynamic, None).unwrap();
     assert!(v1.conforms());
     // Two steps through an inverse and a closure away from the focus node.
-    load(&mut g, "ex:a ex:p ex:b . ex:c ex:q ex:b . ex:c ex:r ex:d . ex:c a ex:C . ex:d ex:r ex:e .");
+    load(
+        &mut g,
+        "ex:a ex:p ex:b . ex:c ex:q ex:b . ex:c ex:r ex:d . ex:c a ex:C . ex:d ex:r ex:e .",
+    );
     let v2 = v1.at(&g.commit("v2")).unwrap();
     assert_eq!(v2.mode(), UpdateMode::Incremental);
     assert_eq!(
@@ -315,7 +351,10 @@ fn changes_deep_in_paths_revalidate_their_focus_nodes() {
     assert_eq!(v2.stats().affected_focus_nodes, 1);
     check_equal_to_fresh(&v2, "deep path");
     // Breaking the path in the middle removes the results.
-    load(&mut g, "ex:a ex:p ex:b . ex:c ex:r ex:d . ex:c a ex:C . ex:d ex:r ex:e .");
+    load(
+        &mut g,
+        "ex:a ex:p ex:b . ex:c ex:r ex:d . ex:c a ex:C . ex:d ex:r ex:e .",
+    );
     let v3 = v2.at(&g.commit("v3")).unwrap();
     assert!(v3.conforms());
     check_equal_to_fresh(&v3, "broken path");
@@ -331,12 +370,18 @@ fn nested_shapes_are_followed_through_references() {
          ex:Address a sh:NodeShape ; sh:property [ sh:path ex:city ; sh:minCount 1 ] .",
     );
     let mut g = Graph::new_multi(true);
-    load(&mut g, "ex:o1 a ex:Order ; ex:customer ex:k . ex:o2 a ex:Order ; ex:customer ex:k .
-                  ex:o3 a ex:Order . ex:k ex:address ex:ad . ex:ad ex:city \"Kyoto\" .");
+    load(
+        &mut g,
+        "ex:o1 a ex:Order ; ex:customer ex:k . ex:o2 a ex:Order ; ex:customer ex:k .
+                  ex:o3 a ex:Order . ex:k ex:address ex:ad . ex:ad ex:city \"Kyoto\" .",
+    );
     let v1 = Validator::build_with(&g.commit("v1"), &s, UpdatePolicy::Dynamic, None).unwrap();
     assert!(v1.conforms());
-    load(&mut g, "ex:o1 a ex:Order ; ex:customer ex:k . ex:o2 a ex:Order ; ex:customer ex:k .
-                  ex:o3 a ex:Order . ex:k ex:address ex:ad .");
+    load(
+        &mut g,
+        "ex:o1 a ex:Order ; ex:customer ex:k . ex:o2 a ex:Order ; ex:customer ex:k .
+                  ex:o3 a ex:Order . ex:k ex:address ex:ad .",
+    );
     let v2 = v1.at(&g.commit("v2")).unwrap();
     assert_eq!(v2.mode(), UpdateMode::Incremental);
     assert_eq!(
@@ -366,7 +411,10 @@ fn target_membership_follows_types_subjects_and_objects() {
     load(&mut g, "ex:a ex:knows ex:b .");
     let v1 = Validator::build_with(&g.commit("v1"), &s, UpdatePolicy::Dynamic, None).unwrap();
     assert_eq!(v1.focus_node_count(), 0);
-    load(&mut g, "ex:a ex:knows ex:b . ex:a a ex:Person . ex:b ex:owns ex:car .");
+    load(
+        &mut g,
+        "ex:a ex:knows ex:b . ex:a a ex:Person . ex:b ex:owns ex:car .",
+    );
     let v2 = v1.at(&g.commit("v2")).unwrap();
     assert_eq!(v2.mode(), UpdateMode::Incremental);
     assert_eq!(v2.focus_node_count(), 3);
@@ -397,7 +445,10 @@ fn class_hierarchy_changes_rebuild_only_when_they_matter() {
     let v1 = Validator::build_with(&g.commit("v1"), &s, UpdatePolicy::Dynamic, None).unwrap();
     assert!(v1.conforms());
     // A subclass of an unrelated class changes nothing the shapes use.
-    load(&mut g, "ex:s a ex:Student . ex:x a ex:Animal . ex:Cat rdfs:subClassOf ex:Animal .");
+    load(
+        &mut g,
+        "ex:s a ex:Student . ex:x a ex:Animal . ex:Cat rdfs:subClassOf ex:Animal .",
+    );
     let v2 = v1.at(&g.commit("v2")).unwrap();
     assert_eq!(v2.mode(), UpdateMode::Incremental);
     // Students become persons: every student is a new focus node.
@@ -440,12 +491,17 @@ fn the_conservative_policy_rebuilds_after_removals_the_shapes_read() {
     assert_eq!(v3.mode(), UpdateMode::Rebuild);
     let reason = v3.stats().reason.clone().unwrap();
     assert!(
-        reason.contains("<http://example.org/name>") && reason.contains("removed"),
+        reason.starts_with(
+            "triple <http://example.org/a> <http://example.org/name> \"A\" removed in version "
+        ),
         "{reason}"
     );
     assert_eq!(summary(&v3).len(), 1);
     // The dynamic policy maintains the same removal.
-    let v3d = v2.with_policy(UpdatePolicy::Dynamic).at(v3.snapshot()).unwrap();
+    let v3d = v2
+        .with_policy(UpdatePolicy::Dynamic)
+        .at(v3.snapshot())
+        .unwrap();
     assert_eq!(v3d.mode(), UpdateMode::Incremental);
     assert_eq!(v3d.results(), v3.results());
 }
@@ -475,7 +531,10 @@ fn updates_that_reach_most_focus_nodes_rebuild_with_a_reason() {
     );
     check_equal_to_fresh(&v2, "budget");
     // A change no focus node reads is cheap.
-    load(&mut g, &format!("{members} ex:new ex:memberOf ex:club . ex:m1 ex:name \"x\" ."));
+    load(
+        &mut g,
+        &format!("{members} ex:new ex:memberOf ex:club . ex:m1 ex:name \"x\" ."),
+    );
     let v3 = v2.at(&g.commit("v3")).unwrap();
     assert_eq!(v3.mode(), UpdateMode::Incremental);
     assert_eq!(v3.stats().affected_focus_nodes, 0);
@@ -488,16 +547,30 @@ fn statistics_count_the_work_of_an_update() {
            sh:property [ sh:path ex:age ; sh:maxCount 1 ] .",
     );
     let mut g = Graph::new_multi(true);
-    load(&mut g, "ex:a a ex:P ; ex:age 1 . ex:b a ex:P ; ex:age 2 . ex:c a ex:P .");
+    load(
+        &mut g,
+        "ex:a a ex:P ; ex:age 1 . ex:b a ex:P ; ex:age 2 . ex:c a ex:P .",
+    );
     let v1 = Validator::build_with(&g.commit("v1"), &s, UpdatePolicy::Dynamic, None).unwrap();
     let st = v1.stats();
     assert_eq!(
-        (st.mode, st.validated_focus_nodes, st.inserted_results, st.version_steps),
+        (
+            st.mode,
+            st.validated_focus_nodes,
+            st.inserted_results,
+            st.version_steps
+        ),
         (UpdateMode::Build, 3, 0, 0)
     );
-    load(&mut g, "ex:a a ex:P ; ex:age 1 , 3 . ex:b a ex:P ; ex:age 2 . ex:c a ex:P .");
+    load(
+        &mut g,
+        "ex:a a ex:P ; ex:age 1 , 3 . ex:b a ex:P ; ex:age 2 . ex:c a ex:P .",
+    );
     let mid = g.commit("v2");
-    load(&mut g, "ex:a a ex:P ; ex:age 1 , 3 . ex:b a ex:P ; ex:age 2 , 4 . ex:c a ex:P .");
+    load(
+        &mut g,
+        "ex:a a ex:P ; ex:age 1 , 3 . ex:b a ex:P ; ex:age 2 , 4 . ex:c a ex:P .",
+    );
     let v3 = v1.at(&g.commit("v3")).unwrap();
     let st = v3.stats();
     assert_eq!(st.mode, UpdateMode::Incremental);
@@ -561,12 +634,20 @@ fn named_graphs_are_validated_on_their_own() {
     assert_eq!(default.focus_node_count(), 1);
     let named = Validator::build_with(&v1, &s, UpdatePolicy::Dynamic, Some(&ex("g"))).unwrap();
     assert_eq!(named.graph(), Some(ex("g").as_str()));
-    assert_eq!(summary(&named), vec![(ex("a"), "MinCountConstraintComponent".into(), None)]);
-    let more = format!("{doc}\n<http://example.org/a> <http://example.org/name> \"A\" <http://example.org/g> .");
+    assert_eq!(
+        summary(&named),
+        vec![(ex("a"), "MinCountConstraintComponent".into(), None)]
+    );
+    let more = format!(
+        "{doc}\n<http://example.org/a> <http://example.org/name> \"A\" <http://example.org/g> ."
+    );
     rdf::load_into(&mut g, &more, Format::NQuads, &ParseOptions::default()).unwrap();
     let v2 = named.at(&g.commit("v2")).unwrap();
     assert!(v2.conforms() && v2.mode() == UpdateMode::Incremental);
-    assert_eq!(default.at(v2.snapshot()).unwrap().stats().changed_triples, 0);
+    assert_eq!(
+        default.at(v2.snapshot()).unwrap().stats().changed_triples,
+        0
+    );
 }
 
 #[test]
@@ -581,7 +662,7 @@ fn results_carry_paths_severities_and_messages() {
     let v = Validator::build(&g.commit("v1"), &s).unwrap();
     let results = v.results();
     assert_eq!(results.len(), 2);
-    let closed: &ValidationResult = &results
+    let closed: &ValidationResult = results
         .iter()
         .find(|r| r.constraint_component() == sh("ClosedConstraintComponent"))
         .unwrap();
@@ -601,7 +682,10 @@ fn results_carry_paths_severities_and_messages() {
     assert!(!report.conforms());
     let graph = report.to_snapshot("report").unwrap();
     let turtle = rdf::serialize(&graph, Format::Turtle, &Default::default()).unwrap();
-    assert!(turtle.contains("sh:inversePath") || turtle.contains("inversePath"), "{turtle}");
+    assert!(
+        turtle.contains("sh:inversePath") || turtle.contains("inversePath"),
+        "{turtle}"
+    );
     let view = rdf::RdfView::new(&graph).unwrap();
     assert_eq!(view.quads_with_predicate(&sh("result")).len(), 2);
     assert_eq!(view.quads_with_predicate(&sh("resultMessage")).len(), 2);
@@ -623,15 +707,39 @@ fn ill_formed_shapes_graphs_are_rejected() {
                sh:property [ sh:path ex:p ; sh:node ex:A ] .",
             "recursive",
         ),
-        ("ex:A sh:targetNode ex:x ; sh:minCount \"x\" .", "not a non-negative integer"),
-        ("ex:A sh:targetNode ex:x ; sh:minCount -1 .", "not a non-negative integer"),
-        ("ex:A sh:targetNode ex:x ; sh:pattern \"(a\" .", "invalid regular expression"),
-        ("ex:A sh:targetNode ex:x ; sh:pattern \"a\" ; sh:flags \"g\" .", "invalid flag"),
-        ("ex:A sh:targetNode ex:x ; sh:property [ sh:minCount 1 ] .", "no sh:path"),
-        ("ex:A sh:targetNode ex:x ; sh:nodeKind ex:Other .", "not a node kind"),
-        ("ex:A sh:targetNode ex:x ; sh:in ( ex:a ex:b ) ; sh:in ex:notAList .", "well-formed RDF list"),
+        (
+            "ex:A sh:targetNode ex:x ; sh:minCount \"x\" .",
+            "not a non-negative integer",
+        ),
+        (
+            "ex:A sh:targetNode ex:x ; sh:minCount -1 .",
+            "not a non-negative integer",
+        ),
+        (
+            "ex:A sh:targetNode ex:x ; sh:pattern \"(a\" .",
+            "invalid regular expression",
+        ),
+        (
+            "ex:A sh:targetNode ex:x ; sh:pattern \"a\" ; sh:flags \"g\" .",
+            "invalid flag",
+        ),
+        (
+            "ex:A sh:targetNode ex:x ; sh:property [ sh:minCount 1 ] .",
+            "no sh:path",
+        ),
+        (
+            "ex:A sh:targetNode ex:x ; sh:nodeKind ex:Other .",
+            "not a node kind",
+        ),
+        (
+            "ex:A sh:targetNode ex:x ; sh:in ( ex:a ex:b ) ; sh:in ex:notAList .",
+            "well-formed RDF list",
+        ),
         ("ex:A sh:targetClass \"C\" .", "not an IRI"),
-        ("ex:A sh:targetNode ex:x ; sh:closed \"yes\" .", "not a boolean"),
+        (
+            "ex:A sh:targetNode ex:x ; sh:closed \"yes\" .",
+            "not a boolean",
+        ),
         (
             "ex:A sh:targetNode ex:x ; sh:property [ sh:path [ ex:weird ex:p ] ; sh:minCount 1 ] .",
             "not a SHACL property path",
@@ -668,8 +776,14 @@ fn shapes_compile_from_snapshots_and_datasets_alike() {
     assert_eq!(from_text.targeted_shapes(), from_snapshot.targeted_shapes());
     assert_eq!(
         from_text.targeted_shapes(),
-        ["CompanyShape", "EmployeeShape", "PersonShape", "Student", "TagShape"]
-            .map(|s| std::sync::Arc::from(ex(s)))
-            .to_vec()
+        [
+            "CompanyShape",
+            "EmployeeShape",
+            "PersonShape",
+            "Student",
+            "TagShape"
+        ]
+        .map(|s| std::sync::Arc::from(ex(s)))
+        .to_vec()
     );
 }
