@@ -1,36 +1,35 @@
-//! `REGEX` and `REPLACE`.
+//! `REGEX` and `REPLACE`: XPath's `fn:matches` and `fn:replace` on the regular-expression
+//! engine that SPARQL shares with SHACL ([`crate::regex`]).
 //!
-//! These two functions are the only place where SPARQL needs a regular-expression engine (XPath
-//! regular expressions with the flags `s`, `m`, `i`, `x` and `q`). Chronograph will share one
-//! engine between SPARQL and SHACL (`sh:pattern`, issue #264) instead of embedding two; until
-//! it is wired in here, [`compile`] reports that the functions are not supported, and a query
-//! that evaluates either function fails with that error (it is never treated as an expression
-//! error, which would silently drop solutions).
+//! The pattern language is XML Schema's with the XPath extensions, and the flags are those of
+//! XPath: `s`, `m`, `i`, `x`, and `q` (from XPath 3.0, which SPARQL 1.2 refers to). An invalid
+//! pattern or flag, and a `REPLACE` pattern that matches the empty string or an invalid
+//! replacement string, raise an expression error, as the XPath functions do (`err:FORX0001`
+//! to `err:FORX0004`): a `FILTER` rejects the solution and a `BIND` leaves its variable
+//! unbound. Back-references (`\1`), which XPath has and XML Schema does not, are such an error
+//! too: the engine runs in linear time and has none.
 
-use crate::error::{Error, Result};
+use std::collections::HashMap;
+use std::sync::Arc;
 
-/// A compiled pattern.
-#[derive(Debug)]
-pub(crate) enum Regex {}
+use crate::regex::Regex;
 
-impl Regex {
-    /// Whether the pattern matches somewhere in `text` (`fn:matches`).
-    pub(crate) fn is_match(&self, _text: &str) -> bool {
-        match *self {}
-    }
-
-    /// `text` with every match replaced by `replacement` (`fn:replace`, with `$1` group
-    /// references).
-    pub(crate) fn replace_all(&self, _text: &str, _replacement: &str) -> Result<String> {
-        match *self {}
-    }
+/// The patterns compiled during one evaluation, by pattern and flags (a pattern is usually a
+/// constant: it is compiled once, not once per solution). `None` records an invalid one.
+#[derive(Default)]
+pub(crate) struct Patterns {
+    compiled: HashMap<(String, String), Option<Arc<Regex>>>,
 }
 
-/// Compiles an XPath regular expression with `flags`; the hook for the shared engine.
-pub(crate) fn compile(_pattern: &str, _flags: &str) -> Result<Regex> {
-    Err(Error::InvalidArgument(
-        "REGEX and REPLACE are not supported yet: they will use the regular-expression engine \
-         that SPARQL shares with SHACL (issue #264)"
-            .into(),
-    ))
+impl Patterns {
+    /// The compiled pattern, or `None` if the pattern or the flags are invalid.
+    pub(crate) fn get(&mut self, pattern: &str, flags: &str) -> Option<Arc<Regex>> {
+        let key = (pattern.to_owned(), flags.to_owned());
+        if let Some(re) = self.compiled.get(&key) {
+            return re.clone();
+        }
+        let re = Regex::new(pattern, flags).ok().map(Arc::new);
+        self.compiled.insert(key, re.clone());
+        re
+    }
 }

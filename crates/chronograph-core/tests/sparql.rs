@@ -296,12 +296,6 @@ fn errors_name_their_cause() {
         Err(Error::QuerySyntax { position, .. }) => assert_eq!(position, 17),
         other => panic!("{other:?}"),
     }
-    // REGEX waits for the regular-expression engine shared with SHACL; it is never a silent
-    // expression error.
-    let e = q("SELECT ?s { ?s ?p ?o FILTER(REGEX(?o, \"x\")) }").unwrap_err();
-    assert!(e.to_string().contains("#264"), "{e}");
-    // ...but a query that never evaluates it runs.
-    assert!(q("SELECT ?s { ?s ?p ?o FILTER(false && REGEX(?o, \"x\")) }").is_ok());
     assert!(q("SELECT * { SERVICE <http://example.org/sparql> { ?s ?p ?o } }").is_err());
     assert!(q("SELECT * { SERVICE SILENT <http://example.org/sparql> { ?s ?p ?o } }").is_ok());
     let limited = QueryOptions {
@@ -339,6 +333,81 @@ fn errors_name_their_cause() {
             &UpdateOptions::default()
         )
         .is_ok()
+    );
+}
+
+#[test]
+fn regex_and_replace_are_xpath_functions() {
+    let s = parse(
+        r#"PREFIX : <http://example.org/>
+        :a :name "Tokyo-2024"@en . :b :name "tokyo-24" . :c :name "Line one\nline two" .
+        :d :code "AB12" ."#,
+        Format::Turtle,
+    );
+    let names = |filter: &str| -> Vec<String> {
+        select(
+            &s,
+            &format!("SELECT ?s {{ ?s <{EX}name> ?n FILTER({filter}) }} ORDER BY ?s"),
+        )
+        .into_iter()
+        .map(|row| {
+            row[0]
+                .trim_start_matches('<')
+                .trim_start_matches(EX)
+                .trim_end_matches('>')
+                .to_string()
+        })
+        .collect()
+    };
+    // XML Schema syntax with the XPath anchors; the text may be a language-tagged string.
+    assert_eq!(names(r#"REGEX(?n, "^\\p{Lu}[a-z]+-\\d{4}$")"#), ["a"]);
+    assert_eq!(names(r#"REGEX(?n, "^tokyo", "i")"#), ["a", "b"]);
+    // m: anchors at line ends; s: . matches a newline; x: white space is removed.
+    assert_eq!(names(r#"REGEX(?n, "one$", "m")"#), ["c"]);
+    assert_eq!(names(r#"REGEX(?n, "one.line")"#), Vec::<String>::new());
+    assert_eq!(names(r#"REGEX(?n, "one.line", "s")"#), ["c"]);
+    assert_eq!(names(r#"REGEX(?n, "t o k y o - 2 4", "x")"#), ["b"]);
+    // q: the pattern is a plain string.
+    assert_eq!(names(r#"REGEX(?n, "y.-")"#), ["a", "b"]);
+    assert_eq!(names(r#"REGEX(?n, "y.-", "q")"#), Vec::<String>::new());
+    // An invalid pattern or flag, a back-reference and a non-string are expression errors.
+    assert_eq!(names(r#"REGEX(?n, "(")"#), Vec::<String>::new());
+    assert_eq!(names(r#"REGEX(?n, "a", "g")"#), Vec::<String>::new());
+    assert_eq!(names(r#"REGEX(?n, "(o)\\1")"#), Vec::<String>::new());
+    assert_eq!(names(r#"!REGEX(?s, "a")"#), Vec::<String>::new());
+    assert_eq!(
+        names(r#"!BOUND(?nothing) || REGEX(?n, "(")"#),
+        ["a", "b", "c"]
+    );
+
+    let replaced = |expr: &str| -> Vec<String> {
+        select(
+            &s,
+            &format!("SELECT ?r {{ <{EX}a> <{EX}name> ?n BIND({expr} AS ?r) }}"),
+        )
+        .into_iter()
+        .map(|row| row[0].clone())
+        .collect()
+    };
+    // $n groups; the result keeps the language tag of the text.
+    assert_eq!(
+        replaced(r#"REPLACE(?n, "(\\w+)-(\\d+)", "$2/$1")"#),
+        ["\"2024/Tokyo\"@en"]
+    );
+    assert_eq!(
+        replaced(r#"REPLACE(?n, "O", "0", "i")"#),
+        ["\"T0ky0-2024\"@en"]
+    );
+    assert_eq!(
+        replaced(r#"REPLACE(?n, "-", "\\$")"#),
+        ["\"Tokyo$2024\"@en"]
+    );
+    // A pattern that matches the empty string and an invalid replacement are errors.
+    assert_eq!(replaced(r#"REPLACE(?n, "x*", "-")"#), ["-"]);
+    assert_eq!(replaced(r#"REPLACE(?n, "o", "$")"#), ["-"]);
+    assert_eq!(
+        replaced(r#"REPLACE(<http://example.org/a>, "a", "b")"#),
+        ["-"]
     );
 }
 

@@ -61,8 +61,6 @@ const SUITES: &[&str] = &[
     "update-silent",
 ];
 
-const REGEX: &str =
-    "REGEX and REPLACE are pending the regular-expression engine shared with SHACL (#264)";
 const CSV: &str = "the CSV results format is not implemented (results are typed rows and JSON)";
 
 /// Tests expected to fail, by `directory/name`, with the reason.
@@ -71,12 +69,6 @@ const EXCLUDED: &[(&str, &str)] = &[
     ("csv-tsv-res/csv02", CSV),
     ("csv-tsv-res/csv03", CSV),
     ("csv-tsv-res/csv04", CSV),
-    ("functions/replace01", REGEX),
-    ("functions/replace02", REGEX),
-    ("functions/replace03", REGEX),
-    ("functions/replace-case-insensitive", REGEX),
-    ("functions/struuid01", REGEX),
-    ("functions/uuid01", REGEX),
 ];
 
 fn data_dir() -> PathBuf {
@@ -1102,5 +1094,5 @@ fn w3c_sparql11_suite() {
             ("UpdateEvaluationTest", 94),
         ]
     );
-    assert_eq!((total, passed), (524, 514));
+    assert_eq!((total, passed), (524, 520));
 }

@@ -189,7 +189,7 @@ mod tests {
         let ask = ok(
             &mut s,
             &format!(
-                r#"{{"op":"sparql_query","snapshot":{h},"query":"ASK {{ ?s <http://ex/age> ?a FILTER(?a > 40) }}"}}"#
+                r#"{{"op":"sparql_query","snapshot":{h},"query":"ASK {{ ?s <http://ex/age> ?a FILTER(?a > 40 && REGEX(STR(?s), \"/C$\", \"i\")) }}"}}"#
             ),
         );
         assert_eq!(ask.to_text(), r#"{"head":{},"boolean":true}"#);
@@ -289,10 +289,10 @@ mod tests {
         let e = err(
             &mut s,
             &format!(
-                r#"{{"op":"sparql_query","snapshot":{h},"query":"SELECT * {{ ?s ?p ?o FILTER REGEX(STR(?o), \"4\") }}"}}"#
+                r#"{{"op":"sparql_query","snapshot":{h},"query":"SELECT (NOW() AS ?t) {{}}"}}"#
             ),
         );
-        assert!(text(e.at("message")).contains("REGEX"), "{e:?}");
+        assert!(text(e.at("message")).contains("now"), "{e:?}");
         let e = err(
             &mut s,
             &format!(

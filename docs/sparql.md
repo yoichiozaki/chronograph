@@ -141,6 +141,26 @@ expressions follow the specification: a `FILTER` that raises one rejects the sol
 leaves the variable unbound, `&&` and `||` use the three-valued logic of section 17.2, and
 `COALESCE` and `IF` absorb them as specified.
 
+### Regular expressions
+
+`REGEX(text, pattern, flags)` and `REPLACE(text, pattern, replacement, flags)` are XPath's
+`fn:matches` and `fn:replace`, on the regular-expression engine Chronograph shares with SHACL
+(`chronograph_core::regex`). The pattern language is XML Schema's (`\p{Lu}`, `\d` as
+`\p{Nd}`, `\i`, `\c`, class subtraction `[a-z-[aeiou]]`) with the XPath anchors `^` and `$`,
+reluctant quantifiers and non-capturing groups; the flags are `s`, `m`, `i` and `x`, and `q`
+(the pattern is a plain string). `$1` to `$n` in a replacement are the groups and `$0` the whole
+match, `\$` and `\\` a literal `$` and `\`. The text may be any string literal, and `REPLACE`
+keeps its language tag. Matching takes time linear in the length of the text, so no pattern can
+make a query hang.
+
+As in XPath, an invalid pattern or flag, a `REPLACE` pattern that matches the empty string and
+an invalid replacement are errors of the expression (a `FILTER` rejects the solution, a `BIND`
+leaves its variable unbound), not of the query. Two differences from the XPath 2.0 functions
+that SPARQL 1.1 cites: back-references (`(a)\1`) are not supported (such a pattern is an error;
+they would make matching exponential, and XML Schema has none), and the `q` flag and
+non-capturing groups `(?:...)`, which XPath 3.1 added (SPARQL 1.2 cites it), are accepted. A
+pattern is compiled once per query.
+
 ## Updates
 
 `sparql.update(graph, text, *, base=None, now=None, seed=0, max_solutions=None)` applies an
@@ -199,7 +219,7 @@ that needs it.
 | `ORDER BY`, `DISTINCT`, `REDUCED`, `LIMIT`, `OFFSET` | supported |
 | `FROM`, `FROM NAMED`, `GRAPH` | supported |
 | Functions: term tests and accessors, `sameTerm`, `IN`, comparisons, arithmetic, string functions, `ENCODE_FOR_URI`, `langMatches`, numeric, date and hash functions, `IRI`, `BNODE`, `STRDT`, `STRLANG`, `UUID`, `STRUUID`, `RAND`, `NOW`, `IF`, `COALESCE`, `BOUND`, XSD casts | supported |
-| `REGEX`, `REPLACE` | not yet: they will use the regular-expression engine shared with SHACL (#264); a query that evaluates them fails with an error saying so, never silently |
+| `REGEX`, `REPLACE` | supported: XPath's `fn:matches` and `fn:replace` (see [regular expressions](#regular-expressions)) |
 | Results: typed rows, the JSON results format, triples and snapshots | supported; the XML, CSV and TSV results formats are not written |
 | Update: every operation but `LOAD` | supported (see above) |
 | `SERVICE` (federation), `LOAD`, entailment regimes, the protocol | not supported |
@@ -234,19 +254,14 @@ let stats = sparql::update(&mut g, "DELETE WHERE { ?s <http://ex/obsolete> ?o }"
 The SPARQL 1.1 query and update tests of the W3C [rdf-tests](https://github.com/w3c/rdf-tests)
 repository (29 directories of `sparql/sparql11`) are vendored under
 `crates/chronograph-core/tests/data/w3c-sparql` with their license, and run by
-`crates/chronograph-core/tests/sparql_w3c.rs`: 514 of the 524 tests pass. They are 68 positive
+`crates/chronograph-core/tests/sparql_w3c.rs`: 520 of the 524 tests pass. They are 68 positive
 and 49 negative query syntax tests, 42 positive and 13 negative update syntax tests, 254 query
 evaluation tests (solutions compared as multisets up to blank node renaming, graphs by
 RDFC-1.0 isomorphism, order checked for `ORDER BY`), 94 update evaluation tests and 4 CSV
 results tests; the numbers of tests of every kind are pinned and were counted independently with
-rdflib. Ten tests are excluded, each with its reason, and the run fails if an excluded test
-starts passing:
-
-| Tests | Reason |
-|---|---|
-| `functions/replace01`, `replace02`, `replace03`, `replace-case-insensitive` | `REPLACE` waits for the shared regular-expression engine (#264) |
-| `functions/uuid01`, `struuid01` | their queries check the results with `REGEX` |
-| `csv-tsv-res/csv01` to `csv04` | the CSV results format is not written |
+rdflib. Every query and update evaluation test passes, `REGEX` and `REPLACE` included. The four
+CSV results tests are excluded, because the CSV results format is not written; the run fails if
+an excluded test starts passing.
 
 The entailment, federation, protocol and service description suites were not vendored. These are
 an unmodified subset of the W3C suite, run for software development: they are not a claim of
@@ -254,18 +269,23 @@ conformance.
 
 `tests/python/test_sparql.py` compares Chronograph with [rdflib](https://rdflib.readthedocs.io/)'s
 SPARQL engine, an independent implementation: 700 generated queries (every pattern, property
-paths, filters, expressions, aggregates, named graphs, `FROM`) over generated datasets must give
-the same solutions as multisets (up to blank node renaming, numbers by value), the same booleans
-and isomorphic graphs, and 250 generated update requests must leave the same dataset. rdflib
-departs from the specification in a dozen places (multiplicities of joins and of `*` and `?`
-paths, error handling of `&&`, `DELETE WHERE` and the order of deletions and insertions among
-others); the test module lists them, the generators avoid them, and a test pins each one, so
-that a fixed rdflib shows up. Rust tests check that results do not depend on the history of a
-snapshot, an update model (random ground updates against a reference set of quads, with the
-content digest of the result), blank nodes and annotations in updates, atomicity and the JSON
-format.
+paths, filters, expressions with `REGEX` and `REPLACE`, aggregates, named graphs, `FROM`) over
+generated datasets must give the same solutions as multisets (up to blank node renaming, numbers
+by value), the same booleans and isomorphic graphs, and 250 generated update requests must leave
+the same dataset. rdflib departs from the specification in more than a dozen places
+(multiplicities of joins and of `*` and `?` paths, the scope of variables in nested groups,
+error handling of `&&`, `DELETE WHERE` and the order of deletions and insertions among others);
+the test module lists them, the generators avoid them, and a test pins each one, so that a fixed
+rdflib shows up. Rust tests check that results do not depend on the history of a snapshot, an
+update model (random ground updates against a reference set of quads, with the content digest of
+the result), blank nodes and annotations in updates, atomicity, the regular-expression functions
+and the JSON format.
 
 ## Performance
 
-See [the measurements](performance.md#sparql-05): basic graph patterns joined through the
-subject and object adjacency of the snapshot, and property paths, on a generated dataset.
+On a generated dataset of 1,090,000 triples (200,000 entities) in one snapshot, selective stars
+take about 10 ms, a chain of three joins over every entity (200,000 solutions) 0.77 s, a
+closure from one node over the whole graph 0.57 s, and a ground update of 4,000 quads 38 ms. The
+first query that reads a predicate alone builds an index of the snapshot's edge keys (0.18 s here),
+which later queries on the same version reuse. An update that creates blank nodes re-derives the
+mapping of the whole workspace (5.6 s here). See [the measurements](performance.md#sparql-05).

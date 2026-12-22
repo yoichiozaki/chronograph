@@ -755,3 +755,69 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       events (84 flows, 53 s), not for the planning samples: at about 0.6 s per flow against
       about a millisecond per incremental single-commodity update, the planner stays
       single-commodity.
+70. **SPARQL 1.1 read directly from the RDF mapping, with an order of solutions that depends only
+    on the content (issue #265).** `chronograph_core::sparql` ([SPARQL](sparql.md)) parses
+    queries and update requests with a hand-written recursive-descent parser, translates them
+    into the algebra of section 18 (variables become row slots; scopes, grouping and blank node
+    labels are checked before evaluation) and evaluates bottom up over multisets of rows of
+    term IDs. A query on a snapshot sees exactly that version; an update is one transaction of a
+    workspace.
+    - **No separate store.** A triple pattern with a bound subject reads that node's outgoing
+      adjacency and the predicate keys of each edge's records, one with a bound object its
+      incoming adjacency, one with both bound a single record. A pattern with only its predicate
+      bound reads an index of edge keys (`(subject, object)` lists in node ID order, the named
+      graphs, the annotations), built in one pass over the edges by the first query that needs
+      it and kept with the snapshot, so the next queries on that version pay nothing. A term ID
+      is the node handle for a term of the snapshot and an index into a per-query table
+      otherwise, so every term has one ID. Named graphs are the graph part of edge keys, and
+      folded annotations are queried as the reifier triples `rdf::serialize` writes, with the
+      same blank node labels. Rejected: copying every version into a quad store (time and
+      memory proportional to the dataset for each version), and persistent SPOG permutations in
+      every snapshot (every edit would pay for them, used or not).
+    - **Evaluation.** Joins with a basic graph pattern on the right are evaluated per left row
+      with the row's bindings; other joins hash on the variables both sides always bind. Triple
+      patterns are ordered by what they can match: both ends bound, then one end bound by the
+      number of neighbors of that end (a variable bound by an earlier pattern counts as one),
+      then the predicate alone by its number of triples, then paths. Closures are breadth-first
+      searches with set semantics and stop at a bound end. `EXISTS` substitutes the current
+      solution into its pattern.
+    - **Determinism.** Without `ORDER BY` the order of solutions depends only on the query, its
+      options and the content: adjacency and index lists are in node ID order, groups keep the
+      order of their first solution, sorts are stable and the planner's estimates are computed
+      from the content, so two snapshots with the same digest give the same rows in the same
+      order whatever their histories. `NOW()` is an option (Chronograph never reads a clock),
+      `RAND()`, `UUID()` and `STRUUID()` are sequences of a seed, `BNODE()` labels counters.
+    - **Values.** Integers and decimals are exact; a decimal division that does not terminate is
+      rounded half to even to 28 significant digits (Python's `decimal` context, so rdflib
+      agrees). Literals of the supported datatypes compare by value and literals of different
+      value spaces are different; two different literals of an unsupported datatype are an
+      error. `ORDER BY` is a total order across the kinds of terms.
+    - **Regular expressions.** `REGEX` and `REPLACE` are `fn:matches` and `fn:replace` on
+      `chronograph_core::regex` (issue #264), the engine SHACL uses too: XML Schema patterns with
+      the XPath extensions, linear-time matching, the flags `s`, `m`, `i`, `x` and `q`, and a
+      pattern compiled once per evaluation. An invalid pattern or flag, a `REPLACE` pattern that
+      matches the empty string and an invalid replacement are expression errors, as in XPath.
+      Differences from the XPath 2.0 functions that SPARQL 1.1 cites: no back-references (an
+      error; they would make matching exponential), and `q` and non-capturing groups (XPath 3.1,
+      cited by SPARQL 1.2) are accepted.
+    - **Updates.** A request is one transaction: all or nothing, every operation sees the ones
+      before it, and `DELETE` / `INSERT ... WHERE` evaluates its pattern first, then deletes,
+      then inserts. Changes of ground triples without annotations edit the parallel edges they
+      touch; a change that involves blank nodes or annotations re-derives the mapping of the
+      whole resulting dataset, exactly as `rdf::load_into` would, so blank node labels stay
+      stable and annotations fold. The mapping has no empty graphs: `CREATE` changes nothing,
+      and `CLEAR`, `DROP`, `ADD`, `MOVE` and `COPY` of a graph without triples fail unless
+      `SILENT`. `LOAD` is refused unless `SILENT`: Chronograph does not fetch documents.
+    - **Verification.** The W3C SPARQL 1.1 query and update tests are vendored under the W3C
+      3-clause BSD License (520 of 524 pass; the CSV results format is not written). rdflib's
+      SPARQL engine is the oracle of generated queries and updates; it departs from the
+      specification in more than a dozen places, which the generators avoid and a test pins.
+    - **Rejected.** An existing engine (Oxigraph's `spareval`, Jena): dependencies of the
+      std-only core and their own storage. A streaming engine that stops at `LIMIT`: bottom-up
+      multisets keep the algebra's semantics literal and the order deterministic.
+    - **Costs.** Every intermediate multiset is materialized (`max_solutions` bounds it), so
+      `LIMIT` and `ASK` do not stop early except in closures between bound ends. The index of
+      edge keys costs a pass over the edges on the first query that reads a predicate alone
+      (0.19 s for 1,060,000 edges). An update with blank nodes or annotations costs about as much
+      as loading the whole dataset (6 s for 1,090,000 triples). The XML, CSV and TSV results
+      formats, `SERVICE`, entailment regimes and the SPARQL 1.2 syntax are not supported.

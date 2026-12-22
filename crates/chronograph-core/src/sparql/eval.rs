@@ -56,6 +56,8 @@ pub(crate) struct Eval<'a> {
     pub(crate) bnodes: u64,
     /// The blank nodes of `BNODE(string)` in the current solution.
     pub(crate) bnode_labels: HashMap<String, Arc<str>>,
+    /// The regular expressions of `REGEX` and `REPLACE`, compiled once.
+    pub(crate) patterns: super::regex::Patterns,
 }
 
 fn limit_error(n: u64) -> Error {
@@ -83,6 +85,7 @@ impl<'a> Eval<'a> {
             rng,
             bnodes: 0,
             bnode_labels: HashMap::new(),
+            patterns: super::regex::Patterns::default(),
         }
     }
 

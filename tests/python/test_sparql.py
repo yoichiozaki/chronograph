@@ -33,11 +33,11 @@ comparisons, checked against the specification and pinned by
 - ``DELETE`` / ``INSERT`` templates are applied solution by solution, where the specification
   deletes for every solution first: insert templates use predicates no delete template has;
 - the right operand of a join or ``OPTIONAL`` is evaluated with the bindings of the left one,
-  so a ``FILTER`` or ``BIND`` in a nested group sees variables bound outside it (``BOUND(?x)``
-  is true there), and an ``OPTIONAL`` drops left solutions that bind a variable only through
-  ``VALUES`` when its optional part would match without that binding: the filters and binds of
-  a nested group use only variables the group binds itself, and ``VALUES`` come last in their
-  group;
+  so a ``FILTER``, ``BIND`` or ``MINUS`` in a nested group sees variables bound outside it
+  (``BOUND(?x)`` is true there), and an ``OPTIONAL`` drops left solutions that bind a variable
+  only through ``VALUES`` when its optional part would match without that binding: the
+  filters, binds and ``MINUS`` of a nested group use only variables the group binds itself,
+  and ``VALUES`` come last in their group;
 - ``GRAPH ?g`` in an ``INSERT`` template with ``?g`` unbound inserts into a new graph named by
   a blank node (Update 3.1.3: not inserted), and a blank node of an ``INSERT`` template used
   inside and outside ``GRAPH`` becomes two blank nodes: templates use ``GRAPH ?g`` only where
@@ -247,10 +247,6 @@ class Queries(unittest.TestCase):
         self.assertEqual(caught.exception.position, text.index(")"))
         with self.assertRaises(cg.QuerySyntaxError):
             sparql.query(s, "SELECT ?x { ?s ?p ?o } GROUP BY ?s")
-        with self.assertRaisesRegex(cg.InvalidValueError, "REGEX"):
-            sparql.query(s, 'SELECT * { ?s ?p ?o FILTER REGEX(STR(?o), "A") }')
-        with self.assertRaisesRegex(cg.InvalidValueError, "REPLACE"):
-            sparql.query(s, 'SELECT (REPLACE(STR(?o), "A", "B") AS ?x) { ?s ?p ?o }')
         with self.assertRaises(cg.InvalidValueError):
             sparql.query(s, "SELECT * { SERVICE <http://example.org/sparql> { ?s ?p ?o } }")
         with self.assertRaises(cg.LimitExceededError):
@@ -265,6 +261,22 @@ class Queries(unittest.TestCase):
         g = cg.Graph(directed=True, multigraph=True)
         with self.assertRaises(cg.QuerySyntaxError):
             sparql.update(g, "SELECT * {}")
+
+    def test_regex_and_replace(self) -> None:
+        s = _snapshot()
+        names = f"SELECT ?n {{ ?s <{EX}name> ?n FILTER(REGEX(?n, ?pattern, ?flags)) }} ORDER BY ?n"
+        found = sparql.query(s, names, {"pattern": rdf.literal("^[ab]"), "flags": rdf.literal("i")})
+        self.assertEqual([rdf.value(n or "") for n in found.column("n")], ["Bob", "Alice"])  # type: ignore[union-attr]
+        # XML Schema syntax: \p{Lu} is an upper-case letter.
+        upper = sparql.query(s, f'SELECT ?n {{ ?s <{EX}name> ?n FILTER(REGEX(?n, "^\\\\p{{Lu}}[a-z]{{2}}$")) }}')
+        self.assertEqual(len(upper), 2)
+        # An invalid pattern is an expression error: the filter rejects every solution.
+        self.assertEqual(len(sparql.query(s, f'SELECT ?n {{ ?s <{EX}name> ?n FILTER(REGEX(?n, "(")) }}')), 0)
+        swapped = sparql.query(s, f'SELECT (REPLACE(?n, "^(.)(.*)$", "$2$1") AS ?r) {{ <{EX}alice> <{EX}name> ?n }}')
+        self.assertEqual(swapped.value(), rdf.literal("liceA", language="en"))  # type: ignore[union-attr]
+        # fn:replace refuses a pattern that matches the empty string: BIND leaves ?r unbound.
+        empty = sparql.query(s, f'SELECT ?r {{ <{EX}alice> <{EX}name> ?n BIND(REPLACE(?n, "x*", "-") AS ?r) }}')
+        self.assertEqual(empty.rows, ((None,),))  # type: ignore[union-attr]
 
     def test_concurrent_queries_share_a_snapshot(self) -> None:
         lines = "".join(f"<{EX}n{i}> <{EX}p> <{EX}n{i + 1}> .\n" for i in range(400))
@@ -314,7 +326,7 @@ class Updates(unittest.TestCase):
         sparql.update(g, f"INSERT DATA {{ <{EX}x> <{EX}p> 1 }}")
         failing = [
             f"INSERT DATA {{ <{EX}y> <{EX}p> 2 }} ; DROP GRAPH <{EX}missing>",
-            f"DELETE WHERE {{ ?s <{EX}age> ?o }} ; INSERT {{ ?s <{EX}q> ?o }} WHERE {{ ?s ?p ?o FILTER REGEX(STR(?o), 'x') }}",
+            f"INSERT DATA {{ GRAPH <{EX}g> {{ <{EX}y> <{EX}p> 2 }} }} ; CREATE GRAPH <{EX}g>",
             f"INSERT DATA {{ <{EX}y> <{EX}p> 2 }} ; LOAD <{EX}document>",
             f"INSERT DATA {{ <{EX}y> <{EX}p> 2 }} ; INSERT DATA {{ <{EX}y> <{EX}p> 3 ",
         ]
@@ -372,8 +384,8 @@ def gen_var(rng: random.Random, pool: list[str] | None = None) -> str:
     return rng.choice(pool or VARS)
 
 
-def gen_node(rng: random.Random) -> str:
-    return gen_var(rng) if rng.random() < 0.85 else rng.choice([f"<{EX}n0>", f"<{EX}n1>", f"<{EX}n2>"])
+def gen_node(rng: random.Random, pool: list[str] | None = None) -> str:
+    return gen_var(rng, pool) if rng.random() < 0.85 else rng.choice([f"<{EX}n0>", f"<{EX}n1>", f"<{EX}n2>"])
 
 
 def gen_path(rng: random.Random) -> str:
@@ -395,8 +407,8 @@ def gen_path(rng: random.Random) -> str:
     )
 
 
-def gen_triple(rng: random.Random) -> str:
-    s, o = gen_node(rng), gen_node(rng)
+def gen_triple(rng: random.Random, pool: list[str] | None = None) -> str:
+    s, o = gen_node(rng, pool), gen_node(rng, pool)
     k = rng.random()
     if k < 0.2:
         return f"{s} {gen_path(rng)} {o} ."
@@ -448,6 +460,10 @@ def gen_filter(rng: random.Random, pool: list[str] | None = None, depth: int = 0
             f'isLiteral({v}) && LANG({v}) = "en"',
             f'isLiteral({v}) && langMatches(LANG({v}), "*")',
             f"isLiteral({v}) && DATATYPE({v}) = <{INTEGER}>",
+            f'isLiteral({v}) && REGEX(STR({v}), "^[ab1-3]")',
+            f'isLiteral({v}) && REGEX({v}, "C|X", "i")',
+            f'isIRI({v}) && REGEX(STR({v}), "n[0-2]$")',
+            f'isLiteral({v}) && !REGEX(STR({v}), "^[0-9.]+$")',
         ]
     )
     return f"(BOUND({v}) && {atom})"
@@ -472,14 +488,16 @@ def gen_bind(rng: random.Random, pool: list[str] | None = None) -> str:
             f"IF(isLiteral({v}), DATATYPE({v}), <{EX}none>)",
             f"STRDT(COALESCE({known}, \"z\"), <{EX}dt>)",
             f'STRLANG(COALESCE({known}, "z"), "de")',
+            f'IF(isLiteral({v}), REPLACE(STR({v}), "([a-c])", "<$1>"), "-")',
+            f'IF(isIRI({v}), REPLACE(STR({v}), "^.*/", ""), "-")',
         ]
     )
 
 
-def gen_group(rng: random.Random, depth: int = 0) -> str:
-    parts = [gen_triple(rng) for _ in range(rng.randint(1, 2))]
-    # The filters and binds of a nested group use only variables the group binds itself, and
-    # VALUES come last in their group (see the module docstring).
+def gen_group(rng: random.Random, depth: int = 0, variables: list[str] | None = None) -> str:
+    parts = [gen_triple(rng, variables) for _ in range(rng.randint(1, 2))]
+    # The filters, binds and MINUS of a nested group use only variables the group binds
+    # itself, and VALUES come last in their group (see the module docstring).
     pool = sorted(set(VARIABLE.findall(" ".join(parts)))) if depth else VARS
     values = []
     for i in range(rng.randint(0, 3)):
@@ -489,7 +507,8 @@ def gen_group(rng: random.Random, depth: int = 0) -> str:
         elif depth < 2 and k < 0.25:
             parts.append(f"{{ {gen_group(rng, depth + 1)} }} UNION {{ {gen_group(rng, depth + 1)} }}")
         elif depth < 2 and k < 0.32:
-            parts.append(f"MINUS {{ {gen_group(rng, depth + 1)} }}")
+            if pool:
+                parts.append(f"MINUS {{ {gen_group(rng, depth + 1, pool if depth else None)} }}")
         elif k < 0.5:
             if pool:
                 parts.append(f"FILTER({gen_filter(rng, pool)})")

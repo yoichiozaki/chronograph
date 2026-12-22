@@ -642,6 +642,30 @@ assert rdf.parse(rdf.serialize(ontology, "nquads"), "nquads").content_digest() =
 | `rdf.value(node_id)`, `rdf.is_well_formed(node_id)`, `rdf.compare(a, b)` | The Python value of a literal; whether its lexical form is valid for its datatype; XPath/SPARQL value order (`-1`, `0`, `1` or `None`). |
 | `rdf.expand(curie, prefixes=None)`, `rdf.compact(iri, prefixes=None)` | CURIEs with `rdf.PREFIXES` (`rdf`, `rdfs`, `xsd`, `owl`, `attr`) and `prefixes`. |
 
+## SPARQL: `chronograph.sparql`
+
+`chronograph.sparql` runs SPARQL 1.1 queries on snapshots that hold RDF and SPARQL 1.1 Update
+requests on workspaces, reading the RDF mapping directly; see [SPARQL](sparql.md) for the
+supported language, the order of solutions and the update semantics.
+
+```python
+from chronograph import sparql
+
+rows = sparql.query(ontology, "SELECT ?cause { <http://ex/flu> <http://ex/causedBy> ?cause }")
+assert list(rows) == [{"cause": "http://ex/virus"}]
+work = ontology.branch()
+assert sparql.update(work, "INSERT DATA { <http://ex/virus> a <http://ex/Pathogen> }").inserted == 1
+assert sparql.query(work.commit("typed"), "ASK { ?x a <http://ex/Pathogen> }") is True
+```
+
+| Member | Description |
+|---|---|
+| `sparql.query(snapshot, text, params=None, *, base=None, now=None, seed=0, max_solutions=None)` | Run a query: `Solutions` (`SELECT`), `bool` (`ASK`) or `Triples` (`CONSTRUCT`, `DESCRIBE`). `params` binds variables to node IDs or Python values; `now` is `NOW()`, `seed` drives `RAND()` and UUIDs, `max_solutions` bounds intermediate results (`LimitExceededError`). |
+| `sparql.update(graph, text, *, base=None, now=None, seed=0, max_solutions=None)` | Apply an update request to a workspace, all or nothing: an `UpdateResult(operations, deleted, inserted)`. |
+| `Solutions.variables`, `.rows`, `.column(variable)`, `.value()`, `.to_json()`, iteration | Projected variables; rows of node IDs (`None` when unbound); one column; the only value; the JSON results format; one dict per row. |
+| `Triples.triples`, `.to_snapshot(message="")`, `.serialize(format="turtle", *, prefixes=None)` | `rdf.Triple`s of node IDs; the root snapshot of a new lineage holding them; an RDF document. |
+| `sparql.to_json(result)` | A `SELECT` or `ASK` result in the SPARQL 1.1 Query Results JSON Format. |
+
 ## Repositories: durable, shared histories
 
 A `Repository` stores whole histories on disk under their commit IDs, with named refs that any

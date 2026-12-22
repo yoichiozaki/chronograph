@@ -4,8 +4,7 @@
 //! Errors inside expressions follow the specification: they make a filter false, leave a
 //! `BIND` variable unbound and are skipped by `COUNT`. A few conditions are not expression
 //! errors but abort the whole query, because ignoring them would silently change the answer:
-//! `NOW()` without a time, `REGEX` / `REPLACE` until the shared regular-expression engine is
-//! wired in (see `regex.rs`), and resource limits.
+//! `NOW()` without a time, and resource limits.
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -1083,7 +1082,9 @@ impl Eval<'_> {
                     },
                     None => String::new(),
                 };
-                let re = super::regex::compile(&pattern, &flags)?;
+                let Some(re) = self.patterns.get(&pattern, &flags) else {
+                    return bad();
+                };
                 Ok(Val::Bool(re.is_match(&text)))
             }
             Replace => {
@@ -1101,8 +1102,14 @@ impl Eval<'_> {
                     },
                     None => String::new(),
                 };
-                let re = super::regex::compile(&pattern, &flags)?;
-                Ok(Val::Str(re.replace_all(&text, &replacement)?, lang))
+                let Some(re) = self.patterns.get(&pattern, &flags) else {
+                    return bad();
+                };
+                // A pattern that matches "" and an invalid replacement are errors of fn:replace.
+                match re.replace(&text, &replacement) {
+                    Ok(s) => Ok(Val::Str(s, lang)),
+                    Err(_) => bad(),
+                }
             }
             Coalesce | If | Rand | Now | Uuid | StrUuid => unreachable!("evaluated lazily"),
         }

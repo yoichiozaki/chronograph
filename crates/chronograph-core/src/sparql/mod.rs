@@ -13,11 +13,10 @@
 //! `VALUES`, subqueries, `EXISTS` / `NOT EXISTS`; property paths with every operator;
 //! `GROUP BY`, `HAVING` and the aggregates `COUNT`, `SUM`, `MIN`, `MAX`, `AVG`, `SAMPLE` and
 //! `GROUP_CONCAT`; `ORDER BY`, `DISTINCT`, `REDUCED`, `LIMIT` and `OFFSET`; `FROM`,
-//! `FROM NAMED` and `GRAPH`; the built-in functions of section 17.4 and the XSD casts. Not
-//! supported: `SERVICE` (federation), `LOAD`, entailment regimes, the SPARQL 1.2 syntax (triple
-//! terms and annotations in patterns), and, until the regular expression engine shared with
-//! SHACL is wired in, `REGEX` and `REPLACE` (a query that evaluates them fails with an error
-//! that says so).
+//! `FROM NAMED` and `GRAPH`; the built-in functions of section 17.4 (`REGEX` and `REPLACE` on
+//! the XPath regular expressions of [`crate::regex`]) and the XSD casts. Not supported:
+//! `SERVICE` (federation), `LOAD`, entailment regimes, and the SPARQL 1.2 syntax (triple terms
+//! and annotations in patterns).
 //!
 //! Without `ORDER BY` the order of solutions is still deterministic: it depends only on the
 //! query, its options and the content of the snapshot.

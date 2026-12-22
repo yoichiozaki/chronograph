@@ -196,8 +196,7 @@ def query(
     (``CONSTRUCT``, ``DESCRIBE``). :class:`~chronograph.QuerySyntaxError` (with ``.position``,
     a character index) for malformed or invalid queries, :class:`~chronograph.GraphKindError`
     for a snapshot that is not a directed multigraph, :class:`~chronograph.InvalidValueError`
-    for unsupported features (``SERVICE``, and ``REGEX`` / ``REPLACE`` until the regular
-    expression engine shared with SHACL lands) and data that is not RDF.
+    for unsupported features (``SERVICE``) and data that is not RDF.
     """
     bindings = [_param(k, v) for k, v in (params or {}).items()]
     if isinstance(now, datetime.datetime):
