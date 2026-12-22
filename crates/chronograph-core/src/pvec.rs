@@ -463,6 +463,100 @@ impl<S: Slot> PVec<S> {
         }
         go(&self.root)
     }
+
+    /// Diagnostic: the trie nodes of `self` that are not the same allocation as the node at the
+    /// same position in `other`, as `(branches, leaves)`: what `self` holds beyond `other`.
+    /// Shared subtrees are skipped whole, so the cost is proportional to the unshared nodes.
+    pub(crate) fn unshared_nodes(&self, other: &Self) -> (u64, u64) {
+        fn walk<S>(a: &Branch<S>, b: Option<&Branch<S>>, counts: &mut (u64, u64)) {
+            if b.is_some_and(|b| std::ptr::eq(a, b)) {
+                return;
+            }
+            counts.0 += 1;
+            match a {
+                Branch::Inner(kids) => {
+                    for (k, kid) in kids.iter().enumerate() {
+                        if let Some(kid) = kid {
+                            let theirs = match b {
+                                Some(Branch::Inner(o)) => o[k].as_deref(),
+                                _ => None,
+                            };
+                            walk(kid, theirs, counts);
+                        }
+                    }
+                }
+                Branch::Leaves(kids) => {
+                    for (k, kid) in kids.iter().enumerate() {
+                        if let Some(leaf) = kid {
+                            let theirs = match b {
+                                Some(Branch::Leaves(o)) => o[k].as_deref(),
+                                _ => None,
+                            };
+                            if !theirs.is_some_and(|o| std::ptr::eq(&**leaf, o)) {
+                                counts.1 += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // A taller `other` holds `self`'s positions below its first children; levels of a
+        // taller `self` above `other`'s root are its own, and so is everything beyond their
+        // first child.
+        let mut theirs: Option<&Branch<S>> = Some(&other.root);
+        let mut their_height = other.height;
+        while their_height > self.height {
+            theirs = match theirs {
+                Some(Branch::Inner(kids)) => kids[0].as_deref(),
+                _ => None,
+            };
+            their_height -= 1;
+        }
+        let mut counts = (0, 0);
+        let (mut mine, mut height): (&Branch<S>, u32) = (&self.root, self.height);
+        while height > their_height {
+            counts.0 += 1;
+            let Branch::Inner(kids) = mine else {
+                unreachable!("levels above 1 are inner branches")
+            };
+            for kid in kids.iter().skip(1).flatten() {
+                walk(kid, None, &mut counts);
+            }
+            match kids[0].as_deref() {
+                Some(first) => (mine, height) = (first, height - 1),
+                None => return counts,
+            }
+        }
+        walk(mine, theirs, &mut counts);
+        counts
+    }
+
+    /// Heap bytes of one branch allocation (see [`arc_bytes`]).
+    pub(crate) fn branch_bytes() -> u64 {
+        arc_bytes::<Branch<S>>()
+    }
+
+    /// Heap bytes of one leaf allocation (see [`arc_bytes`]).
+    pub(crate) fn leaf_bytes() -> u64 {
+        arc_bytes::<Leaf<S>>()
+    }
+}
+
+/// Bytes an `Arc<T>` requests from the allocator: the two reference counts and the value,
+/// padded to the alignment (allocator overhead excluded).
+pub(crate) fn arc_bytes<T>() -> u64 {
+    arc_layout_bytes(std::alloc::Layout::new::<T>())
+}
+
+/// Bytes an `Arc<[T]>` of `len` elements requests from the allocator.
+pub(crate) fn arc_slice_bytes<T>(len: usize) -> u64 {
+    arc_layout_bytes(std::alloc::Layout::array::<T>(len).expect("an allocated slice's layout"))
+}
+
+fn arc_layout_bytes(value: std::alloc::Layout) -> u64 {
+    let counts = std::alloc::Layout::new::<[usize; 2]>();
+    let (layout, _) = counts.extend(value).expect("an allocated value's layout");
+    layout.pad_to_align().size() as u64
 }
 
 /// Recursive worker of [`PVec::from_dense_sharing`]: the subtree at `level` covering indices

@@ -153,6 +153,62 @@ fn single_sparse_edit_shares_unrelated_leaves_and_buckets() {
 }
 
 #[test]
+fn storage_footprint_counts_exactly_the_unshared_allocations() {
+    use crate::graph::Adj;
+    use crate::pvec::arc_slice_bytes;
+    // A permutation (i -> 7i + 1 mod n): every node has one outgoing and one incoming arc.
+    let n = 5_000usize;
+    let ids: Vec<String> = (0..n).map(|i| format!("n{i:05}")).collect();
+    let mut g = Graph::directed();
+    g.add_nodes(&ids).unwrap();
+    g.add_edges((0..n).map(|i| (ids[i].as_str(), ids[(i * 7 + 1) % n].as_str(), 1)))
+        .unwrap();
+    let base = g.commit("base");
+    assert_eq!(base.storage_footprint(&base), StorageFootprint::default());
+    // An empty commit shares the whole graph and adds its history only.
+    let same = base.branch().commit("no edits");
+    let f = same.storage_footprint(&base);
+    assert!(f.history_bytes > 0);
+    assert_eq!(f.total_bytes(), f.history_bytes);
+    // One reweight: two buckets of one entry, and the trie nodes the edit copied.
+    let mut w = base.branch();
+    w.set_weight("n00010", "n00071", 99).unwrap();
+    let st = w.storage_stats();
+    let child = w.commit("one edit");
+    let f = child.storage_footprint(&base);
+    let sharing = child.storage_sharing(&base);
+    assert_eq!(
+        (f.buckets, f.bucket_entries),
+        (2, st.bucket_entries_written)
+    );
+    assert_eq!(f.bucket_bytes, 2 * arc_slice_bytes::<Adj>(1));
+    assert_eq!(f.trie_leaves, sharing.leaves - sharing.shared_leaves);
+    assert_eq!(
+        f.trie_branches + f.trie_leaves,
+        st.trie_nodes_copied + st.trie_nodes_created
+    );
+    assert_eq!(f.attribute_bytes, 0);
+    assert!(f.history_bytes > same.storage_footprint(&base).history_bytes);
+    // Against an empty snapshot of another lineage: the whole graph, and no history.
+    let empty = Graph::directed().commit("empty");
+    let all = base.storage_footprint(&empty);
+    let own = base.storage_sharing(&base);
+    assert_eq!(all.trie_leaves, own.leaves);
+    assert_eq!(all.trie_branches + all.trie_leaves, own.trie_nodes);
+    assert_eq!(
+        (all.buckets, all.bucket_entries),
+        (own.buckets, 2 * n as u64)
+    );
+    assert_eq!(all.history_bytes, 0);
+    // Attribute storage is counted on its own.
+    let mut w = base.branch();
+    w.set_edge_attr("n00010", "n00071", "k", 1).unwrap();
+    let f = w.commit("attribute").storage_footprint(&base);
+    assert!(f.attribute_bytes > 0);
+    assert_eq!((f.buckets, f.trie_leaves, f.trie_branches), (0, 0, 0));
+}
+
+#[test]
 fn snapshot_survives_owner_drop_and_metadata_is_released() {
     let (snap, weak_root) = {
         let mut g = Graph::undirected();

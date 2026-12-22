@@ -2666,6 +2666,123 @@ pub struct SharingReport {
     pub trie_nodes: u64,
 }
 
+/// Heap bytes of one snapshot's graph storage that another snapshot does not share, by kind of
+/// allocation (diagnostic; see [`Snapshot::storage_footprint`]). Bytes are what each allocation
+/// requests from the allocator, reference counts included and allocator overhead excluded.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct StorageFootprint {
+    /// Branches of the node trie that are not shared.
+    pub trie_branches: u64,
+    /// Bytes of those branches.
+    pub trie_branch_bytes: u64,
+    /// Leaves of the node trie (blocks of node entries) that are not shared.
+    pub trie_leaves: u64,
+    /// Bytes of those leaves.
+    pub trie_leaf_bytes: u64,
+    /// Adjacency buckets that are not shared.
+    pub buckets: u64,
+    /// Adjacency entries in those buckets.
+    pub bucket_entries: u64,
+    /// Bytes of those buckets.
+    pub bucket_bytes: u64,
+    /// Bytes of the attribute tries and edge-attribute buckets that are not shared (the
+    /// attribute maps themselves are not counted).
+    pub attribute_bytes: u64,
+    /// Bytes of the version metadata and change sets of the commits after the other version up
+    /// to this one, if the other version is an ancestor of this one (0 otherwise); attribute
+    /// keys and values inside change sets are not counted.
+    pub history_bytes: u64,
+}
+
+impl StorageFootprint {
+    /// Sum of every byte count.
+    pub fn total_bytes(&self) -> u64 {
+        self.trie_branch_bytes
+            + self.trie_leaf_bytes
+            + self.bucket_bytes
+            + self.attribute_bytes
+            + self.history_bytes
+    }
+}
+
+/// Heap bytes of one commit's metadata and change set (attribute keys and values excluded).
+fn history_bytes(meta: &VersionMeta) -> u64 {
+    fn boxed<T>(items: &[T]) -> u64 {
+        std::mem::size_of_val(items) as u64
+    }
+    let d = &meta.delta;
+    crate::pvec::arc_bytes::<VersionMeta>()
+        + boxed(&d.nodes)
+        + boxed(&d.edges)
+        + boxed(&d.node_attrs)
+        + boxed(&d.edge_attrs)
+        + meta.message.len() as u64
+}
+
+impl Snapshot {
+    /// Diagnostic: the heap bytes of this snapshot's graph storage that `other` does not share
+    /// (an allocation counts unless it is the very allocation `other` holds at the same
+    /// position: node handle, direction, trie position). Against a branch's base version this
+    /// is what retaining the branch costs; against an empty snapshot it is the whole graph
+    /// storage. `O(unshared trie nodes + their slots)`, plus the history between the versions.
+    pub fn storage_footprint(&self, other: &Snapshot) -> StorageFootprint {
+        use crate::pvec::arc_slice_bytes;
+        type Nodes = PVec<Option<NodeEntry>>;
+        type NodeAttrs = PVec<Option<Arc<Attrs>>>;
+        type EdgeAttrs = PVec<Option<EdgeAttrBucket>>;
+        let (mine, theirs) = (&self.inner.state, &other.inner.state);
+        let mut f = StorageFootprint::default();
+        let (branches, leaves) = mine.nodes.unshared_nodes(&theirs.nodes);
+        f.trie_branches = branches;
+        f.trie_branch_bytes = branches * Nodes::branch_bytes();
+        f.trie_leaves = leaves;
+        f.trie_leaf_bytes = leaves * Nodes::leaf_bytes();
+        let empty = empty_bucket();
+        theirs.nodes.diff_with(&mine.nodes, |_, old, new| {
+            let Some(Some(new)) = new else { return };
+            let old = old.and_then(Option::as_ref);
+            for (bucket, before) in [
+                (&new.out, old.map(|e| &e.out)),
+                (&new.inc, old.map(|e| &e.inc)),
+            ] {
+                if Arc::ptr_eq(bucket, &empty) || before.is_some_and(|b| Arc::ptr_eq(bucket, b)) {
+                    continue;
+                }
+                f.buckets += 1;
+                f.bucket_entries += bucket.len() as u64;
+                f.bucket_bytes += arc_slice_bytes::<Adj>(bucket.len());
+            }
+        });
+        let (b, l) = mine.node_attrs.unshared_nodes(&theirs.node_attrs);
+        f.attribute_bytes += b * NodeAttrs::branch_bytes() + l * NodeAttrs::leaf_bytes();
+        let (b, l) = mine.edge_attrs.unshared_nodes(&theirs.edge_attrs);
+        f.attribute_bytes += b * EdgeAttrs::branch_bytes() + l * EdgeAttrs::leaf_bytes();
+        theirs
+            .edge_attrs
+            .diff_with(&mine.edge_attrs, |_, old, new| {
+                let Some(Some(new)) = new else { return };
+                if !old
+                    .and_then(Option::as_ref)
+                    .is_some_and(|o| Arc::ptr_eq(new, o))
+                {
+                    f.attribute_bytes += arc_slice_bytes::<(Handle, Arc<Attrs>)>(new.len());
+                }
+            });
+        if other.is_ancestor_of(self) {
+            let mut cur = &*self.inner.meta;
+            while !std::ptr::eq(cur, &*other.inner.meta) {
+                f.history_bytes += history_bytes(cur);
+                cur = cur
+                    .parent
+                    .as_deref()
+                    .expect("an ancestor is on the parent chain");
+            }
+        }
+        f
+    }
+}
+
 #[cfg(test)]
 mod batch_tests {
     use super::{earliest_repeat, first_duplicate, radix_sort, tag_positions};
