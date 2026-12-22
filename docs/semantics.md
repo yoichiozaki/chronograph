@@ -841,7 +841,8 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
 - NetworkX is optional and imported only by these two functions.
 - RDF: `chronograph.rdf` reads and writes N-Triples, N-Quads, Turtle and TriG (RDF 1.2) as
   directed multigraphs (every triple a parallel edge keyed by its predicate) and canonicalizes
-  with RDFC-1.0; see [RDF](rdf.md) for the mapping.
+  with RDFC-1.0; see [RDF](rdf.md) for the mapping. `chronograph.sparql` queries such snapshots
+  and updates such workspaces with SPARQL 1.1, atomically; see [SPARQL](sparql.md).
 
 ## Errors
 
@@ -879,6 +880,8 @@ function of `local_index`, the `edit` function of `Repository.update`) propagate
 | Datalog evaluation above `max_facts` or `max_work` | `LimitExceeded(message)` | `LimitExceededError` (`OverflowError`) |
 | Malformed [RDF](rdf.md) document (or one that is not UTF-8) | `RdfSyntax { message, line, column, offset }` | `RdfSyntaxError` (`InvalidValueError`, `ValueError`; `.line`, `.column`, `.offset`) |
 | [RDFC-1.0](rdf.md#canonicalization) canonicalization past its work limit | `LimitExceeded(message)` | `LimitExceededError` (`OverflowError`) |
+| Malformed or invalid [SPARQL](sparql.md) query or update request | `QuerySyntax { message, position }` | `QuerySyntaxError` (`ValueError`; `.position`) |
+| SPARQL evaluation above `max_solutions` | `LimitExceeded(message)` | `LimitExceededError` (`OverflowError`) |
 | Conflicting change set or merge | `MergeConflict(conflicts)` | `MergeConflictError` (`ValueError`; `.conflicts`) |
 | Change sets that do not compose (`Diff.then`) | `IncompatibleDiffs` | `InvalidValueError` (`ValueError`) |
 | Commit that does not apply during `rebase` or `amend` | `ReplayConflict { version, conflicts }` | `ReplayConflictError` (`MergeConflictError`; `.version_id`, `.conflicts`) |
