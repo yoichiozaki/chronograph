@@ -506,6 +506,8 @@ MUTATIONS = [
         "        if false && t < 0 {\n            qhat -= 1;",
         "bigint::tests::long_division_adds_back",
         target="lib",
+    ),
+    Mutation(
         "Datalog deletion never rederives facts that still have another derivation",
         DATALOG,
         "                if found {\n                    fresh.entry(*r).or_default().insert(t.clone());",

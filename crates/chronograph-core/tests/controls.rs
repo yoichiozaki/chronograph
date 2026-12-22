@@ -1003,6 +1003,8 @@ fn multicommodity_pricing_uses_the_edge_prices() {
     )
     .unwrap();
     assert_eq!(flow.value(), Some(&Rational::from(2)));
+}
+
 fn datalog_dynamic(s: &chronograph_core::Snapshot, program: &str) -> chronograph_core::Datalog {
     chronograph_core::Datalog::build_with(
         s,

@@ -597,6 +597,7 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     rule in program order with an instance whose premises in the stratum have lower ranks
     (smallest bindings first), which makes them well-founded; they may differ from those of a
     fresh evaluation.
+
 67. **Exact linear programming with checked certificates; multicommodity flows by exact column
     generation (issue #262).** `chronograph_core::lp` solves linear programs with rational data
     exactly, and every answer carries a certificate that the solver checks in rational

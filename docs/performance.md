@@ -2438,6 +2438,7 @@ units:
   rederived facts), from 26 nodes for one inserted arc of the closure to 61,699 when deleting 100
   arcs rewrote much of it; every other node stays shared with the base version, and sibling
   branches never copy each other's nodes.
+
 ## Exact linear programs and multicommodity flows (0.5)
 
 [`linear_program` and `multicommodity_flow`](linear-programming.md) through the Python API
