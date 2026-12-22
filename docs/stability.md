@@ -2,7 +2,7 @@
 
 ## Release status and licensing
 
-Chronograph 0.4 is **unreleased**: nothing is published to PyPI or crates.io yet, and builds come
+Chronograph 0.5 is **unreleased**: nothing is published to PyPI or crates.io yet, and builds come
 from this repository. It is licensed under **MIT OR Apache-2.0** at your option
 ([LICENSE-MIT](../LICENSE-MIT), [LICENSE-APACHE](../LICENSE-APACHE)), commercial use included; the
 wheels also carry the notices of the Rust code compiled into them
@@ -14,7 +14,7 @@ registries' `chronograph` packages are unrelated projects ([decisions](decisions
 ## Versioning
 
 Chronograph follows [Semantic Versioning](https://semver.org/). While the major version is 0,
-a **minor** release (0.3 → 0.4) may contain breaking changes, which the [changelog](../CHANGELOG.md)
+a **minor** release (0.4 → 0.5) may contain breaking changes, which the [changelog](../CHANGELOG.md)
 lists under "Breaking"; a **patch** release (0.3.0 → 0.3.1) never does. From 1.0 on, breaking
 changes require a new major version. The Rust crate and the Python package always share one
 version number.
@@ -33,9 +33,13 @@ The following are **public API** and follow the policy above:
 - Rust: every item exported from the `chronograph_core` crate root. Public enums and structs
   marked `#[non_exhaustive]` may gain variants or fields in a minor release; the attribute in the
   [API docs](https://yoichiozaki.github.io/chronograph/rustdoc/chronograph_core/index.html) is
-  the reference. At 0.4 these are `Error`, `ErrorKind`, `AttrTarget`, `Conflict`, `SsspStats`,
-  `ConnectivityStats`, `StrongStats`, `TriangleStats`, `CoreStats`, `FlowStats`,
-  `PageRankStats`, `LocalStats`, `SsspOptions`, `ConnectivityOptions` and `PageRankOptions`.
+  the reference. At 0.5 these are, at the crate root, `Error`, `ErrorKind`, `AttrTarget`,
+  `Conflict`, `SsspStats`, `ConnectivityStats`, `StrongStats`, `TriangleStats`, `CoreStats`,
+  `FlowStats`, `SpanningForestStats`, `DominatorStats`, `PageRankStats`, `LocalStats`,
+  `StorageFootprint`, `SsspOptions`, `ConnectivityOptions`, `PageRankOptions`, `DatalogOptions`,
+  `DatalogStats`, `StandingOptions`, `StandingStats` and `QueryChanges`, and in the modules
+  `datalog::{Step, StepKind}`, `shacl::ShaclStats` and the option, result and report types of
+  `ontology`.
 - Results: values, the determinism rules (ID order, tie breaking, lexicographically smallest
   topological order, unique spanning forest) and therefore every reported order, witness path and
   component list for a given version and index history.

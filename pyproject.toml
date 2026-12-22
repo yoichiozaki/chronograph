@@ -6,7 +6,7 @@ build-backend = "maturin"
 # The import name is `chronograph`. The distribution name differs because the PyPI name
 # `chronograph` belongs to an unrelated project (see docs/decisions.md).
 name = "chronograph-vg"
-version = "0.4.0"
+version = "0.5.0"
 description = "Versioned graphs with cheap branches, structural and distance diffs, and persistent incremental shortest paths and connectivity."
 readme = "README.md"
 license = "MIT OR Apache-2.0"

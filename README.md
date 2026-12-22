@@ -9,7 +9,7 @@ repositories, Cypher queries and updates, RDF 1.2 and SPARQL 1.1, ontology align
 programming, 300+ algorithms, a WebAssembly build with a browser playground and GPU kernels round
 it out. A Rust core with Python bindings; no service, credentials or network needed.
 
-> **Status: 0.4, unreleased.** Not published to PyPI or crates.io yet (install from a locally built
+> **Status: 0.5, unreleased.** Not published to PyPI or crates.io yet (install from a locally built
 > wheel); the registry names will be `chronograph-vg` (PyPI) and `chronograph-core` (crates.io).
 > Licensed under [MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE), at your option.
 > Verified platforms and evidence: [`STATUS.md`](STATUS.md). Documentation, demos and the
@@ -100,7 +100,7 @@ CPython 3.11–3.15 and [uv](https://docs.astral.sh/uv/) (or `pip` + `maturin==1
 ```bash
 git clone https://github.com/yoichiozaki/chronograph && cd chronograph
 uv build --wheel --out-dir dist                     # isolated build with maturin 1.16.0
-uv venv .venv && uv pip install --no-cache --python .venv dist/chronograph_vg-0.4.0-*.whl
+uv venv .venv && uv pip install --no-cache --python .venv dist/chronograph_vg-0.5.0-*.whl
 .venv/bin/python examples/quickstart.py
 ```
 

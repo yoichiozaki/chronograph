@@ -76,7 +76,7 @@ Versioned knowledge graphs, live queries and exact optimization
   edge attributes (RDF 1.2 annotations on export), a taxonomy view and a report. Rust:
   `chronograph_core::ontology`; WebAssembly: the `reasoner` index kind and the `ontology_*`
   operations. owlrl 7.6.2, pinned in `requirements-test.txt`, is the Python tests' oracle; ten
-  mutation controls (91 in all); the `ontology_bench` example measures reasoning updates,
+  mutation controls; the `ontology_bench` example measures reasoning updates,
   alignment quality and repairs.
 - **SHACL validation kept current across versions** ([SHACL](docs/shacl.md);
   [decision 69](docs/decisions.md)): `chronograph.shacl` validates the RDF a snapshot holds
@@ -98,7 +98,7 @@ Versioned knowledge graphs, live queries and exact optimization
   all pass; pyshacl, pinned in `requirements-test.txt`, is the Python tests' oracle; the
   `shacl_updates` example measures fresh against incremental validation on 131,364 triples. The
   Unicode tables come with the Unicode License v3 notice in THIRD-PARTY-NOTICES.txt. Nine
-  mutation controls (90 in all).
+  mutation controls.
 - **Statements that change a workspace, and the full read pipeline of the query language**
   ([query language](docs/query.md#changing-a-workspace); [decision 66](docs/decisions.md)).
   `cg.execute(graph, text, params=None)` runs `CREATE`, `MERGE` (with `ON CREATE SET` and
@@ -139,7 +139,7 @@ Versioned knowledge graphs, live queries and exact optimization
   indexes. Rust: `chronograph_core::query::standing` (`StandingQuery`, `StandingOptions`,
   `StandingStats`, `QueryChanges`, `standing_query`, re-exported at the crate root); WebAssembly:
   the `index` kind `standing_query` and the `standing_changes` and `standing_timeline`
-  operations. Eleven mutation controls for the delta rules and change feeds (92 in all).
+  operations. Eleven mutation controls for the delta rules and change feeds.
 - **Ontology Studio** ([docs](docs/ontology-studio.md); [decision 72](docs/decisions.md); #267):
   a second showcase application, next to the Resilience Lab, that integrates two ontologies end
   to end in the browser on the WebAssembly build
@@ -193,7 +193,7 @@ Versioned knowledge graphs, live queries and exact optimization
   portfolio, the lab solves the exact multicommodity flow next to the single-commodity flow. The
   page's new Families tab compares the two, shows which family falls short, and lists the lanes
   that the certificates price.
-- Five mutation controls for the solver and the arithmetic (57 in all).
+- Five mutation controls for the solver and the arithmetic.
 
 ### Changed
 

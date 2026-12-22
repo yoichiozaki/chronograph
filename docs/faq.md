@@ -137,7 +137,7 @@ symbol table until every object of that lineage is dropped.
 
 **Can I use Chronograph in a commercial product?** Yes: it is licensed under MIT OR Apache-2.0, at
 your option. Keep the license notice, and when you redistribute the wheels keep
-`THIRD-PARTY-NOTICES.txt` (it is in each wheel's `.dist-info/licenses/`). Note that 0.4 is an
+`THIRD-PARTY-NOTICES.txt` (it is in each wheel's `.dist-info/licenses/`). Note that 0.5 is an
 unreleased alpha (see [stability](stability.md#release-status-and-licensing)).
 
 **`pip install chronograph` installs something else.** The PyPI project `chronograph` is an

@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "chronograph-bench"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "chronograph-core",
  "serde_json",
@@ -12,7 +12,7 @@ dependencies = [
 
 [[package]]
 name = "chronograph-core"
-version = "0.4.0"
+version = "0.5.0"
 
 [[package]]
 name = "itoa"

@@ -1,6 +1,6 @@
 # Semantics
 
-This document is the behavioural contract of Chronograph 0.4. The Rust crate
+This document is the behavioural contract of Chronograph 0.5. The Rust crate
 (`chronograph-core`) and the Python package (`chronograph`) implement the same semantics. Python
 names are used below; the [Python API reference](python-api.md) lists every member and the
 [Rust API docs](https://yoichiozaki.github.io/chronograph/rustdoc/chronograph_core/index.html) the
