@@ -2922,6 +2922,49 @@ machine, so the times are indicative. The raw output is under the ignored
 - WebAssembly in Chrome took 1.0–1.8 times as long as in Node.js for the same steps (one thread
   in both).
 
+## Revert of merged commits (0.5)
+
+`revert` of the commits that a merge brought in ([corrections](semantics.md#corrections-rebase-amend-and-revert);
+[decision 73](decisions.md)), measured by `chronograph-bench revert --commits 100000 --merges
+1000 --rep 7` (release build) on this change and on its base commit `b34d171` (the same benchmark
+source built against the base's core, whose `revert` refuses merged-in commits). Two generated
+histories, every commit adding one node: a linear history of 100,000 commits, where `revert` on
+the tip undoes the commit at distance *d*; and 1,000 rounds of a main-line commit and a side
+branch of four commits merged into it, where `revert` on the final tip undoes the last side
+commit of the newest, the middle and the oldest round. *By hand* applies the same change with
+`apply_diff(diff(commit, parent))` on a branch of the tip and commits it, with the change computed
+outside the timed block; every revert's content was checked against it. 11 process runs of each
+build, interleaved and pinned to one logical processor (`start /affinity`); the table gives the
+median of the runs' medians of 7 repetitions, in µs (ranges for the most variable case).
+Windows 11, Intel Core i7-12700K, Rust 1.100.1 (`x86_64-pc-windows-gnu`), 2026-12-23; other
+builds were running on the machine, so the times are indicative. The raw output is under the
+ignored `build/bench-revert/`.
+
+| Commit reverted | Versions visited | `revert`, base | `revert`, this change | By hand |
+|---|---:|---:|---:|---:|
+| ancestor at distance 1 | 2 | 3.0 | 3.2 | 2.5 |
+| ancestor at distance 100 | 101 | 3.1 | 3.1 | 2.5 |
+| ancestor at distance 10,000 | 10,001 | 72.1 | 74.2 | 2.7 |
+| ancestor at distance 99,999 | 100,000 | 1,089 (737–3,014) | 1,038 (819–2,264) | 2.8 |
+| merged in the newest round | 3 | refused | 2.7 | 2.3 |
+| merged 500 rounds earlier | 2,997 | refused | 12.5 | 2.4 |
+| merged in the oldest round | 5,997 | refused | 24.9 | 2.4 |
+
+- Finding a merged-in commit cost about 4 ns per version newer than it (24.9 µs for 5,997
+  versions against 2.7 µs for 3); the revert itself costs what applying the change by hand
+  costs.
+- Ancestors: the search walks a chain of parents without heap operations, as the former lookup
+  did. The medians differ by 0–7% (3% at distance 10,000); the walk across 100,000 versions is
+  bound by memory latency and varied between runs by a factor of 2.8 (this change) and 4.1
+  (base).
+- Memory, the cost of the merge records: the final tip of the merged history held 2,119,556 heap
+  bytes (its graph and its metadata) against 1,175,548 on the base, where the side branches'
+  metadata was freed with their snapshots: 944,008 bytes more, 236 bytes per merged side commit
+  of one change. Every version's metadata also grew by one pointer (208 instead of 200 bytes).
+- Dropping the 100,000-commit chain took 14.6 ms against 14.0 ms (+4%). Dropping the merged
+  history's tip took 0.75 ms against 0.40 ms, because it now also frees the 4,000 side commits,
+  which the base freed earlier with their snapshots.
+
 ## Reproduce
 
 ```bash
@@ -2979,6 +3022,8 @@ target/release/chronograph-bench sparql --entities 200000 --rep 5 --out build/sp
 # Ontology Studio: the page's pipeline and steps with the WebAssembly module (--profile wasm), then in a browser:
 node scripts/bench_ontology_studio.mjs --repetitions 7
 node tests/site/ontology_studio_browser.mjs build/site     # prints the page's own timings
+# revert on long histories and merge records (the base: the same benchmark source built in a copy of b34d171):
+target/release/chronograph-bench revert --commits 100000 --merges 1000 --rep 7 --out build/revert-bench.json
 ```
 
 PowerShell: use `python scripts\bench.py ...` and `build\bench\...` paths. `bench_report.py
