@@ -10,8 +10,8 @@
 use std::sync::Arc;
 
 use crate::error::{Error, Result};
-use crate::graph::Snapshot;
-use crate::symbols::Handle;
+use crate::graph::{GraphState, Snapshot};
+use crate::symbols::{Handle, NamesView};
 
 /// Index meaning "no node" in parent and predecessor arrays.
 pub(crate) const NONE: u32 = u32::MAX;
@@ -37,10 +37,24 @@ type Rows = (Vec<usize>, Vec<u32>, Vec<u64>);
 
 impl Frozen {
     pub(crate) fn build(snapshot: &Snapshot) -> Frozen {
-        let state = snapshot.state();
-        let names = snapshot.names();
+        Frozen::build_state(
+            snapshot.state(),
+            &snapshot.names(),
+            snapshot.tie_ranks(true),
+            snapshot.is_directed(),
+        )
+    }
+
+    /// The dense view of `state`, which may be the working state of a workspace (`names` and
+    /// `ranks` from its lineage).
+    pub(crate) fn build_state(
+        state: &GraphState,
+        names: &NamesView,
+        ranks: Option<Arc<[u32]>>,
+        directed: bool,
+    ) -> Frozen {
         let mut order: Vec<Handle> = state.nodes.iter().map(|(h, _)| h as Handle).collect();
-        match snapshot.tie_ranks(true) {
+        match ranks {
             Some(ranks) => order.sort_unstable_by_key(|&h| ranks[h as usize]),
             None => order.sort_unstable_by(|&a, &b| names.get(a).cmp(names.get(b))),
         }
@@ -65,13 +79,13 @@ impl Frozen {
             (off, to, w)
         };
         let (out_off, out_to, out_w) = rows(false);
-        let (in_off, in_to, in_w) = if snapshot.is_directed() {
+        let (in_off, in_to, in_w) = if directed {
             rows(true)
         } else {
             (Vec::new(), Vec::new(), Vec::new())
         };
         Frozen {
-            directed: snapshot.is_directed(),
+            directed,
             ids: order.iter().map(|&h| names.arc(h)).collect(),
             handles: order,
             out_off,
