@@ -47,14 +47,17 @@ order-dependent; see the [research survey](research.md).
 
 **Why does `stats["reason"]` mention a budget?** Each incremental update counts the adjacency
 entries it examines. When that work would cost more than a fresh build — for example an insertion
-that closes a cycle through most of the graph, or removals whose bypass searches cross hubs — the
-index stops and rebuilds instead. Budgets only change speed, never results; the adverse cases are
-measured in [performance](performance.md#analytics-indexes-03).
+that closes a cycle through most of the graph, or a removal that no local certificate repair covers
+and whose bypass search would cross most of the graph — the index stops and rebuilds instead.
+Budgets only change speed, never results; the adverse cases are measured in
+[performance](performance.md#analytics-indexes-03).
 
 **What is `reused_cut` in max-flow stats?** When an update only inserts edges or raises
 capacities, the index first searches from the new residual arcs leaving the previous minimum cut.
 If that search cannot reach the sink, the flow is still maximum and no search from the source is
-needed: `reused_cut` is `True`.
+needed: `reused_cut` is `True`. When the previous flow is 0 and the search does reach the sink (or
+spends its small budget), there is no flow to continue from: the index solves from zero and
+reports a rebuild with that reason.
 
 **Can I move an index to a sibling or an ancestor?** It depends on the index. The persistent
 indexes (`sssp`, `connectivity`, `strong_components`, `triangles`, `core_numbers`, `max_flow`)

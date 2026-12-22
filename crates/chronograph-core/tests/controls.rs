@@ -279,6 +279,58 @@ fn strong_components_split_when_a_cycle_is_cut() {
     assert!(next.is_acyclic());
 }
 
+/// A certificate repair may only take a parent with a lower level: once b -> c is removed, c's
+/// other predecessor d is its own child in the out-tree, and {a, b} no longer reaches {c, d}.
+#[test]
+fn strong_component_certificates_need_a_lower_parent() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b", "c", "d", "x", "y", "z", "w"])
+        .unwrap();
+    g.add_edges([
+        ("a", "b", 1),
+        ("b", "a", 1),
+        ("b", "c", 1),
+        ("c", "a", 1),
+        ("c", "d", 1),
+        ("d", "c", 1),
+    ])
+    .unwrap();
+    let index = StrongComponents::build_with(&g.commit(""), UpdatePolicy::Dynamic).unwrap();
+    g.remove_edge("b", "c").unwrap();
+    let next = index.at(&g.commit("")).unwrap();
+    assert_eq!(next.mode(), UpdateMode::Incremental);
+    assert_eq!(next.component_count(), 6);
+    assert!(
+        next.strongly_connected("c", "d").unwrap() && next.strongly_connected("a", "b").unwrap()
+    );
+    assert!(!next.strongly_connected("a", "c").unwrap());
+}
+
+/// An inserted arc between two components must enter their boundary lists: the cycle closed in
+/// the next version runs through it.
+#[test]
+fn strong_component_boundary_lists_record_inserted_arcs() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a1", "a2", "a3", "b1", "b2", "b3"]).unwrap();
+    g.add_edges([
+        ("a1", "a2", 1),
+        ("a2", "a3", 1),
+        ("a3", "a1", 1),
+        ("b1", "b2", 1),
+        ("b2", "b3", 1),
+        ("b3", "b1", 1),
+    ])
+    .unwrap();
+    let index = StrongComponents::build(&g.commit("")).unwrap();
+    g.add_edge("a2", "b2", 1).unwrap();
+    let one_way = index.at(&g.commit("a to b")).unwrap();
+    g.add_edge("b3", "a3", 1).unwrap();
+    let both = one_way.at(&g.commit("b to a")).unwrap();
+    assert_eq!(both.mode(), UpdateMode::Incremental);
+    assert_eq!(both.component_count(), 1);
+    assert!(both.strongly_connected("a1", "b1").unwrap());
+}
+
 /// A triangle whose three edges arrive in one commit is counted once.
 #[test]
 fn triangle_formed_in_one_commit_counts_once() {
@@ -339,6 +391,20 @@ fn max_flow_uses_augmenting_paths_of_every_length() {
     ])
     .unwrap();
     assert_eq!(MaxFlow::build(&g.commit(""), "s", "t").unwrap().value(), 2);
+}
+
+/// A flow of value 0 has nothing to continue from: once the source reaches the sink the update
+/// is a solve from zero and must say so.
+#[test]
+fn a_zero_flow_reaching_the_sink_reports_a_rebuild() {
+    let mut g = Graph::directed();
+    g.add_nodes(["s", "a", "b", "t"]).unwrap();
+    g.add_edges([("s", "a", 2), ("b", "t", 3)]).unwrap();
+    let index = MaxFlow::build(&g.commit("apart"), "s", "t").unwrap();
+    g.add_edge("a", "b", 1).unwrap();
+    let next = index.at(&g.commit("bridge")).unwrap();
+    assert_eq!((next.mode(), next.value()), (UpdateMode::Rebuild, 1));
+    assert!(next.stats().reason.is_some());
 }
 
 /// The content digest covers weights.

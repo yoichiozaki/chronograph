@@ -364,6 +364,27 @@ MUTATIONS = [
         "a_dishonest_history_listing_is_detected",
         target="remote",
     ),
+    Mutation(
+        "a certificate repair takes any predecessor as the new parent (no level check)",
+        STRONG,
+        "            if lw < level && self.find_old(w) == root {",
+        "            if self.find_old(w) == root {",
+        "strong_component_certificates_need_a_lower_parent",
+    ),
+    Mutation(
+        "an inserted arc between components is left out of their boundary lists",
+        STRONG,
+        "        self.add_to_list(rx, true, x);\n",
+        "        let _ = (rx, x);\n",
+        "strong_component_boundary_lists_record_inserted_arcs",
+    ),
+    Mutation(
+        "a zero flow continued as an incremental update once the sink is reachable",
+        FLOW,
+        "                Reuse::Sink if zero => {",
+        "                Reuse::Sink if false && zero => {",
+        "a_zero_flow_reaching_the_sink_reports_a_rebuild",
+    ),
 ]
 
 CAMPAIGN_MUTANT = 1  # skipped decrease propagation
