@@ -10,3 +10,9 @@ numpy==2.5.5; python_version == "3.13"
 # and multicommodity-flow tests on the same interpreter (CHRONOGRAPH_REQUIRE_SCIPY=1 there); the
 # other versions skip those comparisons.
 scipy==1.18.1; python_version == "3.13"
+# rdflib is the independent RDF oracle of tests/python/test_rdf.py (graph isomorphism). It and
+# its only dependency, pyparsing, are pure Python (any CPython >= 3.9, GIL or free-threaded), so
+# one pin serves every interpreter; pyparsing is pinned below its newest release (3.3.4), which
+# is within the 7-day cooldown.
+rdflib==7.6.0
+pyparsing==3.3.3

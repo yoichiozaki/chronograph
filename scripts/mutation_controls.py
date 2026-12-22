@@ -3,7 +3,7 @@
 
 Each mutation re-introduces one realistic defect and must be caught by one specific named test
 (``crates/chronograph-core/tests/controls.rs``, the replication tests in
-``crates/chronograph-core/tests/remote.rs``, the core crate's unit tests (storage, arithmetic), or the
+``crates/chronograph-core/tests/remote.rs``, the core crate's unit tests (storage, arithmetic, RDF), or the
 WebAssembly crate's unit tests). The
 original checkout is never modified. The script also runs the quick property campaign against
 one mutant to show that the campaign detects it and writes a minimized failure report.
@@ -72,6 +72,13 @@ SIMPLEX = "crates/chronograph-core/src/lp/simplex.rs"
 MULTICOMMODITY = "crates/chronograph-core/src/algorithms/multicommodity.rs"
 DATALOG = "crates/chronograph-core/src/datalog/eval.rs"
 DATALOG_API = "crates/chronograph-core/src/datalog/mod.rs"
+RDF_CANON = "crates/chronograph-core/src/rdf/canon.rs"
+RDF_DATASET = "crates/chronograph-core/src/rdf/dataset.rs"
+RDF_MAPPING = "crates/chronograph-core/src/rdf/mapping.rs"
+RDF_TERM = "crates/chronograph-core/src/rdf/term.rs"
+RDF_LEX = "crates/chronograph-core/src/rdf/lex.rs"
+RDF_IRI = "crates/chronograph-core/src/rdf/iri.rs"
+RDF_XSD = "crates/chronograph-core/src/rdf/xsd.rs"
 
 MUTATIONS = [
     Mutation(
@@ -618,6 +625,86 @@ MUTATIONS = [
         "            (StratumKind::Recursive, Some(r)) => Some((&in_s[..], *r)),",
         "            (StratumKind::Recursive, Some(r)) => Some((&in_s[..], r.saturating_add(u64::MAX))),",
         "datalog_explanations_never_justify_a_fact_by_itself",
+    ),
+    Mutation(
+        "RDFC-1.0 keeps the first permutation of a group instead of the one with the smallest path",
+        RDF_CANON,
+        "if !f.skipped && f.chosen.as_ref().is_none_or(|(c, _)| f.path < *c) {",
+        "if !f.skipped && f.chosen.is_none() {",
+        "rdf::tests::canonical_forms_do_not_depend_on_blank_node_labels",
+        target="lib",
+    ),
+    Mutation(
+        "RDFC-1.0 lets the permutations of a group share one issuer",
+        RDF_CANON,
+        "f.single = f.perm.windows(2).all(|w| w[0] == w[1]);",
+        "f.single = true;",
+        "rdf::tests::canonical_forms_do_not_depend_on_blank_node_labels",
+        target="lib",
+    ),
+    Mutation(
+        "the RDFC-1.0 work limit is never enforced",
+        RDF_CANON,
+        "if self.used > self.limit {",
+        "if false && self.used > self.limit {",
+        "rdf::tests::the_work_limit_stops_canonicalization",
+        target="lib",
+    ),
+    Mutation(
+        "isomorphic blank node components get the same stable labels (and merge)",
+        RDF_DATASET,
+        "if copy > 0 {",
+        "if false && copy > 0 {",
+        "rdf::tests::isomorphic_blank_node_components_stay_apart",
+        target="lib",
+    ),
+    Mutation(
+        "an annotation property with two values is folded into one attribute (a value is lost)",
+        RDF_MAPPING,
+        "if attrs.insert(key, literal_to_value(l)).is_some() {",
+        "if attrs.insert(key, literal_to_value(l)).is_some() && false {",
+        "rdf::tests::annotations_that_would_lose_values_stay_triples",
+        target="lib",
+    ),
+    Mutation(
+        "a re-import keeps the triples a release dropped between nodes that stay",
+        RDF_MAPPING,
+        "removed_records.push((u, v, k.clone()));",
+        "let _ = (u, v, k);",
+        "rdf::tests::reimports_remove_dropped_triples_between_kept_nodes",
+        target="lib",
+    ),
+    Mutation(
+        "carriage returns in literals are written unescaped",
+        RDF_TERM,
+        "'\\r' => Some(\"\\\\r\"),",
+        "'\\r' => None,",
+        "rdf::tests::control_characters_round_trip_through_every_format",
+        target="lib",
+    ),
+    Mutation(
+        "language tags keep the case they were written in (one literal, two nodes)",
+        RDF_LEX,
+        "Ok((tag.to_ascii_lowercase(), direction))",
+        "Ok((tag.to_string(), direction))",
+        "rdf::tests::language_tags_are_case_insensitive",
+        target="lib",
+    ),
+    Mutation(
+        "relative references resolve /../ without removing a segment",
+        RDF_IRI,
+        "            input = &input[3..];\n            output.pop();",
+        "            input = &input[3..];",
+        "rdf::iri::tests::rfc3986_reference_resolution_examples",
+        target="lib",
+    ),
+    Mutation(
+        "a time without a time zone is compared as if it were UTC",
+        RDF_XSD,
+        "const H14: i128 = 14 * 3600;",
+        "const H14: i128 = 0;",
+        "rdf::xsd::tests::dates_and_times_follow_the_partial_order",
+        target="lib",
     ),
 ]
 

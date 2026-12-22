@@ -81,6 +81,7 @@ pub mod multi;
 mod pvec;
 pub mod query;
 mod rational;
+pub mod rdf;
 mod remote;
 mod repo;
 mod rewrite;

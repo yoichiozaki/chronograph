@@ -25,6 +25,7 @@ mod incremental;
 mod lp;
 mod multi;
 mod query;
+mod rdf;
 mod repo;
 mod spanning;
 
@@ -3295,5 +3296,6 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(max_flow, m)?)?;
     algorithms::register(m)?;
     lp::register(m)?;
+    rdf::register(m)?;
     Ok(())
 }

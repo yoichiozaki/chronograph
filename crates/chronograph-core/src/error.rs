@@ -184,9 +184,22 @@ pub enum Error {
         /// Byte offset of the problem in the query text.
         position: usize,
     },
-    /// A resource limit of an evaluation was exceeded (for example the facts or work a
-    /// [`crate::datalog::Datalog`] evaluation may spend); the message names the limit.
+    /// A resource limit of a computation was exceeded: the facts or work a
+    /// [`crate::datalog::Datalog`] evaluation may spend, or the work limit of RDFC-1.0
+    /// canonicalization ([`crate::rdf`]) on a dataset built to make it exponential. The message
+    /// names the limit and the reason.
     LimitExceeded(String),
+    /// An RDF document (see [`crate::rdf`]) is malformed.
+    RdfSyntax {
+        /// What is wrong.
+        message: String,
+        /// Line of the problem (1-based).
+        line: usize,
+        /// Column of the problem (1-based, in characters).
+        column: usize,
+        /// Byte offset of the problem.
+        offset: usize,
+    },
 }
 
 /// The node or edge an attribute error refers to (edges as given by the caller).
@@ -370,6 +383,15 @@ impl fmt::Display for Error {
                 write!(f, "query syntax error at byte {position}: {message}")
             }
             Error::LimitExceeded(message) => write!(f, "limit exceeded: {message}"),
+            Error::RdfSyntax {
+                message,
+                line,
+                column,
+                offset,
+            } => write!(
+                f,
+                "RDF syntax error at line {line}, column {column} (byte {offset}): {message}"
+            ),
         }
     }
 }

@@ -1,0 +1,546 @@
+"""Black-box tests of chronograph.rdf in the installed package. rdflib is the independent oracle:
+graphs read or written by chronograph must be isomorphic to rdflib's reading of the same
+documents (the vendored W3C evaluation inputs and randomized graphs)."""
+
+from __future__ import annotations
+
+import datetime
+import decimal
+import logging
+import pathlib
+import pickle
+import random
+import tempfile
+import unittest
+from typing import Any
+
+import chronograph as cg
+from chronograph import rdf
+
+try:
+    import rdflib
+    import rdflib.collection
+    import rdflib.compare
+except ImportError:  # pragma: no cover - requirements-test.txt installs rdflib
+    rdflib = None  # type: ignore[assignment]
+
+EX = "http://example.org/"
+XSD = rdf.XSD
+W3C = pathlib.Path(__file__).resolve().parents[2] / "crates" / "chronograph-core" / "tests" / "data" / "w3c"
+TOKYO = datetime.timezone(datetime.timedelta(hours=9))
+
+
+class Parsing(unittest.TestCase):
+    def test_sources_and_formats(self) -> None:
+        doc = f'PREFIX : <{EX}>\n:a :p :b ; :q "x"@EN, 1 .\n'
+        s = rdf.parse(doc, "turtle", message="v1")
+        self.assertTrue(s.directed)
+        self.assertTrue(s.multigraph)
+        self.assertEqual(s.message, "v1")
+        self.assertEqual(
+            sorted(rdf.triples(s)),
+            [
+                rdf.Triple(EX + "a", EX + "p", EX + "b"),
+                rdf.Triple(EX + "a", EX + "q", f'"1"^^<{XSD}integer>'),
+                rdf.Triple(EX + "a", EX + "q", '"x"@en'),
+            ],
+        )
+        digest = s.content_digest()
+        for source in (doc.encode(), bytearray(doc.encode()), memoryview(doc.encode())):
+            self.assertEqual(rdf.parse(source, "ttl").content_digest(), digest)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "doc.TTL"
+            path.write_bytes(b"\xef\xbb\xbf" + doc.encode())
+            self.assertEqual(rdf.parse(path).content_digest(), digest)
+            other = pathlib.Path(tmp) / "doc.txt"
+            other.write_text(doc, encoding="utf-8")
+            with self.assertRaisesRegex(cg.InvalidValueError, "extension"):
+                rdf.parse(other)
+            self.assertEqual(rdf.parse(other, "text/turtle").content_digest(), digest)
+        with self.assertRaisesRegex(cg.InvalidValueError, "format is required"):
+            rdf.parse(doc)
+        with self.assertRaisesRegex(cg.InvalidValueError, "unknown RDF format"):
+            rdf.parse(doc, "rdfxml")
+        with self.assertRaises(TypeError):
+            rdf.parse(42, "turtle")  # type: ignore[arg-type]
+
+    def test_every_format_round_trips(self) -> None:
+        doc = (
+            f'PREFIX : <{EX}>\n:a :p :b , [ :q ( 1 2.5 "three" ) ] ; :r "x"@en--ltr .\n'
+            f':b :p << :a :p :b >> .\n:a :p :b {{| :source "W3C" |}} .\n'
+        )
+        s = rdf.parse(doc, "turtle")
+        for fmt in ("ntriples", "nquads", "turtle", "trig"):
+            with self.subTest(fmt=fmt):
+                text = rdf.serialize(s, fmt)
+                self.assertEqual(rdf.parse(text, fmt).content_digest(), s.content_digest())
+        nt = rdf.serialize(s, "ntriples")
+        self.assertEqual(nt.splitlines(), sorted(nt.splitlines()))
+        self.assertEqual(rdf.serialize(rdf.parse(nt, "ntriples"), "ntriples"), nt)
+
+    def test_named_graphs_are_qualified_keys_of_one_snapshot(self) -> None:
+        trig = f'PREFIX : <{EX}>\n:a :p :b .\n:g1 {{ :a :p :b . :c :p "1" }}\n_:g {{ :a :q :b }}\n'
+        s = rdf.parse(trig, "trig")
+        names = rdf.graphs(s)
+        self.assertEqual(len(names), 2)
+        self.assertIn(EX + "g1", names)
+        self.assertEqual(rdf.triples(s), [rdf.Triple(EX + "a", EX + "p", EX + "b")])
+        self.assertEqual(
+            rdf.triples(s, EX + "g1"),
+            [rdf.Triple(EX + "a", EX + "p", EX + "b"), rdf.Triple(EX + "c", EX + "p", '"1"')],
+        )
+        self.assertEqual(len(rdf.quads(s)), 4)
+        key = rdf.edge_key(EX + "p", EX + "g1")
+        self.assertEqual(key, f"{EX}p {EX}g1")
+        self.assertEqual(s.parallel_edge(EX + "a", EX + "b", key), (1, {}))
+        with self.assertRaises(cg.InvalidValueError):
+            rdf.edge_key(EX + "p", '"literal"')
+        with self.assertRaises(cg.InvalidValueError):
+            rdf.edge_key("not an IRI")
+        with self.assertRaisesRegex(cg.InvalidValueError, "N-Quads or TriG"):
+            rdf.serialize(s, "ntriples")
+        with self.assertRaisesRegex(cg.InvalidValueError, "N-Quads or TriG"):
+            rdf.serialize(s, "turtle")
+
+    def test_parse_dataset_keeps_the_document(self) -> None:
+        quads = rdf.parse_dataset(f"PREFIX : <{EX}>\n:s :p [ :q _:x ] .\n:g {{ :s :p :o }}\n", "trig")
+        self.assertEqual(
+            quads,
+            [
+                rdf.Quad("_:g0", EX + "q", "_:x", None),
+                rdf.Quad(EX + "s", EX + "p", "_:g0", None),
+                rdf.Quad(EX + "s", EX + "p", EX + "o", EX + "g"),
+            ],
+        )
+
+    def test_syntax_errors_have_positions(self) -> None:
+        with self.assertRaises(cg.RdfSyntaxError) as ctx:
+            rdf.parse('<http://a> <http://b> <http://c> .\n<http://a> <http://b> "x .\n', "nt")
+        e = ctx.exception
+        self.assertEqual((e.line, e.column, e.offset), (2, 27, 61))
+        self.assertIn("line 2, column 27", str(e))
+        self.assertIsInstance(e, cg.InvalidValueError)
+        self.assertIsInstance(e, ValueError)
+        copy = pickle.loads(pickle.dumps(e))
+        self.assertEqual((type(copy), copy.line, copy.column, copy.offset), (cg.RdfSyntaxError, 2, 27, 61))
+        with self.assertRaises(cg.RdfSyntaxError) as ctx:
+            rdf.parse(b'<http://a> <http://b> "\xff" .', "nt")
+        self.assertEqual((ctx.exception.line, ctx.exception.column, ctx.exception.offset), (1, 24, 23))
+        self.assertIn("UTF-8", str(ctx.exception))
+        # Columns count characters, offsets bytes.
+        with self.assertRaises(cg.RdfSyntaxError) as ctx:
+            rdf.parse('<http://a> <http://b> "é" x', "nt")
+        self.assertEqual((ctx.exception.column, ctx.exception.offset), (27, 27))
+
+    def test_random_and_malformed_input_fails_cleanly(self) -> None:
+        rng = random.Random(259)
+        pieces = [
+            *"<>\"'.:@()[]{}|~,;ab\\#1e-é \n",
+            *("_:", "^^", "<http://x/>", "PREFIX", "@base", "<<", ">>", "<<(", ")>>", "{|", "|}", '"""'),
+            *("VERSION", "GRAPH", "\\u00", "true"),
+        ]
+        for _ in range(400):
+            text = "".join(rng.choice(pieces) for _ in range(rng.randrange(30)))
+            for fmt in ("ntriples", "nquads", "turtle", "trig"):
+                try:
+                    rdf.parse(text, fmt, base="http://base/")
+                except cg.RdfSyntaxError as e:
+                    self.assertGreaterEqual(e.line, 1)
+                    self.assertGreaterEqual(e.column, 1)
+                    self.assertLessEqual(e.offset, len(text.encode()))
+        for _ in range(200):
+            data = bytes(rng.randrange(256) for _ in range(rng.randrange(40)))
+            try:
+                rdf.parse(data, "trig")
+            except cg.RdfSyntaxError as e:
+                self.assertLessEqual(e.offset, len(data))
+
+    def test_work_limit_stops_poison_graphs(self) -> None:
+        nodes = [f"_:n{i}" for i in range(6)]
+        doc = "".join(f"{u} <http://ex/p> {v} .\n" for u in nodes for v in nodes if u != v)
+        with self.assertRaisesRegex(cg.LimitExceededError, "work limit"):
+            rdf.parse(doc, "nt", work_limit=10)
+        with self.assertRaisesRegex(cg.LimitExceededError, "work limit"):
+            rdf.canonicalize(doc, "nt", work_limit=10)
+        self.assertEqual(len(rdf.triples(rdf.parse(doc, "nt"))), 30)
+
+
+class Mapping(unittest.TestCase):
+    def test_annotations_become_edge_attributes(self) -> None:
+        doc = (
+            f"PREFIX : <{EX}>\nPREFIX attr: <{rdf.ATTRIBUTE_NAMESPACE}>\n"
+            ':flu :causedBy :virus {| attr:source "ICD-11" ; attr:confidence 9.0E-1 ; attr:rank 2 ;'
+            ' attr:checked true ; attr:note "nota"@it ;'
+            f' <http://purl.org/dc/terms/date> "2024-01-02"^^<{XSD}date> |}} .\n'
+        )
+        s = rdf.parse(doc, "turtle")
+        self.assertEqual(len(s), 2)
+        weight, attrs = s.parallel_edge(EX + "flu", EX + "virus", rdf.edge_key(EX + "causedBy"))
+        self.assertEqual(weight, 1)
+        self.assertEqual(
+            attrs,
+            {
+                "source": "ICD-11",
+                "confidence": 0.9,
+                "rank": 2,
+                "checked": True,
+                "note": {"@value": "nota", "@language": "it"},
+                "http://purl.org/dc/terms/date": {"@value": "2024-01-02", "@type": XSD + "date"},
+            },
+        )
+        text = rdf.serialize(s, "turtle", prefixes={"": EX})
+        self.assertIn(":flu :causedBy :virus {| ", text)
+        self.assertEqual(rdf.parse(text, "turtle").content_digest(), s.content_digest())
+
+    def test_snapshots_of_the_graph_api_round_trip(self) -> None:
+        label = rdf.literal("x", language="en")
+        g = cg.Graph(directed=True, multigraph=True)
+        g.add_nodes([EX + "a", EX + "b", label])
+        g.add_parallel_edge(EX + "a", EX + "b", attrs={"source": "manual", "confidence": 0.5}, key=EX + "p")
+        g.add_parallel_edge(EX + "a", label, key=EX + "label")
+        s = g.commit("built")
+        for fmt in ("nquads", "turtle"):
+            self.assertEqual(rdf.parse(rdf.serialize(s, fmt), fmt).content_digest(), s.content_digest())
+
+        def rejected(edit: Any, message: str) -> None:
+            w = s.branch()
+            edit(w)
+            with self.assertRaisesRegex(cg.InvalidValueError, message):
+                rdf.serialize(w.commit(), "nquads")
+
+        rejected(lambda w: w.set_node_attr(EX + "a", "color", "red"), "node attribute")
+        rejected(lambda w: w.add_node(EX + "lonely"), "isolated")
+        rejected(lambda w: w.set_parallel_edge(EX + "a", EX + "b", EX + "p", weight=2), "weight")
+        rejected(lambda w: w.add_parallel_edge(EX + "a", EX + "b", key="no IRI"), "no IRI")
+        rejected(lambda w: w.set_parallel_edge(EX + "a", EX + "b", EX + "p", attrs={"tags": ["x"]}), "tags")
+        rejected(lambda w: w.add_parallel_edge(label, EX + "b", key=EX + "p"), "subject")
+        simple = cg.Graph(directed=True)
+        simple.add_nodes(["http://a", "http://b"])
+        simple.add_edge("http://a", "http://b")
+        with self.assertRaises(cg.GraphKindError):
+            rdf.serialize(simple.commit(), "nquads")
+        with self.assertRaises(cg.GraphKindError):
+            rdf.serialize(cg.Graph(directed=False, multigraph=True).commit(), "nquads")
+
+    def test_load_into_commits_the_triple_level_change(self) -> None:
+        common = f'PREFIX : <{EX}>\n:flu :label "Influenza"@en ; :causedBy :virus ; :sub [ :q 1 ] .\n'
+        release1 = common + ':cold :label "Cold"@en .\n'
+        release2 = common + ':covid :label "COVID-19"@en .\n'
+        g = cg.Graph(directed=True, multigraph=True)
+        rdf.load_into(g, release1, "turtle")
+        v1 = g.commit("release 1")
+        rdf.load_into(g, release2, "turtle")
+        v2 = g.commit("release 2")
+        self.assertEqual(v2.content_digest(), rdf.parse(release2, "turtle").content_digest())
+        d = cg.diff(v1, v2)
+        self.assertEqual(sorted(d.added_nodes), ['"COVID-19"@en', EX + "covid"])
+        self.assertEqual(sorted(d.removed_nodes), ['"Cold"@en', EX + "cold"])
+        self.assertEqual((len(d.added_edges), len(d.removed_edges)), (1, 1))
+        blank_triples = [t for t in rdf.triples(v1) if t.subject.startswith("_:")]
+        self.assertEqual(len(blank_triples), 1)
+        self.assertEqual(blank_triples, [t for t in rdf.triples(v2) if t.subject.startswith("_:")])
+        with self.assertRaises(cg.RdfSyntaxError):
+            rdf.load_into(g, release1 + ":bad", "turtle")
+        self.assertFalse(g.uncommitted)
+        rdf.load_into(g, release2, "turtle")
+        self.assertFalse(g.uncommitted)
+        with self.assertRaises(cg.GraphKindError):
+            rdf.load_into(cg.Graph(directed=True), release1, "turtle")
+
+    def test_canonicalization_identifies_isomorphic_documents(self) -> None:
+        a = '_:x <http://ex/p> _:y .\n_:y <http://ex/p> "1" .\n'
+        b = '_:b2 <http://ex/p> "1" .\n_:b1 <http://ex/p> _:b2 .\n'
+        canonical = rdf.canonicalize(a, "nt")
+        self.assertEqual(canonical, '_:c14n0 <http://ex/p> "1" .\n_:c14n1 <http://ex/p> _:c14n0 .\n')
+        self.assertEqual(rdf.canonicalize(b, "nt"), canonical)
+        self.assertEqual(rdf.parse(a, "nt").content_digest(), rdf.parse(b, "nt").content_digest())
+        self.assertEqual(rdf.canonicalize(rdf.parse(b, "nt")), canonical)
+        self.assertEqual(len(rdf.canonicalize(a, "nt", hash="sha384").splitlines()), 2)
+        with self.assertRaisesRegex(cg.InvalidValueError, "hash"):
+            rdf.canonicalize(a, "nt", hash="md5")  # type: ignore[arg-type]
+
+
+class Terms(unittest.TestCase):
+    def test_terms_decode_node_ids(self) -> None:
+        self.assertEqual(rdf.term(EX + "a"), rdf.Term(EX + "a", "iri", EX + "a"))
+        self.assertEqual((rdf.term("_:b1").kind, rdf.term("_:b1").value), ("blank", "b1"))
+        t = rdf.term('"x\\ny"@ar--rtl')
+        self.assertEqual(
+            (t.kind, t.value, t.language, t.direction, t.datatype),
+            ("literal", "x\ny", "ar", "rtl", rdf.RDF + "dirLangString"),
+        )
+        self.assertEqual(rdf.term(f'"42"^^<{XSD}integer>').datatype, XSD + "integer")
+        self.assertEqual(rdf.term('"plain"').datatype, XSD + "string")
+        tt = rdf.triple_term(EX + "s", EX + "p", rdf.literal(1))
+        self.assertEqual(tt, f'<<( <{EX}s> <{EX}p> "1"^^<{XSD}integer> )>>')
+        t = rdf.term(tt)
+        self.assertEqual((t.kind, t.subject, t.predicate, t.object), ("triple", EX + "s", EX + "p", rdf.literal(1)))
+        self.assertEqual(rdf.iri(EX + "a"), EX + "a")
+        self.assertEqual(rdf.blank("b1"), "_:b1")
+        for bad in ['"x"@EN', f'"1"^^<{XSD}string>', "relative", "_:", f"<{EX}a>", '"x" ']:
+            with self.subTest(bad=bad), self.assertRaises(cg.InvalidValueError):
+                rdf.term(bad)
+        with self.assertRaises(cg.InvalidValueError):
+            rdf.iri("relative/iri")
+        with self.assertRaises(cg.InvalidValueError):
+            rdf.blank("a b")
+        with self.assertRaises(cg.InvalidValueError):
+            rdf.triple_term('"lit"', EX + "p", EX + "o")
+
+    def test_literals_and_native_values(self) -> None:
+        cases: list[tuple[rdf.NativeValue, str]] = [
+            ("plain", '"plain"'),
+            (True, f'"true"^^<{XSD}boolean>'),
+            (10**30, f'"{10**30}"^^<{XSD}integer>'),
+            (-7, f'"-7"^^<{XSD}integer>'),
+            (decimal.Decimal("1.50"), f'"1.5"^^<{XSD}decimal>'),
+            (0.1, f'"1.0E-1"^^<{XSD}double>'),
+            (datetime.date(2024, 1, 2), f'"2024-01-02"^^<{XSD}date>'),
+            (datetime.datetime(2024, 1, 2, 3, 4, 5, 600000, TOKYO), f'"2024-01-02T03:04:05.6+09:00"^^<{XSD}dateTime>'),
+            (datetime.datetime(2024, 1, 2, 3, 4, 5, tzinfo=datetime.UTC), f'"2024-01-02T03:04:05Z"^^<{XSD}dateTime>'),
+            (datetime.datetime(2024, 1, 2, 3, 4, 5), f'"2024-01-02T03:04:05"^^<{XSD}dateTime>'),
+        ]
+        for native, node_id in cases:
+            with self.subTest(native=native):
+                self.assertEqual(rdf.literal(native), node_id)
+                back = rdf.value(node_id)
+                self.assertEqual(back, native)
+                self.assertIs(type(back), type(native))
+        self.assertEqual(rdf.literal("hi", language="EN"), '"hi"@en')
+        self.assertEqual(rdf.literal("hi", language="ar", direction="rtl"), '"hi"@ar--rtl')
+        self.assertEqual(rdf.value('"hi"@ar--rtl'), "hi")
+        self.assertEqual(rdf.literal("x", XSD + "string"), '"x"')
+        self.assertEqual(rdf.literal("01", XSD + "integer"), f'"01"^^<{XSD}integer>')
+        self.assertEqual(rdf.value(f'"01"^^<{XSD}integer>'), 1)
+        self.assertEqual(rdf.value(f'"INF"^^<{XSD}float>'), float("inf"))
+        self.assertEqual(rdf.value(f'"0.1"^^<{XSD}float>'), 0.10000000149011612)
+        for bad in [
+            f'"x"^^<{XSD}integer>',
+            f'"300"^^<{XSD}byte>',
+            '"x"^^<http://ex/dt>',
+            f'"2024-01-02Z"^^<{XSD}date>',
+            f'"0000-01-01"^^<{XSD}date>',
+            f'"2024-01-02T00:00:00.1234567"^^<{XSD}dateTime>',
+            EX + "a",
+        ]:
+            with self.subTest(bad=bad), self.assertRaises(cg.InvalidValueError):
+                rdf.value(bad)
+        bad_literals: list[tuple[tuple[Any, ...], dict[str, Any]]] = [
+            ((1, XSD + "int"), {}),
+            (("x", XSD + "string"), {"language": "en"}),
+            (("x",), {"direction": "ltr"}),
+            (("x",), {"language": "not a tag"}),
+            (("x", rdf.RDF + "langString"), {}),
+            ((decimal.Decimal("NaN"),), {}),
+        ]
+        for args, kwargs in bad_literals:
+            with self.subTest(args=args, kwargs=kwargs), self.assertRaises(cg.InvalidValueError):
+                rdf.literal(*args, **kwargs)
+        with self.assertRaises(TypeError):
+            rdf.literal(object())  # type: ignore[arg-type]
+
+    def test_well_formedness_and_value_order(self) -> None:
+        self.assertIs(rdf.is_well_formed(f'"300"^^<{XSD}byte>'), False)
+        self.assertIs(rdf.is_well_formed(f'"12"^^<{XSD}byte>'), True)
+        self.assertIsNone(rdf.is_well_formed('"x"^^<http://ex/dt>'))
+        self.assertIs(rdf.is_well_formed('"x"@en'), True)
+        with self.assertRaises(cg.InvalidValueError):
+            rdf.is_well_formed(EX + "a")
+        one, one_double = rdf.literal(1), rdf.literal(1.0)
+        self.assertEqual(rdf.compare(one, one_double), 0)
+        self.assertEqual(rdf.compare(rdf.literal(decimal.Decimal("0.5")), one), -1)
+        self.assertEqual(rdf.compare(rdf.literal(10**30), one_double), 1)
+        self.assertIsNone(rdf.compare(one, rdf.literal("1")))
+        self.assertIsNone(rdf.compare(rdf.literal(float("nan")), one_double))
+        self.assertIsNone(rdf.compare(EX + "a", one))
+        utc = rdf.literal(datetime.datetime(2024, 1, 1, tzinfo=datetime.UTC))
+        self.assertEqual(rdf.compare(utc, rdf.literal(datetime.datetime(2024, 1, 1, 9, tzinfo=TOKYO))), 0)
+        self.assertIsNone(rdf.compare(utc, rdf.literal(datetime.datetime(2024, 1, 1, 1))))
+        self.assertEqual(rdf.compare(utc, rdf.literal(datetime.datetime(2024, 1, 2, 1))), -1)
+
+    def test_prefixed_names(self) -> None:
+        self.assertEqual(rdf.expand("xsd:integer"), XSD + "integer")
+        self.assertEqual(rdf.expand("ex:a", {"ex": EX}), EX + "a")
+        self.assertEqual(rdf.compact(XSD + "integer"), "xsd:integer")
+        self.assertEqual(rdf.compact(EX + "a", {"ex": EX}), "ex:a")
+        self.assertIsNone(rdf.compact(EX + "a/b", {"ex": EX}))
+        self.assertIsNone(rdf.compact(EX + "a"))
+        for curie, prefixes in [("nope:x", None), ("noprefix", None), ("x:a", {"x y": EX})]:
+            with self.subTest(curie=curie), self.assertRaises(cg.InvalidValueError):
+                rdf.expand(curie, prefixes)
+        s = rdf.parse(f"<{EX}a> <{EX}p> <{EX}b> .", "nt")
+        self.assertEqual(
+            rdf.serialize(s, "turtle", prefixes={"ex": EX}), "@prefix ex: <http://example.org/> .\n\nex:a ex:p ex:b .\n"
+        )
+        self.assertEqual(rdf.PREFIXES["attr"], rdf.ATTRIBUTE_NAMESPACE)
+
+
+def _same_term(o: Any) -> Any:
+    """`o` as RDF 1.1+ defines it: ``"x"^^xsd:string`` is ``"x"`` (rdflib keeps them apart), and
+    language tags are compared in lower case (chronograph stores them so; rdflib keeps them as
+    written)."""
+    if isinstance(o, rdflib.Literal):
+        if o.language:
+            return rdflib.Literal(str(o), lang=o.language.lower())
+        if o.datatype == rdflib.namespace.XSD.string:
+            return rdflib.Literal(str(o))
+    return o
+
+
+def _normalized(graph: Any) -> Any:
+    out = rdflib.Graph()
+    for s, p, o in graph:
+        out.add((s, p, _same_term(o)))
+    return out
+
+
+def _rdflib_graph(data: str | bytes, fmt: str, base: str | None = None) -> Any:
+    g = rdflib.Graph()
+    g.parse(data=data, format=fmt, publicID=base)
+    return _normalized(g)
+
+
+def _rdflib_dataset(data: str | bytes) -> Any:
+    """An N-Quads document as one graph that rdflib's graph isomorphism compares like a
+    dataset: every quad becomes a fresh blank node with its subject, predicate, object and graph
+    name (``urn:x-default`` for the default graph)."""
+    ds = rdflib.Dataset()
+    ds.parse(data=data, format="nquads")
+    out = rdflib.Graph()
+    ns = rdflib.Namespace("urn:x-quad:")
+    for s, p, o, g in ds.quads((None, None, None, None)):
+        q = rdflib.BNode()
+        name = g.identifier if g is not None and hasattr(g, "identifier") else g
+        if name is None or name == rdflib.graph.DATASET_DEFAULT_GRAPH_ID:
+            name = rdflib.URIRef("urn:x-default")
+        for k, v in (("s", s), ("p", p), ("o", _same_term(o)), ("g", name)):
+            out.add((q, ns[k], v))
+    return out
+
+
+@unittest.skipIf(rdflib is None, "rdflib is not installed")
+class AgainstRdflib(unittest.TestCase):
+    normalize: bool
+    log_level: int
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        # Lexical forms must be compared as they are, not as rdflib's normalized values (and
+        # rdflib logs a warning for every ill-typed literal it meets).
+        cls.normalize = rdflib.NORMALIZE_LITERALS
+        rdflib.NORMALIZE_LITERALS = False
+        cls.log_level = logging.getLogger("rdflib").level
+        logging.getLogger("rdflib").setLevel(logging.ERROR)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        rdflib.NORMALIZE_LITERALS = cls.normalize
+        logging.getLogger("rdflib").setLevel(cls.log_level)
+
+    def assert_isomorphic(self, ours: Any, theirs: Any, what: str) -> None:
+        if not rdflib.compare.isomorphic(ours, theirs):
+            _, only_ours, only_theirs = rdflib.compare.graph_diff(ours, theirs)
+            self.fail(f"{what}: only chronograph {sorted(only_ours)}, only rdflib {sorted(only_theirs)}")
+
+    def test_random_graphs(self) -> None:
+        xsd = rdflib.namespace.XSD
+        # (literal, whether rdflib's Turtle writer keeps its lexical form: it rewrites doubles
+        # and non-canonical numerals, so graphs read from its Turtle leave those out).
+        literals: list[tuple[Any, bool]] = [
+            (rdflib.Literal(""), True),
+            (rdflib.Literal("x"), True),
+            (rdflib.Literal("x", lang="en"), True),
+            (rdflib.Literal("x", lang="en-gb"), True),
+            (rdflib.Literal('tab\tquote"back\\slash\nnew line\r'), True),
+            (rdflib.Literal("é ☃ \U0001f600 \u0000 \u007f"), True),
+            (rdflib.Literal("1", datatype=xsd.integer), True),
+            (rdflib.Literal("01", datatype=xsd.integer), False),
+            (rdflib.Literal("-0", datatype=xsd.integer), False),
+            (rdflib.Literal("1.5", datatype=xsd.decimal), True),
+            (rdflib.Literal("1.50", datatype=xsd.decimal), False),
+            (rdflib.Literal("1e0", datatype=xsd.double), False),
+            (rdflib.Literal("9.0E-1", datatype=xsd.double), False),
+            (rdflib.Literal("true", datatype=xsd.boolean), True),
+            (rdflib.Literal("x", datatype=xsd.integer), True),
+            (rdflib.Literal("2024-01-02", datatype=xsd.date), True),
+            (rdflib.Literal("x", datatype=rdflib.URIRef(EX + "dt")), True),
+        ]
+        for seed in range(60):
+            rng = random.Random(seed)
+            resources: list[Any] = [rdflib.URIRef(f"{EX}n{i}") for i in range(5)]
+            resources += [rdflib.URIRef("urn:x:%C3%A9#é"), *(rdflib.BNode(f"b{seed}x{i}") for i in range(4))]
+            predicates = [rdflib.URIRef(f"{EX}p{i}") for i in range(3)] + [rdflib.RDF.type]
+            objects: list[tuple[Any, bool]] = [(t, True) for t in resources] + literals
+            g, turtle_safe = rdflib.Graph(), rdflib.Graph()
+            for _ in range(rng.randrange(1, 30)):
+                o, safe = rng.choice(objects)
+                triple = (rng.choice(resources), rng.choice(predicates), o)
+                g.add(triple)
+                if safe:
+                    turtle_safe.add(triple)
+            for source, fmt, name in ((g, "nt", "ntriples"), (turtle_safe, "turtle", "turtle")):
+                snapshot = rdf.parse(source.serialize(format=fmt), name)
+                for out, out_fmt in (("ntriples", "nt"), ("turtle", "turtle"), ("trig", "trig")):
+                    with self.subTest(seed=seed, read=fmt, write=out):
+                        back = rdflib.Graph()
+                        back.parse(data=rdf.serialize(snapshot, out), format=out_fmt)
+                        self.assert_isomorphic(_normalized(back), source, f"seed {seed}")
+
+    def _manifest_entries(self, suite: str, kind: str) -> list[tuple[str, pathlib.Path, pathlib.Path | None]]:
+        base = f"https://w3c.github.io/rdf-tests/{suite}/"
+        folder = W3C / "rdf-tests" / suite
+        manifest = rdflib.Graph()
+        manifest.parse(folder / "manifest.ttl", format="turtle", publicID=base + "manifest.ttl")
+        mf = rdflib.Namespace("http://www.w3.org/2001/sw/DataAccess/tests/test-manifest#")
+        test_type = rdflib.URIRef("http://www.w3.org/ns/rdftest#" + kind)
+        entries = []
+        for test in manifest.subjects(rdflib.RDF.type, test_type):
+            action = str(manifest.value(test, mf.action))
+            result = manifest.value(test, mf.result)
+            entries.append(
+                (
+                    action,
+                    folder / action.removeprefix(base),
+                    None if result is None else folder / str(result).removeprefix(base),
+                )
+            )
+        return sorted(entries)
+
+    def test_w3c_turtle_evaluation_tests(self) -> None:
+        compared = 0
+        for action, path, result in self._manifest_entries("rdf/rdf11/rdf-turtle", "TestTurtleEval"):
+            with self.subTest(test=path.name):
+                assert result is not None
+                ours = rdf.serialize(rdf.parse(path, base=action), "ntriples")
+                expected = _rdflib_graph(result.read_bytes(), "nt", action)
+                self.assert_isomorphic(_rdflib_graph(ours, "nt"), expected, "expected result")
+                compared += 1
+        self.assertEqual(compared, 145)
+
+    def test_w3c_trig_evaluation_tests(self) -> None:
+        compared = 0
+        for action, path, result in self._manifest_entries("rdf/rdf11/rdf-trig", "TestTrigEval"):
+            with self.subTest(test=path.name):
+                assert result is not None
+                ours = rdf.serialize(rdf.parse(path, base=action), "nquads")
+                self.assert_isomorphic(_rdflib_dataset(ours), _rdflib_dataset(result.read_bytes()), "expected result")
+                compared += 1
+        self.assertEqual(compared, 143)
+
+    def test_w3c_n_triples_inputs_read_by_rdflib(self) -> None:
+        compared, unreadable = 0, []
+        for _, path, _ in self._manifest_entries("rdf/rdf11/rdf-n-triples", "TestNTriplesPositiveSyntax"):
+            with self.subTest(test=path.name):
+                try:
+                    theirs = _rdflib_graph(path.read_bytes(), "nt")
+                except Exception:  # rdflib rejects a valid document without spaces between terms
+                    unreadable.append(path.name)
+                    continue
+                ours = _rdflib_graph(rdf.serialize(rdf.parse(path), "turtle"), "turtle")
+                self.assert_isomorphic(ours, theirs, "rdflib's reading")
+                compared += 1
+        self.assertEqual((compared, unreadable), (40, ["minimal_whitespace.nt"]))
+
+
+if __name__ == "__main__":
+    unittest.main()

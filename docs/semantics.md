@@ -839,6 +839,9 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   attribute (`weight=None` leaves them out, and an edge attribute with the same name raises
   `InvalidValueError`).
 - NetworkX is optional and imported only by these two functions.
+- RDF: `chronograph.rdf` reads and writes N-Triples, N-Quads, Turtle and TriG (RDF 1.2) as
+  directed multigraphs (every triple a parallel edge keyed by its predicate) and canonicalizes
+  with RDFC-1.0; see [RDF](rdf.md) for the mapping.
 
 ## Errors
 
@@ -874,6 +877,8 @@ function of `local_index`, the `edit` function of `Repository.update`) propagate
 | Malformed [query](query.md) text, or a clause that changes the graph in `query` (rather than `execute`) | `QuerySyntax { message, position }` | `QuerySyntaxError` (`ValueError`; `.position`) |
 | Malformed, unsafe or unstratifiable [Datalog](datalog.md) program | `QuerySyntax { message, position }` | `QuerySyntaxError` (`ValueError`; `.position`) |
 | Datalog evaluation above `max_facts` or `max_work` | `LimitExceeded(message)` | `LimitExceededError` (`OverflowError`) |
+| Malformed [RDF](rdf.md) document (or one that is not UTF-8) | `RdfSyntax { message, line, column, offset }` | `RdfSyntaxError` (`InvalidValueError`, `ValueError`; `.line`, `.column`, `.offset`) |
+| [RDFC-1.0](rdf.md#canonicalization) canonicalization past its work limit | `LimitExceeded(message)` | `LimitExceededError` (`OverflowError`) |
 | Conflicting change set or merge | `MergeConflict(conflicts)` | `MergeConflictError` (`ValueError`; `.conflicts`) |
 | Change sets that do not compose (`Diff.then`) | `IncompatibleDiffs` | `InvalidValueError` (`ValueError`) |
 | Commit that does not apply during `rebase` or `amend` | `ReplayConflict { version, conflicts }` | `ReplayConflictError` (`MergeConflictError`; `.version_id`, `.conflicts`) |

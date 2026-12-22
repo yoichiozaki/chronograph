@@ -1,0 +1,1086 @@
+//! RDF interchange: the snapshot mapping, annotations as attributes, stable blank node labels,
+//! imports into existing workspaces, rejected snapshots, error positions, robustness on
+//! malformed input, and property tests on random datasets (round trips through every format,
+//! invariance under blank node relabelling).
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use chronograph_core::rdf::{
+    self, ATTRIBUTE_NAMESPACE, BaseDirection, CanonicalOptions, Dataset, Format, Iri, Literal,
+    ParseOptions, Prefixes, Quad, RDF_REIFIES, RdfView, Term, TermRef, Triple, xsd,
+};
+use chronograph_core::{Error, Graph, Snapshot, Value, diff};
+use proptest::prelude::*;
+use proptest::test_runner::{Config, RngSeed, TestCaseError, TestRunner};
+
+const EX: &str = "http://example.org/";
+
+fn parse(doc: &str, format: Format) -> Snapshot {
+    rdf::parse(doc, format, &ParseOptions::default(), "").unwrap_or_else(|e| panic!("{e}\n{doc}"))
+}
+
+fn ttl(doc: &str) -> Snapshot {
+    parse(
+        &format!("PREFIX : <{EX}>\nPREFIX a: <{ATTRIBUTE_NAMESPACE}>\n{doc}"),
+        Format::Turtle,
+    )
+}
+
+fn iso(a: &Dataset, b: &Dataset) -> bool {
+    a.is_isomorphic(b, &CanonicalOptions::default()).unwrap()
+}
+
+/// Every writer and the canonical N-Quads give back the same snapshot.
+fn assert_round_trips(s: &Snapshot) {
+    let named = !rdf::to_dataset(s).unwrap().graph_names().is_empty();
+    let formats: &[Format] = if named {
+        &[Format::NQuads, Format::TriG]
+    } else {
+        &[
+            Format::NTriples,
+            Format::NQuads,
+            Format::Turtle,
+            Format::TriG,
+        ]
+    };
+    for &f in formats {
+        let text = rdf::serialize(s, f, &Prefixes::new()).unwrap();
+        let back = parse(&text, f);
+        assert_eq!(back.content_digest(), s.content_digest(), "{f:?}:\n{text}");
+    }
+}
+
+fn ex(local: &str) -> String {
+    format!("{EX}{local}")
+}
+
+#[test]
+fn every_triple_is_a_parallel_edge_keyed_by_its_predicate() {
+    let s = ttl(r#":flu :label "Influenza"@en , "Grippe"@de ; a :Disease ; :code 42 ."#);
+    assert!(s.is_multigraph() && s.is_directed());
+    assert_eq!(s.node_count(), 5);
+    assert_eq!(s.edge_count(), 4);
+    let e = s
+        .parallel_edge(&ex("flu"), "\"Influenza\"@en", &ex("label"))
+        .unwrap();
+    assert_eq!((e.weight, e.attrs.len()), (1, 0));
+    assert!(s.has_node("\"42\"^^<http://www.w3.org/2001/XMLSchema#integer>"));
+    assert!(s.has_edge(&ex("flu"), &ex("Disease")));
+    let view = RdfView::new(&s).unwrap();
+    assert_eq!(view.quads().len(), 4);
+    assert_eq!(view.quads_with_subject(&ex("flu")).len(), 4);
+    assert_eq!(
+        view.quads_with_object(&ex("Disease"))[0].predicate(),
+        rdf::RDF_TYPE
+    );
+    assert_eq!(view.quads_with_predicate(&ex("label")).len(), 2);
+    assert!(view.contains(
+        &ex("flu"),
+        &ex("code"),
+        "\"42\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+        None
+    ));
+    assert!(!view.contains(&ex("flu"), &ex("code"), "\"42\"", None));
+    assert!(view.quads_with_subject("nope").is_empty());
+    assert_round_trips(&s);
+}
+
+#[test]
+fn named_graphs_are_qualified_edge_keys_of_one_snapshot() {
+    let doc =
+        format!("PREFIX : <{EX}>\n:a :p :b .\n:g1 {{ :a :p :b . :a :q :c }}\n_:g {{ :a :p :b }}\n");
+    let s = parse(&doc, Format::TriG);
+    let records = s.parallel_edges_between(&ex("a"), &ex("b")).unwrap();
+    let keys: Vec<&str> = records.iter().map(|e| &*e.key).collect();
+    assert_eq!(keys.len(), 3);
+    assert_eq!(keys[0], ex("p"));
+    // Keys sort as strings: a blank graph name ("_:...") before an IRI ("h...").
+    assert!(keys[1].starts_with(&format!("{} _:b", ex("p"))));
+    assert_eq!(keys[2], format!("{} {}", ex("p"), ex("g1")));
+    let view = RdfView::new(&s).unwrap();
+    assert_eq!(view.graph_names().len(), 2);
+    assert_eq!(view.graph(None).len(), 1);
+    assert_eq!(view.graph(Some(&ex("g1"))).len(), 2);
+    assert!(view.contains(&ex("a"), &ex("q"), &ex("c"), Some(&ex("g1"))));
+    assert!(!view.contains(&ex("a"), &ex("q"), &ex("c"), None));
+    assert_round_trips(&s);
+    let e = rdf::serialize(&s, Format::Turtle, &Prefixes::new()).unwrap_err();
+    assert!(e.to_string().contains("named graphs"), "{e}");
+    assert!(rdf::serialize(&s, Format::NTriples, &Prefixes::new()).is_err());
+}
+
+fn attrs_of(s: &Snapshot, u: &str, v: &str, key: &str) -> BTreeMap<String, Value> {
+    let e = s.parallel_edge(u, v, key).unwrap();
+    e.attrs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.clone()))
+        .collect()
+}
+
+fn value_object(entries: &[(&str, &str)]) -> Value {
+    Value::Map(Arc::new(
+        entries
+            .iter()
+            .map(|(k, v)| (Arc::from(*k), Value::Str(Arc::from(*v))))
+            .collect(),
+    ))
+}
+
+#[test]
+fn literal_annotations_become_edge_attributes() {
+    let s = ttl(r#":flu :causedBy :virus {|
+            a:source "ICD-11" ; a:confidence 9.0E-1 ; a:approx 0.9e0 ; a:checked true ; a:rank 3 ;
+            a:big 123456789012345678901234567890 ; a:ratio 0.5 ; a:when "2024-01-02"^^<http://www.w3.org/2001/XMLSchema#date> ;
+            a:note "nota"@IT ; a:dir "x"@ar--rtl ; a:odd "+1"^^<http://www.w3.org/2001/XMLSchema#integer> ;
+            <http://purl.org/dc/terms/source> "dc" ; a:with%20space "s"
+        |} ."#);
+    assert_eq!(s.node_count(), 2, "the reifier is folded away");
+    let got = attrs_of(&s, &ex("flu"), &ex("virus"), &ex("causedBy"));
+    let expected: BTreeMap<String, Value> = [
+        ("source", Value::from("ICD-11")),
+        ("confidence", Value::Float(0.9)),
+        // Only canonical forms map to native values; others keep their lexical form.
+        (
+            "approx",
+            value_object(&[("@type", xsd::DOUBLE), ("@value", "0.9e0")]),
+        ),
+        ("checked", Value::Bool(true)),
+        ("rank", Value::Int(3)),
+        (
+            "big",
+            value_object(&[
+                ("@type", xsd::INTEGER),
+                ("@value", "123456789012345678901234567890"),
+            ]),
+        ),
+        (
+            "ratio",
+            value_object(&[("@type", xsd::DECIMAL), ("@value", "0.5")]),
+        ),
+        (
+            "when",
+            value_object(&[("@type", xsd::DATE), ("@value", "2024-01-02")]),
+        ),
+        (
+            "note",
+            value_object(&[("@language", "it"), ("@value", "nota")]),
+        ),
+        (
+            "dir",
+            value_object(&[("@direction", "rtl"), ("@language", "ar"), ("@value", "x")]),
+        ),
+        (
+            "odd",
+            value_object(&[("@type", xsd::INTEGER), ("@value", "+1")]),
+        ),
+        ("http://purl.org/dc/terms/source", Value::from("dc")),
+        ("with space", Value::from("s")),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect();
+    assert_eq!(got, expected);
+    assert_round_trips(&s);
+    // Turtle output shows the annotation block again.
+    let text = rdf::serialize(&s, Format::Turtle, &Prefixes::new()).unwrap();
+    assert!(
+        text.contains("/virus> {| <http://purl.org/dc/terms/source> \"dc\" ;"),
+        "{text}"
+    );
+    assert!(
+        text.contains("attr:big 123456789012345678901234567890 ;"),
+        "{text}"
+    );
+    assert!(text.contains("attr:with%20space \"s\""), "{text}");
+}
+
+#[test]
+fn annotations_that_cannot_be_attributes_stay_triples() {
+    for doc in [
+        // An IRI reifier.
+        r#":s :p :o ~ :r {| a:x "1" |} ."#,
+        // Two blank reifiers of one triple.
+        r#":s :p :o {| a:x "1" |} {| a:x "2" |} ."#,
+        // A property with an IRI value.
+        r#":s :p :o {| a:x :y |} ."#,
+        // A property used twice.
+        r#":s :p :o {| a:x "1" , "2" |} ."#,
+        // A reifier without properties.
+        r#":s :p :o ~ ."#,
+        // A reifier that is also an object.
+        r#":s :p :o ~ _:r {| a:x "1" |} . :z :q _:r ."#,
+        // A triple that is reified but not asserted.
+        r#"<< :s :p :o >> a:x "1" ."#,
+        // A reifier mentioned in another triple term.
+        r#":s :p :o ~ _:r {| a:x "1" |} . :z :q <<( _:r a:x "1" )>> ."#,
+    ] {
+        let s = ttl(doc);
+        let quads = rdf::to_dataset(&s).unwrap();
+        let reified = quads
+            .quads()
+            .iter()
+            .filter(|q| q.predicate().as_str() == RDF_REIFIES)
+            .count();
+        assert!(reified >= 1, "{doc}: the reifier must stay a triple");
+        for e in s.parallel_edges().unwrap() {
+            assert!(e.attrs.is_empty(), "{doc}: {e:?}");
+        }
+        assert_round_trips(&s);
+    }
+    // A blank reifier in another graph than its triple is not folded either.
+    let s = parse(
+        &format!(
+            "PREFIX : <{EX}>\n:g {{ :s :p :o }}\n_:r <{RDF_REIFIES}> <<( :s :p :o )>> ; :x \"1\" ."
+        ),
+        Format::TriG,
+    );
+    assert!(
+        s.parallel_edges()
+            .unwrap()
+            .iter()
+            .all(|e| e.attrs.is_empty())
+    );
+    assert_round_trips(&s);
+}
+
+#[test]
+fn nested_annotations_fold_the_innermost_only() {
+    let s = ttl(r#":s :p :o {| a:by :alice {| a:since "2020" |} |} ."#);
+    // The outer reifier has an IRI-valued property: it stays; the inner annotation folds.
+    let view = RdfView::new(&s).unwrap();
+    let inner: Vec<_> = view
+        .quads_with_predicate(&format!("{ATTRIBUTE_NAMESPACE}by"))
+        .to_vec();
+    assert_eq!(inner.len(), 1);
+    assert_eq!(inner[0].annotations().len(), 1);
+    assert_round_trips(&s);
+}
+
+fn multigraph() -> Graph {
+    Graph::new_multi(true)
+}
+
+#[test]
+fn snapshots_rdf_cannot_represent_are_rejected_with_a_reason() {
+    let p = ex("p");
+    let check = |g: &mut Graph, needle: &str| {
+        let s = g.commit("");
+        let e = rdf::serialize(&s, Format::NQuads, &Prefixes::new()).unwrap_err();
+        assert!(e.to_string().contains(needle), "{needle:?} not in {e}");
+    };
+    // Undirected or simple graphs.
+    let mut g = Graph::new_multi(false);
+    g.add_nodes([ex("a"), ex("b")]).unwrap();
+    let s = g.commit("");
+    assert_eq!(
+        rdf::serialize(&s, Format::NQuads, &Prefixes::new()),
+        Err(Error::RequiresDirected)
+    );
+    let s = Graph::directed().commit("");
+    assert_eq!(
+        rdf::serialize(&s, Format::NQuads, &Prefixes::new()),
+        Err(Error::RequiresMultigraph)
+    );
+    // An isolated node.
+    let mut g = multigraph();
+    g.add_node(&ex("alone")).unwrap();
+    check(&mut g, "no triples");
+    // A node that is not a term.
+    let mut g = multigraph();
+    g.add_nodes(["Tokyo", "Osaka"]).unwrap();
+    g.add_parallel_edge("Tokyo", "Osaka", Some(&p), 1, Vec::<(&str, Value)>::new())
+        .unwrap();
+    check(&mut g, "not an RDF term");
+    // Node attributes.
+    let mut g = multigraph();
+    g.add_nodes([ex("a"), ex("b")]).unwrap();
+    g.add_parallel_edge(&ex("a"), &ex("b"), Some(&p), 1, Vec::<(&str, Value)>::new())
+        .unwrap();
+    g.set_node_attr(&ex("a"), "color", "red").unwrap();
+    check(&mut g, "node attributes");
+    // A weight other than 1.
+    let mut g = multigraph();
+    g.add_nodes([ex("a"), ex("b")]).unwrap();
+    g.add_parallel_edge(&ex("a"), &ex("b"), Some(&p), 7, Vec::<(&str, Value)>::new())
+        .unwrap();
+    check(&mut g, "weight 7");
+    // A key that is not a predicate IRI, or a bad graph name.
+    for (key, needle) in [
+        ("likes", "not a predicate IRI"),
+        ("http://ex/p \"g\"", "graph name"),
+    ] {
+        let mut g = multigraph();
+        g.add_nodes([ex("a"), ex("b")]).unwrap();
+        g.add_parallel_edge(
+            &ex("a"),
+            &ex("b"),
+            Some(key),
+            1,
+            Vec::<(&str, Value)>::new(),
+        )
+        .unwrap();
+        check(&mut g, needle);
+    }
+    // A literal subject.
+    let mut g = multigraph();
+    g.add_nodes(["\"x\"", &ex("b")]).unwrap();
+    g.add_parallel_edge("\"x\"", &ex("b"), Some(&p), 1, Vec::<(&str, Value)>::new())
+        .unwrap();
+    check(&mut g, "can be subjects");
+    // Attribute values without a literal form.
+    for (value, needle) in [
+        (Value::List(Arc::from(vec![Value::Int(1)])), "lists"),
+        (
+            value_object(&[("@value", "1"), ("@type", xsd::INTEGER)]),
+            "normal form",
+        ),
+        (
+            value_object(&[("@value", "x"), ("@language", "EN")]),
+            "normal form",
+        ),
+        (value_object(&[("@value", "x")]), "needs"),
+        (Value::Float(f64::from_bits(0x7ff8_0000_0000_0001)), "NaN"),
+    ] {
+        let mut g = multigraph();
+        g.add_nodes([ex("a"), ex("b")]).unwrap();
+        g.add_parallel_edge(&ex("a"), &ex("b"), Some(&p), 1, [("k", value)])
+            .unwrap();
+        check(&mut g, needle);
+    }
+    // A key that would read back as another key.
+    let mut g = multigraph();
+    g.add_nodes([ex("a"), ex("b")]).unwrap();
+    let ambiguous = format!("{ATTRIBUTE_NAMESPACE}source");
+    g.add_parallel_edge(
+        &ex("a"),
+        &ex("b"),
+        Some(&p),
+        1,
+        [(ambiguous.as_str(), Value::from("x"))],
+    )
+    .unwrap();
+    check(&mut g, "use \"source\"");
+}
+
+#[test]
+fn snapshots_built_with_the_graph_api_round_trip() {
+    let mut g = multigraph();
+    let (a, b, lit) = (ex("a"), "_:b1", "\"Grüße\\n\"@de");
+    g.add_nodes([a.as_str(), b, lit]).unwrap();
+    g.add_parallel_edge(
+        &a,
+        b,
+        Some(&ex("p")),
+        1,
+        [
+            ("source", Value::from("api")),
+            ("score", Value::Float(-0.0)),
+        ],
+    )
+    .unwrap();
+    g.add_parallel_edge(
+        b,
+        lit,
+        Some(&format!("{} {}", ex("p"), ex("g"))),
+        1,
+        Vec::<(&str, Value)>::new(),
+    )
+    .unwrap();
+    let s = g.commit("built");
+    let text = rdf::serialize(&s, Format::NQuads, &Prefixes::new()).unwrap();
+    let back = parse(&text, Format::NQuads);
+    // Blank nodes get stable labels, so compare the RDF, then the round trip of the result.
+    assert!(iso(
+        &rdf::to_dataset(&back).unwrap(),
+        &rdf::to_dataset(&s).unwrap()
+    ));
+    let attrs = attrs_of(&back, &a, &back.neighbors(&a).unwrap()[0].0, &ex("p"));
+    assert_eq!(attrs["score"], Value::Float(-0.0));
+    assert_eq!(attrs["source"], Value::from("api"));
+    assert_round_trips(&back);
+}
+
+#[test]
+fn isomorphic_documents_give_equal_snapshots() {
+    let a = ttl(r#":x :p [ :q "1" ; :r ( :e [ :f :g ] ) ] ; :s _:k . _:k :t _:k ."#);
+    let b = parse(
+        &format!(
+            "_:z9 <{0}t> _:z9 .\n_:l2 <http://www.w3.org/1999/02/22-rdf-syntax-ns#rest> <http://www.w3.org/1999/02/22-rdf-syntax-ns#nil> .\n\
+             <{0}x> <{0}s> _:z9 .\n_:n <{0}f> <{0}g> .\n_:l1 <http://www.w3.org/1999/02/22-rdf-syntax-ns#first> <{0}e> .\n\
+             _:l1 <http://www.w3.org/1999/02/22-rdf-syntax-ns#rest> _:l2 .\n_:l2 <http://www.w3.org/1999/02/22-rdf-syntax-ns#first> _:n .\n\
+             <{0}x> <{0}p> _:m .\n_:m <{0}q> \"1\" .\n_:m <{0}r> _:l1 .\n",
+            EX
+        ),
+        Format::NTriples,
+    );
+    assert_eq!(a.content_digest(), b.content_digest());
+    assert_eq!(a.nodes(), b.nodes());
+}
+
+#[test]
+fn unchanged_blank_node_components_keep_their_labels() {
+    let v1 = ttl(r#":a :p [ :q 1 ] . :b :p [ :q 2 ; :r ( :x :y ) ] . :c :p [ :q 3 ] ."#);
+    let v2 = ttl(
+        r#":a :p [ :q 1 ] . :b :p [ :q 2 ; :r ( :x :z ) ] . :c :p [ :q 3 ] . :d :p [ :q 4 ] ."#,
+    );
+    let blanks = |s: &Snapshot| -> Vec<String> {
+        s.nodes()
+            .iter()
+            .filter(|n| n.starts_with("_:"))
+            .map(|n| n.to_string())
+            .collect()
+    };
+    let (b1, b2) = (blanks(&v1), blanks(&v2));
+    let kept: Vec<&String> = b1.iter().filter(|l| b2.contains(l)).collect();
+    // The components of :a and :c are unchanged; the one of :b (its list) changed.
+    assert_eq!(kept.len(), 2, "{b1:?} vs {b2:?}");
+    for l in &b1 {
+        assert!(rdf::is_blank_node_label(&l[2..]));
+        assert!(l.starts_with("_:b") && l.len() >= 35, "{l}");
+    }
+    // Isomorphic copies are told apart by a copy number.
+    let copies = ttl(r#":a :p [ :q 1 ] , [ :q 1 ] , [ :q 1 ] ."#);
+    let labels = blanks(&copies);
+    assert_eq!(labels.len(), 3);
+    assert_eq!(labels.iter().filter(|l| l.contains('x')).count(), 2);
+}
+
+#[test]
+fn a_new_release_imported_into_a_workspace_is_its_triple_level_change() {
+    let release1 = format!(
+        "PREFIX : <{EX}>\nPREFIX a: <{ATTRIBUTE_NAMESPACE}>\n\
+         :flu :label \"Influenza\"@en ; :causedBy :virus {{| a:source \"v1\" |}} ; :sub [ :q 1 ] .\n\
+         :cold :label \"Cold\"@en .\n"
+    );
+    let release2 = format!(
+        "PREFIX : <{EX}>\nPREFIX a: <{ATTRIBUTE_NAMESPACE}>\n\
+         :flu :label \"Influenza\"@en ; :causedBy :virus {{| a:source \"v2\" |}} ; :sub [ :q 1 ] .\n\
+         :covid :label \"COVID-19\"@en .\n"
+    );
+    let options = ParseOptions::default();
+    let mut g = multigraph();
+    rdf::load_into(&mut g, &release1, Format::Turtle, &options).unwrap();
+    let v1 = g.commit("release 1");
+    assert_eq!(
+        v1.content_digest(),
+        parse(&release1, Format::Turtle).content_digest()
+    );
+    rdf::load_into(&mut g, &release2, Format::Turtle, &options).unwrap();
+    let v2 = g.commit("release 2");
+    assert_eq!(
+        v2.content_digest(),
+        parse(&release2, Format::Turtle).content_digest()
+    );
+    let d = diff(&v1, &v2).unwrap();
+    let added: Vec<&str> = d.added_nodes.iter().map(|n| &**n).collect();
+    let removed: Vec<&str> = d.removed_nodes.iter().map(|n| &**n).collect();
+    assert_eq!(added, vec!["\"COVID-19\"@en".to_string(), ex("covid")]);
+    assert_eq!(removed, vec!["\"Cold\"@en".to_string(), ex("cold")]);
+    // Edges: :cold's label removed and :covid's added; the annotation changed in place.
+    assert_eq!(d.added_edges.len(), 1);
+    assert_eq!(d.removed_edges.len(), 1);
+    assert!(d.weight_changes.is_empty() && d.node_attr_changes.is_empty());
+    let changed: Vec<_> = d
+        .edge_attr_changes
+        .iter()
+        .filter(|(u, _, _, before, after)| **u == ex("flu") && before.is_some() && after.is_some())
+        .collect();
+    assert_eq!(changed.len(), 1, "{:?}", d.edge_attr_changes);
+    assert_eq!(d.edge_attr_changes.len(), 3, "{:?}", d.edge_attr_changes);
+    // Importing the same release again changes nothing.
+    rdf::load_into(&mut g, &release2, Format::Turtle, &options).unwrap();
+    let v3 = g.commit("again");
+    assert!(diff(&v2, &v3).unwrap().is_empty());
+}
+
+#[test]
+fn imports_are_all_or_nothing_and_replace_foreign_content() {
+    let mut g = multigraph();
+    g.add_nodes([ex("a"), ex("b")]).unwrap();
+    g.add_parallel_edge(
+        &ex("a"),
+        &ex("b"),
+        Some(&ex("p")),
+        5,
+        [("w", Value::Int(1))],
+    )
+    .unwrap();
+    g.add_parallel_edge(
+        &ex("a"),
+        &ex("b"),
+        Some(&ex("q")),
+        1,
+        Vec::<(&str, Value)>::new(),
+    )
+    .unwrap();
+    g.set_node_attr(&ex("a"), "color", "red").unwrap();
+    let before = g.commit("before");
+    let mut w = before.branch();
+    let bad = format!("<{EX}a> <{EX}p> <{EX}b> .\n<{EX}a> <{EX}p> .\n");
+    let e = rdf::load_into(&mut w, &bad, Format::NTriples, &ParseOptions::default()).unwrap_err();
+    assert_eq!(e.rdf_position().map(|p| p.0), Some(2));
+    assert!(!w.has_uncommitted_edits());
+    let good = format!("<{EX}a> <{EX}p> <{EX}b> .\n");
+    rdf::load_into(&mut w, &good, Format::NTriples, &ParseOptions::default()).unwrap();
+    let after = w.commit("after");
+    assert_eq!(
+        after.content_digest(),
+        parse(&good, Format::NTriples).content_digest()
+    );
+    assert!(after.node_attrs(&ex("a")).unwrap().is_empty());
+    assert_eq!(after.weight(&ex("a"), &ex("b")).unwrap(), 1);
+    let mut simple = Graph::directed();
+    assert_eq!(
+        rdf::load_into(
+            &mut simple,
+            &good,
+            Format::NTriples,
+            &ParseOptions::default()
+        ),
+        Err(Error::RequiresMultigraph)
+    );
+}
+
+#[test]
+fn syntax_errors_carry_line_column_and_offset() {
+    let cases: [(&str, Format, (usize, usize)); 8] = [
+        (
+            "<http://a> <http://b> <http://c> .\n<http://a> <http://b> \"x .\n",
+            Format::NTriples,
+            (2, 27),
+        ),
+        (
+            "<http://a> <http://b> <relative> .\n",
+            Format::NTriples,
+            (1, 23),
+        ),
+        (
+            "<http://a> <http://b> <http://c> <http://g> .\n",
+            Format::NTriples,
+            (1, 34),
+        ),
+        (
+            "PREFIX : <http://ex/>\n:a :b :c ;\n  :d \"é\"@1x .\n",
+            Format::Turtle,
+            (3, 9),
+        ),
+        (
+            "PREFIX : <http://ex/>\n:a :b nope:c .\n",
+            Format::Turtle,
+            (2, 7),
+        ),
+        ("<a> <b> <c> .", Format::Turtle, (1, 1)),
+        (
+            "PREFIX : <http://ex/>\n:g { :a :b :c . ",
+            Format::TriG,
+            (2, 17),
+        ),
+        (
+            "<http://a> <http://b> \"\\uD800\" .",
+            Format::NQuads,
+            (1, 24),
+        ),
+    ];
+    for (doc, format, (line, column)) in cases {
+        match rdf::parse_dataset(doc, format, None) {
+            Err(Error::RdfSyntax {
+                line: l,
+                column: c,
+                offset,
+                message,
+            }) => {
+                assert_eq!((l, c), (line, column), "{doc:?}: {message}");
+                assert!(offset <= doc.len());
+            }
+            other => panic!("{doc:?}: {other:?}"),
+        }
+    }
+    let e = rdf::decode(b"<http://a> <http://b> \"\xc3\x28\" .").unwrap_err();
+    assert_eq!(e.rdf_position(), Some((1, 24, 23)));
+}
+
+#[test]
+fn nesting_is_bounded_without_recursion_trouble() {
+    let deep = rdf::MAX_NESTING + 1;
+    let doc = format!(
+        "PREFIX : <http://ex/>\n:a :p {}:b{} .",
+        "[ :q ".repeat(deep),
+        " ]".repeat(deep)
+    );
+    let e = rdf::parse_dataset(&doc, Format::Turtle, None).unwrap_err();
+    assert!(e.to_string().contains("nesting"), "{e}");
+    let doc = format!(
+        "<http://a> <http://b> {}<http://c>{} .",
+        "<<( <http://s> <http://p> ".repeat(deep),
+        " )>>".repeat(deep)
+    );
+    assert!(rdf::parse_dataset(&doc, Format::NTriples, None).is_err());
+    // A long collection is not nesting: it parses, maps and writes back.
+    let items: Vec<String> = (0..20_000).map(|i| format!("\"{i}\"")).collect();
+    let doc = format!("PREFIX : <http://ex/>\n:a :list ( {} ) .", items.join(" "));
+    let s = parse(&doc, Format::Turtle);
+    assert_eq!(s.edge_count(), 1 + 2 * 20_000);
+    let text = rdf::serialize(&s, Format::Turtle, &Prefixes::new()).unwrap();
+    assert_eq!(
+        parse(&text, Format::Turtle).content_digest(),
+        s.content_digest()
+    );
+    // So is a long chain of nested blank nodes, which the writer labels beyond its depth.
+    let doc = format!(
+        "PREFIX : <http://ex/>\n:a :next _:n0 .\n{}",
+        (0..5000)
+            .map(|i| format!("_:n{i} :next _:n{} ; :v {i} .\n", i + 1))
+            .collect::<String>()
+    );
+    let s = parse(&doc, Format::Turtle);
+    assert_round_trips(&s);
+}
+
+#[test]
+fn poison_datasets_stop_at_the_work_limit() {
+    // A clique of blank nodes: RDFC-1.0 explores permutations of every neighbourhood, so the
+    // default limit stops it.
+    let clique = |n: usize| {
+        let mut doc = String::new();
+        for i in 0..n {
+            for j in 0..n {
+                if i != j {
+                    doc.push_str(&format!("_:e{i} <http://ex/p> _:e{j} .\n"));
+                }
+            }
+        }
+        doc
+    };
+    let e = rdf::parse(&clique(10), Format::NQuads, &ParseOptions::default(), "").unwrap_err();
+    assert!(matches!(e, Error::LimitExceeded(_)), "{e}");
+    assert!(e.to_string().contains("raise the work limit"));
+    // A smaller clique fits the default limit, and an explicit limit is honoured both ways.
+    let d = rdf::parse_dataset(&clique(6), Format::NQuads, None).unwrap();
+    let c = d.canonicalize(&CanonicalOptions::default()).unwrap();
+    assert!(
+        c.work() > 1_000 && c.work() <= rdf::default_work_limit(6),
+        "{}",
+        c.work()
+    );
+    let tight = CanonicalOptions {
+        work_limit: Some(1_000),
+        ..CanonicalOptions::default()
+    };
+    assert!(matches!(
+        d.canonicalize(&tight),
+        Err(Error::LimitExceeded(_))
+    ));
+    // A chain of indistinguishable blank nodes needs quadratic work: a short one fits the
+    // default limit, a long one stops at the limit without deep recursion.
+    let chain = |n: usize| -> String {
+        (0..n)
+            .map(|i| format!("_:c{i} <http://ex/p> _:c{} .\n", i + 1))
+            .collect()
+    };
+    assert!(rdf::parse(&chain(100), Format::NTriples, &ParseOptions::default(), "").is_ok());
+    let limited = ParseOptions {
+        base: None,
+        work_limit: Some(100_000),
+    };
+    let e = rdf::parse(&chain(3000), Format::NTriples, &limited, "").unwrap_err();
+    assert!(matches!(e, Error::LimitExceeded(_)), "{e}");
+    let small = "_:a <http://ex/p> _:b .\n_:b <http://ex/p> _:a .\n";
+    let tight = ParseOptions {
+        base: None,
+        work_limit: Some(1),
+    };
+    assert!(rdf::parse(small, Format::NTriples, &tight, "").is_err());
+    assert!(rdf::parse(small, Format::NTriples, &ParseOptions::default(), "").is_ok());
+}
+
+#[test]
+fn node_ids_decode_to_terms() {
+    let s = ttl(r#":a :p "x\"y"^^:dt , "v"@en-gb--ltr , <<( :a :p _:b )>> , _:b ."#);
+    let view = RdfView::new(&s).unwrap();
+    let mut kinds = BTreeMap::new();
+    for q in view.quads_with_subject(&ex("a")) {
+        let kind = match TermRef::parse(q.object()).unwrap() {
+            TermRef::Iri(_) => "iri",
+            TermRef::BlankNode(_) => "blank",
+            TermRef::Literal(l) => {
+                if l.language.is_some() {
+                    assert_eq!(l.direction, Some(BaseDirection::Ltr));
+                    assert_eq!(l.language, Some("en-gb"));
+                    "lang"
+                } else {
+                    assert_eq!(l.lexical, "x\"y");
+                    "typed"
+                }
+            }
+            TermRef::Triple(t) => {
+                let term = Term::from_node_id(t).unwrap();
+                assert!(matches!(term, Term::Triple(_)));
+                "triple"
+            }
+        };
+        *kinds.entry(kind).or_insert(0) += 1;
+    }
+    assert_eq!(kinds.len(), 4);
+    let (subject, predicate, _) = view.quads()[0].terms().unwrap();
+    assert!(subject.is_resource());
+    assert!(matches!(predicate, Term::Iri(_)));
+}
+
+// ---------------------------------------------------------------- property tests
+
+fn config(default_seed: u64) -> Config {
+    let cases = std::env::var("CHRONOGRAPH_PROPTEST_CASES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(96);
+    let seed = std::env::var("CHRONOGRAPH_PROPTEST_SEED")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default_seed);
+    Config {
+        cases,
+        rng_seed: RngSeed::Fixed(seed),
+        failure_persistence: None,
+        ..Config::default()
+    }
+}
+
+fn iri_term() -> impl Strategy<Value = Term> {
+    prop::sample::select(vec![
+        "http://ex.org/a",
+        "http://ex.org/b",
+        "http://ex.org/c",
+        "urn:x:é",
+        "http://ex.org/a%20b",
+        "https://yoichiozaki.github.io/chronograph/attr#k",
+    ])
+    .prop_map(|s| Term::iri(s).unwrap())
+}
+
+fn blank_term() -> impl Strategy<Value = Term> {
+    (0..5u8).prop_map(|i| Term::blank(&format!("b{i}")).unwrap())
+}
+
+fn literal() -> impl Strategy<Value = Literal> {
+    let text = prop::collection::vec(
+        prop::sample::select(vec![
+            'a', 'z', ' ', '"', '\\', '\n', '\r', '\t', '\u{0}', '\u{7f}', 'é', '😀', '\u{FFFE}',
+            '\u{2028}',
+        ]),
+        0..6,
+    )
+    .prop_map(|cs| cs.into_iter().collect::<String>());
+    prop_oneof![
+        text.clone().prop_map(|s| Literal::string(&s)),
+        (
+            text.clone(),
+            prop::sample::select(vec!["en", "EN-us", "ja", "de-CH-1901"])
+        )
+            .prop_map(|(s, l)| Literal::lang(&s, l).unwrap()),
+        (text, prop::sample::select(vec!["ar", "he"]), any::<bool>()).prop_map(|(s, l, d)| {
+            Literal::dir_lang(
+                &s,
+                l,
+                if d {
+                    BaseDirection::Ltr
+                } else {
+                    BaseDirection::Rtl
+                },
+            )
+            .unwrap()
+        }),
+        prop::sample::select(vec![
+            ("0", xsd::INTEGER),
+            ("-17", xsd::INTEGER),
+            ("+5", xsd::INTEGER),
+            ("12345678901234567890123", xsd::INTEGER),
+            ("1.50", xsd::DECIMAL),
+            ("1.0E0", xsd::DOUBLE),
+            ("-0.0E0", xsd::DOUBLE),
+            ("NaN", xsd::DOUBLE),
+            ("2e3", xsd::DOUBLE),
+            ("true", xsd::BOOLEAN),
+            ("0", xsd::BOOLEAN),
+            ("2024-02-29", xsd::DATE),
+            ("x", "http://ex.org/dt"),
+        ])
+        .prop_map(|(lex, dt)| Literal::typed(lex, dt).unwrap()),
+    ]
+}
+
+fn object(depth: u32) -> BoxedStrategy<Term> {
+    let leaf = prop_oneof![iri_term(), blank_term(), literal().prop_map(Term::from)];
+    if depth == 0 {
+        return leaf.boxed();
+    }
+    prop_oneof![
+        3 => leaf,
+        1 => (prop_oneof![iri_term(), blank_term()], iri_term(), object(depth - 1)).prop_map(
+            |(s, p, o)| Term::from(Triple::new(s, Iri::new(p.as_iri().unwrap()).unwrap(), o).unwrap())
+        ),
+    ]
+    .boxed()
+}
+
+/// A random dataset: triples in the default graph and in named graphs, with some annotations
+/// (blank reifiers with literal values in the attribute namespace) of earlier triples.
+fn dataset() -> impl Strategy<Value = Dataset> {
+    let quad = (
+        prop_oneof![iri_term(), blank_term()],
+        iri_term(),
+        object(2),
+        prop::option::weighted(0.3, prop_oneof![iri_term(), blank_term()]),
+    );
+    (
+        prop::collection::vec(quad, 1..14),
+        prop::collection::vec(
+            (any::<prop::sample::Index>(), literal(), 0..3u8, 0..3u8),
+            0..4,
+        ),
+    )
+        .prop_map(|(quads, notes)| {
+            let mut out: Vec<Quad> = quads
+                .into_iter()
+                .map(|(s, p, o, g)| {
+                    Quad::new(s, Iri::new(p.as_iri().unwrap()).unwrap(), o, g).unwrap()
+                })
+                .collect();
+            let asserted = out.clone();
+            for (n, (at, value, key, reifier)) in notes.into_iter().enumerate() {
+                let q = at.get(&asserted);
+                let r = Term::blank(&format!("r{n}x{reifier}")).unwrap();
+                let t = Triple::new(
+                    q.subject().clone(),
+                    q.predicate().clone(),
+                    q.object().clone(),
+                )
+                .unwrap();
+                let reifies = Iri::new(RDF_REIFIES).unwrap();
+                out.push(Quad::new(r.clone(), reifies, t.into(), q.graph().cloned()).unwrap());
+                let p = Iri::new(&format!("{ATTRIBUTE_NAMESPACE}k{key}")).unwrap();
+                out.push(Quad::new(r, p, value.into(), q.graph().cloned()).unwrap());
+            }
+            Dataset::from_quads(out)
+        })
+}
+
+fn relabelled(d: &Dataset, salt: u64) -> Dataset {
+    fn term(t: &Term, salt: u64) -> Term {
+        match t {
+            Term::BlankNode(b) => Term::blank(&format!("q{salt}_{}", b.label())).unwrap(),
+            Term::Triple(tr) => Term::from(
+                Triple::new(
+                    term(tr.subject(), salt),
+                    tr.predicate().clone(),
+                    term(tr.object(), salt),
+                )
+                .unwrap(),
+            ),
+            other => other.clone(),
+        }
+    }
+    let mut quads: Vec<Quad> = d
+        .quads()
+        .iter()
+        .map(|q| {
+            Quad::new(
+                term(q.subject(), salt),
+                q.predicate().clone(),
+                term(q.object(), salt),
+                q.graph().map(|g| term(g, salt)),
+            )
+            .unwrap()
+        })
+        .collect();
+    quads.reverse();
+    Dataset::from_quads(quads)
+}
+
+fn check_dataset(d: &Dataset) -> Result<(), String> {
+    let base = rdf::write(d, Format::NQuads, &Prefixes::new()).map_err(|e| e.to_string())?;
+    let s = rdf::parse(&base, Format::NQuads, &ParseOptions::default(), "")
+        .map_err(|e| format!("{e}\n{base}"))?;
+    let held = rdf::to_dataset(&s).map_err(|e| e.to_string())?;
+    if !iso(&held, d) {
+        return Err(format!(
+            "snapshot holds\n{}\ninstead of\n{base}",
+            held.to_nquads()
+        ));
+    }
+    for f in [Format::NQuads, Format::TriG] {
+        let text = rdf::serialize(&s, f, &Prefixes::new()).map_err(|e| e.to_string())?;
+        let back = rdf::parse(&text, f, &ParseOptions::default(), "")
+            .map_err(|e| format!("{f:?}: {e}\n{text}"))?;
+        if back.content_digest() != s.content_digest() {
+            return Err(format!("{f:?} round trip changed the snapshot\n{text}"));
+        }
+    }
+    // The TriG writer on the dataset itself, and a relabelled copy: same snapshot.
+    let trig = rdf::write(d, Format::TriG, &Prefixes::common()).map_err(|e| e.to_string())?;
+    let from_trig = rdf::parse(&trig, Format::TriG, &ParseOptions::default(), "")
+        .map_err(|e| format!("{e}\n{trig}"))?;
+    let copy = rdf::write(&relabelled(d, 7), Format::NQuads, &Prefixes::new())
+        .map_err(|e| e.to_string())?;
+    let from_copy = rdf::parse(&copy, Format::NQuads, &ParseOptions::default(), "")
+        .map_err(|e| e.to_string())?;
+    for (what, other) in [("TriG", &from_trig), ("relabelled", &from_copy)] {
+        if other.content_digest() != s.content_digest() {
+            return Err(format!("{what} copy gave another snapshot\n{trig}\n{base}"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn random_datasets_round_trip_through_snapshots_and_every_dataset_format() {
+    let mut runner = TestRunner::new(config(20261222));
+    runner
+        .run(&dataset(), |d| {
+            check_dataset(&d).map_err(TestCaseError::fail)
+        })
+        .unwrap();
+}
+
+/// Valid documents to corrupt: W3C inputs of every format and a few generated ones.
+fn corpus() -> Vec<(String, Format)> {
+    let mut out = Vec::new();
+    let root =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/w3c/rdf-tests/rdf");
+    for (dir, ext, f) in [
+        ("rdf11/rdf-turtle", "ttl", Format::Turtle),
+        ("rdf12/rdf-turtle/syntax", "ttl", Format::Turtle),
+        ("rdf11/rdf-trig", "trig", Format::TriG),
+        ("rdf12/rdf-n-triples/syntax", "nt", Format::NTriples),
+        ("rdf11/rdf-n-quads", "nq", Format::NQuads),
+    ] {
+        let mut files: Vec<_> = std::fs::read_dir(root.join(dir))
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|x| x == ext))
+            .collect();
+        files.sort();
+        for p in files.iter().step_by(5) {
+            if let Ok(text) = String::from_utf8(std::fs::read(p).unwrap()) {
+                out.push((text, f));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn corrupted_documents_fail_cleanly_with_positions() {
+    let corpus = corpus();
+    assert!(corpus.len() > 100);
+    let pieces = [
+        "<", ">", "<<", "<<(", ")>>", ">>", "{|", "|}", "~", "\"", "'''", "\\u12", "@", "^^", "_:",
+        ":", ".", ";", ",", "[", "]", "(", ")", "{", "}", "#", "\n", "\r", " ", "é", "\u{0}", "1.",
+        "e9", "a", "PREFIX", "GRAPH",
+    ];
+    let mut rng = proptest::test_runner::TestRng::from_seed(
+        proptest::test_runner::RngAlgorithm::ChaCha,
+        &[7; 32],
+    );
+    let mut errors = 0;
+    let mut checked = 0;
+    for round in 0..6 {
+        for (text, format) in &corpus {
+            let mut doc = text.clone();
+            for _ in 0..=round % 3 {
+                let at = {
+                    let mut i = (rng.next_u64() as usize) % (doc.len() + 1);
+                    while !doc.is_char_boundary(i) {
+                        i -= 1;
+                    }
+                    i
+                };
+                match rng.next_u64() % 3 {
+                    0 => {
+                        let end = (at + 1 + (rng.next_u64() as usize) % 8).min(doc.len());
+                        let mut end = end;
+                        while !doc.is_char_boundary(end) {
+                            end += 1;
+                        }
+                        doc.replace_range(at..end, "");
+                    }
+                    1 => doc.insert_str(at, pieces[(rng.next_u64() as usize) % pieces.len()]),
+                    _ => doc.truncate(at),
+                }
+            }
+            for f in [*format, Format::Turtle, Format::NQuads] {
+                checked += 1;
+                let base = Some("http://example.org/base/");
+                match rdf::parse_dataset(&doc, f, base) {
+                    Ok(d) => {
+                        // Whatever parses must also map and write back.
+                        let s = rdf::from_dataset(&d, None, "");
+                        if let Ok(s) = s {
+                            let text =
+                                rdf::serialize(&s, Format::NQuads, &Prefixes::new()).unwrap();
+                            assert_eq!(
+                                parse(&text, Format::NQuads).content_digest(),
+                                s.content_digest()
+                            );
+                        }
+                    }
+                    Err(Error::RdfSyntax {
+                        line,
+                        column,
+                        offset,
+                        ..
+                    }) => {
+                        errors += 1;
+                        assert!(offset <= doc.len());
+                        let before = &doc[..offset];
+                        let lines = before.matches('\n').count() + before.matches('\r').count()
+                            - before.matches("\r\n").count();
+                        assert_eq!(line, lines + 1, "{doc:?} at {offset}");
+                        assert!(column >= 1);
+                    }
+                    Err(other) => panic!("unexpected error kind {other:?} for {doc:?}"),
+                }
+            }
+        }
+    }
+    assert!(errors > checked / 4, "{errors} of {checked}");
+}
+
+#[test]
+fn random_bytes_never_panic() {
+    let mut rng = proptest::test_runner::TestRng::from_seed(
+        proptest::test_runner::RngAlgorithm::ChaCha,
+        &[11; 32],
+    );
+    let alphabet = b"<>\"'_:.;,[](){}|~@^#\\ \n\rabcxyzABC0123456789+-eE%/";
+    for n in 0..4000 {
+        let len = (rng.next_u64() % 60) as usize;
+        let bytes: Vec<u8> = (0..len)
+            .map(|_| {
+                let r = rng.next_u64();
+                if r.is_multiple_of(17) {
+                    (r >> 8) as u8
+                } else {
+                    alphabet[(r as usize >> 8) % alphabet.len()]
+                }
+            })
+            .collect();
+        let format = [
+            Format::NTriples,
+            Format::NQuads,
+            Format::Turtle,
+            Format::TriG,
+        ][n % 4];
+        if let Ok(text) = rdf::decode(&bytes) {
+            let _ = rdf::parse(
+                text,
+                format,
+                &ParseOptions {
+                    base: Some("http://b/".into()),
+                    work_limit: None,
+                },
+                "",
+            );
+        }
+    }
+}

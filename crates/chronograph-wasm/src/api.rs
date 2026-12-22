@@ -907,6 +907,11 @@ impl Session {
                 }
             }),
             "datalog" => Out::Value(datalog::evaluate(&self.snapshot(a, "snapshot")?, a)?),
+            op if op.starts_with("rdf_") => match crate::rdf::run(op, a, &|k| self.snapshot(a, k))?
+            {
+                library::Output::Value(v) => Out::Value(v),
+                library::Output::Snapshot(s) => Out::Snapshot(s),
+            },
             other => return Err(ApiError::request(format!("unknown op {other:?}"))),
         })
     }

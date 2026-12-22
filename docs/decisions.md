@@ -549,7 +549,57 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     leaves, 0.50–0.58× with 8 entries). Leaves of 8 entries stay: halving the memory of every
     retained version is the point of this layout, and the slower updates remain 17–71× faster than
     fresh builds.
-
+64. **RDF as a directed multigraph: every term a node, every triple a parallel edge, a dataset
+    one snapshot (issue #259).** `chronograph_core::rdf` reads and writes N-Triples, N-Quads,
+    Turtle and TriG (RDF 1.2), and its mapping is what Datalog, OWL 2 RL, SHACL and SPARQL will
+    build on ([RDF](rdf.md)). A term's node ID is the IRI itself, `_:label`, or the canonical
+    N-Triples form of a literal or triple term: absolute IRIs never start with `_:`, `"` or `<<(`,
+    so the kinds cannot collide, and canonical forms (lower-case language tags, `xsd:string`
+    without a datatype, canonical escapes) give every term exactly one node. A triple is a
+    parallel edge of weight 1 from subject to object keyed by the predicate IRI, so triple
+    patterns are adjacency lookups and the key is the predicate. **Datasets** stay one snapshot:
+    a triple of a named graph is keyed by `predicate`, a space and the graph's node ID (IRIs have
+    no spaces), so a release of a dataset is one commit with one diff, `GRAPH` reads the keys of
+    one graph and `FROM NAMED` lists them. Rejected: one snapshot per named graph (a release
+    becomes several commits without a common diff, and a blank node shared by two graphs would
+    need an identity across snapshots), and the graph as an edge attribute (a triple may be in
+    several graphs, and attributes belong to one edge). **Annotations**: a blank reifier that
+    occurs only as the subject of its own triples, reifies one asserted triple of its graph, and
+    has literal values for distinct properties becomes that edge's attributes, keyed by the
+    property IRI or by its local name in `https://yoichiozaki.github.io/chronograph/attr#`
+    (percent-encoded). Values in canonical form become `str`, `bool`, `int` and `float`; every
+    other literal becomes a value object (`{"@value", "@type"}` or `{"@value", "@language"
+    [, "@direction"]}`) that keeps its exact lexical form, because a native value would change
+    `0.9e0` into `9.0E-1` on the way back. Everything else stays triples, so nothing is dropped,
+    and writing rejects what has no RDF form (node attributes, isolated nodes, weights other than
+    1, keys that are not predicates, literal subjects, values without a literal form) instead of
+    approximating it. **Blank nodes** get labels derived from the RDFC-1.0 canonical form of their
+    component (the blank nodes that share triples), with a copy number for isomorphic components:
+    isomorphic documents give equal content digests, and a re-import keeps the label of every
+    component that did not change, so diffs between releases stay small. Rejected: the
+    document's labels (arbitrary in every release), sequence numbers (every insertion shifts the
+    rest), one canonicalization of the whole dataset (a change anywhere can relabel every blank
+    node) and Skolem IRIs (they change the kind of the term). `load_into` replaces a workspace's
+    content with a document and changes only what differs, all or nothing. **Canonicalization**
+    is RDFC-1.0 on an explicit stack with a work limit (by default 1,000,000 units plus 1,000
+    per blank node, counted in Hash N-Degree Quads calls, related nodes hashed, permutations and
+    the identifiers they copy) that stops poison datasets with an error naming the reason. The
+    issuer copy a recursion starts from is moved to it rather than copied, and a group with one
+    permutation uses the frame's issuer directly; both are equivalent to the specification
+    (the recursion's issuer replaces the copy; the only permutation is the chosen one), and they
+    make chains of identical blank nodes quadratic instead of cubic. Blank nodes inside triple
+    terms are related with their nested position (an RDF 1.2 extension; RDF 1.1 datasets get
+    exactly RDFC-1.0). The **XSD value space** lives in the core (exact integers and decimals of
+    any size, `float`, `double`, `date` and `dateTime` with the XPath ±14 hours rule, `None` when
+    incomparable) so that SHACL and SPARQL share it. The Turtle writer uses numeric shorthand
+    only for canonical lexical forms, because some readers (rdflib) normalize the lexical form of
+    a numeral. In Python a `str` is always the document and an `os.PathLike` the path, without
+    guessing. The W3C suites are vendored as an unmodified subset under the W3C 3-clause BSD
+    License, which allows testing but no conformance claim. Costs: building a snapshot from
+    1,090,000 triples takes about 4.9 s, four to six times as long as reading them, for preparing
+    the content and the bulk build of the multigraph; collections of more than a few hundred
+    identical values need a raised work limit; RDF/XML, JSON-LD and generalized RDF are not
+    supported, and empty named graphs are not represented.
 65. **Incremental Datalog: interned tuples in persistent B+ trees, counting, delete-and-rederive
     in rank order and recomputed aggregate groups (issue #260).** `datalog` materializes a
     program over the snapshot relations ([Datalog](datalog.md)) and moves with `at` like the
@@ -598,7 +648,6 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     rule in program order with an instance whose premises in the stratum have lower ranks
     (smallest bindings first), which makes them well-founded; they may differ from those of a
     fresh evaluation.
-
 66. **Cypher updates with the revised semantics, on one pipeline over a graph view** (issue
     #261). `execute` runs statements with `CREATE`, `MERGE`, `SET`, `REMOVE`, `DELETE` and
     `FOREACH` on a `Graph` workspace, and both `query` and `execute` read with `WITH`, `UNWIND`,
@@ -651,7 +700,6 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     documented: `WHERE` after a `WITH` that neither aggregates nor uses `DISTINCT` may read the
     variables before the projection, like `ORDER BY`; the grouping rules of `RETURN` apply to
     `WITH`.
-
 67. **Exact linear programming with checked certificates; multicommodity flows by exact column
     generation (issue #262).** `chronograph_core::lp` solves linear programs with rational data
     exactly, and every answer carries a certificate that the solver checks in rational

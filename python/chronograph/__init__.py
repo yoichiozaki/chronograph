@@ -31,7 +31,7 @@ operation is a :class:`ChronographError` (see ``chronograph._errors`` for the hi
 leaves all objects unchanged.
 """
 
-from chronograph import algorithms, generators
+from chronograph import algorithms, generators, rdf
 from chronograph._analytics import LabelPropagationResult, PageRankResult, label_propagation, pagerank
 from chronograph._errors import (
     AttributeNotFoundError,
@@ -62,6 +62,7 @@ from chronograph._errors import (
     ParallelEdgeExistsError,
     ParallelEdgeNotFoundError,
     QuerySyntaxError,
+    RdfSyntaxError,
     RefConflictError,
     RefNotFoundError,
     ReplayConflictError,
@@ -174,6 +175,7 @@ __all__ = [
     "Paths",
     "QueryResult",
     "QuerySyntaxError",
+    "RdfSyntaxError",
     "RefConflictError",
     "RefNotFoundError",
     "RemoteRepository",
@@ -220,6 +222,7 @@ __all__ = [
     "pagerank",
     "pagerank_index",
     "query",
+    "rdf",
     "rebase",
     "revert",
     "save",

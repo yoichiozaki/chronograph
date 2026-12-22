@@ -25,6 +25,7 @@
 mod conventional;
 mod indexes;
 mod memory;
+mod rdf;
 mod storage;
 mod workload;
 
@@ -998,6 +999,19 @@ fn export(a: &Args) -> Value {
 }
 
 fn main() {
+    // `rdf` has its own flags (see rdf.rs).
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    if raw.first().map(String::as_str) == Some("rdf") {
+        match rdf::main(raw[1..].to_vec()) {
+            Ok((doc, Some(path))) => std::fs::write(path, doc.to_string()).expect("write output"),
+            Ok((doc, None)) => println!("{doc}"),
+            Err(e) => {
+                eprintln!("error: {e}\n{}", include_str!("usage.txt"));
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
     let args = match parse_args(std::env::args().skip(1)) {
         Ok(a) => a,
         Err(e) => {
