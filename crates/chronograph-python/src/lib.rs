@@ -27,6 +27,7 @@ mod multi;
 mod query;
 mod rdf;
 mod repo;
+mod shacl;
 mod spanning;
 
 use attrs::{Slot, Target, attrs_to_dict, check_key, extract_attrs, option_to_py, to_value};
@@ -3297,5 +3298,6 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     algorithms::register(m)?;
     lp::register(m)?;
     rdf::register(m)?;
+    shacl::register(m)?;
     Ok(())
 }

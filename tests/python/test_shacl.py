@@ -1,0 +1,453 @@
+"""Black-box tests of SHACL validation (``chronograph.shacl``) in the installed package.
+
+pyshacl is the independent oracle: random data graphs validated against shapes that use every
+SHACL Core component must give the same multiset of results (focus node, path, value, source
+shape, component, severity) and the same ``conforms``. Random version histories check that a
+validator moved with ``at`` (both policies, from the root and from the previous version) always
+equals a fresh validation.
+"""
+
+from __future__ import annotations
+
+import collections
+import copy
+import logging
+import pathlib
+import random
+import tempfile
+import threading
+import unittest
+from typing import cast
+
+import chronograph as cg
+from chronograph import rdf, shacl
+
+try:
+    import pyshacl
+    import rdflib
+    import rdflib.collection
+except ImportError:  # pragma: no cover - requirements-test.txt installs both
+    pyshacl = None  # type: ignore[assignment]
+    rdflib = None  # type: ignore[assignment]
+
+EX = "http://example.org/"
+RDF_TYPE = rdf.RDF + "type"
+PREFIXES = """
+@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix ex: <http://example.org/> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+"""
+
+# Every shape that can be a source of results has an IRI, so that results compare across
+# implementations. Property pairs compare literals only: pyshacl orders IRIs by their text,
+# while SHACL compares with SPARQL's operators, for which two IRIs are incomparable.
+SHAPES = (
+    PREFIXES
+    + r"""
+ex:PersonShape a sh:NodeShape ; sh:targetClass ex:Person ;
+  sh:property ex:Name , ex:Age , ex:Knows , ex:KnowsName , ex:Known , ex:Ancestors , ex:Label ,
+    ex:Span , ex:Likes , ex:Nick , ex:Email , ex:Friends , ex:Reach , ex:Works , ex:Works2 ,
+    ex:Tag ;
+  sh:or ( [ sh:path ex:email ; sh:minCount 1 ] [ sh:path ex:nick ; sh:minCount 1 ] ) ;
+  sh:xone ( [ sh:class ex:Student ] [ sh:path ex:age ; sh:minCount 1 ] ) ;
+  sh:not [ sh:class ex:Company ] .
+ex:Name sh:path ex:name ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:string ;
+  sh:pattern "^[A-Z][a-z]+$" ; sh:minLength 2 .
+ex:Age sh:path ex:age ; sh:datatype xsd:integer ; sh:minInclusive 0 ; sh:maxExclusive 150 .
+ex:Knows sh:path ex:knows ; sh:class ex:Person ; sh:nodeKind sh:IRI .
+ex:KnowsName sh:path ( ex:knows ex:name ) ; sh:maxCount 2 ; sh:severity sh:Warning .
+ex:Known sh:path [ sh:inversePath ex:knows ] ; sh:maxCount 2 .
+ex:Ancestors sh:path [ sh:oneOrMorePath ex:parent ] ; sh:disjoint ex:knows .
+ex:Label sh:path ex:label ; sh:languageIn ( "en" ) ; sh:uniqueLang true .
+ex:Span sh:path ex:start ; sh:lessThan ex:end ; sh:lessThanOrEquals ex:end .
+ex:Likes sh:path ex:likes ; sh:equals ex:friend .
+ex:Nick sh:path [ sh:alternativePath ( ex:nick ex:name ) ] ; sh:maxLength 5 ; sh:pattern "^b" ;
+  sh:flags "i" .
+ex:Email sh:path ex:email ; sh:pattern "^[a-z]+@[a-z]+\\.org$" ; sh:nodeKind sh:Literal .
+ex:Friends sh:path ex:friend ; sh:node ex:Named .
+ex:Reach sh:path [ sh:zeroOrMorePath ex:knows ] ; sh:class ex:Person ; sh:severity sh:Info .
+ex:Works sh:path ex:worksFor ; sh:qualifiedValueShape [ sh:class ex:Company ] ;
+  sh:qualifiedMinCount 1 ; sh:qualifiedValueShapesDisjoint true .
+ex:Works2 sh:path ex:worksFor ; sh:qualifiedValueShape [ sh:class ex:Thing ] ;
+  sh:qualifiedMaxCount 1 ; sh:qualifiedValueShapesDisjoint true .
+ex:Tag sh:path ex:tag ; sh:in ( "a" "b" ex:x ) ; sh:languageIn ( "en" "fr" ) .
+ex:Named a sh:NodeShape ; sh:property [ sh:path ex:name ; sh:minCount 1 ; sh:datatype xsd:string ] .
+ex:CompanyShape a sh:NodeShape ; sh:targetSubjectsOf ex:employs ; sh:closed true ;
+  sh:ignoredProperties ( rdf:type ) ; sh:property ex:Employs , ex:CLabel .
+ex:Employs sh:path ex:employs ; sh:class ex:Person ; sh:minLength 20 .
+ex:CLabel sh:path ex:label ; sh:hasValue "ACME" .
+ex:EmployeeShape a sh:NodeShape ; sh:targetObjectsOf ex:employs ; sh:property ex:EAge .
+ex:EAge sh:path ex:age ; sh:minCount 1 ; sh:datatype xsd:integer ; sh:maxInclusive 99 ;
+  sh:minExclusive 17 .
+ex:Student a rdfs:Class , sh:NodeShape ; sh:property ex:School .
+ex:School sh:path ex:school ; sh:minCount 1 .
+ex:TagShape a sh:NodeShape ; sh:targetNode ex:p0 , "lit" ; sh:property ex:TagNode ;
+  sh:and ( [ sh:nodeKind sh:BlankNodeOrIRI ] [ sh:not [ sh:datatype xsd:string ] ] ) .
+ex:TagNode sh:path ex:tag ; sh:hasValue "a" ; sh:uniqueLang true .
+ex:Off a sh:NodeShape ; sh:targetClass ex:Person ; sh:deactivated true ;
+  sh:property [ sh:path ex:name ; sh:maxCount 0 ] .
+"""
+)
+
+INTEGER = "<http://www.w3.org/2001/XMLSchema#integer>"
+
+
+def random_triples(rnd: random.Random) -> list[str]:
+    """N-Triples lines of a random data graph over six people and two companies."""
+    people = [f"{EX}p{i}" for i in range(6)]
+    companies = [f"{EX}c0", f"{EX}c1"]
+    lines: list[str] = []
+
+    def add(s: str, p: str, o: str) -> None:
+        lines.append(f"<{s}> <{EX}{p}> {o} .")
+
+    for s in people + companies:
+        for t in ("Person", "Student", "Company", "Thing"):
+            if rnd.random() < 0.3:
+                lines.append(f"<{s}> <{RDF_TYPE}> <{EX}{t}> .")
+    if rnd.random() < 0.5:
+        lines.append(f"<{EX}Student> <{rdf.RDFS}subClassOf> <{EX}Person> .")
+    if rnd.random() < 0.5:
+        lines.append(f"<{EX}Company> <{rdf.RDFS}subClassOf> <{EX}Thing> .")
+    for p in people:
+        for n in rnd.sample(['"Ann"', '"bob"', '"Bo"', '"Dorothea"', '"b"@en', '"C"'], rnd.randrange(3)):
+            add(p, "name", n)
+        for n in rnd.sample(['"Bill"', '"x"', '"BOB"'], rnd.randrange(2)):
+            add(p, "nick", n)
+        for e in rnd.sample(['"ann@ex.org"', '"Bad@ex.org"', '"a@b.com"', f"<{EX}mail>"], rnd.randrange(2)):
+            add(p, "email", e)
+        for q in rnd.sample(people, rnd.randrange(3)):
+            add(p, "friend", f"<{q}>")
+        for q in rnd.sample(people[:3], rnd.randrange(3)):
+            add(p, "likes", f"<{q}>")
+        for q in rnd.sample([*people, '"someone"'], rnd.randrange(4)):
+            add(p, "knows", q if q.startswith('"') else f"<{q}>")
+        for q in rnd.sample(people, rnd.randrange(2)):
+            if q != p:
+                add(p, "parent", f"<{q}>")
+        for c in rnd.sample(companies, rnd.randrange(3)):
+            add(p, "worksFor", f"<{c}>")
+        for t in rnd.sample(['"a"', '"b"', '"c"@en', '"a"@fr', f"<{EX}x>", '"d"@en'], rnd.randrange(3)):
+            add(p, "tag", t)
+        for lab in rnd.sample(['"hi"@en', '"ho"@en', '"salut"@fr', '"plain"'], rnd.randrange(3)):
+            add(p, "label", lab)
+        for k in ("start", "end"):
+            if rnd.random() < 0.5:
+                add(p, k, f'"{rnd.choice(["1", "5"])}"^^{INTEGER}')
+        if rnd.random() < 0.6:
+            add(p, "age", f'"{rnd.choice(["30", "17", "99", "100", "-1", "200", "x"])}"^^{INTEGER}')
+        if rnd.random() < 0.3:
+            add(p, "school", f"<{EX}s>")
+    for c in companies:
+        for q in rnd.sample(people, rnd.randrange(3)):
+            add(c, "employs", f"<{q}>")
+        if rnd.random() < 0.7:
+            add(c, "label", rnd.choice(['"ACME"', '"Other"']))
+        if rnd.random() < 0.3:
+            add(c, "founded", '"1999"')
+    return lines
+
+
+Row = tuple[str, str | None, str | None, str, str, str]
+
+
+def ours(v: shacl.Validator) -> collections.Counter[Row]:
+    return collections.Counter(
+        (r.focus_node, r.path, r.value, r.source_shape, r.constraint_component, r.severity) for r in v.results
+    )
+
+
+def assert_fresh(case: unittest.TestCase, v: shacl.Validator, what: str) -> None:
+    fresh = shacl.validator(v.snapshot, v.shapes, policy=v.policy, graph=v.graph)
+    case.assertEqual(v.results, fresh.results, f"{what}: {v.stats}")
+    case.assertEqual(v.focus_node_count, fresh.focus_node_count, what)
+    case.assertEqual(v.conforms, fresh.conforms, what)
+
+
+class ShaclApiTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.shapes = shacl.Shapes(
+            PREFIXES
+            + """
+            ex:S a sh:NodeShape ; sh:targetClass ex:Person ;
+              sh:property [ sh:path ex:name ; sh:minCount 1 ; sh:pattern "^[A-Z]" ;
+                            sh:message "needs a capitalized name"@en ] ;
+              sh:property [ sh:path [ sh:inversePath ex:knows ] ; sh:maxCount 1 ;
+                            sh:severity sh:Warning ] ."""
+        )
+
+    def test_validation_results_report_and_updates(self) -> None:
+        g = cg.Graph(directed=True, multigraph=True)
+        rdf.load_into(g, PREFIXES + 'ex:a a ex:Person ; ex:name "ann" . ex:b ex:knows ex:a .', "turtle")
+        v1 = shacl.validator(g.commit("v1"), self.shapes, policy="dynamic")
+        self.assertFalse(v1.conforms)
+        self.assertEqual(v1.mode, "build")
+        self.assertEqual(v1.focus_node_count, 1)
+        self.assertEqual(v1.result_count, 1)
+        (r,) = v1.results
+        self.assertIsInstance(r, shacl.ValidationResult)
+        self.assertEqual(r.focus_node, EX + "a")
+        self.assertEqual(r.path, EX + "name")
+        self.assertEqual(r.value, '"ann"')
+        self.assertEqual(r.constraint_component, shacl.SH + "PatternConstraintComponent")
+        self.assertEqual(r.severity, shacl.VIOLATION)
+        self.assertEqual(r.messages, ('"needs a capitalized name"@en',))
+        self.assertTrue(r.source_shape.startswith("_:"))
+        self.assertEqual(v1.results_for(EX + "a"), [r])
+        self.assertEqual(v1.results_for(EX + "b"), [])
+        # The report as RDF: one result with its path and message.
+        report = v1.report()
+        turtle = rdf.serialize(report, "turtle", prefixes={"ex": EX, "sh": shacl.SH})
+        self.assertIn("sh:ValidationReport", turtle)
+        self.assertIn("sh:PatternConstraintComponent", turtle)
+        self.assertEqual(len([t for t in rdf.triples(report) if t.predicate == shacl.SH + "result"]), 1)
+        # A second person who knows the first one: a warning through the inverse path.
+        rdf.load_into(
+            g,
+            PREFIXES + 'ex:a a ex:Person ; ex:name "Ann" . ex:b ex:knows ex:a . ex:c ex:knows ex:a .',
+            "turtle",
+        )
+        v2 = v1.at(g.commit("v2"))
+        self.assertEqual(v2.mode, "incremental")
+        self.assertEqual(
+            [(x.constraint_component, x.path, x.severity) for x in v2.results],
+            [(shacl.SH + "MaxCountConstraintComponent", f"^<{EX}knows>", shacl.WARNING)],
+        )
+        stats = v2.stats
+        self.assertEqual(stats["mode"], "incremental")
+        self.assertEqual(stats["changed_triples"], 3)
+        self.assertEqual(stats["affected_focus_nodes"], 1)
+        self.assertEqual((stats["inserted_results"], stats["removed_results"]), (1, 1))
+        self.assertEqual(
+            set(stats),
+            {
+                "mode",
+                "reason",
+                "version_steps",
+                "changed_triples",
+                "affected_focus_nodes",
+                "validated_focus_nodes",
+                "inserted_results",
+                "removed_results",
+                "search_steps",
+                "work",
+                "copied_blocks",
+            },
+        )
+        assert_fresh(self, v2, "v2")
+        self.assertIn("Validator(", repr(v2))
+        self.assertIs(copy.copy(v2), v2)
+        self.assertIs(copy.deepcopy(v2), v2)
+
+    def test_policies_lineages_and_errors(self) -> None:
+        g = cg.Graph(directed=True, multigraph=True)
+        rdf.load_into(g, PREFIXES + 'ex:a a ex:Person ; ex:name "Ann" .', "turtle")
+        base = g.commit("base")
+        v = shacl.validator(base, self.shapes)
+        self.assertEqual(v.policy, "conservative")
+        removed = base.branch()
+        rdf.load_into(removed, PREFIXES + "ex:a a ex:Person .", "turtle")
+        moved = v.at(removed.commit("removed"))
+        self.assertEqual(moved.mode, "rebuild")
+        reason = moved.stats["reason"]
+        assert reason is not None
+        self.assertIn("removed", reason)
+        self.assertEqual(v.with_policy("dynamic").at(moved.snapshot).mode, "incremental")
+        sibling = base.branch().commit("sibling")
+        with self.assertRaises(cg.LineageError):
+            moved.at(sibling)
+        with self.assertRaises(cg.LineageError):
+            v.at(rdf.parse("<http://a> <http://b> <http://c> .", "ntriples"))
+        with self.assertRaises(cg.GraphKindError):
+            shacl.validator(cg.Graph().commit(""), self.shapes)
+        with self.assertRaises(cg.InvalidValueError):
+            shacl.validator(base, self.shapes, policy="eager")  # type: ignore[arg-type]
+        with self.assertRaisesRegex(cg.InvalidValueError, "recursive"):
+            shacl.Shapes(PREFIXES + "ex:A sh:targetNode ex:x ; sh:node ex:B . ex:B sh:node ex:A .")
+        with self.assertRaisesRegex(cg.InvalidValueError, "invalid regular expression"):
+            shacl.Shapes(PREFIXES + 'ex:A sh:targetNode ex:x ; sh:pattern "a{2" .')
+        with self.assertRaises(cg.RdfSyntaxError):
+            shacl.Shapes("ex:A sh:targetNode ex:x .")
+        # Shapes from a snapshot, bytes or a path compile alike.
+        text = PREFIXES + "ex:A sh:targetNode ex:x ; sh:minCount 1 ."
+        from_snapshot = shacl.Shapes(rdf.parse(text, "turtle"))
+        self.assertEqual(from_snapshot.targeted_shapes, [EX + "A"])
+        self.assertEqual(shacl.Shapes(text.encode()).targeted_shapes, [EX + "A"])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "shapes.ttl"
+            path.write_text(text, encoding="utf-8")
+            self.assertEqual(shacl.Shapes(path).shape_count, 1)
+        self.assertEqual(repr(from_snapshot), "Shapes(shapes=1, targeted=1)")
+        # A snapshot is accepted in place of compiled shapes.
+        self.assertEqual(shacl.validator(base, rdf.parse(text, "turtle")).focus_node_count, 1)
+
+    def test_named_graphs(self) -> None:
+        doc = (
+            f"<{EX}a> <{RDF_TYPE}> <{EX}Person> <{EX}g> .\n"
+            f'<{EX}b> <{RDF_TYPE}> <{EX}Person> .\n<{EX}b> <{EX}name> "Bob" .\n'
+        )
+        data = rdf.parse(doc, "nquads")
+        self.assertTrue(shacl.validator(data, self.shapes).conforms)
+        named = shacl.validator(data, self.shapes, graph=EX + "g")
+        self.assertEqual(named.graph, EX + "g")
+        self.assertEqual([r.focus_node for r in named.results], [EX + "a"])
+
+    def test_validators_are_shared_by_threads(self) -> None:
+        g = cg.Graph(directed=True, multigraph=True)
+        doc = "".join(f"ex:n{i} a ex:Person .\n" for i in range(200))
+        rdf.load_into(g, PREFIXES + doc, "turtle")
+        v = shacl.validator(g.commit(""), self.shapes, policy="dynamic")
+        errors: list[BaseException] = []
+
+        def work(i: int) -> None:
+            try:
+                b = v.snapshot.branch()
+                rdf.load_into(b, PREFIXES + doc + f'ex:n{i} ex:name "N" .', "turtle")
+                moved = v.at(b.commit(""))
+                assert moved.result_count == 199, moved.result_count
+                assert v.result_count == 200
+            except BaseException as e:  # pragma: no cover - reported below
+                errors.append(e)
+
+        threads = [threading.Thread(target=work, args=(i,)) for i in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+
+
+class ShaclIncrementalTests(unittest.TestCase):
+    def test_random_histories_equal_fresh_validation(self) -> None:
+        shapes = shacl.Shapes(SHAPES)
+        rnd = random.Random(20261222)
+        modes: collections.Counter[str] = collections.Counter()
+        for _ in range(6):
+            pool = random_triples(rnd) + random_triples(rnd)
+            root = cg.Graph(directed=True, multigraph=True).commit("empty")
+            snapshots = [root]
+            models: list[set[str]] = [set()]
+            validators = [
+                (shacl.validator(root, shapes, policy="dynamic"), shacl.validator(root, shapes)),
+            ]
+            for step in range(12):
+                parent = rnd.randrange(len(snapshots)) if rnd.random() < 0.25 else len(snapshots) - 1
+                model = set(models[parent])
+                for _ in range(1 + rnd.randrange(20 if step < 2 else 4)):
+                    line = rnd.choice(pool)
+                    model.symmetric_difference_update({line})
+                g = snapshots[parent].branch()
+                rdf.load_into(g, "\n".join(sorted(model)) + "\n", "ntriples")
+                snap = g.commit(str(step))
+                moved = tuple(v.at(snap) for v in validators[parent])
+                for v in moved:
+                    assert_fresh(self, v, f"step {step}")
+                    modes[v.mode] += 1
+                assert_fresh(self, validators[0][0].at(snap), f"step {step} from the root")
+                snapshots.append(snap)
+                models.append(model)
+                validators.append(cast(tuple[shacl.Validator, shacl.Validator], moved))
+        self.assertGreater(modes["incremental"], 80, modes)
+
+
+def _term(t: object) -> str:
+    assert rdflib is not None
+    if isinstance(t, rdflib.URIRef):
+        return str(t)
+    if isinstance(t, rdflib.BNode):
+        return "_:" + str(t)
+    assert isinstance(t, rdflib.Literal)
+    return t.n3()
+
+
+def _path_text(g: rdflib.Graph, p: object, nested: bool = False) -> str:
+    """A path of pyshacl's report in the syntax of :attr:`shacl.ValidationResult.path`."""
+    assert rdflib is not None
+    sh = rdflib.Namespace(shacl.SH)
+
+    def group(q: object) -> str:
+        return f"<{q}>" if isinstance(q, rdflib.URIRef) else "(" + _path_text(g, q) + ")"
+
+    if isinstance(p, rdflib.URIRef):
+        return f"<{p}>"
+    assert isinstance(p, rdflib.BNode)
+    alternative = g.value(p, sh.alternativePath)
+    if (p, rdflib.RDF.first, None) in g or alternative is not None:
+        head = p if alternative is None else alternative
+        items = list(rdflib.collection.Collection(g, cast(rdflib.BNode, head)))
+        parts = []
+        for item in items:
+            compound = (item, rdflib.RDF.first, None) in g or g.value(item, sh.alternativePath) is not None
+            parts.append(group(item) if compound else _path_text(g, item, True))
+        text = ("/" if alternative is None else "|").join(parts)
+        return f"({text})" if nested else text
+    for predicate, suffix in (
+        (sh.inversePath, None),
+        (sh.zeroOrMorePath, "*"),
+        (sh.oneOrMorePath, "+"),
+        (sh.zeroOrOnePath, "?"),
+    ):
+        inner = g.value(p, predicate)
+        if inner is not None:
+            return "^" + group(inner) if suffix is None else group(inner) + suffix
+    raise AssertionError(f"not a path: {p}")
+
+
+@unittest.skipIf(pyshacl is None, "pyshacl is not installed")
+class PyshaclOracleTests(unittest.TestCase):
+    def oracle(self, data: str, shapes_graph: rdflib.Graph) -> tuple[bool, collections.Counter[Row]]:
+        assert rdflib is not None and pyshacl is not None
+        sh = rdflib.Namespace(shacl.SH)
+        g = rdflib.Graph()
+        g.parse(data=data, format="nt")
+        conforms, report, _ = pyshacl.validate(
+            g, shacl_graph=shapes_graph, inference="none", allow_infos=True, allow_warnings=True
+        )
+        assert isinstance(report, rdflib.Graph)
+        root = report.value(predicate=rdflib.RDF.type, object=sh.ValidationReport)
+        rows: collections.Counter[Row] = collections.Counter()
+        for r in report.objects(root, sh.result):
+            path = report.value(r, sh.resultPath)
+            value = report.value(r, sh.value)
+            rows[
+                (
+                    _term(report.value(r, sh.focusNode)),
+                    None
+                    if path is None
+                    else str(path)
+                    if isinstance(path, rdflib.URIRef)
+                    else _path_text(report, path),
+                    None if value is None else _term(value),
+                    str(report.value(r, sh.sourceShape)),
+                    str(report.value(r, sh.sourceConstraintComponent)),
+                    str(report.value(r, sh.resultSeverity)),
+                )
+            ] += 1
+        return bool(conforms), rows
+
+    def test_pyshacl_agrees_on_random_data(self) -> None:
+        assert rdflib is not None
+        logging.getLogger("rdflib").setLevel(logging.CRITICAL)  # ill-typed literals on purpose
+        shapes_graph = rdflib.Graph()
+        shapes_graph.parse(data=SHAPES, format="turtle")
+        shapes = shacl.Shapes(SHAPES)
+        rnd = random.Random(11)
+        results = 0
+        components: set[str] = set()
+        for i in range(60):
+            data = "\n".join(random_triples(rnd)) + "\n"
+            v = shacl.validator(rdf.parse(data, "ntriples"), shapes)
+            conforms, expected = self.oracle(data, shapes_graph)
+            self.assertEqual(ours(v), expected, f"graph {i}:\n{data}")
+            self.assertEqual(v.conforms, conforms, f"graph {i}")
+            results += v.result_count
+            components.update(r.constraint_component for r in v.results)
+        self.assertGreater(results, 1000)
+        # Every component of SHACL Core but sh:property (whose results are its shapes') occurs.
+        self.assertEqual(len(components), 28, sorted(components))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,271 @@
+"""SHACL Core validation of RDF snapshots, kept current as the data changes.
+
+:class:`Shapes` compiles a shapes graph (SHACL Core, W3C Recommendation 2017: every target
+kind, node and property shapes with every path form, all Core constraint components,
+severities, messages and ``sh:deactivated``). :func:`validator` validates a snapshot that
+holds RDF (see :mod:`chronograph.rdf`) and returns a :class:`Validator`, an index that follows
+versions with :meth:`Validator.at`: only the focus nodes whose results a change can affect are
+validated again, and the results always equal a fresh validation. See ``docs/shacl.md``.
+
+Example::
+
+    from chronograph import rdf, shacl
+
+    shapes = shacl.Shapes('''
+        @prefix sh: <http://www.w3.org/ns/shacl#> .
+        @prefix ex: <http://example.org/> .
+        ex:PersonShape sh:targetClass ex:Person ;
+            sh:property [ sh:path ex:name ; sh:minCount 1 ] .
+    ''', "turtle")
+    data = rdf.parse("<http://example.org/a> a <http://example.org/Person> .", "turtle")
+    v = shacl.validator(data, shapes)
+    assert not v.conforms and v.results[0].focus_node == "http://example.org/a"
+"""
+
+from __future__ import annotations
+
+import os
+from typing import Literal, NamedTuple, TypedDict
+
+from chronograph._native import Snapshot, _shacl_shapes, _shacl_validator, _ShaclShapes, _ShaclValidator
+from chronograph.rdf import Format, Source, _read
+
+__all__ = [
+    "INFO",
+    "SH",
+    "VIOLATION",
+    "WARNING",
+    "ShaclStats",
+    "Shapes",
+    "ValidationResult",
+    "Validator",
+    "validator",
+]
+
+SH = "http://www.w3.org/ns/shacl#"
+"""The SHACL namespace."""
+VIOLATION = SH + "Violation"
+"""``sh:Violation``, the default severity."""
+WARNING = SH + "Warning"
+"""``sh:Warning``."""
+INFO = SH + "Info"
+"""``sh:Info``."""
+
+
+class ValidationResult(NamedTuple):
+    """One validation result (``sh:ValidationResult``); terms are node IDs (see
+    :func:`chronograph.rdf.term`)."""
+
+    focus_node: str
+    """``sh:focusNode``."""
+    path: str | None
+    """``sh:resultPath``: the predicate IRI of a predicate path, any other path in SPARQL property
+    path syntax with full IRIs (``^<http://ex/p>``, ``<http://ex/p>/<http://ex/q>``), the predicate
+    of a triple that ``sh:closed`` does not allow, or ``None``."""
+    value: str | None
+    """``sh:value``: the value node that caused the result, if any."""
+    source_shape: str
+    """``sh:sourceShape``."""
+    constraint_component: str
+    """``sh:sourceConstraintComponent`` (the IRI, such as ``sh:MinCountConstraintComponent``)."""
+    severity: str
+    """``sh:resultSeverity``: :data:`VIOLATION` unless the shape says otherwise."""
+    messages: tuple[str, ...]
+    """``sh:resultMessage``: the shape's ``sh:message`` literals."""
+
+
+class ShaclStats(TypedDict):
+    """The counters of :attr:`Validator.stats`."""
+
+    mode: Literal["build", "incremental", "rebuild"]
+    reason: str | None
+    version_steps: int
+    changed_triples: int
+    affected_focus_nodes: int
+    validated_focus_nodes: int
+    inserted_results: int
+    removed_results: int
+    search_steps: int
+    work: int
+    copied_blocks: int
+
+
+class Shapes:
+    """A compiled shapes graph: the default graph of a snapshot that holds RDF, or of a document
+    (text, UTF-8 bytes or a path, read like :func:`chronograph.rdf.parse`; ``format`` defaults
+    to Turtle except for paths, whose extension names it). Shapes are immutable and can be shared
+    by any number of validators.
+
+    :class:`~chronograph.InvalidValueError` for a shapes graph that is not well-formed (with the
+    reason: an ill-formed parameter, list or path, recursive shapes, an invalid ``sh:pattern``),
+    :class:`~chronograph.RdfSyntaxError` for a malformed document."""
+
+    __slots__ = ("_native",)
+
+    _native: _ShaclShapes
+
+    def __init__(
+        self,
+        source: Snapshot | Source,
+        format: Format | str | None = None,
+        *,
+        base: str | None = None,
+    ) -> None:
+        if isinstance(source, Snapshot):
+            self._native = _shacl_shapes(source)
+            return
+        if format is None and not isinstance(source, os.PathLike):
+            format = "turtle"
+        data, fmt = _read(source, format)
+        self._native = _shacl_shapes(data, fmt, base)
+
+    @property
+    def shape_count(self) -> int:
+        """Number of shapes compiled: the shapes with targets and the shapes they refer to."""
+        return self._native.shape_count
+
+    @property
+    def targeted_shapes(self) -> list[str]:
+        """The node IDs of the shapes with targets that are not deactivated, sorted."""
+        return self._native.targeted_shapes
+
+    def __copy__(self) -> Shapes:
+        return self
+
+    def __deepcopy__(self, memo: object) -> Shapes:
+        return self
+
+    def __repr__(self) -> str:
+        return f"Shapes(shapes={self.shape_count}, targeted={len(self.targeted_shapes)})"
+
+
+def _results(rows: list[tuple[str, str | None, str | None, str, str, str, list[str]]]) -> list[ValidationResult]:
+    return [ValidationResult(f, p, v, s, c, sev, tuple(m)) for f, p, v, s, c, sev, m in rows]
+
+
+class Validator:
+    """The SHACL validation of one version, kept current with :meth:`at` (see :func:`validator`).
+    Immutable and thread-safe."""
+
+    __slots__ = ("_native",)
+
+    _native: _ShaclValidator
+
+    def __init__(self, native: _ShaclValidator) -> None:
+        """Wraps a native validator; use :func:`validator` to create one."""
+        self._native = native
+
+    @property
+    def conforms(self) -> bool:
+        """Whether the data conforms: there is no result, whatever its severity."""
+        return self._native.conforms
+
+    @property
+    def results(self) -> list[ValidationResult]:
+        """Every result, sorted by focus node, source shape, component, path, value, severity and
+        messages (a new list on every access)."""
+        return _results(self._native.results())
+
+    @property
+    def result_count(self) -> int:
+        """Number of results."""
+        return self._native.result_count
+
+    @property
+    def focus_node_count(self) -> int:
+        """Number of (shape, focus node) pairs validated: every focus node of every shape with
+        targets."""
+        return self._native.focus_node_count
+
+    def results_for(self, node: str) -> list[ValidationResult]:
+        """The results whose focus node is ``node``, sorted."""
+        return _results(self._native.results_for(node))
+
+    def report(self) -> Snapshot:
+        """The validation report as an RDF graph (``sh:ValidationReport`` with ``sh:conforms`` and
+        one ``sh:result`` per result), as the root snapshot of a new lineage: serialize it with
+        :func:`chronograph.rdf.serialize`."""
+        return self._native.report()
+
+    def at(self, target: Snapshot) -> Validator:
+        """The validation of ``target``: this version (the same validator) or a descendant.
+        ``"conservative"`` rebuilds when a commit on the way removes a triple the shapes read;
+        ``"dynamic"`` maintains insertions and removals. Either way only the focus nodes whose
+        targets or reads a changed triple touches are validated again; changes of
+        ``rdfs:subClassOf`` that alter the subclasses of a class the shapes use, and updates
+        whose work exceeds half the work of the last full validation, rebuild (``stats["reason"]``
+        says why). :class:`~chronograph.LineageError` for an ancestor, a sibling or another
+        lineage."""
+        return Validator(self._native.at(target))
+
+    def with_policy(self, policy: Literal["conservative", "dynamic"]) -> Validator:
+        """The same validator with another update policy for future :meth:`at` calls."""
+        return Validator(self._native.with_policy(policy))
+
+    @property
+    def mode(self) -> Literal["build", "incremental", "rebuild"]:
+        """How this validation was produced."""
+        return self._native.mode
+
+    @property
+    def policy(self) -> Literal["conservative", "dynamic"]:
+        """The update policy of :meth:`at`."""
+        return self._native.policy
+
+    @property
+    def stats(self) -> ShaclStats:
+        """Counters of the operation that produced this validation (a new dict on every access)."""
+        return self._native.stats
+
+    @property
+    def version_id(self) -> str:
+        """The version validated."""
+        return self._native.version_id
+
+    @property
+    def snapshot(self) -> Snapshot:
+        """The snapshot validated."""
+        return self._native.snapshot
+
+    @property
+    def shapes(self) -> Shapes:
+        """The shapes."""
+        shapes = Shapes.__new__(Shapes)
+        shapes._native = self._native.shapes
+        return shapes
+
+    @property
+    def graph(self) -> str | None:
+        """The node ID of the named graph validated, ``None`` for the default graph."""
+        return self._native.graph
+
+    def __copy__(self) -> Validator:
+        return self
+
+    def __deepcopy__(self, memo: object) -> Validator:
+        return self
+
+    def __repr__(self) -> str:
+        return (
+            f"Validator(version_id={self.version_id!r}, conforms={self.conforms}, "
+            f"results={self.result_count}, policy={self.policy!r}, mode={self.mode!r})"
+        )
+
+
+def validator(
+    data: Snapshot,
+    shapes: Shapes | Snapshot,
+    *,
+    policy: Literal["conservative", "dynamic"] = "conservative",
+    graph: str | None = None,
+) -> Validator:
+    """Validates ``data`` (a snapshot that holds RDF) against ``shapes`` (:class:`Shapes`, or a
+    snapshot whose default graph is the shapes graph) and returns a :class:`Validator` that
+    follows versions with :meth:`Validator.at`. The data graph is the default graph of ``data``,
+    or the named graph whose node ID is ``graph``.
+
+    :class:`~chronograph.GraphKindError` unless ``data`` is a directed multigraph,
+    :class:`~chronograph.InvalidValueError` for an unknown policy or an ill-formed shapes graph."""
+    if not isinstance(shapes, Shapes):
+        shapes = Shapes(shapes)
+    return Validator(_shacl_validator(data, shapes._native, policy, graph))
