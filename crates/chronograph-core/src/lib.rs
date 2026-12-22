@@ -65,6 +65,7 @@ mod codec;
 mod connectivity;
 mod cores;
 mod diff;
+mod dominators;
 mod error;
 mod extension;
 mod flow;
@@ -96,6 +97,7 @@ pub use diff::{
     EdgeAttrDiff, GraphDiff, NodeAttrDiff, common_ancestor, diff, diff_by_content,
     diff_since_common_ancestor,
 };
+pub use dominators::{DominatorStats, Dominators, dominators};
 pub use error::{AttrTarget, Error, ErrorKind, Result};
 pub use extension::{
     AttrChange, CommitChanges, DeltaPath, EdgeChange, IncrementalAlgorithm, Index, NodeChange,
