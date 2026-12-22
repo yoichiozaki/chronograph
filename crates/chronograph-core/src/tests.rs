@@ -1,5 +1,6 @@
 //! Internal tests that need access to private storage (pointer identity, lineage metadata).
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
 
 use crate::graph::Snapshot;
@@ -140,14 +141,16 @@ fn single_sparse_edit_shares_unrelated_leaves_and_buckets() {
         base.state().nodes.leaf_identity(far as usize),
         child.state().nodes.leaf_identity(far as usize)
     );
-    assert!(Arc::ptr_eq(
-        &base.state().entry(far).unwrap().out,
-        &child.state().entry(far).unwrap().out
-    ));
-    assert!(!Arc::ptr_eq(
-        &base.state().entry(hv).unwrap().inc,
-        &child.state().entry(hv).unwrap().inc
-    ));
+    let bucket = |s: &Snapshot, h: Handle, incoming: bool| {
+        let e = s.state().entry(h).unwrap();
+        if incoming {
+            e.inc.clone()
+        } else {
+            e.out.clone()
+        }
+    };
+    assert!(bucket(&base, far, false).same_allocation(&bucket(&child, far, false)));
+    assert!(!bucket(&base, hv, true).same_allocation(&bucket(&child, hv, true)));
     assert_eq!(base.weight("n00010", "n00071").unwrap(), 10);
     assert_eq!(child.weight("n00010", "n00071").unwrap(), 99);
 }
@@ -206,6 +209,493 @@ fn storage_footprint_counts_exactly_the_unshared_allocations() {
     let f = w.commit("attribute").storage_footprint(&base);
     assert!(f.attribute_bytes > 0);
     assert_eq!((f.buckets, f.trie_leaves, f.trie_branches), (0, 0, 0));
+}
+
+#[test]
+fn an_edit_at_a_hub_copies_one_block_and_shares_the_rest() {
+    use crate::adjacency::BLOCK;
+    let spokes: Vec<String> = (0..1000).map(|i| format!("s{i:04}")).collect();
+    for directed in [true, false] {
+        let mut g = Graph::new(directed);
+        g.add_node("hub").unwrap();
+        g.add_nodes(&spokes).unwrap();
+        g.add_edges(spokes.iter().map(|s| ("hub", s.as_str(), 1)))
+            .unwrap();
+        let base = g.commit("star");
+        let hub = handle(&base, "hub");
+        let blocks = |s: &Snapshot| s.state().entry(hub).unwrap().out.blocks().to_vec();
+        assert_eq!(blocks(&base).len(), 1000usize.div_ceil(BLOCK));
+        let mut w = base.branch();
+        w.set_weight("hub", "s0500", 9).unwrap();
+        let st = w.storage_stats();
+        let child = w.commit("one reweight");
+        // The spoke's one-entry bucket and one block of the hub's: not the hub's 1,000 entries.
+        assert_eq!(st.buckets_rebuilt, 2);
+        assert!(st.bucket_entries_written <= BLOCK as u64 + 1, "{st:?}");
+        let (old, new) = (blocks(&base), blocks(&child));
+        let shared = new
+            .iter()
+            .filter(|b| old.iter().any(|o| o.same_block(b)))
+            .count();
+        assert_eq!((new.len(), shared), (old.len(), old.len() - 1));
+        let f = child.storage_footprint(&base);
+        assert_eq!(f.bucket_entries, st.bucket_entries_written);
+        assert_eq!(child.weight("hub", "s0500").unwrap(), 9);
+        assert_eq!(base.weight("hub", "s0500").unwrap(), 1);
+        // Removing the hub's edges one at a time, then the hub, leaves every other version intact.
+        let mut w = child.branch();
+        w.remove_edges(spokes[..990].iter().map(|s| ("hub", s.as_str())))
+            .unwrap();
+        let few = w.commit("ten left");
+        assert_eq!(few.out_degree("hub").unwrap(), 10);
+        assert!(few.state().entry(hub).unwrap().out.blocks().is_empty());
+        assert_eq!(child.out_degree("hub").unwrap(), 1000);
+        assert_eq!(few.parent().unwrap().to_bytes(), child.to_bytes());
+    }
+}
+
+/// Deterministic histories whose edits take every adjacency path: hubs of 150 to 300
+/// neighbors edited at random positions, single and batch insertions, removals and reweights,
+/// removed and restored nodes (a hub among them), attributes and timestamps. Every committed
+/// version is returned, the base first.
+fn layout_histories(directed: bool) -> Vec<Snapshot> {
+    use std::collections::BTreeMap;
+    let mut state = 0x9E37_79B9_7F4A_7C15u64 ^ u64::from(directed);
+    let mut next = move |n: usize| -> usize {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        ((state >> 33) % n as u64) as usize
+    };
+    // Interned in an order unrelated to ID order; ids[0] = "v000" and ids[1] are hubs.
+    let ids: Vec<String> = (0..400)
+        .map(|i| format!("v{:03}", (i * 7919) % 400))
+        .collect();
+    let key = |u: usize, v: usize| if directed || u <= v { (u, v) } else { (v, u) };
+    let mut edges: BTreeMap<(usize, usize), u64> = BTreeMap::new();
+    for hub in 0..4 {
+        for _ in 0..150 + 50 * hub {
+            let x = 4 + next(396);
+            edges.insert(key(hub, x), next(50) as u64);
+            if directed && next(2) == 0 {
+                edges.insert((x, hub), next(50) as u64);
+            }
+        }
+    }
+    for _ in 0..600 {
+        let (u, v) = (next(400), next(400));
+        edges.insert(key(u, v), 1 + next(1000) as u64);
+    }
+    let mut g = Graph::new(directed);
+    g.add_nodes(&ids).unwrap();
+    g.add_edges(
+        edges
+            .iter()
+            .map(|(&(u, v), &w)| (ids[u].as_str(), ids[v].as_str(), w)),
+    )
+    .unwrap();
+    g.set_node_attr(&ids[0], "kind", "hub").unwrap();
+    let (a, b) = *edges.keys().next().unwrap();
+    g.set_edge_attr(&ids[a], &ids[b], "note", 1.5).unwrap();
+    let base = g.commit_at("base", 1_700_000_000_000).unwrap();
+    let mut out = vec![base.clone()];
+    for branch in 0..3 {
+        let mut w = base.branch();
+        let mut model = edges.clone();
+        let mut present = vec![true; 400];
+        for c in 0..4 {
+            for _ in 0..40 {
+                let hub = next(4);
+                match next(6) {
+                    0 | 1 => {
+                        let x = next(400);
+                        let (u, v) = if next(2) == 0 { (hub, x) } else { (x, hub) };
+                        if present[u] && present[v] && !model.contains_key(&key(u, v)) {
+                            let weight = next(100) as u64;
+                            w.add_edge(&ids[u], &ids[v], weight).unwrap();
+                            model.insert(key(u, v), weight);
+                        }
+                    }
+                    2 if !model.is_empty() => {
+                        let (u, v) = *model.keys().nth(next(model.len())).unwrap();
+                        w.remove_edge(&ids[u], &ids[v]).unwrap();
+                        model.remove(&(u, v));
+                    }
+                    3 if !model.is_empty() => {
+                        let (u, v) = *model.keys().nth(next(model.len())).unwrap();
+                        let weight = next(1 << 20) as u64 * (1 << 40);
+                        w.set_weight(&ids[u], &ids[v], weight).unwrap();
+                        model.insert((u, v), weight);
+                    }
+                    4 => {
+                        let x = 4 + next(396);
+                        if present[x] {
+                            w.remove_node(&ids[x]).unwrap();
+                            present[x] = false;
+                            model.retain(|&(u, v), _| u != x && v != x);
+                        }
+                    }
+                    _ => {
+                        let x = 4 + next(396);
+                        if !present[x] {
+                            w.add_node(&ids[x]).unwrap();
+                            present[x] = true;
+                        }
+                        let batch: Vec<(usize, usize)> = (0..3)
+                            .map(|_| key(hub, next(400)))
+                            .filter(|&(u, v)| present[u] && present[v])
+                            .collect::<std::collections::BTreeSet<_>>()
+                            .into_iter()
+                            .filter(|k| !model.contains_key(k))
+                            .collect();
+                        w.add_edges(
+                            batch
+                                .iter()
+                                .map(|&(u, v)| (ids[u].as_str(), ids[v].as_str(), 7)),
+                        )
+                        .unwrap();
+                        model.extend(batch.into_iter().map(|k| (k, 7)));
+                    }
+                }
+            }
+            let message = format!("branch {branch}, commit {c}");
+            out.push(if c == 3 {
+                w.commit(&message)
+            } else {
+                w.commit_at(&message, 1_700_000_000_000 + c as i64).unwrap()
+            });
+        }
+    }
+    // A hub removed, then restored with all its edges in one batch.
+    let mut w = base.branch();
+    let hub_edges: Vec<(String, String, u64)> = base
+        .edges()
+        .into_iter()
+        .filter(|(u, v, _)| **u == *ids[1] || **v == *ids[1])
+        .map(|(u, v, x)| (u.to_string(), v.to_string(), x))
+        .collect();
+    w.remove_node(&ids[1]).unwrap();
+    out.push(w.commit("hub removed"));
+    w.add_node(&ids[1]).unwrap();
+    w.add_edges(
+        hub_edges
+            .iter()
+            .map(|(u, v, x)| (u.as_str(), v.as_str(), *x)),
+    )
+    .unwrap();
+    out.push(w.commit("hub restored"));
+    out
+}
+
+/// SHA-256 fingerprints, as hex, of [`layout_histories`]: the content digests, the canonical
+/// bytes, the commit IDs, and the results of traversals and of every index, built fresh and
+/// advanced from the base version.
+fn layout_fingerprints(directed: bool) -> [String; 4] {
+    use crate::sha256::{Sha256, hex};
+    let versions = layout_histories(directed);
+    let base = &versions[0];
+    let (source, sink) = ("v000", "v200");
+    let mut digests = [Sha256::new(), Sha256::new(), Sha256::new(), Sha256::new()];
+    let paths = ShortestPaths::build(base, source).unwrap();
+    let scc = directed.then(|| StrongComponents::build(base).unwrap());
+    let flow = directed.then(|| MaxFlow::build(base, source, sink).unwrap());
+    let comps = (!directed).then(|| Components::build(base).unwrap());
+    let tri = (!directed).then(|| Triangles::build(base).unwrap());
+    let cores = (!directed).then(|| CoreNumbers::build(base).unwrap());
+    for s in &versions {
+        digests[0].update(&s.content_digest());
+        let mut bytes = Sha256::new();
+        bytes.update(&s.to_bytes());
+        digests[1].update(&bytes.finish());
+        digests[2].update(s.commit_id().as_bytes());
+        let mut r = String::new();
+        let fresh = ShortestPaths::build(s, source).unwrap();
+        let moved = paths.at(s).unwrap();
+        r += &format!("{:?}{:?}", fresh.distances(), moved.distances());
+        r += &format!("{:?}{:?}", moved.mode(), moved.stats().scanned_edges);
+        r += &format!("{:?}{:?}", bfs(s, source).unwrap(), dfs(s, source).unwrap());
+        if let (Some(scc), Some(flow)) = (&scc, &flow) {
+            let (a, b) = (StrongComponents::build(s).unwrap(), scc.at(s).unwrap());
+            r += &format!("{:?}{:?}{:?}", a.components(), b.components(), b.mode());
+            let (a, b) = (
+                MaxFlow::build(s, source, sink).unwrap(),
+                flow.at(s).unwrap(),
+            );
+            r += &format!(
+                "{}{:?}{}{:?}",
+                a.value(),
+                a.source_side(),
+                b.value(),
+                b.mode()
+            );
+        }
+        if let (Some(comps), Some(tri), Some(cores)) = (&comps, &tri, &cores) {
+            let (a, b) = (Components::build(s).unwrap(), comps.at(s).unwrap());
+            r += &format!("{:?}{:?}{:?}", a.components(), b.components(), b.mode());
+            let (a, b) = (Triangles::build(s).unwrap(), tri.at(s).unwrap());
+            r += &format!(
+                "{:?}{:?}{:?}",
+                a.node_triangles(),
+                b.node_triangles(),
+                b.mode()
+            );
+            let (a, b) = (CoreNumbers::build(s).unwrap(), cores.at(s).unwrap());
+            r += &format!("{:?}{:?}{:?}", a.core_numbers(), b.core_numbers(), b.mode());
+        }
+        digests[3].update(r.as_bytes());
+    }
+    digests.map(|d| hex(&d.finish()))
+}
+
+#[test]
+fn chunked_layout_keeps_bytes_digests_commit_ids_and_index_results() {
+    // Fingerprints of `layout_histories` computed by the build before this storage layout
+    // (ec08577, leaves of 32 node entries and flat buckets only): content digests, canonical
+    // bytes, commit IDs, and traversal and index results (fresh and advanced).
+    let golden = [
+        (
+            true,
+            [
+                "9118ef440cb5ed674441092ae5c08f6f28d5befde2f8f73e53cca48acb25a900",
+                "e7f43fe520f7fa87c6a6b7d530d753adc89f3f8795dbc25fd5dcbd0ddceb9865",
+                "ee376888a2509d81f6192030f556d55606608b0b3c09884d0fb56460c4094d25",
+                "eba8fbdc21b52abe0d862ecfebf115a1d4969e53bcd3fdf33e8dbbb333434256",
+            ],
+        ),
+        (
+            false,
+            [
+                "17a54c4ce3006cc576405317efb15605d5208778ff3d10ef5c96de08436d2936",
+                "639de2759b804e0d94ed445baae1cf34b15f940503828a00e6e5f11f9334b60c",
+                "e504f49cf149478ea4eef4d9b9d3e31ea50d9f2adf189867d6ed5da6c92e93bf",
+                "f6b35f240a930cdafb50429b861e193e5ec2bb975a128a820ec43d577608ca7b",
+            ],
+        ),
+    ];
+    for (directed, want) in golden {
+        assert_eq!(
+            layout_fingerprints(directed),
+            want.map(String::from),
+            "directed = {directed}"
+        );
+    }
+    // The histories take the chunked layout, and every bucket keeps its invariants.
+    for directed in [true, false] {
+        let mut chunked = 0;
+        for s in layout_histories(directed) {
+            for (_, entry) in s.state().nodes.iter() {
+                for bucket in [&entry.out, &entry.inc] {
+                    bucket.check().unwrap();
+                    chunked += usize::from(!bucket.blocks().is_empty());
+                }
+            }
+        }
+        assert!(chunked >= 4, "directed = {directed}: {chunked}");
+    }
+}
+
+/// Compares a version with a model: nodes, edges, adjacency in both directions, degrees,
+/// lookups and the canonical encoding of a fresh build; checks every bucket's layout.
+fn assert_matches_model(
+    s: &Snapshot,
+    edges: &BTreeMap<(String, String), u64>,
+    nodes: &std::collections::BTreeSet<String>,
+) {
+    let directed = s.is_directed();
+    let listed: Vec<String> = s.nodes().iter().map(|n| n.to_string()).collect();
+    assert_eq!(listed, nodes.iter().cloned().collect::<Vec<_>>());
+    let got: Vec<(String, String, u64)> = s
+        .edges()
+        .into_iter()
+        .map(|(u, v, w)| (u.to_string(), v.to_string(), w))
+        .collect();
+    let want: Vec<(String, String, u64)> = edges
+        .iter()
+        .map(|((u, v), &w)| (u.clone(), v.clone(), w))
+        .collect();
+    assert_eq!(got, want);
+    for n in nodes {
+        let mut out: Vec<(String, u64)> = Vec::new();
+        let mut inc: Vec<(String, u64)> = Vec::new();
+        for ((u, v), &w) in edges {
+            if u == n {
+                out.push((v.clone(), w));
+            }
+            if v == n && (directed || u != v) {
+                if directed {
+                    inc.push((u.clone(), w));
+                } else {
+                    out.push((u.clone(), w));
+                }
+            }
+        }
+        out.sort();
+        inc.sort();
+        if !directed {
+            inc = out.clone();
+        }
+        let as_owned = |v: Vec<(Arc<str>, u64)>| -> Vec<(String, u64)> {
+            v.into_iter().map(|(x, w)| (x.to_string(), w)).collect()
+        };
+        assert_eq!(as_owned(s.neighbors(n).unwrap()), out, "{n}");
+        assert_eq!(as_owned(s.predecessors(n).unwrap()), inc, "{n}");
+        assert_eq!(s.out_degree(n).unwrap(), out.len());
+        assert_eq!(s.in_degree(n).unwrap(), inc.len());
+        for (x, w) in &out {
+            assert_eq!(s.weight(n, x).unwrap(), *w);
+        }
+    }
+    for (_, entry) in s.state().nodes.iter() {
+        entry.out.check().unwrap();
+        entry.inc.check().unwrap();
+        assert!(directed || entry.inc.is_empty());
+    }
+    let mut fresh = Graph::new(directed);
+    fresh.add_nodes(nodes).unwrap();
+    fresh
+        .add_edges(edges.iter().map(|((u, v), &w)| (u.as_str(), v.as_str(), w)))
+        .unwrap();
+    assert_eq!(fresh.commit(s.message()).to_bytes(), s.to_bytes());
+}
+
+#[test]
+fn high_degree_buckets_match_a_model_through_every_edit_path() {
+    use std::collections::BTreeSet;
+    // A version tree over three hubs whose degrees move across the flat limit and the block
+    // sizes, edited one edge at a time and in batches, with nodes removed and re-added; every
+    // version is compared with a model, and every rebuilt parent with its original.
+    for directed in [true, false] {
+        let mut state = 0xC0FF_EE00u64 ^ u64::from(directed);
+        let mut next = move |n: usize| -> usize {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((state >> 33) % n as u64) as usize
+        };
+        let ids: Vec<String> = (0..300)
+            .map(|i| format!("{:03}", (i * 101) % 300))
+            .collect();
+        let key = |u: &str, v: &str| {
+            if directed || u <= v {
+                (u.to_string(), v.to_string())
+            } else {
+                (v.to_string(), u.to_string())
+            }
+        };
+        let mut g = Graph::new(directed);
+        g.add_nodes(&ids).unwrap();
+        let root = g.commit("nodes");
+        type Model = (BTreeMap<(String, String), u64>, BTreeSet<String>);
+        let mut versions: Vec<(Snapshot, Model, usize)> =
+            vec![(root, (BTreeMap::new(), ids.iter().cloned().collect()), 0)];
+        for step in 0..60 {
+            let parent = next(versions.len());
+            let (snap, (mut edges, mut nodes), _) = versions[parent].clone();
+            let mut w = snap.branch();
+            for _ in 0..1 + next(12) {
+                let hub = &ids[next(3)];
+                let pick = |edges: &BTreeMap<(String, String), u64>, k: usize| {
+                    edges
+                        .keys()
+                        .filter(|(u, v)| u == hub || v == hub)
+                        .nth(k)
+                        .cloned()
+                };
+                let at_hub = edges.keys().filter(|(u, v)| u == hub || v == hub).count();
+                match next(8) {
+                    0..=2 => {
+                        let mut batch = BTreeMap::new();
+                        for _ in 0..1 + next(90) {
+                            let x = &ids[next(300)];
+                            if !nodes.contains(hub) || !nodes.contains(x) {
+                                continue;
+                            }
+                            let k = if next(2) == 0 {
+                                key(hub, x)
+                            } else {
+                                key(x, hub)
+                            };
+                            if !edges.contains_key(&k) {
+                                batch.insert(k, next(1000) as u64);
+                            }
+                        }
+                        w.add_edges(batch.iter().map(|((u, v), &x)| (u.as_str(), v.as_str(), x)))
+                            .unwrap();
+                        edges.extend(batch);
+                    }
+                    3 if at_hub > 0 => {
+                        let doomed: BTreeSet<(String, String)> = (0..1 + next(70))
+                            .filter_map(|_| pick(&edges, next(at_hub)))
+                            .collect();
+                        w.remove_edges(doomed.iter().map(|(u, v)| (u.as_str(), v.as_str())))
+                            .unwrap();
+                        edges.retain(|k, _| !doomed.contains(k));
+                    }
+                    4 if at_hub > 0 => {
+                        let changed: BTreeMap<(String, String), u64> = (0..1 + next(70))
+                            .filter_map(|_| {
+                                let k = pick(&edges, next(at_hub))?;
+                                Some((k, next(1 << 30) as u64 * 3))
+                            })
+                            .collect();
+                        w.set_weights(
+                            changed
+                                .iter()
+                                .map(|((u, v), &x)| (u.as_str(), v.as_str(), x)),
+                        )
+                        .unwrap();
+                        edges.extend(changed);
+                    }
+                    5 => {
+                        let x = &ids[3 + next(297)];
+                        if nodes.remove(x) {
+                            w.remove_node(x).unwrap();
+                            edges.retain(|(u, v), _| u != x && v != x);
+                        }
+                    }
+                    6 => {
+                        let x = &ids[next(300)];
+                        if nodes.insert(x.clone()) {
+                            w.add_node(x).unwrap();
+                        }
+                    }
+                    _ if at_hub > 0 => {
+                        let k = pick(&edges, next(at_hub)).unwrap();
+                        if next(2) == 0 {
+                            w.remove_edge(&k.0, &k.1).unwrap();
+                            edges.remove(&k);
+                        } else {
+                            w.set_weight(&k.0, &k.1, 5).unwrap();
+                            edges.insert(k, 5);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let snap = w.commit(&format!("step {step}"));
+            assert_matches_model(&snap, &edges, &nodes);
+            versions.push((snap, (edges, nodes), parent));
+        }
+        // The hubs took both layouts and spanned several blocks.
+        let mut layouts = BTreeSet::new();
+        let mut max_degree = 0;
+        for (s, _, _) in &versions {
+            for h in &ids[..3] {
+                let e = s.state().entry(handle(s, h)).unwrap();
+                layouts.insert(e.out.blocks().is_empty());
+                max_degree = max_degree.max(e.out.len());
+            }
+        }
+        assert_eq!(layouts.len(), 2);
+        assert!(max_degree > 2 * crate::adjacency::BLOCK, "{max_degree}");
+        // Parents rebuilt by undoing a commit (every bucket path in reverse) equal the originals.
+        for (snap, _, parent) in versions.iter().skip(1) {
+            let (original, (edges, nodes), _) = &versions[*parent];
+            let rebuilt = snap.parent().unwrap();
+            assert!(rebuilt.same_version(original));
+            assert_matches_model(&rebuilt, edges, nodes);
+        }
+    }
 }
 
 #[test]
@@ -560,7 +1050,7 @@ fn rebuilding_an_ancestor_rebuilds_each_bucket_once() {
         // Buckets the commit did not touch stay shared with the descendant.
         let x = handle(&tip, "x");
         let out = |s: &Snapshot| s.state().entry(x).unwrap().out.clone();
-        assert!(Arc::ptr_eq(&out(&rebuilt), &out(&tip)));
+        assert!(out(&rebuilt).same_allocation(&out(&tip)));
         // One reweighted edge at the hub: its two buckets, once each.
         let mut w = base.branch();
         w.set_weight("hub", "leaf000", 9).unwrap();

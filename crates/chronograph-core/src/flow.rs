@@ -41,7 +41,7 @@ use std::sync::Arc;
 
 use crate::diff::compose;
 use crate::error::{Error, Result};
-use crate::graph::{GraphState, Snapshot, bucket_find};
+use crate::graph::{GraphState, Neighbors, Snapshot, bucket_find};
 use crate::pvec::{CopyStats, PVec};
 use crate::sssp::{UpdateMode, UpdatePolicy};
 use crate::symbols::{Handle, NamesView};
@@ -295,7 +295,7 @@ impl<'a> Solver<'a> {
         }
         let state = self.state;
         let (same, other) = if !self.directed {
-            (state.out(x), &[][..])
+            (state.out(x), Neighbors::EMPTY)
         } else if forward {
             (state.out(x), state.inc(x))
         } else {

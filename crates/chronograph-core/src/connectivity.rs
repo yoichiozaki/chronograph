@@ -29,7 +29,7 @@ use std::sync::Arc;
 
 use crate::diff::compose;
 use crate::error::{Error, Result};
-use crate::graph::{Adj, GraphState, SharingReport, Snapshot};
+use crate::graph::{GraphState, Neighbors, SharingReport, Snapshot};
 use crate::pvec::{CopyStats, PVec, Slot};
 use crate::sssp::{UpdateMode, UpdatePolicy, classify};
 use crate::symbols::{Handle, NO_HANDLE};
@@ -246,7 +246,11 @@ fn reconnects(
         }
         let mut next = Vec::new();
         for x in std::mem::take(&mut frontier[side]) {
-            let inc: &[Adj] = if directed { state.inc(x) } else { &[] };
+            let inc = if directed {
+                state.inc(x)
+            } else {
+                Neighbors::EMPTY
+            };
             for a in state.out(x).iter().chain(inc) {
                 if *budget == 0 {
                     return Reach::OverBudget;

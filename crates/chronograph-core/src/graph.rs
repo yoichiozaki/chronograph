@@ -3,49 +3,28 @@
 //! Storage layout: a persistent trie ([`crate::pvec`]) maps node handles to a node entry with
 //! two independently shared adjacency buckets (`out` and `inc`; undirected graphs only use
 //! `out`). Buckets are sorted by the neighbor's external ID in UTF-8 byte order, so every
-//! traversal sees neighbors in that order without sorting. An edit copies the trie path to
-//! the touched node entries and rebuilds only the touched buckets (`O(degree)`); every other
-//! node entry and bucket stays shared with the parent version.
+//! traversal sees neighbors in that order without sorting; long buckets are chunked into
+//! blocks ([`crate::adjacency`]). An edit copies the trie path to the touched node entries and
+//! rebuilds only the touched buckets (`O(degree)` for a flat bucket, the touched blocks and the
+//! block list for a chunked one); every other node entry, bucket and block stays shared with
+//! the parent version.
 
-use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
+use crate::adjacency::BucketOp;
+pub(crate) use crate::adjacency::{Adj, Bucket, Neighbors, bucket_find};
 use crate::algorithms::frozen::Frozen;
 use crate::attrs::{Attrs, Value, check_value, empty_attrs};
 use crate::error::{AttrTarget, Error, Result};
-use crate::pvec::{CopyStats, PVec};
+use crate::pvec::{CopyStats, PVec, Slot};
 use crate::sha256::{Sha256, hex};
 use crate::symbols::{Handle, MAX_HANDLES, NamesView};
 use crate::version::{
     CommitDelta, EdgeAttrChange, EdgeChange, Lineage, NodeAttrChange, NodeChange, VersionId,
     VersionMeta, is_descendant,
 };
-
-/// Adjacency entry: neighbor handle plus weight, packed into 12 bytes.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct Adj {
-    pub(crate) node: Handle,
-    w: [u32; 2],
-}
-
-impl Adj {
-    #[inline]
-    pub(crate) fn new(node: Handle, weight: u64) -> Self {
-        Adj {
-            node,
-            w: [weight as u32, (weight >> 32) as u32],
-        }
-    }
-
-    #[inline]
-    pub(crate) fn weight(&self) -> u64 {
-        ((self.w[1] as u64) << 32) | self.w[0] as u64
-    }
-}
-
-pub(crate) type Bucket = Arc<[Adj]>;
 
 /// Neighbor order used while merging a batch of edges into buckets (UTF-8 order of IDs, either
 /// through the lineage's rank table or by direct comparison).
@@ -115,11 +94,6 @@ fn radix_sort(items: &mut Vec<(u64, usize)>) {
     }
 }
 
-fn empty_bucket() -> Bucket {
-    static EMPTY: OnceLock<Bucket> = OnceLock::new();
-    EMPTY.get_or_init(|| Arc::from(Vec::new())).clone()
-}
-
 /// New nodes of an empty version are built bottom-up in one dense pass only when their largest
 /// handle is below `DENSE_BUILD_FACTOR` times their number, so the pass stays proportional to the
 /// batch; sparser batches are inserted by path copying.
@@ -136,37 +110,38 @@ pub(crate) fn live_nodes_fit(live: usize, more: usize) -> bool {
     live.checked_add(more).is_some_and(|n| n <= MAX_LIVE_NODES)
 }
 
-/// Per-node storage. `inc` is unused (always empty) for undirected graphs.
+/// Per-node storage. `inc` is unused (always empty) for undirected graphs. A vacant slot of the
+/// node trie holds the marker of [`Bucket::vacant`] in `out`: the buckets leave no spare value
+/// for an `Option` tag, which would add 8 bytes to every slot.
 #[derive(Clone)]
 pub(crate) struct NodeEntry {
     pub(crate) out: Bucket,
     pub(crate) inc: Bucket,
 }
 
+const _: () = assert!(std::mem::size_of::<NodeEntry>() == 2 * std::mem::size_of::<Bucket>());
+
 impl NodeEntry {
     fn empty() -> Self {
         NodeEntry {
-            out: empty_bucket(),
-            inc: empty_bucket(),
+            out: Bucket::empty(),
+            inc: Bucket::empty(),
         }
     }
 }
 
-/// Binary search for `target` in a bucket sorted by external ID.
-#[inline]
-pub(crate) fn bucket_find(
-    b: &[Adj],
-    target: Handle,
-    names: &NamesView,
-) -> std::result::Result<usize, usize> {
-    let key = names.get(target);
-    b.binary_search_by(|a| {
-        if a.node == target {
-            Ordering::Equal
-        } else {
-            names.get(a.node).cmp(key)
+impl Slot for NodeEntry {
+    fn vacant() -> Self {
+        NodeEntry {
+            out: Bucket::vacant(),
+            inc: Bucket::vacant(),
         }
-    })
+    }
+
+    #[inline]
+    fn is_vacant(&self) -> bool {
+        self.out.is_vacant()
+    }
 }
 
 /// Attributes of the edges whose canonical key starts with one handle: `(second handle,
@@ -180,7 +155,7 @@ pub(crate) type EdgeAttrBucket = Arc<[(Handle, Arc<Attrs>)]>;
 pub(crate) const NODE_LEAF: usize = 8;
 
 /// The node trie: node handle → entry with the node's adjacency buckets.
-pub(crate) type NodeTrie = PVec<Option<NodeEntry>, NODE_LEAF>;
+pub(crate) type NodeTrie = PVec<NodeEntry, NODE_LEAF>;
 
 /// Logical graph content of one version.
 #[derive(Clone, Default)]
@@ -230,7 +205,7 @@ impl GraphState {
     }
     #[inline]
     pub(crate) fn entry(&self, h: Handle) -> Option<&NodeEntry> {
-        self.nodes.get(h as usize).and_then(Option::as_ref)
+        self.nodes.get(h as usize)
     }
 
     #[inline]
@@ -240,17 +215,17 @@ impl GraphState {
 
     /// Outgoing arcs (directed) or incident edges (undirected), sorted by neighbor ID.
     #[inline]
-    pub(crate) fn out(&self, h: Handle) -> &[Adj] {
-        self.entry(h).map_or(&[], |e| &e.out)
+    pub(crate) fn out(&self, h: Handle) -> Neighbors<'_> {
+        self.entry(h).map_or(Neighbors::EMPTY, |e| e.out.view())
     }
 
     #[inline]
-    pub(crate) fn inc(&self, h: Handle) -> &[Adj] {
-        self.entry(h).map_or(&[], |e| &e.inc)
+    pub(crate) fn inc(&self, h: Handle) -> Neighbors<'_> {
+        self.entry(h).map_or(Neighbors::EMPTY, |e| e.inc.view())
     }
 
     pub(crate) fn edge_weight(&self, u: Handle, v: Handle, names: &NamesView) -> Option<u64> {
-        let b = &self.entry(u)?.out;
+        let b = self.entry(u)?.out.view();
         bucket_find(b, v, names).ok().map(|i| b[i].weight())
     }
 
@@ -267,9 +242,11 @@ pub struct StorageStats {
     /// Trie nodes allocated for previously empty regions, including the new roots of a trie
     /// that grows a level.
     pub trie_nodes_created: u64,
-    /// Adjacency buckets rebuilt (each rebuild allocates one bucket of the node's degree).
+    /// Adjacency bucket updates that allocated: a new array for a flat bucket, or a new block
+    /// list and the rewritten blocks for a chunked one (see `bucket_entries_written`).
     pub buckets_rebuilt: u64,
-    /// Adjacency entries written into rebuilt buckets.
+    /// Adjacency entries written into new arrays: a flat bucket's whole array, a chunked
+    /// bucket's rewritten blocks only.
     pub bucket_entries_written: u64,
 }
 
@@ -801,12 +778,10 @@ impl Graph {
     fn update_entry(&mut self, h: Handle, f: impl FnOnce(&mut NodeEntry, &mut StorageStats)) {
         let mut copies = CopyStats::default();
         let storage = &mut self.storage;
-        self.state
-            .nodes
-            .update(h as usize, &mut copies, |slot| match slot {
-                Some(entry) => f(entry, storage),
-                None => unreachable!("validated node {h} missing"),
-            });
+        self.state.nodes.update(h as usize, &mut copies, |slot| {
+            assert!(!slot.is_vacant(), "validated node {h} missing");
+            f(slot, storage)
+        });
         self.storage.trie_nodes_copied += copies.copied;
         self.storage.trie_nodes_created += copies.created;
     }
@@ -815,44 +790,39 @@ impl Graph {
         let mut copies = CopyStats::default();
         self.state
             .nodes
-            .set(h as usize, Some(NodeEntry::empty()), &mut copies);
+            .set(h as usize, NodeEntry::empty(), &mut copies);
         self.state.bound = self.state.bound.max(h as usize + 1);
         self.storage.trie_nodes_copied += copies.copied;
         self.storage.trie_nodes_created += copies.created;
     }
 
-    /// Inserts `adj` into the `out` (or `inc`) bucket of `h`.
-    fn bucket_insert(&mut self, h: Handle, adj: Adj, incoming: bool, names: &NamesView) {
+    /// Applies `ops` (see [`Bucket::apply`]) to the `out` (or `inc`) bucket of `h` and counts
+    /// what was rebuilt.
+    fn change_bucket(
+        &mut self,
+        h: Handle,
+        incoming: bool,
+        ops: &[(Handle, BucketOp)],
+        before: impl Fn(Handle, Handle) -> bool,
+    ) {
         self.update_entry(h, |e, st| {
             let b = if incoming { &mut e.inc } else { &mut e.out };
-            let pos = match bucket_find(b, adj.node, names) {
-                Ok(_) => unreachable!("validated edge already present"),
-                Err(p) => p,
-            };
-            let rebuilt: Bucket = b[..pos]
-                .iter()
-                .copied()
-                .chain(std::iter::once(adj))
-                .chain(b[pos..].iter().copied())
-                .collect();
-            st.buckets_rebuilt += 1;
-            st.bucket_entries_written += rebuilt.len() as u64;
-            *b = rebuilt;
+            if let Some(written) = b.apply(ops, before) {
+                st.buckets_rebuilt += 1;
+                st.bucket_entries_written += written as u64;
+            }
         });
     }
 
+    /// Inserts `adj` into the `out` (or `inc`) bucket of `h`.
+    fn bucket_insert(&mut self, h: Handle, adj: Adj, incoming: bool, names: &NamesView) {
+        let op = (adj.node, BucketOp::Insert(adj.weight()));
+        self.change_bucket(h, incoming, &[op], |x, y| names.get(x) < names.get(y));
+    }
+
     fn bucket_remove(&mut self, h: Handle, target: Handle, incoming: bool, names: &NamesView) {
-        self.update_entry(h, |e, st| {
-            let b = if incoming { &mut e.inc } else { &mut e.out };
-            let pos = match bucket_find(b, target, names) {
-                Ok(p) => p,
-                Err(_) => unreachable!("validated edge missing"),
-            };
-            let rebuilt: Bucket = b[..pos].iter().chain(&b[pos + 1..]).copied().collect();
-            st.buckets_rebuilt += 1;
-            st.bucket_entries_written += rebuilt.len() as u64;
-            *b = rebuilt;
-        });
+        let op = (target, BucketOp::Remove);
+        self.change_bucket(h, incoming, &[op], |x, y| names.get(x) < names.get(y));
     }
 
     fn bucket_reweigh(
@@ -863,31 +833,8 @@ impl Graph {
         incoming: bool,
         names: &NamesView,
     ) {
-        self.update_entry(h, |e, st| {
-            let b = if incoming { &mut e.inc } else { &mut e.out };
-            let pos = match bucket_find(b, target, names) {
-                Ok(p) => p,
-                Err(_) => unreachable!("validated edge missing"),
-            };
-            if let Some(slice) = Arc::get_mut(b) {
-                slice[pos] = Adj::new(target, weight);
-            } else {
-                let rebuilt: Bucket = b
-                    .iter()
-                    .enumerate()
-                    .map(|(i, a)| {
-                        if i == pos {
-                            Adj::new(target, weight)
-                        } else {
-                            *a
-                        }
-                    })
-                    .collect();
-                st.buckets_rebuilt += 1;
-                st.bucket_entries_written += rebuilt.len() as u64;
-                *b = rebuilt;
-            }
-        });
+        let op = (target, BucketOp::Reweigh(weight));
+        self.change_bucket(h, incoming, &[op], |x, y| names.get(x) < names.get(y));
     }
 
     fn link(&mut self, u: Handle, v: Handle, w: u64, names: &NamesView) {
@@ -960,11 +907,11 @@ impl Graph {
         let span = handles.iter().map(|&h| h as usize + 1).max().unwrap_or(0);
         if self.state.nodes.len() == 0 && handles.len().saturating_mul(DENSE_BUILD_FACTOR) >= span {
             // Bulk load into an empty version: build the trie bottom-up in one pass.
-            let mut dense: Vec<Option<NodeEntry>> = vec![None; span];
+            let mut dense: Vec<NodeEntry> = vec![NodeEntry::vacant(); span];
             #[cfg(test)]
             work::add(&work::DENSE_NODE_SLOTS, span);
             for &h in &handles {
-                dense[h as usize] = Some(NodeEntry::empty());
+                dense[h as usize] = NodeEntry::empty();
             }
             self.state.nodes = PVec::from_dense(&dense);
             self.state.bound = self.state.bound.max(span);
@@ -1112,7 +1059,7 @@ impl Graph {
         let names = self.lineage.symbols.view();
         let entry = self.state.entry(h).cloned().expect("resolved node present");
         let mut keys = Vec::with_capacity(entry.out.len() + entry.inc.len());
-        for a in entry.out.iter() {
+        for a in entry.out.view() {
             if a.node != h {
                 let incoming = self.lineage.directed;
                 self.bucket_remove(a.node, h, incoming, &names);
@@ -1122,7 +1069,7 @@ impl Graph {
             keys.push(key);
         }
         if self.lineage.directed {
-            for a in entry.inc.iter() {
+            for a in entry.inc.view() {
                 if a.node != h {
                     self.bucket_remove(a.node, h, false, &names);
                     self.note_edge((a.node, h), Some(a.weight()), None);
@@ -1134,7 +1081,9 @@ impl Graph {
         self.drop_edge_attrs(keys);
         self.drop_node_attrs(h);
         let mut copies = CopyStats::default();
-        self.state.nodes.set(h as usize, None, &mut copies);
+        self.state
+            .nodes
+            .set(h as usize, NodeEntry::vacant(), &mut copies);
         self.storage.trie_nodes_copied += copies.copied;
         self.state.edge_count -= removed;
         self.note_node(h, true, false);
@@ -1309,39 +1258,15 @@ impl Graph {
             NeighborOrder::Ranks(ranks) => ranks[x as usize] < ranks[y as usize],
             NeighborOrder::Names => names.get(x) < names.get(y),
         };
-        let mut i = 0;
-        while i < plan.len() {
-            let (owner, incoming) = (plan[i].0, plan[i].1);
-            let mut j = i + 1;
-            while j < plan.len() && plan[j].0 == owner && plan[j].1 == incoming {
-                j += 1;
-            }
-            let fresh = &plan[i..j];
-            self.update_entry(owner, |e, st| {
-                let b = if incoming { &mut e.inc } else { &mut e.out };
-                let merged: Bucket = if b.is_empty() {
-                    fresh.iter().map(|f| f.2).collect()
-                } else {
-                    let mut out = Vec::with_capacity(b.len() + fresh.len());
-                    let (mut x, mut y) = (0, 0);
-                    while x < b.len() && y < fresh.len() {
-                        if before(b[x].node, fresh[y].2.node) {
-                            out.push(b[x]);
-                            x += 1;
-                        } else {
-                            out.push(fresh[y].2);
-                            y += 1;
-                        }
-                    }
-                    out.extend_from_slice(&b[x..]);
-                    out.extend(fresh[y..].iter().map(|f| f.2));
-                    Arc::from(out)
-                };
-                st.buckets_rebuilt += 1;
-                st.bucket_entries_written += merged.len() as u64;
-                *b = merged;
-            });
-            i = j;
+        let mut ops = Vec::new();
+        for group in plan.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+            ops.clear();
+            ops.extend(
+                group
+                    .iter()
+                    .map(|f| (f.2.node, BucketOp::Insert(f.2.weight()))),
+            );
+            self.change_bucket(group[0].0, group[0].1, &ops, before);
         }
     }
 
@@ -1833,7 +1758,9 @@ impl Graph {
                 "a node added by the commit keeps no edges once the commit is undone"
             );
             let mut copies = CopyStats::default();
-            self.state.nodes.set(c.node as usize, None, &mut copies);
+            self.state
+                .nodes
+                .set(c.node as usize, NodeEntry::vacant(), &mut copies);
             self.storage.trie_nodes_copied += copies.copied;
         }
     }
@@ -1865,47 +1792,13 @@ impl Graph {
             NeighborOrder::Ranks(ranks) => ranks[x as usize] < ranks[y as usize],
             NeighborOrder::Names => names.get(x) < names.get(y),
         };
+        let mut changes = Vec::new();
         for group in ops.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
-            let (owner, incoming) = (group[0].0, group[0].1);
-            self.update_entry(owner, |e, st| {
-                let b = if incoming { &mut e.inc } else { &mut e.out };
-                let mut out = Vec::with_capacity(b.len() + group.len());
-                let mut x = 0;
-                for &(_, _, n, op) in group {
-                    while x < b.len() && before(b[x].node, n) {
-                        out.push(b[x]);
-                        x += 1;
-                    }
-                    let present = b.get(x).is_some_and(|a| a.node == n);
-                    debug_assert_eq!(present, !matches!(op, BucketOp::Insert(_)));
-                    match op {
-                        BucketOp::Insert(w) | BucketOp::Reweigh(w) => out.push(Adj::new(n, w)),
-                        BucketOp::Remove => {}
-                    }
-                    x += usize::from(present);
-                }
-                out.extend_from_slice(&b[x..]);
-                st.buckets_rebuilt += 1;
-                st.bucket_entries_written += out.len() as u64;
-                *b = if out.is_empty() {
-                    empty_bucket()
-                } else {
-                    Arc::from(out)
-                };
-            });
+            changes.clear();
+            changes.extend(group.iter().map(|&(_, _, n, op)| (n, op)));
+            self.change_bucket(group[0].0, group[0].1, &changes, before);
         }
     }
-}
-
-/// One change to an adjacency bucket entry (see [`Graph::apply_bucket_ops`]).
-#[derive(Clone, Copy)]
-enum BucketOp {
-    /// Add an entry with this weight.
-    Insert(u64),
-    /// Remove the entry.
-    Remove,
-    /// Give the entry this weight.
-    Reweigh(u64),
 }
 
 /// Sets `key` in `map` to `value`, or removes it for `None`.
@@ -2602,11 +2495,9 @@ impl Snapshot {
         let directed = self.is_directed();
         self.inner.state.nodes.for_each(|h, entry| {
             let h = h as Handle;
-            if let Some(entry) = entry {
-                for a in entry.out.iter() {
-                    if directed || h <= a.node {
-                        f(names.get(h), names.get(a.node), a.weight());
-                    }
+            for a in entry.out.view() {
+                if directed || h <= a.node {
+                    f(names.get(h), names.get(a.node), a.weight());
                 }
             }
         });
@@ -2625,7 +2516,8 @@ impl Snapshot {
         }
     }
 
-    /// Diagnostic: how much graph storage this snapshot shares with `other` by pointer.
+    /// Diagnostic: how much graph storage this snapshot shares with `other` by pointer (a
+    /// bucket counts as shared when its whole array, or its whole block list, is).
     pub fn storage_sharing(&self, other: &Snapshot) -> SharingReport {
         let (leaves, shared_leaves) = self
             .inner
@@ -2635,7 +2527,6 @@ impl Snapshot {
         let mut buckets = 0u64;
         let mut shared_buckets = 0u64;
         for (h, entry) in self.inner.state.nodes.iter() {
-            let Some(entry) = entry else { continue };
             let theirs = other.inner.state.entry(h as Handle);
             for (mine, other_b) in [
                 (&entry.out, theirs.map(|e| &e.out)),
@@ -2645,7 +2536,7 @@ impl Snapshot {
                     continue;
                 }
                 buckets += 1;
-                if other_b.is_some_and(|o| Arc::ptr_eq(mine, o)) {
+                if other_b.is_some_and(|o| mine.same_allocation(o)) {
                     shared_buckets += 1;
                 }
             }
@@ -2689,11 +2580,12 @@ pub struct StorageFootprint {
     pub trie_leaves: u64,
     /// Bytes of those leaves.
     pub trie_leaf_bytes: u64,
-    /// Adjacency buckets that are not shared.
+    /// Adjacency buckets that are not shared (a flat array, or a block list).
     pub buckets: u64,
-    /// Adjacency entries in those buckets.
+    /// Adjacency entries in the arrays of those buckets that are not shared (a chunked bucket
+    /// can share most of its blocks).
     pub bucket_entries: u64,
-    /// Bytes of those buckets.
+    /// Bytes of those buckets: arrays, block lists and blocks that are not shared.
     pub bucket_bytes: u64,
     /// Bytes of the attribute tries and edge-attribute buckets that are not shared (the
     /// attribute maps themselves are not counted).
@@ -2747,20 +2639,17 @@ impl Snapshot {
         f.trie_branch_bytes = branches * Nodes::branch_bytes();
         f.trie_leaves = leaves;
         f.trie_leaf_bytes = leaves * Nodes::leaf_bytes();
-        let empty = empty_bucket();
         theirs.nodes.diff_with(&mine.nodes, |_, old, new| {
-            let Some(Some(new)) = new else { return };
-            let old = old.and_then(Option::as_ref);
+            let Some(new) = new else { return };
             for (bucket, before) in [
                 (&new.out, old.map(|e| &e.out)),
                 (&new.inc, old.map(|e| &e.inc)),
             ] {
-                if Arc::ptr_eq(bucket, &empty) || before.is_some_and(|b| Arc::ptr_eq(bucket, b)) {
-                    continue;
+                if let Some((entries, bytes)) = bucket.unshared(before) {
+                    f.buckets += 1;
+                    f.bucket_entries += entries;
+                    f.bucket_bytes += bytes;
                 }
-                f.buckets += 1;
-                f.bucket_entries += bucket.len() as u64;
-                f.bucket_bytes += arc_slice_bytes::<Adj>(bucket.len());
             }
         });
         let (b, l) = mine.node_attrs.unshared_nodes(&theirs.node_attrs);
