@@ -86,6 +86,40 @@ impl Built {
         }
     }
 
+    /// The index's own work counters (deterministic for a given plan).
+    fn counters(&self) -> Value {
+        match self {
+            Built::Scc(x) => {
+                let s = x.stats();
+                json!({
+                    "ordered_insertions": s.ordered_insertions,
+                    "searched_insertions": s.searched_insertions,
+                    "merged_components": s.merged_components,
+                    "verified_removals": s.verified_removals,
+                    "tree_repairs": s.tree_repairs,
+                    "recomputed_components": s.recomputed_components,
+                })
+            }
+            Built::Triangles(x) => {
+                let s = x.stats();
+                json!({ "changed_triangles": s.changed_triangles, "changed_nodes": s.changed_nodes })
+            }
+            Built::Cores(x) => {
+                let s = x.stats();
+                json!({ "candidates": s.candidates, "promoted": s.promoted, "demoted": s.demoted })
+            }
+            Built::Flow(x) => {
+                let s = x.stats();
+                json!({
+                    "phases": s.phases,
+                    "augmenting_paths": s.augmenting_paths,
+                    "repaired_pairs": s.repaired_pairs,
+                    "reused_cut": s.reused_cut,
+                })
+            }
+        }
+    }
+
     fn answer(&self) -> Answer {
         match self {
             Built::Scc(x) => Answer::Scc(x.components()),
@@ -197,6 +231,7 @@ pub fn run(
             records.push(json!({
                 "b_ns": b_ns, "c_ns": c_ns, "mode": mode, "reason": reason,
                 "c_scanned_edges": scanned, "b_scanned_edges": fresh.info().2,
+                "c_counters": incremental.counters(),
                 "edits": sc.edits().count(), "edits_requested": sc.requested,
             }));
         }

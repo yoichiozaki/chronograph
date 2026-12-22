@@ -81,6 +81,24 @@ class GraphSizes(unittest.TestCase):
         self.assertIn("- cores/ring/insert: 1 of 3, 4-5 edits instead of 5", text)
 
 
+class Work(unittest.TestCase):
+    def test_rebuilds_and_the_work_ratio_are_counted_per_cohort(self) -> None:
+        doc = index_doc("scc", "ring", 30)
+        for c in doc["cohorts"]:
+            c["records"] = [dict(r, b_scanned_edges=4) for r in c["records"]]
+        doc["cohorts"][1]["records"][0]["mode"] = "rebuild"
+        rows = bench_indexes.summarize([doc])
+        insert, delete = sorted(rows, key=lambda r: r["cohort"] != "insert")
+        self.assertEqual((insert["work_ratio"], insert["rebuilds"], delete["rebuilds"]), (0.25, 0, 1))
+        text = bench_indexes.markdown(rows, manifest())
+        self.assertIn("| 100% | 0.2500 |", text)
+        self.assertIn("| 67% | 0.2500 |", text)
+        # Raw data recorded before the fresh build's work was: no ratio rather than a wrong one.
+        old = bench_indexes.summarize([index_doc("scc", "ring", 30)])
+        self.assertIsNone(old[0]["work_ratio"])
+        self.assertIn("| 100% | n/a |", bench_indexes.markdown(old, manifest()))
+
+
 class CompleteRuns(unittest.TestCase):
     """Speedups are reported only for runs whose every process succeeded and verified its results."""
 
