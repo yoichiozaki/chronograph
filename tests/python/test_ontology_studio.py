@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import sys
 import unittest
 from pathlib import Path
 from typing import Any
@@ -28,9 +29,13 @@ EQ = rdf.OWL + "equivalentClass"
 
 def generator() -> Any:
     """The data generator, loaded from the checkout's scripts directory."""
-    spec = importlib.util.spec_from_file_location("ontology_studio_data", ROOT / "scripts" / "ontology_studio_data.py")
+    name = "ontology_studio_data"
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_file_location(name, ROOT / "scripts" / "ontology_studio_data.py")
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module  # dataclasses look their module up while the file runs
     spec.loader.exec_module(module)
     return module
 
