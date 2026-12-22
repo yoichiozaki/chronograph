@@ -649,13 +649,13 @@ parallel edge keyed by its predicate and literal-valued annotations are edge att
 ```python
 from chronograph import rdf
 
-ontology = rdf.parse('<http://ex/flu> <http://ex/causedBy> <http://ex/virus> {| <http://ex/source> "ICD-11" |} .', "turtle")
-assert ontology.multigraph and len(ontology) == 2
-assert rdf.triples(ontology) == [rdf.Triple("http://ex/flu", "http://ex/causedBy", "http://ex/virus")]
-assert ontology.parallel_edge("http://ex/flu", "http://ex/virus", "http://ex/causedBy")[1] == {
+flu = rdf.parse('<http://ex/flu> <http://ex/causedBy> <http://ex/virus> {| <http://ex/source> "ICD-11" |} .', "turtle")
+assert flu.multigraph and len(flu) == 2
+assert rdf.triples(flu) == [rdf.Triple("http://ex/flu", "http://ex/causedBy", "http://ex/virus")]
+assert flu.parallel_edge("http://ex/flu", "http://ex/virus", "http://ex/causedBy")[1] == {
     "http://ex/source": "ICD-11"
 }
-assert rdf.parse(rdf.serialize(ontology, "nquads"), "nquads").content_digest() == ontology.content_digest()
+assert rdf.parse(rdf.serialize(flu, "nquads"), "nquads").content_digest() == flu.content_digest()
 ```
 
 | Member | Description |
@@ -729,9 +729,9 @@ supported language, the order of solutions and the update semantics.
 ```python
 from chronograph import sparql
 
-rows = sparql.query(ontology, "SELECT ?cause { <http://ex/flu> <http://ex/causedBy> ?cause }")
+rows = sparql.query(flu, "SELECT ?cause { <http://ex/flu> <http://ex/causedBy> ?cause }")
 assert list(rows) == [{"cause": "http://ex/virus"}]
-work = ontology.branch()
+work = flu.branch()
 assert sparql.update(work, "INSERT DATA { <http://ex/virus> a <http://ex/Pathogen> }").inserted == 1
 assert sparql.query(work.commit("typed"), "ASK { ?x a <http://ex/Pathogen> }") is True
 ```
