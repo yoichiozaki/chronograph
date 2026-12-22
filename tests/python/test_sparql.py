@@ -96,6 +96,11 @@ def _snapshot() -> cg.Snapshot:
     return rdf.parse(DATA, "turtle")
 
 
+def _solutions(result: sparql.QueryResult) -> sparql.Solutions:
+    assert isinstance(result, sparql.Solutions), result
+    return result
+
+
 class Queries(unittest.TestCase):
     def test_query_forms(self) -> None:
         s = _snapshot()
@@ -106,9 +111,9 @@ class Queries(unittest.TestCase):
         self.assertEqual(rows.variables, ("who", "age"))
         self.assertEqual(len(rows), 3)
         self.assertIsNone(rows.rows[0][1])
-        self.assertTrue(rows.rows[0][0].startswith("_:"))
+        self.assertTrue((rows.rows[0][0] or "").startswith("_:"))
         self.assertEqual(rows.rows[1:], ((EX + "bob", rdf.literal(25)), (EX + "carol", rdf.literal(41))))
-        self.assertEqual([rdf.value(a) for a in rows.column("age")[1:]], [25, 41])
+        self.assertEqual([rdf.value(a or "") for a in rows.column("age")[1:]], [25, 41])
         self.assertEqual(next(iter(rows)), {"who": rows.rows[0][0]})
         with self.assertRaises(KeyError):
             rows.column("nope")
@@ -149,13 +154,9 @@ class Queries(unittest.TestCase):
         self.assertEqual(list(sparql.query(s, q, {"who": EX + "bob"})), [{"who": EX + "bob", "n": rdf.literal(25)}])  # type: ignore[arg-type]
         self.assertEqual(sparql.query(s, q, {"n": 41}).rows, ((EX + "carol", rdf.literal(41)),))  # type: ignore[union-attr]
         # Parameters are RDF terms: the decimal 41.0 is not the integer 41 of the data.
-        self.assertEqual(len(sparql.query(s, q, {"n": decimal.Decimal("41.0")})), 0)  # type: ignore[arg-type]
-        self.assertEqual(
-            len(
-                sparql.query(s, f"SELECT ?who {{ ?who <{EX}age> ?a FILTER(?a = ?n) }}", {"n": decimal.Decimal("41.0")})
-            ),
-            1,
-        )  # type: ignore[arg-type]
+        self.assertEqual(len(_solutions(sparql.query(s, q, {"n": decimal.Decimal("41.0")}))), 0)
+        by_value = f"SELECT ?who {{ ?who <{EX}age> ?a FILTER(?a = ?n) }}"
+        self.assertEqual(len(_solutions(sparql.query(s, by_value, {"n": decimal.Decimal("41.0")}))), 1)
         # A parameter that the query does not mention is still part of every solution of SELECT *.
         star = sparql.query(s, f"SELECT * {{ <{EX}carol> <{EX}age> ?n }}", {"extra": True})
         assert isinstance(star, sparql.Solutions)
@@ -223,12 +224,13 @@ class Queries(unittest.TestCase):
             f"<{EX}a> <{EX}p> <{EX}b> .\n<{EX}a> <{EX}p> <{EX}c> <{EX}g1> .\n<{EX}b> <{EX}p> <{EX}c> <{EX}g2> .\n",
             "nquads",
         )
-        self.assertEqual(len(sparql.query(s, "SELECT * { ?s ?p ?o }")), 1)
+        self.assertEqual(len(_solutions(sparql.query(s, "SELECT * { ?s ?p ?o }"))), 1)
         named = sparql.query(s, "SELECT ?g ?s { GRAPH ?g { ?s ?p ?o } }")
         self.assertEqual(named.rows, ((EX + "g1", EX + "a"), (EX + "g2", EX + "b")))  # type: ignore[union-attr]
-        merged = sparql.query(s, f"SELECT ?s ?o FROM <{EX}g1> FROM <{EX}g2> {{ ?s ?p ?o }}")
+        merged = _solutions(sparql.query(s, f"SELECT ?s ?o FROM <{EX}g1> FROM <{EX}g2> {{ ?s ?p ?o }}"))
         self.assertEqual(len(merged), 2)
-        self.assertEqual(len(sparql.query(s, f"SELECT * FROM NAMED <{EX}g2> {{ GRAPH ?g {{ ?s ?p ?o }} }}")), 1)
+        named_g2 = f"SELECT * FROM NAMED <{EX}g2> {{ GRAPH ?g {{ ?s ?p ?o }} }}"
+        self.assertEqual(len(_solutions(sparql.query(s, named_g2))), 1)
 
     def test_annotations_are_queried_as_reifier_triples(self) -> None:
         s = rdf.parse(f"PREFIX : <{EX}>\n:a :p :b {{| :source :survey ; :confidence 0.5 |}} .\n", "turtle")
@@ -275,7 +277,7 @@ class Queries(unittest.TestCase):
             sparql.query(s, "SELECT * { SERVICE <http://example.org/sparql> { ?s ?p ?o } }")
         with self.assertRaises(cg.LimitExceededError):
             sparql.query(s, "SELECT * { ?a ?p ?b . ?c ?q ?d }", max_solutions=20)
-        self.assertEqual(len(sparql.query(s, "SELECT * { ?a ?p ?b }", max_solutions=20)), 9)
+        self.assertEqual(len(_solutions(sparql.query(s, "SELECT * { ?a ?p ?b }", max_solutions=20))), 9)
         with self.assertRaises(cg.GraphKindError):
             sparql.query(cg.Graph(directed=True).commit(), "SELECT * { ?s ?p ?o }")
         with self.assertRaises(cg.GraphKindError):
@@ -292,10 +294,13 @@ class Queries(unittest.TestCase):
         found = sparql.query(s, names, {"pattern": rdf.literal("^[ab]"), "flags": rdf.literal("i")})
         self.assertEqual([rdf.value(n or "") for n in found.column("n")], ["Bob", "Alice"])  # type: ignore[union-attr]
         # XML Schema syntax: \p{Lu} is an upper-case letter.
-        upper = sparql.query(s, f'SELECT ?n {{ ?s <{EX}name> ?n FILTER(REGEX(?n, "^\\\\p{{Lu}}[a-z]{{2}}$")) }}')
+        upper = _solutions(
+            sparql.query(s, f'SELECT ?n {{ ?s <{EX}name> ?n FILTER(REGEX(?n, "^\\\\p{{Lu}}[a-z]{{2}}$")) }}')
+        )
         self.assertEqual(len(upper), 2)
         # An invalid pattern is an expression error: the filter rejects every solution.
-        self.assertEqual(len(sparql.query(s, f'SELECT ?n {{ ?s <{EX}name> ?n FILTER(REGEX(?n, "(")) }}')), 0)
+        invalid = f'SELECT ?n {{ ?s <{EX}name> ?n FILTER(REGEX(?n, "(")) }}'
+        self.assertEqual(len(_solutions(sparql.query(s, invalid))), 0)
         swapped = sparql.query(s, f'SELECT (REPLACE(?n, "^(.)(.*)$", "$2$1") AS ?r) {{ <{EX}alice> <{EX}name> ?n }}')
         self.assertEqual(swapped.value(), rdf.literal("liceA", language="en"))  # type: ignore[union-attr]
         # fn:replace refuses a pattern that matches the empty string: BIND leaves ?r unbound.
@@ -674,7 +679,10 @@ def gen_operation(rng: random.Random) -> str:
 def gen_management(rng: random.Random) -> str:
     """One graph management operation on graphs that exist (the default graph, ``g1``, ``g2``)."""
     g = rng.choice([f"GRAPH <{EX}g1>", f"GRAPH <{EX}g2>", "DEFAULT", "NAMED", "ALL"])
-    ref = lambda: rng.choice([f"<{EX}g1>", f"<{EX}g2>", "DEFAULT"])  # noqa: E731
+
+    def ref() -> str:
+        return rng.choice([f"<{EX}g1>", f"<{EX}g2>", "DEFAULT"])
+
     return rng.choice(
         [
             f"CLEAR {g}",
@@ -722,7 +730,7 @@ def _rdflib_term(node_id: str | None) -> Any:
         return rdflib.Literal(t.value, lang=t.language)
     if t.datatype == XSD + "string":
         return rdflib.Literal(t.value)
-    return rdflib.Literal(t.value, datatype=rdflib.URIRef(t.datatype))
+    return rdflib.Literal(t.value, datatype=rdflib.URIRef(str(t.datatype)))
 
 
 def same_rows(ours: list[tuple[Any, ...]], theirs: list[tuple[Any, ...]]) -> bool:
@@ -780,6 +788,10 @@ class AgainstRdflib(unittest.TestCase):
     QUERIES = 700
     UPDATES = 250
     JOIN = "chronograph-multiset-join"
+    normalize: bool
+    log_level: int
+    union: bool
+    load_graphs: bool
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -970,11 +982,11 @@ class AgainstRdflib(unittest.TestCase):
                 ds = self._dataset(before)
                 ds.update(text)
                 theirs = list(ds.quads((None, None, None, None)))
-                got = (
+                counts = (
                     (len(mine), len({x for q in mine for x in (q.subject, q.object) if x.startswith("_:")})),
                     (len(theirs), len({x for q in theirs for x in (q[0], q[2]) if isinstance(x, rdflib.BNode)})),
                 )
-                self.assertEqual(got, expected, text)
+                self.assertEqual(counts, expected, text)
         finally:
             rdflib.plugins.sparql.CUSTOM_EVALS[self.JOIN] = _multiset_join
 
