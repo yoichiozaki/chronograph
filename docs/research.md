@@ -60,6 +60,29 @@ Earlier releases listed these as non-goals; they were scope decisions, not impos
 | Browser and JavaScript use | A dependency-free [WebAssembly build](wasm.md) and the Playground on the documentation site |
 | Dynamic dominators [29] (deferred in 0.3) | The `dominators` index keeps a dominator tree current: the paper's depth-based search for insertions, Lengauer–Tarjan on the newly reachable part for arcs into unreachable nodes, recomputation of the dominated subtrees for removals, and skew-binary jump pointers instead of a renumbered tree, so that updates copy only the moved subtrees ([decision 62](decisions.md)) |
 
+## Adopted in 0.5
+
+The 0.5 roadmap ([#258](https://github.com/yoichiozaki/chronograph/issues/258)) extended the
+survey to knowledge-graph standards, incremental rule and query evaluation and exact
+optimization. Every item below meets the selection criteria above. Each update equals a fresh
+computation, is maintained in persistent structures with a recorded rebuild reason, and is
+deterministic. No item adds a dependency to the core.
+
+| Feature | Research basis | How it is used here | Evidence |
+|---|---|---|---|
+| RDF 1.2 interchange and canonicalization ([RDF](rdf.md)) | RDF 1.2 [48]; RDFC-1.0 [49] | Every term is a node and every triple a parallel edge keyed by its predicate, so ontology releases diff, merge and branch like any graph. Blank-node labels come from RDFC-1.0 hashes, so re-imports change only what changed, and a work limit stops "poison" graphs ([decision 64](decisions.md)) | 1,233 W3C syntax, evaluation and canonicalization tests; rdflib isomorphism; round-trip property tests; 10 mutation controls |
+| Incremental Datalog ([Datalog](datalog.md)) | Counting and DRed [51]; the maintenance algorithms of Motik et al. [50] | Counting for non-recursive relations, reading jointly changed literals "new before, old after". Delete-and-rederive in derivation-rank order for recursive strata, so cyclic support cannot keep facts alive. Aggregate groups are recomputed only where inputs changed. State lives in persistent B+ trees shared by versions ([decision 65](decisions.md)) | Random stratified programs on random histories against fresh evaluation and a naive fixpoint; explanations checked step by step; 9 mutation controls |
+| Cypher updates and the full read pipeline ([query language](query.md#changing-a-workspace)) | The revised update semantics of Green et al. [52]; GQL [46] | Atomic `SET` and `DELETE`, row-by-row `MERGE`, and one operator pipeline over a graph view shared by `query` and `execute` ([decision 66](decisions.md)) | openCypher TCK subset (540 of 637 scenarios pass; 97 are excluded with reasons, and the runner fails on any change); a reference interpreter on map models; 5 mutation controls |
+| Standing queries ([standing queries](standing-queries.md)) | Delta Generic Join of Graphflow [53]; DBSP [27] | One delta query per pattern step and changed element, with earlier steps bound to unchanged elements so every match is found once. Results stay in persistent B+ trees in fresh-evaluation order ([decision 71](decisions.md)) | Random queries on random branching histories against fresh `query`, row for row; change feeds against multiset differences; 11 mutation controls |
+| RDFS and OWL 2 RL reasoning, alignment, repair ([ontologies](ontology.md)) | OWL 2 RL/RDF rules [57]; LogMap [58], similarity flooding [59] and ISUB [60] for matching; alignment coherence [61] and implicit hitting sets [62] for repair | Rule sets are Datalog programs (incremental and explainable by construction). Class-level reasoning uses a fresh instance per class. Exact repair finds minimum-weight hitting sets of the conflicts, and falls back to greedy repair with a reason past a bound ([decision 68](decisions.md)) | owlrl as oracle on 300 generated ontologies; F1 on seeded ontology pairs; exhaustive repair checks on small alignments; 10 mutation controls |
+| SHACL Core ([SHACL](shacl.md)) | SHACL [63] | A backward dependency search over the target version selects the (shape, focus node) pairs to validate again. `sh:pattern` and SPARQL `REGEX` share a linear-time XPath regular-expression engine ([decision 69](decisions.md)) | 98 of 98 W3C Core tests; pyshacl as oracle (2,553 results on 60 random graphs); incremental against fresh validation; 9 mutation controls |
+| SPARQL 1.1 queries and updates ([SPARQL](sparql.md)) | SPARQL 1.1 [64]; the semantics of Pérez et al. [65] | The SPARQL algebra is evaluated directly over the RDF mapping, the order of solutions depends only on the content, and updates are atomic ([decision 70](decisions.md)) | 520 of 524 W3C tests (the 4 CSV-results tests are excluded); rdflib as oracle on 700 generated queries and 250 updates |
+| Exact linear programming and multicommodity flows ([linear programs](linear-programming.md)) | Exact LP in the manner of QSopt_ex [54]; Bland's rule [56]; column generation [55] | A floating-point simplex proposes a basis, which is solved again in rational arithmetic and certified (values, duals, Farkas multipliers or rays) before any answer is returned. Multicommodity flows use path-based column generation with exact pricing ([decision 67](decisions.md)) | SciPy's HiGHS and vertex enumeration as oracles; Beale's cycling example; single-commodity results equal `max_flow`; 5 mutation controls |
+
+Considered and left out of 0.5:
+- **OWL 2 DL reasoning (tableau).** It is exponential in the worst case and has no incremental maintenance with the exactness guarantee; the OWL 2 RL profile is what the Datalog engine maintains exactly.
+- **Matchers based on learned language models.** Their output depends on a model rather than on the content alone, which breaks criterion 3; the lexical and structural matchers are deterministic, and their quality is measured.
+
 ## Rejected for this library
 
 | Idea | Reason |
@@ -234,3 +257,33 @@ objects (Z-sets with negation and composition), which motivated the change-set a
 46. ISO/IEC 39075:2024, Information technology — Database languages — GQL.
 47. ISO/IEC 9075-16:2023, Information technology — Database languages SQL — Part 16: Property
     Graph Queries (SQL/PGQ).
+48. W3C RDF & SPARQL Working Group. RDF 1.2 Concepts and Abstract Data Model; RDF 1.2 N-Triples,
+    N-Quads, Turtle and TriG. W3C, 2024–2026.
+49. W3C. RDF Dataset Canonicalization (RDFC-1.0). W3C Recommendation, 21 May 2024.
+50. B. Motik, Y. Nenov, R. Piro, I. Horrocks. Maintenance of Datalog materialisations revisited.
+    Artificial Intelligence 269, 2019.
+51. A. Gupta, I. S. Mumick, V. S. Subrahmanian. Maintaining views incrementally. SIGMOD 1993.
+52. A. Green, P. Guagliardo, L. Libkin, T. Lindaaker, V. Marsault, S. Plantikow, M. Schuster,
+    P. Selmer, H. Voigt. Updating graph databases with Cypher. PVLDB 12(12), 2019.
+53. C. Kankanamge, S. Sahu, A. Mhedhbi, J. Chen, S. Salihoglu. Graphflow: an active graph
+    database. SIGMOD 2017.
+54. D. L. Applegate, W. Cook, S. Dash, D. G. Espinoza. Exact solutions to linear programming
+    problems. Operations Research Letters 35(6), 2007.
+55. L. R. Ford, D. R. Fulkerson. A suggested computation for maximal multi-commodity network
+    flows. Management Science 5(1), 1958.
+56. R. G. Bland. New finite pivoting rules for the simplex method. Mathematics of Operations
+    Research 2(2), 1977.
+57. W3C. OWL 2 Web Ontology Language Profiles (Second Edition). W3C Recommendation, 2012.
+58. E. Jiménez-Ruiz, B. Cuenca Grau. LogMap: logic-based and scalable ontology matching. ISWC 2011.
+59. S. Melnik, H. Garcia-Molina, E. Rahm. Similarity flooding: a versatile graph matching
+    algorithm and its application to schema matching. ICDE 2002.
+60. G. Stoilos, G. Stamou, S. Kollias. A string metric for ontology alignment. ISWC 2005.
+61. C. Meilicke. Alignment incoherence in ontology matching. PhD thesis, University of Mannheim,
+    2011.
+62. E. Moreno-Centeno, R. M. Karp. The implicit hitting set approach to solve combinatorial
+    optimization problems with an application to multigenome alignment. Operations Research
+    61(2), 2013.
+63. W3C. Shapes Constraint Language (SHACL). W3C Recommendation, 20 July 2017.
+64. W3C. SPARQL 1.1 Query Language; SPARQL 1.1 Update. W3C Recommendations, 2013.
+65. J. Pérez, M. Arenas, C. Gutierrez. Semantics and complexity of SPARQL. ACM Transactions on
+    Database Systems 34(3), 2009.
