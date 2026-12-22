@@ -498,8 +498,8 @@ MUTATIONS = [
     Mutation(
         "Datalog ignores changes of negated relations",
         DATALOG,
-        "                    if was != is {\n                        out.push((key, if is { 1 } else { -1 }));",
-        "                    if false && was != is {\n                        out.push((key, if is { 1 } else { -1 }));",
+        "                    if was != is {",
+        "                    if false && was != is {",
         "datalog_negation_follows_the_negated_relation",
     ),
     Mutation(

@@ -177,8 +177,7 @@ class DatalogTest(unittest.TestCase):
         s = g.commit("")
         d = cg.datalog(
             s,
-            "w(X, W, V) :- edge(X, _, W), V = W + 1.\n"
-            "t(X, T) :- attr(X, \"tags\", T).\nf(X, F) :- attr(X, \"flag\", F).",
+            'w(X, W, V) :- edge(X, _, W), V = W + 1.\nt(X, T) :- attr(X, "tags", T).\nf(X, F) :- attr(X, "flag", F).',
         )
         self.assertEqual(d.relation("w"), [("a", 2**64 - 1, 2**64)])
         self.assertEqual(d.relation("t"), [("a", ["x", 1.5, None])])
@@ -278,10 +277,7 @@ class DatalogTest(unittest.TestCase):
         g.add_parallel_edge("ex:Cat", "ex:Animal", key=rdfs + "subClassOf")
         g.add_parallel_edge("ex:tom", "ex:Cat", key=rdf + "type")
         s = g.commit("")
-        program = (
-            "t(S, P, O) :- triple(S, P, O).\n"
-            "t(X, rdf:type, D) :- t(X, rdf:type, C), t(C, rdfs:subClassOf, D)."
-        )
+        program = "t(S, P, O) :- triple(S, P, O).\nt(X, rdf:type, D) :- t(X, rdf:type, C), t(C, rdfs:subClassOf, D)."
         d = cg.datalog(s, program)
         self.assertTrue(d.contains("t", ("ex:tom", rdf + "type", "ex:Animal")))
         steps = d.explain("t", ("ex:tom", rdf + "type", "ex:Animal"))
