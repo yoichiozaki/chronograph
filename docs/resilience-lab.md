@@ -297,18 +297,19 @@ the other way.
   instead of 79.
 
 **Engine.** 7,200 event evaluations, 4,982 recovery chain steps, 4,474 derived project states
-(177,516 checkpoints screened out), 31,956 snapshots and 154 merges in 43 s for the whole
-pipeline. Per evaluation, the median incremental update took 1.0 ms. Every tenth evaluation of the
-two full assessments, 400 in all, was recomputed from scratch and matched; 40 of them had reused an
-outcome from the digest cache, and on the other 360 the update took 1.30 ms incrementally against
-3.73 ms from scratch (2.9×). Maximum flow dominates (1.20 ms against 3.15 ms); shortest paths were
-5.5× faster and the KPI update from `Paths.diff` 7.5× faster than a full scan. The derived fragment
-count took a median 2 µs per evaluation (13,722 cut-off nodes labelled in all), where a fresh
-connectivity index took 32 µs; the connectivity index itself now only follows the main line, the
-plans and the replayed events. Along the recovery chains and onto derived project states the flow
-index updated incrementally 9,454 times and rebuilt twice; 386 derived states were rebuilt from
-scratch and matched. These timings are from one machine and one run; they are illustrations, not
-benchmarks ([performance](performance.md) has the controlled measurements).
+(177,516 checkpoints screened out), 32,082 snapshots and 154 merges in 42 s for the whole
+pipeline. Per evaluation, the median incremental update took 0.97 ms. Every tenth evaluation of
+the two full assessments, 400 in all, was recomputed from scratch and matched; 40 of them had
+reused an outcome from the digest cache, and on the other 360 the update took 1.11 ms
+incrementally against 3.39 ms from scratch (3.1×). Maximum flow dominates (1.05 ms against
+2.87 ms); shortest paths were 6.2× faster and the KPI update from `Paths.diff` 9.2× faster than a
+full scan. The derived fragment count took a median 2 µs per evaluation (13,722 cut-off nodes
+labelled in all), where a fresh connectivity index took 26 µs; the connectivity index itself now
+only follows the main line, the plans and the replayed events. Along the recovery chains and onto
+derived project states the flow index updated incrementally 9,454 times and rebuilt twice; 449
+derived states were rebuilt from scratch and matched. These timings are from one machine and one
+run; they are illustrations, not benchmarks ([performance](performance.md) has the controlled
+measurements).
 
 ## Run it
 
