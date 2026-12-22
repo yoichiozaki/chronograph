@@ -4,10 +4,16 @@
 //! and the paths of the shapes it refers to: the access automaton of the compiled shapes has a
 //! state for every position of these paths, and at a node in a state the evaluation reads the
 //! triples of the transitions leaving the state plus the [`Reads`] of the state. A changed
-//! triple can therefore change a result only if some focus node reaches the triple's subject
-//! (or object, for inverse steps) in a state that reads it, in the version before or after the
-//! change. Searching backwards from these seeds through the reversed automaton, on each version,
-//! finds every such focus node.
+//! triple can therefore change a result only if the focus node's walk reaches the triple's
+//! subject (or object, for an inverse step) in a state that reads it, in the version before or
+//! after the change. Take such a walk and the first changed triple on it: the walk up to that
+//! triple uses unchanged triples only, so it exists in both versions, and that triple is read
+//! where the walk reaches it. Every changed triple is a seed at the (node, state) pairs that read
+//! it, so a backward search from the seeds through the reversed automaton on the target version
+//! alone finds every affected focus node. (Membership in targets and the class hierarchy are
+//! handled separately.)
+//!
+//! [`Reads`]: super::shapes::Reads
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;

@@ -686,7 +686,10 @@ impl Validator {
             )
         };
         // Candidates: focus nodes whose membership in a target may change, and those whose
-        // validation reads a changed triple in either version.
+        // validation reads a changed triple in either version. Searching the target version
+        // finds the latter: the first changed triple on a focus node's walk to a changed
+        // triple in the old version is itself a seed that the node reaches over unchanged
+        // triples (see `deps`).
         let mut found = deps::Found::default();
         let mut seeds = Vec::new();
         for ch in &changes {
@@ -702,14 +705,12 @@ impl Validator {
             }
         }
         let mut search = 0;
-        for data in [&old.data, &new.data] {
-            let limit = budget.saturating_sub(old.work + new.work);
-            if !deps::search(ix, data, &seeds, &mut found, &mut search, limit) {
-                stats.work = search + old.work + new.work;
-                stats.search_steps = found.steps;
-                let reason = over_budget();
-                return self.rebuild(target, stats, reason);
-            }
+        let limit = budget.saturating_sub(old.work + new.work);
+        if !deps::search(ix, &new.data, &seeds, &mut found, &mut search, limit) {
+            stats.work = search + old.work + new.work;
+            stats.search_steps = found.steps;
+            let reason = over_budget();
+            return self.rebuild(target, stats, reason);
         }
         stats.search_steps = found.steps;
         stats.affected_focus_nodes = found.pairs.len() as u64;
