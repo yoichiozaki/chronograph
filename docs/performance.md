@@ -2484,6 +2484,92 @@ units:
   arcs rewrote much of it; every other node stays shared with the base version, and sibling
   branches never copy each other's nodes.
 
+## Ontology reasoning, alignment and repair (0.5)
+
+The `ontology_bench` example measures the [ontology toolkit](ontology.md) on generated
+ontologies (`cargo run --release --locked -p chronograph-core --example ontology_bench`; raw
+output in `build/ontology-bench.txt`, and `build/ontology-bench-quick.txt` for `-- --quick`).
+Windows 11, Intel Core i7-12700K, release build, 2026-12-23; other builds were running on the
+machine, so the times are indicative.
+
+**Reasoning.** A random ontology of 2,000 named classes (each under a random earlier class), a
+disjointness axiom for every tenth class, 200 object properties with domains and ranges, and
+10,000 individuals with one type and one link each: 24,798 asserted triples. For batches of 1,
+10 and 100 random edits (insertions of type assertions and subclass links, half each, or
+deletions of asserted ones), each on 5 sibling branches of the base version, the example times
+`Reasoner::at` from the base reasoner (dynamic policy) and a fresh `Reasoner::build_with` on the
+same target, and checks outside the timed sections that both give the same triples,
+unsatisfiable classes and inconsistencies. Medians over the 5 scenarios; the ratio is the fresh
+time divided by the update time; *changed* is the number of entailed triples gained or lost;
+*work* is the update's work units, including the rebuild when it fell back to one.
+
+RDFS: a fresh reasoner took 811.1 ms (median of 3) for 251,574 triples (226,776 inferred) and
+2,187,406 work units; `materialize` took 794.5 ms.
+
+| Batch | Fresh ms | Update ms | Ratio | Incremental | Changed | Work |
+|---|---:|---:|---:|---:|---:|---:|
+| insert 1 | 776.9 | 0.103 | 7,565× | 5/5 | 4 | 43 |
+| insert 10 | 781.3 | 5.486 | 142× | 5/5 | 1,210 | 11,088 |
+| insert 100 | 937.1 | 66.354 | 14.1× | 5/5 | 13,618 | 169,399 |
+| delete 1 | 806.2 | 0.614 | 1,314× | 5/5 | 8 | 3,019 |
+| delete 10 | 821.7 | 17.713 | 46.4× | 5/5 | 153 | 123,692 |
+| delete 100 | 791.2 | 986.4 | 0.8× | 0/5 | 7,489 | 3,157,149 |
+
+OWL 2 RL: a fresh reasoner took 2,229.9 ms for 273,192 triples (248,394 inferred), 298
+unsatisfiable classes and 5,322 inconsistencies (random disjointness axioms against a random
+taxonomy and random types) and 4,382,244 work units; `materialize` took 905.2 ms.
+
+| Batch | Fresh ms | Update ms | Ratio | Incremental | Changed | Work |
+|---|---:|---:|---:|---:|---:|---:|
+| insert 1 | 2,256.5 | 0.240 | 9,410× | 5/5 | 4 | 68 |
+| insert 10 | 2,443.9 | 18.856 | 130× | 5/5 | 1,232 | 20,654 |
+| insert 100 | 2,566.7 | 207.230 | 12.4× | 5/5 | 13,863 | 282,502 |
+| delete 1 | 2,434.8 | 2.034 | 1,197× | 5/5 | 8 | 6,784 |
+| delete 10 | 2,241.3 | 30.334 | 73.9× | 5/5 | 153 | 196,107 |
+| delete 100 | 2,152.2 | 2,507.5 | 0.9× | 0/5 | 7,653 | 6,388,042 |
+
+- Single edits are three to four orders of magnitude cheaper than a fresh reasoner, deletions
+  included. Inserted subclass links change the most: a link under a class high in the
+  taxonomy types every individual below it again, hence 1,210 changed triples for 10 edits.
+- The adverse case is 100 deletions, which removes subclass links that hold up much of the
+  closure: the updates stop when their work reaches the budget (half the work of the base's
+  evaluation, as for [Datalog](#incremental-datalog-05)) and rebuild, at 0.8–0.9 times the
+  speed of a fresh reasoner.
+
+**Alignment.** `generate_pair` pairs of 60 classes for the 20 seeds 100–119 (the matchers were
+tuned on seeds 0–4), at four levels of label noise with the other options at their defaults,
+aligned with and without the structural matchers. Means of precision, recall and F1 against the
+reference alignment, mean numbers of correspondences found and in the reference, and the median
+time of `align`:
+
+| Label noise | Matchers | Precision | Recall | F1 | Found | Reference | ms |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 0.0 | lexical | 0.972 | 0.988 | 0.980 | 62 | 61 | 1.81 |
+| 0.0 | lexical + structural | 1.000 | 1.000 | 1.000 | 61 | 61 | 2.37 |
+| 0.2 | lexical | 0.945 | 0.917 | 0.930 | 59 | 61 | 1.72 |
+| 0.2 | lexical + structural | 0.989 | 0.925 | 0.956 | 57 | 61 | 2.17 |
+| 0.4 | lexical | 0.902 | 0.818 | 0.858 | 55 | 61 | 1.75 |
+| 0.4 | lexical + structural | 0.978 | 0.812 | 0.887 | 50 | 61 | 2.17 |
+| 0.6 | lexical | 0.847 | 0.740 | 0.789 | 53 | 61 | 1.61 |
+| 0.6 | lexical + structural | 0.957 | 0.735 | 0.831 | 47 | 61 | 1.99 |
+
+Larger pairs (seed 100, label noise 0.3): 250 classes per ontology (495 in both) aligned in
+14.0 ms with F1 0.924, and 1,000 (1,989 in both) in 81.6 ms with F1 0.918.
+
+**Repair.** The same 60-class pairs at label noise 0.4: the alignment found plus three wrong
+correspondences between random classes (confidence 0.6–0.9), repaired greedily and exactly. In
+all, the 20 alignments made 127 classes unsatisfiable through 60 conflicts (a median of 0 per
+pair). The exact repair removed 10 correspondences (confidence 8.375) and the greedy one 28
+(25.683): the exact repair lost less on 3 pairs and the same on 17. By the reference, all 10
+correspondences the exact repair removed were wrong: 6 of the 60 added ones, and 4 that the
+matchers found with confidence 1 between classes whose perturbed labels had become equal. The
+greedy repair kept those 4 (confidence 1 comes first) and removed 21 right correspondences
+that contradict them, on 3 pairs (`build/ontology-bench-repairs.txt`, from `-- --repairs`, which
+prints every pair's removals). The exact repair raised the mean precision from 0.924 to 0.932
+(F1 0.864 to 0.867): wrong correspondences that make no class unsatisfiable stay. Median times:
+35.0 ms greedy, 43.3 ms exact. The example checks that no class the ontologies leave
+satisfiable is unsatisfiable after either repair.
+
 ## Query engine (0.5)
 
 The query engine was rebuilt for [statements that change a workspace](query.md#changing-a-workspace)
@@ -2673,6 +2759,8 @@ python scripts/bench_library.py --report build/bench/my-library
 cargo test --release --locked -p chronograph-core --test remote -- --ignored --nocapture
 # Incremental Datalog: fresh evaluation vs at() on transitive closure and same generation:
 cargo run --release --locked -p chronograph-core --example datalog_updates           # add -- --quick for the small graphs
+# Ontologies: reasoning updates, alignment quality and repairs on generated ontologies:
+cargo run --release --locked -p chronograph-core --example ontology_bench            # add -- --quick for the small sizes
 # RDF interchange: 1,090,000 generated triples through the N-Triples and Turtle parsers and writers:
 target/release/chronograph-bench rdf --entities 200000 --rep 3 --out build/rdf-bench.json
 ```
