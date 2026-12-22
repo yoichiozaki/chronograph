@@ -1972,7 +1972,7 @@ fn index_moves_are_checked() {
 #[test]
 fn explanations_stay_well_founded_after_rederivation() {
     // A cycle a -> b -> c -> a plus a chain into it: after removing and re-adding edges,
-    // DRed rederives facts with new ranks; every explanation still bottoms out in edges.
+    // facts are rederived with new ranks; every explanation still bottoms out in edges.
     let mut g = Graph::directed();
     g.add_nodes(["a", "b", "c", "s"]).unwrap();
     g.add_edges([("a", "b", 1), ("b", "c", 1), ("c", "a", 1), ("s", "a", 1)])
@@ -2020,8 +2020,9 @@ fn work_counters_are_exact_on_a_tiny_graph() {
         (s.mode, s.version_steps, s.inserted_facts, s.copied_blocks),
         (UpdateMode::Build, 0, 3, 0)
     );
-    // Removing a -> c: tc(a, c) loses one of its two derivations. DRed overdeletes it (the only
-    // tc fact derived through edge(a, c)) and rederives it through b.
+    // Removing a -> c: tc(a, c) loses one of its two derivations; the other one, through
+    // tc(a, b), has a premise of the same rank (both come from the first round), so tc(a, c) is
+    // deleted, then rederived through b.
     g.remove_edge("a", "c").unwrap();
     let d2 = d1.at(&g.commit("")).unwrap();
     let s = d2.stats();
@@ -2051,4 +2052,55 @@ fn work_counters_are_exact_on_a_tiny_graph() {
         (1, 3, 0, 0)
     );
     assert_eq!(s.iterations, 1);
+}
+
+#[test]
+fn deletion_keeps_facts_derived_from_lower_ranks() {
+    // a -> b -> c -> d and a -> c. Removing b -> c: tc(a, c) keeps its first-round derivation
+    // from edge(a, c), so it and tc(a, d) stay; only tc(b, c) and tc(b, d) are deleted, and
+    // nothing has to be rederived.
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b", "c", "d"]).unwrap();
+    g.add_edges([("a", "b", 1), ("b", "c", 1), ("c", "d", 1), ("a", "c", 1)])
+        .unwrap();
+    let d1 = dynamic(&g.commit(""), TC);
+    g.remove_edge("b", "c").unwrap();
+    let v2 = g.commit("");
+    let d2 = d1.at(&v2).unwrap();
+    let s = d2.stats();
+    assert_eq!(s.mode, UpdateMode::Incremental);
+    assert_eq!(
+        (
+            s.overdeleted_facts,
+            s.rederived_facts,
+            s.deleted_facts,
+            s.inserted_facts
+        ),
+        (2, 0, 2, 0)
+    );
+    assert_eq!(pairs(&d2, "tc"), pairs(&dynamic(&v2, TC), "tc"));
+    assert_eq!(pairs(&d2, "tc"), library_closure(&v2));
+}
+
+#[test]
+fn deletion_drops_facts_that_only_support_each_other() {
+    // s -> x, s -> y and the cycle x <-> y: tc(s, x) and tc(s, y) both come from the first
+    // round and also derive each other through the cycle. Without the arcs out of s, neither
+    // has a derivation left from a lower rank, so both go although each still "derives" the
+    // other.
+    let mut g = Graph::directed();
+    g.add_nodes(["s", "x", "y"]).unwrap();
+    g.add_edges([("s", "x", 1), ("s", "y", 1), ("x", "y", 1), ("y", "x", 1)])
+        .unwrap();
+    let d1 = dynamic(&g.commit(""), TC);
+    g.remove_edge("s", "x").unwrap();
+    g.remove_edge("s", "y").unwrap();
+    let v2 = g.commit("");
+    let d2 = d1.at(&v2).unwrap();
+    assert_eq!(d2.mode(), UpdateMode::Incremental);
+    assert_eq!(pairs(&d2, "tc"), library_closure(&v2));
+    assert_eq!(
+        (d2.stats().overdeleted_facts, d2.stats().deleted_facts),
+        (2, 2)
+    );
 }

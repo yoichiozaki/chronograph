@@ -841,11 +841,14 @@ impl Compiler {
                 steps.push(self.filter_step(i, &lits[i], bound));
                 continue;
             }
-            let mut best: Option<(usize, (bool, usize))> = None;
+            let mut best: Option<(usize, (bool, usize, bool))> = None;
             for (k, &i) in todo.iter().enumerate() {
-                if let Lit::Pos { args, .. } = &lits[i] {
+                if let Lit::Pos { rel, args } = &lits[i] {
                     let n = args.iter().filter(|a| is_bound(a, bound)).count();
-                    let score = (n == args.len(), n);
+                    // Ties go to snapshot relations, usually smaller than derived ones (a
+                    // node's arcs rather than everything it reaches).
+                    let snapshot = matches!(self.rels[*rel].kind, RelKind::Snapshot(_));
+                    let score = (n == args.len(), n, snapshot);
                     if best.is_none_or(|(_, s)| score > s) {
                         best = Some((k, score));
                     }

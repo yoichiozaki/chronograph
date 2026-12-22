@@ -4,7 +4,7 @@
 //! A program is a list of facts and rules over the relations of a snapshot (below) and the
 //! relations it defines itself. [`Datalog`] materializes every relation the program defines,
 //! and [`Datalog::at`] moves the materialization to a descendant version: counting maintains
-//! non-recursive relations, delete-and-rederive (DRed) the recursive ones, and aggregates
+//! non-recursive relations, delete-and-rederive with ranks the recursive ones, and aggregates
 //! recompute the groups whose inputs changed. The result always equals a fresh evaluation on
 //! the target version.
 //!
@@ -171,9 +171,10 @@ pub struct DatalogStats {
     pub inserted_facts: u64,
     /// Derived facts removed.
     pub deleted_facts: u64,
-    /// Facts of recursive relations deleted by DRed's overdeletion (many come back).
+    /// Facts of recursive relations deleted because they lost a derivation and had none left
+    /// from facts of lower ranks (some come back through rederivation).
     pub overdeleted_facts: u64,
-    /// Overdeleted facts that still had a derivation.
+    /// Overdeleted facts that still had a derivation, put back by rederivation.
     pub rederived_facts: u64,
     /// Rule instances (matches of a rule body) enumerated.
     pub derivations: u64,
@@ -262,7 +263,7 @@ struct Inner {
     options: DatalogOptions,
     store: Store,
     stats: DatalogStats,
-    /// Work of the last full evaluation in this index's history: the update budget.
+    /// Work of the last full evaluation in this index's history (the update budget is half of it).
     fresh_work: u64,
 }
 
@@ -283,7 +284,7 @@ impl fmt::Debug for Datalog {
     }
 }
 
-/// Updates rebuild once their work exceeds the work of the last full evaluation, or this much.
+/// Updates rebuild once their work exceeds half the work of the last full evaluation, or this much.
 const MIN_BUDGET: u64 = 4096;
 
 fn used(prog: &Program) -> Used {
@@ -365,10 +366,11 @@ impl Datalog {
     ///   reads (a removed node or edge, a changed weight or attribute); otherwise a rebuild
     ///   with the reason. Changes to relations the program does not read are irrelevant.
     /// * `Dynamic`: every change is incremental (net changes between the two versions):
-    ///   counting for non-recursive relations, DRed for recursive ones, recomputed groups for
-    ///   aggregates, with negation and aggregates read in the previous and target versions.
+    ///   counting for non-recursive relations, delete-and-rederive with ranks for recursive
+    ///   ones, recomputed groups for aggregates, with negation and aggregates read in the
+    ///   previous and target versions.
     ///
-    /// An update whose work exceeds the work of the last full evaluation in this index's
+    /// An update whose work exceeds half the work of the last full evaluation in this index's
     /// history (at least 4096 units) or `max_work` stops and rebuilds with the reason.
     pub fn at(&self, target: &Snapshot) -> Result<Self> {
         let inner = &self.inner;
@@ -405,7 +407,7 @@ impl Datalog {
             }
         }
         let (deleted, inserted) = edb::changes(me, target, &path, used);
-        let budget = inner.fresh_work.max(MIN_BUDGET);
+        let budget = (inner.fresh_work / 2).max(MIN_BUDGET);
         let mut c = Counters::default();
         let mut env = Env {
             prog,
@@ -435,7 +437,7 @@ impl Datalog {
                 stats.add(&c);
                 let reason = if budget <= inner.options.max_work {
                     format!(
-                        "the update's work exceeded its budget of {budget} units (the work of \
+                        "the update's work exceeded its budget of {budget} units (half the work of \
                          the last full evaluation, at least {MIN_BUDGET})"
                     )
                 } else {

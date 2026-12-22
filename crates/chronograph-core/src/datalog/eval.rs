@@ -1133,10 +1133,14 @@ fn update_count(
     Ok(())
 }
 
-/// Delete and rederive: overdelete every fact with a derivation through a lost fact (in the
-/// old materialization), rederive those still derivable from what remains in one step, then
-/// insert semi-naively from the rederived facts and the gained ones. Rederived and inserted
-/// facts get ranks above every rank in use, so the rank order stays well-founded.
+/// Delete and rederive, with deletion decided in rank order: a fact that lost a derivation is
+/// kept if it still has a derivation whose premises in the stratum have lower ranks and are
+/// kept (they are all decided first, since candidates are taken in rank order), and deleted
+/// otherwise; facts with a derivation through a deleted fact become candidates in turn. Deleted
+/// facts still derivable from what remains (through premises of higher ranks) are rederived in
+/// one step, then facts are inserted semi-naively from the rederived ones and those gained
+/// through lower literals. Kept facts keep their ranks; rederived and inserted facts get ranks
+/// above every rank in use, so every fact keeps a derivation from lower ranks.
 fn update_recursive(
     env: &mut Env<'_>,
     old: &Store,
@@ -1148,9 +1152,10 @@ fn update_recursive(
     let prog = env.prog;
     let srels = &stratum.rels;
     let lower = |r: RelId| !srels.contains(&r);
-    // 1. Overdeletion, in the old materialization.
-    let mut gone: Fresh = BTreeMap::new();
-    let mut frontier: Frontier = BTreeMap::new();
+    let rank_of = |r: RelId, h: &[Id]| old.rels[r].facts.get(h).copied();
+    // 1. Deletion. Candidates: the facts derived (in the old materialization) through a literal
+    //    that became false.
+    let mut queue: BTreeSet<(u64, RelId, Vec<Id>)> = BTreeSet::new();
     {
         let Store { dict, rels, .. } = &mut *new;
         let mut ctx = env.ctx(&old.rels, rels, dict);
@@ -1171,8 +1176,8 @@ fn update_recursive(
                     }
                     ctx.run(&plan.steps, 0, &mut b, &mut |_, b| {
                         let h = head_tuple(&rule.head_args, b);
-                        if gone.entry(rule.head).or_default().insert(h.clone()) {
-                            frontier.entry(rule.head).or_default().push(h);
+                        if let Some(rank) = rank_of(rule.head, &h) {
+                            queue.insert((rank, rule.head, h));
                         }
                         Ok(true)
                     })?;
@@ -1180,8 +1185,46 @@ fn update_recursive(
             }
         }
     }
-    while !frontier.is_empty() {
-        let mut next: Frontier = BTreeMap::new();
+    let in_s: Vec<bool> = (0..prog.rels.len()).map(|r| srels.contains(&r)).collect();
+    let inline: BTreeMap<RelId, BTreeSet<&Vec<Id>>> = srels
+        .iter()
+        .map(|&r| (r, prog.facts[r].iter().map(|(v, _)| v).collect()))
+        .collect();
+    let mut decided: BTreeSet<(RelId, Vec<Id>)> = BTreeSet::new();
+    let mut gone: Fresh = BTreeMap::new();
+    while let Some((rank, r, h)) = queue.pop_first() {
+        if !decided.insert((r, h.clone())) {
+            continue;
+        }
+        let mut alive = inline[&r].contains(&h);
+        {
+            let Store { dict, rels, .. } = &mut *new;
+            let rels: &[Rel] = rels;
+            let mut ctx = env.ctx(&old.rels, rels, dict);
+            ctx.ranks = Some((&in_s, rank));
+            for &ri in &stratum.rules {
+                let rule = &prog.rules[ri];
+                if alive || rule.head != r {
+                    continue;
+                }
+                let mut b = vec![0; rule.nvars];
+                if !bind(&rule.bound.bind, &h, &mut b) {
+                    continue;
+                }
+                ctx.run(&rule.bound.steps, 0, &mut b, &mut |_, _| {
+                    alive = true;
+                    Ok(false)
+                })?;
+            }
+        }
+        if alive {
+            continue;
+        }
+        charge(env.c, env.limits, 1)?;
+        new.rels[r].remove(&prog.rels[r], &h, &mut env.c.copies);
+        env.c.overdeleted += 1;
+        let frontier: Frontier = BTreeMap::from([(r, vec![h.clone()])]);
+        gone.entry(r).or_default().insert(h);
         round(
             env,
             Some(&old.rels),
@@ -1189,21 +1232,14 @@ fn update_recursive(
             stratum,
             &frontier,
             Split::Old,
-            &mut |_, r, h| {
-                if gone.entry(r).or_default().insert(h.clone()) {
-                    next.entry(r).or_default().push(h);
+            &mut |_, rel, g| {
+                if !decided.contains(&(rel, g.clone()))
+                    && let Some(rank) = rank_of(rel, &g)
+                {
+                    queue.insert((rank, rel, g));
                 }
             },
         )?;
-        frontier = next;
-    }
-    for (r, set) in &gone {
-        let info = &prog.rels[*r];
-        for t in set {
-            charge(env.c, env.limits, 1)?;
-            new.rels[*r].remove(info, t, &mut env.c.copies);
-            env.c.overdeleted += 1;
-        }
     }
     // 2. Rederivation: one step from what remains. 3. Facts gained through lower literals.
     let mut fresh: Fresh = BTreeMap::new();
