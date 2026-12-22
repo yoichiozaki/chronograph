@@ -78,6 +78,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::{Arc, OnceLock};
 
 use crate::diff::compose;
@@ -97,6 +98,39 @@ const BOUNDARY_CAP: usize = 4096;
 
 /// Depth-first index of a node a scan has not reached.
 const UNVISITED: u32 = u32::MAX;
+
+/// Multiply-rotate hasher (the step of FxHash) for the sets and maps of handles that updates
+/// build. Handles are dense integers that the lineage assigns in interning order, so no input
+/// chooses colliding keys, and these collections only answer membership and lookups: their
+/// iteration order never reaches a result or a counter.
+#[derive(Default, Clone, Copy)]
+struct HandleHasher(u64);
+
+impl HandleHasher {
+    #[inline]
+    fn add(&mut self, x: u64) {
+        self.0 = (self.0.rotate_left(5) ^ x).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+impl Hasher for HandleHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.add(u64::from(b));
+        }
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add(u64::from(i));
+    }
+}
+
+type Set<T> = HashSet<T, BuildHasherDefault<HandleHasher>>;
+type Map<K, V> = HashMap<K, V, BuildHasherDefault<HandleHasher>>;
 
 /// One node of the disjoint-set forest. `size`, `label` and `span` are meaningful for roots
 /// only.
@@ -432,7 +466,7 @@ impl Marks for DenseMarks {
 
 /// Marks in a hash map (scans of one component).
 #[derive(Default)]
-struct SparseMarks(HashMap<Handle, Mark>);
+struct SparseMarks(Map<Handle, Mark>);
 
 impl Marks for SparseMarks {
     fn get(&self, h: Handle) -> Option<&Mark> {
@@ -592,7 +626,7 @@ struct Cx<'a> {
     next_label: u64,
     /// Inserted arcs not processed yet: invisible to every search, so each step works on the
     /// graph "old version, minus removals, plus the insertions processed so far".
-    pending: HashSet<(Handle, Handle)>,
+    pending: Set<(Handle, Handle)>,
     /// Adjacency entries the ordered searches of inserted arcs may still scan.
     search_budget: u64,
     /// What the searches of one *wide* inserted arc may scan (see [`Cx::insertion_order`]).
@@ -641,7 +675,7 @@ impl Cx<'_> {
     /// Removals of the dynamic policy. Returns a rebuild reason when the repair would cost about
     /// as much as a rebuild.
     fn remove(&mut self, ops: &Ops) -> Result<Option<String>> {
-        let removed: HashSet<Handle> = ops.removed_nodes.iter().copied().collect();
+        let removed: Set<Handle> = ops.removed_nodes.iter().copied().collect();
         let mut recompute = BTreeSet::new();
         let mut singletons = Vec::new();
         for &r in &ops.removed_nodes {
@@ -814,7 +848,7 @@ impl Cx<'_> {
     /// scanned; the search stops at the first entry meeting the other side, or when the budget
     /// is spent.
     fn reconnects(&mut self, x: Handle, y: Handle, root: Handle, budget: &mut u64) -> Reach {
-        let mut seen = [HashSet::from([x]), HashSet::from([y])];
+        let mut seen: [Set<Handle>; 2] = [[x].into_iter().collect(), [y].into_iter().collect()];
         let mut frontier = [vec![x], vec![y]];
         let state = self.state;
         loop {
@@ -856,10 +890,10 @@ impl Cx<'_> {
     /// Replaces the old component `root` by the strongly connected components of its surviving
     /// members (Tarjan restricted to them), placed at consecutive sub-intervals of its label
     /// interval in topological order, each with its certificate and boundary lists.
-    fn recompute(&mut self, root: Handle, removed: &HashSet<Handle>) -> Option<String> {
+    fn recompute(&mut self, root: Handle, removed: &Set<Handle>) -> Option<String> {
         let old_state = self.old.snapshot.state();
         let mut members = vec![root];
-        let mut seen = HashSet::from([root]);
+        let mut seen: Set<Handle> = [root].into_iter().collect();
         let mut i = 0;
         while i < members.len() {
             let z = members[i];
@@ -875,7 +909,7 @@ impl Cx<'_> {
         }
         members.sort_unstable();
         let old = root_entry(&self.old.dsu, root);
-        let live: HashSet<Handle> = members
+        let live: Set<Handle> = members
             .iter()
             .copied()
             .filter(|h| !removed.contains(h))
@@ -978,7 +1012,7 @@ impl Cx<'_> {
     ) -> Option<BTreeMap<Handle, Entry>> {
         let state = self.state;
         let mut found = BTreeMap::new();
-        let mut seen = HashSet::from([start]);
+        let mut seen: Set<Handle> = [start].into_iter().collect();
         let mut stack = vec![start];
         let mut expand = Vec::new();
         while let Some(z) = stack.pop() {
@@ -1063,7 +1097,7 @@ impl Cx<'_> {
         } else {
             Vec::new()
         };
-        let in_merge: HashSet<Handle> = merged.iter().map(|&(r, _)| r).collect();
+        let in_merge: Set<Handle> = merged.iter().map(|&(r, _)| r).collect();
         let mut pool: Vec<(u64, u64)> = forward
             .iter()
             .chain(backward.iter().filter(|(r, _)| !forward.contains_key(r)))
