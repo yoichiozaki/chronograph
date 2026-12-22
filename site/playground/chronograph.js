@@ -185,6 +185,9 @@ export class Chronograph {
   query(snapshot, query, params = {}) {
     return this.call("query", { snapshot, query, params });
   }
+  execute(parent, query, params = {}, message = "", timestamp) {
+    return this.call("execute", { parent, query, params, message, timestamp });
+  }
   run(snapshot, algorithm, args = {}) {
     return this.call("run", { snapshot, algorithm, args });
   }

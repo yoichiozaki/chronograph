@@ -188,6 +188,21 @@ check("queries with parameters", () => {
   assert.throws(() => cg.query(base.snapshot, "MATCH (n) RETURN 😀"), (e) => e.name === "QuerySyntaxError" && e.details.position === 17);
 });
 
+check("execute commits a statement on a branch", () => {
+  const text = "MATCH (a) WHERE id(a) = $a CREATE (a)-[:T {weight: 5}]->(n:New {name: 'x'}) RETURN id(n) AS n";
+  const r = cg.execute(base.snapshot, text, { a: "a" }, "add", 9);
+  assert.deepEqual([r.columns, r.rows, r.message, r.timestamp, r.nodes], [["n"], [["6"]], "add", 9, 7]);
+  assert.deepEqual(r.counters, {
+    nodes_created: 1, nodes_deleted: 0, edges_created: 1, edges_deleted: 0, properties_set: 2, labels_added: 1, labels_removed: 0,
+  });
+  assert.deepEqual(cg.query(r.snapshot, "MATCH (n:New)-[e:T]-(a) RETURN id(a), weight(e), n.name").rows, [["a", 5, "x"]]);
+  const handles = cg.call("handles");
+  assert.throws(() => cg.execute(base.snapshot, "MATCH (n) DELETE n"), (e) => e.name === "InvalidValueError");
+  assert.throws(() => cg.execute(base.snapshot, "CREATE (n {s: '😀'}) SET"), (e) => e.name === "QuerySyntaxError" && e.details.position === 24);
+  assert.deepEqual(cg.call("handles"), handles);
+  assert.throws(() => cg.query(base.snapshot, "CREATE (n)"), (e) => e.name === "QuerySyntaxError" && /execute/.test(e.message));
+});
+
 check("query counts and length bounds at 2^32 do not wrap", () => {
   // usize has 32 bits here; the native query tests expect the same rows.
   const ab = cg.create({

@@ -36,6 +36,7 @@ __all__ = [
     "Transaction",
     "Triangles",
     "__version__",
+    "_execute",
     "_float_from_bits",
     "_label_propagation",
     "_open_remote_repository",
@@ -1194,6 +1195,9 @@ def _open_remote_repository(url: str, token: str | None, timeout: float) -> Remo
 def _query(
     snapshot: Snapshot, text: str, params: Mapping[str, AttrInput | None] | None = None
 ) -> tuple[list[str], list[tuple[AttrValue | None, ...]]]: ...
+def _execute(
+    graph: Graph, text: str, params: Mapping[str, AttrInput | None] | None = None
+) -> tuple[list[str], list[tuple[AttrValue | None, ...]], dict[str, int]]: ...
 
 # Algorithm library (re-exported by chronograph.algorithms).
 

@@ -658,6 +658,110 @@ fn query_syntax_errors_report_utf16_offsets() {
 }
 
 #[test]
+fn execute_commits_the_statement_on_a_branch() {
+    let mut s = Session::new();
+    let base = create(&mut s, true, &DAG);
+    let statement = "MATCH (a {name: $n}) CREATE (a)-[r:T {weight: 4}]->(x:New {k: [1, 2.5]}) \
+                     RETURN id(x) AS x, weight(r) AS w";
+    let request = format!(
+        r#"{{"op":"execute","parent":{base},"message":"m","timestamp":7,"query":{},"params":{{"n":"A"}},
+            "edits":[{{"op":"set_node_attr","id":"a","key":"name","value":"A"}}]}}"#,
+        Json::Str(statement.into()).to_text()
+    );
+    let r = ok(&mut s, &request);
+    assert_eq!(r.at("columns").to_text(), r#"["x","w"]"#);
+    assert_eq!(r.at("rows").to_text(), r#"[["6",4]]"#);
+    assert_eq!(
+        r.at("counters").to_text(),
+        r#"{"nodes_created":1,"nodes_deleted":0,"edges_created":1,"edges_deleted":0,"properties_set":2,"labels_added":1,"labels_removed":0}"#
+    );
+    assert_eq!((text(r.at("message")), int(r.at("timestamp"))), ("m", 7));
+    // The same edit and statement with the core library give the same content.
+    let mut g = core_graph(true, &DAG).branch();
+    g.set_node_attr("a", "name", Value::Str("A".into()))
+        .unwrap();
+    let params = [("n".to_string(), Value::Str("A".into()))].into();
+    let expected = chronograph_core::execute(&mut g, statement, &params).unwrap();
+    assert_eq!(expected.rows, [[Value::Str("6".into()), Value::Int(4)]]);
+    assert_eq!(text(r.at("digest")), g.commit("m").content_digest_hex());
+    let parent = ok(
+        &mut s,
+        &format!(r#"{{"op":"parent","snapshot":{}}}"#, handle(&r)),
+    );
+    assert_eq!(
+        text(parent.at("digest")),
+        text(ok(&mut s, &format!(r#"{{"op":"info","snapshot":{base}}}"#)).at("digest"))
+    );
+    // A statement that changes nothing commits the parent's content, and `digest: false` works.
+    let same = ok(
+        &mut s,
+        &format!(r#"{{"op":"execute","parent":{base},"query":"MATCH (n) RETURN count(*) AS c"}}"#),
+    );
+    assert_eq!(same.at("rows").to_text(), "[[6]]");
+    assert_eq!(text(same.at("digest")), text(parent.at("digest")));
+    let quiet = ok(
+        &mut s,
+        &format!(r#"{{"op":"execute","parent":{base},"query":"CREATE ()","digest":false}}"#),
+    );
+    assert_eq!(
+        (quiet.at("digest"), int(quiet.at("nodes"))),
+        (&Json::Null, 7)
+    );
+}
+
+#[test]
+fn failed_statements_register_nothing() {
+    let mut s = Session::new();
+    let base = create(&mut s, true, &DAG);
+    let live = s.live_handles();
+    let cases = [
+        ("MATCH (n) WHERE id(n) = 'a' DELETE n", "InvalidValueError"),
+        (
+            "MATCH (a), (b) WHERE id(a) = 'a' AND id(b) = 'b' CREATE (a)-[:T]->(b)",
+            "EdgeExistsError",
+        ),
+        (
+            "CREATE (x:T) WITH x MATCH (n) SET n.v = 1 / 0",
+            "InvalidValueError",
+        ),
+        ("MATCH (n) RETURN n", "RequestError"),
+    ];
+    for (statement, error) in cases {
+        let extra = if error == "RequestError" {
+            r#","edits":[{"op":"add_node","id":"zz"}],"snapshot":1"#
+        } else {
+            ""
+        };
+        let request = format!(
+            r#"{{"op":"execute","parent":{base},"query":{}{extra}}}"#,
+            Json::Str(statement.into()).to_text()
+        );
+        let e = err(&mut s, &request);
+        assert_eq!(name(&e), error, "{statement}");
+        assert_eq!(s.live_handles(), live, "{statement}");
+    }
+    let statement = "CREATE (x {name: '😀é'}) SET x.y = ";
+    let e = err(
+        &mut s,
+        &format!(
+            r#"{{"op":"execute","parent":{base},"query":{}}}"#,
+            Json::Str(statement.into()).to_text()
+        ),
+    );
+    assert_eq!(name(&e), "QuerySyntaxError");
+    assert_eq!(
+        int(e.at("position")) as usize,
+        statement.encode_utf16().count()
+    );
+    let e = err(
+        &mut s,
+        &format!(r#"{{"op":"query","snapshot":{base},"query":"CREATE (x)"}}"#),
+    );
+    assert!(text(e.at("message")).contains("execute"), "{}", e.to_text());
+    assert_eq!(s.live_handles(), live);
+}
+
+#[test]
 fn bytes_round_trip_and_corruption_is_detected() {
     let mut s = Session::new();
     let h = create(&mut s, false, &EDGES);
