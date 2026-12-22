@@ -3,6 +3,13 @@
 All notable changes. The project follows [Semantic Versioning](https://semver.org/) as described
 in [docs/stability.md](docs/stability.md).
 
+## 0.5.0 — unreleased
+
+Versioned knowledge graphs, live queries and exact optimization
+([roadmap #258](https://github.com/yoichiozaki/chronograph/issues/258)).
+
+### Added
+
 ## 0.4.0 — unreleased
 
 The former non-goals, implemented where feasible ([decision 42](docs/decisions.md)); the README

@@ -2,6 +2,41 @@
 Evidence-backed status. Superseded results are marked *stale*. Raw logs live under ignored `build/evidence/`
 and benchmark data under ignored `build/bench/`.
 
+## 0.5 roadmap: knowledge graphs, live queries, exact optimization (in progress, 2026-12-22)
+
+The owner asked for ambitious extensions, filed as issues and implemented. The roadmap is
+[#258](https://github.com/yoichiozaki/chronograph/issues/258) (milestone `0.5.0`). It grew out of an
+ontology-integration experiment on the 0.4.0 wheel with rdflib 7.6.0. The experiment showed what
+already works:
+- strong components gave equivalence classes;
+- `reaches` gave entailed subsumptions;
+- disjointness combined with reachability found unsatisfiable classes;
+- `policy="dynamic"` updated incrementally after a fix;
+- three-way merges reported the curators' conflicts;
+- a Turtle round trip reproduced the `content_digest` once edge attributes were excluded.
+
+It also showed what was missing: RDF I/O, reasoning, validation, alignment and SPARQL.
+
+| Item | Wave | Decision | State |
+|---|---|---|---|
+| [#259](https://github.com/yoichiozaki/chronograph/issues/259) RDF 1.2 interchange, RDFC-1.0 | 1 | 64 | in progress |
+| [#260](https://github.com/yoichiozaki/chronograph/issues/260) Incremental Datalog | 1 | 65 | in progress |
+| [#261](https://github.com/yoichiozaki/chronograph/issues/261) Cypher updates and read pipeline | 1 | 66 | in progress |
+| [#262](https://github.com/yoichiozaki/chronograph/issues/262) Exact LP, multicommodity flows (#257) | 1 | 67 | in progress |
+| [#263](https://github.com/yoichiozaki/chronograph/issues/263) Ontology toolkit (RDFS / OWL 2 RL, alignment, repair) | 2 | 68 | waits for #259, #260 |
+| [#264](https://github.com/yoichiozaki/chronograph/issues/264) SHACL Core, incremental | 2 | 69 | waits for #259 |
+| [#265](https://github.com/yoichiozaki/chronograph/issues/265) SPARQL 1.1 queries and updates | 2 | 70 | waits for #259 |
+| [#266](https://github.com/yoichiozaki/chronograph/issues/266) Standing Cypher queries | 2 | 71 | waits for #261 |
+| [#267](https://github.com/yoichiozaki/chronograph/issues/267) Ontology Studio (WebAssembly demo) | 3 | 72 | waits for #259, #260, #263–#265 |
+
+Each item is built in its own worktree (`..\cg-wt\issue-N`, branch `issue/N-*`) from `main`, then
+merged and verified here. Next commands after each merge:
+
+- `python scripts\verify.py --profile quick`
+- `python scripts\verify.py --profile dist --pythons 3.13`
+- then the full and dist profiles and CI (`gh workflow run CI --ref <integration branch>`) before
+  pushing `main`.
+
 ## Remaining issues and pull requests (complete, 2026-12-22)
 
 The owner asked to handle the open issues and the incoming pull request. Six issues were
