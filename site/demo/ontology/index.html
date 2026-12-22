@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Ontology Studio — versioned ontology integration in the browser, on Chronograph (WebAssembly)</title>
+  <meta name="description" content="Align, reason over, repair, validate, curate on branches, merge, query and export two ontologies in the browser, with Chronograph compiled to WebAssembly: every step is a commit, and the reasoner, the SHACL validator and the alignment follow every version incrementally.">
+  <link rel="stylesheet" href="../../assets/style.css">
+  <link rel="stylesheet" href="app.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+<a class="skip" href="#views">Skip to the views</a>
+<header class="top">
+  <a class="brand" href="../../index.html">Chronograph</a>
+  <nav aria-label="Site"><a href="../../index.html">Overview</a><a href="../../playground/index.html">Playground</a><a href="../index.html">Demo</a><a href="../resilience/index.html">Resilience Lab</a><a href="index.html" aria-current="page">Ontology Studio</a><a href="../../docs/ontology-studio.html">How it works</a><a href="../../docs/ontology.html">Ontologies</a><a href="../../docs/wasm.html">WebAssembly API</a><a href="https://github.com/yoichiozaki/chronograph">GitHub</a></nav>
+</header>
+<main class="studio" id="studio" aria-busy="true">
+  <section class="hero" aria-labelledby="title">
+    <div>
+      <h1 id="title">Ontology Studio</h1>
+      <p class="lede">Two overlapping ontologies of diseases and anatomy — a clinic's classification and a
+        research registry's — integrated end to end in this tab by <a href="../../index.html">Chronograph</a>
+        compiled to WebAssembly: aligned, reasoned over, repaired, validated against SHACL shapes, curated
+        on branches, merged, queried with SPARQL, Cypher and Datalog, and exported with provenance. Every
+        step is a commit, and the OWL 2 RL reasoner, the SHACL validator and the alignment follow each
+        version incrementally.</p>
+      <p class="disclaimer">Synthetic data from a seeded generator in the repository
+        (<code>scripts/ontology_studio_data.py</code>), not a medical classification. Nothing leaves your
+        browser: there is no server.</p>
+    </div>
+    <dl class="kpis" id="kpis" aria-label="Key figures of the viewed version"></dl>
+  </section>
+
+  <div class="bar" role="group" aria-label="Branch and version">
+    <label>Branch <select id="branch" aria-describedby="branch-help"></select></label>
+    <label>Viewed version <select id="version"></select></label>
+    <span id="branch-help" class="muted small">Accepting, rejecting, repairing and updating commit on this branch's head.</span>
+    <span id="engine" class="engine">Loading the engine…</span>
+  </div>
+
+  <div class="tabs" role="tablist" id="views" aria-label="Views">
+    <button role="tab" id="tab-sources" aria-controls="sources" aria-selected="true" data-view="sources">Sources</button>
+    <button role="tab" id="tab-alignment" aria-controls="alignment" aria-selected="false" tabindex="-1" data-view="alignment">Alignment</button>
+    <button role="tab" id="tab-reasoning" aria-controls="reasoning" aria-selected="false" tabindex="-1" data-view="reasoning">Reasoning</button>
+    <button role="tab" id="tab-repair" aria-controls="repair" aria-selected="false" tabindex="-1" data-view="repair">Repair</button>
+    <button role="tab" id="tab-validation" aria-controls="validation" aria-selected="false" tabindex="-1" data-view="validation">Validation</button>
+    <button role="tab" id="tab-curators" aria-controls="curators" aria-selected="false" tabindex="-1" data-view="curators">Curators</button>
+    <button role="tab" id="tab-query" aria-controls="query" aria-selected="false" tabindex="-1" data-view="query">Query</button>
+    <button role="tab" id="tab-export" aria-controls="export" aria-selected="false" tabindex="-1" data-view="export">Export</button>
+    <button role="tab" id="tab-history" aria-controls="history" aria-selected="false" tabindex="-1" data-view="history">History</button>
+  </div>
+
+  <section id="sources" class="view" role="tabpanel" aria-labelledby="tab-sources" tabindex="0"></section>
+  <section id="alignment" class="view" role="tabpanel" aria-labelledby="tab-alignment" tabindex="0" hidden></section>
+  <section id="reasoning" class="view" role="tabpanel" aria-labelledby="tab-reasoning" tabindex="0" hidden></section>
+  <section id="repair" class="view" role="tabpanel" aria-labelledby="tab-repair" tabindex="0" hidden></section>
+  <section id="validation" class="view" role="tabpanel" aria-labelledby="tab-validation" tabindex="0" hidden></section>
+  <section id="curators" class="view" role="tabpanel" aria-labelledby="tab-curators" tabindex="0" hidden></section>
+  <section id="query" class="view" role="tabpanel" aria-labelledby="tab-query" tabindex="0" hidden></section>
+  <section id="export" class="view" role="tabpanel" aria-labelledby="tab-export" tabindex="0" hidden></section>
+  <section id="history" class="view" role="tabpanel" aria-labelledby="tab-history" tabindex="0" hidden></section>
+
+  <p id="status" class="status" role="status" aria-live="polite"></p>
+  <p id="alert" class="alert" role="alert" hidden></p>
+</main>
+<footer class="foot">Ontology Studio · runs <code>crates/chronograph-wasm</code> compiled to WebAssembly in this tab
+  (no server, no telemetry). How it works: <a href="../../docs/ontology-studio.html">docs/ontology-studio.md</a>;
+  source: <a href="https://github.com/yoichiozaki/chronograph/tree/main/site/demo/ontology">site/demo/ontology</a>;
+  data: <a href="data/bundle.json">bundle.json</a>. License: MIT OR Apache-2.0
+  (<a href="../../playground/LICENSE-MIT">LICENSE-MIT</a>, <a href="../../playground/LICENSE-APACHE">LICENSE-APACHE</a>);
+  the engine links the Rust standard library: <a href="../../playground/THIRD-PARTY-NOTICES.txt">third-party notices</a>.
+  <span id="provenance"></span></footer>
+<noscript><p class="foot">The Ontology Studio needs JavaScript and WebAssembly: the engine runs in your browser.</p></noscript>
+</body>
+</html>

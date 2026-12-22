@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import re
 import shutil
 import sys
@@ -110,6 +111,49 @@ class SiteBuild(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("left-pad 1.3.0", err)
         self.assertFalse((self.out / "playground" / "index.html").exists())
+
+    def test_the_ontology_studio_ships_with_everything_it_loads(self) -> None:
+        engine = self.tmp / "chronograph_wasm.wasm"
+        engine.write_bytes(ENGINE)
+        code, err = self.build(engine)
+        self.assertEqual(code, 0, err)
+        studio = self.out / "demo" / "ontology"
+        page = (studio / "index.html").read_text(encoding="utf-8")
+        # No external resource: every script, stylesheet and link of the page except the
+        # repository's GitHub links resolves inside the built site, so the page works offline.
+        self.assertNotRegex(page, r'<(script|link)[^>]+(src|href)="(https?:)?//')
+        refs = set(re.findall(r'(?:href|src)="([^"#?]+)"', page))
+        local = {r for r in refs if not r.startswith("https://github.com/")}
+        self.assertTrue({"app.js", "app.css", "data/bundle.json", "../../playground/THIRD-PARTY-NOTICES.txt"} <= local)
+        for ref in local:
+            self.assertTrue((studio / ref).resolve().is_file(), ref)
+        # The modules' imports and the URLs they fetch (the engine and the data files).
+        for module in ("app.js", "studio.js"):
+            text = (studio / module).read_text(encoding="utf-8")
+            targets = re.findall(r'from "(\.[^"]+)"', text) + re.findall(r'new URL\("(\.[^"$]+)"', text)
+            self.assertTrue(targets, module)
+            for target in targets:
+                self.assertTrue((studio / target).resolve().is_file(), f"{module}: {target}")
+            self.assertNotRegex(text, r'(import|fetch)\s*\(?\s*["\']https?:')
+        manifest = json.loads((studio / "data" / "bundle.json").read_text(encoding="utf-8"))
+        for name in manifest["files"].values():
+            self.assertTrue((studio / "data" / name).is_file(), name)
+        self.assertTrue((self.out / "playground" / "chronograph.wasm").is_file())
+        doc = (self.out / "docs" / "ontology-studio.html").read_text(encoding="utf-8")
+        self.assertIn('href="../demo/ontology/index.html"', doc)
+
+    def test_stale_ontology_studio_data_stops_the_build(self) -> None:
+        engine = self.tmp / "chronograph_wasm.wasm"
+        engine.write_bytes(ENGINE)
+        data = self.tmp / "studio-data"
+        shutil.copytree(ROOT / "site" / "demo" / "ontology" / "data", data)
+        (data / "cases.ttl").write_text("# edited by hand\n", encoding="utf-8")
+        with mock.patch.object(build_site.ontology_studio_data, "OUT", data):
+            code, err = self.build(engine)
+        self.assertEqual(code, 1)
+        self.assertIn("ontology_studio_data.py", err)
+        self.assertIn("cases.ttl", err)
+        self.assertFalse((self.out / "demo" / "ontology").exists())
 
 
 if __name__ == "__main__":

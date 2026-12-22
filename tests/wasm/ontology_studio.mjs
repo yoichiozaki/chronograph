@@ -412,6 +412,27 @@ check("exports keep the provenance and read back to the same content", () => {
   assert.match(studio.reportTurtle(head.version), /sh:conforms false/);
 });
 
+check("the figures of the sources agree with independent counts", () => {
+  const root = studio.record(studio.order[0]);
+  const clinic = studio.sourceStats("clinic");
+  // The reasoner's named classes are the clinic's plus owl:Thing and owl:Nothing.
+  assert.equal(clinic.classes + 2, root.reasoner.classes);
+  assert.equal(clinic.triples, cg.content(studio.sources.clinic.snapshot).parallel.length);
+  assert.deepEqual(clinic.unlabeled, []);
+  const count = (text, pattern) => text.split("\n").filter((l) => pattern.test(l)).length;
+  const cases = studio.caseStats();
+  assert.equal(cases.cases, count(bundle.texts.cases, /^\s+a case:Case/));
+  assert.equal(cases.patients, count(bundle.texts.cases, /^\s+a case:Patient/));
+  assert.deepEqual(cases.bySource.map(([s]) => s), ["clinic", "registry"]);
+  assert.equal(cases.bySource.reduce((n, [, k]) => n + k, 0), cases.cases);
+  const shapes = studio.shapeStats();
+  assert.equal(shapes.length, count(bundle.texts.shapes, /^shape:\w+ a sh:NodeShape/));
+  const caseShape = shapes.find((s) => s.shape.endsWith("#Case"));
+  assert.deepEqual(caseShape.targets, ["http://cases.example/ns#Case"]);
+  assert.equal(caseShape.properties, 6);
+  assert.equal(shapes.find((s) => s.shape.endsWith("#ClassLabel")).severity, `${SH}Warning`);
+});
+
 check("names: labels of both ontologies, case IDs and compact IRIs", () => {
   const [a, b] = errata("tuberculosis").classes;
   assert.equal(studio.name(a), "Tuberculosis");

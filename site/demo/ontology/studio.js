@@ -903,11 +903,13 @@ export class Studio {
     const [moved, ms] = timed(() => this.cg.call("index_at", { index: w.index.index, snapshot: rec.snapshot }), this.now);
     const changes = this.cg.call("standing_changes", { index: w.index.index, other: moved.index });
     w.feed.push({ version: rec.version, message: rec.message, mode: moved.mode, stats: moved.stats, ms, ...changes });
+    this.cg.release([], [w.index.index]);
     w.index = moved;
     w.version = rec.version;
   }
 
   stopWatch() {
+    if (this.watch) this.cg.release([], [this.watch.index.index]);
     this.watch = null;
   }
 
@@ -972,6 +974,51 @@ export class Studio {
   }
 
   // ------------------------------------------------------------ names
+
+  /** Figures of a source ontology: its triples (counted by a query) and its vocabulary. */
+  sourceStats(name) {
+    const vocab = this.sources[`${name}Vocabulary`];
+    const triples = numeric(this.cg.query(this.sources[name].snapshot, TRIPLE_COUNT).rows[0][0]);
+    const synonyms = [...vocab.synonyms.values()].reduce((n, xs) => n + xs.length, 0);
+    const unlabeled = [...vocab.classes].filter((c) => !vocab.labels.has(c)).sort();
+    return { triples, classes: vocab.classes.size, properties: vocab.properties.size, synonyms, unlabeled, vocab };
+  }
+
+  /** The case reports by source and the patients, counted by queries on the version that loaded them. */
+  caseStats() {
+    const s = this.sources.cases.snapshot;
+    const typed = (cls) =>
+      numeric(
+        this.cg.query(s, "MATCH (x)-[r]->(t) WHERE r[$type] IS NOT NULL AND id(t) = $cls RETURN count(*)", { type: TYPE, cls })
+          .rows[0][0],
+      );
+    const bySource = this.cg.query(s, "MATCH (c)-[r]->(s) WHERE r[$p] IS NOT NULL RETURN s, count(*) ORDER BY s", {
+      p: `${CASE}source`,
+    }).rows;
+    return {
+      cases: typed(`${CASE}Case`),
+      patients: typed(`${CASE}Patient`),
+      bySource: bySource.map(([source, n]) => [parseLiteral(source)?.value ?? source, numeric(n)]),
+      triples: this.record(this.sources.cases.version).triples,
+    };
+  }
+
+  /** The shapes of the shapes graph: each node shape with its targets and property shapes. */
+  shapeStats() {
+    const parallel = this.cg.content(this.sources.shapes.snapshot).parallel;
+    const shapes = new Map();
+    for (const e of parallel) {
+      if (e.key === TYPE && e.v === `${SH}NodeShape`) shapes.set(e.u, { shape: e.u, targets: [], properties: 0, severity: null });
+    }
+    for (const e of parallel) {
+      const s = shapes.get(e.u);
+      if (!s) continue;
+      if (e.key === `${SH}targetClass`) s.targets.push(e.v);
+      else if (e.key === `${SH}property`) s.properties += 1;
+      else if (e.key === `${SH}severity`) s.severity = e.v;
+    }
+    return [...shapes.values()].sort((a, b) => (a.shape < b.shape ? -1 : 1));
+  }
 
   /** A display name: the label of a class or a case, else the literal's text or the compact IRI. */
   name(id) {
