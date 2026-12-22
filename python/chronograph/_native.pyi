@@ -19,7 +19,6 @@ from chronograph._types import AttrInput, AttrValue
 __all__ = [
     "SNAPSHOT_FORMAT_VERSION",
     "_RDF_ATTRIBUTE_NAMESPACE",
-    "_Reasoner",
     "CommitInfo",
     "Components",
     "CoreNumbers",
@@ -41,6 +40,7 @@ __all__ = [
     "StrongComponents",
     "Transaction",
     "Triangles",
+    "_Reasoner",
     "__version__",
     "_exact_arithmetic",
     "_execute",
