@@ -381,3 +381,30 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     a runtime), sharing repositories through network file systems only (no authentication, and
     lock files are unreliable on some of them), and sharding one graph across machines (every
     snapshot, index and algorithm assumes the whole graph in one address space).
+62. **Incremental dominator trees: depth-based search over a persistent tree with jump
+    pointers.** `dominators` keeps the dominator tree of a flow graph with a fixed root current
+    along versions. Insertions run the depth-based search (DBS) of Georgiadis, Italiano, Laura
+    and Santaroni (arXiv:1604.02711): the affected nodes of an arc are found in decreasing depth
+    from its head and move under the nearest common ancestor of its ends; an arc into an
+    unreachable part hangs the Lengauer–Tarjan tree of the newly reachable nodes under its tail
+    and then inserts their arcs into the old part. Under the dynamic policy removals recompute
+    the subtree of each hit node's immediate dominator with Lengauer–Tarjan (the paper's deletion
+    method), growing it while nodes that became unreachable have arcs leaving it; the
+    conservative policy rebuilds. The persistent state is one 12-byte entry per reachable node —
+    immediate dominator, depth and a skew-binary jump pointer — in a persistent vector: dominance
+    and nearest-common-ancestor queries take `O(log d)` steps, and an update copies only the
+    entries of the subtrees it moves, which DBS scans anyway. Subtrees are enumerated by a
+    depth-restricted search of the previous version rather than from stored child lists, which
+    every move would have to rewrite. Rejected: the paper's `O(1)` dominance test (pre-order
+    numbers and subtree sizes recomputed in `O(n)` after every update, a hidden full pass per
+    version), pre- and postorder intervals with gap labels (a moved subtree is relabeled like a
+    depth update, but exhausted gaps force relabeling beyond it), the Sreedhar–Gao–Lee DJ-graph
+    (a second persistent edge structure for the same bounds) and the SNCA deletion test (valid
+    only for nodes whose dominators the last static run computed). Subtrees holding more than
+    half of the reachable nodes and updates whose work exceeds a quarter of the graph's adjacency
+    entries rebuild with a reason, because a unit of incremental work cost about three times a
+    build step in the smoke and standard benchmark checks. The costs are those of the
+    algorithms, not small in general: an arc that bypasses a node high in a deep tree moves its
+    whole subtree, and a removal under the root of a shallow tree rebuilds; the counters
+    (`affected_nodes`, `moved_nodes`, `recomputed_nodes`, `scanned_edges`) and the benchmark's
+    control-flow workload show which case occurred.

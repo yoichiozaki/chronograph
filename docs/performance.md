@@ -1376,6 +1376,32 @@ Rebuild reasons over the 500 measured scenarios of each cell (node names elided)
 - strong components / hub / delete: 60× removals split strongly connected components holding … nodes (more than half of the graph); 10× search for another path from … to … exceeded its budget
 - strong components / ring / delete: 490× search for another path from … to … exceeded its budget; 10× removals split strongly connected components holding … nodes (more than half of the graph)
 
+### Dominator trees: method and cohorts (no published run yet)
+
+`scripts/bench_indexes.py` measures the dominator index (`dom`) like the indexes above — a fresh
+build (B) against `base_index.at(target)` with the dynamic policy (C) on the same branch, every C
+tree compared with B's — on the five directed workloads, rooted at the workload's source vertex,
+and on `cfg`, a control-flow workload that the script runs for `dom` only. `cfg` consists of
+procedures of 128 vertices called by one entry (vertex 0); each procedure is a fall-through chain
+cut into regions of 16 vertices, and the extra arcs that bring the graph to its edge count
+(forward branches, early exits, loop back edges) stay inside one region, so every region head
+dominates the rest of its procedure and each procedure's tree is a chain of region heads with
+small subtrees, as in structured code. The `insert` cohort adds random arcs between random
+vertices and the `delete` cohort removes random existing edges, as for the other indexes; on `cfg`
+a random arc usually joins two procedures, moving the subtree of its head inside its procedure.
+
+The timings of this cohort will be published from a run on a quiet machine. A 10-scenario check of
+the plan (`chronograph-bench indexes --profile standard --index dom --scenarios 10`, seed
+20261220, `gen-v2`) recorded these deterministic counters (adjacency entries examined, median
+over the scenarios): on `ring`, `grid`, `hub` and `chain`, whose dominator trees are shallow, every
+insertion scenario was incremental and examined 0–3 entries, while every deletion scenario rebuilt
+("removals affect dominator subtrees holding more than half of the … reachable nodes", decided
+before any search); on `components` insertions wake whole components and rebuilt over the work
+budget (about 755,000 entries, the abandoned attempt included, against 600,054 for a fresh build),
+and deletions rebuilt under the half-of-the-tree rule; on `cfg` every scenario was incremental,
+examining 12,879 entries per insertion scenario and 36,911 per deletion scenario, against 600,060
+and 599,940 for fresh builds of the same versions.
+
 ## Algorithm library against NetworkX (0.3)
 
 Run `library-standard-20261221` (`scripts/bench_library.py --profile standard`). Every case runs a
@@ -1513,6 +1539,8 @@ python scripts/bench.py --profile target --workloads ring --kinds sssp --scenari
 python scripts/bench_indexes.py --profile standard
 python scripts/bench_indexes.py --profile standard --indexes flow --run-id my-flow
 python scripts/bench_indexes.py --report build/bench/my-flow   # re-check and re-render summary.md
+# Dominator trees alone (five shared workloads and cfg):
+python scripts/bench_indexes.py --profile standard --indexes dom --run-id my-dominators
 # Algorithm library vs NetworkX (installed wheel + networkx==3.7 and SciPy in the same environment):
 python scripts/bench_library.py --profile smoke
 python scripts/bench_library.py --profile standard --run-id my-library

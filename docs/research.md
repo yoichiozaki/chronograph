@@ -42,7 +42,6 @@ later versions.
 |---|---|---|
 | Certificate-based decremental SCC (in/out search trees per component; near-linear total time [7]) | Would turn the adverse removal cases (bypass searches through hubs, cycles cut along a ring) into local tree repairs | Needs persistent in/out trees per component and a replacement-parent search; the current bounded searches are correct and fall back honestly |
 | Batch-dynamic minimum spanning forest [28] | Incremental `minimum_spanning_forest` | Requires persistent dynamic trees (link-cut or Euler-tour trees) |
-| Dynamic dominators [29] | Incremental `dominator_tree` | The incremental algorithm keeps auxiliary structure (derived graph, preorder) that has no persistent design yet |
 | Distance labelings (pruned landmark labeling [30], batch-dynamic hub labels [31]) | Fast exact point-to-point queries | Preprocessing per version and label sizes that conflict with cheap branching |
 | Chunked persistent adjacency (C-trees in Aspen [32], PaC-trees [33]; containers compared by BYO [34]; RadixGraph [35]; LiveGraph [36]) | Less memory per version, faster scans | A storage-layer rewrite; the 0.2 measurements of the current buckets and radix trie are adequate for the target sizes |
 
@@ -59,6 +58,7 @@ Earlier releases listed these as non-goals; they were scope decisions, not impos
 | Dynamic PageRank [41, 42, 43] | `PageRankIndex` maintains PageRank by signed residual push with a proven L1 error bound, deterministically; Monte-Carlo maintenance stays rejected (randomized results) |
 | GPU back ends | [GPU kernels](gpu.md) through wgpu (Vulkan, DirectX 12, Metal) for breadth-first levels, shortest paths and components (exact) and PageRank (`f32`) |
 | Browser and JavaScript use | A dependency-free [WebAssembly build](wasm.md) and the Playground on the documentation site |
+| Dynamic dominators [29] (deferred in 0.3) | The `dominators` index keeps a dominator tree current: the paper's depth-based search for insertions, Lengauer–Tarjan on the newly reachable part for arcs into unreachable nodes, recomputation of the dominated subtrees for removals, and skew-binary jump pointers instead of a renumbered tree, so that updates copy only the moved subtrees ([decision 62](decisions.md)) |
 
 ## Rejected for this library
 
@@ -114,8 +114,10 @@ instances is what pays in practice. Chronograph keeps the previous flow and, whe
 adds capacity, proves maximality by searching from the new residual arcs that leave the old cut.
 
 **Dominators and resilience.** Lengauer–Tarjan [23] remains the reference for dominator trees;
-Georgiadis et al. [29] studied dynamic dominators experimentally. Bridges and articulation points
-use Hopcroft–Tarjan low links [22].
+Georgiadis et al. [29] studied dynamic dominators experimentally, and their depth-based search
+(insertions) and recomputation of the dominated subtree (deletions) are what the `dominators`
+index runs, on a tree whose depths and jump pointers live in a persistent vector. Bridges and
+articulation points use Hopcroft–Tarjan low links [22].
 
 **Analytics standards.** LDBC Graphalytics [24] fixes precise definitions (BFS, PageRank, WCC,
 CDLP, LCC, SSSP) used across graph systems. Chronograph follows its PageRank and CDLP definitions

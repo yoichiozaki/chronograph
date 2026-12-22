@@ -7,8 +7,8 @@ incrementally when the changes allow it and rebuilds otherwise (see ``index.mode
 ``index.stats``): shortest paths (:func:`sssp`), connectivity (:func:`connectivity`), strongly
 connected components (:func:`strong_components`), triangles and clustering (:func:`triangles`),
 core numbers (:func:`core_numbers`), maximum flows (:func:`max_flow`) and dominator trees
-(:func:`dominators`). With
-``policy="dynamic"`` removals and unfavourable weight changes are repaired incrementally too.
+(:func:`dominators`). With ``policy="dynamic"`` removals and unfavourable weight changes are
+repaired incrementally too.
 
 Example::
 
