@@ -403,6 +403,10 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     the results of traversals and of every index, fresh and advanced: a test compares them on
     histories with hubs with fingerprints computed by `ec08577`. Readers see adjacency through a
     `Neighbors` view (iteration, positions, binary search over both layouts) instead of a slice.
+    Algorithms run on the cached CSR snapshot, built once per version from the buckets; that
+    build and the indexes that scan buckets directly do a little more work per node (four times
+    as many leaves, a view instead of a slice), which `scripts/bench.py` and
+    `scripts/bench_indexes.py` measure on a quiet machine.
     Whether a bucket is flat depends on its length only; block boundaries depend on the history
     and are never observable. Vacant trie slots hold a bucket value no node uses, because the
     block variant occupies the null value an `Option` would need (8 more bytes per slot).
