@@ -40,7 +40,6 @@ def main(argv: list[str] | None = None) -> int:
         seed=args.seed,
         events=args.events,
         quarter_events=min(defaults.quarter_events, args.events),
-        plan_events=min(defaults.plan_events, args.events),
     )
     report = run(params)
     commit = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=ROOT, capture_output=True, text=True)
