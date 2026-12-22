@@ -379,7 +379,10 @@ MUTATIONS = [
         ADJACENCY,
         "        } else if pending.is_empty() {\n            out.push(block.clone());",
         "        } else if pending.is_empty() {\n"
-        "            out.push(Block {\n                start: 0,\n                entries: Arc::from(&block.entries[..]),\n            });",
+        "            out.push(Block {\n"
+        "                start: 0,\n"
+        "                entries: Arc::from(&block.entries[..]),\n"
+        "            });",
         "tests::an_edit_at_a_hub_copies_one_block_and_shares_the_rest",
         target="lib",
     ),
