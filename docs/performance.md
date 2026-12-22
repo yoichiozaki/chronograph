@@ -2372,6 +2372,72 @@ batched protocol measured 3.47 s against 3.32 s in an earlier run), because each
 costs 1–4 ms on this host. The batched protocol needs a few requests per transfer, so pushing
 over the loopback now costs about as much as copying between directories.
 
+## Incremental Datalog (0.5)
+
+[Datalog](datalog.md) indexes on two classic recursive programs, transitive closure
+(`tc(X, Y) :- edge(X, Y). tc(X, Z) :- tc(X, Y), edge(Y, Z).`) on a random DAG (every node has 2
+arcs to nodes at most 12 positions ahead, so a node reaches most later nodes) and same generation
+(`sg(X, Y) :- edge(P, X), edge(P, Y), X != Y. sg(X, Y) :- edge(A, X), sg(A, B), edge(B, Y).`) on
+a random tree (the parent of node `i` is one of the 40 nodes before it). For batches of 1, 10 and
+100 random arc insertions (forward arcs within the same span) or deletions, each applied to 5
+sibling branches of one base version, the `datalog_updates` example times `Datalog::at` from the
+base index (dynamic policy) and a fresh `Datalog::build_with` on the same target, and checks
+outside the timed sections that both hold the same relation. Medians over the 5 scenarios; the
+ratio is the fresh time divided by the update time; *changed* is the number of facts gained or
+lost; *overdeleted* (facts deleted before rederivation) and *copied* (tree nodes copied or
+allocated) describe the updates that stayed incremental; *work* is the update's work units,
+including the rebuild when it fell back to one. Windows 11, Intel Core i7-12700K, release build,
+2026-12-22; other builds were running on the machine, so the times are indicative.
+
+Transitive closure, 2,000 nodes, 3,817 arcs, 1,622,240 facts; fresh build 1,471.5 ms, 4,710,579
+work units:
+
+| Batch | Fresh ms | Update ms | Ratio | Incremental | Changed | Overdeleted | Copied | Work |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| insert 1 | 1,512.7 | 0.052 | 28,979× | 5/5 | 6 | 0 | 26 | 18 |
+| insert 10 | 1,506.3 | 9.886 | 152× | 5/5 | 2,188 | 0 | 4,231 | 14,440 |
+| insert 100 | 1,635.1 | 91.788 | 17.8× | 5/5 | 26,889 | 0 | 23,929 | 157,184 |
+| delete 1 | 1,484.3 | 5.152 | 288× | 5/5 | 11 | 558 | 941 | 10,481 |
+| delete 10 | 1,662.5 | 63.490 | 26.2× | 4/5 | 2,219 | 9,789 | 10,701 | 143,410 |
+| delete 100 | 1,484.9 | 2,712.5 | 0.5× | 1/5 | 35,015 | 156,415 | 61,699 | 6,878,580 |
+
+Same generation, 6,000 nodes, 5,999 arcs, 125,582 facts; fresh build 83.6 ms, 398,010 work
+units:
+
+| Batch | Fresh ms | Update ms | Ratio | Incremental | Changed | Overdeleted | Copied | Work |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| insert 1 | 82.6 | 0.354 | 234× | 5/5 | 286 | 0 | 141 | 864 |
+| insert 10 | 84.9 | 3.821 | 22.2× | 5/5 | 3,952 | 0 | 1,407 | 12,168 |
+| insert 100 | 942.0 | 1,000.2 | 0.9× | 0/5 | 1,135,872 | – | – | 4,065,762 |
+| delete 1 | 100.2 | 0.161 | 624× | 5/5 | 46 | 46 | 60 | 266 |
+| delete 10 | 77.5 | 35.508 | 2.2× | 4/5 | 14,114 | 14,114 | 2,335 | 125,752 |
+| delete 100 | 46.2 | 115.2 | 0.4× | 0/5 | 56,074 | – | – | 428,350 |
+
+- Small batches are two to four orders of magnitude cheaper than a fresh evaluation, deletions
+  included: a deleted fact is rechecked in rank order and kept when a derivation from lower
+  ranks remains, so deleting one arc of the closure deleted a median of 558 facts. Before this
+  check, with plain DRed overdeletion, deleting one arc of the 400-node closure of the quick run
+  (60,406 facts) overdeleted 16,010 facts on average before exhausting its budget, and the
+  update rebuilt, 0.7 times as fast as a fresh evaluation; with the check it deleted 21 facts and
+  ran 147 times faster (`build/datalog-bench-quick-plain-dred.txt` and
+  `build/datalog-bench-quick.txt`, from `cargo run --release -p chronograph-core --example
+  datalog_updates -- --quick`).
+- The adverse cases are batches that change a large part of the result. Inserting 100 arcs into
+  the tree multiplies the same-generation relation by ten, so the update exhausts its budget
+  and rebuilds a result much larger than the base (0.9×). Deleting 100 arcs of the closure makes
+  most facts lose their shortest derivations, which deletes and rederives far more facts than
+  change (the one scenario that stayed incremental overdeleted 156,415 facts; the median net
+  change was 35,015), and
+  deleting 100 arcs of the tree removes 45% of the same-generation facts. These updates stop
+  when their work reaches the budget, half the work of the base's evaluation, and rebuild: they
+  run at 0.4–0.5 times the speed of a fresh evaluation of their target. In the quick run, a
+  budget of the full work of the base's evaluation made the two deletion cases 0.3 and 0.1 times
+  as fast as a fresh evaluation, against 0.5 and 0.3 with half of it
+  (`build/datalog-bench-quick-full-budget.txt`).
+- Updates copy the tree nodes on the paths of the facts they write (changed, overdeleted and
+  rederived facts), from 26 nodes for one inserted arc of the closure to 61,699 when deleting 100
+  arcs rewrote much of it; every other node stays shared with the base version, and sibling
+  branches never copy each other's nodes.
 ## Exact linear programs and multicommodity flows (0.5)
 
 [`linear_program` and `multicommodity_flow`](linear-programming.md) through the Python API
@@ -2494,6 +2560,8 @@ python scripts/bench_library.py --profile standard --run-id my-library
 python scripts/bench_library.py --report build/bench/my-library
 # Replication over HTTP against replication between directories:
 cargo test --release --locked -p chronograph-core --test remote -- --ignored --nocapture
+# Incremental Datalog: fresh evaluation vs at() on transitive closure and same generation:
+cargo run --release --locked -p chronograph-core --example datalog_updates           # add -- --quick for the small graphs
 ```
 
 PowerShell: use `python scripts\bench.py ...` and `build\bench\...` paths. `bench_report.py

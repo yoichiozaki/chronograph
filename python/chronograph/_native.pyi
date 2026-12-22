@@ -21,6 +21,7 @@ __all__ = [
     "CommitInfo",
     "Components",
     "CoreNumbers",
+    "Datalog",
     "Diff",
     "Dominators",
     "Graph",
@@ -142,6 +143,7 @@ __all__ = [
     "cycle_graph",
     "dag_longest_path",
     "dag_longest_path_length",
+    "datalog",
     "degree_assortativity_coefficient",
     "degree_centrality",
     "degree_histogram",
@@ -1003,6 +1005,61 @@ class Dominators:
     def __copy__(self) -> Self: ...
     def __deepcopy__(self, memo: object, /) -> Self: ...
 
+DatalogValue = bool | int | float | str | list[AttrValue | None] | dict[str, AttrValue | None]
+DatalogInput = bool | int | float | str | Sequence[AttrInput | None] | Mapping[str, AttrInput | None]
+
+class DatalogStats(TypedDict):
+    mode: Mode
+    reason: str | None
+    version_steps: int
+    changed_facts: int
+    inserted_facts: int
+    deleted_facts: int
+    overdeleted_facts: int
+    rederived_facts: int
+    derivations: int
+    iterations: int
+    work: int
+    copied_blocks: int
+
+class DatalogStep(TypedDict):
+    relation: str
+    fact: tuple[DatalogValue, ...]
+    kind: Literal["snapshot", "fact", "rule"]
+    clause: int | None
+    text: str | None
+    bindings: dict[str, DatalogValue]
+    premises: list[int]
+
+@final
+class Datalog:
+    """Immutable materialization of a Datalog program on one version."""
+
+    def __new__(cls, _: Never, /) -> Self: ...
+    @property
+    def version_id(self) -> str: ...
+    @property
+    def snapshot(self) -> Snapshot: ...
+    @property
+    def program(self) -> str: ...
+    @property
+    def fact_count(self) -> int: ...
+    @property
+    def mode(self) -> Mode: ...
+    @property
+    def policy(self) -> Policy: ...
+    @property
+    def stats(self) -> DatalogStats: ...
+    def relations(self) -> dict[str, int]: ...
+    def relation(self, name: str) -> list[tuple[DatalogValue, ...]]: ...
+    def count(self, name: str) -> int: ...
+    def contains(self, name: str, fact: Sequence[DatalogInput]) -> bool: ...
+    def explain(self, name: str, fact: Sequence[DatalogInput]) -> list[DatalogStep] | None: ...
+    def with_policy(self, policy: Policy) -> Datalog: ...
+    def at(self, target: Snapshot) -> Datalog: ...
+    def __copy__(self) -> Self: ...
+    def __deepcopy__(self, memo: object, /) -> Self: ...
+
 @final
 class CommitInfo:
     """One commit of a repository's history (see :meth:`Repository.log`)."""
@@ -1189,6 +1246,14 @@ def core_numbers(snapshot: Snapshot, *, policy: Policy = "conservative") -> Core
 def max_flow(snapshot: Snapshot, source: str, sink: str, *, policy: Policy = "conservative") -> MaxFlow: ...
 def spanning_forest(snapshot: Snapshot, *, policy: Policy = "conservative") -> SpanningForest: ...
 def dominators(snapshot: Snapshot, root: str, *, policy: Policy = "conservative") -> Dominators: ...
+def datalog(
+    snapshot: Snapshot,
+    program: str,
+    *,
+    policy: Policy = "conservative",
+    max_facts: int = 10_000_000,
+    max_work: int = 1_000_000_000,
+) -> Datalog: ...
 def _pagerank(
     snapshot: Snapshot, damping: float, max_iterations: int, tolerance: float
 ) -> tuple[list[tuple[str, float]], int, bool]: ...

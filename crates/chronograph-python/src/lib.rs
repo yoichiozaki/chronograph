@@ -19,6 +19,7 @@ use pyo3::types::{
 
 mod algorithms;
 mod attrs;
+mod datalog;
 mod dominators;
 mod incremental;
 mod lp;
@@ -3300,6 +3301,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<spanning::PySpanningForest>()?;
     m.add_function(wrap_pyfunction!(spanning::spanning_forest, m)?)?;
     dominators::register(m)?;
+    datalog::register(m)?;
     m.add_function(wrap_pyfunction!(diff, m)?)?;
     m.add_function(wrap_pyfunction!(common_ancestor, m)?)?;
     m.add_function(wrap_pyfunction!(diff_since_common_ancestor, m)?)?;

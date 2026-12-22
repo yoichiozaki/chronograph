@@ -549,6 +549,54 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     leaves, 0.50–0.58× with 8 entries). Leaves of 8 entries stay: halving the memory of every
     retained version is the point of this layout, and the slower updates remain 17–71× faster than
     fresh builds.
+65. **Incremental Datalog: interned tuples in persistent B+ trees, counting, delete-and-rederive
+    in rank order and recomputed aggregate groups (issue #260).** `datalog` materializes a
+    program over the snapshot relations ([Datalog](datalog.md)) and moves with `at` like the
+    other indexes. Language: rules with `:-`, `!` or `not`, comparisons, `X = expression`,
+    checked 128-bit integer arithmetic (an overflow or a wrong type makes the literal false,
+    never a wrapped value), a few string functions and tests, Turtle-style IRIs and `@prefix` so
+    that RDFS and OWL 2 RL rules read naturally over the RDF view (`triple(S, P, O)` is
+    `pedge(S, O, P)`), and Soufflé's aggregate syntax `V = count : { body }`, `V = sum E : {
+    body }` (group variables are those shared with the rest of the rule, so no grouping clause is
+    needed). Equality is exact and typed (`1 != 1.0`, as for attributes); orderings compare
+    numbers by value. Program errors reuse `QuerySyntax` with a position (a character index in
+    Python, as for queries); `max_facts` and `max_work` raise the new `Error::LimitExceeded`
+    (Python `LimitExceededError`). Storage: values are interned (a persistent dictionary) and a
+    relation is a persistent B+ tree of fixed-width ID tuples with one `u64` per fact (a
+    derivation count or a rank), plus one secondary tree per column order the join plans read; an
+    update copies the paths it writes, versions share the rest and siblings never interfere.
+    Rejected: hash maps per version (a full copy per version, hash-order iteration) and hash
+    tries (no ordered prefix scans for joins). Evaluation is semi-naive with greedy join plans
+    (bound columns first, filters as soon as their variables are bound, snapshot relations on
+    ties); a fact's rank is the round that first derived it. Maintenance per stratum: counting
+    for non-recursive relations (Gupta, Mumick and Subrahmanian), with each changed literal read
+    against the new version before it and the old one after it so simultaneous changes count each
+    derivation once; delete and rederive for recursive relations, where deletion follows ranks:
+    facts that lost a derivation are checked in increasing rank order and kept when a derivation
+    from lower ranks remains, so overdeletion stops at facts with another well-founded
+    derivation while cyclic support cannot keep facts alive. This replaced plain DRed overdeletion
+    after the quick benchmark ([performance](performance.md#incremental-datalog-05)): on the
+    transitive closure of a 400-node DAG (60,406 facts), deleting one arc overdeleted 16,010 facts
+    on average before exhausting the budget, and the update rebuilt at 0.7 times the speed of a
+    fresh evaluation; with ranks it deleted 21 facts and ran 147 times faster. Rejected: counting
+    through recursion (counts on cycles never reach zero; exact per-round counts as in DBSP or
+    differential dataflow store a count per fact and round), and the backward search of Motik et
+    al.'s FBF, which can explore large proofs to save a deletion that rederivation recovers
+    anyway. Aggregates keep their groups in a hidden relation and recompute, from their body in
+    the new version, the groups whose matches changed (found through the changed literals, in the
+    old version for lost matches) rather than maintaining per-group multisets for `min` and `max`.
+    Negated atoms and aggregates of lower strata change for the keys whose truth or value differs
+    between the versions. Policies follow the other indexes: conservative maintains insertions
+    into programs without negation or aggregates and rebuilds, with the first deleting change as
+    the reason, otherwise (a changed attribute or label counts as a deletion); dynamic maintains
+    everything. The budget is half the work of the last full evaluation in the index's history
+    (at least 4,096 units, at most `max_work`), because a unit of incremental deletion work cost
+    about twice a unit of evaluation in the benchmark: with the full work as the budget, the two
+    adverse deletion batches of the quick benchmark took 3.8 and 7.2 times as long as a fresh
+    evaluation of their target, with half of it 2.1 and 3.9 times. Explanations take the first
+    rule in program order with an instance whose premises in the stratum have lower ranks
+    (smallest bindings first), which makes them well-founded; they may differ from those of a
+    fresh evaluation.
 67. **Exact linear programming with checked certificates; multicommodity flows by exact column
     generation (issue #262).** `chronograph_core::lp` solves linear programs with rational data
     exactly, and every answer carries a certificate that the solver checks in rational

@@ -578,6 +578,27 @@ assert cg.query(base, "MATCH (a)-->(b)-->(c) RETURN count(*)").value() == 3
 | `query(snapshot, text, params=None)` | Run a query; `params` maps parameter names (`$name`) to values. |
 | `QueryResult.columns`, `.rows`, `iter(r)`, `len(r)`, `.column(name)`, `.value()` | Column names; tuples of values; `{column: value}` dicts; row count; one column; the single value. |
 
+## Rules: `datalog`
+
+`cg.datalog(snapshot, program, *, policy="conservative", max_facts=10_000_000, max_work=1_000_000_000)`
+materializes a [Datalog](datalog.md) program — rules with recursion, stratified negation and
+aggregates over `node`, `edge`, `attr`, `label` and the other snapshot relations — as an index
+that follows versions like the others:
+
+```python
+rules = cg.datalog(base, "reach(X, Y) :- edge(X, Y).\nreach(X, Z) :- reach(X, Y), edge(Y, Z).")
+assert rules.contains("reach", ("Tokyo", "Fukuoka")) and rules.relations() == {"reach": 2}
+steps = rules.explain("reach", ("Tokyo", "Fukuoka"))
+assert steps is not None and steps[0]["kind"] == "rule" and steps[-1]["kind"] == "snapshot"
+```
+
+| Member | Description |
+|---|---|
+| `datalog(snapshot, program, *, policy="conservative", max_facts=10_000_000, max_work=1_000_000_000)` | Evaluate a program (`QuerySyntaxError` with `.position` for a malformed, unsafe or unstratifiable one; `LimitExceededError` above a limit). |
+| `Datalog.relation(name)`, `.count(name)`, `.contains(name, fact)`, `.relations()`, `.fact_count` | Sorted facts as tuples; their number; one fact; `{name: arity}` of the derived relations; all derived facts. |
+| `Datalog.explain(name, fact)` | A derivation as a list of step dicts (`relation`, `fact`, `kind`, `clause`, `text`, `bindings`, `premises`), or `None`. |
+| `Datalog.at(target)`, `.with_policy(policy)`, `.mode`, `.policy`, `.stats`, `.version_id`, `.snapshot`, `.program` | As for the other indexes; `stats` adds `changed_facts`, `inserted_facts`, `deleted_facts`, `overdeleted_facts`, `rederived_facts`, `derivations`, `iterations` and `work`. |
+
 ## Repositories: durable, shared histories
 
 A `Repository` stores whole histories on disk under their commit IDs, with named refs that any

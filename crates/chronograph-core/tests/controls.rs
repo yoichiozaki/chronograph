@@ -1003,4 +1003,192 @@ fn multicommodity_pricing_uses_the_edge_prices() {
     )
     .unwrap();
     assert_eq!(flow.value(), Some(&Rational::from(2)));
+fn datalog_dynamic(s: &chronograph_core::Snapshot, program: &str) -> chronograph_core::Datalog {
+    chronograph_core::Datalog::build_with(
+        s,
+        program,
+        chronograph_core::DatalogOptions::new().with_policy(UpdatePolicy::Dynamic),
+    )
+    .unwrap()
+}
+
+/// The facts of a relation, as strings.
+fn datalog_facts(d: &chronograph_core::Datalog, relation: &str) -> Vec<Vec<String>> {
+    d.relation(relation)
+        .unwrap()
+        .iter()
+        .map(|t| t.iter().map(|x| x.to_string()).collect())
+        .collect()
+}
+
+/// An index moved to `target` must hold what a fresh evaluation there holds.
+fn datalog_assert_fresh(d: &chronograph_core::Datalog, target: &chronograph_core::Snapshot) {
+    let fresh = datalog_dynamic(target, d.program());
+    for (relation, _) in fresh.relations() {
+        assert_eq!(
+            datalog_facts(d, &relation),
+            datalog_facts(&fresh, &relation),
+            "{relation}"
+        );
+    }
+}
+
+const DATALOG_TC: &str = "tc(X, Y) :- edge(X, Y).\ntc(X, Z) :- tc(X, Y), edge(Y, Z).";
+
+/// A recursive fact deleted with one of its derivations comes back through another one.
+#[test]
+fn datalog_deletion_rederives_facts_with_another_derivation() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b", "c"]).unwrap();
+    g.add_edges([("a", "b", 1), ("b", "c", 1), ("a", "c", 1)])
+        .unwrap();
+    let d = datalog_dynamic(&g.commit(""), DATALOG_TC);
+    g.remove_edge("a", "c").unwrap();
+    let target = g.commit("");
+    let moved = d.at(&target).unwrap();
+    assert_eq!(moved.mode(), UpdateMode::Incremental);
+    assert_eq!(moved.count("tc").unwrap(), 3);
+    datalog_assert_fresh(&moved, &target);
+}
+
+/// Facts of one rank that only derive each other must go together: neither may keep the
+/// other alive.
+#[test]
+fn datalog_facts_that_only_support_each_other_are_deleted() {
+    let mut g = Graph::directed();
+    g.add_nodes(["s", "x", "y"]).unwrap();
+    g.add_edges([("s", "x", 1), ("s", "y", 1), ("x", "y", 1), ("y", "x", 1)])
+        .unwrap();
+    let d = datalog_dynamic(&g.commit(""), DATALOG_TC);
+    g.remove_edge("s", "x").unwrap();
+    g.remove_edge("s", "y").unwrap();
+    let target = g.commit("");
+    let moved = d.at(&target).unwrap();
+    assert_eq!(moved.mode(), UpdateMode::Incremental);
+    datalog_assert_fresh(&moved, &target);
+}
+
+/// Deleting a recursive fact rechecks the facts derived through it, transitively.
+#[test]
+fn datalog_deletions_reach_facts_derived_through_deleted_ones() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b", "c", "d"]).unwrap();
+    g.add_edges([("a", "b", 1), ("b", "c", 1), ("c", "d", 1)])
+        .unwrap();
+    let d = datalog_dynamic(&g.commit(""), DATALOG_TC);
+    g.remove_edge("a", "b").unwrap();
+    let target = g.commit("");
+    let moved = d.at(&target).unwrap();
+    assert_eq!(moved.mode(), UpdateMode::Incremental);
+    datalog_assert_fresh(&moved, &target);
+}
+
+/// Counting: a derivation whose two literals became true in the same update counts once, so
+/// losing one of them later removes the fact.
+#[test]
+fn datalog_counting_counts_a_derivation_gained_twice_once() {
+    let program = "two(X, Z) :- edge(X, Y), edge(Y, Z).";
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b", "c"]).unwrap();
+    let d = datalog_dynamic(&g.commit(""), program);
+    g.add_edges([("a", "b", 1), ("b", "c", 1)]).unwrap();
+    let d = d.at(&g.commit("")).unwrap();
+    assert_eq!(d.count("two").unwrap(), 1);
+    g.remove_edge("a", "b").unwrap();
+    let target = g.commit("");
+    let moved = d.at(&target).unwrap();
+    assert_eq!(moved.mode(), UpdateMode::Incremental);
+    assert_eq!(moved.count("two").unwrap(), 0);
+    datalog_assert_fresh(&moved, &target);
+}
+
+/// A fact under negation goes when the negated relation gains the fact it was missing.
+#[test]
+fn datalog_negation_follows_the_negated_relation() {
+    let program = "linked(X) :- edge(X, _).\nisolated(X) :- node(X), !linked(X).";
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b"]).unwrap();
+    let d = datalog_dynamic(&g.commit(""), program);
+    assert_eq!(d.count("isolated").unwrap(), 2);
+    g.add_edge("a", "b", 1).unwrap();
+    let target = g.commit("");
+    let moved = d.at(&target).unwrap();
+    assert_eq!(moved.mode(), UpdateMode::Incremental);
+    assert_eq!(
+        datalog_facts(&moved, "isolated"),
+        vec![vec!["\"b\"".to_string()]]
+    );
+    datalog_assert_fresh(&moved, &target);
+}
+
+/// An aggregate group whose matches were all lost in one update (each through both of its
+/// literals) is recomputed: lost matches are found in the previous version.
+#[test]
+fn datalog_aggregate_groups_follow_lost_matches() {
+    let program = "paths(X, N) :- node(X), N = count : { edge(X, Y), edge(Y, _) }.";
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b", "c"]).unwrap();
+    g.add_edges([("a", "b", 1), ("b", "c", 1)]).unwrap();
+    let d = datalog_dynamic(&g.commit(""), program);
+    assert!(d.contains("paths", &["a".into(), 1.into()]).unwrap());
+    g.remove_edge("a", "b").unwrap();
+    g.remove_edge("b", "c").unwrap();
+    let target = g.commit("");
+    let moved = d.at(&target).unwrap();
+    assert_eq!(moved.mode(), UpdateMode::Incremental);
+    assert!(moved.contains("paths", &["a".into(), 0.into()]).unwrap());
+    datalog_assert_fresh(&moved, &target);
+}
+
+/// The conservative policy does not maintain deletions: it rebuilds and says why.
+#[test]
+fn datalog_conservative_policy_rebuilds_after_a_deletion() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b", "c"]).unwrap();
+    g.add_edges([("a", "b", 1), ("b", "c", 1)]).unwrap();
+    let d = chronograph_core::datalog(&g.commit(""), DATALOG_TC).unwrap();
+    assert_eq!(d.policy(), UpdatePolicy::Conservative);
+    g.remove_edge("a", "b").unwrap();
+    let moved = d.at(&g.commit("")).unwrap();
+    assert_eq!(moved.mode(), UpdateMode::Rebuild);
+    assert!(moved.stats().reason.is_some());
+}
+
+/// Sibling versions moved from one index get their own results.
+#[test]
+fn datalog_sibling_results_are_independent() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b", "c", "d"]).unwrap();
+    g.add_edge("a", "b", 1).unwrap();
+    let base = g.commit("");
+    let d = datalog_dynamic(&base, DATALOG_TC);
+    let mut left = base.branch();
+    left.add_edge("b", "c", 1).unwrap();
+    let left = left.commit("");
+    let mut right = base.branch();
+    right.add_edge("b", "d", 1).unwrap();
+    let right = right.commit("");
+    for target in [&left, &right] {
+        datalog_assert_fresh(&d.at(target).unwrap(), target);
+    }
+    datalog_assert_fresh(&d, &base);
+}
+
+/// An explanation never uses a fact to justify itself, even when the recursive rule comes first
+/// and the fact lies on a cycle.
+#[test]
+fn datalog_explanations_never_justify_a_fact_by_itself() {
+    let program = "tc(X, Z) :- tc(X, Y), edge(Y, Z).\ntc(X, Y) :- edge(X, Y).";
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b"]).unwrap();
+    g.add_edges([("a", "b", 1), ("b", "a", 1)]).unwrap();
+    let d = datalog_dynamic(&g.commit(""), program);
+    for fact in d.relation("tc").unwrap() {
+        let steps = d.explain("tc", &fact).unwrap().unwrap();
+        for (k, step) in steps.iter().enumerate() {
+            if let chronograph_core::datalog::StepKind::Rule { premises, .. } = &step.kind {
+                assert!(premises.iter().all(|p| *p > k), "{steps:?}");
+            }
+        }
+    }
 }

@@ -1,0 +1,888 @@
+//! Lexer and recursive-descent parser of the Datalog language (see the [module docs](super)).
+
+use std::collections::BTreeMap;
+
+use crate::error::{Error, Result};
+
+use super::term::Term;
+
+/// A parsed program: its clauses in text order.
+pub(crate) struct ProgramAst {
+    pub(crate) clauses: Vec<ClauseAst>,
+}
+
+/// A fact (`body` empty) or a rule, with the byte range of its text.
+pub(crate) struct ClauseAst {
+    pub(crate) head: AtomAst,
+    pub(crate) body: Vec<LitAst>,
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    /// Whether the clause has a body (`:-`), even an empty one is not allowed.
+    pub(crate) is_rule: bool,
+}
+
+pub(crate) struct AtomAst {
+    pub(crate) name: String,
+    pub(crate) pos: usize,
+    pub(crate) args: Vec<ArgAst>,
+}
+
+pub(crate) enum ArgAst {
+    Var(String, usize),
+    Wild(usize),
+    Const(Term, usize),
+}
+
+impl ArgAst {
+    pub(crate) fn pos(&self) -> usize {
+        match self {
+            ArgAst::Var(_, p) | ArgAst::Wild(p) | ArgAst::Const(_, p) => *p,
+        }
+    }
+}
+
+pub(crate) enum LitAst {
+    Atom(AtomAst),
+    Neg(AtomAst),
+    Test {
+        neg: bool,
+        test: TestFn,
+        args: Vec<ExprAst>,
+        pos: usize,
+    },
+    Cmp {
+        op: CmpOp,
+        lhs: ExprAst,
+        rhs: ExprAst,
+        pos: usize,
+    },
+    Agg {
+        var: String,
+        var_pos: usize,
+        func: AggFn,
+        expr: Option<ExprAst>,
+        body: Vec<LitAst>,
+        pos: usize,
+    },
+}
+
+pub(crate) enum ExprAst {
+    Var(String, usize),
+    Const(Term),
+    Neg(Box<ExprAst>),
+    Bin(BinOp, Box<ExprAst>, Box<ExprAst>),
+    Call(Func, Vec<ExprAst>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CmpOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+}
+
+/// Built-in functions of expressions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Func {
+    Strlen,
+    Concat,
+    Substr,
+    Lower,
+    Upper,
+    ToString,
+    ToInt,
+}
+
+/// Built-in tests (body literals that hold or not).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TestFn {
+    StartsWith,
+    EndsWith,
+    Contains,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AggFn {
+    Count,
+    Sum,
+    Min,
+    Max,
+}
+
+const FUNCS: [(&str, Func, usize, bool); 7] = [
+    ("strlen", Func::Strlen, 1, false),
+    ("concat", Func::Concat, 1, true),
+    ("substr", Func::Substr, 3, false),
+    ("lower", Func::Lower, 1, false),
+    ("upper", Func::Upper, 1, false),
+    ("to_string", Func::ToString, 1, false),
+    ("to_int", Func::ToInt, 1, false),
+];
+
+const TESTS: [(&str, TestFn); 3] = [
+    ("starts_with", TestFn::StartsWith),
+    ("ends_with", TestFn::EndsWith),
+    ("contains", TestFn::Contains),
+];
+
+fn func(name: &str) -> Option<(Func, usize, bool)> {
+    FUNCS.iter().find(|f| f.0 == name).map(|f| (f.1, f.2, f.3))
+}
+
+fn test_fn(name: &str) -> Option<TestFn> {
+    TESTS.iter().find(|t| t.0 == name).map(|t| t.1)
+}
+
+fn agg_fn(name: &str) -> Option<AggFn> {
+    Some(match name {
+        "count" => AggFn::Count,
+        "sum" => AggFn::Sum,
+        "min" => AggFn::Min,
+        "max" => AggFn::Max,
+        _ => return None,
+    })
+}
+
+/// Why a lowercase name cannot name a relation, if it cannot.
+fn reserved(name: &str) -> Option<&'static str> {
+    if matches!(name, "not" | "true" | "false") {
+        Some("a keyword")
+    } else if func(name).is_some() {
+        Some("a built-in function")
+    } else if test_fn(name).is_some() {
+        Some("a built-in test")
+    } else {
+        None
+    }
+}
+
+/// Prefixes every program starts with (a `@prefix` directive may redefine them).
+pub(crate) const DEFAULT_PREFIXES: [(&str, &str); 4] = [
+    ("owl", "http://www.w3.org/2002/07/owl#"),
+    ("rdf", "http://www.w3.org/1999/02/22-rdf-syntax-ns#"),
+    ("rdfs", "http://www.w3.org/2000/01/rdf-schema#"),
+    ("xsd", "http://www.w3.org/2001/XMLSchema#"),
+];
+
+pub(crate) fn syntax_error(message: impl Into<String>, position: usize) -> Error {
+    Error::QuerySyntax {
+        message: message.into(),
+        position,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Tok {
+    /// A name starting with a lowercase letter: relations, keywords, built-ins.
+    Lower(String),
+    /// A variable: a name starting with an uppercase letter or `_` and a letter or digit.
+    Upper(String),
+    /// The anonymous variable `_`.
+    Wild,
+    Str(String),
+    /// The magnitude of an integer literal (a minus sign is a separate token).
+    Int(u128),
+    Float(f64),
+    Iri(String),
+    PName(String, String),
+    /// `@prefix`.
+    Prefix,
+    Sym(&'static str),
+    End,
+}
+
+/// Longest symbols first.
+const SYMBOLS: [&str; 20] = [
+    ":-", "!=", "<=", ">=", "(", ")", ",", ".", "!", "<", ">", "=", "+", "-", "*", "/", "%", ":",
+    "{", "}",
+];
+
+struct Lexer<'a> {
+    src: &'a str,
+    pos: usize,
+}
+
+fn is_name_start(c: char) -> bool {
+    c.is_ascii_alphabetic()
+}
+
+fn is_name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+fn is_local_start(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+fn is_local_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')
+}
+
+fn is_iri_char(c: char) -> bool {
+    !(c <= ' ' || matches!(c, '<' | '>' | '"' | '{' | '}' | '|' | '^' | '`' | '\\'))
+}
+
+impl<'a> Lexer<'a> {
+    fn tokens(src: &'a str) -> Result<Vec<(Tok, usize)>> {
+        let mut lx = Lexer { src, pos: 0 };
+        let mut out = Vec::new();
+        loop {
+            lx.skip_space()?;
+            let start = lx.pos;
+            let Some(c) = lx.peek() else {
+                out.push((Tok::End, start));
+                return Ok(out);
+            };
+            let tok = if c.is_ascii_digit() {
+                lx.number()?
+            } else if c == '"' || c == '\'' {
+                Tok::Str(lx.string(c)?)
+            } else if c == '<'
+                && let Some(iri) = lx.iri()
+            {
+                Tok::Iri(iri)
+            } else if c == '@' {
+                lx.pos += 1;
+                let word = lx.take_while(is_name_char);
+                if word != "prefix" {
+                    return Err(syntax_error("expected @prefix", start));
+                }
+                Tok::Prefix
+            } else if c == '_' && !lx.src[lx.pos + 1..].starts_with(is_name_char) {
+                lx.pos += 1;
+                Tok::Wild
+            } else if is_name_start(c) || c == '_' {
+                let name = lx.take_while(is_name_char).to_owned();
+                let rest = &lx.src[lx.pos..];
+                if c != '_'
+                    && let Some(local) = rest.strip_prefix(':')
+                    && local.starts_with(is_local_start)
+                {
+                    lx.pos += 1;
+                    let mut local = lx.take_while(is_local_char);
+                    // A local name does not end with a dot (the clause terminator follows).
+                    while let Some(shorter) = local.strip_suffix('.') {
+                        lx.pos -= 1;
+                        local = shorter;
+                    }
+                    Tok::PName(name, local.to_owned())
+                } else if c.is_ascii_lowercase() {
+                    Tok::Lower(name)
+                } else {
+                    Tok::Upper(name)
+                }
+            } else {
+                let rest = &lx.src[lx.pos..];
+                match SYMBOLS.iter().find(|s| rest.starts_with(**s)) {
+                    Some(s) => {
+                        lx.pos += s.len();
+                        Tok::Sym(s)
+                    }
+                    None => {
+                        return Err(syntax_error(format!("unexpected character {c:?}"), start));
+                    }
+                }
+            };
+            out.push((tok, start));
+        }
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.src[self.pos..].chars().next()
+    }
+
+    fn take_while(&mut self, f: impl Fn(char) -> bool) -> &'a str {
+        let start = self.pos;
+        while let Some(c) = self.peek() {
+            if !f(c) {
+                break;
+            }
+            self.pos += c.len_utf8();
+        }
+        &self.src[start..self.pos]
+    }
+
+    fn skip_space(&mut self) -> Result<()> {
+        loop {
+            self.take_while(char::is_whitespace);
+            let rest = &self.src[self.pos..];
+            if rest.starts_with("//") {
+                self.take_while(|c| c != '\n');
+            } else if let Some(body) = rest.strip_prefix("/*") {
+                match body.find("*/") {
+                    Some(end) => self.pos += end + 4,
+                    None => return Err(syntax_error("unterminated comment", self.pos)),
+                }
+            } else {
+                return Ok(());
+            }
+        }
+    }
+
+    fn number(&mut self) -> Result<Tok> {
+        let start = self.pos;
+        self.take_while(|c| c.is_ascii_digit());
+        let mut float = false;
+        let rest = &self.src[self.pos..];
+        if rest.starts_with('.') && rest[1..].starts_with(|c: char| c.is_ascii_digit()) {
+            float = true;
+            self.pos += 1;
+            self.take_while(|c| c.is_ascii_digit());
+        }
+        let rest = &self.src[self.pos..];
+        if rest.starts_with(['e', 'E']) {
+            let exp = rest[1..].strip_prefix(['+', '-']).unwrap_or(&rest[1..]);
+            if exp.starts_with(|c: char| c.is_ascii_digit()) {
+                float = true;
+                self.pos += rest.len() - exp.len();
+                self.take_while(|c| c.is_ascii_digit());
+            }
+        }
+        let text = &self.src[start..self.pos];
+        if float {
+            text.parse::<f64>()
+                .map(Tok::Float)
+                .map_err(|_| syntax_error("invalid number", start))
+        } else {
+            text.parse::<u128>()
+                .map(Tok::Int)
+                .map_err(|_| syntax_error("integer literal out of range", start))
+        }
+    }
+
+    fn string(&mut self, quote: char) -> Result<String> {
+        let start = self.pos;
+        self.pos += 1;
+        let mut out = String::new();
+        loop {
+            let Some(c) = self.peek() else {
+                return Err(syntax_error("unterminated string", start));
+            };
+            let at = self.pos;
+            self.pos += c.len_utf8();
+            match c {
+                c if c == quote => return Ok(out),
+                '\\' => {
+                    let Some(e) = self.peek() else {
+                        return Err(syntax_error("unterminated string", start));
+                    };
+                    self.pos += e.len_utf8();
+                    match e {
+                        '\\' | '"' | '\'' => out.push(e),
+                        'n' => out.push('\n'),
+                        't' => out.push('\t'),
+                        'r' => out.push('\r'),
+                        'u' | 'U' => {
+                            let n = if e == 'u' { 4 } else { 8 };
+                            let digits = self.src.get(self.pos..self.pos + n).unwrap_or("");
+                            let code = (digits.len() == n
+                                && digits.chars().all(|c| c.is_ascii_hexdigit()))
+                            .then(|| u32::from_str_radix(digits, 16).ok())
+                            .flatten()
+                            .and_then(char::from_u32)
+                            .ok_or_else(|| syntax_error("invalid \\u escape", at))?;
+                            self.pos += n;
+                            out.push(code);
+                        }
+                        _ => return Err(syntax_error(format!("invalid escape \\{e}"), at)),
+                    }
+                }
+                _ => out.push(c),
+            }
+        }
+    }
+
+    /// An IRI `<scheme:...>` at the current position, consumed; `None` (nothing consumed) if
+    /// the text there is not one (then `<` is a comparison).
+    fn iri(&mut self) -> Option<String> {
+        let rest = &self.src[self.pos + 1..];
+        let scheme_end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || "+-.".contains(c)))?;
+        if scheme_end == 0
+            || !rest.starts_with(|c: char| c.is_ascii_alphabetic())
+            || !rest[scheme_end..].starts_with(':')
+        {
+            return None;
+        }
+        let body_end = rest.find(|c: char| !is_iri_char(c))?;
+        if !rest[body_end..].starts_with('>') {
+            return None;
+        }
+        let iri = rest[..body_end].to_owned();
+        self.pos += body_end + 2;
+        Some(iri)
+    }
+}
+
+struct Parser {
+    toks: Vec<(Tok, usize)>,
+    i: usize,
+    prefixes: BTreeMap<String, String>,
+}
+
+/// Parses a program (see the [module documentation](super)).
+pub(crate) fn parse(src: &str) -> Result<ProgramAst> {
+    let toks = Lexer::tokens(src)?;
+    let prefixes = DEFAULT_PREFIXES
+        .iter()
+        .map(|(p, iri)| (p.to_string(), iri.to_string()))
+        .collect();
+    let mut p = Parser {
+        toks,
+        i: 0,
+        prefixes,
+    };
+    let mut clauses = Vec::new();
+    while *p.peek() != Tok::End {
+        if *p.peek() == Tok::Prefix {
+            p.directive()?;
+        } else {
+            clauses.push(p.clause()?);
+        }
+    }
+    Ok(ProgramAst { clauses })
+}
+
+impl Parser {
+    fn peek(&self) -> &Tok {
+        &self.toks[self.i].0
+    }
+
+    fn peek_at(&self, k: usize) -> &Tok {
+        &self.toks[(self.i + k).min(self.toks.len() - 1)].0
+    }
+
+    fn pos(&self) -> usize {
+        self.toks[self.i].1
+    }
+
+    fn next(&mut self) -> Tok {
+        let t = self.toks[self.i].0.clone();
+        if self.i + 1 < self.toks.len() {
+            self.i += 1;
+        }
+        t
+    }
+
+    fn is(&self, sym: &str) -> bool {
+        matches!(self.peek(), Tok::Sym(s) if *s == sym)
+    }
+
+    fn eat(&mut self, sym: &str) -> bool {
+        if self.is(sym) {
+            self.next();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect(&mut self, sym: &str, what: &str) -> Result<()> {
+        if self.eat(sym) {
+            Ok(())
+        } else {
+            Err(syntax_error(format!("expected {what}"), self.pos()))
+        }
+    }
+
+    fn directive(&mut self) -> Result<()> {
+        self.next();
+        let at = self.pos();
+        let name = match self.next() {
+            Tok::Lower(n) | Tok::Upper(n) => n,
+            _ => return Err(syntax_error("expected a prefix name", at)),
+        };
+        self.expect(":", "':' after the prefix name")?;
+        let at = self.pos();
+        let Tok::Iri(iri) = self.next() else {
+            return Err(syntax_error("expected an IRI in angle brackets", at));
+        };
+        self.expect(".", "'.' after the @prefix directive")?;
+        self.prefixes.insert(name, iri);
+        Ok(())
+    }
+
+    fn clause(&mut self) -> Result<ClauseAst> {
+        let start = self.pos();
+        let head = self.atom()?;
+        let mut body = Vec::new();
+        let is_rule = self.eat(":-");
+        if is_rule {
+            loop {
+                body.push(self.literal()?);
+                if !self.eat(",") {
+                    break;
+                }
+            }
+        }
+        if !self.is(".") {
+            let what = if is_rule {
+                "',' or '.' after a literal"
+            } else {
+                "':-' or '.' after the head"
+            };
+            return Err(syntax_error(format!("expected {what}"), self.pos()));
+        }
+        let end = self.pos() + 1;
+        self.next();
+        Ok(ClauseAst {
+            head,
+            body,
+            start,
+            end,
+            is_rule,
+        })
+    }
+
+    fn atom(&mut self) -> Result<AtomAst> {
+        let pos = self.pos();
+        let name = match self.next() {
+            Tok::Lower(n) => n,
+            Tok::Upper(_) | Tok::Wild => {
+                return Err(syntax_error(
+                    "expected a relation name (relation names start with a lowercase letter)",
+                    pos,
+                ));
+            }
+            _ => return Err(syntax_error("expected a relation name", pos)),
+        };
+        if let Some(what) = reserved(&name) {
+            return Err(syntax_error(
+                format!("{name:?} is {what} and cannot name a relation"),
+                pos,
+            ));
+        }
+        let mut args = Vec::new();
+        if self.eat("(") && !self.eat(")") {
+            loop {
+                args.push(self.arg()?);
+                if self.eat(")") {
+                    break;
+                }
+                self.expect(",", "',' or ')' in the argument list")?;
+            }
+        }
+        Ok(AtomAst { name, pos, args })
+    }
+
+    fn arg(&mut self) -> Result<ArgAst> {
+        let pos = self.pos();
+        match self.peek().clone() {
+            Tok::Upper(v) => {
+                self.next();
+                Ok(ArgAst::Var(v, pos))
+            }
+            Tok::Wild => {
+                self.next();
+                Ok(ArgAst::Wild(pos))
+            }
+            _ => match self.constant()? {
+                Some(t) => Ok(ArgAst::Const(t, pos)),
+                None => Err(syntax_error("expected a variable, '_' or a constant", pos)),
+            },
+        }
+    }
+
+    /// A constant at the current position (with an optional minus sign for numbers), consumed;
+    /// `None` (nothing consumed) if there is none.
+    fn constant(&mut self) -> Result<Option<Term>> {
+        let pos = self.pos();
+        let negative = self.is("-") && matches!(self.peek_at(1), Tok::Int(_) | Tok::Float(_));
+        if negative {
+            self.next();
+        }
+        let t = match self.peek().clone() {
+            Tok::Int(m) => {
+                let value = if negative {
+                    0i128.checked_sub_unsigned(m)
+                } else {
+                    i128::try_from(m).ok()
+                };
+                Term::Int(value.ok_or_else(|| syntax_error("integer literal out of range", pos))?)
+            }
+            Tok::Float(x) => Term::Float(if negative { -x } else { x }),
+            Tok::Str(s) => Term::from(s),
+            Tok::Iri(iri) => Term::from(iri),
+            Tok::PName(prefix, local) => match self.prefixes.get(&prefix) {
+                Some(iri) => Term::from(format!("{iri}{local}")),
+                None => {
+                    return Err(syntax_error(
+                        format!("undeclared prefix {prefix:?} (declare it with @prefix)"),
+                        pos,
+                    ));
+                }
+            },
+            Tok::Lower(w) if w == "true" => Term::Bool(true),
+            Tok::Lower(w) if w == "false" => Term::Bool(false),
+            _ => return Ok(None),
+        };
+        self.next();
+        Ok(Some(t))
+    }
+
+    fn literal(&mut self) -> Result<LitAst> {
+        let pos = self.pos();
+        let negated = self.is("!")
+            || (matches!(self.peek(), Tok::Lower(w) if w == "not")
+                && matches!(self.peek_at(1), Tok::Lower(_)));
+        if negated {
+            self.next();
+            if let Tok::Lower(name) = self.peek().clone()
+                && let Some(test) = test_fn(&name)
+            {
+                return self.test(test, true, pos);
+            }
+            return Ok(LitAst::Neg(self.atom()?));
+        }
+        if let Tok::Lower(name) = self.peek().clone() {
+            if let Some(test) = test_fn(&name) {
+                return self.test(test, false, pos);
+            }
+            if func(&name).is_none() && name != "true" && name != "false" {
+                return Ok(LitAst::Atom(self.atom()?));
+            }
+        }
+        if let (Tok::Upper(var), Tok::Sym("="), Tok::Lower(agg)) =
+            (self.peek().clone(), self.peek_at(1), self.peek_at(2))
+            && let Some(f) = agg_fn(agg)
+            && !matches!(self.peek_at(3), Tok::Sym("("))
+        {
+            self.next();
+            self.next();
+            self.next();
+            return self.aggregate(var, pos, f, pos);
+        }
+        let lhs = self.expr()?;
+        let at = self.pos();
+        let op = match self.peek() {
+            Tok::Sym("=") => CmpOp::Eq,
+            Tok::Sym("!=") => CmpOp::Ne,
+            Tok::Sym("<") => CmpOp::Lt,
+            Tok::Sym("<=") => CmpOp::Le,
+            Tok::Sym(">") => CmpOp::Gt,
+            Tok::Sym(">=") => CmpOp::Ge,
+            _ => {
+                return Err(syntax_error(
+                    "expected a comparison (=, !=, <, <=, >, >=)",
+                    at,
+                ));
+            }
+        };
+        self.next();
+        let rhs = self.expr()?;
+        Ok(LitAst::Cmp { op, lhs, rhs, pos })
+    }
+
+    fn test(&mut self, test: TestFn, neg: bool, pos: usize) -> Result<LitAst> {
+        let at = self.pos();
+        self.next();
+        let args = self.call_args()?;
+        if args.len() != 2 {
+            return Err(syntax_error("this test takes 2 arguments", at));
+        }
+        Ok(LitAst::Test {
+            neg,
+            test,
+            args,
+            pos,
+        })
+    }
+
+    fn aggregate(
+        &mut self,
+        var: String,
+        var_pos: usize,
+        func: AggFn,
+        pos: usize,
+    ) -> Result<LitAst> {
+        let expr = if func == AggFn::Count {
+            None
+        } else {
+            Some(self.expr()?)
+        };
+        self.expect(":", "':' before the aggregate's body")?;
+        self.expect("{", "'{' to open the aggregate's body")?;
+        let mut body = Vec::new();
+        loop {
+            body.push(self.literal()?);
+            if !self.eat(",") {
+                break;
+            }
+        }
+        self.expect("}", "',' or '}' in the aggregate's body")?;
+        Ok(LitAst::Agg {
+            var,
+            var_pos,
+            func,
+            expr,
+            body,
+            pos,
+        })
+    }
+
+    fn call_args(&mut self) -> Result<Vec<ExprAst>> {
+        self.expect("(", "'('")?;
+        let mut args = Vec::new();
+        if self.eat(")") {
+            return Ok(args);
+        }
+        loop {
+            args.push(self.expr()?);
+            if self.eat(")") {
+                return Ok(args);
+            }
+            self.expect(",", "',' or ')' in the argument list")?;
+        }
+    }
+
+    fn expr(&mut self) -> Result<ExprAst> {
+        let mut lhs = self.product()?;
+        loop {
+            let op = match self.peek() {
+                Tok::Sym("+") => BinOp::Add,
+                Tok::Sym("-") => BinOp::Sub,
+                _ => return Ok(lhs),
+            };
+            self.next();
+            let rhs = self.product()?;
+            lhs = ExprAst::Bin(op, Box::new(lhs), Box::new(rhs));
+        }
+    }
+
+    fn product(&mut self) -> Result<ExprAst> {
+        let mut lhs = self.unary()?;
+        loop {
+            let op = match self.peek() {
+                Tok::Sym("*") => BinOp::Mul,
+                Tok::Sym("/") => BinOp::Div,
+                Tok::Sym("%") => BinOp::Mod,
+                _ => return Ok(lhs),
+            };
+            self.next();
+            let rhs = self.unary()?;
+            lhs = ExprAst::Bin(op, Box::new(lhs), Box::new(rhs));
+        }
+    }
+
+    fn unary(&mut self) -> Result<ExprAst> {
+        if self.is("-") && !matches!(self.peek_at(1), Tok::Int(_) | Tok::Float(_)) {
+            self.next();
+            return Ok(ExprAst::Neg(Box::new(self.unary()?)));
+        }
+        self.primary()
+    }
+
+    fn primary(&mut self) -> Result<ExprAst> {
+        let pos = self.pos();
+        if let Some(t) = self.constant()? {
+            return Ok(ExprAst::Const(t));
+        }
+        match self.peek().clone() {
+            Tok::Upper(v) => {
+                self.next();
+                Ok(ExprAst::Var(v, pos))
+            }
+            Tok::Wild => Err(syntax_error("'_' cannot appear in an expression", pos)),
+            Tok::Lower(name) => {
+                let Some((f, arity, variadic)) = func(&name) else {
+                    return Err(syntax_error(
+                        format!(
+                            "unknown function {name:?} (relations cannot appear in expressions)"
+                        ),
+                        pos,
+                    ));
+                };
+                self.next();
+                let args = self.call_args()?;
+                if args.len() < arity || (!variadic && args.len() > arity) {
+                    let n = if variadic {
+                        format!("at least {arity}")
+                    } else {
+                        arity.to_string()
+                    };
+                    return Err(syntax_error(
+                        format!("{name} takes {n} argument(s), not {}", args.len()),
+                        pos,
+                    ));
+                }
+                Ok(ExprAst::Call(f, args))
+            }
+            Tok::Sym("(") => {
+                self.next();
+                let e = self.expr()?;
+                self.expect(")", "')'")?;
+                Ok(e)
+            }
+            _ => Err(syntax_error("expected an expression", pos)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn err(src: &str) -> (String, usize) {
+        match parse(src) {
+            Err(Error::QuerySyntax { message, position }) => (message, position),
+            Err(e) => panic!("unexpected error {e}"),
+            Ok(_) => panic!("{src:?} parsed"),
+        }
+    }
+
+    #[test]
+    fn programs_parse() {
+        let p = parse(
+            "@prefix ex: <http://example.org/> .\n\
+             // a comment\n\
+             tc(X, Y) :- edge(X, Y).\n\
+             tc(X, Z) :- tc(X, Y), edge(Y, Z), X != Z, !blocked(Z), not stop(Z).\n\
+             deg(X, N) :- node(X), N = count : { edge(X, _) }.\n\
+             w(X, S) :- node(X), S = sum W + 1 : { edge(X, _, W), W >= -3 }.\n\
+             t(ex:a, rdf:type, <http://x.org/y>, 'it\\'s', -1.5e3, true).\n\
+             z :- p(X), Y = concat(X, \"!\"), strlen(Y) > 2, starts_with(Y, \"a\").",
+        )
+        .unwrap();
+        assert_eq!(p.clauses.len(), 6);
+        let fact = &p.clauses[4];
+        assert!(!fact.is_rule);
+        match &fact.head.args[0] {
+            ArgAst::Const(Term::Str(s), _) => assert_eq!(&**s, "http://example.org/a"),
+            _ => panic!(),
+        }
+        match &fact.head.args[1] {
+            ArgAst::Const(Term::Str(s), _) => {
+                assert_eq!(&**s, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type")
+            }
+            _ => panic!(),
+        }
+        assert!(matches!(&fact.head.args[4], ArgAst::Const(Term::Float(x), _) if *x == -1500.0));
+        assert_eq!(p.clauses[5].head.args.len(), 0);
+    }
+
+    #[test]
+    fn errors_have_positions() {
+        assert_eq!(err("p(X) :- q(X)").1, 12);
+        assert_eq!(err("p(X) :- q(X), ex:a = X.").1, 14);
+        assert_eq!(err("P(X) :- q(X).").1, 0);
+        assert_eq!(err("count(X) :- q(X), strlen(X, Y) = 1.").1, 18);
+        assert_eq!(err("p(\"abc).").1, 2);
+        assert_eq!(
+            err("p(X) :- q(X), X = 99999999999999999999999999999999999999999.").1,
+            18
+        );
+        assert_eq!(err("contains(X) :- q(X).").1, 0);
+        assert_eq!(err("p(X) :- q(X) /* open").1, 13);
+    }
+}

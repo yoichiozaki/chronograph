@@ -1,0 +1,672 @@
+//! Incremental Datalog: recursive rules over the versions of a graph, with stratified
+//! negation, aggregation and explanations.
+//!
+//! A program is a list of facts and rules over the relations of a snapshot (below) and the
+//! relations it defines itself. [`Datalog`] materializes every relation the program defines,
+//! and [`Datalog::at`] moves the materialization to a descendant version: counting maintains
+//! non-recursive relations, delete-and-rederive with ranks the recursive ones, and aggregates
+//! recompute the groups whose inputs changed. The result always equals a fresh evaluation on
+//! the target version.
+//!
+//! ```text
+//! @prefix ex: <http://example.org/> .                    prefixes for IRIs (rdf, rdfs, owl, xsd are predeclared)
+//! start("a").                                            a fact
+//! reach(X) :- start(X).                                  a rule
+//! reach(Y) :- reach(X), edge(X, Y), !blocked(Y).         recursion and negation
+//! deg(X, N) :- node(X), N = count : { edge(X, _) }.      aggregates: count, sum E, min E, max E
+//! far(X) :- deg(X, N), N >= 2, M = N * 2 + 1, M != 7.    comparisons and checked integer arithmetic
+//! ```
+//!
+//! * **Terms.** Variables start with an uppercase letter or `_` and a letter (`X`, `_tmp`);
+//!   `_` alone is anonymous (a fresh variable at each occurrence; inside a negated atom, "any
+//!   value"). Constants are strings (`"a"` or `'a'`, with `\n \t \r \\ \" \' \uXXXX
+//!   \UXXXXXXXX` escapes), integers, floats (`1.5`, `2e3`), `true` and `false`, IRIs in angle
+//!   brackets (`<http://x.org/a>`) and prefixed names (`rdf:type`); IRIs and prefixed names are
+//!   strings. Relation names start with a lowercase letter.
+//! * **Literals.** Atoms `r(t, ...)` (`r` alone for no arguments), negated atoms `!r(...)` or
+//!   `not r(...)`, comparisons `=`, `!=`, `<`, `<=`, `>`, `>=` between expressions
+//!   (`X = Y + 1` binds `X` when it is not bound yet), the tests `starts_with(S, P)`,
+//!   `ends_with(S, P)` and `contains(S, P)` (negatable), and aggregates
+//!   `V = count : { body }`, `V = sum E : { body }`, `V = min E : { body }`,
+//!   `V = max E : { body }`. Expressions use `+ - * / %` on integers and the functions
+//!   `strlen`, `concat` (one or more strings), `substr(S, start, length)` (in characters),
+//!   `lower`, `upper`, `to_string` and `to_int`.
+//! * **Semantics.** Sets of facts, least fixpoint, stratified: a relation may not depend on
+//!   itself through negation or an aggregate. Equality is exact and typed (`1 != 1.0`);
+//!   `<` and the other orderings compare numbers by value, strings by UTF-8 bytes and booleans,
+//!   and are false for other pairs. Arithmetic is exact: an overflow, a division by zero or an
+//!   operand of the wrong type gives no value, so the literal is false (no wrapped result is
+//!   ever derived); the same holds for functions applied to values they do not take.
+//! * **Aggregates.** The body's variables that also occur outside every aggregate of the rule
+//!   are the group variables; they must occur in a positive atom of the body and be bound
+//!   before the aggregate. The aggregate ranges over the distinct assignments of the body's
+//!   other variables (anonymous ones included): `count` counts them, `sum` adds the integer
+//!   values of `E` (0 for a group without matches), `min` and `max` take the smallest and
+//!   largest value in the order of [`Term`] (no value without matches). A sum that overflows
+//!   or meets a non-integer value, and a `min` or `max` with an undefined value, have no value.
+//! * **Safety.** Every variable of a head, a negated atom, a test, a comparison or an
+//!   aggregate's group must be bound by a positive atom, an assignment or an aggregate. Syntax,
+//!   safety, arity and stratification errors are [`Error::QuerySyntax`](crate::Error::QuerySyntax)
+//!   with the byte offset of the problem.
+//!
+//! # Snapshot relations
+//!
+//! | Relation | Facts |
+//! |---|---|
+//! | `node(N)` | every node |
+//! | `edge(U, V)`, `edge(U, V, W)` | every edge (the projected edge of a multigraph), with its weight |
+//! | `pedge(U, V, K)`, `pedge(U, V, K, W)` | the parallel edges of a multigraph, by key, with their weight (none in a simple graph) |
+//! | `triple(S, P, O)` | `pedge(S, O, P)`: a multigraph read as RDF triples (subject, predicate, object) |
+//! | `attr(N, K, V)` | node attributes |
+//! | `eattr(U, V, K, V)` | edge attributes (in a multigraph, the projected edge's records) |
+//! | `pattr(U, V, K, A, V)` | attributes of the parallel edge `K` |
+//! | `label(N, L)` | the string `label` attribute and the strings of the `labels` list |
+//!
+//! Undirected edges hold in both orientations (a self-loop once). Weights are integers, list
+//! and map attribute values are [`Term::List`] and [`Term::Map`] values.
+//!
+//! ```
+//! use chronograph_core::{Graph, UpdateMode, UpdatePolicy};
+//! use chronograph_core::datalog::{Datalog, DatalogOptions, Term};
+//!
+//! let mut g = Graph::directed();
+//! g.add_nodes(["a", "b", "c"])?;
+//! g.add_edges([("a", "b", 1), ("b", "c", 1)])?;
+//! let v1 = g.commit("v1");
+//! let program = "reach(X, Y) :- edge(X, Y).  reach(X, Z) :- reach(X, Y), edge(Y, Z).";
+//! let idx = Datalog::build_with(&v1, program, DatalogOptions::new().with_policy(UpdatePolicy::Dynamic))?;
+//! assert_eq!(idx.count("reach")?, 3);
+//! g.remove_edge("a", "b")?;
+//! let v2 = idx.at(&g.commit("v2"))?;
+//! assert_eq!(v2.mode(), UpdateMode::Incremental);
+//! assert_eq!(v2.relation("reach")?, vec![vec![Term::from("b"), Term::from("c")]]);
+//! # Ok::<(), chronograph_core::Error>(())
+//! ```
+
+mod compile;
+mod edb;
+mod eval;
+mod syntax;
+mod term;
+mod tree;
+
+use std::fmt;
+use std::sync::Arc;
+
+use crate::error::{Error, Result};
+use crate::graph::Snapshot;
+use crate::sssp::{UpdateMode, UpdatePolicy};
+use crate::version::{VersionId, descendant_path};
+
+use compile::{Program, RelId};
+use edb::Used;
+use eval::{Counters, Env, Limits, RawKind, Stop, Store};
+
+pub use term::Term;
+
+/// Options of a [`Datalog`] index, inherited by every version derived with [`Datalog::at`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct DatalogOptions {
+    /// Which changes `at` handles incrementally (see [`Datalog::at`]).
+    pub policy: UpdatePolicy,
+    /// Derived facts an evaluation may hold (one per aggregate group included); more raise
+    /// [`Error::LimitExceeded`].
+    pub max_facts: u64,
+    /// Work units (tuples read, facts written) one evaluation may spend; more raise
+    /// [`Error::LimitExceeded`]. An update that would exceed it rebuilds instead.
+    pub max_work: u64,
+}
+
+impl Default for DatalogOptions {
+    fn default() -> Self {
+        DatalogOptions {
+            policy: UpdatePolicy::Conservative,
+            max_facts: 10_000_000,
+            max_work: 1_000_000_000,
+        }
+    }
+}
+
+impl DatalogOptions {
+    /// The defaults: conservative policy, at most 10,000,000 derived facts and 1,000,000,000
+    /// work units per evaluation.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the update policy.
+    pub fn with_policy(mut self, policy: UpdatePolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    /// Sets the limit of derived facts.
+    pub fn with_max_facts(mut self, max_facts: u64) -> Self {
+        self.max_facts = max_facts;
+        self
+    }
+
+    /// Sets the limit of work units per evaluation.
+    pub fn with_max_work(mut self, max_work: u64) -> Self {
+        self.max_work = max_work;
+        self
+    }
+}
+
+/// Counters describing how one [`Datalog`] version was produced. For a rebuild after an
+/// abandoned update they add up both.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DatalogStats {
+    /// Build, incremental or rebuild.
+    pub mode: UpdateMode,
+    /// Why a rebuild was necessary (`None` otherwise).
+    pub reason: Option<String>,
+    /// Commits between the previous index version and the target (0 for a build).
+    pub version_steps: u64,
+    /// Snapshot facts (of the relations the program reads) inserted or deleted by the commits.
+    pub changed_facts: u64,
+    /// Derived facts added: every derived fact for a build or rebuild.
+    pub inserted_facts: u64,
+    /// Derived facts removed.
+    pub deleted_facts: u64,
+    /// Facts of recursive relations deleted because they lost a derivation and had none left
+    /// from facts of lower ranks (some come back through rederivation).
+    pub overdeleted_facts: u64,
+    /// Overdeleted facts that still had a derivation, put back by rederivation.
+    pub rederived_facts: u64,
+    /// Rule instances (matches of a rule body) enumerated.
+    pub derivations: u64,
+    /// Semi-naive rounds of the recursive strata.
+    pub iterations: u64,
+    /// Work units: tuples read by scans, probes of negated atoms and aggregate groups, and facts
+    /// written. Budgets and `max_work` count these.
+    pub work: u64,
+    /// Storage nodes (of the relations and of the value dictionary) an update copied from the
+    /// previous version or allocated; every other node is shared with it. 0 for builds and
+    /// rebuilds.
+    pub copied_blocks: u64,
+}
+
+impl DatalogStats {
+    fn new(mode: UpdateMode) -> Self {
+        DatalogStats {
+            mode,
+            reason: None,
+            version_steps: 0,
+            changed_facts: 0,
+            inserted_facts: 0,
+            deleted_facts: 0,
+            overdeleted_facts: 0,
+            rederived_facts: 0,
+            derivations: 0,
+            iterations: 0,
+            work: 0,
+            copied_blocks: 0,
+        }
+    }
+
+    fn add(&mut self, c: &Counters) {
+        self.changed_facts += c.changed_facts;
+        self.inserted_facts += c.inserted;
+        self.deleted_facts += c.deleted;
+        self.overdeleted_facts += c.overdeleted;
+        self.rederived_facts += c.rederived;
+        self.derivations += c.derivations;
+        self.iterations += c.iterations;
+        self.work += c.work;
+    }
+}
+
+/// One step of an explanation (see [`Datalog::explain`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Step {
+    /// The relation of the fact.
+    pub relation: Arc<str>,
+    /// The fact's values.
+    pub tuple: Vec<Term>,
+    /// How the fact holds.
+    pub kind: StepKind,
+}
+
+/// How the fact of a [`Step`] holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StepKind {
+    /// A fact of a snapshot relation.
+    Snapshot,
+    /// A fact written in the program: clause `clause` (clauses are numbered from 0 in text
+    /// order).
+    Fact {
+        /// The clause.
+        clause: usize,
+    },
+    /// An instance of rule `clause`: the rule with `bindings` (its named variables) substituted.
+    /// `premises` holds, for each positive atom of its body in order, the index of the step of
+    /// that atom's fact; its other literals (negated atoms, comparisons, aggregates) hold for
+    /// these bindings.
+    Rule {
+        /// The clause.
+        clause: usize,
+        /// The values of the rule's named variables.
+        bindings: Vec<(Arc<str>, Term)>,
+        /// Steps of the facts of the body's positive atoms.
+        premises: Vec<usize>,
+    },
+}
+
+struct Inner {
+    program: Arc<Program>,
+    snapshot: Snapshot,
+    options: DatalogOptions,
+    store: Store,
+    stats: DatalogStats,
+    /// Work of the last full evaluation in this index's history (the update budget is half of it).
+    fresh_work: u64,
+}
+
+/// Immutable materialization of a Datalog program on one version. Cloning is `O(1)`.
+#[derive(Clone)]
+pub struct Datalog {
+    inner: Arc<Inner>,
+}
+
+impl fmt::Debug for Datalog {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Datalog")
+            .field("version_id", &self.version_id())
+            .field("facts", &self.fact_count())
+            .field("mode", &self.inner.stats.mode)
+            .field("policy", &self.inner.options.policy)
+            .finish()
+    }
+}
+
+/// Updates rebuild once their work exceeds half the work of the last full evaluation, or this much.
+const MIN_BUDGET: u64 = 4096;
+
+fn used(prog: &Program) -> Used {
+    Used::new(prog.builtins.iter().map(|(b, _)| *b))
+}
+
+fn fresh(
+    prog: &Program,
+    snapshot: &Snapshot,
+    options: DatalogOptions,
+) -> Result<(Store, Counters)> {
+    let mut c = Counters::default();
+    let mut env = Env {
+        prog,
+        limits: Limits {
+            max_facts: options.max_facts,
+            max_work: options.max_work,
+            budget: u64::MAX,
+        },
+        c: &mut c,
+    };
+    match eval::evaluate(&mut env, snapshot) {
+        Ok(store) => Ok((store, c)),
+        Err(Stop::Fail(e)) => Err(e),
+        Err(Stop::Budget) => unreachable!("full evaluations have no budget"),
+    }
+}
+
+impl Datalog {
+    /// Compiles `program` and evaluates it on `snapshot` (mode `Build`) with the default
+    /// options. `QuerySyntax` for a malformed, unsafe or unstratifiable program,
+    /// `LimitExceeded` when the evaluation exceeds its limits.
+    pub fn build(snapshot: &Snapshot, program: &str) -> Result<Self> {
+        Self::build_with(snapshot, program, DatalogOptions::default())
+    }
+
+    /// [`Datalog::build`] with explicit options.
+    pub fn build_with(snapshot: &Snapshot, program: &str, options: DatalogOptions) -> Result<Self> {
+        let program = Arc::new(compile::compile(program)?);
+        let (store, c) = fresh(&program, snapshot, options)?;
+        let mut stats = DatalogStats::new(UpdateMode::Build);
+        stats.add(&c);
+        Ok(Datalog {
+            inner: Arc::new(Inner {
+                program,
+                snapshot: snapshot.clone(),
+                options,
+                store,
+                stats,
+                fresh_work: c.work,
+            }),
+        })
+    }
+
+    fn rebuild(&self, target: &Snapshot, mut stats: DatalogStats, reason: String) -> Result<Self> {
+        let inner = &self.inner;
+        let (store, c) = fresh(&inner.program, target, inner.options)?;
+        stats.mode = UpdateMode::Rebuild;
+        stats.reason = Some(reason);
+        stats.add(&c);
+        stats.copied_blocks = 0;
+        Ok(Datalog {
+            inner: Arc::new(Inner {
+                program: inner.program.clone(),
+                snapshot: target.clone(),
+                options: inner.options,
+                store,
+                stats,
+                fresh_work: c.work,
+            }),
+        })
+    }
+
+    /// The index for `target`: the same version (a clone) or a strict descendant in the same
+    /// lineage (`UnrelatedLineage` / `NotDescendant` otherwise; the index is unchanged).
+    ///
+    /// * `Conservative` (default): incremental when the program has neither negation nor
+    ///   aggregates and no commit on the way deletes a fact of a snapshot relation the program
+    ///   reads (a removed node or edge, a changed weight or attribute); otherwise a rebuild
+    ///   with the reason. Changes to relations the program does not read are irrelevant.
+    /// * `Dynamic`: every change is incremental (net changes between the two versions):
+    ///   counting for non-recursive relations, delete-and-rederive with ranks for recursive
+    ///   ones, recomputed groups for aggregates, with negation and aggregates read in the
+    ///   previous and target versions.
+    ///
+    /// An update whose work exceeds half the work of the last full evaluation in this index's
+    /// history (at least 4096 units) or `max_work` stops and rebuilds with the reason.
+    pub fn at(&self, target: &Snapshot) -> Result<Self> {
+        let inner = &self.inner;
+        let me = &inner.snapshot;
+        if !me.same_lineage(target) {
+            return Err(Error::UnrelatedLineage);
+        }
+        if me.same_version(target) {
+            return Ok(self.clone());
+        }
+        let path =
+            descendant_path(me.meta(), target.meta()).ok_or_else(|| Error::NotDescendant {
+                from: me.version_id().to_string(),
+                to: target.version_id().to_string(),
+            })?;
+        let prog = &inner.program;
+        let mut stats = DatalogStats::new(UpdateMode::Incremental);
+        stats.version_steps = path.len() as u64;
+        let used = used(prog);
+        if inner.options.policy == UpdatePolicy::Conservative {
+            if !prog.monotone {
+                let reason = "the program uses negation or aggregation, which the conservative \
+                              policy does not maintain"
+                    .to_string();
+                return self.rebuild(target, stats, reason);
+            }
+            let names = target.names();
+            for meta in &path {
+                if let Some(reason) =
+                    edb::first_deletion(meta, &names, target.is_multigraph(), used)
+                {
+                    return self.rebuild(target, stats, reason);
+                }
+            }
+        }
+        let (deleted, inserted) = edb::changes(me, target, &path, used);
+        let budget = (inner.fresh_work / 2).max(MIN_BUDGET);
+        let mut c = Counters::default();
+        let mut env = Env {
+            prog,
+            limits: Limits {
+                max_facts: inner.options.max_facts,
+                max_work: inner.options.max_work,
+                budget: budget.min(inner.options.max_work),
+            },
+            c: &mut c,
+        };
+        match eval::update(&mut env, &inner.store, &deleted, &inserted) {
+            Ok(store) => {
+                stats.add(&c);
+                stats.copied_blocks = c.copies;
+                Ok(Datalog {
+                    inner: Arc::new(Inner {
+                        program: prog.clone(),
+                        snapshot: target.clone(),
+                        options: inner.options,
+                        store,
+                        stats,
+                        fresh_work: inner.fresh_work,
+                    }),
+                })
+            }
+            Err(Stop::Budget) => {
+                stats.add(&c);
+                let reason = if budget <= inner.options.max_work {
+                    format!(
+                        "the update's work exceeded its budget of {budget} units (half the work of \
+                         the last full evaluation, at least {MIN_BUDGET})"
+                    )
+                } else {
+                    format!(
+                        "the update's work exceeded max_work ({})",
+                        inner.options.max_work
+                    )
+                };
+                self.rebuild(target, stats, reason)
+            }
+            Err(Stop::Fail(e)) => Err(e),
+        }
+    }
+
+    /// The same index with another update policy for future [`Datalog::at`] calls. `O(1)`.
+    pub fn with_policy(&self, policy: UpdatePolicy) -> Self {
+        let inner = &self.inner;
+        Datalog {
+            inner: Arc::new(Inner {
+                program: inner.program.clone(),
+                snapshot: inner.snapshot.clone(),
+                options: inner.options.with_policy(policy),
+                store: inner.store.clone(),
+                stats: inner.stats.clone(),
+                fresh_work: inner.fresh_work,
+            }),
+        }
+    }
+
+    /// Update policy.
+    pub fn policy(&self) -> UpdatePolicy {
+        self.inner.options.policy
+    }
+
+    /// Options (policy and limits).
+    pub fn options(&self) -> DatalogOptions {
+        self.inner.options
+    }
+
+    /// The program's text.
+    pub fn program(&self) -> &str {
+        &self.inner.program.text
+    }
+
+    /// The text of clause `index` (clauses are numbered from 0 in text order).
+    pub fn clause(&self, index: usize) -> Option<&str> {
+        (index < self.inner.program.clauses.len()).then(|| self.inner.program.clause_text(index))
+    }
+
+    /// The relations the program defines, with their arities, sorted by name.
+    pub fn relations(&self) -> Vec<(Arc<str>, usize)> {
+        let prog = &self.inner.program;
+        prog.defined
+            .values()
+            .map(|&r| (prog.rels[r].name.clone(), prog.rels[r].arity))
+            .collect()
+    }
+
+    fn defined(&self, name: &str) -> Result<RelId> {
+        let prog = &self.inner.program;
+        match prog.defined.get(name) {
+            Some(r) => Ok(*r),
+            None => Err(Error::InvalidArgument(
+                if compile::Builtin::ALL.iter().any(|b| b.name() == name) {
+                    format!("{name:?} is a snapshot relation; read the snapshot instead")
+                } else {
+                    format!("the program defines no relation {name:?}")
+                },
+            )),
+        }
+    }
+
+    fn ids(&self, rel: RelId, tuple: &[Term]) -> Result<Option<Vec<u32>>> {
+        let arity = self.inner.program.rels[rel].arity;
+        if tuple.len() != arity {
+            return Err(Error::InvalidArgument(format!(
+                "relation {:?} has {arity} column(s), not {}",
+                &*self.inner.program.rels[rel].name,
+                tuple.len()
+            )));
+        }
+        Ok(tuple
+            .iter()
+            .map(|t| self.inner.store.dict.lookup(t))
+            .collect())
+    }
+
+    /// The facts of a relation the program defines, sorted (in the order of [`Term`], column
+    /// by column). `InvalidArgument` for a name the program does not define.
+    pub fn relation(&self, name: &str) -> Result<Vec<Vec<Term>>> {
+        let rel = self.defined(name)?;
+        let dict = &self.inner.store.dict;
+        let mut out = Vec::with_capacity(self.inner.store.rels[rel].len());
+        self.inner.store.rels[rel].facts.scan(&[], &mut |t, _| {
+            out.push(
+                t.iter()
+                    .map(|id| dict.term(*id).clone())
+                    .collect::<Vec<Term>>(),
+            );
+            true
+        });
+        out.sort();
+        Ok(out)
+    }
+
+    /// Number of facts of a relation the program defines.
+    pub fn count(&self, name: &str) -> Result<usize> {
+        let rel = self.defined(name)?;
+        Ok(self.inner.store.rels[rel].len())
+    }
+
+    /// Whether the fact holds. `InvalidArgument` for an unknown relation or a wrong arity.
+    pub fn contains(&self, name: &str, tuple: &[Term]) -> Result<bool> {
+        let rel = self.defined(name)?;
+        Ok(match self.ids(rel, tuple)? {
+            Some(ids) => self.inner.store.rels[rel].facts.contains(&ids),
+            None => false,
+        })
+    }
+
+    /// A derivation of a fact (`None` if it does not hold): steps whose first is the fact
+    /// itself, down to snapshot facts and program facts, each fact once. A derived fact's step
+    /// is an instance of the first rule (in program order) that derives it, with the bindings
+    /// smallest in the order of [`Term`]; in a recursive relation, among the instances whose
+    /// premises in the same stratum were derived earlier (the rank of semi-naive evaluation,
+    /// kept by updates), so the derivation is well-founded. `O(size of the derivation ×
+    /// instances examined)`.
+    pub fn explain(&self, name: &str, tuple: &[Term]) -> Result<Option<Vec<Step>>> {
+        let rel = self.defined(name)?;
+        let Some(ids) = self.ids(rel, tuple)? else {
+            return Ok(None);
+        };
+        let store = &self.inner.store;
+        if !store.rels[rel].facts.contains(&ids) {
+            return Ok(None);
+        }
+        let prog = &self.inner.program;
+        let mut dict = store.dict.clone();
+        let raw = eval::explain(prog, store, &mut dict, rel, ids)?;
+        let terms = |ids: &[u32]| ids.iter().map(|id| dict.term(*id).clone()).collect();
+        Ok(Some(
+            raw.into_iter()
+                .map(|s| Step {
+                    relation: prog.rels[s.rel].name.clone(),
+                    tuple: terms(&s.tuple),
+                    kind: match s.kind {
+                        RawKind::Snapshot => StepKind::Snapshot,
+                        RawKind::Fact(clause) => StepKind::Fact { clause },
+                        RawKind::Rule {
+                            rule,
+                            bindings,
+                            premises,
+                        } => {
+                            let r = &prog.rules[rule];
+                            StepKind::Rule {
+                                clause: r.clause,
+                                bindings: r
+                                    .names
+                                    .iter()
+                                    .zip(&bindings)
+                                    .filter_map(|(n, id)| {
+                                        n.clone().map(|n| (n, dict.term(*id).clone()))
+                                    })
+                                    .collect(),
+                                premises,
+                            }
+                        }
+                    },
+                })
+                .collect(),
+        ))
+    }
+
+    /// Derived facts held (the relations the program defines, plus one per aggregate group).
+    pub fn fact_count(&self) -> u64 {
+        self.inner.store.derived(&self.inner.program)
+    }
+
+    /// Version this index describes.
+    pub fn version_id(&self) -> VersionId {
+        self.inner.snapshot.version_id()
+    }
+
+    /// Snapshot this index describes.
+    pub fn snapshot(&self) -> &Snapshot {
+        &self.inner.snapshot
+    }
+
+    /// How this index was produced.
+    pub fn mode(&self) -> UpdateMode {
+        self.inner.stats.mode
+    }
+
+    /// Work counters of the operation that produced this index.
+    pub fn stats(&self) -> &DatalogStats {
+        &self.inner.stats
+    }
+
+    /// Whether the relations of both indexes are the same objects in memory, relation by
+    /// relation (`(shared, total)`): versions share every relation an update left untouched.
+    pub fn shared_relations(&self, other: &Datalog) -> (usize, usize) {
+        let (a, b) = (&self.inner.store.rels, &other.inner.store.rels);
+        let shared = a
+            .iter()
+            .zip(b)
+            .filter(|(x, y)| x.facts.ptr_eq(&y.facts))
+            .count();
+        (shared, a.len())
+    }
+}
+
+/// Evaluates `program` on `snapshot` with the default options (same as [`Datalog::build`]).
+pub fn datalog(snapshot: &Snapshot, program: &str) -> Result<Datalog> {
+    Datalog::build(snapshot, program)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Graph;
+
+    #[test]
+    fn hidden_relations_never_leak() {
+        let mut g = Graph::directed();
+        g.add_nodes(["a", "b"]).unwrap();
+        g.add_edge("a", "b", 1).unwrap();
+        let s = g.commit("");
+        let d = Datalog::build(&s, "deg(X, N) :- node(X), N = count : { edge(X, _) }.").unwrap();
+        assert_eq!(d.relations().len(), 1);
+        assert_eq!(d.fact_count(), 3);
+    }
+}

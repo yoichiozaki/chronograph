@@ -549,6 +549,18 @@ fresh build's and are not exposed.
   index: one insertion or removal touches one subtree, while on a shallow tree (most nodes
   hanging under the root, as in random graphs) insertions rarely change anything and removals
   rebuild.
+- **`Datalog`** (`datalog(snapshot, program, *, policy="conservative", max_facts=…, max_work=…)`,
+  both graph kinds; see [Datalog](datalog.md)) materializes the relations a program of rules
+  with recursion, stratified negation and aggregates derives from the snapshot, with
+  `relation(name)` (sorted facts), `contains`, `count`, `relations()`, `fact_count` and
+  `explain(name, fact)` (a well-founded derivation down to snapshot facts), and the members and
+  `at(target)` rules above. Every relation equals a fresh evaluation on the version. Counting
+  maintains non-recursive relations, deletion in rank order with rederivation (DRed) the
+  recursive ones, and aggregates recompute the groups whose matches changed. Conservative is
+  incremental only for programs without negation and aggregates, along commits that delete no
+  fact the program reads, and rebuilds with a reason otherwise; dynamic maintains every change.
+  Either way an update whose work exceeds its [work budget](#work-budgets) rebuilds with a
+  reason.
 
 #### Work budgets
 
@@ -570,6 +582,7 @@ first). One update rebuilds with a reason as soon as its work would exceed:
 | `MaxFlow` (previous flow 0, insertions and increases only) | entries examined by the search from the new residual arcs leaving the old source side | `max(4096, ⌊s · m / (2n)⌋)`: an eighth of a level search over the old source side (`s` nodes; `n`: the target's node count) |
 | `SpanningForest` | entries read by the cut rule plus parent links read or rewritten by path searches and re-rootings | `max(4096, bound + 2m)` |
 | `Dominators` | entries examined (depth-based searches, searches for newly reachable nodes, subtree enumerations and local Lengauer–Tarjan runs) plus nodes written | `max(4096, ⌊(bound + 2m) / 4⌋)` |
+| `Datalog` | work units: tuples read by scans, probes of negated atoms and aggregate groups, facts written | `max(4096, ⌊w / 2⌋)`, at most `max_work`, with `w` the work of the last full evaluation (build or rebuild) in the index's history rather than a measure of the target |
 
 Because of the floors, work below 1,024 (or 4,096) entries never exhausts a budget, however small
 the graph: inserting every edge of a 10-node graph does not make `Triangles` or `CoreNumbers`
@@ -644,6 +657,7 @@ abandoned incremental attempt as well as the rebuild's.
 | `tree_steps`, `inserted_edges`, `removed_edges`, `swapped_edges`, `reconnected_edges` | Spanning forest: parent links read by path searches and re-rootings plus links rewritten (0 for builds), edges offered by the cycle rule (inserted edges and cheaper non-forest edges), forest edges cut by the cut rule (dynamic), offered edges that replaced the heaviest edge of their path, cuts reconnected by a crossing edge. `scanned_edges` counts the entries the cut rule read (and every entry for builds). |
 | `searched_insertions`, `affected_nodes`, `moved_nodes`, `reached_nodes`, `recomputed_regions`, `recomputed_nodes`, `lost_nodes` | Dominator trees: inserted arcs (or heads of arcs leaving newly reachable nodes) that needed a depth-based search, nodes whose immediate dominator those searches changed, nodes whose depth they changed (the subtrees of the affected nodes; both counted per search), nodes that became reachable, subtrees recomputed after removals and their nodes, nodes that became unreachable (removed nodes not included). |
 | `touched_nodes`, `pushes`, `cleanup` | PageRank index: distinct nodes whose arcs, existence or residual the change itself altered (not those the pushes reach), push operations (including those of an update abandoned for a rebuild), whether a cleanup recomputed the residual and pushed every node. |
+| `changed_facts`, `inserted_facts`, `deleted_facts`, `overdeleted_facts`, `rederived_facts`, `derivations`, `iterations`, `work` | Datalog: snapshot facts changed by the commits, derived facts added and removed, recursive facts deleted and put back, rule instances enumerated, semi-naive rounds and work units (see [Datalog](datalog.md#incremental-maintenance)). |
 
 ## Persistence
 
@@ -855,6 +869,8 @@ function of `local_index`, the `edit` function of `Repository.update`) propagate
 | Cycle of negative cost under real-valued costs | `NegativeCycle(cycle)` | `NegativeCycleError` (`ValueError`; `.cycle`) |
 | Invalid serialized data, corrupted repository object or ref | `InvalidFormat` | `SnapshotFormatError` (`ValueError`) |
 | Malformed [query](query.md) text | `QuerySyntax { message, position }` | `QuerySyntaxError` (`ValueError`; `.position`) |
+| Malformed, unsafe or unstratifiable [Datalog](datalog.md) program | `QuerySyntax { message, position }` | `QuerySyntaxError` (`ValueError`; `.position`) |
+| Datalog evaluation above `max_facts` or `max_work` | `LimitExceeded(message)` | `LimitExceededError` (`OverflowError`) |
 | Conflicting change set or merge | `MergeConflict(conflicts)` | `MergeConflictError` (`ValueError`; `.conflicts`) |
 | Change sets that do not compose (`Diff.then`) | `IncompatibleDiffs` | `InvalidValueError` (`ValueError`) |
 | Commit that does not apply during `rebase` or `amend` | `ReplayConflict { version, conflicts }` | `ReplayConflictError` (`MergeConflictError`; `.version_id`, `.conflicts`) |
