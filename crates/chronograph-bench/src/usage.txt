@@ -14,3 +14,4 @@ usage:
                         [--out FILE]
   chronograph-bench rdf [--entities N] [--rep N] [--out FILE]
   chronograph-bench sparql [--entities N] [--rep N] [--out FILE]
+  chronograph-bench revert [--commits N] [--merges N] [--rep N] [--out FILE]

@@ -84,7 +84,9 @@ fn to_py_err(e: core::Error) -> PyErr {
         E::EdgeExists(u, v) => exc::EdgeExistsError::new_err((msg, (u, v))),
         E::DuplicateNode(n) => exc::DuplicateNodeError::new_err((msg, n)),
         E::DuplicateEdge(u, v) => exc::DuplicateEdgeError::new_err((msg, (u, v))),
-        E::UnrelatedLineage | E::NotDescendant { .. } => exc::LineageError::new_err((msg,)),
+        E::UnrelatedLineage | E::NotDescendant { .. } | E::NotInHistory { .. } => {
+            exc::LineageError::new_err((msg,))
+        }
         E::SourceMissing(s) => exc::SourceMissingError::new_err((msg, s)),
         E::SinkMissing(s) => exc::SinkMissingError::new_err((msg, s)),
         E::SourceMismatch { .. } | E::DirectionMismatch => exc::IndexMismatchError::new_err((msg,)),
@@ -2317,7 +2319,8 @@ fn diff_since_common_ancestor(
 /// on one side takes that side's value; identical changes agree; different changes on both sides,
 /// or a combination that is not a valid graph, raise MergeConflictError (with ``.conflicts``).
 /// LineageError for unrelated lineages. ``timestamp`` is the merge commit's optional
-/// timestamp in ``-2**63..=2**63 - 1`` (not earlier than the time of ``ours``).
+/// timestamp in ``-2**63..=2**63 - 1`` (not earlier than the time of ``ours``). The merge commit
+/// records ``theirs``, so that ``revert`` can undo the commits it brought in.
 #[pyfunction]
 #[pyo3(signature = (ours, theirs, message = "", *, timestamp = None))]
 fn merge(
@@ -2388,9 +2391,12 @@ fn amend(
     Ok(PySnapshot { inner })
 }
 
-/// Undoes commit ``version_id`` of ``snapshot``'s history with a new commit on top of
-/// ``snapshot`` (the inverse of that commit's own changes, three-way rule: later changes to the
-/// same elements raise MergeConflictError). InvalidValueError for the root.
+/// Undoes commit ``version_id`` with a new commit on top of ``snapshot``: the inverse of that
+/// commit's own changes, ``diff(commit, parent)``, applied with the three-way rule (later changes
+/// to the same elements raise MergeConflictError). The commit is ``snapshot`` itself, an
+/// ancestor, or one that a merge brought in (in the history of a version merged into
+/// ``snapshot`` or an ancestor). LineageError for a commit of another lineage or one
+/// ``snapshot`` does not contain; InvalidValueError for the root.
 #[pyfunction]
 #[pyo3(signature = (snapshot, version_id, message = "revert"))]
 fn revert(

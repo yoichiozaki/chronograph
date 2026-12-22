@@ -341,6 +341,33 @@ fn merge_accepts_changes_already_present() {
     assert_eq!(merged.weight("a", "b").unwrap(), 7);
 }
 
+/// Reverting a commit that a merge brought in undoes that commit's own changes, against its own
+/// parent: the merged branch's earlier commit stays, and so do the merging side's changes.
+#[test]
+fn revert_undoes_a_merged_commit_against_its_own_parent() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b", "c", "m"]).unwrap();
+    let base = g.commit("base");
+    let mut side = base.branch();
+    side.add_edge("a", "b", 1).unwrap();
+    let first = side.commit("first");
+    side.add_edge("b", "c", 2).unwrap();
+    let second = side.commit("second");
+    let mut main = base.branch();
+    main.add_edge("m", "a", 3).unwrap();
+    let merged = merge(&main.commit("main"), &second, "merge").unwrap();
+    let undone = chronograph_core::revert(&merged, second.version_id(), "undo second").unwrap();
+    let mut expected = merged.branch();
+    expected
+        .apply_diff(&chronograph_core::diff(&second, &first).unwrap())
+        .unwrap();
+    assert_eq!(
+        undone.content_digest(),
+        expected.commit("expected").content_digest()
+    );
+    assert!(undone.has_edge("a", "b") && undone.has_edge("m", "a") && !undone.has_edge("b", "c"));
+}
+
 /// An arc that closes a cycle must merge every component on the cycle.
 #[test]
 fn strong_components_merge_on_cycle_closing_insertions() {

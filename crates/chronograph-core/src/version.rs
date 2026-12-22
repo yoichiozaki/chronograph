@@ -1,10 +1,13 @@
 //! Lineage metadata: version identifiers, normalized commit deltas and ancestry queries.
 //!
 //! Every commit allocates one [`VersionMeta`] holding its parent link and the normalized
-//! delta from its parent. Metadata never references a graph state, so a retained descendant
-//! keeps the chain of deltas back to the root alive but not the ancestors' materialized
-//! graphs. Parent links point upward only (no cycles), and dropping a long chain is iterative.
+//! delta from its parent; a merge commit also links to the version it merged. Metadata never
+//! references a graph state, so a retained descendant keeps the chain of deltas back to the
+//! root (and the chains of merged versions) alive but not the ancestors' materialized graphs.
+//! Links point to older commits only (no cycles), and dropping a long chain is iterative.
 
+use std::cmp::Ordering as Order;
+use std::collections::BinaryHeap;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -153,6 +156,10 @@ pub(crate) struct VersionMeta {
     pub(crate) seq: u64,
     pub(crate) depth: u64,
     pub(crate) parent: Option<Arc<VersionMeta>>,
+    /// For a merge commit, the version it merged (`theirs` of [`crate::merge`]); `None` for
+    /// other commits. Not a parent: ancestry, paths, diffs and commit IDs follow `parent` only,
+    /// and [`contained`] follows both to find the commits a merge brought in.
+    pub(crate) merged: Option<Arc<VersionMeta>>,
     pub(crate) message: Box<str>,
     pub(crate) delta: CommitDelta,
     /// Caller-supplied commit time, if any (never read from a clock).
@@ -179,13 +186,20 @@ impl VersionMeta {
 }
 
 impl Drop for VersionMeta {
-    /// Unlinks uniquely owned ancestors one at a time so that dropping a long history does
-    /// not recurse once per commit.
+    /// Unlinks uniquely owned ancestors and merged versions one at a time so that dropping a
+    /// long history, or a long chain of merges, does not recurse once per commit. Without merge
+    /// records nothing is allocated.
     fn drop(&mut self) {
+        let mut merged = Vec::new();
+        merged.extend(self.merged.take());
         let mut next = self.parent.take();
-        while let Some(parent) = next {
-            match Arc::into_inner(parent) {
-                Some(mut meta) => next = meta.parent.take(),
+        loop {
+            while let Some(mut meta) = next.and_then(Arc::into_inner) {
+                next = meta.parent.take();
+                merged.extend(meta.merged.take());
+            }
+            match merged.pop() {
+                Some(m) => next = Some(m),
                 None => break,
             }
         }
@@ -303,4 +317,77 @@ pub(crate) fn lowest_common_ancestor<'a>(
         y = y.parent.as_deref()?;
     }
     Some(x)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Versions that [`contained`] visited.
+    pub(crate) static VERSIONS_SEARCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Version `version` if `tip` contains it: `tip` itself, one of its ancestors, or a version in
+/// the history of a version merged into one of them (parent links and merge records followed
+/// recursively); `None` otherwise, also for another lineage. Every link leads to an older commit,
+/// which has a smaller sequence number, so the versions are visited newest first, each once,
+/// and none older than `version`: `O(r log w)` for the `r` versions at least as new as `version`
+/// that `tip` contains and a frontier of `w` of them (one per merge whose sides are not joined
+/// yet).
+pub(crate) fn contained(tip: &VersionMeta, version: VersionId) -> Option<&VersionMeta> {
+    if version.lineage != tip.lineage_id || tip.seq < version.seq {
+        return None;
+    }
+    // The version visited next is kept out of the heap while it is the newest one, so that a
+    // chain of parents (no merge record on the way) is walked without heap operations.
+    let mut frontier = BinaryHeap::new();
+    let mut cur = tip;
+    // A version reached through several links comes out once per link, in a row.
+    let mut last = None;
+    loop {
+        if last != Some(cur.seq) {
+            last = Some(cur.seq);
+            #[cfg(test)]
+            crate::graph::work::add(&VERSIONS_SEARCHED, 1);
+            if cur.seq == version.seq {
+                return Some(cur);
+            }
+            if let Some(m) = cur.merged.as_deref()
+                && m.seq >= version.seq
+            {
+                frontier.push(Newest(m));
+            }
+            if let Some(p) = cur.parent.as_deref()
+                && p.seq >= version.seq
+            {
+                if frontier.peek().is_none_or(|Newest(top)| top.seq <= p.seq) {
+                    cur = p;
+                    continue;
+                }
+                frontier.push(Newest(p));
+            }
+        }
+        cur = frontier.pop()?.0;
+    }
+}
+
+/// A version of one lineage ordered by its sequence number, that is by creation order.
+struct Newest<'a>(&'a VersionMeta);
+
+impl PartialEq for Newest<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.seq == other.0.seq
+    }
+}
+
+impl Eq for Newest<'_> {}
+
+impl PartialOrd for Newest<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Order> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Newest<'_> {
+    fn cmp(&self, other: &Self) -> Order {
+        self.0.seq.cmp(&other.0.seq)
+    }
 }

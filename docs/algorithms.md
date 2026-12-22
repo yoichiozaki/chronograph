@@ -46,10 +46,12 @@ immutable **blocks** of 16 to 64 entries ([decision 63](decisions.md)).
 - **Pending changes** are a hash map of first-before / last-after values per key; **commit**
   normalizes them into a sorted delta (`O(p log p)` for `p` touched keys) and freezes the trie in
   `O(1)`.
-- **Version metadata** (`VersionMeta`) holds the parent link, depth, message and delta. It never
-  references a graph state, so descendants keep the delta chain alive but not ancestor graphs.
-  `Drop` unlinks uniquely owned ancestors in a loop (a 1,000,000-commit chain is dropped on a
-  256 KiB stack in `tests/stress.rs`).
+- **Version metadata** (`VersionMeta`) holds the parent link, depth, message and delta, and for a
+  merge commit a link to the version it merged. It never references a graph state, so
+  descendants keep the delta chain alive (and the chains of merged versions) but not ancestor
+  graphs. `Drop` unlinks uniquely owned ancestors and merged versions in a loop (a
+  1,000,000-commit chain is dropped on a 256 KiB stack in `tests/stress.rs`, and so is a chain of
+  merges in which every merge commit is owned only by the next one's record).
 - **IDs** are interned per lineage in an append-only table (copy-on-write chunk directory, lock-free
   reads for algorithms).
 

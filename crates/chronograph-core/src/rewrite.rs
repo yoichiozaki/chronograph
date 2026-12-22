@@ -3,16 +3,17 @@
 //!
 //! Every function creates new commits and returns the new tip; the original versions stay as
 //! they are, so the uncorrected history remains available (and diffable) next to the corrected
-//! one. Replayed commits keep their messages and timestamps.
+//! one. Replayed commits keep their messages, timestamps and merge records.
 
 use crate::diff::{GraphDiff, commit_diff};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
-use crate::version::{VersionId, path_from_lca};
+use crate::version::{VersionId, contained, path_from_lca};
 
 /// Replays the commits made on `snapshot` since its lowest common ancestor with `onto` on top of
 /// `onto`, oldest first. Each commit's own changes are applied with the three-way rule of
-/// [`crate::Graph::apply_diff`] and committed with its original message and timestamp. Returns
+/// [`crate::Graph::apply_diff`] and committed with its original message and timestamp; a
+/// replayed merge commit records the version the original merged (see [`revert`]). Returns
 /// the new tip, or `onto` itself when there is nothing to replay. [`Error::ReplayConflict`]
 /// names the first commit that does not apply; `InvalidArgument` if a replayed timestamp would be
 /// earlier than the time of the version it now follows; `UnrelatedLineage` across lineages.
@@ -51,6 +52,7 @@ pub fn rebase(snapshot: &Snapshot, onto: &Snapshot) -> Result<Snapshot> {
             },
             other => other,
         })?;
+        w.merging = meta.merged.clone();
         tip = match meta.timestamp {
             Some(t) => w.commit_at(&meta.message, t)?,
             None => w.commit(&meta.message),
@@ -77,12 +79,42 @@ pub fn amend(
     rebase(snapshot, &corrected)
 }
 
-/// Undoes commit `version` of `snapshot`'s history: a new commit on top of `snapshot` applies the
-/// inverse of that commit's own changes with the three-way rule, so later changes to the same
-/// elements are conflicts ([`Error::MergeConflict`]). `InvalidArgument` for the root, which has no
-/// earlier state to return to; the errors of [`Snapshot::ancestor`] otherwise.
+/// Undoes commit `version` with a new commit on top of `snapshot` that applies the inverse of
+/// that commit's own changes, `diff(commit, parent)`, with the three-way rule, so later changes to
+/// the same elements are conflicts ([`Error::MergeConflict`]). The commit is one that `snapshot`
+/// contains: `snapshot` itself, an ancestor, or a commit that a merge brought in, that is a
+/// version in the history of a version merged ([`crate::merge`]) into `snapshot` or one of its
+/// ancestors, recursively. `UnrelatedLineage` for a version of another lineage,
+/// [`Error::NotInHistory`] for one that `snapshot` does not contain (for example a sibling that
+/// was never merged), `InvalidArgument` for the root, which has no earlier state to return to.
+/// Finding the commit visits the versions `snapshot` contains that are newer than it, each once.
+///
+/// ```
+/// use chronograph_core::{Graph, merge, revert};
+///
+/// let mut g = Graph::directed();
+/// g.add_nodes(["a", "b", "c"])?;
+/// let base = g.commit("base");
+/// let mut x = base.branch();
+/// x.add_edge("a", "b", 1)?;
+/// let ours = x.commit("ours");
+/// let mut y = base.branch();
+/// y.add_edge("b", "c", 1)?;
+/// let theirs = y.commit("theirs");
+/// let merged = merge(&ours, &theirs, "merge")?;
+/// let undone = revert(&merged, theirs.version_id(), "undo theirs")?;
+/// assert!(undone.has_edge("a", "b") && !undone.has_edge("b", "c"));
+/// assert_eq!(undone.parent_id(), Some(merged.version_id()));
+/// # Ok::<(), chronograph_core::Error>(())
+/// ```
 pub fn revert(snapshot: &Snapshot, version: VersionId, message: &str) -> Result<Snapshot> {
-    let meta = snapshot.find_version(version)?;
+    if version.lineage() != snapshot.meta().lineage_id {
+        return Err(Error::UnrelatedLineage);
+    }
+    let meta = contained(snapshot.meta(), version).ok_or_else(|| Error::NotInHistory {
+        version: version.to_string(),
+        snapshot: snapshot.version_id().to_string(),
+    })?;
     if meta.parent.is_none() {
         return Err(Error::InvalidArgument(format!(
             "version {version} is the root of its lineage; there is no earlier state to revert to"

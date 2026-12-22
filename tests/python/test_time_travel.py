@@ -209,6 +209,47 @@ class Corrections(unittest.TestCase):
         with self.assertRaises(cg.InvalidValueError):
             cg.amend(tip, "not an id", cg.Diff())
 
+    def test_revert_merged_commit(self) -> None:
+        # The reproduction of issue #268: a commit that came in through a merge.
+        g = cg.Graph(directed=True)
+        g.add_nodes(["a", "b", "c"])
+        base = g.commit("base")
+        x = base.branch()
+        x.add_edge("a", "b", 1)
+        ours = x.commit("ours")
+        y = base.branch()
+        y.add_edge("b", "c", 1)
+        theirs = y.commit("theirs")
+        merged = cg.merge(ours, theirs, "merge")
+        self.assertEqual(cg.revert(merged, ours.version_id).edges(), [("b", "c", 1)])
+        undone = cg.revert(merged, theirs.version_id, "undo theirs")
+        self.assertEqual(undone.edges(), [("a", "b", 1)])
+        self.assertEqual((undone.parent_id, undone.message), (merged.version_id, "undo theirs"))
+        # The same as applying the inverse of the commit's own change by hand.
+        manual = merged.branch()
+        manual.apply_diff(cg.diff(theirs, base))
+        self.assertEqual(undone.content_digest(), manual.commit().content_digest())
+        # A sibling that was never merged is refused, with the condition that failed.
+        z = base.branch()
+        z.add_node("z")
+        stray = z.commit("stray")
+        with self.assertRaises(cg.LineageError) as caught:
+            cg.revert(merged, stray.version_id)
+        self.assertEqual(
+            str(caught.exception),
+            f"version {stray.version_id} is neither an ancestor of version {merged.version_id} "
+            "nor merged into its history",
+        )
+        with self.assertRaises(cg.LineageError):
+            cg.revert(ours, theirs.version_id)
+        with self.assertRaises(cg.LineageError):
+            cg.revert(merged, cg.Graph().commit().version_id)
+        # Later changes to the merged element are conflicts.
+        w = merged.branch()
+        w.set_weight("b", "c", 5)
+        with self.assertRaises(cg.MergeConflictError):
+            cg.revert(w.commit("reweigh"), theirs.version_id)
+
 
 if __name__ == "__main__":
     unittest.main()

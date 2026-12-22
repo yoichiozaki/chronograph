@@ -266,10 +266,19 @@ assert audited.as_of(20_260_815).node_attr("Osaka", "audited") is True          
 
 reopened = cg.revert(closure, closure.version_id, "reopen")                       # undo the closure
 assert reopened.weight("Tokyo", "Osaka") == 150
+
+hotfix = summer.branch()                                                          # merged later
+hotfix.add_node("Kobe")
+kobe = hotfix.commit("add Kobe")
+with_kobe = cg.merge(closure, kobe, "merge the hotfix")
+assert not cg.revert(with_kobe, kobe.version_id).has_node("Kobe")                 # came in by merge
 ```
 
 `rebase(snapshot, onto)` replays commits on another base; a commit that does not apply raises
-`ReplayConflictError` with its `version_id` and `conflicts`.
+`ReplayConflictError` with its `version_id` and `conflicts`. `revert(snapshot, version_id,
+message="revert")` undoes a commit of `snapshot`'s history or one that a merge brought into it
+(the merge commit records the version it merged); any other commit raises `LineageError`
+([corrections](semantics.md#corrections-rebase-amend-and-revert)).
 
 ## Shortest paths: `sssp` and `Paths`
 

@@ -746,7 +746,8 @@ function mergeResult(rec) {
 }
 
 function undoBox() {
-  const candidates = studio.order.filter((v) => ["curation", "repair", "update", "merge", "resolve"].includes(studio.record(v).kind));
+  const undoable = studio.undoable(S.branch);
+  const candidates = studio.order.filter((v) => undoable.has(v) && ["curation", "repair", "update", "merge", "resolve"].includes(studio.record(v).kind));
   return h(
     "div",
     { class: "box" },
@@ -757,7 +758,7 @@ function undoBox() {
         h("select", { id: "undo-version" }, candidates.map((v) => h("option", { value: v }, `${v} · ${studio.record(v).branch} · ${studio.record(v).message}`))),
         button(`Undo it on ${S.branch}`, () => act(() => committed(studio.undo($("undo-version").value, S.branch))), { id: "undo" }))
       : h("p", { class: "muted" }, "No commit to undo yet."),
-    h("p", { class: "small muted" }, "A commit in the branch's history is reverted; one merged from another branch is undone by applying its inverse change with the three-way rule. Either way the undo is a new commit."),
+    h("p", { class: "small muted" }, "The commits of the branch's history and those that a merge brought into it can be undone: revert applies the inverse of the commit's own change with the three-way rule, as a new commit."),
   );
 }
 

@@ -160,6 +160,19 @@ Versioned knowledge graphs, live queries and exact optimization
   build, and a headless browser check (`tests/site/ontology_studio_browser.mjs`, by hand);
   `scripts/bench_ontology_studio.mjs` measures the pipeline
   ([performance](docs/performance.md#ontology-studio-05)).
+- **`revert` undoes commits that a merge brought in**
+  ([corrections](docs/semantics.md#corrections-rebase-amend-and-revert);
+  [decision 73](docs/decisions.md); #268). A merge commit records the version it merged (in
+  memory; its single parent, ancestry and commit ID are unchanged), and `revert(snapshot,
+  version_id)` accepts every commit that `snapshot` contains: itself, an ancestor, or a commit in
+  the history of a version merged into it or into one of its ancestors, recursively. It applies
+  the inverse of the commit's own changes, `diff(commit, parent)`, with the three-way rule, as
+  for an ancestor; finding the commit visits each contained version newer than it once. `rebase`
+  and `amend` replay merge commits with their records. The Ontology Studio's undo is now plain
+  `revert` and offers exactly the commits it accepts. A property test on random histories with
+  merges checks `revert` against `apply_diff(diff(commit, parent))`; two mutation controls (113
+  in all); `chronograph-bench revert` measures the cost
+  ([performance](docs/performance.md#revert-of-merged-commits-05)).
 
 ### Changed
 
@@ -167,6 +180,10 @@ Versioned knowledge graphs, live queries and exact optimization
   documentation of `chronograph_core::query`). Read semantics are unchanged; the measured
   queries that read the graph took 0.50–1.04 times as long as before, and the fixed cost per
   query grew by about 0.5 µs ([performance](docs/performance.md#query-engine-05)).
+- `revert` of a commit that the snapshot does not contain raises `LineageError` with a message
+  that names the condition ("version 1:2 is neither an ancestor of version 1:3 nor merged into
+  its history"; Rust `Error::NotInHistory`, formerly `Error::NotDescendant` with the versions
+  the other way round).
 - **Exact linear programming with certificates** ([linear programs](docs/linear-programming.md);
   [decision 67](docs/decisions.md)): `chronograph.algorithms.linear_program(objective,
   constraints, *, bounds, maximize, float_guidance)` returns a `LinearProgramResult` of

@@ -152,7 +152,10 @@ its own attributes. Multigraph-ness is fixed for the lineage like directedness.
 ## Lineage and version history
 
 - A commit has exactly one parent (or none for the root) and any number of children: a lineage is
-  a tree. Merges (below) create ordinary single-parent commits. Commit order is discrete version
+  a tree. Merges (below) create ordinary single-parent commits that also record the version they
+  merged; ancestry, histories, diffs, time travel and commit IDs ignore that record, which only
+  lets `revert` find the commits a merge brought in
+  ([corrections](#corrections-rebase-amend-and-revert)). Commit order is discrete version
   history; Chronograph never reads a clock, but commits may carry caller-supplied timestamps
   (below).
 - Each commit stores its **normalized delta** relative to its parent: for each touched node or
@@ -215,7 +218,8 @@ were, so the uncorrected and the corrected history can be compared with `diff`.
 
 - `rebase(snapshot, onto)` replays the commits made on `snapshot` since its lowest common
   ancestor with `onto` on top of `onto`, oldest first: each commit's own changes are applied with
-  the three-way rule of `apply_diff` and committed with the original message and timestamp. It
+  the three-way rule of `apply_diff` and committed with the original message and timestamp (a
+  replayed merge commit records the same merged version). It
   returns the new tip (`onto` itself when there is nothing to replay). `ReplayConflictError`
   (a `MergeConflictError` with `.version_id` and `.conflicts`) names the first commit that does
   not apply; `InvalidValueError` if a replayed timestamp would precede the new base.
@@ -225,8 +229,48 @@ were, so the uncorrected and the corrected history can be compared with `diff`.
   differs from its original exactly by the correction when the two do not interact. The
   correction commit takes the time of `version_id`.
 - `revert(snapshot, version_id, message="revert")` undoes one commit with a new commit on top of
-  `snapshot` that applies the inverse of that commit's own changes with the three-way rule (later
-  changes to the same elements are conflicts). The root cannot be reverted (`InvalidValueError`).
+  `snapshot` that applies the inverse of that commit's own changes, `diff(commit, parent)`, with
+  the three-way rule (later changes to the same elements are conflicts, `MergeConflictError`). The
+  commit must be one that `snapshot` **contains**: `snapshot` itself, an ancestor, or a commit
+  that a merge brought in. A merge commit records the version it merged (`theirs`), so the
+  contained commits are those reached from `snapshot` by following parents and merge records:
+  the ancestors, and recursively every version in the history of a version merged into
+  `snapshot` or into one of its ancestors. A commit of another lineage, or one that `snapshot`
+  does not contain (a sibling that was never merged, a version merged only into another branch,
+  a newer version), raises `LineageError`, whose message names the condition ("version 1:2 is
+  neither an ancestor of version 1:3 nor merged into its history"). The root cannot be reverted
+  (`InvalidValueError`).
+  - **Cost.** Every link leads to an older commit, so the search visits the versions that
+    `snapshot` contains that are newer than the commit, newest first and each once, whatever
+    the number of merges; then the revert costs what `apply_diff` of the commit's changes costs.
+  - **Where the record lives.** The merge record is in-memory metadata, like the version ID: it
+    is not part of the commit ID, the snapshot format or a repository's objects. A history
+    rebuilt from a repository's objects (in another process, or through a handle that does not
+    remember the version) has no merge records; there, a commit that came in through a merge is
+    undone with `apply_diff(diff(commit, parent))`, which applies the same change set.
+
+```python
+import chronograph as cg
+
+g = cg.Graph(directed=True)
+g.add_nodes(["a", "b", "c"])
+base = g.commit("base")
+mine, other = base.branch(), base.branch()
+mine.add_edge("a", "b", 1)
+other.add_edge("b", "c", 1)
+theirs = other.commit("theirs")
+merged = cg.merge(mine.commit("ours"), theirs, "merge")
+undone = cg.revert(merged, theirs.version_id, "undo theirs")    # came in through the merge
+assert undone.edges() == [("a", "b", 1)] and undone.parent_id == merged.version_id
+stray = base.branch()
+stray.add_node("z")
+try:
+    cg.revert(merged, stray.commit("never merged").version_id)
+except cg.LineageError as e:
+    assert "neither an ancestor" in str(e)
+else:
+    raise AssertionError("a commit the snapshot does not contain is refused")
+```
 
 ## Structural diff
 
@@ -332,7 +376,10 @@ that side's value; one changed identically on both sides is fine; one changed di
 sides is a conflict, as is a combination that is not a valid graph. Attributes merge key by key,
 so different keys of one element changed on the two sides combine. Merging an ancestor of `ours`
 changes nothing; merging a descendant yields the descendant's content. `merge(a, b)` and
-`merge(b, a)` have the same content when both succeed.
+`merge(b, a)` have the same content when both succeed. The merge commit records `theirs` as the
+version it merged, so that `revert` can undo the commits it brought in
+([corrections](#corrections-rebase-amend-and-revert)); the record does not change later merges,
+whose base is still the lowest common ancestor in the tree.
 
 ## Traversals, shortest paths and structure
 
@@ -717,7 +764,9 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   version **and its whole history**: the root content and every commit's message, timestamp and
   changes. Equal histories have equal commit IDs in every process and on every platform; any
   difference anywhere in the history changes the ID. Version IDs stay process-local. A merge
-  commit's only parent is `ours`: its ID covers the merged changes, not the history of `theirs`.
+  commit's only parent is `ours`: its ID covers the merged changes, not the history of `theirs`,
+  and its record of the merged version is not stored (a history rebuilt from objects has no merge
+  records; see [corrections](#corrections-rebase-amend-and-revert)).
 - `Repository.init(path)` creates a repository (or opens the one at `path`); `Repository(path)`
   opens an existing one (`RepositoryError`, an `OSError`, if `path` is not a repository). A
   relative `path` is resolved against the working directory when the handle is created:
@@ -984,7 +1033,8 @@ snapshot; there is no incremental index for them.
 
 - A snapshot keeps its graph state (shared with other versions), the chain of commit deltas and
   messages back to the root, and the lineage symbol table alive — but not the materialized graphs of
-  its ancestors.
+  its ancestors. A merge commit also keeps the metadata of the version it merged (its deltas, not
+  its graph), so a snapshot keeps the delta chains of every version merged into its history.
 - A version shares all graph storage its commits did not change with its parent. An edited node
   costs a copied path of the node trie (a leaf of 8 node entries and the branches above it) and
   its rewritten adjacency: the whole list up to 64 neighbors, otherwise only the blocks of at most

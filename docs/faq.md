@@ -95,7 +95,8 @@ with every conflict listed; resolve them on one side and merge again. See
 changes on any workspace `g`; `g.apply_diff(diff(parent, commit))` cherry-picks them. Both detect
 conflicts like a merge. To correct a history in place, `revert(snapshot, version_id, message)`,
 `amend(snapshot, version_id, changes, message)` and `rebase(snapshot, onto)` append new commits
-and keep the original ones ([corrections](semantics.md#corrections-rebase-amend-and-revert)).
+and keep the original ones ([corrections](semantics.md#corrections-rebase-amend-and-revert));
+`revert` also undoes a commit that reached `snapshot` through a merge.
 
 **Why is `version_id` a string like `"3:17"`?** It is opaque: a process-local lineage counter and a
 per-lineage commit sequence. It is unique within the lineage, never reused while the lineage lives,

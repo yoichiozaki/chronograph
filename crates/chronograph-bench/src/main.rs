@@ -26,6 +26,7 @@ mod conventional;
 mod indexes;
 mod memory;
 mod rdf;
+mod revert;
 mod sparql;
 mod storage;
 mod workload;
@@ -1000,11 +1001,12 @@ fn export(a: &Args) -> Value {
 }
 
 fn main() {
-    // `rdf` and `sparql` have their own flags (see rdf.rs and sparql.rs).
+    // `rdf`, `sparql` and `revert` have their own flags (see rdf.rs, sparql.rs and revert.rs).
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let own: Option<fn(Vec<String>) -> _> = match raw.first().map(String::as_str) {
         Some("rdf") => Some(rdf::main),
         Some("sparql") => Some(sparql::main),
+        Some("revert") => Some(revert::main),
         _ => None,
     };
     if let Some(run) = own {

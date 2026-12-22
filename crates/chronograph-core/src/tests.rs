@@ -783,6 +783,71 @@ fn deep_history_drops_without_recursion() {
 }
 
 #[test]
+fn a_merge_keeps_the_version_it_merged_alive_until_it_is_dropped() {
+    let base = tokyo();
+    let mut side = base.branch();
+    side.add_edge("Fukuoka", "Tokyo", 1).unwrap();
+    let theirs = side.commit("theirs");
+    let (id, weak_theirs) = (theirs.version_id(), meta_weak(&theirs));
+    let ours = base.branch().commit("ours");
+    let merged = merge(&ours, &theirs, "merge").unwrap();
+    drop((side, theirs));
+    assert!(
+        weak_theirs.upgrade().is_some(),
+        "the merge record keeps the merged version's metadata"
+    );
+    let undone = revert(&merged, id, "undo").unwrap();
+    assert!(!undone.has_edge("Fukuoka", "Tokyo"));
+    assert!(ours.inner.meta.merged.is_none() && undone.inner.meta.merged.is_none());
+    drop((merged, undone));
+    assert!(weak_theirs.upgrade().is_none());
+}
+
+#[test]
+fn finding_a_merged_commit_visits_each_newer_version_once() {
+    use crate::graph::work;
+    use crate::version::{VERSIONS_SEARCHED, contained};
+    // Two branches that merge into each other after every commit: without deduplication the
+    // paths through them multiply with every round.
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b"]).unwrap();
+    let base = g.commit("base");
+    let (mut left, mut right) = (base.clone(), base.clone());
+    let mut all = vec![base];
+    for i in 0..12i64 {
+        // Distinct keys: the next merge of the two branches starts again from `base`, their
+        // common ancestor, and re-applies the changes merged before.
+        let mut l = left.branch();
+        l.set_node_attr("a", &format!("l{i}"), i).unwrap();
+        let l = l.commit("left");
+        let mut r = right.branch();
+        r.set_node_attr("b", &format!("r{i}"), i).unwrap();
+        let r = r.commit("right");
+        left = merge(&l, &r, "right into left").unwrap();
+        right = merge(&r, &l, "left into right").unwrap();
+        all.extend([l, r, left.clone(), right.clone()]);
+    }
+    let seq = |s: &Snapshot| s.inner.meta.seq;
+    for v in &all {
+        work::take(&VERSIONS_SEARCHED);
+        let found = contained(left.meta(), v.version_id()).map(|m| m.id());
+        let visited = work::take(&VERSIONS_SEARCHED);
+        // Every version except the last merge into the right branch is in the left one's history.
+        let expected = !v.same_version(&right);
+        assert_eq!(found.is_some(), expected, "{:?}", v.version_id());
+        assert_eq!(found.unwrap_or(v.version_id()), v.version_id());
+        let newer = all.iter().filter(|x| seq(x) >= seq(v)).count();
+        assert!(
+            visited <= newer && (visited > 0) == expected,
+            "{visited} visits for {newer} versions at least as new"
+        );
+    }
+    work::take(&VERSIONS_SEARCHED);
+    assert!(contained(left.meta(), all[0].version_id()).is_some());
+    assert_eq!(work::take(&VERSIONS_SEARCHED), all.len() - 1);
+}
+
+#[test]
 fn failed_edits_leave_state_and_pending_changes_untouched() {
     let base = tokyo();
     let mut g = base.branch();
@@ -1804,6 +1869,14 @@ fn every_error_has_a_binding_class_and_a_specific_message() {
             },
             InvalidValue,
             "version 1:2 is not a descendant of version 1:3",
+        ),
+        (
+            Error::NotInHistory {
+                version: "1:2".into(),
+                snapshot: "1:3".into(),
+            },
+            InvalidValue,
+            "version 1:2 is neither an ancestor of version 1:3 nor merged into its history",
         ),
         (Error::RequiresUndirected, InvalidValue, "undirected graphs"),
         (

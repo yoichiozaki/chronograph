@@ -98,7 +98,9 @@ impl From<Error> for ApiError {
             Error::EdgeExists(u, v) => ("EdgeExistsError", vec![("edge", pair(u, v))]),
             Error::DuplicateNode(n) => ("DuplicateNodeError", vec![("node", Json::Str(n.clone()))]),
             Error::DuplicateEdge(u, v) => ("DuplicateEdgeError", vec![("edge", pair(u, v))]),
-            Error::UnrelatedLineage | Error::NotDescendant { .. } => ("LineageError", vec![]),
+            Error::UnrelatedLineage | Error::NotDescendant { .. } | Error::NotInHistory { .. } => {
+                ("LineageError", vec![])
+            }
             Error::SourceMissing(n) => ("SourceMissingError", vec![("node", Json::Str(n.clone()))]),
             Error::SinkMissing(n) => ("SinkMissingError", vec![("node", Json::Str(n.clone()))]),
             Error::SourceMismatch { .. } | Error::DirectionMismatch => {

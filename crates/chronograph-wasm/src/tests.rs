@@ -867,6 +867,34 @@ fn history_rewrites_work_through_the_protocol() {
     );
     assert_eq!(int(reverted.at("edges")), 6);
     assert_eq!(int(reverted.at("nodes")), 7);
+    // A commit that came in through a merge is reverted like an ancestor; one the snapshot does
+    // not contain is refused.
+    let merged = handle(&ok(
+        &mut s,
+        &format!(r#"{{"op":"merge","ours":{fix},"theirs":{feature}}}"#),
+    ));
+    let version_of = |s: &mut Session, h: i128| {
+        ok(s, &format!(r#"{{"op":"info","snapshot":{h}}}"#))
+            .at("version")
+            .to_text()
+    };
+    let feature_version = version_of(&mut s, feature);
+    let undone = ok(
+        &mut s,
+        &format!(r#"{{"op":"revert","snapshot":{merged},"version":{feature_version}}}"#),
+    );
+    assert_eq!((int(undone.at("nodes")), int(undone.at("edges"))), (6, 7));
+    let moved_version = version_of(&mut s, handle(&moved));
+    let e = err(
+        &mut s,
+        &format!(r#"{{"op":"revert","snapshot":{merged},"version":{moved_version}}}"#),
+    );
+    assert_eq!(name(&e), "LineageError");
+    assert!(
+        text(e.at("message")).contains("is neither an ancestor of version"),
+        "{}",
+        e.to_text()
+    );
     let patch = ok(
         &mut s,
         &format!(r#"{{"op":"diff","old":{base},"new":{feature}}}"#),
