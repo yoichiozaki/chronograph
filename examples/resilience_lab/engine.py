@@ -3,10 +3,17 @@
 An :class:`Analyzer` holds three persistent indexes for one version of the network — the maximum
 ``SRC``–``SINK`` flow of the capacity layer, shortest paths from ``SRC`` and connected components
 of the time layer, all with the dynamic update policy — and the version's full KPIs. Evaluating an
-event moves the indexes to the event's branch with ``at()``: insertions, removals, capacity
-decreases and slower lanes are repaired incrementally (or rebuilt with a recorded reason when that
-would cost more). Lead-time KPIs are updated from ``Paths.diff``, which reports only the
+event moves the flow and path indexes to the event's branch with ``at()``: insertions, removals,
+capacity decreases and slower lanes are repaired incrementally (or rebuilt with a recorded reason
+when that would cost more). Lead-time KPIs are updated from ``Paths.diff``, which reports only the
 distances that changed, so an evaluation never scans every delivery point.
+
+The number of fragments after an event is derived from the same diff rather than from the
+connectivity index: every node still reachable from ``SRC`` is in its fragment, so the other
+fragments are the components of the nodes the event cut off, and labelling them costs time in
+proportion to the part cut off. The connectivity index would rebuild whenever a removal disconnects
+a component (its documented behaviour); it still follows the main line and the plans, and every
+checked evaluation compares the derived count with a fresh one.
 
 A sample of evaluations is recomputed from scratch on the same snapshots; any difference aborts
 the run, and both timings are kept for the report.
@@ -22,7 +29,8 @@ from dataclasses import dataclass, field
 import chronograph as cg
 
 from .hazards import Event, Hazards
-from .network import SINK, SRC, Counters, Version
+from .network import SINK, SRC, Counters, Registry, Version
+from .recovery import DAYS, chain, schedule
 
 DAY = 1440  # minutes
 
@@ -72,8 +80,9 @@ class Outcome:
     isolated_points: tuple[str, ...] = ()
 
 
-#: Parts of an evaluation timed separately: the three indexes, then the KPI update (``Paths.diff``
-#: and the delta bookkeeping; a full scan of every delivery point when computed from scratch).
+#: Parts of an evaluation timed separately: the flow and path indexes, the fragment count (derived
+#: from ``Paths.diff``; a fresh connectivity index when computed from scratch) and the KPI update
+#: (``Paths.diff`` and the delta bookkeeping; a full scan of every delivery point from scratch).
 PARTS = ("max_flow", "sssp", "connectivity", "kpi")
 
 
@@ -89,7 +98,9 @@ class Telemetry:
     indexes), ``paired`` (the incremental time of the evaluations that were also recomputed) and
     ``fresh`` (the from-scratch time of those same evaluations), so the paired series compare like
     with like. ``checked`` counts those recomputed evaluations, ``checked_reused`` the recomputed
-    ones that reused a cached outcome (which have no incremental time)."""
+    ones that reused a cached outcome (which have no incremental time). ``derived`` counts the
+    evaluations whose fragments were derived from ``Paths.diff`` and ``labelled`` the cut-off nodes
+    they labelled."""
 
     evaluations: int = 0
     cache_hits: int = 0
@@ -103,6 +114,8 @@ class Telemetry:
     reasons: dict[str, Counter[str]] = field(default_factory=lambda: defaultdict(Counter))
     reused_cut: int = 0
     changed_labels: int = 0
+    derived: int = 0
+    labelled: int = 0
 
     def record(self, name: str, mode: str, stats: dict[str, object]) -> None:
         self.modes[name][mode] += 1
@@ -135,6 +148,9 @@ class Analyzer:
         self.components = components if components is not None else cg.connectivity(version.time, policy="dynamic")
         self.demand = version.demand()
         self.kpi = full_kpi(self.flow, self.paths, self.components, self.demand)
+        #: Nodes of this version that no plant reaches (none in the lab's networks).
+        reached = self.paths.distances()
+        self.unreachable = frozenset(n for n in version.time.nodes() if n not in reached)
 
     def advance(self, version: Version, telemetry: Telemetry | None = None) -> Analyzer:
         """The analyzer of a descendant version (indexes moved with ``at()``)."""
@@ -178,18 +194,20 @@ class Analyzer:
         t2 = clock()
         paths = self.paths.at(branch.time)
         t3 = clock()
-        components = self.components.at(branch.time)
-        t4 = clock()
         changes = self.paths.diff(paths)
-        kpi, isolated, points = self._apply_changes(flow.value, components.component_count, changes)
+        kpi, isolated, points, cut_off = self._apply_changes(flow.value, changes, branch)
+        t4 = clock()
+        fragments = self._fragments(branch, cut_off)
+        kpi = Kpi(kpi.demand, kpi.served, kpi.isolated, kpi.lead_sum, kpi.reachable, kpi.within, fragments)
         t5 = clock()
-        parts = {"max_flow": t2 - t1, "sssp": t3 - t2, "connectivity": t4 - t3, "kpi": t5 - t4}
+        parts = {"max_flow": t2 - t1, "sssp": t3 - t2, "connectivity": t5 - t4, "kpi": t4 - t3}
         telemetry.time("incremental", parts)
         telemetry.record("max_flow", flow.mode, dict(flow.stats))
         telemetry.record("sssp", paths.mode, dict(paths.stats))
-        telemetry.record("connectivity", components.mode, dict(components.stats))
         telemetry.reused_cut += bool(flow.stats["reused_cut"])
         telemetry.changed_labels += int(paths.stats["changed_labels"])
+        telemetry.derived += 1
+        telemetry.labelled += len(cut_off)
         if check:
             telemetry.time("fresh", self._check(event, branch, kpi, points))
             telemetry.time("paired", parts)
@@ -198,6 +216,27 @@ class Analyzer:
         if cache is not None and digest is not None:
             cache[digest] = outcome
         return outcome, branch, flow
+
+    def _fragments(self, branch: Version, cut_off: set[str]) -> int:
+        """Connected components of ``branch``'s time layer: the one of ``SRC`` (every node a plant
+        still reaches) plus the components of the nodes cut off, labelled within that set."""
+        if not cut_off:
+            return 1
+        seen: set[str] = set()
+        count = 0
+        for start in sorted(cut_off):
+            if start in seen:
+                continue
+            count += 1
+            seen.add(start)
+            stack = [start]
+            while stack:
+                node = stack.pop()
+                for other, _ in branch.time.neighbors(node):
+                    if other in cut_off and other not in seen:
+                        seen.add(other)
+                        stack.append(other)
+        return 1 + count
 
     def _check(self, event: Event, branch: Version, kpi: Kpi, points: tuple[str, ...]) -> dict[str, int]:
         """Recomputes the KPIs and the cut-off delivery points of ``branch`` from scratch and
@@ -221,13 +260,19 @@ class Analyzer:
         return {"max_flow": f1 - f0, "sssp": f2 - f1, "connectivity": f3 - f2, "kpi": f4 - f3}
 
     def _apply_changes(
-        self, served: int, fragments: int, changes: dict[str, tuple[int | None, int | None]]
-    ) -> tuple[Kpi, dict[str, int], tuple[str, ...]]:
+        self, served: int, changes: dict[str, tuple[int | None, int | None]], branch: Version
+    ) -> tuple[Kpi, dict[str, int], tuple[str, ...], set[str]]:
+        """The KPIs of ``branch`` from the distances that changed (the fragment count is left at
+        this version's), the cut-off demand by prefecture, the cut-off delivery points and every
+        node of ``branch`` no plant reaches."""
         base = self.kpi
         lead_sum, reachable, within = base.lead_sum, base.reachable, base.within
         isolated: dict[str, int] = defaultdict(int)
         points: list[str] = []
+        cut_off = {n for n in self.unreachable if branch.time.has_node(n)}
         for node, (old, new) in changes.items():
+            if new is None and branch.time.has_node(node):
+                cut_off.add(node)
             d = self.demand.get(node)
             if d is None:
                 continue
@@ -242,8 +287,26 @@ class Analyzer:
             else:
                 isolated[self.prefecture[node]] += d
                 points.append(node)
-        kpi = Kpi(base.demand, served, base.demand - reachable, lead_sum, reachable, within, fragments)
-        return kpi, dict(isolated), tuple(sorted(points))
+        kpi = Kpi(base.demand, served, base.demand - reachable, lead_sum, reachable, within, base.fragments)
+        return kpi, dict(isolated), tuple(sorted(points)), cut_off
+
+    def timeline(
+        self, event: Event, registry: Registry, counters: Counters, telemetry: Telemetry | None = None
+    ) -> list[list[int]]:
+        """The event's recovery on this version: ``[day, unserved, cut off]`` at the day of the
+        event and at every later checkpoint where something is repaired, with the flow and path
+        indexes moved along the chain of branches (:func:`.recovery.chain`)."""
+        plan = schedule(event, Hazards.effect(event, self.version), registry)
+        flow, paths = self.flow, self.paths
+        rows = []
+        for k, state in chain(event, plan, self.version, counters):
+            flow, paths = flow.at(state.cap), paths.at(state.time)
+            if telemetry is not None:
+                telemetry.record("max_flow", flow.mode, dict(flow.stats))
+                telemetry.record("sssp", paths.mode, dict(paths.stats))
+            kpi, _, _, _ = self._apply_changes(flow.value, self.paths.diff(paths), state)
+            rows.append([DAYS[k], kpi.unserved, kpi.isolated])
+        return rows
 
 
 def full_kpi(flow: cg.MaxFlow, paths: cg.Paths, components: cg.Components, demand: dict[str, int]) -> Kpi:

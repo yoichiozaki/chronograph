@@ -2,7 +2,8 @@
 installed package: every evaluation matches a recomputation, runs are reproducible, investments
 never make an event worse, exclusive projects conflict in merges, and the report the site renders
 is internally consistent. The generator's strata are checked against its own frequencies and
-recovery chains against states built from scratch."""
+recovery chains against states built from scratch, and the fragment count derived from
+``Paths.diff`` against a fresh connectivity index."""
 
 from __future__ import annotations
 
@@ -462,6 +463,21 @@ class RecoveryChains(unittest.TestCase):
                 self.assertEqual(last.cap.content_digest(), fx.current.cap.content_digest())
                 self.assertEqual(last.time.content_digest(), fx.current.time.content_digest())
         self.assertGreater(steps, 2 * len(events))
+
+
+class DerivedFragments(unittest.TestCase):
+    def test_fragments_match_a_fresh_connectivity_index(self) -> None:
+        fx = small()
+        analyzer = engine.Analyzer(fx.current, {s: network.prefecture(s) for s in fx.net.points})
+        telemetry = engine.Telemetry()
+        split = 0
+        for e in lossy_sample(fx, LOSSY, 6, 26):
+            outcome, branch, _ = analyzer.evaluate(e, fx.counters, telemetry, check=True)
+            self.assertEqual(outcome.kpi.fragments, cg.connectivity(branch.time).component_count)
+            split += outcome.kpi.fragments > 1
+        self.assertGreater(split, 3)
+        self.assertEqual(telemetry.checked, telemetry.derived)
+        self.assertGreater(telemetry.labelled, 0)
 
 
 if __name__ == "__main__":
