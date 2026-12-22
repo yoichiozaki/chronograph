@@ -1,0 +1,1328 @@
+//! Expressions and the function library (sections 17.2–17.5): effective boolean values, the
+//! operator mapping, the built-in functions, casts, and the order of `ORDER BY`.
+//!
+//! Errors inside expressions follow the specification: they make a filter false, leave a
+//! `BIND` variable unbound and are skipped by `COUNT`. A few conditions are not expression
+//! errors but abort the whole query, because ignoring them would silently change the answer:
+//! `NOW()` without a time, `REGEX` / `REPLACE` until the shared regular-expression engine is
+//! wired in (see `regex.rs`), and resource limits.
+
+use std::borrow::Cow;
+use std::cmp::Ordering;
+use std::sync::Arc;
+
+use super::algebra::CExpr;
+use super::ast::{ArithOp, Builtin, CmpOp};
+use super::eval::Eval;
+use super::hash::{Hash, hex_digest};
+use super::numeric::{Dec, Num, Op as NumOp, f64_to_dec, is_numeric_type};
+use super::store::{Store, Tid};
+use crate::error::{Error, Result};
+use crate::rdf::{
+    BaseDirection, Literal, RDF_DIR_LANG_STRING, RDF_LANG_STRING, Term, is_language_tag, xsd,
+};
+
+/// Why an expression has no value.
+#[derive(Debug)]
+pub(crate) enum Fail {
+    /// An expression error (a type error, an unbound variable, ...).
+    Expr,
+    /// An error that aborts the query.
+    Hard(Error),
+}
+
+impl From<Error> for Fail {
+    fn from(e: Error) -> Fail {
+        Fail::Hard(e)
+    }
+}
+
+type Er<T> = std::result::Result<T, Fail>;
+
+fn bad<T>() -> Er<T> {
+    Err(Fail::Expr)
+}
+
+/// A value: a term of the store, or a computed one.
+#[derive(Clone, Debug)]
+pub(crate) enum Val {
+    Id(Tid),
+    Iri(Arc<str>),
+    Blank(Arc<str>),
+    /// A string: lexical form and language tag (with `--ltr` / `--rtl` for a direction).
+    Str(String, Option<Arc<str>>),
+    Bool(bool),
+    Num(Num),
+    /// Another literal: lexical form and datatype.
+    Lit(String, Arc<str>),
+}
+
+impl Val {
+    pub(crate) fn integer(n: u64) -> Val {
+        Val::Num(Num::Int(crate::bigint::BigInt::from(n)))
+    }
+}
+
+/// A literal seen through its parts.
+#[derive(Clone, Debug)]
+pub(crate) struct LitView<'a> {
+    pub(crate) lex: Cow<'a, str>,
+    pub(crate) dt: Cow<'a, str>,
+    /// The language tag with its direction suffix, if any.
+    pub(crate) lang: Option<Cow<'a, str>>,
+}
+
+/// A term seen through its kind.
+#[derive(Clone, Debug)]
+pub(crate) enum View<'a> {
+    Iri(Cow<'a, str>),
+    Blank(Cow<'a, str>),
+    Lit(LitView<'a>),
+    Triple(Cow<'a, str>),
+}
+
+fn unescape(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut chars = body.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('b') => out.push('\u{8}'),
+            Some('t') => out.push('\t'),
+            Some('n') => out.push('\n'),
+            Some('f') => out.push('\u{C}'),
+            Some('r') => out.push('\r'),
+            Some('"') => out.push('"'),
+            Some('\\') => out.push('\\'),
+            Some('u') => {
+                let hex: String = chars.by_ref().take(4).collect();
+                if let Some(c) = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                    out.push(c);
+                }
+            }
+            Some('U') => {
+                let hex: String = chars.by_ref().take(8).collect();
+                if let Some(c) = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                    out.push(c);
+                }
+            }
+            Some(other) => out.push(other),
+            None => {}
+        }
+    }
+    out
+}
+
+/// Decodes a node ID (known to be canonical) without validating it.
+pub(crate) fn decode(id: &str) -> View<'_> {
+    if let Some(label) = id.strip_prefix("_:") {
+        return View::Blank(Cow::Borrowed(label));
+    }
+    if id.starts_with("<<(") {
+        return View::Triple(Cow::Borrowed(id));
+    }
+    if !id.starts_with('"') {
+        return View::Iri(Cow::Borrowed(id));
+    }
+    let b = id.as_bytes();
+    let mut i = 1;
+    let mut escaped = false;
+    while i < b.len() && b[i] != b'"' {
+        if b[i] == b'\\' {
+            escaped = true;
+            i += 1;
+        }
+        i += 1;
+    }
+    let body = &id[1..i.min(id.len())];
+    let lex = if escaped {
+        Cow::Owned(unescape(body))
+    } else {
+        Cow::Borrowed(body)
+    };
+    let rest = id.get(i + 1..).unwrap_or("");
+    if let Some(dt) = rest.strip_prefix("^^<") {
+        return View::Lit(LitView {
+            lex,
+            dt: Cow::Borrowed(&dt[..dt.len().saturating_sub(1)]),
+            lang: None,
+        });
+    }
+    if let Some(tag) = rest.strip_prefix('@') {
+        let dt = if tag.contains("--") {
+            RDF_DIR_LANG_STRING
+        } else {
+            RDF_LANG_STRING
+        };
+        return View::Lit(LitView {
+            lex,
+            dt: Cow::Borrowed(dt),
+            lang: Some(Cow::Borrowed(tag)),
+        });
+    }
+    View::Lit(LitView {
+        lex,
+        dt: Cow::Borrowed(xsd::STRING),
+        lang: None,
+    })
+}
+
+/// The view of a value.
+pub(crate) fn view<'a>(store: &'a Store, v: &'a Val) -> View<'a> {
+    match v {
+        Val::Id(t) => decode(store.id(*t)),
+        Val::Iri(i) => View::Iri(Cow::Borrowed(i)),
+        Val::Blank(b) => View::Blank(Cow::Borrowed(b)),
+        Val::Str(s, lang) => View::Lit(LitView {
+            lex: Cow::Borrowed(s),
+            dt: Cow::Borrowed(match lang {
+                Some(l) if l.contains("--") => RDF_DIR_LANG_STRING,
+                Some(_) => RDF_LANG_STRING,
+                None => xsd::STRING,
+            }),
+            lang: lang.as_deref().map(Cow::Borrowed),
+        }),
+        Val::Bool(b) => View::Lit(LitView {
+            lex: Cow::Borrowed(if *b { "true" } else { "false" }),
+            dt: Cow::Borrowed(xsd::BOOLEAN),
+            lang: None,
+        }),
+        Val::Num(n) => View::Lit(LitView {
+            lex: Cow::Owned(n.lexical()),
+            dt: Cow::Borrowed(n.datatype()),
+            lang: None,
+        }),
+        Val::Lit(lex, dt) => View::Lit(LitView {
+            lex: Cow::Borrowed(lex),
+            dt: Cow::Borrowed(dt),
+            lang: None,
+        }),
+    }
+}
+
+/// The node ID of a computed value.
+fn node_id(v: &Val) -> Option<String> {
+    let lit = |lex: &str, dt: Option<&str>, lang: Option<&str>| {
+        let (language, direction) = match lang {
+            Some(l) => match l.split_once("--") {
+                Some((tag, d)) => (Some(tag), BaseDirection::parse(d)),
+                None => (Some(l), None),
+            },
+            None => (None, None),
+        };
+        Term::Literal(Literal::unchecked(
+            lex.into(),
+            dt.map(Into::into),
+            language.map(Into::into),
+            direction,
+        ))
+        .to_node_id()
+    };
+    Some(match v {
+        Val::Id(_) => return None,
+        Val::Iri(i) => i.to_string(),
+        Val::Blank(b) => format!("_:{b}"),
+        Val::Str(s, lang) => lit(s, None, lang.as_deref()),
+        Val::Bool(b) => lit(if *b { "true" } else { "false" }, Some(xsd::BOOLEAN), None),
+        Val::Num(n) => lit(&n.lexical(), Some(n.datatype()), None),
+        Val::Lit(lex, dt) => lit(lex, Some(dt), None),
+    })
+}
+
+fn is_string_dt(dt: &str) -> bool {
+    dt == xsd::STRING
+}
+
+/// The XML Schema whitespace collapse of a lexical form, for casts from strings.
+fn collapse(s: &str) -> &str {
+    s.trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\r'))
+}
+
+/// A literal's value class for comparisons.
+enum Typed {
+    Num(Num),
+    Str(String),
+    Lang(String, String),
+    Bool(bool),
+    DateTime(xsd::Value),
+    Date(xsd::Value),
+    /// A literal of another datatype or an ill-typed one: only identical terms are equal.
+    Opaque,
+    /// Not a literal.
+    Resource,
+}
+
+fn typed(v: &View<'_>) -> Typed {
+    let View::Lit(l) = v else {
+        return Typed::Resource;
+    };
+    if let Some(lang) = &l.lang {
+        return Typed::Lang(l.lex.to_string(), lang.to_string());
+    }
+    let dt: &str = &l.dt;
+    if is_string_dt(dt) {
+        return Typed::Str(l.lex.to_string());
+    }
+    if is_numeric_type(dt) {
+        return match Num::parse(&l.lex, dt) {
+            Some(n) => Typed::Num(n),
+            None => Typed::Opaque,
+        };
+    }
+    match dt {
+        xsd::BOOLEAN => match &*l.lex {
+            "true" | "1" => Typed::Bool(true),
+            "false" | "0" => Typed::Bool(false),
+            _ => Typed::Opaque,
+        },
+        xsd::DATE_TIME | xsd::DATE_TIME_STAMP => match xsd::parse(&l.lex, dt) {
+            Some(Ok(v)) => Typed::DateTime(v),
+            _ => Typed::Opaque,
+        },
+        xsd::DATE => match xsd::parse(&l.lex, dt) {
+            Some(Ok(v)) => Typed::Date(v),
+            _ => Typed::Opaque,
+        },
+        _ => Typed::Opaque,
+    }
+}
+
+/// The order of `ORDER BY`, `MIN` and `MAX` on one term, computed once per term.
+#[derive(Clone, Debug)]
+pub(crate) enum SortKey {
+    Blank(String),
+    Iri(String),
+    /// Numbers by exact value (NaN last), then datatype and lexical form.
+    Num(Exact, String, String),
+    Bool(bool, String),
+    /// Date-times on the time line (a value without time zone as if UTC), then the form.
+    DateTime((i128, String), String),
+    Date((i128, String), String),
+    Str(String),
+    Lang(String, String),
+    Other(String, String),
+    Triple(String),
+}
+
+/// A number as an exact value, for a total order.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Exact {
+    NegInf,
+    Finite(Dec),
+    PosInf,
+    NaN,
+}
+
+fn exact(n: &Num) -> Exact {
+    match n {
+        Num::Int(_) | Num::Dec(_) => Exact::Finite(n.to_dec().expect("exact")),
+        Num::Float(_) | Num::Double(_) => {
+            let x = n.to_f64();
+            if x.is_nan() {
+                Exact::NaN
+            } else if x == f64::INFINITY {
+                Exact::PosInf
+            } else if x == f64::NEG_INFINITY {
+                Exact::NegInf
+            } else {
+                Exact::Finite(f64_to_dec(x).expect("finite"))
+            }
+        }
+    }
+}
+
+fn sort_rank(k: &SortKey) -> u8 {
+    match k {
+        SortKey::Blank(_) => 0,
+        SortKey::Iri(_) => 1,
+        SortKey::Num(..) => 2,
+        SortKey::Bool(..) => 3,
+        SortKey::DateTime(..) => 4,
+        SortKey::Date(..) => 5,
+        SortKey::Str(_) => 6,
+        SortKey::Lang(..) => 7,
+        SortKey::Other(..) => 8,
+        SortKey::Triple(_) => 9,
+    }
+}
+
+/// The total order of `ORDER BY`: unbound, blank nodes, IRIs, literals (numbers, booleans,
+/// date-times, dates, strings, language-tagged strings, other datatypes), triple terms.
+pub(crate) fn compare_keys(a: Option<&SortKey>, b: Option<&SortKey>) -> Ordering {
+    let (a, b) = match (a, b) {
+        (None, None) => return Ordering::Equal,
+        (None, _) => return Ordering::Less,
+        (_, None) => return Ordering::Greater,
+        (Some(a), Some(b)) => (a, b),
+    };
+    let r = sort_rank(a).cmp(&sort_rank(b));
+    if r != Ordering::Equal {
+        return r;
+    }
+    match (a, b) {
+        (SortKey::Blank(x), SortKey::Blank(y))
+        | (SortKey::Iri(x), SortKey::Iri(y))
+        | (SortKey::Str(x), SortKey::Str(y))
+        | (SortKey::Triple(x), SortKey::Triple(y)) => x.cmp(y),
+        (SortKey::Num(x, dx, lx), SortKey::Num(y, dy, ly)) => {
+            x.cmp(y).then_with(|| dx.cmp(dy)).then_with(|| lx.cmp(ly))
+        }
+        (SortKey::Bool(x, lx), SortKey::Bool(y, ly)) => x.cmp(y).then_with(|| lx.cmp(ly)),
+        (SortKey::DateTime(x, lx), SortKey::DateTime(y, ly))
+        | (SortKey::Date(x, lx), SortKey::Date(y, ly)) => x.cmp(y).then_with(|| lx.cmp(ly)),
+        (SortKey::Lang(x, lx), SortKey::Lang(y, ly))
+        | (SortKey::Other(x, lx), SortKey::Other(y, ly)) => x.cmp(y).then_with(|| lx.cmp(ly)),
+        _ => Ordering::Equal,
+    }
+}
+
+fn days_from_civil(year: i64, month: u8, day: u8) -> i128 {
+    let y = i128::from(year) - i128::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m = i128::from(month);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + i128::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Seconds since 1970 in UTC (a value without time zone as if UTC) and the padded fraction.
+fn instant(v: &xsd::Value) -> (i128, String) {
+    let (date, h, m, s, frac) = match v {
+        xsd::Value::DateTime(t) => (&t.date, t.hour, t.minute, t.second, t.fraction.to_string()),
+        xsd::Value::Date(d) => (d, 0, 0, 0, String::new()),
+        _ => unreachable!("a date or a date-time"),
+    };
+    let secs = days_from_civil(date.year, date.month, date.day) * 86_400
+        + i128::from(h) * 3600
+        + i128::from(m) * 60
+        + i128::from(s)
+        - i128::from(date.tz.unwrap_or(0)) * 60;
+    let mut frac = frac;
+    while frac.len() < 24 {
+        frac.push('0');
+    }
+    (secs, frac)
+}
+
+/// The key of a view.
+fn key_of(v: &View<'_>, id: &str) -> SortKey {
+    match v {
+        View::Blank(b) => SortKey::Blank(b.to_string()),
+        View::Iri(i) => SortKey::Iri(i.to_string()),
+        View::Triple(t) => SortKey::Triple(t.to_string()),
+        View::Lit(l) => match typed(v) {
+            Typed::Num(n) => SortKey::Num(exact(&n), l.dt.to_string(), l.lex.to_string()),
+            Typed::Bool(b) => SortKey::Bool(b, l.lex.to_string()),
+            Typed::DateTime(x) => SortKey::DateTime(instant(&x), l.lex.to_string()),
+            Typed::Date(x) => SortKey::Date(instant(&x), l.lex.to_string()),
+            Typed::Str(s) => SortKey::Str(s),
+            Typed::Lang(s, lang) => SortKey::Lang(s, lang),
+            Typed::Opaque | Typed::Resource => SortKey::Other(l.dt.to_string(), id.to_string()),
+        },
+    }
+}
+
+/// Basic language range matching (RFC 4647 section 3.3.1), case-insensitive.
+fn lang_matches(tag: &str, range: &str) -> bool {
+    if range == "*" {
+        return !tag.is_empty();
+    }
+    let (tag, range) = (tag.to_ascii_lowercase(), range.to_ascii_lowercase());
+    tag == range || (tag.starts_with(&range) && tag.as_bytes().get(range.len()) == Some(&b'-'))
+}
+
+fn encode_for_uri(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+impl Eval<'_> {
+    /// The value of `e` in `row`.
+    pub(crate) fn expr(&mut self, e: &CExpr, row: &[Tid]) -> Er<Val> {
+        match e {
+            CExpr::Var(s) => {
+                let t = self.lookup(row, *s);
+                if t.is_bound() { Ok(Val::Id(t)) } else { bad() }
+            }
+            CExpr::Const(t) => Ok(Val::Id(*t)),
+            CExpr::Bound(s) => Ok(Val::Bool(self.lookup(row, *s).is_bound())),
+            CExpr::Or(a, b) => {
+                let x = self.expr(a, row).and_then(|v| self.ebv(&v));
+                if matches!(x, Err(Fail::Hard(_))) {
+                    return x.map(Val::Bool);
+                }
+                if matches!(x, Ok(true)) {
+                    return Ok(Val::Bool(true));
+                }
+                let y = self.expr(b, row).and_then(|v| self.ebv(&v));
+                match (x, y) {
+                    (_, Err(Fail::Hard(e))) => Err(Fail::Hard(e)),
+                    (_, Ok(true)) => Ok(Val::Bool(true)),
+                    (Ok(false), Ok(false)) => Ok(Val::Bool(false)),
+                    _ => bad(),
+                }
+            }
+            CExpr::And(a, b) => {
+                let x = self.expr(a, row).and_then(|v| self.ebv(&v));
+                if matches!(x, Err(Fail::Hard(_))) {
+                    return x.map(Val::Bool);
+                }
+                if matches!(x, Ok(false)) {
+                    return Ok(Val::Bool(false));
+                }
+                let y = self.expr(b, row).and_then(|v| self.ebv(&v));
+                match (x, y) {
+                    (_, Err(Fail::Hard(e))) => Err(Fail::Hard(e)),
+                    (_, Ok(false)) => Ok(Val::Bool(false)),
+                    (Ok(true), Ok(true)) => Ok(Val::Bool(true)),
+                    _ => bad(),
+                }
+            }
+            CExpr::Not(a) => {
+                let v = self.expr(a, row)?;
+                Ok(Val::Bool(!self.ebv(&v)?))
+            }
+            CExpr::Cmp(op, a, b) => {
+                let x = self.expr(a, row)?;
+                let y = self.expr(b, row)?;
+                self.compare(*op, &x, &y).map(Val::Bool)
+            }
+            CExpr::In(a, list, negated) => {
+                let x = self.expr(a, row)?;
+                let mut error = false;
+                for item in list {
+                    match self.expr(item, row).and_then(|y| self.equal(&x, &y)) {
+                        Ok(true) => return Ok(Val::Bool(!negated)),
+                        Ok(false) => {}
+                        Err(Fail::Expr) => error = true,
+                        Err(hard) => return Err(hard),
+                    }
+                }
+                if error {
+                    bad()
+                } else {
+                    Ok(Val::Bool(*negated))
+                }
+            }
+            CExpr::Arith(op, a, b) => {
+                let x = self.expr(a, row)?;
+                let y = self.expr(b, row)?;
+                let (Some(x), Some(y)) = (self.num(&x), self.num(&y)) else {
+                    return bad();
+                };
+                let op = match op {
+                    ArithOp::Add => NumOp::Add,
+                    ArithOp::Sub => NumOp::Sub,
+                    ArithOp::Mul => NumOp::Mul,
+                    ArithOp::Div => NumOp::Div,
+                };
+                Num::op(op, &x, &y).map(Val::Num).ok_or(Fail::Expr)
+            }
+            CExpr::Neg(a) => {
+                let x = self.expr(a, row)?;
+                self.num(&x).map(|n| Val::Num(n.neg())).ok_or(Fail::Expr)
+            }
+            CExpr::Plus(a) => {
+                let x = self.expr(a, row)?;
+                self.num(&x).map(Val::Num).ok_or(Fail::Expr)
+            }
+            CExpr::Exists(op, negated) => {
+                let mut merged = if self.subst.is_empty() {
+                    vec![super::store::UNBOUND; self.slots]
+                } else {
+                    self.subst.clone()
+                };
+                for (m, &t) in merged.iter_mut().zip(row) {
+                    if t.is_bound() {
+                        *m = t;
+                    }
+                }
+                let saved = std::mem::replace(&mut self.subst, merged);
+                let rows = self.eval(op);
+                self.subst = saved;
+                Ok(Val::Bool(rows?.is_empty() == *negated))
+            }
+            CExpr::Unknown => bad(),
+            CExpr::Cast(dt, a) => {
+                let x = self.expr(a, row)?;
+                self.cast(dt, &x)
+            }
+            CExpr::Builtin(b, args) => self.builtin(*b, args, row),
+        }
+    }
+
+    /// The effective boolean value of `e` in `row`: `false` on an expression error.
+    pub(crate) fn ebv_of(&mut self, e: &CExpr, row: &[Tid]) -> Result<bool> {
+        match self.expr(e, row).and_then(|v| self.ebv(&v)) {
+            Ok(b) => Ok(b),
+            Err(Fail::Expr) => Ok(false),
+            Err(Fail::Hard(e)) => Err(e),
+        }
+    }
+
+    /// The value of `e` as a term ID, `None` on an expression error.
+    pub(crate) fn value_tid(&mut self, e: &CExpr, row: &[Tid]) -> Result<Option<Tid>> {
+        match self.expr(e, row) {
+            Ok(v) => Ok(Some(self.intern_val(v))),
+            Err(Fail::Expr) => Ok(None),
+            Err(Fail::Hard(e)) => Err(e),
+        }
+    }
+
+    pub(crate) fn intern_val(&mut self, v: Val) -> Tid {
+        match &v {
+            Val::Id(t) => *t,
+            other => {
+                let id = node_id(other).expect("a computed value");
+                self.store.intern_id(&id)
+            }
+        }
+    }
+
+    pub(crate) fn integer(&mut self, n: u64) -> Tid {
+        self.intern_val(Val::integer(n))
+    }
+
+    fn ebv(&self, v: &Val) -> Er<bool> {
+        match v {
+            Val::Bool(b) => return Ok(*b),
+            Val::Num(n) => return Ok(!n.is_zero_or_nan()),
+            Val::Str(s, _) => return Ok(!s.is_empty()),
+            _ => {}
+        }
+        let vw = view(self.store, v);
+        let View::Lit(l) = &vw else {
+            return bad();
+        };
+        if l.lang.is_some() || is_string_dt(&l.dt) {
+            return Ok(!l.lex.is_empty());
+        }
+        if &*l.dt == xsd::BOOLEAN {
+            return Ok(matches!(&*l.lex, "true" | "1"));
+        }
+        if is_numeric_type(&l.dt) {
+            return Ok(Num::parse(&l.lex, &l.dt).is_some_and(|n| !n.is_zero_or_nan()));
+        }
+        bad()
+    }
+
+    pub(crate) fn num(&self, v: &Val) -> Option<Num> {
+        match v {
+            Val::Num(n) => Some(n.clone()),
+            Val::Id(_) | Val::Lit(..) => {
+                let vw = view(self.store, v);
+                let View::Lit(l) = vw else { return None };
+                if l.lang.is_some() {
+                    return None;
+                }
+                Num::parse(&l.lex, &l.dt)
+            }
+            _ => None,
+        }
+    }
+
+    /// The lexical form and language of a string literal (simple, `xsd:string` or
+    /// language-tagged).
+    fn string_lit(&self, v: &Val) -> Option<(String, Option<Arc<str>>)> {
+        match v {
+            Val::Str(s, l) => Some((s.clone(), l.clone())),
+            Val::Id(_) => match view(self.store, v) {
+                View::Lit(l) if l.lang.is_some() => {
+                    Some((l.lex.into_owned(), l.lang.map(|x| Arc::from(&*x))))
+                }
+                View::Lit(l) if is_string_dt(&l.dt) => Some((l.lex.into_owned(), None)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// A simple literal or `xsd:string` (no language tag).
+    fn simple(&self, v: &Val) -> Option<String> {
+        match self.string_lit(v) {
+            Some((s, None)) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// The string a term contributes to `GROUP_CONCAT`: the lexical form of a literal or the
+    /// IRI (`None` for blank nodes and triple terms).
+    pub(crate) fn string_of(&self, t: Tid) -> Option<String> {
+        match decode(self.store.id(t)) {
+            View::Lit(l) => Some(l.lex.into_owned()),
+            View::Iri(i) => Some(i.into_owned()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn sort_key(&self, t: Tid) -> SortKey {
+        let id = self.store.id(t);
+        key_of(&decode(id), id)
+    }
+
+    pub(crate) fn order_cmp(&self, a: Option<Tid>, b: Option<Tid>) -> Ordering {
+        let ka = a.map(|t| self.sort_key(t));
+        let kb = b.map(|t| self.sort_key(t));
+        compare_keys(ka.as_ref(), kb.as_ref())
+    }
+
+    pub(crate) fn add_values(&self, a: &Val, b: &Val) -> Er<Val> {
+        let (Some(x), Some(y)) = (self.num(a), self.num(b)) else {
+            return bad();
+        };
+        Num::op(NumOp::Add, &x, &y).map(Val::Num).ok_or(Fail::Expr)
+    }
+
+    pub(crate) fn divide_values(&self, a: &Val, b: &Val) -> Er<Val> {
+        let (Some(x), Some(y)) = (self.num(a), self.num(b)) else {
+            return bad();
+        };
+        Num::op(NumOp::Div, &x, &y).map(Val::Num).ok_or(Fail::Expr)
+    }
+
+    /// Whether two values are the same term.
+    fn same_term(&mut self, a: &Val, b: &Val) -> bool {
+        if let (Val::Id(x), Val::Id(y)) = (a, b) {
+            return x == y;
+        }
+        let x = self.intern_val(a.clone());
+        let y = self.intern_val(b.clone());
+        x == y
+    }
+
+    /// `A = B` under the operator mapping: values of the supported datatypes compare by value
+    /// (different value spaces are unequal), other terms by identity; two different literals
+    /// of which one has an unsupported datatype (or an ill-typed form) are an error.
+    fn equal(&mut self, a: &Val, b: &Val) -> Er<bool> {
+        if let (Val::Id(x), Val::Id(y)) = (a, b)
+            && x == y
+        {
+            return Ok(true);
+        }
+        let (ta, tb) = {
+            let (va, vb) = (view(self.store, a), view(self.store, b));
+            (typed(&va), typed(&vb))
+        };
+        match (ta, tb) {
+            (Typed::Num(x), Typed::Num(y)) => Ok(Num::compare(&x, &y) == Some(Ordering::Equal)),
+            (Typed::Str(x), Typed::Str(y)) => Ok(x == y),
+            (Typed::Lang(x, lx), Typed::Lang(y, ly)) => Ok(x == y && lx == ly),
+            (Typed::Bool(x), Typed::Bool(y)) => Ok(x == y),
+            (Typed::DateTime(x), Typed::DateTime(y)) | (Typed::Date(x), Typed::Date(y)) => {
+                xsd::equal(&x, &y).ok_or(Fail::Expr)
+            }
+            (Typed::Resource, _) | (_, Typed::Resource) => Ok(self.same_term(a, b)),
+            (Typed::Opaque, _) | (_, Typed::Opaque) => {
+                if self.same_term(a, b) {
+                    Ok(true)
+                } else {
+                    bad()
+                }
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn compare(&mut self, op: CmpOp, a: &Val, b: &Val) -> Er<bool> {
+        match op {
+            CmpOp::Eq => return self.equal(a, b),
+            CmpOp::Ne => return self.equal(a, b).map(|e| !e),
+            _ => {}
+        }
+        let (ta, tb) = {
+            let (va, vb) = (view(self.store, a), view(self.store, b));
+            (typed(&va), typed(&vb))
+        };
+        let order = match (ta, tb) {
+            (Typed::Num(x), Typed::Num(y)) => match Num::compare(&x, &y) {
+                Some(o) => o,
+                None => return Ok(false),
+            },
+            (Typed::Str(x), Typed::Str(y)) => x.cmp(&y),
+            (Typed::Bool(x), Typed::Bool(y)) => x.cmp(&y),
+            (Typed::DateTime(x), Typed::DateTime(y)) | (Typed::Date(x), Typed::Date(y)) => {
+                xsd::compare(&x, &y).ok_or(Fail::Expr)?
+            }
+            _ => return bad(),
+        };
+        Ok(match op {
+            CmpOp::Lt => order == Ordering::Less,
+            CmpOp::Gt => order == Ordering::Greater,
+            CmpOp::Le => order != Ordering::Greater,
+            CmpOp::Ge => order != Ordering::Less,
+            CmpOp::Eq | CmpOp::Ne => unreachable!("handled above"),
+        })
+    }
+
+    fn next_random(&mut self) -> u64 {
+        // xorshift64*
+        let mut x = self.rng;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.rng = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn uuid(&mut self) -> String {
+        let (a, b) = (self.next_random(), self.next_random());
+        let mut bytes = [0u8; 16];
+        bytes[..8].copy_from_slice(&a.to_be_bytes());
+        bytes[8..].copy_from_slice(&b.to_be_bytes());
+        bytes[6] = (bytes[6] & 0x0f) | 0x40;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        let h: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        format!(
+            "{}-{}-{}-{}-{}",
+            &h[..8],
+            &h[8..12],
+            &h[12..16],
+            &h[16..20],
+            &h[20..]
+        )
+    }
+
+    /// A fresh blank node label that no node of the store uses.
+    pub(crate) fn fresh_blank(&mut self) -> Arc<str> {
+        loop {
+            self.bnodes += 1;
+            let label = format!("sparql{}", self.bnodes);
+            if self.store.find_term(&format!("_:{label}")).is_none() {
+                return label.into();
+            }
+        }
+    }
+
+    fn builtin(&mut self, b: Builtin, args: &[CExpr], row: &[Tid]) -> Er<Val> {
+        // Functional forms evaluate their arguments themselves.
+        match b {
+            Builtin::Coalesce => {
+                for a in args {
+                    match self.expr(a, row) {
+                        Ok(v) => return Ok(v),
+                        Err(Fail::Expr) => {}
+                        Err(hard) => return Err(hard),
+                    }
+                }
+                return bad();
+            }
+            Builtin::If => {
+                let c = self.expr(&args[0], row)?;
+                return if self.ebv(&c)? {
+                    self.expr(&args[1], row)
+                } else {
+                    self.expr(&args[2], row)
+                };
+            }
+            Builtin::Bnode if args.is_empty() => {
+                return Ok(Val::Blank(self.fresh_blank()));
+            }
+            Builtin::Rand => {
+                let x = (self.next_random() >> 11) as f64 / (1u64 << 53) as f64;
+                return Ok(Val::Num(Num::Double(x)));
+            }
+            Builtin::Now => {
+                return match &self.settings.now {
+                    Some(l) => Ok(Val::Lit(l.lexical().to_string(), xsd::DATE_TIME.into())),
+                    None => Err(Fail::Hard(Error::InvalidArgument(
+                        "NOW() needs the time of the query: pass the `now` option (Chronograph \
+                         never reads a clock)"
+                            .into(),
+                    ))),
+                };
+            }
+            Builtin::Uuid => {
+                let u = self.uuid();
+                return Ok(Val::Iri(format!("urn:uuid:{u}").into()));
+            }
+            Builtin::StrUuid => {
+                let u = self.uuid();
+                return Ok(Val::Str(u, None));
+            }
+            _ => {}
+        }
+        let mut vals = Vec::with_capacity(args.len());
+        for a in args {
+            vals.push(self.expr(a, row)?);
+        }
+        self.apply(b, &vals)
+    }
+
+    fn apply(&mut self, b: Builtin, v: &[Val]) -> Er<Val> {
+        use Builtin::*;
+        match b {
+            Str => match view(self.store, &v[0]) {
+                View::Lit(l) => Ok(Val::Str(l.lex.into_owned(), None)),
+                View::Iri(i) => Ok(Val::Str(i.into_owned(), None)),
+                _ => bad(),
+            },
+            Lang => match view(self.store, &v[0]) {
+                View::Lit(l) => Ok(Val::Str(
+                    l.lang
+                        .map(|t| t.split("--").next().unwrap_or("").to_string())
+                        .unwrap_or_default(),
+                    None,
+                )),
+                _ => bad(),
+            },
+            LangMatches => {
+                let (Some(tag), Some(range)) = (self.simple(&v[0]), self.simple(&v[1])) else {
+                    return bad();
+                };
+                Ok(Val::Bool(lang_matches(&tag, &range)))
+            }
+            Datatype => match view(self.store, &v[0]) {
+                View::Lit(l) => Ok(Val::Iri(l.dt.into_owned().into())),
+                _ => bad(),
+            },
+            Iri => match view(self.store, &v[0]) {
+                View::Iri(i) => Ok(Val::Iri(i.into_owned().into())),
+                View::Lit(l) if l.lang.is_none() && is_string_dt(&l.dt) => {
+                    let s = l.lex.into_owned();
+                    let absolute = if crate::rdf::iri::is_absolute(&s) {
+                        s
+                    } else {
+                        match &self.settings.base {
+                            Some(base) => {
+                                crate::rdf::iri::resolve(base, &s).map_err(|_| Fail::Expr)?
+                            }
+                            None => return bad(),
+                        }
+                    };
+                    crate::rdf::iri::check_absolute(&absolute).map_err(|_| Fail::Expr)?;
+                    Ok(Val::Iri(absolute.into()))
+                }
+                _ => bad(),
+            },
+            Bnode => {
+                let Some(s) = self.simple(&v[0]) else {
+                    return bad();
+                };
+                Ok(Val::Blank(self.blank_for(&s)))
+            }
+            Abs | Ceil | Floor | Round => {
+                let Some(n) = self.num(&v[0]) else {
+                    return bad();
+                };
+                Ok(Val::Num(match b {
+                    Abs => n.abs(),
+                    Ceil => n.ceil(),
+                    Floor => n.floor(),
+                    _ => n.round(),
+                }))
+            }
+            Concat => {
+                let mut out = String::new();
+                let mut lang: Option<Option<Arc<str>>> = None;
+                for x in v {
+                    let Some((s, l)) = self.string_lit(x) else {
+                        return bad();
+                    };
+                    out.push_str(&s);
+                    lang = Some(match lang {
+                        None => l,
+                        Some(prev) if prev == l => prev,
+                        Some(_) => None,
+                    });
+                }
+                Ok(Val::Str(out, lang.flatten()))
+            }
+            Substr => {
+                let Some((s, lang)) = self.string_lit(&v[0]) else {
+                    return bad();
+                };
+                let Some(start) = self.num(&v[1]) else {
+                    return bad();
+                };
+                let len = match v.get(2) {
+                    Some(x) => match self.num(x) {
+                        Some(n) => Some(n),
+                        None => return bad(),
+                    },
+                    None => None,
+                };
+                let rs = start.round().to_f64();
+                let out: String = match len {
+                    None => s
+                        .chars()
+                        .enumerate()
+                        .filter(|(i, _)| (*i as f64 + 1.0) >= rs)
+                        .map(|(_, c)| c)
+                        .collect(),
+                    Some(l) => {
+                        let rl = l.round().to_f64();
+                        s.chars()
+                            .enumerate()
+                            .filter(|(i, _)| {
+                                let p = *i as f64 + 1.0;
+                                p >= rs && p < rs + rl
+                            })
+                            .map(|(_, c)| c)
+                            .collect()
+                    }
+                };
+                Ok(Val::Str(out, lang))
+            }
+            StrLen => {
+                let Some((s, _)) = self.string_lit(&v[0]) else {
+                    return bad();
+                };
+                Ok(Val::integer(s.chars().count() as u64))
+            }
+            UCase | LCase => {
+                let Some((s, lang)) = self.string_lit(&v[0]) else {
+                    return bad();
+                };
+                Ok(Val::Str(
+                    if b == UCase {
+                        s.to_uppercase()
+                    } else {
+                        s.to_lowercase()
+                    },
+                    lang,
+                ))
+            }
+            EncodeForUri => {
+                let Some((s, _)) = self.string_lit(&v[0]) else {
+                    return bad();
+                };
+                Ok(Val::Str(encode_for_uri(&s), None))
+            }
+            Contains | StrStarts | StrEnds | StrBefore | StrAfter => {
+                let (Some((a, la)), Some((x, lx))) =
+                    (self.string_lit(&v[0]), self.string_lit(&v[1]))
+                else {
+                    return bad();
+                };
+                // Compatible arguments: the second has no language tag or the same one.
+                if lx.is_some() && lx != la {
+                    return bad();
+                }
+                Ok(match b {
+                    Contains => Val::Bool(a.contains(&*x)),
+                    StrStarts => Val::Bool(a.starts_with(&*x)),
+                    StrEnds => Val::Bool(a.ends_with(&*x)),
+                    StrBefore => match a.find(&*x) {
+                        Some(i) => Val::Str(a[..i].to_string(), la),
+                        None => Val::Str(String::new(), None),
+                    },
+                    _ => match a.find(&*x) {
+                        Some(i) => Val::Str(a[i + x.len()..].to_string(), la),
+                        None => Val::Str(String::new(), None),
+                    },
+                })
+            }
+            Year | Month | Day | Hours | Minutes | Seconds | Timezone | Tz => {
+                self.date_part(b, &v[0])
+            }
+            Md5 | Sha1 | Sha256 | Sha384 | Sha512 => {
+                let Some(s) = self.simple(&v[0]) else {
+                    return bad();
+                };
+                let algorithm = match b {
+                    Md5 => Hash::Md5,
+                    Sha1 => Hash::Sha1,
+                    Sha256 => Hash::Sha256,
+                    Sha384 => Hash::Sha384,
+                    _ => Hash::Sha512,
+                };
+                Ok(Val::Str(hex_digest(algorithm, &s), None))
+            }
+            StrLang => {
+                let (Some(s), Some(tag)) = (self.simple(&v[0]), self.simple(&v[1])) else {
+                    return bad();
+                };
+                if !is_language_tag(&tag) {
+                    return bad();
+                }
+                Ok(Val::Str(s, Some(tag.to_ascii_lowercase().into())))
+            }
+            StrDt => {
+                let Some(s) = self.simple(&v[0]) else {
+                    return bad();
+                };
+                let View::Iri(dt) = view(self.store, &v[1]) else {
+                    return bad();
+                };
+                if dt == RDF_LANG_STRING || dt == RDF_DIR_LANG_STRING {
+                    return bad();
+                }
+                if dt == xsd::STRING {
+                    return Ok(Val::Str(s, None));
+                }
+                Ok(Val::Lit(s, dt.into_owned().into()))
+            }
+            SameTerm => {
+                let (a, c) = (v[0].clone(), v[1].clone());
+                Ok(Val::Bool(self.same_term(&a, &c)))
+            }
+            IsIri => Ok(Val::Bool(matches!(view(self.store, &v[0]), View::Iri(_)))),
+            IsBlank => Ok(Val::Bool(matches!(view(self.store, &v[0]), View::Blank(_)))),
+            IsLiteral => Ok(Val::Bool(matches!(view(self.store, &v[0]), View::Lit(_)))),
+            IsNumeric => Ok(Val::Bool(self.num(&v[0]).is_some())),
+            Regex => {
+                let (Some((text, _)), Some(pattern)) = (self.string_lit(&v[0]), self.simple(&v[1]))
+                else {
+                    return bad();
+                };
+                let flags = match v.get(2) {
+                    Some(f) => match self.simple(f) {
+                        Some(f) => f,
+                        None => return bad(),
+                    },
+                    None => String::new(),
+                };
+                let re = super::regex::compile(&pattern, &flags)?;
+                Ok(Val::Bool(re.is_match(&text)))
+            }
+            Replace => {
+                let (Some((text, lang)), Some(pattern), Some(replacement)) = (
+                    self.string_lit(&v[0]),
+                    self.simple(&v[1]),
+                    self.simple(&v[2]),
+                ) else {
+                    return bad();
+                };
+                let flags = match v.get(3) {
+                    Some(f) => match self.simple(f) {
+                        Some(f) => f,
+                        None => return bad(),
+                    },
+                    None => String::new(),
+                };
+                let re = super::regex::compile(&pattern, &flags)?;
+                Ok(Val::Str(re.replace_all(&text, &replacement)?, lang))
+            }
+            Coalesce | If | Rand | Now | Uuid | StrUuid => unreachable!("evaluated lazily"),
+        }
+    }
+
+    /// `BNODE(str)`: the same blank node for the same string within one solution.
+    fn blank_for(&mut self, s: &str) -> Arc<str> {
+        if let Some(b) = self.bnode_labels.get(s) {
+            return b.clone();
+        }
+        let b = self.fresh_blank();
+        self.bnode_labels.insert(s.to_string(), b.clone());
+        b
+    }
+
+    fn date_part(&self, b: Builtin, v: &Val) -> Er<Val> {
+        let View::Lit(l) = view(self.store, v) else {
+            return bad();
+        };
+        if l.lang.is_some() || !(&*l.dt == xsd::DATE_TIME || &*l.dt == xsd::DATE_TIME_STAMP) {
+            return bad();
+        }
+        let Some(Ok(xsd::Value::DateTime(t))) = xsd::parse(&l.lex, &l.dt) else {
+            return bad();
+        };
+        // The fields as written (`24:00:00` is the next day's midnight in the value space).
+        Ok(match b {
+            Builtin::Year => Val::Num(Num::Int(crate::bigint::BigInt::from(i128::from(
+                t.date.year,
+            )))),
+            Builtin::Month => Val::integer(u64::from(t.date.month)),
+            Builtin::Day => Val::integer(u64::from(t.date.day)),
+            Builtin::Hours => Val::integer(u64::from(t.hour)),
+            Builtin::Minutes => Val::integer(u64::from(t.minute)),
+            Builtin::Seconds => {
+                let lex = if t.fraction.is_empty() {
+                    format!("{}", t.second)
+                } else {
+                    format!("{}.{}", t.second, t.fraction)
+                };
+                Val::Num(Num::Dec(Dec::parse(&lex).expect("seconds")))
+            }
+            Builtin::Timezone => {
+                let Some(tz) = t.date.tz else { return bad() };
+                if tz == 0 {
+                    return Ok(Val::Lit("PT0S".into(), DAY_TIME_DURATION.into()));
+                }
+                let sign = if tz < 0 { "-" } else { "" };
+                let m = tz.unsigned_abs();
+                let (h, mm) = (m / 60, m % 60);
+                let mut s = format!("{sign}PT");
+                if h > 0 {
+                    s.push_str(&format!("{h}H"));
+                }
+                if mm > 0 {
+                    s.push_str(&format!("{mm}M"));
+                }
+                Val::Lit(s, DAY_TIME_DURATION.into())
+            }
+            _ => Val::Str(
+                match t.date.tz {
+                    None => String::new(),
+                    Some(0) => "Z".into(),
+                    Some(m) => {
+                        let sign = if m < 0 { '-' } else { '+' };
+                        let m = m.unsigned_abs();
+                        format!("{sign}{:02}:{:02}", m / 60, m % 60)
+                    }
+                },
+                None,
+            ),
+        })
+    }
+
+    /// XPath casts to the XSD datatypes of section 17.5.
+    fn cast(&self, dt: &'static str, v: &Val) -> Er<Val> {
+        let vw = view(self.store, v);
+        let l = match vw {
+            View::Iri(i) if dt == xsd::STRING => return Ok(Val::Str(i.into_owned(), None)),
+            View::Lit(l) if l.lang.is_none() => l,
+            _ => return bad(),
+        };
+        let source: &str = &l.dt;
+        let from_string = is_string_dt(source);
+        let n = if is_numeric_type(source) {
+            match Num::parse(&l.lex, source) {
+                Some(n) => Some(n),
+                None => return bad(),
+            }
+        } else {
+            None
+        };
+        let boolean = if source == xsd::BOOLEAN {
+            match &*l.lex {
+                "true" | "1" => Some(true),
+                "false" | "0" => Some(false),
+                _ => return bad(),
+            }
+        } else {
+            None
+        };
+        match dt {
+            xsd::STRING => Ok(Val::Str(
+                match (&n, boolean) {
+                    (Some(n), _) => n.lexical_for_string(),
+                    (None, Some(b)) => b.to_string(),
+                    _ => l.lex.into_owned(),
+                },
+                None,
+            )),
+            xsd::BOOLEAN => {
+                if let Some(n) = n {
+                    return Ok(Val::Bool(!n.is_zero_or_nan()));
+                }
+                if let Some(b) = boolean {
+                    return Ok(Val::Bool(b));
+                }
+                if from_string {
+                    return match collapse(&l.lex) {
+                        "true" | "1" => Ok(Val::Bool(true)),
+                        "false" | "0" => Ok(Val::Bool(false)),
+                        _ => bad(),
+                    };
+                }
+                bad()
+            }
+            xsd::DECIMAL | xsd::INTEGER | xsd::FLOAT | xsd::DOUBLE => {
+                let n = if let Some(n) = n {
+                    n
+                } else if let Some(b) = boolean {
+                    Num::Int(crate::bigint::BigInt::from(u64::from(b)))
+                } else if from_string {
+                    let s = collapse(&l.lex);
+                    let parsed = match dt {
+                        xsd::DECIMAL | xsd::INTEGER => Dec::parse(s).map(Num::Dec),
+                        _ => Num::parse(s, xsd::DOUBLE),
+                    };
+                    match parsed {
+                        Some(n) if dt != xsd::INTEGER || Num::parse(s, xsd::INTEGER).is_some() => n,
+                        _ => return bad(),
+                    }
+                } else {
+                    return bad();
+                };
+                Ok(Val::Num(match dt {
+                    xsd::DOUBLE => Num::Double(n.to_f64()),
+                    xsd::FLOAT => Num::Float(n.to_f32()),
+                    xsd::DECIMAL => Num::Dec(n.to_dec().ok_or(Fail::Expr)?),
+                    _ => {
+                        let d = n.to_dec().ok_or(Fail::Expr)?;
+                        // Truncate towards zero.
+                        let t = if d.is_negative() { d.ceil() } else { d.floor() };
+                        Num::Int(t.to_integer().expect("integral"))
+                    }
+                }))
+            }
+            xsd::DATE_TIME => {
+                let s = if from_string {
+                    collapse(&l.lex).to_string()
+                } else if source == xsd::DATE_TIME || source == xsd::DATE_TIME_STAMP {
+                    l.lex.into_owned()
+                } else {
+                    return bad();
+                };
+                match xsd::parse(&s, xsd::DATE_TIME) {
+                    Some(Ok(_)) => Ok(Val::Lit(s, xsd::DATE_TIME.into())),
+                    _ => bad(),
+                }
+            }
+            _ => bad(),
+        }
+    }
+}
+
+/// `xsd:dayTimeDuration`, the type of `TIMEZONE()`.
+const DAY_TIME_DURATION: &str = "http://www.w3.org/2001/XMLSchema#dayTimeDuration";
+
+impl Num {
+    /// The string a number casts to (XPath `xs:string()`): integers and decimals without an
+    /// exponent (an integral decimal without its fraction); floats and doubles of magnitude
+    /// from 10⁻⁶ to below 10⁶ as decimals (`1`, `1.25`), others in canonical form (`1.0E6`).
+    fn lexical_for_string(&self) -> String {
+        fn plain(x: f64, shortest: String) -> String {
+            if x == 0.0 {
+                return if x.is_sign_negative() { "-0" } else { "0" }.into();
+            }
+            if x.is_finite() && (1e-6..1e6).contains(&x.abs()) {
+                return shortest;
+            }
+            String::new()
+        }
+        match self {
+            Num::Int(i) => i.to_string(),
+            Num::Dec(d) => {
+                let s = d.lexical();
+                s.strip_suffix(".0").map(str::to_string).unwrap_or(s)
+            }
+            Num::Float(x) => {
+                let s = plain(f64::from(*x), format!("{x}"));
+                if s.is_empty() { self.lexical() } else { s }
+            }
+            Num::Double(x) => {
+                let s = plain(*x, format!("{x}"));
+                if s.is_empty() { self.lexical() } else { s }
+            }
+        }
+    }
+}
+
+/// Evaluates a constant expression (no variables), for templates and tests.
+#[allow(dead_code)]
+pub(crate) fn constant(store: &mut Store, e: &CExpr) -> Result<Option<Tid>> {
+    let mut ev = Eval::new(
+        store,
+        0,
+        super::eval::Dataset {
+            default: super::store::GraphSel::Default,
+            named: None,
+        },
+        super::eval::Settings::default(),
+    );
+    ev.value_tid(e, &[])
+}
