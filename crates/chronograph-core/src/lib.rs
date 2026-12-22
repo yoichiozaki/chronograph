@@ -87,6 +87,7 @@ mod remote;
 mod repo;
 mod rewrite;
 mod sha256;
+pub mod shacl;
 mod sssp;
 mod strong;
 mod structure;

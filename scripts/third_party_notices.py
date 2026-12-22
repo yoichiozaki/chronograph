@@ -53,6 +53,12 @@ TEST_DATA = [
         "https://github.com/w3c/rdf-tests, https://github.com/w3c/rdf-canon",
         "crates/chronograph-core/tests/data/w3c/LICENSE.md",
     ),
+    (
+        "W3C SHACL test suite (the SHACL Core tests of data-shapes), an unmodified subset",
+        "W3C Software and Document License",
+        "https://github.com/w3c/data-shapes",
+        "crates/chronograph-core/tests/data/shacl/LICENSE.md",
+    ),
 ]
 
 TEST_DATA_HEADER = """\

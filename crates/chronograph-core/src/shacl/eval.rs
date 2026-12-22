@@ -1,0 +1,560 @@
+//! Validation of focus nodes against compiled shapes on one version of the data graph.
+
+use std::borrow::Cow;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
+
+use super::ValidationResult;
+use super::data::Data;
+use super::path::Path;
+use super::shapes::{
+    Bound, Compiled, Constraint, KIND_BLANK, KIND_IRI, KIND_LITERAL, Shape, ShapeId,
+};
+use super::vocab::*;
+use crate::rdf::{RDF_DIR_LANG_STRING, RDF_LANG_STRING, RDF_TYPE, TermRef, xsd};
+
+/// The parts of a literal node ID.
+pub(crate) struct Lit<'a> {
+    pub(crate) lexical: Cow<'a, str>,
+    pub(crate) datatype: &'a str,
+    pub(crate) language: Option<&'a str>,
+}
+
+/// Splits the canonical form of a literal node ID (`None` for other terms).
+pub(crate) fn literal(id: &str) -> Option<Lit<'_>> {
+    if !id.starts_with('"') {
+        return None;
+    }
+    if id.contains('\\') {
+        return match TermRef::parse(id).ok()? {
+            TermRef::Literal(l) => Some(Lit {
+                lexical: l.lexical,
+                datatype: l.datatype,
+                language: l.language,
+            }),
+            _ => None,
+        };
+    }
+    let end = id[1..].find('"')? + 1;
+    let lexical = Cow::Borrowed(&id[1..end]);
+    let rest = &id[end + 1..];
+    if let Some(dt) = rest.strip_prefix("^^<") {
+        return Some(Lit {
+            lexical,
+            datatype: dt.strip_suffix('>')?,
+            language: None,
+        });
+    }
+    if let Some(tag) = rest.strip_prefix('@') {
+        return Some(match tag.split_once("--") {
+            Some((lang, _)) => Lit {
+                lexical,
+                datatype: RDF_DIR_LANG_STRING,
+                language: Some(lang),
+            },
+            None => Lit {
+                lexical,
+                datatype: RDF_LANG_STRING,
+                language: Some(tag),
+            },
+        });
+    }
+    Some(Lit {
+        lexical,
+        datatype: xsd::STRING,
+        language: None,
+    })
+}
+
+/// The node kind bit of a node ID (0 for triple terms, which SHACL 1.0 does not know).
+fn kind(id: &str) -> u8 {
+    if id.starts_with("_:") {
+        KIND_BLANK
+    } else if id.starts_with('"') {
+        KIND_LITERAL
+    } else if id.starts_with("<<(") {
+        0
+    } else {
+        KIND_IRI
+    }
+}
+
+/// `str()` of a node: the IRI or the lexical form (`None` for blank nodes and triple terms).
+fn string_of(id: &str) -> Option<Cow<'_, str>> {
+    match kind(id) {
+        KIND_IRI => Some(Cow::Borrowed(id)),
+        KIND_LITERAL => literal(id).map(|l| l.lexical),
+        _ => None,
+    }
+}
+
+fn value_of(id: &str) -> Option<xsd::Value> {
+    let l = literal(id)?;
+    xsd::parse(&l.lexical, l.datatype)?.ok()
+}
+
+/// The SPARQL ordering of two nodes (`None` when they cannot be compared).
+fn compare_nodes(a: &str, b: &str) -> Option<Ordering> {
+    xsd::compare(&value_of(a)?, &value_of(b)?)
+}
+
+fn compare_bound(v: &str, bound: &Bound) -> Option<Ordering> {
+    xsd::compare(&value_of(v)?, bound.value.as_ref()?)
+}
+
+/// `langMatches` (basic filtering, RFC 4647): both in lower case.
+fn lang_matches(tag: &str, range: &str) -> bool {
+    if range == "*" {
+        return !tag.is_empty();
+    }
+    tag == range
+        || (tag.len() > range.len()
+            && tag.starts_with(range)
+            && tag.as_bytes()[range.len()] == b'-')
+}
+
+/// Whether a literal is in the value space of its datatype, as far as it can be checked.
+fn well_formed(lexical: &str, datatype: &str) -> bool {
+    xsd::is_well_formed(lexical, datatype).unwrap_or(true)
+}
+
+/// One validation run on one version: caches of class hierarchies and conformance checks.
+pub(crate) struct Eval<'c, 'd> {
+    pub(crate) c: &'c Compiled,
+    pub(crate) data: Data<'d>,
+    pub(crate) work: u64,
+    supers: HashMap<Arc<str>, Arc<HashSet<Arc<str>>>>,
+    conformance: HashMap<(ShapeId, Arc<str>), bool>,
+}
+
+impl<'c, 'd> Eval<'c, 'd> {
+    pub(crate) fn new(c: &'c Compiled, data: Data<'d>) -> Self {
+        Eval {
+            c,
+            data,
+            work: 0,
+            supers: HashMap::new(),
+            conformance: HashMap::new(),
+        }
+    }
+
+    /// The superclasses of `class` (`rdfs:subClassOf+`).
+    fn supers(&mut self, class: &Arc<str>) -> Arc<HashSet<Arc<str>>> {
+        if let Some(s) = self.supers.get(class) {
+            return s.clone();
+        }
+        let mut seen: HashSet<Arc<str>> = HashSet::new();
+        let mut queue: VecDeque<Arc<str>> = VecDeque::from([class.clone()]);
+        while let Some(c) = queue.pop_front() {
+            for s in self.data.objects(&c, RDFS_SUB_CLASS_OF, &mut self.work) {
+                if seen.insert(s.clone()) {
+                    queue.push_back(s);
+                }
+            }
+        }
+        let out = Arc::new(seen);
+        self.supers.insert(class.clone(), out.clone());
+        out
+    }
+
+    /// Whether `v` is a SHACL instance of `class` (`rdf:type/rdfs:subClassOf*`).
+    pub(crate) fn is_instance(&mut self, v: &Arc<str>, class: &str) -> bool {
+        if kind(v) == KIND_LITERAL {
+            return false;
+        }
+        for t in self.data.objects(v, RDF_TYPE, &mut self.work) {
+            if &*t == class || self.supers(&t).contains(class) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// `class` and its subclasses (`^rdfs:subClassOf*`).
+    pub(crate) fn subclasses(&mut self, class: &str) -> BTreeSet<Arc<str>> {
+        let mut seen: BTreeSet<Arc<str>> = BTreeSet::new();
+        let mut queue: VecDeque<Arc<str>> = VecDeque::from([Arc::from(class)]);
+        while let Some(c) = queue.pop_front() {
+            if seen.insert(c.clone()) {
+                queue.extend(self.data.subjects(&c, RDFS_SUB_CLASS_OF, &mut self.work));
+            }
+        }
+        seen
+    }
+
+    /// Every focus node of a root shape, sorted.
+    pub(crate) fn focus_nodes(&mut self, root: ShapeId) -> BTreeSet<Arc<str>> {
+        let t = &self.c.shapes[root as usize].targets;
+        let mut out: BTreeSet<Arc<str>> = t.nodes.iter().cloned().collect();
+        for class in &t.classes {
+            for c in self.subclasses(class) {
+                out.extend(self.data.subjects(&c, RDF_TYPE, &mut self.work));
+            }
+        }
+        for p in &t.subjects_of {
+            out.extend(
+                self.data
+                    .with_predicate(p, &mut self.work)
+                    .into_iter()
+                    .map(|(s, _)| s),
+            );
+        }
+        for p in &t.objects_of {
+            out.extend(
+                self.data
+                    .with_predicate(p, &mut self.work)
+                    .into_iter()
+                    .map(|(_, o)| o),
+            );
+        }
+        out
+    }
+
+    /// Whether `f` is a focus node of a root shape.
+    pub(crate) fn is_focus(&mut self, root: ShapeId, f: &Arc<str>) -> bool {
+        let t = &self.c.shapes[root as usize].targets;
+        if t.nodes.iter().any(|n| n == f) {
+            return true;
+        }
+        for class in &t.classes {
+            if self.is_instance(f, class) {
+                return true;
+            }
+        }
+        for p in &t.subjects_of {
+            if self.data.has_object(f, p, &mut self.work) {
+                return true;
+            }
+        }
+        for p in &t.objects_of {
+            if self.data.has_subject(f, p, &mut self.work) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The results of validating `focus` against shape `s`.
+    pub(crate) fn validate(&mut self, s: ShapeId, focus: &Arc<str>) -> Vec<ValidationResult> {
+        let mut out = Vec::new();
+        self.run(s, focus, &mut out, false);
+        out
+    }
+
+    /// Whether `v` conforms to shape `s` (no result at all, whatever the severity).
+    pub(crate) fn conforms(&mut self, s: ShapeId, v: &Arc<str>) -> bool {
+        if let Some(&c) = self.conformance.get(&(s, v.clone())) {
+            return c;
+        }
+        let mut scratch = Vec::new();
+        let ok = !self.run(s, v, &mut scratch, true);
+        self.conformance.insert((s, v.clone()), ok);
+        ok
+    }
+
+    fn value_nodes(&mut self, shape: &Shape, focus: &Arc<str>) -> Vec<Arc<str>> {
+        match &shape.path {
+            Some(_) => {
+                self.c
+                    .access
+                    .values(shape.entry, shape.value, focus, &self.data, &mut self.work)
+            }
+            None => vec![focus.clone()],
+        }
+    }
+
+    /// Validates `focus` against shape `s`, appending results to `out`; with `first`, stops at
+    /// the first result. Returns whether there was a result.
+    fn run(
+        &mut self,
+        s: ShapeId,
+        focus: &Arc<str>,
+        out: &mut Vec<ValidationResult>,
+        first: bool,
+    ) -> bool {
+        let c = self.c;
+        let shape = &c.shapes[s as usize];
+        if shape.deactivated {
+            return false;
+        }
+        let values = self.value_nodes(shape, focus);
+        let start = out.len();
+        let result = |value: Option<&Arc<str>>, component: &'static str| ValidationResult {
+            focus_node: focus.clone(),
+            path: shape.path.clone(),
+            value: value.cloned(),
+            source_shape: shape.node.clone(),
+            component,
+            severity: shape.severity.clone(),
+            messages: shape.messages.clone(),
+        };
+        macro_rules! emit {
+            ($r:expr) => {{
+                out.push($r);
+                if first {
+                    return true;
+                }
+            }};
+        }
+        for constraint in &shape.constraints {
+            match constraint {
+                Constraint::Class(class) => {
+                    for v in &values {
+                        if !self.is_instance(v, class) {
+                            emit!(result(Some(v), CLASS_COMPONENT));
+                        }
+                    }
+                }
+                Constraint::Datatype(d) => {
+                    for v in &values {
+                        let ok = literal(v).is_some_and(|l| {
+                            l.datatype == &**d
+                                && (l.language.is_some() || well_formed(&l.lexical, d))
+                        });
+                        if !ok {
+                            emit!(result(Some(v), DATATYPE_COMPONENT));
+                        }
+                    }
+                }
+                Constraint::NodeKind(bits) => {
+                    for v in &values {
+                        if kind(v) & bits == 0 {
+                            emit!(result(Some(v), NODE_KIND_COMPONENT));
+                        }
+                    }
+                }
+                Constraint::MinCount(n) => {
+                    if (values.len() as u64) < *n {
+                        emit!(result(None, MIN_COUNT_COMPONENT));
+                    }
+                }
+                Constraint::MaxCount(n) => {
+                    if (values.len() as u64) > *n {
+                        emit!(result(None, MAX_COUNT_COMPONENT));
+                    }
+                }
+                Constraint::MinExclusive(b)
+                | Constraint::MinInclusive(b)
+                | Constraint::MaxExclusive(b)
+                | Constraint::MaxInclusive(b) => {
+                    let (accept, component): (&[Ordering], _) = match constraint {
+                        Constraint::MinExclusive(_) => {
+                            (&[Ordering::Greater], MIN_EXCLUSIVE_COMPONENT)
+                        }
+                        Constraint::MinInclusive(_) => (
+                            &[Ordering::Greater, Ordering::Equal],
+                            MIN_INCLUSIVE_COMPONENT,
+                        ),
+                        Constraint::MaxExclusive(_) => (&[Ordering::Less], MAX_EXCLUSIVE_COMPONENT),
+                        _ => (&[Ordering::Less, Ordering::Equal], MAX_INCLUSIVE_COMPONENT),
+                    };
+                    for v in &values {
+                        if !compare_bound(v, b).is_some_and(|o| accept.contains(&o)) {
+                            emit!(result(Some(v), component));
+                        }
+                    }
+                }
+                Constraint::MinLength(n) | Constraint::MaxLength(n) => {
+                    let min = matches!(constraint, Constraint::MinLength(_));
+                    for v in &values {
+                        let ok = string_of(v).is_some_and(|s| {
+                            let len = s.chars().count() as u64;
+                            if min { len >= *n } else { len <= *n }
+                        });
+                        if !ok {
+                            let component = if min {
+                                MIN_LENGTH_COMPONENT
+                            } else {
+                                MAX_LENGTH_COMPONENT
+                            };
+                            emit!(result(Some(v), component));
+                        }
+                    }
+                }
+                Constraint::Pattern(re) => {
+                    for v in &values {
+                        if !string_of(v).is_some_and(|s| re.is_match(&s)) {
+                            emit!(result(Some(v), PATTERN_COMPONENT));
+                        }
+                    }
+                }
+                Constraint::LanguageIn(ranges) => {
+                    for v in &values {
+                        let ok = literal(v)
+                            .and_then(|l| l.language)
+                            .is_some_and(|tag| ranges.iter().any(|r| lang_matches(tag, r)));
+                        if !ok {
+                            emit!(result(Some(v), LANGUAGE_IN_COMPONENT));
+                        }
+                    }
+                }
+                Constraint::UniqueLang => {
+                    let mut tags: BTreeMap<&str, usize> = BTreeMap::new();
+                    for v in &values {
+                        if let Some(tag) = literal(v).and_then(|l| l.language)
+                            && !tag.is_empty()
+                        {
+                            *tags.entry(tag).or_default() += 1;
+                        }
+                    }
+                    for (_, n) in tags {
+                        if n > 1 {
+                            emit!(result(None, UNIQUE_LANG_COMPONENT));
+                        }
+                    }
+                }
+                Constraint::Equals(p) | Constraint::Disjoint(p) => {
+                    let others = self.data.objects(focus, p, &mut self.work);
+                    if let Constraint::Equals(_) = constraint {
+                        for v in &values {
+                            if others.binary_search(v).is_err() {
+                                emit!(result(Some(v), EQUALS_COMPONENT));
+                            }
+                        }
+                        for o in &others {
+                            if values.binary_search(o).is_err() {
+                                emit!(result(Some(o), EQUALS_COMPONENT));
+                            }
+                        }
+                    } else {
+                        for v in &values {
+                            if others.binary_search(v).is_ok() {
+                                emit!(result(Some(v), DISJOINT_COMPONENT));
+                            }
+                        }
+                    }
+                }
+                Constraint::LessThan(p) | Constraint::LessThanOrEquals(p) => {
+                    let (accept, component): (&[Ordering], _) = match constraint {
+                        Constraint::LessThan(_) => (&[Ordering::Less], LESS_THAN_COMPONENT),
+                        _ => (
+                            &[Ordering::Less, Ordering::Equal],
+                            LESS_THAN_OR_EQUALS_COMPONENT,
+                        ),
+                    };
+                    let others = self.data.objects(focus, p, &mut self.work);
+                    for v in &values {
+                        for o in &others {
+                            if !compare_nodes(v, o).is_some_and(|ord| accept.contains(&ord)) {
+                                emit!(result(Some(v), component));
+                            }
+                        }
+                    }
+                }
+                Constraint::Not(t) => {
+                    for v in &values {
+                        if self.conforms(*t, v) {
+                            emit!(result(Some(v), NOT_COMPONENT));
+                        }
+                    }
+                }
+                Constraint::And(ts) | Constraint::Or(ts) | Constraint::Xone(ts) => {
+                    for v in &values {
+                        let mut n = 0;
+                        for t in ts {
+                            if self.conforms(*t, v) {
+                                n += 1;
+                            }
+                        }
+                        let (ok, component) = match constraint {
+                            Constraint::And(_) => (n == ts.len(), AND_COMPONENT),
+                            Constraint::Or(_) => (n > 0, OR_COMPONENT),
+                            _ => (n == 1, XONE_COMPONENT),
+                        };
+                        if !ok {
+                            emit!(result(Some(v), component));
+                        }
+                    }
+                }
+                Constraint::Node(t) => {
+                    for v in &values {
+                        if !self.conforms(*t, v) {
+                            emit!(result(Some(v), NODE_COMPONENT));
+                        }
+                    }
+                }
+                Constraint::Property(t) => {
+                    for v in &values {
+                        if self.run(*t, v, out, first) && first {
+                            return true;
+                        }
+                    }
+                }
+                Constraint::QualifiedMin {
+                    shape: t,
+                    count,
+                    siblings,
+                }
+                | Constraint::QualifiedMax {
+                    shape: t,
+                    count,
+                    siblings,
+                } => {
+                    let mut n = 0u64;
+                    for v in &values {
+                        if self.conforms(*t, v) && siblings.iter().all(|s| !self.conforms(*s, v)) {
+                            n += 1;
+                        }
+                    }
+                    let (ok, component) = match constraint {
+                        Constraint::QualifiedMin { .. } => {
+                            (n >= *count, QUALIFIED_MIN_COUNT_COMPONENT)
+                        }
+                        _ => (n <= *count, QUALIFIED_MAX_COUNT_COMPONENT),
+                    };
+                    if !ok {
+                        emit!(result(None, component));
+                    }
+                }
+                Constraint::Closed(allowed) => {
+                    for v in &values {
+                        for (p, o) in self.data.out_triples(v, &mut self.work) {
+                            if !allowed.contains(&p) {
+                                let mut r = result(Some(&o), CLOSED_COMPONENT);
+                                r.path = Some(Arc::new(Path::Predicate(p)));
+                                emit!(r);
+                            }
+                        }
+                    }
+                }
+                Constraint::HasValue(t) => {
+                    if !values.contains(t) {
+                        emit!(result(None, HAS_VALUE_COMPONENT));
+                    }
+                }
+                Constraint::In(list) => {
+                    for v in &values {
+                        if !list.contains(v) {
+                            emit!(result(Some(v), IN_COMPONENT));
+                        }
+                    }
+                }
+            }
+        }
+        out.len() > start
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn literal_node_ids_split_into_parts() {
+        let l = literal("\"a b\"@en-gb").unwrap();
+        assert_eq!(
+            (l.lexical.as_ref(), l.datatype, l.language),
+            ("a b", RDF_LANG_STRING, Some("en-gb"))
+        );
+        let l = literal("\"x\"@ar--rtl").unwrap();
+        assert_eq!((l.datatype, l.language), (RDF_DIR_LANG_STRING, Some("ar")));
+        let l = literal("\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>").unwrap();
+        assert_eq!((l.lexical.as_ref(), l.datatype), ("1", xsd::INTEGER));
+        let l = literal("\"a\\nb\\\"\"").unwrap();
+        assert_eq!((l.lexical.as_ref(), l.datatype), ("a\nb\"", xsd::STRING));
+        assert!(literal("http://ex/a").is_none());
+        assert!(lang_matches("en-us", "en") && lang_matches("en", "*"));
+        assert!(!lang_matches("eng", "en") && !lang_matches("", "*"));
+    }
+}
