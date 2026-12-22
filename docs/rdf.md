@@ -82,8 +82,8 @@ term.
 
 **Edges.** Every triple is one **parallel edge of weight 1** from its subject to its object,
 keyed by the **predicate IRI**. RDF graphs are sets, so a key occurs at most once between two
-nodes. Downstream features (Datalog, OWL 2 RL, SHACL, SPARQL) rely on this shape: every triple is
-an edge, every subject and object a node.
+nodes. Downstream features ([Datalog](datalog.md), OWL 2 RL, SHACL, [SPARQL](sparql.md)) rely on
+this shape: every triple is an edge, every subject and object a node.
 
 **Datasets.** A dataset (N-Quads, TriG) is **one snapshot**. A triple of a named graph is keyed by
 the predicate IRI, a space and the graph name's node ID, for example

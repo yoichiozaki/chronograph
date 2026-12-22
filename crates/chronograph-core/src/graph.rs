@@ -555,6 +555,7 @@ impl Graph {
                 state: self.state.clone(),
                 digest: OnceLock::new(),
                 frozen: OnceLock::new(),
+                sparql: OnceLock::new(),
             }),
         })
     }
@@ -1698,6 +1699,7 @@ impl Graph {
                 state: self.state.clone(),
                 digest: OnceLock::new(),
                 frozen: OnceLock::new(),
+                sparql: OnceLock::new(),
             }),
         }
     }
@@ -1876,6 +1878,7 @@ impl Snapshot {
                 state: g.state,
                 digest: OnceLock::new(),
                 frozen: OnceLock::new(),
+                sparql: OnceLock::new(),
             }),
         };
         (snapshot, g.storage)
@@ -1890,6 +1893,8 @@ pub(crate) struct SnapshotInner {
     digest: OnceLock<[u8; 32]>,
     /// Dense adjacency for the algorithm library, built on first use.
     frozen: OnceLock<Arc<Frozen>>,
+    /// The SPARQL index of edge keys and annotations, built on first use.
+    pub(crate) sparql: OnceLock<Arc<crate::sparql::store::Index>>,
 }
 
 /// An immutable, committed version of a graph.

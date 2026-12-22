@@ -35,6 +35,7 @@ mod library;
 mod ontology;
 mod rdf;
 mod shacl;
+mod sparql;
 mod standing;
 
 use std::cell::RefCell;

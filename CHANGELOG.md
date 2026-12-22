@@ -24,6 +24,27 @@ Versioned knowledge graphs, live queries and exact optimization
   `rdf_serialize` and `rdf_canonicalize`. The W3C RDF and RDFC-1.0 test suites are vendored with
   their licenses (1,233 tests, all passing), rdflib is the Python tests' oracle, and
   `chronograph-bench rdf` measures throughput on 1,090,000 generated triples.
+- **SPARQL 1.1** ([SPARQL](docs/sparql.md); [decision 70](docs/decisions.md)): queries over
+  snapshots that hold RDF and updates of workspaces, read directly from the RDF mapping.
+  `SELECT`, `ASK`, `CONSTRUCT` and `DESCRIBE`; `OPTIONAL`, `UNION`, `MINUS`, `FILTER`, `BIND`,
+  `VALUES`, subqueries and `EXISTS`; property paths with every operator; `GROUP BY`, `HAVING`
+  and every aggregate; `ORDER BY`, `DISTINCT`, `REDUCED`, `LIMIT` and `OFFSET`; `FROM`,
+  `FROM NAMED` and `GRAPH`; the built-in functions with exact numerics, and `REGEX` and
+  `REPLACE` on the XPath regular expressions of `chronograph_core::regex`. Without `ORDER BY`
+  the order of solutions depends only on the query and the content; `NOW()`, `RAND()` and the
+  UUID functions come from options. Annotations are queried as their reifier triples. SPARQL
+  Update (`INSERT DATA`, `DELETE DATA`, `DELETE WHERE`, `DELETE` / `INSERT ... WHERE` with
+  `WITH` and `USING`, `CLEAR`, `DROP`, `CREATE`, `ADD`, `MOVE` and `COPY`) applies a request to
+  a `Graph` atomically and keeps the RDF mapping (stable blank node labels, folded
+  annotations). Results are typed rows of node IDs, the SPARQL 1.1 Query Results JSON Format,
+  triples or a snapshot. Rust: `chronograph_core::sparql` (`query`, `update`, `Query`,
+  `Update`, `QueryOptions`, `UpdateOptions`, `QueryResult`, `Solutions`, `UpdateStats`).
+  Python: `chronograph.sparql` (`query`, `update`, `to_json`, `Solutions`, `Triples`,
+  `UpdateResult`). WebAssembly: `sparql_query` and `sparql_update`. The W3C SPARQL 1.1 query and
+  update tests are vendored with their license (520 of 524 pass; the 4 CSV results tests are
+  excluded), rdflib's SPARQL engine is the oracle of generated queries and updates, and
+  `chronograph-bench sparql` measures basic graph patterns, property paths and updates on
+  1,090,000 generated triples.
 - **Incremental Datalog** ([docs/datalog.md](docs/datalog.md); [decision 65](docs/decisions.md)):
   `cg.datalog(snapshot, program, *, policy="conservative", max_facts=…, max_work=…)` evaluates
   rules with recursion, stratified negation, aggregates (`count`, `sum`, `min`, `max`),

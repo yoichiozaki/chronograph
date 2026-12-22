@@ -124,9 +124,10 @@ lengths, potentials, bound, stats}`, with `flows` one `[u, v, flow]` list per co
 `NotFound`, `Overflow` or `Io`. Details carry the structured fields: `node`, `edge`, `key`,
 `cycle`, `iterations`, `conflicts` (each with `kind` = `edge`, `node_in_use`, `missing_endpoint`,
 `attribute`, `missing_attribute_target` or `attributes_in_use`, the values involved and a
-`message`), `version`, the failing edit's `index`, for query syntax errors the `position` as
-a UTF-16 offset (a JavaScript string index), and for `RdfSyntaxError` the `line`, the `column`
-(UTF-16 code units, 1-based) and the `offset` (UTF-16 code units from the start of `data`).
+`message`), `version`, the failing edit's `index`, for query syntax errors the `position` (in
+`query`, or `update` for `sparql_update`) as a UTF-16 offset (a JavaScript string index), and
+for `RdfSyntaxError` the `line`, the `column` (UTF-16 code units, 1-based) and the `offset`
+(UTF-16 code units from the start of `data`).
 
 ## Operations
 
@@ -171,6 +172,8 @@ digest, as the content is the same.
 | `rdf_commit` | `parent`, `data`, `format`, `base`, `message` (""), `timestamp`, `work_limit` | child of `parent` holding the document; its diff from `parent` is the triple-level change |
 | `rdf_serialize` | `snapshot`, `format` ("turtle"), `prefixes` ({prefix: namespace}) | `{data}`: the document |
 | `rdf_canonicalize` | `snapshot`, or `data`, `format` and `base`; `hash` ("sha256" or "sha384"), `work_limit` | `{data, work}`: RDFC-1.0 canonical N-Quads and the work it took |
+| `sparql_query` | `snapshot`, `query` ([SPARQL 1.1](sparql.md)), `params` ({variable: node ID}), `base`, `now`, `seed` (0), `max_solutions`; `graph` ("triples" or "snapshot") and `message` ("") for `CONSTRUCT` and `DESCRIBE` | `SELECT` and `ASK`: the SPARQL 1.1 Query Results JSON Format (`{head, results}`, `{head, boolean}`); `CONSTRUCT` and `DESCRIBE`: `{triples: [[s, p, o]]}` (node IDs), or with `graph: "snapshot"` the root snapshot of a new lineage holding them |
+| `sparql_update` | `parent`, `update` (a [SPARQL 1.1 Update](sparql.md#updates) request), `base`, `now`, `seed` (0), `max_solutions`, `message` (""), `timestamp` | child snapshot of `parent` with the request applied: the summary plus `operations`, `deleted` and `inserted` (quads); nothing is registered when it fails |
 | `index` | `snapshot`, `kind`, and per kind: `source`, `direction` ("forward"), `policy` ("conservative") for `shortest_paths`; `weak` (false), `policy` for `components`; `damping` (0.85), `tolerance` (1e-6) for `pagerank`; `program`, `policy`, `max_facts`, `max_work` for `datalog` ([Datalog](datalog.md#webassembly)); `shapes` (a snapshot) or `shapes_data`, `shapes_format` ("turtle") and `shapes_base`, `policy`, `graph` for `shacl` ([SHACL](shacl.md#webassembly)); `profile` ("owl-rl" or "rdfs"), `policy`, `max_facts`, `max_work` for `reasoner` ([ontologies](ontology.md#webassembly)) | index summary `{index, kind, version, mode, stats, ...}` |
 | `index_at` | `index`, `snapshot` | the index moved to a descendant version (`mode` = `incremental` or `rebuild`, with work counters) |
 | `index_read` | `index`, `node` (optional); `relation`, `fact` (optional) for `datalog`; `query` ("triples") and its arguments for `reasoner` | distances and tree, or one `{distance, path}`; components or one `component_size`; PageRank `{scores, error_bound}`; Datalog `{facts}` or `{contains}`; SHACL `{conforms, results}` (of the focus node `node` only if given); the reasoner's answer |

@@ -10,7 +10,7 @@ import pathlib
 import types
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from fractions import Fraction
-from typing import Literal, Never, Self, TypedDict, TypeVar, final, overload
+from typing import Any, Literal, Never, Self, TypedDict, TypeVar, final, overload
 
 from typing_extensions import Buffer
 
@@ -79,6 +79,8 @@ __all__ = [
     "_shacl_shapes",
     "_shacl_validator",
     "_snapshot_from_bytes",
+    "_sparql_query",
+    "_sparql_update",
     "_standing_query",
     "_static_triangles",
     "adamic_adar_index",
@@ -1566,6 +1568,26 @@ def _ontology_generate(
     extra: float,
     disjointness: float,
 ) -> tuple[Snapshot, Snapshot, list[_OntologyCorrespondence]]: ...
+
+# SPARQL (wrapped by chronograph.sparql).
+
+def _sparql_query(
+    snapshot: Snapshot,
+    text: str,
+    bindings: Sequence[tuple[str, str]] = ...,
+    base: str | None = None,
+    now: str | None = None,
+    seed: int = 0,
+    max_solutions: int | None = None,
+) -> tuple[Literal["select", "ask", "graph"], Any, Any]: ...
+def _sparql_update(
+    graph: Graph,
+    text: str,
+    base: str | None = None,
+    now: str | None = None,
+    seed: int = 0,
+    max_solutions: int | None = None,
+) -> tuple[int, int, int]: ...
 
 # Algorithm library (re-exported by chronograph.algorithms).
 

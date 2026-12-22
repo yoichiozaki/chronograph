@@ -1,0 +1,741 @@
+//! SPARQL over snapshots: the properties Chronograph adds to the W3C suite (determinism across
+//! histories, annotations, named graphs as edge keys, options and errors), and updates checked
+//! against an independent model: the expected dataset, computed quad by quad and loaded
+//! through the RDF mapping, must have the same content digest as the updated workspace.
+
+use std::collections::BTreeSet;
+
+use chronograph_core::rdf::{self, Format, ParseOptions, Quad, Term};
+use chronograph_core::sparql::{self, Query, QueryOptions, QueryResult, Update, UpdateOptions};
+use chronograph_core::{Error, Graph, Snapshot};
+
+const EX: &str = "http://example.org/";
+
+fn parse(doc: &str, format: Format) -> Snapshot {
+    rdf::parse(doc, format, &ParseOptions::default(), "test").unwrap()
+}
+
+fn select(s: &Snapshot, q: &str) -> Vec<Vec<String>> {
+    let r = sparql::query(s, q, &QueryOptions::default()).unwrap_or_else(|e| panic!("{q}: {e}"));
+    r.solutions()
+        .unwrap()
+        .rows()
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|t| t.as_ref().map_or("-".into(), Term::to_string))
+                .collect()
+        })
+        .collect()
+}
+
+const DOC: &str = r#"
+PREFIX : <http://example.org/>
+PREFIX attr: <https://yoichiozaki.github.io/chronograph/attr#>
+:flu a :Disease ; :label "Influenza"@en ; :causedBy :virus {| attr:source "ICD-11" ; :rank 2 |} .
+:cold a :Disease ; :label "Cold"@en ; :causedBy :rhino .
+:virus :partOf :orthomyxo . :orthomyxo :partOf :virus2 .
+:flu :symptom [ :label "fever" ] , [ :label "cough" ] .
+"#;
+
+#[test]
+fn results_depend_only_on_content() {
+    let a = parse(DOC, Format::Turtle);
+    // The same content reached through another history: other handles, other node order.
+    let mut g = Graph::new_multi(true);
+    rdf::load_into(
+        &mut g,
+        "<http://example.org/zzz> <http://example.org/p> <http://example.org/aaa> .\n\
+         <http://example.org/virus> <http://example.org/x> \"1\" .",
+        Format::NTriples,
+        &ParseOptions::default(),
+    )
+    .unwrap();
+    g.commit("other");
+    rdf::load_into(&mut g, DOC, Format::Turtle, &ParseOptions::default()).unwrap();
+    let b = g.commit("same content");
+    assert_eq!(a.content_digest(), b.content_digest());
+    for q in [
+        "SELECT * { ?s ?p ?o }",
+        "SELECT ?s ?o { ?s <http://example.org/partOf>* ?o }",
+        "SELECT ?x (COUNT(*) AS ?n) { ?x ?p ?o } GROUP BY ?x",
+        "SELECT DISTINCT ?p { ?s ?p ?o OPTIONAL { ?o ?q ?r } }",
+        "SELECT ?l { ?d a <http://example.org/Disease> ; <http://example.org/label> ?l }",
+    ] {
+        assert_eq!(select(&a, q), select(&b, q), "{q}");
+    }
+}
+
+#[test]
+fn annotations_are_queried_as_their_reifier_triples() {
+    let s = parse(DOC, Format::Turtle);
+    let rows = select(
+        &s,
+        "PREFIX : <http://example.org/> PREFIX attr: <https://yoichiozaki.github.io/chronograph/attr#> \
+         SELECT ?r ?t ?src ?rank { ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> ?t ; \
+         attr:source ?src ; :rank ?rank }",
+    );
+    assert_eq!(rows.len(), 1);
+    let (r, t) = (&rows[0][0], &rows[0][1]);
+    assert_eq!(
+        t,
+        "<<( <http://example.org/flu> <http://example.org/causedBy> <http://example.org/virus> )>>"
+    );
+    assert_eq!(rows[0][2], "\"ICD-11\"");
+    assert_eq!(
+        rows[0][3],
+        "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+    );
+    // The reifier is the blank node rdf::serialize writes for the annotation.
+    let nt = rdf::serialize(&s, Format::NTriples, &Default::default()).unwrap();
+    assert!(nt.contains(&format!(
+        "{r} <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies>"
+    )));
+    // Every triple of the dataset the snapshot holds, and nothing else.
+    let all = sparql::query(&s, "CONSTRUCT WHERE { ?s ?p ?o }", &QueryOptions::default()).unwrap();
+    let expected = rdf::to_dataset(&s).unwrap();
+    assert!(
+        all.to_dataset()
+            .unwrap()
+            .is_isomorphic(&expected, &Default::default())
+            .unwrap()
+    );
+}
+
+#[test]
+fn named_graphs_are_edge_keys() {
+    let s = parse(
+        "PREFIX : <http://example.org/>
+         :a :p :b .
+         :g1 { :a :p :c . :c :q :d }
+         :g2 { :a :p :c . :x :q :y }",
+        Format::TriG,
+    );
+    assert_eq!(
+        select(&s, "SELECT ?o { ?s ?p ?o }"),
+        [["<http://example.org/b>"]]
+    );
+    assert_eq!(
+        select(
+            &s,
+            "SELECT ?g (COUNT(*) AS ?n) { GRAPH ?g { ?s ?p ?o } } GROUP BY ?g ORDER BY ?g"
+        ),
+        [
+            [
+                "<http://example.org/g1>",
+                "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+            ],
+            [
+                "<http://example.org/g2>",
+                "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+            ]
+        ]
+    );
+    // FROM merges graphs: the triple in both is one triple of the default graph.
+    let merged = select(
+        &s,
+        "SELECT ?s ?o FROM <http://example.org/g1> FROM <http://example.org/g2> { ?s <http://example.org/p> ?o }",
+    );
+    assert_eq!(
+        merged,
+        [["<http://example.org/a>", "<http://example.org/c>"]]
+    );
+    // FROM NAMED restricts GRAPH; without FROM the default graph is then empty.
+    assert_eq!(
+        select(
+            &s,
+            "SELECT ?g ?s { GRAPH ?g { ?s <http://example.org/q> ?o } } ORDER BY ?s"
+        )
+        .len(),
+        2
+    );
+    assert_eq!(
+        select(
+            &s,
+            "SELECT ?g ?s FROM NAMED <http://example.org/g2> { GRAPH ?g { ?s <http://example.org/q> ?o } }"
+        ),
+        [["<http://example.org/g2>", "<http://example.org/x>"]]
+    );
+    assert!(
+        select(
+            &s,
+            "SELECT * FROM NAMED <http://example.org/g2> { ?s ?p ?o }"
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn solutions_are_multisets_and_paths_follow_the_spec() {
+    let s = parse(
+        "PREFIX : <http://example.org/>
+         :a :p :b , :c . :b :q :d . :c :q :d . :d :p :a . :a :r :d .",
+        Format::Turtle,
+    );
+    // A sequence keeps one solution per intermediate node; a closure one per end.
+    assert_eq!(
+        select(
+            &s,
+            "PREFIX : <http://example.org/> SELECT ?o { :a :p/:q ?o }"
+        )
+        .len(),
+        2
+    );
+    assert_eq!(
+        select(
+            &s,
+            "PREFIX : <http://example.org/> SELECT ?o { :a (:p/:q)+ ?o }"
+        ),
+        [["<http://example.org/d>"]]
+    );
+    // An alternative is a union: two routes, two solutions.
+    assert_eq!(
+        select(
+            &s,
+            "PREFIX : <http://example.org/> SELECT ?x { :a (:r|:p/:q) ?x }"
+        )
+        .len(),
+        3
+    );
+    // Zero-length paths: a constant matches itself even outside the graph.
+    assert_eq!(
+        select(
+            &s,
+            "SELECT ?x { <http://nowhere/> <http://example.org/p>* ?x }"
+        ),
+        [["<http://nowhere/>"]]
+    );
+    // Negated property sets, forward and inverse.
+    assert_eq!(
+        select(
+            &s,
+            "PREFIX : <http://example.org/> SELECT ?x { :a !(:p) ?x }"
+        ),
+        [["<http://example.org/d>"]]
+    );
+    assert_eq!(
+        select(
+            &s,
+            "PREFIX : <http://example.org/> SELECT ?x { :a !(^:r) ?x }"
+        ),
+        [["<http://example.org/d>"]]
+    );
+    // Cycles terminate.
+    assert_eq!(
+        select(
+            &s,
+            "PREFIX : <http://example.org/> SELECT ?x { :a (:p|:q)* ?x }"
+        )
+        .len(),
+        4
+    );
+}
+
+#[test]
+fn options_bindings_seed_and_now() {
+    let s = parse(
+        "<http://example.org/a> <http://example.org/p> \"1\", \"2\" .",
+        Format::Turtle,
+    );
+    let mut options = QueryOptions::default();
+    options
+        .bindings
+        .push(("o".into(), Term::from(rdf::Literal::string("2"))));
+    let r = sparql::query(&s, "SELECT ?s ?o { ?s ?p ?o }", &options).unwrap();
+    assert_eq!(r.solutions().unwrap().len(), 1);
+    // The initial solution of the outermost group: an OPTIONAL keeps it.
+    let r = sparql::query(&s, "SELECT ?o ?s { OPTIONAL { ?s ?p ?o } }", &options).unwrap();
+    assert_eq!(
+        r.solutions().unwrap().get(0, "s").unwrap().to_string(),
+        "<http://example.org/a>"
+    );
+    // RAND, UUID and STRUUID are deterministic sequences of the seed.
+    let q = "SELECT (RAND() AS ?r) (STRUUID() AS ?u) {}";
+    let run = |seed: u64| {
+        let o = QueryOptions {
+            seed,
+            ..Default::default()
+        };
+        sparql::query(&s, q, &o).unwrap()
+    };
+    assert_eq!(run(7), run(7));
+    assert_ne!(run(7), run(8));
+    // NOW() is the `now` option; Chronograph never reads a clock.
+    let e = sparql::query(&s, "SELECT (NOW() AS ?t) {}", &QueryOptions::default()).unwrap_err();
+    assert!(e.to_string().contains("now"), "{e}");
+    let o = QueryOptions {
+        now: Some("2024-05-01T10:00:00Z".into()),
+        ..Default::default()
+    };
+    let r = sparql::query(&s, "SELECT (YEAR(NOW()) AS ?y) {}", &o).unwrap();
+    assert_eq!(
+        r.solutions().unwrap().get(0, "y").unwrap().to_string(),
+        "\"2024\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+    );
+    assert!(matches!(
+        sparql::query(
+            &s,
+            "SELECT * {}",
+            &QueryOptions {
+                now: Some("yesterday".into()),
+                ..Default::default()
+            }
+        ),
+        Err(Error::InvalidArgument(_))
+    ));
+}
+
+#[test]
+fn errors_name_their_cause() {
+    let s = parse(
+        "<http://example.org/a> <http://example.org/p> \"x\" .",
+        Format::NTriples,
+    );
+    let q = |text: &str| sparql::query(&s, text, &QueryOptions::default());
+    match q("SELECT * { ?s ?p }") {
+        Err(Error::QuerySyntax { position, .. }) => assert_eq!(position, 17),
+        other => panic!("{other:?}"),
+    }
+    assert!(q("SELECT * { SERVICE <http://example.org/sparql> { ?s ?p ?o } }").is_err());
+    assert!(q("SELECT * { SERVICE SILENT <http://example.org/sparql> { ?s ?p ?o } }").is_ok());
+    let limited = QueryOptions {
+        max_solutions: Some(10),
+        ..Default::default()
+    };
+    let e = sparql::query(
+        &s,
+        "SELECT * { VALUES ?x { 1 2 3 4 } VALUES ?y { 1 2 3 4 } }",
+        &limited,
+    );
+    assert!(matches!(e, Err(Error::LimitExceeded(_))), "{e:?}");
+    let mut simple = Graph::directed();
+    simple.add_node("a").unwrap();
+    assert!(matches!(
+        sparql::query(&simple.commit(""), "ASK {}", &QueryOptions::default()),
+        Err(Error::RequiresMultigraph)
+    ));
+    assert!(Query::parse("SELECT ?x { BIND(1 AS ?x) BIND(2 AS ?x) }", None).is_err());
+    assert!(Query::parse("SELECT ?o { ?s ?p ?o } GROUP BY ?s", None).is_err());
+    assert!(Update::parse("LOAD <http://example.org/x>", None).is_ok());
+    let mut g = s.branch();
+    assert!(
+        sparql::update(
+            &mut g,
+            "LOAD <http://example.org/x>",
+            &UpdateOptions::default()
+        )
+        .is_err()
+    );
+    assert!(
+        sparql::update(
+            &mut g,
+            "LOAD SILENT <http://example.org/x>",
+            &UpdateOptions::default()
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn regex_and_replace_are_xpath_functions() {
+    let s = parse(
+        r#"PREFIX : <http://example.org/>
+        :a :name "Tokyo-2024"@en . :b :name "tokyo-24" . :c :name "Line one\nline two" .
+        :d :code "AB12" ."#,
+        Format::Turtle,
+    );
+    let names = |filter: &str| -> Vec<String> {
+        select(
+            &s,
+            &format!("SELECT ?s {{ ?s <{EX}name> ?n FILTER({filter}) }} ORDER BY ?s"),
+        )
+        .into_iter()
+        .map(|row| {
+            row[0]
+                .trim_start_matches('<')
+                .trim_start_matches(EX)
+                .trim_end_matches('>')
+                .to_string()
+        })
+        .collect()
+    };
+    // XML Schema syntax with the XPath anchors; the text may be a language-tagged string.
+    assert_eq!(names(r#"REGEX(?n, "^\\p{Lu}[a-z]+-\\d{4}$")"#), ["a"]);
+    assert_eq!(names(r#"REGEX(?n, "^tokyo", "i")"#), ["a", "b"]);
+    // m: anchors at line ends; s: . matches a newline; x: white space is removed.
+    assert_eq!(names(r#"REGEX(?n, "one$", "m")"#), ["c"]);
+    assert_eq!(names(r#"REGEX(?n, "one.line")"#), Vec::<String>::new());
+    assert_eq!(names(r#"REGEX(?n, "one.line", "s")"#), ["c"]);
+    assert_eq!(names(r#"REGEX(?n, "t o k y o - 2 4", "x")"#), ["b"]);
+    // q: the pattern is a plain string.
+    assert_eq!(names(r#"REGEX(?n, "y.-")"#), ["a", "b"]);
+    assert_eq!(names(r#"REGEX(?n, "y.-", "q")"#), Vec::<String>::new());
+    // An invalid pattern or flag, a back-reference and a non-string are expression errors.
+    assert_eq!(names(r#"REGEX(?n, "(")"#), Vec::<String>::new());
+    assert_eq!(names(r#"REGEX(?n, "a", "g")"#), Vec::<String>::new());
+    assert_eq!(names(r#"REGEX(?n, "(o)\\1")"#), Vec::<String>::new());
+    assert_eq!(names(r#"!REGEX(?s, "a")"#), Vec::<String>::new());
+    assert_eq!(
+        names(r#"!BOUND(?nothing) || REGEX(?n, "(")"#),
+        ["a", "b", "c"]
+    );
+
+    let replaced = |expr: &str| -> Vec<String> {
+        select(
+            &s,
+            &format!("SELECT ?r {{ <{EX}a> <{EX}name> ?n BIND({expr} AS ?r) }}"),
+        )
+        .into_iter()
+        .map(|row| row[0].clone())
+        .collect()
+    };
+    // $n groups; the result keeps the language tag of the text.
+    assert_eq!(
+        replaced(r#"REPLACE(?n, "(\\w+)-(\\d+)", "$2/$1")"#),
+        ["\"2024/Tokyo\"@en"]
+    );
+    assert_eq!(
+        replaced(r#"REPLACE(?n, "O", "0", "i")"#),
+        ["\"T0ky0-2024\"@en"]
+    );
+    assert_eq!(
+        replaced(r#"REPLACE(?n, "-", "\\$")"#),
+        ["\"Tokyo$2024\"@en"]
+    );
+    // A pattern that matches the empty string and an invalid replacement are errors.
+    assert_eq!(replaced(r#"REPLACE(?n, "x*", "-")"#), ["-"]);
+    assert_eq!(replaced(r#"REPLACE(?n, "o", "$")"#), ["-"]);
+    assert_eq!(
+        replaced(r#"REPLACE(<http://example.org/a>, "a", "b")"#),
+        ["-"]
+    );
+}
+
+#[test]
+fn results_have_a_json_form() {
+    let s = parse(
+        "<http://example.org/a> <http://example.org/p> \"q\\\"uote\"@en , _:b1 , \"1.5\"^^<http://www.w3.org/2001/XMLSchema#decimal> .",
+        Format::Turtle,
+    );
+    let r = sparql::query(
+        &s,
+        "SELECT ?o ?none { ?s ?p ?o } ORDER BY ?o",
+        &QueryOptions::default(),
+    )
+    .unwrap();
+    let json = r.to_json().unwrap();
+    assert!(json.starts_with("{\"head\":{\"vars\":[\"o\",\"none\"]},\"results\":{\"bindings\":[{\"o\":{\"type\":\"bnode\",\"value\":\"b"), "{json}");
+    assert!(json.contains("{\"o\":{\"type\":\"literal\",\"value\":\"1.5\",\"datatype\":\"http://www.w3.org/2001/XMLSchema#decimal\"}}"), "{json}");
+    assert!(
+        json.ends_with(
+            "{\"o\":{\"type\":\"literal\",\"value\":\"q\\\"uote\",\"xml:lang\":\"en\"}}]}}"
+        ),
+        "{json}"
+    );
+    let ask = sparql::query(&s, "ASK { ?s ?p \"x\" }", &QueryOptions::default()).unwrap();
+    assert_eq!(ask.to_json().unwrap(), "{\"head\":{},\"boolean\":false}");
+    let graph = sparql::query(
+        &s,
+        "CONSTRUCT { ?o ?p ?s } WHERE { ?s ?p ?o FILTER(isBlank(?o)) }",
+        &QueryOptions::default(),
+    )
+    .unwrap();
+    assert!(graph.to_json().is_err());
+    // A CONSTRUCT result becomes a snapshot under the RDF mapping.
+    let t = graph.to_snapshot("constructed").unwrap();
+    assert_eq!(t.edge_count(), 1);
+    assert!(matches!(graph, QueryResult::Graph(ref ts) if ts.len() == 1));
+}
+
+#[test]
+fn describe_gives_concise_bounded_descriptions() {
+    let s = parse(DOC, Format::Turtle);
+    let r = sparql::query(
+        &s,
+        "DESCRIBE <http://example.org/flu>",
+        &QueryOptions::default(),
+    )
+    .unwrap();
+    let triples = r.triples().unwrap();
+    // flu's own triples (type, label, causedBy, two symptoms) and the symptoms' labels.
+    assert_eq!(triples.len(), 7);
+    assert!(
+        triples
+            .iter()
+            .all(|t| t.subject().to_string() == format!("<{EX}flu>")
+                || matches!(t.subject(), Term::BlankNode(_)))
+    );
+}
+
+// ----- updates against a model -----
+
+fn digest_of_dataset(quads: &BTreeSet<String>) -> [u8; 32] {
+    let doc: String = quads.iter().cloned().collect();
+    let ds = rdf::parse_dataset(&doc, Format::NQuads, None).unwrap();
+    rdf::from_dataset(&ds, None, "model")
+        .unwrap()
+        .content_digest()
+}
+
+fn nquads(s: &Snapshot) -> BTreeSet<String> {
+    rdf::serialize(s, Format::NQuads, &Default::default())
+        .unwrap()
+        .lines()
+        .map(|l| format!("{l}\n"))
+        .collect()
+}
+
+/// A small deterministic generator (SplitMix64).
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn pick<'a>(&mut self, items: &[&'a str]) -> &'a str {
+        items[(self.next() % items.len() as u64) as usize]
+    }
+}
+
+#[test]
+fn ground_updates_equal_loading_the_resulting_dataset() {
+    let subjects = [
+        "<http://example.org/a>",
+        "<http://example.org/b>",
+        "<http://example.org/c>",
+    ];
+    let predicates = ["<http://example.org/p>", "<http://example.org/q>"];
+    let objects = [
+        "<http://example.org/a>",
+        "<http://example.org/d>",
+        "\"x\"",
+        "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+    ];
+    let graphs = ["", "<http://example.org/g1>", "<http://example.org/g2>"];
+    let mut rng = Rng(20261222);
+    let mut g = Graph::new_multi(true);
+    let mut model: BTreeSet<String> = BTreeSet::new();
+    for step in 0..80 {
+        let n = 1 + rng.next() % 4;
+        let mut quads = BTreeSet::new();
+        let mut body = String::new();
+        for _ in 0..n {
+            let (s, p, o) = (
+                rng.pick(&subjects),
+                rng.pick(&predicates),
+                rng.pick(&objects),
+            );
+            let gr = rng.pick(&graphs);
+            if gr.is_empty() {
+                quads.insert(format!("{s} {p} {o} .\n"));
+                body.push_str(&format!("{s} {p} {o} . "));
+            } else {
+                quads.insert(format!("{s} {p} {o} {gr} .\n"));
+                body.push_str(&format!("GRAPH {gr} {{ {s} {p} {o} }} "));
+            }
+        }
+        let insert = !rng.next().is_multiple_of(3);
+        let text = format!(
+            "{} DATA {{ {body} }}",
+            if insert { "INSERT" } else { "DELETE" }
+        );
+        let stats = sparql::update(&mut g, &text, &UpdateOptions::default())
+            .unwrap_or_else(|e| panic!("{text}: {e}"));
+        let mut changed = 0;
+        for q in &quads {
+            let did = if insert {
+                model.insert(q.clone())
+            } else {
+                model.remove(q)
+            };
+            changed += usize::from(did);
+        }
+        assert_eq!(
+            stats.inserted + stats.deleted,
+            changed,
+            "step {step}: {text}"
+        );
+        let snap = g.commit(&format!("step {step}"));
+        assert_eq!(nquads(&snap), model, "step {step}: {text}");
+        assert_eq!(
+            snap.content_digest(),
+            digest_of_dataset(&model),
+            "step {step}"
+        );
+    }
+}
+
+fn reifies() -> &'static str {
+    "<http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies>"
+}
+
+#[test]
+fn updates_with_blank_nodes_and_annotations_follow_the_mapping() {
+    let base = parse(DOC, Format::Turtle);
+    let lines = nquads(&base);
+    let reifier = lines
+        .iter()
+        .find(|l| l.contains(reifies()))
+        .map(|l| l.split(' ').next().unwrap().to_string())
+        .unwrap();
+    let triple =
+        "<<( <http://example.org/flu> <http://example.org/causedBy> <http://example.org/virus> )>>";
+    let with = |extra: &str| -> String { lines.iter().cloned().collect::<String>() + extra };
+    let without = |drop: &dyn Fn(&str) -> bool| -> String {
+        lines.iter().filter(|l| !drop(l)).cloned().collect()
+    };
+    let cases: Vec<(&str, String)> = vec![
+        (
+            "PREFIX : <http://example.org/> INSERT DATA { :cold :symptom [ :label \"sneeze\" ] }",
+            with(
+                "<http://example.org/cold> <http://example.org/symptom> _:n .\n_:n <http://example.org/label> \"sneeze\" .\n",
+            ),
+        ),
+        (
+            "PREFIX : <http://example.org/> DELETE DATA { :flu :causedBy :virus }",
+            without(&|l| {
+                l == "<http://example.org/flu> <http://example.org/causedBy> <http://example.org/virus> .\n"
+            }),
+        ),
+        (
+            "DELETE { ?r ?p ?v } WHERE { ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> ?t ; ?p ?v \
+             FILTER(?p != <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies>) }",
+            without(&|l| l.starts_with(&format!("{reifier} ")) && !l.contains(reifies())),
+        ),
+        (
+            "INSERT { _:n <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> ?t ; <http://example.org/source> \"copy\" } \
+             WHERE { ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> ?t }",
+            with(&format!(
+                "_:n {} {triple} .\n_:n <http://example.org/source> \"copy\" .\n",
+                reifies()
+            )),
+        ),
+        (
+            "PREFIX : <http://example.org/> DELETE WHERE { :flu :symptom ?b . ?b :label ?l }",
+            without(&|l| {
+                l.contains("symptom") || l.contains("\"fever\"") || l.contains("\"cough\"")
+            }),
+        ),
+        ("CLEAR DEFAULT", String::new()),
+    ];
+    for (text, expected) in &cases {
+        let mut g = base.branch();
+        sparql::update(&mut g, text, &UpdateOptions::default())
+            .unwrap_or_else(|e| panic!("{text}: {e}"));
+        let after = g.commit("after");
+        let want = rdf::parse_dataset(expected, Format::NQuads, None).unwrap();
+        let got = rdf::to_dataset(&after).unwrap();
+        assert!(
+            got.is_isomorphic(&want, &Default::default()).unwrap(),
+            "{text}\nexpected\n{expected}\ngot\n{}",
+            got.to_nquads()
+        );
+        // The workspace holds exactly what loading that dataset gives (stable labels,
+        // annotations folded where they can be).
+        let reloaded = rdf::from_dataset(&got, None, "reloaded").unwrap();
+        assert_eq!(after.content_digest(), reloaded.content_digest(), "{text}");
+    }
+    // Deleting the annotated triple leaves its reifier as plain triples; a second reifier of
+    // the same triple unfolds the annotation.
+    for text in [cases[1].0, cases[3].0] {
+        let mut g = base.branch();
+        sparql::update(&mut g, text, &UpdateOptions::default()).unwrap();
+        let s = g.commit("x");
+        let rows = select(&s, &format!("SELECT ?r {{ ?r {} ?t }}", reifies()));
+        assert!(!rows.is_empty(), "{text}");
+        assert!(
+            s.nodes().iter().any(|n| n.starts_with("<<(")),
+            "{text}: the triple term is a node"
+        );
+    }
+    // Moving graphs around.
+    let mut g = base.branch();
+    sparql::update(
+        &mut g,
+        "PREFIX : <http://example.org/> COPY DEFAULT TO :g ; MOVE :g TO :h ; ADD :h TO :k ; DROP GRAPH :h",
+        &UpdateOptions::default(),
+    )
+    .unwrap();
+    let s = g.commit("graphs");
+    let named = rdf::to_dataset(&s).unwrap();
+    assert_eq!(named.graph_names().len(), 1);
+    assert_eq!(named.len(), 2 * rdf::to_dataset(&base).unwrap().len());
+}
+#[test]
+fn a_failing_update_changes_nothing() {
+    let base = parse(DOC, Format::Turtle);
+    let mut g = base.branch();
+    sparql::update(
+        &mut g,
+        "INSERT DATA { <http://example.org/x> <http://example.org/p> 1 }",
+        &UpdateOptions::default(),
+    )
+    .unwrap();
+    let before = nquads(&g.commit("before"));
+    let dirty = g.has_uncommitted_edits();
+    let e = sparql::update(
+        &mut g,
+        "INSERT DATA { <http://example.org/y> <http://example.org/p> 2 } ; CLEAR GRAPH <http://example.org/none>",
+        &UpdateOptions::default(),
+    );
+    assert!(e.is_err());
+    assert_eq!(g.has_uncommitted_edits(), dirty);
+    assert_eq!(nquads(&g.commit("after")), before);
+    // The SILENT form succeeds.
+    sparql::update(
+        &mut g,
+        "CLEAR SILENT GRAPH <http://example.org/none>",
+        &UpdateOptions::default(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn operations_of_a_request_see_each_other() {
+    let mut g = parse(DOC, Format::Turtle).branch();
+    let stats = sparql::update(
+        &mut g,
+        "PREFIX : <http://example.org/>
+         INSERT DATA { :x :p :y } ;
+         INSERT { ?b :q ?a } WHERE { ?a :p ?b } ;
+         DELETE WHERE { :x :p ?o }",
+        &UpdateOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(stats.operations, 3);
+    let s = g.commit("x");
+    assert_eq!(
+        select(
+            &s,
+            "SELECT ?s { ?s <http://example.org/q> <http://example.org/x> }"
+        ),
+        [["<http://example.org/y>"]]
+    );
+    assert!(
+        select(
+            &s,
+            "SELECT * { <http://example.org/x> <http://example.org/p> ?o }"
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn quads_round_trip_through_construct() {
+    let s = parse(DOC, Format::Turtle);
+    let r = sparql::query(
+        &s,
+        "CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }",
+        &QueryOptions::default(),
+    )
+    .unwrap();
+    let rebuilt = r.to_snapshot("rebuilt").unwrap();
+    assert_eq!(rebuilt.content_digest(), s.content_digest());
+    let quads: Vec<Quad> = r.to_dataset().unwrap().into_quads();
+    assert_eq!(quads.len(), rdf::to_dataset(&s).unwrap().len());
+}

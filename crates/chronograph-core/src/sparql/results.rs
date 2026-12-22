@@ -1,0 +1,211 @@
+//! Query results: solutions as typed rows of RDF terms, booleans and graphs, and the SPARQL 1.1
+//! Query Results JSON Format.
+
+use crate::error::{Error, Result};
+use crate::graph::Snapshot;
+use crate::rdf::{self, Dataset, Literal, Quad, Term, Triple};
+
+/// The solutions of a `SELECT` query: the projected variables (without `?`) and one row per
+/// solution, with `None` for an unbound variable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Solutions {
+    pub(crate) variables: Vec<String>,
+    pub(crate) rows: Vec<Vec<Option<Term>>>,
+}
+
+impl Solutions {
+    /// The variables, in the order of the `SELECT` clause.
+    pub fn variables(&self) -> &[String] {
+        &self.variables
+    }
+
+    /// The rows, in the order of the solutions.
+    pub fn rows(&self) -> &[Vec<Option<Term>>] {
+        &self.rows
+    }
+
+    /// Number of solutions.
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// Whether there is no solution.
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    /// The value of `variable` in solution `row` (`None` if unbound or not projected).
+    pub fn get(&self, row: usize, variable: &str) -> Option<&Term> {
+        let col = self.variables.iter().position(|v| v == variable)?;
+        self.rows.get(row)?.get(col)?.as_ref()
+    }
+
+    /// The solutions in the SPARQL 1.1 Query Results JSON Format.
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{\"head\":{\"vars\":[");
+        for (i, v) in self.variables.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            json_string(&mut out, v);
+        }
+        out.push_str("]},\"results\":{\"bindings\":[");
+        for (i, row) in self.rows.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push('{');
+            let mut first = true;
+            for (v, t) in self.variables.iter().zip(row) {
+                let Some(t) = t else { continue };
+                if !first {
+                    out.push(',');
+                }
+                first = false;
+                json_string(&mut out, v);
+                out.push(':');
+                json_term(&mut out, t);
+            }
+            out.push('}');
+        }
+        out.push_str("]}}");
+        out
+    }
+}
+
+/// The result of a query: solutions (`SELECT`), a boolean (`ASK`) or triples (`CONSTRUCT`,
+/// `DESCRIBE`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QueryResult {
+    /// The solutions of a `SELECT` query.
+    Solutions(Solutions),
+    /// The answer of an `ASK` query.
+    Boolean(bool),
+    /// The triples of a `CONSTRUCT` or `DESCRIBE` query, without duplicates, in the order they
+    /// were first produced.
+    Graph(Vec<Triple>),
+}
+
+impl QueryResult {
+    /// The result in the SPARQL 1.1 Query Results JSON Format (`SELECT` and `ASK`);
+    /// `InvalidArgument` for a graph, which has an RDF syntax instead (see
+    /// [`QueryResult::to_snapshot`]).
+    pub fn to_json(&self) -> Result<String> {
+        match self {
+            QueryResult::Solutions(s) => Ok(s.to_json()),
+            QueryResult::Boolean(b) => Ok(format!("{{\"head\":{{}},\"boolean\":{b}}}")),
+            QueryResult::Graph(_) => Err(Error::InvalidArgument(
+                "CONSTRUCT and DESCRIBE results are graphs, not result sets: write them with \
+                 rdf::write or make a snapshot with to_snapshot"
+                    .into(),
+            )),
+        }
+    }
+
+    /// The solutions of a `SELECT` query.
+    pub fn solutions(&self) -> Option<&Solutions> {
+        match self {
+            QueryResult::Solutions(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// The answer of an `ASK` query.
+    pub fn boolean(&self) -> Option<bool> {
+        match self {
+            QueryResult::Boolean(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    /// The triples of a `CONSTRUCT` or `DESCRIBE` query.
+    pub fn triples(&self) -> Option<&[Triple]> {
+        match self {
+            QueryResult::Graph(t) => Some(t),
+            _ => None,
+        }
+    }
+
+    /// The dataset of a `CONSTRUCT` or `DESCRIBE` result (its default graph).
+    pub fn to_dataset(&self) -> Result<Dataset> {
+        let QueryResult::Graph(triples) = self else {
+            return Err(Error::InvalidArgument(
+                "only CONSTRUCT and DESCRIBE results are graphs".into(),
+            ));
+        };
+        Ok(Dataset::from_quads(triples.iter().map(|t| Quad {
+            subject: t.subject().clone(),
+            predicate: t.predicate().clone(),
+            object: t.object().clone(),
+            graph: None,
+        })))
+    }
+
+    /// A `CONSTRUCT` or `DESCRIBE` result as the root snapshot of a new lineage, under the
+    /// RDF mapping (stable blank node labels, annotations folded).
+    pub fn to_snapshot(&self, message: &str) -> Result<Snapshot> {
+        rdf::from_dataset(&self.to_dataset()?, None, message)
+    }
+}
+
+pub(crate) fn json_string(out: &mut String, s: &str) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || c == '\u{2028}' || c == '\u{2029}' => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn json_literal(out: &mut String, l: &Literal) {
+    out.push_str("{\"type\":\"literal\",\"value\":");
+    json_string(out, l.lexical());
+    if let Some(lang) = l.language() {
+        out.push_str(",\"xml:lang\":");
+        json_string(out, lang);
+        if let Some(d) = l.direction() {
+            out.push_str(",\"its:dir\":");
+            json_string(out, d.as_str());
+        }
+    } else if l.datatype() != rdf::xsd::STRING {
+        out.push_str(",\"datatype\":");
+        json_string(out, l.datatype());
+    }
+    out.push('}');
+}
+
+/// A term as an RDF term object of the JSON results format (triple terms as in SPARQL 1.2:
+/// `{"type": "triple", "value": {"subject", "predicate", "object"}}`).
+pub(crate) fn json_term(out: &mut String, t: &Term) {
+    match t {
+        Term::Iri(i) => {
+            out.push_str("{\"type\":\"uri\",\"value\":");
+            json_string(out, i.as_str());
+            out.push('}');
+        }
+        Term::BlankNode(b) => {
+            out.push_str("{\"type\":\"bnode\",\"value\":");
+            json_string(out, b.label());
+            out.push('}');
+        }
+        Term::Literal(l) => json_literal(out, l),
+        Term::Triple(tr) => {
+            out.push_str("{\"type\":\"triple\",\"value\":{\"subject\":");
+            json_term(out, tr.subject());
+            out.push_str(",\"predicate\":");
+            json_term(out, &Term::Iri(tr.predicate().clone()));
+            out.push_str(",\"object\":");
+            json_term(out, tr.object());
+            out.push_str("}}");
+        }
+    }
+}
