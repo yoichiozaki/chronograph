@@ -1,0 +1,729 @@
+//! The data a query reads: terms as compact IDs, and quad matching over the RDF mapping of a
+//! snapshot (or of a workspace, for updates).
+//!
+//! Terms that are nodes of the snapshot are identified by their node handle, so matching a
+//! triple pattern reads the persistent adjacency directly: a bound subject is its outgoing
+//! edges, a bound object its incoming edges, and both one parallel-edge lookup. Every other term
+//! (predicates that are not nodes, computed values, constants that occur nowhere) gets an ID in
+//! the query's own table. A term has exactly one ID, so comparing IDs is comparing terms.
+//!
+//! Patterns with only the predicate bound, and the annotation triples that edge attributes
+//! stand for, need an [`Index`]: one pass over the edges in node ID order, kept with the
+//! snapshot after its first use (like the dense adjacency of the algorithm library).
+
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
+
+use crate::attrs::{Attrs, Value};
+use crate::error::{Error, Result};
+use crate::graph::{Graph, GraphState, Snapshot};
+use crate::multi::decode_record;
+use crate::rdf::mapping::{key_to_iri, split_key, value_to_literal};
+use crate::rdf::{Iri, Quad, RDF_REIFIES, Term};
+use crate::sha256::{Sha256, hex};
+use crate::symbols::{Handle, NamesView};
+use crate::version::Lineage;
+
+/// A term of one evaluation: a node handle, or an index into the query's term table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct Tid(u64);
+
+/// The ID of an unbound variable in a solution.
+pub(crate) const UNBOUND: Tid = Tid(u64::MAX);
+
+const EXTRA: u64 = 1 << 32;
+
+impl Tid {
+    #[inline]
+    pub(crate) fn node(h: Handle) -> Tid {
+        Tid(u64::from(h))
+    }
+
+    #[inline]
+    pub(crate) fn handle(self) -> Option<Handle> {
+        (self.0 < EXTRA).then_some(self.0 as Handle)
+    }
+
+    #[inline]
+    pub(crate) fn is_bound(self) -> bool {
+        self != UNBOUND
+    }
+
+    #[inline]
+    fn extra(i: usize) -> Tid {
+        Tid(EXTRA + i as u64)
+    }
+
+    #[inline]
+    fn extra_index(self) -> usize {
+        (self.0 - EXTRA) as usize
+    }
+}
+
+/// The content a store reads: the persistent state of a snapshot or a workspace.
+#[derive(Clone)]
+pub(crate) struct Source {
+    pub(crate) state: GraphState,
+    pub(crate) lineage: Arc<Lineage>,
+    pub(crate) names: NamesView,
+}
+
+impl Source {
+    pub(crate) fn of_snapshot(s: &Snapshot) -> Source {
+        Source {
+            state: s.state().clone(),
+            lineage: s.inner.lineage.clone(),
+            names: s.names(),
+        }
+    }
+
+    pub(crate) fn of_graph(g: &Graph) -> Source {
+        Source {
+            state: g.state.clone(),
+            lineage: g.lineage.clone(),
+            names: g.names_view(),
+        }
+    }
+
+    pub(crate) fn find(&self, id: &str) -> Option<Handle> {
+        self.lineage
+            .symbols
+            .lookup(id)
+            .filter(|&h| self.state.contains(h))
+    }
+
+    /// The live nodes in node ID order.
+    fn sorted_nodes(&self) -> Vec<Handle> {
+        let mut hs: Vec<Handle> = Vec::with_capacity(self.state.node_count());
+        self.state.nodes.for_each(|h, _| hs.push(h as Handle));
+        match self.lineage.symbols.ranks(self.state.bound, true) {
+            Some(ranks) => hs.sort_unstable_by_key(|&h| ranks[h as usize]),
+            None => hs.sort_unstable_by(|&a, &b| self.names.get(a).cmp(self.names.get(b))),
+        }
+        hs
+    }
+}
+
+/// One folded annotation: the triple's edge, its reifier label and its attributes.
+pub(crate) struct Annotation {
+    pub(crate) label: Arc<str>,
+    pub(crate) graph: Option<Arc<str>>,
+    /// `(predicate, object node ID)` of the reifier's triples: `rdf:reifies` first.
+    pub(crate) quads: Vec<(Arc<str>, Arc<str>)>,
+}
+
+/// The annotation triples of a snapshot (edge attributes unfolded into blank reifiers, as
+/// [`crate::rdf::serialize`] writes them), indexed by subject, predicate and object.
+#[derive(Default)]
+pub(crate) struct Annotations {
+    pub(crate) items: Vec<Annotation>,
+    by_label: HashMap<Arc<str>, usize>,
+    by_pred: HashMap<Arc<str>, Vec<(u32, u32)>>,
+    by_obj: HashMap<Arc<str>, Vec<(u32, u32)>>,
+}
+
+/// What a pass over all edges provides: edge keys with their `(subject, object)` lists in node
+/// ID order, named graphs, and annotations.
+pub(crate) struct Index {
+    by_key: HashMap<Arc<str>, Vec<(Handle, Handle)>>,
+    /// Distinct edge keys, sorted.
+    keys: Vec<Arc<str>>,
+    /// The keys of each named graph (`None`: the default graph), sorted.
+    keys_by_graph: HashMap<Option<Arc<str>>, Vec<Arc<str>>>,
+    /// Node IDs of the named graphs, sorted.
+    pub(crate) graphs: Vec<Arc<str>>,
+    pub(crate) annotations: std::result::Result<Annotations, Error>,
+}
+
+impl std::fmt::Debug for Index {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Index")
+            .field("keys", &self.keys.len())
+            .field("graphs", &self.graphs.len())
+            .finish()
+    }
+}
+
+/// Whether a record is a parallel edge of weight 1 without attributes, and its attributes
+/// otherwise (`None` for records that are not parallel edges at all).
+fn record_attrs(rec: &Value) -> Option<Arc<Attrs>> {
+    decode_record(rec).map(|(_, a)| a)
+}
+
+impl Index {
+    pub(crate) fn build(src: &Source) -> Index {
+        let mut by_key: HashMap<Arc<str>, Vec<(Handle, Handle)>> = HashMap::new();
+        let mut annotated: Vec<(Handle, Handle, Arc<str>, Arc<Attrs>)> = Vec::new();
+        let state = &src.state;
+        for h in src.sorted_nodes() {
+            for a in state.out(h) {
+                let Some(records) = state.edge_attr_map((h, a.node)) else {
+                    continue;
+                };
+                for (key, rec) in records.iter() {
+                    match by_key.get_mut(&**key) {
+                        Some(list) => list.push((h, a.node)),
+                        None => {
+                            by_key.insert(key.clone(), vec![(h, a.node)]);
+                        }
+                    }
+                    if let Some(attrs) = record_attrs(rec)
+                        && !attrs.is_empty()
+                    {
+                        annotated.push((h, a.node, key.clone(), attrs));
+                    }
+                }
+            }
+        }
+        let mut keys: Vec<Arc<str>> = by_key.keys().cloned().collect();
+        keys.sort_unstable();
+        let mut keys_by_graph: HashMap<Option<Arc<str>>, Vec<Arc<str>>> = HashMap::new();
+        for k in &keys {
+            let g = split_key(k).1.map(Arc::<str>::from);
+            keys_by_graph.entry(g).or_default().push(k.clone());
+        }
+        let mut graphs: Vec<Arc<str>> = keys_by_graph.keys().flatten().cloned().collect();
+        graphs.sort_unstable();
+        let annotations = build_annotations(src, &graphs, annotated);
+        Index {
+            by_key,
+            keys,
+            keys_by_graph,
+            graphs,
+            annotations,
+        }
+    }
+}
+
+/// The reifiers of the annotated edges, labelled as `rdf::serialize` labels them: `r` and 32
+/// hexadecimal digits of the SHA-256 of the triple's N-Quads line, `x` and a number if that
+/// label is taken.
+fn build_annotations(
+    src: &Source,
+    graphs: &[Arc<str>],
+    annotated: Vec<(Handle, Handle, Arc<str>, Arc<Attrs>)>,
+) -> Result<Annotations> {
+    let mut out = Annotations::default();
+    if annotated.is_empty() {
+        return Ok(out);
+    }
+    let term = |id: &str| {
+        Term::from_node_id(id)
+            .map_err(|e| Error::InvalidArgument(format!("the snapshot does not hold RDF: {e}")))
+    };
+    let mut generated: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let taken = |label: &str, generated: &std::collections::HashSet<String>| {
+        let id = format!("_:{label}");
+        generated.contains(label) || src.find(&id).is_some() || graphs.iter().any(|g| **g == *id)
+    };
+    for (h, v, key, attrs) in annotated {
+        let (s, o) = (src.names.get(h), src.names.get(v));
+        let (predicate, graph) = split_key(&key);
+        let quad = Quad {
+            subject: term(s)?,
+            predicate: Iri::unchecked(predicate.into()),
+            object: term(o)?,
+            graph: graph.map(term).transpose()?,
+        };
+        let mut hash = Sha256::new();
+        hash.update(quad.to_nquads().as_bytes());
+        let base = format!("r{}", &hex(&hash.finish())[..32]);
+        let mut label = base.clone();
+        let mut n = 0;
+        while taken(&label, &generated) {
+            n += 1;
+            label = format!("{base}x{n}");
+        }
+        generated.insert(label.clone());
+        let triple = Term::from(crate::rdf::Triple::unchecked(
+            quad.subject.clone(),
+            quad.predicate.clone(),
+            quad.object.clone(),
+        ));
+        let mut quads: Vec<(Arc<str>, Arc<str>)> =
+            vec![(RDF_REIFIES.into(), triple.to_node_id().into())];
+        for (k, value) in attrs.iter() {
+            let property = key_to_iri(k).map_err(|e| {
+                Error::InvalidArgument(format!("the snapshot does not hold RDF: {e}"))
+            })?;
+            let literal = value_to_literal(value).map_err(|why| {
+                Error::InvalidArgument(format!(
+                    "the snapshot does not hold RDF: attribute {k:?} of {} has no literal form: {why}",
+                    quad.to_nquads().trim_end()
+                ))
+            })?;
+            quads.push((property.into(), Term::Literal(literal).to_node_id().into()));
+        }
+        let i = out.items.len();
+        let label: Arc<str> = format!("_:{label}").into();
+        out.by_label.insert(label.clone(), i);
+        for (j, (p, o)) in quads.iter().enumerate() {
+            out.by_pred
+                .entry(p.clone())
+                .or_default()
+                .push((i as u32, j as u32));
+            out.by_obj
+                .entry(o.clone())
+                .or_default()
+                .push((i as u32, j as u32));
+        }
+        out.items.push(Annotation {
+            label,
+            graph: graph.map(Arc::from),
+            quads,
+        });
+    }
+    Ok(out)
+}
+
+/// Which graph a pattern reads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum GraphSel {
+    /// The store's default graph.
+    Default,
+    /// The merge of these named graphs (a `FROM` clause), as node IDs.
+    Union(Vec<Arc<str>>),
+    /// One named graph, by node ID.
+    Named(Arc<str>),
+}
+
+impl GraphSel {
+    fn admits(&self, graph: Option<&str>) -> bool {
+        match (self, graph) {
+            (GraphSel::Default, None) => true,
+            (GraphSel::Named(g), Some(x)) => **g == *x,
+            (GraphSel::Union(gs), Some(x)) => gs.iter().any(|g| **g == *x),
+            _ => false,
+        }
+    }
+
+    fn is_union(&self) -> bool {
+        matches!(self, GraphSel::Union(gs) if gs.len() > 1)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct KeyInfo {
+    pred: Tid,
+}
+
+/// The terms and data of one evaluation.
+pub(crate) struct Store {
+    pub(crate) src: Source,
+    snapshot: Option<Snapshot>,
+    local: OnceLock<Arc<Index>>,
+    extra: Vec<Arc<str>>,
+    extra_index: HashMap<Arc<str>, Tid>,
+    keys: HashMap<Arc<str>, KeyInfo>,
+    /// Work counter: quads produced by pattern matching (for limits and stats).
+    pub(crate) matched: u64,
+}
+
+impl std::fmt::Debug for Store {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Store")
+            .field("nodes", &self.src.state.node_count())
+            .field("extra_terms", &self.extra.len())
+            .finish()
+    }
+}
+
+impl Store {
+    pub(crate) fn of_snapshot(s: &Snapshot) -> Store {
+        Store::new(Source::of_snapshot(s), Some(s.clone()))
+    }
+
+    pub(crate) fn of_graph(g: &Graph) -> Store {
+        Store::new(Source::of_graph(g), None)
+    }
+
+    fn new(src: Source, snapshot: Option<Snapshot>) -> Store {
+        Store {
+            src,
+            snapshot,
+            local: OnceLock::new(),
+            extra: Vec::new(),
+            extra_index: HashMap::new(),
+            keys: HashMap::new(),
+            matched: 0,
+        }
+    }
+
+    /// The index of the data, built on first use (and kept with the snapshot).
+    pub(crate) fn index(&self) -> Arc<Index> {
+        match &self.snapshot {
+            Some(s) => s
+                .inner
+                .sparql
+                .get_or_init(|| Arc::new(Index::build(&self.src)))
+                .clone(),
+            None => self
+                .local
+                .get_or_init(|| Arc::new(Index::build(&self.src)))
+                .clone(),
+        }
+    }
+
+    /// The ID of the term with node ID `id`.
+    pub(crate) fn intern_id(&mut self, id: &str) -> Tid {
+        if let Some(h) = self.src.find(id) {
+            return Tid::node(h);
+        }
+        if let Some(t) = self.extra_index.get(id) {
+            return *t;
+        }
+        let a: Arc<str> = id.into();
+        let t = Tid::extra(self.extra.len());
+        self.extra.push(a.clone());
+        self.extra_index.insert(a, t);
+        t
+    }
+
+    pub(crate) fn intern(&mut self, term: &Term) -> Tid {
+        match term {
+            Term::Iri(i) => self.intern_id(i.as_str()),
+            other => self.intern_id(&other.to_node_id()),
+        }
+    }
+
+    /// The ID of a term known not to be a node, if it already has one.
+    fn lookup_extra(&self, id: &str) -> Option<Tid> {
+        self.extra_index.get(id).copied()
+    }
+
+    /// The node ID of a term.
+    pub(crate) fn id(&self, t: Tid) -> &str {
+        match t.handle() {
+            Some(h) => self.src.names.get(h),
+            None => &self.extra[t.extra_index()],
+        }
+    }
+
+    /// The node ID of a term as a shared string.
+    pub(crate) fn id_arc(&self, t: Tid) -> Arc<str> {
+        match t.handle() {
+            Some(h) => self.src.names.arc(h),
+            None => self.extra[t.extra_index()].clone(),
+        }
+    }
+
+    /// The term (decoded from its node ID).
+    pub(crate) fn term(&self, t: Tid) -> Result<Term> {
+        Term::from_node_id(self.id(t))
+            .map_err(|e| Error::InvalidArgument(format!("the snapshot does not hold RDF: {e}")))
+    }
+
+    fn key_info(&mut self, key: &Arc<str>) -> Result<KeyInfo> {
+        if let Some(k) = self.keys.get(&**key) {
+            return Ok(*k);
+        }
+        let (pred, _) = split_key(key);
+        if !crate::rdf::iri::is_absolute(pred) {
+            return Err(Error::InvalidArgument(format!(
+                "the snapshot does not hold RDF: the edge key {key:?} is not a predicate IRI"
+            )));
+        }
+        let info = KeyInfo {
+            pred: self.intern_id(pred),
+        };
+        self.keys.insert(key.clone(), info);
+        Ok(info)
+    }
+
+    /// The named graphs of the store, sorted by node ID.
+    pub(crate) fn named_graphs(&self) -> Vec<Arc<str>> {
+        self.index().graphs.clone()
+    }
+
+    /// The number of distinct neighbors of `t`, outgoing or incoming (0 for a term that is not
+    /// a node): how many edges a triple pattern with `t` at that end reads.
+    pub(crate) fn degree(&self, t: Tid, outgoing: bool) -> u64 {
+        match t.handle() {
+            Some(h) if outgoing => self.src.state.out(h).len() as u64,
+            Some(h) => self.src.state.inc(h).len() as u64,
+            None => 0,
+        }
+    }
+
+    /// The number of triples with predicate `p` (any graph) if the index exists, else a
+    /// large constant (so that building the index is not forced just to estimate).
+    pub(crate) fn predicate_count(&self, p: Tid) -> u64 {
+        let index = match &self.snapshot {
+            Some(s) => s.inner.sparql.get().cloned(),
+            None => self.local.get().cloned(),
+        };
+        match index {
+            Some(i) => i.by_key.get(self.id(p)).map_or(0, |l| l.len() as u64),
+            None => 1 << 20,
+        }
+    }
+
+    /// Calls `f(subject, predicate, object, graph)` for every quad of the graphs `sel` that
+    /// matches the bound positions (edges, then annotation triples). In a merge of several
+    /// graphs (`GraphSel::Union`) a triple is reported once.
+    pub(crate) fn match_quads(
+        &mut self,
+        s: Option<Tid>,
+        p: Option<Tid>,
+        o: Option<Tid>,
+        sel: &GraphSel,
+        f: &mut dyn FnMut(&mut Store, Tid, Tid, Tid) -> Result<()>,
+    ) -> Result<()> {
+        self.match_edges(s, p, o, sel, f)?;
+        self.match_annotations(s, p, o, sel, f)
+    }
+
+    /// The records of the edge `(hs, ho)` that match `p` and `sel`, reported through `f`.
+    fn edge_records(
+        &mut self,
+        hs: Handle,
+        ho: Handle,
+        p: Option<Tid>,
+        sel: &GraphSel,
+        f: &mut dyn FnMut(&mut Store, Tid, Tid, Tid) -> Result<()>,
+    ) -> Result<()> {
+        let Some(records) = self.src.state.edge_attr_map((hs, ho)).cloned() else {
+            return Ok(());
+        };
+        let union = sel.is_union();
+        let mut last: Option<Tid> = None;
+        for key in records.keys() {
+            if !sel.admits(split_key(key).1) {
+                continue;
+            }
+            let info = self.key_info(key)?;
+            if p.is_some_and(|p| p != info.pred) {
+                continue;
+            }
+            if union && last == Some(info.pred) {
+                continue;
+            }
+            last = Some(info.pred);
+            self.matched += 1;
+            f(self, Tid::node(hs), info.pred, Tid::node(ho))?;
+        }
+        Ok(())
+    }
+
+    fn match_edges(
+        &mut self,
+        s: Option<Tid>,
+        p: Option<Tid>,
+        o: Option<Tid>,
+        sel: &GraphSel,
+        f: &mut dyn FnMut(&mut Store, Tid, Tid, Tid) -> Result<()>,
+    ) -> Result<()> {
+        if let Some(s) = s {
+            let Some(hs) = s.handle() else {
+                return Ok(());
+            };
+            if let Some(o) = o {
+                let Some(ho) = o.handle() else {
+                    return Ok(());
+                };
+                return self.edge_records(hs, ho, p, sel, f);
+            }
+            let state = self.src.state.clone();
+            for a in state.out(hs) {
+                self.edge_records(hs, a.node, p, sel, f)?;
+            }
+            return Ok(());
+        }
+        if let Some(o) = o {
+            let Some(ho) = o.handle() else {
+                return Ok(());
+            };
+            let state = self.src.state.clone();
+            for a in state.inc(ho) {
+                self.edge_records(a.node, ho, p, sel, f)?;
+            }
+            return Ok(());
+        }
+        let index = self.index();
+        // Keys to read, grouped by predicate (so that a merge reports a triple once).
+        let keys: Vec<Arc<str>> = match p {
+            Some(p) => {
+                let pred = self.id_arc(p);
+                match sel {
+                    GraphSel::Default => vec![pred],
+                    GraphSel::Named(g) => vec![format!("{pred} {g}").into()],
+                    GraphSel::Union(gs) => {
+                        gs.iter().map(|g| format!("{pred} {g}").into()).collect()
+                    }
+                }
+            }
+            None => match sel {
+                GraphSel::Default => index.keys_by_graph.get(&None).cloned().unwrap_or_default(),
+                GraphSel::Named(g) => index
+                    .keys_by_graph
+                    .get(&Some(g.clone()))
+                    .cloned()
+                    .unwrap_or_default(),
+                GraphSel::Union(gs) => {
+                    let mut ks: Vec<Arc<str>> = gs
+                        .iter()
+                        .flat_map(|g| {
+                            index
+                                .keys_by_graph
+                                .get(&Some(g.clone()))
+                                .cloned()
+                                .unwrap_or_default()
+                        })
+                        .collect();
+                    ks.sort_unstable();
+                    ks.dedup();
+                    ks
+                }
+            },
+        };
+        if !sel.is_union() {
+            for key in &keys {
+                let Some(list) = index.by_key.get(&**key) else {
+                    continue;
+                };
+                let info = self.key_info(key)?;
+                for &(hs, ho) in list {
+                    self.matched += 1;
+                    f(self, Tid::node(hs), info.pred, Tid::node(ho))?;
+                }
+            }
+            return Ok(());
+        }
+        // A merge: the lists of one predicate's keys, merged in node ID order without
+        // duplicates. Keys of one predicate are consecutive in sorted order.
+        let ranks = self
+            .src
+            .lineage
+            .symbols
+            .ranks(self.src.state.bound, true)
+            .expect("ranks are computed on request");
+        let mut i = 0;
+        while i < keys.len() {
+            let pred = split_key(&keys[i]).0;
+            let mut j = i;
+            while j < keys.len() && split_key(&keys[j]).0 == pred {
+                j += 1;
+            }
+            let mut pairs: Vec<(Handle, Handle)> = keys[i..j]
+                .iter()
+                .filter_map(|k| index.by_key.get(&**k))
+                .flatten()
+                .copied()
+                .collect();
+            pairs.sort_unstable_by_key(|&(a, b)| (ranks[a as usize], ranks[b as usize]));
+            pairs.dedup();
+            if !pairs.is_empty() {
+                let info = self.key_info(&keys[i])?;
+                for (hs, ho) in pairs {
+                    self.matched += 1;
+                    f(self, Tid::node(hs), info.pred, Tid::node(ho))?;
+                }
+            }
+            i = j;
+        }
+        Ok(())
+    }
+
+    fn match_annotations(
+        &mut self,
+        s: Option<Tid>,
+        p: Option<Tid>,
+        o: Option<Tid>,
+        sel: &GraphSel,
+        f: &mut dyn FnMut(&mut Store, Tid, Tid, Tid) -> Result<()>,
+    ) -> Result<()> {
+        // Reifiers are never nodes, and annotation objects are literals or triple terms.
+        if s.is_some_and(|s| s.handle().is_some()) {
+            return Ok(());
+        }
+        if let Some(o) = o {
+            let id = self.id(o);
+            if !(id.starts_with('"') || id.starts_with("<<(")) {
+                return Ok(());
+            }
+        }
+        let index = self.index();
+        let ann = match &index.annotations {
+            Ok(a) => a,
+            Err(e) => return Err(e.clone()),
+        };
+        if ann.items.is_empty() {
+            return Ok(());
+        }
+        let candidates: Vec<(u32, u32)> = if let Some(s) = s {
+            match ann.by_label.get(self.id(s)) {
+                Some(&i) => (0..ann.items[i].quads.len() as u32)
+                    .map(|j| (i as u32, j))
+                    .collect(),
+                None => return Ok(()),
+            }
+        } else if let Some(o) = o {
+            ann.by_obj.get(self.id(o)).cloned().unwrap_or_default()
+        } else if let Some(p) = p {
+            ann.by_pred.get(self.id(p)).cloned().unwrap_or_default()
+        } else {
+            ann.items
+                .iter()
+                .enumerate()
+                .flat_map(|(i, a)| (0..a.quads.len() as u32).map(move |j| (i as u32, j)))
+                .collect()
+        };
+        for (i, j) in candidates {
+            let a = &ann.items[i as usize];
+            if !sel.admits(a.graph.as_deref()) {
+                continue;
+            }
+            let (pred, obj) = &a.quads[j as usize];
+            if let Some(p) = p
+                && self.id(p) != &**pred
+            {
+                continue;
+            }
+            if let Some(o) = o
+                && self.id(o) != &**obj
+            {
+                continue;
+            }
+            let (ts, tp, to) = (
+                self.intern_id(&a.label),
+                self.intern_id(pred),
+                self.intern_id(obj),
+            );
+            self.matched += 1;
+            f(self, ts, tp, to)?;
+        }
+        Ok(())
+    }
+
+    /// The terms that occur as subjects or objects in the graphs `sel` (the nodes of a
+    /// zero-length path), in node ID order.
+    pub(crate) fn graph_nodes(&mut self, sel: &GraphSel) -> Result<Vec<Tid>> {
+        let mut out: Vec<Tid> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut add = |t: Tid, out: &mut Vec<Tid>| {
+            if seen.insert(t) {
+                out.push(t);
+            }
+        };
+        let mut pairs: Vec<(Tid, Tid)> = Vec::new();
+        self.match_quads(None, None, None, sel, &mut |_, s, _, o| {
+            pairs.push((s, o));
+            Ok(())
+        })?;
+        for (s, o) in pairs {
+            add(s, &mut out);
+            add(o, &mut out);
+        }
+        let mut ids: Vec<(Arc<str>, Tid)> = out.iter().map(|&t| (self.id_arc(t), t)).collect();
+        ids.sort_unstable();
+        Ok(ids.into_iter().map(|(_, t)| t).collect())
+    }
+
+    /// The ID of a term if the store or the query already knows it, without adding it.
+    pub(crate) fn find_term(&self, id: &str) -> Option<Tid> {
+        self.src
+            .find(id)
+            .map(Tid::node)
+            .or_else(|| self.lookup_extra(id))
+    }
+}

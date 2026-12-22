@@ -957,6 +957,17 @@ impl Session {
                     ontology::Output::SnapshotWith(s, extra) => Out::Executed(s, None, extra),
                 }
             }
+            "sparql_query" => {
+                match crate::sparql::query(&self.snapshot(a, "snapshot")?, a, &query_error)? {
+                    library::Output::Value(v) => Out::Value(v),
+                    library::Output::Snapshot(s) => Out::Snapshot(s),
+                }
+            }
+            "sparql_update" => {
+                let parent = self.snapshot(a, "parent")?;
+                let u = crate::sparql::update(&parent, a, &query_error)?;
+                Out::Executed(u.child, u.unchanged.then_some(parent), u.counts)
+            }
             op if op.starts_with("rdf_") => match crate::rdf::run(op, a, &|k| self.snapshot(a, k))?
             {
                 library::Output::Value(v) => Out::Value(v),

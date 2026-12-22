@@ -26,6 +26,7 @@ mod conventional;
 mod indexes;
 mod memory;
 mod rdf;
+mod sparql;
 mod storage;
 mod workload;
 
@@ -999,10 +1000,15 @@ fn export(a: &Args) -> Value {
 }
 
 fn main() {
-    // `rdf` has its own flags (see rdf.rs).
+    // `rdf` and `sparql` have their own flags (see rdf.rs and sparql.rs).
     let raw: Vec<String> = std::env::args().skip(1).collect();
-    if raw.first().map(String::as_str) == Some("rdf") {
-        match rdf::main(raw[1..].to_vec()) {
+    let own: Option<fn(Vec<String>) -> _> = match raw.first().map(String::as_str) {
+        Some("rdf") => Some(rdf::main),
+        Some("sparql") => Some(sparql::main),
+        _ => None,
+    };
+    if let Some(run) = own {
+        match run(raw[1..].to_vec()) {
             Ok((doc, Some(path))) => std::fs::write(path, doc.to_string()).expect("write output"),
             Ok((doc, None)) => println!("{doc}"),
             Err(e) => {

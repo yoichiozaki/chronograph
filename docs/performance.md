@@ -2417,6 +2417,50 @@ A unit takes 0.2–0.6 µs here, so the default limit (1,000,000 units plus 1,00
 stops a poison dataset within about half a second; a 6-clique and a collection of 300 identical
 values fit it, a 7-clique and a collection of 1,000 do not.
 
+## SPARQL (0.5)
+
+[SPARQL](sparql.md) queries and updates on the dataset of the RDF benchmark, built into one
+snapshot (`chronograph-bench sparql`, `crates/chronograph-bench/src/sparql.rs`): 200,000
+entities, 1,090,000 triples, 442,077 nodes and 1,060,000 parallel edges (100 classes; an entity
+links to one entity and is related to another; one in ten has an address, one link in twenty an
+annotation). Building the snapshot took 3.43 s. The first query that reads a predicate alone,
+`SELECT (COUNT(*) AS ?n) { ?e ex:value ?v }`, took 0.182 s, of which building the snapshot's index
+of edge keys is most: the same query took 0.012 s afterwards. Then every query ran five times on
+the warm snapshot, and every update five times on a fresh branch of it. Intel Core i7-12700K,
+Windows 11, release build, 2026-12-23, raw output in `build/sparql-bench-200k-final.json`; the
+machine was otherwise idle at the start and end of the run (CPU load 5 % and 2 %), but other
+sessions share it, so the numbers are indicative.
+
+| Query | Kind | Result | Median of 5 |
+|---|---|---:|---:|
+| `?e a ex:Class7 ; ex:label ?l ; ex:value ?v` | star | 2,000 rows | 12.0 ms |
+| `?e a ex:Class30 ; ex:address ?a . ?a ex:city ?city` | star and a blank node | 2,000 rows | 8.4 ms |
+| `?a ex:linksTo ?b . ?b ex:linksTo ?c . ?c ex:related ?d` (`COUNT`) | chain | 200,000 | 774 ms |
+| `?a a ex:Class1 ; ex:value ?v . ?b a ex:Class1 ; ex:value ?v FILTER(?a != ?b)` (`COUNT`) | two stars joined on a value | 398,000 | 231 ms |
+| `?e a ?c ; ex:value ?v` `GROUP BY ?c` with `COUNT` and `AVG` | aggregate | 100 groups | 175 ms |
+| `?r rdf:reifies ?t ; ex:source "generator" ; ex:confidence ?c` | annotations as reifier triples | 10,000 rows | 33.6 ms |
+| `e:0 ex:linksTo+ ?x` (`COUNT`) | closure from a node | 5,000 | 13.1 ms |
+| `e:0 (ex:linksTo\|ex:related)* ?x` (`COUNT`) | closure over two predicates | 200,000 | 573 ms |
+| `?x ex:linksTo/ex:related/^ex:related e:42` | sequence to a node | 1 row | 0.01 ms |
+| `?a ex:linksTo/ex:linksTo ?b` (`COUNT`) | sequence, every start | 200,000 | 396 ms |
+| `ASK { e:1 (ex:linksTo\|^ex:related)+ e:12345 }` | closure between two nodes | true | 182 ms |
+
+| Update | Quads deleted / inserted | Median of 5 |
+|---|---:|---:|
+| `DELETE { ?e ex:value ?v } INSERT { ?e ex:value ?w } WHERE { ?e a ex:Class7 ; ex:value ?v BIND(?v + 1 AS ?w) }` | 2,000 / 2,000 | 38.5 ms |
+| `INSERT DATA` of 1,000 triples | 0 / 1,000 | 8.2 ms |
+| `INSERT { ?e ex:note [ ex:text "checked" ] } WHERE { ?e a ex:Class7 }` | 0 / 4,000 | 5.61 s |
+
+Patterns with a bound end read adjacency lists, so stars and chains cost 4–6 µs per solution,
+and selective queries a few milliseconds. Two stars joined on a value are planned through the
+value (its incoming edges) rather than through the second class, which has 2,000 members,
+because triple patterns are ordered by the degree of their bound ends; a closure between two
+bound nodes stops when it reaches the end. (In a development run before these two changes, on the
+same machine, the join took 1.25 s for two classes without a common value and the `ASK` 0.97 s;
+that run's output was not kept.) Ground updates edit the parallel edges they touch; an update that
+creates blank nodes re-derives the RDF mapping of the whole workspace (stable labels and folding),
+which costs about as much as building the snapshot.
+
 ## Incremental Datalog (0.5)
 
 [Datalog](datalog.md) indexes on two classic recursive programs, transitive closure
@@ -2876,6 +2920,8 @@ cargo run --release --locked -p chronograph-core --example shacl_updates        
 cargo run --release --locked -p chronograph-core --example ontology_bench            # add -- --quick for the small sizes
 # RDF interchange: 1,090,000 generated triples through the N-Triples and Turtle parsers and writers:
 target/release/chronograph-bench rdf --entities 200000 --rep 3 --out build/rdf-bench.json
+# SPARQL queries and updates on the same 1,090,000 triples as one snapshot:
+target/release/chronograph-bench sparql --entities 200000 --rep 5 --out build/sparql-bench.json
 ```
 
 PowerShell: use `python scripts\bench.py ...` and `build\bench\...` paths. `bench_report.py

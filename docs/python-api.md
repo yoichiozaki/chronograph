@@ -649,13 +649,13 @@ parallel edge keyed by its predicate and literal-valued annotations are edge att
 ```python
 from chronograph import rdf
 
-ontology = rdf.parse('<http://ex/flu> <http://ex/causedBy> <http://ex/virus> {| <http://ex/source> "ICD-11" |} .', "turtle")
-assert ontology.multigraph and len(ontology) == 2
-assert rdf.triples(ontology) == [rdf.Triple("http://ex/flu", "http://ex/causedBy", "http://ex/virus")]
-assert ontology.parallel_edge("http://ex/flu", "http://ex/virus", "http://ex/causedBy")[1] == {
+flu = rdf.parse('<http://ex/flu> <http://ex/causedBy> <http://ex/virus> {| <http://ex/source> "ICD-11" |} .', "turtle")
+assert flu.multigraph and len(flu) == 2
+assert rdf.triples(flu) == [rdf.Triple("http://ex/flu", "http://ex/causedBy", "http://ex/virus")]
+assert flu.parallel_edge("http://ex/flu", "http://ex/virus", "http://ex/causedBy")[1] == {
     "http://ex/source": "ICD-11"
 }
-assert rdf.parse(rdf.serialize(ontology, "nquads"), "nquads").content_digest() == ontology.content_digest()
+assert rdf.parse(rdf.serialize(flu, "nquads"), "nquads").content_digest() == flu.content_digest()
 ```
 
 | Member | Description |
@@ -719,6 +719,30 @@ assert reasoner.is_subclass("http://ex/Cat", "http://ex/Animal") and reasoner.un
 | `ontology.repair(a, b, alignment, *, method="auto", profile="owl-rl", exact_limit=40, max_nodes=1_000_000)` | The correspondences to remove so that no class becomes unsatisfiable (`Repair`: `kept`, `removed` with their conflicts, `optimal`, `loss`). |
 | `ontology.integrate(a, b, alignment, *, repair=True, vocabulary="owl", provenance="chronograph.ontology", message="integrate")` | An `Integration`: the integrated snapshot (correspondences annotated with `confidence`, `matcher`, `provenance`), a taxonomy view and a report. |
 | `ontology.generate_pair(seed=0, *, classes=60, label_noise=0.3, ...)`, `ontology.rules(profile="owl-rl")` | A seeded ontology pair with its reference alignment; the rules of a profile with their coverage. |
+
+## SPARQL: `chronograph.sparql`
+
+`chronograph.sparql` runs SPARQL 1.1 queries on snapshots that hold RDF and SPARQL 1.1 Update
+requests on workspaces, reading the RDF mapping directly; see [SPARQL](sparql.md) for the
+supported language, the order of solutions and the update semantics.
+
+```python
+from chronograph import sparql
+
+rows = sparql.query(flu, "SELECT ?cause { <http://ex/flu> <http://ex/causedBy> ?cause }")
+assert list(rows) == [{"cause": "http://ex/virus"}]
+work = flu.branch()
+assert sparql.update(work, "INSERT DATA { <http://ex/virus> a <http://ex/Pathogen> }").inserted == 1
+assert sparql.query(work.commit("typed"), "ASK { ?x a <http://ex/Pathogen> }") is True
+```
+
+| Member | Description |
+|---|---|
+| `sparql.query(snapshot, text, params=None, *, base=None, now=None, seed=0, max_solutions=None)` | Run a query: `Solutions` (`SELECT`), `bool` (`ASK`) or `Triples` (`CONSTRUCT`, `DESCRIBE`). `params` binds variables to node IDs or Python values; `now` is `NOW()`, `seed` drives `RAND()` and UUIDs, `max_solutions` bounds intermediate results (`LimitExceededError`). |
+| `sparql.update(graph, text, *, base=None, now=None, seed=0, max_solutions=None)` | Apply an update request to a workspace, all or nothing: an `UpdateResult(operations, deleted, inserted)`. |
+| `Solutions.variables`, `.rows`, `.column(variable)`, `.value()`, `.to_json()`, iteration | Projected variables; rows of node IDs (`None` when unbound); one column; the only value; the JSON results format; one dict per row. |
+| `Triples.triples`, `.to_snapshot(message="")`, `.serialize(format="turtle", *, prefixes=None)` | `rdf.Triple`s of node IDs; the root snapshot of a new lineage holding them; an RDF document. |
+| `sparql.to_json(result)` | A `SELECT` or `ASK` result in the SPARQL 1.1 Query Results JSON Format. |
 
 ## Repositories: durable, shared histories
 

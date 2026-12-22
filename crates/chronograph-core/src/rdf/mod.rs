@@ -62,10 +62,10 @@
 //! RDF/XML, JSON-LD and generalized RDF (literals as subjects) are not supported.
 
 mod canon;
-mod dataset;
+pub(crate) mod dataset;
 pub mod iri;
 mod lex;
-mod mapping;
+pub(crate) mod mapping;
 mod ntriples;
 mod sha384;
 mod term;
@@ -195,7 +195,7 @@ pub fn parse_dataset(text: &str, format: Format, base: Option<&str>) -> Result<D
 }
 
 /// The snapshot content of a dataset: stable blank node labels, annotations folded.
-fn content_of(dataset: Dataset, work_limit: Option<u64>) -> Result<mapping::Content> {
+pub(crate) fn content_of(dataset: Dataset, work_limit: Option<u64>) -> Result<mapping::Content> {
     let labelled = dataset::with_stable_labels(dataset.into_quads(), work_limit)?;
     Ok(mapping::content(mapping::fold(labelled)))
 }

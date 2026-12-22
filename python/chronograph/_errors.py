@@ -289,7 +289,9 @@ class SnapshotFormatError(InvalidValueError):
 
 
 class QuerySyntaxError(InvalidValueError):
-    """The text given to :func:`~chronograph.query` is malformed; :attr:`position` is where."""
+    """The text given to :func:`~chronograph.query`, :func:`~chronograph.execute`,
+    :func:`~chronograph.datalog` or :mod:`chronograph.sparql` is malformed; :attr:`position` is
+    where."""
 
     @property
     def position(self) -> int:
