@@ -49,9 +49,11 @@
 //! than half of the previous version's reachable nodes, the index rebuilds with a reason.
 //!
 //! One update rebuilds with a reason when its work (adjacency entries examined plus nodes
-//! written) exceeds `max(4096, 2 (bound + 2m))`, about twice a fresh build (`bound`: one past
-//! the largest node handle the target's history stored; `m`: its edges). Dominator trees are
-//! unique, so every incremental result equals a fresh build on the target version.
+//! written) exceeds `max(4096, ⌊(bound + 2m) / 4⌋)` (`bound`: one past the largest node handle
+//! the target's history stored; `m`: its edges): a unit of incremental work over persistent
+//! structures costs about three times a step of a fresh build, which examines about
+//! `bound + 2m` entries, so past a quarter of them the update would gain little. Dominator trees
+//! are unique, so every incremental result equals a fresh build on the target version.
 
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::fmt;
@@ -155,19 +157,34 @@ fn is_ancestor(nodes: &PVec<Node>, a: Handle, b: Handle) -> bool {
     na.depth <= nb.depth && ancestor_at(nodes, b, na.depth) == a
 }
 
-/// Preorder numbers of one Lengauer–Tarjan run (0: not reached): a dense array for runs over a
-/// large part of the graph, a hash map for small regions of a large graph.
+/// A node in the scope of a Lengauer–Tarjan run that the run has not reached (yet).
+const UNSEEN: u32 = u32::MAX;
+
+/// Scope and preorder numbers of one Lengauer–Tarjan run: 0 for nodes outside the scope,
+/// [`UNSEEN`] for nodes inside it not reached, the preorder number of reached nodes. A dense
+/// array unless the scope is tiny compared with the handle space (allocating the array costs
+/// about as much as a thousand hash lookups).
 enum Numbers {
     Dense(Vec<u32>),
     Sparse(HashMap<Handle, u32>),
 }
 
 impl Numbers {
-    fn for_run(bound: usize, expected: usize) -> Self {
-        if expected.saturating_mul(8) >= bound {
-            Numbers::Dense(vec![0; bound])
+    /// Every node of a version with handles below `bound` in scope.
+    fn all(bound: usize) -> Self {
+        Numbers::Dense(vec![UNSEEN; bound])
+    }
+
+    /// Only `members` in scope.
+    fn only(bound: usize, members: &[Handle]) -> Self {
+        if members.len().saturating_mul(1024) >= bound {
+            let mut v = vec![0; bound];
+            for &h in members {
+                v[h as usize] = UNSEEN;
+            }
+            Numbers::Dense(v)
         } else {
-            Numbers::Sparse(HashMap::with_capacity(expected))
+            Numbers::Sparse(members.iter().map(|&h| (h, UNSEEN)).collect())
         }
     }
 
@@ -187,6 +204,18 @@ impl Numbers {
                 m.insert(h, n);
             }
         }
+    }
+
+    /// Whether `h` is in scope (reached or not).
+    #[inline]
+    fn contains(&self, h: Handle) -> bool {
+        self.get(h) != 0
+    }
+
+    /// Whether `h` is in scope and was reached.
+    #[inline]
+    fn reached(&self, h: Handle) -> bool {
+        !matches!(self.get(h), 0 | UNSEEN)
     }
 }
 
@@ -243,17 +272,19 @@ fn eval(v: u32, ancestor: &mut [u32], label: &mut [u32], semi: &[u32], path: &mu
     label[v as usize]
 }
 
-/// Lengauer–Tarjan over the arcs `allow` accepts, from `root`. Returns the nodes reached in
-/// depth-first preorder and, for each preorder position, the position of its immediate
-/// dominator (the root maps to itself). `scanned` counts the adjacency entries examined.
-/// `O(m log n)` for the part explored.
+/// Lengauer–Tarjan over the nodes `numbers` has in scope (the root among them) and the arcs
+/// between them that `allow` accepts. Returns the nodes reached in depth-first preorder and, for
+/// each preorder position, the position of its immediate dominator (the root maps to itself);
+/// `numbers` keeps the preorder numbers. `scanned` counts the adjacency entries examined; the
+/// run gives up (`None`) once they exceed `limit`. `O(m log n)` for the part explored.
 fn lengauer_tarjan(
     flow: Flow<'_>,
     root: Handle,
     allow: impl Fn(Handle, Handle) -> bool,
     numbers: &mut Numbers,
     scanned: &mut u64,
-) -> (Vec<Handle>, Vec<u32>) {
+    limit: u64,
+) -> Option<(Vec<Handle>, Vec<u32>)> {
     // Positions start at 1; 0 means "none" in `parent`, `ancestor` and the bucket lists.
     let mut vertex: Vec<Handle> = vec![NO_HANDLE, root];
     let mut parent: Vec<u32> = vec![0, 0];
@@ -264,7 +295,7 @@ fn lengauer_tarjan(
             *pos += 1;
             *scanned += 1;
             let w = a.node;
-            if numbers.get(w) == 0 && allow(v, w) {
+            if numbers.get(w) == UNSEEN && allow(v, w) {
                 let nw = vertex.len() as u32;
                 numbers.set(w, nw);
                 vertex.push(w);
@@ -274,6 +305,9 @@ fn lengauer_tarjan(
             continue;
         }
         frames.pop();
+        if *scanned > limit {
+            return None;
+        }
     }
     let n = vertex.len() - 1;
     let mut semi: Vec<u32> = (0..=n as u32).collect();
@@ -286,10 +320,14 @@ fn lengauer_tarjan(
     let mut path = Vec::new();
     for w in (2..=n).rev() {
         let h = vertex[w];
-        for a in flow.inc(h) {
-            *scanned += 1;
+        let inc = flow.inc(h);
+        *scanned += inc.len() as u64;
+        if *scanned > limit {
+            return None;
+        }
+        for a in inc {
             let v = numbers.get(a.node);
-            if v == 0 || !allow(a.node, h) {
+            if v == 0 || v == UNSEEN || !allow(a.node, h) {
                 continue;
             }
             let u = eval(v, &mut ancestor, &mut label, &semi, &mut path);
@@ -322,7 +360,7 @@ fn lengauer_tarjan(
     let mut dom = Vec::with_capacity(n);
     dom.push(0);
     dom.extend((2..=n).map(|w| idom[w] - 1));
-    (order, dom)
+    Some((order, dom))
 }
 
 /// Counters describing how one [`Dominators`] version was produced.
@@ -424,10 +462,10 @@ impl fmt::Debug for Dominators {
     }
 }
 
-/// The work an update may spend before it gives up: adjacency entries examined plus nodes
-/// written, against `max(4096, 2 (bound + 2m))`, about twice a fresh build's scans.
+/// The work an update may spend before it gives up (adjacency entries examined plus nodes
+/// written): `max(4096, ⌊(bound + 2m) / 4⌋)`, a quarter of the entries a fresh build examines.
 fn work_budget(state: &GraphState) -> u64 {
-    (2 * (state.bound as u64 + 2 * state.edge_count as u64)).max(4096)
+    ((state.bound as u64 + 2 * state.edge_count as u64) / 4).max(4096)
 }
 
 /// An update's work exceeded its budget.
@@ -480,8 +518,10 @@ impl Pending {
 struct Region {
     root: Handle,
     members: Vec<Handle>,
-    set: HashSet<Handle>,
 }
+
+/// One Lengauer–Tarjan run: reached nodes in preorder, dominator positions, numbering.
+type Run = (Vec<Handle>, Vec<u32>, Numbers);
 
 /// Mutable state of one update.
 struct Update<'a> {
@@ -619,7 +659,7 @@ impl Update<'_> {
     /// the newly reachable part under `x`, then inserts the arcs leaving it.
     fn reach(&mut self, x: Handle, y: Handle) -> std::result::Result<(), OverBudget> {
         let mut found = vec![y];
-        let mut set = HashSet::from([y]);
+        let mut seen = HashSet::from([y]);
         let mut i = 0;
         while i < found.len() {
             let u = found[i];
@@ -631,28 +671,31 @@ impl Update<'_> {
                 let z = a.node;
                 if self.pending.visible(hidden, u, z)
                     && self.nodes.get(z as usize).is_none()
-                    && set.insert(z)
+                    && seen.insert(z)
                 {
                     found.push(z);
                 }
             }
         }
-        let mut numbers = Numbers::for_run(self.bound, found.len());
+        drop(seen);
+        let mut numbers = Numbers::only(self.bound, &found);
         let mut scanned = 0;
         let pending = &self.pending;
-        let (order, dom) = lengauer_tarjan(
+        let run = lengauer_tarjan(
             self.flow,
             y,
-            |u, v| set.contains(&v) && pending.visible(pending.hides_from(u), u, v),
+            |u, v| pending.visible(pending.hides_from(u), u, v),
             &mut numbers,
             &mut scanned,
+            self.budget.saturating_sub(self.work),
         );
+        self.scan(scanned as usize)?;
+        let (order, dom) = run.ok_or(OverBudget)?;
         debug_assert_eq!(
             order.len(),
             found.len(),
             "every new node is reachable from y"
         );
-        self.scan(scanned as usize)?;
         self.charge(order.len() as u64)?;
         let node = self.child_of(x);
         self.write(y, node);
@@ -670,7 +713,8 @@ impl Update<'_> {
             let hidden = self.pending.hides_from(u);
             for a in out {
                 let z = a.node;
-                if z != self.old.root && !set.contains(&z) && self.pending.visible(hidden, u, z) {
+                if z != self.old.root && !numbers.contains(z) && self.pending.visible(hidden, u, z)
+                {
                     heads.entry(z).or_default().push(u);
                 }
             }
@@ -731,9 +775,9 @@ impl Update<'_> {
             let mut exits = BTreeSet::new();
             for region in &regions {
                 let run = self.recompute(region)?;
-                let reached: HashSet<Handle> = run.0.iter().copied().collect();
+                let numbers = &run.2;
                 for &t in &region.members {
-                    if reached.contains(&t) {
+                    if numbers.reached(t) {
                         continue;
                     }
                     let out = self.flow.out(t);
@@ -742,7 +786,7 @@ impl Update<'_> {
                     for a in out {
                         let w = a.node;
                         if w != old.root
-                            && !region.set.contains(&w)
+                            && !numbers.contains(w)
                             && !hits.contains(&w)
                             && self.pending.visible(hidden, t, w)
                             && tree.get(w as usize).is_some()
@@ -755,8 +799,8 @@ impl Update<'_> {
                 runs.push(run);
             }
             if exits.is_empty() {
-                for (region, (order, dom)) in regions.iter().zip(runs) {
-                    self.apply(region, &order, &dom)?;
+                for (region, run) in regions.iter().zip(runs) {
+                    self.apply(region, &run)?;
                 }
                 return Ok(None);
             }
@@ -789,6 +833,10 @@ impl Update<'_> {
             .collect();
         roots.sort_unstable();
         roots.dedup();
+        // The root's subtree holds every reachable node: no need to enumerate it.
+        if roots[0].1 == old.root && tree.len() > limit {
+            return Ok(None);
+        }
         // Shallower roots first: a later root inside an earlier subtree is covered by it, and no
         // later subtree can contain an earlier root.
         let mut covered = HashSet::new();
@@ -814,56 +862,46 @@ impl Update<'_> {
                         members.push(a.node);
                     }
                 }
+                if total + members.len() > limit {
+                    return Ok(None);
+                }
             }
             total += members.len();
-            if total > limit {
-                return Ok(None);
-            }
-            regions.push(Region {
-                root: s,
-                set: members.iter().copied().collect(),
-                members,
-            });
+            regions.push(Region { root: s, members });
         }
         Ok(Some(regions))
     }
 
-    /// Lengauer–Tarjan on the target version restricted to `region`, from its root.
-    fn recompute(
-        &mut self,
-        region: &Region,
-    ) -> std::result::Result<(Vec<Handle>, Vec<u32>), OverBudget> {
-        let mut numbers = Numbers::for_run(self.bound, region.members.len());
+    /// Lengauer–Tarjan on the target version restricted to `region`, from its root: the reached
+    /// nodes in preorder, their dominators' positions, and the numbering.
+    fn recompute(&mut self, region: &Region) -> std::result::Result<Run, OverBudget> {
+        let mut numbers = Numbers::only(self.bound, &region.members);
         let mut scanned = 0;
         let pending = &self.pending;
-        let set = &region.set;
         let run = lengauer_tarjan(
             self.flow,
             region.root,
-            |u, v| set.contains(&v) && pending.visible(pending.hides_from(u), u, v),
+            |u, v| pending.visible(pending.hides_from(u), u, v),
             &mut numbers,
             &mut scanned,
+            self.budget.saturating_sub(self.work),
         );
         self.scan(scanned as usize)?;
-        Ok(run)
+        let (order, dom) = run.ok_or(OverBudget)?;
+        Ok((order, dom, numbers))
     }
 
     /// Writes the recomputed dominators of `region`: parents first, then the members that
     /// became unreachable.
-    fn apply(
-        &mut self,
-        region: &Region,
-        order: &[Handle],
-        dom: &[u32],
-    ) -> std::result::Result<(), OverBudget> {
+    fn apply(&mut self, region: &Region, run: &Run) -> std::result::Result<(), OverBudget> {
+        let (order, dom, numbers) = run;
         self.charge(region.members.len() as u64)?;
         for (i, &v) in order.iter().enumerate().skip(1) {
             let node = self.child_of(order[dom[i] as usize]);
             self.write(v, node);
         }
-        let reached: HashSet<Handle> = order.iter().copied().collect();
         for &t in &region.members {
-            if !reached.contains(&t) {
+            if !numbers.reached(t) {
                 self.nodes.set(t as usize, Node::vacant(), &mut self.copies);
                 // Removed nodes are gone rather than unreachable.
                 self.stats.lost_nodes += u64::from(self.flow.state.contains(t));
@@ -916,14 +954,16 @@ impl Dominators {
         mut stats: DominatorStats,
     ) -> Self {
         let state = snapshot.state();
-        let mut numbers = Numbers::Dense(vec![0; state.bound]);
+        let mut numbers = Numbers::all(state.bound);
         let (order, dom) = lengauer_tarjan(
             Flow::new(snapshot),
             root,
             |_, _| true,
             &mut numbers,
             &mut stats.scanned_edges,
-        );
+            u64::MAX,
+        )
+        .expect("builds run without a limit");
         // Depths and jump pointers by preorder position: dominators come first.
         let mut depth = vec![0u32; order.len()];
         let mut jump = vec![0usize; order.len()];

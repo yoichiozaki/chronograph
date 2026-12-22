@@ -655,33 +655,62 @@ fn removals_affecting_most_of_the_tree_rebuild_with_a_reason() {
 
 #[test]
 fn updates_over_the_work_budget_rebuild_with_a_reason() {
-    // Shortcuts from the root into a 3,000-node chain: each moves most of the chain, about
-    // 6,000 units of work (a scanned entry and a write per moved node). One stays within the
-    // budget of 2 (bound + 2m), 18,012 for the version with four shortcuts; four do not.
-    let names: Vec<String> = (0..3_000).map(|i| format!("c{i:04}")).collect();
+    // Shortcuts from the root into a 20,000-node chain: each moves the rest of the chain, a
+    // scanned entry and a write per moved node. One that moves 5,000 nodes stays within the
+    // budget of (bound + 2m) / 4 = 15,000; a second one does not.
+    let names: Vec<String> = (0..20_000).map(|i| format!("c{i:05}")).collect();
     let mut g = Graph::directed();
     g.add_nodes(names.iter().map(String::as_str)).unwrap();
     g.add_edges(names.windows(2).map(|w| (w[0].as_str(), w[1].as_str(), 1)))
         .unwrap();
     let base = g.commit("chain");
-    let index = Dominators::build(&base, "c0000").unwrap();
+    let index = Dominators::build(&base, "c00000").unwrap();
     let mut one = base.branch();
-    one.add_edge("c0000", "c0010", 1).unwrap();
+    one.add_edge("c00000", "c15000", 1).unwrap();
     let small = index.at(&one.commit("one")).unwrap();
     assert_eq!(small.mode(), UpdateMode::Incremental, "{:?}", small.stats());
-    assert_eq!(small.stats().moved_nodes, 2_990);
-    let mut four = base.branch();
-    for k in ["c0010", "c0020", "c0030", "c0040"] {
-        four.add_edge("c0000", k, 1).unwrap();
+    assert_eq!(small.stats().moved_nodes, 5_000);
+    let mut two = base.branch();
+    for k in ["c15000", "c15100"] {
+        two.add_edge("c00000", k, 1).unwrap();
     }
-    let big = index.at(&four.commit("four")).unwrap();
+    let big = index.at(&two.commit("two")).unwrap();
     assert_eq!(big.mode(), UpdateMode::Rebuild);
     let reason = big.stats().reason.clone().unwrap();
-    assert!(reason.contains("work budget of 18012"), "{reason}");
-    check_static(big.snapshot(), "c0000", &big, "rebuilt");
+    assert!(reason.contains("work budget of 15000"), "{reason}");
+    check_static(big.snapshot(), "c00000", &big, "rebuilt");
     // The abandoned attempt's work is counted with the rebuild's.
-    let fresh = Dominators::build(big.snapshot(), "c0000").unwrap();
+    let fresh = Dominators::build(big.snapshot(), "c00000").unwrap();
     assert!(big.stats().scanned_edges > fresh.stats().scanned_edges);
+    // An arc into a 3,000-node unreachable chain: the search for the new part fits the budget
+    // of 4,096 (its floor), Lengauer–Tarjan on it does not and stops early.
+    let mut g = Graph::directed();
+    g.add_nodes(names[..100].iter().map(String::as_str))
+        .unwrap();
+    g.add_edges(
+        names[..100]
+            .windows(2)
+            .map(|w| (w[0].as_str(), w[1].as_str(), 1)),
+    )
+    .unwrap();
+    let dead: Vec<String> = (0..3_000).map(|i| format!("d{i:04}")).collect();
+    g.add_nodes(dead.iter().map(String::as_str)).unwrap();
+    g.add_edges(dead.windows(2).map(|w| (w[0].as_str(), w[1].as_str(), 1)))
+        .unwrap();
+    let index = Dominators::build(&g.commit("dead code"), "c00000").unwrap();
+    assert_eq!(index.reachable_count(), 100);
+    g.add_edge("c00099", "d0000", 1).unwrap();
+    let woken = index.at(&g.commit("call")).unwrap();
+    let s = woken.stats();
+    assert_eq!(s.mode, UpdateMode::Rebuild, "{s:?}");
+    assert!(
+        s.reason.as_deref().unwrap().contains("work budget of 4096"),
+        "{s:?}"
+    );
+    // The search scanned 2,999 entries, Lengauer–Tarjan stopped after scanning the chain once
+    // more; the rebuild then scanned all 3,100 reachable nodes' arcs both ways.
+    assert_eq!(s.scanned_edges, 2_999 + 2_999 + 2 * 3_099);
+    assert_eq!(woken.reachable_count(), 3_100);
 }
 
 #[test]
