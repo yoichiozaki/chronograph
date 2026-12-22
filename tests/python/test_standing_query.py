@@ -195,7 +195,7 @@ class StandingQueryTest(unittest.TestCase):
         t = w.commit("")
         conservative = sq.at(t)
         self.assertEqual(conservative.mode, "rebuild")
-        self.assertIn('attribute "pop" of node "a" changed', conservative.stats["reason"])
+        self.assertIn('attribute "pop" of node "a" changed', conservative.stats["reason"] or "")
         dynamic = sq.with_policy("dynamic").at(t)
         self.assertEqual((dynamic.mode, dynamic.policy), ("incremental", "dynamic"))
         self.assertEqual(dynamic.result.rows, (("b", 5), ("c", 9)))
@@ -224,7 +224,7 @@ class StandingQueryTest(unittest.TestCase):
         w.add_edge("a", "b", 1)
         moved = sq.at(w.commit(""))
         self.assertEqual((moved.mode, moved.result.rows), ("rebuild", (("a", "b"),)))
-        self.assertIn("variable-length relationship", moved.stats["reason"])
+        self.assertIn("variable-length relationship", moved.stats["reason"] or "")
 
     def test_errors(self) -> None:
         g = cg.Graph(directed=True)

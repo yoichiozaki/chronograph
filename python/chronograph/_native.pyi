@@ -40,6 +40,7 @@ __all__ = [
     "StrongComponents",
     "Transaction",
     "Triangles",
+    "_StandingQuery",
     "__version__",
     "_exact_arithmetic",
     "_execute",
