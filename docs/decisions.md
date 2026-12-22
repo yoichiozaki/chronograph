@@ -818,6 +818,6 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     - **Costs.** Every intermediate multiset is materialized (`max_solutions` bounds it), so
       `LIMIT` and `ASK` do not stop early except in closures between bound ends. The index of
       edge keys costs a pass over the edges on the first query that reads a predicate alone
-      (0.19 s for 1,060,000 edges). An update with blank nodes or annotations costs about as much
-      as loading the whole dataset (6 s for 1,090,000 triples). The XML, CSV and TSV results
+      (0.18 s for 1,060,000 edges). An update with blank nodes or annotations costs about as much
+      as loading the whole dataset (5.6 s for 1,090,000 triples). The XML, CSV and TSV results
       formats, `SERVICE`, entailment regimes and the SPARQL 1.2 syntax are not supported.
