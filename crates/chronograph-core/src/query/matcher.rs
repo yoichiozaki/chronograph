@@ -2,12 +2,12 @@
 //! over a [`GraphView`] that binds one clause's patterns in a row and hands every complete
 //! binding to a continuation.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use super::eval::{Cx, Scope};
 use super::exec::Row;
 use super::syntax::{Expr, NodePat, RelPat};
-use super::value::{V, equal, err, labels, truth};
+use super::value::{Slots, V, equal, err, labels, truth};
 use super::view::GraphView;
 use crate::attrs::Value;
 use crate::error::Result;
@@ -51,7 +51,7 @@ type Frame = (u32, Vec<(u32, (u32, u32))>, usize);
 pub(crate) struct Matcher<'c, 'a, 'q, G, F> {
     cx: &'c Cx<'a, G>,
     plan: &'c ClausePlan<'q>,
-    slots: &'c HashMap<String, usize>,
+    slots: &'c Slots,
     /// The edges bound so far, those of a variable-length trail being extended included
     /// (relationship uniqueness): `O(1)` to test, add and remove.
     used: HashSet<(u32, u32)>,
@@ -66,7 +66,7 @@ where
     pub(crate) fn new(
         cx: &'c Cx<'a, G>,
         plan: &'c ClausePlan<'q>,
-        slots: &'c HashMap<String, usize>,
+        slots: &'c Slots,
         emit: F,
     ) -> Self {
         Matcher {

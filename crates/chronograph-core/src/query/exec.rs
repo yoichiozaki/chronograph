@@ -22,7 +22,7 @@ use super::syntax::{
     Statement,
 };
 use super::update::WriteOp;
-use super::value::{Key, V, err, truth};
+use super::value::{Key, Slots, V, err, truth};
 use super::view::{GraphView, SnapshotView};
 use crate::attrs::{Attrs, Value};
 use crate::error::Result;
@@ -35,7 +35,7 @@ pub(crate) type Row = Vec<Option<V>>;
 #[derive(Debug, Default)]
 pub(crate) struct Layout {
     pub(crate) names: Vec<String>,
-    pub(crate) slots: HashMap<String, usize>,
+    pub(crate) slots: Slots,
 }
 
 impl Layout {
@@ -266,7 +266,7 @@ fn page_count(
         params,
         program: None,
     };
-    let slots = HashMap::new();
+    let slots = Slots::default();
     match cx.eval(e, &Scope::new(&[], &slots), None)? {
         // No result has more than `usize::MAX` rows, so a larger count (possible where `usize`
         // has 32 bits) means the same as `usize::MAX`.
@@ -659,9 +659,8 @@ impl<'q> Planner<'q, '_> {
         }
         items.extend(p.items.iter().cloned());
         // Results are read by column name (and rows as name-to-value maps), so names are unique.
-        let mut seen: BTreeSet<&str> = BTreeSet::new();
-        for (_, name) in &items {
-            if !seen.insert(name) {
+        for (i, (_, name)) in items.iter().enumerate() {
+            if items[..i].iter().any(|(_, earlier)| earlier == name) {
                 return Err(err(format!(
                     "two {clause} items are named `{name}`; give them different names with AS"
                 )));
@@ -690,10 +689,12 @@ impl<'q> Planner<'q, '_> {
             }
         }
         let projected = aggregating || p.distinct;
-        let after = if aggregating {
-            "aggregation".to_owned()
-        } else {
-            format!("{clause} DISTINCT")
+        let after = || {
+            if aggregating {
+                "aggregation".to_owned()
+            } else {
+                format!("{clause} DISTINCT")
+            }
         };
         let mut order = Vec::with_capacity(p.order.len());
         for (e, desc) in &p.order {
@@ -711,8 +712,9 @@ impl<'q> Planner<'q, '_> {
             let column = |v: &str| columns.iter().any(|c| c == v);
             if let Some(v) = ungrouped(&e, &[], &column, &self.imports) {
                 return Err(err(format!(
-                    "after {after} ORDER BY can only use the returned columns (or expressions \
-                     equal to {clause} items), and `{v}` is not one"
+                    "after {} ORDER BY can only use the returned columns (or expressions \
+                     equal to {clause} items), and `{v}` is not one",
+                    after()
                 )));
             }
             order.push((e, *desc));
@@ -729,8 +731,9 @@ impl<'q> Planner<'q, '_> {
                     let column = |v: &str| columns.iter().any(|c| c == v);
                     if let Some(v) = ungrouped(&e, &[], &column, &self.imports) {
                         return Err(err(format!(
-                            "after {after} WHERE can only use the projected columns (or \
-                             expressions equal to WITH items), and `{v}` is not one"
+                            "after {} WHERE can only use the projected columns (or \
+                             expressions equal to WITH items), and `{v}` is not one",
+                            after()
                         )));
                     }
                     Some(e)
@@ -1141,7 +1144,7 @@ pub(crate) fn run(
     stmt: &Statement,
     params: &BTreeMap<String, Value>,
 ) -> Result<QueryResult> {
-    let program = plan(stmt, params)?;
+    let mut program = plan(stmt, params)?;
     let g = snapshot.frozen();
     let view = SnapshotView {
         state: snapshot.state(),
@@ -1161,7 +1164,7 @@ pub(crate) fn run(
         .map(|values| values.iter().map(|v| cx.to_value(v)).collect())
         .collect();
     Ok(QueryResult {
-        columns: program.columns.clone(),
+        columns: std::mem::take(&mut program.columns),
         rows,
     })
 }

@@ -2,6 +2,7 @@
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
 
 use super::syntax::BinOp;
@@ -24,11 +25,37 @@ pub(crate) enum V {
     Edge(u32, u32),
 }
 
+/// The slots of variables by name. Names are short and few, so they are hashed with FNV-1a
+/// (deterministic, and several times cheaper than the default SipHash on a one-letter name).
+pub(crate) type Slots = std::collections::HashMap<String, usize, BuildHasherDefault<NameHasher>>;
+
+#[derive(Default)]
+pub(crate) struct NameHasher(u64);
+
+impl Hasher for NameHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = if self.0 == 0 {
+            0xcbf2_9ce4_8422_2325
+        } else {
+            self.0
+        };
+        for &b in bytes {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+        self.0 = h;
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
 pub(crate) fn err(message: impl std::fmt::Display) -> Error {
     Error::InvalidArgument(format!("query: {message}"))
 }
 
 impl V {
+    #[inline]
     pub(crate) fn from_value(value: &Value) -> V {
         match value {
             Value::Null => V::Null,
@@ -306,6 +333,7 @@ pub(crate) fn compare(a: &V, b: &V) -> Option<Order> {
     }
 }
 
+#[inline]
 pub(crate) fn truth(v: &V, what: &str) -> Result<Option<bool>> {
     match v {
         V::Bool(b) => Ok(Some(*b)),
@@ -317,6 +345,7 @@ pub(crate) fn truth(v: &V, what: &str) -> Result<Option<bool>> {
     }
 }
 
+#[inline]
 pub(crate) fn bool_or_null(b: Option<bool>) -> V {
     b.map_or(V::Null, V::Bool)
 }

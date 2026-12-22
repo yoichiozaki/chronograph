@@ -595,17 +595,13 @@ impl Parser<'_> {
 
     /// A variable or column name: an identifier that is not a reserved word, or a quoted name.
     fn name(&mut self, what: &str) -> Result<String> {
-        match self.tok().clone() {
-            Tok::Quoted(s) => {
-                self.i += 1;
-                Ok(s)
-            }
-            Tok::Ident(s) if !RESERVED.contains(&s.to_ascii_lowercase().as_str()) => {
-                self.i += 1;
-                Ok(s)
-            }
-            _ => self.error(what),
-        }
+        let name = match self.tok() {
+            Tok::Quoted(s) => s.clone(),
+            Tok::Ident(s) if !RESERVED.iter().any(|r| s.eq_ignore_ascii_case(r)) => s.clone(),
+            _ => return self.error(what),
+        };
+        self.i += 1;
+        Ok(name)
     }
 
     /// A property key, label or type: any identifier (reserved words included) or a quoted name.
@@ -1589,11 +1585,12 @@ impl Parser<'_> {
 }
 
 fn quantifier(name: &str) -> Option<Quantifier> {
-    match name.to_ascii_lowercase().as_str() {
-        "all" => Some(Quantifier::All),
-        "any" => Some(Quantifier::Any),
-        "none" => Some(Quantifier::None),
-        "single" => Some(Quantifier::Single),
-        _ => None,
+    let is = |word: &str| name.eq_ignore_ascii_case(word);
+    match () {
+        () if is("all") => Some(Quantifier::All),
+        () if is("any") => Some(Quantifier::Any),
+        () if is("none") => Some(Quantifier::None),
+        () if is("single") => Some(Quantifier::Single),
+        () => None,
     }
 }

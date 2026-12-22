@@ -7,7 +7,7 @@ use super::analysis::{has_aggregate, is_aggregate};
 use super::exec::{Program, Row};
 use super::syntax::{BinOp, Expr, Quantifier};
 use super::value::{
-    Key, Order, V, arithmetic, attrs_map, bool_or_null, cmp_with, compare, equal, err,
+    Key, Order, Slots, V, arithmetic, attrs_map, bool_or_null, cmp_with, compare, equal, err,
     float_to_int, labels, truth,
 };
 use super::view::GraphView;
@@ -35,13 +35,13 @@ pub(crate) struct Local<'r> {
 #[derive(Clone, Copy)]
 pub(crate) struct Scope<'r> {
     pub(crate) row: &'r [Option<V>],
-    pub(crate) slots: &'r HashMap<String, usize>,
+    pub(crate) slots: &'r Slots,
     pub(crate) aliases: Option<&'r HashMap<String, V>>,
     pub(crate) locals: Option<&'r Local<'r>>,
 }
 
 impl<'r> Scope<'r> {
-    pub(crate) fn new(row: &'r [Option<V>], slots: &'r HashMap<String, usize>) -> Self {
+    pub(crate) fn new(row: &'r [Option<V>], slots: &'r Slots) -> Self {
         Scope {
             row,
             slots,
@@ -52,6 +52,7 @@ impl<'r> Scope<'r> {
 
     /// The value of variable `name`: `Ok(None)` while it is unbound, `Err` if no such variable
     /// is in scope.
+    #[inline]
     pub(crate) fn lookup(&self, name: &str) -> Result<Option<V>> {
         let mut local = self.locals;
         while let Some(l) = local {
@@ -105,105 +106,76 @@ impl<'a, G: GraphView> Cx<'a, G> {
         }
     }
 
+    /// The value of `e` in `scope`; `group` holds the rows of the group when aggregates are
+    /// allowed. The common cheap expressions are handled here, everything else out of line, so
+    /// that the recursion over small expressions stays cheap.
     pub(crate) fn eval(&self, e: &Expr, scope: &Scope<'_>, group: Option<&[&Row]>) -> Result<V> {
+        match e {
+            Expr::Lit(value) => Ok(V::from_value(value)),
+            Expr::Var(name) => {
+                if scope.locals.is_none()
+                    && scope.aliases.is_none()
+                    && let Some(&slot) = scope.slots.get(name.as_str())
+                    && let Some(Some(v)) = scope.row.get(slot)
+                {
+                    return Ok(v.clone());
+                }
+                self.var(name, scope)
+            }
+            Expr::Prop(x, key) => {
+                let base = self.eval(x, scope, group)?;
+                let attrs = match &base {
+                    V::Node(n) => self.view.node_attrs(*n),
+                    V::Edge(u, w) => self.view.edge_attrs(*u, *w),
+                    _ => return self.prop_of_value(base, key),
+                };
+                Ok(attrs
+                    .and_then(|m| m.get(key.as_str()))
+                    .map_or(V::Null, V::from_value))
+            }
+            Expr::Binary(op, a, b) => self.binary(*op, a, b, scope, group),
+            _ => self.eval_other(e, scope, group),
+        }
+    }
+
+    /// A variable that is not a bound slot of the row: a comprehension variable, a column
+    /// alias, an unbound slot (an error) or an unknown name (an error).
+    #[inline(never)]
+    fn var(&self, name: &str, scope: &Scope<'_>) -> Result<V> {
+        match scope.lookup(name)? {
+            Some(v) => Ok(v),
+            None => Err(err(format!("variable `{name}` is used before it is bound"))),
+        }
+    }
+
+    /// `x.key` of a value that is not a node or a relationship.
+    #[inline(never)]
+    fn prop_of_value(&self, base: V, key: &str) -> Result<V> {
+        match base {
+            V::Null => Ok(V::Null),
+            V::Map(map) => Ok(map.get(key).cloned().unwrap_or(V::Null)),
+            other => Err(err(format!(
+                "cannot read property `{key}` of a {}",
+                other.type_name()
+            ))),
+        }
+    }
+
+    /// The expressions that `eval` does not handle itself.
+    #[inline(never)]
+    fn eval_other(&self, e: &Expr, scope: &Scope<'_>, group: Option<&[&Row]>) -> Result<V> {
         let ev = |x: &Expr| self.eval(x, scope, group);
         Ok(match e {
-            Expr::Lit(value) => V::from_value(value),
+            Expr::Lit(_) | Expr::Var(_) | Expr::Prop(..) | Expr::Binary(..) => {
+                return self.eval(e, scope, group);
+            }
             Expr::Null => V::Null,
             Expr::Param(name) => match self.params.get(name) {
                 Some(value) => V::from_value(value),
                 None => return Err(err(format!("missing parameter ${name}"))),
             },
-            Expr::Var(name) => match scope.lookup(name)? {
-                Some(v) => v,
-                None => {
-                    return Err(err(format!("variable `{name}` is used before it is bound")));
-                }
-            },
-            Expr::Prop(x, key) => match ev(x)? {
-                V::Null => V::Null,
-                V::Node(n) => self
-                    .view
-                    .node_attrs(n)
-                    .and_then(|m| m.get(key.as_str()))
-                    .map_or(V::Null, V::from_value),
-                V::Edge(u, w) => self
-                    .view
-                    .edge_attrs(u, w)
-                    .and_then(|m| m.get(key.as_str()))
-                    .map_or(V::Null, V::from_value),
-                V::Map(map) => map.get(key.as_str()).cloned().unwrap_or(V::Null),
-                other => {
-                    return Err(err(format!(
-                        "cannot read property `{key}` of a {}",
-                        other.type_name()
-                    )));
-                }
-            },
-            Expr::Index(x, i) => match (ev(x)?, ev(i)?) {
-                (V::Null, _) | (_, V::Null) => V::Null,
-                (V::List(items), V::Int(k)) => {
-                    let len = items.len() as i64;
-                    let k = if k < 0 { len + k } else { k };
-                    if (0..len).contains(&k) {
-                        items[k as usize].clone()
-                    } else {
-                        V::Null
-                    }
-                }
-                (V::Map(map), V::Str(k)) => map.get(&k).cloned().unwrap_or(V::Null),
-                (V::Node(n), V::Str(k)) => self
-                    .view
-                    .node_attrs(n)
-                    .and_then(|m| m.get(&*k))
-                    .map_or(V::Null, V::from_value),
-                (V::Edge(u, w), V::Str(k)) => self
-                    .view
-                    .edge_attrs(u, w)
-                    .and_then(|m| m.get(&*k))
-                    .map_or(V::Null, V::from_value),
-                (a, b) => {
-                    return Err(err(format!(
-                        "cannot index a {} with a {}",
-                        a.type_name(),
-                        b.type_name()
-                    )));
-                }
-            },
-            Expr::Slice(x, from, to) => {
-                let list = ev(x)?;
-                let bound = |b: &Option<Box<Expr>>| -> Result<Option<V>> {
-                    b.as_ref().map(|b| ev(b)).transpose()
-                };
-                let (from, to) = (bound(from)?, bound(to)?);
-                match (list, from, to) {
-                    (V::Null, ..) | (_, Some(V::Null), _) | (_, _, Some(V::Null)) => V::Null,
-                    (V::List(items), from, to) => {
-                        let len = items.len() as i64;
-                        let at = |b: Option<V>, default: i64| -> Result<i64> {
-                            match b {
-                                None => Ok(default),
-                                Some(V::Int(k)) => {
-                                    Ok(if k < 0 { len + k } else { k }.clamp(0, len))
-                                }
-                                Some(other) => Err(err(format!(
-                                    "a list slice needs integer bounds, got a {}",
-                                    other.type_name()
-                                ))),
-                            }
-                        };
-                        let (a, b) = (at(from, 0)?, at(to, len)?);
-                        if a >= b {
-                            V::List(Vec::new())
-                        } else {
-                            V::List(items[a as usize..b as usize].to_vec())
-                        }
-                    }
-                    (other, ..) => {
-                        return Err(err(format!("cannot slice a {}", other.type_name())));
-                    }
-                }
-            }
+            Expr::Index(x, i) => self.index(ev(x)?, ev(i)?)?,
+            Expr::Slice(x, from, to) => self.slice(x, from, to, scope, group)?,
             Expr::List(items) => V::List(items.iter().map(ev).collect::<Result<_>>()?),
             Expr::Map(items) => V::Map(
                 items
@@ -232,111 +204,8 @@ impl<'a, G: GraphView> Cx<'a, G> {
                     )));
                 }
             },
-            Expr::Binary(op, a, b) => self.binary(*op, a, b, scope, group)?,
-            Expr::Case {
-                operand,
-                whens,
-                default,
-            } => {
-                let subject = operand.as_ref().map(|o| ev(o)).transpose()?;
-                for (when, then) in whens {
-                    let w = ev(when)?;
-                    let hit = match &subject {
-                        Some(s) => equal(s, &w) == Some(true),
-                        None => truth(&w, "WHEN")? == Some(true),
-                    };
-                    if hit {
-                        return ev(then);
-                    }
-                }
-                match default {
-                    Some(d) => ev(d)?,
-                    None => V::Null,
-                }
-            }
-            Expr::ListComp {
-                var,
-                list,
-                filter,
-                map,
-            } => {
-                let items = match ev(list)? {
-                    V::Null => return Ok(V::Null),
-                    V::List(items) => items,
-                    other => {
-                        return Err(err(format!(
-                            "a list comprehension needs a list, got a {}",
-                            other.type_name()
-                        )));
-                    }
-                };
-                let mut out = Vec::with_capacity(items.len());
-                for item in items {
-                    let local = Local {
-                        name: var,
-                        value: item,
-                        outer: scope.locals,
-                    };
-                    let inner = Scope {
-                        locals: Some(&local),
-                        ..*scope
-                    };
-                    if let Some(f) = filter
-                        && truth(&self.eval(f, &inner, group)?, "WHERE")? != Some(true)
-                    {
-                        continue;
-                    }
-                    out.push(match map {
-                        Some(m) => self.eval(m, &inner, group)?,
-                        None => local.value.clone(),
-                    });
-                }
-                V::List(out)
-            }
-            Expr::Quantified {
-                kind,
-                var,
-                list,
-                pred,
-            } => {
-                let items = match ev(list)? {
-                    V::Null => return Ok(V::Null),
-                    V::List(items) => items,
-                    other => {
-                        return Err(err(format!(
-                            "a quantifier needs a list, got a {}",
-                            other.type_name()
-                        )));
-                    }
-                };
-                let (mut trues, mut falses, mut unknown) = (0usize, 0usize, false);
-                for item in items {
-                    let local = Local {
-                        name: var,
-                        value: item,
-                        outer: scope.locals,
-                    };
-                    let inner = Scope {
-                        locals: Some(&local),
-                        ..*scope
-                    };
-                    match truth(&self.eval(pred, &inner, group)?, "WHERE")? {
-                        Some(true) => trues += 1,
-                        Some(false) => falses += 1,
-                        None => unknown = true,
-                    }
-                }
-                bool_or_null(match kind {
-                    Quantifier::Any if trues > 0 => Some(true),
-                    Quantifier::None if trues > 0 => Some(false),
-                    Quantifier::All if falses > 0 => Some(false),
-                    Quantifier::Single if trues > 1 => Some(false),
-                    _ if unknown => None,
-                    Quantifier::Any => Some(false),
-                    Quantifier::None | Quantifier::All => Some(true),
-                    Quantifier::Single => Some(trues == 1),
-                })
-            }
+            Expr::Case { .. } => self.case(e, scope, group)?,
+            Expr::ListComp { .. } | Expr::Quantified { .. } => self.over_list(e, scope, group)?,
             Expr::Exists(k) => V::Bool(super::exec::exists(self, *k, scope)?),
             Expr::Call {
                 name,
@@ -360,6 +229,186 @@ impl<'a, G: GraphView> Cx<'a, G> {
                 self.function(name, values)?
             }
         })
+    }
+
+    /// `x[i]`.
+    #[inline(never)]
+    fn index(&self, x: V, i: V) -> Result<V> {
+        Ok(match (x, i) {
+            (V::Null, _) | (_, V::Null) => V::Null,
+            (V::List(items), V::Int(k)) => {
+                let len = items.len() as i64;
+                let k = if k < 0 { len + k } else { k };
+                if (0..len).contains(&k) {
+                    items[k as usize].clone()
+                } else {
+                    V::Null
+                }
+            }
+            (V::Map(map), V::Str(k)) => map.get(&k).cloned().unwrap_or(V::Null),
+            (V::Node(n), V::Str(k)) => self
+                .view
+                .node_attrs(n)
+                .and_then(|m| m.get(&*k))
+                .map_or(V::Null, V::from_value),
+            (V::Edge(u, w), V::Str(k)) => self
+                .view
+                .edge_attrs(u, w)
+                .and_then(|m| m.get(&*k))
+                .map_or(V::Null, V::from_value),
+            (a, b) => {
+                return Err(err(format!(
+                    "cannot index a {} with a {}",
+                    a.type_name(),
+                    b.type_name()
+                )));
+            }
+        })
+    }
+
+    /// `x[from..to]`.
+    #[inline(never)]
+    fn slice(
+        &self,
+        x: &Expr,
+        from: &Option<Box<Expr>>,
+        to: &Option<Box<Expr>>,
+        scope: &Scope<'_>,
+        group: Option<&[&Row]>,
+    ) -> Result<V> {
+        let ev = |x: &Expr| self.eval(x, scope, group);
+        let list = ev(x)?;
+        let bound =
+            |b: &Option<Box<Expr>>| -> Result<Option<V>> { b.as_ref().map(|b| ev(b)).transpose() };
+        let (from, to) = (bound(from)?, bound(to)?);
+        Ok(match (list, from, to) {
+            (V::Null, ..) | (_, Some(V::Null), _) | (_, _, Some(V::Null)) => V::Null,
+            (V::List(items), from, to) => {
+                let len = items.len() as i64;
+                let at = |b: Option<V>, default: i64| -> Result<i64> {
+                    match b {
+                        None => Ok(default),
+                        Some(V::Int(k)) => Ok(if k < 0 { len + k } else { k }.clamp(0, len)),
+                        Some(other) => Err(err(format!(
+                            "a list slice needs integer bounds, got a {}",
+                            other.type_name()
+                        ))),
+                    }
+                };
+                let (a, b) = (at(from, 0)?, at(to, len)?);
+                if a >= b {
+                    V::List(Vec::new())
+                } else {
+                    V::List(items[a as usize..b as usize].to_vec())
+                }
+            }
+            (other, ..) => {
+                return Err(err(format!("cannot slice a {}", other.type_name())));
+            }
+        })
+    }
+
+    /// `CASE` (`e` is one).
+    #[inline(never)]
+    fn case(&self, e: &Expr, scope: &Scope<'_>, group: Option<&[&Row]>) -> Result<V> {
+        let Expr::Case {
+            operand,
+            whens,
+            default,
+        } = e
+        else {
+            unreachable!("called for CASE")
+        };
+        let ev = |x: &Expr| self.eval(x, scope, group);
+        let subject = operand.as_ref().map(|o| ev(o)).transpose()?;
+        for (when, then) in whens {
+            let w = ev(when)?;
+            let hit = match &subject {
+                Some(s) => equal(s, &w) == Some(true),
+                None => truth(&w, "WHEN")? == Some(true),
+            };
+            if hit {
+                return ev(then);
+            }
+        }
+        match default {
+            Some(d) => ev(d),
+            None => Ok(V::Null),
+        }
+    }
+
+    /// A list comprehension or a quantifier (`e` is one).
+    #[inline(never)]
+    fn over_list(&self, e: &Expr, scope: &Scope<'_>, group: Option<&[&Row]>) -> Result<V> {
+        let (var, list, what) = match e {
+            Expr::ListComp { var, list, .. } => (var, list, "a list comprehension"),
+            Expr::Quantified { var, list, .. } => (var, list, "a quantifier"),
+            _ => unreachable!("called for list comprehensions and quantifiers"),
+        };
+        let items = match self.eval(list, scope, group)? {
+            V::Null => return Ok(V::Null),
+            V::List(items) => items,
+            other => {
+                return Err(err(format!(
+                    "{what} needs a list, got a {}",
+                    other.type_name()
+                )));
+            }
+        };
+        let with = |item: V, f: &mut dyn FnMut(&Local<'_>, &Scope<'_>) -> Result<()>| {
+            let local = Local {
+                name: var,
+                value: item,
+                outer: scope.locals,
+            };
+            let inner = Scope {
+                locals: Some(&local),
+                ..*scope
+            };
+            f(&local, &inner)
+        };
+        if let Expr::ListComp { filter, map, .. } = e {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                with(item, &mut |local, inner| {
+                    if let Some(f) = filter
+                        && truth(&self.eval(f, inner, group)?, "WHERE")? != Some(true)
+                    {
+                        return Ok(());
+                    }
+                    out.push(match map {
+                        Some(m) => self.eval(m, inner, group)?,
+                        None => local.value.clone(),
+                    });
+                    Ok(())
+                })?;
+            }
+            return Ok(V::List(out));
+        }
+        let Expr::Quantified { kind, pred, .. } = e else {
+            unreachable!("matched above")
+        };
+        let (mut trues, mut falses, mut unknown) = (0usize, 0usize, false);
+        for item in items {
+            with(item, &mut |_, inner| {
+                match truth(&self.eval(pred, inner, group)?, "WHERE")? {
+                    Some(true) => trues += 1,
+                    Some(false) => falses += 1,
+                    None => unknown = true,
+                }
+                Ok(())
+            })?;
+        }
+        Ok(bool_or_null(match kind {
+            Quantifier::Any if trues > 0 => Some(true),
+            Quantifier::None if trues > 0 => Some(false),
+            Quantifier::All if falses > 0 => Some(false),
+            Quantifier::Single if trues > 1 => Some(false),
+            _ if unknown => None,
+            Quantifier::Any => Some(false),
+            Quantifier::None | Quantifier::All => Some(true),
+            Quantifier::Single => Some(trues == 1),
+        }))
     }
 
     fn binary(

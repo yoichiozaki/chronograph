@@ -95,10 +95,12 @@ impl GraphView for SnapshotView<'_> {
     where
         Self: 'b;
 
+    #[inline]
     fn nodes(&self) -> Range<u32> {
         0..self.g.n() as u32
     }
 
+    #[inline]
     fn edge_count(&self) -> usize {
         self.g.edges
     }
@@ -107,36 +109,43 @@ impl GraphView for SnapshotView<'_> {
         frozen_neighbors(self.g, v, dir)
     }
 
+    #[inline]
     fn node_attrs(&self, v: u32) -> Option<&Attrs> {
         self.state
             .node_attr_map(self.g.handles[v as usize])
             .map(|a| &**a)
     }
 
+    #[inline]
     fn edge_attrs(&self, tail: u32, head: u32) -> Option<&Attrs> {
         self.state
             .edge_attr_map(self.handle_key(tail, head))
             .map(|a| &**a)
     }
 
+    #[inline]
     fn weight(&self, tail: u32, head: u32) -> u64 {
         self.g
             .weight(tail as usize, head as usize)
             .expect("a bound edge exists")
     }
 
+    #[inline]
     fn id(&self, v: u32) -> &Arc<str> {
         &self.g.ids[v as usize]
     }
 
+    #[inline]
     fn out_degree(&self, v: u32) -> usize {
         self.g.out(v as usize).len()
     }
 
+    #[inline]
     fn in_degree(&self, v: u32) -> usize {
         self.g.inc(v as usize).len()
     }
 
+    #[inline]
     fn degree(&self, v: u32) -> usize {
         let v = v as usize;
         if self.g.directed {
@@ -146,6 +155,7 @@ impl GraphView for SnapshotView<'_> {
         }
     }
 
+    #[inline]
     fn node_order(&self, a: u32, b: u32) -> Ordering {
         a.cmp(&b)
     }

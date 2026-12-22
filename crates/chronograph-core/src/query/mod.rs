@@ -40,8 +40,9 @@
 //!   and `WHERE` keeps only rows where the condition is `true`. Numbers compare by their exact
 //!   values (`1 = 1.0`, even beyond `2^53`). `CASE` (simple and searched), list comprehensions
 //!   `[x IN list WHERE p | e]`, the quantifiers `all`, `any`, `none` and `single`, and pattern
-//!   predicates: `(a)-->(b)` in an expression, `exists((a)-->(b))`, and `EXISTS { MATCH ... }`
-//!   subqueries, true when the pattern (or query) has a result for the row.
+//!   predicates, true when the pattern (or query) has a result for the row: `(a)-->(b)` in
+//!   `WHERE` and `exists((a)-->(b))` anywhere (both over bound variables only), and
+//!   `EXISTS { MATCH ... }` subqueries.
 //! * **Functions.** `id`, `weight`, `startNode`, `endNode`, `type`, `labels`, `properties`, `keys`,
 //!   `degree`, `in_degree`, `out_degree`, `size`, `length`, `head`, `last`, `tail`, `reverse`,
 //!   `range`, `coalesce`, `abs`, `sign`, `ceil`, `floor`, `round`, `sqrt`, `exp`, `log`,
@@ -253,7 +254,7 @@ pub fn execute(
     params: &BTreeMap<String, Value>,
 ) -> Result<ExecuteResult> {
     let parsed = syntax::parse(text, false)?;
-    let program = exec::plan(&parsed, params)?;
+    let mut program = exec::plan(&parsed, params)?;
     if graph.is_multigraph() && program.parts.iter().any(update::merges_relationships) {
         return Err(Error::RequiresSimpleGraph);
     }
@@ -272,7 +273,7 @@ pub fn execute(
     };
     store.apply(graph)?;
     Ok(ExecuteResult {
-        columns: program.columns.clone(),
+        columns: std::mem::take(&mut program.columns),
         rows,
         counters: store.counters,
     })
