@@ -373,7 +373,7 @@ fn build_base(a: &Args, s: &Setup) -> (Base, Value) {
                 Kind::Conn => (Vec::new(), conv.components().0),
             };
             let first = ns(t);
-            let setup = json!({"ingest_ns": ingest, "first_index_ns": first, "base_live_bytes": memory::live() - live0});
+            let setup = json!({"ingest_ns": ingest, "first_index_ns": first, "base_live_bytes": memory::live().saturating_sub(live0)});
             (Base::A { conv, dist, labels }, setup)
         }
         _ => {
@@ -422,7 +422,7 @@ fn build_base(a: &Args, s: &Setup) -> (Base, Value) {
                 "ingest_ns": nodes_ns + edges_ns + commit_ns,
                 "ingest_nodes_ns": nodes_ns, "ingest_edges_ns": edges_ns, "ingest_commit_ns": commit_ns,
                 "first_index_ns": first,
-                "base_live_bytes": memory::live() - live0,
+                "base_live_bytes": memory::live().saturating_sub(live0),
             });
             (Base::Lib { snap, paths, comps }, setup)
         }

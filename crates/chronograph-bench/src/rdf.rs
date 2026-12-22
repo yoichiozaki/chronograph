@@ -200,6 +200,7 @@ mod tests {
 
     #[test]
     fn the_generated_dataset_round_trips_in_both_formats() {
+        let _serial = crate::serial();
         let data = dataset(200);
         assert_eq!(data.len(), 200 * 5 + 20 * 3 + 10 * 3);
         let (doc, _) = main(vec![
