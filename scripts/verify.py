@@ -1000,8 +1000,9 @@ def python_tests(r: Runner, py: Path, cwd: Path, label: str, *, numpy: bool = Fa
     if numpy:
         env["CHRONOGRAPH_REQUIRE_NUMPY"] = "1"
         env["CHRONOGRAPH_REQUIRE_SCIPY"] = "1"
+    required = ", NumPy, SciPy required" if numpy else ""
     r.run(
-        f"{label}Python test suite (installed wheel, -I, unittest discover{', NumPy, SciPy required' if numpy else ''})",
+        f"{label}Python test suite (installed wheel, -I, unittest discover{required})",
         [py, "-I", "-m", "unittest", "discover", "-v", "-s", PY_TESTS, "-t", PY_TESTS],
         cwd=cwd,
         env=env,

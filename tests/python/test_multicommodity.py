@@ -1,6 +1,6 @@
 """Exact multicommodity flows: one commodity against the maximum-flow functions, random
 instances against the arc formulation solved by SciPy's HiGHS when it is installed (and always
-by the exact LP), and every certificate re-checked here with an own Bellman–Ford on Fractions.
+by the exact LP), and every certificate re-checked here with an own Bellman-Ford on Fractions.
 """
 
 from __future__ import annotations
@@ -10,6 +10,7 @@ import os
 import random
 import unittest
 from fractions import Fraction
+from typing import Literal
 
 import chronograph as cg
 from chronograph import algorithms as alg
@@ -115,7 +116,7 @@ def arc_program(s: cg.Snapshot, commodities: list[Commodity], objective: str) ->
     nodes = s.nodes()
     c: list[Fraction] = []
     bounds: list[tuple[Fraction | None, Fraction | None]] = []
-    rows: list[tuple[dict[int, Fraction], str, Fraction]] = []
+    rows: list[tuple[dict[int, Fraction], Literal["<=", "==", ">="], Fraction]] = []
     load: list[dict[int, Fraction]] = [{} for _ in caps]
 
     def var(cost: Fraction, upper: Fraction | None = None) -> int:
@@ -148,7 +149,7 @@ def arc_program(s: cg.Snapshot, commodities: list[Commodity], objective: str) ->
             rows.append(({total: Fraction(1), lam: -d}, ">=", Fraction(0)))
         elif objective == "min_cost":
             rows.append(({total: Fraction(1)}, "==", d))
-    rows += [(row, "<=", Fraction(cap)) for row, cap in zip(load, caps, strict=True)]
+    rows.extend((row, "<=", Fraction(cap)) for row, cap in zip(load, caps, strict=True))
     res = alg.linear_program(c, rows, bounds=bounds, maximize=objective != "min_cost")
     return res.objective if res.status == "optimal" else None
 
@@ -246,7 +247,9 @@ class MulticommodityFlows(unittest.TestCase):
                             row[i * (na + 1) + j] = 1.0
                 a_ub.append(row)
                 b_ub.append(float(cap))
-            highs = linprog(c, A_ub=a_ub or None, b_ub=b_ub or None, A_eq=a_eq, b_eq=b_eq, bounds=bounds, method="highs")
+            highs = linprog(
+                c, A_ub=a_ub or None, b_ub=b_ub or None, A_eq=a_eq, b_eq=b_eq, bounds=bounds, method="highs"
+            )
             if highs.status == 2:
                 self.assertEqual(res.status, "infeasible")
             elif highs.status == 0:
@@ -292,7 +295,7 @@ class MulticommodityFlows(unittest.TestCase):
         with self.assertRaises(cg.InvalidValueError):
             alg.multicommodity_flow(s, [("a", "b", 1)], objective="fastest")  # type: ignore[arg-type]
         with self.assertRaises(TypeError):
-            alg.multicommodity_flow(s, "ab")
+            alg.multicommodity_flow(s, "ab")  # type: ignore[arg-type]
         with self.assertRaises(TypeError):
             alg.multicommodity_flow(s, [("a",)])  # type: ignore[list-item]
         with self.assertRaises(TypeError):

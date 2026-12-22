@@ -14,7 +14,7 @@ import random
 import unittest
 from collections.abc import Sequence
 from fractions import Fraction
-from typing import Any
+from typing import Any, Literal
 
 import chronograph as cg
 from chronograph import _native
@@ -23,7 +23,8 @@ from chronograph import algorithms as alg
 HAVE_SCIPY = importlib.util.find_spec("scipy") is not None
 REQUIRE_SCIPY = os.environ.get("CHRONOGRAPH_REQUIRE_SCIPY") == "1"
 
-Row = tuple[dict[int, Fraction], str, Fraction]
+Relation = Literal["<=", "==", ">="]
+Row = tuple[dict[int, Fraction], Relation, Fraction]
 Bound = tuple[Fraction | None, Fraction | None]
 
 
@@ -100,7 +101,9 @@ class ExactArithmetic(unittest.TestCase):
         self.assertEqual(exact("divmod", big, 3**9999)[1], big % 3**9999)
 
 
-def solve_vertices(c: Sequence[Fraction], rows: list[Row], bounds: list[Bound], maximize: bool) -> tuple[str, Fraction | None]:
+def solve_vertices(
+    c: Sequence[Fraction], rows: list[Row], bounds: list[Bound], maximize: bool
+) -> tuple[str, Fraction | None]:
     """Brute force on a region with vertices: the best objective over its vertices, and whether
     the program is bounded (judged against the same region boxed far beyond every vertex)."""
     n = len(c)
@@ -168,9 +171,7 @@ def check_certificate(
         return sum((a * x[j] for j, a in coef.items()), Fraction(0))
 
     def feasible(x: Sequence[Fraction]) -> bool:
-        within = all(
-            (lo is None or x[j] >= lo) and (hi is None or x[j] <= hi) for j, (lo, hi) in enumerate(bounds)
-        )
+        within = all((lo is None or x[j] >= lo) and (hi is None or x[j] <= hi) for j, (lo, hi) in enumerate(bounds))
         return within and all(
             {"<=": activity(coef, x) <= rhs, ">=": activity(coef, x) >= rhs, "==": activity(coef, x) == rhs}[rel]
             for coef, rel, rhs in rows
@@ -234,9 +235,10 @@ def random_program(rng: random.Random, n: int, m: int) -> tuple[list[Fraction], 
         else:
             bounds.append((Fraction(0), None))
     rows: list[Row] = []
+    relations: list[Relation] = ["<=", "<=", ">=", "=="]
     for _ in range(m):
         coef = {j: Fraction(rng.randint(-4, 4)) for j in range(n) if rng.random() < 0.75}
-        rows.append(({j: a for j, a in coef.items() if a}, rng.choice(["<=", "<=", ">=", "=="]), Fraction(rng.randint(-6, 8))))
+        rows.append(({j: a for j, a in coef.items() if a}, rng.choice(relations), Fraction(rng.randint(-6, 8))))
     return c, rows, bounds, rng.random() < 0.5
 
 
@@ -250,7 +252,9 @@ class LinearPrograms(unittest.TestCase):
         self.assertEqual(res.reduced_costs, [Fraction(1), Fraction(0)])
         self.assertTrue(all(isinstance(v, Fraction) for v in [*res.x, *res.duals]))
         self.assertIn("optimal", repr(res))
-        self.assertEqual(set(res.stats), {"float_pivots", "exact_pivots", "bland_pivots", "factorizations", "basis_repairs"})
+        self.assertEqual(
+            set(res.stats), {"float_pivots", "exact_pivots", "bland_pivots", "factorizations", "basis_repairs"}
+        )
 
     def test_beale_terminates_and_certificates_hold(self) -> None:
         c = [Fraction(-3, 4), Fraction(150), Fraction(-1, 50), Fraction(6)]
@@ -341,8 +345,10 @@ class LinearPrograms(unittest.TestCase):
         cost = [[rng.randint(1, 40) for _ in demand] for _ in supply]
         idx = {(i, j): i * len(demand) + j for i in range(len(supply)) for j in range(len(demand))}
         c = [cost[i][j] for (i, j) in idx]
-        rows = [({idx[i, j]: 1 for j in range(len(demand))}, "<=", s) for i, s in enumerate(supply)]
-        rows += [({idx[i, j]: 1 for i in range(len(supply))}, ">=", d) for j, d in enumerate(demand)]
+        rows: list[tuple[dict[int, int], Relation, int]] = [
+            ({idx[i, j]: 1 for j in range(len(demand))}, "<=", s) for i, s in enumerate(supply)
+        ]
+        rows.extend(({idx[i, j]: 1 for i in range(len(supply))}, ">=", d) for j, d in enumerate(demand))
         res = alg.linear_program(c, rows)
         self.assertEqual(res.status, "optimal")
         assert res.objective is not None
@@ -354,7 +360,7 @@ class LinearPrograms(unittest.TestCase):
 
     def test_inputs_are_validated(self) -> None:
         with self.assertRaises(cg.InvalidValueError):
-            alg.linear_program([1], [([1], "<", 1)])
+            alg.linear_program([1], [([1], "<", 1)])  # type: ignore[list-item]
         with self.assertRaises(cg.InvalidValueError):
             alg.linear_program([1, 2], [([1], "<=", 1)])  # one coefficient for two variables
         with self.assertRaises(cg.InvalidValueError):
@@ -368,13 +374,13 @@ class LinearPrograms(unittest.TestCase):
         with self.assertRaises(TypeError):
             alg.linear_program([True])
         with self.assertRaises(TypeError):
-            alg.linear_program("12")
+            alg.linear_program("12")  # type: ignore[arg-type]
         with self.assertRaises(TypeError):
-            alg.linear_program([1], [([1], 1, 1)])
+            alg.linear_program([1], [([1], 1, 1)])  # type: ignore[list-item]
         with self.assertRaises(TypeError):
-            alg.linear_program([1], [([1], "<=")])
+            alg.linear_program([1], [([1], "<=")])  # type: ignore[list-item]
         with self.assertRaises(TypeError):
-            alg.linear_program([1], [({"a": 1}, "<=", 1)])
+            alg.linear_program([1], [({"a": 1}, "<=", 1)])  # type: ignore[dict-item]
         # Floats are taken exactly, a single pair bounds every variable.
         res = alg.linear_program([1, 1], [([1, 1], ">=", 0.1)], bounds=(0, None))
         self.assertEqual(res.objective, Fraction(0.1))
