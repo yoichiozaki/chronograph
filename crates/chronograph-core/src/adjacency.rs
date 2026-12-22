@@ -525,8 +525,8 @@ pub(crate) struct NeighborIter<'a> {
 }
 
 impl<'a> NeighborIter<'a> {
-    /// The first entry of the next block, once the current one is exhausted (rare: blocks hold
-    /// at least 16 entries, and a flat bucket has no next block).
+    /// The first entry of the next block, once the current one is exhausted and another block
+    /// follows (rare: blocks hold at least 16 entries).
     #[cold]
     fn next_block(&mut self) -> Option<&'a Adj> {
         loop {
@@ -545,6 +545,8 @@ impl<'a> Iterator for NeighborIter<'a> {
     fn next(&mut self) -> Option<&'a Adj> {
         match self.current.next() {
             Some(a) => Some(a),
+            // The end of a flat bucket, without a call.
+            None if self.rest.as_slice().is_empty() => None,
             None => self.next_block(),
         }
     }
