@@ -46,7 +46,7 @@
 //!   or meets a non-integer value, and a `min` or `max` with an undefined value, have no value.
 //! * **Safety.** Every variable of a head, a negated atom, a test, a comparison or an
 //!   aggregate's group must be bound by a positive atom, an assignment or an aggregate. Syntax,
-//!   safety, arity and stratification errors are [`Error::QuerySyntax`](crate::Error::QuerySyntax)
+//!   safety, arity and stratification errors are [`Error::QuerySyntax`]
 //!   with the byte offset of the problem.
 //!
 //! # Snapshot relations

@@ -67,7 +67,7 @@
 //!
 //! [`query`] is read-only: `CREATE`, `MERGE`, `SET`, `REMOVE`, `DELETE` and `FOREACH` are syntax
 //! errors that point to [`execute`]. Syntax errors are
-//! [`Error::QuerySyntax`](crate::Error::QuerySyntax) with the byte offset of the problem; errors
+//! [`Error::QuerySyntax`] with the byte offset of the problem; errors
 //! while running (an unknown variable or function, a missing parameter, two columns with the
 //! same name, a type error, an integer overflow) are `InvalidArgument`.
 //!
