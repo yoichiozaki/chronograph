@@ -228,9 +228,11 @@ acyclic, including with zero-cost cycles.
 `scanned_edges`, `L` the `changed_labels`, `Q` the heap size and `h` the label-trie height
 (each changed label path-copies at most `h + 1` trie nodes; `copied_blocks` counts the copies).
 Insertions entirely inside an unreachable region cost `O(c log c)` and scan nothing (asserted on a
-12,000-node graph). The worst case is a change that improves most of the graph: then the update
-does the work of a full Dijkstra **plus** persistence overhead and can be slower than a fresh build
-(see the adverse cases in [performance](performance.md)).
+12,000-node graph). The worst case is a change that improves most of the graph: the update then
+does the work of a full Dijkstra, though only for the vertices that improve. Past a bounded
+number of label writes it continues on a dense array in the fresh build's own loop (see
+[dense working labels](#dense-working-labels)), so its persistence overhead is that bounded
+prefix plus two `O(bound)` conversions.
 
 **Conservative policy.** Removing a node or an edge or raising a weight on any commit of the path
 triggers a full rebuild on the target (mode `rebuild`, with a reason). This is deliberately
@@ -273,13 +275,28 @@ Bellman-Ford and check witnesses and determinism.
 
 ### Dense working labels
 
-Path copying makes each label write cost `O(h)` trie nodes. When an update has touched
-`max(4096, bound / 16)` labels it converts its working labels to a dense array once (`O(bound)`)
-and continues there; at the end the array is converted back with `from_dense_sharing`, which
-**reuses every leaf and branch of the previous trie whose labels did not change** (pointer
-equality is preserved, so `copied_blocks` and `Paths.diff` still see the sharing). Both
-representations produce identical labels (tests force each one); `stats["densified"]` reports the
-switch.
+Path copying makes each label write cost `O(h)` trie nodes, and an update may write a label several
+times before it is final (each strict improvement is a write). After `max(256, bound / 16)` label
+writes, repeated writes included, an update converts its working labels to a dense array once
+(`O(bound)`) and hands the array and its priority queue to the loop of a fresh build
+(`algo::settle`), which pops, skips stale entries and relaxes exactly as the incremental loop does,
+so the labels and witnesses do not depend on when the switch happens. The update stays
+incremental: it starts from the previous labels as upper bounds and settles only the vertices
+that improve or were invalidated. At the end the array is compared with the previous index's labels
+and converted back with `from_dense_sharing`, which **reuses every leaf and branch of the previous
+trie whose labels did not change**, including invalidated labels restored to their old values
+(pointer equality is preserved, so `copied_blocks` and `Paths.diff` still see the sharing); that
+comparison also counts `changed_labels`: the labels that differ, plus the invalidated labels
+restored unchanged (every other written label strictly improved).
+
+Both representations, and switches after any number of writes, produce identical labels and
+counters (tests force each one and compare with Bellman-Ford); `stats["densified"]` reports the
+switch. Invalidations of the dynamic policy count as writes, and an affected region at least as
+large as the threshold converts before it is invalidated. The threshold is a ski-rental choice: a
+path-copied write costs more than a dense one, the conversion costs one pass over `bound` handles
+each way, and counting writes rather than distinct labels bounds what an update spends before it
+converts however often it rewrites a label. Updates below the threshold (local edits and
+mid-sized improvements) never pay for a conversion.
 
 **Distance diff.** `Paths.diff` walks both label tries and skips subtrees shared by pointer, so its
 cost is proportional to the unshared label-trie nodes (32 labels each) plus sorting the output; for
