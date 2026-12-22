@@ -77,7 +77,10 @@ independent oracle (0 mismatches).
    retained versions it takes to make up that premium, and that point was not measured. With one
    live branch at a time (stream family, directed `ring`), A stayed below C: its live heap peaked at
    35.2 MiB during the first cohort, less than the 35.6 MiB C held after setup before any branch
-   (both counts include the same 20.6 MiB of generated input).
+   (both counts include the same 20.6 MiB of generated input). These runs predate the storage
+   layout of [decision 63](decisions.md) (node-trie leaves of 8 entries, long buckets in shared
+   blocks), which cuts the graph storage a retained branch adds, measured on its own with
+   [`chronograph-bench storage`](#methodology); the figures above have not been measured again.
 5. **Ingestion and the whole workflow.** Bulk ingestion into the persistent structure is 1.8–2.0×
    faster than in 0.1 (directed ring: 93.7 → 46.9 ms) but still 8–12× slower than building adjacency
    arrays for directed graphs (42–59 ms vs 5.0–5.4 ms) and 3.9–4.4× for undirected graphs.
@@ -207,6 +210,17 @@ ranges show them.
   the last one (150 of 360 standard and 42 of 360 smoke documents report a value below one of
   their cohort peaks). It is not quoted on this page; reports now refuse new raw data whose process
   peak is below a phase peak.
+- **Graph storage per retained branch** (`chronograph-bench storage`, no index): every branch of a
+  cohort stays alive, and the bytes each one adds are split by `Snapshot::storage_footprint` into
+  node-trie branches and leaves, adjacency buckets (arrays, block lists and blocks), attribute
+  storage and history (version metadata and change sets). The counting allocator's bytes per
+  retained branch are reported beside the footprint, and the difference (`other_bytes`, the
+  snapshot objects: 184 bytes per branch on every workload) shows any allocation the footprint
+  misses. Per scenario the record holds the copy-on-write counters (trie nodes copied, buckets
+  rebuilt, entries written), so per-edit costs can be read too; `--edits` sets the branch size
+  (30 and 100 edits on the standard graphs for [decision 63](decisions.md)). These are requested
+  byte counts, not timings: they repeat exactly from run to run, so builds can be compared on a
+  busy host, and the base version's live bytes after ingestion are reported as well.
 - **Resource limits**: before measuring, `scripts/bench.py` pilots every kind × workload × method
   with 3 retained siblings of every cohort and estimates each process's peak for the requested
   number of siblings (the profile's count, or `--scenarios`) with a 25% margin. The retain family
@@ -1509,6 +1523,9 @@ python scripts/bench_python.py --driver --profile standard --methods B,C,D --rep
 python scripts/bench_python.py --driver --profile standard --methods B,C --reps 5 --policy dynamic
 # Stretch profile, reduced as reported above:
 python scripts/bench.py --profile target --workloads ring --kinds sssp --scenarios 10 --reps 3 --warmup 1
+# Graph storage each retained branch adds, by allocation (no index; exact byte counts):
+cargo build --release --locked --manifest-path crates/chronograph-bench/Cargo.toml --target-dir target
+target/release/chronograph-bench storage --profile standard --workload hub --kind sssp --edits 30 --out hub-30.json
 # Analytics indexes (0.3): fresh build vs incremental at(), every result verified:
 python scripts/bench_indexes.py --profile standard
 python scripts/bench_indexes.py --profile standard --indexes flow --run-id my-flow

@@ -113,7 +113,7 @@ node tests/wasm/smoke.mjs   # or: node tests/wasm/smoke.mjs path/to/chronograph_
 
 | Layer | Location | What it proves |
 |---|---|---|
-| Internal unit tests | `crates/chronograph-core/src/{pvec,symbols,graph,sha256,cores,tests}.rs` | trie path copying, dense conversion with sharing, interning, radix-sort duplicate detection, sibling isolation, O(1) branching, drop of long histories, atomic failed edits and batches, dense-vs-sparse label equivalence, every error's class and message, SHA-256 against the FIPS 180-4 vectors, k-order relabeling and label exhaustion; after every step of random histories under both policies: the SCC label/interval invariants, the whole k-order (levels, links, labels, every `deg⁺`) and flow capacity, conservation and maximality, each against a fresh build |
+| Internal unit tests | `crates/chronograph-core/src/{pvec,adjacency,symbols,graph,sha256,cores,tests}.rs` | trie path copying and dense conversion with sharing for every leaf width against a dense model; every adjacency operation against a sorted model across the flat limit and block boundaries, with exact counts of shared and rewritten blocks; hub-heavy version trees against a map model, one block copied per hub edit; storage footprints equal to the allocations an edit made; content digests, canonical bytes, commit IDs and index results equal to fingerprints from the previous storage layout; interning, radix-sort duplicate detection, sibling isolation, O(1) branching, drop of long histories, atomic failed edits and batches, dense-vs-sparse label equivalence, every error's class and message, SHA-256 against the FIPS 180-4 vectors, k-order relabeling and label exhaustion; after every step of random histories under both policies: the SCC label/interval invariants, the whole k-order (levels, links, labels, every `deg⁺`) and flow capacity, conservation and maximality, each against a fresh build |
 | Static algorithms | `tests/static_algorithms.rs` | BFS/DFS/Dijkstra vs Bellman-Ford and reference traversals on plain maps; tie policy; Unicode; insertion-order independence; 100,000-node chain |
 | Structure | `tests/structure.rs` | SCCs vs mutual reachability, smallest topological orders or real cycles, spanning forests vs Prim's total weight and uniqueness; SCCs of a 300,000-node graph without recursion |
 | Diffs and lineage | `tests/diffs.rs`, `tests/lineage.rs` | sibling/ancestor/reverse diffs, net-zero edits, target reconstruction from diffs, distance diffs, history, ancestry, common ancestors |
@@ -140,7 +140,7 @@ node tests/wasm/smoke.mjs   # or: node tests/wasm/smoke.mjs path/to/chronograph_
 | GPU kernels | `crates/chronograph-gpu/tests/gpu.rs` | breadth-first levels, shortest paths and components equal to the CPU functions, PageRank within 1e-5 (L1) of the CPU, on random directed and undirected graphs with isolated nodes, self-loops, zero weights and several components (1 to 20,000 nodes), at the default grid width and on two-dimensional grids; unknown nodes, invalid arguments, the 32-bit distance bound and empty graphs; run on the local GPU (Vulkan and DirectX 12) and on Mesa lavapipe in CI |
 | Threads | `tests/threads.rs` | concurrent branches and queries, `Send + Sync` |
 | Properties | `tests/properties.rs` | proptest version trees vs model oracles (see below); quick subset in every run, 1,000 + 1,000 histories in `full` |
-| Controls | `tests/controls.rs`, `tests/remote.rs`, `crates/chronograph-wasm/src/tests.rs` + `scripts/mutation_controls.py` | 39 deliberate mutants, each caught by a named test |
+| Controls | `tests/controls.rs`, `tests/remote.rs`, `crates/chronograph-core/src/{adjacency,tests}.rs`, `crates/chronograph-wasm/src/tests.rs` + `scripts/mutation_controls.py` | 41 deliberate mutants, each caught by a named test |
 | Stress | `tests/stress.rs` | 1,000,000-commit drop and 100,000-vertex chain traversals on 256 KiB stacks in child processes |
 | External algorithm | `crates/chronograph-ext-example/tests` | public extension API on branches and deletions against fresh builds and an independent count; retained empty, reweight-only, one-edge and node-removal siblings of a 20,000-node base share or copy only the degree histogram; failing user algorithm |
 | Algorithm library | `tests/python/test_alg_*.py`, `crates/chronograph-core/src/algorithms/hashing.rs` (BLAKE2b vectors) | more than 300 static algorithms against NetworkX's pure-Python implementations (exact equality where NetworkX is deterministic: WL hashes, planar embeddings, Kuratowski subgraphs, Kernighan–Lin, label propagation, triadic census, PageRank, generators), brute force (orderings, colorings, subsets, permutations, Hamiltonian paths, treewidth, feedback arc sets, Tutte evaluations), exact rational elimination (resistance distances), an independent Jacobi eigen-solver and Taylor-series exponentials (spectra, communicability), the push algorithm's error bound and closed forms |
@@ -197,8 +197,9 @@ promoted as `regression_reduction_*` tests.
 ## Mutation controls
 
 `python scripts/mutation_controls.py` copies the sources to a temporary directory (the checkout is
-never modified), checks that the control tests, the WebAssembly protocol tests and the replication
-tests pass there, then applies each mutant and requires its named test to fail:
+never modified), checks that the control tests, the WebAssembly protocol tests, the replication
+tests and the core crate's unit tests pass there, then applies each mutant and requires its named
+test to fail:
 
 | Mutant | Caught by |
 |---|---|
@@ -241,6 +242,8 @@ tests pass there, then applies each mutant and requires its named test to fail:
 | a repository server accepts any token | `tokens_are_enforced` (remote) |
 | a push that loses a race reports a ref conflict instead of re-checking | `racing_pushes_fail_as_not_fast_forward` (remote) |
 | replication trusts the history a remote lists | `a_dishonest_history_listing_is_detected` (remote) |
+| merging an undersized last block into its neighbour drops the neighbour's entries | `adjacency::tests::every_operation_matches_a_sorted_model` (core unit) |
+| an edit of a chunked bucket copies every block it does not touch | `tests::an_edit_at_a_hub_copies_one_block_and_shares_the_rest` (core unit) |
 
 It also runs the quick property campaign against one mutant and checks that the campaign fails and
 writes minimized reports, and that the promoted reductions fail on that mutant.

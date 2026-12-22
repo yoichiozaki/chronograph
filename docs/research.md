@@ -44,7 +44,6 @@ later versions.
 | Batch-dynamic minimum spanning forest [28] | Incremental `minimum_spanning_forest` | Requires persistent dynamic trees (link-cut or Euler-tour trees) |
 | Dynamic dominators [29] | Incremental `dominator_tree` | The incremental algorithm keeps auxiliary structure (derived graph, preorder) that has no persistent design yet |
 | Distance labelings (pruned landmark labeling [30], batch-dynamic hub labels [31]) | Fast exact point-to-point queries | Preprocessing per version and label sizes that conflict with cheap branching |
-| Chunked persistent adjacency (C-trees in Aspen [32], PaC-trees [33]; containers compared by BYO [34]; RadixGraph [35]; LiveGraph [36]) | Less memory per version, faster scans | A storage-layer rewrite; the 0.2 measurements of the current buckets and radix trie are adequate for the target sizes |
 
 ## Adopted in 0.4
 
@@ -57,6 +56,7 @@ Earlier releases listed these as non-goals; they were scope decisions, not impos
 | Durable, queryable version archives (temporal graph databases such as AeonG [37]) | [Repositories](semantics.md#repositories) store whole histories as verified, content-addressed objects with stable commit IDs, shared by processes and replicated with push, fetch, pull and clone, between directories or [machines over HTTP](semantics.md#replication-over-http); [time travel](semantics.md#timestamps-and-time-travel) rebuilds any ancestor exactly |
 | Graph query languages (ISO GQL [46], SQL/PGQ [47]) | A read-only [openCypher subset](query.md) evaluated on any snapshot (so the same query on an older version is time travel) |
 | Dynamic PageRank [41, 42, 43] | `PageRankIndex` maintains PageRank by signed residual push with a proven L1 error bound, deterministically; Monte-Carlo maintenance stays rejected (randomized results) |
+| Chunked persistent adjacency (C-trees in Aspen [32], PaC-trees [33]; containers compared by BYO [34]; RadixGraph [35]; LiveGraph [36]), deferred in 0.3 | Measured first: copied node-trie leaves were most of what a retained branch adds, rebuilt buckets most of it at hubs. The node trie got leaves of 8 entries and adjacency lists longer than 64 entries became lists of shared, immutable blocks of 16 to 64 entries, so a retained branch stores about half the bytes and an edit at a hub copies one block and the block list ([decision 63](decisions.md)); blocks are neither compressed nor placed by hashing, and canonical encodings, digests and index results are unchanged |
 | GPU back ends | [GPU kernels](gpu.md) through wgpu (Vulkan, DirectX 12, Metal) for breadth-first levels, shortest paths and components (exact) and PageRank (`f32`) |
 | Browser and JavaScript use | A dependency-free [WebAssembly build](wasm.md) and the Playground on the documentation site |
 

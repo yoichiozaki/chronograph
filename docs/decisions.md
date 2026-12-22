@@ -29,7 +29,8 @@ Short record of reversible decisions and their tradeoffs. Newest last.
    independently shared, ID-sorted adjacency buckets, instead of a generic persistent map crate.
    Tradeoff: more code to own, but pointer-level sharing can be asserted in tests, buckets give
    cache-friendly sorted iteration, and edits copy `O(log_32 N)` trie nodes plus the touched buckets.
-   High-degree nodes pay `O(degree)` per edit of their bucket.
+   High-degree nodes pay `O(degree)` per edit of their bucket. Refined by 63: leaves of 8 node
+   entries, and long buckets in shared blocks.
 7. **Lineage-wide interning.** IDs map to handles once per lineage, so siblings agree on handles and
    diffs compare handles. Tradeoff: names introduced by dropped branches stay interned until the whole
    lineage is dropped.
@@ -381,3 +382,36 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     a runtime), sharing repositories through network file systems only (no authentication, and
     lock files are unreliable on some of them), and sharding one graph across machines (every
     snapshot, index and algorithm assumes the whole graph in one address space).
+63. **Blocks for the node trie and for long adjacency lists.** Measured first
+    (`Snapshot::storage_footprint` and `chronograph-bench storage`, which account for every byte
+    the counting allocator sees a retained branch add, to the byte): on the standard profile, in
+    33 of the 40 cohorts of the five workloads, the copied leaves of the node trie were 72–83% of
+    what a retained branch of 30 or 100 edits adds (a leaf of 32 node entries of 32 bytes, 1,040
+    bytes per edited node), trie branches 2–14%, rebuilt buckets 7–16% and the change set 2–4%;
+    in the five `hub` cohorts whose edits touch the hubs' 1,000-entry buckets, rebuilt buckets
+    took 49–80%. Two changes, each measured
+    against `ec08577` with the same command: leaves of 8 node entries (272 bytes, as large as the
+    branch above them; the trie gets at most one level deeper), and buckets of more than 64
+    entries kept as lists of immutable blocks of 16 to 64 entries, the chunked layout of C-trees
+    and PaC-trees ([research](research.md)), so that an edit copies the touched blocks and the
+    block list, `O(64 + degree / 64)` entries instead of `O(degree)`, and every other block stays
+    shared. A retained branch of 30 or 100 edits now costs 45–52% fewer bytes where the leaves
+    dominated (directed ring, nonimproving: 79,629 → 40,721) and 54–80% fewer in the six hub
+    cohorts that edit hubs (local: 255,086 → 52,158); only `chain` local, whose branches touch
+    few nodes, saves less (11–17%). A base version takes 0.8% more live bytes (1.1–1.3% with
+    hubs). Canonical bytes, content digests and commit IDs are unchanged, as are
+    the results of traversals and of every index, fresh and advanced: a test compares them on
+    histories with hubs with fingerprints computed by `ec08577`. Readers see adjacency through a
+    `Neighbors` view (iteration, positions, binary search over both layouts) instead of a slice.
+    Whether a bucket is flat depends on its length only; block boundaries depend on the history
+    and are never observable. Vacant trie slots hold a bucket value no node uses, because the
+    block variant occupies the null value an `Option` would need (8 more bytes per slot).
+    Rejected after measuring: leaves of 4 entries (about 5 more points per branch, base 1.8%
+    larger). Rejected by estimate: thin node entries behind an `Arc` (the same leaf savings, but
+    48 bytes per node in every base version and one more indirection per adjacency read), one
+    array for both directions (a header less per node, but every directed edit copies the other
+    direction too, doubling the cost at hubs), block boundaries chosen by hashing as in C-trees
+    (history-independent, but blocks of geometric size make an edit copy about twice as many
+    entries) and difference-encoded blocks (smaller, but no positional access or binary search).
+    Deferred: a tree over the blocks, which would bound the block list an edit copies (24 bytes
+    per block: about as much as the copied block at a degree of 1,000, more beyond).

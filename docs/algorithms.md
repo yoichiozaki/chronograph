@@ -3,32 +3,40 @@
 Notation: `n` nodes and `m` logical edges in the version at hand, `N` the lineage's handle bound
 (distinct IDs ever interned; `N ≥ n`), `bound` one past the largest handle the version's history
 stored (`n ≤ bound ≤ N`; the update budgets use the target's), `d(x)` the degree of `x`, `W = 32`
-the trie fanout and `h = ⌈log_32 N⌉` the trie height. Costs exclude converting results to Python
-objects.
+the trie fanout and `h = ⌈log_32 N⌉` the trie height (within one level for the node trie, whose
+leaves hold 8 entries). Costs exclude converting results to Python objects.
 
 ## Storage
 
-Every version's graph is a **persistent radix trie** (fanout 32, path copying) mapping node
-handles to a node entry that holds two independently shared adjacency **buckets** (`out` and, for
-directed graphs, `inc`). Buckets are immutable arrays of `(neighbor, weight)` packed in 12 bytes
-and sorted by the neighbor's ID, so traversals see neighbors in ID order without sorting.
+Every version's graph is a **persistent radix trie** (branches of 32 children, leaves of 8 node
+entries, path copying) mapping node handles to a node entry that holds two independently shared
+adjacency **buckets** (`out` and, for directed graphs, `inc`). A bucket holds `(neighbor, weight)`
+entries packed in 12 bytes and sorted by the neighbor's ID, so traversals see neighbors in ID
+order without sorting: up to 64 entries in one immutable array, longer buckets as a list of
+immutable **blocks** of 16 to 64 entries ([decision 63](decisions.md)).
 
 - **Branch** clones the trie root: `O(1)`, no vertex or edge is enumerated (asserted by root
   pointer identity in `branching_and_unchanged_commits_share_the_whole_trie`).
-- **Edit** copies the trie path to each touched node entry (≤ `h + 1` trie nodes: a 1 KiB leaf and
-  256-byte branches) and rebuilds each touched bucket (`O(d)`). All other node entries and buckets
-  remain shared with every version that references them (asserted with pointer identity on a
-  20,000-node graph: ≤ 2 leaves and exactly 2 buckets unshared after one reweight). A workspace
+- **Edit** copies the trie path to each touched node entry (≤ `h + 1` trie nodes: a 272-byte leaf
+  and 280-byte branches) and rebuilds each touched bucket: an array of up to 64 entries whole, a
+  longer bucket by copying the block the change falls into (split when it would exceed 64
+  entries, merged with a neighbor below 16) and the block list, `O(64 + d / 64)` entries. All
+  other node entries, buckets and blocks remain shared with every version that references them
+  (asserted with pointer identity on a 20,000-node graph: ≤ 2 leaves and exactly 2 buckets
+  unshared after one reweight; at a hub of 1,000 neighbors, all blocks but one). A workspace
   that edits the same path repeatedly before committing mutates in place (`Arc::make_mut`).
-- Incoming buckets make `remove_node` `O(Σ incident (h + d(neighbor)))` without scanning the
-  graph; both buckets of an edge are updated in the same call (validation happens first, so the
+- Incoming buckets make `remove_node` `O(Σ incident (h + c(neighbor)))` without scanning the
+  graph, where `c(x)` is the cost of rewriting one entry of `x`'s bucket: `d(x)` up to 64 entries,
+  `O(64 + d(x) / 64)` beyond; both buckets of an edge are updated in the same call (validation happens first, so the
   update cannot stop halfway).
 - **Bulk insertion** (`add_edges`) resolves all endpoints under one read lock of the symbol
   table, finds the first duplicate in input order with a stable LSD radix sort of the edge keys,
   skips the existing-edge lookups when the version has no edges yet, orders neighbors by the cached
   ID ranks (computed once when the batch is large), groups the new entries by bucket — with a
   counting sort when the batch has at least a quarter as many entries as the handle bound,
-  otherwise with a comparison sort — and merges each touched bucket once:
+  otherwise with a comparison sort — and merges each touched bucket once, finding each new entry
+  by an exponential search from the previous one and rewriting only the touched blocks of a
+  chunked bucket:
   `O(k log k + Σ touched bucket sizes)` for `k` edges, `O(k + N + Σ touched bucket sizes)` plus
   per-bucket sorts for large batches. `add_nodes` into an empty version builds the node trie
   bottom-up in one pass.
@@ -49,17 +57,17 @@ and sorted by the neighbor's ID, so traversals see neighbors in ID order without
 |---|---|
 | node lookup by ID | hash of the ID + `O(h)` trie walk |
 | adjacency iteration of `x` | `O(h + d(x))`, in ID order |
-| `has_edge` / `weight` | `O(h + log d · |id|)` (binary search with byte comparisons) |
-| `add_edge` / `remove_edge` / `set_weight` | `O(h + d(u) + d(v))` plus `O(log d)` comparisons |
-| `remove_node(x)` | `O(Σ over incident edges (h + d(neighbor)))` |
+| `has_edge` / `weight` | `O(h + log d · |id|)` (binary search, over the blocks first, with byte comparisons) |
+| `add_edge` / `remove_edge` / `set_weight` | `O(h + c(u) + c(v))` plus `O(log d)` comparisons |
+| `remove_node(x)` | `O(Σ over incident edges (h + c(neighbor)))` |
 | `add_edges` (`k` edges) | `O(k log k + Σ touched bucket sizes + touched nodes · h)` |
-| `remove_edges` / `set_weights` (`k` edges) | `O(k (h + d))` after `O(k)` validation |
+| `remove_edges` / `set_weights` (`k` edges) | `O(k (h + c))` after `O(k)` validation |
 | `apply_diff` (`K` entries) | `O(K)` validation lookups + incident scans of removed nodes + the batch costs above |
 | `commit` | `O(p log p)` for `p` pending keys |
 | `branch` | `O(1)` |
 | ancestry check / delta path | `O(depth difference)` |
 | `nodes()` / `edges()` | `O(n log n)` / `O(n log n + m)` (sorted output) |
-| drop | `O(uniquely owned trie nodes, buckets and deltas)`, iterative |
+| drop | `O(uniquely owned trie nodes, buckets, blocks and deltas)`, iterative |
 
 ## Structural diff
 
