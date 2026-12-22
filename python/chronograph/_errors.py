@@ -242,8 +242,8 @@ class LineageError(InvalidValueError):
 
 
 class SourceMissingError(_NodeDetail):
-    """The root node of a shortest-path index does not exist in the target version (see
-    :attr:`node`)."""
+    """The root node of a shortest-path or dominator-tree index, or the source of a maximum-flow
+    index, does not exist in the target version (see :attr:`node`)."""
 
 
 class SinkMissingError(_NodeDetail):

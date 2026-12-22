@@ -21,6 +21,7 @@ __all__ = [
     "Components",
     "CoreNumbers",
     "Diff",
+    "Dominators",
     "Graph",
     "LocalIndex",
     "MaxFlow",
@@ -159,6 +160,7 @@ __all__ = [
     "disjoint_union",
     "dominating_set",
     "dominator_tree",
+    "dominators",
     "double_edge_swap",
     "earliest_arrival_path",
     "earliest_arrival_times",
@@ -526,6 +528,21 @@ class FlowStats(TypedDict):
     augmenting_paths: int
     repaired_pairs: int
     reused_cut: bool
+    copied_blocks: int
+
+class DominatorStats(TypedDict):
+    mode: Mode
+    reason: str | None
+    version_steps: int
+    changed_edges: int
+    scanned_edges: int
+    searched_insertions: int
+    affected_nodes: int
+    moved_nodes: int
+    reached_nodes: int
+    recomputed_regions: int
+    recomputed_nodes: int
+    lost_nodes: int
     copied_blocks: int
 
 class PageRankIndexStats(TypedDict):
@@ -911,6 +928,34 @@ class MaxFlow:
     def __deepcopy__(self, memo: object, /) -> Self: ...
 
 @final
+class Dominators:
+    """Immutable dominator-tree index of one version from one root."""
+
+    def __new__(cls, _: Never, /) -> Self: ...
+    @property
+    def root(self) -> str: ...
+    @property
+    def version_id(self) -> str: ...
+    @property
+    def snapshot(self) -> Snapshot: ...
+    @property
+    def reachable_count(self) -> int: ...
+    @property
+    def mode(self) -> Mode: ...
+    @property
+    def policy(self) -> Policy: ...
+    @property
+    def stats(self) -> DominatorStats: ...
+    def idom(self, node: str) -> str | None: ...
+    def dominates(self, a: str, b: str) -> bool: ...
+    def is_reachable(self, node: str) -> bool: ...
+    def tree(self) -> dict[str, str]: ...
+    def with_policy(self, policy: Policy) -> Dominators: ...
+    def at(self, target: Snapshot) -> Dominators: ...
+    def __copy__(self) -> Self: ...
+    def __deepcopy__(self, memo: object, /) -> Self: ...
+
+@final
 class CommitInfo:
     """One commit of a repository's history (see :meth:`Repository.log`)."""
 
@@ -1094,6 +1139,7 @@ def strong_components(snapshot: Snapshot, *, policy: Policy = "conservative") ->
 def triangles(snapshot: Snapshot, *, policy: Policy = "conservative") -> Triangles: ...
 def core_numbers(snapshot: Snapshot, *, policy: Policy = "conservative") -> CoreNumbers: ...
 def max_flow(snapshot: Snapshot, source: str, sink: str, *, policy: Policy = "conservative") -> MaxFlow: ...
+def dominators(snapshot: Snapshot, root: str, *, policy: Policy = "conservative") -> Dominators: ...
 def _pagerank(
     snapshot: Snapshot, damping: float, max_iterations: int, tolerance: float
 ) -> tuple[list[tuple[str, float]], int, bool]: ...
