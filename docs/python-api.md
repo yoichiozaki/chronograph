@@ -501,6 +501,8 @@ Both move to any version of the lineage (ancestors and siblings included).
 `chronograph.algorithms` holds more than 300 NetworkX-style functions that take a snapshot first
 and node IDs as `str`; `chronograph.generators` builds classic, named and seeded random graphs.
 The [algorithm library](library.md) page lists every function with its method and cost.
+`linear_program` and `multicommodity_flow` return exact `Fraction`s with a checked certificate
+([linear programs](linear-programming.md)).
 
 ```python
 from chronograph import algorithms as alg

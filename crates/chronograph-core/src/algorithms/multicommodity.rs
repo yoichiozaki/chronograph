@@ -792,17 +792,17 @@ impl Dual for Rational {
 /// use chronograph_core::{Graph, Rational};
 /// use chronograph_core::algorithms::{Commodity, FlowObjective, multicommodity_flow};
 ///
-/// // Two commodities cross the shared edge b-c of capacity 3.
+/// // Two commodities cross the edges b-c and a-d, of capacity 4 together.
 /// let mut g = Graph::undirected();
 /// g.add_nodes(["a", "b", "c", "d"])?;
 /// g.add_edges([("a", "b", 2), ("b", "c", 3), ("c", "d", 2), ("a", "d", 1)])?;
 /// let s = g.commit("network");
 /// let pair = [
-///     Commodity::new("a", "c", Some(Rational::from(2))),
+///     Commodity::new("a", "c", Some(Rational::from(3))),
 ///     Commodity::new("b", "d", Some(Rational::from(2))),
 /// ];
 /// let best = multicommodity_flow(&s, &pair, FlowObjective::MaxConcurrent)?;
-/// assert_eq!(best.value(), Some(&"5/4".parse()?)); // capacity 5 against 4 units of demand
+/// assert_eq!(best.value(), Some(&"4/5".parse()?)); // 5 units of demand against capacity 4
 /// assert_eq!(best.bound(), best.value().unwrap()); // the certificate proves it
 /// # Ok::<(), chronograph_core::Error>(())
 /// ```

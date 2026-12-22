@@ -908,6 +908,17 @@ freed with the snapshot. `copy.copy` and `copy.deepcopy` of a snapshot share it;
 (even `branch().commit()` without edits) and a deserialized snapshot build their own, and
 serialization never stores it.
 
+## Exact linear programs
+
+`linear_program` and `multicommodity_flow` ([linear programs](linear-programming.md)) compute in
+exact rational arithmetic and return rationals (Python `Fraction`s, `"p/q"` strings in
+WebAssembly). Each answer (optimal, infeasible or unbounded) comes with a certificate that has
+been checked in exact arithmetic before it is returned; a floating-point simplex only proposes
+the basis that the exact computation starts from, so it can change which of several optimal
+solutions is returned, never the status or the optimal value. Edge weights are read exactly as
+capacities, and results are deterministic. Like the rest of the library, both compute on one
+snapshot; there is no incremental index for them.
+
 ## Memory retention
 
 - A snapshot keeps its graph state (shared with other versions), the chain of commit deltas and
