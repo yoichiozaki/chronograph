@@ -8,7 +8,7 @@ use super::exec::{Program, Row};
 use super::syntax::{BinOp, Expr, Quantifier};
 use super::value::{
     Key, Order, Slots, V, arithmetic, attrs_map, bool_or_null, cmp_with, compare, equal, err,
-    float_to_int, labels, truth,
+    float_to_int, has_label, labels, truth,
 };
 use super::view::GraphView;
 use crate::attrs::Value;
@@ -194,8 +194,8 @@ impl<'a, G: GraphView> Cx<'a, G> {
             Expr::HasLabels(x, wanted) => match ev(x)? {
                 V::Null => V::Null,
                 V::Node(n) => {
-                    let have = labels(self.view.node_attrs(n));
-                    V::Bool(wanted.iter().all(|l| have.iter().any(|h| **h == **l)))
+                    let attrs = self.view.node_attrs(n);
+                    V::Bool(wanted.iter().all(|l| has_label(attrs, l)))
                 }
                 other => {
                     return Err(err(format!(

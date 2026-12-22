@@ -350,6 +350,16 @@ pub(crate) fn bool_or_null(b: Option<bool>) -> V {
     b.map_or(V::Null, V::Bool)
 }
 
+/// Whether a node with `attrs` has `label` (as [`labels`] lists them), without allocating.
+pub(crate) fn has_label(attrs: Option<&Attrs>, label: &str) -> bool {
+    let Some(m) = attrs else { return false };
+    if matches!(m.get("label"), Some(Value::Str(s)) if &**s == label) {
+        return true;
+    }
+    matches!(m.get("labels"), Some(Value::List(items))
+        if items.iter().any(|x| matches!(x, Value::Str(s) if &**s == label)))
+}
+
 /// The labels of a node with attributes `attrs`: its `label` attribute if it is a string, then
 /// the strings of its `labels` list attribute, each once.
 pub(crate) fn labels(attrs: Option<&Attrs>) -> Vec<Arc<str>> {

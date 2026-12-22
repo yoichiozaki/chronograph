@@ -11,10 +11,12 @@
 use std::cell::OnceCell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::BuildHasherDefault;
 use std::sync::Arc;
 
 use super::UpdateCounters;
 use super::syntax::Dir;
+use super::value::NameHasher;
 use super::view::GraphView;
 use crate::algorithms::frozen::Frozen;
 use crate::attrs::{Attrs, Value};
@@ -42,6 +44,10 @@ struct ParallelEdge {
     attrs: Arc<Attrs>,
 }
 
+/// Maps keyed by node numbers, hashed with the cheap FNV-1a hasher of the slot maps (the store
+/// looks them up for every node and edge a statement reads; iteration order never matters).
+type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<NameHasher>>;
+
 pub(crate) struct Store {
     lineage: Arc<Lineage>,
     state: GraphState,
@@ -51,13 +57,13 @@ pub(crate) struct Store {
     /// Created nodes by ID: their enumeration order.
     new_order: BTreeMap<Arc<str>, u32>,
     /// Attributes of created nodes and changed attributes of others; `None` once deleted.
-    nodes: HashMap<u32, Option<Arc<Attrs>>>,
+    nodes: FastMap<u32, Option<Arc<Attrs>>>,
     /// Created and changed edges by key; `None` for an edge of the view that was deleted.
-    edges: HashMap<(u32, u32), Option<EdgeState>>,
+    edges: FastMap<(u32, u32), Option<EdgeState>>,
     /// Neighbors (ID order) through edges the view lacks: outgoing, or incident if undirected.
-    extra_out: HashMap<u32, Vec<u32>>,
+    extra_out: FastMap<u32, Vec<u32>>,
     /// Incoming neighbors through edges the view lacks (directed graphs).
-    extra_in: HashMap<u32, Vec<u32>>,
+    extra_in: FastMap<u32, Vec<u32>>,
     /// Projected edges of the view whose parallel edges were all deleted (multigraphs).
     cleared: BTreeSet<(u32, u32)>,
     parallel: Vec<ParallelEdge>,
@@ -77,10 +83,10 @@ impl Store {
             base_n: n as u32,
             new_ids: Vec::new(),
             new_order: BTreeMap::new(),
-            nodes: HashMap::new(),
-            edges: HashMap::new(),
-            extra_out: HashMap::new(),
-            extra_in: HashMap::new(),
+            nodes: FastMap::default(),
+            edges: FastMap::default(),
+            extra_out: FastMap::default(),
+            extra_in: FastMap::default(),
             cleared: BTreeSet::new(),
             parallel: Vec::new(),
             edge_count: state.edge_count,

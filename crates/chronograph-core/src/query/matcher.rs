@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use super::eval::{Cx, Scope};
 use super::exec::Row;
 use super::syntax::{Expr, NodePat, RelPat};
-use super::value::{Slots, V, equal, err, labels, truth};
+use super::value::{Slots, V, equal, err, has_label, truth};
 use super::view::GraphView;
 use crate::attrs::Value;
 use crate::error::Result;
@@ -118,11 +118,8 @@ where
 
     fn node_fits(&self, pat: &NodePat, v: u32, row: &Row) -> Result<bool> {
         let attrs = self.cx.view.node_attrs(v);
-        if !pat.labels.is_empty() {
-            let have = labels(attrs);
-            if !pat.labels.iter().all(|l| have.iter().any(|h| **h == **l)) {
-                return Ok(false);
-            }
+        if !pat.labels.iter().all(|l| has_label(attrs, l)) {
+            return Ok(false);
         }
         self.props_fit(&pat.props, attrs, row)
     }
