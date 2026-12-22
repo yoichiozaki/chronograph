@@ -6,6 +6,153 @@ fn snap(doc: &str, format: Format) -> Snapshot {
     parse(doc, format, &ParseOptions::default(), "").unwrap()
 }
 
+/// A small deterministic generator (xorshift64*) for the randomized tests.
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) % n
+    }
+}
+
+#[test]
+fn canonical_forms_do_not_depend_on_blank_node_labels() {
+    // In a 2-regular directed graph of blank nodes (two random permutations, no loops or
+    // parallel arcs) every node has the same first-degree hash and two candidates in each
+    // neighbourhood, so Hash N-Degree Quads must choose between permutations; relabelling the
+    // nodes must not change the result.
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    let options = CanonicalOptions::default();
+    let mut cases = 0;
+    while cases < 60 {
+        let n = 5 + rng.below(4) as usize;
+        let mut shuffled = || {
+            let mut p: Vec<usize> = (0..n).collect();
+            for i in (1..n).rev() {
+                p.swap(i, rng.below(i as u64 + 1) as usize);
+            }
+            p
+        };
+        let (f, g) = (shuffled(), shuffled());
+        if (0..n).any(|i| f[i] == i || g[i] == i || f[i] == g[i]) {
+            continue;
+        }
+        cases += 1;
+        let names = shuffled();
+        let edges: Vec<(usize, usize)> = (0..n).flat_map(|i| [(i, f[i]), (i, g[i])]).collect();
+        let doc = |name: &dyn Fn(usize) -> String| -> String {
+            edges
+                .iter()
+                .map(|&(u, v)| format!("{} <http://ex/p> {} .\n", name(u), name(v)))
+                .collect()
+        };
+        let a = parse_dataset(&doc(&|i| format!("_:n{i}")), Format::NQuads, None).unwrap();
+        let b = parse_dataset(&doc(&|i| format!("_:m{}", names[i])), Format::NQuads, None).unwrap();
+        assert_eq!(
+            a.canonicalize(&options).unwrap().nquads(),
+            b.canonicalize(&options).unwrap().nquads(),
+            "{edges:?}"
+        );
+    }
+}
+
+#[test]
+fn isomorphic_blank_node_components_stay_apart() {
+    // Two identical anonymous structures are two blank nodes, not one.
+    let s = snap(
+        "PREFIX : <http://ex/>\n:a :p [ :q 1 ] , [ :q 1 ] .",
+        Format::Turtle,
+    );
+    assert_eq!(s.node_count(), 4);
+    let nt = serialize(&s, Format::NTriples, &Prefixes::new()).unwrap();
+    assert_eq!(nt.lines().count(), 4, "{nt}");
+}
+
+#[test]
+fn annotations_that_would_lose_values_stay_triples() {
+    let s = snap(
+        "PREFIX : <http://ex/>\n:s :p :o {| :x \"1\" , \"2\" |} .",
+        Format::Turtle,
+    );
+    let nt = serialize(&s, Format::NTriples, &Prefixes::new()).unwrap();
+    assert!(
+        nt.contains("<http://ex/x> \"1\" .") && nt.contains("<http://ex/x> \"2\" ."),
+        "{nt}"
+    );
+    assert_eq!(nt.lines().count(), 4, "{nt}");
+}
+
+#[test]
+fn reimports_remove_dropped_triples_between_kept_nodes() {
+    let v1 = "<http://ex/s> <http://ex/p> <http://ex/o> .\n<http://ex/s> <http://ex/q> <http://ex/o> .\n";
+    let v2 = "<http://ex/s> <http://ex/p> <http://ex/o> .\n";
+    let mut g = Graph::new_multi(true);
+    load_into(&mut g, v1, Format::NTriples, &ParseOptions::default()).unwrap();
+    g.commit("v1");
+    load_into(&mut g, v2, Format::NTriples, &ParseOptions::default()).unwrap();
+    let s = g.commit("v2");
+    assert_eq!(
+        s.content_digest(),
+        snap(v2, Format::NTriples).content_digest()
+    );
+}
+
+#[test]
+fn control_characters_round_trip_through_every_format() {
+    let s = snap(
+        "<http://ex/s> <http://ex/p> \"a\\rb\\u0000c\\td\\u007F\\\"e\\\\\" .\n",
+        Format::NTriples,
+    );
+    for format in [
+        Format::NTriples,
+        Format::NQuads,
+        Format::Turtle,
+        Format::TriG,
+    ] {
+        let text = serialize(&s, format, &Prefixes::new()).unwrap();
+        assert_eq!(
+            snap(&text, format).content_digest(),
+            s.content_digest(),
+            "{format:?}: {text}"
+        );
+    }
+}
+
+#[test]
+fn language_tags_are_case_insensitive() {
+    let s = snap(
+        "<http://ex/s> <http://ex/p> \"x\"@EN-gb , \"x\"@en-GB .",
+        Format::Turtle,
+    );
+    let nt = serialize(&s, Format::NTriples, &Prefixes::new()).unwrap();
+    assert_eq!(nt, "<http://ex/s> <http://ex/p> \"x\"@en-gb .\n");
+}
+
+#[test]
+fn the_work_limit_stops_canonicalization() {
+    let mut doc = String::new();
+    for i in 0..5 {
+        for j in 0..5 {
+            if i != j {
+                doc.push_str(&format!("_:e{i} <http://ex/p> _:e{j} .\n"));
+            }
+        }
+    }
+    let d = parse_dataset(&doc, Format::NQuads, None).unwrap();
+    let limited = CanonicalOptions {
+        work_limit: Some(1_000),
+        ..CanonicalOptions::default()
+    };
+    assert!(matches!(
+        d.canonicalize(&limited),
+        Err(Error::WorkLimitExceeded(_))
+    ));
+    assert!(d.canonicalize(&CanonicalOptions::default()).unwrap().work() > 1_000);
+}
+
 #[test]
 fn a_turtle_document_round_trips_through_canonical_nquads() {
     let doc = r#"

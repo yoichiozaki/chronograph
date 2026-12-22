@@ -867,6 +867,15 @@ mod tests {
             compare(&t("2024-01-01T00:00:00"), &t("2024-01-01T00:00:00Z")),
             None
         );
+        // A time without a zone is anywhere within ±14 hours of UTC.
+        assert_eq!(
+            compare(&t("2024-01-01T00:00:00"), &t("2024-01-01T13:59:59Z")),
+            None
+        );
+        assert_eq!(
+            compare(&t("2024-01-01T00:00:00"), &t("2024-01-01T14:00:01Z")),
+            Some(Ordering::Less)
+        );
         assert_eq!(
             compare(&t("2024-01-01T00:00:00"), &t("2024-01-02T00:00:01Z")),
             Some(Ordering::Less)
