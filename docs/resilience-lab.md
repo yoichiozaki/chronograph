@@ -339,8 +339,8 @@ except for the timings.
   regions were left out: commodities that share lane capacity make the flow a multi-commodity
   linear program, which a single-commodity `max_flow` cannot answer exactly, and routing them one
   after the other or splitting every lane's capacity into fixed shares would describe a different
-  network rather than constrain this one. They remain open in
-  [#12](https://github.com/yoichiozaki/chronograph/issues/12).
+  network rather than constrain this one. They are tracked in
+  [#257](https://github.com/yoichiozaki/chronograph/issues/257).
 - **Steady states between repairs.** Within a checkpoint span the flow is a steady state: no
   inventory, no backlog carried over, no congestion. Repairs complete on the checkpoint days, take
   synthetic durations that depend on neither the plan nor other events, and events do not overlap

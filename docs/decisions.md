@@ -537,3 +537,15 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     entries) and difference-encoded blocks (smaller, but no positional access or binary search).
     Deferred: a tree over the blocks, which would bound the block list an edit copies (24 bytes
     per block: about as much as the copied block at a degree of 1,000, more beyond).
+    Measured on a quiet machine after merging (runs `standard-20261222` and
+    `indexes-standard-20261222` against the code before, [performance](performance.md#040-index-runs)):
+    a retained sibling of the shortest-path index costs 3.5–41% less, fresh builds take 2–5% longer
+    and ingestion a median 3.7% longer, and incremental updates that visit many nodes pay for the
+    smaller leaves: core numbers 6–53% slower (C medians), shortest-path local edits from 13% faster
+    to 9% slower. Interleaved checks of the core-number index on `grid`, `chain` and `ring` against
+    the leaf width: leaves of 32 entries (with the adjacency blocks) restored the update times of
+    the code before, leaves of 16 entries kept 23% of the slowdown (8 entries: 28%, geometric
+    means) for two thirds of the storage saving (graph storage per branch 0.65–0.71× of 32-entry
+    leaves, 0.50–0.58× with 8 entries). Leaves of 8 entries stay: halving the memory of every
+    retained version is the point of this layout, and the slower updates remain 17–71× faster than
+    fresh builds.

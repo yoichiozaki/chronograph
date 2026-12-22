@@ -197,10 +197,12 @@ advancing a shortest-path index into a branch whose edits improve nothing or at 
 distances was 9.8–220× faster (median, paired) than recomputing on the same branch; with the opt-in
 dynamic policy, branches that delete edges were 9.4–69× faster on four of five workloads. Each
 retained sibling version cost 0.1–0.7 MiB of live heap versus about 6 MiB for an independent
-adjacency copy. The losses are just as real: when an edit improves almost every distance the
-incremental update is up to 1.23× *slower* than a fresh build, a deletion that detaches most of the
-graph costs 12% more than a rebuild under the dynamic policy (and deletions gain nothing under the
-default policy), a fresh Dijkstra over the persistent structure is about 1.5× slower than over plain
+adjacency copy (0.4.0, measured before and after on the same day: 3.5–41% less, as each retained
+branch stores about half the graph bytes). An edit that improves almost every distance cost up to
+1.23× a fresh build in 0.2.0 and breaks even in 0.4.0 (0.99–1.09×). The losses are just as real: a
+deletion that detaches most of the graph costs 12% more than a rebuild under the dynamic policy
+(and deletions gain nothing under the default policy), updates that visit many nodes became slower
+with the 0.4.0 storage layout (core numbers by 6–53%), a fresh Dijkstra over the persistent structure is about 1.5× slower than over plain
 arrays (cheap branching roughly offsets that per scenario), and ingesting a directed graph costs
 8–12× more than building adjacency arrays (16–17× at 1M vertices) — recovered after 5–11 what-if
 scenarios. Through Python, one branch-edit-query cycle took 0.15 ms incrementally and 10.3 ms with a
@@ -210,10 +212,13 @@ indexes on the same graph size with 30-edit branches: triangles 177–957× and 
 9–19 µs (up to 38,578×), strong components 482–713× for insertions on three workloads and
 2.4–850× for deletions on four — and 0.64–0.89× in the four measured cells where incremental work
 does not pay (cycles closed through much of the graph, a ring cut, a flow connecting previously
-disconnected terminals). Those four cells have since been addressed (certificates and boundary
-lists for strong components, earlier rebuilds of wide cycles and of zero flows; see
-[performance](docs/performance.md#analytics-indexes-03)) but not yet measured again on the standard
-profile. The 0.4 [GPU kernels](docs/gpu.md) ran 2.6–17× faster than the CPU
+disconnected terminals). Measured again in 0.4.0 after certificates and boundary lists for strong
+components and earlier rebuilds of wide cycles and zero flows: 4.33× for the ring cut, 77.9× for the
+cycles of `components`, 0.99× for zero flows and 0.95× on `chain`, where every update still
+rebuilds ([performance](docs/performance.md#040-index-runs)); the new spanning-forest and
+dominator-tree indexes were 12.8–498× and 4.4–705× faster than fresh builds except on path-shaped
+forests (0.63–1.45×), on deletions under shallow dominator trees, which rebuild (0.99–1.03×), and on
+insertions that make whole components reachable (0.80×). The 0.4 [GPU kernels](docs/gpu.md) ran 2.6–17× faster than the CPU
 functions on a 1,000,000-node, 5,000,000-arc graph (GTX 1650 against one i7-12700K core, every
 run checked against the CPU) and 0.98–2.3× on a 20,000-node graph.
 

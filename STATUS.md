@@ -2,6 +2,55 @@
 Evidence-backed status. Superseded results are marked *stale*. Raw logs live under ignored `build/evidence/`
 and benchmark data under ignored `build/bench/`.
 
+## Remaining issues and pull requests (complete, 2026-12-22)
+
+The owner asked to handle the open issues and the incoming pull request. Six issues were
+implemented in parallel worktrees, merged into `main` at `58a0011`, verified, and measured before
+and after on a quiet machine; two remain blocked by the environment; one follow-up was split off.
+
+| Item | State | Evidence |
+|---|---|---|
+| PR #256 (external, AI-prepared, not compiled) | CLOSED | Duplicated the fix of #252 already on `main` (`a4eb1e8`, which also bounds live masks); its one new case, an unknown ID failing the whole batch, added to the existing test in `c63fedc` with credit; closed with an explanation |
+| #5 near-global shortest-path updates | FIXED | Decision 59: after `max(256, bound/16)` label writes the update continues in the fresh build's loop; work counters unchanged. Official paired B/C (default policy): `chain` global 0.80 → 1.01×, `chain` decrease 0.91 → 1.08×, `grid` global 0.87 → 0.99× (dynamic: 0.80 → 1.01×, 0.91 → 1.09×, 0.85 → 0.99×); three mutation controls |
+| #8 adverse analytics-index cells | FIXED | Decision 60: SCC certificates and boundary lists, zero-flow rebuilds reported honestly. Official: SCC `ring` delete 0.63 → 4.33×, `components` insert 0.75 → 77.9×, flow `components` insert 0.92 → 0.99×, `chain` insert 0.65 → 0.95× (every update still rebuilds, after a sixty-fourth of the graph's work); five mutation controls |
+| #9 incremental minimum spanning forest | FIXED | Decision 61: `SpanningForest` on persistent parent links (cycle rule, smaller-side cut rule, budgeted rebuilds); Rust tests against Kruskal on a map model and a cycle-property certificate over random branching histories, Python against NetworkX; official 12.8–498× except `chain` (1.45× / 0.63×); two mutation controls |
+| #10 incremental dominator trees | FIXED | Decision 62: depth-based search for insertions, local Lengauer–Tarjan for removals (dynamic), O(log depth) dominance; tests against the definition on about 7,200 versions and against `dominator_tree`; official insertions 366–705×, `cfg` 15.2× / 4.42×, shallow-tree deletions and component-waking insertions rebuild (0.80–1.03×); one mutation control |
+| #11 chunked persistent storage | FIXED | Decision 63: node-trie leaves of 8 entries, adjacency blocks of 16–64 entries for lists longer than 64. Graph storage per retained branch (exact, `chronograph-bench storage`, before measured by cherry-picking the tool onto `ec08577`): −45.9% to −50.2% (non-hub), −58.7% to −72.1% (hub); retained sibling of C −3.5% to −40.8% (shortest paths), −11.5% to −20.2% (connectivity); base live bytes +0.74% to +1.18%; ingestion median +3.7%; fresh builds +2–5%; core-number updates +6% to +53% (leaf-width experiment: 32-entry leaves restore them, 16-entry leaves keep most of the cost; 8 kept, see decision 63); canonical bytes, digests, commit IDs and index results unchanged (golden test); two mutation controls |
+| #12 Resilience Lab extensions | DONE (6 of 7) | Stratified rare-event sampling, annual rates (EAL, return levels), recovery chains (lost pallet-days), exact portfolio search (greedy gap 10.2% at ¥150B), stable minimum cuts, fragments from `Paths.diff`; the page checked in a browser by the implementing session; multicommodity flows split off as #257 (they need an LP) |
+| #3 MSVC builds locally | BLOCKED | Build Tools 2026 without the C++ workload and Windows SDK, no administrator rights; the `xwin` route needs the owner to accept Microsoft's license terms. MSVC stays covered by CI. Issue commented and labelled `blocked` |
+| #7 full target benchmark profile | BLOCKED | Needs a dedicated host (several hundred hours); hosted runners would confound the paired method ratios. Commented and labelled `blocked` |
+
+Verification of `58a0011` (local unless noted): quick 18/18 `build/evidence/quick-20261222T041818Z/`;
+`cargo test --release --locked` 581 passed, 4 ignored (53 suites); rustdoc `-D warnings` and doc
+tests (47 + 0 + 1); mutation controls **52/52** caught `build/evidence/mutation-controls-20261222T041818Z/`;
+MSRV 1.88.0 build and 141 library tests; Python 398 tests (1 free-threaded-only skip) against a
+freshly installed wheel with NetworkX and NumPy required, stubtest, `mypy --strict` (45 files);
+the `wasm32` build and its Node.js smoke test (21 + 8 checks); the Pages build steps (site tests,
+demo data, Resilience Lab data in 35.6 s, 524 KiB); dist on all seven interpreters **106/106**
+`build/evidence/dist-20261222T043223Z/` (398 Python tests each, installed files equal the wheel's).
+CI run 50970713799 (`workflow_dispatch` on branch `integration/remaining-issues` = `58a0011`):
+**28/28 jobs green** after re-running macOS jobs that no hosted runner picked up (three attempts);
+full profile 49/49 with core line coverage **95.45% (34,251/35,882 lines)**, versioned core 94.34%,
+algorithm library 96.52%, mutation controls 52/52, property campaign 1,000 + 1,000 histories.
+
+Official benchmarks (`build/bench/official-20261222.log`), all with `--generator gen-v1` (the plans
+of the 0.2/0.3 runs), 1 warm-up + 5 repetitions, every result verified, 0 failed processes, back to
+back in the order base / 0.4.0 / 0.4.0 dynamic / base dynamic / base indexes / 0.4.0 indexes
+(13:45–16:44 JST): `standard-20261222-base`, `standard-20261222`, `standard-20261222-dynamic`,
+`standard-20261222-base-dynamic`, `indexes-standard-20261222-base`, `indexes-standard-20261222`;
+method A drift 1.00–1.01× (geometric means). Tables in
+[docs/performance.md](docs/performance.md#040-runs-after-issues-5-8-and-11) (generated with
+`scripts/bench_report.py --update-docs`) and the [index runs](docs/performance.md#040-index-runs).
+*Correction:* an unrelated Node.js test process of another project (PID 38052, started 2026-12-20
+12:56) kept one hardware thread busy during these runs and during the published 0.2 and 0.3 runs,
+whose run-hygiene note said no builds or tests ran; it was not stopped because it is not this
+project's. A runaway Python process of this session (started 2026-12-21 07:21, a full core for 27
+hours) was stopped before the runs.
+
+Next commands: `python scripts/verify.py --profile quick`; `python scripts/verify.py --profile dist`;
+`python scripts/mutation_controls.py`; the 0.4.0 benchmark commands under
+[Reproduce](docs/performance.md#reproduce).
+
 ## Repository review campaign (complete, 2026-12-22)
 
 The owner asked for an all-round review of the repository by gpt-6.3-astra (1M context, maximum

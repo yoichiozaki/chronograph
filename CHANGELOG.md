@@ -142,8 +142,46 @@ lists the remaining limits and their reasons.
   processes and remote clients together) never lose a commit. Uses only the standard library.
   `python -m chronograph serve PATH` runs a server from the shell (token from
   `CHRONOGRAPH_TOKEN`).
+- **Incremental minimum spanning forest** (`SpanningForest`, `spanning_forest`; Rust and Python;
+  [semantics](docs/semantics.md#analytics-indexes); [decision 61](docs/decisions.md); #9): keeps
+  `minimum_spanning_forest` (same edges, weights, tie order and format) current across versions on
+  persistent parent links. Inserted and cheaper edges replace the heaviest edge of their tree path
+  (alternating climbs that cost the path length); with `policy="dynamic"`, removed and more
+  expensive forest edges are replaced by the lightest edge crossing the cut, found by reading the
+  smaller side. `edges()`, `edge_count`, `total_weight`, `in_forest(u, v)`; stats add `tree_steps`,
+  `inserted_edges`, `removed_edges`, `swapped_edges` and `reconnected_edges`; updates beyond
+  `max(4096, bound + 2m)` units of work rebuild with a reason. No polylogarithmic bound: on the
+  standard benchmark graphs updates were 12.8–498× faster than fresh builds, except on the
+  path-shaped forest of `chain` (insertions 1.45×, deletions 0.63× as most of them rebuild).
+- **Incremental dominator trees** (`Dominators`, `dominators(snapshot, root, *, policy)`; Rust and
+  Python; [decision 62](docs/decisions.md); #10): a persistent dominator-tree index that follows
+  versions with `at()`. Insertions are incremental under both policies (the depth-based search of
+  Georgiadis et al.; Lengauer–Tarjan on newly reachable parts); with `policy="dynamic"` removals
+  recompute only the dominated subtrees they touch. Results always equal `dominator_tree`; `idom`,
+  `dominates` (`O(log depth)`), `is_reachable`, `tree`, `reachable_count`, and `stats` with work
+  counters and rebuild reasons. Unchanged tree entries are shared between versions. On the
+  standard benchmark graphs insertions were 366–705× faster than fresh builds and on a
+  control-flow workload 15.2× (deletions 4.42×); removals under the shallow trees of random graphs
+  rebuild (0.99–1.03×), and insertions that make whole components reachable exceed the work budget
+  (0.80×).
+- Rust diagnostics: `Snapshot::storage_footprint` (`StorageFootprint`) counts the heap bytes of a
+  version's graph storage that another version does not share, by kind of allocation;
+  `chronograph-bench storage` reports them per retained branch ([decision 63](docs/decisions.md)).
+- Benchmarks: `chronograph-bench indexes --index msf|dom` and the control-flow workload `cfg`;
+  `scripts/bench_indexes.py` reports per-cohort rebuild counts and a deterministic work ratio
+  (C/B: adjacency entries examined, parent links too for the spanning forest).
+- **Resilience Lab** ([docs](docs/resilience-lab.md); #12): stratified rare-event samples (299
+  strata of the event generator with exact probabilities and conditional draws), so that all 17
+  projects show their value; illustrative annual rates per hazard kind and area with expected
+  annual loss, standard errors, an exceedance curve and return levels on an independent sample;
+  recovery over time along chains of branches followed with `at()` (lost pallet-days); planning
+  on expected annual loss with exact screening, a lazy greedy and a branch-and-bound search that
+  reports the greedy gap (10.2% at ¥150B in the reference run); critical lanes are those in every
+  minimum cut; fragments derived from `Paths.diff`; an Annual tab on the page. Multicommodity
+  flows need a linear program and are tracked in #257.
 - Sixteen more mutation controls (35 in total) for the new features, three of them in the
-  WebAssembly protocol, and four more (39) for replication over HTTP.
+  WebAssembly protocol, four more (39) for replication over HTTP, and thirteen more (52) for the
+  spanning forest, the dominator trees, the update paths of #5 and #8 and the storage layout.
 
 ### Changed
 
@@ -197,6 +235,36 @@ lists the remaining limits and their reasons.
   domains (#178, #240) and `quotient_graph` weights that do not fit 64 bits raise
   `LimitExceededError` (#141); `pagerank` and `label_propagation` raise `InvalidValueError` for an
   iteration limit out of range and `TypeError` for non-numeric parameters, like `pagerank_index`.
+- **Less memory per retained version** ([decision 63](docs/decisions.md); #11): node-trie leaves
+  hold 8 entries instead of 32, and adjacency lists of more than 64 neighbours are lists of
+  immutable blocks of 16–64 entries, so an edit copies the touched blocks and the block list
+  instead of the whole list. Measured before and after on the same day: the graph storage a
+  retained branch of 30 or 100 edits adds is 46–50% smaller (59–72% where edits touch hubs), and a
+  retained sibling of the standard benchmark's shortest-path index 3.5–41% smaller; the base
+  version holds 0.7–1.2% more live bytes, ingestion takes a median 3.7% longer and fresh builds
+  2–5% longer, and updates that visit many nodes are slower (core numbers 6–53%, shortest-path
+  local edits from 13% faster to 9% slower). Canonical bytes, content digests, commit IDs and all
+  algorithm and index results are unchanged.
+- **Shortest-path indexes** ([decision 59](docs/decisions.md); #5): an update switches to its dense
+  working array after `max(256, bound / 16)` label writes, repeated writes included (previously
+  4,096 distinct labels), and then continues in the same Dijkstra loop as a fresh build. Distances,
+  paths and work counters are unchanged; `stats["densified"]` is set for more updates, and for
+  densified updates `copied_blocks` counts only the label-trie nodes of the result. An edit that
+  improves nearly every distance now breaks even with a fresh build (`chain` global 0.80 → 1.01×,
+  `chain` decrease 0.91 → 1.08×, `grid` global 0.87 → 0.99×).
+- **`StrongComponents`** ([decision 60](docs/decisions.md); #8): multi-node components keep a
+  certificate (the out-tree and in-tree of the Tarjan run that found them) and boundary lists. A
+  removed tree arc is replaced in `O(degree)` by an arc to or from a node closer to the root
+  (`stats["tree_repairs"]`, new); bypass searches run only when no such arc exists. Ordered
+  searches cross components through their boundary lists; arcs across a quarter of the
+  topological order are processed first with a budget of a sixty-fourth of the graph; a back arc
+  out of a source component or into a sink moves that end without a search. The certificates take
+  24 bytes per member of a multi-node component. Results are unchanged; ring deletions 0.63 →
+  4.33× and insertions on `components` 0.75 → 77.9× a fresh build, `chain` insertions 0.65 → 0.95×
+  (every update still rebuilds, sooner).
+- **`MaxFlow`** (#8): a previous flow of 0 gets a short search from the new arcs; once the sink is
+  reachable or that budget is spent, the update solves from zero and reports a rebuild with that
+  reason instead of an incremental update (0.92 → 0.99× on the zero-flow cohort).
 
 ### Fixed
 
