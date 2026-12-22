@@ -1,0 +1,509 @@
+//! Regular-expression tests: the examples of XPath F&O 3.1 (`fn:matches`, `fn:replace`, the
+//! flags), XML Schema classes, errors, linear time, and a differential test against an
+//! independent backtracking matcher on random patterns.
+
+use super::Regex;
+
+fn matches(text: &str, pattern: &str, flags: &str) -> bool {
+    Regex::new(pattern, flags)
+        .unwrap_or_else(|e| panic!("{pattern:?}: {e}"))
+        .is_match(text)
+}
+
+fn replace(text: &str, pattern: &str, replacement: &str, flags: &str) -> String {
+    Regex::new(pattern, flags)
+        .unwrap_or_else(|e| panic!("{pattern:?}: {e}"))
+        .replace(text, replacement)
+        .unwrap_or_else(|e| panic!("{pattern:?} / {replacement:?}: {e}"))
+}
+
+fn rejected(pattern: &str, flags: &str) -> String {
+    match Regex::new(pattern, flags) {
+        Ok(_) => panic!("{pattern:?} with flags {flags:?} was accepted"),
+        Err(e) => e.to_string(),
+    }
+}
+
+const POEM: &str = "Kaum hat dies der Hahn gesehen,\nFängt er auch schon an zu krähen:\nKikeriki! Kikikerikih!!\nTschi, tschi, tschi, tschi!";
+
+#[test]
+fn xpath_matches_examples() {
+    assert!(matches("abracadabra", "bra", ""));
+    assert!(matches("abracadabra", "^a.*a$", ""));
+    assert!(!matches("abracadabra", "^bra", ""));
+    assert!(!matches(POEM, "Kaum.*krähen", ""));
+    assert!(matches(POEM, "Kaum.*krähen", "s"));
+    assert!(matches(POEM, "^Kaum.*gesehen,$", "m"));
+    assert!(!matches(POEM, "^Kaum.*gesehen,$", ""));
+    assert!(matches(POEM, "kiki", "i"));
+    assert!(matches("helloworld", "hello world", "x"));
+    assert!(!matches("helloworld", "hello[ ]world", "x"));
+    assert!(matches("hello world", "hello\\ sworld", "x"));
+    assert!(!matches("hello world", "hello world", "x"));
+    assert!(!matches("abcd", ".*", "q"));
+    assert!(matches("Mr. B. Obama", "B. OBAMA", "iq"));
+}
+
+#[test]
+fn xpath_replace_examples() {
+    assert_eq!(replace("abracadabra", "bra", "*", ""), "a*cada*");
+    assert_eq!(replace("abracadabra", "a.*a", "*", ""), "*");
+    assert_eq!(replace("abracadabra", "a.*?a", "*", ""), "*c*bra");
+    assert_eq!(replace("abracadabra", "a", "", ""), "brcdbr");
+    assert_eq!(
+        replace("abracadabra", "a(.)", "a$1$1", ""),
+        "abbraccaddabbra"
+    );
+    assert_eq!(replace("AAAA", "A+", "b", ""), "b");
+    assert_eq!(replace("AAAA", "A+?", "b", ""), "bbbb");
+    assert_eq!(replace("darted", "^(.*?)d(.*)$", "$1c$2", ""), "carted");
+    assert_eq!(
+        replace("abcd", "(ab)|(a)", "[1=$1][2=$2]", ""),
+        "[1=ab][2=]cd"
+    );
+    assert_eq!(replace("a\\b\\c", "\\", "\\\\", "q"), "a\\\\b\\\\c");
+    assert_eq!(replace("a/b/c", "/", "$", "q"), "a$b$c");
+    let e = Regex::new(".*?", "").unwrap().replace("abracadabra", "$1");
+    assert!(e.unwrap_err().to_string().contains("empty string"));
+    // The last iteration of a repeated group is captured; numbers beyond the groups.
+    assert_eq!(replace("abc", "(.)+", "$1", ""), "c");
+    assert_eq!(replace("abc", "(b)", "<$12>", ""), "a<b2>c");
+    assert_eq!(replace("abc", "(b)", "<$5>", ""), "a<>c");
+    assert_eq!(replace("abc", "(?:b)", "<$1>", ""), "a<>c");
+    assert_eq!(replace("a$c", "\\$", "\\$\\\\", ""), "a$\\c");
+    for bad in ["$", "\\x", "a\\", "$x"] {
+        let e = Regex::new("b", "")
+            .unwrap()
+            .replace("abc", bad)
+            .unwrap_err();
+        assert!(e.to_string().contains("invalid replacement"), "{bad}: {e}");
+    }
+}
+
+#[test]
+fn case_insensitivity_follows_case_variants() {
+    // A range matches the case variants of its characters, also in subtractions and
+    // negations; categories are unaffected.
+    assert!(matches("k", "^[A-Z]$", "i"));
+    assert!(matches("\u{212A}", "^[A-Z]$", "i"));
+    assert!(matches("\u{212A}", "^k$", "i"));
+    assert!(matches("B", "^[A-Z-[IO]]$", "i") && matches("b", "^[A-Z-[IO]]$", "i"));
+    assert!(!matches("i", "^[A-Z-[IO]]$", "i") && !matches("O", "^[A-Z-[IO]]$", "i"));
+    assert!(!matches("q", "^[^Q]$", "i") && matches("r", "^[^Q]$", "i"));
+    assert!(!matches("a", "\\p{Lu}", "i"));
+    assert!(matches("ÉCOLE", "^école$", "i"));
+    assert!(!matches("k", "^[A-Z]$", ""));
+}
+
+#[test]
+fn multi_line_anchors_follow_xpath() {
+    // `$` matches before a newline, and at the end only without a final newline; `^` after a
+    // newline that is not the last character.
+    let ends = |text: &str| {
+        let re = Regex::new("$", "m").unwrap();
+        let mut out = Vec::new();
+        for i in 0..=text.len() {
+            if let Some(m) = re.find_at(text, i)
+                && !out.contains(&m.start())
+            {
+                out.push(m.start());
+            }
+        }
+        out
+    };
+    assert_eq!(ends("ab\ncd"), vec![2, 5]);
+    assert_eq!(ends("ab\n"), vec![2]);
+    assert_eq!(ends(""), vec![0]);
+    assert!(matches("ab\n", "b$", "m"));
+    assert!(!matches("ab\n", "b$", ""));
+    assert!(!matches("ab\n", "\\n^", "m"));
+    assert!(matches("ab\nc", "\\n^c", "m"));
+    assert!(matches("a\r\nb", "^a.$", "ms") && !matches("a\r\nb", "a.", ""));
+}
+
+#[test]
+fn xml_schema_classes() {
+    assert!(matches("٣", "^\\d$", ""));
+    assert!(!matches("Ⅻ", "^\\d$", ""));
+    assert!(matches("x_1", "^\\w\\W\\d$", ""));
+    assert!(matches("é", "^\\w$", "") && !matches("!", "\\w", ""));
+    assert!(matches(":a-1", "^\\i\\c*$", "") && !matches("1a", "^\\i", ""));
+    assert!(matches(" \t", "^\\s+$", "") && !matches("\u{A0}", "\\s", ""));
+    assert!(matches("é", "^\\p{IsLatin-1Supplement}$", ""));
+    assert!(matches("é", "^\\P{IsBasicLatin}$", ""));
+    assert!(matches("aé", "^[\\p{L}-[\\p{IsLatin-1Supplement}]]é$", ""));
+    assert!(matches("-", "^[-a]$", "") && matches("-", "^[a-]$", ""));
+    assert!(matches("b", "^[a-z-[aeiou]]$", "") && !matches("e", "^[a-z-[aeiou]]$", ""));
+    assert!(matches("^", "^[\\^]$", "") && matches("x^", "^[x^]+$", ""));
+    assert!(matches("$", "^\\$$", ""));
+    assert!(matches("a{b}", "^a\\{b\\}$", ""));
+    assert!(matches("a]", "^a[\\]]$", ""));
+}
+
+#[test]
+fn invalid_patterns_are_rejected_with_positions() {
+    for (pattern, flags, needle) in [
+        ("(a", "", "unbalanced '('"),
+        ("a)", "", "unbalanced ')'"),
+        ("*a", "", "nothing to repeat"),
+        ("a**", "", "nothing to repeat"),
+        ("a{2,1}", "", "below its minimum"),
+        ("a{1001}", "", "at most 1000"),
+        ("a{", "", "needs a number"),
+        ("a}", "", "must be escaped"),
+        ("a]", "", "must be escaped"),
+        ("(a)\\1", "", "back-references"),
+        ("(?=a)", "", "non-capturing"),
+        ("[a", "", "unterminated"),
+        ("[]", "", "empty character class"),
+        ("[a-c-e]", "", "'-' must be escaped"),
+        ("[z-a]", "", "out of order"),
+        ("[a[b]]", "", "'[' must be escaped"),
+        ("\\p{Foo}", "", "unknown character property"),
+        ("\\q", "", "invalid escape"),
+        ("a\\", "", "unfinished escape"),
+        ("a", "g", "invalid flag"),
+    ] {
+        let e = rejected(pattern, flags);
+        assert!(e.contains(needle), "{pattern:?}: {e}");
+    }
+    assert!(rejected("ab(c", "").contains("at character 4"));
+}
+
+#[test]
+fn matching_takes_linear_time() {
+    let long = "a".repeat(20_000);
+    let start = std::time::Instant::now();
+    assert!(!matches(&long, "(a*)*b", ""));
+    assert!(!matches(&long, "(a|aa)*c", ""));
+    assert!(!matches(&long, "^(a?){30}a{30}b$", ""));
+    assert!(start.elapsed() < std::time::Duration::from_secs(20));
+    assert!(rejected("(((a{100}){100}){100})", "").contains("too large"));
+}
+
+#[test]
+fn finds_are_leftmost_first() {
+    let re = Regex::new("a|ab", "").unwrap();
+    assert_eq!(re.find("xab").map(|m| m.range()), Some(1..2));
+    let re = Regex::new("ab|a", "").unwrap();
+    assert_eq!(re.find("xab").map(|m| m.as_str()), Some("ab"));
+    let re = Regex::new("b*?", "").unwrap();
+    assert_eq!(re.find("bbb").map(|m| m.range()), Some(0..0));
+    let re = Regex::new("é+", "").unwrap();
+    assert_eq!(re.find("xéé!").map(|m| m.range()), Some(1..5));
+    assert_eq!(Regex::new("(a)(?:b)(c)", "").unwrap().group_count(), 2);
+    assert!(Regex::new("", "").unwrap().is_match("anything"));
+    // Loops whose body matches the empty string: the language and the leftmost start are
+    // exact; the end can differ from backtracking engines (documented).
+    let re = Regex::new("(?:a*?)+", "").unwrap();
+    assert_eq!(re.find("aab").map(|m| m.start()), Some(0));
+    let re = Regex::new("(a|)+b", "").unwrap();
+    assert_eq!(re.find("aab").map(|m| m.range()), Some(0..3));
+}
+
+/// A small independent model: random patterns over `a`, `b` and `c` with their reference
+/// semantics, matched by backtracking in leftmost-first order.
+mod model {
+    #[derive(Clone, Debug)]
+    pub(super) enum Re {
+        Char(char),
+        Class(Vec<char>, bool),
+        Dot,
+        Start,
+        End,
+        Group(Box<Re>, usize),
+        Cat(Vec<Re>),
+        Alt(Vec<Re>),
+        Rep(Box<Re>, usize, Option<usize>, bool),
+    }
+
+    pub(super) struct Rng(pub(super) u64);
+
+    impl Rng {
+        pub(super) fn below(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % n
+        }
+    }
+
+    pub(super) fn generate(rng: &mut Rng, depth: u32, groups: &mut usize) -> Re {
+        let leaf = depth == 0 || rng.below(3) == 0;
+        if leaf {
+            return match rng.below(8) {
+                0..=3 => Re::Char(b"abc"[rng.below(3) as usize] as char),
+                4 => {
+                    let mut set: Vec<char> = "abc".chars().filter(|_| rng.below(2) == 0).collect();
+                    if set.is_empty() {
+                        set.push('a');
+                    }
+                    Re::Class(set, rng.below(3) == 0)
+                }
+                5 => Re::Dot,
+                6 => Re::Start,
+                _ => Re::End,
+            };
+        }
+        match rng.below(4) {
+            0 => {
+                *groups += 1;
+                let k = *groups;
+                Re::Group(Box::new(generate(rng, depth - 1, groups)), k)
+            }
+            1 => Re::Cat(
+                (0..2 + rng.below(2))
+                    .map(|_| generate(rng, depth - 1, groups))
+                    .collect(),
+            ),
+            2 => Re::Alt((0..2).map(|_| generate(rng, depth - 1, groups)).collect()),
+            _ => {
+                let (min, max) = match rng.below(4) {
+                    0 => (0, None),
+                    1 => (1, None),
+                    2 => (0, Some(1)),
+                    _ => {
+                        let lo = rng.below(3) as usize;
+                        (lo, Some(lo + rng.below(3) as usize))
+                    }
+                };
+                // Quantified anchors and groups are fine in the syntax; keep the atom grouped.
+                let inner = match generate(rng, depth - 1, groups) {
+                    r @ (Re::Group(..) | Re::Char(_) | Re::Class(..) | Re::Dot) => r,
+                    r => Re::Group(Box::new(r), usize::MAX),
+                };
+                // Unbounded loops over a body that can match the empty string are where Pike
+                // VMs and backtracking engines legitimately differ (see the module
+                // documentation); bound them.
+                let max = match max {
+                    None if nullable(&inner) => Some(min + rng.below(3) as usize),
+                    m => m,
+                };
+                Re::Rep(Box::new(inner), min, max, rng.below(3) != 0)
+            }
+        }
+    }
+
+    pub(super) fn nullable(r: &Re) -> bool {
+        match r {
+            Re::Char(_) | Re::Class(..) | Re::Dot => false,
+            Re::Start | Re::End => true,
+            Re::Group(inner, _) => nullable(inner),
+            Re::Cat(items) => items.iter().all(nullable),
+            Re::Alt(branches) => branches.iter().any(nullable),
+            Re::Rep(inner, min, _, _) => *min == 0 || nullable(inner),
+        }
+    }
+
+    pub(super) fn render(r: &Re, out: &mut String) {
+        match r {
+            Re::Char(c) => out.push(*c),
+            Re::Class(set, neg) => {
+                out.push('[');
+                if *neg {
+                    out.push('^');
+                }
+                out.extend(set.iter());
+                out.push(']');
+            }
+            Re::Dot => out.push('.'),
+            Re::Start => out.push('^'),
+            Re::End => out.push('$'),
+            Re::Group(inner, k) => {
+                out.push_str(if *k == usize::MAX { "(?:" } else { "(" });
+                render(inner, out);
+                out.push(')');
+            }
+            Re::Cat(items) => {
+                for i in items {
+                    // Alternations inside a sequence need a group.
+                    if let Re::Alt(_) = i {
+                        out.push_str("(?:");
+                        render(i, out);
+                        out.push(')');
+                    } else {
+                        render(i, out);
+                    }
+                }
+            }
+            Re::Alt(branches) => {
+                for (i, b) in branches.iter().enumerate() {
+                    if i > 0 {
+                        out.push('|');
+                    }
+                    render(b, out);
+                }
+            }
+            Re::Rep(inner, min, max, greedy) => {
+                render(inner, out);
+                match (min, max) {
+                    (0, None) => out.push('*'),
+                    (1, None) => out.push('+'),
+                    (0, Some(1)) => out.push('?'),
+                    (lo, Some(hi)) => out.push_str(&format!("{{{lo},{hi}}}")),
+                    (lo, None) => out.push_str(&format!("{{{lo},}}")),
+                }
+                if !greedy {
+                    out.push('?');
+                }
+            }
+        }
+    }
+
+    pub(super) type Caps = Vec<Option<(usize, usize)>>;
+
+    /// Backtracking in continuation-passing style: `k` gets the position and captures after
+    /// `r` and must say whether the rest of the pattern matched.
+    fn m(
+        r: &Re,
+        s: &[char],
+        i: usize,
+        caps: &mut Caps,
+        k: &mut dyn FnMut(usize, &mut Caps) -> bool,
+    ) -> bool {
+        match r {
+            Re::Char(c) => i < s.len() && s[i] == *c && k(i + 1, caps),
+            Re::Class(set, neg) => i < s.len() && set.contains(&s[i]) != *neg && k(i + 1, caps),
+            Re::Dot => i < s.len() && s[i] != '\n' && s[i] != '\r' && k(i + 1, caps),
+            Re::Start => i == 0 && k(i, caps),
+            Re::End => i == s.len() && k(i, caps),
+            Re::Group(inner, g) => {
+                let g = *g;
+                m(inner, s, i, caps, &mut |j, caps: &mut Caps| {
+                    if g == usize::MAX {
+                        return k(j, caps);
+                    }
+                    let old = caps[g];
+                    caps[g] = Some((i, j));
+                    if k(j, caps) {
+                        return true;
+                    }
+                    caps[g] = old;
+                    false
+                })
+            }
+            Re::Cat(items) => cat(items, s, i, caps, k),
+            Re::Alt(branches) => branches.iter().any(|b| m(b, s, i, caps, k)),
+            Re::Rep(inner, min, max, greedy) => rep(inner, *min, *max, *greedy, s, i, caps, k),
+        }
+    }
+
+    fn cat(
+        items: &[Re],
+        s: &[char],
+        i: usize,
+        caps: &mut Caps,
+        k: &mut dyn FnMut(usize, &mut Caps) -> bool,
+    ) -> bool {
+        match items.split_first() {
+            None => k(i, caps),
+            Some((first, rest)) => m(first, s, i, caps, &mut |j, caps: &mut Caps| {
+                cat(rest, s, j, caps, k)
+            }),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rep(
+        r: &Re,
+        min: usize,
+        max: Option<usize>,
+        greedy: bool,
+        s: &[char],
+        i: usize,
+        caps: &mut Caps,
+        k: &mut dyn FnMut(usize, &mut Caps) -> bool,
+    ) -> bool {
+        if min > 0 {
+            return m(r, s, i, caps, &mut |j, caps: &mut Caps| {
+                rep(r, min - 1, max.map(|x| x - 1), greedy, s, j, caps, k)
+            });
+        }
+        if max == Some(0) {
+            return k(i, caps);
+        }
+        // An iteration of an unbounded loop must consume something (the Pike VM does not
+        // re-enter a loop at the position it entered it); the optional copies of a bounded
+        // repetition are separate instructions and may match the empty string.
+        let unbounded = max.is_none();
+        let more = |caps: &mut Caps, k: &mut dyn FnMut(usize, &mut Caps) -> bool| {
+            m(r, s, i, caps, &mut |j, caps: &mut Caps| {
+                (j > i || !unbounded) && rep(r, 0, max.map(|x| x - 1), greedy, s, j, caps, k)
+            })
+        };
+        let order = if greedy { [true, false] } else { [false, true] };
+        order
+            .into_iter()
+            .any(|iterate| if iterate { more(caps, k) } else { k(i, caps) })
+    }
+
+    /// The leftmost-first match: its span and the captures of groups 1.. in order.
+    pub(super) fn find(r: &Re, groups: usize, text: &str) -> Option<((usize, usize), Caps)> {
+        let s: Vec<char> = text.chars().collect();
+        for start in 0..=s.len() {
+            let mut caps: Caps = vec![None; groups + 1];
+            let mut end = None;
+            let mut best: Caps = Vec::new();
+            if m(r, &s, start, &mut caps, &mut |j, caps: &mut Caps| {
+                end = Some(j);
+                best = caps.clone();
+                true
+            }) {
+                return Some(((start, end.expect("end")), best));
+            }
+        }
+        None
+    }
+}
+
+#[test]
+fn random_patterns_agree_with_a_backtracking_model() {
+    use model::*;
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    let mut checked = 0;
+    for _ in 0..3000 {
+        let mut groups = 0;
+        let re = generate(&mut rng, 4, &mut groups);
+        let mut pattern = String::new();
+        render(&re, &mut pattern);
+        let compiled = Regex::new(&pattern, "").unwrap_or_else(|e| panic!("{pattern}: {e}"));
+        assert_eq!(compiled.group_count(), groups, "{pattern}");
+        for _ in 0..8 {
+            let len = rng.below(7) as usize;
+            let text: String = (0..len)
+                .map(|_| b"abc"[rng.below(3) as usize] as char)
+                .collect();
+            let expected = find(&re, groups, &text);
+            let got = compiled.find(&text).map(|m| (m.start(), m.end()));
+            assert_eq!(
+                got,
+                expected.as_ref().map(|(span, _)| *span),
+                "find {pattern:?} in {text:?}"
+            );
+            assert_eq!(
+                compiled.is_match(&text),
+                expected.is_some(),
+                "{pattern:?} {text:?}"
+            );
+            if let Some((span, caps)) = expected
+                && groups > 0
+                && !compiled.is_match("")
+            {
+                // The captures of the first match, read through replace(): its replacement
+                // follows the text before the match.
+                let template: String = (1..=groups).map(|g| format!("<${g}>")).collect();
+                let replaced = compiled.replace(&text, &template).unwrap();
+                let first: String = caps[1..]
+                    .iter()
+                    .map(|c| format!("<{}>", c.map_or("", |(a, b)| &text[a..b])))
+                    .collect();
+                assert!(
+                    replaced[span.0..].starts_with(&first),
+                    "{pattern:?} on {text:?}: {replaced:?} should continue with {first:?}"
+                );
+            }
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 24_000);
+}

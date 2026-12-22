@@ -95,8 +95,9 @@ chronograph.wasm is the Chronograph engine (the crates chronograph-wasm and chro
 compiled for wasm32-unknown-unknown, and chronograph.js is its JavaScript wrapper. Both are part of
 Chronograph, which is licensed under "MIT OR Apache-2.0" (LICENSE-MIT and LICENSE-APACHE, next to
 this file). The engine has no dependencies of its own, but it statically links the Rust standard
-library of its target and the code that library is built from: the components below. Keep this
-file and the two license files with the module and the wrapper when you redistribute them.
+library of its target and the code that library is built from, and chronograph-core compiles in
+data of the Unicode Character Database: the components below. Keep this file and the two license
+files with the module and the wrapper when you redistribute them.
 
 This file is written by scripts/build_site.py with the site. The notices of the Python wheels, whose
 extension module links other code, are in THIRD-PARTY-NOTICES.txt of the source repository.
@@ -178,6 +179,7 @@ def engine_notices() -> str:
     for name, (source, copyright_line) in sorted(STD_CRATES.items()):
         title = f"{name} (a dependency of the Rust standard library)"
         parts.append(notices.section(title, "MIT OR Apache-2.0", source, f"{copyright_line}\n\n{mit}"))
+    parts.append(notices.unicode_section())
     return "\n".join(parts)
 
 

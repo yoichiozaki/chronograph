@@ -85,7 +85,14 @@ class SiteBuild(unittest.TestCase):
         text = (playground / "THIRD-PARTY-NOTICES.txt").read_text(encoding="utf-8")
         mit = third_party_notices.mit_permission()
         self.assertIn(f"Copyright (c) The Rust Project Developers\n\n{mit}", text)
-        for component in ("compiler_builtins", "Jorge Aparicio", "Sun Microsystems", "Alex Crichton", "Amanieu"):
+        for component in (
+            "compiler_builtins",
+            "Jorge Aparicio",
+            "Sun Microsystems",
+            "Alex Crichton",
+            "Amanieu",
+            "Unicode Character Database",
+        ):
             self.assertIn(component, text)
         self.assertNotIn("pyo3", text.lower())
         # The Playground links the three files next to it, so they resolve offline.
