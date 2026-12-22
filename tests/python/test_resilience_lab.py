@@ -85,13 +85,17 @@ class ResilienceLab(unittest.TestCase):
     def test_every_evaluation_matched_a_recomputation(self) -> None:
         # check_every=1: every evaluation of both full assessments was recomputed from scratch
         # (KPIs and cut-off customers), outcomes reused from the digest cache included; a mismatch
-        # raises inside the run.
+        # raises inside the run. With check_every=1 every derived project state (planning sample,
+        # independent sample and the portfolio on the main events) was rebuilt from scratch too.
         engine = self.report["engine"]
         self.assertEqual(engine["checked"], 2 * SMALL.events - engine["cache_hits"])
         self.assertEqual(engine["checked_reused"], engine["cache_hits"])
         self.assertGreater(engine["cache_hits"], 0)
         self.assertGreater(engine["modes"]["max_flow"]["incremental"], 0)
         self.assertGreater(engine["modes"]["sssp"]["incremental"], 0)
+        recovered = engine["recovery"]
+        self.assertGreater(recovered["candidate_states"], 0)
+        self.assertEqual(recovered["checked"], recovered["candidate_states"])
 
     def test_reused_outcomes_are_recomputed_when_checked(self) -> None:
         net, counters = network.generate(7, density=0.1)

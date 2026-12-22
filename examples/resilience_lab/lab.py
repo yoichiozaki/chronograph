@@ -294,7 +294,7 @@ class Lab:
         main, starts = self._assess_main(now, events, cache)
         self._stage("main risk assessment", t)
         t = time.perf_counter()
-        main_planner = self._planner(events, [1 / len(events)] * len(events), current)
+        main_planner = self._planner(events, [1 / len(events)] * len(events), current, check=True)
         quiet = {i for i, o in enumerate(main) if o.kpi.unserved == 0}
         main_base = main_planner.base(current, now.flow, first=starts, skip=quiet)
         self._stage("recovery of the main events", t)
