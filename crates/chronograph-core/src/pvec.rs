@@ -328,22 +328,37 @@ impl<S: Slot> PVec<S> {
 
     /// Builds a trie holding exactly `dense` (vacant beyond its end) that reuses every leaf and
     /// branch of `base` whose contents are unchanged, so the result shares untouched regions with
-    /// `base` exactly as path copying would. `base` must not hold non-vacant slots at or beyond
-    /// `dense.len()`. `O(dense.len())`. Newly allocated trie nodes are counted in `stats.copied`.
-    pub(crate) fn from_dense_sharing(dense: &[S], base: &Self, stats: &mut CopyStats) -> Self
+    /// `base` exactly as path copying would, and returns it with the number of slots whose
+    /// contents differ from `base`. `base` must not hold non-vacant slots at or beyond
+    /// `dense.len()`. `O(dense.len())`. Every newly allocated node (new roots of a taller trie
+    /// included) is counted in `stats`: as a copy where `base` had a node at that position, as
+    /// created otherwise.
+    pub(crate) fn from_dense_sharing(dense: &[S], base: &Self, stats: &mut CopyStats) -> (Self, u64)
     where
         S: PartialEq,
     {
-        let mut base = base.clone();
-        base.grow_to(dense.len().saturating_sub(1));
-        let len = dense.iter().filter(|s| !s.is_vacant()).count();
-        let root = build_sharing(dense, Some(&base.root), base.height, 0, stats)
-            .unwrap_or_else(|| Arc::new(Branch::empty(base.height)));
-        PVec {
-            root,
-            height: base.height,
-            len,
+        let mut height = base.height;
+        if let Some(last) = dense.iter().rposition(|s| !s.is_vacant()) {
+            while (last >> (BITS * (height + 1))) != 0 {
+                height += 1;
+            }
         }
+        let old = match height - base.height {
+            0 => Old::Node(&base.root),
+            above => Old::Above(&base.root, above),
+        };
+        let mut tally = Tally::default();
+        let root = build_sharing(dense, old, height, 0, stats, &mut tally).unwrap_or_else(|| {
+            stats.created += 1;
+            Arc::new(Branch::empty(height))
+        });
+        let len = base.len.checked_add_signed(tally.occupied);
+        let trie = PVec {
+            root,
+            height,
+            len: len.expect("occupied slots stay within usize"),
+        };
+        (trie, tally.differing)
     }
 
     /// Calls `f(index, old, new)` for every index whose slots may differ between `self` (old)
@@ -465,48 +480,108 @@ impl<S: Slot> PVec<S> {
     }
 }
 
+/// The base's node at one position of a trie being rebuilt by [`PVec::from_dense_sharing`].
+enum Old<'a, S> {
+    Absent,
+    Node(&'a Arc<Branch<S>>),
+    /// A level of a taller trie, `n` levels above the base's root: its first child leads down to
+    /// that root and every other child is absent.
+    Above(&'a Arc<Branch<S>>, u32),
+}
+
+impl<S> Clone for Old<'_, S> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<S> Copy for Old<'_, S> {}
+
+impl<'a, S> Old<'a, S> {
+    fn kid(self, k: usize) -> Old<'a, S> {
+        match self {
+            Old::Absent => Old::Absent,
+            Old::Node(node) => match &**node {
+                Branch::Inner(kids) => kids[k].as_ref().map_or(Old::Absent, Old::Node),
+                Branch::Leaves(_) => unreachable!("trie levels out of sync"),
+            },
+            Old::Above(root, n) if k == 0 => {
+                if n == 1 {
+                    Old::Node(root)
+                } else {
+                    Old::Above(root, n - 1)
+                }
+            }
+            Old::Above(..) => Old::Absent,
+        }
+    }
+
+    fn leaf(self, k: usize) -> Option<&'a Arc<Leaf<S>>> {
+        match self {
+            Old::Node(node) => match &**node {
+                Branch::Leaves(kids) => kids[k].as_ref(),
+                Branch::Inner(_) => unreachable!("trie levels out of sync"),
+            },
+            Old::Absent => None,
+            Old::Above(..) => unreachable!("a level above the base is never a leaf level"),
+        }
+    }
+}
+
+fn same_node<T>(new: &Option<Arc<T>>, old: Option<&Arc<T>>) -> bool {
+    match (new, old) {
+        (None, None) => true,
+        (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+        _ => false,
+    }
+}
+
+/// Slot-level differences found by [`build_sharing`]: slots whose contents changed, and the
+/// change in the number of occupied slots.
+#[derive(Default)]
+struct Tally {
+    differing: u64,
+    occupied: isize,
+}
+
 /// Recursive worker of [`PVec::from_dense_sharing`]: the subtree at `level` covering indices
-/// from `start`, reusing `base` (the node at the same position) when nothing below changed.
+/// from `start`, reusing the base's node at the same position (`old`) when nothing below
+/// changed.
 fn build_sharing<S: Slot + PartialEq>(
     dense: &[S],
-    base: Option<&Arc<Branch<S>>>,
+    old: Old<'_, S>,
     level: u32,
     start: usize,
     stats: &mut CopyStats,
+    tally: &mut Tally,
 ) -> Option<Arc<Branch<S>>> {
     if start >= dense.len() {
         // Nothing below is populated; a base subtree here can only hold vacant slots.
         return None;
     }
     let span = 1usize << (BITS * level);
-    let mut same = true;
-    let built = match base.map(|b| &**b) {
-        Some(Branch::Inner(kids)) => {
-            let kids: [Option<Arc<Branch<S>>>; FANOUT] = std::array::from_fn(|k| {
-                let child =
-                    build_sharing(dense, kids[k].as_ref(), level - 1, start + k * span, stats);
-                same &= ptr_eq_opt(&child, &kids[k]);
-                child
-            });
-            Branch::Inner(kids)
-        }
-        Some(Branch::Leaves(kids)) => {
-            let kids: [Option<Arc<Leaf<S>>>; FANOUT] = std::array::from_fn(|k| {
-                let child = share_leaf(dense, kids[k].as_ref(), start + k * FANOUT, stats);
-                same &= ptr_eq_opt(&child, &kids[k]);
-                child
-            });
-            Branch::Leaves(kids)
-        }
-        None if level == 1 => Branch::Leaves(std::array::from_fn(|k| {
-            share_leaf(dense, None, start + k * FANOUT, stats)
-        })),
-        None => Branch::Inner(std::array::from_fn(|k| {
-            build_sharing(dense, None, level - 1, start + k * span, stats)
-        })),
+    let mut same = matches!(old, Old::Node(_));
+    let built = if level == 1 {
+        Branch::Leaves(std::array::from_fn(|k| {
+            let prev = old.leaf(k);
+            let child = share_leaf(dense, prev, start + k * FANOUT, stats, tally);
+            same &= same_node(&child, prev);
+            child
+        }))
+    } else {
+        Branch::Inner(std::array::from_fn(|k| {
+            let prev = old.kid(k);
+            let child = build_sharing(dense, prev, level - 1, start + k * span, stats, tally);
+            same &= match prev {
+                Old::Node(node) => same_node(&child, Some(node)),
+                Old::Absent => child.is_none(),
+                Old::Above(..) => false,
+            };
+            child
+        }))
     };
-    if let (true, Some(b)) = (same, base) {
-        return Some(b.clone());
+    if same && let Old::Node(node) = old {
+        return Some(node.clone());
     }
     let empty = match &built {
         Branch::Inner(kids) => kids.iter().all(Option::is_none),
@@ -515,7 +590,11 @@ fn build_sharing<S: Slot + PartialEq>(
     if empty {
         return None;
     }
-    stats.copied += 1;
+    if matches!(old, Old::Node(_)) {
+        stats.copied += 1;
+    } else {
+        stats.created += 1;
+    }
     Some(Arc::new(built))
 }
 
@@ -524,31 +603,38 @@ fn share_leaf<S: Slot + PartialEq>(
     base: Option<&Arc<Leaf<S>>>,
     start: usize,
     stats: &mut CopyStats,
+    tally: &mut Tally,
 ) -> Option<Arc<Leaf<S>>> {
     let chunk = dense
         .get(start..)
         .map_or(&[][..], |rest| &rest[..rest.len().min(FANOUT)]);
-    let slot = |j: usize| chunk.get(j).cloned().unwrap_or_else(S::vacant);
-    if let Some(b) = base
-        && (0..FANOUT).all(|j| b.slots[j] == slot(j))
-    {
-        return Some(b.clone());
+    let vacant = S::vacant();
+    let mut differing = 0;
+    let mut occupied = false;
+    for j in 0..FANOUT {
+        let new = chunk.get(j).unwrap_or(&vacant);
+        let old = base.map_or(&vacant, |b| &b.slots[j]);
+        occupied |= !new.is_vacant();
+        if new != old {
+            differing += 1;
+            tally.occupied += isize::from(!new.is_vacant()) - isize::from(!old.is_vacant());
+        }
     }
-    if chunk.iter().all(Slot::is_vacant) {
+    tally.differing += differing;
+    if differing == 0 {
+        return base.cloned();
+    }
+    if !occupied {
         return None;
     }
-    stats.copied += 1;
-    Some(Arc::new(Leaf {
-        slots: std::array::from_fn(slot),
-    }))
-}
-
-fn ptr_eq_opt<T>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
-    match (a, b) {
-        (None, None) => true,
-        (Some(x), Some(y)) => Arc::ptr_eq(x, y),
-        _ => false,
+    if base.is_some() {
+        stats.copied += 1;
+    } else {
+        stats.created += 1;
     }
+    Some(Arc::new(Leaf {
+        slots: std::array::from_fn(|j| chunk.get(j).cloned().unwrap_or_else(S::vacant)),
+    }))
 }
 
 fn report_all<S: Slot>(node: &Branch<S>, level: u32, base: usize, f: &mut dyn FnMut(usize, &S)) {
@@ -792,15 +878,16 @@ mod tests {
         let base = PVec::from_dense(&dense);
         // Unchanged contents: the very same trie, nothing allocated.
         let mut st = CopyStats::default();
-        let same = PVec::from_dense_sharing(&dense, &base, &mut st);
+        let (same, differing) = PVec::from_dense_sharing(&dense, &base, &mut st);
         assert!(same.ptr_eq(&base));
-        assert_eq!(st.copied, 0);
+        assert_eq!((st.copied, differing), (0, 0));
         // Two changes in different leaves: exactly those leaves and their paths are new.
         let mut edited = dense.clone();
         edited[7] = Some(1);
         edited[39_000] = None;
         let mut st = CopyStats::default();
-        let v = PVec::from_dense_sharing(&edited, &base, &mut st);
+        let (v, differing) = PVec::from_dense_sharing(&edited, &base, &mut st);
+        assert_eq!(differing, 2);
         assert_eq!(v.to_dense(edited.len()), edited);
         assert_eq!(v.len(), 39_999);
         let (leaves, shared) = v.leaf_sharing(&base);
@@ -862,17 +949,56 @@ mod tests {
         dense.resize(5_000, None);
         dense[4_999] = Some(9);
         let mut st = CopyStats::default();
-        let grown = PVec::from_dense_sharing(&dense, &base, &mut st);
+        let (grown, differing) = PVec::from_dense_sharing(&dense, &base, &mut st);
+        assert_eq!((grown.len(), differing), (101, 1));
         assert_eq!(grown.to_dense(5_000), dense);
         assert_eq!(grown.leaf_identity(0), base.leaf_identity(0));
         // All vacant: an empty trie.
-        let empty = PVec::from_dense_sharing(&vec![None; 100], &base, &mut CopyStats::default());
-        assert_eq!(empty.len(), 0);
+        let (empty, differing) =
+            PVec::from_dense_sharing(&vec![None; 100], &base, &mut CopyStats::default());
+        assert_eq!((empty.len(), differing), (0, 100));
         assert_eq!(empty.iter().count(), 0);
         let none: Vec<Option<u32>> = Vec::new();
         assert_eq!(
-            PVec::from_dense_sharing(&none, &PVec::new(), &mut st).len(),
+            PVec::from_dense_sharing(&none, &PVec::new(), &mut st)
+                .0
+                .len(),
             0
         );
+    }
+
+    #[test]
+    fn from_dense_sharing_grows_only_for_occupied_slots_and_counts_new_roots() {
+        // 100 slots: height 1, capacity 1,024.
+        let base = PVec::from_dense(&(0..100u32).map(Some).collect::<Vec<_>>());
+        // A longer array whose extra slots stay vacant: the same trie, nothing allocated.
+        let mut dense = base.to_dense(100);
+        dense.resize(5_000, None);
+        let mut st = CopyStats::default();
+        let (same, differing) = PVec::from_dense_sharing(&dense, &base, &mut st);
+        assert!(same.ptr_eq(&base));
+        assert_eq!((st, differing), (CopyStats::default(), 0));
+        // One occupied slot beyond the capacity: a new root, branch and leaf are created and the
+        // old root is shared below the new one, exactly as path copying allocates them.
+        dense[4_999] = Some(9);
+        let mut st = CopyStats::default();
+        let (grown, differing) = PVec::from_dense_sharing(&dense, &base, &mut st);
+        assert_eq!(
+            (st, differing),
+            (
+                CopyStats {
+                    copied: 0,
+                    created: 3
+                },
+                1
+            )
+        );
+        let mut path_copied = base.clone();
+        let mut pc = CopyStats::default();
+        path_copied.set(4_999, Some(9), &mut pc);
+        assert_eq!(pc, st);
+        assert!(grown.iter().eq(path_copied.iter()));
+        assert_eq!(grown.node_count(), path_copied.node_count());
+        assert_eq!(grown.leaf_identity(0), base.leaf_identity(0));
     }
 }

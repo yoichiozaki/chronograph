@@ -964,7 +964,7 @@ impl Labels {
             },
             Some(dense) => {
                 let mut copies = self.copies;
-                let labels = PVec::from_dense_sharing(&dense, &self.trie, &mut copies);
+                let (labels, _) = PVec::from_dense_sharing(&dense, &self.trie, &mut copies);
                 Finished {
                     labels,
                     changed: self.changed,
