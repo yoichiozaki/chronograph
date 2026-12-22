@@ -1502,6 +1502,43 @@ fn assert_same_index(a: &ShortestPaths, b: &ShortestPaths, ids: &[String], ctx: 
     );
 }
 
+/// Independent oracle: Bellman-Ford over the version's edge list (both orientations of an
+/// undirected edge, arcs reversed for a reverse index).
+fn bellman_ford(
+    snap: &Snapshot,
+    root: &str,
+    direction: Direction,
+) -> std::collections::BTreeMap<String, Option<u128>> {
+    let reverse = direction == Direction::Reverse && snap.is_directed();
+    let mut arcs = Vec::new();
+    for (u, v, w) in snap.edges() {
+        let (u, v) = (u.to_string(), v.to_string());
+        if !snap.is_directed() {
+            arcs.push((v.clone(), u.clone(), w));
+        }
+        arcs.push(if reverse { (v, u, w) } else { (u, v, w) });
+    }
+    let mut dist: std::collections::BTreeMap<String, Option<u128>> =
+        snap.nodes().iter().map(|n| (n.to_string(), None)).collect();
+    dist.insert(root.to_string(), Some(0));
+    for _ in 0..dist.len() {
+        let mut changed = false;
+        for (u, v, w) in &arcs {
+            if let Some(du) = dist[u] {
+                let nd = du + u128::from(*w);
+                if dist[v].is_none_or(|dv| nd < dv) {
+                    dist.insert(v.clone(), Some(nd));
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    dist
+}
+
 #[test]
 fn dense_and_path_copied_updates_are_identical() {
     let mut rng = 77;
@@ -1526,11 +1563,29 @@ fn dense_and_path_copied_updates_are_identical() {
                     let v = w.commit("");
                     let sparse = prior.at_with_threshold(&v, usize::MAX).unwrap();
                     let dense = prior.at_with_threshold(&v, 0).unwrap();
-                    let ctx = format!("{directed} {policy} {direction} step {step}");
+                    // A switch after a few writes hands a half-settled update to the build's
+                    // loop.
+                    let switch = 1 + (splitmix(&mut rng) % 6) as usize;
+                    let mid = prior.at_with_threshold(&v, switch).unwrap();
+                    let ctx =
+                        format!("{directed} {policy} {direction} step {step} switch {switch}");
                     assert_same_index(&sparse, &dense, &ids, &ctx);
+                    assert_same_index(&sparse, &mid, &ids, &ctx);
                     assert!(!sparse.stats().densified, "{ctx}");
+                    let oracle = bellman_ford(&v, &keep, direction);
+                    for (id, d) in &oracle {
+                        assert_eq!(mid.distance_to(id).unwrap(), *d, "{ctx} {id}");
+                    }
                     if sparse.mode() == UpdateMode::Incremental {
                         assert!(dense.stats().densified, "{ctx}");
+                        assert_eq!(
+                            mid.stats().densified,
+                            sparse.stats().successful_relaxations
+                                + sparse.stats().invalidated_labels
+                                >= switch as u64,
+                            "{ctx}: {:?}",
+                            sparse.stats()
+                        );
                         // Dense results re-share every unchanged block, so never less sharing.
                         let (s, d) = (sparse.label_sharing(&prior), dense.label_sharing(&prior));
                         assert!(d.shared_leaves >= s.shared_leaves, "{ctx}: {s:?} vs {d:?}");

@@ -40,15 +40,17 @@
 //! In both modes the last write of a label happens after the last write of its predecessor,
 //! and untouched labels keep untouched predecessors, so predecessor chains stay acyclic even
 //! with zero-weight cycles. Worst-case work is a full Dijkstra (the affected region can be the
-//! whole graph); updates that touch many labels continue on a dense working array (identical
-//! results) and re-share every unchanged label block with the previous index.
+//! whole graph). An update that writes many labels copies its working labels into a dense array
+//! once and settles the rest in the fresh build's own loop, so it does the build's work per
+//! relaxation but only for the vertices that change; the result re-shares every unchanged label
+//! block with the previous index and is identical either way.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
-use crate::algo::{ByName, ByRank, Dist, Heap, Label, TieOrder, Work, dijkstra_dense};
+use crate::algo::{ByName, ByRank, Dist, Heap, Label, TieOrder, Work, dijkstra_dense, settle};
 use crate::diff::compose;
 use crate::error::{Error, Result};
 use crate::graph::{Adj, GraphState, SharingReport, Snapshot};
@@ -209,14 +211,15 @@ pub struct SsspStats {
     /// Priority-queue removals (including stale entries).
     pub heap_pops: u64,
     /// Label-trie nodes newly allocated for this version: copies of shared nodes and new nodes,
-    /// a grown root included (incremental only; every other block is shared with the previous
-    /// index).
+    /// new roots of a taller trie included (incremental only; every other block is shared with
+    /// the previous index).
     pub copied_blocks: u64,
     /// Labels invalidated because their tree path used a removed or more expensive arc
     /// (dynamic policy only).
     pub invalidated_labels: u64,
-    /// Whether the update touched so many labels that it continued on a dense working array.
-    /// Results are identical either way; unchanged label blocks are still shared.
+    /// Whether the update made so many label writes that it continued on a dense working array,
+    /// settled by the fresh build's Dijkstra loop. Results are identical either way; unchanged
+    /// label blocks are still shared.
     pub densified: bool,
 }
 
@@ -396,6 +399,12 @@ impl<'a> View<'a> {
         }
     }
 
+    /// Whether [`View::out`] follows the stored incoming adjacency (the `incoming` flag of the
+    /// build's Dijkstra loop).
+    fn incoming(&self) -> bool {
+        self.directed && self.reverse
+    }
+
     /// The arcs `(tail, head)` of stored edge key `(u, v)` in the index orientation.
     fn orient(&self, u: Handle, v: Handle) -> impl Iterator<Item = (Handle, Handle)> + use<> {
         let (first, second) = if !self.directed && u != v {
@@ -409,9 +418,11 @@ impl<'a> View<'a> {
     }
 }
 
-/// Labels touched by more than `max(DENSE_MIN, bound / DENSE_DIVISOR)` writes move to a dense
-/// working array: past that point path copying costs more than one `O(bound)` conversion.
-const DENSE_MIN: usize = 4096;
+/// An update moves to a dense working array after `max(DENSE_MIN, bound / DENSE_DIVISOR)` label
+/// writes, repeated writes of a label included: every path-copied write costs more than a dense
+/// one, while the conversion to the array and back costs `O(bound)` once. Mid-sized updates stay
+/// path-copied, near-global ones convert early.
+const DENSE_MIN: usize = 256;
 const DENSE_DIVISOR: usize = 16;
 
 fn dense_threshold(bound: usize) -> usize {
@@ -501,8 +512,9 @@ impl ShortestPaths {
         self.at_with_threshold(target, dense_threshold(target.state().bound))
     }
 
-    /// [`ShortestPaths::at`] with an explicit dense-switch threshold (tests force both
-    /// representations; results must be identical).
+    /// [`ShortestPaths::at`] with an explicit dense-switch threshold in label writes (tests force
+    /// both representations and switches in the middle of an update; results must be
+    /// identical).
     pub(crate) fn at_with_threshold(&self, target: &Snapshot, dense_at: usize) -> Result<Self> {
         let me = &self.inner.snapshot;
         if !me.same_lineage(target) {
@@ -701,8 +713,13 @@ impl ShortestPaths {
                 cx.relax(a, D::narrow(l.dist()), b, w)?;
             }
         }
-        // 4. Settle.
-        while let Some(Reverse((d, _, x))) = cx.heap.pop() {
+        // 4. Settle with path copying while the update is small. Once it has switched to the
+        //    dense array, finish in the fresh build's loop: the same relaxations in the same pop
+        //    order, so the labels do not depend on when the switch happened.
+        while cx.labels.dense.is_none() {
+            let Some(Reverse((d, _, x))) = cx.heap.pop() else {
+                break;
+            };
             cx.work.heap_pops += 1;
             if cx.labels.get(x).map(|l| l.dist()) != Some(d.wide()) {
                 continue;
@@ -713,8 +730,19 @@ impl ShortestPaths {
                 cx.relax(x, d, adj.node, adj.weight())?;
             }
         }
+        if let Some(dense) = cx.labels.dense.as_mut() {
+            settle(
+                view.state,
+                view.incoming(),
+                tie,
+                dense,
+                &mut cx.heap,
+                None,
+                &mut cx.work,
+            )?;
+        }
         stats.absorb(&cx.work);
-        let done = cx.labels.finish();
+        let done = cx.labels.finish(affected);
         stats.changed_labels = done.changed;
         stats.copied_blocks = done.copied;
         stats.densified = done.densified;
@@ -876,15 +904,19 @@ pub fn sssp(snapshot: &Snapshot, source: &str) -> Result<ShortestPaths> {
     ShortestPaths::build(snapshot, source)
 }
 
-/// Working labels of one update: a path-copied trie until the update has touched `dense_at`
-/// labels, then a dense array. Both behave identically; the dense form re-shares unchanged
-/// blocks with the trie it started from when the update finishes.
+/// Working labels of one update: the previous labels, path-copied, until the update has made
+/// `dense_at` label writes; then a dense array that the build's Dijkstra loop settles directly.
+/// Both produce identical labels, and either way the result shares every unchanged label block
+/// with the previous labels.
 struct Labels {
+    /// The previous index's labels (never modified).
+    base: PVec<Label>,
     trie: PVec<Label>,
     dense: Option<Vec<Label>>,
+    /// Distinct labels written while path copying.
     touched: HashSet<Handle>,
-    marks: Vec<bool>,
-    changed: u64,
+    /// Label writes while path copying (repeated writes of a label included).
+    writes: usize,
     copies: CopyStats,
     bound: usize,
     dense_at: usize,
@@ -898,13 +930,13 @@ struct Finished {
 }
 
 impl Labels {
-    fn new(trie: PVec<Label>, bound: usize, dense_at: usize) -> Self {
+    fn new(base: PVec<Label>, bound: usize, dense_at: usize) -> Self {
         Labels {
-            trie,
+            trie: base.clone(),
+            base,
             dense: None,
             touched: HashSet::new(),
-            marks: Vec::new(),
-            changed: 0,
+            writes: 0,
             copies: CopyStats::default(),
             bound,
             dense_at,
@@ -923,51 +955,50 @@ impl Labels {
     #[inline]
     fn put(&mut self, h: Handle, label: Label) {
         match &mut self.dense {
-            Some(d) => {
-                d[h as usize] = label;
-                if !std::mem::replace(&mut self.marks[h as usize], true) {
-                    self.changed += 1;
-                }
-            }
+            Some(d) => d[h as usize] = label,
             None => {
                 self.trie.set(h as usize, label, &mut self.copies);
-                if self.touched.insert(h) {
-                    self.changed += 1;
-                    if self.touched.len() >= self.dense_at {
-                        self.densify();
-                    }
+                self.touched.insert(h);
+                self.writes += 1;
+                if self.writes >= self.dense_at {
+                    self.densify();
                 }
             }
         }
     }
 
+    /// Continues on a dense array. The path-copied trie is dropped: the result is rebuilt from
+    /// the array against `base`.
     fn densify(&mut self) {
         if self.dense.is_some() {
             return;
         }
-        let mut marks = vec![false; self.bound];
-        for &h in &self.touched {
-            marks[h as usize] = true;
-        }
-        self.marks = marks;
-        self.touched = HashSet::new();
         self.dense = Some(self.trie.to_dense(self.bound));
+        self.trie = self.base.clone();
+        self.touched = HashSet::new();
     }
 
-    fn finish(self) -> Finished {
+    /// The new labels. `affected` are the labels the update invalidated. Every other written
+    /// label strictly improved, so on the dense path the labels that differ from `base` plus the
+    /// invalidated labels restored unchanged are exactly the distinct labels written.
+    fn finish(self, affected: &[Handle]) -> Finished {
         match self.dense {
             None => Finished {
                 labels: self.trie,
-                changed: self.changed,
+                changed: self.touched.len() as u64,
                 copied: self.copies.copied + self.copies.created,
                 densified: false,
             },
             Some(dense) => {
-                let mut copies = self.copies;
-                let (labels, _) = PVec::from_dense_sharing(&dense, &self.trie, &mut copies);
+                let mut copies = CopyStats::default();
+                let (labels, differing) = PVec::from_dense_sharing(&dense, &self.base, &mut copies);
+                let restored = affected
+                    .iter()
+                    .filter(|&&x| self.base.get(x as usize) == Some(&dense[x as usize]))
+                    .count() as u64;
                 Finished {
                     labels,
-                    changed: self.changed,
+                    changed: differing + restored,
                     copied: copies.copied + copies.created,
                     densified: true,
                 }
