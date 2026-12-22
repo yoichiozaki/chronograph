@@ -959,6 +959,7 @@ fn datatype_rules_and_axiomatic_triples_are_excluded() {
 fn named_graphs_are_not_reasoned_over() {
     let mut g = Graph::new_multi(true);
     add(&mut g, ":A", "rdfs:subClassOf", ":B");
+    let default_only = g.commit("");
     g.add_node(&id(":x")).unwrap();
     let key = format!("{} {}", id("rdf:type"), id(":g"));
     g.add_parallel_edge(
@@ -969,9 +970,16 @@ fn named_graphs_are_not_reasoned_over() {
         std::iter::empty::<(&str, Value)>(),
     )
     .unwrap();
-    let r = reason(&g.commit(""), Profile::OwlRl);
-    assert!(!holds(&r, (":x", "rdf:type", ":B")));
-    assert!(!holds(&r, (":x", "rdf:type", ":A")));
+    let with_named = g.commit("");
+    for profile in [Profile::Rdfs, Profile::OwlRl] {
+        let r = reason(&with_named, profile);
+        assert!(!holds(&r, (":x", "rdf:type", ":B")));
+        assert!(!holds(&r, (":x", "rdf:type", ":A")));
+        // The named graph contributes nothing at all.
+        let alone = reason(&default_only, profile);
+        assert_eq!(r.triples(), alone.triples(), "{profile:?}");
+        assert_eq!(r.fact_count(), alone.fact_count(), "{profile:?}");
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1973,6 +1981,37 @@ fn exact_repairs_are_minimal_against_brute_force() {
         }
     }
     assert!(conflicted >= 3, "{conflicted}");
+    // Overlapping conflicts: {P1, P2} and {P2, P3} share P2 ≡ Z1, {Q1, Q2} and {Q1, Q3} share
+    // Q1 ≡ Z2. The search meets a heavier repair first ({P1, P2, Q1}: 0.35), and the lightest
+    // one ({P2, Q1}: 0.3) only stays within reach if the bound counts a shared correspondence
+    // once.
+    let a = classes(
+        &[":P1", ":P2", ":P3", ":Q1", ":Q2", ":Q3"],
+        &[
+            (":P1", ":P2"),
+            (":P2", ":P3"),
+            (":Q1", ":Q2"),
+            (":Q1", ":Q3"),
+        ],
+        &[],
+    );
+    let b = classes(&[":Z1", ":Z2"], &[], &[]);
+    let alignment = [
+        eq(":P1", ":Z1", 0.05),
+        eq(":P2", ":Z1", 0.2),
+        eq(":P3", ":Z1", 0.25),
+        eq(":Q1", ":Z2", 0.1),
+        eq(":Q2", ":Z2", 0.3),
+        eq(":Q3", ":Z2", 0.3),
+    ];
+    let r = repair(&a, &b, &alignment, &RepairOptions::new()).unwrap();
+    assert_eq!(r.conflicts.len(), 4);
+    assert_eq!(r.loss, 300_000);
+    assert_eq!(
+        r.removed_correspondences(),
+        vec![alignment[1].clone(), alignment[3].clone()]
+    );
+    assert_eq!(brute_force(&a, &b, &r.alignment), (300_000, vec![1, 3]));
 }
 
 // ---------------------------------------------------------------------------------------------
