@@ -296,6 +296,11 @@ class DatalogTest(unittest.TestCase):
             cg.datalog(s, "p(X) :- node(X), !q(Y).\nq(X) :- node(X).")
         self.assertEqual(ctx.exception.position, 18)
         self.assertIn("Datalog syntax error", str(ctx.exception))
+        # Positions index the program's characters, not its UTF-8 bytes.
+        text = 'p(X) :- node(X), X != "é", !q(Y).\nq(X) :- node(X).'
+        with self.assertRaises(cg.QuerySyntaxError) as ctx:
+            cg.datalog(s, text)
+        self.assertEqual((ctx.exception.position, text[ctx.exception.position]), (28, "q"))
         with self.assertRaises(cg.QuerySyntaxError):
             cg.datalog(s, "p(X) :- node(X), !p(X).")
         chain = cg.Graph(directed=True)

@@ -87,13 +87,17 @@ fn to_fact(fact: &Bound<'_, PyAny>) -> PyResult<Vec<Term>> {
     Ok(out)
 }
 
-/// Program errors are QuerySyntaxError with the byte offset, named as Datalog errors.
-fn program_err(e: core::Error) -> PyErr {
+/// Program errors are QuerySyntaxError with the position as a character index into the
+/// program (like query errors), named as Datalog errors.
+fn program_err(text: &str, e: core::Error) -> PyErr {
     match e {
-        core::Error::QuerySyntax { message, position } => exc::QuerySyntaxError::new_err((
-            format!("Datalog syntax error at byte {position}: {message}"),
-            position,
-        )),
+        core::Error::QuerySyntax { message, position } => {
+            let at = text[..position.min(text.len())].chars().count();
+            exc::QuerySyntaxError::new_err((
+                format!("Datalog syntax error at position {at}: {message}"),
+                at,
+            ))
+        }
         other => crate::to_py_err(other),
     }
 }
@@ -282,10 +286,9 @@ pub(crate) fn datalog(
         .with_max_facts(max_facts)
         .with_max_work(max_work);
     let (snap, text) = (snapshot.inner.clone(), program.to_string());
-    let inner = py
-        .detach(move || Datalog::build_with(&snap, &text, options))
-        .map_err(program_err)?;
-    Ok(PyDatalog { inner })
+    py.detach(move || Datalog::build_with(&snap, &text, options).map_err(|e| (text, e)))
+        .map(|inner| PyDatalog { inner })
+        .map_err(|(text, e)| program_err(&text, e))
 }
 
 /// Adds ``Datalog`` and ``datalog`` to the extension module.
