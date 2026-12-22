@@ -22,7 +22,7 @@
 //!   reached from it and reaches it, so the component is strongly connected. Builds derive both
 //!   trees from the Tarjan run that finds the component: out-parents are its depth-first tree
 //!   arcs (levels: depth-first indices), in-parents the arcs behind the low links (levels: the
-//!   low link, then the number of tree arcs from the member to the arc that achieves it).
+//!   low link, then the depth-first index reversed).
 //!
 //! **Arc insertions** (both policies) follow the ordered-search scheme of Pearce and Kelly and
 //! of Haeupler et al. for incremental cycle detection and strong component maintenance. For a
@@ -347,9 +347,8 @@ fn root_entry(dsu: &PVec<Entry>, root: Handle) -> Entry {
 #[derive(Clone, Copy)]
 struct Mark {
     index: u32,
-    /// Smallest `(low link, hops)` found so far and the out-neighbor it goes through.
+    /// Low link so far and the out-neighbor it was found through.
     low: u32,
-    hops: u32,
     next: Handle,
     /// Depth-first parent.
     parent: Handle,
@@ -363,7 +362,6 @@ impl Mark {
     const UNVISITED: Mark = Mark {
         index: UNVISITED,
         low: 0,
-        hops: 0,
         next: NO_HANDLE,
         parent: NO_HANDLE,
         on_stack: false,
@@ -375,7 +373,6 @@ impl Mark {
         Mark {
             index,
             low: index,
-            hops: 0,
             next: NO_HANDLE,
             parent,
             on_stack: true,
@@ -384,14 +381,17 @@ impl Mark {
         }
     }
 
-    fn offer(&mut self, low: u32, hops: u32, next: Handle) {
-        if (low, hops) < (self.low, self.hops) {
-            (self.low, self.hops, self.next) = (low, hops, next);
+    fn offer(&mut self, low: u32, next: Handle) {
+        if low < self.low {
+            (self.low, self.next) = (low, next);
         }
     }
 
     /// Certificate entry of a member of a multi-node component; `first`: the member the scan
-    /// entered the component by, which becomes the tree root.
+    /// entered the component by, which becomes the tree root. The in-level is the low link, then
+    /// the depth-first index reversed: an in-parent is either a node still on the stack whose
+    /// index is the low link (so its own low link is lower, or it is the tree root) or a tree
+    /// child with the same low link and a larger index.
     fn tree(&self, first: bool) -> Tree {
         if first {
             return Tree::root(self.index);
@@ -400,7 +400,7 @@ impl Mark {
             out_parent: self.parent,
             in_parent: self.next,
             out_level: self.index,
-            in_level: (u64::from(self.low) << 32) | u64::from(self.hops),
+            in_level: (u64::from(self.low) << 32) | u64::from(UNVISITED - self.index),
         }
     }
 }
@@ -460,9 +460,9 @@ enum Step {
 /// through the arcs `step` follows. Returns the components in reverse topological order (a
 /// component is emitted before every component with an arc into it); each ends with the member
 /// the search entered it by. The marks then hold, per node, its depth-first parent and index
-/// (out-tree parent and level), the out-neighbor behind its low link with the number of hops to
-/// the arc achieving it (in-tree parent and level), and whether it has an arc to or from
-/// another component. `scanned` counts adjacency entries examined, `loops` self-loops seen.
+/// (out-tree parent and level), its low link and the out-neighbor it was found through (in-tree
+/// parent and level), and whether it has an arc to or from another component. `scanned` counts
+/// adjacency entries examined, `loops` self-loops seen.
 fn scan<M: Marks>(
     state: &GraphState,
     roots: impl IntoIterator<Item = Handle>,
@@ -512,7 +512,7 @@ fn scan<M: Marks>(
                         frames.push((w, 0));
                     }
                     // Still on the stack: in v's component.
-                    Some((index, true)) => at(marks, v).offer(index, 1, w),
+                    Some((index, true)) => at(marks, v).offer(index, w),
                     // Its component is complete: another one.
                     Some((_, false)) => {
                         at(marks, v).exit = true;
@@ -540,7 +540,7 @@ fn scan<M: Marks>(
                 }
                 out.push(comp);
             } else if let Some(p) = parent {
-                at(marks, p).offer(m.low, m.hops + 1, v);
+                at(marks, p).offer(m.low, v);
             }
         }
     }

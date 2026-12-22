@@ -316,11 +316,35 @@ budget rebuilds with a reason.
 A persistent disjoint-set forest (union by size, no path compression) whose roots store a
 *topological label* and a label *span*: every arc between two components goes from a smaller to a
 larger label, and each component owns the interval `[label, label + span)`. Builds run Tarjan's
-algorithm and space components `2^32` apart.
+algorithm and space components `2^32` apart. Each multi-node component may also keep, in two more
+persistent tries:
+
+- **boundary lists**: its members with an arc to another component, and those with an arc from
+  one, sorted (a superset: members that lost such arcs may stay; a list longer than 4,096 members
+  is dropped, and searches then walk that component node by node);
+- a **certificate**: for every member, a parent in an *out-tree* (an arc `p → v`) and in an
+  *in-tree* (an arc `v → q`) rooted at one member `τ`, with `level_out(p) < level_out(v)` and
+  `level_in(q) < level_in(v)`. Following out-parents from any member strictly lowers the level and
+  can only stop at `τ`, the one member without parents, so the reversed walk is a path from `τ`;
+  following in-parents is a path to `τ`. Hence the component is strongly connected.
+
+Builds get both from the Tarjan run, without extra scans. The out-tree is the depth-first tree
+restricted to the component (every member's tree path from the first member visited, `τ`, stays
+inside the component), with depth-first indices as levels. The in-tree uses the low links: a
+member `v ≠ τ` has `low(v) < index(v)`, found either through an arc `v → w` to a node still on the
+stack with `index(w) = low(v)` (then `in_parent(v) = w`) or through a tree child `c` with
+`low(c) = low(v)` (then `in_parent(v) = c`), and `level_in(v) = (low(v), −index(v))` compared
+lexicographically, with `level_in(τ) = (index(τ), −∞)`. A child has the same low link and a larger
+index, hence a lower level; for `w` either `low(w) < index(w) = low(v)`, or `low(w) = index(w)`,
+which makes `w` the component's first member `τ`, the minimum. Both `w` and `c` belong to `v`'s
+component. The same
+run also flags the arcs between components it meets (an arc to a node whose component is already
+complete, or the tree arc into a component's first member), which gives the boundary lists.
 
 **Insertions** follow the ordered searches of Pearce and Kelly (JEA 2007) and Haeupler et al.
 (TALG 2012). For a new arc `x → y` between components `X` and `Y` with `label(X) < label(Y)` the
-order stays valid: `O(log n)` finds and nothing else. Otherwise the index collects `F`, the
+order stays valid: `O(log n)` finds, plus `x` and `y` entering the boundary lists of `X` and `Y`.
+Otherwise the index collects `F`, the
 components reachable from `y` through labels at most `label(X)`, and `B`, the components reaching
 `x` through labels at least `label(Y)`. Every component on a path `Y ⇝ X` lies in that label range,
 so the arc closes a cycle exactly when `X ∈ F`, and the components that merge are `F ∩ B`. The
@@ -328,18 +352,40 @@ label/span pairs of `F ∪ B` are pooled, sorted and handed out in the order `B 
 component, then `F \ M`, each side keeping its relative order. Members of `B` never move up
 (the `i`-th smallest member of `B \ M` receives the `i`-th smallest pooled label, which is at most
 its own) and members of `F` never move down, so every arc to or from the rest of the graph stays
-correctly ordered, and arcs inside `F ∪ B` go from `B` to `F` or into the merged component. Cost: the nodes and arcs
-of `F ∪ B`. The searches of one update share a budget of `max(1024, (bound + m) / 4)` adjacency
-entries; a search step costs a few times a step of Tarjan's algorithm, so past that point a rebuild
-is cheaper, and the index rebuilds with a reason.
+correctly ordered, and arcs inside `F ∪ B` go from `B` to `F` or into the merged component. The
+searches enter a component with a boundary list once and leave it only through its listed
+members' arcs, which is exact because every arc leaving the component starts at a listed member.
+Cost: the arcs of the listed members of `F ∪ B`'s multi-node components and every arc of its single
+nodes. A merged component's lists are its parts' lists (a single node stands for itself) filtered
+to the members that still have an arc leaving it; it has no certificate. The searches of one
+update share a budget of `max(1024, (bound + m) / 4)` adjacency entries; a search step costs a few
+times a step of Tarjan's algorithm, so past that point a rebuild is cheaper, and the index rebuilds
+with a reason. An arc whose label interval covers at least a quarter of `[0, next label)` may close
+a cycle through a quarter of the graph; an update whose cycles run through most of the graph must
+rewrite most union-find entries, which costs about as much as a rebuild whatever the method. Such
+arcs are therefore processed first (widest first), each with searches limited to
+`max(1024, (bound + m) / 64)` entries: an update of that kind rebuilds after a sixty-fourth of the
+graph instead of a quarter, while a wide arc whose searches stay small (for example between two
+short chains far apart in the order) is still processed incrementally.
 
 **Removals** (dynamic policy). An arc between two components never changes the partition and keeps
-the order valid. For an arc `x → y` removed inside component `C`, a bidirectional BFS restricted to
-`C` (the searches of one update share a second budget of `max(1024, (bound + m) / 4)` entries)
-looks for another path `x ⇝ y`; if every removed arc of `C` has one, `C` is still strongly
-connected, because any path through a removed arc can be rerouted.
+the order valid. For an arc `x → y` removed inside a component `C` with a certificate: if the arc is
+in neither tree, nothing changes. If it is `y`'s out-tree arc, `y` takes another predecessor `w`
+in `C` (an arc that is neither removed nor a pending insertion) with `level_out(w) < level_out(y)`;
+if it is `x`'s in-tree arc, `x` takes a successor with a lower in-level. Levels never change, so
+every member keeps a valid parent and the certificate proves `C` strongly connected again; each
+repair reads one adjacency list, `O(deg)`. When no such neighbor exists, or `C` has no
+certificate, a bidirectional BFS restricted to `C` looks for another path `x ⇝ y`. Repairs and
+searches of one update share a second budget of `max(1024, (bound + m) / 4)` entries. If every
+removed arc of `C` is covered, `C` is still strongly connected: without a certificate because any
+path through a removed arc can be rerouted; with one by induction over the levels — a member whose
+out-tree arc was bypassed is reached from its old parent, whose level is lower and which is
+therefore reached from `τ`, and symmetrically for the in-tree. A certificate that needed a bypass is
+dropped (its tree now has a gap), as are certificates of merged components.
 Otherwise (and when a member node is removed) Tarjan's algorithm runs on `C`'s surviving members
-only; the pieces, in topological order, receive consecutive sub-intervals of `C`'s interval, so
+only, which yields the pieces' certificates and boundary lists as in a build (the arcs into `C`
+from outside come from `C`'s entry list); the pieces, in topological order, receive consecutive
+sub-intervals of `C`'s interval, so
 arcs between pieces and to the rest of the graph stay ordered. Recomputing components that hold
 more than half of the target's live nodes, or an interval too small to split, rebuilds with a
 reason.
@@ -429,7 +475,12 @@ blocking flows by iterative DFS with current-arc pointers).
   trie paths to the new members (`O(g log n)` for `g` new nodes) and shares every other block with
   the previous index; this is the reuse of the previous solution's search trees that Kohli and
   Torr use for dynamic graph cuts. If the search reaches the sink, Dinic continues from the previous
-  flow.
+  flow. A flow of value 0 has nothing to continue from — once the sink is reachable the update *is*
+  a solve from zero, and the search only delayed it — so the search then gets at most
+  `max(4096, ⌊|S| · m / (2n)⌋)` entries, an eighth of what a level search over `S` reads (about
+  `4m / n` entries per node: both lists of each node, read and tested); when it reaches the sink or
+  spends that budget, the update solves from zero and reports a rebuild with that reason. The
+  waste is at most an eighth of the first level search of the solve that follows.
 - **Removals and capacity decreases** rebuild under the conservative policy. Under the dynamic
   policy the flow on every pair whose new capacity is too small is cut back first, all pairs before
   any rerouting, so that the surplus and deficit one node gets from different pairs cancel (cutting
