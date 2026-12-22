@@ -24,6 +24,7 @@ enum Index {
     Components(Components),
     PageRank(PageRankIndex),
     Datalog(chronograph_core::Datalog),
+    Standing(chronograph_core::StandingQuery),
 }
 
 /// What an operation produced, registered in the session only after the request passed every
@@ -303,7 +304,7 @@ fn version(a: &Args, key: &str) -> Result<VersionId, ApiError> {
     Ok(a.str(key)?.parse::<VersionId>()?)
 }
 
-fn policy(a: &Args) -> Result<UpdatePolicy, ApiError> {
+pub(crate) fn policy(a: &Args) -> Result<UpdatePolicy, ApiError> {
     match a.str_or("policy", "conservative")? {
         "conservative" => Ok(UpdatePolicy::Conservative),
         "dynamic" => Ok(UpdatePolicy::Dynamic),
@@ -315,7 +316,7 @@ fn policy(a: &Args) -> Result<UpdatePolicy, ApiError> {
 }
 
 /// A query syntax error with the position as a UTF-16 offset (JavaScript string index).
-fn query_error(text: &str, e: Error) -> ApiError {
+pub(crate) fn query_error(text: &str, e: Error) -> ApiError {
     match e {
         Error::QuerySyntax { message, position } => {
             let offset = text
@@ -406,11 +407,12 @@ fn index_summary(handle: u64, index: &Index) -> Json {
             ])
         }
         Index::Datalog(d) => datalog::summary(handle, d),
+        Index::Standing(q) => crate::standing::summary(handle, q),
     }
 }
 
 /// The `columns` and `rows` entries of a query result.
-fn table(columns: Vec<String>, rows: &[Vec<Value>]) -> Vec<(String, Json)> {
+pub(crate) fn table(columns: Vec<String>, rows: &[Vec<Value>]) -> Vec<(String, Json)> {
     let rows = rows
         .iter()
         .map(|row| Json::Arr(row.iter().map(value_json).collect()))
@@ -835,9 +837,10 @@ impl Session {
                         a.f64_or("tolerance", 1e-6)?,
                     )?),
                     "datalog" => Index::Datalog(datalog::build(&s, a)?),
+                    "standing_query" => Index::Standing(crate::standing::build(&s, a)?),
                     other => {
                         return Err(ApiError::request(format!(
-                            "request.kind must be \"shortest_paths\", \"components\", \"pagerank\" or \"datalog\", not {other:?}"
+                            "request.kind must be \"shortest_paths\", \"components\", \"pagerank\", \"datalog\" or \"standing_query\", not {other:?}"
                         )));
                     }
                 })
@@ -849,6 +852,7 @@ impl Session {
                     Index::Components(c) => Index::Components(c.at(&target)?),
                     Index::PageRank(p) => Index::PageRank(p.at(&target)?),
                     Index::Datalog(d) => Index::Datalog(d.at(&target)?),
+                    Index::Standing(q) => Index::Standing(crate::standing::at(q, &target)?),
                 })
             }
             "index_read" => Out::Value(match self.index(a, "index")? {
@@ -897,6 +901,7 @@ impl Session {
                     ("error_bound", float(p.error_bound())),
                 ]),
                 Index::Datalog(d) => datalog::read(d, a)?,
+                Index::Standing(q) => crate::standing::read(q),
             }),
             "explain" => Out::Value(match self.index(a, "index")? {
                 Index::Datalog(d) => datalog::explain(d, a)?,
@@ -907,6 +912,17 @@ impl Session {
                 }
             }),
             "datalog" => Out::Value(datalog::evaluate(&self.snapshot(a, "snapshot")?, a)?),
+            op if op.starts_with("standing_") => {
+                let standing = |key: &str| match self.index(a, key)? {
+                    Index::Standing(q) => Ok(q),
+                    _ => Err(ApiError::request(format!(
+                        "{}: {op} needs a standing query index",
+                        a.field(key)
+                    ))),
+                };
+                let resolve = |h: u64| self.snapshots.get(&h).cloned();
+                Out::Value(crate::standing::run(op, a, &standing, &resolve)?)
+            }
             op if op.starts_with("rdf_") => match crate::rdf::run(op, a, &|k| self.snapshot(a, k))?
             {
                 library::Output::Value(v) => Out::Value(v),
