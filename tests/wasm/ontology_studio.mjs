@@ -273,7 +273,23 @@ check("resolving keeps one side, and the reasoner finds the semantic conflict th
 
 check("undoing the merged commit restores coherence, and every index stayed exact", () => {
   const target = studio.order.find((v) => studio.record(v).scenario?.curator === "alice" && m.scenario.alice[studio.record(v).scenario.index].revert_after_merge);
+  // Alice's commit came in through a merge: not an ancestor of main's head, but undoable there,
+  // and `revert` gives what applying the inverse of its own change by hand gives.
+  const head = main();
+  const own = cg.diff(studio.record(target).snapshot, studio.record(studio.record(target).parentVersion).snapshot);
+  assert.equal(cg.call("is_ancestor", { a: studio.record(target).snapshot, b: head.snapshot }), false);
+  assert.ok(studio.undoable("main").has(target));
+  const byHand = cg.call("apply_diff", { snapshot: head.snapshot, diff: own, message: "by hand" });
   const undone = studio.undo(target, "main");
+  assert.equal(undone.parentVersion, head.version);
+  assert.equal(cg.call("info", { snapshot: undone.snapshot }).digest, cg.call("info", { snapshot: byHand.snapshot }).digest);
+  cg.release([byHand.snapshot]);
+  // Bob's commits never reached Alice's branch: they are not offered there, and revert refuses them.
+  const bobs = studio.order.find((v) => studio.record(v).scenario?.curator === "bob");
+  assert.ok(studio.undoable("main").has(bobs) && !studio.undoable("alice").has(bobs));
+  const before = studio.order.length;
+  assert.throws(() => studio.undo(bobs, "alice"), (e) => e.name === "LineageError" && /neither an ancestor/.test(e.message));
+  assert.equal(studio.order.length, before);
   assert.equal(undone.reasoner.mode, "incremental");
   assert.equal(undone.reasoner.unsatisfiable, 0);
   const check = studio.checkReasoner(undone.version);

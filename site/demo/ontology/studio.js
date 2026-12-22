@@ -838,22 +838,30 @@ export class Studio {
     return c.message;
   }
 
-  /** Undoes the commit `version` on the head of `branch`: `revert` when the commit is in the
-   * branch's history, else its inverse change applied with the three-way rule (a merge copies
-   * changes, not commits, so a merged branch's commits are not in the history of the result). */
+  /** The commits `revert` undoes on the head of `branch`: those of its history and those that
+   * merges brought into it, found by following the recorded parents and merged versions as the
+   * engine follows its parent links and merge records. */
+  undoable(branch = MAIN) {
+    const found = new Set();
+    const pending = [this.branches.get(branch)];
+    while (pending.length) {
+      const rec = this.versions.get(pending.pop());
+      if (!rec || found.has(rec.version)) continue;
+      found.add(rec.version);
+      pending.push(rec.parentVersion);
+      if (rec.mergeOf) pending.push(rec.mergeOf[1]);
+    }
+    return found;
+  }
+
+  /** Undoes the commit `version` on the head of `branch` with `revert`: a new commit that applies
+   * the inverse of the commit's own change with the three-way rule. The commit is in the
+   * branch's history or came in through a merge (`undoable`). */
   undo(version, branch = MAIN) {
     const target = this.record(version);
+    if (!target) throw new Error(`unknown version ${version}`);
     const head = this.head(branch);
-    const parent = this.record(target.parentVersion);
-    if (!parent) throw new Error("the first version cannot be undone");
-    const message = `Undo: ${target.message}`;
-    let summary;
-    if (this.cg.call("is_ancestor", { a: target.snapshot, b: head.snapshot })) {
-      summary = this.cg.call("revert", { snapshot: head.snapshot, version, message });
-    } else {
-      const diff = this.cg.diff(target.snapshot, parent.snapshot);
-      summary = this.cg.call("apply_diff", { snapshot: head.snapshot, diff, message });
-    }
+    const summary = this.cg.call("revert", { snapshot: head.snapshot, version, message: `Undo: ${target.message}` });
     return this.adopt(summary, head, { branch, kind: "undo", undoes: version });
   }
 

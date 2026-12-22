@@ -24,7 +24,7 @@ engine when you open it.
 | Reasoning | the unsatisfiable classes and inconsistencies of the viewed version with their derivations; how the reasoner reached the version (build, incremental update or rebuild, with its counters and time); a comparison with a fresh reasoner | `index` (`reasoner`), `index_at`, `index_read`, `explain`, `ontology_rules` |
 | Repair | the correspondences to remove so that no class is unsatisfiable, with the conflicts and their derivations; applying it is a commit | `ontology_repair`, `commit` |
 | Validation | the SHACL report of the viewed version, kept current by `index_at`, with the update's counters; the report graph as Turtle | `index` (`shacl`), `index_at`, `index_read`, `shacl_report`, `rdf_serialize` |
-| Curators | Alice's and Bob's branches with their scenario, a three-way merge and its conflict view, the semantic conflict the reasoner finds after the merge, and undo | `commit`, `merge`, `revert`, `apply_diff`, `diff` |
+| Curators | Alice's and Bob's branches with their scenario, a three-way merge and its conflict view, the semantic conflict the reasoner finds after the merge, and undo | `commit`, `merge`, `revert`, `diff` |
 | Query | SPARQL queries and updates, Cypher (and a watched Cypher query that follows the branch as a standing query), Datalog with explanations | `sparql_query`, `sparql_update`, `query`, `index` (`standing_query`, `datalog`), `standing_changes`, `explain` |
 | Export | the viewed version as Turtle, TriG, N-Triples or N-Quads, with the correspondences' provenance as RDF 1.2 annotations and, optionally, the entailments marked `attr:inferred` | `rdf_serialize`, `ontology_materialize` |
 | History | every commit of every branch with its figures and how each index reached it, a chart, and the triple-level difference between two versions | `diff` and the indexes above |
@@ -152,9 +152,10 @@ make unsatisfiable without any correspondence are `preexisting`, and no removal 
 **Merges and undo.** `merge` is the engine's three-way merge; a conflict leaves both branches
 unchanged and returns the conflicts. To resolve them, the side that gives way commits the other
 side's value of each conflicting triple (its annotations, or its absence), and the merge runs
-again. Undo reverts a commit of the branch's history with `revert`. A commit that came in through
-a merge is not in the history of the merge result (a merge copies changes, not commits), so its
-inverse change is applied with `apply_diff` and the three-way rule. Both are new commits.
+again. Undo is `revert`, which undoes a commit of the branch's history or one that came in
+through a merge (a merge commit records the version it merged): a new commit that applies the
+inverse of the commit's own change with the three-way rule. The Undo box offers exactly those
+commits, found by following the recorded parents and merged versions from the branch's head.
 
 **Pluggable queries.** The Query view lists its languages in `QUERY_BACKENDS`: each has examples
 and a `run(cg, snapshot, text, params)` that returns `{columns, rows}`. Cypher uses `query`;
@@ -206,7 +207,7 @@ buttons, unlabelled fields, duplicate IDs and unnamed images.
 |---|---|
 | `tests/scripts/test_ontology_studio_data.py` | the generator: the same seed gives the same bytes; the committed bundle is its output; SplitMix64's reference values; the manifest's hashes, reference pairs, errata, injected case errors and scenario against the generated documents (quick profile) |
 | `tests/python/test_ontology_studio.py` | the bundle read by the installed package: the errata make exactly their classes unsatisfiable, the exact repair removes exactly their correspondences, the validator finds exactly the injected errors once the alignment connects the registry, the curators' scenario (one conflict, one semantic conflict, coherent after the undo, incremental equal to fresh), SPARQL equal to SHACL; seeds 1–3 keep the story (dist profile) |
-| `tests/wasm/ontology_studio.mjs` | the application logic under Node.js with the real module: the pipeline, the candidates' scores as a set comparison, derivations, validation before and after the integration, repair, accepting and rejecting, merges, resolution, the semantic conflict, undo with every index equal to a fresh one, SHACL, Datalog and SPARQL agreeing, SPARQL updates, a watched query, lossless exports (run by `tests/wasm/smoke.mjs` and so by the CI job `wasm`) |
+| `tests/wasm/ontology_studio.mjs` | the application logic under Node.js with the real module: the pipeline, the candidates' scores as a set comparison, derivations, validation before and after the integration, repair, accepting and rejecting, merges, resolution, the semantic conflict, undo of a merged commit with `revert` (equal to its inverse change applied by hand; a commit the branch does not contain is neither offered nor accepted) with every index equal to a fresh one, SHACL, Datalog and SPARQL agreeing, SPARQL updates, a watched query, lossless exports (run by `tests/wasm/smoke.mjs` and so by the CI job `wasm`) |
 | `tests/site/test_build_site.py` | the site build ships the page, its data and the engine it loads, with no external resource, and refuses a stale bundle |
 | `tests/site/ontology_studio_browser.mjs` | the built site in a headless Chromium-family browser: the pipeline, keyboard navigation of the tabs, the repair, the curators' scenario with its conflicts, SPARQL, the export and the history through the page's own controls; no request leaves the local server, none fails, no script error; accessible names (by hand, when a browser is installed) |
 

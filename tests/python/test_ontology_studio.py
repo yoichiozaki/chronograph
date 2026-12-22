@@ -133,6 +133,7 @@ class BundledData(unittest.TestCase):
         r0 = ontology.reasoner(repaired, policy="dynamic")
         v0 = shacl.validator(repaired, b.shapes, policy="dynamic")
         heads: dict[str, cg.Snapshot] = {}
+        reverted_later: cg.Snapshot | None = None
         for who in b.m["scenario"]["branches"]:
             head = repaired
             for step in b.m["scenario"][who]:
@@ -146,6 +147,8 @@ class BundledData(unittest.TestCase):
                     w.add_parallel_edge(c["source"], c["target"], key=EQ, attrs=attrs)
                 head = w.commit(f"{who}: {step['message']}")
                 self.assertEqual(r0.at(head).unsatisfiable_classes(), [], step["message"])
+                if step.get("revert_after_merge"):
+                    reverted_later = head
             heads[who] = head
         first = cg.merge(repaired, heads["alice"], "merge alice")
         with self.assertRaises(cg.MergeConflictError) as raised:
@@ -169,6 +172,10 @@ class BundledData(unittest.TestCase):
         w = merged.branch()
         w.remove_parallel_edge(axiom["add"][0][0], axiom["add"][0][2], axiom["add"][0][1])
         coherent = w.commit("undo")
+        # Alice's commit came in through the first merge; revert undoes it the same way.
+        assert reverted_later is not None
+        undone = cg.revert(merged, reverted_later.version_id, "undo")
+        self.assertEqual(undone.content_digest(), coherent.content_digest())
         r2 = r1.at(coherent)
         self.assertEqual((r2.mode, r2.unsatisfiable_classes()), ("incremental", []))
         self.assertEqual(r2.triples(), ontology.reasoner(coherent).triples())
