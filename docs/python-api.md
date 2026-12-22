@@ -576,6 +576,37 @@ assert cg.query(base, "MATCH (a)-->(b)-->(c) RETURN count(*)").value() == 3
 | `query(snapshot, text, params=None)` | Run a query; `params` maps parameter names (`$name`) to values. |
 | `QueryResult.columns`, `.rows`, `iter(r)`, `len(r)`, `.column(name)`, `.value()` | Column names; tuples of values; `{column: value}` dicts; row count; one column; the single value. |
 
+## RDF: `chronograph.rdf`
+
+`chronograph.rdf` reads and writes N-Triples, N-Quads, Turtle and TriG (RDF 1.2) and
+canonicalizes with RDFC-1.0. A document becomes a directed multigraph in which every triple is a
+parallel edge keyed by its predicate and literal-valued annotations are edge attributes; see
+[RDF](rdf.md) for the mapping, the formats and the limits.
+
+```python
+from chronograph import rdf
+
+ontology = rdf.parse('<http://ex/flu> <http://ex/causedBy> <http://ex/virus> {| <http://ex/source> "ICD-11" |} .', "turtle")
+assert ontology.multigraph and len(ontology) == 2
+assert rdf.triples(ontology) == [rdf.Triple("http://ex/flu", "http://ex/causedBy", "http://ex/virus")]
+assert ontology.parallel_edge("http://ex/flu", "http://ex/virus", "http://ex/causedBy")[1] == {
+    "http://ex/source": "ICD-11"
+}
+assert rdf.parse(rdf.serialize(ontology, "nquads"), "nquads").content_digest() == ontology.content_digest()
+```
+
+| Member | Description |
+|---|---|
+| `rdf.parse(source, format=None, *, base=None, message="", work_limit=None)` | The snapshot of a document (`str` text, UTF-8 bytes, or an `os.PathLike` path whose extension gives the format): the root of a new lineage. |
+| `rdf.parse_dataset(source, format=None, *, base=None)` | The quads of a document as `Quad(subject, predicate, object, graph)` node IDs, in document order, without a snapshot. |
+| `rdf.load_into(graph, source, format=None, *, base=None, work_limit=None)` | Replace a directed multigraph workspace's content with a document, changing only what differs (one commit = the triple-level change). |
+| `rdf.serialize(snapshot, format="turtle", *, prefixes=None)` | The document a snapshot holds: canonical N-Triples / N-Quads, or Turtle / TriG with `prefixes` (prefix → namespace) added to `rdf.PREFIXES`. |
+| `rdf.canonicalize(source, format=None, *, base=None, hash="sha256", work_limit=None)` | RDFC-1.0 canonical N-Quads of a snapshot or a document. |
+| `rdf.triples(snapshot, graph=None)`, `rdf.quads(snapshot)`, `rdf.graphs(snapshot)`, `rdf.edge_key(predicate, graph=None)` | Triples of the default or a named graph; all quads; named graph names; the key of a triple's parallel edge. |
+| `rdf.term(node_id)`, `rdf.iri(value)`, `rdf.blank(label)`, `rdf.literal(value, datatype=None, *, language=None, direction=None)`, `rdf.triple_term(subject, predicate, object)` | Decode a node ID into a `Term` (`kind`, `value`, `datatype`, `language`, `direction`, `subject`, `predicate`, `object`); build node IDs (`literal` also takes `bool`, `int`, `float`, `Decimal`, `date` and `datetime`). |
+| `rdf.value(node_id)`, `rdf.is_well_formed(node_id)`, `rdf.compare(a, b)` | The Python value of a literal; whether its lexical form is valid for its datatype; XPath/SPARQL value order (`-1`, `0`, `1` or `None`). |
+| `rdf.expand(curie, prefixes=None)`, `rdf.compact(iri, prefixes=None)` | CURIEs with `rdf.PREFIXES` (`rdf`, `rdfs`, `xsd`, `owl`, `attr`) and `prefixes`. |
+
 ## Repositories: durable, shared histories
 
 A `Repository` stores whole histories on disk under their commit IDs, with named refs that any
@@ -679,11 +710,12 @@ matching built-in exception:
 | `NegativeCycleError` | `ValueError` | cycle of negative cost in the Bellman–Ford and Johnson functions | `.cycle` |
 | `SnapshotFormatError` | `ValueError` | invalid serialized data | |
 | `QuerySyntaxError` | `ValueError` | malformed query text (an `InvalidValueError`) | `.position` |
+| `RdfSyntaxError` | `ValueError` | a malformed [RDF](rdf.md) document, or bytes that are not UTF-8 (an `InvalidValueError`) | `.line`, `.column`, `.offset` |
 | `MergeConflictError` | `ValueError` | conflicting change set or merge | `.conflicts` |
 | `ReplayConflictError` | `ValueError` | a commit that does not apply during `rebase` or `amend` (a `MergeConflictError`) | `.version_id`, `.conflicts` |
 | `NotConnectedError` | `ValueError` | an algorithm-library measure that needs a connected (strongly connected) graph | |
 | `ConvergenceError` | `RuntimeError` | an iteration of the algorithm library that misses its tolerance within `max_iter` | `.iterations` |
-| `LimitExceededError` | `OverflowError` | weight above `2**64 - 1`, attribute integer or timestamp outside 64 bits, an integer argument outside its native range (`k_core(k)`, `local_index(..., radius=...)`), distance or size overflow, too many IDs | |
+| `LimitExceededError` | `OverflowError` | weight above `2**64 - 1`, attribute integer or timestamp outside 64 bits, an integer argument outside its native range (`k_core(k)`, `local_index(..., radius=...)`), distance or size overflow, too many IDs, RDF canonicalization past its work limit | |
 | `RepositoryError` | `OSError` | a path that is not a repository, a file-system failure, an unreachable `RemoteRepository` or a wrong token | |
 | `RepositoryLockedError` | `TimeoutError` | a ref lock held longer than `lock_timeout` (a `RepositoryError`) | |
 | `CommitNotFoundError`, `RefNotFoundError` | `KeyError` | a commit or ref the repository does not have | `.commit_id` / `.name` |

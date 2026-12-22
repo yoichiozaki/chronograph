@@ -2372,6 +2372,51 @@ batched protocol measured 3.47 s against 3.32 s in an earlier run), because each
 costs 1–4 ms on this host. The batched protocol needs a few requests per transfer, so pushing
 over the loopback now costs about as much as copying between directories.
 
+## RDF interchange (0.5)
+
+Throughput of the [RDF](rdf.md) parsers and serializers on a dataset generated in code
+(`chronograph-bench rdf`, `crates/chronograph-bench/src/rdf.rs`):
+200,000 entities, each with a type (100 classes), a language-tagged label, an integer value and
+two links to other entities; every tenth entity has an address (a blank node with two literal
+properties) and every twentieth link an annotation with two literal values. That is 1,090,000
+triples; the snapshot has 442,077 nodes and 1,060,000 parallel edges (the 10,000 annotations are
+folded into edge attributes). Each format was timed three times in one process: parsing the
+document into quads (`parse_dataset`), parsing it into a snapshot (`parse`: quads, stable blank
+node labels, annotation folding and the bulk build of the multigraph) and serializing that
+snapshot (`serialize`). Outside the timed blocks the benchmark checks that both formats give the
+same snapshot (content digest `030d6cb4…`) and that each written document reads back as the same
+snapshot. Intel Core i7-12700K, Windows 11, release build, 2026-12-22, raw output in
+`build/rdf-bench-200k-final.json`; other builds were running on the machine at the same time, so
+the numbers are indicative.
+
+| Format | Document | Parse to quads | Parse to snapshot | Serialize |
+|---|---:|---:|---:|---:|
+| N-Triples | 108.9 MB | 0.847 s (1.29 M triples/s, 128 MB/s) | 4.854 s (0.22 M triples/s) | 1.603 s (0.68 M triples/s) |
+| Turtle | 28.0 MB | 1.144 s (0.95 M triples/s, 24.5 MB/s) | 4.894 s (0.22 M triples/s) | 1.876 s (0.58 M triples/s) |
+
+Medians of three runs (N-Triples: 0.847 / 1.035 / 0.840 s, 4.303 / 4.891 / 4.854 s and
+1.713 / 1.522 / 1.603 s; Turtle: 1.160 / 1.037 / 1.144 s, 5.135 / 4.894 / 4.496 s and
+1.898 / 1.862 / 1.876 s). Reading the syntax is a fifth of the time it takes to build a snapshot;
+the rest is preparing the content (node IDs, stable labels, folding) and the bulk build of the
+multigraph with one attribute record per parallel edge, the same path that `Snapshot.from_bytes`
+uses.
+
+RDFC-1.0 work depends on the structure, not the size: blank nodes that differ in their own
+triples, like the 20,000 addresses here, need no Hash N-Degree Quads at all. For indistinguishable
+blank nodes, `Dataset::canonicalize` with an unlimited work limit reported these
+`Canonical::work()` counts (release build, same machine and conditions, raw output in
+`build/rdfc-work-after.txt`):
+
+| Input | Work units | Time |
+|---|---:|---:|
+| clique of 6 / 7 / 8 blank nodes | 161,406 / 1,592,815 / 17,095,912 | 0.034 / 0.47 / 3.9 s |
+| collection of 100 / 300 / 1,000 identical values | 96,040 / 888,040 / 9,960,040 | 0.029 / 0.32 / 3.4 s |
+| chain of 300 / 1,000 / 3,000 identical blank nodes | 804,609 / 8,982,009 / 80,946,009 | 0.29 / 3.2 / 46 s |
+
+A unit takes 0.2–0.6 µs here, so the default limit (1,000,000 units plus 1,000 per blank node)
+stops a poison dataset within about half a second; a 6-clique and a collection of 300 identical
+values fit it, a 7-clique and a collection of 1,000 do not.
+
 ## Reproduce
 
 ```bash
@@ -2414,6 +2459,8 @@ python scripts/bench_library.py --profile standard --run-id my-library
 python scripts/bench_library.py --report build/bench/my-library
 # Replication over HTTP against replication between directories:
 cargo test --release --locked -p chronograph-core --test remote -- --ignored --nocapture
+# RDF interchange: 1,090,000 generated triples through the N-Triples and Turtle parsers and writers:
+target/release/chronograph-bench rdf --entities 200000 --rep 3 --out build/rdf-bench.json
 ```
 
 PowerShell: use `python scripts\bench.py ...` and `build\bench\...` paths. `bench_report.py

@@ -1,0 +1,294 @@
+# RDF
+
+Chronograph reads and writes RDF 1.2 natively: [N-Triples], [N-Quads], [Turtle] and [TriG],
+including triple terms, reifiers, annotations and directional language tags. A document becomes
+a snapshot, so ontologies and knowledge graphs can be versioned, diffed, merged and analysed like
+any other graph, and written back without losing anything. Canonicalization follows
+[RDFC-1.0] (W3C Recommendation, 2024).
+
+The Python module is `chronograph.rdf`, the Rust module `chronograph_core::rdf`, and the
+WebAssembly API has the [`rdf_*` operations](wasm.md#operations).
+
+[N-Triples]: https://www.w3.org/TR/rdf12-n-triples/
+[N-Quads]: https://www.w3.org/TR/rdf12-n-quads/
+[Turtle]: https://www.w3.org/TR/rdf12-turtle/
+[TriG]: https://www.w3.org/TR/rdf12-trig/
+[RDFC-1.0]: https://www.w3.org/TR/rdf-canon/
+
+```python
+import chronograph as cg
+from chronograph import rdf
+
+EX = "http://example.org/"
+release1 = """
+PREFIX : <http://example.org/>
+PREFIX attr: <https://yoichiozaki.github.io/chronograph/attr#>
+:flu a :Disease ;
+    :label "Influenza"@en ;
+    :causedBy :influenzaVirus {| attr:source "ICD-11" ; attr:confidence 9.0E-1 |} ;
+    :symptom [ :label "fever"@en ] .
+"""
+g = cg.Graph(directed=True, multigraph=True)
+rdf.load_into(g, release1, "turtle")
+v1 = g.commit("release 1")
+
+# Every triple is a parallel edge keyed by its predicate; the annotation became its attributes.
+assert len(rdf.triples(v1)) == 5
+assert v1.parallel_edge(EX + "flu", EX + "influenzaVirus", EX + "causedBy") == (
+    1,
+    {"source": "ICD-11", "confidence": 0.9},
+)
+assert '"Influenza"@en' in v1  # literals are nodes too
+
+# A new release is one commit whose diff is exactly the triple-level change.
+release2 = release1.replace('"ICD-11"', '"ICD-11 2025"').replace(":Disease ;", ":Disease, :ViralDisease ;")
+rdf.load_into(g, release2, "turtle")
+v2 = g.commit("release 2")
+change = cg.diff(v1, v2)
+assert change.added_nodes == [EX + "ViralDisease"] and change.removed_nodes == []
+assert [(u, v, key) for u, v, key, _, _ in change.edge_attr_changes] == [
+    (EX + "flu", EX + "ViralDisease", rdf.RDF + "type"),  # the new triple
+    (EX + "flu", EX + "influenzaVirus", EX + "causedBy"),  # its annotation changed
+]
+
+# Writing it back loses nothing.
+turtle = rdf.serialize(v2, "turtle", prefixes={"": EX})
+assert ':causedBy :influenzaVirus {| attr:confidence 9.0E-1 ;' in turtle
+assert rdf.parse(turtle, "turtle").content_digest() == v2.content_digest()
+```
+
+## The mapping
+
+A snapshot holds RDF as a **directed multigraph**. The mapping is lossless in both directions:
+`parse(serialize(s))` gives `s` back for every snapshot that `parse` or `load_into` made, and a
+snapshot that RDF cannot represent is rejected with an error that says why.
+
+**Nodes.** Every term that is the subject or the object of a triple is one node. Its node ID is
+the term's *node ID*, and the three kinds of terms cannot collide:
+
+| Term | Node ID | Example |
+|---|---|---|
+| IRI | the absolute IRI itself | `http://example.org/flu` |
+| blank node | `_:` and its label | `_:b8f3…` |
+| literal | its canonical N-Triples form | `"Influenza"@en`, `"42"^^<http://www.w3.org/2001/XMLSchema#integer>` |
+| triple term | its canonical N-Triples form | `<<( <http://ex/s> <http://ex/p> "o" )>>` |
+
+Canonical forms make node IDs unique: language tags are lower case (RDF 1.2 compares them
+case-insensitively), `xsd:string` literals have no datatype, and strings use the escapes of
+canonical N-Triples. `rdf.term(node_id)` (Rust `Term::from_node_id` or the zero-copy
+`TermRef::parse`) decodes a node ID and rejects anything that is not the canonical form of a
+term.
+
+**Edges.** Every triple is one **parallel edge of weight 1** from its subject to its object,
+keyed by the **predicate IRI**. RDF graphs are sets, so a key occurs at most once between two
+nodes. Downstream features (Datalog, OWL 2 RL, SHACL, SPARQL) rely on this shape: every triple is
+an edge, every subject and object a node.
+
+**Datasets.** A dataset (N-Quads, TriG) is **one snapshot**. A triple of a named graph is keyed by
+the predicate IRI, a space and the graph name's node ID, for example
+`http://example.org/p http://example.org/g` (`rdf.edge_key(p, g)`). IRIs contain no spaces, so
+keys split unambiguously, and a release of a dataset is still one commit with one diff.
+`rdf.triples(s, graph)` (Rust `RdfView::graph`) reads one graph and `rdf.graphs(s)` lists the
+named graphs, which is what SPARQL's `GRAPH` and `FROM NAMED` need. Graph names are only part of
+keys, never nodes, unless they also occur in triples. A dataset is a set of quads, so an empty
+named graph is not represented (as in N-Quads).
+
+**Annotations and edge attributes.** RDF 1.2 annotations describe a triple through a reifier:
+`:s :p :o {| :source "A" |}` is `:s :p :o` plus `_:r rdf:reifies <<( :s :p :o )>>` and
+`_:r :source "A"`. Such a reifier is folded into the **attributes of the triple's edge** when all
+of this holds:
+
+- the reifier is a blank node that occurs only as the subject of its own triples, all in the graph
+  of the triple it reifies;
+- exactly one of its triples is `rdf:reifies` with a triple term, and that triple is asserted in
+  that graph;
+- every other triple of the reifier has a literal object, and no predicate occurs twice;
+- it has at least one such triple, and it is the only reifier of the triple that qualifies.
+
+Everything else stays ordinary triples (IRI reifiers, a reifier with two values for one property,
+reifiers of triples that are not asserted, nested annotations except the innermost). An attribute
+key is the property IRI, or the local name for properties in the namespace
+`https://yoichiozaki.github.io/chronograph/attr#` (`rdf.ATTRIBUTE_NAMESPACE`; keys are
+percent-encoded there, so `attr:with%20space` is the key `with space`). Attribute values are:
+
+| Literal | Attribute value |
+|---|---|
+| `xsd:string` | `str` |
+| `xsd:boolean` in canonical form (`true`, `false`) | `bool` |
+| `xsd:integer` in canonical form within 64 bits (`42`, `-7`) | `int` |
+| `xsd:double` in canonical form (`9.0E-1`, `INF`) | `float` |
+| anything else | a value object `{"@value": lexical, "@type": datatype}` or `{"@value": lexical, "@language": tag}` (plus `"@direction"`) |
+
+So every literal comes back exactly as it was: `"0.9e0"^^xsd:double` and `1.50` keep their
+lexical forms as value objects. When a snapshot is written, edge attributes become annotations
+again (with reifier labels `r` and 32 hexadecimal digits derived from the triple, so writing is
+deterministic), and the rules above apply in reverse: a key is an absolute IRI or a name for the
+attribute namespace, and a value must be one of the forms in the table. Lists, other maps, NaN
+payloads and values that are not in normal form are rejected.
+
+**Rejected snapshots.** `serialize` and `canonicalize` reject (`GraphKindError` or
+`InvalidValueError`, with the reason) snapshots that are not directed multigraphs, node
+attributes, isolated nodes, weights other than 1, keys that are not predicate IRIs (or
+`predicate graph` pairs), literal or triple-term subjects, node IDs that are not canonical terms,
+attribute values without a literal form, and named graphs in N-Triples or Turtle. Nothing is ever
+dropped silently.
+
+**Blank nodes.** Blank node labels are local to a document, so the parser replaces them with
+**stable labels**: blank nodes that share a triple form a component, each component is
+canonicalized with RDFC-1.0, and its nodes are labelled `b` followed by 32 hexadecimal digits of
+the SHA-256 hash of the component's canonical N-Quads (64 if two components share 32), `x` and a
+number for the second and later copies of an isomorphic component, and `_` and the canonical
+number for components of several blank nodes. A label depends only on its component, so:
+
+- **isomorphic documents give equal snapshots**: the same `content_digest()`, whatever their
+  blank node labels and statement order;
+- **re-importing a changed document keeps the labels of every unchanged component**, so
+  release-to-release diffs stay small.
+
+**Imports.** `load_into(graph, ...)` replaces the content of a workspace with a document,
+changing only what differs: nodes, triples and annotations that stay the same are not touched,
+so the next commit's diff is the triple-level change. It is all or nothing: after an error the
+workspace is unchanged. In a diff, each triple is a parallel-edge record in `edge_attr_changes`
+keyed by its edge key (see [multigraphs](semantics.md#multigraphs)), and `added_edges` /
+`removed_edges` list node pairs that gained their first or lost their last triple.
+
+## Formats
+
+| Format | Names (case-insensitive) | Extension | Named graphs |
+|---|---|---|---|
+| N-Triples | `ntriples`, `nt`, `n-triples`, `application/n-triples` | `.nt` | no |
+| N-Quads | `nquads`, `nq`, `n-quads`, `application/n-quads` | `.nq` | yes |
+| Turtle | `turtle`, `ttl`, `text/turtle` | `.ttl` | no |
+| TriG | `trig`, `application/trig` | `.trig` | yes |
+
+**Reading.** The parsers are streaming (`parse_dataset` / Rust `parse_quads` deliver quads
+without building a snapshot) and accept the full grammars of RDF 1.2:
+
+- `@prefix` / `PREFIX`, `@base` / `BASE`, `VERSION` / `@version`, and relative IRIs resolved
+  against the base (the `base` argument, then `BASE` directives) per RFC 3986 §5.2; IRIs are
+  checked against RFC 3987;
+- every string form (`"..."`, `'...'`, `"""..."""`, `'''...'''`) and escape (`\t`, `\u0041`,
+  `\U0001F600`, ...), numbers and booleans as shorthand, `a`, collections `( ... )` and blank node
+  property lists `[ ... ]`;
+- language tags checked against BCP 47, with an optional base direction (`"x"@ar--rtl`);
+- triple terms `<<( s p o )>>`, reified triples `<< s p o ~ r >>`, reifiers `~ r` and
+  annotations `{| ... |}` (Turtle and TriG), and triple terms in N-Triples and N-Quads.
+
+Input is UTF-8 (`str`, bytes, or a path; a leading byte order mark is skipped). Errors are
+`RdfSyntaxError` (an `InvalidValueError`) with `line`, `column` (in characters) and `offset` (in
+bytes of the UTF-8 input, a byte order mark included); malformed input never crashes.
+
+**Writing.** N-Triples and N-Quads are written in canonical form: one statement per line, lines
+sorted, so the output is byte-for-byte deterministic. Turtle and TriG are written for people:
+prefixes compacted (only the prefixes used are declared; `rdf`, `rdfs`, `xsd`, `owl` and `attr`
+are known without being given), triples grouped by subject, `a` for `rdf:type`, numbers and
+booleans as shorthand when their lexical form is canonical (so readers that normalize numerals
+keep them exact), collections, blank nodes inline where they occur once, annotation blocks, and
+`VERSION "1.2"` only when RDF 1.2 features are used.
+
+**Not supported**, each rejected with an error that names it: RDF/XML, JSON-LD and other
+syntaxes; generalized RDF (literals or blank nodes as predicates, literals as subjects); the
+pre-standard RDF-star syntax `<< s p o >>` as a term in N-Triples and N-Quads (RDF 1.2 writes
+triple terms as `<<( s p o )>>`); nesting of triple terms, collections, blank node property
+lists or annotations deeper than 64 levels (`MAX_NESTING`).
+
+## Canonicalization
+
+`rdf.canonicalize(source)` returns the [RDFC-1.0] canonical N-Quads of a snapshot or a document:
+isomorphic datasets give equal text. `hash` selects SHA-256 (the default) or SHA-384. RDFC-1.0 is
+defined for RDF 1.1 datasets, which it handles exactly; for RDF 1.2 triple terms, blank nodes
+inside a triple term are related with their nested position (for example `os`, the subject of the
+object) and the predicates on the way.
+
+Some datasets need a lot of work: RDFC-1.0 explores the permutations of blank nodes that it cannot
+tell apart by their neighbourhoods, which grows factorially for cliques and quadratically for long
+chains of identical blank nodes. Canonicalization therefore has a **work limit**, also used for
+the stable labels of `parse` and `load_into`. Work is counted in Hash N-Degree Quads calls, the
+related blank nodes they hash, the permutations they examine and the identifiers they copy; the
+default limit is 1,000,000 units plus 1,000 per blank node, about half a second of the most
+expensive work. Past it, canonicalization stops with `LimitExceededError` (Rust
+`Error::WorkLimitExceeded`), whose message names the limit and the reason. Datasets whose blank
+nodes differ in their own triples (almost all real data) need no such work. A 6-clique of blank
+nodes fits the default limit and a 7-clique does not; a collection of 300 identical values fits
+it and one of 1,000 does not. Pass `work_limit=` for trusted input that needs more.
+
+## Terms and values
+
+The Python helpers build and inspect node IDs (the Rust API has `Term`, `Literal`, `Triple`,
+`TermRef` and the `xsd` module):
+
+```python
+flu = rdf.iri(EX + "flu")
+label = rdf.literal("Influenza", language="EN")
+assert label == '"Influenza"@en'
+assert rdf.term(label).language == "en" and rdf.value(label) == "Influenza"
+assert rdf.literal(10**20) == '"100000000000000000000"^^<http://www.w3.org/2001/XMLSchema#integer>'
+assert rdf.value(rdf.literal(2.5)) == 2.5
+assert rdf.triple_term(flu, EX + "label", label) == f'<<( <{EX}flu> <{EX}label> "Influenza"@en )>>'
+
+# The XSD value space: exact integers and decimals, floats, dates and times.
+assert rdf.compare(rdf.literal(1), rdf.literal(1.0)) == 0  # numbers compare across types
+assert rdf.compare(rdf.literal("1"), rdf.literal(1)) is None  # a string and a number do not
+assert rdf.is_well_formed('"300"^^<http://www.w3.org/2001/XMLSchema#byte>') is False
+assert rdf.expand("xsd:integer") == rdf.XSD + "integer"
+assert rdf.compact(EX + "flu", {"ex": EX}) == "ex:flu"
+```
+
+`rdf.value` returns `str`, `bool`, `int` (exact, any size), `decimal.Decimal` (exact), `float`
+(the exact value of an `xsd:float` or `xsd:double`), `datetime.date` or `datetime.datetime`, and
+raises `InvalidValueError` for ill-typed literals, other datatypes and values Python cannot hold
+exactly. `rdf.compare` follows the XPath/SPARQL operator mapping: numbers are promoted and
+compared by value, strings by code point, `false < true`, dates and times on the time line, where
+a time without a time zone compares with one that has a time zone only when they are more than
+14 hours apart; incomparable values give `None`. The Rust `xsd` module is the same value space
+(`xsd::parse`, `is_well_formed`, `canonical_lexical`, `compare`, `equal`), shared by the features
+that build on RDF.
+
+## Rust
+
+```rust
+use chronograph_core::rdf::{self, Format, ParseOptions, Prefixes, RdfView};
+
+let s = rdf::parse(doc, Format::Turtle, &ParseOptions::default(), "release 1")?;
+let view = RdfView::new(&s)?;
+for q in view.quads_with_predicate("http://example.org/causedBy") {
+    println!("{} -> {} {:?}", q.subject(), q.object(), q.annotations());
+}
+let nq = rdf::serialize(&s, Format::NQuads, &Prefixes::new())?;
+let canonical = rdf::canonicalize(&s, &Default::default())?;
+```
+
+`RdfView` gives triple access to a snapshot: all quads, the quads of a subject, an object, a
+predicate (indexed on first use) or a graph, membership tests and annotations. `Dataset` holds
+quads without a snapshot (`parse_dataset`, `canonicalize`, `is_isomorphic`, `to_nquads`), and
+`iri` has RFC 3987 checks, RFC 3986 resolution and `Prefixes` for CURIEs. See the
+[Rust API](https://yoichiozaki.github.io/chronograph/rustdoc/chronograph_core/rdf/index.html).
+
+## Conformance and verification
+
+The W3C test suites of [rdf-tests](https://github.com/w3c/rdf-tests) (RDF 1.1 and RDF 1.2
+N-Triples, N-Quads, Turtle and TriG) and [rdf-canon](https://github.com/w3c/rdf-canon) (RDFC-1.0)
+are vendored under `crates/chronograph-core/tests/data/w3c` with their licenses, and all 1,233
+tests pass, none excluded: 109 positive and 113 negative N-Triples and N-Quads syntax tests, 82
+canonical-form tests, 238 positive and 259 negative Turtle and TriG syntax tests, 346 evaluation
+tests (compared by isomorphism), and 86 RDFC-1.0 tests (64 evaluation, 21 identifier map and one
+poison dataset that must hit the work limit). The numbers of tests of every kind are pinned and
+were counted independently with rdflib. Every input that parses (775 of them) is also taken
+through a snapshot and every writer and must come back unchanged. These are an unmodified subset
+of the W3C suites, run for software development: they are not a claim of conformance.
+
+The Python tests use [rdflib](https://rdflib.readthedocs.io/) as an independent oracle: graph
+isomorphism with the expected results of every RDF 1.1 Turtle and TriG evaluation test, with
+rdflib's reading of the N-Triples syntax tests, and of randomized graphs written by either
+library. Randomized datasets round-trip through snapshots in every format (a property test),
+random and corrupted input never panics, and ten [mutation controls](verification.md) cover
+RDFC-1.0, stable labels, annotation folding, imports, escaping, language tags, IRI resolution and
+time zones.
+
+## Performance
+
+On a generated dataset of 1,090,000 triples (200,000 entities with types, labels, values, links,
+blank nodes and annotations), parsing N-Triples runs at about 1.3 million triples per second
+into quads and 0.22 million into a snapshot, and serializing a snapshot at about 0.7 million;
+Turtle is a little slower. Building the snapshot (stable labels, folding, and the bulk build of
+the multigraph) dominates. See [the measurements](performance.md#rdf-interchange-05).

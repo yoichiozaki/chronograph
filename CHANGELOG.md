@@ -10,6 +10,21 @@ Versioned knowledge graphs, live queries and exact optimization
 
 ### Added
 
+- **RDF 1.2 interchange** ([RDF](docs/rdf.md); [decision 64](docs/decisions.md)): parsers for
+  N-Triples, N-Quads, Turtle and TriG with triple terms, reifiers, annotations and directional
+  language tags (errors with line, column and byte offset); canonical N-Triples / N-Quads and
+  readable Turtle / TriG writers; RDFC-1.0 canonicalization with a work limit. A document maps
+  losslessly to a directed multigraph snapshot: every term a node, every triple a parallel edge
+  keyed by its predicate (graph-qualified in named graphs), literal annotations as edge
+  attributes, stable blank node labels from RDFC-1.0 hashes, and imports of new releases as
+  minimal change sets. Rust: `chronograph_core::rdf` (`parse`, `load_into`, `serialize`,
+  `canonicalize`, `Dataset`, `Term`, `Literal`, `Triple`, `TermRef`, `RdfView`, `Prefixes`, the
+  `xsd` value space and `iri` utilities), `Error::RdfSyntax` and `Error::WorkLimitExceeded`.
+  Python: `chronograph.rdf` and `RdfSyntaxError`. WebAssembly: `rdf_parse`, `rdf_commit`,
+  `rdf_serialize` and `rdf_canonicalize`. The W3C RDF and RDFC-1.0 test suites are vendored with
+  their licenses (1,233 tests, all passing), rdflib is the Python tests' oracle, and
+  `chronograph-bench rdf` measures throughput on 1,090,000 generated triples.
+
 ## 0.4.0 — unreleased
 
 The former non-goals, implemented where feasible ([decision 42](docs/decisions.md)); the README

@@ -109,8 +109,9 @@ arrays of `[u, v, value]`; tuples are arrays; node IDs are strings.
 `NotFound`, `Overflow` or `Io`. Details carry the structured fields: `node`, `edge`, `key`,
 `cycle`, `iterations`, `conflicts` (each with `kind` = `edge`, `node_in_use`, `missing_endpoint`,
 `attribute`, `missing_attribute_target` or `attributes_in_use`, the values involved and a
-`message`), `version`, the failing edit's `index`, and for query syntax errors the `position` as
-a UTF-16 offset (a JavaScript string index).
+`message`), `version`, the failing edit's `index`, for query syntax errors the `position` as
+a UTF-16 offset (a JavaScript string index), and for `RdfSyntaxError` the `line`, the `column`
+(UTF-16 code units, 1-based) and the `offset` (UTF-16 code units from the start of `data`).
 
 ## Operations
 
@@ -148,6 +149,10 @@ graph. A commit without edits reports its parent's digest, as the content is the
 | `generate` | `generator`, `args` ({}) | snapshot of a generated graph |
 | `to_bytes` | `snapshot` | `{data}`: the [snapshot format](format.md), base64 |
 | `from_bytes` | `data` | snapshot read from base64 bytes |
+| `rdf_parse` | `data` (an [RDF](rdf.md) document), `format` (`ntriples`, `nquads`, `turtle`, `trig`), `base`, `message` (""), `timestamp`, `work_limit` | root snapshot of a new lineage (a directed multigraph) |
+| `rdf_commit` | `parent`, `data`, `format`, `base`, `message` (""), `timestamp`, `work_limit` | child of `parent` holding the document; its diff from `parent` is the triple-level change |
+| `rdf_serialize` | `snapshot`, `format` ("turtle"), `prefixes` ({prefix: namespace}) | `{data}`: the document |
+| `rdf_canonicalize` | `snapshot`, or `data`, `format` and `base`; `hash` ("sha256" or "sha384"), `work_limit` | `{data, work}`: RDFC-1.0 canonical N-Quads and the work it took |
 | `index` | `snapshot`, `kind`, and per kind: `source`, `direction` ("forward"), `policy` ("conservative") for `shortest_paths`; `weak` (false), `policy` for `components`; `damping` (0.85), `tolerance` (1e-6) for `pagerank` | index summary `{index, kind, version, mode, stats, ...}` |
 | `index_at` | `index`, `snapshot` | the index moved to a descendant version (`mode` = `incremental` or `rebuild`, with work counters) |
 | `index_read` | `index`, `node` (optional) | distances and tree, or one `{distance, path}`; components or one `component_size`; PageRank `{scores, error_bound}` |
