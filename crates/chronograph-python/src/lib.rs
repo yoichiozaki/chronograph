@@ -22,6 +22,7 @@ mod attrs;
 mod incremental;
 mod multi;
 mod repo;
+mod spanning;
 
 use attrs::{Slot, Target, attrs_to_dict, check_key, extract_attrs, option_to_py, to_value};
 
@@ -3293,6 +3294,8 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<incremental::PyLocalIndex>()?;
     m.add_function(wrap_pyfunction!(incremental::pagerank_index, m)?)?;
     m.add_function(wrap_pyfunction!(incremental::local_index, m)?)?;
+    m.add_class::<spanning::PySpanningForest>()?;
+    m.add_function(wrap_pyfunction!(spanning::spanning_forest, m)?)?;
     m.add_function(wrap_pyfunction!(diff, m)?)?;
     m.add_function(wrap_pyfunction!(common_ancestor, m)?)?;
     m.add_function(wrap_pyfunction!(diff_since_common_ancestor, m)?)?;

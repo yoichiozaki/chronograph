@@ -30,6 +30,7 @@ __all__ = [
     "Repository",
     "RepositoryServer",
     "Snapshot",
+    "SpanningForest",
     "StrongComponents",
     "Transaction",
     "Triangles",
@@ -386,6 +387,7 @@ __all__ = [
     "single_source_shortest_path",
     "single_source_shortest_path_length",
     "single_target_shortest_path_length",
+    "spanning_forest",
     "spectral_layout",
     "spectral_ordering",
     "spiral_layout",
@@ -526,6 +528,19 @@ class FlowStats(TypedDict):
     augmenting_paths: int
     repaired_pairs: int
     reused_cut: bool
+    copied_blocks: int
+
+class SpanningForestStats(TypedDict):
+    mode: Mode
+    reason: str | None
+    version_steps: int
+    changed_edges: int
+    scanned_edges: int
+    tree_steps: int
+    inserted_edges: int
+    removed_edges: int
+    swapped_edges: int
+    reconnected_edges: int
     copied_blocks: int
 
 class PageRankIndexStats(TypedDict):
@@ -911,6 +926,32 @@ class MaxFlow:
     def __deepcopy__(self, memo: object, /) -> Self: ...
 
 @final
+class SpanningForest:
+    """Immutable minimum-spanning-forest index of one undirected version."""
+
+    def __new__(cls, _: Never, /) -> Self: ...
+    @property
+    def version_id(self) -> str: ...
+    @property
+    def snapshot(self) -> Snapshot: ...
+    @property
+    def edge_count(self) -> int: ...
+    @property
+    def total_weight(self) -> int: ...
+    @property
+    def mode(self) -> Mode: ...
+    @property
+    def policy(self) -> Policy: ...
+    @property
+    def stats(self) -> SpanningForestStats: ...
+    def edges(self) -> list[tuple[str, str, int]]: ...
+    def in_forest(self, u: str, v: str) -> bool: ...
+    def with_policy(self, policy: Policy) -> SpanningForest: ...
+    def at(self, target: Snapshot) -> SpanningForest: ...
+    def __copy__(self) -> Self: ...
+    def __deepcopy__(self, memo: object, /) -> Self: ...
+
+@final
 class CommitInfo:
     """One commit of a repository's history (see :meth:`Repository.log`)."""
 
@@ -1094,6 +1135,7 @@ def strong_components(snapshot: Snapshot, *, policy: Policy = "conservative") ->
 def triangles(snapshot: Snapshot, *, policy: Policy = "conservative") -> Triangles: ...
 def core_numbers(snapshot: Snapshot, *, policy: Policy = "conservative") -> CoreNumbers: ...
 def max_flow(snapshot: Snapshot, source: str, sink: str, *, policy: Policy = "conservative") -> MaxFlow: ...
+def spanning_forest(snapshot: Snapshot, *, policy: Policy = "conservative") -> SpanningForest: ...
 def _pagerank(
     snapshot: Snapshot, damping: float, max_iterations: int, tolerance: float
 ) -> tuple[list[tuple[str, float]], int, bool]: ...
