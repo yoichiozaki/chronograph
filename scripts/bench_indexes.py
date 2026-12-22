@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Benchmark of the 0.3 indexes: fresh builds (B) against incremental ``at()`` (C).
+"""Benchmark of the analytics indexes: fresh builds (B) against incremental ``at()`` (C).
 
 Runs ``chronograph-bench indexes`` (release build) in independent processes, one per
 (repetition, index, workload): 1 warm-up + N measured repetitions. Inside a process every
@@ -35,7 +35,7 @@ import bench
 import verify
 
 ROOT = verify.ROOT
-INDEXES = ("scc", "triangles", "cores", "flow")
+INDEXES = ("scc", "triangles", "cores", "flow", "msf")
 WORKLOADS = bench.WORKLOADS
 COHORTS = ("insert", "delete")
 
@@ -223,7 +223,7 @@ def markdown(rows: list[dict], manifest: dict) -> str:
         "Speedup = sum of fresh-build times (B) / sum of incremental `at()` times (C) over the "
         "cohort's scenarios in one process; median (min-max) over repetitions. Times are "
         "per-scenario percentiles pooled over repetitions. Edges are the logical edges of the "
-        "generated graph (directed for scc and flow, undirected for triangles and cores).",
+        "generated graph (directed for scc and flow, undirected for triangles, cores and msf).",
         "",
         "| index | workload | edges | cohort | speedup B/C | B p50 (us) | C p50 (us) | C p95 (us) | incremental |",
         "|---|---|---:|---|---:|---:|---:|---:|---:|",
