@@ -356,7 +356,8 @@ orders and spanning forests) do not depend on the order in which nodes and edges
   self-loop is `[a, a]`) if a directed cycle exists; `GraphKindError` for undirected graphs.
 - `minimum_spanning_forest(snapshot)`: `(u, v, weight)` with `u <= v`, sorted by `(u, v)`. Edges of
   equal weight are taken in `(u, v)` order, which makes the forest unique; self-loops never belong
-  to it. `GraphKindError` for directed graphs.
+  to it. `GraphKindError` for directed graphs. The [`SpanningForest`](#analytics-indexes) index
+  keeps the same forest current across versions.
 - `bridges(snapshot)`: edges whose removal increases the number of connected components, as
   `(u, v)` with `u <= v`, sorted; `articulation_points(snapshot)`: nodes whose removal does, sorted.
   Self-loops are never bridges. Undirected graphs only (`GraphKindError`).
@@ -489,6 +490,23 @@ fresh build's and are not exposed.
   it. Repairs whose rerouting searches exceed their [work budget](#work-budgets) rebuild with a
   reason; the Dinic phases that follow are not budgeted, and a warm start can need more of them
   than a fresh solve on the same version.
+- **`SpanningForest`** (`spanning_forest(snapshot, *, policy="conservative")`, undirected graphs;
+  `GraphKindError` otherwise) holds the forest of `minimum_spanning_forest`, with the members and
+  `at(target)` rules above. `edges()` is exactly `minimum_spanning_forest(snapshot)` (`(u, v,
+  weight)` with `u <= v`, sorted by `(u, v)`; edges of equal weight ordered by their smaller, then
+  larger endpoint ID, so the forest is unique), `edge_count` (the node count minus the number of
+  connected components), `total_weight` (an exact `int`, possibly above `2**64 - 1`) and
+  `in_forest(u, v)` (`False` for `u == v`). Multigraphs use their projection, as the static
+  function does. Under both policies an inserted edge, or a non-forest edge that gets cheaper,
+  replaces the heaviest edge of the forest path between its endpoints if it is lighter (the
+  cycle rule; it joins two trees if no path exists), and a forest edge that gets cheaper keeps
+  its place. Conservative rebuilds on any node or edge removal or weight increase. Dynamic
+  ignores non-forest edges that get more expensive or disappear, and cuts a forest edge that
+  disappears or gets more expensive, reconnecting the two trees with the lightest edge between
+  them, found by reading the adjacency of the tree that runs out of entries first while both are
+  read in turn. The cost follows the forest paths and cut sides an update visits — no
+  polylogarithmic bound: on a path-shaped forest one insertion can walk most of the graph — and
+  an update whose work exceeds its [work budget](#work-budgets) rebuilds with a reason.
 
 #### Work budgets
 
@@ -506,6 +524,7 @@ first). One update rebuilds with a reason as soon as its work would exceed:
 | `Triangles` | entries scanned | `max(4096, 2 (bound + 2m))` |
 | `CoreNumbers` | entries scanned plus k-order positions reassigned | `max(4096, bound + 2m)` |
 | `MaxFlow` (dynamic repairs) | entries examined by the rerouting searches | `max(4096, 4 (bound + 2m))` |
+| `SpanningForest` | entries read by the cut rule plus parent links read or rewritten by path searches and re-rootings | `max(4096, bound + 2m)` |
 
 Because of the floors, work below 1,024 (or 4,096) entries never exhausts a budget, however small
 the graph: inserting every edge of a 10-node graph does not make `Triangles` or `CoreNumbers`
@@ -570,13 +589,14 @@ abandoned incremental attempt as well as the rebuild's.
 | `changed_labels` | Distinct nodes whose label was written or invalidated (SSSP). |
 | `seed_checks` | Changed arcs examined as improvement seeds (SSSP). |
 | `heap_pushes`, `heap_pops` | Priority-queue operations; pops include stale entries (SSSP). |
-| `copied_blocks` | Persistent-trie nodes (labels, union-find entries, per-node counts, the k-order and its table of levels, flows, cut sets) newly allocated by an incremental update: copies of shared nodes and new nodes, a grown root included; every other block is shared with the previous index. 0 for builds and rebuilds. |
+| `copied_blocks` | Persistent-trie nodes (labels, union-find entries, per-node counts, the k-order and its table of levels, flows, cut sets, forest links) newly allocated by an incremental update: copies of shared nodes and new nodes, a grown root included; every other block is shared with the previous index. 0 for builds and rebuilds. |
 | `invalidated_labels`, `densified` | SSSP, dynamic policy: labels invalidated by removed or more expensive arcs; whether the update continued on a dense working array (results are identical either way). |
 | `added_nodes`, `removed_nodes`, `verified_removals`, `unions`, `find_steps` | Connectivity: singleton components added and removed, removed edges verified to keep their endpoints connected, successful unions, parent links followed. |
 | `ordered_insertions`, `searched_insertions`, `merged_components`, `relabelled_components`, `recomputed_components` | Strong components: inserted arcs that respected the topological order or needed searches, components absorbed by cycles, components whose topological label moved, components recomputed after removals (also `added_nodes`, `removed_nodes`, `verified_removals`, `find_steps`). |
 | `inserted_edges`, `removed_edges`, `changed_triangles`, `changed_nodes` | Triangles: edges processed, triangles created or destroyed, nodes whose count changed. |
 | `candidates`, `promoted`, `demoted`, `relabeled_nodes` | Core numbers: nodes that became candidates for a higher core number, core numbers raised and lowered by one, k-order positions reassigned. |
 | `phases`, `augmenting_paths`, `repaired_pairs`, `reused_cut` | Max flow: Dinic phases (including the one proving maximality), augmenting and rerouting paths, node pairs whose flow exceeded a reduced capacity, whether the previous cut was reused. |
+| `tree_steps`, `inserted_edges`, `removed_edges`, `swapped_edges`, `reconnected_edges` | Spanning forest: parent links read by path searches and re-rootings plus links rewritten (0 for builds), edges offered by the cycle rule (inserted edges and cheaper non-forest edges), forest edges cut by the cut rule (dynamic), offered edges that replaced the heaviest edge of their path, cuts reconnected by a crossing edge. `scanned_edges` counts the entries the cut rule read (and every entry for builds). |
 | `touched_nodes`, `pushes`, `cleanup` | PageRank index: distinct nodes whose arcs, existence or residual the change itself altered (not those the pushes reach), push operations (including those of an update abandoned for a rebuild), whether a cleanup recomputed the residual and pushed every node. |
 
 ## Persistence

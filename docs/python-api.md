@@ -408,6 +408,33 @@ capacity decreases) are repaired too. Weights are ignored except by `max_flow`, 
 capacities (an undirected edge carries flow either way). See
 [semantics](semantics.md#analytics-indexes) for the exact rules and rebuild conditions.
 
+### Minimum spanning forests
+
+`spanning_forest(snapshot, *, policy="conservative")` → `SpanningForest` (undirected graphs) keeps
+`minimum_spanning_forest` current: `edges()` always equals it on the index's version, ties included.
+Members: `edges()`, `edge_count`, `total_weight`, `in_forest(u, v)`, plus `policy`, `mode`,
+`stats`, `version_id`, `snapshot`, `at(target)` and `with_policy(policy)` as above.
+
+```python
+roads = cg.from_edges([("a", "b", 4), ("b", "c", 1), ("a", "c", 2), ("c", "d", 7)], directed=False)
+forest = cg.spanning_forest(roads, policy="dynamic")
+assert forest.edges() == [("a", "c", 2), ("b", "c", 1), ("c", "d", 7)] and forest.total_weight == 10
+bypass = roads.branch()
+bypass.add_edge("b", "d", 3)                     # lighter than c-d, the heaviest edge on b-c-d
+closed = bypass.commit("bypass")
+closed_road = closed.branch()
+closed_road.remove_edge("b", "c")                # a-b (4) reconnects {b, d} with {a, c}
+later = forest.at(closed).at(closed_road.commit("closure"))
+assert later.edges() == cg.minimum_spanning_forest(later.snapshot) == [("a", "b", 4), ("a", "c", 2), ("b", "d", 3)]
+assert (later.mode, later.stats["reconnected_edges"], later.in_forest("b", "c")) == ("incremental", 1, False)
+```
+
+An inserted or cheaper edge replaces the heaviest edge on the forest path between its endpoints
+when it is lighter; with `policy="dynamic"` a removed or more expensive forest edge is replaced by
+the lightest edge reconnecting its two trees. Both costs follow the forest paths and tree sides
+an update visits, so they are not logarithmic: long paths make updates expensive, and an update
+past its [work budget](semantics.md#work-budgets) rebuilds with a reason.
+
 ### Incremental PageRank and local measures
 
 `pagerank_index` keeps PageRank current by residual push with a guaranteed L1 error, and
