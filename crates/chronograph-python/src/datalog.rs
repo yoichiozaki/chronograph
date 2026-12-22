@@ -1,0 +1,296 @@
+//! Bindings of the incremental Datalog engine: ``Datalog`` and ``datalog()``.
+
+use chronograph_core as core;
+use core::datalog::{Datalog, DatalogOptions, DatalogStats, StepKind, Term};
+use pyo3::exceptions::PyTypeError;
+use pyo3::prelude::*;
+use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
+
+use crate::attrs::{to_value, value_to_py};
+use crate::{IntoPyResult, PySnapshot, exc, parse_policy, type_name};
+
+fn datalog_stats<'py>(py: Python<'py>, s: &DatalogStats) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("mode", s.mode.as_str())?;
+    d.set_item("reason", s.reason.as_deref())?;
+    d.set_item("version_steps", s.version_steps)?;
+    d.set_item("changed_facts", s.changed_facts)?;
+    d.set_item("inserted_facts", s.inserted_facts)?;
+    d.set_item("deleted_facts", s.deleted_facts)?;
+    d.set_item("overdeleted_facts", s.overdeleted_facts)?;
+    d.set_item("rederived_facts", s.rederived_facts)?;
+    d.set_item("derivations", s.derivations)?;
+    d.set_item("iterations", s.iterations)?;
+    d.set_item("work", s.work)?;
+    d.set_item("copied_blocks", s.copied_blocks)?;
+    Ok(d)
+}
+
+fn term_to_py<'py>(py: Python<'py>, t: &Term) -> PyResult<Bound<'py, PyAny>> {
+    Ok(match t {
+        Term::Bool(b) => PyBool::new(py, *b).to_owned().into_any(),
+        Term::Int(i) => i.into_pyobject(py)?.into_any(),
+        Term::Float(x) => PyFloat::new(py, *x).into_any(),
+        Term::Str(s) => PyString::new(py, s).into_any(),
+        Term::List(items) => value_to_py(py, &core::Value::List(items.clone()))?,
+        Term::Map(map) => value_to_py(py, &core::Value::Map(map.clone()))?,
+    })
+}
+
+fn tuple_to_py<'py>(py: Python<'py>, t: &[Term]) -> PyResult<Bound<'py, PyTuple>> {
+    let items = t
+        .iter()
+        .map(|x| term_to_py(py, x))
+        .collect::<PyResult<Vec<_>>>()?;
+    PyTuple::new(py, items)
+}
+
+/// A value of a fact given from Python: `bool`, `int` (any size up to 128 bits), `float`,
+/// `str`, or a list or mapping (an attribute value).
+fn to_term(obj: &Bound<'_, PyAny>) -> PyResult<Term> {
+    if let Ok(b) = obj.cast::<PyBool>() {
+        return Ok(Term::Bool(b.is_true()));
+    }
+    if obj.is_instance_of::<PyInt>() {
+        return obj.extract::<i128>().map(Term::Int).map_err(|_| {
+            exc::LimitExceededError::new_err(("Datalog integers must fit in 128 bits",))
+        });
+    }
+    if obj.is_instance_of::<PyFloat>() {
+        return Ok(Term::Float(obj.extract::<f64>()?));
+    }
+    if let Ok(s) = obj.cast::<PyString>() {
+        return Ok(Term::from(s.to_str()?));
+    }
+    if obj.is_none() {
+        return Err(PyTypeError::new_err("facts do not contain None"));
+    }
+    match Term::from_value(&to_value(obj, 0)?) {
+        Some(t) => Ok(t),
+        None => Err(PyTypeError::new_err(format!(
+            "fact values must be bool, int, float, str, a list or a mapping, not {}",
+            type_name(obj)
+        ))),
+    }
+}
+
+fn to_fact(fact: &Bound<'_, PyAny>) -> PyResult<Vec<Term>> {
+    if fact.is_instance_of::<PyString>() {
+        return Err(PyTypeError::new_err(
+            "a fact is a sequence of values (a tuple), not a str",
+        ));
+    }
+    let mut out = Vec::new();
+    for item in fact.try_iter()? {
+        out.push(to_term(&item?)?);
+    }
+    Ok(out)
+}
+
+/// Program errors are QuerySyntaxError with the byte offset, named as Datalog errors.
+fn program_err(e: core::Error) -> PyErr {
+    match e {
+        core::Error::QuerySyntax { message, position } => exc::QuerySyntaxError::new_err((
+            format!("Datalog syntax error at byte {position}: {message}"),
+            position,
+        )),
+        other => crate::to_py_err(other),
+    }
+}
+
+/// Immutable materialization of a Datalog program on one version (see datalog()).
+#[pyclass(name = "Datalog", module = "chronograph", frozen, weakref)]
+pub(crate) struct PyDatalog {
+    inner: Datalog,
+}
+
+#[pymethods]
+impl PyDatalog {
+    /// Version this index describes.
+    #[getter]
+    fn version_id(&self) -> String {
+        self.inner.version_id().to_string()
+    }
+
+    /// The snapshot this index describes.
+    #[getter]
+    fn snapshot(&self) -> PySnapshot {
+        PySnapshot {
+            inner: self.inner.snapshot().clone(),
+        }
+    }
+
+    /// The program's text.
+    #[getter]
+    fn program(&self) -> String {
+        self.inner.program().to_string()
+    }
+
+    /// Derived facts held: the relations the program defines, plus one per aggregate group.
+    #[getter]
+    fn fact_count(&self) -> u64 {
+        self.inner.fact_count()
+    }
+
+    /// "build", "incremental" or "rebuild".
+    #[getter]
+    fn mode(&self) -> &'static str {
+        self.inner.mode().as_str()
+    }
+
+    /// Update policy used by at(): "conservative" or "dynamic".
+    #[getter]
+    fn policy(&self) -> &'static str {
+        self.inner.policy().as_str()
+    }
+
+    /// Work counters of the operation that produced this index (a new dict on every access).
+    #[getter]
+    fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        datalog_stats(py, self.inner.stats())
+    }
+
+    /// {name: arity} of the relations the program defines, in name order.
+    fn relations<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        for (name, arity) in self.inner.relations() {
+            d.set_item(&*name, arity)?;
+        }
+        Ok(d)
+    }
+
+    /// The facts of a relation the program defines, as sorted tuples. InvalidValueError for a
+    /// relation the program does not define.
+    fn relation<'py>(&self, py: Python<'py>, name: &str) -> PyResult<Bound<'py, PyList>> {
+        let (me, name) = (self.inner.clone(), name.to_string());
+        let facts = py.detach(move || me.relation(&name)).py()?;
+        let list = PyList::empty(py);
+        for f in &facts {
+            list.append(tuple_to_py(py, f)?)?;
+        }
+        Ok(list)
+    }
+
+    /// Number of facts of a relation the program defines.
+    fn count(&self, name: &str) -> PyResult<usize> {
+        self.inner.count(name).py()
+    }
+
+    /// Whether the fact (a sequence of values) holds.
+    fn contains(&self, name: &str, fact: &Bound<'_, PyAny>) -> PyResult<bool> {
+        self.inner.contains(name, &to_fact(fact)?).py()
+    }
+
+    /// A derivation of the fact, or None if it does not hold: a list of steps, the fact itself
+    /// first, each a dict with "relation", "fact", "kind" ("snapshot", "fact" or "rule"),
+    /// "clause" and "text" (the clause of a fact or rule, else None), "bindings" (the rule's
+    /// named variables) and "premises" (indexes of the steps of the rule body's positive atoms).
+    fn explain<'py>(
+        &self,
+        py: Python<'py>,
+        name: &str,
+        fact: &Bound<'_, PyAny>,
+    ) -> PyResult<Option<Bound<'py, PyList>>> {
+        let (me, name, fact) = (self.inner.clone(), name.to_string(), to_fact(fact)?);
+        let Some(steps) = py.detach(move || me.explain(&name, &fact)).py()? else {
+            return Ok(None);
+        };
+        let out = PyList::empty(py);
+        for step in &steps {
+            let d = PyDict::new(py);
+            d.set_item("relation", &*step.relation)?;
+            d.set_item("fact", tuple_to_py(py, &step.tuple)?)?;
+            let bindings = PyDict::new(py);
+            let (kind, clause, premises): (&str, Option<usize>, Vec<usize>) = match &step.kind {
+                StepKind::Snapshot => ("snapshot", None, Vec::new()),
+                StepKind::Fact { clause } => ("fact", Some(*clause), Vec::new()),
+                StepKind::Rule {
+                    clause,
+                    bindings: b,
+                    premises,
+                } => {
+                    for (k, v) in b {
+                        bindings.set_item(&**k, term_to_py(py, v)?)?;
+                    }
+                    ("rule", Some(*clause), premises.clone())
+                }
+                _ => ("unknown", None, Vec::new()),
+            };
+            d.set_item("kind", kind)?;
+            d.set_item("clause", clause)?;
+            d.set_item("text", clause.and_then(|c| self.inner.clause(c)))?;
+            d.set_item("bindings", bindings)?;
+            d.set_item("premises", premises)?;
+            out.append(d)?;
+        }
+        Ok(Some(out))
+    }
+
+    /// The same index with another update policy for future at() calls. O(1).
+    fn with_policy(&self, policy: &str) -> PyResult<PyDatalog> {
+        Ok(PyDatalog {
+            inner: self.inner.with_policy(parse_policy(policy)?),
+        })
+    }
+
+    /// Index for a descendant snapshot (or the same version): "conservative" handles
+    /// insertions into programs without negation or aggregates incrementally and rebuilds
+    /// otherwise; "dynamic" maintains every change (counting, delete-and-rederive, recomputed
+    /// aggregate groups). Results always equal a fresh evaluation.
+    fn at(&self, py: Python<'_>, target: PyRef<'_, PySnapshot>) -> PyResult<PyDatalog> {
+        let (me, snap) = (self.inner.clone(), target.inner.clone());
+        let inner = py.detach(move || me.at(&snap)).py()?;
+        Ok(PyDatalog { inner })
+    }
+
+    fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __deepcopy__<'a>(slf: PyRef<'a, Self>, _memo: &Bound<'_, PyAny>) -> PyRef<'a, Self> {
+        slf
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "Datalog(version_id='{}', relations={}, facts={}, policy='{}', mode='{}')",
+            self.inner.version_id(),
+            self.inner.relations().len(),
+            self.inner.fact_count(),
+            self.inner.policy().as_str(),
+            self.inner.mode().as_str()
+        )
+    }
+}
+
+/// Evaluates a Datalog program on a snapshot and returns an index that follows versions with
+/// at(). QuerySyntaxError (with .position) for a malformed, unsafe or unstratifiable program;
+/// LimitExceededError when the evaluation would derive more than ``max_facts`` facts or spend
+/// more than ``max_work`` work units.
+#[pyfunction]
+#[pyo3(signature = (snapshot, program, *, policy = "conservative", max_facts = 10_000_000, max_work = 1_000_000_000))]
+pub(crate) fn datalog(
+    py: Python<'_>,
+    snapshot: PyRef<'_, PySnapshot>,
+    program: &str,
+    policy: &str,
+    max_facts: u64,
+    max_work: u64,
+) -> PyResult<PyDatalog> {
+    let options = DatalogOptions::new()
+        .with_policy(parse_policy(policy)?)
+        .with_max_facts(max_facts)
+        .with_max_work(max_work);
+    let (snap, text) = (snapshot.inner.clone(), program.to_string());
+    let inner = py
+        .detach(move || Datalog::build_with(&snap, &text, options))
+        .map_err(program_err)?;
+    Ok(PyDatalog { inner })
+}
+
+/// Adds ``Datalog`` and ``datalog`` to the extension module.
+pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<PyDatalog>()?;
+    m.add_function(wrap_pyfunction!(datalog, m)?)?;
+    Ok(())
+}

@@ -28,6 +28,7 @@
 mod api;
 mod args;
 mod convert;
+mod datalog;
 mod json;
 mod library;
 

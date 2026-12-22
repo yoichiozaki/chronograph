@@ -24,3 +24,7 @@ chronograph._native.Position
 chronograph._native.Attrs
 chronograph._native.AttrEvent
 chronograph._native.Time
+chronograph._native.DatalogValue
+chronograph._native.DatalogInput
+chronograph._native.DatalogStats
+chronograph._native.DatalogStep

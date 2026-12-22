@@ -16,13 +16,14 @@ use crate::convert::{
     read_diff, read_int, read_params, uint, value_json,
 };
 use crate::json::{self, Json, obj};
-use crate::library;
+use crate::{datalog, library};
 
 /// An incremental index held by the session.
 enum Index {
     Paths(ShortestPaths),
     Components(Components),
     PageRank(PageRankIndex),
+    Datalog(chronograph_core::Datalog),
 }
 
 /// What an operation produced, registered in the session only after the request passed every
@@ -401,6 +402,7 @@ fn index_summary(handle: u64, index: &Index) -> Json {
                 ),
             ])
         }
+        Index::Datalog(d) => datalog::summary(handle, d),
     }
 }
 
@@ -791,9 +793,10 @@ impl Session {
                         a.f64_or("damping", 0.85)?,
                         a.f64_or("tolerance", 1e-6)?,
                     )?),
+                    "datalog" => Index::Datalog(datalog::build(&s, a)?),
                     other => {
                         return Err(ApiError::request(format!(
-                            "request.kind must be \"shortest_paths\", \"components\" or \"pagerank\", not {other:?}"
+                            "request.kind must be \"shortest_paths\", \"components\", \"pagerank\" or \"datalog\", not {other:?}"
                         )));
                     }
                 })
@@ -804,6 +807,7 @@ impl Session {
                     Index::Paths(p) => Index::Paths(p.at(&target)?),
                     Index::Components(c) => Index::Components(c.at(&target)?),
                     Index::PageRank(p) => Index::PageRank(p.at(&target)?),
+                    Index::Datalog(d) => Index::Datalog(d.at(&target)?),
                 })
             }
             "index_read" => Out::Value(match self.index(a, "index")? {
@@ -851,7 +855,17 @@ impl Session {
                     ("scores", pairs(p.scores(), float)),
                     ("error_bound", float(p.error_bound())),
                 ]),
+                Index::Datalog(d) => datalog::read(d, a)?,
             }),
+            "explain" => Out::Value(match self.index(a, "index")? {
+                Index::Datalog(d) => datalog::explain(d, a)?,
+                _ => {
+                    return Err(ApiError::request(
+                        "request.index: explain needs a datalog index",
+                    ));
+                }
+            }),
+            "datalog" => Out::Value(datalog::evaluate(&self.snapshot(a, "snapshot")?, a)?),
             other => return Err(ApiError::request(format!("unknown op {other:?}"))),
         })
     }

@@ -6,9 +6,9 @@ with :func:`merge`, and keep indexes current with ``index.at(descendant)``, whic
 incrementally when the changes allow it and rebuilds otherwise (see ``index.mode`` and
 ``index.stats``): shortest paths (:func:`sssp`), connectivity (:func:`connectivity`), strongly
 connected components (:func:`strong_components`), triangles and clustering (:func:`triangles`),
-core numbers (:func:`core_numbers`), maximum flows (:func:`max_flow`) and dominator trees
-(:func:`dominators`). With ``policy="dynamic"`` removals and unfavourable weight changes are
-repaired incrementally too.
+core numbers (:func:`core_numbers`), maximum flows (:func:`max_flow`), dominator trees
+(:func:`dominators`) and Datalog programs (:func:`datalog`). With ``policy="dynamic"`` removals
+and unfavourable weight changes are repaired incrementally too.
 
 Example::
 
@@ -77,6 +77,7 @@ from chronograph._native import (
     CommitInfo,
     Components,
     CoreNumbers,
+    Datalog,
     Diff,
     Dominators,
     Graph,
@@ -100,6 +101,7 @@ from chronograph._native import (
     common_ancestor,
     connectivity,
     core_numbers,
+    datalog,
     dfs,
     diff,
     diff_by_content,
@@ -136,6 +138,7 @@ __all__ = [
     "Conflict",
     "ConvergenceError",
     "CoreNumbers",
+    "Datalog",
     "Diff",
     "Dominators",
     "DuplicateAttributeError",
@@ -194,6 +197,7 @@ __all__ = [
     "common_ancestor",
     "connectivity",
     "core_numbers",
+    "datalog",
     "dfs",
     "diff",
     "diff_by_content",

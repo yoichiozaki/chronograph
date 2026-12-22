@@ -261,6 +261,23 @@ check("incremental shortest paths move between versions", () => {
   assert.deepEqual(cg.call("index_read", { index: moved.index, node: "f" }), { distance: 2, path: ["a", "e", "f"] });
 });
 
+check("Datalog indexes follow versions and explain their facts", () => {
+  const program = "reach(X, Y) :- edge(X, Y). reach(X, Z) :- reach(X, Y), edge(Y, Z).";
+  const index = cg.call("index", { snapshot: base.snapshot, kind: "datalog", program, policy: "dynamic" });
+  assert.equal(index.relations.reach, 36);
+  const next = cg.commit(base.snapshot, [{ op: "remove_edge", u: "d", v: "e" }]);
+  const moved = cg.call("index_at", { index: index.index, snapshot: next.snapshot });
+  assert.equal(moved.mode, "incremental");
+  assert.equal(moved.relations.reach, 4 * 4 + 2 * 2);
+  const steps = cg.call("explain", { index: moved.index, relation: "reach", fact: ["a", "d"] });
+  assert.equal(steps[0].kind, "rule");
+  assert.ok(steps.every((s) => s.kind === "rule" || s.relation === "edge"));
+  const once = cg.call("datalog", { snapshot: next.snapshot, program: "w(W) :- edge(_, _, W), W >= 2." });
+  assert.deepEqual(once.relations.w, [[2]]);
+  assert.throws(() => cg.call("datalog", { snapshot: next.snapshot, program: "p(X) :- q(X)." }), (e) => e.name === "QuerySyntaxError" && e.details.position === 8);
+  cg.release([next.snapshot], [index.index, moved.index]);
+});
+
 check("layouts and operators", () => {
   const layout = new Map(cg.run(base.snapshot, "spring_layout", { seed: 1 }));
   assert.equal(layout.size, 6);
