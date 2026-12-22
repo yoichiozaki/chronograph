@@ -148,9 +148,11 @@ graph. A commit without edits reports its parent's digest, as the content is the
 | `generate` | `generator`, `args` ({}) | snapshot of a generated graph |
 | `to_bytes` | `snapshot` | `{data}`: the [snapshot format](format.md), base64 |
 | `from_bytes` | `data` | snapshot read from base64 bytes |
-| `index` | `snapshot`, `kind`, and per kind: `source`, `direction` ("forward"), `policy` ("conservative") for `shortest_paths`; `weak` (false), `policy` for `components`; `damping` (0.85), `tolerance` (1e-6) for `pagerank` | index summary `{index, kind, version, mode, stats, ...}` |
+| `index` | `snapshot`, `kind`, and per kind: `source`, `direction` ("forward"), `policy` ("conservative") for `shortest_paths`; `weak` (false), `policy` for `components`; `damping` (0.85), `tolerance` (1e-6) for `pagerank`; `program`, `policy`, `max_facts`, `max_work` for `datalog` ([Datalog](datalog.md#webassembly)) | index summary `{index, kind, version, mode, stats, ...}` |
 | `index_at` | `index`, `snapshot` | the index moved to a descendant version (`mode` = `incremental` or `rebuild`, with work counters) |
-| `index_read` | `index`, `node` (optional) | distances and tree, or one `{distance, path}`; components or one `component_size`; PageRank `{scores, error_bound}` |
+| `index_read` | `index`, `node` (optional); `relation`, `fact` (optional) for `datalog` | distances and tree, or one `{distance, path}`; components or one `component_size`; PageRank `{scores, error_bound}`; Datalog `{facts}` or `{contains}` |
+| `explain` | `index` (a `datalog` index), `relation`, `fact` | the steps of a derivation, or `null` |
+| `datalog` | `snapshot`, `program`, `max_facts`, `max_work` | `{relations: {name: [facts]}}` |
 | `release` | `snapshots` ([]), `indexes` ([]) | `{released}` |
 | `handles` | | `{snapshots, indexes}` |
 

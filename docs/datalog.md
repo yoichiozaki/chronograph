@@ -1,0 +1,304 @@
+# Datalog
+
+`cg.datalog(snapshot, program, *, policy="conservative", max_facts=10_000_000, max_work=1_000_000_000)`
+(Rust `chronograph_core::datalog`) evaluates a **Datalog program** — facts and rules with
+recursion, stratified negation and aggregates — over the relations of a snapshot, and returns an
+immutable `Datalog` index that holds every relation the program defines. Like the other
+[incremental indexes](semantics.md#advancing-an-index-attarget-and-update-policies),
+`at(target)` moves it to a descendant version by maintaining the derived relations from the
+commits' changes, and the result always equals a fresh evaluation on the target. `explain`
+returns a derivation of any derived fact, down to the facts of the snapshot.
+
+```python
+import chronograph as cg
+
+g = cg.Graph(directed=True)
+g.add_nodes(["a", "b", "c", "d"])
+g.add_edges([("a", "b", 1), ("b", "c", 2), ("c", "d", 3)])
+g.set_node_attr("d", "label", "Exit")
+v1 = g.commit("v1")
+
+program = """
+reach(X, Y) :- edge(X, Y).
+reach(X, Z) :- reach(X, Y), edge(Y, Z).
+exit(X) :- label(X, "Exit").
+stuck(X) :- node(X), !exit(X), N = count : { reach(X, Y), exit(Y) }, N = 0.
+"""
+d = cg.datalog(v1, program, policy="dynamic")
+assert d.relations() == {"exit": 1, "reach": 2, "stuck": 1}
+assert d.count("reach") == 6 and d.relation("stuck") == []
+assert d.contains("reach", ("a", "d"))
+
+g.remove_edge("b", "c")
+d2 = d.at(g.commit("v2"))
+assert d2.mode == "incremental"
+assert d2.relation("reach") == [("a", "b"), ("c", "d")]
+assert d2.relation("stuck") == [("a",), ("b",)]
+assert d.count("reach") == 6                    # the index of v1 is unchanged
+```
+
+## Programs
+
+A program is a sequence of clauses, each ending with a period:
+
+```text
+@prefix ex: <http://example.org/> .           IRI prefixes (rdf, rdfs, owl and xsd are predeclared)
+start("a").                                   a fact
+reach(X) :- start(X).                         a rule: head :- body
+reach(Y) :- reach(X), edge(X, Y), !blocked(Y).
+deg(X, N) :- node(X), N = count : { edge(X, _) }.
+far(X) :- deg(X, N), N >= 2, M = N * 2 + 1, M != 7.
+// line comments and /* block comments */
+```
+
+- **Terms.** Variables start with an uppercase letter, or with `_` and a letter (`X`, `Node2`,
+  `_tmp`). `_` alone is anonymous: a fresh variable at each occurrence, which inside a negated
+  atom means "any value". Constants are strings (`"a"` or `'a'`, with the escapes `\n \t \r \\
+  \" \' \uXXXX \UXXXXXXXX`), integers (128-bit, with an optional minus sign), floats (`1.5`,
+  `-2e3`), `true` and `false`, IRIs in angle brackets (`<http://example.org/a>`) and prefixed
+  names (`ex:a`, `rdf:type`). IRIs and prefixed names are strings: `ex:a`,
+  `<http://example.org/a>` and `"http://example.org/a"` are the same constant.
+- **Atoms** `r(t1, …, tn)` take variables, `_` and constants (`r` alone has no arguments).
+  Relation names start with a lowercase letter, and a relation has one arity. Heads are atoms of
+  relations the program defines (by facts or rules); the [snapshot relations](#snapshot-relations)
+  cannot be heads. `not`, `true`, `false` and the names of the functions and tests below are
+  reserved.
+- **Body literals**, separated by commas:
+  - atoms, and negated atoms `!r(…)` or `not r(…)`;
+  - comparisons `=`, `!=`, `<`, `<=`, `>`, `>=` between expressions; `X = expression` assigns `X`
+    when `X` is not bound yet;
+  - the string tests `starts_with(S, P)`, `ends_with(S, P)` and `contains(S, P)`, which can be
+    negated (`!contains(S, P)`);
+  - aggregates `V = count : { body }`, `V = sum E : { body }`, `V = min E : { body }` and
+    `V = max E : { body }`, whose body is a list of literals like a rule's.
+- **Expressions**: variables, constants, `+ - * / %` on integers (`/` and `%` truncate toward
+  zero), unary minus, parentheses, and the functions `strlen(S)` (in characters), `concat(S, …)`
+  (one or more strings), `substr(S, start, length)` (in characters, from 0), `lower(S)`,
+  `upper(S)`, `to_string(X)` and `to_int(X)` (of an integer or a decimal string).
+
+## Snapshot relations
+
+The program reads the snapshot through these relations (the EDB). Node IDs are strings, weights
+integers, and attribute values any value an attribute holds: `int`, `float`, `bool`, `str`, and
+lists and maps (as whole values, which equality compares exactly).
+
+| Relation | Facts |
+|---|---|
+| `node(N)` | every node |
+| `edge(U, V)`, `edge(U, V, W)` | every edge, with its weight; in a [multigraph](semantics.md#multigraphs) the projected edge and its weight |
+| `pedge(U, V, K)`, `pedge(U, V, K, W)` | the parallel edges of a multigraph, by key, with their weight (none in a simple graph) |
+| `triple(S, P, O)` | `pedge(S, O, P)`: a multigraph read as RDF triples |
+| `attr(N, K, X)` | node `N` has attribute `K` with value `X` |
+| `eattr(U, V, K, X)` | the edge has attribute `K` with value `X` (in a multigraph, the projected edge's attributes: parallel key ↦ record, see [multigraphs](semantics.md#multigraphs)) |
+| `pattr(U, V, K, A, X)` | the parallel edge `K` has attribute `A` with value `X` |
+| `label(N, L)` | the `label` attribute of `N` if it is a string, and every string of its `labels` list (the labels of the [query language](query.md)) |
+
+- An undirected edge holds in both orientations (`edge(U, V)` and `edge(V, U)`), a self-loop
+  once.
+- A list-valued attribute is one fact whose value is the list; `label` is the only relation that
+  reads list elements.
+- **RDF.** An RDF graph is stored as a directed multigraph: every triple `(s, p, o)` is a
+  parallel edge `s → o` keyed by the predicate IRI, and nodes are RDF terms (IRIs as plain
+  strings, blank nodes as `_:b`, literals in N-Triples syntax). `triple(S, P, O)` reads the
+  triples in subject–predicate–object order, and rules can derive triple-like relations of their
+  own:
+
+```python
+kb = cg.Graph(directed=True, multigraph=True)
+kb.add_nodes(["ex:Cat", "ex:Mammal", "ex:Animal", "ex:tom"])
+rdfs = "http://www.w3.org/2000/01/rdf-schema#"
+kb.add_parallel_edge("ex:Cat", "ex:Mammal", key=rdfs + "subClassOf")
+kb.add_parallel_edge("ex:Mammal", "ex:Animal", key=rdfs + "subClassOf")
+kb.add_parallel_edge("ex:tom", "ex:Cat", key="http://www.w3.org/1999/02/22-rdf-syntax-ns#type")
+rules = """
+t(S, P, O) :- triple(S, P, O).
+t(C, rdfs:subClassOf, E) :- t(C, rdfs:subClassOf, D), t(D, rdfs:subClassOf, E).   // scm-sco
+t(X, rdf:type, D) :- t(X, rdf:type, C), t(C, rdfs:subClassOf, D).                 // cax-sco
+"""
+owl = cg.datalog(kb.commit("kb"), rules)
+types = [o for s, p, o in owl.relation("t") if s == "ex:tom" and p.endswith("#type")]
+assert types == ["ex:Animal", "ex:Cat", "ex:Mammal"]
+```
+
+## Semantics
+
+- **Sets and fixpoints.** Relations are sets of facts, and the result is the least fixpoint of
+  the rules, stratum by stratum: a relation may not depend on itself through a negated atom or an
+  aggregate (stratified negation and aggregation), and negated atoms and aggregates read relations
+  of lower strata only, whose facts are final.
+- **Values.** Equality is exact and typed: `1 != 1.0` and `"1" != 1`. `<`, `<=`, `>` and `>=`
+  compare numbers by value (an integer with a float too), strings by their UTF-8 bytes, and
+  booleans (`false < true`); they are false for other pairs. Arithmetic is exact: an overflow, a
+  division by zero, or an operand or function argument of the wrong type gives no value, and a
+  literal with an expression without a value is false (so `X = 1 / 0` and `X != 1 / 0` both
+  are). No wrapped or rounded result is ever derived.
+- **Aggregates.** The variables of an aggregate's body that also occur outside every aggregate of
+  the rule are its group variables; they must be bound before it. The aggregate ranges over the
+  distinct assignments of the body's other variables (anonymous ones included): `count` counts
+  them; `sum` adds the integer values of `E` (0 for a group without matches); `min` and `max`
+  take the smallest and largest value in the order of values below (no value for a group without
+  matches). A `sum` that overflows or meets a value that is not an integer, and a `min` or `max`
+  that meets an expression without a value, have no value; a rule whose aggregate has no value
+  derives nothing for that group.
+- **Safety.** Every variable of a head, a negated atom, a test, a comparison or an aggregate's
+  group must be bound by a positive atom, an assignment or an aggregate.
+- **Errors.** Syntax errors, unsafe rules, arity mismatches and negation or aggregation through
+  recursion raise `QuerySyntaxError` (Rust `Error::QuerySyntax`) with the position of the problem:
+  a character index into the program in Python, a byte offset in Rust and a UTF-16 offset in
+  [WebAssembly](wasm.md). Unknown relations, snapshot relations and facts of the wrong arity
+  passed to `relation`, `count`, `contains` or `explain` raise `InvalidValueError`.
+- **Order.** `relation(name)` returns the facts sorted by the order of values, column by column:
+  booleans, then numbers (by value; an integer before an equal float), strings (by UTF-8 bytes),
+  lists and maps. Results never depend on hash order or threads.
+
+## Evaluation
+
+The program is split into strata in dependency order. A stratum is a relation defined only by
+facts, one non-recursive relation, a set of mutually recursive relations, or one aggregate
+literal, whose groups live in a hidden relation. Each rule is compiled to a join plan: every
+atom is read through an index on the columns bound before it (each relation keeps a primary
+index and the column orders its plans need), the most selective atom is joined next, and filters
+(negated atoms, comparisons, tests, aggregates) run as soon as their variables are bound.
+Recursive strata are evaluated semi-naively: every round joins only the facts derived by the
+previous round with the others, and a fact's **rank** is the round that first derived it.
+
+Values are interned and relations are persistent B+ trees of the interned tuples: a version of
+the index shares every tree node its update did not touch with the version it came from, and
+versions branched from one index never affect each other (`stats["copied_blocks"]` counts the
+nodes an update copied or allocated).
+
+## Incremental maintenance
+
+`at(target)` computes the net changes of the snapshot relations the program reads between the
+two versions (from the commits' deltas; relations the program does not read are ignored) and
+pushes them through the strata in order, each stratum turning the changes of the relations it
+reads into the changes of its own:
+
+- **Non-recursive relations: counting.** Every fact stores its number of derivations (rule
+  instances). A changed literal adds or removes the derivations through it, read with the
+  literals before it in the new version and those after it in the old one, so a derivation whose
+  literals changed together is counted once. A fact is deleted when its count reaches zero.
+- **Recursive relations: delete and rederive, in rank order.** Every fact of a recursive stratum
+  has a derivation whose premises in the stratum have lower ranks. The facts that lost a
+  derivation through a lower literal are checked in increasing rank order: a fact is kept if it
+  still has a derivation from facts of lower ranks (already checked, so kept for good) and the new
+  lower relations, and deleted otherwise, which makes the facts derived through it candidates in
+  turn. Facts that only derive each other cannot keep each other alive, since one of them has the
+  smallest rank. Deleted facts that are still derivable from what remains are rederived, then
+  the facts derivable from them and from the new lower facts are inserted semi-naively, with
+  ranks above every rank in use. This is DRed (Gupta, Mumick and Subrahmanian, 1993) whose
+  overdeletion stops at facts with another well-founded derivation, in the spirit of the
+  forward/backward algorithm of Motik et al. (2019), without its backward search.
+- **Negation and aggregates.** A negated atom or an aggregate reads a lower stratum that has
+  already moved: it changes for the keys whose truth or value differs between the two versions.
+  An aggregate recomputes, from its body in the new version, the groups whose matches changed
+  (lost matches are found in the old version, gained ones in the new).
+
+Policies:
+
+- `"conservative"` (default) maintains insertions only: an update is incremental when the
+  program has neither negation nor aggregates and no commit on the way deletes a fact of a
+  snapshot relation the program reads (a removed node or edge, a changed weight, attribute or
+  label); otherwise the index rebuilds with the reason, for example
+  `edge ("b", "c") removed in version … (snapshot facts deleted)`.
+- `"dynamic"` maintains every change incrementally.
+
+Under both policies, an update whose work would exceed its budget — half the work of the last
+full evaluation in the index's history, at least 4,096 units and at most `max_work` — stops and
+rebuilds with the reason ([work budgets](semantics.md#work-budgets)).
+
+```python
+c = cg.datalog(v1, program)                     # conservative, with negation and an aggregate
+assert c.at(d2.snapshot).stats["reason"].startswith("the program uses negation or aggregation")
+tc = cg.datalog(v1, "reach(X, Y) :- edge(X, Y).\nreach(X, Z) :- reach(X, Y), edge(Y, Z).")
+moved = tc.at(d2.snapshot)
+assert moved.mode == "rebuild" and moved.stats["reason"].startswith('edge ("b", "c") removed')
+assert moved.relation("reach") == d2.relation("reach")
+```
+
+`stats` describes the operation that produced the index version (for a rebuild after an
+abandoned update, both):
+
+| Key | Meaning |
+|---|---|
+| `mode`, `reason` | `"build"`, `"incremental"` or `"rebuild"`; the rebuild reason or `None` |
+| `version_steps` | commits between the previous version and the target (0 for a build) |
+| `changed_facts` | snapshot facts of the relations the program reads inserted or deleted by those commits |
+| `inserted_facts`, `deleted_facts` | derived facts added and removed (every derived fact for a build) |
+| `overdeleted_facts`, `rederived_facts` | recursive facts deleted because no derivation from lower ranks was left, and those of them put back by rederivation |
+| `derivations` | rule instances (matches of a rule body) enumerated |
+| `iterations` | semi-naive rounds of the recursive strata |
+| `work` | work units: tuples read by scans, probes of negated atoms and of aggregate groups, facts written |
+| `copied_blocks` | tree nodes the update copied or allocated (0 for builds and rebuilds) |
+
+## Explanations
+
+`explain(name, fact)` returns `None` if the fact does not hold, and otherwise one derivation of
+it as a list of steps, the fact itself first. Every fact of the derivation appears in one step,
+and a step lists the steps of its premises by index:
+
+| Key | Meaning |
+|---|---|
+| `relation`, `fact` | the fact |
+| `kind` | `"snapshot"` (a fact of a snapshot relation), `"fact"` (written in the program) or `"rule"` |
+| `clause`, `text` | for facts and rules: the clause's number (from 0, in program order) and its text |
+| `bindings` | for rules: the values of the rule's named variables in this instance |
+| `premises` | for rules: the steps of the facts of the body's positive atoms, in order |
+
+The other literals of the rule (negated atoms, comparisons, tests, aggregates) hold for the
+bindings. A derivation is well-founded: in a recursive stratum it uses only premises of lower
+ranks, so premise indexes are always larger than the step's own and every path ends at snapshot
+facts or program facts. Among the instances that qualify, the first rule in program order and its
+smallest bindings (in the order of values) are chosen. Explanations of the same fact may differ
+between an updated index and a fresh evaluation, since ranks do; both are valid.
+
+```python
+steps = d.explain("reach", ("a", "c"))
+assert steps is not None and [(s["relation"], s["fact"]) for s in steps] == [
+    ("reach", ("a", "c")), ("reach", ("a", "b")), ("edge", ("b", "c")), ("edge", ("a", "b"))]
+assert steps[0]["kind"] == "rule" and steps[0]["text"] == "reach(X, Z) :- reach(X, Y), edge(Y, Z)."
+assert steps[0]["bindings"] == {"X": "a", "Y": "b", "Z": "c"} and steps[0]["premises"] == [1, 2]
+assert d2.explain("reach", ("a", "c")) is None
+```
+
+## Costs and limits
+
+- A fresh evaluation costs the derivations its join plans enumerate, as in any semi-naive
+  engine; `max_facts` (derived facts, one per aggregate group included; 10,000,000 by default)
+  and `max_work` (work units; 1,000,000,000 by default) bound it, and exceeding either raises
+  `LimitExceededError` (Rust `Error::LimitExceeded`). An update that would exceed `max_work`
+  rebuilds instead, and the rebuild may raise.
+- An update costs the derivations it gains or loses, the checks of the facts that lost one, and
+  the rederivation and insertion of facts, plus `O(log n)` tree nodes copied per fact written.
+  It is cheap when a change touches few derivations, such as inserting or deleting a few arcs of
+  a large closure, and expensive when a change touches most of the result: deleting arcs that
+  hold up most of a transitive closure deletes and rechecks most facts. The budget bounds the
+  work wasted before such an update rebuilds.
+- Counting stores one count per non-recursive fact, and ranks one integer per recursive fact.
+- [Performance](performance.md#incremental-datalog-05) has measurements.
+
+## WebAssembly
+
+The [WebAssembly protocol](wasm.md) has an index kind and two operations:
+
+| `op` | Fields | Result |
+|---|---|---|
+| `index` with `kind: "datalog"` | `snapshot`, `program`, `policy` ("conservative"), `max_facts`, `max_work` | `{index, kind, version, mode, policy, facts, relations: {name: count}, stats}` |
+| `index_at`, `index_read` | `index_read`: `index`, `relation`, `fact` (optional) | `{facts: [...]}` (sorted), or `{contains}` for one fact |
+| `explain` | `index`, `relation`, `fact` | the steps above, or `null` |
+| `datalog` | `snapshot`, `program`, `max_facts`, `max_work` | `{relations: {name: [facts]}}`: a one-shot evaluation |
+
+Facts are arrays of values in the protocol's encoding (`$int` for integers outside JavaScript's
+safe range). Program errors carry the position as a UTF-16 offset.
+
+## Rust
+
+```rust
+use chronograph_core::datalog::{Datalog, DatalogOptions, StepKind, Term};
+use chronograph_core::UpdatePolicy;
+
+let options = DatalogOptions::new().with_policy(UpdatePolicy::Dynamic).with_max_facts(1_000_000);
+let d = Datalog::build_with(&snapshot, program, options)?;   // or chronograph_core::datalog(&snapshot, program)
+let reach: Vec<Vec<Term>> = d.relation("reach")?;
+let moved = d.at(&later)?;                                    // stats(), mode(), explain(), contains(), count()
+```

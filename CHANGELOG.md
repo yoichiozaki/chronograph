@@ -10,6 +10,20 @@ Versioned knowledge graphs, live queries and exact optimization
 
 ### Added
 
+- **Incremental Datalog** ([docs/datalog.md](docs/datalog.md); [decision 65](docs/decisions.md)):
+  `cg.datalog(snapshot, program, *, policy="conservative", max_facts=…, max_work=…)` evaluates
+  rules with recursion, stratified negation, aggregates (`count`, `sum`, `min`, `max`),
+  comparisons, exact checked integer arithmetic and string functions over the snapshot relations
+  `node`, `edge`, `pedge`, `triple`, `attr`, `eattr`, `pattr` and `label`, and returns a
+  `Datalog` index (`relation`, `count`, `contains`, `relations`, `explain`, `at`, `with_policy`,
+  `mode`, `stats`, `version_id`, `snapshot`). `at(target)` equals a fresh evaluation: counting
+  for non-recursive relations, delete-and-rederive in rank order for recursive ones, recomputed
+  groups for aggregates, with persistent state shared between versions, work budgets and rebuild
+  reasons. `explain` returns a well-founded derivation down to snapshot facts. Rust
+  `chronograph_core::datalog` (`Datalog`, `DatalogOptions`, `DatalogStats`, `Step`, `StepKind`,
+  `Term`) and `Error::LimitExceeded`; WebAssembly `index` kind `datalog`, `explain` and
+  `datalog` operations.
+
 ## 0.4.0 — unreleased
 
 The former non-goals, implemented where feasible ([decision 42](docs/decisions.md)); the README
