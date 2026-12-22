@@ -221,26 +221,82 @@ chapter_cases(Ch, N) :- chapter(Ch), N = count : { in_chapter(_, Ch) }.`,
   },
 ];
 
+const sparqlPrefixes = (m) =>
+  `PREFIX rdf: <${RDF}>\nPREFIX rdfs: <${RDFS}>\nPREFIX owl: <${OWL}>\nPREFIX skos: <${SKOS}>\n` +
+  `PREFIX clinic: <${m.ontologies.clinic.namespace}>\nPREFIX rd: <${m.ontologies.registry.namespace}>\n` +
+  `PREFIX case: <${CASE}>\nPREFIX attr: <${ATTR}>\n`;
+
 const sparqlExamples = (m) => [
   {
+    title: "Diagnoses that lead to no disease or injury (a property path)",
+    text: `${sparqlPrefixes(m)}
+SELECT ?case ?code WHERE {
+  ?case case:diagnosis ?code .
+  FILTER NOT EXISTS {
+    ?code (rdfs:subClassOf|owl:equivalentClass|^owl:equivalentClass)* ?root .
+    VALUES ?root { clinic:Disease clinic:Injury }
+  }
+} ORDER BY ?case ?code`,
+  },
+  {
+    title: "Correspondences by curator (annotations as reifier triples)",
+    text: `${sparqlPrefixes(m)}
+SELECT ?curator (COUNT(*) AS ?correspondences) WHERE {
+  ?r rdf:reifies ?t ; attr:provenance ?curator .
+} GROUP BY ?curator ORDER BY DESC(?correspondences) ?curator`,
+  },
+  {
     title: "Most frequent diagnosis codes",
-    text: `PREFIX case: <${CASE}>
+    text: `${sparqlPrefixes(m)}
 SELECT ?code (COUNT(?case) AS ?cases)
 WHERE { ?case case:diagnosis ?code }
 GROUP BY ?code ORDER BY DESC(?cases) ?code LIMIT 10`,
   },
   {
-    title: "Cases whose diagnosis leads to a disease through the alignment",
-    text: `PREFIX rdfs: <${RDFS}>
-PREFIX owl: <${OWL}>
-PREFIX clinic: <${m.ontologies.clinic.namespace}>
-PREFIX case: <${CASE}>
-SELECT ?case ?code WHERE {
-  ?case case:diagnosis ?code .
-  ?code (rdfs:subClassOf|owl:equivalentClass|^owl:equivalentClass)* clinic:Disease .
-} ORDER BY ?case LIMIT 20`,
+    title: "Update: repair malformed case IDs from the case IRIs",
+    update: true,
+    text: `${sparqlPrefixes(m)}
+DELETE { ?case case:caseId ?id }
+INSERT { ?case case:caseId ?fixed }
+WHERE {
+  ?case case:caseId ?id .
+  FILTER(!REGEX(?id, "^C-[0-9]{4}$"))
+  BIND(CONCAT("C-", SUBSTR(STR(?case), STRLEN(STR(?case)) - 3)) AS ?fixed)
+}`,
+  },
+  {
+    title: "Update: code the patients' sex with the agreed values",
+    update: true,
+    text: `${sparqlPrefixes(m)}
+DELETE { ?p case:sex ?s }
+INSERT { ?p case:sex ?coded }
+WHERE {
+  ?p case:sex ?s .
+  FILTER(?s NOT IN ("female", "male", "unknown"))
+  BIND(IF(UCASE(?s) = "F", "female", IF(UCASE(?s) = "M", "male", "unknown")) AS ?coded)
+}`,
   },
 ];
+
+/** The node ID of an RDF term of the SPARQL 1.1 Query Results JSON Format, so that every view
+ * shows SPARQL results like the others (a literal's node ID is its canonical N-Triples form). */
+export function termOfBinding(b) {
+  if (!b) return null;
+  if (b.type === "uri") return b.value;
+  if (b.type === "bnode") return `_:${b.value}`;
+  if (b.type === "triple") {
+    const { subject, predicate, object } = b.value;
+    const term = (t) => {
+      const id = termOfBinding(t);
+      return t.type === "uri" ? `<${id}>` : id;
+    };
+    return `<<( ${term(subject)} ${term(predicate)} ${term(object)} )>>`;
+  }
+  const text = b.value.replace(/[\\"\n\r]/g, (c) => ({ "\\": "\\\\", '"': '\\"', "\n": "\\n", "\r": "\\r" })[c]);
+  if (b["xml:lang"]) return `"${text}"@${b["xml:lang"]}${b["its:dir"] ? `--${b["its:dir"]}` : ""}`;
+  if (b.datatype && b.datatype !== "http://www.w3.org/2001/XMLSchema#string") return `"${text}"^^<${b.datatype}>`;
+  return `"${text}"`;
+}
 
 /** Whether the engine knows operation `op` (an unknown operation is a RequestError that says so;
  * any other answer, such as a missing field, means the operation exists). */
@@ -255,7 +311,8 @@ export function engineSupports(cg, op) {
 
 /** The query languages of the Query view. Each runs a text on a snapshot and returns
  * `{columns, rows}`; Datalog also names the relation it shows and keeps its index for
- * explanations. SPARQL is enabled when the engine has the `sparql_query` operation. */
+ * explanations. SPARQL is enabled when the engine has the `sparql_query` operation, and its
+ * updates (`sparql_update`) commit on a branch. */
 export const QUERY_BACKENDS = [
   {
     id: "cypher",
@@ -291,15 +348,17 @@ export const QUERY_BACKENDS = [
     id: "sparql",
     label: "SPARQL",
     available: (cg) => engineSupports(cg, "sparql_query"),
-    unavailable: "SPARQL arrives with issue #265: this build of the engine has no sparql_query operation yet.",
+    unavailable: "This build of the engine has no sparql_query operation.",
     examples: sparqlExamples,
-    run(cg, snapshot, text) {
-      const out = cg.call("sparql_query", { snapshot, query: text });
+    run(cg, snapshot, text, params = {}) {
+      const out = cg.call("sparql_query", { snapshot, query: text, params });
       if (typeof out.boolean === "boolean") return { columns: ["ASK"], rows: [[out.boolean]] };
       if (Array.isArray(out.triples)) return { columns: ["subject", "predicate", "object"], rows: out.triples };
       const vars = out.head?.vars ?? [];
-      const term = (b) => (!b ? null : b.type === "bnode" ? `_:${b.value}` : b.value);
-      return { columns: vars, rows: (out.results?.bindings ?? []).map((row) => vars.map((v) => term(row[v]))) };
+      return { columns: vars, rows: (out.results?.bindings ?? []).map((row) => vars.map((v) => termOfBinding(row[v]))) };
+    },
+    update(cg, parent, text, message) {
+      return cg.call("sparql_update", { parent, update: text, message });
     },
   },
 ];
@@ -810,6 +869,19 @@ export class Studio {
     const rec = this.record(version);
     const [result, ms] = timed(() => backend.run(this.cg, rec.snapshot, text, params, show), this.now);
     return { ...result, ms };
+  }
+
+  /** Applies an update request (SPARQL Update) to the head of `branch` as one commit: the new
+   * version with the request's `operations`, `deleted` and `inserted` quads. Nothing changes when
+   * the request fails. */
+  update(backendId, branch, text, message = "SPARQL update") {
+    const backend = QUERY_BACKENDS.find((b) => b.id === backendId);
+    if (!backend?.update) throw new Error(`${backendId} has no updates here`);
+    const parent = this.head(branch);
+    const [summary, ms] = timed(() => backend.update(this.cg, parent.snapshot, text, message), this.now);
+    const rec = this.adopt(summary, parent, { branch, kind: "update" });
+    rec.update = { operations: summary.operations, deleted: summary.deleted, inserted: summary.inserted, ms };
+    return rec;
   }
 
   /** Explains a fact of a Datalog result (the index kept by `query("datalog", ...)`). */

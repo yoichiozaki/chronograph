@@ -21,6 +21,7 @@ import {
   QUERY_BACKENDS,
   Studio,
   SUBCLASS,
+  termOfBinding,
   TRIPLE_COUNT,
   vocabulary,
 } from "../../site/demo/ontology/studio.js";
@@ -328,6 +329,55 @@ check("query backends: Cypher examples run, SPARQL is enabled exactly when the e
   const curated = studio.query("cypher", v, backends[0].examples[1].text, backends[0].examples[1].params);
   assert.ok(curated.rows.some((r) => r[2] === "alice") && curated.rows.some((r) => r[2] === "bob"));
   assert.throws(() => studio.query("cypher", v, "MATCH (n RETURN n"), (e) => e.name === "QuerySyntaxError");
+});
+
+check("SPARQL: JSON bindings become node IDs, and three engines agree on the uncoded diagnoses", () => {
+  assert.equal(termOfBinding({ type: "uri", value: "http://ex/a" }), "http://ex/a");
+  assert.equal(termOfBinding({ type: "bnode", value: "b0" }), "_:b0");
+  assert.equal(termOfBinding({ type: "literal", value: 'say "hi"\n', "xml:lang": "en" }), '"say \\"hi\\"\\n"@en');
+  assert.equal(termOfBinding({ type: "literal", value: "41", datatype: "http://www.w3.org/2001/XMLSchema#integer" }), '"41"^^<http://www.w3.org/2001/XMLSchema#integer>');
+  assert.equal(termOfBinding({ type: "literal", value: "x", datatype: "http://www.w3.org/2001/XMLSchema#string" }), '"x"');
+  assert.equal(termOfBinding(undefined), null);
+  assert.equal(parseLiteral(termOfBinding({ type: "literal", value: 'a\\b"c' })).value, 'a\\b"c');
+  const sparql = studio.backends().find((b) => b.id === "sparql");
+  assert.ok(sparql.enabled, "this engine has SPARQL");
+  const v = main().version;
+  const [uncoded, byCurator] = sparql.examples;
+  const rows = studio.query("sparql", v, uncoded.text).rows.map(([c, d]) => `${c} ${d}`);
+  const [datalog] = QUERY_BACKENDS.find((b) => b.id === "datalog").examples(m);
+  const facts = studio.query("datalog", v, datalog.text, {}, datalog.show);
+  assert.deepEqual(sorted(rows), sorted(facts.rows.map(([c, d]) => `${c} ${d}`)));
+  cg.release([], [facts.index]);
+  // Annotations are reifier triples to SPARQL: count the correspondences by provenance.
+  const counts = new Map(studio.query("sparql", v, byCurator.text).rows.map(([who, n]) => [parseLiteral(who).value, Number(parseLiteral(n).value)]));
+  const held = studio.alignmentOf(v);
+  for (const who of new Set(held.map((r) => r.provenance))) {
+    assert.equal(counts.get(who), held.filter((r) => r.provenance === who).length, who);
+  }
+  assert.throws(() => studio.query("sparql", v, "SELECT ?x WHERE { ?x"), (e) => e.name === "QuerySyntaxError");
+});
+
+check("a SPARQL update is one commit, and the validator re-checks only the cases it touched", () => {
+  const sparql = studio.backends().find((b) => b.id === "sparql");
+  const fixIds = sparql.examples.find((e) => e.update && e.text.includes("caseId"));
+  const bad = m.data_errors.filter((e) => e.kind === "bad_case_id").map((e) => e.focus);
+  const before = main();
+  const handles = cg.call("handles");
+  assert.throws(() => studio.update("sparql", "main", "DELETE DATA { <http://ex/a> <http://ex/b> }"), (e) => e.name === "QuerySyntaxError");
+  assert.equal(main().version, before.version, "a failing update commits nothing");
+  assert.deepEqual(cg.call("handles"), handles);
+  const rec = studio.update("sparql", "main", fixIds.text, "Fix malformed case IDs");
+  assert.equal(rec.parentVersion, before.version);
+  assert.deepEqual([rec.update.operations, rec.update.deleted, rec.update.inserted], [1, bad.length, bad.length]);
+  assert.equal(rec.validator.mode, "incremental");
+  assert.equal(rec.validator.stats.affected_focus_nodes, bad.length);
+  const pattern = (v) => studio.validation(v).results.filter((x) => x.constraint_component === `${SH}PatternConstraintComponent`).length;
+  assert.equal(pattern(before.version), bad.length);
+  assert.equal(pattern(rec.version), 0);
+  assert.deepEqual([rec.feed.added, rec.feed.removed], [[], []], "the alignment did not change");
+  assert.equal(rec.reasoner.mode, "incremental");
+  for (const iri of bad) assert.match(studio.cg.query(rec.snapshot, "MATCH (c)-[r]->(i) WHERE id(c) = $c AND r[$k] IS NOT NULL RETURN id(i)", { c: iri, k: "http://cases.example/ns#caseId" }).rows[0][0], /^"C-\d{4}"$/);
+  assert.throws(() => studio.update("cypher", "main", "CREATE (n)"), /no updates/);
 });
 
 check("a watched query reports the rows each later commit adds and removes", () => {
