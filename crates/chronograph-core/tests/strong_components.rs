@@ -5,6 +5,7 @@ mod common;
 
 use chronograph_core::{
     Error, Graph, Snapshot, StrongComponents, UpdateMode, UpdatePolicy, strong_components,
+    strongly_connected_components,
 };
 use common::{Model, Rng};
 
@@ -183,8 +184,9 @@ fn splitting_a_component_with_most_of_the_nodes_rebuilds() {
 
 #[test]
 fn searches_count_only_the_entries_they_examine() {
-    // Removing u -> v from {u -> v, u -> a, u -> b, a -> v, b -> v, v -> u}: the bypass search
-    // reads u's two other successors, then meets them at the first predecessor of v.
+    // {u -> v, u -> a, u -> b, a -> v, b -> v} plus v -> u, which closes the cycles. Built in
+    // one step, the component has a certificate and u -> v is in neither of its trees (the
+    // build reaches v through a), so removing it examines nothing.
     let mut g = Graph::directed();
     g.add_nodes(["u", "v", "a", "b"]).unwrap();
     g.add_edges([
@@ -193,17 +195,35 @@ fn searches_count_only_the_entries_they_examine() {
         ("u", "b", 1),
         ("a", "v", 1),
         ("b", "v", 1),
-        ("v", "u", 1),
     ])
     .unwrap();
-    let index = StrongComponents::build_with(&g.commit("one"), UpdatePolicy::Dynamic).unwrap();
+    let dag = g.commit("dag");
+    g.add_edge("v", "u", 1).unwrap();
+    let one = g.commit("one");
     g.remove_edge("u", "v").unwrap();
-    let moved = index.at(&g.commit("bypassed")).unwrap();
+    let bypassed = g.commit("bypassed");
+    let built = StrongComponents::build_with(&one, UpdatePolicy::Dynamic).unwrap();
+    let s = built.at(&bypassed).unwrap().stats().clone();
+    assert_eq!(
+        (s.mode, s.verified_removals, s.scanned_edges),
+        (UpdateMode::Incremental, 1, 0),
+        "{s:?}"
+    );
+    // Merged by the insertion of v -> u, the same component has no certificate: the removal
+    // runs the bypass search, which reads u's two other successors, then meets them at the
+    // first predecessor of v.
+    let merged = StrongComponents::build_with(&dag, UpdatePolicy::Dynamic)
+        .unwrap()
+        .at(&one)
+        .unwrap();
+    assert_eq!(merged.stats().merged_components, 3);
+    let moved = merged.at(&bypassed).unwrap();
     let s = moved.stats();
     assert_eq!((s.mode, s.verified_removals), (UpdateMode::Incremental, 1));
     assert_eq!(s.scanned_edges, 3, "{s:?}");
-    // Closing a 3,000-node chain: the ordered search walks the chain until its budget of
-    // (bound + m) / 4 = 1,500 entries is spent; the list it could not reserve is not counted.
+    // Closing a 3,000-node chain: the arc spans the whole topological order, so its ordered
+    // search may examine at most max(1024, (bound + m) / 64) = 1,024 entries; it walks the chain
+    // until they are spent, and the list it could not reserve is not counted.
     let names: Vec<String> = (0..3_000).map(|i| format!("c{i:04}")).collect();
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
     let mut g = chain(&refs, 0);
@@ -215,7 +235,7 @@ fn searches_count_only_the_entries_they_examine() {
     assert_eq!(moved.mode(), UpdateMode::Rebuild);
     assert_eq!(
         moved.stats().scanned_edges,
-        1_500 + fresh.stats().scanned_edges,
+        1_024 + fresh.stats().scanned_edges,
         "{:?}",
         moved.stats()
     );
@@ -266,8 +286,9 @@ fn the_half_graph_rule_counts_live_nodes_only() {
 
 #[test]
 fn cycles_through_most_of_the_graph_rebuild_with_a_reason() {
-    // Closing a 3,000-node chain into a cycle makes both ordered searches walk the whole chain:
-    // about twice the graph, over the budget of a quarter of the graph, so the index rebuilds.
+    // Closing a 3,000-node chain into a cycle makes both ordered searches walk the whole chain.
+    // The arc spans the whole topological order, so its searches may examine at most a
+    // sixty-fourth of the graph (at least 1,024 entries) and the index rebuilds after that.
     let names: Vec<String> = (0..3_000).map(|i| format!("c{i:04}")).collect();
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
     let mut g = chain(&refs, 0);
@@ -287,6 +308,48 @@ fn cycles_through_most_of_the_graph_rebuild_with_a_reason() {
     let v4 = v3.at(&w.commit("short cycle")).unwrap();
     assert_eq!(v4.mode(), UpdateMode::Incremental, "{:?}", v4.stats());
     assert_eq!(v4.component_size(refs[15]).unwrap(), 11);
+}
+
+#[test]
+fn wide_insertions_with_small_searches_stay_incremental() {
+    // 400 chains of 100 nodes, then one chain of 4,000. The build orders each chain
+    // contiguously, so an arc from the end of the first short chain to the start of the last
+    // spans almost the whole topological order: its searches get the budget of wide arcs,
+    // max(1024, (bound + m) / 64) = 1,368 entries, but only walk the two chains.
+    let mut g = Graph::directed();
+    let mut chains: Vec<Vec<String>> = (0..400)
+        .map(|c| (0..100).map(|i| format!("s{c:03}n{i:02}")).collect())
+        .collect();
+    chains.push((0..4_000).map(|i| format!("l{i:04}")).collect());
+    for c in &chains {
+        g.add_nodes(c).unwrap();
+        for pair in c.windows(2) {
+            g.add_edge(&pair[0], &pair[1], 1).unwrap();
+        }
+    }
+    let base = g.commit("chains");
+    let index = StrongComponents::build_with(&base, UpdatePolicy::Dynamic).unwrap();
+    let mut w = base.branch();
+    w.add_edge(&chains[0][99], &chains[399][0], 1).unwrap();
+    let joined = w.commit("wide arc");
+    let moved = index.at(&joined).unwrap();
+    let s = moved.stats();
+    assert_eq!(s.mode, UpdateMode::Incremental, "{s:?}");
+    assert_eq!(s.searched_insertions, 1, "{s:?}");
+    assert!(s.scanned_edges < 300, "{s:?}");
+    assert!(moved.reaches(&chains[0][0], &chains[399][99]).unwrap());
+    assert_eq!(moved.components(), strongly_connected_components(&joined));
+    // Closing the long chain into a cycle needs searches through 4,000 nodes, but its label
+    // interval is narrow, so they keep the budget of a quarter of the graph.
+    let mut w = base.branch();
+    w.add_edge(&chains[400][3_999], &chains[400][0], 1).unwrap();
+    let ring = w.commit("long cycle");
+    let moved = index.at(&ring).unwrap();
+    let s = moved.stats();
+    assert_eq!(s.mode, UpdateMode::Incremental, "{s:?}");
+    assert_eq!(s.merged_components, 3_999, "{s:?}");
+    assert_eq!(moved.component_size(&chains[400][7]).unwrap(), 4_000);
+    assert_eq!(moved.components(), strongly_connected_components(&ring));
 }
 
 #[test]

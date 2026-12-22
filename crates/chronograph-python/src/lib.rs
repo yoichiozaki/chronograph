@@ -2684,6 +2684,7 @@ fn strong_stats<'py>(py: Python<'py>, s: &core::StrongStats) -> PyResult<Bound<'
     d.set_item("merged_components", s.merged_components)?;
     d.set_item("relabelled_components", s.relabelled_components)?;
     d.set_item("verified_removals", s.verified_removals)?;
+    d.set_item("tree_repairs", s.tree_repairs)?;
     d.set_item("recomputed_components", s.recomputed_components)?;
     d.set_item("find_steps", s.find_steps)?;
     d.set_item("copied_blocks", s.copied_blocks)?;

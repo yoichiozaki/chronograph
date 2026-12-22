@@ -486,6 +486,7 @@ class StrongStats(TypedDict):
     merged_components: int
     relabelled_components: int
     verified_removals: int
+    tree_repairs: int
     recomputed_components: int
     find_steps: int
     copied_blocks: int
