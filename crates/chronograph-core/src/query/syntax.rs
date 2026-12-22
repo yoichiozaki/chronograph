@@ -3,17 +3,80 @@
 use crate::attrs::Value;
 use crate::error::{Error, Result};
 
-/// A parsed query: `MATCH` clauses then a `RETURN` clause.
+/// A parsed statement: one or more single queries combined with `UNION` or `UNION ALL`.
 #[derive(Debug)]
-pub(crate) struct Query {
-    pub(crate) matches: Vec<MatchClause>,
-    pub(crate) ret: Return,
+pub(crate) struct Statement {
+    pub(crate) parts: Vec<SingleQuery>,
+    /// Whether the parts are combined with `UNION ALL` (duplicates kept); `false` for `UNION`
+    /// and for a single part.
+    pub(crate) union_all: bool,
+    /// The bodies of `EXISTS { ... }` subqueries and pattern predicates, referenced by
+    /// [`Expr::Exists`].
+    pub(crate) subqueries: Vec<SingleQuery>,
+    /// For each subquery, whether it is a pattern predicate, which can only test a pattern of
+    /// bound variables: `Some(true)` for a bare pattern (`(a)-->(b)`, allowed in `WHERE` only),
+    /// `Some(false)` for `exists((a)-->(b))`, `None` for `EXISTS { ... }`.
+    pub(crate) predicates: Vec<Option<bool>>,
+}
+
+/// A sequence of clauses.
+#[derive(Debug)]
+pub(crate) struct SingleQuery {
+    pub(crate) clauses: Vec<Clause>,
+}
+
+/// One clause with the byte offset of its first keyword.
+#[derive(Debug)]
+pub(crate) struct Clause {
+    pub(crate) at: usize,
+    pub(crate) kind: ClauseKind,
 }
 
 #[derive(Debug)]
-pub(crate) struct MatchClause {
-    pub(crate) patterns: Vec<Pattern>,
-    pub(crate) filter: Option<Expr>,
+pub(crate) enum ClauseKind {
+    Match {
+        optional: bool,
+        patterns: Vec<Pattern>,
+        filter: Option<Expr>,
+    },
+    Unwind {
+        expr: Expr,
+        var: String,
+    },
+    With(Projection),
+    Return(Projection),
+    Create(Vec<Pattern>),
+    Merge {
+        pattern: Pattern,
+        on_create: Vec<SetItem>,
+        on_match: Vec<SetItem>,
+    },
+    Set(Vec<SetItem>),
+    Remove(Vec<RemoveItem>),
+    Delete {
+        detach: bool,
+        targets: Vec<Expr>,
+    },
+    Foreach {
+        var: String,
+        list: Expr,
+        body: Vec<Clause>,
+    },
+}
+
+impl ClauseKind {
+    /// Whether the clause changes the graph.
+    pub(crate) fn writes(&self) -> bool {
+        matches!(
+            self,
+            ClauseKind::Create(_)
+                | ClauseKind::Merge { .. }
+                | ClauseKind::Set(_)
+                | ClauseKind::Remove(_)
+                | ClauseKind::Delete { .. }
+                | ClauseKind::Foreach { .. }
+        )
+    }
 }
 
 #[derive(Debug)]
@@ -28,6 +91,8 @@ pub(crate) struct NodePat {
     /// All of these labels.
     pub(crate) labels: Vec<String>,
     pub(crate) props: Vec<(String, Expr)>,
+    /// Whether a property map was written, even an empty one (`(n {})`).
+    pub(crate) has_props: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,10 +114,11 @@ pub(crate) struct RelPat {
     pub(crate) hops: Option<(u64, Option<u64>)>,
 }
 
+/// The body of `WITH` and `RETURN`.
 #[derive(Debug)]
-pub(crate) struct Return {
+pub(crate) struct Projection {
     pub(crate) distinct: bool,
-    /// `RETURN *`.
+    /// `*`: every variable in scope (before the explicit items).
     pub(crate) star: bool,
     /// Expressions and column names.
     pub(crate) items: Vec<(Expr, String)>,
@@ -60,6 +126,32 @@ pub(crate) struct Return {
     pub(crate) order: Vec<(Expr, bool)>,
     pub(crate) skip: Option<Expr>,
     pub(crate) limit: Option<Expr>,
+    /// `WITH ... WHERE`, applied after the page is taken.
+    pub(crate) filter: Option<Expr>,
+}
+
+/// One item of `SET` (also `ON CREATE SET` and `ON MATCH SET`).
+#[derive(Debug)]
+pub(crate) enum SetItem {
+    /// `target.key = value`.
+    Property {
+        target: Expr,
+        key: String,
+        value: Expr,
+    },
+    /// `var = value`: replaces every property.
+    Replace { var: String, value: Expr },
+    /// `var += value`: sets the properties of a map.
+    Merge { var: String, value: Expr },
+    /// `var:Label:...`.
+    Labels { var: String, labels: Vec<String> },
+}
+
+/// One item of `REMOVE`.
+#[derive(Debug)]
+pub(crate) enum RemoveItem {
+    Property { target: Expr, key: String },
+    Labels { var: String, labels: Vec<String> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,6 +176,15 @@ pub(crate) enum BinOp {
     Mod,
 }
 
+/// `all`, `any`, `none` and `single` over a list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Quantifier {
+    All,
+    Any,
+    None,
+    Single,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Expr {
     Lit(Value),
@@ -92,18 +193,45 @@ pub(crate) enum Expr {
     Var(String),
     Prop(Box<Expr>, String),
     Index(Box<Expr>, Box<Expr>),
+    /// `list[from..to]`.
+    Slice(Box<Expr>, Option<Box<Expr>>, Option<Box<Expr>>),
     List(Vec<Expr>),
     Map(Vec<(String, Expr)>),
     Neg(Box<Expr>),
     Not(Box<Expr>),
     Binary(BinOp, Box<Expr>, Box<Expr>),
     IsNull(Box<Expr>, bool),
+    /// `x:Label:...`: whether a node has every label.
+    HasLabels(Box<Expr>, Vec<String>),
     Call {
         name: String,
         distinct: bool,
         star: bool,
         args: Vec<Expr>,
     },
+    /// `CASE [operand] WHEN ... THEN ... [ELSE ...] END`.
+    Case {
+        operand: Option<Box<Expr>>,
+        whens: Vec<(Expr, Expr)>,
+        default: Option<Box<Expr>>,
+    },
+    /// `[var IN list WHERE filter | map]`.
+    ListComp {
+        var: String,
+        list: Box<Expr>,
+        filter: Option<Box<Expr>>,
+        map: Option<Box<Expr>>,
+    },
+    /// `all(var IN list WHERE pred)` and the other quantifiers.
+    Quantified {
+        kind: Quantifier,
+        var: String,
+        list: Box<Expr>,
+        pred: Box<Expr>,
+    },
+    /// Whether subquery `n` of the statement has a result (`EXISTS { ... }`, a pattern
+    /// predicate or `exists(pattern)`).
+    Exists(usize),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -129,9 +257,9 @@ pub(crate) fn syntax_error(message: impl Into<String>, position: usize) -> Error
 }
 
 /// Multi-character symbols first, so the longest match wins.
-const SYMBOLS: [&str; 23] = [
-    "<>", "!=", "<=", ">=", "..", "<", ">", "(", ")", "[", "]", "{", "}", ",", ":", ".", "|", "*",
-    "+", "-", "/", "%", "=",
+const SYMBOLS: [&str; 24] = [
+    "<>", "!=", "<=", ">=", "+=", "..", "<", ">", "(", ")", "[", "]", "{", "}", ",", ":", ".", "|",
+    "*", "+", "-", "/", "%", "=",
 ];
 
 struct Lexer<'a> {
@@ -318,15 +446,19 @@ impl<'a> Lexer<'a> {
     }
 }
 
-/// Parses a query; `QuerySyntax` with the byte offset of the first problem.
-pub(crate) fn parse(text: &str) -> Result<Query> {
+/// Parses a statement; `QuerySyntax` with the byte offset of the first problem. With
+/// `read_only`, a clause that changes the graph is a syntax error at its keyword.
+pub(crate) fn parse(text: &str, read_only: bool) -> Result<Statement> {
     let toks = Lexer::tokens(text)?;
     Parser {
         src: text,
         toks,
         i: 0,
+        read_only,
+        subqueries: Vec::new(),
+        predicates: Vec::new(),
     }
-    .query()
+    .statement()
 }
 
 struct Parser<'a> {
@@ -334,10 +466,13 @@ struct Parser<'a> {
     /// Tokens with their start and end offsets.
     toks: Vec<(Tok, usize, usize)>,
     i: usize,
+    read_only: bool,
+    subqueries: Vec<SingleQuery>,
+    predicates: Vec<Option<bool>>,
 }
 
 /// Words that cannot name a variable without backticks.
-const RESERVED: [&str; 27] = [
+const RESERVED: [&str; 28] = [
     "match",
     "optional",
     "where",
@@ -365,11 +500,29 @@ const RESERVED: [&str; 27] = [
     "null",
     "true",
     "false",
+    "case",
 ];
+
+/// Keywords of the clauses that change the graph.
+const WRITE_CLAUSES: [&str; 7] = [
+    "create", "merge", "set", "remove", "delete", "detach", "foreach",
+];
+
+/// Where a single query appears: on its own (`Top`), as a part of a `UNION`, or as the body of
+/// an `EXISTS` subquery.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Context {
+    Top,
+    Subquery,
+}
 
 impl Parser<'_> {
     fn tok(&self) -> &Tok {
         &self.toks[self.i].0
+    }
+
+    fn peek_tok(&self, ahead: usize) -> &Tok {
+        &self.toks[(self.i + ahead).min(self.toks.len() - 1)].0
     }
 
     /// Where the current token starts.
@@ -398,6 +551,10 @@ impl Parser<'_> {
 
     fn keyword(&self, word: &str) -> bool {
         matches!(self.tok(), Tok::Ident(s) if s.eq_ignore_ascii_case(word))
+    }
+
+    fn keyword_at(&self, ahead: usize, word: &str) -> bool {
+        matches!(self.peek_tok(ahead), Tok::Ident(s) if s.eq_ignore_ascii_case(word))
     }
 
     fn eat_keyword(&mut self, word: &str) -> bool {
@@ -438,17 +595,13 @@ impl Parser<'_> {
 
     /// A variable or column name: an identifier that is not a reserved word, or a quoted name.
     fn name(&mut self, what: &str) -> Result<String> {
-        match self.tok().clone() {
-            Tok::Quoted(s) => {
-                self.i += 1;
-                Ok(s)
-            }
-            Tok::Ident(s) if !RESERVED.contains(&s.to_ascii_lowercase().as_str()) => {
-                self.i += 1;
-                Ok(s)
-            }
-            _ => self.error(what),
-        }
+        let name = match self.tok() {
+            Tok::Quoted(s) => s.clone(),
+            Tok::Ident(s) if !RESERVED.iter().any(|r| s.eq_ignore_ascii_case(r)) => s.clone(),
+            _ => return self.error(what),
+        };
+        self.i += 1;
+        Ok(name)
     }
 
     /// A property key, label or type: any identifier (reserved words included) or a quoted name.
@@ -462,51 +615,254 @@ impl Parser<'_> {
         }
     }
 
-    fn query(&mut self) -> Result<Query> {
-        let mut matches = Vec::new();
-        loop {
-            for unsupported in [
-                "optional", "with", "unwind", "create", "merge", "delete", "set",
-            ] {
-                if self.keyword(unsupported) {
-                    return Err(syntax_error(
-                        format!(
-                            "{} is not supported (queries are read-only MATCH ... RETURN)",
-                            unsupported.to_ascii_uppercase()
-                        ),
-                        self.pos(),
-                    ));
-                }
+    fn statement(&mut self) -> Result<Statement> {
+        let mut parts = vec![self.single_query(Context::Top)?];
+        let mut union_all = None;
+        while self.keyword("union") {
+            let at = self.pos();
+            self.i += 1;
+            let all = self.eat_keyword("all");
+            if union_all.is_some_and(|previous| previous != all) {
+                return Err(syntax_error(
+                    "UNION and UNION ALL cannot be mixed in one statement",
+                    at,
+                ));
             }
-            if !self.eat_keyword("match") {
-                break;
-            }
-            let mut patterns = vec![self.pattern()?];
-            while self.eat(",") {
-                patterns.push(self.pattern()?);
-            }
-            let filter = if self.eat_keyword("where") {
-                Some(self.expr()?)
-            } else {
-                None
-            };
-            matches.push(MatchClause { patterns, filter });
+            union_all = Some(all);
+            parts.push(self.single_query(Context::Top)?);
         }
-        if !self.eat_keyword("return") {
-            return self.error("MATCH or RETURN");
-        }
-        let ret = self.ret()?;
         if *self.tok() != Tok::End {
-            return self.error("ORDER BY, SKIP, LIMIT or the end of the query");
+            return self.error("ORDER BY, SKIP, LIMIT, UNION or the end of the query");
         }
-        Ok(Query { matches, ret })
+        if parts.len() > 1
+            && let Some(part) = parts.iter().find(|p| {
+                !matches!(
+                    p.clauses.last().map(|c| &c.kind),
+                    Some(ClauseKind::Return(_))
+                )
+            })
+        {
+            let at = part.clauses.last().map_or(0, |c| c.at);
+            return Err(syntax_error(
+                "every part of a UNION must end with RETURN",
+                at,
+            ));
+        }
+        Ok(Statement {
+            parts,
+            union_all: union_all.unwrap_or(false),
+            subqueries: std::mem::take(&mut self.subqueries),
+            predicates: std::mem::take(&mut self.predicates),
+        })
     }
 
-    fn ret(&mut self) -> Result<Return> {
+    /// Clauses up to `UNION`, the end of the statement or (in a subquery) the closing brace.
+    fn single_query(&mut self, context: Context) -> Result<SingleQuery> {
+        let mut clauses = Vec::new();
+        while let Some(clause) = self.clause(context)? {
+            let ends = matches!(clause.kind, ClauseKind::Return(_));
+            clauses.push(clause);
+            if ends {
+                break;
+            }
+        }
+        let last = clauses.last().map(|c| &c.kind);
+        let complete = match last {
+            None => false,
+            Some(ClauseKind::Return(_)) => true,
+            Some(kind) if kind.writes() => true,
+            Some(_) => context == Context::Subquery,
+        };
+        if !complete {
+            return self.error(if clauses.is_empty() {
+                if self.read_only {
+                    "MATCH, OPTIONAL MATCH, UNWIND, WITH or RETURN"
+                } else {
+                    "a clause (MATCH, UNWIND, WITH, RETURN, CREATE, MERGE, SET, REMOVE, DELETE or \
+                     FOREACH)"
+                }
+            } else if self.read_only {
+                "a clause or RETURN (a query ends with RETURN)"
+            } else {
+                "a clause, RETURN or an update clause (a statement ends with RETURN or a clause \
+                 that changes the graph)"
+            });
+        }
+        Ok(SingleQuery { clauses })
+    }
+
+    /// The next clause, or `None` if the current token does not start one.
+    fn clause(&mut self, context: Context) -> Result<Option<Clause>> {
+        let at = self.pos();
+        let Tok::Ident(word) = self.tok() else {
+            return Ok(None);
+        };
+        let word = word.to_ascii_lowercase();
+        if WRITE_CLAUSES.contains(&word.as_str()) {
+            if context == Context::Subquery {
+                return Err(syntax_error(
+                    format!(
+                        "{} cannot appear in an EXISTS subquery, which only reads the graph",
+                        word.to_ascii_uppercase()
+                    ),
+                    at,
+                ));
+            }
+            if self.read_only {
+                return Err(syntax_error(
+                    format!(
+                        "{} changes the graph, but query is read-only: run the statement with \
+                         execute on a workspace (cg.execute in Python)",
+                        if word == "detach" {
+                            "DETACH DELETE".to_owned()
+                        } else {
+                            word.to_ascii_uppercase()
+                        }
+                    ),
+                    at,
+                ));
+            }
+        }
+        let kind = match word.as_str() {
+            "match" => {
+                self.i += 1;
+                self.match_clause(false)?
+            }
+            "optional" => {
+                self.i += 1;
+                self.expect_keyword("match")?;
+                self.match_clause(true)?
+            }
+            "unwind" => {
+                self.i += 1;
+                let expr = self.expr()?;
+                self.expect_keyword("as")?;
+                let var = self.name("a variable")?;
+                ClauseKind::Unwind { expr, var }
+            }
+            "with" => {
+                self.i += 1;
+                ClauseKind::With(self.projection(true)?)
+            }
+            "return" => {
+                self.i += 1;
+                ClauseKind::Return(self.projection(false)?)
+            }
+            "create" => {
+                self.i += 1;
+                ClauseKind::Create(self.patterns()?)
+            }
+            "merge" => {
+                self.i += 1;
+                let pattern = self.pattern()?;
+                let (mut on_create, mut on_match) = (Vec::new(), Vec::new());
+                while self.eat_keyword("on") {
+                    let create = if self.eat_keyword("create") {
+                        true
+                    } else if self.eat_keyword("match") {
+                        false
+                    } else {
+                        return self.error("CREATE or MATCH after ON");
+                    };
+                    self.expect_keyword("set")?;
+                    let items = self.set_items()?;
+                    if create {
+                        on_create.extend(items);
+                    } else {
+                        on_match.extend(items);
+                    }
+                }
+                ClauseKind::Merge {
+                    pattern,
+                    on_create,
+                    on_match,
+                }
+            }
+            "set" => {
+                self.i += 1;
+                ClauseKind::Set(self.set_items()?)
+            }
+            "remove" => {
+                self.i += 1;
+                let mut items = vec![self.remove_item()?];
+                while self.eat(",") {
+                    items.push(self.remove_item()?);
+                }
+                ClauseKind::Remove(items)
+            }
+            "delete" | "detach" => {
+                self.i += 1;
+                let detach = word == "detach";
+                if detach {
+                    self.expect_keyword("delete")?;
+                }
+                let mut targets = vec![self.expr()?];
+                while self.eat(",") {
+                    targets.push(self.expr()?);
+                }
+                ClauseKind::Delete { detach, targets }
+            }
+            "foreach" => {
+                self.i += 1;
+                self.expect("(")?;
+                let var = self.name("a variable")?;
+                self.expect_keyword("in")?;
+                let list = self.expr()?;
+                self.expect("|")?;
+                let mut body = Vec::new();
+                while !self.sym(")") {
+                    let start = self.pos();
+                    match self.clause(context)? {
+                        Some(c) if c.kind.writes() => body.push(c),
+                        Some(_) => {
+                            return Err(syntax_error(
+                                "FOREACH may contain only clauses that change the graph (CREATE, \
+                                 MERGE, SET, REMOVE, DELETE, FOREACH)",
+                                start,
+                            ));
+                        }
+                        None => return self.error("a clause that changes the graph or ')'"),
+                    }
+                }
+                if body.is_empty() {
+                    return self.error("a clause that changes the graph");
+                }
+                self.expect(")")?;
+                ClauseKind::Foreach { var, list, body }
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(Clause { at, kind }))
+    }
+
+    fn match_clause(&mut self, optional: bool) -> Result<ClauseKind> {
+        let patterns = self.patterns()?;
+        let filter = if self.eat_keyword("where") {
+            Some(self.expr()?)
+        } else {
+            None
+        };
+        Ok(ClauseKind::Match {
+            optional,
+            patterns,
+            filter,
+        })
+    }
+
+    fn patterns(&mut self) -> Result<Vec<Pattern>> {
+        let mut patterns = vec![self.pattern()?];
+        while self.eat(",") {
+            patterns.push(self.pattern()?);
+        }
+        Ok(patterns)
+    }
+
+    /// The body of `WITH` (`with`) or `RETURN`.
+    fn projection(&mut self, with: bool) -> Result<Projection> {
         let distinct = self.eat_keyword("distinct");
         let mut items = Vec::new();
         let star = self.eat("*");
-        if !star {
+        if !star || self.eat(",") {
             loop {
                 let start = self.pos();
                 let expr = self.expr()?;
@@ -514,6 +870,16 @@ impl Parser<'_> {
                 let end = self.end_of_last();
                 let column = if self.eat_keyword("as") {
                     self.name("a column name")?
+                } else if with {
+                    match &expr {
+                        Expr::Var(name) => name.clone(),
+                        _ => {
+                            return Err(syntax_error(
+                                "an expression in WITH needs a name: add AS and a variable",
+                                start,
+                            ));
+                        }
+                    }
                 } else {
                     self.src[start..end].to_owned()
                 };
@@ -550,17 +916,113 @@ impl Parser<'_> {
         } else {
             None
         };
-        Ok(Return {
+        let filter = if with && self.eat_keyword("where") {
+            Some(self.expr()?)
+        } else {
+            None
+        };
+        Ok(Projection {
             distinct,
             star,
             items,
             order,
             skip,
             limit,
+            filter,
         })
     }
 
+    fn set_items(&mut self) -> Result<Vec<SetItem>> {
+        let mut items = vec![self.set_item()?];
+        while self.eat(",") {
+            items.push(self.set_item()?);
+        }
+        Ok(items)
+    }
+
+    /// Whether the current token is a name followed by `next`.
+    fn name_then(&self, next: &[&str]) -> bool {
+        matches!(self.tok(), Tok::Ident(_) | Tok::Quoted(_))
+            && matches!(self.peek_tok(1), Tok::Sym(s) if next.contains(s))
+    }
+
+    fn set_item(&mut self) -> Result<SetItem> {
+        if self.name_then(&["=", "+=", ":"]) {
+            let var = self.name("a variable")?;
+            if self.eat("=") {
+                return Ok(SetItem::Replace {
+                    var,
+                    value: self.expr()?,
+                });
+            }
+            if self.eat("+=") {
+                return Ok(SetItem::Merge {
+                    var,
+                    value: self.expr()?,
+                });
+            }
+            return Ok(SetItem::Labels {
+                var,
+                labels: self.labels()?,
+            });
+        }
+        let (target, key) = self.property_target()?;
+        self.expect("=")?;
+        Ok(SetItem::Property {
+            target,
+            key,
+            value: self.expr()?,
+        })
+    }
+
+    fn remove_item(&mut self) -> Result<RemoveItem> {
+        if self.name_then(&[":"]) {
+            let var = self.name("a variable")?;
+            return Ok(RemoveItem::Labels {
+                var,
+                labels: self.labels()?,
+            });
+        }
+        let (target, key) = self.property_target()?;
+        Ok(RemoveItem::Property { target, key })
+    }
+
+    /// `:A:B...` (at least one label).
+    fn labels(&mut self) -> Result<Vec<String>> {
+        let mut labels = Vec::new();
+        while self.eat(":") {
+            labels.push(self.key("a label")?);
+        }
+        if labels.is_empty() {
+            return self.error("':' and a label");
+        }
+        Ok(labels)
+    }
+
+    /// `expr.key`: an atom followed by at least one property lookup; the last key is returned
+    /// separately from the expression of the element it belongs to.
+    fn property_target(&mut self) -> Result<(Expr, String)> {
+        let mut target = self.atom()?;
+        let mut key = None;
+        while self.eat(".") {
+            let next = self.key("a property key")?;
+            if let Some(previous) = key.replace(next) {
+                target = Expr::Prop(Box::new(target), previous);
+            }
+        }
+        match key {
+            Some(key) => Ok((target, key)),
+            None => self.error("'.' and a property key"),
+        }
+    }
+
     fn pattern(&mut self) -> Result<Pattern> {
+        if self.name_then(&["="]) {
+            return Err(syntax_error(
+                "named paths (p = ...) are not supported",
+                self.pos(),
+            ));
+        }
         let start = self.node()?;
         let mut steps = Vec::new();
         while self.sym("-") || self.sym("<") {
@@ -597,9 +1059,15 @@ impl Parser<'_> {
         while self.eat(":") {
             labels.push(self.key("a label")?);
         }
+        let has_props = self.sym("{");
         let props = self.props()?;
         self.expect(")")?;
-        Ok(NodePat { var, labels, props })
+        Ok(NodePat {
+            var,
+            labels,
+            props,
+            has_props,
+        })
     }
 
     fn rel(&mut self) -> Result<RelPat> {
@@ -663,6 +1131,63 @@ impl Parser<'_> {
             dir,
             hops,
         })
+    }
+
+    /// A pattern of at least one relationship at the current token, or `None` (consuming
+    /// nothing) if the tokens do not form one: how `(a)-->(b)` in an expression is told apart
+    /// from a parenthesized expression.
+    fn try_relationship_pattern(&mut self) -> Option<Pattern> {
+        let (start, registered) = (self.i, self.subqueries.len());
+        let parsed = (|| -> Result<Option<Pattern>> {
+            let node = self.node()?;
+            if !(self.sym("-") || self.sym("<")) {
+                return Ok(None);
+            }
+            let mut steps = Vec::new();
+            while self.sym("-") || self.sym("<") {
+                let rel = self.rel()?;
+                steps.push((rel, self.node()?));
+            }
+            Ok(Some(Pattern { start: node, steps }))
+        })();
+        match parsed {
+            Ok(Some(pattern)) => Some(pattern),
+            _ => {
+                self.i = start;
+                self.subqueries.truncate(registered);
+                self.predicates.truncate(registered);
+                None
+            }
+        }
+    }
+
+    /// Registers a subquery (`pattern`: see [`Statement::predicates`]) and returns the
+    /// expression that tests it.
+    fn subquery(&mut self, query: SingleQuery, pattern: Option<bool>) -> Expr {
+        self.subqueries.push(query);
+        self.predicates.push(pattern);
+        Expr::Exists(self.subqueries.len() - 1)
+    }
+
+    /// The body of `EXISTS { ... }` after the opening brace, up to and including the closing
+    /// one: clauses, or patterns with an optional `WHERE`.
+    fn exists_body(&mut self) -> Result<Expr> {
+        let starts_clause = matches!(self.tok(), Tok::Ident(w) if {
+            let w = w.to_ascii_lowercase();
+            ["match", "optional", "unwind", "with", "return"].contains(&w.as_str())
+                || WRITE_CLAUSES.contains(&w.as_str())
+        });
+        let query = if starts_clause {
+            self.single_query(Context::Subquery)?
+        } else {
+            let at = self.pos();
+            let kind = self.match_clause(false)?;
+            SingleQuery {
+                clauses: vec![Clause { at, kind }],
+            }
+        };
+        self.expect("}")?;
+        Ok(self.subquery(query, None))
     }
 
     pub(crate) fn expr(&mut self) -> Result<Expr> {
@@ -802,19 +1327,50 @@ impl Parser<'_> {
         self.postfix_of(atom)
     }
 
+    /// Property lookups, indexes, slices and label predicates after an atom.
     fn postfix_of(&mut self, mut e: Expr) -> Result<Expr> {
         loop {
             if self.eat(".") {
                 let key = self.key("a property key")?;
                 e = Expr::Prop(Box::new(e), key);
             } else if self.eat("[") {
+                if self.eat("..") {
+                    let to = if self.sym("]") {
+                        None
+                    } else {
+                        Some(Box::new(self.expr()?))
+                    };
+                    self.expect("]")?;
+                    e = Expr::Slice(Box::new(e), None, to);
+                    continue;
+                }
                 let index = self.expr()?;
+                if self.eat("..") {
+                    let to = if self.sym("]") {
+                        None
+                    } else {
+                        Some(Box::new(self.expr()?))
+                    };
+                    self.expect("]")?;
+                    e = Expr::Slice(Box::new(e), Some(Box::new(index)), to);
+                    continue;
+                }
                 self.expect("]")?;
                 e = Expr::Index(Box::new(e), Box::new(index));
+            } else if self.sym(":") && matches!(self.peek_tok(1), Tok::Ident(_) | Tok::Quoted(_)) {
+                let labels = self.labels()?;
+                e = Expr::HasLabels(Box::new(e), labels);
             } else {
                 return Ok(e);
             }
         }
+    }
+
+    /// `var IN list` at the start of a comprehension or quantifier.
+    fn binding_in(&mut self) -> Result<(String, Expr)> {
+        let var = self.name("a variable")?;
+        self.expect_keyword("in")?;
+        Ok((var, self.expr()?))
     }
 
     fn atom(&mut self) -> Result<Expr> {
@@ -841,6 +1397,20 @@ impl Parser<'_> {
                 Ok(Expr::Param(name))
             }
             Tok::Sym("(") => {
+                if let Some(pattern) = self.try_relationship_pattern() {
+                    let at = self.toks[self.i].1;
+                    let query = SingleQuery {
+                        clauses: vec![Clause {
+                            at,
+                            kind: ClauseKind::Match {
+                                optional: false,
+                                patterns: vec![pattern],
+                                filter: None,
+                            },
+                        }],
+                    };
+                    return Ok(self.subquery(query, Some(true)));
+                }
                 self.i += 1;
                 let e = self.expr()?;
                 self.expect(")")?;
@@ -848,6 +1418,28 @@ impl Parser<'_> {
             }
             Tok::Sym("[") => {
                 self.i += 1;
+                // `[x IN list ...]` is a list comprehension, as in openCypher.
+                if matches!(self.tok(), Tok::Ident(_) | Tok::Quoted(_)) && self.keyword_at(1, "in")
+                {
+                    let (var, list) = self.binding_in()?;
+                    let filter = if self.eat_keyword("where") {
+                        Some(Box::new(self.expr()?))
+                    } else {
+                        None
+                    };
+                    let map = if self.eat("|") {
+                        Some(Box::new(self.expr()?))
+                    } else {
+                        None
+                    };
+                    self.expect("]")?;
+                    return Ok(Expr::ListComp {
+                        var,
+                        list: Box::new(list),
+                        filter,
+                        map,
+                    });
+                }
                 let mut items = Vec::new();
                 if !self.eat("]") {
                     loop {
@@ -873,7 +1465,62 @@ impl Parser<'_> {
                 self.i += 1;
                 Ok(Expr::Null)
             }
-            Tok::Ident(name) if matches!(self.toks.get(self.i + 1), Some((Tok::Sym("("), ..))) => {
+            Tok::Ident(s) if s.eq_ignore_ascii_case("case") => {
+                self.i += 1;
+                self.case_expr()
+            }
+            Tok::Ident(s)
+                if s.eq_ignore_ascii_case("exists")
+                    && matches!(self.peek_tok(1), Tok::Sym("{")) =>
+            {
+                self.i += 2;
+                self.exists_body()
+            }
+            Tok::Ident(s)
+                if s.eq_ignore_ascii_case("exists")
+                    && matches!(self.peek_tok(1), Tok::Sym("(")) =>
+            {
+                self.i += 2;
+                if let Some(pattern) = self.try_relationship_pattern() {
+                    self.expect(")")?;
+                    let at = self.pos();
+                    let query = SingleQuery {
+                        clauses: vec![Clause {
+                            at,
+                            kind: ClauseKind::Match {
+                                optional: false,
+                                patterns: vec![pattern],
+                                filter: None,
+                            },
+                        }],
+                    };
+                    return Ok(self.subquery(query, Some(false)));
+                }
+                // `exists(n.key)`: whether the property is set.
+                let e = self.expr()?;
+                self.expect(")")?;
+                Ok(Expr::IsNull(Box::new(e), true))
+            }
+            Tok::Ident(s)
+                if matches!(self.peek_tok(1), Tok::Sym("("))
+                    && matches!(self.peek_tok(2), Tok::Ident(_) | Tok::Quoted(_))
+                    && self.keyword_at(3, "in")
+                    && quantifier(&s).is_some() =>
+            {
+                let kind = quantifier(&s).expect("checked above");
+                self.i += 2;
+                let (var, list) = self.binding_in()?;
+                self.expect_keyword("where")?;
+                let pred = self.expr()?;
+                self.expect(")")?;
+                Ok(Expr::Quantified {
+                    kind,
+                    var,
+                    list: Box::new(list),
+                    pred: Box::new(pred),
+                })
+            }
+            Tok::Ident(name) if matches!(self.peek_tok(1), Tok::Sym("(")) => {
                 self.i += 2;
                 let distinct = self.eat_keyword("distinct");
                 let star_at = self.pos();
@@ -904,5 +1551,46 @@ impl Parser<'_> {
             Tok::Ident(_) | Tok::Quoted(_) => Ok(Expr::Var(self.name("an expression")?)),
             _ => self.error("an expression"),
         }
+    }
+
+    /// `CASE` after its keyword: simple (`CASE x WHEN value THEN ...`) or searched (`CASE WHEN
+    /// condition THEN ...`).
+    fn case_expr(&mut self) -> Result<Expr> {
+        let operand = if self.keyword("when") {
+            None
+        } else {
+            Some(Box::new(self.expr()?))
+        };
+        let mut whens = Vec::new();
+        while self.eat_keyword("when") {
+            let when = self.expr()?;
+            self.expect_keyword("then")?;
+            whens.push((when, self.expr()?));
+        }
+        if whens.is_empty() {
+            return self.error("WHEN");
+        }
+        let default = if self.eat_keyword("else") {
+            Some(Box::new(self.expr()?))
+        } else {
+            None
+        };
+        self.expect_keyword("end")?;
+        Ok(Expr::Case {
+            operand,
+            whens,
+            default,
+        })
+    }
+}
+
+fn quantifier(name: &str) -> Option<Quantifier> {
+    let is = |word: &str| name.eq_ignore_ascii_case(word);
+    match () {
+        () if is("all") => Some(Quantifier::All),
+        () if is("any") => Some(Quantifier::Any),
+        () if is("none") => Some(Quantifier::None),
+        () if is("single") => Some(Quantifier::Single),
+        () => None,
     }
 }

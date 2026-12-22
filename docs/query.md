@@ -4,6 +4,9 @@
 query** written in a subset of [openCypher](https://opencypher.org/), the language of Neo4j and
 the basis of ISO GQL, on one snapshot. Because a query reads only the snapshot it is given,
 running the same query on `snapshot.as_of(t)` or any other version is time travel.
+`cg.execute(graph, text, params=None)` (Rust `chronograph_core::execute`) runs a statement in
+the same language that may also create, change and delete nodes and edges, atomically, on a
+`Graph` workspace: see [changing a workspace](#changing-a-workspace).
 
 ```python
 import chronograph as cg
@@ -33,14 +36,32 @@ assert busy.rows == (("Osaka", 1, ["Fuji"]), ("Tokyo", 1, ["Osaka"]))
 ## Clauses
 
 ```text
-MATCH pattern, pattern, ...   [WHERE condition]     -- zero or more MATCH clauses
+[OPTIONAL] MATCH pattern, pattern, ... [WHERE condition]
+UNWIND expression AS name
+WITH [DISTINCT] item [AS name], ... | *  [ORDER BY ...] [SKIP n] [LIMIT n] [WHERE condition]
 RETURN [DISTINCT] item [AS name], ... | *
 [ORDER BY expression [ASC | DESC], ...] [SKIP n] [LIMIT n]
+query UNION [ALL] query
 ```
+
+A query is a sequence of reading clauses that ends with `RETURN`; each clause transforms the
+rows of the clauses before it, starting from one empty row.
 
 - Each `MATCH` finds every way to bind its patterns; variables shared between patterns or
   clauses join them, and `WHERE` keeps only the bindings for which the condition is `true`
   (its conjuncts are checked as soon as their variables are bound).
+- `OPTIONAL MATCH` matches like `MATCH`, but keeps a row for which its patterns (with its
+  `WHERE`) have no match, once, with the clause's new variables `null`. A pattern that starts
+  from a `null` node matches nothing.
+- `UNWIND list AS x` replaces each row by one row per element of `list`, in order; an empty list
+  or `null` removes the row, and any other value counts as a list of one element.
+- `WITH` projects the rows like `RETURN` (the same items, grouping, `DISTINCT` and `*`), after
+  which only its items are in scope; an item other than a variable needs an `AS` name. Its
+  `ORDER BY`, `SKIP` and `LIMIT` apply first, then its `WHERE` filters the projected rows. When
+  the `WITH` neither aggregates nor uses `DISTINCT`, `ORDER BY` and `WHERE` may also read the
+  variables before the projection (openCypher allows this for `ORDER BY`); otherwise they read
+  only the projected columns, by name or as expressions equal to items (and after aggregation
+  `ORDER BY` may use aggregates).
 - `RETURN` items without aggregates group the rows when any item aggregates; outside its
   aggregates, an item that aggregates may read only these grouping keys
   (`RETURN n.x, n.x + count(*)` is allowed, `RETURN n.x + count(*)` is an error). `DISTINCT`
@@ -50,8 +71,28 @@ RETURN [DISTINCT] item [AS name], ... | *
   aggregation, aggregates. `SKIP` and `LIMIT` take nonnegative integers (literals or parameters;
   like variable-length bounds they are 64-bit on every platform, WebAssembly included). Without
   `MATCH`, `RETURN` evaluates once (`RETURN 1 + 2`).
-- Queries are read-only: `CREATE`, `SET`, `DELETE`, `MERGE`, `WITH`, `UNWIND` and
-  `OPTIONAL MATCH` are rejected. `//` and `/* */` comments are allowed.
+- `UNION` concatenates the rows of queries that return the same columns in the same order and
+  removes duplicate rows; `UNION ALL` keeps them. A statement uses one of the two.
+- `query` is read-only: the clauses that change the graph (`CREATE`, `MERGE`, `SET`, `REMOVE`,
+  `DELETE`, `FOREACH`) are a `QuerySyntaxError` at the clause that points to `execute`. `//`
+  and `/* */` comments are allowed. Named paths (`p = (a)-->(b)`), procedure calls (`CALL`),
+  pattern comprehensions, `COUNT { }` subqueries and temporal or spatial values are not
+  supported.
+
+```python
+rail = cg.query(japan, "MATCH (c:City) OPTIONAL MATCH (c)-[:RAIL]->(d) RETURN c, d ORDER BY c")
+assert rail.rows == (("Osaka", None), ("Tokyo", "Osaka"))
+
+peaks = cg.query(
+    japan,
+    "MATCH (c:City)-[r:ROAD]->(m) WITH m, sum(weight(r)) AS km, collect(c) AS cities WHERE km > 150 "
+    "UNWIND cities AS city RETURN m, km, city ORDER BY city",
+)
+assert peaks.rows == (("Fuji", 400, "Osaka"), ("Fuji", 400, "Tokyo"))
+
+places = cg.query(japan, "MATCH (c:City) RETURN c AS place UNION MATCH (m:Mountain) RETURN m AS place")
+assert places.column("place") == ["Osaka", "Tokyo", "Fuji"]
+```
 
 ## Patterns
 
@@ -103,6 +144,19 @@ assert before is not None and cg.query(before, "MATCH (n:Port) RETURN n").value(
   `[1, 2] >= [3, null]` is `false`), and after an equal prefix the shorter list is smaller.
 - **Ordering** (`ORDER BY`, `min`, `max`, grouping, `DISTINCT`): maps, nodes, edges, lists,
   strings (UTF-8 byte order), booleans, numbers, then `null`; descending reverses it.
+- **Conditionals**: `CASE x WHEN v THEN r ... [ELSE d] END` returns the `r` of the first `v`
+  equal to `x`, `CASE WHEN condition THEN r ... [ELSE d] END` the `r` of the first condition
+  that is `true`; without a match and an `ELSE` the result is `null`.
+- **Lists**: `list[from..to]` slices (either bound may be omitted or negative);
+  `[x IN list WHERE p | e]` builds a list from the elements for which `p` is `true` (both parts
+  are optional); `all(x IN list WHERE p)`, `any(...)`, `none(...)` and `single(...)` test the
+  elements with three-valued logic (`null` when elements for which `p` is `null` decide).
+- **Labels and patterns**: `n:City` (or `n:City:Port`) is whether node `n` has the labels. In
+  `WHERE`, a pattern such as `(a)-[:ROAD]->(b)` or `(a)-->()` is whether it has a match for the
+  row; `exists((a)-->(b))` is the same anywhere, and `exists(n.key)` whether the property is
+  set. These patterns use only variables already bound (and anonymous elements); with new
+  variables write a subquery, `EXISTS { MATCH pattern [WHERE condition] }` (it may also end with
+  `RETURN`), which reads the graph with the row's variables and is whether it has a row.
 
 | Functions | |
 |---|---|
@@ -147,6 +201,19 @@ other function raises `InvalidValueError` for an argument of a type it does not 
 | `toLower(x)`, `toUpper(x)`, `trim(x)` | strings | `null` | every other type |
 
 ```python
+kinds = cg.query(
+    japan,
+    "MATCH (n) RETURN n, CASE WHEN n:Mountain THEN 'peak' WHEN n.pop > 30 THEN 'big' ELSE 'city' END AS kind, "
+    "[x IN labels(n) WHERE x <> 'City' | toLower(x)] AS other, EXISTS { MATCH (n)-[:RAIL]-() } AS rail",
+)
+assert kinds.rows == (
+    ("Fuji", "peak", ["mountain"], False),
+    ("Osaka", "city", ["port"], True),
+    ("Tokyo", "big", [], True),
+)
+```
+
+```python
 w = cg.Graph(directed=True)
 w.add_nodes(["u", "v", "x"])
 w.add_edge("u", "v", 2**63 - 1)
@@ -179,7 +246,8 @@ returned as IDs, edges as `[u, v]` lists (the tail first; the smaller ID first i
 variable-length relationships as lists of edges.
 Without `ORDER BY` rows come in a deterministic order: nodes and neighbors in ID order (an
 undirected pattern on a directed graph merges outgoing and incoming arcs by neighbor ID, the
-outgoing arc first when both exist), groups in order of first appearance.
+outgoing arc first when both exist), groups in order of first appearance, list elements in
+order, and the parts of a `UNION` one after the other.
 
 ```python
 try:
@@ -202,12 +270,13 @@ empty snapshot is valid; type errors and overflow are found when a row reaches t
 `Error::InvalidArgument`.
 
 `SKIP` and `LIMIT` are evaluated before matching. Without `ORDER BY`, `DISTINCT` or aggregates,
-only the rows of the page reach `RETURN` and the search stops once the page is complete: the
-skipped rows are found (their `WHERE` conditions are checked) but not kept or evaluated by
-`RETURN`, and the rows after the page are not looked for. So `MATCH (n) RETURN 1 / n.d LIMIT 1`
-returns the first node's value even if a later node has `d = 0`, and its cost does not grow with
-the number of matches after the page. `ORDER BY`, `DISTINCT` and aggregates need every row, so
-with them every row is found and evaluated before the page is taken.
+only the rows of the page reach `RETURN` (or `WITH`) and the search stops once the page is
+complete: the skipped rows are found (their `WHERE` conditions are checked) but not kept or
+evaluated by `RETURN`, and the rows after the page are not looked for. So
+`MATCH (n) RETURN 1 / n.d LIMIT 1` returns the first node's value even if a later node has
+`d = 0`, and its cost does not grow with the number of matches after the page. `ORDER BY`,
+`DISTINCT` and aggregates need every row, so with them every row is found and evaluated before
+the page is taken.
 
 Evaluation enumerates matches depth first from each candidate start node over the snapshot's
 cached adjacency, so cost grows with the number of partial matches: anchor patterns with
@@ -217,3 +286,172 @@ complete rows are kept, and without `ORDER BY`, `DISTINCT` or aggregates only th
 Extending a variable-length trail by one edge takes constant time; a relationship
 variable on it (`[p*1..5]`) also copies the trail into `p` at every match, so leave it out when
 only the end nodes matter.
+
+## Changing a workspace
+
+`cg.execute(graph, text, params=None)` runs a statement on the `Graph` workspace `graph` and
+returns an `ExecuteResult`: a `QueryResult` with the rows of the statement's `RETURN` (none
+without one) and `counters`, an `UpdateCounters` with `nodes_created`, `nodes_deleted`,
+`edges_created`, `edges_deleted`, `properties_set`, `labels_added` and `labels_removed`. The
+changes join the workspace's pending changes, which `graph.commit()` commits as usual. Rust:
+`chronograph_core::execute(&mut graph, text, &params)` returns `ExecuteResult { columns, rows,
+counters }`; WebAssembly: the [`execute` operation](wasm.md#operations).
+
+A statement mixes the reading clauses above with the clauses that change the graph, and ends
+with any clause (a `RETURN` is optional):
+
+```text
+CREATE pattern, ...
+MERGE pattern [ON CREATE SET item, ...] [ON MATCH SET item, ...]
+SET x.key = value | x = map | x += map | n:Label[:Label...], ...
+REMOVE x.key | n:Label[:Label...], ...
+[DETACH] DELETE expression, ...
+FOREACH (name IN list | clause ...)
+```
+
+The semantics are the revised ones of Green et al., *Updating Graph Databases with Cypher*
+(PVLDB 12(12), 2019): clauses apply one after the other, each to all rows of the clause before
+it and to the graph that clause left, so a later clause (even a `MATCH` without `WITH`
+between) sees the changes of the earlier ones, and rows are processed in their deterministic
+order.
+
+- `CREATE` creates its patterns for each row in turn: the new nodes, in pattern order, then the
+  relationships. A node variable bound before can only be the end of a new relationship (with
+  no labels or properties there); a relationship needs exactly one type and a direction, also
+  in an undirected graph, where the direction only orders its endpoints.
+- `MERGE` works row by row: a row binds every match of the pattern in the graph as the earlier
+  rows left it, and where there is none creates the whole pattern like `CREATE`, so a value
+  that occurs on several rows is created once and then matched. `ON MATCH SET` applies to the
+  row's matches, `ON CREATE SET` to what the row created, each like one `SET` clause. A
+  property that is `null` in a pattern that `MERGE` creates is an error.
+- `SET` is atomic: every item is evaluated for every row on the graph before the clause, then
+  all changes apply at once, so `SET a.x = b.x, b.x = a.x` swaps. Two different values for one
+  property of one element are an error, the same value twice is not. Setting a property to
+  `null` removes it; `x = map` replaces all properties (keeping the `label` and `labels` of a
+  node, the `type` and weight of a relationship) and `x += map` updates the properties the map
+  names; `n:Label` adds labels. Properties are applied before labels.
+- `REMOVE` removes the properties and labels it names, at once.
+- `DELETE` deletes the nodes and relationships its expressions give (lists included; `null` is
+  ignored), at once. A node that still has a relationship that the clause does not delete is
+  an error unless the clause is `DETACH DELETE`, which deletes the node's relationships too.
+  Afterwards every reference to a deleted element in the rows, in lists and maps too, is
+  `null`.
+- `FOREACH (x IN list | clauses)` runs its clauses, which must change the graph, once per
+  element of each row's list, in order.
+- After a clause that changes the graph, `RETURN ... LIMIT n` limits the rows returned, not the
+  changes: the changes of a clause are complete before the next clause starts.
+
+**The property-graph model.** Chronograph's graphs have string node IDs, `u64` edge weights and
+attributes, and no labels or relationship types of their own, so statements map onto them as
+follows:
+
+- **Node IDs.** A created node gets the decimal string of a counter that starts at the number
+  of nodes of the workspace when the statement starts and skips every ID in use (`"3"` for the
+  fourth node of `Tokyo`, `Osaka` and `Fuji`). An ID is never reused within a statement, even
+  after a `DELETE`. `id(n)` reports it.
+- **Labels** are the `label` and `labels` attributes, as for reading. Added labels are appended
+  to the `labels` list attribute (created when missing; an error if it is not a list);
+  removing a label removes it from that list and removes a `label` attribute equal to it.
+- **Types.** A created relationship's type is its `type` attribute (`type` in a property map of
+  `CREATE` or `MERGE` is an error: write the type as `-[:TYPE]->`).
+- **Weights.** The `weight` property of a relationship is its edge weight, not an attribute:
+  `CREATE` and `MERGE` take it from the pattern's properties (default 1), `SET r.weight = n` and
+  `SET r = {weight: n}` change it, and it cannot be removed. It must be a nonnegative integer;
+  query integers are signed 64-bit, so weights above `2**63 - 1` need `Graph.set_weight`.
+  Reading is unchanged: `weight(r)` is the weight and `r.weight` an attribute named `weight`
+  (normally absent), which statements cannot write.
+- **Edges.** A simple graph holds one edge per pair of nodes (and direction, if directed), so
+  creating an edge that exists is an `EdgeExistsError`, also for a `MERGE` whose pattern (type
+  or properties) does not match the existing edge. In a
+  [multigraph](semantics.md#multigraphs) `CREATE` adds a parallel edge with the key that
+  `Graph.add_parallel_edge` would pick; its relationships are projected edges, so `SET` and
+  `REMOVE` on relationships and `MERGE` of relationships raise `GraphKindError`, and `DELETE` of
+  a relationship deletes all its parallel edges (each counts in `edges_deleted`).
+- **Values.** Properties take attribute values: no nodes or relationships, and `null` is not
+  stored.
+
+**Atomicity and determinism.** A statement runs on a working copy of the workspace (which
+shares the workspace's state instead of copying it) and its changes are applied in one
+transaction only after the whole statement succeeded. Any error, from a syntax error to a
+conflict in the last clause, leaves the workspace and its pending changes as they were. The
+same statement on the same graph gives the same rows, IDs and changes, so commits with the same
+message and timestamp have the same `commit_id`.
+
+**Counters.** Elements count once each; a property counts when a clause changed or removed it
+(a relationship's weight included), and a label when it was added or removed: writing a
+property's current value, or adding a label the node has, does not count.
+
+**Cost.** A statement that reads the graph first builds the dense adjacency of the workspace,
+one pass over its nodes and edges (a snapshot builds it once and caches it), and then matches
+like a query. `MERGE` matches its pattern against the graph for every row, and there are no
+indexes, so merging many rows into a large graph costs rows × nodes; the batch methods of
+`Graph` are the faster way to import data ([measurements](performance.md#query-engine-05)).
+
+```python
+w = japan.branch()
+kobe = cg.execute(
+    w,
+    "MATCH (o) WHERE id(o) = 'Osaka' "
+    "CREATE (o)-[:FERRY {weight: 90}]->(k:City:Port {name: 'Kobe', pop: 2}) RETURN id(k) AS kobe",
+)
+assert kobe.value() == "3"
+assert kobe.counters == cg.UpdateCounters(nodes_created=1, edges_created=1, properties_set=3, labels_added=2)
+assert w.node_attrs("3") == {"labels": ["City", "Port"], "name": "Kobe", "pop": 2}
+assert (w.weight("Osaka", "3"), w.edge_attrs("Osaka", "3")) == (90, {"type": "FERRY"})
+
+merged = cg.execute(
+    w,
+    "UNWIND ['Kobe', 'Nara', 'Nara'] AS name MERGE (c:City {name: name}) "
+    "ON MATCH SET c.seen = true ON CREATE SET c.pop = 0 RETURN id(c) AS id",
+)
+assert merged.column("id") == ["3", "4", "4"]  # the third row matches the node the second created
+cg.execute(w, "MATCH (a), (b) WHERE id(a) = 'Tokyo' AND id(b) = 'Osaka' SET a.pop = b.pop, b.pop = a.pop")
+assert (w.node_attrs("Tokyo")["pop"], w.node_attrs("Osaka")["pop"]) == (19, 37)
+
+for statement in [
+    "MATCH (c:City), (m:Mountain) SET m.city = id(c)",  # four values for one property
+    "MATCH (m:Mountain) DELETE m",  # Fuji still has edges
+    "CREATE (x:Temp) WITH x MATCH (n) RETURN 1 / 0",  # any error undoes the whole statement
+]:
+    try:
+        cg.execute(w, statement)
+        raise AssertionError(f"{statement} should raise")
+    except cg.InvalidValueError:
+        pass
+assert w.node_count == 5 and "city" not in w.node_attrs("Fuji")
+
+gone = cg.execute(w, "MATCH (m:Mountain) DETACH DELETE m RETURN m")
+assert gone.rows == ((None,),) and gone.counters.edges_deleted == 2
+kansai = w.commit("Kansai")
+assert cg.query(kansai, "MATCH (c:City) RETURN count(*)").value() == 4
+```
+
+Errors: `QuerySyntaxError` for malformed text; `InvalidValueError` for errors while running,
+among them conflicting `SET` values, deleting a node that keeps relationships, a `null` property
+in a pattern that `MERGE` creates, a relationship pattern without one type and a direction,
+labels on a relationship, and a negative weight; `EdgeExistsError` for creating an edge that a
+simple graph has; `GraphKindError` for relationship updates in a multigraph. Calls on one
+`Graph` from several threads are serialized like its other methods.
+
+## Conformance
+
+The [openCypher Technology Compatibility Kit](https://github.com/opencypher/openCypher/tree/main/tck)
+(TCK) defines the language by scenarios: a graph, a query, and the expected rows, side effects
+or error. [`tests/tck`](../tests/tck/README.md) vendors, unmodified and with their Apache-2.0
+license and notice, the 75 feature files of the clauses this page describes (`CREATE`,
+`MERGE`, `SET`, `REMOVE`, `DELETE`, `UNWIND`, `WITH`, `UNION`, `OPTIONAL MATCH`) and of
+conditional, quantifier, list comprehension, pattern predicate and existential subquery
+expressions: 637 scenarios (1,359 cases once scenario outlines are expanded), which
+`cargo test -p chronograph-core --test tck` runs against `execute`. 540 pass. The other 97 are
+listed with their reasons in [`tests/tck/exclusions.txt`](../tests/tck/exclusions.txt), and the
+runner fails when a listed scenario passes or another one fails:
+
+| Reason | Scenarios |
+|---|---|
+| temporal values (`date()`, `datetime()`, durations) are not supported | 31 |
+| named paths and path values (`p = ...`) are not supported | 25 |
+| `rand()` is not supported (results depend only on the graph and the parameters) | 19 |
+| a simple graph holds one relationship per pair and direction (a second one is `EdgeExistsError`) | 9 |
+| labels and types are attributes, so `keys()` and `properties()` list them; attributes may hold maps | 9 |
+| the grouping rules above accept expressions that the TCK rejects | 3 |
+| `split()` is not supported | 1 |

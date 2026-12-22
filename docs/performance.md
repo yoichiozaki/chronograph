@@ -2439,6 +2439,71 @@ units:
   arcs rewrote much of it; every other node stays shared with the base version, and sibling
   branches never copy each other's nodes.
 
+## Query engine (0.5)
+
+The query engine was rebuilt for [statements that change a workspace](query.md#changing-a-workspace)
+and the full read pipeline (issue #261). Read queries were measured before and after: a small
+harness (kept with its raw output under the ignored `build/perf261/`, not part of the repository)
+compiled twice, once against `chronograph-core` at `61e7b3e` (the commit the work started from)
+and once against the new engine, with the workspace's release settings (`codegen-units = 1`,
+thin LTO, Rust 1.100.1 `x86_64-pc-windows-gnu`). The graph: 20,000 nodes `v00000`…, 100,000
+distinct random arcs with weights 1–9, node attributes `label` (`A`, `B` or `C`) and `x` (0–99),
+edge attribute `type` (`R` or `S`), from a fixed xorshift seed. Each query ran twice untimed (the
+first run builds the snapshot's dense adjacency), then in 11 batches of at least 20 ms; a
+process reports the median time per run, and before and after processes alternated, five each.
+The table gives the median over the five processes, and the allocations of one run. Every query
+returned the same rows before and after. Intel Core i7-12700K, Windows 11, 2026-12-22; other
+builds were running on the machine at the same time, so the numbers are indicative.
+
+| Query | Before (µs) | After (µs) | After / before | Allocations |
+|---|---:|---:|---:|---:|
+| `RETURN 1 + 2 AS x` | 1.1 | 1.6 | 1.51 | 19 → 35 |
+| `MATCH (n) WHERE id(n) = 'v00042' RETURN n` | 2,712 | 2,334 | 0.86 | 20,064 → 20,087 |
+| `MATCH (n) RETURN count(*)` | 1,541 | 1,602 | 1.04 | 20,070 → 20,087 |
+| `MATCH (n:A) WHERE n.x > 50 RETURN count(*)` | 2,799 | 1,388 | 0.50 | 23,363 → 3,393 |
+| `MATCH (a:A)-[r:R]->(b:B) WHERE weight(r) < 5 RETURN count(*)` | 21,196 | 19,307 | 0.91 | 51,547 → 14,846 |
+| `MATCH (a)-->(b)-->(c) WHERE id(a) = 'v00042' RETURN count(*)` | 2,698 | 2,363 | 0.88 | 20,092 → 20,127 |
+| `MATCH (a)-[r]->(b) RETURN a.x AS x, count(*) AS c, sum(weight(r)) AS w ORDER BY c DESC, x LIMIT 10` | 62,231 | 60,896 | 0.98 | 422,049 → 522,017 |
+| `MATCH (a)-[r]->(b) RETURN a, b, weight(r) AS w ORDER BY w DESC, a, b LIMIT 100` | 119,319 | 109,874 | 0.92 | 1,020,084 → 920,143 |
+| `MATCH (a)-[*1..3]->(b) WHERE id(a) = 'v00042' RETURN count(DISTINCT b)` | 2,875 | 2,389 | 0.83 | 20,166 → 20,203 |
+| `MATCH (a)-[r]->(b) RETURN a, b LIMIT 10` | 6.8 | 6.3 | 0.92 | 111 → 112 |
+| `MATCH (a)-->(b)-->(c)-->(a) RETURN count(*)` | 343,498 | 285,708 | 0.83 | 614,245 → 614,265 |
+| `MATCH (a:B)-->(b) RETURN DISTINCT b.x AS x ORDER BY x` | 25,264 | 22,933 | 0.91 | 160,824 → 140,754 |
+| `MATCH (n {x: $x}) RETURN n ORDER BY n LIMIT 50` | 1,127 | 958 | 0.85 | 1,492 → 1,318 |
+| `MATCH (a:C)-[r:S]->(b) RETURN a, collect(b) AS bs ORDER BY a LIMIT 20` | 25,093 | 21,945 | 0.87 | 150,608 → 124,531 |
+| `MATCH (a)--(b) WHERE id(a) < id(b) RETURN count(*)` | 94,771 | 88,006 | 0.93 | 520,113 → 520,149 |
+| `MATCH (n) RETURN sum(n.x * 2 + 1) AS s, avg(n.x) AS a, max(toString(n.x)) AS m` | 12,649 | 10,070 | 0.80 | 80,129 → 80,209 |
+
+Every query that reads the graph took 0.50–1.04 times as long as before (geometric mean 0.86;
+`MATCH (n) RETURN count(*)`, at 1.04, is within the run-to-run spread). Label tests no longer
+allocate, which halves `MATCH (n:A) ...`. The fixed cost of a query grew by about 0.5 µs, which
+only a query that reads nothing shows (`RETURN 1 + 2`): the planner builds more structure (the
+segments between projections, operators, slot layouts), about 16 more small allocations. A first
+version of the new engine was 9–15% slower than before on scans with a `WHERE` condition
+(`id(n) = ...`, `n.x = ...`): its larger evaluator no longer inlined the variable lookup and the
+attribute access. The evaluator now handles literals, variables, properties and operators itself
+and calls out of line for everything else, and variable slots are found with FNV-1a instead of
+SipHash; those changes produced the table above.
+
+Statements run by `execute` on a branch of the same graph, measured with the same harness (median
+of three processes of 11 runs; each run starts from a fresh `branch()`):
+
+| Statement | Changes | Time |
+|---|---|---:|
+| `CREATE (:N {i: 1})` | 1 node | 5 µs |
+| `UNWIND range(1, 10000) AS i CREATE (:N {i: i})` | 10,000 nodes | 28.7 ms |
+| `MATCH (n) WHERE id(n) = 'v00042' SET n.x = 1` | 1 property | 5.0 ms |
+| `MATCH (n) WHERE id(n) = 'v00042' RETURN n` | none | 4.8 ms |
+| `MATCH (a)-[r:R]->(b) WHERE weight(r) = 1 SET r.weight = 2` | 5,702 weights | 61.0 ms |
+| `MATCH (n:A) WHERE n.x < 10 DETACH DELETE n` | 668 nodes, 6,577 edges | 18.6 ms |
+| `UNWIND range(0, 999) AS i MERGE (n:M {k: i % 100})` | 100 nodes | 711 ms |
+
+The same `MATCH ... RETURN` as a query on the snapshot took 2.4 ms: a statement that reads the
+graph first builds the dense adjacency of its workspace, about 2.5 ms here, which a snapshot
+builds once and caches. A statement that only creates does not read it. `MERGE` matches its
+pattern against the whole graph for every row (there are no indexes), so the 1,000 rows above
+scan 20,000 nodes each; for large imports, prefer the batch methods of `Graph`.
+
 ## Exact linear programs and multicommodity flows (0.5)
 
 [`linear_program` and `multicommodity_flow`](linear-programming.md) through the Python API

@@ -112,6 +112,21 @@ class Basics(unittest.TestCase):
             with self.subTest(text=text), self.assertRaises(cg.InvalidValueError):
                 cg.query(self.v2, text)
 
+    def test_read_pipeline(self) -> None:
+        text = (
+            "MATCH (c:City) OPTIONAL MATCH (c)-[:RAIL]->(m) "
+            "WITH c, m, CASE WHEN c.pop > 20 THEN 'big' ELSE 'small' END AS size "
+            "RETURN c, m, size, [x IN labels(c) WHERE x <> 'City' | toLower(x)] AS other, "
+            "EXISTS { MATCH (c)<-[:RAIL]-() } AS reached ORDER BY c"
+        )
+        self.assertEqual(
+            list(cg.query(self.v2, text).rows),
+            [("Osaka", None, "small", ["port"], True), ("Tokyo", "Osaka", "big", [], False)],
+        )
+        union = "UNWIND [1, null, [2]] AS x RETURN x UNION ALL RETURN {k: null} AS x UNION ALL RETURN 1 AS x"
+        self.assertEqual(cg.query(self.v2, union).column("x"), [1, None, [2], {"k": None}, 1])
+        self.assertEqual(len(cg.query(self.v2, union.replace("UNION ALL", "UNION"))), 4)
+
 
 class Semantics(unittest.TestCase):
     """Regression tests of expression and result semantics."""

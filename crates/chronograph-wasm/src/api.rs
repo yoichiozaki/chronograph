@@ -5,9 +5,9 @@ use std::fmt;
 
 use chronograph_core::{
     Components, ConnectivityOptions, Direction, Error, Graph, PageRankIndex,
-    SNAPSHOT_FORMAT_VERSION, ShortestPaths, Snapshot, SsspOptions, UpdatePolicy, VERSION,
-    VersionId, amend, common_ancestor, diff, diff_by_content, merge, merge_at, query, rebase,
-    revert,
+    SNAPSHOT_FORMAT_VERSION, ShortestPaths, Snapshot, SsspOptions, UpdatePolicy, VERSION, Value,
+    VersionId, amend, common_ancestor, diff, diff_by_content, execute, merge, merge_at, query,
+    rebase, revert,
 };
 
 use crate::args::Args;
@@ -35,6 +35,9 @@ enum Out {
     /// therefore the other's, usually already computed.
     SameContent(Snapshot, Snapshot),
     MaybeSnapshot(Option<Snapshot>),
+    /// The snapshot committed by `execute` (with its parent when nothing changed, whose digest
+    /// it shares) and the statement's result, added to the summary.
+    Executed(Snapshot, Option<Snapshot>, Vec<(String, Json)>),
     Index(Index),
     Release(Vec<u64>, Vec<u64>),
 }
@@ -406,6 +409,21 @@ fn index_summary(handle: u64, index: &Index) -> Json {
     }
 }
 
+/// The `columns` and `rows` entries of a query result.
+fn table(columns: Vec<String>, rows: &[Vec<Value>]) -> Vec<(String, Json)> {
+    let rows = rows
+        .iter()
+        .map(|row| Json::Arr(row.iter().map(value_json).collect()))
+        .collect();
+    vec![
+        (
+            "columns".to_string(),
+            Json::Arr(columns.into_iter().map(Json::Str).collect()),
+        ),
+        ("rows".to_string(), Json::Arr(rows)),
+    ]
+}
+
 fn pairs<T>(items: Vec<(std::sync::Arc<str>, T)>, f: impl Fn(T) -> Json) -> Json {
     Json::Arr(
         items
@@ -448,7 +466,7 @@ impl Session {
         // Snapshot summaries include the content digest unless the request opts out with
         // `"digest": false` (the field exists only for operations that return snapshots).
         let with_digest = match out {
-            Out::Snapshot(_) | Out::SameContent(..) | Out::MaybeSnapshot(_) => {
+            Out::Snapshot(_) | Out::SameContent(..) | Out::MaybeSnapshot(_) | Out::Executed(..) => {
                 a.bool_or("digest", true)?
             }
             _ => true,
@@ -473,6 +491,14 @@ impl Session {
                 let d = compute(&s);
                 self.add_snapshot(s, d)
             }),
+            Out::Executed(s, parent, result) => {
+                let d = compute(parent.as_ref().unwrap_or(&s));
+                let mut summary = self.add_snapshot(s, d);
+                if let Json::Obj(entries) = &mut summary {
+                    entries.extend(result);
+                }
+                summary
+            }
             Out::Index(index) => {
                 self.next += 1;
                 let summary = index_summary(self.next, &index);
@@ -728,22 +754,36 @@ impl Session {
                     .transpose()?
                     .unwrap_or_default();
                 let result = query(&s, text, &params).map_err(|e| query_error(text, e))?;
-                Out::Value(obj([
-                    (
-                        "columns",
-                        Json::Arr(result.columns.into_iter().map(Json::Str).collect()),
-                    ),
-                    (
-                        "rows",
-                        Json::Arr(
-                            result
-                                .rows
-                                .iter()
-                                .map(|row| Json::Arr(row.iter().map(value_json).collect()))
-                                .collect(),
-                        ),
-                    ),
-                ]))
+                Out::Value(Json::Obj(table(result.columns, &result.rows)))
+            }
+            "execute" => {
+                let parent = self.snapshot(a, "parent")?;
+                let mut g = parent.branch();
+                edit(&mut g, a.opt("edits"))?;
+                let text = a.str("query")?;
+                let params = a
+                    .opt("params")
+                    .map(read_params)
+                    .transpose()?
+                    .unwrap_or_default();
+                let result = execute(&mut g, text, &params).map_err(|e| query_error(text, e))?;
+                let (message, t) = (a.str_or("message", "")?, a.opt_i64("timestamp")?);
+                let unchanged = !g.has_uncommitted_edits();
+                let child = commit(&mut g, message, t)?;
+                let c = &result.counters;
+                let counters = [
+                    ("nodes_created", c.nodes_created),
+                    ("nodes_deleted", c.nodes_deleted),
+                    ("edges_created", c.edges_created),
+                    ("edges_deleted", c.edges_deleted),
+                    ("properties_set", c.properties_set),
+                    ("labels_added", c.labels_added),
+                    ("labels_removed", c.labels_removed),
+                ]
+                .map(|(k, n)| (k, uint(u128::from(n))));
+                let mut extra = table(result.columns, &result.rows);
+                extra.push(("counters".to_string(), obj(counters)));
+                Out::Executed(child, unchanged.then_some(parent), extra)
             }
             "run" => {
                 let s = self.snapshot(a, "snapshot")?;

@@ -1,0 +1,101 @@
+# Scenarios of the vendored openCypher TCK that are expected to fail, one per line:
+# `Feature [n] Title => category: details`. The runner (crates/chronograph-core/tests/tck.rs)
+# fails when a listed scenario passes or an unlisted one fails, so this list is exact.
+
+Create3 [7] => parallel edges: a simple graph holds one relationship per pair of nodes and direction, so a second one is EdgeExists (multigraph relationships are projected edges)
+Create4 [1] => parallel edges: a simple graph holds one relationship per pair of nodes and direction, so a second one is EdgeExists (multigraph relationships are projected edges)
+Create4 [2] => parallel edges: a simple graph holds one relationship per pair of nodes and direction, so a second one is EdgeExists (multigraph relationships are projected edges)
+Delete2 [3] => named paths: path values and named patterns (p = ...) are not supported
+Delete3 [1] => named paths: path values and named patterns (p = ...) are not supported
+Delete3 [2] => named paths: path values and named patterns (p = ...) are not supported
+Delete5 [7] => named paths: path values and named patterns (p = ...) are not supported
+List12 [4] => named paths: path values and named patterns (p = ...) are not supported
+List12 [5] => named paths: path values and named patterns (p = ...) are not supported
+Match7 [16] => named paths: path values and named patterns (p = ...) are not supported
+Match7 [17] => named paths: path values and named patterns (p = ...) are not supported
+Match7 [18] => named paths: path values and named patterns (p = ...) are not supported
+Match7 [19] => named paths: path values and named patterns (p = ...) are not supported
+Match7 [20] => named paths: path values and named patterns (p = ...) are not supported
+Match7 [29] => parallel edges: a simple graph holds one relationship per pair of nodes and direction, so a second one is EdgeExists (multigraph relationships are projected edges)
+Merge1 [13] => named paths: path values and named patterns (p = ...) are not supported
+Merge5 [3] => parallel edges: a simple graph holds one relationship per pair of nodes and direction, so a second one is EdgeExists (multigraph relationships are projected edges)
+Merge5 [5] => parallel edges: a simple graph holds one relationship per pair of nodes and direction, so a second one is EdgeExists (multigraph relationships are projected edges)
+Merge5 [6] => parallel edges: a simple graph holds one relationship per pair of nodes and direction, so a second one is EdgeExists (multigraph relationships are projected edges)
+Merge5 [10] => named paths: path values and named patterns (p = ...) are not supported
+Merge5 [14] => functions: split() is not supported
+Merge5 [21] => parallel edges: a simple graph holds one relationship per pair of nodes and direction, so a second one is EdgeExists (multigraph relationships are projected edges)
+Merge6 [3] => attribute model: labels and relationship types are the attributes label, labels and type, so keys() and properties() list them
+Merge6 [4] => attribute model: labels and relationship types are the attributes label, labels and type, so keys() and properties() list them
+Merge6 [6] => attribute model: labels and relationship types are the attributes label, labels and type, so keys() and properties() list them
+Merge6 [7] => attribute model: labels and relationship types are the attributes label, labels and type, so keys() and properties() list them
+Merge7 [4] => attribute model: labels and relationship types are the attributes label, labels and type, so keys() and properties() list them
+Merge7 [5] => attribute model: labels and relationship types are the attributes label, labels and type, so keys() and properties() list them
+Quantifier1 [8] => named paths: path values and named patterns (p = ...) are not supported
+Quantifier1 [9] => named paths: path values and named patterns (p = ...) are not supported
+Quantifier10 [1] => nondeterminism: rand() is not supported (results depend only on the graph and the parameters)
+Quantifier10 [2] => nondeterminism: rand() is not supported (results depend only on the graph and the parameters)
+Quantifier10 [4] => nondeterminism: rand() is not supported (results depend only on the graph and the parameters)
+Quantifier11 [1] => nondeterminism: rand() is not supported (results depend only on the graph and the parameters)
+Quantifier11 [2] => nondeterminism: rand() is not supported (results depend only on the graph and the parameters)
+Quantifier11 [3] => nondeterminism: rand() is not supported (results depend only on the graph and the parameters)
+Quantifier11 [4] => nondeterminism: rand() is not supported (results depend only on the graph and the parameters)
+Quantifier11 [5] => nondeterminism: rand() is not supported (results depend only on the graph and the parameters)
+Quantifier11 [6] => nondeterminism: rand() is not supported (results depend only on the graph and the parameters)
+Quantifier12 [1] => nondeterminism: rand() is not supported (results depend only on the graph and the parameters)
+Quantifier12 [2] => nondeterminism: rand() is not supported (results depend only on the graph and the parameters)
+Quantifier12 [3] => nondeterminism: rand() is not supported (results depend only on the graph and the parameters)
+Quantifier12 [4] => nondeterminism: rand() is not supported (results depend only on the graph and the parameters)
+Quantifier12 [5] => nondeterminism: rand() is not supported (results depend only on the graph and the parameters)
+Quantifier2 [8] => named paths: path values and named patterns (p = ...) are not supported
+Quantifier2 [9] => named paths: path values and named patterns (p = ...) are not supported
+Quantifier3 [8] => named paths: path values and named patterns (p = ...) are not supported
+Quantifier3 [9] => named paths: path values and named patterns (p = ...) are not supported
+Quantifier4 [8] => named paths: path values and named patterns (p = ...) are not supported
+Quantifier4 [9] => named paths: path values and named patterns (p = ...) are not supported
+Quantifier9 [1] => nondeterminism: rand() is not supported (results depend only on the graph and the parameters)
+Quantifier9 [2] => nondeterminism: rand() is not supported (results depend only on the graph and the parameters)
+Quantifier9 [3] => nondeterminism: rand() is not supported (results depend only on the graph and the parameters)
+Quantifier9 [4] => nondeterminism: rand() is not supported (results depend only on the graph and the parameters)
+Quantifier9 [5] => nondeterminism: rand() is not supported (results depend only on the graph and the parameters)
+Remove1 [2] => attribute model: labels and relationship types are the attributes label, labels and type, so keys() and properties() list them
+Remove1 [4] => attribute model: labels and relationship types are the attributes label, labels and type, so keys() and properties() list them
+Set1 [10] => attribute model: attributes may hold maps and lists of maps
+Unwind1 [12] => parallel edges: a simple graph holds one relationship per pair of nodes and direction, so a second one is EdgeExists (multigraph relationships are projected edges)
+With1 [4] => named paths: path values and named patterns (p = ...) are not supported
+With6 [4] => named paths: path values and named patterns (p = ...) are not supported
+With6 [9] => grouping: an aggregating item may use expressions equal to grouping keys (documented rule of RETURN)
+WithOrderBy1 [11] => temporal values: date and time values and functions are not supported
+WithOrderBy1 [12] => temporal values: date and time values and functions are not supported
+WithOrderBy1 [13] => temporal values: date and time values and functions are not supported
+WithOrderBy1 [14] => temporal values: date and time values and functions are not supported
+WithOrderBy1 [15] => temporal values: date and time values and functions are not supported
+WithOrderBy1 [16] => temporal values: date and time values and functions are not supported
+WithOrderBy1 [17] => temporal values: date and time values and functions are not supported
+WithOrderBy1 [18] => temporal values: date and time values and functions are not supported
+WithOrderBy1 [19] => temporal values: date and time values and functions are not supported
+WithOrderBy1 [20] => temporal values: date and time values and functions are not supported
+WithOrderBy1 [21] => named paths: path values and named patterns (p = ...) are not supported
+WithOrderBy1 [22] => named paths: path values and named patterns (p = ...) are not supported
+WithOrderBy1 [33] => temporal values: date and time values and functions are not supported
+WithOrderBy1 [34] => temporal values: date and time values and functions are not supported
+WithOrderBy1 [35] => temporal values: date and time values and functions are not supported
+WithOrderBy1 [36] => temporal values: date and time values and functions are not supported
+WithOrderBy1 [37] => temporal values: date and time values and functions are not supported
+WithOrderBy1 [38] => temporal values: date and time values and functions are not supported
+WithOrderBy1 [39] => temporal values: date and time values and functions are not supported
+WithOrderBy1 [40] => temporal values: date and time values and functions are not supported
+WithOrderBy1 [41] => temporal values: date and time values and functions are not supported
+WithOrderBy1 [42] => temporal values: date and time values and functions are not supported
+WithOrderBy1 [45] => temporal values: date and time values and functions are not supported
+WithOrderBy2 [11] => temporal values: date and time values and functions are not supported
+WithOrderBy2 [12] => temporal values: date and time values and functions are not supported
+WithOrderBy2 [13] => temporal values: date and time values and functions are not supported
+WithOrderBy2 [14] => temporal values: date and time values and functions are not supported
+WithOrderBy2 [15] => temporal values: date and time values and functions are not supported
+WithOrderBy2 [16] => temporal values: date and time values and functions are not supported
+WithOrderBy2 [17] => temporal values: date and time values and functions are not supported
+WithOrderBy2 [18] => temporal values: date and time values and functions are not supported
+WithOrderBy2 [19] => temporal values: date and time values and functions are not supported
+WithOrderBy2 [20] => temporal values: date and time values and functions are not supported
+WithOrderBy4 [13] => grouping: ORDER BY after aggregation may aggregate the rows of each group (documented rule of RETURN)
+WithOrderBy4 [14] => grouping: ORDER BY after aggregation may aggregate the rows of each group (documented rule of RETURN)

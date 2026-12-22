@@ -71,6 +71,7 @@ from chronograph._errors import (
     SnapshotFormatError,
     SourceMissingError,
 )
+from chronograph._execute import ExecuteResult, UpdateCounters, execute
 from chronograph._interop import from_edges, from_networkx, load, save, to_networkx
 from chronograph._native import (
     SNAPSHOT_FORMAT_VERSION,
@@ -146,6 +147,7 @@ __all__ = [
     "DuplicateNodeError",
     "EdgeExistsError",
     "EdgeNotFoundError",
+    "ExecuteResult",
     "Graph",
     "GraphKindError",
     "IndexMismatchError",
@@ -188,6 +190,7 @@ __all__ = [
     "StrongComponents",
     "Transaction",
     "Triangles",
+    "UpdateCounters",
     "__version__",
     "algorithms",
     "amend",
@@ -204,6 +207,7 @@ __all__ = [
     "diff_since_common_ancestor",
     "dominator_tree",
     "dominators",
+    "execute",
     "from_edges",
     "from_networkx",
     "generators",

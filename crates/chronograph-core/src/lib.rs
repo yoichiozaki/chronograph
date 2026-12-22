@@ -117,7 +117,7 @@ pub use incremental::{LocalIndex, LocalStats, PageRankIndex, PageRankStats};
 pub use merge::{Conflict, merge, merge_at};
 pub use msf::{SpanningForest, SpanningForestStats, spanning_forest};
 pub use multi::{ParallelEdge, ParallelState};
-pub use query::{QueryResult, query};
+pub use query::{ExecuteResult, QueryResult, UpdateCounters, execute, query};
 pub use rational::Rational;
 pub use remote::{RemoteRepository, RepositoryServer};
 pub use repo::{CommitId, CommitInfo, Remote, Repository};

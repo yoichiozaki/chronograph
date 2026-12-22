@@ -1,12 +1,17 @@
-//! A read-only graph query language: a subset of [openCypher](https://opencypher.org/)
-//! (the language of Neo4j and the basis of ISO GQL) evaluated on one [`Snapshot`].
+//! A graph query language: a subset of [openCypher](https://opencypher.org/) (the language of
+//! Neo4j and the basis of ISO GQL). [`query`] reads one [`Snapshot`]; [`execute`] runs a
+//! statement that may also change a [`Graph`] workspace.
 //!
 //! ```text
 //! MATCH (a:City {country: 'JP'})-[r:ROAD]->(b)    patterns: nodes, relationships, directions
 //! MATCH (b)-[*1..3]-(c)                           more MATCH clauses join on shared variables
+//! OPTIONAL MATCH (c)-[:PORT]->(p)                 null when nothing matches
 //! WHERE weight(r) < $limit AND b.name STARTS WITH 'O'
-//! RETURN a.name AS from, count(*) AS roads, collect(DISTINCT b) AS to
-//! ORDER BY roads DESC, from SKIP 0 LIMIT 10
+//! WITH a, count(*) AS roads, collect(DISTINCT b) AS to   project, aggregate and filter
+//! WHERE roads > 1
+//! UNWIND to AS city                               one row per list element
+//! RETURN a.name AS from, roads, city ORDER BY roads DESC, from SKIP 0 LIMIT 10
+//! UNION RETURN 'none', 0, null                    the rows of several queries
 //! ```
 //!
 //! * **Patterns.** `(v)` matches a node, `(v:Label {key: expr})` one with every label and
@@ -22,22 +27,30 @@
 //!   `weight(e)` is the edge weight and `id(n)` the node ID. Query integers are `i64`, so
 //!   `weight(e)` is an error for a weight above `2^63 - 1` ([`Snapshot::weight`] reads it). In a
 //!   multigraph a relationship is a projected edge, whose properties are its parallel edges.
+//! * **Clauses.** `MATCH` and `OPTIONAL MATCH` (which keeps a row whose pattern has no match,
+//!   with its new variables null), each with `WHERE`; `UNWIND list AS x`; `WITH` (a projection
+//!   like `RETURN`, after which only its items are in scope, with `ORDER BY`, `SKIP`, `LIMIT` and
+//!   then `WHERE`); `RETURN`; and `UNION` or `UNION ALL` between queries with the same columns.
 //! * **Expressions.** Literals (integers, floats, strings, `true`, `false`, `null`, lists, maps),
-//!   `$parameters`, `x.key`, `x[i]`, arithmetic (`+ - * / %`, `+` also concatenates strings and
-//!   lists), comparisons (`= <> < <= > >=`, chains like `1 < x < 5`), `IN`, `STARTS WITH`,
-//!   `ENDS WITH`, `CONTAINS`, `IS [NOT] NULL` (binding tighter than comparisons:
-//!   `x IN list IS NULL` is `(x IN list) IS NULL`), and `AND`, `OR`, `XOR`, `NOT` with
-//!   three-valued logic: comparisons involving `null` are `null`, and `WHERE` keeps only rows
-//!   where the condition is `true`. Numbers compare by their exact values (`1 = 1.0`, even beyond
-//!   `2^53`).
+//!   `$parameters`, `x.key`, `x[i]`, `x[from..to]`, arithmetic (`+ - * / %`, `+` also
+//!   concatenates strings and lists), comparisons (`= <> < <= > >=`, chains like `1 < x < 5`),
+//!   `IN`, `STARTS WITH`, `ENDS WITH`, `CONTAINS`, `IS [NOT] NULL` (binding tighter than
+//!   comparisons: `x IN list IS NULL` is `(x IN list) IS NULL`), label tests `n:Label`, and
+//!   `AND`, `OR`, `XOR`, `NOT` with three-valued logic: comparisons involving `null` are `null`,
+//!   and `WHERE` keeps only rows where the condition is `true`. Numbers compare by their exact
+//!   values (`1 = 1.0`, even beyond `2^53`). `CASE` (simple and searched), list comprehensions
+//!   `[x IN list WHERE p | e]`, the quantifiers `all`, `any`, `none` and `single`, and pattern
+//!   predicates, true when the pattern (or query) has a result for the row: `(a)-->(b)` in
+//!   `WHERE` and `exists((a)-->(b))` anywhere (both over bound variables only), and
+//!   `EXISTS { MATCH ... }` subqueries.
 //! * **Functions.** `id`, `weight`, `startNode`, `endNode`, `type`, `labels`, `properties`, `keys`,
 //!   `degree`, `in_degree`, `out_degree`, `size`, `length`, `head`, `last`, `tail`, `reverse`,
 //!   `range`, `coalesce`, `abs`, `sign`, `ceil`, `floor`, `round`, `sqrt`, `exp`, `log`,
 //!   `toInteger`, `toFloat`, `toString`, `toLower`, `toUpper`, `trim` (names are
 //!   case-insensitive), and the aggregates `count(*)`, `count`, `sum`, `avg`, `min`, `max` and
-//!   `collect`, optionally with `DISTINCT`. Items of `RETURN` without aggregates group the rows,
-//!   and outside its aggregates an item that aggregates may read only these grouping keys.
-//!   Functions return `null` for a `null` argument (except the aggregates, `coalesce` and
+//!   `collect`, optionally with `DISTINCT`. Items of `RETURN` and `WITH` without aggregates group
+//!   the rows, and outside its aggregates an item that aggregates may read only these grouping
+//!   keys. Functions return `null` for a `null` argument (except the aggregates, `coalesce` and
 //!   `range`); `toInteger` and `toFloat` return `null` for a value they cannot convert, while
 //!   the other functions reject arguments of a type they do not take, and `range` returns at
 //!   most 10,000,000 values.
@@ -45,22 +58,76 @@
 //!   distinct); `RETURN *` returns every variable. Nodes are returned as their IDs, edges as
 //!   `[u, v]` lists (`u` the tail; the smaller ID first if undirected), variable-length
 //!   relationships as lists of edges. Without `ORDER BY` the order is deterministic: nodes and
-//!   neighbors in ID order, groups in order of first appearance. `ORDER BY` sorts maps, lists,
-//!   strings, booleans, numbers, then `null`; after aggregation or `DISTINCT` it reads only the
-//!   returned columns (by name, or as expressions equal to `RETURN` items) and aggregates.
-//!   `SKIP` and `LIMIT` are evaluated before matching; without `ORDER BY`, `DISTINCT` or
-//!   aggregates the search stops once the page is complete, and only the rows of the page are
-//!   kept and evaluated by `RETURN`.
+//!   neighbors in ID order, groups in order of first appearance, the parts of a `UNION` in
+//!   order. `ORDER BY` sorts maps, lists, strings, booleans, numbers, then `null`; after
+//!   aggregation or `DISTINCT` it reads only the projected columns (by name, or as expressions
+//!   equal to items) and aggregates. `SKIP` and `LIMIT` are evaluated before matching; without
+//!   `ORDER BY`, `DISTINCT` or aggregates the search stops once the page is complete, and only
+//!   the rows of the page are kept and evaluated by `RETURN` (or `WITH`).
 //!
-//! Queries are read-only: `CREATE`, `SET`, `DELETE`, `MERGE`, `WITH`, `UNWIND` and
-//! `OPTIONAL MATCH` are rejected with a syntax error. Syntax errors are
+//! [`query`] is read-only: `CREATE`, `MERGE`, `SET`, `REMOVE`, `DELETE` and `FOREACH` are syntax
+//! errors that point to [`execute`]. Syntax errors are
 //! [`Error::QuerySyntax`](crate::Error::QuerySyntax) with the byte offset of the problem; errors
 //! while running (an unknown variable or function, a missing parameter, two columns with the
 //! same name, a type error, an integer overflow) are `InvalidArgument`.
 //!
+//! # Changing a workspace
+//!
+//! [`execute`] runs a statement on a [`Graph`] workspace and returns its rows with
+//! [`UpdateCounters`]. Its clauses that change the graph follow the revised semantics of
+//! Green et al. (*Updating Graph Databases with Cypher*, PVLDB 12(12), 2019): each clause reads
+//! the graph that the clauses before it left, and
+//!
+//! * `CREATE` creates its pattern for each row in turn: the new nodes first, in pattern order,
+//!   then the relationships. A relationship needs exactly one type and a direction.
+//! * `MERGE pattern [ON CREATE SET ...] [ON MATCH SET ...]` works row by row, in the order of
+//!   the rows: a row binds every match of the pattern in the graph as the earlier rows left it,
+//!   and creates the pattern (like `CREATE`) where there is none. `ON MATCH SET` applies to the
+//!   matches of a row, `ON CREATE SET` to what the row created, each atomically. A property that
+//!   is null where `MERGE` creates is an error.
+//! * `SET` (`x.key = v`, `x = map`, `x += map`, `n:Label`) is atomic: every item is evaluated
+//!   for every row on the graph before the clause, then all changes apply at once, so
+//!   `SET a.x = b.x, b.x = a.x` swaps. Two different values for the same property are an error
+//!   (assigning one value twice is not). Setting a property to null removes it; `x = map` also
+//!   removes the properties the map does not name.
+//! * `REMOVE` (`x.key`, `n:Label`) applies its removals at once.
+//! * `DELETE` deletes the nodes and relationships it names at once; a node that keeps a
+//!   relationship the clause does not delete is an error, unless the clause is `DETACH DELETE`,
+//!   which deletes the node's relationships too. Afterwards every reference to a deleted element
+//!   in the rows (in lists and maps too) is null. Null targets are ignored.
+//! * `FOREACH (x IN list | clauses)` runs its clauses (which change the graph) once per element
+//!   of each row's list, in order.
+//!
+//! The model maps as for reading, with these rules for writes:
+//!
+//! * **Node IDs.** A created node gets the decimal string of a counter that starts at the
+//!   number of nodes of the workspace when the statement starts and skips the IDs of the nodes
+//!   it had then and of the nodes the statement created (an ID is never reused within a
+//!   statement). `RETURN id(n)` reports it.
+//! * **Labels** that a statement adds go to the `labels` list attribute (created when missing;
+//!   an error if it is not a list); removing a label also clears a `label` attribute equal to
+//!   it. **Types** are the `type` attribute of a created relationship.
+//! * **Weights.** The property `weight` of a relationship pattern in `CREATE` and `MERGE`, and of
+//!   a relationship in `SET`, is the edge weight, a nonnegative integer (default 1); it is not
+//!   stored as an attribute and cannot be removed. Weights above `2^63 - 1` need the typed
+//!   workspace API.
+//! * **Edges.** A simple graph holds one edge per pair, so creating an existing edge is
+//!   `EdgeExists`. In a multigraph `CREATE` adds a parallel edge with the key
+//!   [`Graph::add_parallel_edge`] would pick; its relationships are projected edges, so `SET` and
+//!   `REMOVE` on relationships and `MERGE` of relationships raise `RequiresSimpleGraph`, and
+//!   `DELETE` of a relationship deletes every parallel edge between the pair.
+//! * **Values.** Properties take attribute values (no nodes or relationships, nested at most
+//!   [`crate::MAX_VALUE_DEPTH`] levels); nulls are not stored.
+//!
+//! A statement is **atomic** and **deterministic**: it runs on a working copy of the
+//! workspace (the workspace's state is shared, not copied) and its changes are applied, in one
+//! transaction, only after it succeeded, so an error leaves the workspace and its pending
+//! changes untouched and interns no node ID. Rows are processed in their deterministic order,
+//! so the same statement on the same graph gives the same rows, IDs and changes.
+//!
 //! ```
 //! use std::collections::BTreeMap;
-//! use chronograph_core::{Graph, Value, query};
+//! use chronograph_core::{Graph, Value, execute, query};
 //!
 //! let mut g = Graph::directed();
 //! g.add_nodes(["Tokyo", "Nagoya", "Osaka"])?;
@@ -73,17 +140,49 @@
 //!     vec![Value::from("Nagoya"), Value::from("Osaka")],
 //!     vec![Value::from("Tokyo"), Value::from("Nagoya")],
 //! ]);
+//!
+//! let mut w = s.branch();
+//! let done = execute(
+//!     &mut w,
+//!     "MATCH (a) WHERE id(a) = 'Osaka' CREATE (a)-[:FERRY {weight: 7}]->(p:Port {name: 'Kobe'}) RETURN id(p)",
+//!     &BTreeMap::new(),
+//! )?;
+//! assert_eq!(done.rows, [vec![Value::from("3")]]);
+//! assert_eq!((done.counters.nodes_created, done.counters.edges_created), (1, 1));
+//! assert_eq!(w.weight("Osaka", "3")?, 7);
 //! # Ok::<(), chronograph_core::Error>(())
 //! ```
+//!
+//! # Structure
+//!
+//! A statement is parsed (`syntax`) into clauses and expressions, then planned (`exec`): every
+//! clause becomes an operator over rows of variable slots, the variables of each segment
+//! between two projections get their slots, and every variable, parameter and call is checked
+//! before anything runs. The pattern matcher (`matcher`) binds one clause's patterns in a row by
+//! a depth-first search that starts from the nodes it is given (or every node) and the edges
+//! next to bound nodes, and hands each complete binding to a continuation; reading operators
+//! stream rows through these continuations, so a `LIMIT` stops the search, while projections
+//! that need every row (`ORDER BY`, `DISTINCT`, aggregates) and the clauses that change the
+//! graph (`update`) collect all rows first. Expressions (`eval`) and the matcher read the graph
+//! only through a small trait (`view`), implemented by a snapshot's dense adjacency and by the
+//! working copy of [`execute`] (`store`), which keeps the created, deleted and changed elements
+//! beside the dense view of the workspace and applies them at the end.
 
+mod analysis;
+mod eval;
 mod exec;
+mod matcher;
+mod store;
 mod syntax;
+mod update;
+mod value;
+mod view;
 
 use std::collections::BTreeMap;
 
 use crate::attrs::Value;
-use crate::error::Result;
-use crate::graph::Snapshot;
+use crate::error::{Error, Result};
+use crate::graph::{Graph, Snapshot};
 
 /// The result of [`query`]: column names and rows of values (nodes as IDs, edges as `[u, v]`
 /// lists, `Value::Null` for null).
@@ -95,14 +194,87 @@ pub struct QueryResult {
     pub rows: Vec<Vec<Value>>,
 }
 
+/// What a statement run by [`execute`] did. Elements count once each; a property or label
+/// counts when the clause changed it (writing a property's current value, or adding a label
+/// a node has, does not count).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UpdateCounters {
+    /// Nodes created by `CREATE` and `MERGE`.
+    pub nodes_created: u64,
+    /// Nodes deleted by `DELETE` and `DETACH DELETE`.
+    pub nodes_deleted: u64,
+    /// Relationships created (parallel edges in a multigraph).
+    pub edges_created: u64,
+    /// Relationships deleted, those `DETACH DELETE` removes included (parallel edges in a
+    /// multigraph).
+    pub edges_deleted: u64,
+    /// Properties written by `CREATE`, `MERGE` and `SET` (a relationship's weight included)
+    /// and removed by `SET` and `REMOVE`.
+    pub properties_set: u64,
+    /// Labels added to nodes by `CREATE`, `MERGE` and `SET`.
+    pub labels_added: u64,
+    /// Labels removed from nodes by `REMOVE`.
+    pub labels_removed: u64,
+}
+
+/// The result of [`execute`]: the rows of its `RETURN` (none without one) and what it changed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecuteResult {
+    /// Column names, from the `AS` aliases or the item texts (empty without `RETURN`).
+    pub columns: Vec<String>,
+    /// One vector of values per row, in column order.
+    pub rows: Vec<Vec<Value>>,
+    /// What the statement changed.
+    pub counters: UpdateCounters,
+}
+
 /// Runs a query (see the [module documentation](self)) on `snapshot` with `params` for
-/// `$name` references. `QuerySyntax` for malformed text; `InvalidArgument` for errors while
-/// running. Reads only `snapshot`, so the same query on another version is time travel.
+/// `$name` references. `QuerySyntax` for malformed text, and for clauses that change the graph
+/// (run those with [`execute`]); `InvalidArgument` for errors while running. Reads only
+/// `snapshot`, so the same query on another version is time travel.
 pub fn query(
     snapshot: &Snapshot,
     text: &str,
     params: &BTreeMap<String, Value>,
 ) -> Result<QueryResult> {
-    let parsed = syntax::parse(text)?;
+    let parsed = syntax::parse(text, true)?;
     exec::run(snapshot, &parsed, params)
+}
+
+/// Runs a statement (see [Changing a workspace](self#changing-a-workspace)) on the workspace
+/// `graph` with `params` for `$name` references and returns its rows and counters. The
+/// changes join the workspace's pending changes (commit them with [`Graph::commit`]); on any
+/// error the workspace is unchanged. Errors: `QuerySyntax` for malformed text;
+/// `InvalidArgument` for errors while running (including conflicting `SET`s and deleting a node
+/// that keeps relationships); `EdgeExists` for creating an edge a simple graph has;
+/// `RequiresSimpleGraph` for relationship updates on a multigraph; `CapacityExceeded`.
+pub fn execute(
+    graph: &mut Graph,
+    text: &str,
+    params: &BTreeMap<String, Value>,
+) -> Result<ExecuteResult> {
+    let parsed = syntax::parse(text, false)?;
+    let mut program = exec::plan(&parsed, params)?;
+    if graph.is_multigraph() && program.parts.iter().any(update::merges_relationships) {
+        return Err(Error::RequiresSimpleGraph);
+    }
+    let mut store = store::Store::new(graph);
+    let results = update::run(&mut store, &program, params)?;
+    let rows = {
+        let cx = eval::Cx {
+            view: &store,
+            params,
+            program: Some(&program),
+        };
+        exec::combine(&program, results)
+            .iter()
+            .map(|values| values.iter().map(|v| cx.to_value(v)).collect())
+            .collect()
+    };
+    store.apply(graph)?;
+    Ok(ExecuteResult {
+        columns: std::mem::take(&mut program.columns),
+        rows,
+        counters: store.counters,
+    })
 }

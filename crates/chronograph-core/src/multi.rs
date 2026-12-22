@@ -113,7 +113,7 @@ fn weight_of(value: &Value) -> u64 {
 
 /// The key `add_parallel_edge` picks: the number of parallel edges of the pair, increased until
 /// it is unused (as NetworkX does), in decimal.
-fn fresh_key(records: &Attrs) -> Arc<str> {
+pub(crate) fn fresh_key(records: &Attrs) -> Arc<str> {
     let mut n = records.len() as u64;
     loop {
         let key = n.to_string();

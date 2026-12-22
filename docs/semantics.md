@@ -34,6 +34,9 @@ Rust equivalents. The error table at the end maps every core error to its Python
   `add_edge(u, v, weight=1)`, `remove_edge`, `set_weight`. Atomic batches: `add_nodes(ids)`,
   `add_edges(triples)`, `remove_nodes(ids)`, `remove_edges(pairs)`, `set_weights(triples)` and
   `apply_diff(diff)` (see [changes and merges](#changes-and-merges)). All return `None`.
+- Statements: `execute(graph, text, params)` applies a statement of the
+  [query language](query.md#changing-a-workspace) (`CREATE`, `MERGE`, `SET`, `REMOVE`,
+  `DELETE`) as one atomic, deterministic edit and returns its rows and counters.
 - **Atomicity.** Every failing call leaves the workspace and its pending change set exactly as
   before. Batches are validated completely before anything is applied: every element must be
   valid and appear once (for undirected graphs, once in either orientation), and the error
@@ -868,7 +871,7 @@ function of `local_index`, the `edit` function of `Repository.update`) propagate
 | Directed cycle in `topological_sort` | `NotAcyclic { cycle }` | `NotAcyclicError` (`ValueError`; `.cycle`) |
 | Cycle of negative cost under real-valued costs | `NegativeCycle(cycle)` | `NegativeCycleError` (`ValueError`; `.cycle`) |
 | Invalid serialized data, corrupted repository object or ref | `InvalidFormat` | `SnapshotFormatError` (`ValueError`) |
-| Malformed [query](query.md) text | `QuerySyntax { message, position }` | `QuerySyntaxError` (`ValueError`; `.position`) |
+| Malformed [query](query.md) text, or a clause that changes the graph in `query` (rather than `execute`) | `QuerySyntax { message, position }` | `QuerySyntaxError` (`ValueError`; `.position`) |
 | Malformed, unsafe or unstratifiable [Datalog](datalog.md) program | `QuerySyntax { message, position }` | `QuerySyntaxError` (`ValueError`; `.position`) |
 | Datalog evaluation above `max_facts` or `max_work` | `LimitExceeded(message)` | `LimitExceededError` (`OverflowError`) |
 | Conflicting change set or merge | `MergeConflict(conflicts)` | `MergeConflictError` (`ValueError`; `.conflicts`) |
