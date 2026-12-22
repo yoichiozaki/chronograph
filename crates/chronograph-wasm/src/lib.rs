@@ -32,6 +32,7 @@ mod datalog;
 mod exact;
 mod json;
 mod library;
+mod ontology;
 mod rdf;
 
 use std::cell::RefCell;

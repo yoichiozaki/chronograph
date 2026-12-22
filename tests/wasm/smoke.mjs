@@ -293,6 +293,41 @@ check("Datalog indexes follow versions and explain their facts", () => {
   cg.release([next.snapshot], [index.index, moved.index]);
 });
 
+check("ontology reasoners follow versions; alignments are evaluated, repaired and integrated", () => {
+  const ex = (name) => `http://ex/${name}`;
+  const type = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+  const doc = "PREFIX : <http://ex/>\nPREFIX owl: <http://www.w3.org/2002/07/owl#>\n" +
+    "PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>\n" +
+    ":Cat rdfs:subClassOf :Animal ; owl:disjointWith :Dog .\n:CatDog rdfs:subClassOf :Cat, :Dog .\n:tom a :Cat .\n";
+  const root = cg.call("rdf_parse", { data: doc, format: "turtle" });
+  const index = cg.call("index", { snapshot: root.snapshot, kind: "reasoner", policy: "dynamic" });
+  assert.deepEqual([index.kind, index.profile, index.unsatisfiable], ["reasoner", "owl-rl", 1]);
+  assert.deepEqual(cg.call("index_read", { index: index.index, query: "unsatisfiable" }).classes, [ex("CatDog")]);
+  const steps = cg.call("explain", { index: index.index, triple: [ex("tom"), type, ex("Animal")] });
+  assert.deepEqual([steps[0].rule, steps[0].kind], ["cax-sco", "inferred"]);
+  const next = cg.call("rdf_commit", { parent: root.snapshot, data: `${doc}:kitty a :Cat .\n`, format: "turtle" });
+  const moved = cg.call("index_at", { index: index.index, snapshot: next.snapshot });
+  assert.equal(moved.mode, "incremental");
+  assert.equal(cg.call("index_read", { index: moved.index, query: "contains", triple: [ex("kitty"), type, ex("Animal")] }).contains, true);
+  const materialized = cg.call("ontology_materialize", { index: moved.index });
+  const closed = cg.call("index", { snapshot: materialized.snapshot, kind: "reasoner" });
+  assert.deepEqual([closed.triples, closed.inferred], [moved.triples, 0]);
+  assert.throws(() => cg.call("index", { snapshot: root.snapshot, kind: "reasoner", profile: "owl-dl" }), (e) => e.name === "RequestError");
+
+  const pair = cg.call("ontology_generate", { seed: 3, classes: 30, label_noise: 0.2 });
+  const a = cg.call("rdf_parse", { data: pair.a, format: "turtle" });
+  const b = cg.call("rdf_parse", { data: pair.b, format: "turtle" });
+  const found = cg.call("ontology_align", { a: a.snapshot, b: b.snapshot });
+  const scores = cg.call("ontology_evaluate", { found, reference: pair.reference });
+  assert.ok(scores.f1 >= 0.8, JSON.stringify(scores));
+  const repaired = cg.call("ontology_repair", { a: a.snapshot, b: b.snapshot, alignment: found });
+  assert.equal(repaired.unsatisfiable.length, 0);
+  const merged = cg.call("ontology_integrate", { a: a.snapshot, b: b.snapshot, alignment: found });
+  assert.deepEqual([merged.report.correspondences, merged.report.removed], [found.length, repaired.removed.length]);
+  assert.ok(merged.taxonomy.nodes.length > 0 && merged.edges > a.edges);
+  cg.release([root.snapshot, next.snapshot, materialized.snapshot, a.snapshot, b.snapshot, merged.snapshot], [index.index, moved.index, closed.index]);
+});
+
 check("layouts and operators", () => {
   const layout = new Map(cg.run(base.snapshot, "spring_layout", { seed: 1 }));
   assert.equal(layout.size, 6);
