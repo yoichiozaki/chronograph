@@ -5,7 +5,7 @@ and writes the report the Resilience Lab page displays, with its provenance. Usa
     python scripts/resilience_data.py [OUT] [--events N] [--seed S]
 
 The default output is ``build/site/demo/resilience/data.json``; the defaults of the lab are used
-for every parameter not given (the full run takes about a minute).
+for every parameter not given (the full run takes about a minute and a half).
 """
 
 from __future__ import annotations

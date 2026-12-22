@@ -1,8 +1,10 @@
-"""The lab's pipeline: history, risk assessment, investment planning, and the report for the UI.
+"""The lab's pipeline: history, risk assessment, investment planning, product families, and the
+report for the UI.
 
-Every figure in the report comes from Chronograph indexes on real snapshots. The report is
-deterministic for given parameters except for the timings (``meta.seconds``, ``meta.stages`` and
-the ``*_us_*``/``*_seconds_*`` figures of ``engine``).
+Every figure in the report comes from Chronograph indexes and algorithms on real snapshots. The
+report is deterministic for given parameters except for the timings (``meta.seconds``,
+``meta.stages``, the ``*_us_*``/``*_seconds_*`` figures of ``engine`` and the ``seconds_*``
+figures of ``families.solver``).
 """
 
 from __future__ import annotations
@@ -13,6 +15,7 @@ import time
 from collections import Counter, defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
+from fractions import Fraction
 from typing import Any
 
 import chronograph as cg
@@ -20,6 +23,8 @@ import chronograph as cg
 from . import sampling
 from .cuts import CutFinder
 from .engine import PARTS, Analyzer, Kpi, Outcome, Telemetry
+from .families import FamilyFlow, FamilyModel
+from .families import lanes as family_lanes
 from .geography import OKINAWA_INSET, PREFECTURES
 from .hazards import MAGNITUDE_RATE, Event, Footprint, Hazards
 from .network import SINK, SRC, Counters, LinkKey, Version, arcs, generate, hub, key, merge, prefecture
@@ -100,13 +105,18 @@ POSITIVE = ("events", "quarter_events", "plan_events", "check_every")
 NON_NEGATIVE = ("plan_floor", "exact_limit")
 
 
-def _percentile(values: list[int], q: float) -> float:
+def _percentile(values: Sequence[float], q: float) -> float:
     ordered = sorted(values)
     if not ordered:
         return 0.0
     pos = (len(ordered) - 1) * q
     lo, hi = math.floor(pos), math.ceil(pos)
     return ordered[lo] + (ordered[hi] - ordered[lo]) * (pos - lo)
+
+
+def _num(x: float | Fraction) -> float:
+    """An exact (or float) quantity for the report: an int when whole, else three decimals."""
+    return int(x) if x == int(x) else round(float(x), 3)
 
 
 def summarize(outcomes: list[Outcome], demand: int) -> dict[str, Any]:
@@ -367,6 +377,9 @@ class Lab:
         t = time.perf_counter()
         details = self._event_details(now, events, main, lane_index, starts)
         self._stage("event details", t)
+        t = time.perf_counter()
+        families = self._families(now, final_analyzer, events, main, final, lane_index, details)
+        self._stage("product families (multicommodity flows)", t)
 
         main_risk = summarize(main, now.kpi.demand)
         lost_before = [main_base.lost(i) for i in range(len(events))]
@@ -449,6 +462,7 @@ class Lab:
                 "lost_before": round(statistics.fmean(lost_before), 1),
                 "lost_after": round(statistics.fmean(lost_after), 1),
             },
+            "families": families,
             "engine": self._engine([main_planner.stats, planner.stats, checker.stats]),
         }
 
@@ -780,6 +794,114 @@ class Lab:
             )
         return rows
 
+    def _picks(self, events: list[Event], outcomes: list[Outcome]) -> list[int]:
+        """The reference events: the worst ones and the worst of each kind."""
+        ranked = sorted(range(len(events)), key=lambda i: (-outcomes[i].kpi.unserved, i))
+        picks = ranked[: self.p.top_events]
+        for kind in HAZARD_KINDS:
+            worst = next((i for i in ranked if events[i].kind == kind), None)
+            if worst is not None and worst not in picks:
+                picks.append(worst)
+        return picks
+
+    def _families(
+        self,
+        now: Analyzer,
+        after: Analyzer,
+        events: list[Event],
+        main: list[Outcome],
+        final: list[Outcome],
+        lane_index: dict[LinkKey, int],
+        details: dict[str, dict[str, Any]],
+    ) -> dict[str, Any]:
+        """The reference events and the intact network, without and with the portfolio, under the
+        product-family model (:mod:`.families`) next to the single-commodity figures."""
+        if after.demand != now.demand:
+            raise AssertionError("the portfolio changed the demand; the families would not compare")
+        model = FamilyModel(now.demand)
+        total = model.total
+        family_demand = model.family_demand()
+        solves: list[FamilyFlow] = []
+        priced_count: Counter[int] = Counter()
+        priced_local = 0
+
+        def run(version: Version) -> FamilyFlow:
+            result = model.evaluate(version, self.counters)
+            solves.append(result)
+            return result
+
+        def short(result: FamilyFlow) -> dict[str, float]:
+            return {k: _num(family_demand[k] - v) for k, v in result.per_family.items()}
+
+        intact, intact_after = run(now.version), run(after.version)
+        rows = []
+        for i in self._picks(events, main):
+            e = events[i]
+            before = run(Hazards.apply(e, now.version, self.counters))
+            later = run(Hazards.apply(e, after.version, self.counters))
+            single, single_after = main[i].kpi.unserved, final[i].kpi.unserved
+            multi, multi_after = total - before.delivered, total - later.delivered
+            # Merging the families gives a single-commodity flow, so the families never serve more.
+            if multi < single or multi_after < single_after:
+                raise AssertionError(f"event {e.id}: the families delivered more than one commodity")
+            priced = family_lanes(before.priced)
+            indexed = sorted(lane_index[k] for k in priced if k in lane_index)
+            priced_local += len(priced) - len(indexed)
+            priced_count.update(indexed)
+            rows.append(
+                {
+                    "id": e.id,
+                    "single": single,
+                    "multi": _num(multi),
+                    "families": short(before),
+                    "single_after": single_after,
+                    "multi_after": _num(multi_after),
+                    "families_after": short(later),
+                    "priced": indexed,
+                    "bottlenecks": details[str(e.id)]["bottlenecks"],
+                }
+            )
+        gaps = [r["multi"] - r["single"] for r in rows]
+        gaps_after = [r["multi_after"] - r["single_after"] for r in rows]
+        seconds = sorted(s.seconds for s in solves)
+        return {
+            **model.describe(now.version),
+            "total_demand": total,
+            "intact": {
+                "multi": _num(total - intact.delivered),
+                "families": short(intact),
+                "multi_after": _num(total - intact_after.delivered),
+                "families_after": short(intact_after),
+            },
+            "events": rows,
+            "summary": {
+                "events": len(rows),
+                "mean_single": _num(statistics.fmean(r["single"] for r in rows)) if rows else 0.0,
+                "mean_multi": _num(statistics.fmean(r["multi"] for r in rows)) if rows else 0.0,
+                "mean_single_after": _num(statistics.fmean(r["single_after"] for r in rows)) if rows else 0.0,
+                "mean_multi_after": _num(statistics.fmean(r["multi_after"] for r in rows)) if rows else 0.0,
+                "worse": sum(1 for g in gaps if g > 0),
+                "worse_after": sum(1 for g in gaps_after if g > 0),
+                "max_gap": _num(max(gaps, default=0.0)),
+                "max_gap_after": _num(max(gaps_after, default=0.0)),
+            },
+            "lanes": [[lane, count] for lane, count in sorted(priced_count.items(), key=lambda x: (-x[1], x[0]))],
+            "priced_local": priced_local,
+            "solver": {
+                "solves": len(solves),
+                "seconds_total": round(sum(seconds), 2),
+                "seconds_median": round(_percentile(seconds, 0.5), 3) if seconds else 0.0,
+                "seconds_max": round(seconds[-1], 3) if seconds else 0.0,
+                "commodities": len(model.commodities(now.version.cap)),
+                "columns_median": int(_percentile(sorted(s.stats["columns"] for s in solves), 0.5)),
+                "rows_median": int(_percentile(sorted(s.stats["rows"] for s in solves), 0.5)),
+                "rounds_median": int(_percentile(sorted(s.stats["rounds"] for s in solves), 0.5)),
+                "float_pivots": sum(s.stats["float_pivots"] for s in solves),
+                "exact_pivots": sum(s.stats["exact_pivots"] for s in solves),
+                "float_basis_exact": sum(1 for s in solves if s.stats["exact_pivots"] == 0),
+            },
+        }
+
     def _event_details(
         self,
         now: Analyzer,
@@ -790,12 +912,7 @@ class Lab:
     ) -> dict[str, dict[str, Any]]:
         """The worst events (and the worst of each kind) replayed with their index statistics, the
         extreme minimum cuts and their recovery."""
-        ranked = sorted(range(len(events)), key=lambda i: (-outcomes[i].kpi.unserved, i))
-        picks = ranked[: self.p.top_events]
-        for kind in HAZARD_KINDS:
-            worst = next((i for i in ranked if events[i].kind == kind), None)
-            if worst is not None and worst not in picks:
-                picks.append(worst)
+        picks = self._picks(events, outcomes)
         finder = self.finder or CutFinder(now.version, self.counters)
         out: dict[str, dict[str, Any]] = {}
         for i in picks:

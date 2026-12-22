@@ -23,11 +23,13 @@ import sys
 import tempfile
 import unittest
 from collections import Counter
+from fractions import Fraction
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from unittest import mock
 
 import chronograph as cg
+from chronograph import algorithms as alg
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "examples"))
@@ -35,6 +37,7 @@ sys.path.insert(0, str(ROOT / "examples"))
 from resilience_lab import (  # noqa: E402
     cuts,
     engine,
+    families,
     geography,
     hazards,
     lab,
@@ -68,6 +71,7 @@ def comparable(report: dict[str, Any]) -> Any:
         if not k.endswith(("_us_median", "_us_p95", "_seconds_total"))
         and k not in ("paired_speedup", "parts_us_median")
     }
+    out["families"]["solver"] = {k: v for k, v in out["families"]["solver"].items() if not k.startswith("seconds")}
     return walk(out)
 
 
@@ -256,6 +260,51 @@ class ResilienceLab(unittest.TestCase):
         self.assertLessEqual(crit["unique"], crit["shortfall_events"])
         self.assertLessEqual(crit["binding_events"], crit["shortfall_events"])
         json.dumps(r, allow_nan=False)
+
+    def test_family_report_is_consistent(self) -> None:
+        r = self.report
+        fam = r["families"]
+        total = fam["total_demand"]
+        self.assertEqual(total, r["network"]["demand"])
+        self.assertEqual([f["id"] for f in fam["families"]], [f.id for f in families.FAMILIES])
+        self.assertEqual(sum(f["demand"] for f in fam["families"]), total)
+        self.assertAlmostEqual(sum(f["share"] for f in fam["families"]), 1.0)
+        # Every family keeps headroom, and the intact network serves all of them (the families
+        # were chosen so), before and after the portfolio.
+        self.assertTrue(all(f["production"] > f["demand"] for f in fam["families"]))
+        self.assertEqual((fam["intact"]["multi"], fam["intact"]["multi_after"]), (0, 0))
+        # The reference events are the ones detailed, and their single-commodity figures are the
+        # main assessment's.
+        by_id = {row["id"]: row for row in self.rows()}
+        rows = fam["events"]
+        self.assertEqual([str(row["id"]) for row in rows], list(r["events"]["details"]))
+        for row in rows:
+            event = by_id[row["id"]]
+            self.assertEqual((row["single"], row["single_after"]), (event["unserved"], event["unserved_after"]))
+            # Merging the families gives a single-commodity flow, and the portfolio only adds.
+            self.assertGreaterEqual(row["multi"], row["single"])
+            self.assertGreaterEqual(row["multi_after"], row["single_after"])
+            self.assertLessEqual(row["multi_after"], row["multi"])
+            self.assertAlmostEqual(sum(row["families"].values()), row["multi"], delta=0.01)
+            self.assertAlmostEqual(sum(row["families_after"].values()), row["multi_after"], delta=0.01)
+            self.assertTrue(all(0 <= i < len(r["geo"]["lanes"]) for i in row["priced"]))
+            self.assertEqual(row["priced"], sorted(set(row["priced"])))
+        summary = fam["summary"]
+        gaps = [row["multi"] - row["single"] for row in rows]
+        self.assertEqual(summary["events"], len(rows))
+        self.assertEqual(summary["worse"], sum(1 for g in gaps if g > 0))
+        self.assertAlmostEqual(summary["max_gap"], max(gaps), delta=0.01)
+        self.assertAlmostEqual(summary["mean_multi"], statistics.fmean(row["multi"] for row in rows), delta=0.01)
+        self.assertGreater(summary["worse"], 0)
+        counts = Counter(i for row in rows for i in row["priced"])
+        self.assertEqual(fam["lanes"], sorted(([i, n] for i, n in counts.items()), key=lambda x: (-x[1], x[0])))
+        solver = fam["solver"]
+        self.assertEqual(solver["solves"], 2 + 2 * len(rows))
+        share = families.shares()
+        demands = [site[5] for site in r["geo"]["sites"] if site[5] > 0]
+        self.assertEqual(solver["commodities"], sum(1 for d in demands for x in families.split(d, share).values() if x))
+        self.assertEqual(sum(f["production"] for f in fam["families"]), sum(r["geo"]["production"].values()))
+        self.assertLessEqual(solver["float_basis_exact"], solver["solves"])
 
     def test_exclusive_projects_conflict_in_merges(self) -> None:
         net, counters = network.generate(7)
@@ -833,6 +882,133 @@ class DerivedFragments(unittest.TestCase):
         self.assertGreater(split, 3)
         self.assertEqual(telemetry.checked, telemetry.derived)
         self.assertGreater(telemetry.labelled, 0)
+
+
+def family_arc_optimum(model: families.FamilyModel, snap: cg.Snapshot) -> Fraction:
+    """The demand the families can deliver on ``snap`` by the arc formulation with one flow per
+    family (no paths, no column generation), solved exactly by ``linear_program``."""
+    arcs_ = [(u, v, w) for u, v, w in snap.edges() if u != v]
+    ids = [f.id for f in families.FAMILIES]
+    flow = {(k, a): i for i, (k, a) in enumerate(itertools.product(ids, range(len(arcs_))))}
+    targets = [(k, p) for p, parts in model.demand.items() if snap.has_node(p) for k, d in parts.items() if d > 0]
+    served = {kp: len(flow) + i for i, kp in enumerate(targets)}
+    rows: list[tuple[dict[int, int], Literal["<=", "==", ">="], int]] = []
+    for k in ids:
+        balance: dict[str, dict[int, int]] = {v: {} for v in snap.nodes() if v != families.source(k)}
+        for a, (u, v, _) in enumerate(arcs_):
+            if v in balance:
+                balance[v][flow[k, a]] = 1
+            if u in balance:
+                balance[u][flow[k, a]] = -1
+        for (j, p), col in served.items():
+            if j == k:
+                balance[p][col] = -1
+        rows.extend((coeffs, "==", 0) for coeffs in balance.values() if coeffs)
+    rows.extend(({flow[k, a]: 1 for k in ids}, "<=", w) for a, (_, _, w) in enumerate(arcs_))
+    bounds: list[tuple[int, int | None]] = [(0, None)] * len(flow) + [(0, model.demand[p][k]) for k, p in targets]
+    objective = [0] * len(flow) + [1] * len(targets)
+    result = alg.linear_program(objective, rows, bounds=bounds, maximize=True)
+    assert result.status == "optimal" and result.objective is not None
+    return result.objective
+
+
+class ProductFamilies(unittest.TestCase):
+    """The product-family model (multicommodity flows) on the small network, against the
+    single-commodity maximum flow and an arc formulation solved independently."""
+
+    def test_shares_and_splits_are_exact(self) -> None:
+        share = families.shares()
+        plant = {name: Fraction(str(s)) for name, s in geography.PLANTS}
+        self.assertEqual(share, {f.id: sum((plant[p] for p in f.plants), Fraction(0)) for f in families.FAMILIES})
+        self.assertEqual(sum(share.values()), 1)
+        rng = random.Random(262)
+        for total in [0, 1, 2, 3, *(rng.randrange(10_000) for _ in range(300))]:
+            parts = families.split(total, share)
+            self.assertEqual(sum(parts.values()), total)
+            floor = {k: int(total * w) for k, w in share.items()}
+            self.assertTrue(all(parts[k] - floor[k] in (0, 1) for k in share))
+            # Largest remainders first.
+            rest = {k: total * w - floor[k] for k, w in share.items()}
+            up = [rest[k] for k in share if parts[k] > floor[k]]
+            down = [rest[k] for k in share if parts[k] == floor[k]]
+            self.assertTrue(not up or not down or min(up) >= max(down))
+        third = Fraction(1, 3)
+        self.assertEqual(families.split(2, {"a": third, "b": third, "c": third}), {"a": 1, "b": 1, "c": 0})
+
+    def test_families_add_up_to_the_capacity_layer(self) -> None:
+        fx = small()
+        model = families.FamilyModel(fx.current.demand())
+        g = model.graph(fx.current, network.Counters())
+        for node, capacity in fx.current.cap.neighbors(network.SRC):
+            sources = [families.source(f.id) for f in families.FAMILIES]
+            parts = {s: g.weight(s, node) for s in sources if g.has_edge(s, node)}
+            self.assertEqual(sum(parts.values()), capacity, node)
+            if node in model.plant_family:
+                self.assertEqual(list(parts), [families.source(model.plant_family[node])])
+        self.assertTrue(all(sum(model.demand[p].values()) == d for p, d in fx.current.demand().items()))
+        # A branch of the capacity layer: the same arcs, plus those of the family sources.
+        self.assertEqual({e for e in g.edges() if not e[0].startswith("SRC:")}, set(fx.current.cap.edges()))
+
+    def test_one_family_is_the_single_commodity_maximum_flow(self) -> None:
+        fx = small()
+        counters = network.Counters()
+        one = (families.Family("all", "Everything", tuple(name for name, _ in geography.PLANTS)),)
+        short = 0
+        with mock.patch.object(families, "FAMILIES", one):
+            model = families.FamilyModel(fx.current.demand())
+            events = lossy_sample(fx, LOSSY, 1, 28)
+            for version in [fx.current, *(hazards.Hazards.apply(e, fx.current, counters) for e in events)]:
+                want = cg.max_flow(version.cap, network.SRC, network.SINK).value
+                self.assertEqual(model.evaluate(version, counters).delivered, want)
+                short += want < model.total
+        self.assertGreater(short, 2)
+
+    def test_families_match_the_arc_formulation(self) -> None:
+        fx = small()
+        counters = network.Counters()
+        model = families.FamilyModel(fx.current.demand())
+        demand = model.family_demand()
+        worse = 0
+        events = lossy_sample(fx, LOSSY, 2, 27)
+        for version in [fx.current, *(hazards.Hazards.apply(e, fx.current, counters) for e in events)]:
+            got = model.evaluate(version, counters)
+            self.assertEqual(got.delivered, family_arc_optimum(model, model.graph(version, counters)))
+            self.assertEqual(sum(got.per_family.values()), got.delivered)
+            self.assertTrue(all(0 <= v <= demand[k] for k, v in got.per_family.items()))
+            single = cg.max_flow(version.cap, network.SRC, network.SINK).value
+            self.assertLessEqual(got.delivered, single)
+            worse += got.delivered < single
+        self.assertGreater(worse, 1)
+
+    def test_prices_bound_the_value_of_capacity(self) -> None:
+        # By the certificate, every priced arc is saturated and one more unit of capacity on an
+        # arc raises the delivered demand by at most its price: by nothing on an unpriced one.
+        fx = small()
+        counters = network.Counters()
+        model = families.FamilyModel(fx.current.demand())
+        raised_by = Counter[str]()
+        for e in lossy_sample(fx, LOSSY, 1, 27):
+            g = model.graph(hazards.Hazards.apply(e, fx.current, counters), counters)
+            result = alg.multicommodity_flow(g, model.commodities(g))
+            assert result.value is not None
+            load: dict[tuple[str, str], Fraction] = {}
+            for paths in result.flows:
+                for arc, x in paths.items():
+                    load[arc] = load.get(arc, Fraction(0)) + x
+            self.assertTrue(all(load.get(arc) == g.weight(*arc) for arc in result.lengths))
+            used = sorted(arc for arc, x in load.items() if x > 0 and arc not in result.lengths)
+            for arc in sorted(result.lengths)[:3] + used[:3]:
+                ws = g.branch()
+                ws.set_weight(*arc, g.weight(*arc) + 1)
+                raised = ws.commit("plus one")
+                more = alg.multicommodity_flow(raised, model.commodities(raised)).value
+                assert more is not None
+                self.assertTrue(result.value <= more <= result.value + result.lengths.get(arc, 0), arc)
+                raised_by["priced" if arc in result.lengths else "unpriced"] += more > result.value
+        self.assertGreater(raised_by["priced"], 0)
+        self.assertEqual(
+            families.lanes((("SRC:food", "hub:Aichi"), ("hub:Gifu", "hub:Aichi"))), {("hub:Aichi", "hub:Gifu")}
+        )
 
 
 if __name__ == "__main__":

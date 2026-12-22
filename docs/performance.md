@@ -2442,14 +2442,15 @@ whose demands are 1–6, and unit costs 1–9 for `"min_cost"`:
   of the Forrest–Tomlin kind would address these.
 
 **Resilience Lab.** The full data script (`scripts/resilience_data.py` with its defaults: 2,000
-events) took 90.5 s, of which 52.9 s for the product families: 84 flows of 3,846 commodities
-each on the network of 1,424 nodes and 6,866 arcs, a median of 0.62 s and at most 1.10 s. The median master
-problem had 9 rounds, 12,811 paths and 5,361 rows. There were 552,986 floating-point pivots in
-all and no exact pivot. The rest of the pipeline took 37.6 s. On the lab's small test network
-(397 nodes, 1,741 arcs, 765 commodities), column generation took 63 ms. The arc formulation of
-the same problem (5,988 variables, 2,929 rows), solved by `linear_program`, took 131 ms, and both
-gave 60,963 pallets per day. `tests/python/test_resilience_lab.py` (33 tests, three runs of the
-small parameters with 40 events each) took 38 s.
+events) took 90.5 s and 87.9 s in two runs, of which 52.9 s and 50.3 s for the product families:
+84 flows of 3,846 commodities each on the network of 1,424 nodes and 6,866 arcs, with a median
+of 0.62 s and 0.60 s and at most 1.10 s. The median master problem had 9 rounds, 12,811 paths
+and 5,361 rows. Each run made 552,986 floating-point pivots and no exact pivot. The rest of the
+pipeline took 37.6 s and 37.7 s. On the lab's small test network (397 nodes, 1,741 arcs, 765
+commodities), column generation took 63 ms. The arc formulation of the same problem (5,988
+variables, 2,929 rows), solved by `linear_program`, took 131 ms, and both gave 60,963 pallets per
+day. `tests/python/test_resilience_lab.py` (33 tests, three runs of the small parameters with 40
+events each) took 38 s.
 
 ## Reproduce
 
