@@ -1,0 +1,2101 @@
+//! Unit tests of the ontology toolkit: every rule on a minimal example, class-level reasoning,
+//! explanations, materialization and incremental reasoning against fresh reasoning.
+
+use super::*;
+use crate::attrs::Value;
+use crate::graph::{Graph, Snapshot};
+
+pub(crate) const EX: &str = "http://ex/";
+const NNI: &str = "http://www.w3.org/2001/XMLSchema#nonNegativeInteger";
+
+/// Expands the short names of the tests: `rdf:`, `rdfs:`, `owl:`, `xsd:` and `:` prefixes,
+/// `0` and `1` for the cardinality literals; anything else (`_:b`, `"lit"`) is a node ID.
+pub(crate) fn id(t: &str) -> String {
+    let prefixes = [
+        ("rdf:", "http://www.w3.org/1999/02/22-rdf-syntax-ns#"),
+        ("rdfs:", "http://www.w3.org/2000/01/rdf-schema#"),
+        ("owl:", "http://www.w3.org/2002/07/owl#"),
+        ("xsd:", "http://www.w3.org/2001/XMLSchema#"),
+        ("skos:", "http://www.w3.org/2004/02/skos/core#"),
+        (":", EX),
+    ];
+    for (p, ns) in prefixes {
+        if let Some(local) = t.strip_prefix(p) {
+            return format!("{ns}{local}");
+        }
+    }
+    match t {
+        "0" | "1" => format!("\"{t}\"^^<{NNI}>"),
+        _ => t.to_string(),
+    }
+}
+
+pub(crate) fn add(g: &mut Graph, s: &str, p: &str, o: &str) {
+    let (s, p, o) = (id(s), id(p), id(o));
+    for n in [&s, &o] {
+        if !g.has_node(n) {
+            g.add_node(n).unwrap();
+        }
+    }
+    g.add_parallel_edge(&s, &o, Some(&p), 1, std::iter::empty::<(&str, Value)>())
+        .unwrap();
+}
+
+/// Adds the RDF list `head = (items...)` with cells `head`, `head_1`, `head_2`, ...
+pub(crate) fn add_list(g: &mut Graph, head: &str, items: &[&str]) {
+    let cells: Vec<String> = (0..items.len())
+        .map(|i| {
+            if i == 0 {
+                head.to_string()
+            } else {
+                format!("{head}_{i}")
+            }
+        })
+        .collect();
+    for (i, item) in items.iter().enumerate() {
+        add(g, &cells[i], "rdf:first", item);
+        let rest = cells.get(i + 1).map_or("rdf:nil", String::as_str);
+        add(g, &cells[i], "rdf:rest", rest);
+    }
+}
+
+pub(crate) fn snapshot(triples: &[(&str, &str, &str)], lists: &[(&str, &[&str])]) -> Snapshot {
+    let mut g = Graph::new_multi(true);
+    for (s, p, o) in triples {
+        add(&mut g, s, p, o);
+    }
+    for (head, items) in lists {
+        add_list(&mut g, head, items);
+    }
+    g.commit("")
+}
+
+fn reason(s: &Snapshot, profile: Profile) -> Reasoner {
+    Reasoner::build(s, profile).unwrap()
+}
+
+fn holds(r: &Reasoner, (s, p, o): (&str, &str, &str)) -> bool {
+    r.contains(&id(s), &id(p), &id(o))
+}
+
+/// What a minimal example must entail.
+enum Expect {
+    /// The triple, first derived by the rule.
+    Triple(&'static str, &'static str, &'static str),
+    /// The inconsistency, with these terms.
+    Clash(&'static [&'static str]),
+}
+
+struct Case {
+    rule: &'static str,
+    triples: &'static [(&'static str, &'static str, &'static str)],
+    lists: &'static [(&'static str, &'static [&'static str])],
+    expect: Expect,
+}
+
+const fn case(
+    rule: &'static str,
+    triples: &'static [(&'static str, &'static str, &'static str)],
+    expect: Expect,
+) -> Case {
+    Case {
+        rule,
+        triples,
+        lists: &[],
+        expect,
+    }
+}
+
+const fn list_case(
+    rule: &'static str,
+    triples: &'static [(&'static str, &'static str, &'static str)],
+    lists: &'static [(&'static str, &'static [&'static str])],
+    expect: Expect,
+) -> Case {
+    Case {
+        rule,
+        triples,
+        lists,
+        expect,
+    }
+}
+
+use Expect::{Clash, Triple};
+
+const OWL_CASES: &[Case] = &[
+    case(
+        "eq-ref",
+        &[(":a", ":p", ":b")],
+        Triple(":a", "owl:sameAs", ":a"),
+    ),
+    case(
+        "eq-ref",
+        &[(":a", ":p", ":b")],
+        Triple(":p", "owl:sameAs", ":p"),
+    ),
+    case(
+        "eq-ref",
+        &[(":a", ":p", ":b")],
+        Triple(":b", "owl:sameAs", ":b"),
+    ),
+    case(
+        "eq-sym",
+        &[(":a", "owl:sameAs", ":b")],
+        Triple(":b", "owl:sameAs", ":a"),
+    ),
+    case(
+        "eq-trans",
+        &[(":a", "owl:sameAs", ":b"), (":b", "owl:sameAs", ":c")],
+        Triple(":a", "owl:sameAs", ":c"),
+    ),
+    case(
+        "eq-rep-s",
+        &[(":a", "owl:sameAs", ":b"), (":a", ":p", ":c")],
+        Triple(":b", ":p", ":c"),
+    ),
+    case(
+        "eq-rep-p",
+        &[(":p", "owl:sameAs", ":q"), (":a", ":p", ":c")],
+        Triple(":a", ":q", ":c"),
+    ),
+    case(
+        "eq-rep-o",
+        &[(":c", "owl:sameAs", ":d"), (":a", ":p", ":c")],
+        Triple(":a", ":p", ":d"),
+    ),
+    case(
+        "eq-diff1",
+        &[
+            (":a", "owl:sameAs", ":b"),
+            (":a", "owl:differentFrom", ":b"),
+        ],
+        Clash(&[":a", ":b"]),
+    ),
+    list_case(
+        "eq-diff2",
+        &[
+            (":x", "rdf:type", "owl:AllDifferent"),
+            (":x", "owl:members", "_:m"),
+            (":b", "owl:sameAs", ":c"),
+        ],
+        &[("_:m", &[":a", ":b", ":c"])],
+        Clash(&[":x", ":b", ":c"]),
+    ),
+    list_case(
+        "eq-diff3",
+        &[
+            (":x", "rdf:type", "owl:AllDifferent"),
+            (":x", "owl:distinctMembers", "_:m"),
+            (":a", "owl:sameAs", ":c"),
+        ],
+        &[("_:m", &[":a", ":b", ":c"])],
+        Clash(&[":x", ":a", ":c"]),
+    ),
+    case(
+        "prp-ap",
+        &[],
+        Triple("rdfs:label", "rdf:type", "owl:AnnotationProperty"),
+    ),
+    case(
+        "prp-ap",
+        &[],
+        Triple("owl:incompatibleWith", "rdf:type", "owl:AnnotationProperty"),
+    ),
+    case(
+        "prp-dom",
+        &[(":p", "rdfs:domain", ":C"), (":a", ":p", ":b")],
+        Triple(":a", "rdf:type", ":C"),
+    ),
+    case(
+        "prp-rng",
+        &[(":p", "rdfs:range", ":C"), (":a", ":p", ":b")],
+        Triple(":b", "rdf:type", ":C"),
+    ),
+    case(
+        "prp-fp",
+        &[
+            (":p", "rdf:type", "owl:FunctionalProperty"),
+            (":a", ":p", ":b"),
+            (":a", ":p", ":c"),
+        ],
+        Triple(":b", "owl:sameAs", ":c"),
+    ),
+    case(
+        "prp-ifp",
+        &[
+            (":p", "rdf:type", "owl:InverseFunctionalProperty"),
+            (":a", ":p", ":c"),
+            (":b", ":p", ":c"),
+        ],
+        Triple(":a", "owl:sameAs", ":b"),
+    ),
+    case(
+        "prp-irp",
+        &[
+            (":p", "rdf:type", "owl:IrreflexiveProperty"),
+            (":a", ":p", ":a"),
+        ],
+        Clash(&[":a", ":p"]),
+    ),
+    case(
+        "prp-symp",
+        &[
+            (":p", "rdf:type", "owl:SymmetricProperty"),
+            (":a", ":p", ":b"),
+        ],
+        Triple(":b", ":p", ":a"),
+    ),
+    case(
+        "prp-asyp",
+        &[
+            (":p", "rdf:type", "owl:AsymmetricProperty"),
+            (":a", ":p", ":b"),
+            (":b", ":p", ":a"),
+        ],
+        Clash(&[":a", ":p", ":b"]),
+    ),
+    case(
+        "prp-trp",
+        &[
+            (":p", "rdf:type", "owl:TransitiveProperty"),
+            (":a", ":p", ":b"),
+            (":b", ":p", ":c"),
+        ],
+        Triple(":a", ":p", ":c"),
+    ),
+    case(
+        "prp-spo1",
+        &[(":p", "rdfs:subPropertyOf", ":q"), (":a", ":p", ":b")],
+        Triple(":a", ":q", ":b"),
+    ),
+    list_case(
+        "prp-spo2",
+        &[
+            (":p", "owl:propertyChainAxiom", "_:c"),
+            (":a", ":q", ":b"),
+            (":b", ":r", ":c"),
+        ],
+        &[("_:c", &[":q", ":r"])],
+        Triple(":a", ":p", ":c"),
+    ),
+    case(
+        "prp-eqp1",
+        &[(":p", "owl:equivalentProperty", ":q"), (":a", ":p", ":b")],
+        Triple(":a", ":q", ":b"),
+    ),
+    case(
+        "prp-eqp2",
+        &[(":p", "owl:equivalentProperty", ":q"), (":a", ":q", ":b")],
+        Triple(":a", ":p", ":b"),
+    ),
+    case(
+        "prp-pdw",
+        &[
+            (":p", "owl:propertyDisjointWith", ":q"),
+            (":a", ":p", ":b"),
+            (":a", ":q", ":b"),
+        ],
+        Clash(&[":a", ":p", ":q", ":b"]),
+    ),
+    list_case(
+        "prp-adp",
+        &[
+            (":x", "rdf:type", "owl:AllDisjointProperties"),
+            (":x", "owl:members", "_:m"),
+            (":a", ":p", ":b"),
+            (":a", ":r", ":b"),
+        ],
+        &[("_:m", &[":p", ":q", ":r"])],
+        Clash(&[":a", ":p", ":r", ":b"]),
+    ),
+    case(
+        "prp-inv1",
+        &[(":p", "owl:inverseOf", ":q"), (":a", ":p", ":b")],
+        Triple(":b", ":q", ":a"),
+    ),
+    case(
+        "prp-inv2",
+        &[(":p", "owl:inverseOf", ":q"), (":a", ":q", ":b")],
+        Triple(":b", ":p", ":a"),
+    ),
+    list_case(
+        "prp-key",
+        &[
+            (":C", "owl:hasKey", "_:k"),
+            (":a", "rdf:type", ":C"),
+            (":b", "rdf:type", ":C"),
+            (":a", ":p", ":v"),
+            (":b", ":p", ":v"),
+            (":a", ":q", ":w"),
+            (":b", ":q", ":w"),
+        ],
+        &[("_:k", &[":p", ":q"])],
+        Triple(":a", "owl:sameAs", ":b"),
+    ),
+    case(
+        "prp-npa1",
+        &[
+            (":x", "owl:sourceIndividual", ":a"),
+            (":x", "owl:assertionProperty", ":p"),
+            (":x", "owl:targetIndividual", ":b"),
+            (":a", ":p", ":b"),
+        ],
+        Clash(&[":x", ":a", ":p", ":b"]),
+    ),
+    case(
+        "prp-npa2",
+        &[
+            (":x", "owl:sourceIndividual", ":a"),
+            (":x", "owl:assertionProperty", ":p"),
+            (":x", "owl:targetValue", "\"v\""),
+            (":a", ":p", "\"v\""),
+        ],
+        Clash(&[":x", ":a", ":p", "\"v\""]),
+    ),
+    case(
+        "cls-thing",
+        &[],
+        Triple("owl:Thing", "rdf:type", "owl:Class"),
+    ),
+    case(
+        "cls-nothing1",
+        &[],
+        Triple("owl:Nothing", "rdf:type", "owl:Class"),
+    ),
+    case(
+        "cls-nothing2",
+        &[(":a", "rdf:type", "owl:Nothing")],
+        Clash(&[":a"]),
+    ),
+    list_case(
+        "cls-int1",
+        &[
+            (":I", "owl:intersectionOf", "_:l"),
+            (":x", "rdf:type", ":A"),
+            (":x", "rdf:type", ":B"),
+        ],
+        &[("_:l", &[":A", ":B"])],
+        Triple(":x", "rdf:type", ":I"),
+    ),
+    list_case(
+        "cls-int2",
+        &[
+            (":I", "owl:intersectionOf", "_:l"),
+            (":x", "rdf:type", ":I"),
+        ],
+        &[("_:l", &[":A", ":B"])],
+        Triple(":x", "rdf:type", ":B"),
+    ),
+    list_case(
+        "cls-uni",
+        &[(":U", "owl:unionOf", "_:l"), (":x", "rdf:type", ":B")],
+        &[("_:l", &[":A", ":B"])],
+        Triple(":x", "rdf:type", ":U"),
+    ),
+    case(
+        "cls-com",
+        &[
+            (":A", "owl:complementOf", ":B"),
+            (":x", "rdf:type", ":A"),
+            (":x", "rdf:type", ":B"),
+        ],
+        Clash(&[":x", ":A", ":B"]),
+    ),
+    case(
+        "cls-svf1",
+        &[
+            (":R", "owl:someValuesFrom", ":C"),
+            (":R", "owl:onProperty", ":p"),
+            (":a", ":p", ":b"),
+            (":b", "rdf:type", ":C"),
+        ],
+        Triple(":a", "rdf:type", ":R"),
+    ),
+    case(
+        "cls-svf2",
+        &[
+            (":R", "owl:someValuesFrom", "owl:Thing"),
+            (":R", "owl:onProperty", ":p"),
+            (":a", ":p", ":b"),
+        ],
+        Triple(":a", "rdf:type", ":R"),
+    ),
+    case(
+        "cls-avf",
+        &[
+            (":R", "owl:allValuesFrom", ":C"),
+            (":R", "owl:onProperty", ":p"),
+            (":a", "rdf:type", ":R"),
+            (":a", ":p", ":b"),
+        ],
+        Triple(":b", "rdf:type", ":C"),
+    ),
+    case(
+        "cls-hv1",
+        &[
+            (":R", "owl:hasValue", ":v"),
+            (":R", "owl:onProperty", ":p"),
+            (":a", "rdf:type", ":R"),
+        ],
+        Triple(":a", ":p", ":v"),
+    ),
+    case(
+        "cls-hv2",
+        &[
+            (":R", "owl:hasValue", ":v"),
+            (":R", "owl:onProperty", ":p"),
+            (":a", ":p", ":v"),
+        ],
+        Triple(":a", "rdf:type", ":R"),
+    ),
+    case(
+        "cls-maxc1",
+        &[
+            (":R", "owl:maxCardinality", "0"),
+            (":R", "owl:onProperty", ":p"),
+            (":a", "rdf:type", ":R"),
+            (":a", ":p", ":b"),
+        ],
+        Clash(&[":a", ":R", ":p", ":b"]),
+    ),
+    case(
+        "cls-maxc2",
+        &[
+            (":R", "owl:maxCardinality", "1"),
+            (":R", "owl:onProperty", ":p"),
+            (":a", "rdf:type", ":R"),
+            (":a", ":p", ":b"),
+            (":a", ":p", ":c"),
+        ],
+        Triple(":b", "owl:sameAs", ":c"),
+    ),
+    case(
+        "cls-maxqc1",
+        &[
+            (":R", "owl:maxQualifiedCardinality", "0"),
+            (":R", "owl:onProperty", ":p"),
+            (":R", "owl:onClass", ":C"),
+            (":a", "rdf:type", ":R"),
+            (":a", ":p", ":b"),
+            (":b", "rdf:type", ":C"),
+        ],
+        Clash(&[":a", ":R", ":p", ":b"]),
+    ),
+    case(
+        "cls-maxqc2",
+        &[
+            (":R", "owl:maxQualifiedCardinality", "0"),
+            (":R", "owl:onProperty", ":p"),
+            (":R", "owl:onClass", "owl:Thing"),
+            (":a", "rdf:type", ":R"),
+            (":a", ":p", ":b"),
+        ],
+        Clash(&[":a", ":R", ":p", ":b"]),
+    ),
+    case(
+        "cls-maxqc3",
+        &[
+            (":R", "owl:maxQualifiedCardinality", "1"),
+            (":R", "owl:onProperty", ":p"),
+            (":R", "owl:onClass", ":C"),
+            (":a", "rdf:type", ":R"),
+            (":a", ":p", ":b"),
+            (":a", ":p", ":c"),
+            (":b", "rdf:type", ":C"),
+            (":c", "rdf:type", ":C"),
+        ],
+        Triple(":b", "owl:sameAs", ":c"),
+    ),
+    case(
+        "cls-maxqc4",
+        &[
+            (":R", "owl:maxQualifiedCardinality", "1"),
+            (":R", "owl:onProperty", ":p"),
+            (":R", "owl:onClass", "owl:Thing"),
+            (":a", "rdf:type", ":R"),
+            (":a", ":p", ":b"),
+            (":a", ":p", ":c"),
+        ],
+        Triple(":b", "owl:sameAs", ":c"),
+    ),
+    list_case(
+        "cls-oo",
+        &[(":C", "owl:oneOf", "_:l")],
+        &[("_:l", &[":a", ":b"])],
+        Triple(":b", "rdf:type", ":C"),
+    ),
+    case(
+        "cax-sco",
+        &[(":A", "rdfs:subClassOf", ":B"), (":x", "rdf:type", ":A")],
+        Triple(":x", "rdf:type", ":B"),
+    ),
+    case(
+        "cax-eqc1",
+        &[
+            (":A", "owl:equivalentClass", ":B"),
+            (":x", "rdf:type", ":A"),
+        ],
+        Triple(":x", "rdf:type", ":B"),
+    ),
+    case(
+        "cax-eqc2",
+        &[
+            (":A", "owl:equivalentClass", ":B"),
+            (":x", "rdf:type", ":B"),
+        ],
+        Triple(":x", "rdf:type", ":A"),
+    ),
+    case(
+        "cax-dw",
+        &[
+            (":A", "owl:disjointWith", ":B"),
+            (":x", "rdf:type", ":A"),
+            (":x", "rdf:type", ":B"),
+        ],
+        Clash(&[":x", ":A", ":B"]),
+    ),
+    list_case(
+        "cax-adc",
+        &[
+            (":x", "rdf:type", "owl:AllDisjointClasses"),
+            (":x", "owl:members", "_:m"),
+            (":z", "rdf:type", ":A"),
+            (":z", "rdf:type", ":C"),
+        ],
+        &[("_:m", &[":A", ":B", ":C"])],
+        Clash(&[":z", ":A", ":C"]),
+    ),
+    case(
+        "scm-cls",
+        &[(":C", "rdf:type", "owl:Class")],
+        Triple(":C", "rdfs:subClassOf", ":C"),
+    ),
+    case(
+        "scm-cls",
+        &[(":C", "rdf:type", "owl:Class")],
+        Triple(":C", "owl:equivalentClass", ":C"),
+    ),
+    case(
+        "scm-cls",
+        &[(":C", "rdf:type", "owl:Class")],
+        Triple(":C", "rdfs:subClassOf", "owl:Thing"),
+    ),
+    case(
+        "scm-cls",
+        &[(":C", "rdf:type", "owl:Class")],
+        Triple("owl:Nothing", "rdfs:subClassOf", ":C"),
+    ),
+    case(
+        "scm-sco",
+        &[
+            (":A", "rdfs:subClassOf", ":B"),
+            (":B", "rdfs:subClassOf", ":C"),
+        ],
+        Triple(":A", "rdfs:subClassOf", ":C"),
+    ),
+    case(
+        "scm-eqc1",
+        &[(":A", "owl:equivalentClass", ":B")],
+        Triple(":B", "rdfs:subClassOf", ":A"),
+    ),
+    case(
+        "scm-eqc2",
+        &[
+            (":A", "rdfs:subClassOf", ":B"),
+            (":B", "rdfs:subClassOf", ":A"),
+        ],
+        Triple(":A", "owl:equivalentClass", ":B"),
+    ),
+    case(
+        "scm-op",
+        &[(":p", "rdf:type", "owl:ObjectProperty")],
+        Triple(":p", "owl:equivalentProperty", ":p"),
+    ),
+    case(
+        "scm-dp",
+        &[(":p", "rdf:type", "owl:DatatypeProperty")],
+        Triple(":p", "rdfs:subPropertyOf", ":p"),
+    ),
+    case(
+        "scm-spo",
+        &[
+            (":p", "rdfs:subPropertyOf", ":q"),
+            (":q", "rdfs:subPropertyOf", ":r"),
+        ],
+        Triple(":p", "rdfs:subPropertyOf", ":r"),
+    ),
+    case(
+        "scm-eqp1",
+        &[(":p", "owl:equivalentProperty", ":q")],
+        Triple(":q", "rdfs:subPropertyOf", ":p"),
+    ),
+    case(
+        "scm-eqp2",
+        &[
+            (":p", "rdfs:subPropertyOf", ":q"),
+            (":q", "rdfs:subPropertyOf", ":p"),
+        ],
+        Triple(":p", "owl:equivalentProperty", ":q"),
+    ),
+    case(
+        "scm-dom1",
+        &[(":p", "rdfs:domain", ":A"), (":A", "rdfs:subClassOf", ":B")],
+        Triple(":p", "rdfs:domain", ":B"),
+    ),
+    case(
+        "scm-dom2",
+        &[
+            (":q", "rdfs:domain", ":C"),
+            (":p", "rdfs:subPropertyOf", ":q"),
+        ],
+        Triple(":p", "rdfs:domain", ":C"),
+    ),
+    case(
+        "scm-rng1",
+        &[(":p", "rdfs:range", ":A"), (":A", "rdfs:subClassOf", ":B")],
+        Triple(":p", "rdfs:range", ":B"),
+    ),
+    case(
+        "scm-rng2",
+        &[
+            (":q", "rdfs:range", ":C"),
+            (":p", "rdfs:subPropertyOf", ":q"),
+        ],
+        Triple(":p", "rdfs:range", ":C"),
+    ),
+    case(
+        "scm-hv",
+        &[
+            (":C1", "owl:hasValue", ":i"),
+            (":C1", "owl:onProperty", ":p1"),
+            (":C2", "owl:hasValue", ":i"),
+            (":C2", "owl:onProperty", ":p2"),
+            (":p1", "rdfs:subPropertyOf", ":p2"),
+        ],
+        Triple(":C1", "rdfs:subClassOf", ":C2"),
+    ),
+    case(
+        "scm-svf1",
+        &[
+            (":C1", "owl:someValuesFrom", ":Y1"),
+            (":C1", "owl:onProperty", ":p"),
+            (":C2", "owl:someValuesFrom", ":Y2"),
+            (":C2", "owl:onProperty", ":p"),
+            (":Y1", "rdfs:subClassOf", ":Y2"),
+        ],
+        Triple(":C1", "rdfs:subClassOf", ":C2"),
+    ),
+    case(
+        "scm-svf2",
+        &[
+            (":C1", "owl:someValuesFrom", ":Y"),
+            (":C1", "owl:onProperty", ":p1"),
+            (":C2", "owl:someValuesFrom", ":Y"),
+            (":C2", "owl:onProperty", ":p2"),
+            (":p1", "rdfs:subPropertyOf", ":p2"),
+        ],
+        Triple(":C1", "rdfs:subClassOf", ":C2"),
+    ),
+    case(
+        "scm-avf1",
+        &[
+            (":C1", "owl:allValuesFrom", ":Y1"),
+            (":C1", "owl:onProperty", ":p"),
+            (":C2", "owl:allValuesFrom", ":Y2"),
+            (":C2", "owl:onProperty", ":p"),
+            (":Y1", "rdfs:subClassOf", ":Y2"),
+        ],
+        Triple(":C1", "rdfs:subClassOf", ":C2"),
+    ),
+    case(
+        "scm-avf2",
+        &[
+            (":C1", "owl:allValuesFrom", ":Y"),
+            (":C1", "owl:onProperty", ":p1"),
+            (":C2", "owl:allValuesFrom", ":Y"),
+            (":C2", "owl:onProperty", ":p2"),
+            (":p1", "rdfs:subPropertyOf", ":p2"),
+        ],
+        Triple(":C2", "rdfs:subClassOf", ":C1"),
+    ),
+    list_case(
+        "scm-int",
+        &[(":C", "owl:intersectionOf", "_:l")],
+        &[("_:l", &[":A", ":B"])],
+        Triple(":C", "rdfs:subClassOf", ":B"),
+    ),
+    list_case(
+        "scm-uni",
+        &[(":C", "owl:unionOf", "_:l")],
+        &[("_:l", &[":A", ":B"])],
+        Triple(":A", "rdfs:subClassOf", ":C"),
+    ),
+];
+
+const RDFS_CASES: &[Case] = &[
+    case(
+        "rdfD2",
+        &[(":a", ":p", ":b")],
+        Triple(":p", "rdf:type", "rdf:Property"),
+    ),
+    case(
+        "rdfs2",
+        &[(":p", "rdfs:domain", ":C"), (":a", ":p", ":b")],
+        Triple(":a", "rdf:type", ":C"),
+    ),
+    case(
+        "rdfs3",
+        &[(":p", "rdfs:range", ":C"), (":a", ":p", ":b")],
+        Triple(":b", "rdf:type", ":C"),
+    ),
+    case(
+        "rdfs4a",
+        &[(":a", ":p", ":b")],
+        Triple(":a", "rdf:type", "rdfs:Resource"),
+    ),
+    case(
+        "rdfs4b",
+        &[(":a", ":p", ":b")],
+        Triple(":b", "rdf:type", "rdfs:Resource"),
+    ),
+    case(
+        "rdfs5",
+        &[
+            (":p", "rdfs:subPropertyOf", ":q"),
+            (":q", "rdfs:subPropertyOf", ":r"),
+        ],
+        Triple(":p", "rdfs:subPropertyOf", ":r"),
+    ),
+    case(
+        "rdfs6",
+        &[(":p", "rdf:type", "rdf:Property")],
+        Triple(":p", "rdfs:subPropertyOf", ":p"),
+    ),
+    case(
+        "rdfs7",
+        &[(":p", "rdfs:subPropertyOf", ":q"), (":a", ":p", ":b")],
+        Triple(":a", ":q", ":b"),
+    ),
+    case(
+        "rdfs8",
+        &[(":C", "rdf:type", "rdfs:Class")],
+        Triple(":C", "rdfs:subClassOf", "rdfs:Resource"),
+    ),
+    case(
+        "rdfs9",
+        &[(":A", "rdfs:subClassOf", ":B"), (":x", "rdf:type", ":A")],
+        Triple(":x", "rdf:type", ":B"),
+    ),
+    case(
+        "rdfs10",
+        &[(":C", "rdf:type", "rdfs:Class")],
+        Triple(":C", "rdfs:subClassOf", ":C"),
+    ),
+    case(
+        "rdfs11",
+        &[
+            (":A", "rdfs:subClassOf", ":B"),
+            (":B", "rdfs:subClassOf", ":C"),
+        ],
+        Triple(":A", "rdfs:subClassOf", ":C"),
+    ),
+    case(
+        "rdfs12",
+        &[(":p", "rdf:type", "rdfs:ContainerMembershipProperty")],
+        Triple(":p", "rdfs:subPropertyOf", "rdfs:member"),
+    ),
+    case(
+        "rdfs13",
+        &[(":D", "rdf:type", "rdfs:Datatype")],
+        Triple(":D", "rdfs:subClassOf", "rdfs:Literal"),
+    ),
+];
+
+fn check_cases(profile: Profile, cases: &[Case]) {
+    let mut covered: Vec<&str> = Vec::new();
+    for c in cases {
+        let s = snapshot(c.triples, c.lists);
+        let r = reason(&s, profile);
+        match &c.expect {
+            Triple(a, b, d) => {
+                let (s1, p1, o1) = (id(a), id(b), id(d));
+                assert!(
+                    r.contains(&s1, &p1, &o1),
+                    "{}: ({a} {b} {d}) is not entailed",
+                    c.rule
+                );
+                let steps = r.explain(&s1, &p1, &o1).unwrap().unwrap();
+                assert_eq!(steps[0].rule, Some(c.rule), "{}: {steps:?}", c.rule);
+                assert_ne!(steps[0].kind, ExplanationKind::Asserted, "{}", c.rule);
+            }
+            Clash(terms) => {
+                let want = Inconsistency {
+                    rule: c.rule.to_string(),
+                    terms: terms.iter().map(|t| id(t)).collect(),
+                };
+                let found = r.inconsistencies();
+                assert!(found.contains(&want), "{}: {found:?}", c.rule);
+                let steps = r.explain_inconsistency(&want).unwrap().unwrap();
+                assert_eq!(steps[0].rule, Some(c.rule));
+            }
+        }
+        covered.push(c.rule);
+    }
+    for info in rule_table(profile) {
+        if info.covered && info.table != RuleTable::ClassLevel {
+            assert!(
+                covered.contains(&info.name),
+                "{} has no minimal example",
+                info.name
+            );
+        }
+    }
+}
+
+#[test]
+fn owl_rl_rules_derive_their_conclusions_on_minimal_examples() {
+    check_cases(Profile::OwlRl, OWL_CASES);
+}
+
+#[test]
+fn rdfs_rules_derive_their_conclusions_on_minimal_examples() {
+    check_cases(Profile::Rdfs, RDFS_CASES);
+}
+
+#[test]
+fn rules_without_their_premises_derive_nothing() {
+    // A key on two properties that agree on one only.
+    let s = snapshot(
+        &[
+            (":C", "owl:hasKey", "_:k"),
+            (":a", "rdf:type", ":C"),
+            (":b", "rdf:type", ":C"),
+            (":a", ":p", ":v"),
+            (":b", ":p", ":v"),
+            (":a", ":q", ":w"),
+            (":b", ":q", ":z"),
+        ],
+        &[("_:k", &[":p", ":q"])],
+    );
+    let r = reason(&s, Profile::OwlRl);
+    assert!(!holds(&r, (":a", "owl:sameAs", ":b")));
+    // A list that does not end in rdf:nil is not a LIST: no member is a conjunct.
+    let mut g = Graph::new_multi(true);
+    add(&mut g, ":I", "owl:intersectionOf", "_:l");
+    add(&mut g, "_:l", "rdf:first", ":A");
+    add(&mut g, ":x", "rdf:type", ":I");
+    let r = reason(&g.commit(""), Profile::OwlRl);
+    assert!(!holds(&r, (":x", "rdf:type", ":A")));
+    // AllDifferent members at different positions only: a list of one member never clashes.
+    let s = snapshot(
+        &[
+            (":x", "rdf:type", "owl:AllDifferent"),
+            (":x", "owl:members", "_:m"),
+        ],
+        &[("_:m", &[":a"])],
+    );
+    assert!(reason(&s, Profile::OwlRl).inconsistencies().is_empty());
+    // Cardinalities are matched by their canonical literal only (no datatype rules).
+    let mut g = Graph::new_multi(true);
+    add(
+        &mut g,
+        ":R",
+        "owl:maxCardinality",
+        "\"0\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+    );
+    add(&mut g, ":R", "owl:onProperty", ":p");
+    add(&mut g, ":a", "rdf:type", ":R");
+    add(&mut g, ":a", ":p", ":b");
+    assert!(
+        reason(&g.commit(""), Profile::OwlRl)
+            .inconsistencies()
+            .is_empty()
+    );
+}
+
+#[test]
+fn datatype_rules_and_axiomatic_triples_are_excluded() {
+    let s = snapshot(
+        &[(
+            ":a",
+            ":p",
+            "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+        )],
+        &[],
+    );
+    for profile in [Profile::Rdfs, Profile::OwlRl] {
+        let r = reason(&s, profile);
+        // No literal is typed, no datatype is typed rdfs:Datatype, and no triple has a literal
+        // subject.
+        for (subject, p, o) in r.triples() {
+            assert!(!subject.starts_with('"'), "{subject} {p} {o}");
+            assert!(
+                !o.starts_with("http://www.w3.org/2001/XMLSchema#"),
+                "{subject} {p} {o}"
+            );
+            assert_ne!(o, id("rdfs:Datatype"));
+        }
+    }
+    let rdfs = reason(&s, Profile::Rdfs);
+    // An axiomatic triple of RDFS is not added, while rdfD2 types the predicates in use.
+    assert!(!holds(
+        &rdfs,
+        ("rdfs:subClassOf", "rdfs:domain", "rdfs:Class")
+    ));
+    assert!(holds(&rdfs, ("rdf:type", "rdf:type", "rdf:Property")));
+    let infos = rule_table(Profile::OwlRl);
+    let excluded: Vec<&str> = infos
+        .iter()
+        .filter(|i| !i.covered)
+        .map(|i| i.name)
+        .collect();
+    assert_eq!(
+        excluded,
+        ["dt-type1", "dt-type2", "dt-eq", "dt-diff", "dt-not-type"]
+    );
+}
+
+#[test]
+fn named_graphs_are_not_reasoned_over() {
+    let mut g = Graph::new_multi(true);
+    add(&mut g, ":A", "rdfs:subClassOf", ":B");
+    g.add_node(&id(":x")).unwrap();
+    let key = format!("{} {}", id("rdf:type"), id(":g"));
+    g.add_parallel_edge(
+        &id(":x"),
+        &id(":A"),
+        Some(&key),
+        1,
+        std::iter::empty::<(&str, Value)>(),
+    )
+    .unwrap();
+    let r = reason(&g.commit(""), Profile::OwlRl);
+    assert!(!holds(&r, (":x", "rdf:type", ":B")));
+    assert!(!holds(&r, (":x", "rdf:type", ":A")));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Class-level reasoning.
+
+use crate::algorithms::rng::Rng;
+use crate::datalog::DatalogOptions;
+use crate::sssp::{UpdateMode, UpdatePolicy};
+
+enum ClassExpect {
+    Sub(&'static str, &'static str),
+    NotSub(&'static str, &'static str),
+    Unsat(&'static str, &'static str),
+    Sat(&'static str),
+}
+
+struct ClassCase {
+    triples: &'static [(&'static str, &'static str, &'static str)],
+    lists: &'static [(&'static str, &'static [&'static str])],
+    expect: &'static [ClassExpect],
+}
+
+use ClassExpect::{NotSub, Sat, Sub, Unsat};
+
+const CLASS_CASES: &[ClassCase] = &[
+    // An intersection of superclasses: the instance rules alone do not derive C ⊑ I.
+    ClassCase {
+        triples: &[
+            (":C", "rdfs:subClassOf", ":A"),
+            (":C", "rdfs:subClassOf", ":B"),
+            (":I", "owl:intersectionOf", "_:l"),
+            (":D", "rdfs:subClassOf", ":C"),
+        ],
+        lists: &[("_:l", &[":A", ":B"])],
+        expect: &[
+            Sub(":C", ":I"),
+            Sub(":D", ":I"),
+            Sub(":D", ":A"),
+            NotSub(":A", ":I"),
+        ],
+    },
+    ClassCase {
+        triples: &[
+            (":U", "owl:unionOf", "_:l"),
+            (":C", "rdfs:subClassOf", ":A"),
+        ],
+        lists: &[("_:l", &[":A", ":B"])],
+        expect: &[Sub(":C", ":U"), NotSub(":U", ":C")],
+    },
+    // A value restriction gives the fresh instance a value: domains and existentials follow.
+    ClassCase {
+        triples: &[
+            (":C", "rdfs:subClassOf", ":H"),
+            (":H", "owl:hasValue", ":v"),
+            (":H", "owl:onProperty", ":p"),
+            (":p", "rdfs:subPropertyOf", ":q"),
+            (":q", "rdfs:domain", ":D"),
+            (":v", "rdf:type", ":E"),
+            (":S", "owl:someValuesFrom", ":E"),
+            (":S", "owl:onProperty", ":q"),
+            (":T", "owl:someValuesFrom", "owl:Thing"),
+            (":T", "owl:onProperty", ":p"),
+            (":H2", "owl:hasValue", ":v"),
+            (":H2", "owl:onProperty", ":q"),
+        ],
+        lists: &[],
+        expect: &[
+            Sub(":C", ":D"),
+            Sub(":C", ":S"),
+            Sub(":C", ":T"),
+            Sub(":C", ":H2"),
+            Sat(":C"),
+        ],
+    },
+    ClassCase {
+        triples: &[
+            (":C", "rdfs:subClassOf", ":A"),
+            (":C", "rdfs:subClassOf", ":B"),
+            (":A", "owl:disjointWith", ":B"),
+            (":D", "rdfs:subClassOf", ":C"),
+            (":E", "rdfs:subClassOf", ":A"),
+        ],
+        lists: &[],
+        expect: &[
+            Unsat(":C", "class:cax-dw"),
+            Unsat(":D", "class:cax-dw"),
+            Sat(":E"),
+            Sat(":A"),
+        ],
+    },
+    ClassCase {
+        triples: &[(":C", "rdfs:subClassOf", "owl:Nothing")],
+        lists: &[],
+        expect: &[Unsat(":C", "class:cls-nothing2")],
+    },
+    ClassCase {
+        triples: &[
+            (":C", "rdfs:subClassOf", ":A"),
+            (":C", "rdfs:subClassOf", ":B"),
+            (":A", "owl:complementOf", ":B"),
+        ],
+        lists: &[],
+        expect: &[Unsat(":C", "class:cls-com")],
+    },
+    ClassCase {
+        triples: &[
+            (":x", "rdf:type", "owl:AllDisjointClasses"),
+            (":x", "owl:members", "_:m"),
+            (":C", "rdfs:subClassOf", ":A"),
+            (":C", "rdfs:subClassOf", ":B"),
+        ],
+        lists: &[("_:m", &[":A", ":Z", ":B"])],
+        expect: &[Unsat(":C", "class:cax-adc")],
+    },
+    ClassCase {
+        triples: &[
+            (":C", "rdfs:subClassOf", ":R"),
+            (":R", "owl:maxCardinality", "0"),
+            (":R", "owl:onProperty", ":p"),
+            (":C", "rdfs:subClassOf", ":H"),
+            (":H", "owl:hasValue", ":v"),
+            (":H", "owl:onProperty", ":p"),
+        ],
+        lists: &[],
+        expect: &[Unsat(":C", "class:cls-maxc1")],
+    },
+    ClassCase {
+        triples: &[
+            (":C", "rdfs:subClassOf", ":R"),
+            (":R", "owl:maxQualifiedCardinality", "0"),
+            (":R", "owl:onProperty", ":p"),
+            (":R", "owl:onClass", ":E"),
+            (":C", "rdfs:subClassOf", ":H"),
+            (":H", "owl:hasValue", ":v"),
+            (":H", "owl:onProperty", ":p"),
+            (":v", "rdf:type", ":E"),
+        ],
+        lists: &[],
+        expect: &[Unsat(":C", "class:cls-maxqc1")],
+    },
+    ClassCase {
+        triples: &[
+            (":C", "rdfs:subClassOf", ":R"),
+            (":R", "owl:maxQualifiedCardinality", "0"),
+            (":R", "owl:onProperty", ":p"),
+            (":R", "owl:onClass", "owl:Thing"),
+            (":C", "rdfs:subClassOf", ":H"),
+            (":H", "owl:hasValue", ":v"),
+            (":H", "owl:onProperty", ":p"),
+        ],
+        lists: &[],
+        expect: &[Unsat(":C", "class:cls-maxqc2")],
+    },
+    ClassCase {
+        triples: &[
+            (":C", "rdfs:subClassOf", ":H1"),
+            (":H1", "owl:hasValue", ":v"),
+            (":H1", "owl:onProperty", ":p"),
+            (":C", "rdfs:subClassOf", ":H2"),
+            (":H2", "owl:hasValue", ":v"),
+            (":H2", "owl:onProperty", ":q"),
+            (":p", "owl:propertyDisjointWith", ":q"),
+        ],
+        lists: &[],
+        expect: &[Unsat(":C", "class:prp-pdw")],
+    },
+];
+
+#[test]
+fn class_level_rules_decide_subsumption_and_satisfiability() {
+    for (k, case) in CLASS_CASES.iter().enumerate() {
+        let r = reason(&snapshot(case.triples, case.lists), Profile::OwlRl);
+        for e in case.expect {
+            match e {
+                Sub(a, b) => assert!(r.is_subclass(&id(a), &id(b)), "case {k}: {a} ⊑ {b}"),
+                NotSub(a, b) => assert!(!r.is_subclass(&id(a), &id(b)), "case {k}: not {a} ⊑ {b}"),
+                Sat(c) => assert!(!r.is_unsatisfiable(&id(c)), "case {k}: {c} satisfiable"),
+                Unsat(c, rule) => {
+                    assert!(r.is_unsatisfiable(&id(c)), "case {k}: {c} unsatisfiable");
+                    assert!(r.unsatisfiable_classes().contains(&id(c)));
+                    let steps = r.explain_unsatisfiable(&id(c)).unwrap().unwrap();
+                    assert_eq!(steps[0].relation, "unsat");
+                    let used: Vec<_> = steps.iter().filter_map(|s| s.rule).collect();
+                    assert!(used.contains(rule), "case {k}: {c}: {used:?}");
+                }
+            }
+        }
+    }
+    // The intersection is not a subclass of the conjuncts' subclass at the instance level.
+    let r = reason(
+        &snapshot(CLASS_CASES[0].triples, CLASS_CASES[0].lists),
+        Profile::OwlRl,
+    );
+    assert!(!r.contains(&id(":C"), &id("rdfs:subClassOf"), &id(":I")));
+    assert!(r.unsatisfiable_classes().is_empty());
+}
+
+#[test]
+fn equivalent_classes_group_mutual_subclasses() {
+    let s = snapshot(
+        &[
+            (":A", "owl:equivalentClass", ":B"),
+            (":B", "rdfs:subClassOf", ":C"),
+            (":C", "rdfs:subClassOf", ":B"),
+            (":D", "rdfs:subClassOf", ":A"),
+            (":E", "rdfs:subClassOf", ":F"),
+            (":F", "rdfs:subClassOf", ":E"),
+        ],
+        &[],
+    );
+    let r = reason(&s, Profile::OwlRl);
+    assert_eq!(
+        r.equivalent_classes(),
+        vec![vec![id(":A"), id(":B"), id(":C")], vec![id(":E"), id(":F")]]
+    );
+    assert!(r.superclasses(&id(":D")).contains(&id(":C")));
+    let rdfs = reason(&s, Profile::Rdfs);
+    // RDFS ignores owl:equivalentClass.
+    assert_eq!(
+        rdfs.equivalent_classes(),
+        vec![vec![id(":B"), id(":C")], vec![id(":E"), id(":F")]]
+    );
+    assert!(rdfs.unsatisfiable_classes().is_empty() && rdfs.inconsistencies().is_empty());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Explanations and materialization.
+
+fn check_explanation(r: &Reasoner, steps: &[ExplanationStep]) {
+    let view = crate::rdf::RdfView::new(r.snapshot()).unwrap();
+    // The premises form an acyclic graph whose every step is reachable from the first.
+    let mut state = vec![0u8; steps.len()];
+    fn visit(i: usize, steps: &[ExplanationStep], state: &mut [u8]) {
+        assert_ne!(state[i], 1, "a cycle through step {i}");
+        if state[i] == 2 {
+            return;
+        }
+        state[i] = 1;
+        for &p in &steps[i].premises {
+            assert!(p < steps.len() && p != i, "premise {p} of step {i}");
+            visit(p, steps, state);
+        }
+        state[i] = 2;
+    }
+    visit(0, steps, &mut state);
+    assert!(state.iter().all(|&s| s == 2), "unreachable steps");
+    for s in steps {
+        match s.kind {
+            ExplanationKind::Asserted => {
+                assert_eq!(s.relation, "triple");
+                assert!(s.premises.is_empty() && s.rule.is_none());
+                assert!(
+                    view.contains(&s.fact[0], &s.fact[1], &s.fact[2], None),
+                    "{s:?}"
+                );
+            }
+            ExplanationKind::Axiom => assert!(s.premises.is_empty() && s.rule.is_some()),
+            ExplanationKind::Inferred => {
+                assert!(s.rule.is_some());
+                if s.relation == "triple" {
+                    assert!(
+                        r.contains(&s.fact[0], &s.fact[1], &s.fact[2])
+                            || s.fact[0].starts_with('"')
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn explanations_are_well_formed_derivations() {
+    for seed in 0..6 {
+        let s = random_ontology(seed, 40);
+        for profile in [Profile::Rdfs, Profile::OwlRl] {
+            let r = reason(&s, profile);
+            let inferred = r.inferred();
+            for (s1, p1, o1) in inferred.iter().step_by(7).take(25) {
+                let steps = r.explain(s1, p1, o1).unwrap().unwrap();
+                assert_eq!(steps[0].fact, vec![s1.clone(), p1.clone(), o1.clone()]);
+                assert_eq!(steps[0].relation, "triple");
+                check_explanation(&r, &steps);
+            }
+            for c in r.unsatisfiable_classes() {
+                check_explanation(&r, &r.explain_unsatisfiable(&c).unwrap().unwrap());
+            }
+            for i in r.inconsistencies().iter().take(5) {
+                check_explanation(&r, &r.explain_inconsistency(i).unwrap().unwrap());
+            }
+            assert!(
+                r.explain(&id(":nothing"), &id(":p"), &id(":x"))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+}
+
+#[test]
+fn materialize_marks_inferred_triples() {
+    let s = snapshot(
+        &[(":A", "rdfs:subClassOf", ":B"), (":x", "rdf:type", ":A")],
+        &[],
+    );
+    let r = reason(&s, Profile::Rdfs);
+    let m = r.materialize("materialized").unwrap();
+    assert_eq!(m.parent_id(), Some(s.version_id()));
+    let inferred = r.inferred();
+    assert!(inferred.contains(&(id(":x"), id("rdf:type"), id(":B"))));
+    let view = crate::rdf::RdfView::new(&m).unwrap();
+    for (a, p, o) in &inferred {
+        let attrs = view.annotations(a, p, o, None).expect("materialized");
+        assert_eq!(attrs.get(INFERRED_ATTRIBUTE), Some(&Value::Bool(true)));
+    }
+    let asserted = view
+        .annotations(&id(":x"), &id("rdf:type"), &id(":A"), None)
+        .unwrap();
+    assert!(asserted.is_empty());
+    // The diff is exactly the inferred triples; reasoning over the materialization adds nothing.
+    let d = crate::diff(&s, &m).unwrap();
+    assert_eq!(d.edge_attr_changes.len(), inferred.len());
+    let again = reason(&m, Profile::Rdfs);
+    assert_eq!(again.triples(), r.triples());
+    assert!(again.inferred().is_empty());
+    let ttl = crate::rdf::serialize(&m, crate::rdf::Format::Turtle, &crate::rdf::Prefixes::new())
+        .unwrap();
+    assert!(ttl.contains("attr:inferred true"), "{ttl}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Incremental reasoning against fresh reasoning.
+
+const POOL_CLASSES: usize = 5;
+
+/// A random triple over a small vocabulary that exercises most rules.
+fn random_triple(rng: &mut Rng) -> (String, String, String) {
+    let pick =
+        |rng: &mut Rng, items: &[&str]| items[rng.below(items.len() as u64) as usize].to_string();
+    let c = |rng: &mut Rng| format!(":C{}", rng.below(POOL_CLASSES as u64));
+    let p = |rng: &mut Rng| format!(":p{}", rng.below(4));
+    let i = |rng: &mut Rng| format!(":i{}", rng.below(5));
+    let r = |rng: &mut Rng| format!(":r{}", rng.below(3));
+    let l = |rng: &mut Rng| format!(":l{}", rng.below(3));
+    let (s, pr, o): (String, String, String) = match rng.below(20) {
+        0 | 1 => (c(rng), "rdfs:subClassOf".into(), c(rng)),
+        2 | 3 => (i(rng), "rdf:type".into(), c(rng)),
+        4 | 5 => (i(rng), p(rng), i(rng)),
+        6 => (p(rng), "rdfs:domain".into(), c(rng)),
+        7 => (p(rng), "rdfs:range".into(), c(rng)),
+        8 => (p(rng), "rdfs:subPropertyOf".into(), p(rng)),
+        9 => {
+            let kinds = [
+                "owl:TransitiveProperty",
+                "owl:SymmetricProperty",
+                "owl:FunctionalProperty",
+                "owl:InverseFunctionalProperty",
+                "owl:IrreflexiveProperty",
+                "owl:ObjectProperty",
+            ];
+            (p(rng), "rdf:type".into(), pick(rng, &kinds))
+        }
+        10 => (c(rng), "owl:disjointWith".into(), c(rng)),
+        11 => (
+            i(rng),
+            pick(rng, &["owl:sameAs", "owl:differentFrom"]),
+            i(rng),
+        ),
+        12 => (r(rng), "owl:someValuesFrom".into(), c(rng)),
+        13 => (r(rng), "owl:onProperty".into(), p(rng)),
+        14 => {
+            if rng.below(2) == 0 {
+                (r(rng), "owl:allValuesFrom".into(), c(rng))
+            } else {
+                (r(rng), "owl:hasValue".into(), i(rng))
+            }
+        }
+        15 => (
+            c(rng),
+            pick(rng, &["owl:equivalentClass", "rdfs:subClassOf"]),
+            r(rng),
+        ),
+        16 => (c(rng), "owl:intersectionOf".into(), l(rng)),
+        17 => (l(rng), "rdf:first".into(), c(rng)),
+        18 => {
+            let o = pick(rng, &[":l0", ":l1", ":l2", "rdf:nil"]);
+            (l(rng), "rdf:rest".into(), o)
+        }
+        _ => {
+            if rng.below(2) == 0 {
+                (p(rng), "owl:inverseOf".into(), p(rng))
+            } else {
+                (p(rng), "owl:propertyChainAxiom".into(), l(rng))
+            }
+        }
+    };
+    (id(&s), id(&pr), id(&o))
+}
+fn random_ontology(seed: u64, triples: usize) -> Snapshot {
+    let mut rng = Rng::new(seed);
+    let mut g = Graph::new_multi(true);
+    for _ in 0..triples {
+        let (s, p, o) = random_triple(&mut rng);
+        put(&mut g, &s, &p, &o);
+    }
+    g.commit("random")
+}
+
+fn put(g: &mut Graph, s: &str, p: &str, o: &str) -> bool {
+    for n in [s, o] {
+        if !g.has_node(n) {
+            g.add_node(n).unwrap();
+        }
+    }
+    g.add_parallel_edge(s, o, Some(p), 1, std::iter::empty::<(&str, Value)>())
+        .is_ok()
+}
+
+/// Every relation of the reasoners' Datalog indexes is equal.
+fn assert_same(x: &Reasoner, y: &Reasoner, what: &str) {
+    assert_eq!(x.version_id(), y.version_id(), "{what}");
+    for (name, _) in y.datalog().relations() {
+        assert_eq!(
+            x.datalog().relation(&name).unwrap(),
+            y.datalog().relation(&name).unwrap(),
+            "{what}: relation {name}"
+        );
+    }
+    assert_eq!(x.triples(), y.triples(), "{what}");
+    assert_eq!(
+        x.unsatisfiable_classes(),
+        y.unsatisfiable_classes(),
+        "{what}"
+    );
+    assert_eq!(x.inconsistencies(), y.inconsistencies(), "{what}");
+}
+
+#[test]
+fn incremental_reasoning_equals_fresh_reasoning_on_random_histories() {
+    let mut updates = [0u32; 3];
+    for seed in 0..10u64 {
+        for profile in [Profile::Rdfs, Profile::OwlRl] {
+            let mut rng = Rng::new(1000 + seed);
+            let mut g = Graph::new_multi(true);
+            let mut model: Vec<(String, String, String)> = Vec::new();
+            for _ in 0..12 {
+                let (s, p, o) = random_triple(&mut rng);
+                if put(&mut g, &s, &p, &o) {
+                    model.push((s, p, o));
+                }
+            }
+            let root = g.commit("root");
+            let options = DatalogOptions::new().with_policy(UpdatePolicy::Dynamic);
+            let mut dynamic = Reasoner::build_with(&root, profile, options).unwrap();
+            let mut conservative = Reasoner::build(&root, profile).unwrap();
+            let from_root = dynamic.clone();
+            let mut tip = root;
+            for step in 0..10 {
+                let mut g = tip.branch();
+                for _ in 0..1 + rng.below(4) {
+                    if rng.below(10) < 6 || model.is_empty() {
+                        let (s, p, o) = random_triple(&mut rng);
+                        if put(&mut g, &s, &p, &o) {
+                            model.push((s, p, o));
+                        }
+                    } else {
+                        let (s, p, o) = model.swap_remove(rng.below(model.len() as u64) as usize);
+                        g.remove_parallel_edge(&s, &o, &p).unwrap();
+                    }
+                }
+                tip = g.commit("step");
+                let fresh = Reasoner::build(&tip, profile).unwrap();
+                dynamic = dynamic.at(&tip).unwrap();
+                conservative = conservative.at(&tip).unwrap();
+                let what = format!("seed {seed} {profile:?} step {step}");
+                assert_same(&dynamic, &fresh, &format!("{what} dynamic"));
+                assert_same(&conservative, &fresh, &format!("{what} conservative"));
+                assert_same(
+                    &from_root.at(&tip).unwrap(),
+                    &fresh,
+                    &format!("{what} from the root"),
+                );
+                updates[0] += u32::from(dynamic.mode() == UpdateMode::Incremental);
+                updates[1] += u32::from(conservative.mode() == UpdateMode::Incremental);
+                updates[2] += u32::from(conservative.mode() == UpdateMode::Rebuild);
+            }
+        }
+    }
+    // The histories exercise incremental updates under both policies and rebuilds.
+    assert!(updates.iter().all(|&n| n > 10), "{updates:?}");
+}
+
+#[test]
+fn moves_are_checked_and_leave_the_reasoner_unchanged() {
+    let s = snapshot(&[(":A", "rdfs:subClassOf", ":B")], &[]);
+    let r = reason(&s, Profile::OwlRl);
+    let other = snapshot(&[(":A", "rdfs:subClassOf", ":B")], &[]);
+    assert!(matches!(r.at(&other), Err(crate::Error::UnrelatedLineage)));
+    let mut g = s.branch();
+    add(&mut g, ":B", "rdfs:subClassOf", ":C");
+    let child = g.commit("child");
+    let moved = r.at(&child).unwrap();
+    assert_eq!(moved.mode(), UpdateMode::Incremental);
+    assert!(matches!(
+        moved.at(&s),
+        Err(crate::Error::NotDescendant { .. })
+    ));
+    assert!(!r.is_subclass(&id(":A"), &id(":C")) && moved.is_subclass(&id(":A"), &id(":C")));
+    assert!(r.at(&s).unwrap().version_id() == s.version_id());
+    // Snapshots that do not hold RDF are refused.
+    let mut simple = Graph::directed();
+    simple.add_node("a").unwrap();
+    assert!(Reasoner::build(&simple.commit(""), Profile::Rdfs).is_err());
+    assert_eq!(Profile::from_name("OWL-RL"), Some(Profile::OwlRl));
+    assert_eq!(Profile::from_name("owl"), None);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Alignment.
+
+#[test]
+fn normalization_and_isub_follow_their_definitions() {
+    assert_eq!(
+        normalize("HIVInfection_of-the Liver2"),
+        "hiv infection of the liver 2"
+    );
+    assert_eq!(normalize("KamidoRulo"), "kamido rulo");
+    assert_eq!(normalize("  KAMIDO  RULO "), "kamido rulo");
+    assert_eq!(isub("", ""), 1.0);
+    assert_eq!(isub("abc", ""), 0.0);
+    assert_eq!(isub("kamido", "kamido"), 1.0);
+    // Hand-computed: common "kamido" (6 of 10 + 10 characters), no common prefix,
+    // dissimilarity 0.16 / 0.856.
+    assert!((isub("feta kamido", "rulo kamido") - (1.6 - 0.16 / 0.856) / 2.0).abs() < 1e-12);
+    // Common "debe", Winkler prefix 4, dissimilarity 5/37: (2/3 - 5/37 + 2/15 + 1) / 2.
+    assert!((isub("debezi", "debeiz") - 30.8 / 37.0).abs() < 1e-12);
+    assert!(isub("kamido", "zuneba") < 0.5);
+}
+
+fn labelled(classes: &[(&str, &str)], edges: &[(&str, &str)], props: &[(&str, &str)]) -> Snapshot {
+    let mut g = Graph::new_multi(true);
+    for (c, label) in classes {
+        add(&mut g, c, "rdf:type", "owl:Class");
+        add(&mut g, c, "rdfs:label", &format!("\"{label}\""));
+    }
+    for (c, d) in edges {
+        add(&mut g, c, "rdfs:subClassOf", d);
+    }
+    for (p, label) in props {
+        add(&mut g, p, "rdf:type", "owl:ObjectProperty");
+        add(&mut g, p, "rdfs:label", &format!("\"{label}\""));
+    }
+    g.commit("")
+}
+
+#[test]
+fn alignment_breaks_ties_by_iri_and_is_deterministic() {
+    let a = labelled(&[(":a2", "Kamido"), (":a1", "Kamido")], &[], &[]);
+    let b = labelled(
+        &[(":b2", "Rulo"), (":b1", "Rulo"), (":b3", "kamido")],
+        &[],
+        &[],
+    );
+    let found = align(&a, &b, &AlignOptions::new()).unwrap();
+    let pairs: Vec<(String, String, &str)> = found
+        .iter()
+        .map(|c| (c.source.clone(), c.target.clone(), c.matcher.as_str()))
+        .collect();
+    assert_eq!(pairs, vec![(id(":a1"), id(":b3"), "label")]);
+    assert_eq!(found[0].confidence, 1.0);
+    // The same content in another insertion order aligns the same way.
+    let a2 = labelled(&[(":a1", "Kamido"), (":a2", "Kamido")], &[], &[]);
+    assert_eq!(align(&a2, &b, &AlignOptions::new()).unwrap(), found);
+    // Targets tie as well: the smaller target IRI wins.
+    let found = align(&b, &a, &AlignOptions::new()).unwrap();
+    assert_eq!(
+        (found[0].source.as_str(), found[0].target.as_str()),
+        (&*id(":b3"), &*id(":a1"))
+    );
+    assert!(align(&a, &b, &AlignOptions::new().with_threshold(1.5)).is_err());
+}
+
+#[test]
+fn alignment_uses_synonyms_structure_and_properties() {
+    let mut g = Graph::new_multi(true);
+    for (c, label) in [
+        (":animal", "Animal"),
+        (":cat", "House Cat"),
+        (":dog", "Dog"),
+    ] {
+        add(&mut g, c, "rdf:type", "owl:Class");
+        add(&mut g, c, "rdfs:label", &format!("\"{label}\""));
+    }
+    add(&mut g, ":cat", "skos:altLabel", "\"Felis catus\"");
+    add(&mut g, ":cat", "rdfs:subClassOf", ":animal");
+    add(&mut g, ":dog", "rdfs:subClassOf", ":animal");
+    add(&mut g, ":owns", "rdfs:domain", ":animal");
+    add(&mut g, ":owns", "rdfs:label", "\"owner of\"");
+    let a = g.commit("a");
+    let mut g = Graph::new_multi(true);
+    for (c, label) in [
+        (":Beast", "animal"),
+        (":Felis", "felis-catus"),
+        (":Hound", "Dogg"),
+        (":Rock", "Stone"),
+        (":Agate", "Dogs"),
+    ] {
+        add(&mut g, c, "rdf:type", "owl:Class");
+        add(&mut g, c, "skos:prefLabel", &format!("\"{label}\""));
+    }
+    add(&mut g, ":Felis", "rdfs:subClassOf", ":Beast");
+    add(&mut g, ":Hound", "rdfs:subClassOf", ":Beast");
+    add(&mut g, ":Agate", "rdfs:subClassOf", ":Rock");
+    add(&mut g, ":hasOwner", "rdfs:domain", ":Beast");
+    let b = g.commit("b");
+    let found = align(&a, &b, &AlignOptions::new()).unwrap();
+    let get = |s: &str| {
+        found
+            .iter()
+            .find(|c| c.source == id(s))
+            .map(|c| (c.target.clone(), c.matcher.clone(), c.kind))
+    };
+    assert_eq!(
+        get(":animal"),
+        Some((id(":Beast"), "label".into(), EntityKind::Class))
+    );
+    assert_eq!(
+        get(":cat"),
+        Some((id(":Felis"), "synonym".into(), EntityKind::Class))
+    );
+    // "Dogg" and "Dogs" are equally close to "Dog": the names alone pick the first IRI, the
+    // structure picks the class under the anchored parent.
+    assert_eq!(get(":dog").map(|x| x.0), Some(id(":Hound")));
+    let plain = align(&a, &b, &AlignOptions::new().with_structural(false)).unwrap();
+    let dog_plain = plain
+        .iter()
+        .find(|c| c.source == id(":dog"))
+        .expect("dog is aligned");
+    assert_eq!(dog_plain.target, id(":Agate"));
+    // Properties are named by their local names when they have no label.
+    assert_eq!(get(":owns").map(|x| x.2), Some(EntityKind::Property));
+    let lexical = align(&a, &b, &AlignOptions::new().with_structural(false)).unwrap();
+    assert!(lexical.iter().all(|c| c.matcher != "structural"));
+    let none = align(&a, &b, &AlignOptions::new().with_properties(false)).unwrap();
+    assert!(none.iter().all(|c| c.kind == EntityKind::Class));
+}
+
+#[test]
+fn subsumptions_are_proposed_from_label_containment() {
+    let a = labelled(
+        &[(":viral", "Viral Hepatitis"), (":liver", "Liver")],
+        &[],
+        &[],
+    );
+    let b = labelled(&[(":hep", "Hepatitis"), (":liver", "liver")], &[], &[]);
+    let found = align(&a, &b, &AlignOptions::new().with_subsumptions(true)).unwrap();
+    let sub = found
+        .iter()
+        .find(|c| c.relation == Relation::Subsumed)
+        .expect("a subsumption");
+    assert_eq!(
+        (
+            sub.source.as_str(),
+            sub.target.as_str(),
+            sub.matcher.as_str()
+        ),
+        (&*id(":viral"), &*id(":hep"), "containment")
+    );
+    assert_eq!(sub.triple(Vocabulary::Owl).1, id("rdfs:subClassOf"));
+    assert_eq!(sub.triple(Vocabulary::Skos).1, id("skos:broadMatch"));
+    assert!(
+        align(&a, &b, &AlignOptions::new())
+            .unwrap()
+            .iter()
+            .all(|c| c.relation == Relation::Equivalent)
+    );
+}
+
+#[test]
+fn generated_pairs_are_reproducible_and_checked() {
+    let options = PairOptions::new().with_classes(40);
+    let p = generate_pair(7, &options).unwrap();
+    let q = generate_pair(7, &options).unwrap();
+    assert_eq!(p.a.content_digest(), q.a.content_digest());
+    assert_eq!(p.b.content_digest(), q.b.content_digest());
+    assert_eq!(p.reference, q.reference);
+    let r = generate_pair(8, &options).unwrap();
+    assert_ne!(p.b.content_digest(), r.b.content_digest());
+    for c in &p.reference {
+        assert!(p.a.has_node(&c.source) && p.b.has_node(&c.target), "{c}");
+        assert!(c.source.starts_with(NAMESPACE_A) && c.target.starts_with(NAMESPACE_B));
+    }
+    assert!(generate_pair(1, &PairOptions::new().with_label_noise(1.5)).is_err());
+    assert!(generate_pair(1, &PairOptions::new().with_classes(0)).is_err());
+    // Both ontologies are RDF that the writer accepts, and coherent on their own.
+    for s in [&p.a, &p.b] {
+        crate::rdf::serialize(s, crate::rdf::Format::Turtle, &crate::rdf::Prefixes::new()).unwrap();
+        assert!(reason(s, Profile::OwlRl).unsatisfiable_classes().is_empty());
+    }
+}
+
+#[test]
+fn alignment_recovers_generated_reference_alignments() {
+    let (mut structural, mut lexical) = ((0.0, 0.0), (0.0, 0.0));
+    for seed in 0..4 {
+        let pair = generate_pair(seed, &PairOptions::new()).unwrap();
+        let found = align(&pair.a, &pair.b, &AlignOptions::new()).unwrap();
+        let e = evaluate(&found, &pair.reference);
+        assert!(e.f1 >= 0.8, "seed {seed}: {e:?}");
+        assert_eq!(e.true_positives + e.false_negatives, pair.reference.len());
+        structural.0 += e.precision;
+        structural.1 += e.recall;
+        let lex = align(
+            &pair.a,
+            &pair.b,
+            &AlignOptions::new().with_structural(false),
+        )
+        .unwrap();
+        let e = evaluate(&lex, &pair.reference);
+        lexical.0 += e.precision;
+        lexical.1 += e.recall;
+        let clean = generate_pair(seed, &PairOptions::new().with_label_noise(0.0)).unwrap();
+        let e = evaluate(
+            &align(&clean.a, &clean.b, &AlignOptions::new()).unwrap(),
+            &clean.reference,
+        );
+        assert!(e.f1 >= 0.97, "seed {seed} without label noise: {e:?}");
+    }
+    assert!(structural.0 > lexical.0, "{structural:?} {lexical:?}");
+    let e = evaluate(&[], &[]);
+    assert_eq!((e.precision, e.recall, e.f1), (1.0, 1.0, 1.0));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Repair.
+
+fn eq(source: &str, target: &str, confidence: f64) -> Correspondence {
+    Correspondence::new(
+        id(source),
+        id(target),
+        Relation::Equivalent,
+        EntityKind::Class,
+        confidence,
+        "test",
+    )
+}
+
+fn classes(names: &[&str], disjoint: &[(&str, &str)], edges: &[(&str, &str)]) -> Snapshot {
+    let mut g = Graph::new_multi(true);
+    for c in names {
+        add(&mut g, c, "rdf:type", "owl:Class");
+    }
+    for (x, y) in disjoint {
+        add(&mut g, x, "owl:disjointWith", y);
+    }
+    for (x, y) in edges {
+        add(&mut g, x, "rdfs:subClassOf", y);
+    }
+    g.commit("")
+}
+
+/// Whether the union plus the kept correspondences leaves no class unsatisfiable that the
+/// union alone leaves satisfiable.
+fn coherent(a: &Snapshot, b: &Snapshot, kept: &[Correspondence]) -> bool {
+    let mut g = integrate::union(a, b, "").unwrap().branch();
+    let before = reason(&g.commit(""), Profile::OwlRl).unsatisfiable_classes();
+    for c in kept {
+        let (s, p, o) = c.triple(Vocabulary::Owl);
+        put(&mut g, &s, &p, &o);
+    }
+    let after = reason(&g.commit(""), Profile::OwlRl).unsatisfiable_classes();
+    after.iter().all(|c| before.contains(c))
+}
+
+#[test]
+fn repair_removes_the_cheapest_conflicting_correspondence() {
+    let a = classes(&[":X", ":Y"], &[(":X", ":Y")], &[]);
+    let b = classes(&[":Z"], &[], &[]);
+    let alignment = [eq(":Y", ":Z", 0.6), eq(":X", ":Z", 0.9)];
+    for method in [
+        RepairMethod::Auto,
+        RepairMethod::Greedy,
+        RepairMethod::Exact,
+    ] {
+        let r = repair(
+            &a,
+            &b,
+            &alignment,
+            &RepairOptions::new().with_method(method),
+        )
+        .unwrap();
+        assert_eq!(
+            r.removed_correspondences(),
+            vec![alignment[0].clone()],
+            "{method:?}"
+        );
+        assert_eq!(r.loss, 600_000);
+        assert_eq!(r.unsatisfiable, vec![id(":X"), id(":Y"), id(":Z")]);
+        assert!(r.preexisting.is_empty());
+        assert_eq!(r.optimal, method != RepairMethod::Greedy, "{method:?}");
+        // Every removal is explained by a conflict whose derivation rests on its triple.
+        for removal in &r.removed {
+            assert!(!removal.conflicts.is_empty());
+            for &k in &removal.conflicts {
+                let conflict = &r.conflicts[k];
+                assert!(conflict.correspondences.contains(&removal.index));
+                assert_eq!(conflict.explanation[0].relation, "unsat");
+                let (s, p, o) = r.alignment[removal.index].triple(Vocabulary::Owl);
+                assert!(
+                    conflict
+                        .explanation
+                        .iter()
+                        .any(|st| st.kind == ExplanationKind::Asserted
+                            && st.fact == [s.clone(), p.clone(), o.clone()])
+                );
+            }
+        }
+        assert!(coherent(&a, &b, &r.kept_correspondences()));
+    }
+}
+
+#[test]
+fn exact_repair_beats_greedy_when_confidences_mislead() {
+    // X1 is disjoint with X2 and X3: X1 ≡ Z conflicts with both other correspondences, which
+    // agree with each other. Greedy keeps the most confident one and loses 1.0; the minimum
+    // loses 0.9.
+    let a = classes(
+        &[":X1", ":X2", ":X3"],
+        &[(":X1", ":X2"), (":X1", ":X3")],
+        &[],
+    );
+    let b = classes(&[":Z"], &[], &[]);
+    let alignment = [
+        eq(":X1", ":Z", 0.9),
+        eq(":X2", ":Z", 0.5),
+        eq(":X3", ":Z", 0.5),
+    ];
+    let exact = repair(&a, &b, &alignment, &RepairOptions::new()).unwrap();
+    assert_eq!(exact.method, RepairMethod::Exact);
+    assert!(exact.optimal);
+    assert_eq!(exact.removed_correspondences(), vec![alignment[0].clone()]);
+    assert_eq!(exact.loss, 900_000);
+    assert_eq!(exact.conflicts.len(), 2);
+    let greedy = repair(
+        &a,
+        &b,
+        &alignment,
+        &RepairOptions::new().with_method(RepairMethod::Greedy),
+    )
+    .unwrap();
+    assert_eq!(greedy.loss, 1_000_000);
+    assert!(!greedy.optimal);
+    for r in [&exact, &greedy] {
+        assert!(coherent(&a, &b, &r.kept_correspondences()));
+    }
+    // Out of reach: an error for Exact, the greedy repair with the reason for Auto.
+    let small = RepairOptions::new().with_exact_limit(1);
+    assert!(matches!(
+        repair(&a, &b, &alignment, &small.with_method(RepairMethod::Exact)),
+        Err(crate::Error::LimitExceeded(_))
+    ));
+    let auto = repair(&a, &b, &alignment, &small).unwrap();
+    assert_eq!(auto.method, RepairMethod::Greedy);
+    assert!(auto.reason.as_deref().unwrap().contains("exact_limit"));
+}
+
+#[test]
+fn preexisting_unsatisfiability_is_left_alone() {
+    let a = classes(
+        &[":X", ":Y", ":Bad"],
+        &[(":X", ":Y")],
+        &[(":Bad", ":X"), (":Bad", ":Y")],
+    );
+    let b = classes(&[":Q"], &[], &[]);
+    let alignment = [eq(":Bad", ":Q", 0.5), eq(":X", ":Q", 0.4)];
+    let r = repair(&a, &b, &alignment, &RepairOptions::new()).unwrap();
+    assert_eq!(r.preexisting, vec![id(":Bad")]);
+    // Q ≡ Bad makes Q unsatisfiable; X ≡ Q alone is harmless.
+    assert_eq!(r.removed_correspondences(), vec![alignment[0].clone()]);
+    assert!(coherent(&a, &b, &r.kept_correspondences()));
+    // Bad requests are refused.
+    assert!(repair(&a, &b, &[eq(":X", ":Q", 1.5)], &RepairOptions::new()).is_err());
+    assert!(
+        repair(
+            &a,
+            &b,
+            &[eq(":X", ":Q", 0.5), eq(":X", ":Q", 0.7)],
+            &RepairOptions::new()
+        )
+        .is_err()
+    );
+    let none = repair(&a, &b, &[], &RepairOptions::new()).unwrap();
+    assert!(none.removed.is_empty() && none.optimal);
+}
+
+/// The minimum-weight repair by enumeration: smallest weight, fewest correspondences, then
+/// the smallest sorted index list.
+fn brute_force(a: &Snapshot, b: &Snapshot, alignment: &[Correspondence]) -> (u64, Vec<usize>) {
+    let mut best: Option<(u64, usize, Vec<usize>)> = None;
+    for mask in 0u32..(1 << alignment.len()) {
+        let removed: Vec<usize> = (0..alignment.len())
+            .filter(|i| mask & (1 << i) != 0)
+            .collect();
+        let weight: u64 = removed.iter().map(|&i| alignment[i].weight()).sum();
+        if best
+            .as_ref()
+            .is_some_and(|b| (weight, removed.len(), &removed) >= (b.0, b.1, &b.2))
+        {
+            continue;
+        }
+        let kept: Vec<Correspondence> = (0..alignment.len())
+            .filter(|i| mask & (1 << i) == 0)
+            .map(|i| alignment[i].clone())
+            .collect();
+        if coherent(a, b, &kept) {
+            best = Some((weight, removed.len(), removed));
+        }
+    }
+    let b = best.expect("removing everything is a repair");
+    (b.0, b.2)
+}
+
+#[test]
+fn exact_repairs_are_minimal_against_brute_force() {
+    let mut conflicted = 0;
+    for seed in 0..8u64 {
+        let mut rng = Rng::new(seed);
+        let names_a: Vec<String> = (0..5).map(|i| format!(":a{i}")).collect();
+        let names_b: Vec<String> = (0..4).map(|i| format!(":b{i}")).collect();
+        let pick = |rng: &mut Rng, v: &[String]| v[rng.below(v.len() as u64) as usize].clone();
+        let mut ga = Graph::new_multi(true);
+        let mut gb = Graph::new_multi(true);
+        for (g, names) in [(&mut ga, &names_a), (&mut gb, &names_b)] {
+            for (k, n) in names.iter().enumerate() {
+                put(g, &id(n), &id("rdf:type"), &id("owl:Class"));
+                if k > 0 {
+                    let parent = names[rng.below(k as u64) as usize].clone();
+                    put(g, &id(n), &id("rdfs:subClassOf"), &id(&parent));
+                }
+            }
+            for _ in 0..2 {
+                let (x, y) = (pick(&mut rng, names), pick(&mut rng, names));
+                if x != y {
+                    put(g, &id(&x), &id("owl:disjointWith"), &id(&y));
+                }
+            }
+        }
+        let (a, b) = (ga.commit("a"), gb.commit("b"));
+        let mut alignment: Vec<Correspondence> = Vec::new();
+        while alignment.len() < 7 {
+            let (x, y) = (pick(&mut rng, &names_a), pick(&mut rng, &names_b));
+            let confidence = (1 + rng.below(9)) as f64 / 10.0;
+            let relation = match rng.below(4) {
+                0 => Relation::Subsumed,
+                1 => Relation::Subsumes,
+                _ => Relation::Equivalent,
+            };
+            let c = Correspondence::new(
+                id(&x),
+                id(&y),
+                relation,
+                EntityKind::Class,
+                confidence,
+                "random",
+            );
+            if alignment
+                .iter()
+                .all(|d| d.triple(Vocabulary::Owl) != c.triple(Vocabulary::Owl))
+            {
+                alignment.push(c);
+            }
+        }
+        let r = repair(&a, &b, &alignment, &RepairOptions::new()).unwrap();
+        assert!(r.optimal && r.method == RepairMethod::Exact);
+        assert!(coherent(&a, &b, &r.kept_correspondences()), "seed {seed}");
+        let (weight, removed) = brute_force(&a, &b, &r.alignment);
+        assert_eq!(r.loss, weight, "seed {seed}");
+        let got: Vec<usize> = r.removed.iter().map(|x| x.index).collect();
+        assert_eq!(got, removed, "seed {seed}");
+        conflicted += usize::from(!r.removed.is_empty());
+        // The greedy repair is coherent and maximal: putting back any removed correspondence
+        // breaks coherence.
+        let g = repair(
+            &a,
+            &b,
+            &alignment,
+            &RepairOptions::new().with_method(RepairMethod::Greedy),
+        )
+        .unwrap();
+        let kept = g.kept_correspondences();
+        assert!(coherent(&a, &b, &kept), "seed {seed}");
+        assert!(g.loss >= r.loss);
+        for removal in &g.removed {
+            let mut more = kept.clone();
+            more.push(g.alignment[removal.index].clone());
+            assert!(
+                !coherent(&a, &b, &more),
+                "seed {seed}: greedy dropped a harmless correspondence"
+            );
+        }
+    }
+    assert!(conflicted >= 3, "{conflicted}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Integration.
+
+#[test]
+fn integration_records_provenance_and_builds_a_taxonomy() {
+    let a = labelled(
+        &[(":a/Animal", "Animal"), (":a/Cat", "Cat")],
+        &[(":a/Cat", ":a/Animal")],
+        &[],
+    );
+    let b = labelled(
+        &[
+            (":b/Beast", "Animal"),
+            (":b/Dog", "Dog"),
+            (":b/Kitty", "Cat"),
+        ],
+        &[(":b/Dog", ":b/Beast"), (":b/Kitty", ":b/Beast")],
+        &[],
+    );
+    let found = align(&a, &b, &AlignOptions::new()).unwrap();
+    assert_eq!(found.len(), 2);
+    let out = integrate(&a, &b, &found, &IntegrateOptions::new()).unwrap();
+    assert_eq!(out.snapshot.parent_id(), Some(a.version_id()));
+    let view = crate::rdf::RdfView::new(&out.snapshot).unwrap();
+    let attrs = view
+        .annotations(
+            &id(":a/Animal"),
+            &id("owl:equivalentClass"),
+            &id(":b/Beast"),
+            None,
+        )
+        .expect("the correspondence's triple");
+    assert_eq!(attrs.get("confidence"), Some(&Value::Float(1.0)));
+    assert_eq!(attrs.get("matcher"), Some(&Value::Str("label".into())));
+    assert_eq!(
+        attrs.get("provenance"),
+        Some(&Value::Str("chronograph.ontology".into()))
+    );
+    // Every triple of b is there, with its IRIs (and namespaces) unchanged.
+    for q in crate::rdf::RdfView::new(&b).unwrap().quads() {
+        assert!(view.contains(q.subject(), q.predicate(), q.object(), None));
+    }
+    let ttl = crate::rdf::serialize(
+        &out.snapshot,
+        crate::rdf::Format::Turtle,
+        &crate::rdf::Prefixes::new(),
+    )
+    .unwrap();
+    assert!(
+        ttl.contains("attr:confidence 1.0E0") && ttl.contains("attr:matcher \"label\""),
+        "{ttl}"
+    );
+    // The taxonomy: three groups, Cat and Dog under Animal.
+    let t = &out.taxonomy;
+    assert_eq!(t.node_count(), 3);
+    let animal = id(":a/Animal");
+    let cat = id(":a/Cat");
+    assert!(t.has_edge(&cat, &animal) && t.has_edge(&id(":b/Dog"), &animal));
+    assert_eq!(t.edge_count(), 2);
+    assert_eq!(
+        t.node_attr(&cat, "members").unwrap(),
+        Some(Value::List(
+            vec![
+                Value::Str(cat.as_str().into()),
+                Value::Str(id(":b/Kitty").into())
+            ]
+            .into()
+        ))
+    );
+    let r = &out.report;
+    assert_eq!(
+        (
+            r.correspondences,
+            r.written,
+            r.removed,
+            r.groups,
+            r.merged_groups
+        ),
+        (2, 2, 0, 3, 2)
+    );
+    assert!(r.cross_subsumptions >= 2 && r.unsatisfiable.is_empty());
+    // With the SKOS vocabulary the classes stay apart.
+    let skos = integrate(
+        &a,
+        &b,
+        &found,
+        &IntegrateOptions::new().with_vocabulary(Vocabulary::Skos),
+    )
+    .unwrap();
+    assert_eq!(skos.report.groups, 5);
+    assert!(crate::rdf::RdfView::new(&skos.snapshot).unwrap().contains(
+        &id(":a/Cat"),
+        &id("skos:exactMatch"),
+        &id(":b/Kitty"),
+        None
+    ));
+}
+
+#[test]
+fn integration_repairs_incoherent_alignments() {
+    let a = classes(
+        &[":X1", ":X2", ":X3"],
+        &[(":X1", ":X2"), (":X1", ":X3")],
+        &[],
+    );
+    let b = classes(&[":Z"], &[], &[]);
+    let alignment = [
+        eq(":X1", ":Z", 0.9),
+        eq(":X2", ":Z", 0.5),
+        eq(":X3", ":Z", 0.5),
+    ];
+    let out = integrate(&a, &b, &alignment, &IntegrateOptions::new()).unwrap();
+    assert!(out.report.unsatisfiable.is_empty());
+    assert_eq!(out.report.removed, 1);
+    assert_eq!(out.correspondences.len(), 2);
+    let raw = integrate(
+        &a,
+        &b,
+        &alignment,
+        &IntegrateOptions::new().with_repair(false),
+    )
+    .unwrap();
+    assert!(!raw.report.unsatisfiable.is_empty() && raw.repair.is_none());
+}
