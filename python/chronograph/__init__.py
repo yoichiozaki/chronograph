@@ -126,6 +126,7 @@ from chronograph._native import (
     triangles,
 )
 from chronograph._query import QueryResult, query
+from chronograph._standing import QueryChanges, StandingQuery, standing_query
 from chronograph._types import AttrInput, AttrValue
 
 __all__ = [
@@ -173,6 +174,7 @@ __all__ = [
     "ParallelEdgeExistsError",
     "ParallelEdgeNotFoundError",
     "Paths",
+    "QueryChanges",
     "QueryResult",
     "QuerySyntaxError",
     "RdfSyntaxError",
@@ -189,6 +191,7 @@ __all__ = [
     "SnapshotFormatError",
     "SourceMissingError",
     "SpanningForest",
+    "StandingQuery",
     "StrongComponents",
     "Transaction",
     "Triangles",
@@ -229,6 +232,7 @@ __all__ = [
     "shortest_path",
     "spanning_forest",
     "sssp",
+    "standing_query",
     "strong_components",
     "strongly_connected_components",
     "to_networkx",

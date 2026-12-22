@@ -253,7 +253,8 @@ class SinkMissingError(_NodeDetail):
 
 
 class IndexMismatchError(InvalidValueError):
-    """Two shortest-path indexes cannot be compared: different roots or directions."""
+    """Two indexes cannot be compared: shortest-path indexes with different roots or directions,
+    or versions of different standing queries."""
 
 
 class GraphKindError(InvalidValueError):

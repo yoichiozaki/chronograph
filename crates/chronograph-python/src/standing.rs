@@ -1,0 +1,204 @@
+//! Bindings of standing queries: ``_StandingQuery`` and ``_standing_query``, wrapped by
+//! ``chronograph._standing``.
+
+use chronograph_core as core;
+use core::query::{QueryChanges, StandingOptions, StandingQuery, StandingStats};
+use pyo3::prelude::*;
+use pyo3::types::{PyDict, PyList};
+
+use crate::attrs::value_to_py;
+use crate::{PySnapshot, exc, parse_policy, query};
+
+fn stats<'py>(py: Python<'py>, s: &StandingStats) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("mode", s.mode.as_str())?;
+    d.set_item("reason", s.reason.as_deref())?;
+    d.set_item("version_steps", s.version_steps)?;
+    d.set_item("changed_nodes", s.changed_nodes)?;
+    d.set_item("changed_edges", s.changed_edges)?;
+    d.set_item("seeds", s.seeds)?;
+    d.set_item("delta_rows", s.delta_rows)?;
+    d.set_item("added_rows", s.added_rows)?;
+    d.set_item("removed_rows", s.removed_rows)?;
+    d.set_item("affected_groups", s.affected_groups)?;
+    d.set_item("work", s.work)?;
+    d.set_item("copied_blocks", s.copied_blocks)?;
+    Ok(d)
+}
+
+/// ``(version_id, added rows, removed rows)``.
+type Changes<'py> = (String, Bound<'py, PyList>, Bound<'py, PyList>);
+
+fn changes<'py>(py: Python<'py>, c: &QueryChanges) -> PyResult<Changes<'py>> {
+    Ok((
+        c.version_id.to_string(),
+        query::rows(py, &c.added)?,
+        query::rows(py, &c.removed)?,
+    ))
+}
+
+/// A query maintained across versions (wrapped by ``chronograph.StandingQuery``).
+#[pyclass(
+    name = "_StandingQuery",
+    module = "chronograph._native",
+    frozen,
+    weakref
+)]
+pub(crate) struct PyStandingQuery {
+    inner: StandingQuery,
+}
+
+#[pymethods]
+impl PyStandingQuery {
+    /// Column names.
+    #[getter]
+    fn columns(&self) -> Vec<String> {
+        self.inner.columns().to_vec()
+    }
+
+    /// The rows of the result, as tuples.
+    fn rows<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let me = self.inner.clone();
+        let result = py.detach(move || me.result());
+        query::rows(py, &result.rows)
+    }
+
+    /// Number of rows of the result.
+    #[getter]
+    fn row_count(&self) -> usize {
+        self.inner.row_count()
+    }
+
+    /// The query's text.
+    #[getter]
+    fn text(&self) -> String {
+        self.inner.text().to_string()
+    }
+
+    /// The query's parameters.
+    #[getter]
+    fn params<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        for (k, v) in self.inner.params() {
+            d.set_item(k, value_to_py(py, v)?)?;
+        }
+        Ok(d)
+    }
+
+    /// Whether at() maintains the result incrementally.
+    #[getter]
+    fn maintained(&self) -> bool {
+        self.inner.is_maintained()
+    }
+
+    /// "build", "incremental" or "rebuild".
+    #[getter]
+    fn mode(&self) -> &'static str {
+        self.inner.mode().as_str()
+    }
+
+    /// "conservative" or "dynamic".
+    #[getter]
+    fn policy(&self) -> &'static str {
+        self.inner.policy().as_str()
+    }
+
+    /// Work counters of the operation that produced this version (a new dict on every access).
+    #[getter]
+    fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        stats(py, self.inner.stats())
+    }
+
+    /// Version this standing query describes.
+    #[getter]
+    fn version_id(&self) -> String {
+        self.inner.version_id().to_string()
+    }
+
+    /// The snapshot this standing query describes.
+    #[getter]
+    fn snapshot(&self) -> PySnapshot {
+        PySnapshot {
+            inner: self.inner.snapshot().clone(),
+        }
+    }
+
+    /// The standing query for a descendant snapshot (or the same version).
+    fn at(&self, py: Python<'_>, target: PyRef<'_, PySnapshot>) -> PyResult<PyStandingQuery> {
+        let (me, snap) = (self.inner.clone(), target.inner.clone());
+        py.detach(move || me.at(&snap))
+            .map(|inner| PyStandingQuery { inner })
+            .map_err(|e| query::error(self.inner.text(), e))
+    }
+
+    /// ``(version_id, added, removed)`` from this version to ``other``.
+    fn changes<'py>(
+        &self,
+        py: Python<'py>,
+        other: PyRef<'_, PyStandingQuery>,
+    ) -> PyResult<Changes<'py>> {
+        let (a, b) = (self.inner.clone(), other.inner.clone());
+        if a.text() != b.text() || a.params() != b.params() {
+            return Err(exc::IndexMismatchError::new_err((
+                "changes() compares two versions of one standing query: the texts or the \
+                 parameters differ",
+            )));
+        }
+        let c = py.detach(move || a.changes(&b)).map_err(crate::to_py_err)?;
+        changes(py, &c)
+    }
+
+    /// ``[(version_id, added, removed), ...]`` along ``versions``.
+    fn timeline<'py>(
+        &self,
+        py: Python<'py>,
+        versions: Vec<PyRef<'_, PySnapshot>>,
+    ) -> PyResult<Vec<Changes<'py>>> {
+        let me = self.inner.clone();
+        let snaps: Vec<core::Snapshot> = versions.iter().map(|s| s.inner.clone()).collect();
+        let line = py
+            .detach(move || me.timeline(&snaps))
+            .map_err(|e| query::error(self.inner.text(), e))?;
+        line.iter().map(|c| changes(py, c)).collect()
+    }
+
+    /// The same standing query with another update policy for future at() calls. O(1).
+    fn with_policy(&self, policy: &str) -> PyResult<PyStandingQuery> {
+        Ok(PyStandingQuery {
+            inner: self.inner.with_policy(parse_policy(policy)?),
+        })
+    }
+
+    fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __deepcopy__<'a>(slf: PyRef<'a, Self>, _memo: &Bound<'_, PyAny>) -> PyRef<'a, Self> {
+        slf
+    }
+}
+
+/// Evaluates a query on a snapshot as a standing query (see ``chronograph.standing_query``).
+#[pyfunction]
+#[pyo3(signature = (snapshot, text, params = None, policy = "conservative"))]
+fn _standing_query(
+    py: Python<'_>,
+    snapshot: PyRef<'_, PySnapshot>,
+    text: &str,
+    params: Option<&Bound<'_, PyAny>>,
+    policy: &str,
+) -> PyResult<PyStandingQuery> {
+    let values = query::params(params)?;
+    let options = StandingOptions::new().with_policy(parse_policy(policy)?);
+    let (snap, owned) = (snapshot.inner.clone(), text.to_owned());
+    py.detach(move || StandingQuery::build_with(&snap, &owned, &values, options))
+        .map(|inner| PyStandingQuery { inner })
+        .map_err(|e| query::error(text, e))
+}
+
+/// Adds ``_StandingQuery`` and ``_standing_query`` to the extension module.
+pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<PyStandingQuery>()?;
+    m.add_function(wrap_pyfunction!(_standing_query, m)?)?;
+    Ok(())
+}

@@ -28,6 +28,7 @@ mod query;
 mod rdf;
 mod repo;
 mod spanning;
+mod standing;
 
 use attrs::{Slot, Target, attrs_to_dict, check_key, extract_attrs, option_to_py, to_value};
 
@@ -3267,6 +3268,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     dominators::register(m)?;
     datalog::register(m)?;
     query::register(m)?;
+    standing::register(m)?;
     m.add_function(wrap_pyfunction!(diff, m)?)?;
     m.add_function(wrap_pyfunction!(common_ancestor, m)?)?;
     m.add_function(wrap_pyfunction!(diff_since_common_ancestor, m)?)?;
