@@ -484,11 +484,13 @@ fresh build's and are not exposed.
   add up to `value`), `source`, `sink`. `source == sink` raises `InvalidValueError`; `at` to a
   version without the source or the sink raises `SourceMissingError` / `SinkMissingError`.
   Insertions and capacity increases are incremental under both policies (`stats["reused_cut"]` is
-  `True` when the previous cut was proved still minimal by a local search); conservative rebuilds
-  on any removal or capacity decrease, dynamic repairs them by cutting the flow back and rerouting
-  it. Repairs whose rerouting searches exceed their [work budget](#work-budgets) rebuild with a
-  reason; the Dinic phases that follow are not budgeted, and a warm start can need more of them
-  than a fresh solve on the same version.
+  `True` when the previous cut was proved still minimal by a local search), except that a flow of
+  value 0 leaves nothing to continue from: an update whose search reaches the sink, or exceeds its
+  [work budget](#work-budgets), solves from zero and reports a rebuild with a reason. Conservative
+  rebuilds on any removal or capacity decrease, dynamic repairs them by cutting the flow back and
+  rerouting it. Repairs whose rerouting searches exceed their [work budget](#work-budgets) rebuild
+  with a reason; the Dinic phases that follow are not budgeted, and a warm start can need more of
+  them than a fresh solve on the same version.
 
 #### Work budgets
 
@@ -506,6 +508,7 @@ first). One update rebuilds with a reason as soon as its work would exceed:
 | `Triangles` | entries scanned | `max(4096, 2 (bound + 2m))` |
 | `CoreNumbers` | entries scanned plus k-order positions reassigned | `max(4096, bound + 2m)` |
 | `MaxFlow` (dynamic repairs) | entries examined by the rerouting searches | `max(4096, 4 (bound + 2m))` |
+| `MaxFlow` (previous flow 0, insertions and increases only) | entries examined by the search from the new residual arcs leaving the old source side | `max(4096, ⌊s · m / (2n)⌋)`: an eighth of a level search over the old source side (`s` nodes; `n`: the target's node count) |
 
 Because of the floors, work below 1,024 (or 4,096) entries never exhausts a budget, however small
 the graph: inserting every edge of a 10-node graph does not make `Triangles` or `CoreNumbers`

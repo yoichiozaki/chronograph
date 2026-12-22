@@ -298,6 +298,85 @@ fn update_stats_do_not_depend_on_hash_order() {
 }
 
 #[test]
+fn a_zero_flow_is_solved_from_zero_once_the_sink_is_reachable() {
+    // s -> a and b -> t are not connected: the flow is 0 and the source side is {s, a}.
+    let mut g = Graph::directed();
+    g.add_nodes(["s", "a", "b", "c", "t"]).unwrap();
+    g.add_edges([("s", "a", 2), ("b", "t", 3)]).unwrap();
+    let index = MaxFlow::build_with(&g.commit("apart"), "s", "t", UpdatePolicy::Dynamic).unwrap();
+    assert_eq!(
+        (index.value(), side(&index)),
+        (0, vec!["a".into(), "s".into()])
+    );
+    // a -> c only grows the source side: the cut is reused.
+    let mut w = g.commit("").branch();
+    w.add_edge("a", "c", 1).unwrap();
+    let grown = index.at(&w.commit("spur")).unwrap();
+    let s = grown.stats();
+    assert!(s.reused_cut && s.mode == UpdateMode::Incremental, "{s:?}");
+    assert_eq!(side(&grown), ["a", "c", "s"]);
+    // a -> b connects the source to the sink. The search reads b's two lists (out: t, in: a)
+    // and tests both entries, then reaches t: nothing of the zero flow can be reused, so the
+    // index solves from zero and reports a rebuild with the search's four entries.
+    g.add_edge("a", "b", 1).unwrap();
+    let target = g.commit("bridge");
+    let moved = index.at(&target).unwrap();
+    let fresh = max_flow(&target, "s", "t").unwrap();
+    let s = moved.stats();
+    assert_eq!(moved.mode(), UpdateMode::Rebuild, "{s:?}");
+    assert!(
+        s.reason.as_deref().unwrap().contains("previous flow was 0"),
+        "{s:?}"
+    );
+    assert!(!s.reused_cut, "{s:?}");
+    assert_eq!(s.scanned_edges, 4 + fresh.stats().scanned_edges, "{s:?}");
+    assert_eq!((s.phases, s.augmenting_paths), (fresh.stats().phases, 1));
+    assert_eq!((moved.value(), side(&moved)), (1, side(&fresh)));
+    assert_eq!(moved.cut_edges(), fresh.cut_edges());
+    // A nonzero flow still continues from the previous flow.
+    g.add_edge("s", "b", 4).unwrap();
+    let wider = moved.at(&g.commit("second route")).unwrap();
+    assert_eq!((wider.mode(), wider.value()), (UpdateMode::Incremental, 3));
+}
+
+#[test]
+fn a_zero_flow_bounds_the_search_for_new_paths() {
+    // The source side is {s}; a new arc opens a 3,000-node chain that never reaches the sink.
+    // Searching it costs four entries per node, over the budget of max(4096, |S| m / (2 n)) =
+    // 4096 entries, so the index solves from zero (the same single level search a fresh build
+    // runs) instead of finishing the search.
+    let names: Vec<String> = (0..3_000).map(|i| format!("c{i:04}")).collect();
+    let mut g = Graph::directed();
+    g.add_nodes(["s", "t"]).unwrap();
+    g.add_nodes(names.iter().map(String::as_str)).unwrap();
+    for pair in names.windows(2) {
+        g.add_edge(&pair[0], &pair[1], 1).unwrap();
+    }
+    let index = MaxFlow::build(&g.commit("chain"), "s", "t").unwrap();
+    assert_eq!((index.value(), index.source_side().len()), (0, 1));
+    let mut w = g.commit("").branch();
+    w.add_edge("s", &names[2_100], 1).unwrap();
+    let short = w.commit("tail of the chain");
+    let reused = index.at(&short).unwrap();
+    assert!(reused.stats().reused_cut, "{:?}", reused.stats());
+    assert_eq!(reused.source_side().len(), 901);
+    g.add_edge("s", &names[0], 1).unwrap();
+    let target = g.commit("whole chain");
+    let moved = index.at(&target).unwrap();
+    let fresh = max_flow(&target, "s", "t").unwrap();
+    let s = moved.stats();
+    assert_eq!(moved.mode(), UpdateMode::Rebuild, "{s:?}");
+    assert!(s.reason.as_deref().unwrap().contains("budget"), "{s:?}");
+    assert!(
+        s.scanned_edges > fresh.stats().scanned_edges + 4_096
+            && s.scanned_edges <= fresh.stats().scanned_edges + 4_096 + 4,
+        "{s:?}"
+    );
+    assert_eq!((moved.value(), side(&moved)), (0, side(&fresh)));
+    assert_eq!(side(&fresh).len(), 3_001);
+}
+
+#[test]
 fn insertions_that_miss_the_sink_reuse_the_cut() {
     let mut g = Graph::directed();
     g.add_nodes(["s", "a", "b", "c", "d", "t"]).unwrap();
