@@ -59,7 +59,10 @@ TEMPORAL = "crates/chronograph-core/src/algorithms/temporal.rs"
 REPO = "crates/chronograph-core/src/repo.rs"
 REMOTE = "crates/chronograph-core/src/remote.rs"
 MULTI = "crates/chronograph-core/src/multi.rs"
-QUERY = "crates/chronograph-core/src/query/exec.rs"
+QUERY = "crates/chronograph-core/src/query/matcher.rs"
+QUERY_UPDATE = "crates/chronograph-core/src/query/update.rs"
+QUERY_STORE = "crates/chronograph-core/src/query/store.rs"
+QUERY_API = "crates/chronograph-core/src/query/mod.rs"
 INCREMENTAL = "crates/chronograph-core/src/incremental.rs"
 WASM_CONVERT = "crates/chronograph-wasm/src/convert.rs"
 WASM_API = "crates/chronograph-wasm/src/api.rs"
@@ -321,7 +324,7 @@ MUTATIONS = [
     Mutation(
         "a query binds the same edge twice in one MATCH",
         QUERY,
-        "                        if self.used[c].contains(&(tail, head))\n"
+        "                        if self.used.contains(&(tail, head))\n"
         "                            || !self.edge_fits(rel, tail, head, row)?",
         "                        if false\n                            || !self.edge_fits(rel, tail, head, row)?",
         "query_relationships_are_used_once",
@@ -332,6 +335,43 @@ MUTATIONS = [
         "            if max.is_none_or(|m| len < m) {",
         "            if max.is_none_or(|m| len < m) && len < min {",
         "query_variable_length_reaches_the_maximum",
+    ),
+    Mutation(
+        "SET applies conflicting values for one property (the last one wins)",
+        QUERY_UPDATE,
+        "            Some(previous) if *previous != value => {",
+        "            Some(previous) if false && *previous != value => {",
+        "execute_set_conflicts_are_errors",
+    ),
+    Mutation(
+        "DELETE removes a node that keeps relationships without DETACH",
+        QUERY_UPDATE,
+        "                    } else if !edges.contains(&e) {",
+        "                    } else if false && !edges.contains(&e) {",
+        "execute_delete_needs_detach_for_connected_nodes",
+    ),
+    Mutation(
+        "MERGE matches only the nodes that existed before the clause (rows miss earlier creations)",
+        QUERY_STORE,
+        "            .filter(|&v| self.node_alive(v))\n            .peekable();",
+        "            .filter(|&v| self.node_alive(v) && v < self.base_n)\n            .peekable();",
+        "execute_merge_sees_the_rows_before",
+    ),
+    Mutation(
+        "a failing statement applies the changes made before the error",
+        QUERY_API,
+        "    let results = update::run(&mut store, &program, params)?;",
+        "    let results = update::run(&mut store, &program, params);\n"
+        "    store.apply(graph)?;\n"
+        "    let results = results?;",
+        "execute_errors_leave_the_workspace_unchanged",
+    ),
+    Mutation(
+        "generated node IDs do not skip the IDs in use",
+        QUERY_STORE,
+        "            if !self.id_taken(&id) {",
+        "            if true || !self.id_taken(&id) {",
+        "execute_generated_ids_skip_taken_ones",
     ),
     Mutation(
         "the PageRank index gives an added node no residual (teleport and dangling share)",

@@ -850,6 +850,76 @@ fn query_variable_length_reaches_the_maximum() {
     assert_eq!(r.rows, [vec![chronograph_core::Value::Int(3)]]);
 }
 
+fn run(g: &mut Graph, text: &str) -> chronograph_core::Result<chronograph_core::ExecuteResult> {
+    chronograph_core::execute(g, text, &std::collections::BTreeMap::new())
+}
+
+/// A SET clause assigns at once, so two different values for one property are an error.
+#[test]
+fn execute_set_conflicts_are_errors() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b"]).unwrap();
+    g.commit("base");
+    let err = run(&mut g, "MATCH (n), (m) SET n.x = id(m)").unwrap_err();
+    assert!(err.to_string().contains("conflicting SET"), "{err}");
+    assert!(!g.has_uncommitted_edits());
+    let r = run(&mut g, "MATCH (n), (m) SET n.x = 1").unwrap();
+    assert_eq!(r.counters.properties_set, 2);
+}
+
+/// DELETE of a node that keeps a relationship needs DETACH.
+#[test]
+fn execute_delete_needs_detach_for_connected_nodes() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b"]).unwrap();
+    g.add_edge("a", "b", 1).unwrap();
+    assert!(run(&mut g, "MATCH (n) WHERE id(n) = 'a' DELETE n").is_err());
+    assert!(g.has_node("a") && g.has_edge("a", "b"));
+    run(&mut g, "MATCH (n) WHERE id(n) = 'a' DETACH DELETE n").unwrap();
+    assert!(!g.has_node("a") && g.node_count() == 1);
+}
+
+/// MERGE works row by row: a row matches what the rows before it created.
+#[test]
+fn execute_merge_sees_the_rows_before() {
+    let mut g = Graph::directed();
+    let r = run(
+        &mut g,
+        "UNWIND [1, 2, 1, 2] AS i MERGE (n:N {v: i}) RETURN id(n)",
+    )
+    .unwrap();
+    assert_eq!(r.counters.nodes_created, 2);
+    let id = |s: &str| vec![chronograph_core::Value::from(s)];
+    assert_eq!(r.rows, [id("0"), id("1"), id("0"), id("1")]);
+    assert_eq!(g.node_count(), 2);
+}
+
+/// A failing statement leaves the workspace as it was, including the changes of the clauses
+/// before the failure.
+#[test]
+fn execute_errors_leave_the_workspace_unchanged() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b"]).unwrap();
+    g.add_edge("a", "b", 1).unwrap();
+    let base = g.commit("base");
+    let mut w = base.branch();
+    let err = run(&mut w, "CREATE (:T) WITH 1 AS one MATCH (n) DELETE n").unwrap_err();
+    assert!(err.to_string().contains("DETACH"), "{err}");
+    assert!(!w.has_uncommitted_edits());
+    assert_eq!((w.node_count(), w.edge_count()), (2, 1));
+}
+
+/// Generated node IDs count up from the node count and skip the IDs in use.
+#[test]
+fn execute_generated_ids_skip_taken_ones() {
+    let mut g = Graph::directed();
+    g.add_nodes(["2", "x"]).unwrap();
+    let r = run(&mut g, "CREATE (n), (m) RETURN id(n), id(m)").unwrap();
+    let id = chronograph_core::Value::from;
+    assert_eq!(r.rows, [vec![id("3"), id("4")]]);
+    assert!(g.has_node("2") && g.has_node("3") && g.has_node("4"));
+}
+
 /// The PageRank index follows node additions: teleport and dangling mass change everywhere.
 #[test]
 fn pagerank_index_tracks_node_additions() {
