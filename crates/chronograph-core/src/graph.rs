@@ -1260,13 +1260,27 @@ impl Graph {
         };
         let mut ops = Vec::new();
         for group in plan.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
-            ops.clear();
-            ops.extend(
-                group
-                    .iter()
-                    .map(|f| (f.2.node, BucketOp::Insert(f.2.weight()))),
-            );
-            self.change_bucket(group[0].0, group[0].1, &ops, before);
+            let incoming = group[0].1;
+            self.update_entry(group[0].0, |e, st| {
+                let b = if incoming { &mut e.inc } else { &mut e.out };
+                let written = if b.is_empty() {
+                    // Every bucket of a bulk load: built directly.
+                    *b = Bucket::from_sorted_iter(group.iter().map(|f| f.2));
+                    Some(group.len())
+                } else {
+                    ops.clear();
+                    ops.extend(
+                        group
+                            .iter()
+                            .map(|f| (f.2.node, BucketOp::Insert(f.2.weight()))),
+                    );
+                    b.apply(&ops, before)
+                };
+                if let Some(written) = written {
+                    st.buckets_rebuilt += 1;
+                    st.bucket_entries_written += written as u64;
+                }
+            });
         }
     }
 

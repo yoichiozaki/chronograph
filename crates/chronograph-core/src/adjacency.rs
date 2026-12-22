@@ -130,6 +130,16 @@ impl Bucket {
         }
     }
 
+    /// [`Bucket::from_sorted`] for entries an iterator yields; a flat bucket is collected
+    /// straight into its array.
+    pub(crate) fn from_sorted_iter(entries: impl ExactSizeIterator<Item = Adj>) -> Bucket {
+        match entries.len() {
+            0 => Bucket::empty(),
+            1..=FLAT_MAX => Bucket::Flat(entries.collect()),
+            _ => Bucket::from_sorted(entries.collect()),
+        }
+    }
+
     /// Number of entries.
     pub(crate) fn len(&self) -> usize {
         match self {
@@ -514,16 +524,28 @@ pub(crate) struct NeighborIter<'a> {
     rest: std::slice::Iter<'a, Block>,
 }
 
+impl<'a> NeighborIter<'a> {
+    /// The first entry of the next block, once the current one is exhausted (rare: blocks hold
+    /// at least 16 entries, and a flat bucket has no next block).
+    #[cold]
+    fn next_block(&mut self) -> Option<&'a Adj> {
+        loop {
+            self.current = self.rest.next()?.entries.iter();
+            if let Some(a) = self.current.next() {
+                return Some(a);
+            }
+        }
+    }
+}
+
 impl<'a> Iterator for NeighborIter<'a> {
     type Item = &'a Adj;
 
     #[inline]
     fn next(&mut self) -> Option<&'a Adj> {
-        loop {
-            if let Some(a) = self.current.next() {
-                return Some(a);
-            }
-            self.current = self.rest.next()?.entries.iter();
+        match self.current.next() {
+            Some(a) => Some(a),
+            None => self.next_block(),
         }
     }
 
