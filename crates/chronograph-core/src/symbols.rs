@@ -169,6 +169,15 @@ impl NamesView {
             None => unreachable!("handle {h} used before it was interned"),
         }
     }
+
+    /// [`NamesView::arc`] without the clone.
+    #[inline]
+    pub(crate) fn arc_ref(&self, h: Handle) -> &Arc<str> {
+        match self.dir[(h >> CHUNK_BITS) as usize][h as usize & (CHUNK - 1)].get() {
+            Some(s) => s,
+            None => unreachable!("handle {h} used before it was interned"),
+        }
+    }
 }
 
 #[cfg(test)]

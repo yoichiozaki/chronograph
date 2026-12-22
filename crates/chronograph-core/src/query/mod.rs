@@ -172,11 +172,14 @@ mod analysis;
 mod eval;
 mod exec;
 mod matcher;
+mod standing;
 mod store;
 mod syntax;
 mod update;
 mod value;
 mod view;
+
+pub use standing::{QueryChanges, StandingOptions, StandingQuery, StandingStats, standing_query};
 
 use std::collections::BTreeMap;
 
