@@ -5,7 +5,7 @@
 //!        [--kind sssp|conn] [--seed N] [--scenarios K] [--retain-limit K] [--verify all|sample|none]
 //!        [--cohorts local,delete] [--generator gen-v1|gen-v2]
 //! chronograph-bench export --profile smoke --workload ring --kind sssp --out plan.json
-//! chronograph-bench indexes --profile standard --workload ring --index scc|triangles|cores|flow
+//! chronograph-bench indexes --profile standard --workload ring --index scc|triangles|cores|flow|msf
 //!        [--rep N] [--seed N] [--scenarios K] [--verify all|none]
 //! ```
 //!

@@ -48,6 +48,7 @@ STRONG = "crates/chronograph-core/src/strong.rs"
 TRIANGLES = "crates/chronograph-core/src/triangles.rs"
 CORES = "crates/chronograph-core/src/cores.rs"
 FLOW = "crates/chronograph-core/src/flow.rs"
+MSF = "crates/chronograph-core/src/msf.rs"
 GRAPH = "crates/chronograph-core/src/graph.rs"
 DIFF = "crates/chronograph-core/src/diff.rs"
 REAL = "crates/chronograph-core/src/algorithms/real.rs"
@@ -192,6 +193,20 @@ MUTATIONS = [
         "        while self.levels(&mut touched)? {",
         "        if self.levels(&mut touched)? {",
         "max_flow_uses_augmenting_paths_of_every_length",
+    ),
+    Mutation(
+        "spanning forest ties ordered by the larger endpoint ID first",
+        MSF,
+        "        Some(if a < b { (e.w, a, b) } else { (e.w, b, a) })",
+        "        Some(if a < b { (e.w, b, a) } else { (e.w, a, b) })",
+        "spanning_forest_ties_follow_the_id_order",
+    ),
+    Mutation(
+        "the cut rule reconnects with the first crossing edge it reads, not the lightest",
+        MSF,
+        "            .min_by(|x, y| self.order.cmp(**x, **y))",
+        "            .min_by(|_, _| Ordering::Equal)",
+        "spanning_forest_cut_takes_the_lightest_crossing_edge",
     ),
     Mutation(
         "content digest ignores weights",

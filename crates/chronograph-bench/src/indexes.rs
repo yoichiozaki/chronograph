@@ -1,19 +1,20 @@
 //! `chronograph-bench indexes`: fresh builds (B) against incremental `at()` (C) for the 0.3
-//! indexes on the same persistent branches.
+//! indexes and the minimum spanning forest on the same persistent branches.
 //!
 //! For one index kind and one workload the process builds the base graph and the base index
 //! once, then for every scenario of the `insert` and `delete` cohorts branches the base,
 //! applies the scenario's edits, commits, and times `Index::build(target)` (B) and
 //! `base_index.at(target)` (C, dynamic policy) back to back, alternating which runs first.
 //! Outside the timed blocks every C result is compared with the B result on the same version
-//! (component partition, triangle counts per node, core numbers, flow value and minimal cut);
-//! any difference aborts the run.
+//! (component partition, triangle counts per node, core numbers, flow value and minimal cut,
+//! forest edges); any difference aborts the run.
 
 use std::hint::black_box;
 use std::time::Instant;
 
 use chronograph_core::{
-    CoreNumbers, Graph, MaxFlow, Snapshot, StrongComponents, Triangles, UpdatePolicy,
+    CoreNumbers, Graph, MaxFlow, Snapshot, SpanningForest, StrongComponents, Triangles,
+    UpdatePolicy, WeightedEdge,
 };
 use serde_json::{Value, json};
 
@@ -21,13 +22,14 @@ use crate::workload::{self, BaseGraph, Generator, Profile};
 use crate::{Named, apply_lib, ns};
 
 /// The index kinds measured by this command.
-pub const INDEXES: [&str; 4] = ["scc", "triangles", "cores", "flow"];
+pub const INDEXES: [&str; 5] = ["scc", "triangles", "cores", "flow", "msf"];
 
 enum Built {
     Scc(StrongComponents),
     Triangles(Triangles),
     Cores(CoreNumbers),
     Flow(MaxFlow),
+    Msf(SpanningForest),
 }
 
 /// The outputs every incremental result must share with a fresh build.
@@ -37,6 +39,7 @@ enum Answer {
     Triangles(u64, Vec<(std::sync::Arc<str>, u64)>),
     Cores(Vec<(std::sync::Arc<str>, u32)>),
     Flow(u128, Vec<std::sync::Arc<str>>),
+    Msf(u128, Vec<WeightedEdge>),
 }
 
 impl Built {
@@ -47,6 +50,7 @@ impl Built {
             "triangles" => Built::Triangles(Triangles::build_with(snap, p).expect("undirected")),
             "cores" => Built::Cores(CoreNumbers::build_with(snap, p).expect("undirected")),
             "flow" => Built::Flow(MaxFlow::build_with(snap, source, sink, p).expect("terminals")),
+            "msf" => Built::Msf(SpanningForest::build_with(snap, p).expect("undirected")),
             other => panic!("unknown index {other}"),
         }
     }
@@ -57,6 +61,7 @@ impl Built {
             Built::Triangles(x) => Built::Triangles(x.at(snap).expect("descendant")),
             Built::Cores(x) => Built::Cores(x.at(snap).expect("descendant")),
             Built::Flow(x) => Built::Flow(x.at(snap).expect("descendant")),
+            Built::Msf(x) => Built::Msf(x.at(snap).expect("descendant")),
         }
     }
 
@@ -83,6 +88,11 @@ impl Built {
                 x.stats().reason.clone(),
                 x.stats().scanned_edges,
             ),
+            Built::Msf(x) => (
+                x.mode().as_str(),
+                x.stats().reason.clone(),
+                x.stats().scanned_edges,
+            ),
         }
     }
 
@@ -92,6 +102,7 @@ impl Built {
             Built::Triangles(x) => Answer::Triangles(x.triangle_count(), x.node_triangles()),
             Built::Cores(x) => Answer::Cores(x.core_numbers()),
             Built::Flow(x) => Answer::Flow(x.value(), x.source_side()),
+            Built::Msf(x) => Answer::Msf(x.total_weight(), x.edges()),
         }
     }
 
@@ -102,6 +113,15 @@ impl Built {
             Built::Triangles(x) => u128::from(x.triangle_count()),
             Built::Cores(x) => u128::from(x.degeneracy()),
             Built::Flow(x) => x.value(),
+            Built::Msf(x) => x.total_weight(),
+        }
+    }
+
+    /// Parent links the spanning forest's update read or rewrote (`None` for other kinds).
+    fn tree_steps(&self) -> Option<u64> {
+        match self {
+            Built::Msf(x) => Some(x.stats().tree_steps),
+            _ => None,
         }
     }
 }
@@ -194,11 +214,15 @@ pub fn run(
                 );
             }
             let (mode, reason, scanned) = incremental.info();
-            records.push(json!({
+            let mut record = json!({
                 "b_ns": b_ns, "c_ns": c_ns, "mode": mode, "reason": reason,
                 "c_scanned_edges": scanned, "b_scanned_edges": fresh.info().2,
                 "edits": sc.edits().count(), "edits_requested": sc.requested,
-            }));
+            });
+            if let Some(steps) = incremental.tree_steps() {
+                record["c_tree_steps"] = json!(steps);
+            }
+            records.push(record);
         }
         cohorts.push(json!({ "cohort": cohort, "records": records }));
     }

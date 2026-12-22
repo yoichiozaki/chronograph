@@ -341,6 +341,52 @@ fn max_flow_uses_augmenting_paths_of_every_length() {
     assert_eq!(MaxFlow::build(&g.commit(""), "s", "t").unwrap().value(), 2);
 }
 
+/// Edges of equal weight are ordered by their smaller endpoint ID first: a-d (5) comes before
+/// b-c (5) and replaces it on the cycle a-b-c-d.
+#[test]
+fn spanning_forest_ties_follow_the_id_order() {
+    let mut g = Graph::undirected();
+    g.add_nodes(["a", "b", "c", "d"]).unwrap();
+    g.add_edges([("a", "b", 1), ("b", "c", 5), ("c", "d", 1)])
+        .unwrap();
+    let index = chronograph_core::SpanningForest::build(&g.commit("")).unwrap();
+    g.add_edge("a", "d", 5).unwrap();
+    let next = index.at(&g.commit("")).unwrap();
+    assert_eq!(next.mode(), UpdateMode::Incremental);
+    assert!(next.in_forest("a", "d").unwrap() && !next.in_forest("b", "c").unwrap());
+    assert_eq!(
+        next.edges(),
+        chronograph_core::minimum_spanning_forest(next.snapshot()).unwrap()
+    );
+}
+
+/// A removed forest edge is replaced by the lightest edge crossing the cut, not the first one
+/// read: s reads s-a (9) before s-b (2).
+#[test]
+fn spanning_forest_cut_takes_the_lightest_crossing_edge() {
+    let mut g = Graph::undirected();
+    g.add_nodes(["a", "b", "s", "t"]).unwrap();
+    g.add_edges([
+        ("s", "t", 1),
+        ("t", "a", 1),
+        ("t", "b", 1),
+        ("s", "a", 9),
+        ("s", "b", 2),
+    ])
+    .unwrap();
+    let index =
+        chronograph_core::SpanningForest::build_with(&g.commit(""), UpdatePolicy::Dynamic).unwrap();
+    g.remove_edge("s", "t").unwrap();
+    let next = index.at(&g.commit("")).unwrap();
+    assert_eq!(next.mode(), UpdateMode::Incremental);
+    assert_eq!(next.stats().reconnected_edges, 1);
+    assert_eq!(
+        next.edges(),
+        chronograph_core::minimum_spanning_forest(next.snapshot()).unwrap()
+    );
+    assert!(next.in_forest("s", "b").unwrap());
+}
+
 /// The content digest covers weights.
 #[test]
 fn content_digest_covers_weights() {

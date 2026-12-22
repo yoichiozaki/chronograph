@@ -381,3 +381,28 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     a runtime), sharing repositories through network file systems only (no authentication, and
     lock files are unreliable on some of them), and sharding one graph across machines (every
     snapshot, index and algorithm assumes the whole graph in one address space).
+61. **An incremental minimum spanning forest on persistent parent links, without dynamic
+    trees** (issue #9). `SpanningForest` keeps the forest of `minimum_spanning_forest`, which is
+    unique because edges are ordered by weight and then by their endpoint IDs, so every update
+    reproduces a fresh build exactly. Each tree is rooted, and a persistent trie stores every
+    node's parent and parent-edge weight. Inserted and cheaper edges follow the cycle rule: the
+    climbs from both endpoints alternate until they meet, so they cost the length of the tree
+    path rather than the depth, and the heavier edge on the path leaves the forest. Removed and
+    more expensive forest edges follow the cut rule: the two trees are read one adjacency entry
+    at a time in turn until one runs out, and its lightest crossing edge, the reweighted edge
+    itself included, reconnects them. That costs twice the smaller side's entries. Cuts run
+    before insertions, so they can read the previous version's adjacency. Builds root trees at
+    the middle of a longest path. One budget, `max(4096, bound + 2m)` link reads, link writes and
+    entries per update, is about one fresh build in measured time: in an indicative run on the
+    shared development machine, a unit of update work and an adjacency entry read by a build
+    each took about 30 ns on the `standard` `chain` workload. The tree-path and cut-set climbs
+    hash handles with a seeded multiply-fold hasher, because SipHash dominated their cost (the
+    paired build/update ratio of `chain` insertions went from 0.86 to 1.5).
+    Rejected: persistent link-cut or Euler-tour trees, the structures of the batch-dynamic
+    algorithm of Tseng, Dhulipala and Shun (SPAA 2022). Their polylogarithmic bounds are
+    amortized and do not survive branching, because an expensive operation can be repeated from
+    the same old version, and a persistent balanced-tree design would need its own correctness
+    and sharing evidence. Also rejected: per-node depths, which every re-rooting rewrites for a
+    whole subtree, and per-tree sizes or labels, which every link updates across a whole tree.
+    The cost is honest rather than polylogarithmic: on a path-shaped forest (the `chain`
+    workload) insertions walk a third of the graph and most deletions rebuild with a reason.

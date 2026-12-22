@@ -451,6 +451,69 @@ paths of many different lengths, one phase each. With `k` disjoint unit-capacity
 whose old matching is shifted by one position, the warm start needs `k + 1` phases and a fresh
 solve two (`a_warm_start_may_take_more_phases_than_a_fresh_solve` in `tests/max_flow.rs`).
 
+## Minimum spanning forest (incremental)
+
+The index keeps the forest of `minimum_spanning_forest`: Kruskal's forest for the order of edges
+by `(weight, smaller endpoint ID, larger endpoint ID)`. No two edges are equal in that order, so
+the minimum spanning forest `F(G)` is unique, and every update below changes `F` exactly as the
+graph changes; the result always equals a fresh build. Each tree is rooted and every node stores
+its parent and the weight of the edge to it in a persistent trie; builds root each tree at the
+middle of one of its longest paths (three breadth-first searches over the forest after
+Kruskal's `O(m log m)`), which is also the order the index visits trees in: by smallest ID.
+
+An update applies the net changes of the version path (the conservative policy: the insertions and
+non-increasing weights of every commit) as a sequence of single-edge changes, keeping `F` equal to
+the forest of each intermediate graph:
+
+1. Forest edges that got cheaper keep their place (by the cut property, an edge that is the
+   lightest across a cut stays so when it gets lighter, and no other edge's cut changes): their
+   stored weights are rewritten. Non-forest edges that got more expensive or disappear do not
+   change `F` (by the cycle property they stay the heaviest edge of a cycle, or vanish): nothing
+   is written. Non-forest edges that got cheaper are set aside for step 4.
+2. **Cut rule** (dynamic policy). Each forest edge that disappears or gets more expensive is
+   removed from `F`, splitting a tree `T` into `T₁` and `T₂`. Every remaining forest edge is still
+   the lightest edge across its own cut, and the edges between `T₁` and `T₂` are the only ones
+   crossing the new cut, so `F` minus the edge plus the lightest crossing edge, if any, is the
+   forest of the graph after the change; an edge that only got more expensive crosses its own
+   cut and competes with its new weight. Every forest edge of this phase existed in the previous
+   version, so both trees are found by breadth-first searches over the previous version's
+   adjacency (a neighbor `z` of `y` is a tree neighbor when it is `y`'s parent or `y` is its parent),
+   and entries of the other tree are the crossing edges, read with their weights in the
+   intermediate graph (net new weights; edges removed, edges set aside for step 4 and cuts already
+   processed skipped). The two searches advance one adjacency entry at a time in turn and stop when
+   one of them has read its whole tree, so the cost is at most twice the entries of the side with
+   fewer entries, `2 min(vol(T₁), vol(T₂)) + 1`; the side read is then re-rooted at the endpoint of
+   the replacement edge (at most its size in link writes) and hung below the other endpoint.
+3. Nodes that disappear are isolated by then (all their edges were removed) and leave the trie;
+   new nodes enter as roots.
+4. **Cycle rule** (both policies). Each inserted edge, or set-aside cheaper edge, `{u, v}` (in the
+   edge order, so a later one never replaces an earlier one) is compared with the heaviest edge on
+   the tree path between `u` and `v`. If it is lighter it replaces that edge, otherwise `F` stays
+   (the cycle property for the new cycle; every other cycle keeps its heaviest edge). The path is
+   found by climbing parent links from `u` and from `v` in turn, recording the nodes passed: the
+   first node one climb reaches that the other has passed is the lowest common ancestor, because
+   the ancestors above it are reached only after it. A path of `ℓ` edges whose longer half has `h`
+   edges costs at most `2h + 2 ≤ 2ℓ + 2` link reads. The replaced edge cuts off the subtree holding
+   one endpoint; that subtree is re-rooted at the endpoint along the climbed path and hung below
+   the other endpoint. If both climbs end at a root, the edge joins two trees: `d_u + d_v + 2`
+   reads for the depths `d` in the current rooting, and the shallower endpoint's tree is
+   re-rooted along its climb.
+
+Every link read or written costs a trie lookup or a path copy (`O(log_32 n)`), and the
+alternating searches keep their visited nodes in hash sets. Neither rule has a polylogarithmic
+bound: a tree path or the smaller side of a cut can hold most of the graph, as on the `chain`
+workload, whose forest is a path. Dynamic trees (link-cut trees for path maxima, Euler-tour trees
+with the levels of Holm, de Lichtenberg and Thorup for replacement edges) bound both
+polylogarithmically, but their amortized bounds do not survive branching (an expensive operation
+can be repeated from the same old version) and they have no simple persistent design. The work of
+one update (entries read by the cut rule plus links read or written) is budgeted at
+`max(4096, bound + 2m)`, about the cost of a fresh build in the same units; past it the index
+rebuilds with a reason. `src/msf.rs` unit
+tests check the path search, the tie order of the heaviest edge, the replacement search and the
+forest's structure (links are edges with their weights, no cycles, counts and total) after every
+step of random histories; `tests/spanning_forest.rs` compares every version with Kruskal on a
+plain map model and with a cycle-property certificate.
+
 ## Determinism
 
 All algorithms iterate buckets in ID order and break queue ties by ID, so results depend only on

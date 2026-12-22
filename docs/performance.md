@@ -1376,6 +1376,22 @@ Rebuild reasons over the 500 measured scenarios of each cell (node names elided)
 - strong components / hub / delete: 60× removals split strongly connected components holding … nodes (more than half of the graph); 10× search for another path from … to … exceeded its budget
 - strong components / ring / delete: 490× search for another path from … to … exceeded its budget; 10× removals split strongly connected components holding … nodes (more than half of the graph)
 
+### Minimum spanning forest cohort
+
+`chronograph-bench indexes --index msf` (and `scripts/bench_indexes.py`, whose default index list
+now includes `msf`) measures `SpanningForest` with the same method, workloads, `insert` and
+`delete` cohorts, seed and verification as the other analytics indexes, on the undirected
+version of each workload: every incremental forest is compared with a fresh build (total weight
+and every edge) outside the timed blocks. Inserted edges get random weights 1–9 and exercise the
+cycle rule; deleted edges are random existing edges, so on the `standard` profile about one in
+six is a forest edge that exercises the cut rule (the others change nothing). Besides
+`c_scanned_edges` (entries read by the cut rule), each record of this index carries
+`c_tree_steps`, the parent links its path searches and re-rootings read or rewrote: the
+deterministic work behind each timing. No published run includes this cohort yet. The `chain`
+workload is the expected adverse case: its forest is the chain itself, so a random insertion walks
+a third of the graph on average and a deleted chain edge leaves two long halves, and most deletion
+scenarios exhaust the budget and rebuild with that reason.
+
 ## Algorithm library against NetworkX (0.3)
 
 Run `library-standard-20261221` (`scripts/bench_library.py --profile standard`). Every case runs a
@@ -1513,6 +1529,7 @@ python scripts/bench.py --profile target --workloads ring --kinds sssp --scenari
 python scripts/bench_indexes.py --profile standard
 python scripts/bench_indexes.py --profile standard --indexes flow --run-id my-flow
 python scripts/bench_indexes.py --report build/bench/my-flow   # re-check and re-render summary.md
+python scripts/bench_indexes.py --profile standard --indexes msf --run-id my-msf   # spanning forest only
 # Algorithm library vs NetworkX (installed wheel + networkx==3.7 and SciPy in the same environment):
 python scripts/bench_library.py --profile smoke
 python scripts/bench_library.py --profile standard --run-id my-library
