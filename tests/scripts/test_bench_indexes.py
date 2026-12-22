@@ -97,6 +97,11 @@ class Work(unittest.TestCase):
         old = bench_indexes.summarize([index_doc("scc", "ring", 30)])
         self.assertIsNone(old[0]["work_ratio"])
         self.assertIn("| 100% | n/a |", bench_indexes.markdown(old, manifest()))
+        # The spanning forest's parent-link reads and writes are update work like its entries.
+        msf = index_doc("msf", "ring", 30)
+        for c in msf["cohorts"]:
+            c["records"] = [dict(r, b_scanned_edges=4, c_tree_steps=3) for r in c["records"]]
+        self.assertEqual(bench_indexes.summarize([msf])[0]["work_ratio"], 1.0)
 
 
 class CompleteRuns(unittest.TestCase):

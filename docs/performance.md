@@ -1447,7 +1447,8 @@ cycle rule; deleted edges are random existing edges, so on the `standard` profil
 six is a forest edge that exercises the cut rule (the others change nothing). Besides
 `c_scanned_edges` (entries read by the cut rule), each record of this index carries
 `c_tree_steps`, the parent links its path searches and re-rootings read or rewrote: the
-deterministic work behind each timing. No published run includes this cohort yet. The `chain`
+deterministic work behind each timing, which the work ratio (C/B) of `scripts/bench_indexes.py`
+adds to the entries, as the index's budget does. No published run includes this cohort yet. The `chain`
 workload is the expected adverse case: its forest is the chain itself, so a random insertion walks
 a third of the graph on average and a deleted chain edge leaves two long halves, and most deletion
 scenarios exhaust the budget and rebuild with that reason.

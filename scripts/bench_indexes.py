@@ -79,7 +79,9 @@ def summarize(docs: list[dict]) -> list[dict]:
         reasons = Counter(r["reason"] for r in records if r["reason"])
         graph = graphs[(index, workload)]
         edits = [r["edits"] for r in records if "edits" in r]  # recorded since gen-v2
-        c_work = sum(r.get("c_scanned_edges", 0) for r in records)
+        # The spanning forest's updates also read and rewrite parent links, which its budget counts
+        # with the adjacency entries (`c_tree_steps`).
+        c_work = sum(r.get("c_scanned_edges", 0) + r.get("c_tree_steps", 0) for r in records)
         b_work = sum(r.get("b_scanned_edges", 0) for r in records)
         # Raw data of runs before b_scanned_edges was recorded has no work ratio.
         complete_work = all("b_scanned_edges" in r and "c_scanned_edges" in r for r in records)
@@ -239,8 +241,9 @@ def markdown(rows: list[dict], manifest: dict) -> str:
         "cohort's scenarios in one process; median (min-max) over repetitions. Times are "
         "per-scenario percentiles pooled over repetitions. Edges are the logical edges of the "
         "generated graph (directed for scc, flow and dom, undirected for triangles, cores and msf). Work C/B "
-        "= adjacency entries C examined (an abandoned attempt included when it rebuilt) / entries "
-        "B examined, over all scenarios of the cohort: a deterministic count, unlike the times.",
+        "= adjacency entries C examined (for msf also the parent links it read or rewrote; an abandoned "
+        "attempt included when it rebuilt) / entries B examined, over all scenarios of the cohort: a "
+        "deterministic count, unlike the times.",
         "",
         "| index | workload | edges | cohort | speedup B/C | B p50 (us) | C p50 (us) | C p95 (us) | incremental "
         "| work C/B |",
