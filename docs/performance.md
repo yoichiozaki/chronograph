@@ -111,7 +111,9 @@ independent oracle (0 mismatches).
    than a fresh build, all measured: strong components when insertions close cycles through much
    of the graph (0.66–0.77×) or a deletion cuts a ring (0.64×), and flow insertions that connect a
    source and sink that were disconnected (0.89×). See
-   [Analytics indexes (0.3)](#analytics-indexes-03).
+   [Analytics indexes (0.3)](#analytics-indexes-03). Those four cells were addressed afterwards
+   (issue #8); deterministic work counters of the change are in that section, and the timed runs
+   have not been repeated yet.
 9. **Algorithm library (0.3).** On 22 functions with NetworkX 3.7 counterparts (graphs of 200 to
    20,000 nodes and up to 80,000 edges), `chronograph.algorithms` returned the same results
    (equal, within `1e-9`, or equally valid) 3.1–152× faster; the smallest gaps are maximal cliques
@@ -1366,8 +1368,8 @@ Reading the table:
   rebuild). Three cells lose, each with a recorded reason: on `chain` and `components` random back
   arcs close cycles through much of the graph, the ordered searches exceed their budget and every
   scenario rebuilds (0.66× and 0.77×); on `ring` a deleted ring arc forces a bypass search around
-  the whole ring (0.64×). These are the cases that certificate-based decremental SCC maintenance
-  would address ([research](research.md)).
+  the whole ring (0.64×). These cases were addressed after the run, with certificates among other
+  changes ([below](#changes-after-these-runs-issue-8)).
 
 Rebuild reasons over the 500 measured scenarios of each cell (node names elided):
 
@@ -1375,6 +1377,58 @@ Rebuild reasons over the 500 measured scenarios of each cell (node names elided)
 - strong components / components / insert: 500× ordered searches for inserted arcs exceeded their budget (a quarter of the graph)
 - strong components / hub / delete: 60× removals split strongly connected components holding … nodes (more than half of the graph); 10× search for another path from … to … exceeded its budget
 - strong components / ring / delete: 490× search for another path from … to … exceeded its budget; 10× removals split strongly connected components holding … nodes (more than half of the graph)
+
+### Changes after these runs (issue #8)
+
+The table and the rebuild reasons above describe the code these runs measured. The four slower
+cells were addressed afterwards ([decision 60](decisions.md)):
+
+- **Strong components, deletions.** Every multi-node component keeps a certificate, an out-tree
+  and an in-tree taken from the Tarjan run that found it, and a removed tree arc is replaced in
+  `O(degree)` by an arc to or from a node closer to the root; the bypass search runs only when no
+  such arc exists. On `ring` a removed ring arc is replaced by the chords next to it instead of a
+  search around the ring.
+- **Strong components, insertions.** Multi-node components keep boundary lists, so the ordered
+  searches cross the ten 5,000-node components of `components` through their few members with
+  arcs to other components. On `chain` every update closes cycles through most of the chain and
+  has to rewrite most union-find entries, which no incremental method makes cheaper than a
+  rebuild; arcs across a quarter of the topological order are now processed first with a budget
+  of a sixty-fourth of the graph, so such an update rebuilds after little work instead of after a
+  quarter of the graph.
+- **Maximum flow.** On `components` the flow is 0, so nothing can be reused once the source
+  reaches the sink. The search from the new arcs now gets an eighth of a level search over the old
+  source side, and the update then solves from zero and reports a rebuild with that reason
+  (before, the same solve was reported as incremental).
+
+Deterministic counters of the same graphs and plans, before (repetition 1 of the runs above) and
+after (run `issue8-counters-gen-v1`, `scripts/bench_indexes.py --profile standard --indexes
+scc,flow --reps 1 --warmup 0 --generator gen-v1`, every result verified against the fresh build).
+*Work C/B* is the number of adjacency entries an update examined, an abandoned attempt included,
+over those the fresh build examined, summed over the cohort's 100 scenarios. It does not depend on
+the machine's load; the times of that run are not reported because other builds ran on the host.
+The fresh builds examine exactly the same entries as before (they also record the certificates
+and boundary lists, a cost only a timed run can show). Strong-component and flow cells not listed
+did not change.
+
+| index | workload | cohort | incremental before | incremental after | work C/B before | work C/B after |
+|---|---|---|---:|---:|---:|---:|
+| strong components | ring | delete | 0% | 80% | 1.2867 | 0.2350 |
+| strong components | components | insert | 0% | 100% | 1.2917 | 0.0027 |
+| strong components | chain | insert | 0% | 0% | 1.2931 | 1.0183 |
+| max flow | components | insert | 100% | 6% | 1.0900 | 1.0022 |
+| strong components | hub | delete | 86% | 88% | 0.3534 | 0.1286 |
+| strong components | components | delete | 100% | 100% | 0.0407 | 0.0269 |
+| strong components | grid | delete | 100% | 100% | 0.0019 | 0.0001 |
+
+The remaining rebuilds: on `chain` every update rebuilds, now after 1.8% of a fresh build's work
+instead of 29%, and zero-flow insertions on `components` solve from zero after 0.2% more work than
+a fresh solve; neither can be faster than a fresh build. On `ring`, 8 updates remove arcs that
+split nodes off the 50,000-node component (more than half of the graph) and 12 remove a tree arc
+at the start or the end of the depth-first order, where every replacement wraps around the ring,
+so the bypass search exceeds its budget. On `hub`, 12 updates split spokes off the giant
+component. Detaching single nodes from a certified component is deferred
+([research](research.md#evaluated-and-deferred)). The timed runs of the table above are to be
+repeated with the commands under [Reproduce](#reproduce).
 
 ## Algorithm library against NetworkX (0.3)
 
@@ -1513,6 +1567,8 @@ python scripts/bench.py --profile target --workloads ring --kinds sssp --scenari
 python scripts/bench_indexes.py --profile standard
 python scripts/bench_indexes.py --profile standard --indexes flow --run-id my-flow
 python scripts/bench_indexes.py --report build/bench/my-flow   # re-check and re-render summary.md
+# The graphs and plans of the published 0.3 runs, one repetition (work counters are deterministic):
+python scripts/bench_indexes.py --profile standard --indexes scc,flow --reps 1 --warmup 0 --generator gen-v1 --run-id my-counters
 # Algorithm library vs NetworkX (installed wheel + networkx==3.7 and SciPy in the same environment):
 python scripts/bench_library.py --profile smoke
 python scripts/bench_library.py --profile standard --run-id my-library

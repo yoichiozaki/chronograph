@@ -381,3 +381,34 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     a runtime), sharing repositories through network file systems only (no authentication, and
     lock files are unreliable on some of them), and sharding one graph across machines (every
     snapshot, index and algorithm assumes the whole graph in one address space).
+60. **Certificates and boundary lists for strong components; zero flows solve from zero.** Four
+    cells of the 0.3 index benchmark were slower than a fresh build (issue #8), each because an
+    update did work that a rebuild then repeated: deleting ring arcs inside one large component
+    (a bypass search around the ring), insertions closing cycles through much of a chain or
+    between ten large components (ordered searches walking whole components), and flow
+    insertions into a zero flow (a search before an unavoidable solve). Strong components now
+    keep a certificate per multi-node component, the out-tree and in-tree that the Tarjan run
+    finding it yields for free (its depth-first tree, and the arcs behind the low links with
+    levels ordered by low link, then by reversed depth-first index): a removed tree arc is
+    replaced by an arc from or to a node with a lower level, an `O(degree)` repair, and the
+    bounded bypass search runs only when no such arc exists — by induction over the levels those
+    bypasses still complete the proof, after which the component keeps no certificate. They also
+    keep boundary lists (the members with arcs to or from other components, a capped superset),
+    so ordered searches cross a large component through a few members. A batch whose cycles run
+    through most of the graph must rewrite most union-find entries, which no incremental method
+    makes cheaper than a rebuild; arcs across a quarter of the topological order are therefore
+    processed first with a budget of a sixty-fourth of the graph, so such an update rebuilds
+    after little work.
+    A zero flow has nothing to continue from: its search gets an eighth of a level search over
+    the old source side, and once the sink is reachable the update solves from zero and says so
+    (a rebuild with a reason) instead of reporting an incremental update. Tradeoffs: a 24-byte
+    certificate slot per member of a multi-node component (about doubling the index on graphs
+    with one giant component), list copies on change, and heuristics that can rebuild an update
+    a full search would have finished below the normal budget (a wide arc whose searches need
+    more than a sixty-fourth of the graph). Rejected: certificates for merged components (as
+    costly as the merge's region; they get one at the next recomputation or rebuild),
+    breadth-first trees (an extra pass per build and fewer valid replacement parents than
+    depth-first levels on long cycles), a cached condensation adjacency (as large as the graph
+    on acyclic inputs), one combined search per batch (still proportional to the region, most
+    of the graph on `chain`), and peeling nodes off a certified component (the persistent
+    union-find cannot detach a node without rewriting its component).
