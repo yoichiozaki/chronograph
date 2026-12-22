@@ -476,7 +476,7 @@ impl Term {
         }
     }
 
-    /// The node ID of this term (see the [module documentation](self)).
+    /// The node ID of this term (see the [module documentation](crate::rdf)).
     pub fn to_node_id(&self) -> String {
         match self {
             Term::Iri(i) => i.as_str().to_string(),
