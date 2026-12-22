@@ -399,9 +399,11 @@ fn layout_fingerprints(directed: bool) -> [String; 4] {
     let paths = ShortestPaths::build(base, source).unwrap();
     let scc = directed.then(|| StrongComponents::build(base).unwrap());
     let flow = directed.then(|| MaxFlow::build(base, source, sink).unwrap());
+    let dom = directed.then(|| Dominators::build(base, source).unwrap());
     let comps = (!directed).then(|| Components::build(base).unwrap());
     let tri = (!directed).then(|| Triangles::build(base).unwrap());
     let cores = (!directed).then(|| CoreNumbers::build(base).unwrap());
+    let forest = (!directed).then(|| SpanningForest::build(base).unwrap());
     for s in &versions {
         digests[0].update(&s.content_digest());
         let mut bytes = Sha256::new();
@@ -429,6 +431,10 @@ fn layout_fingerprints(directed: bool) -> [String; 4] {
                 b.mode()
             );
         }
+        if let Some(dom) = &dom {
+            let (a, b) = (Dominators::build(s, source).unwrap(), dom.at(s).unwrap());
+            r += &format!("{:?}{:?}{:?}", a.tree(), b.tree(), b.mode());
+        }
         if let (Some(comps), Some(tri), Some(cores)) = (&comps, &tri, &cores) {
             let (a, b) = (Components::build(s).unwrap(), comps.at(s).unwrap());
             r += &format!("{:?}{:?}{:?}", a.components(), b.components(), b.mode());
@@ -442,6 +448,10 @@ fn layout_fingerprints(directed: bool) -> [String; 4] {
             let (a, b) = (CoreNumbers::build(s).unwrap(), cores.at(s).unwrap());
             r += &format!("{:?}{:?}{:?}", a.core_numbers(), b.core_numbers(), b.mode());
         }
+        if let Some(forest) = &forest {
+            let (a, b) = (SpanningForest::build(s).unwrap(), forest.at(s).unwrap());
+            r += &format!("{:?}{:?}{:?}", a.edges(), b.edges(), b.mode());
+        }
         digests[3].update(r.as_bytes());
     }
     digests.map(|d| hex(&d.finish()))
@@ -450,8 +460,9 @@ fn layout_fingerprints(directed: bool) -> [String; 4] {
 #[test]
 fn chunked_layout_keeps_bytes_digests_commit_ids_and_index_results() {
     // Fingerprints of `layout_histories` computed by the build before this storage layout
-    // (ec08577, leaves of 32 node entries and flat buckets only): content digests, canonical
-    // bytes, commit IDs, and traversal and index results (fresh and advanced).
+    // (99a03fb, leaves of 32 node entries and flat buckets only): content digests, canonical
+    // bytes, commit IDs, and traversal and index results (fresh and advanced). Without the
+    // dominator and spanning-forest results, which it lacks, ec08577 gave the same fingerprints.
     let golden = [
         (
             true,
@@ -459,7 +470,7 @@ fn chunked_layout_keeps_bytes_digests_commit_ids_and_index_results() {
                 "9118ef440cb5ed674441092ae5c08f6f28d5befde2f8f73e53cca48acb25a900",
                 "e7f43fe520f7fa87c6a6b7d530d753adc89f3f8795dbc25fd5dcbd0ddceb9865",
                 "ee376888a2509d81f6192030f556d55606608b0b3c09884d0fb56460c4094d25",
-                "eba8fbdc21b52abe0d862ecfebf115a1d4969e53bcd3fdf33e8dbbb333434256",
+                "36cdd84f24337171555f70ada214765b7483a82597892a3d4004465ec3a73da1",
             ],
         ),
         (
@@ -468,7 +479,7 @@ fn chunked_layout_keeps_bytes_digests_commit_ids_and_index_results() {
                 "17a54c4ce3006cc576405317efb15605d5208778ff3d10ef5c96de08436d2936",
                 "639de2759b804e0d94ed445baae1cf34b15f940503828a00e6e5f11f9334b60c",
                 "e504f49cf149478ea4eef4d9b9d3e31ea50d9f2adf189867d6ed5da6c92e93bf",
-                "f6b35f240a930cdafb50429b861e193e5ec2bb975a128a820ec43d577608ca7b",
+                "da30ed77b865e74fe9a8fdcbb20dae5a05db70326b6e98ebf96986beda99fc63",
             ],
         ),
     ];

@@ -518,7 +518,8 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     few nodes, saves less (11–17%). A base version takes 0.8% more live bytes (1.1–1.3% with
     hubs). Canonical bytes, content digests and commit IDs are unchanged, as are
     the results of traversals and of every index, fresh and advanced: a test compares them on
-    histories with hubs with fingerprints computed by `ec08577`. Readers see adjacency through a
+    histories with hubs with fingerprints computed by the code before this change (`99a03fb`;
+    `ec08577` gave the same ones for the indexes it has). Readers see adjacency through a
     `Neighbors` view (iteration, positions, binary search over both layouts) instead of a slice.
     Algorithms run on the cached CSR snapshot, built once per version from the buckets; that
     build and the indexes that scan buckets directly do a little more work per node (four times
