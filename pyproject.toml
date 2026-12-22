@@ -73,7 +73,7 @@ strict = true
 python_version = "3.11"
 
 # NetworkX and NumPy are optional dependencies (only used by the interop helpers and their
-# tests); NetworkX has no inline types.
+# tests), and SciPy is an optional test oracle; NetworkX and SciPy have no inline types.
 [[tool.mypy.overrides]]
-module = ["networkx", "networkx.*", "numpy", "numpy.*"]
+module = ["networkx", "networkx.*", "numpy", "numpy.*", "scipy", "scipy.*"]
 ignore_missing_imports = true

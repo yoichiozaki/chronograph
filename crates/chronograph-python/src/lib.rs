@@ -21,6 +21,7 @@ mod algorithms;
 mod attrs;
 mod dominators;
 mod incremental;
+mod lp;
 mod multi;
 mod repo;
 mod spanning;
@@ -3327,5 +3328,6 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(core_numbers, m)?)?;
     m.add_function(wrap_pyfunction!(max_flow, m)?)?;
     algorithms::register(m)?;
+    lp::register(m)?;
     Ok(())
 }

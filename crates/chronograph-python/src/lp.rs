@@ -1,0 +1,638 @@
+//! Bindings of exact linear programming and multicommodity flows (``linear_program`` and
+//! ``multicommodity_flow`` in ``chronograph.algorithms``). Numbers cross as Python ``int``,
+//! ``float`` (converted exactly) and ``fractions.Fraction`` on input and as ``Fraction`` on
+//! output; integers of any size travel as bytes, so no digit limit applies.
+
+use chronograph_core::algorithms::{
+    Commodity, FlowObjective, MulticommodityFlow, MulticommodityStats,
+    multicommodity_flow as solve_flow,
+};
+use chronograph_core::lp::{Goal, LinearProgram, LpOptions, LpSolution, LpStats, Relation};
+use chronograph_core::{BigInt, Rational};
+use pyo3::IntoPyObjectExt;
+use pyo3::exceptions::PyTypeError;
+use pyo3::prelude::*;
+use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyMapping, PyString, PyTuple};
+
+use crate::{IntoPyResult, PySnapshot, check_id, exc, quoted, type_name};
+
+fn int_to_big(obj: &Bound<'_, PyAny>) -> PyResult<BigInt> {
+    if let Ok(v) = obj.extract::<i64>() {
+        return Ok(BigInt::from(v));
+    }
+    let negative = obj.lt(0)?;
+    let magnitude = obj.call_method0("__abs__")?;
+    let bits: u64 = magnitude.call_method0("bit_length")?.extract()?;
+    let bytes = magnitude.call_method1("to_bytes", (bits.div_ceil(8), "little"))?;
+    Ok(BigInt::from_le_bytes(
+        negative,
+        bytes.cast::<PyBytes>()?.as_bytes(),
+    ))
+}
+
+fn big_to_int<'py>(py: Python<'py>, value: &BigInt) -> PyResult<Bound<'py, PyAny>> {
+    if let Some(v) = value.to_i64() {
+        return v.into_bound_py_any(py);
+    }
+    let (negative, bytes) = value.to_le_bytes();
+    let int = py
+        .get_type::<PyInt>()
+        .call_method1("from_bytes", (PyBytes::new(py, &bytes), "little"))?;
+    if negative { int.neg() } else { Ok(int) }
+}
+
+/// A number given as an ``int`` (not ``bool``), a finite ``float`` (its exact value) or a
+/// ``fractions.Fraction`` (any object with integer ``numerator`` and ``denominator``).
+fn rational(obj: &Bound<'_, PyAny>, what: &str) -> PyResult<Rational> {
+    if obj.is_instance_of::<PyBool>() {
+        return Err(PyTypeError::new_err(format!(
+            "{what} must be a number, not bool"
+        )));
+    }
+    if obj.is_instance_of::<PyInt>() {
+        return Ok(Rational::from_integer(int_to_big(obj)?));
+    }
+    if obj.is_instance_of::<PyFloat>() {
+        let x: f64 = obj.extract()?;
+        return Rational::from_f64(x).ok_or_else(|| {
+            exc::InvalidValueError::new_err((format!("{what} must be finite, got {x}"),))
+        });
+    }
+    match (obj.getattr("numerator"), obj.getattr("denominator")) {
+        (Ok(num), Ok(den)) if num.is_instance_of::<PyInt>() && den.is_instance_of::<PyInt>() => {
+            return Rational::new(int_to_big(&num)?, int_to_big(&den)?).py();
+        }
+        _ => {}
+    }
+    Err(PyTypeError::new_err(format!(
+        "{what} must be an int, a float or a fractions.Fraction, not {}",
+        type_name(obj)
+    )))
+}
+
+fn optional_rational(obj: &Bound<'_, PyAny>, what: &str) -> PyResult<Option<Rational>> {
+    if obj.is_none() {
+        Ok(None)
+    } else {
+        rational(obj, what).map(Some)
+    }
+}
+
+/// Converts rationals with one lookup of ``fractions.Fraction``.
+struct Fractions<'py> {
+    py: Python<'py>,
+    class: Bound<'py, PyAny>,
+}
+
+impl<'py> Fractions<'py> {
+    fn new(py: Python<'py>) -> PyResult<Self> {
+        Ok(Fractions {
+            py,
+            class: py.import("fractions")?.getattr("Fraction")?,
+        })
+    }
+
+    fn one(&self, r: &Rational) -> PyResult<Bound<'py, PyAny>> {
+        let num = big_to_int(self.py, r.numer())?;
+        if r.is_integer() {
+            return self.class.call1((num,));
+        }
+        self.class.call1((num, big_to_int(self.py, r.denom())?))
+    }
+
+    fn list(&self, values: &[Rational]) -> PyResult<Py<PyAny>> {
+        let list = PyList::empty(self.py);
+        for v in values {
+            list.append(self.one(v)?)?;
+        }
+        Ok(list.into_any().unbind())
+    }
+
+    fn edges(
+        &self,
+        edges: &[(std::sync::Arc<str>, std::sync::Arc<str>, Rational)],
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(self.py);
+        for (u, v, x) in edges {
+            d.set_item((&**u, &**v), self.one(x)?)?;
+        }
+        Ok(d)
+    }
+}
+
+fn sequence<'py>(obj: &Bound<'py, PyAny>, what: &str) -> PyResult<Vec<Bound<'py, PyAny>>> {
+    if obj.is_instance_of::<PyString>() {
+        return Err(PyTypeError::new_err(format!(
+            "{what} must be an iterable, not a str"
+        )));
+    }
+    obj.try_iter()?.collect()
+}
+
+fn relation(obj: &Bound<'_, PyAny>, row: usize) -> PyResult<Relation> {
+    let text = obj.cast::<PyString>().map_err(|_| {
+        PyTypeError::new_err(format!(
+            "constraint {row}: the relation must be a str, not {}",
+            type_name(obj)
+        ))
+    })?;
+    match text.to_str()? {
+        "<=" => Ok(Relation::LessEqual),
+        "==" => Ok(Relation::Equal),
+        ">=" => Ok(Relation::GreaterEqual),
+        other => Err(exc::InvalidValueError::new_err((format!(
+            "constraint {row}: the relation must be '<=', '==' or '>=', not {}",
+            quoted(other)
+        ),))),
+    }
+}
+
+/// The bound pair ``(lower, upper)`` (``None`` for no bound).
+fn bound_pair(
+    obj: &Bound<'_, PyAny>,
+    what: &str,
+) -> PyResult<(Option<Rational>, Option<Rational>)> {
+    let pair = obj.is_instance_of::<PyTuple>() || obj.is_instance_of::<PyList>();
+    if !pair || obj.len()? != 2 {
+        return Err(PyTypeError::new_err(format!(
+            "{what} must be a (lower, upper) pair, got {}",
+            type_name(obj)
+        )));
+    }
+    Ok((
+        optional_rational(&obj.get_item(0)?, &format!("{what} lower bound"))?,
+        optional_rational(&obj.get_item(1)?, &format!("{what} upper bound"))?,
+    ))
+}
+
+fn is_pair_of_numbers(obj: &Bound<'_, PyAny>) -> PyResult<bool> {
+    let pair = obj.is_instance_of::<PyTuple>() || obj.is_instance_of::<PyList>();
+    if !pair || obj.len()? != 2 {
+        return Ok(false);
+    }
+    for i in 0..2 {
+        let item = obj.get_item(i)?;
+        if item.is_instance_of::<PyTuple>() || item.is_instance_of::<PyList>() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn lp_stats<'py>(py: Python<'py>, s: &LpStats) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("float_pivots", s.float_pivots)?;
+    d.set_item("exact_pivots", s.exact_pivots)?;
+    d.set_item("bland_pivots", s.bland_pivots)?;
+    d.set_item("factorizations", s.factorizations)?;
+    d.set_item("basis_repairs", s.basis_repairs)?;
+    Ok(d)
+}
+
+/// The exact result of linear_program() and its checked certificate.
+#[pyclass(
+    name = "LinearProgramResult",
+    module = "chronograph.algorithms",
+    frozen
+)]
+pub(crate) struct PyLinearProgramResult {
+    status: &'static str,
+    objective: Option<Py<PyAny>>,
+    x: Py<PyAny>,
+    duals: Py<PyAny>,
+    reduced_costs: Py<PyAny>,
+    ray: Py<PyAny>,
+    stats: LpStats,
+}
+
+#[pymethods]
+impl PyLinearProgramResult {
+    /// "optimal", "infeasible" or "unbounded".
+    #[getter]
+    fn status(&self) -> &'static str {
+        self.status
+    }
+
+    /// The optimal objective value (a Fraction), or None unless optimal.
+    #[getter]
+    fn objective(&self, py: Python<'_>) -> Option<Py<PyAny>> {
+        self.objective.as_ref().map(|o| o.clone_ref(py))
+    }
+
+    /// Variable values (Fractions): an optimal solution, or for an unbounded program a feasible
+    /// point the ray starts from; empty if infeasible.
+    #[getter]
+    fn x(&self, py: Python<'_>) -> Py<PyAny> {
+        self.x.clone_ref(py)
+    }
+
+    /// Per constraint: the dual values (shadow prices) if optimal, the Farkas multipliers if
+    /// infeasible, empty if unbounded.
+    #[getter]
+    fn duals(&self, py: Python<'_>) -> Py<PyAny> {
+        self.duals.clone_ref(py)
+    }
+
+    /// Per variable, if optimal: cost minus the duals' combination of its column.
+    #[getter]
+    fn reduced_costs(&self, py: Python<'_>) -> Py<PyAny> {
+        self.reduced_costs.clone_ref(py)
+    }
+
+    /// If unbounded: a direction along which x stays feasible and the objective improves.
+    #[getter]
+    fn ray(&self, py: Python<'_>) -> Py<PyAny> {
+        self.ray.clone_ref(py)
+    }
+
+    /// Work counters (a new dict on every access).
+    #[getter]
+    fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        lp_stats(py, &self.stats)
+    }
+
+    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+        let objective = match &self.objective {
+            Some(o) => o.bind(py).str()?.to_string(),
+            None => "None".into(),
+        };
+        Ok(format!(
+            "LinearProgramResult(status='{}', objective={objective})",
+            self.status
+        ))
+    }
+}
+
+fn lp_result(py: Python<'_>, s: &LpSolution) -> PyResult<PyLinearProgramResult> {
+    let f = Fractions::new(py)?;
+    Ok(PyLinearProgramResult {
+        status: s.status().as_str(),
+        objective: s
+            .objective()
+            .map(|o| f.one(o).map(Bound::unbind))
+            .transpose()?,
+        x: f.list(s.values())?,
+        duals: f.list(s.duals())?,
+        reduced_costs: f.list(s.reduced_costs())?,
+        ray: f.list(s.ray())?,
+        stats: s.stats(),
+    })
+}
+
+/// Solves a linear program exactly and returns its answer with a certificate checked in
+/// rational arithmetic: minimize (or with ``maximize=True`` maximize) ``objective · x``
+/// subject to ``constraints``, each a ``(coefficients, relation, rhs)`` triple whose
+/// coefficients are a sequence with one entry per variable or a mapping ``{index: value}`` and
+/// whose relation is "<=", "==" or ">=", and to ``bounds``: one ``(lower, upper)`` pair for
+/// every variable or a list of pairs (None for no bound; default ``(0, None)``, as in SciPy's
+/// ``linprog``). Numbers are ints, finite floats (taken exactly) or Fractions.
+#[pyfunction]
+#[pyo3(signature = (objective, constraints = None, *, bounds = None, maximize = false, float_guidance = true))]
+pub(crate) fn linear_program(
+    py: Python<'_>,
+    objective: &Bound<'_, PyAny>,
+    constraints: Option<&Bound<'_, PyAny>>,
+    bounds: Option<&Bound<'_, PyAny>>,
+    maximize: bool,
+    float_guidance: bool,
+) -> PyResult<PyLinearProgramResult> {
+    let costs: Vec<Rational> = sequence(objective, "objective")?
+        .iter()
+        .enumerate()
+        .map(|(j, c)| rational(c, &format!("objective[{j}]")))
+        .collect::<PyResult<_>>()?;
+    let n = costs.len();
+    let pairs: Vec<(Option<Rational>, Option<Rational>)> = match bounds {
+        None => vec![(Some(Rational::zero()), None); n],
+        Some(b) if b.is_none() => vec![(Some(Rational::zero()), None); n],
+        Some(b) if is_pair_of_numbers(b)? => vec![bound_pair(b, "bounds")?; n],
+        Some(b) => {
+            let items = sequence(b, "bounds")?;
+            if items.len() != n {
+                return Err(exc::InvalidValueError::new_err((format!(
+                    "bounds must give one pair per variable ({n}), got {}",
+                    items.len()
+                ),)));
+            }
+            items
+                .iter()
+                .enumerate()
+                .map(|(j, p)| bound_pair(p, &format!("bounds[{j}]")))
+                .collect::<PyResult<_>>()?
+        }
+    };
+    let mut lp = LinearProgram::new(if maximize {
+        Goal::Maximize
+    } else {
+        Goal::Minimize
+    });
+    for (c, (l, u)) in costs.into_iter().zip(pairs) {
+        lp.add_variable(c, l, u).py()?;
+    }
+    let rows = match constraints {
+        Some(c) if !c.is_none() => sequence(c, "constraints")?,
+        _ => Vec::new(),
+    };
+    for (i, row) in rows.iter().enumerate() {
+        let triple = row.is_instance_of::<PyTuple>() || row.is_instance_of::<PyList>();
+        if !triple || row.len()? != 3 {
+            return Err(PyTypeError::new_err(format!(
+                "constraint {i} must be a (coefficients, relation, rhs) triple, got {}",
+                type_name(row)
+            )));
+        }
+        let coefs = row.get_item(0)?;
+        let mut entries: Vec<(usize, Rational)> = Vec::new();
+        if let Ok(map) = coefs.cast::<PyMapping>() {
+            for item in map.items()?.iter() {
+                let (key, value) = (item.get_item(0)?, item.get_item(1)?);
+                if key.is_instance_of::<PyBool>() || !key.is_instance_of::<PyInt>() {
+                    return Err(PyTypeError::new_err(format!(
+                        "constraint {i}: variable indexes must be ints, not {}",
+                        type_name(&key)
+                    )));
+                }
+                let j: usize = key.extract().map_err(|_| {
+                    exc::InvalidValueError::new_err((format!(
+                        "constraint {i}: unknown variable {key}"
+                    ),))
+                })?;
+                entries.push((j, rational(&value, &format!("constraint {i} coefficient"))?));
+            }
+        } else {
+            let dense = sequence(&coefs, &format!("constraint {i} coefficients"))?;
+            if dense.len() != n {
+                return Err(exc::InvalidValueError::new_err((format!(
+                    "constraint {i}: {} coefficients for {n} variables",
+                    dense.len()
+                ),)));
+            }
+            for (j, v) in dense.iter().enumerate() {
+                let a = rational(v, &format!("constraint {i} coefficient"))?;
+                if !a.is_zero() {
+                    entries.push((j, a));
+                }
+            }
+        }
+        let rel = relation(&row.get_item(1)?, i)?;
+        let rhs = rational(
+            &row.get_item(2)?,
+            &format!("constraint {i} right-hand side"),
+        )?;
+        lp.add_constraint(entries, rel, rhs).py()?;
+    }
+    let options = LpOptions::new().with_float_guidance(float_guidance);
+    let solution = py.detach(move || lp.solve_with(options)).py()?;
+    lp_result(py, &solution)
+}
+
+fn flow_stats<'py>(py: Python<'py>, s: &MulticommodityStats) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("rounds", s.rounds)?;
+    d.set_item("exact_rounds", s.exact_rounds)?;
+    d.set_item("columns", s.columns)?;
+    d.set_item("rows", s.rows)?;
+    d.set_item("float_pivots", s.float_pivots)?;
+    d.set_item("exact_pivots", s.exact_pivots)?;
+    Ok(d)
+}
+
+/// The exact result of multicommodity_flow() and its checked certificate.
+#[pyclass(
+    name = "MulticommodityFlowResult",
+    module = "chronograph.algorithms",
+    frozen
+)]
+pub(crate) struct PyMulticommodityFlowResult {
+    objective: &'static str,
+    status: &'static str,
+    value: Option<Py<PyAny>>,
+    routed: Py<PyAny>,
+    flows: Py<PyAny>,
+    lengths: Py<PyAny>,
+    potentials: Py<PyAny>,
+    bound: Py<PyAny>,
+    stats: MulticommodityStats,
+}
+
+#[pymethods]
+impl PyMulticommodityFlowResult {
+    /// "max_total", "max_concurrent" or "min_cost".
+    #[getter]
+    fn objective(&self) -> &'static str {
+        self.objective
+    }
+
+    /// "optimal", or "infeasible" for a min_cost problem whose demands cannot all be routed.
+    #[getter]
+    fn status(&self) -> &'static str {
+        self.status
+    }
+
+    /// The total flow, the concurrent fraction λ or the total cost (a Fraction); None if
+    /// infeasible.
+    #[getter]
+    fn value(&self, py: Python<'_>) -> Option<Py<PyAny>> {
+        self.value.as_ref().map(|v| v.clone_ref(py))
+    }
+
+    /// Flow routed per commodity (Fractions), in input order.
+    #[getter]
+    fn routed(&self, py: Python<'_>) -> Py<PyAny> {
+        self.routed.clone_ref(py)
+    }
+
+    /// Per commodity: {(u, v): flow} for the edges it uses, in the direction it runs.
+    #[getter]
+    fn flows(&self, py: Python<'_>) -> Py<PyAny> {
+        self.flows.clone_ref(py)
+    }
+
+    /// The certificate's positive edge lengths, {(u, v): length} (u <= v if undirected).
+    #[getter]
+    fn lengths(&self, py: Python<'_>) -> Py<PyAny> {
+        self.lengths.clone_ref(py)
+    }
+
+    /// The certificate's potential per commodity (Fractions), in input order.
+    #[getter]
+    fn potentials(&self, py: Python<'_>) -> Py<PyAny> {
+        self.potentials.clone_ref(py)
+    }
+
+    /// The dual bound the certificate proves; equal to value when optimal.
+    #[getter]
+    fn bound(&self, py: Python<'_>) -> Py<PyAny> {
+        self.bound.clone_ref(py)
+    }
+
+    /// Work counters (a new dict on every access).
+    #[getter]
+    fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        flow_stats(py, &self.stats)
+    }
+
+    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+        let value = match &self.value {
+            Some(v) => v.bind(py).str()?.to_string(),
+            None => "None".into(),
+        };
+        Ok(format!(
+            "MulticommodityFlowResult(objective='{}', status='{}', value={value})",
+            self.objective, self.status
+        ))
+    }
+}
+
+fn flow_result(py: Python<'_>, r: &MulticommodityFlow) -> PyResult<PyMulticommodityFlowResult> {
+    let f = Fractions::new(py)?;
+    let flows = PyList::empty(py);
+    for edges in r.flows() {
+        flows.append(f.edges(edges)?)?;
+    }
+    Ok(PyMulticommodityFlowResult {
+        objective: r.objective().as_str(),
+        status: r.status().as_str(),
+        value: r.value().map(|v| f.one(v).map(Bound::unbind)).transpose()?,
+        routed: f.list(r.routed())?,
+        flows: flows.into_any().unbind(),
+        lengths: f.edges(r.lengths())?.into_any().unbind(),
+        potentials: f.list(r.potentials())?,
+        bound: f.one(r.bound())?.unbind(),
+        stats: r.stats(),
+    })
+}
+
+/// Exact multicommodity flow on ``snapshot``: edge weights are capacities shared by every
+/// commodity (an undirected edge's by both directions). ``commodities`` lists
+/// ``(source, sink)`` or ``(source, sink, demand)`` tuples. ``objective``: "max_total" (the
+/// largest total flow, each commodity at most its demand if given), "max_concurrent" (the
+/// largest λ such that λ times every demand is routable at once) or "min_cost" (every demand
+/// routed at the least cost, unit costs from the edge attribute ``cost``, 0 where absent).
+/// Column generation on the exact LP solver; the result carries a certificate checked in
+/// rational arithmetic.
+#[pyfunction]
+#[pyo3(signature = (snapshot, commodities, *, objective = "max_total", cost = "cost"))]
+pub(crate) fn multicommodity_flow(
+    py: Python<'_>,
+    snapshot: PyRef<'_, PySnapshot>,
+    commodities: &Bound<'_, PyAny>,
+    objective: &str,
+    cost: &str,
+) -> PyResult<PyMulticommodityFlowResult> {
+    let objective = match objective {
+        "max_total" => FlowObjective::MaxTotal,
+        "max_concurrent" => FlowObjective::MaxConcurrent,
+        "min_cost" => FlowObjective::MinCost(cost.to_owned()),
+        other => {
+            return Err(exc::InvalidValueError::new_err((format!(
+                "objective must be 'max_total', 'max_concurrent' or 'min_cost', not {}",
+                quoted(other)
+            ),)));
+        }
+    };
+    let mut list = Vec::new();
+    for (k, item) in sequence(commodities, "commodities")?.iter().enumerate() {
+        let tuple = item.is_instance_of::<PyTuple>() || item.is_instance_of::<PyList>();
+        let len = if tuple { item.len()? } else { 0 };
+        if !(len == 2 || len == 3) {
+            return Err(PyTypeError::new_err(format!(
+                "commodity {k} must be a (source, sink) or (source, sink, demand) tuple, got {}",
+                type_name(item)
+            )));
+        }
+        let demand = if len == 3 {
+            optional_rational(&item.get_item(2)?, &format!("commodity {k} demand"))?
+        } else {
+            None
+        };
+        list.push(Commodity::new(
+            check_id(&item.get_item(0)?, "source")?,
+            check_id(&item.get_item(1)?, "sink")?,
+            demand,
+        ));
+    }
+    let snap = snapshot.inner.clone();
+    let result = py
+        .detach(move || solve_flow(&snap, &list, objective))
+        .py()?;
+    flow_result(py, &result)
+}
+
+/// Exact arithmetic for tests against Python's ``int`` and ``Fraction`` (not public API):
+/// ``op`` is "add", "sub", "mul", "div", "cmp", "float", "str" or "parse" on rationals, or
+/// "divmod" (truncated) and "gcd" on integers.
+#[pyfunction]
+#[pyo3(signature = (op, a, b = None))]
+pub(crate) fn _exact_arithmetic<'py>(
+    py: Python<'py>,
+    op: &str,
+    a: &Bound<'py, PyAny>,
+    b: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let f = Fractions::new(py)?;
+    let second = || -> PyResult<Rational> {
+        rational(
+            b.ok_or_else(|| PyTypeError::new_err("missing operand b"))?,
+            "b",
+        )
+    };
+    let integer = |obj: &Bound<'py, PyAny>| -> PyResult<BigInt> {
+        if obj.is_instance_of::<PyBool>() || !obj.is_instance_of::<PyInt>() {
+            return Err(PyTypeError::new_err("integer operands must be ints"));
+        }
+        int_to_big(obj)
+    };
+    match op {
+        "add" | "sub" | "mul" | "div" | "cmp" => {
+            let (x, y) = (rational(a, "a")?, second()?);
+            match op {
+                "add" => f.one(&(&x + &y)),
+                "sub" => f.one(&(&x - &y)),
+                "mul" => f.one(&(&x * &y)),
+                "div" => match x.checked_div(&y) {
+                    Some(q) => f.one(&q),
+                    None => Err(exc::InvalidValueError::new_err(("division by zero",))),
+                },
+                _ => (x.cmp(&y) as i8).into_bound_py_any(py),
+            }
+        }
+        "float" => rational(a, "a")?.to_f64().into_bound_py_any(py),
+        "str" => rational(a, "a")?.to_string().into_bound_py_any(py),
+        "parse" => {
+            let text: String = a.extract()?;
+            f.one(&text.parse::<Rational>().py()?)
+        }
+        "divmod" => {
+            let (x, y) = (
+                integer(a)?,
+                integer(b.ok_or_else(|| PyTypeError::new_err("missing b"))?)?,
+            );
+            let (q, r) = x
+                .div_rem(&y)
+                .ok_or_else(|| exc::InvalidValueError::new_err(("division by zero",)))?;
+            PyTuple::new(py, [big_to_int(py, &q)?, big_to_int(py, &r)?])?.into_bound_py_any(py)
+        }
+        "gcd" => {
+            let (x, y) = (
+                integer(a)?,
+                integer(b.ok_or_else(|| PyTypeError::new_err("missing b"))?)?,
+            );
+            big_to_int(py, &x.gcd(&y))
+        }
+        other => Err(exc::InvalidValueError::new_err((format!(
+            "unknown operation {}",
+            quoted(other)
+        ),))),
+    }
+}
+
+/// Adds the LP and multicommodity-flow bindings to the extension module.
+pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<PyLinearProgramResult>()?;
+    m.add_class::<PyMulticommodityFlowResult>()?;
+    m.add_function(wrap_pyfunction!(linear_program, m)?)?;
+    m.add_function(wrap_pyfunction!(multicommodity_flow, m)?)?;
+    m.add_function(wrap_pyfunction!(_exact_arithmetic, m)?)?;
+    Ok(())
+}

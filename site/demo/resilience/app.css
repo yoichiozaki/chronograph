@@ -141,6 +141,7 @@ main.lab { max-width: 1480px; padding-top: 1rem; }
 .pair { min-width: 90px; }
 .pair i { display: block; height: 6px; margin: 2px 0; border-radius: 3px; background: color-mix(in srgb, var(--accent) 70%, transparent); }
 .pair i.after { background: color-mix(in srgb, var(--add) 75%, transparent); }
+.pair i.multi { background: color-mix(in srgb, var(--proposed) 75%, transparent); }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
 /* events list */

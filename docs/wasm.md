@@ -103,6 +103,18 @@ only inside lists and maps, nesting at most 32 levels; integers are signed 64-bi
 the library's ID order, which `new Map(result)` turns into a JavaScript `Map`; edge maps are
 arrays of `[u, v, value]`; tuples are arrays; node IDs are strings.
 
+**Exact rationals.** The [exact linear programs](linear-programming.md) (`linear_program`) and
+`multicommodity_flow` return rationals as strings `"p/q"` in lowest terms, always with the
+denominator (`"5/1"`), so that no digit is lost: `const [p, q] = s.split("/").map(BigInt)`.
+Their inputs accept the same strings, `"p"`, integers (`$int` tags of any size) and finite floats
+(their exact binary value, as in Python: `0.1` is `3602879701896397/36028797018963968`). A
+`linear_program` constraint is `[coefficients, relation, rhs]` with a dense coefficient array or
+a sparse object `{"index": value}` and a relation `"<="`, `"=="` or `">="`; `bounds` is one
+`[lower, upper]` pair for every variable or one pair per variable (`null` for no bound; default
+`[0, null]`). A `multicommodity_flow` result is `{objective, status, value, routed, flows,
+lengths, potentials, bound, stats}`, with `flows` one `[u, v, flow]` list per commodity and
+`lengths` the certificate's `[u, v, length]` entries.
+
 **Errors.** `name` is the error class of the [Python bindings](python-api.md#errors)
 (`NodeNotFoundError`, `MergeConflictError`, `QuerySyntaxError`, `GraphKindError`, …) plus
 `RequestError` (malformed request) and `HandleError` (unknown handle); `kind` is `InvalidValue`,
@@ -145,6 +157,7 @@ graph. A commit without edits reports its parent's digest, as the content is the
 | `is_ancestor` | `a`, `b` | whether `a` is an ancestor of (or equal to) `b` |
 | `query` | `snapshot`, `query`, `params` ({}) | `{columns, rows}` ([query language](query.md)) |
 | `run` | `snapshot`, `algorithm`, `args` ({}) | the algorithm's result; operators return a snapshot |
+| `linear_program` | `objective`, `constraints` ([]), `bounds`, `maximize` (false), `float_guidance` (true) | an exact linear program's `{status, objective, x, duals, reduced_costs, ray, stats}` (below) |
 | `generate` | `generator`, `args` ({}) | snapshot of a generated graph |
 | `to_bytes` | `snapshot` | `{data}`: the [snapshot format](format.md), base64 |
 | `from_bytes` | `data` | snapshot read from base64 bytes |
@@ -183,7 +196,7 @@ everywhere else integral floats are plain numbers.
 
 ## Algorithms and generators
 
-`run` exposes 162 functions of the [algorithm library](library.md) with the argument names and
+`run` exposes 163 functions of the [algorithm library](library.md) with the argument names and
 defaults of the Python bindings (`version` lists the names, not their signatures; the
 [Python API](python-api.md) and its stubs give the arguments): centralities and PageRank,
 components and structure, communities (Louvain, Leiden, label propagation, Girvan–Newman, …),
@@ -204,6 +217,7 @@ graph (`subgraph`, `ego_graph`, `complement`, `reverse`, `line_graph`, `transiti
 | `descendants`, `ancestors` | `node` |
 | `dominator_tree` | `root` |
 | `maximum_flow`, `maximum_flow_value`, `minimum_cut` | `source`, `sink` |
+| `multicommodity_flow` | `commodities` (`[[source, sink], [source, sink, demand], ...]`) |
 | `voronoi_cells` | `centers` |
 | `steiner_tree` | `terminals` |
 | `common_neighbors` | `u`, `v` |

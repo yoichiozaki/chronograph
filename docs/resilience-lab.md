@@ -5,7 +5,9 @@ network, built on Chronograph's persistent versions and incremental indexes. Tho
 simulated earthquakes, typhoons, snowstorms and floods are each applied as a *branch* of the
 network, and every event's recovery is a chain of branches, one per repair; two years of network
 changes are *commits* on a main line; candidate investments are *branches* that a planner combines
-with three-way *merges*, and a branch-and-bound search checks the planner's portfolio. Every
+with three-way *merges*, and a branch-and-bound search checks the planner's portfolio. A
+product-family view routes three families of goods through the same lanes as an exact
+multicommodity flow and shows what the single-commodity model misses. Every
 number on the [interactive page](https://yoichiozaki.github.io/chronograph/demo/resilience/) is
 computed by the real library when the site is built.
 
@@ -14,7 +16,7 @@ computed by the real library when the site is built.
 > are invented to demonstrate the method. Nothing here describes a real logistics network or a
 > real hazard assessment.
 
-The code is in [`examples/resilience_lab`](../examples/resilience_lab/) (about 3,300 lines of
+The code is in [`examples/resilience_lab`](../examples/resilience_lab/) (about 3,600 lines of
 typed Python on the public API only); [`scripts/resilience_data.py`](../scripts/resilience_data.py)
 runs it for the site.
 
@@ -32,6 +34,9 @@ runs it for the site.
    expected annual loss most? Some are mutually exclusive (a 4-lane or a 6-lane widening of the
    same road), and some only matter in rare events. How far is the planner's heuristic from the
    best portfolio?
+5. **Product families.** If every plant makes one family of products and every customer needs
+   all of them, how much more demand goes unserved than with one interchangeable commodity, and
+   which lanes limit it then?
 
 ## The model
 
@@ -154,6 +159,47 @@ bounds the flow whatever else is built. The portfolio is assessed on a second, i
 stratified sample (annual figures) and on the 2,000 main events (per event), none of which the
 planner used.
 
+## Product families
+
+The rest of the lab moves one commodity: any plant can serve any customer, so demand goes unserved
+only where total capacity runs out. [`families.py`](../examples/resilience_lab/families.py) asks
+what happens when products are not interchangeable. Each plant makes one of three product
+families:
+
+| Family | Plants | Share |
+|---|---|---|
+| food | Aichi, Ibaraki, Fukuoka | 37% |
+| household goods | Saitama, Hyogo, Hiroshima | 34% |
+| medical supplies | Osaka, Miyagi, Hokkaido, Niigata | 29% |
+
+A family's share is its plants' share of production. Every delivery point needs each family in
+proportion to these shares, split into whole pallets by the largest-remainder rule. Production
+outside these plants (the Kumamoto plant of 2025 Q4, the projects' stock points) holds every
+family in proportion. The families share every lane's capacity.
+
+The demand that can still be delivered is then a maximum total multicommodity flow, with one
+commodity per family and delivery point (3,846 of them). This is a linear program, which
+[`multicommodity_flow`](linear-programming.md#multicommodity-flows) solves exactly by column
+generation, with a certificate checked in rational arithmetic. Approximations would describe a
+different network rather than constrain this one:
+
+- routing the families one after the other lets the first take the capacity it wants;
+- splitting every lane's capacity into fixed shares forbids the families to use each other's
+  spare capacity.
+
+The graph of a version is a branch of its capacity layer, with one source per family. The family
+capacities of a production node add up to its capacity, and the family demands of a point to its
+demand. Merging the families therefore gives exactly the single-commodity network: every
+multicommodity flow is also a single-commodity flow, and the families can never deliver more. The
+lab checks this for every event.
+
+It solves the flow for the intact network and for every reference event (the worst events and
+the worst of each kind, the same as in the event details), on the current network and on the
+portfolio's. The certificate prices the lanes. A lane with a positive price is saturated in every
+maximum flow of the families, and one more pallet per day of capacity on it can raise the total
+by at most its price. A lane without a price would deliver nothing more. The page compares these
+lanes with the lanes in every minimum cut of the single-commodity model.
+
 ## How it uses Chronograph
 
 | Feature | Where in the lab |
@@ -167,6 +213,7 @@ planner used.
 | `diff`, `Snapshot.edge_history` | quarterly change sets and per-lane capacity histories |
 | `Snapshot.content_digest` | outcome cache (branches with identical content reuse an earlier result); the checks that a recovery chain and a derived state equal the states built from scratch |
 | `bridges`, `articulation_points`, `core_numbers`, `dominator_tree` | structural single points of failure of the physical network |
+| `algorithms.multicommodity_flow` | product families: exact maximum total multicommodity flows of the reference events, and the lanes their certificates price |
 | index `mode` and `stats` | the engine panel: incremental updates, rebuilds and their recorded reasons |
 
 Every tenth evaluation of the two full assessments is recomputed from scratch on the same
@@ -295,21 +342,34 @@ the other way.
   portfolio reaches 89.8% of the best reduction (gap 10.2%). The search evaluated 73 plans at the
   full budget. The lazy greedy chose the greedy portfolio after 10 evaluations of merged plans
   instead of 79.
+- **Product families.** The intact network serves every family in full, but in 37 of the 41
+  reference events the families leave more demand unserved than one commodity: 6,277 pallets per
+  day on average against 5,441, and up to 5,389 more (8.6% of demand) in the M6.7 earthquake near
+  Saitama (13,842 against 8,453, two thirds of it household goods). With the portfolio the means
+  are 3,361 and 2,754, and 12 events remain worse. The certificates move the bottlenecks. The
+  links into Kyushu (Shimane–Yamaguchi, Hiroshima–Yamaguchi and the Ehime–Oita sea route) are
+  priced in 29 to 32 of the events, but are in every single-commodity minimum cut in at most 3.
+  The Kagoshima–Naha route, a single-commodity bottleneck in 32 of these events, has no price in
+  any family certificate: more capacity there would deliver nothing more.
 
 **Engine.** 7,200 event evaluations, 4,982 recovery chain steps, 4,474 derived project states
-(177,516 checkpoints screened out), 32,082 snapshots and 154 merges in 42 s for the whole
-pipeline. Per evaluation, the median incremental update took 0.97 ms. Every tenth evaluation of
-the two full assessments, 400 in all, was recomputed from scratch and matched; 40 of them had
-reused an outcome from the digest cache, and on the other 360 the update took 1.11 ms
-incrementally against 3.39 ms from scratch (3.1×). Maximum flow dominates (1.05 ms against
-2.87 ms); shortest paths were 6.2× faster and the KPI update from `Paths.diff` 9.2× faster than a
+(177,516 checkpoints screened out), 32,082 snapshots and 154 merges in 42 s for the
+single-commodity pipeline. Per evaluation, the median incremental update took 0.97 ms. Every
+tenth evaluation of the two full assessments, 400 in all, was recomputed from scratch and
+matched; 40 of them had reused an outcome from the digest cache, and on the other 360 the update
+took 1.11 ms incrementally against 3.39 ms from scratch (3.1×). Maximum flow dominates
+(1.05 ms against 2.87 ms); shortest paths were 6.2× faster and the KPI update from `Paths.diff` 9.2× faster than a
 full scan. The derived fragment count took a median 2 µs per evaluation (13,722 cut-off nodes
 labelled in all), where a fresh connectivity index took 26 µs; the connectivity index itself now
 only follows the main line, the plans and the replayed events. Along the recovery chains and onto
 derived project states the flow index updated incrementally 9,454 times and rebuilt twice; 449
-derived states were rebuilt from scratch and matched. These timings are from one machine and one
-run; they are illustrations, not benchmarks ([performance](performance.md) has the controlled
-measurements).
+derived states were rebuilt from scratch and matched. The product families add 248 snapshots and
+84 exact multicommodity flows (2 per reference event and 2 for the intact network). In a later
+run the flows took 53 s, a median of 0.62 s and at most 1.1 s each, and the whole pipeline took
+90 s. A median master problem held 12,811 paths and 5,361 rows after 9 pricing rounds. The
+floating-point basis was optimal in exact arithmetic in all 84 flows, so the exact simplex never
+pivoted. These timings are from one machine; they are illustrations, not benchmarks
+([performance](performance.md) has the controlled measurements).
 
 ## Run it
 
@@ -330,17 +390,19 @@ generator they cover), `--budget` (billion yen), `--check-every` (recompute ever
 budget; 0 skips it, and a search that hits the limit reports an upper bound instead of a proof).
 The report is a JSON document with the sections `meta`, `geo`, `network`, `quarters`, `risk`,
 `events` (one compact row per event, enough to replay it, plus index statistics and the recovery
-of the worst events), `annual`, `plan` and `engine`; it is deterministic for given parameters
-except for the timings.
+of the worst events), `annual`, `plan`, `families` (the product families of the reference events)
+and `engine`; it is deterministic for given parameters except for the timings. The full run takes
+about a minute and a half, more than half of it for the product families.
 
 ## Limitations
 
-- **A single commodity.** Any plant can serve any customer. Product families or contracted plant
-  regions were left out: commodities that share lane capacity make the flow a multi-commodity
-  linear program, which a single-commodity `max_flow` cannot answer exactly, and routing them one
-  after the other or splitting every lane's capacity into fixed shares would describe a different
-  network rather than constrain this one. They are tracked in
-  [#257](https://github.com/yoichiozaki/chronograph/issues/257).
+- **Product families only for the reference events.** The risk figures, the annual loss and the
+  planner still move one commodity; the product families are evaluated exactly, but only for the
+  intact network and the reference events, before and after the portfolio. Each customer needs
+  the families in fixed proportions, no family substitutes for another, and contracted plant
+  regions are not modelled. Exact multicommodity flows cost about 0.6 s each on this network,
+  where an incremental single-commodity update costs about a millisecond, so planning with them
+  would need far fewer events or an incremental multicommodity method.
 - **Steady states between repairs.** Within a checkpoint span the flow is a steady state: no
   inventory, no backlog carried over, no congestion. Repairs complete on the checkpoint days, take
   synthetic durations that depend on neither the plan nor other events, and events do not overlap

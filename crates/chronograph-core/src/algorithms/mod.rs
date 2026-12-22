@@ -89,6 +89,7 @@ mod leiden;
 mod links;
 mod matching;
 mod misc;
+mod multicommodity;
 mod operators;
 mod paths;
 mod planarity;
@@ -134,6 +135,10 @@ pub use leiden::*;
 pub use links::*;
 pub use matching::*;
 pub use misc::*;
+pub use multicommodity::{
+    Commodity, FlowObjective, MulticommodityFlow, MulticommodityStats, RationalEdge,
+    multicommodity_flow,
+};
 pub use operators::*;
 pub use paths::*;
 pub use planarity::*;

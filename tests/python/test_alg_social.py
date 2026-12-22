@@ -47,8 +47,10 @@ class SocialTests(OracleCase):
                 w = "weight" if weighted else None
                 got_c = alg.constraint(s, weighted=weighted)
                 got_e = alg.effective_size(s, weighted=weighted)
-                want_c = nx.constraint(g, weight=w)
-                want_e = nx.effective_size(g, weight=w)
+                # Naming the nodes keeps NetworkX on its pure-Python path: for all nodes it takes
+                # a sparse-matrix path when SciPy is installed.
+                want_c = nx.constraint(g, nodes=list(g), weight=w)
+                want_e = nx.effective_size(g, nodes=list(g), weight=w)
                 for v in g:
                     # NetworkX's pure-Python path gives NaN to a directed node without
                     # successors; chronograph only to nodes without any neighbor.

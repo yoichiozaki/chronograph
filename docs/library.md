@@ -323,6 +323,16 @@ assert morning.edge_attr("HND", "ITM", "time") == [480]
 | `min_cost_flow` | Successive shortest paths with potentials; the weights are unit costs, capacities come from the `capacity` mapping (default unbounded); exact demands, flows and total cost (`LimitExceededError` when one does not fit 128 bits); every `capacity` key must name an edge, in either orientation if undirected (`NodeNotFoundError`, `EdgeNotFoundError`; `InvalidValueError` for two different capacities of one undirected edge) | `O(F · m log n)` |
 | `cut_size`, `volume`, `normalized_cut_size`, `conductance`, `edge_expansion`, `mixing_expansion`, `node_expansion`, `boundary_expansion`, `edge_boundary`, `node_boundary` | Cut measures | `O(n + m)` |
 
+## Linear programs and multicommodity flows
+
+These return exact rationals (`fractions.Fraction`) with a certificate checked in rational
+arithmetic before they return; see [linear programs](linear-programming.md).
+
+| Function | Method | Cost |
+|---|---|---|
+| `linear_program` | Floating-point bounded simplex for a candidate basis, then the basis solved again in exact arithmetic and the exact simplex continued from it if needed (Dantzig's rule, Bland's after degenerate runs); returns a `LinearProgramResult` with duals, Farkas multipliers or an unbounded ray | simplex pivots on a sparse LU; exact work grows with the size of the numbers |
+| `multicommodity_flow` | Maximum total, maximum concurrent or minimum-cost flow of several commodities through shared capacities (the weights), by path column generation with exact pricing; returns a `MulticommodityFlowResult` with edge lengths and potentials as certificate. One commodity gives `maximum_flow_value` exactly | one master problem and one Dijkstra search per source and round |
+
 ## Communities
 
 | Function | Method | Cost |

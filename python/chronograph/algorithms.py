@@ -40,8 +40,9 @@ complexity.
 """
 
 from chronograph._analytics import label_propagation, pagerank
-from chronograph._native import _static_triangles as triangles
 from chronograph._native import (
+    LinearProgramResult,
+    MulticommodityFlowResult,
     adamic_adar_index,
     adjacency_spectrum,
     algebraic_connectivity,
@@ -244,6 +245,7 @@ from chronograph._native import (
     leiden_communities,
     lexicographic_product,
     line_graph,
+    linear_program,
     linear_sum_assignment,
     local_and_global_consistency,
     local_constraint,
@@ -280,6 +282,7 @@ from chronograph._native import (
     modularity,
     multi_source_dijkstra_path_length,
     multi_source_shortest_path_length,
+    multicommodity_flow,
     multipartite_layout,
     negative_edge_cycle,
     neighborhood_function,
@@ -378,10 +381,13 @@ from chronograph._native import (
     weisfeiler_lehman_subgraph_hashes,
     wiener_index,
 )
+from chronograph._native import _static_triangles as triangles
 
 lexicographical_topological_sort = topological_sort
 
 __all__ = [
+    "LinearProgramResult",
+    "MulticommodityFlowResult",
     "adamic_adar_index",
     "adjacency_spectrum",
     "algebraic_connectivity",
@@ -586,6 +592,7 @@ __all__ = [
     "lexicographic_product",
     "lexicographical_topological_sort",
     "line_graph",
+    "linear_program",
     "linear_sum_assignment",
     "local_and_global_consistency",
     "local_constraint",
@@ -622,6 +629,7 @@ __all__ = [
     "modularity",
     "multi_source_dijkstra_path_length",
     "multi_source_shortest_path_length",
+    "multicommodity_flow",
     "multipartite_layout",
     "negative_edge_cycle",
     "neighborhood_function",

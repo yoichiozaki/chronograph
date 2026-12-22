@@ -3,7 +3,7 @@
 
 Each mutation re-introduces one realistic defect and must be caught by one specific named test
 (``crates/chronograph-core/tests/controls.rs``, the replication tests in
-``crates/chronograph-core/tests/remote.rs``, the core crate's storage unit tests, or the
+``crates/chronograph-core/tests/remote.rs``, the core crate's unit tests (storage, arithmetic), or the
 WebAssembly crate's unit tests). The
 original checkout is never modified. The script also runs the quick property campaign against
 one mutant to show that the campaign detects it and writes a minimized failure report.
@@ -63,6 +63,10 @@ QUERY = "crates/chronograph-core/src/query/exec.rs"
 INCREMENTAL = "crates/chronograph-core/src/incremental.rs"
 WASM_CONVERT = "crates/chronograph-wasm/src/convert.rs"
 WASM_API = "crates/chronograph-wasm/src/api.rs"
+BIGINT = "crates/chronograph-core/src/bigint.rs"
+LP = "crates/chronograph-core/src/lp/mod.rs"
+SIMPLEX = "crates/chronograph-core/src/lp/simplex.rs"
+MULTICOMMODITY = "crates/chronograph-core/src/algorithms/multicommodity.rs"
 
 MUTATIONS = [
     Mutation(
@@ -465,6 +469,42 @@ MUTATIONS = [
         "tests::an_edit_at_a_hub_copies_one_block_and_shares_the_rest",
         target="lib",
     ),
+    Mutation(
+        "the exact simplex never switches to Bland's rule (cycles on degenerate pivots)",
+        SIMPLEX,
+        "            if self.degenerate_run >= ANTI_CYCLING_RUN {",
+        "            if false && self.degenerate_run >= ANTI_CYCLING_RUN {",
+        "lp_beale_example_terminates",
+    ),
+    Mutation(
+        "the exact simplex trusts the floating-point basis (no exact pivots)",
+        LP,
+        "    match ex.run(Phase::Two, None) {",
+        "    match ex.run(Phase::Two, Some(0)) {",
+        "lp_exact_pivots_correct_a_misleading_float_basis",
+    ),
+    Mutation(
+        "an infeasible program reports the phase-2 duals as Farkas multipliers",
+        LP,
+        "y: ex.duals(Phase::One),",
+        "y: ex.duals(Phase::Two),",
+        "lp_infeasible_programs_return_verified_farkas_multipliers",
+    ),
+    Mutation(
+        "column generation prices paths without the master problem's edge prices",
+        MULTICOMMODITY,
+        "            len[e as usize] = len[e as usize].plus(&price);",
+        "            let _ = (&price, e);",
+        "multicommodity_pricing_uses_the_edge_prices",
+    ),
+    Mutation(
+        "long division never adds the divisor back after an overestimated quotient digit",
+        BIGINT,
+        "        if t < 0 {\n            qhat -= 1;",
+        "        if false && t < 0 {\n            qhat -= 1;",
+        "bigint::tests::long_division_adds_back",
+        target="lib",
+    ),
 ]
 
 CAMPAIGN_MUTANT = 1  # skipped decrease propagation
@@ -519,7 +559,7 @@ def run_mutants(runner: verify.Runner, env: dict[str, str], tmp: Path) -> int:
         parse=verify.cargo_test_counts,
     )
     base_lib = runner.run(
-        "baseline: storage unit tests pass on the unmodified copy",
+        "baseline: core unit tests pass on the unmodified copy",
         ["cargo", "test", "--locked", "-p", "chronograph-core", "--lib"],
         cwd=tmp,
         env=env,

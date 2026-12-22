@@ -549,3 +549,58 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     leaves, 0.50–0.58× with 8 entries). Leaves of 8 entries stay: halving the memory of every
     retained version is the point of this layout, and the slower updates remain 17–71× faster than
     fresh builds.
+67. **Exact linear programming with checked certificates; multicommodity flows by exact column
+    generation (issue #262).** `chronograph_core::lp` solves linear programs with rational data
+    exactly, and every answer carries a certificate that the solver checks in rational
+    arithmetic before it returns it: values, duals and reduced costs (primal and dual
+    feasibility, complementary slackness, equal objectives), Farkas multipliers, or a feasible
+    point and an improving ray. A failed check is a bug, reported as an error, never returned as
+    an answer. The method is the one of Applegate, Cook, Dash and Espinoza (QSopt_ex). A
+    floating-point bounded primal simplex finds a candidate basis, which is factored and solved
+    again in rational arithmetic, and the exact simplex continues from it only if it is not
+    optimal. One simplex, generic over the number type, serves both: every row gets a logical
+    variable that carries its relation as bounds, phase 1 is Wolfe's composite method (so it
+    starts from any basis, including the floating-point one), and pricing is Dantzig's with
+    smallest-index ties, switching to Bland's rule after 25 consecutive degenerate pivots until
+    the objective moves (Beale's example cycles without the switch; a mutation control removes
+    it). The basis is a sparse LU (singletons, then Markowitz with a threshold for floats) with
+    eta updates; a singular basis trades its dependent columns for logicals.
+    - **Numbers.** `chronograph-core` must stay std-only, so it gets its own `BigInt` (inline
+      `i64`, 32-bit limbs, Knuth's algorithm D, Euclid's gcd finished by Stein's) and
+      `Rational` (lowest terms, fast paths for 64- and 128-bit values). Floats convert at their
+      exact binary value in Python and WebAssembly alike, and Python integers cross the
+      boundary as bytes, so no size or digit limit applies.
+    - **Multicommodity flows** (maximum total, maximum concurrent and minimum cost) use the path
+      formulation by column generation (Ford and Fulkerson, 1958). Rows exist only for the edges
+      that generated paths use, and pricing is one Dijkstra search per distinct source under the
+      dual edge prices. Rounds use floating-point duals while they find paths; the last rounds
+      solve and price exactly (integer distances when a common denominator fits 64 bits,
+      rationals otherwise), and generation stops only when no path has a negative reduced cost
+      in exact arithmetic. The final duals are the certificate, edge lengths and one potential
+      per commodity, and the check repeats its own shortest-path searches. Minimum cost first
+      minimizes artificial flow (phase 1), whose duals certify infeasibility. One commodity
+      gives exactly `maximum_flow_value`.
+    - **Bindings.** Python returns `Fraction`s (`linear_program`, `multicommodity_flow`) with
+      SciPy's defaults for bounds; WebAssembly returns `"p/q"` strings, always with the
+      denominator.
+    - **Rejected.** An exact simplex alone: 6–120× slower on the measured programs
+      ([performance](performance.md#exact-linear-programs-and-multicommodity-flows-05)).
+      Floating-point answers with a tolerance check, which cannot prove infeasibility or
+      optimality. External solvers (HiGHS, SoPlex, QSopt_ex): dependencies, and no exact
+      certificates from the floating-point ones. The arc formulation for multicommodity flows:
+      one variable per commodity and arc, 3,846 × 6,866 for the Resilience Lab, where column
+      generation keeps about 12,800 paths. (1 + ε)-approximation schemes (Garg–Könemann,
+      Fleischer): not exact, although their lengths are the same kind of certificate.
+    - **Costs.** The floating-point simplex is a plain one: Dantzig pricing, an eta file, no
+      presolve. It is 2–108× slower than HiGHS on the larger measured programs, and maximum
+      concurrent flows with many long paths take minutes (200 s for 100 commodities on a
+      30 × 30 grid). Devex pricing, hypersparse solves and Forrest–Tomlin updates are the known
+      remedies, left for later.
+    - **Resilience Lab (#257).** The product families are commodities that share the lanes. A
+      family's demand share equals its plants' share of production, and production outside the
+      plant table holds every family proportionally, so merging the families gives the
+      single-commodity network exactly. The families can therefore never deliver more, which
+      the lab asserts for every event. They are solved for the intact network and the reference
+      events (84 flows, 53 s), not for the planning samples: at about 0.6 s per flow against
+      about a millisecond per incremental single-commodity update, the planner stays
+      single-commodity.

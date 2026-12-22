@@ -9,6 +9,7 @@ import os
 import pathlib
 import types
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
+from fractions import Fraction
 from typing import Literal, Never, Self, TypedDict, TypeVar, final, overload
 
 from typing_extensions import Buffer
@@ -23,8 +24,10 @@ __all__ = [
     "Diff",
     "Dominators",
     "Graph",
+    "LinearProgramResult",
     "LocalIndex",
     "MaxFlow",
+    "MulticommodityFlowResult",
     "PageRankIndex",
     "Paths",
     "RemoteRepository",
@@ -36,6 +39,7 @@ __all__ = [
     "Transaction",
     "Triangles",
     "__version__",
+    "_exact_arithmetic",
     "_float_from_bits",
     "_label_propagation",
     "_open_remote_repository",
@@ -279,6 +283,7 @@ __all__ = [
     "leiden_communities",
     "lexicographic_product",
     "line_graph",
+    "linear_program",
     "linear_sum_assignment",
     "local_and_global_consistency",
     "local_constraint",
@@ -319,6 +324,7 @@ __all__ = [
     "modularity",
     "multi_source_dijkstra_path_length",
     "multi_source_shortest_path_length",
+    "multicommodity_flow",
     "multipartite_layout",
     "negative_edge_cycle",
     "neighborhood_function",
@@ -1705,6 +1711,90 @@ def gomory_hu_tree(snapshot: Snapshot) -> list[tuple[str, str, int]]: ...
 def min_cost_flow(
     snapshot: Snapshot, demand: Mapping[str, int], capacity: Mapping[tuple[str, str], int] | None = None
 ) -> tuple[int, list[tuple[str, str, int]]]: ...
+
+# Exact linear programming and multicommodity flows
+ExactNumber = int | float | Fraction
+RelationKind = Literal["<=", "==", ">="]
+FlowObjectiveKind = Literal["max_total", "max_concurrent", "min_cost"]
+
+class LinearProgramStats(TypedDict):
+    float_pivots: int
+    exact_pivots: int
+    bland_pivots: int
+    factorizations: int
+    basis_repairs: int
+
+class MulticommodityStats(TypedDict):
+    rounds: int
+    exact_rounds: int
+    columns: int
+    rows: int
+    float_pivots: int
+    exact_pivots: int
+
+@final
+class LinearProgramResult:
+    """The exact result of linear_program() and its checked certificate."""
+
+    def __new__(cls, _: Never, /) -> Self: ...
+    @property
+    def status(self) -> Literal["optimal", "infeasible", "unbounded"]: ...
+    @property
+    def objective(self) -> Fraction | None: ...
+    @property
+    def x(self) -> list[Fraction]: ...
+    @property
+    def duals(self) -> list[Fraction]: ...
+    @property
+    def reduced_costs(self) -> list[Fraction]: ...
+    @property
+    def ray(self) -> list[Fraction]: ...
+    @property
+    def stats(self) -> LinearProgramStats: ...
+
+@final
+class MulticommodityFlowResult:
+    """The exact result of multicommodity_flow() and its checked certificate."""
+
+    def __new__(cls, _: Never, /) -> Self: ...
+    @property
+    def objective(self) -> FlowObjectiveKind: ...
+    @property
+    def status(self) -> Literal["optimal", "infeasible"]: ...
+    @property
+    def value(self) -> Fraction | None: ...
+    @property
+    def routed(self) -> list[Fraction]: ...
+    @property
+    def flows(self) -> list[dict[tuple[str, str], Fraction]]: ...
+    @property
+    def lengths(self) -> dict[tuple[str, str], Fraction]: ...
+    @property
+    def potentials(self) -> list[Fraction]: ...
+    @property
+    def bound(self) -> Fraction: ...
+    @property
+    def stats(self) -> MulticommodityStats: ...
+
+def linear_program(
+    objective: Iterable[ExactNumber],
+    constraints: Iterable[tuple[Sequence[ExactNumber] | Mapping[int, ExactNumber], RelationKind, ExactNumber]]
+    | None = None,
+    *,
+    bounds: tuple[ExactNumber | None, ExactNumber | None]
+    | Sequence[tuple[ExactNumber | None, ExactNumber | None]]
+    | None = None,
+    maximize: bool = False,
+    float_guidance: bool = True,
+) -> LinearProgramResult: ...
+def multicommodity_flow(
+    snapshot: Snapshot,
+    commodities: Iterable[tuple[str, str] | tuple[str, str, ExactNumber | None]],
+    *,
+    objective: FlowObjectiveKind = "max_total",
+    cost: str = "cost",
+) -> MulticommodityFlowResult: ...
+def _exact_arithmetic(op: str, a: object, b: object = None) -> object: ...
 def cut_size(
     snapshot: Snapshot, S: Iterable[str], T: Iterable[str] | None = None, *, weighted: bool = False
 ) -> int: ...
