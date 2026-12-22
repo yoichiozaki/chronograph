@@ -170,9 +170,11 @@ Versioned knowledge graphs, live queries and exact optimization
   for an ancestor; finding the commit visits each contained version newer than it once. `rebase`
   and `amend` replay merge commits with their records. The Ontology Studio's undo is now plain
   `revert` and offers exactly the commits it accepts. A property test on random histories with
-  merges checks `revert` against `apply_diff(diff(commit, parent))`; two mutation controls (113
-  in all); `chronograph-bench revert` measures the cost
+  merges checks `revert` against `apply_diff(diff(commit, parent))`; two mutation controls; `chronograph-bench revert` measures the cost
   ([performance](docs/performance.md#revert-of-merged-commits-05)).
+- **Verification in 0.5**: 61 new mutation controls (113 in all), each caught by a named test;
+  the W3C RDF, RDFC-1.0, SHACL and SPARQL test suites and an openCypher TCK subset vendored with
+  their notices; rdflib, owlrl, pyshacl and SciPy (HiGHS) as pinned test-only oracles.
 
 ### Changed
 
