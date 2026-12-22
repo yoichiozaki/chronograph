@@ -2484,6 +2484,56 @@ units:
   arcs rewrote much of it; every other node stays shared with the base version, and sibling
   branches never copy each other's nodes.
 
+## SHACL validation (0.5)
+
+[SHACL](shacl.md) validators on a generated people-and-organizations dataset
+(`crates/chronograph-core/examples/shacl_updates.rs`): 20,000 people and 50 organizations, 131,364
+triples and 59,794 nodes, validated against four shapes — people (a class target that includes
+the subclass `ex:Employee`) need one string name, a well-formed email (`sh:pattern`), an integer
+age in range and acquaintances that are people with an email (`sh:class`, `sh:node`); employees
+work for exactly one organization that has a name (a sequence path); organizations need a name
+and an employee (an inverse path). Every fortieth email is malformed, every fiftieth person has
+no name and every fourth person knows person 0, so the base version has 1,107 results over 26,717
+focus nodes; a fresh validation takes 176.4 ms (median of 3) and 1,119,497 work units. For
+batches of 1, 10 and 100 random triple insertions (acquaintances, second emails, names and ages,
+new people) or deletions (any triple but the subclass axiom), each applied to 5 sibling branches
+of the base version, and for three single-triple deletions that reach further, the example times
+`Validator::at` from the base validator under the dynamic and the conservative policy and a fresh
+`Validator::build_with` on the same target, and checks outside the timed sections that both
+updates give the fresh validation's results. Medians over the scenarios; the ratio is the fresh
+time divided by the dynamic update's time; *affected* counts the (shape, focus node) pairs
+validated again, *results* the results gained or lost, *copied* the result-tree nodes the update
+wrote and *work* the dynamic update's work units. Windows 11, Intel Core i7-12700K, release
+build, 2026-12-23, raw output in `build/shacl-bench.txt`; other builds were running on the
+machine, so the times are indicative.
+
+| Change | Fresh ms | Update ms (dynamic) | Ratio | Incremental | Conservative ms | Affected | Results | Copied | Work |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| insert 1 | 187.7 | 0.034 | 5,571× | 5/5 | 0.010 (5/5 incremental) | 1 | 0 | 0 | 88 |
+| insert 10 | 197.0 | 0.204 | 968× | 5/5 | 0.106 (5/5) | 20 | 4 | 5 | 1,030 |
+| insert 100 | 202.8 | 1.745 | 116× | 5/5 | 1.340 (5/5) | 196 | 48 | 30 | 10,071 |
+| delete 1 | 183.6 | 0.049 | 3,716× | 5/5 | 188.6 (rebuilds) | 2 | 2 | 2 | 171 |
+| delete 10 | 182.4 | 0.243 | 752× | 5/5 | 171.5 (rebuilds) | 21 | 10 | 9 | 1,191 |
+| delete 100 | 167.7 | 1.643 | 102× | 5/5 | 169.1 (rebuilds) | 205 | 89 | 45 | 10,305 |
+| an organization's name | 175.7 | 0.508 | 346× | 5/5 | 164.9 (rebuilds) | 137 | 136 | 7 | 4,758 |
+| person 0's email | 169.9 | 49.533 | 3.4× | 1/1 | 171.3 (rebuilds) | 5,003 | 5,002 | 229 | 380,982 |
+| the subclass axiom | 125.6 | 121.904 (rebuild) | 1.0× | 0/1 | 120.5 (rebuilds) | – | 14,011 | – | 844,454 |
+
+- Small changes cost what they touch: one triple is validated again from the one or two focus
+  nodes that read it, three to four orders of magnitude faster than a fresh validation, and a
+  batch of 100 validates about two hundred (shape, focus node) pairs again, a hundred times
+  faster.
+- The conservative policy rebuilds on every deletion of a triple the shapes read, which here is
+  any triple, so its deletions cost a fresh validation; insertions are incremental under both
+  policies.
+- Removing an organization's name reaches its employees through the sequence path
+  `( ex:worksFor ex:name )`: the organization and its employees make 137 pairs. Removing the
+  email of person 0, whom about 5,000 people know, makes each of them fail
+  `sh:node ex:ContactShape`: 5,003 pairs validated again, 3.4 times faster than a fresh
+  validation and within the budget (half the work of the last full validation). Removing the
+  axiom `ex:Employee rdfs:subClassOf ex:Person` changes the class target of every employee, so
+  the update rebuilds at once with the reason; the attempt costs nothing measurable (1.0×).
+
 ## Query engine (0.5)
 
 The query engine was rebuilt for [statements that change a workspace](query.md#changing-a-workspace)
@@ -2734,6 +2784,8 @@ cargo test --release --locked -p chronograph-core --test remote -- --ignored --n
 cargo run --release --locked -p chronograph-core --example datalog_updates           # add -- --quick for the small graphs
 # Standing queries: fresh queries vs StandingQuery::at for batches of 1, 10 and 100 edits:
 cargo run --release --locked -p chronograph-core --example standing_queries          # add -- --quick for 2,000 nodes
+# SHACL: fresh validation vs at() on 131,364 generated triples (both policies):
+cargo run --release --locked -p chronograph-core --example shacl_updates             # add -- --quick for 13,148 triples
 # RDF interchange: 1,090,000 generated triples through the N-Triples and Turtle parsers and writers:
 target/release/chronograph-bench rdf --entities 200000 --rep 3 --out build/rdf-bench.json
 ```

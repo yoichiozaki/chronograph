@@ -1481,3 +1481,156 @@ fn standing_change_feeds_cancel_rows_lost_and_regained() {
         (0, 0)
     );
 }
+
+const SHACL_PREFIXES: &str = "@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix ex: <http://example.org/> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+";
+
+fn shacl_shapes(ttl: &str) -> chronograph_core::shacl::Shapes {
+    chronograph_core::shacl::Shapes::parse(
+        &format!("{SHACL_PREFIXES}{ttl}"),
+        chronograph_core::rdf::Format::Turtle,
+        None,
+    )
+    .unwrap()
+}
+
+fn shacl_load(g: &mut Graph, ttl: &str) -> chronograph_core::Snapshot {
+    chronograph_core::rdf::load_into(
+        g,
+        &format!("{SHACL_PREFIXES}{ttl}"),
+        chronograph_core::rdf::Format::Turtle,
+        &Default::default(),
+    )
+    .unwrap();
+    g.commit("")
+}
+
+/// Moves a dynamic validator from `ttl[0]` through the other versions, checking every version
+/// against a fresh validation; returns the last validator.
+fn shacl_history(shapes: &str, versions: &[&str]) -> chronograph_core::shacl::Validator {
+    use chronograph_core::shacl::Validator;
+    let shapes = shacl_shapes(shapes);
+    let mut g = Graph::new_multi(true);
+    let first = shacl_load(&mut g, versions[0]);
+    let mut v = Validator::build_with(&first, &shapes, UpdatePolicy::Dynamic, None).unwrap();
+    for ttl in &versions[1..] {
+        let s = shacl_load(&mut g, ttl);
+        v = v.at(&s).unwrap();
+        let fresh = Validator::build(&s, &shapes).unwrap();
+        assert_eq!(v.results(), fresh.results(), "{:?}", v.stats());
+        assert_eq!(v.focus_node_count(), fresh.focus_node_count());
+    }
+    v
+}
+
+/// A triple read through an inverse step (from its object) seeds the dependency search.
+#[test]
+fn shacl_inverse_steps_seed_the_dependency_search() {
+    let v = shacl_history(
+        "ex:S sh:targetNode ex:a ;
+           sh:property [ sh:path [ sh:inversePath ex:knows ] ; sh:maxCount 1 ] .",
+        &[
+            "ex:b ex:knows ex:a .",
+            "ex:b ex:knows ex:a . ex:c ex:knows ex:a .",
+        ],
+    );
+    assert_eq!(v.mode(), UpdateMode::Incremental);
+    assert_eq!(v.result_count(), 1);
+}
+
+/// The dependency search follows the references from value nodes to nested shapes.
+#[test]
+fn shacl_dependency_search_follows_nested_shapes() {
+    let v = shacl_history(
+        "ex:S sh:targetNode ex:o ; sh:property [ sh:path ex:customer ; sh:node ex:C ] .
+         ex:C sh:property [ sh:path ex:city ; sh:minCount 1 ] .",
+        &[
+            "ex:o ex:customer ex:k . ex:k ex:city \"Kyoto\" .",
+            "ex:o ex:customer ex:k . ex:k ex:name \"K\" .",
+        ],
+    );
+    assert_eq!(v.mode(), UpdateMode::Incremental);
+    assert_eq!(v.result_count(), 1);
+}
+
+/// A node that becomes the object of a `sh:targetObjectsOf` predicate becomes a focus node.
+#[test]
+fn shacl_target_objects_of_follow_their_predicate() {
+    let v = shacl_history(
+        "ex:S sh:targetObjectsOf ex:owns ; sh:property [ sh:path ex:serial ; sh:minCount 1 ] .",
+        &[
+            "ex:a ex:name \"A\" .",
+            "ex:a ex:name \"A\" ; ex:owns ex:car .",
+        ],
+    );
+    assert_eq!(v.focus_node_count(), 1);
+    assert_eq!(v.result_count(), 1);
+}
+
+/// An `rdfs:subClassOf` triple that makes a class's instances targets of a shape is noticed.
+#[test]
+fn shacl_subclass_changes_reach_class_targets() {
+    let v = shacl_history(
+        "ex:S sh:targetClass ex:Person ; sh:property [ sh:path ex:name ; sh:minCount 1 ] .",
+        &[
+            "ex:s a ex:Student .",
+            "ex:s a ex:Student . ex:Student rdfs:subClassOf ex:Person .",
+        ],
+    );
+    assert_eq!(v.mode(), UpdateMode::Rebuild);
+    assert_eq!(v.result_count(), 1);
+}
+
+/// The conservative policy rebuilds after a removal the shapes read.
+#[test]
+fn shacl_conservative_policy_rebuilds_after_a_removal() {
+    use chronograph_core::shacl::Validator;
+    let shapes =
+        shacl_shapes("ex:S sh:targetNode ex:a ; sh:property [ sh:path ex:name ; sh:minCount 1 ] .");
+    let mut g = Graph::new_multi(true);
+    let first = shacl_load(&mut g, "ex:a ex:name \"A\" .");
+    let v = Validator::build(&first, &shapes).unwrap();
+    let moved = v.at(&shacl_load(&mut g, "ex:a ex:nick \"A\" .")).unwrap();
+    assert_eq!(moved.mode(), UpdateMode::Rebuild);
+    assert!(moved.stats().reason.as_deref().unwrap().contains("removed"));
+    assert_eq!(moved.result_count(), 1);
+}
+
+/// Sibling versions moved from one validator get their own results.
+#[test]
+fn shacl_sibling_results_are_independent() {
+    use chronograph_core::shacl::Validator;
+    let shapes =
+        shacl_shapes("ex:S sh:targetNode ex:a ; sh:property [ sh:path ex:name ; sh:maxCount 1 ] .");
+    let mut g = Graph::new_multi(true);
+    let base = shacl_load(&mut g, "ex:a ex:name \"A\" .");
+    let v = Validator::build_with(&base, &shapes, UpdatePolicy::Dynamic, None).unwrap();
+    let left = shacl_load(&mut base.branch(), "ex:a ex:name \"A\" , \"B\" .");
+    let right = shacl_load(&mut base.branch(), "ex:a ex:name \"C\" .");
+    assert_eq!(v.at(&left).unwrap().result_count(), 1);
+    assert_eq!(v.at(&right).unwrap().result_count(), 0);
+}
+
+/// With `sh:qualifiedValueShapesDisjoint`, a value that conforms to a sibling shape does not
+/// count.
+#[test]
+fn shacl_qualified_disjoint_values_exclude_sibling_shapes() {
+    use chronograph_core::shacl::Validator;
+    let shapes = shacl_shapes(
+        "ex:S sh:targetNode ex:hand ;
+           sh:property ex:Thumb , ex:Finger .
+         ex:Thumb sh:path ex:digit ; sh:qualifiedValueShape [ sh:class ex:Thumb ] ;
+           sh:qualifiedMinCount 1 ; sh:qualifiedValueShapesDisjoint true .
+         ex:Finger sh:path ex:digit ; sh:qualifiedValueShape [ sh:class ex:Finger ] ;
+           sh:qualifiedMinCount 1 ; sh:qualifiedValueShapesDisjoint true .",
+    );
+    let mut g = Graph::new_multi(true);
+    let s = shacl_load(
+        &mut g,
+        "ex:hand ex:digit ex:d1 . ex:d1 a ex:Thumb , ex:Finger .",
+    );
+    let v = Validator::build(&s, &shapes).unwrap();
+    assert_eq!(v.result_count(), 2, "{:?}", v.results());
+}

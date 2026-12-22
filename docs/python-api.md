@@ -670,6 +670,34 @@ assert rdf.parse(rdf.serialize(ontology, "nquads"), "nquads").content_digest() =
 | `rdf.value(node_id)`, `rdf.is_well_formed(node_id)`, `rdf.compare(a, b)` | The Python value of a literal; whether its lexical form is valid for its datatype; XPath/SPARQL value order (`-1`, `0`, `1` or `None`). |
 | `rdf.expand(curie, prefixes=None)`, `rdf.compact(iri, prefixes=None)` | CURIEs with `rdf.PREFIXES` (`rdf`, `rdfs`, `xsd`, `owl`, `attr`) and `prefixes`. |
 
+## Validation: `chronograph.shacl`
+
+`chronograph.shacl` validates the RDF of a snapshot against a [SHACL](shacl.md) Core shapes graph
+and keeps the results current as an index that follows versions like the others:
+
+```python
+from chronograph import shacl
+
+people = rdf.parse('<http://ex/ann> a <http://ex/Person> .', "turtle")
+person_shape = shacl.Shapes("""
+    @prefix sh: <http://www.w3.org/ns/shacl#> .
+    <http://ex/PersonShape> sh:targetClass <http://ex/Person> ;
+        sh:property [ sh:path <http://ex/name> ; sh:minCount 1 ] .
+""")
+check = shacl.validator(people, person_shape, policy="dynamic")
+assert not check.conforms and check.results[0].focus_node == "http://ex/ann"
+assert any(t.object == shacl.SH + "ValidationReport" for t in rdf.triples(check.report()))
+```
+
+| Member | Description |
+|---|---|
+| `shacl.Shapes(source, format=None, *, base=None)` | A compiled shapes graph from a document (text, UTF-8 bytes or a path; Turtle by default) or a snapshot holding RDF (`InvalidValueError` for an ill-formed or recursive shapes graph); `.shape_count`, `.targeted_shapes`. |
+| `shacl.validator(data, shapes, *, policy="conservative", graph=None)` | Validate the default graph of `data`, or the named graph `graph`, against `Shapes` or a shapes snapshot. |
+| `Validator.conforms`, `.results`, `.result_count`, `.results_for(node)`, `.focus_node_count` | Whether there is no result; the sorted `ValidationResult(focus_node, path, value, source_shape, constraint_component, severity, messages)` tuples; their number; those of one focus node; the (shape, focus node) pairs validated. |
+| `Validator.report()` | The report graph (`sh:ValidationReport`) as the root snapshot of a new lineage. |
+| `Validator.at(target)`, `.with_policy(policy)`, `.mode`, `.policy`, `.stats`, `.version_id`, `.snapshot`, `.shapes`, `.graph` | As for the other indexes; `stats` adds `changed_triples`, `affected_focus_nodes`, `validated_focus_nodes`, `inserted_results`, `removed_results`, `search_steps` and `work`. |
+| `shacl.SH`, `shacl.VIOLATION`, `shacl.WARNING`, `shacl.INFO` | The SHACL namespace and the three severities. |
+
 ## Repositories: durable, shared histories
 
 A `Repository` stores whole histories on disk under their commit IDs, with named refs that any

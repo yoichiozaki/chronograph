@@ -1,0 +1,789 @@
+//! SHACL validation and its incremental revalidation: randomized version histories against a
+//! fresh validation of every version, and targeted cases for paths, targets, the class
+//! hierarchy, policies, budgets, statistics, sharing, named graphs, reports and errors.
+
+use std::collections::BTreeSet;
+
+use chronograph_core::rdf::{self, Format, ParseOptions};
+use chronograph_core::shacl::{Path, Shapes, ValidationResult, Validator};
+use chronograph_core::{Error, Graph, Snapshot, UpdateMode, UpdatePolicy};
+
+const EX: &str = "http://example.org/";
+const SH: &str = "http://www.w3.org/ns/shacl#";
+const PREFIXES: &str = "@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix ex: <http://example.org/> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+";
+
+fn shapes(ttl: &str) -> Shapes {
+    Shapes::parse(&format!("{PREFIXES}{ttl}"), Format::Turtle, None).expect("shapes")
+}
+
+fn load(g: &mut Graph, ttl: &str) {
+    rdf::load_into(
+        g,
+        &format!("{PREFIXES}{ttl}"),
+        Format::Turtle,
+        &ParseOptions::default(),
+    )
+    .expect("data");
+}
+
+fn ex(local: &str) -> String {
+    format!("{EX}{local}")
+}
+
+fn sh(local: &str) -> String {
+    format!("{SH}{local}")
+}
+
+/// `(focus, component local name, value)` triples of a validator's results.
+fn summary(v: &Validator) -> Vec<(String, String, Option<String>)> {
+    v.results()
+        .iter()
+        .map(|r| {
+            (
+                r.focus_node().to_string(),
+                r.constraint_component()
+                    .strip_prefix(SH)
+                    .unwrap_or("?")
+                    .to_string(),
+                r.value().map(str::to_string),
+            )
+        })
+        .collect()
+}
+
+fn check_equal_to_fresh(v: &Validator, what: &str) {
+    let fresh = Validator::build_with(v.snapshot(), v.shapes(), v.policy(), v.graph())
+        .expect("fresh validation");
+    assert_eq!(
+        v.results(),
+        fresh.results(),
+        "{what}: incremental results differ ({:?})",
+        v.stats()
+    );
+    assert_eq!(v.focus_node_count(), fresh.focus_node_count(), "{what}");
+    assert_eq!(v.conforms(), fresh.conforms(), "{what}");
+    assert_eq!(v.result_count(), fresh.result_count(), "{what}");
+}
+
+const RICH: &str = r#"
+ex:PersonShape a sh:NodeShape ;
+  sh:targetClass ex:Person ;
+  sh:property [ sh:path ex:name ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:string ;
+                sh:pattern "^[A-Z]" ; sh:minLength 2 ; sh:message "a name"@en ] ;
+  sh:property [ sh:path ex:age ; sh:datatype xsd:integer ; sh:minInclusive 0 ;
+                sh:maxExclusive 150 ] ;
+  sh:property [ sh:path ex:knows ; sh:class ex:Person ; sh:nodeKind sh:IRI ] ;
+  sh:property [ sh:path ( ex:knows ex:name ) ; sh:maxCount 3 ] ;
+  sh:property [ sh:path [ sh:inversePath ex:knows ] ; sh:maxCount 2 ; sh:severity sh:Warning ] ;
+  sh:property [ sh:path [ sh:oneOrMorePath ex:parent ] ; sh:disjoint ex:knows ] ;
+  sh:property [ sh:path [ sh:alternativePath ( ex:name ex:nick ) ] ; sh:maxLength 6 ] ;
+  sh:property [ sh:path ex:label ; sh:languageIn ( "en" ) ; sh:uniqueLang true ] ;
+  sh:property [ sh:path ex:start ; sh:lessThan ex:end ; sh:lessThanOrEquals ex:end ] ;
+  sh:property [ sh:path ex:likes ; sh:equals ex:friend ] ;
+  sh:property ex:WorksForCompany , ex:WorksForThing ;
+  sh:property [ sh:path [ sh:zeroOrMorePath ex:knows ] ; sh:node ex:NamedShape ] ;
+  sh:property [ sh:path [ sh:zeroOrOnePath ex:parent ] ; sh:not [ sh:class ex:Company ] ] ;
+  sh:or ( [ sh:path ex:email ; sh:minCount 1 ] [ sh:path ex:nick ; sh:minCount 1 ] ) ;
+  sh:xone ( [ sh:class ex:Student ] [ sh:path ex:age ; sh:minCount 1 ] ) .
+
+ex:WorksForCompany sh:path ex:worksFor ;
+  sh:qualifiedValueShape [ sh:class ex:Company ] ; sh:qualifiedMinCount 1 ;
+  sh:qualifiedValueShapesDisjoint true .
+ex:WorksForThing sh:path ex:worksFor ;
+  sh:qualifiedValueShape [ sh:class ex:Thing ] ; sh:qualifiedMaxCount 1 ;
+  sh:qualifiedValueShapesDisjoint true .
+
+ex:NamedShape a sh:NodeShape ; sh:property [ sh:path ex:name ; sh:minCount 1 ] .
+
+ex:CompanyShape a sh:NodeShape ;
+  sh:targetSubjectsOf ex:employs ;
+  sh:closed true ; sh:ignoredProperties ( rdf:type ) ;
+  sh:property [ sh:path ex:employs ; sh:class ex:Person ] ;
+  sh:property [ sh:path ex:label ] .
+
+ex:EmployeeShape a sh:NodeShape ;
+  sh:targetObjectsOf ex:employs ;
+  sh:property [ sh:path ex:age ; sh:minCount 1 ; sh:severity sh:Info ] .
+
+ex:TagShape a sh:NodeShape ;
+  sh:targetNode ex:p0 , "lit" ;
+  sh:property [ sh:path ex:tag ; sh:in ( "a" "b" ) ; sh:hasValue "a" ] ;
+  sh:and ( [ sh:nodeKind sh:BlankNodeOrIRI ] [ sh:not [ sh:datatype xsd:string ] ] ) .
+
+ex:Student a rdfs:Class , sh:NodeShape ;
+  sh:property [ sh:path ex:school ; sh:minCount 1 ] .
+
+ex:Off a sh:NodeShape ; sh:targetClass ex:Person ; sh:deactivated true ;
+  sh:property [ sh:path ex:name ; sh:maxCount 0 ] .
+"#;
+
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n as u64) as usize
+    }
+}
+
+type Triple = (String, String, String);
+
+/// The pool of triples random histories add and remove.
+fn pool() -> Vec<Triple> {
+    let people: Vec<String> = (0..6).map(|i| ex(&format!("p{i}"))).collect();
+    let companies = [ex("c0"), ex("c1")];
+    let literal = |s: &str| s.to_string();
+    let mut out = Vec::new();
+    let types = ["Person", "Student", "Company", "Thing"];
+    for p in people.iter().chain(&companies) {
+        for t in types {
+            out.push((p.clone(), rdf::RDF_TYPE.to_string(), ex(t)));
+        }
+    }
+    let names = [
+        "\"Ann\"",
+        "\"bob\"",
+        "\"C\"",
+        "\"Dorothea\"",
+        "\"Eve\"@en",
+        "\"42\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+    ];
+    let ages = [
+        "\"30\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+        "\"-1\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+        "\"200\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+        "\"x\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+        "\"7.5\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
+    ];
+    let labels = ["\"hi\"@en", "\"ho\"@en", "\"salut\"@fr", "\"plain\""];
+    let numbers = [
+        "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+        "\"5\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+        "\"a\"",
+    ];
+    for (i, p) in people.iter().enumerate() {
+        for n in names {
+            out.push((p.clone(), ex("name"), literal(n)));
+        }
+        out.push((p.clone(), ex("nick"), literal("\"Nicknamed\"")));
+        for a in ages {
+            out.push((p.clone(), ex("age"), literal(a)));
+        }
+        for l in labels {
+            out.push((p.clone(), ex("label"), literal(l)));
+        }
+        for q in &people {
+            out.push((p.clone(), ex("knows"), q.clone()));
+            if q != p {
+                out.push((p.clone(), ex("parent"), q.clone()));
+            }
+        }
+        out.push((p.clone(), ex("knows"), literal("\"someone\"")));
+        for n in numbers {
+            out.push((p.clone(), ex("start"), literal(n)));
+            out.push((p.clone(), ex("end"), literal(n)));
+        }
+        for q in people.iter().take(3) {
+            out.push((p.clone(), ex("likes"), q.clone()));
+            out.push((p.clone(), ex("friend"), q.clone()));
+        }
+        for c in &companies {
+            out.push((p.clone(), ex("worksFor"), c.clone()));
+            out.push((c.clone(), ex("employs"), p.clone()));
+        }
+        out.push((p.clone(), ex("email"), literal("\"x@example.org\"")));
+        out.push((p.clone(), ex("school"), ex("s")));
+        out.push((
+            p.clone(),
+            ex("tag"),
+            literal(["\"a\"", "\"b\"", "\"c\""][i % 3]),
+        ));
+    }
+    for c in &companies {
+        out.push((c.clone(), ex("label"), literal("\"ACME\"")));
+        out.push((c.clone(), ex("founded"), literal("\"1999\"")));
+    }
+    out.push((ex("p0"), ex("tag"), literal("\"a\"")));
+    out.push((
+        ex("Student"),
+        rdf::RDF_TYPE.to_string(),
+        "http://www.w3.org/2000/01/rdf-schema#Class".into(),
+    ));
+    out.push((
+        ex("Student"),
+        "http://www.w3.org/2000/01/rdf-schema#subClassOf".into(),
+        ex("Person"),
+    ));
+    out.push((
+        ex("Company"),
+        "http://www.w3.org/2000/01/rdf-schema#subClassOf".into(),
+        ex("Thing"),
+    ));
+    out
+}
+
+fn ntriples(model: &BTreeSet<Triple>) -> String {
+    let term = |t: &str| {
+        if t.starts_with('"') || t.starts_with("_:") {
+            t.to_string()
+        } else {
+            format!("<{t}>")
+        }
+    };
+    model
+        .iter()
+        .map(|(s, p, o)| format!("{} <{p}> {} .\n", term(s), term(o)))
+        .collect()
+}
+
+fn commit(parent: &Snapshot, model: &BTreeSet<Triple>, message: &str) -> Snapshot {
+    let mut g = parent.branch();
+    rdf::load_into(
+        &mut g,
+        &ntriples(model),
+        Format::NTriples,
+        &ParseOptions::default(),
+    )
+    .expect("load");
+    g.commit(message)
+}
+
+#[test]
+fn random_histories_match_fresh_validation() {
+    let shapes = shapes(RICH);
+    let pool = pool();
+    let mut rng = Rng(0x5EED_5EED_1234_5678);
+    let (mut incremental, mut rebuilds, mut versions) = (0, 0, 0);
+    let mut reasons: BTreeSet<String> = BTreeSet::new();
+    for history in 0..24 {
+        let root = Graph::new_multi(true).commit("empty");
+        let mut models: Vec<BTreeSet<Triple>> = vec![BTreeSet::new()];
+        let mut snapshots = vec![root.clone()];
+        let policies = [UpdatePolicy::Dynamic, UpdatePolicy::Conservative];
+        let mut validators: Vec<[Validator; 2]> =
+            vec![policies.map(|p| Validator::build_with(&root, &shapes, p, None).expect("build"))];
+        for step in 0..30 {
+            let parent = if rng.below(4) == 0 {
+                rng.below(snapshots.len())
+            } else {
+                snapshots.len() - 1
+            };
+            let mut model = models[parent].clone();
+            let edits = 1 + rng.below(if step < 5 { 25 } else { 4 });
+            for _ in 0..edits {
+                let t = &pool[rng.below(pool.len())];
+                if !model.remove(t) {
+                    model.insert(t.clone());
+                }
+            }
+            let snap = commit(&snapshots[parent], &model, &format!("{history}.{step}"));
+            let mut next = Vec::new();
+            for v in &validators[parent] {
+                let moved = v.at(&snap).expect("at");
+                check_equal_to_fresh(&moved, &format!("history {history} step {step}"));
+                match moved.mode() {
+                    UpdateMode::Incremental => incremental += 1,
+                    UpdateMode::Rebuild => {
+                        rebuilds += 1;
+                        reasons.insert(
+                            moved.stats().reason.clone().unwrap_or_default()[..20].to_string(),
+                        );
+                    }
+                    UpdateMode::Build => unreachable!("moved validators are never builds"),
+                }
+                next.push(moved);
+            }
+            // A jump from the root of the history.
+            let jumped = validators[0][0].at(&snap).expect("jump");
+            check_equal_to_fresh(
+                &jumped,
+                &format!("history {history} step {step} from the root"),
+            );
+            versions += 1;
+            models.push(model);
+            snapshots.push(snap);
+            validators.push([next[0].clone(), next[1].clone()]);
+        }
+    }
+    println!(
+        "{versions} versions: {incremental} incremental updates, {rebuilds} rebuilds ({reasons:?})"
+    );
+    assert_eq!(versions, 720);
+    assert!(incremental > 800, "{incremental} incremental updates");
+    assert!(rebuilds > 20, "{rebuilds} rebuilds");
+}
+
+#[test]
+fn changes_deep_in_paths_revalidate_their_focus_nodes() {
+    let s = shapes(
+        "ex:S a sh:NodeShape ; sh:targetNode ex:a ;
+           sh:property [ sh:path ( ex:p [ sh:inversePath ex:q ] [ sh:zeroOrMorePath ex:r ] ) ;
+                         sh:class ex:C ] .",
+    );
+    let mut g = Graph::new_multi(true);
+    load(
+        &mut g,
+        "ex:a ex:p ex:b . ex:c ex:q ex:b . ex:c ex:r ex:d . ex:c a ex:C . ex:d a ex:C .",
+    );
+    let v1 = Validator::build_with(&g.commit("v1"), &s, UpdatePolicy::Dynamic, None).unwrap();
+    assert!(v1.conforms());
+    // Two steps through an inverse and a closure away from the focus node.
+    load(
+        &mut g,
+        "ex:a ex:p ex:b . ex:c ex:q ex:b . ex:c ex:r ex:d . ex:c a ex:C . ex:d ex:r ex:e .",
+    );
+    let v2 = v1.at(&g.commit("v2")).unwrap();
+    assert_eq!(v2.mode(), UpdateMode::Incremental);
+    assert_eq!(
+        summary(&v2),
+        vec![
+            (ex("a"), "ClassConstraintComponent".into(), Some(ex("d"))),
+            (ex("a"), "ClassConstraintComponent".into(), Some(ex("e"))),
+        ]
+    );
+    assert_eq!(v2.stats().affected_focus_nodes, 1);
+    check_equal_to_fresh(&v2, "deep path");
+    // Breaking the path in the middle removes the results.
+    load(
+        &mut g,
+        "ex:a ex:p ex:b . ex:c ex:r ex:d . ex:c a ex:C . ex:d ex:r ex:e .",
+    );
+    let v3 = v2.at(&g.commit("v3")).unwrap();
+    assert!(v3.conforms());
+    check_equal_to_fresh(&v3, "broken path");
+}
+
+#[test]
+fn nested_shapes_are_followed_through_references() {
+    let s = shapes(
+        "ex:S a sh:NodeShape ; sh:targetClass ex:Order ;
+           sh:property [ sh:path ex:customer ; sh:node ex:Customer ] .
+         ex:Customer a sh:NodeShape ;
+           sh:property [ sh:path ex:address ; sh:node ex:Address ] .
+         ex:Address a sh:NodeShape ; sh:property [ sh:path ex:city ; sh:minCount 1 ] .",
+    );
+    let mut g = Graph::new_multi(true);
+    load(
+        &mut g,
+        "ex:o1 a ex:Order ; ex:customer ex:k . ex:o2 a ex:Order ; ex:customer ex:k .
+                  ex:o3 a ex:Order . ex:k ex:address ex:ad . ex:ad ex:city \"Kyoto\" .",
+    );
+    let v1 = Validator::build_with(&g.commit("v1"), &s, UpdatePolicy::Dynamic, None).unwrap();
+    assert!(v1.conforms());
+    load(
+        &mut g,
+        "ex:o1 a ex:Order ; ex:customer ex:k . ex:o2 a ex:Order ; ex:customer ex:k .
+                  ex:o3 a ex:Order . ex:k ex:address ex:ad .",
+    );
+    let v2 = v1.at(&g.commit("v2")).unwrap();
+    assert_eq!(v2.mode(), UpdateMode::Incremental);
+    assert_eq!(
+        summary(&v2),
+        vec![
+            (ex("o1"), "NodeConstraintComponent".into(), Some(ex("k"))),
+            (ex("o2"), "NodeConstraintComponent".into(), Some(ex("k"))),
+        ]
+    );
+    // Only the two orders that reach the address were validated again.
+    assert_eq!(v2.stats().affected_focus_nodes, 2);
+    assert_eq!(v2.stats().validated_focus_nodes, 2);
+    check_equal_to_fresh(&v2, "nested");
+}
+
+#[test]
+fn target_membership_follows_types_subjects_and_objects() {
+    let s = shapes(
+        "ex:ByClass a sh:NodeShape ; sh:targetClass ex:Person ;
+           sh:property [ sh:path ex:name ; sh:minCount 1 ] .
+         ex:BySubject a sh:NodeShape ; sh:targetSubjectsOf ex:owns ;
+           sh:property [ sh:path ex:name ; sh:minCount 1 ] .
+         ex:ByObject a sh:NodeShape ; sh:targetObjectsOf ex:owns ;
+           sh:property [ sh:path ex:serial ; sh:minCount 1 ] .",
+    );
+    let mut g = Graph::new_multi(true);
+    load(&mut g, "ex:a ex:knows ex:b .");
+    let v1 = Validator::build_with(&g.commit("v1"), &s, UpdatePolicy::Dynamic, None).unwrap();
+    assert_eq!(v1.focus_node_count(), 0);
+    load(
+        &mut g,
+        "ex:a ex:knows ex:b . ex:a a ex:Person . ex:b ex:owns ex:car .",
+    );
+    let v2 = v1.at(&g.commit("v2")).unwrap();
+    assert_eq!(v2.mode(), UpdateMode::Incremental);
+    assert_eq!(v2.focus_node_count(), 3);
+    assert_eq!(
+        summary(&v2),
+        vec![
+            (ex("a"), "MinCountConstraintComponent".into(), None),
+            (ex("b"), "MinCountConstraintComponent".into(), None),
+            (ex("car"), "MinCountConstraintComponent".into(), None),
+        ]
+    );
+    check_equal_to_fresh(&v2, "targets");
+    load(&mut g, "ex:a ex:knows ex:b .");
+    let v3 = v2.at(&g.commit("v3")).unwrap();
+    assert_eq!(v3.focus_node_count(), 0);
+    assert!(v3.conforms());
+    assert_eq!(v3.stats().removed_results, 3);
+}
+
+#[test]
+fn class_hierarchy_changes_rebuild_only_when_they_matter() {
+    let s = shapes(
+        "ex:S a sh:NodeShape ; sh:targetClass ex:Person ;
+           sh:property [ sh:path ex:name ; sh:minCount 1 ] .",
+    );
+    let mut g = Graph::new_multi(true);
+    load(&mut g, "ex:s a ex:Student . ex:x a ex:Animal .");
+    let v1 = Validator::build_with(&g.commit("v1"), &s, UpdatePolicy::Dynamic, None).unwrap();
+    assert!(v1.conforms());
+    // A subclass of an unrelated class changes nothing the shapes use.
+    load(
+        &mut g,
+        "ex:s a ex:Student . ex:x a ex:Animal . ex:Cat rdfs:subClassOf ex:Animal .",
+    );
+    let v2 = v1.at(&g.commit("v2")).unwrap();
+    assert_eq!(v2.mode(), UpdateMode::Incremental);
+    // Students become persons: every student is a new focus node.
+    load(
+        &mut g,
+        "ex:s a ex:Student . ex:x a ex:Animal . ex:Cat rdfs:subClassOf ex:Animal .
+         ex:Student rdfs:subClassOf ex:Person .",
+    );
+    let v3 = v2.at(&g.commit("v3")).unwrap();
+    assert_eq!(v3.mode(), UpdateMode::Rebuild);
+    assert!(
+        v3.stats()
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("subclasses of <http://example.org/Person>"),
+        "{:?}",
+        v3.stats().reason
+    );
+    assert_eq!(summary(&v3).len(), 1);
+    check_equal_to_fresh(&v3, "hierarchy");
+}
+
+#[test]
+fn the_conservative_policy_rebuilds_after_removals_the_shapes_read() {
+    let s = shapes(
+        "ex:S a sh:NodeShape ; sh:targetNode ex:a ;
+           sh:property [ sh:path ex:name ; sh:minCount 1 ] .",
+    );
+    let mut g = Graph::new_multi(true);
+    load(&mut g, "ex:a ex:name \"A\" ; ex:other 1 .");
+    let v1 = Validator::build(&g.commit("v1"), &s).unwrap();
+    assert_eq!(v1.policy(), UpdatePolicy::Conservative);
+    // Removing a triple of a predicate the shapes never read stays incremental.
+    load(&mut g, "ex:a ex:name \"A\" .");
+    let v2 = v1.at(&g.commit("v2")).unwrap();
+    assert_eq!(v2.mode(), UpdateMode::Incremental);
+    load(&mut g, "ex:a ex:nick \"A\" .");
+    let v3 = v2.at(&g.commit("v3")).unwrap();
+    assert_eq!(v3.mode(), UpdateMode::Rebuild);
+    let reason = v3.stats().reason.clone().unwrap();
+    assert!(
+        reason.starts_with(
+            "triple <http://example.org/a> <http://example.org/name> \"A\" removed in version "
+        ),
+        "{reason}"
+    );
+    assert_eq!(summary(&v3).len(), 1);
+    // The dynamic policy maintains the same removal.
+    let v3d = v2
+        .with_policy(UpdatePolicy::Dynamic)
+        .at(v3.snapshot())
+        .unwrap();
+    assert_eq!(v3d.mode(), UpdateMode::Incremental);
+    assert_eq!(v3d.results(), v3.results());
+}
+
+#[test]
+fn updates_that_reach_most_focus_nodes_rebuild_with_a_reason() {
+    // Every member reaches every other member through the club: one new member affects all.
+    let s = shapes(
+        "ex:S a sh:NodeShape ; sh:targetSubjectsOf ex:memberOf ;
+           sh:property [ sh:path ( ex:memberOf [ sh:inversePath ex:memberOf ] ) ;
+                         sh:maxCount 400 ] .",
+    );
+    let mut g = Graph::new_multi(true);
+    let members: String = (0..300)
+        .map(|i| format!("ex:m{i} ex:memberOf ex:club ; ex:name \"{i}\" .\n"))
+        .collect();
+    load(&mut g, &members);
+    let v1 = Validator::build_with(&g.commit("v1"), &s, UpdatePolicy::Dynamic, None).unwrap();
+    assert!(v1.conforms());
+    load(&mut g, &format!("{members} ex:new ex:memberOf ex:club ."));
+    let v2 = v1.at(&g.commit("v2")).unwrap();
+    assert_eq!(v2.mode(), UpdateMode::Rebuild);
+    assert!(
+        v2.stats().reason.as_deref().unwrap().contains("budget"),
+        "{:?}",
+        v2.stats()
+    );
+    check_equal_to_fresh(&v2, "budget");
+    // A change no focus node reads is cheap.
+    load(
+        &mut g,
+        &format!("{members} ex:new ex:memberOf ex:club . ex:m1 ex:name \"x\" ."),
+    );
+    let v3 = v2.at(&g.commit("v3")).unwrap();
+    assert_eq!(v3.mode(), UpdateMode::Incremental);
+    assert_eq!(v3.stats().affected_focus_nodes, 0);
+}
+
+#[test]
+fn statistics_count_the_work_of_an_update() {
+    let s = shapes(
+        "ex:S a sh:NodeShape ; sh:targetClass ex:P ;
+           sh:property [ sh:path ex:age ; sh:maxCount 1 ] .",
+    );
+    let mut g = Graph::new_multi(true);
+    load(
+        &mut g,
+        "ex:a a ex:P ; ex:age 1 . ex:b a ex:P ; ex:age 2 . ex:c a ex:P .",
+    );
+    let v1 = Validator::build_with(&g.commit("v1"), &s, UpdatePolicy::Dynamic, None).unwrap();
+    let st = v1.stats();
+    assert_eq!(
+        (
+            st.mode,
+            st.validated_focus_nodes,
+            st.inserted_results,
+            st.version_steps
+        ),
+        (UpdateMode::Build, 3, 0, 0)
+    );
+    load(
+        &mut g,
+        "ex:a a ex:P ; ex:age 1 , 3 . ex:b a ex:P ; ex:age 2 . ex:c a ex:P .",
+    );
+    let mid = g.commit("v2");
+    load(
+        &mut g,
+        "ex:a a ex:P ; ex:age 1 , 3 . ex:b a ex:P ; ex:age 2 , 4 . ex:c a ex:P .",
+    );
+    let v3 = v1.at(&g.commit("v3")).unwrap();
+    let st = v3.stats();
+    assert_eq!(st.mode, UpdateMode::Incremental);
+    assert_eq!(st.version_steps, 2);
+    assert_eq!(st.changed_triples, 2);
+    assert_eq!(st.affected_focus_nodes, 2);
+    assert_eq!(st.validated_focus_nodes, 2);
+    assert_eq!((st.inserted_results, st.removed_results), (2, 0));
+    assert!(st.search_steps >= 2 && st.work > 0 && st.copied_blocks > 0);
+    assert_eq!(v3.results_for(&ex("a")).len(), 1);
+    assert!(v3.results_for(&ex("c")).is_empty());
+    // Moving to the same version is a clone; a sibling or an ancestor is refused.
+    assert_eq!(v3.at(v3.snapshot()).unwrap().stats(), v3.stats());
+    let v2 = v1.at(&mid).unwrap();
+    assert!(matches!(v3.at(&mid), Err(Error::NotDescendant { .. })));
+    let other = Graph::new_multi(true).commit("other");
+    assert!(matches!(v2.at(&other), Err(Error::UnrelatedLineage)));
+}
+
+#[test]
+fn versions_share_the_results_they_do_not_change() {
+    let s = shapes(
+        "ex:S a sh:NodeShape ; sh:targetClass ex:P ;
+           sh:property [ sh:path ex:name ; sh:minCount 1 ] .",
+    );
+    let mut g = Graph::new_multi(true);
+    let doc: String = (0..2000).map(|i| format!("ex:n{i} a ex:P .\n")).collect();
+    load(&mut g, &doc);
+    let v1 = Validator::build_with(&g.commit("v1"), &s, UpdatePolicy::Dynamic, None).unwrap();
+    assert_eq!(v1.result_count(), 2000);
+    let mut b = v1.snapshot().branch();
+    load(&mut b, &format!("{doc} ex:n7 ex:name \"seven\" ."));
+    let v2 = v1.at(&b.commit("named")).unwrap();
+    assert_eq!(v2.result_count(), 1999);
+    assert_eq!(v2.stats().removed_results, 1);
+    // One result list removed: a path of the persistent tree is copied, the rest is shared.
+    assert!(v2.stats().copied_blocks <= 4, "{:?}", v2.stats());
+    // Siblings are independent.
+    let mut c = v1.snapshot().branch();
+    load(&mut c, &format!("{doc} ex:n8 ex:name \"eight\" ."));
+    let v3 = v1.at(&c.commit("sibling")).unwrap();
+    assert!(v3.results_for(&ex("n7")).len() == 1 && v3.results_for(&ex("n8")).is_empty());
+    assert!(v2.results_for(&ex("n7")).is_empty() && v2.results_for(&ex("n8")).len() == 1);
+    assert_eq!(v1.result_count(), 2000);
+}
+
+#[test]
+fn named_graphs_are_validated_on_their_own() {
+    let s = shapes(
+        "ex:S a sh:NodeShape ; sh:targetClass ex:P ;
+           sh:property [ sh:path ex:name ; sh:minCount 1 ] .",
+    );
+    let doc = "<http://example.org/a> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://example.org/P> <http://example.org/g> .
+               <http://example.org/b> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://example.org/P> .
+               <http://example.org/b> <http://example.org/name> \"B\" .";
+    let mut g = Graph::new_multi(true);
+    rdf::load_into(&mut g, doc, Format::NQuads, &ParseOptions::default()).unwrap();
+    let v1 = g.commit("v1");
+    let default = Validator::build(&v1, &s).unwrap();
+    assert!(default.conforms());
+    assert_eq!(default.focus_node_count(), 1);
+    let named = Validator::build_with(&v1, &s, UpdatePolicy::Dynamic, Some(&ex("g"))).unwrap();
+    assert_eq!(named.graph(), Some(ex("g").as_str()));
+    assert_eq!(
+        summary(&named),
+        vec![(ex("a"), "MinCountConstraintComponent".into(), None)]
+    );
+    let more = format!(
+        "{doc}\n<http://example.org/a> <http://example.org/name> \"A\" <http://example.org/g> ."
+    );
+    rdf::load_into(&mut g, &more, Format::NQuads, &ParseOptions::default()).unwrap();
+    let v2 = named.at(&g.commit("v2")).unwrap();
+    assert!(v2.conforms() && v2.mode() == UpdateMode::Incremental);
+    assert_eq!(
+        default.at(v2.snapshot()).unwrap().stats().changed_triples,
+        0
+    );
+}
+
+#[test]
+fn results_carry_paths_severities_and_messages() {
+    let s = shapes(
+        "ex:S a sh:NodeShape ; sh:targetNode ex:a ; sh:closed true ;
+           sh:property [ sh:path [ sh:inversePath ex:p ] ; sh:minCount 1 ; sh:severity sh:Warning ;
+                         sh:message \"needs a p\"@en , \"il faut un p\"@fr ] .",
+    );
+    let mut g = Graph::new_multi(true);
+    load(&mut g, "ex:a ex:q \"x\" .");
+    let v = Validator::build(&g.commit("v1"), &s).unwrap();
+    let results = v.results();
+    assert_eq!(results.len(), 2);
+    let closed: &ValidationResult = results
+        .iter()
+        .find(|r| r.constraint_component() == sh("ClosedConstraintComponent"))
+        .unwrap();
+    assert_eq!(closed.path(), Some(&Path::Predicate(ex("q").into())));
+    assert_eq!(closed.value(), Some("\"x\""));
+    assert_eq!(closed.severity(), sh("Violation"));
+    let min = results
+        .iter()
+        .find(|r| r.constraint_component() == sh("MinCountConstraintComponent"))
+        .unwrap();
+    assert_eq!(min.path().unwrap().to_string(), "^<http://example.org/p>");
+    assert_eq!(min.severity(), sh("Warning"));
+    assert_eq!(min.messages().len(), 2);
+    assert!(min.source_shape().starts_with("_:"));
+    // The report graph round-trips through a snapshot.
+    let report = v.report();
+    assert!(!report.conforms());
+    let graph = report.to_snapshot("report").unwrap();
+    let turtle = rdf::serialize(&graph, Format::Turtle, &Default::default()).unwrap();
+    assert!(
+        turtle.contains("sh:inversePath") || turtle.contains("inversePath"),
+        "{turtle}"
+    );
+    let view = rdf::RdfView::new(&graph).unwrap();
+    assert_eq!(view.quads_with_predicate(&sh("result")).len(), 2);
+    assert_eq!(view.quads_with_predicate(&sh("resultMessage")).len(), 2);
+    assert_eq!(
+        view.quads_with_predicate(&sh("conforms"))[0].object(),
+        "\"false\"^^<http://www.w3.org/2001/XMLSchema#boolean>"
+    );
+}
+
+#[test]
+fn ill_formed_shapes_graphs_are_rejected() {
+    for (ttl, needle) in [
+        (
+            "ex:A a sh:NodeShape ; sh:targetNode ex:x ; sh:node ex:B . ex:B sh:node ex:A .",
+            "recursive",
+        ),
+        (
+            "ex:A a sh:NodeShape ; sh:targetNode ex:x ;
+               sh:property [ sh:path ex:p ; sh:node ex:A ] .",
+            "recursive",
+        ),
+        (
+            "ex:A sh:targetNode ex:x ; sh:minCount \"x\" .",
+            "not a non-negative integer",
+        ),
+        (
+            "ex:A sh:targetNode ex:x ; sh:minCount -1 .",
+            "not a non-negative integer",
+        ),
+        (
+            "ex:A sh:targetNode ex:x ; sh:pattern \"(a\" .",
+            "invalid regular expression",
+        ),
+        (
+            "ex:A sh:targetNode ex:x ; sh:pattern \"a\" ; sh:flags \"g\" .",
+            "invalid flag",
+        ),
+        (
+            "ex:A sh:targetNode ex:x ; sh:property [ sh:minCount 1 ] .",
+            "no sh:path",
+        ),
+        (
+            "ex:A sh:targetNode ex:x ; sh:nodeKind ex:Other .",
+            "not a node kind",
+        ),
+        (
+            "ex:A sh:targetNode ex:x ; sh:in ( ex:a ex:b ) ; sh:in ex:notAList .",
+            "well-formed RDF list",
+        ),
+        ("ex:A sh:targetClass \"C\" .", "not an IRI"),
+        (
+            "ex:A sh:targetNode ex:x ; sh:closed \"yes\" .",
+            "not a boolean",
+        ),
+        (
+            "ex:A sh:targetNode ex:x ; sh:property [ sh:path [ ex:weird ex:p ] ; sh:minCount 1 ] .",
+            "not a SHACL property path",
+        ),
+    ] {
+        let e = Shapes::parse(&format!("{PREFIXES}{ttl}"), Format::Turtle, None).unwrap_err();
+        assert!(
+            matches!(e, Error::InvalidArgument(_)) && e.to_string().contains(needle),
+            "{ttl}: {e}"
+        );
+    }
+    // Unused ill-formed paths and deactivated recursion are fine.
+    let ok = shapes(
+        "ex:A a sh:NodeShape ; sh:targetNode ex:x . _:p sh:alternativePath ( ex:p ) .
+         ex:B sh:targetNode ex:x ; sh:deactivated true ; sh:node ex:B .",
+    );
+    assert_eq!(ok.targeted_shapes(), vec![ex("A").into()]);
+    // A simple graph holds no RDF.
+    let mut simple = Graph::directed();
+    simple.add_node("a").unwrap();
+    assert!(matches!(
+        Validator::build(&simple.commit(""), &ok),
+        Err(Error::RequiresMultigraph)
+    ));
+}
+
+#[test]
+fn shapes_compile_from_snapshots_and_datasets_alike() {
+    let ttl = format!("{PREFIXES}{RICH}");
+    let from_text = Shapes::parse(&ttl, Format::Turtle, None).unwrap();
+    let snapshot = rdf::parse(&ttl, Format::Turtle, &ParseOptions::default(), "shapes").unwrap();
+    let from_snapshot = Shapes::from_snapshot(&snapshot).unwrap();
+    assert_eq!(from_text.shape_count(), from_snapshot.shape_count());
+    assert_eq!(from_text.targeted_shapes(), from_snapshot.targeted_shapes());
+    assert_eq!(
+        from_text.targeted_shapes(),
+        [
+            "CompanyShape",
+            "EmployeeShape",
+            "PersonShape",
+            "Student",
+            "TagShape"
+        ]
+        .map(|s| std::sync::Arc::from(ex(s)))
+        .to_vec()
+    );
+}

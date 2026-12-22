@@ -82,6 +82,11 @@ RDF_XSD = "crates/chronograph-core/src/rdf/xsd.rs"
 STANDING = "crates/chronograph-core/src/query/standing/search.rs"
 STANDING_API = "crates/chronograph-core/src/query/standing/mod.rs"
 STANDING_STATE = "crates/chronograph-core/src/query/standing/state.rs"
+SHACL_API = "crates/chronograph-core/src/shacl/mod.rs"
+SHACL_DEPS = "crates/chronograph-core/src/shacl/deps.rs"
+SHACL_EVAL = "crates/chronograph-core/src/shacl/eval.rs"
+REGEX_VM = "crates/chronograph-core/src/regex/vm.rs"
+REGEX_PARSE = "crates/chronograph-core/src/regex/parse.rs"
 
 MUTATIONS = [
     Mutation(
@@ -800,6 +805,80 @@ MUTATIONS = [
         "                removed.push(a[i].clone());\n                added.push(b[j].clone());\n"
         "                i += 1;\n                j += 1;\n            }",
         "standing_change_feeds_cancel_rows_lost_and_regained",
+    ),
+    Mutation(
+        "SHACL dependency search never seeds the reads of inverse steps",
+        SHACL_DEPS,
+        "for &q in self.inv.get(p).map_or(&[][..], Vec::as_slice) {",
+        "for &q in self.inv.get(p).map_or(&[][..], Vec::as_slice).iter().take(0) {",
+        "shacl_inverse_steps_seed_the_dependency_search",
+    ),
+    Mutation(
+        "SHACL dependency search stops at references to nested shapes",
+        SHACL_DEPS,
+        "Step::Eps => vec![x.clone()],",
+        "Step::Eps => Vec::new(),",
+        "shacl_dependency_search_follows_nested_shapes",
+    ),
+    Mutation(
+        "SHACL ignores new objects of sh:targetObjectsOf predicates",
+        SHACL_API,
+        "if t.objects_of.contains(&ch.p) {",
+        "if false && t.objects_of.contains(&ch.p) {",
+        "shacl_target_objects_of_follow_their_predicate",
+    ),
+    Mutation(
+        "SHACL ignores rdfs:subClassOf changes of the classes the shapes use",
+        SHACL_API,
+        "if old.subclasses(class) != new.subclasses(class) {",
+        "if false && old.subclasses(class) != new.subclasses(class) {",
+        "shacl_subclass_changes_reach_class_targets",
+    ),
+    Mutation(
+        "the conservative SHACL policy maintains removals without reporting a rebuild",
+        SHACL_API,
+        "first_removal(c, target, &path, graph)",
+        "first_removal(c, target, &path, graph).filter(|_| false)",
+        "shacl_conservative_policy_rebuilds_after_a_removal",
+    ),
+    Mutation(
+        "SHACL validations cached by version depth (shared sibling state)",
+        SHACL_API,
+        "    pub fn at(&self, target: &Snapshot) -> Result<Validator> {\n",
+        "    pub fn at(&self, target: &Snapshot) -> Result<Validator> {\n"
+        "        static SHARED: std::sync::Mutex<Vec<(u64, Validator)>> = std::sync::Mutex::new(Vec::new());\n"
+        "        if let Some((_, hit)) = SHARED.lock().unwrap().iter().find(|(d, _)| *d == target.depth()) {\n"
+        "            return Ok(hit.clone());\n"
+        "        }\n"
+        "        let out = self.at_uncached(target)?;\n"
+        "        SHARED.lock().unwrap().push((target.depth(), out.clone()));\n"
+        "        Ok(out)\n"
+        "    }\n\n"
+        "    fn at_uncached(&self, target: &Snapshot) -> Result<Validator> {\n",
+        "shacl_sibling_results_are_independent",
+    ),
+    Mutation(
+        "sh:qualifiedValueShapesDisjoint counts values that conform to a sibling shape",
+        SHACL_EVAL,
+        "siblings.iter().all(|s| !self.conforms(*s, v))",
+        "siblings.iter().all(|s| s == s || !self.conforms(*s, v))",
+        "shacl_qualified_disjoint_values_exclude_sibling_shapes",
+    ),
+    Mutation(
+        "regular expressions let $ match before a final newline (Perl rather than XPath)",
+        REGEX_VM,
+        "Look::EndText => pos == b.len(),",
+        "Look::EndText => pos == b.len() || (pos + 1 == b.len() && b[pos] == b'\\n'),",
+        "regex::tests::multi_line_anchors_follow_xpath",
+        target="lib",
+    ),
+    Mutation(
+        "case-insensitive character ranges miss the case variants of their characters",
+        REGEX_PARSE,
+        "                range.with_case_variants()",
+        "                range",
+        "regex::tests::case_insensitivity_follows_case_variants",
+        target="lib",
     ),
 ]
 

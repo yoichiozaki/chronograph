@@ -1,0 +1,259 @@
+//! Bindings of SHACL validation used by `chronograph.shacl`: compiled shapes and validators. The
+//! documented API is the Python module; these classes and functions are its native half.
+
+use chronograph_core as core;
+use core::rdf::{self, Format};
+use core::shacl::{Path, ShaclStats, Shapes, ValidationResult, Validator};
+use pyo3::prelude::*;
+use pyo3::types::{PyDict, PyString};
+
+use crate::{IntoPyResult, PySnapshot, buffer_bytes, parse_policy, to_py_err};
+
+mod exc {
+    pyo3::import_exception!(chronograph._errors, RdfSyntaxError);
+}
+
+/// Core errors as Python exceptions, with `RdfSyntaxError` for syntax errors of a document.
+fn shacl_err(e: core::Error) -> PyErr {
+    let message = e.to_string();
+    match e {
+        core::Error::RdfSyntax {
+            line,
+            column,
+            offset,
+            ..
+        } => exc::RdfSyntaxError::new_err((message, line, column, offset)),
+        other => to_py_err(other),
+    }
+}
+
+/// Compiled SHACL shapes (see ``chronograph.shacl.Shapes``).
+#[pyclass(name = "_ShaclShapes", module = "chronograph._native", frozen)]
+pub(crate) struct PyShapes {
+    inner: Shapes,
+}
+
+#[pymethods]
+impl PyShapes {
+    /// Number of shapes compiled.
+    #[getter]
+    fn shape_count(&self) -> usize {
+        self.inner.shape_count()
+    }
+
+    /// Node IDs of the shapes with targets, sorted.
+    #[getter]
+    fn targeted_shapes(&self) -> Vec<String> {
+        self.inner
+            .targeted_shapes()
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
+    }
+}
+
+/// The shapes of a snapshot's default graph, or of a document (`str` or UTF-8 bytes) in `format`.
+#[pyfunction]
+#[pyo3(signature = (source, format=None, base=None))]
+fn _shacl_shapes(
+    py: Python<'_>,
+    source: &Bound<'_, PyAny>,
+    format: Option<&str>,
+    base: Option<String>,
+) -> PyResult<PyShapes> {
+    if let Ok(s) = source.cast::<PySnapshot>() {
+        let s = s.get().inner.clone();
+        let inner = py.detach(move || Shapes::from_snapshot(&s)).py()?;
+        return Ok(PyShapes { inner });
+    }
+    let name = format.unwrap_or("turtle");
+    let format = Format::from_name(name).ok_or_else(|| {
+        to_py_err(core::Error::InvalidArgument(format!(
+            "unknown RDF format {name:?} (expected \"ntriples\", \"nquads\", \"turtle\" or \"trig\")"
+        )))
+    })?;
+    let text = if let Ok(s) = source.cast::<PyString>() {
+        s.to_str()?.to_owned()
+    } else {
+        let bytes = buffer_bytes(py, source)?;
+        String::from_utf8(bytes)
+            .map_err(|e| shacl_err(rdf::decode(e.as_bytes()).expect_err("invalid UTF-8")))?
+    };
+    let inner = py
+        .detach(move || Shapes::parse(&text, format, base.as_deref()))
+        .map_err(shacl_err)?;
+    Ok(PyShapes { inner })
+}
+
+/// `(focus_node, path, value, source_shape, constraint_component, severity, messages)`.
+type ResultTuple = (
+    String,
+    Option<String>,
+    Option<String>,
+    String,
+    String,
+    String,
+    Vec<String>,
+);
+
+/// A predicate path is its IRI, any other path SPARQL property path syntax.
+fn path_text(p: &Path) -> String {
+    match p.as_predicate() {
+        Some(iri) => iri.to_string(),
+        None => p.to_string(),
+    }
+}
+
+fn result_tuple(r: &ValidationResult) -> ResultTuple {
+    (
+        r.focus_node().to_string(),
+        r.path().map(path_text),
+        r.value().map(str::to_string),
+        r.source_shape().to_string(),
+        r.constraint_component().to_string(),
+        r.severity().to_string(),
+        r.messages().iter().map(|m| m.to_string()).collect(),
+    )
+}
+
+fn stats_dict<'py>(py: Python<'py>, s: &ShaclStats) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("mode", s.mode.as_str())?;
+    d.set_item("reason", s.reason.as_deref())?;
+    d.set_item("version_steps", s.version_steps)?;
+    d.set_item("changed_triples", s.changed_triples)?;
+    d.set_item("affected_focus_nodes", s.affected_focus_nodes)?;
+    d.set_item("validated_focus_nodes", s.validated_focus_nodes)?;
+    d.set_item("inserted_results", s.inserted_results)?;
+    d.set_item("removed_results", s.removed_results)?;
+    d.set_item("search_steps", s.search_steps)?;
+    d.set_item("work", s.work)?;
+    d.set_item("copied_blocks", s.copied_blocks)?;
+    Ok(d)
+}
+
+/// The SHACL validation of one version (see ``chronograph.shacl.Validator``).
+#[pyclass(name = "_ShaclValidator", module = "chronograph._native", frozen)]
+pub(crate) struct PyValidator {
+    inner: Validator,
+}
+
+#[pymethods]
+impl PyValidator {
+    #[getter]
+    fn conforms(&self) -> bool {
+        self.inner.conforms()
+    }
+
+    #[getter]
+    fn result_count(&self) -> usize {
+        self.inner.result_count()
+    }
+
+    #[getter]
+    fn focus_node_count(&self) -> u64 {
+        self.inner.focus_node_count()
+    }
+
+    #[getter]
+    fn version_id(&self) -> String {
+        self.inner.version_id().to_string()
+    }
+
+    #[getter]
+    fn snapshot(&self) -> PySnapshot {
+        PySnapshot {
+            inner: self.inner.snapshot().clone(),
+        }
+    }
+
+    #[getter]
+    fn shapes(&self) -> PyShapes {
+        PyShapes {
+            inner: self.inner.shapes().clone(),
+        }
+    }
+
+    #[getter]
+    fn graph(&self) -> Option<String> {
+        self.inner.graph().map(str::to_string)
+    }
+
+    #[getter]
+    fn mode(&self) -> &'static str {
+        self.inner.mode().as_str()
+    }
+
+    #[getter]
+    fn policy(&self) -> &'static str {
+        self.inner.policy().as_str()
+    }
+
+    #[getter]
+    fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        stats_dict(py, self.inner.stats())
+    }
+
+    /// Every result as a tuple, sorted.
+    fn results(&self, py: Python<'_>) -> Vec<ResultTuple> {
+        let me = self.inner.clone();
+        py.detach(move || me.results().iter().map(result_tuple).collect())
+    }
+
+    /// The results of one focus node, sorted.
+    fn results_for(&self, node: &str) -> Vec<ResultTuple> {
+        self.inner
+            .results_for(node)
+            .iter()
+            .map(result_tuple)
+            .collect()
+    }
+
+    /// The report graph as the root snapshot of a new lineage.
+    fn report(&self, py: Python<'_>) -> PyResult<PySnapshot> {
+        let me = self.inner.clone();
+        let inner = py
+            .detach(move || me.report().to_snapshot("SHACL validation report"))
+            .py()?;
+        Ok(PySnapshot { inner })
+    }
+
+    fn at(&self, py: Python<'_>, target: PyRef<'_, PySnapshot>) -> PyResult<PyValidator> {
+        let (me, snap) = (self.inner.clone(), target.inner.clone());
+        let inner = py.detach(move || me.at(&snap)).py()?;
+        Ok(PyValidator { inner })
+    }
+
+    fn with_policy(&self, policy: &str) -> PyResult<PyValidator> {
+        Ok(PyValidator {
+            inner: self.inner.with_policy(parse_policy(policy)?),
+        })
+    }
+}
+
+/// Validates a snapshot against compiled shapes.
+#[pyfunction]
+#[pyo3(signature = (snapshot, shapes, policy="conservative", graph=None))]
+fn _shacl_validator(
+    py: Python<'_>,
+    snapshot: PyRef<'_, PySnapshot>,
+    shapes: PyRef<'_, PyShapes>,
+    policy: &str,
+    graph: Option<String>,
+) -> PyResult<PyValidator> {
+    let policy = parse_policy(policy)?;
+    let (s, shapes) = (snapshot.inner.clone(), shapes.inner.clone());
+    let inner = py
+        .detach(move || Validator::build_with(&s, &shapes, policy, graph.as_deref()))
+        .py()?;
+    Ok(PyValidator { inner })
+}
+
+/// Adds the SHACL classes and functions to the extension module.
+pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<PyShapes>()?;
+    m.add_class::<PyValidator>()?;
+    m.add_function(wrap_pyfunction!(_shacl_shapes, m)?)?;
+    m.add_function(wrap_pyfunction!(_shacl_validator, m)?)?;
+    Ok(())
+}

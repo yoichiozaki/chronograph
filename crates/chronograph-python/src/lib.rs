@@ -27,6 +27,7 @@ mod multi;
 mod query;
 mod rdf;
 mod repo;
+mod shacl;
 mod spanning;
 mod standing;
 
@@ -3299,5 +3300,6 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     algorithms::register(m)?;
     lp::register(m)?;
     rdf::register(m)?;
+    shacl::register(m)?;
     Ok(())
 }

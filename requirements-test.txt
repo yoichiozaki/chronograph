@@ -16,3 +16,14 @@ scipy==1.18.1; python_version == "3.13"
 # is within the 7-day cooldown.
 rdflib==7.6.0
 pyparsing==3.3.3
+# pyshacl is the independent SHACL oracle of tests/python/test_shacl.py (validation of generated
+# data). It and its dependencies are pure Python (any CPython >= 3.11, GIL or free-threaded), so
+# one pin serves every interpreter; importlib-metadata and zipp are needed on CPython 3.11 only.
+pyshacl==0.40.2
+owlrl==7.6.2
+html5rdf==1.2.1
+packaging==26.4
+prettytable==3.19.0
+wcwidth==0.9.6
+importlib-metadata==9.1.0; python_version < "3.12"
+zipp==4.1.2; python_version < "3.12"

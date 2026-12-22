@@ -40,6 +40,8 @@ __all__ = [
     "StrongComponents",
     "Transaction",
     "Triangles",
+    "_ShaclShapes",
+    "_ShaclValidator",
     "_StandingQuery",
     "__version__",
     "_exact_arithmetic",
@@ -66,6 +68,8 @@ __all__ = [
     "_rdf_term",
     "_rdf_triple",
     "_rdf_xsd",
+    "_shacl_shapes",
+    "_shacl_validator",
     "_snapshot_from_bytes",
     "_standing_query",
     "_static_triangles",
@@ -1392,6 +1396,71 @@ def _rdf_compare(a: str, b: str) -> Literal[-1, 0, 1] | None: ...
 def _rdf_double(x: float) -> str: ...
 def _rdf_expand(curie: str, prefixes: Sequence[tuple[str, str]]) -> str: ...
 def _rdf_compact(iri: str, prefixes: Sequence[tuple[str, str]]) -> str | None: ...
+
+# SHACL validation (wrapped by chronograph.shacl).
+
+class _ShaclStats(TypedDict):
+    mode: Mode
+    reason: str | None
+    version_steps: int
+    changed_triples: int
+    affected_focus_nodes: int
+    validated_focus_nodes: int
+    inserted_results: int
+    removed_results: int
+    search_steps: int
+    work: int
+    copied_blocks: int
+
+_ShaclResult = tuple[str, str | None, str | None, str, str, str, list[str]]
+
+@final
+class _ShaclShapes:
+    """Compiled SHACL shapes (wrapped by :class:`chronograph.shacl.Shapes`)."""
+
+    def __new__(cls, _: Never, /) -> Self: ...
+    @property
+    def shape_count(self) -> int: ...
+    @property
+    def targeted_shapes(self) -> list[str]: ...
+
+@final
+class _ShaclValidator:
+    """A SHACL validation (wrapped by :class:`chronograph.shacl.Validator`)."""
+
+    def __new__(cls, _: Never, /) -> Self: ...
+    @property
+    def conforms(self) -> bool: ...
+    @property
+    def result_count(self) -> int: ...
+    @property
+    def focus_node_count(self) -> int: ...
+    @property
+    def version_id(self) -> str: ...
+    @property
+    def snapshot(self) -> Snapshot: ...
+    @property
+    def shapes(self) -> _ShaclShapes: ...
+    @property
+    def graph(self) -> str | None: ...
+    @property
+    def mode(self) -> Mode: ...
+    @property
+    def policy(self) -> Policy: ...
+    @property
+    def stats(self) -> _ShaclStats: ...
+    def results(self) -> list[_ShaclResult]: ...
+    def results_for(self, node: str) -> list[_ShaclResult]: ...
+    def report(self) -> Snapshot: ...
+    def at(self, target: Snapshot) -> _ShaclValidator: ...
+    def with_policy(self, policy: Policy) -> _ShaclValidator: ...
+
+def _shacl_shapes(
+    source: Snapshot | str | Buffer, format: str | None = None, base: str | None = None
+) -> _ShaclShapes: ...
+def _shacl_validator(
+    snapshot: Snapshot, shapes: _ShaclShapes, policy: Policy = "conservative", graph: str | None = None
+) -> _ShaclValidator: ...
 
 # Algorithm library (re-exported by chronograph.algorithms).
 

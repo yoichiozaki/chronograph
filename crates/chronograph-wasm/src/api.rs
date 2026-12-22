@@ -25,6 +25,7 @@ enum Index {
     PageRank(PageRankIndex),
     Datalog(chronograph_core::Datalog),
     Standing(chronograph_core::StandingQuery),
+    Shacl(chronograph_core::shacl::Validator),
 }
 
 /// What an operation produced, registered in the session only after the request passed every
@@ -408,6 +409,7 @@ fn index_summary(handle: u64, index: &Index) -> Json {
         }
         Index::Datalog(d) => datalog::summary(handle, d),
         Index::Standing(q) => crate::standing::summary(handle, q),
+        Index::Shacl(v) => crate::shacl::summary(handle, v),
     }
 }
 
@@ -838,9 +840,10 @@ impl Session {
                     )?),
                     "datalog" => Index::Datalog(datalog::build(&s, a)?),
                     "standing_query" => Index::Standing(crate::standing::build(&s, a)?),
+                    "shacl" => Index::Shacl(crate::shacl::build(&s, a, &|k| self.snapshot(a, k))?),
                     other => {
                         return Err(ApiError::request(format!(
-                            "request.kind must be \"shortest_paths\", \"components\", \"pagerank\", \"datalog\" or \"standing_query\", not {other:?}"
+                            "request.kind must be \"shortest_paths\", \"components\", \"pagerank\", \"datalog\", \"standing_query\" or \"shacl\", not {other:?}"
                         )));
                     }
                 })
@@ -853,6 +856,7 @@ impl Session {
                     Index::PageRank(p) => Index::PageRank(p.at(&target)?),
                     Index::Datalog(d) => Index::Datalog(d.at(&target)?),
                     Index::Standing(q) => Index::Standing(crate::standing::at(q, &target)?),
+                    Index::Shacl(v) => Index::Shacl(v.at(&target)?),
                 })
             }
             "index_read" => Out::Value(match self.index(a, "index")? {
@@ -902,6 +906,7 @@ impl Session {
                 ]),
                 Index::Datalog(d) => datalog::read(d, a)?,
                 Index::Standing(q) => crate::standing::read(q),
+                Index::Shacl(v) => crate::shacl::read(v, a)?,
             }),
             "explain" => Out::Value(match self.index(a, "index")? {
                 Index::Datalog(d) => datalog::explain(d, a)?,
@@ -923,6 +928,15 @@ impl Session {
                 let resolve = |h: u64| self.snapshots.get(&h).cloned();
                 Out::Value(crate::standing::run(op, a, &standing, &resolve)?)
             }
+            "shacl_validate" => Out::Value(crate::shacl::validate(a, &|k| self.snapshot(a, k))?),
+            "shacl_report" => match self.index(a, "index")? {
+                Index::Shacl(v) => Out::Snapshot(crate::shacl::report(v)?),
+                _ => {
+                    return Err(ApiError::request(
+                        "request.index: shacl_report needs a shacl index",
+                    ));
+                }
+            },
             op if op.starts_with("rdf_") => match crate::rdf::run(op, a, &|k| self.snapshot(a, k))?
             {
                 library::Output::Value(v) => Out::Value(v),

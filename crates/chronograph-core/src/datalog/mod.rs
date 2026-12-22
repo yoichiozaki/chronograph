@@ -88,7 +88,7 @@ mod edb;
 mod eval;
 mod syntax;
 mod term;
-mod tree;
+pub(crate) mod tree;
 
 use std::fmt;
 use std::sync::Arc;

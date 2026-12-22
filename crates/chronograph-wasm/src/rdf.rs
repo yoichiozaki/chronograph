@@ -14,7 +14,7 @@ use crate::library::Output;
 /// An error of reading `text`; syntax errors become `RdfSyntaxError` with JavaScript positions:
 /// `line` (1-based), `column` (1-based, UTF-16 code units) and `offset` (UTF-16 code units from
 /// the start of `text`).
-fn rdf_error(text: &str, e: Error) -> ApiError {
+pub(crate) fn rdf_error(text: &str, e: Error) -> ApiError {
     let Error::RdfSyntax {
         message,
         line,
