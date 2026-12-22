@@ -293,6 +293,25 @@ check("Datalog indexes follow versions and explain their facts", () => {
   cg.release([next.snapshot], [index.index, moved.index]);
 });
 
+check("SHACL indexes follow RDF versions", () => {
+  const shapes = '@prefix sh: <http://www.w3.org/ns/shacl#> . @prefix ex: <http://ex/> . ' +
+    'ex:S sh:targetSubjectsOf ex:name ; sh:property [ sh:path ex:name ; sh:pattern "^\\\\p{Lu}" ; sh:maxCount 1 ] .';
+  const v1 = cg.call("rdf_parse", { format: "turtle", data: '@prefix ex: <http://ex/> . ex:a ex:name "alice" . ex:b ex:name "Bob" .' });
+  const index = cg.call("index", { snapshot: v1.snapshot, kind: "shacl", shapes_data: shapes, policy: "dynamic" });
+  assert.deepEqual([index.conforms, index.results, index.focus_nodes], [false, 1, 2]);
+  const [result] = cg.call("index_read", { index: index.index }).results;
+  assert.deepEqual([result.focus_node, result.path, result.value], ["http://ex/a", "http://ex/name", '"alice"']);
+  assert.equal(result.constraint_component, "http://www.w3.org/ns/shacl#PatternConstraintComponent");
+  const v2 = cg.call("rdf_commit", { parent: v1.snapshot, format: "turtle", data: '@prefix ex: <http://ex/> . ex:a ex:name "Alice" . ex:b ex:name "Bob" .' });
+  const moved = cg.call("index_at", { index: index.index, snapshot: v2.snapshot });
+  assert.deepEqual([moved.mode, moved.conforms, moved.stats.affected_focus_nodes], ["incremental", true, 1]);
+  const report = cg.call("shacl_report", { index: index.index });
+  assert.equal(report.multigraph, true);
+  assert.deepEqual(cg.call("shacl_validate", { data: v2.snapshot, shapes_data: shapes }), { conforms: true, results: [] });
+  assert.throws(() => cg.call("shacl_validate", { data: v2.snapshot, shapes_data: shapes.replace("^", "(") }), (e) => e.name === "InvalidValueError");
+  cg.release([v1.snapshot, v2.snapshot, report.snapshot], [index.index, moved.index]);
+});
+
 check("layouts and operators", () => {
   const layout = new Map(cg.run(base.snapshot, "spring_layout", { seed: 1 }));
   assert.equal(layout.size, 6);

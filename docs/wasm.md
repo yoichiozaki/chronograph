@@ -171,11 +171,13 @@ digest, as the content is the same.
 | `rdf_commit` | `parent`, `data`, `format`, `base`, `message` (""), `timestamp`, `work_limit` | child of `parent` holding the document; its diff from `parent` is the triple-level change |
 | `rdf_serialize` | `snapshot`, `format` ("turtle"), `prefixes` ({prefix: namespace}) | `{data}`: the document |
 | `rdf_canonicalize` | `snapshot`, or `data`, `format` and `base`; `hash` ("sha256" or "sha384"), `work_limit` | `{data, work}`: RDFC-1.0 canonical N-Quads and the work it took |
-| `index` | `snapshot`, `kind`, and per kind: `source`, `direction` ("forward"), `policy` ("conservative") for `shortest_paths`; `weak` (false), `policy` for `components`; `damping` (0.85), `tolerance` (1e-6) for `pagerank`; `program`, `policy`, `max_facts`, `max_work` for `datalog` ([Datalog](datalog.md#webassembly)) | index summary `{index, kind, version, mode, stats, ...}` |
+| `index` | `snapshot`, `kind`, and per kind: `source`, `direction` ("forward"), `policy` ("conservative") for `shortest_paths`; `weak` (false), `policy` for `components`; `damping` (0.85), `tolerance` (1e-6) for `pagerank`; `program`, `policy`, `max_facts`, `max_work` for `datalog` ([Datalog](datalog.md#webassembly)); `shapes` (a snapshot) or `shapes_data`, `shapes_format` ("turtle") and `shapes_base`, `policy`, `graph` for `shacl` ([SHACL](shacl.md#webassembly)) | index summary `{index, kind, version, mode, stats, ...}` |
 | `index_at` | `index`, `snapshot` | the index moved to a descendant version (`mode` = `incremental` or `rebuild`, with work counters) |
-| `index_read` | `index`, `node` (optional); `relation`, `fact` (optional) for `datalog` | distances and tree, or one `{distance, path}`; components or one `component_size`; PageRank `{scores, error_bound}`; Datalog `{facts}` or `{contains}` |
+| `index_read` | `index`, `node` (optional); `relation`, `fact` (optional) for `datalog` | distances and tree, or one `{distance, path}`; components or one `component_size`; PageRank `{scores, error_bound}`; Datalog `{facts}` or `{contains}`; SHACL `{conforms, results}` (of the focus node `node` only if given) |
 | `explain` | `index` (a `datalog` index), `relation`, `fact` | the steps of a derivation, or `null` |
 | `datalog` | `snapshot`, `program`, `max_facts`, `max_work` | `{relations: {name: [facts]}}` |
+| `shacl_validate` | `data` (a snapshot), `shapes` or `shapes_data`, `shapes_format`, `shapes_base`, `graph` | `{conforms, results}` ([SHACL](shacl.md#webassembly)) |
+| `shacl_report` | `index` (a `shacl` index) | snapshot of the validation report graph |
 | `release` | `snapshots` ([]), `indexes` ([]) | `{released}` |
 | `handles` | | `{snapshots, indexes}` |
 
