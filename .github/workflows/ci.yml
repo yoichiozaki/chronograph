@@ -62,7 +62,9 @@ jobs:
     # so the complete `full` profile also runs here.
     name: full profile (ubuntu-latest; campaign, mutation controls, coverage, advisories)
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # 52 minutes with 81 mutation controls (2026-12-22); the 0.5 features raised that to 111
+    # controls and longer suites, which passed 60 minutes.
+    timeout-minutes: 120
     env:
       LLVM_COV_VERSION: "0.9.4"
       LLVM_COV_SHA256: d01fe75620737e7319bedcee93cd3a44d312ed0c0702cff6d4ea3e1a1f98b482
