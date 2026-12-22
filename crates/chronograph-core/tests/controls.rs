@@ -189,6 +189,97 @@ fn dense_switch_keeps_untouched_labels() {
     assert_eq!(q.distance_to(&chain[4_999]).unwrap(), Some(1 + 4_999));
 }
 
+/// An update that switches to the dense working array in the middle of its propagation hands
+/// the pending queue to the build's loop: a cheaper first arc improves all 1,000 labels of a
+/// chain, the switch happens at the 256th write, and the far end must still improve.
+#[test]
+fn dense_switch_continues_the_pending_propagation() {
+    let mut g = Graph::directed();
+    let chain: Vec<String> = (0..1_000).map(|i| format!("c{i:04}")).collect();
+    g.add_node("s").unwrap();
+    g.add_nodes(chain.iter().map(String::as_str)).unwrap();
+    g.add_edge("s", &chain[0], 10).unwrap();
+    g.add_edges(chain.windows(2).map(|w| (w[0].as_str(), w[1].as_str(), 1)))
+        .unwrap();
+    let base = g.commit("");
+    let p = sssp(&base, "s").unwrap();
+    g.set_weight("s", &chain[0], 1).unwrap();
+    let q = p.at(&g.commit("")).unwrap();
+    let s = q.stats();
+    assert_eq!(s.mode, UpdateMode::Incremental);
+    assert!(s.densified, "{s:?}");
+    assert_eq!(s.changed_labels, 1_000);
+    assert_eq!(q.distance_to(&chain[999]).unwrap(), Some(1 + 999));
+    assert_eq!(p.diff(&q).unwrap().len(), 1_000);
+}
+
+/// The switch to the dense array counts label writes, not distinct labels: below the new free
+/// arc each label improves twice (first through a jump arc, then along the chain), so 200
+/// changed labels take 398 writes and the update switches after 256 of them.
+#[test]
+fn dense_switch_counts_repeated_writes() {
+    let mut g = Graph::directed();
+    let chain: Vec<String> = (0..300).map(|i| format!("c{i:03}")).collect();
+    g.add_node("s").unwrap();
+    g.add_nodes(chain.iter().map(String::as_str)).unwrap();
+    g.add_edge("s", &chain[0], 10).unwrap();
+    g.add_edges(chain.windows(2).map(|w| (w[0].as_str(), w[1].as_str(), 1)))
+        .unwrap();
+    g.add_edges(chain.windows(3).map(|w| (w[0].as_str(), w[2].as_str(), 3)))
+        .unwrap();
+    let base = g.commit("");
+    let p = sssp(&base, "s").unwrap();
+    g.add_edge("s", &chain[100], 0).unwrap();
+    let q = p.at(&g.commit("")).unwrap();
+    let s = q.stats();
+    assert_eq!((s.changed_labels, s.successful_relaxations), (200, 398));
+    assert!(s.densified, "{s:?}");
+    assert_eq!(q.distance_to(&chain[299]).unwrap(), Some(199));
+}
+
+/// A densified dynamic repair reports every invalidated label as changed, also those restored
+/// exactly: `a` keeps its distance through `y`, so the 300 chain labels below it get their old
+/// labels back. 301 invalidations exceed the 256-write switch; the 400 leaves keep the region
+/// below half of the labels. Restored labels keep their label blocks shared.
+#[test]
+fn densified_update_counts_labels_restored_unchanged() {
+    let mut g = Graph::directed();
+    let chain: Vec<String> = (0..300).map(|i| format!("c{i:03}")).collect();
+    let leaves: Vec<String> = (0..400).map(|i| format!("l{i:03}")).collect();
+    g.add_nodes(["s", "a", "y"]).unwrap();
+    g.add_nodes(chain.iter().chain(&leaves).map(String::as_str))
+        .unwrap();
+    g.add_edges([("s", "a", 1), ("s", "y", 0), ("y", "a", 1)])
+        .unwrap();
+    g.add_edge("a", &chain[0], 1).unwrap();
+    g.add_edges(chain.windows(2).map(|w| (w[0].as_str(), w[1].as_str(), 1)))
+        .unwrap();
+    g.add_edges(leaves.iter().map(|l| ("s", l.as_str(), 1)))
+        .unwrap();
+    let base = g.commit("");
+    let p = dynamic_paths(&base, "s");
+    assert_eq!(p.path_to("a").unwrap().unwrap().len(), 2, "a hangs below s");
+    g.set_weight("s", "a", 5).unwrap();
+    let q = p.at(&g.commit("")).unwrap();
+    let s = q.stats();
+    assert_eq!(s.mode, UpdateMode::Incremental);
+    assert!(s.densified, "{s:?}");
+    assert_eq!((s.invalidated_labels, s.changed_labels), (301, 301));
+    assert_eq!(
+        q.path_to("a")
+            .unwrap()
+            .unwrap()
+            .iter()
+            .map(|s| &**s)
+            .collect::<Vec<_>>(),
+        ["s", "y", "a"]
+    );
+    assert_eq!(q.distance_to(&chain[299]).unwrap(), Some(1 + 300));
+    assert!(p.diff(&q).unwrap().is_empty(), "no distance changed");
+    let sharing = q.label_sharing(&p);
+    assert_eq!(sharing.leaves - sharing.shared_leaves, 1, "{sharing:?}");
+}
+
 /// The dynamic connectivity policy may skip a rebuild only after finding another connection.
 #[test]
 fn dynamic_connectivity_detects_a_disconnecting_removal() {
@@ -279,6 +370,97 @@ fn strong_components_split_when_a_cycle_is_cut() {
     assert!(next.is_acyclic());
 }
 
+/// A certificate repair may only take a parent with a lower level: once b -> c is removed, c's
+/// other predecessor d is its own child in the out-tree, and {a, b} no longer reaches {c, d}.
+#[test]
+fn strong_component_certificates_need_a_lower_parent() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b", "c", "d", "x", "y", "z", "w"])
+        .unwrap();
+    g.add_edges([
+        ("a", "b", 1),
+        ("b", "a", 1),
+        ("b", "c", 1),
+        ("c", "a", 1),
+        ("c", "d", 1),
+        ("d", "c", 1),
+    ])
+    .unwrap();
+    let index = StrongComponents::build_with(&g.commit(""), UpdatePolicy::Dynamic).unwrap();
+    g.remove_edge("b", "c").unwrap();
+    let next = index.at(&g.commit("")).unwrap();
+    assert_eq!(next.mode(), UpdateMode::Incremental);
+    assert_eq!(next.component_count(), 6);
+    assert!(
+        next.strongly_connected("c", "d").unwrap() && next.strongly_connected("a", "b").unwrap()
+    );
+    assert!(!next.strongly_connected("a", "c").unwrap());
+}
+
+/// An inserted arc between two components must enter their boundary lists: the cycle closed in
+/// the next version runs through it.
+#[test]
+fn strong_component_boundary_lists_record_inserted_arcs() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a1", "a2", "a3", "b1", "b2", "b3"]).unwrap();
+    g.add_edges([
+        ("a1", "a2", 1),
+        ("a2", "a3", 1),
+        ("a3", "a1", 1),
+        ("b1", "b2", 1),
+        ("b2", "b3", 1),
+        ("b3", "b1", 1),
+    ])
+    .unwrap();
+    let index = StrongComponents::build(&g.commit("")).unwrap();
+    g.add_edge("a2", "b2", 1).unwrap();
+    let one_way = index.at(&g.commit("a to b")).unwrap();
+    g.add_edge("b3", "a3", 1).unwrap();
+    let both = one_way.at(&g.commit("b to a")).unwrap();
+    assert_eq!(both.mode(), UpdateMode::Incremental);
+    assert_eq!(both.component_count(), 1);
+    assert!(both.strongly_connected("a1", "b1").unwrap());
+}
+
+/// A back arc out of a component that no arc enters (a source) moves it below the arc's target,
+/// and one into a component that no arc leaves (a sink) moves it above the arc's origin, without
+/// a search; an arc whose ends have other neighbors may close a cycle and is searched.
+#[test]
+fn only_sources_and_sinks_move_without_a_search() {
+    // The build orders y < x < w, and nothing enters x.
+    let mut g = Graph::directed();
+    g.add_nodes(["x", "w", "y"]).unwrap();
+    g.add_edge("x", "w", 1).unwrap();
+    let index = StrongComponents::build(&g.commit("")).unwrap();
+    g.add_edge("x", "y", 1).unwrap();
+    let moved = index.at(&g.commit("source")).unwrap();
+    let s = moved.stats();
+    assert_eq!((s.searched_insertions, s.relabelled_components), (1, 2));
+    assert!(moved.reaches("x", "y").unwrap());
+    assert!(moved.reaches("x", "w").unwrap());
+    // The build orders p < y < q < x; something enters x, nothing leaves y.
+    let mut g = Graph::directed();
+    g.add_nodes(["q", "x", "y", "p"]).unwrap();
+    g.add_edges([("q", "x", 1), ("p", "y", 1)]).unwrap();
+    let index = StrongComponents::build(&g.commit("")).unwrap();
+    g.add_edge("x", "y", 1).unwrap();
+    let moved = index.at(&g.commit("sink")).unwrap();
+    let s = moved.stats();
+    assert_eq!((s.searched_insertions, s.relabelled_components), (1, 2));
+    assert!(moved.reaches("x", "y").unwrap());
+    assert!(moved.reaches("q", "y").unwrap());
+    assert!(moved.reaches("p", "y").unwrap());
+    // y -> p -> x: the arc x -> y closes a cycle.
+    let mut g = Graph::directed();
+    g.add_nodes(["y", "p", "x"]).unwrap();
+    g.add_edges([("y", "p", 1), ("p", "x", 1)]).unwrap();
+    let index = StrongComponents::build(&g.commit("")).unwrap();
+    g.add_edge("x", "y", 1).unwrap();
+    let cycle = index.at(&g.commit("cycle")).unwrap();
+    assert_eq!(cycle.mode(), UpdateMode::Incremental);
+    assert_eq!(cycle.component_count(), 1);
+}
+
 /// A triangle whose three edges arrive in one commit is counted once.
 #[test]
 fn triangle_formed_in_one_commit_counts_once() {
@@ -339,6 +521,84 @@ fn max_flow_uses_augmenting_paths_of_every_length() {
     ])
     .unwrap();
     assert_eq!(MaxFlow::build(&g.commit(""), "s", "t").unwrap().value(), 2);
+}
+
+/// Edges of equal weight are ordered by their smaller endpoint ID first: a-d (5) comes before
+/// b-c (5) and replaces it on the cycle a-b-c-d.
+#[test]
+fn spanning_forest_ties_follow_the_id_order() {
+    let mut g = Graph::undirected();
+    g.add_nodes(["a", "b", "c", "d"]).unwrap();
+    g.add_edges([("a", "b", 1), ("b", "c", 5), ("c", "d", 1)])
+        .unwrap();
+    let index = chronograph_core::SpanningForest::build(&g.commit("")).unwrap();
+    g.add_edge("a", "d", 5).unwrap();
+    let next = index.at(&g.commit("")).unwrap();
+    assert_eq!(next.mode(), UpdateMode::Incremental);
+    assert!(next.in_forest("a", "d").unwrap() && !next.in_forest("b", "c").unwrap());
+    assert_eq!(
+        next.edges(),
+        chronograph_core::minimum_spanning_forest(next.snapshot()).unwrap()
+    );
+}
+
+/// A removed forest edge is replaced by the lightest edge crossing the cut, not the first one
+/// read: s reads s-a (9) before s-b (2).
+#[test]
+fn spanning_forest_cut_takes_the_lightest_crossing_edge() {
+    let mut g = Graph::undirected();
+    g.add_nodes(["a", "b", "s", "t"]).unwrap();
+    g.add_edges([
+        ("s", "t", 1),
+        ("t", "a", 1),
+        ("t", "b", 1),
+        ("s", "a", 9),
+        ("s", "b", 2),
+    ])
+    .unwrap();
+    let index =
+        chronograph_core::SpanningForest::build_with(&g.commit(""), UpdatePolicy::Dynamic).unwrap();
+    g.remove_edge("s", "t").unwrap();
+    let next = index.at(&g.commit("")).unwrap();
+    assert_eq!(next.mode(), UpdateMode::Incremental);
+    assert_eq!(next.stats().reconnected_edges, 1);
+    assert_eq!(
+        next.edges(),
+        chronograph_core::minimum_spanning_forest(next.snapshot()).unwrap()
+    );
+    assert!(next.in_forest("s", "b").unwrap());
+}
+
+/// An inserted arc moves every affected node under the nearest common ancestor `c`, down to the
+/// nodes two levels below `c`: here `r -> y` gives `b` (depth 2, reached from `y`) the immediate
+/// dominator `r` instead of `a`.
+#[test]
+fn dominator_insertion_moves_nodes_two_levels_below_the_common_ancestor() {
+    let mut g = Graph::directed();
+    g.add_nodes(["r", "a", "y", "b"]).unwrap();
+    g.add_edges([("r", "a", 1), ("a", "y", 1), ("a", "b", 1), ("y", "b", 1)])
+        .unwrap();
+    let index = chronograph_core::Dominators::build(&g.commit(""), "r").unwrap();
+    assert_eq!(index.idom("b").unwrap().as_deref(), Some("a"));
+    g.add_edge("r", "y", 1).unwrap();
+    let next = index.at(&g.commit("")).unwrap();
+    assert_eq!(next.mode(), UpdateMode::Incremental);
+    assert_eq!(next.idom("y").unwrap().as_deref(), Some("r"));
+    assert_eq!(next.idom("b").unwrap().as_deref(), Some("r"));
+}
+
+/// A flow of value 0 has nothing to continue from: once the source reaches the sink the update
+/// is a solve from zero and must say so.
+#[test]
+fn a_zero_flow_reaching_the_sink_reports_a_rebuild() {
+    let mut g = Graph::directed();
+    g.add_nodes(["s", "a", "b", "t"]).unwrap();
+    g.add_edges([("s", "a", 2), ("b", "t", 3)]).unwrap();
+    let index = MaxFlow::build(&g.commit("apart"), "s", "t").unwrap();
+    g.add_edge("a", "b", 1).unwrap();
+    let next = index.at(&g.commit("bridge")).unwrap();
+    assert_eq!((next.mode(), next.value()), (UpdateMode::Rebuild, 1));
+    assert!(next.stats().reason.is_some());
 }
 
 /// The content digest covers weights.

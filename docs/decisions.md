@@ -382,6 +382,123 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     a runtime), sharing repositories through network file systems only (no authentication, and
     lock files are unreliable on some of them), and sharding one graph across machines (every
     snapshot, index and algorithm assumes the whole graph in one address space).
+59. **Near-global SSSP updates finish in the build's own loop (issue #5).** When one edit improved
+    almost every distance, the incremental update was 1.1–1.2× slower than a fresh build (`chain`
+    global 0.81×, `grid` global 0.86–0.90×, `chain` decrease 0.91×) although its deterministic work
+    counters were no larger: on the first `chain` global scenario of the standard plans it pushed
+    and popped 245,589 heap entries and scanned 286,933 arcs against 248,139 and 290,030 for the
+    build. The cost was per operation: the first 4,096 *distinct* labels were path-copied (each
+    strict improvement is a write, and `chain` rewrites a label about five times, so that prefix
+    took about a fifth of the update), and the dense phase then ran its own loop through a label
+    abstraction that tracked writes. Now the dense switch counts label *writes*, at `max(256, bound
+    / 16)`, and hands the array and the pending heap to `algo::settle`, the loop a fresh build runs;
+    the labels that changed are counted when the array is compared with the previous labels (those
+    that differ, plus invalidated labels restored unchanged, which also stay shared). The update
+    remains incremental, with the same relaxations in the same order, so results, witnesses and work
+    counters (`copied_blocks` and `densified` aside) are unchanged and do not depend on when the
+    switch happens (random histories force switches after 1 to 6 writes). Interleaved runs of the
+    old and new benchmark binaries on the standard plans (4 rounds × 20 scenarios on a shared
+    machine, indicative only) gave paired B/C of 0.81 → 1.01 (`chain` global), 0.91 → 1.09 (`chain`
+    decrease), 0.90 → 0.99 (`grid` global), 1.28 → 1.47 (`ring` global) and 3.3 → 4.1 (`hub`
+    global), with identical work counters in every scenario and the cells that stay path-copied
+    within run-to-run noise. The floor moves from 4,096 to 256 because the conversion is cheap on
+    small graphs; `bound / 16` stays: an in-process sweep put the break-even near `bound / 64`, but
+    in the benchmark process the conversion costs more (fresh pages for the array), and at `bound /
+    64` the `components` global updates (1,000–2,700 writes, right at the break-even) became 8–15%
+    slower. Rejected: rebuilding past a label budget (the work before the switch is wasted, and a
+    build settles every vertex while the update settles only those that change), predicting the
+    region from subtree sizes (an extra pass and four bytes per label in every build, stale after
+    incremental updates), and a draft of owned leaf copies instead of path copying for the sparse
+    phase (replaying the label operations of real updates, it was 1.3–1.9× slower than path copying
+    on local edits and gained little on long write runs).
+60. **Certificates and boundary lists for strong components; zero flows solve from zero.** Four
+    cells of the 0.3 index benchmark were slower than a fresh build (issue #8), each because an
+    update did work that a rebuild then repeated: deleting ring arcs inside one large component
+    (a bypass search around the ring), insertions closing cycles through much of a chain or
+    between ten large components (ordered searches walking whole components), and flow
+    insertions into a zero flow (a search before an unavoidable solve). Strong components now
+    keep a certificate per multi-node component, the out-tree and in-tree that the Tarjan run
+    finding it yields for free (its depth-first tree, and the arcs behind the low links with
+    levels ordered by low link, then by reversed depth-first index): a removed tree arc is
+    replaced by an arc from or to a node with a lower level, an `O(degree)` repair, and the
+    bounded bypass search runs only when no such arc exists — by induction over the levels those
+    bypasses still complete the proof, after which the component keeps no certificate. They also
+    keep boundary lists (the members with arcs to or from other components, a capped superset),
+    so ordered searches cross a large component through a few members. A batch whose cycles run
+    through most of the graph must rewrite most union-find entries, which no incremental method
+    makes cheaper than a rebuild; arcs across a quarter of the topological order are therefore
+    processed first with a budget of a sixty-fourth of the graph, so such an update rebuilds
+    after little work. An arc against the order out of a source component (no arc from another
+    component, such as a new node) or into a sink cannot close a cycle; that end moves into the
+    adjacent half of the other end's label interval without a search (every other arc out of
+    the source already leads above it, every other arc into the sink comes from below), after a
+    check that usually reads one entry. This also keeps the small budget from rebuilding the
+    common case of a new node linked into a large reachable region.
+    A zero flow has nothing to continue from: its search gets an eighth of a level search over
+    the old source side, and once the sink is reachable the update solves from zero and says so
+    (a rebuild with a reason) instead of reporting an incremental update. Tradeoffs: a 24-byte
+    certificate slot per member of a multi-node component (about doubling the index on graphs
+    with one giant component), list copies on change, and heuristics that can rebuild an update
+    a full search would have finished below the normal budget (a wide arc whose searches need
+    more than a sixty-fourth of the graph). Rejected: certificates for merged components (as
+    costly as the merge's region; they get one at the next recomputation or rebuild),
+    breadth-first trees (an extra pass per build and fewer valid replacement parents than
+    depth-first levels on long cycles), a cached condensation adjacency (as large as the graph
+    on acyclic inputs), one combined search per batch (still proportional to the region, most
+    of the graph on `chain`), and peeling nodes off a certified component (the persistent
+    union-find cannot detach a node without rewriting its component).
+61. **An incremental minimum spanning forest on persistent parent links, without dynamic
+    trees** (issue #9). `SpanningForest` keeps the forest of `minimum_spanning_forest`, which is
+    unique because edges are ordered by weight and then by their endpoint IDs, so every update
+    reproduces a fresh build exactly. Each tree is rooted, and a persistent trie stores every
+    node's parent and parent-edge weight. Inserted and cheaper edges follow the cycle rule: the
+    climbs from both endpoints alternate until they meet, so they cost the length of the tree
+    path rather than the depth, and the heavier edge on the path leaves the forest. Removed and
+    more expensive forest edges follow the cut rule: the two trees are read one adjacency entry
+    at a time in turn until one runs out, and its lightest crossing edge, the reweighted edge
+    itself included, reconnects them. That costs twice the smaller side's entries. Cuts run
+    before insertions, so they can read the previous version's adjacency. Builds root trees at
+    the middle of a longest path. One budget, `max(4096, bound + 2m)` link reads, link writes and
+    entries per update, is about one fresh build in measured time: in an indicative run on the
+    shared development machine, a unit of update work and an adjacency entry read by a build
+    each took about 30 ns on the `standard` `chain` workload. The tree-path and cut-set climbs
+    hash handles with a seeded multiply-fold hasher, because SipHash dominated their cost (the
+    paired build/update ratio of `chain` insertions went from 0.86 to 1.5).
+    Rejected: persistent link-cut or Euler-tour trees, the structures of the batch-dynamic
+    algorithm of Tseng, Dhulipala and Shun (SPAA 2022). Their polylogarithmic bounds are
+    amortized and do not survive branching, because an expensive operation can be repeated from
+    the same old version, and a persistent balanced-tree design would need its own correctness
+    and sharing evidence. Also rejected: per-node depths, which every re-rooting rewrites for a
+    whole subtree, and per-tree sizes or labels, which every link updates across a whole tree.
+    The cost is honest rather than polylogarithmic: on a path-shaped forest (the `chain`
+    workload) insertions walk a third of the graph and most deletions rebuild with a reason.
+62. **Incremental dominator trees: depth-based search over a persistent tree with jump
+    pointers.** `dominators` keeps the dominator tree of a flow graph with a fixed root current
+    along versions. Insertions run the depth-based search (DBS) of Georgiadis, Italiano, Laura
+    and Santaroni (arXiv:1604.02711): the affected nodes of an arc are found in decreasing depth
+    from its head and move under the nearest common ancestor of its ends; an arc into an
+    unreachable part hangs the Lengauer–Tarjan tree of the newly reachable nodes under its tail
+    and then inserts their arcs into the old part. Under the dynamic policy removals recompute
+    the subtree of each hit node's immediate dominator with Lengauer–Tarjan (the paper's deletion
+    method), growing it while nodes that became unreachable have arcs leaving it; the
+    conservative policy rebuilds. The persistent state is one 12-byte entry per reachable node —
+    immediate dominator, depth and a skew-binary jump pointer — in a persistent vector: dominance
+    and nearest-common-ancestor queries take `O(log d)` steps, and an update copies only the
+    entries of the subtrees it moves, which DBS scans anyway. Subtrees are enumerated by a
+    depth-restricted search of the previous version rather than from stored child lists, which
+    every move would have to rewrite. Rejected: the paper's `O(1)` dominance test (pre-order
+    numbers and subtree sizes recomputed in `O(n)` after every update, a hidden full pass per
+    version), pre- and postorder intervals with gap labels (a moved subtree is relabeled like a
+    depth update, but exhausted gaps force relabeling beyond it), the Sreedhar–Gao–Lee DJ-graph
+    (a second persistent edge structure for the same bounds) and the SNCA deletion test (valid
+    only for nodes whose dominators the last static run computed). Subtrees holding more than
+    half of the reachable nodes and updates whose work exceeds a quarter of the graph's adjacency
+    entries rebuild with a reason, because a unit of incremental work cost about three times a
+    build step in the smoke and standard benchmark checks. The costs are those of the
+    algorithms, not small in general: an arc that bypasses a node high in a deep tree moves its
+    whole subtree, and a removal under the root of a shallow tree rebuilds; the counters
+    (`affected_nodes`, `moved_nodes`, `recomputed_nodes`, `scanned_edges`) and the benchmark's
+    control-flow workload show which case occurred.
 63. **Blocks for the node trie and for long adjacency lists.** Measured first
     (`Snapshot::storage_footprint` and `chronograph-bench storage`, which account for every byte
     the counting allocator sees a retained branch add, to the byte): on the standard profile, in

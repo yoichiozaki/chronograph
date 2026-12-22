@@ -5,7 +5,7 @@
 //! are expressed in external IDs compared by UTF-8 bytes, and ties are broken by ID.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::BinaryHeap;
 use std::sync::Arc;
 
 use crate::error::{Error, Result};
@@ -65,37 +65,6 @@ impl TarjanMarks for DenseMarks {
     }
     fn pop(&mut self, h: Handle) {
         self.on_stack[h as usize] = false;
-    }
-}
-
-/// Marks in a hash map (runs restricted to a small part of a large graph).
-#[derive(Default)]
-pub(crate) struct SparseMarks {
-    marks: HashMap<Handle, (u32, u32, bool)>,
-}
-
-impl TarjanMarks for SparseMarks {
-    fn index(&self, h: Handle) -> u32 {
-        self.marks.get(&h).map_or(UNVISITED, |m| m.0)
-    }
-    fn low(&self, h: Handle) -> u32 {
-        self.marks[&h].1
-    }
-    fn on_stack(&self, h: Handle) -> bool {
-        self.marks.get(&h).is_some_and(|m| m.2)
-    }
-    fn visit(&mut self, h: Handle, index: u32) {
-        self.marks.insert(h, (index, index, true));
-    }
-    fn set_low(&mut self, h: Handle, low: u32) {
-        if let Some(m) = self.marks.get_mut(&h) {
-            m.1 = low;
-        }
-    }
-    fn pop(&mut self, h: Handle) {
-        if let Some(m) = self.marks.get_mut(&h) {
-            m.2 = false;
-        }
     }
 }
 

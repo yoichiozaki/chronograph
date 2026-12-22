@@ -19,9 +19,11 @@ use pyo3::types::{
 
 mod algorithms;
 mod attrs;
+mod dominators;
 mod incremental;
 mod multi;
 mod repo;
+mod spanning;
 
 use attrs::{Slot, Target, attrs_to_dict, check_key, extract_attrs, option_to_py, to_value};
 
@@ -2684,6 +2686,7 @@ fn strong_stats<'py>(py: Python<'py>, s: &core::StrongStats) -> PyResult<Bound<'
     d.set_item("merged_components", s.merged_components)?;
     d.set_item("relabelled_components", s.relabelled_components)?;
     d.set_item("verified_removals", s.verified_removals)?;
+    d.set_item("tree_repairs", s.tree_repairs)?;
     d.set_item("recomputed_components", s.recomputed_components)?;
     d.set_item("find_steps", s.find_steps)?;
     d.set_item("copied_blocks", s.copied_blocks)?;
@@ -3261,7 +3264,7 @@ fn max_flow(
 
 /// Chronograph native extension: versioned graphs, structural and distance diffs, and persistent
 /// incremental indexes (shortest paths, connectivity, strong components, triangles, core
-/// numbers, maximum flow). Import ``chronograph`` instead.
+/// numbers, maximum flow, dominator trees). Import ``chronograph`` instead.
 ///
 /// The module runs without the GIL on free-threaded CPython: snapshots, indexes and diffs are
 /// immutable, the core types are `Send + Sync`, and calls on a `Graph` shared between threads
@@ -3293,6 +3296,9 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<incremental::PyLocalIndex>()?;
     m.add_function(wrap_pyfunction!(incremental::pagerank_index, m)?)?;
     m.add_function(wrap_pyfunction!(incremental::local_index, m)?)?;
+    m.add_class::<spanning::PySpanningForest>()?;
+    m.add_function(wrap_pyfunction!(spanning::spanning_forest, m)?)?;
+    dominators::register(m)?;
     m.add_function(wrap_pyfunction!(diff, m)?)?;
     m.add_function(wrap_pyfunction!(common_ancestor, m)?)?;
     m.add_function(wrap_pyfunction!(diff_since_common_ancestor, m)?)?;

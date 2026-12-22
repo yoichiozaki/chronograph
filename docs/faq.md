@@ -27,19 +27,19 @@ decreases, or when you want the strictly per-commit 0.1 behaviour. Both always r
 distances.
 
 **Is the incremental result always identical to a fresh build?** For the persistent indexes, yes:
-distances, components, counts, core numbers and flows always equal a fresh build (`pagerank_index`
-instead stays within its stated error bound of the exact scores). When several shortest paths have
-the same cost, an incremental update may keep a different (valid) witness than a fresh build. The
-same sequence of versions always produces the same witnesses, on every platform.
+distances, components, counts, core numbers, flows and dominator trees always equal a fresh build
+(`pagerank_index` instead stays within its stated error bound of the exact scores). When several
+shortest paths have the same cost, an incremental update may keep a different (valid) witness than
+a fresh build. The same sequence of versions always produces the same witnesses, on every platform.
 
 **Which analytics are incremental, and which are batch computations?** Shortest paths,
-connectivity, strong components, triangles, core numbers and maximum flow are persistent indexes
-that move to descendant versions with `at()`; their results always equal a fresh build.
-`pagerank_index` keeps PageRank within a guaranteed L1 error bound (`tolerance`) of the exact
-scores, and `local_index` keeps any node-local function current by recomputing it only near the
-changes; both move to any version of the lineage
+connectivity, strong components, triangles, core numbers, maximum flow and dominator trees are
+persistent indexes that move to descendant versions with `at()`; their results always equal a
+fresh build. `pagerank_index` keeps PageRank within a guaranteed L1 error bound (`tolerance`) of
+the exact scores, and `local_index` keeps any node-local function current by recomputing it only
+near the changes; both move to any version of the lineage
 ([incremental measures](semantics.md#incremental-pagerank-and-local-measures)). Bridges,
-articulation points, dominator trees, spanning forests, topological orders, the static
+articulation points, spanning forests, topological orders, the static `dominator_tree` and
 `pagerank`, label propagation and the rest of the algorithm library are computed per snapshot
 (deterministic, but recomputed for each version). Exact incremental PageRank and incremental
 community detection are not offered: the known dynamic algorithms are approximate or
@@ -47,22 +47,25 @@ order-dependent; see the [research survey](research.md).
 
 **Why does `stats["reason"]` mention a budget?** Each incremental update counts the adjacency
 entries it examines. When that work would cost more than a fresh build — for example an insertion
-that closes a cycle through most of the graph, or removals whose bypass searches cross hubs — the
-index stops and rebuilds instead. Budgets only change speed, never results; the adverse cases are
-measured in [performance](performance.md#analytics-indexes-03).
+that closes a cycle through most of the graph, or a removal that no local certificate repair covers
+and whose bypass search would cross most of the graph — the index stops and rebuilds instead.
+Budgets only change speed, never results; the adverse cases are measured in
+[performance](performance.md#analytics-indexes-03).
 
 **What is `reused_cut` in max-flow stats?** When an update only inserts edges or raises
 capacities, the index first searches from the new residual arcs leaving the previous minimum cut.
 If that search cannot reach the sink, the flow is still maximum and no search from the source is
-needed: `reused_cut` is `True`.
+needed: `reused_cut` is `True`. When the previous flow is 0 and the search does reach the sink (or
+spends its small budget), there is no flow to continue from: the index solves from zero and
+reports a rebuild with that reason.
 
 **Can I move an index to a sibling or an ancestor?** It depends on the index. The persistent
-indexes (`sssp`, `connectivity`, `strong_components`, `triangles`, `core_numbers`, `max_flow`)
-move only to the same version or a descendant; a sibling or an ancestor raises `LineageError`.
-Keep the index of the common ancestor (`common_ancestor(a, b)` tells you which version that is)
-and call `at()` from there, or build a new index. `pagerank_index` and `local_index` move to any
-version of the same lineage, siblings and ancestors included. To bring a sibling's changes into
-your branch, `merge` it.
+indexes (`sssp`, `connectivity`, `strong_components`, `triangles`, `core_numbers`, `max_flow`,
+`dominators`) move only to the same version or a descendant; a sibling or an ancestor raises
+`LineageError`. Keep the index of the common ancestor (`common_ancestor(a, b)` tells you which
+version that is) and call `at()` from there, or build a new index. `pagerank_index` and
+`local_index` move to any version of the same lineage, siblings and ancestors included. To bring a
+sibling's changes into your branch, `merge` it.
 
 ```python
 import chronograph as cg

@@ -49,6 +49,8 @@ STRONG = "crates/chronograph-core/src/strong.rs"
 TRIANGLES = "crates/chronograph-core/src/triangles.rs"
 CORES = "crates/chronograph-core/src/cores.rs"
 FLOW = "crates/chronograph-core/src/flow.rs"
+MSF = "crates/chronograph-core/src/msf.rs"
+DOMINATORS = "crates/chronograph-core/src/dominators.rs"
 GRAPH = "crates/chronograph-core/src/graph.rs"
 ADJACENCY = "crates/chronograph-core/src/adjacency.rs"
 DIFF = "crates/chronograph-core/src/diff.rs"
@@ -130,6 +132,27 @@ MUTATIONS = [
         "dense_switch_keeps_untouched_labels",
     ),
     Mutation(
+        "the dense phase drops the propagation pending at the switch",
+        SSSP,
+        "                &mut cx.heap,\n",
+        "                &mut Heap::<D, T::Key>::new(),\n",
+        "dense_switch_continues_the_pending_propagation",
+    ),
+    Mutation(
+        "the dense switch counts distinct labels instead of writes",
+        SSSP,
+        "                self.writes += 1;\n",
+        "                self.writes = self.touched.len();\n",
+        "dense_switch_counts_repeated_writes",
+    ),
+    Mutation(
+        "a densified update forgets invalidated labels restored unchanged",
+        SSSP,
+        "                    changed: differing + restored,\n",
+        "                    changed: differing + restored.min(0),\n",
+        "densified_update_counts_labels_restored_unchanged",
+    ),
+    Mutation(
         "dynamic connectivity trusts every removal (no reconnection search)",
         CONN,
         "                                Reach::Connected => stats.verified_removals += 1,\n"
@@ -194,6 +217,27 @@ MUTATIONS = [
         "        while self.levels(&mut touched)? {",
         "        if self.levels(&mut touched)? {",
         "max_flow_uses_augmenting_paths_of_every_length",
+    ),
+    Mutation(
+        "spanning forest ties ordered by the larger endpoint ID first",
+        MSF,
+        "        Some(if a < b { (e.w, a, b) } else { (e.w, b, a) })",
+        "        Some(if a < b { (e.w, b, a) } else { (e.w, a, b) })",
+        "spanning_forest_ties_follow_the_id_order",
+    ),
+    Mutation(
+        "the cut rule reconnects with the first crossing edge it reads, not the lightest",
+        MSF,
+        "            .min_by(|x, y| self.order.cmp(**x, **y))",
+        "            .min_by(|_, _| Ordering::Equal)",
+        "spanning_forest_cut_takes_the_lightest_crossing_edge",
+    ),
+    Mutation(
+        "a dominator insertion skips the affected nodes one level deeper than the common ancestor's children",
+        DOMINATORS,
+        "        let floor = self.node(c).depth + 1;",
+        "        let floor = self.node(c).depth + 2;",
+        "dominator_insertion_moves_nodes_two_levels_below_the_common_ancestor",
     ),
     Mutation(
         "content digest ignores weights",
@@ -365,6 +409,41 @@ MUTATIONS = [
         "            if false && parent != expected {",
         "a_dishonest_history_listing_is_detected",
         target="remote",
+    ),
+    Mutation(
+        "a certificate repair takes any predecessor as the new parent (no level check)",
+        STRONG,
+        "            if lw < level && self.find_old(w) == root {",
+        "            if self.find_old(w) == root {",
+        "strong_component_certificates_need_a_lower_parent",
+    ),
+    Mutation(
+        "an inserted arc between components is left out of their boundary lists",
+        STRONG,
+        "        self.add_to_list(rx, true, x);\n",
+        "        let _ = (rx, x);\n",
+        "strong_component_boundary_lists_record_inserted_arcs",
+    ),
+    Mutation(
+        "a back arc moves its origin's component without checking that no arc enters it",
+        STRONG,
+        "        if ey.span >= 2 && self.has_outside(rx, false) == Some(false) {",
+        "        if ey.span >= 2 && self.has_outside(rx, false).is_some() {",
+        "only_sources_and_sinks_move_without_a_search",
+    ),
+    Mutation(
+        "a back arc moves its target's component without checking that no arc leaves it",
+        STRONG,
+        "        if ex.span >= 2 && self.has_outside(ry, true) == Some(false) {",
+        "        if ex.span >= 2 && self.has_outside(ry, true).is_some() {",
+        "only_sources_and_sinks_move_without_a_search",
+    ),
+    Mutation(
+        "a zero flow continued as an incremental update once the sink is reachable",
+        FLOW,
+        "                Reuse::Sink if zero => {",
+        "                Reuse::Sink if false && zero => {",
+        "a_zero_flow_reaching_the_sink_reports_a_rebuild",
     ),
     Mutation(
         "merging an undersized last block into its neighbour drops the neighbour's entries",

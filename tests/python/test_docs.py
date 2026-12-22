@@ -56,6 +56,7 @@ class Documentation(unittest.TestCase):
         owners: list[object] = [cg, cg.Graph, cg.Snapshot, cg.Diff, cg.Paths, cg.Components, cg.StrongComponents]
         owners += [cg.Triangles, cg.CoreNumbers, cg.MaxFlow, cg.PageRankIndex, cg.LocalIndex, cg.PageRankResult]
         owners += [cg.LabelPropagationResult, cg.QueryResult, cg.Repository, cg.RemoteRepository, cg.RepositoryServer]
+        owners += [cg.SpanningForest, cg.Dominators]
         text = (ROOT / "docs" / "python-api.md").read_text(encoding="utf-8")
         checked = 0
         for name, params in re.findall(r"`(?:cg\.)?(\w+)\(([^`()]*)\)`", text):

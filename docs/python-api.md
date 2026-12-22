@@ -408,6 +408,61 @@ capacity decreases) are repaired too. Weights are ignored except by `max_flow`, 
 capacities (an undirected edge carries flow either way). See
 [semantics](semantics.md#analytics-indexes) for the exact rules and rebuild conditions.
 
+### Minimum spanning forests
+
+`spanning_forest(snapshot, *, policy="conservative")` → `SpanningForest` (undirected graphs) keeps
+`minimum_spanning_forest` current: `edges()` always equals it on the index's version, ties included.
+Members: `edges()`, `edge_count`, `total_weight`, `in_forest(u, v)`, plus `policy`, `mode`,
+`stats`, `version_id`, `snapshot`, `at(target)` and `with_policy(policy)` as above.
+
+```python
+roads = cg.from_edges([("a", "b", 4), ("b", "c", 1), ("a", "c", 2), ("c", "d", 7)], directed=False)
+forest = cg.spanning_forest(roads, policy="dynamic")
+assert forest.edges() == [("a", "c", 2), ("b", "c", 1), ("c", "d", 7)] and forest.total_weight == 10
+bypass = roads.branch()
+bypass.add_edge("b", "d", 3)                     # lighter than c-d, the heaviest edge on b-c-d
+closed = bypass.commit("bypass")
+closed_road = closed.branch()
+closed_road.remove_edge("b", "c")                # a-b (4) reconnects {b, d} with {a, c}
+later = forest.at(closed).at(closed_road.commit("closure"))
+assert later.edges() == cg.minimum_spanning_forest(later.snapshot) == [("a", "b", 4), ("a", "c", 2), ("b", "d", 3)]
+assert (later.mode, later.stats["reconnected_edges"], later.in_forest("b", "c")) == ("incremental", 1, False)
+```
+
+An inserted or cheaper edge replaces the heaviest edge on the forest path between its endpoints
+when it is lighter; with `policy="dynamic"` a removed or more expensive forest edge is replaced by
+the lightest edge reconnecting its two trees. Both costs follow the forest paths and tree sides
+an update visits, so they are not logarithmic: long paths make updates expensive, and an update
+past its [work budget](semantics.md#work-budgets) rebuilds with a reason.
+
+### Dominator trees
+
+`dominators(snapshot, root, *, policy="conservative")` keeps the dominator tree of a control-flow
+or dependency graph current across versions: a node `d` dominates `v` when every path from `root`
+to `v` passes through `d`. It follows the same `at()` rules as the indexes above.
+
+```python
+prog = cg.Graph(directed=True)
+prog.add_nodes(["entry", "loop", "body", "exit"])
+prog.add_edges([("entry", "loop", 1), ("loop", "body", 1), ("body", "loop", 1), ("body", "exit", 1)])
+p1 = prog.commit("loop")
+doms = cg.dominators(p1, "entry")
+assert doms.tree() == cg.dominator_tree(p1, "entry") == {"body": "loop", "exit": "body", "loop": "entry"}
+assert doms.dominates("loop", "exit") and doms.idom("entry") is None
+prog.add_edge("loop", "exit", 1)                  # an early exit
+early = doms.at(prog.commit("break"))
+assert (early.mode, early.idom("exit"), early.dominates("body", "exit")) == ("incremental", "loop", False)
+assert early.stats["affected_nodes"] == 1
+```
+
+| Function | Returns | Members |
+|---|---|---|
+| `dominators(snapshot, root, *, policy="conservative")` | `Dominators` | `idom(node)` (`None` for the root and unreachable nodes), `dominates(a, b)`, `is_reachable(node)`, `tree()` (the dict of `dominator_tree`), `reachable_count`, `root`, `mode`, `policy`, `stats` (`searched_insertions`, `affected_nodes`, `moved_nodes`, `reached_nodes`, `recomputed_regions`, `recomputed_nodes`, `lost_nodes`, …), `version_id`, `snapshot`, `at(target)`, `with_policy(policy)` |
+
+Unreachable nodes dominate nothing and are dominated by nothing. With `policy="dynamic"` a removal
+recomputes the dominated subtree it touches; see
+[semantics](semantics.md#analytics-indexes) for the costs and rebuild conditions.
+
 ### Incremental PageRank and local measures
 
 `pagerank_index` keeps PageRank current by residual push with a guaranteed L1 error, and

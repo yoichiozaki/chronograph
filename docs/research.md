@@ -25,10 +25,10 @@ A result was adopted only if it allows all of the following:
 
 | Feature | Research basis | How it is used here | Evidence |
 |---|---|---|---|
-| Incremental strongly connected components (`StrongComponents`) | Ordered two-way search for incremental cycle detection and strong components: Pearce–Kelly [1], Haeupler et al. [2]; asymptotically better methods surveyed [3–6] | Tarjan's algorithm [21] for builds; topological label intervals on a persistent union-find; label pooling keeps the order valid; dynamic removals by bounded bypass searches and local Tarjan with sub-intervals; budgets with rebuild reasons | `tests/strong_components.rs`, invariant test in `src/tests.rs`, property campaign, mutation controls 12–13, [benchmark](performance.md#analytics-indexes-03) |
+| Incremental strongly connected components (`StrongComponents`) | Ordered two-way search for incremental cycle detection and strong components: Pearce–Kelly [1], Haeupler et al. [2]; asymptotically better methods surveyed [3–6]; certificates (in/out trees per component) for decremental maintenance after Bernstein, Probst and Wulff-Nilsen [7] | Tarjan's algorithm [21] for builds; topological label intervals on a persistent union-find; label pooling keeps the order valid; a back arc out of a source component or into a sink moves that end without a search; ordered searches cross components through persistent boundary lists; dynamic removals repair the build's out- and in-trees locally, with bounded bypass searches as the fallback and local Tarjan with sub-intervals for splits; budgets with rebuild reasons, a smaller one for arcs across a wide label interval | `tests/strong_components.rs`, invariant tests in `src/tests.rs`, property campaign, mutation controls 12–13 and 40–43, [benchmark](performance.md#analytics-indexes-03) |
 | Order-based core maintenance (`CoreNumbers`) | k-order with OrderInsert / OrderRemoval of Zhang, Yu, Zhang and Qin [8]; "only level-`K` nodes change by one" and traversal removal of Sarıyüce et al. [9, 10] and Li, Yu and Mao [11]; smallest-last peeling [12] for the "small `deg⁺` first" order | Persistent k-order (per-level linked lists with gap labels, `deg⁺` per node); insertions jump through the order with a heap, removals move dropped nodes to the end of the lower level | k-order invariant test after every step of random histories, `tests/triangles_cores.rs`, property campaign, mutation control 15, benchmark |
 | Incremental triangle counts and clustering (`Triangles`) | Degree-ordered forward algorithm [14, 15] for builds; per-edge common-neighbor updates, the exact baseline of the dynamic counting literature [16, 17] | Batches processed one edge at a time against the intermediate graph, so triangles formed by several new edges count once | `tests/triangles_cores.rs`, property campaign, mutation control 14, benchmark |
-| Incremental maximum flow and minimal minimum cut (`MaxFlow`) | Dinic's algorithm [18]; reuse of the previous solution's search trees in dynamic graph cuts, Kohli and Torr [19]; incremental BFS flow (IBFS) surveyed [20] | Warm start from the previous flow; insertions that do not cross the old cut are proved locally (`reused_cut`); dynamic repairs of lowered capacities | flow invariant test in `src/tests.rs`, `tests/max_flow.rs` (Edmonds–Karp oracle), mutation controls 16–17, benchmark |
+| Incremental maximum flow and minimal minimum cut (`MaxFlow`) | Dinic's algorithm [18]; reuse of the previous solution's search trees in dynamic graph cuts, Kohli and Torr [19]; incremental BFS flow (IBFS) surveyed [20] | Warm start from the previous flow; insertions that do not cross the old cut are proved locally (`reused_cut`); a zero flow, with nothing to continue from, is solved from zero after a short search; dynamic repairs of lowered capacities | flow invariant test in `src/tests.rs`, `tests/max_flow.rs` (Edmonds–Karp oracle), mutation controls 16–17 and 44, benchmark |
 | Bridges, articulation points, dominator trees | Hopcroft–Tarjan low links [22]; Lengauer–Tarjan [23] | Static, iterative (no recursion), deterministic | `tests/resilience.rs` against the definitions |
 | PageRank and label propagation (CDLP) | LDBC Graphalytics definitions [24], following Page et al. [25] and Raghavan et al. [26] | Batch computations with a fixed summation order: bit-identical results for identical content | `tests/analytics.rs`, `tests/python/test_research.py` (formula oracles, NetworkX) |
 | Change-set algebra, content diffs, content digests, element histories | Changes as first-class algebraic objects with inverses and composition, as in DBSP [27]; content addressing as in versioned stores | `Diff.inverse`, `Diff.then`, `diff_by_content`, `content_digest` (SHA-256 of a canonical encoding), `node_history` / `edge_history` | `tests/change_sets.rs`, `tests/python/test_change_sets.py` (digest recomputed with `hashlib`), mutation controls 18–19 |
@@ -40,9 +40,8 @@ later versions.
 
 | Idea | Why it is attractive | Why not yet |
 |---|---|---|
-| Certificate-based decremental SCC (in/out search trees per component; near-linear total time [7]) | Would turn the adverse removal cases (bypass searches through hubs, cycles cut along a ring) into local tree repairs | Needs persistent in/out trees per component and a replacement-parent search; the current bounded searches are correct and fall back honestly |
-| Batch-dynamic minimum spanning forest [28] | Incremental `minimum_spanning_forest` | Requires persistent dynamic trees (link-cut or Euler-tour trees) |
-| Dynamic dominators [29] | Incremental `dominator_tree` | The incremental algorithm keeps auxiliary structure (derived graph, preorder) that has no persistent design yet |
+| Full certificate-based decremental SCC (re-rooting and peeling, near-linear total time [7]) | The local tree repairs adopted for `StrongComponents` leave two adverse removal cases: a removal that splits a few nodes off a component holding most of the graph rebuilds, and a tree arc with no replacement closer to the root falls back to a bypass search | Peeling nodes off a component would detach them from a union-find root, which the persistent forest cannot do without rewriting the component; re-rooting a tree needs new levels for whole subtrees |
+| Batch-dynamic minimum spanning forest with dynamic trees [28] | Polylogarithmic work per changed edge, also in batches | `SpanningForest` ([decision 61](decisions.md)) maintains the forest exactly with persistent parent links instead: the cycle rule climbs tree paths, the cut rule reads the smaller side of a cut, both budgeted with a rebuild fallback. Persistent dynamic trees (link-cut or Euler-tour trees) would bound long paths and large cut sides, but their amortized bounds do not survive branching |
 | Distance labelings (pruned landmark labeling [30], batch-dynamic hub labels [31]) | Fast exact point-to-point queries | Preprocessing per version and label sizes that conflict with cheap branching |
 
 ## Adopted in 0.4
@@ -59,6 +58,7 @@ Earlier releases listed these as non-goals; they were scope decisions, not impos
 | Chunked persistent adjacency (C-trees in Aspen [32], PaC-trees [33]; containers compared by BYO [34]; RadixGraph [35]; LiveGraph [36]), deferred in 0.3 | Measured first: copied node-trie leaves were most of what a retained branch adds, rebuilt buckets most of it at hubs. The node trie got leaves of 8 entries and adjacency lists longer than 64 entries became lists of shared, immutable blocks of 16 to 64 entries, so a retained branch stores about half the bytes and an edit at a hub copies one block and the block list ([decision 63](decisions.md)); blocks are neither compressed nor placed by hashing, and canonical encodings, digests and index results are unchanged |
 | GPU back ends | [GPU kernels](gpu.md) through wgpu (Vulkan, DirectX 12, Metal) for breadth-first levels, shortest paths and components (exact) and PageRank (`f32`) |
 | Browser and JavaScript use | A dependency-free [WebAssembly build](wasm.md) and the Playground on the documentation site |
+| Dynamic dominators [29] (deferred in 0.3) | The `dominators` index keeps a dominator tree current: the paper's depth-based search for insertions, Lengauer–Tarjan on the newly reachable part for arcs into unreachable nodes, recomputation of the dominated subtrees for removals, and skew-binary jump pointers instead of a renumbered tree, so that updates copy only the moved subtrees ([decision 62](decisions.md)) |
 
 ## Rejected for this library
 
@@ -85,12 +85,18 @@ and Bernstein and Chechik [4] improved the total update time, Chen et al. [6] re
 total time for incremental SCCs, and McCauley et al. [5] used predictions of the final order.
 Chronograph adopts the ordered search with label intervals, which fits persistent storage
 (relabeling touches only the components in the searched region), and adds budgets because single
-updates can still be expensive.
+updates can still be expensive. Boundary lists (the members of a component with arcs to or from
+other components) let the searches cross large components without walking them, a cached part of
+the condensation's adjacency; arcs across a wide label interval get a smaller budget, so that a
+batch whose cycles run through most of the graph rebuilds after little work.
 
 **Decremental strong components.** Bernstein, Probst and Wulff-Nilsen [7] maintain SCCs under
-deletions in near-linear total time with certificates (in/out trees). Chronograph currently uses
-bounded bypass searches plus local recomputation; certificate maintenance is the most promising
-upgrade for the adverse removal cases measured in [performance](performance.md#analytics-indexes-03).
+deletions in near-linear total time with certificates (in/out trees). Chronograph keeps the
+certificate that its builds get for free — the depth-first tree of Tarjan's run as the out-tree and
+the arcs behind the low links as the in-tree, with levels that decrease towards the root — and
+repairs a removed tree arc by another arc to a node with a lower level, an `O(degree)` step; bounded
+bypass searches plus local recomputation remain the fallback. The full algorithm's re-rooting and
+peeling are deferred (above).
 
 **Core decomposition.** Sarıyüce et al. [9, 10] and Li, Yu and Mao [11] established that an edge
 update changes only nodes with the smaller endpoint's core number, by one, and gave traversal
@@ -114,8 +120,10 @@ instances is what pays in practice. Chronograph keeps the previous flow and, whe
 adds capacity, proves maximality by searching from the new residual arcs that leave the old cut.
 
 **Dominators and resilience.** Lengauer–Tarjan [23] remains the reference for dominator trees;
-Georgiadis et al. [29] studied dynamic dominators experimentally. Bridges and articulation points
-use Hopcroft–Tarjan low links [22].
+Georgiadis et al. [29] studied dynamic dominators experimentally, and their depth-based search
+(insertions) and recomputation of the dominated subtree (deletions) are what the `dominators`
+index runs, on a tree whose depths and jump pointers live in a persistent vector. Bridges and
+articulation points use Hopcroft–Tarjan low links [22].
 
 **Analytics standards.** LDBC Graphalytics [24] fixes precise definitions (BFS, PageRank, WCC,
 CDLP, LCC, SSSP) used across graph systems. Chronograph follows its PageRank and CDLP definitions

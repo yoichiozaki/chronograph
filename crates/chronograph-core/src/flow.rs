@@ -19,7 +19,11 @@
 //!   the nodes it reached, at a cost proportional to the growth instead of a search over the
 //!   whole source side ([`FlowStats::reused_cut`]); growing the set path-copies only the trie
 //!   paths to the new members and shares every other block. Otherwise Dinic continues from the previous
-//!   flow (often a few augmenting paths plus one residual search proving maximality);
+//!   flow (often a few augmenting paths plus one residual search proving maximality). A flow of
+//!   value 0 leaves nothing to continue from: then the search may examine at most an eighth of
+//!   the entries a level search over the old source side would (at least 4,096), and an update
+//!   whose search reaches the sink or spends that budget rebuilds, that is solves from zero,
+//!   with a reason;
 //! * under the `Conservative` policy (default) any removal or capacity decrease rebuilds with a
 //!   reason; under `Dynamic` the flow on every pair whose new capacity is too small is cut back
 //!   first, then the net surplus of each node is rerouted along residual paths to a node with a
@@ -219,6 +223,17 @@ impl Flows<'_> {
 
 /// Signals that an update exceeded its search budget.
 struct OverBudget;
+
+/// Outcome of the cut-reuse search of an update that only inserts arcs or raises capacities.
+enum Reuse {
+    /// The search missed the sink: the previous flow is still maximum and the source side grows
+    /// by these nodes.
+    Grown(Vec<Handle>),
+    /// The search reached the sink: an augmenting path exists.
+    Sink,
+    /// The search spent its budget before either.
+    Exhausted,
+}
 
 /// Residual-graph searches and Dinic phases over one version.
 struct Solver<'a> {
@@ -695,13 +710,13 @@ impl MaxFlow {
     /// capacity grew, both directions for undirected edges): the previous flow stays feasible
     /// and the previous source side `side` can only grow, by the nodes reachable from the new
     /// residual arcs that leave it. Returns those nodes when the search misses the sink (no
-    /// augmenting path exists, so the previous flow is still maximum); `None` when it reaches
-    /// the sink.
+    /// augmenting path exists, so the previous flow is still maximum). The search stops when it
+    /// reaches the sink or when the solver's budget is spent.
     fn extend(
         solver: &mut Solver<'_>,
         side: &PVec<Option<()>>,
         increased: &[(Handle, Handle)],
-    ) -> Option<Vec<Handle>> {
+    ) -> Reuse {
         let in_side = |h: Handle| side.get(h as usize).is_some();
         let t = solver.sink;
         // An arc from S to outside S had no residual capacity; after the increase it has.
@@ -717,11 +732,14 @@ impl MaxFlow {
             let x = grown[i];
             i += 1;
             if x == t {
-                return None;
+                return Reuse::Sink;
             }
-            // Each node is expanded once, so the search stays within the (larger) budget.
-            let arcs = solver.arcs(x, true).ok()?;
-            solver.charge(arcs.len()).ok()?;
+            let Ok(arcs) = solver.arcs(x, true) else {
+                return Reuse::Exhausted;
+            };
+            if solver.charge(arcs.len()).is_err() {
+                return Reuse::Exhausted;
+            }
             for &(y, cap) in arcs.iter() {
                 if !in_side(y) && !seen.contains(&y) && solver.residual(x, y, cap) > 0 {
                     seen.insert(y);
@@ -729,7 +747,17 @@ impl MaxFlow {
                 }
             }
         }
-        Some(grown)
+        Reuse::Grown(grown)
+    }
+
+    /// Budget of the cut-reuse search when the previous flow is 0: an eighth of the entries a
+    /// level search over the old source side (`side_len` nodes) is expected to examine, at least
+    /// 4096. A level search reads and tests both adjacency lists of each node it reaches: about
+    /// `4m / n` entries per node.
+    fn zero_flow_budget(side_len: usize, state: &GraphState) -> u64 {
+        let nodes = state.node_count().max(1) as u128;
+        let estimate = side_len as u128 * state.edge_count as u128 / (2 * nodes);
+        estimate.clamp(4096, u128::from(u64::MAX)) as u64
     }
 
     /// First commit on `path` that removes something or lowers a capacity (conservative).
@@ -841,32 +869,63 @@ impl MaxFlow {
         let terminals = (inner.source, inner.sink);
         let mut solver = Solver::new(target, terminals, &inner.flows, &removed, stats, budget);
         if repairs.is_empty() && removed.is_empty() {
-            if let Some(grown) = Self::extend(&mut solver, &inner.side, &increased) {
-                let mut stats = solver.stats;
-                stats.reused_cut = true;
-                // The cut grows in place: only the trie paths to the new members are copied.
-                let mut side = inner.side.clone();
-                let mut copies = CopyStats::default();
-                for h in grown {
-                    side.set(h as usize, Some(()), &mut copies);
-                }
-                stats.copied_blocks += copies.copied + copies.created;
-                return Ok(MaxFlow {
-                    inner: Arc::new(FlowInner {
-                        snapshot: target.clone(),
-                        policy: inner.policy,
-                        source: inner.source,
-                        sink: inner.sink,
-                        flows: inner.flows.clone(),
-                        value: inner.value,
-                        side,
-                        stats,
-                    }),
-                });
+            // A zero flow leaves nothing to continue from: once the sink is reachable, the update
+            // is a solve from zero. So its search gets a budget small against that solve (an
+            // eighth of a level search over the old source side) and the index rebuilds as soon
+            // as the search reaches the sink or spends the budget.
+            let zero = inner.value == 0;
+            if zero {
+                let limit = Self::zero_flow_budget(inner.side.len(), state);
+                solver.budget = solver.stats.scanned_edges.saturating_add(limit);
             }
-            // The sink is reachable: Dinic continues from the previous flow, reusing the
-            // adjacency lists read so far.
-            return Ok(Self::finish(target, inner.policy, solver, &[]));
+            let reuse = Self::extend(&mut solver, &inner.side, &increased);
+            solver.budget = budget;
+            match reuse {
+                Reuse::Grown(grown) => {
+                    let mut stats = solver.stats;
+                    stats.reused_cut = true;
+                    // The cut grows in place: only the trie paths to the new members are copied.
+                    let mut side = inner.side.clone();
+                    let mut copies = CopyStats::default();
+                    for h in grown {
+                        side.set(h as usize, Some(()), &mut copies);
+                    }
+                    stats.copied_blocks += copies.copied + copies.created;
+                    return Ok(MaxFlow {
+                        inner: Arc::new(FlowInner {
+                            snapshot: target.clone(),
+                            policy: inner.policy,
+                            source: inner.source,
+                            sink: inner.sink,
+                            flows: inner.flows.clone(),
+                            value: inner.value,
+                            side,
+                            stats,
+                        }),
+                    });
+                }
+                Reuse::Sink if zero => {
+                    return self.rebuild(
+                        target,
+                        solver.stats,
+                        "the previous flow was 0 and the source now reaches the sink: solved \
+                         from zero"
+                            .into(),
+                    );
+                }
+                Reuse::Exhausted => {
+                    return self.rebuild(
+                        target,
+                        solver.stats,
+                        "the previous flow was 0 and the search for new paths from the source \
+                         side exceeded its budget: solved from zero"
+                            .into(),
+                    );
+                }
+                // The sink is reachable: Dinic continues from the previous flow, reusing the
+                // adjacency lists read so far.
+                Reuse::Sink => return Ok(Self::finish(target, inner.policy, solver, &[])),
+            }
         }
         // A failed repair rebuilds with the work it already did in the stats.
         match solver.repair(&repairs) {

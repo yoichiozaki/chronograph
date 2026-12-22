@@ -29,7 +29,7 @@ def index_doc(index: str, workload: str, edges: int, rep: int = 1, scenarios: in
         "index": index,
         "rep": rep,
         "seed": 20261220,
-        "directed": index in ("scc", "flow"),
+        "directed": index in ("scc", "flow", "dom"),
         "vertices": 10,
         "edges": edges,
         "requested_edges": 30,
@@ -79,6 +79,29 @@ class GraphSizes(unittest.TestCase):
         text = bench_indexes.markdown(bench_indexes.summarize([doc]), manifest())
         self.assertIn("Scenarios with fewer edits than declared (infeasible at the requested size):", text)
         self.assertIn("- cores/ring/insert: 1 of 3, 4-5 edits instead of 5", text)
+
+
+class Work(unittest.TestCase):
+    def test_rebuilds_and_the_work_ratio_are_counted_per_cohort(self) -> None:
+        doc = index_doc("scc", "ring", 30)
+        for c in doc["cohorts"]:
+            c["records"] = [dict(r, b_scanned_edges=4) for r in c["records"]]
+        doc["cohorts"][1]["records"][0]["mode"] = "rebuild"
+        rows = bench_indexes.summarize([doc])
+        insert, delete = sorted(rows, key=lambda r: r["cohort"] != "insert")
+        self.assertEqual((insert["work_ratio"], insert["rebuilds"], delete["rebuilds"]), (0.25, 0, 1))
+        text = bench_indexes.markdown(rows, manifest())
+        self.assertIn("| 100% | 0.2500 |", text)
+        self.assertIn("| 67% | 0.2500 |", text)
+        # Raw data recorded before the fresh build's work was: no ratio rather than a wrong one.
+        old = bench_indexes.summarize([index_doc("scc", "ring", 30)])
+        self.assertIsNone(old[0]["work_ratio"])
+        self.assertIn("| 100% | n/a |", bench_indexes.markdown(old, manifest()))
+        # The spanning forest's parent-link reads and writes are update work like its entries.
+        msf = index_doc("msf", "ring", 30)
+        for c in msf["cohorts"]:
+            c["records"] = [dict(r, b_scanned_edges=4, c_tree_steps=3) for r in c["records"]]
+        self.assertEqual(bench_indexes.summarize([msf])[0]["work_ratio"], 1.0)
 
 
 class CompleteRuns(unittest.TestCase):
@@ -164,6 +187,30 @@ class CompleteRuns(unittest.TestCase):
             "cores/grid/insert: [2, 3] scenarios in different repetitions",
             "smoke-cores-ring-rep7: not a process of this run",
         )
+
+    def test_the_control_flow_workload_is_measured_for_dominators_only(self) -> None:
+        self.assertEqual(
+            bench_indexes.slots(["cores", "dom"], ["ring", "cfg"]),
+            [("cores", "ring"), ("dom", "ring"), ("dom", "cfg")],
+        )
+        docs = {
+            f"smoke-{index}-{workload}-rep{rep}": index_doc(index, workload, 30, rep=rep)
+            for rep in range(3)
+            for index, workload in (("cores", "ring"), ("dom", "ring"), ("dom", "cfg"))
+        }
+        fields = {"indexes": ["cores", "dom"], "workloads": ["ring", "cfg"]}
+        out = self.run_dir(docs)
+        manifest_path = out / "manifest.json"
+        saved = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest_path.write_text(json.dumps({**saved, **fields}), encoding="utf-8")
+        ok, text, _ = self.summary(out)
+        self.assertTrue(ok, text)
+        self.assertIn("| dom | cfg | 30 | insert |", text)
+        self.assertNotIn("| cores | cfg |", text)
+        (out / "raw" / "smoke-cores-cfg-rep1.json").write_text(
+            json.dumps(index_doc("cores", "cfg", 30)), encoding="utf-8"
+        )
+        self.assertInvalid(out, "smoke-cores-cfg-rep1: not a process of this run")
 
 
 if __name__ == "__main__":

@@ -11,21 +11,28 @@ import math
 import statistics
 import time
 from collections import Counter, defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
 import chronograph as cg
 
+from . import sampling
+from .cuts import CutFinder
 from .engine import PARTS, Analyzer, Kpi, Outcome, Telemetry
 from .geography import OKINAWA_INSET, PREFECTURES
-from .hazards import Event, Footprint, Hazards
-from .network import SINK, SRC, LinkKey, Version, arcs, generate, hub, key, merge, prefecture
+from .hazards import MAGNITUDE_RATE, Event, Footprint, Hazards
+from .network import SINK, SRC, Counters, LinkKey, Version, arcs, generate, hub, key, merge, prefecture
+from .planning import Candidate, Plan, Planner, Stats, Trial, candidate
 from .plans import PROJECTS, Project, Quarter, history, project_version
+from .recovery import DAYS, SPANS
 
 TRUNK_KINDS = ("road", "fixed", "sea")
 HAZARD_KINDS = ("earthquake", "typhoon", "snow", "flood")
 #: Upper bounds of the loss histogram (share of demand); bucket 0 holds the events without loss.
 LOSS_BUCKETS = (0.005, 0.01, 0.02, 0.05, 0.1, 0.2, math.inf)
+#: Return periods (years) of the reported annual loss levels.
+RETURN_PERIODS = (2, 5, 10, 20, 50, 100, 200, 500)
 #: Columns of ``report["events"]["rows"]`` (lanes and sites are indexes into ``report["geo"]``).
 EVENT_COLUMNS = (
     "id",
@@ -45,53 +52,52 @@ EVENT_COLUMNS = (
     "local_degraded",
     "unserved_after",
     "cached",
+    "lost",
+    "lost_after",
+    "short_days",
 )
 
 History = list[tuple[Quarter | None, Version, list[LinkKey]]]
 
 
-@dataclass(frozen=True, eq=False)
-class Candidate:
-    """A project evaluated on its own: its branch of the current network, the lanes it touches,
-    the KPIs of the intact network and its risk over the planning events."""
-
-    project: Project
-    version: Version
-    touched: list[LinkKey]
-    kpi: Kpi
-    risk: dict[str, Any]
-    #: Mean unserved demand over the planning events (unrounded; ``risk`` is rounded).
-    expected_unserved: float
-
-
 @dataclass(frozen=True)
 class Params:
-    """Parameters of a run. The quarterly assessments and the planner use the first
-    ``quarter_events`` and ``plan_events`` events of the sample; both are capped at ``events``
-    on construction, so the parameters (and the report) state the counts actually used. The
-    event counts and ``check_every`` must be at least 1 (``ValueError``)."""
+    """Parameters of a run. The quarterly assessments use the first ``quarter_events`` events of
+    the sample, capped at ``events`` on construction, so the parameters (and the report) state the
+    count actually used. The planner and the annual figures use two independent stratified samples
+    of ``plan_events`` events in proportion to the probabilities of the generator's strata, plus as
+    many as needed to give every stratum at least ``plan_floor`` events. ``exact_limit`` caps the
+    candidate evaluations of each branch-and-bound search. The event counts and ``check_every``
+    must be at least 1, ``plan_floor`` and ``exact_limit`` at least 0 (``ValueError``)."""
 
     seed: int = 7
     density: float = 1.0
     events: int = 2000
     quarter_events: int = 400
     plan_events: int = 400
+    plan_floor: int = 4
     budget: int = 150
     check_every: int = 10
     top_events: int = 40
+    exact_limit: int = 3000
 
     def __post_init__(self) -> None:
         for name in POSITIVE:
             value = getattr(self, name)
             if value < 1:
                 raise ValueError(f"{name} must be at least 1, got {value}")
+        for name in NON_NEGATIVE:
+            value = getattr(self, name)
+            if value < 0:
+                raise ValueError(f"{name} must be at least 0, got {value}")
         object.__setattr__(self, "quarter_events", min(self.quarter_events, self.events))
-        object.__setattr__(self, "plan_events", min(self.plan_events, self.events))
 
 
 #: The parameters that must be at least 1: every assessment needs an event, and the
 #: recomputation interval divides the evaluation count.
 POSITIVE = ("events", "quarter_events", "plan_events", "check_every")
+#: The parameters that may be 0: no stratum floor (strata may stay empty), no exact search.
+NON_NEGATIVE = ("plan_floor", "exact_limit")
 
 
 def _percentile(values: list[int], q: float) -> float:
@@ -121,6 +127,31 @@ def summarize(outcomes: list[Outcome], demand: int) -> dict[str, Any]:
         "mean_lead": round(statistics.fmean(o.kpi.lead_mean for o in outcomes), 1),
         "mean_within_day": round(statistics.fmean(o.kpi.within / o.kpi.demand for o in outcomes), 5),
         "histogram": histogram,
+    }
+
+
+def annual_summary(sample: sampling.Sample, weights: list[float], plan: Plan) -> dict[str, Any]:
+    """Annual figures of ``plan`` on a stratified sample with annual ``weights``: the expected
+    annual loss (EAL, lost pallet-days per year) and its standard error, the events per year with a
+    loss, the EAL by hazard kind and region and by checkpoint span, the exceedance curve (lost
+    pallet-days of one event against the rate of events per year that lose at least as much,
+    largest first) and the losses of the standard return periods."""
+    lost = [float(plan.lost(i)) for i in range(len(sample.events))]
+    curve = sampling.exceedance(weights, lost)
+    by_step = [0.0] * len(SPANS)
+    for i, row in plan.losses.items():
+        for k, u in enumerate(row):
+            by_step[k] += weights[i] * u * SPANS[k]
+    step = max(1, len(curve) // 160)
+    thinned = curve[::step] + ([curve[-1]] if curve and (len(curve) - 1) % step else [])
+    return {
+        "eal": round(sampling.total(weights, lost), 1),
+        "eal_se": round(sampling.standard_error(sample, weights, lost), 1),
+        "loss_events_per_year": round(math.fsum(w for w, x in zip(weights, lost, strict=True) if x > 0), 3),
+        "by_area": {k: round(v, 1) for k, v in sampling.by_area(sample.events, sample.table, weights, lost).items()},
+        "by_step": [round(x, 1) for x in by_step],
+        "curve": [[int(x), round(r, 5)] for x, r in thinned],
+        "return_levels": {str(t): int(sampling.return_level(curve, t)) for t in RETURN_PERIODS},
     }
 
 
@@ -182,6 +213,31 @@ def _stats(mode: str, stats: dict[str, object], keys: tuple[str, ...]) -> dict[s
     return out
 
 
+def dominant(candidates: Sequence[Candidate]) -> list[Candidate]:
+    """The candidates no other candidate dominates: a candidate is dominated when another one adds
+    at least as much capacity on each of its arcs, and more on one (the 4-lane widening next to the
+    6-lane one); their union serves at least as much as any portfolio."""
+
+    def covers(a: Candidate, b: Candidate) -> bool:
+        mine = {(u, v): c for u, v, c in a.increments}
+        theirs = {(u, v): c for u, v, c in b.increments}
+        return set(theirs) <= set(mine) and all(mine[x] >= c for x, c in theirs.items()) and mine != theirs
+
+    return [c for c in candidates if not any(covers(o, c) for o in candidates if o is not c)]
+
+
+def union(pid: str, name: str, members: Sequence[Candidate], current: Version, counters: Counters) -> Candidate:
+    """One candidate for several projects: their versions merged into ``current`` one by one
+    (``MergeConflictError`` if two of them conflict) and their arcs together."""
+    version = current
+    for c in members:
+        version = merge(version, c.version, f"{pid} + {c.project.id}", counters)
+    touched = tuple(k for c in members for k in c.touched)
+    cost = sum(c.project.cost for c in members)
+    project = Project(pid, name, cost, ", ".join(c.project.id for c in members), lambda ws, net: [])
+    return candidate(project, version, touched, current)
+
+
 class Lab:
     """Runs every stage and keeps what the report needs."""
 
@@ -192,17 +248,21 @@ class Lab:
         self.telemetry = Telemetry()
         self.prefecture = {s: prefecture(s) for s in self.net.registry.sites if s.startswith("pt:")}
         self.stage_seconds: dict[str, float] = {}
+        self.cut_stats: dict[str, Any] = {}
+        self.finder: CutFinder | None = None
 
     def _stage(self, name: str, started: float) -> None:
         self.stage_seconds[name] = round(time.perf_counter() - started, 3)
 
     def run(self) -> dict[str, Any]:
         p, net, tel = self.p, self.net, self.telemetry
+        reg = net.registry
         t = time.perf_counter()
         quarters = history(net, self.counters)
         current = quarters[-1][1]
         projects = [(proj, *project_version(proj, current, net, self.counters)) for proj in PROJECTS]
-        events = Hazards(net.registry).sample(p.events, p.seed * 1009 + 1)
+        hazards = Hazards(reg)
+        events = hazards.sample(p.events, p.seed * 1009 + 1)
         self._stage("generate network, history, projects and events", t)
 
         # Quarter by quarter: the indexes advance incrementally along the main line.
@@ -226,46 +286,91 @@ class Lab:
             quarter_reports.append(entry)
         self._stage("quarterly risk assessments", t)
 
-        # Main assessment of the current network with every event (digest cache, spot checks).
+        # Main assessment of the current network with every event (digest cache, spot checks); the
+        # day-0 branch and flow of every event with a loss start its recovery chain.
         t = time.perf_counter()
         now = analyzers[-1]
         cache: dict[tuple[str, str], Outcome] = {}
-        main = self._assess(now, events, cache=cache, check=True)
+        main, starts = self._assess_main(now, events, cache)
         self._stage("main risk assessment", t)
         t = time.perf_counter()
-        criticality, isolation = self._criticality(now, events, main)
+        main_planner = self._planner(events, [1 / len(events)] * len(events), current, check=True)
+        quiet = {i for i, o in enumerate(main) if o.kpi.unserved == 0}
+        main_base = main_planner.base(current, now.flow, first=starts, skip=quiet)
+        self._stage("recovery of the main events", t)
+        t = time.perf_counter()
+        criticality, isolation = self._criticality(now, events, main, starts)
         structure = self._structure(current)
         self._stage("criticality and structure", t)
 
-        # Planning: standalone value of every project, then a greedy portfolio built by merges.
+        # Planning: a stratified sample weighted by the annual rates, every project on its own,
+        # then the greedy, lazy greedy and exact portfolios (merges of project branches).
         t = time.perf_counter()
-        plan_events = events[: p.plan_events]
-        base_outcomes = self._assess(now, plan_events)
-        base_eu = statistics.fmean(o.kpi.unserved for o in base_outcomes)
-        candidates: list[Candidate] = []
-        for proj, version, touched in projects:
-            analyzer = now.advance(version, tel)
-            outcomes = self._assess(analyzer, plan_events)
-            risk = summarize(outcomes, now.kpi.demand)
-            eu = statistics.fmean(o.kpi.unserved for o in outcomes)
-            candidates.append(Candidate(proj, version, touched, analyzer.kpi, risk, eu))
+        table = sampling.strata()
+        sampling.check_rates(table, sampling.RATES)
+        counts = sampling.allocate(table, p.plan_events, p.plan_floor)
+        plan_sample = sampling.stratified(hazards, table, counts, p.seed * 1009 + 2)
+        weights = plan_sample.annual_weights()
+        planner = self._planner(plan_sample.events, weights, current, check=True)
+        base = planner.base(current, now.flow)
+        self._stage("planning sample and its recovery", t)
+        t = time.perf_counter()
+        cands = [candidate(proj, version, touched, current) for proj, version, touched in projects]
+        standalone = {c.project.id: planner.extend(base, c) for c in cands}
+        project_kpis = {c.project.id: now.advance(c.version, tel).kpi for c in cands}
         self._stage("standalone project evaluation", t)
         t = time.perf_counter()
-        portfolio, steps, final_analyzer = self._portfolio(now, current, candidates, base_eu, plan_events)
-        self._stage("portfolio (greedy with merges)", t)
+        plan, steps, greedy_trials = planner.greedy(base, cands, p.budget)
+        self._stage("portfolio: greedy with merges", t)
         t = time.perf_counter()
+        lazy, lazy_trials = planner.lazy_greedy(base, cands, p.budget, standalone)
+        self._stage("portfolio: lazy greedy", t)
+        t = time.perf_counter()
+        everything = union(
+            "everything",
+            "Every project (the larger of each pair of alternatives)",
+            dominant(cands),
+            current,
+            self.counters,
+        )
+        strongest = planner.evaluate(base, everything, everything.version).plan
+        assert strongest is not None
+        exact = self._exact(planner, base, cands, standalone, strongest, plan)
+        self._stage("portfolio: branch and bound", t)
+
+        # The portfolio: annual figures on an independent stratified sample, then every main event.
+        t = time.perf_counter()
+        portfolio = union(
+            "portfolio",
+            "The greedy portfolio",
+            [c for c in cands if c.project.id in plan.projects],
+            current,
+            self.counters,
+        )
+        validation = sampling.stratified(hazards, table, counts, p.seed * 1009 + 3)
+        vweights = validation.annual_weights()
+        checker = self._planner(validation.events, vweights, current, check=True)
+        vbase = checker.base(current, now.flow)
+        vafter = checker.evaluate(vbase, portfolio, portfolio.version).plan
+        assert vafter is not None
+        self._stage("annual figures (independent sample)", t)
+        t = time.perf_counter()
+        final_analyzer = now.advance(plan.version, tel)
         final = self._assess(final_analyzer, events, check=True)
+        main_after = main_planner.evaluate(main_base, portfolio, portfolio.version).plan
+        assert main_after is not None
         self._stage("portfolio assessment", t)
 
-        reg = net.registry
         lane_keys = [k for k, link in sorted(reg.links.items()) if link.kind != "last"]
         lane_index = {k: i for i, k in enumerate(lane_keys)}
         site_index = {s: i for i, s in enumerate(reg.sites)}
         t = time.perf_counter()
-        details = self._event_details(now, events, main, lane_index)
+        details = self._event_details(now, events, main, lane_index, starts)
         self._stage("event details", t)
 
         main_risk = summarize(main, now.kpi.demand)
+        lost_before = [main_base.lost(i) for i in range(len(events))]
+        lost_after = [main_after.lost(i) for i in range(len(events))]
         return {
             "meta": {
                 "chronograph": cg.__version__,
@@ -289,42 +394,62 @@ class Lab:
             "quarters": quarter_reports,
             "risk": {
                 **main_risk,
+                "expected_lost": round(statistics.fmean(lost_before), 1),
                 "isolation_by_pref": {k: round(v, 2) for k, v in sorted(isolation.items())},
+                "criticality": self.cut_stats,
                 "structure": structure,
                 "kinds": {k: n for k, n in Counter(e.kind for e in events).most_common()},
             },
             "events": {
                 "columns": list(EVENT_COLUMNS),
-                "rows": self._event_rows(events, main, final, current, lane_index, site_index),
+                "rows": self._event_rows(events, main, final, current, lane_index, site_index, main_base, main_after),
                 "details": details,
+            },
+            "annual": {
+                "rates": sampling.rate_table(table, sampling.RATES),
+                "b_value": {"sampler": round(MAGNITUDE_RATE / math.log(10), 3), "annual": 1.0},
+                "days": list(DAYS),
+                "sample": self._sample_info(validation, p.seed * 1009 + 3),
+                "before": annual_summary(validation, vweights, vbase),
+                "after": annual_summary(validation, vweights, vafter),
             },
             "plan": {
                 "budget": p.budget,
-                "plan_events": len(plan_events),
-                "baseline": {"kpi": now.kpi.as_dict(), "risk": summarize(base_outcomes, now.kpi.demand)},
+                "sample": self._sample_info(plan_sample, p.seed * 1009 + 2),
+                "baseline": {
+                    "kpi": now.kpi.as_dict(),
+                    "eal": round(base.value, 1),
+                    "eal_se": round(sampling.standard_error(plan_sample, weights, self._lost(base, plan_sample)), 1),
+                    "expected_unserved": round(self._per_event_unserved(plan_sample, base), 2),
+                },
                 "projects": [
-                    {
-                        "id": c.project.id,
-                        "name": c.project.name,
-                        "cost": c.project.cost,
-                        "note": c.project.note,
-                        "lanes": [list(k) for k in c.touched],
-                        "version_id": c.version.cap.version_id,
-                        "kpi": c.kpi.as_dict(),
-                        "risk": c.risk,
-                        "gain": round(base_eu - c.expected_unserved, 2),
-                        "gain_per_billion_yen": round((base_eu - c.expected_unserved) / c.project.cost, 3),
-                    }
-                    for c in candidates
+                    self._project_row(
+                        c, standalone[c.project.id], project_kpis[c.project.id], base, planner, plan_sample, weights
+                    )
+                    for c in cands
                 ],
                 "steps": steps,
-                "portfolio": portfolio,
-                "spent": sum(pr.cost for pr in PROJECTS if pr.id in portfolio),
-                "final_version_id": final_analyzer.version.cap.version_id,
+                "portfolio": list(plan.projects),
+                "spent": plan.cost,
+                "eal_after": round(plan.value, 1),
+                "final_version_id": plan.version.cap.version_id,
+                "greedy_trials": greedy_trials,
+                "lazy": {
+                    "portfolio": list(lazy.projects),
+                    "spent": lazy.cost,
+                    "eal": round(lazy.value, 1),
+                    "trials": lazy_trials,
+                    "same": set(lazy.projects) == set(plan.projects),
+                },
+                "exact": exact,
+                "everything_eal": round(strongest.value, 1),
+                "screening": self._screening(planner.stats),
                 "risk_before": main_risk,
                 "risk_after": summarize(final, now.kpi.demand),
+                "lost_before": round(statistics.fmean(lost_before), 1),
+                "lost_after": round(statistics.fmean(lost_after), 1),
             },
-            "engine": self._engine(),
+            "engine": self._engine([main_planner.stats, planner.stats, checker.stats]),
         }
 
     # -- assessment ------------------------------------------------------------------------------
@@ -345,25 +470,81 @@ class Lab:
             out.append(outcome)
         return out
 
+    def _assess_main(
+        self, analyzer: Analyzer, events: list[Event], cache: dict[tuple[str, str], Outcome]
+    ) -> tuple[list[Outcome], dict[int, tuple[Version, cg.MaxFlow]]]:
+        """Every event with the digest cache and spot checks; also the day-0 branch and flow of
+        every event with a loss (``None`` flow for outcomes reused from the cache)."""
+        out: list[Outcome] = []
+        starts: dict[int, tuple[Version, cg.MaxFlow]] = {}
+        for i, e in enumerate(events):
+            check = i % self.p.check_every == 0
+            outcome, branch, flow = analyzer.evaluate(e, self.counters, self.telemetry, check=check, cache=cache)
+            out.append(outcome)
+            if outcome.kpi.unserved > 0 and flow is not None:
+                starts[i] = (branch, flow)
+        return out, starts
+
+    def _planner(self, events: list[Event], weights: list[float], current: Version, check: bool = False) -> Planner:
+        return Planner(
+            events,
+            weights,
+            self.net.registry,
+            self.counters,
+            current,
+            _conflicts,
+            check_every=self.p.check_every if check else 0,
+        )
+
     def _criticality(
-        self, now: Analyzer, events: list[Event], outcomes: list[Outcome]
+        self,
+        now: Analyzer,
+        events: list[Event],
+        outcomes: list[Outcome],
+        starts: dict[int, tuple[Version, cg.MaxFlow]],
     ) -> tuple[dict[LinkKey, list[float]], dict[str, float]]:
-        """Per lane: [events where it is in the minimum cut, expected capacity shortfall attributed
-        to it (split evenly over the cut)]; per prefecture: expected isolated demand."""
+        """Per lane: [events in which it lies in every minimum cut, expected capacity shortfall
+        attributed to it]; per prefecture: expected cut-off demand. The capacity shortfall of an
+        event (unserved demand that still has a route) is split evenly over the lanes in every
+        minimum cut, the binding ones (:mod:`.cuts`); an event without such a lane keeps its
+        shortfall unattributed."""
         lanes: dict[LinkKey, list[float]] = defaultdict(lambda: [0.0, 0.0])
         isolation: dict[str, float] = defaultdict(float)
-        for e, o in zip(events, outcomes, strict=True):
+        finder = self.finder = CutFinder(now.version, self.counters)
+        stats = Counter[str]()
+        unattributed = 0.0
+        modes = Counter[str]()
+        for i, (e, o) in enumerate(zip(events, outcomes, strict=True)):
             for pref, d in o.isolated_by_pref.items():
                 isolation[pref] += d / len(events)
             shortfall = o.kpi.unserved - o.kpi.isolated
             if shortfall <= 0:
                 continue
-            branch = Hazards.apply(e, now.version, self.counters)
-            cut = {key(u, v) for u, v, _ in now.flow.at(branch.cap).cut_edges() if u != SRC and v != SINK}
-            for k in cut:
+            branch, flow = starts.get(i) or self._day0(now, e)
+            found, back = finder.cuts(Hazards.effect(e, now.version), branch.cap, flow)
+            modes[back.mode] += 1
+            binding = found.lanes(found.binding)
+            stats["shortfall_events"] += 1
+            stats["unique"] += found.unique
+            stats["binding_events"] += bool(binding)
+            if not binding:
+                unattributed += shortfall / len(events)
+            for k in binding:
                 lanes[k][0] += 1
-                lanes[k][1] += shortfall / len(cut) / len(events)
+                lanes[k][1] += shortfall / len(binding) / len(events)
+        self.cut_stats = {
+            "rule": "lanes in every minimum cut (both the minimal and the maximal one)",
+            "shortfall_events": stats["shortfall_events"],
+            "unique": stats["unique"],
+            "binding_events": stats["binding_events"],
+            "unattributed": round(unattributed, 3),
+            "reversed_modes": dict(modes),
+        }
         return dict(lanes), dict(isolation)
+
+    def _day0(self, now: Analyzer, e: Event) -> tuple[Version, cg.MaxFlow]:
+        branch = Hazards.apply(e, now.version, self.counters)
+        return branch, now.flow.at(branch.cap)
 
     def _structure(self, current: Version) -> dict[str, Any]:
         """Single points of failure of the physical network: the (undirected) time layer without
@@ -392,72 +573,114 @@ class Lab:
             },
         }
 
-    def _portfolio(
-        self, now: Analyzer, current: Version, candidates: list[Candidate], base_eu: float, events: list[Event]
-    ) -> tuple[list[str], list[dict[str, Any]], Analyzer]:
-        """Greedy portfolio: each round merges every remaining project into the plan, evaluates
-        the merged versions and keeps the best gain per yen. Every project starts as a candidate,
-        including those without a gain on their own (a combination can need them). A project whose
-        merge conflicts with the plan or that no longer fits the budget drops out; the rounds end
-        when no remaining project lowers the expected unserved demand."""
-        budget = self.p.budget
-        chosen: list[str] = []
-        steps: list[dict[str, Any]] = []
-        plan, analyzer, eu = current, now, base_eu
-        remaining = list(candidates)
-        while remaining:
-            best: tuple[float, Project, Version, Analyzer, float] | None = None
-            evaluated: list[list[Any]] = []
-            for c in list(remaining):
-                proj = c.project
-                try:
-                    merged = merge(plan, c.version, f"portfolio + {proj.id}", self.counters)
-                except cg.MergeConflictError as exc:
-                    steps.append(
-                        {
-                            "project": proj.id,
-                            "result": "conflict",
-                            "round": len(chosen) + 1,
-                            "conflicts": _conflicts(exc),
-                        }
-                    )
-                    remaining.remove(c)
-                    continue
-                if proj.cost > budget:
-                    steps.append(
-                        {"project": proj.id, "result": "over budget", "round": len(chosen) + 1, "budget_left": budget}
-                    )
-                    remaining.remove(c)
-                    continue
-                trial = analyzer.advance(merged, self.telemetry)
-                value = statistics.fmean(o.kpi.unserved for o in self._assess(trial, events))
-                ratio = (eu - value) / proj.cost
-                evaluated.append([proj.id, round(value, 2), round(ratio, 3)])
-                if ratio > 0 and (best is None or ratio > best[0]):
-                    best = (ratio, proj, merged, trial, value)
-            if best is None:
-                break
-            ratio, proj, merged, trial, value = best
-            steps.append(
+    def _exact(
+        self,
+        planner: Planner,
+        base: Plan,
+        cands: list[Candidate],
+        standalone: dict[str, Trial],
+        strongest: Plan,
+        greedy: Plan,
+    ) -> list[dict[str, Any]]:
+        """Greedy and branch-and-bound portfolios for a quarter, half, three quarters and all of
+        the budget (the last greedy is the planner's)."""
+
+        def ratio(c: Candidate) -> float:
+            trial = standalone[c.project.id]
+            return (base.value - trial.plan.value) / c.project.cost if trial.plan is not None else 0.0
+
+        order = sorted(cands, key=lambda c: (-ratio(c), c.project.id))
+        rows = []
+        budgets = sorted({max(1, round(self.p.budget * f)) for f in (0.25, 0.5, 0.75)} - {self.p.budget})
+        for budget in [*budgets, self.p.budget]:
+            heuristic = greedy if budget == self.p.budget else planner.greedy(base, cands, budget)[0]
+            if self.p.exact_limit:
+                best, bound, nodes, proved = planner.best(base, order, budget, strongest, heuristic, self.p.exact_limit)
+            else:
+                best, bound, nodes, proved = heuristic, base.value - strongest.value, 0, False
+            reached = base.value - heuristic.value
+            rows.append(
                 {
-                    "project": proj.id,
-                    "result": "merged",
-                    "round": len(chosen) + 1,
-                    "expected_unserved_before": round(eu, 2),
-                    "expected_unserved_after": round(value, 2),
-                    "gain_per_billion_yen": round(ratio, 3),
-                    "version_id": merged.cap.version_id,
-                    "time_version_id": merged.time.version_id,
-                    "candidates": sorted(evaluated, key=lambda row: -row[2]),
+                    "budget": budget,
+                    "greedy": {
+                        "portfolio": list(heuristic.projects),
+                        "spent": heuristic.cost,
+                        "eal": round(heuristic.value, 1),
+                    },
+                    "best": {"portfolio": list(best.projects), "spent": best.cost, "eal": round(best.value, 1)},
+                    "bound": round(bound, 1),
+                    "nodes": nodes,
+                    "proved": proved,
+                    "gap": round(1 - reached / bound, 4) if bound > 0 else 0.0,
                 }
             )
-            chosen.append(proj.id)
-            budget -= proj.cost
-            plan, analyzer, eu = merged, trial, value
-            remaining = [c for c in remaining if c.project.id != proj.id]
-        return chosen, steps, analyzer
+        return rows
 
     # -- report ---------------------------------------------------------------------------------
+
+    def _sample_info(self, sample: sampling.Sample, seed: int) -> dict[str, Any]:
+        covered = [s for k, s in sample.table.items() if sample.counts.get(k, 0) > 0]
+        return {
+            "events": len(sample.events),
+            "strata": len(sample.table),
+            "covered_strata": len(covered),
+            "coverage": round(math.fsum(s.prob for s in covered), 6),
+            "size": self.p.plan_events,
+            "floor": self.p.plan_floor,
+            "seed": seed,
+            "events_per_year": round(math.fsum(sample.annual_weights()), 2),
+            "by_kind": dict(Counter(e.kind for e in sample.events)),
+        }
+
+    @staticmethod
+    def _lost(plan: Plan, sample: sampling.Sample) -> list[float]:
+        return [float(plan.lost(i)) for i in range(len(sample.events))]
+
+    def _per_event_unserved(self, sample: sampling.Sample, plan: Plan) -> float:
+        """The stratified estimate of the expected unserved demand per event on the day of the
+        event (the generator's distribution), comparable with the main sample's."""
+        values = [float(plan.losses[i][0]) if i in plan.losses else 0.0 for i in range(len(sample.events))]
+        return sampling.total(sample.weights(), values)
+
+    def _project_row(
+        self,
+        c: Candidate,
+        trial: Trial,
+        kpi: Kpi,
+        base: Plan,
+        planner: Planner,
+        sample: sampling.Sample,
+        weights: list[float],
+    ) -> dict[str, Any]:
+        assert trial.plan is not None
+        gains = planner.gains(base, trial.plan)
+        gain = base.value - trial.plan.value
+        return {
+            "id": c.project.id,
+            "name": c.project.name,
+            "cost": c.project.cost,
+            "note": c.project.note,
+            "lanes": [list(k) for k in c.touched],
+            "version_id": c.version.cap.version_id,
+            "kpi": kpi.as_dict(),
+            "gain": round(gain, 1),
+            "gain_se": round(sampling.standard_error(sample, weights, gains), 1),
+            "gain_per_billion_yen": round(gain / c.project.cost, 3),
+            "events_with_gain": sum(1 for g in gains if g > 0),
+            "evaluated": trial.evaluated,
+            "screened": trial.screened,
+        }
+
+    def _screening(self, stats: Stats) -> dict[str, Any]:
+        return {
+            "merges": stats.merges,
+            "conflicts": stats.conflicts,
+            "evaluated": stats.evaluated,
+            "screened": stats.screened,
+            "checked": stats.checked,
+            "chain_steps": stats.chain_steps,
+            "modes": dict(stats.modes),
+        }
 
     def _geo(
         self, current: Version, lane_keys: list[LinkKey], criticality: dict[LinkKey, list[float]], events: int
@@ -515,18 +738,22 @@ class Lab:
         current: Version,
         lane_index: dict[LinkKey, int],
         site_index: dict[str, int],
+        before: Plan | None = None,
+        after: Plan | None = None,
     ) -> list[list[Any]]:
         """One compact row per event (see :data:`EVENT_COLUMNS`) so the UI can replay any event: the
         changes the event made to ``current`` (:meth:`Hazards.effect`, so a lane of a site that went
-        down counts neither as failed nor as degraded)."""
+        down counts neither as failed nor as degraded), and its lost pallet-days before and after
+        the portfolio (``before`` and ``after``, 0 when not given)."""
         rows = []
-        for e, o, f in zip(events, main, final, strict=True):
+        for i, (e, o, f) in enumerate(zip(events, main, final, strict=True)):
             effect = Hazards.effect(e, current)
             failed = [lane_index[k] for k in effect.failed if k in lane_index]
             degraded = [lane_index[a.lane] for a in effect.degraded if a.lane in lane_index]
             outages = [site_index[s] for s in effect.outages]
             local_failed = len(effect.failed) - len(failed)
             local_degraded = len(effect.degraded) - len(degraded)
+            row = before.losses.get(i) if before is not None else None
             rows.append(
                 [
                     e.id,
@@ -546,27 +773,39 @@ class Lab:
                     local_degraded,
                     f.kpi.unserved,
                     int(o.cached),
+                    before.lost(i) if before is not None else 0,
+                    after.lost(i) if after is not None else 0,
+                    sum(s for u, s in zip(row, SPANS, strict=True) if u > 0) if row else 0,
                 ]
             )
         return rows
 
     def _event_details(
-        self, now: Analyzer, events: list[Event], outcomes: list[Outcome], lane_index: dict[LinkKey, int]
+        self,
+        now: Analyzer,
+        events: list[Event],
+        outcomes: list[Outcome],
+        lane_index: dict[LinkKey, int],
+        starts: dict[int, tuple[Version, cg.MaxFlow]] | None = None,
     ) -> dict[str, dict[str, Any]]:
-        """The worst events (and the worst of each kind) replayed with their index statistics."""
+        """The worst events (and the worst of each kind) replayed with their index statistics, the
+        extreme minimum cuts and their recovery."""
         ranked = sorted(range(len(events)), key=lambda i: (-outcomes[i].kpi.unserved, i))
         picks = ranked[: self.p.top_events]
         for kind in HAZARD_KINDS:
             worst = next((i for i in ranked if events[i].kind == kind), None)
             if worst is not None and worst not in picks:
                 picks.append(worst)
+        finder = self.finder or CutFinder(now.version, self.counters)
         out: dict[str, dict[str, Any]] = {}
         for i in picks:
             e = events[i]
             branch = Hazards.apply(e, now.version, self.counters)
             flow, paths, comps = now.flow.at(branch.cap), now.paths.at(branch.time), now.components.at(branch.time)
             changes = now.paths.diff(paths)
-            cut = {key(u, v) for u, v, _ in flow.cut_edges() if u != SRC and v != SINK}
+            found, _ = finder.cuts(Hazards.effect(e, now.version), branch.cap, flow)
+            binding = found.lanes(found.binding)
+            extra = found.lanes(found.minimal | found.maximal) - binding
             slower = sum(
                 1
                 for n, (old, new) in changes.items()
@@ -577,11 +816,14 @@ class Lab:
                 "version_id": branch.cap.version_id,
                 "time_version_id": branch.time.version_id,
                 "content_digest": branch.cap.content_digest()[:16],
-                "bottlenecks": sorted(lane_index[k] for k in cut if k in lane_index),
-                "bottleneck_local": sum(1 for k in cut if k not in lane_index),
+                "bottlenecks": sorted(lane_index[k] for k in binding if k in lane_index),
+                "bottleneck_local": sum(1 for k in binding if k not in lane_index),
+                "cut_unique": found.unique,
+                "other_cut_lanes": sorted(lane_index[k] for k in extra if k in lane_index),
                 "changed_distances": len(changes),
                 "slower_points": slower,
                 "fragments": comps.component_count,
+                "recovery": now.timeline(e, self.net.registry, self.counters, self.telemetry),
                 "indexes": {
                     "max_flow": _stats(
                         flow.mode,
@@ -600,13 +842,16 @@ class Lab:
             }
         return out
 
-    def _engine(self) -> dict[str, Any]:
+    def _engine(self, planners: list[Stats]) -> dict[str, Any]:
         tel = self.telemetry
 
         def us(values: list[int], q: float = 0.5) -> float:
             return round(_percentile(values, q) / 1000, 1)
 
         timings = tel.timings
+        chain_modes: Counter[str] = Counter()
+        for s in planners:
+            chain_modes.update(s.modes)
         return {
             "snapshots": self.counters.commits,
             "merges": self.counters.merges,
@@ -634,6 +879,14 @@ class Lab:
             "reasons": {k: dict(v.most_common(4)) for k, v in sorted(tel.reasons.items())},
             "reused_cut": tel.reused_cut,
             "changed_labels": tel.changed_labels,
+            "fragments": {"derived": tel.derived, "labelled": tel.labelled},
+            "recovery": {
+                "chain_steps": sum(s.chain_steps for s in planners),
+                "candidate_states": sum(s.evaluated for s in planners),
+                "screened": sum(s.screened for s in planners),
+                "checked": sum(s.checked for s in planners),
+                "modes": dict(chain_modes),
+            },
         }
 
 

@@ -6,8 +6,9 @@ with :func:`merge`, and keep indexes current with ``index.at(descendant)``, whic
 incrementally when the changes allow it and rebuilds otherwise (see ``index.mode`` and
 ``index.stats``): shortest paths (:func:`sssp`), connectivity (:func:`connectivity`), strongly
 connected components (:func:`strong_components`), triangles and clustering (:func:`triangles`),
-core numbers (:func:`core_numbers`) and maximum flows (:func:`max_flow`). With
-``policy="dynamic"`` removals and unfavourable weight changes are repaired incrementally too.
+core numbers (:func:`core_numbers`), maximum flows (:func:`max_flow`) and dominator trees
+(:func:`dominators`). With ``policy="dynamic"`` removals and unfavourable weight changes are
+repaired incrementally too.
 
 Example::
 
@@ -77,6 +78,7 @@ from chronograph._native import (
     Components,
     CoreNumbers,
     Diff,
+    Dominators,
     Graph,
     LocalIndex,
     MaxFlow,
@@ -86,6 +88,7 @@ from chronograph._native import (
     Repository,
     RepositoryServer,
     Snapshot,
+    SpanningForest,
     StrongComponents,
     Transaction,
     Triangles,
@@ -102,6 +105,7 @@ from chronograph._native import (
     diff_by_content,
     diff_since_common_ancestor,
     dominator_tree,
+    dominators,
     local_index,
     max_flow,
     merge,
@@ -110,6 +114,7 @@ from chronograph._native import (
     rebase,
     revert,
     shortest_path,
+    spanning_forest,
     sssp,
     strong_components,
     strongly_connected_components,
@@ -132,6 +137,7 @@ __all__ = [
     "ConvergenceError",
     "CoreNumbers",
     "Diff",
+    "Dominators",
     "DuplicateAttributeError",
     "DuplicateEdgeError",
     "DuplicateNodeError",
@@ -175,6 +181,7 @@ __all__ = [
     "Snapshot",
     "SnapshotFormatError",
     "SourceMissingError",
+    "SpanningForest",
     "StrongComponents",
     "Transaction",
     "Triangles",
@@ -192,6 +199,7 @@ __all__ = [
     "diff_by_content",
     "diff_since_common_ancestor",
     "dominator_tree",
+    "dominators",
     "from_edges",
     "from_networkx",
     "generators",
@@ -208,6 +216,7 @@ __all__ = [
     "revert",
     "save",
     "shortest_path",
+    "spanning_forest",
     "sssp",
     "strong_components",
     "strongly_connected_components",

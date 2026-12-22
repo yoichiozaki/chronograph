@@ -66,12 +66,14 @@ mod codec;
 mod connectivity;
 mod cores;
 mod diff;
+mod dominators;
 mod error;
 mod extension;
 mod flow;
 mod graph;
 pub mod incremental;
 mod merge;
+mod msf;
 pub mod multi;
 mod pvec;
 pub mod query;
@@ -97,6 +99,7 @@ pub use diff::{
     EdgeAttrDiff, GraphDiff, NodeAttrDiff, common_ancestor, diff, diff_by_content,
     diff_since_common_ancestor,
 };
+pub use dominators::{DominatorStats, Dominators, dominators};
 pub use error::{AttrTarget, Error, ErrorKind, Result};
 pub use extension::{
     AttrChange, CommitChanges, DeltaPath, EdgeChange, IncrementalAlgorithm, Index, NodeChange,
@@ -106,6 +109,7 @@ pub use flow::{FlowStats, MaxFlow, max_flow};
 pub use graph::{AttributedEdge, Graph, SharingReport, Snapshot, StorageFootprint, StorageStats};
 pub use incremental::{LocalIndex, LocalStats, PageRankIndex, PageRankStats};
 pub use merge::{Conflict, merge, merge_at};
+pub use msf::{SpanningForest, SpanningForestStats, spanning_forest};
 pub use multi::{ParallelEdge, ParallelState};
 pub use query::{QueryResult, query};
 pub use remote::{RemoteRepository, RepositoryServer};

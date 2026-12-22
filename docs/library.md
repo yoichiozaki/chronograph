@@ -65,8 +65,9 @@ assert width >= alg.clique_number(club) - 1
   undefined. Exact exponential algorithms refuse inputs beyond their documented size limit with
   `InvalidValueError` instead of running for hours.
 - **Versions.** Every function computes on one snapshot. To follow versions, use the incremental
-  indexes: `sssp`, `connectivity`, `strong_components`, `triangles`, `core_numbers`, `max_flow`
-  and, for any node-local measure, `local_index`, whose values always equal a fresh computation.
+  indexes: `sssp`, `connectivity`, `strong_components`, `triangles`, `core_numbers`, `max_flow`,
+  `spanning_forest` (the forest of `minimum_spanning_forest`), `dominators` and, for any node-local
+  measure, `local_index`, whose values always equal a fresh computation.
   `pagerank_index` follows the scores of the batch `chronograph.pagerank` (uniform teleport,
   dangling nodes spread evenly, weights ignored) approximately: by residual push, within an L1
   distance of `tolerance` from the exact scores, reported as `error_bound`
@@ -255,7 +256,7 @@ assert morning.edge_attr("HND", "ITM", "time") == [480]
 | `lowest_common_ancestor`, `all_pairs_lowest_common_ancestor` | Ancestor sets; a batch keeps an endpoint's set until its last use, at most `max(2, 2^24 / n)` sets at once (least recently used out) | `O(n + m)` per pair, `O(n + 2^24)` extra memory |
 | `is_d_separator`, `is_minimal_d_separator`, `find_minimal_d_separator` | Moralized ancestral graph | `O(n + m)` |
 | `markov_blanket` | Parents, children and the children's other parents | `O(Σ d(child))` |
-| `dominator_tree` | Lengauer–Tarjan with path compression, iterative (versioned API) | `O(m log n)` |
+| `dominator_tree` | Lengauer–Tarjan with path compression, iterative (versioned API; the index `dominators` keeps it current across versions) | `O(m log n)` |
 
 ## Cycles, paths and tours
 
@@ -276,7 +277,7 @@ assert morning.edge_attr("HND", "ITM", "time") == [480]
 
 | Function | Method | Cost |
 |---|---|---|
-| `minimum_spanning_forest`, `maximum_spanning_forest` | Kruskal (unique by ID tie-breaking) | `O(m log m)` |
+| `minimum_spanning_forest`, `maximum_spanning_forest` | Kruskal (unique by ID tie-breaking); the incremental index `spanning_forest` keeps the minimum one current across versions ([semantics](semantics.md#analytics-indexes)) | `O(m log m)` |
 | `is_tree`, `is_forest`, `is_arborescence`, `is_branching` | Counts and reachability | `O(n + m)` |
 | `number_of_spanning_trees` | Matrix-tree theorem: exactly 0 without a spanning tree (arborescence), else the exact Bareiss determinant in 128-bit integers, weighted or not, with a float estimate when that overflows (`LimitExceededError` beyond the float range) | `O(n^3)` |
 | `minimum_spanning_arborescence`, `maximum_spanning_arborescence`, `maximum_branching` | Chu–Liu/Edmonds (iterative contraction) | `O(n m)` |

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Resilience Lab — disaster resilience and investment planning on Chronograph</title>
-  <meta name="description" content="Monte Carlo disaster-resilience assessment and investment planning for a synthetic national supply network, computed with Chronograph's persistent versioned graphs and incremental indexes.">
+  <meta name="description" content="Monte Carlo disaster-resilience assessment and investment planning for a synthetic national supply network, with recovery over time, illustrative annual rates and an exact portfolio search, computed with Chronograph's persistent versioned graphs and incremental indexes.">
   <link rel="stylesheet" href="../../assets/style.css">
   <link rel="stylesheet" href="app.css">
 </head>
@@ -18,17 +18,19 @@
     <div>
       <h1>Resilience Lab</h1>
       <p class="lede">A national supply network meets thousands of simulated earthquakes, typhoons,
-        snowstorms and floods. Every event is a <em>branch</em> of the network, every investment
-        plan a <em>merge</em>, and every figure below was computed by
-        <a href="../../index.html">Chronograph</a>'s incremental indexes when this site was built.</p>
+        snowstorms and floods. Every event is a <em>branch</em> of the network, every repair a branch
+        of the day before, every investment plan a <em>merge</em>, and every figure below was computed
+        by <a href="../../index.html">Chronograph</a>'s incremental indexes when this site was built.</p>
       <p class="disclaimer">Synthetic data: the geography is Japan's, but capacities, demand,
-        hazard frequencies and costs are invented to demonstrate the method.</p>
+        hazard frequencies, annual rates, repair times and costs are invented to demonstrate the
+        method.</p>
     </div>
     <dl class="kpis" id="kpis"></dl>
   </section>
 
   <nav class="tabs" role="tablist" id="tabs">
     <button role="tab" data-tab="risk" aria-selected="true">Risk</button>
+    <button role="tab" data-tab="annual" aria-selected="false">Annual</button>
     <button role="tab" data-tab="events" aria-selected="false">Events</button>
     <button role="tab" data-tab="history" aria-selected="false">History</button>
     <button role="tab" data-tab="plan" aria-selected="false">Plan</button>

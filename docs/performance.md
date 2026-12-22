@@ -49,7 +49,11 @@ independent oracle (0 mismatches).
    (1.36×, 72% of the distances change), `components` (2.0×) and `hub` (4.9×). The losses are
    equally real: when one edit improves almost every distance (`chain` global and decrease, `grid`
    global; a median of 97–100% of the distances change) the update is 1.1–1.2× slower than a fresh
-   build (B/C = 0.81–0.91, up from 0.43–0.63 in 0.1 thanks to the dense working array). Deletions
+   build (B/C = 0.81–0.91, up from 0.43–0.63 in 0.1 thanks to the dense working array). These runs
+   predate [decision 59](decisions.md) (issue #5): such an update now switches to the dense array
+   after a bounded number of label writes and finishes in the fresh build's own loop, doing the
+   same counted work as before (the same relaxations, heap operations and changed labels) at the
+   build's cost per operation; the standard runs have not been repeated since. Deletions
    and weight increases are rebuilds under the default policy: the `delete` cohorts of shortest
    paths and connectivity measure B/C = 0.99–1.04, no gain and no measurable penalty.
 3. **Dynamic policy.** With `policy="dynamic"` deletions are repaired incrementally: the `delete`
@@ -114,7 +118,9 @@ independent oracle (0 mismatches).
    than a fresh build, all measured: strong components when insertions close cycles through much
    of the graph (0.66–0.77×) or a deletion cuts a ring (0.64×), and flow insertions that connect a
    source and sink that were disconnected (0.89×). See
-   [Analytics indexes (0.3)](#analytics-indexes-03).
+   [Analytics indexes (0.3)](#analytics-indexes-03). Those four cells were addressed afterwards
+   (issue #8); deterministic work counters of the change are in that section, and the timed runs
+   have not been repeated yet.
 9. **Algorithm library (0.3).** On 22 functions with NetworkX 3.7 counterparts (graphs of 200 to
    20,000 nodes and up to 80,000 edges), `chronograph.algorithms` returned the same results
    (equal, within `1e-9`, or equally valid) 3.1–152× faster; the smallest gaps are maximal cliques
@@ -1380,8 +1386,8 @@ Reading the table:
   rebuild). Three cells lose, each with a recorded reason: on `chain` and `components` random back
   arcs close cycles through much of the graph, the ordered searches exceed their budget and every
   scenario rebuilds (0.66× and 0.77×); on `ring` a deleted ring arc forces a bypass search around
-  the whole ring (0.64×). These are the cases that certificate-based decremental SCC maintenance
-  would address ([research](research.md)).
+  the whole ring (0.64×). These cases were addressed after the run, with certificates among other
+  changes ([below](#changes-after-these-runs-issue-8)).
 
 Rebuild reasons over the 500 measured scenarios of each cell (node names elided):
 
@@ -1389,6 +1395,103 @@ Rebuild reasons over the 500 measured scenarios of each cell (node names elided)
 - strong components / components / insert: 500× ordered searches for inserted arcs exceeded their budget (a quarter of the graph)
 - strong components / hub / delete: 60× removals split strongly connected components holding … nodes (more than half of the graph); 10× search for another path from … to … exceeded its budget
 - strong components / ring / delete: 490× search for another path from … to … exceeded its budget; 10× removals split strongly connected components holding … nodes (more than half of the graph)
+
+### Changes after these runs (issue #8)
+
+The table and the rebuild reasons above describe the code these runs measured. The four slower
+cells were addressed afterwards ([decision 60](decisions.md)):
+
+- **Strong components, deletions.** Every multi-node component keeps a certificate, an out-tree
+  and an in-tree taken from the Tarjan run that found it, and a removed tree arc is replaced in
+  `O(degree)` by an arc to or from a node closer to the root; the bypass search runs only when no
+  such arc exists. On `ring` a removed ring arc is replaced by the chords next to it instead of a
+  search around the ring.
+- **Strong components, insertions.** Multi-node components keep boundary lists, so the ordered
+  searches cross the ten 5,000-node components of `components` through their few members with
+  arcs to other components. On `chain` every update closes cycles through most of the chain and
+  has to rewrite most union-find entries, which no incremental method makes cheaper than a
+  rebuild; arcs across a quarter of the topological order are now processed first with a budget
+  of a sixty-fourth of the graph, so such an update rebuilds after little work instead of after a
+  quarter of the graph. An arc against the order out of a component that no arc enters (a new
+  node, for example) or into one that no arc leaves moves that end next to the other one without
+  a search, so the smaller budget does not turn such arcs into rebuilds.
+- **Maximum flow.** On `components` the flow is 0, so nothing can be reused once the source
+  reaches the sink. The search from the new arcs now gets an eighth of a level search over the old
+  source side, and the update then solves from zero and reports a rebuild with that reason
+  (before, the same solve was reported as incremental).
+
+Deterministic counters of the same graphs and plans, before (repetition 1 of the runs above) and
+after (run `issue8-counters-gen-v1`, `scripts/bench_indexes.py --profile standard --indexes
+scc,flow --reps 1 --warmup 0 --generator gen-v1`, every result verified against the fresh build).
+*Work C/B* is the number of adjacency entries an update examined, an abandoned attempt included,
+over those the fresh build examined, summed over the cohort's 100 scenarios. It does not depend on
+the machine's load; the times of that run are not reported because other builds ran on the host.
+The fresh builds examine exactly the same entries as before (they also record the certificates
+and boundary lists, a cost only a timed run can show). Strong-component and flow cells not listed
+did not change.
+
+| index | workload | cohort | incremental before | incremental after | work C/B before | work C/B after |
+|---|---|---|---:|---:|---:|---:|
+| strong components | ring | delete | 0% | 80% | 1.2867 | 0.2350 |
+| strong components | components | insert | 0% | 100% | 1.2917 | 0.0027 |
+| strong components | chain | insert | 0% | 0% | 1.2931 | 1.0183 |
+| max flow | components | insert | 100% | 6% | 1.0900 | 1.0022 |
+| strong components | hub | delete | 86% | 88% | 0.3534 | 0.1286 |
+| strong components | components | delete | 100% | 100% | 0.0407 | 0.0269 |
+| strong components | grid | delete | 100% | 100% | 0.0019 | 0.0001 |
+
+The remaining rebuilds: on `chain` every update rebuilds, now after 1.8% of a fresh build's work
+instead of 29%, and zero-flow insertions on `components` solve from zero after 0.2% more work than
+a fresh solve; neither can be faster than a fresh build. On `ring`, 8 updates remove arcs that
+split nodes off the 50,000-node component (more than half of the graph) and 12 remove a tree arc
+at the start or the end of the depth-first order, where every replacement wraps around the ring,
+so the bypass search exceeds its budget. On `hub`, 12 updates split spokes off the giant
+component. Detaching single nodes from a certified component is deferred
+([research](research.md#evaluated-and-deferred)). The timed runs of the table above are to be
+repeated with the commands under [Reproduce](#reproduce).
+
+### Minimum spanning forest cohort
+
+`chronograph-bench indexes --index msf` (and `scripts/bench_indexes.py`, whose default index list
+now includes `msf`) measures `SpanningForest` with the same method, workloads, `insert` and
+`delete` cohorts, seed and verification as the other analytics indexes, on the undirected
+version of each workload: every incremental forest is compared with a fresh build (total weight
+and every edge) outside the timed blocks. Inserted edges get random weights 1–9 and exercise the
+cycle rule; deleted edges are random existing edges, so on the `standard` profile about one in
+six is a forest edge that exercises the cut rule (the others change nothing). Besides
+`c_scanned_edges` (entries read by the cut rule), each record of this index carries
+`c_tree_steps`, the parent links its path searches and re-rootings read or rewrote: the
+deterministic work behind each timing, which the work ratio (C/B) of `scripts/bench_indexes.py`
+adds to the entries, as the index's budget does. No published run includes this cohort yet. The `chain`
+workload is the expected adverse case: its forest is the chain itself, so a random insertion walks
+a third of the graph on average and a deleted chain edge leaves two long halves, and most deletion
+scenarios exhaust the budget and rebuild with that reason.
+
+### Dominator trees: method and cohorts (no published run yet)
+
+`scripts/bench_indexes.py` measures the dominator index (`dom`) like the indexes above — a fresh
+build (B) against `base_index.at(target)` with the dynamic policy (C) on the same branch, every C
+tree compared with B's — on the five directed workloads, rooted at the workload's source vertex,
+and on `cfg`, a control-flow workload that the script runs for `dom` only. `cfg` consists of
+procedures of 128 vertices called by one entry (vertex 0); each procedure is a fall-through chain
+cut into regions of 16 vertices, and the extra arcs that bring the graph to its edge count
+(forward branches, early exits, loop back edges) stay inside one region, so every region head
+dominates the rest of its procedure and each procedure's tree is a chain of region heads with
+small subtrees, as in structured code. The `insert` cohort adds random arcs between random
+vertices and the `delete` cohort removes random existing edges, as for the other indexes; on `cfg`
+a random arc usually joins two procedures, moving the subtree of its head inside its procedure.
+
+The timings of this cohort will be published from a run on a quiet machine. A 10-scenario check of
+the plan (`chronograph-bench indexes --profile standard --index dom --scenarios 10`, seed
+20261220, `gen-v2`) recorded these deterministic counters (adjacency entries examined, median
+over the scenarios): on `ring`, `grid`, `hub` and `chain`, whose dominator trees are shallow, every
+insertion scenario was incremental and examined 0–3 entries, while every deletion scenario rebuilt
+("removals affect dominator subtrees holding more than half of the … reachable nodes", decided
+before any search); on `components` insertions wake whole components and rebuilt over the work
+budget (about 755,000 entries, the abandoned attempt included, against 600,054 for a fresh build),
+and deletions rebuilt under the half-of-the-tree rule; on `cfg` every scenario was incremental,
+examining 12,879 entries per insertion scenario and 36,911 per deletion scenario, against 600,060
+and 599,940 for fresh builds of the same versions.
 
 ## Algorithm library against NetworkX (0.3)
 
@@ -1516,6 +1619,10 @@ python scripts/bench.py --profile standard --run-id my-standard && python script
 # Method C with the dynamic policy (A and B are measured again in the same run):
 python scripts/bench.py --profile standard --families stream --policy dynamic --run-id my-dynamic
 python scripts/bench_report.py build/bench/my-standard --compare build/bench/<earlier-standard-run>
+# Repeat the published 0.2 runs with identical parameters (their plans come from gen-v1):
+python scripts/bench.py --profile standard --generator gen-v1 --run-id my-standard-v1
+python scripts/bench.py --profile standard --generator gen-v1 --families stream --policy dynamic --run-id my-dynamic-v1
+python scripts/bench_report.py build/bench/my-standard-v1 --compare build/bench/standard-20261221
 python scripts/verify.py --profile bench          # smoke + standard with reports
 # Python end to end (installed wheel + networkx==3.7 in the same environment):
 python scripts/bench_python.py --driver --profile smoke --methods B,C,D --reps 5
@@ -1530,6 +1637,11 @@ target/release/chronograph-bench storage --profile standard --workload hub --kin
 python scripts/bench_indexes.py --profile standard
 python scripts/bench_indexes.py --profile standard --indexes flow --run-id my-flow
 python scripts/bench_indexes.py --report build/bench/my-flow   # re-check and re-render summary.md
+python scripts/bench_indexes.py --profile standard --indexes msf --run-id my-msf   # spanning forest only
+# Dominator trees alone (five shared workloads and cfg):
+python scripts/bench_indexes.py --profile standard --indexes dom --run-id my-dominators
+# The graphs and plans of the published 0.3 runs, one repetition (work counters are deterministic):
+python scripts/bench_indexes.py --profile standard --indexes scc,flow --reps 1 --warmup 0 --generator gen-v1 --run-id my-counters
 # Algorithm library vs NetworkX (installed wheel + networkx==3.7 and SciPy in the same environment):
 python scripts/bench_library.py --profile smoke
 python scripts/bench_library.py --profile standard --run-id my-library

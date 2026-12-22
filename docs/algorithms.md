@@ -236,9 +236,11 @@ acyclic, including with zero-cost cycles.
 `scanned_edges`, `L` the `changed_labels`, `Q` the heap size and `h` the label-trie height
 (each changed label path-copies at most `h + 1` trie nodes; `copied_blocks` counts the copies).
 Insertions entirely inside an unreachable region cost `O(c log c)` and scan nothing (asserted on a
-12,000-node graph). The worst case is a change that improves most of the graph: then the update
-does the work of a full Dijkstra **plus** persistence overhead and can be slower than a fresh build
-(see the adverse cases in [performance](performance.md)).
+12,000-node graph). The worst case is a change that improves most of the graph: the update then
+does the work of a full Dijkstra, though only for the vertices that improve. Past a bounded
+number of label writes it continues on a dense array in the fresh build's own loop (see
+[dense working labels](#dense-working-labels)), so its persistence overhead is that bounded
+prefix plus two `O(bound)` conversions.
 
 **Conservative policy.** Removing a node or an edge or raising a weight on any commit of the path
 triggers a full rebuild on the target (mode `rebuild`, with a reason). This is deliberately
@@ -281,13 +283,28 @@ Bellman-Ford and check witnesses and determinism.
 
 ### Dense working labels
 
-Path copying makes each label write cost `O(h)` trie nodes. When an update has touched
-`max(4096, bound / 16)` labels it converts its working labels to a dense array once (`O(bound)`)
-and continues there; at the end the array is converted back with `from_dense_sharing`, which
-**reuses every leaf and branch of the previous trie whose labels did not change** (pointer
-equality is preserved, so `copied_blocks` and `Paths.diff` still see the sharing). Both
-representations produce identical labels (tests force each one); `stats["densified"]` reports the
-switch.
+Path copying makes each label write cost `O(h)` trie nodes, and an update may write a label several
+times before it is final (each strict improvement is a write). After `max(256, bound / 16)` label
+writes, repeated writes included, an update converts its working labels to a dense array once
+(`O(bound)`) and hands the array and its priority queue to the loop of a fresh build
+(`algo::settle`), which pops, skips stale entries and relaxes exactly as the incremental loop does,
+so the labels and witnesses do not depend on when the switch happens. The update stays
+incremental: it starts from the previous labels as upper bounds and settles only the vertices
+that improve or were invalidated. At the end the array is compared with the previous index's labels
+and converted back with `from_dense_sharing`, which **reuses every leaf and branch of the previous
+trie whose labels did not change**, including invalidated labels restored to their old values
+(pointer equality is preserved, so `copied_blocks` and `Paths.diff` still see the sharing); that
+comparison also counts `changed_labels`: the labels that differ, plus the invalidated labels
+restored unchanged (every other written label strictly improved).
+
+Both representations, and switches after any number of writes, produce identical labels and
+counters (tests force each one and compare with Bellman-Ford); `stats["densified"]` reports the
+switch. Invalidations of the dynamic policy count as writes, and an affected region at least as
+large as the threshold converts before it is invalidated. The threshold is a ski-rental choice: a
+path-copied write costs more than a dense one, the conversion costs one pass over `bound` handles
+each way, and counting writes rather than distinct labels bounds what an update spends before it
+converts however often it rewrites a label. Updates below the threshold (local edits and
+mid-sized improvements) never pay for a conversion.
 
 **Distance diff.** `Paths.diff` walks both label tries and skips subtrees shared by pointer, so its
 cost is proportional to the unshared label-trie nodes (32 labels each) plus sorting the output; for
@@ -324,11 +341,47 @@ budget rebuilds with a reason.
 A persistent disjoint-set forest (union by size, no path compression) whose roots store a
 *topological label* and a label *span*: every arc between two components goes from a smaller to a
 larger label, and each component owns the interval `[label, label + span)`. Builds run Tarjan's
-algorithm and space components `2^32` apart.
+algorithm and space components `2^32` apart. Each multi-node component may also keep, in two more
+persistent tries:
+
+- **boundary lists**: its members with an arc to another component, and those with an arc from
+  one, sorted (a superset: members that lost such arcs may stay; a list longer than 4,096 members
+  is dropped, and searches then walk that component node by node);
+- a **certificate**: for every member, a parent in an *out-tree* (an arc `p → v`) and in an
+  *in-tree* (an arc `v → q`) rooted at one member `τ`, with `level_out(p) < level_out(v)` and
+  `level_in(q) < level_in(v)`. Following out-parents from any member strictly lowers the level and
+  can only stop at `τ`, the one member without parents, so the reversed walk is a path from `τ`;
+  following in-parents is a path to `τ`. Hence the component is strongly connected.
+
+Builds get both from the Tarjan run, without extra scans. The out-tree is the depth-first tree
+restricted to the component (every member's tree path from the first member visited, `τ`, stays
+inside the component), with depth-first indices as levels. The in-tree uses the low links: a
+member `v ≠ τ` has `low(v) < index(v)`, found either through an arc `v → w` to a node still on the
+stack with `index(w) = low(v)` (then `in_parent(v) = w`) or through a tree child `c` with
+`low(c) = low(v)` (then `in_parent(v) = c`), and `level_in(v) = (low(v), −index(v))` compared
+lexicographically, with `level_in(τ) = (index(τ), −∞)`. A child has the same low link and a larger
+index, hence a lower level; for `w` either `low(w) < index(w) = low(v)`, or `low(w) = index(w)`,
+which makes `w` the component's first member `τ`, the minimum. Both `w` and `c` belong to `v`'s
+component. The same
+run also flags the arcs between components it meets (an arc to a node whose component is already
+complete, or the tree arc into a component's first member), which gives the boundary lists.
 
 **Insertions** follow the ordered searches of Pearce and Kelly (JEA 2007) and Haeupler et al.
 (TALG 2012). For a new arc `x → y` between components `X` and `Y` with `label(X) < label(Y)` the
-order stays valid: `O(log n)` finds and nothing else. Otherwise the index collects `F`, the
+order stays valid: `O(log n)` finds, plus `x` and `y` entering the boundary lists of `X` and `Y`.
+Otherwise, if no arc enters `X` from another component (`X` is a *source*), no path reaches `X`
+and the arc closes no cycle. Every other arc out of `X` already leads above `label(X)`, so `Y`,
+below `X`, is its lowest successor, and `X` moves into the lower half of `Y`'s interval.
+Symmetrically, if no arc leaves `Y` for another component (a *sink*), `X` is its highest
+predecessor and `Y` moves into the upper half of `X`'s interval. Both halves stay inside the
+interval they split, and every other component keeps its own, so every arc stays ordered. Arcs
+inserted by the same update and not processed yet are ignored here (and ordered when their turn
+comes). The check reads the arcs of `X`'s (or `Y`'s) listed members, or of the single node, until
+it meets another component: usually one entry, at most the arcs a search would read first. A new
+node, for example, gets the highest label and moves below the target of its first arc instead of
+searching from it.
+When neither end qualifies, a needed list is missing or the interval to split holds one label,
+the index collects `F`, the
 components reachable from `y` through labels at most `label(X)`, and `B`, the components reaching
 `x` through labels at least `label(Y)`. Every component on a path `Y ⇝ X` lies in that label range,
 so the arc closes a cycle exactly when `X ∈ F`, and the components that merge are `F ∩ B`. The
@@ -336,18 +389,40 @@ label/span pairs of `F ∪ B` are pooled, sorted and handed out in the order `B 
 component, then `F \ M`, each side keeping its relative order. Members of `B` never move up
 (the `i`-th smallest member of `B \ M` receives the `i`-th smallest pooled label, which is at most
 its own) and members of `F` never move down, so every arc to or from the rest of the graph stays
-correctly ordered, and arcs inside `F ∪ B` go from `B` to `F` or into the merged component. Cost: the nodes and arcs
-of `F ∪ B`. The searches of one update share a budget of `max(1024, (bound + m) / 4)` adjacency
-entries; a search step costs a few times a step of Tarjan's algorithm, so past that point a rebuild
-is cheaper, and the index rebuilds with a reason.
+correctly ordered, and arcs inside `F ∪ B` go from `B` to `F` or into the merged component. The
+searches enter a component with a boundary list once and leave it only through its listed
+members' arcs, which is exact because every arc leaving the component starts at a listed member.
+Cost: the arcs of the listed members of `F ∪ B`'s multi-node components and every arc of its single
+nodes. A merged component's lists are its parts' lists (a single node stands for itself) filtered
+to the members that still have an arc leaving it; it has no certificate. The searches of one
+update share a budget of `max(1024, (bound + m) / 4)` adjacency entries; a search step costs a few
+times a step of Tarjan's algorithm, so past that point a rebuild is cheaper, and the index rebuilds
+with a reason. An arc whose label interval covers at least a quarter of `[0, next label)` may close
+a cycle through a quarter of the graph; an update whose cycles run through most of the graph must
+rewrite most union-find entries, which costs about as much as a rebuild whatever the method. Such
+arcs are therefore processed first (widest first), each with searches limited to
+`max(1024, (bound + m) / 64)` entries: an update of that kind rebuilds after a sixty-fourth of the
+graph instead of a quarter, while a wide arc whose searches stay small (for example between two
+short chains far apart in the order) is still processed incrementally.
 
 **Removals** (dynamic policy). An arc between two components never changes the partition and keeps
-the order valid. For an arc `x → y` removed inside component `C`, a bidirectional BFS restricted to
-`C` (the searches of one update share a second budget of `max(1024, (bound + m) / 4)` entries)
-looks for another path `x ⇝ y`; if every removed arc of `C` has one, `C` is still strongly
-connected, because any path through a removed arc can be rerouted.
+the order valid. For an arc `x → y` removed inside a component `C` with a certificate: if the arc is
+in neither tree, nothing changes. If it is `y`'s out-tree arc, `y` takes another predecessor `w`
+in `C` (an arc that is neither removed nor a pending insertion) with `level_out(w) < level_out(y)`;
+if it is `x`'s in-tree arc, `x` takes a successor with a lower in-level. Levels never change, so
+every member keeps a valid parent and the certificate proves `C` strongly connected again; each
+repair reads one adjacency list, `O(deg)`. When no such neighbor exists, or `C` has no
+certificate, a bidirectional BFS restricted to `C` looks for another path `x ⇝ y`. Repairs and
+searches of one update share a second budget of `max(1024, (bound + m) / 4)` entries. If every
+removed arc of `C` is covered, `C` is still strongly connected: without a certificate because any
+path through a removed arc can be rerouted; with one by induction over the levels — a member whose
+out-tree arc was bypassed is reached from its old parent, whose level is lower and which is
+therefore reached from `τ`, and symmetrically for the in-tree. A certificate that needed a bypass is
+dropped (its tree now has a gap), as are certificates of merged components.
 Otherwise (and when a member node is removed) Tarjan's algorithm runs on `C`'s surviving members
-only; the pieces, in topological order, receive consecutive sub-intervals of `C`'s interval, so
+only, which yields the pieces' certificates and boundary lists as in a build (the arcs into `C`
+from outside come from `C`'s entry list); the pieces, in topological order, receive consecutive
+sub-intervals of `C`'s interval, so
 arcs between pieces and to the rest of the graph stay ordered. Recomputing components that hold
 more than half of the target's live nodes, or an interval too small to split, rebuilds with a
 reason.
@@ -437,7 +512,12 @@ blocking flows by iterative DFS with current-arc pointers).
   trie paths to the new members (`O(g log n)` for `g` new nodes) and shares every other block with
   the previous index; this is the reuse of the previous solution's search trees that Kohli and
   Torr use for dynamic graph cuts. If the search reaches the sink, Dinic continues from the previous
-  flow.
+  flow. A flow of value 0 has nothing to continue from — once the sink is reachable the update *is*
+  a solve from zero, and the search only delayed it — so the search then gets at most
+  `max(4096, ⌊|S| · m / (2n)⌋)` entries, an eighth of what a level search over `S` reads (about
+  `4m / n` entries per node: both lists of each node, read and tested); when it reaches the sink or
+  spends that budget, the update solves from zero and reports a rebuild with that reason. The
+  waste is at most an eighth of the first level search of the solve that follows.
 - **Removals and capacity decreases** rebuild under the conservative policy. Under the dynamic
   policy the flow on every pair whose new capacity is too small is cut back first, all pairs before
   any rerouting, so that the surplus and deficit one node gets from different pairs cancel (cutting
@@ -458,6 +538,151 @@ can cost more than a solve from zero on the same version: the previous flow may 
 paths of many different lengths, one phase each. With `k` disjoint unit-capacity matching chains
 whose old matching is shifted by one position, the warm start needs `k + 1` phases and a fresh
 solve two (`a_warm_start_may_take_more_phases_than_a_fresh_solve` in `tests/max_flow.rs`).
+
+## Minimum spanning forest (incremental)
+
+The index keeps the forest of `minimum_spanning_forest`: Kruskal's forest for the order of edges
+by `(weight, smaller endpoint ID, larger endpoint ID)`. No two edges are equal in that order, so
+the minimum spanning forest `F(G)` is unique, and every update below changes `F` exactly as the
+graph changes; the result always equals a fresh build. Each tree is rooted and every node stores
+its parent and the weight of the edge to it in a persistent trie; builds root each tree at the
+middle of one of its longest paths (three breadth-first searches over the forest after
+Kruskal's `O(m log m)`), which is also the order the index visits trees in: by smallest ID.
+
+An update applies the net changes of the version path (the conservative policy: the insertions and
+non-increasing weights of every commit) as a sequence of single-edge changes, keeping `F` equal to
+the forest of each intermediate graph:
+
+1. Forest edges that got cheaper keep their place (by the cut property, an edge that is the
+   lightest across a cut stays so when it gets lighter, and no other edge's cut changes): their
+   stored weights are rewritten. Non-forest edges that got more expensive or disappear do not
+   change `F` (by the cycle property they stay the heaviest edge of a cycle, or vanish): nothing
+   is written. Non-forest edges that got cheaper are set aside for step 4.
+2. **Cut rule** (dynamic policy). Each forest edge that disappears or gets more expensive is
+   removed from `F`, splitting a tree `T` into `T₁` and `T₂`. Every remaining forest edge is still
+   the lightest edge across its own cut, and the edges between `T₁` and `T₂` are the only ones
+   crossing the new cut, so `F` minus the edge plus the lightest crossing edge, if any, is the
+   forest of the graph after the change; an edge that only got more expensive crosses its own
+   cut and competes with its new weight. Every forest edge of this phase existed in the previous
+   version, so both trees are found by breadth-first searches over the previous version's
+   adjacency (a neighbor `z` of `y` is a tree neighbor when it is `y`'s parent or `y` is its parent),
+   and entries of the other tree are the crossing edges, read with their weights in the
+   intermediate graph (net new weights; edges removed, edges set aside for step 4 and cuts already
+   processed skipped). The two searches advance one adjacency entry at a time in turn and stop when
+   one of them has read its whole tree, so the cost is at most twice the entries of the side with
+   fewer entries, `2 min(vol(T₁), vol(T₂)) + 1`; the side read is then re-rooted at the endpoint of
+   the replacement edge (at most its size in link writes) and hung below the other endpoint.
+3. Nodes that disappear are isolated by then (all their edges were removed) and leave the trie;
+   new nodes enter as roots.
+4. **Cycle rule** (both policies). Each inserted edge, or set-aside cheaper edge, `{u, v}` (in the
+   edge order, so a later one never replaces an earlier one) is compared with the heaviest edge on
+   the tree path between `u` and `v`. If it is lighter it replaces that edge, otherwise `F` stays
+   (the cycle property for the new cycle; every other cycle keeps its heaviest edge). The path is
+   found by climbing parent links from `u` and from `v` in turn, recording the nodes passed: the
+   first node one climb reaches that the other has passed is the lowest common ancestor, because
+   the ancestors above it are reached only after it. A path of `ℓ` edges whose longer half has `h`
+   edges costs at most `2h + 2 ≤ 2ℓ + 2` link reads. The replaced edge cuts off the subtree holding
+   one endpoint; that subtree is re-rooted at the endpoint along the climbed path and hung below
+   the other endpoint. If both climbs end at a root, the edge joins two trees: `d_u + d_v + 2`
+   reads for the depths `d` in the current rooting, and the shallower endpoint's tree is
+   re-rooted along its climb.
+
+Every link read or written costs a trie lookup or a path copy (`O(log_32 n)`), and the
+alternating searches keep their visited nodes in hash sets. Neither rule has a polylogarithmic
+bound: a tree path or the smaller side of a cut can hold most of the graph, as on the `chain`
+workload, whose forest is a path. Dynamic trees (link-cut trees for path maxima, Euler-tour trees
+with the levels of Holm, de Lichtenberg and Thorup for replacement edges) bound both
+polylogarithmically, but their amortized bounds do not survive branching (an expensive operation
+can be repeated from the same old version) and they have no simple persistent design. The work of
+one update (entries read by the cut rule plus links read or written) is budgeted at
+`max(4096, bound + 2m)`, about the cost of a fresh build in the same units; past it the index
+rebuilds with a reason. `src/msf.rs` unit
+tests check the path search, the tie order of the heaviest edge, the replacement search and the
+forest's structure (links are edges with their weights, no cycles, counts and total) after every
+step of random histories; `tests/spanning_forest.rs` compares every version with Kruskal on a
+plain map model and with a cycle-property certificate.
+
+## Dominator trees (incremental)
+
+Each reachable node's entry — immediate dominator, depth in the tree and one jump pointer, 12
+bytes — lives in a persistent vector, so an update path-copies the entries it rewrites and shares
+the rest with the previous index. Jump pointers follow Myers' skew-binary scheme: the jump of a
+child of `p` is `jump(jump(p))` when `p`'s two jumps span equal depths and `p` otherwise, so the
+depth of a jump target depends only on the node's depth, and the ancestor at a given depth, the
+nearest common ancestor and `dominates(a, b)` (whether `a` is the ancestor of `b` at `a`'s depth)
+take `O(log d)` steps. Pre- and postorder intervals would answer dominance in `O(1)`, but a moved
+subtree would shift the intervals of much of the tree; jump pointers change only inside moved
+subtrees, whose depths change anyway. Builds run Lengauer–Tarjan (simple version, iterative).
+
+**Insertions** (both policies) follow the depth-based search (DBS) of Georgiadis, Italiano, Laura
+and Santaroni (arXiv:1604.02711). For an arc `x → y` between reachable nodes let `c = nca(x, y)`.
+Nothing changes if `y = c` or `c` is `y`'s immediate dominator. Otherwise a node `w` is affected
+(its immediate dominator changes) if and only if `depth(w) > depth(c) + 1` and some path from `y`
+to `w` uses only nodes of depth at least `depth(w)` (their Lemma 2.5, refining Alstrup and
+Lauridsen), and the new immediate dominator of every affected node is `c` (Lemma 2.4, after
+Ramalingam and Reps). The search computes, for the nodes deeper than `depth(c) + 1`, the largest
+"minimum depth along a path from `y`": a max-priority queue keyed by depth holds affected nodes,
+starting with `y`; from an affected node at level `ℓ` a depth-first scan follows arcs into nodes
+deeper than `ℓ` (reached with bottleneck `ℓ`, hence not affected, and scanned at once) and queues
+the reached nodes of depth in `(depth(c) + 1, ℓ]` (affected). Each node is visited once, at its
+largest bottleneck. The scanned nodes are exactly the subtrees of the affected nodes (DBS
+invariant 5 for one inclusion; for the other, every descendant of `w` is reachable from `w`
+through descendants, which are deeper), so the same pass rewrites their depths and jump pointers,
+in order of old depth: an affected node moves under `c`, every other scanned node keeps its
+immediate dominator, which comes first. Cost: the `s` scanned nodes and their outgoing arcs
+(`O(log n)` per queue operation), plus `s` rewritten entries. The `kn` term of the paper's
+`O(m min{k, n} + kn)` bound for `k` insertions is this depth maintenance: an arc that bypasses a
+node high in a deep tree moves its whole subtree.
+
+An arc `x → y` from a reachable into an unreachable node makes the set `N` of nodes reachable from
+`y` through unreachable nodes reachable. In the graph "previous version plus `x → y`, minus the
+arcs from `N` into the previously reachable part" every path from the root into `N` enters through
+`x → y`, so `y`'s immediate dominator is `x` and the other nodes of `N` get the dominators of the
+subgraph induced by `N` from `y` (Lengauer–Tarjan on `N` alone, option (b) of Georgiadis et al.);
+hung under `x`, that tree is exact for that graph. The arcs from `N` into the old part are then
+inserted one head at a time: an arc `u → z` with `u ∈ N` acts like `x → z` (`nca(u, z) =
+nca(x, z)`), so one search per head covers every arc into it. Cost: `N` and its arcs three times
+(the search for `N`, Lengauer–Tarjan and the collection of the arcs into the old part), plus one
+search per head.
+
+One update processes its removals first (dynamic policy), then the inserted arcs one at a time in
+ID order. Arcs not processed yet, and arcs from a new part `N` not inserted yet, are invisible to
+every search and to Lengauer–Tarjan, so each step works on a graph for which the current tree is
+exact: the precondition of every lemma above.
+
+**Removals** (dynamic policy) work on the graph `G'` = previous version minus the removals. A
+removed arc `u → v` *hits* `v` when `u` was reachable and `v` does not dominate `u`; a removed
+reachable node is hit itself. Other removed arcs change nothing: an arc out of an unreachable node
+lies on no path from the root, and an arc into a dominator of its tail on no simple one. The index
+takes the subtree of each hit node's immediate dominator in the previous tree, and the outermost
+of nested subtrees. A subtree `T` rooted at `s` is self-contained: (1) every arc from a reachable
+node into `T \ {s}` starts in `T` (if `s` dominates the head of an arc whose tail is reachable, it
+dominates the tail), and (2) every change lies in `T \ {s}`. So every path from the root to a node
+of `T` reaches `s` and then stays in `T`, and the dominators of `v ∈ T` in `G'` are those of `s`
+plus those of `v` in the subgraph of `G'` induced by `T` from `s`: Lengauer–Tarjan on that
+subgraph. Nodes outside every subtree keep their dominators: an old path to one of them that
+crossed a subtree entered at its root `s` and left it from a node `t`, and in `G'` its part inside
+the subtree can be replaced by a path from `s` to `t` inside the subtree — unless `t` became
+unreachable. The arcs leaving the subtree from such a `t` are then removed in effect: their heads
+are hit too, and the subtrees grow (the immediate dominator of such a head dominates `t`, so the
+new subtree holds both ends) until no node that became unreachable has an arc leaving its subtree.
+Subtrees are enumerated in the previous version by a search from `s` through nodes deeper than
+`s`: an arc from a descendant of `s` enters a descendant exactly when its head is deeper than `s`
+(the head's immediate dominator lies on the tail's ancestor chain), and every descendant is
+reachable through descendants. Cost: the subtrees and their arcs (enumeration, Lengauer–Tarjan
+`O(m_T log n_T)`, rewritten entries). Subtrees holding more than half of the previous version's
+reachable nodes rebuild with a reason; a node hit under the root does so at once, without
+enumerating its subtree. The decremental algorithm of the paper recomputes the same subtree with
+SNCA.
+
+Every update stops with a reason once its work — adjacency entries examined plus entries written —
+exceeds `max(4096, ⌊(bound + 2m) / 4⌋)`, checked inside the searches and inside the local
+Lengauer–Tarjan runs; an incremental step costs about three times a step of a fresh build. The
+unit tests in `src/dominators.rs` compare the search's affected nodes with Lemma 2.5 evaluated by
+brute force and with fresh builds, and every entry (depth, jump pointer, the tree itself) with a
+fresh Lengauer–Tarjan run after every step of random histories under both policies, with and
+without the budgets; `tests/dominators.rs` compares random branching histories with the
+definition (deleting a candidate dominator and retesting reachability) and with `dominator_tree`.
 
 ## Determinism
 
