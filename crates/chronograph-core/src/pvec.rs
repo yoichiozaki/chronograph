@@ -1,12 +1,14 @@
-//! Persistent vector (radix trie, fanout 32) with path copying.
+//! Persistent vector (radix trie) with path copying.
 //!
-//! Indices are dense `usize` positions (node handles). Every update copies only the nodes on
-//! the path from the root to the touched leaf (`O(log_32 n)` nodes, each at most 32 entries);
-//! all other subtrees stay shared with every version that still references them. Updates on a
-//! uniquely owned path mutate in place (`Arc::make_mut`), so a workspace applying many edits
-//! before a commit pays for copies only once per touched path. A leaf whose last occupied slot
-//! is vacated is dropped together with the branches it leaves empty, so the trie only holds
-//! regions with occupied slots (plus the root).
+//! Indices are dense `usize` positions (node handles). Branches have 32 children; leaves hold
+//! `L` slots, a power of two from 2 to 32 chosen per use (32 unless stated): small leaves make a
+//! path copy cheaper, large ones make the trie shallower and its leaves fewer. Every update
+//! copies only the nodes on the path from the root to the touched leaf (`O(log_32 n)` branches of
+//! 32 pointers and one leaf); all other subtrees stay shared with every version that still
+//! references them. Updates on a uniquely owned path mutate in place (`Arc::make_mut`), so a
+//! workspace applying many edits before a commit pays for copies only once per touched path. A
+//! leaf whose last occupied slot is vacated is dropped together with the branches it leaves
+//! empty, so the trie only holds regions with occupied slots (plus the root).
 
 use std::sync::Arc;
 
@@ -32,17 +34,17 @@ impl<T: Clone> Slot for Option<T> {
 }
 
 #[derive(Clone)]
-struct Leaf<S> {
-    slots: [S; FANOUT],
+struct Leaf<S, const L: usize> {
+    slots: [S; L],
 }
 
 #[derive(Clone)]
-enum Branch<S> {
-    Inner([Option<Arc<Branch<S>>>; FANOUT]),
-    Leaves([Option<Arc<Leaf<S>>>; FANOUT]),
+enum Branch<S, const L: usize> {
+    Inner([Option<Arc<Branch<S, L>>>; FANOUT]),
+    Leaves([Option<Arc<Leaf<S, L>>>; FANOUT]),
 }
 
-impl<S: Slot> Leaf<S> {
+impl<S: Slot, const L: usize> Leaf<S, L> {
     fn empty() -> Self {
         Leaf {
             slots: std::array::from_fn(|_| S::vacant()),
@@ -50,7 +52,7 @@ impl<S: Slot> Leaf<S> {
     }
 }
 
-impl<S> Branch<S> {
+impl<S, const L: usize> Branch<S, L> {
     /// Empty branch for a node at `level` (level 1 holds leaves).
     fn empty(level: u32) -> Self {
         if level == 1 {
@@ -58,6 +60,37 @@ impl<S> Branch<S> {
         } else {
             Branch::Inner(std::array::from_fn(|_| None))
         }
+    }
+}
+
+/// Index arithmetic of a trie whose leaves hold `L` slots.
+struct Geometry<const L: usize>;
+
+impl<const L: usize> Geometry<L> {
+    /// Index bits a leaf resolves; using it rejects leaf widths that are not a power of two
+    /// from 2 to `FANOUT` at compile time.
+    const LEAF_BITS: u32 = {
+        assert!(L.is_power_of_two() && L >= 2 && L <= FANOUT);
+        L.trailing_zeros()
+    };
+
+    /// Shift of the child index in a branch at `level` (level 1 holds leaves): the number of
+    /// index bits each child covers.
+    #[inline]
+    const fn shift(level: u32) -> u32 {
+        Self::LEAF_BITS + BITS * (level - 1)
+    }
+
+    /// Child of a branch at `level` that covers index `i`.
+    #[inline]
+    const fn child(i: usize, level: u32) -> usize {
+        (i >> Self::shift(level)) & MASK
+    }
+
+    /// Slot of index `i` inside its leaf.
+    #[inline]
+    const fn slot(i: usize) -> usize {
+        i & (L - 1)
     }
 }
 
@@ -70,23 +103,24 @@ pub(crate) struct CopyStats {
     pub created: u64,
 }
 
-/// Persistent sparse vector. Cloning is `O(1)` and shares the whole trie.
+/// Persistent sparse vector with leaves of `L` slots. Cloning is `O(1)` and shares the whole
+/// trie.
 #[derive(Clone)]
-pub(crate) struct PVec<S> {
-    root: Arc<Branch<S>>,
+pub(crate) struct PVec<S, const L: usize = FANOUT> {
+    root: Arc<Branch<S, L>>,
     /// Level of the root; `1` means the root's children are leaves. Capacity is
-    /// `FANOUT^(height + 1)`.
+    /// `L · FANOUT^height` slots.
     height: u32,
     len: usize,
 }
 
-impl<S: Slot> Default for PVec<S> {
+impl<S: Slot, const L: usize> Default for PVec<S, L> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<S: Slot> PVec<S> {
+impl<S: Slot, const L: usize> PVec<S, L> {
     pub(crate) fn new() -> Self {
         PVec {
             root: Arc::new(Branch::empty(1)),
@@ -103,7 +137,7 @@ impl<S: Slot> PVec<S> {
 
     #[inline]
     fn capacity_bits(&self) -> u32 {
-        BITS * (self.height + 1)
+        Geometry::<L>::shift(self.height + 1)
     }
 
     #[inline]
@@ -111,17 +145,17 @@ impl<S: Slot> PVec<S> {
         if (i >> self.capacity_bits()) != 0 {
             return None;
         }
-        let mut node: &Branch<S> = &self.root;
+        let mut node: &Branch<S, L> = &self.root;
         let mut level = self.height;
         loop {
-            let k = (i >> (BITS * level)) & MASK;
+            let k = Geometry::<L>::child(i, level);
             match node {
                 Branch::Inner(kids) => {
                     node = kids[k].as_deref()?;
                     level -= 1;
                 }
                 Branch::Leaves(kids) => {
-                    let slot = &kids[k].as_deref()?.slots[i & MASK];
+                    let slot = &kids[k].as_deref()?.slots[Geometry::<L>::slot(i)];
                     return if slot.is_vacant() { None } else { Some(slot) };
                 }
             }
@@ -156,9 +190,9 @@ impl<S: Slot> PVec<S> {
         if Arc::get_mut(&mut self.root).is_none() {
             stats.copied += 1;
         }
-        let mut node: &mut Branch<S> = Arc::make_mut(&mut self.root);
+        let mut node: &mut Branch<S, L> = Arc::make_mut(&mut self.root);
         let (was_vacant, now_vacant, out) = loop {
-            let k = (i >> (BITS * level)) & MASK;
+            let k = Geometry::<L>::child(i, level);
             match node {
                 Branch::Inner(kids) => {
                     let child = kids[k].get_or_insert_with(|| {
@@ -179,7 +213,7 @@ impl<S: Slot> PVec<S> {
                     if Arc::get_mut(leaf).is_none() {
                         stats.copied += 1;
                     }
-                    let slot = &mut Arc::make_mut(leaf).slots[i & MASK];
+                    let slot = &mut Arc::make_mut(leaf).slots[Geometry::<L>::slot(i)];
                     let was = slot.is_vacant();
                     let out = f(slot);
                     break (was, slot.is_vacant(), out);
@@ -202,8 +236,8 @@ impl<S: Slot> PVec<S> {
     /// iteration does not visit them. The path to `i` was just made unique by `update`, so
     /// nothing is copied.
     fn prune(&mut self, i: usize) {
-        fn go<S: Slot>(node: &mut Branch<S>, i: usize, level: u32) -> bool {
-            let k = (i >> (BITS * level)) & MASK;
+        fn go<S: Slot, const L: usize>(node: &mut Branch<S, L>, i: usize, level: u32) -> bool {
+            let k = Geometry::<L>::child(i, level);
             match node {
                 Branch::Inner(kids) => {
                     let Some(child) = kids[k].as_mut() else {
@@ -239,8 +273,8 @@ impl<S: Slot> PVec<S> {
     /// Builds a trie from dense slots in `O(n)`.
     pub(crate) fn from_dense(slots: &[S]) -> Self {
         let len = slots.iter().filter(|s| !s.is_vacant()).count();
-        let leaves: Vec<Option<Arc<Leaf<S>>>> = slots
-            .chunks(FANOUT)
+        let leaves: Vec<Option<Arc<Leaf<S, L>>>> = slots
+            .chunks(L)
             .map(|chunk| {
                 if chunk.iter().all(Slot::is_vacant) {
                     None
@@ -253,7 +287,7 @@ impl<S: Slot> PVec<S> {
                 }
             })
             .collect();
-        let mut level: Vec<Option<Arc<Branch<S>>>> = leaves
+        let mut level: Vec<Option<Arc<Branch<S, L>>>> = leaves
             .chunks(FANOUT)
             .map(|chunk| {
                 if chunk.iter().all(Option::is_none) {
@@ -289,7 +323,7 @@ impl<S: Slot> PVec<S> {
     }
 
     /// Iterates non-vacant slots in index order.
-    pub(crate) fn iter(&self) -> Iter<'_, S> {
+    pub(crate) fn iter(&self) -> Iter<'_, S, L> {
         #[cfg(test)]
         crate::graph::work::add(&crate::graph::work::PVEC_ITERATORS, 1);
         Iter {
@@ -362,7 +396,7 @@ impl<S: Slot> PVec<S> {
             if let Some(Branch::Inner(kids)) = a {
                 for (k, kid) in kids.iter().enumerate().skip(1) {
                     if let Some(kid) = kid {
-                        report_all(kid, ah - 1, k << (BITS * ah), &mut |i, s| {
+                        report_all(kid, ah - 1, k << Geometry::<L>::shift(ah), &mut |i, s| {
                             f(i, Some(s), None)
                         });
                     }
@@ -375,7 +409,7 @@ impl<S: Slot> PVec<S> {
             if let Some(Branch::Inner(kids)) = b {
                 for (k, kid) in kids.iter().enumerate().skip(1) {
                     if let Some(kid) = kid {
-                        report_all(kid, bh - 1, k << (BITS * bh), &mut |i, s| {
+                        report_all(kid, bh - 1, k << Geometry::<L>::shift(bh), &mut |i, s| {
                             f(i, None, Some(s))
                         });
                     }
@@ -401,14 +435,14 @@ impl<S: Slot> PVec<S> {
         (total, shared)
     }
 
-    fn leaf_at(&self, i: usize) -> Option<&Leaf<S>> {
+    fn leaf_at(&self, i: usize) -> Option<&Leaf<S, L>> {
         if (i >> self.capacity_bits()) != 0 {
             return None;
         }
-        let mut node: &Branch<S> = &self.root;
+        let mut node: &Branch<S, L> = &self.root;
         let mut level = self.height;
         loop {
-            let k = (i >> (BITS * level)) & MASK;
+            let k = Geometry::<L>::child(i, level);
             match node {
                 Branch::Inner(kids) => {
                     node = kids[k].as_deref()?;
@@ -419,20 +453,26 @@ impl<S: Slot> PVec<S> {
         }
     }
 
-    fn for_each_leaf(&self, f: &mut dyn FnMut(usize, &Leaf<S>)) {
-        fn go<S>(node: &Branch<S>, level: u32, base: usize, f: &mut dyn FnMut(usize, &Leaf<S>)) {
+    fn for_each_leaf(&self, f: &mut dyn FnMut(usize, &Leaf<S, L>)) {
+        fn go<S, const L: usize>(
+            node: &Branch<S, L>,
+            level: u32,
+            base: usize,
+            f: &mut dyn FnMut(usize, &Leaf<S, L>),
+        ) {
+            let span = Geometry::<L>::shift(level);
             match node {
                 Branch::Inner(kids) => {
                     for (k, kid) in kids.iter().enumerate() {
                         if let Some(kid) = kid {
-                            go(kid, level - 1, base + (k << (BITS * level)), f);
+                            go(kid, level - 1, base + (k << span), f);
                         }
                     }
                 }
                 Branch::Leaves(kids) => {
                     for (k, kid) in kids.iter().enumerate() {
                         if let Some(leaf) = kid {
-                            f(base + (k << BITS), leaf);
+                            f(base + (k << span), leaf);
                         }
                     }
                 }
@@ -444,7 +484,7 @@ impl<S: Slot> PVec<S> {
     /// Diagnostic identity of the leaf holding index `i` (address of the shared allocation).
     #[cfg(test)]
     pub(crate) fn leaf_identity(&self, i: usize) -> Option<usize> {
-        self.leaf_at(i).map(|l| l as *const Leaf<S> as usize)
+        self.leaf_at(i).map(|l| l as *const Leaf<S, L> as usize)
     }
 
     /// Whether both vectors are the same trie (root pointer identity).
@@ -455,7 +495,7 @@ impl<S: Slot> PVec<S> {
 
     /// Diagnostic: number of trie nodes (branches + leaves).
     pub(crate) fn node_count(&self) -> u64 {
-        fn go<S>(node: &Branch<S>) -> u64 {
+        fn go<S, const L: usize>(node: &Branch<S, L>) -> u64 {
             match node {
                 Branch::Inner(kids) => 1 + kids.iter().flatten().map(|k| go(k)).sum::<u64>(),
                 Branch::Leaves(kids) => 1 + kids.iter().flatten().count() as u64,
@@ -468,7 +508,11 @@ impl<S: Slot> PVec<S> {
     /// same position in `other`, as `(branches, leaves)`: what `self` holds beyond `other`.
     /// Shared subtrees are skipped whole, so the cost is proportional to the unshared nodes.
     pub(crate) fn unshared_nodes(&self, other: &Self) -> (u64, u64) {
-        fn walk<S>(a: &Branch<S>, b: Option<&Branch<S>>, counts: &mut (u64, u64)) {
+        fn walk<S, const L: usize>(
+            a: &Branch<S, L>,
+            b: Option<&Branch<S, L>>,
+            counts: &mut (u64, u64),
+        ) {
             if b.is_some_and(|b| std::ptr::eq(a, b)) {
                 return;
             }
@@ -503,7 +547,7 @@ impl<S: Slot> PVec<S> {
         // A taller `other` holds `self`'s positions below its first children; levels of a
         // taller `self` above `other`'s root are its own, and so is everything beyond their
         // first child.
-        let mut theirs: Option<&Branch<S>> = Some(&other.root);
+        let mut theirs: Option<&Branch<S, L>> = Some(&other.root);
         let mut their_height = other.height;
         while their_height > self.height {
             theirs = match theirs {
@@ -513,7 +557,7 @@ impl<S: Slot> PVec<S> {
             their_height -= 1;
         }
         let mut counts = (0, 0);
-        let (mut mine, mut height): (&Branch<S>, u32) = (&self.root, self.height);
+        let (mut mine, mut height): (&Branch<S, L>, u32) = (&self.root, self.height);
         while height > their_height {
             counts.0 += 1;
             let Branch::Inner(kids) = mine else {
@@ -533,12 +577,12 @@ impl<S: Slot> PVec<S> {
 
     /// Heap bytes of one branch allocation (see [`arc_bytes`]).
     pub(crate) fn branch_bytes() -> u64 {
-        arc_bytes::<Branch<S>>()
+        arc_bytes::<Branch<S, L>>()
     }
 
     /// Heap bytes of one leaf allocation (see [`arc_bytes`]).
     pub(crate) fn leaf_bytes() -> u64 {
-        arc_bytes::<Leaf<S>>()
+        arc_bytes::<Leaf<S, L>>()
     }
 }
 
@@ -561,22 +605,22 @@ fn arc_layout_bytes(value: std::alloc::Layout) -> u64 {
 
 /// Recursive worker of [`PVec::from_dense_sharing`]: the subtree at `level` covering indices
 /// from `start`, reusing `base` (the node at the same position) when nothing below changed.
-fn build_sharing<S: Slot + PartialEq>(
+fn build_sharing<S: Slot + PartialEq, const L: usize>(
     dense: &[S],
-    base: Option<&Arc<Branch<S>>>,
+    base: Option<&Arc<Branch<S, L>>>,
     level: u32,
     start: usize,
     stats: &mut CopyStats,
-) -> Option<Arc<Branch<S>>> {
+) -> Option<Arc<Branch<S, L>>> {
     if start >= dense.len() {
         // Nothing below is populated; a base subtree here can only hold vacant slots.
         return None;
     }
-    let span = 1usize << (BITS * level);
+    let span = 1usize << Geometry::<L>::shift(level);
     let mut same = true;
     let built = match base.map(|b| &**b) {
         Some(Branch::Inner(kids)) => {
-            let kids: [Option<Arc<Branch<S>>>; FANOUT] = std::array::from_fn(|k| {
+            let kids: [Option<Arc<Branch<S, L>>>; FANOUT] = std::array::from_fn(|k| {
                 let child =
                     build_sharing(dense, kids[k].as_ref(), level - 1, start + k * span, stats);
                 same &= ptr_eq_opt(&child, &kids[k]);
@@ -585,15 +629,15 @@ fn build_sharing<S: Slot + PartialEq>(
             Branch::Inner(kids)
         }
         Some(Branch::Leaves(kids)) => {
-            let kids: [Option<Arc<Leaf<S>>>; FANOUT] = std::array::from_fn(|k| {
-                let child = share_leaf(dense, kids[k].as_ref(), start + k * FANOUT, stats);
+            let kids: [Option<Arc<Leaf<S, L>>>; FANOUT] = std::array::from_fn(|k| {
+                let child = share_leaf(dense, kids[k].as_ref(), start + k * L, stats);
                 same &= ptr_eq_opt(&child, &kids[k]);
                 child
             });
             Branch::Leaves(kids)
         }
         None if level == 1 => Branch::Leaves(std::array::from_fn(|k| {
-            share_leaf(dense, None, start + k * FANOUT, stats)
+            share_leaf(dense, None, start + k * L, stats)
         })),
         None => Branch::Inner(std::array::from_fn(|k| {
             build_sharing(dense, None, level - 1, start + k * span, stats)
@@ -613,18 +657,18 @@ fn build_sharing<S: Slot + PartialEq>(
     Some(Arc::new(built))
 }
 
-fn share_leaf<S: Slot + PartialEq>(
+fn share_leaf<S: Slot + PartialEq, const L: usize>(
     dense: &[S],
-    base: Option<&Arc<Leaf<S>>>,
+    base: Option<&Arc<Leaf<S, L>>>,
     start: usize,
     stats: &mut CopyStats,
-) -> Option<Arc<Leaf<S>>> {
+) -> Option<Arc<Leaf<S, L>>> {
     let chunk = dense
         .get(start..)
-        .map_or(&[][..], |rest| &rest[..rest.len().min(FANOUT)]);
+        .map_or(&[][..], |rest| &rest[..rest.len().min(L)]);
     let slot = |j: usize| chunk.get(j).cloned().unwrap_or_else(S::vacant);
     if let Some(b) = base
-        && (0..FANOUT).all(|j| b.slots[j] == slot(j))
+        && (0..L).all(|j| b.slots[j] == slot(j))
     {
         return Some(b.clone());
     }
@@ -645,12 +689,18 @@ fn ptr_eq_opt<T>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
     }
 }
 
-fn report_all<S: Slot>(node: &Branch<S>, level: u32, base: usize, f: &mut dyn FnMut(usize, &S)) {
+fn report_all<S: Slot, const L: usize>(
+    node: &Branch<S, L>,
+    level: u32,
+    base: usize,
+    f: &mut dyn FnMut(usize, &S),
+) {
+    let span = Geometry::<L>::shift(level);
     match node {
         Branch::Inner(kids) => {
             for (k, kid) in kids.iter().enumerate() {
                 if let Some(kid) = kid {
-                    report_all(kid, level - 1, base + (k << (BITS * level)), f);
+                    report_all(kid, level - 1, base + (k << span), f);
                 }
             }
         }
@@ -659,7 +709,7 @@ fn report_all<S: Slot>(node: &Branch<S>, level: u32, base: usize, f: &mut dyn Fn
                 if let Some(leaf) = kid {
                     for (j, s) in leaf.slots.iter().enumerate() {
                         if !s.is_vacant() {
-                            f(base + (k << BITS) + j, s);
+                            f(base + (k << span) + j, s);
                         }
                     }
                 }
@@ -668,15 +718,16 @@ fn report_all<S: Slot>(node: &Branch<S>, level: u32, base: usize, f: &mut dyn Fn
     }
 }
 
-fn walk_diff<S: Slot, F>(
-    a: Option<&Branch<S>>,
-    b: Option<&Branch<S>>,
+fn walk_diff<S: Slot, F, const L: usize>(
+    a: Option<&Branch<S, L>>,
+    b: Option<&Branch<S, L>>,
     level: u32,
     base: usize,
     f: &mut F,
 ) where
     F: FnMut(usize, Option<&S>, Option<&S>),
 {
+    let span = Geometry::<L>::shift(level);
     match (a, b) {
         (None, None) => {}
         (Some(x), Some(y)) if std::ptr::eq(x, y) => {}
@@ -688,7 +739,7 @@ fn walk_diff<S: Slot, F>(
                     ka[k].as_deref(),
                     kb[k].as_deref(),
                     level - 1,
-                    base + (k << (BITS * level)),
+                    base + (k << span),
                     f,
                 );
             }
@@ -701,8 +752,8 @@ fn walk_diff<S: Slot, F>(
                 {
                     continue;
                 }
-                let leaf_base = base + (k << BITS);
-                for j in 0..FANOUT {
+                let leaf_base = base + (k << span);
+                for j in 0..L {
                     let sa = la.map(|l| &l.slots[j]).filter(|s| !s.is_vacant());
                     let sb = lb.map(|l| &l.slots[j]).filter(|s| !s.is_vacant());
                     if sa.is_some() || sb.is_some() {
@@ -717,18 +768,18 @@ fn walk_diff<S: Slot, F>(
 }
 
 /// Iterator over non-vacant slots in index order.
-pub(crate) struct Iter<'a, S> {
-    stack: Vec<(&'a Branch<S>, usize, usize, u32)>,
-    leaf: Option<(&'a Leaf<S>, usize, usize)>,
+pub(crate) struct Iter<'a, S, const L: usize = FANOUT> {
+    stack: Vec<(&'a Branch<S, L>, usize, usize, u32)>,
+    leaf: Option<(&'a Leaf<S, L>, usize, usize)>,
 }
 
-impl<'a, S: Slot> Iterator for Iter<'a, S> {
+impl<'a, S: Slot, const L: usize> Iterator for Iter<'a, S, L> {
     type Item = (usize, &'a S);
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
             if let Some((leaf, pos, base)) = &mut self.leaf {
-                while *pos < FANOUT {
+                while *pos < L {
                     let p = *pos;
                     *pos += 1;
                     let s = &leaf.slots[p];
@@ -745,16 +796,16 @@ impl<'a, S: Slot> Iterator for Iter<'a, S> {
             }
             let (node, k, base, level) = (top.0, top.1, top.2, top.3);
             top.1 += 1;
+            let child_base = base + (k << Geometry::<L>::shift(level));
             match node {
                 Branch::Inner(kids) => {
                     if let Some(kid) = kids[k].as_deref() {
-                        self.stack
-                            .push((kid, 0, base + (k << (BITS * level)), level - 1));
+                        self.stack.push((kid, 0, child_base, level - 1));
                     }
                 }
                 Branch::Leaves(kids) => {
                     if let Some(leaf) = kids[k].as_deref() {
-                        self.leaf = Some((leaf, 0, base + (k << BITS)));
+                        self.leaf = Some((leaf, 0, child_base));
                     }
                 }
             }
@@ -765,6 +816,9 @@ impl<'a, S: Slot> Iterator for Iter<'a, S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The default leaf width (32 slots).
+    type Pv<T> = PVec<Option<T>>;
 
     #[test]
     fn set_get_grow_and_iterate() {
@@ -788,7 +842,7 @@ mod tests {
     #[test]
     fn clone_shares_and_update_copies_only_path() {
         let dense: Vec<Option<u32>> = (0..100_000u32).map(Some).collect();
-        let base = PVec::from_dense(&dense);
+        let base = Pv::from_dense(&dense);
         assert_eq!(base.len(), 100_000);
         let mut child = base.clone();
         let mut st = CopyStats::default();
@@ -813,7 +867,7 @@ mod tests {
         let dense: Vec<Option<u32>> = (0..5000u32)
             .map(|i| if i % 3 == 0 { None } else { Some(i) })
             .collect();
-        let a = PVec::from_dense(&dense);
+        let a = Pv::from_dense(&dense);
         let mut b = a.clone();
         let mut st = CopyStats::default();
         b.set(10, Some(99), &mut st);
@@ -850,8 +904,8 @@ mod tests {
             let dense: Vec<Option<usize>> = (0..n)
                 .map(|i| if i % 7 == 3 { None } else { Some(i) })
                 .collect();
-            let a = PVec::from_dense(&dense);
-            let mut b = PVec::new();
+            let a = Pv::from_dense(&dense);
+            let mut b = Pv::new();
             let mut st = CopyStats::default();
             for (i, x) in dense.iter().enumerate() {
                 if x.is_some() {
@@ -866,7 +920,7 @@ mod tests {
     #[test]
     fn to_dense_round_trips() {
         let dense: Vec<Option<u32>> = (0..70_000u32).map(|i| (i % 5 != 0).then_some(i)).collect();
-        let v = PVec::from_dense(&dense);
+        let v = Pv::from_dense(&dense);
         assert_eq!(v.to_dense(dense.len()), dense);
         let mut longer = v.to_dense(dense.len() + 100);
         assert!(longer[dense.len()..].iter().all(Option::is_none));
@@ -883,10 +937,10 @@ mod tests {
     #[test]
     fn from_dense_sharing_reuses_every_unchanged_block() {
         let dense: Vec<Option<u32>> = (0..40_000u32).map(Some).collect();
-        let base = PVec::from_dense(&dense);
+        let base = Pv::from_dense(&dense);
         // Unchanged contents: the very same trie, nothing allocated.
         let mut st = CopyStats::default();
-        let same = PVec::from_dense_sharing(&dense, &base, &mut st);
+        let same = Pv::from_dense_sharing(&dense, &base, &mut st);
         assert!(same.ptr_eq(&base));
         assert_eq!(st.copied, 0);
         // Two changes in different leaves: exactly those leaves and their paths are new.
@@ -894,7 +948,7 @@ mod tests {
         edited[7] = Some(1);
         edited[39_000] = None;
         let mut st = CopyStats::default();
-        let v = PVec::from_dense_sharing(&edited, &base, &mut st);
+        let v = Pv::from_dense_sharing(&edited, &base, &mut st);
         assert_eq!(v.to_dense(edited.len()), edited);
         assert_eq!(v.len(), 39_999);
         let (leaves, shared) = v.leaf_sharing(&base);
@@ -920,7 +974,7 @@ mod tests {
     #[test]
     fn vacated_leaves_and_empty_branches_are_dropped() {
         let full: Vec<Option<u32>> = (0..2048u32).map(Some).collect();
-        let base = PVec::from_dense(&full);
+        let base = Pv::from_dense(&full);
         assert_eq!(base.leaf_sharing(&base).0, 64);
         // Vacating one whole leaf drops it; the same contents built densely look alike.
         let mut v = base.clone();
@@ -930,7 +984,7 @@ mod tests {
         }
         let mut dense = full.clone();
         dense[32..64].fill(None);
-        let expected = PVec::from_dense(&dense);
+        let expected = Pv::from_dense(&dense);
         assert_eq!(v.len(), 2016);
         assert!(v.iter().eq(expected.iter()));
         assert_eq!(v.leaf_sharing(&v).0, expected.leaf_sharing(&expected).0);
@@ -950,23 +1004,177 @@ mod tests {
 
     #[test]
     fn from_dense_sharing_grows_and_clears() {
-        let base = PVec::from_dense(&(0..100u32).map(Some).collect::<Vec<_>>());
+        let base = Pv::from_dense(&(0..100u32).map(Some).collect::<Vec<_>>());
         // Longer than the base's capacity: the trie grows, old leaves stay shared.
         let mut dense = base.to_dense(100);
         dense.resize(5_000, None);
         dense[4_999] = Some(9);
         let mut st = CopyStats::default();
-        let grown = PVec::from_dense_sharing(&dense, &base, &mut st);
+        let grown = Pv::from_dense_sharing(&dense, &base, &mut st);
         assert_eq!(grown.to_dense(5_000), dense);
         assert_eq!(grown.leaf_identity(0), base.leaf_identity(0));
         // All vacant: an empty trie.
-        let empty = PVec::from_dense_sharing(&vec![None; 100], &base, &mut CopyStats::default());
+        let empty = Pv::from_dense_sharing(&vec![None; 100], &base, &mut CopyStats::default());
         assert_eq!(empty.len(), 0);
         assert_eq!(empty.iter().count(), 0);
         let none: Vec<Option<u32>> = Vec::new();
+        assert_eq!(Pv::from_dense_sharing(&none, &Pv::new(), &mut st).len(), 0);
+    }
+
+    /// Addresses of every branch and leaf allocation of a trie (an oracle for sharing that does
+    /// not walk positions).
+    fn allocations<S, const L: usize>(v: &PVec<S, L>) -> (Vec<usize>, Vec<usize>) {
+        fn go<S, const L: usize>(node: &Branch<S, L>, out: &mut (Vec<usize>, Vec<usize>)) {
+            out.0.push(node as *const Branch<S, L> as usize);
+            match node {
+                Branch::Inner(kids) => kids.iter().flatten().for_each(|k| go(k, out)),
+                Branch::Leaves(kids) => out.1.extend(
+                    kids.iter()
+                        .flatten()
+                        .map(|l| &**l as *const Leaf<S, L> as usize),
+                ),
+            }
+        }
+        let mut out = (Vec::new(), Vec::new());
+        go(&v.root, &mut out);
+        out
+    }
+
+    /// Random edits of a clone of a dense build, compared after every round with a dense model:
+    /// contents, iteration, dense conversion, diffs, rebuilds that share unchanged blocks, and
+    /// the unshared allocations against the original.
+    fn matches_a_dense_model<const L: usize>() {
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = |n: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((state >> 33) % n as u64) as usize
+        };
+        for (round, n) in [1usize, 7, 40, 300, 2_500, 9_000].into_iter().enumerate() {
+            let mut model: Vec<Option<u32>> =
+                (0..n).map(|i| (next(3) != 0).then_some(i as u32)).collect();
+            let base: PVec<Option<u32>, L> = PVec::from_dense(&model);
+            let original = model.clone();
+            let mut v = base.clone();
+            let mut st = CopyStats::default();
+            // Indices up to twice the dense length grow the trie; a third of the writes vacate.
+            for step in 0..300 {
+                let i = next(2 * n + 2);
+                let value = (next(3) != 0).then_some((round * 1000 + step) as u32);
+                if i >= model.len() {
+                    model.resize(i + 1, None);
+                }
+                assert_eq!(
+                    v.set(i, value, &mut st),
+                    std::mem::replace(&mut model[i], value)
+                );
+            }
+            let present: Vec<(usize, u32)> = model
+                .iter()
+                .enumerate()
+                .filter_map(|(i, x)| x.map(|x| (i, x)))
+                .collect();
+            assert_eq!(v.len(), present.len(), "L = {L}, n = {n}");
+            for (i, x) in model.iter().enumerate() {
+                assert_eq!(v.get(i).copied().flatten(), *x, "L = {L}, index {i}");
+            }
+            assert_eq!(v.get(model.len() + 7), None);
+            let listed: Vec<(usize, u32)> = v.iter().map(|(i, x)| (i, x.unwrap())).collect();
+            assert_eq!(listed, present);
+            let mut visited = Vec::new();
+            v.for_each(|i, x| visited.push((i, x.unwrap())));
+            assert_eq!(visited, present);
+            assert_eq!(v.to_dense(model.len()), model);
+            // The diff against the original lists exactly the changed indices.
+            let mut changed = Vec::new();
+            base.diff_with(&v, |i, x, y| {
+                if x != y {
+                    changed.push((i, x.copied().flatten(), y.copied().flatten()));
+                }
+            });
+            changed.sort_unstable();
+            let expected: Vec<(usize, Option<u32>, Option<u32>)> = (0..model.len())
+                .map(|i| (i, original.get(i).copied().flatten(), model[i]))
+                .filter(|(_, x, y)| x != y)
+                .collect();
+            assert_eq!(changed, expected, "L = {L}, n = {n}");
+            // Dense rebuilds: the same contents and leaves; sharing rebuilds reuse every block
+            // the edits left unchanged, like path copying.
+            let fresh: PVec<Option<u32>, L> = PVec::from_dense(&model);
+            assert!(fresh.iter().eq(v.iter()));
+            assert_eq!(fresh.leaf_sharing(&fresh).0, v.leaf_sharing(&v).0);
+            let shared = PVec::from_dense_sharing(&model, &base, &mut CopyStats::default());
+            assert!(shared.iter().eq(v.iter()));
+            let unchanged_blocks = (0..model.len().div_ceil(L))
+                .filter(|b| {
+                    let range = b * L..((b + 1) * L).min(model.len());
+                    model[range.clone()].iter().any(Option::is_some)
+                        && range
+                            .clone()
+                            .all(|i| original.get(i).copied().flatten() == model[i])
+                })
+                .count() as u64;
+            assert_eq!(
+                shared.leaf_sharing(&base).1,
+                unchanged_blocks,
+                "L = {L}, n = {n}"
+            );
+            // Unshared allocations, by position and by identity.
+            let (branches, leaves) = v.unshared_nodes(&base);
+            let (total, kept) = v.leaf_sharing(&base);
+            assert_eq!(leaves, total - kept);
+            let (mine, theirs) = (allocations(&v), allocations(&base));
+            let fresh_of = |a: &[usize], b: &[usize]| a.iter().filter(|p| !b.contains(p)).count();
+            assert_eq!(
+                branches as usize,
+                fresh_of(&mine.0, &theirs.0),
+                "L = {L}, n = {n}"
+            );
+            assert_eq!(
+                leaves as usize,
+                fresh_of(&mine.1, &theirs.1),
+                "L = {L}, n = {n}"
+            );
+            assert_eq!(v.unshared_nodes(&v), (0, 0));
+            assert_eq!(
+                base.unshared_nodes(&v).1 as usize,
+                fresh_of(&theirs.1, &mine.1)
+            );
+        }
+    }
+
+    #[test]
+    fn every_leaf_width_matches_a_dense_model() {
+        matches_a_dense_model::<2>();
+        matches_a_dense_model::<4>();
+        matches_a_dense_model::<8>();
+        matches_a_dense_model::<16>();
+        matches_a_dense_model::<32>();
+    }
+
+    #[test]
+    fn small_leaves_copy_small_paths() {
+        // 2^15 slots: leaves of 8 slots under branches of 32 (three levels of branches).
+        let dense: Vec<Option<u64>> = (0..32_768u64).map(Some).collect();
+        let base: PVec<Option<u64>, 8> = PVec::from_dense(&dense);
+        assert_eq!(base.height, 3);
+        assert_eq!(base.leaf_sharing(&base).0, 4096);
+        let mut child = base.clone();
+        let mut st = CopyStats::default();
+        child.set(20_000, Some(1), &mut st);
+        assert_eq!((st.copied, st.created), (4, 0));
+        assert_eq!(child.unshared_nodes(&base), (3, 1));
+        assert_eq!(PVec::<Option<u64>, 8>::leaf_bytes(), 16 + 8 * 16);
+        assert_eq!(Pv::<u64>::leaf_bytes(), 16 + 32 * 16);
         assert_eq!(
-            PVec::from_dense_sharing(&none, &PVec::new(), &mut st).len(),
-            0
+            Pv::<u64>::branch_bytes(),
+            PVec::<Option<u64>, 8>::branch_bytes()
         );
+        // Beyond 8 · 32^3 slots the trie needs a fourth level of branches.
+        child.set(262_144, Some(2), &mut st);
+        assert_eq!(child.height, 4);
+        assert_eq!(child.get(262_144), Some(&Some(2)));
+        assert_eq!(child.get(20_000), Some(&Some(1)));
     }
 }

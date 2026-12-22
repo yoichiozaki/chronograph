@@ -173,10 +173,19 @@ pub(crate) fn bucket_find(
 /// attributes)` sorted by handle. Rebuilt on change and shared otherwise, like adjacency buckets.
 pub(crate) type EdgeAttrBucket = Arc<[(Handle, Arc<Attrs>)]>;
 
+/// Node entries per leaf of the node trie. A node entry is 32 bytes, so a leaf of 8 entries
+/// (272 bytes) is about as large as a branch of 32 pointers (280 bytes): an edit copies it
+/// instead of a 1,040-byte leaf of 32 entries, and the trie is at most one level deeper
+/// (decision 63).
+pub(crate) const NODE_LEAF: usize = 8;
+
+/// The node trie: node handle → entry with the node's adjacency buckets.
+pub(crate) type NodeTrie = PVec<Option<NodeEntry>, NODE_LEAF>;
+
 /// Logical graph content of one version.
 #[derive(Clone, Default)]
 pub(crate) struct GraphState {
-    pub(crate) nodes: PVec<Option<NodeEntry>>,
+    pub(crate) nodes: NodeTrie,
     pub(crate) edge_count: usize,
     /// One past the largest handle ever stored (dense algorithm arrays use this length).
     pub(crate) bound: usize,
@@ -2728,7 +2737,7 @@ impl Snapshot {
     /// storage. `O(unshared trie nodes + their slots)`, plus the history between the versions.
     pub fn storage_footprint(&self, other: &Snapshot) -> StorageFootprint {
         use crate::pvec::arc_slice_bytes;
-        type Nodes = PVec<Option<NodeEntry>>;
+        type Nodes = NodeTrie;
         type NodeAttrs = PVec<Option<Arc<Attrs>>>;
         type EdgeAttrs = PVec<Option<EdgeAttrBucket>>;
         let (mine, theirs) = (&self.inner.state, &other.inner.state);

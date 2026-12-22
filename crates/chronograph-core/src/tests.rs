@@ -765,6 +765,7 @@ fn versions_hold_no_more_nodes_than_a_snapshot_stores() {
 
 #[test]
 fn removed_nodes_leave_no_vacant_trie_leaves() {
+    use crate::graph::NODE_LEAF;
     let ids: Vec<String> = (0..1024).map(|i| format!("n{i:04}")).collect();
     let mut g = Graph::directed();
     g.add_nodes(&ids).unwrap();
@@ -772,26 +773,27 @@ fn removed_nodes_leave_no_vacant_trie_leaves() {
         .unwrap();
     let base = g.commit("full");
     let leaves = |s: &Snapshot| s.storage_sharing(s).leaves;
-    assert_eq!(leaves(&base), 32);
+    let full = (1024 / NODE_LEAF) as u64;
+    assert_eq!(leaves(&base), full);
     let mut half = base.branch();
     half.remove_nodes(&ids[..512]).unwrap();
     let half = half.commit("half");
     let mut none = base.branch();
     none.remove_nodes(&ids).unwrap();
     let none = none.commit("none");
-    assert_eq!((leaves(&half), leaves(&none)), (16, 0));
+    assert_eq!((leaves(&half), leaves(&none)), (full / 2, 0));
     assert_eq!(none.state().nodes.node_count(), 1);
     assert_eq!(none.state().node_attrs.node_count(), 1);
     assert_eq!(none.to_bytes(), Graph::directed().commit("none").to_bytes());
     // The original and the partly retained sibling are intact.
     assert_eq!(
         (leaves(&base), base.node_count(), half.node_count()),
-        (32, 1024, 512)
+        (full, 1024, 512)
     );
     assert_eq!(half.node_attr(&ids[600], "k").unwrap(), Some(Value::Int(1)));
     // Rebuilding the full version from the empty one restores its storage.
     let back = none.parent().unwrap();
-    assert_eq!((leaves(&back), back.to_bytes()), (32, base.to_bytes()));
+    assert_eq!((leaves(&back), back.to_bytes()), (full, base.to_bytes()));
 }
 
 #[test]
@@ -841,9 +843,10 @@ fn new_trie_roots_count_as_created_nodes() {
     let added = |base: &Snapshot, next: &Snapshot| {
         next.storage_sharing(next).trie_nodes - base.storage_sharing(base).trie_nodes
     };
-    // One node past a full trie of 1024 (height 1) or 32768 nodes (height 2): a new root, the
-    // branches below it and a leaf.
-    for (n, created) in [(1024usize, 3u64), (32_768, 4)] {
+    // One node past a full node trie of height 1 or 2 (leaves of `NODE_LEAF` entries under
+    // branches of 32): a new root, the branches below it and a leaf.
+    let height_1 = crate::graph::NODE_LEAF * 32;
+    for (n, created) in [(height_1, 3u64), (height_1 * 32, 4)] {
         let mut g = Graph::directed();
         g.add_nodes((0..n).map(|i| i.to_string())).unwrap();
         let base = g.commit("full");
