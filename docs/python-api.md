@@ -590,6 +590,34 @@ assert done.value() == "4" and done.counters.edges_created == 1 and work.weight(
 | `ExecuteResult` | A `QueryResult` (the rows of the statement's `RETURN`, if any) with `.counters`. |
 | `UpdateCounters.nodes_created`, `.nodes_deleted`, `.edges_created`, `.edges_deleted`, `.properties_set`, `.labels_added`, `.labels_removed` | What the statement changed (frozen dataclass; omitted fields default to 0). |
 
+## Standing queries: `standing_query`
+
+`cg.standing_query(snapshot, text, params=None, *, policy="conservative")` evaluates a query once
+and returns a `StandingQuery` that follows versions: `at(target)` evaluates only the matches
+that involve changed elements, and its `result` always equals `cg.query` on the version
+([standing queries](standing-queries.md)):
+
+```python
+s1 = cg.Graph(directed=True)
+s1.add_nodes(["x", "y", "z"])
+s1.add_edges([("x", "y", 1), ("y", "z", 1)])
+first = s1.commit("")
+triangles = cg.standing_query(first, "MATCH (a)-->(b)-->(c)-->(a) RETURN count(*) AS n", policy="dynamic")
+s1.add_edge("z", "x", 1)
+closed = triangles.at(s1.commit(""))
+assert (closed.mode, closed.result.value()) == ("incremental", 3)
+feed = triangles.changes(closed)
+assert (feed.added.rows, feed.removed.rows) == (((3,),), ((0,),))
+```
+
+| Member | Description |
+|---|---|
+| `standing_query(snapshot, text, params=None, *, policy="conservative")` | Evaluate a query as a standing query (errors like `query`). |
+| `StandingQuery.result`, `.columns`, `len(sq)`, `.text`, `.params` | The result (a `QueryResult`, equal to `query` on the version); its columns; its row count; the query. |
+| `StandingQuery.at(target)`, `.with_policy(policy)`, `.mode`, `.policy`, `.stats`, `.version_id`, `.snapshot` | As for the other indexes; `stats` adds `changed_nodes`, `changed_edges`, `seeds`, `delta_rows`, `added_rows`, `removed_rows`, `affected_groups` and `work`. |
+| `StandingQuery.maintained` | Whether `at` maintains the result incrementally (`False` for queries that standing queries evaluate from scratch on every version). |
+| `StandingQuery.changes(other)`, `.timeline(versions)` | The rows added and removed from this version's result to `other`'s (`IndexMismatchError` for another query), and along a sequence of versions: `QueryChanges` (frozen dataclass) with `version_id`, `added` and `removed` (`QueryResult`s). |
+
 ## Rules: `datalog`
 
 `cg.datalog(snapshot, program, *, policy="conservative", max_facts=10_000_000, max_work=1_000_000_000)`

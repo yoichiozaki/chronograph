@@ -176,6 +176,9 @@ digest, as the content is the same.
 | `index_read` | `index`, `node` (optional); `relation`, `fact` (optional) for `datalog` | distances and tree, or one `{distance, path}`; components or one `component_size`; PageRank `{scores, error_bound}`; Datalog `{facts}` or `{contains}` |
 | `explain` | `index` (a `datalog` index), `relation`, `fact` | the steps of a derivation, or `null` |
 | `datalog` | `snapshot`, `program`, `max_facts`, `max_work` | `{relations: {name: [facts]}}` |
+| `index` with `kind` `"standing_query"` | `snapshot`, `query`, `params` ({}), `policy` ("conservative") ([standing queries](standing-queries.md#rust-and-webassembly)) | index summary with `maintained`, `columns` and `rows` (the row count); `index_at` moves it, `index_read` returns `{columns, rows}` like `query` |
+| `standing_changes` | `index`, `other`: two `standing_query` indexes of one query in one lineage | `{version, added, removed}`: the rows added and removed from `index`'s result to `other`'s |
+| `standing_timeline` | `index` (a `standing_query` index), `snapshots`: handles of versions, each the same as or a descendant of the one before | `[{version, added, removed}, ...]`, one feed per version |
 | `release` | `snapshots` ([]), `indexes` ([]) | `{released}` |
 | `handles` | | `{snapshots, indexes}` |
 

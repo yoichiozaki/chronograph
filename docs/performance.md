@@ -2629,6 +2629,65 @@ variables, 2,929 rows), solved by `linear_program`, took 131 ms, and both gave 6
 day. `tests/python/test_resilience_lab.py` (33 tests, three runs of the small parameters with 40
 events each) took 38 s.
 
+## Standing queries (0.5)
+
+[Standing queries](standing-queries.md) against fresh queries, measured by the `standing_queries`
+example. The graph: 20,000 nodes and 100,000 random arcs with weights 1–9 (half of them to a node
+at most 8 positions away in either direction, so that short cycles are common), and a `label` of
+`A` or `B` on a fifth of the nodes each, from a fixed SplitMix64 seed. For batches of 1, 10 and
+100 random edits (45% arc insertions, 45% arc deletions, 10% label changes), each applied to 5
+sibling branches of the base version, the example times `StandingQuery::at` from the base's
+standing query with the dynamic policy (the conservative policy rebuilds on the deleted arcs),
+`changes` from the base to the result, and a fresh `query` on the target twice: *cold* is the
+first query on the new version, which builds the version's dense adjacency as every first query
+on a version does, and *warm* the second. Outside the timed sections it checks that the standing
+query's result equals the fresh result. Medians over the 5 scenarios; the ratios are the fresh
+time divided by the update time; *seeds* and *delta* (matches lost plus matches gained) come from
+the update's stats, *changed* is the number of rows in the change feed (added plus removed), and
+*work* is the update's work units. Every update stayed incremental. Windows 11, Intel Core
+i7-12700K, Rust 1.100.1 (`x86_64-pc-windows-gnu`), release build, 2026-12-22; other builds were
+running on the machine, so the times are indicative. The raw output is under the ignored
+`build/bench-standing/`.
+
+| Query | Rows | Fresh query | Standing build | Build work |
+|---|---:|---:|---:|---:|
+| triangles: `MATCH (a)-->(b)-->(c)-->(a) RETURN a, b, c` | 11,118 | 204.9 ms | 254.2 ms | 6,262,436 |
+| two-hop paths per node: `MATCH (a)-->(b)-->(c) WHERE a <> c RETURN a, count(*) AS paths` | 19,908 | 224.2 ms | 378.8 ms | 1,222,748 |
+| label-filtered: `MATCH (a:A)-[r]->(b:B)-[s]->(c:A) RETURN a, b, c, weight(r) + weight(s) AS w` | 4,449 | 7.2 ms | 9.5 ms | 102,718 |
+
+| Query | Batch | Update ms | Changes ms | Cold ms | Warm ms | Cold / update | Warm / update | Seeds | Delta | Changed | Work |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| triangles | 1 | 0.049 | 0.001 | 199.09 | 196.84 | 4,038× | 3,993× | 3 | 0 | 0 | 159 |
+| | 10 | 0.131 | 0.001 | 198.88 | 195.52 | 1,523× | 1,497× | 27 | 6 | 6 | 1,379 |
+| | 100 | 0.878 | 0.003 | 203.07 | 201.12 | 231× | 229× | 270 | 33 | 33 | 13,812 |
+| two-hop paths per node | 1 | 0.138 | 0.002 | 212.60 | 216.81 | 1,542× | 1,572× | 2 | 12 | 14 | 55 |
+| | 10 | 0.537 | 0.005 | 220.93 | 212.41 | 412× | 396× | 18 | 86 | 90 | 378 |
+| | 100 | 4.558 | 0.049 | 211.38 | 208.48 | 46× | 46× | 180 | 905 | 1,006 | 4,046 |
+| label-filtered | 1 | 0.048 | 0.001 | 9.96 | 7.87 | 206× | 163× | 2 | 0 | 0 | 15 |
+| | 10 | 0.097 | 0.001 | 10.39 | 7.47 | 107× | 77× | 20 | 1 | 1 | 159 |
+| | 100 | 0.571 | 0.004 | 10.39 | 7.14 | 18× | 13× | 388 | 17 | 17 | 2,480 |
+
+- An update does the work of its delta queries, which grows with the partial matches through the
+  changed elements and not with the graph: 159 units for one edit of the triangle query against
+  6,262,436 for its evaluation. For one edit, an update was 163 to 4,038 times faster than a
+  fresh query, and the advantage shrinks as batches grow, to 13–231 times for 100 edits.
+- The aggregated query changes the most rows per edit: every two-hop path through a changed arc
+  changes its start node's count, and the feed lists a changed group's old row as removed and
+  its new row as added. Its updates write many more rows and group members into the persistent
+  result, so they take more time per work unit than the others (4.6 ms for a median of 4,046
+  units, against 0.9 ms for 13,812 for the triangles).
+- A standing query's build (median of 3) costs 1.2–1.7 times a fresh query on the base (one run;
+  the first, for the triangles, also built the base's dense adjacency): it keeps every match with
+  its key, and with aggregation every match of every group (1.7 times, the two-hop count).
+- The change feed from the base to the update was recorded by the update and took 1–49 µs.
+- The first query on a new version builds the version's dense adjacency (about 2.5 ms for this
+  graph, see [query engine](#query-engine-05)), which an update does not need: it reads the
+  version's persistent structures. The label-filtered query reads little else, so its cold
+  queries took 1.3–1.5 times as long as its warm ones.
+- The conservative policy, the default, was not measured: it rebuilds on every batch that deletes
+  an arc (or, for the label-filtered query, changes a label), which costs an evaluation like the
+  build.
+
 ## Reproduce
 
 ```bash
@@ -2673,6 +2732,8 @@ python scripts/bench_library.py --report build/bench/my-library
 cargo test --release --locked -p chronograph-core --test remote -- --ignored --nocapture
 # Incremental Datalog: fresh evaluation vs at() on transitive closure and same generation:
 cargo run --release --locked -p chronograph-core --example datalog_updates           # add -- --quick for the small graphs
+# Standing queries: fresh queries vs StandingQuery::at for batches of 1, 10 and 100 edits:
+cargo run --release --locked -p chronograph-core --example standing_queries          # add -- --quick for 2,000 nodes
 # RDF interchange: 1,090,000 generated triples through the N-Triples and Turtle parsers and writers:
 target/release/chronograph-bench rdf --entities 200000 --rep 3 --out build/rdf-bench.json
 ```

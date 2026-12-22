@@ -564,6 +564,20 @@ fresh build's and are not exposed.
   fact the program reads, and rebuilds with a reason otherwise; dynamic maintains every change.
   Either way an update whose work exceeds its [work budget](#work-budgets) rebuilds with a
   reason.
+- **`StandingQuery`** (`standing_query(snapshot, text, params=None, *, policy="conservative")`,
+  both graph kinds; see [standing queries](standing-queries.md)) holds the result of a
+  [query](query.md): `result` (equal to `query` on the version, row for row and in order),
+  `changes(other)` (the rows added and removed between two versions of the query, a multiset
+  difference) and `timeline(versions)`, with the members and `at(target)` rules above. Delta
+  queries seeded at the changed elements find the matches lost on the previous version and
+  gained on the target, each once; `count` and integer `sum` are maintained through counts and
+  the other aggregates recomputed for the groups whose matches changed. Conservative maintains
+  insertions and rebuilds, with the first such change as the reason, on any removal or change of
+  a weight or attribute the query reads; dynamic maintains every change. Queries with
+  `OPTIONAL MATCH`, `UNWIND`, `WITH`, `UNION`, variable-length relationships, pattern predicates
+  or `EXISTS` are evaluated from scratch on every version (`maintained` is `False`, every `at`
+  a rebuild with the reason). An update raises an error exactly when `query` does on the target.
+  An update whose work exceeds its [work budget](#work-budgets) rebuilds with a reason.
 
 #### Work budgets
 
@@ -586,6 +600,7 @@ first). One update rebuilds with a reason as soon as its work would exceed:
 | `SpanningForest` | entries read by the cut rule plus parent links read or rewritten by path searches and re-rootings | `max(4096, bound + 2m)` |
 | `Dominators` | entries examined (depth-based searches, searches for newly reachable nodes, subtree enumerations and local Lengauer–Tarjan runs) plus nodes written | `max(4096, ⌊(bound + 2m) / 4⌋)` |
 | `Datalog` | work units: tuples read by scans, probes of negated atoms and aggregate groups, facts written | `max(4096, ⌊w / 2⌋)`, at most `max_work`, with `w` the work of the last full evaluation (build or rebuild) in the index's history rather than a measure of the target |
+| `StandingQuery` | candidate nodes and edges examined by the delta queries in both versions (prefix searches and the query's own search), plus seeds | `max(4096, w)`, with `w` the work of the last full evaluation in the standing query's history |
 
 Because of the floors, work below 1,024 (or 4,096) entries never exhausts a budget, however small
 the graph: inserting every edge of a 10-node graph does not make `Triangles` or `CoreNumbers`
@@ -661,6 +676,7 @@ abandoned incremental attempt as well as the rebuild's.
 | `searched_insertions`, `affected_nodes`, `moved_nodes`, `reached_nodes`, `recomputed_regions`, `recomputed_nodes`, `lost_nodes` | Dominator trees: inserted arcs (or heads of arcs leaving newly reachable nodes) that needed a depth-based search, nodes whose immediate dominator those searches changed, nodes whose depth they changed (the subtrees of the affected nodes; both counted per search), nodes that became reachable, subtrees recomputed after removals and their nodes, nodes that became unreachable (removed nodes not included). |
 | `touched_nodes`, `pushes`, `cleanup` | PageRank index: distinct nodes whose arcs, existence or residual the change itself altered (not those the pushes reach), push operations (including those of an update abandoned for a rebuild), whether a cleanup recomputed the residual and pushed every node. |
 | `changed_facts`, `inserted_facts`, `deleted_facts`, `overdeleted_facts`, `rederived_facts`, `derivations`, `iterations`, `work` | Datalog: snapshot facts changed by the commits, derived facts added and removed, recursive facts deleted and put back, rule instances enumerated, semi-naive rounds and work units (see [Datalog](datalog.md#incremental-maintenance)). |
+| `changed_nodes`, `changed_edges`, `seeds`, `delta_rows`, `added_rows`, `removed_rows`, `affected_groups`, `work` | Standing queries: nodes and edges whose state, as far as the query reads it, changed; seeds of the delta queries; matches they lost and gained; rows of the change feed; groups evaluated again; work units. `copied_blocks` counts the nodes of the persistent result (rows, groups, members) an update copied or allocated (see [standing queries](standing-queries.md#stats)). |
 
 ## Persistence
 
