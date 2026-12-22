@@ -1,0 +1,1036 @@
+// Ontology Studio: the application logic, without any DOM access, so that tests/wasm/ontology_studio.mjs
+// runs it under Node.js against the real WebAssembly module. Every number the page shows comes
+// from an engine response held here (or from timing an engine call).
+//
+// The studio keeps one lineage of RDF snapshots, the curated knowledge graph: the clinic's
+// ontology, then the case reports, then the registry's ontology integrated through an alignment,
+// then the curators' commits on branches. Three incremental indexes follow every version with
+// `index_at`: an OWL 2 RL reasoner, a SHACL validator and a standing query that lists the
+// alignment's correspondences.
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import { ChronographError, Float64, float } from "../../playground/chronograph.js";
+
+export const RDF = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+export const RDFS = "http://www.w3.org/2000/01/rdf-schema#";
+export const OWL = "http://www.w3.org/2002/07/owl#";
+export const SKOS = "http://www.w3.org/2004/02/skos/core#";
+export const SH = "http://www.w3.org/ns/shacl#";
+export const ATTR = "https://yoichiozaki.github.io/chronograph/attr#";
+export const TYPE = `${RDF}type`;
+export const SUBCLASS = `${RDFS}subClassOf`;
+export const LABEL = `${RDFS}label`;
+export const PREF_LABEL = `${SKOS}prefLabel`;
+export const EQUIVALENT_CLASS = `${OWL}equivalentClass`;
+export const EQUIVALENT_PROPERTY = `${OWL}equivalentProperty`;
+export const CASE = "http://cases.example/ns#";
+const SYNONYMS = new Set([`${SKOS}altLabel`, "http://www.geneontology.org/formats/oboInOwl#hasExactSynonym"]);
+
+/** The standing query that lists the alignment a version holds: every equivalence from a clinic
+ * entity to a registry entity, with the provenance its annotation records. */
+export const ALIGNMENT_QUERY = `MATCH (a)-[r]->(b)
+WHERE id(a) STARTS WITH $clinic AND id(b) STARTS WITH $registry
+  AND (r[$eqc] IS NOT NULL OR r[$eqp] IS NOT NULL)
+RETURN id(a) AS source, id(b) AS target,
+  CASE WHEN r[$eqc] IS NOT NULL THEN 'class' ELSE 'property' END AS kind,
+  coalesce(r[$eqc], r[$eqp]).attrs.confidence AS confidence,
+  coalesce(r[$eqc], r[$eqp]).attrs.matcher AS matcher,
+  coalesce(r[$eqc], r[$eqp]).attrs.provenance AS provenance
+ORDER BY source, target`;
+
+/** Counts the triples of a snapshot that holds RDF: every parallel edge is one triple. */
+export const TRIPLE_COUNT = "MATCH ()-[r]->() RETURN sum(size(keys(r))) AS triples";
+
+const clock = () => globalThis.performance.now();
+
+/** Runs `fn` and returns `[result, milliseconds]`. */
+export function timed(fn, now = clock) {
+  const t0 = now();
+  const result = fn();
+  return [result, now() - t0];
+}
+
+const plain = (x) => (x instanceof Float64 ? x.value : typeof x === "bigint" ? Number(x) : x);
+
+/** A number from an attribute value: a number, a Float64, or an RDF value object
+ * (`{"@value": "0.75", "@type": ...}`, as a non-canonical literal comes back). */
+export function numeric(x) {
+  const v = plain(x);
+  if (v !== null && typeof v === "object" && "@value" in v) return Number(v["@value"]);
+  return Number(v);
+}
+
+// ---------------------------------------------------------------- terms
+
+/** Decodes a literal node ID (canonical N-Triples: `"text"`, `"text"@lang`, `"text"^^<datatype>`)
+ * into `{value, language, datatype}`, or null for IRIs, blank nodes and triple terms. */
+export function parseLiteral(id) {
+  if (typeof id !== "string" || !id.startsWith('"')) return null;
+  let value = "";
+  let i = 1;
+  for (; i < id.length; i++) {
+    const ch = id[i];
+    if (ch === '"') break;
+    if (ch !== "\\") {
+      value += ch;
+      continue;
+    }
+    const e = id[++i];
+    if (e === "u" || e === "U") {
+      const n = e === "u" ? 4 : 8;
+      value += String.fromCodePoint(Number.parseInt(id.slice(i + 1, i + 1 + n), 16));
+      i += n;
+    } else {
+      value += { t: "\t", b: "\b", n: "\n", r: "\r", f: "\f", '"': '"', "'": "'", "\\": "\\" }[e] ?? e;
+    }
+  }
+  if (i >= id.length) return null;
+  const rest = id.slice(i + 1);
+  if (rest.startsWith("@")) return { value, language: rest.slice(1), datatype: `${RDF}langString` };
+  if (rest.startsWith("^^<") && rest.endsWith(">")) return { value, language: null, datatype: rest.slice(3, -1) };
+  if (rest !== "") return null;
+  return { value, language: null, datatype: "http://www.w3.org/2001/XMLSchema#string" };
+}
+
+/** A compact name for an IRI (`clinic:Lung`; the longest matching namespace wins), the IRI in
+ * angle brackets otherwise; literals, blank nodes and triple terms are returned unchanged. */
+export function curie(iri, prefixes) {
+  if (typeof iri !== "string" || iri.startsWith('"') || iri.startsWith("_:") || iri.startsWith("<<")) return iri;
+  let best = null;
+  for (const [prefix, ns] of Object.entries(prefixes)) {
+    if (iri.startsWith(ns) && /^[A-Za-z0-9_-]*$/.test(iri.slice(ns.length)) && (!best || ns.length > best[1].length)) {
+      best = [prefix, ns];
+    }
+  }
+  return best ? `${best[0]}:${iri.slice(best[1].length)}` : `<${iri}>`;
+}
+
+/** Labels, synonyms and asserted superclasses of the named classes in a snapshot's content. */
+export function vocabulary(content) {
+  const labels = new Map();
+  const synonyms = new Map();
+  const parents = new Map();
+  const classes = new Set();
+  const properties = new Set();
+  for (const e of content.parallel ?? []) {
+    if (e.key === TYPE && e.v === `${OWL}Class`) classes.add(e.u);
+    else if (e.key === TYPE && e.v === `${OWL}ObjectProperty`) properties.add(e.u);
+    else if (e.key === LABEL || e.key === PREF_LABEL) {
+      const lit = parseLiteral(e.v);
+      if (lit && (!labels.has(e.u) || e.key === PREF_LABEL)) labels.set(e.u, lit.value);
+    } else if (SYNONYMS.has(e.key)) {
+      const lit = parseLiteral(e.v);
+      if (lit) synonyms.set(e.u, [...(synonyms.get(e.u) ?? []), lit.value]);
+    } else if (e.key === SUBCLASS && !e.v.startsWith("_:")) {
+      parents.set(e.u, [...(parents.get(e.u) ?? []), e.v]);
+    }
+  }
+  return { labels, synonyms, parents, classes, properties };
+}
+
+/** The case IDs of the case reports, as labels of the case IRIs. */
+function caseLabels(content) {
+  const labels = new Map();
+  for (const e of content.parallel ?? []) {
+    if (e.key === `${CASE}caseId`) {
+      const lit = parseLiteral(e.v);
+      if (lit) labels.set(e.u, lit.value);
+    }
+  }
+  return labels;
+}
+
+// ---------------------------------------------------------------- query backends
+
+function alignmentParams(m) {
+  return {
+    clinic: m.ontologies.clinic.namespace,
+    registry: m.ontologies.registry.namespace,
+    eqc: EQUIVALENT_CLASS,
+    eqp: EQUIVALENT_PROPERTY,
+  };
+}
+
+const cypherExamples = (m) => [
+  { title: "The alignment with its provenance", text: ALIGNMENT_QUERY, params: alignmentParams(m) },
+  {
+    title: "Correspondences a curator wrote",
+    text: `MATCH (a)-[r]->(b)
+WHERE r[$eqc] IS NOT NULL AND r[$eqc].attrs.provenance IS NOT NULL
+  AND r[$eqc].attrs.provenance <> 'aligner'
+RETURN id(a) AS clinic, id(b) AS registry, r[$eqc].attrs.provenance AS curator,
+  r[$eqc].attrs.confidence AS confidence
+ORDER BY clinic`,
+    params: { eqc: EQUIVALENT_CLASS },
+  },
+  {
+    title: "Most frequent diagnosis codes",
+    text: `MATCH (c)-[r]->(d) WHERE r[$diagnosis] IS NOT NULL
+RETURN id(d) AS code, count(*) AS cases ORDER BY cases DESC, code LIMIT 10`,
+    params: { diagnosis: `${CASE}diagnosis` },
+  },
+  {
+    title: "Registry classes without a correspondence",
+    text: `MATCH (x)-[t]->(k)
+WHERE id(x) STARTS WITH $registry AND t[$type] IS NOT NULL AND id(k) = $class
+  AND NOT EXISTS { MATCH (a)-[r]->(x) WHERE r[$eqc] IS NOT NULL }
+RETURN id(x) AS registry_class ORDER BY registry_class`,
+    params: { registry: m.ontologies.registry.namespace, type: TYPE, class: `${OWL}Class`, eqc: EQUIVALENT_CLASS },
+  },
+  {
+    title: "Classes with the most direct subclasses",
+    text: `MATCH (sub)-[r]->(sup) WHERE r[$sub] IS NOT NULL AND NOT id(sup) STARTS WITH '_:'
+RETURN id(sup) AS class, count(*) AS subclasses ORDER BY subclasses DESC, class LIMIT 10`,
+    params: { sub: SUBCLASS },
+  },
+];
+
+const datalogPrefixes = (m) =>
+  `@prefix rdfs: <${RDFS}> .\n@prefix owl: <${OWL}> .\n@prefix clinic: <${m.ontologies.clinic.namespace}> .\n` +
+  `@prefix case: <${CASE}> .\n`;
+
+const datalogExamples = (m) => [
+  {
+    title: "Diagnoses that lead to no disease or injury (compare with SHACL)",
+    show: "unexplained",
+    text: `${datalogPrefixes(m)}
+// One step up the integrated hierarchy: a superclass, or an equivalent class of either ontology.
+up(X, Y) :- triple(X, rdfs:subClassOf, Y).
+up(X, Y) :- triple(X, owl:equivalentClass, Y).
+up(X, Y) :- triple(Y, owl:equivalentClass, X).
+reach(X, Y) :- up(X, Y).
+reach(X, Z) :- reach(X, Y), up(Y, Z).
+coded(C, D) :- triple(C, case:diagnosis, D).
+explained(D) :- coded(_, D), reach(D, clinic:Disease).
+explained(D) :- coded(_, D), reach(D, clinic:Injury).
+unexplained(C, D) :- coded(C, D), !explained(D).`,
+  },
+  {
+    title: "Cases per chapter of the clinic's classification",
+    show: "chapter_cases",
+    text: `${datalogPrefixes(m)}
+up(X, Y) :- triple(X, rdfs:subClassOf, Y).
+up(X, Y) :- triple(X, owl:equivalentClass, Y).
+up(X, Y) :- triple(Y, owl:equivalentClass, X).
+reach(X, Y) :- up(X, Y).
+reach(X, Z) :- reach(X, Y), up(Y, Z).
+chapter(Ch) :- triple(Ch, rdfs:subClassOf, clinic:Disease).
+in_chapter(C, Ch) :- triple(C, case:diagnosis, D), chapter(Ch), reach(D, Ch).
+chapter_cases(Ch, N) :- chapter(Ch), N = count : { in_chapter(_, Ch) }.`,
+  },
+];
+
+const sparqlPrefixes = (m) =>
+  `PREFIX rdf: <${RDF}>\nPREFIX rdfs: <${RDFS}>\nPREFIX owl: <${OWL}>\nPREFIX skos: <${SKOS}>\n` +
+  `PREFIX clinic: <${m.ontologies.clinic.namespace}>\nPREFIX rd: <${m.ontologies.registry.namespace}>\n` +
+  `PREFIX case: <${CASE}>\nPREFIX attr: <${ATTR}>\n`;
+
+const sparqlExamples = (m) => [
+  {
+    title: "Diagnoses that lead to no disease or injury (a property path)",
+    text: `${sparqlPrefixes(m)}
+SELECT ?case ?code WHERE {
+  ?case case:diagnosis ?code .
+  FILTER NOT EXISTS {
+    ?code (rdfs:subClassOf|owl:equivalentClass|^owl:equivalentClass)* ?root .
+    VALUES ?root { clinic:Disease clinic:Injury }
+  }
+} ORDER BY ?case ?code`,
+  },
+  {
+    title: "Correspondences by curator (annotations as reifier triples)",
+    text: `${sparqlPrefixes(m)}
+SELECT ?curator (COUNT(*) AS ?correspondences) WHERE {
+  ?r rdf:reifies ?t ; attr:provenance ?curator .
+} GROUP BY ?curator ORDER BY DESC(?correspondences) ?curator`,
+  },
+  {
+    title: "Most frequent diagnosis codes",
+    text: `${sparqlPrefixes(m)}
+SELECT ?code (COUNT(?case) AS ?cases)
+WHERE { ?case case:diagnosis ?code }
+GROUP BY ?code ORDER BY DESC(?cases) ?code LIMIT 10`,
+  },
+  {
+    title: "Update: repair malformed case IDs from the case IRIs",
+    update: true,
+    text: `${sparqlPrefixes(m)}
+DELETE { ?case case:caseId ?id }
+INSERT { ?case case:caseId ?fixed }
+WHERE {
+  ?case case:caseId ?id .
+  FILTER(!REGEX(?id, "^C-[0-9]{4}$"))
+  BIND(CONCAT("C-", SUBSTR(STR(?case), STRLEN(STR(?case)) - 3)) AS ?fixed)
+}`,
+  },
+  {
+    title: "Update: code the patients' sex with the agreed values",
+    update: true,
+    text: `${sparqlPrefixes(m)}
+DELETE { ?p case:sex ?s }
+INSERT { ?p case:sex ?coded }
+WHERE {
+  ?p case:sex ?s .
+  FILTER(?s NOT IN ("female", "male", "unknown"))
+  BIND(IF(UCASE(?s) = "F", "female", IF(UCASE(?s) = "M", "male", "unknown")) AS ?coded)
+}`,
+  },
+];
+
+/** The node ID of an RDF term of the SPARQL 1.1 Query Results JSON Format, so that every view
+ * shows SPARQL results like the others (a literal's node ID is its canonical N-Triples form). */
+export function termOfBinding(b) {
+  if (!b) return null;
+  if (b.type === "uri") return b.value;
+  if (b.type === "bnode") return `_:${b.value}`;
+  if (b.type === "triple") {
+    const { subject, predicate, object } = b.value;
+    const term = (t) => {
+      const id = termOfBinding(t);
+      return t.type === "uri" ? `<${id}>` : id;
+    };
+    return `<<( ${term(subject)} ${term(predicate)} ${term(object)} )>>`;
+  }
+  const text = b.value.replace(/[\\"\n\r]/g, (c) => ({ "\\": "\\\\", '"': '\\"', "\n": "\\n", "\r": "\\r" })[c]);
+  if (b["xml:lang"]) return `"${text}"@${b["xml:lang"]}${b["its:dir"] ? `--${b["its:dir"]}` : ""}`;
+  if (b.datatype && b.datatype !== "http://www.w3.org/2001/XMLSchema#string") return `"${text}"^^<${b.datatype}>`;
+  return `"${text}"`;
+}
+
+/** Whether the engine knows operation `op` (an unknown operation is a RequestError that says so;
+ * any other answer, such as a missing field, means the operation exists). */
+export function engineSupports(cg, op) {
+  try {
+    cg.call(op, {});
+    return true;
+  } catch (e) {
+    return !(e instanceof ChronographError && e.name === "RequestError" && e.message.includes(`unknown op "${op}"`));
+  }
+}
+
+/** The query languages of the Query view. Each runs a text on a snapshot and returns
+ * `{columns, rows}`; Datalog also names the relation it shows and keeps its index for
+ * explanations. SPARQL is enabled when the engine has the `sparql_query` operation, and its
+ * updates (`sparql_update`) commit on a branch. */
+export const QUERY_BACKENDS = [
+  {
+    id: "cypher",
+    label: "Cypher",
+    available: () => true,
+    examples: cypherExamples,
+    run(cg, snapshot, text, params = {}) {
+      return cg.query(snapshot, text, params);
+    },
+  },
+  {
+    id: "datalog",
+    label: "Datalog",
+    available: () => true,
+    examples: datalogExamples,
+    run(cg, snapshot, text, params = {}, show = null) {
+      const index = cg.call("index", { snapshot, kind: "datalog", program: text, policy: "dynamic" });
+      const names = Object.keys(index.relations).sort();
+      const relation = show && names.includes(show) ? show : names.at(-1);
+      const facts = relation === undefined ? [] : cg.call("index_read", { index: index.index, relation }).facts;
+      const width = facts[0]?.length ?? 0;
+      return {
+        columns: Array.from({ length: width }, (_, i) => `${relation}[${i}]`),
+        rows: facts,
+        relation,
+        relations: index.relations,
+        index: index.index,
+        stats: index.stats,
+      };
+    },
+  },
+  {
+    id: "sparql",
+    label: "SPARQL",
+    available: (cg) => engineSupports(cg, "sparql_query"),
+    unavailable: "This build of the engine has no sparql_query operation.",
+    examples: sparqlExamples,
+    run(cg, snapshot, text, params = {}) {
+      const out = cg.call("sparql_query", { snapshot, query: text, params });
+      if (typeof out.boolean === "boolean") return { columns: ["ASK"], rows: [[out.boolean]] };
+      if (Array.isArray(out.triples)) return { columns: ["subject", "predicate", "object"], rows: out.triples };
+      const vars = out.head?.vars ?? [];
+      return { columns: vars, rows: (out.results?.bindings ?? []).map((row) => vars.map((v) => termOfBinding(row[v]))) };
+    },
+    update(cg, parent, text, message) {
+      return cg.call("sparql_update", { parent, update: text, message });
+    },
+  },
+];
+
+// ---------------------------------------------------------------- the studio
+
+export const MAIN = "main";
+
+/** A correspondence as the engine takes it (`ontology_evaluate`, `ontology_repair`). */
+function correspondence(row) {
+  return {
+    source: row.source,
+    target: row.target,
+    relation: "=",
+    kind: row.kind ?? "class",
+    confidence: numeric(row.confidence ?? 1),
+    matcher: row.matcher ?? "manual",
+  };
+}
+
+const keyOf = (c) => `${c.source} ${c.target}`;
+const axiom = (c) => (c.kind === "property" ? EQUIVALENT_PROPERTY : EQUIVALENT_CLASS);
+
+export class Studio {
+  /** `bundle` is the manifest (`bundle.json`) plus `texts`, the four documents by name. */
+  constructor(cg, bundle, { now = clock } = {}) {
+    this.cg = cg;
+    this.bundle = bundle;
+    this.m = bundle.manifest;
+    this.now = now;
+    this.prefixes = { ...this.m.prefixes, attr: ATTR };
+    this.timings = [];
+    this.versions = new Map();
+    this.order = [];
+    this.branches = new Map();
+    this.labels = new Map();
+    this.ontologyOf = new Map();
+    this.sources = {};
+    this.candidates = [];
+    this.reference = this.m.reference.map((r) => ({ ...r, confidence: 1, matcher: "reference" }));
+    this.referenceKeys = new Set(this.reference.map(keyOf));
+    this.watch = null;
+    this.rules = null;
+  }
+
+  /** Reads the bundle with `readText(name)`: a fetch in the browser, a file read in Node. */
+  static async readBundle(readText) {
+    const manifest = JSON.parse(await readText("bundle.json"));
+    const texts = {};
+    for (const [name, file] of Object.entries(manifest.files)) texts[name] = await readText(file);
+    return { manifest, texts };
+  }
+
+  time(step, fn) {
+    const [result, ms] = timed(fn, this.now);
+    this.timings.push({ step, ms });
+    return [result, ms];
+  }
+
+  /** The steps of the initial pipeline, for a page that updates its progress between them. */
+  steps() {
+    return [
+      ["load", "Loading the ontologies, the case reports and the shapes", () => this.load()],
+      ["align", "Aligning the two ontologies", () => this.align()],
+      ["integrate", "Integrating the registry and reasoning", () => this.integrate()],
+    ];
+  }
+
+  /** Runs the whole initial pipeline. */
+  run() {
+    for (const [, , step] of this.steps()) step();
+    return this;
+  }
+
+  load() {
+    const { cg } = this;
+    const t = this.bundle.texts;
+    this.time("load", () => {
+      const clinic = cg.call("rdf_parse", { data: t.clinic, format: "turtle", message: "Load the clinic's classification" });
+      const registry = cg.call("rdf_parse", { data: t.registry, format: "turtle", message: "Registry of disorders" });
+      const shapes = cg.call("rdf_parse", { data: t.shapes, format: "turtle", message: "Case report shapes" });
+      this.empty = cg.call("rdf_parse", { data: "", format: "turtle", message: "empty" });
+      const cases = cg.call("rdf_commit", {
+        parent: clinic.snapshot,
+        data: `${t.clinic}\n${t.cases}`,
+        format: "turtle",
+        message: "Load the case reports",
+      });
+      this.sources = { clinic, registry, shapes, cases };
+    });
+    for (const name of ["clinic", "registry"]) {
+      const vocab = vocabulary(cg.content(this.sources[name].snapshot));
+      for (const [iri, label] of vocab.labels) this.labels.set(iri, label);
+      for (const iri of [...vocab.classes, ...vocab.properties]) this.ontologyOf.set(iri, name);
+      this.sources[`${name}Vocabulary`] = vocab;
+    }
+    for (const [iri, label] of caseLabels(cg.content(this.sources.cases.snapshot))) this.labels.set(iri, label);
+    // The curated lineage starts at the clinic's ontology: the indexes are built there once and
+    // then follow every version with index_at.
+    const root = this.remember(this.sources.clinic, { branch: MAIN, kind: "load" });
+    [root.reasoner, root.timing.reasoner] = this.time("reason (clinic)", () =>
+      cg.call("index", { snapshot: root.snapshot, kind: "reasoner", policy: "dynamic" }),
+    );
+    [root.validator, root.timing.validator] = this.time("validate (clinic)", () =>
+      cg.call("index", { snapshot: root.snapshot, kind: "shacl", shapes: this.sources.shapes.snapshot, policy: "dynamic" }),
+    );
+    [root.alignment, root.timing.alignment] = timed(
+      () =>
+        cg.call("index", {
+          snapshot: root.snapshot,
+          kind: "standing_query",
+          query: ALIGNMENT_QUERY,
+          params: alignmentParams(this.m),
+          policy: "dynamic",
+        }),
+      this.now,
+    );
+    this.measure(root);
+    this.adopt(this.sources.cases, root, { kind: "load" });
+    return this;
+  }
+
+  /** Aligns the two source ontologies (the candidates the Alignment view offers) and scores them
+   * against the reference alignment. */
+  align(options = {}) {
+    const [found] = this.time("align", () =>
+      this.cg.call("ontology_align", { a: this.sources.clinic.snapshot, b: this.sources.registry.snapshot, ...options }),
+    );
+    this.candidates = found;
+    this.alignOptions = options;
+    this.candidateEvaluation = this.cg.call("ontology_evaluate", { found, reference: this.reference });
+    return found;
+  }
+
+  /** Integrates the registry into the version with the case reports through every candidate,
+   * without repairing: the reasoner then shows what the alignment makes incoherent. */
+  integrate() {
+    const parent = this.head(MAIN);
+    const [summary] = this.time("integrate", () =>
+      this.cg.call("ontology_integrate", {
+        a: parent.snapshot,
+        b: this.sources.registry.snapshot,
+        alignment: this.candidates,
+        repair: false,
+        provenance: "aligner",
+        message: `Integrate the registry through ${this.candidates.length} correspondences`,
+      }),
+    );
+    this.integration = summary;
+    const rec = this.adopt(summary, parent, { kind: "integrate" });
+    this.timings.push({ step: "reason (integrated)", ms: rec.timing.reasoner });
+    this.timings.push({ step: "validate (integrated)", ms: rec.timing.validator });
+    return rec;
+  }
+
+  // ------------------------------------------------------------ versions and branches
+
+  remember(summary, extra) {
+    const rec = { ...summary, branch: MAIN, parentVersion: summary.parent, order: this.order.length, timing: {}, ...extra };
+    this.versions.set(rec.version, rec);
+    this.order.push(rec.version);
+    this.branches.set(rec.branch, rec.version);
+    return rec;
+  }
+
+  /** Records a new version (a child of `parent`) and moves the three indexes to it. */
+  adopt(summary, parent, extra = {}) {
+    const rec = this.remember(summary, { branch: parent.branch, ...extra });
+    const { cg } = this;
+    const move = (index) => cg.call("index_at", { index: index.index, snapshot: rec.snapshot });
+    [rec.reasoner, rec.timing.reasoner] = timed(() => move(parent.reasoner), this.now);
+    [rec.validator, rec.timing.validator] = timed(() => move(parent.validator), this.now);
+    [rec.alignment, rec.timing.alignment] = timed(() => move(parent.alignment), this.now);
+    rec.feed = cg.call("standing_changes", { index: parent.alignment.index, other: rec.alignment.index });
+    this.measure(rec);
+    if (this.watch && this.watch.branch === rec.branch) this.follow(rec);
+    return rec;
+  }
+
+  measure(rec) {
+    rec.triples = numeric(this.cg.query(rec.snapshot, TRIPLE_COUNT).rows[0]?.[0] ?? 0);
+  }
+
+  head(branch = MAIN) {
+    return this.versions.get(this.branches.get(branch));
+  }
+
+  record(version) {
+    return this.versions.get(version);
+  }
+
+  /** Starts branch `name` at `version` (the head of main by default). */
+  branch(name, version = this.branches.get(MAIN)) {
+    if (this.branches.has(name)) throw new Error(`branch ${name} exists`);
+    if (!this.versions.has(version)) throw new Error(`unknown version ${version}`);
+    this.branches.set(name, version);
+    return this.versions.get(version);
+  }
+
+  /** Commits `edits` on the head of `branch` and moves the indexes along. */
+  commit(branch, edits, message, extra = {}) {
+    const parent = this.head(branch);
+    const summary = this.cg.call("commit", { parent: parent.snapshot, edits, message });
+    return this.adopt(summary, parent, { branch, kind: "curation", ...extra });
+  }
+
+  // ------------------------------------------------------------ the alignment
+
+  /** The correspondences a version holds: the rows of its standing query. */
+  alignmentOf(version) {
+    const rec = this.record(version);
+    const { columns, rows } = this.cg.call("index_read", { index: rec.alignment.index });
+    return rows.map((row) => Object.fromEntries(columns.map((c, i) => [c, plain(row[i])])));
+  }
+
+  /** Precision, recall and F1 of a version's alignment against the reference. */
+  evaluate(version) {
+    const found = this.alignmentOf(version).map(correspondence);
+    return this.cg.call("ontology_evaluate", { found, reference: this.reference });
+  }
+
+  inReference(c) {
+    return this.referenceKeys.has(keyOf(c));
+  }
+
+  /** The candidates with their state in `version` (`held`: the correspondence's row when the
+   * version holds its axiom), whether the reference has them, and the reference pairs that
+   * neither the aligner nor a curator found. */
+  candidateTable(version) {
+    const held = new Map(this.alignmentOf(version).map((r) => [keyOf(r), r]));
+    const seen = new Set();
+    const rows = this.candidates.map((c) => {
+      seen.add(keyOf(c));
+      return { ...c, origin: "aligner", reference: this.inReference(c), held: held.get(keyOf(c)) ?? null };
+    });
+    for (const r of held.values()) {
+      if (seen.has(keyOf(r))) continue;
+      seen.add(keyOf(r));
+      rows.push({ ...correspondence(r), origin: r.provenance ?? "curator", reference: this.inReference(r), held: r });
+    }
+    for (const r of this.reference) {
+      if (seen.has(keyOf(r))) continue;
+      rows.push({ ...r, confidence: null, matcher: null, origin: "missed", reference: true, held: null });
+    }
+    return rows;
+  }
+
+  /** The edit that writes correspondence `c` as an axiom with `curator`'s provenance. */
+  correspondenceEdit(c, curator, held) {
+    const attrs = {
+      confidence: float(numeric(c.confidence ?? 1)),
+      matcher: curator === "aligner" ? c.matcher : "curator",
+      provenance: curator,
+    };
+    return { op: held ? "set_parallel_edge" : "add_parallel_edge", u: c.source, v: c.target, key: axiom(c), weight: 1, attrs };
+  }
+
+  /** Accepts a correspondence on `branch`: writes its axiom with the curator's provenance. */
+  accept(c, branch = MAIN, curator = "curator", confidence = 1) {
+    const held = this.alignmentOf(this.branches.get(branch)).find((r) => keyOf(r) === keyOf(c));
+    const edit = this.correspondenceEdit({ ...c, confidence }, curator, held);
+    return this.commit(branch, [edit], `Accept ${this.name(c.source)} = ${this.name(c.target)}`, { curator });
+  }
+
+  /** Rejects a correspondence on `branch`: removes its axiom. */
+  reject(c, branch = MAIN, curator = "curator") {
+    const edit = { op: "remove_parallel_edge", u: c.source, v: c.target, key: axiom(c) };
+    return this.commit(branch, [edit], `Reject ${this.name(c.source)} = ${this.name(c.target)}`, { curator });
+  }
+
+  // ------------------------------------------------------------ reasoning
+
+  reasoning(version) {
+    const rec = this.record(version);
+    const read = (query) => this.cg.call("index_read", { index: rec.reasoner.index, query });
+    return {
+      summary: rec.reasoner,
+      ms: rec.timing.reasoner,
+      unsatisfiable: read("unsatisfiable").classes,
+      inconsistencies: read("inconsistencies").inconsistencies,
+    };
+  }
+
+  explainClass(version, iri) {
+    return this.cg.call("explain", { index: this.record(version).reasoner.index, class: iri });
+  }
+
+  explainInconsistency(version, inconsistency) {
+    return this.cg.call("explain", { index: this.record(version).reasoner.index, inconsistency });
+  }
+
+  /** Builds a fresh reasoner on `version` and compares it with the one that followed the history. */
+  checkReasoner(version) {
+    const rec = this.record(version);
+    const [fresh, ms] = timed(
+      () => this.cg.call("index", { snapshot: rec.snapshot, kind: "reasoner", policy: "dynamic" }),
+      this.now,
+    );
+    const read = (index, query) => JSON.stringify(this.cg.call("index_read", { index, query }));
+    const counts = ["facts", "triples", "inferred", "classes", "unsatisfiable", "inconsistencies"];
+    const equal =
+      counts.every((k) => fresh[k] === rec.reasoner[k]) &&
+      ["triples", "unsatisfiable", "inconsistencies"].every((q) => read(fresh.index, q) === read(rec.reasoner.index, q));
+    this.cg.release([], [fresh.index]);
+    return { equal, fresh, freshMs: ms, incremental: rec.reasoner, incrementalMs: rec.timing.reasoner };
+  }
+
+  /** The OWL 2 RL rules with their tables and notes, by name. */
+  ruleTable() {
+    this.rules ??= new Map(this.cg.call("ontology_rules", { profile: "owl-rl" }).map((r) => [r.name, r]));
+    return this.rules;
+  }
+
+  // ------------------------------------------------------------ repair
+
+  /** The repair of the alignment a version holds, computed on that version's ontologies: the
+   * correspondences' axioms are taken out on a scratch commit (never recorded), and the engine
+   * reasons over the rest with each correspondence read as its axiom. */
+  computeRepair(version, method = "auto") {
+    const rec = this.record(version);
+    const alignment = this.alignmentOf(version).map(correspondence);
+    const edits = alignment.map((c) => ({ op: "remove_parallel_edge", u: c.source, v: c.target, key: axiom(c) }));
+    const scratch = this.cg.call("commit", { parent: rec.snapshot, edits, message: "scratch", digest: false });
+    try {
+      const [result, ms] = timed(
+        () => this.cg.call("ontology_repair", { a: scratch.snapshot, b: this.empty.snapshot, alignment, method }),
+        this.now,
+      );
+      this.timings.push({ step: "repair", ms });
+      return { ...result, ms, version };
+    } finally {
+      this.cg.release([scratch.snapshot]);
+    }
+  }
+
+  /** Commits a repair's removals on `branch`. */
+  applyRepair(repair, branch = MAIN) {
+    const edits = repair.removed.map(({ index }) => {
+      const c = repair.alignment[index];
+      return { op: "remove_parallel_edge", u: c.source, v: c.target, key: axiom(c) };
+    });
+    const what = repair.removed.length === 1 ? "1 correspondence" : `${repair.removed.length} correspondences`;
+    return this.commit(branch, edits, `Repair: remove ${what} (${repair.method})`, { kind: "repair" });
+  }
+
+  // ------------------------------------------------------------ validation
+
+  validation(version) {
+    const rec = this.record(version);
+    const report = this.cg.call("index_read", { index: rec.validator.index });
+    const count = (s) => report.results.filter((r) => r.severity === `${SH}${s}`).length;
+    return {
+      summary: rec.validator,
+      ms: rec.timing.validator,
+      conforms: report.conforms,
+      results: report.results,
+      violations: count("Violation"),
+      warnings: count("Warning"),
+      infos: count("Info"),
+    };
+  }
+
+  /** The validation report graph of a version, as Turtle. */
+  reportTurtle(version) {
+    const report = this.cg.call("shacl_report", { index: this.record(version).validator.index });
+    try {
+      return this.cg.call("rdf_serialize", { snapshot: report.snapshot, format: "turtle", prefixes: this.prefixes }).data;
+    } finally {
+      this.cg.release([report.snapshot]);
+    }
+  }
+
+  // ------------------------------------------------------------ curators and merges
+
+  /** Turns a scenario step (triples to remove and to add, correspondences to accept) into edits
+   * on the head of `branch`. */
+  stepEdits(step, branch) {
+    const head = this.head(branch);
+    const edits = [];
+    for (const [s, p, o] of step.remove ?? []) edits.push({ op: "remove_parallel_edge", u: s, v: o, key: p });
+    const known = new Set(this.cg.content(head.snapshot).nodes.map((n) => n.id));
+    for (const [s, p, o] of step.add ?? []) {
+      for (const n of [s, o]) {
+        if (known.has(n)) continue;
+        edits.push({ op: "add_node", id: n });
+        known.add(n);
+      }
+      edits.push({ op: "add_parallel_edge", u: s, v: o, key: p, weight: 1 });
+    }
+    const held = new Map(this.alignmentOf(head.version).map((r) => [keyOf(r), r]));
+    for (const c of step.accept ?? []) edits.push(this.correspondenceEdit(c, c.curator, held.get(keyOf(c))));
+    return edits;
+  }
+
+  /** Commits step `index` of a curator's scenario on their branch (started at main's head). */
+  applyStep(curator, index) {
+    const step = this.m.scenario[curator][index];
+    if (!this.branches.has(curator)) this.branch(curator);
+    return this.commit(curator, this.stepEdits(step, curator), `${curator}: ${step.message}`, {
+      curator,
+      scenario: { curator, index },
+    });
+  }
+
+  /** The steps of a curator's scenario not committed yet. */
+  pendingSteps(curator) {
+    const done = new Set(
+      [...this.versions.values()].filter((r) => r.scenario?.curator === curator).map((r) => r.scenario.index),
+    );
+    return this.m.scenario[curator].map((step, index) => ({ ...step, index })).filter((s) => !done.has(s.index));
+  }
+
+  /** Three-way merge of `from`'s head into `into`'s head: the new version, or the conflicts. */
+  merge(into, from, message = `Merge ${from} into ${into}`) {
+    const ours = this.head(into);
+    const theirs = this.head(from);
+    let summary;
+    try {
+      summary = this.cg.merge(ours.snapshot, theirs.snapshot, message);
+    } catch (e) {
+      if (e instanceof ChronographError && e.name === "MergeConflictError") {
+        return { conflicts: e.details.conflicts, ours, theirs };
+      }
+      throw e;
+    }
+    const record = this.adopt(summary, ours, { branch: into, kind: "merge", mergeOf: [ours.version, theirs.version] });
+    return { record, ours, theirs };
+  }
+
+  /** The edit that sets the parallel edge of an `attribute` conflict to `value` (a record such as
+   * `{attrs, weight}`, or null for absent) on a workspace where it is `present` or not. */
+  static resolution(conflict, value, present) {
+    if (conflict.kind !== "attribute" || !Array.isArray(conflict.edge) || typeof conflict.key !== "string") {
+      throw new Error(`a ${conflict.kind} conflict cannot be resolved by choosing a side here`);
+    }
+    const [u, v] = conflict.edge;
+    if (value === null) return { op: "remove_parallel_edge", u, v, key: conflict.key };
+    const op = present ? "set_parallel_edge" : "add_parallel_edge";
+    return { op, u, v, key: conflict.key, weight: value.weight, attrs: value.attrs };
+  }
+
+  /** Resolves a merge's conflicts with one choice (`"ours"` or `"theirs"`) per conflict: one
+   * commit on each side that gives way sets the elements to the other side's values, then the
+   * merge runs again. */
+  resolve(into, from, conflicts, choices) {
+    const giveway = { ours: [], theirs: [] };
+    conflicts.forEach((c, i) => giveway[choices[i] === "theirs" ? "theirs" : "ours"].push(c));
+    const describe = (cs) => cs.map((c) => this.describeConflict(c)).join("; ");
+    const edits = (branch, cs, keep) =>
+      cs.map((c) => Studio.resolution(c, c[keep], this.hasParallel(this.head(branch).snapshot, c.edge[0], c.edge[1], c.key)));
+    if (giveway.ours.length) {
+      this.commit(from, edits(from, giveway.ours, "ours"), `Resolve: keep ${into}'s ${describe(giveway.ours)}`, {
+        kind: "resolve",
+      });
+    }
+    if (giveway.theirs.length) {
+      this.commit(into, edits(into, giveway.theirs, "theirs"), `Resolve: take ${from}'s ${describe(giveway.theirs)}`, {
+        kind: "resolve",
+      });
+    }
+    return this.merge(into, from);
+  }
+
+  hasParallel(snapshot, u, v, key) {
+    const { rows } = this.cg.query(snapshot, "MATCH (a)-[r]->(b) WHERE id(a) = $u AND id(b) = $v RETURN r[$key] IS NOT NULL", {
+      u,
+      v,
+      key,
+    });
+    return rows.length > 0 && rows[0][0] === true;
+  }
+
+  describeConflict(c) {
+    if (Array.isArray(c.edge) && typeof c.key === "string") {
+      return `${this.name(c.edge[0])} ${curie(c.key, this.prefixes)} ${this.name(c.edge[1])}`;
+    }
+    return c.message;
+  }
+
+  /** Undoes the commit `version` on the head of `branch`: `revert` when the commit is in the
+   * branch's history, else its inverse change applied with the three-way rule (a merge copies
+   * changes, not commits, so a merged branch's commits are not in the history of the result). */
+  undo(version, branch = MAIN) {
+    const target = this.record(version);
+    const head = this.head(branch);
+    const parent = this.record(target.parentVersion);
+    if (!parent) throw new Error("the first version cannot be undone");
+    const message = `Undo: ${target.message}`;
+    let summary;
+    if (this.cg.call("is_ancestor", { a: target.snapshot, b: head.snapshot })) {
+      summary = this.cg.call("revert", { snapshot: head.snapshot, version, message });
+    } else {
+      const diff = this.cg.diff(target.snapshot, parent.snapshot);
+      summary = this.cg.call("apply_diff", { snapshot: head.snapshot, diff, message });
+    }
+    return this.adopt(summary, head, { branch, kind: "undo", undoes: version });
+  }
+
+  // ------------------------------------------------------------ queries
+
+  backends() {
+    return QUERY_BACKENDS.map((b) => ({ ...b, enabled: b.available(this.cg), examples: b.examples(this.m) }));
+  }
+
+  query(backendId, version, text, params = {}, show = null) {
+    const backend = QUERY_BACKENDS.find((b) => b.id === backendId);
+    if (!backend) throw new Error(`unknown query language ${backendId}`);
+    const rec = this.record(version);
+    const [result, ms] = timed(() => backend.run(this.cg, rec.snapshot, text, params, show), this.now);
+    return { ...result, ms };
+  }
+
+  /** Applies an update request (SPARQL Update) to the head of `branch` as one commit: the new
+   * version with the request's `operations`, `deleted` and `inserted` quads. Nothing changes when
+   * the request fails. */
+  update(backendId, branch, text, message = "SPARQL update") {
+    const backend = QUERY_BACKENDS.find((b) => b.id === backendId);
+    if (!backend?.update) throw new Error(`${backendId} has no updates here`);
+    const parent = this.head(branch);
+    const [summary, ms] = timed(() => backend.update(this.cg, parent.snapshot, text, message), this.now);
+    const rec = this.adopt(summary, parent, { branch, kind: "update" });
+    rec.update = { operations: summary.operations, deleted: summary.deleted, inserted: summary.inserted, ms };
+    return rec;
+  }
+
+  /** Explains a fact of a Datalog result (the index kept by `query("datalog", ...)`). */
+  explainFact(result, fact) {
+    return this.cg.call("explain", { index: result.index, relation: result.relation, fact });
+  }
+
+  /** Watches a Cypher query: a standing query on the head of `branch` that every later commit on
+   * the branch moves with index_at, recording the rows each commit adds and removes. */
+  startWatch(branch, text, params = {}) {
+    const head = this.head(branch);
+    const index = this.cg.call("index", { snapshot: head.snapshot, kind: "standing_query", query: text, params, policy: "dynamic" });
+    this.watch = { branch, text, params, index, version: head.version, feed: [] };
+    return this.watch;
+  }
+
+  follow(rec) {
+    const w = this.watch;
+    const [moved, ms] = timed(() => this.cg.call("index_at", { index: w.index.index, snapshot: rec.snapshot }), this.now);
+    const changes = this.cg.call("standing_changes", { index: w.index.index, other: moved.index });
+    w.feed.push({ version: rec.version, message: rec.message, mode: moved.mode, stats: moved.stats, ms, ...changes });
+    this.cg.release([], [w.index.index]);
+    w.index = moved;
+    w.version = rec.version;
+  }
+
+  stopWatch() {
+    if (this.watch) this.cg.release([], [this.watch.index.index]);
+    this.watch = null;
+  }
+
+  // ------------------------------------------------------------ export
+
+  /** A version as RDF text, optionally with the reasoner's entailments, marked `attr:inferred`. */
+  exportText(version, format = "turtle", inferred = false) {
+    const rec = this.record(version);
+    let made = null;
+    const [data, ms] = timed(() => {
+      if (inferred) made = this.cg.call("ontology_materialize", { index: rec.reasoner.index, message: "materialize" });
+      const snapshot = made ? made.snapshot : rec.snapshot;
+      return this.cg.call("rdf_serialize", { snapshot, format, prefixes: this.prefixes }).data;
+    }, this.now);
+    let triples = rec.triples;
+    if (made) {
+      triples = numeric(this.cg.query(made.snapshot, TRIPLE_COUNT).rows[0][0]);
+      this.cg.release([made.snapshot]);
+    }
+    return { data, ms, triples, format, inferred };
+  }
+
+  // ------------------------------------------------------------ history
+
+  /** Every version in creation order with its metrics. */
+  timeline() {
+    return this.order.map((v) => {
+      const rec = this.record(v);
+      const validation = this.validation(v);
+      return {
+        version: v,
+        branch: rec.branch,
+        message: rec.message,
+        kind: rec.kind,
+        parent: rec.parentVersion,
+        depth: rec.depth,
+        triples: rec.triples,
+        correspondences: rec.alignment.rows,
+        added: rec.feed ? rec.feed.added.length : rec.alignment.rows,
+        removed: rec.feed ? rec.feed.removed.length : 0,
+        unsatisfiable: rec.reasoner.unsatisfiable,
+        inconsistencies: rec.reasoner.inconsistencies,
+        violations: validation.violations,
+        warnings: validation.warnings,
+        reasoner: { mode: rec.reasoner.mode, reason: rec.reasoner.stats.reason, ms: rec.timing.reasoner },
+        validator: { mode: rec.validator.mode, reason: rec.validator.stats.reason, ms: rec.timing.validator },
+        alignment: { mode: rec.alignment.mode, reason: rec.alignment.stats.reason, ms: rec.timing.alignment },
+      };
+    });
+  }
+
+  /** The triple-level difference between two versions: every triple added or removed, and every
+   * triple whose annotations changed. */
+  diff(oldVersion, newVersion) {
+    const d = this.cg.diff(this.record(oldVersion).snapshot, this.record(newVersion).snapshot);
+    return d.edge_attr_changes.map(([u, v, key, before, after]) => ({
+      kind: before === null ? "added" : after === null ? "removed" : "annotated",
+      triple: [u, key, v],
+      before: before?.attrs ?? null,
+      after: after?.attrs ?? null,
+    }));
+  }
+
+  // ------------------------------------------------------------ names
+
+  /** Figures of a source ontology: its triples (counted by a query) and its vocabulary. */
+  sourceStats(name) {
+    const vocab = this.sources[`${name}Vocabulary`];
+    const triples = numeric(this.cg.query(this.sources[name].snapshot, TRIPLE_COUNT).rows[0][0]);
+    const synonyms = [...vocab.synonyms.values()].reduce((n, xs) => n + xs.length, 0);
+    const unlabeled = [...vocab.classes].filter((c) => !vocab.labels.has(c)).sort();
+    return { triples, classes: vocab.classes.size, properties: vocab.properties.size, synonyms, unlabeled, vocab };
+  }
+
+  /** The case reports by source and the patients, counted by queries on the version that loaded them. */
+  caseStats() {
+    const s = this.sources.cases.snapshot;
+    const typed = (cls) =>
+      numeric(
+        this.cg.query(s, "MATCH (x)-[r]->(t) WHERE r[$type] IS NOT NULL AND id(t) = $cls RETURN count(*)", { type: TYPE, cls })
+          .rows[0][0],
+      );
+    const bySource = this.cg.query(s, "MATCH (c)-[r]->(s) WHERE r[$p] IS NOT NULL RETURN s, count(*) ORDER BY s", {
+      p: `${CASE}source`,
+    }).rows;
+    return {
+      cases: typed(`${CASE}Case`),
+      patients: typed(`${CASE}Patient`),
+      bySource: bySource.map(([source, n]) => [parseLiteral(source)?.value ?? source, numeric(n)]),
+      triples: this.record(this.sources.cases.version).triples,
+    };
+  }
+
+  /** The shapes of the shapes graph: each node shape with its targets and property shapes. */
+  shapeStats() {
+    const parallel = this.cg.content(this.sources.shapes.snapshot).parallel;
+    const shapes = new Map();
+    for (const e of parallel) {
+      if (e.key === TYPE && e.v === `${SH}NodeShape`) shapes.set(e.u, { shape: e.u, targets: [], properties: 0, severity: null });
+    }
+    for (const e of parallel) {
+      const s = shapes.get(e.u);
+      if (!s) continue;
+      if (e.key === `${SH}targetClass`) s.targets.push(e.v);
+      else if (e.key === `${SH}property`) s.properties += 1;
+      else if (e.key === `${SH}severity`) s.severity = e.v;
+    }
+    return [...shapes.values()].sort((a, b) => (a.shape < b.shape ? -1 : 1));
+  }
+
+  /** A display name: the label of a class or a case, else the literal's text or the compact IRI. */
+  name(id) {
+    if (this.labels.has(id)) return this.labels.get(id);
+    const lit = parseLiteral(id);
+    if (lit) return lit.value;
+    return curie(id, this.prefixes);
+  }
+
+  /** "Clinic" or "Registry" for an entity of a source ontology, else null. */
+  ontologyName(iri) {
+    const which = this.ontologyOf.get(iri);
+    return which ? this.m.ontologies[which].short : null;
+  }
+}

@@ -140,6 +140,26 @@ Versioned knowledge graphs, live queries and exact optimization
   `StandingStats`, `QueryChanges`, `standing_query`, re-exported at the crate root); WebAssembly:
   the `index` kind `standing_query` and the `standing_changes` and `standing_timeline`
   operations. Eleven mutation controls for the delta rules and change feeds (92 in all).
+- **Ontology Studio** ([docs](docs/ontology-studio.md); [decision 72](docs/decisions.md); #267):
+  a second showcase application, next to the Resilience Lab, that integrates two ontologies end
+  to end in the browser on the WebAssembly build
+  ([interactive page](https://yoichiozaki.github.io/chronograph/demo/ontology/)): sources,
+  alignment (accepting or rejecting a candidate is a commit), reasoning with derivations, repair,
+  SHACL validation kept current incrementally, two curators' branches with a three-way merge, its
+  conflict view and the semantic conflict the reasoner finds after it, queries in SPARQL (also
+  updates), Cypher (also watched as a standing query) and Datalog, exports in Turtle, TriG,
+  N-Triples and N-Quads with provenance annotations, and the commit history with the figures of
+  every version. An OWL 2 RL reasoner, a SHACL validator and a standing query of the alignment
+  follow every version with `index_at`. The page (`site/demo/ontology`) has no dependencies and
+  loads only the Playground's engine and its own data; `scripts/ontology_studio_data.py` generates
+  that data (two disease and anatomy ontologies with a reference alignment and deliberate
+  modelling errors, case reports with injected errors, SHACL shapes, the curators' scenario) from
+  a seed with the standard library only, and the site build refuses data that differs from its
+  output. Tests: the generator, the data with the installed package (seeds 1–3 too), the
+  application logic under Node.js with the real module (in `tests/wasm/smoke.mjs`), the site
+  build, and a headless browser check (`tests/site/ontology_studio_browser.mjs`, by hand);
+  `scripts/bench_ontology_studio.mjs` measures the pipeline
+  ([performance](docs/performance.md#ontology-studio-05)).
 
 ### Changed
 

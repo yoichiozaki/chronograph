@@ -1,0 +1,447 @@
+// Checks of the Ontology Studio's application logic (site/demo/ontology/studio.js) under Node.js,
+// against the real WebAssembly module and the bundled data (site/demo/ontology/data), without a
+// browser. Run by tests/wasm/smoke.mjs (and so by CI), or alone:
+//   node tests/wasm/ontology_studio.mjs [path/to/chronograph_wasm.wasm]
+//
+// The expectations come from the generator's manifest (the deliberate errors it injected, the
+// reference alignment, the curators' scenario) and from independent computations in this file,
+// never from numbers copied out of a run.
+
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { load } from "../../site/playground/chronograph.js";
+import {
+  ALIGNMENT_QUERY,
+  ATTR,
+  curie,
+  EQUIVALENT_CLASS,
+  engineSupports,
+  numeric,
+  parseLiteral,
+  QUERY_BACKENDS,
+  Studio,
+  SUBCLASS,
+  termOfBinding,
+  TRIPLE_COUNT,
+  vocabulary,
+} from "../../site/demo/ontology/studio.js";
+
+const path = process.argv[2] ?? "target/wasm32-unknown-unknown/wasm/chronograph_wasm.wasm";
+const data = new URL("../../site/demo/ontology/data/", import.meta.url);
+const cg = await load(await readFile(path));
+const bundle = await Studio.readBundle((name) => readFile(new URL(name, data), "utf8"));
+const m = bundle.manifest;
+let checks = 0;
+const check = (label, fn) => {
+  fn();
+  checks += 1;
+  console.log(`ok - ontology studio: ${label}`);
+};
+const sorted = (xs) => [...xs].sort();
+// Explanations are derivations whose steps may share premises: every premise is another step,
+// and following premises never leads back to a step (a directed acyclic graph).
+const acyclic = (steps) => {
+  const state = new Array(steps.length).fill(0);
+  const visit = (i) => {
+    if (state[i] === 1) return false;
+    if (state[i] === 2) return true;
+    state[i] = 1;
+    const ok = (steps[i].premises ?? []).every((p) => p !== i && p >= 0 && p < steps.length && visit(p));
+    state[i] = 2;
+    return ok;
+  };
+  return steps.every((_, i) => visit(i));
+};
+const SH = "http://www.w3.org/ns/shacl#";
+const DIAGNOSIS = "http://cases.example/ns#diagnosis";
+
+check("literals, compact IRIs and numbers decode exactly", () => {
+  assert.deepEqual(parseLiteral('"Viral infection"@en-gb'), {
+    value: "Viral infection",
+    language: "en-gb",
+    datatype: "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString",
+  });
+  assert.deepEqual(parseLiteral('"a\\"b\\\\c\\u00E9\\U0001F600\\n"'), {
+    value: 'a"b\\cé😀\n',
+    language: null,
+    datatype: "http://www.w3.org/2001/XMLSchema#string",
+  });
+  assert.equal(parseLiteral('"2026-02-30"^^<http://www.w3.org/2001/XMLSchema#date>').datatype, "http://www.w3.org/2001/XMLSchema#date");
+  for (const notLiteral of ["http://ex/a", "_:b1", "<<( <http://ex/s> <http://ex/p> <http://ex/o> )>>", '"open', '"x"junk']) {
+    assert.equal(parseLiteral(notLiteral), null, notLiteral);
+  }
+  const prefixes = { ex: "http://ex/", exa: "http://ex/a/" };
+  assert.equal(curie("http://ex/a/b", prefixes), "exa:b", "the longest namespace wins");
+  assert.equal(curie("http://ex/a b", prefixes), "<http://ex/a b>");
+  assert.equal(curie('"x"@en', prefixes), '"x"@en');
+  assert.equal(numeric({ "@value": "0.75", "@type": "http://www.w3.org/2001/XMLSchema#decimal" }), 0.75);
+  assert.ok(engineSupports(cg, "rdf_parse"));
+  assert.equal(engineSupports(cg, "no_such_operation"), false);
+});
+
+check("labels, synonyms and superclasses come from a snapshot's triples", () => {
+  const s = cg.call("rdf_parse", {
+    format: "turtle",
+    data: `@prefix : <http://ex/> . @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+      @prefix skos: <http://www.w3.org/2004/02/skos/core#> . @prefix owl: <http://www.w3.org/2002/07/owl#> .
+      :A a owl:Class ; rdfs:label "A label" ; skos:prefLabel "Preferred"@en ; skos:altLabel "Other" ;
+         rdfs:subClassOf :B, [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom :C ] .`,
+  });
+  const v = vocabulary(cg.content(s.snapshot));
+  assert.equal(v.labels.get("http://ex/A"), "Preferred", "skos:prefLabel wins over rdfs:label");
+  assert.deepEqual(v.synonyms.get("http://ex/A"), ["Other"]);
+  assert.deepEqual(v.parents.get("http://ex/A"), ["http://ex/B"], "restrictions are not named superclasses");
+  assert.deepEqual([...v.classes], ["http://ex/A"]);
+  cg.release([s.snapshot]);
+});
+
+const studio = new Studio(cg, bundle).run();
+const main = () => studio.head("main");
+const errata = (id) => m.errata.find((e) => e.id === id);
+const errataClasses = sorted(m.errata.flatMap((e) => e.classes));
+const integrated = main().version;
+
+check("the pipeline builds one lineage: clinic, case reports, integration", () => {
+  assert.deepEqual(
+    studio.order.map((v) => studio.record(v).kind),
+    ["load", "load", "integrate"],
+  );
+  const [clinic, cases, merged] = studio.order.map((v) => studio.record(v));
+  assert.equal(cases.parentVersion, clinic.version);
+  assert.equal(merged.parentVersion, cases.version);
+  for (const rec of [clinic, cases, merged]) {
+    assert.equal(rec.triples, cg.content(rec.snapshot).parallel.length, "Cypher counts every triple");
+  }
+  for (const step of ["load", "align", "integrate", "reason (clinic)", "reason (integrated)", "validate (integrated)"]) {
+    const t = studio.timings.find((x) => x.step === step);
+    assert.ok(t && t.ms >= 0, step);
+  }
+});
+
+check("candidates are scored against the reference like a set comparison", () => {
+  const ref = new Set(m.reference.map((r) => `${r.source} ${r.target}`));
+  const found = studio.candidates.map((c) => `${c.source} ${c.target}`);
+  const tp = found.filter((k) => ref.has(k)).length;
+  const e = studio.candidateEvaluation;
+  assert.deepEqual([e.true_positives, e.false_positives, e.false_negatives], [tp, found.length - tp, ref.size - tp]);
+  assert.equal(e.precision, tp / found.length);
+  assert.equal(e.recall, tp / ref.size);
+  // The homonym is the deliberate false positive: the aligner pairs the two "Shock" classes.
+  const [shockA, shockB] = errata("shock-homonym").classes;
+  assert.ok(found.includes(`${shockA} ${shockB}`));
+  assert.ok(!ref.has(`${shockA} ${shockB}`));
+});
+
+check("the integrated version holds every candidate, and the standing query lists them", () => {
+  const rows = studio.alignmentOf(integrated);
+  assert.deepEqual(
+    sorted(rows.map((r) => `${r.source} ${r.target}`)),
+    sorted(studio.candidates.map((c) => `${c.source} ${c.target}`)),
+  );
+  assert.ok(rows.every((r) => r.provenance === "aligner"));
+  const rec = studio.record(integrated);
+  assert.equal(rec.feed.added.length, studio.candidates.length);
+  assert.deepEqual(rec.feed.removed, []);
+  assert.deepEqual(cg.query(rec.snapshot, ALIGNMENT_QUERY, { clinic: m.ontologies.clinic.namespace, registry: m.ontologies.registry.namespace, eqc: EQUIVALENT_CLASS, eqp: "http://www.w3.org/2002/07/owl#equivalentProperty" }).rows.length, rows.length);
+});
+
+check("the reasoner finds exactly the classes the deliberate errors make unsatisfiable, with derivations", () => {
+  const r = studio.reasoning(integrated);
+  assert.deepEqual(sorted(r.unsatisfiable), errataClasses);
+  assert.deepEqual(r.inconsistencies, []);
+  for (const e of m.errata) {
+    for (const iri of e.classes) {
+      const steps = studio.explainClass(integrated, iri);
+      assert.equal(steps[0].relation, "unsat");
+      assert.ok(acyclic(steps), "a derivation, not a cycle");
+      const asserted = steps.filter((s) => s.kind === "asserted").map((s) => JSON.stringify(s.fact));
+      for (const wrong of e.wrong) assert.ok(asserted.includes(JSON.stringify(wrong)), `${iri} needs ${wrong}`);
+      assert.ok(steps.some((s) => s.kind === "asserted" && s.fact[1] === EQUIVALENT_CLASS), "a correspondence is a premise");
+    }
+  }
+  assert.ok(studio.ruleTable().get("cax-dw").covered);
+});
+
+check("validation before and after integration: registry codes need the alignment", () => {
+  const caseContent = cg.content(studio.sources.cases.snapshot).parallel;
+  const registryCases = caseContent
+    .filter((e) => e.key === "http://cases.example/ns#source" && parseLiteral(e.v).value === "registry")
+    .map((e) => e.u);
+  const injected = new Set(m.data_errors.filter((e) => e.kind !== "masked_anatomy_as_diagnosis").map((e) => e.focus));
+  const violating = (v) =>
+    new Set(studio.validation(v).results.filter((x) => x.severity === `${SH}Violation`).map((x) => x.focus_node));
+  const before = violating(studio.sources.cases.version);
+  assert.deepEqual(sorted(before), sorted(new Set([...registryCases, ...injected])));
+  assert.deepEqual(sorted(violating(integrated)), sorted(injected));
+  // Warnings: registry classes without a label.
+  const vocab = studio.sources.registryVocabulary;
+  const unlabeled = [...vocab.classes].filter((c) => !vocab.labels.has(c));
+  const warnings = studio.validation(integrated).results.filter((x) => x.severity === `${SH}Warning`);
+  assert.deepEqual(sorted(warnings.map((x) => x.focus_node)), sorted(unlabeled));
+  const move = studio.record(integrated).validator;
+  assert.ok(move.mode === "incremental" || move.stats.reason, "a rebuild says why");
+});
+
+let repaired;
+check("the exact repair removes one correspondence per error, the least confident of each conflict", () => {
+  const repair = studio.computeRepair(integrated);
+  assert.equal(repair.method, "exact");
+  assert.ok(repair.optimal);
+  const removed = repair.removed.map(({ index }) => repair.alignment[index]);
+  assert.deepEqual(
+    sorted(removed.map((c) => `${c.source} ${c.target}`)),
+    sorted(m.errata.map((e) => `${e.classes[0]} ${e.classes[1]}`)),
+  );
+  const millionths = removed.reduce((sum, c) => sum + Math.round(c.confidence * 1e6), 0);
+  assert.equal(repair.loss_millionths, millionths);
+  assert.deepEqual(sorted(repair.unsatisfiable), errataClasses);
+  assert.deepEqual(repair.preexisting, []);
+  for (const { conflicts } of repair.removed) assert.ok(conflicts.length >= 1);
+  const before = studio.record(integrated).alignment.rows;
+  repaired = studio.applyRepair(repair);
+  assert.equal(repaired.reasoner.mode, "incremental");
+  assert.equal(repaired.reasoner.unsatisfiable, 0);
+  assert.equal(repaired.alignment.rows, before - removed.length);
+  assert.deepEqual(sorted(repaired.feed.removed.map((r) => `${r[0]} ${r[1]}`)), sorted(removed.map((c) => `${c.source} ${c.target}`)));
+  assert.equal(repaired.validator.mode, "incremental");
+  assert.ok(studio.checkReasoner(repaired.version).equal, "incremental reasoning equals a fresh reasoner");
+});
+
+check("rejecting and accepting a correspondence are commits that the indexes follow", () => {
+  const c = studio.candidates.find((x) => x.matcher === "label" && studio.inReference(x));
+  const rejected = studio.reject(c, "main", "carol");
+  assert.equal(rejected.parentVersion, repaired.version);
+  assert.deepEqual(rejected.feed.removed.map((r) => r.slice(0, 2)), [[c.source, c.target]]);
+  const accepted = studio.accept(c, "main", "carol");
+  const row = studio.alignmentOf(accepted.version).find((r) => r.source === c.source && r.target === c.target);
+  assert.deepEqual([row.provenance, row.matcher, row.confidence], ["carol", "curator", 1]);
+  for (const rec of [rejected, accepted]) {
+    assert.equal(rec.reasoner.mode, "incremental");
+    assert.equal(rec.validator.mode, "incremental");
+    assert.equal(rec.alignment.mode, "incremental");
+  }
+  const table = studio.candidateTable(accepted.version);
+  assert.equal(table.find((x) => x.source === c.source && x.target === c.target).held.provenance, "carol");
+  assert.ok(table.some((x) => x.origin === "missed"), "reference pairs the aligner missed are listed");
+  const diff = studio.diff(rejected.version, accepted.version);
+  assert.deepEqual(diff.map((d) => [d.kind, d.triple]), [["added", [c.source, EQUIVALENT_CLASS, c.target]]]);
+  assert.equal(diff[0].after.provenance, "carol");
+});
+
+let conflicts;
+check("two curators' branches merge with one structural conflict", () => {
+  for (const who of m.scenario.branches) {
+    for (const step of studio.pendingSteps(who)) {
+      const rec = studio.applyStep(who, step.index);
+      assert.equal(rec.reasoner.mode, "incremental", `${who}: ${step.message}`);
+      assert.equal(rec.reasoner.unsatisfiable, 0, `each branch stays coherent: ${step.message}`);
+    }
+    assert.deepEqual(studio.pendingSteps(who), []);
+  }
+  const first = studio.merge("main", "alice");
+  assert.ok(first.record, "alice merges cleanly");
+  const second = studio.merge("main", "bob");
+  assert.equal(second.record, undefined);
+  conflicts = second.conflicts;
+  const tb = errata("tuberculosis").classes;
+  assert.equal(conflicts.length, 1);
+  const [c] = conflicts;
+  assert.deepEqual([c.kind, c.edge, c.key, c.base], ["attribute", tb, EQUIVALENT_CLASS, null]);
+  assert.deepEqual([c.ours.attrs.provenance, c.theirs.attrs.provenance], ["alice", "bob"]);
+  assert.throws(() => Studio.resolution({ kind: "node_in_use", node: "x" }, null, false), /cannot be resolved/);
+});
+
+check("resolving keeps one side, and the reasoner finds the semantic conflict the merge cannot see", () => {
+  const out = studio.resolve("main", "bob", conflicts, ["ours"]);
+  assert.ok(out.record);
+  const tb = errata("tuberculosis").classes;
+  const row = studio.alignmentOf(out.record.version).find((r) => r.source === tb[0] && r.target === tb[1]);
+  assert.equal(row.provenance, "alice");
+  // Alice's axiom (every pneumonia is infectious) and Bob's disjointness meet in the merge.
+  const disjoint = m.scenario.bob.flatMap((s) => s.add ?? []).find((t) => t[1].endsWith("#disjointWith"));
+  const clinicTwin = studio.alignmentOf(out.record.version).find((r) => r.target === disjoint[0]).source;
+  const r = studio.reasoning(out.record.version);
+  assert.deepEqual(sorted(r.unsatisfiable), sorted([clinicTwin, disjoint[0]]));
+  const steps = studio.explainClass(out.record.version, disjoint[0]);
+  const asserted = steps.filter((s) => s.kind === "asserted").map((s) => JSON.stringify(s.fact));
+  const alicesAxiom = m.scenario.alice.find((s) => s.revert_after_merge).add[0];
+  assert.ok(asserted.includes(JSON.stringify(disjoint)) && asserted.includes(JSON.stringify(alicesAxiom)));
+  // The repair cannot fix the registry's own incoherence: it is preexisting.
+  const repair = studio.computeRepair(out.record.version);
+  assert.ok(repair.preexisting.includes(disjoint[0]));
+});
+
+check("undoing the merged commit restores coherence, and every index stayed exact", () => {
+  const target = studio.order.find((v) => studio.record(v).scenario?.curator === "alice" && m.scenario.alice[studio.record(v).scenario.index].revert_after_merge);
+  const undone = studio.undo(target, "main");
+  assert.equal(undone.reasoner.mode, "incremental");
+  assert.equal(undone.reasoner.unsatisfiable, 0);
+  const check = studio.checkReasoner(undone.version);
+  assert.ok(check.equal);
+  // After the curators' fixes every case conforms except the injected errors, including the one
+  // the registry's misplaced appendix used to hide.
+  const violating = studio.validation(undone.version).results.filter((x) => x.severity === `${SH}Violation`).map((x) => x.focus_node);
+  assert.deepEqual(sorted(new Set(violating)), sorted(new Set(m.data_errors.map((e) => e.focus))));
+  const fresh = cg.call("index", { snapshot: undone.snapshot, kind: "shacl", shapes: studio.sources.shapes.snapshot });
+  assert.deepEqual(cg.call("index_read", { index: fresh.index }), cg.call("index_read", { index: undone.validator.index }));
+  const sq = cg.call("index", { snapshot: undone.snapshot, kind: "standing_query", query: ALIGNMENT_QUERY, params: { clinic: m.ontologies.clinic.namespace, registry: m.ontologies.registry.namespace, eqc: EQUIVALENT_CLASS, eqp: "http://www.w3.org/2002/07/owl#equivalentProperty" } });
+  assert.deepEqual(cg.call("index_read", { index: sq.index }), cg.call("index_read", { index: undone.alignment.index }));
+  cg.release([], [fresh.index, sq.index]);
+  const timeline = studio.timeline();
+  assert.equal(timeline.length, studio.order.length);
+  assert.ok(timeline.some((t) => t.kind === "merge") && timeline.some((t) => t.kind === "resolve") && timeline.some((t) => t.kind === "undo"));
+  assert.ok(timeline.every((t) => ["build", "incremental", "rebuild"].includes(t.reasoner.mode)));
+});
+
+check("SHACL and Datalog agree on the diagnoses that lead to no disease", () => {
+  const v = main().version;
+  const [example] = QUERY_BACKENDS.find((b) => b.id === "datalog").examples(m);
+  const result = studio.query("datalog", v, example.text, {}, example.show);
+  assert.equal(result.relation, "unexplained");
+  const shacl = studio
+    .validation(v)
+    .results.filter((x) => x.path === DIAGNOSIS && x.constraint_component === `${SH}NodeConstraintComponent`)
+    .map((x) => `${x.focus_node} ${x.value}`);
+  assert.ok(shacl.length > 0);
+  assert.deepEqual(sorted(result.rows.map(([c, d]) => `${c} ${d}`)), sorted(shacl));
+  const tbCase = cg
+    .query(main().snapshot, "MATCH (c)-[r]->(d) WHERE r[$dx] IS NOT NULL AND id(d) = $tb RETURN id(c) ORDER BY id(c) LIMIT 1", {
+      dx: DIAGNOSIS,
+      tb: errata("tuberculosis").classes[1],
+    })
+    .rows[0][0];
+  const reach = studio.query("datalog", v, example.text, {}, "reach");
+  const steps = studio.explainFact(reach, [errata("tuberculosis").classes[1], m.roots.disease]);
+  assert.ok(steps && steps[0].kind === "rule" && acyclic(steps));
+  assert.ok(tbCase.startsWith("http://cases.example/case/"));
+  cg.release([], [result.index, reach.index]);
+});
+
+check("query backends: Cypher examples run, SPARQL is enabled exactly when the engine has it", () => {
+  const v = main().version;
+  const backends = studio.backends();
+  assert.deepEqual(backends.map((b) => b.id), ["cypher", "datalog", "sparql"]);
+  assert.equal(backends.find((b) => b.id === "sparql").enabled, engineSupports(cg, "sparql_query"));
+  for (const example of backends.find((b) => b.id === "cypher").examples) {
+    const out = studio.query("cypher", v, example.text, example.params);
+    assert.ok(Array.isArray(out.rows) && out.columns.length > 0, example.title);
+  }
+  const curated = studio.query("cypher", v, backends[0].examples[1].text, backends[0].examples[1].params);
+  assert.ok(curated.rows.some((r) => r[2] === "alice") && curated.rows.some((r) => r[2] === "bob"));
+  assert.throws(() => studio.query("cypher", v, "MATCH (n RETURN n"), (e) => e.name === "QuerySyntaxError");
+});
+
+check("SPARQL: JSON bindings become node IDs, and three engines agree on the uncoded diagnoses", () => {
+  assert.equal(termOfBinding({ type: "uri", value: "http://ex/a" }), "http://ex/a");
+  assert.equal(termOfBinding({ type: "bnode", value: "b0" }), "_:b0");
+  assert.equal(termOfBinding({ type: "literal", value: 'say "hi"\n', "xml:lang": "en" }), '"say \\"hi\\"\\n"@en');
+  assert.equal(termOfBinding({ type: "literal", value: "41", datatype: "http://www.w3.org/2001/XMLSchema#integer" }), '"41"^^<http://www.w3.org/2001/XMLSchema#integer>');
+  assert.equal(termOfBinding({ type: "literal", value: "x", datatype: "http://www.w3.org/2001/XMLSchema#string" }), '"x"');
+  assert.equal(termOfBinding(undefined), null);
+  assert.equal(parseLiteral(termOfBinding({ type: "literal", value: 'a\\b"c' })).value, 'a\\b"c');
+  const sparql = studio.backends().find((b) => b.id === "sparql");
+  assert.ok(sparql.enabled, "this engine has SPARQL");
+  const v = main().version;
+  const [uncoded, byCurator] = sparql.examples;
+  const rows = studio.query("sparql", v, uncoded.text).rows.map(([c, d]) => `${c} ${d}`);
+  const [datalog] = QUERY_BACKENDS.find((b) => b.id === "datalog").examples(m);
+  const facts = studio.query("datalog", v, datalog.text, {}, datalog.show);
+  assert.deepEqual(sorted(rows), sorted(facts.rows.map(([c, d]) => `${c} ${d}`)));
+  cg.release([], [facts.index]);
+  // Annotations are reifier triples to SPARQL: count the correspondences by provenance.
+  const counts = new Map(studio.query("sparql", v, byCurator.text).rows.map(([who, n]) => [parseLiteral(who).value, Number(parseLiteral(n).value)]));
+  const held = studio.alignmentOf(v);
+  for (const who of new Set(held.map((r) => r.provenance))) {
+    assert.equal(counts.get(who), held.filter((r) => r.provenance === who).length, who);
+  }
+  assert.throws(() => studio.query("sparql", v, "SELECT ?x WHERE { ?x"), (e) => e.name === "QuerySyntaxError");
+});
+
+check("a SPARQL update is one commit, and the validator re-checks only the cases it touched", () => {
+  const sparql = studio.backends().find((b) => b.id === "sparql");
+  const fixIds = sparql.examples.find((e) => e.update && e.text.includes("caseId"));
+  const bad = m.data_errors.filter((e) => e.kind === "bad_case_id").map((e) => e.focus);
+  const before = main();
+  const handles = cg.call("handles");
+  assert.throws(() => studio.update("sparql", "main", "DELETE DATA { <http://ex/a> <http://ex/b> }"), (e) => e.name === "QuerySyntaxError");
+  assert.equal(main().version, before.version, "a failing update commits nothing");
+  assert.deepEqual(cg.call("handles"), handles);
+  const rec = studio.update("sparql", "main", fixIds.text, "Fix malformed case IDs");
+  assert.equal(rec.parentVersion, before.version);
+  assert.deepEqual([rec.update.operations, rec.update.deleted, rec.update.inserted], [1, bad.length, bad.length]);
+  assert.equal(rec.validator.mode, "incremental");
+  assert.equal(rec.validator.stats.affected_focus_nodes, bad.length);
+  const pattern = (v) => studio.validation(v).results.filter((x) => x.constraint_component === `${SH}PatternConstraintComponent`).length;
+  assert.equal(pattern(before.version), bad.length);
+  assert.equal(pattern(rec.version), 0);
+  assert.deepEqual([rec.feed.added, rec.feed.removed], [[], []], "the alignment did not change");
+  assert.equal(rec.reasoner.mode, "incremental");
+  for (const iri of bad) assert.match(studio.cg.query(rec.snapshot, "MATCH (c)-[r]->(i) WHERE id(c) = $c AND r[$k] IS NOT NULL RETURN id(i)", { c: iri, k: "http://cases.example/ns#caseId" }).rows[0][0], /^"C-\d{4}"$/);
+  assert.throws(() => studio.update("cypher", "main", "CREATE (n)"), /no updates/);
+});
+
+check("a watched query reports the rows each later commit adds and removes", () => {
+  const example = studio.backends()[0].examples[1];
+  studio.startWatch("main", example.text, example.params);
+  const c = studio.candidates.find((x) => x.matcher === "synonym" && studio.inReference(x));
+  const rec = studio.accept(c, "main", "dora", 0.8);
+  const [entry] = studio.watch.feed;
+  assert.equal(entry.version, rec.version);
+  assert.equal(entry.mode, "incremental");
+  assert.deepEqual(entry.added.map((r) => r.slice(0, 3)), [[c.source, c.target, "dora"]]);
+  assert.deepEqual(entry.removed, []);
+  studio.stopWatch();
+});
+
+check("exports keep the provenance and read back to the same content", () => {
+  const head = main();
+  const info = cg.call("info", { snapshot: head.snapshot });
+  for (const format of ["turtle", "trig", "nquads"]) {
+    const out = studio.exportText(head.version, format);
+    assert.equal(out.triples, head.triples);
+    const back = cg.call("rdf_parse", { data: out.data, format });
+    assert.equal(back.digest, info.digest, `${format} round trip`);
+    cg.release([back.snapshot]);
+  }
+  const turtle = studio.exportText(head.version, "turtle");
+  assert.match(turtle.data, /attr:provenance "alice"/);
+  assert.match(turtle.data, /attr:matcher "synonym"/);
+  const closed = studio.exportText(head.version, "turtle", true);
+  assert.equal(closed.triples, head.triples + head.reasoner.inferred);
+  assert.match(closed.data, /attr:inferred true/);
+  assert.match(studio.reportTurtle(head.version), /sh:conforms false/);
+});
+
+check("the figures of the sources agree with independent counts", () => {
+  const root = studio.record(studio.order[0]);
+  const clinic = studio.sourceStats("clinic");
+  // The reasoner's named classes are the clinic's plus owl:Thing and owl:Nothing.
+  assert.equal(clinic.classes + 2, root.reasoner.classes);
+  assert.equal(clinic.triples, cg.content(studio.sources.clinic.snapshot).parallel.length);
+  assert.deepEqual(clinic.unlabeled, []);
+  const count = (text, pattern) => text.split("\n").filter((l) => pattern.test(l)).length;
+  const cases = studio.caseStats();
+  assert.equal(cases.cases, count(bundle.texts.cases, /^\s+a case:Case/));
+  assert.equal(cases.patients, count(bundle.texts.cases, /^\s+a case:Patient/));
+  assert.deepEqual(cases.bySource.map(([s]) => s), ["clinic", "registry"]);
+  assert.equal(cases.bySource.reduce((n, [, k]) => n + k, 0), cases.cases);
+  const shapes = studio.shapeStats();
+  assert.equal(shapes.length, count(bundle.texts.shapes, /^shape:\w+ a sh:NodeShape/));
+  const caseShape = shapes.find((s) => s.shape.endsWith("#Case"));
+  assert.deepEqual(caseShape.targets, ["http://cases.example/ns#Case"]);
+  assert.equal(caseShape.properties, 6);
+  assert.equal(shapes.find((s) => s.shape.endsWith("#ClassLabel")).severity, `${SH}Warning`);
+});
+
+check("names: labels of both ontologies, case IDs and compact IRIs", () => {
+  const [a, b] = errata("tuberculosis").classes;
+  assert.equal(studio.name(a), "Tuberculosis");
+  assert.equal(studio.name(b), "TB");
+  assert.deepEqual([studio.ontologyName(a), studio.ontologyName(b)], ["Clinic", "Registry"]);
+  assert.equal(studio.name(`${m.prefixes.c}0001`), "C-0001");
+  assert.equal(studio.name(SUBCLASS), "rdfs:subClassOf");
+  assert.equal(studio.name(`${ATTR}x`), "attr:x");
+  assert.equal(cg.query(main().snapshot, TRIPLE_COUNT).rows[0][0], main().triples);
+});
+
+console.log(`${checks} ontology studio checks passed`);

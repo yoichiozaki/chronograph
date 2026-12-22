@@ -1,0 +1,1091 @@
+// Ontology Studio: the page. Every number shown here comes from an engine response held by
+// studio.js (or from timing an engine call); this file only renders and wires the controls.
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import { ChronographError, Float64, load } from "../../playground/chronograph.js";
+import { curie, EQUIVALENT_CLASS, MAIN, numeric, parseLiteral, SH, Studio } from "./studio.js";
+
+const $ = (id) => document.getElementById(id);
+const VIEWS = ["sources", "alignment", "reasoning", "repair", "validation", "curators", "query", "export", "history"];
+const CURATORS = ["alice", "bob"];
+let studio = null;
+
+const S = {
+  view: "sources",
+  branch: MAIN,
+  version: null,
+  search: { clinic: "", registry: "" },
+  alignment: { filter: "all", text: "" },
+  validation: { severity: "all", text: "" },
+  explained: new Map(), // key -> steps shown below an item
+  check: null,
+  repair: null,
+  merge: null,
+  query: { backend: "cypher", example: 0, text: "", params: "{}", result: null, error: null, explained: null },
+  exported: null,
+  diff: null,
+};
+
+// ---------------------------------------------------------------- helpers
+
+function h(tag, props = {}, ...children) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(props ?? {})) {
+    if (v === undefined || v === null || v === false) continue;
+    if (k === "class") e.className = v;
+    else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else if (k === "value") e.value = v;
+    else e.setAttribute(k, v === true ? "" : v);
+  }
+  for (const c of children.flat(Infinity)) if (c !== null && c !== undefined && c !== false) e.append(c instanceof Node ? c : String(c));
+  return e;
+}
+
+function fmt(n, digits = 0) {
+  if (n === null || n === undefined) return "–";
+  if (typeof n === "bigint") return n.toLocaleString("en-US");
+  return Number(n).toLocaleString("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits });
+}
+const ms = (x) => (x === undefined || x === null ? "–" : `${fmt(x, x < 10 ? 2 : 1)} ms`);
+const ratio = (x) => (x === null || x === undefined || Number.isNaN(x) ? "–" : fmt(x, 3));
+const plural = (n, one, many = `${one}s`) => `${fmt(n)} ${n === 1 ? one : many}`;
+
+function term(id) {
+  const name = studio.name(id);
+  const which = studio.ontologyName(id);
+  const title = id;
+  const badge = which ? h("span", { class: `ns ${which.toLowerCase()}` }, h("span", { class: "sr" }, " ("), which, h("span", { class: "sr" }, ")")) : null;
+  return h("span", { class: "term", title }, name, badge);
+}
+
+const chip = (text, cls = "") => h("span", { class: `chip ${cls}` }, text);
+const stat = (value, label) => h("div", { class: "stat" }, h("b", {}, value), h("span", {}, label));
+const button = (label, onclick, props = {}) => h("button", { type: "button", class: "act", onclick, ...props }, label);
+
+function table(caption, head, rows, numericCols = []) {
+  return h(
+    "table",
+    {},
+    caption ? h("caption", {}, caption) : null,
+    h("thead", {}, h("tr", {}, head.map((x, i) => h("th", { scope: "col", class: numericCols.includes(i) ? "num" : null }, x)))),
+    h(
+      "tbody",
+      {},
+      rows.map((r) =>
+        h(
+          "tr",
+          { class: r.class ?? null },
+          (r.cells ?? r).map((x, i) => h("td", { class: numericCols.includes(i) ? "num" : null }, x)),
+        ),
+      ),
+    ),
+  );
+}
+
+function setStatus(text) {
+  $("status").textContent = text;
+}
+
+function describeError(e) {
+  if (!(e instanceof ChronographError)) return String(e?.message ?? e);
+  let text = `${e.name}: ${e.message}`;
+  for (const c of e.details.conflicts ?? []) text += `\n  • ${c.message}`;
+  return text;
+}
+
+function showError(e) {
+  const box = $("alert");
+  box.hidden = !e;
+  box.textContent = e ? describeError(e) : "";
+}
+
+/** Runs an action that may commit, then shows its result; keeps the focus where it was. */
+function act(fn) {
+  showError(null);
+  const main = $("studio");
+  main.setAttribute("aria-busy", "true");
+  try {
+    const message = fn();
+    if (message) setStatus(message);
+  } catch (e) {
+    showError(e);
+  } finally {
+    main.setAttribute("aria-busy", "false");
+    render();
+  }
+}
+
+/** The status line for a new version: what moved and how. */
+function moved(rec) {
+  const parts = [`${rec.message} → version ${rec.version} on ${rec.branch}`];
+  parts.push(`reasoner ${rec.reasoner.mode} (${ms(rec.timing.reasoner)})`);
+  parts.push(`validator ${rec.validator.mode} (${ms(rec.timing.validator)})`);
+  parts.push(`alignment query ${rec.alignment.mode} (${ms(rec.timing.alignment)})`);
+  return parts.join(" · ");
+}
+
+function committed(rec) {
+  S.branch = rec.branch;
+  S.version = rec.version;
+  return moved(rec);
+}
+
+const curatorOf = (branch) => (branch === MAIN ? "curator" : branch);
+const viewed = () => studio.record(S.version);
+
+/** A button that saves `text` as a file (a blob URL made on demand and released at once). */
+function download(name, text, type = "text/plain") {
+  return button(`Download ${name}`, () => {
+    const url = URL.createObjectURL(new Blob([text], { type: `${type};charset=utf-8` }));
+    const a = h("a", { href: url, download: name });
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 0);
+  });
+}
+
+// ---------------------------------------------------------------- explanations
+
+function factText(step) {
+  const f = step.fact;
+  const corr = step.relation === "triple" && f[1] === EQUIVALENT_CLASS && studio.ontologyName(f[0]) && studio.ontologyName(f[2]);
+  switch (step.relation) {
+    case "triple":
+      return h("span", { class: corr ? "corr" : null }, term(f[0]), " ", h("span", { class: "mono" }, curie(f[1], studio.prefixes)), " ", term(f[2]));
+    case "unsat":
+      return h("span", {}, term(f[0]), " is unsatisfiable");
+    case "ptype":
+      return h("span", {}, "an instance of ", term(f[0]), " is a ", term(f[1]));
+    case "pval":
+      return h("span", {}, "an instance of ", term(f[0]), " has ", h("span", { class: "mono" }, curie(f[1], studio.prefixes)), " ", term(f[2]));
+    case "class":
+      return h("span", {}, term(f[0]), " is a class");
+    case "inconsistent":
+      return h("span", {}, "inconsistency ", h("span", { class: "mono" }, f[0]), ": ", f.slice(1).filter((x) => x !== "").map((x, i) => [i ? ", " : "", term(x)]));
+    default:
+      return h("span", { class: "mono" }, `${step.relation}(${f.map((x) => (typeof x === "string" ? curie(x, studio.prefixes) : String(x))).join(", ")})`);
+  }
+}
+
+/** A derivation as nested lists: the conclusion first, then its premises; a step that several
+ * steps share is spelled out once and referenced by number elsewhere. */
+function derivation(steps, datalog = false) {
+  const rules = datalog ? null : studio.ruleTable();
+  const shown = new Set();
+  const item = (i) => {
+    const s = steps[i];
+    if (shown.has(i)) return h("li", {}, h("span", { class: "muted" }, `(step ${i + 1}, above)`), " ", datalog ? s.relation : factText(s));
+    shown.add(i);
+    const rule = datalog ? (s.kind === "rule" ? s.text : s.kind) : s.rule;
+    const note = rules?.get(s.rule)?.note ?? rules?.get(String(s.rule).replace(/^class:/, ""))?.note;
+    const text = datalog
+      ? h("span", { class: "mono" }, `${s.relation}(${s.fact.map((x) => (typeof x === "string" ? curie(x, studio.prefixes) : String(x))).join(", ")})`)
+      : factText(s);
+    return h(
+      "li",
+      {},
+      h("span", { class: "muted small" }, `${i + 1}. `),
+      text,
+      " ",
+      rule ? h("span", { class: "rule chip", title: note ?? null }, rule) : null,
+      " ",
+      h("span", { class: "muted small" }, s.kind),
+      s.premises?.length ? h("ol", { class: "why" }, s.premises.map(item)) : null,
+    );
+  };
+  return h("ol", { class: "why", "aria-label": "Derivation" }, item(0));
+}
+
+function explainToggle(key, label, fn) {
+  const open = S.explained.has(key);
+  return [
+    h("button", { type: "button", class: "link", "aria-expanded": String(open), id: `why-${key}`, onclick: () => act(() => {
+      if (open) S.explained.delete(key);
+      else S.explained.set(key, fn());
+      return null;
+    }) }, open ? "Hide the explanation" : label),
+    open ? (S.explained.get(key) ? derivation(S.explained.get(key)) : h("p", { class: "muted" }, "No derivation.")) : null,
+  ];
+}
+
+// ---------------------------------------------------------------- header
+
+function renderKpis() {
+  const rec = viewed();
+  const c = studio.sourceStats("clinic");
+  const r = studio.sourceStats("registry");
+  const evaluation = studio.evaluate(rec.version);
+  const validation = studio.validation(rec.version);
+  const t = (step) => studio.timings.find((x) => x.step === step)?.ms;
+  const items = [
+    ["Clinic", `${fmt(c.classes)} classes`, `${fmt(c.triples)} triples · ${fmt(c.synonyms)} synonyms`],
+    ["Registry", `${fmt(r.classes)} classes`, `${fmt(r.triples)} triples · ${fmt(r.unlabeled.length)} without a label`],
+    ["Alignment", plural(rec.alignment.rows, "correspondence"), `F1 ${ratio(evaluation.f1)} · precision ${ratio(evaluation.precision)} · recall ${ratio(evaluation.recall)}`],
+    ["Reasoning", plural(rec.reasoner.unsatisfiable, "unsatisfiable class", "unsatisfiable classes"), `${plural(rec.reasoner.inconsistencies, "inconsistency", "inconsistencies")} · ${fmt(rec.reasoner.triples)} entailed triples`],
+    ["Validation", plural(validation.violations, "violation"), `${plural(validation.warnings, "warning")} · ${fmt(rec.validator.focus_nodes)} focus nodes`],
+    ["Timings", `${ms(t("align"))} align`, `load ${ms(t("load"))} · reason ${ms(t("reason (integrated)"))} · integrate ${ms(t("integrate"))}`],
+  ];
+  $("kpis").replaceChildren(...items.map(([k, v, small]) => h("div", {}, h("dt", {}, k), h("dd", {}, v, h("small", {}, small)))));
+}
+
+function renderBar() {
+  const branch = $("branch");
+  branch.replaceChildren(...[...studio.branches.keys()].map((b) => h("option", { value: b, selected: b === S.branch }, `${b} (head ${studio.branches.get(b)})`)));
+  const version = $("version");
+  version.replaceChildren(
+    ...studio.order.map((v) => {
+      const rec = studio.record(v);
+      return h("option", { value: v, selected: v === S.version }, `${v} · ${rec.branch} · ${rec.message}`);
+    }),
+  );
+}
+
+// ---------------------------------------------------------------- sources
+
+function classTree(name) {
+  const stats = studio.sourceStats(name);
+  const { vocab } = stats;
+  const query = S.search[name].trim().toLowerCase();
+  const children = new Map();
+  const roots = [];
+  for (const c of vocab.classes) {
+    const ps = (vocab.parents.get(c) ?? []).filter((p) => vocab.classes.has(p));
+    if (!ps.length) roots.push(c);
+    for (const p of ps) children.set(p, [...(children.get(p) ?? []), c]);
+  }
+  const label = (c) => vocab.labels.get(c) ?? curie(c, studio.prefixes);
+  const byLabel = (a, b) => label(a).localeCompare(label(b));
+  const matches = (c) => [label(c), ...(vocab.synonyms.get(c) ?? []), curie(c, studio.prefixes)].some((x) => x.toLowerCase().includes(query));
+  const keep = new Map();
+  const visit = (c, depth) => {
+    if (depth > 40) return false;
+    if (keep.has(c)) return keep.get(c);
+    const any = (children.get(c) ?? []).map((x) => visit(x, depth + 1)).some(Boolean);
+    const ok = !query || matches(c) || any;
+    keep.set(c, ok);
+    return ok;
+  };
+  roots.forEach((c) => visit(c, 0));
+  const node = (c, depth) => {
+    if (!keep.get(c)) return null;
+    const syn = vocab.synonyms.get(c);
+    const text = [
+      query && matches(c) ? h("mark", {}, label(c)) : label(c),
+      syn ? h("span", { class: "syn" }, ` (${syn.join("; ")})`) : null,
+      vocab.labels.has(c) ? null : h("span", { class: "syn" }, " no label"),
+    ];
+    const kids = (children.get(c) ?? []).filter((x) => keep.get(x)).sort(byLabel);
+    if (!kids.length || depth > 40) return h("div", { class: "leaf", title: c }, text);
+    return h("details", { open: query ? true : depth < 1 }, h("summary", { title: c }, text, h("span", { class: "syn" }, ` · ${kids.length}`)), kids.map((k) => node(k, depth + 1)));
+  };
+  return h("div", { class: "tree", role: "group", "aria-label": `Classes of the ${name}` }, roots.sort(byLabel).map((c) => node(c, 0)));
+}
+
+function sourceCard(name) {
+  const o = studio.m.ontologies[name];
+  const s = studio.sourceStats(name);
+  const id = `search-${name}`;
+  return h(
+    "div",
+    { class: "box" },
+    h("h3", {}, o.title, " ", h("span", { class: `term` }, h("span", { class: `ns ${o.short.toLowerCase()}` }, o.short))),
+    h("p", { class: "small muted" }, h("span", { class: "mono" }, o.iri), " · prefix ", h("span", { class: "mono" }, `${o.prefix}:`)),
+    h("div", { class: "stats" }, stat(fmt(s.triples), "triples"), stat(fmt(s.classes), "classes"), stat(fmt(s.properties), "properties"), stat(fmt(s.synonyms), "synonyms"), stat(fmt(s.unlabeled.length), "classes without a label")),
+    h("label", { for: id }, "Find a class "),
+    h("input", {
+      type: "search",
+      id,
+      value: S.search[name],
+      placeholder: "label, synonym or IRI",
+      oninput: (e) => {
+        S.search[name] = e.target.value;
+        const tree = classTree(name);
+        e.target.closest(".box").querySelector(".tree").replaceWith(tree);
+      },
+    }),
+    classTree(name),
+    h("p", { class: "small" }, h("a", { href: `data/${studio.m.files[name]}` }, `${studio.m.files[name]}`), " (Turtle, as generated)"),
+  );
+}
+
+function renderSources(panel) {
+  const cases = studio.caseStats();
+  const shapes = studio.shapeStats();
+  panel.replaceChildren(
+    h("h2", { tabindex: "-1" }, "Sources"),
+    h("p", {}, "The clinic's classification is the root of the curated lineage; the case reports are its first commit, and the registry is integrated through the alignment in the next. The registry keeps its own lineage: it is a source, not a branch."),
+    h("div", { class: "grid2" }, sourceCard("clinic"), sourceCard("registry")),
+    h(
+      "div",
+      { class: "grid2" },
+      h(
+        "div",
+        { class: "box" },
+        h("h3", {}, "Case reports"),
+        h("div", { class: "stats" }, stat(fmt(cases.cases), "cases"), stat(fmt(cases.patients), "patients"), ...cases.bySource.map(([s, n]) => stat(fmt(n), `coded by the ${s}`)), stat(fmt(cases.triples), "triples with the clinic")),
+        h("p", { class: "small" }, "Each case has an ID, a patient, an onset date, a diagnosis code of either ontology and often a site. Some reports carry deliberate errors for the validator to find. ", h("a", { href: `data/${studio.m.files.cases}` }, studio.m.files.cases)),
+      ),
+      h(
+        "div",
+        { class: "box" },
+        h("h3", {}, "SHACL shapes"),
+        table(null, ["Shape", "Targets", "Property shapes", "Severity"], shapes.map((s) => [curie(s.shape, studio.prefixes), s.targets.map((t) => curie(t, studio.prefixes)).join(", ") || "referenced", fmt(s.properties), s.severity ? curie(s.severity, studio.prefixes) : "sh:Violation"]), [2]),
+        h("p", { class: "small" }, "A diagnosis must lead to the clinic's Disease or Injury, and a site to its Anatomical entity, through subclass links and the alignment's equivalences in either direction. ", h("a", { href: `data/${studio.m.files.shapes}` }, studio.m.files.shapes)),
+      ),
+    ),
+    h(
+      "div",
+      { class: "box" },
+      h("h3", {}, "Engine timings in this tab"),
+      table(null, ["Step", "Time"], studio.timings.map((t) => [t.step, ms(t.ms)]), [1]),
+      h("p", { class: "small muted" }, "Measured around each engine call with performance.now(). The manifest of the data, with the reference alignment and the injected errors: ", h("a", { href: "data/bundle.json" }, "bundle.json"), "."),
+    ),
+  );
+}
+
+// ---------------------------------------------------------------- alignment
+
+function renderAlignment(panel) {
+  const rec = viewed();
+  const e0 = studio.candidateEvaluation;
+  const e1 = studio.evaluate(rec.version);
+  const rows = studio.candidateTable(rec.version);
+  const f = S.alignment;
+  const text = f.text.trim().toLowerCase();
+  const visible = rows.filter((r) => {
+    if (f.filter === "held" && !r.held) return false;
+    if (f.filter === "absent" && (r.held || r.origin === "missed")) return false;
+    if (f.filter === "wrong" && r.reference) return false;
+    if (f.filter === "missed" && r.origin !== "missed") return false;
+    if (f.filter === "curated" && !(r.held && r.held.provenance !== "aligner")) return false;
+    if (!text) return true;
+    return [r.source, r.target, studio.name(r.source), studio.name(r.target)].some((x) => x.toLowerCase().includes(text));
+  });
+  const head = studio.head(S.branch);
+  const where = head.version === rec.version ? S.branch : `${S.branch} (head ${head.version})`;
+  const thresholdId = "align-threshold";
+  panel.replaceChildren(
+    h("h2", { tabindex: "-1" }, "Alignment"),
+    h("p", {}, "The aligner proposes candidates from labels, synonyms and the subclass structure. A version holds the correspondences whose axioms it contains; accepting or rejecting one is a commit on the selected branch, recorded with the curator's provenance as annotations of the axiom."),
+    h(
+      "div",
+      { class: "grid2" },
+      h("div", { class: "box" }, h("h3", {}, "Candidates of the aligner"), h("div", { class: "stats" }, stat(fmt(studio.candidates.length), "candidates"), stat(ratio(e0.precision), "precision"), stat(ratio(e0.recall), "recall"), stat(ratio(e0.f1), "F1"))),
+      h("div", { class: "box" }, h("h3", {}, `Held by version ${rec.version}`), h("div", { class: "stats" }, stat(fmt(rec.alignment.rows), "correspondences"), stat(ratio(e1.precision), "precision"), stat(ratio(e1.recall), "recall"), stat(ratio(e1.f1), "F1"))),
+    ),
+    h(
+      "div",
+      { class: "box" },
+      h("div", { class: "row" },
+        h("label", { for: thresholdId }, "Threshold "),
+        h("input", { type: "number", id: thresholdId, min: "0", max: "1", step: "0.05", value: String(studio.alignOptions?.threshold ?? 0.6) }),
+        h("label", {}, h("input", { type: "checkbox", id: "align-structural", checked: studio.alignOptions?.structural !== false }), " structural matchers"),
+        button("Run the aligner again", () => act(() => {
+          const threshold = Number($(thresholdId).value);
+          const found = studio.align({ threshold, structural: $("align-structural").checked });
+          return `The aligner proposed ${plural(found.length, "candidate")} in ${ms(studio.timings.at(-1).ms)}; the curated versions are unchanged.`;
+        })),
+      ),
+      h("div", { class: "row" },
+        h("label", { for: "align-filter" }, "Show "),
+        h("select", { id: "align-filter", onchange: (e) => { S.alignment.filter = e.target.value; render(); } },
+          [["all", "all"], ["held", "held by this version"], ["absent", "candidates not held"], ["wrong", "not in the reference"], ["missed", "reference pairs the aligner missed"], ["curated", "written by a curator"]]
+            .map(([v, l]) => h("option", { value: v, selected: f.filter === v }, l))),
+        h("label", { for: "align-text" }, "Search "),
+        h("input", { type: "search", id: "align-text", value: f.text, oninput: (e) => { S.alignment.text = e.target.value; render(); } }),
+        h("span", { class: "muted small" }, `${fmt(visible.length)} of ${fmt(rows.length)} rows`),
+      ),
+      h(
+        "div",
+        { class: "scroll" },
+        table(
+          `Commits go to ${where} as ${curatorOf(S.branch)}`,
+          ["Clinic", "Registry", "Confidence", "Evidence", "Reference", `Held by ${rec.version}`, "Action"],
+          visible.map((r, i) => {
+            const label = `${studio.name(r.source)} = ${studio.name(r.target)}`;
+            const action = r.held
+              ? button("Reject", () => act(() => committed(studio.reject(r, S.branch, curatorOf(S.branch)))), { id: `rej-${i}`, "aria-label": `Reject ${label} on ${S.branch}` })
+              : button("Accept", () => act(() => committed(studio.accept(r, S.branch, curatorOf(S.branch)))), { id: `acc-${i}`, "aria-label": `Accept ${label} on ${S.branch}` });
+            const confidence = r.confidence === null ? "–" : h("div", { class: "bar-cell" }, h("i", { style: `width:${Math.round(numeric(r.confidence) * 100)}%` }), h("span", {}, fmt(numeric(r.confidence), 3)));
+            return {
+              class: r.held ? "held" : null,
+              cells: [
+                term(r.source),
+                term(r.target),
+                confidence,
+                r.matcher ?? (r.origin === "missed" ? "not found" : r.origin),
+                r.reference ? chip("yes", "yes") : chip("no", "no"),
+                r.held ? (r.held.provenance ?? "held") : "–",
+                action,
+              ],
+            };
+          }),
+        ),
+      ),
+    ),
+  );
+}
+
+// ---------------------------------------------------------------- reasoning
+
+function statsTable(stats, keys) {
+  return table(null, ["Counter", "Value"], keys.filter((k) => k in stats).map((k) => [k.replaceAll("_", " "), stats[k] === null ? "–" : fmt(stats[k])]), [1]);
+}
+
+function modeLine(index, time) {
+  return h("p", {}, "Mode ", chip(index.mode, index.mode), ` in ${ms(time)}`, index.stats.reason ? h("span", { class: "small muted" }, ` — ${index.stats.reason}`) : null);
+}
+
+function renderReasoning(panel) {
+  const rec = viewed();
+  const r = studio.reasoning(rec.version);
+  const s = r.summary;
+  const check = S.check && S.check.version === rec.version ? S.check : null;
+  panel.replaceChildren(
+    h("h2", { tabindex: "-1" }, "Reasoning"),
+    h("p", {}, "An OWL 2 RL reasoner (Datalog rules from the specification) built once on the clinic's ontology follows every version with index_at: insertions and deletions are maintained incrementally, and a change too large for its work budget rebuilds with the reason recorded. Class-level rules decide which named classes can have no instance."),
+    h(
+      "div",
+      { class: "grid2" },
+      h(
+        "div",
+        { class: "box" },
+        h("h3", {}, `Version ${rec.version}`),
+        h("div", { class: "stats" }, stat(fmt(s.triples), "entailed triples"), stat(fmt(s.inferred), "inferred"), stat(fmt(s.classes), "classes"), stat(fmt(s.facts), "facts"), stat(fmt(s.unsatisfiable), "unsatisfiable"), stat(fmt(s.inconsistencies), "inconsistencies")),
+        modeLine(s, r.ms),
+        statsTable(s.stats, ["version_steps", "changed_facts", "inserted_facts", "deleted_facts", "overdeleted_facts", "rederived_facts", "derivations", "iterations", "work", "copied_blocks"]),
+      ),
+      h(
+        "div",
+        { class: "box" },
+        h("h3", {}, "Incremental equals fresh"),
+        h("p", { class: "small" }, "Builds a new reasoner on the viewed version and compares every count and the lists of unsatisfiable classes and inconsistencies with the reasoner that followed the history."),
+        button("Compare with a fresh reasoner", () => act(() => {
+          const out = studio.checkReasoner(rec.version);
+          S.check = { ...out, version: rec.version };
+          return out.equal ? `Equal: fresh ${ms(out.freshMs)}, incremental ${ms(out.incrementalMs)}.` : "Different results: please report this.";
+        }), { id: "check-reasoner", class: "act primary" }),
+        check
+          ? h("div", { class: "stats" }, stat(check.equal ? "equal" : "DIFFERENT", "results"), stat(ms(check.freshMs), "fresh build"), stat(ms(check.incrementalMs), `${check.incremental.mode} update`))
+          : null,
+      ),
+    ),
+    h(
+      "div",
+      { class: "box" },
+      h("h3", {}, `Unsatisfiable classes (${fmt(r.unsatisfiable.length)})`),
+      r.unsatisfiable.length
+        ? h("ul", {}, r.unsatisfiable.map((c) => h("li", {}, term(c), " ", h("span", { class: "mono small muted" }, curie(c, studio.prefixes)), " · ", explainToggle(`unsat-${rec.version}-${c}`, "Explain", () => studio.explainClass(rec.version, c)))))
+        : h("p", { class: "muted" }, "None: the integrated ontology is coherent."),
+    ),
+    h(
+      "div",
+      { class: "box" },
+      h("h3", {}, `Inconsistencies (${fmt(r.inconsistencies.length)})`),
+      r.inconsistencies.length
+        ? h("ul", {}, r.inconsistencies.map((x, i) => h("li", {}, h("span", { class: "mono" }, x.rule), " ", x.terms.map((t, k) => [k ? ", " : "", term(t)]), " · ", explainToggle(`inc-${rec.version}-${i}`, "Explain", () => studio.explainInconsistency(rec.version, x)))))
+        : h("p", { class: "muted" }, "None."),
+    ),
+  );
+}
+
+// ---------------------------------------------------------------- repair
+
+function renderRepair(panel) {
+  const rec = viewed();
+  const result = S.repair;
+  const stale = result && result.version !== rec.version;
+  const children = [
+    h("h2", { tabindex: "-1" }, "Repair"),
+    h("p", {}, "The repair reads every correspondence the viewed version holds as its OWL axiom and finds the correspondences to remove so that no class becomes unsatisfiable, losing as little confidence as possible (exact: a minimum-weight hitting set of the conflicts; greedy: in order of confidence). It reasons over the version's own ontologies, curators' fixes included. Applying it is a commit."),
+    h(
+      "div",
+      { class: "box row" },
+      h("label", { for: "repair-method" }, "Method "),
+      h("select", { id: "repair-method" }, ["auto", "exact", "greedy"].map((m) => h("option", { value: m, selected: (result?.method ?? "auto") === m }, m))),
+      button(`Compute the repair of version ${rec.version}`, () => act(() => {
+        S.repair = studio.computeRepair(rec.version, $("repair-method").value);
+        return `Repair computed in ${ms(S.repair.ms)}: ${plural(S.repair.removed.length, "correspondence")} to remove.`;
+      }), { class: "act primary", id: "compute-repair" }),
+    ),
+  ];
+  if (result) {
+    const removed = result.removed.map(({ index, conflicts }) => ({ c: result.alignment[index], conflicts }));
+    children.push(
+      h(
+        "div",
+        { class: "box" },
+        h("h3", {}, `Repair of version ${result.version}`, stale ? h("span", { class: "muted small" }, ` (viewing ${rec.version})`) : null),
+        h("div", { class: "stats" }, stat(result.method, "method"), stat(result.optimal ? "yes" : "no", "optimal"), stat(fmt(result.loss, 3), "confidence lost"), stat(fmt(result.removed.length), "removed"), stat(fmt(result.conflicts.length), "conflicts"), stat(fmt(result.unsatisfiable.length), "classes it fixes"), stat(fmt(result.preexisting.length), "unsatisfiable anyway"), stat(fmt(result.updates), "reasoner updates"), stat(ms(result.ms), "time")),
+        result.reason ? h("p", { class: "small muted" }, result.reason) : null,
+        removed.length
+          ? table("Correspondences to remove", ["Clinic", "Registry", "Confidence", "Evidence", "Reference", "Resolves"], removed.map(({ c, conflicts }) => [term(c.source), term(c.target), fmt(c.confidence, 3), c.matcher, studio.inReference(c) ? chip("yes", "yes") : chip("no", "no"), conflicts.map((k) => `#${k + 1}`).join(" ")]), [2])
+          : h("p", { class: "muted" }, "Nothing to remove: the alignment makes no class unsatisfiable."),
+        removed.length
+          ? button(`Apply: commit the removals on ${S.branch}`, () => act(() => {
+            const out = studio.applyRepair(result, S.branch);
+            S.repair = null;
+            return committed(out);
+          }), { class: "act primary", id: "apply-repair", disabled: stale && studio.head(S.branch).version !== result.version })
+          : null,
+      ),
+    );
+    if (result.conflicts.length) {
+      children.push(
+        h(
+          "div",
+          { class: "box" },
+          h("h3", {}, "Conflicts"),
+          h("ol", {}, result.conflicts.map((k, i) => h("li", { id: `conflict-${i}` },
+            term(k.class), " becomes unsatisfiable with ",
+            k.correspondences.map((j, n) => [n ? " and " : "", term(result.alignment[j].source), " = ", term(result.alignment[j].target), ` (${fmt(result.alignment[j].confidence, 3)})`]),
+            h("details", {}, h("summary", {}, "Derivation"), derivation(k.explanation)),
+          ))),
+        ),
+      );
+    }
+    if (result.preexisting.length) {
+      children.push(
+        h(
+          "div",
+          { class: "box" },
+          h("h3", {}, "Unsatisfiable without the alignment"),
+          h("p", { class: "small" }, "These classes are unsatisfiable in the ontologies themselves: removing correspondences cannot help; a change of the ontologies (or undoing one) can."),
+          h("ul", {}, result.preexisting.map((c) => h("li", {}, term(c), " · ", explainToggle(`pre-${result.version}-${c}`, "Explain", () => studio.explainClass(result.version, c))))),
+        ),
+      );
+    }
+  }
+  panel.replaceChildren(...children);
+}
+
+// ---------------------------------------------------------------- validation
+
+function renderValidation(panel) {
+  const rec = viewed();
+  const v = studio.validation(rec.version);
+  const s = v.summary;
+  const f = S.validation;
+  const text = f.text.trim().toLowerCase();
+  const rows = v.results.filter((r) => {
+    if (f.severity !== "all" && r.severity !== `${SH}${f.severity}`) return false;
+    if (!text) return true;
+    return [r.focus_node, r.path ?? "", r.value ?? "", studio.name(r.focus_node), r.value ? studio.name(r.value) : "", r.constraint_component, ...r.messages].some((x) => x.toLowerCase().includes(text));
+  });
+  const report = S.report && S.report.version === rec.version ? S.report : null;
+  panel.replaceChildren(
+    h("h2", { tabindex: "-1" }, "Validation"),
+    h("p", {}, "A SHACL validator built once follows every version: an update finds the focus nodes whose validation can read a changed triple (a backward search over the shapes' paths), validates only those again and keeps every other result. The diagnosis check walks subclass links and the alignment's equivalences, so curating the alignment changes which cases conform."),
+    h(
+      "div",
+      { class: "grid2" },
+      h(
+        "div",
+        { class: "box" },
+        h("h3", {}, `Version ${rec.version}`),
+        h("div", { class: "stats" }, stat(v.conforms ? "yes" : "no", "conforms"), stat(fmt(v.violations), "violations"), stat(fmt(v.warnings), "warnings"), stat(fmt(s.focus_nodes), "focus nodes")),
+        modeLine(s, v.ms),
+        statsTable(s.stats, ["version_steps", "changed_triples", "affected_focus_nodes", "validated_focus_nodes", "inserted_results", "removed_results", "search_steps", "work", "copied_blocks"]),
+      ),
+      h(
+        "div",
+        { class: "box" },
+        h("h3", {}, "Report graph"),
+        h("p", { class: "small" }, "The validation report as RDF (sh:ValidationReport), written by the engine."),
+        button("Write the report as Turtle", () => act(() => {
+          S.report = { version: rec.version, text: studio.reportTurtle(rec.version) };
+          return `Report of version ${rec.version}: ${fmt(S.report.text.length)} characters.`;
+        }), { id: "write-report" }),
+        report ? download(`report-${rec.version.replace(":", "-")}.ttl`, report.text, "text/turtle") : null,
+      ),
+    ),
+    h(
+      "div",
+      { class: "box" },
+      h("div", { class: "row" },
+        h("label", { for: "val-severity" }, "Severity "),
+        h("select", { id: "val-severity", onchange: (e) => { S.validation.severity = e.target.value; render(); } },
+          [["all", "all"], ["Violation", "violations"], ["Warning", "warnings"]].map(([x, l]) => h("option", { value: x, selected: f.severity === x }, l))),
+        h("label", { for: "val-text" }, "Search "),
+        h("input", { type: "search", id: "val-text", value: f.text, oninput: (e) => { S.validation.text = e.target.value; render(); } }),
+        h("span", { class: "muted small" }, `${fmt(rows.length)} of ${fmt(v.results.length)} results`),
+      ),
+      h("div", { class: "scroll" }, table(null, ["Focus node", "Path", "Value", "Constraint", "Severity", "Message"], rows.map((r) => [
+        term(r.focus_node),
+        r.path ? h("span", { class: "mono" }, curie(r.path, studio.prefixes)) : "–",
+        r.value ? term(r.value) : "–",
+        r.constraint_component.replace(SH, "sh:"),
+        r.severity === `${SH}Warning` ? chip("warning", "warning") : chip(r.severity.replace(SH, "").toLowerCase(), "rebuild"),
+        r.messages.map((x) => parseLiteral(x)?.value ?? x).join(" "),
+      ]))),
+    ),
+  );
+}
+
+// ---------------------------------------------------------------- curators
+
+function branchRows() {
+  return [...studio.branches.entries()].map(([b, v]) => {
+    const rec = studio.record(v);
+    const val = studio.validation(v);
+    return { class: b === S.branch ? "current" : null, cells: [b, v, rec.message, fmt(rec.alignment.rows), fmt(rec.reasoner.unsatisfiable), fmt(val.violations), button("View", () => act(() => { S.branch = b; S.version = v; return `Viewing ${b} at ${v}.`; }), { "aria-label": `View the head of ${b}` })] };
+  });
+}
+
+function renderCurators(panel) {
+  const merge = S.merge;
+  const curatorBox = (who) => {
+    const pending = studio.pendingSteps(who);
+    const done = studio.order.filter((v) => studio.record(v).scenario?.curator === who);
+    return h(
+      "div",
+      { class: "box" },
+      h("h3", {}, `${who[0].toUpperCase()}${who.slice(1)}'s branch`, studio.branches.has(who) ? h("span", { class: "muted small" }, ` · head ${studio.branches.get(who)}`) : null),
+      h("ol", { class: "steps" },
+        done.map((v) => {
+          const rec = studio.record(v);
+          return h("li", { class: "done" }, `${studio.m.scenario[who][rec.scenario.index].message} — ${v}, reasoner `, chip(rec.reasoner.mode, rec.reasoner.mode), ` ${plural(rec.reasoner.unsatisfiable, "unsatisfiable class", "unsatisfiable classes")}`);
+        }),
+        pending.map((step, k) => h("li", {}, step.message, " ", button(k === 0 ? "Commit" : "Commit (after the steps above)", () => act(() => committed(studio.applyStep(who, step.index))), { disabled: k !== 0, id: `step-${who}-${step.index}`, "aria-label": `Commit ${step.message} on ${who}` }))),
+      ),
+      pending.length > 1 ? button("Commit all remaining steps", () => act(() => {
+        let rec;
+        for (const step of studio.pendingSteps(who)) rec = studio.applyStep(who, step.index);
+        return committed(rec);
+      }), { id: `steps-${who}` }) : null,
+    );
+  };
+  const others = [...studio.branches.keys()].filter((b) => b !== MAIN);
+  const children = [
+    h("h2", { tabindex: "-1" }, "Curators"),
+    h("p", {}, "Two curators work on branches of main. Their scenario fixes the registry's errors the reasoner found, accepts correspondences back with their names on them, and adds axioms of their own. Merging is a three-way merge of the changes: identical changes combine, different changes to the same triple conflict. A merge without conflicts can still be incoherent, and only the reasoner sees that."),
+    h("p", { class: "small muted" }, studio.m.scenario.notes.conflict, " ", studio.m.scenario.notes.semantic),
+    h("div", { class: "grid2" }, CURATORS.map(curatorBox)),
+    h(
+      "div",
+      { class: "box" },
+      h("h3", {}, "Merge"),
+      others.length
+        ? h("div", { class: "row" },
+          h("label", { for: "merge-from" }, "Merge "),
+          h("select", { id: "merge-from" }, others.map((b) => h("option", { value: b, selected: merge?.from === b }, b))),
+          h("label", { for: "merge-into" }, " into "),
+          h("select", { id: "merge-into" }, [...studio.branches.keys()].map((b) => h("option", { value: b, selected: (merge?.into ?? MAIN) === b }, b))),
+          button("Merge", () => act(() => {
+            const from = $("merge-from").value;
+            const into = $("merge-into").value;
+            if (from === into) throw new Error("choose two different branches");
+            const out = studio.merge(into, from);
+            S.merge = { into, from, ...out, choices: (out.conflicts ?? []).map(() => "ours") };
+            if (out.conflicts) return `${plural(out.conflicts.length, "conflict")}: nothing was merged yet.`;
+            return committed(out.record);
+          }), { class: "act primary", id: "merge" }))
+        : h("p", { class: "muted" }, "Commit a curator's first step to start their branch."),
+      merge?.conflicts ? conflictView(merge) : null,
+      merge?.record ? mergeResult(merge.record) : null,
+    ),
+    h("div", { class: "box" }, h("h3", {}, "Branches"), table(null, ["Branch", "Head", "Last commit", "Correspondences", "Unsatisfiable", "Violations", ""], branchRows(), [3, 4, 5])),
+    undoBox(),
+  ];
+  panel.replaceChildren(...children);
+}
+
+/** An annotation value as text: floats keep their decimal point, value objects show their literal. */
+function attrText(x) {
+  if (x instanceof Float64) return Number.isInteger(x.value) ? `${x.value}.0` : String(x.value);
+  if (x !== null && typeof x === "object" && "@value" in x) return x["@value"];
+  return typeof x === "object" ? JSON.stringify(x) : String(x);
+}
+
+function record(value) {
+  if (value === null) return h("span", { class: "muted" }, "absent");
+  const attrs = value.attrs ?? {};
+  return h("span", { class: "small" }, Object.keys(attrs).length ? Object.entries(attrs).map(([k, x], i) => [i ? "; " : "", `${k} ${attrText(x)}`]) : "no annotations");
+}
+
+function conflictView(merge) {
+  return h(
+    "div",
+    {},
+    h("p", {}, `The three-way merge of ${merge.from} (${merge.theirs.version}) into ${merge.into} (${merge.ours.version}) found ${plural(merge.conflicts.length, "conflict")}. Choose a side for each: the other side gives way with a commit, and the merge runs again.`),
+    h("table", {},
+      h("caption", {}, "Conflicts"),
+      h("thead", {}, h("tr", {}, ["Element", "Base", merge.into, merge.from, "Keep"].map((x) => h("th", { scope: "col" }, x)))),
+      h("tbody", {}, merge.conflicts.map((c, i) => h("tr", {},
+        h("td", {}, Array.isArray(c.edge) ? [term(c.edge[0]), " ", h("span", { class: "mono" }, curie(c.key, studio.prefixes)), " ", term(c.edge[1])] : c.message),
+        h("td", {}, record(c.base ?? null)),
+        h("td", {}, record(c.ours ?? null)),
+        h("td", {}, record(c.theirs ?? null)),
+        h("td", {}, h("fieldset", { class: "row" }, h("legend", { class: "sr" }, `Conflict ${i + 1}`),
+          ["ours", "theirs"].map((side) => h("label", {}, h("input", { type: "radio", name: `keep-${i}`, value: side, checked: merge.choices[i] === side, onchange: () => { merge.choices[i] = side; } }), ` ${side === "ours" ? merge.into : merge.from}`)))),
+      ))),
+    ),
+    button("Resolve and merge", () => act(() => {
+      const out = studio.resolve(merge.into, merge.from, merge.conflicts, merge.choices);
+      S.merge = { into: merge.into, from: merge.from, ...out, choices: (out.conflicts ?? []).map(() => "ours") };
+      if (out.conflicts) return `${plural(out.conflicts.length, "conflict")} remain.`;
+      return committed(out.record);
+    }), { class: "act primary", id: "resolve" }),
+  );
+}
+
+function mergeResult(rec) {
+  const r = studio.reasoning(rec.version);
+  return h(
+    "div",
+    {},
+    h("p", {}, `Merged into ${rec.branch} as version ${rec.version}. Reasoner `, chip(rec.reasoner.mode, rec.reasoner.mode), ` in ${ms(rec.timing.reasoner)}.`),
+    r.unsatisfiable.length
+      ? h("div", {}, h("p", {}, `No change conflicted, but the merged ontology has ${plural(r.unsatisfiable.length, "unsatisfiable class", "unsatisfiable classes")}:`),
+        h("ul", {}, r.unsatisfiable.map((c) => h("li", {}, term(c), " · ", explainToggle(`merge-${rec.version}-${c}`, "Explain", () => studio.explainClass(rec.version, c))))),
+        h("p", { class: "small" }, "Each curator's branch was coherent; the explanation shows the axioms from both that meet. Undo one of them below."))
+      : h("p", {}, "The merged ontology is coherent."),
+  );
+}
+
+function undoBox() {
+  const candidates = studio.order.filter((v) => ["curation", "repair", "update", "merge", "resolve"].includes(studio.record(v).kind));
+  return h(
+    "div",
+    { class: "box" },
+    h("h3", {}, "Undo a commit"),
+    candidates.length
+      ? h("div", { class: "row" },
+        h("label", { for: "undo-version" }, "Commit "),
+        h("select", { id: "undo-version" }, candidates.map((v) => h("option", { value: v }, `${v} · ${studio.record(v).branch} · ${studio.record(v).message}`))),
+        button(`Undo it on ${S.branch}`, () => act(() => committed(studio.undo($("undo-version").value, S.branch))), { id: "undo" }))
+      : h("p", { class: "muted" }, "No commit to undo yet."),
+    h("p", { class: "small muted" }, "A commit in the branch's history is reverted; one merged from another branch is undone by applying its inverse change with the three-way rule. Either way the undo is a new commit."),
+  );
+}
+
+// ---------------------------------------------------------------- query
+
+function renderQuery(panel) {
+  const q = S.query;
+  const backends = studio.backends();
+  const backend = backends.find((b) => b.id === q.backend);
+  const examples = backend.examples;
+  if (!q.text) {
+    q.text = examples[q.example].text;
+    q.params = JSON.stringify(examples[q.example].params ?? {}, null, 1);
+  }
+  const rec = viewed();
+  const result = q.result;
+  const updateMode = backend.id === "sparql" && examples[q.example]?.update;
+  const watch = studio.watch;
+  panel.replaceChildren(
+    h("h2", { tabindex: "-1" }, "Query"),
+    h("p", {}, "Query the viewed version with SPARQL, Cypher or Datalog. SPARQL updates commit on the selected branch, a Cypher query can be watched as a standing query that follows the branch, and Datalog explains every fact it derives."),
+    h(
+      "div",
+      { class: "box" },
+      h("fieldset", { class: "row" }, h("legend", {}, "Language"),
+        backends.map((b) => h("label", { title: b.enabled ? null : b.unavailable }, h("input", { type: "radio", name: "backend", value: b.id, checked: b.id === q.backend, disabled: !b.enabled, onchange: () => {
+          S.query = { ...S.query, backend: b.id, example: 0, text: "", result: null, error: null, explained: null };
+          render();
+        } }), ` ${b.label}${b.enabled ? "" : " (unavailable)"}`))),
+      h("div", { class: "row" },
+        h("label", { for: "query-example" }, "Example "),
+        h("select", { id: "query-example", onchange: (e) => {
+          const i = Number(e.target.value);
+          S.query = { ...S.query, example: i, text: examples[i].text, params: JSON.stringify(examples[i].params ?? {}, null, 1), result: null, error: null, explained: null };
+          render();
+        } }, examples.map((x, i) => h("option", { value: String(i), selected: i === q.example }, x.title))),
+      ),
+      h("label", { for: "query-text" }, "Text"),
+      h("textarea", { id: "query-text", rows: "12", spellcheck: "false", oninput: (e) => { S.query.text = e.target.value; } }, q.text),
+      backend.id !== "datalog" ? [h("label", { for: "query-params" }, "Parameters (JSON)"), h("textarea", { id: "query-params", rows: "3", spellcheck: "false", oninput: (e) => { S.query.params = e.target.value; } }, q.params)] : null,
+      h("div", { class: "row" },
+        updateMode
+          ? button(`Commit the update on ${S.branch}`, () => act(() => {
+            const out = studio.update("sparql", S.branch, $("query-text").value, examples[q.example]?.title?.replace(/^Update: /, "") ?? "SPARQL update");
+            S.query.result = null;
+            return `${committed(out)} · ${out.update.operations} operation(s), ${out.update.deleted} quads deleted, ${out.update.inserted} inserted in ${ms(out.update.ms)}`;
+          }), { class: "act primary", id: "run-update" })
+          : button(`Run on version ${rec.version}`, () => act(() => {
+            S.query.text = $("query-text").value;
+            const params = backend.id === "datalog" ? {} : JSON.parse($("query-params").value || "{}");
+            const out = studio.query(backend.id, rec.version, S.query.text, params, examples[q.example]?.show ?? null);
+            if (S.query.result?.index !== undefined) studio.cg.release([], [S.query.result.index]);
+            S.query.result = { ...out, version: rec.version, backend: backend.id };
+            S.query.explained = null;
+            return `${plural(out.rows.length, "row")} in ${ms(out.ms)}.`;
+          }), { class: "act primary", id: "run-query" }),
+        backend.id === "cypher"
+          ? watch
+            ? button("Stop watching", () => act(() => { studio.stopWatch(); return "Stopped watching."; }), { id: "unwatch" })
+            : button(`Watch on ${S.branch}`, () => act(() => {
+              const w = studio.startWatch(S.branch, $("query-text").value, JSON.parse($("query-params").value || "{}"));
+              return `Watching ${w.index.rows} rows on ${S.branch}: every later commit there moves the standing query.`;
+            }), { id: "watch" })
+          : null,
+      ),
+    ),
+    result ? queryResult(result) : null,
+    watch ? watchFeed(watch) : null,
+  );
+}
+
+function cell(x) {
+  if (x === null || x === undefined) return h("span", { class: "muted" }, "–");
+  if (typeof x === "string") {
+    if (x.startsWith('"')) return parseLiteral(x)?.value ?? x;
+    if (x.startsWith("http") || x.startsWith("_:")) return term(x);
+    return x;
+  }
+  if (typeof x === "number" || typeof x === "bigint") return fmt(x, Number.isInteger(Number(x)) ? 0 : 3);
+  if (typeof x === "boolean") return String(x);
+  return h("span", { class: "mono small" }, JSON.stringify(x, (_, v) => (typeof v === "bigint" ? v.toString() : v)));
+}
+
+function queryResult(result) {
+  const datalog = result.backend === "datalog";
+  const rows = result.rows.slice(0, 500);
+  return h(
+    "div",
+    { class: "box" },
+    h("h3", {}, `Result on version ${result.version}`),
+    h("p", { class: "small muted" }, `${plural(result.rows.length, "row")} in ${ms(result.ms)}`, result.rows.length > rows.length ? ` (the first ${rows.length} shown)` : "", datalog ? ` · relation ${result.relation}; every relation: ${Object.entries(result.relations).map(([k, n]) => `${k} ${n}`).join(", ")}` : ""),
+    h("div", { class: "scroll" }, table(null, [...result.columns, ...(datalog ? [""] : [])], rows.map((r, i) => [...r.map(cell), ...(datalog ? [button("Explain", () => act(() => {
+      S.query.explained = { row: i, steps: studio.explainFact(result, r) };
+      return null;
+    }), { id: `explain-${i}`, "aria-label": `Explain row ${i + 1}` })] : [])]))),
+    S.query.explained ? h("div", {}, h("h3", {}, `Why row ${S.query.explained.row + 1} holds`), S.query.explained.steps ? derivation(S.query.explained.steps, true) : h("p", {}, "No derivation.")) : null,
+  );
+}
+
+function watchFeed(w) {
+  return h(
+    "div",
+    { class: "box" },
+    h("h3", {}, `Watched query on ${w.branch}`),
+    h("p", { class: "small" }, `Standing query at version ${w.version}: ${plural(w.index.rows, "row")}. Commit on ${w.branch} to see its change feed.`),
+    w.feed.length
+      ? table("Change feed", ["Version", "Commit", "Mode", "Added", "Removed", "Time"], w.feed.map((f) => [f.version, f.message, chip(f.mode, f.mode), f.added.map((r) => r.map((x) => (typeof x === "string" ? studio.name(x) : String(x))).join(" · ")).join("\n") || "–", f.removed.map((r) => r.map((x) => (typeof x === "string" ? studio.name(x) : String(x))).join(" · ")).join("\n") || "–", ms(f.ms)]), [5])
+      : null,
+  );
+}
+
+// ---------------------------------------------------------------- export
+
+function renderExport(panel) {
+  const rec = viewed();
+  const out = S.exported;
+  const ext = { turtle: "ttl", trig: "trig", ntriples: "nt", nquads: "nq" };
+  const lines = out ? out.data.split("\n") : [];
+  panel.replaceChildren(
+    h("h2", { tabindex: "-1" }, "Export"),
+    h("p", {}, "Write the viewed version as RDF. Every correspondence keeps its confidence, matcher and provenance as RDF 1.2 annotations; with the reasoner's entailments, each inferred triple is marked attr:inferred. Reading the export back gives the same content digest."),
+    h(
+      "div",
+      { class: "box row" },
+      h("label", { for: "export-format" }, "Format "),
+      h("select", { id: "export-format" }, [["turtle", "Turtle"], ["trig", "TriG"], ["ntriples", "N-Triples"], ["nquads", "N-Quads"]].map(([v, l]) => h("option", { value: v, selected: (out?.format ?? "turtle") === v }, l))),
+      h("label", {}, h("input", { type: "checkbox", id: "export-inferred", checked: out?.inferred ?? false }), " with the reasoner's entailments"),
+      button(`Export version ${rec.version}`, () => act(() => {
+        const result = studio.exportText(rec.version, $("export-format").value, $("export-inferred").checked);
+        S.exported = { ...result, version: rec.version };
+        return `${fmt(result.triples)} triples, ${fmt(result.data.length)} characters in ${ms(result.ms)}.`;
+      }), { class: "act primary", id: "run-export" }),
+    ),
+    out
+      ? h(
+        "div",
+        { class: "box" },
+        h("h3", {}, `Version ${out.version} as ${out.format}${out.inferred ? " with entailments" : ""}`),
+        h("div", { class: "stats" }, stat(fmt(out.triples), "triples"), stat(fmt(out.data.length), "characters"), stat(fmt(lines.filter((l) => l.includes("attr:provenance")).length), "provenance annotations"), stat(fmt(lines.filter((l) => l.includes("attr:inferred")).length), "lines marked inferred"), stat(ms(out.ms), "time")),
+        download(`studio-${out.version.replace(":", "-")}${out.inferred ? "-closure" : ""}.${ext[out.format]}`, out.data, out.format === "turtle" ? "text/turtle" : "application/n-quads"),
+        h("label", { for: "export-text", class: "sr" }, "Exported text"),
+        h("textarea", { id: "export-text", rows: "18", readonly: true, spellcheck: "false" }, out.data.length > 400000 ? `${out.data.slice(0, 400000)}\n… (download for the rest)` : out.data),
+      )
+      : null,
+  );
+}
+
+// ---------------------------------------------------------------- history
+
+function chart(timeline) {
+  const W = 640;
+  const H = 150;
+  const pad = 28;
+  const max = Math.max(1, ...timeline.map((t) => Math.max(t.unsatisfiable, t.violations)));
+  const x = (i) => pad + (timeline.length > 1 ? (i * (W - 2 * pad)) / (timeline.length - 1) : 0);
+  const y = (v) => H - pad - (v / max) * (H - 2 * pad);
+  const ns = "http://www.w3.org/2000/svg";
+  const el = (tag, attrs, text) => {
+    const e = document.createElementNS(ns, tag);
+    for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+    if (text !== undefined) e.textContent = text;
+    return e;
+  };
+  const svg = el("svg", { class: "chart", viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": "Unsatisfiable classes and SHACL violations of every version, in creation order" });
+  svg.append(el("line", { class: "axis", x1: pad, y1: H - pad, x2: W - pad, y2: H - pad }), el("text", { x: 2, y: pad }, fmt(max)), el("text", { x: 2, y: H - pad }, "0"));
+  for (const key of ["unsat", "violations"]) {
+    const value = (t) => (key === "unsat" ? t.unsatisfiable : t.violations);
+    svg.append(el("polyline", { class: key, points: timeline.map((t, i) => `${x(i)},${y(value(t))}`).join(" ") }));
+    timeline.forEach((t, i) => svg.append(el("circle", { class: `dot-${key}`, cx: x(i), cy: y(value(t)), r: 3 }, undefined)));
+  }
+  timeline.forEach((t, i) => svg.append(el("text", { x: x(i) - 8, y: H - 10 }, String(i + 1))));
+  return svg;
+}
+
+function renderHistory(panel) {
+  const timeline = studio.timeline();
+  const diff = S.diff;
+  panel.replaceChildren(
+    h("h2", { tabindex: "-1" }, "History"),
+    h("p", {}, "Every commit of the session, on every branch, with the figures of its indexes and how each index got there: a build, an incremental update or a rebuild (with the reason)."),
+    h("div", { class: "box" }, chart(timeline), h("div", { class: "legend" }, h("span", { class: "unsat" }, h("i"), "unsatisfiable classes"), h("span", { class: "violations" }, h("i"), "SHACL violations"))),
+    h("div", { class: "box scroll" }, table("Commits", ["#", "Version", "Branch", "Commit", "Triples", "Corresp.", "±", "Unsat.", "Violations", "Warnings", "Reasoner", "Validator", "Alignment query", ""], timeline.map((t, i) => ({
+      class: t.version === S.version ? "current" : null,
+      cells: [
+        String(i + 1), t.version, t.branch, t.message, fmt(t.triples), fmt(t.correspondences), `+${fmt(t.added)} −${fmt(t.removed)}`, fmt(t.unsatisfiable), fmt(t.violations), fmt(t.warnings),
+        [chip(t.reasoner.mode, t.reasoner.mode), " ", ms(t.reasoner.ms)],
+        [chip(t.validator.mode, t.validator.mode), " ", ms(t.validator.ms)],
+        [chip(t.alignment.mode, t.alignment.mode), " ", ms(t.alignment.ms)],
+        button("View", () => act(() => { S.version = t.version; return `Viewing version ${t.version}.`; }), { "aria-label": `View version ${t.version}` }),
+      ],
+    })), [0, 4, 5, 7, 8, 9])),
+    h(
+      "div",
+      { class: "box" },
+      h("h3", {}, "Triple changes between two versions"),
+      h("div", { class: "row" },
+        h("label", { for: "diff-old" }, "From "),
+        h("select", { id: "diff-old" }, studio.order.map((v) => h("option", { value: v, selected: v === (diff?.old ?? viewed().parentVersion ?? studio.order[0]) }, `${v} · ${studio.record(v).message}`))),
+        h("label", { for: "diff-new" }, " to "),
+        h("select", { id: "diff-new" }, studio.order.map((v) => h("option", { value: v, selected: v === (diff?.new ?? S.version) }, `${v} · ${studio.record(v).message}`))),
+        button("Compare", () => act(() => {
+          const old = $("diff-old").value;
+          const now = $("diff-new").value;
+          S.diff = { old, new: now, changes: studio.diff(old, now) };
+          return `${plural(S.diff.changes.length, "triple change")} from ${old} to ${now}.`;
+        }), { id: "diff" }),
+      ),
+      diff
+        ? h("div", { class: "scroll" }, table(`${plural(diff.changes.length, "change")} from ${diff.old} to ${diff.new}`, ["Change", "Subject", "Predicate", "Object", "Annotations"], diff.changes.slice(0, 1000).map((c) => [
+          chip(c.kind, c.kind), term(c.triple[0]), h("span", { class: "mono" }, curie(c.triple[1], studio.prefixes)), term(c.triple[2]),
+          c.kind === "annotated" ? [record({ attrs: c.before }), " → ", record({ attrs: c.after })] : record(c.after ?? c.before ? { attrs: c.after ?? c.before } : null),
+        ])))
+        : null,
+    ),
+  );
+}
+
+// ---------------------------------------------------------------- views and routing
+
+const RENDER = {
+  sources: renderSources,
+  alignment: renderAlignment,
+  reasoning: renderReasoning,
+  repair: renderRepair,
+  validation: renderValidation,
+  curators: renderCurators,
+  query: renderQuery,
+  export: renderExport,
+  history: renderHistory,
+};
+
+function render() {
+  if (!studio) return;
+  if (!studio.versions.has(S.version)) S.version = studio.branches.get(S.branch);
+  const focused = document.activeElement?.id;
+  renderBar();
+  renderKpis();
+  const panel = $(S.view);
+  RENDER[S.view](panel);
+  const again = focused ? document.getElementById(focused) : null;
+  if (again && panel.contains(again)) {
+    again.focus();
+    if ((again.tagName === "INPUT" && again.type === "search") || again.tagName === "TEXTAREA") {
+      again.setSelectionRange(again.value.length, again.value.length);
+    }
+  }
+  else if (focused && panel.querySelector(`#${CSS.escape(focused)}`) === null && document.activeElement === document.body) panel.querySelector("h2")?.focus();
+}
+
+function show(view, focusTab = false) {
+  S.view = view;
+  for (const tab of document.querySelectorAll("#views [role=tab]")) {
+    const on = tab.dataset.view === view;
+    tab.setAttribute("aria-selected", String(on));
+    tab.tabIndex = on ? 0 : -1;
+    if (on && focusTab) tab.focus();
+  }
+  for (const v of VIEWS) $(v).hidden = v !== view;
+  if (location.hash !== `#${view}`) history.replaceState(null, "", `#${view}`);
+  render();
+}
+
+function setupTabs() {
+  const tabs = [...document.querySelectorAll("#views [role=tab]")];
+  for (const tab of tabs) tab.addEventListener("click", () => show(tab.dataset.view));
+  $("views").addEventListener("keydown", (e) => {
+    const i = tabs.findIndex((t) => t.dataset.view === S.view);
+    const next = { ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: tabs.length - 1 }[e.key];
+    if (next === undefined) return;
+    e.preventDefault();
+    show(tabs[(next + tabs.length) % tabs.length].dataset.view, true);
+  });
+  window.addEventListener("hashchange", () => {
+    const view = location.hash.slice(1);
+    if (VIEWS.includes(view) && view !== S.view) show(view);
+  });
+  $("branch").addEventListener("change", (e) => {
+    S.branch = e.target.value;
+    S.version = studio.branches.get(S.branch);
+    render();
+  });
+  $("version").addEventListener("change", (e) => {
+    S.version = e.target.value;
+    render();
+  });
+}
+
+const frame = () => new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve, 0)));
+
+async function main() {
+  const engine = $("engine");
+  try {
+    const t0 = performance.now();
+    const cg = await load(new URL("../../playground/chronograph.wasm", import.meta.url));
+    const engineMs = performance.now() - t0;
+    const version = cg.version();
+    engine.textContent = `engine ${version.version}, loaded in ${ms(engineMs)}`;
+    engine.classList.add("ready");
+    setStatus("Reading the bundled data…");
+    await frame();
+    const bundle = await Studio.readBundle(async (name) => {
+      const response = await fetch(new URL(`data/${name}`, import.meta.url));
+      if (!response.ok) throw new Error(`data/${name}: HTTP ${response.status}`);
+      return response.text();
+    });
+    studio = new Studio(cg, bundle);
+    studio.timings.push({ step: "engine (fetch, compile and instantiate)", ms: engineMs });
+    for (const [, label, step] of studio.steps()) {
+      setStatus(`${label}…`);
+      await frame();
+      step();
+    }
+    S.version = studio.branches.get(MAIN);
+    $("provenance").textContent = ` Data: seed ${bundle.manifest.seed}, generator version ${bundle.manifest.generator_version}.`;
+    setupTabs();
+    const view = location.hash.slice(1);
+    $("studio").setAttribute("aria-busy", "false");
+    show(VIEWS.includes(view) ? view : "sources");
+    const t = (step) => studio.timings.find((x) => x.step === step)?.ms;
+    setStatus(`Ready: loaded in ${ms(t("load"))}, aligned in ${ms(t("align"))}, integrated in ${ms(t("integrate"))}, reasoned in ${ms(t("reason (integrated)"))}.`);
+    window.studio = studio; // for exploration from the developer console
+  } catch (e) {
+    engine.textContent = `the engine failed: ${e.message}`;
+    engine.classList.add("failed");
+    $("studio").setAttribute("aria-busy", "false");
+    showError(e);
+    setStatus("The Ontology Studio needs a browser with WebAssembly and BigInt support, and its data files next to the page.");
+  }
+}
+
+main();

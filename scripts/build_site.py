@@ -7,10 +7,12 @@ engine (target/wasm32-unknown-unknown/wasm/chronograph_wasm.wasm, built with
 ``cargo build --profile wasm --target wasm32-unknown-unknown -p chronograph-wasm``),
 build/site/demo/data.json (written by scripts/demo_data.py) and
 build/site/demo/resilience/data.json (written by scripts/resilience_data.py), both with the
-installed library. Every required input is checked before anything is written: the build never
-falls back to an engine left in the output directory by an earlier build. The engine ships with
-LICENSE-MIT, LICENSE-APACHE and its own THIRD-PARTY-NOTICES.txt (the Rust standard library code it
-links) in playground/, next to it and its JavaScript wrapper.
+installed library, and the Ontology Studio's bundled data in site/demo/ontology/data, which must
+equal the output of scripts/ontology_studio_data.py. Every required input is checked before
+anything is written: the build never falls back to an engine left in the output directory by an
+earlier build. The engine ships with LICENSE-MIT, LICENSE-APACHE and its own
+THIRD-PARTY-NOTICES.txt (the Rust standard library code it links) in playground/, next to it and
+its JavaScript wrapper; the Ontology Studio loads the same engine from there.
 
     python scripts/build_site.py [--out build/site]
 """
@@ -27,6 +29,7 @@ from pathlib import Path
 import markdown
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ontology_studio_data
 import third_party_notices as notices
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -40,6 +43,7 @@ NAV = [
     ("Playground", "playground/index.html"),
     ("Demo", "demo/index.html"),
     ("Resilience Lab", "demo/resilience/index.html"),
+    ("Ontology Studio", "demo/ontology/index.html"),
     ("Python API", "docs/python-api.html"),
     ("Library", "docs/library.html"),
     ("Linear programs", "docs/linear-programming.html"),
@@ -88,6 +92,7 @@ PAGES = {
     "docs/performance.md": "docs/performance.html",
     "docs/research.md": "docs/research.html",
     "docs/resilience-lab.md": "docs/resilience-lab.html",
+    "docs/ontology-studio.md": "docs/ontology-studio.html",
     "docs/verification.md": "docs/verification.html",
     "docs/stability.md": "docs/stability.html",
     "docs/faq.md": "docs/faq.html",
@@ -259,6 +264,15 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     if not (out / "demo" / "resilience" / "data.json").exists():
         print("error: Resilience Lab data missing; run `python scripts/resilience_data.py` first", file=sys.stderr)
+        return 1
+    stale = ontology_studio_data.check(ontology_studio_data.generate(), ontology_studio_data.OUT)
+    if stale:
+        print(
+            "error: the Ontology Studio's data is not the generator's output ("
+            + "; ".join(stale)
+            + "); run `python scripts/ontology_studio_data.py`",
+            file=sys.stderr,
+        )
         return 1
     engine = ENGINE.read_bytes()
     unreviewed = unreviewed_crates(engine)

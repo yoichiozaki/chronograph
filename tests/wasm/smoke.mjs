@@ -447,5 +447,6 @@ check("malformed requests never break the instance", () => {
 
 console.log(`${checks} checks passed`);
 
-// The Playground's own logic, against the same module.
+// The Playground's own logic, then the Ontology Studio's, against the same module.
 await import("./playground.mjs");
+await import("./ontology_studio.mjs");

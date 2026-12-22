@@ -1030,3 +1030,66 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       aggregation and `DISTINCT` every match of every group, and for paged queries every match,
       not only the page. Patterns that a seed does not reach (`MATCH (a)-->(b), (c)`) and steps
       before a seed that join on nothing are enumerated as `query` enumerates them.
+72. **Ontology Studio: one curated lineage that three incremental indexes follow, seeded
+    synthetic data committed with a freshness check, and the application logic apart from the
+    page (issue #267).** The second showcase application integrates two ontologies in the browser
+    on the WebAssembly build ([Ontology Studio](ontology-studio.md)), with the JSON protocol as
+    its only interface to the engine and no other dependency.
+    - **One lineage.** The clinic's ontology is the root; the case reports, the integration of
+      the registry (`ontology_integrate` with `repair: false`, so that the reasoner shows what
+      the alignment breaks), every accepted or rejected correspondence, the repair, the
+      curators' commits, merges, conflict resolutions, SPARQL updates and undos are its commits.
+      Instance data shares the default graph with the ontologies, because the SHACL validator
+      reads one graph and its diagnosis check walks the alignment's equivalences. Rejected:
+      the cases in a named graph (the validator would not see the hierarchy), and a separate
+      lineage for the closure (`ontology_materialize` makes a child of each version, so a
+      validator could not follow the closures with `index_at`).
+    - **Three indexes built once.** An OWL 2 RL reasoner, a SHACL validator and a standing Cypher
+      query that lists the correspondences with their annotations are built on the root, and
+      every new version moves all three from its parent with `index_at`; the standing query's
+      change feed is each commit's alignment diff. The case reports exceed the validator's work
+      budget and the integration of the whole registry exceeds the budgets of all three, so they
+      rebuild there, with the reason shown; every later commit of the bundled scenario updated
+      all three incrementally. Rejected: fresh indexes per version (the point of the demo is
+      that they are not needed) and computing the alignment in JavaScript from the triples (the
+      standing query keeps it exact and incremental).
+    - **Repair on the current version.** `ontology_repair` takes two ontologies, so the studio
+      passes the version without its correspondences (a scratch commit, released at once), an
+      empty ontology and the correspondences the standing query lists. The repair then sees the
+      curators' fixes; classes the ontologies alone make unsatisfiable are `preexisting`.
+      Rejected: repairing against the original sources, which would keep suggesting the removal
+      of a correspondence after a curator fixed the ontology that broke it.
+    - **Merges and undo.** Conflicts of the three-way merge are resolved by one commit on the
+      side that gives way, which sets each conflicting triple to the other side's value, and
+      the merge runs again; both branches stay as they were until then. Undo is `revert` for a
+      commit in the branch's history and, for a commit that came in through a merge (a merge
+      copies changes, not commits), its inverse change applied with `apply_diff`. Rejected:
+      editing the change set of a merge (the pair-level edge changes of a multigraph diff must
+      stay consistent with its records), and a merge commit with two parents, which the
+      engine does not have.
+    - **Data.** `scripts/ontology_studio_data.py` writes two disease and anatomy ontologies from
+      one inventory written for the demo, the reference alignment, three deliberate modelling
+      errors (two misclassifications in the registry and a homonym), 160 case reports with
+      injected errors, SHACL shapes and the curators' scenario. Standard library only, with its
+      own SplitMix64, so a seed gives the same bytes everywhere; the bundle is committed under
+      `site/demo/ontology/data`, `--check` and the site build refuse a stale copy, and the
+      tests check that seeds 1–3 keep the same story. Rejected: `ontology_generate` (pseudo-word
+      labels tell no story and have no instance data or shapes), third-party ontologies (unclear
+      licenses), and generating the data at build time (the Node checks in the CI job `wasm`
+      would need Python and the page could not be served from the source tree).
+    - **Logic apart from the page.** `studio.js` has no DOM access, so
+      `tests/wasm/ontology_studio.mjs` runs the whole workflow under Node.js against the real
+      module, inside `smoke.mjs` and so in the CI job `wasm`; `app.js` only renders. The Query
+      view's languages are entries of `QUERY_BACKENDS`, and SPARQL is enabled when the engine
+      answers `sparql_query`. A headless check (`tests/site/ontology_studio_browser.mjs`) drives
+      a local Chromium-family browser through the DevTools protocol with Node's WebSocket
+      client, without a dependency, and is run by hand because the profiles do not build the
+      `wasm32` module.
+    - **Every number from the engine.** Counts, scores, modes, counters and times shown on the
+      page come from engine responses (or from timing engine calls); the page contains no
+      result. The engine runs on the page's thread: the pipeline takes about half a second of
+      engine time, and a Web Worker would complicate the synchronous logic that the Node checks
+      run. Costs ([performance](performance.md#ontology-studio-05)): the page is ready about a
+      second after navigation; a curation commit updates the reasoner in 18 ms against 144 ms
+      for a fresh build, the validator in 0.06 ms against 4.9 ms; moving the reasoner onto the
+      integration costs 22% more than a fresh build because it rebuilds after its budget.

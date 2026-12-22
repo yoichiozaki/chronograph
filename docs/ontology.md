@@ -649,6 +649,10 @@ const reasoner = cg.call("index", { snapshot: merged.snapshot, kind: "reasoner",
 cg.call("index_read", { index: reasoner.index, query: "unsatisfiable" });   // {classes: []}
 ```
 
+The [Ontology Studio](ontology-studio.md) is a browser application built on these operations:
+alignment, reasoning, repair, SHACL validation, curation on branches with merges, queries and
+export, all on one versioned knowledge graph.
+
 ## Rust
 
 ```rust
