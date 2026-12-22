@@ -79,7 +79,9 @@ class Solutions:
 
     def to_json(self) -> str:
         """The solutions in the SPARQL 1.1 Query Results JSON Format."""
-        bindings = [{v: _json_term(t) for v, t in zip(self.variables, row, strict=True) if t is not None} for row in self.rows]
+        bindings = [
+            {v: _json_term(t) for v, t in zip(self.variables, row, strict=True) if t is not None} for row in self.rows
+        ]
         return json.dumps(
             {"head": {"vars": list(self.variables)}, "results": {"bindings": bindings}},
             ensure_ascii=False,

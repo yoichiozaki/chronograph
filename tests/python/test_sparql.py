@@ -73,8 +73,16 @@ except ImportError:  # pragma: no cover - requirements-test.txt installs rdflib
 
 EX = "http://example.org/"
 XSD = rdf.XSD
-UTC = datetime.timezone.utc
-W3C = pathlib.Path(__file__).resolve().parents[2] / "crates" / "chronograph-core" / "tests" / "data" / "w3c-sparql" / "sparql11"
+UTC = datetime.UTC
+W3C = (
+    pathlib.Path(__file__).resolve().parents[2]
+    / "crates"
+    / "chronograph-core"
+    / "tests"
+    / "data"
+    / "w3c-sparql"
+    / "sparql11"
+)
 
 DATA = f"""
 @prefix : <{EX}> .
@@ -91,7 +99,9 @@ def _snapshot() -> cg.Snapshot:
 class Queries(unittest.TestCase):
     def test_query_forms(self) -> None:
         s = _snapshot()
-        rows = sparql.query(s, f"PREFIX : <{EX}> SELECT ?who ?age {{ :alice :knows+ ?who OPTIONAL {{ ?who :age ?age }} }} ORDER BY ?age")
+        rows = sparql.query(
+            s, f"PREFIX : <{EX}> SELECT ?who ?age {{ :alice :knows+ ?who OPTIONAL {{ ?who :age ?age }} }} ORDER BY ?age"
+        )
         assert isinstance(rows, sparql.Solutions)
         self.assertEqual(rows.variables, ("who", "age"))
         self.assertEqual(len(rows), 3)
@@ -99,7 +109,7 @@ class Queries(unittest.TestCase):
         self.assertTrue(rows.rows[0][0].startswith("_:"))
         self.assertEqual(rows.rows[1:], ((EX + "bob", rdf.literal(25)), (EX + "carol", rdf.literal(41))))
         self.assertEqual([rdf.value(a) for a in rows.column("age")[1:]], [25, 41])
-        self.assertEqual(list(rows)[0], {"who": rows.rows[0][0]})
+        self.assertEqual(next(iter(rows)), {"who": rows.rows[0][0]})
         with self.assertRaises(KeyError):
             rows.column("nope")
         count = sparql.query(s, f"SELECT (COUNT(*) AS ?n) {{ ?s <{EX}age> ?a }}")
@@ -140,7 +150,12 @@ class Queries(unittest.TestCase):
         self.assertEqual(sparql.query(s, q, {"n": 41}).rows, ((EX + "carol", rdf.literal(41)),))  # type: ignore[union-attr]
         # Parameters are RDF terms: the decimal 41.0 is not the integer 41 of the data.
         self.assertEqual(len(sparql.query(s, q, {"n": decimal.Decimal("41.0")})), 0)  # type: ignore[arg-type]
-        self.assertEqual(len(sparql.query(s, f"SELECT ?who {{ ?who <{EX}age> ?a FILTER(?a = ?n) }}", {"n": decimal.Decimal("41.0")})), 1)  # type: ignore[arg-type]
+        self.assertEqual(
+            len(
+                sparql.query(s, f"SELECT ?who {{ ?who <{EX}age> ?a FILTER(?a = ?n) }}", {"n": decimal.Decimal("41.0")})
+            ),
+            1,
+        )  # type: ignore[arg-type]
         # A parameter that the query does not mention is still part of every solution of SELECT *.
         star = sparql.query(s, f"SELECT * {{ <{EX}carol> <{EX}age> ?n }}", {"extra": True})
         assert isinstance(star, sparql.Solutions)
@@ -163,12 +178,20 @@ class Queries(unittest.TestCase):
         doc = json.loads(sparql.to_json(rows))
         self.assertEqual(doc["head"], {"vars": ["s", "name", "none"]})
         bindings = {b["name"]["value"]: b for b in doc["results"]["bindings"]}
-        self.assertEqual(bindings["Alice"], {"s": {"type": "uri", "value": EX + "alice"}, "name": {"type": "literal", "value": "Alice", "xml:lang": "en"}})
+        self.assertEqual(
+            bindings["Alice"],
+            {
+                "s": {"type": "uri", "value": EX + "alice"},
+                "name": {"type": "literal", "value": "Alice", "xml:lang": "en"},
+            },
+        )
         self.assertEqual(bindings["Bob"]["name"], {"type": "literal", "value": "Bob"})
         self.assertEqual(bindings["Dan"]["s"]["type"], "bnode")
         self.assertEqual(rows.to_json(), sparql.to_json(rows))
         ages = json.loads(sparql.to_json(sparql.query(s, f"SELECT ?a {{ <{EX}bob> <{EX}age> ?a }}")))  # type: ignore[arg-type]
-        self.assertEqual(ages["results"]["bindings"], [{"a": {"type": "literal", "value": "25", "datatype": XSD + "integer"}}])
+        self.assertEqual(
+            ages["results"]["bindings"], [{"a": {"type": "literal", "value": "25", "datatype": XSD + "integer"}}]
+        )
         self.assertEqual(json.loads(sparql.to_json(True)), {"head": {}, "boolean": True})
         with self.assertRaises(cg.InvalidValueError):
             sparql.to_json(sparql.query(s, "CONSTRUCT WHERE { ?s ?p ?o }"))  # type: ignore[arg-type]
@@ -187,7 +210,7 @@ class Queries(unittest.TestCase):
         for q in (
             "SELECT * { ?s ?p ?o }",
             f"SELECT ?x ?y {{ ?x <{EX}p0>/<{EX}p1>* ?y }}",
-            f"SELECT ?s (COUNT(*) AS ?n) {{ ?s ?p ?o }} GROUP BY ?s",
+            "SELECT ?s (COUNT(*) AS ?n) { ?s ?p ?o } GROUP BY ?s",
             f"SELECT DISTINCT ?o {{ ?s <{EX}p2>|^<{EX}p1> ?o }}",
         ):
             first = sparql.query(a, q).rows  # type: ignore[union-attr]
@@ -208,10 +231,11 @@ class Queries(unittest.TestCase):
         self.assertEqual(len(sparql.query(s, f"SELECT * FROM NAMED <{EX}g2> {{ GRAPH ?g {{ ?s ?p ?o }} }}")), 1)
 
     def test_annotations_are_queried_as_reifier_triples(self) -> None:
-        s = rdf.parse(f'PREFIX : <{EX}>\n:a :p :b {{| :source :survey ; :confidence 0.5 |}} .\n', "turtle")
+        s = rdf.parse(f"PREFIX : <{EX}>\n:a :p :b {{| :source :survey ; :confidence 0.5 |}} .\n", "turtle")
         rows = sparql.query(
             s,
-            f"SELECT ?r ?t ?src {{ ?r <{rdf.RDF}reifies> ?t ; <{EX}source> ?src ; <{EX}confidence> ?c FILTER(?c < 1) }}",
+            f"SELECT ?r ?t ?src {{ ?r <{rdf.RDF}reifies> ?t ; <{EX}source> ?src ; "
+            f"<{EX}confidence> ?c FILTER(?c < 1) }}",
         )
         assert isinstance(rows, sparql.Solutions)
         self.assertEqual(len(rows), 1)
@@ -336,7 +360,10 @@ class Updates(unittest.TestCase):
         expected = base.branch()
         sparql.update(expected, f"INSERT DATA {{ <{EX}x> <{EX}p> 1 }}")
         self.assertEqual(g.commit("after").content_digest(), expected.commit().content_digest())
-        self.assertEqual(sparql.update(g, f"LOAD SILENT <{EX}document> ; CLEAR SILENT GRAPH <{EX}missing>"), sparql.UpdateResult(2, 0, 0))
+        self.assertEqual(
+            sparql.update(g, f"LOAD SILENT <{EX}document> ; CLEAR SILENT GRAPH <{EX}missing>"),
+            sparql.UpdateResult(2, 0, 0),
+        )
         self.assertFalse(g.uncommitted)
 
     def test_blank_nodes_keep_the_rdf_mapping(self) -> None:
@@ -370,7 +397,7 @@ def gen_data(rng: random.Random) -> str:
     always hold a quad each (graph management operations then act on graphs that exist)."""
     nodes = [f"<{EX}n{i}>" for i in range(6)] + ["_:b0", "_:b1"]
     lits = [f'"{i}"^^<{INTEGER}>' for i in range(1, 6)] + ['"a"', '"bc"', '"x"@en', f'"1.5"^^<{XSD}decimal>']
-    lines = {f"<{EX}n0> {P[0]} <{EX}n1> <{EX}g1> .\n", f"<{EX}n1> {P[1]} \"a\" <{EX}g2> .\n"}
+    lines = {f"<{EX}n0> {P[0]} <{EX}n1> <{EX}g1> .\n", f'<{EX}n1> {P[1]} "a" <{EX}g2> .\n'}
     for _ in range(rng.randint(5, 25)):
         s = rng.choice(nodes)
         p = rng.choice(P)
@@ -471,7 +498,7 @@ def gen_filter(rng: random.Random, pool: list[str] | None = None, depth: int = 0
 
 def gen_bind(rng: random.Random, pool: list[str] | None = None) -> str:
     v = gen_var(rng, pool)
-    known = f"IF(isBlank({v}), \"_\", STR({v}))"
+    known = f'IF(isBlank({v}), "_", STR({v}))'
     return rng.choice(
         [
             f"COALESCE({v}, 0)",
@@ -486,7 +513,7 @@ def gen_bind(rng: random.Random, pool: list[str] | None = None) -> str:
             f"IF({is_num(v)}, FLOOR({v} * 2) + CEIL({v} / 4), 0)",
             f'SUBSTR(COALESCE({known}, "abc"), 2, 2)',
             f"IF(isLiteral({v}), DATATYPE({v}), <{EX}none>)",
-            f"STRDT(COALESCE({known}, \"z\"), <{EX}dt>)",
+            f'STRDT(COALESCE({known}, "z"), <{EX}dt>)',
             f'STRLANG(COALESCE({known}, "z"), "de")',
             f'IF(isLiteral({v}), REPLACE(STR({v}), "([a-c])", "<$1>"), "-")',
             f'IF(isIRI({v}), REPLACE(STR({v}), "^.*/", ""), "-")',
@@ -537,7 +564,8 @@ def gen_query(rng: random.Random) -> str:
     if k < 0.2:
         return (
             f"SELECT ?s (SUM(?o) AS ?sum) (MIN(?o) AS ?min) (MAX(?o) AS ?max) (AVG(?o) AS ?avg) (COUNT(?o) AS ?n) "
-            f"WHERE {{ ?s {P[2]} ?o FILTER(isNumeric(?o)) {STAR_PATH.sub(lambda m: m.group(0)[0] + '+', gen_triple(rng))} }} "
+            f"WHERE {{ ?s {P[2]} ?o FILTER(isNumeric(?o)) "
+            f"{STAR_PATH.sub(lambda m: m.group(0)[0] + '+', gen_triple(rng))} }} "
             "GROUP BY ?s HAVING (COUNT(?o) > 1)"
         )
     if k < 0.26:
@@ -545,7 +573,10 @@ def gen_query(rng: random.Random) -> str:
     if k < 0.3:
         return f"ASK {{ {g} }}"
     if k < 0.36:
-        return f"SELECT DISTINCT ?o WHERE {{ ?s {P[2]} ?o FILTER(isNumeric(?o)) {gen_triple(rng)} }} ORDER BY DESC(?o) LIMIT 2"
+        return (
+            f"SELECT DISTINCT ?o WHERE {{ ?s {P[2]} ?o FILTER(isNumeric(?o)) {gen_triple(rng)} }} "
+            "ORDER BY DESC(?o) LIMIT 2"
+        )
     if k < 0.42:
         # rdflib's duplicates of p* and p? solutions would give extra blank nodes.
         where = f"{{ SELECT DISTINCT * WHERE {{ {g} }} }}" if STAR_PATH.search(g) else g
@@ -603,7 +634,13 @@ def gen_ground(rng: random.Random, blanks: bool) -> str:
     def triples() -> str:
         return " ".join(f"{term(False)} {rng.choice(P)} {term(True)} ." for _ in range(rng.randint(1, 3)))
 
-    return rng.choice([triples(), f"GRAPH <{EX}g{rng.randint(1, 3)}> {{ {triples()} }}", f"{triples()} GRAPH <{EX}g1> {{ {triples()} }}"])
+    return rng.choice(
+        [
+            triples(),
+            f"GRAPH <{EX}g{rng.randint(1, 3)}> {{ {triples()} }}",
+            f"{triples()} GRAPH <{EX}g1> {{ {triples()} }}",
+        ]
+    )
 
 
 def gen_operation(rng: random.Random) -> str:
@@ -616,13 +653,19 @@ def gen_operation(rng: random.Random) -> str:
         return f"DELETE WHERE {{ ?s {rng.choice(P)} ?o . {rng.choice(['', f'?o {P[0]} ?x .'])} }}"
     if k < 0.55:
         where, graph = gen_where(rng)
-        return f"DELETE {{ {gen_template(rng, False, graph)} }} INSERT {{ {gen_template(rng, True, graph)} }} WHERE {{ {where} }}"
+        return (
+            f"DELETE {{ {gen_template(rng, False, graph)} }} "
+            f"INSERT {{ {gen_template(rng, True, graph)} }} WHERE {{ {where} }}"
+        )
     if k < 0.65:
         where, graph = gen_where(rng)
         return f"INSERT {{ {gen_template(rng, True, graph)} }} WHERE {{ {where} }}"
     if k < 0.72:
         g = rng.choice(["g1", "g2"])
-        return f"WITH <{EX}{g}> DELETE {{ ?s {P[1]} ?o }} INSERT {{ ?o {P[0]} ?s }} WHERE {{ ?s {P[1]} ?o FILTER(!isLiteral(?o)) }}"
+        return (
+            f"WITH <{EX}{g}> DELETE {{ ?s {P[1]} ?o }} INSERT {{ ?o {P[0]} ?s }} "
+            f"WHERE {{ ?s {P[1]} ?o FILTER(!isLiteral(?o)) }}"
+        )
     if k < 0.77:
         return f"DELETE {{ GRAPH ?g {{ ?s ?p ?o }} }} WHERE {{ GRAPH ?g {{ ?s ?p ?o FILTER(?p != {P[2]}) }} ?o ?q ?s }}"
     return ""
@@ -774,7 +817,9 @@ class AgainstRdflib(unittest.TestCase):
             # The dataset FROM describes: g1 as the default graph, g2 as the only named graph.
             g1, g2 = f" <{EX}g1> .\n", f" <{EX}g2> .\n"
             lines = data.splitlines(keepends=True)
-            data = "".join(line[: -len(g1)] + " .\n" if line.endswith(g1) else line for line in lines if line.endswith((g1, g2)))
+            data = "".join(
+                line[: -len(g1)] + " .\n" if line.endswith(g1) else line for line in lines if line.endswith((g1, g2))
+            )
             theirs_q = q.replace(FROM, "")
         msg = f"\nquery: {q}\ndata:\n{data}"
         if isinstance(ours, sparql.Solutions) and not ours.variables:
@@ -793,7 +838,9 @@ class AgainstRdflib(unittest.TestCase):
             for t in theirs.graph:
                 if not isinstance(t[0], rdflib.Literal):
                     other.add(t)
-            self.assertTrue(rdflib.compare.isomorphic(mine, other), msg + f"\nours: {sorted(mine)}\nrdflib: {sorted(other)}")
+            self.assertTrue(
+                rdflib.compare.isomorphic(mine, other), msg + f"\nours: {sorted(mine)}\nrdflib: {sorted(other)}"
+            )
             return "construct"
         names = [str(v) for v in theirs.vars]
         a = [tuple(_value(_rdflib_term(x)) for x in row) for row in ours.rows]
@@ -835,8 +882,13 @@ class AgainstRdflib(unittest.TestCase):
             result = sparql.update(g, text)
             ours = rdf.quads(g.commit("updated"))
             theirs = self._rdflib_update(data, text)
-            mine = [(_rdflib_term(q.subject), rdflib.URIRef(q.predicate), _rdflib_term(q.object), _rdflib_term(q.graph)) for q in ours]
-            msg = f"\nupdate: {text}\ndata:\n{data}\nours: {sorted(map(repr, mine))}\nrdflib: {sorted(map(repr, theirs))}"
+            mine = [
+                (_rdflib_term(q.subject), rdflib.URIRef(q.predicate), _rdflib_term(q.object), _rdflib_term(q.graph))
+                for q in ours
+            ]
+            msg = (
+                f"\nupdate: {text}\ndata:\n{data}\nours: {sorted(map(repr, mine))}\nrdflib: {sorted(map(repr, theirs))}"
+            )
             self.assertTrue(rdflib.compare.isomorphic(_quads_graph(mine), _quads_graph(theirs)), msg)
             delta = len(ours) - len(rdf.quads(before))
             self.assertEqual(delta, result.inserted - result.deleted, msg)
@@ -858,7 +910,11 @@ class AgainstRdflib(unittest.TestCase):
         queries: list[tuple[str, Callable[[Any], Any], Any]] = [
             (f"SELECT (STR(?x) AS ?y) {{ ?x <{EX}p> 1 }}", bound, (0, 1)),
             ("SELECT (IF(isNumeric(?u), 1, 0) AS ?y) {}", bound, (0, 1)),
-            ("SELECT (COUNT(*) AS ?n) { { SELECT ?x (COUNT(*) AS ?c) { ?x <urn:none> ?o } GROUP BY ?x } }", lambda r: [int(x[0]) for x in r], ([0], [1])),
+            (
+                "SELECT (COUNT(*) AS ?n) { { SELECT ?x (COUNT(*) AS ?c) { ?x <urn:none> ?o } GROUP BY ?x } }",
+                lambda r: [int(x[0]) for x in r],
+                ([0], [1]),
+            ),
             (f"SELECT * {{ <{EX}n0> <{EX}p>* ?x }}", len, (2, 3)),
             (f"SELECT * {{ ?x <{EX}p> ?y FILTER(!(?u = 1 && false)) }}", len, (3, 0)),
             (f"SELECT * {{ <{EX}n0> <{EX}p> <{EX}n1> }}", len, (1, 0)),
@@ -885,11 +941,24 @@ class AgainstRdflib(unittest.TestCase):
         chain = f"<{EX}n0> <{EX}p> <{EX}n1> .\n<{EX}n1> <{EX}p> <{EX}n2> .\n<{EX}n2> <{EX}p> <{EX}n3> .\n"
         # (quads, blank nodes) after each update: ours, then rdflib's.
         updates = [
-            (f"INSERT {{ <{EX}n0> <{EX}r> _:b . GRAPH <{EX}g> {{ <{EX}n0> <{EX}r> _:b }} }} WHERE {{}}", "", ((2, 1), (2, 2))),
+            (
+                f"INSERT {{ <{EX}n0> <{EX}r> _:b . GRAPH <{EX}g> {{ <{EX}n0> <{EX}r> _:b }} }} WHERE {{}}",
+                "",
+                ((2, 1), (2, 2)),
+            ),
             (f"DELETE WHERE {{ ?a <{EX}p> ?b . ?b <{EX}p> ?c }}", chain, ((0, 0), (1, 0))),
-            (f"DELETE {{ ?a <{EX}p> ?b }} INSERT {{ ?b <{EX}p> ?a }} WHERE {{ ?a <{EX}p> ?b FILTER(isIRI(?b)) }}", data, ((4, 1), (3, 1))),
+            (
+                f"DELETE {{ ?a <{EX}p> ?b }} INSERT {{ ?b <{EX}p> ?a }} WHERE {{ ?a <{EX}p> ?b FILTER(isIRI(?b)) }}",
+                data,
+                ((4, 1), (3, 1)),
+            ),
             (f"INSERT {{ GRAPH ?g {{ <{EX}n0> <{EX}r> <{EX}n1> }} }} WHERE {{}}", data, ((4, 1), (5, 1))),
-            (f"INSERT {{ ?a <{EX}r> [] }} WHERE {{ ?a <{EX}p> ?b {{ SELECT ?c {{ VALUES ?c {{ 1 1 }} }} LIMIT 9 }} }}", data, ((10, 7), (7, 4))),
+            (
+                f"INSERT {{ ?a <{EX}r> [] }} WHERE {{ ?a <{EX}p> ?b "
+                "{ SELECT ?c { VALUES ?c { 1 1 } } LIMIT 9 } }",
+                data,
+                ((10, 7), (7, 4)),
+            ),
         ]
         rdflib.plugins.sparql.CUSTOM_EVALS.pop(self.JOIN)
         try:

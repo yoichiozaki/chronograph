@@ -88,10 +88,10 @@ the query takes precedence). `max_solutions` bounds the solutions any step of th
 may hold: `LimitExceededError` beyond it, instead of exhausting memory on a runaway join.
 
 Errors: `QuerySyntaxError` with `.position` (a character index into `text`) for malformed
-queries and for invalid ones (an unbound variable projected from a `GROUP BY` query, a blank
-node label used in two basic graph patterns, ...); `GraphKindError` for a snapshot that is not
-a directed multigraph; `InvalidValueError` for unsupported features (below) and for data that is
-not RDF.
+queries and for invalid ones (a `GROUP BY` query that projects a variable it neither groups by
+nor aggregates, a blank node label used in two basic graph patterns, ...); `GraphKindError` for
+a snapshot that is not a directed multigraph; `InvalidValueError` for unsupported features
+(below) and for data that is not RDF.
 
 Queries release the GIL; a snapshot is immutable, so threads can query it in parallel. The
 first query that reads a predicate without a subject or object (`?s :age ?a`) builds an index of
