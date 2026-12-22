@@ -189,6 +189,97 @@ fn dense_switch_keeps_untouched_labels() {
     assert_eq!(q.distance_to(&chain[4_999]).unwrap(), Some(1 + 4_999));
 }
 
+/// An update that switches to the dense working array in the middle of its propagation hands
+/// the pending queue to the build's loop: a cheaper first arc improves all 1,000 labels of a
+/// chain, the switch happens at the 256th write, and the far end must still improve.
+#[test]
+fn dense_switch_continues_the_pending_propagation() {
+    let mut g = Graph::directed();
+    let chain: Vec<String> = (0..1_000).map(|i| format!("c{i:04}")).collect();
+    g.add_node("s").unwrap();
+    g.add_nodes(chain.iter().map(String::as_str)).unwrap();
+    g.add_edge("s", &chain[0], 10).unwrap();
+    g.add_edges(chain.windows(2).map(|w| (w[0].as_str(), w[1].as_str(), 1)))
+        .unwrap();
+    let base = g.commit("");
+    let p = sssp(&base, "s").unwrap();
+    g.set_weight("s", &chain[0], 1).unwrap();
+    let q = p.at(&g.commit("")).unwrap();
+    let s = q.stats();
+    assert_eq!(s.mode, UpdateMode::Incremental);
+    assert!(s.densified, "{s:?}");
+    assert_eq!(s.changed_labels, 1_000);
+    assert_eq!(q.distance_to(&chain[999]).unwrap(), Some(1 + 999));
+    assert_eq!(p.diff(&q).unwrap().len(), 1_000);
+}
+
+/// The switch to the dense array counts label writes, not distinct labels: below the new free
+/// arc each label improves twice (first through a jump arc, then along the chain), so 200
+/// changed labels take 398 writes and the update switches after 256 of them.
+#[test]
+fn dense_switch_counts_repeated_writes() {
+    let mut g = Graph::directed();
+    let chain: Vec<String> = (0..300).map(|i| format!("c{i:03}")).collect();
+    g.add_node("s").unwrap();
+    g.add_nodes(chain.iter().map(String::as_str)).unwrap();
+    g.add_edge("s", &chain[0], 10).unwrap();
+    g.add_edges(chain.windows(2).map(|w| (w[0].as_str(), w[1].as_str(), 1)))
+        .unwrap();
+    g.add_edges(chain.windows(3).map(|w| (w[0].as_str(), w[2].as_str(), 3)))
+        .unwrap();
+    let base = g.commit("");
+    let p = sssp(&base, "s").unwrap();
+    g.add_edge("s", &chain[100], 0).unwrap();
+    let q = p.at(&g.commit("")).unwrap();
+    let s = q.stats();
+    assert_eq!((s.changed_labels, s.successful_relaxations), (200, 398));
+    assert!(s.densified, "{s:?}");
+    assert_eq!(q.distance_to(&chain[299]).unwrap(), Some(199));
+}
+
+/// A densified dynamic repair reports every invalidated label as changed, also those restored
+/// exactly: `a` keeps its distance through `y`, so the 300 chain labels below it get their old
+/// labels back. 301 invalidations exceed the 256-write switch; the 400 leaves keep the region
+/// below half of the labels. Restored labels keep their label blocks shared.
+#[test]
+fn densified_update_counts_labels_restored_unchanged() {
+    let mut g = Graph::directed();
+    let chain: Vec<String> = (0..300).map(|i| format!("c{i:03}")).collect();
+    let leaves: Vec<String> = (0..400).map(|i| format!("l{i:03}")).collect();
+    g.add_nodes(["s", "a", "y"]).unwrap();
+    g.add_nodes(chain.iter().chain(&leaves).map(String::as_str))
+        .unwrap();
+    g.add_edges([("s", "a", 1), ("s", "y", 0), ("y", "a", 1)])
+        .unwrap();
+    g.add_edge("a", &chain[0], 1).unwrap();
+    g.add_edges(chain.windows(2).map(|w| (w[0].as_str(), w[1].as_str(), 1)))
+        .unwrap();
+    g.add_edges(leaves.iter().map(|l| ("s", l.as_str(), 1)))
+        .unwrap();
+    let base = g.commit("");
+    let p = dynamic_paths(&base, "s");
+    assert_eq!(p.path_to("a").unwrap().unwrap().len(), 2, "a hangs below s");
+    g.set_weight("s", "a", 5).unwrap();
+    let q = p.at(&g.commit("")).unwrap();
+    let s = q.stats();
+    assert_eq!(s.mode, UpdateMode::Incremental);
+    assert!(s.densified, "{s:?}");
+    assert_eq!((s.invalidated_labels, s.changed_labels), (301, 301));
+    assert_eq!(
+        q.path_to("a")
+            .unwrap()
+            .unwrap()
+            .iter()
+            .map(|s| &**s)
+            .collect::<Vec<_>>(),
+        ["s", "y", "a"]
+    );
+    assert_eq!(q.distance_to(&chain[299]).unwrap(), Some(1 + 300));
+    assert!(p.diff(&q).unwrap().is_empty(), "no distance changed");
+    let sharing = q.label_sharing(&p);
+    assert_eq!(sharing.leaves - sharing.shared_leaves, 1, "{sharing:?}");
+}
+
 /// The dynamic connectivity policy may skip a rebuild only after finding another connection.
 #[test]
 fn dynamic_connectivity_detects_a_disconnecting_removal() {

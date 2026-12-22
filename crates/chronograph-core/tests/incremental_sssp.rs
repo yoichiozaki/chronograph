@@ -516,6 +516,131 @@ fn local_improvement_shares_untouched_label_regions() {
 }
 
 #[test]
+fn dense_switch_happens_at_the_write_threshold() {
+    // An update moves to the dense array at its max(256, bound / 16)-th label write: 256 for 401
+    // handles, 500 for 8,001.
+    for (n, threshold) in [(400usize, 256usize), (8_000, 500)] {
+        let chain: Vec<String> = (0..n).map(|i| format!("c{i:04}")).collect();
+        let mut g = Graph::directed();
+        g.add_node("s").unwrap();
+        g.add_nodes(chain.iter().map(String::as_str)).unwrap();
+        g.add_edge("s", &chain[0], 10).unwrap();
+        g.add_edges(chain.windows(2).map(|w| (w[0].as_str(), w[1].as_str(), 1)))
+            .unwrap();
+        let base = g.commit("chain");
+        let p = sssp(&base, "s").unwrap();
+        for improved in [threshold - 1, threshold] {
+            // A free arc into the chain improves exactly its last `improved` labels, one write
+            // each.
+            let entry = n - improved;
+            let mut w = base.branch();
+            w.add_edge("s", &chain[entry], 0).unwrap();
+            let q = p.at(&w.commit("shortcut")).unwrap();
+            let st = q.stats();
+            let ctx = format!("{n} nodes, {improved} improved: {st:?}");
+            assert_eq!(st.mode, UpdateMode::Incremental, "{ctx}");
+            let writes = improved as u64;
+            assert_eq!(
+                (st.changed_labels, st.successful_relaxations),
+                (writes, writes)
+            );
+            assert_eq!(st.densified, improved == threshold, "{ctx}");
+            for (i, id) in chain.iter().enumerate() {
+                let expected = if i < entry { 10 + i } else { i - entry };
+                assert_eq!(q.distance_to(id).unwrap(), Some(expected as u128), "{ctx}");
+            }
+            assert_eq!(p.diff(&q).unwrap().len(), improved, "{ctx}");
+        }
+    }
+}
+
+#[test]
+fn random_histories_across_the_dense_switch_match_bellman_ford() {
+    // A 700-node ring with a few expensive chords: updates that improve many labels cross the
+    // 256-write switch at varying points of their propagation; the results must not depend on
+    // where.
+    for directed in [true, false] {
+        for policy in [UpdatePolicy::Conservative, UpdatePolicy::Dynamic] {
+            let mut rng = Rng::new(if directed { 5 } else { 6 });
+            let names: Vec<String> = (0..700).map(|i| format!("n{i:03}")).collect();
+            let mut m = Model::new(directed);
+            m.nodes.extend(names.iter().cloned());
+            for (i, u) in names.iter().enumerate() {
+                let key = m.key(u, &names[(i + 1) % names.len()]);
+                m.edges.insert(key, 1 + rng.below(3));
+            }
+            for _ in 0..60 {
+                let (u, v) = (rng.pick(&names).clone(), rng.pick(&names).clone());
+                if u != v {
+                    let key = m.key(&u, &v);
+                    let w = 100 + rng.below(200);
+                    m.edges.entry(key).or_insert(w);
+                }
+            }
+            let base = m.build().commit("base");
+            let opts = SsspOptions::new().with_policy(policy);
+            let index = ShortestPaths::build_with(&base, "n000", opts).unwrap();
+            let mut history = vec![(base, m, index)];
+            let (mut incremental, mut densified) = (0, 0);
+            for step in 0..40 {
+                let (parent, mut model, index) =
+                    history[rng.below(history.len() as u64) as usize].clone();
+                let mut g = parent.branch();
+                for _ in 0..1 + rng.below(3) {
+                    let edges: Vec<((String, String), u64)> =
+                        model.edges.iter().map(|(k, w)| (k.clone(), *w)).collect();
+                    let ((u, v), w) = rng.pick(&edges).clone();
+                    match rng.below(4) {
+                        // A free or cheap shortcut from near the root: a large cascade.
+                        0 => {
+                            let from = names[rng.below(3) as usize].clone();
+                            let to = rng.pick(&names).clone();
+                            let key = model.key(&from, &to);
+                            if from != to && !model.edges.contains_key(&key) {
+                                let w = rng.below(3);
+                                g.add_edge(&from, &to, w).unwrap();
+                                model.edges.insert(key, w);
+                            }
+                        }
+                        // A much cheaper existing edge.
+                        1 => {
+                            let nw = w / (2 + rng.below(4));
+                            if nw != w {
+                                g.set_weight(&u, &v, nw).unwrap();
+                                model.edges.insert((u, v), nw);
+                            }
+                        }
+                        // Removals and increases are repaired by the dynamic policy only.
+                        2 if policy == UpdatePolicy::Dynamic => {
+                            g.remove_edge(&u, &v).unwrap();
+                            model.edges.remove(&(u, v));
+                        }
+                        3 if policy == UpdatePolicy::Dynamic => {
+                            let nw = w + 1 + rng.below(20);
+                            g.set_weight(&u, &v, nw).unwrap();
+                            model.edges.insert((u, v), nw);
+                        }
+                        _ => {}
+                    }
+                }
+                let snap = g.commit(&format!("s{step}"));
+                let next = index.at(&snap).unwrap();
+                let st = next.stats();
+                incremental += usize::from(st.mode == UpdateMode::Incremental);
+                densified += usize::from(st.densified);
+                check(&next, &model, "n000");
+                history.push((snap, model, next));
+            }
+            assert!(
+                densified >= 5 && incremental >= 30,
+                "{directed} {policy}: {incremental} incremental updates, {densified} crossed the \
+                 switch"
+            );
+        }
+    }
+}
+
+#[test]
 fn random_histories_match_bellman_ford_and_are_deterministic() {
     for directed in [true, false] {
         let run = |seed: u64| -> Vec<Vec<Option<Vec<String>>>> {

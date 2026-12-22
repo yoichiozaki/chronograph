@@ -49,7 +49,11 @@ independent oracle (0 mismatches).
    (1.36×, 72% of the distances change), `components` (2.0×) and `hub` (4.9×). The losses are
    equally real: when one edit improves almost every distance (`chain` global and decrease, `grid`
    global; a median of 97–100% of the distances change) the update is 1.1–1.2× slower than a fresh
-   build (B/C = 0.81–0.91, up from 0.43–0.63 in 0.1 thanks to the dense working array). Deletions
+   build (B/C = 0.81–0.91, up from 0.43–0.63 in 0.1 thanks to the dense working array). These runs
+   predate [decision 59](decisions.md) (issue #5): such an update now switches to the dense array
+   after a bounded number of label writes and finishes in the fresh build's own loop, doing the
+   same counted work as before (the same relaxations, heap operations and changed labels) at the
+   build's cost per operation; the standard runs have not been repeated since. Deletions
    and weight increases are rebuilds under the default policy: the `delete` cohorts of shortest
    paths and connectivity measure B/C = 0.99–1.04, no gain and no measurable penalty.
 3. **Dynamic policy.** With `policy="dynamic"` deletions are repaired incrementally: the `delete`
@@ -1544,6 +1548,10 @@ python scripts/bench.py --profile standard --run-id my-standard && python script
 # Method C with the dynamic policy (A and B are measured again in the same run):
 python scripts/bench.py --profile standard --families stream --policy dynamic --run-id my-dynamic
 python scripts/bench_report.py build/bench/my-standard --compare build/bench/<earlier-standard-run>
+# Repeat the published 0.2 runs with identical parameters (their plans come from gen-v1):
+python scripts/bench.py --profile standard --generator gen-v1 --run-id my-standard-v1
+python scripts/bench.py --profile standard --generator gen-v1 --families stream --policy dynamic --run-id my-dynamic-v1
+python scripts/bench_report.py build/bench/my-standard-v1 --compare build/bench/standard-20261221
 python scripts/verify.py --profile bench          # smoke + standard with reports
 # Python end to end (installed wheel + networkx==3.7 in the same environment):
 python scripts/bench_python.py --driver --profile smoke --methods B,C,D --reps 5

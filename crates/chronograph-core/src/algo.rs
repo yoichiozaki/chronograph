@@ -254,6 +254,24 @@ pub(crate) fn dijkstra_with<D: Dist, T: TieOrder>(
     let mut heap: Heap<D, T::Key> = BinaryHeap::new();
     heap.push(Reverse((D::narrow(0), tie.key(source), source)));
     work.heap_pushes += 1;
+    settle(state, incoming, tie, &mut labels, &mut heap, stop_at, work)?;
+    Ok(labels)
+}
+
+/// The Dijkstra loop shared by fresh builds and the dense phase of incremental updates: pops
+/// the smallest entry of `heap`, skips stale entries (the label improved after the push), stops
+/// once `stop_at` is settled, and relaxes every arc of a settled vertex (incoming arcs with
+/// `incoming`), writing a label only on strict improvement. `labels` holds one slot per handle
+/// below `state.bound` (vacant = not reached yet).
+pub(crate) fn settle<D: Dist, T: TieOrder>(
+    state: &GraphState,
+    incoming: bool,
+    tie: &T,
+    labels: &mut [Label],
+    heap: &mut Heap<D, T::Key>,
+    stop_at: Option<Handle>,
+    work: &mut Work,
+) -> Result<()> {
     while let Some(Reverse((d, _, x))) = heap.pop() {
         work.heap_pops += 1;
         if labels[x as usize].dist() != d.wide() {
@@ -275,7 +293,7 @@ pub(crate) fn dijkstra_with<D: Dist, T: TieOrder>(
             }
         }
     }
-    Ok(labels)
+    Ok(())
 }
 
 /// One minimum-cost path `source → target` as a list of IDs: `[source]` if equal, `None` if

@@ -130,6 +130,27 @@ MUTATIONS = [
         "dense_switch_keeps_untouched_labels",
     ),
     Mutation(
+        "the dense phase drops the propagation pending at the switch",
+        SSSP,
+        "                &mut cx.heap,\n",
+        "                &mut Heap::<D, T::Key>::new(),\n",
+        "dense_switch_continues_the_pending_propagation",
+    ),
+    Mutation(
+        "the dense switch counts distinct labels instead of writes",
+        SSSP,
+        "                self.writes += 1;\n",
+        "                self.writes = self.touched.len();\n",
+        "dense_switch_counts_repeated_writes",
+    ),
+    Mutation(
+        "a densified update forgets invalidated labels restored unchanged",
+        SSSP,
+        "                    changed: differing + restored,\n",
+        "                    changed: differing + restored.min(0),\n",
+        "densified_update_counts_labels_restored_unchanged",
+    ),
+    Mutation(
         "dynamic connectivity trusts every removal (no reconnection search)",
         CONN,
         "                                Reach::Connected => stats.verified_removals += 1,\n"

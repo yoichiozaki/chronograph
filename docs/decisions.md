@@ -381,6 +381,35 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     a runtime), sharing repositories through network file systems only (no authentication, and
     lock files are unreliable on some of them), and sharding one graph across machines (every
     snapshot, index and algorithm assumes the whole graph in one address space).
+59. **Near-global SSSP updates finish in the build's own loop (issue #5).** When one edit improved
+    almost every distance, the incremental update was 1.1–1.2× slower than a fresh build (`chain`
+    global 0.81×, `grid` global 0.86–0.90×, `chain` decrease 0.91×) although its deterministic work
+    counters were no larger: on the first `chain` global scenario of the standard plans it pushed
+    and popped 245,589 heap entries and scanned 286,933 arcs against 248,139 and 290,030 for the
+    build. The cost was per operation: the first 4,096 *distinct* labels were path-copied (each
+    strict improvement is a write, and `chain` rewrites a label about five times, so that prefix
+    took about a fifth of the update), and the dense phase then ran its own loop through a label
+    abstraction that tracked writes. Now the dense switch counts label *writes*, at `max(256, bound
+    / 16)`, and hands the array and the pending heap to `algo::settle`, the loop a fresh build runs;
+    the labels that changed are counted when the array is compared with the previous labels (those
+    that differ, plus invalidated labels restored unchanged, which also stay shared). The update
+    remains incremental, with the same relaxations in the same order, so results, witnesses and work
+    counters (`copied_blocks` and `densified` aside) are unchanged and do not depend on when the
+    switch happens (random histories force switches after 1 to 6 writes). Interleaved runs of the
+    old and new benchmark binaries on the standard plans (4 rounds × 20 scenarios on a shared
+    machine, indicative only) gave paired B/C of 0.81 → 1.01 (`chain` global), 0.91 → 1.09 (`chain`
+    decrease), 0.90 → 0.99 (`grid` global), 1.28 → 1.47 (`ring` global) and 3.3 → 4.1 (`hub`
+    global), with identical work counters in every scenario and the cells that stay path-copied
+    within run-to-run noise. The floor moves from 4,096 to 256 because the conversion is cheap on
+    small graphs; `bound / 16` stays: an in-process sweep put the break-even near `bound / 64`, but
+    in the benchmark process the conversion costs more (fresh pages for the array), and at `bound /
+    64` the `components` global updates (1,000–2,700 writes, right at the break-even) became 8–15%
+    slower. Rejected: rebuilding past a label budget (the work before the switch is wasted, and a
+    build settles every vertex while the update settles only those that change), predicting the
+    region from subtree sizes (an extra pass and four bytes per label in every build, stale after
+    incremental updates), and a draft of owned leaf copies instead of path copying for the sparse
+    phase (replaying the label operations of real updates, it was 1.3–1.9× slower than path copying
+    on local edits and gained little on long write runs).
 61. **An incremental minimum spanning forest on persistent parent links, without dynamic
     trees** (issue #9). `SpanningForest` keeps the forest of `minimum_spanning_forest`, which is
     unique because edges are ordered by weight and then by their endpoint IDs, so every update
