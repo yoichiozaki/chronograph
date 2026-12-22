@@ -12,3 +12,4 @@ usage:
   chronograph-bench storage --profile P --workload W [--kind sssp|conn] [--cohorts c1,c2]
                         [--scenarios K] [--edits E] [--seed N] [--generator gen-v1|gen-v2]
                         [--out FILE]
+  chronograph-bench rdf [--entities N] [--rep N] [--out FILE]

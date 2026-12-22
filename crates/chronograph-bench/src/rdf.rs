@@ -1,0 +1,188 @@
+//! `chronograph-bench rdf`: throughput of the RDF parsers and serializers on a generated
+//! dataset.
+//!
+//! The dataset is generated in code, deterministically (no random numbers): `entities` IRIs,
+//! each with a type, a language-tagged label, an integer value and two links to other entities
+//! (`(7919 i + 13) mod n` and `(104729 i + 7) mod n`); every tenth entity has an address, a blank
+//! node with two literal properties; every twentieth link carries an annotation with two literal
+//! values (folded into edge attributes). 200,000 entities give 1,090,000 triples.
+//!
+//! For N-Triples and Turtle it times, per repetition: parsing the document into quads
+//! (`parse_dataset`), parsing it into a snapshot (`parse`: quads, stable blank node labels,
+//! annotation folding and the bulk build of the multigraph) and serializing that snapshot back
+//! (`serialize`). The two snapshots must have equal content digests, and each must survive its
+//! own round trip; this is checked outside the timed blocks.
+
+use std::time::Instant;
+
+use chronograph_core::rdf::{
+    self, Dataset, Format, Iri, Literal, ParseOptions, Prefixes, Quad, RDF_REIFIES, RDF_TYPE, Term,
+    Triple, xsd,
+};
+use serde_json::{Value, json};
+
+const EX: &str = "http://example.org/";
+
+fn iri(s: &str) -> Iri {
+    Iri::new(s).expect("valid IRI")
+}
+
+fn quad(s: Term, p: &Iri, o: Term) -> Quad {
+    Quad::new(s, p.clone(), o, None).expect("valid quad")
+}
+
+/// The generated dataset with `entities` entities.
+pub fn dataset(entities: usize) -> Dataset {
+    let n = entities.max(1);
+    let entity = |i: usize| Term::Iri(iri(&format!("{EX}entity/{i}")));
+    let p = |name: &str| iri(&format!("{EX}{name}"));
+    let (rdf_type, label, value, links, related) = (
+        iri(RDF_TYPE),
+        p("label"),
+        p("value"),
+        p("linksTo"),
+        p("related"),
+    );
+    let (address, street, city, reifies, source, confidence) = (
+        p("address"),
+        p("street"),
+        p("city"),
+        iri(RDF_REIFIES),
+        p("source"),
+        p("confidence"),
+    );
+    let mut quads = Vec::with_capacity(n * 6);
+    for i in 0..n {
+        let e = entity(i);
+        quads.push(quad(e.clone(), &rdf_type, Term::Iri(iri(&format!("{EX}Class{}", i % 100)))));
+        let name = Literal::lang(&format!("Entity {i}"), "en").expect("tag");
+        quads.push(quad(e.clone(), &label, name.into()));
+        let v = Literal::typed(&((i * 37) % 1000).to_string(), xsd::INTEGER).expect("datatype");
+        quads.push(quad(e.clone(), &value, v.into()));
+        let target = entity((i * 7919 + 13) % n);
+        quads.push(quad(e.clone(), &links, target.clone()));
+        quads.push(quad(e.clone(), &related, entity((i * 104_729 + 7) % n)));
+        if i % 10 == 0 {
+            let a = Term::blank(&format!("a{i}")).expect("label");
+            quads.push(quad(e.clone(), &address, a.clone()));
+            quads.push(quad(a.clone(), &street, Literal::string(&format!("{i} Main Street")).into()));
+            quads.push(quad(a, &city, Literal::string(&format!("City {}", i % 977)).into()));
+        }
+        if i % 20 == 0 {
+            let r = Term::blank(&format!("r{i}")).expect("label");
+            let t = Triple::new(e.clone(), links.clone(), target).expect("triple");
+            quads.push(quad(r.clone(), &reifies, t.into()));
+            quads.push(quad(r.clone(), &source, Literal::string("generator").into()));
+            let c = Literal::typed("5.0E-1", xsd::DOUBLE).expect("datatype");
+            quads.push(quad(r, &confidence, c.into()));
+        }
+    }
+    Dataset::from_quads(quads)
+}
+
+fn seconds(t: Instant) -> f64 {
+    t.elapsed().as_secs_f64()
+}
+
+fn median(mut xs: Vec<f64>) -> f64 {
+    xs.sort_by(f64::total_cmp);
+    xs[xs.len() / 2]
+}
+
+/// Runs the benchmark: `rdf [--entities N] [--rep N] [--out FILE]`.
+pub fn main(args: Vec<String>) -> Result<(Value, Option<String>), String> {
+    let (mut entities, mut reps, mut out) = (200_000usize, 3usize, None);
+    let mut it = args.into_iter();
+    while let Some(flag) = it.next() {
+        let val = it.next().ok_or(format!("missing value for {flag}"))?;
+        match flag.as_str() {
+            "--entities" => entities = val.parse().map_err(|e| format!("--entities: {e}"))?,
+            "--rep" => reps = val.parse().map_err(|e| format!("--rep: {e}"))?,
+            "--out" => out = Some(val),
+            other => return Err(format!("unknown flag {other}")),
+        }
+    }
+    if reps == 0 || entities == 0 {
+        return Err("--rep and --entities must be at least 1".into());
+    }
+    let t = Instant::now();
+    let data = dataset(entities);
+    let generate = seconds(t);
+    let mut prefixes = Prefixes::new();
+    prefixes.insert("ex", EX).expect("prefix");
+    prefixes.insert("e", &format!("{EX}entity/")).expect("prefix");
+    let mut results = Vec::new();
+    let mut digests = Vec::new();
+    for format in [Format::NTriples, Format::Turtle] {
+        let text = rdf::write(&data, format, &prefixes).map_err(|e| e.to_string())?;
+        let (mut quads_s, mut parse_s, mut write_s) = (Vec::new(), Vec::new(), Vec::new());
+        let mut snapshot = None;
+        let mut written = String::new();
+        for _ in 0..reps {
+            let t = Instant::now();
+            let ds = rdf::parse_dataset(&text, format, None).map_err(|e| e.to_string())?;
+            quads_s.push(seconds(t));
+            assert_eq!(ds.len(), data.len());
+            drop(ds);
+            let t = Instant::now();
+            let s = rdf::parse(&text, format, &ParseOptions::default(), "")
+                .map_err(|e| e.to_string())?;
+            parse_s.push(seconds(t));
+            let t = Instant::now();
+            written = rdf::serialize(&s, format, &prefixes).map_err(|e| e.to_string())?;
+            write_s.push(seconds(t));
+            snapshot = Some(s);
+        }
+        let s = snapshot.expect("one repetition");
+        let back = rdf::parse(&written, format, &ParseOptions::default(), "")
+            .map_err(|e| e.to_string())?;
+        if back.content_digest() != s.content_digest() {
+            return Err(format!("{format:?} round trip changed the snapshot"));
+        }
+        digests.push(s.content_digest_hex());
+        let n = data.len() as f64;
+        let (q, p, w) = (median(quads_s.clone()), median(parse_s.clone()), median(write_s.clone()));
+        results.push(json!({
+            "format": format.name(),
+            "bytes": text.len(),
+            "triples": data.len(),
+            "nodes": s.node_count(),
+            "edges": s.edge_count(),
+            "parse_quads_s": quads_s, "parse_snapshot_s": parse_s, "serialize_s": write_s,
+            "median_parse_quads_s": q, "median_parse_snapshot_s": p, "median_serialize_s": w,
+            "parse_quads_triples_per_s": n / q, "parse_snapshot_triples_per_s": n / p,
+            "serialize_triples_per_s": n / w,
+            "parse_quads_mb_per_s": text.len() as f64 / q / 1e6,
+        }));
+    }
+    if digests[0] != digests[1] {
+        return Err("N-Triples and Turtle gave different snapshots".into());
+    }
+    Ok((
+        json!({
+            "schema": "chronograph-bench-rdf/1",
+            "entities": entities,
+            "triples": data.len(),
+            "repetitions": reps,
+            "generate_s": generate,
+            "digest": digests[0],
+            "results": results,
+        }),
+        out,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_generated_dataset_round_trips_in_both_formats() {
+        let data = dataset(200);
+        assert_eq!(data.len(), 200 * 5 + 20 * 3 + 10 * 3);
+        let (doc, _) = main(vec!["--entities".into(), "200".into(), "--rep".into(), "1".into()]).unwrap();
+        assert_eq!(doc["triples"], 1090);
+        assert!(main(vec!["--rep".into(), "0".into()]).is_err());
+        assert!(main(vec!["--bogus".into(), "1".into()]).is_err());
+    }
+}
