@@ -48,6 +48,7 @@ STRONG = "crates/chronograph-core/src/strong.rs"
 TRIANGLES = "crates/chronograph-core/src/triangles.rs"
 CORES = "crates/chronograph-core/src/cores.rs"
 FLOW = "crates/chronograph-core/src/flow.rs"
+DOMINATORS = "crates/chronograph-core/src/dominators.rs"
 GRAPH = "crates/chronograph-core/src/graph.rs"
 DIFF = "crates/chronograph-core/src/diff.rs"
 REAL = "crates/chronograph-core/src/algorithms/real.rs"
@@ -192,6 +193,13 @@ MUTATIONS = [
         "        while self.levels(&mut touched)? {",
         "        if self.levels(&mut touched)? {",
         "max_flow_uses_augmenting_paths_of_every_length",
+    ),
+    Mutation(
+        "a dominator insertion skips the affected nodes one level deeper than the common ancestor's children",
+        DOMINATORS,
+        "        let floor = self.node(c).depth + 1;",
+        "        let floor = self.node(c).depth + 2;",
+        "dominator_insertion_moves_nodes_two_levels_below_the_common_ancestor",
     ),
     Mutation(
         "content digest ignores weights",

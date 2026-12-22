@@ -341,6 +341,24 @@ fn max_flow_uses_augmenting_paths_of_every_length() {
     assert_eq!(MaxFlow::build(&g.commit(""), "s", "t").unwrap().value(), 2);
 }
 
+/// An inserted arc moves every affected node under the nearest common ancestor `c`, down to the
+/// nodes two levels below `c`: here `r -> y` gives `b` (depth 2, reached from `y`) the immediate
+/// dominator `r` instead of `a`.
+#[test]
+fn dominator_insertion_moves_nodes_two_levels_below_the_common_ancestor() {
+    let mut g = Graph::directed();
+    g.add_nodes(["r", "a", "y", "b"]).unwrap();
+    g.add_edges([("r", "a", 1), ("a", "y", 1), ("a", "b", 1), ("y", "b", 1)])
+        .unwrap();
+    let index = chronograph_core::Dominators::build(&g.commit(""), "r").unwrap();
+    assert_eq!(index.idom("b").unwrap().as_deref(), Some("a"));
+    g.add_edge("r", "y", 1).unwrap();
+    let next = index.at(&g.commit("")).unwrap();
+    assert_eq!(next.mode(), UpdateMode::Incremental);
+    assert_eq!(next.idom("y").unwrap().as_deref(), Some("r"));
+    assert_eq!(next.idom("b").unwrap().as_deref(), Some("r"));
+}
+
 /// The content digest covers weights.
 #[test]
 fn content_digest_covers_weights() {
