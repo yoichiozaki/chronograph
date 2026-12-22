@@ -7,7 +7,8 @@ any other graph, and written back without losing anything. Canonicalization foll
 [RDFC-1.0] (W3C Recommendation, 2024).
 
 The Python module is `chronograph.rdf`, the Rust module `chronograph_core::rdf`, and the
-WebAssembly API has the [`rdf_*` operations](wasm.md#operations).
+WebAssembly API has the [`rdf_*` operations](wasm.md#operations). [SHACL](shacl.md) validates the
+RDF a snapshot holds against shapes and keeps the validation current from version to version.
 
 [N-Triples]: https://www.w3.org/TR/rdf12-n-triples/
 [N-Quads]: https://www.w3.org/TR/rdf12-n-quads/

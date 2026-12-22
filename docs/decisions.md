@@ -755,3 +755,64 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       events (84 flows, 53 s), not for the planning samples: at about 0.6 s per flow against
       about a millisecond per incremental single-commodity update, the planner stays
       single-commodity.
+69. **SHACL Core kept current by a backward dependency search over the target version, with a
+    linear-time regular-expression engine of its own (issue #264).** `chronograph_core::shacl`
+    implements SHACL Core in full ([SHACL](shacl.md)): every target kind (class targets through
+    `rdfs:subClassOf*` in the data graph, implicit class targets), node and property shapes with
+    every path form, all Core components, severities, messages and `sh:deactivated`. The data
+    graph is one graph of the snapshot (the default graph or a named graph); annotations folded
+    into edge attributes are not part of it. Results are a multiset, as in pyshacl, sorted by
+    focus node, shape, component, path, value, severity and messages; the report graph is
+    returned as a snapshot.
+    - **Choices where SHACL leaves room.** Recursive shapes are rejected, with the cycle in the
+      error, rather than adopting one of the proposed semantics for them. SHACL-SPARQL is
+      ignored. Range and pair comparisons use the SPARQL operator mapping of the shared
+      `rdf::xsd` value space, and an incomparable pair fails (pyshacl compares IRIs as text).
+      `sh:datatype` checks lexical forms for the XSD datatypes `rdf::xsd` knows and accepts other
+      datatypes by IRI. Boolean parameters are on only for the lexical form `true` (W3C test
+      `uniqueLang-002`), and a node with `rdf:first` is read as a sequence path even if it has
+      other path predicates (`path-strange-*`).
+    - **Updates.** The shapes compile into one access automaton: states for the entry and the
+      values of every shape, the steps of every path's NFA as transitions, ε-links from a value
+      state to the shapes that check the value, and per state what a validation reads there
+      (`rdf:type`, all outgoing triples for `sh:closed`, or the outgoing triples of a
+      predicate). `at` takes the net triple changes of the commits on the way, seeds the
+      automaton's states that read or step through each changed triple, and searches backwards
+      over the target version to the (shape, focus node) pairs that reach a seed; the focus
+      nodes that gain or lose a target are added, and the candidates are validated again. One
+      search suffices: if the old validation of a pair read a changed triple, the first changed
+      triple on its walk there is itself a seed, and the walk up to it crosses only unchanged
+      triples, present in the target. An `rdfs:subClassOf` change that alters the subclasses of
+      a class the shapes use can change the instances of that class without bound, so it
+      rebuilds with the reason; the budget is half the work of the last full validation (at
+      least 4,096 units), as for Datalog; the conservative policy rebuilds when a commit removes
+      a triple whose predicate the shapes read (any triple if a shape is closed), naming it.
+      Rejected: revalidating every focus node of a shape that reads a changed predicate (one
+      changed email would revalidate every person), recording what each validation read (memory
+      for everything read, rewritten by every update), and a second search over the previous
+      version (the argument above makes it redundant).
+    - **Storage.** Non-empty result lists live in Datalog's persistent B+ tree (`datalog::tree`,
+      now shared within the crate), keyed by the root shape and a 64-bit FNV-1a hash of the focus
+      node with buckets for collisions: an update copies the paths it writes
+      (`copied_blocks`), versions share the rest and siblings never interfere.
+    - **Regular expressions.** `sh:pattern` needs the regular expressions of XML Schema with the
+      XPath extensions (`fn:matches`, `fn:replace`), which SPARQL's `REGEX` shares, so
+      `chronograph_core::regex` implements them std-only: flags `s`, `m`, `i`, `x`, `q`,
+      character class subtraction, `\i` and `\c`, and Unicode general categories and blocks from
+      tables generated from the Unicode Character Database 18.0, the version of the pinned
+      toolchain's case mappings that the `i` flag uses (the Unicode License v3 notice is in
+      THIRD-PARTY-NOTICES.txt and in the WebAssembly engine's notices). Patterns compile to a
+      Thompson NFA run by a Pike VM: linear in the text, so a shapes graph from anywhere cannot
+      make validation hang; back-references, which XML Schema lacks, are rejected. Rejected: the
+      `regex` crate (a dependency for a std-only core, and another syntax: no subtraction, no
+      `\i`, a different `$`) and backtracking (exponential patterns). Known deviation, documented:
+      an iteration of an unbounded loop never restarts where it started, so for loops whose body
+      can match the empty string the extent and groups of a match can differ from Perl-style
+      engines, never whether or where a match starts.
+    - **Evidence.** The 98 SHACL Core tests of the W3C suite pass, none excluded, and each is
+      also replayed incrementally; pyshacl agrees on 2,553 results of 60 random graphs; 24
+      random branching histories of 30 versions match a fresh validation under both policies;
+      nine mutation controls. On 131,364 triples, a one-triple change costs 0.03–0.05 ms
+      against 176 ms for a fresh validation, a change 5,000 focus nodes depend on 50 ms, and a
+      class-hierarchy change rebuilds at the cost of a fresh validation
+      ([performance](performance.md#shacl-validation-05)).

@@ -564,6 +564,18 @@ fresh build's and are not exposed.
   fact the program reads, and rebuilds with a reason otherwise; dynamic maintains every change.
   Either way an update whose work exceeds its [work budget](#work-budgets) rebuilds with a
   reason.
+- **`shacl.Validator`** (`shacl.validator(data, shapes, *, policy="conservative", graph=None)`,
+  directed multigraphs holding RDF; `GraphKindError` otherwise; see [SHACL](shacl.md)) holds the
+  SHACL Core validation of the data graph (the default graph or a named graph), with `conforms`,
+  `results` (sorted `ValidationResult` tuples, a multiset), `results_for(node)`,
+  `focus_node_count` and `report()`, and the members and `at(target)` rules above. The results
+  always equal a fresh validation of the version. An update validates again the (shape, focus
+  node) pairs whose targets or reads a changed triple touches, found by a backward search along
+  the shapes' paths over the target version. Conservative rebuilds with a reason when a commit
+  removes a triple whose predicate the shapes read (any triple if a shape is closed); dynamic
+  maintains every change. Either way an update rebuilds with a reason when `rdfs:subClassOf`
+  changes alter the subclasses of a class the shapes use, or when its work exceeds its
+  [work budget](#work-budgets).
 
 #### Work budgets
 
@@ -586,6 +598,7 @@ first). One update rebuilds with a reason as soon as its work would exceed:
 | `SpanningForest` | entries read by the cut rule plus parent links read or rewritten by path searches and re-rootings | `max(4096, bound + 2m)` |
 | `Dominators` | entries examined (depth-based searches, searches for newly reachable nodes, subtree enumerations and local Lengauer–Tarjan runs) plus nodes written | `max(4096, ⌊(bound + 2m) / 4⌋)` |
 | `Datalog` | work units: tuples read by scans, probes of negated atoms and aggregate groups, facts written | `max(4096, ⌊w / 2⌋)`, at most `max_work`, with `w` the work of the last full evaluation (build or rebuild) in the index's history rather than a measure of the target |
+| `shacl.Validator` | work units: adjacency entries examined by the validations and the dependency searches, plus search steps | `max(4096, ⌊w / 2⌋)`, with `w` the work of the last full validation (build or rebuild) in the validator's history |
 
 Because of the floors, work below 1,024 (or 4,096) entries never exhausts a budget, however small
 the graph: inserting every edge of a 10-node graph does not make `Triangles` or `CoreNumbers`
@@ -661,6 +674,7 @@ abandoned incremental attempt as well as the rebuild's.
 | `searched_insertions`, `affected_nodes`, `moved_nodes`, `reached_nodes`, `recomputed_regions`, `recomputed_nodes`, `lost_nodes` | Dominator trees: inserted arcs (or heads of arcs leaving newly reachable nodes) that needed a depth-based search, nodes whose immediate dominator those searches changed, nodes whose depth they changed (the subtrees of the affected nodes; both counted per search), nodes that became reachable, subtrees recomputed after removals and their nodes, nodes that became unreachable (removed nodes not included). |
 | `touched_nodes`, `pushes`, `cleanup` | PageRank index: distinct nodes whose arcs, existence or residual the change itself altered (not those the pushes reach), push operations (including those of an update abandoned for a rebuild), whether a cleanup recomputed the residual and pushed every node. |
 | `changed_facts`, `inserted_facts`, `deleted_facts`, `overdeleted_facts`, `rederived_facts`, `derivations`, `iterations`, `work` | Datalog: snapshot facts changed by the commits, derived facts added and removed, recursive facts deleted and put back, rule instances enumerated, semi-naive rounds and work units (see [Datalog](datalog.md#incremental-maintenance)). |
+| `changed_triples`, `affected_focus_nodes`, `validated_focus_nodes`, `inserted_results`, `removed_results`, `search_steps`, `work` | SHACL: triples of the data graph changed by the commits (net), (shape, focus node) pairs found by the dependency search and those validated again, results gained and lost, search steps and work units (see [SHACL](shacl.md#incremental-validation)). |
 
 ## Persistence
 
@@ -879,6 +893,7 @@ function of `local_index`, the `edit` function of `Repository.update`) propagate
 | Datalog evaluation above `max_facts` or `max_work` | `LimitExceeded(message)` | `LimitExceededError` (`OverflowError`) |
 | Malformed [RDF](rdf.md) document (or one that is not UTF-8) | `RdfSyntax { message, line, column, offset }` | `RdfSyntaxError` (`InvalidValueError`, `ValueError`; `.line`, `.column`, `.offset`) |
 | [RDFC-1.0](rdf.md#canonicalization) canonicalization past its work limit | `LimitExceeded(message)` | `LimitExceededError` (`OverflowError`) |
+| Ill-formed or recursive [SHACL](shacl.md) shapes graph, invalid `sh:pattern` or regular expression | `InvalidArgument` | `InvalidValueError` (`ValueError`) |
 | Conflicting change set or merge | `MergeConflict(conflicts)` | `MergeConflictError` (`ValueError`; `.conflicts`) |
 | Change sets that do not compose (`Diff.then`) | `IncompatibleDiffs` | `InvalidValueError` (`ValueError`) |
 | Commit that does not apply during `rebase` or `amend` | `ReplayConflict { version, conflicts }` | `ReplayConflictError` (`MergeConflictError`; `.version_id`, `.conflicts`) |

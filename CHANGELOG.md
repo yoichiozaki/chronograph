@@ -37,6 +37,27 @@ Versioned knowledge graphs, live queries and exact optimization
   `chronograph_core::datalog` (`Datalog`, `DatalogOptions`, `DatalogStats`, `Step`, `StepKind`,
   `Term`) and `Error::LimitExceeded`; WebAssembly `index` kind `datalog`, `explain` and
   `datalog` operations.
+- **SHACL validation kept current across versions** ([SHACL](docs/shacl.md);
+  [decision 69](docs/decisions.md)): `chronograph.shacl` validates the RDF a snapshot holds
+  against a SHACL Core shapes graph (W3C Recommendation, 2017): every target kind (subclasses
+  and implicit class targets included), node and property shapes with every path form, every
+  Core constraint component, severities, messages and `sh:deactivated`.
+  `shacl.validator(data, shapes, *, policy="conservative", graph=None)` returns a `Validator`
+  (`conforms`, `results`, `results_for`, `report()`, `at`, `with_policy`, `mode`, `stats`).
+  `at(target)` equals a fresh validation and validates again only the (shape, focus node) pairs
+  whose targets or reads the commits' changes touch, found by a backward search along the
+  shapes' paths; class-hierarchy changes that matter and updates over their work budget rebuild
+  with a reason, and results live in a persistent tree shared between versions. `sh:pattern`
+  uses the new std-only `chronograph_core::regex`: XML Schema / XPath regular expressions (flags
+  `s`, `m`, `i`, `x`, `q`, Unicode 18.0 categories and blocks, `fn:replace`) matched in linear
+  time. Rust: `chronograph_core::shacl` (`Shapes`, `Validator`, `ValidationResult`,
+  `ValidationReport`, `ShaclStats`, `Path`, `validate`) and `chronograph_core::regex` (`Regex`,
+  `Match`); WebAssembly: the `shacl` index kind and the `shacl_validate` and `shacl_report`
+  operations. The 98 SHACL Core tests of the W3C test suite are vendored with their license and
+  all pass; pyshacl, pinned in `requirements-test.txt`, is the Python tests' oracle; the
+  `shacl_updates` example measures fresh against incremental validation on 131,364 triples. The
+  Unicode tables come with the Unicode License v3 notice in THIRD-PARTY-NOTICES.txt. Nine
+  mutation controls (90 in all).
 - **Statements that change a workspace, and the full read pipeline of the query language**
   ([query language](docs/query.md#changing-a-workspace); [decision 66](docs/decisions.md)).
   `cg.execute(graph, text, params=None)` runs `CREATE`, `MERGE` (with `ON CREATE SET` and
