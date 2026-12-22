@@ -172,7 +172,7 @@ mod analysis;
 mod eval;
 mod exec;
 mod matcher;
-mod standing;
+pub mod standing;
 mod store;
 mod syntax;
 mod update;

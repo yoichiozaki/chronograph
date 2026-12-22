@@ -79,6 +79,9 @@ RDF_TERM = "crates/chronograph-core/src/rdf/term.rs"
 RDF_LEX = "crates/chronograph-core/src/rdf/lex.rs"
 RDF_IRI = "crates/chronograph-core/src/rdf/iri.rs"
 RDF_XSD = "crates/chronograph-core/src/rdf/xsd.rs"
+STANDING = "crates/chronograph-core/src/query/standing/search.rs"
+STANDING_API = "crates/chronograph-core/src/query/standing/mod.rs"
+STANDING_STATE = "crates/chronograph-core/src/query/standing/state.rs"
 
 MUTATIONS = [
     Mutation(
@@ -705,6 +708,95 @@ MUTATIONS = [
         "const H14: i128 = 0;",
         "rdf::xsd::tests::dates_and_times_follow_the_partial_order",
         target="lib",
+    ),
+    Mutation(
+        "a standing query looks for the matches an update loses in the target version",
+        STANDING_API,
+        "        let first = Search::new(\n            &old_cx,",
+        "        let first = Search::new(\n            &new_cx,",
+        "standing_lost_matches_are_found_on_the_previous_version",
+    ),
+    Mutation(
+        "a standing query seeds delta queries at changed nodes only (changed edges seed nothing)",
+        STANDING,
+        "            for &(a, b) in &changed.edges {",
+        "            for &(a, b) in changed.edges.iter().take(0) {",
+        "standing_new_edges_between_existing_nodes_seed_matches",
+    ),
+    Mutation(
+        "a standing query's prefixes may bind changed edges (a match with two changed edges counts twice)",
+        STANDING,
+        "        if changed.edge(view.key(edge.0, edge.1)) {\n            return false;",
+        "        if false && changed.edge(view.key(edge.0, edge.1)) {\n            return false;",
+        "standing_a_triangle_closed_by_two_new_edges_counts_once",
+    ),
+    Mutation(
+        "a standing query's edge seeds may start at a changed node (a new node and its edge count twice)",
+        STANDING,
+        "            if changed.node(cur) {\n                return Ok(());",
+        "            if false && changed.node(cur) {\n                return Ok(());",
+        "standing_a_new_node_and_its_edges_count_once",
+    ),
+    Mutation(
+        "a standing query seeds an undirected edge in one orientation only",
+        STANDING,
+        "                    if tail != head {\n                        seed(self, head, tail)?;\n                    }\n"
+        "                    continue;",
+        "                    if false && tail != head {\n                        seed(self, head, tail)?;\n                    }\n"
+        "                    continue;",
+        "standing_undirected_edges_seed_both_orientations",
+    ),
+    Mutation(
+        "a standing query ignores attribute and label changes of nodes",
+        STANDING_API,
+        "            if reads.node_keys.reads(&c.key) {\n                nodes.insert(c.node);",
+        "            if false && reads.node_keys.reads(&c.key) {\n                nodes.insert(c.node);",
+        "standing_label_changes_are_followed",
+    ),
+    Mutation(
+        "a standing query ignores the degree changes that degree() reads",
+        STANDING_API,
+        "            if reads.degrees && c.before.is_some() != c.after.is_some() {",
+        "            if false && reads.degrees && c.before.is_some() != c.after.is_some() {",
+        "standing_degree_changes_reach_the_matches_that_read_them",
+    ),
+    Mutation(
+        "a standing query's sum adds the values of the members a group loses",
+        STANDING_STATE,
+        "V::Int(i) => self.ints += i128::from(sign) * i128::from(*i),",
+        "V::Int(i) => self.ints += i128::from(*i),",
+        "standing_sums_subtract_the_values_of_lost_members",
+    ),
+    Mutation(
+        "the conservative standing-query policy maintains removals without reporting a rebuild",
+        STANDING_API,
+        "first_removal(&path, &target.names(), &query.reads)",
+        "first_removal(&path, &target.names(), &query.reads).filter(|_| false)",
+        "standing_conservative_policy_rebuilds_after_a_removal",
+    ),
+    Mutation(
+        "standing-query results cached by version depth (shared sibling state)",
+        STANDING_API,
+        "    pub fn at(&self, target: &Snapshot) -> Result<Self> {\n",
+        "    pub fn at(&self, target: &Snapshot) -> Result<Self> {\n"
+        "        static SHARED: std::sync::Mutex<Vec<(u64, StandingQuery)>> = std::sync::Mutex::new(Vec::new());\n"
+        "        if let Some((_, hit)) = SHARED.lock().unwrap().iter().find(|(d, _)| *d == target.depth()) {\n"
+        "            return Ok(hit.clone());\n"
+        "        }\n"
+        "        let out = self.at_uncached(target)?;\n"
+        "        SHARED.lock().unwrap().push((target.depth(), out.clone()));\n"
+        "        Ok(out)\n"
+        "    }\n\n"
+        "    fn at_uncached(&self, target: &Snapshot) -> Result<Self> {\n",
+        "standing_sibling_results_are_independent",
+    ),
+    Mutation(
+        "a standing query's change feed lists a row lost and found again unchanged as removed and added",
+        STANDING_STATE,
+        "            Ordering::Equal => {\n                i += 1;\n                j += 1;\n            }",
+        "            Ordering::Equal => {\n                removed.push(a[i].clone());\n                added.push(b[j].clone());\n"
+        "                i += 1;\n                j += 1;\n            }",
+        "standing_change_feeds_cancel_rows_lost_and_regained",
     ),
 ]
 
