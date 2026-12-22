@@ -222,6 +222,20 @@ OKINAWA_INSET = (4.6, 1.6)
 
 BY_NAME: dict[str, Prefecture] = {p.name: p for p in PREFECTURES}
 
+#: The nine regions of Japan (Okinawa on its own), north to south, with their prefectures.
+REGIONS: dict[str, tuple[str, ...]] = {
+    "Hokkaido": ("Hokkaido",),
+    "Tohoku": ("Aomori", "Iwate", "Miyagi", "Akita", "Yamagata", "Fukushima"),
+    "Kanto": ("Ibaraki", "Tochigi", "Gunma", "Saitama", "Chiba", "Tokyo", "Kanagawa"),
+    "Chubu": ("Niigata", "Toyama", "Ishikawa", "Fukui", "Yamanashi", "Nagano", "Gifu", "Shizuoka", "Aichi"),
+    "Kinki": ("Mie", "Shiga", "Kyoto", "Osaka", "Hyogo", "Nara", "Wakayama"),
+    "Chugoku": ("Tottori", "Shimane", "Okayama", "Hiroshima", "Yamaguchi"),
+    "Shikoku": ("Tokushima", "Kagawa", "Ehime", "Kochi"),
+    "Kyushu": ("Fukuoka", "Saga", "Nagasaki", "Kumamoto", "Oita", "Miyazaki", "Kagoshima"),
+    "Okinawa": ("Okinawa",),
+}
+REGION_OF: dict[str, str] = {p: region for region, prefs in REGIONS.items() for p in prefs}
+
 
 def distance_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     """Great-circle distance in kilometres (haversine, spherical Earth)."""

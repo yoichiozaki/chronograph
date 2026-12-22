@@ -1,28 +1,34 @@
 """End-to-end tests of the Resilience Lab example (``examples/resilience_lab``) against the
 installed package: every evaluation matches a recomputation, runs are reproducible, investments
 never make an event worse, exclusive projects conflict in merges, and the report the site renders
-is internally consistent."""
+is internally consistent. The generator's strata are checked against its own frequencies and
+recovery chains against states built from scratch."""
 
 from __future__ import annotations
 
 import contextlib
 import dataclasses
+import functools
 import io
 import json
+import math
+import random
 import re
 import statistics
 import sys
 import tempfile
 import unittest
+from collections import Counter
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 import chronograph as cg
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "examples"))
 
-from resilience_lab import engine, geography, hazards, lab, network, plans  # noqa: E402
+from resilience_lab import engine, geography, hazards, lab, network, plans, recovery, sampling  # noqa: E402
 
 SMALL = lab.Params(events=40, quarter_events=10, plan_events=12, check_every=1, top_events=4)
 VERSION_ID = re.compile(r"^\d+:\d+$")
@@ -287,6 +293,175 @@ class ResilienceLab(unittest.TestCase):
         self.assertEqual((event.kind, event.footprint.shape), ("typhoon", "band"))
         self.assertEqual(h._link_distance(event.footprint, route), 0.0)
         self.assertEqual([a.op for a in event.actions if a.lane == route], ["fail"])
+
+
+@dataclasses.dataclass(frozen=True)
+class Small:
+    """The small network of the oracle tests (density 0.1) after its two years of history."""
+
+    net: network.Network
+    counters: network.Counters
+    current: network.Version
+    hazards: hazards.Hazards
+
+
+@functools.cache
+def small() -> Small:
+    net, counters = network.generate(7, density=0.1)
+    current = plans.history(net, counters)[-1][1]
+    return Small(net, counters, current, hazards.Hazards(net.registry))
+
+
+def no_realization() -> Any:
+    """Patches event realization out: the strata depend only on the draws made before it."""
+    return mock.patch.object(hazards.Hazards, "_realize", lambda *args: ())
+
+
+def lossy_sample(fx: Small, keys: list[str], per: int, seed: int) -> list[hazards.Event]:
+    """Events drawn from the given strata, ``per`` each."""
+    rng = random.Random(seed)
+    return [fx.hazards.draw(n, key, rng) for n, key in enumerate(k for k in keys for _ in range(per))]
+
+
+#: Strata whose events often leave demand unserved on the small network (Okinawa's sea routes,
+#: Kanto, Kyushu) and others that rarely do.
+LOSSY = [
+    "typhoon/0-0-1",
+    "typhoon/0-1-0",
+    "typhoon/1-2-1",
+    "earthquake/Tokyo inland/M7",
+    "earthquake/Kyushu/M7",
+    "earthquake/Nankai Trough/M8",
+    "flood/Tokyo/Tokyo",
+    "flood/Fukuoka/Kitakyushu",
+    "snow/Niigata/Niigata",
+]
+
+
+class StratifiedSampling(unittest.TestCase):
+    def test_strata_have_the_generators_exact_probabilities(self) -> None:
+        table = sampling.strata()
+        self.assertAlmostEqual(math.fsum(s.prob for s in table.values()), 1.0, places=12)
+        for kind, share in hazards.KINDS:
+            self.assertAlmostEqual(math.fsum(s.prob for s in table.values() if s.kind == kind), share, places=12)
+        weight = sum(z[5] for z in hazards.QUAKE_ZONES)
+        for name, *_, w, _ in hazards.QUAKE_ZONES:
+            zone = math.fsum(s.prob for s in table.values() if s.kind == "earthquake" and s.area == name)
+            self.assertAlmostEqual(zone, 0.30 * (1 - hazards.INLAND_SHARE) * w / weight, places=12)
+        sampling.check_rates(table, sampling.RATES)
+        # The generator's own frequencies agree with them (20,000 draws; 5 standard errors).
+        fx = small()
+        with no_realization():
+            drawn = fx.hazards.sample(20000, 99)
+        by_area = Counter((table[e.stratum].kind, table[e.stratum].area) for e in drawn)
+        by_band = Counter((e.kind, e.stratum.rsplit("/", 1)[-1]) for e in drawn if e.kind == "earthquake")
+        expected_area: dict[tuple[str, str], float] = {}
+        expected_band: dict[tuple[str, str], float] = {}
+        for s in table.values():
+            expected_area[s.kind, s.area] = expected_area.get((s.kind, s.area), 0.0) + s.prob
+            if s.kind == "earthquake":
+                band = ("earthquake", s.key.rsplit("/", 1)[-1])
+                expected_band[band] = expected_band.get(band, 0.0) + s.prob
+        for observed, expected in ((by_area, expected_area), (by_band, expected_band)):
+            for k, prob in expected.items():
+                se = math.sqrt(prob * (1 - prob) / len(drawn))
+                with self.subTest(stratum=k):
+                    self.assertLessEqual(abs(observed.get(k, 0) / len(drawn) - prob), 5 * se + 1e-4)
+
+    def test_conditional_draws_stay_in_their_stratum(self) -> None:
+        fx = small()
+        rng = random.Random(4)
+        caps = {z[0]: z[6] for z in hazards.QUAKE_ZONES}
+        with no_realization():
+            for key in sampling.strata():
+                for _ in range(2):
+                    e = fx.hazards.draw(0, key, rng)
+                    with self.subTest(stratum=key):
+                        self.assertEqual(e.stratum, key)
+                        parts = key.split("/")
+                        if parts[0] == "earthquake":
+                            cap = hazards.INLAND_MAX_MAGNITUDE if parts[1] == "inland" else caps[parts[1]]
+                            lo, hi = hazards.band_range(parts[-1], cap)
+                            self.assertTrue(lo <= e.severity < hi, e.severity)
+                        elif parts[0] == "typhoon":
+                            row, col, _ = parts[1].split("-")
+                            got = hazards.typhoon_stratum(e.footprint.lat, e.footprint.lon, 1000.0).split("-")
+                            self.assertEqual(got[:2], [row, col])
+                        else:
+                            anchor = hazards.anchors(parts[1])[
+                                [hazards.anchor_name(parts[1], k) for k in range(len(hazards.anchors(parts[1])))].index(
+                                    parts[2]
+                                )
+                            ]
+                            spread = 0.3 if parts[0] == "snow" else 0.15
+                            self.assertLess(abs(e.footprint.lat - anchor[0]), 6 * spread)
+                            self.assertLess(abs(e.footprint.lon - anchor[1]), 6 * spread)
+        with self.assertRaisesRegex(ValueError, "unknown stratum"):
+            fx.hazards.draw(0, "volcano/Kagoshima/Sakurajima", rng)
+
+    def test_the_annual_magnitude_weights_have_mean_one(self) -> None:
+        # The ratio of two truncated exponential densities averages 1 under the generator's law:
+        # checked by quadrature and on the generator's own magnitudes.
+        fx = small()
+        for name, *_, cap in hazards.QUAKE_ZONES:
+            steps = 20000
+            h = (cap - 6.0) / steps
+            mean = h * math.fsum(
+                hazards.magnitude_density(6.0 + (j + 0.5) * h, cap, sampling.ANNUAL_MAGNITUDE_RATE)
+                for j in range(steps)
+            )
+            self.assertAlmostEqual(mean, 1.0, places=6, msg=name)
+        with no_realization():
+            quakes = [e for e in fx.hazards.sample(20000, 5) if e.kind == "earthquake"]
+        ratios = [sampling.magnitude_ratio(e) for e in quakes]
+        se = statistics.stdev(ratios) / math.sqrt(len(ratios))
+        self.assertLess(abs(statistics.fmean(ratios) - 1.0), 5 * se)
+        typhoon = next(e for e in fx.hazards.sample(5, 1) if e.kind != "earthquake")
+        self.assertEqual(sampling.magnitude_ratio(typhoon), 1.0)
+
+    def test_allocation_and_rates_reject_bad_input(self) -> None:
+        table = sampling.strata()
+        with self.assertRaises(ValueError):
+            sampling.allocate(table, 0, 2)
+        with self.assertRaises(ValueError):
+            sampling.allocate(table, 10, -1)
+        counts = sampling.allocate(table, 400, 0)
+        self.assertEqual(sum(counts.values()), 400)
+        rates = dict(sampling.RATES)
+        missing = dict(rates)
+        del missing["typhoon", "Japan"]
+        with self.assertRaisesRegex(ValueError, "missing"):
+            sampling.check_rates(table, missing)
+        with self.assertRaisesRegex(ValueError, "unknown"):
+            sampling.check_rates(table, rates | {("tsunami", "Japan"): 1.0})
+        with self.assertRaisesRegex(ValueError, "positive"):
+            sampling.check_rates(table, rates | {("typhoon", "Japan"): 0.0})
+        curve = sampling.exceedance([0.5, 0.25, 0.25, 1.0], [10.0, 30.0, 10.0, 0.0])
+        self.assertEqual(curve, [(30.0, 0.25), (10.0, 1.0)])
+        self.assertEqual([sampling.return_level(curve, t) for t in (1, 2, 4, 5)], [10.0, 10.0, 30.0, 30.0])
+
+
+class RecoveryChains(unittest.TestCase):
+    def test_recovery_chains_rebuild_every_state_and_end_intact(self) -> None:
+        fx = small()
+        reg = fx.net.registry
+        events = lossy_sample(fx, LOSSY, 3, 21)
+        steps = 0
+        for e in events:
+            effect = hazards.Hazards.effect(e, fx.current)
+            plan = recovery.schedule(e, effect, reg)
+            self.assertTrue(all(1 <= d <= recovery.DAYS[-1] for d in plan.repairs))
+            last = None
+            for k, version in recovery.chain(e, plan, fx.current, fx.counters):
+                direct = hazards.apply_effect(plan.state(recovery.DAYS[k]), fx.current, fx.counters, "direct")
+                self.assertEqual(version.cap.content_digest(), direct.cap.content_digest())
+                self.assertEqual(version.time.content_digest(), direct.time.content_digest())
+                last, steps = version, steps + 1
+            assert last is not None
+            if effect.outages or effect.failed or effect.degraded:
+                self.assertEqual(last.cap.content_digest(), fx.current.cap.content_digest())
+                self.assertEqual(last.time.content_digest(), fx.current.time.content_digest())
+        self.assertGreater(steps, 2 * len(events))
 
 
 if __name__ == "__main__":
