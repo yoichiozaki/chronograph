@@ -365,6 +365,8 @@ orders and spanning forests) do not depend on the order in which nodes and edges
   `root` except `root` itself, in ID order. `d` dominates `v` when every path from `root` to `v`
   passes through `d`; the immediate dominator is the closest strict one, so the pairs form the
   unique dominator tree. Arcs are followed in their direction (both ways on undirected graphs).
+  The index `dominators(snapshot, root)` keeps it current across versions
+  ([analytics indexes](#analytics-indexes)).
 - `pagerank(snapshot, *, damping=0.85, max_iterations=100, tolerance=1e-10)` and
   `label_propagation(snapshot, *, max_iterations=10)` follow the LDBC Graphalytics definitions
   (PageRank with dangling mass spread uniformly; CDLP with synchronous updates, the most frequent
@@ -443,11 +445,12 @@ of guessing between weak and strong connectivity.
 
 ### Analytics indexes
 
-`strong_components(snapshot, *, policy="conservative")`, `triangles(…)`, `core_numbers(…)` and
-`max_flow(snapshot, source, sink, *, policy=…)` return immutable indexes with the same members and
-`at(target)` rules as `Components` (`mode`, `policy`, `stats`, `version_id`, `snapshot`,
-`with_policy`). Every answer they give is unique (a partition, counts, core numbers, a flow value
-and the minimal minimum cut), so an incremental result always equals a fresh build on the target.
+`strong_components(snapshot, *, policy="conservative")`, `triangles(…)`, `core_numbers(…)`,
+`max_flow(snapshot, source, sink, *, policy=…)` and `dominators(snapshot, root, *, policy=…)`
+return immutable indexes with the same members and `at(target)` rules as `Components` (`mode`,
+`policy`, `stats`, `version_id`, `snapshot`, `with_policy`). Every answer they give is unique (a
+partition, counts, core numbers, a flow value and the minimal minimum cut, a dominator tree), so an
+incremental result always equals a fresh build on the target.
 Their internal certificates (topological labels, the k-order, the flow itself) may differ from a
 fresh build's and are not exposed.
 
@@ -507,6 +510,30 @@ fresh build's and are not exposed.
   read in turn. The cost follows the forest paths and cut sides an update visits — no
   polylogarithmic bound: on a path-shaped forest one insertion can walk most of the graph — and
   an update whose work exceeds its [work budget](#work-budgets) rebuilds with a reason.
+- **`Dominators`** (both graph kinds; arcs are followed in their direction, both ways on an
+  undirected graph): `dominates(a, b)`, `idom(node)` (`None` for the root and for unreachable
+  nodes), `is_reachable(node)`, `reachable_count` (the root included), `tree()` (the result of
+  `dominator_tree` on the version: `{node: immediate dominator}` for every reachable node except
+  the root, in ID order) and `root`. `a` dominates `b` when both are reachable from the root and
+  every path from the root to `b` passes through `a`; a reachable node dominates itself, an
+  unreachable node dominates nothing and is dominated by nothing (`dominates` returns `False`).
+  `dominates` takes `O(log d)` steps for `b` at depth `d` in the tree. An unknown root raises
+  `NodeNotFoundError`; `at` to a version without the root raises `SourceMissingError`. Weights
+  are ignored. Insertions are incremental under both policies: an arc between reachable nodes
+  moves exactly the nodes whose immediate dominator changes and rewrites the depths of their
+  subtrees (it costs those subtrees and their outgoing arcs); an arc from a reachable into an
+  unreachable part computes the new part's tree, hangs it under the arc's tail and inserts the
+  new part's arcs into the old part like the first case (it costs the new part, its arcs and those
+  insertions). Conservative rebuilds on any removal with a reason. Dynamic handles removals
+  before insertions: it recomputes the subtree of each hit node's immediate dominator (a node is
+  hit by its own removal and by a removed arc into it from a reachable node, unless that arc
+  entered a dominator of its tail); arcs leaving nodes that became unreachable count as removed
+  too, so the subtrees grow until no such arc leaves them, and it rebuilds with a reason when
+  they hold more than half of the previous version's reachable nodes. Either way an update whose
+  work exceeds its [work budget](#work-budgets) rebuilds with a reason. Deep trees favour the
+  index: one insertion or removal touches one subtree, while on a shallow tree (most nodes
+  hanging under the root, as in random graphs) insertions rarely change anything and removals
+  rebuild.
 
 #### Work budgets
 
@@ -525,6 +552,7 @@ first). One update rebuilds with a reason as soon as its work would exceed:
 | `CoreNumbers` | entries scanned plus k-order positions reassigned | `max(4096, bound + 2m)` |
 | `MaxFlow` (dynamic repairs) | entries examined by the rerouting searches | `max(4096, 4 (bound + 2m))` |
 | `SpanningForest` | entries read by the cut rule plus parent links read or rewritten by path searches and re-rootings | `max(4096, bound + 2m)` |
+| `Dominators` | entries examined (depth-based searches, searches for newly reachable nodes, subtree enumerations and local Lengauer–Tarjan runs) plus nodes written | `max(4096, ⌊(bound + 2m) / 4⌋)` |
 
 Because of the floors, work below 1,024 (or 4,096) entries never exhausts a budget, however small
 the graph: inserting every edge of a 10-node graph does not make `Triangles` or `CoreNumbers`
@@ -589,7 +617,7 @@ abandoned incremental attempt as well as the rebuild's.
 | `changed_labels` | Distinct nodes whose label was written or invalidated (SSSP). |
 | `seed_checks` | Changed arcs examined as improvement seeds (SSSP). |
 | `heap_pushes`, `heap_pops` | Priority-queue operations; pops include stale entries (SSSP). |
-| `copied_blocks` | Persistent-trie nodes (labels, union-find entries, per-node counts, the k-order and its table of levels, flows, cut sets, forest links) newly allocated by an incremental update: copies of shared nodes and new nodes, a grown root included; every other block is shared with the previous index. 0 for builds and rebuilds. |
+| `copied_blocks` | Persistent-trie nodes (labels, union-find entries, per-node counts, the k-order and its table of levels, flows, cut sets, forest links, dominator-tree entries) newly allocated by an incremental update: copies of shared nodes and new nodes, a grown root included; every other block is shared with the previous index. 0 for builds and rebuilds. |
 | `invalidated_labels`, `densified` | SSSP, dynamic policy: labels invalidated by removed or more expensive arcs; whether the update continued on a dense working array (results are identical either way). |
 | `added_nodes`, `removed_nodes`, `verified_removals`, `unions`, `find_steps` | Connectivity: singleton components added and removed, removed edges verified to keep their endpoints connected, successful unions, parent links followed. |
 | `ordered_insertions`, `searched_insertions`, `merged_components`, `relabelled_components`, `recomputed_components` | Strong components: inserted arcs that respected the topological order or needed searches, components absorbed by cycles, components whose topological label moved, components recomputed after removals (also `added_nodes`, `removed_nodes`, `verified_removals`, `find_steps`). |
@@ -597,6 +625,7 @@ abandoned incremental attempt as well as the rebuild's.
 | `candidates`, `promoted`, `demoted`, `relabeled_nodes` | Core numbers: nodes that became candidates for a higher core number, core numbers raised and lowered by one, k-order positions reassigned. |
 | `phases`, `augmenting_paths`, `repaired_pairs`, `reused_cut` | Max flow: Dinic phases (including the one proving maximality), augmenting and rerouting paths, node pairs whose flow exceeded a reduced capacity, whether the previous cut was reused. |
 | `tree_steps`, `inserted_edges`, `removed_edges`, `swapped_edges`, `reconnected_edges` | Spanning forest: parent links read by path searches and re-rootings plus links rewritten (0 for builds), edges offered by the cycle rule (inserted edges and cheaper non-forest edges), forest edges cut by the cut rule (dynamic), offered edges that replaced the heaviest edge of their path, cuts reconnected by a crossing edge. `scanned_edges` counts the entries the cut rule read (and every entry for builds). |
+| `searched_insertions`, `affected_nodes`, `moved_nodes`, `reached_nodes`, `recomputed_regions`, `recomputed_nodes`, `lost_nodes` | Dominator trees: inserted arcs (or heads of arcs leaving newly reachable nodes) that needed a depth-based search, nodes whose immediate dominator those searches changed, nodes whose depth they changed (the subtrees of the affected nodes; both counted per search), nodes that became reachable, subtrees recomputed after removals and their nodes, nodes that became unreachable (removed nodes not included). |
 | `touched_nodes`, `pushes`, `cleanup` | PageRank index: distinct nodes whose arcs, existence or residual the change itself altered (not those the pushes reach), push operations (including those of an update abandoned for a rebuild), whether a cleanup recomputed the residual and pushed every node. |
 
 ## Persistence

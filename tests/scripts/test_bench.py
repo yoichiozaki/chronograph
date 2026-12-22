@@ -47,6 +47,7 @@ class Arguments(unittest.TestCase):
             (["--scenarios", "0"], "--scenarios must be at least 1"),
             (["--indexes", ""], "--indexes must list distinct values"),
             (["--workloads", "torus"], "--workloads must list distinct values"),
+            (["--indexes", "scc,flow", "--workloads", "cfg"], "leave nothing to measure"),
         ):
             self.assertRejected(bench_indexes.main, ["--profile", "smoke", *extra], fragment)
 

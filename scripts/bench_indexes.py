@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Benchmark of the analytics indexes: fresh builds (B) against incremental ``at()`` (C).
+"""Benchmark of the incremental analytics indexes: fresh builds (B) against incremental ``at()`` (C).
 
 Runs ``chronograph-bench indexes`` (release build) in independent processes, one per
 (repetition, index, workload): 1 warm-up + N measured repetitions. Inside a process every
 scenario branches the base version, applies the scenario's edits, then times ``build(target)``
 (B) and ``base_index.at(target)`` (C, dynamic policy) back to back, alternating which runs
 first; outside the timed blocks every C result is compared with the B result (any difference
-exits non-zero and is recorded as a failure). Raw JSON, a manifest and ``summary.json`` /
+exits non-zero and is recorded as a failure). The control-flow workload ``cfg`` is measured for
+the dominator index (``dom``) only. Raw JSON, a manifest and ``summary.json`` /
 ``summary.md`` are written under ``build/bench/<run-id>/``. The summary reports speedups only
 when every process of the run (warm-ups included) succeeded, verified every incremental result
 and measured its slot; otherwise it lists the problems instead (``--report`` re-renders it).
@@ -35,9 +36,16 @@ import bench
 import verify
 
 ROOT = verify.ROOT
-INDEXES = ("scc", "triangles", "cores", "flow", "msf")
-WORKLOADS = bench.WORKLOADS
+INDEXES = ("scc", "triangles", "cores", "flow", "msf", "dom")
+WORKLOADS = (*bench.WORKLOADS, "cfg")
 COHORTS = ("insert", "delete")
+# Workloads measured for some indexes only: the control-flow graph is the dominator index's.
+ONLY = {"cfg": ("dom",)}
+
+
+def slots(indexes: Sequence[str], workloads: Sequence[str]) -> list[tuple[str, str]]:
+    """The (index, workload) pairs a run measures, in process order."""
+    return [(i, w) for i in indexes for w in workloads if i in ONLY.get(w, (i,))]
 
 
 def quantile(values: Sequence[float], q: float) -> float:
@@ -119,8 +127,7 @@ def expected_processes(manifest: dict) -> dict[str, tuple[int, str, str]]:
     return {
         f"{manifest['profile']}-{index}-{workload}-rep{rep}": (rep, index, workload)
         for rep in range(manifest["warmup"] + manifest["reps"])
-        for index in manifest["indexes"]
-        for workload in manifest["workloads"]
+        for index, workload in slots(manifest["indexes"], manifest["workloads"])
     }
 
 
@@ -223,7 +230,7 @@ def markdown(rows: list[dict], manifest: dict) -> str:
         "Speedup = sum of fresh-build times (B) / sum of incremental `at()` times (C) over the "
         "cohort's scenarios in one process; median (min-max) over repetitions. Times are "
         "per-scenario percentiles pooled over repetitions. Edges are the logical edges of the "
-        "generated graph (directed for scc and flow, undirected for triangles, cores and msf).",
+        "generated graph (directed for scc, flow and dom, undirected for triangles, cores and msf).",
         "",
         "| index | workload | edges | cohort | speedup B/C | B p50 (us) | C p50 (us) | C p95 (us) | incremental |",
         "|---|---|---:|---|---:|---:|---:|---:|---:|",
@@ -282,6 +289,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         ap.error("--scenarios must be at least 1")
     indexes = bench.selection(ap, "--indexes", args.indexes, INDEXES)
     workloads = bench.selection(ap, "--workloads", args.workloads, WORKLOADS)
+    pairs = slots(indexes, workloads)
+    if not pairs:
+        ap.error("the selected indexes and workloads leave nothing to measure (cfg is measured for dom only)")
 
     env, toolchain = verify.toolchain_environment()
     build = subprocess.run(
@@ -334,43 +344,42 @@ def main(argv: Sequence[str] | None = None) -> int:
     }
     docs = []
     failures = []
-    total = (args.warmup + args.reps) * len(indexes) * len(workloads)
+    total = (args.warmup + args.reps) * len(pairs)
     done = 0
     for rep in range(args.warmup + args.reps):
-        for index in indexes:
-            for workload in workloads:
-                tag = f"{args.profile}-{index}-{workload}-rep{rep}"
-                cmd = [
-                    str(exe),
-                    "indexes",
-                    "--profile",
-                    args.profile,
-                    "--workload",
-                    workload,
-                    "--index",
-                    index,
-                    "--rep",
-                    str(rep),
-                    "--seed",
-                    str(args.seed),
-                    "--verify",
-                    "all",
-                    "--generator",
-                    args.generator,
-                ]
-                if args.scenarios:
-                    cmd += ["--scenarios", str(args.scenarios)]
-                code, wall, peak, out, err = bench.measure(cmd, args.timeout)
-                done += 1
-                print(f"[{done}/{total}] {tag}: exit {code}, {wall:.1f}s", flush=True)
-                if code != 0:
-                    failures.append({"tag": tag, "exit": code, "stderr": err[-4000:]})
-                    continue
-                doc = json.loads(out)
-                doc["process"] = {"wall_s": wall, "peak_rss": peak}
-                (raw / f"{tag}.json").write_text(json.dumps(doc), encoding="utf-8")
-                if rep >= args.warmup:
-                    docs.append(doc)
+        for index, workload in pairs:
+            tag = f"{args.profile}-{index}-{workload}-rep{rep}"
+            cmd = [
+                str(exe),
+                "indexes",
+                "--profile",
+                args.profile,
+                "--workload",
+                workload,
+                "--index",
+                index,
+                "--rep",
+                str(rep),
+                "--seed",
+                str(args.seed),
+                "--verify",
+                "all",
+                "--generator",
+                args.generator,
+            ]
+            if args.scenarios:
+                cmd += ["--scenarios", str(args.scenarios)]
+            code, wall, peak, out, err = bench.measure(cmd, args.timeout)
+            done += 1
+            print(f"[{done}/{total}] {tag}: exit {code}, {wall:.1f}s", flush=True)
+            if code != 0:
+                failures.append({"tag": tag, "exit": code, "stderr": err[-4000:]})
+                continue
+            doc = json.loads(out)
+            doc["process"] = {"wall_s": wall, "peak_rss": peak}
+            (raw / f"{tag}.json").write_text(json.dumps(doc), encoding="utf-8")
+            if rep >= args.warmup:
+                docs.append(doc)
     manifest["graph"] = graph_description(docs)
     manifest["finished_utc"] = _dt.datetime.now(_dt.UTC).isoformat()
     manifest["failures"] = failures

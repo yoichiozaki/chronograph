@@ -19,6 +19,7 @@ use pyo3::types::{
 
 mod algorithms;
 mod attrs;
+mod dominators;
 mod incremental;
 mod multi;
 mod repo;
@@ -3262,7 +3263,7 @@ fn max_flow(
 
 /// Chronograph native extension: versioned graphs, structural and distance diffs, and persistent
 /// incremental indexes (shortest paths, connectivity, strong components, triangles, core
-/// numbers, maximum flow). Import ``chronograph`` instead.
+/// numbers, maximum flow, dominator trees). Import ``chronograph`` instead.
 ///
 /// The module runs without the GIL on free-threaded CPython: snapshots, indexes and diffs are
 /// immutable, the core types are `Send + Sync`, and calls on a `Graph` shared between threads
@@ -3296,6 +3297,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(incremental::local_index, m)?)?;
     m.add_class::<spanning::PySpanningForest>()?;
     m.add_function(wrap_pyfunction!(spanning::spanning_forest, m)?)?;
+    dominators::register(m)?;
     m.add_function(wrap_pyfunction!(diff, m)?)?;
     m.add_function(wrap_pyfunction!(common_ancestor, m)?)?;
     m.add_function(wrap_pyfunction!(diff_since_common_ancestor, m)?)?;

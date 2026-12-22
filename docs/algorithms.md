@@ -514,6 +514,88 @@ forest's structure (links are edges with their weights, no cycles, counts and to
 step of random histories; `tests/spanning_forest.rs` compares every version with Kruskal on a
 plain map model and with a cycle-property certificate.
 
+## Dominator trees (incremental)
+
+Each reachable node's entry — immediate dominator, depth in the tree and one jump pointer, 12
+bytes — lives in a persistent vector, so an update path-copies the entries it rewrites and shares
+the rest with the previous index. Jump pointers follow Myers' skew-binary scheme: the jump of a
+child of `p` is `jump(jump(p))` when `p`'s two jumps span equal depths and `p` otherwise, so the
+depth of a jump target depends only on the node's depth, and the ancestor at a given depth, the
+nearest common ancestor and `dominates(a, b)` (whether `a` is the ancestor of `b` at `a`'s depth)
+take `O(log d)` steps. Pre- and postorder intervals would answer dominance in `O(1)`, but a moved
+subtree would shift the intervals of much of the tree; jump pointers change only inside moved
+subtrees, whose depths change anyway. Builds run Lengauer–Tarjan (simple version, iterative).
+
+**Insertions** (both policies) follow the depth-based search (DBS) of Georgiadis, Italiano, Laura
+and Santaroni (arXiv:1604.02711). For an arc `x → y` between reachable nodes let `c = nca(x, y)`.
+Nothing changes if `y = c` or `c` is `y`'s immediate dominator. Otherwise a node `w` is affected
+(its immediate dominator changes) if and only if `depth(w) > depth(c) + 1` and some path from `y`
+to `w` uses only nodes of depth at least `depth(w)` (their Lemma 2.5, refining Alstrup and
+Lauridsen), and the new immediate dominator of every affected node is `c` (Lemma 2.4, after
+Ramalingam and Reps). The search computes, for the nodes deeper than `depth(c) + 1`, the largest
+"minimum depth along a path from `y`": a max-priority queue keyed by depth holds affected nodes,
+starting with `y`; from an affected node at level `ℓ` a depth-first scan follows arcs into nodes
+deeper than `ℓ` (reached with bottleneck `ℓ`, hence not affected, and scanned at once) and queues
+the reached nodes of depth in `(depth(c) + 1, ℓ]` (affected). Each node is visited once, at its
+largest bottleneck. The scanned nodes are exactly the subtrees of the affected nodes (DBS
+invariant 5 for one inclusion; for the other, every descendant of `w` is reachable from `w`
+through descendants, which are deeper), so the same pass rewrites their depths and jump pointers,
+in order of old depth: an affected node moves under `c`, every other scanned node keeps its
+immediate dominator, which comes first. Cost: the `s` scanned nodes and their outgoing arcs
+(`O(log n)` per queue operation), plus `s` rewritten entries. The `kn` term of the paper's
+`O(m min{k, n} + kn)` bound for `k` insertions is this depth maintenance: an arc that bypasses a
+node high in a deep tree moves its whole subtree.
+
+An arc `x → y` from a reachable into an unreachable node makes the set `N` of nodes reachable from
+`y` through unreachable nodes reachable. In the graph "previous version plus `x → y`, minus the
+arcs from `N` into the previously reachable part" every path from the root into `N` enters through
+`x → y`, so `y`'s immediate dominator is `x` and the other nodes of `N` get the dominators of the
+subgraph induced by `N` from `y` (Lengauer–Tarjan on `N` alone, option (b) of Georgiadis et al.);
+hung under `x`, that tree is exact for that graph. The arcs from `N` into the old part are then
+inserted one head at a time: an arc `u → z` with `u ∈ N` acts like `x → z` (`nca(u, z) =
+nca(x, z)`), so one search per head covers every arc into it. Cost: `N` and its arcs three times
+(the search for `N`, Lengauer–Tarjan and the collection of the arcs into the old part), plus one
+search per head.
+
+One update processes its removals first (dynamic policy), then the inserted arcs one at a time in
+ID order. Arcs not processed yet, and arcs from a new part `N` not inserted yet, are invisible to
+every search and to Lengauer–Tarjan, so each step works on a graph for which the current tree is
+exact: the precondition of every lemma above.
+
+**Removals** (dynamic policy) work on the graph `G'` = previous version minus the removals. A
+removed arc `u → v` *hits* `v` when `u` was reachable and `v` does not dominate `u`; a removed
+reachable node is hit itself. Other removed arcs change nothing: an arc out of an unreachable node
+lies on no path from the root, and an arc into a dominator of its tail on no simple one. The index
+takes the subtree of each hit node's immediate dominator in the previous tree, and the outermost
+of nested subtrees. A subtree `T` rooted at `s` is self-contained: (1) every arc from a reachable
+node into `T \ {s}` starts in `T` (if `s` dominates the head of an arc whose tail is reachable, it
+dominates the tail), and (2) every change lies in `T \ {s}`. So every path from the root to a node
+of `T` reaches `s` and then stays in `T`, and the dominators of `v ∈ T` in `G'` are those of `s`
+plus those of `v` in the subgraph of `G'` induced by `T` from `s`: Lengauer–Tarjan on that
+subgraph. Nodes outside every subtree keep their dominators: an old path to one of them that
+crossed a subtree entered at its root `s` and left it from a node `t`, and in `G'` its part inside
+the subtree can be replaced by a path from `s` to `t` inside the subtree — unless `t` became
+unreachable. The arcs leaving the subtree from such a `t` are then removed in effect: their heads
+are hit too, and the subtrees grow (the immediate dominator of such a head dominates `t`, so the
+new subtree holds both ends) until no node that became unreachable has an arc leaving its subtree.
+Subtrees are enumerated in the previous version by a search from `s` through nodes deeper than
+`s`: an arc from a descendant of `s` enters a descendant exactly when its head is deeper than `s`
+(the head's immediate dominator lies on the tail's ancestor chain), and every descendant is
+reachable through descendants. Cost: the subtrees and their arcs (enumeration, Lengauer–Tarjan
+`O(m_T log n_T)`, rewritten entries). Subtrees holding more than half of the previous version's
+reachable nodes rebuild with a reason; a node hit under the root does so at once, without
+enumerating its subtree. The decremental algorithm of the paper recomputes the same subtree with
+SNCA.
+
+Every update stops with a reason once its work — adjacency entries examined plus entries written —
+exceeds `max(4096, ⌊(bound + 2m) / 4⌋)`, checked inside the searches and inside the local
+Lengauer–Tarjan runs; an incremental step costs about three times a step of a fresh build. The
+unit tests in `src/dominators.rs` compare the search's affected nodes with Lemma 2.5 evaluated by
+brute force and with fresh builds, and every entry (depth, jump pointer, the tree itself) with a
+fresh Lengauer–Tarjan run after every step of random histories under both policies, with and
+without the budgets; `tests/dominators.rs` compares random branching histories with the
+definition (deleting a candidate dominator and retesting reachability) and with `dominator_tree`.
+
 ## Determinism
 
 All algorithms iterate buckets in ID order and break queue ties by ID, so results depend only on
