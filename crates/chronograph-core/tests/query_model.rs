@@ -902,9 +902,9 @@ fn random_statement(rng: &mut Rng) -> Vec<Clause> {
     let ex = |rng: &mut Rng, nodes: &[&'static str], ints: &[&'static str]| -> Ex {
         match rng.below(6) {
             0 => Ex::Null,
-            1 if !ints.is_empty() => Ex::Var(rng.pick(ints)),
+            1 if !ints.is_empty() => Ex::Var(rng.pick::<&str>(ints)),
             2 | 3 if !nodes.is_empty() => {
-                let p = Ex::Prop(rng.pick(nodes), rng.pick(&KEYS));
+                let p = Ex::Prop(rng.pick::<&str>(nodes), rng.pick::<&str>(&KEYS));
                 if rng.below(2) == 0 {
                     Ex::Add(Box::new(p), 1)
                 } else {
@@ -931,7 +931,7 @@ fn random_statement(rng: &mut Rng) -> Vec<Clause> {
             items.push(match rng.below(5) {
                 0 => SetI::Plus(t, vec![(key, ex(rng, nodes, ints))]),
                 1 => SetI::Replace(t, vec![(*rng.pick(&KEYS), ex(rng, nodes, ints))]),
-                2 if is_node(t) => SetI::Label(t, rng.pick(&LABELS)),
+                2 if is_node(t) => SetI::Label(t, rng.pick::<&str>(&LABELS)),
                 _ => SetI::Prop(t, key, ex(rng, nodes, ints)),
             });
         }
@@ -1019,8 +1019,8 @@ fn random_statement(rng: &mut Rng) -> Vec<Clause> {
                 };
                 Clause::Merge {
                     var,
-                    label: rng.pick(&LABELS),
-                    key: rng.pick(&KEYS),
+                    label: rng.pick::<&str>(&LABELS),
+                    key: rng.pick::<&str>(&KEYS),
                     value,
                     on_create,
                     on_match,
@@ -1034,14 +1034,14 @@ fn random_statement(rng: &mut Rng) -> Vec<Clause> {
                 let targets: Vec<&'static str> = nodes.iter().chain(&rels).copied().collect();
                 let t = *rng.pick(&targets);
                 Clause::Remove(vec![if is_node(t) && rng.below(2) == 0 {
-                    RemI::Label(t, rng.pick(&LABELS))
+                    RemI::Label(t, rng.pick::<&str>(&LABELS))
                 } else {
                     RemI::Prop(
                         t,
                         if rng.below(8) == 0 {
                             "weight"
                         } else {
-                            rng.pick(&KEYS)
+                            rng.pick::<&str>(&KEYS)
                         },
                     )
                 }])
