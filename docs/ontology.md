@@ -270,9 +270,11 @@ assert [s.kind for s in r.explain_inconsistency(i)] == ["inferred", "asserted", 
 **Explanations.** `explain` returns one derivation as a list of `ExplanationStep`s, the
 conclusion first. Every step has a `relation`, a `fact`, the `rule` that derives it (`None` for
 asserted triples), a `kind` (`"asserted"`, `"inferred"`, or `"axiom"` for the facts a rule set
-states without premises, such as `owl:Thing a owl:Class`) and the indexes of its `premises`,
-which always come later in the list. Rules are named as in the specifications; the steps of
-other relations show how list and class-level rules got there:
+states without premises, such as `owl:Thing a owl:Class`) and the indexes of its `premises` in
+the list. A step that supports several others is listed once, so the steps form a directed
+acyclic graph rather than a tree, and a premise does not always come after the steps that use it
+(the helper steps of `owl:AllDisjointClasses` are an example). Rules are named as in the
+specifications; the steps of other relations show how list and class-level rules got there:
 
 | Relation | Fact | Meaning |
 |---|---|---|

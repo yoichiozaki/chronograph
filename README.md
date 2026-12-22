@@ -70,13 +70,20 @@ supply network against 2,000 simulated disasters (one branch each, and a chain o
 every recovery), estimates its expected annual loss with illustrative hazard frequencies, replays
 two years of network changes and plans investments with three-way merges, checked against an exact
 branch-and-bound search —
-[interactive page](https://yoichiozaki.github.io/chronograph/demo/resilience/).
+[interactive page](https://yoichiozaki.github.io/chronograph/demo/resilience/). The
+[Ontology Studio](docs/ontology-studio.md) integrates two ontologies end to end in the browser:
+alignment, OWL 2 RL reasoning, repair of the incoherence it finds, SHACL validation of case
+reports, two curators' branches merged with their conflicts, SPARQL and Cypher queries, and export
+with provenance. Every step is a commit, and the reasoner, the validator and a standing query
+follow every version incrementally —
+[interactive page](https://yoichiozaki.github.io/chronograph/demo/ontology/).
 
 Read next: [Python API](docs/python-api.md) · [algorithm library](docs/library.md) ·
 [query language](docs/query.md) · [standing queries](docs/standing-queries.md) ·
 [RDF](docs/rdf.md) · [SPARQL](docs/sparql.md) · [Datalog](docs/datalog.md) ·
 [ontologies](docs/ontology.md) · [SHACL](docs/shacl.md) ·
-[linear programs](docs/linear-programming.md) · [WebAssembly](docs/wasm.md) · [GPU kernels](docs/gpu.md) ·
+[linear programs](docs/linear-programming.md) · [Ontology Studio](docs/ontology-studio.md) ·
+[WebAssembly](docs/wasm.md) · [GPU kernels](docs/gpu.md) ·
 [recipes](docs/recipes.md) · [semantics](docs/semantics.md) ·
 [algorithms and complexity](docs/algorithms.md) ·
 [snapshot format](docs/format.md) · [extension API](docs/extension.md) ·

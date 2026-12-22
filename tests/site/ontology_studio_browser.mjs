@@ -10,7 +10,7 @@
 // console error, a failed request or any request that leaves the local server (the site must work
 // offline), and audits accessible names. The browser is found through CHROME_PATH or the usual
 // install locations; without one the check is skipped (exit 0), unless CHRONOGRAPH_REQUIRE_BROWSER=1.
-// No scripts/verify.py profile runs it (see docs/verification.md).
+// No scripts/verify.py profile runs it; the Pages workflow does, before deploying (see docs/verification.md).
 
 import { spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";

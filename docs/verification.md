@@ -103,8 +103,10 @@ test of the real module through the wrapper (`tests/wasm/smoke.mjs`, which also 
 Playground's and the [Ontology Studio](ontology-studio.md)'s application logic) runs in the CI
 job `wasm` (see [below](#continuous-integration)) or by hand, with the `wasm32-unknown-unknown`
 Rust target and Node.js installed. The headless browser check of the Ontology Studio on a built
-site (`tests/site/ontology_studio_browser.mjs`) needs a local Chrome, Edge or Chromium and runs by
-hand only:
+site (`tests/site/ontology_studio_browser.mjs`) needs a Chrome, Edge or Chromium. The Pages
+workflow runs it on the site it is about to deploy, with the runner's Chrome
+(`CHRONOGRAPH_REQUIRE_BROWSER=1`, so a missing browser fails instead of skipping); locally it runs
+by hand:
 
 ```bash
 rustup target add wasm32-unknown-unknown
