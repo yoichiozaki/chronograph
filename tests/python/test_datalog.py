@@ -317,7 +317,7 @@ class DatalogTest(unittest.TestCase):
         with self.assertRaises(TypeError):
             d.contains("tc", "ab")
         with self.assertRaises(TypeError):
-            d.contains("tc", ("a", object()))
+            d.contains("tc", ("a", object()))  # type: ignore[arg-type]
         with self.assertRaises(cg.InvalidValueError):
             cg.datalog(s, TC, policy="eager")  # type: ignore[arg-type]
         with self.assertRaises(cg.LineageError):
