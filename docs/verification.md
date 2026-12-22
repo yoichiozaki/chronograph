@@ -142,7 +142,7 @@ node tests/wasm/smoke.mjs   # or: node tests/wasm/smoke.mjs path/to/chronograph_
 | GPU kernels | `crates/chronograph-gpu/tests/gpu.rs` | breadth-first levels, shortest paths and components equal to the CPU functions, PageRank within 1e-5 (L1) of the CPU, on random directed and undirected graphs with isolated nodes, self-loops, zero weights and several components (1 to 20,000 nodes), at the default grid width and on two-dimensional grids; unknown nodes, invalid arguments, the 32-bit distance bound and empty graphs; run on the local GPU (Vulkan and DirectX 12) and on Mesa lavapipe in CI |
 | Threads | `tests/threads.rs` | concurrent branches and queries, `Send + Sync` |
 | Properties | `tests/properties.rs` | proptest version trees vs model oracles (see below); quick subset in every run, 1,000 + 1,000 histories in `full` |
-| Controls | `tests/controls.rs`, `tests/remote.rs`, `crates/chronograph-core/src/{adjacency,tests}.rs`, `crates/chronograph-wasm/src/tests.rs` + `scripts/mutation_controls.py` | 52 deliberate mutants, each caught by a named test |
+| Controls | `tests/controls.rs`, `tests/remote.rs`, `crates/chronograph-core/src/{adjacency,tests,bigint}.rs`, `crates/chronograph-wasm/src/tests.rs` + `scripts/mutation_controls.py` | 57 deliberate mutants, each caught by a named test |
 | Stress | `tests/stress.rs` | 1,000,000-commit drop and 100,000-vertex chain traversals on 256 KiB stacks in child processes |
 | External algorithm | `crates/chronograph-ext-example/tests` | public extension API on branches and deletions against fresh builds and an independent count; retained empty, reweight-only, one-edge and node-removal siblings of a 20,000-node base share or copy only the degree histogram; failing user algorithm |
 | Algorithm library | `tests/python/test_alg_*.py`, `crates/chronograph-core/src/algorithms/hashing.rs` (BLAKE2b vectors) | more than 300 static algorithms against NetworkX's pure-Python implementations (exact equality where NetworkX is deterministic: WL hashes, planar embeddings, Kuratowski subgraphs, Kernighan–Lin, label propagation, triadic census, PageRank, generators), brute force (orderings, colorings, subsets, permutations, Hamiltonian paths, treewidth, feedback arc sets, Tutte evaluations), exact rational elimination (resistance distances), an independent Jacobi eigen-solver and Taylor-series exponentials (spectra, communicability), the push algorithm's error bound and closed forms |
@@ -257,6 +257,11 @@ test to fail:
 | a zero flow continued as an incremental update once the sink is reachable | `a_zero_flow_reaching_the_sink_reports_a_rebuild` |
 | merging an undersized last block into its neighbour drops the neighbour's entries | `adjacency::tests::every_operation_matches_a_sorted_model` (core unit) |
 | an edit of a chunked bucket copies every block it does not touch | `tests::an_edit_at_a_hub_copies_one_block_and_shares_the_rest` (core unit) |
+| the exact simplex never switches to Bland's rule (cycles on degenerate pivots) | `lp_beale_example_terminates` |
+| the exact simplex trusts the floating-point basis (no exact pivots) | `lp_exact_pivots_correct_a_misleading_float_basis` |
+| an infeasible program reports the phase-2 duals as Farkas multipliers | `lp_infeasible_programs_return_verified_farkas_multipliers` |
+| column generation prices paths without the master problem's edge prices | `multicommodity_pricing_uses_the_edge_prices` |
+| long division never adds the divisor back after an overestimated quotient digit | `bigint::tests::long_division_adds_back` (core unit) |
 
 It also runs the quick property campaign against one mutant and checks that the campaign fails and
 writes minimized reports, and that the promoted reductions fail on that mutant.

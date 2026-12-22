@@ -928,6 +928,30 @@ mod tests {
     }
 
     #[test]
+    fn long_division_adds_back() {
+        // Operands for which the estimated quotient digit is one too large after its
+        // correction loop, so step D6 must add the divisor back (found by simulating the
+        // algorithm); checked against u128 division.
+        for (u, v) in [
+            (
+                0xffff_ffff_0000_0001_0000_0000_8000_0000u128,
+                0xffff_ffff_0000_0001_0000_0001u128,
+            ),
+            (
+                0xc66f_b37d_0000_0001_8000_0000_8000_0000,
+                0x8000_0000_0000_0000_ffff_ffff,
+            ),
+            (
+                0xffff_ffff_0000_0000_ffff_ffff_8000_0000,
+                0x8000_0000_0000_0000_ffff_ffff,
+            ),
+        ] {
+            let (q, r) = BigInt::from(u).div_rem(&BigInt::from(v)).unwrap();
+            assert_eq!((q.to_u128(), r.to_u128()), (Some(u / v), Some(u % v)));
+        }
+    }
+
+    #[test]
     fn long_division_round_trips() {
         let mut r = Rng::new(5);
         for _ in 0..300 {
