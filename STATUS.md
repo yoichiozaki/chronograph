@@ -77,9 +77,12 @@ Release evidence for `main` at `f1b7719` (all of #259–#267, version 0.5.0):
 - WebAssembly smoke: 26 + 8 + 20 checks;
 - mutation controls: 113 (the #268 agent observed 113/113 caught).
 
-Its CI run follows the push.
+On CI, run 51169996323 on `7f8d96b` passed 28 of 28 jobs; the macOS jobs had to be re-run after capacity cancellations.
+- The full profile passed 49/49 (`full-20261222T210724Z`): the release suite (862 tests) and all 113 mutation controls caught (2,521 s).
+- Line coverage was 94.63% (60,576 of 64,011 lines).
+- Pages run 51169996386 deployed `7f8d96b` after the Studio's browser check.
 
-Issues #257 and #259–#267 are closed with evidence comments. #3 and #7 remain blocked by the environment, as before.
+Issues #257 and #259–#268 and the roadmap #258 are closed with evidence comments, and the `0.5.0` milestone is closed. The documented limits and optimizations are collected in [#269](https://github.com/yoichiozaki/chronograph/issues/269). #3 and #7 remain blocked by the environment, as before.
 
 Each item is built in its own worktree (`..\cg-wt\issue-N`, branch `issue/N-*`) from `main`, then
 merged and verified here. Next commands after each merge:
