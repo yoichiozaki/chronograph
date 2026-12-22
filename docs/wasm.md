@@ -150,7 +150,7 @@ digest, as the content is the same.
 | `merge` | `ours`, `theirs`, `message` ("merge"), `timestamp` | three-way merge commit |
 | `rebase` | `snapshot`, `onto` | `snapshot`'s commits replayed onto `onto` |
 | `amend` | `snapshot`, `version`, `diff`, `message` ("amend") | history corrected at `version` |
-| `revert` | `snapshot`, `version`, `message` ("revert") | commit undoing `version` |
+| `revert` | `snapshot`, `version`, `message` ("revert") | commit undoing `version`, a commit of the snapshot's history or one that a merge brought in (`LineageError` otherwise) |
 | `ancestor` | `snapshot`, `version` | that version of the history |
 | `parent` | `snapshot` | the parent version, or `null` |
 | `as_of` | `snapshot`, `time` | newest version at or before `time`, or `null` |

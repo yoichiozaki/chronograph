@@ -1093,3 +1093,49 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       second after navigation; a curation commit updates the reasoner in 18 ms against 144 ms
       for a fresh build, the validator in 0.06 ms against 4.9 ms; moving the reasoner onto the
       integration costs 22% more than a fresh build because it rebuilds after its budget.
+    - The undo rule changed in 73: undo is plain `revert` for every commit offered.
+73. **A merge commit records the version it merged, and `revert` follows the records (issue
+    #268).** `revert(snapshot, version_id)` accepted only `snapshot` and its ancestors, so a commit
+    that reached a branch through a three-way merge raised `LineageError` although its changes
+    were part of the merged content, and the Ontology Studio undid such commits with
+    `apply_diff(diff(commit, parent))`. A merge commit did not record `theirs`, and nothing else
+    leads from a snapshot to the metadata of a commit off its first-parent chain, so the commit
+    could not even be found from its version ID.
+    - **The record.** A merge commit keeps its single parent `ours` and also links to `theirs`,
+      in memory like the parent link. Ancestry, histories, time travel, diffs, later merges and
+      commit IDs ignore the link, so the lineage stays a tree and no other result changes.
+      `rebase` and `amend` replay a merge commit with the same record.
+    - **The rule.** `snapshot` contains a commit when the commit is reached from it through
+      parents and merge records: an ancestor, or recursively a version in the history of a
+      version merged into `snapshot` or one of its ancestors. `revert` accepts exactly those
+      commits and applies the inverse of the commit's own changes, `diff(commit, parent)`, with
+      the three-way rule, as for an ancestor; conflicts stay conflicts. Other commits raise
+      `LineageError` from the new `Error::NotInHistory`, whose message names the failed condition
+      (the former message came from the ancestor lookup and named the versions the other way
+      round).
+    - **The search.** Every link leads to an older commit, which has a smaller sequence number,
+      so a heap ordered by sequence number visits the contained versions newest first, each once
+      (a version reached through several links comes out several times in a row and is skipped),
+      and nothing older than the commit; a chain of parents is walked without heap operations.
+      The cost is the number of contained versions newer than the commit, and no hash order is
+      involved. Reverting an ancestor costs what it cost before (within 0–7%); finding a commit
+      merged 5,997 versions back took 25 µs ([performance](performance.md#revert-of-merged-commits-05)).
+    - **Memory.** A merge keeps the merged version's metadata (its deltas, not its graphs) alive
+      as long as the merge commit lives: 236 bytes per merged commit of one change in the
+      measurement, and every version's metadata grew by one pointer. `Drop` unlinks parents and
+      merge records iteratively; 250,000 nested merges are searched and dropped on a 256 KiB
+      stack (release-mode stress test).
+    - **Not persisted.** The record is not part of the commit ID, the snapshot format or a
+      repository's objects: storing it would change the ID of every merge commit and the
+      repository format. A history rebuilt from objects has no merge records, and its merged-in
+      commits are undone with `apply_diff(diff(commit, parent))`, the same change set.
+    - Rejected: a rule on content ("any commit of the lineage whose changes are present"), which
+      still needs a way to find the commit, and a lineage-wide registry of versions, which would
+      pin dropped branches (CHRONOGRAPH.md excludes registries that do) or, with weak links, make
+      the answer depend on which handles a program keeps; merge commits with two parents, which
+      would change every ancestry query, path, lowest common ancestor and the commit-ID format;
+      accepting every commit of the lineage, since undoing a change the snapshot never received
+      is a cherry-pick of its inverse, which `apply_diff` already offers explicitly.
+    - The Ontology Studio's undo is plain `revert`, and its Undo box offers exactly the commits
+      that the branch's head contains, found by following the recorded parents and merged
+      versions as the engine does.
