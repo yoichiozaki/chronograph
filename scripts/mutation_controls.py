@@ -740,9 +740,11 @@ MUTATIONS = [
     Mutation(
         "a standing query seeds an undirected edge in one orientation only",
         STANDING,
-        "                    if tail != head {\n                        seed(self, head, tail)?;\n                    }\n"
+        "                    if tail != head {\n"
+        "                        seed(self, head, tail)?;\n                    }\n"
         "                    continue;",
-        "                    if false && tail != head {\n                        seed(self, head, tail)?;\n                    }\n"
+        "                    if false && tail != head {\n"
+        "                        seed(self, head, tail)?;\n                    }\n"
         "                    continue;",
         "standing_undirected_edges_seed_both_orientations",
     ),
@@ -794,7 +796,8 @@ MUTATIONS = [
         "a standing query's change feed lists a row lost and found again unchanged as removed and added",
         STANDING_STATE,
         "            Ordering::Equal => {\n                i += 1;\n                j += 1;\n            }",
-        "            Ordering::Equal => {\n                removed.push(a[i].clone());\n                added.push(b[j].clone());\n"
+        "            Ordering::Equal => {\n"
+        "                removed.push(a[i].clone());\n                added.push(b[j].clone());\n"
         "                i += 1;\n                j += 1;\n            }",
         "standing_change_feeds_cancel_rows_lost_and_regained",
     ),

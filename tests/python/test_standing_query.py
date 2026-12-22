@@ -165,7 +165,9 @@ class StandingQueryTest(unittest.TestCase):
         assert_type(sq.result, cg.QueryResult)
         self.assertEqual(sq.result.rows, (("a", 3), ("b", 5)))
         self.assertEqual((sq.columns, len(sq), sq.text, sq.params), (("c", "pop"), 2, sq.text, {"min": 2}))
-        self.assertEqual((sq.mode, sq.policy, sq.maintained, sq.version_id), ("build", "conservative", True, base.version_id))
+        self.assertEqual(
+            (sq.mode, sq.policy, sq.maintained, sq.version_id), ("build", "conservative", True, base.version_id)
+        )
         self.assertEqual(sq.snapshot.version_id, base.version_id)
         stats = sq.stats
         self.assertEqual(
