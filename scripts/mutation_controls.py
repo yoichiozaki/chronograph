@@ -3,7 +3,8 @@
 
 Each mutation re-introduces one realistic defect and must be caught by one specific named test
 (``crates/chronograph-core/tests/controls.rs``, the replication tests in
-``crates/chronograph-core/tests/remote.rs``, or the WebAssembly crate's unit tests). The
+``crates/chronograph-core/tests/remote.rs``, the core crate's storage unit tests, or the
+WebAssembly crate's unit tests). The
 original checkout is never modified. The script also runs the quick property campaign against
 one mutant to show that the campaign detects it and writes a minimized failure report.
 
@@ -51,6 +52,7 @@ FLOW = "crates/chronograph-core/src/flow.rs"
 MSF = "crates/chronograph-core/src/msf.rs"
 DOMINATORS = "crates/chronograph-core/src/dominators.rs"
 GRAPH = "crates/chronograph-core/src/graph.rs"
+ADJACENCY = "crates/chronograph-core/src/adjacency.rs"
 DIFF = "crates/chronograph-core/src/diff.rs"
 REAL = "crates/chronograph-core/src/algorithms/real.rs"
 TEMPORAL = "crates/chronograph-core/src/algorithms/temporal.rs"
@@ -443,6 +445,26 @@ MUTATIONS = [
         "                Reuse::Sink if false && zero => {",
         "a_zero_flow_reaching_the_sink_reports_a_rebuild",
     ),
+    Mutation(
+        "merging an undersized last block into its neighbour drops the neighbour's entries",
+        ADJACENCY,
+        "            joined.extend_from_slice(&previous.entries);\n",
+        "            let _ = &previous.entries;\n",
+        "adjacency::tests::every_operation_matches_a_sorted_model",
+        target="lib",
+    ),
+    Mutation(
+        "an edit of a chunked bucket copies every block it does not touch",
+        ADJACENCY,
+        "        } else if pending.is_empty() {\n            out.push(block.clone());",
+        "        } else if pending.is_empty() {\n"
+        "            out.push(Block {\n"
+        "                start: 0,\n"
+        "                entries: Arc::from(&block.entries[..]),\n"
+        "            });",
+        "tests::an_edit_at_a_hub_copies_one_block_and_shares_the_rest",
+        target="lib",
+    ),
 ]
 
 CAMPAIGN_MUTANT = 1  # skipped decrease propagation
@@ -492,6 +514,13 @@ def run_mutants(runner: verify.Runner, env: dict[str, str], tmp: Path) -> int:
     base_remote = runner.run(
         "baseline: replication tests pass on the unmodified copy",
         ["cargo", "test", "--locked", "-p", "chronograph-core", "--test", "remote"],
+        cwd=tmp,
+        env=env,
+        parse=verify.cargo_test_counts,
+    )
+    base_lib = runner.run(
+        "baseline: storage unit tests pass on the unmodified copy",
+        ["cargo", "test", "--locked", "-p", "chronograph-core", "--lib"],
         cwd=tmp,
         env=env,
         parse=verify.cargo_test_counts,
@@ -553,6 +582,7 @@ def run_mutants(runner: verify.Runner, env: dict[str, str], tmp: Path) -> int:
     runner.extra["baseline"] = base.status
     runner.extra["baseline_wasm"] = base_wasm.status
     runner.extra["baseline_remote"] = base_remote.status
+    runner.extra["baseline_lib"] = base_lib.status
     return runner.finish()
 
 

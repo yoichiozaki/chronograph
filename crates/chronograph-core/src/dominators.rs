@@ -61,7 +61,7 @@ use std::sync::Arc;
 
 use crate::diff::compose;
 use crate::error::{Error, Result};
-use crate::graph::{Adj, GraphState, Snapshot};
+use crate::graph::{GraphState, Neighbors, Snapshot};
 use crate::pvec::{CopyStats, PVec, Slot};
 use crate::sssp::{UpdateMode, UpdatePolicy, classify};
 use crate::symbols::{Handle, NO_HANDLE};
@@ -236,12 +236,12 @@ impl<'a> Flow<'a> {
     }
 
     #[inline]
-    fn out(&self, h: Handle) -> &'a [Adj] {
+    fn out(&self, h: Handle) -> Neighbors<'a> {
         self.state.out(h)
     }
 
     #[inline]
-    fn inc(&self, h: Handle) -> &'a [Adj] {
+    fn inc(&self, h: Handle) -> Neighbors<'a> {
         if self.directed {
             self.state.inc(h)
         } else {

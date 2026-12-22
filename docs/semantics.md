@@ -195,8 +195,9 @@ its own attributes. Multigraph-ness is fixed for the lineage like directedness.
   and moves indexes forward like the original. `snapshot.parent()` is the parent version (`None`
   for a root). Rebuilding undoes the commits after the target, newest first, sharing all
   untouched storage: per commit it sorts the changes undone (`O(k log k)` for `k` changes) and
-  rebuilds every adjacency and edge-attribute bucket they touch once, so the cost also includes
-  the sizes of those buckets and the trie paths to the touched nodes. A version of another lineage
+  rebuilds every adjacency and edge-attribute bucket they touch once (of an adjacency list longer
+  than 64 entries, only the touched blocks), so the cost also includes the sizes of those buckets
+  and the trie paths to the touched nodes. A version of another lineage
   or one not on this history (a sibling) raises `LineageError`.
 - `snapshot.as_of(t)` is the newest version of this history whose time is at most `t` (versions
   with no timestamp on their history count as earliest), or `None` if every version is later.
@@ -912,6 +913,10 @@ serialization never stores it.
 - A snapshot keeps its graph state (shared with other versions), the chain of commit deltas and
   messages back to the root, and the lineage symbol table alive — but not the materialized graphs of
   its ancestors.
+- A version shares all graph storage its commits did not change with its parent. An edited node
+  costs a copied path of the node trie (a leaf of 8 node entries and the branches above it) and
+  its rewritten adjacency: the whole list up to 64 neighbors, otherwise only the blocks of at most
+  64 entries the edit touched and the list of blocks ([decision 63](decisions.md)).
 - A version's own storage follows its live nodes, edges and attributes: removing them frees the
   storage pages they leave empty, which earlier versions keep only while they are alive.
 - An index keeps its snapshot. A workspace keeps its parent version's metadata.

@@ -125,8 +125,9 @@ assert restored.content_digest() == root.content_digest() and not restored.is_an
 across untrusted networks, keep the server on the loopback and reach it through an SSH tunnel or
 a TLS-terminating reverse proxy.
 
-**How much memory does a retained branch cost?** Roughly the copied trie paths and rebuilt
-buckets of the nodes it edited plus the label paths an index changed — see
+**How much memory does a retained branch cost?** Roughly the copied trie paths and rewritten
+adjacency of the nodes it edited (for a node with more than 64 neighbors only the touched blocks of
+64 entries and the block list, so hubs stay cheap) plus the label paths an index changed — see
 [performance](performance.md) for measured bytes per retained sibling. A snapshot also keeps the
 delta chain back to the root and the lineage's symbol table alive. To cut a very long history,
 serialize the latest snapshot and load it (a new lineage with the same content).

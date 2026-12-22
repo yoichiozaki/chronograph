@@ -53,7 +53,7 @@ use std::sync::Arc;
 use crate::algo::{ByName, ByRank, Dist, Heap, Label, TieOrder, Work, dijkstra_dense, settle};
 use crate::diff::compose;
 use crate::error::{Error, Result};
-use crate::graph::{Adj, GraphState, SharingReport, Snapshot};
+use crate::graph::{GraphState, Neighbors, SharingReport, Snapshot};
 use crate::pvec::{CopyStats, PVec, Slot};
 use crate::symbols::{Handle, NO_HANDLE};
 use crate::version::{VersionId, VersionMeta, descendant_path};
@@ -382,7 +382,7 @@ impl<'a> View<'a> {
     }
 
     /// Arcs leaving `x` in the index orientation.
-    fn out(&self, x: Handle) -> &'a [Adj] {
+    fn out(&self, x: Handle) -> Neighbors<'a> {
         if self.directed && self.reverse {
             self.state.inc(x)
         } else {
@@ -391,7 +391,7 @@ impl<'a> View<'a> {
     }
 
     /// Arcs entering `x` in the index orientation (undirected graphs keep one bucket).
-    fn inc(&self, x: Handle) -> &'a [Adj] {
+    fn inc(&self, x: Handle) -> Neighbors<'a> {
         if self.directed && !self.reverse {
             self.state.inc(x)
         } else {

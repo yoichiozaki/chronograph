@@ -7,6 +7,8 @@
 //! chronograph-bench export --profile smoke --workload ring --kind sssp --out plan.json
 //! chronograph-bench indexes --profile standard --workload ring --index scc|triangles|cores|flow|msf|dom
 //!        [--rep N] [--seed N] [--scenarios K] [--verify all|none]
+//! chronograph-bench storage --profile standard --workload ring [--kind sssp|conn]
+//!        [--cohorts local,delete] [--scenarios K] [--edits E] [--seed N]
 //! ```
 //!
 //! Methods: A = conventional independent adjacency copy + fresh Dijkstra/BFS; B = persistent
@@ -17,10 +19,13 @@
 //! Output: one JSON document on stdout (`schema = chronograph-bench/2`). Schema 2 adds the
 //! fingerprints `plan_digest` (graph, probes and every scenario) and per-record
 //! `scenario_digest`, so reports can prove that compared records measured identical inputs.
+//! `storage` retains the branches of every cohort without an index and breaks the bytes each
+//! one adds into trie, adjacency and history allocations (`chronograph-bench-storage/1`).
 
 mod conventional;
 mod indexes;
 mod memory;
+mod storage;
 mod workload;
 
 use std::hint::black_box;
@@ -114,13 +119,15 @@ struct Args {
     index: String,
     /// Workload and plan generator version.
     generator: Generator,
+    /// Edits per scenario of the `storage` command (the profile's count if absent).
+    edits: Option<usize>,
 }
 
 fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     let mut it = args.into_iter();
     let command = it
         .next()
-        .ok_or("missing command (run | export | indexes)")?;
+        .ok_or("missing command (run | export | indexes | storage)")?;
     let mut a = Args {
         command,
         profile: PROFILES[0],
@@ -138,6 +145,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
         policy: UpdatePolicy::Conservative,
         index: "scc".into(),
         generator: Generator::V2,
+        edits: None,
     };
     while let Some(flag) = it.next() {
         let val = it.next().ok_or(format!("missing value for {flag}"))?;
@@ -200,12 +208,23 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
                 }
             }
             "--generator" => a.generator = Generator::parse(&val)?,
+            "--edits" => {
+                let n: usize = val.parse().map_err(|e| format!("--edits: {e}"))?;
+                if n == 0 {
+                    return Err("--edits must be at least 1".into());
+                }
+                a.edits = Some(n)
+            }
             other => return Err(format!("unknown flag {other}")),
         }
     }
     if a.command == "indexes" && a.verify == Verify::Sample {
         // Every incremental index result is compared with a fresh build as a whole.
         return Err("indexes: --verify must be all or none".into());
+    }
+    if a.edits.is_some() && a.command != "storage" {
+        // The other commands' plans keep the profile's edit count, which reports compare.
+        return Err("--edits applies to the storage command only".into());
     }
     Ok(a)
 }
@@ -999,6 +1018,16 @@ fn main() {
             args.scenarios,
             args.verify == Verify::All,
         ),
+        "storage" => storage::run(
+            args.generator,
+            args.profile,
+            &args.workload,
+            args.kind == Kind::Sssp,
+            args.cohorts.clone(),
+            args.scenarios,
+            args.edits,
+            args.seed,
+        ),
         other => {
             eprintln!(
                 "error: unknown command {other}\n{}",
@@ -1060,6 +1089,59 @@ mod tests {
         let mut list = vec!["run", "--profile", "smoke", "--scenarios", "2"];
         list.extend_from_slice(extra);
         run(&args(&list).unwrap())
+    }
+
+    #[test]
+    fn storage_footprints_explain_the_retained_bytes() {
+        let _serial = serial();
+        for kind in ["sssp", "conn"] {
+            let list = [
+                "storage",
+                "--profile",
+                "smoke",
+                "--workload",
+                "hub",
+                "--kind",
+                kind,
+                "--scenarios",
+                "4",
+                "--edits",
+                "8",
+            ];
+            let a = args(&list).unwrap();
+            let doc = storage::run(
+                a.generator,
+                a.profile,
+                &a.workload,
+                a.kind == Kind::Sssp,
+                a.cohorts.clone(),
+                a.scenarios,
+                a.edits,
+                a.seed,
+            );
+            assert_eq!(doc["schema"], "chronograph-bench-storage/1");
+            assert_eq!(doc["edits_per_scenario"], 8);
+            for c in doc["cohorts"].as_array().unwrap() {
+                let s = &c["summary"];
+                let get = |k: &str| s[k].as_f64().unwrap();
+                assert_eq!(c["scenarios"], 4);
+                assert!(get("trie_leaf_bytes") > 0.0, "{kind}: {s}");
+                assert!(
+                    get("bucket_bytes") > 0.0 && get("history_bytes") > 0.0,
+                    "{s}"
+                );
+                // The counting allocator sees nothing a branch retains beyond its footprint
+                // except the snapshot object itself.
+                let other = get("other_bytes");
+                assert!(
+                    (0.0..1024.0).contains(&other),
+                    "{kind}/{}: {other}",
+                    c["cohort"]
+                );
+            }
+        }
+        assert!(args(&["run", "--edits", "5"]).is_err());
+        assert!(args(&["storage", "--edits", "0"]).is_err());
     }
 
     #[test]

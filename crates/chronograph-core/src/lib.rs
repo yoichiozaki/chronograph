@@ -57,6 +57,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod adjacency;
 mod algo;
 pub mod algorithms;
 mod analytics;
@@ -105,7 +106,7 @@ pub use extension::{
     Updated,
 };
 pub use flow::{FlowStats, MaxFlow, max_flow};
-pub use graph::{AttributedEdge, Graph, SharingReport, Snapshot, StorageStats};
+pub use graph::{AttributedEdge, Graph, SharingReport, Snapshot, StorageFootprint, StorageStats};
 pub use incremental::{LocalIndex, LocalStats, PageRankIndex, PageRankStats};
 pub use merge::{Conflict, merge, merge_at};
 pub use msf::{SpanningForest, SpanningForestStats, spanning_forest};

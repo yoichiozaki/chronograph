@@ -49,7 +49,7 @@ use std::sync::Arc;
 use crate::attrs::Value;
 use crate::diff::{GraphDiff, diff};
 use crate::error::{Error, Result};
-use crate::graph::Snapshot;
+use crate::graph::{Neighbors, Snapshot};
 use crate::pvec::{CopyStats, PVec};
 use crate::sssp::UpdateMode;
 use crate::symbols::Handle;
@@ -926,10 +926,11 @@ fn ball(snapshot: &Snapshot, seeds: &[Handle], radius: usize, out: &mut HashSet<
         }
         let mut next = Vec::new();
         for &h in &frontier {
-            let around = state
-                .out(h)
-                .iter()
-                .chain(if directed { state.inc(h) } else { &[] });
+            let around = state.out(h).iter().chain(if directed {
+                state.inc(h)
+            } else {
+                Neighbors::EMPTY
+            });
             for a in around {
                 if seen.insert(a.node) {
                     next.push(a.node);
