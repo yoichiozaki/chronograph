@@ -1,0 +1,314 @@
+//! RDF 1.2 interchange: N-Triples, N-Quads, Turtle and TriG, RDFC-1.0 canonicalization, and the
+//! mapping between RDF datasets and snapshots.
+//!
+//! # The mapping
+//!
+//! A snapshot holds RDF as a directed multigraph ([`Graph::new_multi`]):
+//!
+//! * every term that is a subject or an object is a node, identified by its node ID (an IRI as
+//!   it is, `_:label` for a blank node, the canonical N-Triples form of a literal or a triple
+//!   term; see [`Term::to_node_id`]);
+//! * every triple is one parallel edge of weight 1 from the subject to the object, keyed by the
+//!   predicate IRI; a triple of a named graph is keyed by the predicate IRI, a space and the
+//!   graph name's node ID (`http://ex/p http://ex/g`), so a dataset is one snapshot and one
+//!   commit;
+//! * an annotation whose reifier is a blank node used for nothing else and whose objects are
+//!   literals (`:s :p :o {| :source "A" ; :confidence 0.9 |}`) becomes the attributes of the
+//!   triple's parallel edge, keyed by the property IRI, or by the local part for properties in
+//!   [`ATTRIBUTE_NAMESPACE`]; attribute values are `str`, `bool`, `int` and `float` for strings,
+//!   booleans, 64-bit integers and doubles in canonical form, and value objects
+//!   `{"@value", "@type"}` / `{"@value", "@language"[, "@direction"]}` for every other literal.
+//!
+//! Blank nodes get stable labels derived from RDFC-1.0 hashes of their connected component, so
+//! isomorphic inputs give equal snapshots (equal [`Snapshot::content_digest`]s) and re-importing
+//! a changed document keeps the labels of every unchanged component. [`load_into`] replaces a
+//! workspace's content with a document, changing only what differs, so the next commit's diff
+//! is exactly the triple-level change between two releases.
+//!
+//! [`serialize`] is the inverse: `parse(serialize(s)) == s` for every snapshot made by
+//! [`parse`] or [`load_into`]. Snapshots that RDF cannot represent are rejected with a clear
+//! error, never written partially: node attributes, isolated nodes, weights other than 1, keys
+//! that are not predicate IRIs, literals or triple terms as subjects, and attribute values
+//! without a literal form (lists, maps other than value objects, NaN payloads).
+//!
+//! ```
+//! use chronograph_core::rdf::{self, Format, ParseOptions, Prefixes};
+//!
+//! let doc = r#"
+//!     PREFIX ex: <http://example.org/>
+//!     ex:flu ex:label "Influenza"@en ;
+//!            ex:causedBy ex:virus {| ex:source "ICD-11" ; ex:rank 1 |} .
+//! "#;
+//! let s = rdf::parse(doc, Format::Turtle, &ParseOptions::default(), "release 1")?;
+//! assert_eq!(s.node_count(), 3);
+//! let edge = s.parallel_edge("http://example.org/flu", "http://example.org/virus",
+//!                            "http://example.org/causedBy")?;
+//! assert_eq!(edge.attrs.get("http://example.org/rank"), Some(&1.into()));
+//! let nq = rdf::serialize(&s, Format::NQuads, &Prefixes::new())?;
+//! let back = rdf::parse(&nq, Format::NQuads, &ParseOptions::default(), "")?;
+//! assert_eq!(back.content_digest(), s.content_digest());
+//! # Ok::<(), chronograph_core::Error>(())
+//! ```
+//!
+//! # Formats and limits
+//!
+//! The parsers are streaming and accept the RDF 1.2 grammars of N-Triples, N-Quads, Turtle and
+//! TriG: triple terms `<<( s p o )>>`, reified triples `<< s p o ~ r >>`, annotations
+//! `~ r {| ... |}`, directional language tags `@en--ltr` and `VERSION`. IRIs are checked against
+//! RFC 3987 and relative references resolved with RFC 3986 §5.2; language tags must be
+//! well-formed (BCP 47) and are stored in lower case. Errors carry the line, column and byte
+//! offset ([`Error::RdfSyntax`](crate::Error::RdfSyntax)). Nesting deeper than [`MAX_NESTING`]
+//! levels is rejected. Empty named graphs are not represented (a dataset is a set of quads).
+//! RDF/XML, JSON-LD and generalized RDF (literals as subjects) are not supported.
+
+mod canon;
+mod dataset;
+pub mod iri;
+mod lex;
+mod mapping;
+mod ntriples;
+mod sha384;
+mod term;
+mod turtle;
+mod view;
+mod writer;
+pub mod xsd;
+
+use crate::error::{Error, Result};
+use crate::graph::{Graph, Snapshot};
+
+pub use canon::{
+    DEFAULT_WORK_BASE, DEFAULT_WORK_PER_BLANK_NODE, HashAlgorithm, default_work_limit,
+};
+pub use dataset::{Canonical, CanonicalOptions, Dataset};
+pub use iri::Prefixes;
+pub use term::{
+    BaseDirection, BlankNode, Iri, Literal, LiteralRef, MAX_NESTING, Quad, RDF,
+    RDF_DIR_LANG_STRING, RDF_FIRST, RDF_LANG_STRING, RDF_NIL, RDF_REIFIES, RDF_REST, RDF_TYPE,
+    Term, TermRef, Triple, is_blank_node_label, is_language_tag,
+};
+pub use view::{RdfQuad, RdfView};
+
+/// The namespace of annotation properties for attribute keys that are not IRIs: the key
+/// `source` is the property `<https://yoichiozaki.github.io/chronograph/attr#source>` (other
+/// characters than letters, digits, `-._~` and non-ASCII IRI characters percent-encoded). Keys
+/// that are absolute IRIs are used as they are.
+pub const ATTRIBUTE_NAMESPACE: &str = "https://yoichiozaki.github.io/chronograph/attr#";
+
+/// An RDF syntax.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Format {
+    /// N-Triples (graphs).
+    NTriples,
+    /// N-Quads (datasets).
+    NQuads,
+    /// Turtle (graphs).
+    Turtle,
+    /// TriG (datasets).
+    TriG,
+}
+
+impl Format {
+    /// Parses a format name: `nt`, `ntriples`, `n-triples`, `nq`, `nquads`, `n-quads`, `ttl`,
+    /// `turtle`, `trig` (case-insensitive) or a media type (`application/n-triples`,
+    /// `application/n-quads`, `text/turtle`, `application/trig`).
+    pub fn from_name(name: &str) -> Option<Format> {
+        Some(match name.to_ascii_lowercase().as_str() {
+            "nt" | "ntriples" | "n-triples" | "application/n-triples" => Format::NTriples,
+            "nq" | "nquads" | "n-quads" | "application/n-quads" => Format::NQuads,
+            "ttl" | "turtle" | "text/turtle" => Format::Turtle,
+            "trig" | "application/trig" => Format::TriG,
+            _ => return None,
+        })
+    }
+
+    /// The format of a file extension (`nt`, `nq`, `ttl`, `trig`; case-insensitive).
+    pub fn from_extension(ext: &str) -> Option<Format> {
+        Some(match ext.to_ascii_lowercase().as_str() {
+            "nt" => Format::NTriples,
+            "nq" => Format::NQuads,
+            "ttl" => Format::Turtle,
+            "trig" => Format::TriG,
+            _ => return None,
+        })
+    }
+
+    /// The short name: `"ntriples"`, `"nquads"`, `"turtle"` or `"trig"`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Format::NTriples => "ntriples",
+            Format::NQuads => "nquads",
+            Format::Turtle => "turtle",
+            Format::TriG => "trig",
+        }
+    }
+
+    /// Whether the format holds datasets (named graphs): N-Quads and TriG.
+    pub fn has_datasets(self) -> bool {
+        matches!(self, Format::NQuads | Format::TriG)
+    }
+}
+
+/// Options of [`parse`] and [`load_into`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ParseOptions {
+    /// The base IRI for relative references (Turtle and TriG); `None` for none.
+    pub base: Option<String>,
+    /// The work limit of the canonicalization that labels blank nodes (see
+    /// [`default_work_limit`]; `None` for the default).
+    pub work_limit: Option<u64>,
+}
+
+/// Checks that `bytes` are UTF-8 (an `RdfSyntax` error with the position of the first invalid
+/// byte otherwise). The parsers skip a leading byte order mark; positions count it.
+pub fn decode(bytes: &[u8]) -> Result<&str> {
+    lex::decode(bytes)
+}
+
+/// Parses a document and calls `sink` with every quad, in document order, without building a
+/// dataset. Blank node labels are those of the document (Turtle and TriG label anonymous blank
+/// nodes `g0`, `g1`, ...). `base` resolves relative references in Turtle and TriG.
+pub fn parse_quads<F>(text: &str, format: Format, base: Option<&str>, sink: F) -> Result<()>
+where
+    F: FnMut(Quad) -> Result<()>,
+{
+    if let Some(b) = base {
+        iri::check_absolute(b)?;
+    }
+    let mut iris = lex::Interner::default();
+    match format {
+        Format::NTriples => ntriples::parse(text, false, &mut iris, sink),
+        Format::NQuads => ntriples::parse(text, true, &mut iris, sink),
+        Format::Turtle => turtle::parse(text, false, base, &mut iris, sink),
+        Format::TriG => turtle::parse(text, true, base, &mut iris, sink),
+    }
+}
+
+/// Parses a document into a dataset, keeping the document's blank node labels.
+pub fn parse_dataset(text: &str, format: Format, base: Option<&str>) -> Result<Dataset> {
+    let mut quads = Vec::new();
+    parse_quads(text, format, base, |q| {
+        quads.push(q);
+        Ok(())
+    })?;
+    Ok(Dataset::from_quads(quads))
+}
+
+/// The snapshot content of a dataset: stable blank node labels, annotations folded.
+fn content_of(dataset: Dataset, work_limit: Option<u64>) -> Result<mapping::Content> {
+    let labelled = dataset::with_stable_labels(dataset.into_quads(), work_limit)?;
+    Ok(mapping::content(mapping::fold(labelled)))
+}
+
+/// Parses a document into the root snapshot of a new lineage (a directed multigraph; see the
+/// [module documentation](self) for the mapping).
+pub fn parse(
+    text: &str,
+    format: Format,
+    options: &ParseOptions,
+    message: &str,
+) -> Result<Snapshot> {
+    let mut g = Graph::new_multi(true);
+    load_into(&mut g, text, format, options)?;
+    Ok(g.commit(message))
+}
+
+/// The snapshot of a dataset (stable blank node labels, annotations folded), as the root of a
+/// new lineage.
+pub fn from_dataset(dataset: &Dataset, work_limit: Option<u64>, message: &str) -> Result<Snapshot> {
+    let mut g = Graph::new_multi(true);
+    mapping::replace_content(&mut g, &content_of(dataset.clone(), work_limit)?)?;
+    Ok(g.commit(message))
+}
+
+/// Replaces the working state of `graph` (a directed multigraph) with the content of a
+/// document, changing only what differs: nodes, triples and annotations that stay the same are
+/// not touched, so committing a new release of a document yields exactly its triple-level
+/// change. All or nothing: on error the workspace is unchanged.
+pub fn load_into(
+    graph: &mut Graph,
+    text: &str,
+    format: Format,
+    options: &ParseOptions,
+) -> Result<()> {
+    mapping::require_rdf_graph(graph.is_directed(), graph.is_multigraph())?;
+    let dataset = parse_dataset(text, format, options.base.as_deref())?;
+    let content = content_of(dataset, options.work_limit)?;
+    mapping::replace_content(graph, &content)
+}
+
+/// The dataset a snapshot holds (annotations unfolded into blank reifiers). See the
+/// [module documentation](self) for what is rejected.
+pub fn to_dataset(snapshot: &Snapshot) -> Result<Dataset> {
+    Ok(Dataset::from_quads(mapping::unfold_quads(snapshot)?))
+}
+
+/// The prefixes [`serialize`] uses by default: `rdf`, `rdfs`, `xsd`, `owl` and `attr`
+/// ([`ATTRIBUTE_NAMESPACE`]).
+pub fn default_prefixes() -> Prefixes {
+    let mut p = Prefixes::common();
+    p.insert("attr", ATTRIBUTE_NAMESPACE)
+        .expect("valid namespace");
+    p
+}
+
+/// Writes a dataset: canonical N-Triples or N-Quads (sorted lines), or readable Turtle or TriG
+/// using `prefixes` (only the prefixes used are declared). N-Triples and Turtle reject datasets
+/// with named graphs.
+pub fn write(dataset: &Dataset, format: Format, prefixes: &Prefixes) -> Result<String> {
+    match format {
+        Format::NTriples => writer::ntriples(dataset),
+        Format::NQuads => Ok(dataset.to_nquads()),
+        Format::Turtle => writer::turtle(dataset, prefixes, false),
+        Format::TriG => writer::turtle(dataset, prefixes, true),
+    }
+}
+
+/// Writes the RDF a snapshot holds ([`to_dataset`], then [`write`]); `prefixes` extend
+/// [`default_prefixes`].
+pub fn serialize(snapshot: &Snapshot, format: Format, prefixes: &Prefixes) -> Result<String> {
+    if matches!(format, Format::NTriples | Format::NQuads) {
+        // Canonical lines need one sort, of the lines themselves.
+        let quads = mapping::unfold_quads(snapshot)?;
+        if format == Format::NTriples
+            && let Some(q) = quads.iter().find(|q| q.graph.is_some())
+        {
+            return Err(Error::InvalidArgument(format!(
+                "the snapshot holds named graphs (such as {}); write it as N-Quads or TriG",
+                q.graph.as_ref().expect("a graph name")
+            )));
+        }
+        let mut lines: Vec<String> = quads.iter().map(Quad::to_nquads).collect();
+        lines.sort_unstable();
+        return Ok(lines.concat());
+    }
+    let dataset = to_dataset(snapshot)?;
+    let mut all = default_prefixes();
+    for (p, ns) in prefixes.iter() {
+        all.insert(p, ns)?;
+    }
+    write(&dataset, format, &all)
+}
+
+/// RDFC-1.0 canonicalization of the dataset a snapshot holds.
+pub fn canonicalize(snapshot: &Snapshot, options: &CanonicalOptions) -> Result<Canonical> {
+    to_dataset(snapshot)?.canonicalize(options)
+}
+
+impl Error {
+    /// For an [`Error::RdfSyntax`]: `(line, column, byte offset)`.
+    pub fn rdf_position(&self) -> Option<(usize, usize, usize)> {
+        match self {
+            Error::RdfSyntax {
+                line,
+                column,
+                offset,
+                ..
+            } => Some((*line, *column, *offset)),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -184,6 +184,20 @@ pub enum Error {
         /// Byte offset of the problem in the query text.
         position: usize,
     },
+    /// An RDF document (see [`crate::rdf`]) is malformed.
+    RdfSyntax {
+        /// What is wrong.
+        message: String,
+        /// Line of the problem (1-based).
+        line: usize,
+        /// Column of the problem (1-based, in characters).
+        column: usize,
+        /// Byte offset of the problem.
+        offset: usize,
+    },
+    /// A computation stopped at its work limit (for example RDFC-1.0 canonicalization of a
+    /// dataset built to make it exponential); the message names the limit and the reason.
+    WorkLimitExceeded(String),
 }
 
 /// The node or edge an attribute error refers to (edges as given by the caller).
@@ -220,7 +234,9 @@ impl Error {
             | Error::CommitNotFound(_)
             | Error::RefNotFound(_)
             | Error::ParallelEdgeNotFound { .. } => ErrorKind::NotFound,
-            Error::Overflow(_) | Error::CapacityExceeded => ErrorKind::Overflow,
+            Error::Overflow(_) | Error::CapacityExceeded | Error::WorkLimitExceeded(_) => {
+                ErrorKind::Overflow
+            }
             Error::Io { .. } | Error::Locked(_) => ErrorKind::Io,
             _ => ErrorKind::InvalidValue,
         }
@@ -364,6 +380,16 @@ impl fmt::Display for Error {
             Error::QuerySyntax { message, position } => {
                 write!(f, "query syntax error at byte {position}: {message}")
             }
+            Error::RdfSyntax {
+                message,
+                line,
+                column,
+                offset,
+            } => write!(
+                f,
+                "RDF syntax error at line {line}, column {column} (byte {offset}): {message}"
+            ),
+            Error::WorkLimitExceeded(msg) => write!(f, "work limit exceeded: {msg}"),
         }
     }
 }

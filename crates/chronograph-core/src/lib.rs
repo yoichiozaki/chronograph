@@ -77,6 +77,7 @@ mod msf;
 pub mod multi;
 mod pvec;
 pub mod query;
+pub mod rdf;
 mod remote;
 mod repo;
 mod rewrite;
