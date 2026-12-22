@@ -825,5 +825,8 @@ mod tests {
             .filter_map(|(&(a, b), c)| c.map(|c| ((g.id(a), g.id(b)), g.id(c))))
             .collect();
         assert_eq!(all, expected);
+        // An unknown ID fails the whole batch, even after answerable pairs, naming the first one.
+        let err = all_pairs_lowest_common_ancestor(&s, &[("00", "00"), ("00", "x1"), ("x2", "01")]);
+        assert_eq!(err, Err(Error::NodeNotFound("x1".into())));
     }
 }
