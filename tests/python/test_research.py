@@ -365,7 +365,39 @@ class Indexes(unittest.TestCase):
         d.add_edge("x", "y", 1)
         scc = cg.strong_components(d.commit(""))
         self.assertIn("acyclic=True", repr(scc))
-        self.assertTrue({"merged_components", "searched_insertions"} <= set(scc.stats))
+        self.assertTrue({"merged_components", "searched_insertions", "tree_repairs"} <= set(scc.stats))
+
+    def test_certificate_repairs_and_zero_flows(self) -> None:
+        # A ring with chords i -> i + 2 is one component. Its build certifies it with trees along
+        # the ring; removing a ring arc takes the chords next to it as new tree arcs (one entry
+        # examined per tree) instead of searching around the ring.
+        ring = [f"r{i:03d}" for i in range(300)]
+        g = cg.Graph(directed=True)
+        g.add_nodes(ring)
+        g.add_edges([(ring[i], ring[(i + hop) % 300], 1) for i in range(300) for hop in (1, 2)])
+        scc = cg.strong_components(g.commit("ring"), policy="dynamic")
+        g.remove_edge("r100", "r101")
+        cut = scc.at(g.commit("cut"))
+        stats = cut.stats
+        self.assertEqual((cut.mode, stats["verified_removals"], stats["tree_repairs"]), ("incremental", 1, 2))
+        self.assertEqual(stats["scanned_edges"], 2)
+        m = Model(True)
+        m.nodes = set(ring)
+        m.edges = {(u, v): w for u, v, w in cut.snapshot.edges()}
+        self.assertEqual(cut.components(), oracle_sccs(m))
+        # A flow of value 0 is solved from zero once the source reaches the sink.
+        net = cg.Graph(directed=True)
+        net.add_nodes(["s", "a", "b", "t"])
+        net.add_edges([("s", "a", 2), ("b", "t", 3)])
+        flow = cg.max_flow(net.commit("apart"), "s", "t", policy="dynamic")
+        net.add_edge("a", "b", 1)
+        bridged = flow.at(net.commit("bridge"))
+        self.assertEqual((flow.value, bridged.value, bridged.mode), (0, 1, "rebuild"))
+        self.assertIn("previous flow was 0", bridged.stats["reason"] or "")
+        fm = Model(True)
+        fm.nodes = {"s", "a", "b", "t"}
+        fm.edges = {(u, v): w for u, v, w in bridged.snapshot.edges()}
+        self.assertEqual((bridged.value, bridged.source_side()), oracle_flow(fm, "s", "t"))
 
     def test_errors(self) -> None:
         directed = cg.Graph(directed=True)

@@ -1707,6 +1707,252 @@ fn strong_components_keep_their_order_and_interval_invariants() {
 }
 
 #[test]
+fn strong_component_certificates_and_boundary_lists_survive_random_histories() {
+    // Dense random graphs keep large components, so removals exercise the certificate repairs
+    // and bypass fallbacks, and insertions merge components through their boundary lists. Half
+    // of the steps start from a fresh build of the parent version, whose components all have
+    // certificates; the others from the parent's index, with whatever certificates and lists
+    // its own history left. Every version is checked against the invariants, a fresh build and
+    // the static algorithm.
+    let mut rng = 5150;
+    let (mut repairs, mut verified, mut merged, mut recomputed) = (0, 0, 0, 0);
+    for (n, m) in [(24, 70), (40, 100), (60, 90)] {
+        let (mut g, ids) = tie_heavy(true, n, m, false, &mut rng);
+        let base = g.commit("base");
+        let root = StrongComponents::build_with(&base, UpdatePolicy::Dynamic).unwrap();
+        root.check_invariants().unwrap();
+        let mut history = vec![(base, root)];
+        for step in 0..300 {
+            let pick = (splitmix(&mut rng) % history.len() as u64) as usize;
+            let (parent, mut prior) = history[pick].clone();
+            if splitmix(&mut rng).is_multiple_of(2) {
+                prior = StrongComponents::build_with(&parent, UpdatePolicy::Dynamic).unwrap();
+            }
+            let edges = parent.edges();
+            let mut w = parent.branch();
+            for _ in 0..1 + splitmix(&mut rng) % 5 {
+                let pick = splitmix(&mut rng) as usize;
+                match pick % 4 {
+                    0 | 1 if !edges.is_empty() => {
+                        let (u, v, _) = &edges[(pick / 4) % edges.len()];
+                        if w.has_edge(u, v) {
+                            w.remove_edge(u, v).unwrap();
+                        }
+                    }
+                    _ => random_edit(&mut rng, &mut w, &ids, ""),
+                }
+            }
+            let v = w.commit("");
+            let next = prior.at(&v).unwrap();
+            let s = next.stats();
+            let ctx = format!("n={n} step {step}: {s:?}");
+            next.check_invariants()
+                .unwrap_or_else(|e| panic!("{ctx}: {e}"));
+            let fresh = StrongComponents::build(&v).unwrap();
+            assert_eq!(next.components(), fresh.components(), "{ctx}");
+            assert_eq!(next.components(), strongly_connected_components(&v));
+            assert_eq!(next.is_acyclic(), fresh.is_acyclic(), "{ctx}");
+            if s.mode == UpdateMode::Incremental {
+                repairs += s.tree_repairs;
+                verified += s.verified_removals;
+                merged += s.merged_components;
+                recomputed += s.recomputed_components;
+            }
+            history.push((v, next));
+        }
+    }
+    assert!(
+        repairs > 40 && verified > 200 && merged > 100 && recomputed > 40,
+        "{repairs} repairs, {verified} verified removals, {merged} merges, {recomputed} \
+         recomputations"
+    );
+}
+
+/// A ring `r0000 -> r0001 -> ... -> r2999 -> r0000` with chords `i -> i + 2`, one strongly
+/// connected component.
+fn ring_with_chords() -> (Graph, Vec<String>) {
+    let ids: Vec<String> = (0..3_000).map(|i| format!("r{i:04}")).collect();
+    let mut g = Graph::directed();
+    g.add_nodes(&ids).unwrap();
+    for i in 0..ids.len() {
+        for hop in [1, 2] {
+            g.add_edge(&ids[i], &ids[(i + hop) % ids.len()], 1).unwrap();
+        }
+    }
+    (g, ids)
+}
+
+#[test]
+fn removed_ring_arcs_are_repaired_in_the_certificate_trees() {
+    // The out-tree is the depth-first path along the ring and the in-tree follows it towards the
+    // arcs that close the ring. Removing ring arcs makes the bypass search go around the whole
+    // ring (over its budget, so the index used to rebuild); the certificate instead takes the
+    // chord into the head (out-tree) and the chord out of the tail (in-tree), one entry each.
+    let (mut g, ids) = ring_with_chords();
+    let base = g.commit("ring");
+    let index = StrongComponents::build_with(&base, UpdatePolicy::Dynamic).unwrap();
+    assert!(index.certified(&ids[0]));
+    for i in [1_000, 1_700, 2_400] {
+        g.remove_edge(&ids[i], &ids[i + 1]).unwrap();
+    }
+    let cut = g.commit("three ring arcs removed");
+    let moved = index.at(&cut).unwrap();
+    let s = moved.stats();
+    assert_eq!(s.mode, UpdateMode::Incremental, "{s:?}");
+    assert_eq!((s.verified_removals, s.tree_repairs), (3, 6), "{s:?}");
+    assert_eq!(s.scanned_edges, 6, "{s:?}");
+    assert!(moved.certified(&ids[0]));
+    moved.check_invariants().unwrap();
+    assert_eq!(moved.component_count(), 1);
+    assert_eq!(moved.components(), strongly_connected_components(&cut));
+    // A repaired certificate keeps working: cut the chords that replaced the removed arcs.
+    for i in [1_000, 1_700] {
+        g.remove_edge(&ids[i - 1], &ids[i + 1]).unwrap();
+    }
+    let again = moved.at(&g.commit("chords removed")).unwrap();
+    let s = again.stats();
+    assert_eq!(s.mode, UpdateMode::Rebuild, "{s:?}");
+    assert!(
+        s.reason.as_deref().unwrap().contains("more than half"),
+        "{s:?}"
+    );
+    // The previous index is untouched.
+    assert_eq!(moved.component_count(), 1);
+    moved.check_invariants().unwrap();
+}
+
+#[test]
+fn tree_arcs_without_a_lower_neighbor_fall_back_to_a_bypass_search() {
+    // a -> b -> c -> a with a detour b -> d -> c and a two-cycle a <-> e, next to five isolated
+    // nodes. The search enters c through b before d, so d -> c is no out-tree candidate for c
+    // (d has a higher level).
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b", "c", "d", "e", "z1", "z2", "z3", "z4", "z5"])
+        .unwrap();
+    g.add_edges([
+        ("a", "b", 1),
+        ("b", "c", 1),
+        ("c", "a", 1),
+        ("b", "d", 1),
+        ("d", "c", 1),
+        ("a", "e", 1),
+        ("e", "a", 1),
+    ])
+    .unwrap();
+    let base = g.commit("one component");
+    let index = StrongComponents::build_with(&base, UpdatePolicy::Dynamic).unwrap();
+    g.remove_edge("b", "c").unwrap();
+    let detour = g.commit("detour only");
+    let moved = index.at(&detour).unwrap();
+    let s = moved.stats();
+    assert_eq!(s.mode, UpdateMode::Incremental, "{s:?}");
+    assert_eq!((s.verified_removals, s.tree_repairs), (1, 0), "{s:?}");
+    assert!(s.scanned_edges > 1, "the bypass search ran: {s:?}");
+    assert_eq!(moved.component_size("a").unwrap(), 5);
+    assert!(
+        !moved.certified("a"),
+        "a bypassed tree arc voids the certificate"
+    );
+    moved.check_invariants().unwrap();
+    // Without a certificate the next removal searches too; the split recomputes the component
+    // and certifies the multi-node piece again.
+    g.remove_edge("c", "a").unwrap();
+    let split = g.commit("c is a sink");
+    let next = moved.at(&split).unwrap();
+    let s = next.stats();
+    assert_eq!(s.mode, UpdateMode::Incremental, "{s:?}");
+    assert_eq!((s.recomputed_components, s.tree_repairs), (1, 0), "{s:?}");
+    assert_eq!(next.components(), strongly_connected_components(&split));
+    assert_eq!(next.component_size("a").unwrap(), 2);
+    assert!(next.certified("e"));
+    next.check_invariants().unwrap();
+}
+
+#[test]
+fn boundary_lists_carry_searches_across_large_components() {
+    // Six rings of 500 nodes with chords and no arcs between them. Closing a cycle through
+    // three rings used to walk every ring node by node (over the update's budget, so the index
+    // rebuilt); with boundary lists each ring is crossed through the members that have arcs to
+    // or from other rings.
+    let mut g = Graph::directed();
+    let rings: Vec<Vec<String>> = (0..6)
+        .map(|r| (0..500).map(|i| format!("g{r}n{i:03}")).collect())
+        .collect();
+    for ring in &rings {
+        g.add_nodes(ring).unwrap();
+        for i in 0..ring.len() {
+            g.add_edge(&ring[i], &ring[(i + 1) % ring.len()], 1)
+                .unwrap();
+            g.add_edge(&ring[i], &ring[(i + 7) % ring.len()], 1)
+                .unwrap();
+        }
+    }
+    let base = g.commit("six rings");
+    let index = StrongComponents::build_with(&base, UpdatePolicy::Dynamic).unwrap();
+    index.check_invariants().unwrap();
+    g.add_edges([
+        (rings[0][10].as_str(), rings[1][20].as_str(), 1),
+        (rings[1][30].as_str(), rings[2][40].as_str(), 1),
+        (rings[2][50].as_str(), rings[0][60].as_str(), 1),
+        (rings[3][70].as_str(), rings[4][80].as_str(), 1),
+    ])
+    .unwrap();
+    let target = g.commit("three rings in a cycle");
+    let moved = index.at(&target).unwrap();
+    let s = moved.stats();
+    assert_eq!(s.mode, UpdateMode::Incremental, "{s:?}");
+    assert_eq!(s.merged_components, 2, "{s:?}");
+    assert!(s.scanned_edges < 50, "{s:?}");
+    assert_eq!(moved.component_size(&rings[2][0]).unwrap(), 1_500);
+    assert_eq!(moved.components(), strongly_connected_components(&target));
+    moved.check_invariants().unwrap();
+    assert!(moved.reaches(&rings[3][0], &rings[4][0]).unwrap());
+    assert!(!moved.reaches(&rings[4][0], &rings[0][0]).unwrap());
+}
+
+#[test]
+fn components_with_several_nodes_move_as_sources_and_sinks() {
+    // The build orders B < q < A < d < C < e: A = {a1, a2, a3} is entered from q, nothing
+    // leaves B = {b1, b2, b3}, and nothing enters C = {c1, c2, c3}.
+    let mut g = Graph::directed();
+    g.add_nodes([
+        "e", "c1", "c2", "c3", "d", "q", "a1", "a2", "a3", "b1", "b2", "b3",
+    ])
+    .unwrap();
+    for ring in [["a1", "a2", "a3"], ["b1", "b2", "b3"], ["c1", "c2", "c3"]] {
+        g.add_edges([
+            (ring[0], ring[1], 1),
+            (ring[1], ring[2], 1),
+            (ring[2], ring[0], 1),
+        ])
+        .unwrap();
+    }
+    g.add_edges([("q", "a1", 1), ("d", "e", 1)]).unwrap();
+    let base = g.commit("three rings");
+    let index = StrongComponents::build_with(&base, UpdatePolicy::Dynamic).unwrap();
+    g.add_edges([("a2", "b2", 1), ("c3", "d", 1)]).unwrap();
+    let target = g.commit("a sink and a source");
+    let moved = index.at(&target).unwrap();
+    let s = moved.stats();
+    assert_eq!(s.mode, UpdateMode::Incremental, "{s:?}");
+    assert_eq!(
+        (
+            s.searched_insertions,
+            s.relabelled_components,
+            s.merged_components
+        ),
+        (2, 4, 0),
+        "{s:?}"
+    );
+    assert_eq!(moved.components(), strongly_connected_components(&target));
+    moved.check_invariants().unwrap();
+    assert!(moved.reaches("q", "b3").unwrap());
+    assert!(moved.reaches("c1", "e").unwrap());
+    assert!(!moved.reaches("b1", "a1").unwrap());
+    assert!(!moved.reaches("d", "c2").unwrap());
+}
+
+#[test]
 fn core_numbers_keep_a_valid_k_order_across_updates() {
     let mut rng = 7171;
     let mut totals = (0, 0, 0, 0);

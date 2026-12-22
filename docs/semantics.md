@@ -458,14 +458,26 @@ fresh build's and are not exposed.
   (every node is strongly connected to itself), `component_size(u)`, `components()` (each sorted,
   ordered by smallest ID), `component_count`, `is_acyclic()` (every component is a single node and
   no node has a self-loop) and `reaches(u, v)` (an exact directed reachability test; every node
-  reaches itself). Arc insertions are incremental under both policies. Conservative: any removal
-  rebuilds with a reason. Dynamic: removing an arc between components changes nothing; removing
-  one inside a component triggers a bounded bidirectional search for a bypass, and the component is
-  recomputed locally if none exists. The index rebuilds with a reason when the ordered searches of
-  inserted arcs or the bypass searches of one update exceed their [work budget](#work-budgets),
-  when the recomputed components hold more than half of the target version's nodes (live nodes,
-  whatever IDs other branches or removed nodes left behind), or when a component's label interval
-  is exhausted.
+  reaches itself). Arc insertions are incremental under both policies. An arc against the
+  topological order out of a component that no arc enters (a source, such as a new node), or into
+  one that no arc leaves (a sink), moves that component next to the other end without a search;
+  otherwise ordered searches cross a multi-node component through its *boundary lists* (its
+  members with arcs to or from other components) instead of walking it. Conservative: any removal
+  rebuilds with a reason. Dynamic: removing an arc between components changes nothing. A
+  multi-node component built or recomputed by the index carries a *certificate*: an out-tree and
+  an in-tree of its arcs rooted at one member. Removing an arc inside it that is in neither tree
+  changes nothing; a removed tree arc is replaced by another arc of the component into (or out
+  of) the same node from a node closer to the root, a local repair (`stats["tree_repairs"]`).
+  Only when no such arc exists, and in components without a certificate (those merged by
+  insertions, or whose certificate needed this fallback before), a bounded bidirectional search
+  looks for a bypass, and the component is recomputed locally if none exists. The index rebuilds
+  with a reason when the ordered searches of inserted arcs or the repairs and bypass searches of
+  one update exceed their [work budget](#work-budgets), when the recomputed components hold more
+  than half of the target version's nodes (live nodes, whatever IDs other branches or removed
+  nodes left behind), or when a component's label interval is exhausted. Inserted arcs whose
+  label interval spans at least a quarter of the topological order are processed first, each with
+  a smaller budget, so that an update whose cycles run through much of the graph rebuilds after
+  little work.
 - **`Triangles`** (undirected graphs): `triangle_count`, `triangles(node)`, `node_triangles()`,
   `clustering(node)` = `2t / (d (d - 1))` with `d` the number of neighbors other than the node
   itself (`0.0` when `d < 2`), `average_clustering()` (mean over all nodes, `0.0` without nodes)
@@ -488,11 +500,13 @@ fresh build's and are not exposed.
   add up to `value`), `source`, `sink`. `source == sink` raises `InvalidValueError`; `at` to a
   version without the source or the sink raises `SourceMissingError` / `SinkMissingError`.
   Insertions and capacity increases are incremental under both policies (`stats["reused_cut"]` is
-  `True` when the previous cut was proved still minimal by a local search); conservative rebuilds
-  on any removal or capacity decrease, dynamic repairs them by cutting the flow back and rerouting
-  it. Repairs whose rerouting searches exceed their [work budget](#work-budgets) rebuild with a
-  reason; the Dinic phases that follow are not budgeted, and a warm start can need more of them
-  than a fresh solve on the same version.
+  `True` when the previous cut was proved still minimal by a local search), except that a flow of
+  value 0 leaves nothing to continue from: an update whose search reaches the sink, or exceeds its
+  [work budget](#work-budgets), solves from zero and reports a rebuild with a reason. Conservative
+  rebuilds on any removal or capacity decrease, dynamic repairs them by cutting the flow back and
+  rerouting it. Repairs whose rerouting searches exceed their [work budget](#work-budgets) rebuild
+  with a reason; the Dinic phases that follow are not budgeted, and a warm start can need more of
+  them than a fresh solve on the same version.
 - **`SpanningForest`** (`spanning_forest(snapshot, *, policy="conservative")`, undirected graphs;
   `GraphKindError` otherwise) holds the forest of `minimum_spanning_forest`, with the members and
   `at(target)` rules above. `edges()` is exactly `minimum_spanning_forest(snapshot)` (`(u, v,
@@ -547,10 +561,12 @@ first). One update rebuilds with a reason as soon as its work would exceed:
 | Index | Work | Budget |
 |---|---|---|
 | `Components` (dynamic) | entries examined by all reconnection searches | `max(1024, ⌊(bound + m) / 4⌋)` |
-| `StrongComponents` | entries examined by the ordered searches of inserted arcs; separately, by the bypass searches of removed arcs | `max(1024, ⌊(bound + m) / 4⌋)` each |
+| `StrongComponents` | entries examined by the ordered searches of inserted arcs (including the checks for a source or sink end); separately, by the certificate repairs and bypass searches of removed arcs | `max(1024, ⌊(bound + m) / 4⌋)` each |
+| `StrongComponents` (one inserted arc whose label interval spans at least a quarter of the labels in use) | entries examined by that arc's ordered searches | `max(1024, ⌊(bound + m) / 64⌋)`, within the budget above |
 | `Triangles` | entries scanned | `max(4096, 2 (bound + 2m))` |
 | `CoreNumbers` | entries scanned plus k-order positions reassigned | `max(4096, bound + 2m)` |
 | `MaxFlow` (dynamic repairs) | entries examined by the rerouting searches | `max(4096, 4 (bound + 2m))` |
+| `MaxFlow` (previous flow 0, insertions and increases only) | entries examined by the search from the new residual arcs leaving the old source side | `max(4096, ⌊s · m / (2n)⌋)`: an eighth of a level search over the old source side (`s` nodes; `n`: the target's node count) |
 | `SpanningForest` | entries read by the cut rule plus parent links read or rewritten by path searches and re-rootings | `max(4096, bound + 2m)` |
 | `Dominators` | entries examined (depth-based searches, searches for newly reachable nodes, subtree enumerations and local Lengauer–Tarjan runs) plus nodes written | `max(4096, ⌊(bound + 2m) / 4⌋)` |
 
@@ -617,10 +633,10 @@ abandoned incremental attempt as well as the rebuild's.
 | `changed_labels` | Distinct nodes whose label was written or invalidated (SSSP). |
 | `seed_checks` | Changed arcs examined as improvement seeds (SSSP). |
 | `heap_pushes`, `heap_pops` | Priority-queue operations; pops include stale entries (SSSP). |
-| `copied_blocks` | Persistent-trie nodes (labels, union-find entries, per-node counts, the k-order and its table of levels, flows, cut sets, forest links, dominator-tree entries) newly allocated by an incremental update: copies of shared nodes and new nodes, a grown root included; every other block is shared with the previous index. 0 for builds and rebuilds. For a densified SSSP update: the label-trie nodes of its result (working copies made before the switch to the dense array are dropped and not counted). |
+| `copied_blocks` | Persistent-trie nodes (labels, union-find entries, certificates and boundary lists, per-node counts, the k-order and its table of levels, flows, cut sets, forest links, dominator-tree entries) newly allocated by an incremental update: copies of shared nodes and new nodes, a grown root included; every other block is shared with the previous index. 0 for builds and rebuilds. For a densified SSSP update: the label-trie nodes of its result (working copies made before the switch to the dense array are dropped and not counted). |
 | `invalidated_labels`, `densified` | SSSP, dynamic policy: labels invalidated by removed or more expensive arcs. SSSP, both policies: whether the update reached `max(256, bound / 16)` label writes (repeated writes of a label included) and finished on a dense working array in the loop of a fresh build. It is still an incremental update (it starts from the previous labels and settles only the labels that improve or were invalidated), and results are identical either way. |
 | `added_nodes`, `removed_nodes`, `verified_removals`, `unions`, `find_steps` | Connectivity: singleton components added and removed, removed edges verified to keep their endpoints connected, successful unions, parent links followed. |
-| `ordered_insertions`, `searched_insertions`, `merged_components`, `relabelled_components`, `recomputed_components` | Strong components: inserted arcs that respected the topological order or needed searches, components absorbed by cycles, components whose topological label moved, components recomputed after removals (also `added_nodes`, `removed_nodes`, `verified_removals`, `find_steps`). |
+| `ordered_insertions`, `searched_insertions`, `merged_components`, `relabelled_components`, `recomputed_components` | Strong components: inserted arcs that respected the topological order, and those against it (reordered by searches, or by moving a source or sink end), components absorbed by cycles, components whose topological label moved, components recomputed after removals (also `added_nodes`, `removed_nodes`, `verified_removals` — removed arcs shown to keep their component strongly connected, by its certificate or a bypass search —, `tree_repairs` — removed certificate-tree arcs replaced by another arc, one per tree —, `find_steps`). |
 | `inserted_edges`, `removed_edges`, `changed_triangles`, `changed_nodes` | Triangles: edges processed, triangles created or destroyed, nodes whose count changed. |
 | `candidates`, `promoted`, `demoted`, `relabeled_nodes` | Core numbers: nodes that became candidates for a higher core number, core numbers raised and lowered by one, k-order positions reassigned. |
 | `phases`, `augmenting_paths`, `repaired_pairs`, `reused_cut` | Max flow: Dinic phases (including the one proving maximality), augmenting and rerouting paths, node pairs whose flow exceeded a reduced capacity, whether the previous cut was reused. |

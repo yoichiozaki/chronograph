@@ -370,6 +370,97 @@ fn strong_components_split_when_a_cycle_is_cut() {
     assert!(next.is_acyclic());
 }
 
+/// A certificate repair may only take a parent with a lower level: once b -> c is removed, c's
+/// other predecessor d is its own child in the out-tree, and {a, b} no longer reaches {c, d}.
+#[test]
+fn strong_component_certificates_need_a_lower_parent() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b", "c", "d", "x", "y", "z", "w"])
+        .unwrap();
+    g.add_edges([
+        ("a", "b", 1),
+        ("b", "a", 1),
+        ("b", "c", 1),
+        ("c", "a", 1),
+        ("c", "d", 1),
+        ("d", "c", 1),
+    ])
+    .unwrap();
+    let index = StrongComponents::build_with(&g.commit(""), UpdatePolicy::Dynamic).unwrap();
+    g.remove_edge("b", "c").unwrap();
+    let next = index.at(&g.commit("")).unwrap();
+    assert_eq!(next.mode(), UpdateMode::Incremental);
+    assert_eq!(next.component_count(), 6);
+    assert!(
+        next.strongly_connected("c", "d").unwrap() && next.strongly_connected("a", "b").unwrap()
+    );
+    assert!(!next.strongly_connected("a", "c").unwrap());
+}
+
+/// An inserted arc between two components must enter their boundary lists: the cycle closed in
+/// the next version runs through it.
+#[test]
+fn strong_component_boundary_lists_record_inserted_arcs() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a1", "a2", "a3", "b1", "b2", "b3"]).unwrap();
+    g.add_edges([
+        ("a1", "a2", 1),
+        ("a2", "a3", 1),
+        ("a3", "a1", 1),
+        ("b1", "b2", 1),
+        ("b2", "b3", 1),
+        ("b3", "b1", 1),
+    ])
+    .unwrap();
+    let index = StrongComponents::build(&g.commit("")).unwrap();
+    g.add_edge("a2", "b2", 1).unwrap();
+    let one_way = index.at(&g.commit("a to b")).unwrap();
+    g.add_edge("b3", "a3", 1).unwrap();
+    let both = one_way.at(&g.commit("b to a")).unwrap();
+    assert_eq!(both.mode(), UpdateMode::Incremental);
+    assert_eq!(both.component_count(), 1);
+    assert!(both.strongly_connected("a1", "b1").unwrap());
+}
+
+/// A back arc out of a component that no arc enters (a source) moves it below the arc's target,
+/// and one into a component that no arc leaves (a sink) moves it above the arc's origin, without
+/// a search; an arc whose ends have other neighbors may close a cycle and is searched.
+#[test]
+fn only_sources_and_sinks_move_without_a_search() {
+    // The build orders y < x < w, and nothing enters x.
+    let mut g = Graph::directed();
+    g.add_nodes(["x", "w", "y"]).unwrap();
+    g.add_edge("x", "w", 1).unwrap();
+    let index = StrongComponents::build(&g.commit("")).unwrap();
+    g.add_edge("x", "y", 1).unwrap();
+    let moved = index.at(&g.commit("source")).unwrap();
+    let s = moved.stats();
+    assert_eq!((s.searched_insertions, s.relabelled_components), (1, 2));
+    assert!(moved.reaches("x", "y").unwrap());
+    assert!(moved.reaches("x", "w").unwrap());
+    // The build orders p < y < q < x; something enters x, nothing leaves y.
+    let mut g = Graph::directed();
+    g.add_nodes(["q", "x", "y", "p"]).unwrap();
+    g.add_edges([("q", "x", 1), ("p", "y", 1)]).unwrap();
+    let index = StrongComponents::build(&g.commit("")).unwrap();
+    g.add_edge("x", "y", 1).unwrap();
+    let moved = index.at(&g.commit("sink")).unwrap();
+    let s = moved.stats();
+    assert_eq!((s.searched_insertions, s.relabelled_components), (1, 2));
+    assert!(moved.reaches("x", "y").unwrap());
+    assert!(moved.reaches("q", "y").unwrap());
+    assert!(moved.reaches("p", "y").unwrap());
+    // y -> p -> x: the arc x -> y closes a cycle.
+    let mut g = Graph::directed();
+    g.add_nodes(["y", "p", "x"]).unwrap();
+    g.add_edges([("y", "p", 1), ("p", "x", 1)]).unwrap();
+    let index = StrongComponents::build(&g.commit("")).unwrap();
+    g.add_edge("x", "y", 1).unwrap();
+    let cycle = index.at(&g.commit("cycle")).unwrap();
+    assert_eq!(cycle.mode(), UpdateMode::Incremental);
+    assert_eq!(cycle.component_count(), 1);
+}
+
 /// A triangle whose three edges arrive in one commit is counted once.
 #[test]
 fn triangle_formed_in_one_commit_counts_once() {
@@ -494,6 +585,20 @@ fn dominator_insertion_moves_nodes_two_levels_below_the_common_ancestor() {
     assert_eq!(next.mode(), UpdateMode::Incremental);
     assert_eq!(next.idom("y").unwrap().as_deref(), Some("r"));
     assert_eq!(next.idom("b").unwrap().as_deref(), Some("r"));
+}
+
+/// A flow of value 0 has nothing to continue from: once the source reaches the sink the update
+/// is a solve from zero and must say so.
+#[test]
+fn a_zero_flow_reaching_the_sink_reports_a_rebuild() {
+    let mut g = Graph::directed();
+    g.add_nodes(["s", "a", "b", "t"]).unwrap();
+    g.add_edges([("s", "a", 2), ("b", "t", 3)]).unwrap();
+    let index = MaxFlow::build(&g.commit("apart"), "s", "t").unwrap();
+    g.add_edge("a", "b", 1).unwrap();
+    let next = index.at(&g.commit("bridge")).unwrap();
+    assert_eq!((next.mode(), next.value()), (UpdateMode::Rebuild, 1));
+    assert!(next.stats().reason.is_some());
 }
 
 /// The content digest covers weights.

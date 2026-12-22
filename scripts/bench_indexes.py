@@ -79,6 +79,10 @@ def summarize(docs: list[dict]) -> list[dict]:
         reasons = Counter(r["reason"] for r in records if r["reason"])
         graph = graphs[(index, workload)]
         edits = [r["edits"] for r in records if "edits" in r]  # recorded since gen-v2
+        c_work = sum(r.get("c_scanned_edges", 0) for r in records)
+        b_work = sum(r.get("b_scanned_edges", 0) for r in records)
+        # Raw data of runs before b_scanned_edges was recorded has no work ratio.
+        complete_work = all("b_scanned_edges" in r and "c_scanned_edges" in r for r in records)
         rows.append(
             {
                 "index": index,
@@ -101,6 +105,10 @@ def summarize(docs: list[dict]) -> list[dict]:
                 "c_p50_us": quantile([r["c_ns"] / 1e3 for r in records], 0.5),
                 "c_p95_us": quantile([r["c_ns"] / 1e3 for r in records], 0.95),
                 "incremental_share": modes.get("incremental", 0) / max(len(records), 1),
+                "rebuilds": modes.get("rebuild", 0),
+                "c_scanned_edges": c_work,
+                "b_scanned_edges": b_work,
+                "work_ratio": c_work / b_work if complete_work and b_work else None,
                 "modes": dict(modes),
                 "reasons": dict(reasons.most_common(3)),
             }
@@ -230,17 +238,21 @@ def markdown(rows: list[dict], manifest: dict) -> str:
         "Speedup = sum of fresh-build times (B) / sum of incremental `at()` times (C) over the "
         "cohort's scenarios in one process; median (min-max) over repetitions. Times are "
         "per-scenario percentiles pooled over repetitions. Edges are the logical edges of the "
-        "generated graph (directed for scc, flow and dom, undirected for triangles, cores and msf).",
+        "generated graph (directed for scc, flow and dom, undirected for triangles, cores and msf). Work C/B "
+        "= adjacency entries C examined (an abandoned attempt included when it rebuilt) / entries "
+        "B examined, over all scenarios of the cohort: a deterministic count, unlike the times.",
         "",
-        "| index | workload | edges | cohort | speedup B/C | B p50 (us) | C p50 (us) | C p95 (us) | incremental |",
-        "|---|---|---:|---|---:|---:|---:|---:|---:|",
+        "| index | workload | edges | cohort | speedup B/C | B p50 (us) | C p50 (us) | C p95 (us) | incremental "
+        "| work C/B |",
+        "|---|---|---:|---|---:|---:|---:|---:|---:|---:|",
     ]
     for r in rows:
+        work = r.get("work_ratio")
         lines.append(
             f"| {r['index']} | {r['workload']} | {r['edges']:,} | {r['cohort']} | "
             f"{r['speedup_median']:.2f} ({r['speedup_min']:.2f}-{r['speedup_max']:.2f}) | "
             f"{r['b_p50_us']:.0f} | {r['c_p50_us']:.0f} | {r['c_p95_us']:.0f} | "
-            f"{r['incremental_share']:.0%} |"
+            f"{r['incremental_share']:.0%} | {'n/a' if work is None else f'{work:.4f}'} |"
         )
     reasons = [(r, reason, n) for r in rows for reason, n in r["reasons"].items()]
     if reasons:
