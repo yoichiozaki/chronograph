@@ -51,6 +51,14 @@ pub enum Error {
         /// Requested target version.
         to: String,
     },
+    /// The version is neither the snapshot, one of its ancestors, nor in the history of a version
+    /// merged into it (see [`crate::revert`]).
+    NotInHistory {
+        /// The requested version.
+        version: String,
+        /// The snapshot's version.
+        snapshot: String,
+    },
     /// The operation is only defined for undirected graphs.
     RequiresUndirected,
     /// The index source node does not exist in the target version.
@@ -261,6 +269,11 @@ impl fmt::Display for Error {
             Error::NotDescendant { from, to } => {
                 write!(f, "version {to} is not a descendant of version {from}")
             }
+            Error::NotInHistory { version, snapshot } => write!(
+                f,
+                "version {version} is neither an ancestor of version {snapshot} nor merged into \
+                 its history"
+            ),
             Error::RequiresUndirected => write!(
                 f,
                 "this operation is only defined for undirected graphs \

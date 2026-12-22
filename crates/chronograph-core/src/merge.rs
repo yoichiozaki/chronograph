@@ -538,7 +538,9 @@ impl Graph {
 /// fine, and one changed differently on both sides is a conflict, as is a combination that is
 /// not a valid graph: the call then fails with [`Error::MergeConflict`] listing every
 /// [`Conflict`]. `UnrelatedLineage` for snapshots of different lineages. Merging an ancestor of
-/// `ours` changes nothing; merging a descendant yields its content.
+/// `ours` changes nothing; merging a descendant yields its content. The merge commit records
+/// `theirs` as the version it merged, so that [`crate::revert`] can undo the commits it brought
+/// in; ancestry ignores that record.
 ///
 /// ```
 /// use chronograph_core::{Graph, merge};
@@ -559,6 +561,7 @@ pub fn merge(ours: &Snapshot, theirs: &Snapshot, message: &str) -> Result<Snapsh
     let changes = diff_since_common_ancestor(ours, theirs)?;
     let mut g = ours.branch();
     g.apply_diff(&changes)?;
+    g.merging = Some(theirs.inner.meta.clone());
     Ok(g.commit(message))
 }
 
@@ -573,5 +576,6 @@ pub fn merge_at(
     let changes = diff_since_common_ancestor(ours, theirs)?;
     let mut g = ours.branch();
     g.apply_diff(&changes)?;
+    g.merging = Some(theirs.inner.meta.clone());
     g.commit_at(message, timestamp)
 }

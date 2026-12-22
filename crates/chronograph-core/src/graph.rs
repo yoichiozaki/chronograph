@@ -462,6 +462,8 @@ pub struct Graph {
     /// Set while the multigraph layer edits the projected edges of a multigraph lineage, which
     /// the public edge methods refuse otherwise (see `multi`).
     pub(crate) unlocked: bool,
+    /// The version a merge brings in, recorded by the next commit (`VersionMeta::merged`).
+    pub(crate) merging: Option<Arc<VersionMeta>>,
 }
 
 impl fmt::Debug for Graph {
@@ -492,6 +494,7 @@ impl Graph {
             dirty: false,
             storage: StorageStats::default(),
             unlocked: false,
+            merging: None,
         }
     }
 
@@ -1681,6 +1684,7 @@ impl Graph {
             seq: self.lineage.next_seq(),
             depth,
             parent,
+            merged: self.merging.take(),
             message: message.into(),
             delta,
             timestamp,
@@ -1859,6 +1863,7 @@ impl Snapshot {
             dirty: false,
             storage: StorageStats::default(),
             unlocked: false,
+            merging: None,
         };
         let mut cur = &self.inner.meta;
         while !Arc::ptr_eq(cur, target) {
@@ -2532,6 +2537,7 @@ impl Snapshot {
             dirty: false,
             storage: StorageStats::default(),
             unlocked: false,
+            merging: None,
         }
     }
 

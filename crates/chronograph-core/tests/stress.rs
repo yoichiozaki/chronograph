@@ -5,7 +5,9 @@
 use std::process::Command;
 use std::thread;
 
-use chronograph_core::{Attrs, Error, Graph, GraphDiff, Value, bfs, dfs, diff, sssp};
+use chronograph_core::{
+    Attrs, Error, Graph, GraphDiff, Value, bfs, dfs, diff, merge, revert, sssp,
+};
 
 const CHILD: &str = "CHRONOGRAPH_STRESS_CHILD";
 const SMALL_STACK: usize = 256 * 1024;
@@ -99,6 +101,43 @@ fn child_deep_history_drop() {
 #[test]
 fn chain_traversals_in_subprocess() {
     run_child("child_chain_traversals_on_small_stack");
+}
+
+#[test]
+fn nested_merges_in_subprocess() {
+    run_child("child_nested_merges_on_small_stack");
+}
+
+#[test]
+#[ignore = "executed as a child process by nested_merges_in_subprocess"]
+fn child_nested_merges_on_small_stack() {
+    if std::env::var(CHILD).is_err() {
+        return;
+    }
+    let n = commits() / 4;
+    let worker = thread::Builder::new()
+        .stack_size(SMALL_STACK)
+        .spawn(move || {
+            let mut g = Graph::directed();
+            g.add_node("a").unwrap();
+            let base = g.commit("base");
+            let first = base.branch().commit("first");
+            let mut tip = first.clone();
+            for _ in 0..n {
+                // Each merge commit is owned only by the next merge's record of it.
+                tip = merge(&base.branch().commit(""), &tip, "").unwrap();
+            }
+            // Finding the first commit walks every merge record (iteratively).
+            let undone = revert(&tip, first.version_id(), "undo").unwrap();
+            assert_eq!(undone.parent_id(), Some(tip.version_id()));
+            drop((g, base, first, undone));
+            drop(tip); // the last owner of a chain of n merge records
+        })
+        .unwrap();
+    worker
+        .join()
+        .expect("nested merges searched and dropped without overflow");
+    println!("CHILD OK {n} nested merges");
 }
 
 #[test]
