@@ -559,22 +559,34 @@ convert in both directions
 `None` values are skipped); `to_networkx` always includes attributes, and `weight=None` leaves the
 weights out, for example when a float `weight` attribute travels as an attribute.
 
-## Queries: `query`
+## Queries: `query` and `execute`
 
 `cg.query(snapshot, text, params=None)` runs a read-only query in a subset of openCypher
-(`MATCH`, `WHERE`, `RETURN`, `ORDER BY`, `SKIP`, `LIMIT`, aggregation, variable-length patterns;
-see the [query language](query.md)) and returns a `QueryResult`:
+(`MATCH`, `OPTIONAL MATCH`, `WHERE`, `WITH`, `UNWIND`, `RETURN`, `UNION`, `ORDER BY`, `SKIP`,
+`LIMIT`, aggregation, `CASE`, list comprehensions, pattern predicates, variable-length patterns;
+see the [query language](query.md)) and returns a `QueryResult`.
+`cg.execute(graph, text, params=None)` runs a statement on a `Graph` workspace that may also
+change it (`CREATE`, `MERGE`, `SET`, `REMOVE`, `DELETE`, `FOREACH`), atomically and
+deterministically ([changing a workspace](query.md#changing-a-workspace)), and returns an
+`ExecuteResult`:
 
 ```python
 hubs = cg.query(base, "MATCH (a)-[e]->(b) WHERE weight(e) <= $max RETURN a, count(*) AS n ORDER BY n DESC, a", {"max": 4})
 assert hubs.columns == ("a", "n") and list(hubs)[0] == {"a": "Nagoya", "n": 1}
 assert cg.query(base, "MATCH (a)-->(b)-->(c) RETURN count(*)").value() == 3
+
+work = base.branch()
+done = cg.execute(work, "MATCH (o) WHERE id(o) = 'Osaka' CREATE (o)-[:ROAD {weight: 1}]->(k {name: 'Kyoto'}) RETURN id(k)")
+assert done.value() == "4" and done.counters.edges_created == 1 and work.weight("Osaka", "4") == 1
 ```
 
 | Member | Description |
 |---|---|
 | `query(snapshot, text, params=None)` | Run a query; `params` maps parameter names (`$name`) to values. |
 | `QueryResult.columns`, `.rows`, `iter(r)`, `len(r)`, `.column(name)`, `.value()` | Column names; tuples of values; `{column: value}` dicts; row count; one column; the single value. |
+| `execute(graph, text, params=None)` | Run a statement on the workspace `graph`; its changes become pending changes of `graph`, and an error leaves `graph` unchanged. |
+| `ExecuteResult` | A `QueryResult` (the rows of the statement's `RETURN`, if any) with `.counters`. |
+| `UpdateCounters.nodes_created`, `.nodes_deleted`, `.edges_created`, `.edges_deleted`, `.properties_set`, `.labels_added`, `.labels_removed` | What the statement changed (frozen dataclass; omitted fields default to 0). |
 
 ## Repositories: durable, shared histories
 

@@ -24,6 +24,8 @@ const v2 = cg.commit(v1.snapshot, [{ op: "set_weight", u: "Tokyo", v: "Osaka", w
 cg.diff(v1.snapshot, v2.snapshot).weight_changes; // [["Tokyo", "Osaka", 3, 2]]
 cg.run(v2.snapshot, "shortest_path_length", { source: "Tokyo", target: "Osaka" }); // 2
 cg.query(v2.snapshot, "MATCH (a)-[r]->(b) RETURN id(a), weight(r)").rows; // [["Tokyo", 2]]
+const v3 = cg.execute(v2.snapshot, "MATCH (o) WHERE id(o) = 'Osaka' CREATE (o)-[:FERRY {weight: 4}]->(k {name: 'Kobe'}) RETURN id(k)");
+v3.rows; // [["2"]]; v3.snapshot is the new version, v3.counters what changed
 ```
 
 ## Building and loading
@@ -42,8 +44,9 @@ or a compiled `WebAssembly.Module` and returns a `Chronograph` object whose `cal
 one request (`fields` must not contain `op`). Shorthands: `version()`, `create({...})` (the options
 are sent as they are, so a misspelled one is a `RequestError` like in `call`), `commit(parent,
 edits, message, timestamp)`, `merge(ours, theirs, message, timestamp)`, `diff(old, new)`,
-`content(snapshot)`, `history(snapshot)`, `query(snapshot, text, params)`, `run(snapshot,
-algorithm, args)` and `release(snapshots, indexes)`. In Node.js:
+`content(snapshot)`, `history(snapshot)`, `query(snapshot, text, params)`, `execute(parent, text,
+params, message, timestamp)`, `run(snapshot, algorithm, args)` and `release(snapshots, indexes)`.
+In Node.js:
 `load(await readFile("chronograph_wasm.wasm"))`.
 
 The raw ABI, for hosts without the wrapper: the module exports `memory` and three functions.
@@ -120,7 +123,8 @@ snapshot costs one pass over all its nodes, edges and attributes (then it is cac
 operation that returns a snapshot also takes `"digest": false`, which skips it (`digest` is
 `null`; `info` computes it when needed), for example
 `cg.call("commit", { parent, edits, digest: false })` before moving an index along a large
-graph. A commit without edits reports its parent's digest, as the content is the same.
+graph. A commit without edits (or an `execute` that changes nothing) reports its parent's
+digest, as the content is the same.
 
 | `op` | Fields | Result |
 |---|---|---|
@@ -144,6 +148,7 @@ graph. A commit without edits reports its parent's digest, as the content is the
 | `common_ancestor` | `a`, `b` | version ID |
 | `is_ancestor` | `a`, `b` | whether `a` is an ancestor of (or equal to) `b` |
 | `query` | `snapshot`, `query`, `params` ({}) | `{columns, rows}` ([query language](query.md)) |
+| `execute` | `parent`, `query`, `params` ({}), `edits` ([]), `message` (""), `timestamp` | child snapshot of `parent` with the `edits` and then the statement applied ([changing a workspace](query.md#changing-a-workspace)): the summary plus `columns`, `rows` and `counters` (`{nodes_created, nodes_deleted, edges_created, edges_deleted, properties_set, labels_added, labels_removed}`); nothing is registered when it fails |
 | `run` | `snapshot`, `algorithm`, `args` ({}) | the algorithm's result; operators return a snapshot |
 | `generate` | `generator`, `args` ({}) | snapshot of a generated graph |
 | `to_bytes` | `snapshot` | `{data}`: the [snapshot format](format.md), base64 |
@@ -156,8 +161,8 @@ graph. A commit without edits reports its parent's digest, as the content is the
 
 Version IDs are strings (`"3:7"`), valid within the module instance.
 
-**Edits** (the `edits` list of `create` and `commit`) apply in order to a fresh workspace and then
-commit; if one fails, the error names its `index` and nothing is committed:
+**Edits** (the `edits` list of `create`, `commit` and `execute`) apply in order to a fresh
+workspace and then commit; if one fails, the error names its `index` and nothing is committed:
 
 | `op` | Fields |
 |---|---|

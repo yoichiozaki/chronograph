@@ -10,6 +10,36 @@ Versioned knowledge graphs, live queries and exact optimization
 
 ### Added
 
+- **Statements that change a workspace, and the full read pipeline of the query language**
+  ([query language](docs/query.md#changing-a-workspace); [decision 66](docs/decisions.md)).
+  `cg.execute(graph, text, params=None)` runs `CREATE`, `MERGE` (with `ON CREATE SET` and
+  `ON MATCH SET`), `SET` (properties, `=` and `+=` maps, labels), `REMOVE`, `DELETE`,
+  `DETACH DELETE` and `FOREACH` on a `Graph` workspace with the revised semantics of Green et al.
+  (PVLDB 2019): `SET` is atomic and conflicting values are errors, `MERGE` works row by row in
+  the deterministic row order, deleting a node that keeps relationships needs `DETACH`. A
+  statement is atomic (an error leaves the workspace unchanged) and deterministic (generated
+  node IDs, row order, changes). Labels are the `label` / `labels` attributes, types the `type`
+  attribute, and the `weight` property sets the `u64` edge weight; a multigraph gets keyed
+  parallel edges. Returns an `ExecuteResult`, a `QueryResult` with `UpdateCounters`. Rust:
+  `execute`, `ExecuteResult`, `UpdateCounters`; WebAssembly: the `execute` operation (a child
+  snapshot with the statement applied, its rows and counters) and `execute(...)` in the
+  JavaScript wrapper.
+- `cg.query` (and `execute`) read with `WITH` (projection, aggregation, `WHERE`, `ORDER BY`,
+  `SKIP`, `LIMIT`), `UNWIND`, `OPTIONAL MATCH`, `UNION` and `UNION ALL`, `CASE`, list
+  comprehensions, slices, the quantifiers `all` / `any` / `none` / `single`, label tests
+  `n:Label`, pattern predicates and `EXISTS { MATCH ... }` subqueries. `query` stays read-only:
+  the writing clauses are a `QuerySyntaxError` that points to `execute`.
+- Conformance evidence: a vendored subset of the openCypher TCK (Apache-2.0, `tests/tck`, run by
+  `cargo test -p chronograph-core --test tck`) passes 540 of its 637 scenarios and lists the 97
+  others with reasons; a reference interpreter on map models checks random statements.
+
+### Changed
+
+- The query engine is a planner and a pipeline of operators over a graph view (see the module
+  documentation of `chronograph_core::query`). Read semantics are unchanged; the measured
+  queries that read the graph took 0.50–1.04 times as long as before, and the fixed cost per
+  query grew by about 0.5 µs ([performance](docs/performance.md#query-engine-05)).
+
 ## 0.4.0 — unreleased
 
 The former non-goals, implemented where feasible ([decision 42](docs/decisions.md)); the README

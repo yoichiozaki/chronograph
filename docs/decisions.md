@@ -549,3 +549,55 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     leaves, 0.50–0.58× with 8 entries). Leaves of 8 entries stay: halving the memory of every
     retained version is the point of this layout, and the slower updates remain 17–71× faster than
     fresh builds.
+66. **Cypher updates with the revised semantics, on one pipeline over a graph view** (issue
+    #261). `execute` runs statements with `CREATE`, `MERGE`, `SET`, `REMOVE`, `DELETE` and
+    `FOREACH` on a `Graph` workspace, and both `query` and `execute` read with `WITH`, `UNWIND`,
+    `OPTIONAL MATCH`, `UNION`, `CASE`, list comprehensions, quantifiers and pattern predicates
+    ([query language](query.md#changing-a-workspace)). The semantics are the revised ones of
+    Green, Guagliardo, Libkin, Lindaaker, Marsault, Plantikow, Schuster, Selmer and Voigt
+    (*Updating Graph Databases with Cypher*, PVLDB 12(12), 2019), the changes Neo4j decided on
+    after that study: clauses apply one after the other to all rows, and reads after writes need
+    no `WITH`; `SET` is atomic (every item is evaluated for every row on the input graph, then
+    all changes apply, so `SET a.x = b.x, b.x = a.x` swaps) and two different values for one
+    property are an error; `DELETE` is atomic, deleting a node that keeps a relationship without
+    `DETACH` is an error, and references to deleted elements become `null`. `MERGE` is the
+    variant the issue calls atomic per row: rows are processed in their deterministic order, each
+    matches against the graph as the earlier rows left it and creates its whole pattern where
+    nothing matches, and its `ON MATCH SET` / `ON CREATE SET` are atomic. It is the openCypher 9
+    semantics that the TCK tests (62 of its 75 `MERGE` scenarios pass; the other 13 need named
+    paths, `split()`, two relationships between one pair, or `keys()` without labels and types),
+    and it is deterministic here because the row order is. Rejected: the paper's atomic `MERGE` (`MERGE ALL`, matching every
+    row against the input graph only), which creates a node per duplicate row where users and the
+    TCK expect one, and its collapse variants (`MERGE SAME`), whose minimization is not part of
+    openCypher 9; both could be added later as explicit clauses. The property-graph model maps
+    as for reading: labels are the `label` / `labels` attributes (added labels go to `labels`),
+    a relationship's type is its `type` attribute, and the `weight` property of a relationship
+    is its `u64` weight (default 1, never an attribute, not removable); a created node's ID is
+    the next decimal number from the workspace's node count that no node uses, so IDs are
+    deterministic and never reused within a statement. A simple graph refuses a second edge
+    (`EdgeExists`); a multigraph gets a parallel edge with the key `add_parallel_edge` picks,
+    and relationship updates that would have to choose among parallel edges (`SET`, `REMOVE`,
+    `MERGE` of relationships) raise `RequiresSimpleGraph`. Atomicity: a statement runs on a
+    working copy that shares the workspace's persistent state (no copy) and keeps only its
+    created, deleted and changed elements beside a dense view of that state; the net changes
+    are applied in one `Graph::transaction` after the whole statement succeeded, so an error
+    leaves the workspace, its pending changes and its interned IDs untouched. Rejected: applying
+    each clause to the workspace and undoing on error (undo logs for every edit kind, and IDs
+    interned by a failed statement would leak), and cloning the workspace (a full copy per
+    statement). The engine became a planner and a pipeline of operators over a `GraphView`
+    trait, implemented by a snapshot's dense adjacency and by the working copy, with the pattern
+    matcher separate from projection and aggregation and able to start from bound nodes, which
+    #266 (standing queries) builds on. Read semantics did not change (the existing tests pass
+    unchanged). Conformance: the vendored openCypher TCK subset passes 540 of 637 scenarios; the
+    97 others are listed with their reasons (temporal values, named paths, `rand()`, parallel
+    relationships in a simple graph, labels as attributes, two grouping rules, `split()`). An
+    independent reference interpreter on map models checks random statements, failures
+    included. Measured against the engine before ([performance](performance.md#query-engine-05)):
+    every measured query that reads the graph took 0.50–1.04 times as long (a first version was
+    up to 15% slower until the evaluator's hot path was kept small), and the fixed cost per query
+    grew by about 0.5 µs.
+    Costs: a statement that reads the graph builds the workspace's dense adjacency (one pass),
+    and without indexes `MERGE` scans the graph for every row. Extensions beyond openCypher, all
+    documented: `WHERE` after a `WITH` that neither aggregates nor uses `DISTINCT` may read the
+    variables before the projection, like `ORDER BY`; the grouping rules of `RETURN` apply to
+    `WITH`.
