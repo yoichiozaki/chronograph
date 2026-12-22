@@ -738,8 +738,8 @@ MUTATIONS = [
     Mutation(
         "generalized triples with literal subjects are reported as RDF triples",
         ONTOLOGY_REASONER,
-        "!s.starts_with('\"') && !s.starts_with(\"<<(\") && is_iri(p)",
-        "!s.starts_with(\"<<(\") && is_iri(p)",
+        '!s.starts_with(\'"\') && !s.starts_with("<<(") && is_iri(p)',
+        '!s.starts_with("<<(") && is_iri(p)',
         "ontology::tests::datatype_rules_and_axiomatic_triples_are_excluded",
         target="lib",
     ),
@@ -747,7 +747,10 @@ MUTATIONS = [
         "a reasoner moved to another version keeps the entailments of its source",
         ONTOLOGY_REASONER,
         "            index: self.index.at(target)?,",
-        "            index: {\n                self.index.at(target)?;\n                self.index.clone()\n            },",
+        "            index: {\n"
+        "                self.index.at(target)?;\n"
+        "                self.index.clone()\n"
+        "            },",
         "ontology::tests::incremental_reasoning_equals_fresh_reasoning_on_random_histories",
         target="lib",
     ),

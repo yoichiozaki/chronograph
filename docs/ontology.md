@@ -233,8 +233,8 @@ of the profile. Inside the closure, triples may be generalized (a literal as sub
 RL/RDF allows); `triples()` reports only RDF triples (IRI predicates, subjects that are IRIs or
 blank nodes). Rules over lists read well-formed lists only (`rdf:first`/`rdf:rest` chains that
 end at `rdf:nil`). The datatype rules of OWL 2 RL are excluded, so literals are compared by their
-node IDs: cardinality restrictions are recognized when written `"0"` or `"1"` with
-`xsd:nonNegativeInteger`, the canonical form the [mapping](rdf.md#the-mapping) gives them.
+node IDs: a cardinality restriction is recognized when its value is the literal `"0"` or `"1"`
+typed `xsd:nonNegativeInteger`, as OWL tools write it (not `"00"`, nor an `xsd:integer`).
 
 **Classes.** `is_subclass(a, b)` decides `a ⊑ b` for a named class `a` with a fresh instance:
 the reasoner applies the instance rules that type an individual to one fresh instance of every
@@ -486,8 +486,8 @@ subsumptions, as in the Alignment API; `c.triple("owl")` is the axiom it states
 
 - **Names.** Labels (`rdfs:label`, `skos:prefLabel`), synonyms (`skos:altLabel`,
   `oboInOwl:hasExactSynonym`, `oboInOwl:hasRelatedSynonym`, `oboInOwl:hasSynonym`) or, for an
-  entity without a label, the local name of its IRI. Names are normalized: camel case and letter–digit
-  boundaries split, lower case, everything that is not a letter or a digit a space.
+  entity without a label, the local name of its IRI. Names are normalized: camel case and
+  letter–digit boundaries split, lower case, everything that is not a letter or a digit a space.
 - **Lexical matchers.** Equal names score 1 (two labels) or 0.9 (a label and a synonym, or two
   synonyms); matcher `"label"` or `"synonym"`. Other pairs of names score the mean of a soft
   token similarity (a symmetric Monge–Elkan measure whose tokens, weighted `1/√df` by their
