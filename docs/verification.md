@@ -140,7 +140,7 @@ node tests/wasm/smoke.mjs   # or: node tests/wasm/smoke.mjs path/to/chronograph_
 | GPU kernels | `crates/chronograph-gpu/tests/gpu.rs` | breadth-first levels, shortest paths and components equal to the CPU functions, PageRank within 1e-5 (L1) of the CPU, on random directed and undirected graphs with isolated nodes, self-loops, zero weights and several components (1 to 20,000 nodes), at the default grid width and on two-dimensional grids; unknown nodes, invalid arguments, the 32-bit distance bound and empty graphs; run on the local GPU (Vulkan and DirectX 12) and on Mesa lavapipe in CI |
 | Threads | `tests/threads.rs` | concurrent branches and queries, `Send + Sync` |
 | Properties | `tests/properties.rs` | proptest version trees vs model oracles (see below); quick subset in every run, 1,000 + 1,000 histories in `full` |
-| Controls | `tests/controls.rs`, `tests/remote.rs`, `crates/chronograph-wasm/src/tests.rs` + `scripts/mutation_controls.py` | 42 deliberate mutants, each caught by a named test |
+| Controls | `tests/controls.rs`, `tests/remote.rs`, `crates/chronograph-wasm/src/tests.rs` + `scripts/mutation_controls.py` | 44 deliberate mutants, each caught by a named test |
 | Stress | `tests/stress.rs` | 1,000,000-commit drop and 100,000-vertex chain traversals on 256 KiB stacks in child processes |
 | External algorithm | `crates/chronograph-ext-example/tests` | public extension API on branches and deletions against fresh builds and an independent count; retained empty, reweight-only, one-edge and node-removal siblings of a 20,000-node base share or copy only the degree histogram; failing user algorithm |
 | Algorithm library | `tests/python/test_alg_*.py`, `crates/chronograph-core/src/algorithms/hashing.rs` (BLAKE2b vectors) | more than 300 static algorithms against NetworkX's pure-Python implementations (exact equality where NetworkX is deterministic: WL hashes, planar embeddings, Kuratowski subgraphs, Kernighan–Lin, label propagation, triadic census, PageRank, generators), brute force (orderings, colorings, subsets, permutations, Hamiltonian paths, treewidth, feedback arc sets, Tutte evaluations), exact rational elimination (resistance distances), an independent Jacobi eigen-solver and Taylor-series exponentials (spectra, communicability), the push algorithm's error bound and closed forms |
@@ -243,6 +243,8 @@ tests pass there, then applies each mutant and requires its named test to fail:
 | replication trusts the history a remote lists | `a_dishonest_history_listing_is_detected` (remote) |
 | a certificate repair takes any predecessor as the new parent (no level check) | `strong_component_certificates_need_a_lower_parent` |
 | an inserted arc between components is left out of their boundary lists | `strong_component_boundary_lists_record_inserted_arcs` |
+| a back arc moves its origin's component without checking that no arc enters it | `only_sources_and_sinks_move_without_a_search` |
+| a back arc moves its target's component without checking that no arc leaves it | `only_sources_and_sinks_move_without_a_search` |
 | a zero flow continued as an incremental update once the sink is reachable | `a_zero_flow_reaching_the_sink_reports_a_rebuild` |
 
 It also runs the quick property campaign against one mutant and checks that the campaign fails and

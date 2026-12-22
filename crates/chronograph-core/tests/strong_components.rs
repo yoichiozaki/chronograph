@@ -221,9 +221,10 @@ fn searches_count_only_the_entries_they_examine() {
     let s = moved.stats();
     assert_eq!((s.mode, s.verified_removals), (UpdateMode::Incremental, 1));
     assert_eq!(s.scanned_edges, 3, "{s:?}");
-    // Closing a 3,000-node chain: the arc spans the whole topological order, so its ordered
-    // search may examine at most max(1024, (bound + m) / 64) = 1,024 entries; it walks the chain
-    // until they are spent, and the list it could not reserve is not counted.
+    // Closing a 3,000-node chain: neither end is a source or a sink (one entry each shows it),
+    // and the arc spans the whole topological order, so its ordered search may examine at most
+    // max(1024, (bound + m) / 64) = 1,024 entries; it walks the chain until they are spent, and
+    // the list it could not reserve is not counted.
     let names: Vec<String> = (0..3_000).map(|i| format!("c{i:04}")).collect();
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
     let mut g = chain(&refs, 0);
@@ -235,7 +236,7 @@ fn searches_count_only_the_entries_they_examine() {
     assert_eq!(moved.mode(), UpdateMode::Rebuild);
     assert_eq!(
         moved.stats().scanned_edges,
-        1_024 + fresh.stats().scanned_edges,
+        2 + 1_024 + fresh.stats().scanned_edges,
         "{:?}",
         moved.stats()
     );
@@ -308,6 +309,45 @@ fn cycles_through_most_of_the_graph_rebuild_with_a_reason() {
     let v4 = v3.at(&w.commit("short cycle")).unwrap();
     assert_eq!(v4.mode(), UpdateMode::Incremental, "{:?}", v4.stats());
     assert_eq!(v4.component_size(refs[15]).unwrap(), 11);
+}
+
+#[test]
+fn arcs_out_of_sources_and_into_sinks_need_no_search() {
+    // A 30,000-node chain c00000 -> ... -> c29999 with a leaf hanging off its head. A new node z
+    // with an arc into the chain, and an arc from the chain into the leaf, both run against the
+    // topological order across a third of it, where searches would walk 10,000 nodes each. z
+    // has no predecessor and the leaf no successor, so no cycle can close through either arc:
+    // z moves into the lower half of c20000's label interval and the leaf into the upper half
+    // of c10000's. The only entry read is c09999 -> c10000, which shows that c10000 is no source.
+    let names: Vec<String> = (0..30_000).map(|i| format!("c{i:05}")).collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut g = chain(&refs, 0);
+    g.add_node("leaf").unwrap();
+    g.add_edge(refs[0], "leaf", 1).unwrap();
+    let base = g.commit("chain and leaf");
+    let index = StrongComponents::build_with(&base, UpdatePolicy::Dynamic).unwrap();
+    let mut w = base.branch();
+    w.add_node("z").unwrap();
+    w.add_edges([("z", refs[20_000], 1), (refs[10_000], "leaf", 1)])
+        .unwrap();
+    let target = w.commit("source and sink");
+    let moved = index.at(&target).unwrap();
+    let s = moved.stats();
+    assert_eq!(s.mode, UpdateMode::Incremental, "{s:?}");
+    assert_eq!(
+        (
+            s.searched_insertions,
+            s.relabelled_components,
+            s.scanned_edges
+        ),
+        (2, 4, 1),
+        "{s:?}"
+    );
+    assert_eq!(moved.components(), strongly_connected_components(&target));
+    assert!(moved.reaches("z", refs[29_999]).unwrap());
+    assert!(!moved.reaches(refs[20_000], "z").unwrap());
+    assert!(moved.reaches(refs[3], "leaf").unwrap());
+    assert!(!moved.reaches("leaf", refs[0]).unwrap());
 }
 
 #[test]

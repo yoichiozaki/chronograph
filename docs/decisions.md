@@ -398,7 +398,12 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     through most of the graph must rewrite most union-find entries, which no incremental method
     makes cheaper than a rebuild; arcs across a quarter of the topological order are therefore
     processed first with a budget of a sixty-fourth of the graph, so such an update rebuilds
-    after little work.
+    after little work. An arc against the order out of a source component (no arc from another
+    component, such as a new node) or into a sink cannot close a cycle; that end moves into the
+    adjacent half of the other end's label interval without a search (every other arc out of
+    the source already leads above it, every other arc into the sink comes from below), after a
+    check that usually reads one entry. This also keeps the small budget from rebuilding the
+    common case of a new node linked into a large reachable region.
     A zero flow has nothing to continue from: its search gets an eighth of a level search over
     the old source side, and once the sink is reachable the update solves from zero and says so
     (a rebuild with a reason) instead of reporting an incremental update. Tradeoffs: a 24-byte

@@ -344,7 +344,19 @@ complete, or the tree arc into a component's first member), which gives the boun
 **Insertions** follow the ordered searches of Pearce and Kelly (JEA 2007) and Haeupler et al.
 (TALG 2012). For a new arc `x → y` between components `X` and `Y` with `label(X) < label(Y)` the
 order stays valid: `O(log n)` finds, plus `x` and `y` entering the boundary lists of `X` and `Y`.
-Otherwise the index collects `F`, the
+Otherwise, if no arc enters `X` from another component (`X` is a *source*), no path reaches `X`
+and the arc closes no cycle. Every other arc out of `X` already leads above `label(X)`, so `Y`,
+below `X`, is its lowest successor, and `X` moves into the lower half of `Y`'s interval.
+Symmetrically, if no arc leaves `Y` for another component (a *sink*), `X` is its highest
+predecessor and `Y` moves into the upper half of `X`'s interval. Both halves stay inside the
+interval they split, and every other component keeps its own, so every arc stays ordered. Arcs
+inserted by the same update and not processed yet are ignored here (and ordered when their turn
+comes). The check reads the arcs of `X`'s (or `Y`'s) listed members, or of the single node, until
+it meets another component: usually one entry, at most the arcs a search would read first. A new
+node, for example, gets the highest label and moves below the target of its first arc instead of
+searching from it.
+When neither end qualifies, a needed list is missing or the interval to split holds one label,
+the index collects `F`, the
 components reachable from `y` through labels at most `label(X)`, and `B`, the components reaching
 `x` through labels at least `label(Y)`. Every component on a path `Y ⇝ X` lies in that label range,
 so the arc closes a cycle exactly when `X ∈ F`, and the components that merge are `F ∩ B`. The

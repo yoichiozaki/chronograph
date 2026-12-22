@@ -331,6 +331,45 @@ fn strong_component_boundary_lists_record_inserted_arcs() {
     assert!(both.strongly_connected("a1", "b1").unwrap());
 }
 
+/// A back arc out of a component that no arc enters (a source) moves it below the arc's target,
+/// and one into a component that no arc leaves (a sink) moves it above the arc's origin, without
+/// a search; an arc whose ends have other neighbors may close a cycle and is searched.
+#[test]
+fn only_sources_and_sinks_move_without_a_search() {
+    // The build orders y < x < w, and nothing enters x.
+    let mut g = Graph::directed();
+    g.add_nodes(["x", "w", "y"]).unwrap();
+    g.add_edge("x", "w", 1).unwrap();
+    let index = StrongComponents::build(&g.commit("")).unwrap();
+    g.add_edge("x", "y", 1).unwrap();
+    let moved = index.at(&g.commit("source")).unwrap();
+    let s = moved.stats();
+    assert_eq!((s.searched_insertions, s.relabelled_components), (1, 2));
+    assert!(moved.reaches("x", "y").unwrap());
+    assert!(moved.reaches("x", "w").unwrap());
+    // The build orders p < y < q < x; something enters x, nothing leaves y.
+    let mut g = Graph::directed();
+    g.add_nodes(["q", "x", "y", "p"]).unwrap();
+    g.add_edges([("q", "x", 1), ("p", "y", 1)]).unwrap();
+    let index = StrongComponents::build(&g.commit("")).unwrap();
+    g.add_edge("x", "y", 1).unwrap();
+    let moved = index.at(&g.commit("sink")).unwrap();
+    let s = moved.stats();
+    assert_eq!((s.searched_insertions, s.relabelled_components), (1, 2));
+    assert!(moved.reaches("x", "y").unwrap());
+    assert!(moved.reaches("q", "y").unwrap());
+    assert!(moved.reaches("p", "y").unwrap());
+    // y -> p -> x: the arc x -> y closes a cycle.
+    let mut g = Graph::directed();
+    g.add_nodes(["y", "p", "x"]).unwrap();
+    g.add_edges([("y", "p", 1), ("p", "x", 1)]).unwrap();
+    let index = StrongComponents::build(&g.commit("")).unwrap();
+    g.add_edge("x", "y", 1).unwrap();
+    let cycle = index.at(&g.commit("cycle")).unwrap();
+    assert_eq!(cycle.mode(), UpdateMode::Incremental);
+    assert_eq!(cycle.component_count(), 1);
+}
+
 /// A triangle whose three edges arrive in one commit is counted once.
 #[test]
 fn triangle_formed_in_one_commit_counts_once() {

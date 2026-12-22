@@ -1856,6 +1856,48 @@ fn boundary_lists_carry_searches_across_large_components() {
 }
 
 #[test]
+fn components_with_several_nodes_move_as_sources_and_sinks() {
+    // The build orders B < q < A < d < C < e: A = {a1, a2, a3} is entered from q, nothing
+    // leaves B = {b1, b2, b3}, and nothing enters C = {c1, c2, c3}.
+    let mut g = Graph::directed();
+    g.add_nodes([
+        "e", "c1", "c2", "c3", "d", "q", "a1", "a2", "a3", "b1", "b2", "b3",
+    ])
+    .unwrap();
+    for ring in [["a1", "a2", "a3"], ["b1", "b2", "b3"], ["c1", "c2", "c3"]] {
+        g.add_edges([
+            (ring[0], ring[1], 1),
+            (ring[1], ring[2], 1),
+            (ring[2], ring[0], 1),
+        ])
+        .unwrap();
+    }
+    g.add_edges([("q", "a1", 1), ("d", "e", 1)]).unwrap();
+    let base = g.commit("three rings");
+    let index = StrongComponents::build_with(&base, UpdatePolicy::Dynamic).unwrap();
+    g.add_edges([("a2", "b2", 1), ("c3", "d", 1)]).unwrap();
+    let target = g.commit("a sink and a source");
+    let moved = index.at(&target).unwrap();
+    let s = moved.stats();
+    assert_eq!(s.mode, UpdateMode::Incremental, "{s:?}");
+    assert_eq!(
+        (
+            s.searched_insertions,
+            s.relabelled_components,
+            s.merged_components
+        ),
+        (2, 4, 0),
+        "{s:?}"
+    );
+    assert_eq!(moved.components(), strongly_connected_components(&target));
+    moved.check_invariants().unwrap();
+    assert!(moved.reaches("q", "b3").unwrap());
+    assert!(moved.reaches("c1", "e").unwrap());
+    assert!(!moved.reaches("b1", "a1").unwrap());
+    assert!(!moved.reaches("d", "c2").unwrap());
+}
+
+#[test]
 fn core_numbers_keep_a_valid_k_order_across_updates() {
     let mut rng = 7171;
     let mut totals = (0, 0, 0, 0);

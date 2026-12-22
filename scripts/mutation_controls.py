@@ -379,6 +379,20 @@ MUTATIONS = [
         "strong_component_boundary_lists_record_inserted_arcs",
     ),
     Mutation(
+        "a back arc moves its origin's component without checking that no arc enters it",
+        STRONG,
+        "        if ey.span >= 2 && self.has_outside(rx, false) == Some(false) {",
+        "        if ey.span >= 2 && self.has_outside(rx, false).is_some() {",
+        "only_sources_and_sinks_move_without_a_search",
+    ),
+    Mutation(
+        "a back arc moves its target's component without checking that no arc leaves it",
+        STRONG,
+        "        if ex.span >= 2 && self.has_outside(ry, true) == Some(false) {",
+        "        if ex.span >= 2 && self.has_outside(ry, true).is_some() {",
+        "only_sources_and_sinks_move_without_a_search",
+    ),
+    Mutation(
         "a zero flow continued as an incremental update once the sink is reachable",
         FLOW,
         "                Reuse::Sink if zero => {",

@@ -1394,7 +1394,9 @@ cells were addressed afterwards ([decision 60](decisions.md)):
   has to rewrite most union-find entries, which no incremental method makes cheaper than a
   rebuild; arcs across a quarter of the topological order are now processed first with a budget
   of a sixty-fourth of the graph, so such an update rebuilds after little work instead of after a
-  quarter of the graph.
+  quarter of the graph. An arc against the order out of a component that no arc enters (a new
+  node, for example) or into one that no arc leaves moves that end next to the other one without
+  a search, so the smaller budget does not turn such arcs into rebuilds.
 - **Maximum flow.** On `components` the flow is 0, so nothing can be reused once the source
   reaches the sink. The search from the new arcs now gets an eighth of a level search over the old
   source side, and the update then solves from zero and reports a rebuild with that reason

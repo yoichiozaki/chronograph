@@ -30,6 +30,12 @@
 //!
 //! * `label(X) < label(Y)`: the order stays valid and no component changes (a path `Y ⇝ X`
 //!   would contradict the order). `O(log n)`, plus the boundary lists of `X` and `Y`.
+//! * otherwise, if `X` has no arc from another component (a source) or `Y` none to another
+//!   component (a sink), no cycle can close through the arc. Every other arc out of `X` already
+//!   leads above `X`, and every other arc into `Y` comes from below `Y`, so `X` moves into the
+//!   lower half of `Y`'s label interval, or `Y` into the upper half of `X`'s, which keeps every
+//!   arc ordered. The check reads adjacency until it meets another component: at most the
+//!   arcs of the node, or of the listed members of a multi-node component.
 //! * otherwise the index searches forward from `y` through components with labels at most
 //!   `label(X)` (set `F`) and backward from `x` through components with labels at least
 //!   `label(Y)` (set `B`). Every component on a path `Y ⇝ X` lies in that label range, so
@@ -263,7 +269,9 @@ pub struct StrongStats {
     pub removed_nodes: u64,
     /// Inserted arcs that already respected the topological order (no search needed).
     pub ordered_insertions: u64,
-    /// Inserted arcs that needed the forward and backward searches.
+    /// Inserted arcs against the topological order: reordered by the forward and backward
+    /// searches, or, when one end's component is a source or a sink, by moving it next to the
+    /// other end.
     pub searched_insertions: u64,
     /// Components absorbed into another component by cycle-closing insertions.
     pub merged_components: u64,
@@ -1059,6 +1067,10 @@ impl Cx<'_> {
             return Ok(None);
         }
         self.stats.searched_insertions += 1;
+        if self.move_end(rx, ex, ry, ey) {
+            self.note_arc(x, rx, y, ry);
+            return Ok(None);
+        }
         let (lo, hi) = (ey.label, ex.label);
         // An arc across a wide label interval may close a cycle through much of the graph: its
         // searches get the smaller budget, so that such an update rebuilds after little work.
@@ -1132,6 +1144,64 @@ impl Cx<'_> {
             self.note_arc(x, rx, y, ry);
         }
         Ok(None)
+    }
+
+    /// Whether the component rooted at `root` has a neighbor outside itself along an arc that is
+    /// not pending: a successor (`forward`) or a predecessor. Reads the adjacency of the node, or
+    /// of the members on the matching boundary list, until it finds one, one budget unit per
+    /// entry; `None` without that list or once the search budget is spent.
+    fn has_outside(&mut self, root: Handle, forward: bool) -> Option<bool> {
+        if root_entry(&self.dsu, root).size == 1 {
+            return self.leaves(root, root, forward);
+        }
+        let list = self.list(root, forward)?;
+        for &m in list.iter() {
+            if self.leaves(m, root, forward)? {
+                return Some(true);
+            }
+        }
+        Some(false)
+    }
+
+    /// Whether the member `m` of the component rooted at `root` has an arc (not pending) to
+    /// (`forward`) or from another component.
+    fn leaves(&mut self, m: Handle, root: Handle, forward: bool) -> Option<bool> {
+        let state = self.state;
+        let adj = if forward { state.out(m) } else { state.inc(m) };
+        for a in adj {
+            self.search_budget = self.search_budget.checked_sub(1)?;
+            self.stats.scanned_edges += 1;
+            let arc = if forward { (m, a.node) } else { (a.node, m) };
+            if !self.pending.contains(&arc) && self.find(a.node) != root {
+                return Some(true);
+            }
+        }
+        Some(false)
+    }
+
+    /// Reorders the processed back arc `x → y` (components rooted at `rx` and `ry`, with root
+    /// entries `ex` and `ey`) without a search when no cycle can close through it. Every other
+    /// processed arc out of `X` leads above `label(X)`, and every other one into `Y` comes from
+    /// below `label(Y)`. So if no arc enters `X` from another component (a source), `X` moves into
+    /// the lower half of `Y`'s label interval, below all its successors; if none leaves `Y` (a
+    /// sink), `Y` moves into the upper half of `X`'s interval, above all its predecessors. Both
+    /// halves stay inside the split interval, so every other arc keeps its order. `false` when
+    /// neither end qualifies, a needed boundary list is missing or the interval to split has one
+    /// label.
+    fn move_end(&mut self, rx: Handle, ex: Entry, ry: Handle, ey: Entry) -> bool {
+        if ey.span >= 2 && self.has_outside(rx, false) == Some(false) {
+            let half = ey.span / 2;
+            self.relabel(rx, ex, ey.label, half);
+            self.relabel(ry, ey, ey.label + half, ey.span - half);
+            return true;
+        }
+        if ex.span >= 2 && self.has_outside(ry, true) == Some(false) {
+            let half = ex.span / 2;
+            self.relabel(rx, ex, ex.label, ex.span - half);
+            self.relabel(ry, ey, ex.label + ex.span - half, half);
+            return true;
+        }
+        false
     }
 
     /// Whether the label interval `[lo, hi]` of a searched arc covers at least a quarter of the
