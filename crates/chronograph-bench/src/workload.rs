@@ -107,7 +107,7 @@ pub const PROFILES: [Profile; 3] = [
     },
 ];
 
-pub const WORKLOADS: [&str; 5] = ["ring", "grid", "components", "hub", "chain"];
+pub const WORKLOADS: [&str; 6] = ["ring", "grid", "components", "hub", "chain", "cfg"];
 pub const SSSP_COHORTS: [&str; 6] = [
     "nonimproving",
     "local",
@@ -235,9 +235,35 @@ fn structural(workload: &str, n: usize, rng: &mut Rng) -> Vec<(u32, u32, u64)> {
                 edges.push((i - 1, i, rng.range(1, 3)));
             }
         }
+        // Control flow: procedures of `PROCEDURE` nodes, each a fall-through chain, all called by
+        // the entry (node 0); extra arcs stay inside one region (see `cfg_region`).
+        "cfg" => {
+            for start in (1..n32).step_by(PROCEDURE as usize) {
+                edges.push((0, start, rng.range(1, 10)));
+                for i in start + 1..(start + PROCEDURE).min(n32) {
+                    edges.push((i - 1, i, rng.range(1, 10)));
+                }
+            }
+        }
         other => panic!("unknown workload {other}"),
     }
     edges
+}
+
+/// Nodes per procedure and per region of the `cfg` workload.
+const PROCEDURE: u32 = 128;
+const REGION: u32 = 16;
+
+/// The region of `cfg` node `u > 0`: its procedure's chain is cut into regions of `REGION`
+/// nodes, each also holding the first node of the next region (its exit). Arcs inside one region
+/// (forward branches and early exits, loops back to an earlier node) keep every region's first
+/// node a dominator of the rest of its procedure, so each procedure's dominator tree is a chain
+/// of region heads with small, varied subtrees, like the control flow of structured code.
+fn cfg_region(n: u32, u: u32) -> (u32, u32) {
+    let start = 1 + (u - 1) / PROCEDURE * PROCEDURE;
+    let end = (start + PROCEDURE).min(n) - 1;
+    let lo = start + (u - start) / REGION * REGION;
+    (lo, (lo + REGION).min(end))
 }
 
 /// One random extra edge candidate of a workload (`None`: the draw fell outside the grid).
@@ -283,6 +309,15 @@ fn extra(workload: &str, n: usize, rng: &mut Rng) -> Option<(u32, u32, u64)> {
             let hop = rng.range(2, 40);
             let v = (u as u64 + hop).min(n as u64 - 1) as u32;
             Some((u, v, hop * 3 + rng.range(1, 10)))
+        }
+        "cfg" => {
+            if n < 3 {
+                return None;
+            }
+            let u = rng.range(1, n as u64 - 1) as u32;
+            let (lo, hi) = cfg_region(n32, u);
+            let v = rng.range(lo.into(), hi.into()) as u32;
+            (v != u).then(|| (u, v, rng.range(1, 10)))
         }
         other => panic!("unknown workload {other}"),
     }
@@ -389,6 +424,14 @@ fn structural_keys(workload: &str, n: usize, g: &BaseGraph) -> HashMap<(u32, u32
     match workload {
         "ring" => (0..n32).for_each(|i| add(i, (i + 1) % n32)),
         "chain" => (1..n32).for_each(|i| add(i - 1, i)),
+        "cfg" => {
+            for start in (1..n32).step_by(PROCEDURE as usize) {
+                add(0, start);
+                for i in start + 1..(start + PROCEDURE).min(n32) {
+                    add(i - 1, i);
+                }
+            }
+        }
         "components" => {
             let size = n32.div_ceil(10);
             for i in 0..n32 {
@@ -1087,5 +1130,37 @@ mod tests {
         split.commits.push(tail);
         assert_ne!(sc.digest(), split.digest());
         assert_eq!(sc.digest(), sc.clone().digest());
+    }
+
+    #[test]
+    fn cfg_region_heads_dominate_the_rest_of_their_procedure() {
+        let _serial = crate::serial();
+        let g = generate(Generator::V2, "cfg", 1_000, 5_000, 20261220, true);
+        assert_eq!(g.edges.len(), 5_000);
+        let mut graph = chronograph_core::Graph::directed();
+        let names: Vec<String> = (0..1_000).map(node_name).collect();
+        graph.add_nodes(names.iter().map(String::as_str)).unwrap();
+        graph
+            .add_edges(
+                g.edges
+                    .iter()
+                    .map(|&(u, v, w)| (names[u as usize].as_str(), names[v as usize].as_str(), w)),
+            )
+            .unwrap();
+        let tree = chronograph_core::Dominators::build(&graph.commit(""), &names[0]).unwrap();
+        // Procedure p holds nodes 1 + 128p ..= 128 (p + 1); its region heads every 16 nodes.
+        for p in 0..7u32 {
+            let start = 1 + 128 * p;
+            for head in (start..start + 128).step_by(16) {
+                for later in head..start + 128 {
+                    let (h, l) = (&names[head as usize], &names[later as usize]);
+                    assert!(tree.dominates(h, l).unwrap(), "{h} {l}");
+                }
+            }
+            assert_eq!(
+                tree.idom(&names[start as usize]).unwrap().as_deref(),
+                Some("v0000000")
+            );
+        }
     }
 }

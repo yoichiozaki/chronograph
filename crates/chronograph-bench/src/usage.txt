@@ -1,11 +1,11 @@
 usage:
-  chronograph-bench run --profile smoke|standard|target --workload ring|grid|components|hub|chain
+  chronograph-bench run --profile smoke|standard|target --workload ring|grid|components|hub|chain|cfg
                         --method A|B|C --family stream|retain [--kind sssp|conn] [--rep N]
                         [--seed N] [--scenarios K] [--retain-limit K] [--verify all|sample|none]
                         [--cohorts c1,c2] [--policy conservative|dynamic]
                         [--generator gen-v1|gen-v2] [--out FILE]
   chronograph-bench export --profile P --workload W [--kind sssp|conn] [--cohorts c1,c2]
                         [--scenarios K] [--seed N] [--generator gen-v1|gen-v2] --out FILE
-  chronograph-bench indexes --profile P --workload W --index scc|triangles|cores|flow
+  chronograph-bench indexes --profile P --workload W --index scc|triangles|cores|flow|dom
                         [--rep N] [--seed N] [--scenarios K] [--verify all|none]
                         [--generator gen-v1|gen-v2] [--out FILE]

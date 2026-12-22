@@ -29,7 +29,7 @@ def index_doc(index: str, workload: str, edges: int, rep: int = 1, scenarios: in
         "index": index,
         "rep": rep,
         "seed": 20261220,
-        "directed": index in ("scc", "flow"),
+        "directed": index in ("scc", "flow", "dom"),
         "vertices": 10,
         "edges": edges,
         "requested_edges": 30,
@@ -164,6 +164,30 @@ class CompleteRuns(unittest.TestCase):
             "cores/grid/insert: [2, 3] scenarios in different repetitions",
             "smoke-cores-ring-rep7: not a process of this run",
         )
+
+    def test_the_control_flow_workload_is_measured_for_dominators_only(self) -> None:
+        self.assertEqual(
+            bench_indexes.slots(["cores", "dom"], ["ring", "cfg"]),
+            [("cores", "ring"), ("dom", "ring"), ("dom", "cfg")],
+        )
+        docs = {
+            f"smoke-{index}-{workload}-rep{rep}": index_doc(index, workload, 30, rep=rep)
+            for rep in range(3)
+            for index, workload in (("cores", "ring"), ("dom", "ring"), ("dom", "cfg"))
+        }
+        fields = {"indexes": ["cores", "dom"], "workloads": ["ring", "cfg"]}
+        out = self.run_dir(docs)
+        manifest_path = out / "manifest.json"
+        saved = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest_path.write_text(json.dumps({**saved, **fields}), encoding="utf-8")
+        ok, text, _ = self.summary(out)
+        self.assertTrue(ok, text)
+        self.assertIn("| dom | cfg | 30 | insert |", text)
+        self.assertNotIn("| cores | cfg |", text)
+        (out / "raw" / "smoke-cores-cfg-rep1.json").write_text(
+            json.dumps(index_doc("cores", "cfg", 30)), encoding="utf-8"
+        )
+        self.assertInvalid(out, "smoke-cores-cfg-rep1: not a process of this run")
 
 
 if __name__ == "__main__":
