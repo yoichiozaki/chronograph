@@ -2,7 +2,7 @@
 Evidence-backed status. Superseded results are marked *stale*. Raw logs live under ignored `build/evidence/`
 and benchmark data under ignored `build/bench/`.
 
-## 0.5 roadmap: knowledge graphs, live queries, exact optimization (in progress, 2026-12-22)
+## 0.5 roadmap: knowledge graphs, live queries, exact optimization (complete, 2026-12-23)
 
 The owner asked for ambitious extensions, filed as issues and implemented. The roadmap is
 [#258](https://github.com/yoichiozaki/chronograph/issues/258) (milestone `0.5.0`). It grew out of an
@@ -27,7 +27,8 @@ It also showed what was missing: RDF I/O, reasoning, validation, alignment and S
 | [#264](https://github.com/yoichiozaki/chronograph/issues/264) SHACL Core, incremental | 2 | 69 | merged (`d87e8d5`) |
 | [#265](https://github.com/yoichiozaki/chronograph/issues/265) SPARQL 1.1 queries and updates | 2 | 70 | merged (`4697ba5`) |
 | [#266](https://github.com/yoichiozaki/chronograph/issues/266) Standing Cypher queries | 2 | 71 | merged (merge of `6026329`, before `d87e8d5`) |
-| [#267](https://github.com/yoichiozaki/chronograph/issues/267) Ontology Studio (WebAssembly demo) | 3 | 72 | in progress |
+| [#267](https://github.com/yoichiozaki/chronograph/issues/267) Ontology Studio (WebAssembly demo) | 3 | 72 | merged (`a212e04`) |
+| [#268](https://github.com/yoichiozaki/chronograph/issues/268) `revert` of merged-in commits (found while building #267) | follow-up | 73 | merged (`0e1614a`) |
 
 Wave 1 evidence on `main` at `b9dd696` (local, Windows, i7-12700K):
 - `python scripts\verify.py --profile quick`: PASS 18/18 (`build/evidence/quick-20261222T134307Z`), 728 Rust tests passed, 4 ignored.
@@ -52,6 +53,33 @@ Fixes made during the wave 2 merges:
 - two docs examples bound the same name (`34b49de`).
 
 Mutation controls: 111.
+
+Release evidence for `main` at `f1b7719` (all of #259–#267, version 0.5.0):
+- **CI run 51144576811: 28 of 28 jobs pass.**
+  - Three re-runs of the macOS native-checks job were needed, because GitHub's macOS arm64 runners were out of capacity ("not acquired by Runner").
+  - The full profile passed 49/49 (`full-20261222T190722Z`): the release suite (854 tests), the property campaign (1,000 + 1,000 histories) and the 111 mutation controls (2,173 s).
+  - Line coverage was 94.62% (60,510 of 63,952 lines): the versioned core 93.85% and the algorithm library 96.41%.
+  - The full profile's CI limit was raised from 60 to 120 minutes (`dff18f5`). It had taken 52 minutes before 0.5 and timed out after 0.5.
+- **Pages run 51144576927** deployed the site. It first ran the new headless browser check of the Ontology Studio on the runner's Chrome.
+  - Over HTTPS, every new documentation page returned 200.
+  - The live Ontology Studio loaded engine 0.5.0 in 629 ms and computed its figures in the tab: align 41 ms with F1 0.970, reason 196 ms, 6 unsatisfiable classes, 16 SHACL violations.
+- **Local checks:**
+  - quick: 18/18.
+  - dist (3.13): 24/24, 506 Python tests.
+  - rustdoc gate: pass.
+  - `node tests/wasm/smoke.mjs`: 26 + 8 + 20 checks.
+  - `node tests/site/ontology_studio_browser.mjs build/site`: 38 of 38 with Chrome.
+
+#268 is verified locally on `f0aa248`:
+- quick: 18/18, 862 Rust tests;
+- dist (3.13): 24/24, 507 Python tests;
+- rustdoc gate and 64 + 0 + 1 doc tests: pass;
+- WebAssembly smoke: 26 + 8 + 20 checks;
+- mutation controls: 113 (the #268 agent observed 113/113 caught).
+
+Its CI run follows the push.
+
+Issues #257 and #259–#267 are closed with evidence comments. #3 and #7 remain blocked by the environment, as before.
 
 Each item is built in its own worktree (`..\cg-wt\issue-N`, branch `issue/N-*`) from `main`, then
 merged and verified here. Next commands after each merge:
