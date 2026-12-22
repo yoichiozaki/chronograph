@@ -636,7 +636,13 @@ mod tests {
         model.values().map(|&(h, w)| Adj::new(h, w)).collect()
     }
 
-    fn assert_matches(bucket: &Bucket, want: &[Adj], names: &NamesView, context: &str) {
+    /// Compares a bucket with the model's entries over `universe` handles, absent ones included.
+    fn assert_matches(
+        bucket: &Bucket,
+        want: &[Adj],
+        (names, universe): (&NamesView, usize),
+        context: &str,
+    ) {
         bucket.check().unwrap_or_else(|e| panic!("{context}: {e}"));
         let view = bucket.view();
         assert_eq!(view.len(), want.len(), "{context}");
@@ -654,12 +660,19 @@ mod tests {
             assert_eq!(bucket_find(view, a.node, names), Ok(i), "{context}");
         }
         assert_eq!(view.get(want.len()), None);
+        for h in 0..universe as Handle {
+            if let Err(p) = want.binary_search_by(|a| names.get(a.node).cmp(names.get(h))) {
+                assert_eq!(bucket_find(view, h, names), Err(p), "{context}: absent {h}");
+            }
+        }
     }
 
     /// Random batches of insertions, removals and reweights, applied to a bucket and to a
     /// model, starting from every length around the flat limit and the block sizes. Batches are
-    /// sorted by name like the callers sort them; positions near block boundaries are drawn
-    /// often, since that is where blocks split and merge.
+    /// sorted by name like the callers sort them; positions at either end of a block are drawn
+    /// often, since that is where blocks split and merge, and every fourth batch drains one
+    /// block (often the last) to around the smallest block size, so blocks merge with the next
+    /// one or, at the end, with the previous one.
     #[test]
     fn every_operation_matches_a_sorted_model() {
         let universe = 600usize;
@@ -678,7 +691,7 @@ mod tests {
             assert_matches(
                 &bucket,
                 &expected(&model),
-                &names,
+                (&names, universe),
                 &format!("start {start}"),
             );
             for round in 0..60 {
@@ -686,12 +699,30 @@ mod tests {
                 let k = 1 + rng.below(if round % 3 == 0 { 40 } else { 3 });
                 let mut batch: BTreeMap<String, (Handle, BucketOp)> = BTreeMap::new();
                 let current: Vec<(Handle, u64)> = model.values().copied().collect();
+                let blocks = bucket.blocks();
+                if round % 4 == 1 && !blocks.is_empty() {
+                    let last = blocks.len() - 1;
+                    let b = &blocks[if rng.below(2) == 0 {
+                        last
+                    } else {
+                        rng.below(last)
+                    }];
+                    let keep = rng.below(BLOCK_MIN + 2).min(b.entries.len());
+                    for a in &b.entries[keep..] {
+                        batch.insert(names.get(a.node).to_string(), (a.node, BucketOp::Remove));
+                    }
+                }
                 for _ in 0..k {
                     let op = if !current.is_empty() && rng.below(3) > 0 {
-                        // Present entry, often next to a block boundary.
-                        let i = if rng.below(2) == 0 {
-                            (rng.below(current.len().div_ceil(BLOCK)) * BLOCK + rng.below(3))
-                                .min(current.len() - 1)
+                        // Present entry, often at either end of a block.
+                        let i = if !blocks.is_empty() && rng.below(2) == 0 {
+                            let b = &blocks[rng.below(blocks.len())];
+                            let offset = rng.below(3);
+                            if rng.below(2) == 0 {
+                                b.start + offset
+                            } else {
+                                b.start + b.entries.len() - 1 - offset
+                            }
                         } else {
                             rng.below(current.len())
                         };
@@ -728,7 +759,7 @@ mod tests {
                     }
                 }
                 let context = format!("start {start}, round {round}, {k} changes");
-                assert_matches(&bucket, &expected(&model), &names, &context);
+                assert_matches(&bucket, &expected(&model), (&names, universe), &context);
                 // The previous version is intact, and shares every block the batch did not
                 // rewrite: blocks of the new version are either the previous blocks or new
                 // allocations whose entries are counted as written.
@@ -787,6 +818,30 @@ mod tests {
         assert_eq!(reweighed.view()[1234].weight(), 9);
         assert!(!base.same_allocation(&reweighed));
         assert_eq!(base.view()[1234].weight(), 1);
+        // Draining a block to 4 entries merges them with the next block, or for the last block
+        // with the previous one, cut again in two; the other 45 blocks are shared.
+        for drained in [10, 46] {
+            let mut next = base.clone();
+            let gone = drained * BLOCK + 4..(drained + 1) * BLOCK;
+            let doomed: Vec<(Handle, BucketOp)> = all[gone.clone()]
+                .iter()
+                .map(|a| (a.node, BucketOp::Remove))
+                .collect();
+            assert_eq!(next.apply(&doomed, before), Some(BLOCK + 4));
+            next.check().unwrap();
+            let left: Vec<Adj> = next.view().iter().copied().collect();
+            assert_eq!(left, [&all[..gone.start], &all[gone.end..]].concat());
+            let shared = next
+                .blocks()
+                .iter()
+                .filter(|b| {
+                    base.blocks()
+                        .iter()
+                        .any(|p| Arc::ptr_eq(&p.entries, &b.entries))
+                })
+                .count();
+            assert_eq!((next.blocks().len(), shared), (47, 45), "block {drained}");
+        }
         // Removing all but a flat bucket's worth of entries flattens the bucket.
         let mut shrinking = base.clone();
         let doomed: Vec<(Handle, BucketOp)> = all[..n - 58]
