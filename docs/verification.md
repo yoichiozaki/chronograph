@@ -331,6 +331,8 @@ test to fail:
 | the hitting-set bound adds up conflicts that share correspondences (prunes the optimum) | `ontology::tests::exact_repairs_are_minimal_against_brute_force` (core unit) |
 | alignment ties go to the larger source IRI | `ontology::tests::alignment_breaks_ties_by_iri_and_is_deterministic` (core unit) |
 | integration records the matcher as the provenance | `ontology::tests::integration_records_provenance_and_builds_a_taxonomy` (core unit) |
+| `revert` undoes a merged-in commit against the merge base (its branch's earlier commits too) | `revert_undoes_a_merged_commit_against_its_own_parent` |
+| a merge does not record the version it merged (merged-in commits cannot be reverted) | `revert_undoes_a_merged_commit_against_its_own_parent` |
 
 It also runs the quick property campaign against one mutant and checks that the campaign fails and
 writes minimized reports, and that the promoted reductions fail on that mutant.

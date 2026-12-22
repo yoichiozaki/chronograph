@@ -968,6 +968,26 @@ MUTATIONS = [
         "ontology::tests::integration_records_provenance_and_builds_a_taxonomy",
         target="lib",
     ),
+    Mutation(
+        "revert undoes a merged-in commit against the merge base (its branch's earlier commits too)",
+        "crates/chronograph-core/src/rewrite.rs",
+        "    let changes = commit_diff(snapshot, meta).inverse();\n",
+        '    let parent = meta.parent.as_deref().expect("not the root");\n'
+        '    let base = crate::version::lowest_common_ancestor(snapshot.meta(), parent).expect("one lineage");\n'
+        "    let mut changes = GraphDiff::default();\n"
+        '    for m in crate::version::descendant_path(base, meta).expect("a descendant") {\n'
+        "        changes = changes.then(&commit_diff(snapshot, m), snapshot.is_directed())?;\n"
+        "    }\n"
+        "    let changes = changes.inverse();\n",
+        "revert_undoes_a_merged_commit_against_its_own_parent",
+    ),
+    Mutation(
+        "a merge does not record the version it merged (merged-in commits cannot be reverted)",
+        MERGE,
+        "    g.merging = Some(theirs.inner.meta.clone());\n    Ok(g.commit(message))",
+        "    Ok(g.commit(message))",
+        "revert_undoes_a_merged_commit_against_its_own_parent",
+    ),
 ]
 
 CAMPAIGN_MUTANT = 1  # skipped decrease propagation
