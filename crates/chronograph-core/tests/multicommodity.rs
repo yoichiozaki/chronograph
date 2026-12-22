@@ -1,0 +1,721 @@
+//! Multicommodity flows against independent oracles: one commodity against the maximum-flow
+//! functions (Dinic), random instances against the arc-based linear program (a different
+//! formulation, without column generation or pricing), tiny instances against vertex
+//! enumeration over every path with its own elimination, and every certificate re-checked with
+//! an independent Bellman–Ford on exact rationals.
+
+use std::collections::BTreeMap;
+
+use chronograph_core::algorithms::{
+    Commodity, FlowObjective, MulticommodityFlow, maximum_flow_value, multicommodity_flow,
+};
+use chronograph_core::lp::{LinearProgram, LpStatus, Relation};
+use chronograph_core::{Error, Graph, Rational, Snapshot, Value, max_flow};
+
+fn r(n: i64) -> Rational {
+    Rational::from(n)
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn int(&mut self, lo: i64, hi: i64) -> i64 {
+        lo + (self.next() % (hi - lo + 1) as u64) as i64
+    }
+}
+
+/// A random graph on `n` nodes named `n0`…; capacities 0..=cap and a `cost` attribute on most
+/// edges.
+fn random_graph(rng: &mut Rng, directed: bool, n: usize, edges: usize, cap: i64) -> Snapshot {
+    let mut g = Graph::new(directed);
+    let names: Vec<String> = (0..n).map(|i| format!("n{i}")).collect();
+    g.add_nodes(names.iter().map(String::as_str)).unwrap();
+    for _ in 0..edges {
+        let (u, v) = (
+            rng.int(0, n as i64 - 1) as usize,
+            rng.int(0, n as i64 - 1) as usize,
+        );
+        if g.has_edge(&names[u], &names[v]) {
+            continue;
+        }
+        let w = rng.int(0, cap) as u64;
+        if rng.int(0, 4) > 0 {
+            g.add_edge(&names[u], &names[v], w).unwrap();
+            g.set_edge_attr(&names[u], &names[v], "cost", Value::Int(rng.int(0, 4)))
+                .unwrap();
+        } else {
+            g.add_edge(&names[u], &names[v], w).unwrap();
+        }
+    }
+    g.commit("random")
+}
+
+fn commodities(rng: &mut Rng, n: usize, k: usize, demands: bool) -> Vec<Commodity> {
+    (0..k)
+        .map(|_| {
+            let s = rng.int(0, n as i64 - 1);
+            let mut t = rng.int(0, n as i64 - 1);
+            if t == s {
+                t = (s + 1) % n as i64;
+            }
+            let demand = (demands || rng.int(0, 2) > 0).then(|| r(rng.int(0, 7)));
+            Commodity::new(format!("n{s}"), format!("n{t}"), demand)
+        })
+        .collect()
+}
+
+/// The capacities and unit costs of the edges with positive capacity, as arcs: undirected
+/// edges give both arcs and share an edge index.
+struct Arcs {
+    nodes: Vec<String>,
+    /// (tail, head, edge)
+    arcs: Vec<(usize, usize, usize)>,
+    cap: Vec<u64>,
+    cost: Vec<Rational>,
+}
+
+fn arcs_of(s: &Snapshot) -> Arcs {
+    let nodes: Vec<String> = s.nodes().iter().map(|n| n.to_string()).collect();
+    let index = |x: &str| nodes.iter().position(|n| n == x).unwrap();
+    let (mut arcs, mut cap, mut cost) = (Vec::new(), Vec::new(), Vec::new());
+    for (u, v, w) in s.edges() {
+        if u == v || w == 0 {
+            continue;
+        }
+        let e = cap.len();
+        cap.push(w);
+        let c = match s.edge_attrs(&u, &v).unwrap().get("cost") {
+            Some(Value::Int(i)) => r(*i),
+            Some(Value::Float(x)) => Rational::from_f64(*x).unwrap(),
+            _ => r(0),
+        };
+        cost.push(c);
+        arcs.push((index(&u), index(&v), e));
+        if !s.is_directed() {
+            arcs.push((index(&v), index(&u), e));
+        }
+    }
+    Arcs {
+        nodes,
+        arcs,
+        cap,
+        cost,
+    }
+}
+
+/// The arc-based linear program of the objective; its optimal value (or `None` if infeasible).
+fn arc_program(s: &Snapshot, list: &[Commodity], objective: &FlowObjective) -> Option<Rational> {
+    let a = arcs_of(s);
+    let index = |x: &str| a.nodes.iter().position(|n| n == x).unwrap();
+    let maximize = !matches!(objective, FlowObjective::MinCost(_));
+    let mut lp = if maximize {
+        LinearProgram::maximize()
+    } else {
+        LinearProgram::minimize()
+    };
+    let lambda = (*objective == FlowObjective::MaxConcurrent)
+        .then(|| lp.add_variable(r(1), Some(r(0)), None).unwrap());
+    let mut load: Vec<Vec<(usize, Rational)>> = vec![Vec::new(); a.cap.len()];
+    for c in list {
+        let (s_, t_) = (index(&c.source), index(&c.sink));
+        let flow: Vec<usize> = a
+            .arcs
+            .iter()
+            .map(|&(_, _, e)| {
+                let cost = match objective {
+                    FlowObjective::MinCost(_) => a.cost[e].clone(),
+                    _ => r(0),
+                };
+                lp.add_variable(cost, Some(r(0)), None).unwrap()
+            })
+            .collect();
+        let value_cost = if *objective == FlowObjective::MaxTotal {
+            r(1)
+        } else {
+            r(0)
+        };
+        let upper = match objective {
+            FlowObjective::MaxTotal => c.demand.clone(),
+            _ => None,
+        };
+        let total = lp.add_variable(value_cost, Some(r(0)), upper).unwrap();
+        for (i, &(_, _, e)) in a.arcs.iter().enumerate() {
+            load[e].push((flow[i], r(1)));
+        }
+        for node in 0..a.nodes.len() {
+            let mut row: Vec<(usize, Rational)> = Vec::new();
+            for (i, &(u, v, _)) in a.arcs.iter().enumerate() {
+                if u == node {
+                    row.push((flow[i], r(1)));
+                }
+                if v == node {
+                    row.push((flow[i], r(-1)));
+                }
+            }
+            if node == s_ {
+                row.push((total, r(-1)));
+            } else if node == t_ {
+                row.push((total, r(1)));
+            }
+            lp.add_constraint(row, Relation::Equal, r(0)).unwrap();
+        }
+        let d = c.demand.clone().unwrap_or_else(|| r(0));
+        match objective {
+            FlowObjective::MaxTotal => {}
+            FlowObjective::MaxConcurrent => {
+                lp.add_constraint(
+                    [(total, r(1)), (lambda.unwrap(), -d)],
+                    Relation::GreaterEqual,
+                    r(0),
+                )
+                .unwrap();
+            }
+            FlowObjective::MinCost(_) => {
+                lp.add_constraint([(total, r(1))], Relation::Equal, d)
+                    .unwrap();
+            }
+        }
+    }
+    for (e, row) in load.into_iter().enumerate() {
+        lp.add_constraint(row, Relation::LessEqual, Rational::from(a.cap[e]))
+            .unwrap();
+    }
+    let solution = lp.solve().unwrap();
+    match solution.status() {
+        LpStatus::Optimal => solution.objective().cloned(),
+        LpStatus::Infeasible => None,
+        LpStatus::Unbounded => panic!("flow programs are bounded"),
+    }
+}
+
+/// Independent check of a certificate: Bellman–Ford on exact rationals over the arcs.
+fn check_certificate(s: &Snapshot, list: &[Commodity], result: &MulticommodityFlow) {
+    let a = arcs_of(s);
+    let mut len = vec![r(0); a.cap.len()];
+    for (u, v, l) in result.lengths() {
+        assert!(l.is_positive());
+        let (iu, iv) = (
+            a.nodes.iter().position(|n| **n == **u).unwrap(),
+            a.nodes.iter().position(|n| **n == **v).unwrap(),
+        );
+        let &(_, _, e) = a
+            .arcs
+            .iter()
+            .find(|&&(x, y, _)| (x, y) == (iu, iv))
+            .expect("lengths name existing edges");
+        len[e] = l.clone();
+    }
+    let with_costs = matches!(result.objective(), FlowObjective::MinCost(_))
+        && result.status() == LpStatus::Optimal;
+    let mut volume = r(0);
+    for (e, l) in len.iter().enumerate() {
+        volume = &volume + &(l * &Rational::from(a.cap[e]));
+    }
+    let mut demand = r(0);
+    for (k, c) in list.iter().enumerate() {
+        let n = a.nodes.len();
+        let src = a.nodes.iter().position(|x| *x == c.source).unwrap();
+        let dst = a.nodes.iter().position(|x| *x == c.sink).unwrap();
+        let mut dist: Vec<Option<Rational>> = vec![None; n];
+        dist[src] = Some(r(0));
+        for _ in 0..n {
+            for &(u, v, e) in &a.arcs {
+                if let Some(du) = dist[u].clone() {
+                    let mut w = &du + &len[e];
+                    if with_costs {
+                        w = &w + &a.cost[e];
+                    }
+                    if dist[v].as_ref().is_none_or(|dv| w < *dv) {
+                        dist[v] = Some(w);
+                    }
+                }
+            }
+        }
+        let z = &result.potentials()[k];
+        match (result.objective(), &dist[dst]) {
+            (FlowObjective::MaxTotal, Some(d)) => assert!(d + z >= r(1)),
+            (FlowObjective::MaxTotal, None) => {}
+            (_, Some(d)) => assert!(d >= z),
+            (_, None) => {}
+        }
+        if let Some(d) = &c.demand {
+            demand = &demand + &(d * z);
+        }
+    }
+    let bound = match result.objective() {
+        FlowObjective::MaxTotal => &volume + &demand,
+        FlowObjective::MaxConcurrent => {
+            assert!(demand >= r(1));
+            volume
+        }
+        FlowObjective::MinCost(_) => &demand - &volume,
+    };
+    assert_eq!(&bound, result.bound());
+    match result.status() {
+        LpStatus::Optimal => assert_eq!(Some(&bound), result.value()),
+        _ => assert!(bound.is_positive()),
+    }
+}
+
+#[test]
+fn one_commodity_equals_the_maximum_flow() {
+    let mut rng = Rng(42);
+    for case in 0..150 {
+        let directed = case % 2 == 0;
+        let n = rng.int(2, 9) as usize;
+        let m = rng.int(0, 3 * n as i64) as usize;
+        let s = random_graph(&mut rng, directed, n, m, 9);
+        let (a, b) = (rng.int(0, n as i64 - 1), rng.int(0, n as i64 - 1));
+        if a == b {
+            continue;
+        }
+        let (src, dst) = (format!("n{a}"), format!("n{b}"));
+        let one = [Commodity::new(src.clone(), dst.clone(), None)];
+        let got = multicommodity_flow(&s, &one, FlowObjective::MaxTotal).unwrap();
+        let dinic = maximum_flow_value(&s, &src, &dst).unwrap();
+        assert_eq!(got.value(), Some(&Rational::from(dinic)), "case {case}");
+        assert_eq!(
+            Some(&Rational::from(max_flow(&s, &src, &dst).unwrap().value())),
+            got.value()
+        );
+        check_certificate(&s, &one, &got);
+    }
+}
+
+#[test]
+fn random_instances_match_the_arc_formulation() {
+    let mut rng = Rng(7);
+    let mut checked = [0usize; 3];
+    for case in 0..240 {
+        let directed = case % 2 == 0;
+        let n = rng.int(3, 7) as usize;
+        let m = rng.int(n as i64, 3 * n as i64) as usize;
+        let s = random_graph(&mut rng, directed, n, m, 6);
+        let objective = match case % 3 {
+            0 => FlowObjective::MaxTotal,
+            1 => FlowObjective::MaxConcurrent,
+            _ => FlowObjective::MinCost("cost".into()),
+        };
+        let k = rng.int(1, 3) as usize;
+        let list = commodities(&mut rng, n, k, objective != FlowObjective::MaxTotal);
+        let got = match multicommodity_flow(&s, &list, objective.clone()) {
+            Ok(got) => got,
+            Err(Error::InvalidArgument(m)) if m.contains("positive demand") => continue,
+            Err(e) => panic!("case {case}: {e}"),
+        };
+        let expected = arc_program(&s, &list, &objective);
+        match &expected {
+            Some(v) => {
+                assert_eq!(got.status(), LpStatus::Optimal, "case {case}");
+                assert_eq!(got.value(), Some(v), "case {case} {objective:?}");
+            }
+            None => assert_eq!(got.status(), LpStatus::Infeasible, "case {case}"),
+        }
+        check_certificate(&s, &list, &got);
+        got.verify(&s, &list).unwrap();
+        checked[case % 3] += 1;
+    }
+    assert!(checked.iter().all(|&c| c >= 60), "{checked:?}");
+}
+
+/// Every simple path of a commodity, as arc lists.
+fn simple_paths(a: &Arcs, s: usize, t: usize) -> Vec<Vec<usize>> {
+    fn walk(
+        a: &Arcs,
+        x: usize,
+        t: usize,
+        seen: &mut Vec<bool>,
+        path: &mut Vec<usize>,
+        out: &mut Vec<Vec<usize>>,
+    ) {
+        if x == t {
+            out.push(path.clone());
+            return;
+        }
+        for (i, &(u, v, _)) in a.arcs.iter().enumerate() {
+            if u == x && !seen[v] {
+                seen[v] = true;
+                path.push(i);
+                walk(a, v, t, seen, path, out);
+                path.pop();
+                seen[v] = false;
+            }
+        }
+    }
+    let mut seen = vec![false; a.nodes.len()];
+    seen[s] = true;
+    let mut out = Vec::new();
+    walk(a, s, t, &mut seen, &mut Vec::new(), &mut out);
+    out
+}
+
+/// Brute force: the best value over the vertices of the path formulation with every path.
+fn path_vertices(
+    s: &Snapshot,
+    list: &[Commodity],
+    objective: &FlowObjective,
+) -> Option<Option<Rational>> {
+    let a = arcs_of(s);
+    let index = |x: &str| a.nodes.iter().position(|n| n == x).unwrap();
+    // Variables: every path of every commodity, then λ for the concurrent objective.
+    let mut vars: Vec<(usize, Vec<usize>)> = Vec::new();
+    for (k, c) in list.iter().enumerate() {
+        for p in simple_paths(&a, index(&c.source), index(&c.sink)) {
+            vars.push((k, p));
+        }
+    }
+    let concurrent = *objective == FlowObjective::MaxConcurrent;
+    let nv = vars.len() + usize::from(concurrent);
+    if nv > 7 {
+        return None; // too large to enumerate
+    }
+    // Constraints as (coefficients, relation, rhs); every variable is >= 0.
+    let mut rows: Vec<(Vec<Rational>, Relation, Rational)> = Vec::new();
+    for e in 0..a.cap.len() {
+        let coef = vars
+            .iter()
+            .map(|(_, p)| r(p.iter().filter(|&&i| a.arcs[i].2 == e).count() as i64))
+            .chain(concurrent.then(|| r(0)))
+            .collect();
+        rows.push((coef, Relation::LessEqual, Rational::from(a.cap[e])));
+    }
+    for (k, c) in list.iter().enumerate() {
+        let mine = |j: usize| r(i64::from(vars[j].0 == k));
+        let d = c.demand.clone().unwrap_or_else(|| r(0));
+        match objective {
+            FlowObjective::MaxTotal => {
+                if let Some(d) = &c.demand {
+                    let coef = (0..vars.len()).map(mine).collect();
+                    rows.push((coef, Relation::LessEqual, d.clone()));
+                }
+            }
+            FlowObjective::MaxConcurrent => {
+                let mut coef: Vec<Rational> = (0..vars.len()).map(mine).collect();
+                coef.push(-d);
+                rows.push((coef, Relation::GreaterEqual, r(0)));
+            }
+            FlowObjective::MinCost(_) => {
+                let coef = (0..vars.len()).map(mine).collect();
+                rows.push((coef, Relation::Equal, d));
+            }
+        }
+    }
+    for j in 0..nv {
+        let mut coef = vec![r(0); nv];
+        coef[j] = r(1);
+        rows.push((coef, Relation::GreaterEqual, r(0)));
+    }
+    let objective_of = |x: &[Rational]| -> Rational {
+        match objective {
+            FlowObjective::MaxTotal => x[..vars.len()].iter().fold(r(0), |s, v| &s + v),
+            FlowObjective::MaxConcurrent => x[vars.len()].clone(),
+            FlowObjective::MinCost(_) => vars.iter().zip(x).fold(r(0), |s, ((_, p), f)| {
+                let c = p.iter().fold(r(0), |s, &i| &s + &a.cost[a.arcs[i].2]);
+                &s + &(&c * f)
+            }),
+        }
+    };
+    let feasible = |x: &[Rational]| {
+        rows.iter().all(|(coef, rel, rhs)| {
+            let v = coef.iter().zip(x).fold(r(0), |s, (c, x)| &s + &(c * x));
+            match rel {
+                Relation::LessEqual => v <= *rhs,
+                Relation::GreaterEqual => v >= *rhs,
+                Relation::Equal => v == *rhs,
+            }
+        })
+    };
+    let maximize = !matches!(objective, FlowObjective::MinCost(_));
+    let mut best: Option<Rational> = None;
+    let mut pick = Vec::new();
+    subsets(rows.len(), nv, 0, &mut pick, &mut |chosen| {
+        let m: Vec<Vec<Rational>> = chosen.iter().map(|&i| rows[i].0.clone()).collect();
+        let b: Vec<Rational> = chosen.iter().map(|&i| rows[i].2.clone()).collect();
+        if let Some(x) = gauss(m, b).filter(|x| feasible(x)) {
+            let v = objective_of(&x);
+            if best
+                .as_ref()
+                .is_none_or(|b| (maximize && v > *b) || (!maximize && v < *b))
+            {
+                best = Some(v);
+            }
+        }
+    });
+    Some(best)
+}
+
+fn subsets(
+    total: usize,
+    k: usize,
+    from: usize,
+    pick: &mut Vec<usize>,
+    f: &mut impl FnMut(&[usize]),
+) {
+    if pick.len() == k {
+        f(pick);
+        return;
+    }
+    for i in from..total {
+        pick.push(i);
+        subsets(total, k, i + 1, pick, f);
+        pick.pop();
+    }
+}
+
+fn gauss(mut a: Vec<Vec<Rational>>, mut b: Vec<Rational>) -> Option<Vec<Rational>> {
+    let n = b.len();
+    for c in 0..n {
+        let p = (c..n).find(|&i| !a[i][c].is_zero())?;
+        a.swap(c, p);
+        b.swap(c, p);
+        for i in 0..n {
+            if i != c && !a[i][c].is_zero() {
+                let f = &a[i][c] / &a[c][c];
+                for k in c..n {
+                    let v = &a[i][k] - &(&f * &a[c][k]);
+                    a[i][k] = v;
+                }
+                let v = &b[i] - &(&f * &b[c]);
+                b[i] = v;
+            }
+        }
+    }
+    Some((0..n).map(|i| &b[i] / &a[i][i]).collect())
+}
+
+#[test]
+fn tiny_instances_match_vertex_enumeration_over_all_paths() {
+    let mut rng = Rng(99);
+    let mut compared = 0;
+    for case in 0..600 {
+        let directed = case % 2 == 1;
+        let n = rng.int(3, 5) as usize;
+        let m = rng.int(2, 5) as usize;
+        let s = random_graph(&mut rng, directed, n, m, 5);
+        let objective = match case % 3 {
+            0 => FlowObjective::MaxTotal,
+            1 => FlowObjective::MaxConcurrent,
+            _ => FlowObjective::MinCost("cost".into()),
+        };
+        let k = rng.int(1, 2) as usize;
+        let list = commodities(&mut rng, n, k, objective != FlowObjective::MaxTotal);
+        let Some(brute) = path_vertices(&s, &list, &objective) else {
+            continue;
+        };
+        let Ok(got) = multicommodity_flow(&s, &list, objective.clone()) else {
+            continue; // a concurrent problem without a positive demand
+        };
+        match brute {
+            Some(v) => assert_eq!(got.value(), Some(&v), "case {case} {objective:?}"),
+            None => assert_eq!(got.status(), LpStatus::Infeasible, "case {case}"),
+        }
+        compared += 1;
+    }
+    assert!(
+        compared >= 200,
+        "only {compared} instances were small enough"
+    );
+}
+
+#[test]
+fn shared_capacity_and_known_values() {
+    // The classic instance where every pair has a path of capacity 1 but the three
+    // commodities share a triangle: the maximum concurrent flow is 1/2.
+    let mut g = Graph::undirected();
+    g.add_nodes(["a", "b", "c"]).unwrap();
+    g.add_edges([("a", "b", 1), ("b", "c", 1), ("a", "c", 1)])
+        .unwrap();
+    let s = g.commit("triangle");
+    let list = [
+        Commodity::new("a", "b", Some(r(1))),
+        Commodity::new("b", "c", Some(r(1))),
+        Commodity::new("a", "c", Some(r(1))),
+    ];
+    let c = multicommodity_flow(&s, &list, FlowObjective::MaxConcurrent).unwrap();
+    assert_eq!(c.value(), Some(&r(1))); // direct edges suffice
+    let heavy: Vec<Commodity> = list
+        .iter()
+        .map(|c| Commodity::new(c.source.clone(), c.sink.clone(), Some(r(2))))
+        .collect();
+    let c = multicommodity_flow(&s, &heavy, FlowObjective::MaxConcurrent).unwrap();
+    assert_eq!(c.value(), Some(&"1/2".parse().unwrap()));
+    let total = multicommodity_flow(&s, &heavy, FlowObjective::MaxTotal).unwrap();
+    assert_eq!(total.value(), Some(&r(3)));
+    check_certificate(&s, &heavy, &c);
+    // Directed: two commodities that must share one arc of capacity 3; the min cost routes the
+    // cheaper detour for the rest.
+    let mut g = Graph::directed();
+    g.add_nodes(["s1", "s2", "m", "t1", "t2"]).unwrap();
+    g.add_edges([
+        ("s1", "m", 5),
+        ("s2", "m", 5),
+        ("m", "t1", 5),
+        ("m", "t2", 5),
+    ])
+    .unwrap();
+    g.add_edges([("s1", "t1", 2), ("s2", "t2", 2)]).unwrap();
+    g.set_edge_attr("s1", "t1", "cost", Value::Int(10)).unwrap();
+    g.set_edge_attr("s2", "t2", "cost", Value::Float(2.5))
+        .unwrap();
+    let mut w = g.commit("star").branch();
+    w.set_weight("m", "t1", 3).unwrap();
+    let s = w.commit("narrow");
+    let list = [
+        Commodity::new("s1", "t1", Some(r(4))),
+        Commodity::new("s2", "t2", Some(r(6))),
+    ];
+    let cost = multicommodity_flow(&s, &list, FlowObjective::MinCost("cost".into())).unwrap();
+    // s1: 3 via m (cost 0), 1 direct (cost 10); s2: 5 via m, 1 direct (2.5).
+    assert_eq!(cost.value(), Some(&"25/2".parse().unwrap()));
+    assert_eq!(cost.routed(), &[r(4), r(6)]);
+    check_certificate(&s, &list, &cost);
+    // Too much demand: infeasible with a metric certificate.
+    let list = [
+        Commodity::new("s1", "t1", Some(r(6))),
+        Commodity::new("s2", "t2", Some(r(6))),
+    ];
+    let infeasible = multicommodity_flow(&s, &list, FlowObjective::MinCost("cost".into())).unwrap();
+    assert_eq!(infeasible.status(), LpStatus::Infeasible);
+    assert!(infeasible.value().is_none() && infeasible.bound().is_positive());
+    check_certificate(&s, &list, &infeasible);
+}
+
+#[test]
+fn undirected_flows_cancel_and_conserve() {
+    let mut rng = Rng(5);
+    for _ in 0..40 {
+        let s = random_graph(&mut rng, false, 6, 12, 4);
+        let list = commodities(&mut rng, 6, 3, false);
+        let got = multicommodity_flow(&s, &list, FlowObjective::MaxTotal).unwrap();
+        let mut load: BTreeMap<(String, String), Rational> = BTreeMap::new();
+        for (k, flows) in got.flows().iter().enumerate() {
+            let mut balance: BTreeMap<String, Rational> = BTreeMap::new();
+            for (u, v, f) in flows {
+                // Never both directions of one edge for one commodity.
+                assert!(!flows.iter().any(|(x, y, _)| x == v && y == u));
+                let key = if u <= v {
+                    (u.to_string(), v.to_string())
+                } else {
+                    (v.to_string(), u.to_string())
+                };
+                let e = load.entry(key).or_insert_with(|| r(0));
+                *e = &*e + f;
+                let b = balance.entry(u.to_string()).or_insert_with(|| r(0));
+                *b = &*b + f;
+                let b = balance.entry(v.to_string()).or_insert_with(|| r(0));
+                *b = &*b - f;
+            }
+            for (node, b) in balance {
+                let expected = if node == list[k].source {
+                    got.routed()[k].clone()
+                } else if node == list[k].sink {
+                    -&got.routed()[k]
+                } else {
+                    r(0)
+                };
+                assert_eq!(b, expected);
+            }
+        }
+        for ((u, v), l) in load {
+            assert!(l <= Rational::from(s.weight(&u, &v).unwrap()));
+        }
+    }
+}
+
+#[test]
+fn invalid_requests_are_rejected() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b"]).unwrap();
+    g.add_edge("a", "b", 3).unwrap();
+    let s = g.commit("pair");
+    let bad = |list: &[Commodity], objective: FlowObjective| {
+        multicommodity_flow(&s, list, objective).unwrap_err()
+    };
+    assert_eq!(
+        bad(&[Commodity::new("a", "x", None)], FlowObjective::MaxTotal),
+        Error::NodeNotFound("x".into())
+    );
+    assert!(matches!(
+        bad(&[Commodity::new("a", "a", None)], FlowObjective::MaxTotal),
+        Error::InvalidArgument(_)
+    ));
+    assert!(matches!(
+        bad(
+            &[Commodity::new("a", "b", Some(r(-1)))],
+            FlowObjective::MaxTotal
+        ),
+        Error::InvalidArgument(_)
+    ));
+    assert!(matches!(
+        bad(
+            &[Commodity::new("a", "b", None)],
+            FlowObjective::MaxConcurrent
+        ),
+        Error::InvalidArgument(_)
+    ));
+    assert!(matches!(
+        bad(
+            &[Commodity::new("a", "b", Some(r(0)))],
+            FlowObjective::MaxConcurrent
+        ),
+        Error::InvalidArgument(_)
+    ));
+    let mut w = s.branch();
+    w.set_edge_attr("a", "b", "cost", Value::Str("cheap".into()))
+        .unwrap();
+    let t = w.commit("bad cost");
+    assert!(matches!(
+        multicommodity_flow(
+            &t,
+            &[Commodity::new("a", "b", Some(r(1)))],
+            FlowObjective::MinCost("cost".into())
+        ),
+        Err(Error::InvalidArgument(_))
+    ));
+    let mut w = s.branch();
+    w.set_edge_attr("a", "b", "cost", Value::Int(-2)).unwrap();
+    let t = w.commit("negative cost");
+    assert!(matches!(
+        multicommodity_flow(
+            &t,
+            &[Commodity::new("a", "b", Some(r(1)))],
+            FlowObjective::MinCost("cost".into())
+        ),
+        Err(Error::InvalidArgument(_))
+    ));
+    // Zero demands, unreachable sinks and no commodities are fine.
+    let ok = multicommodity_flow(
+        &s,
+        &[
+            Commodity::new("b", "a", Some(r(5))),
+            Commodity::new("a", "b", Some(r(0))),
+        ],
+        FlowObjective::MaxTotal,
+    )
+    .unwrap();
+    assert_eq!(ok.value(), Some(&r(0)));
+    assert_eq!(
+        multicommodity_flow(&s, &[], FlowObjective::MaxTotal)
+            .unwrap()
+            .value(),
+        Some(&r(0))
+    );
+    let stuck = multicommodity_flow(
+        &s,
+        &[
+            Commodity::new("b", "a", Some(r(5))),
+            Commodity::new("a", "b", Some(r(1))),
+        ],
+        FlowObjective::MaxConcurrent,
+    )
+    .unwrap();
+    assert_eq!(stuck.value(), Some(&r(0)));
+}
