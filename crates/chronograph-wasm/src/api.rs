@@ -852,6 +852,11 @@ impl Session {
                     ("error_bound", float(p.error_bound())),
                 ]),
             }),
+            op if op.starts_with("rdf_") => match crate::rdf::run(op, a, &|k| self.snapshot(a, k))?
+            {
+                library::Output::Value(v) => Out::Value(v),
+                library::Output::Snapshot(s) => Out::Snapshot(s),
+            },
             other => return Err(ApiError::request(format!("unknown op {other:?}"))),
         })
     }

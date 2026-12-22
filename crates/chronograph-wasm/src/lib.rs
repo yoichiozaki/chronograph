@@ -30,6 +30,7 @@ mod args;
 mod convert;
 mod json;
 mod library;
+mod rdf;
 
 use std::cell::RefCell;
 
