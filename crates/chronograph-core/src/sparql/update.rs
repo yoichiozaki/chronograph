@@ -11,7 +11,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use super::algebra::{self, Op, Slot, TPos, TTriple, Translator};
+use super::algebra::{Op, TPos, TTriple, Translator};
 use super::ast::{
     DatasetClause, Elem, GraphTarget, Group, QuadPattern, TermPat, TransferKind, UpdateOp,
 };
@@ -626,9 +626,3 @@ fn remap(
     let content = crate::rdf::content_of(dataset, None)?;
     crate::rdf::mapping::replace_content(g, &content)
 }
-
-#[allow(dead_code)]
-fn slot_of(_: Slot) {}
-
-#[allow(dead_code)]
-fn unused(_: &algebra::Plan) {}

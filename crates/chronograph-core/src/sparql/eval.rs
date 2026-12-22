@@ -404,8 +404,11 @@ impl<'a> Eval<'a> {
         Ok(current)
     }
 
-    /// A matching order: repeatedly the atom with the most selective bound positions (given
-    /// the variables bound by the atoms before it), ties in written order.
+    /// A matching order: repeatedly the atom expected to match the fewest triples given the
+    /// variables bound by the atoms before it (both ends bound; then one end bound, by the
+    /// number of neighbors of that end; then the predicate alone, by its triples; then paths
+    /// and unbound patterns), ties in written order. Every estimate depends only on the content,
+    /// so the order of solutions does too.
     fn order_atoms(&mut self, atoms: &[Atom], seed: &Row) -> Vec<usize> {
         let mut bound: HashSet<Slot> = (0..self.slots)
             .filter(|&s| self.lookup(seed, s).is_bound())
@@ -416,7 +419,7 @@ impl<'a> Eval<'a> {
             let mut best = 0;
             let mut best_score = u64::MAX;
             for (i, &k) in left.iter().enumerate() {
-                let score = self.score(&atoms[k], &bound);
+                let score = self.score(&atoms[k], &bound, seed);
                 if score < best_score {
                     best_score = score;
                     best = i;
@@ -433,36 +436,55 @@ impl<'a> Eval<'a> {
         order
     }
 
-    fn score(&mut self, atom: &Atom, bound: &HashSet<Slot>) -> u64 {
+    /// The expected matches of `t` at one end of a triple pattern: the number of neighbors of
+    /// a constant or of a value bound by the seed, and 1 for a variable that an earlier atom
+    /// binds (a join variable, whose values are not known yet).
+    fn end_estimate(&self, t: PTerm, seed: &Row, outgoing: bool) -> u64 {
+        let value = match t {
+            PTerm::Const(c) => c,
+            PTerm::Var(s) => self.lookup(seed, s),
+        };
+        if value.is_bound() {
+            self.store.degree(value, outgoing)
+        } else {
+            1
+        }
+    }
+
+    fn score(&mut self, atom: &Atom, bound: &HashSet<Slot>, seed: &Row) -> u64 {
+        const MAX: u64 = (1 << 40) - 1;
         let is_bound = |t: &PTerm| match t {
             PTerm::Const(_) => true,
             PTerm::Var(s) => bound.contains(s),
         };
+        // The class of the atom, then an estimate, then the bound positions.
+        let rank =
+            |class: u64, estimate: u64, sub: u64| (class << 48) | (estimate.min(MAX) << 4) | sub;
         match atom {
-            Atom::Triple(t) => {
-                let (s, p, o) = (is_bound(&t.s), is_bound(&t.p), is_bound(&t.o));
-                let base = match (s, p, o) {
-                    (true, _, true) => 0,
-                    (true, true, false) => 1,
-                    (false, true, true) => 2,
-                    (true, false, false) => 3,
-                    (false, false, true) => 4,
-                    (false, true, false) => 5,
-                    (false, false, false) => 9,
-                };
-                let mut score = base << 40;
-                if base == 5
-                    && let PTerm::Const(p) = t.p
-                {
-                    score += self.store.predicate_count(p).min((1 << 40) - 1);
+            Atom::Triple(t) => match (is_bound(&t.s), is_bound(&t.p), is_bound(&t.o)) {
+                (true, _, true) => rank(0, 0, 0),
+                (true, p, false) => {
+                    rank(1, self.end_estimate(t.s, seed, true), if p { 1 } else { 3 })
                 }
-                score
-            }
+                (false, p, true) => rank(
+                    1,
+                    self.end_estimate(t.o, seed, false),
+                    if p { 2 } else { 4 },
+                ),
+                (false, true, false) => {
+                    let count = match t.p {
+                        PTerm::Const(p) => self.store.predicate_count(p),
+                        PTerm::Var(_) => MAX,
+                    };
+                    rank(2, count, 0)
+                }
+                (false, false, false) => rank(4, 0, 0),
+            },
             Atom::Path(s, _, o) => {
                 if is_bound(s) || is_bound(o) {
-                    6 << 40
+                    rank(3, 0, 0)
                 } else {
-                    10 << 40
+                    rank(5, 0, 0)
                 }
             }
         }
@@ -577,7 +599,12 @@ impl<'a> Eval<'a> {
     ) -> Result<Vec<(Tid, Tid)>> {
         match (s, o) {
             (Some(x), _) => {
-                let ends = self.path_from(x, path, true)?;
+                // With both ends bound a closure stops as soon as it reaches the end.
+                let ends = match (path, o) {
+                    (PathOp::ZeroOrMore(p), Some(_)) => self.closure(x, p, true, true, o)?,
+                    (PathOp::OneOrMore(p), Some(_)) => self.closure(x, p, true, false, o)?,
+                    _ => self.path_from(x, path, true)?,
+                };
                 Ok(ends
                     .into_iter()
                     .filter(|e| o.is_none_or(|o| o == *e))
@@ -613,8 +640,8 @@ impl<'a> Eval<'a> {
     /// one result per triple.
     fn path_from(&mut self, start: Tid, path: &PathOp, forward: bool) -> Result<Vec<Tid>> {
         match path {
-            PathOp::ZeroOrMore(p) => self.closure(start, p, forward, true),
-            PathOp::OneOrMore(p) => self.closure(start, p, forward, false),
+            PathOp::ZeroOrMore(p) => self.closure(start, p, forward, true, None),
+            PathOp::OneOrMore(p) => self.closure(start, p, forward, false, None),
             PathOp::ZeroOrOne(p) => {
                 let mut out = vec![start];
                 for e in self.step(start, p, forward)? {
@@ -726,11 +753,21 @@ impl<'a> Eval<'a> {
     }
 
     /// The nodes reachable by one or more applications of `p` (and `start` itself when
-    /// `zero`), breadth first.
-    fn closure(&mut self, start: Tid, p: &PathOp, forward: bool, zero: bool) -> Result<Vec<Tid>> {
+    /// `zero`), breadth first; only `[target]` once it is reached, if one is given.
+    fn closure(
+        &mut self,
+        start: Tid,
+        p: &PathOp,
+        forward: bool,
+        zero: bool,
+        target: Option<Tid>,
+    ) -> Result<Vec<Tid>> {
         let mut seen: HashSet<Tid> = HashSet::new();
         let mut out = Vec::new();
         if zero {
+            if target == Some(start) {
+                return Ok(vec![start]);
+            }
             seen.insert(start);
             out.push(start);
         }
@@ -743,6 +780,9 @@ impl<'a> Eval<'a> {
                     continue;
                 }
                 for t in self.step(f, p, forward)? {
+                    if target == Some(t) {
+                        return Ok(vec![t]);
+                    }
                     if seen.insert(t) {
                         out.push(t);
                     }

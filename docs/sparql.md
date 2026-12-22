@@ -1,0 +1,271 @@
+# SPARQL
+
+Chronograph runs [SPARQL 1.1] queries on snapshots that hold [RDF](rdf.md), and applies
+[SPARQL 1.1 Update] requests to workspaces. There is no separate triple store: a query reads the
+snapshot's RDF mapping directly, so it sees exactly one version, and an update is an ordinary
+change of a workspace, committed, diffed and merged like any other. Results are typed rows of
+RDF terms, the [SPARQL 1.1 Query Results JSON Format], or, for `CONSTRUCT`, triples and
+snapshots.
+
+The Python module is `chronograph.sparql`, the Rust module `chronograph_core::sparql`, and the
+WebAssembly API has the [`sparql_query` and `sparql_update` operations](wasm.md#operations).
+
+[SPARQL 1.1]: https://www.w3.org/TR/sparql11-query/
+[SPARQL 1.1 Update]: https://www.w3.org/TR/sparql11-update/
+[SPARQL 1.1 Query Results JSON Format]: https://www.w3.org/TR/sparql11-results-json/
+
+```python
+import json
+
+import chronograph as cg
+from chronograph import rdf, sparql
+
+EX = "http://example.org/"
+v1 = rdf.parse(
+    """
+    PREFIX : <http://example.org/>
+    :alice :knows :bob ; :age 34 .
+    :bob :knows :carol ; :age 27 .
+    :carol :age 41 ; :knows :alice {| :since 2019 |} .
+    """,
+    "turtle",
+    message="v1",
+)
+
+# SELECT: one row per solution, each value the node ID of an RDF term (None when unbound).
+rows = sparql.query(v1, f"""
+    PREFIX : <{EX}>
+    SELECT ?who ?age {{ :alice :knows+ ?who . ?who :age ?age }} ORDER BY DESC(?age)""")
+assert rows.variables == ("who", "age")
+assert [(who, rdf.value(age)) for who, age in rows.rows] == [(EX + "carol", 41), (EX + "alice", 34), (EX + "bob", 27)]
+assert list(rows)[0] == {"who": EX + "carol", "age": rdf.literal(41)}
+assert json.loads(sparql.to_json(rows))["results"]["bindings"][0]["age"] == {
+    "type": "literal",
+    "value": "41",
+    "datatype": rdf.XSD + "integer",
+}
+
+# ASK is a bool; CONSTRUCT and DESCRIBE are triples, which can become a snapshot.
+assert sparql.query(v1, f"ASK {{ <{EX}bob> <{EX}knows> <{EX}carol> }}") is True
+inverse = sparql.query(v1, f"CONSTRUCT {{ ?b <{EX}knownBy> ?a }} WHERE {{ ?a <{EX}knows> ?b }}")
+assert len(inverse) == 3
+assert rdf.triples(inverse.to_snapshot("inverse"))[0].predicate == EX + "knownBy"
+
+# Parameters bind variables before evaluation; Python values become literals.
+older = f"PREFIX : <{EX}> SELECT ?who {{ ?who :age ?age FILTER(?age > ?min) }}"
+assert sparql.query(v1, older, {"min": 30}).column("who") == [EX + "alice", EX + "carol"]
+
+# Annotations are queried as the reifier triples they stand for.
+since = sparql.query(v1, f"PREFIX : <{EX}> SELECT ?year {{ ?r <{rdf.RDF}reifies> ?t ; :since ?year }}")
+assert [rdf.value(y) for y in since.column("year")] == [2019]
+```
+
+## Queries
+
+`sparql.query(snapshot, text, params=None, *, base=None, now=None, seed=0, max_solutions=None)`
+runs a query on a snapshot that holds RDF (a directed multigraph, as `rdf.parse` and
+`rdf.load_into` make) and returns:
+
+- for `SELECT`, `Solutions`: `variables` (without `?`) and `rows`, tuples of node IDs or `None`
+  for an unbound variable. Iterating yields one `{variable: node ID}` dict per row (without the
+  unbound ones); `column(variable)` is one column, `value()` the only value of a one-by-one
+  result, and `to_json()` the results in the JSON format. `rdf.term` and `rdf.value` decode node
+  IDs (a literal's node ID is its canonical N-Triples form, an IRI is itself, a blank node is
+  `_:label`);
+- for `ASK`, a `bool` (`sparql.to_json` writes it in the JSON format);
+- for `CONSTRUCT` and `DESCRIBE`, `Triples`: the triples (`rdf.Triple` of node IDs), without
+  duplicates, in the order they were produced. `to_snapshot(message)` makes them the root of a
+  new lineage under the RDF mapping, and `serialize(format)` writes them as a document.
+  `DESCRIBE` gives the concise bounded description of each resource: its triples in the default
+  graph and, recursively, those of the blank nodes they lead to.
+
+`params` maps variable names to node IDs (`str`) or to Python values that `rdf.literal` turns
+into literals (`int`, `float`, `bool`, `Decimal`, `date`, `datetime`). They form the initial
+solution of the outermost group pattern, as if it started with `VALUES`: a parameter joins on
+RDF terms (the decimal `41.0` does not match the integer `41` in a triple pattern, though
+`?x = 41.0` is true), and `SELECT *` includes it. `base` resolves relative IRIs (a `BASE` in
+the query takes precedence). `max_solutions` bounds the solutions any step of the evaluation
+may hold: `LimitExceededError` beyond it, instead of exhausting memory on a runaway join.
+
+Errors: `QuerySyntaxError` with `.position` (a character index into `text`) for malformed
+queries and for invalid ones (an unbound variable projected from a `GROUP BY` query, a blank
+node label used in two basic graph patterns, ...); `GraphKindError` for a snapshot that is not
+a directed multigraph; `InvalidValueError` for unsupported features (below) and for data that is
+not RDF.
+
+Queries release the GIL; a snapshot is immutable, so threads can query it in parallel. The
+first query that reads a predicate without a subject or object (`?s :age ?a`) builds an index of
+the snapshot's edge keys, which is kept with the snapshot for the next queries.
+
+### Datasets
+
+The default graph is the snapshot's triples without a graph name; the named graphs are the graph
+names of its [edge keys](rdf.md#the-mapping), and `GRAPH ?g` visits them in name order. `FROM`
+merges the named graphs it lists into the default graph of the query, and `FROM NAMED`
+restricts the named graphs. A graph exists while it holds a triple: the mapping has no empty
+graphs.
+
+### Annotations
+
+An annotation stored as edge attributes (`:a :p :b {| :since 2019 |}` in Turtle) is queried as
+the reifier triples `rdf.serialize` writes for it: `?r rdf:reifies ?t ; :since ?year`, with `?t`
+the triple term `<<( :a :p :b )>>` and `?r` a blank node with the same label as in the
+serialization. `CONSTRUCT` results that contain such triples fold back into annotations when
+they become a snapshot.
+
+### Order and determinism
+
+Without `ORDER BY` the order of solutions is still deterministic: it depends only on the query,
+its options and the content of the snapshot, not on its history, on the platform or on hash
+seeds, so two snapshots with the same content digest give the same rows in the same order.
+`ORDER BY` is stable, and orders terms of different kinds as: unbound, blank nodes, IRIs,
+numbers, booleans, date-times, dates, strings, language-tagged strings, other literals, triple
+terms. Numbers compare by exact value across `xsd:integer`, `xsd:decimal`, `xsd:float` and
+`xsd:double` (NaN last), date-times on the time line.
+
+Nothing depends on the environment: `NOW()` is the `now` option (an `xsd:dateTime` lexical form
+or a `datetime`; without it `NOW()` is an error, because Chronograph never reads a clock),
+`RAND()`, `UUID()` and `STRUUID()` are reproducible sequences of `seed`, and `BNODE()` labels are
+counters checked against the snapshot.
+
+### Values
+
+Integers and decimals are exact (arbitrary precision); a decimal division is exact when the
+quotient terminates, and otherwise rounded half to even to 28 significant digits. `xsd:float`
+and `xsd:double` are IEEE 754. Numeric types are promoted as in XPath, and computed decimals are
+written in canonical form (`2.0`, not `2`). `=` and `!=` compare literals of the supported
+datatypes (strings, numbers, booleans, date-times, dates) by value: literals of different value
+spaces are different (`"a" = 2` is false), while two different literals of an unsupported or
+ill-typed datatype cannot be compared (an error, so the `FILTER` rejects the solution). Errors in
+expressions follow the specification: a `FILTER` that raises one rejects the solution, `BIND`
+leaves the variable unbound, `&&` and `||` use the three-valued logic of section 17.2, and
+`COALESCE` and `IF` absorb them as specified.
+
+## Updates
+
+`sparql.update(graph, text, *, base=None, now=None, seed=0, max_solutions=None)` applies an
+update request to a workspace (a directed multigraph) and returns an `UpdateResult` with the
+number of `operations` and the quads (triples in a graph) `deleted` and `inserted`. The request
+is all or nothing: if any operation fails, the workspace and its pending changes are unchanged.
+Each operation sees the workspace as the operations before it left it, and within one
+`DELETE` / `INSERT ... WHERE` the `WHERE` clause is evaluated first, then every deletion is
+applied, then every insertion.
+
+```python
+g = v1.branch()
+result = sparql.update(
+    g,
+    f"""PREFIX : <{EX}>
+    DELETE {{ ?p :age ?a }} INSERT {{ ?p :age ?b }} WHERE {{ ?p :age ?a BIND(?a + 1 AS ?b) }} ;
+    INSERT DATA {{ GRAPH :people {{ :dave :knows :alice }} }}""",
+)
+assert result == sparql.UpdateResult(operations=2, deleted=3, inserted=4)
+v2 = g.commit("a year later")
+assert rdf.graphs(v2) == [EX + "people"]
+change = cg.diff(v1, v2)
+assert sorted(rdf.value(n) for n in change.added_nodes if n.startswith('"')) == [28, 35, 42]
+
+# All or nothing: the second operation fails, so the first one is not applied either.
+try:
+    sparql.update(g, f"INSERT DATA {{ <{EX}x> <{EX}p> 1 }} ; DROP GRAPH <{EX}missing>")
+except cg.InvalidValueError:
+    pass
+assert not g.uncommitted
+```
+
+Supported: `INSERT DATA`, `DELETE DATA`, `DELETE WHERE`, `DELETE` / `INSERT ... WHERE` with
+`WITH`, `USING` and `USING NAMED`, `CLEAR`, `DROP`, `CREATE`, `ADD`, `MOVE` and `COPY`, each with
+`SILENT` where the grammar allows it. Because the mapping has no empty graphs, `CREATE` of a new
+graph changes nothing (and fails for a graph that exists, unless `SILENT`), and `CLEAR`, `DROP`,
+`ADD`, `MOVE` and `COPY` fail for a named graph without triples unless `SILENT`. `LOAD` fails,
+because Chronograph does not fetch documents (`LOAD SILENT` does nothing); use `rdf.load_into`.
+
+The workspace stays under the [RDF mapping](rdf.md#the-mapping): every blank node gets the
+label loading the resulting dataset would give it, so equal content has equal snapshots, and
+reifier triples fold into annotations (edge attributes) where they can. Templates with a blank
+node create a fresh one for each solution. Updates of ground triples without annotations edit
+the workspace directly; the others rebuild the RDF content of the workspace once per operation
+that needs it.
+
+## What is supported
+
+| Feature | Status |
+|---|---|
+| Prologue (`BASE`, `PREFIX`) | supported |
+| `SELECT` (expressions, `*`), `ASK`, `CONSTRUCT` (and `CONSTRUCT WHERE`), `DESCRIBE` | supported |
+| `OPTIONAL`, `UNION`, `MINUS`, `FILTER`, `BIND`, `VALUES`, subqueries, `EXISTS`, `NOT EXISTS` | supported |
+| Property paths: `/`, `\|`, `^`, `*`, `+`, `?`, negated property sets | supported |
+| `GROUP BY`, `HAVING`, `COUNT`, `SUM`, `MIN`, `MAX`, `AVG`, `SAMPLE`, `GROUP_CONCAT` | supported (`SAMPLE` is the first value, `GROUP_CONCAT` in solution order) |
+| `ORDER BY`, `DISTINCT`, `REDUCED`, `LIMIT`, `OFFSET` | supported |
+| `FROM`, `FROM NAMED`, `GRAPH` | supported |
+| Functions: term tests and accessors, `sameTerm`, `IN`, comparisons, arithmetic, string functions, `ENCODE_FOR_URI`, `langMatches`, numeric, date and hash functions, `IRI`, `BNODE`, `STRDT`, `STRLANG`, `UUID`, `STRUUID`, `RAND`, `NOW`, `IF`, `COALESCE`, `BOUND`, XSD casts | supported |
+| `REGEX`, `REPLACE` | not yet: they will use the regular-expression engine shared with SHACL (#264); a query that evaluates them fails with an error saying so, never silently |
+| Results: typed rows, the JSON results format, triples and snapshots | supported; the XML, CSV and TSV results formats are not written |
+| Update: every operation but `LOAD` | supported (see above) |
+| `SERVICE` (federation), `LOAD`, entailment regimes, the protocol | not supported |
+| SPARQL 1.2 syntax (triple terms and annotations in patterns, its new functions) | not supported; triple terms in the data are matched by variables |
+
+## Rust
+
+```rust
+use chronograph_core::sparql::{self, QueryOptions, Query, UpdateOptions};
+
+let result = sparql::query(&snapshot, "SELECT ?s { ?s ?p ?o }", &QueryOptions::default())?;
+let rows = result.solutions().unwrap(); // rows.get(i, "s") -> Option<&Term>
+let json = result.to_json()?; // SPARQL 1.1 Query Results JSON Format
+
+// A query parsed once can run on many snapshots, for example on every version of a history.
+let q = Query::parse("ASK { ?s <http://ex/p> ?o }", None)?;
+let answers: Vec<bool> = versions
+    .iter()
+    .map(|v| q.run(v, &QueryOptions::default()).map(|r| r.boolean().unwrap()))
+    .collect::<Result<_, _>>()?;
+
+let mut g = snapshot.branch();
+let stats = sparql::update(&mut g, "DELETE WHERE { ?s <http://ex/obsolete> ?o }", &UpdateOptions::default())?;
+```
+
+`QueryResult` is `Solutions`, `Boolean` or `Graph` (triples), with `to_json`, `to_dataset` and
+`to_snapshot`. See the
+[Rust API](https://yoichiozaki.github.io/chronograph/rustdoc/chronograph_core/sparql/index.html).
+
+## Conformance and verification
+
+The SPARQL 1.1 query and update tests of the W3C [rdf-tests](https://github.com/w3c/rdf-tests)
+repository (29 directories of `sparql/sparql11`) are vendored under
+`crates/chronograph-core/tests/data/w3c-sparql` with their license, and run by
+`crates/chronograph-core/tests/sparql_w3c.rs`: 514 of the 524 tests pass. They are 68 positive
+and 49 negative query syntax tests, 42 positive and 13 negative update syntax tests, 254 query
+evaluation tests (solutions compared as multisets up to blank node renaming, graphs by
+RDFC-1.0 isomorphism, order checked for `ORDER BY`), 94 update evaluation tests and 4 CSV
+results tests; the numbers of tests of every kind are pinned and were counted independently with
+rdflib. Ten tests are excluded, each with its reason, and the run fails if an excluded test
+starts passing:
+
+| Tests | Reason |
+|---|---|
+| `functions/replace01`, `replace02`, `replace03`, `replace-case-insensitive` | `REPLACE` waits for the shared regular-expression engine (#264) |
+| `functions/uuid01`, `struuid01` | their queries check the results with `REGEX` |
+| `csv-tsv-res/csv01` to `csv04` | the CSV results format is not written |
+
+The entailment, federation, protocol and service description suites were not vendored. These are
+an unmodified subset of the W3C suite, run for software development: they are not a claim of
+conformance.
+
+`tests/python/test_sparql.py` compares Chronograph with [rdflib](https://rdflib.readthedocs.io/)'s
+SPARQL engine, an independent implementation: 700 generated queries (every pattern, property
+paths, filters, expressions, aggregates, named graphs, `FROM`) over generated datasets must give
+the same solutions as multisets (up to blank node renaming, numbers by value), the same booleans
+and isomorphic graphs, and 250 generated update requests must leave the same dataset. rdflib
+departs from the specification in a dozen places (multiplicities of joins and of `*` and `?`
+paths, error handling of `&&`, `DELETE WHERE` and the order of deletions and insertions among
+others); the test module lists them, the generators avoid them, and a test pins each one, so
+that a fixed rdflib shows up. Rust tests check that results do not depend on the history of a
+snapshot, an update model (random ground updates against a reference set of quads, with the
+content digest of the result), blank nodes and annotations in updates, atomicity and the JSON
+format.
+
+## Performance
+
+See [the measurements](performance.md#sparql-05): basic graph patterns joined through the
+subject and object adjacency of the snapshot, and property paths, on a generated dataset.

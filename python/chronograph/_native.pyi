@@ -10,7 +10,7 @@ import pathlib
 import types
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from fractions import Fraction
-from typing import Literal, Never, Self, TypedDict, TypeVar, final, overload
+from typing import Any, Literal, Never, Self, TypedDict, TypeVar, final, overload
 
 from typing_extensions import Buffer
 
@@ -66,6 +66,8 @@ __all__ = [
     "_rdf_triple",
     "_rdf_xsd",
     "_snapshot_from_bytes",
+    "_sparql_query",
+    "_sparql_update",
     "_static_triangles",
     "adamic_adar_index",
     "adjacency_spectrum",
@@ -1332,6 +1334,26 @@ def _rdf_compare(a: str, b: str) -> Literal[-1, 0, 1] | None: ...
 def _rdf_double(x: float) -> str: ...
 def _rdf_expand(curie: str, prefixes: Sequence[tuple[str, str]]) -> str: ...
 def _rdf_compact(iri: str, prefixes: Sequence[tuple[str, str]]) -> str | None: ...
+
+# SPARQL (wrapped by chronograph.sparql).
+
+def _sparql_query(
+    snapshot: Snapshot,
+    text: str,
+    bindings: Sequence[tuple[str, str]] = ...,
+    base: str | None = None,
+    now: str | None = None,
+    seed: int = 0,
+    max_solutions: int | None = None,
+) -> tuple[Literal["select", "ask", "graph"], Any, Any]: ...
+def _sparql_update(
+    graph: Graph,
+    text: str,
+    base: str | None = None,
+    now: str | None = None,
+    seed: int = 0,
+    max_solutions: int | None = None,
+) -> tuple[int, int, int]: ...
 
 # Algorithm library (re-exported by chronograph.algorithms).
 

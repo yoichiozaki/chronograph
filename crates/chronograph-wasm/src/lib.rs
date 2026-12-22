@@ -33,6 +33,7 @@ mod exact;
 mod json;
 mod library;
 mod rdf;
+mod sparql;
 
 use std::cell::RefCell;
 

@@ -430,14 +430,19 @@ impl Store {
         Ok(info)
     }
 
-    /// The graph of an edge key as a term ID (`None`: the default graph).
-    fn key_graph(&mut self, key: &str) -> Option<Tid> {
-        split_key(key).1.map(|g| self.intern_id(g))
-    }
-
     /// The named graphs of the store, sorted by node ID.
     pub(crate) fn named_graphs(&self) -> Vec<Arc<str>> {
         self.index().graphs.clone()
+    }
+
+    /// The number of distinct neighbors of `t`, outgoing or incoming (0 for a term that is not
+    /// a node): how many edges a triple pattern with `t` at that end reads.
+    pub(crate) fn degree(&self, t: Tid, outgoing: bool) -> u64 {
+        match t.handle() {
+            Some(h) if outgoing => self.src.state.out(h).len() as u64,
+            Some(h) => self.src.state.inc(h).len() as u64,
+            None => 0,
+        }
     }
 
     /// The number of triples with predicate `p` (any graph) if the index exists, else a
@@ -720,11 +725,5 @@ impl Store {
             .find(id)
             .map(Tid::node)
             .or_else(|| self.lookup_extra(id))
-    }
-
-    /// The graph name of an edge key.
-    #[allow(dead_code)]
-    pub(crate) fn graph_of_key(&mut self, key: &str) -> Option<Tid> {
-        self.key_graph(key)
     }
 }

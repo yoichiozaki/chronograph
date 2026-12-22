@@ -1311,18 +1311,3 @@ impl Num {
         }
     }
 }
-
-/// Evaluates a constant expression (no variables), for templates and tests.
-#[allow(dead_code)]
-pub(crate) fn constant(store: &mut Store, e: &CExpr) -> Result<Option<Tid>> {
-    let mut ev = Eval::new(
-        store,
-        0,
-        super::eval::Dataset {
-            default: super::store::GraphSel::Default,
-            named: None,
-        },
-        super::eval::Settings::default(),
-    );
-    ev.value_tid(e, &[])
-}

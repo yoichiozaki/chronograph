@@ -5,7 +5,8 @@
 //! and a pattern with only the predicate bound reads an index of edge keys built on first use
 //! and kept with the snapshot. Named graphs are the graph part of edge keys, and the
 //! annotations folded into edge attributes are queried as the reifier triples they stand for
-//! (`?r rdf:reifies <<( ?s ?p ?o )>> ; :source ?x`), exactly as `rdf::serialize` writes them.
+//! (`?r rdf:reifies ?t ; :source ?x`, with `?t` the triple term), exactly as `rdf::serialize`
+//! writes them.
 //!
 //! Supported: the prologue; `SELECT`, `ASK`, `CONSTRUCT` (with `CONSTRUCT WHERE`) and
 //! `DESCRIBE` (concise bounded descriptions); `OPTIONAL`, `UNION`, `MINUS`, `FILTER`, `BIND`,
@@ -13,9 +14,10 @@
 //! `GROUP BY`, `HAVING` and the aggregates `COUNT`, `SUM`, `MIN`, `MAX`, `AVG`, `SAMPLE` and
 //! `GROUP_CONCAT`; `ORDER BY`, `DISTINCT`, `REDUCED`, `LIMIT` and `OFFSET`; `FROM`,
 //! `FROM NAMED` and `GRAPH`; the built-in functions of section 17.4 and the XSD casts. Not
-//! supported: `SERVICE` (federation), `LOAD`, entailment regimes, and, until the regular
-//! expression engine shared with SHACL is wired in, `REGEX` and `REPLACE` (a query that
-//! evaluates them fails with an error that says so).
+//! supported: `SERVICE` (federation), `LOAD`, entailment regimes, the SPARQL 1.2 syntax (triple
+//! terms and annotations in patterns), and, until the regular expression engine shared with
+//! SHACL is wired in, `REGEX` and `REPLACE` (a query that evaluates them fails with an error
+//! that says so).
 //!
 //! Without `ORDER BY` the order of solutions is still deterministic: it depends only on the
 //! query, its options and the content of the snapshot.

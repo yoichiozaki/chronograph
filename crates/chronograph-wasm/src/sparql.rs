@@ -1,0 +1,334 @@
+//! The SPARQL operations of the protocol (see `docs/wasm.md`): `sparql_query` and
+//! `sparql_update`.
+
+use chronograph_core::rdf::Term;
+use chronograph_core::sparql::{self, QueryOptions, QueryResult, UpdateOptions};
+use chronograph_core::{Error, Snapshot};
+
+use crate::args::Args;
+use crate::convert::{ApiError, uint};
+use crate::json::{self, Json};
+use crate::library::Output;
+
+/// Converts an engine error, given the request text (for the position of a syntax error).
+pub(crate) type ErrorOf<'e> = &'e dyn Fn(&str, Error) -> ApiError;
+
+fn seed(a: &Args) -> Result<u64, ApiError> {
+    Ok(match a.opt("seed") {
+        Some(_) => a.u64("seed")?,
+        None => 0,
+    })
+}
+
+fn max_solutions(a: &Args) -> Result<Option<u64>, ApiError> {
+    Ok(match a.opt("max_solutions") {
+        Some(_) => Some(a.u64("max_solutions")?),
+        None => None,
+    })
+}
+
+fn owned(s: Option<&str>) -> Option<String> {
+    s.map(str::to_owned)
+}
+
+/// Runs `sparql_query`: the SPARQL 1.1 Query Results JSON Format for `SELECT` and `ASK`, the
+/// triples (node IDs) of `CONSTRUCT` and `DESCRIBE`, or with `"graph": "snapshot"` those triples
+/// as the root snapshot of a new lineage.
+pub(crate) fn query(s: &Snapshot, a: &Args, error: ErrorOf<'_>) -> Result<Output, ApiError> {
+    let text = a.str("query")?;
+    let mut bindings = Vec::new();
+    for (name, id) in a.opt_labels("params")?.unwrap_or_default() {
+        let term = Term::from_node_id(id)
+            .map_err(|e| ApiError::request(format!("{}.{name}: {e}", a.field("params"))))?;
+        bindings.push((name.to_owned(), term));
+    }
+    let options = QueryOptions {
+        base: owned(a.opt_str("base")?),
+        bindings,
+        now: owned(a.opt_str("now")?),
+        seed: seed(a)?,
+        max_solutions: max_solutions(a)?,
+    };
+    let as_snapshot = match a.str_or("graph", "triples")? {
+        "triples" => false,
+        "snapshot" => true,
+        other => {
+            return Err(ApiError::request(format!(
+                "{} must be \"triples\" or \"snapshot\", not {other:?}",
+                a.field("graph")
+            )));
+        }
+    };
+    let message = a.str_or("message", "")?;
+    let result = sparql::query(s, text, &options).map_err(|e| error(text, e))?;
+    Ok(match &result {
+        QueryResult::Graph(_) if as_snapshot => Output::Snapshot(result.to_snapshot(message)?),
+        QueryResult::Graph(triples) => Output::Value(json::obj([(
+            "triples",
+            Json::Arr(
+                triples
+                    .iter()
+                    .map(|t| {
+                        Json::Arr(vec![
+                            Json::Str(t.subject().to_node_id()),
+                            Json::Str(t.predicate().as_str().to_owned()),
+                            Json::Str(t.object().to_node_id()),
+                        ])
+                    })
+                    .collect(),
+            ),
+        )])),
+        _ if as_snapshot => {
+            return Err(ApiError::request(format!(
+                "{}: only CONSTRUCT and DESCRIBE results are graphs",
+                a.field("graph")
+            )));
+        }
+        _ => Output::Value(
+            json::parse(&result.to_json()?)
+                .map_err(|e| ApiError::request(format!("results JSON: {e}")))?,
+        ),
+    })
+}
+
+/// What `sparql_update` committed: the child snapshot, whether it has its parent's content, and
+/// the counts of the request.
+pub(crate) struct Updated {
+    pub(crate) child: Snapshot,
+    pub(crate) unchanged: bool,
+    pub(crate) counts: Vec<(String, Json)>,
+}
+
+/// Runs `sparql_update` on a branch of `parent` and commits it.
+pub(crate) fn update(parent: &Snapshot, a: &Args, error: ErrorOf<'_>) -> Result<Updated, ApiError> {
+    let text = a.str("update")?;
+    let options = UpdateOptions {
+        base: owned(a.opt_str("base")?),
+        now: owned(a.opt_str("now")?),
+        seed: seed(a)?,
+        max_solutions: max_solutions(a)?,
+    };
+    let (message, timestamp) = (a.str_or("message", "")?, a.opt_i64("timestamp")?);
+    let mut g = parent.branch();
+    let stats = sparql::update(&mut g, text, &options).map_err(|e| error(text, e))?;
+    let unchanged = !g.has_uncommitted_edits();
+    let child = match timestamp {
+        Some(t) => g.commit_at(message, t)?,
+        None => g.commit(message),
+    };
+    let count = |n: usize| uint(n as u128);
+    let counts = vec![
+        ("operations".to_string(), count(stats.operations)),
+        ("deleted".to_string(), count(stats.deleted)),
+        ("inserted".to_string(), count(stats.inserted)),
+    ];
+    Ok(Updated {
+        child,
+        unchanged,
+        counts,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Session;
+    use crate::json::{self, Json};
+
+    fn call(s: &mut Session, request: &str) -> Json {
+        json::parse(&s.handle(request)).expect("JSON response")
+    }
+
+    fn ok(s: &mut Session, request: &str) -> Json {
+        let r = call(s, request);
+        r.get("ok").unwrap_or_else(|| panic!("{r:?}")).clone()
+    }
+
+    fn err(s: &mut Session, request: &str) -> Json {
+        let r = call(s, request);
+        r.get("error").unwrap_or_else(|| panic!("{r:?}")).clone()
+    }
+
+    fn int(j: &Json) -> i128 {
+        match j {
+            Json::Int(i) => *i,
+            other => panic!("not an integer: {other:?}"),
+        }
+    }
+
+    fn text(j: &Json) -> &str {
+        match j {
+            Json::Str(s) => s,
+            other => panic!("not a string: {other:?}"),
+        }
+    }
+
+    const DATA: &str = r#"<http://ex/a> <http://ex/knows> <http://ex/b> .\n<http://ex/b> <http://ex/knows> <http://ex/c> .\n<http://ex/c> <http://ex/age> \"41\"^^<http://www.w3.org/2001/XMLSchema#integer> ."#;
+
+    fn load(s: &mut Session) -> i128 {
+        let parsed = ok(
+            s,
+            &format!(r#"{{"op":"rdf_parse","data":"{DATA}","format":"nt"}}"#),
+        );
+        int(parsed.at("snapshot"))
+    }
+
+    #[test]
+    fn queries_return_results_json_triples_or_snapshots() {
+        let mut s = Session::new();
+        let h = load(&mut s);
+        let select = ok(
+            &mut s,
+            &format!(
+                r#"{{"op":"sparql_query","snapshot":{h},"query":"SELECT ?x {{ ?who <http://ex/knows>+ ?x }} ORDER BY ?x","params":{{"who":"http://ex/a"}}}}"#
+            ),
+        );
+        assert_eq!(
+            select.to_text(),
+            r#"{"head":{"vars":["x"]},"results":{"bindings":[{"x":{"type":"uri","value":"http://ex/b"}},{"x":{"type":"uri","value":"http://ex/c"}}]}}"#
+        );
+        let ask = ok(
+            &mut s,
+            &format!(
+                r#"{{"op":"sparql_query","snapshot":{h},"query":"ASK {{ ?s <http://ex/age> ?a FILTER(?a > 40) }}"}}"#
+            ),
+        );
+        assert_eq!(ask.to_text(), r#"{"head":{},"boolean":true}"#);
+        let construct = r#""query":"CONSTRUCT { ?y <http://ex/knownBy> ?x } WHERE { ?x <http://ex/knows> ?y }""#;
+        let triples = ok(
+            &mut s,
+            &format!(r#"{{"op":"sparql_query","snapshot":{h},{construct}}}"#),
+        );
+        assert_eq!(
+            triples.to_text(),
+            r#"{"triples":[["http://ex/b","http://ex/knownBy","http://ex/a"],["http://ex/c","http://ex/knownBy","http://ex/b"]]}"#
+        );
+        let snapshot = ok(
+            &mut s,
+            &format!(
+                r#"{{"op":"sparql_query","snapshot":{h},{construct},"graph":"snapshot","message":"inverse"}}"#
+            ),
+        );
+        assert_eq!(text(snapshot.at("message")), "inverse");
+        assert_eq!(int(snapshot.at("edges")), 2);
+        let now = ok(
+            &mut s,
+            &format!(
+                r#"{{"op":"sparql_query","snapshot":{h},"query":"SELECT (YEAR(NOW()) AS ?y) (RAND() AS ?r) {{}}","now":"2026-01-02T03:04:05Z","seed":7}}"#
+            ),
+        );
+        assert!(now.to_text().contains(r#""value":"2026""#), "{now:?}");
+        assert_eq!(s.live_handles(), (2, 0));
+    }
+
+    #[test]
+    fn updates_commit_a_child_with_counts() {
+        let mut s = Session::new();
+        let h = load(&mut s);
+        let updated = ok(
+            &mut s,
+            &format!(
+                r#"{{"op":"sparql_update","parent":{h},"update":"DELETE {{ ?s <http://ex/age> ?a }} INSERT {{ ?s <http://ex/age> ?b }} WHERE {{ ?s <http://ex/age> ?a BIND(?a + 1 AS ?b) }} ; INSERT DATA {{ GRAPH <http://ex/g> {{ <http://ex/c> <http://ex/knows> <http://ex/a> }} }}","message":"birthday","timestamp":9}}"#
+            ),
+        );
+        assert_eq!(
+            (
+                int(updated.at("operations")),
+                int(updated.at("deleted")),
+                int(updated.at("inserted"))
+            ),
+            (2, 1, 2)
+        );
+        assert_eq!(text(updated.at("message")), "birthday");
+        assert_eq!(int(updated.at("timestamp")), 9);
+        let child = int(updated.at("snapshot"));
+        let age = ok(
+            &mut s,
+            &format!(
+                r#"{{"op":"sparql_query","snapshot":{child},"query":"SELECT ?a ?g {{ <http://ex/c> <http://ex/age> ?a GRAPH ?g {{ ?x ?p ?y }} }}"}}"#
+            ),
+        );
+        assert!(age.to_text().contains(r#""value":"42""#), "{age:?}");
+        assert!(
+            age.to_text().contains(r#""value":"http://ex/g""#),
+            "{age:?}"
+        );
+        // An update that changes nothing commits a child with its parent's content.
+        let same = ok(
+            &mut s,
+            &format!(
+                r#"{{"op":"sparql_update","parent":{h},"update":"DELETE DATA {{ <http://ex/x> <http://ex/p> <http://ex/y> }}"}}"#
+            ),
+        );
+        assert_eq!(
+            same.at("digest"),
+            ok(&mut s, &format!(r#"{{"op":"info","snapshot":{h}}}"#)).at("digest")
+        );
+        assert_eq!(s.live_handles(), (3, 0));
+    }
+
+    #[test]
+    fn errors_have_classes_and_javascript_positions() {
+        let mut s = Session::new();
+        let h = load(&mut s);
+        // The offset counts UTF-16 code units, as JavaScript strings do.
+        let e = err(
+            &mut s,
+            &format!(
+                r#"{{"op":"sparql_query","snapshot":{h},"query":"SELECT * {{ <http://ex/\ud83d\ude00> ?p ?o ) }}"}}"#
+            ),
+        );
+        assert_eq!(text(e.at("name")), "QuerySyntaxError");
+        assert_eq!(int(e.at("position")), 32);
+        let e = err(
+            &mut s,
+            &format!(
+                r#"{{"op":"sparql_update","parent":{h},"update":"INSERT DATA {{ <http://ex/x> <http://ex/p> 1 }} ; DROP GRAPH <http://ex/missing>"}}"#
+            ),
+        );
+        assert_eq!(text(e.at("name")), "InvalidValueError");
+        let e = err(
+            &mut s,
+            &format!(
+                r#"{{"op":"sparql_query","snapshot":{h},"query":"SELECT * {{ ?s ?p ?o FILTER REGEX(STR(?o), \"4\") }}"}}"#
+            ),
+        );
+        assert!(text(e.at("message")).contains("REGEX"), "{e:?}");
+        let e = err(
+            &mut s,
+            &format!(
+                r#"{{"op":"sparql_query","snapshot":{h},"query":"SELECT * {{ ?a ?p ?b . ?c ?q ?d }}","max_solutions":5}}"#
+            ),
+        );
+        assert_eq!(text(e.at("name")), "LimitExceededError");
+        let e = err(
+            &mut s,
+            &format!(
+                r#"{{"op":"sparql_query","snapshot":{h},"query":"ASK {{}}","graph":"snapshot"}}"#
+            ),
+        );
+        assert_eq!(text(e.at("name")), "RequestError");
+        let e = err(
+            &mut s,
+            &format!(
+                r#"{{"op":"sparql_query","snapshot":{h},"query":"ASK {{}}","params":{{"x":"not a term\n"}}}}"#
+            ),
+        );
+        assert_eq!(text(e.at("name")), "RequestError");
+        let simple = ok(
+            &mut s,
+            r#"{"op":"create","edits":[{"op":"add_node","id":"http://a"}]}"#,
+        );
+        let g = int(simple.at("snapshot"));
+        let e = err(
+            &mut s,
+            &format!(r#"{{"op":"sparql_query","snapshot":{g},"query":"ASK {{ ?s ?p ?o }}"}}"#),
+        );
+        assert_eq!(text(e.at("name")), "GraphKindError");
+        let e = err(
+            &mut s,
+            &format!(r#"{{"op":"sparql_query","snapshot":{h},"query":"ASK {{}}","bogus":1}}"#),
+        );
+        assert!(text(e.at("message")).contains("unknown field request.bogus"));
+        assert_eq!(s.live_handles(), (2, 0));
+    }
+}
