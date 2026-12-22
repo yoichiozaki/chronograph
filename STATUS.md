@@ -19,15 +19,26 @@ It also showed what was missing: RDF I/O, reasoning, validation, alignment and S
 
 | Item | Wave | Decision | State |
 |---|---|---|---|
-| [#259](https://github.com/yoichiozaki/chronograph/issues/259) RDF 1.2 interchange, RDFC-1.0 | 1 | 64 | in progress |
-| [#260](https://github.com/yoichiozaki/chronograph/issues/260) Incremental Datalog | 1 | 65 | in progress |
-| [#261](https://github.com/yoichiozaki/chronograph/issues/261) Cypher updates and read pipeline | 1 | 66 | in progress |
-| [#262](https://github.com/yoichiozaki/chronograph/issues/262) Exact LP, multicommodity flows (#257) | 1 | 67 | in progress |
-| [#263](https://github.com/yoichiozaki/chronograph/issues/263) Ontology toolkit (RDFS / OWL 2 RL, alignment, repair) | 2 | 68 | waits for #259, #260 |
-| [#264](https://github.com/yoichiozaki/chronograph/issues/264) SHACL Core, incremental | 2 | 69 | waits for #259 |
-| [#265](https://github.com/yoichiozaki/chronograph/issues/265) SPARQL 1.1 queries and updates | 2 | 70 | waits for #259 |
-| [#266](https://github.com/yoichiozaki/chronograph/issues/266) Standing Cypher queries | 2 | 71 | waits for #261 |
+| [#259](https://github.com/yoichiozaki/chronograph/issues/259) RDF 1.2 interchange, RDFC-1.0 | 1 | 64 | merged (`92c47fb`) |
+| [#260](https://github.com/yoichiozaki/chronograph/issues/260) Incremental Datalog | 1 | 65 | merged (`84d5088`) |
+| [#261](https://github.com/yoichiozaki/chronograph/issues/261) Cypher updates and read pipeline | 1 | 66 | merged (`7ded3aa`) |
+| [#262](https://github.com/yoichiozaki/chronograph/issues/262) Exact LP, multicommodity flows (#257) | 1 | 67 | merged (`5d4543e`) |
+| [#263](https://github.com/yoichiozaki/chronograph/issues/263) Ontology toolkit (RDFS / OWL 2 RL, alignment, repair) | 2 | 68 | in progress |
+| [#264](https://github.com/yoichiozaki/chronograph/issues/264) SHACL Core, incremental | 2 | 69 | in progress |
+| [#265](https://github.com/yoichiozaki/chronograph/issues/265) SPARQL 1.1 queries and updates | 2 | 70 | in progress |
+| [#266](https://github.com/yoichiozaki/chronograph/issues/266) Standing Cypher queries | 2 | 71 | in progress |
 | [#267](https://github.com/yoichiozaki/chronograph/issues/267) Ontology Studio (WebAssembly demo) | 3 | 72 | waits for #259, #260, #263–#265 |
+
+Wave 1 evidence on `main` at `b9dd696` (local, Windows, i7-12700K):
+- `python scripts\verify.py --profile quick`: PASS 18/18 (`build/evidence/quick-20261222T134307Z`), 728 Rust tests passed, 4 ignored.
+- `--profile dist --pythons 3.13`: PASS 24/24 (`build/evidence/dist-20261222T134502Z`), 455 Python tests ran, 1 skipped.
+
+The merges needed three integration fixes:
+- the zdiff3 conflict hunks of #260 split a test and a `Mutation(...)` (`a469d54`);
+- the TCK ships in the sdist (`6b76dd7`);
+- the RDF benchmark test now takes the serial lock (`b9dd696`).
+
+RDF's `Error::WorkLimitExceeded` was folded into Datalog's `Error::LimitExceeded`, both raised in Python as `LimitExceededError`. Mutation controls: 81.
 
 Each item is built in its own worktree (`..\cg-wt\issue-N`, branch `issue/N-*`) from `main`, then
 merged and verified here. Next commands after each merge:
