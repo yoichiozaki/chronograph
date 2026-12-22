@@ -57,7 +57,7 @@
 //! `~ r {| ... |}`, directional language tags `@en--ltr` and `VERSION`. IRIs are checked against
 //! RFC 3987 and relative references resolved with RFC 3986 §5.2; language tags must be
 //! well-formed (BCP 47) and are stored in lower case. Errors carry the line, column and byte
-//! offset ([`Error::RdfSyntax`](crate::Error::RdfSyntax)). Nesting deeper than [`MAX_NESTING`]
+//! offset ([`Error::RdfSyntax`]). Nesting deeper than [`MAX_NESTING`]
 //! levels is rejected. Empty named graphs are not represented (a dataset is a set of quads).
 //! RDF/XML, JSON-LD and generalized RDF (literals as subjects) are not supported.
 
@@ -264,7 +264,7 @@ pub fn write(dataset: &Dataset, format: Format, prefixes: &Prefixes) -> Result<S
     }
 }
 
-/// Writes the RDF a snapshot holds ([`to_dataset`], then [`write`]); `prefixes` extend
+/// Writes the RDF a snapshot holds ([`to_dataset`], then [`write`](fn@write)); `prefixes` extend
 /// [`default_prefixes`].
 pub fn serialize(snapshot: &Snapshot, format: Format, prefixes: &Prefixes) -> Result<String> {
     if matches!(format, Format::NTriples | Format::NQuads) {
