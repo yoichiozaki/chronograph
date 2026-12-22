@@ -63,6 +63,8 @@ QUERY = "crates/chronograph-core/src/query/exec.rs"
 INCREMENTAL = "crates/chronograph-core/src/incremental.rs"
 WASM_CONVERT = "crates/chronograph-wasm/src/convert.rs"
 WASM_API = "crates/chronograph-wasm/src/api.rs"
+DATALOG = "crates/chronograph-core/src/datalog/eval.rs"
+DATALOG_API = "crates/chronograph-core/src/datalog/mod.rs"
 
 MUTATIONS = [
     Mutation(
@@ -464,6 +466,78 @@ MUTATIONS = [
         "            });",
         "tests::an_edit_at_a_hub_copies_one_block_and_shares_the_rest",
         target="lib",
+    ),
+    Mutation(
+        "Datalog deletion never rederives facts that still have another derivation",
+        DATALOG,
+        "                if found {\n                    fresh.entry(*r).or_default().insert(t.clone());",
+        "                if false && found {\n                    fresh.entry(*r).or_default().insert(t.clone());",
+        "datalog_deletion_rederives_facts_with_another_derivation",
+    ),
+    Mutation(
+        "Datalog deletion keeps a fact supported by premises of its own rank",
+        DATALOG,
+        "                        if m >= max {",
+        "                        if m > max {",
+        "datalog_facts_that_only_support_each_other_are_deleted",
+    ),
+    Mutation(
+        "Datalog deletion does not recheck the facts derived through a deleted fact",
+        DATALOG,
+        "                    queue.insert((rank, rel, g));",
+        "                    let _ = (rank, rel, g);",
+        "datalog_deletions_reach_facts_derived_through_deleted_ones",
+    ),
+    Mutation(
+        "Datalog counting reads every other literal in the new version (joint changes counted twice)",
+        DATALOG,
+        "                ctx.split = Split::At(i);",
+        "                ctx.split = Split::At(usize::MAX);",
+        "datalog_counting_counts_a_derivation_gained_twice_once",
+    ),
+    Mutation(
+        "Datalog ignores changes of negated relations",
+        DATALOG,
+        "                    if was != is {\n                        out.push((key, if is { 1 } else { -1 }));",
+        "                    if false && was != is {\n                        out.push((key, if is { 1 } else { -1 }));",
+        "datalog_negation_follows_the_negated_relation",
+    ),
+    Mutation(
+        "Datalog looks for an aggregate's lost matches in the new version",
+        DATALOG,
+        "                ctx.split = if *sign < 0 { Split::Old } else { Split::New };",
+        "                ctx.split = if *sign < 0 { Split::New } else { Split::New };",
+        "datalog_aggregate_groups_follow_lost_matches",
+    ),
+    Mutation(
+        "the conservative Datalog policy maintains deletions without reporting a rebuild",
+        DATALOG_API,
+        "edb::first_deletion(meta, &names, target.is_multigraph(), used)",
+        "edb::first_deletion(meta, &names, target.is_multigraph(), used).filter(|_| false)",
+        "datalog_conservative_policy_rebuilds_after_a_deletion",
+    ),
+    Mutation(
+        "Datalog results cached by version depth (shared sibling state)",
+        DATALOG_API,
+        "    pub fn at(&self, target: &Snapshot) -> Result<Self> {\n",
+        "    pub fn at(&self, target: &Snapshot) -> Result<Self> {\n"
+        "        static SHARED: std::sync::Mutex<Vec<(u64, Datalog)>> = std::sync::Mutex::new(Vec::new());\n"
+        "        if let Some((_, hit)) = SHARED.lock().unwrap().iter().find(|(d, _)| *d == target.depth()) {\n"
+        "            return Ok(hit.clone());\n"
+        "        }\n"
+        "        let out = self.at_uncached(target)?;\n"
+        "        SHARED.lock().unwrap().push((target.depth(), out.clone()));\n"
+        "        Ok(out)\n"
+        "    }\n\n"
+        "    fn at_uncached(&self, target: &Snapshot) -> Result<Self> {\n",
+        "datalog_sibling_results_are_independent",
+    ),
+    Mutation(
+        "Datalog explanations accept premises of any rank (a fact can justify itself)",
+        DATALOG,
+        "            (StratumKind::Recursive, Some(r)) => Some((&in_s[..], *r)),",
+        "            (StratumKind::Recursive, Some(r)) => Some((&in_s[..], r.saturating_add(u64::MAX))),",
+        "datalog_explanations_never_justify_a_fact_by_itself",
     ),
 ]
 
