@@ -59,6 +59,7 @@ __all__ = [
     "ParallelEdgeExistsError",
     "ParallelEdgeNotFoundError",
     "QuerySyntaxError",
+    "RdfSyntaxError",
     "RefConflictError",
     "RefNotFoundError",
     "ReplayConflictError",
@@ -293,6 +294,26 @@ class QuerySyntaxError(InvalidValueError):
     def position(self) -> int:
         """The character offset of the problem in the query text."""
         return int(self.args[1])
+
+
+class RdfSyntaxError(InvalidValueError):
+    """An RDF document given to :mod:`chronograph.rdf` is malformed (or not UTF-8): ``str(error)``
+    says what was expected, :attr:`line`, :attr:`column` and :attr:`offset` where."""
+
+    @property
+    def line(self) -> int:
+        """The line of the problem (1-based)."""
+        return int(self.args[1])
+
+    @property
+    def column(self) -> int:
+        """The column of the problem (1-based, in characters)."""
+        return int(self.args[2])
+
+    @property
+    def offset(self) -> int:
+        """The byte offset of the problem in the UTF-8 document (0-based)."""
+        return int(self.args[3])
 
 
 class RepositoryError(ChronographError, OSError):

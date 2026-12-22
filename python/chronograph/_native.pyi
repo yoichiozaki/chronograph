@@ -17,6 +17,7 @@ from chronograph._types import AttrInput, AttrValue
 
 __all__ = [
     "SNAPSHOT_FORMAT_VERSION",
+    "_RDF_ATTRIBUTE_NAMESPACE",
     "CommitInfo",
     "Components",
     "CoreNumbers",
@@ -42,6 +43,22 @@ __all__ = [
     "_open_repository",
     "_pagerank",
     "_query",
+    "_rdf_blank",
+    "_rdf_canonicalize",
+    "_rdf_compact",
+    "_rdf_compare",
+    "_rdf_double",
+    "_rdf_expand",
+    "_rdf_iri",
+    "_rdf_literal",
+    "_rdf_load_into",
+    "_rdf_parse",
+    "_rdf_parse_quads",
+    "_rdf_quads",
+    "_rdf_serialize",
+    "_rdf_term",
+    "_rdf_triple",
+    "_rdf_xsd",
     "_snapshot_from_bytes",
     "_static_triangles",
     "adamic_adar_index",
@@ -1194,6 +1211,52 @@ def _open_remote_repository(url: str, token: str | None, timeout: float) -> Remo
 def _query(
     snapshot: Snapshot, text: str, params: Mapping[str, AttrInput | None] | None = None
 ) -> tuple[list[str], list[tuple[AttrValue | None, ...]]]: ...
+
+# RDF interchange (wrapped by chronograph.rdf).
+
+_RDF_ATTRIBUTE_NAMESPACE: str
+
+def _rdf_parse(
+    data: str | Buffer, format: str, base: str | None = None, message: str = "", work_limit: int | None = None
+) -> Snapshot: ...
+def _rdf_parse_quads(
+    data: str | Buffer, format: str, base: str | None = None
+) -> list[tuple[str, str, str, str | None]]: ...
+def _rdf_load_into(
+    graph: Graph, data: str | Buffer, format: str, base: str | None = None, work_limit: int | None = None
+) -> None: ...
+def _rdf_serialize(snapshot: Snapshot, format: str, prefixes: Sequence[tuple[str, str]]) -> str: ...
+def _rdf_canonicalize(
+    source: Snapshot | str | Buffer,
+    format: str | None = None,
+    base: str | None = None,
+    hash: str = "sha256",
+    work_limit: int | None = None,
+) -> str: ...
+def _rdf_quads(snapshot: Snapshot) -> list[tuple[str, str, str, str | None]]: ...
+def _rdf_term(
+    node_id: str,
+) -> tuple[
+    Literal["iri", "blank", "literal", "triple"],
+    str,
+    str | None,
+    str | None,
+    Literal["ltr", "rtl"] | None,
+    str | None,
+    str | None,
+    str | None,
+]: ...
+def _rdf_iri(value: str) -> str: ...
+def _rdf_blank(label: str) -> str: ...
+def _rdf_literal(
+    lexical: str, datatype: str | None = None, language: str | None = None, direction: str | None = None
+) -> str: ...
+def _rdf_triple(subject: str, predicate: str, object: str) -> str: ...
+def _rdf_xsd(lexical: str, datatype: str) -> tuple[str, str, float | None] | None: ...
+def _rdf_compare(a: str, b: str) -> Literal[-1, 0, 1] | None: ...
+def _rdf_double(x: float) -> str: ...
+def _rdf_expand(curie: str, prefixes: Sequence[tuple[str, str]]) -> str: ...
+def _rdf_compact(iri: str, prefixes: Sequence[tuple[str, str]]) -> str | None: ...
 
 # Algorithm library (re-exported by chronograph.algorithms).
 

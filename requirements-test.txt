@@ -6,3 +6,9 @@ networkx==3.6.1; python_version < "3.12"
 # NumPy exercises the NumPy conversions of from_networkx on one interpreter, where scripts/verify.py
 # requires it (CHRONOGRAPH_REQUIRE_NUMPY=1); the other versions test the package without it.
 numpy==2.5.5; python_version == "3.13"
+# rdflib is the independent RDF oracle of tests/python/test_rdf.py (graph isomorphism). It and
+# its only dependency, pyparsing, are pure Python (any CPython >= 3.9, GIL or free-threaded), so
+# one pin serves every interpreter; pyparsing is pinned below its newest release (3.3.4), which
+# is within the 7-day cooldown.
+rdflib==7.6.0
+pyparsing==3.3.3
