@@ -755,3 +755,76 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       events (84 flows, 53 s), not for the planning samples: at about 0.6 s per flow against
       about a millisecond per incremental single-commodity update, the planner stays
       single-commodity.
+71. **Standing queries: delta queries from every changed element, results in persistent B+ trees
+    ordered by match keys, recomputation wherever maintenance would not be exact (issue #266).**
+    `standing_query` evaluates a read query once and moves with `at` like the other indexes
+    ([standing queries](standing-queries.md)). Its result always equals `query` on the version:
+    the same rows in the same order, and the same errors. `changes` and `timeline` return change
+    feeds. It is a dedicated type, like the built-in indexes, rather than an
+    `IncrementalAlgorithm`, because it carries more than a state beside the version: the
+    compiled statement, its policy, the budget of its history, per-update stats and the feed
+    recorded by the update.
+    - **Delta queries.** A match whose elements did not change, as far as the query reads them
+      (the attributes it reads; weights and degrees only if it reads them), exists in both
+      versions or in neither, with the same values. The others are found with delta queries in
+      the style of Graphflow's Delta Generic Join (Kankanamge, Sahu, Mhedhbi, Chen and
+      Salihoglu, SIGMOD 2017): one per step of the patterns and changed element that the step can
+      bind (a node at a pattern's start, an edge in each orientation the step allows, a node
+      reached through an unchanged edge), binding the steps before it to unchanged elements only
+      and the steps after it freely. A match is therefore found once, from the first step that
+      binds a changed element, even when a batch changes several of its elements. Run on the
+      previous version, the delta queries find the lost matches; on the target, the gained ones.
+      Unlike Delta Generic Join, which joins every delta query in an order of its own, the search
+      first finds the unchanged prefixes before the seed and then runs the query's own
+      depth-first search forced through the prefix and the seed. Every check (labels,
+      properties, `WHERE` conjuncts) is then evaluated on exactly the changed partial matches
+      that `query` evaluates it on, so an update meets an error (an overflow, a type error)
+      exactly when `query` does, and then returns `query`'s own error.
+    - **Graph access.** The matcher reads the version's persistent state through lineage-stable
+      node handles. Rejected: the dense adjacency that `query` builds for a snapshot, which costs
+      `O(n + m)` per version (about 2.5 ms on the 20,000-node benchmark graph, where a one-edit
+      update takes 0.05–0.14 ms).
+    - **Keys and order.** A match's key is the node each step chose, compared by ID, plus whether
+      an undirected step took an incoming arc of a directed graph. Ordering by key reproduces the
+      order in which `query` enumerates matches. The result is a persistent B+ tree of rows keyed
+      by their `ORDER BY` values and the key of their first match, so ties come out in
+      enumeration order as from a stable sort. The tree takes its comparator per operation,
+      because IDs order handles through the names of each version. `SKIP` and `LIMIT` are applied
+      by position when the result is read. An update copies the tree nodes it writes; versions
+      and siblings share the rest. Rejected: sorted vectors (a full copy per update) and hash
+      maps (no order).
+    - **Aggregation and `DISTINCT`.** A persistent tree of groups, each with its members by key.
+      `count(*)`, `count(x)` and `sum` of integers are maintained through counts. The other
+      aggregates are computed again from the members of the groups whose matches changed, in
+      key order. That includes `sum` of floats, because its rounding depends on the order of the
+      additions. A group's row is evaluated on its first member with the aggregate calls
+      replaced by their values, so an aggregate is evaluated only where `query` evaluates it
+      (in a `CASE`, only in the branch taken). An update applies all removals before all
+      insertions: the property tests found that otherwise, when a match moved between groups,
+      the row of the group it joined could collide with the row of the group it left, both keyed
+      by that match. Rejected: counts without members, which can neither recompute `min`, `max`
+      or `collect` nor find a group's first member.
+    - **Change feeds** are the multiset difference of the two results (of the pages, for paged
+      queries). Their rows are in a fixed order of values, because the result's order does not
+      say which of two equal rows changed; the property tests found feeds in result order
+      ill-defined for duplicate rows. The update records the feed between a version and the one
+      `at` derived from it; between other versions it is computed from both results.
+    - **Recomputation.** `OPTIONAL MATCH`, `UNWIND`, `WITH`, `UNION`, variable-length
+      relationships, pattern predicates, `EXISTS` subqueries and a relationship variable used
+      twice make a query that is evaluated from scratch on every version, with the construct as
+      the reason. So is a query whose full evaluation raises an error that `query` does not,
+      because the error lies beyond the `SKIP` and `LIMIT` page where `query` stops. Rejected:
+      incremental support for these constructs in this issue; each needs its own delta rules,
+      and a wrong rule would break the equality with `query`.
+    - **Policies and budget.** Conservative, the default, maintains insertions and rebuilds, with
+      the first such change as the reason, on a removed node or edge, a changed weight the query
+      reads, or a changed attribute it reads of an element that existed before; dynamic
+      maintains everything. The budget is the work of the last full evaluation in the history
+      (at least 4,096 units): an update that would do more work than evaluating from scratch
+      rebuilds.
+    - **Costs** ([performance](performance.md#standing-queries-05)). One edit was 163–4,038
+      times faster than a fresh query on the benchmark graph, 100 edits 13–231 times. Building
+      costs 1.2–1.7 times a fresh query, because every match is kept with its key: for
+      aggregation and `DISTINCT` every match of every group, and for paged queries every match,
+      not only the page. Patterns that a seed does not reach (`MATCH (a)-->(b), (c)`) and steps
+      before a seed that join on nothing are enumerated as `query` enumerates them.

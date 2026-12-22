@@ -1,0 +1,209 @@
+# Standing queries
+
+`cg.standing_query(snapshot, text, params=None, *, policy="conservative")` (Rust
+`chronograph_core::StandingQuery`) evaluates a [query](query.md) once and returns a
+`StandingQuery` that follows versions like an index: `at(target)` moves it to a descendant
+version by evaluating only the matches that involve changed elements. Its `result` always equals
+`cg.query(target, text, params)` — the same rows in the same order — and `changes(other)` lists
+the rows that appeared and disappeared between two versions.
+
+```python
+import chronograph as cg
+
+g = cg.Graph(directed=True)
+g.add_node("Tokyo", {"label": "City"})
+g.add_node("Osaka", {"label": "City"})
+g.add_node("Kyoto", {"label": "City"})
+g.add_edges([("Tokyo", "Osaka", 5), ("Osaka", "Kyoto", 1)])
+v1 = g.commit("v1")
+
+trips = cg.standing_query(v1, "MATCH (a:City)-[r]->(b)-[s]->(c) RETURN a, c, weight(r) + weight(s) AS km", policy="dynamic")
+assert trips.result.rows == (("Tokyo", "Kyoto", 6),)
+
+g.add_edge("Kyoto", "Tokyo", 2)
+g.set_weight("Tokyo", "Osaka", 4)
+v2 = g.commit("v2")
+later = trips.at(v2)
+assert later.mode == "incremental"
+assert later.result == cg.query(v2, trips.text)
+assert later.result.rows == (("Kyoto", "Osaka", 6), ("Osaka", "Tokyo", 3), ("Tokyo", "Kyoto", 5))
+
+changes = trips.changes(later)
+assert changes.added.rows == (("Kyoto", "Osaka", 6), ("Osaka", "Tokyo", 3), ("Tokyo", "Kyoto", 5))
+assert changes.removed.rows == (("Tokyo", "Kyoto", 6),)
+assert later.stats["seeds"] > 0 and later.stats["delta_rows"] == 4  # 1 match lost, 3 gained
+```
+
+## What is maintained
+
+| Construct | |
+|---|---|
+| `MATCH` (one or more clauses) | fixed-length patterns of any shape — chains, cycles, several patterns joined by shared variables — with labels, property maps, relationship types and directions; relationship isomorphism within a clause, as for `query` |
+| `WHERE` | any condition on the matched elements, parameters and literals, including label tests and `degree(n)`, `in_degree(n)`, `out_degree(n)` |
+| `RETURN` | items, `DISTINCT`, aggregates, `ORDER BY`, `SKIP`, `LIMIT` |
+
+Every change between the two versions is followed: added and removed nodes and edges, weights
+(when the query reads `weight(r)`), the attributes the query reads (labels are the `label` and
+`labels` attributes, relationship types the `type` attribute; `properties`, `keys` and computed
+indexes read every attribute) and, when it reads a degree, the edges at a node. A multigraph is
+read through its projected edges, as `query` reads it. Changes the query does not read (another
+attribute, or a weight it does not use) leave its matches alone.
+
+`count(*)`, `count(x)` and `sum(x)` of integers are maintained through counts. `min`, `max`,
+`avg`, `collect`, aggregates with `DISTINCT` and `sum` of floats are computed again for the
+groups whose matches changed, from the group's matches in the order of the query, so a `collect`
+lists its values in the order `query` lists them and a float `sum` rounds the same way.
+Aggregates are evaluated only where `query` evaluates them (inside a `CASE`, only in the branch
+taken), so an update raises an aggregate's error exactly when `query` does. `ORDER BY`, `SKIP`
+and `LIMIT` are applied when the result is read.
+
+**Recomputed.** `OPTIONAL MATCH`, `UNWIND`, `WITH`, `UNION`, variable-length relationships,
+pattern predicates and `EXISTS` subqueries make a query that standing queries do not maintain:
+it is evaluated from scratch on every version, `maintained` is `False`, and every `at` reports
+`mode == "rebuild"` with the construct in `stats["reason"]`. A relationship variable used twice
+is recomputed too.
+
+```python
+optional = cg.standing_query(v1, "MATCH (a) OPTIONAL MATCH (a)-->(b:Port) RETURN a, b", policy="dynamic")
+assert not optional.maintained
+moved = optional.at(v2)
+assert moved.mode == "rebuild" and "OPTIONAL MATCH" in moved.stats["reason"]
+assert moved.result == cg.query(v2, optional.text)
+```
+
+## Moving to a version: `at`
+
+`at(target)` takes the same version (the same standing query) or a descendant in the same
+lineage (`LineageError` otherwise), like the other indexes. The result is identical to a fresh
+`query` on the target in every case; `mode` and `stats` say how it was obtained.
+
+| Target | Result |
+|---|---|
+| only insertions on the way (new nodes and edges, with their attributes) | `"incremental"` under both policies |
+| a removed node or edge, or a changed weight or attribute the query reads, `policy="conservative"` | `"rebuild"`; `stats["reason"]` names the first such change |
+| the same, `policy="dynamic"` | `"incremental"` |
+| an update whose work exceeds that of the last full evaluation in the query's history (at least 4,096 units) | `"rebuild"` with that reason |
+| a query that standing queries recompute | `"rebuild"` with the construct as the reason |
+
+An update raises an error exactly when `query` raises one on the target (an overflow, a
+division by zero, a type error), with the same message, and the standing query is unchanged.
+A standing query evaluates every match of its query, so an error in a row that `query` never
+evaluates because it stops after its `SKIP` and `LIMIT` page (see
+[results and errors](query.md#results-and-errors)) is not raised: such a standing query is
+evaluated from scratch (with that reason) until a full evaluation succeeds again, and its
+results stay equal to `query`'s.
+
+`with_policy(policy)` returns the same standing query with another policy for later `at` calls.
+Repeated `at` calls from one version are independent, and every version stays usable.
+
+## Change feeds and timelines
+
+`changes(other)` compares this version's result with `other`'s, a version of the same query
+(text and parameters; `IndexMismatchError` otherwise) anywhere in the lineage: a descendant, an
+ancestor or a sibling. It returns a `QueryChanges` with `version_id` (`other`'s), `added` (the
+rows of `other`'s result that this one lacks) and `removed` (the rows this one has that
+`other`'s lacks), both `QueryResult`s with the query's columns.
+
+- The feed is the **multiset** difference of the two results: a row that occurs twice in one and
+  once in the other counts once. Rows compare by exact value: `1` and `1.0` differ, and floats
+  compare by their bits.
+- **Ordered queries**: the feed ignores positions, so a row that only moves within the order is
+  not a change. **Paged queries** (`SKIP`, `LIMIT`): the feed compares the pages, so a row that
+  enters or leaves the page is a change even if it did not change in the full result.
+- Each list is in a fixed order of rows, not in the result's order (which is not defined for
+  rows that occur twice): column by column, values of different types in the order `None`,
+  booleans, integers, floats, strings, lists, dicts, and values of one type by value (strings in
+  UTF-8 byte order).
+- From a version to one that `at` derived from it, or back, the feed was recorded by the update
+  and costs `O(c log c)` for `c` changed rows; between other versions it is computed from both
+  results, `O(r log r)`.
+
+`timeline(versions)` moves along `versions`, each the same as or a descendant of the one before
+(the first of this version), and returns one `QueryChanges` per version, from the version before:
+
+```python
+g.remove_edge("Osaka", "Kyoto")
+v3 = g.commit("v3")
+steps = trips.timeline([v2, v3])
+assert [s.version_id for s in steps] == [v2.version_id, v3.version_id]
+assert steps[1].removed.rows == (("Osaka", "Tokyo", 3), ("Tokyo", "Kyoto", 5))
+assert steps[1].added.rows == ()
+
+counted = cg.standing_query(v1, "MATCH (a)-->(b) RETURN count(*) AS n")  # conservative
+moved = counted.at(v3)
+assert moved.mode == "rebuild" and moved.stats["reason"].startswith('edge ("Osaka", "Kyoto") removed')
+assert moved.result.value() == 2 and counted.changes(moved).added.rows == ()
+```
+
+## How it works
+
+**Keys.** `query` enumerates matches depth first: the nodes of a pattern's start in ID order,
+the neighbors of an edge step in ID order (on a directed graph `-[]-` takes the outgoing arc
+before the incoming one), the clauses one inside the other, and returns rows in that order unless
+`ORDER BY` sorts them (stably). A standing query gives every match a *key*: the node each step of
+its patterns chose, compared by ID (plus whether `-[]-` took an incoming arc). Node handles are
+lineage-wide, so keys compare the same way on every version, and ordering matches by key
+reproduces the order of `query` exactly. The result is a persistent B+ tree of rows ordered by
+their `ORDER BY` values and then by the key of their (first) match; aggregation and `DISTINCT`
+keep a persistent tree of groups, each with its matches by key.
+
+**Delta queries.** A match whose elements did not change exists in both versions or in neither,
+with the same values. The matches that did change are found with delta queries in the style of
+Delta Generic Join (Kankanamge et al., SIGMOD 2017): for every step of the patterns and every
+changed element that step can bind — a changed node at a pattern's start, a changed edge in each
+orientation the step's direction allows, a changed node reached through an unchanged edge —
+a search finds the *prefixes* that bind the steps before it to unchanged elements only (starting
+from the nodes the seed fixes), and the query's own depth-first search then runs from the
+beginning, forced through that prefix and the seed and free after it. A match is found exactly
+once, from the first of its steps that binds a changed element (inclusion–exclusion within a
+batch: a match with two changed edges, or a new node and its new edge, counts once). Run on the
+previous version this finds the matches lost, on the target the matches gained. Every check
+(labels, properties, `WHERE` conjuncts) is evaluated on exactly the partial matches that `query`
+evaluates it on, which is why errors agree too.
+
+**Cost.** An update costs the work of the delta queries — proportional to the partial matches
+through changed elements, not to the graph — plus `O(log n)` per changed row or group member in
+the persistent result, plus the groups recomputed for `min`, `max`, `avg`, `collect` and
+`DISTINCT` aggregates. Patterns that a seed does not reach (`MATCH (a)-->(b), (c)`) and steps
+before the seed that join on nothing still enumerate what `query` enumerates there. Versions
+share every node of the persistent result an update does not touch (`stats["copied_blocks"]`).
+Each version holds its result's matches: for aggregation and `DISTINCT`, every match of every
+group.
+
+## Stats
+
+`stats` returns a new dict on every access. For a rebuild after an abandoned update the counters
+add up both.
+
+| Key | Meaning |
+|---|---|
+| `mode`, `reason`, `version_steps` | As for the other indexes (see [stats](semantics.md#stats)). |
+| `changed_nodes`, `changed_edges` | Nodes and edges whose state, as far as the query reads it, differs between the two versions. |
+| `seeds` | Seeds the delta queries started from (a changed element at a step that can bind it), in both versions. |
+| `delta_rows` | Matches the delta queries found: lost on the previous version plus gained on the target. |
+| `added_rows`, `removed_rows` | Rows of the change feed from the previous version (of the page, for a paged query); a build counts its rows as added. |
+| `affected_groups` | Groups (aggregation or `DISTINCT`) whose row was evaluated again. |
+| `work` | Candidate nodes and edges the matcher examined, and seeds: in the update, and in the evaluation of a build or rebuild. The update budget is the `work` of the last full evaluation. |
+| `copied_blocks` | Nodes of the persistent result copied or allocated by an update; every other node is shared with the previous version. 0 for builds and rebuilds. |
+
+## Rust and WebAssembly
+
+```rust
+use std::collections::BTreeMap;
+use chronograph_core::query::{StandingOptions, StandingQuery};
+use chronograph_core::UpdatePolicy;
+
+let options = StandingOptions::new().with_policy(UpdatePolicy::Dynamic);
+let sq = StandingQuery::build_with(&v1, "MATCH (a)-->(b)-->(c)-->(a) RETURN count(*)", &BTreeMap::new(), options)?;
+let later = sq.at(&v2)?;                  // mode(), stats(), result(), row_count()
+let feed = sq.changes(&later)?;           // QueryChanges { version_id, columns, added, removed }
+let line = sq.timeline(&[v2.clone()])?;   // Vec<QueryChanges>
+```
+
+In the [WebAssembly protocol](wasm.md#operations) a standing query is an index of kind
+`"standing_query"` (`query`, `params`, `policy`), moved with `index_at` and read with
+`index_read` (`{columns, rows}`); `standing_changes` (`index`, `other`) and `standing_timeline`
+(`index`, `snapshots`) return `{version, added, removed}` feeds.
+
+Measurements: [performance](performance.md#standing-queries-05). Decision:
+[71](decisions.md).

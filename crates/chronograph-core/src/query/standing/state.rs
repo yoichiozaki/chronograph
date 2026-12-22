@@ -1,0 +1,699 @@
+//! The maintained result of a standing query: the rows in the order the query returns them,
+//! and for aggregation or `DISTINCT` the groups with their members.
+//!
+//! Every row of the result is an entry of one persistent ordered map, `out`, keyed by its
+//! `ORDER BY` values (if any) and then by the key of its first match, which is exactly the
+//! order of a fresh evaluation: the query sorts its rows stably, and without `ORDER BY` returns
+//! them in the order of their first match. `SKIP` and `LIMIT` are applied when the result is
+//! read (`O(log n)` to reach the first row of the page).
+//!
+//! * **Plain** queries (no aggregate, no `DISTINCT`): one row per match, with its values and
+//!   sort keys evaluated when the match is found.
+//! * **Grouped** queries: a persistent map of groups (by the values of the items without
+//!   aggregates; `DISTINCT` groups by every item), each with its members (key ↦ row of
+//!   bindings) and the state of its counted aggregates. `count(*)`, `count(x)` and `sum(x)` of
+//!   integers are maintained through counts; a changed group's row is evaluated like the query
+//!   evaluates it, on its first member's row, with those aggregates substituted and every other
+//!   aggregate (`min`, `max`, `avg`, `collect`, `DISTINCT`, `sum` of floats) computed from the
+//!   members, in key order.
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+use super::super::eval::{Cx, Scope};
+use super::super::exec::{ProjectOp, Row};
+use super::super::syntax::Expr;
+use super::super::value::{Key, Slots, V, cmp_total, cmp_with};
+use super::pmap::PMap;
+use super::search::{KeyOrder, MatchKey, Res};
+use super::shape::{Agg, argument};
+use super::view::HandleView;
+use crate::attrs::Value;
+use crate::symbols::NamesView;
+
+/// Projected values of a row.
+pub(crate) type Values = Arc<[V]>;
+/// The bindings of a match (one value per variable slot).
+pub(crate) type Bindings = Arc<Vec<Option<V>>>;
+
+/// The position of a row in the result: its sort values, then the key of its first match.
+#[derive(Clone)]
+pub(crate) struct OutKey {
+    pub(crate) sort: Values,
+    pub(crate) at: MatchKey,
+}
+
+/// The state of one counted aggregate of a group.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Count {
+    /// Members whose value is not null (`count(x)`).
+    non_null: u64,
+    /// The exact total of the integer values (`sum`).
+    ints: i128,
+    /// Members whose value is a float, or neither a number nor null (`sum`).
+    floats: u64,
+    others: u64,
+    /// Members whose argument raised an error: the query raises it only if it evaluates the
+    /// aggregate, so the group's value is then computed like the query computes it.
+    errors: u64,
+}
+
+impl Count {
+    fn apply(&mut self, kind: Agg, value: &Option<V>, sign: i8) {
+        let up = |n: &mut u64| {
+            *n = if sign > 0 { *n + 1 } else { *n - 1 };
+        };
+        let Some(v) = value else {
+            up(&mut self.errors);
+            return;
+        };
+        match kind {
+            Agg::NonNull if !matches!(v, V::Null) => up(&mut self.non_null),
+            Agg::Sum => match v {
+                V::Int(i) => self.ints += i128::from(sign) * i128::from(*i),
+                V::Float(_) => up(&mut self.floats),
+                V::Null => {}
+                _ => up(&mut self.others),
+            },
+            _ => {}
+        }
+    }
+
+    /// The aggregate's value when the counts determine it (as the query would compute it).
+    fn value(&self, kind: Agg, members: usize) -> Option<V> {
+        if self.errors > 0 {
+            return None;
+        }
+        match kind {
+            Agg::Rows => Some(V::Int(members as i64)),
+            Agg::NonNull => Some(V::Int(self.non_null as i64)),
+            Agg::Sum if self.floats == 0 && self.others == 0 => {
+                i64::try_from(self.ints).ok().map(V::Int)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// One group of a grouped query.
+#[derive(Clone)]
+pub(crate) struct Group {
+    pub(crate) members: PMap<MatchKey, Bindings>,
+    /// One count per aggregate call (unused for recomputed ones).
+    pub(crate) counts: Vec<Count>,
+    /// The position of the group's row in the result.
+    pub(crate) out: Option<OutKey>,
+}
+
+/// The rows of the result in order, and the groups of a grouped query.
+#[derive(Clone)]
+pub(crate) struct Body {
+    pub(crate) out: PMap<OutKey, Values>,
+    pub(crate) groups: Option<PMap<Values, Arc<Group>>>,
+}
+
+/// The parts of the planned query and the comparators that one build or update uses.
+pub(crate) struct Ctx<'p> {
+    pub(crate) ret: &'p ProjectOp,
+    pub(crate) slots: &'p Slots,
+    pub(crate) width: usize,
+    /// Aggregate calls and how they are maintained (grouped queries).
+    pub(crate) aggs: Vec<(&'p Expr, Agg)>,
+    pub(crate) grouped: bool,
+    /// Whether every item aggregates: one group, which exists even without matches.
+    pub(crate) global: bool,
+    pub(crate) keys: KeyOrder,
+}
+
+/// The names of the values substituted for counted aggregates (they cannot collide with a
+/// variable: names starting with NUL are not maintained).
+fn alias(k: usize) -> String {
+    format!("\0{k}")
+}
+
+/// `e` with the aggregate calls listed in `subs` (by address) replaced by their aliases.
+fn substitute(e: &Expr, subs: &[(*const Expr, String)]) -> Expr {
+    if let Some((_, name)) = subs.iter().find(|(p, _)| std::ptr::eq(*p, e)) {
+        return Expr::Var(name.clone());
+    }
+    let s = |x: &Expr| Box::new(substitute(x, subs));
+    let opt = |x: &Option<Box<Expr>>| x.as_ref().map(|x| s(x));
+    match e {
+        Expr::Lit(_) | Expr::Null | Expr::Param(_) | Expr::Var(_) | Expr::Exists(_) => e.clone(),
+        Expr::Prop(x, key) => Expr::Prop(s(x), key.clone()),
+        Expr::Index(a, b) => Expr::Index(s(a), s(b)),
+        Expr::Slice(x, a, b) => Expr::Slice(s(x), opt(a), opt(b)),
+        Expr::List(xs) => Expr::List(xs.iter().map(|x| substitute(x, subs)).collect()),
+        Expr::Map(xs) => Expr::Map(
+            xs.iter()
+                .map(|(k, x)| (k.clone(), substitute(x, subs)))
+                .collect(),
+        ),
+        Expr::Neg(x) => Expr::Neg(s(x)),
+        Expr::Not(x) => Expr::Not(s(x)),
+        Expr::Binary(op, a, b) => Expr::Binary(*op, s(a), s(b)),
+        Expr::IsNull(x, negated) => Expr::IsNull(s(x), *negated),
+        Expr::HasLabels(x, labels) => Expr::HasLabels(s(x), labels.clone()),
+        Expr::Call {
+            name,
+            distinct,
+            star,
+            args,
+        } => Expr::Call {
+            name: name.clone(),
+            distinct: *distinct,
+            star: *star,
+            args: args.iter().map(|a| substitute(a, subs)).collect(),
+        },
+        Expr::Case {
+            operand,
+            whens,
+            default,
+        } => Expr::Case {
+            operand: opt(operand),
+            whens: whens
+                .iter()
+                .map(|(w, t)| (substitute(w, subs), substitute(t, subs)))
+                .collect(),
+            default: opt(default),
+        },
+        Expr::ListComp {
+            var,
+            list,
+            filter,
+            map,
+        } => Expr::ListComp {
+            var: var.clone(),
+            list: s(list),
+            filter: opt(filter),
+            map: opt(map),
+        },
+        Expr::Quantified {
+            kind,
+            var,
+            list,
+            pred,
+        } => Expr::Quantified {
+            kind: *kind,
+            var: var.clone(),
+            list: s(list),
+            pred: s(pred),
+        },
+    }
+}
+
+impl Ctx<'_> {
+    /// The order of rows in the result.
+    pub(crate) fn out_cmp(&self, a: &OutKey, b: &OutKey) -> Ordering {
+        let names = &self.keys.names;
+        let nodes = |x: u32, y: u32| {
+            if x == y {
+                Ordering::Equal
+            } else {
+                names.get(x).cmp(names.get(y))
+            }
+        };
+        for (i, (x, y)) in a.sort.iter().zip(b.sort.iter()).enumerate() {
+            let o = cmp_with(x, y, &nodes);
+            let o = if self.ret.order[i].1 { o.reverse() } else { o };
+            if o != Ordering::Equal {
+                return o;
+            }
+        }
+        self.keys.cmp(&a.at, &b.at)
+    }
+
+    pub(crate) fn match_cmp(&self, a: &MatchKey, b: &MatchKey) -> Ordering {
+        self.keys.cmp(a, b)
+    }
+
+    /// The position of a plain query's row from its match, evaluating only what the position
+    /// needs (nothing without `ORDER BY`).
+    pub(crate) fn plain_key(
+        &self,
+        cx: &Cx<'_, HandleView<'_>>,
+        key: MatchKey,
+        row: &Row,
+    ) -> Res<OutKey> {
+        if self.ret.order.is_empty() {
+            return Ok(OutKey {
+                sort: Vec::new().into(),
+                at: key,
+            });
+        }
+        Ok(self.plain(cx, key, row)?.0)
+    }
+
+    /// The row of a plain query's match: its values and its position.
+    pub(crate) fn plain(
+        &self,
+        cx: &Cx<'_, HandleView<'_>>,
+        key: MatchKey,
+        row: &Row,
+    ) -> Res<(OutKey, Values)> {
+        let scope = Scope::new(row, self.slots);
+        let values = self
+            .ret
+            .items
+            .iter()
+            .map(|(e, _)| cx.eval(e, &scope, None))
+            .collect::<crate::error::Result<Vec<V>>>()?;
+        let sort = if self.ret.order.is_empty() {
+            Vec::new()
+        } else {
+            let aliases = self.columns(&values);
+            let scope = Scope {
+                aliases: Some(&aliases),
+                ..scope
+            };
+            self.ret
+                .order
+                .iter()
+                .map(|(e, _)| cx.eval(e, &scope, None))
+                .collect::<crate::error::Result<Vec<V>>>()?
+        };
+        Ok((
+            OutKey {
+                sort: sort.into(),
+                at: key,
+            },
+            values.into(),
+        ))
+    }
+
+    fn columns(&self, values: &[V]) -> HashMap<String, V> {
+        self.ret
+            .items
+            .iter()
+            .map(|(_, c)| c.clone())
+            .zip(values.iter().cloned())
+            .collect()
+    }
+
+    /// The grouping values of a match (every item of a `DISTINCT` query).
+    pub(crate) fn group_key(&self, cx: &Cx<'_, HandleView<'_>>, row: &Row) -> Res<Values> {
+        let scope = Scope::new(row, self.slots);
+        let mut out = Vec::new();
+        for (e, _) in &self.ret.items {
+            if !self.ret.aggregating || !super::super::analysis::has_aggregate(e) {
+                out.push(cx.eval(e, &scope, None)?);
+            }
+        }
+        Ok(out.into())
+    }
+
+    /// The arguments of the counted aggregates for one member (`None` where the argument
+    /// raised an error, which the query raises only if it evaluates that aggregate).
+    pub(crate) fn arguments(&self, cx: &Cx<'_, HandleView<'_>>, row: &Row) -> Vec<Option<V>> {
+        let scope = Scope::new(row, self.slots);
+        self.aggs
+            .iter()
+            .map(|(e, kind)| match (kind, argument(e)) {
+                (Agg::NonNull | Agg::Sum, Some(arg)) => cx.eval(arg, &scope, None).ok(),
+                _ => Some(V::Null),
+            })
+            .collect()
+    }
+
+    /// Adds (`sign` 1) or removes (-1) a member's arguments to a group's counts.
+    pub(crate) fn count(&self, counts: &mut [Count], args: &[Option<V>], sign: i8) {
+        for (k, (_, kind)) in self.aggs.iter().enumerate() {
+            if matches!(kind, Agg::NonNull | Agg::Sum) {
+                counts[k].apply(*kind, &args[k], sign);
+            }
+        }
+    }
+
+    /// The row of a group and its position, evaluated like the query evaluates it.
+    pub(crate) fn group_row(
+        &self,
+        cx: &Cx<'_, HandleView<'_>>,
+        group: &Group,
+    ) -> Res<(OutKey, Values)> {
+        let empty: Row = vec![None; self.width];
+        let first = group.members.first();
+        let row: &Row = first.map_or(&empty, |(_, r)| &**r);
+        let at = first.map_or_else(|| MatchKey::from(Vec::new()), |(k, _)| k.clone());
+        let members = group.members.len();
+        let mut aliases: HashMap<String, V> = HashMap::new();
+        let mut subs: Vec<(*const Expr, String)> = Vec::new();
+        for (k, (e, kind)) in self.aggs.iter().enumerate() {
+            if let Some(v) = group.counts[k].value(*kind, members) {
+                aliases.insert(alias(k), v);
+                subs.push((*e as *const Expr, alias(k)));
+            }
+        }
+        // The members' rows, in key order, for the aggregates computed from them.
+        let rows: Vec<&Row> = if subs.len() < self.aggs.len() {
+            group.members.iter().map(|(_, r)| &**r).collect()
+        } else {
+            Vec::new()
+        };
+        let group_rows = self.ret.aggregating.then_some(&rows[..]);
+        let eval = |e: &Expr, scope: &Scope<'_>| {
+            if subs.is_empty() {
+                cx.eval(e, scope, group_rows)
+            } else {
+                cx.eval(&substitute(e, &subs), scope, group_rows)
+            }
+        };
+        let scope = Scope {
+            aliases: Some(&aliases),
+            ..Scope::new(row, self.slots)
+        };
+        let values = self
+            .ret
+            .items
+            .iter()
+            .map(|(e, _)| eval(e, &scope))
+            .collect::<crate::error::Result<Vec<V>>>()?;
+        let sort = if self.ret.order.is_empty() {
+            Vec::new()
+        } else {
+            let mut columns = self.columns(&values);
+            columns.extend(aliases.iter().map(|(k, v)| (k.clone(), v.clone())));
+            let scope = Scope {
+                aliases: Some(&columns),
+                ..Scope::new(&empty, self.slots)
+            };
+            self.ret
+                .order
+                .iter()
+                .map(|(e, _)| eval(e, &scope))
+                .collect::<crate::error::Result<Vec<V>>>()?
+        };
+        Ok((
+            OutKey {
+                sort: sort.into(),
+                at,
+            },
+            values.into(),
+        ))
+    }
+}
+
+/// The order of groups: their values in the total order of grouping and `DISTINCT`.
+pub(crate) fn group_cmp(a: &Values, b: &Values) -> Ordering {
+    for (x, y) in a.iter().zip(b.iter()) {
+        let o = cmp_total(x, y);
+        if o != Ordering::Equal {
+            return o;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+/// A strict total order on values, consistent with exact equality (integers and floats are
+/// different values, floats compare by their bits): the order of change feeds.
+pub(crate) fn strict(a: &V, b: &V) -> Ordering {
+    fn rank(v: &V) -> u8 {
+        match v {
+            V::Null => 0,
+            V::Bool(_) => 1,
+            V::Int(_) => 2,
+            V::Float(_) => 3,
+            V::Str(_) => 4,
+            V::List(_) => 5,
+            V::Map(_) => 6,
+            V::Node(_) => 7,
+            V::Edge(..) => 8,
+        }
+    }
+    match (a, b) {
+        (V::Bool(x), V::Bool(y)) => x.cmp(y),
+        (V::Int(x), V::Int(y)) => x.cmp(y),
+        (V::Float(x), V::Float(y)) => x.total_cmp(y),
+        (V::Str(x), V::Str(y)) => x.as_bytes().cmp(y.as_bytes()),
+        (V::List(x), V::List(y)) => rows(x, y),
+        (V::Map(x), V::Map(y)) => {
+            for ((kx, vx), (ky, vy)) in x.iter().zip(y.iter()) {
+                let o = kx
+                    .as_bytes()
+                    .cmp(ky.as_bytes())
+                    .then_with(|| strict(vx, vy));
+                if o != Ordering::Equal {
+                    return o;
+                }
+            }
+            x.len().cmp(&y.len())
+        }
+        (V::Node(x), V::Node(y)) => x.cmp(y),
+        (V::Edge(a1, b1), V::Edge(a2, b2)) => (a1, b1).cmp(&(a2, b2)),
+        _ => rank(a).cmp(&rank(b)),
+    }
+}
+
+/// [`strict`] for rows.
+pub(crate) fn rows(a: &[V], b: &[V]) -> Ordering {
+    for (x, y) in a.iter().zip(b) {
+        let o = strict(x, y);
+        if o != Ordering::Equal {
+            return o;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+/// The multiset difference from `old` to `new`: the rows of `new` that `old` lacks and the rows
+/// of `old` that `new` lacks, each list in the order of [`rows`].
+pub(crate) fn difference(old: &[Values], new: &[Values]) -> (Vec<Values>, Vec<Values>) {
+    let mut a: Vec<&Values> = old.iter().collect();
+    let mut b: Vec<&Values> = new.iter().collect();
+    a.sort_by(|x, y| rows(x, y));
+    b.sort_by(|x, y| rows(x, y));
+    let (mut added, mut removed) = (Vec::new(), Vec::new());
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() || j < b.len() {
+        let o = match (a.get(i), b.get(j)) {
+            (Some(x), Some(y)) => rows(x, y),
+            (Some(_), None) => Ordering::Less,
+            _ => Ordering::Greater,
+        };
+        match o {
+            Ordering::Less => {
+                removed.push(a[i].clone());
+                i += 1;
+            }
+            Ordering::Greater => {
+                added.push(b[j].clone());
+                j += 1;
+            }
+            Ordering::Equal => {
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    (added, removed)
+}
+
+/// A value as a query returns it: nodes as IDs, edges as `[u, v]` lists.
+pub(crate) fn output(v: &V, names: &NamesView) -> Value {
+    match v {
+        V::Null => Value::Null,
+        V::Bool(b) => Value::Bool(*b),
+        V::Int(i) => Value::Int(*i),
+        V::Float(x) => Value::Float(*x),
+        V::Str(s) => Value::Str(s.clone()),
+        V::List(items) => Value::from(items.iter().map(|x| output(x, names)).collect::<Vec<_>>()),
+        V::Map(map) => Value::Map(Arc::new(
+            map.iter()
+                .map(|(k, x)| (k.clone(), output(x, names)))
+                .collect(),
+        )),
+        V::Node(n) => Value::Str(names.arc(*n)),
+        V::Edge(u, w) => Value::from(vec![Value::Str(names.arc(*u)), Value::Str(names.arc(*w))]),
+    }
+}
+
+/// A row in the form a query returns it, as values (nodes as IDs, edges as lists of two IDs),
+/// so that rows of results of any kind compare by content.
+pub(crate) fn normal(row: &[V], names: &NamesView) -> Values {
+    row.iter()
+        .map(|v| V::from_value(&output(v, names)))
+        .collect()
+}
+
+/// Changes of the rows of the result: entries removed from and inserted into `out`.
+#[derive(Default)]
+pub(crate) struct Moves {
+    pub(crate) removed: Vec<(OutKey, Values)>,
+    pub(crate) added: Vec<(OutKey, Values)>,
+    pub(crate) copies: u64,
+    pub(crate) groups: u64,
+}
+
+impl Body {
+    /// The result of a full evaluation: the matches with their keys and bindings.
+    pub(crate) fn build(
+        ctx: &Ctx<'_>,
+        cx: &Cx<'_, HandleView<'_>>,
+        found: Vec<(MatchKey, Row)>,
+    ) -> Res<Body> {
+        if !ctx.grouped {
+            let mut entries = Vec::with_capacity(found.len());
+            for (key, row) in found {
+                entries.push(ctx.plain(cx, key, &row)?);
+            }
+            entries.sort_by(|a, b| ctx.out_cmp(&a.0, &b.0));
+            return Ok(Body {
+                out: PMap::from_sorted(entries),
+                groups: None,
+            });
+        }
+        let mut groups: BTreeMap<Key, (Values, Vec<(MatchKey, Row)>)> = BTreeMap::new();
+        for (key, row) in found {
+            let values = ctx.group_key(cx, &row)?;
+            groups
+                .entry(Key(values.to_vec()))
+                .or_insert_with(|| (values, Vec::new()))
+                .1
+                .push((key, row));
+        }
+        if ctx.global && groups.is_empty() {
+            groups.insert(Key(Vec::new()), (Vec::new().into(), Vec::new()));
+        }
+        let mut out = Vec::with_capacity(groups.len());
+        let mut all = Vec::with_capacity(groups.len());
+        for (_, (values, mut members)) in groups {
+            members.sort_by(|a, b| ctx.match_cmp(&a.0, &b.0));
+            let mut counts = vec![Count::default(); ctx.aggs.len()];
+            for (_, row) in &members {
+                ctx.count(&mut counts, &ctx.arguments(cx, row), 1);
+            }
+            let mut group = Group {
+                members: PMap::from_sorted(
+                    members.into_iter().map(|(k, r)| (k, Arc::new(r))).collect(),
+                ),
+                counts,
+                out: None,
+            };
+            let (at, row) = ctx.group_row(cx, &group)?;
+            group.out = Some(at.clone());
+            out.push((at, row));
+            all.push((values, Arc::new(group)));
+        }
+        out.sort_by(|a, b| ctx.out_cmp(&a.0, &b.0));
+        Ok(Body {
+            out: PMap::from_sorted(out),
+            groups: Some(PMap::from_sorted(all)),
+        })
+    }
+
+    /// Applies the matches lost (found on the previous version, with `old`) and gained (found
+    /// on the target, with `new`).
+    pub(crate) fn update(
+        &self,
+        ctx: &Ctx<'_>,
+        old: &Cx<'_, HandleView<'_>>,
+        new: &Cx<'_, HandleView<'_>>,
+        lost: Vec<(MatchKey, Row)>,
+        gained: Vec<(MatchKey, Row)>,
+    ) -> Res<(Body, Moves)> {
+        let mut body = self.clone();
+        let mut moves = Moves::default();
+        let out_cmp = |a: &OutKey, b: &OutKey| ctx.out_cmp(a, b);
+        let Some(groups) = body.groups.as_mut() else {
+            for (key, row) in lost {
+                let at = ctx.plain_key(old, key, &row)?;
+                let entry = body
+                    .out
+                    .remove(&at, &out_cmp, &mut moves.copies)
+                    .ok_or_else(inconsistent)?;
+                moves.removed.push(entry);
+            }
+            for (key, row) in gained {
+                let (at, values) = ctx.plain(new, key, &row)?;
+                body.out
+                    .insert(at.clone(), values.clone(), &out_cmp, &mut moves.copies);
+                moves.added.push((at, values));
+            }
+            return Ok((body, moves));
+        };
+        // The changes of every touched group: members removed, then members added.
+        type Touched = (
+            Values,
+            Vec<(MatchKey, Vec<Option<V>>)>,
+            Vec<(MatchKey, Row)>,
+        );
+        let mut touched: BTreeMap<Key, Touched> = BTreeMap::new();
+        for (key, row) in lost {
+            let values = ctx.group_key(old, &row)?;
+            let args = ctx.arguments(old, &row);
+            touched
+                .entry(Key(values.to_vec()))
+                .or_insert_with(|| (values, Vec::new(), Vec::new()))
+                .1
+                .push((key, args));
+        }
+        for (key, row) in gained {
+            let values = ctx.group_key(new, &row)?;
+            touched
+                .entry(Key(values.to_vec()))
+                .or_insert_with(|| (values, Vec::new(), Vec::new()))
+                .2
+                .push((key, row));
+        }
+        let match_cmp = |a: &MatchKey, b: &MatchKey| ctx.match_cmp(a, b);
+        // First every touched group loses its row (a match that moves between groups keeps its
+        // key, so the row of the group it joins may take the position of the row of the group
+        // it left), then the groups that remain get their new rows.
+        let mut updated = Vec::with_capacity(touched.len());
+        for (_, (values, removed, added)) in touched {
+            moves.groups += 1;
+            let mut group = match groups.get(&values, &group_cmp) {
+                Some(g) => (**g).clone(),
+                None => Group {
+                    members: PMap::new(),
+                    counts: vec![Count::default(); ctx.aggs.len()],
+                    out: None,
+                },
+            };
+            for (key, args) in removed {
+                group
+                    .members
+                    .remove(&key, &match_cmp, &mut moves.copies)
+                    .ok_or_else(inconsistent)?;
+                ctx.count(&mut group.counts, &args, -1);
+            }
+            for (key, row) in added {
+                ctx.count(&mut group.counts, &ctx.arguments(new, &row), 1);
+                group
+                    .members
+                    .insert(key, Arc::new(row), &match_cmp, &mut moves.copies);
+            }
+            if let Some(at) = group.out.take() {
+                let entry = body
+                    .out
+                    .remove(&at, &out_cmp, &mut moves.copies)
+                    .ok_or_else(inconsistent)?;
+                moves.removed.push(entry);
+            }
+            updated.push((values, group));
+        }
+        for (values, mut group) in updated {
+            if group.members.len() == 0 && !ctx.global {
+                groups
+                    .remove(&values, &group_cmp, &mut moves.copies)
+                    .ok_or_else(inconsistent)?;
+                continue;
+            }
+            let (at, row) = ctx.group_row(new, &group)?;
+            body.out
+                .insert(at.clone(), row.clone(), &out_cmp, &mut moves.copies);
+            moves.added.push((at.clone(), row));
+            group.out = Some(at);
+            groups.insert(values, Arc::new(group), &group_cmp, &mut moves.copies);
+        }
+        Ok((body, moves))
+    }
+}
+
+/// A maintained structure lacks an entry it must have: a bug, reported so that the update
+/// rebuilds instead of returning a wrong result.
+fn inconsistent() -> super::search::Stop {
+    super::search::Stop::Fail(crate::error::Error::Algorithm(
+        "standing query: the maintained result lacks an entry it should hold".into(),
+    ))
+}

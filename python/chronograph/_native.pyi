@@ -40,6 +40,7 @@ __all__ = [
     "StrongComponents",
     "Transaction",
     "Triangles",
+    "_StandingQuery",
     "__version__",
     "_exact_arithmetic",
     "_execute",
@@ -66,6 +67,7 @@ __all__ = [
     "_rdf_triple",
     "_rdf_xsd",
     "_snapshot_from_bytes",
+    "_standing_query",
     "_static_triangles",
     "adamic_adar_index",
     "adjacency_spectrum",
@@ -1286,6 +1288,64 @@ def _query(
 def _execute(
     graph: Graph, text: str, params: Mapping[str, AttrInput | None] | None = None
 ) -> tuple[list[str], list[tuple[AttrValue | None, ...]], dict[str, int]]: ...
+
+# Standing queries (wrapped by chronograph.StandingQuery).
+
+class StandingStats(TypedDict):
+    mode: Mode
+    reason: str | None
+    version_steps: int
+    changed_nodes: int
+    changed_edges: int
+    seeds: int
+    delta_rows: int
+    added_rows: int
+    removed_rows: int
+    affected_groups: int
+    work: int
+    copied_blocks: int
+
+StandingChanges = tuple[str, list[tuple[AttrValue | None, ...]], list[tuple[AttrValue | None, ...]]]
+
+@final
+class _StandingQuery:
+    """A query maintained across versions (wrapped by ``chronograph.StandingQuery``)."""
+
+    def __new__(cls, _: Never, /) -> Self: ...
+    @property
+    def columns(self) -> list[str]: ...
+    def rows(self) -> list[tuple[AttrValue | None, ...]]: ...
+    @property
+    def row_count(self) -> int: ...
+    @property
+    def text(self) -> str: ...
+    @property
+    def params(self) -> dict[str, AttrValue | None]: ...
+    @property
+    def maintained(self) -> bool: ...
+    @property
+    def mode(self) -> Mode: ...
+    @property
+    def policy(self) -> Policy: ...
+    @property
+    def stats(self) -> StandingStats: ...
+    @property
+    def version_id(self) -> str: ...
+    @property
+    def snapshot(self) -> Snapshot: ...
+    def at(self, target: Snapshot) -> _StandingQuery: ...
+    def changes(self, other: _StandingQuery) -> StandingChanges: ...
+    def timeline(self, versions: Sequence[Snapshot]) -> list[StandingChanges]: ...
+    def with_policy(self, policy: Policy) -> _StandingQuery: ...
+    def __copy__(self) -> Self: ...
+    def __deepcopy__(self, memo: object, /) -> Self: ...
+
+def _standing_query(
+    snapshot: Snapshot,
+    text: str,
+    params: Mapping[str, AttrInput | None] | None = None,
+    policy: Policy = "conservative",
+) -> _StandingQuery: ...
 
 # RDF interchange (wrapped by chronograph.rdf).
 

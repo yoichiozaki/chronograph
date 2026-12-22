@@ -1264,3 +1264,220 @@ fn datalog_explanations_never_justify_a_fact_by_itself() {
         }
     }
 }
+
+// Standing queries (decision 71).
+
+fn standing_dynamic(s: &chronograph_core::Snapshot, text: &str) -> chronograph_core::StandingQuery {
+    chronograph_core::StandingQuery::build_with(
+        s,
+        text,
+        &std::collections::BTreeMap::new(),
+        chronograph_core::StandingOptions::new().with_policy(UpdatePolicy::Dynamic),
+    )
+    .unwrap()
+}
+
+fn standing_assert_fresh(sq: &chronograph_core::StandingQuery) {
+    let fresh = chronograph_core::query(sq.snapshot(), sq.text(), sq.params()).unwrap();
+    assert_eq!(sq.result(), fresh, "{}", sq.text());
+}
+
+fn standing_ints(sq: &chronograph_core::StandingQuery) -> Vec<Vec<chronograph_core::Value>> {
+    sq.result().rows
+}
+
+/// The matches an update loses are found on the previous version, where the removed edge still
+/// exists.
+#[test]
+fn standing_lost_matches_are_found_on_the_previous_version() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b", "c"]).unwrap();
+    g.add_edges([("a", "b", 1), ("b", "c", 1)]).unwrap();
+    let sq = standing_dynamic(&g.commit(""), "MATCH (x)-->(y)-->(z) RETURN x, z");
+    g.remove_edge("b", "c").unwrap();
+    let moved = sq.at(&g.commit("")).unwrap();
+    assert_eq!(moved.mode(), UpdateMode::Incremental);
+    assert!(moved.result().rows.is_empty());
+    standing_assert_fresh(&moved);
+}
+
+/// A new edge between unchanged nodes seeds the pattern step it can take.
+#[test]
+fn standing_new_edges_between_existing_nodes_seed_matches() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b", "c"]).unwrap();
+    g.add_edge("a", "b", 1).unwrap();
+    let sq = standing_dynamic(&g.commit(""), "MATCH (x)-->(y)-->(z) RETURN x, z");
+    g.add_edge("b", "c", 1).unwrap();
+    let moved = sq.at(&g.commit("")).unwrap();
+    assert_eq!(moved.result().rows.len(), 1);
+    standing_assert_fresh(&moved);
+}
+
+/// A triangle closed by two new edges is found once: from its first step that binds a changed
+/// edge, never again from the second, whose prefix must be unchanged.
+#[test]
+fn standing_a_triangle_closed_by_two_new_edges_counts_once() {
+    let mut g = Graph::directed();
+    g.add_nodes(["x", "y", "z"]).unwrap();
+    g.add_edge("x", "y", 1).unwrap();
+    let sq = standing_dynamic(
+        &g.commit(""),
+        "MATCH (a)-->(b)-->(c)-->(a) RETURN count(a) AS n",
+    );
+    g.add_edges([("y", "z", 1), ("z", "x", 1)]).unwrap();
+    let moved = sq.at(&g.commit("")).unwrap();
+    assert_eq!(moved.stats().delta_rows, 3);
+    assert_eq!(
+        standing_ints(&moved),
+        [vec![chronograph_core::Value::Int(3)]]
+    );
+    standing_assert_fresh(&moved);
+}
+
+/// A new node and its new edge are found once: the edge's seed skips the matches whose start,
+/// the new node, is itself a seed of an earlier step.
+#[test]
+fn standing_a_new_node_and_its_edges_count_once() {
+    let mut g = Graph::directed();
+    g.add_nodes(["x", "y"]).unwrap();
+    g.add_edge("x", "y", 1).unwrap();
+    let sq = standing_dynamic(&g.commit(""), "MATCH (a)-->(b) RETURN count(a) AS n");
+    g.add_node("w").unwrap();
+    g.add_edge("w", "x", 1).unwrap();
+    let moved = sq.at(&g.commit("")).unwrap();
+    assert_eq!(moved.stats().delta_rows, 1);
+    assert_eq!(
+        standing_ints(&moved),
+        [vec![chronograph_core::Value::Int(2)]]
+    );
+    standing_assert_fresh(&moved);
+}
+
+/// An undirected edge is seeded in both orientations: the match here starts at its endpoint
+/// with the larger ID.
+#[test]
+fn standing_undirected_edges_seed_both_orientations() {
+    let mut g = Graph::undirected();
+    g.add_nodes(["a", "z"]).unwrap();
+    g.set_node_attr("z", "label", "A").unwrap();
+    let sq = standing_dynamic(&g.commit(""), "MATCH (p:A)-->(q) RETURN p, q");
+    g.add_edge("a", "z", 1).unwrap();
+    let moved = sq.at(&g.commit("")).unwrap();
+    assert_eq!(moved.result().rows.len(), 1);
+    standing_assert_fresh(&moved);
+}
+
+/// A label change is a change of the node: its matches are evaluated again.
+#[test]
+fn standing_label_changes_are_followed() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b"]).unwrap();
+    g.add_edge("a", "b", 1).unwrap();
+    let sq = standing_dynamic(&g.commit(""), "MATCH (c:City)-->(d) RETURN c, d");
+    g.set_node_attr("a", "label", "City").unwrap();
+    let moved = sq.at(&g.commit("")).unwrap();
+    assert_eq!(moved.result().rows.len(), 1);
+    standing_assert_fresh(&moved);
+}
+
+/// A node's degree is part of what `degree(b)` reads: an edge elsewhere at `b` re-evaluates the
+/// matches that bind `b`.
+#[test]
+fn standing_degree_changes_reach_the_matches_that_read_them() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b", "c"]).unwrap();
+    g.add_edge("a", "b", 1).unwrap();
+    let sq = standing_dynamic(
+        &g.commit(""),
+        "MATCH (x)-->(y) WHERE degree(y) > 1 RETURN x, y",
+    );
+    g.add_edge("c", "b", 1).unwrap();
+    let moved = sq.at(&g.commit("")).unwrap();
+    assert_eq!(moved.result().rows.len(), 2);
+    standing_assert_fresh(&moved);
+}
+
+/// `sum` maintained through counts subtracts the values of the members a group loses.
+#[test]
+fn standing_sums_subtract_the_values_of_lost_members() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b", "c"]).unwrap();
+    g.add_edges([("a", "b", 2), ("a", "c", 5)]).unwrap();
+    let sq = standing_dynamic(
+        &g.commit(""),
+        "MATCH (x)-[r]->(y) RETURN x, sum(weight(r)) AS w",
+    );
+    g.remove_edge("a", "b").unwrap();
+    let moved = sq.at(&g.commit("")).unwrap();
+    assert_eq!(moved.mode(), UpdateMode::Incremental);
+    assert_eq!(
+        standing_ints(&moved),
+        [vec![
+            chronograph_core::Value::from("a"),
+            chronograph_core::Value::Int(5)
+        ]]
+    );
+    standing_assert_fresh(&moved);
+}
+
+/// The conservative policy does not maintain removals: it rebuilds and says why.
+#[test]
+fn standing_conservative_policy_rebuilds_after_a_removal() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b"]).unwrap();
+    g.add_edge("a", "b", 1).unwrap();
+    let sq = chronograph_core::StandingQuery::build(
+        &g.commit(""),
+        "MATCH (x)-->(y) RETURN x, y",
+        &std::collections::BTreeMap::new(),
+    )
+    .unwrap();
+    assert_eq!(sq.policy(), UpdatePolicy::Conservative);
+    g.remove_edge("a", "b").unwrap();
+    let moved = sq.at(&g.commit("")).unwrap();
+    assert_eq!(moved.mode(), UpdateMode::Rebuild);
+    assert!(moved.stats().reason.is_some());
+    standing_assert_fresh(&moved);
+}
+
+/// Sibling versions moved from one standing query get their own results.
+#[test]
+fn standing_sibling_results_are_independent() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b", "c", "d"]).unwrap();
+    g.add_edge("a", "b", 1).unwrap();
+    let base = g.commit("");
+    let sq = standing_dynamic(&base, "MATCH (x)-->(y) RETURN x, y");
+    let mut left = base.branch();
+    left.add_edge("b", "c", 1).unwrap();
+    let mut right = base.branch();
+    right.add_edge("c", "d", 1).unwrap();
+    for target in [left.commit(""), right.commit("")] {
+        let moved = sq.at(&target).unwrap();
+        assert!(moved.snapshot().same_version(&target));
+        standing_assert_fresh(&moved);
+    }
+    standing_assert_fresh(&sq);
+}
+
+/// A row that an update loses and finds again unchanged is no change in the feed.
+#[test]
+fn standing_change_feeds_cancel_rows_lost_and_regained() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b"]).unwrap();
+    g.add_edge("a", "b", 1).unwrap();
+    let sq = standing_dynamic(
+        &g.commit(""),
+        "MATCH (x)-[r]->(y) WHERE weight(r) > 0 RETURN x, y",
+    );
+    g.set_weight("a", "b", 5).unwrap();
+    let moved = sq.at(&g.commit("")).unwrap();
+    assert_eq!(moved.stats().delta_rows, 2);
+    let feed = sq.changes(&moved).unwrap();
+    assert!(feed.added.is_empty() && feed.removed.is_empty(), "{feed:?}");
+    assert_eq!(
+        (moved.stats().added_rows, moved.stats().removed_rows),
+        (0, 0)
+    );
+}

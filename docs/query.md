@@ -433,6 +433,16 @@ labels on a relationship, and a negative weight; `EdgeExistsError` for creating 
 simple graph has; `GraphKindError` for relationship updates in a multigraph. Calls on one
 `Graph` from several threads are serialized like its other methods.
 
+## Standing queries
+
+A query that is asked again on every version can be registered once:
+`cg.standing_query(snapshot, text, params=None, *, policy="conservative")` returns a
+`StandingQuery` whose `at(target)` evaluates only the matches that involve changed elements and
+whose `result` always equals `query` on the version; `changes(other)` and `timeline(versions)`
+list the rows that appeared and disappeared. `MATCH` with fixed-length patterns, `WHERE` and
+`RETURN` (with `DISTINCT`, aggregates, `ORDER BY`, `SKIP` and `LIMIT`) are maintained; the other
+clauses are evaluated from scratch on every version. See [standing queries](standing-queries.md).
+
 ## Conformance
 
 The [openCypher Technology Compatibility Kit](https://github.com/opencypher/openCypher/tree/main/tck)
