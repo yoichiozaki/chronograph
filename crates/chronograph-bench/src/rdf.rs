@@ -54,7 +54,11 @@ pub fn dataset(entities: usize) -> Dataset {
     let mut quads = Vec::with_capacity(n * 6);
     for i in 0..n {
         let e = entity(i);
-        quads.push(quad(e.clone(), &rdf_type, Term::Iri(iri(&format!("{EX}Class{}", i % 100)))));
+        quads.push(quad(
+            e.clone(),
+            &rdf_type,
+            Term::Iri(iri(&format!("{EX}Class{}", i % 100))),
+        ));
         let name = Literal::lang(&format!("Entity {i}"), "en").expect("tag");
         quads.push(quad(e.clone(), &label, name.into()));
         let v = Literal::typed(&((i * 37) % 1000).to_string(), xsd::INTEGER).expect("datatype");
@@ -65,14 +69,26 @@ pub fn dataset(entities: usize) -> Dataset {
         if i % 10 == 0 {
             let a = Term::blank(&format!("a{i}")).expect("label");
             quads.push(quad(e.clone(), &address, a.clone()));
-            quads.push(quad(a.clone(), &street, Literal::string(&format!("{i} Main Street")).into()));
-            quads.push(quad(a, &city, Literal::string(&format!("City {}", i % 977)).into()));
+            quads.push(quad(
+                a.clone(),
+                &street,
+                Literal::string(&format!("{i} Main Street")).into(),
+            ));
+            quads.push(quad(
+                a,
+                &city,
+                Literal::string(&format!("City {}", i % 977)).into(),
+            ));
         }
         if i % 20 == 0 {
             let r = Term::blank(&format!("r{i}")).expect("label");
             let t = Triple::new(e.clone(), links.clone(), target).expect("triple");
             quads.push(quad(r.clone(), &reifies, t.into()));
-            quads.push(quad(r.clone(), &source, Literal::string("generator").into()));
+            quads.push(quad(
+                r.clone(),
+                &source,
+                Literal::string("generator").into(),
+            ));
             let c = Literal::typed("5.0E-1", xsd::DOUBLE).expect("datatype");
             quads.push(quad(r, &confidence, c.into()));
         }
@@ -110,7 +126,9 @@ pub fn main(args: Vec<String>) -> Result<(Value, Option<String>), String> {
     let generate = seconds(t);
     let mut prefixes = Prefixes::new();
     prefixes.insert("ex", EX).expect("prefix");
-    prefixes.insert("e", &format!("{EX}entity/")).expect("prefix");
+    prefixes
+        .insert("e", &format!("{EX}entity/"))
+        .expect("prefix");
     let mut results = Vec::new();
     let mut digests = Vec::new();
     for format in [Format::NTriples, Format::Turtle] {
@@ -141,7 +159,11 @@ pub fn main(args: Vec<String>) -> Result<(Value, Option<String>), String> {
         }
         digests.push(s.content_digest_hex());
         let n = data.len() as f64;
-        let (q, p, w) = (median(quads_s.clone()), median(parse_s.clone()), median(write_s.clone()));
+        let (q, p, w) = (
+            median(quads_s.clone()),
+            median(parse_s.clone()),
+            median(write_s.clone()),
+        );
         results.push(json!({
             "format": format.name(),
             "bytes": text.len(),
@@ -180,7 +202,13 @@ mod tests {
     fn the_generated_dataset_round_trips_in_both_formats() {
         let data = dataset(200);
         assert_eq!(data.len(), 200 * 5 + 20 * 3 + 10 * 3);
-        let (doc, _) = main(vec!["--entities".into(), "200".into(), "--rep".into(), "1".into()]).unwrap();
+        let (doc, _) = main(vec![
+            "--entities".into(),
+            "200".into(),
+            "--rep".into(),
+            "1".into(),
+        ])
+        .unwrap();
         assert_eq!(doc["triples"], 1090);
         assert!(main(vec!["--rep".into(), "0".into()]).is_err());
         assert!(main(vec!["--bogus".into(), "1".into()]).is_err());
