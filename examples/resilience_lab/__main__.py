@@ -55,6 +55,18 @@ def main(argv: list[str] | None = None) -> int:
         default=defaults.exact_limit,
         help="plans the branch-and-bound search may evaluate per budget (0: no exact search)",
     )
+    ap.add_argument(
+        "--replay-years",
+        type=positive,
+        default=defaults.replay_years,
+        help="simulated years the replayed ones are picked from",
+    )
+    ap.add_argument(
+        "--replay-per-kind",
+        type=non_negative,
+        default=defaults.replay_per_kind,
+        help="events of each hazard replayed with their goods, besides the worst ones",
+    )
     args = ap.parse_args(argv)
     params = Params(
         seed=args.seed,
@@ -66,6 +78,8 @@ def main(argv: list[str] | None = None) -> int:
         budget=args.budget,
         check_every=args.check_every,
         exact_limit=args.exact_limit,
+        replay_years=args.replay_years,
+        replay_per_kind=args.replay_per_kind,
     )
     report = run(params)
     args.out.parent.mkdir(parents=True, exist_ok=True)

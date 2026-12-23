@@ -1,6 +1,9 @@
-"use strict";
 // Resilience Lab viewer: renders data.json (written by examples/resilience_lab) as an interactive
-// map and panels. No dependencies; every number shown comes from the report.
+// map and panels, and plays its replays (timeline.js, player.js). No dependencies; every number
+// shown comes from the report.
+import { Player } from "./player.js";
+import * as T from "./timeline.js";
+
 (() => {
   const SVGNS = "http://www.w3.org/2000/svg";
   const KINDS = ["earthquake", "typhoon", "snow", "flood"];
@@ -47,8 +50,16 @@
   const laneName = (u, v) => `${siteName(u)} – ${siteName(v)}`;
   const kindLabel = (k) => ({ road: "expressway", fixed: "tunnel/bridge", sea: "sea route", feeder: "feeder", ring: "depot ring" })[k] || k;
 
-  const S = { tab: "risk", event: null, quarter: 0, lane: null, project: null, kind: "all", sort: "loss", lossOnly: false };
-  let D, sites, siteIndex, lanes, laneIndex, events, eventById, quarterByVid, panel, map;
+  const TABS = ["replay", "events", "risk", "annual", "history", "plan", "families", "engine"];
+  // Views with a time axis; the others show one still picture.
+  const TIMED = new Set(["replay", "events", "history", "plan"]);
+  const YEAR_NAME = { typical: "Typical year", bad: "Bad year", disaster: "Disaster year" };
+
+  const S = { tab: "replay", scenario: null, event: null, quarter: 0, lane: null, project: null, kind: "all", sort: "loss", lossOnly: false };
+  let D, sites, siteIndex, lanes, laneIndex, events, eventById, quarterByVid, panel, map, player;
+  let scenarios, planLanes, chapters;
+  // What the player calls when the scene of the current view changes, and on every frame.
+  const painters = {};
 
   // ------------------------------------------------------------------ loading
 
@@ -85,15 +96,33 @@
     quarterByVid = new Map(D.quarters.map((q) => [q.version_id, q.label]));
     S.event = [...events].sort((a, b) => b.unserved - a.unserved || a.id - b.id)[0].id;
     S.quarter = D.quarters.length - 1;
+    // Lanes only the network with the plan has: the new ones of its projects.
+    const chosen = new Set(D.plan.portfolio);
+    planLanes = D.plan.projects.filter((p) => chosen.has(p.id)).flatMap((p) => p.lanes).map(([u, v]) => laneIndex.get(laneKey(u, v))).filter((l) => l && !l.present);
+    scenarios = [
+      ...D.replay.featured.map((id) => ({ id: eventById.get(id).kind, event: id, name: KIND_LABEL[eventById.get(id).kind] })),
+      ...D.replay.years.map((y) => ({ id: y.id, year: y, name: YEAR_NAME[y.id] ?? y.id })),
+    ];
+    S.scenario = scenarios[0]?.id;
     map = createMap();
-    renderKpis();
+    player = new Player(D, map, {
+      paint(scene) {
+        painters[S.tab]?.(scene);
+        if (S.lane != null) lanes[S.lane].el.classList.add("selected");
+      },
+      frame: showLive,
+    });
+    map.onView = () => player.render();
+    window.lab = { player }; // for the browser checks (tests/site)
+    renderFacts();
     renderProvenance();
     for (const b of document.querySelectorAll("#tabs button")) b.addEventListener("click", () => go(b.dataset.tab));
     $("tabs").addEventListener("keydown", (e) => {
-      if (e.key !== "ArrowRight" && e.key !== "ArrowLeft") return;
       const tabs = [...document.querySelectorAll("#tabs button")];
-      const i = tabs.findIndex((b) => b.dataset.tab === S.tab);
-      const next = tabs[(i + (e.key === "ArrowRight" ? 1 : tabs.length - 1)) % tabs.length];
+      const i = tabs.findIndex((b) => b.dataset.tab === S.tab), n = tabs.length;
+      const next = tabs[{ ArrowRight: (i + 1) % n, ArrowLeft: (i + n - 1) % n, Home: 0, End: n - 1 }[e.key]];
+      if (!next) return;
+      e.preventDefault();
       next.focus();
       go(next.dataset.tab);
     });
@@ -101,9 +130,10 @@
     route(location.hash);
   }
 
-  // Hash routes: #risk, #annual, #events/<id>, #history/<quarter index>, #plan, #plan/<project>, #families, #engine.
+  // Hash routes: #replay/<scenario>, #events/<id>, #risk, #annual, #history/<quarter index>, #plan, #plan/<project>, #families, #engine.
   function route(hash) {
     const [tab, arg] = hash.replace(/^#/, "").split("/");
+    if (tab === "replay" && scenarios.some((s) => s.id === arg)) S.scenario = arg;
     if (tab === "events" && arg != null && eventById.has(Number(arg))) {
       S.event = Number(arg);
       // A link to an event shows that event: drop the filters that would hide it.
@@ -113,7 +143,7 @@
     }
     if (tab === "history" && arg != null && D.quarters[Number(arg)]) S.quarter = Number(arg);
     if (tab === "plan") S.project = arg && D.plan.projects.some((p) => p.id === arg) ? arg : null;
-    show(["risk", "annual", "events", "history", "plan", "families", "engine"].includes(tab) ? tab : "risk");
+    show(TABS.includes(tab) ? tab : "replay");
   }
 
   function go(tab, arg) {
@@ -124,24 +154,30 @@
 
   function show(tab) {
     S.tab = tab;
-    for (const b of document.querySelectorAll("#tabs button")) b.setAttribute("aria-selected", String(b.dataset.tab === tab));
-    ({ risk: renderRisk, annual: renderAnnual, events: renderEvents, history: renderHistory, plan: renderPlan, families: renderFamilies, engine: renderEngine })[tab]();
+    for (const b of document.querySelectorAll("#tabs button")) {
+      b.setAttribute("aria-selected", String(b.dataset.tab === tab));
+      b.tabIndex = b.dataset.tab === tab ? 0 : -1;
+    }
+    panel.setAttribute("aria-labelledby", `tab-${tab}`);
+    if (!TIMED.has(tab)) player.unload();
+    if (tab !== "events" && tab !== "replay") map.home();
+    ({ replay: renderReplay, risk: renderRisk, annual: renderAnnual, events: renderEvents, history: renderHistory, plan: renderPlan, families: renderFamilies, engine: renderEngine })[tab]();
     if (S.lane != null) map.inspect(lanes[S.lane]);
   }
 
   // ------------------------------------------------------------------ header and footer
 
-  function renderKpis() {
-    const n = D.network, r = D.risk, after = D.plan.risk_after, e = D.engine, a = D.annual;
-    const items = [
-      ["Network", fmt(n.delivery_points), `delivery points · ${fmt(n.lanes)} lanes`],
-      ["Demand", fmt(n.demand), "pallets per day"],
-      ["Hazard events", fmt(r.events), Object.entries(r.kinds).map(([k, v]) => `${v} ${k}`).join(" · ")],
-      ["Expected unserved", `${fmt(r.expected_unserved)} → ${fmt(after.expected_unserved)}`, "pallets/day per event, before → after the plan"],
-      ["Annual loss", `${fmt(a.before.eal)} → ${fmt(a.after.eal)}`, "pallet-days per year (illustrative rates)"],
-      ["Engine", fmt(e.snapshots), `snapshots · ${fmt(e.evaluations)} evaluations · ${e.paired_speedup}× faster than recomputing`],
-    ];
-    $("kpis").innerHTML = items.map(([t, v, s]) => `<div><dt>${esc(t)}</dt><dd>${esc(v)}<small>${esc(s)}</small></dd></div>`).join("");
+  function renderFacts() {
+    const n = D.network, a = D.annual;
+    $("facts").innerHTML = [
+      `<b>${fmt(n.delivery_points)}</b> delivery points`,
+      `<b>${fmt(n.lanes)}</b> lanes`,
+      `<b>${fmt(n.demand)}</b> pallets a day`,
+      `<b>${fmt(D.risk.events)}</b> simulated disasters`,
+      `<b>${fmt(a.before.eal)} → ${fmt(a.after.eal)}</b> pallet-days lost a year with the plan`,
+      `<b>${fmt(D.engine.snapshots)}</b> network versions`,
+      "synthetic data: only the geography is real",
+    ].map((x) => `<li>${x}</li>`).join("");
   }
 
   function renderProvenance() {
@@ -170,12 +206,19 @@
     const pad = 40;
     const home = { x: Math.min(...xs) - pad, y: Math.min(...ys) - pad, w: 0, h: 0 };
     home.w = Math.max(...xs) + pad - home.x;
-    home.h = Math.max(...ys) + pad - home.y;
+    home.h = Math.max(...ys) + pad + 24 - home.y; // room for the label of the inset
     let vb = { ...home };
+    let flight = 0, flown = false;
+    const api = {};
+    let tags = [], tagZoom = 0;
     const setView = () => {
       root.setAttribute("viewBox", `${vb.x} ${vb.y} ${vb.w} ${vb.h}`);
       root.style.setProperty("--zs", (vb.w / home.w).toFixed(4));
+      if (tags.length && Math.abs(vb.w - tagZoom) > 0.02 * tagZoom) placeTags();
+      api.onView?.();
     };
+    // The visitor takes the view over: no flight goes on, and leaving the event does not reset it.
+    const steer = () => (cancelAnimationFrame(flight), (flown = false));
     setView();
 
     const defs = svg("defs", {}, root);
@@ -193,12 +236,13 @@
     const gHull = svg("g", {}, root);
     const byPref = new Map();
     for (const s of sites) (byPref.get(s.pref) || byPref.set(s.pref, []).get(s.pref)).push([s.x, s.y]);
-    for (const pts of byPref.values()) {
+    const hulls = new Map();
+    for (const [pref, pts] of byPref) {
       const hull = convexHull(pts);
-      if (hull.length >= 3) svg("polygon", { class: "hull", points: hull.map((p) => p.join(",")).join(" ") }, gHull);
+      if (hull.length >= 3) hulls.set(pref, svg("polygon", { class: "hull", points: hull.map((p) => p.join(",")).join(" ") }, gHull));
     }
     svg("rect", { ...insetRect, class: "inset-frame", rx: 8 }, root);
-    svg("text", { class: "inset-label", x: ib.x + 6, y: ib.y - 10, "font-size": 26 }, root).textContent = "Okinawa (inset)";
+    svg("text", { class: "inset-label", x: ib.x + 4, y: ib.y1 + 24, "font-size": 26 }, root).textContent = "inset, not in place";
     const gFoot = svg("g", { mask: "url(#inset-mask)" }, root);
     const gFootInset = svg("g", { "clip-path": "url(#inset-clip)" }, root);
     const gBubble = svg("g", {}, root);
@@ -207,6 +251,7 @@
     const gSite = svg("g", {}, root);
     const gMark = svg("g", {}, root);
     const gLabel = svg("g", {}, root);
+    const gTag = svg("g", {}, root);
 
     for (const l of lanes) {
       const a = siteIndex.get(l.u), b = siteIndex.get(l.v);
@@ -261,6 +306,7 @@
       return { x: m.a * cx + m.c * cy + m.e, y: m.b * cx + m.d * cy + m.f };
     };
     const zoomAt = (p, f) => {
+      steer();
       const w = Math.min(home.w, Math.max(home.w / 16, vb.w * f));
       const k = w / vb.w;
       vb = { x: p.x - (p.x - vb.x) * k, y: p.y - (p.y - vb.y) * k, w, h: vb.h * k };
@@ -269,7 +315,7 @@
     const centre = () => ({ x: vb.x + vb.w / 2, y: vb.y + vb.h / 2 });
     $("zoom-in").addEventListener("click", () => zoomAt(centre(), 1 / 1.5));
     $("zoom-out").addEventListener("click", () => zoomAt(centre(), 1.5));
-    $("zoom-reset").addEventListener("click", () => ((vb = { ...home }), setView()));
+    $("zoom-reset").addEventListener("click", () => fly(null));
     root.addEventListener(
       "wheel",
       (e) => {
@@ -290,7 +336,7 @@
       if (!drag) return;
       const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
       if (!moved && Math.hypot(dx, dy) < 4) return;
-      if (!moved) root.setPointerCapture(drag.id), root.classList.add("dragging"), (tip.hidden = true);
+      if (!moved) root.setPointerCapture(drag.id), root.classList.add("dragging"), (tip.hidden = true), steer();
       moved = true;
       const scale = drag.vb.w / root.clientWidth;
       const s = Math.max(scale, drag.vb.h / root.clientHeight);
@@ -309,8 +355,80 @@
       return [(lon + (shift ? inset[1] : 0) - LON0) * COS * K, (LAT0 - lat - (shift ? inset[0] : 0)) * K];
     }
 
-    return {
+    const boxOf = (xy) => {
+      const xs = xy.map((p) => p[0]), ys = xy.map((p) => p[1]), pad = 70;
+      let w = Math.max(Math.max(...xs) - Math.min(...xs) + 2 * pad, home.w / 12);
+      let h = Math.max(Math.max(...ys) - Math.min(...ys) + 2 * pad, home.h / 12);
+      if (w / h > home.w / home.h) h = (w * home.h) / home.w;
+      else w = (h * home.w) / home.h;
+      if (w > 0.7 * home.w) return { ...home };
+      return { x: (Math.min(...xs) + Math.max(...xs)) / 2 - w / 2, y: (Math.min(...ys) + Math.max(...ys)) / 2 - h / 2, w, h };
+    };
+    // Moves the view to map points [x, y] (with a margin, at most 12× zoom, aspect kept), or to the
+    // whole map for null and for points that span most of it.
+    function fly(xy) {
+      cancelAnimationFrame(flight);
+      const to = xy?.length ? boxOf(xy) : { ...home }, from = { ...vb };
+      flown = to.w < home.w;
+      if (matchMedia("(prefers-reduced-motion: reduce)").matches) return void ((vb = to), setView());
+      const start = performance.now();
+      const frame = (now) => {
+        const t = Math.min(1, Math.max(0, (now - start) / 750)), s = t < 0.5 ? 2 * t * t : 1 - (2 - 2 * t) ** 2 / 2;
+        vb = Object.fromEntries(["x", "y", "w", "h"].map((k) => [k, from[k] + (to[k] - from[k]) * s]));
+        setView();
+        if (t < 1) flight = requestAnimationFrame(frame);
+      };
+      flight = requestAnimationFrame(frame);
+    }
+
+    // Figures next to their sites, moved aside (with a line to the site) where they would overlap.
+    function placeTags() {
+      gTag.replaceChildren();
+      tagZoom = vb.w;
+      const k = 0.1 + (0.9 * vb.w) / home.w; // as in app.css
+      const box = (x, y, chars, size) => ({ x0: x - chars * size * 0.31, x1: x + chars * size * 0.31, y0: y - size * 0.82, y1: y + size * 0.18 });
+      const taken = LABELS.map((name) => [name, siteIndex.get(`hub:${name}`)]).filter(([, s]) => s)
+        .map(([name, s]) => box(s.x + 13 + name.length * 30 * k * 0.27, s.y - 12, name.length * 0.87, 30 * k));
+      const free = (b) => taken.every((t) => b.x1 < t.x0 || b.x0 > t.x1 || b.y1 < t.y0 || b.y0 > t.y1);
+      const size = 34 * k;
+      for (const [s, words, cls = ""] of tags) {
+        const w = words.length * size * 0.66;
+        const spots = [[0, 1.3], [0.75, 0.4], [-0.75, 0.4], [0, 2.4], [0.9, 1.5], [-0.9, 1.5], [0, -0.6], [1.2, 2.6], [-1.2, 2.6], [0, 3.6], [1.4, -0.6], [-1.4, -0.6], [1.6, 3.7], [-1.6, 3.7], [0, 4.8]];
+        const [dx, dy] = spots.find(([a, b]) => free(box(s.x + a * w, s.y + b * size, words.length, size))) ?? spots[0];
+        const x = s.x + dx * w, y = s.y + dy * size;
+        taken.push(box(x, y, words.length, size));
+        if (Math.abs(dx) > 0.8 || dy > 1.3 || dy < 0) svg("line", { class: `leader ${cls}`, x1: s.x, y1: s.y, x2: x, y2: y - size * 0.35 }, gTag);
+        svg("text", { class: `tag ${cls}`, x, y, "text-anchor": "middle" }, gTag).textContent = words;
+      }
+    }
+
+    return Object.assign(api, {
       root,
+      insetBox: insetRect,
+      project,
+      fly,
+      // Back to the whole map after an event's close-up (a view the visitor chose stays).
+      home() {
+        if (flown) fly(null);
+      },
+      ends: (i) => {
+        const a = siteIndex.get(lanes[i].u), b = siteIndex.get(lanes[i].v);
+        return [[a.x, a.y], [b.x, b.y]];
+      },
+      // Map units to pixels of the map's box: scale and offsets (as preserveAspectRatio does).
+      view() {
+        const { width: w, height: h } = root.getBoundingClientRect();
+        const k = Math.min(w / vb.w, h / vb.h);
+        return { k, x: (w - vb.w * k) / 2 - vb.x * k, y: (h - vb.h * k) / 2 - vb.y * k };
+      },
+      tint(pref, share, colour = "var(--iso)") {
+        const hull = hulls.get(pref);
+        if (hull) hull.style.fill = `color-mix(in srgb, ${colour} ${Math.round(14 + 56 * Math.min(1, share))}%, transparent)`;
+      },
+      tags(list) {
+        tags = list;
+        placeTags();
+      },
       reset() {
         for (const l of lanes) {
           l.el.setAttribute("class", l.base);
@@ -322,7 +440,10 @@
         gFootInset.replaceChildren();
         gBubble.replaceChildren();
         gMark.replaceChildren();
-        root.classList.remove("dim", "show-absent");
+        gTag.replaceChildren();
+        tags = [];
+        for (const hull of hulls.values()) hull.style.fill = "";
+        root.classList.remove("dim", "show-absent", "live");
       },
       lane(l, cls) {
         l.el.classList.add(cls);
@@ -358,20 +479,6 @@
       showAbsent(on) {
         root.classList.toggle("show-absent", on);
       },
-      // Fits the view to map points [x, y] (with a margin, at most 12× zoom, aspect kept).
-      fit(xy) {
-        if (!xy.length) return;
-        const xs = xy.map((p) => p[0]), ys = xy.map((p) => p[1]), pad = 70;
-        let w = Math.max(Math.max(...xs) - Math.min(...xs) + 2 * pad, home.w / 12);
-        let h = Math.max(Math.max(...ys) - Math.min(...ys) + 2 * pad, home.h / 12);
-        if (w / h > home.w / home.h) h = (w * home.h) / home.w;
-        else w = (h * home.w) / home.h;
-        w = Math.min(w, home.w);
-        h = Math.min(h, home.h);
-        const cx = (Math.min(...xs) + Math.max(...xs)) / 2, cy = (Math.min(...ys) + Math.max(...ys)) / 2;
-        vb = { x: cx - w / 2, y: cy - h / 2, w, h };
-        setView();
-      },
       footprintXY: (fp) => footprintPolygon(fp).map(([lat, lon]) => project(lat, lon, false)),
       legend(items) {
         // items: [css colour, text, shape] with shape "line" (default), "dash", "dot", "area" or a glyph
@@ -385,7 +492,7 @@
           .join("");
       },
       inspect: (l) => inspectLane(l),
-    };
+    });
   }
 
   function convexHull(points) {
@@ -540,6 +647,199 @@
         selectLane(Number(a.dataset.lane));
       });
     }
+  }
+
+  // ------------------------------------------------------------------ playback on the map
+
+  // Lanes as wide as their goods; the others step back.
+  function paintGoods(goods) {
+    map.root.classList.add("live");
+    if (!goods) return;
+    for (const l of lanes) {
+      const n = Math.abs(goods[l.i]);
+      map.laneStyle(l, n ? { strokeWidth: `${(1 + 3.4 * Math.sqrt(n / 9000)).toFixed(2)}px`, opacity: "" } : { strokeWidth: "", opacity: 0.35 });
+    }
+  }
+
+  // One moment of a replay: the damage present, what was just repaired, and who goes short.
+  function paintReplay(scene) {
+    const { state, today, network, broken, back, events: active } = scene;
+    map.reset();
+    paintGoods(state.goods);
+    if (network === "plan") for (const l of planLanes) map.lane(l, "built");
+    for (const e of active) map.footprint(e.fp, e.kind, esc(e.label));
+    for (const i of state.degraded) map.lane(lanes[i], "degraded");
+    for (const i of state.failed) map.lane(lanes[i], "failed");
+    for (const i of back) map.lane(lanes[i], "repaired");
+    for (const i of state.isolated) map.site(sites[i], "isolated");
+    for (const i of state.outages) map.cross(sites[i], `<b>${esc(siteName(sites[i].id))}</b><br>out of service`);
+    for (const h of broken) {
+      if (h.type === "outages") map.cross(sites[h.index], `<b>${esc(siteName(sites[h.index].id))}</b><br>out of service`);
+      else map.lane(lanes[h.index], h.type);
+    }
+    const det = S.tab === "events" && network === "now" && state.day === 0 && !broken.length && active.length ? D.events.details[String(S.event)] : null;
+    if (det) for (const i of det.bottlenecks) map.lane(lanes[i], "bottleneck");
+    // The demand each prefecture misses; without goods only the points no plant reaches are known.
+    const missing = (s) => {
+      const out = new Map();
+      if (s?.short) for (const [i, n] of s.short) out.set(D.geo.prefectures[i].name, n);
+      else for (const i of s?.isolated ?? []) out.set(sites[i].pref, (out.get(sites[i].pref) || 0) + sites[i].demand);
+      return out;
+    };
+    const total = new Map(D.geo.prefectures.map((x) => [x.name, x.demand]));
+    const short = missing(state), saved = new Map([...missing(today)].filter(([pref]) => !short.has(pref)));
+    const top = (m, sign, cls) => [...m].sort((a, b) => b[1] - a[1]).slice(0, 6).map(([pref, n]) => [siteIndex.get(`hub:${pref}`), `${sign}${fmt(n)}`, cls]);
+    for (const [pref, n] of short) map.tint(pref, n / total.get(pref));
+    for (const [pref, n] of saved) map.tint(pref, n / total.get(pref), "var(--add)");
+    map.tags([...top(short, "−"), ...top(saved, "+", "saved")]);
+    map.legend([
+      ...(state.goods ? [["var(--goods)", "goods on their way", "dot"]] : []),
+      ["var(--fail)", "lane cut"],
+      ["var(--warn)", "slowed", "dash"],
+      ["var(--iso)", state.short ? "short of goods (pallets a day)" : "cut off (pallets a day)", "area"],
+      ...(det ? [["var(--cut)", "in every minimum cut"]] : []),
+      ...(network === "plan" ? [["var(--add)", "built by the plan"], ["var(--add)", state.short ? "would be short today" : "would be cut off today", "area"]] : []),
+    ]);
+  }
+
+  // The figures that change while time passes, on both networks.
+  function liveTable(rows) {
+    return `<table class="live"><thead><tr><th></th><th class="num" data-column="now">Today's network</th><th class="num" data-column="plan">With the plan</th></tr></thead><tbody>
+      ${rows.map(([key, label, unit]) => `<tr><th scope="row">${label} <span class="muted">${unit}</span></th><td class="num" data-live="now.${key}"></td><td class="num" data-live="plan.${key}"></td></tr>`).join("")}</tbody></table>`;
+  }
+
+  function showLive(where) {
+    const timeline = player.timeline;
+    if (S.tab !== "replay") return;
+    for (const network of T.NETWORKS) {
+      const s = T.stateAt(timeline, network, where);
+      const values = {
+        unserved: fmt(s.unserved), cutOff: fmt(s.cutOff), lost: fmt(T.lostUntil(timeline, network, where)),
+        damage: `${fmt(s.failed.size)} · ${fmt(s.degraded.size)} · ${fmt(s.outages.size)}`,
+      };
+      for (const [key, value] of Object.entries(values)) {
+        const cell = panel.querySelector(`[data-live="${network}.${key}"]`);
+        if (cell && cell.textContent !== value) {
+          cell.textContent = value;
+          cell.classList.toggle("hurt", key === "unserved" && s.unserved > 0);
+        }
+      }
+    }
+    for (const cell of panel.querySelectorAll("[data-column]")) cell.classList.toggle("shown", cell.dataset.column === player.network);
+    const list = $("chapters");
+    if (list.dataset.network !== player.network) fillChapters(list, timeline);
+    let current = -1;
+    if (where.day != null) chapters.forEach((c, i) => c.clock <= player.clock + 1e-6 && (current = i));
+    if (list.dataset.current === String(current)) return;
+    list.dataset.current = String(current);
+    [...list.children].forEach((li, i) => {
+      li.classList.toggle("current", i === current);
+      li.classList.toggle("past", i < current);
+      if (i === current && list.scrollHeight > list.clientHeight) list.scrollTop = li.offsetTop - list.clientHeight / 2 + li.offsetHeight / 2;
+    });
+  }
+
+  // The events of a year or the days of an event, told for the network on the map; a click jumps there.
+  function fillChapters(list, timeline) {
+    chapters = T.chapters(D, timeline, player.network);
+    const peak = Math.max(1, timeline.peak), months = D.replay.month_days, year = timeline.kind === "year";
+    const bar = (n, cls) => `<i class="${cls}" style="width:${(n / peak) * 100}%"></i>`;
+    list.innerHTML = chapters
+      .map((c, i) => `<li class="${c.effect ?? "loss"}"><button type="button" data-chapter="${i}">
+        <b>${year ? T.dateOf(c.day, months) : c.title}</b>
+        <span>${year ? `<em>${esc(c.title)}</em>. ` : ""}${esc(c.text)}</span>
+        <span class="pair" title="undelivered: ${fmt(c.unserved[0])} a day, with the plan ${fmt(c.unserved[1])}">${bar(c.unserved[0], "")}${bar(c.unserved[1], "after")}</span></button></li>`)
+      .join("");
+    for (const b of list.querySelectorAll("[data-chapter]")) b.addEventListener("click", () => player.seek(chapters[Number(b.dataset.chapter)].clock));
+    list.dataset.network = player.network;
+    delete list.dataset.current;
+  }
+
+  const timelines = new Map();
+  const timelineOf = (key, make) => timelines.get(key) || timelines.set(key, make()).get(key);
+  const eventTimeline = (id) => timelineOf(`event ${id}`, () => T.eventTimeline(D, events.findIndex((e) => e.id === id)));
+
+  // The part of the map an event concerns: its footprint where it meets the network, and every
+  // lane and site it hits.
+  function sceneOf(e) {
+    const touched = [...e.failed, ...e.degraded].flatMap((i) => [siteIndex.get(lanes[i].u), siteIndex.get(lanes[i].v)]);
+    const affected = [...touched, ...e.outages.map((i) => sites[i]), ...e.isoPoints.map((i) => sites[i])].map((s) => [s.x, s.y]);
+    const near = map.footprintXY(e.fp).filter(([x, y]) => sites.some((s) => Math.abs(s.x - x) < 60 && Math.abs(s.y - y) < 60));
+    return affected.length ? [...affected, ...near] : map.footprintXY(e.fp);
+  }
+
+  // ------------------------------------------------------------------ Replay
+
+  function renderReplay() {
+    const chosen = scenarios.find((s) => s.id === S.scenario);
+    if (!chosen) {
+      panel.innerHTML = `<div class="box"><h2>Nothing to replay</h2><p class="muted small">No event of this report costs a delivery.</p></div>`;
+      player.unload();
+      map.reset();
+      return;
+    }
+    const year = chosen.year, e = eventById.get(chosen.event);
+    const timeline = year ? timelineOf(`year ${year.id}`, () => T.yearTimeline(D, year.id)) : eventTimeline(e.id);
+    const chip = (s) => `<button type="button" data-scenario="${s.id}" aria-pressed="${s === chosen}">${esc(s.name)}</button>`;
+    const [lost, lostAfter] = year ? year.lost : [e.lost, e.lostAfter];
+    const rare = year ? 1 / (1 - year.percentile) : 0;
+    const costly = timeline.strikes.flatMap((s) => s.events).filter((x) => x.lost > 0).length;
+    const intro = year
+      ? `${fmt(year.events.length)} events on the days they strike, ${fmt(costly)} of which cost deliveries. ${rare <= 2 ? "Half of the simulated years lose more, half less." : `One simulated year in ${fmt(rare)} loses more.`}`
+      : `The worst ${KIND_LABEL[e.kind].toLowerCase()} of ${fmt(D.risk.kinds[e.kind])} simulated ones.`;
+    panel.innerHTML = `
+      <div class="box">
+        <div class="scenarios" role="group" aria-label="What to replay">
+          ${[["One disaster", scenarios.filter((s) => !s.year)], ["A whole year", scenarios.filter((s) => s.year)]].map(([label, list]) => (list.length ? `<div><span>${label}</span>${list.map(chip).join("")}</div>` : "")).join("")}
+        </div>
+        <h2>${esc(year ? chosen.name : e.label)}</h2>
+        <p class="muted small">${intro} Until the last repair it costs <b>${fmt(lost)}</b> pallet-days on today's network and <b>${fmt(lostAfter)}</b> with the plan (¥${fmt(D.plan.spent)} billion).</p>
+        ${liveTable([["unserved", "Not arriving", "pallets a day"], ["cutOff", "Reached by no plant", "pallets a day"], ["damage", "Lanes cut · slowed · sites down", ""], ["lost", "Lost so far", "pallet-days"]])}
+        <ol class="chapters" id="chapters"></ol>
+      </div>
+      ${year ? yearsBox() : ""}
+      <div class="box">
+        <h3>Reading the map</h3>
+        <ul class="small plain">
+          <li><b>Dots are goods</b> on their way from the plants (blue) over trunk and depot lanes: the more and the bigger, the more pallets. They show direction and volume, not a time scale.</li>
+          <li><b>Red regions</b> miss part of what they ordered, with the pallets a day that do not arrive. When goods run short the quickest deliveries go first.</li>
+          <li><b>With the plan</b> shows the same ${year ? "year" : "disaster"} on the network after the investments (<a href="#plan">how they were chosen</a>); green regions get what they would miss today.</li>
+          ${year ? `<li><b>Seasons</b> only decide when an event comes (typhoons in late summer, snow in winter); how often it comes are the rates of the <a href="#annual">Annual</a> view.</li>` : `<li>Any of the ${fmt(events.length)} simulated events can be replayed in the <a href="#events/${e.id}">Events</a> view.</li>`}
+        </ul>
+        <h3>What is computed</h3>
+        <p class="small muted">Every day on which something breaks or is repaired is a commit of the network with the day as its timestamp, so moving along the time axis is <code>as_of(day)</code>.
+          The flow and path indexes followed ${fmt(D.replay.work.states)} such states with <code>at()</code>. The goods are a second computation, from scratch: the quickest way to deliver as much as possible (<code>min_cost_flow</code>).
+          On every state both leave exactly the same demand undelivered. The page only plays the result back; within a strike it draws the order in which lanes break from the event's path, while the model applies the event at once.</p>
+      </div>`;
+    for (const b of panel.querySelectorAll("[data-scenario]")) b.addEventListener("click", () => {
+      go("replay", b.dataset.scenario);
+      panel.querySelector(`[data-scenario="${b.dataset.scenario}"]`).focus();
+    });
+    player.load(timeline, { play: true });
+    map.fly(year ? null : sceneOf(e));
+  }
+  painters.replay = paintReplay;
+
+  // How the losses of the simulated years are spread, with the years that can be replayed.
+  function yearsBox() {
+    const Y = D.replay.simulated, W = 440, H = 112, B = 30, n = Y.edges.length, bw = (W - 8) / n;
+    const max = Math.max(...Y.histogram.flat());
+    const short = (x) => (x >= 1000 ? `${x / 1000}k` : String(x));
+    let out = `<svg class="chart" viewBox="0 0 ${W} ${H + B}" role="img" aria-label="Simulated years by the pallet-days they lose, on today's network and with the plan">`;
+    out += `<line class="axis" x1="4" x2="${W - 4}" y1="${H}" y2="${H}"/>`;
+    Y.histogram.forEach((counts, j) => counts.forEach((c, i) => {
+      const h = (c / max) * (H - 26), x = 6 + i * bw + j * (bw / 2 - 2);
+      out += `<rect class="bar${j ? " after" : ""}" x="${x}" y="${H - h}" width="${bw / 2 - 4}" height="${h}"><title>${fmt(c)} years lose ${fmt(Y.edges[i])}${i + 1 < n ? `–${fmt(Y.edges[i + 1])}` : " or more"}${j ? " with the plan" : ""}</title></rect>`;
+    }));
+    Y.edges.forEach((e, i) => (out += `<text x="${6 + i * bw}" y="${H + 13}" text-anchor="${i ? "middle" : "start"}">${short(e)}</text>`));
+    for (const y of D.replay.years) {
+      const i = Y.edges.findLastIndex((e) => e <= y.lost[0]);
+      out += `<text class="val" x="${6 + i * bw + bw / 4}" y="${H - (Y.histogram[0][i] / max) * (H - 26) - 5}" text-anchor="middle">${esc((YEAR_NAME[y.id] ?? y.id).split(" ")[0])}</text>`;
+    }
+    out += `<text x="${W / 2}" y="${H + B - 2}" text-anchor="middle">pallet-days lost in a year (bin edges) — number of simulated years</text></svg>`;
+    return `<div class="box"><h3>How bad is a year?</h3>
+      <p class="muted small">${fmt(Y.years)} simulated years: events arrive at the annual rates (${fmt(Y.events_per_year, 1)} a year). The average year loses ${fmt(Y.mean[0])} pallet-days, ${fmt(Y.mean[1])} with the plan, close to the expected annual loss (${fmt(D.annual.before.eal)} and ${fmt(D.annual.after.eal)}); most years lose far less, because a few catastrophes make up most of the average.</p>
+      ${out}<p class="legend-inline small"><span style="color:var(--accent)">■</span> today's network · <span style="color:var(--add)">■</span> with the plan</p></div>`;
   }
 
   // ------------------------------------------------------------------ Risk
@@ -773,7 +1073,7 @@
     panel.innerHTML = `
       <div class="box">
         <h2>Replay any of the ${fmt(events.length)} events</h2>
-        <p class="muted small">Each event was realised once against every element of the network and applied as its own branch of the current version.</p>
+        <p class="muted small">Pick one: it strikes and the repairs follow. Each event was realised once against every element of the network and applied as its own branch of the current version.</p>
         <div class="filters">${kindButtons}
           <select id="sort" aria-label="Sort events">
             <option value="loss">largest loss on the day</option><option value="lost">most lost pallet-days</option>
@@ -820,6 +1120,8 @@
     history.replaceState(null, "", "#events");
     $("event-detail").innerHTML = `<div class="box"><h2>No event passes these filters</h2>
       <p class="muted small">Choose another hazard${S.lossOnly ? " or turn off “with loss only”" : ""} to replay an event.</p></div>`;
+    player.unload();
+    map.home();
     map.reset();
     map.legend([]);
   }
@@ -866,7 +1168,8 @@
     $("event-detail").innerHTML = `<div class="box">
       <h2><span class="chip ${e.kind}">${KIND_LABEL[e.kind]}</span> ${esc(e.label)}</h2>
       <p class="muted small">Event #${e.id}${e.cached ? " · outcome reused from an identical branch (content-digest cache)" : ""}
-        · <button class="mini" id="zoom-event">Zoom to the event</button></p>
+        · <button class="mini" id="zoom-event">Zoom to the event</button>${eventTimeline(id).goods ? "" : `
+        · its replay shows lanes, sites and cut-off customers; the goods were computed for the ${fmt(Object.keys(D.replay.events).length)} worst events`}</p>
       <div class="stats">
         ${stat(fmt(e.unserved), "unserved pallets/day", pct(e.unserved / N.demand, 2))}
         ${stat(fmt(e.isolated), "cut off from every plant")}
@@ -882,51 +1185,29 @@
       ${e.isoPoints.length ? `<p class="small"><b>${fmt(e.isoPoints.length)} delivery points cut off</b>: ${Object.entries(isoByPref).sort((a, b) => b[1] - a[1]).map(([p, d]) => `${esc(p)} ${fmt(d)}`).join(", ")} pallets/day.</p>` : ""}
       ${under}</div>`;
     wireLaneLinks($("event-detail"));
-    $("zoom-event").addEventListener("click", () => {
-      // The footprint where it overlaps the network, and every element the event affected.
-      const touched = [...e.failed, ...e.degraded].flatMap((i) => [siteIndex.get(lanes[i].u), siteIndex.get(lanes[i].v)]);
-      const affected = [...touched, ...e.outages.map((i) => sites[i]), ...e.isoPoints.map((i) => sites[i])].map((s) => [s.x, s.y]);
-      const near = map.footprintXY(e.fp).filter(([x, y]) => sites.some((s) => Math.abs(s.x - x) < 60 && Math.abs(s.y - y) < 60));
-      map.fit(affected.length ? [...affected, ...near] : map.footprintXY(e.fp));
-    });
-
-    map.reset();
-    map.dim(true);
-    map.footprint(e.fp, e.kind, esc(e.label));
-    for (const i of e.failed) map.lane(lanes[i], "failed");
-    for (const i of e.degraded) map.lane(lanes[i], "degraded");
-    if (det) for (const i of det.bottlenecks) map.lane(lanes[i], "bottleneck");
-    for (const i of e.isoPoints) map.site(sites[i], "isolated");
-    for (const i of e.outages) map.cross(sites[i], `<b>${esc(siteName(sites[i].id))}</b><br>out of service`);
-    map.legend([
-      [`var(--${e.kind === "earthquake" ? "quake" : e.kind})`, "footprint", "area"],
-      ["var(--fail)", "failed"],
-      ["var(--warn)", "degraded", "dash"],
-      ...(det ? [["var(--cut)", "in every minimum cut"]] : []),
-      ["var(--iso)", "cut off", "dot"],
-      ["var(--fail)", "site down", "✕"],
-    ]);
+    $("zoom-event").addEventListener("click", () => map.fly(sceneOf(e)));
+    player.load(eventTimeline(id), { play: true });
+    map.fly(sceneOf(e));
   }
+  painters.events = paintReplay;
 
   // ------------------------------------------------------------------ History
 
   function renderHistory() {
+    const timeline = timelineOf("quarters", () => T.quarterTimeline(D));
+    player.load(timeline, { clock: timeline.segments[S.quarter].start });
+  }
+  painters.history = (scene) => {
+    S.quarter = scene.index;
+    history.replaceState(null, "", `#history/${S.quarter}`);
+    drawQuarter();
+    paintGoods(scene.goods);
+  };
+
+  function drawQuarter() {
     const Q = D.quarters;
     const q = Q[S.quarter];
     const prev = S.quarter ? Q[S.quarter - 1] : null;
-    const W = 440, H = 150, T = 18, B = 34, bw = (W - 10) / Q.length;
-    const max = Math.max(...Q.map((x) => x.risk.expected_unserved));
-    let chart = `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Expected unserved demand per quarter">`;
-    chart += `<line class="axis" x1="4" x2="${W - 4}" y1="${H - B}" y2="${H - B}"/>`;
-    Q.forEach((x, i) => {
-      const h = (x.risk.expected_unserved / max) * (H - T - B);
-      const X = 8 + i * bw;
-      chart += `<rect class="bar hover${i === S.quarter ? " sel" : ""}" data-q="${i}" x="${X}" y="${H - B - h}" width="${bw - 10}" height="${h}" tabindex="0"><title>${esc(x.label)}: ${fmt(x.risk.expected_unserved, 1)}</title></rect>`;
-      chart += `<text class="val" x="${X + (bw - 10) / 2}" y="${H - B - h - 4}" text-anchor="middle">${fmt(x.risk.expected_unserved)}</text>`;
-      chart += `<text x="${X + (bw - 10) / 2}" y="${H - B + 13}" text-anchor="middle">${esc(x.label.replace(/^20/, "’"))}</text>`;
-    });
-    chart += `<text x="${W / 2}" y="${H - 4}" text-anchor="middle">expected unserved pallets/day over the first ${fmt(Q[0].risk.events)} events</text></svg>`;
-
     const metric = (name, a, b, d = 0, better = "lower", unit = "") => {
       const delta = a == null ? null : b - a;
       const good = delta == null || delta === 0 ? "" : (delta < 0) === (better === "lower") ? "delta-good" : "delta-bad";
@@ -960,8 +1241,7 @@
     panel.innerHTML = `
       <div class="box">
         <h2>Two years of network changes</h2>
-        <p class="muted small">Each quarter is a commit on the main line of both layers. The indexes were moved forward with <code>at()</code>, and each version was assessed against the same events (common random numbers), so the differences come from the network, not from sampling noise. Click a bar.</p>
-        ${chart}
+        <p class="muted small">Each quarter is a commit on the main line of both layers. The indexes were moved forward with <code>at()</code>, and each version was assessed against the same events (common random numbers), so the differences come from the network, not from sampling noise. Press play to watch the network change, or pick a quarter on the time axis. The dots are the goods of the intact network by the quickest routes.</p>
       </div>
       <div class="box">
         <h2>${esc(q.label)} — ${esc(q.note)}</h2>
@@ -978,11 +1258,6 @@
         </tbody></table>
         ${changes || `<p class="small">The generated network: ${fmt(D.network.sites)} sites in the current version.</p>`}
       </div>`;
-    for (const r of panel.querySelectorAll("rect[data-q]")) {
-      const pick = () => go("history", Number(r.dataset.q));
-      r.addEventListener("click", pick);
-      r.addEventListener("keydown", (e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), pick()));
-    }
     wireLaneLinks(panel);
 
     map.reset();
@@ -1034,7 +1309,7 @@
         if (s.result === "merged") {
           const top = s.candidates.slice(0, 6);
           const max = Math.max(...top.map((c) => c[2]), 0.001);
-          return `<li class="merged"><span class="chip merged">round ${s.round} · merged</span> <b>${esc(p.name)}</b> (¥${p.cost}B)<br>
+          return `<li class="merged" data-built="${s.round}"><span class="chip merged">round ${s.round} · merged</span> <b>${esc(p.name)}</b> (¥${p.cost}B)<br>
             <span class="small">EAL ${fmt(s.eal_before)} → ${fmt(s.eal_after)} pallet-days/year, ${fmt(s.gain_per_billion_yen, 1)} per ¥B · version <code>${esc(s.version_id)}</code></span>
             <div class="small muted">${fmt(s.candidates.length)} candidates merged and evaluated this round (event states moved: ${fmt(s.candidates.reduce((n, c) => n + c[3], 0))}):</div>
             ${top.map((c) => `<div class="cand"><span>${esc(byId.get(c[0]).name)}</span><i class="${c[0] === s.project ? "win" : ""}" style="width:${Math.max(0, c[2] / max) * 100}%"></i><span class="num">${fmt(c[2], 1)}</span></div>`).join("")}</li>`;
@@ -1064,7 +1339,7 @@
           illustrative rates of the Annual tab) on a stratified sample of ${fmt(smp.events)} events: ${fmt(smp.size)} in proportion to the ${fmt(smp.strata)} strata of the event generator,
           plus enough for at least ${fmt(smp.floor)} in every stratum, so rare places and strong earthquakes are always represented and weighted by how often they happen.
           Every round three-way merges each remaining project into the plan (<code>merge</code>), evaluates the merged version and keeps the best EAL reduction per billion yen.
-          Mutually exclusive alternatives change the same lanes, so their merge conflicts.</p>
+          Mutually exclusive alternatives change the same lanes, so their merge conflicts. Press play to watch the plan grow round by round.</p>
         <div class="budget" role="img" aria-label="Budget spent">${budget}</div>
         <p class="small">¥${fmt(P.spent)}B of ¥${fmt(P.budget)}B: ${names(P.portfolio)}</p>
         <div class="stats">
@@ -1110,6 +1385,29 @@
       });
     }
 
+    // The network after some rounds: the projects built so far, the newest one marked.
+    function paintRound(built) {
+      map.reset();
+      const mark = (id, cls) => {
+        for (const [u, v] of byId.get(id).lanes) {
+          const l = u === "SRC" ? null : laneIndex.get(laneKey(u, v));
+          if (l) map.lane(l, cls);
+          else map.ring(siteIndex.get(v), `<b>${esc(byId.get(id).name)}</b><br>${esc(byId.get(id).note)}`);
+        }
+      };
+      P.portfolio.slice(0, built).forEach((id, i) => {
+        mark(id, "chosen");
+        if (i === built - 1) mark(id, "selected");
+      });
+      map.legend([["var(--goods)", "goods on their way", "dot"], ["var(--add)", "built so far"], ["var(--iso)", "stock or plant project", "◯"]]);
+    }
+    painters.plan = (scene) => {
+      const built = scene.index;
+      for (const li of panel.querySelectorAll("li[data-built]")) li.classList.toggle("later", Number(li.dataset.built) > built);
+      if (built < P.portfolio.length) paintRound(built);
+      else highlightProject(S.project);
+      paintGoods(scene.goods);
+    };
     function paint() {
       map.reset();
       map.dim(true);
@@ -1131,6 +1429,12 @@
     }
     function highlightProject(id) {
       paint();
+      map.legend([
+        ["var(--add)", "in the portfolio"],
+        ["var(--conflict)", "conflicts with it"],
+        ["var(--proposed)", "other candidates"],
+        ["var(--iso)", "stock or plant project", "◯"],
+      ]);
       const p = byId.get(id);
       if (!p) return;
       for (const [u, v] of p.lanes) {
@@ -1139,13 +1443,8 @@
         else map.ring(siteIndex.get(v), esc(p.name));
       }
     }
-    highlightProject(S.project);
-    map.legend([
-      ["var(--add)", "in the portfolio"],
-      ["var(--conflict)", "conflicts with it"],
-      ["var(--proposed)", "other candidates"],
-      ["var(--iso)", "stock or plant project", "◯"],
-    ]);
+    const timeline = timelineOf("rounds", () => T.roundTimeline(D));
+    player.load(timeline, { clock: timeline.seconds });
   }
 
   // ------------------------------------------------------------------ Families
@@ -1252,7 +1551,7 @@
     const E = D.engine, M = D.meta, P = D.plan;
     const parts = E.parts_us_median;
     const partName = { max_flow: "max flow (capacity layer)", sssp: "shortest paths (time layer)", connectivity: "fragments (derived; scratch: connectivity index)", kpi: "KPI update", total: "total per evaluation" };
-    const rec = E.recovery, chainModes = rec.modes, frag = E.fragments;
+    const rec = E.recovery, chainModes = rec.modes, frag = E.fragments, played = D.replay.work;
     const partRows = Object.entries(parts)
       .map(([k, v]) => `<tr${k === "total" ? ' style="font-weight:700"' : ""}><td>${partName[k]}</td><td class="num">${fmt(v.incremental, 1)}</td><td class="num">${fmt(v.paired, 1)}</td><td class="num">${fmt(v.fresh, 1)}</td><td class="num">${v.paired ? `${fmt(v.fresh / v.paired, 1)}×` : "–"}</td></tr>`)
       .join("");
@@ -1301,6 +1600,15 @@
         </div>
         <p class="small"><code>max_flow</code> along the chains and onto project states: ${fmt(chainModes.incremental || 0)} incremental, ${fmt(chainModes.rebuild || 0)} rebuilt (${pct((chainModes.rebuild || 0) / Math.max(1, (chainModes.incremental || 0) + (chainModes.rebuild || 0)), 1)}).
           Repairs and projects only add lanes and capacity, which the index handles incrementally under both policies.</p></div>
+      <div class="box"><h3>Replays</h3>
+        <div class="stats">
+          ${stat(fmt(played.tracks), "timelines", "years and events, each on both networks")}
+          ${stat(fmt(played.states), "states", "one commit per day on which something changes")}
+          ${stat(`${fmt(played.fresh)} / ${fmt(played.fresh)}`, "recomputed and equal")}
+          ${stat(`${fmt(played.seconds, 1)} s`, "with the goods")}
+        </div>
+        <p class="small">The network of every day is found again with <code>as_of(day)</code>, the next one is reached with <code>apply_diff</code>, and both indexes follow with <code>at()</code>: ${fmt(played.modes.incremental || 0)} incremental, ${fmt(played.modes.rebuild || 0)} rebuilt.
+          The goods come from <code>min_cost_flow</code> on every state, which leaves exactly the demand undelivered that <code>max_flow</code> reports.</p></div>
       <div class="box"><h3>Where the time went</h3>
         <table><tbody>${stages.map(([n, s]) => `<tr><td>${esc(n)}</td><td class="bar-cell" style="width:45%"><i style="width:${(s / smax) * 100}%;background:color-mix(in srgb, var(--accent) 45%, transparent)"></i><span>${fmt(s, 2)} s</span></td></tr>`).join("")}</tbody></table>
       </div>

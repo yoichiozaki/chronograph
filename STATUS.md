@@ -2,6 +2,32 @@
 Evidence-backed status. Superseded results are marked *stale*. Raw logs live under ignored `build/evidence/`
 and benchmark data under ignored `build/bench/`.
 
+## Resilience Lab playback (2026-12-23)
+
+The owner found the Resilience Lab hard to follow without motion along a time axis. The page showed results
+only. [#270](https://github.com/yoichiozaki/chronograph/issues/270) makes it play what the model computes
+(decision 74).
+
+| Item | State | Evidence |
+|---|---|---|
+| Model (`examples/resilience_lab/replay.py`): simulated years, overlapping damage day by day, goods by the quickest routes, courses of all 2,000 events | PASS | 8 new Python tests with independent oracles (41 in the file); 19 of 19 hand-written mutants caught |
+| Playback logic (`site/demo/resilience/timeline.js`), no DOM | PASS | `node tests/site/resilience_lab.mjs`: 13 tests on a report checked by hand, 4 more on the real report (every event on both networks, the three years) |
+| Page: Replay view, transport with a time axis, goods and hazards on a canvas; Events, History and Plan play too | PASS | `node tests/site/resilience_lab_browser.mjs build/site`: 51 checks in Chrome; 20 of 20 hand-written JavaScript mutants caught by one of the two scripts |
+| Shared browser harness (`tests/site/browser.mjs`) | PASS | the Ontology Studio check runs on it, 38 of 38 |
+| Workflows | LOCAL | CI's `wasm` job runs the playback logic; Pages runs it on the fresh report and both browser checks before deploying |
+
+Measured locally (i7-12700K): the data script takes 107 s (25 s for the replays) and the report 803 KiB, 167 KiB
+compressed; the page plays at 57 to 60 frames a second in headless Chrome. The 2,000 events, the risk and the annual
+figures of the report equal those of the deployed site (Linux), row by row.
+
+Local verification:
+- `python scripts/verify.py --profile quick`: PASS 18/18 (`build/evidence/quick-20261223T001607Z`).
+- `--profile dist --pythons 3.13`: PASS 24/24 (`build/evidence/dist-20261223T001909Z`), 515 Python tests ran, 1 skipped; `mypy --strict` over the examples and tests.
+- `node tests/wasm/smoke.mjs`: pass.
+
+Next commands: `python scripts/resilience_data.py`, then `python scripts/build_site.py`, then the three `node tests/site/*.mjs`
+scripts (docs/verification.md).
+
 ## 0.5 roadmap: knowledge graphs, live queries, exact optimization (complete, 2026-12-23)
 
 The owner asked for ambitious extensions, filed as issues and implemented. The roadmap is

@@ -172,6 +172,19 @@ Versioned knowledge graphs, live queries and exact optimization
   `revert` and offers exactly the commits it accepts. A property test on random histories with
   merges checks `revert` against `apply_diff(diff(commit, parent))`; two mutation controls; `chronograph-bench revert` measures the cost
   ([performance](docs/performance.md#revert-of-merged-commits-05)).
+- **The Resilience Lab plays its simulation along a time axis**
+  ([docs](docs/resilience-lab.md#watching-it); [decision 74](docs/decisions.md);
+  [#270](https://github.com/yoichiozaki/chronograph/issues/270)). The page opens on a replay of
+  the worst typhoon: goods move over the map as dots, lanes break as the event reaches them,
+  regions run short, and the repairs bring the goods back. The worst event of each hazard and
+  three simulated years (picked at the 50th, 90th and 99th percentile of 10,000) can be watched on
+  today's network and on the one with the investment plan, with play, pause, speed, a time axis to
+  drag, full keyboard control and respect for reduced motion. The Events, History and Plan views
+  play too. Every state is computed when the site is built: a commit per day with the day as its
+  timestamp (`as_of(day)`), overlapping damage applied with `apply_diff`, indexes that follow with
+  `at()`, and the goods as a minimum-cost flow that must leave the demand undelivered that the
+  flow index reports. New command-line options `--replay-years` and `--replay-per-kind`; tests of
+  the model, of the playback logic under Node.js and of the page in a headless browser.
 - **Verification in 0.5**: 61 new mutation controls (113 in all), each caught by a named test;
   the W3C RDF, RDFC-1.0, SHACL and SPARQL test suites and an openCypher TCK subset vendored with
   their notices; rdflib, owlrl, pyshacl and SciPy (HiGHS) as pinned test-only oracles.

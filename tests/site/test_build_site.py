@@ -142,6 +142,25 @@ class SiteBuild(unittest.TestCase):
         doc = (self.out / "docs" / "ontology-studio.html").read_text(encoding="utf-8")
         self.assertIn('href="../demo/ontology/index.html"', doc)
 
+    def test_the_resilience_lab_ships_with_everything_it_loads(self) -> None:
+        engine = self.tmp / "chronograph_wasm.wasm"
+        engine.write_bytes(ENGINE)
+        code, err = self.build(engine)
+        self.assertEqual(code, 0, err)
+        lab = self.out / "demo" / "resilience"
+        page = (lab / "index.html").read_text(encoding="utf-8")
+        self.assertNotRegex(page, r'<(script|link)[^>]+(src|href)="(https?:)?//')
+        self.assertRegex(page, r'<script type="module" src="app.js">')
+        for ref in set(re.findall(r'(?:href|src)="([^"#?]+)"', page)):
+            if not ref.startswith("https://github.com/"):
+                self.assertTrue((lab / ref).resolve().is_file(), ref)
+        imported = {"app.js"}
+        for module in ("app.js", "player.js", "timeline.js"):
+            text = (lab / module).read_text(encoding="utf-8")
+            imported.update(re.findall(r'from "\./([^"]+)"', text))
+            self.assertNotRegex(text, r'(import|fetch)\s*\(?\s*["\']https?:')
+        self.assertEqual(imported, {"app.js", "player.js", "timeline.js"})
+
     def test_stale_ontology_studio_data_stops_the_build(self) -> None:
         engine = self.tmp / "chronograph_wasm.wasm"
         engine.write_bytes(ENGINE)

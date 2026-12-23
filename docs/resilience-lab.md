@@ -7,16 +7,17 @@ network, and every event's recovery is a chain of branches, one per repair; two 
 changes are *commits* on a main line; candidate investments are *branches* that a planner combines
 with three-way *merges*, and a branch-and-bound search checks the planner's portfolio. A
 product-family view routes three families of goods through the same lanes as an exact
-multicommodity flow and shows what the single-commodity model misses. Every
-number on the [interactive page](https://yoichiozaki.github.io/chronograph/demo/resilience/) is
-computed by the real library when the site is built.
+multicommodity flow and shows what the single-commodity model misses. The
+[interactive page](https://yoichiozaki.github.io/chronograph/demo/resilience/) plays the disasters
+and the repairs day by day on a map ([below](#watching-it)). Every number and every state it shows
+is computed by the real library when the site is built.
 
 > **Synthetic data.** The geography is Japan's (47 prefectures, real towns), but capacities,
 > demand, hazard frequencies, damage probabilities, annual rates, repair times and project costs
 > are invented to demonstrate the method. Nothing here describes a real logistics network or a
 > real hazard assessment.
 
-The code is in [`examples/resilience_lab`](../examples/resilience_lab/) (about 3,600 lines of
+The code is in [`examples/resilience_lab`](../examples/resilience_lab/) (about 4,800 lines of
 typed Python on the public API only); [`scripts/resilience_data.py`](../scripts/resilience_data.py)
 runs it for the site.
 
@@ -37,6 +38,32 @@ runs it for the site.
 5. **Product families.** If every plant makes one family of products and every customer needs
    all of them, how much more demand goes unserved than with one interchangeable commodity, and
    which lanes limit it then?
+
+## Watching it
+
+The page opens on a replay and plays it: a typhoon crosses the map, lanes break as it reaches
+them, regions run short of goods and turn red, and the repairs of the following days bring the
+goods back. Dots are the goods on their way, more and bigger ones for more pallets.
+
+- **What can be played.** The worst typhoon, earthquake, flood and snowfall; three whole years
+  (a typical one, one that only one year in ten exceeds, and one that only one in a hundred
+  exceeds); any of the 2,000 events in the *Events* view; the two years of network changes in the
+  *History* view, quarter by quarter; and the investment plan in the *Plan* view, project by
+  project.
+- **Today or with the plan.** The time axis draws the undelivered demand of both networks, and a
+  table counts both. The switch below the axis shows either network on the map: with the plan, the
+  regions that would go short today are green, with the pallets they get.
+- **Control.** Play and pause, half to four times the speed, and a time axis to drag. With the
+  keyboard, on the axis: ← and → step from change to change, Page Up and Page Down move by a tenth,
+  Home and End go to the ends, and Space plays and pauses. A click on an entry of the list goes to
+  its day.
+- **Less motion.** Nothing moves while the replay is paused. If the system asks for reduced
+  motion, no replay starts by itself and the dots stand still. On a small screen a replay waits
+  until the map is in view.
+
+The page only plays back what the report contains. The choreography within a strike is its own:
+the model applies an event as one commit, while the page breaks the lanes in the order in which
+the event's footprint reaches them, and the speed of the dots means nothing.
 
 ## The model
 
@@ -106,6 +133,31 @@ tunnel after an earthquake), rounded up to the next checkpoint: day 1, 3, 7, 14,
 time); the indexes follow the chain with `at()`, and the last checkpoint has the content of the
 intact network. An event's *lost pallet-days* are the unserved demand of each checkpoint times the
 days until the next one, until the last repair of anything the event damaged.
+
+**Replays** ([`replay.py`](../examples/resilience_lab/replay.py)). A *year* is a compound Poisson
+draw from the independent stratified sample: every event of the sample arrives at its annual
+weight, so the mean loss of the simulated years estimates the EAL. 10,000 years are simulated by
+adding up losses, and the three that the page shows are the ones at the 50th, 90th and 99th
+percentile of today's loss, not picked by hand. Their events get their days from an illustrative
+season (typhoons from May to November, snow from November to April, floods mostly from June to
+September, earthquakes on any day); the season only says when an event comes, the rates how many
+there are. The network is then followed day by day. On a given day it is the intact version
+without whatever any event so far has broken and nobody has repaired, so the damage of different
+events overlaps: an element hit twice comes back with its later repair, and a lane slowed twice
+keeps the worse factors. Every day on which that changes is a commit on one chain with the day as
+its timestamp. The change set is the `diff` between the two days, applied with `apply_diff`; the
+flow and path indexes follow with `at()`, and the network of any day is `as_of(day)`. The same is
+done for single events: 63 with their goods (the 40 worst and the 15 worst of each hazard), and
+for all others the report holds the *course* of the event, the checkpoint at which every element
+comes back, from which the page replays them without goods.
+
+**Goods.** A maximum flow is not unique, and the incremental index vouches only for its value. To
+have something to look at, every state of a replay is solved a second time from scratch: a
+minimum-cost flow over the transit minutes ([`min_cost_flow`](library.md)) with an extra arc for
+the demand that cannot be delivered, dearer than any route. The result is the maximum flow with the
+fewest pallet-minutes, so when goods run short the quickest deliveries are served first and the
+shortfall appears at the customers that take longest to reach. It is also a check by a different
+algorithm: its undelivered demand must equal the index's in every state, or the run aborts.
 
 **Measures** ([`engine.py`](../examples/resilience_lab/engine.py)). *Unserved demand* is total
 demand minus the maximum flow on the day of the event; *cut off* is the demand of delivery points
@@ -204,13 +256,15 @@ lanes with the lanes in every minimum cut of the single-commodity model.
 
 | Feature | Where in the lab |
 |---|---|
-| `Graph`, `commit`, `Snapshot.branch` | every version: the generated network, quarters, projects, plans, one branch per event evaluation, one per recovery checkpoint and one per derived project state (about 32,000 snapshots per run) |
+| `Graph`, `commit`, `Snapshot.branch` | every version: the generated network, quarters, projects, plans, one branch per event evaluation, one per recovery checkpoint, one per derived project state and one per day of a replay (about 53,000 snapshots per run) |
 | `max_flow(..., policy="dynamic")`, `MaxFlow.at` | capacity KPI of every event branch, repaired from the parent version's flow; along every recovery chain (repairs are insertions); from a plan's event state to a project's derived state |
 | `MaxFlow.on_source_side`, `cut_edges`, `source_side` | screening of projects against a plan's cut; the minimal cut, and the maximal one from an index on the reversed capacity layer |
 | `sssp(..., policy="dynamic")`, `Paths.at`, `Paths.diff` | lead times, cut-off customers and fragments; the KPIs are updated from the distances that changed, never by scanning every delivery point |
 | `connectivity(..., policy="dynamic")` | fragments of the main line, the plans and the replayed events; a fresh index checks the derived count |
 | `merge`, `MergeConflictError.conflicts` | portfolio construction and search; exclusive alternatives conflict with base, plan and project values |
 | `diff`, `Snapshot.edge_history` | quarterly change sets and per-lane capacity histories |
+| `Graph.apply_diff`, `commit(timestamp=…)`, `Snapshot.as_of` | replays: the change from one day to the next (repairs and new damage in one commit), and the network of any day |
+| `algorithms.min_cost_flow` | the goods of every replayed state by the quickest routes, and a second opinion on the undelivered demand |
 | `Snapshot.content_digest` | outcome cache (branches with identical content reuse an earlier result); the checks that a recovery chain and a derived state equal the states built from scratch |
 | `bridges`, `articulation_points`, `core_numbers`, `dominator_tree` | structural single points of failure of the physical network |
 | `algorithms.multicommodity_flow` | product families: exact maximum total multicommodity flows of the reference events, and the lanes their certificates price |
@@ -219,7 +273,9 @@ lanes with the lanes in every minimum cut of the single-commodity model.
 Every tenth evaluation of the two full assessments is recomputed from scratch on the same
 snapshots and compared (KPIs, the set of cut-off customers and the fragment count), including
 evaluations whose outcome came from the digest cache; every tenth derived project state is
-rebuilt from the merged version and its flow recomputed. Any difference aborts the run.
+rebuilt from the merged version and its flow recomputed. Every tenth state of a replay is compared
+with fresh indexes, and every state with `as_of` its day, with its routed goods and, for single
+events, with the event's recovery. Any difference aborts the run.
 
 ## The core loop in miniature
 
@@ -290,7 +346,7 @@ assert lost == 45
 ## What the reference run shows
 
 Figures from a local run with the default parameters (seed 7, 2,000 events, stratified samples
-of 1,351 events; Chronograph 0.4.0, CPython 3.13, Windows x86-64). The live page shows the
+of 1,351 events; Chronograph 0.5.0, CPython 3.13, Windows x86-64). The live page shows the
 figures of the site build, which can differ slightly: floating-point library functions differ
 across platforms, and a draw that lands within a rounding error of a damage probability can go
 the other way.
@@ -316,6 +372,17 @@ the other way.
   accrues between days 1 and 30 of a recovery. The 10-year loss is 49,174 pallet-days and the
   100-year loss 249,494; the 200- and 500-year levels are no larger, because the sample holds no
   event between that one and its rarest (255,838 pallet-days, once in about 3,200 years).
+- **Replays.** The 10,000 simulated years have 21 events each on average and lose 24,852
+  pallet-days a year today and 10,992 with the plan, close to the expected annual loss they
+  estimate (24,915 and 11,028). Most years are far better than the average: half of them lose at
+  most 11,381 pallet-days, one in ten more than 59,774 and one in a hundred more than 258,510.
+  The plan lowers these percentiles to 7,514, 24,249 and 62,109. In the three years shown it
+  lowers the loss from 11,381 to 6,705 (typical), from 59,774 to 32,769 (bad) and from 258,510 to
+  29,152 (disaster). The worst typhoon leaves 4,382 pallets a day undelivered on the day it
+  strikes, 759 a day from day 3 and none from day 14; with the plan every delivery arrives
+  throughout: the new ring road then carries 6,382 pallets a day from Saitama to Kanagawa instead
+  of 4,374. The worst snowfall shows the limits: 1,822 pallets a day today and still 1,730 with
+  the plan.
 - **History.** Retiring the Osaka–Kitakyushu ferry (2025 Q3) raised expected unserved demand by
   almost 30% (268 → 347 on the first 400 events); the Kumamoto plant one quarter later more than
   undid it (→ 202), because Kyushu then needs less freight from Honshu. Okinawa's demand growth and
@@ -352,23 +419,31 @@ the other way.
   The Kagoshima–Naha route, a single-commodity bottleneck in 32 of these events, has no price in
   any family certificate: more capacity there would deliver nothing more.
 
-**Engine.** 7,200 event evaluations, 4,982 recovery chain steps, 4,474 derived project states
-(177,516 checkpoints screened out), 32,082 snapshots and 154 merges in 42 s for the
-single-commodity pipeline. Per evaluation, the median incremental update took 0.97 ms. Every
-tenth evaluation of the two full assessments, 400 in all, was recomputed from scratch and
-matched; 40 of them had reused an outcome from the digest cache, and on the other 360 the update
-took 1.11 ms incrementally against 3.39 ms from scratch (3.1×). Maximum flow dominates
-(1.05 ms against 2.87 ms); shortest paths were 6.2× faster and the KPI update from `Paths.diff` 9.2× faster than a
-full scan. The derived fragment count took a median 2 µs per evaluation (13,722 cut-off nodes
-labelled in all), where a fresh connectivity index took 26 µs; the connectivity index itself now
-only follows the main line, the plans and the replayed events. Along the recovery chains and onto
-derived project states the flow index updated incrementally 9,454 times and rebuilt twice; 449
-derived states were rebuilt from scratch and matched. The product families add 248 snapshots and
-84 exact multicommodity flows (2 per reference event and 2 for the intact network). In a later
-run the flows took 53 s, a median of 0.62 s and at most 1.1 s each, and the whole pipeline took
-90 s. A median master problem held 12,811 paths and 5,361 rows after 9 pricing rounds. The
-floating-point basis was optimal in exact arithmetic in all 84 flows, so the exact simplex never
-pivoted. These timings are from one machine; they are illustrations, not benchmarks
+**Engine.** The run took 107 s and committed 53,066 snapshots. The single-commodity pipeline took
+35 s of it: 7,200 event evaluations, 4,982 recovery chain steps, 4,474 derived project states
+(177,516 checkpoints screened out) and 154 merges. Per evaluation, the median incremental update
+took 0.85 ms. Every tenth evaluation of the two full assessments, 400 in all, was recomputed from
+scratch and matched; 40 of them had reused an outcome from the digest cache, and on the other 360
+the update took 0.95 ms incrementally against 3.21 ms from scratch (3.4×). Maximum flow dominates
+(0.86 ms against 2.72 ms); shortest paths were 7.4× faster and the KPI update from `Paths.diff`
+12.5× faster than a full scan. The derived fragment count took a median 1.3 µs per evaluation
+(13,722 cut-off nodes labelled in all), where a fresh connectivity index took 30 µs; the
+connectivity index itself only follows the main line, the plans and the events with details. Along
+the recovery chains and onto derived project states the flow index updated incrementally 9,454
+times and rebuilt twice; 449 derived states were rebuilt from scratch and matched.
+
+The product families took 47 s: 84 exact multicommodity flows (2 per reference event and 2 for the
+intact network), a median of 0.56 s and at most 0.97 s each. A median master problem held 12,811
+paths and 5,361 rows after 9 pricing rounds. The floating-point basis was optimal in exact
+arithmetic in all 84 flows, so the exact simplex never pivoted.
+
+The replays took 25 s and 20,736 of the snapshots: 132 timelines (three years and 63 events, each
+on both networks) with 848 states, onto which the flow and path indexes moved 1,675 times
+incrementally and 9 times by a rebuild, and the courses of all 2,000 events. 162 states were
+recomputed with fresh indexes and matched. Most of the time went into the goods: 654 different
+networks at a median of 0.16 s each, 15 s on eight threads.
+
+These timings are from one machine; they are illustrations, not benchmarks
 ([performance](performance.md) has the controlled measurements).
 
 ## Run it
@@ -386,13 +461,28 @@ Options: `--seed`, `--density` (delivery points), `--events`, `--quarter-events`
 `--plan-events` (events of each stratified sample in proportion to the strata), `--plan-floor`
 (events per stratum at least; 0 lets strata stay empty, and the report states the share of the
 generator they cover), `--budget` (billion yen), `--check-every` (recompute every k-th evaluation;
-1 checks all of them) and `--exact-limit` (plans the branch-and-bound search may evaluate per
-budget; 0 skips it, and a search that hits the limit reports an upper bound instead of a proof).
+1 checks all of them), `--exact-limit` (plans the branch-and-bound search may evaluate per
+budget; 0 skips it, and a search that hits the limit reports an upper bound instead of a proof),
+`--replay-years` (simulated years from which the shown ones are picked) and `--replay-per-kind`
+(events of each hazard replayed with their goods, besides the 40 worst ones).
 The report is a JSON document with the sections `meta`, `geo`, `network`, `quarters`, `risk`,
-`events` (one compact row per event, enough to replay it, plus index statistics and the recovery
-of the worst events), `annual`, `plan`, `families` (the product families of the reference events)
-and `engine`; it is deterministic for given parameters except for the timings. The full run takes
-about a minute and a half, more than half of it for the product families.
+`events` (one compact row per event, plus index statistics and the recovery
+of the worst events), `annual`, `plan`, `families` (the product families of the reference events),
+`replay` (the states of the replayed years and events with their goods, and the course of every
+event) and `engine`; it is deterministic for given parameters except for the timings. The full run
+takes just under two minutes, almost half of it for the product families and a quarter for the
+replays.
+
+The page is plain JavaScript without dependencies ([`site/demo/resilience`](../site/demo/resilience/)):
+`timeline.js` turns the report into timelines, states and captions, `player.js` moves the time, the
+goods and the hazards, and `app.js` draws the map and the panels. To look at a report of your own,
+put it next to the page as `data.json` and serve the site. The tests:
+
+```bash
+node tests/site/resilience_lab.mjs                                             # the playback logic
+node tests/site/resilience_lab.mjs build/site/demo/resilience/data.json        # every event and year of a report, too
+node tests/site/resilience_lab_browser.mjs build/site                          # the built page in a local Chrome or Edge
+```
 
 ## Limitations
 
@@ -404,9 +494,12 @@ about a minute and a half, more than half of it for the product families.
   where an incremental single-commodity update costs about a millisecond, so planning with them
   would need far fewer events or an incremental multicommodity method.
 - **Steady states between repairs.** Within a checkpoint span the flow is a steady state: no
-  inventory, no backlog carried over, no congestion. Repairs complete on the checkpoint days, take
-  synthetic durations that depend on neither the plan nor other events, and events do not overlap
-  or compound.
+  inventory, no backlog carried over, no congestion. Repairs complete on the checkpoint days and
+  take synthetic durations that depend on neither the plan nor other events. In the risk figures,
+  the annual loss and the planner, events do not overlap; in a replayed year their damage does, but
+  repair crews are never short.
+- **One flow of many.** The goods on the map are the quickest of all maximum flows, a convention of
+  the display. Real carriers would neither know the optimum nor serve the nearest customers first.
 - **Illustrative frequencies.** The annual rates are invented; events are independent. Within an
   area the events follow the generator, typhoons have one national rate, and the annual magnitude
   law only reweights the sampled magnitudes (truncated at each zone's maximum).

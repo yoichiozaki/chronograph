@@ -3,8 +3,8 @@ report for the UI.
 
 Every figure in the report comes from Chronograph indexes and algorithms on real snapshots. The
 report is deterministic for given parameters except for the timings (``meta.seconds``,
-``meta.stages``, the ``*_us_*``/``*_seconds_*`` figures of ``engine`` and the ``seconds_*``
-figures of ``families.solver``).
+``meta.stages``, the ``*_us_*``/``*_seconds_*`` figures of ``engine``, the ``seconds_*``
+figures of ``families.solver`` and ``replay.work.seconds``).
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ from typing import Any
 
 import chronograph as cg
 
-from . import sampling
+from . import replay, sampling
 from .cuts import CutFinder
 from .engine import PARTS, Analyzer, Kpi, Outcome, Telemetry
 from .families import FamilyFlow, FamilyModel
@@ -73,7 +73,10 @@ class Params:
     of ``plan_events`` events in proportion to the probabilities of the generator's strata, plus as
     many as needed to give every stratum at least ``plan_floor`` events. ``exact_limit`` caps the
     candidate evaluations of each branch-and-bound search. The event counts and ``check_every``
-    must be at least 1, ``plan_floor`` and ``exact_limit`` at least 0 (``ValueError``)."""
+    must be at least 1, ``plan_floor`` and ``exact_limit`` at least 0 (``ValueError``).
+    ``replay_years`` is the number of simulated years the replays pick theirs from, and
+    ``replay_per_kind`` the number of events of each hazard replayed with their goods besides the
+    ``top_events`` worst ones."""
 
     seed: int = 7
     density: float = 1.0
@@ -85,6 +88,8 @@ class Params:
     check_every: int = 10
     top_events: int = 40
     exact_limit: int = 3000
+    replay_years: int = 10_000
+    replay_per_kind: int = 15
 
     def __post_init__(self) -> None:
         for name in POSITIVE:
@@ -100,9 +105,9 @@ class Params:
 
 #: The parameters that must be at least 1: every assessment needs an event, and the
 #: recomputation interval divides the evaluation count.
-POSITIVE = ("events", "quarter_events", "plan_events", "check_every")
+POSITIVE = ("events", "quarter_events", "plan_events", "check_every", "replay_years")
 #: The parameters that may be 0: no stratum floor (strata may stay empty), no exact search.
-NON_NEGATIVE = ("plan_floor", "exact_limit")
+NON_NEGATIVE = ("plan_floor", "exact_limit", "replay_per_kind")
 
 
 def _percentile(values: Sequence[float], q: float) -> float:
@@ -380,6 +385,37 @@ class Lab:
         t = time.perf_counter()
         families = self._families(now, final_analyzer, events, main, final, lane_index, details)
         self._stage("product families (multicommodity flows)", t)
+        t = time.perf_counter()
+        # The planner's rounds again, one version each (merges of its own, outside the counters).
+        rounds, spare = [current], Counters()
+        by_id = {c.project.id: c for c in cands}
+        for pid in plan.projects:
+            rounds.append(merge(rounds[-1], by_id[pid].version, f"plan + {pid}", spare))
+        if rounds[-1].cap.content_digest() != plan.version.cap.content_digest():
+            raise AssertionError("the planner's rounds do not end with its plan")
+        replays = replay.report(
+            replay.Inputs(
+                networks=(now, final_analyzer),
+                events=events,
+                outcomes=(main, final),
+                plans=(main_base, main_after),
+                sample=validation,
+                weights=vweights,
+                sample_plans=(vbase, vafter),
+                quarters=[version for _, version, _ in quarters],
+                rounds=rounds,
+            ),
+            reg,
+            self.counters,
+            replay.Places(lane_index, site_index, {pr.name: i for i, pr in enumerate(PREFECTURES)}),
+            _footprint,
+            years=p.replay_years,
+            worst=p.top_events,
+            per_kind=p.replay_per_kind,
+            check_every=p.check_every,
+            seed=p.seed * 1009 + 4,
+        )
+        self._stage("replays (years and events, with their goods)", t)
 
         main_risk = summarize(main, now.kpi.demand)
         lost_before = [main_base.lost(i) for i in range(len(events))]
@@ -463,6 +499,7 @@ class Lab:
                 "lost_after": round(statistics.fmean(lost_after), 1),
             },
             "families": families,
+            "replay": replays,
             "engine": self._engine([main_planner.stats, planner.stats, checker.stats]),
         }
 

@@ -48,10 +48,14 @@ jobs:
           .site-venv/bin/python scripts/demo_data.py build/site/demo/data.json
           .site-venv/bin/python scripts/resilience_data.py build/site/demo/resilience/data.json
           .site-venv/bin/python scripts/build_site.py --out build/site
-      - name: Ontology Studio in a headless browser (offline, every view, keyboard, accessible names)
+      - name: Every event and year of the Resilience Lab's report replays to its figures
+        run: node tests/site/resilience_lab.mjs build/site/demo/resilience/data.json
+      - name: Both demos in a headless browser (offline, playback, every view, keyboard, accessible names)
         env:
           CHRONOGRAPH_REQUIRE_BROWSER: "1"
-        run: node tests/site/ontology_studio_browser.mjs build/site
+        run: |
+          node tests/site/resilience_lab_browser.mjs build/site
+          node tests/site/ontology_studio_browser.mjs build/site
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           path: build/site

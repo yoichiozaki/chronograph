@@ -4,8 +4,9 @@ never make an event worse, exclusive projects conflict in merges, and the report
 is internally consistent. The model extensions are checked against independent oracles on small
 instances: the stratified estimators by exhaustive enumeration of every possible sample, recovery
 chains and screened plan evaluations by fresh maximum flows on states built from scratch, the
-branch-and-bound search by enumerating every portfolio, and the stable minimum cuts by enumerating
-every cut and by raising capacities one at a time."""
+branch-and-bound search by enumerating every portfolio, the stable minimum cuts by enumerating
+every cut and by raising capacities one at a time, and the replays by building the network of every
+day arc by arc and by certifying that no residual cycle makes the goods' routes quicker."""
 
 from __future__ import annotations
 
@@ -45,10 +46,20 @@ from resilience_lab import (  # noqa: E402
     planning,
     plans,
     recovery,
+    replay,
     sampling,
 )
 
-SMALL = lab.Params(events=40, quarter_events=10, plan_events=12, plan_floor=0, check_every=1, top_events=4)
+SMALL = lab.Params(
+    events=40,
+    quarter_events=10,
+    plan_events=12,
+    plan_floor=0,
+    check_every=1,
+    top_events=4,
+    replay_years=500,
+    replay_per_kind=1,
+)
 VERSION_ID = re.compile(r"^\d+:\d+$")
 
 
@@ -72,6 +83,7 @@ def comparable(report: dict[str, Any]) -> Any:
         and k not in ("paired_speedup", "parts_us_median")
     }
     out["families"]["solver"] = {k: v for k, v in out["families"]["solver"].items() if not k.startswith("seconds")}
+    del out["replay"]["work"]["seconds"]
     return walk(out)
 
 
@@ -136,7 +148,7 @@ class ResilienceLab(unittest.TestCase):
     def test_counts_must_be_positive(self) -> None:
         from resilience_lab.__main__ import main
 
-        for option in ("--events", "--quarter-events", "--plan-events", "--check-every"):
+        for option in ("--events", "--quarter-events", "--plan-events", "--check-every", "--replay-years"):
             name = option.removeprefix("--").replace("-", "_")
             for bad in ("0", "-3"):
                 with self.subTest(option=option, value=bad):
@@ -147,7 +159,7 @@ class ResilienceLab(unittest.TestCase):
                     self.assertIn(f"argument {option}: must be at least 1, got {bad}", err.getvalue())
                     with self.assertRaisesRegex(ValueError, f"^{name} must be at least 1"):
                         lab.Params(**{name: int(bad)})
-        for option in ("--plan-floor", "--exact-limit"):
+        for option in ("--plan-floor", "--exact-limit", "--replay-per-kind"):
             name = option.removeprefix("--").replace("-", "_")
             with self.subTest(option=option):
                 err = io.StringIO()
@@ -161,13 +173,15 @@ class ResilienceLab(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "report.json"
             ones = ["--events", "1", "--quarter-events", "1", "--plan-events", "1", "--check-every", "1"]
-            zeros = ["--plan-floor", "0", "--exact-limit", "0"]
+            ones += ["--replay-years", "1"]
+            zeros = ["--plan-floor", "0", "--exact-limit", "0", "--replay-per-kind", "0"]
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(main(["--density", "0.1", *ones, *zeros, "--out", str(out)]), 0)
             report = json.loads(out.read_text(encoding="utf-8"))
         self.assertEqual(report["meta"]["params"]["events"], 1)
         self.assertEqual(report["plan"]["sample"]["events"], 1)
         self.assertTrue(all(not row["proved"] and row["nodes"] == 0 for row in report["plan"]["exact"]))
+        self.assertEqual({y["year"] for y in report["replay"]["years"]}, {0})
 
     def test_reported_sample_sizes_are_the_ones_used(self) -> None:
         # The quarterly sample is capped at the whole sample for Python callers too, and the report
@@ -305,6 +319,91 @@ class ResilienceLab(unittest.TestCase):
         self.assertEqual(solver["commodities"], sum(1 for d in demands for x in families.split(d, share).values() if x))
         self.assertEqual(sum(f["production"] for f in fam["families"]), sum(r["geo"]["production"].values()))
         self.assertLessEqual(solver["float_basis_exact"], solver["solves"])
+
+    def test_replay_report_is_consistent(self) -> None:
+        r, p = self.report, self.report["replay"]
+        lanes, sites = r["geo"]["lanes"], r["geo"]["sites"]
+        rows = {row["id"]: (i, row) for i, row in enumerate(self.rows())}
+        networks = ("now", "plan")
+
+        def goods(flat: list[int], start: dict[int, int]) -> dict[int, int]:
+            changed = {**start, **dict(zip(flat[::2], flat[1::2], strict=True))}
+            return {lane: n for lane, n in changed.items() if n}
+
+        def track(table: list[list[Any]], network: str) -> list[dict[str, Any]]:
+            """The states of a track with all their goods; every state is checked on its own."""
+            flow, states = goods(p["intact"][network], {}), []
+            for line in table:
+                s = dict(zip(p["state_columns"], line, strict=True))
+                s["goods"] = flow = goods(s["flow"], flow)
+                self.assertEqual(sum(s["short"][1::2]), s["unserved"])
+                self.assertEqual(sum(sites[i][5] for i in s["isolated"]), s["cut_off"])
+                self.assertLessEqual(s["cut_off"], s["unserved"])
+                self.assertTrue(set(s["failed"]).isdisjoint(flow))
+                down = {sites[i][0] for i in s["outages"]}
+                self.assertTrue(all(down.isdisjoint((lanes[i]["u"], lanes[i]["v"])) for i in flow))
+                self.assertTrue(all(abs(n) <= (lanes[i]["capacity"] or math.inf) for i, n in flow.items()))
+                states.append(s)
+            # Every replay ends with the network as it was, goods included.
+            self.assertEqual(states[-1]["goods"], goods(p["intact"][network], {}))
+            ends = [states[-1][c] for c in ("unserved", "failed", "degraded", "outages", "isolated")]
+            self.assertEqual(ends, [0, [], [], [], []])
+            self.assertEqual([s["day"] for s in states], sorted({s["day"] for s in states}))
+            return states
+
+        def lost(states: list[dict[str, Any]]) -> int:
+            return sum(a["unserved"] * (b["day"] - a["day"]) for a, b in itertools.pairwise(states))
+
+        # Years: the picked percentiles of the simulated ones; the plan only adds to the network.
+        simulated = p["simulated"]
+        shares = {q: tuple(values) for q, *values in simulated["percentiles"]}
+        self.assertEqual([sum(h) for h in simulated["histogram"]], [SMALL.replay_years] * 2)
+        for column in range(2):
+            self.assertEqual([v[column] for v in shares.values()], sorted(v[column] for v in shares.values()))
+        self.assertEqual([(y["id"], y["percentile"]) for y in p["years"]], list(replay.SHOWN))
+        for y in p["years"]:
+            self.assertEqual(y["added_up"][0], shares[y["percentile"]][0])
+            days = [e[0] for e in y["events"]]
+            self.assertEqual(days, sorted(days))
+            self.assertTrue(all(0 <= d < replay.YEAR for d in days))
+            tracks = [track(y[n], n) for n in networks]
+            self.assertEqual([lost(t) for t in tracks], y["lost"])
+            self.assertLessEqual(y["lost"][1], y["lost"][0])
+            self.assertLessEqual(max(t[-1]["day"] for t in tracks), max([0, *(e[7] for e in y["events"])]))
+        # Single events: the same losses as the recovery, and the same states as the event's course.
+        worst = sorted(rows, key=lambda i: -rows[i][1]["unserved"])[: SMALL.top_events]
+        self.assertTrue({str(i) for i in worst} <= set(p["events"]))
+        for event_id, pair in p["events"].items():
+            i, row = rows[int(event_id)]
+            course = dict(zip(p["course_columns"], p["courses"][i], strict=True))
+            for n, total in zip(networks, ("lost", "lost_after"), strict=True):
+                states = track(pair[n], n)
+                self.assertEqual(lost(states), row[total])
+                told = course_states(course, row, plan=n == "plan")
+                for s in states:
+                    k = recovery.DAYS.index(s["day"])
+                    state = {part: sorted(s[part]) if part != "unserved" else s[part] for part in told[k]}
+                    self.assertEqual(state, told[k], (event_id, n, k))
+        for event_id in p["featured"]:
+            _, row = rows[event_id]
+            self.assertEqual(row["unserved"], max(x["unserved"] for _, x in rows.values() if x["kind"] == row["kind"]))
+        # The sign of the goods is their direction: Okinawa only receives.
+        for n in networks:
+            for lane, amount in goods(p["intact"][n], {}).items():
+                u, v = (network.prefecture(lanes[lane][end]) for end in ("u", "v"))
+                if u != v and "Okinawa" in (u, v):
+                    self.assertEqual(amount > 0, v == "Okinawa", lanes[lane])
+        # One picture of the goods per quarter and per round of the planner; the work is all counted.
+        merged = [s for s in r["plan"]["steps"] if s["result"] == "merged"]
+        self.assertEqual((len(p["quarters"]), len(p["rounds"])), (len(r["quarters"]), 1 + len(merged)))
+        built: dict[int, int] = {}
+        for step in p["rounds"]:
+            built = goods(step, built)
+        self.assertEqual(built, goods(p["intact"]["plan"], {}))
+        work = p["work"]
+        self.assertEqual(work["tracks"], 2 * (len(p["years"]) + len(p["events"])))
+        self.assertEqual(work["fresh"], work["states"])  # check_every=1
+        self.assertGreater(work["modes"]["incremental"], 0)
 
     def test_exclusive_projects_conflict_in_merges(self) -> None:
         net, counters = network.generate(7)
@@ -782,6 +881,285 @@ class RecoveryAndPlanning(unittest.TestCase):
         self.assertGreaterEqual(early + 1e-6, base.value - best_value)
         with self.assertRaises(cg.MergeConflictError):
             lab.union("both", "both", cands[:2], fx.current, fx.counters)
+
+
+class Replays(unittest.TestCase):
+    def test_simulated_years_average_the_annual_loss(self) -> None:
+        weights, before, after = [3.0, 0.5, 0.02, 0.0], [10, 400, 90_000, 7], [0, 100, 50_000, 7]
+        years = replay.simulate(weights, before, after, 20_000, 5)
+        self.assertEqual(years.before, [sum(before[i] for i in y) for y in years.events])
+        self.assertEqual(years.after, [sum(after[i] for i in y) for y in years.events])
+        # A compound Poisson sum with rates w and losses x has mean Σwx and variance Σwx²; the
+        # number of events is the case x = 1. Five standard errors hold for this seed and any other
+        # but one in a million.
+        for values, losses in ((years.before, before), (years.after, after), ([len(y) for y in years.events], [1] * 4)):
+            mean = math.fsum(w * x for w, x in zip(weights, losses, strict=True))
+            error = math.sqrt(math.fsum(w * x * x for w, x in zip(weights, losses, strict=True)) / len(years.events))
+            self.assertAlmostEqual(statistics.fmean(values), mean, delta=5 * error)
+        self.assertNotIn(3, {i for y in years.events for i in y})
+        self.assertEqual(replay.simulate(weights, before, after, 20_000, 5), years)
+        for count, rates in ((0, weights), (5, [0.0, 0.0, 0.0, 0.0])):
+            with self.assertRaisesRegex(ValueError, "must be positive"):
+                replay.simulate(rates, before, after, count, 1)
+
+    def test_percentiles_pick_an_existing_year(self) -> None:
+        rng = random.Random(8)
+        for n in (1, 2, 7, 30):
+            values = [rng.randrange(12) for _ in range(n)]
+            for q in (0.0, 0.1, 0.5, 0.9, 0.99, 1.0):
+                wanted = min(v for v in values if sum(x <= v for x in values) >= q * n)
+                self.assertEqual(replay.percentile(values, q), values.index(wanted), (values, q))
+
+    def test_events_come_in_their_season(self) -> None:
+        starts = [0, *itertools.accumulate(replay.MONTH_DAYS)]
+        for kind, season in replay.SEASON.items():
+            days = replay.dated([kind] * 6000, 3)
+            self.assertTrue(all(0 <= d < 365 for d in days))
+            for m, weight in enumerate(season):
+                share = sum(starts[m] <= d < starts[m + 1] for d in days) / len(days)
+                wanted = weight / sum(season)
+                self.assertAlmostEqual(share, wanted, delta=5 * math.sqrt(wanted * (1 - wanted) / len(days)))
+
+    def strikes(self, fx: Small) -> list[tuple[int, hazards.Event]]:
+        """Events within weeks of each other in the same few places, so that repairs overlap."""
+        keys = ["earthquake/Tokyo inland/M7", "flood/Tokyo/Tokyo", "typhoon/0-0-1", "typhoon/0-1-0"]
+        events = lossy_sample(fx, keys, 3, 41)
+        days = random.Random(6).choices(range(3, 60), k=len(events))
+        return sorted(zip(days, events, strict=True), key=lambda x: x[0])
+
+    def network_on(self, fx: Small, strikes: list[tuple[int, hazards.Event]], day: int) -> tuple[Any, Any, int]:
+        """The arcs with their capacities and the lanes with their minutes on ``day``, straight from
+        the actions of the events and the repair day of every element; and how many of the elements
+        broken that day are broken by more than one event."""
+        reg, current = fx.net.registry, fx.current
+        gone: set[Any] = set()
+        slowed: dict[network.LinkKey, tuple[float, float]] = {}
+        hits: Counter[Any] = Counter()
+        for start, e in strikes:
+            down = {a.site for a in e.actions if a.op == "outage" and current.cap.has_node(a.site)}
+            for a in e.actions:
+                # An event does nothing more to the lanes of a site it takes down.
+                if a.op != "outage" and not (current.has_lane(*a.lane) and down.isdisjoint(a.lane)):
+                    continue
+                element: Any = a.site or a.lane
+                damage = a.op
+                if a.op == "outage":
+                    damage = reg.sites[a.site].kind
+                elif a.op == "fail":
+                    damage = recovery.damage_class(reg.links[a.lane].kind)
+                back = start + recovery.repair_day(e, damage, a.site or "|".join(a.lane))
+                if not start <= day < back or (a.op == "outage" and a.site not in down):
+                    continue
+                hits[element] += 1
+                if a.op == "degrade":
+                    c, m = slowed.get(a.lane, (1.0, 1.0))
+                    slowed[a.lane] = (min(c, a.capacity), max(m, a.minutes))
+                else:
+                    gone.add(element)
+
+        def scaled(edges: list[tuple[str, str, int]], which: int) -> dict[tuple[str, str], int]:
+            out = {}
+            for u, v, w in edges:
+                k = network.key(u, v)
+                if gone.isdisjoint((u, v, k)):
+                    factor = slowed.get(k, (1.0, 1.0))[which]
+                    out[k if which else (u, v)] = (math.ceil if which else math.floor)(w * factor)
+            return out
+
+        return scaled(current.cap.edges(), 0), scaled(current.time.edges(), 1), sum(n > 1 for n in hits.values())
+
+    def test_overlapping_events_match_networks_built_arc_by_arc(self) -> None:
+        fx = small()
+        keys = ["earthquake/Tokyo inland/M7", "flood/Tokyo/Tokyo", "typhoon/0-0-1", "typhoon/0-1-0"]
+        events = lossy_sample(fx, keys, 3, 41)
+        days = random.Random(6).choices(range(3, 60), k=len(events))
+        strikes = sorted(zip(days, events, strict=True), key=lambda x: x[0])
+        analyzer = engine.Analyzer(fx.current, {s: network.prefecture(s) for s in fx.net.points})
+        modes: dict[str, int] = {}
+        states = replay.follow(strikes, analyzer, fx.net.registry, fx.counters, modes)
+        self.assertEqual((states[0].day, states[0].version, states[0].unserved), (0, fx.current, 0))
+        self.assertGreater(modes["incremental"], modes.get("rebuild", 0))
+        final = states[-1]
+        intact = {network.key(u, v): w for u, v, w in fx.current.time.edges()}
+        total, twice, lost = 0, 0, 0
+        for day in range(final.day + 3):
+            state = [s for s in states if s.day <= day][-1]
+            cap, minutes, overlaps = self.network_on(fx, strikes, day)
+            self.assertEqual({(u, v): w for u, v, w in state.version.cap.edges()}, cap, day)
+            self.assertEqual({network.key(u, v): w for u, v, w in state.version.time.edges()}, minutes, day)
+            twice += overlaps
+            # The damage reported is exactly what differs from the intact network: a lane is gone
+            # with its site, cut or slowed, never two of them.
+            down, slow = set(state.damage.outages), {a.lane for a in state.damage.degraded}
+            self.assertEqual(down, {n for n in fx.current.cap.nodes() if not state.version.cap.has_node(n)})
+            self.assertEqual(
+                sorted(state.damage.failed), sorted(k for k in intact if k not in minutes and down.isdisjoint(k))
+            )
+            self.assertTrue(slow <= set(minutes))
+            self.assertTrue({k for k, w in minutes.items() if w != intact[k]} <= slow)
+            # The chain is a timeline: the network of a day is as_of(day) on its last version.
+            for tip, layer in ((final.version.cap, state.version.cap), (final.version.time, state.version.time)):
+                found = tip.as_of(day)
+                assert found is not None
+                self.assertEqual(found.version_id, layer.version_id)
+            # Demand reached by no plant, by a search over the oracle's lanes.
+            near: dict[str, list[str]] = {}
+            for u, v in minutes:
+                near.setdefault(u, []).append(v)
+                near.setdefault(v, []).append(u)
+            seen, queue = {network.SRC}, [network.SRC]
+            for node in queue:
+                fresh = [n for n in near.get(node, []) if n not in seen]
+                seen.update(fresh)
+                queue.extend(fresh)
+            self.assertEqual(state.cut_off, tuple(sorted(n for n in analyzer.demand if n not in seen)))
+            self.assertEqual(
+                state.unserved, analyzer.kpi.demand - cg.max_flow(state.version.cap, network.SRC, network.SINK).value
+            )
+            total += len(state.cut_off)
+            lost += state.unserved
+        self.assertEqual(replay.lost_days(states), lost)
+        self.assertGreater(min(total, twice, lost), 0)  # the sample has all of it
+        self.assertEqual(final.damage, hazards.Effect((), (), ()))
+        self.assertEqual(replay.verify(states, analyzer, 1), len(states))
+
+    def test_courses_tell_every_day_of_every_event_on_both_networks(self) -> None:
+        # The page replays an event from its course; the states must be those of following it.
+        fx = small()
+        reg = fx.net.registry
+        events = lossy_sample(fx, LOSSY, 3, 43)
+        planned = fx.current
+        for pid in ("okinawa-dc-s", "kanto-ring", "osaka-kyushu-ferry", "ariake-ferry", "naha-roro"):
+            planned = network.merge(planned, fx.projects[pid].version, "plan", fx.counters)
+        prefecture = {s: network.prefecture(s) for s in fx.net.points}
+        analyzers = (engine.Analyzer(fx.current, prefecture), engine.Analyzer(planned, prefecture))
+        outcomes, bases = [], []
+        for a in analyzers:
+            telemetry = engine.Telemetry()
+            outcomes.append([a.evaluate(e, fx.counters, telemetry)[0] for e in events])
+            planner = planning.Planner(events, [1.0] * len(events), reg, fx.counters, a.version, lab._conflicts)
+            bases.append(planner.base(a.version, a.flow))
+        lanes = [k for k, link in sorted(reg.links.items()) if link.kind != "last"]
+        places = replay.Places({k: i for i, k in enumerate(lanes)}, {s: i for i, s in enumerate(reg.sites)}, {})
+        table = replay.courses(
+            events, (outcomes[0], outcomes[1]), (bases[0], bases[1]), analyzers, reg, fx.counters, places
+        )
+        new_lanes = 0
+        for i, e in enumerate(events):
+            course = dict(zip(replay.COURSE_COLUMNS, table[i], strict=True))
+            effect = hazards.Hazards.effect(e, fx.current)
+            hit = {
+                "failed": [places.lanes[k] for k in effect.failed if k in places.lanes],
+                "degraded": [places.lanes[a.lane] for a in effect.degraded if a.lane in places.lanes],
+                "outages": [places.sites[s] for s in effect.outages],
+                "isolated_points": [places.sites[s] for s in outcomes[0][i].isolated_points],
+            }
+            for a, plan in zip(analyzers, (False, True), strict=True):
+                told = course_states(course, hit, plan=plan)
+                states = replay.follow([(0, e)], a, reg, fx.counters)
+                for k, day in enumerate(recovery.DAYS):
+                    s = [s for s in states if s.day <= day][-1]
+                    wanted = {
+                        "failed": [places.lanes[k] for k in s.damage.failed if k in places.lanes],
+                        "degraded": [places.lanes[x.lane] for x in s.damage.degraded if x.lane in places.lanes],
+                        "outages": [places.sites[n] for n in s.damage.outages],
+                        "isolated": [places.sites[n] for n in s.cut_off],
+                        "unserved": s.unserved,
+                    }
+                    wanted = {k: sorted(v) if isinstance(v, list) else v for k, v in wanted.items()}
+                    self.assertEqual(told[k], wanted, (e.label, plan, day))
+                self.assertEqual(course["done_after" if plan else "done"], states[-1].day)
+            new_lanes += len(course["plan_failed"]) + len(course["plan_degraded"])
+        self.assertGreater(new_lanes, 0)
+
+    def test_goods_take_the_quickest_routes_of_a_maximum_flow(self) -> None:
+        # The routing's own flow on every arc follows from the lanes (what a point keeps, what a
+        # plant sends out). It is maximum if it leaves the demand a maximum flow leaves, and the
+        # quickest of all maximum flows if no cycle of the residual network saves time.
+        fx = small()
+        cases = [fx.current] + [
+            hazards.Hazards.apply(e, fx.current, fx.counters) for e in lossy_sample(fx, LOSSY, 1, 33)
+        ]
+        demand, short_cases = sum(fx.current.demand().values()), 0
+        for version in cases:
+            r = replay.route(version)
+            cap = {(u, v): w for u, v, w in version.cap.edges()}
+            minutes = {network.key(u, v): w for u, v, w in version.time.edges()}
+            flow = {(k if f > 0 else k[::-1]): abs(f) for k, f in r.lanes.items()}
+            balance: Counter[str] = Counter()
+            for (u, v), f in flow.items():
+                balance[u] -= f
+                balance[v] += f
+            short: Counter[str] = Counter()
+            for n in version.cap.nodes():
+                if (n, network.SINK) in cap:
+                    flow[n, network.SINK] = balance[n]
+                    short[network.prefecture(n)] += cap[n, network.SINK] - balance[n]
+                elif (network.SRC, n) in cap:
+                    flow[network.SRC, n] = -balance[n]
+                elif n not in (network.SRC, network.SINK):
+                    self.assertEqual(balance[n], 0, n)
+            self.assertTrue(all(0 <= f <= cap[arc] for arc, f in flow.items()))
+            self.assertEqual({p: s for p, s in short.items() if s}, r.short)
+            self.assertEqual(r.unserved, demand - cg.max_flow(version.cap, network.SRC, network.SINK).value)
+            self.assertEqual(sum(r.short.values()), r.unserved)
+            short_cases += r.unserved > 0
+            residual = []
+            for (u, v), c in cap.items():
+                cost = 0 if network.SRC in (u, v) or network.SINK in (u, v) else minutes[network.key(u, v)]
+                f = flow.get((u, v), 0)
+                if f < c:
+                    residual.append((u, v, cost))
+                if f:
+                    residual.append((v, u, -cost))
+            distance = dict.fromkeys(version.cap.nodes(), 0)
+            for _ in distance:
+                shorter = {v: distance[u] + w for u, v, w in residual if distance[u] + w < distance[v]}
+                if not shorter:
+                    break
+                for u, v, w in residual:
+                    distance[v] = min(distance[v], distance[u] + w)
+            else:
+                self.fail("a cycle of the residual network saves time")
+        self.assertGreater(short_cases, 2)
+
+    def test_checks_reject_a_wrong_replay(self) -> None:
+        fx = small()
+        analyzer = engine.Analyzer(fx.current, {s: network.prefecture(s) for s in fx.net.points})
+        replays = [
+            replay.follow([(0, e)], analyzer, fx.net.registry, fx.counters) for e in lossy_sample(fx, LOSSY, 1, 44)
+        ]
+        states = next(s for s in replays if s[0].unserved)
+        self.assertEqual([r.unserved for r in replay.route_all(states, analyzer.demand)], [s.unserved for s in states])
+        self.assertEqual(replay.verify(states, analyzer, 1), len(states))
+        wrong = dataclasses.replace(states[0], unserved=states[0].unserved - 1)
+        with self.assertRaisesRegex(AssertionError, "quickest routes leave"):
+            replay.route_all([wrong, *states[1:]], analyzer.demand)
+        with self.assertRaisesRegex(AssertionError, "differ from fresh ones"):
+            replay.verify([wrong, *states[1:]], analyzer, 1)
+        with self.assertRaisesRegex(AssertionError, "not the version as_of finds"):
+            replay.verify([dataclasses.replace(states[0], day=states[1].day), *states[1:]], analyzer, 1)
+        with self.assertRaisesRegex(AssertionError, "did not end with the intact network"):
+            replay.verify(states[:-1], analyzer, 1)
+
+
+def course_states(course: dict[str, Any], hit: dict[str, list[int]], *, plan: bool) -> list[dict[str, Any]]:
+    """What is still broken, cut off and undelivered at every checkpoint, read from the course of an
+    event (:data:`replay.COURSE_COLUMNS`) that hit the given elements."""
+    after = "_after" if plan else ""
+    parts = {"failed": "failed_until", "degraded": "degraded_until", "outages": "outages_until"}
+    until = {part: dict(zip(hit[part], map(int, course[name]), strict=True)) for part, name in parts.items()}
+    until["isolated"] = dict(zip(hit["isolated_points"], map(int, course[f"isolated_until{after}"]), strict=True))
+    if plan:
+        for part in ("failed", "degraded"):
+            flat = course[f"plan_{part}"]
+            until[part].update(zip(flat[::2], flat[1::2], strict=True))
+    unserved = course[f"unserved{after}"]
+    return [
+        {part: sorted(x for x, b in back.items() if b > k) for part, back in until.items()}
+        | {"unserved": unserved[k] if k < len(unserved) else 0}
+        for k in range(len(recovery.DAYS))
+    ]
 
 
 def recovery_lost(row: list[int]) -> int:

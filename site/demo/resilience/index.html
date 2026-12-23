@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Resilience Lab — disaster resilience and investment planning on Chronograph</title>
-  <meta name="description" content="Monte Carlo disaster-resilience assessment and investment planning for a synthetic national supply network, with recovery over time, illustrative annual rates and an exact portfolio search, computed with Chronograph's persistent versioned graphs and incremental indexes.">
+  <meta name="description" content="Watch disasters strike a synthetic national supply network and repairs bring it back, day by day, with and without an investment plan. Every state is a version of the network computed with Chronograph's persistent versioned graphs and incremental indexes.">
   <link rel="stylesheet" href="../../assets/style.css">
   <link rel="stylesheet" href="app.css">
 </head>
@@ -15,32 +15,30 @@
 </header>
 <main class="lab">
   <section class="hero">
-    <div>
-      <h1>Resilience Lab</h1>
-      <p class="lede">A national supply network meets thousands of simulated earthquakes, typhoons,
-        snowstorms and floods. Every event is a <em>branch</em> of the network, every repair a branch
-        of the day before, every investment plan a <em>merge</em>, and every figure below was computed
-        by <a href="../../index.html">Chronograph</a>'s incremental indexes when this site was built.</p>
-      <p class="disclaimer">Synthetic data: the geography is Japan's, but capacities, demand,
-        hazard frequencies, annual rates, repair times and costs are invented to demonstrate the
-        method.</p>
-    </div>
-    <dl class="kpis" id="kpis"></dl>
+    <h1>Resilience Lab</h1>
+    <p class="lede">What happens to a national supply network when disaster strikes? Goods flow from the
+      plants, lanes break, goods take other routes or stop arriving, and repairs bring them back: on
+      today's network, or on the one an investment plan would build. Every state of the map is a
+      version of the network computed with <a href="../../index.html">Chronograph</a>.</p>
+    <ul class="facts" id="facts" aria-label="Key figures"></ul>
   </section>
 
-  <nav class="tabs" role="tablist" id="tabs">
-    <button role="tab" data-tab="risk" aria-selected="true">Risk</button>
-    <button role="tab" data-tab="annual" aria-selected="false">Annual</button>
-    <button role="tab" data-tab="events" aria-selected="false">Events</button>
-    <button role="tab" data-tab="history" aria-selected="false">History</button>
-    <button role="tab" data-tab="plan" aria-selected="false">Plan</button>
-    <button role="tab" data-tab="families" aria-selected="false">Families</button>
-    <button role="tab" data-tab="engine" aria-selected="false">Engine</button>
+  <nav class="tabs" role="tablist" id="tabs" aria-label="Views">
+    <button role="tab" id="tab-replay" aria-controls="panel" data-tab="replay" aria-selected="true">Replay</button>
+    <button role="tab" id="tab-events" aria-controls="panel" data-tab="events" aria-selected="false">Events</button>
+    <button role="tab" id="tab-risk" aria-controls="panel" data-tab="risk" aria-selected="false">Risk</button>
+    <button role="tab" id="tab-annual" aria-controls="panel" data-tab="annual" aria-selected="false">Annual</button>
+    <button role="tab" id="tab-history" aria-controls="panel" data-tab="history" aria-selected="false">History</button>
+    <button role="tab" id="tab-plan" aria-controls="panel" data-tab="plan" aria-selected="false">Plan</button>
+    <button role="tab" id="tab-families" aria-controls="panel" data-tab="families" aria-selected="false">Families</button>
+    <button role="tab" id="tab-engine" aria-controls="panel" data-tab="engine" aria-selected="false">Engine</button>
   </nav>
 
   <section class="workspace">
     <figure class="map-wrap">
       <svg id="map" role="img" aria-label="Network map"></svg>
+      <canvas id="stage" aria-hidden="true"></canvas>
+      <div class="caption" id="caption" aria-hidden="true" hidden><b id="clock"></b><span></span></div>
       <div class="map-tools">
         <button id="zoom-in" title="Zoom in" aria-label="Zoom in">+</button>
         <button id="zoom-out" title="Zoom out" aria-label="Zoom out">−</button>
@@ -50,11 +48,30 @@
       <div id="tooltip" class="tooltip" hidden></div>
       <div class="inspector" id="lane-box" hidden></div>
     </figure>
-    <div class="panel" id="panel" aria-live="polite"></div>
+    <div class="side">
+      <section class="transport" id="transport" aria-label="Playback" hidden>
+        <div class="controls">
+          <button type="button" class="play" id="play" aria-label="Play"><svg viewBox="0 0 24 24" aria-hidden="true"><path d=""/></svg></button>
+          <div class="strip" id="strip" role="slider" tabindex="0" aria-label="Time" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"></div>
+        </div>
+        <div class="options">
+          <p class="strip-key" id="strip-key"></p>
+          <div class="switch" id="networks" role="group" aria-label="Network on the map">
+            <button type="button" data-network="now" aria-pressed="true">Today's network</button>
+            <button type="button" data-network="plan" aria-pressed="false">With the plan</button>
+          </div>
+          <label class="speed"><span class="sr">Speed</span><select id="speed">
+            <option value="0.5">½×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option>
+          </select></label>
+        </div>
+        <p class="sr" id="say" role="status"></p>
+      </section>
+      <div class="panel" id="panel" role="tabpanel"></div>
+    </div>
   </section>
 </main>
 <footer class="foot" id="provenance">Loading the report…</footer>
 <noscript><p class="foot">This page needs JavaScript to render the report.</p></noscript>
-<script src="app.js"></script>
+<script type="module" src="app.js"></script>
 </body>
 </html>

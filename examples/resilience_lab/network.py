@@ -203,9 +203,9 @@ class Workspace:
     def set_demand(self, point: str, demand: int) -> None:
         self.cap.set_weight(point, SINK, demand)
 
-    def commit(self, label: str) -> Version:
+    def commit(self, label: str, *, timestamp: int | None = None) -> Version:
         self.counters.commits += 2
-        return Version(label, self.cap.commit(label), self.time.commit(label))
+        return Version(label, self.cap.commit(label, timestamp=timestamp), self.time.commit(label, timestamp=timestamp))
 
 
 def merge(ours: Version, theirs: Version, label: str, counters: Counters) -> Version:

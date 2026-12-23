@@ -145,6 +145,8 @@ jobs:
           node --version
           ls -l target/wasm32-unknown-unknown/wasm/chronograph_wasm.wasm
           node tests/wasm/smoke.mjs
+      - name: Playback logic of the Resilience Lab page (no browser; Pages adds the real report)
+        run: node tests/site/resilience_lab.mjs
 
   gpu:
     # Runners have no GPU, so the kernels run on Mesa's lavapipe, a conformant software Vulkan

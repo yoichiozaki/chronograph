@@ -1139,3 +1139,41 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     - The Ontology Studio's undo is plain `revert`, and its Undo box offers exactly the commits
       that the branch's head contains, found by following the recorded parents and merged
       versions as the engine does.
+74. **Resilience Lab replays: every state computed at build time, played back by the page (issue
+    #270).** The lab's page showed only results: a map of the day of an event, a small chart of its
+    recovery, tables. Nobody could see goods flow, lanes break and repairs bring the goods back,
+    which is what the model computes. The page now plays events, whole years, the network's history
+    and the plan along a time axis.
+    - **Where the states come from.** The build computes them with the installed package, and the
+      page interpolates nothing but the time: between two commits nothing changes. An event is a
+      chain of commits with the days as timestamps, so the network of a day is `as_of(day)`, which
+      the build asserts for every state. The page never shows a number that is not in the report.
+    - **Years.** Single events do not show how often anything happens. A year is a compound Poisson
+      draw from the stratified sample at its annual weights, so the simulated years agree with the
+      expected annual loss by construction, and the tests hold their mean to it. The years shown
+      are percentiles of 10,000, not picked by hand. Damage of different events overlaps: the state
+      of a day is the intact network under the union of what is still broken, reached from the
+      previous day with `apply_diff`, which repairs and breaks in one commit.
+    - **Goods.** `MaxFlow` exposes the value and the minimum cut but no flow on single edges, since
+      an incremental update may end with another maximum flow than a fresh build. The replays route
+      every state from scratch as a minimum-cost flow over the transit minutes with an overflow arc.
+      That picks one maximum flow by a rule that can be stated (the fewest pallet-minutes), and
+      checks the index with another algorithm on every state shown.
+    - **What the page adds.** The order in which lanes break within a strike follows the event's
+      footprint, and the dots have a constant speed. Both are drawing, and the page says so; the
+      model applies an event as one commit.
+    - **Size.** Goods are stored as changes from one state to the next, and only for 63 events and
+      the three years. For every other event the report has the checkpoint at which each element
+      comes back, one digit per element, from which the page replays it without goods. The report
+      grew by half, to 167 KiB compressed.
+    - **Structure.** `timeline.js` turns the report into timelines, states and captions and touches
+      no DOM, so Node.js tests it on a report small enough to check by hand and, before each
+      deployment, on every event of the real one. `player.js` owns the clock, the time axis and a
+      canvas over the SVG map: moving some thousand dots as SVG elements would restyle the document
+      on every frame.
+    - Rejected: running the simulation in the browser on the WebAssembly build (6 MB to load, no
+      `min_cost_flow` in its protocol, 0.16 s per state for the goods, and the same results);
+      exposing the flow of the incremental index (it would make results depend on the update
+      history); a recorded video (no scrubbing, no second network, no figures to read); animating
+      the recovery checkpoints that the report already had (no goods and no years, the two
+      things that make the network's behaviour visible).

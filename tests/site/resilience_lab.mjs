@@ -1,0 +1,354 @@
+// Tests of the Resilience Lab's playback logic (site/demo/resilience/timeline.js), without a browser:
+//
+//   node tests/site/resilience_lab.mjs [data.json]
+//
+// The first tests use a small report written out below (two prefectures, three lanes), so every
+// expected figure can be worked out by hand. With the path of a real report the rest follow every
+// event and year of it: CI runs the first part, the Pages workflow both, before deploying.
+
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import * as T from "../../site/demo/resilience/timeline.js";
+
+const STATE = ["day", "unserved", "cut_off", "flow", "short", "failed", "degraded", "outages", "isolated", "local_failed", "local_degraded"];
+const BAND = ["band", 30, 140, 100, 42, 140];
+const CIRCLE = ["circle", 35, 140, 80];
+const INTACT_AGAIN = (day, flow) => [day, 0, 0, flow, [], [], [], [], [], 0, 0];
+
+/** The plant is in the north (hub 0). The south (hub 1, depot 2) gets its goods over lane 0 and the
+ * feeder, lane 1; the plan adds a sea route from the plant to the depot, lane 2. */
+const report = {
+  geo: {
+    prefectures: [{ name: "North", demand: 50 }, { name: "South", demand: 100 }],
+    sites: [
+      ["hub:North", "hub", "North", 40, 140, 0, 1],
+      ["hub:South", "hub", "South", 35, 140, 0, 1],
+      ["depot:South:Bay", "depot", "South", 34.5, 140, 0, 1],
+      ["pt:South:1", "point", "South", 34.4, 140, 60, 1],
+      ["pt:South:2", "point", "South", 34.6, 140.1, 40, 1],
+    ],
+    lanes: [
+      { u: "hub:North", v: "hub:South", kind: "road", capacity: 100 },
+      { u: "depot:South:Bay", v: "hub:South", kind: "feeder", capacity: 100 },
+      { u: "depot:South:Bay", v: "hub:North", kind: "sea", capacity: null },
+    ],
+  },
+  annual: { days: [0, 1, 3, 7, 14, 30, 60, 90, 180] },
+  events: {
+    columns: ["id", "kind", "label", "severity", "footprint", "unserved", "failed", "degraded", "outages", "isolated_points", "local_failed", "local_degraded", "lost", "lost_after"],
+    rows: [
+      [10, "typhoon", "Storm", 0.8, BAND, 100, [0], [1], [], [3, 4], 1, 0, 300, 120],
+      [11, "earthquake", "Quake", 0.7, CIRCLE, 100, [], [0], [2], [3, 4], 0, 0, 700, 700],
+      [12, "snow", "Snow", 0.6, CIRCLE, 0, [], [1], [], [], 0, 2, 0, 0],
+      [13, "flood", "Rain", 0.2, CIRCLE, 0, [], [], [], [], 0, 0, 0, 0],
+    ],
+  },
+  quarters: [
+    { label: "2025 Q1", note: "Baseline", risk: { expected_unserved: 40, events: 400 } },
+    { label: "2025 Q2", note: "Lane widened", risk: { expected_unserved: 30, events: 400 } },
+  ],
+  plan: {
+    baseline: { eal: 900 },
+    steps: [
+      { result: "conflict", round: 1, project: "other" },
+      { result: "merged", round: 1, project: "ferry", eal_after: 250 },
+    ],
+    projects: [{ id: "ferry", name: "Bay ferry", cost: 12 }],
+  },
+  replay: {
+    month_days: [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31],
+    state_columns: STATE,
+    course_columns: ["failed_until", "degraded_until", "outages_until", "isolated_until", "isolated_until_after", "done", "done_after", "unserved", "unserved_after", "plan_failed", "plan_degraded"],
+    intact: { now: [0, 100, 1, -100], plan: [0, 40, 1, -40, 2, -60] },
+    events: {
+      10: {
+        now: [
+          [0, 100, 100, [0, 0, 1, 0], [1, 100], [0], [1], [], [3, 4], 1, 0],
+          [1, 100, 100, [], [1, 100], [0], [], [], [3, 4], 0, 0],
+          INTACT_AGAIN(3, [0, 100, 1, -100]),
+        ],
+        plan: [
+          [0, 40, 0, [0, 0, 1, 0], [1, 40], [0], [1], [], [], 1, 0],
+          [1, 40, 0, [], [1, 40], [0], [], [], [], 0, 0],
+          INTACT_AGAIN(3, [0, 40, 1, -40]),
+        ],
+      },
+    },
+    courses: [
+      ["2", "1", "", "22", "00", 3, 3, [100, 100], [40, 40], [], []],
+      ["", "1", "3", "33", "33", 7, 7, [100, 100, 100], [100, 100, 100], [], []],
+      ["", "1", "", "", "", 1, 3, [], [], [], [2, 2]],
+      ["", "", "", "", "", 0, 0, [], [], [], []],
+    ],
+    quarters: [[0, 80, 1, -80], [0, 100, 1, -100]],
+    rounds: [[0, 100, 1, -100], [0, 40, 1, -40, 2, -60]],
+    years: [
+      {
+        id: "typical",
+        lost: [300, 120],
+        events: [
+          [9, "typhoon", "Storm", 0.8, BAND, 300, 120, 12],
+          [9, "flood", "Rain", 0.2, CIRCLE, 0, 0, 9],
+          [10, "snow", "Flurry", 0.3, CIRCLE, 0, 0, 10],
+          [363, "snow", "Late snow", 0.6, CIRCLE, 0, 0, 370],
+        ],
+        now: [INTACT_AGAIN(0, []), [9, 100, 100, [0, 0, 1, 0], [1, 100], [0], [1], [], [3, 4], 1, 0], INTACT_AGAIN(12, [0, 100, 1, -100]), [363, 0, 0, [], [], [], [1], [], [], 0, 2], INTACT_AGAIN(370, [])],
+        plan: [INTACT_AGAIN(0, []), [9, 40, 0, [0, 0, 1, 0], [1, 40], [0], [1], [], [], 1, 0], INTACT_AGAIN(12, [0, 40, 1, -40]), [363, 0, 0, [], [], [], [1], [], [], 0, 2], INTACT_AGAIN(370, [])],
+      },
+    ],
+  },
+};
+
+const sorted = (set) => [...set].sort((a, b) => a - b);
+const at = (timeline, clock) => T.position(timeline, clock);
+const near = (actual, expected, label) => assert.ok(Math.abs(actual - expected) < 1e-6, `${label ?? ""} ${actual} is not ${expected}`);
+
+test("states add up the goods that changed and the pallet-days lost so far", () => {
+  const states = T.trackStates(report, report.replay.events[10].now, "now");
+  assert.deepEqual(states.map((s) => [s.day, s.unserved, s.lost]), [[0, 100, 0], [1, 100, 100], [3, 0, 300]]);
+  assert.deepEqual(states.map((s) => [...s.goods]), [[0, 0, 0], [0, 0, 0], [100, -100, 0]]);
+  assert.deepEqual(states[0].short, new Map([[1, 100]]));
+  assert.deepEqual([...T.trackStates(report, report.replay.events[10].plan, "plan")[1].goods], [0, 0, -60]);
+});
+
+test("a course gives the states of a replay, all but its goods", () => {
+  for (const network of T.NETWORKS) {
+    const full = T.trackStates(report, report.replay.events[10][network], network);
+    const course = T.courseStates(report, 0, network);
+    assert.deepEqual(course, full.map((s) => ({ ...s, goods: null, short: null })));
+  }
+  // The depot is down until day 7 on both networks; the lane slowed by the quake only until day 1.
+  const quake = T.courseStates(report, 1, "plan");
+  assert.deepEqual(quake.map((s) => [s.day, s.unserved, s.cutOff, sorted(s.outages), sorted(s.degraded)]), [[0, 100, 100, [2], [0]], [1, 100, 100, [2], []], [7, 0, 0, [], []]]);
+  // Only the plan's network has the sea route, slowed until day 3.
+  assert.deepEqual(T.courseStates(report, 2, "now").map((s) => [s.day, sorted(s.degraded)]), [[0, [1]], [1, []]]);
+  assert.deepEqual(T.courseStates(report, 2, "plan").map((s) => [s.day, sorted(s.degraded)]), [[0, [1, 2]], [1, [2]], [3, []]]);
+});
+
+test("an event plays from the intact network over the strike to the last repair", () => {
+  const timeline = T.eventTimeline(report, 0);
+  assert.deepEqual(timeline.segments.map((s) => s.type), ["before", "strike", "run"]);
+  assert.equal(timeline.peak, 100);
+  const [before, strike, run] = timeline.segments;
+  assert.equal(T.clockText(report, timeline, at(timeline, 0)), "Before");
+  assert.equal(T.stateAt(timeline, "now", at(timeline, 0)).goods[0], 100);
+  // The event changes the network once it has passed, at the end of its strike.
+  const middle = at(timeline, strike.start + strike.seconds / 2);
+  near(middle.progress, 0.5);
+  assert.equal(T.stateAt(timeline, "now", middle).unserved, 0);
+  assert.equal(T.stateAt(timeline, "now", at(timeline, run.start)).unserved, 100);
+  // Days pass until the last repair, and the losses grow with them.
+  for (const [day, now, plan] of [[0, 0, 0], [0.5, 50, 20], [1, 100, 40], [2.25, 225, 90], [3, 300, 120]]) {
+    const where = at(timeline, T.clockOfDay(timeline, day));
+    near(where.day, day);
+    near(T.lostUntil(timeline, "now", where), now, `day ${day}`);
+    near(T.lostUntil(timeline, "plan", where), plan, `day ${day}`);
+  }
+  assert.equal(at(timeline, timeline.seconds + 9).day, 3);
+  assert.equal(at(timeline, -1).segment, before);
+});
+
+test("events without computed goods show none, except those that change nothing", () => {
+  const storm = T.eventTimeline(report, 0), quake = T.eventTimeline(report, 1), rain = T.eventTimeline(report, 3);
+  assert.deepEqual([storm.goods, quake.goods, rain.goods], [true, false, true]);
+  assert.equal(quake.intact.now.goods, null);
+  assert.ok(quake.tracks.now.every((s) => s.goods === null));
+  assert.deepEqual([...rain.tracks.plan[0].goods], [40, -40, -60]);
+  assert.equal(rain.end, 0);
+  assert.ok(rain.seconds > 0);
+});
+
+test("a year waits at its strikes and joins events of one day", () => {
+  const timeline = T.yearTimeline(report, "typical");
+  assert.equal(timeline.end, 370); // the last repair falls into the next year
+  assert.deepEqual(timeline.strikes.map((s) => [s.day, s.events.length, s.effect]), [[9, 2, "loss"], [10, 1, "none"], [363, 1, "damage"]]);
+  assert.deepEqual(timeline.segments.map((s) => s.type), ["run", "strike", "run", "strike", "run", "strike", "run"]);
+  const [run, strike] = timeline.segments;
+  assert.equal(at(timeline, strike.start + 0.1).day, 9);
+  // The axis goes by the day, not by the playback time: it stands still during a strike.
+  near(T.axis(timeline, strike.start), 9 / 370);
+  near(T.axis(timeline, strike.start + strike.seconds), 9 / 370);
+  near(at(timeline, run.seconds / 3).day, 3);
+  for (const day of [0, 4.5, 9, 10, 11, 200, 363, 366.5, 370]) near(at(timeline, T.clockAt(timeline, day / 370)).day, day);
+  near(T.lostUntil(timeline, "now", at(timeline, timeline.seconds)), 300);
+  assert.throws(() => T.yearTimeline(report, "lucky"), /no year lucky/);
+});
+
+test("stepping visits every change in order, both ways", () => {
+  for (const timeline of [T.yearTimeline(report, "typical"), T.eventTimeline(report, 0), T.quarterTimeline(report)]) {
+    const forth = [0], back = [timeline.seconds];
+    for (let guard = 0; forth.at(-1) < timeline.seconds && guard < 50; guard++) forth.push(T.neighbour(timeline, forth.at(-1), 1));
+    for (let guard = 0; back.at(-1) > 0 && guard < 50; guard++) back.push(T.neighbour(timeline, back.at(-1), -1));
+    assert.deepEqual(back.reverse(), forth);
+    assert.deepEqual(forth.filter((c) => c < timeline.seconds), T.stops(timeline).filter((c) => c < timeline.seconds));
+  }
+  const year = T.yearTimeline(report, "typical");
+  assert.deepEqual(T.stops(year).map((c) => Math.round(at(year, c).day)), [0, 9, 10, 12, 363, 370]);
+});
+
+test("the axis shows each network's undelivered demand", () => {
+  const year = T.yearTimeline(report, "typical");
+  const steps = T.profile(year, "plan").map(([a, b, v]) => [Math.round(a * 370), Math.round(b * 370), v]);
+  assert.deepEqual(steps, [[0, 9, 0], [9, 12, 40], [12, 363, 0], [363, 370, 0], [370, 370, 0]]);
+  assert.deepEqual(T.profile(T.quarterTimeline(report)), [[0, 0.5, 40], [0.5, 1, 30]]);
+});
+
+test("a storm breaks lanes along its track, other events from their centre", () => {
+  near(T.arrival(BAND, 30, 140), 0);
+  near(T.arrival(BAND, 36, 141), 0.5);
+  assert.equal(T.arrival(BAND, 50, 140), 1);
+  near(T.arrival(CIRCLE, 35, 140), 0);
+  near(T.arrival(CIRCLE, 35 + 40 / 110.57, 140), 0.5);
+  assert.equal(T.arrival(CIRCLE, 40, 140), 1);
+  const timeline = T.eventTimeline(report, 0);
+  const hits = T.hits(report, timeline, "now", timeline.strikes[0]);
+  // The feeder in the south is reached before the lane that starts there.
+  assert.deepEqual(hits.map((h) => [h.type, h.index]), [["degraded", 1], ["failed", 0]]);
+  assert.ok(hits.every((h) => h.at > 0 && h.at < 1));
+  // In a year, only what the strike itself breaks counts, not what the storm of the day before left.
+  const year = T.yearTimeline(report, "typical");
+  assert.deepEqual(T.hits(report, year, "now", year.strikes[1]), []);
+  assert.deepEqual(T.hits(report, year, "now", year.strikes[2]).map((h) => h.index), [1]);
+});
+
+test("captions tell what happened, for the network on the map", () => {
+  const event = T.eventTimeline(report, 0);
+  const told = (timeline, network, clock) => T.caption(report, timeline, network, at(timeline, clock));
+  const day = (timeline, d) => T.clockOfDay(timeline, d);
+  assert.equal(told(event, "now", 0), "Goods flow from the plants to every customer.");
+  assert.equal(told(event, "now", event.segments[1].start + 0.1), "Storm");
+  assert.equal(told(event, "now", day(event, 0)), "1 lane cut, 1 slowed. 100 pallets a day do not arrive (South 100).");
+  assert.equal(told(event, "plan", day(event, 0)), "1 lane cut, 1 slowed. 40 pallets a day do not arrive (South 40).");
+  assert.equal(told(event, "now", day(event, 1)), "1 lane repaired. Still 100 pallets a day do not arrive (South 100).");
+  assert.equal(told(event, "now", day(event, 3)), "1 lane repaired. Everything arrives again.");
+  const year = T.yearTimeline(report, "typical");
+  assert.equal(told(year, "now", year.segments[1].start), "Storm · Rain");
+  // A repair is news for a moment only; between events all is well.
+  assert.equal(told(year, "now", day(year, 12)), "2 lanes repaired. Everything arrives again.");
+  assert.equal(told(year, "now", day(year, 150)), "Every delivery arrives.");
+  // An event that breaks nothing new leaves the last word to the damage that is still there.
+  assert.equal(told(year, "plan", day(year, 10)), "1 lane cut, 1 slowed. 40 pallets a day do not arrive (South 40).");
+  assert.equal(told(year, "now", day(year, 363)), "1 slowed. Every delivery still arrives.");
+  const quake = T.eventTimeline(report, 1);
+  assert.equal(told(quake, "now", day(quake, 0)), "1 slowed, 1 site down. 100 pallets a day do not arrive.");
+  assert.equal(told(quake, "now", day(quake, 7)), "1 site reopened. Everything arrives again.");
+  assert.equal(told(T.eventTimeline(report, 3), "now", 99), "No trunk or depot lane is hit. Every delivery still arrives.");
+});
+
+test("chapters list the days of an event and the events of a year", () => {
+  const event = T.eventTimeline(report, 0);
+  const plan = T.chapters(report, event, "plan");
+  assert.deepEqual(plan.map((c) => [c.title, c.unserved]), [["Day 0", [100, 40]], ["Day 1", [100, 40]], ["Day 3", [0, 0]]]);
+  assert.match(plan[0].text, /40 pallets/);
+  assert.match(T.chapters(report, event, "now")[0].text, /100 pallets/);
+  plan.forEach((c) => near(at(event, c.clock).day, c.day));
+  // A day on which only the other network changes says so.
+  const snow = T.NETWORKS.map((n) => T.chapters(report, T.eventTimeline(report, 2), n));
+  assert.deepEqual(snow[0].map((c) => c.day), [0, 1, 3]);
+  assert.deepEqual(snow.map((list) => list[2].text), ["No change on this network.", "1 lane repaired. Everything is repaired."]);
+  const [now, then] = T.NETWORKS.map((n) => T.chapters(report, T.yearTimeline(report, "typical"), n));
+  assert.deepEqual(now.map((c) => [c.day, c.title, c.effect]), [[9, "Storm · Rain", "loss"], [10, "Flurry", "none"], [363, "Late snow", "damage"]]);
+  assert.match(now[0].text, /100 pallets/);
+  assert.match(then[0].text, /40 pallets/);
+  assert.equal(now[1].text, "No trunk or depot lane is hit. Still 100 pallets a day do not arrive (South 100).");
+});
+
+test("quarters and planning rounds are steps of equal length", () => {
+  const quarters = T.quarterTimeline(report), rounds = T.roundTimeline(report);
+  assert.deepEqual(quarters.steps.map((s) => [...s.goods]), [[80, -80, 0], [100, -100, 0]]);
+  assert.equal(at(quarters, 0).index, 0);
+  assert.equal(at(quarters, quarters.segments[1].start).index, 1);
+  assert.equal(T.clockText(report, quarters, at(quarters, quarters.seconds)), "2025 Q2");
+  assert.equal(T.stepCaption(report, quarters, 1), "Lane widened. 30 pallets a day undelivered per event on average.");
+  assert.deepEqual(rounds.steps.map((s) => [s.label, s.value]), [["Today", 900], ["Round 1", 250]]);
+  assert.deepEqual([...rounds.steps[1].goods], [40, -40, -60]);
+  assert.equal(T.stepCaption(report, rounds, 1), "Bay ferry (¥12B): the average yearly loss falls from 900 to 250 pallet-days.");
+});
+
+test("days of a year read as dates", () => {
+  const months = report.replay.month_days;
+  assert.deepEqual([0, 30, 31, 58, 59, 364, 365, 400].map((d) => T.dateOf(d, months)), ["1 Jan", "31 Jan", "1 Feb", "28 Feb", "1 Mar", "31 Dec", "1 Jan, next year", "5 Feb, next year"]);
+});
+
+test("more goods make more and bigger dots, and a slowed lane carries them slower", () => {
+  const few = T.dots(100, false), many = T.dots(-8000, false);
+  assert.ok(many.gap < few.gap && many.radius > few.radius);
+  assert.ok(T.dots(100, true).speed < few.speed);
+  const start = T.dotPositions(300, few, 0, 7), later = T.dotPositions(300, few, 0.1, 7);
+  assert.ok(start.length >= Math.floor(300 / few.gap));
+  assert.ok([...start, ...later].every((x) => x >= 0 && x <= 1));
+  near(later[0] - start[0], (0.1 * few.speed) / 300); // forward along the lane
+  start.slice(1).forEach((x, i) => near(x - start[i], few.gap / 300));
+  assert.deepEqual(T.dotPositions(0, few, 1, 1), []);
+});
+
+if (process.argv[2]) {
+  const real = JSON.parse(readFileSync(process.argv[2], "utf8"));
+  const column = Object.fromEntries(real.events.columns.map((name, i) => [name, i]));
+  const rows = real.events.rows;
+
+  test("every event of the report replays to its figures", () => {
+    let compared = 0;
+    rows.forEach((row, position) => {
+      const timeline = T.eventTimeline(real, position);
+      const end = at(timeline, timeline.seconds), label = row[column.label];
+      T.NETWORKS.forEach((network, i) => {
+        const states = timeline.tracks[network];
+        assert.equal(states[0].unserved, row[column[i ? "unserved_after" : "unserved"]], label);
+        near(T.lostUntil(timeline, network, end), row[column[i ? "lost_after" : "lost"]], label);
+        const last = T.stateAt(timeline, network, end);
+        assert.equal(last.unserved + last.failed.size + last.degraded.size + last.outages.size + last.isolated.size, 0, label);
+        const full = real.replay.events[String(row[column.id])];
+        if (full) {
+          // The two descriptions of an event in the report agree on every day the map changes.
+          const drawn = states.map((s) => ({ ...s, goods: null, short: null }));
+          const look = ({ day, lost, ...rest }) => JSON.stringify(Object.values(rest).map((x) => (x instanceof Set ? sorted(x) : x)));
+          const changes = drawn.filter((s, i) => !i || i === drawn.length - 1 || look(s) !== look(drawn[i - 1]));
+          assert.deepEqual(T.courseStates(real, position, network), changes, label);
+          compared += 1;
+        }
+        for (const h of T.hits(real, timeline, network, timeline.strikes[0])) assert.ok(h.at >= 0 && h.at < 1);
+        for (const c of T.chapters(real, timeline, network)) assert.ok(c.text.length > 10 && !/undefined|NaN/.test(c.text), c.text);
+      });
+    });
+    assert.equal(compared, 2 * Object.keys(real.replay.events).length);
+    assert.ok(compared > 0);
+  });
+
+  test("goods never use a broken lane, and what is short is what is missing", () => {
+    const tracks = [...real.replay.years, ...Object.values(real.replay.events)].flatMap((x) => T.NETWORKS.map((n) => T.trackStates(real, x[n], n)));
+    for (const states of tracks) {
+      for (const s of states) {
+        assert.ok([...s.failed].every((lane) => !s.goods[lane]));
+        assert.equal([...s.short.values()].reduce((a, b) => a + b, 0), s.unserved);
+        assert.ok(s.cutOff <= s.unserved);
+      }
+    }
+    assert.ok(tracks.length > 0);
+  });
+
+  test("the shown years lose what the report says, and never more with the plan", () => {
+    for (const y of real.replay.years) {
+      const timeline = T.yearTimeline(real, y.id);
+      const end = at(timeline, timeline.seconds);
+      T.NETWORKS.forEach((network, i) => near(T.lostUntil(timeline, network, end), y.lost[i], y.id));
+      for (const clock of T.stops(timeline)) {
+        const where = at(timeline, clock);
+        assert.ok(T.stateAt(timeline, "plan", where).unserved <= T.stateAt(timeline, "now", where).unserved);
+      }
+      assert.equal(timeline.strikes.reduce((n, s) => n + s.events.length, 0), y.events.length);
+      assert.ok(timeline.seconds > 30 && timeline.seconds < 120, `${timeline.seconds} s`);
+    }
+    assert.equal(real.replay.years.length, 3);
+  });
+
+  test("the page has something to show for every scenario", () => {
+    assert.deepEqual(real.replay.featured.map((id) => rows.find((r) => r[column.id] === id)[column.kind]), ["typhoon", "earthquake", "flood", "snow"]);
+    assert.ok(real.replay.featured.every((id) => real.replay.events[String(id)]));
+    assert.equal(T.quarterTimeline(real).steps.length, real.quarters.length);
+    const rounds = T.roundTimeline(real);
+    assert.deepEqual([...rounds.steps.at(-1).goods], [...T.intactState(real, "plan").goods]);
+    rounds.steps.forEach((_, i) => assert.ok(!/undefined|NaN/.test(T.stepCaption(real, rounds, i))));
+  });
+}

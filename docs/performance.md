@@ -2809,6 +2809,15 @@ variables, 2,929 rows), solved by `linear_program`, took 131 ms, and both gave 6
 day. `tests/python/test_resilience_lab.py` (33 tests, three runs of the small parameters with 40
 events each) took 38 s.
 
+The replays (#270, same machine) add 25 s to the data script, 107 s in all: 132 timelines with 848
+states. The minimum-cost flows of the goods took 14.8 s of it: 654 different networks of about
+6,900 arcs, a median of 0.16 s each with eight solved at a time. Following the timelines (branch,
+`apply_diff`, commit and `at()` of both indexes) and the courses of the 2,000 events took 6.4 s,
+and comparing 162 states with fresh indexes 0.7 s. The report grew from 536 KiB to 803 KiB (121 to
+167 KiB with gzip). In headless Chrome with software rendering the page played the replays at 57
+to 60 frames a second at 1440 × 900 pixels, with 0.9 to 2.1 ms of script per frame. The test file
+now has 41 tests and takes 44 s.
+
 ## Standing queries (0.5)
 
 [Standing queries](standing-queries.md) against fresh queries, measured by the `standing_queries`
