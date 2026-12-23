@@ -371,8 +371,15 @@ runner's Node.js; `gpu`, which runs the GPU kernels' tests on Mesa's software Vu
 on Ubuntu and Windows, 3.11, 3.14t, 3.15 and 3.15t on macOS (arm64) and 3.11, 3.14t and 3.15 on
 Ubuntu arm64, so that every OS/architecture builds and installs each wheel family (`cp311-abi3`,
 `cp314-cp314t`, `cp315-abi3.abi3t`) under a matching interpreter (`tests/scripts/test_ci_matrix.py`
-checks the matrix). Evidence
-directories are uploaded as workflow artifacts. The long benchmark study is not part of
-pull-request checks (`.github/workflows/bench.yml` runs only on manual dispatch). Observed runs are
-recorded in [`STATUS.md`](../STATUS.md); a platform is only reported as verified after a run was
-observed.
+checks the matrix). On macOS a single job does all of this, the native checks and the dist
+profile. Evidence directories are uploaded as workflow artifacts.
+
+GitHub's macOS arm64 runners are scarce. A job that none takes within about twenty minutes ends
+without having started ("The job was not acquired by Runner of type hosted even after multiple
+attempts") and fails its run. `.github/workflows/retry.yml` then starts it again, at most four
+times, unless any job of the run really started and failed or the branch has a newer run: a red run
+that stays red has a failure to look at ([decision 75](decisions.md)).
+
+The long benchmark study is not part of pull-request checks (`.github/workflows/bench.yml` runs only
+on manual dispatch). Observed runs are recorded in [`STATUS.md`](../STATUS.md); a platform is only
+reported as verified after a run was observed.

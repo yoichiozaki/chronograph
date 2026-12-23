@@ -1177,3 +1177,23 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       history); a recorded video (no scrubbing, no second network, no figures to read); animating
       the recovery checkpoints that the report already had (no goods and no years, the two
       things that make the network's behaviour visible).
+75. **CI asks for one macOS runner, and starts again only what never started.** A CI run had five
+    jobs on `macos-latest`. From the evening of 2026-12-21 (UTC) on, GitHub had too few macOS arm64
+    runners: 15 first attempts in a row lost between two and five of these jobs to "not acquired by
+    Runner of type hosted", 44 of 75 jobs in all. Every run was red, whatever its tests said, until
+    someone had started those jobs again, up to three times.
+    - **One job.** The native checks and the dist profile for all four interpreters run in one job
+      now, so a run needs one runner instead of five. In the nine attempts that had a single macOS
+      job waiting, it got a runner eight times. The job does everything the five did, except that
+      the source distribution is built for one interpreter instead of four; the Linux and Windows
+      legs build it for each. `tests/scripts/test_ci_matrix.py` holds the job to the native job's
+      commands and to every wheel family, and refuses a second macOS job.
+    - **A narrow retry.** A small workflow looks at every failed CI run. If all its unsuccessful
+      jobs ended without a single step, it starts them again, at most four times. A job that
+      started and failed is never repeated: retrying real failures would hide flaky tests. It does
+      nothing when the branch has a newer run, which the older one would cancel (both are in one
+      concurrency group).
+    - Rejected: dropping macOS from the required checks (the only evidence for a supported
+      platform); `continue-on-error` (hides real failures); Intel runners (not the architecture of
+      the wheels); running the legs one after the other as separate jobs (each would need its own
+      runner).
