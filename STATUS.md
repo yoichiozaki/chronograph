@@ -12,9 +12,9 @@ only. [#270](https://github.com/yoichiozaki/chronograph/issues/270) makes it pla
 |---|---|---|
 | Model (`examples/resilience_lab/replay.py`): simulated years, overlapping damage day by day, goods by the quickest routes, courses of all 2,000 events | PASS | 8 new Python tests with independent oracles (41 in the file); 19 of 19 hand-written mutants caught |
 | Playback logic (`site/demo/resilience/timeline.js`), no DOM | PASS | `node tests/site/resilience_lab.mjs`: 13 tests on a report checked by hand, 4 more on the real report (every event on both networks, the three years) |
-| Page: Replay view, transport with a time axis, goods and hazards on a canvas; Events, History and Plan play too | PASS | `node tests/site/resilience_lab_browser.mjs build/site`: 51 checks in Chrome; 20 of 20 hand-written JavaScript mutants caught by one of the two scripts |
+| Page: Replay view, transport with a time axis, goods and hazards on a canvas; Events, History and Plan play too | PASS | `node tests/site/resilience_lab_browser.mjs build/site`: 52 checks in Chrome (51 at `10a1cbf`; the finger on the time axis came after); 20 of 20 hand-written JavaScript mutants caught by one of the two scripts |
 | Shared browser harness (`tests/site/browser.mjs`) | PASS | the Ontology Studio check runs on it, 38 of 38 |
-| Workflows | LOCAL | CI's `wasm` job runs the playback logic; Pages runs it on the fresh report and both browser checks before deploying |
+| Workflows | PASS | CI's `wasm` job runs the playback logic; Pages ran it on the fresh report and both browser checks (51 and 38) on the runner's Chrome before deploying `10a1cbf` |
 
 Measured locally (i7-12700K): the data script takes 107 s (25 s for the replays) and the report 803 KiB, 167 KiB
 compressed; the page plays at 57 to 60 frames a second in headless Chrome. The 2,000 events, the risk and the annual
@@ -24,6 +24,16 @@ Local verification:
 - `python scripts/verify.py --profile quick`: PASS 18/18 (`build/evidence/quick-20261223T001607Z`).
 - `--profile dist --pythons 3.13`: PASS 24/24 (`build/evidence/dist-20261223T001909Z`), 515 Python tests ran, 1 skipped; `mypy --strict` over the examples and tests.
 - `node tests/wasm/smoke.mjs`: pass.
+
+Evidence for `main` at `10a1cbf`:
+- **CI run 51208175045: 28 of 28 jobs pass.** Two macOS jobs had to be started again (one of them twice), because no
+  macOS arm64 runner was available.
+  - The full profile passed 49/49 (`full-20261223T002725Z`): 1,000 + 1,000 histories, the 113 mutation controls
+    (2,247 s) and 94.64% line coverage (60,578 of 64,011 lines); 515 Python tests.
+- **Pages run 51208174968** built the report on Linux in 160.8 s and deployed the site.
+- **The live page** (headless Chrome 1440 × 900): ready after 1.1 s; the typhoon played by itself, 4,382 pallets a day
+  missing from the strike on, 759 from day 3; the switch to the plan showed every delivery arriving; the disaster
+  year played its 26 days with events. The only failed request was the domain's `/favicon.ico`, which no page names.
 
 Next commands: `python scripts/resilience_data.py`, then `python scripts/build_site.py`, then the three `node tests/site/*.mjs`
 scripts (docs/verification.md).

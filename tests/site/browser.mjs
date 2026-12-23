@@ -149,7 +149,8 @@ const AUDIT = `(() => {
  * @param {{name: string, site: string, needs: string[], size?: [number, number]}} page what is
  *   checked, the built site's directory, and the files it must contain
  * @param {(t: object) => Promise<void>} body the checks: `t.open(path)`, `t.evaluate(js)`,
- *   `t.until(js, label)`, `t.key(name)`, `t.check(label, ok, detail)`, `t.audit(label)`,
+ *   `t.until(js, label)`, `t.key(name)`, `t.mouse(type, x, y)`, `t.touch(type, ...[x, y])`,
+ *   `t.check(label, ok, detail)`, `t.audit(label)`,
  *   `t.emulate({size, scale, features})`, `t.shot(file)`, `t.sleep(ms)`, `t.requests`, `t.note(text)`
  */
 export async function browserChecks({ name, site: directory, needs, size = [1366, 900] }, body) {
@@ -241,7 +242,8 @@ export async function browserChecks({ name, site: directory, needs, size = [1366
     const shot = async (file) => writeFileSync(file, Buffer.from((await cdp.send("Page.captureScreenshot", { format: "png" })).data, "base64"));
     const open = (path) => cdp.send("Page.navigate", { url: `http://127.0.0.1:${port}/${path}` });
     const mouse = (type, x, y, more = {}) => cdp.send("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1, ...more });
-    await body({ open, evaluate, until, key, mouse, check, audit, emulate, shot, sleep, requests, note: (text) => console.log(`# ${text}`) });
+    const touch = (type, ...points) => cdp.send("Input.dispatchTouchEvent", { type, touchPoints: points.map(([x, y]) => ({ x, y })) });
+    await body({ open, evaluate, until, key, mouse, touch, check, audit, emulate, shot, sleep, requests, note: (text) => console.log(`# ${text}`) });
     check("no request left the local server (works offline)", offsite.length === 0, offsite.join(", "));
     check("no request failed", failed.length === 0, failed.join(", "));
     check("no script error", errors.length === 0, errors.join(" | "));

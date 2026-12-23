@@ -2,8 +2,8 @@
 //
 //   node tests/site/resilience_lab_browser.mjs [site directory, default build/site]
 //
-// It watches the first replay play by itself, then works the time axis with the keyboard, the mouse
-// and the page's own buttons in every view that has one. What the map and the panel show is compared
+// It watches the first replay play by itself, then works the time axis with the keyboard, the mouse,
+// a finger and the page's own buttons in every view that has one. What the map and the panel show is compared
 // with the report. The playback logic has tests of its own (resilience_lab.mjs).
 
 import { readFileSync } from "node:fs";
@@ -191,4 +191,13 @@ await browserChecks(page, async (t) => {
   await evaluate(`document.getElementById("stage").scrollIntoView({ block: "center" })`);
   await until("window.lab.player.playing", "the replay to start in view", 5000);
   check("and starts there", await player("playing"));
+  await evaluate(`window.lab.player.pause(); document.getElementById("strip").scrollIntoView({ block: "center" })`);
+  const axis = await evaluate(`(() => { const r = document.getElementById("strip").getBoundingClientRect(); return { x: r.x, y: r.y + r.height / 2, w: r.width, top: scrollY }; })()`);
+  await t.touch("touchStart", [axis.x + axis.w * 0.2, axis.y]);
+  await t.touch("touchMove", [axis.x + axis.w * 0.6, axis.y + 30]);
+  await t.touch("touchMove", [axis.x + axis.w * 0.75, axis.y + 60]);
+  await t.sleep(100); // moves are delivered with the next frame
+  const touched = (await player("clock")) / (await player("timeline.seconds"));
+  await t.touch("touchEnd");
+  check("a finger drags the playhead without scrolling the page", Math.abs(touched - 0.76) < 0.03 && (await evaluate("scrollY")) === axis.top && !(await player("playing")), String(touched));
 });
