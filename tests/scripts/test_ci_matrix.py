@@ -1,8 +1,8 @@
-"""Self-check of the jobs in .github/workflows/ci.yml: every supported OS/architecture builds and
-installs all three wheel families of the release checklist (cp311-abi3, cp314-cp314t,
-cp315-abi3.abi3t) under a matching interpreter, Linux x86_64 and Windows keep every tested CPython
-version, and macOS runs all its checks on a single runner. A minimal reader of the workflow keeps
-this test dependency-free."""
+"""Self-check of the jobs in .github/workflows/ci.yml and macos.yml: every supported
+OS/architecture builds and installs all three wheel families of the release checklist (cp311-abi3,
+cp314-cp314t, cp315-abi3.abi3t) under a matching interpreter, Linux x86_64 and Windows keep every
+tested CPython version, and macOS runs all its checks on a single runner. A minimal reader of the
+workflows keeps this test dependency-free."""
 
 from __future__ import annotations
 
@@ -30,7 +30,8 @@ def flow_list(text: str) -> list[str]:
 
 
 def jobs(workflow: str) -> dict[str, str]:
-    """The text of every job by its ID, without comments."""
+    """The text of every job of a workflow file by its ID, without comments."""
+    workflow = (ROOT / ".github" / "workflows" / workflow).read_text(encoding="utf-8")
     text = re.sub(r"^\s*#.*\n|\s+# .*$", "", workflow[workflow.index("\njobs:\n") + 7 :], flags=re.MULTILINE)
     return dict(re.findall(r"^  (\w+):\n(.*?)(?=^  \S|\Z)", text, re.MULTILINE | re.DOTALL))
 
@@ -67,8 +68,8 @@ def python_legs(job: str) -> list[tuple[str, str]]:
 
 class WheelMatrix(unittest.TestCase):
     def setUp(self) -> None:
-        self.jobs = jobs((ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
-        self.legs = python_legs(self.jobs["python"]) + macos_legs(self.jobs["macos"])
+        self.ci, self.macos = jobs("ci.yml"), jobs("macos.yml")
+        self.legs = python_legs(self.ci["python"]) + macos_legs(self.macos["macos"])
 
     def test_every_platform_tests_every_wheel_family(self) -> None:
         self.assertEqual({runner for runner, _ in self.legs}, set(PLATFORMS))
@@ -84,16 +85,19 @@ class WheelMatrix(unittest.TestCase):
         self.assertEqual(len(self.legs), len(set(self.legs)))
 
     def test_one_job_does_everything_on_macos(self) -> None:
-        # Every job on macOS waits for one of GitHub's scarce arm64 runners, and fails the run when
+        # Every job on macOS waits for one of GitHub's scarce arm64 runners, and fails its run when
         # none takes it: only the `macos` job may ask for one, and it does all that `native` does.
-        self.assertEqual([name for name, job in self.jobs.items() if "macos" in job], ["macos"])
-        self.assertLessEqual(commands(self.jobs["native"]), commands(self.jobs["macos"]))
-        self.assertGreater(len(commands(self.jobs["native"])), 3)
+        self.assertEqual([name for name, job in self.ci.items() if "macos" in job], [])
+        self.assertEqual(list(self.macos), ["macos"])
+        self.assertLessEqual(commands(self.ci["native"]), commands(self.macos["macos"]))
+        self.assertGreater(len(commands(self.ci["native"])), 3)
 
     def test_macos_installs_the_interpreters_it_tests(self) -> None:
-        listed = re.search(r"^          python-version: \|\n((?:            \S+\n)+)", self.jobs["macos"], re.MULTILINE)
+        listed = re.search(
+            r"^          python-version: \|\n((?:            \S+\n)+)", self.macos["macos"], re.MULTILINE
+        )
         assert listed, "the `macos` job lost its list of interpreters"
-        self.assertLessEqual({v for _, v in macos_legs(self.jobs["macos"])}, set(listed.group(1).split()))
+        self.assertLessEqual({v for _, v in macos_legs(self.macos["macos"])}, set(listed.group(1).split()))
 
 
 if __name__ == "__main__":

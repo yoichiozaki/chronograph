@@ -57,55 +57,6 @@ jobs:
           path: build/evidence
           if-no-files-found: warn
 
-  macos:
-    # Everything on macOS in one job. GitHub's arm64 runners are scarce, and a job that none takes
-    # within about twenty minutes fails the run without having started: with five jobs, every run
-    # lost some of them. retry.yml starts this one again when that happens to it.
-    name: native checks + wheels (macos-latest, CPython 3.11, 3.14t, 3.15, 3.15t)
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          # The dist profile needs its interpreters installed; the last one is the default `python`.
-          python-version: |
-            3.11
-            3.14t
-            3.15
-            3.15t
-            3.13
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          version: "0.14.0"
-          enable-cache: false
-      - name: Install pinned Rust toolchain (rust-toolchain.toml)
-        run: rustup toolchain install && rustup show active-toolchain
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Quick profile (fmt, clippy, tests, example, Python lint, oracle)
-        run: python scripts/verify.py --profile quick
-      - name: Rustdoc and doc tests
-        env:
-          RUSTDOCFLAGS: -D warnings
-        run: |
-          cargo doc --no-deps --locked -p chronograph-core -p chronograph-ext-example -p chronograph-wasm
-          cargo test --doc --locked -p chronograph-core -p chronograph-ext-example -p chronograph-wasm
-      - name: Release-mode test suite
-        run: cargo test --release --locked
-      - name: Dist profile (every wheel family + sdist, fresh venvs, installed acceptance, examples, mypy)
-        # Also after a failed native check, as when the two were separate jobs.
-        if: ${{ !cancelled() }}
-        run: python scripts/verify.py --profile dist --pythons 3.11,3.14t,3.15,3.15t
-      - if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: evidence-macos-latest
-          path: |
-            build/evidence
-            build/dist
-          if-no-files-found: warn
-
   full:
     # The local development host (Windows, windows-gnu Rust) cannot instrument for coverage,
     # so the complete `full` profile also runs here.
@@ -223,7 +174,7 @@ jobs:
     # Each leg builds the wheel family an installer would pick for its interpreter (cp311-abi3,
     # cp314-cp314t or cp315-abi3.abi3t) plus the sdist, and tests them in fresh environments.
     # Every OS/architecture tests every wheel family (the release checklist ships all three), macOS
-    # in the `macos` job; tests/scripts/test_ci_matrix.py checks that.
+    # in macos.yml; tests/scripts/test_ci_matrix.py checks that.
     name: wheel + installed tests (${{ matrix.os }}, CPython ${{ matrix.python }})
     runs-on: ${{ matrix.os }}
     strategy:

@@ -1183,17 +1183,22 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     Runner of type hosted", 44 of 75 jobs in all. Every run was red, whatever its tests said, until
     someone had started those jobs again, up to three times.
     - **One job.** The native checks and the dist profile for all four interpreters run in one job
-      now, so a run needs one runner instead of five. In the nine attempts that had a single macOS
-      job waiting, it got a runner eight times. The job does everything the five did, except that
-      the source distribution is built for one interpreter instead of four; the Linux and Windows
-      legs build it for each. `tests/scripts/test_ci_matrix.py` holds the job to the native job's
-      commands and to every wheel family, and refuses a second macOS job.
-    - **A narrow retry.** A small workflow looks at every failed CI run. If all its unsuccessful
-      jobs ended without a single step, it starts them again, at most four times. A job that
-      started and failed is never repeated: retrying real failures would hide flaky tests. It does
-      nothing when the branch has a newer run, which the older one would cancel (both are in one
-      concurrency group).
-    - Rejected: dropping macOS from the required checks (the only evidence for a supported
+      now, so a commit needs one macOS runner instead of five. The job does everything the five
+      did, except that the source distribution is built for one interpreter instead of four; the
+      Linux and Windows legs build it for each. `tests/scripts/test_ci_matrix.py` holds the job to
+      the native job's commands and to every wheel family, and refuses a second macOS job.
+    - **A narrow retry.** One job is not enough: of twelve attempts with a single macOS job waiting,
+      ten got a runner. A small workflow looks at every failed run. If all its unsuccessful jobs
+      ended without a single step, it starts them again, at most four times: GitHub also reports
+      the end of an attempt that a workflow's own token started, so each attempt can lead to the
+      next (observed with five probe jobs in run 51332798811, of which one needed a second
+      attempt). A job that started and failed is never repeated: retrying real failures would hide
+      flaky tests. It does nothing when the branch has a newer run, which the older one would
+      cancel (both are in one concurrency group).
+    - **A workflow of its own.** Jobs can only be started again once their run is complete. Inside
+      `ci.yml` the macOS job would have waited for the full profile, which takes over an hour; in
+      `macos.yml` the next attempt begins as soon as the last one has failed to get a runner.
+    - Rejected: dropping macOS from the checks (they are the only evidence for a supported
       platform); `continue-on-error` (hides real failures); Intel runners (not the architecture of
       the wheels); running the legs one after the other as separate jobs (each would need its own
       runner).

@@ -2,6 +2,25 @@
 Evidence-backed status. Superseded results are marked *stale*. Raw logs live under ignored `build/evidence/`
 and benchmark data under ignored `build/bench/`.
 
+## CI: macOS runners (2026-12-23)
+
+The CI run of `bb6886c` (51229565867) was red: four of its five macOS jobs were never taken by a runner. No test had
+failed. The same had happened to every first attempt since 2026-12-21 21:12 UTC (15 runs, 44 of 75 macOS jobs), and I
+had started the jobs again by hand each time instead of fixing it. A second attempt of this run lost three of four.
+
+| Item | State | Evidence |
+|---|---|---|
+| One macOS job in a workflow of its own (`.github/workflows/macos.yml`), same checks as before | PASS | trial run 51321327535: the dist profile for CPython 3.11, 3.14t, 3.15 and 3.15t took 27 minutes on one runner and left 91 GiB of disk; its native tests passed too, but the trial's cut-down `ci.yml` failed the layout self-check |
+| `.github/workflows/retry.yml` starts jobs again that no runner took, and nothing else | PASS | run 51332798811 (five probe jobs): one got no runner, Retry started it again after the first attempt, and the second passed; Retry was called again at its end and had nothing to do. Its script, run against past runs without the final command, leaves every run alone in which a job started and failed |
+| Layout self-check (`tests/scripts/test_ci_matrix.py`) | PASS | 5 tests; macOS keeps every wheel family and every native command, and one job only |
+
+With the macOS job still inside `ci.yml` (`6e33c31`, run 51329198418) it got no runner either, and could only have been
+started again after the full profile, over an hour later. Hence the separate workflow (decision 75). Local:
+`python scripts/verify.py --profile quick` PASS 18/18 (`build/evidence/quick-20261223T125739Z`). The runs of the commit
+that adds this entry are the first with the final layout.
+
+Next command: `gh run list --limit 5` after a push; a run that stays red has a real failure.
+
 ## Resilience Lab playback (2026-12-23)
 
 The owner found the Resilience Lab hard to follow without motion along a time axis. The page showed results
