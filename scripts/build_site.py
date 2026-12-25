@@ -12,7 +12,7 @@ equal the output of scripts/ontology_studio_data.py. Every required input is che
 anything is written: the build never falls back to an engine left in the output directory by an
 earlier build. The engine ships with LICENSE-MIT, LICENSE-APACHE and its own
 THIRD-PARTY-NOTICES.txt (the Rust standard library code it links) in playground/, next to it and
-its JavaScript wrapper; the Ontology Studio loads the same engine from there.
+its JavaScript wrapper; the Ontology Studio and Constellation load the same engine from there.
 
     python scripts/build_site.py [--out build/site]
 """
@@ -42,6 +42,7 @@ NAV = [
     ("Overview", "index.html"),
     ("Playground", "playground/index.html"),
     ("Demo", "demo/index.html"),
+    ("Constellation", "demo/constellation/index.html"),
     ("Resilience Lab", "demo/resilience/index.html"),
     ("Ontology Studio", "demo/ontology/index.html"),
     ("Python API", "docs/python-api.html"),
@@ -91,6 +92,7 @@ PAGES = {
     "docs/extension.md": "docs/extension.html",
     "docs/performance.md": "docs/performance.html",
     "docs/research.md": "docs/research.html",
+    "docs/constellation.md": "docs/constellation.html",
     "docs/resilience-lab.md": "docs/resilience-lab.html",
     "docs/ontology-studio.md": "docs/ontology-studio.html",
     "docs/verification.md": "docs/verification.html",
@@ -99,6 +101,9 @@ PAGES = {
     "docs/decisions.md": "docs/decisions.html",
     "docs/release-checklist.md": "docs/release-checklist.html",
 }
+
+# Pictures in site/ are shown from the built site; links to other files there lead to their source.
+PICTURES = {".jpg", ".png"}
 
 ENGINE_NOTICES = """\
 Third-party notices for the Chronograph WebAssembly module
@@ -216,6 +221,8 @@ def rewrite_link(target: str, source: str) -> str:
         dest = Path(PAGES[rel])
         link = Path(*([".."] * len(out_from.parts)), dest).as_posix() if out_from.parts else dest.as_posix()
         return link + (f"#{anchor}" if anchor else "")
+    if rel.startswith("site/") and resolved.suffix in PICTURES:
+        return "../" * len(Path(PAGES[source]).parent.parts) + rel.removeprefix("site/")
     kind = "tree" if resolved.is_dir() else "blob"
     return f"{REPO}/{kind}/main/{rel}" + (f"#{anchor}" if anchor else "")
 

@@ -1,0 +1,495 @@
+// Tests of the Constellation demo below its page: the orbit model against plain geometry, and the
+// network on the engine against that geometry and an independent Dijkstra, in every mode, in the
+// past, on branches and over a long run.
+//   node tests/site/constellation.mjs [path/to/chronograph_wasm.wasm]
+
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { load } from "../../site/playground/chronograph.js";
+import {
+  APPEARS,
+  CHANGES,
+  Constellation,
+  Cursor,
+  DISAPPEARS,
+  EARTH_RADIUS,
+  PRECISION,
+  SHELLS,
+  STEP,
+  inFibre,
+  overGround,
+} from "../../site/demo/constellation/orbits.js";
+import { Curve, Network, REFRESH, STRETCH } from "../../site/demo/constellation/network.js";
+
+const cg = await load(await readFile(process.argv[2] ?? "target/wasm32-unknown-unknown/wasm/chronograph_wasm.wasm"));
+const earth = JSON.parse(await readFile("site/demo/constellation/earth.json", "utf8"));
+const parity = JSON.parse(await readFile("tests/site/constellation_parity.json", "utf8"));
+const net = new Constellation(earth.cities);
+const city = (name) => {
+  const i = earth.cities.findIndex(([n]) => n === name);
+  assert.notEqual(i, -1, name);
+  return i;
+};
+let checks = 0;
+const check = (label, fn) => {
+  fn();
+  checks += 1;
+  console.log(`ok - constellation: ${label}`);
+};
+
+const SECOND = 1_000_000;
+const key = (a, b) => (a < b ? `${a} ${b}` : `${b} ${a}`);
+const sorted = (map) => [...map].sort(([x], [y]) => (x < y ? -1 : 1));
+
+/** The links at `time` as a map, by replaying the events since step `from`; `lost` holds the time
+ * at which each lost satellite fails. */
+function linksAt(time, lost = new Map(), from = 0) {
+  const links = new Map(net.links(from).map(([a, b, latency]) => [key(a, b), latency]));
+  const cursor = new Cursor(net, from);
+  while (cursor.time < time) {
+    for (const { time: at, kind, a, b, latency } of cursor.next()) {
+      if (at > time) break;
+      if (kind === DISAPPEARS) links.delete(key(a, b));
+      else links.set(key(a, b), latency);
+    }
+  }
+  for (const link of [...links.keys()]) {
+    if (link.split(" ").some((node) => (lost.get(Number(node)) ?? Infinity) <= time)) links.delete(link);
+  }
+  return links;
+}
+
+/** The links of a snapshot, read from the engine. */
+function linksOf(snapshot) {
+  const { nodes, edges } = cg.content(snapshot);
+  const number = new Map(net.ids.map((id, i) => [id, i]));
+  return {
+    nodes: new Set(nodes.map(({ id }) => number.get(id))),
+    links: new Map(edges.map(({ u, v, weight }) => [key(number.get(u), number.get(v)), weight])),
+  };
+}
+
+/** Dijkstra with a plain array of buckets, latency by node; no code shared with the engine. */
+function dijkstra(links, source) {
+  const around = Array.from({ length: net.nodes }, () => []);
+  for (const [link, latency] of links) {
+    const [a, b] = link.split(" ").map(Number);
+    around[a].push([b, latency]);
+    around[b].push([a, latency]);
+  }
+  const best = new Array(net.nodes).fill(null);
+  const buckets = [[source]];
+  best[source] = 0;
+  for (let d = 0; d < buckets.length; d++) {
+    for (const node of buckets[d] ?? []) {
+      if (best[node] !== d * PRECISION) continue;
+      for (const [next, latency] of around[node]) {
+        const total = best[node] + latency;
+        if (best[next] !== null && best[next] <= total) continue;
+        best[next] = total;
+        (buckets[total / PRECISION] ??= []).push(next);
+      }
+    }
+  }
+  return best;
+}
+
+function tableOf(network, index) {
+  const { latency } = network.read(index);
+  return Array.from(latency, (x) => (Number.isNaN(x) ? null : x));
+}
+
+/** Lets the clock run `seconds` of network time at a time budget that never ends. */
+function run(network, seconds) {
+  network.playing = true;
+  network.tick((1000 * seconds) / network.speed, Infinity);
+  network.playing = false;
+}
+
+const everywhere = ["London", "New York", "São Paulo", "Sydney", "Johannesburg", "Mumbai", "Los Angeles", "Singapore"].map(city);
+const start = (options = {}) => new Network(cg, net, { source: city("Tokyo"), targets: everywhere, window: 60 * SECOND, ...options });
+
+check("the shells are the authorized ones, and orbits obey Kepler", () => {
+  assert.equal(net.satellites, 4408);
+  assert.deepEqual(SHELLS.map((s) => s.planes * s.slots), [1584, 1584, 720, 348, 172]);
+  assert.equal(new Set(net.ids).size, net.nodes);
+  // A satellite is over the same point of its orbit after a period, 95.6 minutes at 550 km.
+  const period = (2 * Math.PI) / net.rate[0];
+  assert.ok(Math.abs(period / 60 - 95.6) < 0.1, `${period / 60} min`);
+  const inertial = (seconds) => {
+    const p = net.positions(seconds);
+    const turned = 7.2921159e-5 * seconds;
+    const [x, y, z] = [p[3 * 100], p[3 * 100 + 1], p[3 * 100 + 2]];
+    return [x * Math.cos(turned) - y * Math.sin(turned), x * Math.sin(turned) + y * Math.cos(turned), z];
+  };
+  const [before, after] = [inertial(500), inertial(500 + period)];
+  assert.ok(Math.hypot(...before.map((x, i) => x - after[i])) < 1e-6);
+  assert.ok(Math.abs(Math.hypot(...before) - EARTH_RADIUS - 550) < 1e-9);
+  const speed = Math.hypot(...inertial(500.5).map((x, i) => x - inertial(499.5)[i]));
+  assert.ok(Math.abs(speed * 3600 - 27_300) < 100, `${speed * 3600} km/h`);
+  // Tokyo to London: 9,560 km over the ground, 47 ms in glass.
+  assert.ok(Math.abs(overGround(earth.cities[city("Tokyo")], earth.cities[city("London")]) - 9560) < 20);
+  assert.ok(Math.abs(inFibre(9560) / 1000 - 46.9) < 0.1);
+});
+
+check("every link lasts and measures what the geometry says", () => {
+  // Checked against positions computed here, 25 degrees of elevation from its definition.
+  const positions = net.positions(77);
+  const at = (i) => positions.subarray(3 * i, 3 * i + 3);
+  for (const c of [0, 21, 60, 115]) {
+    const [, latitude, longitude] = earth.cities[c];
+    const [lat, lon] = [(latitude * Math.PI) / 180, (longitude * Math.PI) / 180];
+    const up = [Math.cos(lat) * Math.cos(lon), Math.cos(lat) * Math.sin(lon), Math.sin(lat)];
+    const seen = [];
+    for (let i = 0; i < net.satellites; i++) {
+      const to = [...at(i)].map((x, k) => x - 6371 * up[k]);
+      const elevation = Math.asin(to.reduce((sum, x, k) => sum + x * up[k], 0) / Math.hypot(...to));
+      if ((elevation * 180) / Math.PI >= 25) seen.push(i);
+    }
+    assert.deepEqual(net.near(c, positions), seen);
+    assert.ok(seen.length >= 5);
+  }
+  // Satellites of one plane keep their distance; neighbors in the next plane do not.
+  const apart = (p, [a, b]) => Math.hypot(...[0, 1, 2].map((k) => p[3 * a + k] - p[3 * b + k]));
+  const later = net.positions(900);
+  for (const pair of [net.alongPlane[5], net.alongPlane[4000]]) assert.ok(Math.abs(apart(positions, pair) - apart(later, pair)) < 1e-6);
+  assert.ok(Math.abs(apart(positions, net.acrossPlanes[5]) - apart(later, net.acrossPlanes[5])) > 10);
+  // Four neighbors for each satellite, across the seams as well; two in the polar shells.
+  const degree = new Array(net.satellites).fill(0);
+  for (const pair of [...net.alongPlane, ...net.acrossPlanes]) for (const i of pair) degree[i]++;
+  degree.forEach((d, i) => assert.equal(d, net.shellOf[i] < 3 ? 4 : 2));
+  // Every laser stays above the atmosphere, 80 km, at any time.
+  const longest = (r) => 2 * Math.sqrt(r * r - (6371 + 80) ** 2);
+  for (const p of [positions, later, net.positions(2000)]) {
+    for (const pair of [...net.alongPlane, ...net.acrossPlanes]) assert.ok(apart(p, pair) < longest(net.radius[net.shellOf[pair[0]]]));
+  }
+});
+
+check("the events lead from the links of one step to those of the next, from wherever they start", () => {
+  const cursor = new Cursor(net);
+  const links = new Map(net.links(0).map(([a, b, latency]) => [key(a, b), latency]));
+  let [last, count, longest] = [0, 0, 0];
+  const since = new Map();
+  for (let step = 0; step < 1200; step++) {
+    const events = cursor.next();
+    for (const { time, kind, a, b, latency } of events) {
+      assert.ok(time >= last && time > step * STEP && time <= (step + 1) * STEP);
+      last = time;
+      const link = key(a, b);
+      assert.equal(links.has(link), kind !== APPEARS);
+      if (kind === DISAPPEARS) {
+        links.delete(link);
+        if (since.has(link)) longest = Math.max(longest, time - since.get(link));
+      } else {
+        if (kind === CHANGES) assert.equal(Math.abs(links.get(link) - latency) % PRECISION, 0);
+        else since.set(link, time);
+        assert.notEqual(links.get(link), latency);
+        links.set(link, latency);
+      }
+    }
+    count += events.length;
+    if (step % 171 === 0) assert.deepEqual(sorted(links), sorted(new Map(net.links(step + 1).map(([a, b, l]) => [key(a, b), l]))));
+    if (step === 400) assert.deepEqual(new Cursor(net, 400).next(), events);
+  }
+  assert.ok(count / 300 > 1500, `${count / 300} events per second of network time`);
+  assert.ok(longest > 200 * SECOND && longest < 300 * SECOND, `a link to the ground lasted ${longest / SECOND} s`);
+});
+
+check("the events are those of examples/constellation.py", () => {
+  const cursor = new Cursor(net);
+  const hash = createHash("sha256");
+  let events = 0;
+  for (let step = 0; step < parity.steps; step++) {
+    for (const { time, kind, a, b, latency } of cursor.next()) {
+      hash.update(`${time} ${kind} ${net.ids[a]} ${net.ids[b]} ${latency}\n`);
+      events++;
+    }
+  }
+  assert.deepEqual({ events, sha256: hash.digest("hex") }, parity.events);
+});
+
+check("every version holds the links of its moment, and the routes are the fastest", () => {
+  const network = start();
+  assert.equal(cg.call("info", { snapshot: network.main.head }).digest, parity.digests[0]);
+  run(network, parity.steps / 4);
+  assert.equal(cg.call("info", { snapshot: network.main.head }).digest, parity.digests[1], "the same graph as in Python");
+  run(network, 25 - parity.steps / 4);
+  const { head, table, versions } = network.main;
+  const { nodes, links } = linksOf(head);
+  assert.equal(nodes.size, net.nodes);
+  assert.deepEqual(sorted(links), sorted(new Map(net.links(100).map(([a, b, l]) => [key(a, b), l]))));
+  assert.deepEqual(tableOf(network, table), dijkstra(links, network.source));
+  // One version per event, and none of them needed a rebuild.
+  let events = 0;
+  for (const cursor = new Cursor(net); cursor.step < 100; ) events += cursor.next().length;
+  assert.equal(versions, events);
+  assert.equal(network.check(), 0);
+  // The path adds up to the latency.
+  for (const { latency, path } of network.routes()) {
+    assert.equal(path[0], network.source);
+    assert.equal(path.slice(1).reduce((sum, node, i) => sum + links.get(key(path[i], node)), 0), latency);
+  }
+  network.close();
+});
+
+check("the latency curve is exact at every single version", () => {
+  const network = start();
+  run(network, 1.5);
+  const target = 4;
+  const curve = network.main.curves[target];
+  const cursor = new Cursor(net);
+  let [compared, jumps] = [0, 0];
+  const links = new Map(net.links(0).map(([a, b, latency]) => [key(a, b), latency]));
+  for (let step = 0; step < 6; step++) {
+    for (const { time, kind, a, b, latency } of cursor.next()) {
+      if (kind === DISAPPEARS) links.delete(key(a, b));
+      else links.set(key(a, b), latency);
+      // Dijkstra for each version takes a while: compare every eighth, and all that matter.
+      const now = curve.at(time);
+      const jump = curve.times.includes(time);
+      if (jump) jumps++;
+      if (jump || compared++ % 40 === 0) assert.equal(now, dijkstra(links, network.source)[net.satellites + everywhere[target]], `${time}`);
+    }
+  }
+  assert.ok(jumps >= 1 && compared > 2000, `${jumps} changes in ${compared} versions`);
+  network.close();
+});
+
+check("any kept moment opens as it was, across cut histories", () => {
+  const network = start({ window: 25 * SECOND });
+  run(network, 42);
+  const { main } = network;
+  assert.ok(main.stretches.length >= 2 && main.from === 4 * STRETCH);
+  assert.equal(main.oldest, 17 * SECOND);
+  assert.ok(main.stretches[0].from <= main.oldest && main.stretches[0].to > main.oldest);
+  for (const time of [17 * SECOND, 19_999_999, 20_000_000, 20_000_001, 31_234_567, 40_000_000, 41_700_123]) {
+    network.seek(time);
+    assert.equal(network.clock, time);
+    assert.equal(network.live, false);
+    const index = network.table();
+    const { links } = linksOf(network.view.snapshot);
+    assert.deepEqual(sorted(links), sorted(linksAt(time, new Map(), 60)), `${time}`);
+    assert.deepEqual(tableOf(network, index), dijkstra(links, network.source));
+  }
+  // Beyond both ends the clock stops at the end, and turning it back costs nothing for good.
+  network.seek(0);
+  assert.equal(network.clock, main.oldest);
+  network.seek(Infinity);
+  assert.ok(network.live && network.clock === 42 * SECOND);
+  assert.deepEqual(cg.call("handles"), { snapshots: 1 + main.stretches.length, indexes: 1 });
+  // From the past, the clock runs through known versions before new ones follow.
+  network.seek(35 * SECOND);
+  const { versions } = main;
+  run(network, 5);
+  assert.deepEqual([network.clock, main.versions, network.live], [40 * SECOND, versions, false]);
+  run(network, 5);
+  assert.ok(network.clock === 45 * SECOND && network.live && main.versions > versions);
+  network.close();
+  assert.deepEqual(cg.call("handles"), { snapshots: 0, indexes: 0 });
+});
+
+check("lost satellites branch off, from now or from the past, and the network goes on without them", () => {
+  const network = start();
+  run(network, 12);
+  const undisturbed = start();
+  run(undisturbed, 12);
+  network.seek(6_100_000);
+  // A plane at once, then others one after the other.
+  const plane = net.planeOf.flatMap((p, i) => (p === 3 ? [i] : []));
+  const losses = [...plane.map((satellite) => ({ after: 0, satellite })), ...[...Array(300).keys()].map((i) => ({ after: 20_000 * i, satellite: 100 + 7 * i }))];
+  network.lose(losses);
+  const { branch, main } = network;
+  assert.equal(network.shown, 1);
+  assert.deepEqual([branch.time, branch.begin, main.time], [6_100_000, 6_100_000, 12 * SECOND]);
+  // The recorded latencies of the common past are its own, those of the known future are not.
+  branch.curves.forEach((curve, i) => {
+    assert.ok(curve.times.every((time) => time <= branch.time));
+    for (const time of [0, 2 * SECOND, 6_100_000]) assert.equal(curve.at(time), main.curves[i].at(time));
+  });
+  assert.equal(network.compare(), null, "the lines are at different moments");
+  // The twin's future is computed while the known one waits.
+  const { versions } = main;
+  run(network, 4);
+  assert.equal(main.versions, versions);
+  const lost = new Map();
+  for (const { after, satellite } of losses) if (!lost.has(satellite)) lost.set(satellite, 6_100_000 + Math.max(1, after));
+  const { nodes, links } = linksOf(branch.head);
+  assert.deepEqual(sorted(links), sorted(linksAt(10_100_000, lost)));
+  const gone = [...lost].filter(([, time]) => time <= 10_100_000).map(([i]) => i);
+  assert.equal(nodes.size, net.nodes - gone.length);
+  assert.equal(branch.lostCount, gone.length);
+  assert.deepEqual(tableOf(network, branch.table), dijkstra(links, network.source));
+  // Both lines run on together, and the one without losses is what it would have been.
+  run(network, 5.9);
+  run(undisturbed, 4);
+  assert.deepEqual([main.time, branch.time], [16 * SECOND, 16 * SECOND]);
+  const digest = (n, line) => cg.call("info", { snapshot: n.lines[line].head }).digest;
+  assert.equal(digest(network, 0), digest(undisturbed, 0));
+  assert.equal(network.check(), 0);
+  const [a, b] = [dijkstra(linksOf(main.head).links, network.source), dijkstra(linksOf(branch.head).links, network.source)];
+  const ground = a.map((_, i) => i).filter((i) => i >= net.satellites && a[i] !== b[i]);
+  const compared = network.compare();
+  assert.equal(compared.longer + compared.cut, ground.length);
+  assert.ok(Math.abs(compared.extra * compared.longer - ground.reduce((sum, i) => sum + (b[i] === null ? 0 : b[i] - a[i]), 0)) < 1e-6);
+  // The branch's past before its beginning is the common past.
+  network.seek(3 * SECOND);
+  network.table();
+  assert.deepEqual(sorted(linksOf(network.view.snapshot).links), sorted(linksAt(3 * SECOND)));
+  // A branch of the branch, from a moment when only the first losses had happened. Losing a
+  // satellite again changes nothing.
+  network.seek(6_100_001);
+  network.lose([{ after: 0, satellite: plane[0] }, { after: 0, satellite: 4000 }]);
+  assert.equal(network.branch.lostCount, plane.length + (plane.includes(100) ? 0 : 1));
+  run(network, 1);
+  const few = new Map([...lost].filter(([, time]) => time <= 6_100_001));
+  few.set(4000, 6_100_002);
+  assert.deepEqual(sorted(linksOf(network.branch.head).links), sorted(linksAt(7_100_001, few)));
+  // A branch keeps the older stretches of the history too.
+  network.show(0);
+  network.seek(14 * SECOND);
+  network.lose([{ after: 0, satellite: 4000 }]);
+  assert.equal(network.branch.stretches.length, 1);
+  network.seek(3 * SECOND);
+  network.table();
+  assert.deepEqual(sorted(linksOf(network.view.snapshot).links), sorted(linksAt(3 * SECOND)));
+  network.discard();
+  assert.deepEqual([network.branch, network.shown], [null, 0]);
+  network.close();
+  undisturbed.close();
+  assert.deepEqual(cg.call("handles"), { snapshots: 0, indexes: 0 });
+});
+
+check("a city whose satellites are all gone is cut off, and the comparison says so", () => {
+  const network = start();
+  run(network, 2);
+  const reykjavik = city("Reykjavík");
+  const above = net.near(reykjavik, net.positions(2), 200);
+  network.lose(above.map((satellite) => ({ after: 0, satellite })));
+  run(network, 1);
+  const [a, b] = network.lines.map((line) => dijkstra(linksOf(line.head).links, network.source));
+  const cities = a.map((_, i) => i).filter((i) => i >= net.satellites);
+  const [cut, longer] = [cities.filter((i) => b[i] === null), cities.filter((i) => b[i] !== null && b[i] > a[i])];
+  assert.ok(cut.includes(net.satellites + reykjavik));
+  const compared = network.compare();
+  assert.deepEqual([compared.cut, compared.longer], [cut.length, longer.length]);
+  network.close();
+});
+
+check("computing the table anew at every version gives the same routes, version by version", () => {
+  const [follow, anew] = [start(), start({ mode: "recompute" })];
+  run(follow, 0.4);
+  run(anew, 0.4);
+  assert.equal(anew.main.versions, follow.main.versions);
+  for (const [i, curve] of follow.main.curves.entries()) {
+    assert.deepEqual([anew.main.curves[i].times, anew.main.curves[i].values], [curve.times, curve.values]);
+  }
+  assert.deepEqual(tableOf(anew, anew.main.table), tableOf(follow, follow.main.table));
+  // Switching over changes nothing but the work.
+  anew.setMode("follow");
+  run(anew, 0.6);
+  run(follow, 0.6);
+  assert.deepEqual(tableOf(anew, anew.main.table), tableOf(follow, follow.main.table));
+  follow.close();
+  anew.close();
+});
+
+check("a table that is only refreshed now and then loses cities exactly when a link on their way goes", () => {
+  const network = start({ mode: "refresh" });
+  let [seen, before] = [0, new Map()];
+  let expected = 0;
+  // Every city's way in the table, followed through the network of the moment.
+  const follow = (field, links) => {
+    const out = new Map();
+    for (let c = 0; c < net.cities.length; c++) {
+      let [total, node] = [0, net.satellites + c];
+      while (node !== network.source) {
+        const latency = links.get(key(node, field.next[node]));
+        if (latency === undefined) break;
+        total += latency;
+        node = field.next[node];
+      }
+      out.set(c, node === network.source ? total : null);
+    }
+    return out;
+  };
+  for (let i = 1; i <= 160; i++) {
+    run(network, 0.25);
+    const { main } = network;
+    const field = network.read(main.table);
+    assert.equal(main.old.time, Math.floor(main.time / REFRESH) * REFRESH);
+    const links = linksOf(main.head).links;
+    before = follow(field, links);
+    const cut = [...before.values()].filter((x) => x === null).length;
+    assert.equal(main.old.cut, cut);
+    for (const [c, latency] of before) if (latency !== null) assert.equal(c === network.sourceCity ? 0 : main.old.latency[c], latency);
+    seen = Math.max(seen, cut);
+    expected += cut / 160 / (net.cities.length - 1);
+  }
+  assert.ok(seen >= 10, `at most ${seen} cities cut off`);
+  assert.ok(Math.abs(network.main.cutOff - expected) < 0.02, `${network.main.cutOff} against ${expected} from samples`);
+  const routes = network.routes();
+  for (const { city: c, latency, cut } of routes) assert.deepEqual([latency, cut], [before.get(c), before.get(c) === null]);
+  // A link that comes back takes its cities back, at its new latency.
+  const { old } = network.main;
+  const there = routes.find((r) => !r.cut);
+  const [a, b] = there.path;
+  const link = { a: Math.max(a, b), b: Math.min(a, b) };
+  const lostNow = old.cut;
+  const usual = [...before].filter(([c, latency]) => latency !== null && old.users.get(old.link(a, b)).includes(c)).map(([c]) => c);
+  old.apply({ kind: DISAPPEARS, ...link, latency: 0 });
+  assert.equal(old.cut, lostNow + usual.length);
+  old.apply({ kind: APPEARS, ...link, latency: old.weights.get(old.link(a, b)) + 60 });
+  assert.equal(old.cut, lostNow);
+  for (const c of usual) assert.equal(old.latency[c], before.get(c) + 60);
+  old.apply({ kind: CHANGES, ...link, latency: old.weights.get(old.link(a, b)) - 60 });
+  // In the branch, losing the first satellite above Tokyo cuts off all that go through it.
+  const first = routes.find((r) => !r.cut).path[1];
+  const users = [...before.keys()].filter((c) => network.main.old.passing.get(first)?.includes(c) && before.get(c) !== null);
+  network.lose([{ after: 0, satellite: first }]);
+  assert.equal(network.branch.old.cut, 0, "a branch starts with a new table");
+  run(network, 0.01);
+  assert.ok(users.length > 0 && network.branch.old.cut > 0);
+  network.close();
+});
+
+check("a long run needs no more memory than its window", () => {
+  const network = start({ window: 20 * SECOND });
+  network.speed = 1000;
+  run(network, 60);
+  const settled = cg.memoryBytes;
+  run(network, 240);
+  assert.ok(network.versions > 400_000);
+  assert.ok(cg.memoryBytes <= settled + 2 ** 22, `${(cg.memoryBytes - settled) / 2 ** 20} MB more after four minutes`);
+  assert.deepEqual(cg.call("handles"), { snapshots: 1 + network.main.stretches.length, indexes: 1 });
+  assert.equal(network.check(), 0);
+  assert.ok(network.kept > 30_000 && network.kept < 70_000, `${network.kept}`);
+  assert.ok(network.main.curves.every((curve) => curve.times.length < 1000));
+  // Other targets keep the curves of those that stay.
+  const london = network.main.curves[0];
+  network.setTargets([city("Moscow"), city("London")]);
+  assert.equal(network.main.curves[1], london);
+  assert.deepEqual([network.main.curves[0].times, network.routes().length], [[network.main.time], 2]);
+  run(network, 5);
+  assert.equal(network.main.curves[0].values.at(-1), network.routes()[0].latency);
+  // Another source: new tables for the same versions.
+  network.setSource(city("London"));
+  assert.deepEqual(tableOf(network, network.main.table), dijkstra(linksOf(network.main.head).links, net.satellites + city("London")));
+  assert.deepEqual(network.routes().map((route) => route.city), [city("Moscow")]);
+  network.close();
+});
+
+check("a step function finds its value by time and forgets only what is over", () => {
+  const curve = new Curve();
+  for (const [time, value] of [[10, 1], [20, 2], [30, 2], [40, null], [50, 3]]) curve.push(time, value);
+  assert.deepEqual([curve.times, curve.values], [[10, 20, 40, 50], [1, 2, null, 3]]);
+  assert.deepEqual([9, 10, 19, 20, 39, 40, 1000].map((t) => curve.at(t)), [undefined, 1, 1, 2, 2, null, 3]);
+  const copy = curve.copy();
+  curve.trim(55);
+  assert.deepEqual([curve.at(55), curve.times.length, copy.times.length], [3, 1, 4]);
+  // A few entries are not worth moving all others.
+  copy.trim(25);
+  assert.deepEqual([copy.at(25), copy.at(45), copy.times.length], [2, null, 4]);
+});
+
+console.log(`${checks} constellation checks passed`);

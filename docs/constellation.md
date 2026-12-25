@@ -1,0 +1,209 @@
+# Constellation: a network that never holds still
+
+[![The page: a globe with satellites and the fastest routes from Tokyo, a counter at 52,100 versions per second, and a timeline of the last five minutes](../site/demo/constellation/preview.jpg)](https://yoichiozaki.github.io/chronograph/demo/constellation/)
+
+[Constellation](https://yoichiozaki.github.io/chronograph/demo/constellation/) runs a satellite
+network live in the browser: 4,408 satellites over 120 cities, 11,234 links at the start. A
+satellite rises or sets over a city, or the latency of a link crosses to its next value, about
+1,700 times per second of the network's time. **Every one of these events is a commit**, and the
+fastest routes from the chosen city to every other node are exact in every version. The page runs
+the network at 30 times real time by default, some 50,000 versions per second.
+
+Nothing is precomputed and nothing is sent anywhere. The page loads the
+[WebAssembly build](wasm.md) of the engine and does all of this in one worker:
+
+- **Follow**: a shortest-path index moves to every version, in a few microseconds. Computing the
+  routes of one version from scratch takes fifty to a hundred times as long; a switch makes the
+  engine do that instead, and the network slows down in front of you.
+- **Look back**: the last five minutes stay open, about half a million versions. Dragging the
+  timeline opens any of them in a few milliseconds, routes included, and the network can be played
+  from there again.
+- **What if**: a solar storm takes out one satellite after the other, or you take out the ones you
+  click. That happens on a branch, from now or from any moment you went back to. The network as it
+  is goes on beside it, on the same orbital events.
+- **Check**: once a second, every route table is compared with one computed from scratch.
+
+[`examples/constellation.py`](../examples/constellation.py) is the same network in Python. The two
+programs share no code, and their event streams are identical, byte by byte
+([tests](#tests)).
+
+## Why every change matters
+
+Simulators of such networks compute routes at fixed intervals:
+[Hypatia](https://bdebopam.github.io/papers/imc2020-hypatia.pdf), for example, every 100 ms by
+default. Its authors note that in between "the paths being used may deviate from the shortest" and
+that steps of one second miss a substantial number of path changes between some cities. In the
+real network, a scheduler reassigns satellites to user terminals
+[every 15 seconds](https://arxiv.org/abs/2307.00402).
+
+What does a route table lose if it is computed at intervals and used until the next one? The page's
+third mode shows it, and the Python example measures it. Over one minute of network time, from
+Tokyo to the other 119 cities, sampled four times per second:
+
+| Table refreshed every | Cities cut off, on average | Cities on a longer way than necessary |
+|---|---|---|
+| change | 0 | 0 |
+| 1 s | 0.8% | 0.9% |
+| 5 s | 3.8% | 4.8% |
+| 15 s | 13.3% | 11.3% |
+| 60 s | 44.1% | 11.9% |
+
+A city is cut off when a link on its route has disappeared since the table was computed.
+
+This is what staleness costs when the changes are not known in advance. The orbits are: an operator
+can compute tomorrow's tables today and switch to them in time. Failures, weather and load are not,
+and they are the reason to follow a graph change by change.
+
+## How many satellites can fail
+
+The storm takes out satellites in random order until 90% are gone. The latency of a route rises
+in steps, slowly at first, and then the network falls apart. The Python example goes back to second
+30 and branches once per share:
+
+| Satellites gone | Cities cut off from Tokyo | The others are further away, on average, by |
+|---|---|---|
+| 10% | 0 | 0.5 ms |
+| 30% | 0 | 1.3 ms |
+| 50% | 0 | 8.5 ms |
+| 70% | 2 | 21.8 ms |
+| 90% | 118 | |
+
+That is a [percolation threshold](https://en.wikipedia.org/wiki/Percolation_threshold): a mesh
+with four neighbors per node keeps working for a long time and then breaks within a small range.
+
+## The model
+
+| Part | Real | Simplified |
+|---|---|---|
+| Orbits | The five shells of the first-generation constellation as [authorized by the FCC in April 2021](https://docs.fcc.gov/public/attachments/FCC-21-48A1.pdf): altitudes of 540 to 570 km, inclinations of 53 to 97.6 degrees, 4,408 satellites. | Circular orbits around a spherical Earth, all slots filled. The offset between neighboring planes is not public; it was chosen for even coverage. This is not the constellation as it flies today. |
+| Laser links | The Earth turns, distances and light are to scale. | Four per satellite: to both neighbors in its plane and to the same slot of both neighboring planes, a common assumption ("+grid"). The planes of the polar shells are too far apart for the latter. |
+| Links to the ground | A satellite must stand at least 25 degrees above the horizon. A link lasts less than five minutes. | Every city reaches all satellites above that angle, without limits on beams or capacity. |
+| Latency | The distance at the speed of light, one way, rounded to 20 µs (6 km). | No processing and no queues. Cities may relay. |
+| Glass fibre, for comparison | Light is 1.47 times slower in glass. | A straight line over the ground, which no cable follows. |
+| Cities | Coordinates from Natural Earth: the largest places at least 340 km apart, and ten islands. | |
+
+That routes through space can beat any cable over long distances was shown for this constellation
+by Handley, ["Delay is Not an Option: Low Latency Routing in
+Space"](https://doi.org/10.1145/3286062.3286075) (HotNets 2018).
+
+The network is a pure function of time. [`orbits.js`](../site/demo/constellation/orbits.js) computes
+all positions every 250 ms of network time and the moment at which each link changes in between.
+An event is one of three edits: `add_edge`, `set_weight` or `remove_edge`, with its time in
+microseconds as the commit's timestamp. A lost satellite is a `remove_node`.
+
+## How it runs
+
+One worker holds the engine; the page only draws. For each batch of events, the worker makes one
+request ([`advance`](wasm.md#operations)), which commits every event in turn, moves the route table
+through all the new versions and reports each change of the latencies that the timeline shows:
+
+```js
+const reply = cg.call("advance", {
+  parent: head,
+  commits: events.map((e) => ({ edits: [edit(e)], timestamp: e.time })),   // one version each
+  indexes: [routes],
+  watch: ["London", "New York"],
+  digest: false,
+});
+reply.versions;             // how many versions were made
+reply.indexes[0].watched;   // [[commit, "London", latency], ...]: the curve, exact at every version
+```
+
+In Python the same is a loop. This is the core of the example on a ring of eight satellites:
+
+```python
+import chronograph as cg
+
+ring = [f"s{i}" for i in range(8)]
+sky = cg.Graph(directed=False)
+sky.add_nodes([*ring, "Tokyo", "London"])
+sky.add_edges([(a, b, 6_600) for a, b in zip(ring, ring[1:] + ring[:1])])
+sky.add_edges([("Tokyo", "s0", 2_400), ("London", "s3", 2_000), ("London", "s4", 3_100)])
+now = sky.commit("start", timestamp=0)
+routes = cg.sssp(now, "Tokyo", policy="dynamic")
+
+events = [(180_000, "s0", 2_420), (410_000, "s0", None), (410_000, "s1", 3_400), (730_000, "s1", 3_380)]
+curve = [(0, routes.distance_to("London"))]
+for time, satellite, latency in events:
+    if latency is None:
+        sky.remove_edge("Tokyo", satellite)                   # it sets
+    elif now.has_edge("Tokyo", satellite):
+        sky.set_weight("Tokyo", satellite, latency)           # it comes closer or goes away
+    else:
+        sky.add_edge("Tokyo", satellite, latency)             # it rises
+    now = sky.commit(timestamp=time)
+    routes = routes.at(now)                                   # exact in every version
+    curve.append((time, routes.distance_to("London")))
+assert curve[1:] == [(180_000, 24_220), (410_000, None), (410_000, 18_600), (730_000, 18_580)]
+
+before = now.as_of(409_999)                                   # any earlier moment
+assert before is not None and before.has_edge("Tokyo", "s0")
+storm = before.branch()                                       # and what if, from there
+storm.remove_node("s2")
+assert cg.sssp(storm.commit(), "Tokyo").distance_to("London") == 2_420 + 4 * 6_600 + 3_100
+```
+
+- **Bounded memory.** A snapshot keeps the changes of all commits before it. Every ten seconds of
+  network time the worker starts a new history from the same content
+  ([`without_history`](semantics.md#endless-histories-without_history)) and keeps the last
+  version of each of the last thirty stretches. From those, every version in between can be opened;
+  older ones are freed. Memory stops growing after five minutes of network time.
+- **Rewinding** is [`as_of`](semantics.md#timestamps-and-time-travel) on the stretch that contains
+  the moment, and a new index for the version it returns.
+- **Branches.** A what-if forks the version on display. Both lines then take the same events, except
+  those of lost satellites, and `paths_changes` compares their tables.
+- **When the machine cannot keep up**, the clock slows down; no event is ever skipped.
+- **Without a graphics card** the processor draws the globe, on the cores that the engine needs. The
+  page then draws fewer pixels and spends 30% of the time on it at most. Browsers do not always say
+  that there is no graphics card, so pictures that take too long count as well.
+
+## Measurements
+
+Windows 11, Intel Core i7-12700K, one thread, 2026-12-25. This processor has performance cores and
+efficiency cores, and which of the two a background program gets decides about a factor of two. The
+figures are for performance cores.
+
+| | per version, exact routes included | versions per second | routes of one version from scratch |
+|---|---|---|---|
+| Rust, one commit and one `at` per event | 3.1 µs (1.2 edit, 0.3 commit, 1.6 index) | 259,000 | 346 µs |
+| Python, [`examples/constellation.py --seconds 60`](../examples/constellation.py) | 5.3 µs | 189,000 | 386 µs |
+| WebAssembly in Node.js, [`scripts/bench_constellation.mjs`](../scripts/bench_constellation.mjs) | 5.0 µs | 181,000 | 526 µs |
+| The page in Chrome 159, as fast as it goes (three runs) | 5.9 to 7.2 µs | 117,000 to 130,000 | 0.5 ms |
+| The page in Chrome 159 at 30 times real time (three runs) | 8.7 to 9.8 µs | 48,000 to 50,000 | 0.5 to 0.6 ms |
+
+- The rates of the Rust and Python rows are for commits and index alone, over the 102,568 events of the
+  first minute. That of the Node.js row also pays for the orbits, and that of the page for the table
+  sent to the globe ten times per second and for the checks. The page shows its own figures while
+  it runs.
+- On four efficiency cores and without a graphics card, the page still keeps up with 30 times real
+  time: 48,000 to 49,500 versions per second in three runs.
+- An event changes the table's entries of 4 nodes on average (of 4,528), and none of the 102,568
+  events needed a rebuild.
+- Two tables that follow the same events take 6.9 µs per version, eight take 18.
+- A version costs about 220 bytes. Five minutes of history, 515,000 versions, make 121 MB in all.
+- Opening a version of the past takes 2.3 ms (median of 60 moments; the slowest took 8), and
+  2.9 ms with its routes.
+
+More figures and the method: [performance](performance.md#a-version-per-event-05).
+
+## Tests
+
+- [`tests/site/constellation.mjs`](../tests/site/constellation.mjs) (CI and Pages) drives the network
+  on the WebAssembly engine without a browser. It compares the visible satellites with the definition
+  of 25 degrees, the events with the closed form of the network, every link of many versions (new,
+  old, on branches and on branches of branches) with a replay of the events, the routes with a
+  separate Dijkstra, the recorded latencies with that Dijkstra version by version, the cities cut
+  off by an old table with a walk through the current links, and the memory after 400,000 versions
+  with its bound.
+- [`tests/python/test_constellation.py`](../tests/python/test_constellation.py) does the same for the
+  Python example. Both check
+  [`constellation_parity.json`](../tests/site/constellation_parity.json): the SHA-256 of the first
+  3,407 events, and the content digests of the graphs before and after them.
+- [`tests/site/constellation_browser.mjs`](../tests/site/constellation_browser.mjs) (before every
+  deployment) runs the page in a headless browser: that it starts by itself and commits thousands of
+  versions per second, the three modes, rewinding, the storm, the keyboard, a small screen,
+  reduced motion, a machine without a graphics card, a browser without WebGL, and that it asks no
+  other server for anything.
+
+Coastlines and cities come from [Natural Earth](https://www.naturalearthdata.com) (public domain)
+through [`scripts/earth_data.py`](../scripts/earth_data.py), which pins the source files by digest.

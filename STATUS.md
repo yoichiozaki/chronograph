@@ -2,6 +2,50 @@
 Evidence-backed status. Superseded results are marked *stale*. Raw logs live under ignored `build/evidence/`
 and benchmark data under ignored `build/bench/`.
 
+## Constellation: a version per event (2026-12-25)
+
+The owner wanted to see a graph that changes far more violently and often, because that is what the library is for.
+The demos so far commit once per simulated day or once per click.
+[#271](https://github.com/yoichiozaki/chronograph/issues/271) adds a satellite network that runs live in the
+visitor's browser: every event is a commit, and the fastest routes are exact in every version (decision 76).
+
+| Item | State | Evidence |
+|---|---|---|
+| `Snapshot::without_history` (Rust, Python, WebAssembly): the same content as a new root in O(1), indexes move across, `diff` still works | PASS | 10 Rust and 4 Python tests; 200,000 versions need no more memory than the first 20,000 |
+| WebAssembly `advance` (many commits, indexes through every version) and `paths_changes` | PASS | 6 Rust tests and 2 checks on the real module: one request does what the calls one by one do |
+| 221 instead of 270 bytes per version | PASS | [performance](docs/performance.md#a-version-per-event-05) |
+| 3 new mutation controls, 116 in all | PASS | `build/evidence/mutation-controls-20261225T122558Z`: all three caught |
+| The model in JavaScript (`orbits.js`) and in Python (`examples/constellation.py`), no shared code | PASS | the same first 3,407 events, byte for byte; a geometry test found laser links that led through the Earth, which are gone |
+| Versions, clock, rewinding and branches (`network.js`) | PASS | `node tests/site/constellation.mjs`: 13 tests against independent computations; 32 of 34 hand-written mutants caught, the other 2 change nothing |
+| The page | PASS | `node tests/site/constellation_browser.mjs build/site`: 26 checks; 10 of 10 runs with a graphics card, 6 of 6 without one on four and two slow cores; 5 of 5 mutants of the drawing caught |
+
+Measured on performance cores (i7-12700K, Windows 11), one thread, exact routes included:
+
+| | per version | versions per second | routes from scratch |
+|---|---|---|---|
+| Rust | 3.1 µs | 259,000 | 346 µs |
+| Python | 5.3 µs | 189,000 | 386 µs |
+| WebAssembly in Node.js, orbits included | 5.0 µs | 181,000 | 526 µs |
+| The page in Chrome, as fast as it goes | 5.9 to 7.2 µs | 117,000 to 130,000 | 0.5 ms |
+| The page in Chrome at 30 times real time | 8.7 to 9.8 µs | 48,000 to 50,000 | 0.5 to 0.6 ms |
+
+Found on the way:
+- Without a graphics card the processor drew the globe and took the cores away from the engine: 6,000 versions per
+  second on four slow cores with Windows' software renderer. The page now draws less there and makes 46,000.
+  Running the page check as the CI machine would, without a graphics card and on slow cores, showed this.
+- `a_full_server_answers_busy_and_clients_retry` (`tests/remote.rs`) failed in about half of the runs on this machine:
+  its raw probe raced with the server closing the connection. The probe retries now; 12 of 12 runs passed.
+
+Local verification:
+- `python scripts/verify.py --profile quick`: PASS 18/18 (`build/evidence/quick-20261225T141238Z`), 881 Rust tests passed, 5 ignored.
+- `--profile dist --pythons 3.13`: PASS 24/24 (`build/evidence/dist-20261225T130907Z`), 524 Python tests ran, 1 skipped.
+  Only the README, documentation, `scripts/build_site.py` and `tests/site` changed after it.
+- The CI documentation gate (`RUSTDOCFLAGS=-D warnings cargo doc ...`): pass.
+- `node tests/wasm/smoke.mjs`: 28 + 8 + 20 checks. On the built site: Resilience Lab 17 tests and 52 checks,
+  Ontology Studio 38 checks.
+
+Next commands: `node scripts/bench_constellation.mjs` and `python examples/constellation.py --seconds 60` for the
+measurements; the page checks as in docs/verification.md.
 ## CI: macOS runners (2026-12-23)
 
 The CI run of `bb6886c` (51229565867) was red: four of its five macOS jobs were never taken by a runner. No test had

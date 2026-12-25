@@ -1202,3 +1202,47 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       platform); `continue-on-error` (hides real failures); Intel runners (not the architecture of
       the wheels); running the legs one after the other as separate jobs (each would need its own
       runner).
+76. **A live stream, and histories that can end (0.5, #271).** The demos showed graphs that change once
+    a day or when somebody clicks. What the design is for is the opposite: a graph that changes all
+    the time, an exact answer in every version, all of the past still there, and branches next to the
+    live line. Constellation shows that on a network that never holds still, at the speed of the
+    visitor's machine.
+    - **Why satellites.** The changes are not invented: orbits and the speed of light decide when a
+      link comes, goes or gets longer, about 1,700 times per second. And the network has a closed
+      form, so that a test can compute the graph of any moment without the library. Road traffic,
+      payments or robots would have needed a generator of random changes, whose output proves
+      nothing, or data that cannot be shipped.
+    - **What a change is.** Latencies change continuously; a version per change needs a unit. They are
+      rounded to 20 µs, which makes the graph a pure function of time: the same moment gives the
+      same graph from wherever one starts, which branches from the past and the tests rely on. A
+      threshold relative to the last value would make fewer versions, but its graph would depend on
+      the way that led there.
+    - **`without_history`.** Snapshots keep the changes of all their ancestors, 10 MB per second at
+      this rate. A new root in the same lineage, which remembers only the number of the version it
+      continues, bounds that in constant time. Indexes of exactly that version move across, because
+      nothing lies in between; for others the changes are missing, and they are refused rather than
+      rebuilt in silence. Versions on both sides have no common ancestor, so merges refuse them too.
+      Rejected: serializing and loading (reads the whole graph, a new lineage, every index built
+      anew); a limit on the length of histories (a snapshot would lose its past behind its owner's
+      back); dropping old changes in place (snapshots are immutable, also in what they can answer).
+    - **`advance`.** Three JSON calls per change take four times as long as the same work in one
+      request. That request means exactly what the calls one by one would mean, which its test
+      compares, and it reports what a caller would have read in between. Rejected: a binary protocol (a second
+      format to specify, for the one microsecond of four that JSON costs) and threads (shared memory
+      needs response headers that the hosting does not send).
+    - **Three ways to keep a table.** The page does not only claim to be fast. It lets the visitor
+      compute every table from scratch, and the network slows down; or refresh it every 15 seconds,
+      and cities are cut off. The documentation says what the second comparison leaves out: orbits
+      can be computed in advance, failures cannot.
+    - **Structure.** `orbits.js` is the model and `network.js` the versions, branches and clock; both
+      run in Node.js, where the tests compare them with independent computations. The worker owns the
+      engine, so that the page stays responsive. The globe is WebGL 2 without a library: the GPU
+      places the satellites from their orbital elements, and a route table is one small texture.
+    - **No graphics card.** Then the processor draws, and it took the cores away from the engine: on
+      four slow cores with Windows' software renderer, the network made 6,000 versions per second.
+      The page now draws fewer pixels in at most 30% of the time, and the network makes 46,000.
+    - **Memory per version.** The identifier of a commit, computed only for repositories, and the lists of
+      attribute changes moved behind pointers, and the two times became one: 221 bytes instead of 270.
+    - Rejected: a recording of a run (nothing to rewind to that was not recorded, no what-if, and no
+      measurement of the visitor's machine); precomputed tables (the point is that they are not);
+      merging the branch back (a failure is nothing to merge).

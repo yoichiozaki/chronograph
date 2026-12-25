@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Constellation: a network that changes thousands of times a second, on Chronograph</title>
+  <meta name="description" content="4,408 satellites fly over 120 cities, live in your browser. Every link that appears, disappears or changes its latency is a version of the network, tens of thousands per second, each with exact routes. Rewind to any of them, or let a solar storm branch off.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Constellation: a network that changes thousands of times a second">
+  <meta property="og:description" content="4,408 satellites over 120 cities, live in your browser: some 50,000 versions of the network per second, each with exact routes. Rewind to any of them, or let a solar storm branch off.">
+  <meta property="og:url" content="https://yoichiozaki.github.io/chronograph/demo/constellation/">
+  <meta property="og:image" content="https://yoichiozaki.github.io/chronograph/demo/constellation/preview.jpg">
+  <meta property="og:image:alt" content="A globe with satellites and the fastest routes from Tokyo, beside a counter of versions per second and a timeline.">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="color-scheme" content="dark">
+  <link rel="stylesheet" href="../../assets/style.css">
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="../../index.html">Chronograph</a>
+  <nav><a href="../../index.html">Overview</a><a href="../../playground/index.html">Playground</a><a href="../index.html">Demo</a><a href="index.html" aria-current="page">Constellation</a><a href="../resilience/index.html">Resilience Lab</a><a href="../ontology/index.html">Ontology Studio</a><a href="../../docs/constellation.html">How it works</a><a href="https://github.com/yoichiozaki/chronograph">GitHub</a></nav>
+</header>
+<main class="sky" id="app" data-state="loading">
+  <section class="stage" id="stage" aria-label="The satellite network">
+    <canvas id="globe" tabindex="0" role="img" aria-label="Globe with 4,408 satellites and the fastest routes between cities. Arrow keys turn it, plus and minus zoom."></canvas>
+    <div class="labels" id="labels" aria-hidden="true"></div>
+    <div class="title">
+      <h1>Constellation</h1>
+      <p>4,408 satellites fly over 120 cities, and nothing holds still. Every link that appears,
+        disappears or changes its latency makes a new version of the network, here in your browser,
+        and the fastest routes are exact in all of them.</p>
+    </div>
+    <p class="notice" id="notice" role="status">Loading the engine…</p>
+    <ul class="legend" aria-label="Legend">
+      <li><i class="ramp"></i>near to far from <span data-source>Tokyo</span></li>
+      <li><i class="wave"></i>packets, slowed down 50 times</li>
+      <li><i class="line appear"></i>link appears</li>
+      <li><i class="line vanish"></i>link disappears</li>
+    </ul>
+    <div class="card" id="card" hidden></div>
+  </section>
+
+  <section class="what-if" aria-label="What if">
+    <h2>What if satellites fail?</h2>
+    <p id="branch-note">They fail on a branch. The network as it is goes on beside it.</p>
+    <div class="row">
+      <button type="button" id="storm">Start a solar storm</button>
+      <button type="button" id="first-hop">Cut the first hop to <span data-target>London</span></button>
+    </div>
+    <div class="row" id="branch-row" hidden>
+      <div class="switch" role="group" aria-label="Line on display">
+        <button type="button" data-line="0" aria-pressed="false">as it is</button>
+        <button type="button" data-line="1" aria-pressed="true">with the failures</button>
+      </div>
+      <button type="button" id="discard">Drop the branch</button>
+    </div>
+  </section>
+
+  <section class="panel" aria-label="Measurements and controls">
+    <div class="counter">
+      <p class="big"><span id="rate">0</span></p>
+      <p class="unit" id="rate-unit">versions per second, each with exact routes</p>
+      <dl class="facts">
+        <div><dt>per version</dt><dd id="per-version">–</dd></div>
+        <div><dt>from scratch</dt><dd id="from-scratch">–</dd></div>
+        <div><dt>so far</dt><dd id="versions">0</dd></div>
+        <div><dt>open to rewind</dt><dd id="kept">0</dd></div>
+        <div><dt>history kept</dt><dd id="window">5 min</dd></div>
+        <div><dt>memory</dt><dd id="memory">–</dd></div>
+      </dl>
+      <p class="checked" id="checked"></p>
+    </div>
+
+    <div class="routes">
+      <h2><label for="source">Fastest routes from</label> <select id="source"></select></h2>
+      <table>
+        <thead><tr><th scope="col">to</th><th scope="col" class="num">one way</th><th scope="col" class="num">glass fibre</th><th scope="col" class="num">hops</th></tr></thead>
+        <tbody id="routes"></tbody>
+      </table>
+    </div>
+
+    <fieldset class="mode">
+      <legend>The route table</legend>
+      <div class="choices">
+        <label><input type="radio" name="mode" value="follow" checked><span>follows every change</span></label>
+        <label><input type="radio" name="mode" value="recompute"><span>is computed anew at every change</span></label>
+        <label><input type="radio" name="mode" value="refresh"><span>is refreshed every 15 seconds</span></label>
+      </div>
+      <p id="mode-note" aria-live="off"></p>
+    </fieldset>
+  </section>
+
+  <section class="transport" aria-label="Time">
+    <button type="button" class="play" id="play" aria-label="Play" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg></button>
+    <div class="time">
+      <p class="clock"><span id="clock">0:00.0</span><button type="button" id="live" disabled>live</button></p>
+      <label class="speed">speed <select id="speed">
+        <option value="1">1×</option><option value="10">10×</option><option value="30" selected>30×</option><option value="1000">as fast as it goes</option>
+      </select></label>
+      <p id="pace"></p>
+    </div>
+    <div class="strip-wrap">
+      <p class="strip-title"><span id="strip-title"></span><small>bars: links that come or go, per second</small></p>
+      <canvas id="strip" tabindex="0" role="slider" aria-label="Moment on display" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0"></canvas>
+    </div>
+  </section>
+  <p class="sr" id="say" role="status"></p>
+</main>
+<footer class="foot">
+  <p>The orbits are those of the first-generation Starlink shells as authorized in 2021; the lasers, the
+    ground links and the routing are a model, not the operator's. See <a href="../../docs/constellation.html">how
+    it works</a> for what is real, what is simplified and how fast it runs. Everything is computed in this
+    page; nothing is sent anywhere. Coastlines and cities: Made with Natural Earth. License: MIT OR
+    Apache-2.0 (<a href="../../playground/LICENSE-MIT">LICENSE-MIT</a>,
+    <a href="../../playground/LICENSE-APACHE">LICENSE-APACHE</a>); the engine links the Rust standard
+    library: <a href="../../playground/THIRD-PARTY-NOTICES.txt">third-party notices</a>.</p>
+</footer>
+<noscript><p class="foot">This page needs JavaScript.</p></noscript>
+<script type="module" src="app.js"></script>
+</body>
+</html>

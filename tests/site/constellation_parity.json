@@ -1,0 +1,11 @@
+{
+  "steps": 8,
+  "events": {
+    "events": 3407,
+    "sha256": "a86cef83df1fcc93ffd8cfe9c60ceec7070ca65636a12b89991e9c7ec62df761"
+  },
+  "digests": [
+    "52f49b0d8626b5b5874af77b0fd80c3e9334d071767c85cceea0d34ff865cb14",
+    "2fcbcae1b1bf25574725a53707c6ed061ccdb535f37b08e45151f4ada75e1b2d"
+  ]
+}

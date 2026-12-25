@@ -17,6 +17,7 @@ a { color: var(--accent); }
 main { max-width: 1240px; margin: 0 auto; padding: 1.5rem; }
 main.doc { max-width: 920px; }
 .doc h1, .doc h2, .doc h3 { line-height: 1.25; }
+.doc img { max-width: 100%; height: auto; border: 1px solid var(--line); border-radius: 10px; }
 .doc h2 { margin-top: 2.2rem; padding-bottom: .3rem; border-bottom: 1px solid var(--line); }
 pre { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: .9rem 1rem; overflow: auto; font-size: .86rem; }
 code { font-family: var(--mono); font-size: .92em; }

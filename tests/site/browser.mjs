@@ -1,4 +1,4 @@
-// Shared harness of the browser checks (ontology_studio_browser.mjs, resilience_lab_browser.mjs),
+// Shared harness of the browser checks (the *_browser.mjs files next to it),
 // with no dependencies: a local HTTP server for the built site and a Chromium-family browser
 // (Chrome, Edge or Chromium) started headless and driven through the Chrome DevTools Protocol over
 // Node's WebSocket client.
@@ -46,6 +46,8 @@ function browserPath() {
 
 function serve(root) {
   const requests = [];
+  // Requests of workers do not show up in the page's own network events.
+  const missing = [];
   const server = createServer((req, res) => {
     const url = new URL(req.url, "http://localhost");
     let path = normalize(join(root, decodeURIComponent(url.pathname)));
@@ -56,13 +58,15 @@ function serve(root) {
     }
     if (existsSync(path) && statSync(path).isDirectory()) path = join(path, "index.html");
     if (!existsSync(path)) {
-      res.writeHead(url.pathname === "/favicon.ico" ? 204 : 404).end();
+      const icon = url.pathname === "/favicon.ico";
+      if (!icon) missing.push(url.pathname);
+      res.writeHead(icon ? 204 : 404).end();
       return;
     }
     res.writeHead(200, { "content-type": TYPES[extname(path)] ?? "application/octet-stream", "cache-control": "no-store" });
     res.end(readFileSync(path));
   });
-  return new Promise((ok) => server.listen(0, "127.0.0.1", () => ok({ server, requests, port: server.address().port })));
+  return new Promise((ok) => server.listen(0, "127.0.0.1", () => ok({ server, requests, missing, port: server.address().port })));
 }
 
 class Cdp {
@@ -146,14 +150,17 @@ const AUDIT = `(() => {
 /**
  * Runs the checks of one page and exits with their result.
  *
- * @param {{name: string, site: string, needs: string[], size?: [number, number]}} page what is
- *   checked, the built site's directory, and the files it must contain
+ * @param {{name: string, site: string, needs: string[], size?: [number, number], flags?: string[]}} page
+ *   what is checked, the built site's directory, the files it must contain, the window size and
+ *   further command-line flags of the browser
  * @param {(t: object) => Promise<void>} body the checks: `t.open(path)`, `t.evaluate(js)`,
  *   `t.until(js, label)`, `t.key(name)`, `t.mouse(type, x, y)`, `t.touch(type, ...[x, y])`,
  *   `t.check(label, ok, detail)`, `t.audit(label)`,
- *   `t.emulate({size, scale, features})`, `t.shot(file)`, `t.sleep(ms)`, `t.requests`, `t.note(text)`
+ *   `t.emulate({size, scale, features})`, `t.before(js)` (runs before the scripts of every page
+ *   opened later, until the function it returns is called), `t.shot(file)`, `t.sleep(ms)`,
+ *   `t.requests`, `t.note(text)`
  */
-export async function browserChecks({ name, site: directory, needs, size = [1366, 900] }, body) {
+export async function browserChecks({ name, site: directory, needs, size = [1366, 900], flags = [] }, body) {
   const site = resolve(directory);
   const browser = browserPath();
   if (!browser) {
@@ -166,7 +173,7 @@ export async function browserChecks({ name, site: directory, needs, size = [1366
     console.error(`error: ${site} is not a built site (run scripts/build_site.py first)`);
     process.exit(1);
   }
-  const { server, requests, port } = await serve(site);
+  const { server, requests, missing, port } = await serve(site);
   const profile = mkdtempSync(join(tmpdir(), "chronograph site browser "));
   const proc = spawn(
     browser,
@@ -180,6 +187,8 @@ export async function browserChecks({ name, site: directory, needs, size = [1366
       "--disable-background-networking",
       "--disable-component-update",
       `--window-size=${size.join(",")}`,
+      ...flags,
+      ...(process.env.CHRONOGRAPH_BROWSER_FLAGS ?? "").split(" ").filter(Boolean),
       "about:blank",
     ],
     { stdio: "ignore" },
@@ -241,11 +250,15 @@ export async function browserChecks({ name, site: directory, needs, size = [1366
     };
     const shot = async (file) => writeFileSync(file, Buffer.from((await cdp.send("Page.captureScreenshot", { format: "png" })).data, "base64"));
     const open = (path) => cdp.send("Page.navigate", { url: `http://127.0.0.1:${port}/${path}` });
+    const before = async (source) => {
+      const { identifier } = await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source });
+      return () => cdp.send("Page.removeScriptToEvaluateOnNewDocument", { identifier });
+    };
     const mouse = (type, x, y, more = {}) => cdp.send("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1, ...more });
     const touch = (type, ...points) => cdp.send("Input.dispatchTouchEvent", { type, touchPoints: points.map(([x, y]) => ({ x, y })) });
-    await body({ open, evaluate, until, key, mouse, touch, check, audit, emulate, shot, sleep, requests, note: (text) => console.log(`# ${text}`) });
+    await body({ open, evaluate, until, key, mouse, touch, check, audit, emulate, before, shot, sleep, requests, note: (text) => console.log(`# ${text}`) });
     check("no request left the local server (works offline)", offsite.length === 0, offsite.join(", "));
-    check("no request failed", failed.length === 0, failed.join(", "));
+    check("no request failed", failed.length + missing.length === 0, [...failed, ...missing.map((path) => `404 ${path}`)].join(", "));
     check("no script error", errors.length === 0, errors.join(" | "));
   } catch (e) {
     problems.push(String(e?.stack ?? e));

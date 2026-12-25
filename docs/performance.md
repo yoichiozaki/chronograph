@@ -2931,6 +2931,42 @@ machine, so the times are indicative. The raw output is under the ignored
 - WebAssembly in Chrome took 1.0–1.8 times as long as in Node.js for the same steps (one thread
   in both).
 
+## A version per event (0.5)
+
+[Constellation](constellation.md) commits every event of a satellite network (4,528 nodes, about
+11,200 links, 1,700 events per second of network time) and moves a route table to every version.
+`node scripts/bench_constellation.mjs` runs its logic (`site/demo/constellation/network.js`) with the
+WebAssembly module (`--profile wasm`), 5 times with a fresh instance. Each repetition runs the
+network for 20 s of its time to warm up, then for 60 s flat out. The `advance` rows feed 20,000
+events to the engine alone, 1,000 per request. Outside the timed blocks every table is compared with
+one computed from scratch. Windows 11, Intel Core i7-12700K on its performance cores
+(`start /high /affinity FFFF`), Node.js 26.15.1, Rust 1.100.1, 2026-12-25. The raw output is under
+the ignored `build/bench-constellation/`.
+
+| Figure | Median of 5 | Range |
+|---|---:|---:|
+| first version and its route table | 27 ms | 25–55 ms |
+| the network flat out, orbits included | 180,670 versions/s | 170,691–183,099 |
+| the same, the engine's share | 4.98 µs per version | 4.79–5.78 |
+| `advance` without an index | 3.00 µs per version | 2.97–3.20 |
+| `advance` with 1 route table | 4.45 µs per version | 4.30–5.01 |
+| `advance` with 2 route tables | 6.92 µs per version | 6.38–8.30 |
+| `advance` with 4 route tables | 10.6 µs per version | 10.2–11.1 |
+| `advance` with 8 route tables | 18.2 µs per version | 16.8–19.6 |
+| 1 route table with requests of its own for `commit`, `index_at` and `release` | 17.8 µs per version | 16.4–18.4 |
+| the route table computed anew at every version | 526 µs per version | 515–585 |
+| memory with five minutes of history (515,308 versions) | 121 MB | 121–121 |
+| open a version of the past (`as_of`, median of 60) | 2.27 ms | 2.20–2.34 |
+| the slowest of the 60 | 8.00 ms | 4.60–10.3 |
+| open it and compute its routes (median of 60) | 2.86 ms | 2.79–2.99 |
+
+- A table that follows costs a hundredth of one that is computed anew.
+- One request for a list of commits takes a quarter of the time that three requests per commit take.
+- In Python, `examples/constellation.py --seconds 60` took 5.3 µs per version, and the same loop in
+  Rust 3.1 µs, of which the edit takes 1.2, the commit 0.3 and the index 1.6 (346 µs from scratch).
+- A commit that changes one weight keeps 221 bytes in Rust when only the newest snapshot is held;
+  before this work it was 270.
+
 ## Revert of merged commits (0.5)
 
 `revert` of the commits that a merge brought in ([corrections](semantics.md#corrections-rebase-amend-and-revert);
@@ -3031,6 +3067,9 @@ target/release/chronograph-bench sparql --entities 200000 --rep 5 --out build/sp
 # Ontology Studio: the page's pipeline and steps with the WebAssembly module (--profile wasm), then in a browser:
 node scripts/bench_ontology_studio.mjs --repetitions 7
 node tests/site/ontology_studio_browser.mjs build/site     # prints the page's own timings
+# A version per event: Constellation's network on the WebAssembly module, and the same network in Python:
+node scripts/bench_constellation.mjs --repetitions 5
+python examples/constellation.py --seconds 60
 # revert on long histories and merge records (the base: the same benchmark source built in a copy of b34d171):
 target/release/chronograph-bench revert --commits 100000 --merges 1000 --rep 7 --out build/revert-bench.json
 ```

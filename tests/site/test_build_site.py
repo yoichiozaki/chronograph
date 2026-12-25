@@ -161,6 +161,38 @@ class SiteBuild(unittest.TestCase):
             self.assertNotRegex(text, r'(import|fetch)\s*\(?\s*["\']https?:')
         self.assertEqual(imported, {"app.js", "player.js", "timeline.js"})
 
+    def test_constellation_ships_with_everything_it_loads(self) -> None:
+        engine = self.tmp / "chronograph_wasm.wasm"
+        engine.write_bytes(ENGINE)
+        code, err = self.build(engine)
+        self.assertEqual(code, 0, err)
+        demo = self.out / "demo" / "constellation"
+        page = (demo / "index.html").read_text(encoding="utf-8")
+        self.assertNotRegex(page, r'<(script|link)[^>]+(src|href)="(https?:)?//')
+        for ref in set(re.findall(r'(?:href|src)="([^"#?]+)"', page)):
+            if not ref.startswith("https://github.com/"):
+                self.assertTrue((demo / ref).resolve().is_file(), ref)
+        # The modules reachable from the page and from its worker, and the files they fetch.
+        found = {"app.js"}
+        queue = ["app.js"]
+        while queue:
+            text = (demo / queue.pop()).read_text(encoding="utf-8")
+            self.assertNotRegex(text, r'(import|fetch)\s*\(?\s*["\']https?:')
+            modules = set(re.findall(r'from "\./([^"]+)"', text)) | set(re.findall(r'new URL\("(\w+\.js)"', text))
+            queue += sorted(modules - found)
+            found |= modules
+            for target in re.findall(r'from "(\.\./[^"]+)"|engine: "(\.\./[^"]+)"|fetch\("([^"]+)"\)', text):
+                self.assertTrue((demo / "".join(target)).resolve().is_file(), "".join(target))
+        self.assertEqual(found, {p.name for p in demo.glob("*.js")})
+        doc = (self.out / "docs" / "constellation.html").read_text(encoding="utf-8")
+        self.assertIn('href="../demo/constellation/index.html"', doc)
+        # The picture: in the README, on the documentation page, and on the cards of shared links.
+        self.assertIn('src="../demo/constellation/preview.jpg"', doc)
+        self.assertIn('src="demo/constellation/preview.jpg"', (self.out / "index.html").read_text(encoding="utf-8"))
+        card = re.search(r'property="og:image" content="https://yoichiozaki\.github\.io/chronograph/([^"]+)"', page)
+        assert card is not None
+        self.assertTrue((self.out / card.group(1)).is_file())
+
     def test_stale_ontology_studio_data_stops_the_build(self) -> None:
         engine = self.tmp / "chronograph_wasm.wasm"
         engine.write_bytes(ENGINE)

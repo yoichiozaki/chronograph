@@ -9,6 +9,14 @@ repositories, Cypher queries and updates, RDF 1.2 and SPARQL 1.1, ontology align
 programming, 300+ algorithms, a WebAssembly build with a browser playground and GPU kernels round
 it out. A Rust core with Python bindings; no service, credentials or network needed.
 
+[![Constellation in a browser: a globe with satellites and the fastest routes from Tokyo, a counter at 52,100 versions per second, and a timeline of the last five minutes](site/demo/constellation/preview.jpg)](https://yoichiozaki.github.io/chronograph/demo/constellation/)
+
+**A graph that never holds still, [live in your browser](https://yoichiozaki.github.io/chronograph/demo/constellation/):**
+4,408 satellites fly over 120 cities. Every link that appears, disappears or changes its latency is
+a version of the network, some 50,000 per second, and the fastest routes are exact in each of them.
+Go back to any of the last half million versions, or let a solar storm take out satellites on a
+branch ([how it works](docs/constellation.md)).
+
 > **Status: 0.5, unreleased.** Not published to PyPI or crates.io yet (install from a locally built
 > wheel); the registry names will be `chronograph-vg` (PyPI) and `chronograph-core` (crates.io).
 > Licensed under [MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE), at your option.
@@ -50,7 +58,7 @@ assert live.at(outage.commit("closure, again")).mode == "incremental"
 | | |
 |---|---|
 | Graphs | Directed or undirected graphs, isolated nodes, self-loops, exact integer weights `0..=2**64-1`, string IDs compared byte-wise (no normalization); [multigraphs](docs/semantics.md#multigraphs) with keyed parallel edges; typed [attributes](docs/semantics.md#attributes) (bool, 64-bit int, float, str, lists, maps) on nodes and edges, versioned like the rest. |
-| Versions | `Graph` is a mutable workspace; `commit()` returns an immutable `Snapshot`; `Snapshot.branch()` starts an independent workspace in O(1). History, ancestry and common-ancestor queries; optional commit [timestamps with time travel](docs/semantics.md#timestamps-and-time-travel) (`as_of`, `ancestor`, `parent` rebuild earlier versions exactly); [corrections](docs/semantics.md#corrections-rebase-amend-and-revert) with `rebase`, `amend` and `revert`. |
+| Versions | `Graph` is a mutable workspace; `commit()` returns an immutable `Snapshot`; `Snapshot.branch()` starts an independent workspace in O(1). History, ancestry and common-ancestor queries; optional commit [timestamps with time travel](docs/semantics.md#timestamps-and-time-travel) (`as_of`, `ancestor`, `parent` rebuild earlier versions exactly) and [new histories](docs/semantics.md#endless-histories-without_history) that bound the memory of an endless stream (`without_history`); [corrections](docs/semantics.md#corrections-rebase-amend-and-revert) with `rebase`, `amend` and `revert`. |
 | Diffs and merges | `diff(a, b)` between any two versions of a lineage (net added/removed nodes and edges, weight and attribute changes); three-way `merge(ours, theirs)` and `Graph.apply_diff` (cherry-pick, revert) with every conflict reported and nothing changed on failure; change-set algebra (`inverse`, checked composition `then`), `diff_by_content` across lineages, SHA-256 `content_digest`, per-node, per-edge and per-attribute histories. |
 | Repositories | [Durable repositories](docs/semantics.md#repositories) shared by processes and machines: content-addressed `commit_id`s equal in every process, verified immutable objects, compare-and-swap refs, `publish` (replays on a moved tip), serializable `update`, `transaction()`, and replication with `push`, `fetch`, `pull` and `clone_to`, also [over HTTP](docs/semantics.md#replication-over-http) (`Repository.serve`, `RemoteRepository`). |
 | Incremental indexes | Persistent shortest paths (`sssp`, from a source or, reversed, to a target), connectivity (undirected or weak), strongly connected components with exact reachability, triangle counts and clustering, core numbers (k-cores), maximum flow with the canonical minimum cut, minimum spanning forests, dominator trees and PageRank with a proven error bound, all moving to descendant versions with `at()` (PageRank and `local_index`, which keeps any node-local function current, to any version of the lineage); so do [Datalog](docs/datalog.md) programs, RDFS / OWL 2 RL [reasoners](docs/ontology.md), [SHACL validators](docs/shacl.md) and [standing queries](docs/standing-queries.md). The default *conservative* policy updates incrementally on insertions (and cost decreases) and rebuilds otherwise; the *dynamic* policy also repairs removals. Exact answers (distances, components, reachability, counts, core numbers, flow values, minimum cuts, spanning forests and dominator trees) always equal a fresh build, while a shortest-path witness may be another path of the same cost; PageRank stays within its error bound, and `local_index` values equal a fresh computation for functions that depend only on their radius. `stats` record the work and, for the shortest-path, connectivity, strong-component, triangle, core, flow, spanning-forest and dominator indexes, every rebuild reason. |
@@ -64,6 +72,7 @@ assert live.at(outage.commit("closure, again")).mode == "incremental"
 
 Paths and algorithms run inside one version; time-respecting paths read contact times from edge
 attributes of that version, and commit timestamps order the versions themselves.
+
 
 **See it at scale:** the [Resilience Lab](docs/resilience-lab.md) assesses a synthetic national
 supply network against 2,000 simulated disasters (one branch each, and a chain of branches for
@@ -83,7 +92,8 @@ Read next: [Python API](docs/python-api.md) · [algorithm library](docs/library.
 [query language](docs/query.md) · [standing queries](docs/standing-queries.md) ·
 [RDF](docs/rdf.md) · [SPARQL](docs/sparql.md) · [Datalog](docs/datalog.md) ·
 [ontologies](docs/ontology.md) · [SHACL](docs/shacl.md) ·
-[linear programs](docs/linear-programming.md) · [Ontology Studio](docs/ontology-studio.md) ·
+[linear programs](docs/linear-programming.md) · [Constellation](docs/constellation.md) ·
+[Resilience Lab](docs/resilience-lab.md) · [Ontology Studio](docs/ontology-studio.md) ·
 [WebAssembly](docs/wasm.md) · [GPU kernels](docs/gpu.md) ·
 [recipes](docs/recipes.md) · [semantics](docs/semantics.md) ·
 [algorithms and complexity](docs/algorithms.md) ·

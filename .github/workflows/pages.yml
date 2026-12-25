@@ -50,12 +50,15 @@ jobs:
           .site-venv/bin/python scripts/build_site.py --out build/site
       - name: Every event and year of the Resilience Lab's report replays to its figures
         run: node tests/site/resilience_lab.mjs build/site/demo/resilience/data.json
-      - name: Both demos in a headless browser (offline, playback, every view, keyboard, accessible names)
+      - name: Constellation's network on the engine, against independent computations
+        run: node tests/site/constellation.mjs
+      - name: The demos in a headless browser (offline, playback, every view, keyboard, accessible names)
         env:
           CHRONOGRAPH_REQUIRE_BROWSER: "1"
         run: |
           node tests/site/resilience_lab_browser.mjs build/site
           node tests/site/ontology_studio_browser.mjs build/site
+          node tests/site/constellation_browser.mjs build/site
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           path: build/site

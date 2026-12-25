@@ -185,12 +185,37 @@ Versioned knowledge graphs, live queries and exact optimization
   `at()`, and the goods as a minimum-cost flow that must leave the demand undelivered that the
   flow index reports. New command-line options `--replay-years` and `--replay-per-kind`; tests of
   the model, of the playback logic under Node.js and of the page in a headless browser.
-- **Verification in 0.5**: 61 new mutation controls (113 in all), each caught by a named test;
+- **Constellation: a network that changes thousands of times a second, live in the browser**
+  ([docs](docs/constellation.md); [decision 76](docs/decisions.md);
+  [#271](https://github.com/yoichiozaki/chronograph/issues/271)). 4,408 satellites fly over 120
+  cities, and every link that appears, disappears or changes its latency is a commit: some 50,000
+  versions per second at 30 times real time, each with exact routes that an incremental
+  shortest-path index carries along. The last five minutes stay open to rewind (about half a
+  million versions, each opened in milliseconds), and a solar storm or single failures happen on
+  a branch, from now or from the past. A switch computes every table from scratch instead, or
+  only every 15 seconds, and shows what that costs: speed in one case, cities that are cut off
+  in the other. Every table is compared with a fresh one once a second.
+  `examples/constellation.py` is the same network in Python, with an identical event stream.
+- **New histories for streams that never end**
+  ([semantics](docs/semantics.md#endless-histories-without_history);
+  [recipe](docs/recipes.md#follow-a-stream-that-never-ends)): `Snapshot.without_history()` (Rust,
+  Python, WebAssembly) returns the same content as the root of a history of its own, in constant
+  time. The commits before it are freed when nothing refers to them any more. Every index of the
+  version moves to the new one and on from there with `at`, and `diff` works across the cut.
+- **Streams of commits in WebAssembly** ([docs](docs/wasm.md#streams-of-commits)): `advance` commits
+  a list of changes in one request, a version each, moves indexes through all of them and reports
+  every change of the distances it is asked to watch; `paths_changes` lists the distances that
+  differ between two shortest-path indexes. A commit that a route table follows takes 4.5 µs this
+  way, against 17.8 µs with requests of their own
+  ([performance](docs/performance.md#a-version-per-event-05)).
+- **Verification in 0.5**: 64 new mutation controls (116 in all), each caught by a named test;
   the W3C RDF, RDFC-1.0, SHACL and SPARQL test suites and an openCypher TCK subset vendored with
   their notices; rdflib, owlrl, pyshacl and SciPy (HiGHS) as pinned test-only oracles.
 
 ### Changed
 
+- A version keeps less: the metadata of a commit that changes one weight takes 221 bytes instead of
+  270 (64-bit Rust, only the newest snapshot held).
 - The query engine is a planner and a pipeline of operators over a graph view (see the module
   documentation of `chronograph_core::query`). Read semantics are unchanged; the measured
   queries that read the graph took 0.50–1.04 times as long as before, and the fixed cost per
