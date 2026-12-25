@@ -3,8 +3,9 @@
 
 Each mutation re-introduces one realistic defect and must be caught by one specific named test
 (``crates/chronograph-core/tests/controls.rs``, the replication tests in
-``crates/chronograph-core/tests/remote.rs``, the core crate's unit tests (storage, arithmetic, RDF, ontologies), or the
-WebAssembly crate's unit tests). The
+``crates/chronograph-core/tests/remote.rs``, the new histories in
+``crates/chronograph-core/tests/without_history.rs``, the core crate's unit tests (storage,
+arithmetic, RDF, ontologies), or the WebAssembly crate's unit tests). The
 original checkout is never modified. The script also runs the quick property campaign against
 one mutant to show that the campaign detects it and writes a minimized failure report.
 
@@ -988,6 +989,32 @@ MUTATIONS = [
         "    Ok(g.commit(message))",
         "revert_undoes_a_merged_commit_against_its_own_parent",
     ),
+    Mutation(
+        "an index of any version moves to a history started from another one",
+        "crates/chronograph-core/src/version.rs",
+        "None => break cur.continues.is_some() && cur.continues == from.successor(),",
+        "None => break cur.continues.is_some(),",
+        "only_an_index_of_the_cut_version_moves_on",
+        target="without_history",
+    ),
+    Mutation(
+        "a new history keeps the old one alive (memory of an endless stream grows)",
+        GRAPH,
+        "            merged: None,\n            continues: old.meta.successor(),\n",
+        "            merged: Some(old.meta.clone()),\n            continues: old.meta.successor(),\n",
+        "tests::a_version_without_history_shares_the_graph_and_releases_the_past",
+        target="lib",
+    ),
+    Mutation(
+        "advance moves the indexes to the last version only",
+        "crates/chronograph-wasm/src/stream.rs",
+        "            for f in &mut followers {\n                f.follow(&version, i)?;\n            }\n",
+        "            for f in followers.iter_mut().filter(|_| i + 1 == commits.len()) {\n"
+        "                f.follow(&version, i)?;\n            }\n",
+        "stream::tests::advance_equals_one_request_per_commit_and_index",
+        package="chronograph-wasm",
+        target="lib",
+    ),
 ]
 
 CAMPAIGN_MUTANT = 1  # skipped decrease propagation
@@ -1037,6 +1064,13 @@ def run_mutants(runner: verify.Runner, env: dict[str, str], tmp: Path) -> int:
     base_remote = runner.run(
         "baseline: replication tests pass on the unmodified copy",
         ["cargo", "test", "--locked", "-p", "chronograph-core", "--test", "remote"],
+        cwd=tmp,
+        env=env,
+        parse=verify.cargo_test_counts,
+    )
+    base_history = runner.run(
+        "baseline: tests of new histories pass on the unmodified copy",
+        ["cargo", "test", "--locked", "-p", "chronograph-core", "--test", "without_history"],
         cwd=tmp,
         env=env,
         parse=verify.cargo_test_counts,
@@ -1105,6 +1139,7 @@ def run_mutants(runner: verify.Runner, env: dict[str, str], tmp: Path) -> int:
     runner.extra["baseline"] = base.status
     runner.extra["baseline_wasm"] = base_wasm.status
     runner.extra["baseline_remote"] = base_remote.status
+    runner.extra["baseline_history"] = base_history.status
     runner.extra["baseline_lib"] = base_lib.status
     return runner.finish()
 

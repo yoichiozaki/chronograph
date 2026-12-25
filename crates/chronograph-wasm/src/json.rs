@@ -147,6 +147,21 @@ pub(crate) fn parse(text: &str) -> Result<Json, String> {
     Ok(value)
 }
 
+/// A key that occurs more than once. Small objects, which a stream of commits holds by the
+/// thousands, are compared in pairs; larger ones are sorted.
+fn duplicate(entries: &[(String, Json)]) -> Option<&str> {
+    if entries.len() <= 8 {
+        return entries
+            .iter()
+            .enumerate()
+            .find(|(i, (key, _))| entries[..*i].iter().any(|(k, _)| k == key))
+            .map(|(_, (key, _))| key.as_str());
+    }
+    let mut keys: Vec<&str> = entries.iter().map(|(k, _)| k.as_str()).collect();
+    keys.sort_unstable();
+    keys.windows(2).find(|w| w[0] == w[1]).map(|w| w[0])
+}
+
 struct Parser<'a> {
     text: &'a str,
     s: &'a [u8],
@@ -257,15 +272,12 @@ impl Parser<'_> {
                 _ => return Err(self.err("expected ',' or '}'")),
             }
         }
-        let mut keys: Vec<&str> = entries.iter().map(|(k, _)| k.as_str()).collect();
-        keys.sort_unstable();
-        if let Some(pair) = keys.windows(2).find(|w| w[0] == w[1]) {
-            return Err(format!(
-                "invalid JSON at byte {start}: duplicate key {:?} in object",
-                pair[0]
-            ));
+        match duplicate(&entries) {
+            Some(key) => Err(format!(
+                "invalid JSON at byte {start}: duplicate key {key:?} in object"
+            )),
+            None => Ok(Json::Obj(entries)),
         }
-        Ok(Json::Obj(entries))
     }
 
     fn string(&mut self) -> Result<String, String> {
@@ -456,6 +468,24 @@ mod tests {
             "{\"a\":1,\"a\":2}",
         ] {
             assert!(parse(bad).is_err(), "{bad:?} must be rejected");
+        }
+    }
+
+    #[test]
+    fn duplicate_keys_are_found_in_objects_of_any_size() {
+        for n in [2, 8, 9, 40] {
+            let object = |last: usize| {
+                let keys: Vec<String> = (0..n - 1)
+                    .chain([last])
+                    .map(|i| format!("\"k{i}\":{i}"))
+                    .collect();
+                format!("{{{}}}", keys.join(","))
+            };
+            assert!(parse(&object(n)).is_ok());
+            for i in 0..n - 1 {
+                let e = parse(&object(i)).unwrap_err();
+                assert!(e.contains(&format!("duplicate key \"k{i}\"")), "{e}");
+            }
         }
     }
 

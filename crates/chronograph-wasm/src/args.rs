@@ -1,15 +1,46 @@
 //! Typed access to the fields of a request object. Every field must be read: a field the
 //! operation does not know (usually a typo) is an error rather than silently ignored.
 
-use std::cell::RefCell;
+use std::cell::Cell;
+use std::fmt;
 
 use crate::convert::{ApiError, dict, read_float, read_int, read_u128};
 use crate::json::Json;
 
+/// The name of an object in error messages, put into words only when one is reported (a stream
+/// of commits holds many thousands of small objects).
+pub(crate) enum What {
+    /// The request itself or one of its fields.
+    Text(String),
+    /// Entry `.0` of `advance`'s `commits`.
+    Commit(usize),
+    /// Entry `.1` of the `edits` of the request, or of one of its `commits`.
+    Edit(Option<usize>, usize),
+}
+
+impl fmt::Display for What {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            What::Text(s) => f.write_str(s),
+            What::Commit(i) => write!(f, "commits[{i}]"),
+            What::Edit(None, i) => write!(f, "edits[{i}]"),
+            What::Edit(Some(c), i) => write!(f, "commits[{c}].edits[{i}]"),
+        }
+    }
+}
+
+impl<S: Into<String>> From<S> for What {
+    fn from(s: S) -> Self {
+        What::Text(s.into())
+    }
+}
+
 pub(crate) struct Args<'a> {
-    what: String,
+    what: What,
     entries: &'a [(String, Json)],
-    used: RefCell<Vec<bool>>,
+    /// Bit `i`: entry `i` was read. No operation knows as many fields as there are bits, so an
+    /// object with more entries has an unknown one among those that have a bit.
+    used: Cell<u128>,
 }
 
 fn mistyped(field: &str, expected: &str, got: &Json) -> ApiError {
@@ -22,16 +53,21 @@ fn mistyped(field: &str, expected: &str, got: &Json) -> ApiError {
 impl<'a> Args<'a> {
     /// The fields of `j`, which must be an object (or its `$map` escape, see [`dict`]); `what`
     /// names it in error messages.
-    pub(crate) fn new(j: &'a Json, what: impl Into<String>) -> Result<Self, ApiError> {
+    pub(crate) fn new(j: &'a Json, what: impl Into<What>) -> Result<Self, ApiError> {
         let what = what.into();
         match dict(j) {
             Some(entries) => Ok(Args {
                 what,
                 entries,
-                used: RefCell::new(vec![false; entries.len()]),
+                used: Cell::new(0),
             }),
-            None => Err(mistyped(&what, "an object", j)),
+            None => Err(mistyped(&what.to_string(), "an object", j)),
         }
+    }
+
+    /// The name of the object in error messages.
+    pub(crate) fn what(&self) -> &What {
+        &self.what
     }
 
     /// The name of `key` in error messages.
@@ -39,14 +75,17 @@ impl<'a> Args<'a> {
         format!("{}.{key}", self.what)
     }
 
+    /// The value of `key` as it is, `None` if there is no such field.
+    fn read(&self, key: &str) -> Option<&'a Json> {
+        let i = self.entries.iter().position(|(k, _)| k == key)?;
+        self.used
+            .set(self.used.get() | 1u128.checked_shl(i as u32).unwrap_or(0));
+        Some(&self.entries[i].1)
+    }
+
     /// The value of `key`; an explicit `null` counts as absent.
     pub(crate) fn opt(&self, key: &str) -> Option<&'a Json> {
-        let i = self.entries.iter().position(|(k, _)| k == key)?;
-        self.used.borrow_mut()[i] = true;
-        match &self.entries[i].1 {
-            Json::Null => None,
-            value => Some(value),
-        }
+        self.read(key).filter(|value| !matches!(value, Json::Null))
     }
 
     pub(crate) fn req(&self, key: &str) -> Result<&'a Json, ApiError> {
@@ -85,14 +124,11 @@ impl<'a> Args<'a> {
     /// `default`, while an explicit `null` is `None` (unlike every other field, where `null`
     /// counts as absent).
     pub(crate) fn nullable_bool(&self, key: &str, default: bool) -> Result<Option<bool>, ApiError> {
-        let Some(i) = self.entries.iter().position(|(k, _)| k == key) else {
-            return Ok(Some(default));
-        };
-        self.used.borrow_mut()[i] = true;
-        match &self.entries[i].1 {
-            Json::Null => Ok(None),
-            Json::Bool(b) => Ok(Some(*b)),
-            other => Err(mistyped(&self.field(key), "a boolean or null", other)),
+        match self.read(key) {
+            None => Ok(Some(default)),
+            Some(Json::Null) => Ok(None),
+            Some(Json::Bool(b)) => Ok(Some(*b)),
+            Some(other) => Err(mistyped(&self.field(key), "a boolean or null", other)),
         }
     }
 
@@ -328,9 +364,8 @@ impl<'a> Args<'a> {
 
     /// Fails on the first field nobody read.
     pub(crate) fn finish(&self) -> Result<(), ApiError> {
-        let used = self.used.borrow();
-        match self.entries.iter().zip(used.iter()).find(|(_, u)| !**u) {
-            Some(((key, _), _)) => Err(ApiError::request(format!(
+        match self.entries.get(self.used.get().trailing_ones() as usize) {
+            Some((key, _)) => Err(ApiError::request(format!(
                 "unknown field {}",
                 self.field(key)
             ))),

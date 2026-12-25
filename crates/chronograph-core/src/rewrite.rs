@@ -53,7 +53,7 @@ pub fn rebase(snapshot: &Snapshot, onto: &Snapshot) -> Result<Snapshot> {
             other => other,
         })?;
         w.merging = meta.merged.clone();
-        tip = match meta.timestamp {
+        tip = match meta.timestamp() {
             Some(t) => w.commit_at(&meta.message, t)?,
             None => w.commit(&meta.message),
         };

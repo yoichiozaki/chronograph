@@ -1272,6 +1272,18 @@ impl PySnapshot {
             .map(|inner| PySnapshot { inner }))
     }
 
+    /// The same content as the root of a history of its own: a new version with this version's
+    /// content, message and time but no parent, in O(1). A line of commits that never ends keeps
+    /// the changes of every one of them; starting a new history now and then frees what came
+    /// before, as soon as nothing else refers to it. Indexes of this version move to the new one
+    /// and its descendants with ``at``; ``diff`` works across the cut, while ``merge``,
+    /// ``rebase`` and ``common_ancestor`` find no common ancestor (LineageError).
+    fn without_history(&self) -> PySnapshot {
+        PySnapshot {
+            inner: self.inner.without_history(),
+        }
+    }
+
     /// The commits from the root to this version as (version_id, timestamp, message), oldest
     /// first (timestamp None for commits without one).
     fn timeline<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {

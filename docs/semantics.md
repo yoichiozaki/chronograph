@@ -151,8 +151,9 @@ its own attributes. Multigraph-ness is fixed for the lineage like directedness.
 
 ## Lineage and version history
 
-- A commit has exactly one parent (or none for the root) and any number of children: a lineage is
-  a tree. Merges (below) create ordinary single-parent commits that also record the version they
+- A commit has exactly one parent (or none for the root) and any number of children: the versions
+  of a lineage form a tree (several of them once `without_history`, below, starts another root).
+  Merges (below) create ordinary single-parent commits that also record the version they
   merged; ancestry, histories, diffs, time travel and commit IDs ignore that record, which only
   lets `revert` find the commits a merge brought in
   ([corrections](#corrections-rebase-amend-and-revert)). Commit order is discrete version
@@ -163,8 +164,8 @@ its own attributes. Multigraph-ness is fixed for the lineage like directedness.
   (for example adding and removing the same edge, or setting a weight back) disappear. Freezing
   the state is `O(1)`; normalizing the `p` keys touched since the last commit (net-zero ones
   included) into the sorted delta is `O(p log p)`.
-- Two snapshots are in the same lineage if they descend from the same root. Operations across
-  lineages raise `LineageError`.
+- Two snapshots are in the same lineage if both come from the same first `Graph` (or loaded
+  snapshot). Operations across lineages raise `LineageError`.
 - `snapshot.history()` lists `(version_id, message)` from the root to the snapshot, oldest first.
   It is metadata only: ancestor graph states are not retained, but `ancestor` rebuilds them (below).
 - `a.is_ancestor_of(b)` is true when `a` is `b` or one of its ancestors (false across lineages).
@@ -210,6 +211,31 @@ its own attributes. Multigraph-ness is fixed for the lineage like directedness.
   `snapshot.timeline()` lists `(version_id, timestamp, message)` from the root, oldest first.
 - Serialization keeps the timestamp ([format](format.md) version 2); the content digest ignores
   it.
+
+### Endless histories: `without_history`
+
+A snapshot keeps the changes of every commit before it (about 220 bytes for a commit that changes
+one weight), so a line of commits that never ends needs ever more memory. `s.without_history()`
+returns the same content as the root of a history of its own, in `O(1)` and sharing all storage:
+
+- The new version has its own ID, no parent and `s`'s message. Its timestamp is the time of `s`
+  (its own or that of its nearest timestamped ancestor), so times still never decrease.
+  `history`, `as_of`, `ancestor`, `revert` and `commit_id` know nothing before it, and content
+  present in it counts as added by it, as for every root.
+- `s` itself is untouched, and as long as it (or any other version, workspace or index from before)
+  is alive, everything up to it can still be opened. When the last one is gone, the old commits are
+  freed; the new version does not refer to them. Keeping the last snapshot of each stretch
+  therefore keeps exactly those stretches.
+- It is still the same lineage. An index **of version `s`** moves to the new version, and to its
+  descendants, with `at` as if they were descendants of `s`: the step itself changes nothing and
+  costs nothing. For an index of an earlier version the changes in between are not known to the
+  new history: `LineageError`, so move indexes along at every cut.
+- `diff` and the methods built on it work across the cut. They compare the contents, unless one
+  side is `s` itself and the other follows from the new root.
+- Versions on both sides of the cut have no common ancestor: `common_ancestor`, `merge`, `rebase`
+  and `diff_since_common_ancestor` raise `LineageError`, `is_ancestor_of` is `False`.
+- Node IDs that the lineage has ever seen stay in its symbol table
+  ([memory retention](#memory-retention)).
 
 ### Corrections: rebase, amend and revert
 
@@ -275,7 +301,8 @@ else:
 ## Structural diff
 
 `diff(old, new)` works for any two snapshots of one lineage: ancestor → descendant, the reverse,
-siblings and distant cousins. It reports the **net** difference:
+siblings, distant cousins and versions separated by
+[`without_history`](#endless-histories-without_history). It reports the **net** difference:
 
 - `added_nodes`, `removed_nodes`: final membership only (removing and restoring an ID is no change).
 - `added_edges`, `removed_edges`: `(u, v, weight)` triples. Removing a node reports each incident
@@ -289,7 +316,8 @@ siblings and distant cousins. It reports the **net** difference:
   counts all entries; `d.is_empty` is `len(d) == 0`.
 
 It is computed from the deltas on the two paths from the lowest common ancestor, never by
-scanning graphs; see [algorithms](algorithms.md#structural-diff) for the cost.
+scanning graphs (without a common ancestor, by comparing the contents); see
+[algorithms](algorithms.md#structural-diff) for the cost.
 `diff_since_common_ancestor(ours, theirs)` is the diff from the lowest common ancestor to
 `theirs`: exactly the changes a merge of `theirs` into `ours` applies.
 
@@ -447,7 +475,9 @@ along arc direction (a single-target index; identical to forward on undirected g
 
 ### Advancing an index: `at(target)` and update policies
 
-`target` must be the same version or a descendant in the same lineage.
+`target` must be the same version or a descendant in the same lineage; a version that
+[`without_history`](#endless-histories-without_history) made from the index's version, and the
+descendants of that one, count as descendants.
 
 | Target | Result |
 |---|---|
@@ -1045,8 +1075,8 @@ snapshot; there is no incremental index for them.
 - IDs introduced by dropped branches stay in the lineage symbol table until every object of the
   lineage is gone. A failed edit interns no ID.
 - Dropping the last handle frees everything; long histories are released iteratively (no deep
-  recursion). There is no history compaction; to cut a long history, serialize a snapshot and load
-  it (a new lineage with the same content).
+  recursion). The library never compacts a history by itself: it grows until
+  [`without_history`](#endless-histories-without_history) starts a new one.
 
 ## Limits
 

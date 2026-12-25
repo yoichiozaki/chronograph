@@ -360,7 +360,7 @@ pub(crate) fn first_deletion(
             ));
         }
     }
-    for c in delta.node_attrs.iter() {
+    for c in delta.node_attrs().iter() {
         let Some(b) = &c.before else { continue };
         let attr = used.has(Builtin::Attr);
         let label = used.has(Builtin::Label)
@@ -383,7 +383,7 @@ pub(crate) fn first_deletion(
             ));
         }
     }
-    for c in delta.edge_attrs.iter() {
+    for c in delta.edge_attrs().iter() {
         let Some(b) = &c.before else { continue };
         let multi_deletes = multi
             && match (decode_record(b), c.after.as_ref().and_then(decode_record)) {

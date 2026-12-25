@@ -964,6 +964,19 @@ fn malformed_requests_are_rejected_without_side_effects() {
         &format!(r#"{{"op":"run","snapshot":{h},"algorithm":"pagerank","args":{{"dampng":0.5}}}}"#),
     );
     assert!(text(e.at("message")).contains("dampng"));
+    // The first unknown field is named wherever the known ones are, in objects of any size.
+    for (before, after) in [(0, 1), (1, 0), (200, 0), (3, 300)] {
+        let fields = |from: usize, n: usize| -> String {
+            (from..from + n).map(|i| format!(r#""x{i}":1,"#)).collect()
+        };
+        let request = format!(
+            r#"{{{}"op":"info","snapshot":{h},{}"message":null}}"#,
+            fields(0, before),
+            fields(before, after)
+        );
+        let e = err(&mut s, &request);
+        assert_eq!(text(e.at("message")), "unknown field request.x0");
+    }
     // Every truncation of a valid request is answered with a well-formed error.
     let request = format!(
         r#"{{"op":"commit","parent":{h},"message":"é😀","edits":[{{"op":"add_node","id":"\u00e9"}}]}}"#

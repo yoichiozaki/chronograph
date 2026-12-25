@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import pickle
 import random
+import tempfile
 import unittest
+from collections.abc import Callable
+from typing import Any
 
 import chronograph as cg
 
@@ -144,6 +147,109 @@ class TimeTravel(unittest.TestCase):
         self.assertEqual(restored.content_digest(), cg.from_edges([], nodes=["a"]).content_digest())
         plain = cg.from_edges([], nodes=["a"])
         self.assertEqual(plain.to_bytes()[8:10], b"\x01\x00")
+
+
+class NewHistories(unittest.TestCase):
+    def test_the_new_root_has_the_content_and_none_of_the_past(self) -> None:
+        for seed in range(4):
+            tip = history(seed)[-1]
+            cut = tip.without_history()
+            with self.subTest(seed=seed):
+                self.assertEqual(cut.content_digest(), tip.content_digest())
+                self.assertEqual((cut.message, cut.directed), (tip.message, tip.directed))
+                self.assertNotEqual(cut, tip)
+                self.assertIsNone(cut.parent_id)
+                self.assertIsNone(cut.parent())
+                self.assertEqual(cut.history(), [(cut.version_id, tip.message)])
+                time = max(t for _, t, _ in tip.timeline() if t is not None)
+                self.assertEqual(cut.timestamp, time)
+                self.assertIsNone(cut.as_of(time - 1))
+                self.assertEqual(tip.depth, 39)
+                self.assertTrue(cg.diff(tip, cut).is_empty)
+                older = tip.ancestor(tip.history()[9][0])
+                self.assertEqual(cg.diff(older, cut), cg.diff(older, tip))
+                self.assertEqual(cg.diff(cut, older), cg.diff(tip, older))
+                with self.assertRaises(cg.LineageError):
+                    cut.ancestor(tip.version_id)
+                for combine in (cg.merge, cg.rebase, cg.common_ancestor):
+                    with self.assertRaises(cg.LineageError):
+                        combine(tip, cut)
+
+    def test_every_index_moves_on(self) -> None:
+        g = cg.Graph(directed=False)
+        g.add_nodes(["a", "b", "c", "d"])
+        g.add_edges([("a", "b", 4), ("b", "c", 1), ("a", "c", 2), ("c", "d", 3)])
+        undirected = g.commit("start")
+        arcs = cg.Graph()
+        arcs.add_nodes(["a", "b", "c", "d"])
+        arcs.add_edges([("a", "b", 4), ("b", "c", 1), ("c", "a", 2), ("c", "d", 3)])
+        directed = arcs.commit("start")
+
+        def degree(s: cg.Snapshot, node: str) -> int:
+            return len(s.neighbors(node))
+
+        reach = "r(X, Y) :- edge(X, Y). r(X, Z) :- r(X, Y), edge(Y, Z)."
+        query = "MATCH (a)-[r]->(b) RETURN id(a), id(b), weight(r)"
+        cases: list[tuple[str, cg.Snapshot, Callable[[cg.Snapshot], Any], Callable[[Any], Any]]] = [
+            ("paths", undirected, lambda s: cg.sssp(s, "a"), lambda i: i.distances()),
+            ("components", undirected, cg.connectivity, lambda i: i.components()),
+            ("triangles", undirected, cg.triangles, lambda i: i.triangles("b")),
+            ("cores", undirected, cg.core_numbers, lambda i: i.core_numbers()),
+            ("forest", undirected, cg.spanning_forest, lambda i: i.edges()),
+            ("strong", directed, cg.strong_components, lambda i: i.components()),
+            ("flow", directed, lambda s: cg.max_flow(s, "a", "d"), lambda i: i.value),
+            ("dominators", directed, lambda s: cg.dominators(s, "a"), lambda i: i.idom("d")),
+            ("datalog", directed, lambda s: cg.datalog(s, reach), lambda i: sorted(i.relation("r"))),
+            ("query", directed, lambda s: cg.standing_query(s, query), lambda i: i.result.rows),
+            ("pagerank", directed, cg.pagerank_index, lambda i: {k: round(v, 5) for k, v in i.scores().items()}),
+            ("local", directed, lambda s: cg.local_index(s, degree), lambda i: i.values()),
+        ]
+        for name, start, build, read in cases:
+            with self.subTest(index=name):
+                work = start.branch()
+                work.set_weight("b", "c", 9)
+                before = work.commit("slower")
+                index = build(start).at(before)
+                cut = before.without_history()
+                moved = index.at(cut)
+                self.assertNotEqual(moved.mode, "rebuild")
+                self.assertEqual(moved.version_id, cut.version_id)
+                self.assertEqual(read(moved), read(index))
+                work = cut.branch()
+                work.remove_edge("b", "c")
+                work.add_edge("b", "d", 1)
+                after = work.commit("detour")
+                self.assertEqual(read(moved.at(after)), read(build(after)))
+                self.assertEqual(read(index.at(after)), read(build(after)))
+
+    def test_only_an_index_of_the_cut_version_moves_on(self) -> None:
+        g = cg.Graph()
+        g.add_nodes(["a", "b"])
+        first = g.commit("first")
+        g.add_edge("a", "b", 1)
+        second = g.commit("second")
+        cut = second.without_history()
+        with self.assertRaises(cg.LineageError):
+            cg.sssp(first, "a").at(cut)
+        with self.assertRaises(cg.LineageError):
+            cg.sssp(cut, "a").at(second)
+        with self.assertRaises(cg.LineageError):
+            cg.sssp(second, "a").at(cut.without_history())
+
+    def test_a_repository_stores_the_new_history(self) -> None:
+        g = cg.Graph()
+        g.add_nodes(["a", "b"])
+        g.commit("first", timestamp=1)
+        g.add_edge("a", "b", 1)
+        work = g.commit("second", timestamp=2).without_history().branch()
+        work.set_weight("a", "b", 2)
+        tip = work.commit("third", timestamp=3)
+        with tempfile.TemporaryDirectory() as directory:
+            repo = cg.Repository.init(directory)
+            commit = repo.store(tip)
+            log = cg.Repository(directory).log(commit)
+            self.assertEqual([(c.message, c.timestamp) for c in log], [("second", 2), ("third", 3)])
+            self.assertEqual(cg.Repository(directory).load(commit).content_digest(), tip.content_digest())
 
 
 class Corrections(unittest.TestCase):

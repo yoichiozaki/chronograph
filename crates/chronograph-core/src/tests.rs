@@ -783,6 +783,70 @@ fn deep_history_drops_without_recursion() {
 }
 
 #[test]
+fn a_version_without_history_shares_the_graph_and_releases_the_past() {
+    use crate::graph::work;
+    let mut g = Graph::undirected();
+    g.add_nodes(["a", "b", "c"]).unwrap();
+    g.add_edge("a", "b", 5).unwrap();
+    let root = g.commit("root");
+    let weak_root = meta_weak(&root);
+    let mut paths = sssp(&root, "a").unwrap();
+    g.add_edge("b", "c", 5).unwrap();
+    let tip = g.commit("tip");
+    let cut = tip.without_history();
+    assert!(cut.state().nodes.ptr_eq(&tip.state().nodes));
+    paths = paths.at(&tip).unwrap().at(&cut).unwrap();
+    drop((root, tip, g));
+    assert!(
+        weak_root.upgrade().is_none(),
+        "neither the new root nor an index moved to it refers to the past"
+    );
+    // A thousand further versions keep nothing but the stretch since the last cut, and moving
+    // to a version looks at the commits in between only, not at the history before them.
+    let weight = |step: u64| 1 + step % 9;
+    let (mut now, mut cuts) = (cut.clone(), vec![]);
+    for step in 0..1000 {
+        let mut g = now.branch();
+        g.set_weight("a", "b", weight(step)).unwrap();
+        now = g.commit("");
+        work::take(&work::PATH_ENTRIES);
+        paths = paths.at(&now).unwrap();
+        assert_eq!(work::take(&work::PATH_ENTRIES), 1);
+        if step % 100 == 99 {
+            cuts.push(meta_weak(&now));
+            now = now.without_history();
+            paths = paths.at(&now).unwrap();
+        }
+    }
+    assert_eq!(
+        paths.distance_to("c").unwrap(),
+        Some(u128::from(weight(999) + 5))
+    );
+    assert!(cuts.iter().all(|old| old.upgrade().is_none()));
+    // A diff across a cut composes the commits if one side is where the other one started.
+    let again = cut.without_history();
+    let next = {
+        let mut g = again.branch();
+        g.set_weight("a", "b", 77).unwrap();
+        g.commit("")
+    };
+    work::take(&work::SORTED_NODE_LISTS);
+    for (a, b) in [(&cut, &next), (&next, &cut), (&cut, &again)] {
+        assert_eq!(
+            diff(a, b).unwrap().len(),
+            usize::from(!b.same_version(&again))
+        );
+    }
+    assert_eq!(work::take(&work::SORTED_NODE_LISTS), 0);
+    assert_eq!(diff(&next, &now).unwrap().weight_changes.len(), 1);
+    assert_ne!(
+        work::take(&work::SORTED_NODE_LISTS),
+        0,
+        "unrelated by commits"
+    );
+}
+
+#[test]
 fn a_merge_keeps_the_version_it_merged_alive_until_it_is_dropped() {
     let base = tokyo();
     let mut side = base.branch();
@@ -1246,7 +1310,7 @@ fn transactions_merge_into_or_restore_the_pending_set() {
     assert_eq!(
         (
             tip.meta().delta.nodes.len(),
-            tip.meta().delta.node_attrs.len()
+            tip.meta().delta.node_attrs().len()
         ),
         (1, 1)
     );

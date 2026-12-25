@@ -152,7 +152,7 @@ impl<'a> CommitChanges<'a> {
         let (names, directed) = (self.names, self.directed);
         let delta = &self.meta.delta;
         let mut nodes: Vec<AttrChange<'a>> = delta
-            .node_attrs
+            .node_attrs()
             .iter()
             .map(|c| AttrChange {
                 u: names.get(c.node),
@@ -164,7 +164,7 @@ impl<'a> CommitChanges<'a> {
             .collect();
         nodes.sort_unstable_by(|x, y| (x.u, &x.key).cmp(&(y.u, &y.key)));
         let mut edges: Vec<AttrChange<'a>> = delta
-            .edge_attrs
+            .edge_attrs()
             .iter()
             .map(|c| {
                 let (u, v) = (names.get(c.u), names.get(c.v));

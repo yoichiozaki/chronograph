@@ -5,8 +5,9 @@ Chronograph runs in browsers and JavaScript runtimes as a WebAssembly module bui
 JSON request/response protocol. The module has no dependencies and imports nothing from its host,
 so it runs in any WebAssembly engine with no access to the network, files or clock. The
 [Playground](https://yoichiozaki.github.io/chronograph/playground/) is a complete application
-built on it, and so is the [Ontology Studio](ontology-studio.md), which integrates two
-ontologies with the RDF, ontology, SHACL, SPARQL and standing-query operations.
+built on it, and so are the [Ontology Studio](ontology-studio.md), which integrates two
+ontologies with the RDF, ontology, SHACL, SPARQL and standing-query operations, and
+[Constellation](constellation.md), which commits tens of thousands of versions per second.
 
 ```js
 import { load } from "./chronograph.js";
@@ -47,6 +48,7 @@ are sent as they are, so a misspelled one is a `RequestError` like in `call`), `
 edits, message, timestamp)`, `merge(ours, theirs, message, timestamp)`, `diff(old, new)`,
 `content(snapshot)`, `history(snapshot)`, `query(snapshot, text, params)`, `execute(parent, text,
 params, message, timestamp)`, `run(snapshot, algorithm, args)` and `release(snapshots, indexes)`.
+`memoryBytes` is the size of the module's memory.
 In Node.js:
 `load(await readFile("chronograph_wasm.wasm"))`.
 
@@ -125,7 +127,8 @@ lengths, potentials, bound, stats}`, with `flows` one `[u, v, flow]` list per co
 `NotFound`, `Overflow` or `Io`. Details carry the structured fields: `node`, `edge`, `key`,
 `cycle`, `iterations`, `conflicts` (each with `kind` = `edge`, `node_in_use`, `missing_endpoint`,
 `attribute`, `missing_attribute_target` or `attributes_in_use`, the values involved and a
-`message`), `version`, the failing edit's `index`, for query syntax errors the `position` (in
+`message`), `version`, the failing edit's `index` (in `advance` with the entry's `commit`), for
+query syntax errors the `position` (in
 `query`, or `update` for `sparql_update`) as a UTF-16 offset (a JavaScript string index), and
 for `RdfSyntaxError` the `line`, the `column` (UTF-16 code units, 1-based) and the `offset`
 (UTF-16 code units from the start of `data`).
@@ -146,6 +149,8 @@ digest, as the content is the same.
 | `version` | | `{version, snapshot_format, algorithms, generators}` |
 | `create` | `directed` (true), `multigraph` (false), `edits` ([]), `message` (""), `timestamp` | root snapshot of a new lineage |
 | `commit` | `parent`, `edits`, `message`, `timestamp` | child snapshot of `parent` |
+| `advance` | `parent`, `commits`: `[{edits, message, timestamp}, ...]`, `indexes` ([]), `watch` ([]) | the entries committed in turn on `parent`, a version each, and `indexes` moved through all of them ([below](#streams-of-commits)) |
+| `without_history` | `snapshot` | the same content as the root of a new history, in constant time ([semantics](semantics.md#endless-histories-without_history)): bounds the memory of an endless stream |
 | `apply_diff` | `snapshot`, `diff`, `message`, `timestamp` | `diff` applied with the three-way rule |
 | `merge` | `ours`, `theirs`, `message` ("merge"), `timestamp` | three-way merge commit |
 | `rebase` | `snapshot`, `onto` | `snapshot`'s commits replayed onto `onto` |
@@ -178,6 +183,7 @@ digest, as the content is the same.
 | `index` | `snapshot`, `kind`, and per kind: `source`, `direction` ("forward"), `policy` ("conservative") for `shortest_paths`; `weak` (false), `policy` for `components`; `damping` (0.85), `tolerance` (1e-6) for `pagerank`; `program`, `policy`, `max_facts`, `max_work` for `datalog` ([Datalog](datalog.md#webassembly)); `shapes` (a snapshot) or `shapes_data`, `shapes_format` ("turtle") and `shapes_base`, `policy`, `graph` for `shacl` ([SHACL](shacl.md#webassembly)); `profile` ("owl-rl" or "rdfs"), `policy`, `max_facts`, `max_work` for `reasoner` ([ontologies](ontology.md#webassembly)) | index summary `{index, kind, version, mode, stats, ...}` |
 | `index_at` | `index`, `snapshot` | the index moved to a descendant version (`mode` = `incremental` or `rebuild`, with work counters) |
 | `index_read` | `index`, `node` (optional); `relation`, `fact` (optional) for `datalog`; `query` ("triples") and its arguments for `reasoner` | distances and tree, or one `{distance, path}`; components or one `component_size`; PageRank `{scores, error_bound}`; Datalog `{facts}` or `{contains}`; SHACL `{conforms, results}` (of the focus node `node` only if given); the reasoner's answer |
+| `paths_changes` | `index`, `other`: two `shortest_paths` indexes of one source and direction in one lineage | `[[node, distance in index, distance in other], ...]`: the nodes of both versions whose distance differs (`null` = unreachable) |
 | `explain` | `index`, and `relation`, `fact` for a `datalog` index; `triple`, `class` or `inconsistency` for a `reasoner` | the steps of a derivation, or `null` |
 | `datalog` | `snapshot`, `program`, `max_facts`, `max_work` | `{relations: {name: [facts]}}` |
 | `index` with `kind` `"standing_query"` | `snapshot`, `query`, `params` ({}), `policy` ("conservative") ([standing queries](standing-queries.md#rust-and-webassembly)) | index summary with `maintained`, `columns` and `rows` (the row count); `index_at` moves it, `index_read` returns `{columns, rows}` like `query` |
@@ -197,8 +203,9 @@ digest, as the content is the same.
 
 Version IDs are strings (`"3:7"`), valid within the module instance.
 
-**Edits** (the `edits` list of `create`, `commit` and `execute`) apply in order to a fresh
-workspace and then commit; if one fails, the error names its `index` and nothing is committed:
+**Edits** (the `edits` list of `create`, `commit`, `execute` and each entry of `advance`) apply in
+order to a fresh workspace and then commit; if one fails, the error names its `index` and nothing is
+committed:
 
 | `op` | Fields |
 |---|---|
@@ -212,6 +219,43 @@ workspace and then commit; if one fails, the error names its `index` and nothing
 | `add_parallel_edge` | `u`, `v`, `key` (generated if omitted), `weight`, `attrs` (multigraphs) |
 | `set_parallel_edge` | `u`, `v`, `key`, `weight`, `attrs` |
 | `remove_parallel_edge` | `u`, `v`, `key` |
+
+### Streams of commits
+
+`advance` is `commit` and `index_at` for a whole list of changes in one request. Every entry becomes
+a version of its own, and every index goes through every version, which costs a few microseconds per
+entry instead of one JSON round trip for each commit and each index
+([a quarter of the time](performance.md#a-version-per-event-05)):
+
+```js
+const reply = cg.call("advance", {
+  parent: head.snapshot,
+  commits: [
+    { edits: [{ op: "set_weight", u: "a", v: "b", weight: 9 }], timestamp: 1 },
+    { edits: [{ op: "remove_edge", u: "c", v: "d" }], timestamp: 2 },
+  ],
+  indexes: [paths.index],
+  watch: ["d"],
+  digest: false,
+});
+```
+
+The result is the summary of the last version (that of `parent` for an empty list) with
+
+- `versions`: the number of versions made;
+- `indexes`: the summaries of the moved indexes, in the order given, under new handles. Each has
+  `moves`: how many versions it reached by an `incremental` update or a `rebuild`, and for
+  `shortest_paths` the sum of their `changed_labels`;
+- in the summary of a `shortest_paths` index, if `watch` names nodes, `watched`:
+  `[[i, node, distance], ...]`, one entry for every version (of `commits[i]`) in which the distance
+  of a watched node is not what it was before; `null` when it is unreachable or not in the graph. The
+  nodes must exist in `parent`.
+
+An index of an ancestor of `parent` first moves to `parent`. If an entry or an index fails,
+nothing is registered; the error names the entry (`commit`) and, for a failing edit, its `index`.
+The given handles stay valid, so release those you no longer need. For a stream that never ends, call
+`without_history` on the last version now and then, move the indexes to it with `index_at` and go on
+from there. [Constellation](constellation.md) runs like this.
 
 **Change sets** (`diff` results, `apply_diff` and `amend` input):
 `{added_nodes, removed_nodes, added_edges: [[u, v, w]], removed_edges, weight_changes: [[u, v,
@@ -279,7 +323,9 @@ absent). `generate` builds the 38 graphs of the generator module (`karate_club_g
   scoped threads natively run their 16 fixed chunks on the calling thread; results are
   bit-identical to native builds. Long computations block the calling JavaScript thread: run the
   module in a Web Worker to keep a page responsive.
-- **Memory.** `wasm32` addresses at most 4 GiB; every live handle keeps its snapshot alive.
+- **Memory.** `wasm32` addresses at most 4 GiB; every live handle keeps its snapshot alive, and a
+  snapshot the changes of its history (about 220 bytes for a commit of one weight), until
+  `without_history` starts a new one.
 - **Not available:** [repositories](semantics.md#repositories) (no file system), local indexes
   with a host callback, and the extension API (`IncrementalAlgorithm` is a Rust trait; compile it
   into your own module instead).

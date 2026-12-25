@@ -5,10 +5,13 @@
 //! references a graph state, so a retained descendant keeps the chain of deltas back to the
 //! root (and the chains of merged versions) alive but not the ancestors' materialized graphs.
 //! Links point to older commits only (no cycles), and dropping a long chain is iterative.
+//! [`crate::Snapshot::without_history`] starts such a chain anew inside the lineage: its root
+//! holds the content of an earlier version and remembers only that version's number.
 
 use std::cmp::Ordering as Order;
 use std::collections::BinaryHeap;
 use std::fmt;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -140,17 +143,53 @@ pub(crate) struct EdgeAttrChange {
     pub(crate) after: Option<Value>,
 }
 
+/// The attribute changes of one commit: of nodes by `(node, key)`, of edges by `(u, v, key)`.
+type AttrDelta = (Box<[NodeAttrChange]>, Box<[EdgeAttrChange]>);
+
 /// Net effect of one commit relative to its parent, sorted by key.
 #[derive(Default)]
 pub(crate) struct CommitDelta {
     pub(crate) nodes: Box<[NodeChange]>,
     pub(crate) edges: Box<[EdgeChange]>,
-    /// Sorted by `(node, key)`.
-    pub(crate) node_attrs: Box<[NodeAttrChange]>,
-    /// Sorted by `(u, v, key)`.
-    pub(crate) edge_attrs: Box<[EdgeAttrChange]>,
+    /// `None` for a commit without attribute changes.
+    attrs: Option<Box<AttrDelta>>,
 }
 
+impl CommitDelta {
+    /// All lists sorted by their keys.
+    pub(crate) fn new(
+        nodes: Vec<NodeChange>,
+        edges: Vec<EdgeChange>,
+        node_attrs: Vec<NodeAttrChange>,
+        edge_attrs: Vec<EdgeAttrChange>,
+    ) -> Self {
+        CommitDelta {
+            nodes: nodes.into(),
+            edges: edges.into(),
+            attrs: (!node_attrs.is_empty() || !edge_attrs.is_empty())
+                .then(|| Box::new((node_attrs.into(), edge_attrs.into()))),
+        }
+    }
+
+    pub(crate) fn node_attrs(&self) -> &[NodeAttrChange] {
+        self.attrs.as_ref().map_or(&[], |a| &a.0)
+    }
+
+    pub(crate) fn edge_attrs(&self) -> &[EdgeAttrChange] {
+        self.attrs.as_ref().map_or(&[], |a| &a.1)
+    }
+
+    /// Heap bytes of the change lists (attribute keys and values excluded).
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let attrs = self.attrs.as_ref().map_or(0, |a| {
+            size_of_val(&**a) + size_of_val(&*a.0) + size_of_val(&*a.1)
+        });
+        size_of_val(&*self.nodes) + size_of_val(&*self.edges) + attrs
+    }
+}
+
+/// What every version keeps for as long as a descendant is alive. A stream of commits holds one
+/// of these per event, so fields that most commits do not use live behind a pointer.
 pub(crate) struct VersionMeta {
     pub(crate) lineage_id: u64,
     pub(crate) seq: u64,
@@ -160,20 +199,23 @@ pub(crate) struct VersionMeta {
     /// other commits. Not a parent: ancestry, paths, diffs and commit IDs follow `parent` only,
     /// and [`contained`] follows both to find the commits a merge brought in.
     pub(crate) merged: Option<Arc<VersionMeta>>,
+    /// For a root made by [`crate::Snapshot::without_history`], the version whose content it
+    /// took over ([`VersionMeta::successor`]); that version itself is not kept alive.
+    pub(crate) continues: Option<NonZeroU64>,
     pub(crate) message: Box<str>,
     pub(crate) delta: CommitDelta,
-    /// Caller-supplied commit time, if any (never read from a clock).
-    pub(crate) timestamp: Option<i64>,
-    /// Effective time: the timestamp of this commit or of its nearest timestamped ancestor.
-    /// Never decreases from a parent to a child.
+    /// Effective time: the timestamp of this commit (`stamped`) or of its nearest timestamped
+    /// ancestor. Supplied by the caller, never read from a clock, and never decreasing from a
+    /// parent to a child.
     pub(crate) time: Option<i64>,
+    pub(crate) stamped: bool,
     /// The storage bounds of this version's graph state (`GraphState::bound` and
     /// `weight_bound` when it was committed), restored when the version is rebuilt from a
     /// descendant so that later versions' high-water marks do not leak into it.
     pub(crate) bound: usize,
     pub(crate) weight_bound: u64,
     /// Content-addressed commit ID (see `repo`), computed on first request.
-    pub(crate) commit_id: std::sync::OnceLock<[u8; 32]>,
+    pub(crate) commit_id: std::sync::OnceLock<Box<[u8; 32]>>,
 }
 
 impl VersionMeta {
@@ -182,6 +224,16 @@ impl VersionMeta {
             lineage: self.lineage_id,
             seq: self.seq,
         }
+    }
+
+    /// Caller-supplied commit time, if any.
+    pub(crate) fn timestamp(&self) -> Option<i64> {
+        self.time.filter(|_| self.stamped)
+    }
+
+    /// What a root that takes over this version's content stores in `continues`.
+    pub(crate) fn successor(&self) -> Option<NonZeroU64> {
+        NonZeroU64::new(self.seq + 1)
     }
 }
 
@@ -206,24 +258,34 @@ impl Drop for VersionMeta {
     }
 }
 
-/// Commits strictly after `from`, up to and including `to`, oldest first; `None` if `to` is
-/// not `from` or a descendant of it. Cost: `O(depth(to) - depth(from))`.
+/// The commits that lead from the content of `from` to `to` (both of one lineage), oldest
+/// first: those strictly after `from` up to and including `to`, or, when `to` belongs to a
+/// history that [`crate::Snapshot::without_history`] started from `from`, those after its root,
+/// which changes nothing. `None` if neither is the case. Cost: `O(length of the path)`; a
+/// version always has a larger sequence number than its ancestors, which ends the search in
+/// histories that do not contain `from`.
 pub(crate) fn descendant_path<'a>(
     from: &VersionMeta,
     to: &'a VersionMeta,
 ) -> Option<Vec<&'a VersionMeta>> {
-    if to.depth < from.depth {
-        return None;
-    }
-    let mut path = Vec::with_capacity((to.depth - from.depth) as usize);
+    let mut path = Vec::with_capacity(to.depth.saturating_sub(from.depth) as usize);
     let mut cur = to;
-    while cur.depth > from.depth {
-        path.push(cur);
-        cur = cur.parent.as_deref()?;
-    }
+    let found = loop {
+        if std::ptr::eq(cur, from) {
+            break true;
+        }
+        match cur.parent.as_deref() {
+            _ if cur.seq < from.seq => break false,
+            Some(parent) => {
+                path.push(cur);
+                cur = parent;
+            }
+            None => break cur.continues.is_some() && cur.continues == from.successor(),
+        }
+    };
     #[cfg(test)]
     crate::graph::work::add(&crate::graph::work::PATH_ENTRIES, path.len());
-    if !std::ptr::eq(cur, from) {
+    if !found {
         return None;
     }
     path.reverse();

@@ -368,7 +368,7 @@ fn first_removal(path: &[&VersionMeta], names: &NamesView, reads: &Reads) -> Opt
                 names.get(c.v)
             ));
         }
-        for c in delta.node_attrs.iter() {
+        for c in delta.node_attrs().iter() {
             if reads.node_keys.reads(&c.key) && !added_nodes.contains(&c.node) {
                 return Some(format!(
                     "attribute {:?} of node {:?} changed in version {version}",
@@ -377,7 +377,7 @@ fn first_removal(path: &[&VersionMeta], names: &NamesView, reads: &Reads) -> Opt
                 ));
             }
         }
-        for c in delta.edge_attrs.iter() {
+        for c in delta.edge_attrs().iter() {
             if reads.edge_keys.reads(&c.key) && !added_edges.contains(&(c.u, c.v)) {
                 return Some(format!(
                     "attribute {:?} of edge ({:?}, {:?}) changed in version {version}",
@@ -424,12 +424,12 @@ fn changed(old: &Snapshot, new: &Snapshot, path: &[&VersionMeta], reads: &Reads)
                 nodes.insert(c.v);
             }
         }
-        for c in delta.node_attrs.iter() {
+        for c in delta.node_attrs().iter() {
             if reads.node_keys.reads(&c.key) {
                 nodes.insert(c.node);
             }
         }
-        for c in delta.edge_attrs.iter() {
+        for c in delta.edge_attrs().iter() {
             if reads.edge_keys.reads(&c.key) {
                 edges.insert((c.u, c.v));
             }

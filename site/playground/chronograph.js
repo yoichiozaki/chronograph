@@ -88,12 +88,14 @@ export function encode(value) {
       if (value === null) return null;
       if (value instanceof Float64) return { $float: floatTag(value.value) };
       if (Array.isArray(value)) return value.map(encode);
-      const entries = value instanceof Map ? [...value.entries()] : Object.entries(value);
+      const entries = value instanceof Map ? value.entries() : Object.entries(value);
       const out = {};
       for (const [key, item] of entries) {
         if (typeof key !== "string") throw new TypeError("object keys must be strings");
         if (item === undefined) continue;
-        Object.defineProperty(out, key, { value: encode(item), enumerable: true, writable: true, configurable: true });
+        // Assigning to `__proto__` would set the prototype instead of a key.
+        if (key !== "__proto__") out[key] = encode(item);
+        else Object.defineProperty(out, key, { value: encode(item), enumerable: true, writable: true, configurable: true });
       }
       const only = soleKey(out);
       return only !== undefined && TAGS.has(only) ? { $map: out } : out;
@@ -157,6 +159,12 @@ export class Chronograph {
     const reply = JSON.parse(this.#decoder.decode(output));
     if (reply.error) throw new ChronographError(decode(reply.error));
     return decode(reply.ok);
+  }
+
+  /** Size of the module's memory in bytes. It grows with what the session holds and never shrinks;
+   * what `release` frees is used again. */
+  get memoryBytes() {
+    return this.#exports.memory.buffer.byteLength;
   }
 
   version() {

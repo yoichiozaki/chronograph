@@ -78,7 +78,9 @@ immutable **blocks** of 16 to 64 entries ([decision 63](decisions.md)).
 compares the final values per key: `O(P + K log K)` where `P` is the number of delta entries on
 both paths and `K` the number of reported changes (sorting). No graph is scanned, so the cost is
 independent of graph size. A very long history that rewrites the same keys many times makes `P`
-larger than the net result; there is no compaction in 0.1.
+larger than the net result. Two versions whose histories `without_history` separated have no such
+paths; their contents are compared in `O(n log n + m)`, unless one of them is the version from
+which the other's history starts.
 
 `diff_since_common_ancestor(ours, theirs)` composes only the `theirs` side of the same walk:
 `O(P_theirs + K log K)`.

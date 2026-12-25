@@ -156,15 +156,15 @@ impl Snapshot {
         }
         for meta in pending.into_iter().rev() {
             let id = sha256(&encode_object(self, meta));
-            let _ = meta.commit_id.set(id);
+            let _ = meta.commit_id.set(Box::new(id));
         }
-        CommitId(*self.inner.meta.commit_id.get().expect("identified above"))
+        CommitId(**self.inner.meta.commit_id.get().expect("identified above"))
     }
 }
 
 fn known_id(meta: &VersionMeta) -> CommitId {
     CommitId(
-        *meta
+        **meta
             .commit_id
             .get()
             .expect("ancestors are identified first"),
@@ -184,7 +184,7 @@ fn encode_object(snapshot: &Snapshot, meta: &Arc<VersionMeta>) -> Vec<u8> {
         }
     }
     put_bytes(&mut out, meta.message.as_bytes());
-    match meta.timestamp {
+    match meta.timestamp() {
         None => out.push(0),
         Some(t) => {
             out.push(1);
@@ -807,22 +807,22 @@ impl Repository {
         let mut new = Vec::new();
         let mut cur = Some(&snapshot.inner.meta);
         while let Some(meta) = cur {
-            let Some(&id) = meta.commit_id.get() else {
+            let Some(id) = meta.commit_id.get().map(|id| CommitId(**id)) else {
                 break;
             };
-            if let Some(entry) = loaded.get(&CommitId(id)) {
+            if let Some(entry) = loaded.get(&id) {
                 if entry.1 != meta.id() {
                     return new.is_empty().then(|| entry.clone());
                 }
                 break;
             }
-            new.push((CommitId(id), meta.id()));
+            new.push((id, meta.id()));
             cur = meta.parent.as_ref();
         }
         for (id, version) in new {
             loaded.insert(id, (snapshot.clone(), version));
         }
-        let tip = CommitId(*snapshot.inner.meta.commit_id.get()?);
+        let tip = CommitId(**snapshot.inner.meta.commit_id.get()?);
         loaded.get(&tip).cloned()
     }
 

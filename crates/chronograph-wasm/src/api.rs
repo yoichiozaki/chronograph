@@ -5,21 +5,21 @@ use std::fmt;
 
 use chronograph_core::{
     Components, ConnectivityOptions, Direction, Error, Graph, PageRankIndex,
-    SNAPSHOT_FORMAT_VERSION, ShortestPaths, Snapshot, SsspOptions, UpdatePolicy, VERSION, Value,
-    VersionId, amend, common_ancestor, diff, diff_by_content, execute, merge, merge_at, query,
-    rebase, revert,
+    SNAPSHOT_FORMAT_VERSION, ShortestPaths, Snapshot, SsspOptions, UpdateMode, UpdatePolicy,
+    VERSION, Value, VersionId, amend, common_ancestor, diff, diff_by_content, execute, merge,
+    merge_at, query, rebase, revert,
 };
 
-use crate::args::Args;
+use crate::args::{Args, What};
 use crate::convert::{
     ApiError, attrs_json, base64_decode, base64_encode, diff_json, float, int, read_attrs,
     read_diff, read_int, read_params, uint, value_json,
 };
 use crate::json::{self, Json, obj};
-use crate::{datalog, library, ontology};
+use crate::{datalog, library, ontology, stream};
 
 /// An incremental index held by the session.
-enum Index {
+pub(crate) enum Index {
     Paths(ShortestPaths),
     Components(Components),
     PageRank(PageRankIndex),
@@ -27,6 +27,34 @@ enum Index {
     Standing(chronograph_core::StandingQuery),
     Shacl(chronograph_core::shacl::Validator),
     Reasoner(chronograph_core::ontology::Reasoner),
+}
+
+impl Index {
+    /// The index for `target`, a descendant of this index's version.
+    pub(crate) fn at(&self, target: &Snapshot) -> Result<Index, ApiError> {
+        Ok(match self {
+            Index::Paths(p) => Index::Paths(p.at(target)?),
+            Index::Components(c) => Index::Components(c.at(target)?),
+            Index::PageRank(p) => Index::PageRank(p.at(target)?),
+            Index::Datalog(d) => Index::Datalog(d.at(target)?),
+            Index::Standing(q) => Index::Standing(crate::standing::at(q, target)?),
+            Index::Shacl(v) => Index::Shacl(v.at(target)?),
+            Index::Reasoner(r) => Index::Reasoner(r.at(target)?),
+        })
+    }
+
+    /// How the index was last derived.
+    pub(crate) fn mode(&self) -> UpdateMode {
+        match self {
+            Index::Paths(p) => p.mode(),
+            Index::Components(c) => c.mode(),
+            Index::PageRank(p) => p.mode(),
+            Index::Datalog(d) => d.mode(),
+            Index::Standing(q) => q.mode(),
+            Index::Shacl(v) => v.mode(),
+            Index::Reasoner(r) => r.mode(),
+        }
+    }
 }
 
 /// What an operation produced, registered in the session only after the request passed every
@@ -41,6 +69,8 @@ enum Out {
     /// The snapshot committed by `execute` (with its parent when nothing changed, whose digest
     /// it shares) and the statement's result, added to the summary.
     Executed(Snapshot, Option<Snapshot>, Vec<(String, Json)>),
+    /// The last version of a stream of commits, with the indexes moved along.
+    Advanced(stream::Advanced),
     Index(Index),
     Release(Vec<u64>, Vec<u64>),
 }
@@ -195,26 +225,28 @@ fn content(s: &Snapshot) -> Result<Json, ApiError> {
     Ok(Json::Obj(entries))
 }
 
-/// Applies the `edits` list of a request to a fresh workspace. An error names the index of the
-/// failing edit; the caller then drops the workspace, so a request applies all edits or none.
-fn edit(g: &mut Graph, edits: Option<&Json>) -> Result<(), ApiError> {
-    let Some(edits) = edits else {
+/// Applies the `edits` list of a request, or of entry `commit` of `advance`, to a fresh
+/// workspace. An error names the index of the failing edit; the caller then drops the
+/// workspace, so a request applies all edits or none.
+pub(crate) fn edit(g: &mut Graph, a: &Args, commit: Option<usize>) -> Result<(), ApiError> {
+    let Some(edits) = a.opt("edits") else {
         return Ok(());
     };
     let Json::Arr(items) = edits else {
         return Err(ApiError::request(format!(
-            "request.edits must be an array, not {}",
+            "{} must be an array, not {}",
+            a.field("edits"),
             edits.type_name()
         )));
     };
     for (i, item) in items.iter().enumerate() {
-        apply_edit(g, item, i).map_err(|e| e.with("index", uint(i as u128)))?;
+        apply_edit(g, item, What::Edit(commit, i)).map_err(|e| e.with("index", uint(i as u128)))?;
     }
     Ok(())
 }
 
-fn apply_edit(g: &mut Graph, item: &Json, index: usize) -> Result<(), ApiError> {
-    let a = Args::new(item, format!("edits[{index}]"))?;
+fn apply_edit(g: &mut Graph, item: &Json, what: What) -> Result<(), ApiError> {
+    let a = Args::new(item, what)?;
     let attrs = |a: &Args| -> Result<Vec<(String, chronograph_core::Value)>, ApiError> {
         a.opt("attrs")
             .map(|j| read_attrs(j, &a.field("attrs")))
@@ -288,14 +320,19 @@ fn apply_edit(g: &mut Graph, item: &Json, index: usize) -> Result<(), ApiError> 
         }
         other => {
             return Err(ApiError::request(format!(
-                "edits[{index}]: unknown edit {other:?}"
+                "{}: unknown edit {other:?}",
+                a.what()
             )));
         }
     }
     Ok(())
 }
 
-fn commit(g: &mut Graph, message: &str, timestamp: Option<i64>) -> Result<Snapshot, ApiError> {
+pub(crate) fn commit(
+    g: &mut Graph,
+    message: &str,
+    timestamp: Option<i64>,
+) -> Result<Snapshot, ApiError> {
     Ok(match timestamp {
         Some(t) => g.commit_at(message, t)?,
         None => g.commit(message),
@@ -472,9 +509,11 @@ impl Session {
         // Snapshot summaries include the content digest unless the request opts out with
         // `"digest": false` (the field exists only for operations that return snapshots).
         let with_digest = match out {
-            Out::Snapshot(_) | Out::SameContent(..) | Out::MaybeSnapshot(_) | Out::Executed(..) => {
-                a.bool_or("digest", true)?
-            }
+            Out::Snapshot(_)
+            | Out::SameContent(..)
+            | Out::MaybeSnapshot(_)
+            | Out::Executed(..)
+            | Out::Advanced(_) => a.bool_or("digest", true)?,
             _ => true,
         };
         a.finish()?;
@@ -505,12 +544,21 @@ impl Session {
                 }
                 summary
             }
-            Out::Index(index) => {
-                self.next += 1;
-                let summary = index_summary(self.next, &index);
-                self.indexes.insert(self.next, index);
+            Out::Advanced(stream) => {
+                let d = compute(&stream.head);
+                let mut summary = self.add_snapshot(stream.head, d);
+                let indexes = stream
+                    .indexes
+                    .into_iter()
+                    .map(|(index, extra)| self.add_index(index, extra))
+                    .collect();
+                if let Json::Obj(entries) = &mut summary {
+                    entries.push(("versions".into(), uint(stream.versions as u128)));
+                    entries.push(("indexes".into(), Json::Arr(indexes)));
+                }
                 summary
             }
+            Out::Index(index) => self.add_index(index, Vec::new()),
             Out::Release(snapshots, indexes) => {
                 let mut released = 0u64;
                 for h in snapshots {
@@ -531,6 +579,16 @@ impl Session {
         summary
     }
 
+    fn add_index(&mut self, index: Index, extra: Vec<(String, Json)>) -> Json {
+        self.next += 1;
+        let mut summary = index_summary(self.next, &index);
+        if let Json::Obj(entries) = &mut summary {
+            entries.extend(extra);
+        }
+        self.indexes.insert(self.next, index);
+        summary
+    }
+
     fn snapshot(&self, a: &Args, key: &str) -> Result<Snapshot, ApiError> {
         let h = a.u64(key).map_err(|_| handle_error(a.field(key), None))?;
         self.snapshots
@@ -546,9 +604,10 @@ impl Session {
             .ok_or_else(|| handle_error(a.field(key), Some(h)))
     }
 
-    /// A list of handles to release, each a handle number (plain or `$int`), live in `live`,
-    /// listed once. Checked completely before anything is released, so a release either frees
-    /// every listed handle or fails with a `HandleError` naming the first bad entry.
+    /// A list of handles, each a handle number (plain or `$int`), live in `live`, listed once;
+    /// `release` and `advance` take them. Checked completely before anything happens, so a
+    /// request either finds every listed handle or fails with a `HandleError` naming the first
+    /// bad entry.
     fn handles(a: &Args, key: &str, live: impl Fn(u64) -> bool) -> Result<Vec<u64>, ApiError> {
         let Some(j) = a.opt(key) else {
             return Ok(Vec::new());
@@ -629,22 +688,31 @@ impl Session {
                 } else {
                     Graph::new(directed)
                 };
-                edit(&mut g, a.opt("edits"))?;
+                edit(&mut g, a, None)?;
                 let (message, t) = (a.str_or("message", "")?, a.opt_i64("timestamp")?);
                 Out::Snapshot(commit(&mut g, message, t)?)
             }
             "commit" => {
                 let parent = self.snapshot(a, "parent")?;
                 let mut g = parent.branch();
-                let edits = a.opt("edits");
-                edit(&mut g, edits)?;
+                edit(&mut g, a, None)?;
                 let (message, t) = (a.str_or("message", "")?, a.opt_i64("timestamp")?);
                 let child = commit(&mut g, message, t)?;
-                match edits {
+                match a.opt("edits") {
                     None => Out::SameContent(child, parent),
                     Some(Json::Arr(items)) if items.is_empty() => Out::SameContent(child, parent),
                     Some(_) => Out::Snapshot(child),
                 }
+            }
+            "advance" => {
+                let parent = self.snapshot(a, "parent")?;
+                let indexes = Self::handles(a, "indexes", |h| self.indexes.contains_key(&h))?;
+                let indexes: Vec<&Index> = indexes.iter().map(|h| &self.indexes[h]).collect();
+                Out::Advanced(stream::advance(a, parent, &indexes)?)
+            }
+            "without_history" => {
+                let s = self.snapshot(a, "snapshot")?;
+                Out::SameContent(s.without_history(), s)
             }
             "apply_diff" => {
                 let mut g = self.snapshot(a, "snapshot")?.branch();
@@ -765,7 +833,7 @@ impl Session {
             "execute" => {
                 let parent = self.snapshot(a, "parent")?;
                 let mut g = parent.branch();
-                edit(&mut g, a.opt("edits"))?;
+                edit(&mut g, a, None)?;
                 let text = a.str("query")?;
                 let params = a
                     .opt("params")
@@ -853,15 +921,17 @@ impl Session {
             }
             "index_at" => {
                 let target = self.snapshot(a, "snapshot")?;
-                Out::Index(match self.index(a, "index")? {
-                    Index::Paths(p) => Index::Paths(p.at(&target)?),
-                    Index::Components(c) => Index::Components(c.at(&target)?),
-                    Index::PageRank(p) => Index::PageRank(p.at(&target)?),
-                    Index::Datalog(d) => Index::Datalog(d.at(&target)?),
-                    Index::Standing(q) => Index::Standing(crate::standing::at(q, &target)?),
-                    Index::Shacl(v) => Index::Shacl(v.at(&target)?),
-                    Index::Reasoner(r) => Index::Reasoner(r.at(&target)?),
-                })
+                Out::Index(self.index(a, "index")?.at(&target)?)
+            }
+            "paths_changes" => {
+                let paths = |key: &str| match self.index(a, key)? {
+                    Index::Paths(p) => Ok(p),
+                    _ => Err(ApiError::request(format!(
+                        "{}: paths_changes needs a shortest_paths index",
+                        a.field(key)
+                    ))),
+                };
+                Out::Value(stream::paths_changes(paths("index")?, paths("other")?)?)
             }
             "index_read" => Out::Value(match self.index(a, "index")? {
                 Index::Paths(p) => match a.opt_str("node")? {

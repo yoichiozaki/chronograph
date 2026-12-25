@@ -18,7 +18,7 @@ impl Snapshot {
     /// The caller-supplied timestamp of this commit (see [`crate::Graph::commit_at`]), `None`
     /// if it was committed without one.
     pub fn timestamp(&self) -> Option<i64> {
-        self.inner.meta.timestamp
+        self.inner.meta.timestamp()
     }
 
     /// The parent version, rebuilt by undoing this commit (`O(k log k)` for its `k` changes,
@@ -109,7 +109,7 @@ impl Snapshot {
         let mut out = Vec::with_capacity(self.inner.meta.depth as usize + 1);
         let mut cur = Some(&*self.inner.meta);
         while let Some(meta) = cur {
-            out.push((meta.id(), meta.timestamp, &*meta.message));
+            out.push((meta.id(), meta.timestamp(), &*meta.message));
             cur = meta.parent.as_deref();
         }
         out.reverse();

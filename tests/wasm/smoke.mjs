@@ -276,6 +276,76 @@ check("incremental shortest paths move between versions", () => {
   assert.deepEqual(cg.call("index_read", { index: moved.index, node: "f" }), { distance: 2, path: ["a", "e", "f"] });
 });
 
+check("advance commits a stream, one version per entry, and moves indexes through it", () => {
+  const paths = cg.call("index", { snapshot: base.snapshot, kind: "shortest_paths", source: "a", policy: "dynamic" });
+  const parts = cg.call("index", { snapshot: base.snapshot, kind: "components", policy: "dynamic" });
+  const r = cg.call("advance", {
+    parent: base.snapshot,
+    commits: [
+      { edits: [{ op: "set_weight", u: "a", v: "c", weight: 9 }], message: "slower", timestamp: 1 },
+      { edits: [{ op: "remove_edge", u: "c", v: "d" }], message: "cut", timestamp: 2 },
+      { message: "nothing", timestamp: 3 },
+      { edits: [{ op: "add_edge", u: "a", v: "d", weight: 2n ** 60n }], message: "far", timestamp: 4 },
+    ],
+    indexes: [paths.index, parts.index],
+    watch: ["c", "f"],
+  });
+  assert.deepEqual([r.versions, r.depth, r.message], [4, 4, "far"]);
+  assert.deepEqual(cg.history(r.snapshot).map((e) => e.message), ["base", "slower", "cut", "nothing", "far"]);
+  const [p, c] = r.indexes;
+  assert.deepEqual(p.watched, [[0, "c", 3], [0, "f", 8], [1, "f", null], [3, "f", 2n ** 60n + 4n]]);
+  // The first change reaches more than half of the six labels, so that index is built anew.
+  assert.deepEqual([p.moves.incremental, p.moves.rebuild, c.count, "watched" in c], [3, 1, 1, false]);
+  const fresh = cg.call("index", { snapshot: r.snapshot, kind: "shortest_paths", source: "a" });
+  assert.deepEqual(cg.call("paths_changes", { index: fresh.index, other: p.index }), []);
+  assert.deepEqual(cg.call("paths_changes", { index: paths.index, other: p.index })[0], ["c", 2, 3]);
+  const handles = cg.call("handles");
+  assert.throws(
+    () => cg.call("advance", { parent: r.snapshot, commits: [{}, { edits: [{ op: "add_node", id: "a" }] }] }),
+    (e) => e.name === "NodeExistsError" && e.details.commit === 1 && e.details.index === 0,
+  );
+  assert.deepEqual(cg.call("handles"), handles);
+  cg.release([r.snapshot], [paths.index, parts.index, p.index, c.index, fresh.index]);
+});
+
+check("an endless stream needs no more memory when its history is cut", () => {
+  const n = 200;
+  const ring = [...Array(n).keys()];
+  let head = cg.create({
+    directed: false,
+    edits: [
+      ...ring.map((i) => ({ op: "add_node", id: `r${i}` })),
+      ...ring.map((i) => ({ op: "add_edge", u: `r${i}`, v: `r${(i + 1) % n}`, weight: 50 })),
+    ],
+  });
+  const start = cg.call("handles");
+  let index = cg.call("index", { snapshot: head.snapshot, kind: "shortest_paths", source: "r0", policy: "dynamic" });
+  let time = 0;
+  const run = (versions) => {
+    for (let done = 0; done < versions; done += 5000) {
+      const commits = Array.from({ length: 5000 }, () => {
+        const i = (time * 7919) % n;
+        const weight = 40 + ((time * 31) % 23);
+        return { edits: [{ op: "set_weight", u: `r${i}`, v: `r${(i + 1) % n}`, weight }], timestamp: time++ };
+      });
+      const r = cg.call("advance", { parent: head.snapshot, commits, indexes: [index.index], digest: false });
+      const cut = cg.call("without_history", { snapshot: r.snapshot, digest: false });
+      const moved = cg.call("index_at", { index: r.indexes[0].index, snapshot: cut.snapshot });
+      assert.deepEqual([moved.mode, moved.stats.changed_labels], ["incremental", 0]);
+      cg.release([head.snapshot, r.snapshot], [index.index, r.indexes[0].index]);
+      [head, index] = [cut, moved];
+    }
+  };
+  run(20_000);
+  const settled = cg.memoryBytes;
+  run(200_000);
+  assert.ok(cg.memoryBytes <= settled + 2 ** 20, `${cg.memoryBytes - settled} bytes more after 200,000 versions`);
+  assert.deepEqual([head.depth, head.timestamp], [0, 219_999]);
+  const fresh = cg.call("index", { snapshot: head.snapshot, kind: "shortest_paths", source: "r0" });
+  assert.deepEqual(cg.call("paths_changes", { index: fresh.index, other: index.index }), []);
+  cg.release([head.snapshot], [index.index, fresh.index]);
+  assert.equal(cg.call("handles").snapshots, start.snapshots - 1);
+});
 check("Datalog indexes follow versions and explain their facts", () => {
   const program = "reach(X, Y) :- edge(X, Y). reach(X, Z) :- reach(X, Y), edge(Y, Z).";
   const index = cg.call("index", { snapshot: base.snapshot, kind: "datalog", program, policy: "dynamic" });

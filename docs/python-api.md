@@ -74,6 +74,7 @@ assert list(base) == base.nodes() and len(base) == 4 and base.weight("Tokyo", "O
 | `history()` | `[(version_id, message), …]` from the root, oldest first. |
 | `timestamp`, `timeline()` | The commit's timestamp (`None` without one); `[(version_id, timestamp, message), …]` from the root. |
 | `parent()`, `ancestor(version_id)`, `as_of(timestamp)` | Earlier versions of this history, rebuilt from the deltas ([time travel](#time-travel-timestamps-ancestor-and-as_of)). |
+| `without_history()` | The same content as the root of a new history, `O(1)`: bounds the memory of an endless line of commits ([below](#endless-histories-without_history)). |
 | `is_ancestor_of(other)` | `True` for the same version or an ancestor. |
 | `content_digest()` | SHA-256 (hex) of the canonical content: directedness, nodes, weighted edges, attributes. Equal content gives equal digests in any lineage or process ([format](format.md#content-digest)). |
 | `commit_id` | SHA-256 (hex) of this version **and its whole history** (messages, timestamps and changes included); equal histories have equal IDs in every process, and a [repository](#repositories-durable-shared-histories) stores versions under it. |
@@ -253,6 +254,41 @@ assert cg.diff(in_august, closure).removed_edges == [("Tokyo", "Osaka", 150)]
 
 Timestamps must not decrease along history (`InvalidValueError`); a commit without one takes its
 parent's time for `as_of`. Rebuilding costs time proportional to the changes undone.
+
+### Endless histories: `without_history`
+
+Every snapshot keeps the changes of all commits before it, so a stream of commits that never ends
+needs ever more memory. `without_history()` starts a new history from the same content, in `O(1)`;
+the commits before it are freed when nothing refers to them any more. Indexes of the version move
+across with `at` at no cost:
+
+```python
+meter = cg.Graph(directed=False)
+meter.add_nodes(["plant", "relay", "home"])
+meter.add_edges([("plant", "relay", 20), ("relay", "home", 20)])
+now = meter.commit("start", timestamp=0)
+route = cg.sssp(now, "plant", policy="dynamic")
+kept = None
+for tick in range(1, 10_001):
+    meter.set_weight("plant", "relay", 20 + tick % 7)
+    now = meter.commit(timestamp=tick)
+    route = route.at(now)
+    if tick % 1_000 == 0:
+        kept, now = now, now.without_history()          # `kept` still opens the last 1,000 versions
+        route = route.at(now)
+        meter = now.branch()
+
+assert (now.depth, now.timestamp, now.parent_id) == (0, 10_000, None)
+assert route.distance_to("home") == 20 + 10_000 % 7 + 20
+assert kept is not None and kept.depth == 1_000
+earlier = kept.as_of(9_500)
+assert earlier is not None and earlier.weight("plant", "relay") == 20 + 9_500 % 7
+assert cg.diff(earlier, now).weight_changes == [("plant", "relay", 21, 24)]
+```
+
+`diff` works across the cut; `merge`, `rebase` and `common_ancestor` raise `LineageError`, because
+the two histories have no version in common
+([semantics](semantics.md#endless-histories-without_history)).
 
 ### Corrections: `rebase`, `amend`, `revert`
 

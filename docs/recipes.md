@@ -97,6 +97,59 @@ for i, batch in enumerate(feed):
     print(i, live.mode, live.stats["scanned_edges"], live.stats["reason"])
 ```
 
+## Follow a stream that never ends
+
+Give every event its own version, with exact answers in each, and still run for months: a snapshot
+keeps the changes of all commits before it, so start a new history every so often
+(`without_history`, `O(1)`) and keep the last versions of as many finished stretches as you want to
+be able to look back.
+
+```python
+from collections import deque
+
+STRETCH, KEEP = 1_000, 3                                  # events per history, finished histories kept
+
+city = cg.Graph(directed=False)
+city.add_nodes(["depot", "bridge", "tunnel", "shop"])
+city.add_edges([("depot", "bridge", 300), ("bridge", "shop", 200), ("depot", "tunnel", 250), ("tunnel", "shop", 270)])
+now = city.commit("start", timestamp=0)
+route = cg.sssp(now, "depot", policy="dynamic")
+finished: deque[cg.Snapshot] = deque(maxlen=KEEP)
+
+for second in range(1, 10_001):                           # one speed measurement per second
+    road = ("depot", "bridge") if second % 2 else ("tunnel", "shop")
+    city.set_weight(*road, 240 + second * 37 % 120)
+    now = city.commit(timestamp=second)
+    route = route.at(now)                                 # exact after every single event
+    if second % STRETCH == 0:
+        finished.append(now)                              # drops the oldest stretch
+        now = now.without_history()
+        route = route.at(now)                             # moves along for free
+        city = now.branch()
+
+
+def at(second: int) -> cg.Snapshot:
+    """The graph as it was, if it is still kept."""
+    for last in [now, *reversed(finished)]:
+        if (found := last.as_of(second)) is not None:
+            return found
+    raise LookupError(second)
+
+
+assert at(7_500).timestamp == 7_500
+assert at(9_999).weight("depot", "bridge") == 240 + 9_999 * 37 % 120
+assert route.distances() == cg.sssp(now, "depot").distances()
+try:
+    at(6_000)                                             # the last three stretches begin at 7,000
+except LookupError:
+    pass
+else:
+    raise AssertionError("only three stretches are kept")
+```
+
+[Constellation](constellation.md) runs like this in a browser, with tens of thousands of events per
+second.
+
 ## Distances to a destination (reverse index)
 
 For "how far is every node from the airport" in a directed graph, index the reversed direction

@@ -37,6 +37,7 @@ mod rdf;
 mod shacl;
 mod sparql;
 mod standing;
+mod stream;
 
 use std::cell::RefCell;
 

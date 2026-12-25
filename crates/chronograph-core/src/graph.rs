@@ -403,12 +403,7 @@ impl Pending {
             })
             .collect();
         edge_attrs.sort_unstable_by(|x, y| (x.u, x.v, &x.key).cmp(&(y.u, y.v, &y.key)));
-        CommitDelta {
-            nodes: nodes.into(),
-            edges: edges.into(),
-            node_attrs: node_attrs.into(),
-            edge_attrs: edge_attrs.into(),
-        }
+        CommitDelta::new(nodes, edges, node_attrs, edge_attrs)
     }
 }
 
@@ -1685,10 +1680,11 @@ impl Graph {
             depth,
             parent,
             merged: self.merging.take(),
+            continues: None,
             message: message.into(),
             delta,
-            timestamp,
             time,
+            stamped: timestamp.is_some(),
             bound: self.state.bound,
             weight_bound: self.state.weight_bound,
             commit_id: OnceLock::new(),
@@ -1741,7 +1737,7 @@ impl Graph {
             }
         }
         self.apply_bucket_ops(ops, names);
-        for group in delta.node_attrs.chunk_by(|a, b| a.node == b.node) {
+        for group in delta.node_attrs().chunk_by(|a, b| a.node == b.node) {
             let h = group[0].node;
             let mut map: Attrs = self
                 .state
@@ -1754,7 +1750,7 @@ impl Graph {
             self.write_node_attrs(h, Some(Arc::new(map)));
         }
         // Sorted by (u, v, key): the edges of one owner are adjacent.
-        for owner in delta.edge_attrs.chunk_by(|a, b| a.u == b.u) {
+        for owner in delta.edge_attrs().chunk_by(|a, b| a.u == b.u) {
             let mut maps = Vec::new();
             for group in owner.chunk_by(|a, b| a.v == b.v) {
                 let edge = (group[0].u, group[0].v);
@@ -1840,6 +1836,80 @@ fn holds_all(map: Option<&Attrs>, sets: &[AttrWrite]) -> bool {
 }
 
 impl Snapshot {
+    /// The same content as the root of a history of its own: a new version with this version's
+    /// content, message and time, but no parent. `O(1)`; all storage is shared.
+    ///
+    /// A snapshot keeps the changes of every commit before it, which is what makes time travel,
+    /// histories and diffs possible. A line of commits that never ends therefore needs ever
+    /// more memory. Starting a new history now and then bounds it: the old commits are freed as
+    /// soon as no other snapshot, workspace or index refers to them, and a snapshot kept from
+    /// before still opens everything up to it.
+    ///
+    /// * An index of this version moves to the new version and to its descendants with `at()`
+    ///   as if they were descendants of this one; the step itself costs nothing.
+    /// * The new history begins here: [`Snapshot::history`], [`Snapshot::as_of`],
+    ///   [`Snapshot::ancestor`] and [`crate::revert`] know nothing before it, and content
+    ///   present in the root counts as added by it, as for every root. The root's
+    ///   [`Snapshot::timestamp`] is the time of this version (its own timestamp or that of its
+    ///   nearest timestamped ancestor), so times still never decrease.
+    /// * Versions before and after the cut have no common ancestor: [`crate::merge`],
+    ///   [`crate::rebase`] and [`crate::common_ancestor`] fail with `UnrelatedLineage`.
+    ///   [`crate::diff`] still works; it compares the contents instead.
+    ///
+    /// Node IDs that the lineage has ever seen stay in its symbol table, so a stream that keeps
+    /// inventing new IDs still grows by those.
+    ///
+    /// ```
+    /// use chronograph_core::{Graph, ShortestPaths};
+    ///
+    /// let mut g = Graph::undirected();
+    /// g.add_nodes(["a", "b", "c"])?;
+    /// g.add_edges([("a", "b", 5), ("b", "c", 5)])?;
+    /// let mut paths = ShortestPaths::build(&g.commit("start"), "a")?;
+    /// for tick in 1..=1000 {
+    ///     g.set_weight("a", "b", 5 + tick % 7)?;
+    ///     let mut now = g.commit_at("", tick as i64)?;
+    ///     paths = paths.at(&now)?;
+    ///     if tick % 100 == 0 {
+    ///         now = now.without_history(); // the last 100 versions at most are kept
+    ///         paths = paths.at(&now)?;
+    ///         g = now.branch();
+    ///     }
+    /// }
+    /// let last = paths.snapshot();
+    /// assert_eq!((last.depth(), last.timestamp()), (0, Some(1000)));
+    /// assert_eq!(paths.distance_to("c")?, Some(5 + 1000 % 7 + 5));
+    /// # Ok::<(), chronograph_core::Error>(())
+    /// ```
+    pub fn without_history(&self) -> Snapshot {
+        let old = &*self.inner;
+        let meta = VersionMeta {
+            lineage_id: old.lineage.id,
+            seq: old.lineage.next_seq(),
+            depth: 0,
+            parent: None,
+            merged: None,
+            continues: old.meta.successor(),
+            message: old.meta.message.clone(),
+            delta: CommitDelta::default(),
+            time: old.meta.time,
+            stamped: true,
+            bound: old.meta.bound,
+            weight_bound: old.meta.weight_bound,
+            commit_id: OnceLock::new(),
+        };
+        Snapshot {
+            inner: Arc::new(SnapshotInner {
+                lineage: old.lineage.clone(),
+                meta: Arc::new(meta),
+                state: old.state.clone(),
+                digest: old.digest.clone(),
+                frozen: old.frozen.clone(),
+                sparql: old.sparql.clone(),
+            }),
+        }
+    }
+
     /// The version `target` of this snapshot's history, rebuilt by undoing the commits after it,
     /// newest first, sharing all untouched storage with this snapshot: per commit
     /// `O(changes · log changes)` plus the sizes of the buckets it touches, each rebuilt once.
@@ -2292,7 +2362,7 @@ impl Snapshot {
         let mut cur = Some(&*self.inner.meta);
         let mut root = &*self.inner.meta;
         while let Some(meta) = cur {
-            let changes = &meta.delta.node_attrs;
+            let changes = &meta.delta.node_attrs();
             if let Ok(i) = changes.binary_search_by(|c| (c.node, &*c.key).cmp(&(h, key))) {
                 out.push((
                     meta.id(),
@@ -2336,7 +2406,7 @@ impl Snapshot {
         let mut cur = Some(&*self.inner.meta);
         let mut root = &*self.inner.meta;
         while let Some(meta) = cur {
-            let changes = &meta.delta.edge_attrs;
+            let changes = &meta.delta.edge_attrs();
             if let Ok(i) =
                 changes.binary_search_by(|c| (c.u, c.v, &*c.key).cmp(&(edge.0, edge.1, key)))
             {
@@ -2634,16 +2704,9 @@ impl StorageFootprint {
 
 /// Heap bytes of one commit's metadata and change set (attribute keys and values excluded).
 fn history_bytes(meta: &VersionMeta) -> u64 {
-    fn boxed<T>(items: &[T]) -> u64 {
-        std::mem::size_of_val(items) as u64
-    }
-    let d = &meta.delta;
+    let id = meta.commit_id.get().map_or(0, |id| size_of_val(&**id));
     crate::pvec::arc_bytes::<VersionMeta>()
-        + boxed(&d.nodes)
-        + boxed(&d.edges)
-        + boxed(&d.node_attrs)
-        + boxed(&d.edge_attrs)
-        + meta.message.len() as u64
+        + (meta.delta.heap_bytes() + id + meta.message.len()) as u64
 }
 
 impl Snapshot {

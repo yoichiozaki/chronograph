@@ -498,7 +498,7 @@ fn first_removal(
     let names = target.names();
     let data = Data::new(target, graph);
     for meta in path {
-        for ch in meta.delta.edge_attrs.iter() {
+        for ch in meta.delta.edge_attrs().iter() {
             if ch.before.is_none() || ch.after.is_some() {
                 continue;
             }
