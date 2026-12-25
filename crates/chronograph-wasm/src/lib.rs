@@ -23,6 +23,10 @@
 //! instance (`unreachable` trap); the API never panics on malformed requests, but a host should
 //! treat a trap as fatal and instantiate the module again.
 
+#![doc(
+    html_logo_url = "https://yoichiozaki.github.io/chronograph/assets/icon.svg",
+    html_favicon_url = "https://yoichiozaki.github.io/chronograph/assets/icon.svg"
+)]
 #![warn(missing_docs)]
 
 mod api;

@@ -38,6 +38,8 @@ RUSTDOC = ROOT / "target" / "doc"
 # Chronograph's license files, shipped next to the engine and its JavaScript wrapper.
 LICENSES = ("LICENSE-MIT", "LICENSE-APACHE")
 REPO = "https://github.com/yoichiozaki/chronograph"
+SITE = "https://yoichiozaki.github.io/chronograph"
+TAGLINE = "Chronograph: versioned graphs for what-if questions"
 NAV = [
     ("Overview", "index.html"),
     ("Playground", "playground/index.html"),
@@ -103,7 +105,7 @@ PAGES = {
 }
 
 # Pictures in site/ are shown from the built site; links to other files there lead to their source.
-PICTURES = {".jpg", ".png"}
+PICTURES = {".jpg", ".png", ".svg"}
 
 ENGINE_NOTICES = """\
 Third-party notices for the Chronograph WebAssembly module
@@ -227,9 +229,17 @@ def rewrite_link(target: str, source: str) -> str:
     return f"{REPO}/{kind}/main/{rel}" + (f"#{anchor}" if anchor else "")
 
 
+def icons(up: str) -> str:
+    """The icon as every page names it; scripts/icons.mjs makes the pictures from the SVG file."""
+    return f"""<link rel="icon" href="{up}assets/icon.svg" type="image/svg+xml" sizes="any">
+<link rel="icon" href="{up}assets/icon-48.png" type="image/png" sizes="48x48">
+<link rel="apple-touch-icon" href="{up}assets/icon-180.png">"""
+
+
 def render(source: str, out_root: Path) -> None:
     text = (ROOT / source).read_text(encoding="utf-8")
     text = re.sub(r"\]\(([^)\s]+)\)", lambda m: f"]({rewrite_link(m.group(1), source)})", text)
+    text = re.sub(r'(<img src=")([^"]+)', lambda m: m.group(1) + rewrite_link(m.group(2), source), text)
     body = markdown.markdown(text, extensions=["fenced_code", "tables", "toc", "sane_lists"])
     out = out_root / PAGES[source]
     depth = len(Path(PAGES[source]).parent.parts)
@@ -237,14 +247,20 @@ def render(source: str, out_root: Path) -> None:
     nav = "".join(
         f'<a href="{href if href.startswith("http") else up + href}">{html.escape(name)}</a>' for name, href in NAV
     )
-    title = re.search(r"^#\s+(.+)$", text, re.M)
+    heading = re.search(r"^#\s+(.+)$", text, re.M)
+    title = f"{heading.group(1)} — Chronograph" if heading and source != "README.md" else TAGLINE
+    brand = f'<img src="{up}assets/icon.svg" alt="" width="24" height="24">'
     version = project_version()
     source_link = f'<a href="{REPO}/blob/main/{source}">{source}</a>'
     page = f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{html.escape(title.group(1) if title else "Chronograph")} — Chronograph</title>
+<title>{html.escape(title)}</title>
+<meta property="og:title" content="{html.escape(title)}">
+<meta property="og:image" content="{SITE}/assets/card.jpg">
+<meta name="twitter:card" content="summary_large_image">
+{icons(up)}
 <link rel="stylesheet" href="{up}assets/style.css"></head>
-<body><header class="top"><a class="brand" href="{up}index.html">Chronograph</a><nav>{nav}</nav></header>
+<body><header class="top"><a class="brand" href="{up}index.html">{brand}Chronograph</a><nav>{nav}</nav></header>
 <main class="doc">{body}</main>
 <footer class="foot">Chronograph {version} (unreleased) · MIT OR Apache-2.0. Source: {source_link}.</footer>
 </body></html>"""

@@ -1246,3 +1246,18 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     - Rejected: a recording of a run (nothing to rewind to that was not recorded, no what-if, and no
       measurement of the visitor's machine); precomputed tables (the point is that they are not);
       merging the branch back (a failure is nothing to merge).
+77. **The icon is one SVG file.** A chronograph is a stopwatch, and the library computes graphs: the
+    stopwatch's ring carries nodes, and its hands are an edge that ends in one. The ring is time, the
+    white nodes are versions, and the hands are the way to the version one asks about.
+    - **On a badge of its own**, so that one file serves light and dark pages, tabs and the README. A
+      drawing without a background would need two versions, and GitHub's README a way to choose.
+    - **The same drawing at all sizes.** At 16 pixels it is still a stopwatch; a bolder drawing for small
+      sizes was hardly better and would have to be kept in step.
+    - **Few pictures made from it**: one for browsers without SVG icons, one for home screens (without
+      round corners, which those cut themselves) and the card of shared links. `scripts/icons.mjs` draws
+      them in a browser, so nothing needs an image library; each names the digest of the icon that it
+      was made from, and the tests of the site compare it with the current one. The bytes cannot be
+      compared, because the card's text depends on the fonts of the machine.
+    - Rejected: a generated painting (no vector, no small sizes, and nobody can correct a line of it);
+      nodes at four and eight o'clock (the feet of an alarm clock); a node under the crown (a head with
+      a hat); hands at ten past ten (a face); a web app manifest (the pages are not an app to install).

@@ -2,6 +2,23 @@
 Evidence-backed status. Superseded results are marked *stale*. Raw logs live under ignored `build/evidence/`
 and benchmark data under ignored `build/bench/`.
 
+## Icon (2026-12-26)
+
+The owner asked for an icon of the project, placed in the README, on the documentation site and wherever else it belongs
+(decision 77).
+
+| Item | State | Evidence |
+|---|---|---|
+| The drawing, `site/assets/icon.svg`: a stopwatch that is a graph | done | compared with 20 other candidates from 16 to 420 pixels on light and dark |
+| README; header and tab of all 34 pages of the site; home screens; cards of shared links; Rust API | PASS | `tests/site/test_build_site.py`: 10 tests, two of them new; 4 of 4 deliberate omissions caught |
+| No page makes a browser ask for `/favicon.ico` any more, which was a 404 on the live site | PASS | the three page checks (27, 52 and 38), whose harness no longer excuses that request |
+| The picture of Constellation in the README shows the icon | done | taken again from the running page: 52,100 versions per second |
+| GitHub's own preview of links to the repository | BLOCKED | GitHub has no interface for it: Settings, General, Social preview, upload `site/assets/card.jpg` |
+
+Local verification: `python scripts/verify.py --profile quick` PASS 18/18 (`build/evidence/quick-20261225T181502Z`), the
+documentation gate of CI, and `node tests/wasm/smoke.mjs` (28 + 8 + 20 checks).
+
+Next command after changing the drawing: `node scripts/icons.mjs`.
 ## Constellation: a version per event (2026-12-25)
 
 The owner wanted to see a graph that changes far more violently and often, because that is what the library is for.

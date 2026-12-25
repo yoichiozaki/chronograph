@@ -26,6 +26,8 @@ const TYPES = {
   ".ttl": "text/turtle; charset=utf-8",
   ".txt": "text/plain; charset=utf-8",
   ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
 };
 const KEYS = { " ": 32, ArrowDown: 40, ArrowLeft: 37, ArrowRight: 39, ArrowUp: 38, End: 35, Enter: 13, Home: 36, PageDown: 34, PageUp: 33, Tab: 9 };
 
@@ -58,9 +60,9 @@ function serve(root) {
     }
     if (existsSync(path) && statSync(path).isDirectory()) path = join(path, "index.html");
     if (!existsSync(path)) {
-      const icon = url.pathname === "/favicon.ico";
-      if (!icon) missing.push(url.pathname);
-      res.writeHead(icon ? 204 : 404).end();
+      // Also /favicon.ico, which browsers ask for when a page names no icon.
+      missing.push(url.pathname);
+      res.writeHead(404).end();
       return;
     }
     res.writeHead(200, { "content-type": TYPES[extname(path)] ?? "application/octet-stream", "cache-control": "no-store" });
@@ -221,7 +223,7 @@ export async function browserChecks({ name, site: directory, needs, size = [1366
       if (type === "error") errors.push(args.map((a) => a.value ?? a.description).join(" "));
     });
     cdp.on("Log.entryAdded", ({ entry }) => {
-      if (entry.level === "error" && !entry.url?.endsWith("/favicon.ico")) errors.push(entry.text);
+      if (entry.level === "error") errors.push(entry.text);
     });
     await Promise.all([cdp.send("Network.enable"), cdp.send("Runtime.enable"), cdp.send("Log.enable"), cdp.send("Page.enable")]);
     const evaluate = async (expression) => {

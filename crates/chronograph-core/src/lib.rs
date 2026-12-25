@@ -54,6 +54,10 @@
 //!
 //! Semantics, complexity and correctness arguments are documented in the repository's
 //! `docs/semantics.md` and `docs/algorithms.md`.
+#![doc(
+    html_logo_url = "https://yoichiozaki.github.io/chronograph/assets/icon.svg",
+    html_favicon_url = "https://yoichiozaki.github.io/chronograph/assets/icon.svg"
+)]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 

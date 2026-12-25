@@ -55,4 +55,7 @@ build/devvenv/bin/python -m unittest discover -s tests/python -t tests/python
   `text` block for output or pseudo-code.
 - Benchmarks: never edit raw results; regenerate tables with `scripts/bench_report.py`; report
   adverse cases.
+- The icon is [`site/assets/icon.svg`](site/assets/icon.svg). After changing it run
+  `node scripts/icons.mjs` (needs a Chromium-family browser), which makes the pictures for home
+  screens, for cards of shared links and for browsers without SVG icons.
 - Keep pull requests focused; CI must be green on all matrix entries.

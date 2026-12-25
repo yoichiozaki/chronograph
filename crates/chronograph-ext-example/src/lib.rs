@@ -9,6 +9,10 @@
 //! keep the cheap-branch property: the work and the new state of an update depend on the change,
 //! not on the size of the graph. The histogram stores no per-node data; it reads the degrees of
 //! the nodes a change touched from the target version.
+#![doc(
+    html_logo_url = "https://yoichiozaki.github.io/chronograph/assets/icon.svg",
+    html_favicon_url = "https://yoichiozaki.github.io/chronograph/assets/icon.svg"
+)]
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;

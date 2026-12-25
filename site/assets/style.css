@@ -11,13 +11,16 @@
 body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.6 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
 a { color: var(--accent); }
 .top { position: sticky; top: 0; z-index: 10; display: flex; gap: 1.5rem; align-items: center; padding: .7rem 1.5rem; background: color-mix(in srgb, var(--panel) 92%, transparent); backdrop-filter: blur(6px); border-bottom: 1px solid var(--line); flex-wrap: wrap; }
-.top .brand { font-weight: 800; text-decoration: none; color: var(--text); letter-spacing: .01em; }
+.top .brand { display: inline-flex; align-items: center; gap: .5rem; font-weight: 800; text-decoration: none; color: var(--text); letter-spacing: .01em; }
 .top nav { display: flex; gap: 1rem; flex-wrap: wrap; font-size: .92rem; }
 .top nav a { text-decoration: none; }
 main { max-width: 1240px; margin: 0 auto; padding: 1.5rem; }
 main.doc { max-width: 920px; }
 .doc h1, .doc h2, .doc h3 { line-height: 1.25; }
-.doc img { max-width: 100%; height: auto; border: 1px solid var(--line); border-radius: 10px; }
+.doc img { max-width: 100%; height: auto; }
+.doc a > img { border: 1px solid var(--line); border-radius: 10px; }
+.doc img[align=right] { margin: .4rem 0 .6rem 1.6rem; }
+@media (max-width: 640px) { .doc img[align=right] { width: 5rem; margin: 0 0 .4rem 1rem; } }
 .doc h2 { margin-top: 2.2rem; padding-bottom: .3rem; border-bottom: 1px solid var(--line); }
 pre { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: .9rem 1rem; overflow: auto; font-size: .86rem; }
 code { font-family: var(--mono); font-size: .92em; }

@@ -8,10 +8,12 @@ Each test builds into a fresh directory under build/ with a stand-in engine; rus
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import re
 import shutil
+import struct
 import sys
 import tempfile
 import unittest
@@ -192,6 +194,41 @@ class SiteBuild(unittest.TestCase):
         card = re.search(r'property="og:image" content="https://yoichiozaki\.github\.io/chronograph/([^"]+)"', page)
         assert card is not None
         self.assertTrue((self.out / card.group(1)).is_file())
+
+    def test_every_page_shows_the_icon(self) -> None:
+        engine = self.tmp / "chronograph_wasm.wasm"
+        engine.write_bytes(ENGINE)
+        code, err = self.build(engine)
+        self.assertEqual(code, 0, err)
+        pages = sorted(self.out.rglob("*.html"))
+        self.assertGreater(len(pages), len(build_site.PAGES))
+        for page in pages:
+            with self.subTest(page.relative_to(self.out).as_posix()):
+                text = page.read_text(encoding="utf-8")
+                named = dict(re.findall(r'<link rel="(icon|apple-touch-icon)" href="([^"]+)"', text))
+                shown = re.findall(r'<a class="brand"[^>]*><img src="([^"]+)" alt=""', text)
+                self.assertEqual((len(named), len(shown)), (2, 1))
+                for picture in (*named.values(), *shown):
+                    self.assertEqual((page.parent / picture).resolve().parent, self.out.resolve() / "assets")
+                    self.assertTrue((page.parent / picture).is_file(), picture)
+                # Cards of shared links need the full address.
+                card = re.search(rf'property="og:image" content="{re.escape(build_site.SITE)}/([^"]+)"', text)
+                assert card is not None
+                self.assertTrue((self.out / card[1]).is_file(), card[1])
+        self.assertIn('<img src="assets/icon.svg" alt="" width="128"', (self.out / "index.html").read_text("utf-8"))
+        # The Rust API pages name it by its address on the site.
+        for crate in ("core", "wasm", "ext-example"):
+            text = (ROOT / "crates" / f"chronograph-{crate}" / "src" / "lib.rs").read_text(encoding="utf-8")
+            self.assertEqual(text.count(f'"{build_site.SITE}/assets/icon.svg"'), 2, crate)
+
+    def test_the_pictures_are_made_from_the_current_icon(self) -> None:
+        assets = ROOT / "site" / "assets"
+        digest = hashlib.sha256((assets / "icon.svg").read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+        for name, size in {"icon-48.png": (48, 48), "icon-180.png": (180, 180), "card.jpg": None}.items():
+            picture = (assets / name).read_bytes()
+            self.assertIn(f"icon.svg sha256 {digest}".encode(), picture, f"run `node scripts/icons.mjs` ({name})")
+            if size:
+                self.assertEqual(struct.unpack(">II", picture[16:24]), size, name)
 
     def test_stale_ontology_studio_data_stops_the_build(self) -> None:
         engine = self.tmp / "chronograph_wasm.wasm"
