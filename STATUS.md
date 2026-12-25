@@ -17,7 +17,7 @@ visitor's browser: every event is a commit, and the fastest routes are exact in 
 | 3 new mutation controls, 116 in all | PASS | `build/evidence/mutation-controls-20261225T122558Z`: all three caught |
 | The model in JavaScript (`orbits.js`) and in Python (`examples/constellation.py`), no shared code | PASS | the same first 3,407 events, byte for byte; a geometry test found laser links that led through the Earth, which are gone |
 | Versions, clock, rewinding and branches (`network.js`) | PASS | `node tests/site/constellation.mjs`: 15 tests against independent computations; 35 of 37 hand-written mutants caught, the other 2 change nothing |
-| The page | PASS | `node tests/site/constellation_browser.mjs build/site`: 26 checks; 10 of 10 runs with a graphics card, 6 of 6 without one on four and two slow cores; 5 of 5 mutants of the drawing caught. By hand in Firefox 162 and WebKit 27.2 (Playwright's builds): both keep up with 30 times real time |
+| The page | PASS | `node tests/site/constellation_browser.mjs build/site`: 27 checks; 17 of 17 runs with a graphics card, 12 of 12 without one on four and two slow cores; 5 of 5 mutants of the drawing caught. By hand in Firefox 162 and WebKit 27.2 (Playwright's builds): both keep up with 30 times real time |
 | Hours on end | PASS | four hours of network time under Node.js, 24.5 million versions: 116.1 MiB in the engine after the first half hour and after the last, the same speed, no table wrong |
 
 Measured on performance cores (i7-12700K, Windows 11), one thread, exact routes included:
@@ -45,7 +45,7 @@ Found on the way:
   second, in the quick profile, when a control no longer applies, names no test or is missing from the documentation.
 
 Local verification:
-- `python scripts/verify.py --profile quick`: PASS 18/18 (`build/evidence/quick-20261225T162547Z`), 881 Rust tests passed, 5 ignored.
+- `python scripts/verify.py --profile quick`: PASS 18/18 (`build/evidence/quick-20261225T163436Z`), 881 Rust tests passed, 5 ignored.
 - `--profile dist --pythons 3.13`: PASS 24/24 (`build/evidence/dist-20261225T130907Z`), 524 Python tests ran, 1 skipped.
   Only the README, documentation, `scripts/build_site.py` and `tests/site` changed after it.
 - The CI documentation gate (`RUSTDOCFLAGS=-D warnings cargo doc ...`): pass.

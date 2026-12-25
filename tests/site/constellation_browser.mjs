@@ -154,8 +154,11 @@ await browserChecks(
     check("the keyboard moves through time and turns the globe", still.filter((x, i) => Math.abs(x - turned[i]) > 12).length > 2000);
 
     // A phone.
+    const pulse = `(() => { const b = document.getElementById("pulse").getBoundingClientRect(); return b.height > 0 && b.bottom + scrollY < innerHeight / 2 && ${text("pulse")} === ${text("rate")}; })()`;
+    const beside = await evaluate(pulse);
     await t.emulate({ size: [360, 780], scale: 2 });
     await t.sleep(400);
+    check("a small screen shows the counter at once, a large one only in the panel", !beside && (await evaluate(pulse)));
     const wide = await evaluate(`document.documentElement.scrollWidth - document.documentElement.clientWidth`);
     check("nothing sticks out on a small screen", wide <= 0, `${wide} px`);
     await t.audit("and everything still has a name there");

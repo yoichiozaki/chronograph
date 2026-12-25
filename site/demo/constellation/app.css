@@ -46,6 +46,10 @@ main.sky { display: grid; grid-template-columns: minmax(0, 1fr) 24.5rem; grid-te
 .card h3 { margin: 0 0 .2rem; font-size: .95rem; }
 .card p { margin: 0; color: var(--muted); }
 
+/* the counter once more on the stage, on screens where the panel stands below it */
+.pulse { display: none; position: absolute; right: 1.4rem; top: 1rem; margin: 0; text-align: right; color: var(--muted); font-size: .76rem; line-height: 1.25; pointer-events: none; }
+.pulse b { display: block; color: var(--text); font-size: 1.9rem; line-height: 1.05; letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
+
 /* the what-if stands on the stage, or below it on small screens */
 .what-if { grid-area: 1 / 1; align-self: end; justify-self: start; z-index: 1; width: 20.6rem; margin: 0 0 2.9rem 1.4rem; text-shadow: 0 1px 6px #000, 0 0 3px #000; }
 .what-if h2 { margin: 0; font-size: .98rem; font-weight: 650; }
@@ -124,6 +128,7 @@ fieldset.mode { min-width: 0; margin-inline: 0; margin-bottom: 0; padding: 0; bo
 @media (max-width: 1080px) {
   main.sky { display: flex; flex-direction: column; height: auto; min-height: 0; }
   .stage { flex: none; height: clamp(24rem, 64vh, 46rem); }
+  .pulse { display: block; }
   .what-if { order: 1; align-self: stretch; width: auto; margin: 0; padding: .8rem 1.4rem .9rem; border-top: 1px solid var(--line); background: var(--panel); }
   .transport { order: 2; border-bottom: 1px solid var(--line); }
   .panel { order: 3; display: grid; grid-template-columns: repeat(auto-fit, minmax(19rem, 1fr)); gap: 1.2rem 1.8rem; border-left: 0; }
@@ -132,8 +137,10 @@ fieldset.mode { min-width: 0; margin-inline: 0; margin-bottom: 0; padding: 0; bo
 @media (max-width: 640px) {
   .top { position: static; }
   .title { left: 1rem; top: .8rem; max-width: calc(100% - 2rem); }
-  .title h1 { font-size: 1.4rem; }
+  .title h1 { margin-bottom: .8rem; font-size: 1.4rem; }
   .title p { font-size: .8rem; line-height: 1.4; }
+  .pulse { right: 1rem; top: .7rem; font-size: .7rem; }
+  .pulse b { font-size: 1.4rem; }
   .legend { left: 1rem; gap: 0 .8rem; font-size: .7rem; }
   .labels span { font-size: .72rem; }
   .what-if { padding-inline: 1rem; }

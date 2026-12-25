@@ -446,6 +446,9 @@ function drawNumbers() {
     write($("rate"), number.format(frame.kept));
     write($("rate-unit"), "versions can be opened: drag the timeline");
   }
+  // The same on the stage, where the panel is not beside it.
+  write($("pulse"), $("rate").textContent);
+  write($("pulse-unit"), playing && frame.live ? "versions per second" : "versions to open");
   write($("per-version"), stats.perVersion ? micro(stats.perVersion) : "–");
   write($("from-scratch"), stats.fromScratch ? micro(stats.fromScratch) : "–");
   write($("versions"), number.format(frame.versions));
