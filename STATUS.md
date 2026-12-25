@@ -52,6 +52,18 @@ Local verification:
 - `node tests/wasm/smoke.mjs`: 28 + 8 + 20 checks. On the built site: Resilience Lab 17 tests and 52 checks,
   Ontology Studio 38 checks.
 
+Evidence for `main` at `45ca988`:
+- **CI run 51815648406: 23 of 23 jobs pass.** The full profile passed 49/49 (`full-20261225T163758Z`): 1,000 + 1,000
+  histories, 116 of 116 mutation controls caught (2,252 s), 94.65% line coverage (60,644 of 64,073 lines), 524 Python
+  tests.
+- **macOS run 51815648480: pass**, on the second attempt. No runner took the first; Retry started it again by itself.
+- **Pages run 51815648419** ran the 15 tests and 27 checks on the runner, whose page made 43,200 versions per second
+  without a graphics card, and deployed the site.
+- **The live page** (headless Chrome, 1440 × 900): running after 0.8 s; 51,800 versions per second at 30 times real time
+  and 133,900 as fast as it goes; in a storm 3,174 satellites were gone on the branch, 110 cities 25.03 ms further away
+  and 9 cut off; no table differed from a fresh one. On 390 × 844 it made 51,300, and the number stands on the first
+  screen. The only failed request was the domain's `/favicon.ico`, which no page names.
+
 Next commands: `node scripts/bench_constellation.mjs` and `python examples/constellation.py --seconds 60` for the
 measurements; the page checks as in docs/verification.md.
 ## CI: macOS runners (2026-12-23)
