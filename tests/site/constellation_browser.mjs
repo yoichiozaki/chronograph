@@ -103,7 +103,7 @@ await browserChecks(
     await t.mouse("mousePressed", box[0] + box[2] * 0.9, box[1] + 40);
     await t.mouse("mouseMoved", box[0] + box[2] * 0.93, box[1] + 40);
     await t.mouse("mouseReleased", box[0] + box[2] * 0.93, box[1] + 40);
-    await until(`/opened in [\\d.]+ ms/.test(${text("strip-title")})`, "a version of the past");
+    await until(`/opened in ([\\d.]+ ms|less than a millisecond)/.test(${text("strip-title")})`, "a version of the past");
     const past = await settled(text("clock"));
     const at = Number(await evaluate(`document.getElementById("strip").getAttribute("aria-valuenow")`));
     check("dragging the timeline opens an older version and pauses", past === (await evaluate(text("clock"))) && at < newest + 5 && (await evaluate(`${text("pace")} === "paused" && !document.getElementById("live").disabled`)), `${past}, ${at} of ${newest}`);

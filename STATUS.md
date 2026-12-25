@@ -16,8 +16,9 @@ visitor's browser: every event is a commit, and the fastest routes are exact in 
 | 221 instead of 270 bytes per version | PASS | [performance](docs/performance.md#a-version-per-event-05) |
 | 3 new mutation controls, 116 in all | PASS | `build/evidence/mutation-controls-20261225T122558Z`: all three caught |
 | The model in JavaScript (`orbits.js`) and in Python (`examples/constellation.py`), no shared code | PASS | the same first 3,407 events, byte for byte; a geometry test found laser links that led through the Earth, which are gone |
-| Versions, clock, rewinding and branches (`network.js`) | PASS | `node tests/site/constellation.mjs`: 13 tests against independent computations; 32 of 34 hand-written mutants caught, the other 2 change nothing |
-| The page | PASS | `node tests/site/constellation_browser.mjs build/site`: 26 checks; 10 of 10 runs with a graphics card, 6 of 6 without one on four and two slow cores; 5 of 5 mutants of the drawing caught |
+| Versions, clock, rewinding and branches (`network.js`) | PASS | `node tests/site/constellation.mjs`: 15 tests against independent computations; 35 of 37 hand-written mutants caught, the other 2 change nothing |
+| The page | PASS | `node tests/site/constellation_browser.mjs build/site`: 26 checks; 10 of 10 runs with a graphics card, 6 of 6 without one on four and two slow cores; 5 of 5 mutants of the drawing caught. By hand in Firefox 162 and WebKit 27.2 (Playwright's builds): both keep up with 30 times real time |
+| Hours on end | PASS | four hours of network time under Node.js, 24.5 million versions: 116.1 MiB in the engine after the first half hour and after the last, the same speed, no table wrong |
 
 Measured on performance cores (i7-12700K, Windows 11), one thread, exact routes included:
 
@@ -26,18 +27,20 @@ Measured on performance cores (i7-12700K, Windows 11), one thread, exact routes 
 | Rust | 3.1 µs | 259,000 | 346 µs |
 | Python | 5.3 µs | 189,000 | 386 µs |
 | WebAssembly in Node.js, orbits included | 5.0 µs | 181,000 | 526 µs |
-| The page in Chrome, as fast as it goes | 5.9 to 7.2 µs | 117,000 to 130,000 | 0.5 ms |
-| The page in Chrome at 30 times real time | 8.7 to 9.8 µs | 48,000 to 50,000 | 0.5 to 0.6 ms |
+| The page in Chrome, as fast as it goes | 5.4 to 6.6 µs | 130,000 to 147,000 | 580 to 617 µs |
+| The page in Chrome at 30 times real time | 6.4 to 7.4 µs | 51,000 to 51,500 | 568 to 585 µs |
 
 Found on the way:
 - Without a graphics card the processor drew the globe and took the cores away from the engine: 6,000 versions per
   second on four slow cores with Windows' software renderer. The page now draws less there and makes 46,000.
   Running the page check as the CI machine would, without a graphics card and on slow cores, showed this.
+- Firefox and Safari have clocks that tick once per millisecond, and the page showed no time for a table from scratch
+  there. It now computes four tables in a row and averages.
 - `a_full_server_answers_busy_and_clients_retry` (`tests/remote.rs`) failed in about half of the runs on this machine:
   its raw probe raced with the server closing the connection. The probe retries now; 12 of 12 runs passed.
 
 Local verification:
-- `python scripts/verify.py --profile quick`: PASS 18/18 (`build/evidence/quick-20261225T141238Z`), 881 Rust tests passed, 5 ignored.
+- `python scripts/verify.py --profile quick`: PASS 18/18 (`build/evidence/quick-20261225T144310Z`), 881 Rust tests passed, 5 ignored.
 - `--profile dist --pythons 3.13`: PASS 24/24 (`build/evidence/dist-20261225T130907Z`), 524 Python tests ran, 1 skipped.
   Only the README, documentation, `scripts/build_site.py` and `tests/site` changed after it.
 - The CI documentation gate (`RUSTDOCFLAGS=-D warnings cargo doc ...`): pass.

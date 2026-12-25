@@ -14,6 +14,9 @@ export const STRETCH = 10 * SECOND;
 export const REFRESH = 15 * SECOND;
 /** Commits per request to the engine. */
 const BATCH = 500;
+/** A table from scratch is computed this many times in a row to measure how long one takes: the
+ * clocks of some browsers tick once per millisecond. */
+const REPEAT = 4;
 /** The three ways to keep a route table: move it along with every change, compute it anew at
  * every change, or compute it every REFRESH. */
 export const MODES = ["follow", "recompute", "refresh"];
@@ -430,17 +433,28 @@ export class Network {
 
   /** A new route table for a version. */
   compute(snapshot) {
-    const start = this.now();
-    const { index } = this.cg.call("index", {
+    return this.cg.call("index", {
       snapshot,
       kind: "shortest_paths",
       source: this.net.ids[this.source],
       policy: "dynamic",
-    });
-    this.fresh.push(this.now() - start);
+    }).index;
+  }
+
+  /** The same, and takes note of how long it takes. */
+  measure(snapshot) {
+    const start = this.now();
+    let index = this.compute(snapshot);
+    for (let i = 1; i < REPEAT; i++) {
+      this.cg.release([], [index]);
+      index = this.compute(snapshot);
+    }
+    this.fresh.push((this.now() - start) / REPEAT);
     if (this.fresh.length > 15) this.fresh.shift();
-    // The fastest of the last ones: the engine is not made to look better than it is.
-    this.stats.fromScratch = 1000 * Math.min(...this.fresh);
+    // The average without the slowest third: interruptions must not make the engine look better
+    // than it is.
+    const usual = [...this.fresh].sort((a, b) => a - b).slice(0, Math.ceil((2 * this.fresh.length) / 3));
+    this.stats.fromScratch = (1000 * usual.reduce((sum, ms) => sum + ms, 0)) / usual.length;
     return index;
   }
 
@@ -587,7 +601,7 @@ export class Network {
     let wrong = 0;
     if (this.mode === "refresh") return wrong;
     for (const line of this.lines) {
-      const index = this.compute(line.head);
+      const index = line === this.main ? this.measure(line.head) : this.compute(line.head);
       wrong += this.cg.call("paths_changes", { index, other: line.table }).length;
       this.cg.release([], [index]);
       this.stats.checks++;

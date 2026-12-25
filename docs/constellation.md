@@ -13,7 +13,7 @@ Nothing is precomputed and nothing is sent anywhere. The page loads the
 [WebAssembly build](wasm.md) of the engine and does all of this in one worker:
 
 - **Follow**: a shortest-path index moves to every version, in a few microseconds. Computing the
-  routes of one version from scratch takes fifty to a hundred times as long; a switch makes the
+  routes of one version from scratch takes eighty to a hundred times as long; a switch makes the
   engine do that instead, and the network slows down in front of you.
 - **Look back**: the last five minutes stay open, about half a million versions. Dragging the
   timeline opens any of them in a few milliseconds, routes included, and the network can be played
@@ -168,19 +168,22 @@ figures are for performance cores.
 | Rust, one commit and one `at` per event | 3.1 µs (1.2 edit, 0.3 commit, 1.6 index) | 259,000 | 346 µs |
 | Python, [`examples/constellation.py --seconds 60`](../examples/constellation.py) | 5.3 µs | 189,000 | 386 µs |
 | WebAssembly in Node.js, [`scripts/bench_constellation.mjs`](../scripts/bench_constellation.mjs) | 5.0 µs | 181,000 | 526 µs |
-| The page in Chrome 159, as fast as it goes (three runs) | 5.9 to 7.2 µs | 117,000 to 130,000 | 0.5 ms |
-| The page in Chrome 159 at 30 times real time (three runs) | 8.7 to 9.8 µs | 48,000 to 50,000 | 0.5 to 0.6 ms |
+| The page in Chrome 159, as fast as it goes (four runs) | 5.4 to 6.6 µs | 130,000 to 147,000 | 580 to 617 µs |
+| The page in Chrome 159 at 30 times real time (four runs) | 6.4 to 7.4 µs | 51,000 to 51,500 | 568 to 585 µs |
 
 - The rates of the Rust and Python rows are for commits and index alone, over the 102,568 events of the
   first minute. That of the Node.js row also pays for the orbits, and that of the page for the table
   sent to the globe ten times per second and for the checks. The page shows its own figures while
   it runs.
 - On four efficiency cores and without a graphics card, the page still keeps up with 30 times real
-  time: 48,000 to 49,500 versions per second in three runs.
+  time: 48,000 to 49,500 versions per second in three runs. So does GitHub's CI machine (49,100),
+  and so do Firefox 162 and WebKit 27.2, the engine of Safari (50,700 each, in Playwright's builds).
 - An event changes the table's entries of 4 nodes on average (of 4,528), and none of the 102,568
   events needed a rebuild.
 - Two tables that follow the same events take 6.9 µs per version, eight take 18.
-- A version costs about 220 bytes. Five minutes of history, 515,000 versions, make 121 MB in all.
+- A version costs about 220 bytes. Five minutes of history, 515,000 versions, make 121 MB in all,
+  and it stays at that: after four hours of network time, 24.5 million versions, the engine had
+  not grown, and it was as fast as at the start.
 - Opening a version of the past takes 2.3 ms (median of 60 moments; the slowest took 8), and
   2.9 ms with its routes.
 
@@ -193,8 +196,8 @@ More figures and the method: [performance](performance.md#a-version-per-event-05
   of 25 degrees, the events with the closed form of the network, every link of many versions (new,
   old, on branches and on branches of branches) with a replay of the events, the routes with a
   separate Dijkstra, the recorded latencies with that Dijkstra version by version, the cities cut
-  off by an old table with a walk through the current links, and the memory after 400,000 versions
-  with its bound.
+  off by an old table with a walk through the current links, the memory after 400,000 versions
+  with its bound, and the measured time of a table from scratch with that of a simulated machine.
 - [`tests/python/test_constellation.py`](../tests/python/test_constellation.py) does the same for the
   Python example. Both check
   [`constellation_parity.json`](../tests/site/constellation_parity.json): the SHA-256 of the first

@@ -36,7 +36,7 @@ const app = $("app");
 const still = matchMedia("(prefers-reduced-motion: reduce)");
 const number = new Intl.NumberFormat("en-US");
 const ms = (latency, digits = 2) => (latency / 1000).toFixed(digits);
-const micro = (us) => `${us >= 100 ? number.format(Math.round(us)) : us.toFixed(1)}\u00a0µs`;
+const micro = (us) => `${us >= 99.95 ? number.format(Math.round(us)) : us.toFixed(1)}\u00a0µs`;
 
 const earth = await (await fetch("earth.json")).json();
 const net = new Constellation(earth.cities);
@@ -481,7 +481,7 @@ function drawNumbers() {
 
   const title = [strong(`${nameOf(frame.source)} to ${nameOf(frame.target)}`), ", latency at every version"];
   if (lines.length > 1) title.push(": ", strong("as it is", line ? COLORS.other : COLORS.line), " and ", strong("with the failures", COLORS.branch));
-  if (!frame.live && frame.opened !== null) title.push(`. This version was opened in ${frame.opened.toFixed(1)} ms.`);
+  if (!frame.live && frame.opened !== null) title.push(`. This version was opened in ${frame.opened < 1 ? "less than a millisecond" : `${Number(frame.opened.toFixed(1))} ms`}.`);
   else if (!playing) title.push(". Drag to open any version.");
   write($("strip-title"), ...title);
 

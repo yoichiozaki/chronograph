@@ -21,6 +21,7 @@ import {
   overGround,
 } from "../../site/demo/constellation/orbits.js";
 import { Curve, Network, REFRESH, STRETCH } from "../../site/demo/constellation/network.js";
+import { clockText } from "../../site/demo/constellation/strip.js";
 
 const cg = await load(await readFile(process.argv[2] ?? "target/wasm32-unknown-unknown/wasm/chronograph_wasm.wasm"));
 const earth = JSON.parse(await readFile("site/demo/constellation/earth.json", "utf8"));
@@ -479,6 +480,27 @@ check("a long run needs no more memory than its window", () => {
   network.close();
 });
 
+check("the time that a table from scratch takes is measured right, also by a coarse clock and with interruptions", () => {
+  // A machine that needs a known time for a table and none for anything else, and that stalls
+  // now and then; its clock ticks once per millisecond.
+  for (const [cost, tick] of [[0.2, 1], [0.55, 1], [0.9, 1], [0.55, 0.1]]) {
+    let time = 0;
+    let tables = 0;
+    const machine = {
+      call(name, args) {
+        if (name === "index") time += cost + (++tables % 20 ? 0 : 30);
+        return cg.call(name, args);
+      },
+      release: (...handles) => cg.release(...handles),
+    };
+    const network = new Network(machine, net, { source: city("Tokyo"), targets: [city("London")], now: () => tick * Math.floor(time / tick) });
+    for (let i = 0; i < 15; i++) assert.equal(network.check(), 0);
+    const { fromScratch } = network.stats;
+    assert.ok(Math.abs(fromScratch - 1000 * cost) <= 150 * cost, `${fromScratch} µs instead of ${1000 * cost}`);
+    network.close();
+  }
+});
+
 check("a step function finds its value by time and forgets only what is over", () => {
   const curve = new Curve();
   for (const [time, value] of [[10, 1], [20, 2], [30, 2], [40, null], [50, 3]]) curve.push(time, value);
@@ -490,6 +512,11 @@ check("a step function finds its value by time and forgets only what is over", (
   // A few entries are not worth moving all others.
   copy.trim(25);
   assert.deepEqual([copy.at(25), copy.at(45), copy.times.length], [2, null, 4]);
+});
+
+check("the clock shows hours when there are any, and never sixty seconds", () => {
+  const texts = [[0, 1], [59.97, 1], [59.97, 0], [60, 1], [119.9, 1], [3599.99, 1], [3600, 0], [4512.34, 1]].map(([seconds, digits]) => clockText(seconds * SECOND, digits));
+  assert.deepEqual(texts, ["0:00.0", "0:59.9", "0:59", "1:00.0", "1:59.9", "59:59.9", "1:00:00", "1:15:12.3"]);
 });
 
 console.log(`${checks} constellation checks passed`);

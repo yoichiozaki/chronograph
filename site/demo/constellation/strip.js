@@ -8,10 +8,10 @@ const PAD = { left: 46, right: 14, top: 10, bottom: 18 };
 const BARS = 26; // height of the lower part, in CSS pixels
 
 export const clockText = (time, digits = 0) => {
-  const seconds = Math.max(0, time) / SECOND;
+  const seconds = Math.floor((Math.max(0, time) * 10 ** digits) / SECOND) / 10 ** digits;
   const minutes = Math.floor(seconds / 60);
-  const rest = (seconds - 60 * minutes).toFixed(digits);
-  return `${minutes}:${rest.padStart(digits ? digits + 3 : 2, "0")}`;
+  const rest = (seconds - 60 * minutes).toFixed(digits).padStart(digits ? digits + 3 : 2, "0");
+  return minutes < 60 ? `${minutes}:${rest}` : `${Math.floor(minutes / 60)}:${String(minutes % 60).padStart(2, "0")}:${rest}`;
 };
 
 export class Strip {

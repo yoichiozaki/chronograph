@@ -111,7 +111,7 @@ fieldset.mode { min-width: 0; margin-inline: 0; margin-bottom: 0; padding: 0; bo
 .clock button { padding: .05rem .55rem; font-size: .76rem; }
 .clock button:disabled { border-color: transparent; background: none; color: var(--good); cursor: default; }
 .speed { color: var(--muted); }
-.sky .speed select { max-width: 7.6rem; margin: .15rem 0; padding: .08rem .3rem; font-size: .82rem; }
+.sky .speed select { max-width: 8.6rem; margin: .15rem 0; padding: .08rem .3rem; font-size: .82rem; }
 #pace { min-height: 1.4em; color: var(--muted); font-size: .76rem; white-space: nowrap; }
 .strip-wrap { flex: 1; min-width: 0; }
 .strip-title { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 1.5rem; min-height: 1.35em; margin: 0 0 .1rem; color: #c3cddd; font-size: .8rem; line-height: 1.35; }
