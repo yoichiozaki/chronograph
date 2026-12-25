@@ -435,8 +435,10 @@ MUTATIONS = [
     Mutation(
         "a WebAssembly commit keeps the edits before a failing one",
         WASM_API,
-        '                let edits = a.opt("edits");\n                edit(&mut g, edits)?;',
-        '                let edits = a.opt("edits");\n                let _ = edit(&mut g, edits);',
+        "                edit(&mut g, a, None)?;\n                let (message, t) = "
+        '(a.str_or("message", "")?, a.opt_i64("timestamp")?);\n                let child = commit(',
+        "                let _ = edit(&mut g, a, None);\n                let (message, t) = "
+        '(a.str_or("message", "")?, a.opt_i64("timestamp")?);\n                let child = commit(',
         "tests::edits_apply_all_or_nothing",
         package="chronograph-wasm",
         target="lib",

@@ -38,9 +38,14 @@ Found on the way:
   there. It now computes four tables in a row and averages.
 - `a_full_server_answers_busy_and_clients_retry` (`tests/remote.rs`) failed in about half of the runs on this machine:
   its raw probe raced with the server closing the connection. The probe retries now; 12 of 12 runs passed.
+- CI run 51802034517 on `c40ec70` passed 22 of 23 jobs and failed in the full profile, after 57 minutes: a cleanup in the
+  WebAssembly crate had changed the line that one of the older mutation controls replaces, so that control could not be
+  applied. I had run only the three new ones here. The other 115 were caught. The control is repaired and caught
+  (`build/evidence/mutation-controls-20261225T162308Z`), and `tests/scripts/test_mutation_controls.py` now says within a
+  second, in the quick profile, when a control no longer applies, names no test or is missing from the documentation.
 
 Local verification:
-- `python scripts/verify.py --profile quick`: PASS 18/18 (`build/evidence/quick-20261225T144310Z`), 881 Rust tests passed, 5 ignored.
+- `python scripts/verify.py --profile quick`: PASS 18/18 (`build/evidence/quick-20261225T162547Z`), 881 Rust tests passed, 5 ignored.
 - `--profile dist --pythons 3.13`: PASS 24/24 (`build/evidence/dist-20261225T130907Z`), 524 Python tests ran, 1 skipped.
   Only the README, documentation, `scripts/build_site.py` and `tests/site` changed after it.
 - The CI documentation gate (`RUSTDOCFLAGS=-D warnings cargo doc ...`): pass.

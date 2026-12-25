@@ -208,7 +208,8 @@ Versioned knowledge graphs, live queries and exact optimization
   differ between two shortest-path indexes. A commit that a route table follows takes 4.5 µs this
   way, against 17.8 µs with requests of their own
   ([performance](docs/performance.md#a-version-per-event-05)).
-- **Verification in 0.5**: 64 new mutation controls (116 in all), each caught by a named test;
+- **Verification in 0.5**: 64 new mutation controls (116 in all), each caught by a named test, and
+  a check in the quick profile that every one of them still applies to the sources;
   the W3C RDF, RDFC-1.0, SHACL and SPARQL test suites and an openCypher TCK subset vendored with
   their notices; rdflib, owlrl, pyshacl and SciPy (HiGHS) as pinned test-only oracles.
 

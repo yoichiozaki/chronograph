@@ -40,7 +40,7 @@ Cargo workspace (`crates/chronograph-bench`, own `Cargo.lock`, so its output-onl
 dependency never enters the lockfile shipped in the source distribution) and for the GPU kernels,
 a third workspace (`crates/chronograph-gpu`, own `Cargo.lock`; its tests name the adapter they ran
 on or skip without one); the Rust Tokyo example; `ruff check` and `ruff format --check` (pinned in
-`requirements-dev.txt`); the self-tests of the benchmark and verification scripts
+`requirements-dev.txt`); the self-tests of the benchmark, verification and mutation scripts
 (`tests/scripts`, standard library only); the tests of the documentation site generator
 (`tests/site/test_build_site.py`, run with the pinned tool environment because they need
 `markdown`); documentation links; the license metadata (MIT OR
@@ -228,8 +228,8 @@ promoted as `regression_reduction_*` tests.
 
 `python scripts/mutation_controls.py` copies the sources to a temporary directory (the checkout is
 never modified), checks that the control tests, the WebAssembly protocol tests, the replication
-tests and the core crate's unit tests pass there, then applies each mutant and requires its named
-test to fail:
+tests, the tests of new histories and the core crate's unit tests pass there, then applies each
+mutant and requires its named test to fail:
 
 | Mutant | Caught by |
 |---|---|
@@ -346,9 +346,16 @@ test to fail:
 | integration records the matcher as the provenance | `ontology::tests::integration_records_provenance_and_builds_a_taxonomy` (core unit) |
 | `revert` undoes a merged-in commit against the merge base (its branch's earlier commits too) | `revert_undoes_a_merged_commit_against_its_own_parent` |
 | a merge does not record the version it merged (merged-in commits cannot be reverted) | `revert_undoes_a_merged_commit_against_its_own_parent` |
+| an index of any version moves to a history started from another one | `only_an_index_of_the_cut_version_moves_on` (`tests/without_history.rs`) |
+| a new history keeps the old one alive (memory of an endless stream grows) | `tests::a_version_without_history_shares_the_graph_and_releases_the_past` (core unit) |
+| `advance` moves the indexes to the last version only | `stream::tests::advance_equals_one_request_per_commit_and_index` (wasm) |
 
 It also runs the quick property campaign against one mutant and checks that the campaign fails and
 writes minimized reports, and that the promoted reductions fail on that mutant.
+
+All of this takes most of an hour, in the full profile only. That each mutant still applies to the
+sources, that its test exists and that this table lists it is checked in the quick profile
+(`tests/scripts/test_mutation_controls.py`).
 
 ## Python-specific checks
 
