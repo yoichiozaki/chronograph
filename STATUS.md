@@ -18,6 +18,13 @@ The owner asked for an icon of the project, placed in the README, on the documen
 Local verification: `python scripts/verify.py --profile quick` PASS 18/18 (`build/evidence/quick-20261225T181502Z`), the
 documentation gate of CI, and `node tests/wasm/smoke.mjs` (28 + 8 + 20 checks).
 
+Evidence for `main` at `40c3316`:
+- CI run 51828883104: 23 of 23 jobs pass. macOS run 51828882917: pass. Pages run 51828883006: deployed after 10 tests of
+  the builder and the three page checks.
+- The live site: all 34 pages name the three files for tabs and home screens and show the icon in the header, every file
+  answers with 200, and the three crates of the Rust API show it. The README on GitHub was looked at in light and dark:
+  the first version stood across the line below the title, so the icon now stands beside the introduction.
+
 Next command after changing the drawing: `node scripts/icons.mjs`.
 ## Constellation: a version per event (2026-12-25)
 
