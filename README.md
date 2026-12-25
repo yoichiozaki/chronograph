@@ -1,6 +1,6 @@
-<img src="site/assets/icon.svg" alt="" width="128" align="right">
-
 # Chronograph
+
+<img src="site/assets/icon.svg" alt="" width="128" align="right">
 
 Versioned graph computation for "what if" questions. Build a weighted graph, freeze immutable
 versions, branch cheaply from any version, compare and merge versions, and keep shortest-path,
