@@ -255,9 +255,11 @@ fn a_full_server_answers_busy_and_clients_retry() {
     let addr = server.local_addr();
     // Idle connections hold the 64 slots while the server waits for their request lines.
     let idle: Vec<TcpStream> = (0..64).map(|_| TcpStream::connect(addr).unwrap()).collect();
+    // A busy server closes the connection without waiting for the request, which may reset it
+    // before this client has read the answer: then try again, as the library's client does.
     let busy = (0..100).find_map(|_| {
         std::thread::sleep(std::time::Duration::from_millis(20));
-        let (status, body) = raw(addr, b"GET /refs HTTP/1.1\r\n\r\n");
+        let (status, body) = try_raw(addr, b"GET /refs HTTP/1.1\r\n\r\n").ok()?;
         (status == 503).then_some(body)
     });
     assert_eq!(busy.as_deref().and_then(|b| b.lines().next()), Some("Busy"));
@@ -271,11 +273,15 @@ fn a_full_server_answers_busy_and_clients_retry() {
 
 /// Sends raw bytes to the server and returns the status and body.
 fn raw(addr: SocketAddr, request: &[u8]) -> (u16, String) {
-    let mut stream = TcpStream::connect(addr).unwrap();
-    stream.write_all(request).unwrap();
+    try_raw(addr, request).unwrap()
+}
+
+fn try_raw(addr: SocketAddr, request: &[u8]) -> std::io::Result<(u16, String)> {
+    let mut stream = TcpStream::connect(addr)?;
+    stream.write_all(request)?;
     let _ = stream.shutdown(std::net::Shutdown::Write);
     let mut response = String::new();
-    stream.read_to_string(&mut response).unwrap();
+    stream.read_to_string(&mut response)?;
     let status = response
         .split_whitespace()
         .nth(1)
@@ -285,7 +291,7 @@ fn raw(addr: SocketAddr, request: &[u8]) -> (u16, String) {
         .split_once("\r\n\r\n")
         .map_or("", |(_, b)| b)
         .to_string();
-    (status, body)
+    Ok((status, body))
 }
 
 #[test]
