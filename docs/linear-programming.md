@@ -239,7 +239,8 @@ because its costs are edge attributes.
   - an invalid `cost` attribute, or `"min_cost"` on a multigraph.
 - `NodeNotFoundError` for an unknown commodity endpoint.
 
-Both functions release the GIL while they work.
+Both functions release the GIL while they work, and a program that takes too long can be
+[stopped](python-api.md#stopping-long-calls).
 
 ## Rust and WebAssembly
 

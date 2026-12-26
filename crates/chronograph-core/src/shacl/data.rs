@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use crate::cancel;
 use crate::datalog::Facts;
 use crate::graph::Snapshot;
 use crate::ontology::{Reasoner, is_rdf};
@@ -84,6 +85,7 @@ impl<'a> Entailed<'a> {
         let ids: Option<Vec<u32>> = prefix.iter().map(|s| self.facts.id(s)).collect();
         if let Some(ids) = ids {
             self.facts.scan(order, &ids, |fact| {
+                cancel::poll();
                 *work += 1;
                 f(&fact[ids.len()..]);
             });
@@ -164,6 +166,7 @@ impl<'a> Asserted<'a> {
         let state = self.snapshot.state();
         let mut out = Vec::new();
         for a in state.out(h) {
+            cancel::poll();
             *work += 1;
             if let Some(records) = state.edge_attr_map((h, a.node))
                 && self.graphs.hold(records, p)
@@ -181,6 +184,7 @@ impl<'a> Asserted<'a> {
         let state = self.snapshot.state();
         let mut out = Vec::new();
         for a in state.inc(h) {
+            cancel::poll();
             *work += 1;
             if let Some(records) = state.edge_attr_map((a.node, h))
                 && self.graphs.hold(records, p)
@@ -198,6 +202,7 @@ impl<'a> Asserted<'a> {
         let state = self.snapshot.state();
         let mut out = Vec::new();
         for a in state.out(h) {
+            cancel::poll();
             *work += 1;
             if let Some(records) = state.edge_attr_map((h, a.node)) {
                 for key in records.keys() {
@@ -219,6 +224,7 @@ impl<'a> Asserted<'a> {
         state.nodes.for_each(|h, _| {
             let h = h as Handle;
             for a in state.out(h) {
+                cancel::poll();
                 *work += 1;
                 if let Some(records) = state.edge_attr_map((h, a.node))
                     && self.graphs.hold(records, p)

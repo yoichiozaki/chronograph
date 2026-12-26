@@ -5,6 +5,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use crate::cancel::{self, Ticker};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 use crate::symbols::{Handle, NamesView};
@@ -51,6 +52,7 @@ impl Rel {
         let mut alt = Vec::with_capacity(info.indexes.len().saturating_sub(1));
         let mut key = Vec::with_capacity(ar);
         for order in &info.indexes[1..] {
+            cancel::poll_by(n);
             let mut flat = Vec::with_capacity(n * ar);
             for i in 0..n {
                 permute(order, &tuples[i * ar..(i + 1) * ar], &mut key);
@@ -122,7 +124,9 @@ fn sort_tuples(ar: usize, flat: Vec<Id>) -> Vec<Id> {
     }
     let n = flat.len() / ar;
     let mut idx: Vec<usize> = (0..n).collect();
-    idx.sort_unstable_by(|&a, &b| flat[a * ar..(a + 1) * ar].cmp(&flat[b * ar..(b + 1) * ar]));
+    let tuple = |i: usize| &flat[i * ar..(i + 1) * ar];
+    cancel::sort_by(&mut idx, |&a, &b| tuple(a).cmp(tuple(b)));
+    cancel::poll_by(n);
     let mut out: Vec<Id> = Vec::with_capacity(flat.len());
     for i in idx {
         let t = &flat[i * ar..(i + 1) * ar];
@@ -210,7 +214,12 @@ pub(crate) struct Limits {
 }
 
 fn charge(c: &mut Counters, limits: Limits, n: u64) -> R<()> {
+    const POLL: u64 = 64;
+    let before = c.work / POLL;
     c.work = c.work.saturating_add(n);
+    if c.work / POLL > before {
+        cancel::poll_by(POLL.max(n) as usize);
+    }
     if c.work > limits.budget {
         return Err(Stop::Budget);
     }
@@ -256,6 +265,8 @@ struct Ctx<'a> {
     split: Split,
     /// Explanations: scans of the relations marked here skip facts of rank `>=` the bound.
     ranks: Option<(&'a [bool], u64)>,
+    /// Counts the scans, which are no work if they find nothing.
+    ticker: Ticker,
 }
 
 fn arg_value(a: &Arg, b: &[Id]) -> Id {
@@ -450,6 +461,7 @@ impl<'a> Ctx<'a> {
                 k += 1;
                 continue;
             };
+            self.ticker.tick();
             let r = self.rel(*lit, *rel);
             let key: Vec<Id> = prefix.iter().map(|a| arg_value(a, b)).collect();
             let order: &[usize] = &prog.rels[*rel].indexes[*index];
@@ -729,6 +741,7 @@ impl Env<'_> {
             limits: self.limits,
             split: Split::New,
             ranks: None,
+            ticker: Ticker::new(),
         }
     }
 }
@@ -879,7 +892,9 @@ fn fresh_count(env: &mut Env<'_>, store: &mut Store, stratum: &Stratum) -> R<()>
     let info = &prog.rels[rel];
     let mut flat = Vec::with_capacity(counts.len() * info.arity);
     let mut metas = Vec::with_capacity(counts.len());
+    let ticker = Ticker::new();
     for (t, n) in counts {
+        ticker.tick();
         flat.extend_from_slice(&t);
         metas.push(n);
     }
@@ -1033,7 +1048,9 @@ fn fresh_aggregate(env: &mut Env<'_>, store: &mut Store, a: usize) -> R<()> {
     let info = &prog.rels[agg.rel];
     let n = groups.len();
     let mut flat = Vec::with_capacity(n * info.arity);
+    let ticker = Ticker::new();
     for (key, acc) in groups {
+        ticker.tick();
         flat.extend_from_slice(&key);
         flat.push(acc.finish(&mut store.dict, &mut env.c.copies)?);
     }
@@ -1106,7 +1123,9 @@ pub(crate) fn update(
     }
     // `chg` holds the net changes of every stored relation.
     let mut uses: BTreeMap<Id, i64> = BTreeMap::new();
+    let ticker = Ticker::new();
     for (t, sign) in chg.iter().flatten() {
+        ticker.tick();
         for id in t.iter().filter(|id| **id != UNDEFINED) {
             *uses.entry(*id).or_default() += i64::from(*sign);
         }
@@ -1378,8 +1397,10 @@ fn update_recursive(
     }
     new.next_rank = base + t + 1;
     // Net changes.
+    let ticker = Ticker::new();
     for (r, set) in &gone {
         for h in set {
+            ticker.tick();
             if !new.rels[*r].facts.contains(h) {
                 chg[*r].push((h.clone(), -1));
                 env.c.deleted += 1;
@@ -1388,6 +1409,7 @@ fn update_recursive(
     }
     for (r, ts) in added {
         for h in ts {
+            ticker.tick();
             if !old.rels[r].facts.contains(&h) {
                 chg[r].push((h, 1));
                 env.c.inserted += 1;
@@ -1602,6 +1624,7 @@ pub(crate) fn explain(
                 limits,
                 split: Split::New,
                 ranks,
+                ticker: Ticker::new(),
             };
             let mut best: Option<Vec<Id>> = None;
             let run = ctx.run(&rule.bound.steps, 0, &mut b, &mut |dict, b| {

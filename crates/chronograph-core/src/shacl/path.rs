@@ -310,6 +310,7 @@ impl Automaton {
         seen.insert((focus.clone(), start));
         queue.push_back((focus.clone(), start));
         while let Some((node, q)) = queue.pop_front() {
+            crate::cancel::poll();
             if q == accept {
                 // The value state of a path has no transitions of the path; in the access
                 // automaton it leads on to the shapes the value nodes are checked against.

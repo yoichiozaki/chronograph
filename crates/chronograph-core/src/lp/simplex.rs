@@ -421,6 +421,7 @@ impl<'a, T: Num> Simplex<'a, T> {
             self.cursor % total.max(1)
         };
         while scanned < total {
+            crate::cancel::poll();
             if self.state[j] != State::Basic && !self.f.fixed(j) {
                 let d = self.reduced_cost(y, j, phase);
                 if let Some(dir) = self.improving(j, &d) {

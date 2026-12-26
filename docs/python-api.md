@@ -996,7 +996,7 @@ from untrusted networks ([protocol and limits](format.md#replication-protocol)).
 ## Errors
 
 All errors raised for invalid operations derive from `cg.ChronographError` **and** from the
-matching built-in exception:
+built-in exception that matches, if there is one:
 
 | Class | Built-in base | Raised for | Details |
 |---|---|---|---|
@@ -1032,6 +1032,8 @@ matching built-in exception:
 | `CommitNotFoundError`, `RefNotFoundError` | `KeyError` | a commit or ref the repository does not have | `.commit_id` / `.name` |
 | `RefConflictError` | `ValueError` | a ref compare-and-swap whose expectation failed | `.name`, `.expected`, `.actual` |
 | `NotFastForwardError` | `ValueError` | `push`, `pull` or `clone_to` onto a diverged ref | `.name`, `.current`, `.new` |
+| `ComputationCancelledError` | | a call that a [`cancellation`](#stopping-long-calls) stopped | `.timed_out` |
+| `ComputationTimeoutError` | `TimeoutError` | the same when its time was up (a `ComputationCancelledError`) | `.timed_out` |
 
 Wrong argument types (including unsupported attribute values and non-`str` attribute keys) raise
 the built-in `TypeError`. Node IDs, attribute keys and values, messages and query text must be
@@ -1084,3 +1086,63 @@ without re-enabling the GIL. The algorithm library's closeness, harmonic and bet
 centralities use several native threads on large inputs; set `CHRONOGRAPH_NUM_THREADS=1` (or
 another cap) before the first such call to limit them, for example in a process pool. See
 [semantics](semantics.md#threads).
+
+## Stopping long calls
+
+Ctrl+C stops a call in the main thread, whatever it computes: `KeyboardInterrupt` comes out of it
+after a fraction of a second. (Handlers of other signals run in the middle of a call too, and what
+they raise ends it.) `cancellation` stops the calls of a `with` block when their time is up:
+
+```python
+try:
+    with cg.cancellation(timeout=0.0):       # seconds, together for all calls in the block
+        cg.algorithms.betweenness_centrality(base)
+    raise AssertionError("expected ComputationTimeoutError")
+except cg.ComputationTimeoutError as exc:    # also a TimeoutError
+    assert exc.timed_out
+```
+
+A `CancellationToken` stops them from another thread, for example when the client of a server has
+gone away. One token can hold for any number of blocks and threads:
+
+```python
+import threading
+
+token = cg.CancellationToken()
+answers = []
+
+
+def answer(query: str) -> None:
+    try:
+        with cg.cancellation(token, timeout=60.0):
+            answers.append(cg.query(base, query).rows)
+    except cg.ComputationCancelledError as exc:
+        answers.append("too slow" if exc.timed_out else "nobody waits for it")
+
+
+token.cancel()                               # by any thread, before the call or during it
+worker = threading.Thread(target=answer, args=("MATCH (a), (b), (c) RETURN count(*)",))
+worker.start()
+worker.join()
+assert answers == ["nobody waits for it"]
+```
+
+- **All or nothing.** There is no partial result, and graphs, snapshots and indexes are as they were
+  before the call. That goes for statements too: a `Graph` that `execute`, a SPARQL update or a
+  document was changing has none of their changes. Whatever was computed is computed again by the
+  next call that needs it.
+- **What is not stopped.** Edits and commits finish once they have begun, and a block that is over
+  its time does not refuse them. Python code runs on: a `cancellation` only looks at calls into
+  Chronograph.
+- **Where a block holds.** For the code in it and the functions that this calls, in the asyncio task
+  that it is part of, and with `asyncio.to_thread`. A thread that you start needs a block of its own
+  with the same token. (On free-threaded CPython, new threads inherit the blocks around them, like
+  every other context variable.)
+- **Blocks nest,** and a call stops for each of those around it. `with ... as token` gives a token
+  for the block alone.
+- **asyncio.** `asyncio.run` turns the first Ctrl+C into a cancellation of the main task, which that
+  notices at its next `await`. A native call in the event loop goes on until then, or until a second
+  Ctrl+C. Long calls belong into `asyncio.to_thread` with a `cancellation` around them.
+
+[Semantics](semantics.md#cancellation) has the guarantees, also those of repositories, and the
+functions of Rust.

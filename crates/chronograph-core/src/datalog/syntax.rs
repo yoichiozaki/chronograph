@@ -242,6 +242,7 @@ impl<'a> Lexer<'a> {
         let mut lx = Lexer { src, pos: 0 };
         let mut out = Vec::new();
         loop {
+            crate::cancel::poll();
             lx.skip_space()?;
             let start = lx.pos;
             let Some(c) = lx.peek() else {
@@ -486,6 +487,7 @@ impl Parser {
     }
 
     fn next(&mut self) -> Tok {
+        crate::cancel::poll();
         let t = self.toks[self.i].0.clone();
         if self.i + 1 < self.toks.len() {
             self.i += 1;

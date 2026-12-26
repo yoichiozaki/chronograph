@@ -5,6 +5,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 
 use crate::attrs::{Value, check_value};
+use crate::cancel;
 use crate::diff::{GraphDiff, diff_since_common_ancestor};
 use crate::error::{AttrTarget, Error, Result};
 use crate::graph::{Graph, Snapshot, edge_target, node_target};
@@ -221,6 +222,7 @@ impl Graph {
             (&changes.removed_nodes, false),
         ] {
             for n in list {
+                cancel::poll();
                 if n.is_empty() {
                     return Err(Error::EmptyNodeId);
                 }
@@ -250,6 +252,7 @@ impl Graph {
         );
         let mut touched: HashSet<(String, String)> = HashSet::with_capacity(edges.len());
         for &(u, v, ..) in &edges {
+            cancel::poll();
             if u.is_empty() || v.is_empty() {
                 return Err(Error::EmptyNodeId);
             }
@@ -260,6 +263,7 @@ impl Graph {
         // Attribute changes: every attribute at most once, values within the nesting limit.
         let mut node_attr_keys: HashSet<(&str, &str)> = HashSet::new();
         for (n, k, before, after) in &changes.node_attr_changes {
+            cancel::poll();
             if n.is_empty() {
                 return Err(Error::EmptyNodeId);
             }
@@ -275,6 +279,7 @@ impl Graph {
         }
         let mut edge_attr_keys: HashSet<((String, String), &str)> = HashSet::new();
         for (u, v, k, before, after) in &changes.edge_attr_changes {
+            cancel::poll();
             if u.is_empty() || v.is_empty() {
                 return Err(Error::EmptyNodeId);
             }
@@ -306,6 +311,7 @@ impl Graph {
         let mut kept: HashSet<(String, String)> = HashSet::new();
         let (mut remove, mut reweight, mut add) = (Vec::new(), Vec::new(), Vec::new());
         for &(u, v, before, after) in &edges {
+            cancel::poll();
             let ours = current(u, v);
             if ours != after && ours != before {
                 conflicts.push(Conflict::Edge {
@@ -370,6 +376,7 @@ impl Graph {
         // Keys whose removal the change accounts for (removed, or conflicting and reported).
         let mut node_keys_handled: HashSet<(&str, &str)> = HashSet::new();
         for (n, k, before, after) in &changes.node_attr_changes {
+            cancel::poll();
             let ours = node_attrs_now(n).and_then(|m| m.get(&**k).cloned());
             if ours != *after && ours != *before {
                 node_keys_handled.insert((n, k));
@@ -407,6 +414,7 @@ impl Graph {
         let mut edge_unsets: Vec<(&str, &str, &str)> = Vec::new();
         let mut edge_keys_handled: HashSet<((String, String), &str)> = HashSet::new();
         for (u, v, k, before, after) in &changes.edge_attr_changes {
+            cancel::poll();
             let ours = edge_attrs_now(u, v).and_then(|m| m.get(&**k).cloned());
             if ours != *after && ours != *before {
                 edge_keys_handled.insert((key(u, v), k));
@@ -442,6 +450,7 @@ impl Graph {
         }
         // Removing an edge must not silently drop attributes the change does not remove.
         for &(u, v) in &remove {
+            cancel::poll();
             let lost: Vec<String> = edge_attrs_now(u, v)
                 .map(|m| {
                     m.keys()
@@ -462,11 +471,13 @@ impl Graph {
         let mut add_nodes = Vec::new();
         let mut remove_nodes = Vec::new();
         for n in &changes.added_nodes {
+            cancel::poll();
             if self.find(n).is_none() {
                 add_nodes.push(&**n);
             }
         }
         for n in &changes.removed_nodes {
+            cancel::poll();
             let Some(h) = self.find(n) else { continue };
             let mut incident = self
                 .state

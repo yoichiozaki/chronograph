@@ -80,6 +80,7 @@ fn term(id: &str) -> Result<Term> {
 pub(crate) fn quads(conforms: bool, results: &[ValidationResult]) -> Result<Vec<Quad>> {
     let mut used = HashSet::new();
     for r in results {
+        crate::cancel::poll_by(4);
         for id in [Some(&r.focus_node), r.value.as_ref(), Some(&r.source_shape)]
             .into_iter()
             .flatten()
@@ -101,6 +102,7 @@ pub(crate) fn quads(conforms: bool, results: &[ValidationResult]) -> Result<Vec<
         Term::Literal(Literal::typed(value, xsd::BOOLEAN)?),
     );
     for r in results {
+        crate::cancel::poll_by(16);
         let node = w.blank("result");
         w.add(&report, RESULT, node.clone());
         w.add(&node, RDF_TYPE, Term::iri(VALIDATION_RESULT)?);

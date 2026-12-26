@@ -127,12 +127,14 @@ mod vocab;
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::fmt;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
+use crate::cancel;
 use crate::datalog::tree::Tree;
 use crate::diff::compose_all;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
+use crate::once::Once;
 use crate::ontology::Reasoner;
 use crate::rdf::{self, Dataset, Format, Graphs, RDF_TYPE, RdfView};
 use crate::sssp::{UpdateMode, UpdatePolicy};
@@ -626,13 +628,13 @@ fn fresh(shapes: &Shapes, source: &Source) -> Result<(Store, u64)> {
             focus_count += 1;
             let mut results = ev.validate(root, &f);
             if !results.is_empty() {
-                results.sort();
+                cancel::stable_sort_by(&mut results, Ord::cmp);
                 result_count += results.len() as u64;
                 entries.push((key(i, &f), f, results.into()));
             }
         }
     }
-    entries.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    cancel::stable_sort_by(&mut entries, |a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
     let mut keys: Vec<u32> = Vec::new();
     let mut buckets: Vec<Bucket> = Vec::new();
     let mut i = 0;
@@ -691,6 +693,7 @@ fn changed_triples(
     let (before, after) = (Asserted::new(old, graphs), Asserted::new(new, graphs));
     let mut out = Vec::new();
     for (u, v) in edges {
+        cancel::poll();
         let was = before.predicates_between(u, v);
         let is = after.predicates_between(u, v);
         for (here, there, gone) in [(&was, &is, true), (&is, &was, false)] {
@@ -776,7 +779,7 @@ struct Inner {
     stats: ShaclStats,
     /// Work of the last full validation in this index's history (the update budget is half).
     fresh_work: u64,
-    sorted: OnceLock<Arc<[ValidationResult]>>,
+    sorted: Once<Arc<[ValidationResult]>>,
 }
 
 /// The SHACL validation of one version, kept current with [`Validator::at`]. Immutable;
@@ -859,7 +862,7 @@ impl Validator {
                 store,
                 stats,
                 fresh_work: work,
-                sorted: OnceLock::new(),
+                sorted: Once::default(),
             }),
         })
     }
@@ -880,7 +883,7 @@ impl Validator {
                 store,
                 stats,
                 fresh_work,
-                sorted: OnceLock::new(),
+                sorted: Once::default(),
             }),
         }
     }
@@ -1008,6 +1011,7 @@ impl Validator {
         let mut found = deps::Found::default();
         let mut seeds = Vec::new();
         for ch in &changes {
+            cancel::poll();
             // Whether the change can make `s` an instance of one of the classes, or stop it.
             let types = |classes: &[Arc<str>]| {
                 &*ch.p == RDF_TYPE
@@ -1124,11 +1128,12 @@ impl Validator {
                 let mut all: Vec<ValidationResult> = Vec::with_capacity(self.result_count());
                 self.inner.store.results.scan(&[], &mut |_, bucket| {
                     for (_, results) in bucket.iter() {
+                        cancel::poll_by(results.len());
                         all.extend(results.iter().cloned());
                     }
                     true
                 });
-                all.sort();
+                cancel::stable_sort_by(&mut all, Ord::cmp);
                 all.into()
             })
             .clone()

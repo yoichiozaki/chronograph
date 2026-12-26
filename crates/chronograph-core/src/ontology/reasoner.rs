@@ -5,6 +5,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::attrs::{Attrs, Value};
+use crate::cancel;
 use crate::datalog::{Comparison, Datalog, DatalogOptions, DatalogStats, Facts, StepKind, Term};
 use crate::error::{Error, Result};
 use crate::graph::{Graph, Snapshot};
@@ -363,14 +364,18 @@ impl Reasoner {
     /// non-IRI predicates) are not reported.
     pub fn triples(&self) -> Vec<(String, String, String)> {
         let facts = self.relation("t");
-        facts.iter().filter_map(|f| rdf_triple(f)).collect()
+        let facts = facts.iter().inspect(|_| cancel::poll());
+        facts.filter_map(|f| rdf_triple(f)).collect()
     }
 
     /// The entailed RDF triples that none of the graphs it reads asserts, sorted.
     pub fn inferred(&self) -> Vec<(String, String, String)> {
         let view = RdfView::new(self.snapshot()).expect("checked when built");
         let mut triples = self.triples();
-        triples.retain(|t| !self.asserts(&view, t));
+        triples.retain(|t| {
+            cancel::poll_by(4);
+            !self.asserts(&view, t)
+        });
         triples
     }
 
@@ -410,6 +415,7 @@ impl Reasoner {
         let classes: BTreeSet<String> = self.classes().into_iter().collect();
         self.relation("ptype")
             .iter()
+            .inspect(|_| cancel::poll())
             .map(|f| strings(f))
             .filter(|f| f[0] == c && classes.contains(&f[1]))
             .map(|mut f| f.remove(1))
@@ -421,6 +427,7 @@ impl Reasoner {
         let classes: BTreeSet<String> = self.classes().into_iter().collect();
         self.relation("ptype")
             .iter()
+            .inspect(|_| cancel::poll())
             .map(|f| strings(f))
             .filter(|f| f[0] != f[1] && classes.contains(&f[1]))
             .map(|mut f| {
@@ -439,6 +446,7 @@ impl Reasoner {
         let pairs: BTreeSet<(String, String)> = self.subsumptions().into_iter().collect();
         let mut equivalents: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         for (a, b) in &pairs {
+            cancel::poll();
             if pairs.contains(&(b.clone(), a.clone())) {
                 equivalents.entry(a).or_default().push(b);
             }
@@ -512,9 +520,9 @@ impl Reasoner {
             });
         }
         for side in &mut sides {
-            side.triples.sort_unstable();
-            side.unsatisfiable_classes.sort_unstable();
-            side.inconsistencies.sort_unstable();
+            cancel::sort(&mut side.triples);
+            cancel::sort(&mut side.unsatisfiable_classes);
+            cancel::sort(&mut side.inconsistencies);
         }
         let [removed, added] = sides;
         Ok(EntailmentChanges {
@@ -664,7 +672,10 @@ impl Reasoner {
         Graphs::union([graph])?;
         let view = RdfView::new(self.snapshot())?;
         let mut inferred = self.inferred();
-        inferred.retain(|(s, p, o)| !view.contains(s, p, o, graph));
+        inferred.retain(|(s, p, o)| {
+            cancel::poll_by(4);
+            !view.contains(s, p, o, graph)
+        });
         let mut g = self.snapshot().branch();
         let marked: Arc<Attrs> = Arc::new(Attrs::from_iter([(
             Arc::<str>::from(INFERRED_ATTRIBUTE),
@@ -673,6 +684,7 @@ impl Reasoner {
         let rec = record(1, marked);
         let mut nodes: BTreeSet<&str> = BTreeSet::new();
         for (s, _, o) in &inferred {
+            cancel::poll();
             for n in [s.as_str(), o.as_str()] {
                 if !g.has_node(n) {
                     nodes.insert(n);
@@ -681,6 +693,7 @@ impl Reasoner {
         }
         let mut pairs: BTreeMap<(&str, &str), Vec<&str>> = BTreeMap::new();
         for (s, p, o) in &inferred {
+            cancel::poll();
             pairs.entry((s, o)).or_default().push(p);
         }
         let add = |g: &mut Graph| {
@@ -688,6 +701,7 @@ impl Reasoner {
             let mut added: Vec<(&str, &str, u64)> = Vec::new();
             let mut reweighed: Vec<(&str, &str, u64)> = Vec::new();
             for &(s, o) in pairs.keys() {
+                cancel::poll();
                 if !g.has_edge(s, o) {
                     added.push((s, o, 1));
                 } else if g.weight(s, o)? != 1 {
@@ -698,6 +712,7 @@ impl Reasoner {
             g.set_weights(reweighed)?;
             let mut records: Vec<(&str, &str, Arc<str>, Value)> = Vec::new();
             for ((s, o), ps) in &pairs {
+                cancel::poll_by(ps.len());
                 for p in ps {
                     records.push((s, o, edge_key(p, graph).into(), rec.clone()));
                 }

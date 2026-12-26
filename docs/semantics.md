@@ -1244,6 +1244,7 @@ function of `local_index`, the `edit` function of `Repository.update`) propagate
 | Ref that does not exist | `RefNotFound(name)` | `RefNotFoundError` (`KeyError`; `.name`) |
 | Ref compare-and-swap failed | `RefConflict { name, expected, actual }` | `RefConflictError` (`ValueError`; `.name`, `.expected`, `.actual`) |
 | `push`, `pull` or `clone_to` that is not a fast-forward | `NotFastForward { name, current, new }` | `NotFastForwardError` (`ValueError`; `.name`, `.current`, `.new`) |
+| Call stopped by a [cancellation](#cancellation), by hand or because its time was up | `Cancelled { timed_out }` | `ComputationCancelledError`, `ComputationTimeoutError` (`TimeoutError`; `.timed_out`) |
 | Unknown `policy` / `direction` value | (enums) | `InvalidValueError` (`ValueError`) |
 | Algorithm-library measure on a disconnected graph | `NotConnected` | `NotConnectedError` (`InvalidValueError`, `ValueError`) |
 | Iteration without convergence | `NoConvergence(iterations)` | `ConvergenceError` (`RuntimeError`; `.iterations`) |
@@ -1274,7 +1275,59 @@ not-found and invalid-value classes. Exceptions pickle and keep their details in
   environment variable `CHRONOGRAPH_NUM_THREADS` (a positive integer, read once per process; other
   values are ignored) caps them; the default cap is the available parallelism. Sources are split
   into 16 fixed chunks combined in order, so results do not depend on the thread count. Apart from
-  them, only `Repository.serve` starts threads.
+  them, only `Repository.serve` starts threads, and a request to a remote repository that a
+  [cancellation](#cancellation) may stop connects on a thread of its own.
+
+## Cancellation
+
+A call that takes long can be stopped: in Python by Ctrl+C and by
+[`cancellation`](python-api.md#stopping-long-calls), in Rust by a token that the call runs under:
+
+```rust
+use std::time::Duration;
+
+use chronograph_core::Error;
+use chronograph_core::algorithms::betweenness_centrality;
+use chronograph_core::cancel::{self, CancelToken};
+
+let token = CancelToken::with_timeout(Duration::from_secs(2));   // or new(), and cancel() elsewhere
+match cancel::run(&token, || betweenness_centrality(&snapshot, false, true, false)) {
+    Ok(scores) => println!("{} nodes", scores.len()),
+    Err(Error::Cancelled { timed_out }) => println!("stopped (time up: {timed_out})"),
+    Err(other) => return Err(other),
+}
+```
+
+`cancel::run` takes any closure and needs no support by the functions that this calls.
+`cancel::run_while` asks a function of yours now and then whether to go on (the Python binding looks for
+signals in it), and `cancel::shield` protects a part of a closure. Loops of your own, for example in
+an [extension](extension.md), call `cancel::poll`.
+
+- **Complete or not at all.** A call either returns what it returns without a cancellation, or an
+  error. Versions, indexes and change sets never change, and what a version computes once and keeps
+  (the [compressed adjacency](#algorithm-library-cache), the content digest, the index of SPARQL) is
+  computed by the next call that needs it if the first one was stopped.
+- **A workspace changes as a whole.** Edits (single ones, batches, parallel edges) and commits are
+  not stopped: once they have begun, they finish. Statements compute what they change, so they can be
+  stopped, and are undone then as after an error: `execute`, SPARQL updates, `load_into` and
+  `append_into` of RDF, `ontology.integrate` and `apply_diff`.
+- **A repository stays whole.** Operations on a [repository](#repositories) stop between two files
+  or in a wait (for a lock, for a server), never in the middle of a file or of moving a ref. A
+  transfer that was stopped leaves commits that no ref reaches, like one whose connection broke, and
+  the next one goes on from there. A `push` that was waiting for the answer to its last request
+  cannot know whether the server moved the ref: ask the remote.
+- **How soon.** The loops of the library look at the token several times per millisecond, and a call
+  in the main thread of Python looks for signals every 50 milliseconds. What cannot be divided comes
+  on top: allocating or releasing much memory, and one call of a function that you passed.
+- **Threads.** A token holds for the thread that runs under it and for the threads that help this
+  one, which have all ended when the call returns. Other threads need a `run` (in Python, a block) of
+  their own with the same token.
+- **Cost.** A loop that polls reads one variable as long as nothing runs under a token in the whole
+  process, and counts to the next look otherwise. Neither can be measured in the
+  [benchmarks](performance.md).
+- **Not in WebAssembly.** The stack is unwound to end a call, and WebAssembly modules cannot do that:
+  there `cancel::run` only looks at the token before the call. Terminate the Web Worker instead
+  ([limits](wasm.md#limits)).
 
 ## Algorithm library cache
 

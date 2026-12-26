@@ -58,6 +58,7 @@ impl<T: Num> Factor<T> {
     /// Solves `B x = b` for `b` indexed by row (consumed); `x` is indexed by basis position.
     pub(crate) fn ftran(&self, mut b: Vec<T>) -> Vec<T> {
         for k in 0..self.prow.len() {
+            crate::cancel::poll();
             let xr = b[self.prow[k] as usize].clone();
             if xr.is_zero() {
                 continue;
@@ -68,6 +69,7 @@ impl<T: Num> Factor<T> {
         }
         let mut x = vec![T::zero(); self.m];
         for k in (0..self.prow.len()).rev() {
+            crate::cancel::poll();
             let mut s = std::mem::replace(&mut b[self.prow[k] as usize], T::zero());
             for e in self.ustart[k]..self.ustart[k + 1] {
                 let xj = &x[self.uidx[e] as usize];
@@ -108,6 +110,7 @@ impl<T: Num> Factor<T> {
         }
         let mut y = vec![T::zero(); self.m];
         for k in 0..self.prow.len() {
+            crate::cancel::poll();
             let w = std::mem::replace(&mut c[self.pcol[k] as usize], T::zero());
             if w.is_zero() {
                 continue;
@@ -119,6 +122,7 @@ impl<T: Num> Factor<T> {
             y[self.prow[k] as usize] = z;
         }
         for k in (0..self.prow.len()).rev() {
+            crate::cancel::poll();
             let p = self.prow[k] as usize;
             let mut s = y[p].clone();
             for e in self.lstart[k]..self.lstart[k + 1] {
@@ -194,6 +198,7 @@ pub(crate) fn factor<T: Num>(m: usize, cols: &[Vec<(u32, T)>]) -> Result<Factor<
     let mut slot = vec![usize::MAX; m];
     let find = |row: &[(u32, T)], c: u32| row.iter().position(|(j, _)| *j == c);
     for _ in 0..m {
+        crate::cancel::poll();
         // 1. A column singleton.
         let mut pick: Option<(usize, usize)> = None;
         while let Some(c) = colq.pop() {

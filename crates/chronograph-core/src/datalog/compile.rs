@@ -412,6 +412,7 @@ pub(crate) fn compile(text: &str) -> Result<Program> {
     }
     let mut clauses = Vec::with_capacity(ast.clauses.len());
     for (i, clause) in ast.clauses.iter().enumerate() {
+        crate::cancel::poll_by(8);
         clauses.push((clause.start, clause.end));
         c.clause(i, clause)?;
     }

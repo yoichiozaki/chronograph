@@ -81,7 +81,8 @@ assert width >= alg.clique_number(club) - 1
 - **Cost.** The first call on a snapshot builds a compressed adjacency view in ID order
   (`O(n log n + m)` time, `O((n + m) log n)` on a version that uses few of its lineage's IDs;
   about `24(n + m)` bytes kept), cached in the snapshot and freed with it
-  ([semantics](semantics.md#algorithm-library-cache)). Native work runs without the GIL.
+  ([semantics](semantics.md#algorithm-library-cache)). Native work runs without the GIL, and Ctrl+C
+  or a [`cancellation`](python-api.md#stopping-long-calls) with a timeout stops it.
 - **Threads.** Closeness, harmonic and betweenness centralities (and the edge betweenness behind
   `girvan_newman`) split their sources into 16 fixed chunks that run on several threads for large
   inputs and are combined in order, so results are bit-identical whatever the thread count. Set

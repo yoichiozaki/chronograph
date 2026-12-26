@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use crate::attrs::{Attrs, Value};
+use crate::cancel;
 use crate::error::{Error, Result};
 use crate::graph::{Graph, Snapshot};
 use crate::multi::record;
@@ -29,6 +30,7 @@ type Records = Vec<(Arc<str>, Arc<str>, Arc<str>, Value)>;
 fn add_records(g: &mut Graph, items: Records) -> Result<usize> {
     let mut nodes: BTreeSet<Arc<str>> = BTreeSet::new();
     for (s, o, _, _) in &items {
+        cancel::poll();
         for n in [s, o] {
             if !g.has_node(n) {
                 nodes.insert(n.clone());
@@ -38,6 +40,7 @@ fn add_records(g: &mut Graph, items: Records) -> Result<usize> {
     let mut fresh: Records = Vec::with_capacity(items.len());
     let mut seen: HashSet<(Arc<str>, Arc<str>, Arc<str>)> = HashSet::with_capacity(items.len());
     for item in items {
+        cancel::poll();
         let (s, o, k) = (&item.0, &item.1, &item.2);
         let exists = g.has_node(s)
             && g.has_node(o)
@@ -53,6 +56,7 @@ fn add_records(g: &mut Graph, items: Records) -> Result<usize> {
         let mut pairs: BTreeSet<(&str, &str)> = BTreeSet::new();
         let mut reweighed: BTreeSet<(&str, &str)> = BTreeSet::new();
         for (s, o, _, _) in &fresh {
+            cancel::poll();
             if !g.has_edge(s, o) {
                 pairs.insert((s, o));
             } else if g.weight(s, o)? != 1 {
@@ -85,6 +89,7 @@ fn quads_to_add(a: &Snapshot, b: &Snapshot) -> Result<Records> {
 fn records(s: &Snapshot, new: impl Fn(&str) -> Arc<str>) -> Result<Records> {
     let quads = RdfView::new(s)?.quads().into_iter();
     let quads = quads.map(|q| {
+        cancel::poll();
         let key = edge_key(q.predicate(), q.graph().map(&new).as_deref());
         let rec = record(1, q.annotations().clone());
         (new(q.subject()), new(q.object()), key.into(), rec)
@@ -98,7 +103,7 @@ fn records(s: &Snapshot, new: impl Fn(&str) -> Arc<str>) -> Result<Records> {
 pub(crate) fn union(a: &Snapshot, b: &Snapshot) -> Result<Snapshot> {
     let mut items = records(a, |id| id.into())?;
     items.extend(quads_to_add(a, b)?);
-    let mut g = Graph::new_multi(true);
+    let mut g = Graph::new_multi(true).draft();
     add_records(&mut g, items)?;
     Ok(g.commit("ontologies"))
 }
@@ -365,7 +370,8 @@ fn taxonomy(r: &Reasoner, a: &Snapshot, b: &Snapshot) -> Result<(Snapshot, Integ
         .filter(|c| c != OWL_THING && c != OWL_NOTHING)
         .collect();
     let known: BTreeSet<&str> = classes.iter().map(String::as_str).collect();
-    let source: BTreeMap<&str, [bool; 2]> = known.iter().map(|&c| (c, sources.of(c))).collect();
+    let listed = known.iter().inspect(|_| cancel::poll_by(4));
+    let source: BTreeMap<&str, [bool; 2]> = listed.map(|&c| (c, sources.of(c))).collect();
     // Groups of equivalent classes, by their smallest member.
     let mut group: BTreeMap<String, String> =
         classes.iter().map(|c| (c.clone(), c.clone())).collect();
@@ -383,6 +389,7 @@ fn taxonomy(r: &Reasoner, a: &Snapshot, b: &Snapshot) -> Result<(Snapshot, Integ
     let mut supers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut cross = 0usize;
     for (x, y) in r.subsumptions() {
+        cancel::poll();
         let (Some(gx), Some(gy)) = (group.get(&x), group.get(&y)) else {
             continue;
         };
@@ -399,9 +406,10 @@ fn taxonomy(r: &Reasoner, a: &Snapshot, b: &Snapshot) -> Result<(Snapshot, Integ
     for (c, root) in &group {
         members.entry(root.clone()).or_default().push(c.clone());
     }
-    let mut t = Graph::directed();
+    let mut t = Graph::directed().draft();
     let mut merged = 0usize;
     for (root, list) in &members {
+        cancel::poll_by(4);
         let [in_a, in_b] = [0, 1].map(|i| list.iter().any(|c| source[c.as_str()][i]));
         merged += usize::from(in_a && in_b);
         let mut sides = Vec::new();
@@ -428,6 +436,7 @@ fn taxonomy(r: &Reasoner, a: &Snapshot, b: &Snapshot) -> Result<(Snapshot, Integ
         for u in ups {
             let indirect = ups
                 .iter()
+                .inspect(|_| cancel::poll())
                 .any(|v| v != u && supers.get(v).is_some_and(|s| s.contains(u)));
             if !indirect {
                 edges.push((g.as_str(), u.as_str(), 1));

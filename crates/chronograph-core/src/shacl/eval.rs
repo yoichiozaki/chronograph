@@ -286,6 +286,7 @@ impl<'c, 'd> Eval<'c, 'd> {
             return false;
         }
         let values = self.value_nodes(shape, focus);
+        crate::cancel::poll_by(1 + values.len() * shape.constraints.len());
         let start = out.len();
         let result = |value: Option<&Arc<str>>, component: &'static str| ValidationResult {
             focus_node: focus.clone(),
@@ -443,6 +444,7 @@ impl<'c, 'd> Eval<'c, 'd> {
                     let others = self.data.objects(focus, p, &mut self.work);
                     for v in &values {
                         for o in &others {
+                            crate::cancel::poll();
                             if !compare_nodes(v, o).is_some_and(|ord| accept.contains(&ord)) {
                                 emit!(result(Some(v), component));
                             }
