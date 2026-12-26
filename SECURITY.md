@@ -68,9 +68,10 @@ affected version or commit. You will get an acknowledgement as soon as possible.
   give. These limits exist: `max_solutions` ([SPARQL](docs/sparql.md)),
   `max_facts` and `max_work` ([Datalog](docs/datalog.md), [reasoners](docs/ontology.md)) and
   `work_limit` ([RDF canonicalization](docs/rdf.md#canonicalization)); and a regular expression takes
-  time linear in the text that it is matched against. Cypher, SHACL validation, the algorithm library
-  and the exact solvers have none: evaluate what strangers write in a process of its own, with limits on
-  memory and time.
+  time linear in the text that it is matched against. Cypher, SHACL validation (also of the SPARQL
+  queries in a shapes graph, which run without `max_solutions`), the algorithm library and the exact
+  solvers have none: evaluate what strangers write in a process of its own, with limits on memory and
+  time.
 - **WebAssembly.** The module has no imports: it reaches no file, network or clock, only the requests
   that JavaScript passes in. A malformed request is an error that changes nothing. A trap (for example
   when memory runs out) leaves the instance unusable, so make a new one, and a long computation blocks

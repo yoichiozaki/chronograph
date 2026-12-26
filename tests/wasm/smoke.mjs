@@ -597,6 +597,58 @@ check("SHACL indexes follow RDF versions", () => {
   cg.release([v1.snapshot, v2.snapshot, report.snapshot], [index.index, moved.index]);
 });
 
+check("SHACL shapes hold SPARQL queries and may be recursive", () => {
+  const prefix = "@prefix sh: <http://www.w3.org/ns/shacl#> . @prefix ex: <http://ex/> . ";
+  const select = (query) => prefix + 'ex:S sh:targetSubjectsOf ex:p ; sh:sparql ex:Q . ' +
+    `ex:Q sh:message "{$this}: {?value}" ; sh:select """PREFIX ex: <http://ex/> ${query}""" .`;
+  const v1 = cg.call("rdf_parse", { format: "turtle", data: prefix + "ex:a ex:p 1 , 5 . ex:b ex:p 2 ." });
+  const shapes = select("SELECT $this ?value { $this ex:p ?value FILTER (?value > 3) }");
+  const index = cg.call("index", { snapshot: v1.snapshot, kind: "shacl", shapes_data: shapes, policy: "dynamic" });
+  const integer = (n) => `"${n}"^^<http://www.w3.org/2001/XMLSchema#integer>`;
+  assert.deepEqual(cg.call("index_read", { index: index.index }).results, [{
+    focus_node: "http://ex/a", path: null, value: integer(5), source_shape: "http://ex/S",
+    constraint_component: "http://www.w3.org/ns/shacl#SPARQLConstraintComponent",
+    severity: "http://www.w3.org/ns/shacl#Violation", messages: ['"http://ex/a: 5"'], source_constraint: "http://ex/Q",
+  }]);
+  const v2 = cg.call("rdf_commit", { parent: v1.snapshot, format: "turtle", data: prefix + "ex:a ex:p 1 . ex:b ex:p 2 , 7 ." });
+  const moved = cg.call("index_at", { index: index.index, snapshot: v2.snapshot });
+  assert.deepEqual([moved.mode, moved.results, moved.stats.validated_focus_nodes], ["incremental", 1, 2]);
+  const validate = (shapes_data) => cg.call("shacl_validate", { data: v1.snapshot, shapes_data });
+  assert.throws(() => validate(select("SELECT $this { $this ex:p ?o MINUS { ?s ex:p 1 } }")),
+    (e) => e.name === "InvalidValueError" && /shape http:\/\/ex\/S: .*MINUS/.test(e.message));
+  // Nested as deep as the parser allows, on the module's stack: the levels before and in a repetition.
+  for (const [before, open, inner, close, after, outside, levels, results] of [
+    ["SELECT $this { ", "OPTIONAL { ", "$this ex:p ?o", " }", " }", 1, 1, 3],
+    ["SELECT $this { ", "{ $this ex:q ?x } UNION { ", "$this ex:p ?o", " }", " }", 1, 1, 3],
+    ["SELECT $this { ", "FILTER(true && EXISTS { ", "$this ex:p ?o", " })", " }", 1, 2, 2],
+    [
+      "SELECT $this { ", "{ SELECT $this { ", "$this ex:p ?o",
+      " } GROUP BY $this HAVING (COUNT(*) > 0) ORDER BY SUM(?o) LIMIT 1 }", " }", 1, 2, 2,
+    ],
+    ["SELECT $this (", "true && 1 = 1 + (false || ", "1", ")", " AS ?x) { }", 0, 1, 2],
+    ["SELECT $this { $this ", "^(ex:q?/", "^ex:p", ")*", " ex:a }", 1, 1, 1],
+  ]) {
+    const text = (n) => select(before + open.repeat(n) + inner + close.repeat(n) + after);
+    const deepest = Math.floor((128 - outside) / levels);
+    assert.equal(validate(text(deepest)).results.length, results, open);
+    assert.throws(() => validate(text(deepest + 1)), (e) => e.name === "InvalidValueError" && /more than 128 levels/.test(e.message));
+  }
+  // Shapes that refer to each other 256 levels deep, and one that refers to itself along 20,000 nodes.
+  const levels = (n) => prefix + "ex:s0 sh:targetNode ex:a . " +
+    Array.from({ length: n - 1 }, (_, i) => `ex:s${i} sh:node ex:s${i + 1} .`).join(" ") + ` ex:s${n - 1} sh:sparql ex:Q . ` +
+    'ex:Q sh:select "SELECT $this { $this ?p 5 }" .';
+  assert.equal(validate(levels(256)).results.length, 1);
+  assert.throws(() => validate(levels(257)), (e) => e.name === "InvalidValueError" && /256 levels/.test(e.message));
+  const chain = Array.from({ length: 20_000 }, (_, i) => `<http://ex/n${i}> <http://ex/next> <http://ex/n${i + 1}> .`).join("\n");
+  const long = cg.call("rdf_parse", { format: "nt", data: chain });
+  const endless = "ex:E sh:targetNode ex:n0 ; sh:property [ sh:path ex:next ; sh:minCount 1 ; sh:node ex:E ] .";
+  const [result] = cg.call("shacl_validate", { data: long.snapshot, shapes_data: prefix + endless }).results;
+  assert.deepEqual([result.focus_node, result.value], ["http://ex/n0", "http://ex/n1"]);
+  assert.throws(() => validate(prefix + "ex:E sh:not ex:E ."),
+    (e) => e.name === "InvalidValueError" && e.message.includes("#not> (http://ex/E -> http://ex/E)"));
+  cg.release([v1.snapshot, v2.snapshot, long.snapshot], [index.index, moved.index]);
+});
+
 check("regular expressions that nest too deep are errors, and the module goes on", () => {
   const data = cg.call("rdf_parse", { format: "nt", data: '<http://ex/a> <http://ex/p> "x" .' });
   const shapes = (pattern) => `@prefix sh: <http://www.w3.org/ns/shacl#> . <http://ex/S> sh:targetNode "x" ; sh:pattern "${pattern}" .`;

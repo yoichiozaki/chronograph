@@ -2703,6 +2703,32 @@ issue #356: a rebuild used to count the results that stay as well.)
   axiom `ex:Employee rdfs:subClassOf ex:Person` changes the class target of every employee, so
   the update rebuilds at once with the reason; the attempt costs nothing measurable (1.0×).
 
+**Constraints that are SPARQL queries.** The example then takes the same changes with rules of the same
+kind as [queries](shacl.md#constraints-that-are-sparql-queries): five `SELECT` queries (one groups and
+counts, three have a `FILTER NOT EXISTS`) and a constraint component whose `ASK` query matches the
+emails. They find the same 1,107 results on the base version. Both halves of one run, on the same
+machine on 2026-12-27 while others built on it (`build/shacl-bench-queries.txt`); times under the dynamic
+policy, medians as above:
+
+| Change | SHACL Core: fresh ms | Update ms | Queries: fresh ms | Update ms | Ratio | Affected | Results |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| insert 1 | 227.7 | 0.046 | 480.3 | 0.101 | 4,746× | 1 | 0 |
+| insert 10 | 225.3 | 0.218 | 501.5 | 0.391 | 1,281× | 20 | 4 |
+| insert 100 | 213.0 | 1.812 | 505.9 | 3.917 | 129× | 196 | 48 |
+| delete 1 | 226.2 | 0.068 | 488.0 | 0.169 | 2,888× | 2 | 1 |
+| delete 10 | 288.9 | 0.309 | 572.3 | 0.598 | 957× | 19 | 5 |
+| delete 100 | 238.1 | 2.707 | 594.7 | 4.021 | 148× | 177 | 50 |
+| an organization's name | 226.8 | 0.598 | 481.1 | 1.068 | 451× | 137 | 136 |
+| person 0's email | 222.3 | 65.958 | 456.1 | 109.888 | 4.2× | 5,003 | 5,002 |
+| the subclass axiom | 276.8 | 304.519 (rebuild) | 294.9 | 305.141 (rebuild) | 1.0× | – | 369 |
+
+- A query costs about twice as much as the constraint of SHACL Core that says the same, fresh and in an
+  update, and the updates concern the same nodes: the triples that a query can read lead back to the
+  focus nodes in the same way as those of a path. (The deletions concern fewer nodes because no query
+  asks for the class of an acquaintance, as `sh:class` does.)
+- A plan serves all focus nodes of a version. An update makes the plans of the queries it runs again,
+  which is most of the 0.1 ms for one triple.
+
 ## Query engine (0.5)
 
 The query engine was rebuilt for [statements that change a workspace](query.md#changing-a-workspace)
@@ -3111,7 +3137,7 @@ cargo test --release --locked -p chronograph-core --test remote -- --ignored --n
 cargo run --release --locked -p chronograph-core --example datalog_updates           # add -- --quick for the small graphs
 # Standing queries: fresh queries vs StandingQuery::at for batches of 1, 10 and 100 edits:
 cargo run --release --locked -p chronograph-core --example standing_queries          # add -- --quick for 2,000 nodes
-# SHACL: fresh validation vs at() on 131,364 generated triples (both policies):
+# SHACL: fresh validation vs at() on 131,364 generated triples (both policies; SHACL Core, then queries):
 cargo run --release --locked -p chronograph-core --example shacl_updates             # add -- --quick for 13,148 triples
 # Ontologies: reasoning updates, alignment quality and repairs on generated ontologies:
 cargo run --release --locked -p chronograph-core --example ontology_bench            # add -- --quick for the small sizes

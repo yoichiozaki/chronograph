@@ -734,8 +734,9 @@ assert rdf.parse(rdf.serialize(flu, "nquads"), "nquads").content_digest() == flu
 
 ## Validation: `chronograph.shacl`
 
-`chronograph.shacl` validates the RDF of a snapshot against a [SHACL](shacl.md) Core shapes graph
-and keeps the results current as an index that follows versions like the others:
+`chronograph.shacl` validates the RDF of a snapshot against a [SHACL](shacl.md) shapes graph, whose
+constraints may be SPARQL queries, and keeps the results current as an index that follows versions like
+the others:
 
 ```python
 from chronograph import shacl
@@ -753,9 +754,9 @@ assert any(t.object == shacl.SH + "ValidationReport" for t in rdf.triples(check.
 
 | Member | Description |
 |---|---|
-| `shacl.Shapes(source, format=None, *, base=None, graph=None)` | A compiled shapes graph from a document (text, UTF-8 bytes or a path; Turtle by default) or a snapshot holding RDF (`InvalidValueError` for an ill-formed or recursive shapes graph); `.shape_count`, `.targeted_shapes`. |
+| `shacl.Shapes(source, format=None, *, base=None, graph=None)` | A compiled shapes graph from a document (text, UTF-8 bytes or a path; Turtle by default) or a snapshot holding RDF (`InvalidValueError` for an ill-formed shapes graph, also one with a query that cannot be used or a [recursion through a negation](shacl.md#recursive-shapes)); `.shape_count`, `.targeted_shapes`. |
 | `shacl.validator(data, shapes, *, policy="conservative", graph=None)` | Validate the default graph of `data`, or the graphs that `graph` selects, against `Shapes` or a shapes snapshot. |
-| `Validator.conforms`, `.results`, `.result_count`, `.results_for(node)`, `.focus_node_count` | Whether there is no result; the sorted `ValidationResult(focus_node, path, value, source_shape, constraint_component, severity, messages)` tuples; their number; those of one focus node; the (shape, focus node) pairs validated. |
+| `Validator.conforms`, `.results`, `.result_count`, `.results_for(node)`, `.focus_node_count` | Whether there is no result; the sorted `ValidationResult(focus_node, path, value, source_shape, constraint_component, severity, messages, source_constraint)` tuples; their number; those of one focus node; the (shape, focus node) pairs validated. |
 | `Validator.report()` | The report graph (`sh:ValidationReport`) as the root snapshot of a new lineage. |
 | `Validator.at(target)`, `.with_policy(policy)`, `.mode`, `.policy`, `.stats`, `.version_id`, `.snapshot`, `.shapes`, `.graph` | As for the other indexes; `stats` adds `changed_triples`, `affected_focus_nodes`, `validated_focus_nodes`, `inserted_results`, `removed_results`, `search_steps` and `work`. |
 | `shacl.SH`, `shacl.VIOLATION`, `shacl.WARNING`, `shacl.INFO` | The SHACL namespace and the three severities. |

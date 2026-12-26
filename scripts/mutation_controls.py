@@ -116,6 +116,7 @@ SPARQL_ALGEBRA = "crates/chronograph-core/src/sparql/algebra.rs"
 SPARQL_STORE = "crates/chronograph-core/src/sparql/store.rs"
 SPARQL_CHANGE = "crates/chronograph-core/src/sparql/change.rs"
 SPARQL_PLACES = "crates/chronograph-core/src/sparql/places.rs"
+SPARQL_PREBOUND = "crates/chronograph-core/src/sparql/prebound.rs"
 REGEX_VM = "crates/chronograph-core/src/regex/vm.rs"
 REGEX_PARSE = "crates/chronograph-core/src/regex/parse.rs"
 ONTOLOGY_RULES = "crates/chronograph-core/src/ontology/rules.rs"
@@ -1206,7 +1207,7 @@ MUTATIONS = [
     Mutation(
         "SHACL shapes that no target leads to are not checked",
         SHACL_SHAPES,
-        "    Compiler::run(g, &kinds, &in_order(g, &shapes)?, true)?;\n",
+        "    Compiler::run(g, &kinds, &components, &in_order(g, &shapes)?, true)?;\n",
         "",
         "unused_definitions_are_checked_but_change_no_validation",
         target="shacl",
@@ -1218,6 +1219,70 @@ MUTATIONS = [
         "= (store.result_count, self.inner.store.result_count);",
         "counters_report_only_the_results_that_changed",
         target="shacl",
+    ),
+    Mutation(
+        "the values of a component's parameters are not checked against their declarations",
+        SHACL_SHAPES,
+        "    check_parameters(g, &kinds, &components, &shapes)?;\n",
+        "",
+        "shapes_graphs_follow_the_syntax_rules_of_the_recommendation",
+        target="shacl",
+    ),
+    Mutation(
+        "a cycle of shapes through sh:xone counts as one without negation",
+        SHACL_SHAPES,
+        "add(members, p, p == XONE);",
+        "add(members, p, false);",
+        "ill_formed_shapes_graphs_are_rejected",
+        target="shacl",
+    ),
+    Mutation(
+        "a recursive shape keeps what an assumption that turned out wrong has decided",
+        SHACL_EVAL,
+        "            if self.pairs[reader].1 {\n                self.queue.insert(reader);\n            }\n",
+        "            let _ = reader;\n",
+        "recursive_shapes_have_their_greatest_solution",
+        target="shacl",
+    ),
+    Mutation(
+        "a pattern of a query that nothing connects to the focus node is not read",
+        SPARQL_PREBOUND,
+        "        for t in open {\n            self.unconnected(t);\n        }\n",
+        "        let _ = open;\n",
+        "updates_validate_what_a_query_connects_to_a_change",
+        target="shacl",
+    ),
+    Mutation(
+        "a query's path of length zero does not read whether the node is in the graph",
+        SPARQL_PREBOUND,
+        "                End::At(q, true) => self.reads.around(*q),\n",
+        "",
+        "updates_validate_what_a_query_connects_to_a_change",
+        target="shacl",
+    ),
+    Mutation(
+        "OPTIONAL in a query relies on variables that only later patterns bind",
+        SPARQL_PREBOUND,
+        "                    let left = restrict(&places, &vars);\n",
+        "                    let left = places.clone();\n",
+        "updates_find_the_dependencies_that_do_not_follow_a_path",
+        target="shacl",
+    ),
+    Mutation(
+        "LIMIT and SAMPLE in a query take solutions in the order in which the engine finds them",
+        SPARQL_PREBOUND,
+        "                settle_order(q);\n",
+        "                let _ = q;\n",
+        "updates_find_the_dependencies_that_do_not_follow_a_path",
+        target="shacl",
+    ),
+    Mutation(
+        "a path of length zero does not lead from a given term that the graph does not have to itself",
+        SPARQL_PREBOUND,
+        "                    return self.run_inserted(q, values);\n",
+        "",
+        "sparql::prebound::tests::one_plan_for_all_nodes_gives_what_values_insertion_gives",
+        target="lib",
     ),
     Mutation(
         "a SPARQL text may nest deeper than the stack is sure to hold",

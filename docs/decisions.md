@@ -1751,3 +1751,62 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     - **Oracles.** rdflib shares some of these mistakes, so section 18.4 is transcribed as Python for
       the multisets of paths, and updates are compared with sets of quads that are loaded afresh. The
       harness of the W3C suite now compares the variables of a result too (#371).
+99. **The reasoner compares literals by value, constraints may be queries, and shapes may be recursive
+    where no negation is on the cycle (0.5, #269).** Two items of the list of missing features: the
+    datatype rules of OWL 2 RL (table 8), and what SHACL has beyond its core.
+    - **Identity, not equality.** "The same value" is what OWL 2 defines: `xsd:decimal`, `xsd:float` and
+      `xsd:double` are disjoint, `0.0` and `-0.0` differ, and so do times that name one instant in two
+      time zones. `=` of SPARQL and the comparisons of SHACL say otherwise, and stay as they are. With
+      them `dt-eq` would derive `owl:sameAs` between things that OWL 2 calls different.
+    - **What a reader can see is derived.** To the letter every literal has a type for each of a dozen
+      datatypes, and each pair of literals with different values is a triple. Those triples have literals
+      as subjects, so they are no RDF and no result has them. The program derives the types only for
+      datatypes about which the graph says something, and compares two values where the graph says that
+      they are the same. A test runs the rules to the letter next to ours. Rejected: the letter
+      (quadratic in the literals), and rewriting literals to a canonical form when they are read (an
+      explanation could not name the literal of the document). When two different literals become the
+      same, the letter reports each datatype that one of them has through the other. We report the pair.
+    - **Datatypes that `rdf::xsd` does not know** are left alone: no value, no type, no inconsistency.
+      Rejected: taking their lexical forms as values, which would make `"0a"` and `"0A"` of
+      `xsd:hexBinary` different.
+    - **Values of variables without a rewritten query.** SHACL-SPARQL defines pre-binding by inserting a
+      table of values into each group, which means a new plan for every focus node. The engine already
+      evaluates `EXISTS` with the values of the solution around it, and that gives the same answers with
+      one plan for a version. The exception is a path of length zero from a term that is not in the
+      graph; there the table is inserted. Random queries are evaluated in both ways. Rejected: joining the
+      solutions for all nodes at once (the subqueries and aggregates of real shapes are per node).
+    - **What a query may depend on is found by an analysis, not recorded.** Every triple pattern that is
+      connected to a variable with a value becomes a path of the access automaton of decision 69, so the
+      backward search finds the focus nodes for a changed triple. A pattern without a connection concerns
+      every focus node. `OPTIONAL` may rely only on what comes before it, since a value that later
+      patterns reject can still take the place of an unbound one. Rejected: validating all focus nodes
+      after any change that a query can read (a price would concern every order), and recording the reads
+      of each evaluation (memory for everything read, as in decision 69).
+    - **The answer depends on the solutions alone.** The order in which the engine finds solutions follows
+      from sizes that also change with triples that no pattern matches. A `LIMIT` or a `SAMPLE` would then
+      change without a reason that the analysis could see. So ties are broken by the terms, and
+      aggregates that depend on the order get sorted solutions. `NOW`, `RAND`, `UUID`, `STRUUID` and
+      `BNODE` are errors for the same reason.
+    - **Mistakes are found when the shapes are compiled.** All that the Recommendation forbids in a query
+      is an error then, with the name of the shape, used or not, and so is a parameter whose value its
+      declaration does not allow. pyshacl looks for most of it with regular expressions, when a constraint
+      runs. `$shapesGraph` and `$currentShape` are optional in the Recommendation and not supported: the
+      shapes graph is compiled and gone. Queries see the data graph only, without named graphs.
+    - **Recursion: the greatest solution, without negation.** SHACL leaves recursive shapes undefined.
+      Without a negative reference on the cycle there is a largest set of conforming nodes, which is also
+      what the supported models of Corman, Reutter and Savković (2018) allow for a target, and what ShEx
+      defines: a node fails for a reason that can be shown. Negation between cycles is fine, as in
+      stratified Datalog. Rejected: the least solution (friends who know each other would fail, for no
+      reason that a report can name), the stable or three-valued models for cycles with negation (some
+      nodes would conform and not, or neither, which a report cannot say), and refusing all recursion
+      (shapes for lists, trees and networks are recursive by nature, and most of them negate nothing).
+      The refusal that is left names the parameter and the way around the cycle.
+    - **Recursion is solved with a queue.** All pairs of shape and node on a cycle are assumed to conform,
+      a pair that fails sends those that relied on it back, and pairs that were read last go first, so a
+      node with many values waits for all of them. Ways may be long without a deep stack. In the automaton
+      a cycle of shapes is a cycle, which paths with `*` had already.
+    - **Oracles.** owlrl knows neither the values of literals nor `"0"^^xsd:double` as a valid literal, so
+      a model of the value spaces in Python gives it the triples of table 8, and it derives the rest.
+      pyshacl reports equal solutions of a query once and gives up on recursion after three rounds, so
+      results are compared as sets there, and recursion with a model of its definition. Of the W3C's 23
+      tests of SHACL-SPARQL 22 pass; the other one needs `$shapesGraph` and must fail.

@@ -1,10 +1,11 @@
-//! SHACL Core validation (W3C Recommendation, 20 July 2017) of the RDF a snapshot holds, kept
+//! SHACL validation (W3C Recommendation, 20 July 2017) of the RDF a snapshot holds, kept
 //! current as the data changes.
 //!
 //! [`Shapes`] compiles a shapes graph: its targets (`sh:targetNode`, `sh:targetClass` with
 //! subclasses, `sh:targetSubjectsOf`, `sh:targetObjectsOf` and implicit class targets), node
 //! and property shapes with every path form, every constraint component of SHACL Core,
-//! severities, messages and `sh:deactivated`. [`Validator`] validates a snapshot (the data graph
+//! severities, messages and `sh:deactivated`, and SHACL-SPARQL: constraints that are queries
+//! (`sh:sparql`) and constraint components defined by queries. [`Validator`] validates a snapshot (the data graph
 //! is its default graph, or a selection of its graphs) and follows versions with
 //! [`Validator::at`]: only the focus nodes whose results a change can affect are validated again,
 //! found by searching the shapes' paths backwards from the changed triples; the results always
@@ -65,13 +66,52 @@
 //! # Ok::<(), chronograph_core::Error>(())
 //! ```
 //!
+//! # Queries
+//!
+//! The queries of a shapes graph run on [`crate::sparql`], with the focus node as `$this`, a value
+//! node as `$value` in `ASK` queries, the path of a property shape as `$PATH` and the parameters of a
+//! constraint component as variables. They read the data graph as their default graph. An update
+//! validates again the focus nodes that the patterns of a query connect to a changed triple:
+//!
+//! ```
+//! use chronograph_core::rdf::{self, Format, ParseOptions};
+//! use chronograph_core::shacl::{Shapes, Validator};
+//! use chronograph_core::{Graph, UpdatePolicy};
+//!
+//! let shapes = Shapes::parse(r#"
+//!     @prefix sh: <http://www.w3.org/ns/shacl#> .
+//!     @prefix ex: <http://example.org/> .
+//!     ex:Meeting sh:targetSubjectsOf ex:room ; sh:sparql [
+//!         sh:message "{$this} and {?value} need one room at the same time." ;
+//!         sh:select """PREFIX ex: <http://example.org/>
+//!             SELECT $this ?value { $this ex:room ?r ; ex:at ?t . ?value ex:room ?r ; ex:at ?t
+//!                                   FILTER ($this != ?value) }""" ] .
+//! "#, Format::Turtle, None)?;
+//! let doc = "PREFIX ex: <http://example.org/>
+//!     ex:a ex:room ex:R1 ; ex:at 9 . ex:b ex:room ex:R1 ; ex:at 10 . ex:c ex:room ex:R2 ; ex:at 9 .";
+//! let mut g = Graph::new_multi(true);
+//! rdf::load_into(&mut g, doc, Format::Turtle, &ParseOptions::default())?;
+//! let v = Validator::build_with(&g.commit("plan"), &shapes, UpdatePolicy::Dynamic, None)?;
+//! assert!(v.conforms());
+//! rdf::load_into(&mut g, &doc.replace("10", "9"), Format::Turtle, &ParseOptions::default())?;
+//! let v = v.at(&g.commit("b is earlier"))?;
+//! assert_eq!(v.results()[1].value(), Some("http://example.org/a"));
+//! assert_eq!(v.stats().validated_focus_nodes, 2); // a and b, not c
+//! # Ok::<(), chronograph_core::Error>(())
+//! ```
+//!
+//! What the Recommendation does not allow in such a query is an error of the shapes graph, and so
+//! are `$shapesGraph` and `$currentShape`, which are optional, and functions with other results for the
+//! same data (`NOW`, `RAND`, `UUID`, `STRUUID`, `BNODE`).
+//!
 //! # Limits
 //!
-//! Recursive shapes (a shape that refers to itself through `sh:node`, `sh:property`, `sh:not`,
-//! `sh:and`, `sh:or`, `sh:xone` or `sh:qualifiedValueShape`) are rejected, with or without a
-//! target: SHACL leaves their semantics undefined. SHACL-SPARQL constraints are ignored.
-//! `sh:datatype` checks the lexical forms of the datatypes [`crate::rdf::xsd`] supports; literals
-//! of other datatypes are taken as well-formed. `sh:pattern` uses [`crate::regex`].
+//! SHACL leaves the validation of recursive shapes undefined. Here a shape that refers to itself has
+//! its greatest solution: a node conforms unless something shows that it does not. On a cycle
+//! through `sh:not`, `sh:xone`, `sh:qualifiedMaxCount` or `sh:qualifiedValueShapesDisjoint` that is
+//! no definition, and such shapes are rejected, with or without a target. `sh:datatype` checks the
+//! lexical forms of the datatypes [`crate::rdf::xsd`] supports; literals of other datatypes are taken
+//! as well-formed. `sh:pattern` uses [`crate::regex`].
 
 mod data;
 mod deps;

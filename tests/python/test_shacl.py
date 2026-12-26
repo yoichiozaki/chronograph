@@ -426,7 +426,7 @@ class ShaclApiTests(unittest.TestCase):
         # With or without a target, and beside a shape that has one.
         for target in ("", "ex:A sh:targetNode ex:x .", "ex:B sh:targetNode ex:x ; sh:nodeKind sh:IRI ."):
             for wrong, message in [
-                ("ex:A sh:node ex:A .", "recursive .http://example.org/A -> "),
+                ("ex:A sh:not ex:A .", "recursive through .*#not> .http://example.org/A -> "),
                 ('ex:A sh:pattern "a{2" .', "shape http://example.org/A: invalid regular expression"),
                 ('ex:A sh:path ex:p ; sh:minCount "wrong" .', "shape http://example.org/A: .* integer"),
             ]:
@@ -573,6 +573,54 @@ class ShaclIncrementalTests(unittest.TestCase):
                 models.append(model)
                 validators.append(cast(tuple[shacl.Validator, shacl.Validator], moved))
         return modes
+
+    def test_recursive_shapes_have_their_greatest_solution(self) -> None:
+        shapes = shacl.Shapes(
+            PREFIXES
+            + """
+            ex:Known sh:property [ sh:path ex:name ; sh:minCount 1 ] , [ sh:path ex:p ; sh:node ex:Linked ] .
+            ex:Linked sh:or ( ex:Known
+              [ sh:property [ sh:path ex:q ; sh:qualifiedMinCount 1 ; sh:qualifiedValueShape ex:Linked ] ] ) .
+            ex:A sh:targetSubjectsOf ex:is ; sh:node ex:Known .
+            ex:B sh:targetSubjectsOf ex:is ; sh:not ex:Linked .
+            """
+        )
+        rnd = random.Random(269)
+        nodes = range(8)
+        failed = moved = 0
+        for case in range(25):
+            named: set[int] = set(rnd.sample(nodes, 4))
+            edges: set[tuple[int, str, int]] = set()
+            g = cg.Graph(directed=True, multigraph=True)
+            v = shacl.validator(g.commit(), shapes, policy="dynamic")
+            for step in range(6):
+                for _ in range(12 if step == 0 else 2):
+                    edges ^= {(rnd.choice(nodes), rnd.choice("pq"), rnd.choice(nodes))}
+                named ^= {rnd.choice(nodes)}
+                doc = [f"<{EX}n{n}> <{EX}is> <{EX}node> ." for n in nodes]
+                doc += [f'<{EX}n{n}> <{EX}name> "n" .' for n in sorted(named)]
+                doc += [f"<{EX}n{s}> <{EX}{p}> <{EX}n{o}> ." for s, p, o in sorted(edges)]
+                rdf.load_into(g, "\n".join(doc) + "\n", "ntriples")
+                v = v.at(g.commit())
+                moved += v.mode == "incremental"
+                # All nodes conform until something shows that one does not.
+                values = {(n, p): {o for s, q, o in edges if (s, q) == (n, p)} for n in nodes for p in "pq"}
+                known, linked = set(nodes), set(nodes)
+                while True:
+                    kept = (
+                        {n for n in nodes if n in named and values[n, "p"] <= linked},
+                        {n for n in nodes if n in known or values[n, "q"] & linked},
+                    )
+                    if kept == (known, linked):
+                        break
+                    known, linked = kept
+                expected = {(EX + "A", f"{EX}n{n}") for n in set(nodes) - known}
+                expected |= {(EX + "B", f"{EX}n{n}") for n in linked}
+                self.assertEqual({(r.source_shape, r.focus_node) for r in v.results}, expected, f"{case}, {step}")
+                assert_fresh(self, v, f"case {case}, step {step}")
+                failed += len(set(nodes) - linked)
+        self.assertGreater(failed, 200)
+        self.assertGreater(moved, 100)
 
 
 def _term(t: object) -> str:

@@ -1615,6 +1615,114 @@ fn queries_read_the_data_graph_and_nothing_else() {
     assert_eq!(subjects(&[None, Some(&g), Some(&h)]), ["a", "c", "e"]);
 }
 
+#[test]
+fn queries_nest_as_deep_as_sparql_allows() {
+    // What comes before, what opens a level, the innermost part, what closes a level and what comes
+    // after; the levels before the repeated part, and those that one repetition adds.
+    let nested = [
+        ("SELECT $this { ", "{ ", "$this ex:p ?o", " }", " }", 1, 1),
+        (
+            "SELECT $this { ",
+            "OPTIONAL { ",
+            "$this ex:p ?o",
+            " }",
+            " }",
+            1,
+            1,
+        ),
+        (
+            "SELECT $this { ",
+            "{ $this ex:q ?x } UNION { ",
+            "$this ex:p ?o",
+            " }",
+            " }",
+            1,
+            1,
+        ),
+        (
+            "SELECT $this { ",
+            "FILTER(true && EXISTS { ",
+            "$this ex:p ?o",
+            " })",
+            " }",
+            1,
+            2,
+        ),
+        (
+            "SELECT $this { ",
+            "{ SELECT $this { ",
+            "$this ex:p ?o",
+            " } GROUP BY $this HAVING (COUNT(*) > 0) ORDER BY SUM(?o) LIMIT 1 }",
+            " }",
+            1,
+            2,
+        ),
+        (
+            "SELECT $this (",
+            "true && 1 = 1 + (false || ",
+            "1",
+            ")",
+            " AS ?x) { }",
+            0,
+            1,
+        ),
+        (
+            "SELECT $this { $this ",
+            "^(ex:q?/",
+            "^ex:p",
+            ")*",
+            " ex:a }",
+            1,
+            1,
+        ),
+        (
+            "SELECT $this { $this ex:p ",
+            "[ ex:p ",
+            "?y",
+            " ]",
+            " }",
+            1,
+            1,
+        ),
+    ];
+    let thread = std::thread::Builder::new().stack_size(1 << 20);
+    let test = move || {
+        let mut g = Graph::new_multi(true);
+        load(&mut g, "ex:a ex:p 1 .");
+        let first = g.commit("");
+        load(&mut g, "ex:a ex:p 2 .");
+        let next = g.commit("");
+        for (before, open, inner, close, after, outside, levels) in nested {
+            let text =
+                |n: usize| [before, &open.repeat(n), inner, &close.repeat(n), after].concat();
+            let shape = |n: usize| {
+                let ttl = format!(
+                    "{PREFIXES}{VOC} ex:S sh:targetNode ex:a ; sh:sparql [ sh:prefixes ex:voc ;
+                       sh:select \"{}\" ] .",
+                    text(n)
+                );
+                Shapes::parse(&ttl, Format::Turtle, None)
+            };
+            let deepest = (128 - outside) / levels;
+            let s = shape(deepest).unwrap_or_else(|e| panic!("{open}: {e}"));
+            let v = Validator::build_with(&first, &s, UpdatePolicy::Dynamic, None).unwrap();
+            let found = usize::from(!open.starts_with('['));
+            assert_eq!(v.result_count(), found, "{open}");
+            let v = v.at(&next).unwrap();
+            assert_eq!(
+                (v.mode(), v.result_count()),
+                (UpdateMode::Incremental, found)
+            );
+            let e = shape(deepest + 1).unwrap_err().to_string();
+            assert!(
+                e.contains("nested more than 128 levels deep"),
+                "{open}: {e}"
+            );
+        }
+    };
+    thread.spawn(test).unwrap().join().unwrap();
+}
+
 // ---------------------------------------------------------------------------------------------
 // Recursive shapes.
 

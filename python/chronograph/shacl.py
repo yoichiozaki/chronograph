@@ -108,8 +108,9 @@ class Shapes:
 
     Every shape of the graph is checked, whether or not a target leads to it:
     :class:`~chronograph.InvalidValueError` for a shapes graph that is not well-formed (with the
-    reason: an ill-formed parameter, list or path, recursive shapes, an invalid ``sh:pattern``, a
-    SPARQL query that is not valid or that SHACL does not allow),
+    reason: an ill-formed parameter, list or path, shapes that are recursive through a negation such
+    as ``sh:not``, an invalid ``sh:pattern``, a SPARQL query that is not valid or that SHACL does not
+    allow),
     :class:`~chronograph.RdfSyntaxError` for a malformed document."""
 
     __slots__ = ("_native",)
