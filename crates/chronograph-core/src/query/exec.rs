@@ -16,7 +16,7 @@ use super::analysis::{
     check_functions, free_vars, has_aggregate, is_aggregate, mentioned, missing_param,
     no_aggregates, parts, to_columns, ungrouped,
 };
-use super::eval::{Cx, Scope};
+use super::eval::{Cx, Members, Scope};
 use super::matcher::{ClausePlan, Condition, Matcher, Step};
 use super::seek;
 use super::syntax::{
@@ -1322,8 +1322,9 @@ impl<G: GraphView> Projection<'_, '_, G> {
         }
         let mut out = Vec::with_capacity(members.len());
         for sources in members {
-            let group: Vec<&Row> = sources.iter().map(|&r| &self.rows[r]).collect();
-            let first = group.first().copied().unwrap_or(&self.unbound);
+            let rows: Vec<&Row> = sources.iter().map(|&r| &self.rows[r]).collect();
+            let first = rows.first().copied().unwrap_or(&self.unbound);
+            let group = Members::of(&rows);
             let mut values = Vec::with_capacity(self.p.items.len());
             for (e, _) in &self.p.items {
                 let scope = Scope::new(first, self.slots);
@@ -1349,14 +1350,15 @@ impl<G: GraphView> Projection<'_, '_, G> {
         let mut columns = HashMap::new();
         for (values, sources) in projected {
             name_columns(&self.p.items, &values, &mut columns);
-            let group: Vec<&Row> = sources.iter().map(|&r| &self.rows[r]).collect();
+            let rows: Vec<&Row> = sources.iter().map(|&r| &self.rows[r]).collect();
+            let group = Members::of(&rows);
             let scope = Scope {
                 aliases: Some(&columns),
                 ..Scope::new(self.source(&sources), self.slots)
             };
             let mut keys = Vec::with_capacity(self.p.order.len());
             for (e, _) in &self.p.order {
-                let group = self.p.aggregating.then_some(&group[..]);
+                let group = self.p.aggregating.then_some(&group);
                 keys.push(self.cx.eval(e, &scope, group)?);
             }
             keyed.push((keys, (values, sources)));
