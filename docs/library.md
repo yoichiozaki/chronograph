@@ -105,13 +105,30 @@ Notation below: `n` nodes, `m` edges, `k` the size of a chosen subset, `Δ` the 
 | `single_source_shortest_path_length`, `single_target_shortest_path_length`, `multi_source_shortest_path_length` | One search, with `cutoff` | `O((n + m) log n)`; BFS `O(n + m)` |
 | `single_source_shortest_path` | One search, then every path built from the tree | the search + the total path length `L` (`Θ(n^2)` on a path graph) |
 | `bidirectional_dijkstra` | Bidirectional Dijkstra | `O((n + m) log n)` |
-| `astar_path`, `astar_path_length` | A* with a Python heuristic (called with the GIL, at most once per node) | `O((n + m) log n)` and `n` heuristic calls |
+| `astar_path`, `astar_path_length` | A* with a Python heuristic (called with the GIL, at most once per node) | `n` heuristic calls and, with a [consistent](#heuristic-estimates) estimate, `O((n + m) log n)`; exponential in the worst case with one that is only admissible |
 | `all_pairs_shortest_path_length`, `all_pairs_shortest_path` | One search per source; the path form builds every path | `O(n (n + m) log n)`; paths add their total length (`Θ(n^3)` on a path graph) |
 | `floyd_warshall` | Floyd–Warshall | `O(n^3)` |
 | `all_shortest_paths` | All equal-cost simple paths, backwards through the tight predecessor arcs (zero-cost arcs can make them cyclic); a predecessor is taken only if the source stays reachable without revisiting the path, as a reachability search kept while it stays valid shows | one shortest-path search plus at most `O(n + m)` per node of each path |
 | `k_shortest_paths` | Yen's algorithm (loopless) | `O(k n (n + m) log n)` |
 | `voronoi_cells` | Multi-source Dijkstra, ties to the smaller center | `O((n + m) log n)` |
 | `path_weight` | Total weight of a given path | `O(len · log Δ)` |
+
+### Heuristic estimates
+
+The path that `astar_path` finds is a shortest one if the estimate is *admissible*: never above the
+true remaining cost. The bound on its work needs a *consistent* estimate, one that falls along every
+edge by no more than the weight (`h(u) <= weight(u, v) + h(v)`), as straight-line distances and
+lower bounds from landmarks do. Then every node is expanded once. Otherwise the search may expand
+a node on a detour first, and must expand it again when a cheaper way to it turns up, together
+with everything behind it: exponentially often in the worst case. The largest of several
+consistent estimates is consistent.
+
+```python
+shortcut = cg.from_edges([("s", "a", 1), ("s", "b", 3), ("a", "b", 1), ("b", "t", 3)])
+estimate = {"a": 4}                                            # exact at a, but 0 at b
+path = alg.astar_path(shortcut, "s", "t", lambda node, target: estimate.get(node, 0))
+assert path == ["s", "a", "b", "t"]                            # b was expanded twice
+```
 
 ## Fractional and negative costs
 

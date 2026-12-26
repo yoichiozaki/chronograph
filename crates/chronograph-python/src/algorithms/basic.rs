@@ -337,6 +337,9 @@ fn astar(
 /// One shortest path found by A* search, None if unreachable. ``heuristic(node, target)``
 /// must return a nonnegative int estimate of the remaining cost; with an admissible estimate
 /// (never above the true cost) the path is optimal. Without one A* is Dijkstra's algorithm.
+/// An estimate that is not consistent (it falls by more than an edge's weight along the edge)
+/// can make the search expand nodes again, in the worst case exponentially often; the heuristic
+/// is called once per node all the same.
 #[pyfunction]
 #[pyo3(signature = (snapshot, source, target, heuristic = None, *, weighted = true))]
 fn astar_path<'py>(

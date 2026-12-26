@@ -298,6 +298,11 @@ pub fn bidirectional_dijkstra(
 /// `heuristic(node)` estimates the remaining cost to `target`; with an admissible estimate
 /// (never above the true cost) the path is optimal. Each node's estimate is requested at most
 /// once; an error from it aborts the search.
+///
+/// With a consistent estimate (`h(u) <= w(u, v) + h(v)` for every arc) each node is expanded
+/// once, in `O((n + m) log n)`. An admissible estimate need not be consistent: a node is then
+/// expanded again whenever a cheaper way to it turns up, exponentially often in the worst case.
+/// The estimate 0 is consistent, and so is the largest of several consistent ones.
 pub fn astar_path(
     snapshot: &Snapshot,
     source: &str,
@@ -1052,6 +1057,47 @@ mod tests {
                     .map(|(c, p)| (*c, p.iter().map(|v| format!("{v:02}")).collect()))
                     .collect();
                 assert_eq!(got, want, "round {round}, k {k}");
+            }
+        }
+    }
+
+    /// Estimates that never exceed the true cost keep A* exact, consistent or not.
+    #[test]
+    fn astar_expands_nodes_again_under_inconsistent_estimates() {
+        // The cheaper way to b (1 + 1) turns up after b was expanded at cost 3, because a's
+        // estimate 4 exceeds the step to b plus b's estimate 0.
+        let s = snapshot(
+            true,
+            &[],
+            &[("s", "a", 1), ("s", "b", 3), ("a", "b", 1), ("b", "t", 3)],
+        );
+        let mut estimate = |v: &str| Ok(if v == "a" { 4 } else { 0 });
+        let (length, path) = astar_path(&s, "s", "t", true, &mut estimate)
+            .unwrap()
+            .unwrap();
+        assert_eq!((length, strs(&path)), (5, vec!["s", "a", "b", "t"]));
+        let mut rng = Rng::new(283);
+        for round in 0..500 {
+            let directed = round % 2 == 0;
+            let n = 2 + rng.below(8) as usize;
+            let (snap, edges) = random_snapshot(&mut rng, directed, n, 3 * n, 9);
+            let d = all_pairs(n, directed, &edges, true);
+            let t = rng.below(n as u64) as usize;
+            // Any value up to the true remaining cost, anything where there is none.
+            let h: Vec<u128> = (0..n)
+                .map(|v| u128::from(rng.below(d[v][t].map_or(50, |x| x as u64) + 1)))
+                .collect();
+            for s in 0..n {
+                let mut estimate = |v: &str| Ok(h[v.parse::<usize>().unwrap()]);
+                let found = astar_path(
+                    &snap,
+                    &format!("{s:02}"),
+                    &format!("{t:02}"),
+                    true,
+                    &mut estimate,
+                )
+                .unwrap();
+                assert_eq!(found.map(|(length, _)| length), d[s][t], "round {round}");
             }
         }
     }

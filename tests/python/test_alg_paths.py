@@ -4,6 +4,7 @@ against NetworkX as an independent oracle and against brute force."""
 from __future__ import annotations
 
 import itertools
+import random
 import unittest
 from collections.abc import Callable
 from typing import Any
@@ -221,6 +222,29 @@ class ShortestPaths(OracleCase):
             alg.astar_path(snap, "00", "55", lambda u, t: 1.5)  # type: ignore[arg-type, return-value]
         with self.assertRaises(TypeError):
             alg.astar_path(snap, "00", "55", 3)  # type: ignore[arg-type]
+
+    def test_astar_reopens_nodes_under_inconsistent_estimates(self) -> None:
+        # Admissible estimates that drop by more than an arc's weight: a node settled with too
+        # large a distance is expanded again, and the heuristic is still called once per node.
+        rng = random.Random(283)
+        for seed, directed in itertools.product(range(20), (False, True)):
+            s, g = random_pair(seed, 12, 30, directed=directed)
+            rest = nx.single_source_dijkstra_path_length(g.reverse() if directed else g, "n11")
+            estimate = {v: rng.randint(0, rest.get(v, 40)) for v in g}
+            calls: list[str] = []
+
+            def heuristic(v: str, _: str, table: dict[str, int] = estimate, log: list[str] = calls) -> int:
+                log.append(v)
+                return table[v]
+
+            for v in ("n00", "n05"):
+                calls.clear()
+                path = alg.astar_path(s, v, "n11", heuristic)
+                if path is None:
+                    self.assertNotIn(v, rest)
+                else:
+                    self.assertEqual(path_cost(g, path, True), rest[v])
+                self.assertEqual(len(calls), len(set(calls)))
 
 
 class HeuristicValues(unittest.TestCase):
