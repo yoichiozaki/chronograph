@@ -10,6 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import decisions
+import mutation_controls
 import verify
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -95,6 +96,33 @@ class Decisions(unittest.TestCase):
         pages += [*ROOT.glob("scripts/*.py"), *ROOT.glob("tests/python/*.py"), *ROOT.glob(".github/workflows/*.yml")]
         texts = {file.relative_to(ROOT).as_posix(): file.read_text(encoding="utf-8") for file in pages}
         self.assertEqual(decisions.problems(page(decisions.LOG), texts), [])
+
+
+def wrong_totals(total: int, guide: str, changes: str) -> list[str]:
+    """The statements about the number of mutation controls that are not right. Before 0.5 there were 52."""
+    stated = {
+        "the test inventory": (re.findall(r"(\d+) deliberate mutants", guide), [str(total)]),
+        "the changelog": (
+            re.findall(r"(\d+) new mutation controls \((\d+) in all\)", changes),
+            [(str(total - 52), str(total))],
+        ),
+    }
+    return [f"{where} says {found}, not {right}" for where, (found, right) in stated.items() if found != right]
+
+
+class Controls(unittest.TestCase):
+    def test_a_wrong_or_missing_total_is_found(self) -> None:
+        guide, changes = "60 deliberate mutants, each", "- 8 new mutation controls (60 in all), each"
+        self.assertEqual(wrong_totals(60, guide, changes), [])
+        old = "the test inventory says ['60'], not ['61']"
+        self.assertEqual(wrong_totals(61, guide, changes)[0], old)
+        self.assertEqual(wrong_totals(60, guide, ""), ["the changelog says [], not [('8', '60')]"])
+        self.assertEqual(len(wrong_totals(60, guide * 2, changes.replace("8", "9"))), 2)
+
+    @pending
+    def test_the_documents_have_the_number_of_the_controls(self) -> None:
+        total = len(mutation_controls.MUTATIONS)
+        self.assertEqual(wrong_totals(total, page("docs/verification.md"), release()), [])
 
 
 if __name__ == "__main__":
