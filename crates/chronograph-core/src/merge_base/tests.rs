@@ -591,14 +591,23 @@ fn merges_equal_their_definition() {
         let versions: Vec<Snapshot> = history.0.iter().map(|m| m.version.clone()).collect();
         check(&history, &versions, 2);
         let explained = |versions: &[Snapshot]| -> Vec<bool> {
-            versions.iter().map(|v| v.meta().explained).collect()
+            let known = versions.iter().map(|v| {
+                let links = [&v.meta().parent, &v.meta().merged];
+                assert!(
+                    links
+                        .iter()
+                        .all(|link| link.as_ref().is_none_or(|l| v.meta().is_later_than(l)))
+                );
+                v.meta().explained
+            });
+            known.collect()
         };
         let expected = |history: &History| -> Vec<bool> {
             history.0.iter().map(|made| made.explained).collect()
         };
         assert_eq!(explained(&versions), expected(&history), "seed {seed}");
 
-        // The same after a reload, and from a copy over HTTP.
+        // The same after a reload in any order, and from a copy over HTTP.
         let dir = TempDir::new();
         let repo = Repository::init(dir.0.join("origin")).unwrap();
         let (history, ids) = stored(&history, &repo);
@@ -607,11 +616,12 @@ fn merges_equal_their_definition() {
         }
         let load = |repo: &Repository| -> Vec<Snapshot> {
             let repo = Repository::open(repo.path()).unwrap();
-            ids.iter()
-                .rev()
-                .map(|&id| repo.load(id).unwrap())
-                .rev()
-                .collect()
+            let mut rng = Rng(seed);
+            for _ in 0..rng.below(1 + ids.len() as u64) {
+                repo.load(ids[rng.below(ids.len() as u64) as usize])
+                    .unwrap();
+            }
+            ids.iter().map(|&id| repo.load(id).unwrap()).collect()
         };
         let loaded = load(&repo);
         check(&history, &loaded, 4);
@@ -708,22 +718,28 @@ fn a_merge_takes_the_same_work_after_any_number_of_merges() {
         assert_eq!(values, [Some(Value::Int(-1)), Some(Value::Int(-1))]);
         work
     };
-    // From a repository, a merge has to be known as one again.
-    let reload = |versions: [Snapshot; 2]| {
-        let dir = TempDir::new();
-        let repo = Repository::init(dir.0.join("repo")).unwrap();
-        let ids = versions.map(|v| repo.store(&v).unwrap());
-        let repo = Repository::open(repo.path()).unwrap();
-        ids.map(|id| repo.load(id).unwrap())
-    };
     for habit in [Habit::OneWay, Habit::InTurn, Habit::Crossed, Habit::Shared] {
         let [few, many] = [40, 400].map(|n| work(rounds(habit, n)));
-        let loaded = work(reload(rounds(habit, 40)));
-        let all = [few, many, loaded];
-        assert!(
-            few == many && loaded < few + 5 && few < 250,
-            "{habit:?}: {all:?}"
-        );
+        assert!(few == many && few < 100, "{habit:?}: {few}, {many}");
+        // The same from a repository, whichever branch is loaded first. The merges are made again
+        // there, which takes the same work for each.
+        let loads = [15, 30].map(|n| {
+            let dir = TempDir::new();
+            let repo = Repository::init(dir.0.join("repo")).unwrap();
+            let ids = rounds(habit, n).map(|v| repo.store(&v).unwrap());
+            [0, 1].map(|first| {
+                let repo = Repository::open(repo.path()).unwrap();
+                taken();
+                repo.load(ids[first]).unwrap();
+                let loaded = ids.map(|id| repo.load(id).unwrap());
+                let load = taken();
+                assert!(work(loaded) < few + 5, "{habit:?}: {few}");
+                load
+            })
+        });
+        let [short, long] = loads;
+        let linear = short.iter().zip(&long).all(|(a, b)| 2 * b < 5 * a);
+        assert!(linear, "{habit:?}: {short:?}, {long:?}");
     }
 }
 

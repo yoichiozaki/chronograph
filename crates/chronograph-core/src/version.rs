@@ -62,6 +62,8 @@ pub(crate) struct Lineage {
     pub(crate) multi: bool,
     pub(crate) symbols: SymbolTable,
     next_seq: AtomicU64,
+    /// The [`VersionMeta::order`] of the last commit that took the next one.
+    newest: AtomicU64,
 }
 
 impl Lineage {
@@ -76,6 +78,7 @@ impl Lineage {
             multi,
             symbols: SymbolTable::default(),
             next_seq: AtomicU64::new(0),
+            newest: AtomicU64::new(0),
         });
         STARTED.with_borrow_mut(|started| {
             if let Some(started) = started {
@@ -87,6 +90,13 @@ impl Lineage {
 
     pub(crate) fn next_seq(&self) -> u64 {
         self.next_seq.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// The [`VersionMeta::order`] of a commit that is made now. The numbers in between are for merges
+    /// and for commits that a repository makes again.
+    pub(crate) fn next_order(&self) -> u64 {
+        const STEP: u64 = 1 << 20;
+        self.newest.fetch_add(STEP, Ordering::Relaxed) + STEP
     }
 
     /// The number of the next commit.
@@ -304,6 +314,13 @@ impl Message {
 pub(crate) struct VersionMeta {
     pub(crate) lineage_id: u64,
     pub(crate) seq: u64,
+    /// The place of the version in walks through histories with merges: after all that it contains,
+    /// and not much later than that. So a walk back from two versions meets soon after their common
+    /// history ends. The numbers `seq` would do as well if every version were made when it is
+    /// needed; but a repository may load one branch long before another one that has merged it.
+    /// A commit that is made now comes after all others; a merge comes right after its two
+    /// versions, and so does a commit that a repository adds to versions it has loaded before.
+    pub(crate) order: u64,
     pub(crate) depth: u64,
     pub(crate) parent: Option<Arc<VersionMeta>>,
     /// For a merge commit, the version it merged (`theirs` of [`crate::merge`]); `None` for
@@ -321,10 +338,9 @@ pub(crate) struct VersionMeta {
     pub(crate) continues: Option<NonZeroU64>,
     pub(crate) message: Message,
     pub(crate) delta: CommitDelta,
-    /// Effective time: the timestamp of this commit (`stamped`) or of its nearest timestamped
-    /// ancestor. Supplied by the caller, never read from a clock, and never decreasing from a
-    /// parent to a child.
-    pub(crate) time: Option<i64>,
+    /// [`VersionMeta::time`], if there is one (`timed`).
+    pub(crate) time: i64,
+    pub(crate) timed: bool,
     pub(crate) stamped: bool,
     /// The storage bounds of this version's graph state (`GraphState::bound` and
     /// `weight_bound` when it was committed), restored when the version is rebuilt from a
@@ -343,9 +359,22 @@ impl VersionMeta {
         }
     }
 
+    /// Effective time: the timestamp of this commit (`stamped`) or of its nearest timestamped
+    /// ancestor. Supplied by the caller, never read from a clock, and never decreasing from a
+    /// parent to a child.
+    pub(crate) fn time(&self) -> Option<i64> {
+        self.timed.then_some(self.time)
+    }
+
     /// Caller-supplied commit time, if any.
     pub(crate) fn timestamp(&self) -> Option<i64> {
-        self.time.filter(|_| self.stamped)
+        self.time().filter(|_| self.stamped)
+    }
+
+    /// Whether a walk through histories with merges comes to this version before `other`. It does
+    /// if it contains `other`.
+    pub(crate) fn is_later_than(&self, other: &VersionMeta) -> bool {
+        (self.order, self.seq) > (other.order, other.seq)
     }
 
     /// What a root that takes over this version's content stores in `continues`.
@@ -392,7 +421,7 @@ pub(crate) fn descendant_path<'a>(
             break true;
         }
         match cur.parent.as_deref() {
-            _ if cur.seq < from.seq => break false,
+            _ if cur.seq < from.seq || from.is_later_than(cur) => break false,
             Some(parent) => {
                 #[cfg(test)]
                 crate::graph::work::add(&crate::graph::work::LINKS_FOLLOWED, 1);
@@ -416,7 +445,7 @@ pub(crate) fn descendant_path<'a>(
 /// the first version older than `from`.
 pub(crate) fn is_descendant(from: &VersionMeta, to: &VersionMeta) -> bool {
     let mut cur = to;
-    while cur.depth > from.depth && cur.seq > from.seq {
+    while cur.depth > from.depth && cur.seq > from.seq && cur.is_later_than(from) {
         let Some(parent) = cur.parent.as_deref() else {
             return false;
         };
@@ -556,7 +585,10 @@ pub(crate) fn contained(tip: &VersionMeta, version: VersionId) -> Option<&Versio
             if let Some(p) = &cur.parent
                 && p.seq >= version.seq
             {
-                if frontier.peek().is_none_or(|Newest(top)| top.seq <= p.seq) {
+                if frontier
+                    .peek()
+                    .is_none_or(|Newest(top)| !top.is_later_than(p))
+                {
                     cur = p;
                     continue;
                 }
@@ -637,8 +669,8 @@ pub(crate) fn straight<'a>(
     Some((x, path))
 }
 
-/// The best common ancestors of `theirs` and `ours`, newest first: the versions that `theirs` and one
-/// of `ours` contain (see [`contained`]), and that no other such version contains. One of them, as
+/// The best common ancestors of `theirs` and `ours`: the versions that `theirs` and one of `ours`
+/// contain (see [`contained`]), and that no other such version contains. One of them, as
 /// a rule. There are several where branches have merged each other, neither with the other one's
 /// merge, and none where [`crate::Snapshot::without_history`] separated the histories.
 pub(crate) fn best_common<'a>(
@@ -660,6 +692,8 @@ pub(crate) fn best_common<'a>(
 struct Chain<'a> {
     heads: [&'a Arc<VersionMeta>; 2],
     at: [&'a Arc<VersionMeta>; 2],
+    /// The side that has gone back last.
+    side: usize,
     /// The oldest version on the way of each side.
     first: [Option<&'a Arc<VersionMeta>>; 2],
     /// Whether there is a merge on the way of each side.
@@ -671,15 +705,16 @@ impl<'a> Chain<'a> {
         Chain {
             heads,
             at: heads,
+            side: 0,
             first: [None; 2],
             merges: [false; 2],
         }
     }
 
-    /// Goes on for `links` links, and for as long as one side is far ahead of the other one: the walk
-    /// through both histories has to pass these versions as well. The ancestor, if it is found and is
-    /// the only one.
-    fn follow(&mut self, mut links: usize) -> Option<&'a Arc<VersionMeta>> {
+    /// Goes on for `turns` turns of the two sides. A side goes back until it is older than the other
+    /// one, which may be far. But the walk through both histories has to pass these versions, too.
+    /// The ancestor, if it is found and is the only one.
+    fn follow(&mut self, mut turns: usize) -> Option<&'a Arc<VersionMeta>> {
         while self.merges != [true; 2] {
             let [x, y] = self.at;
             if Arc::ptr_eq(x, y) {
@@ -690,13 +725,14 @@ impl<'a> Chain<'a> {
                 self.merges = [true; 2];
                 return (!is_merged).then_some(x);
             }
-            if x.seq.abs_diff(y.seq) < 64 {
-                if links == 0 {
+            let side = usize::from(y.is_later_than(x));
+            if side != self.side {
+                if turns == 0 {
                     break;
                 }
-                links -= 1;
+                turns -= 1;
+                self.side = side;
             }
-            let side = usize::from(y.seq > x.seq);
             let version = self.at[side];
             if !self.merges[side] {
                 self.merges[side] = version.merged.is_some();
@@ -749,9 +785,9 @@ impl<'a> Meeting<'a> {
             if meeting.is_done(0) || meeting.is_done(1) {
                 break;
             }
-            if step % 16 == 0
+            if step % 16 == 8
                 && ours.len() == 1
-                && let Some(base) = chain.follow(64)
+                && let Some(base) = chain.follow(16)
             {
                 meeting.best = vec![base];
                 break;
@@ -888,7 +924,7 @@ impl<T: Ord> Frontier<T> {
     }
 }
 
-/// A version of one lineage ordered by its sequence number, that is by creation order.
+/// A version of one lineage in the order of [`VersionMeta::is_later_than`].
 struct Newest<'a>(&'a Arc<VersionMeta>);
 
 impl PartialEq for Newest<'_> {
@@ -907,6 +943,6 @@ impl PartialOrd for Newest<'_> {
 
 impl Ord for Newest<'_> {
     fn cmp(&self, other: &Self) -> Order {
-        self.0.seq.cmp(&other.0.seq)
+        (self.0.order, self.0.seq).cmp(&(other.0.order, other.0.seq))
     }
 }

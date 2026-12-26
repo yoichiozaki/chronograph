@@ -643,7 +643,9 @@ pub fn merge_bases(a: &Snapshot, b: &Snapshot) -> Result<Vec<VersionId>> {
     if best.is_empty() {
         return Err(Error::UnrelatedLineage);
     }
-    Ok(best.into_iter().map(|v| v.id()).collect())
+    let mut best: Vec<VersionId> = best.into_iter().map(|v| v.id()).collect();
+    best.sort_unstable_by(|a, b| b.cmp(a));
+    Ok(best)
 }
 
 /// What a [`merge()`] of `theirs` into `ours` changes in `ours`: the difference between `ours` and the

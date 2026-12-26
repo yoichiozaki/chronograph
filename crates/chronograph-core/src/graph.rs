@@ -1808,7 +1808,7 @@ impl Graph {
     /// shared, not copied (`O(1)`); normalizing the `p` keys touched since the last commit into
     /// the version's sorted delta costs `O(p log p)`.
     pub fn commit(&mut self, message: &str) -> Snapshot {
-        self.seal(message, None)
+        self.seal(message, None, None)
     }
 
     /// Like [`Graph::commit`], with a caller-supplied timestamp (any `i64` scale, for example
@@ -1817,7 +1817,20 @@ impl Graph {
     /// timestamp or that of its nearest timestamped ancestor), and then nothing changes. See
     /// [`Snapshot::as_of`].
     pub fn commit_at(&mut self, message: &str, timestamp: i64) -> Result<Snapshot> {
-        if let Some(previous) = self.parent.as_ref().and_then(|p| p.time)
+        self.commit_again(message, Some(timestamp), None)
+    }
+
+    /// [`Graph::commit`] or [`Graph::commit_at`] for a commit that a repository holds. If other
+    /// versions of its history had been loaded before, `after` is the [`VersionMeta::order`] of the
+    /// last one that was made since.
+    pub(crate) fn commit_again(
+        &mut self,
+        message: &str,
+        timestamp: Option<i64>,
+        after: Option<u64>,
+    ) -> Result<Snapshot> {
+        if let Some(previous) = self.parent.as_ref().and_then(|p| p.time())
+            && let Some(timestamp) = timestamp
             && timestamp < previous
         {
             return Err(Error::InvalidArgument(format!(
@@ -1825,10 +1838,10 @@ impl Graph {
                  version; timestamps must not decrease along history"
             )));
         }
-        Ok(self.seal(message, Some(timestamp)))
+        Ok(self.seal(message, timestamp, after))
     }
 
-    fn seal(&mut self, message: &str, timestamp: Option<i64>) -> Snapshot {
+    fn seal(&mut self, message: &str, timestamp: Option<i64>, after: Option<u64>) -> Snapshot {
         let delta = self
             .pending
             .take()
@@ -1836,14 +1849,22 @@ impl Graph {
             .unwrap_or_default();
         let parent = self.parent.take();
         let depth = parent.as_ref().map_or(0, |p| p.depth + 1);
-        let time = timestamp.or_else(|| parent.as_ref().and_then(|p| p.time));
+        let time = timestamp.or_else(|| parent.as_ref().and_then(|p| p.time()));
         let (merged, explained) = match self.merging.take() {
             Some(merging) => (Some(merging.version), merging.explained),
             None => (None, false),
         };
+        let links = [&parent, &merged].into_iter().flatten();
+        let first = links.map(|v| v.order + 1).max().unwrap_or(0);
+        let order = match after {
+            _ if merged.is_some() => first,
+            Some(after) => first.max(after + 1),
+            None => first.max(self.lineage.next_order()),
+        };
         let meta = Arc::new(VersionMeta {
             lineage_id: self.lineage.id,
             seq: self.lineage.next_seq(),
+            order,
             depth,
             parent,
             merged,
@@ -1851,7 +1872,8 @@ impl Graph {
             continues: None,
             message: message.into(),
             delta,
-            time,
+            time: time.unwrap_or(0),
+            timed: time.is_some(),
             stamped: timestamp.is_some(),
             bound: self.state.bound,
             weight_bound: self.state.weight_bound,
@@ -2071,6 +2093,7 @@ impl Snapshot {
         let meta = VersionMeta {
             lineage_id: old.lineage.id,
             seq: old.lineage.next_seq(),
+            order: old.lineage.next_order().max(old.meta.order + 1),
             depth: 0,
             parent: None,
             merged: None,
@@ -2079,6 +2102,7 @@ impl Snapshot {
             message: old.meta.message.clone(),
             delta: CommitDelta::default(),
             time: old.meta.time,
+            timed: old.meta.timed,
             stamped: true,
             bound: old.meta.bound,
             weight_bound: old.meta.weight_bound,

@@ -115,7 +115,7 @@ def weigh(on: cg.Snapshot, weight: int) -> cg.Snapshot:
 class RepeatedMerges(unittest.TestCase):
     """A branch that is merged more than once, and branches that merge each other."""
 
-    def conflict(self, ours: cg.Snapshot, theirs: cg.Snapshot) -> tuple[int, int, int]:
+    def conflict(self, ours: cg.Snapshot, theirs: cg.Snapshot) -> tuple[object, object, object]:
         with self.assertRaises(cg.MergeConflictError) as ctx:
             cg.merge(ours, theirs)
         (only,) = ctx.exception.conflicts
@@ -123,7 +123,7 @@ class RepeatedMerges(unittest.TestCase):
             ours.branch().apply_diff(cg.merge_changes(ours, theirs))
         self.assertEqual(ctx.exception.conflicts, [only])
         self.assertEqual((only.kind, only.edge), ("edge", ("a", "b")))
-        return only.base, only.ours, only.theirs  # type: ignore[return-value]
+        return only.base, only.ours, only.theirs
 
     def test_a_branch_merged_again_brings_only_what_is_new(self) -> None:
         root = base()  # the edge from a to b has the weight 1
@@ -139,7 +139,7 @@ class RepeatedMerges(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             repo = cg.Repository.init(Path(tmp) / "repo")
             ids = [repo.store(s) for s in (first, merged, undone, second, third)]
-            repo = cg.Repository.open(Path(tmp) / "repo")
+            repo = cg.Repository(Path(tmp) / "repo")
             loaded = [repo.load(i) for i in ids]
         for versions in ([first, merged, undone, second, third], loaded):
             first, merged, undone, second, third = versions

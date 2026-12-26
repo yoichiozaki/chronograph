@@ -478,7 +478,7 @@ impl View<'_> {
                     None => K::value(self.snapshot, names, key),
                 };
             }
-            let (way, newer) = if x.seq > y.seq { (0, x) } else { (1, y) };
+            let (way, newer) = if x.is_later_than(y) { (0, x) } else { (1, y) };
             self.ways[way].start_with(&newer.delta);
             self.at[way] = newer.parent.as_deref().expect(RELATED);
             #[cfg(test)]
@@ -496,7 +496,7 @@ fn carried<K: Kind>(
 ) -> K::Value {
     let (mut x, mut y, mut value) = (from, to, value.clone());
     while !std::ptr::eq(x, y) {
-        let of_from = x.seq > y.seq;
+        let of_from = x.is_later_than(y);
         let newer = if of_from { &mut x } else { &mut y };
         match K::change(&newer.delta, key) {
             Some((before, _)) if of_from => value = before,
