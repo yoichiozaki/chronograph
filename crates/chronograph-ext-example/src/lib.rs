@@ -5,10 +5,11 @@
 //! * [`OutDegreeHistogram`] keeps `degree -> number of nodes` (out-degree for directed graphs,
 //!   incident-edge count for undirected graphs, self-loops counted once).
 //!
-//! Both handle insertions *and deletions* incrementally from the normalized net delta, and both
-//! keep the cheap-branch property: the work and the new state of an update depend on the change,
-//! not on the size of the graph. The histogram stores no per-node data; it reads the degrees of
-//! the nodes a change touched from the target version.
+//! Both handle insertions *and deletions* incrementally from the normalized net delta, without
+//! storing or visiting every node: the histogram reads the degrees of the nodes a change touched
+//! from the target version. An update of the self-loop count costs what the change costs. One of
+//! the histogram can cost more: as soon as a degree changes it copies the whole map, one entry per
+//! *distinct* degree. A graph of `m` edges has at most `2 * sqrt(m) + 1` of those.
 #![doc(
     html_logo_url = "https://yoichiozaki.github.io/chronograph/assets/icon.svg",
     html_favicon_url = "https://yoichiozaki.github.io/chronograph/assets/icon.svg"
@@ -52,8 +53,9 @@ impl IncrementalAlgorithm for SelfLoopCount {
 }
 
 /// Out-degree histogram state: `degree -> number of nodes with that degree` (zero counts are
-/// omitted), and nothing per node. Its size is the number of distinct degrees, and versions whose
-/// net changes leave every degree as it was share one histogram allocation with their parent.
+/// omitted), and nothing per node. Its size is the number of distinct degrees. A version whose net
+/// changes leave every degree as it was shares the histogram of its parent; any other version has
+/// a full copy of its own.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DegreeState {
     histogram: Arc<BTreeMap<usize, usize>>,
@@ -108,7 +110,8 @@ impl IncrementalAlgorithm for OutDegreeHistogram {
     /// Only the nodes a net change touches can change their degree. For each of them the new
     /// degree is read from `target` and the old one is the new degree minus the net change of
     /// its incident edges (a removed node lost all of them), so the update costs
-    /// `O(k log n)` for `k` touched nodes plus one copy of the histogram when a degree changed.
+    /// `O(k log n)` for `k` touched nodes plus, when a degree changed, one copy of the histogram:
+    /// `O(d)` for `d` distinct degrees.
     fn advance(
         &self,
         previous: &DegreeState,
@@ -144,6 +147,7 @@ impl IncrementalAlgorithm for OutDegreeHistogram {
                 .expect("the net change never exceeds the old degree");
             let (old, new) = (before.then_some(old), after.then_some(now));
             if old != new {
+                // Clones the whole map the first time, because the parent still holds it.
                 let histogram = Arc::make_mut(&mut state.histogram);
                 if let Some(d) = old {
                     bump(histogram, d, -1);

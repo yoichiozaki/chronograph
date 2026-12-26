@@ -311,6 +311,10 @@ Versioned knowledge graphs, live queries and exact optimization
   edges ranks only the IDs up to the version's own largest handle, by extending the cached table;
   the library's view of a version that uses few of them sorts and indexes its own nodes only
   ([semantics](docs/semantics.md#algorithm-library-cache); #278, #410).
+- The [extension guide](docs/extension.md#example-crate) promised that the example's degree
+  histogram costs only the change. It says now that a commit which changes a degree copies one
+  entry per distinct degree, with an example, and how to split a state that grows with the graph
+  (#291).
 
 ## 0.4.0 — unreleased
 

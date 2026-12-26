@@ -82,14 +82,41 @@ built-in indexes under `UpdatePolicy::Dynamic`).
 ## Example crate
 
 [`crates/chronograph-ext-example`](../crates/chronograph-ext-example) depends only on the public
-API and implements `SelfLoopCount` and `OutDegreeHistogram`. Both keep branching cheap: an update
-costs time and memory in proportion to the change, never to the graph. The histogram stores only
+API and implements `SelfLoopCount` and `OutDegreeHistogram`. The histogram stores only
 `degree -> count` (no per-node map): `advance` collects the net degree change of each node the
-delta touches, reads those nodes' new degrees from `target` and moves them between buckets, and a
-version whose net changes leave every degree as it was (an empty or reweight-only commit) shares
-its parent's histogram allocation. Its tests run both on two branches and on deletions against
-fresh builds and an independent count from the edge list, check that retained empty,
-reweight-only, one-edge and node-removal siblings of a 20,000-node base stay correct without
-copying, check that a failing user algorithm leaves everything intact, and that an explicit
+delta touches, reads those nodes' new degrees from `target` and moves them between buckets.
+
+The two differ in what a branch costs. The self-loop count costs what the change costs. The
+histogram is one map behind an `Arc`, and `Arc::make_mut` copies all of it as soon as a degree
+changes. A version whose net changes leave every degree as it was (an empty or reweight-only
+commit) shares its parent's map; every other version holds a full copy, so a commit of one edge
+costs time and memory in proportion to the number of *distinct* degrees:
+
+```rust
+// 512 nodes with 512 different out-degrees: node i has an edge to every node before it.
+let ids: Vec<String> = (0..512).map(|i| i.to_string()).collect();
+let mut g = Graph::directed();
+g.add_nodes(&ids)?;
+for (i, u) in ids.iter().enumerate() {
+    g.add_edges(ids[..i].iter().map(|v| (u, v, 1)))?;
+}
+let base = Index::build(OutDegreeHistogram, &g.commit("one node per degree"))?;
+
+g.add_edge("0", "1", 1)?; // node 0 joins node 1: degree 0 goes, degree 1 has two nodes
+let next = base.at(&g.commit("one edge"))?;
+assert_eq!(next.state().histogram().len(), 511);
+assert!(!next.state().shares_histogram_with(base.state())); // the other 510 were copied
+```
+
+That is acceptable here, because `m` edges allow at most `2 * sqrt(m) + 1` distinct degrees (512
+for the 130,816 edges above, three on a grid of any size). It is not for a state with an entry per
+node or edge: every retained sibling would hold a copy as large as the graph. Cut such a state into
+pieces with their own `Arc`, for example `Vec<Arc<[u64; 256]>>`, and call `Arc::make_mut` on the
+pieces a change touches. An update then copies those and the list of pointers.
+
+The tests of the crate run both algorithms on two branches and on deletions against fresh builds
+and an independent count from the edge list, check that retained empty, reweight-only, one-edge and
+node-removal siblings of a 20,000-node base stay correct and what they share, run the example
+above, and check that a failing user algorithm leaves everything intact and that an explicit
 rebuild request is honored. `scripts/verify.py --profile dist` also compiles a separate Cargo
 project outside the workspace against `chronograph-core`.
