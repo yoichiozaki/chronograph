@@ -532,9 +532,16 @@ pub struct Graph {
     /// the public edge methods refuse otherwise (see `multi`).
     pub(crate) unlocked: bool,
     /// The version a merge brings in, recorded by the next commit (`VersionMeta::merged`).
-    pub(crate) merging: Option<Arc<VersionMeta>>,
+    pub(crate) merging: Option<Merging>,
     /// Inside a transaction, its claims on the IDs it interned.
     pub(crate) claims: Option<Claims>,
+}
+
+/// What the next commit records as the version it merged.
+pub(crate) struct Merging {
+    pub(crate) version: Arc<VersionMeta>,
+    /// See [`VersionMeta::explained`].
+    pub(crate) explained: bool,
 }
 
 impl fmt::Debug for Graph {
@@ -1830,12 +1837,17 @@ impl Graph {
         let parent = self.parent.take();
         let depth = parent.as_ref().map_or(0, |p| p.depth + 1);
         let time = timestamp.or_else(|| parent.as_ref().and_then(|p| p.time));
+        let (merged, explained) = match self.merging.take() {
+            Some(merging) => (Some(merging.version), merging.explained),
+            None => (None, false),
+        };
         let meta = Arc::new(VersionMeta {
             lineage_id: self.lineage.id,
             seq: self.lineage.next_seq(),
             depth,
             parent,
-            merged: self.merging.take(),
+            merged,
+            explained,
             continues: None,
             message: message.into(),
             delta,
@@ -2062,6 +2074,7 @@ impl Snapshot {
             depth: 0,
             parent: None,
             merged: None,
+            explained: false,
             continues: old.meta.successor(),
             message: old.meta.message.clone(),
             delta: CommitDelta::default(),

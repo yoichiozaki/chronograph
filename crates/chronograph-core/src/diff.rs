@@ -444,7 +444,10 @@ fn compose_parts(path: &[&VersionMeta], attributes: bool) -> Composed {
 
 /// Keys whose values differ between two sides composed from a common ancestor, as
 /// `(key, value on the old side, value on the new side)`.
-fn resolve_sides<K, V>(old: &HashMap<K, (V, V)>, new: &HashMap<K, (V, V)>) -> Vec<(K, V, V)>
+pub(crate) fn resolve_sides<K, V>(
+    old: &HashMap<K, (V, V)>,
+    new: &HashMap<K, (V, V)>,
+) -> Vec<(K, V, V)>
 where
     K: Clone + Eq + Hash,
     V: Clone + PartialEq,
@@ -682,10 +685,12 @@ fn map_changes(a: &Attrs, b: &Attrs) -> Vec<(Arc<str>, Option<Value>, Option<Val
     }
 }
 
-/// Net changes made on the `theirs` side since its lowest common ancestor with `ours`, that is
-/// `diff(ancestor, theirs)` without the ancestor's state being retained: exactly what a merge of
-/// `theirs` into `ours` has to apply (see [`crate::merge`] and [`Graph::apply_diff`]).
-/// `UnrelatedLineage` for snapshots of different lineages.
+/// Net changes made on the `theirs` side since its lowest common ancestor with `ours`
+/// ([`common_ancestor`]), that is `diff(ancestor, theirs)` without the ancestor's state being
+/// retained. `UnrelatedLineage` for snapshots of different lineages.
+///
+/// This follows the parents alone. A merge starts from a later version if the two have been merged
+/// before: [`crate::merge_changes`] tells what it applies.
 ///
 /// ```
 /// use chronograph_core::{Graph, diff_since_common_ancestor};
@@ -702,8 +707,6 @@ fn map_changes(a: &Attrs, b: &Attrs) -> Vec<(Arc<str>, Option<Value>, Option<Val
 /// assert_eq!(d.added_edges, vec![("a".into(), "b".into(), 4)]);
 /// # Ok::<(), chronograph_core::Error>(())
 /// ```
-///
-/// [`Graph::apply_diff`]: crate::Graph::apply_diff
 pub fn diff_since_common_ancestor(ours: &Snapshot, theirs: &Snapshot) -> Result<GraphDiff> {
     if !ours.same_lineage(theirs) {
         return Err(Error::UnrelatedLineage);
@@ -745,15 +748,15 @@ pub(crate) fn commit_diff(snapshot: &Snapshot, meta: &VersionMeta) -> GraphDiff 
 }
 
 /// Net per-key changes `(key, before, after)` of every kind.
-struct Nets {
-    nodes: Vec<(Handle, bool, bool)>,
-    edges: Vec<EdgeNet>,
-    node_attrs: Vec<NodeAttrNet>,
-    edge_attrs: Vec<EdgeAttrNet>,
+pub(crate) struct Nets {
+    pub(crate) nodes: Vec<(Handle, bool, bool)>,
+    pub(crate) edges: Vec<EdgeNet>,
+    pub(crate) node_attrs: Vec<NodeAttrNet>,
+    pub(crate) edge_attrs: Vec<EdgeAttrNet>,
 }
 
 /// Builds a sorted [`GraphDiff`] from net per-key changes.
-fn assemble(snapshot: &Snapshot, nets: Nets) -> GraphDiff {
+pub(crate) fn assemble(snapshot: &Snapshot, nets: Nets) -> GraphDiff {
     let names = snapshot.names();
     let directed = snapshot.is_directed();
     let mut d = GraphDiff::default();

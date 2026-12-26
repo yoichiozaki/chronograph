@@ -3,11 +3,14 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
+use std::sync::Arc;
 
 use crate::attrs::{Value, check_value};
-use crate::diff::{GraphDiff, diff_since_common_ancestor};
+use crate::diff::GraphDiff;
 use crate::error::{AttrTarget, Error, Result};
-use crate::graph::{Graph, Snapshot, edge_target, node_target};
+use crate::graph::{Graph, Merging, Snapshot, edge_target, node_target};
+use crate::merge_base::incoming;
+use crate::version::{VersionId, VersionMeta, best_common};
 
 /// One reason a change set cannot be applied (see [`Graph::apply_diff`] and [`merge()`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -559,11 +562,7 @@ impl Graph {
 /// # Ok::<(), chronograph_core::Error>(())
 /// ```
 pub fn merge(ours: &Snapshot, theirs: &Snapshot, message: &str) -> Result<Snapshot> {
-    let changes = diff_since_common_ancestor(ours, theirs)?;
-    let mut g = ours.branch();
-    g.apply_diff(&changes)?;
-    g.merging = Some(theirs.inner.meta.clone());
-    Ok(g.commit(message))
+    merge_with(ours, None, theirs, |g| Ok(g.commit(message)))
 }
 
 /// [`merge`] with a caller-supplied timestamp for the merge commit ([`Graph::commit_at`]:
@@ -574,9 +573,84 @@ pub fn merge_at(
     message: &str,
     timestamp: i64,
 ) -> Result<Snapshot> {
-    let changes = diff_since_common_ancestor(ours, theirs)?;
+    merge_with(ours, None, theirs, |g| g.commit_at(message, timestamp))
+}
+
+/// Merges `theirs` into `ours` with a commit made by `commit`. For `also` see [`incoming`].
+pub(crate) fn merge_with(
+    ours: &Snapshot,
+    also: Option<&Arc<VersionMeta>>,
+    theirs: &Snapshot,
+    commit: impl FnOnce(&mut Graph) -> Result<Snapshot>,
+) -> Result<Snapshot> {
+    let incoming = incoming(ours, also, theirs)?;
     let mut g = ours.branch();
-    g.apply_diff(&changes)?;
-    g.merging = Some(theirs.inner.meta.clone());
-    g.commit_at(message, timestamp)
+    g.apply_diff(&incoming.changes)?;
+    g.merging = Some(Merging {
+        version: theirs.inner.meta.clone(),
+        explained: incoming.explained,
+    });
+    commit(&mut g)
+}
+
+/// The versions that a merge of `a` and `b` starts from: those that both contain and that no other
+/// such version contains. A version contains itself, the history of its parent and, for a merge, the
+/// history of the version it merged. One version as a rule, and the [`crate::common_ancestor`] if
+/// neither side has merged anything since. Several, newest first, if branches have merged each other
+/// and neither merge contains the other one: then every node, weight and attribute has a base of
+/// its own (see [`merge`]). `UnrelatedLineage` if there is none.
+///
+/// ```
+/// use chronograph_core::{Graph, common_ancestor, merge, merge_bases};
+///
+/// let mut main = Graph::directed();
+/// let root = main.commit("root");
+/// let mut feature = root.branch();
+/// let first = feature.commit("first");
+/// let merged = merge(&main.commit("work"), &first, "merge the first part")?;
+/// let second = feature.commit("second");
+/// assert_eq!(merge_bases(&merged, &second)?, [first.version_id()]);
+/// assert_eq!(common_ancestor(&merged, &second)?, root.version_id());
+/// # Ok::<(), chronograph_core::Error>(())
+/// ```
+pub fn merge_bases(a: &Snapshot, b: &Snapshot) -> Result<Vec<VersionId>> {
+    if !a.same_lineage(b) {
+        return Err(Error::UnrelatedLineage);
+    }
+    let best = best_common(&[&a.inner.meta], &b.inner.meta);
+    if best.is_empty() {
+        return Err(Error::UnrelatedLineage);
+    }
+    Ok(best.into_iter().map(|v| v.id()).collect())
+}
+
+/// What a merge of `theirs` into `ours` applies to `ours`: the changes of `theirs` since the version
+/// that the merge starts from ([`merge_bases`]). [`Graph::apply_diff`] of this change set on a
+/// branch of `ours` gives the content of [`merge`], or its conflicts; so does a part of it that
+/// is left after taking out what is not wanted, for the rest.
+///
+/// If the merge starts from several versions, a change begins at the base that its element has
+/// ([`merge`]). `UnrelatedLineage` for versions without a common history.
+///
+/// ```
+/// use chronograph_core::{Graph, merge, merge_changes, revert};
+///
+/// let mut g = Graph::undirected();
+/// g.add_nodes(["a", "b"])?;
+/// let root = g.commit("root");
+/// let mut feature = root.branch();
+/// feature.add_edge("a", "b", 2)?;
+/// let first = feature.commit("an edge");
+/// feature.add_node("c")?;
+/// let second = feature.commit("a node");
+///
+/// let merged = merge(&root, &first, "merge the edge")?;
+/// let without = revert(&merged, first.version_id(), "no edge after all")?;
+/// let changes = merge_changes(&without, &second)?;
+/// assert!(changes.added_edges.is_empty()); // merged before, and undone since
+/// assert_eq!(changes.added_nodes, ["c".into()]);
+/// # Ok::<(), chronograph_core::Error>(())
+/// ```
+pub fn merge_changes(ours: &Snapshot, theirs: &Snapshot) -> Result<GraphDiff> {
+    Ok(incoming(ours, None, theirs)?.changes)
 }

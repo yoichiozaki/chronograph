@@ -10,7 +10,7 @@
 
 use std::cell::RefCell;
 use std::cmp::Ordering as Order;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashSet};
 use std::fmt;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -309,8 +309,13 @@ pub(crate) struct VersionMeta {
     /// For a merge commit, the version it merged (`theirs` of [`crate::merge`]); `None` for
     /// other commits. It shares an ancestor with `parent`. Not a parent: ancestry, paths and diffs
     /// follow `parent` only. [`contained`] follows both to find the commits a merge brought in, and
-    /// so do commit IDs and repositories (see `repo`).
+    /// so do the base of a merge ([`best_common`]), commit IDs and repositories (see `repo`).
     pub(crate) merged: Option<Arc<VersionMeta>>,
+    /// For a merge commit, whether the changes of commits explain its content: every value that it
+    /// kept from `parent`, where `merged` has another one, was changed by a commit that `parent`
+    /// contains and `merged` does not. Merges made by [`crate::merge`] are like that, with rare
+    /// exceptions; of others (from a repository, say) it may not be known. See `merge_base`.
+    pub(crate) explained: bool,
     /// For a root made by [`crate::Snapshot::without_history`], the version whose content it
     /// took over ([`VersionMeta::successor`]); that version itself is not kept alive.
     pub(crate) continues: Option<NonZeroU64>,
@@ -603,6 +608,109 @@ pub(crate) fn have_one_root<'a>(versions: impl Iterator<Item = &'a Arc<VersionMe
     true
 }
 
+/// The best common ancestors of `theirs` and `ours`, newest first: the versions that `theirs` and one
+/// of `ours` contain (see [`contained`]), and that no other such version contains. One of them, as
+/// a rule. There are several where branches have merged each other, neither with the other one's
+/// merge, and none where [`crate::Snapshot::without_history`] separated the histories.
+///
+/// Visits the versions newest first and knows of each which sides contain it, because every link
+/// leads to an older version. The walk ends as soon as one side has no version left that the other
+/// does not contain, so it does not go through the history of what they have in common.
+/// `O(r log w)` for the `r` versions visited and a frontier of `w` of them.
+pub(crate) fn best_common<'a>(
+    ours: &[&'a Arc<VersionMeta>],
+    theirs: &'a Arc<VersionMeta>,
+) -> Vec<&'a Arc<VersionMeta>> {
+    // Without a merge on the way, this is the walk to the lowest common ancestor.
+    if let &[mut x] = ours {
+        let mut y = theirs;
+        while !Arc::ptr_eq(x, y) {
+            let newer = if x.seq > y.seq { &mut x } else { &mut y };
+            if newer.merged.is_some() {
+                break;
+            }
+            match &newer.parent {
+                Some(parent) => *newer = parent,
+                None => return Vec::new(),
+            }
+            #[cfg(test)]
+            crate::graph::work::add(&crate::graph::work::LINKS_FOLLOWED, 1);
+        }
+        if Arc::ptr_eq(x, y) {
+            return vec![x];
+        }
+    }
+    const OURS: usize = 1;
+    const THEIRS: usize = 2;
+    const COMMON: usize = OURS | THEIRS;
+    /// Contained in another common version.
+    const BEHIND: usize = 4;
+    let mut best = Vec::new();
+    let mut frontier = BinaryHeap::from([(Newest(theirs), THEIRS)]);
+    frontier.extend(ours.iter().map(|v| (Newest(v), OURS)));
+    // Entries of the frontier that only one side led to.
+    let mut open = [0, ours.len(), 1];
+    while open[OURS] > 0 && open[THEIRS] > 0 {
+        let (Newest(version), mut sides) = frontier.pop().expect("an open entry is left");
+        #[cfg(test)]
+        crate::graph::work::add(&VERSIONS_SEARCHED, 1);
+        if sides < COMMON {
+            open[sides] -= 1;
+        }
+        // Entries for one version come out in a row.
+        while let Some(&(Newest(next), also)) = frontier.peek()
+            && next.seq == version.seq
+        {
+            if also < COMMON {
+                open[also] -= 1;
+            }
+            sides |= also;
+            frontier.pop();
+        }
+        if sides == COMMON {
+            best.push(version);
+        }
+        if sides >= COMMON {
+            sides = COMMON | BEHIND;
+        }
+        for older in [&version.parent, &version.merged].into_iter().flatten() {
+            frontier.push((Newest(older), sides));
+            if sides < COMMON {
+                open[sides] += 1;
+            }
+        }
+    }
+    best
+}
+
+/// The versions on the line of parents that leads to `tip` that `base` does not contain, oldest
+/// first: those after the lowest common ancestor of the two, without those that a merge has brought
+/// into `base` since. `UnrelatedLineage` if they have no such ancestor.
+pub(crate) fn line_beyond<'a>(
+    base: &'a Arc<VersionMeta>,
+    tip: &'a Arc<VersionMeta>,
+) -> Result<Vec<&'a VersionMeta>> {
+    let mut merges = false;
+    let mut line = Vec::new();
+    walk_back(base, tip, |of_base, version| {
+        if of_base {
+            merges |= version.merged.is_some();
+        } else {
+            line.push(version);
+        }
+    })
+    .ok_or(Error::UnrelatedLineage)?;
+    if merges && !line.is_empty() {
+        let beyond = kept_beyond(tip, base);
+        let beyond: HashSet<u64> = beyond.into_iter().map(|v| v.seq).collect();
+        line.retain(|v| beyond.contains(&v.seq));
+    }
+    #[cfg(test)]
+    crate::graph::work::add(&crate::graph::work::PATH_ENTRIES, line.len());
+    line.reverse();
+    Ok(line)
+}
+
 /// The versions that `tip` keeps alive and `base` does not, newest first and each once: those that
 /// parent links and merge records lead to from `tip` but not from `base`. Every link leads to an
 /// older version, so when a version is visited, all links to it have been followed and it is known
@@ -618,6 +726,8 @@ pub(crate) fn kept_beyond<'a>(
     let mut open = 1;
     while open > 0 {
         let (Newest(version), mut held) = frontier.pop().expect("an open entry is left");
+        #[cfg(test)]
+        crate::graph::work::add(&VERSIONS_SEARCHED, 1);
         open -= usize::from(!held);
         // Entries for one version come out in a row.
         while let Some((Newest(next), also)) = frontier.peek()

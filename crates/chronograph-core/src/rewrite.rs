@@ -9,8 +9,9 @@ use std::sync::Arc;
 
 use crate::diff::{GraphDiff, commit_diff};
 use crate::error::{Error, Result};
-use crate::graph::Snapshot;
-use crate::version::{VersionId, VersionMeta, contained, path_from_lca};
+use crate::graph::{Graph, Merging, Snapshot};
+use crate::merge::merge_with;
+use crate::version::{VersionId, VersionMeta, contained, line_beyond};
 
 /// Replays the commits made on `snapshot` since its lowest common ancestor with `onto` on top of
 /// `onto`, oldest first. Each commit's own changes are applied with the three-way rule of
@@ -42,31 +43,47 @@ pub fn rebase(snapshot: &Snapshot, onto: &Snapshot) -> Result<Snapshot> {
     if !snapshot.same_lineage(onto) {
         return Err(Error::UnrelatedLineage);
     }
-    let path = path_from_lca(onto.meta(), snapshot.meta())?;
-    replay(snapshot, &path, onto, |merged| Ok(merged.clone()))
+    let path = line_beyond(&onto.inner.meta, &snapshot.inner.meta)?;
+    replay(snapshot, &path, onto, |version| {
+        Ok((snapshot.clone(), version.clone()))
+    })
 }
 
 /// Replays `path`, commits of `snapshot`'s history in their order, on top of `onto` (see
-/// [`rebase`]). `onto` may belong to another lineage of the same kind of graph, so `record` says
-/// which version of `onto`'s history a replayed merge commit records for the one that the original
-/// merged.
+/// [`rebase`]). `onto` may belong to another lineage of the same kind of graph, so `find` tells the
+/// version of `onto`'s lineage that has the commit of a given one, and a snapshot to rebuild it from.
 pub(crate) fn replay(
     snapshot: &Snapshot,
     path: &[&VersionMeta],
     onto: &Snapshot,
-    mut record: impl FnMut(&Arc<VersionMeta>) -> Result<Arc<VersionMeta>>,
+    find: impl Fn(&Arc<VersionMeta>) -> Result<(Snapshot, Arc<VersionMeta>)>,
 ) -> Result<Snapshot> {
     let mut tip = onto.clone();
     for meta in path {
-        let merged = meta.merged.as_ref().map(&mut record).transpose()?;
-        tip = replay_commit(snapshot, meta, &tip, merged)?;
+        let replayed = match (&meta.parent, &meta.merged) {
+            // What the merge applies depends on what the new base has of the merged version.
+            (Some(parent), Some(merged)) => {
+                let (_, first) = find(parent)?;
+                let (from, theirs) = find(merged)?;
+                let theirs = from.rewind(&theirs);
+                merge_with(&tip, Some(&first), &theirs, |w| commit_like(w, meta))
+            }
+            _ => replay_commit(snapshot, meta, &tip, None),
+        };
+        tip = replayed.map_err(|e| match e {
+            Error::MergeConflict(conflicts) => Error::ReplayConflict {
+                version: meta.id().to_string(),
+                conflicts,
+            },
+            other => other,
+        })?;
     }
     Ok(tip)
 }
 
-/// Makes commit `meta` of `snapshot`'s lineage again on top of `onto`, with its message and
-/// timestamp and with `merged`, a version that shares an ancestor with `onto`, as the one it
-/// merged.
+/// Makes the changes of commit `meta` of `snapshot`'s lineage again on top of `onto`, with its
+/// message and timestamp and with `merged`, a version that shares an ancestor with `onto`, as the
+/// one it merged.
 pub(crate) fn replay_commit(
     snapshot: &Snapshot,
     meta: &VersionMeta,
@@ -76,14 +93,16 @@ pub(crate) fn replay_commit(
     // The changes name their nodes, so they apply in any lineage.
     let changes = commit_diff(snapshot, meta);
     let mut w = onto.branch();
-    w.apply_diff(&changes).map_err(|e| match e {
-        Error::MergeConflict(conflicts) => Error::ReplayConflict {
-            version: meta.id().to_string(),
-            conflicts,
-        },
-        other => other,
-    })?;
-    w.merging = merged;
+    w.apply_diff(&changes)?;
+    w.merging = merged.map(|version| Merging {
+        version,
+        explained: false,
+    });
+    commit_like(&mut w, meta)
+}
+
+/// Commits `w` with the message and the timestamp of `meta`.
+pub(crate) fn commit_like(w: &mut Graph, meta: &VersionMeta) -> Result<Snapshot> {
     match meta.timestamp() {
         Some(t) => w.commit_at(&meta.message, t),
         None => Ok(w.commit(&meta.message)),

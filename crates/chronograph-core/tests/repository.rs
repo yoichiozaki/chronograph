@@ -2048,18 +2048,20 @@ fn merged_history(rng: &mut Rng, steps: usize) -> Vec<Made> {
                 }
             }
             _ => {
-                // The commits since the common ancestor, made again on `other`.
-                let line = |mut v: usize| {
-                    let mut line = vec![v];
-                    while let Some(parent) = made[v].parent {
-                        line.push(parent);
-                        v = parent;
-                    }
-                    line
+                // The commits up to `from` that `other` does not have, made again on `other`.
+                let line = |v: usize| {
+                    let line = std::iter::successors(Some(v), |&v| made[v].parent);
+                    line.collect::<Vec<usize>>()
                 };
                 let onto = line(other);
+                let (mut known, mut next) = (HashSet::new(), vec![other]);
+                while let Some(v) = next.pop() {
+                    if known.insert(v) {
+                        next.extend(made[v].links());
+                    }
+                }
                 let mut path = line(from);
-                path.retain(|v| !onto.contains(v));
+                path.retain(|v| !known.contains(v));
                 match rebase(&made[from].version, &made[other].version) {
                     Ok(tip) => {
                         let mut parent = other;
