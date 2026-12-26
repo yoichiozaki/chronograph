@@ -7,8 +7,8 @@ use std::fmt;
 use chronograph_core::{
     Components, ConnectivityOptions, Direction, Error, Graph, PageRankIndex,
     SNAPSHOT_FORMAT_VERSION, Savepoint, ShortestPaths, Snapshot, SsspOptions, UpdateMode,
-    UpdatePolicy, VERSION, Value, VersionId, amend, common_ancestor, diff, diff_by_content,
-    execute, merge, merge_at, query, rebase, revert,
+    UpdatePolicy, VERSION, Value, ValueChange, VersionId, amend, common_ancestor, diff,
+    diff_by_content, execute, merge, merge_at, query, rebase, revert,
 };
 
 use crate::args::{Args, What};
@@ -541,6 +541,16 @@ fn pairs<T>(items: Vec<(std::sync::Arc<str>, T)>, f: impl Fn(T) -> Json) -> Json
     )
 }
 
+/// The changes between two indexes as `[node, value in the first, value in the second]`.
+fn value_changes<T>(changes: Vec<ValueChange<T>>, value: impl Fn(T) -> Json) -> Json {
+    let row = |(node, old, new)| Json::Arr(vec![name(&node), value(old), value(new)]);
+    Json::Arr(changes.into_iter().map(row).collect())
+}
+
+fn name(id: &std::sync::Arc<str>) -> Json {
+    Json::Str(id.to_string())
+}
+
 impl Session {
     /// An empty session.
     pub fn new() -> Self {
@@ -693,6 +703,23 @@ impl Session {
             .ok_or_else(|| handle_error(a.field(key), Some(h)))?;
         self.cover(index.snapshot());
         Ok(index)
+    }
+
+    /// The two indexes, `index` and `other`, that the operation `op` compares; `pick` takes those
+    /// of the kind `kind`.
+    fn compared<'s, T>(
+        &'s self,
+        a: &Args,
+        op: &str,
+        kind: &str,
+        pick: impl Fn(&'s Index) -> Option<&'s T>,
+    ) -> Result<(&'s T, &'s T), ApiError> {
+        let one = |key: &str| {
+            pick(self.index(a, key)?).ok_or_else(|| {
+                ApiError::request(format!("{}: {op} needs a {kind} index", a.field(key)))
+            })
+        };
+        Ok((one("index")?, one("other")?))
     }
 
     /// A list of handles, each a handle number (plain or `$int`), live in `live`, listed once;
@@ -1017,14 +1044,18 @@ impl Session {
                 Out::Index(self.index(a, "index")?.at(&target)?)
             }
             "paths_changes" => {
-                let paths = |key: &str| match self.index(a, key)? {
-                    Index::Paths(p) => Ok(p),
-                    _ => Err(ApiError::request(format!(
-                        "{}: paths_changes needs a shortest_paths index",
-                        a.field(key)
-                    ))),
-                };
-                Out::Value(stream::paths_changes(paths("index")?, paths("other")?)?)
+                let (x, y) = self.compared(a, op, "shortest_paths", |i| match i {
+                    Index::Paths(p) => Some(p),
+                    _ => None,
+                })?;
+                Out::Value(value_changes(x.diff(y)?, |d| d.map_or(Json::Null, uint)))
+            }
+            "components_changes" => {
+                let (x, y) = self.compared(a, op, "components", |i| match i {
+                    Index::Components(c) => Some(c),
+                    _ => None,
+                })?;
+                Out::Value(value_changes(x.diff(y)?, |id| name(&id)))
             }
             "index_read" => Out::Value(match self.index(a, "index")? {
                 Index::Paths(p) => match a.opt_str("node")? {
@@ -1046,7 +1077,10 @@ impl Session {
                     ]),
                 },
                 Index::Components(c) => match a.opt_str("node")? {
-                    Some(node) => obj([("component_size", uint(c.component_size(node)? as u128))]),
+                    Some(node) => obj([
+                        ("component_size", uint(c.component_size(node)? as u128)),
+                        ("representative", name(&c.representative(node)?)),
+                    ]),
                     None => obj([
                         (
                             "components",

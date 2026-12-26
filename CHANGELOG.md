@@ -228,6 +228,14 @@ Versioned knowledge graphs, live queries and exact optimization
 - **SPARQL results as XML, CSV and TSV** ([docs](docs/sparql.md#results-formats)): `to_xml`, `to_csv`
   and `to_tsv` beside `to_json` in Rust and Python, `format` of `sparql_query` in WebAssembly. All
   524 vendored W3C tests pass now, those of the CSV format included.
+- **What changed between two versions of an index**
+  ([semantics](docs/semantics.md#differences-between-two-versions-of-an-index); [decision
+  93](docs/decisions.md)): `diff(other)`, which `Paths` had, on `Components`, `StrongComponents`,
+  `Triangles`, `CoreNumbers`, `MaxFlow`, `SpanningForest`, `Dominators` and `LocalIndex` (Python and
+  Rust; `components_changes` in WebAssembly). It lists the nodes, or the forest's edges, that two
+  versions of an index answer differently for, siblings included, and reads only the parts that they
+  do not share. The components have names for this: `representative(u)`, the smallest ID in the
+  node's component (#460).
 - **Batches of parallel edges** ([semantics](docs/semantics.md#multigraphs)):
   `Graph.add_parallel_edges(edges)` (Rust `Graph::add_parallel_edges`) adds `(u, v, key, weight,
   attrs)` items to a multigraph atomically and returns their keys in input order, with the
@@ -252,6 +260,10 @@ Versioned knowledge graphs, live queries and exact optimization
 
 ### Changed
 
+- An update of a `MaxFlow` index shares every block of the cut's source side in which nothing changes
+  with the previous version; it copied the whole side whenever the flow changed.
+- Rust: `StandingQuery::changes` returns the new `Error::IndexMismatch` for another query, formerly
+  `Error::InvalidArgument`.
 - A version keeps less: the metadata of a commit that changes one weight takes 221 bytes instead of
   270 (64-bit Rust, only the newest snapshot held).
 - The query engine is a planner and a pipeline of operators over a graph view (see the module

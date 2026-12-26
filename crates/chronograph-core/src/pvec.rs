@@ -404,6 +404,11 @@ impl<S: Slot, const L: usize> PVec<S, L> {
     where
         F: FnMut(usize, Option<&S>, Option<&S>),
     {
+        #[cfg(test)]
+        let mut f = |i: usize, x: Option<&S>, y: Option<&S>| {
+            crate::graph::work::add(&crate::graph::work::DIFF_WORK, 1);
+            f(i, x, y)
+        };
         let mut a = Some(&*self.root);
         let mut b = Some(&*other.root);
         let (mut ah, mut bh) = (self.height, other.height);

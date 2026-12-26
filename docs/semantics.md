@@ -517,10 +517,8 @@ descendants of that one, count as descendants.
   equal-cost witness than a fresh build; the same schedule always yields the same witnesses,
   whatever IDs other branches of the lineage interned (improvement seeds are tried in ID order).
 
-`Paths.diff(other)` requires the same root, direction and lineage (siblings are fine;
-`IndexMismatchError` or `LineageError` otherwise). It returns `{node: (old, new)}` sorted by ID for
-nodes present in both versions whose distance differs; `None` means unreachable. Witness-only
-changes are ignored. Use `diff` for added or removed nodes.
+`Paths.diff(other)` lists the distances that differ between two versions
+([differences](#differences-between-two-versions-of-an-index)).
 
 ### Connectivity indexes
 
@@ -529,10 +527,11 @@ index. Undirected graphs only, unless `weak=True` (weakly connected components o
 graph: orientation ignored); a directed graph without `weak=True` raises `GraphKindError` instead
 of guessing between weak and strong connectivity.
 
-- `connected(u, v)` (a node is connected to itself), `component_size(u)`, `components()` (each
-  sorted, ordered by smallest ID), `component_count` (isolated nodes count), `weak`, `policy`,
-  `mode`, `stats`, `version_id`, `snapshot`, `with_policy`, and `at(target)` with the same target
-  rules as `Paths.at`. Weights never matter.
+- `connected(u, v)` (a node is connected to itself), `component_size(u)`, `representative(u)` (the
+  smallest ID in the node's component, which names it), `components()` (each sorted, ordered by
+  smallest ID), `component_count` (isolated nodes count), `weak`, `policy`, `mode`, `stats`,
+  `version_id`, `snapshot`, `with_policy`, `diff`, and `at(target)` with the same target rules as
+  `Paths.at`. Weights never matter.
 - Conservative: any node or edge removal on the way rebuilds with a reason.
 - Dynamic: a removed edge keeps the update incremental if its endpoints are still connected in the
   target (verified by a bounded search from both of them, which always continues on the side that
@@ -548,17 +547,18 @@ of guessing between weak and strong connectivity.
 `strong_components(snapshot, *, policy="conservative")`, `triangles(…)`, `core_numbers(…)`,
 `max_flow(snapshot, source, sink, *, policy=…)` and `dominators(snapshot, root, *, policy=…)`
 return immutable indexes with the same members and `at(target)` rules as `Components` (`mode`,
-`policy`, `stats`, `version_id`, `snapshot`, `with_policy`). Every answer they give is unique (a
+`policy`, `stats`, `version_id`, `snapshot`, `with_policy`, `diff`). Every answer they give is unique (a
 partition, counts, core numbers, a flow value and the minimal minimum cut, a dominator tree), so an
 incremental result always equals a fresh build on the target.
 Their internal certificates (topological labels, the k-order, the flow itself) may differ from a
 fresh build's and are not exposed.
 
 - **`StrongComponents`** (directed graphs; `GraphKindError` otherwise): `strongly_connected(u, v)`
-  (every node is strongly connected to itself), `component_size(u)`, `components()` (each sorted,
-  ordered by smallest ID), `component_count`, `is_acyclic()` (every component is a single node and
-  no node has a self-loop) and `reaches(u, v)` (an exact directed reachability test; every node
-  reaches itself). Arc insertions are incremental under both policies. An arc against the
+  (every node is strongly connected to itself), `component_size(u)`, `representative(u)` (the
+  smallest ID in the node's component), `components()` (each sorted, ordered by smallest ID),
+  `component_count`, `is_acyclic()` (every component is a single node and no node has a self-loop)
+  and `reaches(u, v)` (an exact directed reachability test; every node reaches itself). Arc
+  insertions are incremental under both policies. An arc against the
   topological order out of a component that no arc enters (a source, such as a new node), or into
   one that no arc leaves (a sink), moves that component next to the other end without a search;
   otherwise ordered searches cross a multi-node component through its *boundary lists* (its
@@ -761,6 +761,33 @@ rebuild.
   `InvalidArgument`), propagate and leave the existing index unchanged.
 - Both indexes move to any version of the lineage, not only descendants (`LineageError` for
   another lineage), and store their per-node values in persistent vectors shared between versions.
+
+### Differences between two versions of an index
+
+`old.diff(new)` compares two indexes of one kind and lists the nodes they answer differently for, as
+`{node: (old, new)}` in ID order. The two may describe any two versions of one lineage, in either
+direction: an ancestor and a descendant, siblings, one that followed the versions and one that was
+built anew.
+
+| Index | What is compared |
+|---|---|
+| `Paths` | the distance (`None`: unreachable); another witness for the same distance is no change |
+| `Components`, `StrongComponents` | `representative(node)`, so a component that takes in others, or splits, keeps its name for the nodes that stay with its smallest ID |
+| `Triangles`, `CoreNumbers` | the node's triangle count, its core number |
+| `Dominators` | `idom(node)` (`None`: unreachable); a node whose depth alone changed is not listed |
+| `MaxFlow` | `on_source_side(node)`: the nodes that change sides of the minimal minimum cut |
+| `SpanningForest` | the edges of the forest: `{(u, v): (old, new)}` with `u <= v` and the weight in each forest, `None` for an edge that is not in it |
+| `LocalIndex` | the value; that both hold values of the same function is not checked |
+
+- Nodes that only one of the two versions has are not listed; `diff` of the snapshots names them. The
+  forest's edges are listed with the nodes that came or went.
+- Indexes of unrelated lineages raise `LineageError`; other roots, directions or sinks,
+  `IndexMismatchError`.
+- The cost is that of the parts the two indexes do not share: the blocks that the updates between
+  them rewrote, or everything if one of them was built anew. `Components` and `StrongComponents` also
+  read the smaller one of the two components that a listed node was and is in.
+- `PageRankIndex` has no `diff`. Its scores are approximations within `error_bound`, and an update
+  moves nearly all of them, so a list of the scores that differ would not say what changed.
 
 ### Stats
 
@@ -1009,8 +1036,7 @@ function of `local_index`, the `edit` function of `Repository.update`) propagate
 | Unrelated lineages, `at` to an ancestor or sibling, a version that the snapshot's history does not contain (`ancestor`, `amend`, `revert`) | `UnrelatedLineage`, `NotDescendant`, `NotInHistory { version, snapshot }` | `LineageError` (`ValueError`) |
 | `at` to a version without the root | `SourceMissing` | `SourceMissingError` (`ValueError`; `.node`) |
 | `MaxFlow.at` to a version without the sink | `SinkMissing` | `SinkMissingError` (`ValueError`; `.node`) |
-| `Paths.diff` with another root or direction | `SourceMismatch`, `DirectionMismatch` | `IndexMismatchError` (`ValueError`) |
-| `StandingQuery.changes` with another query | `InvalidArgument` | `IndexMismatchError` (`ValueError`) |
+| `diff` of indexes with different roots, directions or sinks; `StandingQuery.changes` with another query | `SourceMismatch`, `DirectionMismatch`, `IndexMismatch(message)` | `IndexMismatchError` (`ValueError`) |
 | Operation for the other graph kind, or two graphs of different kinds compared (`diff_by_content`) | `RequiresUndirected`, `RequiresDirected`, `RequiresSimpleGraph`, `RequiresMultigraph`, `DirectednessMismatch` | `GraphKindError` (`ValueError`) |
 | Directed cycle in `topological_sort` | `NotAcyclic { cycle }` | `NotAcyclicError` (`ValueError`; `.cycle`) |
 | Cycle of negative cost under real-valued costs | `NegativeCycle(cycle)` | `NegativeCycleError` (`ValueError`; `.cycle`) |

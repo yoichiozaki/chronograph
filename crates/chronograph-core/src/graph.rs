@@ -289,6 +289,8 @@ pub(crate) mod work {
         pub(crate) static LINKS_FOLLOWED: Cell<usize> = const { Cell::new(0) };
         /// Persistent-vector iterators created (each allocates its traversal stack).
         pub(crate) static PVEC_ITERATORS: Cell<usize> = const { Cell::new(0) };
+        /// Slots and adjacency entries that differences of two indexes read.
+        pub(crate) static DIFF_WORK: Cell<usize> = const { Cell::new(0) };
     }
 
     pub(crate) fn add(counter: &'static LocalKey<Cell<usize>>, n: usize) {

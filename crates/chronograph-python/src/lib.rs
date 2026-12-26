@@ -91,7 +91,9 @@ fn to_py_err(e: core::Error) -> PyErr {
         }
         E::SourceMissing(s) => exc::SourceMissingError::new_err((msg, s)),
         E::SinkMissing(s) => exc::SinkMissingError::new_err((msg, s)),
-        E::SourceMismatch { .. } | E::DirectionMismatch => exc::IndexMismatchError::new_err((msg,)),
+        E::SourceMismatch { .. } | E::DirectionMismatch | E::IndexMismatch(_) => {
+            exc::IndexMismatchError::new_err((msg,))
+        }
         E::ParallelEdgeExists { u, v, key } => {
             exc::ParallelEdgeExistsError::new_err((msg, (u, v), key))
         }
@@ -431,6 +433,19 @@ fn edges_to_list<'py>(
     edges: &[(Arc<str>, Arc<str>, u64)],
 ) -> PyResult<Bound<'py, PyList>> {
     PyList::new(py, edges.iter().map(|(u, v, w)| (&**u, &**v, *w)))
+}
+
+/// The changes between two indexes as ``{node: (old, new)}``, in ID order.
+fn changes_to_dict<'py, T, V: IntoPyObject<'py>>(
+    py: Python<'py>,
+    changes: Vec<core::ValueChange<T>>,
+    value: impl Fn(T) -> V,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    for (node, old, new) in changes {
+        d.set_item(&*node, (value(old), value(new)))?;
+    }
+    Ok(d)
 }
 
 fn py_bool(b: bool) -> &'static str {
@@ -1830,11 +1845,7 @@ impl PyPaths {
     ) -> PyResult<Bound<'py, PyDict>> {
         let (a, b) = (self.inner.clone(), other.inner.clone());
         let changes = py.detach(move || a.diff(&b)).py()?;
-        let d = PyDict::new(py);
-        for (node, old, new) in changes {
-            d.set_item(&*node, (old, new))?;
-        }
-        Ok(d)
+        changes_to_dict(py, changes, |distance| distance)
     }
 
     fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
@@ -1935,6 +1946,13 @@ impl PyComponents {
         self.inner.component_size(&check_id(u, "u")?).py()
     }
 
+    /// The smallest node ID in u's component, which names it: two nodes are connected exactly
+    /// when they have the same representative. NodeNotFoundError if missing.
+    fn representative(&self, u: &Bound<'_, PyAny>) -> PyResult<String> {
+        let name = self.inner.representative(&check_id(u, "u")?).py()?;
+        Ok(name.to_string())
+    }
+
     /// Every component as a sorted list of node IDs; components are ordered by their smallest ID.
     fn components<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         let me = self.inner.clone();
@@ -1956,6 +1974,19 @@ impl PyComponents {
         let (me, snap) = (self.inner.clone(), target.inner.clone());
         let inner = py.detach(move || me.at(&snap)).py()?;
         Ok(PyComponents { inner })
+    }
+
+    /// The nodes whose component has another name in another index of the lineage (siblings
+    /// allowed), as {node: (old, new)} with the answers of representative(), for nodes present in
+    /// both versions, sorted by node ID.
+    fn diff<'py>(
+        &self,
+        py: Python<'py>,
+        other: PyRef<'_, PyComponents>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let (a, b) = (self.inner.clone(), other.inner.clone());
+        let changes = py.detach(move || a.diff(&b)).py()?;
+        changes_to_dict(py, changes, |name| name.to_string())
     }
 
     fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
@@ -2736,6 +2767,13 @@ impl PyStrongComponents {
         self.inner.component_size(&check_id(u, "u")?).py()
     }
 
+    /// The smallest node ID in u's component, which names it: two nodes are strongly connected
+    /// exactly when they have the same representative. NodeNotFoundError if missing.
+    fn representative(&self, u: &Bound<'_, PyAny>) -> PyResult<String> {
+        let name = self.inner.representative(&check_id(u, "u")?).py()?;
+        Ok(name.to_string())
+    }
+
     /// Whether a directed path leads from u to v (every node reaches itself). Uses the
     /// components' topological order to rule paths out or bound the search.
     fn reaches(
@@ -2775,6 +2813,19 @@ impl PyStrongComponents {
         let (me, snap) = (self.inner.clone(), target.inner.clone());
         let inner = py.detach(move || me.at(&snap)).py()?;
         Ok(PyStrongComponents { inner })
+    }
+
+    /// The nodes whose component has another name in another index of the lineage (siblings
+    /// allowed), as {node: (old, new)} with the answers of representative(), for nodes present in
+    /// both versions, sorted by node ID.
+    fn diff<'py>(
+        &self,
+        py: Python<'py>,
+        other: PyRef<'_, PyStrongComponents>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let (a, b) = (self.inner.clone(), other.inner.clone());
+        let changes = py.detach(move || a.diff(&b)).py()?;
+        changes_to_dict(py, changes, |name| name.to_string())
     }
 
     fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
@@ -2919,6 +2970,18 @@ impl PyTriangles {
         Ok(PyTriangles { inner })
     }
 
+    /// Changed triangle counts {node: (old, new)} versus another index of the lineage (siblings
+    /// allowed), for nodes present in both versions, sorted by node ID.
+    fn diff<'py>(
+        &self,
+        py: Python<'py>,
+        other: PyRef<'_, PyTriangles>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let (a, b) = (self.inner.clone(), other.inner.clone());
+        let changes = py.detach(move || a.diff(&b)).py()?;
+        changes_to_dict(py, changes, |count| count)
+    }
+
     fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
         slf
     }
@@ -3059,6 +3122,18 @@ impl PyCoreNumbers {
         let (me, snap) = (self.inner.clone(), target.inner.clone());
         let inner = py.detach(move || me.at(&snap)).py()?;
         Ok(PyCoreNumbers { inner })
+    }
+
+    /// Changed core numbers {node: (old, new)} versus another index of the lineage (siblings
+    /// allowed), for nodes present in both versions, sorted by node ID.
+    fn diff<'py>(
+        &self,
+        py: Python<'py>,
+        other: PyRef<'_, PyCoreNumbers>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let (a, b) = (self.inner.clone(), other.inner.clone());
+        let changes = py.detach(move || a.diff(&b)).py()?;
+        changes_to_dict(py, changes, |core| core)
     }
 
     fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
@@ -3202,6 +3277,19 @@ impl PyMaxFlow {
         let (me, snap) = (self.inner.clone(), target.inner.clone());
         let inner = py.detach(move || me.at(&snap)).py()?;
         Ok(PyMaxFlow { inner })
+    }
+
+    /// The nodes that change sides of the minimal minimum cut versus another index with the same
+    /// source, sink and lineage (siblings allowed), as {node: (old, new)} with the answers of
+    /// on_source_side(), for nodes present in both versions, sorted by node ID.
+    fn diff<'py>(
+        &self,
+        py: Python<'py>,
+        other: PyRef<'_, PyMaxFlow>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let (a, b) = (self.inner.clone(), other.inner.clone());
+        let changes = py.detach(move || a.diff(&b)).py()?;
+        changes_to_dict(py, changes, |side| side)
     }
 
     fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {

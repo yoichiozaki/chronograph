@@ -6,7 +6,8 @@
 //! compression** (queries never mutate shared state). A find follows at most `O(log n)` parent
 //! links (union by size), each a persistent-trie read of `O(log_32 n)`, so a query costs
 //! `O(log n · log_32 n)`. A union path-copies one trie path (`O(log_32 n)` nodes of 32 entries).
-//! Builds label components by BFS so every initial tree has depth one.
+//! Builds label components by BFS so every initial tree has depth one. The root of a component also
+//! knows its member with the smallest ID, which names the component ([`Components::representative`]).
 //!
 //! Advancing to a descendant adds new nodes as singletons and unions inserted edges; weight
 //! changes are ignored. Removals depend on the [`UpdatePolicy`]:
@@ -31,7 +32,8 @@ use std::collections::{HashSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 
-use crate::diff::compose;
+use crate::diff::{ValueChange, compose};
+use crate::dsu::{SetSlot, find, name_sets, renamed, smallest};
 use crate::error::{Error, Result};
 use crate::graph::{GraphState, Neighbors, SharingReport, Snapshot};
 use crate::pvec::{CopyStats, PVec, Slot};
@@ -41,7 +43,9 @@ use crate::version::{VersionId, descendant_path};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DsuEntry {
+    /// The parent; at a root, the member with the smallest ID.
     parent: Handle,
+    /// Number of members at a root, `0` elsewhere.
     size: u32,
 }
 
@@ -57,6 +61,23 @@ impl Slot for DsuEntry {
     #[inline]
     fn is_vacant(&self) -> bool {
         self.parent == NO_HANDLE
+    }
+}
+
+impl SetSlot for DsuEntry {
+    #[inline]
+    fn link(&self) -> Handle {
+        self.parent
+    }
+
+    #[inline]
+    fn set_link(&mut self, h: Handle) {
+        self.parent = h;
+    }
+
+    #[inline]
+    fn size(&self) -> u32 {
+        self.size
     }
 }
 
@@ -183,17 +204,6 @@ impl fmt::Debug for Components {
             .field("policy", &self.inner.options.policy)
             .field("weak", &self.inner.options.weak)
             .finish()
-    }
-}
-
-fn find(dsu: &PVec<DsuEntry>, mut x: Handle, steps: &mut u64) -> Handle {
-    loop {
-        let p = dsu.get(x as usize).expect("node present in index").parent;
-        if p == x {
-            return x;
-        }
-        x = p;
-        *steps += 1;
     }
 }
 
@@ -354,6 +364,7 @@ impl Components {
             }
             dense[h].size = size;
         }
+        name_sets(&mut dense, snapshot);
         Components {
             inner: Arc::new(ComponentsInner {
                 snapshot: snapshot.clone(),
@@ -511,6 +522,7 @@ impl Components {
         let mut dsu = self.inner.dsu.clone();
         let mut count = self.inner.count;
         let mut copies = CopyStats::default();
+        let names = target.names();
         for &h in removed {
             // An isolated node is the root of its own singleton set; nothing points to it.
             dsu.set(h as usize, DsuEntry::vacant(), &mut copies);
@@ -540,6 +552,8 @@ impl Components {
             let merged = su
                 .checked_add(sv)
                 .ok_or(Error::Overflow("component size"))?;
+            let (a, b) = (smallest(&dsu, ru), smallest(&dsu, rv));
+            let first = if names.get(a) < names.get(b) { a } else { b };
             dsu.set(
                 small as usize,
                 DsuEntry {
@@ -551,7 +565,7 @@ impl Components {
             dsu.set(
                 big as usize,
                 DsuEntry {
-                    parent: big,
+                    parent: first,
                     size: merged,
                 },
                 &mut copies,
@@ -589,6 +603,40 @@ impl Components {
             .dsu
             .get(root as usize)
             .map_or(0, |e| e.size as usize))
+    }
+
+    /// The smallest node ID in `u`'s component, which names it: two nodes are connected exactly
+    /// when they have the same representative. `NodeNotFound` if `u` is not in this version.
+    pub fn representative(&self, u: &str) -> Result<Arc<str>> {
+        let snap = &self.inner.snapshot;
+        let root = find(&self.inner.dsu, snap.resolve(u)?, &mut 0);
+        Ok(snap.names().arc(smallest(&self.inner.dsu, root)))
+    }
+
+    /// The nodes whose component has another name in `other`: `(node, old, new)`, by
+    /// [`Components::representative`], for the nodes of both versions, sorted by ID. A component
+    /// that takes in others or splits keeps its name for the nodes that stay with its smallest
+    /// ID. The indexes may describe any two versions of one lineage (siblings included);
+    /// `UnrelatedLineage` otherwise. Cost: the regions of the union-find that the indexes do not
+    /// share (all of it when one was rebuilt), plus the smaller one of the two components of the
+    /// changed nodes.
+    ///
+    /// ```
+    /// use chronograph_core::{Graph, connectivity};
+    ///
+    /// let mut g = Graph::undirected();
+    /// g.add_nodes(["a", "b", "c", "d"])?;
+    /// g.add_edges([("a", "b", 1), ("c", "d", 1)])?;
+    /// let before = connectivity(&g.commit("two components"))?;
+    /// g.add_edge("b", "d", 1)?;
+    /// let after = before.at(&g.commit("one component"))?;
+    /// let change = |node: &str| (node.into(), "c".into(), "a".into());
+    /// assert_eq!(before.diff(&after)?, [change("c"), change("d")]);
+    /// # Ok::<(), chronograph_core::Error>(())
+    /// ```
+    pub fn diff(&self, other: &Components) -> Result<Vec<ValueChange<Arc<str>>>> {
+        let (a, b) = (&self.inner, &other.inner);
+        renamed((&a.snapshot, &a.dsu), (&b.snapshot, &b.dsu))
     }
 
     /// Every component as a sorted list of node IDs; components are ordered by their smallest

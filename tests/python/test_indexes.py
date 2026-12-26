@@ -2,7 +2,8 @@
 index exports, structural algorithms and lineage queries of the installed package.
 
 A randomized differential test compares every index version against independent pure-Python
-oracles (Dijkstra with a binary heap, union-find) along random version histories.
+oracles (Dijkstra with a binary heap, union-find) along random version histories, and another one
+the differences between indexes with those between NetworkX's answers for the two versions.
 """
 
 from __future__ import annotations
@@ -11,8 +12,10 @@ import heapq
 import itertools
 import random
 import unittest
+from typing import Any, assert_type
 
 import chronograph as cg
+from _oracle import OracleCase, needs_networkx, nx
 
 
 def tokyo() -> cg.Snapshot:
@@ -302,6 +305,150 @@ class Differential(unittest.TestCase):
         for seed in range(4):
             with self.subTest(seed=seed):
                 self.run_history(100 + seed, directed=False)
+
+
+@needs_networkx
+class Differences(OracleCase):
+    """``diff`` of every index in random version trees: what NetworkX answers differently for the
+    two versions, whatever their relation."""
+
+    IDS = tuple(f"n{i:02}" for i in range(18))
+    SOURCE, SINK = IDS[:2]
+
+    def indexes(self, s: cg.Snapshot, policy: Any) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "paths": cg.sssp(s, self.SOURCE, policy=policy),
+            "components": cg.connectivity(s, weak=True, policy=policy),
+            "dominators": cg.dominators(s, self.SOURCE, policy=policy),
+            "flow": cg.max_flow(s, self.SOURCE, self.SINK, policy=policy),
+        }
+        if s.directed:
+            out["strong"] = cg.strong_components(s, policy=policy)
+        else:
+            out["forest"] = cg.spanning_forest(s, policy=policy)
+            out["triangles"] = cg.triangles(s, policy=policy)
+            out["cores"] = cg.core_numbers(s, policy=policy)
+        return out
+
+    def answers(self, s: cg.Snapshot) -> dict[str, dict[Any, Any]]:
+        """What the indexes hold for every node (the forest: for its edges)."""
+        h: Any = nx.DiGraph() if s.directed else nx.Graph()
+        h.add_nodes_from(s.nodes())
+        h.add_weighted_edges_from(s.edges())
+        both = nx.DiGraph(h)  # an undirected edge as two arcs
+        simple = h.copy()
+        simple.remove_edges_from([(u, v) for u, v in h.edges if u == v])
+
+        def names(groups: Any) -> dict[str, str]:
+            return {n: min(group) for group in groups for n in group}
+
+        idom = nx.immediate_dominators(both, self.SOURCE)
+        idom.pop(self.SOURCE, None)
+        # The nodes that still reach the sink of the reversed flow are the smallest source side.
+        _, (_, side) = nx.minimum_cut(both.reverse(), self.SINK, self.SOURCE, capacity="weight")
+        out: dict[str, dict[Any, Any]] = {
+            "paths": dict.fromkeys(h) | nx.single_source_dijkstra_path_length(h, self.SOURCE),
+            "components": names(nx.connected_components(both.to_undirected())),
+            "dominators": dict.fromkeys(h) | idom,
+            "flow": {n: n in side for n in h},
+        }
+        if s.directed:
+            out["strong"] = names(nx.strongly_connected_components(h))
+        else:
+            forest = nx.minimum_spanning_tree(h).edges(data="weight")
+            out["forest"] = {(min(u, v), max(u, v)): w for u, v, w in forest}
+            out["triangles"] = nx.triangles(simple)
+            out["cores"] = nx.core_number(simple)
+        return out
+
+    def expected(self, kind: str, old: dict[Any, Any], new: dict[Any, Any]) -> list[Any]:
+        keys = old.keys() | new.keys() if kind == "forest" else old.keys() & new.keys()
+        pairs = ((k, (old.get(k), new.get(k))) for k in sorted(keys))
+        return [(k, (x, y)) for k, (x, y) in pairs if x != y]
+
+    def edit(self, rng: random.Random, g: cg.Graph) -> None:
+        u, v = rng.choice(self.IDS), rng.choice(self.IDS)
+        # No two weights are equal, so there is one minimum spanning forest.
+        self.weight += 1
+        weight = rng.randrange(1, 40) * 10_000 + self.weight
+        try:
+            match rng.randrange(14):
+                case 0:
+                    g.add_node(u)
+                case 1 if u not in (self.SOURCE, self.SINK):
+                    g.remove_node(u)
+                case 2 | 3 | 4 | 5 | 6 | 7:
+                    g.add_edge(u, v, weight)
+                case 8 | 9 | 10:
+                    g.remove_edge(u, v)
+                case _:
+                    g.set_weight(u, v, weight)
+        except (cg.NotFoundError, cg.InvalidValueError):
+            pass
+
+    def test_differences_match_networkx(self) -> None:
+        self.weight = 0
+        changes: dict[str, int] = {}
+        for directed, policy in itertools.product((True, False), ("conservative", "dynamic")):
+            rng = random.Random(f"{directed} {policy}")
+            g = cg.Graph(directed=directed)
+            g.add_nodes(self.IDS[:14])
+            for _ in range(100):
+                self.edit(rng, g)
+            root = g.commit("root")
+            versions = [(root, self.indexes(root, policy), self.answers(root))]
+            for step in range(80):
+                parent = rng.randrange(len(versions))
+                w = versions[parent][0].branch()
+                for _ in range(rng.randint(1, 4)):
+                    self.edit(rng, w)
+                s = w.commit(f"step {step}")
+                versions.append((s, {k: i.at(s) for k, i in versions[parent][1].items()}, self.answers(s)))
+                _, new, new_answers = versions[-1]
+                # The parent, and any other version: an ancestor, a sibling, a cousin.
+                for i in (parent, rng.randrange(len(versions))):
+                    _, old, old_answers = versions[i]
+                    for kind, index in new.items():
+                        want = self.expected(kind, old_answers[kind], new_answers[kind])
+                        with self.subTest(kind=kind, directed=directed, policy=policy, step=step, other=i):
+                            self.assertEqual(list(old[kind].diff(index).items()), want)
+                            back = self.expected(kind, new_answers[kind], old_answers[kind])
+                            self.assertEqual(list(index.diff(old[kind]).items()), back)
+                        changes[kind] = changes.get(kind, 0) + len(want)
+        self.assertGreater(min(changes.values()), 100, changes)
+
+    def test_differences_need_the_same_question_in_one_lineage(self) -> None:
+        g = cg.Graph(directed=False)
+        g.add_nodes(["a", "b", "c"])
+        g.add_edges([("a", "b", 1), ("b", "c", 2), ("a", "c", 4)])
+        s = g.commit("base")
+        other = cg.from_edges(s.edges(), nodes=s.nodes(), directed=False)
+        for make in (
+            lambda s: cg.connectivity(s),
+            lambda s: cg.dominators(s, "a"),
+            lambda s: cg.max_flow(s, "a", "c"),
+            lambda s: cg.spanning_forest(s),
+            lambda s: cg.triangles(s),
+            lambda s: cg.core_numbers(s),
+            lambda s: cg.strong_components(cg.from_edges(s.edges(), nodes=s.nodes())),
+            lambda s: cg.local_index(s, lambda s, n: len(n)),
+        ):
+            index = make(s)
+            self.assertEqual(index.diff(index), {})
+            with self.assertRaises(cg.LineageError):
+                index.diff(make(other))
+        with self.assertRaisesRegex(cg.IndexMismatchError, "sources"):
+            cg.dominators(s, "a").diff(cg.dominators(s, "b"))
+        with self.assertRaisesRegex(cg.IndexMismatchError, "sinks"):
+            cg.max_flow(s, "a", "b").diff(cg.max_flow(s, "a", "c"))
+        with self.assertRaises(TypeError):
+            cg.triangles(s).diff(cg.core_numbers(s))  # type: ignore[arg-type]
+        # Edges are named in ID order, and an edge outside a forest has no weight in it.
+        g.set_weight("c", "a", 1)
+        forest = cg.spanning_forest(s)
+        swap = forest.diff(forest.at(g.commit("cheaper")))
+        assert_type(swap, dict[tuple[str, str], tuple[int | None, int | None]])
+        self.assertEqual(swap, {("a", "c"): (None, 1), ("b", "c"): (2, None)})
 
 
 if __name__ == "__main__":

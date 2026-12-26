@@ -360,7 +360,7 @@ assert paths.tree() == {"Fukuoka": "Osaka", "Nagoya": "Tokyo", "Osaka": "Nagoya"
 | `distance_to(node)`, `path_to(node)` | Exact distance (`int` or `None`) and one witness path. |
 | `distances()`, `tree()` | All finite distances; the shortest-path tree as `{node: predecessor}`. |
 | `at(target)` | Index for a descendant version (incremental or rebuild, see `mode`). |
-| `diff(other)` | `{node: (old, new)}` for changed distances (same root, direction and lineage). |
+| `diff(other)` | `{node: (old, new)}` for changed distances (same root, direction and lineage; [what changed](#what-changed-between-two-versions)). |
 | `with_policy(policy)` | Same index, other policy for future `at` calls (`O(1)`). |
 
 `policy` is `"conservative"` (default: insertions and cost decreases are incremental, anything
@@ -388,6 +388,7 @@ u = cg.from_edges([("a", "b"), ("b", "c"), ("d", "e")], directed=False)
 comps = cg.connectivity(u, policy="dynamic")
 assert comps.components() == [["a", "b", "c"], ["d", "e"]]
 assert (comps.component_count, comps.component_size("a"), comps.connected("a", "c")) == (2, 3, True)
+assert comps.representative("c") == "a"                        # the component's smallest ID names it
 assert cg.connectivity(base, weak=True).component_count == 1    # directed graphs: weak only
 
 assert cg.strongly_connected_components(base) == [["Fukuoka"], ["Nagoya"], ["Osaka"], ["Tokyo"]]
@@ -397,8 +398,9 @@ assert cg.bfs(base, "Tokyo") == ["Tokyo", "Nagoya", "Osaka", "Fukuoka"]
 assert cg.dfs(base, "Tokyo") == ["Tokyo", "Nagoya", "Osaka", "Fukuoka"]
 ```
 
-`Components` members: `connected(u, v)`, `component_size(u)`, `components()`, `component_count`,
-`weak`, `policy`, `mode`, `stats`, `version_id`, `snapshot`, `at(target)`, `with_policy(policy)`.
+`Components` members: `connected(u, v)`, `component_size(u)`, `representative(u)`, `components()`,
+`component_count`, `weak`, `policy`, `mode`, `stats`, `version_id`, `snapshot`, `at(target)`,
+`diff(other)`, `with_policy(policy)`.
 
 ```python
 ring = cg.from_edges([("a", "b"), ("b", "c"), ("c", "a"), ("c", "d")], directed=False)
@@ -424,8 +426,8 @@ another lineage or process gives identical results, bit for bit.
 ## Incremental analytics: strong components, triangles, cores, flows
 
 Four more persistent indexes follow the `at()` contract of `Paths` and `Components` (same
-`policy` argument, `mode`, `stats`, `with_policy`, `version_id`, `snapshot`). Their results always
-equal a fresh build on the target version.
+`policy` argument, `mode`, `stats`, `with_policy`, `version_id`, `snapshot`, `diff`). Their results
+always equal a fresh build on the target version.
 
 ```python
 deps = cg.Graph(directed=True)
@@ -459,7 +461,7 @@ assert (wider.mode, wider.value, wider.stats["reused_cut"]) == ("incremental", 5
 
 | Index | Graphs | Queries |
 |---|---|---|
-| `strong_components(snapshot, *, policy="conservative")` → `StrongComponents` | directed | `strongly_connected(u, v)`, `component_size(u)`, `reaches(u, v)`, `is_acyclic()`, `components()`, `component_count` |
+| `strong_components(snapshot, *, policy="conservative")` → `StrongComponents` | directed | `strongly_connected(u, v)`, `component_size(u)`, `representative(u)`, `reaches(u, v)`, `is_acyclic()`, `components()`, `component_count` |
 | `triangles(snapshot, *, policy="conservative")` → `Triangles` | undirected | `triangle_count`, `triangles(node)`, `clustering(node)`, `average_clustering()`, `transitivity()`, `node_triangles()` |
 | `core_numbers(snapshot, *, policy="conservative")` → `CoreNumbers` | undirected | `core_number(node)`, `degeneracy`, `k_core(k)`, `k_core_size(k)`, `core_numbers()` |
 | `max_flow(snapshot, source, sink, *, policy="conservative")` → `MaxFlow` | both | `value`, `source_side()` (minimal minimum cut), `on_source_side(node)`, `cut_edges()`, `source`, `sink` |
@@ -474,7 +476,7 @@ capacities (an undirected edge carries flow either way). See
 `spanning_forest(snapshot, *, policy="conservative")` → `SpanningForest` (undirected graphs) keeps
 `minimum_spanning_forest` current: `edges()` always equals it on the index's version, ties included.
 Members: `edges()`, `edge_count`, `total_weight`, `in_forest(u, v)`, plus `policy`, `mode`,
-`stats`, `version_id`, `snapshot`, `at(target)` and `with_policy(policy)` as above.
+`stats`, `version_id`, `snapshot`, `at(target)`, `diff(other)` and `with_policy(policy)` as above.
 
 ```python
 roads = cg.from_edges([("a", "b", 4), ("b", "c", 1), ("a", "c", 2), ("c", "d", 7)], directed=False)
@@ -518,7 +520,7 @@ assert early.stats["affected_nodes"] == 1
 
 | Function | Returns | Members |
 |---|---|---|
-| `dominators(snapshot, root, *, policy="conservative")` | `Dominators` | `idom(node)` (`None` for the root and unreachable nodes), `dominates(a, b)`, `is_reachable(node)`, `tree()` (the dict of `dominator_tree`), `reachable_count`, `root`, `mode`, `policy`, `stats` (`searched_insertions`, `affected_nodes`, `moved_nodes`, `reached_nodes`, `recomputed_regions`, `recomputed_nodes`, `lost_nodes`, …), `version_id`, `snapshot`, `at(target)`, `with_policy(policy)` |
+| `dominators(snapshot, root, *, policy="conservative")` | `Dominators` | `idom(node)` (`None` for the root and unreachable nodes), `dominates(a, b)`, `is_reachable(node)`, `tree()` (the dict of `dominator_tree`), `reachable_count`, `root`, `mode`, `policy`, `stats` (`searched_insertions`, `affected_nodes`, `moved_nodes`, `reached_nodes`, `recomputed_regions`, `recomputed_nodes`, `lost_nodes`, …), `version_id`, `snapshot`, `at(target)`, `diff(other)`, `with_policy(policy)` |
 
 Unreachable nodes dominate nothing and are dominated by nothing. With `policy="dynamic"` a removal
 recomputes the dominated subtree it touches; see
@@ -553,9 +555,28 @@ assert moved.value("e") == 2 and moved.stats["seeds"] == 3                # e, a
 | Function | Returns | Members |
 |---|---|---|
 | `pagerank_index(snapshot, *, damping=0.85, tolerance=1e-6)` | `PageRankIndex` | `at(target)`, `score(node)`, `scores()`, `error_bound`, `damping`, `tolerance`, `mode`, `stats` (`reason`, `touched_nodes`, `pushes`, `cleanup`), `version_id`, `snapshot` |
-| `local_index(snapshot, function, *, radius=1)` | `LocalIndex` | `at(target)`, `value(node)`, `values()`, `radius`, `function`, `mode`, `stats` (`seeds`, `recomputed`, `removed`), `version_id`, `snapshot` |
+| `local_index(snapshot, function, *, radius=1)` | `LocalIndex` | `at(target)`, `diff(other)`, `value(node)`, `values()`, `radius`, `function`, `mode`, `stats` (`seeds`, `recomputed`, `removed`), `version_id`, `snapshot` |
 
 Both move to any version of the lineage (ancestors and siblings included).
+
+### What changed between two versions
+
+`old.diff(new)` lists what an index answers differently for in another version, `{node: (old,
+new)}` in ID order (for a spanning forest `{(u, v): (old, new)}`, the weights of the edges that
+entered or left it). It reads the parts that the two indexes do not share, so after a small edit
+it costs little on a large graph:
+
+```python
+assert scc.diff(cyc) == {"log": ("log", "lib"), "util": ("util", "lib")}   # the names of components
+assert cores.diff(cores.at(k4)) == {"ann": (2, 3), "bob": (2, 3), "cat": (2, 3), "dan": (1, 3)}
+assert forest.diff(forest.at(closed)) == {("b", "d"): (None, 3), ("c", "d"): (7, None)}
+assert doms.diff(early) == {"exit": ("body", "loop")} and early.diff(doms) == {"exit": ("loop", "body")}
+assert degrees.diff(moved) == {"a": (2, 3), "d": (1, 2)}      # e is new: cg.diff names it
+```
+
+Any two versions of a lineage compare, siblings included; every index has `diff` but
+`PageRankIndex`, whose approximate scores all move a little
+([semantics](semantics.md#differences-between-two-versions-of-an-index)).
 
 ## Static algorithms: `chronograph.algorithms` and `chronograph.generators`
 
@@ -903,7 +924,7 @@ matching built-in exception:
 | `LineageError` | `ValueError` | unrelated lineages; `at` to an ancestor or sibling; a version that the snapshot's history does not contain (`ancestor`, `amend`, `revert`) | |
 | `SourceMissingError` | `ValueError` | `at` to a version without the index root | `.node` |
 | `SinkMissingError` | `ValueError` | `MaxFlow.at` to a version without the sink | `.node` |
-| `IndexMismatchError` | `ValueError` | `Paths.diff` with another root or direction; `StandingQuery.changes` with another query | |
+| `IndexMismatchError` | `ValueError` | `diff` of indexes with different roots, directions or sinks; `StandingQuery.changes` with another query | |
 | `GraphKindError` | `ValueError` | operation defined only for the other graph kind (directed or undirected, simple graph or multigraph); `diff_by_content` across kinds | |
 | `NotAcyclicError` | `ValueError` | cycle in `topological_sort` | `.cycle` |
 | `NegativeCycleError` | `ValueError` | cycle of negative cost in the Bellman–Ford and Johnson functions | `.cycle` |

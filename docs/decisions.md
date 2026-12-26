@@ -1604,3 +1604,19 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     - **No public persistent map for extensions (#291).** The example histogram copies one entry per
       distinct degree when a degree changes. The guide says so, and how to split a larger state. A
       public map would be an interface to keep for good, for one example of at most `2√m + 1` entries.
+93. **Every index says what changed (issues #449, #452, #460).** `Paths.diff` and
+    `StandingQuery.changes` compared two versions of an index in time that follows the change. The other
+    indexes made their callers read two whole results.
+    - **The same two shapes everywhere.** An index with an answer per node (or edge) has `diff`: `{node:
+      (old, new)}` for the nodes of both versions. One that holds sets has `changes`: what was added and
+      removed. Both take any two versions of a lineage in any order, because the persistent structures
+      of siblings share blocks as well as those of a version and its child, and both refuse indexes
+      that answer different questions (`IndexMismatchError`).
+    - **A component is named by its smallest ID.** Component indexes have no answer per node of their
+      own, so `diff` needed a name for a component that depends on the version alone. The root of the
+      union-find keeps it in the field that held the root itself, without more memory. Rejected: the
+      changed components as lists of nodes (one node that joins would list the largest component
+      twice), and lists of children in the union-find, which would find the renamed nodes without
+      reading a component but double the index.
+    - **No `diff` for PageRank.** Its scores are approximations, and every update moves nearly all of
+      them by less than the error bound; the difference would say nothing.

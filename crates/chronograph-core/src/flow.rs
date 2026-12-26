@@ -45,7 +45,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 
-use crate::diff::compose;
+use crate::diff::{ValueChange, changed_values, compose};
 use crate::error::{Error, Result};
 use crate::graph::{GraphState, Neighbors, Snapshot, bucket_find};
 use crate::pvec::{CopyStats, PVec};
@@ -649,20 +649,22 @@ impl MaxFlow {
             FlowStats::new(UpdateMode::Build),
             u64::MAX,
         );
-        Ok(Self::finish(snapshot, policy, solver, &[]))
+        Ok(Self::finish(snapshot, policy, solver, &[], &PVec::new()))
     }
 
     /// Runs Dinic to maximality from the solver's current flow (without a budget) and builds
-    /// the index; `removed` nodes lose their flow buckets.
+    /// the index; `removed` nodes lose their flow buckets, and the source side shares the blocks
+    /// of the previous one, `before`, in which nothing changes.
     fn finish(
         snapshot: &Snapshot,
         policy: UpdatePolicy,
         mut solver: Solver<'_>,
         removed: &[Handle],
+        before: &PVec<Option<()>>,
     ) -> Self {
         solver.budget = u64::MAX;
         let nothing_left = solver.value() <= 0;
-        let reached = match solver.maximize() {
+        let mut reached = match solver.maximize() {
             Ok(side) => side,
             Err(OverBudget) => unreachable!("Dinic phases run without a budget"),
         };
@@ -676,9 +678,17 @@ impl MaxFlow {
             );
         }
         let mut copies = CopyStats::default();
-        let mut side = PVec::new();
+        let mut side = before.clone();
+        reached.sort_unstable();
+        for (h, _) in before.iter() {
+            if reached.binary_search(&(h as Handle)).is_err() {
+                side.set(h, None, &mut copies);
+            }
+        }
         for h in reached {
-            side.set(h as usize, Some(()), &mut copies);
+            if before.get(h as usize).is_none() {
+                side.set(h as usize, Some(()), &mut copies);
+            }
         }
         let (s, t) = (solver.source, solver.sink);
         let mut stats = solver.stats;
@@ -717,7 +727,14 @@ impl MaxFlow {
             stats,
             u64::MAX,
         );
-        Ok(Self::finish(target, self.inner.policy, solver, &[]))
+        let nothing = PVec::new();
+        Ok(Self::finish(
+            target,
+            self.inner.policy,
+            solver,
+            &[],
+            &nothing,
+        ))
     }
 
     /// Update policy (see [`UpdatePolicy`] and the module documentation).
@@ -970,7 +987,10 @@ impl MaxFlow {
                 }
                 // The sink is reachable: Dinic continues from the previous flow, reusing the
                 // adjacency lists read so far.
-                Reuse::Sink => return Ok(Self::finish(target, inner.policy, solver, &removed)),
+                Reuse::Sink => {
+                    let side = &inner.side;
+                    return Ok(Self::finish(target, inner.policy, solver, &removed, side));
+                }
             }
         }
         if zero {
@@ -1000,7 +1020,13 @@ impl MaxFlow {
                 );
             }
         }
-        Ok(Self::finish(target, inner.policy, solver, &removed))
+        Ok(Self::finish(
+            target,
+            inner.policy,
+            solver,
+            &removed,
+            &inner.side,
+        ))
     }
 
     /// Value of a maximum flow from the source to the sink.
@@ -1047,6 +1073,35 @@ impl MaxFlow {
         }
         out.sort_unstable();
         out
+    }
+
+    /// The nodes that change sides of the minimal minimum cut from `self` to `other`: `(node,
+    /// old, new)` with the answers of [`MaxFlow::on_source_side`], for the nodes of both
+    /// versions, sorted by ID. The indexes may describe any two versions of one lineage (siblings
+    /// included; `UnrelatedLineage` otherwise) and must have the same source (`SourceMismatch`)
+    /// and sink (`IndexMismatch`). Cost: the regions of the source side's trie that the indexes
+    /// do not share (all of it when one was rebuilt).
+    pub fn diff(&self, other: &MaxFlow) -> Result<Vec<ValueChange<bool>>> {
+        let (a, b) = (&self.inner, &other.inner);
+        if !a.snapshot.same_lineage(&b.snapshot) {
+            return Err(Error::UnrelatedLineage);
+        }
+        if a.source != b.source {
+            return Err(Error::SourceMismatch {
+                left: self.source().to_string(),
+                right: other.source().to_string(),
+            });
+        }
+        if a.sink != b.sink {
+            return Err(Error::IndexMismatch(format!(
+                "different sinks ({:?} vs {:?})",
+                self.sink(),
+                other.sink()
+            )));
+        }
+        changed_values((&a.snapshot, &a.side), (&b.snapshot, &b.side), |s| {
+            s.is_some()
+        })
     }
 
     /// Source node ID.

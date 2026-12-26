@@ -134,6 +134,17 @@ class LocalIndexes(unittest.TestCase):
                         expected = {n: neighborhood(target, n) for n in target.nodes()}
                         self.assertEqual(index.values(), expected)
 
+    def test_differences_match_the_values(self) -> None:
+        for directed in (False, True):
+            versions = history(5, directed)
+            index = cg.local_index(versions[0], neighborhood)
+            indexes = {s: index.at(s) for s in versions}
+            for a in versions:
+                for b in versions[::3]:
+                    old, new = indexes[a].values(), indexes[b].values()
+                    want = {n: (old[n], new[n]) for n in a.nodes() if n in new and old[n] != new[n]}
+                    self.assertEqual(list(indexes[a].diff(indexes[b]).items()), list(want.items()))
+
     def test_only_the_neighborhood_is_recomputed(self) -> None:
         g = cg.Graph(directed=False)
         ids = [f"v{i:03}" for i in range(200)]

@@ -343,6 +343,16 @@ check("incremental shortest paths move between versions", () => {
   assert.deepEqual(cg.call("index_read", { index: moved.index, node: "f" }), { distance: 2, path: ["a", "e", "f"] });
 });
 
+check("components_changes lists the nodes whose component has another name", () => {
+  const index = cg.call("index", { snapshot: base.snapshot, kind: "components" });
+  const cut = cg.commit(base.snapshot, [{ op: "remove_edge", u: "c", v: "d" }]);
+  const moved = cg.call("index_at", { index: index.index, snapshot: cut.snapshot });
+  const changes = cg.call("components_changes", { index: index.index, other: moved.index });
+  assert.deepEqual(changes, [["d", "a", "d"], ["e", "a", "d"], ["f", "a", "d"]]);
+  assert.deepEqual(cg.call("index_read", { index: moved.index, node: "f" }), { component_size: 3, representative: "d" });
+  cg.release([cut.snapshot], [index.index, moved.index]);
+});
+
 check("advance commits a stream, one version per entry, and moves indexes through it", () => {
   const paths = cg.call("index", { snapshot: base.snapshot, kind: "shortest_paths", source: "a", policy: "dynamic" });
   const parts = cg.call("index", { snapshot: base.snapshot, kind: "components", policy: "dynamic" });
