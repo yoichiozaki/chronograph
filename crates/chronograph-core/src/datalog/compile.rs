@@ -1,6 +1,6 @@
 //! Name resolution, safety (range restriction) and stratification checks, and join plans.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use crate::error::Result;
@@ -110,7 +110,8 @@ pub(crate) enum Expr {
     Var(Var),
     Const(Id),
     Neg(Box<Expr>),
-    Bin(BinOp, Box<Expr>, Box<Expr>),
+    /// Operands joined by operators of one precedence, applied from the left.
+    Chain(Box<Expr>, Vec<(BinOp, Expr)>),
     Call(Func, Vec<Expr>),
 }
 
@@ -120,9 +121,9 @@ impl Expr {
             Expr::Var(v) => out.push(*v),
             Expr::Const(_) => {}
             Expr::Neg(e) => e.vars(out),
-            Expr::Bin(_, a, b) => {
-                a.vars(out);
-                b.vars(out);
+            Expr::Chain(first, rest) => {
+                first.vars(out);
+                rest.iter().for_each(|(_, e)| e.vars(out));
             }
             Expr::Call(_, args) => args.iter().for_each(|a| a.vars(out)),
         }
@@ -610,11 +611,14 @@ impl Compiler {
             ExprAst::Var(v, p) => Expr::Var(scope.named(v, *p)?),
             ExprAst::Const(t) => Expr::Const(self.constant(t.clone())),
             ExprAst::Neg(a) => Expr::Neg(Box::new(self.expr(a, scope)?)),
-            ExprAst::Bin(op, a, b) => Expr::Bin(
-                *op,
-                Box::new(self.expr(a, scope)?),
-                Box::new(self.expr(b, scope)?),
-            ),
+            ExprAst::Chain(first, rest) => {
+                let first = Box::new(self.expr(first, scope)?);
+                let mut out = Vec::with_capacity(rest.len());
+                for (op, e) in rest {
+                    out.push((*op, self.expr(e, scope)?));
+                }
+                Expr::Chain(first, out)
+            }
             ExprAst::Call(f, args) => {
                 let mut out = Vec::with_capacity(args.len());
                 for a in args {
@@ -720,9 +724,6 @@ impl Compiler {
         let rel = self.add_rel(&name, 0, RelKind::Aggregate(agg));
         self.deps.push((head, rel, true, pos));
         for lit in body {
-            if matches!(lit, LitAst::Agg { .. }) {
-                return Err(syntax_error("aggregates cannot be nested", lit_pos(lit)));
-            }
             positions.push(lit_pos(lit));
             let l = self.literal(lit, &mut inner, &[], rel)?;
             // Everything an aggregate reads must be complete before it is computed.
@@ -833,11 +834,11 @@ impl Compiler {
         bound: &mut [bool],
         skip: Option<usize>,
     ) -> std::result::Result<Vec<Step>, usize> {
-        let mut todo: Vec<usize> = (0..lits.len()).filter(|i| Some(*i) != skip).collect();
+        let mut todo: VecDeque<usize> = (0..lits.len()).filter(|i| Some(*i) != skip).collect();
         let mut steps = Vec::new();
         while !todo.is_empty() {
             if let Some(k) = todo.iter().position(|&i| self.ready(&lits[i], bound)) {
-                let i = todo.remove(k);
+                let i = todo.remove(k).expect("a position in the list");
                 steps.push(self.filter_step(i, &lits[i], bound));
                 continue;
             }
@@ -857,7 +858,7 @@ impl Compiler {
             let Some((k, _)) = best else {
                 return Err(todo[0]);
             };
-            let i = todo.remove(k);
+            let i = todo.remove(k).expect("a position in the list");
             let Lit::Pos { rel, args } = &lits[i] else {
                 unreachable!("positive atom")
             };
@@ -1172,9 +1173,9 @@ fn outer_vars<'a>(lit: &'a LitAst, out: &mut Vec<&'a str>) {
             ExprAst::Var(v, _) => out.push(v),
             ExprAst::Const(_) => {}
             ExprAst::Neg(a) => expr(a, out),
-            ExprAst::Bin(_, a, b) => {
-                expr(a, out);
-                expr(b, out);
+            ExprAst::Chain(first, rest) => {
+                expr(first, out);
+                rest.iter().for_each(|(_, e)| expr(e, out));
             }
             ExprAst::Call(_, args) => args.iter().for_each(|a| expr(a, out)),
         }

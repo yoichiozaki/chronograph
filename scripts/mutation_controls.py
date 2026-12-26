@@ -74,6 +74,7 @@ SIMPLEX = "crates/chronograph-core/src/lp/simplex.rs"
 MULTICOMMODITY = "crates/chronograph-core/src/algorithms/multicommodity.rs"
 DATALOG = "crates/chronograph-core/src/datalog/eval.rs"
 DATALOG_API = "crates/chronograph-core/src/datalog/mod.rs"
+DATALOG_SYNTAX = "crates/chronograph-core/src/datalog/syntax.rs"
 RDF_CANON = "crates/chronograph-core/src/rdf/canon.rs"
 RDF_DATASET = "crates/chronograph-core/src/rdf/dataset.rs"
 RDF_MAPPING = "crates/chronograph-core/src/rdf/mapping.rs"
@@ -581,8 +582,8 @@ MUTATIONS = [
     Mutation(
         "Datalog deletion keeps a fact supported by premises of its own rank",
         DATALOG,
-        "                        if m >= max {",
-        "                        if m > max {",
+        "                    if m >= max {",
+        "                    if m > max {",
         "datalog_facts_that_only_support_each_other_are_deleted",
     ),
     Mutation(
@@ -624,9 +625,20 @@ MUTATIONS = [
     Mutation(
         "a negated Datalog string test holds for arguments that are not strings",
         DATALOG,
-        "                if holds == Some(!*neg) {",
-        "                if holds.unwrap_or(false) != *neg {",
+        "                holds == Some(!*neg)",
+        "                holds.unwrap_or(false) != *neg",
         "string_tests_and_their_negations_need_two_strings",
+        target="datalog",
+    ),
+    Mutation(
+        "the Datalog parser does not count signs as levels of nesting (the stack overflows)",
+        DATALOG_SYNTAX,
+        "            return self.nested(|p| {\n"
+        "                p.next();\n"
+        "                Ok(ExprAst::Neg(Box::new(p.unary()?)))\n"
+        "            });",
+        "            self.next();\n            return Ok(ExprAst::Neg(Box::new(self.unary()?)));",
+        "deep_nesting_is_refused_whatever_its_form",
         target="datalog",
     ),
     Mutation(

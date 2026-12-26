@@ -1699,6 +1699,97 @@ fn programs_are_checked_with_positions() {
     );
 }
 
+/// Runs `f` with the stack of the WebAssembly build, 1 MB (here without optimization).
+fn on_a_small_stack(f: impl FnOnce() + Send + 'static) {
+    let thread = std::thread::Builder::new().stack_size(1 << 20).spawn(f);
+    thread.unwrap().join().unwrap();
+}
+
+#[test]
+fn deep_nesting_is_refused_whatever_its_form() {
+    on_a_small_stack(|| {
+        let mut g = Graph::directed();
+        g.add_node("a").unwrap();
+        let s = g.commit("");
+        let program = |expr: &str| format!("p(Y) :- node(N), X = 7, Y = {expr}.");
+        let start = program("").len() - 1;
+        // What opens some levels, how many, and what closes them. Each is worth 7 at 128 levels.
+        for (open, levels, close) in [
+            ("(", 1, ")"),
+            ("-", 1, ""),
+            ("to_int(", 1, ")"),
+            ("(X - 1 * ", 1, ")"),
+            ("-(", 2, ")"),
+            ("to_int(7 * X - (6 * ", 2, "))"),
+        ] {
+            let nest = |n: usize| program(&format!("{}X{}", open.repeat(n), close.repeat(n)));
+            let most = 128 / levels;
+            let d = dynamic(&s, &nest(most));
+            let seven = vec![Term::Int(7)];
+            assert_eq!(d.relation("p").unwrap(), vec![seven.clone()], "{open}");
+            assert_eq!(d.explain("p", &seven).unwrap().unwrap().len(), 2, "{open}");
+            for n in [most + 1, 20_000] {
+                let (message, position) = syntax_error(&nest(n));
+                assert_eq!(message, "nested more than 128 levels deep", "{open}");
+                assert_eq!(position, start + most * open.len(), "{open}");
+            }
+        }
+        let aggregates = format!("p(N) :- {}node(X)", "N = count : { ".repeat(20_000));
+        let (message, position) = syntax_error(&aggregates);
+        assert_eq!(message, "aggregates cannot be nested");
+        assert_eq!(position, "p(N) :- N = count : { ".len());
+    });
+}
+
+#[test]
+fn chains_of_any_length_are_evaluated_or_refused() {
+    on_a_small_stack(|| {
+        const N: usize = 100_000;
+        let mut g = Graph::directed();
+        g.add_node("a").unwrap();
+        let s = g.commit("");
+        g.add_node("b").unwrap();
+        let t = g.commit("");
+        let chain = |x: &str, by: &str| vec![x; N].join(by);
+        for (expr, value) in [
+            (chain("X", " + "), 7 * N),
+            (chain("(X - 6)", " * "), 1),
+            (format!("X * {N} - {}", chain("6", " - ")), N),
+            (format!("strlen(concat({}))", chain("\"ab\"", ", ")), 2 * N),
+        ] {
+            let program = format!("p(Y) :- node(N), X = 7, Y = {expr}.");
+            let want = vec![vec![Term::Int(value as i128)]];
+            assert_eq!(dynamic(&s, &program).relation("p").unwrap(), want);
+        }
+        // A body may hold any number of assignments, comparisons and tests ...
+        let mut program = "p(N, X199) :- node(N), X0 = 1".to_string();
+        for i in 1..200 {
+            let _ = write!(program, ", X{i} = X{} + 1", i - 1);
+        }
+        let _ = write!(program, ", {}.", chain("X0 < X9", ", "));
+        let row = |n: &str| vec![Term::from(n), Term::Int(200)];
+        let d = dynamic(&s, &program);
+        assert_eq!(d.relation("p").unwrap(), vec![row("a")]);
+        let moved = d.at(&t).unwrap();
+        assert_eq!(moved.mode(), UpdateMode::Incremental);
+        assert_eq!(moved.relation("p").unwrap(), vec![row("a"), row("b")]);
+        // ... and 128 atoms, negated atoms and aggregates.
+        let atoms = |n: usize| vec!["node(N)"; n].join(", ");
+        let d = dynamic(&s, &format!("p(N) :- {}, N != \"\".", atoms(128)));
+        assert_eq!(d.count("p").unwrap(), 1);
+        assert_eq!(d.at(&t).unwrap().count("p").unwrap(), 2);
+        let mut refused = vec![format!("p(N) :- {}.", atoms(N))];
+        for last in ["node(N)", "!edge(N, N)", "K = count : { edge(N, _) }"] {
+            refused.push(format!("p(N) :- {}, {last}.", atoms(128)));
+        }
+        for program in refused {
+            let (message, position) = syntax_error(&program);
+            assert!(message.starts_with("more than 128 atoms"), "{message}");
+            assert_eq!(position, "p(N) :- ".len() + 128 * "node(N), ".len());
+        }
+    });
+}
+
 fn values(program: &str, rel: &str) -> Vec<Vec<Term>> {
     let mut g = Graph::directed();
     g.add_nodes(["a", "b"]).unwrap();

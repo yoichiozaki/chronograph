@@ -30,7 +30,8 @@
 //!   `V = count : { body }`, `V = sum E : { body }`, `V = min E : { body }`,
 //!   `V = max E : { body }`. Expressions use `+ - * / %` on integers and the functions
 //!   `strlen`, `concat` (one or more strings), `substr(S, start, length)` (in characters),
-//!   `lower`, `upper`, `to_string` and `to_int`.
+//!   `lower`, `upper`, `to_string` and `to_int`. Parentheses, function calls and signs nest at
+//!   most 128 levels deep, and a body holds at most 128 atoms, negated atoms and aggregates.
 //! * **Semantics.** Sets of facts, least fixpoint, stratified: a relation may not depend on
 //!   itself through negation or an aggregate. Equality is exact and typed (`1 != 1.0`);
 //!   `<` and the other orderings compare numbers by value, strings by UTF-8 bytes and booleans,

@@ -363,6 +363,26 @@ check("Datalog indexes follow versions and explain their facts", () => {
   cg.release([next.snapshot], [index.index, moved.index]);
 });
 
+check("Datalog refuses deep nesting and evaluates long chains within the module's stack", () => {
+  const { snapshot } = cg.create({ edits: [{ op: "add_node", id: "a" }] });
+  const start = "p(Y) :- node(N), X = 7, ";
+  const rules = (body) => cg.call("datalog", { snapshot, program: `${start}${body}.` }).relations.p;
+  const refused = (body, message, offset) =>
+    assert.throws(() => rules(body), (e) => e.name === "QuerySyntaxError" && message.test(e.message) && e.details.position === start.length + offset, body.slice(0, 40));
+  for (const [open, close] of [["(", ")"], ["-", ""], ["to_int(", ")"], ["(X - 1 * ", ")"]]) {
+    const nest = (n) => `Y = ${open.repeat(n)}X${close.repeat(n)}`;
+    assert.deepEqual(rules(nest(128)), [[7]], open);
+    for (const n of [129, 5000, 100000]) refused(nest(n), /nested more than 128 levels deep/, 4 + 128 * open.length);
+  }
+  refused("Y = count : { ".repeat(5000), /aggregates cannot be nested/, 14);
+  const many = (x, by, n) => Array(n).fill(x).join(by);
+  assert.deepEqual(rules(`Y = ${many("X", " + ", 100000)}`), [[700000]]);
+  assert.deepEqual(rules(`Y = 1, ${many("X > Y", ", ", 100000)}`), [[1]]);
+  assert.deepEqual(rules(`Y = 1, ${many("node(N)", ", ", 127)}`), [[1]]);
+  refused(many("node(N)", ", ", 100000), /more than 128 atoms/, 127 * 9);
+  cg.release([snapshot]);
+});
+
 check("SHACL indexes follow RDF versions", () => {
   const shapes = '@prefix sh: <http://www.w3.org/ns/shacl#> . @prefix ex: <http://ex/> . ' +
     'ex:S sh:targetSubjectsOf ex:name ; sh:property [ sh:path ex:name ; sh:pattern "^\\\\p{Lu}" ; sh:maxCount 1 ] .';

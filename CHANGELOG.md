@@ -276,6 +276,9 @@ Versioned knowledge graphs, live queries and exact optimization
   a fresh one, depending on the order in which each had met the values (#328). A negated string
   test (`!contains(S, P)`) no longer holds when an argument has no value or is not a string (#329).
   An aggregated expression may start with a parenthesis (`S = sum (W + 1) * 2 : { … }`, #435).
+  Parentheses, function calls and signs nested more than 128 levels deep, and bodies of more than
+  128 atoms, are syntax errors instead of overflowing the stack, and chains such as `1 + 1 + …` may
+  have any length (#434).
 
 ## 0.4.0 — unreleased
 

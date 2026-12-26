@@ -279,6 +279,11 @@ assert d2.explain("reach", ("a", "c")) is None
   hold up most of a transitive closure deletes and rechecks most facts. The budget bounds the
   work wasted before such an update rebuilds.
 - Counting stores one count per non-recursive fact, and ranks one integer per recursive fact.
+- Parentheses, function calls and signs nest at most 128 levels deep, and a body (of a rule or an
+  aggregate) holds at most 128 atoms, negated atoms and aggregates; a program beyond that is a
+  syntax error with the position where it passes the limit. Everything else may have any length:
+  the terms of a sum, the arguments of `concat`, the comparisons, tests and assignments of a body.
+  Give a longer join a relation for a part of its atoms.
 - [Performance](performance.md#incremental-datalog-05) has measurements.
 
 ## WebAssembly

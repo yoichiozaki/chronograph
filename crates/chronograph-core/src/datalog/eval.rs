@@ -337,7 +337,13 @@ fn eval(dict: &Dict, e: &Expr, b: &[Id]) -> Option<Term> {
             Term::Int(i) => i.checked_neg().map(Term::Int),
             _ => None,
         },
-        Expr::Bin(op, x, y) => arith(*op, &eval(dict, x, b)?, &eval(dict, y, b)?),
+        Expr::Chain(first, rest) => {
+            let mut value = eval(dict, first, b)?;
+            for (op, e) in rest {
+                value = arith(*op, &value, &eval(dict, e, b)?)?;
+            }
+            Some(value)
+        }
         Expr::Call(f, args) => {
             let mut vals = Vec::with_capacity(args.len());
             for a in args {
@@ -406,69 +412,82 @@ impl<'a> Ctx<'a> {
     }
 
     /// Runs `steps[k..]` with bindings `b`, calling `emit` for every complete match; returns
-    /// `false` if `emit` stopped the enumeration.
-    fn run(&mut self, steps: &[Step], k: usize, b: &mut [Id], emit: &mut Emit<'_>) -> R<bool> {
-        let Some(step) = steps.get(k) else {
-            self.c.derivations += 1;
-            return emit(self.dict, b);
-        };
+    /// `false` if `emit` stopped the enumeration. Recurses once per scan: filters, of which a body
+    /// may have any number, run in a loop.
+    fn run(&mut self, steps: &[Step], mut k: usize, b: &mut [Id], emit: &mut Emit<'_>) -> R<bool> {
         let prog: &'a Program = self.prog;
-        match step {
-            Step::Scan {
+        while let Some(step) = steps.get(k) {
+            let Step::Scan {
                 lit,
                 rel,
                 index,
                 prefix,
                 rest,
-            } => {
-                let r = self.rel(*lit, *rel);
-                let key: Vec<Id> = prefix.iter().map(|a| arg_value(a, b)).collect();
-                let order: &[usize] = &prog.rels[*rel].indexes[*index];
-                let limit = self
-                    .ranks
-                    .filter(|(rels, _)| rels[*rel])
-                    .map(|(_, max)| max);
-                let mut out: R<bool> = Ok(true);
-                let mut natural = Vec::new();
-                r.scan(*index, &key, &mut |t, meta| {
-                    if let Err(e) = self.tick(1) {
-                        out = Err(e);
-                        return false;
+            } = step
+            else {
+                if !self.holds(step, b)? {
+                    return Ok(true);
+                }
+                k += 1;
+                continue;
+            };
+            let r = self.rel(*lit, *rel);
+            let key: Vec<Id> = prefix.iter().map(|a| arg_value(a, b)).collect();
+            let order: &[usize] = &prog.rels[*rel].indexes[*index];
+            let limit = self
+                .ranks
+                .filter(|(rels, _)| rels[*rel])
+                .map(|(_, max)| max);
+            let mut out: R<bool> = Ok(true);
+            let mut natural = Vec::new();
+            r.scan(*index, &key, &mut |t, meta| {
+                if let Err(e) = self.tick(1) {
+                    out = Err(e);
+                    return false;
+                }
+                if let Some(max) = limit {
+                    let m = meta.unwrap_or_else(|| {
+                        natural.clear();
+                        natural.resize(t.len(), 0);
+                        for (j, &c) in order.iter().enumerate() {
+                            natural[c] = t[j];
+                        }
+                        r.facts.get(&natural).copied().unwrap_or(u64::MAX)
+                    });
+                    if m >= max {
+                        return true;
                     }
-                    if let Some(max) = limit {
-                        let m = meta.unwrap_or_else(|| {
-                            natural.clear();
-                            natural.resize(t.len(), 0);
-                            for (j, &c) in order.iter().enumerate() {
-                                natural[c] = t[j];
+                }
+                for (j, col) in rest.iter().enumerate() {
+                    let v = t[key.len() + j];
+                    match col {
+                        Col::Bind(x) => b[*x as usize] = v,
+                        Col::Check(x) => {
+                            if b[*x as usize] != v {
+                                return true;
                             }
-                            r.facts.get(&natural).copied().unwrap_or(u64::MAX)
-                        });
-                        if m >= max {
-                            return true;
                         }
                     }
-                    for (j, col) in rest.iter().enumerate() {
-                        let v = t[key.len() + j];
-                        match col {
-                            Col::Bind(x) => b[*x as usize] = v,
-                            Col::Check(x) => {
-                                if b[*x as usize] != v {
-                                    return true;
-                                }
-                            }
-                        }
+                }
+                match self.run(steps, k + 1, b, emit) {
+                    Ok(true) => true,
+                    other => {
+                        out = other;
+                        false
                     }
-                    match self.run(steps, k + 1, b, emit) {
-                        Ok(true) => true,
-                        other => {
-                            out = other;
-                            false
-                        }
-                    }
-                });
-                out
-            }
+                }
+            });
+            return out;
+        }
+        self.c.derivations += 1;
+        emit(self.dict, b)
+    }
+
+    /// Whether a step other than a scan holds for the bindings; binds the variable of an
+    /// assignment or an aggregate.
+    fn holds(&mut self, step: &Step, b: &mut [Id]) -> R<bool> {
+        Ok(match step {
+            Step::Scan { .. } => unreachable!("scans enumerate"),
             Step::Neg {
                 lit,
                 rel,
@@ -478,11 +497,7 @@ impl<'a> Ctx<'a> {
                 let r = self.rel(*lit, *rel);
                 let key: Vec<Id> = prefix.iter().map(|a| arg_value(a, b)).collect();
                 self.tick(1)?;
-                if r.has_prefix(*index, &key) {
-                    Ok(true)
-                } else {
-                    self.run(steps, k + 1, b, emit)
-                }
+                !r.has_prefix(*index, &key)
             }
             Step::Agg {
                 lit,
@@ -495,17 +510,12 @@ impl<'a> Ctx<'a> {
                 let r = self.rel(*lit, *rel);
                 let key: Vec<Id> = key.iter().map(|v| b[*v as usize]).collect();
                 self.tick(1)?;
-                match group_value(r, &key).or(prog.aggs[*agg].default) {
-                    None | Some(UNDEFINED) => Ok(true),
+                match group_value(r, &key).or(self.prog.aggs[*agg].default) {
+                    None | Some(UNDEFINED) => false,
+                    Some(v) if *out_bound => b[*out as usize] == v,
                     Some(v) => {
-                        if *out_bound {
-                            if b[*out as usize] != v {
-                                return Ok(true);
-                            }
-                        } else {
-                            b[*out as usize] = v;
-                        }
-                        self.run(steps, k + 1, b, emit)
+                        b[*out as usize] = v;
+                        true
                     }
                 }
             }
@@ -515,37 +525,22 @@ impl<'a> Ctx<'a> {
                     (Some(x), Some(y)) => test(*t, &x, &y),
                     _ => None,
                 };
-                if holds == Some(!*neg) {
-                    self.run(steps, k + 1, b, emit)
-                } else {
-                    Ok(true)
-                }
+                holds == Some(!*neg)
             }
-            Step::Cmp { op, lhs, rhs } => {
-                if compare(self.dict, *op, lhs, rhs, b) {
-                    self.run(steps, k + 1, b, emit)
-                } else {
-                    Ok(true)
-                }
-            }
+            Step::Cmp { op, lhs, rhs } => compare(self.dict, *op, lhs, rhs, b),
             Step::Assign { var, expr } => {
                 let id = match expr {
-                    Expr::Var(v) => Some(b[*v as usize]),
-                    Expr::Const(c) => Some(*c),
+                    Expr::Var(v) => b[*v as usize],
+                    Expr::Const(c) => *c,
                     _ => match eval(self.dict, expr, b) {
-                        Some(t) => Some(self.dict.intern(t, &mut self.c.copies)?),
-                        None => None,
+                        Some(t) => self.dict.intern(t, &mut self.c.copies)?,
+                        None => return Ok(false),
                     },
                 };
-                match id {
-                    Some(v) => {
-                        b[*var as usize] = v;
-                        self.run(steps, k + 1, b, emit)
-                    }
-                    None => Ok(true),
-                }
+                b[*var as usize] = id;
+                true
             }
-        }
+        })
     }
 
     /// The change entries of a literal: `(values, sign)` with the values its delta plan binds
