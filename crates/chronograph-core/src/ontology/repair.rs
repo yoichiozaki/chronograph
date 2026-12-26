@@ -437,12 +437,12 @@ pub(crate) fn check_alignment(alignment: &[Correspondence]) -> Result<Vec<Corres
 /// (`owl:equivalentClass`, `rdfs:subClassOf`, their property counterparts); a correspondence
 /// whose axiom the ontologies already assert is never removed.
 ///
-/// The two ontologies and the alignment's triples are reasoned over together (the class-level
-/// rules of the [`Reasoner`] decide unsatisfiability). A class that the ontologies alone leave
-/// satisfiable but the alignment makes unsatisfiable has a derivation of `unsat` whose asserted
-/// premises include some correspondences: a **conflict**, minimized by dropping its
-/// correspondences one at a time while the class stays unsatisfiable. Every repair must remove
-/// at least one correspondence of every conflict.
+/// The two ontologies, merged as by [`super::integrate`], and the alignment's triples are
+/// reasoned over together (the class-level rules of the [`Reasoner`] decide unsatisfiability). A
+/// class that the ontologies alone leave satisfiable but the alignment makes unsatisfiable has a
+/// derivation of `unsat` whose asserted premises include some correspondences: a **conflict**,
+/// minimized by dropping its correspondences one at a time while the class stays unsatisfiable.
+/// Every repair must remove at least one correspondence of every conflict.
 ///
 /// * **Greedy** (in the style of ALCOMO and LogMap): correspondences are added in order of
 ///   decreasing confidence (ties by their order), each kept only if it makes no new class

@@ -287,6 +287,9 @@ Versioned knowledge graphs, live queries and exact optimization
 - `ontology.align` reads names that are nodes: the synonyms of OBO's first OWL form
   (`oboInOwl:hasRelatedSynonym` to a node with an `rdfs:label`) and SKOS-XL labels
   (`skosxl:prefLabel`, `altLabel` and `hiddenLabel` to a node with a `skosxl:literalForm`).
+- **`integrate` and `repair` keep the blank nodes of the two ontologies apart**, as an RDF merge
+  does. Blank nodes with the same label were taken for one node: `[ a :Person ]` in both ontologies
+  became one person, and unrelated nodes named `_:x` could make the result inconsistent.
 - **`integrate(vocabulary="skos")` no longer drops the confidence and the matcher of a
   correspondence** when a class and a property correspondence of the same IRIs are one SKOS triple:
   it refuses them if their evidence differs, and `written` counts the triples written.

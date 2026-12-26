@@ -8,6 +8,8 @@ use crate::attrs::{Attrs, Value};
 use crate::error::{Error, Result};
 use crate::graph::{Graph, Snapshot};
 use crate::multi::record;
+use crate::rdf::dataset::relabel_id;
+use crate::rdf::mapping::{edge_key, standardize_apart};
 use crate::rdf::{RdfQuad, RdfView};
 
 use super::align::{Correspondence, Entities, Vocabulary, entities};
@@ -67,26 +69,32 @@ fn add_records(g: &mut Graph, items: Records) -> Result<usize> {
     Ok(added)
 }
 
-/// The union of two snapshots that hold RDF: a branch of `a` with every quad of `b` added (a
-/// quad in both keeps the annotations of `a`), committed with `message`. Blank nodes with the
-/// same stable label have the same content, so the union is equivalent to the RDF merge.
-pub(crate) fn union(a: &Snapshot, b: &Snapshot, message: &str) -> Result<Snapshot> {
+/// The quads of `b` for the RDF merge with `a`, with new labels for the blank nodes of `b` that
+/// have the label of another blank node of `a` (see [`standardize_apart`]).
+fn quads_to_add(a: &Snapshot, b: &Snapshot) -> Result<Records> {
     RdfView::new(a)?;
-    let view = RdfView::new(b)?;
-    let mut g = a.branch();
-    let items = view
-        .quads()
+    let quads = RdfView::new(b)?.quads();
+    let labels = standardize_apart(a, b);
+    let new = |id: &str| -> Arc<str> {
+        let relabelled = (!labels.is_empty()).then(|| relabel_id(id, &labels));
+        relabelled.flatten().map_or_else(|| id.into(), Arc::from)
+    };
+    Ok(quads
         .into_iter()
         .map(|q| {
-            (
-                Arc::<str>::from(q.subject()),
-                Arc::<str>::from(q.object()),
-                Arc::<str>::from(q.key()),
-                record(1, q.annotations().clone()),
-            )
+            let key = edge_key(q.predicate(), q.graph().map(&new).as_deref());
+            let rec = record(1, q.annotations().clone());
+            (new(q.subject()), new(q.object()), key.into(), rec)
         })
-        .collect();
-    add_records(&mut g, items)?;
+        .collect())
+}
+
+/// The RDF merge of two snapshots that hold RDF: a branch of `a` with every quad of `b` added (a
+/// quad in both keeps the annotations of `a`), committed with `message`. Blank nodes stay apart
+/// as [`integrate`] keeps them.
+pub(crate) fn union(a: &Snapshot, b: &Snapshot, message: &str) -> Result<Snapshot> {
+    let mut g = a.branch();
+    add_records(&mut g, quads_to_add(a, b)?)?;
     Ok(g.commit(message))
 }
 
@@ -218,6 +226,10 @@ pub struct Integration {
 /// provenance as attributes of its triple, which RDF serialization writes as RDF 1.2
 /// annotations. The taxonomy and the report come from a reasoner over the result.
 ///
+/// The ontologies are merged as RDF 1.1 Semantics defines it: a blank node of `b` is never one
+/// of `a`, so its label gets a copy number if `a` uses it. Only the blank nodes that two
+/// versions of one lineage have from their last common version are the same.
+///
 /// A triple holds the evidence of one correspondence. SKOS does not tell classes from
 /// properties, so a pair of IRIs that denote both (punning) can have two correspondences with
 /// the same SKOS triple: `InvalidArgument` if their confidences or matchers differ. Also
@@ -261,18 +273,7 @@ pub fn integrate(
         Some(r) => r.kept_correspondences(),
         None => alignment.clone(),
     };
-    let mut items: Records = view_b
-        .quads()
-        .into_iter()
-        .map(|q| {
-            (
-                Arc::<str>::from(q.subject()),
-                Arc::<str>::from(q.object()),
-                Arc::<str>::from(q.key()),
-                record(1, q.annotations().clone()),
-            )
-        })
-        .collect();
+    let mut items = quads_to_add(a, b)?;
     let mut already = 0usize;
     let mut written: BTreeSet<TripleIds> = BTreeSet::new();
     for c in &kept {

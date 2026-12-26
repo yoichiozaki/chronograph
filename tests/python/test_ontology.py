@@ -846,6 +846,35 @@ class Integrations(unittest.TestCase):
         with self.assertRaises(cg.InvalidValueError):
             ontology.integrate(pair.a, pair.b, found, vocabulary="rdf")  # type: ignore[arg-type]
 
+    @unittest.skipIf(rdflib is None, "rdflib is not installed")
+    def test_ontologies_are_merged_as_rdflib_merges_documents(self) -> None:
+        from rdflib.compare import isomorphic
+
+        forms = [
+            "[] a :Person .",
+            "[] a :Person ; :knows [ a :Person ] .",
+            ":Cat rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :eats ; owl:someValuesFrom :Fish ] .",
+            ":Pet owl:unionOf ( :Cat [ owl:complementOf :Wild ] ) .",
+            "_:x :knows _:x .",
+            ":Cat :eats :Fish .",
+        ]
+        prefixes = f"PREFIX : <{EX}> PREFIX owl: <{OWL}> PREFIX rdfs: <{RDFS}> "
+        rnd = random.Random(436)
+        shared = 0
+        for _ in range(20):
+            docs = [prefixes + "\n".join(rnd.choices(forms, k=rnd.randrange(1, 6))) for _ in range(2)]
+            merged = rdflib.Graph()  # every document has blank nodes of its own
+            for doc in docs:
+                merged.parse(data=doc, format="turtle")
+            a, b = (rdf.parse(doc, "turtle") for doc in docs)
+            out = ontology.integrate(a, b, [])
+            ours = rdflib.Graph().parse(data=rdf.serialize(out.snapshot, "ntriples"), format="nt")
+            self.assertTrue(isomorphic(ours, merged), docs)
+            self.assertEqual(out.report["triples"], len(merged))
+            labels = [{n for n in s.nodes() if n.startswith("_:")} for s in (a, b)]
+            shared += len(labels[0] & labels[1])
+        self.assertGreater(shared, 20)
+
     def test_a_class_and_a_property_correspondence_never_lose_evidence(self) -> None:
         # The IRIs are classes and properties at once, which SKOS does not tell apart.
         a, b = (

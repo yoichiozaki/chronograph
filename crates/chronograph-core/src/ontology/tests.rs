@@ -2,7 +2,7 @@
 //! explanations, materialization and incremental reasoning against fresh reasoning.
 
 use super::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::attrs::Value;
 use crate::graph::{Graph, Snapshot};
@@ -2417,6 +2417,152 @@ fn integration_reasons_within_the_limits_of_its_options() {
     ] {
         assert!(matches!(limits(tight), Err(crate::Error::LimitExceeded(_))));
     }
+}
+
+fn blank_nodes(s: &Snapshot) -> usize {
+    crate::rdf::to_dataset(s).unwrap().blank_node_count()
+}
+
+#[test]
+fn blank_nodes_of_two_ontologies_stay_apart() {
+    let turtle = |doc: &str| {
+        let doc = format!("PREFIX : <{EX}> PREFIX owl: <{OWL}> {doc}");
+        let options = crate::rdf::ParseOptions::default();
+        crate::rdf::parse(&doc, crate::rdf::Format::Turtle, &options, "").unwrap()
+    };
+    // Two documents about somebody: two persons.
+    let a = turtle("[ a :Person ] . :Cat a owl:Class .");
+    let b = turtle("[ a :Person ] . :Dog a owl:Class .");
+    let out = integrate(&a, &b, &[], &IntegrateOptions::new()).unwrap();
+    assert_eq!((out.report.triples, blank_nodes(&out.snapshot)), (4, 2));
+    // The same label for a cat and a dog.
+    let a = snapshot(
+        &[
+            (":Cat", "owl:disjointWith", ":Dog"),
+            ("_:x", "rdf:type", ":Cat"),
+        ],
+        &[],
+    );
+    let b = snapshot(&[("_:x", "rdf:type", ":Dog")], &[]);
+    let out = integrate(&a, &b, &[], &IntegrateOptions::new()).unwrap();
+    assert_eq!(out.report.inconsistencies, 0);
+    assert!(holds(
+        &reason(&out.snapshot, Profile::OwlRl),
+        ("_:xx1", "rdf:type", ":Dog")
+    ));
+    // The same label for two anonymous superclasses: they conflict only through the alignment,
+    // and the conflict names the nodes of the integrated snapshot.
+    let a = snapshot(
+        &[
+            (":A", "rdfs:subClassOf", "_:x"),
+            ("_:x", "rdfs:subClassOf", ":P"),
+        ],
+        &[],
+    );
+    let b = snapshot(
+        &[
+            (":B", "rdfs:subClassOf", "_:x"),
+            ("_:x", "rdfs:subClassOf", ":Q"),
+            (":P", "owl:disjointWith", ":Q"),
+        ],
+        &[],
+    );
+    let same = [eq(":A", ":B", 1.0)];
+    let fix = repair(&a, &b, &same, &RepairOptions::new()).unwrap();
+    assert!(fix.preexisting.is_empty());
+    assert_eq!(fix.unsatisfiable, [id(":A"), id(":B")]);
+    let options = IntegrateOptions::new().with_repair(false);
+    let integrated = integrate(&a, &b, &same, &options).unwrap().snapshot;
+    let view = crate::rdf::RdfView::new(&integrated).unwrap();
+    let mut blank = BTreeSet::new();
+    for step in &fix.conflicts[0].explanation {
+        if step.kind == ExplanationKind::Asserted {
+            let [s, p, o] = &step.fact[..] else {
+                panic!("{step:?}")
+            };
+            assert!(view.contains(s, p, o, None), "{step:?}");
+            blank.extend([s, o].into_iter().filter(|n| n.starts_with("_:")).cloned());
+        }
+    }
+    assert_eq!(blank, BTreeSet::from(["_:x".into(), "_:xx1".into()]));
+    // Labels that look like those of new nodes stay apart as well.
+    let hash = format!("_:b{}", "0123456789abcdef".repeat(2));
+    let labels = ["", "x0", "x1", "x01", "x1_1", "_1", "_01", "x", "_"].map(|l| hash.clone() + l);
+    let labels = [
+        labels.to_vec(),
+        ["_:x", "_:xx1", "_:xx2"].map(String::from).into(),
+    ]
+    .concat();
+    let types: Vec<_> = labels.iter().map(|l| (&**l, "rdf:type", ":P")).collect();
+    let twice = super::integrate::union(&snapshot(&types, &[]), &snapshot(&types, &[]), "");
+    assert_eq!(blank_nodes(&twice.unwrap()), 2 * labels.len());
+}
+
+/// Statements that share few forms, so that documents of them have many isomorphic parts; every
+/// blank node label starts with `scope`.
+fn random_document(rng: &mut Rng, scope: &str, statements: usize) -> String {
+    let forms = [
+        "_:N a :Person .",
+        "_:N a :Person ; :knows _:Nb . _:Nb :knows _:N .",
+        "_:N a :Person {| :since 1 |} .",
+        ":Cat :eats ( :Fish _:N ) .",
+        ":Cat :says <<( _:N :is :Tame )>> .",
+        "_:N { :Cat :eats :Fish }",
+        "_:N { _:N :knows :Cat }",
+        ":Cat :eats :Fish .",
+        "_:N :knows <<( :Cat :says <<( _:Nb :is _:N )>> )>> .",
+    ];
+    let mut out = format!("PREFIX : <{EX}>\n");
+    for i in 0..statements {
+        let form = forms[rng.below(forms.len() as u64) as usize];
+        out += &form.replace("_:N", &format!("_:{scope}{i}"));
+        out.push('\n');
+    }
+    out
+}
+
+#[test]
+fn unions_are_rdf_merges() {
+    use crate::rdf::{Format, ParseOptions, load_into, parse_dataset, to_dataset};
+    let mut rng = Rng::new(436);
+    let options = ParseOptions::default();
+    let mut relabelled = 0;
+    for round in 0..100 {
+        let [core, x, y] = ["c", "a", "b"].map(|scope| {
+            let n = rng.below(12) as usize;
+            random_document(&mut rng, scope, n)
+        });
+        // In a lineage of their own, or on branches of a version with a common part.
+        let common = round % 2 == 0;
+        let core = if common { core } else { String::new() };
+        let mut root = Graph::new_multi(true);
+        load_into(&mut root, &core, Format::TriG, &options).unwrap();
+        let root = root.commit("core");
+        let version = |doc: &str| {
+            let mut g = if common {
+                root.branch()
+            } else {
+                Graph::new_multi(true)
+            };
+            load_into(&mut g, &format!("{core}{doc}"), Format::TriG, &options).unwrap();
+            g.commit("")
+        };
+        let (a, b) = (version(&x), version(&y));
+        let merged = super::integrate::union(&a, &b, "").unwrap();
+        // The documents have no label in common, so together they are their RDF merge.
+        let expected = parse_dataset(&format!("{core}{x}{y}"), Format::TriG, None).unwrap();
+        let actual = to_dataset(&merged).unwrap();
+        let same = actual.is_isomorphic(&expected, &Default::default());
+        assert!(same.unwrap(), "{core}\n{x}\n{y}\n{}", actual.to_nquads());
+        assert_eq!(actual.blank_node_count(), expected.blank_node_count());
+        // The labels are those of a parsed snapshot, and nothing of `a` changed.
+        let again = crate::rdf::from_dataset(&actual, None, "").unwrap();
+        assert_eq!(again.content_digest(), merged.content_digest());
+        let change = crate::diff(&a, &merged).unwrap();
+        assert!(change.removed_nodes.is_empty() && change.removed_edges.is_empty());
+        relabelled += crate::rdf::mapping::standardize_apart(&a, &b).len();
+    }
+    assert!(relabelled > 100, "{relabelled}");
 }
 
 #[test]

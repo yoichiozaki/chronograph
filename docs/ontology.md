@@ -593,10 +593,10 @@ anchored.
 
 `ontology.repair(a, b, alignment, *, method="auto", profile="owl-rl", exact_limit=40,
 max_nodes=1_000_000)` reads every correspondence as its OWL axiom and reasons over the two
-ontologies with the alignment's axioms (class-level rules of the profile). The classes the
-alignment makes unsatisfiable, but the ontologies alone leave satisfiable, are `unsatisfiable`;
-the classes the ontologies alone make unsatisfiable are `preexisting`, and no repair changes
-them.
+ontologies, merged as by [`integrate`](#integration), with the alignment's axioms (class-level
+rules of the profile). The classes the alignment makes unsatisfiable, but the ontologies alone
+leave satisfiable, are `unsatisfiable`; the classes the ontologies alone make unsatisfiable are
+`preexisting`, and no repair changes them.
 
 **Conflicts.** For every new unsatisfiable class, the asserted premises of its derivation
 include some correspondences. They are minimized by dropping one at a time while the class stays
@@ -641,7 +641,11 @@ confidence and `updates` the reasoner updates performed.
 exact_limit=40, max_nodes=1_000_000, vocabulary="owl", provenance="chronograph.ontology",
 message="integrate")` repairs the alignment (unless `repair=False`), then commits on a branch of
 `a` the triples of `b` and of the kept correspondences. IRIs, and so namespaces, stay as they
-are; a triple of both ontologies keeps the annotations of `a`. The result:
+are; a triple of both ontologies keeps the annotations of `a`. Blank nodes stay apart, as in an
+RDF merge: `[ a :Person ]` in both ontologies is two persons. A blank node of `b` with the label
+of one of `a` gets the next [copy number](rdf.md#the-mapping), so the labels of the result are
+stable as well. Only the blank nodes that two versions of one lineage have from their last common
+version are the same nodes. The result:
 
 - `snapshot`: the integrated ontology, a child of `a`, so `cg.diff(a, snapshot)` is what
   integration added. Each correspondence's triple has the edge attributes `confidence`,

@@ -587,11 +587,12 @@ def integrate(
     """Integrates ``b`` into ``a`` through ``alignment``: repairs the alignment first (unless
     ``repair=False``; the other repair options as for :func:`repair`), then adds the triples of
     ``b`` and of the kept correspondences to a branch of ``a`` (IRIs and namespaces stay as they
-    are) and commits it with ``message``. Each correspondence's triple carries the attributes
-    ``confidence``, ``matcher`` and ``provenance``, written as RDF 1.2 annotations by
-    :func:`chronograph.rdf.serialize`. ``vocabulary`` writes the correspondences as OWL axioms
-    or as SKOS mapping properties. The taxonomy and the report come from a reasoner (``profile``)
-    over the result.
+    are; blank nodes stay apart, as in an RDF merge, except those that two versions of one lineage
+    have from their last common version) and commits it with ``message``. Each correspondence's
+    triple carries the attributes ``confidence``, ``matcher`` and ``provenance``, written as RDF
+    1.2 annotations by :func:`chronograph.rdf.serialize`. ``vocabulary`` writes the
+    correspondences as OWL axioms or as SKOS mapping properties. The taxonomy and the report come
+    from a reasoner (``profile``) over the result.
 
     :class:`~chronograph.InvalidValueError` for the alignments that :func:`repair` rejects, and
     for a class and a property correspondence of the same two IRIs that would be one SKOS triple
