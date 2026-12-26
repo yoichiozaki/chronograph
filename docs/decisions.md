@@ -698,7 +698,7 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     up to 15% slower until the evaluator's hot path was kept small), and the fixed cost per query
     grew by about 0.5 µs.
     Costs: a statement that reads the graph builds the workspace's dense adjacency (one pass),
-    and without indexes `MERGE` scans the graph for every row. Extensions beyond openCypher, all
+    and without indexes `MERGE` scans the graph for every row (decision 98 added them). Extensions beyond openCypher, all
     documented: `WHERE` after a `WITH` that neither aggregates nor uses `DISTINCT` may read the
     variables before the projection, like `ORDER BY`; the grouping rules of `RETURN` apply to
     `WITH`.
