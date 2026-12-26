@@ -276,7 +276,7 @@ fn eval(v: u32, ancestor: &mut [u32], label: &mut [u32], semi: &[u32], path: &mu
 /// between them that `allow` accepts. Returns the nodes reached in depth-first preorder and, for
 /// each preorder position, the position of its immediate dominator (the root maps to itself);
 /// `numbers` keeps the preorder numbers. `scanned` counts the adjacency entries examined; the
-/// run gives up (`None`) once they exceed `limit`. `O(m log n)` for the part explored.
+/// run gives up (`None`) rather than examine more than `limit`. `O(m log n)` for the part explored.
 fn lengauer_tarjan(
     flow: Flow<'_>,
     root: Handle,
@@ -292,6 +292,9 @@ fn lengauer_tarjan(
     let mut frames: Vec<(Handle, u32, usize)> = vec![(root, 1, 0)];
     while let Some(&mut (v, nv, ref mut pos)) = frames.last_mut() {
         if let Some(a) = flow.out(v).get(*pos) {
+            if *scanned >= limit {
+                return None;
+            }
             *pos += 1;
             *scanned += 1;
             let w = a.node;
@@ -305,9 +308,6 @@ fn lengauer_tarjan(
             continue;
         }
         frames.pop();
-        if *scanned > limit {
-            return None;
-        }
     }
     let n = vertex.len() - 1;
     let mut semi: Vec<u32> = (0..=n as u32).collect();
@@ -321,10 +321,10 @@ fn lengauer_tarjan(
     for w in (2..=n).rev() {
         let h = vertex[w];
         let inc = flow.inc(h);
-        *scanned += inc.len() as u64;
-        if *scanned > limit {
+        if inc.len() as u64 > limit - *scanned {
             return None;
         }
+        *scanned += inc.len() as u64;
         for a in inc {
             let v = numbers.get(a.node);
             if v == 0 || v == UNSEEN || !allow(a.node, h) {
@@ -540,19 +540,20 @@ struct Update<'a> {
 }
 
 impl Update<'_> {
+    /// Reserves `units` of work. What does not fit in the budget is not done, so not charged.
     fn charge(&mut self, units: u64) -> std::result::Result<(), OverBudget> {
-        self.work += units;
-        if self.work > self.budget {
-            Err(OverBudget)
-        } else {
-            Ok(())
+        if units > self.budget - self.work {
+            return Err(OverBudget);
         }
+        self.work += units;
+        Ok(())
     }
 
-    /// Adjacency entries examined (counted and charged).
+    /// Charges adjacency entries and counts them as examined.
     fn scan(&mut self, entries: usize) -> std::result::Result<(), OverBudget> {
+        self.charge(entries as u64)?;
         self.stats.scanned_edges += entries as u64;
-        self.charge(entries as u64)
+        Ok(())
     }
 
     #[inline]
@@ -687,7 +688,7 @@ impl Update<'_> {
             |u, v| pending.visible(pending.hides_from(u), u, v),
             &mut numbers,
             &mut scanned,
-            self.budget.saturating_sub(self.work),
+            self.budget - self.work,
         );
         self.scan(scanned as usize)?;
         let (order, dom) = run.ok_or(OverBudget)?;
@@ -884,7 +885,7 @@ impl Update<'_> {
             |u, v| pending.visible(pending.hides_from(u), u, v),
             &mut numbers,
             &mut scanned,
-            self.budget.saturating_sub(self.work),
+            self.budget - self.work,
         );
         self.scan(scanned as usize)?;
         let (order, dom) = run.ok_or(OverBudget)?;

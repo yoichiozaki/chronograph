@@ -753,7 +753,8 @@ rebuild.
 `stats` returns a new dict on every access (mutating it does not affect the index). Counters
 describe only the operation that produced that index version and are exact (asserted on small
 graphs in the test suite); when an update falls back to a rebuild, they count the work of the
-abandoned incremental attempt as well as the rebuild's.
+abandoned incremental attempt as well as the rebuild's. Entries that an attempt left unread because
+they did not fit in its work budget are not counted.
 
 | Key | Meaning |
 |---|---|

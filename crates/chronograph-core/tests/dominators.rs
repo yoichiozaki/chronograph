@@ -707,10 +707,40 @@ fn updates_over_the_work_budget_rebuild_with_a_reason() {
         s.reason.as_deref().unwrap().contains("work budget of 4096"),
         "{s:?}"
     );
-    // The search scanned 2,999 entries, Lengauer–Tarjan stopped after scanning the chain once
-    // more; the rebuild then scanned all 3,100 reachable nodes' arcs both ways.
-    assert_eq!(s.scanned_edges, 2_999 + 2_999 + 2 * 3_099);
+    // The search scanned 2,999 entries, Lengauer–Tarjan stopped when the rest of the budget was
+    // used up; the rebuild then scanned all 3,100 reachable nodes' arcs both ways.
+    assert_eq!(s.scanned_edges, 4_096 + 2 * 3_099);
     assert_eq!(woken.reachable_count(), 3_100);
+}
+
+#[test]
+fn lists_over_the_work_budget_are_not_counted() {
+    // An arc that moves a hub needs the list of the hub, 5,000 entries against a budget of 4,096:
+    // it stays unread. In the second graph the search for new nodes reads the 3,000 arcs out of a
+    // hub, and Lengauer–Tarjan the first 1,096 of them again.
+    let leaves: Vec<String> = (0..5_000).map(|i| format!("l{i:04}")).collect();
+    for (count, linked, attempt) in [(5_000, true, 0), (3_000, false, 4_096)] {
+        let leaves = &leaves[..count];
+        let mut g = Graph::directed();
+        g.add_nodes(["r", "a", "hub"]).unwrap();
+        g.add_nodes(leaves).unwrap();
+        g.add_edge("r", "a", 1).unwrap();
+        g.add_edges(leaves.iter().map(|l| ("hub", l.as_str(), 1)))
+            .unwrap();
+        if linked {
+            g.add_edge("a", "hub", 1).unwrap();
+        }
+        let index = Dominators::build(&g.commit("hub"), "r").unwrap();
+        g.add_edge("r", "hub", 1).unwrap();
+        let next = index.at(&g.commit("arc")).unwrap();
+        let reason = next.stats().reason.as_deref().unwrap();
+        assert!(reason.contains("work budget of 4096"), "{reason}");
+        let fresh = Dominators::build(next.snapshot(), "r").unwrap();
+        assert_eq!(
+            next.stats().scanned_edges - fresh.stats().scanned_edges,
+            attempt
+        );
+    }
 }
 
 #[test]

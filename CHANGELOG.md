@@ -282,6 +282,10 @@ Versioned knowledge graphs, live queries and exact optimization
   later operation failed kept every ID of the earlier ones, and a rejected `amend` those of its
   correction, which cost memory and handles for the life of the lineage and changed the work of
   later index updates ([semantics](docs/semantics.md#memory-retention); #294, #370).
+- `scanned_edges` of `MaxFlow` counts the entries examined, no more. An adjacency list that did not
+  fit in the work budget was counted without being read, and a rerouting search counted a whole
+  list also when it stopped at the first entry, which could spend the budget early. The first
+  applied to `Dominators` too, whose updates could also examine more than their budget (#280).
 - `remove_nodes`, `remove_edges` and `set_weights` rewrite every adjacency list and attribute bucket
   once per batch, like the other batches. Removing `n` neighbors of a hub copied the attributes of
   its remaining edges `n` times (#277).

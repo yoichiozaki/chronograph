@@ -696,7 +696,7 @@ reachable nodes rebuild with a reason; a node hit under the root does so at once
 enumerating its subtree. The decremental algorithm of the paper recomputes the same subtree with
 SNCA.
 
-Every update stops with a reason once its work — adjacency entries examined plus entries written —
+Every update stops with a reason before its work — adjacency entries examined plus entries written —
 exceeds `max(4096, ⌊(bound + 2m) / 4⌋)`, checked inside the searches and inside the local
 Lengauer–Tarjan runs; an incremental step costs about three times a step of a fresh build. The
 unit tests in `src/dominators.rs` compare the search's affected nodes with Lemma 2.5 evaluated by

@@ -284,13 +284,15 @@ impl<'a> Solver<'a> {
         }
     }
 
-    fn charge(&mut self, cost: usize) -> std::result::Result<(), OverBudget> {
-        self.stats.scanned_edges += cost as u64;
-        if self.stats.scanned_edges > self.budget {
-            Err(OverBudget)
-        } else {
-            Ok(())
+    /// Counts `entries` adjacency entries that the caller examines next. If they do not fit in the
+    /// budget, they are not counted and must not be examined.
+    fn charge(&mut self, entries: usize) -> std::result::Result<(), OverBudget> {
+        let total = self.stats.scanned_edges.saturating_add(entries as u64);
+        if total > self.budget {
+            return Err(OverBudget);
         }
+        self.stats.scanned_edges = total;
+        Ok(())
     }
 
     /// `(neighbor, capacity)` of the arcs leaving `x` (forward) or entering `x` (backward),
@@ -450,11 +452,11 @@ impl<'a> Solver<'a> {
         let mut queue = VecDeque::from([start]);
         let mut found = None;
         'search: while let Some(x) = queue.pop_front() {
-            // Charge every expansion, cached lists included: repairs run one search per
-            // rerouted path and must stay within the update's budget.
             let arcs = self.arcs(x, forward)?;
-            self.charge(arcs.len())?;
             for &(y, cap) in arcs.iter() {
+                // Every entry tested counts, those of cached lists included: repairs run one
+                // search per rerouted path and must stay within the update's budget.
+                self.charge(1)?;
                 // Forward: arc x → y with capacity cap. Backward: arc y → x with capacity cap.
                 let r = if forward {
                     self.residual(x, y, cap)

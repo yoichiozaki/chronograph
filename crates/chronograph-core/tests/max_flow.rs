@@ -367,13 +367,63 @@ fn a_zero_flow_bounds_the_search_for_new_paths() {
     let s = moved.stats();
     assert_eq!(moved.mode(), UpdateMode::Rebuild, "{s:?}");
     assert!(s.reason.as_deref().unwrap().contains("budget"), "{s:?}");
-    assert!(
-        s.scanned_edges > fresh.stats().scanned_edges + 4_096
-            && s.scanned_edges <= fresh.stats().scanned_edges + 4_096 + 4,
-        "{s:?}"
-    );
+    // The search examined 1,024 nodes; the next list no longer fitted and was not read.
+    assert_eq!(s.scanned_edges, fresh.stats().scanned_edges + 4_096);
     assert_eq!((moved.value(), side(&moved)), (0, side(&fresh)));
     assert_eq!(side(&fresh).len(), 3_001);
+}
+
+#[test]
+fn a_list_beyond_the_budget_is_not_read_and_not_counted() {
+    // The first node that the search meets is a hub with more neighbors than the budget allows.
+    let leaves: Vec<String> = (0..5_000).map(|i| format!("l{i:04}")).collect();
+    let mut g = Graph::directed();
+    g.add_nodes(["s", "h", "t"]).unwrap();
+    g.add_nodes(&leaves).unwrap();
+    g.add_edges(leaves.iter().map(|l| ("h", l.as_str(), 1)))
+        .unwrap();
+    let index = MaxFlow::build(&g.commit("hub apart"), "s", "t").unwrap();
+    g.add_edge("s", "h", 1).unwrap();
+    let target = g.commit("hub reached");
+    let moved = index.at(&target).unwrap();
+    let fresh = max_flow(&target, "s", "t").unwrap();
+    assert_eq!(moved.mode(), UpdateMode::Rebuild);
+    assert!(moved.stats().reason.as_deref().unwrap().contains("budget"));
+    assert_eq!(moved.stats().scanned_edges, fresh.stats().scanned_edges);
+}
+
+#[test]
+fn a_rerouting_search_counts_the_entries_it_tests() {
+    // Two units reach the hub h on the way to the sink 0 when b1 and b2 are bypassed: s -> p,
+    // p -> xi -> bi -> 0 before, p -> xi -> h -> 0 after. The first search reads the list of h,
+    // whose first entry is the sink; the second finds it in the list read before.
+    let scanned = |n: usize| {
+        let leaves: Vec<String> = (0..n).map(|i| format!("l{i:04}")).collect();
+        let mut g = Graph::directed();
+        g.add_nodes(["0", "s", "p", "x1", "x2", "b1", "b2", "h"])
+            .unwrap();
+        g.add_nodes(&leaves).unwrap();
+        g.add_edges([("s", "p", 2), ("h", "0", 9)]).unwrap();
+        for (x, b) in [("x1", "b1"), ("x2", "b2")] {
+            g.add_edges([("p", x, 1), (x, b, 1), (b, "0", 1), (x, "h", 1)])
+                .unwrap();
+        }
+        g.add_edges(leaves.iter().map(|l| ("h", l.as_str(), 1)))
+            .unwrap();
+        let policy = UpdatePolicy::Dynamic;
+        let index = MaxFlow::build_with(&g.commit("direct"), "s", "0", policy).unwrap();
+        g.remove_edges([("x1", "b1"), ("x2", "b2")]).unwrap();
+        let moved = index.at(&g.commit("through the hub")).unwrap();
+        let s = moved.stats().clone();
+        assert_eq!((moved.value(), s.mode), (2, UpdateMode::Incremental));
+        assert_eq!((s.repaired_pairs, s.augmenting_paths), (2, 4));
+        s.scanned_edges
+    };
+    // h: n + 3 entries read once and one tested by each search. x1 and x2: two read and two
+    // tested each; b1 and b2, whose deficits the sink fills: one and one each; s: one and one.
+    for n in [1_000, 2_000] {
+        assert_eq!(scanned(n), (n as u64 + 3) + 2 + 8 + 4 + 2);
+    }
 }
 
 #[test]
