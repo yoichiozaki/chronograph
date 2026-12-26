@@ -83,11 +83,11 @@ the same work (`mode`, `stats`) and returns the same versions as if the rejected
 sent, whether it failed at an unknown field, at the last of many edits or in the middle of
 `advance`.
 
-**Handles.** Snapshots and incremental indexes live in the module and are addressed by integer
-handles (numbers, or `$int` tags like any integer). Handles are never reused, so a released or
-unknown handle is a `HandleError`. Release handles you no longer need with `release`, which checks
-its whole request first: every entry must be a live handle of the listed kind (`snapshots` or
-`indexes`), listed once, or nothing is released; `handles` reports how many are alive.
+**Handles.** Snapshots, incremental indexes and linear programs live in the module and are addressed
+by integer handles (numbers, or `$int` tags like any integer). Handles are never reused, so a released
+or unknown handle is a `HandleError`. Release handles you no longer need with `release`, which checks
+its whole request first: every entry must be a live handle of the listed kind (`snapshots`,
+`indexes` or `programs`), listed once, or nothing is released; `handles` reports how many are alive.
 
 **Values.** Requests and responses are standard JSON with three tagged forms, each an object with
 exactly one key, that keep values exact where JSON or JavaScript cannot:
@@ -129,7 +129,9 @@ as numbers or `$float` tags (their exact binary value, as in Python: `0.1` is
 `linear_program` constraint is `[coefficients, relation, rhs]` with a dense coefficient array or
 a sparse object `{"index": value}` and a relation `"<="`, `"=="` or `">="`; `bounds` is one
 `[lower, upper]` pair for every variable or one pair per variable (`null` for no bound; default
-`[0, null]`). A `multicommodity_flow` result is `{objective, status, value, routed, flows,
+`[0, null]`). The `basis` of a result, `{variables, constraints}` with
+[one letter](linear-programming.md#scenarios) for each, is where a later request with that `basis`
+starts, for a program that has changed. A `multicommodity_flow` result is `{objective, status, value, routed, flows,
 lengths, potentials, bound, stats}`, with `flows` one `[u, v, flow]` list per commodity and
 `lengths` the certificate's `[u, v, length]` entries.
 
@@ -182,7 +184,10 @@ digest, as the content is the same.
 | `query` | `snapshot`, `query`, `params` ({}), `typed` (false) | `{columns, rows}` ([query language](query.md)) |
 | `execute` | `parent`, `query`, `params` ({}), `edits` ([]), `message` (""), `timestamp`, `typed` (false) | child snapshot of `parent` with the `edits` and then the statement applied ([changing a workspace](query.md#changing-a-workspace)): the summary plus `columns`, `rows` and `counters` (`{nodes_created, nodes_deleted, edges_created, edges_deleted, properties_set, labels_added, labels_removed}`); nothing is registered when it fails |
 | `run` | `snapshot`, `algorithm`, `args` ({}) | the algorithm's result; operators return a snapshot |
-| `linear_program` | `objective`, `constraints` ([]), `bounds`, `maximize` (false), `float_guidance` (true) | an exact linear program's `{status, objective, x, duals, reduced_costs, ray, stats}` (below) |
+| `linear_program` | `objective`, `constraints` ([]), `bounds`, `maximize` (false), `float_guidance` (true), `basis` | an exact linear program's `{status, objective, x, duals, reduced_costs, ray, basis, stats}` ([above](#protocol)) |
+| `lp_create` | `objective`, `constraints` ([]), `bounds`, `maximize` (false) | `{program, variables, constraints}`: a program under the handle `program`, to change and solve again ([scenarios](linear-programming.md#scenarios)), and its size |
+| `lp_update` | `program`; by position `costs` (`{index: cost}`), `bounds` (`{index: [lower, upper]}`), `rhs` (`{index: value}`); `add_variables` (`[[cost, lower, upper], ...]`), `add_constraints` | the same, after all of the changes, or none if one is refused |
+| `lp_solve` | `program`, `basis`, `float_guidance` (true) | as `linear_program` |
 | `generate` | `generator`, `args` ({}) | snapshot of a generated graph |
 | `to_bytes` | `snapshot` | `{data}`: the [snapshot format](format.md), base64 |
 | `from_bytes` | `data` | snapshot read from base64 bytes |
@@ -211,8 +216,8 @@ digest, as the content is the same.
 | `ontology_repair` | `a`, `b`, `alignment`, `method` ("auto"), `profile`, `exact_limit` (40), `max_nodes` | `{alignment, kept, removed, conflicts, method, optimal, loss, ...}` |
 | `ontology_integrate` | `a`, `b`, `alignment`, `repair` (true), `method`, `profile`, `vocabulary` ("owl" or "skos"), `provenance`, `message` ("integrate") | the integrated snapshot's summary with `taxonomy`, `correspondences`, `repair` and `report` |
 | `ontology_generate` | `seed` (0), `classes`, `properties`, `synonyms`, `label_noise`, `structure_noise`, `drop`, `extra`, `disjointness` | `{a, b, reference}`: two Turtle documents and the reference alignment |
-| `release` | `snapshots` ([]), `indexes` ([]) | `{released}` |
-| `handles` | | `{snapshots, indexes}` |
+| `release` | `snapshots` ([]), `indexes` ([]), `programs` ([]) | `{released}` |
+| `handles` | | `{snapshots, indexes}`, and `programs` if there are any |
 
 Version IDs are strings (`"3:7"`), valid within the module instance.
 

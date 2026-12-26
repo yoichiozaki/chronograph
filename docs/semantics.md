@@ -1094,7 +1094,10 @@ exact rational arithmetic and return rationals (Python `Fraction`s, `"p/q"` stri
 WebAssembly). Each answer (optimal, infeasible or unbounded) comes with a certificate that has
 been checked in exact arithmetic before it is returned; a floating-point simplex only proposes
 the basis that the exact computation starts from, so it can change which of several optimal
-solutions is returned, never the status or the optimal value. Edge weights are read exactly as
+solutions is returned, never the status or the optimal value. The same holds for the basis that
+`LinearProgram.solve` and `linear_program` may be given to start from
+([scenarios](linear-programming.md#scenarios)): it is a hint, whatever program it is from, and the
+certificate is checked against the program at hand. Edge weights are read exactly as
 capacities, and results are deterministic. Like the rest of the library, both compute on one
 snapshot; there is no incremental index for them.
 

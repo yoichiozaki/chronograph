@@ -21,8 +21,8 @@ use crate::attrs::Value;
 use crate::bigint::BigInt;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
-use crate::lp::simplex::{Form, Hint, Phase, Simplex, State, guide};
-use crate::lp::{LpStatus, Outcome, exact_outcome};
+use crate::lp::simplex::{Form, Phase, Simplex, guide};
+use crate::lp::{BasisState, LpBasis, LpStatus, Outcome, exact_outcome};
 use crate::rational::Rational;
 
 /// One commodity of a [`multicommodity_flow`]: flow from `source` to `sink`.
@@ -511,7 +511,7 @@ struct Master<'p, 'a> {
     specials: usize,
     paths: Vec<PathColumn>,
     seen: HashSet<(usize, Vec<u32>)>,
-    hint: Hint,
+    basis: LpBasis,
     stats: MulticommodityStats,
 }
 
@@ -531,11 +531,10 @@ impl<'p, 'a> Master<'p, 'a> {
             FlowObjective::MaxConcurrent => 1,
             FlowObjective::MinCost(_) => k,
         };
-        let mut hint = Hint {
-            cols: Vec::new(),
-            rows: vec![State::Basic; rows],
+        let basis = LpBasis {
+            variables: vec![BasisState::Lower; specials],
+            constraints: vec![BasisState::Basic; rows],
         };
-        hint.cols.resize(specials, State::Lower);
         Master {
             p,
             crow,
@@ -545,7 +544,7 @@ impl<'p, 'a> Master<'p, 'a> {
             specials,
             paths: Vec::new(),
             seen: HashSet::new(),
-            hint,
+            basis,
             stats: MulticommodityStats::default(),
         }
     }
@@ -570,11 +569,11 @@ impl<'p, 'a> Master<'p, 'a> {
             if self.erow[e].is_none() {
                 self.erow[e] = Some(self.rows());
                 self.edge_of_row.push(e as u32);
-                self.hint.rows.push(State::Basic);
+                self.basis.constraints.push(BasisState::Basic);
             }
         }
         self.paths.push(PathColumn { commodity, arcs });
-        self.hint.cols.push(State::Lower);
+        self.basis.variables.push(BasisState::Lower);
         self.stats.columns += 1;
         true
     }
@@ -861,10 +860,10 @@ fn column_generation(
         let form = master.form(phase);
         if float_rounds < FLOAT_ROUND_LIMIT {
             float_rounds += 1;
-            let found = guide(&form, Some(&master.hint));
+            let found = guide(&form, Some(&master.basis));
             master.stats.float_pivots += found.work.pivots;
             if let Some(basis) = found.basis {
-                master.hint = basis;
+                master.basis = basis;
             }
             // Without floating-point duals the round goes on in exact arithmetic.
             if let Some(y) = found.duals {
@@ -881,10 +880,10 @@ fn column_generation(
             }
         }
         master.stats.exact_rounds += 1;
-        let mut ex = Simplex::<Rational>::new(&form, Some(&master.hint));
+        let mut ex = Simplex::<Rational>::new(&form, Some(&master.basis));
         let outcome = exact_outcome(&mut ex);
         master.stats.exact_pivots += ex.work.pivots;
-        master.hint = ex.hint();
+        master.basis = ex.basis();
         let Outcome::Optimal { x, y, .. } = outcome else {
             return Err(Error::InvalidArgument(
                 "internal error: a restricted master problem was not optimal".into(),

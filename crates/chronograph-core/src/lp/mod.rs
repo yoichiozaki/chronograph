@@ -43,10 +43,11 @@ pub(crate) mod simplex;
 
 use std::cmp::Ordering;
 use std::fmt;
+use std::sync::Arc;
 
 use crate::error::{Error, Result};
 use crate::rational::Rational;
-use simplex::{End, Form, Hint, Phase, Simplex, State, guide};
+use simplex::{End, Form, Phase, Simplex, guide};
 
 /// Whether to minimize or maximize the objective.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -81,13 +82,17 @@ impl Relation {
 
 #[derive(Clone, Debug)]
 struct Constraint {
-    coefficients: Vec<(usize, Rational)>,
+    /// By variable, none of them zero. They never change, so the scenarios made from one program
+    /// share them.
+    coefficients: Arc<[(usize, Rational)]>,
     relation: Relation,
     rhs: Rational,
 }
 
 /// A linear program over rational numbers: an objective to minimize or maximize, variables
-/// with optional lower and upper bounds, and linear constraints.
+/// with optional lower and upper bounds, and linear constraints. Costs, bounds and right-hand sides
+/// can be changed, and [`LinearProgram::solve_from`] solves the changed program from the basis of an
+/// earlier solution. A clone shares the coefficients of the constraints with the original.
 #[derive(Clone, Debug)]
 pub struct LinearProgram {
     goal: Goal,
@@ -95,6 +100,104 @@ pub struct LinearProgram {
     lower: Vec<Option<Rational>>,
     upper: Vec<Option<Rational>>,
     rows: Vec<Constraint>,
+}
+
+/// Where a variable or a constraint stands in an [`LpBasis`]. A constraint stands for its
+/// left-hand side `a · x`, whose bounds come from the relation: the right-hand side is the upper
+/// bound of `<=`, the lower bound of `>=` and both bounds of `==`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BasisState {
+    /// In the basis: its value follows from the others.
+    Basic,
+    /// Outside the basis, at its lower bound.
+    Lower,
+    /// Outside the basis, at its upper bound.
+    Upper,
+    /// Outside the basis, at zero: a variable without bounds.
+    Free,
+}
+
+impl BasisState {
+    /// Its letter in the text form of a basis: `'B'`, `'L'`, `'U'` or `'F'`.
+    pub fn code(self) -> char {
+        match self {
+            BasisState::Basic => 'B',
+            BasisState::Lower => 'L',
+            BasisState::Upper => 'U',
+            BasisState::Free => 'F',
+        }
+    }
+
+    /// The state with the letter `code`.
+    pub fn from_code(code: char) -> Option<Self> {
+        [Self::Basic, Self::Lower, Self::Upper, Self::Free]
+            .into_iter()
+            .find(|s| s.code() == code)
+    }
+}
+
+/// A basis of a [`LinearProgram`]: which variables and constraints are basic, and at which bound
+/// the others are held. A solve ends at one ([`LpSolution::basis`]), and
+/// [`LinearProgram::solve_from`] starts from one, which saves most of the work when the program has
+/// changed a little since.
+///
+/// A basis holds no numbers, so it fits a program whose costs, bounds and right-hand sides are
+/// others. It is a hint and nothing more: whatever it says, the answer comes with a certificate that
+/// was checked against the program at hand.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct LpBasis {
+    pub(crate) variables: Vec<BasisState>,
+    pub(crate) constraints: Vec<BasisState>,
+}
+
+impl LpBasis {
+    /// The basis with these states of the variables and the constraints, in the order in which the
+    /// program lists them.
+    pub fn new(variables: Vec<BasisState>, constraints: Vec<BasisState>) -> Self {
+        LpBasis {
+            variables,
+            constraints,
+        }
+    }
+
+    /// The basis from its text form, one letter per variable and per constraint
+    /// ([`BasisState::code`]); [`Error::InvalidArgument`] for any other letter.
+    pub fn from_codes(variables: &str, constraints: &str) -> Result<Self> {
+        let read = |what: &str, codes: &str| -> Result<Vec<BasisState>> {
+            codes
+                .chars()
+                .enumerate()
+                .map(|(i, c)| {
+                    BasisState::from_code(c).ok_or_else(|| {
+                        Error::InvalidArgument(format!(
+                            "basis: the state of {what} {i} must be B, L, U or F, not {c:?}"
+                        ))
+                    })
+                })
+                .collect()
+        };
+        Ok(LpBasis {
+            variables: read("variable", variables)?,
+            constraints: read("constraint", constraints)?,
+        })
+    }
+
+    /// The state of every variable.
+    pub fn variables(&self) -> &[BasisState] {
+        &self.variables
+    }
+
+    /// The state of every constraint.
+    pub fn constraints(&self) -> &[BasisState] {
+        &self.constraints
+    }
+
+    /// The text form for [`LpBasis::from_codes`]: the letters of the variables and those of the
+    /// constraints.
+    pub fn codes(&self) -> (String, String) {
+        let write = |states: &[BasisState]| states.iter().map(|s| s.code()).collect();
+        (write(&self.variables), write(&self.constraints))
+    }
 }
 
 /// Options of [`LinearProgram::solve_with`].
@@ -118,9 +221,9 @@ impl LpOptions {
     }
 
     /// Whether a floating-point simplex looks for the basis first (default `true`). Without it
-    /// the exact simplex starts from the basis of the constraints' slack variables. The status and
-    /// the optimal value are the same either way; where several solutions are optimal, `x` and the
-    /// duals can be those of another one.
+    /// the exact simplex starts from the given basis, or from that of the constraints' slack
+    /// variables. The status and the optimal value are the same either way; where several solutions
+    /// are optimal, `x` and the duals can be those of another one.
     pub fn with_float_guidance(mut self, on: bool) -> Self {
         self.float_guidance = on;
         self
@@ -186,6 +289,7 @@ pub struct LpSolution {
     duals: Vec<Rational>,
     reduced_costs: Vec<Rational>,
     ray: Vec<Rational>,
+    basis: LpBasis,
     stats: LpStats,
 }
 
@@ -219,15 +323,7 @@ impl LinearProgram {
         lower: Option<Rational>,
         upper: Option<Rational>,
     ) -> Result<usize> {
-        match (&lower, &upper) {
-            (Some(l), Some(u)) if l > u => {
-                return Err(Error::InvalidArgument(format!(
-                    "variable {}: lower bound {l} exceeds upper bound {u}",
-                    self.costs.len()
-                )));
-            }
-            _ => {}
-        }
+        check_bounds(self.costs.len(), &lower, &upper)?;
         self.costs.push(cost);
         self.lower.push(lower);
         self.upper.push(upper);
@@ -262,11 +358,57 @@ impl LinearProgram {
         }
         coefficients.retain(|(_, a)| !a.is_zero());
         self.rows.push(Constraint {
-            coefficients,
+            coefficients: coefficients.into(),
             relation,
             rhs,
         });
         Ok(row)
+    }
+
+    /// Changes the objective coefficient of variable `j`. [`Error::InvalidArgument`] for an unknown
+    /// variable, as for the methods below, which change nothing either when they fail.
+    pub fn set_cost(&mut self, j: usize, cost: Rational) -> Result<()> {
+        self.check_variable(j)?;
+        self.costs[j] = cost;
+        Ok(())
+    }
+
+    /// Changes the bounds of variable `j` (`None` for no bound); [`Error::InvalidArgument`] also if
+    /// `lower > upper`.
+    pub fn set_bounds(
+        &mut self,
+        j: usize,
+        lower: Option<Rational>,
+        upper: Option<Rational>,
+    ) -> Result<()> {
+        self.check_variable(j)?;
+        check_bounds(j, &lower, &upper)?;
+        self.lower[j] = lower;
+        self.upper[j] = upper;
+        Ok(())
+    }
+
+    /// Changes the right-hand side of constraint `i`; [`Error::InvalidArgument`] for an unknown
+    /// constraint.
+    pub fn set_rhs(&mut self, i: usize, rhs: Rational) -> Result<()> {
+        let there = self.rows.len();
+        let Some(row) = self.rows.get_mut(i) else {
+            return Err(Error::InvalidArgument(format!(
+                "unknown constraint {i} (there are {there})"
+            )));
+        };
+        row.rhs = rhs;
+        Ok(())
+    }
+
+    fn check_variable(&self, j: usize) -> Result<()> {
+        if j < self.costs.len() {
+            return Ok(());
+        }
+        Err(Error::InvalidArgument(format!(
+            "unknown variable {j} (there are {})",
+            self.costs.len()
+        )))
     }
 
     /// Whether the objective is minimized or maximized.
@@ -308,9 +450,65 @@ impl LinearProgram {
 
     /// Solves exactly and returns the checked answer.
     pub fn solve_with(&self, options: LpOptions) -> Result<LpSolution> {
+        self.solve_starting(None, options)
+    }
+
+    /// Solves exactly, starting from `basis`: the one that a solve of this program ended with, before
+    /// some of its costs, bounds and right-hand sides changed. The nearer that basis is to an optimal
+    /// one, the fewer pivots it takes.
+    ///
+    /// The status and the optimal value are those of [`LinearProgram::solve`], and the certificate is
+    /// checked in the same way. Where several solutions are optimal, `x` and the duals can be those of
+    /// another one; they depend on the program, the basis and the options, and on nothing else.
+    ///
+    /// The basis may come from the program before variables and constraints were added to it: the new
+    /// variables start at a bound, the new constraints as basic. One with more variables or constraints
+    /// than the program belongs to another one: [`Error::InvalidArgument`]. Of a basis with as many or
+    /// fewer that does not fit either, for example because it is singular for these coefficients or
+    /// holds a variable at a bound that it does not have, what does not fit is repaired.
+    ///
+    /// ```
+    /// use chronograph_core::Rational;
+    /// use chronograph_core::lp::{LinearProgram, LpOptions, Relation};
+    ///
+    /// // maximize 3x + 2y subject to x + y <= 4, x + 3y <= 9, 0 <= x <= 3, y >= 0
+    /// let r = |v: i64| Rational::from(v);
+    /// let mut lp = LinearProgram::maximize();
+    /// let x = lp.add_variable(r(3), Some(r(0)), Some(r(3)))?;
+    /// let y = lp.add_variable(r(2), Some(r(0)), None)?;
+    /// let capacity = lp.add_constraint([(x, r(1)), (y, r(1))], Relation::LessEqual, r(4))?;
+    /// lp.add_constraint([(x, r(1)), (y, r(3))], Relation::LessEqual, r(9))?;
+    /// let today = lp.solve()?;
+    /// assert_eq!(today.objective(), Some(&r(11)));
+    ///
+    /// lp.set_rhs(capacity, r(5))?; // what if there were one unit more?
+    /// let then = lp.solve_from(today.basis(), LpOptions::new())?;
+    /// assert_eq!(then.objective(), Some(&r(13)));
+    /// assert_eq!(then.stats().float_pivots + then.stats().exact_pivots, 0); // the same basis is optimal
+    /// # Ok::<(), chronograph_core::Error>(())
+    /// ```
+    pub fn solve_from(&self, basis: &LpBasis, options: LpOptions) -> Result<LpSolution> {
+        let (n, m) = (self.costs.len(), self.rows.len());
+        for (what, given, there) in [
+            ("variables", basis.variables.len(), n),
+            ("constraints", basis.constraints.len(), m),
+        ] {
+            if given > there {
+                return Err(Error::InvalidArgument(format!(
+                    "the basis has {given} {what}, the program only {there}: it belongs to another program"
+                )));
+            }
+        }
+        let mut start = basis.clone();
+        start.variables.resize(n, BasisState::Lower);
+        start.constraints.resize(m, BasisState::Basic);
+        self.solve_starting(Some(&start), options)
+    }
+
+    fn solve_starting(&self, start: Option<&LpBasis>, options: LpOptions) -> Result<LpSolution> {
         let form = self.form();
-        let (outcome, _, stats) = solve_form(&form, None, options.float_guidance);
-        let solution = self.translate(outcome, stats);
+        let (outcome, basis, stats) = solve_form(&form, start, options.float_guidance);
+        let solution = self.translate(outcome, basis, stats);
         solution.verify(self)?;
         Ok(solution)
     }
@@ -320,7 +518,7 @@ impl LinearProgram {
         let (n, m) = (self.costs.len(), self.rows.len());
         let mut columns: Vec<Vec<(u32, Rational)>> = vec![Vec::new(); n];
         for (i, row) in self.rows.iter().enumerate() {
-            for (j, a) in &row.coefficients {
+            for (j, a) in row.coefficients.iter() {
                 columns[*j].push((i as u32, a.clone()));
             }
         }
@@ -362,7 +560,7 @@ impl LinearProgram {
         }
     }
 
-    fn translate(&self, outcome: Outcome, stats: LpStats) -> LpSolution {
+    fn translate(&self, outcome: Outcome, basis: LpBasis, stats: LpStats) -> LpSolution {
         let n = self.costs.len();
         let flip = |v: Vec<Rational>| -> Vec<Rational> {
             match self.goal {
@@ -385,6 +583,7 @@ impl LinearProgram {
                     duals: flip(y),
                     reduced_costs: flip(d[..n].to_vec()),
                     ray: Vec::new(),
+                    basis,
                     stats,
                 }
             }
@@ -395,6 +594,7 @@ impl LinearProgram {
                 duals: y,
                 reduced_costs: Vec::new(),
                 ray: Vec::new(),
+                basis,
                 stats,
             },
             Outcome::Unbounded { x, ray } => LpSolution {
@@ -404,6 +604,7 @@ impl LinearProgram {
                 duals: Vec::new(),
                 reduced_costs: Vec::new(),
                 ray: ray[..n].to_vec(),
+                basis,
                 stats,
             },
         }
@@ -415,6 +616,15 @@ impl LinearProgram {
             .coefficients
             .iter()
             .fold(Rational::zero(), |s, (j, a)| &s + &(a * &v[*j]))
+    }
+}
+
+fn check_bounds(j: usize, lower: &Option<Rational>, upper: &Option<Rational>) -> Result<()> {
+    match (lower, upper) {
+        (Some(l), Some(u)) if l > u => Err(Error::InvalidArgument(format!(
+            "variable {j}: lower bound {l} exceeds upper bound {u}"
+        ))),
+        _ => Ok(()),
     }
 }
 
@@ -435,17 +645,17 @@ pub(crate) enum Outcome {
     },
 }
 
-/// Solves `form` exactly, optionally guided by a floating-point solve, starting from `hint`.
+/// Solves `form` exactly, optionally guided by a floating-point solve, starting from `start`.
 /// Returns the outcome, the final basis and the work.
 pub(crate) fn solve_form(
     form: &Form<Rational>,
-    hint: Option<&Hint>,
+    start: Option<&LpBasis>,
     guided: bool,
-) -> (Outcome, Hint, LpStats) {
+) -> (Outcome, LpBasis, LpStats) {
     let mut stats = LpStats::default();
-    let mut start = hint.cloned();
+    let mut start = start.cloned();
     if guided {
-        let found = guide(form, hint);
+        let found = guide(form, start.as_ref());
         stats.float_pivots = found.work.pivots;
         stats.factorizations += found.work.refactors;
         stats.basis_repairs += found.work.repairs;
@@ -457,7 +667,7 @@ pub(crate) fn solve_form(
     stats.bland_pivots = ex.work.bland;
     stats.factorizations += ex.work.refactors;
     stats.basis_repairs += ex.work.repairs;
-    (outcome, ex.hint(), stats)
+    (outcome, ex.basis(), stats)
 }
 
 /// Runs the exact phases from the simplex's current basis.
@@ -476,7 +686,7 @@ pub(crate) fn exact_outcome(ex: &mut Simplex<'_, Rational>) -> Outcome {
             let total = ex.values().len();
             let d = (0..total)
                 .map(|j| {
-                    if ex.state(j) == State::Basic {
+                    if ex.state(j) == BasisState::Basic {
                         Rational::zero()
                     } else {
                         ex.reduced_cost(&y, j, Phase::Two)
@@ -547,6 +757,12 @@ impl LpSolution {
         &self.ray
     }
 
+    /// The basis that the solve ended with, whatever the status: the start for
+    /// [`LinearProgram::solve_from`] when the program has changed.
+    pub fn basis(&self) -> &LpBasis {
+        &self.basis
+    }
+
     /// Work counters of the solve.
     pub fn stats(&self) -> LpStats {
         self.stats
@@ -601,7 +817,7 @@ impl LpSolution {
                 if y[i].is_zero() {
                     continue;
                 }
-                for (j, a) in &row.coefficients {
+                for (j, a) in row.coefficients.iter() {
                     g[*j] = &g[*j] + &(a * &y[i]);
                 }
             }

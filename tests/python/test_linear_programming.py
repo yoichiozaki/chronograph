@@ -1,16 +1,19 @@
 """Exact linear programming: the rational arithmetic against Python's ``int`` and ``Fraction``,
 the solver against brute-force vertex enumeration (own elimination on ``Fraction``) and, when it
 is installed, SciPy's HiGHS (``scipy.optimize.linprog``), and every certificate re-checked here
-from its definition.
+from its definition; programs that change, solved from an earlier basis, against the same oracles.
 """
 
 from __future__ import annotations
 
+import copy
 import importlib.util
 import itertools
 import math
 import os
+import pickle
 import random
+import threading
 import unittest
 from collections.abc import Callable, Iterator, Sequence
 from fractions import Fraction
@@ -242,7 +245,55 @@ def random_program(rng: random.Random, n: int, m: int) -> tuple[list[Fraction], 
     return c, rows, bounds, rng.random() < 0.5
 
 
-class LinearPrograms(unittest.TestCase):
+class HighsTestCase(unittest.TestCase):
+    def require_scipy(self) -> None:
+        if not HAVE_SCIPY:
+            if REQUIRE_SCIPY:
+                self.fail("scipy is required (CHRONOGRAPH_REQUIRE_SCIPY=1) but not installed")
+            self.skipTest("scipy is not installed")
+
+    def compare_with_highs(
+        self, res: alg.LinearProgramResult, c: Sequence[Fraction], rows: list[Row], bounds: list[Bound], maximize: bool
+    ) -> bool:
+        """Compares status and optimum with HiGHS; whether it had an answer."""
+        from scipy.optimize import linprog
+
+        n = len(c)
+        a_ub, b_ub, a_eq, b_eq = [], [], [], []
+        for coef, rel, rhs in rows:
+            dense = [float(coef.get(j, 0)) for j in range(n)]
+            if rel == "==":
+                a_eq.append(dense)
+                b_eq.append(float(rhs))
+            elif rel == "<=":
+                a_ub.append(dense)
+                b_ub.append(float(rhs))
+            else:
+                a_ub.append([-v for v in dense])
+                b_ub.append(-float(rhs))
+        highs = linprog(
+            [(-1 if maximize else 1) * float(v) for v in c],
+            A_ub=a_ub or None,
+            b_ub=b_ub or None,
+            A_eq=a_eq or None,
+            b_eq=b_eq or None,
+            bounds=[(None if lo is None else float(lo), None if hi is None else float(hi)) for lo, hi in bounds],
+            method="highs",
+        )
+        status = {0: "optimal", 2: "infeasible", 3: "unbounded"}.get(highs.status)
+        if status is None or (status, res.status) == ("unbounded", "infeasible"):
+            # HiGHS did not decide, or its presolve found a dual ray of a program that is
+            # also primal infeasible (the exact Farkas certificate settles that).
+            return False
+        self.assertEqual(res.status, status)
+        if status == "optimal":
+            assert res.objective is not None
+            expected = (-1 if maximize else 1) * highs.fun
+            self.assertAlmostEqual(float(res.objective), expected, delta=1e-7 * (1 + abs(expected)))
+        return True
+
+
+class LinearPrograms(HighsTestCase):
     def test_example_with_duals(self) -> None:
         res = alg.linear_program(
             [3, 2], [([1, 1], "<=", 4), ({0: 1, 1: 3}, "<=", 9)], bounds=[(0, 3), (0, None)], maximize=True
@@ -305,12 +356,7 @@ class LinearPrograms(unittest.TestCase):
                 check_certificate(res, c, rows, bounds, maximize)
 
     def test_random_programs_match_highs(self) -> None:
-        if not HAVE_SCIPY:
-            if REQUIRE_SCIPY:
-                self.fail("scipy is required (CHRONOGRAPH_REQUIRE_SCIPY=1) but not installed")
-            self.skipTest("scipy is not installed")
-        from scipy.optimize import linprog
-
+        self.require_scipy()
         rng = random.Random(10)
         compared = 0
         for _ in range(150):
@@ -318,46 +364,12 @@ class LinearPrograms(unittest.TestCase):
             c, rows, bounds, maximize = random_program(rng, n, m)
             res = alg.linear_program(c, rows, bounds=bounds, maximize=maximize)
             check_certificate(res, c, rows, bounds, maximize)
-            a_ub, b_ub, a_eq, b_eq = [], [], [], []
-            for coef, rel, rhs in rows:
-                dense = [float(coef.get(j, 0)) for j in range(n)]
-                if rel == "==":
-                    a_eq.append(dense)
-                    b_eq.append(float(rhs))
-                elif rel == "<=":
-                    a_ub.append(dense)
-                    b_ub.append(float(rhs))
-                else:
-                    a_ub.append([-v for v in dense])
-                    b_ub.append(-float(rhs))
-            highs = linprog(
-                [(-1 if maximize else 1) * float(v) for v in c],
-                A_ub=a_ub or None,
-                b_ub=b_ub or None,
-                A_eq=a_eq or None,
-                b_eq=b_eq or None,
-                bounds=[(None if lo is None else float(lo), None if hi is None else float(hi)) for lo, hi in bounds],
-                method="highs",
-            )
-            status = {0: "optimal", 2: "infeasible", 3: "unbounded"}.get(highs.status)
-            if status is None or (status, res.status) == ("unbounded", "infeasible"):
-                # HiGHS did not decide, or its presolve found a dual ray of a program that is
-                # also primal infeasible (the exact Farkas certificate above settles that).
-                continue
-            self.assertEqual(res.status, status)
-            if status == "optimal":
-                assert res.objective is not None
-                expected = (-1 if maximize else 1) * highs.fun
-                self.assertAlmostEqual(float(res.objective), expected, delta=1e-7 * (1 + abs(expected)))
-            compared += 1
+            compared += self.compare_with_highs(res, c, rows, bounds, maximize)
         self.assertGreater(compared, 140)
 
     def test_larger_sparse_program_against_highs(self) -> None:
         # A transportation problem: 12 plants, 30 customers, integral data.
-        if not HAVE_SCIPY:
-            if REQUIRE_SCIPY:
-                self.fail("scipy is required (CHRONOGRAPH_REQUIRE_SCIPY=1) but not installed")
-            self.skipTest("scipy is not installed")
+        self.require_scipy()
         from scipy.optimize import linprog
 
         rng = random.Random(11)
@@ -498,6 +510,236 @@ class LinearPrograms(unittest.TestCase):
         self.assertEqual(res.objective, Fraction(0.1))
         empty = alg.linear_program([])
         self.assertEqual((empty.status, empty.objective, empty.x), ("optimal", Fraction(0), []))
+
+
+def pivots(res: alg.LinearProgramResult) -> int:
+    return res.stats["float_pivots"] + res.stats["exact_pivots"]
+
+
+def change(rng: random.Random, lp: alg.LinearProgram, c: list[Fraction], rows: list[Row], bounds: list[Bound]) -> None:
+    """One cost, pair of bounds or right-hand side of ``lp`` becomes another one, and so does its description."""
+    kind = rng.choice(["cost", "bounds", "rhs"] if rows else ["cost", "bounds"])
+    j = rng.randrange(len(c))
+    if kind == "cost":
+        c[j] += Fraction(rng.randint(-6, 6), 2)
+        lp.set_cost(j, c[j])
+    elif kind == "bounds":
+        low = Fraction(rng.randint(-3, 2))
+        bounds[j] = rng.choice([(low, None), (None, low), (low, low + rng.randint(0, 3))])
+        lp.set_bounds(j, *bounds[j])
+    else:
+        i = rng.randrange(len(rows))
+        coef, relation, rhs = rows[i]
+        rows[i] = (coef, relation, rhs + rng.randint(-4, 4))
+        lp.set_rhs(i, rows[i][2])
+
+
+class Scenarios(HighsTestCase):
+    """Programs that change, solved again from the basis of an earlier result."""
+
+    def test_a_program_is_changed_and_solved_again(self) -> None:
+        lp = alg.LinearProgram([3, 2], [([1, 1], "<=", 4), ({0: 1, 1: 3}, "<=", 9)], bounds=(0, None), maximize=True)
+        lp.set_bounds(0, 0, 3)
+        first = lp.solve()
+        self.assertEqual((first.objective, first.x, first.duals), (11, [3, 1], [2, 0]))
+        self.assertEqual(first.basis, alg.LinearProgramBasis("UB", "UB"))
+        lp.set_rhs(0, Fraction(9, 2))
+        warm = lp.solve(basis=first.basis)
+        self.assertEqual((warm.objective, warm.x, pivots(warm)), (12, [3, Fraction(3, 2)], 0))
+        # The same from the function, which knows no program from before.
+        row = [([1, 1], "<=", 4.5), ([1, 3], "<=", 9)]
+        again = alg.linear_program([3, 2], cast(Any, row), bounds=[(0, 3), (0, None)], maximize=True, basis=first.basis)
+        self.assertEqual((again.x, again.duals, pivots(again)), (warm.x, warm.duals, 0))
+        self.assertEqual((lp.maximize, lp.variable_count, lp.constraint_count), (True, 2, 2))
+        self.assertEqual((lp.cost(1), lp.bounds(0), lp.bounds(1)), (2, (0, 3), (0, None)))
+        self.assertEqual(lp.constraint(1), ({0: 1, 1: 3}, "<=", 9))
+        self.assertEqual(repr(lp), "LinearProgram(maximize=True, variables=2, constraints=2)")
+
+    def test_scenarios_match_vertex_enumeration(self) -> None:
+        rng = random.Random(459)
+        seen = {"optimal": 0, "infeasible": 0, "unbounded": 0}
+        for case in range(40):
+            c, rows, bounds, maximize = random_program(rng, rng.randint(1, 3), rng.randint(0, 3))
+            lp = alg.LinearProgram(c, rows, bounds=bounds, maximize=maximize)
+            guidance = case % 2 == 0
+            last = lp.solve(float_guidance=guidance)
+            for _ in range(4):
+                for _ in range(rng.randint(1, 3)):
+                    change(rng, lp, c, rows, bounds)
+                last = lp.solve(basis=last.basis, float_guidance=guidance)
+                status, value = solve_vertices(c, rows, bounds, maximize)
+                self.assertEqual((last.status, last.objective), (status, value))
+                check_certificate(last, c, rows, bounds, maximize)
+                seen[status] += 1
+        self.assertGreater(min(seen.values()), 15)
+
+    def test_scenarios_match_highs(self) -> None:
+        self.require_scipy()
+        rng = random.Random(4590)
+        compared = 0
+        for _ in range(40):
+            c, rows, bounds, maximize = random_program(rng, rng.randint(5, 25), rng.randint(3, 20))
+            lp = alg.LinearProgram(c, rows, bounds=bounds, maximize=maximize)
+            last = lp.solve()
+            for _ in range(5):
+                for _ in range(rng.randint(1, 4)):
+                    change(rng, lp, c, rows, bounds)
+                last = lp.solve(basis=last.basis)
+                check_certificate(last, c, rows, bounds, maximize)
+                compared += self.compare_with_highs(last, c, rows, bounds, maximize)
+        self.assertGreater(compared, 150)
+
+    def test_a_basis_saves_pivots(self) -> None:
+        """A transportation problem: after one change, a few pivots instead of all of them."""
+        rng = random.Random(1)
+        plants, customers = 8, 20
+        lanes = [(i, j) for i in range(plants) for j in range(customers)]
+        lp = alg.LinearProgram([rng.randint(1, 40) for _ in lanes])
+        for i in range(plants):
+            lp.add_constraint({k: 1 for k, lane in enumerate(lanes) if lane[0] == i}, "<=", 60)
+        for j in range(customers):
+            lp.add_constraint({k: 1 for k, lane in enumerate(lanes) if lane[1] == j}, ">=", rng.randint(5, 20))
+        base = lp.solve()
+        self.assertEqual(pivots(lp.solve(basis=base.basis)), 0)
+        used = next(k for k, x in enumerate(base.x) if x > 0)
+        changes: list[Callable[[alg.LinearProgram], None]] = [
+            lambda p: p.set_cost(used, 100),
+            lambda p: p.set_bounds(used, 0, base.x[used] / 2),
+            lambda p: p.set_rhs(plants, p.constraint(plants)[2] + 1),
+        ]
+        for i, apply in enumerate(changes):
+            scenario = lp.copy()
+            apply(scenario)
+            warm, fresh = scenario.solve(basis=base.basis), scenario.solve()
+            with self.subTest(change=i):
+                self.assertNotEqual(warm.objective, base.objective)
+                self.assertEqual(warm.objective, fresh.objective)
+                self.assertLess(4 * pivots(warm), pivots(fresh))
+        self.assertEqual(lp.solve(basis=base.basis).x, base.x)  # the program they are copies of
+
+    def test_it_grows_and_the_basis_still_serves(self) -> None:
+        lp = alg.LinearProgram([], maximize=True)
+        x = lp.add_variable(5)
+        y = lp.add_variable(4, upper=Fraction(5, 2))
+        lp.add_constraint([6, 4], "<=", 24)
+        base = lp.solve()
+        self.assertEqual((x, y, lp.bounds(x), lp.bounds(y)), (0, 1, (0, None), (0, Fraction(5, 2))))
+        self.assertEqual(base.objective, Fraction(65, 3))
+        self.assertEqual(lp.add_constraint({x: 1, y: 2}, "<=", 6), 1)
+        z = lp.add_variable(-1, None, None)
+        self.assertEqual(lp.add_constraint([0, 1, -1], "<=", 1), 2)
+        self.assertEqual((z, lp.bounds(z)), (2, (None, None)))
+        warm = lp.solve(basis=base.basis)
+        self.assertEqual((warm.objective, warm.x), (21, [4, 0, -1]))
+        self.assertEqual(warm.objective, lp.solve(float_guidance=False).objective)
+        with self.assertRaisesRegex(cg.InvalidValueError, "the basis has 3 variables, the program only 0"):
+            alg.linear_program([], basis=warm.basis)
+
+    def test_a_basis_is_a_value(self) -> None:
+        basis = alg.linear_program([1, 1], [([3, 1], ">=", 1), ([1, 3], ">=", 1)]).basis
+        self.assertEqual((basis.variables, basis.constraints), ("BB", "LL"))
+        same = alg.LinearProgramBasis(basis.variables, basis.constraints)
+        self.assertEqual((same, hash(same), repr(same)), (basis, hash(basis), "LinearProgramBasis('BB', 'LL')"))
+        self.assertEqual(eval(repr(basis), {"LinearProgramBasis": alg.LinearProgramBasis}), basis)
+        self.assertNotEqual(basis, alg.LinearProgramBasis("BB", "LB"))
+        self.assertNotEqual(basis, ("BB", "LL"))
+        for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+            self.assertEqual(pickle.loads(pickle.dumps(basis, protocol)), basis)
+        self.assertIs(copy.deepcopy(basis), basis)
+        long = alg.LinearProgramBasis("B" * 50, "L" * 5000)
+        self.assertEqual(repr(long), "<LinearProgramBasis of 50 variables and 5000 constraints>")
+        with self.assertRaisesRegex(cg.InvalidValueError, "the state of constraint 1 must be B, L, U or F, not 'x'"):
+            alg.LinearProgramBasis("B", "Lx")
+        with self.assertRaises(TypeError):
+            alg.linear_program([1], basis=cast(Any, ("L", "")))
+
+    def test_any_basis_gives_the_right_answer(self) -> None:
+        rng = random.Random(2)
+        for _ in range(60):
+            c, rows, bounds, maximize = random_program(rng, rng.randint(1, 6), rng.randint(0, 6))
+            expected = alg.linear_program(c, rows, bounds=bounds, maximize=maximize)
+            letters = rng.choice(["B", "L", "U", "F", "BLUF"])
+            states = ["".join(rng.choice(letters) for _ in part) for part in (c, rows)]
+            basis = alg.LinearProgramBasis(*states)
+            for guidance in (True, False):
+                got = alg.linear_program(
+                    c, rows, bounds=bounds, maximize=maximize, basis=basis, float_guidance=guidance
+                )
+                self.assertEqual((got.status, got.objective), (expected.status, expected.objective))
+                check_certificate(got, c, rows, bounds, maximize)
+
+    def test_a_rejected_change_changes_nothing(self) -> None:
+        lp = alg.LinearProgram([1, 2], [([1, 1], ">=", 3)])
+        rejected: list[tuple[type[Exception], str, Callable[[], object]]] = [
+            (cg.InvalidValueError, r"unknown variable 2 \(there are 2\)", lambda: lp.set_cost(2, 1)),
+            (cg.InvalidValueError, r"unknown variable 2 \(there are 2\)", lambda: lp.set_bounds(2, 0, 1)),
+            (cg.InvalidValueError, "lower bound 2 exceeds upper bound 1", lambda: lp.set_bounds(0, 2, 1)),
+            (cg.InvalidValueError, r"unknown constraint 1 \(there are 1\)", lambda: lp.set_rhs(1, 1)),
+            (cg.InvalidValueError, "lower bound 1 exceeds upper bound 0", lambda: lp.add_variable(1, 1, 0)),
+            (
+                cg.InvalidValueError,
+                "constraint 1: 1 coefficients for 2 variables",
+                lambda: lp.add_constraint([1], "<=", 1),
+            ),
+            (cg.InvalidValueError, "constraint 1: unknown variable 2", lambda: lp.add_constraint({2: 1}, "<=", 1)),
+            (cg.InvalidValueError, "the relation must be", lambda: lp.add_constraint({0: 1}, cast(Any, "<"), 1)),
+            (cg.InvalidValueError, "rhs must be finite", lambda: lp.set_rhs(0, math.inf)),
+            (
+                TypeError,
+                "cost must be an int, a float or a fractions.Fraction, not str",
+                lambda: lp.set_cost(0, cast(Any, "1")),
+            ),
+            (TypeError, "lower must be a number, not bool", lambda: lp.set_bounds(0, True, None)),
+            (cg.InvalidValueError, r"unknown variable 5 \(there are 2\)", lambda: lp.cost(5)),
+            (cg.InvalidValueError, r"unknown variable 5 \(there are 2\)", lambda: lp.bounds(5)),
+            (cg.InvalidValueError, r"unknown constraint 1 \(there are 1\)", lambda: lp.constraint(1)),
+            (cg.LimitExceededError, "variable must be in 0", lambda: lp.set_cost(-1, 1)),
+        ]
+        for error, message, call in rejected:
+            with self.subTest(message), self.assertRaisesRegex(error, message):
+                call()
+        self.assertEqual((lp.variable_count, lp.constraint_count), (2, 1))
+        self.assertEqual([lp.cost(0), lp.bounds(0), *lp.constraint(0)], [1, (0, None), {0: 1, 1: 1}, ">=", 3])
+
+    def test_copies_are_independent(self) -> None:
+        lp = alg.LinearProgram([1, 2], [([1, 1], ">=", 3)])
+        for make in (alg.LinearProgram.copy, copy.copy, copy.deepcopy):
+            scenario = make(lp)
+            scenario.set_cost(0, 5)
+            scenario.set_rhs(0, 4)
+            scenario.add_variable(1)
+            self.assertEqual((scenario.solve().objective, scenario.variable_count), (8, 3))
+            self.assertEqual((lp.solve().objective, lp.variable_count), (3, 2))
+        # What is read belongs to the caller.
+        lp.constraint(0)[0].clear()
+        self.assertEqual(lp.constraint(0)[0], {0: 1, 1: 1})
+
+    def test_threads_change_and_solve_one_program(self) -> None:
+        """A solve is one of the program as it was when it was called."""
+        lp = alg.LinearProgram(
+            [1] * 30, [({i: 1, (i * 7 + 3) % 30: 2, (i * 11 + 5) % 30: 3}, ">=", 6) for i in range(30)]
+        )
+        expected = {}
+        for cost in range(1, 6):
+            lp.set_cost(0, cost)
+            expected[cost] = lp.solve().objective
+        found: list[bool] = []
+
+        def work(seed: int) -> None:
+            rng = random.Random(seed)
+            basis = None
+            for _ in range(20):
+                lp.set_cost(0, rng.randint(1, 5))
+                result = lp.solve(basis=basis)
+                basis = result.basis
+                found.append(result.objective in expected.values())
+
+        threads = [threading.Thread(target=work, args=(seed,)) for seed in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(found, [True] * 80)
 
 
 if __name__ == "__main__":

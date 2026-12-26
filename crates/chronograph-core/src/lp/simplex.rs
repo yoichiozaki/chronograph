@@ -23,6 +23,7 @@ use std::cmp::Ordering;
 
 use super::lu::{Factor, Singular, factor};
 use super::num::Num;
+use super::{BasisState as State, LpBasis};
 use crate::rational::Rational;
 
 /// Consecutive degenerate pivots after which pricing switches to Bland's rule.
@@ -95,23 +96,6 @@ impl Form<Rational> {
     }
 }
 
-/// The place of a variable relative to the basis.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum State {
-    Basic,
-    Lower,
-    Upper,
-    /// Nonbasic at zero: a free variable.
-    Zero,
-}
-
-/// A starting basis: the state of every structural variable and of every row's logical.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Hint {
-    pub(crate) cols: Vec<State>,
-    pub(crate) rows: Vec<State>,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Phase {
     One,
@@ -167,7 +151,7 @@ fn bound_value<T: Num>(f: &Form<T>, j: usize, s: State) -> T {
     match s {
         State::Lower => f.lower[j].clone().expect("finite lower bound"),
         State::Upper => f.upper[j].clone().expect("finite upper bound"),
-        State::Zero | State::Basic => T::zero(),
+        State::Free | State::Basic => T::zero(),
     }
 }
 
@@ -180,21 +164,21 @@ fn nonbasic_state<T: Num>(f: &Form<T>, j: usize, preferred: State) -> State {
         State::Lower if lo => State::Lower,
         _ if lo => State::Lower,
         _ if up => State::Upper,
-        _ => State::Zero,
+        _ => State::Free,
     }
 }
 
 impl<'a, T: Num> Simplex<'a, T> {
-    /// A simplex state on `f` starting from `hint` (or the basis of logicals). Inconsistent
-    /// hints are repaired: extra basic variables become nonbasic, missing ones are replaced by
+    /// A simplex state on `f` starting from `start` (or the basis of logicals). An inconsistent
+    /// basis is repaired: extra basic variables become nonbasic, missing ones are replaced by
     /// logicals, and a singular basis trades its dependent columns for logicals.
-    pub(crate) fn new(f: &'a Form<T>, hint: Option<&Hint>) -> Self {
+    pub(crate) fn new(f: &'a Form<T>, start: Option<&LpBasis>) -> Self {
         let (m, n) = (f.m, f.n);
         let mut state: Vec<State> = Vec::with_capacity(n + m);
         let mut basic = Vec::with_capacity(m);
-        match hint {
-            Some(h) if h.cols.len() == n && h.rows.len() == m => {
-                for (j, &s) in h.cols.iter().chain(&h.rows).enumerate() {
+        match start {
+            Some(b) if b.variables.len() == n && b.constraints.len() == m => {
+                for (j, &s) in b.variables.iter().chain(&b.constraints).enumerate() {
                     if s == State::Basic && basic.len() < m {
                         basic.push(j);
                         state.push(State::Basic);
@@ -298,11 +282,11 @@ impl<'a, T: Num> Simplex<'a, T> {
         self.recompute();
     }
 
-    /// The basis as a hint (to warm-start another solve).
-    pub(crate) fn hint(&self) -> Hint {
-        Hint {
-            cols: self.state[..self.f.n].to_vec(),
-            rows: self.state[self.f.n..].to_vec(),
+    /// The current basis (to warm-start another solve).
+    pub(crate) fn basis(&self) -> LpBasis {
+        LpBasis {
+            variables: self.state[..self.f.n].to_vec(),
+            constraints: self.state[self.f.n..].to_vec(),
         }
     }
 
@@ -396,8 +380,8 @@ impl<'a, T: Num> Simplex<'a, T> {
         match self.state[j] {
             State::Lower if negative => Some(1),
             State::Upper if positive => Some(-1),
-            State::Zero if negative => Some(1),
-            State::Zero if positive => Some(-1),
+            State::Free if negative => Some(1),
+            State::Free if positive => Some(-1),
             _ => None,
         }
     }
@@ -632,14 +616,14 @@ impl<'a, T: Num> Simplex<'a, T> {
 pub(crate) struct Guide {
     /// The basis it ended with: a start for the exact simplex. `None` if the program or its solve
     /// left the range of `f64`.
-    pub(crate) basis: Option<Hint>,
+    pub(crate) basis: Option<LpBasis>,
     /// The duals of that basis, if it is optimal in floating point.
     pub(crate) duals: Option<Vec<f64>>,
     pub(crate) work: Work,
 }
 
 /// Solves `form` in floating point, from the basis `start` or that of the logicals.
-pub(crate) fn guide(form: &Form<Rational>, start: Option<&Hint>) -> Guide {
+pub(crate) fn guide(form: &Form<Rational>, start: Option<&LpBasis>) -> Guide {
     let Some(float) = form.to_f64() else {
         return Guide::default();
     };
@@ -657,7 +641,7 @@ pub(crate) fn guide(form: &Form<Rational>, start: Option<&Hint>) -> Guide {
         }
     }
     Guide {
-        basis: (!matches!(end, End::Overflow)).then(|| s.hint()),
+        basis: (!matches!(end, End::Overflow)).then(|| s.basis()),
         duals,
         work: s.work,
     }

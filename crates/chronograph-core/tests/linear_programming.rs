@@ -1,12 +1,15 @@
 //! The exact linear-programming solver against independent oracles: vertex enumeration with
 //! its own rational Gaussian elimination on random small programs, textbook instances
 //! (Beale's cycling example, Klee–Minty cubes, degenerate assignment polytopes), and the
-//! certificates of infeasible and unbounded programs checked from their definitions.
+//! certificates of infeasible and unbounded programs checked from their definitions. Warm starts are
+//! compared with solves from scratch and with the same enumeration.
 
 use std::sync::mpsc;
 use std::time::Duration;
 
-use chronograph_core::lp::{Goal, LinearProgram, LpOptions, LpStatus, Relation};
+use chronograph_core::lp::{
+    BasisState, Goal, LinearProgram, LpBasis, LpOptions, LpSolution, LpStatus, Relation,
+};
 use chronograph_core::{BigInt, Rational};
 
 fn r(n: i64) -> Rational {
@@ -472,41 +475,43 @@ fn random_program(rng: &mut Rng) -> LinearProgram {
     lp
 }
 
+/// The status and the optimum by brute force, for a program every variable of which has a bound.
+fn enumerated(lp: &LinearProgram) -> (LpStatus, Option<Rational>) {
+    let huge = Rational::from(BigInt::from(10u64.pow(9)));
+    match best_vertex(lp, None) {
+        None => (LpStatus::Infeasible, None),
+        Some(best) => {
+            // The region is pointed: if the program is bounded, its optimum is a vertex
+            // within the huge box, so the box changes nothing.
+            let boxed = best_vertex(lp, Some(&huge)).expect("the box keeps the vertex");
+            if boxed == best {
+                (LpStatus::Optimal, Some(best))
+            } else {
+                (LpStatus::Unbounded, None)
+            }
+        }
+    }
+}
+
 #[test]
 fn random_programs_match_vertex_enumeration() {
     let mut rng = Rng(2026);
-    let huge = Rational::from(BigInt::from(10u64.pow(9)));
     let mut seen = [0usize; 3];
     for case in 0..400 {
         let lp = random_program(&mut rng);
-        let expected = match best_vertex(&lp, None) {
-            None => LpStatus::Infeasible,
-            Some(best) => {
-                // The region is pointed: if the program is bounded, its optimum is a vertex
-                // within the huge box, so the box changes nothing.
-                let boxed = best_vertex(&lp, Some(&huge)).expect("the box keeps the vertex");
-                if boxed == best {
-                    LpStatus::Optimal
-                } else {
-                    LpStatus::Unbounded
-                }
-            }
-        };
+        let expected = enumerated(&lp);
         for guidance in [false, true] {
             let s = lp
                 .solve_with(LpOptions::new().with_float_guidance(guidance))
                 .unwrap();
-            assert_eq!(s.status(), expected, "case {case}: {lp:?}");
-            if expected == LpStatus::Optimal {
-                assert_eq!(
-                    s.objective(),
-                    best_vertex(&lp, None).as_ref(),
-                    "case {case}"
-                );
-            }
+            assert_eq!(
+                (s.status(), s.objective()),
+                (expected.0, expected.1.as_ref()),
+                "case {case}: {lp:?}"
+            );
             s.verify(&lp).unwrap();
         }
-        seen[expected as usize] += 1;
+        seen[expected.0 as usize] += 1;
     }
     // The generator covers every outcome.
     assert!(seen.iter().all(|&k| k >= 20), "{seen:?}");
@@ -653,4 +658,255 @@ fn tampered_certificates_are_rejected() {
         .add_constraint([(x, r(1)), (y, r(1))], Relation::LessEqual, r(5))
         .unwrap();
     assert!(s.verify(&other).is_err());
+}
+
+fn pivots(s: &LpSolution) -> u64 {
+    s.stats().float_pivots + s.stats().exact_pivots
+}
+
+/// Ships from `a` plants to `b` customers at the least cost: supplies of 20 to 60, of which the
+/// customers need 90%.
+fn transportation(rng: &mut Rng, a: usize, b: usize) -> LinearProgram {
+    let mut lp = LinearProgram::minimize();
+    for _ in 0..a * b {
+        lp.add_variable(r(rng.int(1, 40)), Some(r(0)), None)
+            .unwrap();
+    }
+    let supply: Vec<i64> = (0..a).map(|_| rng.int(20, 60)).collect();
+    let mut demand = vec![0; b];
+    for _ in 0..supply.iter().sum::<i64>() * 9 / 10 {
+        demand[rng.int(0, b as i64 - 1) as usize] += 1;
+    }
+    for (i, s) in supply.into_iter().enumerate() {
+        let row = (0..b).map(|j| (i * b + j, r(1)));
+        lp.add_constraint(row, Relation::LessEqual, r(s)).unwrap();
+    }
+    for (j, d) in demand.into_iter().enumerate() {
+        let row = (0..a).map(|i| (i * b + j, r(1)));
+        lp.add_constraint(row, Relation::GreaterEqual, r(d))
+            .unwrap();
+    }
+    lp
+}
+
+/// One cost, bound or right-hand side of `lp` becomes another one.
+fn change_one(lp: &mut LinearProgram, rng: &mut Rng) {
+    let (n, m) = (lp.variable_count() as i64, lp.constraint_count() as i64);
+    let j = rng.int(0, n - 1) as usize;
+    let shift = |x: &Rational, by: i64| x + &r(by);
+    match rng.int(0, if m > 0 { 3 } else { 1 }) {
+        0 => {
+            let c = shift(lp.cost(j), rng.int(-3, 3));
+            lp.set_cost(j, c).unwrap();
+        }
+        1 => {
+            // Another box, or the same variable without one of its bounds.
+            let low = rng.int(-3, 2);
+            let (low, up) = match rng.int(0, 2) {
+                0 => (Some(low), None),
+                1 => (None, Some(low)),
+                _ => (Some(low), Some(low + rng.int(0, 3))),
+            };
+            lp.set_bounds(j, low.map(r), up.map(r)).unwrap();
+        }
+        _ => {
+            let i = rng.int(0, m - 1) as usize;
+            let b = shift(lp.constraint(i).2, rng.int(-4, 4));
+            lp.set_rhs(i, b).unwrap();
+        }
+    }
+}
+
+/// After one change the last basis is a few pivots away from an optimal one, and without a change it
+/// is optimal: the same solution, digit for digit, without a pivot.
+#[test]
+fn a_basis_saves_the_pivots_of_a_fresh_solve() {
+    let mut rng = Rng(459);
+    for guidance in [true, false] {
+        let options = LpOptions::new().with_float_guidance(guidance);
+        let base = transportation(&mut rng, 8, 16);
+        let first = base.solve_with(options).unwrap();
+        let again = base.solve_from(first.basis(), options).unwrap();
+        assert_eq!(pivots(&again), 0);
+        assert_eq!(
+            (again.values(), again.duals(), again.basis()),
+            (first.values(), first.duals(), first.basis())
+        );
+        let used = (0..base.variable_count())
+            .find(|&j| first.values()[j].is_positive())
+            .unwrap();
+        type Change = fn(&mut LinearProgram, usize, &Rational);
+        let changes: [(&str, Change); 3] = [
+            ("cost", |lp, j, _| lp.set_cost(j, r(90)).unwrap()),
+            ("bounds", |lp, j, x| {
+                lp.set_bounds(j, Some(r(0)), Some(x - &r(1))).unwrap()
+            }),
+            ("right-hand side", |lp, _, _| {
+                let more = lp.constraint(8).2 + &r(2);
+                lp.set_rhs(8, more).unwrap()
+            }),
+        ];
+        for (what, change) in changes {
+            let mut lp = base.clone();
+            change(&mut lp, used, &first.values()[used]);
+            let fresh = lp.solve_with(options).unwrap();
+            let warm = lp.solve_from(first.basis(), options).unwrap();
+            assert_ne!(fresh.objective(), first.objective(), "{what}");
+            assert_eq!(warm.objective(), fresh.objective(), "{what}");
+            assert!(
+                4 * pivots(&warm) < pivots(&fresh),
+                "{what}: {} pivots from the basis, {} without",
+                pivots(&warm),
+                pivots(&fresh)
+            );
+            let repeated = lp.solve_from(first.basis(), options).unwrap();
+            assert_eq!(repeated.values(), warm.values());
+            assert_eq!(repeated.duals(), warm.duals());
+            assert_eq!(repeated.stats(), warm.stats());
+        }
+    }
+}
+
+/// Chains of scenarios, each solved from the basis of the one before, whatever that was: optimal,
+/// infeasible or unbounded.
+#[test]
+fn scenarios_match_vertex_enumeration() {
+    let mut rng = Rng(4590);
+    let mut seen = [0usize; 3];
+    for case in 0..120 {
+        let mut lp = random_program(&mut rng);
+        let options = LpOptions::new().with_float_guidance(case % 2 == 0);
+        let mut last = lp.solve_with(options).unwrap();
+        for step in 0..5 {
+            for _ in 0..rng.int(1, 3) {
+                change_one(&mut lp, &mut rng);
+            }
+            let warm = lp.solve_from(last.basis(), options).unwrap();
+            let (status, best) = enumerated(&lp);
+            assert_eq!(
+                (warm.status(), warm.objective()),
+                (status, best.as_ref()),
+                "case {case}, step {step}: {lp:?} from {:?}",
+                last.basis().codes()
+            );
+            warm.verify(&lp).unwrap();
+            seen[status as usize] += 1;
+            last = warm;
+        }
+    }
+    assert!(seen.iter().all(|&k| k >= 60), "{seen:?}");
+}
+
+/// Whatever a basis says, the answer is that of the program at hand.
+#[test]
+fn a_basis_that_does_not_fit_is_repaired_or_refused() {
+    let mut rng = Rng(4591);
+    let states = [
+        BasisState::Basic,
+        BasisState::Lower,
+        BasisState::Upper,
+        BasisState::Free,
+    ];
+    for case in 0..200 {
+        let lp = random_program(&mut rng);
+        let expected = enumerated(&lp);
+        let mut pick = |k: usize| -> Vec<BasisState> {
+            (0..k)
+                .map(|_| match case % 5 {
+                    kind @ 0..4 => states[kind],
+                    _ => states[rng.int(0, 3) as usize],
+                })
+                .collect()
+        };
+        let basis = LpBasis::new(pick(lp.variable_count()), pick(lp.constraint_count()));
+        for guidance in [false, true] {
+            let options = LpOptions::new().with_float_guidance(guidance);
+            let s = lp.solve_from(&basis, options).unwrap();
+            assert_eq!(
+                (s.status(), s.objective()),
+                (expected.0, expected.1.as_ref()),
+                "case {case}: {lp:?} from {:?}",
+                basis.codes()
+            );
+        }
+    }
+    // Two proportional columns are no basis.
+    let mut lp = LinearProgram::maximize();
+    let x = lp.add_variable(r(1), Some(r(0)), None).unwrap();
+    let y = lp.add_variable(r(1), Some(r(0)), None).unwrap();
+    for rhs in [6, 8] {
+        lp.add_constraint([(x, r(1)), (y, r(2))], Relation::LessEqual, r(rhs))
+            .unwrap();
+    }
+    let singular = LpBasis::from_codes("BB", "UU").unwrap();
+    for guidance in [false, true] {
+        let options = LpOptions::new().with_float_guidance(guidance);
+        let s = lp.solve_from(&singular, options).unwrap();
+        assert_eq!(s.objective(), Some(&r(6)));
+        assert!(s.stats().basis_repairs >= 1);
+    }
+    // More variables or constraints than the program: another program's.
+    for (codes, what) in [
+        (("BBL", "UU"), "3 variables"),
+        (("BB", "UUB"), "3 constraints"),
+    ] {
+        let e = lp
+            .solve_from(
+                &LpBasis::from_codes(codes.0, codes.1).unwrap(),
+                LpOptions::new(),
+            )
+            .unwrap_err();
+        assert!(e.to_string().contains(what), "{e}");
+    }
+    assert_eq!(singular.codes(), ("BB".into(), "UU".into()));
+    assert_eq!(singular.variables(), [BasisState::Basic; 2]);
+    assert_eq!(singular.constraints(), [BasisState::Upper; 2]);
+    for bad in [("bB", ""), ("", "B?")] {
+        assert!(LpBasis::from_codes(bad.0, bad.1).is_err());
+    }
+}
+
+/// A program that has grown since its basis was taken: new variables and constraints join it.
+#[test]
+fn a_basis_serves_a_program_that_has_grown() {
+    let mut rng = Rng(4592);
+    for guidance in [true, false] {
+        let options = LpOptions::new().with_float_guidance(guidance);
+        let mut lp = transportation(&mut rng, 6, 12);
+        let before = lp.solve_with(options).unwrap();
+        // The first plant ships at most half of what it does now, and what a new, dear lane carries.
+        let lane = lp.add_variable(r(30), Some(r(0)), Some(r(10))).unwrap();
+        assert_eq!(lane, 6 * 12);
+        let shipped = before.values()[..12].iter().fold(r(0), |s, x| &s + x);
+        let row = (0..12).map(|j| (j, r(1))).chain([(lane, r(-1))]);
+        lp.add_constraint(row, Relation::LessEqual, &shipped / &r(2))
+            .unwrap();
+        let warm = lp.solve_from(before.basis(), options).unwrap();
+        let fresh = lp.solve_with(options).unwrap();
+        assert_eq!(warm.objective(), fresh.objective());
+        assert!(warm.objective() > before.objective());
+        assert!(2 * pivots(&warm) < pivots(&fresh));
+        assert_eq!(warm.basis().variables().len(), lane + 1);
+    }
+}
+
+#[test]
+fn a_rejected_change_changes_nothing() {
+    let mut lp = beale();
+    let before = format!("{lp:?}");
+    let rejected = [
+        lp.set_cost(4, r(1)),
+        lp.set_bounds(4, None, None),
+        lp.set_bounds(0, Some(r(2)), Some(r(1))),
+        lp.set_rhs(3, r(1)),
+    ];
+    for (e, what) in rejected.into_iter().zip([
+        "unknown variable 4 (there are 4)",
+        "unknown variable 4 (there are 4)",
+        "variable 0: lower bound 2 exceeds upper bound 1",
+        "unknown constraint 3 (there are 3)",
+    ]) {
+        assert!(e.unwrap_err().to_string().contains(what));
+    }
+    assert_eq!(format!("{lp:?}"), before);
 }

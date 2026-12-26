@@ -33,8 +33,8 @@ assert alg.linear_program([0.1], [([1], ">=", 3)]).objective == 3 * Fraction(0.1
 ## Linear programs
 
 `linear_program(objective, constraints=None, *, bounds=None, maximize=False,
-float_guidance=True)` minimizes `objective · x` (or maximizes it with `maximize=True`) subject
-to:
+float_guidance=True, basis=None)` minimizes `objective · x` (or maximizes it with
+`maximize=True`) subject to:
 
 - **`constraints`**: `(coefficients, relation, rhs)` triples. The coefficients are a sequence
   with one entry per variable, or a mapping `{index: value}` for sparse rows. The relation is
@@ -56,6 +56,7 @@ The result is a `LinearProgramResult`:
 | `duals` | one dual value (shadow price) per constraint | one Farkas multiplier per constraint | `[]` |
 | `reduced_costs` | one per variable | `[]` | `[]` |
 | `ray` | `[]` | `[]` | a direction of unbounded improvement |
+| `basis` | the basis that the solve ended with, to start from after a [change](#scenarios) | the same | the same |
 | `stats` | work counters: `float_pivots`, `exact_pivots`, `bland_pivots`, `factorizations`, `basis_repairs` | | |
 
 Every number is a `Fraction`. The lists are new on every access, so changing one never changes the
@@ -129,6 +130,72 @@ division, Euclid's algorithm finished by Stein's binary algorithm for the gcd), 
 values. Python integers cross the boundary as bytes, so they are not subject to Python's
 4,300-digit conversion limit. That limit still applies to `str(result.objective)`; the `repr` of a
 result gives the size of a number of more than 256 bits, not its digits.
+
+## Scenarios
+
+A study solves one program many times: with another capacity, another price, a lane closed. A
+`LinearProgram` takes the arguments of `linear_program`, can be changed, and solves again from the
+basis of an earlier result. After a small change that basis is a few pivots away from an optimal
+one, or still optimal.
+
+```python
+# Two plants (40 and 50 units) serve three customers (20, 30 and 25) at these costs per unit.
+lanes = alg.LinearProgram([4, 6, 9, 5, 3, 7])          # plant 0 to each customer, then plant 1
+for plant, supply in enumerate([40, 50]):
+    lanes.add_constraint({3 * plant + c: 1 for c in range(3)}, "<=", supply)
+for customer, demand in enumerate([20, 30, 25]):
+    lanes.add_constraint({customer: 1, 3 + customer: 1}, ">=", demand)
+today = lanes.solve()
+assert today.objective == 355 and today.duals[1] == -2  # a unit of plant 1 saves 2
+
+# What if plant 1 lost some of its capacity?
+costs = {}
+for lost in (10, 15, 20):
+    lanes.set_rhs(1, 50 - lost)
+    costs[lost] = lanes.solve(basis=today.basis).objective
+assert costs == {10: 375, 15: 385, 20: None}            # 70 units cannot serve 75
+```
+
+| Member | |
+|---|---|
+| `LinearProgram(objective, constraints=None, *, bounds=None, maximize=False)` | the program, described as for `linear_program` |
+| `set_cost(variable, cost)`, `set_bounds(variable, lower, upper)`, `set_rhs(constraint, rhs)` | change numbers of it |
+| `add_variable(cost, lower=0, upper=None)`, `add_constraint(coefficients, relation, rhs)` | extend it and return the position of what is new |
+| `solve(*, basis=None, float_guidance=True)` | a `LinearProgramResult` for the program as it is now |
+| `cost(variable)`, `bounds(variable)`, `constraint(constraint)`, `variable_count`, `constraint_count`, `maximize` | read it |
+| `copy()` | an independent program with the same contents, in constant time |
+
+Variables and constraints are numbered from 0 in the order in which they were given. A change that
+is refused changes nothing. The function takes a `basis` too, for programs that are built anew each
+time.
+
+**The answer does not depend on the basis.** The status and the optimal value are those of a solve
+from scratch, and the certificate is checked in the same way, against the program at hand. Where
+several solutions are optimal, `x` and the duals can be those of another one than without a basis;
+they are a function of the program, the basis and `float_guidance`, and of nothing else. A basis
+that does not fit costs time, never correctness:
+
+- One with fewer variables or constraints than the program is taken for one from before they were
+  added: the new variables start at a bound, the new constraints as basic.
+- One with more belongs to another program and is an `InvalidValueError`.
+- In one of the right size, what does not fit is repaired: too many or too few basic members,
+  columns that depend on each other (counted in `basis_repairs`), a variable at a bound that it does
+  not have.
+
+**A basis is a value.** `LinearProgramBasis(variables, constraints)` holds one letter for every
+variable and every constraint and no numbers. It is immutable, compares and hashes by its letters,
+and can be pickled, so it can be stored with a scenario or sent to another process.
+
+| Letter | Variable | Constraint |
+|---|---|---|
+| `B` | basic: its value follows from the others | basic: its left-hand side follows from the others |
+| `L` | at its lower bound | `>=` and `==`: at the right-hand side |
+| `U` | at its upper bound | `<=` and `==`: at the right-hand side |
+| `F` | at zero, for a variable without bounds | |
+
+```python
+assert today.basis == alg.LinearProgramBasis("BLBLBB", "BULLL")
+```
 
 ## Multicommodity flows
 
@@ -231,22 +298,28 @@ because its costs are edge attributes.
   triple, or a `bool` or `str` given as a number.
 - `InvalidValueError` for:
   - an invalid number: `NaN`, an infinity, a lower bound above its upper bound;
-  - a constraint of the wrong length, an unknown variable index, an unknown relation or
+  - a constraint of the wrong length, an unknown variable or constraint, an unknown relation or
     objective;
+  - a basis with more variables or constraints than the program, or with another letter;
   - a commodity whose source is its sink, a negative demand, or a missing demand where the
     objective needs one;
   - a concurrent problem without a positive demand;
   - an invalid `cost` attribute, or `"min_cost"` on a multigraph.
 - `NodeNotFoundError` for an unknown commodity endpoint.
 
-Both functions release the GIL while they work.
+- `LimitExceededError` for the number of a variable or constraint that is negative or beyond 64
+  bits.
+
+Both functions and `LinearProgram.solve` release the GIL while they work. Threads may share a
+`LinearProgram`: its calls are serialized, and a solve works on the program as it was when it was
+called.
 
 ## Rust and WebAssembly
 
 ```rust
 use chronograph_core::{Graph, Rational};
 use chronograph_core::algorithms::{Commodity, FlowObjective, multicommodity_flow};
-use chronograph_core::lp::{LinearProgram, LpStatus, Relation};
+use chronograph_core::lp::{LinearProgram, LpOptions, LpStatus, Relation};
 
 let r = |v: i64| Rational::from(v);
 let mut lp = LinearProgram::maximize();
@@ -256,6 +329,10 @@ lp.add_constraint([(x, r(1)), (y, r(1))], Relation::LessEqual, r(4))?;
 let s = lp.solve()?;                       // solve_with(LpOptions) to change the options
 assert_eq!(s.status(), LpStatus::Optimal);
 assert_eq!(s.objective(), Some(&r(11)));
+
+lp.set_rhs(0, r(5))?;                      // set_cost and set_bounds likewise
+let t = lp.solve_from(s.basis(), LpOptions::new())?;
+assert_eq!(t.objective(), Some(&r(13)));
 
 let mut g = Graph::undirected();
 g.add_nodes(["a", "b", "c", "d"])?;
@@ -267,12 +344,26 @@ assert_eq!(both.value(), Some(&"4/5".parse()?));
 ```
 
 The Rust types are `lp::{LinearProgram, Goal, Relation, LpOptions, LpStatus, LpStats,
-LpSolution}` and `algorithms::{multicommodity_flow, Commodity, FlowObjective,
+LpSolution, LpBasis, BasisState}` and `algorithms::{multicommodity_flow, Commodity, FlowObjective,
 MulticommodityFlow, MulticommodityStats, RationalEdge}`, with `BigInt` and `Rational` at the
 crate root. In WebAssembly, `linear_program` is an
 [operation](wasm.md#operations) and `multicommodity_flow` a
 [library function](wasm.md#algorithms-and-generators). Their rationals are
-[`"p/q"` strings](wasm.md#protocol).
+[`"p/q"` strings](wasm.md#protocol). `lp_create` keeps a program in the session, `lp_update` changes
+it and `lp_solve` solves it, from a basis if the request has one:
+
+```js
+const { program } = cg.call("lp_create", {
+  objective: [3, 2],
+  constraints: [[[1, 1], "<=", 4], [{ 0: 1, 1: 3 }, "<=", 9]],
+  bounds: [[0, 3], [0, null]],
+  maximize: true,
+});
+const today = cg.call("lp_solve", { program });       // objective "11/1", basis {variables: "UB", ...}
+cg.call("lp_update", { program, rhs: { 0: 5 } });     // costs, bounds, add_variables, add_constraints
+const then = cg.call("lp_solve", { program, basis: today.basis });     // objective "13/1"
+cg.release([], [], [program]);
+```
 
 ## Cost
 
@@ -300,6 +391,11 @@ The solver has no presolve, no interior-point method and no integer variables.
   Bellman and Ford's method, without an exact pivot. In Python, 150 random programs and a
   360-variable transportation problem against SciPy's HiGHS (CPython 3.13, where SciPy is
   pinned; skipped elsewhere). Tampered certificates are rejected.
+- **Scenarios.** Random programs through 600 rounds of changes in Rust and 160 in Python, each solved
+  from the basis of the round before, against an enumeration of every vertex, and 200 larger ones
+  against HiGHS. Bases of random letters, of dependent columns and of the wrong size give the right
+  answer or are refused. One change to a transportation problem takes less than a quarter of the
+  pivots of a solve from scratch, and none takes no pivot.
 - **Multicommodity flows.** One commodity against `maximum_flow_value` (Dinic) and the
   incremental `max_flow` on random graphs (150 cases in Rust, 80 in Python). The path
   formulation against the arc formulation solved as a plain linear program (240 cases in Rust,

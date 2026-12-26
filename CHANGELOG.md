@@ -272,6 +272,14 @@ Versioned knowledge graphs, live queries and exact optimization
   degenerate runs. Rust: `chronograph_core::lp` (`LinearProgram`, `Goal`, `Relation`,
   `LpOptions`, `LpStatus`, `LpStats`, `LpSolution` with `verify`) on the new std-only
   `BigInt` and `Rational`.
+- **Scenarios of a linear program** ([scenarios](docs/linear-programming.md#scenarios)): an
+  `algorithms.LinearProgram` can be changed (`set_cost`, `set_bounds`, `set_rhs`, `add_variable`,
+  `add_constraint`) and solved again from the `basis` of an earlier result, which takes a few pivots
+  after a small change; `linear_program` takes a `basis` too. The answer is checked against the
+  program at hand like any other, so a basis from another program costs time, not correctness. A
+  `LinearProgramBasis` holds one letter per variable and constraint and can be pickled. Rust:
+  `LinearProgram::{set_cost, set_bounds, set_rhs, solve_from}`, `LpSolution::basis`, `LpBasis` and
+  `BasisState`. WebAssembly: `lp_create`, `lp_update` and `lp_solve` (#459).
 - **Multicommodity flows**: `chronograph.algorithms.multicommodity_flow(snapshot, commodities,
   *, objective, cost)` finds the maximum total, maximum concurrent or minimum-cost flow of
   several commodities through the shared edge capacities, exactly, by column generation with

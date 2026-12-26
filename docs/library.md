@@ -370,6 +370,7 @@ arithmetic before they return; see [linear programs](linear-programming.md).
 
 | Function | Method | Cost |
 |---|---|---|
+| `LinearProgram`, `LinearProgramBasis` | A program to change (`set_cost`, `set_bounds`, `set_rhs`, `add_variable`, `add_constraint`) and to solve again from the basis of an earlier result ([scenarios](linear-programming.md#scenarios)); the answers are those of `linear_program` | the pivots from that basis to an optimal one, and the exact check |
 | `linear_program` | Floating-point bounded simplex for a candidate basis, then the basis solved again in exact arithmetic and the exact simplex continued from it if needed (Dantzig's rule, Bland's after degenerate runs); returns a `LinearProgramResult` with duals, Farkas multipliers or an unbounded ray | simplex pivots on a sparse LU; exact work grows with the size of the numbers |
 | `multicommodity_flow` | Maximum total, maximum concurrent or minimum-cost flow of several commodities through shared capacities (the weights), by path column generation with exact pricing; returns a `MulticommodityFlowResult` with edge lengths and potentials as certificate. One commodity gives `maximum_flow_value` exactly | one master problem and one Dijkstra search per source and round |
 
