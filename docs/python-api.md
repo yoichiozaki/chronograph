@@ -688,7 +688,7 @@ assert cg.from_arrow(edges, nodes, directed=False).content_digest() == network.c
   with `roads.with_columns(pl.col("day").cast(pl.String))`. IDs that are numbers are cast the same way.
 - **Errors** in a cell name the row, counted from 0, and the column: `row 17 of the edges, column
   'weight': weight must be nonnegative, got -3`. The first bad row is reported, and no snapshot is made.
-  What is wrong with an argument is noticed first, and then a stream still has all of its rows.
+  What is wrong with an argument is noticed first, when a record batch reader still has all of its rows.
 - **Memory.** No cell becomes a Python object: the columns are copied as they are, and the import runs
   with the interpreter detached. A stream is read in batches of at most 1,000,000 rows, so the rows of
   a `RecordBatchReader` or of a DuckDB query are never in memory all at once. The

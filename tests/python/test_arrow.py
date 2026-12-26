@@ -568,6 +568,8 @@ class Import(ArrowCase):
             ({"message": "\ud800"}, UnicodeEncodeError, "surrogates not allowed"),
             ({"timestamp": "now"}, TypeError, "timestamp must be an int, not str"),
             ({"timestamp": 2**63}, cg.LimitExceededError, "^timestamp must be in "),
+            ({"source": "from"}, cg.InvalidValueError, "^the edges have no column 'from' "),
+            ({"nodes": pa.table({"x": ["a"]})}, cg.InvalidValueError, "^the nodes have no column 'id' "),
             ({"multigraph": "false"}, TypeError, "'str' object is not an instance of 'bool'"),
             ({"multigraph": 0, "key": "line"}, TypeError, "'int' object is not an instance of 'bool'"),
         ]
