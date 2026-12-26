@@ -352,10 +352,12 @@ class Mapping(unittest.TestCase):
             rdf.append_into(g, clique, "nt", work_limit=10)
         self.assertTrue(g.uncommitted)
         self.assertEqual(g.commit().content_digest(), expected)
+        # What RDF does not see stays, also on a node that gets a triple.
         g.add_node("urn:alone")
-        with self.assertRaisesRegex(cg.InvalidValueError, "isolated"):
-            rdf.append_into(g, "", "nt")
+        g.set_node_attr("urn:b", "level", 1)
+        rdf.append_into(g, "<urn:b> <urn:p> _:x .", "nt")
         self.assertIn("urn:alone", g)
+        self.assertEqual(g.commit().node_attrs("urn:b"), {"level": 1})
         with self.assertRaises(cg.GraphKindError):
             rdf.append_into(cg.Graph(directed=True), "", "nt")
 
