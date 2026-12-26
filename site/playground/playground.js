@@ -39,7 +39,7 @@ const S = {
 /** Marks drawn over the graph; `version` is the version they were computed on, and they are
  * drawn only while that version is viewed. */
 function emptyMarks(version = null) {
-  return { version, nodes: new Set(), edges: new Set(), path: [], values: null, groups: null, edgeLabels: new Map(), label: "" };
+  return { version, nodes: new Set(), edges: new Set(), path: [], values: null, groups: null, edgeLabels: new Map(), label: "", ofIndex: false };
 }
 
 // ---------------------------------------------------------------- helpers
@@ -77,10 +77,10 @@ function setStatus(text, error = false) {
   s.className = error ? "error" : "";
 }
 
-function showError(box, e) {
+function showError(box, e, more = "") {
   const el = $(box);
   el.hidden = !e;
-  el.textContent = e ? describe(e) : "";
+  el.textContent = e ? describe(e) + more : "";
 }
 
 const field = (form, name) => form.elements.namedItem(name);
@@ -243,6 +243,8 @@ function replaceSession(build) {
   }
   releaseSession(previous);
   $("index-log").replaceChildren();
+  showError("index-error", null);
+  renderIndexState();
   for (const id of ["query-result", "algorithm-result"]) {
     $(id).replaceChildren();
     delete $(id).dataset.version;
@@ -517,9 +519,9 @@ function mergeBranch() {
     const rec = remember(cg.merge(ours.snapshot, theirs.snapshot, `Merge ${other} into ${S.branch}`), { mergeOf: theirs.version });
     touch();
     S.branches.set(S.branch, rec.version);
-    advanceIndex(rec);
+    const note = advanceIndex(rec);
     viewVersion(rec.version);
-    setStatus(`Merged “${other}” into “${S.branch}” (three-way merge from their common ancestor).`);
+    setStatus(`Merged “${other}” into “${S.branch}” (three-way merge from their common ancestor).${note}`);
   } catch (e) {
     setStatus(describe(e), true);
   }
@@ -531,9 +533,9 @@ function revertViewed() {
     const rec = remember(cg.call("revert", { snapshot: head().snapshot, version: S.view.version, message: `Revert “${S.commits.get(S.view.version).message}”` }));
     touch();
     S.branches.set(S.branch, rec.version);
-    advanceIndex(rec);
+    const note = advanceIndex(rec);
     viewVersion(rec.version);
-    setStatus("Reverted: a new commit applies the inverse of that commit's own changes.");
+    setStatus(`Reverted: a new commit applies the inverse of that commit's own changes.${note}`);
   } catch (e) {
     setStatus(describe(e), true);
   }
@@ -621,9 +623,9 @@ function commitPending(message, timestamp) {
   // The commit exists from here on: a failure below is a display problem, not a lost commit.
   try {
     renderPending();
-    advanceIndex(rec);
+    const note = advanceIndex(rec);
     viewVersion(rec.version);
-    setStatus(`Committed v${rec.version} on “${S.branch}”: ${rec.nodes} nodes, ${rec.edges} edges.`);
+    setStatus(`Committed v${rec.version} on “${S.branch}”: ${rec.nodes} nodes, ${rec.edges} edges.${note}`);
   } catch (e) {
     setStatus(`Committed v${rec.version} on “${S.branch}”, but it could not be displayed: ${describe(e)}`, true);
   }
@@ -1273,10 +1275,21 @@ function indexOverlay() {
   render();
 }
 
+/** What the live index maintains, in words. */
+function indexName({ kind, source }) {
+  if (kind === "shortest_paths") return `shortest paths from ${fieldText(source)}`;
+  return kind === "components" ? "connected components" : "PageRank";
+}
+
+function renderIndexState() {
+  $("index-state").textContent = S.index ? `Following “${S.index.branch}”: ${indexName(S.index)}, at v${S.index.version}.` : "No index follows this graph.";
+}
+
 /** The marks of the live index, which belong to the version the index is at. */
 function indexMarks() {
   const data = cg.call("index_read", { index: S.index.index });
   const marks = emptyMarks(S.index.version);
+  marks.ofIndex = true;
   if (S.index.kind === "shortest_paths") {
     const directed = S.commits.get(S.index.version)?.directed ?? viewed().directed;
     marks.values = new Map(data.distances);
@@ -1292,47 +1305,63 @@ function indexMarks() {
   return marks;
 }
 
+/** Builds the chosen index on the branch head. Only a finished one replaces the one before: after
+ * a typo in the source that one goes on. */
 function buildIndex() {
   showError("index-error", null);
-  dropIndex();
   const rec = head();
   const kind = $("index-kind").value;
   const fields = { snapshot: rec.snapshot, kind };
   const [a] = pick();
   if (kind === "components") Object.assign(fields, { policy: $("index-policy").value, weak: rec.directed });
+  let info;
+  let source;
   try {
     // An empty field names no node, so it stands for the selected or the first one.
     const typed = $("index-source").value;
-    const source = typed === "" ? a : readText(typed, "Source node");
+    source = typed === "" ? a : readText(typed, "Source node");
     if (kind === "shortest_paths") Object.assign(fields, { source, policy: $("index-policy").value });
-    const info = cg.call("index", fields);
-    S.index = { ...info, kind, source, branch: S.branch };
-    if (kind === "shortest_paths") $("index-source").value = fieldText(source);
-    logIndex(`built on “${rec.message}”`, info);
-    viewVersion(rec.version);
-    indexOverlay();
-    setStatus(`Index built on the head of “${S.branch}”. Commit, merge or revert on this branch to watch it update.`);
+    info = cg.call("index", fields);
   } catch (e) {
-    showError("index-error", e);
+    showError("index-error", e, S.index ? `\nThe index from before is still active: ${indexName(S.index)}.` : "");
+    return;
   }
+  dropIndex();
+  S.index = { ...info, kind, source, branch: S.branch };
+  if (kind === "shortest_paths") $("index-source").value = fieldText(source);
+  logIndex(`${indexName(S.index)}, built on “${rec.message}”`, info);
+  renderIndexState();
+  viewVersion(rec.version);
+  indexOverlay();
+  setStatus(`Index built on the head of “${S.branch}”. Commit, merge or revert on this branch to watch it update.`);
 }
 
+/** Moves the live index to `rec`, a new head of its branch. Returns what the status line has to add:
+ * an index that cannot follow (its source node was removed, for example) stops. */
 function advanceIndex(rec) {
-  if (!S.index || S.index.branch !== S.branch) return;
+  if (!S.index || S.index.branch !== S.branch) return "";
   try {
     const info = cg.call("index_at", { index: S.index.index, snapshot: rec.snapshot });
     cg.release([], [S.index.index]);
     S.index = { ...S.index, ...info };
     logIndex(rec.message || "(no message)", info);
+    return "";
   } catch (e) {
-    showError("index-error", e);
+    const stopped = `The live index (${indexName(S.index)}) stopped: ${describe(e)}`;
+    showError("index-error", new Error(stopped));
     dropIndex();
+    return ` ${stopped}.`;
+  } finally {
+    renderIndexState();
   }
 }
 
+/** Ends the live index; what it drew goes with it. */
 function dropIndex() {
   if (S.index) cg.release([], [S.index.index]);
   S.index = null;
+  if (S.marks.ofIndex) S.marks = emptyMarks();
+  renderIndexState();
 }
 
 // ---------------------------------------------------------------- files
@@ -1499,7 +1528,7 @@ function setup(version) {
   $("fill-args").addEventListener("click", fill);
   $("run-algorithm").addEventListener("click", runAlgorithm);
   $("build-index").addEventListener("click", buildIndex);
-  $("drop-index").addEventListener("click", () => { dropIndex(); S.marks = emptyMarks(); render(); setStatus("Index stopped."); });
+  $("drop-index").addEventListener("click", () => { dropIndex(); showError("index-error", null); render(); setStatus("Index stopped."); });
   setupForms();
   setupTabs();
   setupCanvas();

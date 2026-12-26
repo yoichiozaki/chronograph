@@ -291,6 +291,7 @@ Versioned knowledge graphs, live queries and exact optimization
   a text that starts with a quote is read as a JSON string (#378, #382).
   A file that takes long to read no longer replaces a graph that was opened or edited in the meantime
   (#421).
+  A mistake in a new live index no longer ends the current one (#379).
 
 ## 0.4.0 — unreleased
 

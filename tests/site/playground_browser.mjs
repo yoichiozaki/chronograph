@@ -222,4 +222,25 @@ await browserChecks(page, async (t) => {
     return act.state();
   })()`);
   check("work on the current graph while a file is read is kept, and the page says so", edited[2] === "kept" && edited[0].startsWith("later.cgs was not opened"), JSON.stringify(edited));
+
+  // --- The live index goes on after a mistake in its replacement.
+  await evaluate(`act.sample("rail")`);
+  const index = await evaluate(`(() => {
+    const build = (source) => { $("#index-source").value = source; $("#build-index").click(); };
+    build("Tokyo");
+    const one = act.handles().indexes;
+    build("missing");
+    const error = $("#index-error").textContent;
+    const state = [act.handles().indexes, $("#index-state").textContent, $("#legend").textContent];
+    act.submit("#form-edge", "set", { u: "Tokyo", v: "Shinagawa", weight: "5" });
+    act.commit();
+    const moved = [$("#index-log").children.length, $("#index-log li").textContent, all("#canvas .node").find((n) => n.dataset.id === "Shinagawa").querySelector(".value").textContent, $("#index-state").textContent];
+    build("Hakata");
+    return { one, error, state, moved, after: act.handles().indexes, followed: $("#index-state").textContent };
+  })()`);
+  check("a missing source leaves the index from before at work, and says so", index.one === 1 && index.state[0] === 1 && index.error.includes('"missing" not found') && index.error.includes("still active: shortest paths from Tokyo") && index.state[2].includes("distance from Tokyo (index)"), JSON.stringify(index));
+  check("and it follows the next commit", index.moved[0] === 2 && index.moved[1].startsWith("incremental") && index.moved[2] === "5" && index.moved[3].endsWith("at v" + (await evaluate(`$("#view-title").textContent.match(/v(\\d+:\\d+)/)[1]`)) + "."), JSON.stringify(index.moved));
+  check("a new index takes the place of the old one", index.after === 1 && index.followed.includes("shortest paths from Hakata"), index.followed);
+  const stopped = await evaluate(`(() => { act.submit("#form-node", "remove", { node: "Hakata" }); const text = act.commit(); return [text, act.handles().indexes, $("#index-state").textContent, $("#legend").textContent]; })()`);
+  check("an index that cannot follow stops, and the page says why", stopped[0].startsWith("Committed") && stopped[0].includes("stopped: SourceMissingError") && stopped[1] === 0 && stopped[2].startsWith("No index") && !stopped[3].includes("(index)"), JSON.stringify(stopped));
 });
