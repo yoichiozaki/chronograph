@@ -8,24 +8,25 @@
 //! the other projections and the clauses that change the graph collect every row first.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::ops::Range;
 
 use super::QueryResult;
 use super::analysis::{
-    check_functions, free_vars, has_aggregate, mentioned, missing_param, subqueries, to_columns,
-    ungrouped,
+    check_functions, free_vars, has_aggregate, is_aggregate, mentioned, missing_param,
+    no_aggregates, parts, to_columns, ungrouped,
 };
 use super::eval::{Cx, Scope};
-use super::matcher::{ClausePlan, Flow, Matcher, Step};
+use super::matcher::{ClausePlan, Condition, Matcher, Step};
 use super::syntax::{
-    BinOp, Clause, ClauseKind, Dir, Expr, Pattern, Projection, RemoveItem, SetItem, SingleQuery,
+    self, BinOp, Clause, ClauseKind, Dir, Expr, Pattern, RemoveItem, SetItem, SingleQuery,
     Statement,
 };
 use super::update::WriteOp;
 use super::value::{Key, Slots, V, err, truth};
 use super::view::{GraphView, SnapshotView};
 use crate::attrs::{Attrs, Value};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
 pub(crate) type Row = Vec<Option<V>>;
@@ -59,6 +60,59 @@ impl Layout {
 
     pub(crate) fn width(&self) -> usize {
         self.names.len()
+    }
+
+    pub(crate) fn has(&self, name: &str) -> bool {
+        self.slots.contains_key(name)
+    }
+}
+
+/// The names an expression may read: the variables of the rows, and after a projection its
+/// columns.
+#[derive(Clone, Copy)]
+pub(crate) struct Names<'n> {
+    pub(crate) rows: &'n Layout,
+    pub(crate) columns: &'n [(Expr, String)],
+    /// Whether the expression is an argument of an aggregate: that goes through the rows before
+    /// the projection, which have no columns.
+    aggregated: bool,
+}
+
+impl<'n> Names<'n> {
+    /// The variables of `rows` alone.
+    pub(crate) fn of(rows: &'n Layout) -> Self {
+        Names::after(rows, &[])
+    }
+
+    /// The columns of a projection of `rows`, and the variables of `rows`.
+    fn after(rows: &'n Layout, columns: &'n [(Expr, String)]) -> Self {
+        Names {
+            rows,
+            columns,
+            aggregated: false,
+        }
+    }
+
+    fn is_column(&self, name: &str) -> bool {
+        self.columns.iter().any(|(_, c)| c == name)
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.rows.has(name) || !self.aggregated && self.is_column(name)
+    }
+
+    /// The error for `name`, which is not among them.
+    #[cold]
+    #[inline(never)]
+    fn unknown(&self, name: &str) -> Error {
+        if self.is_column(name) {
+            err(format!(
+                "unknown variable `{name}`: an aggregate in ORDER BY reads the rows before the \
+                 projection, which have no column `{name}`; aggregate the column's expression"
+            ))
+        } else {
+            err(format!("unknown variable `{name}`"))
+        }
     }
 }
 
@@ -108,7 +162,7 @@ pub(crate) struct MatchOp<'q> {
     pub(crate) optional: bool,
     pub(crate) plan: ClausePlan<'q>,
     /// The slots this clause binds (set to null when an `OPTIONAL MATCH` finds nothing).
-    pub(crate) binds: Vec<usize>,
+    pub(crate) binds: Range<usize>,
 }
 
 pub(crate) struct UnwindOp<'q> {
@@ -152,33 +206,43 @@ impl GraphView for EmptyView {
     fn nodes(&self) -> std::ops::Range<u32> {
         0..0
     }
+
     fn edge_count(&self) -> usize {
         0
     }
+
     fn neighbors(&self, _: u32, _: Dir) -> Vec<(u32, (u32, u32))> {
         Vec::new()
     }
+
     fn node_attrs(&self, _: u32) -> Option<&Attrs> {
         None
     }
+
     fn edge_attrs(&self, _: u32, _: u32) -> Option<&Attrs> {
         None
     }
+
     fn weight(&self, _: u32, _: u32) -> u64 {
         unreachable!("an empty view has no edges")
     }
+
     fn id(&self, _: u32) -> &std::sync::Arc<str> {
         unreachable!("an empty view has no nodes")
     }
+
     fn out_degree(&self, _: u32) -> usize {
         0
     }
+
     fn in_degree(&self, _: u32) -> usize {
         0
     }
+
     fn degree(&self, _: u32) -> usize {
         0
     }
+
     fn node_order(&self, a: u32, b: u32) -> Ordering {
         a.cmp(&b)
     }
@@ -193,6 +257,7 @@ fn clause_exprs<'q>(clauses: &'q [Clause], out: &mut Vec<&'q Expr>) {
             out.extend(node.props.iter().map(|(_, e)| e));
         }
     }
+
     fn set_item<'q>(item: &'q SetItem, out: &mut Vec<&'q Expr>) {
         match item {
             SetItem::Property { target, value, .. } => out.extend([target, value]),
@@ -243,14 +308,22 @@ fn clause_exprs<'q>(clauses: &'q [Clause], out: &mut Vec<&'q Expr>) {
     }
 }
 
-/// Splits a condition into its `AND`ed parts.
-fn conjuncts<'q>(e: &'q Expr, out: &mut Vec<&'q Expr>) {
+/// The conditions that `e` joins with `AND`, in order.
+fn conjuncts<'q>(e: &'q Expr, out: &mut Vec<Condition<'q>>) {
     match e {
-        Expr::Binary(BinOp::And, a, b) => {
-            conjuncts(a, out);
-            conjuncts(b, out);
+        Expr::Chain(first, rest) if rest[0].0 == BinOp::And => {
+            conjuncts(first, out);
+            rest.iter().for_each(|(_, x)| conjuncts(x, out));
         }
-        other => out.push(other),
+        Expr::Compare(first, rest) => {
+            let operands = std::iter::once(&**first).chain(rest.iter().map(|(_, x)| x));
+            out.extend(
+                operands
+                    .zip(rest)
+                    .map(|(left, (op, right))| Condition::Related(left, *op, right)),
+            );
+        }
+        other => out.push(Condition::True(other)),
     }
 }
 
@@ -261,6 +334,7 @@ fn page_count(
     what: &str,
 ) -> Result<Option<usize>> {
     let Some(e) = e else { return Ok(None) };
+    no_aggregates(e)?;
     let cx = Cx {
         view: &EmptyView,
         params,
@@ -285,9 +359,11 @@ fn page_count(
 pub(crate) struct Planner<'q, 'p> {
     pub(crate) stmt: &'q Statement,
     pub(crate) params: &'p BTreeMap<String, Value>,
-    subs: Vec<Option<SubPlan<'q>>>,
-    /// The outer variables each planned subquery reads.
+    /// The outer variables each subquery reads (once the expression that tests it was checked):
+    /// those of the rows, and those of the comprehensions around it.
     pub(crate) imports: Vec<Vec<String>>,
+    /// The subqueries found in expressions that are still to be planned.
+    pending: VecDeque<usize>,
 }
 
 /// Plans `stmt` (see [`Planner`]).
@@ -311,8 +387,8 @@ pub(crate) fn plan<'q>(
     let mut planner = Planner {
         stmt,
         params,
-        subs: stmt.subqueries.iter().map(|_| None).collect(),
         imports: vec![Vec::new(); stmt.subqueries.len()],
+        pending: VecDeque::new(),
     };
     let mut parts = Vec::with_capacity(stmt.parts.len());
     let mut columns: Option<Vec<String>> = None;
@@ -330,11 +406,23 @@ pub(crate) fn plan<'q>(
         columns.get_or_insert(part_columns);
         parts.push(plan);
     }
+    // Planning a subquery finds the ones inside it. They wait for their turn, because planning
+    // each where it appears would recurse into every level.
+    let mut subs: Vec<Option<SubPlan>> = stmt.subqueries.iter().map(|_| None).collect();
+    while let Some(k) = planner.pending.pop_front() {
+        let imported = planner.imports[k].clone();
+        let (plan, _) = planner.query(&stmt.subqueries[k], imported.clone())?;
+        let imports = imported.into_iter().enumerate().map(|(i, n)| (n, i));
+        subs[k] = Some(SubPlan {
+            imports: imports.collect(),
+            plan,
+        });
+    }
     Ok(Program {
         parts,
         union_all: stmt.union_all,
         columns: columns.unwrap_or_default(),
-        subs: planner.subs,
+        subs,
     })
 }
 
@@ -378,14 +466,14 @@ impl<'q> Planner<'q, '_> {
                     }));
                 }
                 ClauseKind::Unwind { expr, var } => {
-                    let visible = plan.layouts[seg.layout].names.clone();
-                    self.check_expr(expr, &visible, &[])?;
-                    if visible.contains(var) {
+                    let layout = &mut plan.layouts[seg.layout];
+                    self.check_expr(expr, Names::of(layout))?;
+                    if layout.has(var) {
                         return Err(err(format!(
                             "UNWIND ... AS {var}: variable `{var}` is already bound"
                         )));
                     }
-                    let slot = plan.layouts[seg.layout].declare(var);
+                    let slot = layout.declare(var);
                     seg.kinds.insert(var.clone(), None);
                     plan.ops.push(Op::Unwind(UnwindOp {
                         layout: seg.layout,
@@ -446,102 +534,78 @@ impl<'q> Planner<'q, '_> {
         Ok(Some(plan.layouts[seg.layout].declare(v)))
     }
 
-    /// Plans the subqueries `e` tests, which see the variables `visible`. Pattern predicates
-    /// may not introduce variables, and bare ones may appear only in `WHERE` (`in_where`).
-    fn plan_subqueries(&mut self, e: &Expr, visible: &[String], in_where: bool) -> Result<()> {
-        let mut found = Vec::new();
-        subqueries(e, &mut found);
-        for k in found {
-            let predicate = self.stmt.predicates[k];
-            if predicate == Some(true) && !in_where {
-                return Err(err(
-                    "a pattern can be used as a predicate only in WHERE; elsewhere test it with \
-                     EXISTS { MATCH ... }",
-                ));
+    /// Checks an expression outside a projection: it reads only the names `visible`, and has no
+    /// aggregate, whether or not a row will reach it.
+    pub(crate) fn check_expr(&mut self, e: &Expr, visible: Names<'_>) -> Result<()> {
+        no_aggregates(e)?;
+        self.check_names(e, visible)
+    }
+
+    /// Checks that `e` reads only the names `visible`, and notes its subqueries.
+    fn check_names(&mut self, e: &Expr, visible: Names<'_>) -> Result<()> {
+        self.check_within(e, visible, &mut Vec::new())
+    }
+
+    /// [`Planner::check_names`] for a part of an expression inside comprehensions and quantifiers
+    /// that bind the variables `locals`.
+    fn check_within<'e>(
+        &mut self,
+        e: &'e Expr,
+        visible: Names<'_>,
+        locals: &mut Vec<&'e str>,
+    ) -> Result<()> {
+        let known = |v: &str| locals.contains(&v) || visible.has(v);
+        match e {
+            Expr::Var(v) if !known(v) => Err(visible.unknown(v)),
+            Expr::Exists(k) => self.note_subquery(*k, &known),
+            _ => {
+                let aggregate = matches!(e, Expr::Call { name, .. } if is_aggregate(name));
+                let visible = Names {
+                    aggregated: visible.aggregated || aggregate,
+                    ..visible
+                };
+                for (var, x) in parts(e) {
+                    locals.extend(var);
+                    self.check_within(x, visible, locals)?;
+                    locals.truncate(locals.len() - usize::from(var.is_some()));
+                }
+                Ok(())
             }
-            if self.subs[k].is_some() {
-                continue;
-            }
-            let body: &'q SingleQuery = &self.stmt.subqueries[k];
-            let mut names = BTreeSet::new();
-            mentioned(body, &self.stmt.subqueries, &mut names);
-            if predicate.is_some()
-                && let Some(v) = names.iter().find(|n| !visible.contains(n))
-            {
-                return Err(err(format!(
-                    "a pattern predicate cannot introduce the variable `{v}`; bind it before, or \
-                     use EXISTS {{ MATCH ... }}"
-                )));
-            }
-            let imported: Vec<String> = visible
-                .iter()
-                .filter(|v| names.contains(*v))
-                .cloned()
-                .collect();
-            self.imports[k] = imported.clone();
-            let (plan, _) = self.query(body, imported.clone())?;
-            let imports = imported
-                .into_iter()
-                .enumerate()
-                .map(|(i, n)| (n, i))
-                .collect();
-            self.subs[k] = Some(SubPlan { imports, plan });
         }
+    }
+
+    /// Notes subquery `k` to be planned later. It reads the variables around it for which `known`
+    /// holds; a pattern predicate may not introduce others.
+    #[inline(never)]
+    fn note_subquery(&mut self, k: usize, known: &dyn Fn(&str) -> bool) -> Result<()> {
+        let names = mentioned(&self.stmt.subqueries[k].clauses, &self.stmt.subqueries);
+        if self.stmt.predicates[k]
+            && let Some(v) = names.iter().find(|v| !known(v))
+        {
+            return Err(err(format!(
+                "a pattern predicate cannot introduce the variable `{v}`; bind it before, or use \
+                 EXISTS {{ MATCH ... }}"
+            )));
+        }
+        let read = names.into_iter().filter(|v| known(v));
+        self.imports[k] = read.map(str::to_owned).collect();
+        self.pending.push_back(k);
         Ok(())
     }
 
-    /// Checks that `e` reads only the variables `visible` and `extra` (and plans its
-    /// subqueries).
-    pub(crate) fn check_expr(
-        &mut self,
-        e: &Expr,
-        visible: &[String],
-        extra: &[String],
-    ) -> Result<()> {
-        self.check(e, visible, extra, false)
-    }
-
-    /// [`Planner::check_expr`] for a `WHERE` condition, where patterns are predicates, and which
-    /// must not be a node, a relationship or a path.
-    fn check_where(
-        &mut self,
-        e: &Expr,
-        seg: &Segment,
-        visible: &[String],
-        extra: &[String],
-    ) -> Result<()> {
+    /// [`Planner::check_expr`] for a `WHERE` condition, which must not be a node, a relationship
+    /// or a path.
+    fn check_where(&mut self, e: &Expr, seg: &Segment, visible: Names<'_>) -> Result<()> {
+        if has_aggregate(e) {
+            return Err(err("aggregates are not allowed in WHERE"));
+        }
         if let Expr::Var(v) = e
-            && !extra.contains(v)
+            && !visible.is_column(v)
             && let Some(Some(kind)) = seg.kinds.get(v)
         {
             return Err(err(format!("WHERE needs a boolean, and `{v}` is a {kind}")));
         }
-        self.check(e, visible, extra, true)
-    }
-
-    fn check(
-        &mut self,
-        e: &Expr,
-        visible: &[String],
-        extra: &[String],
-        in_where: bool,
-    ) -> Result<()> {
-        let mut scope = visible.to_vec();
-        scope.extend(extra.iter().cloned());
-        self.plan_subqueries(e, &scope, in_where)?;
-        let mut vars = Vec::new();
-        free_vars(e, &self.imports, &mut vars);
-        match vars.into_iter().find(|v| !scope.iter().any(|s| s == v)) {
-            Some(v) => Err(err(format!("unknown variable `{v}`"))),
-            None => Ok(()),
-        }
-    }
-
-    /// The variables `e` reads (subqueries included), which must be planned.
-    pub(crate) fn reads<'e>(&'e self, e: &'e Expr) -> Vec<&'e str> {
-        let mut vars = Vec::new();
-        free_vars(e, &self.imports, &mut vars);
-        vars
+        self.check_names(e, visible)
     }
 
     fn plan_match(
@@ -551,10 +615,13 @@ impl<'q> Planner<'q, '_> {
         patterns: &'q [Pattern],
         filter: Option<&'q Expr>,
     ) -> Result<MatchOp<'q>> {
-        let bound: BTreeSet<usize> = (0..plan.layouts[seg.layout].width()).collect();
+        let bound = plan.layouts[seg.layout].width();
         let mut steps = Vec::new();
+        // For each variable the clause binds, in the order of their slots, the step that does.
+        let mut binding_step: Vec<usize> = Vec::new();
         for p in patterns {
             let slot = self.declare(plan, seg, &p.start.var, "node")?;
+            binding_step.resize(plan.layouts[seg.layout].width() - bound, steps.len());
             steps.push(Step::Start {
                 pat: &p.start,
                 slot,
@@ -567,6 +634,7 @@ impl<'q> Planner<'q, '_> {
                 };
                 let rel_slot = self.declare(plan, seg, &rel.var, kind)?;
                 let node_slot = self.declare(plan, seg, &node.var, "node")?;
+                binding_step.resize(plan.layouts[seg.layout].width() - bound, steps.len());
                 steps.push(Step::Expand {
                     rel,
                     node,
@@ -575,60 +643,49 @@ impl<'q> Planner<'q, '_> {
                 });
             }
         }
-        let visible = plan.layouts[seg.layout].names.clone();
-        // Slots each step binds, to place every WHERE conjunct right after its last variable.
-        let mut known = bound.clone();
-        let mut ready_after: Vec<BTreeSet<usize>> = Vec::new();
-        for s in &steps {
-            match s {
-                Step::Start { slot, .. } => known.extend(*slot),
-                Step::Expand {
-                    rel_slot,
-                    node_slot,
-                    ..
-                } => known.extend(rel_slot.iter().chain(node_slot)),
-            }
-            ready_after.push(known.clone());
-        }
+        let layout = &plan.layouts[seg.layout];
+        let visible = Names::of(layout);
         for p in patterns {
             let nodes = std::iter::once(&p.start).chain(p.steps.iter().map(|(_, n)| n));
             for n in nodes {
                 for (_, e) in &n.props {
-                    self.check_expr(e, &visible, &[])?;
+                    self.check_expr(e, visible)?;
                 }
             }
             for (r, _) in &p.steps {
                 for (_, e) in &r.props {
-                    self.check_expr(e, &visible, &[])?;
+                    self.check_expr(e, visible)?;
                 }
             }
         }
         let mut before = Vec::new();
-        let mut after: Vec<Vec<&Expr>> = vec![Vec::new(); steps.len()];
+        let mut after: Vec<Vec<Condition>> = steps.iter().map(|_| Vec::new()).collect();
         if let Some(filter) = filter {
-            self.check_where(filter, seg, &visible, &[])?;
-            if has_aggregate(filter) {
-                return Err(err("aggregates are not allowed in WHERE"));
-            }
-            let mut parts = Vec::new();
-            conjuncts(filter, &mut parts);
-            let slots = &plan.layouts[seg.layout].slots;
-            for part in parts {
-                let needed: BTreeSet<usize> = self.reads(part).iter().map(|v| slots[*v]).collect();
-                if needed.is_subset(&bound) {
-                    before.push(part);
-                } else {
-                    let at = ready_after
-                        .iter()
-                        .position(|k| needed.is_subset(k))
-                        .ok_or_else(|| {
-                            err("WHERE uses a variable that this MATCH does not bind (it is bound only by a later MATCH)")
-                        })?;
-                    after[at].push(part);
+            self.check_where(filter, seg, visible)?;
+            let mut conditions = Vec::new();
+            conjuncts(filter, &mut conditions);
+            for condition in conditions {
+                // Each is checked right after the step that binds the last of its variables.
+                let mut ready: Option<usize> = None;
+                let mut read = |v: &str| {
+                    if let Some(new) = layout.slots[v].checked_sub(bound) {
+                        ready = ready.max(Some(binding_step[new]));
+                    }
+                };
+                match condition {
+                    Condition::True(e) => free_vars(e, &self.imports, &mut read),
+                    Condition::Related(a, _, b) => {
+                        free_vars(a, &self.imports, &mut read);
+                        free_vars(b, &self.imports, &mut read);
+                    }
+                }
+                match ready {
+                    None => before.push(condition),
+                    Some(step) => after[step].push(condition),
                 }
             }
         }
-        let binds = known.difference(&bound).copied().collect();
+        let binds = bound..layout.width();
         Ok(MatchOp {
             layout: seg.layout,
             optional: false,
@@ -636,6 +693,7 @@ impl<'q> Planner<'q, '_> {
                 steps,
                 before,
                 after,
+                weights: false,
             },
             binds,
         })
@@ -645,31 +703,32 @@ impl<'q> Planner<'q, '_> {
         &mut self,
         plan: &mut Plan<'q>,
         seg: &Segment,
-        p: &Projection,
+        p: &syntax::Projection,
         with: bool,
     ) -> Result<ProjectOp> {
         let clause = if with { "WITH" } else { "RETURN" };
-        let names = plan.layouts[seg.layout].names.clone();
+        let layout = &plan.layouts[seg.layout];
         let mut items: Vec<(Expr, String)> = Vec::new();
         if p.star {
-            if names.is_empty() && !with {
+            if layout.names.is_empty() && !with {
                 return Err(err(format!("{clause} * needs at least one variable")));
             }
-            items.extend(names.iter().map(|n| (Expr::Var(n.clone()), n.clone())));
+            let all = layout.names.iter();
+            items.extend(all.map(|n| (Expr::Var(n.clone()), n.clone())));
         }
         items.extend(p.items.iter().cloned());
         // Results are read by column name (and rows as name-to-value maps), so names are unique.
-        for (i, (_, name)) in items.iter().enumerate() {
-            if items[..i].iter().any(|(_, earlier)| earlier == name) {
+        let mut columns: HashSet<&str> = HashSet::with_capacity(items.len());
+        for (_, name) in &items {
+            if !columns.insert(name) {
                 return Err(err(format!(
                     "two {clause} items are named `{name}`; give them different names with AS"
                 )));
             }
         }
         for (e, _) in &items {
-            self.check_expr(e, &names, &[])?;
+            self.check_names(e, Names::of(layout))?;
         }
-        let columns: Vec<String> = items.iter().map(|(_, c)| c.clone()).collect();
         let aggregating = items.iter().any(|(e, _)| has_aggregate(e));
         if aggregating {
             // Outside its aggregates, an aggregating item may only read the grouping keys (the
@@ -688,6 +747,8 @@ impl<'q> Planner<'q, '_> {
                 }
             }
         }
+        // What `ORDER BY` and `WHERE` read: the columns, and the variables before the projection.
+        let visible = Names::after(layout, &items);
         let projected = aggregating || p.distinct;
         let after = || {
             if aggregating {
@@ -698,7 +759,7 @@ impl<'q> Planner<'q, '_> {
         };
         let mut order = Vec::with_capacity(p.order.len());
         for (e, desc) in &p.order {
-            self.check_expr(e, &names, &columns)?;
+            self.check_names(e, visible)?;
             if !aggregating && has_aggregate(e) {
                 return Err(err(format!(
                     "ORDER BY can use aggregates only when a {clause} item aggregates"
@@ -709,7 +770,7 @@ impl<'q> Planner<'q, '_> {
                 continue;
             }
             let e = to_columns(e, &items);
-            let column = |v: &str| columns.iter().any(|c| c == v);
+            let column = |v: &str| columns.contains(v);
             if let Some(v) = ungrouped(&e, &[], &column, &self.imports) {
                 return Err(err(format!(
                     "after {} ORDER BY can only use the returned columns (or expressions \
@@ -722,13 +783,10 @@ impl<'q> Planner<'q, '_> {
         let filter = match &p.filter {
             None => None,
             Some(e) => {
-                self.check_where(e, seg, &names, &columns)?;
-                if has_aggregate(e) {
-                    return Err(err("aggregates are not allowed in WHERE"));
-                }
+                self.check_where(e, seg, visible)?;
                 if projected {
                     let e = to_columns(e, &items);
-                    let column = |v: &str| columns.iter().any(|c| c == v);
+                    let column = |v: &str| columns.contains(v);
                     if let Some(v) = ungrouped(&e, &[], &column, &self.imports) {
                         return Err(err(format!(
                             "after {} WHERE can only use the projected columns (or \
@@ -747,7 +805,8 @@ impl<'q> Planner<'q, '_> {
             page_count(self.params, &p.limit, "LIMIT")?,
         );
         let next = with.then(|| {
-            plan.layouts.push(Layout::new(columns.clone()));
+            let names = items.iter().map(|(_, c)| c.clone()).collect();
+            plan.layouts.push(Layout::new(names));
             plan.layouts.len() - 1
         });
         Ok(ProjectOp {
@@ -764,13 +823,83 @@ impl<'q> Planner<'q, '_> {
     }
 }
 
+/// Whether the rows already produced are all that is wanted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Flow {
+    Continue,
+    Stop,
+}
+
+/// An operator at work on one row: it gives the rows it makes of it one after the other, in the
+/// buffer of the row it received.
+enum Stage<'s, 'a, 'q, G: GraphView + 'a> {
+    Match {
+        matcher: Matcher<'s, 'a, 'q, G>,
+        /// The slots that become null if nothing matches (`OPTIONAL MATCH`), until a row was
+        /// given.
+        unmatched: Option<Range<usize>>,
+        /// The slots that are null because nothing matched.
+        nulls: Option<Range<usize>>,
+    },
+    Unwind {
+        items: std::vec::IntoIter<V>,
+        slot: usize,
+    },
+    /// A projection gives one row, of the next segment.
+    Project {
+        /// The projected row, and once it was given the row that the projection received.
+        other: Row,
+        given: bool,
+        /// Whether the row completes the projection's page, so that no further row is wanted.
+        last: bool,
+    },
+}
+
+impl<G: GraphView> Stage<'_, '_, '_, G> {
+    /// Puts the next row into `row`; without another one, `row` is the row received.
+    fn next(&mut self, row: &mut Row) -> Result<bool> {
+        match self {
+            Stage::Match {
+                matcher,
+                unmatched,
+                nulls,
+            } => {
+                if let Some(slots) = nulls {
+                    row[slots.clone()].fill(None);
+                    return Ok(false);
+                }
+                if matcher.next(row)? {
+                    *unmatched = None;
+                    return Ok(true);
+                }
+                let Some(slots) = unmatched.take() else {
+                    return Ok(false);
+                };
+                row[slots.clone()].fill(Some(V::Null));
+                *nulls = Some(slots);
+                Ok(true)
+            }
+            Stage::Unwind { items, slot } => {
+                row[*slot] = items.next();
+                Ok(row[*slot].is_some())
+            }
+            Stage::Project { other, given, .. } => {
+                std::mem::swap(row, other);
+                *given = !*given;
+                Ok(*given)
+            }
+        }
+    }
+}
+
 /// Moves rows of one segment through the streaming operators `start..end` of a plan (`end` is
 /// the first operator that needs every row, or the end of the plan).
 struct Stream<'s, 'a, 'q, G> {
     cx: &'s Cx<'a, G>,
     plan: &'s Plan<'q>,
+    start: usize,
     end: usize,
-    /// Per streamed projection: rows still to skip, and rows taken so far.
+    /// Per operator from `start`, for projections: rows still to skip, and rows taken so far.
     pages: Vec<(usize, usize)>,
     /// Rows that reached `end`.
     out: Vec<Row>,
@@ -780,117 +909,151 @@ struct Stream<'s, 'a, 'q, G> {
     first_only: bool,
 }
 
-impl<G: GraphView> Stream<'_, '_, '_, G> {
-    fn push(&mut self, i: usize, row: &mut Row) -> Result<Flow> {
-        let plan = self.plan;
-        if i == self.end {
-            #[cfg(test)]
-            if matches!(plan.ops.get(i), Some(Op::Project(p)) if p.next.is_none()) {
-                super::matcher::probes::count_kept();
-            }
-            self.out.push(row.clone());
-            let finished = i == plan.ops.len() && self.first_only;
-            return Ok(if finished { Flow::Stop } else { Flow::Continue });
+impl<'s, 'a, 'q, G: GraphView> Stream<'s, 'a, 'q, G> {
+    /// Runs the operators on `row`, depth first: every row an operator gives goes through the
+    /// operators after it before the operator gives its next one. The operators at work are kept
+    /// on a stack of their own, as a statement may have any number of clauses.
+    fn run(&mut self, mut row: Row) -> Result<Flow> {
+        if self.start == self.end {
+            return Ok(self.arrive(row));
         }
-        let cx = self.cx;
-        match &plan.ops[i] {
-            Op::Match(m) => {
-                let slots = &plan.layouts[m.layout].slots;
-                if !m.optional {
-                    return Matcher::new(cx, &m.plan, slots, |r: &mut Row| self.push(i + 1, r))
-                        .run(row);
+        let mut stages: Vec<Stage<'s, 'a, 'q, G>> = Vec::new();
+        loop {
+            let op = self.start + stages.len();
+            let flow = if op == self.end {
+                self.arrive(row.clone())
+            } else {
+                match &self.plan.ops[op] {
+                    Op::Match(m) => self.open_match(m, &mut stages),
+                    Op::Unwind(u) => self.open_unwind(u, &row, &mut stages)?,
+                    Op::Project(p) => self.open_project(op, p, &row, &mut stages)?,
+                    Op::Write(_) => unreachable!("writes end a stream"),
                 }
-                let mut found = false;
-                let flow = Matcher::new(cx, &m.plan, slots, |r: &mut Row| {
-                    found = true;
-                    self.push(i + 1, r)
-                })
-                .run(row)?;
-                if flow == Flow::Stop || found {
-                    return Ok(flow);
-                }
-                for &s in &m.binds {
-                    row[s] = Some(V::Null);
-                }
-                let flow = self.push(i + 1, row);
-                for &s in &m.binds {
-                    row[s] = None;
-                }
-                flow
+            };
+            if flow == Flow::Stop {
+                return Ok(Flow::Stop);
             }
-            Op::Unwind(u) => {
-                let slots = &plan.layouts[u.layout].slots;
-                let items = match cx.eval(u.expr, &Scope::new(row, slots), None)? {
-                    V::Null => Vec::new(),
-                    V::List(items) => items,
-                    other => vec![other],
-                };
-                for item in items {
-                    row[u.slot] = Some(item);
-                    let flow = self.push(i + 1, row);
-                    row[u.slot] = None;
-                    if flow? == Flow::Stop {
-                        return Ok(Flow::Stop);
-                    }
-                }
-                Ok(Flow::Continue)
-            }
-            Op::Project(p) => {
-                let (skip, taken) = &mut self.pages[i];
-                if *skip > 0 {
-                    *skip -= 1;
+            // The last operator that has another row goes on.
+            loop {
+                let Some(stage) = stages.last_mut() else {
                     return Ok(Flow::Continue);
+                };
+                if stage.next(&mut row)? {
+                    break;
                 }
-                if p.page.1.is_some_and(|l| *taken >= l) {
+                if let Some(Stage::Project { last: true, .. }) = stages.pop() {
                     return Ok(Flow::Stop);
                 }
-                *taken += 1;
-                let full = p.page.1.is_some_and(|l| *taken >= l);
-                #[cfg(test)]
-                if p.next.is_none() {
-                    super::matcher::probes::count_kept();
-                }
-                let slots = &plan.layouts[p.layout].slots;
-                let scope = Scope::new(row, slots);
-                let values = p
-                    .items
-                    .iter()
-                    .map(|(e, _)| cx.eval(e, &scope, None))
-                    .collect::<Result<Vec<_>>>()?;
-                if let Some(f) = &p.filter {
-                    let aliases: HashMap<String, V> = p
-                        .items
-                        .iter()
-                        .map(|(_, c)| c.clone())
-                        .zip(values.iter().cloned())
-                        .collect();
-                    let scope = Scope {
-                        aliases: Some(&aliases),
-                        ..scope
-                    };
-                    if truth(&cx.eval(f, &scope, None)?, "WHERE")? != Some(true) {
-                        return Ok(if full { Flow::Stop } else { Flow::Continue });
-                    }
-                }
-                let flow = match p.next {
-                    None => {
-                        self.results.push(values);
-                        if self.first_only {
-                            Flow::Stop
-                        } else {
-                            Flow::Continue
-                        }
-                    }
-                    Some(next) => {
-                        let mut next_row = into_row(values, plan.layouts[next].width());
-                        self.push(i + 1, &mut next_row)?
-                    }
-                };
-                Ok(if full { Flow::Stop } else { flow })
             }
-            Op::Write(_) => unreachable!("writes end a stream"),
         }
     }
+
+    /// Keeps a row that went through every operator.
+    fn arrive(&mut self, row: Row) -> Flow {
+        #[cfg(test)]
+        if matches!(self.plan.ops.get(self.end), Some(Op::Project(p)) if p.next.is_none()) {
+            super::matcher::probes::count_kept();
+        }
+        self.out.push(row);
+        if self.end == self.plan.ops.len() && self.first_only {
+            Flow::Stop
+        } else {
+            Flow::Continue
+        }
+    }
+
+    // Handing a row to an operator adds a stage if the operator can give rows, and says whether
+    // further rows are wanted.
+
+    #[inline(never)]
+    fn open_match(&self, m: &'s MatchOp<'q>, stages: &mut Vec<Stage<'s, 'a, 'q, G>>) -> Flow {
+        stages.push(Stage::Match {
+            matcher: Matcher::new(self.cx, &m.plan, &self.plan.layouts[m.layout].slots),
+            unmatched: m.optional.then(|| m.binds.clone()),
+            nulls: None,
+        });
+        Flow::Continue
+    }
+
+    #[inline(never)]
+    fn open_unwind(
+        &self,
+        u: &UnwindOp<'_>,
+        row: &Row,
+        stages: &mut Vec<Stage<'s, 'a, 'q, G>>,
+    ) -> Result<Flow> {
+        let scope = Scope::new(row, &self.plan.layouts[u.layout].slots);
+        let items = match self.cx.eval(u.expr, &scope, None)? {
+            V::Null => Vec::new(),
+            V::List(items) => items,
+            other => vec![other],
+        };
+        stages.push(Stage::Unwind {
+            items: items.into_iter(),
+            slot: u.slot,
+        });
+        Ok(Flow::Continue)
+    }
+
+    /// For the streamed projection `p`, operator `i`: the row counts for its page, is projected
+    /// and, for `WITH`, filtered and handed on.
+    #[inline(never)]
+    fn open_project(
+        &mut self,
+        i: usize,
+        p: &ProjectOp,
+        row: &Row,
+        stages: &mut Vec<Stage<'s, 'a, 'q, G>>,
+    ) -> Result<Flow> {
+        let (skip, taken) = &mut self.pages[i - self.start];
+        if *skip > 0 {
+            *skip -= 1;
+            return Ok(Flow::Continue);
+        }
+        if p.page.1.is_some_and(|limit| *taken >= limit) {
+            return Ok(Flow::Stop);
+        }
+        *taken += 1;
+        let last = p.page.1.is_some_and(|limit| *taken >= limit);
+        let done = if last { Flow::Stop } else { Flow::Continue };
+        #[cfg(test)]
+        if p.next.is_none() {
+            super::matcher::probes::count_kept();
+        }
+        let slots = &self.plan.layouts[p.layout].slots;
+        let mut values = Vec::with_capacity(p.items.len());
+        for (e, _) in &p.items {
+            values.push(self.cx.eval(e, &Scope::new(row, slots), None)?);
+        }
+        if let Some(filter) = &p.filter {
+            let mut columns = HashMap::new();
+            name_columns(&p.items, &values, &mut columns);
+            let scope = Scope {
+                aliases: Some(&columns),
+                ..Scope::new(row, slots)
+            };
+            if truth(&self.cx.eval(filter, &scope, None)?, "WHERE")? != Some(true) {
+                return Ok(done);
+            }
+        }
+        let Some(next) = p.next else {
+            self.results.push(values);
+            return Ok(if self.first_only { Flow::Stop } else { done });
+        };
+        stages.push(Stage::Project {
+            other: into_row(values, self.plan.layouts[next].width()),
+            given: false,
+            last,
+        });
+        Ok(Flow::Continue)
+    }
+}
+
+/// Sets `columns` to the projected values by column name.
+fn name_columns(items: &[(Expr, String)], values: &[V], columns: &mut HashMap<String, V>) {
+    columns.clear();
+    let names = items.iter().map(|(_, c)| c.clone());
+    columns.extend(names.zip(values.iter().cloned()));
 }
 
 /// A row of a segment of `width` slots whose first slots hold `values`.
@@ -921,8 +1084,7 @@ pub(crate) fn run_reads<G: GraphView>(
         let empty_page = plan.ops[start..end]
             .iter()
             .any(|op| matches!(op, Op::Project(p) if p.page.1 == Some(0)));
-        let pages = plan
-            .ops
+        let pages = plan.ops[start..end]
             .iter()
             .map(|op| match op {
                 Op::Project(p) => (p.page.0, 0),
@@ -932,6 +1094,7 @@ pub(crate) fn run_reads<G: GraphView>(
         let mut stream = Stream {
             cx,
             plan,
+            start,
             end,
             pages,
             out: Vec::new(),
@@ -939,8 +1102,8 @@ pub(crate) fn run_reads<G: GraphView>(
             first_only,
         };
         if !empty_page {
-            for mut row in rows {
-                if stream.push(start, &mut row)? == Flow::Stop {
+            for row in rows {
+                if stream.run(row)? == Flow::Stop {
                     break;
                 }
             }
@@ -970,6 +1133,9 @@ pub(crate) fn run_reads<G: GraphView>(
     }
 }
 
+/// Projected rows, each with the source rows it came from (the members of its group, or one).
+type Projected = Vec<(Vec<V>, Vec<usize>)>;
+
 /// Projects `rows` with a projection that needs every row: groups and aggregates, removes
 /// duplicates, sorts, takes the page `(skip, limit)` and filters with `WHERE`.
 fn finish_projection<G: GraphView>(
@@ -979,92 +1145,127 @@ fn finish_projection<G: GraphView>(
     rows: Vec<Row>,
 ) -> Result<Vec<Vec<V>>> {
     let layout = &plan.layouts[p.layout];
-    let slots = &layout.slots;
-    let empty: Row = vec![None; layout.width()];
-    let items = &p.items;
-    // Projected rows with the source rows they came from.
-    let mut projected: Vec<(Vec<V>, Vec<usize>)> = Vec::new();
-    if p.aggregating {
-        let mut groups: BTreeMap<Key, usize> = BTreeMap::new();
-        let mut members: Vec<(Vec<V>, Vec<usize>)> = Vec::new();
-        for (r, row) in rows.iter().enumerate() {
-            let scope = Scope::new(row, slots);
-            let key: Vec<V> = items
-                .iter()
-                .filter(|(e, _)| !has_aggregate(e))
-                .map(|(e, _)| cx.eval(e, &scope, None))
-                .collect::<Result<_>>()?;
-            match groups.get(&Key(key.clone())) {
-                Some(&g) => members[g].1.push(r),
-                None => {
-                    groups.insert(Key(key.clone()), members.len());
-                    members.push((key, vec![r]));
-                }
-            }
-        }
-        if members.is_empty() && items.iter().all(|(e, _)| has_aggregate(e)) {
-            members.push((Vec::new(), Vec::new()));
-        }
-        for (_, sources) in members {
-            let group: Vec<&Row> = sources.iter().map(|&r| &rows[r]).collect();
-            let first = group.first().copied().unwrap_or(&empty);
-            let scope = Scope::new(first, slots);
-            let values = items
-                .iter()
-                .map(|(e, _)| cx.eval(e, &scope, Some(&group)))
-                .collect::<Result<Vec<_>>>()?;
-            projected.push((values, sources));
-        }
+    let projection = Projection {
+        cx,
+        p,
+        slots: &layout.slots,
+        rows: &rows,
+        unbound: vec![None; layout.width()],
+    };
+    let mut projected = if p.aggregating {
+        projection.groups()?
     } else {
-        for (r, row) in rows.iter().enumerate() {
-            let scope = Scope::new(row, slots);
-            let values = items
-                .iter()
-                .map(|(e, _)| cx.eval(e, &scope, None))
-                .collect::<Result<Vec<_>>>()?;
-            projected.push((values, vec![r]));
-        }
-    }
+        projection.each()?
+    };
     if p.distinct {
         let mut seen = BTreeSet::new();
         projected.retain(|(values, _)| seen.insert(Key(values.clone())));
     }
-    // After aggregation or DISTINCT, sort keys and WHERE read only the projected columns (and
-    // the aggregates of each group); otherwise they read the row as well.
-    let projection_only = p.aggregating || p.distinct;
-    let fill = |values: &[V], aliases: &mut HashMap<String, V>| {
-        aliases.clear();
-        aliases.extend(
-            items
-                .iter()
-                .map(|(_, c)| c.clone())
-                .zip(values.iter().cloned()),
-        );
-    };
     if !p.order.is_empty() {
-        let mut keyed = Vec::with_capacity(projected.len());
-        let mut aliases = HashMap::new();
-        for (values, sources) in projected {
-            let group: Vec<&Row> = sources.iter().map(|&r| &rows[r]).collect();
-            fill(&values, &mut aliases);
-            let row: &Row = match sources.first() {
-                Some(&first) if !projection_only => &rows[first],
-                _ => &empty,
-            };
-            let scope = Scope {
-                aliases: Some(&aliases),
-                ..Scope::new(row, slots)
-            };
-            let keys = p
-                .order
-                .iter()
-                .map(|(e, _)| cx.eval(e, &scope, p.aggregating.then_some(&group[..])))
-                .collect::<Result<Vec<_>>>()?;
-            keyed.push((keys, values, sources));
+        projected = projection.sorted(projected)?;
+    }
+    let (skip, limit) = p.page;
+    let page = projected
+        .into_iter()
+        .skip(skip)
+        .take(limit.unwrap_or(usize::MAX));
+    match &p.filter {
+        None => Ok(page.map(|(values, _)| values).collect()),
+        Some(filter) => projection.filtered(filter, page),
+    }
+}
+
+/// A projection at work on all of its rows.
+struct Projection<'s, 'a, G> {
+    cx: &'s Cx<'a, G>,
+    p: &'s ProjectOp,
+    slots: &'s Slots,
+    rows: &'s [Row],
+    /// A row without any value.
+    unbound: Row,
+}
+
+impl<G: GraphView> Projection<'_, '_, G> {
+    /// The items of every row.
+    #[inline(never)]
+    fn each(&self) -> Result<Projected> {
+        let mut out = Vec::with_capacity(self.rows.len());
+        for (r, row) in self.rows.iter().enumerate() {
+            let mut values = Vec::with_capacity(self.p.items.len());
+            for (e, _) in &self.p.items {
+                let scope = Scope::new(row, self.slots);
+                values.push(self.cx.eval(e, &scope, None)?);
+            }
+            out.push((values, vec![r]));
         }
-        keyed.sort_by(|a, b| {
-            for (k, (_, desc)) in p.order.iter().enumerate() {
-                let o = cx.order(&a.0[k], &b.0[k]);
+        Ok(out)
+    }
+
+    /// The items of every group: the rows with the same values of the items without aggregates,
+    /// in order of first appearance. Without such items there is one group, even of no rows.
+    #[inline(never)]
+    fn groups(&self) -> Result<Projected> {
+        let mut found: BTreeMap<Key, usize> = BTreeMap::new();
+        let mut members: Vec<Vec<usize>> = Vec::new();
+        for (r, row) in self.rows.iter().enumerate() {
+            let mut key = Vec::new();
+            for (e, _) in self.p.items.iter().filter(|(e, _)| !has_aggregate(e)) {
+                let scope = Scope::new(row, self.slots);
+                key.push(self.cx.eval(e, &scope, None)?);
+            }
+            let group = *found.entry(Key(key)).or_insert(members.len());
+            if group == members.len() {
+                members.push(Vec::new());
+            }
+            members[group].push(r);
+        }
+        if members.is_empty() && self.p.items.iter().all(|(e, _)| has_aggregate(e)) {
+            members.push(Vec::new());
+        }
+        let mut out = Vec::with_capacity(members.len());
+        for sources in members {
+            let group: Vec<&Row> = sources.iter().map(|&r| &self.rows[r]).collect();
+            let first = group.first().copied().unwrap_or(&self.unbound);
+            let mut values = Vec::with_capacity(self.p.items.len());
+            for (e, _) in &self.p.items {
+                let scope = Scope::new(first, self.slots);
+                values.push(self.cx.eval(e, &scope, Some(&group))?);
+            }
+            out.push((values, sources));
+        }
+        Ok(out)
+    }
+
+    /// The row that sort keys and `WHERE` read besides the columns: after aggregation or
+    /// `DISTINCT` they read only the projected columns (and the aggregates of each group).
+    fn source(&self, sources: &[usize]) -> &Row {
+        match sources.first() {
+            Some(&first) if !self.p.aggregating && !self.p.distinct => &self.rows[first],
+            _ => &self.unbound,
+        }
+    }
+
+    #[inline(never)]
+    fn sorted(&self, projected: Projected) -> Result<Projected> {
+        let mut keyed = Vec::with_capacity(projected.len());
+        let mut columns = HashMap::new();
+        for (values, sources) in projected {
+            name_columns(&self.p.items, &values, &mut columns);
+            let group: Vec<&Row> = sources.iter().map(|&r| &self.rows[r]).collect();
+            let scope = Scope {
+                aliases: Some(&columns),
+                ..Scope::new(self.source(&sources), self.slots)
+            };
+            let mut keys = Vec::with_capacity(self.p.order.len());
+            for (e, _) in &self.p.order {
+                let group = self.p.aggregating.then_some(&group[..]);
+                keys.push(self.cx.eval(e, &scope, group)?);
+            }
+            keyed.push((keys, (values, sources)));
+        }
+        keyed.sort_by(|(a, _), (b, _)| {
+            for (k, (_, desc)) in self.p.order.iter().enumerate() {
+                let o = self.cx.order(&a[k], &b[k]);
                 let o = if *desc { o.reverse() } else { o };
                 if o != Ordering::Equal {
                     return o;
@@ -1072,36 +1273,34 @@ fn finish_projection<G: GraphView>(
             }
             Ordering::Equal
         });
-        projected = keyed.into_iter().map(|(_, v, s)| (v, s)).collect();
+        Ok(keyed.into_iter().map(|(_, row)| row).collect())
     }
-    let (skip, limit) = p.page;
-    let page = projected
-        .into_iter()
-        .skip(skip)
-        .take(limit.unwrap_or(usize::MAX));
-    let Some(filter) = &p.filter else {
-        return Ok(page.map(|(values, _)| values).collect());
-    };
-    let mut out = Vec::new();
-    let mut aliases = HashMap::new();
-    for (values, sources) in page {
-        fill(&values, &mut aliases);
-        let row: &Row = match sources.first() {
-            Some(&first) if !projection_only => &rows[first],
-            _ => &empty,
-        };
-        let scope = Scope {
-            aliases: Some(&aliases),
-            ..Scope::new(row, slots)
-        };
-        if truth(&cx.eval(filter, &scope, None)?, "WHERE")? == Some(true) {
-            out.push(values);
+
+    /// The rows for which `filter` is true.
+    #[inline(never)]
+    fn filtered(
+        &self,
+        filter: &Expr,
+        rows: impl Iterator<Item = (Vec<V>, Vec<usize>)>,
+    ) -> Result<Vec<Vec<V>>> {
+        let mut out = Vec::new();
+        let mut columns = HashMap::new();
+        for (values, sources) in rows {
+            name_columns(&self.p.items, &values, &mut columns);
+            let scope = Scope {
+                aliases: Some(&columns),
+                ..Scope::new(self.source(&sources), self.slots)
+            };
+            if truth(&self.cx.eval(filter, &scope, None)?, "WHERE")? == Some(true) {
+                out.push(values);
+            }
         }
+        Ok(out)
     }
-    Ok(out)
 }
 
 /// Whether subquery `k` has a result on the row of `scope`.
+#[inline(never)]
 pub(crate) fn exists<G: GraphView>(cx: &Cx<'_, G>, k: usize, scope: &Scope<'_>) -> Result<bool> {
     let program = cx
         .program
@@ -1111,11 +1310,7 @@ pub(crate) fn exists<G: GraphView>(cx: &Cx<'_, G>, k: usize, scope: &Scope<'_>) 
         .expect("subqueries are planned before anything runs");
     let mut row: Row = vec![None; sub.plan.layouts[0].width()];
     for (name, slot) in &sub.imports {
-        row[*slot] = Some(
-            scope
-                .lookup(name)?
-                .ok_or_else(|| err(format!("variable `{name}` is used before it is bound")))?,
-        );
+        row[*slot] = Some(scope.value(name)?.clone());
     }
     let mut results = Vec::new();
     let (_, reached) = run_reads(cx, &sub.plan, 0, vec![row], &mut results, true)?;

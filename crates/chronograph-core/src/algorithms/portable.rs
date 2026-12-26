@@ -98,7 +98,7 @@ fn ln_near_one(f: f64, e: f64) -> f64 {
 }
 
 /// The exponential function.
-pub(super) fn exp(x: f64) -> f64 {
+pub(crate) fn exp(x: f64) -> f64 {
     if x.is_nan() {
         return x;
     }

@@ -6,7 +6,7 @@
 //! documented semantics (row order, MERGE row by row, atomic SET with conflicts, DELETE
 //! constraints, generated IDs, label and weight mapping, counters).
 //!
-//! `CHRONOGRAPH_PROPTEST_CASES` sets the number of statements (default 400) and
+//! `CHRONOGRAPH_PROPTEST_CASES` sets the number of statements (default 1,000) and
 //! `CHRONOGRAPH_PROPTEST_SEED` the seed.
 
 mod common;
@@ -82,7 +82,9 @@ enum Mv {
     Null,
     Int(i64),
     Node(String),
-    Edge(String, String),
+    /// An edge and how often the statement had deleted an edge between its ends when this
+    /// reference was taken: another one created since then is not the edge it means.
+    Edge(String, String, u64),
 }
 
 #[derive(Clone, Debug)]
@@ -99,6 +101,8 @@ enum SetI {
     Prop(&'static str, &'static str, Ex),
     Plus(&'static str, Vec<(&'static str, Ex)>),
     Replace(&'static str, Vec<(&'static str, Ex)>),
+    /// `a = b`, or `a += b` (`true`), for the variables of two elements.
+    Copy(&'static str, &'static str, bool),
     Label(&'static str, &'static str),
 }
 
@@ -143,9 +147,28 @@ enum Clause {
         on_create: Vec<SetI>,
         on_match: Vec<SetI>,
     },
+    /// `MERGE (a)-[r:T {p: ..., weight: ...}]->(b)` between bound nodes.
+    MergeEdge {
+        a: &'static str,
+        b: &'static str,
+        r: &'static str,
+        prop: Option<Ex>,
+        weight: Option<Ex>,
+        on_create: Vec<SetI>,
+        on_match: Vec<SetI>,
+    },
+    /// `FOREACH (var IN [items] | body)`.
+    Foreach {
+        var: &'static str,
+        items: Vec<Ex>,
+        body: Vec<Clause>,
+    },
+    /// `WITH` of variables.
+    With(Vec<&'static str>),
     Set(Vec<SetI>),
     Remove(Vec<RemI>),
-    Delete(bool, Vec<&'static str>),
+    /// `DELETE` or `DETACH DELETE` (`true`) of variables, one by one or (`true`) as a list.
+    Delete(bool, Vec<&'static str>, bool),
     Return(Vec<Ex>),
     Count,
 }
@@ -175,6 +198,7 @@ fn set_text(items: &[SetI]) -> String {
             SetI::Prop(v, k, e) => format!("{v}.{k} = {}", ex_text(e)),
             SetI::Plus(v, m) => format!("{v} += {}", map_text(m)),
             SetI::Replace(v, m) => format!("{v} = {}", map_text(m)),
+            SetI::Copy(v, s, plus) => format!("{v} {}= {s}", if *plus { "+" } else { "" }),
             SetI::Label(v, l) => format!("{v}:{l}"),
         })
         .collect::<Vec<_>>()
@@ -247,6 +271,32 @@ fn text(clauses: &[Clause]) -> String {
                 }
                 t
             }
+            Clause::MergeEdge {
+                a,
+                b,
+                r,
+                prop,
+                weight,
+                on_create,
+                on_match,
+            } => {
+                let props = prop.iter().map(|x| ("p", x.clone()));
+                let weight = weight.iter().map(|x| ("weight", x.clone()));
+                let map: Vec<(&str, Ex)> = props.chain(weight).collect();
+                let mut t = format!("MERGE ({a})-[{r}:T {}]->({b})", map_text(&map));
+                if !on_create.is_empty() {
+                    t += &format!(" ON CREATE SET {}", set_text(on_create));
+                }
+                if !on_match.is_empty() {
+                    t += &format!(" ON MATCH SET {}", set_text(on_match));
+                }
+                t
+            }
+            Clause::Foreach { var, items, body } => {
+                let items: Vec<String> = items.iter().map(ex_text).collect();
+                format!("FOREACH ({var} IN [{}] | {})", items.join(", "), text(body))
+            }
+            Clause::With(vars) => format!("WITH {}", vars.join(", ")),
             Clause::Set(items) => format!("SET {}", set_text(items)),
             Clause::Remove(items) => format!(
                 "REMOVE {}",
@@ -259,11 +309,15 @@ fn text(clauses: &[Clause]) -> String {
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
-            Clause::Delete(detach, vars) => format!(
-                "{}DELETE {}",
-                if *detach { "DETACH " } else { "" },
-                vars.join(", ")
-            ),
+            Clause::Delete(detach, vars, listed) => {
+                let detach = if *detach { "DETACH " } else { "" };
+                let targets = vars.join(", ");
+                if *listed {
+                    format!("{detach}DELETE [{targets}, null]")
+                } else {
+                    format!("{detach}DELETE {targets}")
+                }
+            }
             Clause::Return(items) => format!(
                 "RETURN {}",
                 items
@@ -292,18 +346,53 @@ struct Interp {
     /// IDs of the nodes at the start of the statement, and those it created.
     taken: BTreeSet<String>,
     next_id: u64,
+    /// How often an edge between two nodes was deleted.
+    deleted: BTreeMap<(String, String), u64>,
 }
 
 impl Interp {
+    fn new(m: &Model) -> Self {
+        Interp {
+            taken: m.nodes.keys().cloned().collect(),
+            next_id: m.nodes.len() as u64,
+            m: m.clone(),
+            counters: UpdateCounters::default(),
+            deleted: BTreeMap::new(),
+        }
+    }
+
+    /// The value of a variable: null if it names an element that was deleted, however many
+    /// clauses, iterations and rows ago.
+    fn look(&self, row: &Row, v: &str) -> Mv {
+        match &row[v] {
+            Mv::Node(id) if !self.m.nodes.contains_key(id) => Mv::Null,
+            Mv::Edge(a, b, n)
+                if self.edge((a.clone(), b.clone())) != Mv::Edge(a.clone(), b.clone(), *n) =>
+            {
+                Mv::Null
+            }
+            value => value.clone(),
+        }
+    }
+
+    /// The edge between two nodes as it is now, or null without one.
+    fn edge(&self, key: (String, String)) -> Mv {
+        if !self.m.edges.contains_key(&key) {
+            return Mv::Null;
+        }
+        let deleted = self.deleted.get(&key).copied().unwrap_or(0);
+        Mv::Edge(key.0, key.1, deleted)
+    }
+
     fn eval(&self, e: &Ex, row: &Row) -> Mv {
         match e {
             Ex::Int(k) => Mv::Int(*k),
             Ex::Null => Mv::Null,
-            Ex::Var(v) => row[v].clone(),
+            Ex::Var(v) => self.look(row, v),
             Ex::Prop(v, k) => {
-                let attrs = match &row[v] {
-                    Mv::Node(id) => self.m.nodes.get(id),
-                    Mv::Edge(a, b) => self.m.edges.get(&(a.clone(), b.clone())).map(|e| &e.1),
+                let attrs = match self.look(row, v) {
+                    Mv::Node(id) => self.m.nodes.get(&id),
+                    Mv::Edge(a, b, _) => self.m.edges.get(&(a, b)).map(|e| &e.1),
                     _ => None,
                 };
                 match attrs.and_then(|a| a.get(*k)) {
@@ -379,86 +468,131 @@ impl Interp {
         1
     }
 
-    /// One atomic SET (or ON CREATE / ON MATCH SET) over `rows`.
+    /// One atomic SET (or ON CREATE / ON MATCH SET) over `rows`: what every item demands of the
+    /// properties of an element, then for each property whether all demands agree.
     fn set(&mut self, items: &[SetI], rows: &[Row]) -> Result<(), Fail> {
-        // (element, key) -> value (None removes); labels to add per node.
-        let mut writes: BTreeMap<(Mv2, &str), Option<Value>> = BTreeMap::new();
+        #[derive(Default)]
+        struct Demands {
+            /// Properties set one by one (`None`: to null).
+            single: Vec<(String, Option<Value>)>,
+            /// Maps that replace every property.
+            whole: Vec<BTreeMap<String, Option<Value>>>,
+        }
+        let mut demands: BTreeMap<Mv2, Demands> = BTreeMap::new();
         let mut labels: BTreeMap<String, Vec<&str>> = BTreeMap::new();
-        let mut assign = |e: &Mv2, k: &'static str, v: Option<Value>| -> Result<(), Fail> {
-            if let Mv2::Edge(..) = e
-                && k == "weight"
-                && !matches!(v, Some(Value::Int(w)) if w >= 0)
-            {
-                return Err(Fail("invalid weight".into()));
-            }
-            match writes.get(&(e.clone(), k)) {
-                Some(old) if *old != v => Err(Fail("conflicting SET".into())),
-                Some(_) => Ok(()),
-                None => {
-                    writes.insert((e.clone(), k), v);
-                    Ok(())
-                }
-            }
-        };
         for row in rows {
             for item in items {
                 let var = match item {
                     SetI::Prop(v, ..)
                     | SetI::Plus(v, _)
                     | SetI::Replace(v, _)
+                    | SetI::Copy(v, ..)
                     | SetI::Label(v, _) => v,
                 };
-                let Some(e) = Mv2::of(&row[var]) else {
+                let Some(e) = Mv2::of(&self.look(row, var)) else {
                     continue;
                 };
-                let value = |x: Mv| match x {
+                let value = |x: &Ex| match self.eval(x, row) {
                     Mv::Int(k) => Some(Value::Int(k)),
                     _ => None,
                 };
+                let written = |map: &[(&'static str, Ex)]| -> BTreeMap<String, Option<Value>> {
+                    map.iter().map(|(k, x)| (k.to_string(), value(x))).collect()
+                };
+                let of = demands.entry(e.clone()).or_default();
                 match item {
-                    SetI::Prop(_, k, x) => assign(&e, k, value(self.eval(x, row)))?,
-                    SetI::Plus(_, map) => {
-                        for (k, x) in map {
-                            assign(&e, k, value(self.eval(x, row)))?;
+                    SetI::Prop(_, k, x) => of.single.push((k.to_string(), value(x))),
+                    SetI::Plus(_, map) => of.single.extend(written(map)),
+                    SetI::Replace(_, map) => of.whole.push(written(map)),
+                    SetI::Copy(_, source, plus) => {
+                        // Labels, types and weights are no properties to copy; an attribute
+                        // that happens to be called `weight` is one for a node only, since the
+                        // property of that name is the weight of a relationship.
+                        let (attrs, skip): (&Props, &[&str]) =
+                            match (Mv2::of(&self.look(row, source)), &e) {
+                                (Some(Mv2::Node(id)), _) => {
+                                    (&self.m.nodes[&id], &["label", "labels"])
+                                }
+                                (Some(Mv2::Edge(a, b)), Mv2::Node(_)) => {
+                                    (&self.m.edges[&(a, b)].1, &["type"])
+                                }
+                                (Some(Mv2::Edge(a, b)), Mv2::Edge(..)) => {
+                                    (&self.m.edges[&(a, b)].1, &["type", "weight"])
+                                }
+                                (None, _) if *plus => continue,
+                                (None, _) => return Err(Fail("SET = null".into())),
+                            };
+                        let copied = attrs.iter().filter(|(k, _)| !skip.contains(&k.as_str()));
+                        let copied = copied.map(|(k, v)| (k.clone(), Some(v.clone())));
+                        if *plus {
+                            of.single.extend(copied);
+                        } else {
+                            of.whole.push(copied.collect());
                         }
                     }
-                    SetI::Replace(_, map) => {
-                        let (current, kept): (&Props, &[&str]) = match &e {
-                            Mv2::Node(id) => (&self.m.nodes[id], &["label", "labels"]),
-                            Mv2::Edge(a, b) => {
-                                (&self.m.edges[&(a.clone(), b.clone())].1, &["type"])
-                            }
+                    SetI::Label(_, l) => {
+                        let Mv2::Node(id) = &e else {
+                            return Err(Fail("label on a relationship".into()));
                         };
-                        let stale: Vec<&'static str> = KEYS
-                            .iter()
-                            .copied()
-                            .filter(|k| current.contains_key(*k) && !kept.contains(k))
-                            .filter(|k| !map.iter().any(|(m, _)| m == k))
-                            .collect();
-                        for k in stale {
-                            assign(&e, k, None)?;
-                        }
-                        for (k, x) in map {
-                            assign(&e, k, value(self.eval(x, row)))?;
+                        let list = labels.entry(id.clone()).or_default();
+                        if !list.contains(l) {
+                            list.push(l);
                         }
                     }
-                    SetI::Label(_, l) => match &e {
-                        Mv2::Node(id) => {
-                            let list = labels.entry(id.clone()).or_default();
-                            if !list.contains(l) {
-                                list.push(l);
-                            }
-                        }
-                        Mv2::Edge(..) => return Err(Fail("label on a relationship".into())),
-                    },
                 }
+            }
+        }
+        // (element, key) -> value (None removes).
+        let mut writes: Vec<((Mv2, String), Option<Value>)> = Vec::new();
+        for (e, Demands { single, whole }) in demands {
+            let (current, kept): (&Props, &[&str]) = match &e {
+                Mv2::Node(id) => (&self.m.nodes[id], &["label", "labels"]),
+                Mv2::Edge(a, b) => (
+                    &self.m.edges[&(a.clone(), b.clone())].1,
+                    &["type", "weight"],
+                ),
+            };
+            let mut keys: BTreeSet<&String> = single.iter().map(|(k, _)| k).collect();
+            keys.extend(whole.iter().flat_map(|m| m.keys()));
+            if !whole.is_empty() {
+                keys.extend(current.keys());
+            }
+            for k in keys {
+                let mut wanted: Vec<Option<Value>> = Vec::new();
+                wanted.extend(
+                    single
+                        .iter()
+                        .filter(|(x, _)| x == k)
+                        .map(|(_, v)| v.clone()),
+                );
+                for map in &whole {
+                    match map.get(k) {
+                        Some(v) => wanted.push(v.clone()),
+                        // Left out: null, unless it is no property.
+                        None if !kept.contains(&k.as_str()) => wanted.push(None),
+                        None => {}
+                    }
+                }
+                let Some(first) = wanted.first() else {
+                    continue;
+                };
+                if matches!(e, Mv2::Edge(..))
+                    && k == "weight"
+                    && !matches!(first, Some(Value::Int(w)) if *w >= 0)
+                {
+                    return Err(Fail("invalid weight".into()));
+                }
+                if wanted.iter().any(|v| v != first) {
+                    return Err(Fail("conflicting SET".into()));
+                }
+                writes.push(((e.clone(), k.clone()), first.clone()));
             }
         }
         for ((e, k), v) in writes {
             match e {
                 Mv2::Node(id) => {
                     let attrs = self.m.nodes.get_mut(&id).unwrap();
-                    if write(attrs, k, v) {
+                    if write(attrs, &k, v) {
                         self.counters.properties_set += 1;
                     }
                 }
@@ -472,7 +606,7 @@ impl Interp {
                             edge.0 = w as u64;
                             self.counters.properties_set += 1;
                         }
-                    } else if write(&mut edge.1, k, v) {
+                    } else if write(&mut edge.1, &k, v) {
                         self.counters.properties_set += 1;
                     }
                 }
@@ -515,292 +649,355 @@ impl Interp {
         let mut rows: Vec<Row> = vec![Row::new()];
         for c in clauses {
             rows = match c {
-                Clause::MatchNode {
-                    optional,
-                    var,
-                    label,
-                    prop,
-                } => {
-                    let mut out = Vec::new();
-                    for row in rows {
-                        let candidates: Vec<String> = match row.get(var) {
-                            Some(Mv::Node(id)) => vec![id.clone()],
-                            Some(_) => Vec::new(),
-                            None => self.m.nodes.keys().cloned().collect(),
-                        };
-                        let mut found = false;
-                        for id in candidates {
-                            if self.node_fits(&id, *label, *prop) {
-                                found = true;
-                                let mut r = row.clone();
-                                r.insert(var, Mv::Node(id));
-                                out.push(r);
-                            }
-                        }
-                        if !found && *optional {
-                            let mut r = row.clone();
-                            r.entry(var).or_insert(Mv::Null);
-                            out.push(r);
-                        }
-                    }
-                    out
-                }
-                Clause::MatchEdge { a, r, b, ty } => {
-                    let mut out = Vec::new();
-                    for row in rows {
-                        let starts: Vec<String> = match row.get(a) {
-                            Some(Mv::Node(id)) => vec![id.clone()],
-                            Some(_) => Vec::new(),
-                            None => self.m.nodes.keys().cloned().collect(),
-                        };
-                        for s in starts {
-                            for (n, key) in self.m.out(&s) {
-                                if let Some(t) = ty
-                                    && self.m.edges[&key].1.get("type") != Some(&Value::from(*t))
-                                {
-                                    continue;
-                                }
-                                if let Some(bound) = row.get(b)
-                                    && *bound != Mv::Node(n.clone())
-                                {
-                                    continue;
-                                }
-                                let mut x = row.clone();
-                                x.insert(a, Mv::Node(s.clone()));
-                                x.insert(r, Mv::Edge(key.0, key.1));
-                                x.insert(b, Mv::Node(n));
-                                out.push(x);
-                            }
-                        }
-                    }
-                    out
-                }
-                Clause::Unwind(items, var) => {
-                    let mut out = Vec::new();
-                    for row in rows {
-                        for item in items {
-                            let mut x = row.clone();
-                            x.insert(var, item.map_or(Mv::Null, Mv::Int));
-                            out.push(x);
-                        }
-                    }
-                    out
-                }
-                Clause::CreateNode { var, label, props } => {
-                    let mut out = Vec::new();
-                    for mut row in rows {
-                        let id = self.create_node(*label, props, &row, false)?;
-                        row.insert(var, Mv::Node(id));
-                        out.push(row);
-                    }
-                    out
-                }
-                Clause::CreateEdge {
-                    a,
-                    b,
-                    r,
-                    props,
-                    weight,
-                } => {
-                    let mut out = Vec::new();
-                    for mut row in rows {
-                        let (Mv::Node(u), Mv::Node(v)) = (&row[a], &row[b]) else {
-                            return Err(Fail("CREATE at a null node".into()));
-                        };
-                        let key = self.m.key(u, v);
-                        let mut attrs = Props::new();
-                        for (k, x) in props {
-                            if let Mv::Int(v) = self.eval(x, &row) {
-                                attrs.insert((*k).into(), Value::Int(v));
-                            }
-                        }
-                        let w = match weight.as_ref().map(|w| self.eval(w, &row)) {
-                            Some(Mv::Int(w)) if w < 0 => {
-                                return Err(Fail("negative weight".into()));
-                            }
-                            Some(Mv::Int(w)) => Some(w as u64),
-                            _ => None,
-                        };
-                        if self.m.edges.contains_key(&key) {
-                            return Err(Fail("edge exists".into()));
-                        }
-                        self.counters.edges_created += 1;
-                        self.counters.properties_set += attrs.len() as u64 + u64::from(w.is_some());
-                        attrs.insert("type".into(), Value::from("T"));
-                        self.m.edges.insert(key.clone(), (w.unwrap_or(1), attrs));
-                        if let Some(r) = r {
-                            row.insert(r, Mv::Edge(key.0, key.1));
-                        }
-                        out.push(row);
-                    }
-                    out
-                }
-                Clause::Merge {
-                    var,
-                    label,
-                    key,
-                    value,
-                    on_create,
-                    on_match,
-                } => {
-                    let mut out = Vec::new();
-                    for mut row in rows {
-                        let want = self.eval(value, &row);
-                        let found: Vec<String> = match want {
-                            Mv::Int(v) => self
-                                .m
-                                .nodes
-                                .keys()
-                                .filter(|id| self.node_fits(id, Some(label), Some((key, v))))
-                                .cloned()
-                                .collect(),
-                            _ => Vec::new(),
-                        };
-                        if found.is_empty() {
-                            let id =
-                                self.create_node(Some(label), &[(key, value.clone())], &row, true)?;
-                            row.insert(var, Mv::Node(id));
-                            self.set(on_create, std::slice::from_ref(&row))?;
-                            out.push(row);
-                        } else {
-                            let matched: Vec<Row> = found
-                                .into_iter()
-                                .map(|id| {
-                                    let mut r = row.clone();
-                                    r.insert(var, Mv::Node(id));
-                                    r
-                                })
-                                .collect();
-                            self.set(on_match, &matched)?;
-                            out.extend(matched);
-                        }
-                    }
-                    out
-                }
-                Clause::Set(items) => {
-                    self.set(items, &rows)?;
-                    rows
-                }
-                Clause::Remove(items) => {
-                    let mut removals: BTreeSet<(Mv2, &str)> = BTreeSet::new();
-                    let mut labels: BTreeMap<String, Vec<&str>> = BTreeMap::new();
-                    for row in &rows {
-                        for item in items {
-                            match item {
-                                RemI::Prop(v, k) => {
-                                    if let Some(e) = Mv2::of(&row[v]) {
-                                        if matches!(e, Mv2::Edge(..)) && *k == "weight" {
-                                            return Err(Fail("REMOVE weight".into()));
-                                        }
-                                        removals.insert((e, k));
-                                    }
-                                }
-                                RemI::Label(v, l) => match Mv2::of(&row[v]) {
-                                    Some(Mv2::Node(id)) => {
-                                        let list = labels.entry(id).or_default();
-                                        if !list.contains(l) {
-                                            list.push(l);
-                                        }
-                                    }
-                                    Some(Mv2::Edge(..)) => {
-                                        return Err(Fail("label on a relationship".into()));
-                                    }
-                                    None => {}
-                                },
-                            }
-                        }
-                    }
-                    for (e, k) in removals {
-                        let attrs = match e {
-                            Mv2::Node(id) => self.m.nodes.get_mut(&id).unwrap(),
-                            Mv2::Edge(a, b) => &mut self.m.edges.get_mut(&(a, b)).unwrap().1,
-                        };
-                        if attrs.remove(k).is_some() {
-                            self.counters.properties_set += 1;
-                        }
-                    }
-                    for (id, ls) in labels {
-                        for l in ls {
-                            self.counters.labels_removed += self.remove_label(&id, l);
-                        }
-                    }
-                    rows
-                }
-                Clause::Delete(detach, vars) => {
-                    let mut nodes = BTreeSet::new();
-                    let mut edges = BTreeSet::new();
-                    for row in &rows {
-                        for v in vars {
-                            match &row[v] {
-                                Mv::Node(id) => {
-                                    nodes.insert(id.clone());
-                                }
-                                Mv::Edge(a, b) => {
-                                    edges.insert((a.clone(), b.clone()));
-                                }
-                                Mv::Null => {}
-                                Mv::Int(_) => return Err(Fail("DELETE of an integer".into())),
-                            }
-                        }
-                    }
-                    for n in &nodes {
-                        for e in self.m.incident(n) {
-                            if *detach {
-                                edges.insert(e);
-                            } else if !edges.contains(&e) {
-                                return Err(Fail("node still has relationships".into()));
-                            }
-                        }
-                    }
-                    for e in &edges {
-                        if self.m.edges.remove(e).is_some() {
-                            self.counters.edges_deleted += 1;
-                        }
-                    }
-                    for n in &nodes {
-                        if self.m.nodes.remove(n).is_some() {
-                            self.counters.nodes_deleted += 1;
-                        }
-                    }
-                    for row in &mut rows {
-                        for v in row.values_mut() {
-                            let dead = match v {
-                                Mv::Node(id) => !self.m.nodes.contains_key(id),
-                                Mv::Edge(a, b) => {
-                                    !self.m.edges.contains_key(&(a.clone(), b.clone()))
-                                }
-                                _ => false,
-                            };
-                            if dead {
-                                *v = Mv::Null;
-                            }
-                        }
-                    }
-                    rows
-                }
                 Clause::Return(items) => {
+                    let value = |e: &Ex, row: &Row| match self.eval(e, row) {
+                        Mv::Null => Value::Null,
+                        Mv::Int(k) => Value::Int(k),
+                        Mv::Node(id) => Value::from(id.as_str()),
+                        Mv::Edge(a, b, _) => {
+                            Value::from(vec![Value::from(a.as_str()), Value::from(b.as_str())])
+                        }
+                    };
                     return Ok(rows
                         .iter()
-                        .map(|row| {
-                            items
-                                .iter()
-                                .map(|e| match self.eval(e, row) {
-                                    Mv::Null => Value::Null,
-                                    Mv::Int(k) => Value::Int(k),
-                                    Mv::Node(id) => Value::from(id.as_str()),
-                                    Mv::Edge(a, b) => Value::from(vec![
-                                        Value::from(a.as_str()),
-                                        Value::from(b.as_str()),
-                                    ]),
-                                })
-                                .collect()
-                        })
+                        .map(|row| items.iter().map(|e| value(e, row)).collect())
                         .collect());
                 }
                 Clause::Count => return Ok(vec![vec![Value::Int(rows.len() as i64)]]),
+                _ => self.step(c, rows)?,
             };
         }
         Ok(Vec::new())
+    }
+
+    /// The rows after one clause.
+    fn step(&mut self, c: &Clause, rows: Vec<Row>) -> Result<Vec<Row>, Fail> {
+        Ok(match c {
+            Clause::Return(_) | Clause::Count => unreachable!("the last clause"),
+            Clause::With(vars) => rows
+                .iter()
+                .map(|row| vars.iter().map(|v| (*v, self.look(row, v))).collect())
+                .collect(),
+            Clause::Foreach { var, items, body } => {
+                for row in &rows {
+                    let items: Vec<Mv> = items.iter().map(|e| self.eval(e, row)).collect();
+                    for item in items {
+                        let mut inner = row.clone();
+                        inner.insert(var, item);
+                        let mut inner = vec![inner];
+                        for c in body {
+                            inner = self.step(c, inner)?;
+                        }
+                    }
+                }
+                rows
+            }
+            Clause::MatchNode {
+                optional,
+                var,
+                label,
+                prop,
+            } => {
+                let mut out = Vec::new();
+                for row in rows {
+                    let bound = row.get(var).map(|_| self.look(&row, var));
+                    let candidates: Vec<String> = match bound {
+                        Some(Mv::Node(id)) => vec![id],
+                        Some(_) => Vec::new(),
+                        None => self.m.nodes.keys().cloned().collect(),
+                    };
+                    let mut found = false;
+                    for id in candidates {
+                        if self.node_fits(&id, *label, *prop) {
+                            found = true;
+                            let mut r = row.clone();
+                            r.insert(var, Mv::Node(id));
+                            out.push(r);
+                        }
+                    }
+                    if !found && *optional {
+                        let mut r = row.clone();
+                        r.entry(var).or_insert(Mv::Null);
+                        out.push(r);
+                    }
+                }
+                out
+            }
+            Clause::MatchEdge { a, r, b, ty } => {
+                let mut out = Vec::new();
+                for row in rows {
+                    let bound = |v: &str| row.get(v).map(|_| self.look(&row, v));
+                    let starts: Vec<String> = match bound(a) {
+                        Some(Mv::Node(id)) => vec![id],
+                        Some(_) => Vec::new(),
+                        None => self.m.nodes.keys().cloned().collect(),
+                    };
+                    for s in starts {
+                        for (n, key) in self.m.out(&s) {
+                            if let Some(t) = ty
+                                && self.m.edges[&key].1.get("type") != Some(&Value::from(*t))
+                            {
+                                continue;
+                            }
+                            if bound(b).is_some_and(|b| b != Mv::Node(n.clone())) {
+                                continue;
+                            }
+                            let mut x = row.clone();
+                            x.insert(a, Mv::Node(s.clone()));
+                            x.insert(r, self.edge(key));
+                            x.insert(b, Mv::Node(n));
+                            out.push(x);
+                        }
+                    }
+                }
+                out
+            }
+            Clause::Unwind(items, var) => {
+                let mut out = Vec::new();
+                for row in rows {
+                    for item in items {
+                        let mut x = row.clone();
+                        x.insert(var, item.map_or(Mv::Null, Mv::Int));
+                        out.push(x);
+                    }
+                }
+                out
+            }
+            Clause::CreateNode { var, label, props } => {
+                let mut out = Vec::new();
+                for mut row in rows {
+                    let id = self.create_node(*label, props, &row, false)?;
+                    row.insert(var, Mv::Node(id));
+                    out.push(row);
+                }
+                out
+            }
+            Clause::CreateEdge {
+                a,
+                b,
+                r,
+                props,
+                weight,
+            } => {
+                let mut out = Vec::new();
+                for mut row in rows {
+                    let (Mv::Node(u), Mv::Node(v)) = (self.look(&row, a), self.look(&row, b))
+                    else {
+                        return Err(Fail("CREATE at a null node".into()));
+                    };
+                    let key = self.m.key(&u, &v);
+                    let mut attrs = Props::new();
+                    for (k, x) in props {
+                        if let Mv::Int(v) = self.eval(x, &row) {
+                            attrs.insert((*k).into(), Value::Int(v));
+                        }
+                    }
+                    let w = match weight.as_ref().map(|w| self.eval(w, &row)) {
+                        Some(Mv::Int(w)) if w < 0 => {
+                            return Err(Fail("negative weight".into()));
+                        }
+                        Some(Mv::Int(w)) => Some(w as u64),
+                        _ => None,
+                    };
+                    if self.m.edges.contains_key(&key) {
+                        return Err(Fail("edge exists".into()));
+                    }
+                    self.counters.edges_created += 1;
+                    self.counters.properties_set += attrs.len() as u64 + u64::from(w.is_some());
+                    attrs.insert("type".into(), Value::from("T"));
+                    self.m.edges.insert(key.clone(), (w.unwrap_or(1), attrs));
+                    if let Some(r) = r {
+                        row.insert(r, self.edge(key));
+                    }
+                    out.push(row);
+                }
+                out
+            }
+            Clause::Merge {
+                var,
+                label,
+                key,
+                value,
+                on_create,
+                on_match,
+            } => {
+                let mut out = Vec::new();
+                for mut row in rows {
+                    let want = self.eval(value, &row);
+                    let found: Vec<String> = match want {
+                        Mv::Int(v) => self
+                            .m
+                            .nodes
+                            .keys()
+                            .filter(|id| self.node_fits(id, Some(label), Some((key, v))))
+                            .cloned()
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    if found.is_empty() {
+                        let id =
+                            self.create_node(Some(label), &[(key, value.clone())], &row, true)?;
+                        row.insert(var, Mv::Node(id));
+                        self.set(on_create, std::slice::from_ref(&row))?;
+                        out.push(row);
+                    } else {
+                        let matched: Vec<Row> = found
+                            .into_iter()
+                            .map(|id| {
+                                let mut r = row.clone();
+                                r.insert(var, Mv::Node(id));
+                                r
+                            })
+                            .collect();
+                        self.set(on_match, &matched)?;
+                        out.extend(matched);
+                    }
+                }
+                out
+            }
+            Clause::MergeEdge {
+                a,
+                b,
+                r,
+                prop,
+                weight,
+                on_create,
+                on_match,
+            } => {
+                let mut out = Vec::new();
+                for mut row in rows {
+                    let (Mv::Node(u), Mv::Node(v)) = (self.look(&row, a), self.look(&row, b))
+                    else {
+                        return Err(Fail("MERGE at a null node".into()));
+                    };
+                    let key = self.m.key(&u, &v);
+                    // A null property matches nothing and cannot be created; a weight is a
+                    // nonnegative integer.
+                    let int = |x: &Option<Ex>| match x.as_ref().map(|x| self.eval(x, &row)) {
+                        None => Ok(None),
+                        Some(Mv::Int(k)) => Ok(Some(k)),
+                        Some(_) => Err(Fail("MERGE with null".into())),
+                    };
+                    let (prop, weight) = (int(prop)?, int(weight)?);
+                    if weight.is_some_and(|w| w < 0) {
+                        return Err(Fail("negative weight".into()));
+                    }
+                    let fits = self.m.edges.get(&key).map(|(w, attrs)| {
+                        attrs.get("type") == Some(&Value::from("T"))
+                            && prop.is_none_or(|p| attrs.get("p") == Some(&Value::Int(p)))
+                            && weight.is_none_or(|x| x as u64 == *w)
+                    });
+                    let actions = match fits {
+                        Some(true) => on_match,
+                        Some(false) => return Err(Fail("edge exists".into())),
+                        None => {
+                            let mut attrs = Props::new();
+                            attrs.extend(prop.map(|p| ("p".to_string(), Value::Int(p))));
+                            self.counters.edges_created += 1;
+                            self.counters.properties_set +=
+                                attrs.len() as u64 + u64::from(weight.is_some());
+                            attrs.insert("type".into(), Value::from("T"));
+                            let weight = weight.map_or(1, |w| w as u64);
+                            self.m.edges.insert(key.clone(), (weight, attrs));
+                            on_create
+                        }
+                    };
+                    row.insert(r, self.edge(key));
+                    self.set(actions, std::slice::from_ref(&row))?;
+                    out.push(row);
+                }
+                out
+            }
+            Clause::Set(items) => {
+                self.set(items, &rows)?;
+                rows
+            }
+            Clause::Remove(items) => {
+                let mut removals: BTreeSet<(Mv2, &str)> = BTreeSet::new();
+                let mut labels: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+                for row in &rows {
+                    for item in items {
+                        match item {
+                            RemI::Prop(v, k) => {
+                                if let Some(e) = Mv2::of(&self.look(row, v)) {
+                                    if matches!(e, Mv2::Edge(..)) && *k == "weight" {
+                                        return Err(Fail("REMOVE weight".into()));
+                                    }
+                                    removals.insert((e, k));
+                                }
+                            }
+                            RemI::Label(v, l) => match Mv2::of(&self.look(row, v)) {
+                                Some(Mv2::Node(id)) => {
+                                    let list = labels.entry(id).or_default();
+                                    if !list.contains(l) {
+                                        list.push(l);
+                                    }
+                                }
+                                Some(Mv2::Edge(..)) => {
+                                    return Err(Fail("label on a relationship".into()));
+                                }
+                                None => {}
+                            },
+                        }
+                    }
+                }
+                for (e, k) in removals {
+                    let attrs = match e {
+                        Mv2::Node(id) => self.m.nodes.get_mut(&id).unwrap(),
+                        Mv2::Edge(a, b) => &mut self.m.edges.get_mut(&(a, b)).unwrap().1,
+                    };
+                    if attrs.remove(k).is_some() {
+                        self.counters.properties_set += 1;
+                    }
+                }
+                for (id, ls) in labels {
+                    for l in ls {
+                        self.counters.labels_removed += self.remove_label(&id, l);
+                    }
+                }
+                rows
+            }
+            Clause::Delete(detach, vars, _) => {
+                let mut nodes = BTreeSet::new();
+                let mut edges = BTreeSet::new();
+                for row in &rows {
+                    for v in vars {
+                        match self.look(row, v) {
+                            Mv::Node(id) => {
+                                nodes.insert(id);
+                            }
+                            Mv::Edge(a, b, _) => {
+                                edges.insert((a, b));
+                            }
+                            Mv::Null => {}
+                            Mv::Int(_) => return Err(Fail("DELETE of an integer".into())),
+                        }
+                    }
+                }
+                for n in &nodes {
+                    for e in self.m.incident(n) {
+                        if *detach {
+                            edges.insert(e);
+                        } else if !edges.contains(&e) {
+                            return Err(Fail("node still has relationships".into()));
+                        }
+                    }
+                }
+                for e in &edges {
+                    if self.m.edges.remove(e).is_some() {
+                        self.counters.edges_deleted += 1;
+                        *self.deleted.entry(e.clone()).or_default() += 1;
+                    }
+                }
+                for n in &nodes {
+                    if self.m.nodes.remove(n).is_some() {
+                        self.counters.nodes_deleted += 1;
+                    }
+                }
+                // (`look` finds that they are gone.)
+                rows
+            }
+        })
     }
 }
 
@@ -816,7 +1013,7 @@ impl Mv2 {
     fn of(v: &Mv) -> Option<Mv2> {
         match v {
             Mv::Node(id) => Some(Mv2::Node(id.clone())),
-            Mv::Edge(a, b) => Some(Mv2::Edge(a.clone(), b.clone())),
+            Mv::Edge(a, b, _) => Some(Mv2::Edge(a.clone(), b.clone())),
             _ => None,
         }
     }
@@ -877,6 +1074,10 @@ fn random_graph(rng: &mut Rng) -> (Model, Graph) {
             if rng.below(2) == 0 {
                 attrs.insert("p".into(), Value::Int(rng.below(4) as i64));
             }
+            // An attribute that is called `weight`, which is not the weight.
+            if rng.below(3) == 0 {
+                attrs.insert("weight".into(), Value::Int(rng.below(9) as i64));
+            }
             m.edges.insert(key, (rng.below(5), attrs));
         }
     }
@@ -892,6 +1093,115 @@ fn random_graph(rng: &mut Rng) -> (Model, Graph) {
     (m, g)
 }
 
+type Vars = Vec<&'static str>;
+
+fn random_ex(rng: &mut Rng, nodes: &[&'static str], ints: &[&'static str]) -> Ex {
+    match rng.below(6) {
+        0 => Ex::Null,
+        1 if !ints.is_empty() => Ex::Var(rng.pick::<&str>(ints)),
+        2 | 3 if !nodes.is_empty() => {
+            let p = Ex::Prop(rng.pick::<&str>(nodes), rng.pick::<&str>(&KEYS));
+            if rng.below(2) == 0 {
+                Ex::Add(Box::new(p), 1)
+            } else {
+                p
+            }
+        }
+        _ => Ex::Int(rng.below(4) as i64),
+    }
+}
+
+/// One or two items of `SET` on `targets`: the nodes among them are in `nodes`.
+fn random_set(
+    rng: &mut Rng,
+    targets: &[&'static str],
+    nodes: &[&'static str],
+    ints: &[&'static str],
+) -> Vec<SetI> {
+    let mut items = Vec::new();
+    for _ in 0..1 + rng.below(2) {
+        let t = *rng.pick(targets);
+        let is_node = nodes.contains(&t);
+        let key = if !is_node && rng.below(4) == 0 {
+            "weight"
+        } else {
+            *rng.pick(&KEYS)
+        };
+        items.push(match rng.below(7) {
+            0 => SetI::Plus(t, vec![(key, random_ex(rng, nodes, ints))]),
+            1 => SetI::Replace(t, vec![(*rng.pick(&KEYS), random_ex(rng, nodes, ints))]),
+            2 if is_node => SetI::Label(t, rng.pick::<&str>(&LABELS)),
+            3 | 4 => SetI::Copy(t, rng.pick(targets), rng.below(2) == 0),
+            _ => SetI::Prop(t, key, random_ex(rng, nodes, ints)),
+        });
+    }
+    items
+}
+
+/// A `FOREACH` over nodes, relationships or numbers, whose body changes, deletes and creates
+/// elements again and may have another one inside.
+fn random_foreach(rng: &mut Rng, nodes: &Vars, rels: &Vars, ints: &Vars, depth: usize) -> Clause {
+    let (var, new_node, new_rel) = [("f", "g", "h"), ("f2", "g2", "h2")][depth];
+    let (mut nodes, mut rels, mut ints) = (nodes.clone(), rels.clone(), ints.clone());
+    let kind = rng.below(5);
+    let pool = match kind {
+        0 => Vec::new(),
+        1 | 2 => rels.clone(),
+        _ => nodes.clone(),
+    };
+    let items = (0..1 + rng.below(3))
+        .map(|_| match rng.below(6) {
+            0 => Ex::Null,
+            _ if pool.is_empty() => Ex::Int(rng.below(4) as i64),
+            _ => Ex::Var(rng.pick::<&str>(&pool)),
+        })
+        .collect();
+    match kind {
+        _ if pool.is_empty() => ints.push(var),
+        1 | 2 => rels.push(var),
+        _ => nodes.push(var),
+    }
+    let mut body = Vec::new();
+    for _ in 0..1 + rng.below(3) {
+        let targets: Vars = nodes.iter().chain(&rels).copied().collect();
+        body.push(match rng.below(8) {
+            0 if !nodes.contains(&new_node) => {
+                nodes.push(new_node);
+                Clause::CreateNode {
+                    var: new_node,
+                    label: None,
+                    props: vec![("p", random_ex(rng, &nodes[..nodes.len() - 1], &ints))],
+                }
+            }
+            1 | 2 if !nodes.is_empty() && !rels.contains(&new_rel) => {
+                let (a, b) = (*rng.pick(&nodes), *rng.pick(&nodes));
+                rels.push(new_rel);
+                Clause::CreateEdge {
+                    a,
+                    b,
+                    r: Some(new_rel),
+                    props: Vec::new(),
+                    weight: None,
+                }
+            }
+            3 if depth == 0 => random_foreach(rng, &nodes, &rels, &ints, 1),
+            4 | 5 if !targets.is_empty() => {
+                Clause::Delete(rng.below(3) != 0, vec![*rng.pick(&targets)], false)
+            }
+            _ if !targets.is_empty() => Clause::Set(random_set(rng, &targets, &nodes, &ints)),
+            _ => continue,
+        });
+    }
+    if body.is_empty() {
+        body.push(Clause::CreateNode {
+            var: "i",
+            label: None,
+            props: Vec::new(),
+        });
+    }
+    Clause::Foreach { var, items, body }
+}
+
 /// A random statement whose variables are always in scope.
 fn random_statement(rng: &mut Rng) -> Vec<Clause> {
     let mut nodes: Vec<&'static str> = Vec::new();
@@ -899,44 +1209,6 @@ fn random_statement(rng: &mut Rng) -> Vec<Clause> {
     let mut ints: Vec<&'static str> = Vec::new();
     let fresh_nodes = ["a", "b", "c", "n", "m"];
     let mut clauses = Vec::new();
-    let ex = |rng: &mut Rng, nodes: &[&'static str], ints: &[&'static str]| -> Ex {
-        match rng.below(6) {
-            0 => Ex::Null,
-            1 if !ints.is_empty() => Ex::Var(rng.pick::<&str>(ints)),
-            2 | 3 if !nodes.is_empty() => {
-                let p = Ex::Prop(rng.pick::<&str>(nodes), rng.pick::<&str>(&KEYS));
-                if rng.below(2) == 0 {
-                    Ex::Add(Box::new(p), 1)
-                } else {
-                    p
-                }
-            }
-            _ => Ex::Int(rng.below(4) as i64),
-        }
-    };
-    let set_items = |rng: &mut Rng,
-                     targets: &[&'static str],
-                     nodes: &[&'static str],
-                     ints: &[&'static str],
-                     is_node: &dyn Fn(&str) -> bool|
-     -> Vec<SetI> {
-        let mut items = Vec::new();
-        for _ in 0..1 + rng.below(2) {
-            let t = *rng.pick(targets);
-            let key = if !is_node(t) && rng.below(4) == 0 {
-                "weight"
-            } else {
-                *rng.pick(&KEYS)
-            };
-            items.push(match rng.below(5) {
-                0 => SetI::Plus(t, vec![(key, ex(rng, nodes, ints))]),
-                1 => SetI::Replace(t, vec![(*rng.pick(&KEYS), ex(rng, nodes, ints))]),
-                2 if is_node(t) => SetI::Label(t, rng.pick::<&str>(&LABELS)),
-                _ => SetI::Prop(t, key, ex(rng, nodes, ints)),
-            });
-        }
-        items
-    };
     let steps = 1 + rng.below(4);
     for _ in 0..steps {
         let unused: Vec<&'static str> = fresh_nodes
@@ -944,8 +1216,7 @@ fn random_statement(rng: &mut Rng) -> Vec<Clause> {
             .copied()
             .filter(|v| !nodes.contains(v))
             .collect();
-        let is_node = |v: &str| fresh_nodes.contains(&v);
-        let choice = rng.below(11);
+        let choice = rng.below(17);
         let clause = match choice {
             0 | 1 if !unused.is_empty() => {
                 let var = *rng.pick(&unused);
@@ -978,7 +1249,7 @@ fn random_statement(rng: &mut Rng) -> Vec<Clause> {
             4 if !unused.is_empty() => {
                 let var = *rng.pick(&unused);
                 let props = (0..rng.below(3))
-                    .map(|_| (*rng.pick(&KEYS), ex(rng, &nodes, &ints)))
+                    .map(|_| (*rng.pick(&KEYS), random_ex(rng, &nodes, &ints)))
                     .collect();
                 nodes.push(var);
                 Clause::CreateNode {
@@ -996,24 +1267,24 @@ fn random_statement(rng: &mut Rng) -> Vec<Clause> {
                     b,
                     r,
                     props: if rng.below(2) == 0 {
-                        vec![("p", ex(rng, &nodes, &ints))]
+                        vec![("p", random_ex(rng, &nodes, &ints))]
                     } else {
                         Vec::new()
                     },
-                    weight: (rng.below(3) == 0).then(|| ex(rng, &nodes, &ints)),
+                    weight: (rng.below(3) == 0).then(|| random_ex(rng, &nodes, &ints)),
                 }
             }
             6 if !unused.is_empty() => {
                 let var = *rng.pick(&unused);
-                let value = ex(rng, &nodes, &ints);
+                let value = random_ex(rng, &nodes, &ints);
                 nodes.push(var);
                 let on_create = if rng.below(2) == 0 {
-                    set_items(rng, &[var], &nodes, &ints, &is_node)
+                    random_set(rng, &[var], &nodes, &ints)
                 } else {
                     Vec::new()
                 };
                 let on_match = if rng.below(2) == 0 {
-                    set_items(rng, &[var], &nodes, &ints, &is_node)
+                    random_set(rng, &[var], &nodes, &ints)
                 } else {
                     Vec::new()
                 };
@@ -1026,14 +1297,46 @@ fn random_statement(rng: &mut Rng) -> Vec<Clause> {
                     on_match,
                 }
             }
+            13 | 14 => random_foreach(rng, &nodes, &rels, &ints, 0),
+            15 if !nodes.is_empty() || !rels.is_empty() || !ints.is_empty() => {
+                // Some of the variables, at least the first; the others are out of scope.
+                let all: Vars = nodes.iter().chain(&rels).chain(&ints).copied().collect();
+                let kept = |v: &&'static str| *v == all[0] || rng.below(3) != 0;
+                let kept: Vars = all.iter().copied().filter(kept).collect();
+                for scope in [&mut nodes, &mut rels, &mut ints] {
+                    scope.retain(|v| kept.contains(v));
+                }
+                Clause::With(kept)
+            }
+            10..=12 if !nodes.is_empty() && !rels.contains(&"t") => {
+                let (a, b) = (*rng.pick(&nodes), *rng.pick(&nodes));
+                rels.push("t");
+                let mut actions = || {
+                    if rng.below(2) == 0 {
+                        random_set(rng, &["t"], &nodes, &ints)
+                    } else {
+                        Vec::new()
+                    }
+                };
+                let (on_create, on_match) = (actions(), actions());
+                Clause::MergeEdge {
+                    a,
+                    b,
+                    r: "t",
+                    prop: (rng.below(3) == 0).then(|| random_ex(rng, &nodes, &ints)),
+                    weight: (rng.below(2) == 0).then(|| random_ex(rng, &nodes, &ints)),
+                    on_create,
+                    on_match,
+                }
+            }
             7 if !nodes.is_empty() || !rels.is_empty() => {
                 let targets: Vec<&'static str> = nodes.iter().chain(&rels).copied().collect();
-                Clause::Set(set_items(rng, &targets, &nodes, &ints, &is_node))
+                Clause::Set(random_set(rng, &targets, &nodes, &ints))
             }
             8 if !nodes.is_empty() || !rels.is_empty() => {
                 let targets: Vec<&'static str> = nodes.iter().chain(&rels).copied().collect();
                 let t = *rng.pick(&targets);
-                Clause::Remove(vec![if is_node(t) && rng.below(2) == 0 {
+                Clause::Remove(vec![if nodes.contains(&t) && rng.below(2) == 0 {
                     RemI::Label(t, rng.pick::<&str>(&LABELS))
                 } else {
                     RemI::Prop(
@@ -1053,7 +1356,7 @@ fn random_statement(rng: &mut Rng) -> Vec<Clause> {
                     vars.push(*rng.pick(&targets));
                 }
                 vars.dedup();
-                Clause::Delete(rng.below(2) == 0, vars)
+                Clause::Delete(rng.below(2) == 0, vars, rng.below(3) == 0)
             }
             _ => continue,
         };
@@ -1069,7 +1372,12 @@ fn random_statement(rng: &mut Rng) -> Vec<Clause> {
     }
     let last_writes = !matches!(
         clauses.last(),
-        Some(Clause::MatchNode { .. } | Clause::MatchEdge { .. } | Clause::Unwind(..))
+        Some(
+            Clause::MatchNode { .. }
+                | Clause::MatchEdge { .. }
+                | Clause::Unwind(..)
+                | Clause::With(_)
+        )
     );
     match rng.below(3) {
         0 => clauses.push(Clause::Count),
@@ -1126,7 +1434,7 @@ fn random_statements_match_the_reference_interpreter() {
     let cases: u64 = std::env::var("CHRONOGRAPH_PROPTEST_CASES")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(400);
+        .unwrap_or(1_000);
     let seed: u64 = std::env::var("CHRONOGRAPH_PROPTEST_SEED")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -1146,12 +1454,7 @@ fn random_statements_match_the_reference_interpreter() {
                 before, model,
                 "case {case} step {step}: the workspace and the model differ before {statement}"
             );
-            let mut interp = Interp {
-                taken: model.nodes.keys().cloned().collect(),
-                next_id: model.nodes.len() as u64,
-                m: model.clone(),
-                counters: UpdateCounters::default(),
-            };
+            let mut interp = Interp::new(&model);
             let expected = interp.run(&clauses);
             let got = execute(&mut g, &statement, &BTreeMap::new());
             match (expected, got) {

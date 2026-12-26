@@ -85,6 +85,120 @@ class Writes(unittest.TestCase):
             cg.execute(g, "RETURN 1", {1: 2})  # type: ignore[dict-item]
         self.assertEqual(g.commit("c", timestamp=2).commit_id, expected.commit("c", timestamp=2).commit_id)
 
+    def test_nesting_is_limited(self) -> None:
+        def nested(levels: int) -> str:
+            return "".join(f"FOREACH (x{i} IN [1] | " for i in range(levels)) + "CREATE (:T)" + ")" * levels
+
+        g = people().branch()
+        self.assertEqual(cg.execute(g, nested(127)).counters.nodes_created, 1)
+        for text in (nested(5_000), "CREATE (:T {k: " + "[" * 5_000 + "]" * 5_000 + "})"):
+            with self.assertRaisesRegex(cg.QuerySyntaxError, "nested more than 128 levels deep"):
+                cg.execute(g, text)
+        self.assertEqual(cg.execute(g, " ".join(f"CREATE (n{i})" for i in range(5_000))).counters.nodes_created, 5_000)
+        self.assertEqual(g.node_count, 5_003)
+
+    def test_delete_takes_lists(self) -> None:
+        s = cg.from_edges([("a", "b"), ("b", "c")], directed=True)
+        for text, rows, deleted in [
+            ("MATCH (n) WITH collect(n) AS ns DETACH DELETE ns RETURN ns", (([None] * 3,),), (3, 2)),
+            ("MATCH (a)-[rs*2]->(b) DELETE rs RETURN rs, a", (([None, None], "a"),), (0, 2)),
+            ("MATCH (a)-[r]->(b) DETACH DELETE [a, [null, a], r]", (), (2, 2)),
+        ]:
+            with self.subTest(text=text):
+                g = s.branch()
+                r = cg.execute(g, text)
+                self.assertEqual((r.rows, (r.counters.nodes_deleted, r.counters.edges_deleted)), (rows, deleted))
+                self.assertEqual((g.node_count, g.edge_count), (3 - deleted[0], 2 - deleted[1]))
+        g = s.branch()
+        g.add_node("pending")
+        for text in (
+            "MATCH (n) WITH collect(n) + [1] AS mixed DETACH DELETE mixed",
+            "MATCH (n) WITH collect(n) AS ns DELETE ns",
+            "MATCH (n) DELETE [1, 2]",
+        ):
+            with self.subTest(text=text), self.assertRaises(cg.InvalidValueError):
+                cg.execute(g, text)
+        self.assertEqual((g.node_count, g.edge_count), (4, 2))
+
+    def test_foreach_forgets_what_its_iterations_delete(self) -> None:
+        g = cg.Graph()
+        g.add_node("a", {"old": 1})
+        text = "MATCH (a) FOREACH (k IN [1, 2] | SET a.v = k DELETE CASE WHEN k = 1 THEN a END) RETURN a"
+        r = cg.execute(g, text)
+        self.assertEqual((r.rows, r.counters.nodes_deleted, g.node_count), (((None,),), 1, 0))
+        g = cg.from_edges([("a", "b")]).branch()
+        text = (
+            "MATCH (a)-[r]->(b) WHERE id(a) = 'a' "
+            "FOREACH (k IN [1] | DELETE r CREATE (a)-[:NEW]->(b)) SET r.note = 'old' RETURN r"
+        )
+        self.assertEqual(cg.execute(g, text).rows, ((None,),))
+        self.assertEqual(g.commit("").edges(data=True), [("a", "b", 1, {"type": "NEW"})])
+
+    def test_merge_matches_the_weighted_relationships_it_creates(self) -> None:
+        g = cg.Graph(directed=True)
+        text = "MERGE (a:A)-[r:T {weight: 3}]->(b:B) ON MATCH SET r.seen = true RETURN id(a), id(b), weight(r), r.seen"
+        for seen, created in ((None, 1), (True, 0), (True, 0)):
+            r = cg.execute(g, text)
+            self.assertEqual((r.rows, r.counters.edges_created), ((("0", "1", 3, seen),), created))
+        self.assertEqual(g.commit("").edges(data=True), [("0", "1", 3, {"type": "T", "seen": True})])
+        ends = "MATCH (a:A), (b:B) "
+        same = cg.execute(g, ends + "UNWIND [3, 3] AS w MERGE (a)-[r:T {weight: w}]->(b) RETURN weight(r)")
+        self.assertEqual((same.rows, same.counters.edges_created), (((3,), (3,)), 0))
+        with self.assertRaises(cg.EdgeExistsError):
+            cg.execute(g, ends + "MERGE (a)-[:T {weight: 4}]->(b)")
+        for w in (cg.Graph(), g):
+            with self.assertRaisesRegex(cg.InvalidValueError, "give it once"):
+                cg.execute(w, "MERGE (a:A)-[r:T {type: 'T'}]->(b:B) ON MATCH SET r.touched = true")
+        self.assertNotIn("touched", g.edge_attrs("0", "1"))
+
+    def test_replacing_maps_conflict_whatever_the_node_has(self) -> None:
+        for attrs in ({}, {"x": 2}, {"y": 0, "z": 1}):
+            g = cg.Graph()
+            g.add_node("a", attrs)
+            for text in ("UNWIND [{x: 1}, {y: 2}] AS v MATCH (n) SET n = v", "MATCH (n) SET n = {x: 1}, n.y = 2"):
+                with self.subTest(attrs=attrs, text=text):
+                    with self.assertRaisesRegex(cg.InvalidValueError, "conflicting SET"):
+                        cg.execute(g, text)
+                    self.assertEqual(g.node_attrs("a"), attrs)
+            cg.execute(g, "UNWIND [{x: 1}, {x: 1}] AS v MATCH (n) SET n = v")
+            self.assertEqual(g.node_attrs("a"), {"x": 1})
+            cg.execute(g, "UNWIND [{y: 1}, {z: 2}] AS v MATCH (n) SET n += v")
+            self.assertEqual(g.node_attrs("a"), {"x": 1, "y": 1, "z": 2})
+
+    def test_relationship_copies_keep_the_weight(self) -> None:
+        s = cg.from_edges([("a", "b", 4, {"type": "T", "weight": 7, "cost": 3})])
+        for clause, weight, attrs, changes in [
+            ("SET r = r", 4, {"type": "T", "weight": 7, "cost": 3}, 0),
+            ("SET r += r", 4, {"type": "T", "weight": 7, "cost": 3}, 0),
+            ("SET r = {cost: 2}", 4, {"type": "T", "weight": 7, "cost": 2}, 1),
+            ("SET r = {weight: 5}", 5, {"type": "T", "weight": 7}, 2),
+        ]:
+            with self.subTest(clause=clause):
+                g = s.branch()
+                r = cg.execute(g, f"MATCH (a)-[r]->(b) WHERE id(a) = 'a' {clause} RETURN weight(r), r.weight")
+                self.assertEqual(r.rows, ((weight, 7),))
+                self.assertEqual((g.weight("a", "b"), g.edge_attrs("a", "b")), (weight, attrs))
+                self.assertEqual(r.counters.properties_set, changes)
+                self.assertEqual(g.uncommitted, changes > 0)
+
+    def test_misplaced_aggregates_are_errors_whatever_the_graph(self) -> None:
+        statements = [
+            "MATCH (n {v: count(*)}) RETURN n",
+            "MATCH (n) UNWIND collect(n) AS x RETURN x",
+            "MATCH (n) SET n.v = count(*) RETURN n",
+            "MATCH (n) CREATE (x {v: count(*)}) RETURN x",
+            "MATCH (n) FOREACH (k IN collect(n) | DELETE k)",
+        ]
+        for nodes in ([], ["a"]):
+            g = cg.Graph()
+            g.add_nodes(nodes)
+            for text in statements:
+                with self.subTest(nodes=nodes, text=text), self.assertRaisesRegex(cg.InvalidValueError, "aggregate"):
+                    cg.execute(g, text)
+            self.assertEqual(list(g.commit("").nodes()), nodes)
+            r = cg.execute(g, "MATCH (n) WITH collect(n) AS ns UNWIND ns AS x RETURN x")
+            self.assertEqual(r.column("x"), nodes)
+
     def test_query_rejects_writes(self) -> None:
         s = people()
         for text, position in [("CREATE (n)", 0), ("MATCH (n) SET n.x = 1", 10), ("MATCH (é) DETACH DELETE é", 10)]:

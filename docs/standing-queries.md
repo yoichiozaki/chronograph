@@ -63,7 +63,7 @@ and `LIMIT` are applied when the result is read.
 pattern predicates and `EXISTS` subqueries make a query that standing queries do not maintain:
 it is evaluated from scratch on every version, `maintained` is `False`, and every `at` reports
 `mode == "rebuild"` with the construct in `stats["reason"]`. A relationship variable used twice
-is recomputed too.
+is recomputed too, and so are patterns with more than 128 nodes and relationships in total.
 
 ```python
 optional = cg.standing_query(v1, "MATCH (a) OPTIONAL MATCH (a)-->(b:Port) RETURN a, b", policy="dynamic")

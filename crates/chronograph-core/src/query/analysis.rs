@@ -3,10 +3,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::syntax::{Clause, ClauseKind, Expr, Pattern, RemoveItem, SetItem, SingleQuery};
+use super::syntax::{
+    BinOp, Clause, ClauseKind, Expr, NodePat, Pattern, RemoveItem, SetItem, SingleQuery,
+};
 use super::value::err;
 use crate::attrs::Value;
-use crate::error::Result;
+use crate::error::{Error, Result};
 
 pub(crate) const AGGREGATES: [&str; 6] = ["count", "sum", "avg", "min", "max", "collect"];
 
@@ -62,7 +64,10 @@ pub(crate) fn children(e: &Expr) -> Vec<&Expr> {
         | Expr::Not(x)
         | Expr::IsNull(x, _)
         | Expr::HasLabels(x, _) => vec![x],
-        Expr::Index(a, b) | Expr::Binary(_, a, b) => vec![a, b],
+        Expr::Index(a, b) => vec![a, b],
+        Expr::Chain(first, rest) | Expr::Compare(first, rest) => std::iter::once(&**first)
+            .chain(rest.iter().map(|(_, x)| x))
+            .collect(),
         Expr::Slice(x, a, b) => std::iter::once(&**x)
             .chain(a.as_deref())
             .chain(b.as_deref())
@@ -80,194 +85,199 @@ pub(crate) fn children(e: &Expr) -> Vec<&Expr> {
             .chain(whens.iter().flat_map(|(w, t)| [w, t]))
             .chain(default.as_deref())
             .collect(),
+        Expr::ListComp { .. } | Expr::Quantified { .. } => {
+            parts(e).into_iter().map(|(_, x)| x).collect()
+        }
+    }
+}
+
+/// The direct subexpressions of `e`, each with the variable that `e` binds in it: the condition
+/// and the result of a comprehension or quantifier see its variable, its list does not.
+pub(crate) fn parts(e: &Expr) -> Vec<(Option<&str>, &Expr)> {
+    match e {
         Expr::ListComp {
-            list, filter, map, ..
-        } => std::iter::once(&**list)
-            .chain(filter.as_deref())
-            .chain(map.as_deref())
+            var,
+            list,
+            filter,
+            map,
+        } => std::iter::once((None, &**list))
+            .chain(filter.as_deref().map(|x| (Some(var.as_str()), x)))
+            .chain(map.as_deref().map(|x| (Some(var.as_str()), x)))
             .collect(),
-        Expr::Quantified { list, pred, .. } => vec![list, pred],
+        Expr::Quantified {
+            var, list, pred, ..
+        } => vec![(None, list), (Some(var), pred)],
+        other => children(other).into_iter().map(|x| (None, x)).collect(),
+    }
+}
+
+/// The first aggregate function that `e` calls.
+fn aggregate_in(e: &Expr) -> Option<&str> {
+    match e {
+        Expr::Call { name, .. } if is_aggregate(name) => Some(name),
+        other => children(other).into_iter().find_map(aggregate_in),
     }
 }
 
 pub(crate) fn has_aggregate(e: &Expr) -> bool {
-    match e {
-        Expr::Call { name, args, .. } => is_aggregate(name) || args.iter().any(has_aggregate),
-        other => children(other).into_iter().any(has_aggregate),
+    aggregate_in(e).is_some()
+}
+
+/// The error for the aggregate `name` where there are no groups to aggregate.
+pub(crate) fn misplaced_aggregate(name: &str) -> Error {
+    err(format!(
+        "{name}() is an aggregate and is only allowed in RETURN, WITH and ORDER BY"
+    ))
+}
+
+/// Refuses aggregates in `e`, which is not part of a projection.
+pub(crate) fn no_aggregates(e: &Expr) -> Result<()> {
+    match aggregate_in(e) {
+        None => Ok(()),
+        Some(name) => Err(misplaced_aggregate(name)),
     }
 }
 
-/// Every subquery `e` tests (`EXISTS`), outside nested subqueries.
-pub(crate) fn subqueries(e: &Expr, out: &mut Vec<usize>) {
-    if let Expr::Exists(k) = e {
-        out.push(*k);
-    }
-    for c in children(e) {
-        subqueries(c, out);
-    }
-}
-
-/// The variables `e` reads that it does not bind itself (comprehension variables are bound
-/// inside their comprehension), each once, in order of appearance. `imports[k]` lists the
-/// outer variables subquery `k` reads.
-pub(crate) fn free_vars<'e>(e: &'e Expr, imports: &'e [Vec<String>], out: &mut Vec<&'e str>) {
+/// Calls `read` for every variable that `e` reads and does not bind itself, in order of
+/// appearance. `imports[k]` lists the outer variables subquery `k` reads.
+pub(crate) fn free_vars<'e>(
+    e: &'e Expr,
+    imports: &'e [Vec<String>],
+    read: &mut dyn FnMut(&'e str),
+) {
     fn walk<'e>(
         e: &'e Expr,
         imports: &'e [Vec<String>],
         bound: &mut Vec<&'e str>,
-        out: &mut Vec<&'e str>,
+        read: &mut dyn FnMut(&'e str),
     ) {
-        match e {
-            Expr::Var(v) => {
-                if !bound.contains(&v.as_str()) && !out.contains(&v.as_str()) {
-                    out.push(v);
-                }
-            }
-            Expr::Exists(k) => {
-                for v in imports.get(*k).into_iter().flatten() {
-                    if !bound.contains(&v.as_str()) && !out.contains(&v.as_str()) {
-                        out.push(v);
-                    }
-                }
-            }
-            Expr::ListComp {
-                var,
-                list,
-                filter,
-                map,
-            } => {
-                walk(list, imports, bound, out);
-                bound.push(var);
-                for x in filter.iter().chain(map) {
-                    walk(x, imports, bound, out);
-                }
-                bound.pop();
-            }
-            Expr::Quantified {
-                var, list, pred, ..
-            } => {
-                walk(list, imports, bound, out);
-                bound.push(var);
-                walk(pred, imports, bound, out);
-                bound.pop();
-            }
-            other => {
-                for c in children(other) {
-                    walk(c, imports, bound, out);
-                }
-            }
+        let names = match e {
+            Expr::Var(v) => std::slice::from_ref(v),
+            Expr::Exists(k) => imports.get(*k).map_or(&[][..], Vec::as_slice),
+            _ => &[],
+        };
+        for v in names.iter().filter(|v| !bound.contains(&v.as_str())) {
+            read(v);
+        }
+        for (var, x) in parts(e) {
+            bound.extend(var);
+            walk(x, imports, bound, read);
+            bound.truncate(bound.len() - usize::from(var.is_some()));
         }
     }
-    walk(e, imports, &mut Vec::new(), out);
+    walk(e, imports, &mut Vec::new(), read);
 }
 
-/// Every variable name mentioned anywhere in `query`, its subqueries included: the candidates
-/// for the outer variables a subquery reads.
-pub(crate) fn mentioned(query: &SingleQuery, subs: &[SingleQuery], out: &mut BTreeSet<String>) {
-    fn expr(e: &Expr, subs: &[SingleQuery], out: &mut BTreeSet<String>) {
+/// The names that `clauses` mention, their subqueries included, and that no comprehension in
+/// them binds: the variables from outside that they read are among them.
+pub(crate) fn mentioned<'q>(clauses: &'q [Clause], subs: &'q [SingleQuery]) -> BTreeSet<&'q str> {
+    let mut found = Mentioned {
+        subs,
+        bound: Vec::new(),
+        names: BTreeSet::new(),
+    };
+    clauses.iter().for_each(|c| found.clause(c));
+    found.names
+}
+
+struct Mentioned<'q> {
+    subs: &'q [SingleQuery],
+    /// The variables of the comprehensions around the expression.
+    bound: Vec<&'q str>,
+    names: BTreeSet<&'q str>,
+}
+
+impl<'q> Mentioned<'q> {
+    fn name(&mut self, v: &'q str) {
+        if !self.bound.contains(&v) {
+            self.names.insert(v);
+        }
+    }
+
+    fn expr(&mut self, e: &'q Expr) {
         match e {
-            Expr::Var(v) => {
-                out.insert(v.clone());
-            }
+            Expr::Var(v) => self.name(v),
             Expr::Exists(k) => {
-                if let Some(q) = subs.get(*k) {
-                    mentioned(q, subs, out);
-                }
+                let clauses = self.subs.get(*k).into_iter().flat_map(|q| &q.clauses);
+                clauses.for_each(|c| self.clause(c));
             }
-            other => {
-                for c in children(other) {
-                    expr(c, subs, out);
+            _ => {
+                for (var, x) in parts(e) {
+                    self.bound.extend(var);
+                    self.expr(x);
+                    self.bound
+                        .truncate(self.bound.len() - usize::from(var.is_some()));
                 }
             }
         }
     }
-    fn pattern(p: &Pattern, subs: &[SingleQuery], out: &mut BTreeSet<String>) {
-        let nodes = std::iter::once(&p.start).chain(p.steps.iter().map(|(_, n)| n));
-        for n in nodes {
-            out.extend(n.var.clone());
-            for (_, e) in &n.props {
-                expr(e, subs, out);
-            }
-        }
-        for (r, _) in &p.steps {
-            out.extend(r.var.clone());
-            for (_, e) in &r.props {
-                expr(e, subs, out);
-            }
+
+    fn pattern(&mut self, p: &'q Pattern) {
+        let node = |found: &mut Self, n: &'q NodePat| {
+            n.var.iter().for_each(|v| found.name(v));
+            n.props.iter().for_each(|(_, e)| found.expr(e));
+        };
+        node(self, &p.start);
+        for (r, n) in &p.steps {
+            r.var.iter().for_each(|v| self.name(v));
+            r.props.iter().for_each(|(_, e)| self.expr(e));
+            node(self, n);
         }
     }
-    fn clause(c: &Clause, subs: &[SingleQuery], out: &mut BTreeSet<String>) {
+
+    fn clause(&mut self, c: &'q Clause) {
         match &c.kind {
             ClauseKind::Match {
                 patterns, filter, ..
             } => {
-                patterns.iter().for_each(|p| pattern(p, subs, out));
-                filter.iter().for_each(|e| expr(e, subs, out));
+                patterns.iter().for_each(|p| self.pattern(p));
+                filter.iter().for_each(|e| self.expr(e));
             }
-            ClauseKind::Unwind { expr: e, var } => {
-                expr(e, subs, out);
-                out.insert(var.clone());
+            ClauseKind::Unwind { expr, var } => {
+                self.expr(expr);
+                self.name(var);
             }
             ClauseKind::With(p) | ClauseKind::Return(p) => {
-                for (e, _) in &p.items {
-                    expr(e, subs, out);
-                }
-                for (e, _) in &p.order {
-                    expr(e, subs, out);
-                }
-                for e in p.skip.iter().chain(&p.limit).chain(&p.filter) {
-                    expr(e, subs, out);
-                }
+                p.items.iter().for_each(|(e, _)| self.expr(e));
+                p.order.iter().for_each(|(e, _)| self.expr(e));
+                let rest = p.skip.iter().chain(&p.limit).chain(&p.filter);
+                rest.for_each(|e| self.expr(e));
             }
-            ClauseKind::Create(patterns) => patterns.iter().for_each(|p| pattern(p, subs, out)),
+            ClauseKind::Create(patterns) => patterns.iter().for_each(|p| self.pattern(p)),
             ClauseKind::Merge {
-                pattern: p,
+                pattern,
                 on_create,
                 on_match,
             } => {
-                pattern(p, subs, out);
-                for item in on_create.iter().chain(on_match) {
-                    set_item(item, subs, out);
-                }
+                self.pattern(pattern);
+                on_create.iter().chain(on_match).for_each(|i| self.set(i));
             }
-            ClauseKind::Set(items) => items.iter().for_each(|i| set_item(i, subs, out)),
-            ClauseKind::Remove(items) => {
-                for item in items {
-                    match item {
-                        RemoveItem::Property { target, .. } => expr(target, subs, out),
-                        RemoveItem::Labels { var, .. } => {
-                            out.insert(var.clone());
-                        }
-                    }
-                }
-            }
-            ClauseKind::Delete { targets, .. } => {
-                targets.iter().for_each(|e| expr(e, subs, out));
-            }
+            ClauseKind::Set(items) => items.iter().for_each(|i| self.set(i)),
+            ClauseKind::Remove(items) => items.iter().for_each(|item| match item {
+                RemoveItem::Property { target, .. } => self.expr(target),
+                RemoveItem::Labels { var, .. } => self.name(var),
+            }),
+            ClauseKind::Delete { targets, .. } => targets.iter().for_each(|e| self.expr(e)),
             ClauseKind::Foreach { var, list, body } => {
-                expr(list, subs, out);
-                out.insert(var.clone());
-                body.iter().for_each(|c| clause(c, subs, out));
+                self.expr(list);
+                self.name(var);
+                body.iter().for_each(|c| self.clause(c));
             }
         }
     }
-    fn set_item(item: &SetItem, subs: &[SingleQuery], out: &mut BTreeSet<String>) {
+
+    fn set(&mut self, item: &'q SetItem) {
         match item {
             SetItem::Property { target, value, .. } => {
-                expr(target, subs, out);
-                expr(value, subs, out);
+                self.expr(target);
+                self.expr(value);
             }
             SetItem::Replace { var, value } | SetItem::Merge { var, value } => {
-                out.insert(var.clone());
-                expr(value, subs, out);
+                self.name(var);
+                self.expr(value);
             }
-            SetItem::Labels { var, .. } => {
-                out.insert(var.clone());
-            }
+            SetItem::Labels { var, .. } => self.name(var),
         }
-    }
-    for c in &query.clauses {
-        clause(c, subs, out);
     }
 }
 
@@ -282,9 +292,9 @@ pub(crate) fn missing_param<'e>(e: &'e Expr, params: &BTreeMap<String, Value>) -
     }
 }
 
-/// `Error` for a call of an unknown function anywhere in `e`, or a call with the wrong number of
-/// arguments or a `*` or `DISTINCT` the function does not take: checked before any row is
-/// evaluated.
+/// `Error` for a call of an unknown function anywhere in `e`, a call with the wrong number of
+/// arguments or a `*` or `DISTINCT` the function does not take, and an aggregate inside another
+/// one or repeated by a comprehension: checked before any row is evaluated.
 pub(crate) fn check_functions(e: &Expr) -> Result<()> {
     if let Expr::Call {
         name,
@@ -318,6 +328,9 @@ pub(crate) fn check_functions(e: &Expr) -> Result<()> {
                 args.len()
             )));
         }
+        if aggregate && args.iter().any(has_aggregate) {
+            return Err(err("aggregates cannot be nested"));
+        }
     }
     if let Expr::ListComp { filter, map, .. } = e
         && filter.iter().chain(map).any(|x| has_aggregate(x))
@@ -330,6 +343,17 @@ pub(crate) fn check_functions(e: &Expr) -> Result<()> {
         return Err(err("aggregates are not allowed in a list predicate"));
     }
     children(e).into_iter().try_for_each(check_functions)
+}
+
+/// How many operators of the chain `first rest...` the chain `e` covers, if the longer one
+/// starts with it: `a + b` covers one of `a + b + c`, which is `(a + b) + c`.
+fn covers(e: &Expr, first: &Expr, rest: &[(BinOp, Expr)]) -> Option<usize> {
+    match e {
+        Expr::Chain(f, r) if r.len() < rest.len() && **f == *first && r[..] == rest[..r.len()] => {
+            Some(r.len())
+        }
+        _ => None,
+    }
 }
 
 /// The first variable that `e` reads outside aggregate calls, outside the subexpressions equal
@@ -370,31 +394,20 @@ pub(crate) fn ungrouped<'e>(
                         .find_map(|a| walk(a, keys, allowed, imports, bound))
                 }
             }
-            Expr::ListComp {
-                var,
-                list,
-                filter,
-                map,
-            } => walk(list, keys, allowed, imports, bound).or_else(|| {
-                bound.push(var);
-                let found = filter
-                    .iter()
-                    .chain(map)
-                    .find_map(|x| walk(x, keys, allowed, imports, bound));
-                bound.pop();
+            Expr::Chain(first, rest) => {
+                // A key may be the start of the chain; the operands after it remain.
+                let known = keys.iter().filter_map(|k| covers(k, first, rest)).max();
+                let head = known.is_none().then_some(&**first);
+                head.into_iter()
+                    .chain(rest[known.unwrap_or(0)..].iter().map(|(_, x)| x))
+                    .find_map(|x| walk(x, keys, allowed, imports, bound))
+            }
+            _ => parts(e).into_iter().find_map(|(var, x)| {
+                bound.extend(var);
+                let found = walk(x, keys, allowed, imports, bound);
+                bound.truncate(bound.len() - usize::from(var.is_some()));
                 found
             }),
-            Expr::Quantified {
-                var, list, pred, ..
-            } => walk(list, keys, allowed, imports, bound).or_else(|| {
-                bound.push(var);
-                let found = walk(pred, keys, allowed, imports, bound);
-                bound.pop();
-                found
-            }),
-            other => children(other)
-                .into_iter()
-                .find_map(|x| walk(x, keys, allowed, imports, bound)),
         }
     }
     walk(e, keys, allowed, imports, &mut Vec::new())
@@ -409,6 +422,11 @@ pub(crate) fn to_columns(e: &Expr, items: &[(Expr, String)]) -> Expr {
     }
     let sub = |x: &Expr| Box::new(to_columns(x, items));
     let opt = |x: &Option<Box<Expr>>| x.as_ref().map(|x| sub(x));
+    let operands = |xs: &[(BinOp, Expr)]| -> Vec<(BinOp, Expr)> {
+        xs.iter()
+            .map(|(op, x)| (*op, to_columns(x, items)))
+            .collect()
+    };
     match e {
         Expr::Call {
             name,
@@ -432,7 +450,20 @@ pub(crate) fn to_columns(e: &Expr, items: &[(Expr, String)]) -> Expr {
         ),
         Expr::Neg(x) => Expr::Neg(sub(x)),
         Expr::Not(x) => Expr::Not(sub(x)),
-        Expr::Binary(op, a, b) => Expr::Binary(*op, sub(a), sub(b)),
+        Expr::Chain(first, rest) => {
+            // The longest start of the chain that is an item, as its column.
+            let start = items
+                .iter()
+                .filter_map(|(x, column)| Some((covers(x, first, rest)?, column)))
+                .max_by_key(|(n, _)| *n);
+            match start {
+                Some((n, column)) => {
+                    Expr::Chain(Box::new(Expr::Var(column.clone())), operands(&rest[n..]))
+                }
+                None => Expr::Chain(sub(first), operands(rest)),
+            }
+        }
+        Expr::Compare(first, rest) => Expr::Compare(sub(first), operands(rest)),
         Expr::IsNull(x, negated) => Expr::IsNull(sub(x), *negated),
         Expr::HasLabels(x, labels) => Expr::HasLabels(sub(x), labels.clone()),
         Expr::Case {

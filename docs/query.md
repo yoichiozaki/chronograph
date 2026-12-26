@@ -68,7 +68,10 @@ rows of the clauses before it, starting from one empty row.
   removes duplicate rows. `ORDER BY` may use the column names and the variables of the row;
   after aggregation or `DISTINCT` only the columns are left, so it may use the column names,
   expressions equal to `RETURN` items (`RETURN DISTINCT n ORDER BY n.pop`) and, after
-  aggregation, aggregates. `SKIP` and `LIMIT` take nonnegative integers (literals or parameters;
+  aggregation, aggregates. A column hides a variable of the same name, except inside an
+  aggregate: that goes through the rows of the group as they were before the projection, so in
+  `RETURN m AS n, count(*) ORDER BY sum(n.pop)` it reads the variable `n`, and it cannot read
+  columns. `SKIP` and `LIMIT` take nonnegative integers (literals or parameters;
   like variable-length bounds they are 64-bit on every platform, WebAssembly included). Without
   `MATCH`, `RETURN` evaluates once (`RETURN 1 + 2`).
 - `UNION` concatenates the rows of queries that return the same columns in the same order and
@@ -152,11 +155,14 @@ assert before is not None and cg.query(before, "MATCH (n:Port) RETURN n").value(
   are optional); `all(x IN list WHERE p)`, `any(...)`, `none(...)` and `single(...)` test the
   elements with three-valued logic (`null` when elements for which `p` is `null` decide).
 - **Labels and patterns**: `n:City` (or `n:City:Port`) is whether node `n` has the labels. In
-  `WHERE`, a pattern such as `(a)-[:ROAD]->(b)` or `(a)-->()` is whether it has a match for the
-  row; `exists((a)-->(b))` is the same anywhere, and `exists(n.key)` whether the property is
-  set. These patterns use only variables already bound (and anonymous elements); with new
-  variables write a subquery, `EXISTS { MATCH pattern [WHERE condition] }` (it may also end with
-  `RETURN`), which reads the graph with the row's variables and is whether it has a row.
+  `WHERE` (of a clause, a comprehension or a quantifier), a pattern such as `(a)-[:ROAD]->(b)` or
+  `(a)-->()` is whether it has a match for the row; `exists((a)-->(b))` is the same anywhere, and
+  `exists(n.key)` whether the property is set. A bare pattern outside `WHERE` is a
+  `QuerySyntaxError`. These patterns use only variables already bound (and anonymous elements);
+  with new variables write a subquery, `EXISTS { MATCH pattern [WHERE condition] }` (it may also
+  end with `RETURN`), which reads the graph with the row's variables and is whether it has a row.
+  Both see the variables of the comprehensions and quantifiers around them:
+  `[x IN ns WHERE (x)-->()]`.
 
 | Functions | |
 |---|---|
@@ -178,9 +184,14 @@ Function names are case-insensitive. `range(a, b, step)` lists `a`, `a + step`, 
 the direction of `step` (`range(2, 1)` and `range(1, 2, -1)` are `[]`). Its arguments must be
 integers (`null` is an error too), and a range of more than 10,000,000 values is an error. `sum`
 adds integers exactly (an integer result outside 64 bits is an error) and returns a float when
-any value is a float; `avg` returns a float computed from the exact integer total (`avg` of
-`2^62 + 1` and `-2^62` is `0.5`) and never overflows on finite values. A global aggregate over
+any value is a float; `avg` is the float nearest to the exact mean of its values, whatever their
+order and size (`avg` of `2^62 + 1` and `-2^62` is `0.5`; finite values never give an infinity,
+which only infinities and NaN among the values do). A global aggregate over
 no rows returns one row (`count(*) = 0`, `sum = 0`, `avg`, `min`, `max = null`, `collect = []`).
+Aggregates need the groups of a projection: they are allowed in the items of `RETURN` and `WITH`
+and in their `ORDER BY`, not inside each other, and nowhere else (property maps of patterns,
+`WHERE`, `UNWIND`, `SKIP`, `LIMIT`, comprehensions, the clauses that change the graph). Aggregate
+first and use the column: `WITH collect(n) AS ns UNWIND ns AS n`.
 
 Query integers are signed 64-bit (`-2**63` to `2**63 - 1`; a larger literal is a syntax error),
 like integer attributes, but edge weights are unsigned 64-bit (up to `2**64 - 1`). `weight(r)`
@@ -195,7 +206,7 @@ other function raises `InvalidValueError` for an argument of a type it does not 
 
 | Conversion | Converts | Returns `null` for | Raises for |
 |---|---|---|---|
-| `toInteger(x)` | integers; floats, truncated toward zero, and numeric strings (`' 42 '`, `'4.7'`, `'1e3'`) whose integer part fits in 64 bits; `true` and `false` to 1 and 0 | `null`, NaN, infinities, floats and strings out of range or not numeric, lists, maps, nodes, relationships | nothing |
+| `toInteger(x)` | integers; floats, truncated toward zero, and numeric strings (`' 42 '`, `'4.7'`, `'1e3'`), truncated on their decimal digits without rounding, if the integer part fits in 64 bits; `true` and `false` to 1 and 0 | `null`, NaN, infinities, floats and strings out of range or not numeric, lists, maps, nodes, relationships | nothing |
 | `toFloat(x)` | integers (to the nearest float), floats, numeric strings (`' 2.5 '`, `'nan'`, `'inf'`) | `null`, booleans, other strings, lists, maps, nodes, relationships | nothing |
 | `toString(x)` | strings, integers, floats (`'1.0'`, `'1e20'`, `'NaN'`), booleans, nodes (their ID) | `null` | lists, maps, relationships |
 | `toLower(x)`, `toUpper(x)`, `trim(x)` | strings | `null` | every other type |
@@ -269,6 +280,15 @@ misplaced aggregates are reported whether or not any row matches, so a query tha
 empty snapshot is valid; type errors and overflow are found when a row reaches the expression. Rust returns `Error::QuerySyntax { message, position }` (a byte offset) and
 `Error::InvalidArgument`.
 
+**Limits.** A statement nests at most 128 levels: parentheses, lists, maps, indexes, calls,
+`CASE`, list comprehensions, quantifiers, subqueries, `FOREACH`, `NOT` and signs open a level
+each, and `.key`, `[i]`, `:Label` and `IS NULL` after an expression put it one level deeper.
+Deeper text is a `QuerySyntaxError` ("nested more than 128 levels deep") at the level that is
+too many. The lists and maps that a statement builds nest at most 128 levels, too
+(`InvalidValueError`). What does not nest has no limit: the clauses of a statement, the
+relationships of a pattern, the elements of a list, and operators in a row
+(`a AND b AND ...`, `1 + 2 + ...`).
+
 `SKIP` and `LIMIT` are evaluated before matching. Without `ORDER BY`, `DISTINCT` or aggregates,
 only the rows of the page reach `RETURN` (or `WITH`) and the search stops once the page is
 complete: the skipped rows are found (their `WHERE` conditions are checked) but not kept or
@@ -322,22 +342,31 @@ order.
 - `MERGE` works row by row: a row binds every match of the pattern in the graph as the earlier
   rows left it, and where there is none creates the whole pattern like `CREATE`, so a value
   that occurs on several rows is created once and then matched. `ON MATCH SET` applies to the
-  row's matches, `ON CREATE SET` to what the row created, each like one `SET` clause. A
-  property that is `null` in a pattern that `MERGE` creates is an error.
+  row's matches, `ON CREATE SET` to what the row created, each like one `SET` clause. A pattern
+  that could not match what it creates is an error where `MERGE` would create it: one with a
+  property that is `null`, or a list `labels` that lacks a label of the pattern.
 - `SET` is atomic: every item is evaluated for every row on the graph before the clause, then
   all changes apply at once, so `SET a.x = b.x, b.x = a.x` swaps. Two different values for one
   property of one element are an error, the same value twice is not. Setting a property to
   `null` removes it; `x = map` replaces all properties (keeping the `label` and `labels` of a
   node, the `type` and weight of a relationship) and `x += map` updates the properties the map
-  names; `n:Label` adds labels. Properties are applied before labels.
+  names; `n:Label` adds labels. The map may be a node or a relationship, whose properties are
+  copied without its labels, type and weight. Replacing sets every property that the map leaves
+  out to `null`, whether or not the element has it, so `SET x = {a: 1}, x.b = 2` is a conflict on
+  `b`, and so is `SET x = {b: 2}` for another row. Properties are applied before labels.
 - `REMOVE` removes the properties and labels it names, at once.
-- `DELETE` deletes the nodes and relationships its expressions give (lists included; `null` is
-  ignored), at once. A node that still has a relationship that the clause does not delete is
-  an error unless the clause is `DETACH DELETE`, which deletes the node's relationships too.
-  Afterwards every reference to a deleted element in the rows, in lists and maps too, is
-  `null`.
+- `DELETE` deletes the nodes and relationships its expressions give, at once; `null` is ignored.
+  An expression may also give a list of them, with lists in it too, such as a collected one
+  (`WITH collect(n) AS ns DETACH DELETE ns`) or the trail of a variable-length relationship
+  (`MATCH ()-[p*2]->() DELETE p`); openCypher takes only single elements and paths. One that can
+  never give an element, like `1 + 1`, is an error whether or not a row reaches it. A node that
+  still has a relationship that the clause does not delete is an error unless the clause is
+  `DETACH DELETE`, which deletes the node's relationships too. Afterwards every reference to a
+  deleted element in the rows, in lists and maps too, is `null`, and stays so if a relationship is
+  created again between the same nodes.
 - `FOREACH (x IN list | clauses)` runs its clauses, which must change the graph, once per
-  element of each row's list, in order.
+  element of each row's list, in order. What an iteration deletes is `null` in the later ones, in
+  the elements still to come and in the rows after the clause.
 - After a clause that changes the graph, `RETURN ... LIMIT n` limits the rows returned, not the
   changes: the changes of a clause are complete before the next clause starts.
 
@@ -353,13 +382,18 @@ follows:
   to the `labels` list attribute (created when missing; an error if it is not a list);
   removing a label removes it from that list and removes a `label` attribute equal to it.
 - **Types.** A created relationship's type is its `type` attribute (`type` in a property map of
-  `CREATE` or `MERGE` is an error: write the type as `-[:TYPE]->`).
+  `CREATE` or `MERGE` is an error, whether or not a row reaches it: write the type as
+  `-[:TYPE]->`).
 - **Weights.** The `weight` property of a relationship is its edge weight, not an attribute:
-  `CREATE` and `MERGE` take it from the pattern's properties (default 1), `SET r.weight = n` and
+  `CREATE` and `MERGE` take it from the pattern's properties (default 1), `MERGE` also matches a
+  relationship by it (one of any weight if the pattern has none), `SET r.weight = n` and
   `SET r = {weight: n}` change it, and it cannot be removed. It must be a nonnegative integer;
   query integers are signed 64-bit, so weights above `2**63 - 1` need `Graph.set_weight`.
-  Reading is unchanged: `weight(r)` is the weight and `r.weight` an attribute named `weight`
-  (normally absent), which statements cannot write.
+  Reading is unchanged: `weight(r)` is the weight, and `r.weight` and the pattern
+  `MATCH ()-[r {weight: n}]->()` read an attribute named `weight` (normally absent), which
+  statements cannot write. `SET r = s` and `SET r += s` of another
+  relationship copy neither, so that a copy never changes the cost of an edge; a map with the key
+  `weight` sets the weight, wherever it comes from (`properties(s)` included).
 - **Edges.** A simple graph holds one edge per pair of nodes (and direction, if directed), so
   creating an edge that exists is an `EdgeExistsError`, also for a `MERGE` whose pattern (type
   or properties) does not match the existing edge. In a
@@ -453,9 +487,11 @@ license and notice, the 75 feature files of the clauses this page describes (`CR
 `MERGE`, `SET`, `REMOVE`, `DELETE`, `UNWIND`, `WITH`, `UNION`, `OPTIONAL MATCH`) and of
 conditional, quantifier, list comprehension, pattern predicate and existential subquery
 expressions: 637 scenarios (1,359 cases once scenario outlines are expanded), which
-`cargo test -p chronograph-core --test tck` runs against `execute`. 540 pass. The other 97 are
+`cargo test -p chronograph-core --test tck` runs against `execute`. A scenario that expects an
+error passes only with that error, raised in the phase the TCK names: an error of compile time
+before the statement runs, even when no row reaches the clause. 535 pass. The other 102 are
 listed with their reasons in [`exclusions.txt`](../crates/chronograph-core/tests/data/tck/exclusions.txt), and the
-runner fails when a listed scenario passes or another one fails:
+runner fails when a listed scenario passes, or fails for another reason, or another one fails:
 
 | Reason | Scenarios |
 |---|---|
@@ -464,5 +500,6 @@ runner fails when a listed scenario passes or another one fails:
 | `rand()` is not supported (results depend only on the graph and the parameters) | 19 |
 | a simple graph holds one relationship per pair and direction (a second one is `EdgeExistsError`) | 9 |
 | labels and types are attributes, so `keys()` and `properties()` list them; attributes may hold maps | 9 |
-| the grouping rules above accept expressions that the TCK rejects | 3 |
+| the grouping rules above accept expressions that the TCK rejects | 4 |
+| type errors are raised when a row reaches the expression, not before the statement runs | 4 |
 | `split()` is not supported | 1 |

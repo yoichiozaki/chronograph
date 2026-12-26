@@ -5,7 +5,8 @@
 use std::collections::BTreeMap;
 
 use chronograph_core::{
-    Error, ExecuteResult, Graph, QueryResult, Snapshot, UpdateCounters, Value, diff, execute, query,
+    Attrs, Error, ExecuteResult, Graph, QueryResult, Snapshot, UpdateCounters, Value, algorithms,
+    diff, execute, query,
 };
 
 fn q(s: &Snapshot, text: &str) -> QueryResult {
@@ -89,6 +90,65 @@ fn with_projects_aggregates_filters_and_pages() {
         query(&c, "MATCH (n) WITH n.name RETURN 1", &BTreeMap::new()),
         Err(Error::QuerySyntax { position: 15, .. })
     ));
+}
+
+/// An aggregate needs groups. Where there are none it is refused before anything runs, whether or
+/// not a row would reach it, and pending edits stay.
+#[test]
+fn misplaced_aggregates_are_refused_whatever_the_graph() {
+    let misplaced = [
+        // Patterns, conditions and lists.
+        "MATCH (n {v: count(*)}) RETURN n",
+        "MATCH (n)-[{v: max(n.v)}]->() RETURN n",
+        "MATCH (n)-->({v: 1 + sum(n.v)}) RETURN n",
+        "OPTIONAL MATCH (n {v: [min(1)]}) RETURN n",
+        "MATCH (n) WHERE count(*) = 1 RETURN n",
+        "MATCH (n) WITH n WHERE count(n) > 1 RETURN n",
+        "MATCH (n) WHERE EXISTS { MATCH (m {v: avg(n.v)}) } RETURN n",
+        "MATCH (n) UNWIND collect(n) AS x RETURN x",
+        // Pages, where only the branch taken is evaluated.
+        "MATCH (n) RETURN n SKIP count(*)",
+        "MATCH (n) RETURN n LIMIT CASE WHEN true THEN 1 ELSE count(*) END",
+        // Clauses that change the graph.
+        "MATCH (n) CREATE (x {v: count(*)}) RETURN x",
+        "MATCH (n) CREATE (n)-[:T {v: count(*)}]->(x)",
+        "MATCH (n) CREATE (n)-[:T]->(x {v: count(*)})",
+        "MATCH (n) MERGE (x {v: count(*)})",
+        "MATCH (n) MERGE (x {v: 1}) ON CREATE SET x.w = count(*)",
+        "MATCH (n) MERGE (x {v: 1}) ON MATCH SET x += {w: count(*)}",
+        "MATCH (n) SET n.v = count(*) RETURN n",
+        "MATCH (n) SET n = {v: count(*)}",
+        "MATCH (n) SET (head(collect(n))).v = 1",
+        "MATCH (n) REMOVE (head(collect(n))).v",
+        "MATCH (n) DETACH DELETE head(collect(n))",
+        "MATCH (n) FOREACH (k IN collect(n) | DELETE k)",
+        "MATCH (n) FOREACH (k IN [1] | SET n.v = count(*))",
+        // An aggregate of aggregates.
+        "MATCH (n) RETURN n, count(1 + count(*))",
+        "MATCH (n) RETURN n, count(*) AS c ORDER BY max(count(*))",
+    ];
+    let mut empty = Graph::directed();
+    let mut full = Graph::directed();
+    full.add_node_with_attrs("a", [("v", i(1))]).unwrap();
+    full.add_edge("a", "a", 1).unwrap();
+    for g in [&mut empty, &mut full] {
+        let base = g.commit("base");
+        g.add_node("pending").unwrap();
+        for text in misplaced {
+            match execute(g, text, &BTreeMap::new()) {
+                Err(Error::InvalidArgument(m)) => assert!(m.contains("aggregate"), "{text}: {m}"),
+                other => panic!("{text}: {other:?}"),
+            }
+        }
+        let changes = diff(&base, &g.commit("")).unwrap();
+        assert_eq!(changes.added_nodes, ["pending".into()]);
+        assert_eq!(changes.len(), 1, "{changes:?}");
+    }
+    // WITH makes the groups.
+    let text = "MATCH (n) WITH collect(n) AS ns UNWIND ns AS x WITH count(x) AS c \
+                CREATE (m {v: c}) RETURN c";
+    assert_eq!(x(&mut empty, text).rows, [[i(1)]]);
+    assert_eq!(x(&mut full, text).rows, [[i(2)]]);
 }
 
 #[test]
@@ -264,13 +324,29 @@ fn pattern_predicates_exists_and_label_tests() {
         [vec![i(4), i(1)]]
     );
     for text in [
-        // Pattern predicates cannot introduce variables, and appear only in WHERE.
+        // Pattern predicates cannot introduce variables.
         "MATCH (n) WHERE (n)-->(m) RETURN n",
-        "MATCH (n) RETURN (n)-->()",
         // EXISTS subqueries only read.
         "MATCH (n) WHERE EXISTS { MATCH (n)-->(m) SET m.x = 1 } RETURN n",
     ] {
         assert!(query(&c, text, &BTreeMap::new()).is_err(), "{text}");
+    }
+    // A bare pattern outside WHERE is a syntax error where it starts, whatever surrounds it.
+    for (text, position) in [
+        ("MATCH (n) RETURN (n)-->()", 17),
+        ("MATCH (n) WITH n, (n)-->() AS x RETURN x", 18),
+        ("MATCH (n) RETURN n ORDER BY (n)-->()", 28),
+        ("MATCH (n) RETURN nodes(head((n)-->()))", 28),
+        (
+            "MATCH (n) WHERE EXISTS { MATCH (n) RETURN (n)-->() } RETURN n",
+            42,
+        ),
+    ] {
+        assert!(
+            matches!(query(&c, text, &BTreeMap::new()), Err(Error::QuerySyntax { position: p, .. }) if p == position),
+            "{text}: {:?}",
+            query(&c, text, &BTreeMap::new())
+        );
     }
 }
 
@@ -517,6 +593,201 @@ fn set_is_atomic_and_refuses_conflicts() {
     }
 }
 
+/// MERGE matches the relationships it creates: `weight` in its pattern is the edge weight in both,
+/// and what a pattern cannot match it does not create.
+#[test]
+fn merge_matches_the_weighted_relationships_it_creates() {
+    let outcome = |g: &mut Graph, text: &str| {
+        let r = x(g, text);
+        let created = (r.counters.nodes_created, r.counters.edges_created);
+        (r.rows, created)
+    };
+    let yes = Value::Bool(true);
+    for mut g in [Graph::directed(), Graph::undirected()] {
+        let text = "MERGE (a:A)-[r:T {weight: 3}]->(b:B) ON CREATE SET r.new = true \
+                    ON MATCH SET r.seen = true RETURN id(a), id(b), weight(r), r.new, r.seen";
+        let row = |seen| [vec![s("0"), s("1"), i(3), yes.clone(), seen]].to_vec();
+        assert_eq!(outcome(&mut g, text), (row(Value::Null), (2, 1)));
+        assert_eq!(outcome(&mut g, text), (row(yes.clone()), (0, 0)));
+        // Rows see what the rows before them created.
+        let text = "UNWIND [5, 5, 6, 3] AS w MERGE (:A)-[r:T {weight: w}]->(:B) RETURN weight(r)";
+        let weights = [5, 5, 6, 3].map(|w| vec![i(w)]).to_vec();
+        assert_eq!(outcome(&mut g, text), (weights, (4, 2)));
+    }
+    // Between bound nodes: another weight is another pattern, which the edge that exists is in
+    // the way of; without a weight every weight matches.
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b"]).unwrap();
+    let ends = "MATCH (a), (b) WHERE id(a) = 'a' AND id(b) = 'b'";
+    let merge = |g: &mut Graph, map: &str| {
+        let text = format!("{ends} MERGE (a)-[r:T {map}]->(b) RETURN weight(r)");
+        execute(g, &text, &BTreeMap::new())
+    };
+    let weight = |r: chronograph_core::Result<ExecuteResult>| {
+        let r = r.unwrap();
+        (r.rows[0][0].clone(), r.counters.edges_created)
+    };
+    assert_eq!(weight(merge(&mut g, "{weight: 10}")), (i(10), 1));
+    assert_eq!(weight(merge(&mut g, "{weight: 10}")), (i(10), 0));
+    assert_eq!(weight(merge(&mut g, "")), (i(10), 0));
+    for map in ["{weight: 20}", "{weight: 10, k: 1}"] {
+        assert!(
+            matches!(merge(&mut g, map), Err(Error::EdgeExists(..))),
+            "{map}"
+        );
+    }
+    // An attribute called `weight` does not count for MERGE; MATCH reads it.
+    g.set_edge_attr("a", "b", "weight", 99).unwrap();
+    assert_eq!(weight(merge(&mut g, "{weight: 10}")), (i(10), 0));
+    assert!(matches!(
+        merge(&mut g, "{weight: 99}"),
+        Err(Error::EdgeExists(..))
+    ));
+    for (w, count) in [(10, 0), (99, 1)] {
+        let text = format!("MATCH ()-[r {{weight: {w}}}]->() RETURN count(r)");
+        assert_eq!(x(&mut g, &text).rows, [[i(count)]]);
+    }
+    // No query integer is a weight above 2^63 - 1.
+    g.set_weight("a", "b", 1 << 63).unwrap();
+    for w in ["9223372036854775807", "-9223372036854775808"] {
+        assert!(merge(&mut g, &format!("{{weight: {w}}}")).is_err(), "{w}");
+    }
+    // What is no weight, or a second type, is an error whether or not there is an edge.
+    g.set_weight("a", "b", 1).unwrap();
+    let mut without = Graph::directed();
+    without.add_nodes(["a", "b"]).unwrap();
+    for g in [&mut g, &mut without] {
+        for map in [
+            "{weight: -1}",
+            "{weight: 1.0}",
+            "{weight: '1'}",
+            "{weight: null}",
+            "{type: 'T'}",
+        ] {
+            let e = merge(g, map).unwrap_err();
+            assert!(matches!(e, Error::InvalidArgument(_)), "{map}: {e}");
+        }
+    }
+    // The type is refused even if no row reaches the clause.
+    let mut empty = Graph::directed();
+    for text in [
+        "MATCH (n) MERGE (n)-[:T {type: 'T'}]->(m)",
+        "MATCH (n) CREATE (n)-[:T {type: null}]->(m)",
+    ] {
+        let e = execute(&mut empty, text, &BTreeMap::new()).unwrap_err();
+        assert!(e.to_string().contains("give it once"), "{text}: {e}");
+    }
+    // Labels are attributes, too: a list that lacks the pattern's label would grow by it, and
+    // the pattern would not match the node.
+    for (text, ok) in [
+        ("MERGE (n:A {labels: ['A', 'B']})", true),
+        ("MERGE (n:A {label: 'B'})", true),
+        ("MERGE (n:A {labels: ['B']})", false),
+        ("CREATE (n:A {labels: ['B']})", true),
+    ] {
+        let mut g = Graph::directed();
+        let first = execute(&mut g, text, &BTreeMap::new());
+        assert_eq!(first.is_ok(), ok, "{text}: {first:?}");
+        if ok && text.starts_with("MERGE") {
+            assert_eq!(
+                x(&mut g, text).counters,
+                UpdateCounters::default(),
+                "{text}"
+            );
+        }
+    }
+}
+
+/// `x = map` also sets the properties that the map leaves out, to null: whether that conflicts
+/// with another item, or another row, does not depend on what the element has.
+#[test]
+fn replacing_maps_conflict_on_what_they_leave_out() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b"]).unwrap();
+    g.add_edge("a", "b", 3).unwrap();
+    g.set_node_attr("a", "label", "L").unwrap();
+    g.set_edge_attr("a", "b", "type", "T").unwrap();
+    let base = g.commit("base");
+    // The properties of node `a` or of the relationship, without the label or type.
+    let props = |g: &Graph, on: &str| -> Vec<(String, Value)> {
+        let attrs = match on {
+            "n" => g.node_attrs("a").unwrap(),
+            _ => g.edge_attrs("a", "b").unwrap(),
+        };
+        let own = attrs.iter().filter(|(k, _)| k.len() == 1);
+        own.map(|(k, v)| (k.to_string(), v.clone())).collect()
+    };
+    for on in ["n", "r"] {
+        for before in [&[][..], &["x"], &["y"], &["x", "y", "z"]] {
+            let start = || {
+                let mut g = base.branch();
+                for k in before {
+                    g.set_node_attr("a", k, 0).unwrap();
+                    g.set_edge_attr("a", "b", k, 0).unwrap();
+                }
+                g
+            };
+            let run = |g: &mut Graph, rows: &str, set: &str| {
+                let text = format!("{rows} MATCH (n)-[r]->(m) SET {}", set.replace('@', on));
+                (execute(g, &text, &BTreeMap::new()), text)
+            };
+            for (rows, set) in [
+                ("UNWIND [{x: 1}, {y: 2}] AS v", "@ = v"),
+                ("UNWIND [{x: 1}, {x: 1, y: 2}] AS v", "@ = v"),
+                ("UNWIND [{x: 1, y: 2}, {x: 1, y: null}] AS v", "@ = v"),
+                ("UNWIND [{}, {x: 1}] AS v", "@ = v"),
+                ("", "@ = {x: 1}, @.y = 2"),
+                ("", "@.y = 2, @ = {x: 1}"),
+                ("", "@ = {x: 1}, @ += {y: 2}"),
+                ("", "@ += {y: 2, x: 1}, @ = {x: 1}"),
+                ("", "@ = {x: 1}, @ = {y: 2}"),
+            ] {
+                let mut g = start();
+                match run(&mut g, rows, set) {
+                    (Err(Error::InvalidArgument(m)), text) => {
+                        assert!(m.contains("conflicting SET"), "{text}: {m}");
+                    }
+                    other => panic!("{before:?}: {other:?}"),
+                }
+                assert_eq!(props(&g, on), props(&start(), on), "{before:?} {on} {set}");
+            }
+            // What agrees is no conflict: equal maps, null for what is left out, and items on
+            // the labels, the type and the weight, which are not left out but kept.
+            let kept = match on {
+                "n" => "@ = {x: 1}, @:M, @.label = 'L'",
+                _ => "@ = {x: 1}, @.weight = 3, @.type = 'T'",
+            };
+            for (rows, set) in [
+                ("UNWIND [{x: 1}, {x: 1}] AS v", "@ = v"),
+                ("UNWIND [{x: 1}, {x: 1, y: null}] AS v", "@ = v"),
+                ("", "@ = {x: 1}, @.x = 1"),
+                ("", "@ = {x: 1}, @.y = null"),
+                ("", "@.y = null, @ = {x: 1}"),
+                ("", kept),
+            ] {
+                let mut g = start();
+                let (result, text) = run(&mut g, rows, set);
+                assert!(result.is_ok(), "{before:?} {text}: {result:?}");
+                assert_eq!(props(&g, on), [("x".into(), i(1))], "{before:?} {text}");
+                assert_eq!(g.weight("a", "b").unwrap(), 3);
+            }
+            // Maps that only add still merge.
+            let mut g = start();
+            let (result, text) = run(&mut g, "UNWIND [{x: 1}, {y: 2}] AS v", "@ += v");
+            assert!(result.is_ok(), "{text}: {result:?}");
+            let merged = props(&g, on);
+            assert_eq!(merged[..2], [("x".into(), i(1)), ("y".into(), i(2))]);
+        }
+    }
+    // The same in the actions of MERGE.
+    let mut g = Graph::directed();
+    x(&mut g, "CREATE (:N {k: 1})");
+    for (k, action) in [(1, "ON MATCH"), (2, "ON CREATE")] {
+        let text = format!("MERGE (n:N {{k: {k}}}) {action} SET n = {{k: {k}}}, n.y = 2");
+        assert!(execute(&mut g, &text, &BTreeMap::new()).is_err(), "{text}");
+    }
+}
+
 #[test]
 fn relationship_weights_and_properties() {
     let mut g = Graph::directed();
@@ -548,6 +819,87 @@ fn relationship_weights_and_properties() {
         assert!(execute(&mut g, text, &BTreeMap::new()).is_err(), "{text}");
     }
     assert_eq!(g.weight("0", "1").unwrap(), 5);
+}
+
+/// An attribute named `weight` is not the weight of a relationship: copying one relationship to
+/// another (or to itself) and replacing its properties leave both alone.
+#[test]
+fn relationship_copies_keep_the_weight_and_an_attribute_of_that_name() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b", "c"]).unwrap();
+    let props = |w: i64, cost: i64| [("type", s("T")), ("weight", i(w)), ("cost", i(cost))];
+    g.add_edge_with_attrs("a", "b", 4, props(7, 3)).unwrap();
+    g.add_edge_with_attrs("b", "c", 5, props(9, 8)).unwrap();
+    g.set_node_attr("c", "weight", 2).unwrap();
+    let base = g.commit("base");
+    let find = "MATCH (a)-[r]->(b)-[s]->(c) ";
+    // (weight, the attribute, cost) of a -> b and the changes counted.
+    let after = |clause: &str| {
+        let mut g = base.branch();
+        let r = x(&mut g, &format!("{find}{clause}"));
+        // The other relationship and the node stay as they are.
+        assert_eq!(g.weight("b", "c").unwrap(), 5);
+        let attrs = g.edge_attrs("a", "b").unwrap();
+        let attr = |k: &str| attrs.get(k).cloned();
+        assert_eq!(attr("type"), Some(s("T")), "{clause}");
+        assert_eq!(
+            g.has_uncommitted_edits(),
+            r.counters.properties_set > 0,
+            "{clause}"
+        );
+        (
+            (
+                g.weight("a", "b").unwrap(),
+                attr("weight"),
+                attr("cost"),
+                attr("new"),
+            ),
+            r.counters.properties_set,
+        )
+    };
+    let shadow = Some(i(7));
+    for (clause, weight, cost, new, set) in [
+        ("SET r = r", 4, Some(3), None, 0),
+        ("SET r += r", 4, Some(3), None, 0),
+        ("SET r = s", 4, Some(8), None, 1),
+        ("SET r += s", 4, Some(8), None, 1),
+        ("SET r = {cost: 3}", 4, Some(3), None, 0),
+        ("SET r = {}", 4, None, None, 1),
+        ("SET r = {new: 1}", 4, None, Some(1), 2),
+        // `weight` as an item of a map is the weight, wherever the map comes from.
+        ("SET r.weight = 6", 6, Some(3), None, 1),
+        ("SET r += {weight: 6}", 6, Some(3), None, 1),
+        ("SET r = {weight: 6}", 6, None, None, 2),
+        ("SET r += properties(r)", 7, Some(3), None, 1),
+        ("SET r += c", 2, Some(3), None, 1),
+    ] {
+        assert_eq!(
+            after(clause),
+            (
+                (weight, shadow.clone(), cost.map(i), new.map(i)),
+                set as u64
+            ),
+            "{clause}"
+        );
+    }
+    // The history of the edge has the changes that the statements made, and routes the weights.
+    let mut g = base.branch();
+    x(&mut g, &format!("{find}SET r = r, s += s"));
+    let same = g.commit("same");
+    assert!(diff(&base, &same).unwrap().is_empty());
+    let length = algorithms::shortest_path_length(&same, "a", "c", true);
+    assert_eq!(length.unwrap(), Some(9));
+    // For a node it is an attribute like any other.
+    let mut g = base.branch();
+    x(&mut g, &format!("{find}SET a = r, c += r"));
+    for id in ["a", "c"] {
+        let attrs = g.node_attrs(id).unwrap();
+        assert_eq!(attrs.len(), 2, "{attrs:?}");
+        assert_eq!(
+            (attrs["cost"].clone(), attrs["weight"].clone()),
+            (i(3), i(7))
+        );
+    }
 }
 
 #[test]
@@ -622,6 +974,160 @@ fn remove_and_delete() {
     assert_eq!(r.rows, [vec![Value::Null]]);
 }
 
+/// The targets of DELETE may be lists of elements: collected ones, the trail of a variable-length
+/// relationship, or a list written there, nested ones and nulls included.
+#[test]
+fn delete_takes_lists_of_elements() {
+    // a -> b -> c -> d, and e alone.
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b", "c", "d", "e"]).unwrap();
+    g.add_edges([("a", "b", 1), ("b", "c", 1), ("c", "d", 1)])
+        .unwrap();
+    let base = g.commit("base");
+    let null = Value::Null;
+    let nulls = |n: usize| list(vec![Value::Null; n]);
+    let ids = "MATCH (a), (b), (c), (d), (e) \
+               WHERE [id(a), id(b), id(c), id(d), id(e)] = ['a', 'b', 'c', 'd', 'e'] ";
+    // (statement, first row, nodes and edges deleted)
+    for (text, row, deleted) in [
+        (
+            "MATCH (n) WITH collect(n) AS ns DETACH DELETE ns RETURN ns".to_string(),
+            vec![nulls(5)],
+            (5, 3),
+        ),
+        // Each edge is on several trails, and counts once.
+        (
+            "MATCH (a)-[rs*2]->(b) DELETE rs RETURN rs, id(a)".into(),
+            vec![nulls(2), s("a")],
+            (0, 3),
+        ),
+        (
+            "MATCH (n)-[rs*0..]->(m) DELETE rs, n RETURN count(*)".into(),
+            vec![i(11)],
+            (5, 3),
+        ),
+        (
+            format!("{ids} DETACH DELETE [a, null, [b, a, [[]]]] RETURN a, c = c"),
+            vec![null.clone(), Value::Bool(true)],
+            (2, 2),
+        ),
+        // Every expression that gives a list or an element of one.
+        (
+            format!("{ids} WITH [a, b] AS l, [e] AS k DETACH DELETE l[1..], l + k, k RETURN l, k"),
+            vec![nulls(2), nulls(1)],
+            (3, 2),
+        ),
+        (
+            format!("{ids} DETACH DELETE [x IN [a, b, c] WHERE id(x) <> 'b'] RETURN a, id(b), c"),
+            vec![null.clone(), s("b"), null.clone()],
+            (2, 3),
+        ),
+        (
+            format!(
+                "{ids} DETACH DELETE [x IN [1, 2] | e], CASE WHEN true THEN [a] ELSE 1 END RETURN 1"
+            ),
+            vec![i(1)],
+            (2, 1),
+        ),
+        (
+            format!(
+                "{ids} DETACH DELETE head([[a, e]]), coalesce(null, [e]), reverse([null]) RETURN 1"
+            ),
+            vec![i(1)],
+            (2, 1),
+        ),
+        (
+            "MATCH (a)-[r]->(b) DELETE startNode(r), [r, endNode(r)] RETURN count(*)".into(),
+            vec![i(3)],
+            (4, 3),
+        ),
+        (
+            "MATCH (n) DELETE [], [null], null RETURN count(*)".into(),
+            vec![i(5)],
+            (0, 0),
+        ),
+    ] {
+        let mut w = base.branch();
+        let r = x(&mut w, &text);
+        assert_eq!(r.rows[0], row, "{text}");
+        let c = r.counters;
+        assert_eq!((c.nodes_deleted, c.edges_deleted), deleted, "{text}");
+        assert_eq!(w.node_count(), 5 - deleted.0 as usize, "{text}");
+        assert_eq!(w.edge_count(), 3 - deleted.1 as usize, "{text}");
+    }
+    // Every parallel edge between the ends of a trail's edges.
+    let mut m = Graph::new_multi(true);
+    m.add_nodes(["a", "b", "c"]).unwrap();
+    for (u, v) in [("a", "b"), ("a", "b"), ("b", "c")] {
+        m.add_parallel_edge(u, v, None, 1, [("type", s("T"))])
+            .unwrap();
+    }
+    let r = x(&mut m, "MATCH ()-[rs*2]->() DELETE rs RETURN rs");
+    assert_eq!(
+        (r.rows, r.counters.edges_deleted),
+        (vec![vec![nulls(2)]], 3)
+    );
+    // A node on the list that keeps a relationship is an error, and so is anything else in a list,
+    // wherever it is; nothing changes, pending edits included.
+    let mut w = base.branch();
+    w.add_node("pending").unwrap();
+    for (text, why) in [
+        (
+            "MATCH (n) WITH collect(n) AS ns DELETE ns",
+            "it still has relationships",
+        ),
+        (
+            "MATCH (n) WITH collect(n) + [1] AS l DETACH DELETE l",
+            "got a integer",
+        ),
+        (
+            "MATCH (n) WITH [[n], [{n: n}]] AS l DETACH DELETE l",
+            "got a map",
+        ),
+        ("MATCH (n) DETACH DELETE n, [id(n), 'x'][0]", "got a string"),
+        ("MATCH (n) WITH {n: n} AS m DETACH DELETE m", "got a map"),
+    ] {
+        let e = execute(&mut w, text, &BTreeMap::new()).unwrap_err();
+        assert!(e.to_string().contains(why), "{text}: {e}");
+    }
+    let changes = diff(&base, &w.commit("")).unwrap();
+    assert_eq!(changes.added_nodes, ["pending".into()]);
+    assert_eq!(changes.len(), 1, "{changes:?}");
+    // What can never be deleted is an error on every graph.
+    for text in [
+        "MATCH (n) DELETE 1",
+        "MATCH (n) DELETE [n, 1]",
+        "MATCH (n) DELETE [1, 2]",
+        "MATCH (n) DELETE {n: n}",
+        "MATCH (n) DELETE [1] + 2",
+        "MATCH (n) DELETE [n] - 1",
+        "MATCH (n) DELETE [x IN [n] | id(x)]",
+        "MATCH (n) DELETE [x IN labels(n) WHERE true]",
+        "MATCH (n) DELETE range(1, 2)[0..1]",
+        "MATCH (n) DELETE CASE WHEN true THEN 1 ELSE 'x' END",
+        "MATCH (n) DELETE coalesce(id(n), 1)",
+        "MATCH (n) DELETE id(n)",
+        "MATCH (n) DELETE n = n",
+        "MATCH (n) DELETE NOT true",
+        "MATCH (n) DELETE n IS NULL",
+        "MATCH (n) DELETE n:L",
+        "MATCH (n) DELETE EXISTS { (n) }",
+        "MATCH (n) FOREACH (x IN [1] | DELETE x - 1)",
+    ] {
+        for g in [&mut Graph::directed(), &mut base.branch()] {
+            match execute(g, text, &BTreeMap::new()) {
+                Err(Error::InvalidArgument(m)) => {
+                    assert!(
+                        m.contains("DELETE needs nodes or relationships"),
+                        "{text}: {m}"
+                    );
+                }
+                other => panic!("{text}: {other:?}"),
+            }
+        }
+    }
+}
+
 #[test]
 fn foreach_and_clauses_read_earlier_writes() {
     let mut g = Graph::directed();
@@ -644,6 +1150,151 @@ fn foreach_and_clauses_read_earlier_writes() {
         "MATCH (n:K) CREATE (n)-[:C]->(:Copy) RETURN n.k LIMIT 1",
     );
     assert_eq!((r.rows.len(), r.counters.nodes_created), (1, 3));
+}
+
+/// What an iteration of FOREACH deletes is null in everything after it: the later iterations of
+/// its row and of the other rows, the elements still to come, and the rows after the clause. A
+/// relationship created again between the same nodes is another one.
+#[test]
+fn foreach_forgets_what_its_iterations_delete() {
+    let null = Value::Null;
+    let content = |g: &mut Graph| {
+        let s = g.commit("");
+        let nodes: Vec<String> = s.nodes().iter().map(|n| n.to_string()).collect();
+        let edges = s.edges_with_attrs();
+        let edges: Vec<String> = edges
+            .iter()
+            .map(|(u, v, w, attrs)| format!("{u}-{v} {w} {}", Value::Map(attrs.clone())))
+            .collect();
+        (nodes.join(" "), edges.join(", "))
+    };
+    // A node does not come back, however it is reached.
+    for text in [
+        "MATCH (a) FOREACH (k IN [1, 2] | SET a.v = k DELETE CASE WHEN k = 1 THEN a END) RETURN a",
+        "MATCH (a) FOREACH (x IN [a, a, null] | SET x.v = 1 DELETE x) RETURN a",
+        "MATCH (a) FOREACH (x IN [{n: a}, {n: a}] | SET (x.n).v = 1 DELETE x.n) RETURN a",
+        "MATCH (a) FOREACH (x IN [1, 2] | FOREACH (y IN [a, a] | SET y.v = 1, a:L DELETE y)) RETURN a",
+        "MATCH (a) FOREACH (x IN [1, 2] | SET a.v = 1 FOREACH (y IN [1] | DELETE a) SET a.w = 1) RETURN a",
+        "MATCH (a) FOREACH (x IN [1, 2] | REMOVE a.old, a:L FOREACH (y IN [1] | DELETE a)) RETURN a",
+        "MATCH (a) FOREACH (x IN [1, 2] | SET a = {v: x} SET a += {w: 1} DETACH DELETE a) RETURN a",
+    ] {
+        let mut g = Graph::directed();
+        g.add_node_with_attrs("a", [("old", i(1))]).unwrap();
+        let r = x(&mut g, text);
+        assert_eq!(
+            (r.rows, r.counters.nodes_deleted),
+            (vec![vec![null.clone()]], 1),
+            "{text}"
+        );
+        assert_eq!(content(&mut g).0, "", "{text}");
+    }
+    // Two rows with the same node, and with lists and maps that hold it.
+    let mut g = Graph::directed();
+    g.add_node("a").unwrap();
+    let r = x(
+        &mut g,
+        "UNWIND [1, 2] AS i MATCH (a) WITH i, a, [a, i] AS l, {n: a} AS m \
+         FOREACH (k IN [i] | SET a.v = k DELETE a) RETURN i, a, l, m",
+    );
+    let map = |v: Value| Value::Map([("n".into(), v)].into_iter().collect::<Attrs>().into());
+    let row = |k| {
+        vec![
+            i(k),
+            null.clone(),
+            list(vec![null.clone(), i(k)]),
+            map(null.clone()),
+        ]
+    };
+    assert_eq!(r.rows, [row(1), row(2)]);
+    assert_eq!(
+        (r.counters.nodes_deleted, r.counters.properties_set),
+        (1, 1)
+    );
+    // A relationship that is replaced: neither the variable nor an element still to come, a list
+    // or a map means the new one.
+    let replace = "DELETE r CREATE (a)-[:NEW]->(b)";
+    for (text, returned) in [
+        (
+            format!("FOREACH (k IN [1] | {replace}) SET r.note = 'old' RETURN r"),
+            null.clone(),
+        ),
+        (
+            format!(
+                "WITH a, b, r, [r] AS l FOREACH (k IN [1] | {replace} SET r.note = 'old') RETURN l"
+            ),
+            list(vec![null.clone()]),
+        ),
+        (
+            format!(
+                "FOREACH (x IN [[r, 1], [r, 2]] | FOREACH (y IN x[1..2] | SET (x[0]).k = y) \
+                     FOREACH (y IN [1][x[1] - 1..] | {replace})) RETURN r"
+            ),
+            null.clone(),
+        ),
+    ] {
+        for (directed, multigraph) in [(true, false), (false, false), (true, true)] {
+            let mut g = if multigraph {
+                Graph::new_multi(directed)
+            } else {
+                Graph::new(directed)
+            };
+            g.add_nodes(["a", "b"]).unwrap();
+            // In an undirected graph the edge is matched against the order of its ends.
+            if multigraph {
+                g.add_parallel_edge("b", "a", Some("k"), 4, [("type", s("OLD"))])
+                    .unwrap();
+            } else {
+                g.add_edge_with_attrs("b", "a", 4, [("type", s("OLD"))])
+                    .unwrap();
+            }
+            let text = format!("MATCH (a)-[r]->(b) WHERE id(a) = 'b' {text}");
+            // A multigraph's relationships have no properties to set.
+            if multigraph && text.contains("SET (x[0]).k") {
+                continue;
+            }
+            let r = x(&mut g, &text);
+            assert_eq!(r.rows, [[returned.clone()]], "{text}");
+            assert_eq!((r.counters.edges_created, r.counters.edges_deleted), (1, 1));
+            let (nodes, edges) = content(&mut g);
+            assert_eq!(nodes, "a b");
+            assert!(
+                edges.contains("NEW") && !edges.contains("note"),
+                "{text}: {edges}"
+            );
+            assert!(
+                !edges.contains("OLD") && !edges.contains("\"k\""),
+                "{text}: {edges}"
+            );
+        }
+    }
+    // An element that is gone cannot be the end of a relationship, and a later error undoes
+    // everything, pending edits aside.
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b"]).unwrap();
+    g.add_edge("a", "b", 4).unwrap();
+    let base = g.commit("base");
+    g.add_node("pending").unwrap();
+    for (text, why) in [
+        (
+            "MATCH (a)-[r]->(b) FOREACH (k IN [1, 2] | DETACH DELETE a CREATE (b)-[:T]->(:N) CREATE (a)-[:T]->(b))",
+            "`a`, which is null",
+        ),
+        (
+            "MATCH (a)-[r]->(b) FOREACH (k IN [1] | DELETE r CREATE (a)-[:NEW]->(b)) SET r.note = 'old' \
+             WITH a MATCH (n) DELETE n",
+            "DETACH",
+        ),
+        (
+            "MATCH (n) FOREACH (k IN [1, 2] | SET n.v = k DETACH DELETE n) WITH n RETURN 1 / 0",
+            "division by zero",
+        ),
+    ] {
+        let e = execute(&mut g, text, &BTreeMap::new()).unwrap_err();
+        assert!(e.to_string().contains(why), "{text}: {e}");
+    }
+    let changes = diff(&base, &g.commit("")).unwrap();
+    assert_eq!(changes.added_nodes, ["pending".into()]);
+    assert_eq!(changes.len(), 1, "{changes:?}");
 }
 
 #[test]

@@ -3,10 +3,16 @@ Python as oracles."""
 
 from __future__ import annotations
 
+import hashlib
+import math
 import os
 import random
 import statistics
+import struct
+import sys
 import unittest
+from decimal import Decimal
+from fractions import Fraction
 from typing import Any
 
 import chronograph as cg
@@ -159,6 +165,18 @@ class Semantics(unittest.TestCase):
         self.assertEqual(cg.query(s, "MATCH (n) RETURN count(DISTINCT n.x)").value(), 3)
         self.assertEqual(cg.query(s, "MATCH (n) RETURN n ORDER BY n.x DESC").column("n"), ["c", "b", "a"])
 
+    def test_decimal_strings_convert_to_integers_exactly(self) -> None:
+        texts = ["9007199254740993.0", "1.99999999999999999", "-1.99999999999999999", "0.1e1", "123456789012.5e6"]
+        for limit in (2**63, -(2**63)):
+            for x in range(limit - 2, limit + 3):
+                sign, digits = ("-" if x < 0 else ""), str(abs(x))
+                texts += [str(x), f"{x}.0", f"{x}.9", f"{sign}{digits[0]}.{digits[1:]}e18", f"{x}000E-3"]
+        rows = self.rows("UNWIND $xs AS x RETURN x, toInteger(x)", {"xs": texts})
+        for text, got in rows:
+            exact = int(Decimal(text))
+            with self.subTest(text=text):
+                self.assertEqual(got, exact if -(2**63) <= exact < 2**63 else None)
+
     def test_predicates_bind_tighter_than_comparisons(self) -> None:
         texts = [
             "1 IN [] IS NOT NULL",
@@ -176,6 +194,17 @@ class Semantics(unittest.TestCase):
         for text in texts:
             with self.subTest(text=text):
                 self.assertEqual(cg.query(s, f"MATCH (n) WHERE {text} RETURN count(*)").value(), 2)
+
+    def test_subqueries_read_the_variables_of_comprehensions(self) -> None:
+        s = cg.from_edges([("a", "b")], nodes=["a", "b", "c"])
+        for test in ("EXISTS { MATCH (x)-->() }", "exists((x)-->())", "(x)-->()"):
+            with self.subTest(test=test):
+                r = cg.query(
+                    s,
+                    f"MATCH (n) WITH collect(n) AS ns RETURN [x IN ns WHERE {test} | id(x)], "
+                    f"all(x IN ns WHERE {test}), any(x IN ns WHERE {test}), single(x IN ns WHERE {test})",
+                )
+                self.assertEqual(r.rows, ((["a"], False, True, True),))
 
     def test_column_names_are_unique(self) -> None:
         for text in ("RETURN 1 AS c, 2 AS c", "RETURN 1, 1", "MATCH (n) RETURN n, n.x AS n"):
@@ -262,6 +291,46 @@ class Semantics(unittest.TestCase):
         self.assertEqual(self.rows("RETURN 1 < $v, $v < $v, $v >= 1.5, $v = $v", nan), ((False,) * 4,))
         self.assertEqual(self.rows("RETURN $v < 'a', $v < null", nan), ((None, None),))
 
+    def test_nesting_is_limited(self) -> None:
+        """Text that nests deeply is refused; it used to end the process with a stack overflow."""
+        shapes = [
+            ("(", "1", ")"),
+            ("[", "1", "]"),
+            ("{k: ", "1", "}"),
+            ("NOT ", "true", ""),
+            ("abs(", "1", ")"),
+            ("CASE WHEN true THEN ", "1", " END"),
+            ("EXISTS { RETURN ", "1", " }"),
+        ]
+        for start, middle, end in shapes:
+            with self.subTest(start=start):
+                self.assertEqual(len(self.rows(f"RETURN {start * 128}{middle}{end * 128}")), 1)
+                for levels in (129, 5_000):
+                    with self.assertRaisesRegex(cg.QuerySyntaxError, "nested more than 128 levels deep") as caught:
+                        self.rows(f"RETURN {start * levels}{middle}{end * levels}")
+                    level = len("RETURN ") + len(start) * 129
+                    self.assertLessEqual(abs(caught.exception.position - level), len(start))
+        with self.assertRaisesRegex(cg.QuerySyntaxError, "nested more than 128 levels deep"):
+            self.rows("WITH {} AS m RETURN m" + ".k" * 5_000)
+        with self.assertRaisesRegex(cg.InvalidValueError, "nest at most 128 levels"):
+            self.rows("WITH 1 AS x " + "WITH [x] AS x " * 5_000 + "RETURN x")
+        # Operands and clauses are not nested, however many there are.
+        n = 100_000
+        self.assertEqual(self.rows("RETURN " + " + ".join(["1"] * n)), ((n,),))
+        self.assertEqual(self.rows("RETURN " + " AND ".join(["1 < 2 < 3"] * n)), ((True,),))
+        self.assertEqual(self.rows("WITH 0 AS x " + "WITH x + 1 AS x " * 5_000 + "RETURN x"), ((5_000,),))
+
+    def test_exp_and_log_give_the_same_bits_on_every_platform(self) -> None:
+        # tests/wasm/smoke.mjs checks the WebAssembly build against the same digest.
+        query = "UNWIND range(1, 4000) AS i RETURN exp(i * 0.363 - 742), log(i * 0.731), exp(1.0 / i), log(1 + 1.0 / i)"
+        rows = cg.query(cg.Graph().commit(), query).rows
+        digest = hashlib.sha256(b"".join(struct.pack("<4d", *row) for row in rows)).hexdigest()
+        self.assertEqual(digest, "7f2818344b731afe9aa43398c968f40c6ff13444df730a4a17d2ba4daff79bad")
+        for i, row in enumerate(rows, 1):
+            exact = (math.exp(i * 0.363 - 742), math.log(i * 0.731), math.exp(1 / i), math.log(1 + 1 / i))
+            for x, y in zip(row, exact, strict=True):
+                self.assertLessEqual(abs(x - y), 2 * math.ulp(y))
+
     def test_averages_are_exact(self) -> None:
         for xs in ([2**62 + 1, -(2**62)], [1e308, 1e308], [2**53, 1, -(2**53)], [2**53, -(2**53), 1]):
             g = cg.Graph()
@@ -270,6 +339,34 @@ class Semantics(unittest.TestCase):
             g.add_node("no value")
             with self.subTest(xs=xs):
                 self.assertEqual(cg.query(g.commit(), "MATCH (n) RETURN avg(n.x)").value(), statistics.mean(xs))
+        # The nearest float to the exact mean, also in a standing query that an update moves.
+        top = sys.float_info.max
+        rng = random.Random(330)
+        groups: list[list[int | float]] = [[x] * n for x in (top, -top, 0.1, 5e-324) for n in (2, 3, 9, 11)]
+        groups += [[top, top, -top], [top, -top, 1e-300], [top, -top, top, 3], [2**63 - 1, 1e300, -1e300, 0.5]]
+        for _ in range(60):
+            n = rng.randrange(1, 9)
+            groups.append(
+                [
+                    rng.choice([rng.randrange(-(2**63), 2**63), rng.uniform(-1, 1) * 10.0 ** rng.randrange(-300, 300)])
+                    for _ in range(n)
+                ]
+            )
+        text = "MATCH (n) RETURN avg(n.x)"
+        for xs in groups:
+            g = cg.Graph()
+            for i, x in enumerate(xs):
+                g.add_node(str(i), {"x": x})
+            s = g.commit()
+            g.add_node("one more", {"x": xs[0]})
+            t = g.commit()
+            standing = cg.standing_query(s, text)
+            for snapshot, values, moved in ((s, xs, standing), (t, [*xs, xs[0]], standing.at(t))):
+                exact = float(sum(map(Fraction, values)) / len(values))
+                with self.subTest(xs=values):
+                    self.assertEqual(cg.query(snapshot, text).value(), exact)
+                    self.assertEqual(moved.result.value(), exact)
+                    self.assertTrue(float(min(values)) <= exact <= float(max(values)))
 
 
 if __name__ == "__main__":

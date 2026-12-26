@@ -344,8 +344,7 @@ the `graph` of `ontology_materialize` an explicit `null` differs from a missing 
 - **One thread.** WebAssembly without shared memory has no threads, so the algorithms that use
   scoped threads natively run their 16 fixed chunks on the calling thread. Results are
   bit-identical to native builds, floats included: the algorithms bring their own exponentials,
-  logarithms and trigonometric functions, which platforms round differently. (`exp` and `log` in a
-  query are the platform's and can differ in the last digit.) Long computations block the calling
+  logarithms and trigonometric functions, which platforms round differently. Long computations block the calling
   JavaScript thread: run the module in a Web Worker to keep a page responsive.
 - **Memory.** `wasm32` addresses at most 4 GiB; every live handle keeps its snapshot alive, and a
   snapshot the changes of its history (about 220 bytes for a commit of one weight), until

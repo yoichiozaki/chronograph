@@ -687,7 +687,8 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     trait, implemented by a snapshot's dense adjacency and by the working copy, with the pattern
     matcher separate from projection and aggregation and able to start from bound nodes, which
     #266 (standing queries) builds on. Read semantics did not change (the existing tests pass
-    unchanged). Conformance: the vendored openCypher TCK subset passes 540 of 637 scenarios; the
+    unchanged). Conformance: the vendored openCypher TCK subset passes 540 of 637 scenarios (535
+    since the runner checks which error a scenario expects, decision 83); the
     97 others are listed with their reasons (temporal values, named paths, `rand()`, parallel
     relationships in a simple graph, labels as attributes, two grouping rules, `split()`). An
     independent reference interpreter on map models checks random statements, failures
@@ -1604,3 +1605,42 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     - **No public persistent map for extensions (#291).** The example histogram copies one entry per
       distinct degree when a degree changes. The guide says so, and how to split a larger state. A
       public map would be an interface to keep for good, for one example of at most `2√m + 1` entries.
+83. **The query language keeps its promises on every graph (0.5, #330–#332, #346, #347, #351–#354, #365,
+    #369, #438).** A second review found statements whose outcome depended on what the graph held, on the
+    order of rows or on the length of their text, although the page said otherwise.
+    - **Nesting is counted in one place, and nothing else recurses.** 128 levels, as in the other
+      languages; the 129th is a syntax error at its position. Operators of one precedence are one node of
+      the tree, however many there are, chains within chains wait in a list, and the matcher and the
+      pipeline of clauses keep stacks of their own, so conditions and scripts that a program writes have
+      no limit. The worst combination of constructs at 128 levels takes 565 KiB of the 1 MiB that Windows
+      and WebAssembly give. The matcher of standing queries still recurses, once per step: beyond 128
+      steps they are recomputed.
+    - **What is wrong with the text is an error before the data is read**: aggregates where there are no
+      groups, `type` in a property map, something that `DELETE` can never delete, on an empty graph too.
+      Type errors still wait for a row.
+    - **An aggregate reads the rows of its group, everything else in `ORDER BY` the columns.** `query` and
+      the standing queries had disagreed about `RETURN m AS n, count(*) ORDER BY sum(n.v)`; the rows are
+      what an aggregate goes through in the items, too.
+    - **A relationship is its two ends and the time.** The graph has no IDs for relationships, so a deleted
+      one and the one created after it between the same nodes looked alike. The working copy numbers its
+      deletions, and a row knows how many there were when it was bound.
+    - **The weight is no attribute, also where that is inconvenient.** `MERGE` compares it, because it
+      writes it, and copies between relationships leave it alone. `r.weight` and `MATCH ()-[{weight: 3}]->()`
+      still read an attribute of that name: making them read the weight would change queries on graphs
+      that have one.
+    - **Replacing the properties of an element assigns all of them**, those that the map leaves out to
+      null. Two rows with different maps therefore always conflict, and never add up to a third one.
+    - **`DELETE` takes lists**, which openCypher does not. The page had promised it, and the trail of a
+      variable-length relationship is a list.
+    - **`avg` is exact and rounded once**, with the integers and fractions of the linear programs, and
+      strings become integers digit by digit. Scaling the values first would only have avoided the
+      overflow, and the result would still depend on their order.
+    - **A scenario of the TCK that expects an error passes with that error, in its phase.** Any error had
+      been enough, so an unknown function hid what the scenario was about. 535 of 637 scenarios pass
+      instead of 540, and the runner proves on itself that a wrong error fails.
+    - **Two interpreters.** The one that checks random statements shares no code with the engine and
+      now has `FOREACH`, `WITH`, `MERGE` of relationships and copies between elements; each of the errors
+      above that it can express makes it fail.
+    - Rejected: a thread with a large stack for deep statements (WebAssembly has none), a limit on the
+      length of statements (it refuses harmless ones), and refusing lists in `DELETE` (the documentation
+      was the better behaviour).

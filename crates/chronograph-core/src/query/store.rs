@@ -68,6 +68,10 @@ pub(crate) struct Store {
     cleared: BTreeSet<(u32, u32)>,
     parallel: Vec<ParallelEdge>,
     edge_count: usize,
+    /// The number of deletions so far, and for each edge that was deleted the number at its last
+    /// deletion: the key names another edge once it is created again. (A node number never does.)
+    deletions: u64,
+    deleted_edges: FastMap<(u32, u32), u64>,
     /// The next candidate for a generated node ID.
     next_id: u64,
     pub(crate) counters: UpdateCounters,
@@ -90,6 +94,8 @@ impl Store {
             cleared: BTreeSet::new(),
             parallel: Vec::new(),
             edge_count: state.edge_count,
+            deletions: 0,
+            deleted_edges: FastMap::default(),
             next_id: n as u64,
             counters: UpdateCounters::default(),
             state,
@@ -132,6 +138,18 @@ impl Store {
             Some(state) => state.is_some(),
             None => self.in_base(key),
         }
+    }
+
+    /// How many elements the statement has deleted so far: a point in time for
+    /// [`Store::edge_deleted_since`].
+    pub(crate) fn deletions(&self) -> u64 {
+        self.deletions
+    }
+
+    /// Whether the edge that `key` named when there were `since` deletions is no longer there,
+    /// even if there is another one between the same nodes.
+    pub(crate) fn edge_deleted_since(&self, key: (u32, u32), since: u64) -> bool {
+        self.deleted_edges.get(&key).is_some_and(|&at| at > since)
     }
 
     /// Live neighbors of `v` in ID order: outgoing (incident if undirected) or incoming.
@@ -322,11 +340,13 @@ impl Store {
 
     /// Replaces the attributes of a live node.
     pub(crate) fn set_node_attrs(&mut self, v: u32, attrs: Attrs) {
+        debug_assert!(self.node_alive(v), "a deleted node would come back");
         self.nodes.insert(v, Some(Arc::new(attrs)));
     }
 
     /// Replaces the weight and attributes of a live edge of a simple graph.
     pub(crate) fn set_edge(&mut self, key: (u32, u32), state: EdgeState) {
+        debug_assert!(self.edge_alive(key), "a deleted edge would come back");
         self.edges.insert(key, Some(state));
     }
 
@@ -361,12 +381,15 @@ impl Store {
         self.parallel.retain(|p| p.pair != key);
         self.edge_count -= 1;
         self.counters.edges_deleted += parallel;
+        self.deletions += 1;
+        self.deleted_edges.insert(key, self.deletions);
     }
 
     /// Deletes a live node without edges.
     pub(crate) fn delete_node(&mut self, v: u32) {
         self.nodes.insert(v, None);
         self.counters.nodes_deleted += 1;
+        self.deletions += 1;
     }
 
     /// Applies the statement's changes to `graph` (whose working state is still the one the

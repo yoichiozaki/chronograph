@@ -17,7 +17,8 @@
 //!   `DISTINCT` aggregates and `sum` of floats are recomputed for the groups whose matches
 //!   changed. `ORDER BY`, `SKIP` and `LIMIT` are applied when the result is read.
 //! * **Recomputed**: `OPTIONAL MATCH`, `UNWIND`, `WITH`, `UNION`, variable-length
-//!   relationships, pattern predicates and `EXISTS` subqueries. Such a query is evaluated from
+//!   relationships, pattern predicates and `EXISTS` subqueries, and patterns with more than 128
+//!   nodes and relationships in total. Such a query is evaluated from
 //!   scratch on every version: [`StandingQuery::at`] reports [`UpdateMode::Rebuild`] with the
 //!   construct as the reason, and [`StandingQuery::is_maintained`] is `false`.
 //!
@@ -481,6 +482,7 @@ impl StandingQuery {
         params: &BTreeMap<String, Value>,
         options: StandingOptions,
     ) -> Result<Self> {
+        super::check_params(params)?;
         let stmt = syntax::parse(text, true)?;
         let directed = snapshot.is_directed();
         let unsupported = shape::unsupported(&stmt);

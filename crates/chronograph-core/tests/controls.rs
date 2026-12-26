@@ -900,6 +900,36 @@ fn query_variable_length_reaches_the_maximum() {
     assert_eq!(r.rows, [vec![chronograph_core::Value::Int(3)]]);
 }
 
+/// An aggregate in ORDER BY goes through the rows before the projection: a column with the name
+/// of a variable does not hide it there.
+#[test]
+fn query_columns_do_not_hide_variables_from_aggregates() {
+    let mut g = Graph::directed();
+    for (id, v) in [("a", 1), ("b", 2)] {
+        g.add_node_with_attrs(id, [("v", chronograph_core::Value::Int(v))])
+            .unwrap();
+    }
+    g.add_edges([("a", "b", 1), ("b", "a", 1)]).unwrap();
+    let r = chronograph_core::query(
+        &g.commit(""),
+        "MATCH (n)-->(m) RETURN m AS n, count(*) AS c ORDER BY sum(n.v) LIMIT 1",
+        &std::collections::BTreeMap::new(),
+    )
+    .unwrap();
+    assert_eq!(r.rows[0][0], "b".into());
+}
+
+/// Text that nests deeper than 128 levels is refused before anything recurses into it.
+#[test]
+fn query_nesting_is_limited() {
+    let s = Graph::directed().commit("");
+    for levels in [128, 129] {
+        let text = format!("RETURN {}1{}", "(".repeat(levels), ")".repeat(levels));
+        let result = chronograph_core::query(&s, &text, &std::collections::BTreeMap::new());
+        assert_eq!(result.is_ok(), levels == 128, "{levels}: {result:?}");
+    }
+}
+
 fn run(g: &mut Graph, text: &str) -> chronograph_core::Result<chronograph_core::ExecuteResult> {
     chronograph_core::execute(g, text, &std::collections::BTreeMap::new())
 }
@@ -944,6 +974,51 @@ fn execute_merge_sees_the_rows_before() {
     assert_eq!(g.node_count(), 2);
 }
 
+/// A node that an iteration of FOREACH deletes is null in the later ones, which cannot write it
+/// back.
+#[test]
+fn execute_foreach_iterations_forget_deleted_nodes() {
+    let mut g = Graph::directed();
+    g.add_node("a").unwrap();
+    let text = "MATCH (a) FOREACH (k IN [1, 2] | SET a.v = k DELETE a) RETURN a";
+    let r = run(&mut g, text).unwrap();
+    assert_eq!(r.rows, [[chronograph_core::Value::Null]]);
+    assert_eq!(
+        (r.counters.nodes_deleted, r.counters.properties_set),
+        (1, 1)
+    );
+    assert_eq!(g.node_count(), 0);
+}
+
+/// A variable of a deleted relationship does not mean the one created after it between the same
+/// nodes.
+#[test]
+fn execute_recreated_relationships_are_other_ones() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b"]).unwrap();
+    g.add_edge("a", "b", 1).unwrap();
+    let text = "MATCH (a)-[r]->(b) FOREACH (k IN [1] | DELETE r CREATE (a)-[:NEW]->(b)) \
+                SET r.note = 'old' RETURN r";
+    let r = run(&mut g, text).unwrap();
+    assert_eq!(r.rows, [[chronograph_core::Value::Null]]);
+    assert!(!g.edge_attrs("a", "b").unwrap().contains_key("note"));
+}
+
+/// MERGE matches the weighted relationship that it created before.
+#[test]
+fn execute_merge_matches_the_edge_weight() {
+    let mut g = Graph::directed();
+    for created in [1, 0] {
+        let r = run(
+            &mut g,
+            "MERGE (:A)-[r:T {weight: 3}]->(:B) RETURN weight(r)",
+        )
+        .unwrap();
+        assert_eq!(r.rows, [[chronograph_core::Value::Int(3)]]);
+        assert_eq!(r.counters.edges_created, created);
+    }
+}
+
 /// A failing statement leaves the workspace as it was, including the changes of the clauses
 /// before the failure.
 #[test]
@@ -957,6 +1032,19 @@ fn execute_errors_leave_the_workspace_unchanged() {
     assert!(err.to_string().contains("DETACH"), "{err}");
     assert!(!w.has_uncommitted_edits());
     assert_eq!((w.node_count(), w.edge_count()), (2, 1));
+}
+
+/// Copying a relationship leaves the edge weight alone, also if an attribute is called `weight`.
+#[test]
+fn execute_relationship_copies_keep_the_weight() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b"]).unwrap();
+    let shadow = [("weight", chronograph_core::Value::Int(7))];
+    g.add_edge_with_attrs("a", "b", 4, shadow).unwrap();
+    for text in ["MATCH ()-[r]->() SET r = r", "MATCH ()-[r]->() SET r += r"] {
+        assert_eq!(run(&mut g, text).unwrap().counters.properties_set, 0);
+        assert_eq!(g.weight("a", "b").unwrap(), 4);
+    }
 }
 
 /// Generated node IDs count up from the node count and skip the IDs in use.

@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 use super::super::eval::{Cx, Scope};
 use super::super::exec::{ProjectOp, Row};
-use super::super::syntax::Expr;
+use super::super::syntax::{BinOp, Expr};
 use super::super::value::{Key, Slots, V, cmp_total, cmp_with};
 use super::pmap::PMap;
 use super::search::{KeyOrder, MatchKey, Res};
@@ -139,6 +139,11 @@ fn substitute(e: &Expr, subs: &[(*const Expr, String)]) -> Expr {
     }
     let s = |x: &Expr| Box::new(substitute(x, subs));
     let opt = |x: &Option<Box<Expr>>| x.as_ref().map(|x| s(x));
+    let operands = |xs: &[(BinOp, Expr)]| -> Vec<(BinOp, Expr)> {
+        xs.iter()
+            .map(|(op, x)| (*op, substitute(x, subs)))
+            .collect()
+    };
     match e {
         Expr::Lit(_) | Expr::Null | Expr::Param(_) | Expr::Var(_) | Expr::Exists(_) => e.clone(),
         Expr::Prop(x, key) => Expr::Prop(s(x), key.clone()),
@@ -152,7 +157,8 @@ fn substitute(e: &Expr, subs: &[(*const Expr, String)]) -> Expr {
         ),
         Expr::Neg(x) => Expr::Neg(s(x)),
         Expr::Not(x) => Expr::Not(s(x)),
-        Expr::Binary(op, a, b) => Expr::Binary(*op, s(a), s(b)),
+        Expr::Chain(first, rest) => Expr::Chain(s(first), operands(rest)),
+        Expr::Compare(first, rest) => Expr::Compare(s(first), operands(rest)),
         Expr::IsNull(x, negated) => Expr::IsNull(s(x), *negated),
         Expr::HasLabels(x, labels) => Expr::HasLabels(s(x), labels.clone()),
         Expr::Call {

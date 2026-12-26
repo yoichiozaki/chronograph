@@ -126,6 +126,10 @@ Versioned knowledge graphs, live queries and exact optimization
 - Conformance evidence: a vendored subset of the openCypher TCK (Apache-2.0, run by
   `cargo test -p chronograph-core --test tck`) passes 540 of its 637 scenarios and lists the 97
   others with reasons; a reference interpreter on map models checks random statements.
+- Conformance evidence: a vendored subset of the openCypher TCK (Apache-2.0, `tests/tck`, run by
+  `cargo test -p chronograph-core --test tck`) passes 535 of its 637 scenarios and lists the 102
+  others with reasons; a scenario that expects an error passes only with that error, in the phase
+  the TCK names. A reference interpreter on map models checks random statements.
 - **Standing queries** ([standing queries](docs/standing-queries.md);
   [decision 71](docs/decisions.md)): `cg.standing_query(snapshot, text, params=None, *,
   policy="conservative")` evaluates a query once and returns a `StandingQuery` (`result`,
@@ -618,6 +622,50 @@ Versioned knowledge graphs, live queries and exact optimization
   histogram costs only the change. It says now that a commit which changes a degree copies one
   entry per distinct degree, with an example, and how to split a state that grows with the graph
   (#291).
+
+### Fixed
+
+- **Query language** ([decision 83](docs/decisions.md)):
+  - Text nested more than 128 levels deep is a `QuerySyntaxError` at the level that is too many;
+    a few thousand parentheses, lists or `NOT`s used to end the process with a stack overflow, in
+    `query`, `execute` and `standing_query`. So did long chains of operators, clauses and
+    relationships, which now have no limit, and lists nested by thousands of clauses, which are
+    an `InvalidValueError` beyond 128 levels. Nested comparisons and maps in parentheses no
+    longer take twice as long with every level.
+  - `DELETE` takes lists of nodes and relationships, as documented: collected ones, the trail of a
+    variable-length relationship, or lists written there. An expression that can never give an
+    element is an error before the statement runs.
+  - What an iteration of `FOREACH` deletes is `null` in the iterations and rows after it. A later
+    `SET` brought a deleted node back without its attributes, and a variable of a deleted
+    relationship named the one created after it between the same nodes.
+  - `MERGE (a)-[:T {weight: 3}]->(b)` matches an edge of weight 3. It looked for an attribute
+    called `weight`, so that running it again, or for two equal rows, created the pattern a second
+    time or failed with `EdgeExistsError`. A property `type` in `CREATE` and `MERGE` is refused
+    before the statement runs, not only when it creates something.
+  - Replacing the properties of one element with different maps in one `SET` (`SET n = v` on
+    several rows) is a conflict whatever the element has. If it had none of the properties, the
+    maps were merged into a record that no row asked for.
+  - `SET r = s` and `SET r += s` between relationships, or of one to itself, never change the edge
+    weight. If the edge had an ordinary attribute called `weight`, its value became the weight,
+    and `SET r = {...}` without a weight failed.
+  - `toInteger` truncates the decimal digits of a string. Strings with a decimal point, an
+    exponent or more than 64 bits went through a float: `toInteger('9007199254740993.0')` was one
+    less, `'9223372036854775807.0'` gave `null` and `'-9223372036854775809'` a number.
+  - `avg` is the float nearest to the exact mean. Three values of the size of the largest float
+    overflowed to an infinity, and rounding could change the last digits.
+  - An aggregate in `ORDER BY` reads the rows before the projection, in `query` as in standing
+    queries: `RETURN m AS n, count(*) ORDER BY sum(n.v)` read the column `n` in `query` and the
+    variable `n` in a standing query, so that pages differed. A name that only a column has is an
+    unknown variable there.
+  - `EXISTS { ... }` and pattern predicates inside a list comprehension or a quantifier read its
+    variable: `[x IN ns WHERE EXISTS { MATCH (x)-->() }]` tested whether any node of the graph has
+    a successor instead of `x`. A bare pattern is allowed in the `WHERE` of both, too.
+  - An aggregate where there are no groups (in the property map of a pattern, `UNWIND`, `SKIP`,
+    `LIMIT` or a clause that changes the graph) and an aggregate inside another one are errors
+    before the statement runs; they used to be accepted as long as no row reached them.
+  - A bare pattern outside `WHERE` is a `QuerySyntaxError` at the pattern, found before anything
+    else in the statement is checked, and `CREATE` of a relationship whose variable is bound says
+    so even if the type is missing too.
 
 ## 0.4.0 — unreleased
 

@@ -1,7 +1,12 @@
 //! Runs the vendored subset of the openCypher Technology Compatibility Kit (`tests/data/tck`, see its
 //! README) against [`execute`]: every scenario of every feature file, with the scenarios listed
 //! in `tests/data/tck/exclusions.txt` expected to fail (each with its reason). A scenario that is
-//! not excluded must pass and an excluded one must fail, so the list stays exact.
+//! not excluded must pass and an excluded one must fail for its reason, so the list stays exact.
+//!
+//! A scenario that expects an error passes only with that error: `REPORTED_AS` lists how
+//! Chronograph reports each error the TCK names, and any other error fails the scenario. The phase
+//! counts too. The statement runs a second time with its clauses starting from no rows, where an
+//! error of the TCK's compile time must still be raised and one of its runtime must not.
 //!
 //! The runner reads the Gherkin subset the TCK uses (scenarios and outlines, doc strings,
 //! tables, tags and comments). Nodes in results are compared through the graph after the query
@@ -14,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use chronograph_core::{ExecuteResult, Graph, Result, Snapshot, Value, execute};
+use chronograph_core::{Error, ExecuteResult, Graph, Result, Snapshot, Value, execute};
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/tck")
@@ -584,12 +589,204 @@ fn compare_rows(
     Ok(())
 }
 
-/// Runs one scenario; `Err` describes why it does not pass.
-fn run(sc: &Scenario) -> std::result::Result<(), String> {
+/// The kinds of errors a statement reports, apart from those of the graph's own rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Report {
+    /// `Error::QuerySyntax`.
+    Syntax,
+    /// `Error::InvalidArgument`.
+    Argument,
+}
+use Report::{Argument, Syntax};
+
+/// How Chronograph reports each error the TCK names: the kind of error and words of its message
+/// that no other cause has. An error of the TCK without an entry fails its scenarios.
+const REPORTED_AS: &[(&str, &[(Report, &str)])] = &[
+    (
+        "AmbiguousAggregationExpression",
+        &[(Argument, "outside its aggregates, but `")],
+    ),
+    (
+        "ColumnNameConflict",
+        &[(Argument, "two WITH items are named `")],
+    ),
+    (
+        "CreatingVarLength",
+        &[(Argument, "cannot create a variable-length relationship")],
+    ),
+    (
+        "DeleteConnectedNode",
+        &[(Argument, "it still has relationships")],
+    ),
+    (
+        "DifferentColumnsInUnion",
+        &[(
+            Argument,
+            "every part of a UNION must return the same columns",
+        )],
+    ),
+    (
+        "InvalidAggregation",
+        &[
+            (
+                Argument,
+                "aggregates are not allowed in a list comprehension",
+            ),
+            (
+                Argument,
+                "ORDER BY can use aggregates only when a WITH item aggregates",
+            ),
+        ],
+    ),
+    (
+        "InvalidArgumentType",
+        &[
+            (Argument, "WHERE needs a boolean"),
+            (Argument, "cannot apply "),
+            // An expression that is never a node or a relationship, whatever it computes.
+            (Argument, "DELETE needs nodes or relationships"),
+        ],
+    ),
+    (
+        "InvalidClauseComposition",
+        &[
+            (Syntax, "UNION and UNION ALL cannot be mixed"),
+            (Syntax, "cannot appear in an EXISTS subquery"),
+        ],
+    ),
+    (
+        "InvalidDelete",
+        &[(Argument, "DELETE needs nodes or relationships")],
+    ),
+    // The grammar has no parameter in place of a property map.
+    ("InvalidParameterUse", &[(Syntax, ", found \"$param\"")]),
+    (
+        "InvalidPropertyType",
+        &[(Argument, "cannot hold a node or a relationship")],
+    ),
+    (
+        "MergeReadOwnWrites",
+        &[(Argument, "MERGE cannot create an element whose property `")],
+    ),
+    (
+        "NoExpressionAlias",
+        &[(Syntax, "an expression in WITH needs a name")],
+    ),
+    (
+        "NoSingleRelationshipType",
+        &[(Argument, "needs exactly one type for each relationship")],
+    ),
+    (
+        "RequiresDirectedRelationship",
+        &[
+            (Argument, "needs a direction for each relationship"),
+            (Syntax, "points in one direction or none"),
+        ],
+    ),
+    (
+        "UndefinedVariable",
+        &[
+            (Argument, "unknown variable `"),
+            (
+                Argument,
+                "a pattern predicate cannot introduce the variable `",
+            ),
+            (Argument, "ORDER BY can only use the returned columns"),
+        ],
+    ),
+    (
+        "UnexpectedSyntax",
+        &[(Syntax, "a pattern can be used as a predicate only in WHERE")],
+    ),
+    ("VariableAlreadyBound", &[(Argument, "is already bound")]),
+];
+
+/// An error that a scenario expects.
+struct Expected<'a> {
+    /// What the TCK names it, such as `UndefinedVariable`.
+    detail: &'a str,
+    /// Raised before the statement runs, and therefore whatever the graph holds.
+    compile_time: bool,
+}
+
+impl<'a> Expected<'a> {
+    /// Reads `a SyntaxError should be raised at compile time: UndefinedVariable`.
+    fn of(step: &'a str) -> Option<Self> {
+        let (_, rest) = step.split_once(" should be raised at ")?;
+        let (phase, detail) = rest.split_once(": ")?;
+        Some(Expected {
+            detail: detail.trim(),
+            compile_time: phase == "compile time",
+        })
+    }
+
+    /// Whether `e` is this error; `Err` says what it is instead.
+    fn check(&self, e: &Error) -> std::result::Result<(), String> {
+        let (report, message) = match e {
+            Error::QuerySyntax { message, .. } => (Syntax, message),
+            Error::InvalidArgument(message) => (Argument, message),
+            other => return Err(format!("expected {}, got {other:?}", self.detail)),
+        };
+        let words = REPORTED_AS
+            .iter()
+            .find(|(detail, _)| *detail == self.detail)
+            .ok_or_else(|| format!("REPORTED_AS has no entry for {}", self.detail))?
+            .1;
+        if words
+            .iter()
+            .any(|(r, w)| *r == report && message.contains(w))
+        {
+            Ok(())
+        } else {
+            Err(format!("expected {}, got {e:?}", self.detail))
+        }
+    }
+}
+
+/// Runs a statement, like [`execute`].
+type Executor<'a> = &'a dyn Fn(&mut Graph, &str, &BTreeMap<String, Value>) -> Result<ExecuteResult>;
+
+/// Whether `query` fails with `expected` on `before`, in the phase it names: a statement whose
+/// clauses start from no rows evaluates nothing, so it raises the errors of compile time only.
+fn check_error(
+    run: Executor<'_>,
+    query: &str,
+    params: &BTreeMap<String, Value>,
+    before: &Snapshot,
+    expected: &Expected<'_>,
+) -> std::result::Result<(), String> {
+    let mut g = before.branch();
+    match run(&mut g, query, params) {
+        Err(e) => expected.check(&e)?,
+        Ok(r) => {
+            return Err(format!(
+                "expected {}, got the rows {:?}",
+                expected.detail, r.rows
+            ));
+        }
+    }
+    if g.has_uncommitted_edits() {
+        return Err("a failed statement changed the workspace".into());
+    }
+    let idle = format!("UNWIND [] AS `no rows` {query}");
+    match (expected.compile_time, run(&mut g, &idle, params)) {
+        (true, Err(e)) => expected.check(&e),
+        (true, Ok(_)) => Err(format!(
+            "{} is raised only when a row reaches it, not at compile time",
+            expected.detail
+        )),
+        (false, Ok(_)) => Ok(()),
+        (false, Err(e)) => Err(format!("raised although no row reaches it: {e}")),
+    }
+}
+
+/// Runs one scenario with `executor` for the statements it tests; `Err` describes why it does
+/// not pass.
+fn run(sc: &Scenario, executor: Executor<'_>) -> std::result::Result<(), String> {
     let mut g = Graph::directed();
     let mut params = BTreeMap::new();
     let mut before: Option<Snapshot> = None;
-    let mut last: Option<Result<ExecuteResult>> = None;
+    let mut last: Option<(&str, Result<ExecuteResult>)> = None;
     let mut after: Option<Snapshot> = None;
     for step in &sc.steps {
         let t = step.text.as_str();
@@ -613,7 +810,7 @@ fn run(sc: &Scenario) -> std::result::Result<(), String> {
         if t == "executing query:" || t == "executing control query:" {
             let q = step.doc.as_deref().ok_or("no query")?;
             let b = g.commit("before");
-            let result = execute(&mut g, q, &params);
+            let result = executor(&mut g, q, &params);
             if result.is_err() && g.has_uncommitted_edits() {
                 return Err("a failed statement changed the workspace".into());
             }
@@ -621,25 +818,18 @@ fn run(sc: &Scenario) -> std::result::Result<(), String> {
             if t == "executing query:" {
                 before = Some(b);
             }
-            last = Some(result);
+            last = Some((q, result));
             continue;
         }
-        let result = last.as_ref().ok_or("no query before the expectation")?;
+        let (query, result) = last.as_ref().ok_or("no query before the expectation")?;
         let snap = after.as_ref().expect("after a query");
-        if let Some(rest) = t.strip_prefix("a ").or_else(|| t.strip_prefix("an "))
-            && rest.contains(" should be raised at ")
-        {
-            return match result {
-                Err(_) => {
-                    let b = before.as_ref().unwrap();
-                    if b.content_digest() != snap.content_digest() {
-                        Err("the failed statement changed the graph".into())
-                    } else {
-                        Ok(())
-                    }
-                }
-                Ok(r) => Err(format!("expected an error ({rest}), got {:?}", r.rows)),
-            };
+        if let Some(expected) = Expected::of(t) {
+            let b = before.as_ref().unwrap();
+            check_error(executor, query, &params, b, &expected)?;
+            if b.content_digest() != snap.content_digest() {
+                return Err("the failed statement changed the graph".into());
+            }
+            continue;
         }
         let r = match result {
             Ok(r) => r,
@@ -734,6 +924,45 @@ fn excluded_by<'a>(
         .or_else(|| excluded.get_key_value(&(key.0.clone(), key.1.clone(), String::new())))
 }
 
+/// How the scenarios of each category of `exclusions.txt` fail. One that fails otherwise hides
+/// something else.
+const EXCLUDED_FOR: &[(&str, &[&str])] = &[
+    (
+        "attribute model",
+        &[
+            "\"type->TYPE\"",
+            "no row matches [Int(1)] in [[2]]",
+            "expected InvalidPropertyType, got the rows []",
+        ],
+    ),
+    ("functions", &["unknown function split()"]),
+    (
+        "grouping",
+        &[
+            "expected AmbiguousAggregationExpression, got the rows ",
+            "expected UndefinedVariable, got the rows ",
+            "an expression in WITH needs a name",
+        ],
+    ),
+    ("named paths", &["named paths (p = ...) are not supported"]),
+    ("nondeterminism", &["unknown function rand()"]),
+    ("parallel edges", &[" already exists"]),
+    (
+        "temporal values",
+        &[
+            "unknown function date()",
+            "unknown function time()",
+            "unknown function localtime()",
+            "unknown function datetime()",
+            "unknown function localdatetime()",
+        ],
+    ),
+    (
+        "type errors",
+        &["InvalidArgumentType is raised only when a row reaches it, not at compile time"],
+    ),
+];
+
 fn feature_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let mut entries: Vec<_> = std::fs::read_dir(dir)
         .expect("tests/data/tck/features exists")
@@ -763,7 +992,7 @@ fn opencypher_tck() {
         for sc in scenarios(path) {
             cases += 1;
             let key = (sc.feature.clone(), sc.number.clone(), sc.name.clone());
-            let failure = run(&sc).err();
+            let failure = run(&sc, &execute).err();
             let entry = outcome.entry(key).or_insert(None);
             if entry.is_none() {
                 *entry = failure;
@@ -781,10 +1010,20 @@ fn opencypher_tck() {
         }
         match (failure, exclusion) {
             (None, None) => passed += 1,
-            (Some(_), Some((_, reason))) => {
+            (Some(why), Some((_, reason))) => {
                 excluded_failing += 1;
-                let category = reason.split(':').next().unwrap_or(reason).trim().to_owned();
-                *by_reason.entry(category).or_default() += 1;
+                let category = reason.split(':').next().unwrap_or(reason).trim();
+                *by_reason.entry(category.to_owned()).or_default() += 1;
+                let explained = EXCLUDED_FOR
+                    .iter()
+                    .any(|(c, words)| *c == category && words.iter().any(|w| why.contains(w)));
+                if !explained {
+                    writeln!(
+                        report,
+                        "EXCLUDED FOR ANOTHER REASON {feature} [{number}] {name}: {why} ({reason})"
+                    )
+                    .unwrap();
+                }
             }
             (Some(f), None) => {
                 writeln!(report, "FAIL {feature} [{number}] {name}: {f}").unwrap();
@@ -810,4 +1049,135 @@ fn opencypher_tck() {
         outcome.len()
     );
     assert!(report.is_empty(), "\n{report}");
+}
+
+/// The scenarios that expect an error, each with the step that names it.
+fn negative_scenarios() -> Vec<(Scenario, String)> {
+    let mut files = Vec::new();
+    feature_files(&root().join("features"), &mut files);
+    files
+        .iter()
+        .flat_map(|path| scenarios(path))
+        .filter_map(|sc| {
+            let step = sc.steps.iter().find(|s| Expected::of(&s.text).is_some())?;
+            let text = step.text.clone();
+            Some((sc, text))
+        })
+        .collect()
+}
+
+/// An error that a statement would report as `report` with `words` in its message.
+fn sample((report, words): (Report, &str)) -> Error {
+    let message = format!("query: `a`{words}b`");
+    match report {
+        Syntax => Error::QuerySyntax {
+            message,
+            position: 3,
+        },
+        Argument => Error::InvalidArgument(message),
+    }
+}
+
+/// The runner accepts an error only if it is the one a scenario names: with every statement
+/// failing with some other error, and the graph unchanged, no negative scenario passes.
+#[test]
+fn a_wrong_error_fails_every_negative_scenario() {
+    let negative = negative_scenarios();
+    assert!(negative.len() >= 80, "{} cases", negative.len());
+    let unrelated = [
+        Error::InvalidArgument("query: unknown function nodes()".into()),
+        Error::InvalidArgument("query: missing parameter $param".into()),
+        Error::QuerySyntax {
+            message: "expected an expression, found \")\"".into(),
+            position: 7,
+        },
+        Error::EdgeExists("a".into(), "b".into()),
+        Error::RequiresSimpleGraph,
+    ];
+    for (sc, step) in &negative {
+        let expected = Expected::of(step).unwrap();
+        let own = REPORTED_AS
+            .iter()
+            .find(|(detail, _)| *detail == expected.detail)
+            .unwrap_or_else(|| panic!("no entry for {}", expected.detail))
+            .1;
+        // What the errors of every other cause look like, without the words two causes share.
+        let others = REPORTED_AS
+            .iter()
+            .flat_map(|(_, words)| words.iter().copied())
+            .filter(|w| !own.contains(w))
+            .map(sample);
+        for wrong in unrelated.iter().cloned().chain(others) {
+            let outcome = run(sc, &|_, _, _| Err(wrong.clone()));
+            assert!(
+                outcome.is_err(),
+                "{} [{}] accepts {wrong:?} as {}",
+                sc.feature,
+                sc.number,
+                expected.detail
+            );
+        }
+        // Its own error passes, but only in its phase.
+        let right = sample(own[0]);
+        let always = |_: &mut Graph, _: &str, _: &BTreeMap<String, Value>| Err(right.clone());
+        let on_rows = |g: &mut Graph, text: &str, params: &BTreeMap<String, Value>| {
+            if text.starts_with("UNWIND [] AS ") {
+                execute(g, "RETURN 1", params)
+            } else {
+                Err(right.clone())
+            }
+        };
+        assert_eq!(run(sc, &always).is_ok(), expected.compile_time);
+        assert_eq!(run(sc, &on_rows).is_ok(), !expected.compile_time);
+    }
+}
+
+/// Statements with a single fault, for the scenarios whose statement has a second one that
+/// another implementation may report first.
+#[test]
+fn single_faults_are_reported_in_their_phase() {
+    let mut g = Graph::directed();
+    execute(
+        &mut g,
+        "CREATE (:Person {age: 3})-[:KNOWS]->(:Person {age: 4})",
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    let s = g.commit("");
+    for (origin, query, detail) in [
+        // The relationship has no type either.
+        (
+            "Create2 [23]",
+            "MATCH ()-[r]->() CREATE ()-[r:T]->()",
+            "VariableAlreadyBound",
+        ),
+        // `nodes()` is not a function here.
+        (
+            "Pattern1 [24]",
+            "MATCH (n) SET n.prop = (n)-[:REL]->()",
+            "UnexpectedSyntax",
+        ),
+        (
+            "Pattern1 [24]",
+            "MATCH (n) SET n.prop = head([(n)-[:REL]->()])",
+            "UnexpectedSyntax",
+        ),
+    ] {
+        let expected = Expected {
+            detail,
+            compile_time: true,
+        };
+        if let Err(why) = check_error(&execute, query, &BTreeMap::new(), &s, &expected) {
+            panic!("{origin}: {query}: {why}");
+        }
+    }
+    // WithOrderBy4 [20] with a name for its first item: the documented rule accepts it.
+    let r = execute(
+        &mut s.branch(),
+        "MATCH (me:Person)--(you:Person) WITH me.age + you.age AS age, count(*) AS cnt \
+         ORDER BY me.age + you.age + count(*) RETURN *",
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    assert_eq!(r.rows, [vec![Value::Int(7), Value::Int(2)]]);
 }
