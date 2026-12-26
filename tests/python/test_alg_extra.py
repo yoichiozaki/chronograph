@@ -620,6 +620,40 @@ class SpectralTests(unittest.TestCase):
                 want = sum(1 / (1 - x) for x in vals[:-1])
                 self.assertAlmostEqual(alg.kemeny_constant(s, weighted=weighted), want, places=7)
 
+    def test_light_edges_keep_their_effect_next_to_heavy_ones(self) -> None:
+        # a - b - c - d with weights w, 1, w: the second eigenvalue is 2w / (w + 1 + sqrt(w^2 + 1)),
+        # the normalized one 1 / (w + 1). The Laplacian's entries w + 1 round to w from 2^53 on.
+        for k in range(64):
+            w = 2**k
+            for order in itertools.permutations("abcd"):
+                a, b, c, d = order
+                s = cg.from_edges([(a, b, w), (b, c, 1), (c, d, w)], directed=False)
+                want = 2 * w / (w + 1 + math.sqrt(float(w) ** 2 + 1))
+                got = alg.algebraic_connectivity(s, weighted=True)
+                self.assertAlmostEqual(got / want, 1.0, places=13)
+                normalized = alg.algebraic_connectivity(s, weighted=True, normalized=True)
+                self.assertAlmostEqual(normalized * (w + 1), 1.0, places=13)
+                self.assertEqual(alg.laplacian_spectrum(s, weighted=True)[:2], [0.0, got])
+                x = alg.fiedler_vector(s, weighted=True)
+                self.assertAlmostEqual(math.sqrt(sum(t * t for t in x.values())), 1.0, places=14)
+                self.assertAlmostEqual(sum(x.values()), 0.0, places=14)
+                quotient = sum(weight * (x[u] - x[v]) ** 2 for u, v, weight in s.edges())
+                self.assertAlmostEqual(quotient / want, 1.0, places=11)
+                self.assertGreater(x["a"], 0)
+
+    def test_edges_without_weight_do_not_connect_a_weighted_graph(self) -> None:
+        bridge = cg.from_edges([("a", "b", 1), ("b", "c", 0), ("c", "d", 1)], directed=False)
+        triangle = cg.from_edges([("a", "b", 0), ("b", "c", 0), ("a", "c", 0)], directed=False)
+        for s in (bridge, triangle):
+            for normalized in (False, True):
+                with self.assertRaises(cg.NotConnectedError):
+                    alg.fiedler_vector(s, weighted=True, normalized=normalized)
+                self.assertEqual(alg.algebraic_connectivity(s, weighted=True, normalized=normalized), 0.0)
+                self.assertGreater(alg.algebraic_connectivity(s, normalized=normalized), 0.5)
+                self.assertAlmostEqual(sum(t * t for t in alg.fiedler_vector(s, normalized=normalized).values()), 1.0)
+        self.assertEqual(alg.laplacian_spectrum(bridge, weighted=True)[:2], [0.0, 0.0])
+        self.assertEqual(alg.spectral_ordering(bridge, weighted=True), ["a", "b", "c", "d"])
+
     def test_errors(self) -> None:
         disconnected = gen.empty_graph(3)
         with self.assertRaises(cg.NotConnectedError):

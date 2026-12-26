@@ -62,6 +62,7 @@ use crate::graph::{Graph, Snapshot};
 mod fixed;
 pub(crate) mod frozen;
 pub(crate) mod parallel;
+pub(crate) mod portable;
 pub(crate) mod rng;
 pub(crate) mod search;
 
@@ -86,6 +87,7 @@ mod flows;
 pub mod generators;
 mod hashing;
 mod isomorphism;
+mod laplacian;
 mod layout;
 mod leiden;
 mod links;

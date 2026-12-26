@@ -391,8 +391,24 @@ A non-finite `resolution` (and Louvain's `threshold`) raises `InvalidValueError`
 
 | Function | Method | Cost |
 |---|---|---|
-| `laplacian_spectrum`, `adjacency_spectrum` | Householder tridiagonalization + implicit QL (dense) | `O(n^3)` |
-| `algebraic_connectivity`, `fiedler_vector`, `spectral_ordering` | Second Laplacian eigenpair (normalized optional); signs fixed for determinism | `O(n^3)` |
+| `laplacian_spectrum` | Star-mesh elimination of the graph without subtractions, then one-sided Jacobi rotations of its factor (dense): exactly 0 for each component, and every other eigenvalue with a small relative error, however different the weights are | `O(n^3)` per sweep, about ten sweeps |
+| `adjacency_spectrum` | Householder tridiagonalization + implicit QL (dense); errors relative to the largest eigenvalue | `O(n^3)` |
+| `algebraic_connectivity`, `fiedler_vector`, `spectral_ordering` | Second Laplacian eigenpair (normalized optional), as for `laplacian_spectrum` | `O(n^3)` per sweep |
+
+With `weighted=True` an edge of weight 0 adds nothing to the Laplacian, so it connects nothing: the
+algebraic connectivity is 0 and `fiedler_vector` raises `NotConnectedError` unless the edges of
+positive weight connect the graph, and `spectral_ordering` orders the components that they make.
+
+The Fiedler vector has length 1, and its first nonzero value in ID order is positive. If the
+eigenvalue is repeated, as in complete graphs, cycles and grids of equal sides, the vector is the
+projection of the first node onto the eigenspace (of the next one if that projection is 0). So
+the vector is unique, whatever the solver finds first.
+
+```python
+w = 2**60                                                          # two heavy pairs, one light edge
+pairs = cg.from_edges([("a", "b", w), ("b", "c", 1), ("c", "d", w)], directed=False)
+assert abs(alg.algebraic_connectivity(pairs, weighted=True) - 1) < 1e-15
+```
 
 ## Social networks and classification
 
@@ -418,7 +434,7 @@ A non-finite `resolution` (and Louvain's `threshold`) raises `InvalidValueError`
 | `circular_layout`, `shell_layout`, `random_layout`, `bipartite_layout`, `multipartite_layout`, `spiral_layout` | NetworkX's closed forms and `rescale_layout` | `O(n)` |
 | `spring_layout` | Fruchterman–Reingold (dense, seeded); in a directed graph each node is pulled along its outgoing arcs, as NetworkX's adjacency rows do | `O(iterations · n^2)` |
 | `kamada_kawai_layout` | Kamada–Kawai energy minimized by stress majorization | `O(n m + iterations · n^2)` |
-| `spectral_layout` | Second and third Laplacian eigenvectors | `O(n^3)` |
+| `spectral_layout` | Second and third Laplacian eigenvectors (chosen as the Fiedler vector); in a disconnected graph they separate the components | `O(n^3)` per sweep |
 
 Parameters that cannot give finite coordinates raise `InvalidValueError` whatever the graph: a
 `k` of `spring_layout` that is not positive and finite or makes the forces overflow, and a

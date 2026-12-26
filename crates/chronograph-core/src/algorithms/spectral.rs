@@ -3,20 +3,24 @@
 //! subgraph centrality, communicability, resistance distances, the effective graph resistance
 //! and Kemeny's constant.
 //!
-//! Undirected graphs only. Eigen-decompositions use Householder tridiagonalization followed by
-//! the implicit QL algorithm (`O(n^3)` time, `O(n^2)` memory; ported from the public-domain
-//! JAMA translation of EISPACK's `tred2`/`tql2`), so these functions suit graphs with up to a
-//! few thousand nodes. Resistance distances and the Kirchhoff index eliminate the grounded
-//! Laplacian without subtractions instead (see [`resistance_distance`]), so their accuracy
-//! does not depend on telling the zero eigenvalue from tiny positive ones, which rounding
-//! defeats when resistances differ by many orders of magnitude. With `weighted`, edge
-//! weights are strengths (resistances for the resistance-based measures, whose conductances
-//! are their inverses).
+//! Undirected graphs only, with up to a few thousand nodes (`O(n^3)` time, `O(n^2)` memory).
+//! With `weighted`, edge weights are strengths (resistances for the resistance-based measures,
+//! whose conductances are their inverses). They are `u64`, so the light and the heavy edges of a
+//! network can differ by nineteen orders of magnitude, and a method that adds and
+//! subtracts them loses the light ones. The measures of the Laplacian use methods that never
+//! subtract: its eigenpairs those of [`laplacian`](super::laplacian), the resistances and
+//! Kemeny's constant the elimination described at [`resistance_distance`]. So their results have
+//! small relative errors at every scale. The matrix exponential of an adjacency matrix has
+//! only nonnegative terms as well. The adjacency spectrum has eigenvalues of both signs, and
+//! errors relative to the largest of them (Householder tridiagonalization and the implicit QL
+//! algorithm, ported from the public-domain JAMA translation of EISPACK's `tred2`/`tql2`).
 
 use std::sync::Arc;
 
 use super::components::weak_components;
 use super::frozen::Frozen;
+use super::laplacian::{Modes, modes};
+use super::portable::times_pow2;
 use super::{NodeMap, not_connected, require_nodes, require_undirected, to_ids, to_map};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
@@ -231,44 +235,88 @@ fn adjacency(g: &Frozen, weighted: bool) -> Vec<f64> {
     a
 }
 
-/// Laplacian `D - A` (self-loops cancel) or the normalized `D^-1/2 (D - A) D^-1/2` with `D`
-/// the row sums of `A` (self-loops included), as NetworkX builds them.
-fn laplacian(g: &Frozen, weighted: bool, normalized: bool) -> Vec<f64> {
-    laplacian_of(&adjacency(g, weighted), g.n(), normalized)
-}
-
-/// The Laplacian of a dense symmetric `n x n` adjacency `a` (see [`laplacian`]). Each diagonal
-/// entry sums the row's off-diagonal entries directly: adding a self-loop to the row sum and
-/// subtracting it again would round the other entries away when the loop is large.
-fn laplacian_of(a: &[f64], n: usize, normalized: bool) -> Vec<f64> {
-    let mut l = vec![0.0; n * n];
-    for i in 0..n {
-        let mut off = 0.0;
-        for j in 0..n {
-            if i != j {
-                off += a[i * n + j];
-                l[i * n + j] = -a[i * n + j];
-            }
-        }
-        l[i * n + i] = off;
-    }
-    if normalized {
-        let s: Vec<f64> = (0..n)
-            .map(|i| {
-                let d: f64 = a[i * n..(i + 1) * n].iter().sum();
-                if d > 0.0 { 1.0 / d.sqrt() } else { 0.0 }
-            })
-            .collect();
-        for i in 0..n {
-            for j in 0..n {
-                l[i * n + j] *= s[i] * s[j];
+/// The rows and columns of [`adjacency`] that belong to `nodes` (ascending).
+fn adjacency_among(g: &Frozen, nodes: &[usize], weighted: bool) -> Vec<f64> {
+    let k = nodes.len();
+    let mut a = vec![0.0; k * k];
+    for (i, &u) in nodes.iter().enumerate() {
+        for (&v, &w) in g.out(u).iter().zip(g.out_w(u)) {
+            if let Ok(j) = nodes.binary_search(&(v as usize)) {
+                a[i * k + j] = weight(weighted, w);
             }
         }
     }
-    l
+    a
 }
 
-/// Eigenvalues of the Laplacian (normalized when `normalized`), ascending.
+/// Connected components, or with `weighted` those that the edges of positive weight make: an
+/// edge of weight 0 contributes nothing to a weighted matrix. Members sorted, ordered by smallest
+/// member; the arcs of a directed graph count as edges.
+pub(super) fn linked_components(g: &Frozen, weighted: bool) -> Vec<Vec<usize>> {
+    if !weighted {
+        return weak_components(g);
+    }
+    let mut seen = vec![false; g.n()];
+    let mut out = Vec::new();
+    for start in 0..g.n() {
+        if seen[start] {
+            continue;
+        }
+        seen[start] = true;
+        let mut members = vec![start];
+        let mut next = 0;
+        while let Some(&v) = members.get(next) {
+            next += 1;
+            for (nbrs, weights) in [g.adj(v, false), g.adj(v, true)] {
+                for (&u, &w) in nbrs.iter().zip(weights) {
+                    if w > 0 && !seen[u as usize] {
+                        seen[u as usize] = true;
+                        members.push(u as usize);
+                    }
+                }
+            }
+        }
+        members.sort_unstable();
+        out.push(members);
+    }
+    out
+}
+
+/// `NotConnected` unless [`linked_components`] is one component.
+fn require_linked(g: &Frozen, weighted: bool) -> Result<()> {
+    if weak_components(g).len() > 1 {
+        return Err(not_connected(g));
+    }
+    if weighted && linked_components(g, true).len() > 1 {
+        return Err(Error::NotConnected(
+            "the edges of positive weight do not connect the graph".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The positive eigenvalues, with their eigenvectors, of the Laplacian `D - A` of a union of
+/// [`linked_components`] (self-loops cancel), or of the normalized `D^-1/2 (D - A) D^-1/2` with
+/// `D` the row sums of `A` (self-loops included), as NetworkX builds them.
+fn laplacian_modes(g: &Frozen, nodes: &[usize], weighted: bool, normalized: bool) -> Result<Modes> {
+    let k = nodes.len();
+    let a = adjacency_among(g, nodes, weighted);
+    let scale: Vec<f64> = (0..k)
+        .map(|i| {
+            let degree: f64 = a[i * k..][..k].iter().sum();
+            if normalized && degree > 0.0 {
+                1.0 / degree.sqrt()
+            } else {
+                1.0
+            }
+        })
+        .collect();
+    modes(a, &scale)
+}
+
+/// Eigenvalues of the Laplacian (normalized when `normalized`), ascending: exactly 0 for each
+/// component (that edges of positive weight make, when `weighted`), the others with a small
+/// relative error.
 pub fn laplacian_spectrum(
     snapshot: &Snapshot,
     weighted: bool,
@@ -276,7 +324,13 @@ pub fn laplacian_spectrum(
 ) -> Result<Vec<f64>> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
-    Ok(symmetric_eigen(&laplacian(&g, weighted, normalized), g.n()).0)
+    let mut values = Vec::with_capacity(g.n());
+    for component in linked_components(&g, weighted) {
+        values.push(0.0);
+        values.extend(laplacian_modes(&g, &component, weighted, normalized)?.values);
+    }
+    values.sort_by(f64::total_cmp);
+    Ok(values)
 }
 
 /// Eigenvalues of the adjacency matrix (self-loops on the diagonal), ascending.
@@ -286,8 +340,9 @@ pub fn adjacency_spectrum(snapshot: &Snapshot, weighted: bool) -> Result<Vec<f64
     Ok(symmetric_eigen(&adjacency(&g, weighted), g.n()).0)
 }
 
-/// Algebraic connectivity: the second smallest Laplacian eigenvalue (0 for a disconnected
-/// graph). `InvalidArgument` for fewer than two nodes.
+/// Algebraic connectivity: the second smallest Laplacian eigenvalue, with a small relative error.
+/// 0 for a disconnected graph, and when `weighted` for one that the edges of positive weight do
+/// not connect. `InvalidArgument` for fewer than two nodes.
 pub fn algebraic_connectivity(
     snapshot: &Snapshot,
     weighted: bool,
@@ -300,15 +355,17 @@ pub fn algebraic_connectivity(
             "the algebraic connectivity needs at least two nodes".into(),
         ));
     }
-    if weak_components(&g).len() > 1 {
-        return Ok(0.0);
+    match &linked_components(&g, weighted)[..] {
+        [all] => Ok(laplacian_modes(&g, all, weighted, normalized)?.values[0]),
+        _ => Ok(0.0),
     }
-    Ok(symmetric_eigen(&laplacian(&g, weighted, normalized), g.n()).0[1].max(0.0))
 }
 
 /// Unit eigenvector of the algebraic connectivity, signed so that its first nonzero entry (in
-/// node ID order) is positive. `NotConnected` for a disconnected graph; not unique when the
-/// eigenvalue is repeated.
+/// node ID order) is positive. If the eigenvalue is repeated, the vector is the normalized
+/// projection onto its eigenspace of the first node that has one. `NotConnected` for a
+/// disconnected graph, and when `weighted` for one that the edges of positive weight do not
+/// connect.
 pub fn fiedler_vector(
     snapshot: &Snapshot,
     weighted: bool,
@@ -322,23 +379,17 @@ pub fn fiedler_vector(
             "the Fiedler vector needs at least two nodes".into(),
         ));
     }
-    if weak_components(&g).len() > 1 {
-        return Err(not_connected(&g));
-    }
-    let (_, vecs) = symmetric_eigen(&laplacian(&g, weighted, normalized), n);
-    let mut x: Vec<f64> = (0..n).map(|i| vecs[i * n + 1]).collect();
-    if let Some(first) = x.iter().copied().find(|v| v.abs() > 1e-12)
-        && first < 0.0
-    {
-        x.iter_mut().for_each(|v| *v = -*v);
-    }
-    Ok(to_map(&g, x.into_iter().enumerate()))
+    require_linked(&g, weighted)?;
+    let all: Vec<usize> = (0..n).collect();
+    let modes = laplacian_modes(&g, &all, weighted, normalized)?.smallest(1);
+    let vector = modes.into_iter().flatten();
+    Ok(to_map(&g, vector.enumerate()))
 }
 
-/// Spectral ordering: each connected component (in order of smallest node) ordered by
-/// decreasing value of its Fiedler vector, signed as in [`fiedler_vector`] so that the order
-/// starts at the end holding the component's first node in ID order (ties by ID); components
-/// of at most two nodes keep ID order.
+/// Spectral ordering: each connected component (in order of smallest node; made by the edges of
+/// positive weight when `weighted`) ordered by decreasing value of its Fiedler vector, chosen as
+/// in [`fiedler_vector`] so that the order starts at the end holding the component's first node
+/// in ID order (ties by ID). Components of at most two nodes keep ID order.
 pub fn spectral_ordering(
     snapshot: &Snapshot,
     weighted: bool,
@@ -347,33 +398,17 @@ pub fn spectral_ordering(
     let g = snapshot.frozen();
     require_undirected(&g)?;
     let mut order = Vec::new();
-    for comp in weak_components(&g) {
-        if comp.len() <= 2 {
-            order.extend(comp);
+    for component in linked_components(&g, weighted) {
+        if component.len() <= 2 {
+            order.extend(component);
             continue;
         }
-        let k = comp.len();
-        let mut local = vec![usize::MAX; g.n()];
-        for (i, &v) in comp.iter().enumerate() {
-            local[v] = i;
+        let modes = laplacian_modes(&g, &component, weighted, normalized)?;
+        for x in modes.smallest(1) {
+            let mut ranking: Vec<usize> = (0..x.len()).collect();
+            ranking.sort_by(|&a, &b| x[b].total_cmp(&x[a]).then(a.cmp(&b)));
+            order.extend(ranking.into_iter().map(|i| component[i]));
         }
-        let mut a = vec![0.0; k * k];
-        for &u in &comp {
-            for (&v, &w) in g.out(u).iter().zip(g.out_w(u)) {
-                let (i, j) = (local[u], local[v as usize]);
-                a[i * k + j] = weight(weighted, w);
-            }
-        }
-        let (_, vecs) = symmetric_eigen(&laplacian_of(&a, k, normalized), k);
-        let mut x: Vec<f64> = (0..k).map(|i| vecs[i * k + 1]).collect();
-        if let Some(first) = x.iter().copied().find(|v| v.abs() > 1e-12)
-            && first < 0.0
-        {
-            x.iter_mut().for_each(|v| *v = -*v);
-        }
-        let mut idx: Vec<usize> = (0..k).collect();
-        idx.sort_by(|&a, &b| x[b].total_cmp(&x[a]).then(a.cmp(&b)));
-        order.extend(idx.into_iter().map(|i| comp[i]));
     }
     Ok(to_ids(&g, order))
 }
@@ -401,16 +436,6 @@ pub fn subgraph_centrality(snapshot: &Snapshot) -> Result<NodeMap<f64>> {
 /// Estrada index: `sum exp(lambda)` over the adjacency eigenvalues.
 pub fn estrada_index(snapshot: &Snapshot) -> Result<f64> {
     Ok(subgraph_centrality(snapshot)?.values().sum())
-}
-
-/// `x * 2^e`, exact unless the result overflows (infinite) or underflows.
-pub(crate) fn times_pow2(mut x: f64, mut e: i64) -> f64 {
-    while e != 0 && x != 0.0 && x.is_finite() {
-        let step = e.clamp(-1000, 1000);
-        x *= f64::from_bits(((1023 + step) as u64) << 52);
-        e -= step;
-    }
-    x
 }
 
 /// `exp(A)` of a nonnegative symmetric `k x k` matrix (row-major) whose positive entries are at

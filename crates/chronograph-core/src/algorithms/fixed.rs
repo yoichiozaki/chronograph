@@ -248,7 +248,7 @@ mod tests {
                         .map(|_| {
                             let e = low + rng.below((high - low + 1) as u64) as i64;
                             let m = rng.below(1 << 20) as f64 - (1 << 19) as f64;
-                            super::super::spectral::times_pow2(m, e)
+                            super::super::portable::times_pow2(m, e)
                         })
                         .collect()
                 };

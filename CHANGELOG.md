@@ -282,10 +282,16 @@ Versioned knowledge graphs, live queries and exact optimization
     estimate for large weights was off by a factor of up to 2,048 on a tree of four nodes (#284).
   - Integer costs in edge attributes are exact beyond `2**53`, in negative cycles, shortest paths,
     spanning forests and the choice of a parallel edge (#287).
+  - `laplacian_spectrum`, `algebraic_connectivity`, `fiedler_vector`, `spectral_ordering` and
+    `spectral_layout` keep light edges next to heavy ones: every eigenvalue has a small relative
+    error, and the zeros are exact. A unit edge between two heavy pairs could give a connectivity
+    of 2,048 instead of 1 (#288).
   - `average_shortest_path_length` no longer fails for large sums of distances, and `wiener_index`
     only if the index itself does not fit 128 bits. In WebAssembly, `clustering`, `transitivity` and
     other measures that divide by a product of two counts are right beyond 65,536 nodes or
     neighbors (#313).
+- `fiedler_vector` with `weighted=True` raises `NotConnectedError` if only edges of weight 0
+  connect the graph, and `spectral_ordering` then orders the parts one by one (#455).
 - `time_window` no longer takes quadratic time around a node with many attributed edges (#286).
 - A search of `k_shortest_paths` reads zero-weight edges once, not once per node of the path
   (#289).

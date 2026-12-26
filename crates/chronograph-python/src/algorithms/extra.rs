@@ -400,19 +400,25 @@ macro_rules! spectral {
 }
 
 spectral!(
-    /// Laplacian eigenvalues, ascending (of the normalized Laplacian if ``normalized``).
+    /// Laplacian eigenvalues, ascending (of the normalized Laplacian if ``normalized``): 0 for
+    /// each component, and each other one with a small relative error at any weight scale.
     laplacian_spectrum
 );
 spectral!(
-    /// Second smallest Laplacian eigenvalue (0 if disconnected).
+    /// Second smallest Laplacian eigenvalue (0 if disconnected, with ``weighted`` by the edges of
+    /// positive weight).
     algebraic_connectivity
 );
 spectral!(
-    /// Unit eigenvector of the algebraic connectivity, ``{node: value}``.
+    /// Unit eigenvector of the algebraic connectivity, ``{node: value}``, whose first nonzero
+    /// value is positive; of a repeated eigenvalue, the direction of the first node's projection.
+    /// NotConnectedError for a disconnected graph, with ``weighted`` also if only edges of weight
+    /// 0 connect it.
     fiedler_vector
 );
 spectral!(
-    /// Nodes ordered component by component along the Fiedler vector.
+    /// Nodes ordered component by component along the Fiedler vector, ties by ID; edges of weight
+    /// 0 do not connect a component with ``weighted``.
     spectral_ordering
 );
 

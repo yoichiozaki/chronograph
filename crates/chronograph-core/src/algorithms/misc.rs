@@ -4,7 +4,8 @@
 
 use super::components::weak_components;
 use super::fixed::{Exact, Scale, with_exact};
-use super::spectral::{nonnegative_expm, times_pow2};
+use super::portable::times_pow2;
+use super::spectral::nonnegative_expm;
 use super::{NodeMap, Nodes, require_directed, require_undirected, to_ids, to_map};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;

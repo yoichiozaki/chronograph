@@ -1,12 +1,19 @@
-//! Spectral measures of the algorithm library: resistance distances at any weight scale,
-//! Laplacians with self-loops.
+//! Spectral measures of the algorithm library: resistance distances, Laplacian eigenpairs and
+//! Kemeny's constant at any weight scale, Laplacians with self-loops, orders of tied nodes and
+//! matrix exponentials.
+
+mod common;
+
+use std::collections::BTreeMap;
 
 use chronograph_core::algorithms::{
-    algebraic_connectivity, communicability, communicability_betweenness_centrality,
+    NodeMap, algebraic_connectivity, communicability, communicability_betweenness_centrality,
     effective_graph_resistance, fiedler_vector, kemeny_constant, laplacian_spectrum,
-    resistance_distance, spectral_ordering,
+    resistance_distance, spectral_layout, spectral_ordering,
 };
-use chronograph_core::{Graph, Snapshot};
+use chronograph_core::{Error, Graph, Rational, Snapshot};
+
+use common::Rng;
 
 fn undirected(nodes: &[String], edges: &[(String, String, u64)]) -> Snapshot {
     let mut g = Graph::undirected();
@@ -372,4 +379,257 @@ fn kemeny_constant_needs_an_irreducible_walk() {
     assert_close(kemeny_constant(&path, true).unwrap(), 1.0 + 0.5, 1e-12);
     let single = undirected(&ids[..1], &[]);
     assert_eq!(kemeny_constant(&single, true).unwrap(), 0.0);
+}
+
+/// An undirected graph on `v0, ..., v(n-1)`.
+fn weighted(n: usize, edges: &[(usize, usize, u64)]) -> Snapshot {
+    let ids = names(n);
+    let edges: Vec<(String, String, u64)> = edges
+        .iter()
+        .map(|&(u, v, w)| (ids[u].clone(), ids[v].clone(), w))
+        .collect();
+    undirected(&ids, &edges)
+}
+
+/// The coordinates of `v0, v1, ...`.
+fn coordinates(x: &NodeMap<f64>) -> Vec<f64> {
+    (0..x.len()).map(|i| x[format!("v{i}").as_str()]).collect()
+}
+
+/// Every order of `0..n`.
+fn permutations(n: usize) -> Vec<Vec<usize>> {
+    let mut out = vec![vec![]];
+    for i in 0..n {
+        out = out
+            .iter()
+            .flat_map(|p: &Vec<usize>| {
+                (0..=p.len()).map(move |at| {
+                    let mut q = p.clone();
+                    q.insert(at, i);
+                    q
+                })
+            })
+            .collect();
+    }
+    out
+}
+
+/// Two heavy pairs and a unit bridge, `a - b - c - d`. The Laplacian's eigenvectors are
+/// symmetric or antisymmetric, so both spectra are roots of quadratic equations. The rounded
+/// matrix once gave a connectivity of 2,048 for `w = 2^63` and a vector with the sum 1.4.
+#[test]
+fn a_light_bridge_between_heavy_pairs_decides_the_connectivity() {
+    for k in 0..64 {
+        let w = 2f64.powi(k);
+        let root = (w * w + 1.0).sqrt();
+        let lambda = 2.0 * w / (w + 1.0 + root);
+        for at in permutations(4) {
+            let path = [(0, 1, 1 << k), (1, 2, 1), (2, 3, 1 << k)];
+            let s = weighted(4, &path.map(|(u, v, w)| (at[u], at[v], w)));
+            assert_close(
+                algebraic_connectivity(&s, true, false).unwrap(),
+                lambda,
+                1e-14,
+            );
+            let normalized = algebraic_connectivity(&s, true, true).unwrap();
+            assert_close(normalized, 1.0 / (w + 1.0), 1e-14);
+            let spectrum = laplacian_spectrum(&s, true, false).unwrap();
+            assert_eq!(spectrum[0], 0.0);
+            for (got, want) in spectrum[1..].iter().zip([lambda, 2.0 * w, w + 1.0 + root]) {
+                assert_close(*got, want, 1e-14);
+            }
+            let x = coordinates(&fiedler_vector(&s, true, false).unwrap());
+            assert!((x.iter().map(|x| x * x).sum::<f64>() - 1.0).abs() < 1e-14);
+            assert!(x.iter().sum::<f64>().abs() < 1e-14, "2^{k}: {x:?}");
+            let quotient: f64 = path
+                .iter()
+                .map(|&(u, v, w)| w as f64 * (x[at[u]] - x[at[v]]).powi(2))
+                .sum();
+            assert_close(quotient, lambda, 1e-12);
+            // The equation of the first node: w (x_a - x_b) = lambda x_a.
+            let ratio = x[at[1]] / x[at[0]];
+            assert!((ratio - (1.0 - lambda / w)).abs() < 1e-14, "2^{k}: {x:?}");
+            assert!((x[at[0]] + x[at[3]]).abs() < 1e-14 && x[0] > 0.0);
+        }
+    }
+}
+
+/// Weights over the whole range of `u64`, some of them 0, and self-loops.
+fn mixed_edges(rng: &mut Rng, n: usize) -> Vec<(usize, usize, u64)> {
+    let mut edges = Vec::new();
+    for u in 0..n {
+        for v in u..n {
+            if rng.below(3) > 0 {
+                let w = rng.next_u64() >> rng.below(64);
+                edges.push((u, v, if rng.below(8) == 0 { 0 } else { w }));
+            }
+        }
+    }
+    edges
+}
+
+/// The number of eigenvalues below `x` of the Laplacian, or of the normalized one: by
+/// Sylvester's law of inertia the negative pivots of `D - A - x I`, or of `D - A - x diag(d)`,
+/// in exact arithmetic.
+fn eigenvalues_below(n: usize, edges: &[(usize, usize, u64)], normalized: bool, x: f64) -> usize {
+    let x = Rational::from_f64(x).unwrap();
+    let mut m = vec![vec![Rational::zero(); n]; n];
+    let mut degree = vec![Rational::zero(); n];
+    for &(u, v, w) in edges {
+        let w = Rational::from(w);
+        degree[u] = &degree[u] + &w;
+        if u != v {
+            degree[v] = &degree[v] + &w;
+            m[u][u] = &m[u][u] + &w;
+            m[v][v] = &m[v][v] + &w;
+            m[u][v] = &m[u][v] - &w;
+            m[v][u] = &m[v][u] - &w;
+        }
+    }
+    for i in 0..n {
+        let shift = if normalized {
+            &x * &degree[i]
+        } else {
+            x.clone()
+        };
+        m[i][i] = &m[i][i] - &shift;
+    }
+    let mut negative = 0;
+    for p in 0..n {
+        let pivot = m[p][p].clone();
+        if pivot.is_zero() {
+            // A node without weight, an eigenvalue 0 of the normalized matrix.
+            assert!(normalized && degree[p].is_zero());
+            negative += 1;
+            continue;
+        }
+        negative += usize::from(pivot.is_negative());
+        for i in p + 1..n {
+            let factor = &m[i][p] / &pivot;
+            for j in p + 1..n {
+                m[i][j] = &m[i][j] - &(&factor * &m[p][j]);
+            }
+        }
+    }
+    negative
+}
+
+/// The parts that edges of positive weight make, each sorted, in order of their first node.
+fn parts(n: usize, edges: &[(usize, usize, u64)]) -> Vec<Vec<usize>> {
+    let mut part: Vec<usize> = (0..n).collect();
+    for _ in 0..n {
+        for &(u, v, w) in edges {
+            if w > 0 {
+                let least = part[u].min(part[v]);
+                (part[u], part[v]) = (least, least);
+            }
+        }
+    }
+    let mut out: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (v, &p) in part.iter().enumerate() {
+        out.entry(p).or_default().push(v);
+    }
+    out.into_values().collect()
+}
+
+#[test]
+fn laplacian_eigenvalues_are_exact_to_twelve_digits_at_any_scale() {
+    let mut rng = Rng::new(288);
+    let mut split = 0;
+    for round in 0..80 {
+        let n = 2 + round % 5;
+        let edges = mixed_edges(&mut rng, n);
+        let s = weighted(n, &edges);
+        let components = parts(n, &edges).len();
+        split += usize::from(components > 1);
+        for normalized in [false, true] {
+            let spectrum = laplacian_spectrum(&s, true, normalized).unwrap();
+            assert_eq!(spectrum.len(), n);
+            let zeros = spectrum.iter().filter(|&&x| x == 0.0).count();
+            assert_eq!(zeros, components, "{edges:?}: {spectrum:?}");
+            for (i, &x) in spectrum.iter().enumerate().skip(components) {
+                let below = |x| eigenvalues_below(n, &edges, normalized, x);
+                let bounds = (below(x * (1.0 - 1e-12)), below(x * (1.0 + 1e-12)));
+                assert!(bounds.0 <= i && i < bounds.1, "{edges:?}: {spectrum:?}");
+            }
+            let connectivity = algebraic_connectivity(&s, true, normalized).unwrap();
+            assert_eq!(connectivity, spectrum[1]);
+        }
+    }
+    assert!((10..70).contains(&split), "{split}");
+}
+
+/// Edges of weight 0 add nothing to the weighted Laplacian, so they connect nothing.
+#[test]
+fn zero_weight_edges_do_not_connect_a_weighted_graph() {
+    let bridge = weighted(4, &[(0, 1, 1), (1, 2, 0), (2, 3, 1)]);
+    let triangle = weighted(3, &[(0, 1, 0), (1, 2, 0), (0, 2, 0)]);
+    let looped = weighted(2, &[(0, 1, 0), (0, 0, 7), (1, 1, 7)]);
+    for s in [&bridge, &triangle, &looped] {
+        for normalized in [false, true] {
+            assert!(matches!(
+                fiedler_vector(s, true, normalized),
+                Err(Error::NotConnected(_))
+            ));
+            assert_eq!(algebraic_connectivity(s, true, normalized).unwrap(), 0.0);
+            // Without weights every edge connects.
+            let x = coordinates(&fiedler_vector(s, false, normalized).unwrap());
+            assert!((x.iter().map(|x| x * x).sum::<f64>() - 1.0).abs() < 1e-14);
+            assert!(algebraic_connectivity(s, false, normalized).unwrap() > 0.0);
+        }
+    }
+    // The order and the spectrum are those of the graph without these edges.
+    let mut rng = Rng::new(455);
+    for round in 0..60 {
+        let n = 3 + round % 6;
+        let edges = mixed_edges(&mut rng, n);
+        let positive: Vec<_> = edges.iter().copied().filter(|e| e.2 > 0).collect();
+        let (s, without) = (weighted(n, &edges), weighted(n, &positive));
+        for normalized in [false, true] {
+            assert_eq!(
+                spectral_ordering(&s, true, normalized).unwrap(),
+                spectral_ordering(&without, true, normalized).unwrap()
+            );
+            assert_eq!(
+                laplacian_spectrum(&s, true, normalized).unwrap(),
+                laplacian_spectrum(&without, true, normalized).unwrap()
+            );
+        }
+        let vector = fiedler_vector(&s, true, false);
+        assert_eq!(vector.is_ok(), parts(n, &edges).len() == 1, "{edges:?}");
+    }
+}
+
+/// The coordinates of a disconnected graph are the components: 0 is a repeated eigenvalue.
+#[test]
+fn spectral_layout_separates_components() {
+    // Components {v0, v3}, {v1, v2, v4} and, by an edge without weight, {v5}.
+    let edges = [(0, 3, 2), (1, 2, 5), (2, 4, 1), (4, 5, 0)];
+    let s = weighted(6, &edges);
+    let layout = spectral_layout(&s, true, 1.0, (0.0, 0.0)).unwrap();
+    let at: Vec<(f64, f64)> = (0..6).map(|i| layout[format!("v{i}").as_str()]).collect();
+    // (1/2, -1/3) / sqrt(1/2 + 1/3) and (1/5, -1) / sqrt(1/5 + 1), rescaled together.
+    let (x, y) = ((5f64 / 6.0).sqrt(), (6f64 / 5.0).sqrt());
+    let raw = |i: usize| match i {
+        0 | 3 => (1.0 / 2.0 / x, 1.0 / 5.0 / y),
+        5 => (0.0, -1.0 / y),
+        _ => (-1.0 / 3.0 / x, 1.0 / 5.0 / y),
+    };
+    for (i, got) in at.iter().enumerate() {
+        let want = (raw(i).0 * y, raw(i).1 * y);
+        assert!(
+            (got.0 - want.0).abs() < 1e-14 && (got.1 - want.1).abs() < 1e-14,
+            "v{i}: {got:?} {want:?}"
+        );
+    }
+    // With two components the second coordinate is the first eigenvector above 0: here the
+    // path's, whose eigenvalue 1 is below the edge's 2.
+    let s = weighted(5, &[(0, 3, 1), (1, 2, 1), (2, 4, 1)]);
+    let layout = spectral_layout(&s, true, 1.0, (0.0, 0.0)).unwrap();
+    let y: Vec<f64> = (0..5).map(|i| layout[format!("v{i}").as_str()].1).collect();
+    assert!(
+        (y[1] - 1.0).abs() < 1e-14 && (y[4] + 1.0).abs() < 1e-14,
+        "{y:?}"
+    );
+    assert!([0, 2, 3].iter().all(|&i| y[i].abs() < 1e-14), "{y:?}");
 }
