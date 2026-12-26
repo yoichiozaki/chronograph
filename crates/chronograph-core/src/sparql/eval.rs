@@ -49,6 +49,11 @@ impl Row {
     pub(super) fn renewed(&self) -> Row {
         Row::new(self.terms.clone())
     }
+
+    /// As [`Row::renewed`], instead of this one.
+    pub(super) fn renew(self) -> Row {
+        Row::new(self.terms)
+    }
 }
 
 impl std::ops::Deref for Row {

@@ -436,8 +436,8 @@ pub(crate) struct Store {
     extra: Vec<Arc<str>>,
     extra_index: HashMap<Arc<str>, Tid>,
     keys: HashMap<Arc<str>, KeyInfo>,
-    /// Some of `keys` by the address of a copy: most edges share a few copies, which is quicker to see
-    /// than which key it is. The addresses stay valid because `src` holds every edge.
+    /// Some of `keys` by the address of a copy: most edges share a few copies, and an address is
+    /// compared more quickly than a key. Only for the keys in `src`, which no other string replaces.
     recent: Vec<(usize, KeyInfo)>,
     /// The merge that `GraphSel::Union` stands for, if it renames blank nodes.
     merge: Option<Merge>,
@@ -580,7 +580,8 @@ impl Store {
         Ok(known.then(|| self.intern_id(&id)))
     }
 
-    /// The predicate of an edge key; `None` if the graphs `sel` do not have its triple.
+    /// The predicate of the key of an edge; `None` if the graphs `sel` do not have its triple. The key
+    /// must be the one that the data holds, not a copy.
     fn predicate_in(&mut self, key: &Arc<str>, sel: &GraphSel) -> Result<Option<Tid>> {
         const PLACES: usize = 64;
         if self.recent.is_empty() {
@@ -1042,6 +1043,8 @@ struct Keys {
     /// Those of one predicate one after the other, and the first one that is not read yet.
     keys: Vec<Arc<str>>,
     key: usize,
+    /// The predicate, if the pattern has one.
+    only: Option<Tid>,
     /// The edges that are being read, and their predicate.
     pairs: Arc<Pairs>,
     pair: usize,
@@ -1192,6 +1195,7 @@ impl Keys {
             index,
             keys,
             key: 0,
+            only: p,
             pairs: Arc::default(),
             pair: 0,
             predicate: UNBOUND,
@@ -1224,9 +1228,9 @@ impl Keys {
                 }
                 None => Arc::default(),
             };
-            if !self.pairs.is_empty()
-                && let Some(predicate) = store.predicate_in(key, sel)?
-            {
+            if let Some(predicate) = self.only {
+                self.predicate = predicate;
+            } else if let Some(predicate) = store.predicate_in(key, sel)? {
                 self.predicate = predicate;
             }
             self.pair = 0;

@@ -1,7 +1,7 @@
 //! Evaluation from solution to solution. A [`Cursor`] gives the solutions of an operator one after
 //! the other and computes no more than it is asked for, so whoever stops asking (`LIMIT`, `ASK`,
 //! `EXISTS`) stops everything below. Only grouping and sorting need all solutions of their operand
-//! first, and `MINUS` those of its right side.
+//! first, `MINUS` those of its right side, and a path between two variables all nodes of the graph.
 //!
 //! The order is the one in which the algebra describes the operators, each of which reads the whole
 //! table of its operand and writes one of its own. Every step here goes through its input in order
@@ -127,11 +127,15 @@ impl<'q> State<'q> {
             Op::Project(a, map) => State::Project(map, operand(a, ev)?),
             Op::Distinct(a) => State::Distinct(HashSet::new(), operand(a, ev)?),
             Op::Slice(a, offset, limit) => {
+                let input = if ev.eager && stateful(a) {
+                    State::known(ev.eval(a)?).into()
+                } else {
+                    Cursor::new(a)
+                };
                 return Ok(State::Slice(Box::new(Slice {
                     skip: *offset,
                     take: limit.unwrap_or(u64::MAX),
-                    eager: ev.eager && stateful(a),
-                    input: Cursor::new(a),
+                    input,
                 })));
             }
         };
@@ -241,17 +245,15 @@ struct Slice<'q> {
     /// How many solutions to leave out, and how many to give after them.
     skip: u64,
     take: u64,
-    /// Whether the operand is evaluated table by table: an operand without a state can stop early
-    /// also where something else in the query has one.
-    eager: bool,
     input: Cursor<'q>,
 }
 
 impl Slice<'_> {
     fn next(&mut self, ev: &mut Eval<'_>) -> Result<Option<Row>> {
-        let outer = std::mem::replace(&mut ev.eager, self.eager);
+        // An operand without a state can stop early also where another part of the query has one.
+        let eager = std::mem::replace(&mut ev.eager, false);
         let row = self.pull(ev);
-        ev.eager = outer;
+        ev.eager = eager;
         row
     }
 
@@ -421,6 +423,7 @@ struct Stage<'q> {
     step: &'q Step,
     /// The other side of a join, from the first solution on.
     right: Option<Right<'q>>,
+    /// (A pattern that is joined holds the solution itself.)
     left: Option<Row>,
     /// Whether the right side of a left join has had a match for `left`.
     matched: bool,
@@ -463,6 +466,10 @@ impl<'q> Stage<'q> {
                 }
             });
             match right {
+                Right::Pattern(pattern) if matches!(self.step, Step::Join(_)) => {
+                    pattern.start(row.renew(), ev);
+                    return Ok(());
+                }
                 Right::Pattern(pattern) => pattern.start(row.renewed(), ev),
                 Right::Kept(kept) => {
                     if let Step::Minus(_) = self.step {
