@@ -298,6 +298,8 @@ Versioned knowledge graphs, live queries and exact optimization
 - **Python: exact optimization.** `linear_program` and `multicommodity_flow` convert every
   constraint, bound and commodity before they ask for the next one. A generator that filled one
   list or dict again and again gave the answer to another program (#387).
+- `examples/constellation.py` runs for any number of `--seconds`. From 130 on it ended with
+  `StopIteration`, because it no longer had the version it goes back to at the end (#385).
 
 ## 0.4.0 — unreleased
 

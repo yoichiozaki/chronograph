@@ -21,7 +21,6 @@ import math
 import random
 import sys
 import time
-from collections import deque
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import NamedTuple
@@ -240,6 +239,30 @@ def apply(graph: cg.Graph, event: Event) -> cg.Snapshot:
     return graph.commit(timestamp=event.time)
 
 
+def version_at(moment: int, now: cg.Snapshot, earlier: cg.Snapshot) -> cg.Snapshot:
+    """The version of a moment: from the history of `now` if that reaches back so far, else `earlier`,
+    the answer of an older history."""
+    found = now.as_of(moment)
+    return earlier if found is None else found
+
+
+def storms(
+    past: cg.Snapshot, satellites: Sequence[str], source: str, cities: Sequence[City]
+) -> Iterator[tuple[int, int, float]]:
+    """Branches of a version in which a share of the satellites failed: the share in %, how many cities
+    are cut off, and how many ms longer the way to the others is on average."""
+    before = cg.sssp(past, source)
+    order = random.Random(1).sample(satellites, len(satellites))
+    for share in (10, 30, 50, 70, 90):
+        storm = past.branch()
+        storm.remove_nodes(order[: len(order) * share // 100])
+        changed = before.diff(cg.sssp(storm.commit(f"{share} % gone"), source))
+        latencies = [changed.get(c.name, (0, 0)) for c in cities]
+        lost = sum(new is None for _, new in latencies)
+        extra = [new - old for old, new in latencies if old is not None and new is not None]
+        yield share, lost, sum(extra) / max(1, len(extra)) / 1000
+
+
 def fingerprint(net: Constellation, steps: int) -> dict[str, object]:
     """What the page's tests compare: the events of the first steps, and the graphs around them."""
     events = net.events()
@@ -309,7 +332,8 @@ def main(argv: list[str] | None = None) -> int:
     for table in tables:
         table.look(0, now, routes, others)
 
-    finished: deque[cg.Snapshot] = deque(maxlen=6)  # the last version of each finished history
+    moment = args.seconds * 1_000_000 // 2  # µs: the middle of the run, to go back to at the end
+    past = now
     versions, busy, rebuilt = 0, 0.0, 0
     stream = net.events()
     for step in range(1, args.seconds * 4 + 1):
@@ -321,8 +345,8 @@ def main(argv: list[str] | None = None) -> int:
             rebuilt += routes.mode == "rebuild"
         busy += time.perf_counter() - started
         versions += len(events)
-        if step * STEP % STRETCH == 0:  # keep the memory bounded
-            finished.append(now)
+        if step * STEP % STRETCH == 0:  # keep the memory bounded: only `past` holds a finished history
+            past = version_at(moment, now, past)
             now = now.without_history()
             routes = routes.at(now)
             graph = now.branch()
@@ -356,22 +380,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  {table.period:>3} s {cut:8.1f} % {longer:8.1f} %")
 
     # Back to an earlier moment, and from there branches in which a share of the satellites failed.
-    moment = args.seconds * 1_000_000 // 2
-    past = next(s for last in [now, *reversed(finished)] if (s := last.as_of(moment)) is not None)
-    before = cg.sssp(past, args.source)
-    order = random.Random(1).sample(net.satellites, len(net.satellites))
+    past = version_at(moment, now, past)
     print(
         f"\nat {moment / 1e6:g} s, if a share of the satellites were gone: cities cut off, and the others further away"
     )
-    for share in (10, 30, 50, 70, 90):
-        storm = past.branch()
-        storm.remove_nodes(order[: len(order) * share // 100])
-        after = cg.sssp(storm.commit(f"{share} % gone", timestamp=moment), args.source)
-        changed = before.diff(after)
-        latencies = [changed.get(c.name, (0, 0)) for c in others]
-        lost = sum(new is None for _, new in latencies)
-        extra = [new - old for old, new in latencies if old is not None and new is not None]
-        print(f"  {share} % {lost:6} {sum(extra) / max(1, len(extra)) / 1000:8.1f} ms")
+    for share, lost, extra in storms(past, net.satellites, args.source, others):
+        print(f"  {share} % {lost:6} {extra:8.1f} ms")
     return 0
 
 
