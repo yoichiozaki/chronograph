@@ -2076,7 +2076,7 @@ fn every_error_has_a_binding_class_and_a_specific_message() {
         (
             Error::RequiresSimpleGraph,
             InvalidValue,
-            "change through its parallel edges",
+            "its parallel edges (add_parallel_edge, remove_parallel_edge, set_parallel_edge)",
         ),
         (
             Error::RequiresMultigraph,
@@ -2105,6 +2105,7 @@ fn every_error_has_a_binding_class_and_a_specific_message() {
     for (err, kind, message) in cases {
         assert_eq!(err.kind(), kind, "{err:?}");
         assert!(err.to_string().contains(message), "{err}");
+        assert!(!err.to_string().contains('\n'), "{err}");
         let dynamic: &dyn std::error::Error = &err;
         assert!(dynamic.source().is_none());
     }

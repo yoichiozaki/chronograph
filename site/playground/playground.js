@@ -109,6 +109,13 @@ function content(rec) {
   return S.cache.get(rec.snapshot);
 }
 
+/** How many edges a version has, in words. A multigraph's summary counts the connected pairs. */
+function edgeCount(rec) {
+  if (!rec.multigraph) return `${rec.edges} edges`;
+  const { length } = content(rec).parallel;
+  return `${length} parallel ${length === 1 ? "edge" : "edges"} between ${rec.edges} ${rec.edges === 1 ? "pair" : "pairs"} of nodes`;
+}
+
 function jsonInput(text, what) {
   if (!text.trim()) return undefined;
   try {
@@ -138,6 +145,13 @@ const SUPPLY = [
   ["Port", "Mill", 4], ["Mill", "Factory-A", 8], ["Mill", "Factory-B", 7], ["Smelter", "Factory-B", 3],
   ["Factory-A", "Hub-East", 6], ["Factory-A", "Hub-West", 4], ["Factory-B", "Hub-West", 8], ["Hub-East", "Store-1", 5],
   ["Hub-East", "Store-2", 4], ["Hub-West", "Store-3", 6], ["Hub-West", "Store-4", 5], ["Hub-East", "Store-3", 2],
+];
+
+// From, to, key, minutes; the numbers are invented.
+const SERVICES = [
+  ["Tokyo", "Osaka", "rail", 150, { fare: 140 }], ["Tokyo", "Osaka", "air", 70, { fare: 200 }], ["Tokyo", "Osaka", "night bus", 480, { fare: 60 }],
+  ["Osaka", "Fukuoka", "rail", 150, { fare: 150 }], ["Osaka", "Fukuoka", "air", 80, { fare: 180 }], ["Osaka", "Fukuoka", "ferry", 750, { fare: 80 }],
+  ["Tokyo", "Fukuoka", "air", 110, { fare: 300 }], ["Fukuoka", "Tokyo", "air", 100, { fare: 300 }], ["Osaka", "Tokyo", "rail", 150, { fare: 140 }],
 ];
 
 const nodeEdits = (ids, attrs = () => undefined) => ids.map((id) => ({ op: "add_node", id, attrs: attrs(id) }));
@@ -184,6 +198,22 @@ const SAMPLES = {
       S.branches.set("main", v1.version);
       commitOn("main", [{ op: "add_edge", u: "Mine-South", v: "Mill", weight: 6 }], "New rail spur Mine-South → Mill");
       return "Try the maximum_flow or minimum_cut algorithm from Mine-North to Store-3, or a topological sort.";
+    },
+  },
+  timetable: {
+    title: "Timetable with parallel services (multigraph)",
+    build() {
+      const v1 = remember(cg.create({
+        directed: true,
+        multigraph: true,
+        message: "Services of a day",
+        edits: [
+          ...nodeEdits([...new Set(SERVICES.flatMap(([u, v]) => [u, v]))], () => ({ label: "City" })),
+          ...SERVICES.map(([u, v, key, weight, attrs]) => ({ op: "add_parallel_edge", u, v, key, weight, attrs })),
+        ],
+      }));
+      S.branches.set("main", v1.version);
+      return "Several services connect two cities. Select an edge, then change or remove one of them in the Edit tab.";
     },
   },
   karate: { title: "Zachary's karate club", generator: ["karate_club_graph", { weighted: true }] },
@@ -366,7 +396,7 @@ function renderTitle() {
   t.replaceChildren(
     S.view.derived ? `Derived: ${S.view.title}` : rec.message || "(no message)",
     " ",
-    h("span", { class: "meta" }, `${rec.directed ? "directed" : "undirected"}${rec.multigraph ? " multigraph" : ""} · ${rec.nodes} nodes · ${rec.edges} edges · v${rec.version}${rec.timestamp !== null && rec.timestamp !== undefined ? ` · t=${rec.timestamp}` : ""}`),
+    h("span", { class: "meta" }, `${rec.directed ? "directed" : "undirected"}${rec.multigraph ? " multigraph" : ""} · ${rec.nodes} nodes · ${edgeCount(rec)} · v${rec.version}${rec.timestamp !== null && rec.timestamp !== undefined ? ` · t=${rec.timestamp}` : ""}`),
   );
 }
 
@@ -400,6 +430,7 @@ function renderBanner() {
 // ---------------------------------------------------------------- history panel
 
 function renderBranches() {
+  renderParallel();
   const names = S.branchOrder.filter((b) => S.branches.has(b));
   $("branch").replaceChildren(...names.map((b) => h("option", { value: b, selected: b === S.branch }, b)));
   const others = names.filter((b) => b !== S.branch);
@@ -454,11 +485,12 @@ function renderLog() {
     label.textContent = clip(c.message || "(no message)");
     const names = heads.get(c.version);
     const meta = svg("text", { class: "meta", x: textX, y: cy(c) + 11 }, g);
-    meta.textContent = clip(`v${c.version}${c.timestamp !== null && c.timestamp !== undefined ? ` · t=${c.timestamp}` : ""} · ${c.nodes}n ${c.edges}e`);
-    if (names) {
-      const tag = svg("tspan", { class: "head-label", dx: 6, fill: LANES[laneOf(c) % LANES.length] }, meta);
-      tag.textContent = `⟵ ${names.join(", ")}`;
-    }
+    // The name of a branch comes first: the rest is also in the title of the version.
+    const tag = names ? clip(`⟵ ${names.join(", ")}`) : "";
+    const facts = [`v${c.version}`, ...(c.timestamp !== null && c.timestamp !== undefined ? [`t=${c.timestamp}`] : []), `${c.nodes}n ${c.edges}${c.multigraph ? " pairs" : "e"}`];
+    while (facts.length > 1 && facts.join(" · ").length + tag.length + 1 > chars) facts.pop();
+    meta.textContent = clip(facts.join(" · "));
+    if (tag) svg("tspan", { class: "head-label", dx: 6, fill: LANES[laneOf(c) % LANES.length] }, meta).textContent = tag;
     const title = svg("title", {}, g);
     title.textContent = `${c.message}\nversion ${c.version}${c.parent ? `, parent ${c.parent}` : " (root)"}\ndigest ${c.digest.slice(0, 16)}…`;
     g.setAttribute("aria-label", [
@@ -467,7 +499,7 @@ function renderLog() {
       `version ${c.version}`,
       ...(c.timestamp !== null && c.timestamp !== undefined ? [`time ${c.timestamp}`] : []),
       `${c.nodes} nodes`,
-      `${c.edges} edges`,
+      c.multigraph ? `${c.edges} connected pairs` : `${c.edges} edges`,
     ].join(", "));
     g.addEventListener("click", () => viewVersion(c.version));
   }
@@ -636,6 +668,9 @@ function describeEdit(e) {
     case "remove_node_attr": return `− node ${id}.${key}`;
     case "set_edge_attr": return `~ edge (${u} → ${v}).${key} = ${formatValue(e.value)}`;
     case "remove_edge_attr": return `− edge (${u} → ${v}).${key}`;
+    case "add_parallel_edge": return `+ edge ${u} → ${v} [${key ?? "next free number"}] (${e.weight})${attrs}`;
+    case "set_parallel_edge": return `~ edge ${u} → ${v} [${key}] = ${e.weight}${attrs || " {}"}`;
+    case "remove_parallel_edge": return `− edge ${u} → ${v} [${key}]`;
     default: return formatValue(e);
   }
 }
@@ -646,8 +681,61 @@ function renderPending() {
   list.replaceChildren(...S.pending.map((e, i) => h("li", { class: i === S.failedEdit ? "failed" : "" }, describeEdit(e),
     h("button", { type: "button", title: "Unstage", "aria-label": `Unstage ${describeEdit(e)}`, onclick: () => { S.pending.splice(i, 1); S.failedEdit = -1; renderPending(); render(); } }, "✕"))));
   $("pending-count").textContent = String(S.pending.length);
+  renderParallel();
   // After the last edit is unstaged, the field below is the next thing to use.
   if (at >= 0) (list.querySelectorAll("button")[Math.min(at, S.pending.length - 1)] ?? field($("form-commit"), "message")).focus();
+}
+
+/** The parallel edges between `u` and `v` in the working state of the checked-out branch: those of
+ * its head, changed by the staged edits; key -> { weight, attrs }. */
+function parallelEdges(u, v) {
+  const rec = head();
+  const pair = edgeKey(u, v, rec.directed);
+  const found = new Map(content(rec).parallel.filter((e) => edgeKey(e.u, e.v, rec.directed) === pair).map((e) => [e.key, e]));
+  for (const e of S.pending) {
+    if (e.op === "remove_node" && (e.id === u || e.id === v)) found.clear();
+    if (e.u === undefined || edgeKey(e.u, e.v, rec.directed) !== pair) continue;
+    if (e.op === "remove_parallel_edge") found.delete(e.key);
+    // A key left to the engine: the number of parallel edges, or the next one that is free.
+    let n = found.size;
+    while (e.key === undefined && found.has(String(n))) n += 1;
+    if (e.op === "add_parallel_edge" || e.op === "set_parallel_edge") found.set(e.key ?? String(n), { weight: e.weight, attrs: e.attrs ?? {} });
+  }
+  return found;
+}
+
+/** The edit that gives a parallel edge another weight or other attributes. The engine replaces
+ * both, so what does not change is taken from the edge as it is. */
+function changeParallel(u, v, key, change) {
+  const edge = parallelEdges(u, v).get(key);
+  if (!edge) throw new Error(`no edge with the key ${fieldText(key)} connects ${fieldText(u)} and ${fieldText(v)}`);
+  return { op: "set_parallel_edge", u, v, key, weight: edge.weight, attrs: edge.attrs, ...change(edge) };
+}
+
+/** Shows the fields that the kind of graph has, and for a multigraph the parallel edges between
+ * the two nodes of the edge form, each a button that fills in the form. */
+function renderParallel() {
+  const multi = Boolean(head()?.multigraph);
+  for (const part of document.querySelectorAll("[data-graph]")) part.hidden = !multi;
+  const form = $("form-edge");
+  field(form, "set").textContent = multi ? "Set" : "Set weight";
+  const list = $("parallel");
+  list.replaceChildren();
+  if (!multi) return;
+  let edges;
+  try {
+    edges = parallelEdges(textOf(form, "u"), textOf(form, "v"));
+  } catch {
+    return; // half a JSON string: still being typed
+  }
+  const pick = (key, { weight, attrs }) => () => {
+    fill(form, "key", key);
+    field(form, "weight").value = String(weight);
+    field(form, "attrs").value = formatValue(attrs);
+    fill($("form-attr"), "parallel", key);
+    field(form, "weight").focus();
+  };
+  list.append(...[...edges].map(([key, edge]) => h("li", {}, h("button", { type: "button", onclick: pick(key, edge) }, fieldText(key)), ` ${edge.weight} ${formatValue(edge.attrs)}`)));
 }
 
 function commitPending(message, timestamp) {
@@ -670,7 +758,7 @@ function commitPending(message, timestamp) {
     renderPending();
     const note = advanceIndex(rec);
     viewVersion(rec.version);
-    setStatus(`Committed v${rec.version} on “${S.branch}”: ${rec.nodes} nodes, ${rec.edges} edges.${note}`);
+    setStatus(`Committed v${rec.version} on “${S.branch}”: ${rec.nodes} nodes, ${edgeCount(rec)}.${note}`);
   } catch (e) {
     setStatus(`Committed v${rec.version} on “${S.branch}”, but it could not be displayed: ${describe(e)}`, true);
   }
@@ -757,6 +845,14 @@ function model() {
   const directed = rec.directed;
   const nodes = new Map(data.nodes.map((n) => [n.id, { id: n.id, attrs: n.attrs, state: "" }]));
   const edges = new Map(data.edges.map((e) => [edgeKey(e.u, e.v, directed), { ...e, state: "", label: String(e.weight) }]));
+  // A multigraph is drawn as the algorithms see it: one edge per pair, with the smallest weight.
+  // Its attributes are the parallel edges by key.
+  if (rec.multigraph) {
+    for (const e of edges.values()) {
+      const { length } = Object.keys(e.attrs);
+      if (length > 1) e.label = `${e.weight} (least of ${length})`;
+    }
+  }
   // The comparison was computed (and checked) by compareWithHead; drawing never calls the engine
   // for it, so a redraw cannot fail on it.
   const d = S.compare ? S.diffs.get(`${S.compare}->${rec.version}`) : undefined;
@@ -772,7 +868,7 @@ function model() {
   if (isHeadView()) {
     for (const e of S.pending) {
       if (e.op === "add_node" && !nodes.has(e.id)) nodes.set(e.id, { id: e.id, attrs: e.attrs ?? {}, state: "staged" });
-      if (e.op === "add_edge") {
+      if (e.op === "add_edge" || e.op === "add_parallel_edge") {
         const key = edgeKey(e.u, e.v, directed);
         if (!edges.has(key)) edges.set(key, { u: e.u, v: e.v, weight: e.weight, attrs: {}, state: "staged", label: String(e.weight) });
       }
@@ -1102,6 +1198,11 @@ function setSelection(selected) {
     const e = findEdge(a, b);
     if (e) field(edge, "weight").value = String(e.weight);
   }
+  if (a !== undefined) {
+    // The key and the attributes in the form were those of another edge.
+    for (const [form, name] of [[edge, "key"], [edge, "attrs"], [attr, "parallel"]]) field(form, name).value = "";
+    renderParallel();
+  }
   render();
   renderInspector();
 }
@@ -1185,10 +1286,19 @@ function renderInspector() {
   } else {
     const e = findEdge(a, b);
     parts.push(h("h3", { tabindex: -1 }, `Edge ${fieldText(a)} ${arrow} ${fieldText(b)}`));
-    parts.push(e ? h("dl", {}, h("dt", {}, "weight"), h("dd", {}, String(e.weight)), h("dt", {}, "attributes"), h("dd", {}, formatValue(e.attrs))) : h("p", {}, "No such edge in this version."));
+    if (!e) parts.push(h("p", {}, "No such edge in this version."));
+    else if (rec.multigraph) {
+      const pair = edgeKey(a, b, rec.directed);
+      const parallel = data.parallel.filter((x) => edgeKey(x.u, x.v, rec.directed) === pair);
+      parts.push(
+        h("p", { class: "muted small" }, `${parallel.length} parallel ${parallel.length === 1 ? "edge" : "edges"}; the algorithms see one of weight ${e.weight}, the smallest.`),
+        h("table", {}, h("thead", {}, h("tr", {}, ["key", "weight", "attributes"].map((x) => h("th", {}, x)))),
+          h("tbody", {}, parallel.map((x) => h("tr", {}, h("td", {}, fieldText(x.key)), h("td", {}, String(x.weight)), h("td", {}, formatValue(x.attrs)))))),
+      );
+    } else parts.push(h("dl", {}, h("dt", {}, "weight"), h("dd", {}, String(e.weight)), h("dt", {}, "attributes"), h("dd", {}, formatValue(e.attrs))));
     if (!S.view.derived) {
       const events = cg.call("edge_history", { snapshot: rec.snapshot, u: a, v: b });
-      parts.push(h("h4", {}, "Weight history"), h("ol", {}, events.map((x) => h("li", {}, `${x.before ?? "absent"} → ${x.after ?? "absent"} in ${versionText(x.version)}`))));
+      parts.push(h("h4", {}, rec.multigraph ? "History of the smallest weight" : "Weight history"), h("ol", {}, events.map((x) => h("li", {}, `${x.before ?? "absent"} → ${x.after ?? "absent"} in ${versionText(x.version)}`))));
     }
   }
   box.replaceChildren(...parts.filter(Boolean));
@@ -1400,7 +1510,7 @@ function runAlgorithm() {
         viewDerived(result, name);
         relayout(false);
       };
-      out.push(h("p", {}, `Built a new graph: ${result.nodes} nodes, ${result.edges} edges.`),
+      out.push(h("p", {}, `Built a new graph: ${result.nodes} nodes, ${edgeCount(result)}.`),
         h("button", { type: "button", class: "primary", onclick: view }, "View it"));
     } else {
       S.marks = visualize(name, result, rec);
@@ -1568,7 +1678,7 @@ async function importFile(file) {
       S.branches.set("main", opened.version);
       return opened;
     });
-    setStatus(`Opened ${file.name}: ${rec.nodes} nodes, ${rec.edges} edges (content digest ${rec.digest.slice(0, 12)}…).`);
+    setStatus(`Opened ${file.name}: ${rec.nodes} nodes, ${edgeCount(rec)} (content digest ${rec.digest.slice(0, 12)}…).`);
   } catch (e) {
     setStatus(`Cannot open ${file.name}: ${describe(e)}. The previous graph is unchanged.`, true);
   }
@@ -1592,8 +1702,25 @@ function keepLineBreaks(input) {
   input.addEventListener("drop", (event) => insert(event, event.dataTransfer.getData("text/plain")));
 }
 
+/** The key that a field names. An empty field names none: the empty key is written `""`. */
+function parallelKey(form, name, u, v) {
+  if (field(form, name).value !== "") return textOf(form, name, "Key");
+  const keys = [...parallelEdges(u, v).keys()].map(fieldText);
+  throw new Error(`enter the key of the edge${keys.length ? `: ${keys.join(", ")}` : ""}`);
+}
+
+/** The edge form on a multigraph, whose edges change one by one. */
+function stageParallel(form, which, u, v) {
+  if (which === "remove") return stage({ op: "remove_parallel_edge", u, v, key: parallelKey(form, "key", u, v) });
+  const weight = parseWeight(field(form, "weight").value);
+  const attrs = jsonInput(field(form, "attrs").value, "Attributes");
+  if (which === "set") return stage(changeParallel(u, v, parallelKey(form, "key", u, v), () => ({ weight, ...(attrs === undefined ? {} : { attrs }) })));
+  return stage({ op: "add_parallel_edge", u, v, key: field(form, "key").value === "" ? undefined : textOf(form, "key", "Key"), weight, attrs });
+}
+
 function setupForms() {
   for (const input of document.querySelectorAll("input[data-exact]")) keepLineBreaks(input);
+  for (const name of ["u", "v"]) field($("form-edge"), name).addEventListener("input", renderParallel);
   const formError = (e) => setStatus(describe(e), true);
   const button = (event) => event.submitter?.name;
   $("form-node").addEventListener("submit", (event) => {
@@ -1611,7 +1738,8 @@ function setupForms() {
     try {
       const [u, v] = [textOf(f, "u", "From"), textOf(f, "v", "To")];
       const which = button(event);
-      if (which === "remove") stage({ op: "remove_edge", u, v });
+      if (head().multigraph) stageParallel(f, which, u, v);
+      else if (which === "remove") stage({ op: "remove_edge", u, v });
       else stage({ op: which === "set" ? "set_weight" : "add_edge", u, v, weight: parseWeight(field(f, "weight").value) });
     } catch (e) { formError(e); }
   });
@@ -1627,7 +1755,13 @@ function setupForms() {
       const remove = button(event) === "remove";
       const value = remove ? undefined : jsonInput(field(f, "value").value, "Value");
       if (!remove && value === undefined) throw new Error("enter a JSON value, for example \"blue\" or 3");
-      if (edge) stage(remove ? { op: "remove_edge_attr", u, v, key } : { op: "set_edge_attr", u, v, key, value });
+      if (edge && head().multigraph) {
+        stage(changeParallel(u, v, parallelKey(f, "parallel", u, v), ({ attrs }) => {
+          if (remove && !Object.hasOwn(attrs, key)) throw new Error(`the edge has no attribute ${fieldText(key)}`);
+          // fromEntries: a "__proto__" key is an ordinary key.
+          return { attrs: Object.fromEntries([...Object.entries(attrs).filter(([k]) => k !== key), ...(remove ? [] : [[key, value]])]) };
+        }));
+      } else if (edge) stage(remove ? { op: "remove_edge_attr", u, v, key } : { op: "set_edge_attr", u, v, key, value });
       else stage(remove ? { op: "remove_node_attr", id, key } : { op: "set_node_attr", id, key, value });
     } catch (e) { formError(e); }
   });

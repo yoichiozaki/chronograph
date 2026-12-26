@@ -43,6 +43,7 @@ label { display: block; font-size: .82rem; color: var(--muted); margin: .35rem 0
 .pg-panel { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: .8rem; }
 .pg-panel h2 { font-size: 1rem; margin: 0 0 .4rem; }
 .pg-panel h3 { font-size: .88rem; margin: .2rem 0 .3rem; }
+.pg-panel h4 { font-size: .82rem; margin: .5rem 0 .2rem; }
 .pg-branch { display: flex; gap: .4rem; align-items: center; font-size: .85rem; color: var(--muted); }
 .pg-branch select, .pg-branch input { flex: 1; min-width: 0; }
 #form-branch { margin-top: .4rem; }
@@ -97,8 +98,8 @@ label { display: block; font-size: .82rem; color: var(--muted); margin: .35rem 0
 .pg-legend .ramp { display: inline-block; width: 90px; height: .6rem; border-radius: 4px; vertical-align: middle; margin: 0 .3rem; }
 .pg-hint { margin: 0; padding: .2rem .7rem .5rem; font-size: .75rem; }
 
-.pg-tabs { display: flex; gap: .2rem; flex-wrap: wrap; border-bottom: 1px solid var(--line); margin: -.2rem -.2rem .6rem; padding-bottom: .4rem; }
-.pg-tabs button { border: none; background: none; padding: .3rem .55rem; border-radius: 6px; color: var(--muted); }
+.pg-tabs { display: flex; gap: .1rem; flex-wrap: wrap; border-bottom: 1px solid var(--line); margin: -.2rem -.3rem .6rem; padding-bottom: .4rem; }
+.pg-tabs button { border: none; background: none; padding: .3rem .45rem; border-radius: 6px; color: var(--muted); font-size: .88rem; }
 .pg-tabs button[aria-selected="true"] { background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent); font-weight: 600; }
 .pg-form { border-bottom: 1px dashed var(--line); padding-bottom: .5rem; margin-bottom: .5rem; }
 .pg-form [hidden] { display: none; }

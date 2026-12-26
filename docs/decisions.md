@@ -1307,3 +1307,6 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       first letters of an ID go from node to node. Two lists beside it name a node or an edge as well,
       also on a touch screen, which has no Shift key. Rejected: a stop for every node (hundreds of
       them before the next control).
+    - **A multigraph is drawn as the algorithms see it**, one edge per pair with the smallest weight and
+      the number of edges behind it; the edges themselves are in the forms and the inspector. Rejected:
+      a curve for each (results refer to pairs, so there would be nothing to mark).

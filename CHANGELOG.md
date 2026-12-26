@@ -224,6 +224,10 @@ Versioned knowledge graphs, live queries and exact optimization
   their notices; rdflib, owlrl, pyshacl and SciPy (HiGHS) as pinned test-only oracles.
 - WebAssembly: `content`, `query` and `execute` take `"typed": true`, with which integral floats come
   back as floats (`Float64`), so that `1.0` and `1` can be told apart and sent back unchanged.
+- The Playground edits multigraphs (#420): it lists the parallel edges of a pair with their keys,
+  weights and attributes, adds, changes and removes them one by one, and counts them apart from the
+  connected pairs that the algorithms see. A timetable with several services per route is a new
+  sample.
 
 ### Changed
 
@@ -296,6 +300,7 @@ Versioned knowledge graphs, live queries and exact optimization
   Versions, nodes, edges and their history can be reached from the keyboard and, through lists, on
   touch screens, whose width the page now fits (#380).
   Opposite edges and loops are drawn apart, each with its weight beside it (#422).
+- The error for single-edge edits of a multigraph had a line break and spaces in the middle.
 
 ## 0.4.0 — unreleased
 

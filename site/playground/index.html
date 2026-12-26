@@ -105,7 +105,15 @@
         <form id="form-edge" class="pg-form">
           <h3>Edge</h3>
           <div class="row"><label>From <input name="u" required data-exact autocomplete="off" autocapitalize="off" spellcheck="false"></label><label>To <input name="v" required data-exact autocomplete="off" autocapitalize="off" spellcheck="false"></label></div>
+          <div data-graph="multi" hidden>
+            <p class="muted small" id="multi-help">This is a multigraph: any number of parallel edges connect two nodes,
+              each with a key, a weight and attributes of its own. The picture and the algorithms see one edge per pair,
+              with the smallest weight.</p>
+            <ul id="parallel" class="pg-edges" aria-label="Parallel edges between these nodes"></ul>
+            <label>Key <input name="key" placeholder="to add: the next free number" aria-describedby="exact-help" data-exact autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+          </div>
           <label>Weight (nonnegative integer) <input name="weight" inputmode="numeric" value="1"></label>
+          <label data-graph="multi" hidden>Attributes (JSON) <input name="attrs" placeholder="to set: those it has"></label>
           <div class="row"><button name="add">Add</button><button name="set">Set weight</button><button name="remove" class="danger">Remove</button></div>
         </form>
         <form id="form-attr" class="pg-form">
@@ -115,7 +123,8 @@
             <label><input type="radio" name="kind" value="edge"> of an edge</label>
           </div>
           <label data-kind="node">Node ID <input name="node" data-exact autocomplete="off" autocapitalize="off" spellcheck="false"></label>
-          <div class="row" data-kind="edge" hidden><label>From <input name="u" data-exact autocomplete="off" autocapitalize="off" spellcheck="false"></label><label>To <input name="v" data-exact autocomplete="off" autocapitalize="off" spellcheck="false"></label></div>
+          <div class="row" data-kind="edge" hidden><label>From <input name="u" data-exact autocomplete="off" autocapitalize="off" spellcheck="false"></label><label>To <input name="v" data-exact autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+            <label data-graph="multi" hidden>Key of the edge <input name="parallel" data-exact autocomplete="off" autocapitalize="off" spellcheck="false"></label></div>
           <div class="row"><label>Key <input name="key" required aria-describedby="exact-help" data-exact autocomplete="off" autocapitalize="off" spellcheck="false"></label><label>Value (JSON) <input name="value" placeholder='"blue"'></label></div>
           <div class="row"><button name="set">Set</button><button name="remove" class="danger">Remove</button></div>
         </form>

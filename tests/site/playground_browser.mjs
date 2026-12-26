@@ -13,6 +13,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { load } from "../../site/playground/chronograph.js";
+import { formatValue } from "../../site/playground/values.js";
 import { browserChecks } from "./browser.mjs";
 
 const site = process.argv[2] ?? "build/site";
@@ -435,4 +436,39 @@ await browserChecks(page, async (t) => {
   await t.mouse("mouseReleased", from[0] + 40, from[1] + 60);
   const dragged = await drawn();
   check("the edges follow a node that is moved", dragged.edges.every((e, i) => e.d !== picture.edges[i].d) && [...dragged.edges.map((e) => e.label)].every((b, i, list) => list.every((c, j) => i === j || apart(b, c))), JSON.stringify(dragged.edges.map((e) => e.d)));
+
+  // --- A multigraph: each parallel edge has a key, and they change one by one.
+  const parts = () => evaluate(`all("[data-graph]").map((e) => e.offsetParent !== null)`);
+  await evaluate(`$("#tab-edit").click(); setAttr = (more) => act.submit("#form-attr", "set", { kind: "edge", ...more })`);
+  check("the fields for parallel edges are hidden for other graphs", (await parts()).every((shown) => !shown));
+  await evaluate(`act.open("services.cgs", [{ op: "add_node", id: "a" }, { op: "add_node", id: "b" },
+    { op: "add_parallel_edge", u: "a", v: "b", key: "rail", weight: 10, attrs: { fare: 5 } }, { op: "add_parallel_edge", u: "a", v: "b", key: "air", weight: 1, attrs: { fare: 20 } }], { multigraph: true })`);
+  const services = () => evaluate(`({ title: $("#view-title .meta").textContent.split(" · ")[2], drawn: all("#canvas .edge text").map((e) => e.textContent).join(), listed: all("#parallel li").map((e) => e.textContent) })`);
+  /** Chooses a parallel edge from the list and changes it through the edge form. */
+  const change = (key, button, values) => evaluate(`(() => { all("#parallel button").find((e) => e.textContent === ${JSON.stringify(key)}).click(); act.submit("#form-edge", "${button}", ${JSON.stringify(values)}); return all("#pending li").at(-1)?.firstChild.textContent; })()`);
+  await press(await halfway('["a","b"]'));
+  const opened = await services();
+  check("a multigraph shows its parallel edges, and counts them apart from the pairs", (await parts()).slice(0, 2).every(Boolean) && same(opened, { title: "2 parallel edges between 1 pair of nodes", drawn: "1 (least of 2)", listed: ['air 1 {"fare": 20}', 'rail 10 {"fare": 5}'] }), JSON.stringify(opened));
+  await evaluate(`$("#parallel button").click(); setAttr({ key: "ratio", value: "1.0" })`);
+  const dearer = await change("air", "set", { weight: "40", attrs: "" });
+  const staged = await services();
+  await evaluate("act.commit()");
+  const moved = await services();
+  check("a new weight for the cheapest one moves the smallest weight of the pair", dearer === '~ edge a → b [air] = 40 {"fare": 20, "ratio": 1.0}' && staged.listed[0] === 'air 40 {"fare": 20, "ratio": 1.0}' && staged.drawn === "1 (least of 2)" && moved.drawn === "10 (least of 2)", JSON.stringify([dearer, staged, moved]));
+  const unknown = await evaluate(`(() => { act.submit("#form-edge", "set", { key: "ship", weight: "1" }); const one = $("#status").textContent; act.submit("#form-edge", "remove", { key: "" }); return [one, $("#status").textContent, $("#pending").children.length]; })()`);
+  check("an unknown or missing key is refused before it is staged", same(unknown, ["no edge with the key ship connects a and b", "enter the key of the edge: air, rail", 0]), JSON.stringify(unknown));
+  await evaluate(`act.submit("#form-edge", "add", { key: "", weight: "7", attrs: "" }); act.submit("#form-edge", "add", { key: '""', weight: "8", attrs: '{"fare": 1}' })`);
+  const added = await services();
+  await evaluate("act.commit()");
+  check("a new one gets a free number for its key, or the key that was entered", same(added.listed.slice(2), ["2 7 {}", '"" 8 {"fare": 1}']) && same((await services()).listed.sort(), [...added.listed].sort()), JSON.stringify([added, await services()]));
+  await evaluate(`act.submit("#form-attr", "remove", { kind: "edge", parallel: "air", key: "fare" })`);
+  await change("2", "remove", {});
+  await evaluate("act.commit()");
+  content = await saved();
+  check("the file holds what was changed, added and removed, and the rest as it was",
+    same(content.parallel.map((e) => [e.key, e.weight, formatValue(e.attrs)]), [["", 8, '{"fare": 1}'], ["air", 40, '{"ratio": 1.0}'], ["rail", 10, '{"fare": 5}']]) && content.edges[0].weight === 8,
+    JSON.stringify(content.parallel));
+  await evaluate(`$("#tab-inspect").click(); $("#inspect-second").value = ""; $("#inspect-node").value = "b"; $("#inspect-node").dispatchEvent(new Event("change")); $("#inspector .pg-edges button").click()`);
+  const table = await evaluate(`[all("#inspector tbody tr").map((r) => [...r.cells].map((c) => c.textContent).join("|")), all("#inspector ol li").map((e) => e.textContent.replace(/ in .*/, "")).join(), $("#inspector h4").textContent]`);
+  check("the inspector lists them, with the history of the smallest weight", same(table, [['""|8|{"fare": 1}', 'air|40|{"ratio": 1.0}', 'rail|10|{"fare": 5}'], "absent → 1,1 → 10,10 → 7,7 → 8", "History of the smallest weight"]), JSON.stringify(table));
 });
