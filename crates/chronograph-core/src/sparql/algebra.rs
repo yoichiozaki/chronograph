@@ -66,12 +66,14 @@ pub(crate) enum Atom {
 }
 
 impl Atom {
-    pub(crate) fn terms(&self) -> Vec<PTerm> {
-        match self {
-            Atom::Triple(t) => vec![t.s, t.p, t.o],
-            Atom::Path(s, _, o) => vec![*s, *o],
-            Atom::Term(t, [s, p, o], _) => vec![PTerm::Var(*t), *s, *p, *o],
-        }
+    /// The positions of the atom that have a value in a solution.
+    pub(crate) fn terms(&self) -> impl Iterator<Item = PTerm> + use<> {
+        let terms = match *self {
+            Atom::Triple(TriplePat { s, p, o }) => [Some(s), Some(p), Some(o), None],
+            Atom::Path(s, _, o) => [Some(s), Some(o), None, None],
+            Atom::Term(t, [s, p, o], _) => [Some(PTerm::Var(t)), Some(s), Some(p), Some(o)],
+        };
+        terms.into_iter().flatten()
     }
 }
 
@@ -114,6 +116,8 @@ pub(crate) struct Exists {
     /// The variables of the subqueries in the pattern, each after the variable of the same name
     /// in the scope around it: the solution `EXISTS` is evaluated for gives both one value.
     pub(crate) same: Vec<(Slot, Slot)>,
+    /// Whether the pattern is [`stateful`].
+    pub(crate) stateful: bool,
 }
 
 /// An aggregate of a group.
@@ -146,8 +150,6 @@ pub(crate) enum Op {
     Union(Vec<Op>),
     Graph(PTerm, Box<Op>),
     Table(Vec<Slot>, Vec<Vec<Tid>>),
-    /// `SERVICE`: evaluation fails with this message unless `SILENT` (then it is `Unit`).
-    Service(bool, String),
     /// Groups by the values of `keys` (an expression to group by is assigned to its slot
     /// before).
     Group {
@@ -171,6 +173,50 @@ pub(crate) enum Step {
     Minus(Op),
     /// Assigns the expressions to their slots in order, in each solution.
     Extend(Vec<(Slot, CExpr)>),
+}
+
+/// Whether the evaluation of an operator calls a function whose value depends on the calls before
+/// it: `RAND`, `UUID`, `STRUUID` or `BNODE`.
+pub(crate) fn stateful(op: &Op) -> bool {
+    match op {
+        Op::Unit | Op::Bgp(_) | Op::Table(..) => false,
+        Op::Steps(first, steps) => {
+            stateful(first)
+                || steps.iter().any(|step| match step {
+                    Step::Join(b) | Step::Minus(b) => stateful(b),
+                    Step::LeftJoin(b, f) => stateful(b) || f.as_ref().is_some_and(CExpr::stateful),
+                    Step::Extend(items) => items.iter().any(|(_, e)| e.stateful()),
+                })
+        }
+        Op::Filter(fs, a) => fs.iter().any(CExpr::stateful) || stateful(a),
+        Op::Union(ops) => ops.iter().any(stateful),
+        Op::Group { input, aggs, .. } => {
+            let of = |agg: &Agg| matches!(&agg.over, Over::Values(e) if e.stateful());
+            aggs.iter().any(|(_, agg)| of(agg)) || stateful(input)
+        }
+        Op::OrderBy(a, conds) => conds.iter().any(|(e, _)| e.stateful()) || stateful(a),
+        Op::Graph(_, a) | Op::Project(a, _) | Op::Distinct(a) | Op::Slice(a, ..) => stateful(a),
+    }
+}
+
+impl CExpr {
+    fn stateful(&self) -> bool {
+        match self {
+            CExpr::Var(_) | CExpr::Const(_) | CExpr::Bound(_) | CExpr::Unknown => false,
+            CExpr::Builtin(f, args) => {
+                matches!(
+                    f,
+                    Builtin::Rand | Builtin::Uuid | Builtin::StrUuid | Builtin::Bnode
+                ) || args.iter().any(CExpr::stateful)
+            }
+            CExpr::Or(es) | CExpr::And(es) => es.iter().any(CExpr::stateful),
+            CExpr::Not(e) | CExpr::Neg(e) | CExpr::Plus(e) | CExpr::Cast(_, e) => e.stateful(),
+            CExpr::Cmp(_, a, b) => a.stateful() || b.stateful(),
+            CExpr::In(e, es, _) => e.stateful() || es.iter().any(CExpr::stateful),
+            CExpr::Arith(e, rest) => e.stateful() || rest.iter().any(|(_, e)| e.stateful()),
+            CExpr::Exists(e) => e.stateful,
+        }
+    }
 }
 
 /// A position of a template triple, compiled.
@@ -208,6 +254,8 @@ pub(crate) struct Plan {
     pub(crate) op: Op,
     pub(crate) slots: usize,
     pub(crate) output: Output,
+    /// See [`Translator::refused`].
+    pub(crate) refused: Option<String>,
 }
 
 fn err<T>(position: usize, message: impl Into<String>) -> Result<T> {
@@ -277,6 +325,8 @@ pub(crate) struct Translator<'s> {
     params: Vec<Var>,
     /// `Exists::same` of the enclosing `EXISTS`, in the reverse order.
     exists: Vec<Vec<(Slot, Slot)>>,
+    /// Why the query cannot run, whatever the data is: it has a `SERVICE` without `SILENT`.
+    pub(crate) refused: Option<String>,
 }
 
 impl<'s> Translator<'s> {
@@ -289,6 +339,7 @@ impl<'s> Translator<'s> {
             initial: None,
             params: Vec::new(),
             exists: Vec::new(),
+            refused: None,
         }
     }
 
@@ -428,7 +479,9 @@ impl<'s> Translator<'s> {
                 let inner = Box::new(self.group(p)?);
                 g.join(Op::Graph(name, inner));
             }
-            Elem::Service { silent, name, .. } => g.join(service(*silent, name)),
+            // `SILENT` makes a service that cannot be called one solution that binds nothing.
+            Elem::Service { silent: true, .. } => {}
+            Elem::Service { name, .. } => self.refuse(name),
             Elem::Bind(expr, v, at) => self.bind(expr, v, *at, g)?,
             Elem::Values(values) => {
                 g.in_scope.extend(values.vars.iter().cloned());
@@ -452,6 +505,18 @@ impl<'s> Translator<'s> {
         for x in extra {
             g.join(x);
         }
+    }
+
+    /// Records that the query calls a service, which this engine does not.
+    fn refuse(&mut self, service: &TermPat) {
+        let service = match service {
+            TermPat::Term(t) => t.to_string(),
+            TermPat::Var(v) => format!("?{v}"),
+            other => unreachable!("a service is a variable or an IRI, not {other:?}"),
+        };
+        self.refused.get_or_insert_with(|| {
+            format!("SERVICE {service} is not supported (federated queries need a network)")
+        });
     }
 
     fn union(&mut self, groups: &[Group], in_scope: &mut HashSet<Var>) -> Result<Op> {
@@ -664,8 +729,10 @@ impl<'s> Translator<'s> {
         let pattern = self.group(g);
         let mut same = self.exists.pop().expect("pushed above");
         same.reverse();
+        let pattern = pattern?;
         Ok(CExpr::Exists(Box::new(Exists {
-            pattern: pattern?,
+            stateful: stateful(&pattern),
+            pattern,
             negated,
             same,
         })))
@@ -992,19 +1059,6 @@ impl<'s> Translator<'s> {
     }
 }
 
-/// `SERVICE`, which this engine refuses.
-fn service(silent: bool, name: &TermPat) -> Op {
-    let what = match name {
-        TermPat::Term(t) => t.to_string(),
-        TermPat::Var(v) => format!("?{v}"),
-        other => unreachable!("a service is a variable or an IRI, not {other:?}"),
-    };
-    Op::Service(
-        silent,
-        format!("SERVICE {what} is not supported (federated queries need a network)"),
-    )
-}
-
 /// `op`, then `step`.
 fn then(op: Op, step: Step) -> Op {
     match (op, step) {
@@ -1179,5 +1233,6 @@ pub(crate) fn compile_with(mut t: Translator<'_>, q: &ast::Query) -> Result<Plan
         op,
         slots: t.names.len(),
         output,
+        refused: t.refused,
     })
 }

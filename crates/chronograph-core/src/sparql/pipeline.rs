@@ -1,0 +1,822 @@
+//! Evaluation from solution to solution. A [`Cursor`] gives the solutions of an operator one after
+//! the other and computes no more than it is asked for, so whoever stops asking (`LIMIT`, `ASK`,
+//! `EXISTS`) stops everything below. Only grouping and sorting need all solutions of their operand
+//! first, and `MINUS` those of its right side.
+//!
+//! The order is the one in which the algebra describes the operators, each of which reads the whole
+//! table of its operand and writes one of its own. Every step here goes through its input in order
+//! and gives what one solution leads to before what the next one leads to. That makes the same list,
+//! whether the input is there at once or comes bit by bit. The functions with a state (`RAND`,
+//! `UUID`, `STRUUID`, `BNODE`) would tell the difference, so an operator that holds one is evaluated
+//! table by table ([`Eval::eager`]).
+//!
+//! What a query repeats without nesting (the steps of a group, the atoms of a pattern, the branches
+//! of a union) is run by loops. Only nesting recurses.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use super::Boxed as Result;
+use super::algebra::{Atom, CExpr, Op, PTerm, Slot, Step, stateful};
+use super::eval::{Bound, Eval, Row};
+use super::paths::Walk;
+use super::store::{GraphSel, Index, Scan, Tid, UNBOUND};
+
+/// The solutions of an operator, one after the other.
+pub(crate) struct Cursor<'q> {
+    state: State<'q>,
+    /// How many solutions it has given.
+    given: u64,
+}
+
+enum State<'q> {
+    /// Nobody has asked yet.
+    New(&'q Op),
+    /// The solutions are known.
+    Known(std::vec::IntoIter<Row>),
+    Table(&'q [Slot], std::slice::Iter<'q, Vec<Tid>>),
+    Pattern(Box<Pattern<'q>>),
+    Steps(Box<Steps<'q>>),
+    Filter(&'q [CExpr], Box<Cursor<'q>>),
+    /// The branches after the current one, and the current one.
+    Union(std::slice::Iter<'q, Op>, Box<Cursor<'q>>),
+    Graphs(Box<Graphs<'q>>),
+    Project(&'q [(Slot, Slot)], Box<Cursor<'q>>),
+    Distinct(HashSet<Vec<Tid>>, Box<Cursor<'q>>),
+    Slice(Box<Slice<'q>>),
+}
+
+impl<'q> Cursor<'q> {
+    pub(crate) fn new(op: &'q Op) -> Cursor<'q> {
+        State::New(op).into()
+    }
+
+    /// The next solution.
+    pub(crate) fn next(&mut self, ev: &mut Eval<'_>) -> Result<Option<Row>> {
+        if let State::New(op) = self.state {
+            self.state = State::of(op, ev)?;
+        }
+        let row = match &mut self.state {
+            State::New(_) => unreachable!("it has another state now"),
+            State::Known(rows) => Ok(rows.next()),
+            State::Table(slots, rows) => Ok(table_row(slots, rows, ev)),
+            State::Pattern(pattern) => pattern.next(ev),
+            State::Steps(steps) => steps.next(ev),
+            State::Filter(fs, input) => filtered(fs, input, ev),
+            State::Union(ops, branch) => united(ops, branch, ev),
+            State::Graphs(graphs) => graphs.next(ev),
+            State::Project(map, input) => projected(map, input, ev),
+            State::Distinct(seen, input) => distinct(seen, input, ev),
+            State::Slice(slice) => slice.next(ev),
+        }?;
+        if row.is_some() {
+            self.given += 1;
+            ev.check_size(self.given)?;
+        }
+        Ok(row)
+    }
+
+    /// The solutions that are left.
+    pub(crate) fn rest(&mut self, ev: &mut Eval<'_>) -> Result<Vec<Row>> {
+        let mut rows = Vec::new();
+        while let Some(row) = self.next(ev)? {
+            rows.push(row);
+        }
+        Ok(rows)
+    }
+}
+
+impl<'q> From<State<'q>> for Cursor<'q> {
+    fn from(state: State<'q>) -> Cursor<'q> {
+        Cursor { state, given: 0 }
+    }
+}
+
+impl<'q> State<'q> {
+    /// The state of `op` before its first solution.
+    fn of(op: &'q Op, ev: &mut Eval<'_>) -> Result<State<'q>> {
+        let state = match op {
+            Op::Unit => State::known(vec![ev.unit()]),
+            Op::Bgp(atoms) => State::Pattern(Box::new(Pattern::of(atoms, ev.unit(), ev))),
+            Op::Steps(first, steps) if ev.eager => State::known(step_by_step(first, steps, ev)?),
+            Op::Steps(first, steps) => State::Steps(Box::new(Steps::new(first, steps))),
+            Op::Filter(fs, a) => State::Filter(fs, operand(a, ev)?),
+            Op::Union(ops) => State::Union(ops.iter(), Box::new(State::known(Vec::new()).into())),
+            Op::Graph(name, inner) => State::Graphs(Box::new(Graphs::new(*name, inner, ev))),
+            Op::Table(slots, rows) => State::Table(slots, rows.iter()),
+            Op::Group { input, keys, aggs } => {
+                let rows = ev.eval(input)?;
+                State::known(ev.group(rows, keys, aggs)?)
+            }
+            Op::OrderBy(a, conds) => {
+                let rows = ev.eval(a)?;
+                State::known(ev.order(rows, conds)?)
+            }
+            Op::Project(a, map) => State::Project(map, operand(a, ev)?),
+            Op::Distinct(a) => State::Distinct(HashSet::new(), operand(a, ev)?),
+            Op::Slice(a, offset, limit) => {
+                return Ok(State::Slice(Box::new(Slice {
+                    skip: *offset,
+                    take: limit.unwrap_or(u64::MAX),
+                    eager: ev.eager && stateful(a),
+                    input: Cursor::new(a),
+                })));
+            }
+        };
+        match state {
+            State::Known(_) => Ok(state),
+            _ if ev.eager => Ok(State::known(Cursor::from(state).rest(ev)?)),
+            _ => Ok(state),
+        }
+    }
+
+    fn known(rows: Vec<Row>) -> State<'q> {
+        State::Known(rows.into_iter())
+    }
+}
+
+/// The solutions of an operand; all of them now if they are evaluated table by table.
+fn operand<'q>(op: &'q Op, ev: &mut Eval<'_>) -> Result<Box<Cursor<'q>>> {
+    Ok(Box::new(if ev.eager {
+        State::known(ev.eval(op)?).into()
+    } else {
+        Cursor::new(op)
+    }))
+}
+
+fn table_row(
+    slots: &[Slot],
+    rows: &mut std::slice::Iter<'_, Vec<Tid>>,
+    ev: &Eval<'_>,
+) -> Option<Row> {
+    'rows: for values in rows {
+        let mut row = ev.unit();
+        for (&s, &t) in slots.iter().zip(values) {
+            // Under an EXISTS substitution, rows must agree with it.
+            let outer = ev.substituted(s);
+            if outer.is_bound() && t.is_bound() && outer != t {
+                continue 'rows;
+            }
+            if !outer.is_bound() {
+                row[s] = t;
+            }
+        }
+        return Some(row);
+    }
+    None
+}
+
+fn filtered(fs: &[CExpr], input: &mut Cursor<'_>, ev: &mut Eval<'_>) -> Result<Option<Row>> {
+    'rows: while let Some(mut row) = input.next(ev)? {
+        for f in fs {
+            if !ev.ebv_of(f, &mut row)? {
+                continue 'rows;
+            }
+        }
+        return Ok(Some(row));
+    }
+    Ok(None)
+}
+
+fn united<'q>(
+    ops: &mut std::slice::Iter<'q, Op>,
+    branch: &mut Cursor<'q>,
+    ev: &mut Eval<'_>,
+) -> Result<Option<Row>> {
+    loop {
+        if let Some(row) = branch.next(ev)? {
+            return Ok(Some(row));
+        }
+        match ops.next() {
+            Some(op) => *branch = Cursor::new(op),
+            None => return Ok(None),
+        }
+    }
+}
+
+fn projected(
+    map: &[(Slot, Slot)],
+    input: &mut Cursor<'_>,
+    ev: &mut Eval<'_>,
+) -> Result<Option<Row>> {
+    let Some(row) = input.next(ev)? else {
+        return Ok(None);
+    };
+    let mut out = ev.unit();
+    for &(from, to) in map {
+        if !ev.substituted(to).is_bound() {
+            out[to] = row[from];
+        }
+    }
+    Ok(Some(out))
+}
+
+fn distinct(
+    seen: &mut HashSet<Vec<Tid>>,
+    input: &mut Cursor<'_>,
+    ev: &mut Eval<'_>,
+) -> Result<Option<Row>> {
+    while let Some(row) = input.next(ev)? {
+        if seen.insert(row.to_vec()) {
+            return Ok(Some(row));
+        }
+    }
+    Ok(None)
+}
+
+/// `OFFSET` and `LIMIT`.
+struct Slice<'q> {
+    /// How many solutions to leave out, and how many to give after them.
+    skip: u64,
+    take: u64,
+    /// Whether the operand is evaluated table by table: an operand without a state can stop early
+    /// also where something else in the query has one.
+    eager: bool,
+    input: Cursor<'q>,
+}
+
+impl Slice<'_> {
+    fn next(&mut self, ev: &mut Eval<'_>) -> Result<Option<Row>> {
+        let outer = std::mem::replace(&mut ev.eager, self.eager);
+        let row = self.pull(ev);
+        ev.eager = outer;
+        row
+    }
+
+    fn pull(&mut self, ev: &mut Eval<'_>) -> Result<Option<Row>> {
+        while self.take > 0
+            && let Some(row) = self.input.next(ev)?
+        {
+            if self.skip == 0 {
+                self.take -= 1;
+                return Ok(Some(row));
+            }
+            self.skip -= 1;
+        }
+        Ok(None)
+    }
+}
+
+/// `GRAPH`: the solutions of a pattern in one named graph after the other.
+struct Graphs<'q> {
+    name: PTerm,
+    inner: &'q Op,
+    /// The only graph, if the name is a term or has a value.
+    only: Option<Arc<str>>,
+    index: Arc<Index>,
+    /// How many graphs have had their turn.
+    done: usize,
+    current: Option<InGraph<'q>>,
+}
+
+struct InGraph<'q> {
+    name: Tid,
+    /// The active graph while `solutions` are read, and the one around it for the rest of the time.
+    graph: GraphSel,
+    solutions: Cursor<'q>,
+}
+
+impl<'q> Graphs<'q> {
+    fn new(name: PTerm, inner: &'q Op, ev: &Eval<'_>) -> Graphs<'q> {
+        let only = match name {
+            PTerm::Const(t) => t,
+            PTerm::Var(s) => ev.substituted(s),
+        };
+        Graphs {
+            name,
+            inner,
+            only: only.is_bound().then(|| ev.store.id_arc(only)),
+            index: ev.store.index(),
+            done: 0,
+            current: None,
+        }
+    }
+
+    fn next(&mut self, ev: &mut Eval<'_>) -> Result<Option<Row>> {
+        loop {
+            let Some(current) = &mut self.current else {
+                let Some(name) = self.next_graph(ev) else {
+                    return Ok(None);
+                };
+                self.current = Some(InGraph {
+                    name: ev.store.intern_id(&name),
+                    graph: GraphSel::Named(name),
+                    solutions: Cursor::new(self.inner),
+                });
+                continue;
+            };
+            std::mem::swap(&mut current.graph, &mut ev.graph);
+            let row = current.solutions.next(ev);
+            std::mem::swap(&mut current.graph, &mut ev.graph);
+            let Some(mut row) = row? else {
+                self.current = None;
+                continue;
+            };
+            if let (PTerm::Var(s), None) = (self.name, &self.only) {
+                if row[s].is_bound() && row[s] != current.name {
+                    continue;
+                }
+                row[s] = current.name;
+            }
+            return Ok(Some(row));
+        }
+    }
+
+    /// The name of the next graph of the dataset.
+    fn next_graph(&mut self, ev: &Eval<'_>) -> Option<Arc<str>> {
+        let graphs = &self.index.graphs;
+        let named = ev.dataset.named.as_ref();
+        loop {
+            self.done += 1;
+            let name = match &self.only {
+                None => graphs.get(self.done - 1)?,
+                Some(only) if self.done == 1 => &graphs[graphs.binary_search(only).ok()?],
+                Some(_) => return None,
+            };
+            if named.is_none_or(|named| named.contains(name)) {
+                return Some(name.clone());
+            }
+        }
+    }
+}
+
+// ----- the elements of a group -----
+
+/// The solutions of the first element of a group, changed by one step after the other.
+struct Steps<'q> {
+    first: Cursor<'q>,
+    stages: Vec<Stage<'q>>,
+    /// How many stages have a solution that they are not done with, from the first one on.
+    busy: usize,
+}
+
+impl<'q> Steps<'q> {
+    fn new(first: &'q Op, steps: &'q [Step]) -> Steps<'q> {
+        Steps {
+            first: Cursor::new(first),
+            stages: steps.iter().map(Stage::new).collect(),
+            busy: 0,
+        }
+    }
+
+    /// The last busy stage goes on. A solution that it gives goes to the stage behind it, and when it
+    /// is done, the one before it goes on.
+    fn next(&mut self, ev: &mut Eval<'_>) -> Result<Option<Row>> {
+        loop {
+            let row = match self.busy.checked_sub(1) {
+                Some(last) => self.stages[last].next(ev)?,
+                None => self.first.next(ev)?,
+            };
+            match row {
+                Some(row) if self.busy == self.stages.len() => return Ok(Some(row)),
+                Some(row) => {
+                    self.stages[self.busy].start(row, ev)?;
+                    self.busy += 1;
+                }
+                None if self.busy == 0 => return Ok(None),
+                None => self.busy -= 1,
+            }
+        }
+    }
+}
+
+/// The solutions of a group table by table: every step has all solutions of the one before it.
+fn step_by_step(first: &Op, steps: &[Step], ev: &mut Eval<'_>) -> Result<Vec<Row>> {
+    let mut rows = ev.eval(first)?;
+    for step in steps {
+        if rows.is_empty()
+            && let Step::Join(b) | Step::LeftJoin(b, _) | Step::Minus(b) = step
+            && stateful(b)
+        {
+            // Nothing asks for its solutions, but the state goes on.
+            ev.eval(b)?;
+        }
+        let mut stage = Stage::new(step);
+        let mut out = Vec::new();
+        for row in rows {
+            stage.start(row, ev)?;
+            while let Some(row) = stage.next(ev)? {
+                out.push(row);
+            }
+        }
+        rows = out;
+    }
+    Ok(rows)
+}
+
+/// A step of a group with the solution that it is at.
+struct Stage<'q> {
+    step: &'q Step,
+    /// The other side of a join, from the first solution on.
+    right: Option<Right<'q>>,
+    left: Option<Row>,
+    /// Whether the right side of a left join has had a match for `left`.
+    matched: bool,
+    /// How many solutions it has given.
+    given: u64,
+}
+
+/// Where a join finds the solutions that go with the left one.
+enum Right<'q> {
+    /// In the data: the pattern is matched for every left solution.
+    Pattern(Box<Pattern<'q>>),
+    /// Among the solutions of any other operator.
+    Kept(Box<Kept<'q>>),
+}
+
+impl<'q> Stage<'q> {
+    fn new(step: &'q Step) -> Stage<'q> {
+        Stage {
+            step,
+            right: None,
+            left: None,
+            matched: false,
+            given: 0,
+        }
+    }
+
+    /// Gives the stage its next solution.
+    fn start(&mut self, row: Row, ev: &mut Eval<'_>) -> Result<()> {
+        if let Step::Join(b) | Step::LeftJoin(b, _) | Step::Minus(b) = self.step {
+            let right = self.right.get_or_insert_with(|| {
+                let pattern = match (self.step, b) {
+                    // Matching it for every solution narrows the search if they share a variable.
+                    (Step::Join(_), Op::Bgp(atoms)) => binds_variable(&row, atoms).then_some(atoms),
+                    (Step::LeftJoin(..), Op::Bgp(atoms)) => Some(atoms),
+                    _ => None,
+                };
+                match pattern {
+                    Some(atoms) => Right::Pattern(Box::new(Pattern::new(atoms))),
+                    None => Right::Kept(Box::new(Kept::new(b))),
+                }
+            });
+            match right {
+                Right::Pattern(pattern) => pattern.start(row.renewed(), ev),
+                Right::Kept(kept) => {
+                    if let Step::Minus(_) = self.step {
+                        kept.read_all(ev)?;
+                    }
+                    kept.look_up(&row);
+                }
+            }
+        }
+        self.matched = false;
+        self.left = Some(row);
+        Ok(())
+    }
+
+    /// The next solution that `left` leads to.
+    fn next(&mut self, ev: &mut Eval<'_>) -> Result<Option<Row>> {
+        let row = match self.step {
+            Step::Join(_) => self.joined(ev),
+            Step::LeftJoin(_, f) => self.optional(f.as_ref(), ev),
+            Step::Minus(_) => Ok(self.not_removed()),
+            Step::Extend(items) => match self.left.take() {
+                Some(row) => ev.extend(row, items),
+                None => Ok(None),
+            },
+        }?;
+        if row.is_some() {
+            self.given += 1;
+            ev.check_size(self.given)?;
+        }
+        Ok(row)
+    }
+
+    /// `left` together with the next right solution that agrees with it.
+    fn joined(&mut self, ev: &mut Eval<'_>) -> Result<Option<Row>> {
+        match (&mut self.right, &self.left) {
+            (Some(Right::Pattern(pattern)), _) => pattern.next(ev),
+            (Some(Right::Kept(kept)), Some(left)) => {
+                while let Some(i) = kept.next(ev)? {
+                    if let Some(row) = merge(left, &kept.rows[i]) {
+                        return Ok(Some(row));
+                    }
+                }
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// As [`Stage::joined`], as far as the filter accepts it; `left` as it is if there is nothing.
+    fn optional(&mut self, f: Option<&CExpr>, ev: &mut Eval<'_>) -> Result<Option<Row>> {
+        while let Some(mut row) = self.joined(ev)? {
+            if f.map_or(Ok(true), |f| ev.ebv_of(f, &mut row))? {
+                self.matched = true;
+                return Ok(Some(row));
+            }
+        }
+        let left = self.left.take();
+        Ok(left.filter(|_| !self.matched))
+    }
+
+    /// `left`, unless a right solution agrees with it and binds one of its variables.
+    fn not_removed(&mut self) -> Option<Row> {
+        let left = self.left.take()?;
+        let Some(Right::Kept(kept)) = &mut self.right else {
+            unreachable!("the right side of MINUS is kept");
+        };
+        while let Some(i) = kept.next_known() {
+            let mut shared = false;
+            let mut both = left.iter().zip(kept.rows[i].iter());
+            let agrees = both.all(|(a, b)| {
+                let bound = a.is_bound() && b.is_bound();
+                shared |= bound;
+                !bound || a == b
+            });
+            if agrees && shared {
+                return None;
+            }
+        }
+        Some(left)
+    }
+}
+
+/// Whether the solution binds a variable of the atoms.
+fn binds_variable(row: &Row, atoms: &[Atom]) -> bool {
+    let bound = |t: &PTerm| matches!(t, PTerm::Var(s) if row[*s].is_bound());
+    atoms.iter().any(|a| a.terms().any(|t| bound(&t)))
+}
+
+/// The union of two solutions that agree, `None` if they do not.
+fn merge(a: &Row, b: &Row) -> Option<Row> {
+    let mut out = a.renewed();
+    for (x, y) in out.iter_mut().zip(b.iter()) {
+        if !x.is_bound() {
+            *x = *y;
+        } else if y.is_bound() && x != y {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// The solutions on the right side of a join. The first left solution reads them as they come; from
+/// then on they are kept with an index.
+struct Kept<'q> {
+    /// Where the solutions come from, until all are read.
+    source: Option<Cursor<'q>>,
+    rows: Vec<Row>,
+    /// The variables that the index is about: all of `rows` bind them, and so has every left
+    /// solution that has looked something up.
+    keys: Option<Vec<Slot>>,
+    /// The first row with these values, and the one after every row with the same values.
+    first: HashMap<Vec<Tid>, usize>,
+    after: Vec<usize>,
+    /// The row that comes next for the current left solution.
+    at: usize,
+}
+
+/// No row.
+const NONE: usize = usize::MAX;
+
+impl<'q> Kept<'q> {
+    fn new(op: &'q Op) -> Kept<'q> {
+        Kept {
+            source: Some(Cursor::new(op)),
+            rows: Vec::new(),
+            keys: None,
+            first: HashMap::new(),
+            after: Vec::new(),
+            at: NONE,
+        }
+    }
+
+    /// Goes to the first row that can agree with `left`.
+    fn look_up(&mut self, left: &Row) {
+        if self.source.is_some() {
+            return;
+        }
+        let missing = |keys: &Vec<Slot>| keys.iter().any(|&s| !left[s].is_bound());
+        if self.keys.as_ref().is_none_or(missing) {
+            // A key loses its variables one by one, so this happens once for each at most.
+            let mut keys = self.keys.take().unwrap_or_else(|| {
+                let certain = |s: &Slot| self.rows.iter().all(|r| r[*s].is_bound());
+                (0..left.len()).filter(certain).collect()
+            });
+            keys.retain(|&s| left[s].is_bound());
+            self.first.clear();
+            self.after = vec![NONE; self.rows.len()];
+            for (i, row) in self.rows.iter().enumerate().rev() {
+                let key = keys.iter().map(|&s| row[s]).collect();
+                self.after[i] = self.first.insert(key, i).unwrap_or(NONE);
+            }
+            self.keys = Some(keys);
+        }
+        let keys = self.keys.iter().flatten();
+        let key: Vec<Tid> = keys.map(|&s| left[s]).collect();
+        self.at = self.first.get(&key).copied().unwrap_or(NONE);
+    }
+
+    /// The position of the next row that can agree with the current left solution.
+    fn next(&mut self, ev: &mut Eval<'_>) -> Result<Option<usize>> {
+        let Some(source) = &mut self.source else {
+            return Ok(self.next_known());
+        };
+        Ok(match source.next(ev)? {
+            Some(row) => {
+                self.rows.push(row);
+                Some(self.rows.len() - 1)
+            }
+            None => {
+                self.source = None;
+                None
+            }
+        })
+    }
+
+    fn next_known(&mut self) -> Option<usize> {
+        let i = self.at;
+        self.at = *self.after.get(i)?;
+        Some(i)
+    }
+
+    fn read_all(&mut self, ev: &mut Eval<'_>) -> Result<()> {
+        if let Some(mut source) = self.source.take() {
+            self.rows = source.rest(ev)?;
+        }
+        Ok(())
+    }
+}
+
+// ----- basic graph patterns -----
+
+/// The solutions of a basic graph pattern that extend a solution. The atoms are matched one after the
+/// other, each for one match of those before it, in an order that [`Eval::next_atom`] chooses when
+/// the first match gets that far.
+struct Pattern<'q> {
+    atoms: &'q [Atom],
+    /// The solution to extend, with what the open levels bind.
+    row: Row,
+    /// Where the variables get their values from.
+    bound: Vec<Bound>,
+    /// The atoms without a level.
+    left: Vec<usize>,
+    levels: Vec<Level<'q>>,
+    /// How many levels are open, from the first one on: those with matches that are not read yet.
+    open: usize,
+    /// Whether nobody has asked for a solution yet.
+    new: bool,
+}
+
+impl<'q> Pattern<'q> {
+    fn new(atoms: &'q [Atom]) -> Pattern<'q> {
+        Pattern {
+            atoms,
+            row: Row::default(),
+            bound: Vec::new(),
+            left: Vec::new(),
+            levels: Vec::new(),
+            open: 0,
+            new: false,
+        }
+    }
+
+    fn of(atoms: &'q [Atom], row: Row, ev: &Eval<'_>) -> Pattern<'q> {
+        let mut pattern = Pattern::new(atoms);
+        pattern.start(row, ev);
+        pattern
+    }
+
+    /// Goes back to the beginning, for another solution to extend.
+    fn start(&mut self, row: Row, ev: &Eval<'_>) {
+        self.bound.clear();
+        let slots = 0..row.len();
+        self.bound.extend(slots.map(|s| {
+            if ev.lookup(&row, s).is_bound() {
+                Bound::Before
+            } else {
+                Bound::No
+            }
+        }));
+        self.row = row;
+        self.left.clear();
+        self.left.extend(0..self.atoms.len());
+        self.levels.clear();
+        self.open = 0;
+        self.new = true;
+    }
+
+    fn next(&mut self, ev: &mut Eval<'_>) -> Result<Option<Row>> {
+        if std::mem::take(&mut self.new) {
+            if self.atoms.is_empty() {
+                return Ok(Some(self.row.renewed()));
+            }
+            self.open_level(ev)?;
+        }
+        while self.open > 0 {
+            if !self.levels[self.open - 1].next(&mut self.row, ev)? {
+                self.open -= 1;
+            } else if self.open == self.atoms.len() {
+                return Ok(Some(self.row.renewed()));
+            } else {
+                self.open_level(ev)?;
+            }
+        }
+        Ok(None)
+    }
+
+    /// Starts matching the next atom for the solution so far.
+    fn open_level(&mut self, ev: &mut Eval<'_>) -> Result<()> {
+        if self.open == self.levels.len() {
+            let i = ev.next_atom(self.atoms, &self.left, &self.bound, &self.row);
+            let atom = &self.atoms[self.left.remove(i)];
+            let mut binds = [None; 4];
+            for (slot, t) in binds.iter_mut().zip(atom.terms()) {
+                *slot = match t {
+                    PTerm::Var(s) if self.bound[s] == Bound::No => Some(s),
+                    _ => None,
+                };
+            }
+            for &s in binds.iter().flatten() {
+                self.bound[s] = Bound::Here;
+            }
+            self.levels.push(Level {
+                atom,
+                binds,
+                matches: Matches::None,
+                given: 0,
+            });
+        }
+        self.levels[self.open].start(&self.row, ev)?;
+        self.open += 1;
+        Ok(())
+    }
+}
+
+/// An atom that is matched for the solution of the levels before it.
+struct Level<'q> {
+    atom: &'q Atom,
+    /// The variables that get their values here, by their position in the atom.
+    binds: [Option<Slot>; 4],
+    matches: Matches<'q>,
+    /// How many matches there were, for all solutions of the levels before.
+    given: u64,
+}
+
+enum Matches<'q> {
+    None,
+    Quads(Scan),
+    Pairs(Walk<'q>),
+    /// The parts of a triple term, or the term of the parts: one match at most.
+    Parts,
+}
+
+impl Level<'_> {
+    fn start(&mut self, row: &Row, ev: &mut Eval<'_>) -> Result<()> {
+        self.matches = match self.atom {
+            Atom::Triple(t) => {
+                let pattern = [t.s, t.p, t.o].map(|t| ev.resolve(row, t));
+                Matches::Quads(ev.store.scan(pattern, &ev.graph))
+            }
+            Atom::Path(s, path, o) => Matches::Pairs(Walk::new(*s, path, *o, row, ev)?),
+            Atom::Term(..) => Matches::Parts,
+        };
+        Ok(())
+    }
+
+    /// Puts the values of the next match into `row`; `false` if there is none.
+    fn next(&mut self, row: &mut Row, ev: &mut Eval<'_>) -> Result<bool> {
+        loop {
+            for &s in self.binds.iter().flatten() {
+                row[s] = UNBOUND;
+            }
+            let fits = match &mut self.matches {
+                Matches::None => return Ok(false),
+                Matches::Quads(scan) => match scan.next(ev.store)? {
+                    Some(quad) => bind(row, &self.binds, &quad),
+                    None => return Ok(false),
+                },
+                Matches::Pairs(walk) => match walk.next(ev)? {
+                    Some(pair) => bind(row, &self.binds, &pair),
+                    None => return Ok(false),
+                },
+                Matches::Parts => {
+                    self.matches = Matches::None;
+                    match ev.triple_term(self.atom, row)? {
+                        Some(terms) => bind(row, &self.binds, &terms),
+                        None => return Ok(false),
+                    }
+                }
+            };
+            if fits {
+                self.given += 1;
+                ev.check_size(self.given)?;
+                return Ok(true);
+            }
+        }
+    }
+}
+
+/// Gives the variables their values; `false` if one of them would get two.
+fn bind(row: &mut Row, slots: &[Option<Slot>], values: &[Tid]) -> bool {
+    slots.iter().zip(values).all(|(slot, &value)| match *slot {
+        Some(s) if row[s].is_bound() => row[s] == value,
+        Some(s) => {
+            row[s] = value;
+            true
+        }
+        None => true,
+    })
+}

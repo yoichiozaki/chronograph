@@ -18,6 +18,7 @@ use super::change::new_label;
 use super::eval::{Eval, Row};
 use super::hash::{Hash, hex_digest};
 use super::numeric::{Dec, Num, Op as NumOp, f64_to_dec, is_numeric_type};
+use super::pipeline::Cursor;
 use super::store::{Store, Tid, triple_id, triple_parts};
 use crate::error::Error;
 use crate::rdf::{
@@ -607,10 +608,12 @@ impl Eval<'_> {
         for &(outer, inner) in &e.same {
             merged[inner] = merged[outer];
         }
-        let saved = std::mem::replace(&mut self.subst, merged);
-        let rows = self.eval(&e.pattern);
-        self.subst = saved;
-        Ok(rows?.is_empty() == e.negated)
+        let subst = std::mem::replace(&mut self.subst, merged);
+        let eager = std::mem::replace(&mut self.eager, e.stateful);
+        let first = Cursor::new(&e.pattern).next(self);
+        self.subst = subst;
+        self.eager = eager;
+        Ok(first?.is_some() != e.negated)
     }
 
     /// `||` (`decisive` is true) or `&&` (false) with the three-valued logic of section 17.2:

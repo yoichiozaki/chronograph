@@ -15,7 +15,7 @@ use super::ast::{
 };
 use super::change::{change, new_label};
 use super::eval::{Dataset, Eval, Random, Row, Settings};
-use super::store::{GraphSel, Store, Tid};
+use super::store::{GraphSel, Store};
 use super::unbox;
 use crate::error::{Error, Result};
 use crate::graph::Graph;
@@ -240,6 +240,9 @@ fn modify(
 ) -> Result<(Vec<Quad>, Vec<Quad>)> {
     let mut t = Translator::new(store);
     let op: Op = t.group(pattern).map_err(unbox)?;
+    if let Some(reason) = t.refused.take() {
+        return Err(Error::InvalidArgument(reason));
+    }
     let compile = |qs: &[QuadPattern], t: &mut Translator<'_>| -> Vec<TTriple> {
         qs.iter()
             .map(|q| TTriple {
@@ -265,7 +268,7 @@ fn modify(
     };
     let Names { blanks, random } = names;
     let mut ev = Eval::new(store, slots, dataset, settings.clone(), random);
-    let rows = ev.eval(&op).map_err(unbox)?;
+    let rows = ev.solutions(&op).rest(&mut ev).map_err(unbox)?;
     let deleted = instantiate(&mut ev, &rows, &del, with, blanks, false)?;
     let inserted = instantiate(&mut ev, &rows, &ins, with, blanks, true)?;
     Ok((deleted, inserted))
@@ -382,12 +385,8 @@ fn quads_of(store: &mut Store, graphs: &[GraphSel]) -> Result<Vec<Quad>> {
             GraphSel::Named(name) => Some(Term::from_node_id(name)?),
             _ => None,
         };
-        let mut found: Vec<(Tid, Tid, Tid)> = Vec::new();
-        store.match_quads(None, None, None, sel, &mut |_, s, p, o| {
-            found.push((s, p, o));
-            Ok(())
-        })?;
-        for (s, p, o) in found {
+        let mut scan = store.scan([None; 3], sel);
+        while let Some([s, p, o]) = scan.next(store)? {
             let Term::Iri(p) = store.term(p)? else {
                 return Err(Error::InvalidArgument("a predicate is not an IRI".into()));
             };

@@ -76,6 +76,8 @@ mod formats;
 mod hash;
 mod numeric;
 mod parser;
+mod paths;
+mod pipeline;
 pub(crate) mod places;
 mod regex;
 mod results;
@@ -120,8 +122,9 @@ pub struct QueryOptions {
     pub now: Option<String>,
     /// The seed of `RAND()`, `UUID()` and `STRUUID()` (deterministic sequences).
     pub seed: u64,
-    /// The most solutions any step of the evaluation may hold (`None`: no limit);
-    /// `LimitExceeded` beyond it.
+    /// The most solutions any step of the evaluation may produce (`None`: no limit);
+    /// `LimitExceeded` beyond it. A step whose solutions are not all needed (because of `LIMIT`, `ASK`
+    /// or `EXISTS`) stops before.
     pub max_solutions: Option<u64>,
 }
 
@@ -135,7 +138,7 @@ pub struct UpdateOptions {
     pub now: Option<String>,
     /// The seed of `RAND()`, `UUID()` and `STRUUID()`: one sequence for the whole request.
     pub seed: u64,
-    /// The most solutions any step may hold (see [`QueryOptions::max_solutions`]).
+    /// The most solutions any step may produce (see [`QueryOptions::max_solutions`]).
     pub max_solutions: Option<u64>,
 }
 
@@ -274,6 +277,9 @@ fn run_query(
         t.set_initial(bindings);
         algebra::compile_with(t, q).map_err(unbox)?
     };
+    if let Some(reason) = plan.refused {
+        return Err(Error::InvalidArgument(reason));
+    }
     let dataset = match &q.dataset {
         Some(clause) => Dataset::of_clause(clause),
         None => Dataset {
@@ -283,11 +289,11 @@ fn run_query(
     };
     let mut random = Random::new(settings.seed);
     let mut ev = Eval::new(store, plan.slots, dataset, settings, &mut random);
-    let rows = ev.eval(&plan.op).map_err(unbox)?;
-    match &plan.output {
+    let mut solutions = ev.solutions(&plan.op);
+    Ok(match &plan.output {
         Output::Select(columns) => {
-            let mut out = Vec::with_capacity(rows.len());
-            for row in &rows {
+            let mut rows = Vec::new();
+            while let Some(row) = solutions.next(&mut ev).map_err(unbox)? {
                 let mut r = Vec::with_capacity(columns.len());
                 for (_, s) in columns {
                     let t = row[*s];
@@ -297,17 +303,23 @@ fn run_query(
                         None
                     });
                 }
-                out.push(r);
+                rows.push(r);
             }
-            Ok(QueryResult::Solutions(Solutions {
+            QueryResult::Solutions(Solutions {
                 variables: columns.iter().map(|(n, _)| n.to_string()).collect(),
-                rows: out,
-            }))
+                rows,
+            })
         }
-        Output::Ask => Ok(QueryResult::Boolean(!rows.is_empty())),
-        Output::Construct(template) => Ok(QueryResult::Graph(construct(&mut ev, &rows, template)?)),
-        Output::Describe(targets) => Ok(QueryResult::Graph(describe(&mut ev, &rows, targets)?)),
-    }
+        Output::Ask => QueryResult::Boolean(solutions.next(&mut ev).map_err(unbox)?.is_some()),
+        Output::Construct(template) => {
+            let rows = solutions.rest(&mut ev).map_err(unbox)?;
+            QueryResult::Graph(construct(&mut ev, &rows, template)?)
+        }
+        Output::Describe(targets) => {
+            let rows = solutions.rest(&mut ev).map_err(unbox)?;
+            QueryResult::Graph(describe(&mut ev, &rows, targets)?)
+        }
+    })
 }
 
 /// A triple of a result graph, `None` if its subject is not an IRI or a blank node or its
@@ -386,13 +398,8 @@ fn describe(ev: &mut Eval<'_>, rows: &[Row], targets: &[TPos]) -> Result<Vec<Tri
         if !visited.insert(r) {
             continue;
         }
-        let mut found: Vec<(Tid, Tid, Tid)> = Vec::new();
-        ev.store
-            .match_quads(Some(r), None, None, &graph, &mut |_, s, p, o| {
-                found.push((s, p, o));
-                Ok(())
-            })?;
-        for (s, p, o) in found {
+        let mut scan = ev.store.scan([Some(r), None, None], &graph);
+        while let Some([s, p, o]) = scan.next(ev.store)? {
             let (s, p, o) = (ev.store.term(s)?, ev.store.term(p)?, ev.store.term(o)?);
             if let Term::BlankNode(_) = &o {
                 let id = ev.store.intern(&o);
