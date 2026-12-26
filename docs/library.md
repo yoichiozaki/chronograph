@@ -241,6 +241,9 @@ assert morning.edge_attr("HND", "ITM", "time") == [480]
 `hits` gives every node `1/n` where no edge has a strength: in a graph without edges, and with
 `weighted=True` in one whose weights are all 0.
 
+Katz scores are proportional to `beta`. With `normalized=True` they therefore depend on its sign
+alone, and they are computed for `beta = ±1`, to which `tol` then refers.
+
 ## Clustering, link prediction and statistics
 
 | Function | Method | Cost |
@@ -533,6 +536,8 @@ inputs with a sensible answer, or has a bug:
   different components; Kamada–Kawai uses stress majorization and the largest distance plus one
   for unreachable pairs.
 - `hits` returns uniform scores where no edge has a strength (NetworkX raises).
+- `katz_centrality` with `normalized=True` does not depend on the size of `beta` (in NetworkX a
+  small one ends the iteration at its first, uniform iterate).
 - `powerlaw_cluster_graph` gives every node after the first `m` its `m` edges and draws their other
   ends in proportion to the degrees, so that `p=0` is the Barabási–Albert model. NetworkX counts a
   node that a triangle has reached once more when it is drawn: about half of its graphs with `n=40`,

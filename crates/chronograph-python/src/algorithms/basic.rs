@@ -747,7 +747,8 @@ fn eigenvector_centrality<'py>(
         .to_py(py)
 }
 
-/// Katz centrality ``x = alpha * A^T x + beta`` by power iteration.
+/// Katz centrality ``x = alpha * A^T x + beta`` by power iteration. ``normalized`` scores do not
+/// depend on the size of ``beta``.
 #[pyfunction]
 #[pyo3(signature = (snapshot, *, alpha = 0.1, beta = 1.0, weighted = false, max_iter = 1000, tol = 1e-6, normalized = true))]
 #[allow(clippy::too_many_arguments)]

@@ -849,6 +849,11 @@ pub fn eigenvector_centrality(
 /// Katz centrality: the fixed point of `x = alpha * A^T x + beta` by power iteration, scaled
 /// to unit Euclidean norm when `normalized`. `alpha` must be below the reciprocal of the
 /// largest eigenvalue of the adjacency matrix for convergence. Empty for a graph without nodes.
+///
+/// Converges when the L1 change is below `n * tol`, an absolute tolerance on the scores. The
+/// fixed point is proportional to `beta`, so normalized scores depend on its sign alone and are
+/// computed for `beta = ±1`: they are the same for every scale of `beta`. With `beta = 0` every
+/// score is 0, normalized or not.
 pub fn katz_centrality(
     snapshot: &Snapshot,
     alpha: f64,
@@ -869,6 +874,11 @@ pub fn katz_centrality(
     if n == 0 {
         return Ok(NodeMap::new());
     }
+    let beta = if normalized && beta != 0.0 {
+        beta.signum()
+    } else {
+        beta
+    };
     let mut x = vec![0.0; n];
     let mut next = vec![0.0; n];
     for _ in 0..max_iter {
@@ -1140,6 +1150,36 @@ mod tests {
             let raw = katz_centrality(&s, 0.1, beta, false, 100, 1e-6, false).unwrap();
             assert!(raw.values().all(|&x| x == beta));
         }
+        // The arc's weight does not count: the scores are (beta, 3 beta). The absolute tolerance
+        // once accepted the first, uniform iterate when beta was below it.
+        let mut g = Graph::directed();
+        g.add_nodes(["x", "y"]).unwrap();
+        g.add_edge("x", "y", 0).unwrap();
+        let s = g.commit("arc");
+        let root = 10f64.sqrt();
+        for beta in [
+            1.0,
+            1e-7,
+            1e-20,
+            1e-200,
+            5e-324,
+            1e200,
+            f64::MAX,
+            -1.0,
+            -1e-9,
+        ] {
+            let k = katz_centrality(&s, 2.0, beta, false, 100, 1e-6, true).unwrap();
+            let want = [beta.signum() / root, beta.signum() * 3.0 / root];
+            for (x, want) in k.values().zip(want) {
+                assert!((x - want).abs() <= 4.0 * f64::EPSILON, "beta {beta}: {k:?}");
+            }
+        }
+        for normalized in [false, true] {
+            let zero = katz_centrality(&s, 2.0, 0.0, false, 100, 1e-6, normalized).unwrap();
+            assert!(zero.values().all(|&x| x == 0.0));
+        }
+        let raw = katz_centrality(&s, 2.0, 1e-3, false, 100, 1e-6, false).unwrap();
+        assert_eq!(raw.into_values().collect::<Vec<_>>(), [1e-3, 3e-3]);
         // Unchanged where the plain sum of squares neither overflows nor underflows.
         let plain = |x: &[f64]| x.iter().map(|v| v * v).sum::<f64>().sqrt();
         for x in [[3.0, 4.0], [0.1, 0.7], [3e100, -4e100], [1e-100, 2e-100]] {
