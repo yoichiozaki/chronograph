@@ -74,8 +74,7 @@ pub(crate) fn replay(
                     // What it applies depends on what the new base has of the merged version.
                     merge_with(&tip, Some(&first), &theirs, |w| commit_like(w, meta))
                 } else {
-                    let theirs = theirs.inner.meta.clone();
-                    replay_commit(snapshot, meta, &tip, Some(theirs))
+                    replay_commit(snapshot, meta, &tip, Some(&theirs))
                 }
             }
             _ => replay_commit(snapshot, meta, &tip, None),
@@ -105,22 +104,24 @@ pub(crate) fn merge_again(
 
 /// Makes the changes of commit `meta` of `snapshot`'s lineage again on top of `onto`, with its
 /// message and timestamp and with `merged`, a version that shares an ancestor with `onto`, as the
-/// one it merged.
+/// one it merged. If a merge of the two gives the same, it is that merge.
 pub(crate) fn replay_commit(
     snapshot: &Snapshot,
     meta: &VersionMeta,
     onto: &Snapshot,
-    merged: Option<Arc<VersionMeta>>,
+    merged: Option<&Snapshot>,
 ) -> Result<Snapshot> {
     // The changes name their nodes, so they apply in any lineage.
     let changes = commit_diff(snapshot, meta);
     let mut w = onto.branch();
     w.apply_diff(&changes)?;
-    w.merging = merged.map(|version| Merging {
-        version,
+    w.merging = merged.map(|merged| Merging {
+        version: merged.inner.meta.clone(),
         explained: false,
     });
-    commit_like(&mut w, meta)
+    let made = commit_like(&mut w, meta)?;
+    let again = merged.and_then(|merged| merge_again(&made, made.meta(), onto, merged));
+    Ok(again.unwrap_or(made))
 }
 
 /// Commits `w` with the message and the timestamp of `meta`.

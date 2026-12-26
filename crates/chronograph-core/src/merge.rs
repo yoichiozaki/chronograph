@@ -6,10 +6,11 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::attrs::{Value, check_value};
-use crate::diff::{GraphDiff, commit_diff};
+use crate::diff::GraphDiff;
 use crate::error::{AttrTarget, Error, Result};
 use crate::graph::{Graph, Merging, Snapshot, edge_target, node_target};
 use crate::merge_base::incoming;
+use crate::rewrite::merge_again;
 use crate::version::{VersionId, VersionMeta, best_common};
 
 /// One reason a change set cannot be applied (see [`Graph::apply_diff`] and [`merge()`]).
@@ -595,29 +596,21 @@ pub(crate) fn merge_with(
     ours: &Snapshot,
     also: Option<&Arc<VersionMeta>>,
     theirs: &Snapshot,
-    commit: impl Fn(&mut Graph) -> Result<Snapshot>,
+    commit: impl FnOnce(&mut Graph) -> Result<Snapshot>,
 ) -> Result<Snapshot> {
-    let make = |also| {
-        let incoming = incoming(ours, also, theirs)?;
-        let plain = incoming.plain;
-        let merging = Merging {
-            version: theirs.inner.meta.clone(),
-            explained: incoming.explained && plain,
-        };
-        let mut g = ours.branch();
-        g.apply_diff(&incoming.changes(theirs))?;
-        g.merging = Some(merging);
-        Ok((commit(&mut g)?, plain))
+    let incoming = incoming(ours, also, theirs)?;
+    let plain = incoming.plain;
+    let merging = Merging {
+        version: theirs.inner.meta.clone(),
+        explained: incoming.explained && plain,
     };
-    let (merged, plain) = make(also)?;
+    let mut g = ours.branch();
+    g.apply_diff(&incoming.changes(theirs))?;
+    g.merging = Some(merging);
+    let merged = commit(&mut g)?;
     // The commit does not tell what `also` was. So it is the merge without it, if that is the same.
-    if !plain
-        && let Ok((again, _)) = make(None)
-        && commit_diff(&again, again.meta()) == commit_diff(&merged, merged.meta())
-    {
-        return Ok(again);
-    }
-    Ok(merged)
+    let again = (!plain).then(|| merge_again(&merged, merged.meta(), ours, theirs));
+    Ok(again.flatten().unwrap_or(merged))
 }
 
 /// The versions that a [`merge()`] of `a` and `b` starts from: those that both contain and that no

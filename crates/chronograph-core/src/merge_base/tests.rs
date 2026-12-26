@@ -775,3 +775,46 @@ fn the_search_for_a_base_ends_after_some_rounds() {
         assert!(base != ours && base != theirs && ours != theirs);
     }
 }
+
+/// A repository can hold a merge that something else has made. Its content stays, whatever a merge of
+/// the two versions would give.
+#[test]
+fn a_merge_made_in_another_way_keeps_its_content() {
+    let set = |on: &Snapshot, node: &str| {
+        let mut w = on.branch();
+        w.set_node_attr(node, "k", 1).unwrap();
+        w.commit(node)
+    };
+    let has = |s: &Snapshot| ["a", "b", "c"].map(|node| !s.node_attrs(node).unwrap().is_empty());
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b", "c"]).unwrap();
+    let root = g.commit("root");
+    let theirs = set(&root, "a");
+    let mut w = set(&root, "b").branch();
+    w.merging = Some(Merging {
+        version: theirs.inner.meta.clone(),
+        explained: false,
+    });
+    let merged = w.commit("nothing of theirs");
+    assert_eq!(has(&merged), [false, true, false]);
+
+    let moved = rebase(&merged, &set(&root, "c")).unwrap();
+    assert_eq!(
+        (has(&moved), moved.meta().explained),
+        ([false, true, true], false)
+    );
+    // Where the new base has undone the change itself, a merge would give this, too.
+    let undone = merge(&set(&root, "c"), &theirs, "merge").unwrap();
+    let undone = revert(&undone, theirs.version_id(), "undo").unwrap();
+    let moved = rebase(&merged, &undone).unwrap();
+    assert_eq!(
+        (has(&moved), moved.meta().explained),
+        ([false, true, true], true)
+    );
+
+    // Its change of `a` is no commit's, but it counts as one.
+    let later = merge(&merged, &set(&theirs, "c"), "merge theirs again").unwrap();
+    assert_eq!(has(&later), [false, true, true]);
+    let crossed = merge(&set(&theirs, "c"), &merged, "merge that merge").unwrap();
+    assert_eq!(has(&crossed), [false, true, true]);
+}

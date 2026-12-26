@@ -68,7 +68,7 @@ use crate::diff::{GraphDiff, commit_diff};
 use crate::error::{Error, Result};
 use crate::graph::{Merging, Snapshot};
 use crate::merge::merge_with;
-use crate::rewrite::{merge_again, replay, replay_commit};
+use crate::rewrite::{replay, replay_commit};
 use crate::sha256::{Sha256, hex};
 use crate::version::{
     VersionMeta, contained, contained_until, have_one_root, lowest_common_ancestor,
@@ -2183,16 +2183,9 @@ fn shortened(tip: &Snapshot, cut: &Arc<VersionMeta>) -> Result<Snapshot> {
     for version in later {
         let [parent, merged] = links(version).map(|link| link.map(|seq| bases.take(seq)));
         let on = parent.expect("a version that descends from `cut` has a parent that does");
-        // The content stays, although a merge can have another base in the new history: then it is
-        // a commit with these changes that records the merge (see `VersionMeta::explained`).
-        let again = merged.as_ref();
-        last = match again.and_then(|merged| merge_again(tip, version, &on, merged)) {
-            Some(again) => again,
-            None => {
-                let merged = merged.map(|v| v.inner.meta.clone());
-                replay_commit(tip, version, &on, merged)?
-            }
-        };
+        // The content stays, although a merge can have another base in the new history. Then it is a
+        // commit with these changes that records the merge (see `VersionMeta::explained`).
+        last = replay_commit(tip, version, &on, merged.as_ref())?;
         bases.add(version.seq, &last);
     }
     Ok(last)
