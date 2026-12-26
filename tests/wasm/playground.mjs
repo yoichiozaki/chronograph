@@ -1,13 +1,15 @@
-// Checks of the Playground's pure logic (site/playground/values.js) under Node.js, against the
-// real WebAssembly module where the engine is involved. Run by tests/wasm/smoke.mjs (and so by
-// CI), or alone: node tests/wasm/playground.mjs [path/to/chronograph_wasm.wasm]
+// Checks of the Playground's pure logic (values.js, algorithms.js, drawing.js and staging.js in
+// site/playground) under Node.js, against the real WebAssembly module where the engine is involved.
+// Run by tests/wasm/smoke.mjs (and so by CI), or alone:
+//   node tests/wasm/playground.mjs [path/to/chronograph_wasm.wasm]
 
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { pathEdges, template, visualize } from "../../site/playground/algorithms.js";
 import { decode, encode, float, Float64, load } from "../../site/playground/chronograph.js";
 import { ARROW, edgeShape, freeAngle, loopShape } from "../../site/playground/drawing.js";
-import { compareValues, edgeKey, fieldText, formatCell, formatId, formatNumber, formatPretty, formatValue, parseInteger, parseJson, parseWeight, readText, toNumber, truncate } from "../../site/playground/values.js";
+import { changeOf, describeEdit, freeKey, replay } from "../../site/playground/staging.js";
+import { compareValues, edgeKey, fieldText, formatCell, formatId, formatNumber, formatPretty, formatValue, parseInteger, parseJson, parseWeight, readText, sameValue, toNumber, truncate } from "../../site/playground/values.js";
 
 const path = process.argv[2] ?? "target/wasm32-unknown-unknown/wasm/chronograph_wasm.wasm";
 const cg = await load(await readFile(path));
@@ -16,6 +18,11 @@ const check = (label, fn) => {
   fn();
   checks += 1;
   console.log(`ok - playground: ${label}`);
+};
+/** A sequence of whole numbers below `n` that is the same in every run. */
+const random = (state) => (n) => {
+  state = (state * 1103515245 + 12345) % 2 ** 31;
+  return Math.floor((state / 2 ** 31) * n);
 };
 
 check("integers typed into forms are not rounded", () => {
@@ -93,11 +100,7 @@ check("staged values display exactly", () => {
 check("what is shown can be entered: every value reads back as itself", () => {
   const nan = Float64.fromBits("0xfff8000000000001");
   assert.deepEqual(parseJson("[NaN, Infinity, -Infinity, -0.0, NaN(0xfff8000000000001), NaN(0xFFF8000000000001), NaN(0x7ff8000000000000)]"), [NaN, Infinity, -Infinity, -0, nan, nan, NaN]);
-  let state = 7;
-  const next = (n) => {
-    state = (state * 1103515245 + 12345) % 2 ** 31;
-    return Math.floor((state / 2 ** 31) * n);
-  };
+  const next = random(7);
   const bits = () => Array.from({ length: 16 }, () => next(16).toString(16)).join("");
   const special = ["0x7ff8000000000000", "0xfff8000000000000", "0x7ff0000000000001", "0x7ff0000000000000", "0xfff0000000000000", "0x8000000000000000", "0x0000000000000000", "0x0000000000000001", "0x7fefffffffffffff", "0x4340000000000001"];
   const texts = ["", " ", '"', "\\", "\n", "\u200b", "e\u0301", "NaN", "Infinity", "$int", "$float", "$map", "__proto__", "constructor", "1.0", "\u{1f600}", "a  b"];
@@ -119,7 +122,11 @@ check("what is shown can be entered: every value reads back as itself", () => {
   for (let i = 0; i < 4000; i++) {
     const value = any(0);
     for (const text of [formatValue(value), formatPretty(value, 20)]) assert.equal(wire(parseJson(text)), wire(value), text);
+    const other = any(0);
+    assert.equal(sameValue(value, parseJson(formatValue(value))), true);
+    assert.equal(sameValue(value, other), wire(value) === wire(other), `${formatValue(value)} and ${formatValue(other)}`);
   }
+  assert.ok(sameValue({ a: 1, b: { c: 2, d: [] } }, { b: { d: [], c: 2 }, a: 1 }) && !sameValue({ a: 1 }, { a: float(1) }) && !sameValue([1, 2], [2, 1]) && !sameValue({}, []) && !sameValue({ a: null }, { b: null }));
   // Into the engine and back: the same bits.
   const attrs = parseJson('{"a": NaN(0xfff8000000000001), "b": [-Infinity, {"c": NaN, "d": -0.0}], "e": Infinity, "f": 1.0, "g": 1}');
   const s = cg.create({ edits: [{ op: "add_node", id: "x", attrs }] });
@@ -395,5 +402,157 @@ check("flows mark the edges they use, their direction and the amounts of every c
   const none = drawn(line, "multicommodity_flow", { commodities: [["a", "d", 10]], objective: "min_cost" });
   assert.deepEqual([none.edges.size, none.arrows.size, none.label, none.parts], [0, 0, "multicommodity_flow: infeasible", ["a → d: 0 of 10"]]);
   cg.release([line.snapshot, ring.snapshot]);
+});
+/** What the engine makes of the staged edits when each is a commit of its own on `version`: the last
+ * version, and which edits it refuses. Edits of the page for a part of a parallel edge are put
+ * together from what the engine holds at that point. */
+const oneByOne = (version, staged) => {
+  let at = version;
+  const made = [];
+  const refused = [];
+  staged.forEach((e, i) => {
+    let edit = e;
+    if (/^(change|set|remove)_parallel_edge(_attr)?$/.test(e.op) && e.op !== "remove_parallel_edge") {
+      const now = cg.call("content", { snapshot: at.snapshot, typed: true }).parallel?.find((x) => x.key === e.key && edgeKey(x.u, x.v, at.directed) === edgeKey(e.u, e.v, at.directed));
+      const attrs = new Map(Object.entries(now?.attrs ?? {}));
+      if (e.op === "remove_parallel_edge_attr" && !attrs.has(e.attr)) return refused.push(i);
+      for (const [name, value] of Object.entries(e.set ?? {})) attrs.set(name, value);
+      for (const name of e.unset ?? []) attrs.delete(name);
+      if (e.op === "set_parallel_edge_attr") attrs.set(e.attr, e.value);
+      if (e.op === "remove_parallel_edge_attr") attrs.delete(e.attr);
+      edit = { op: "set_parallel_edge", u: e.u, v: e.v, key: e.key, weight: e.weight, attrs };
+    }
+    try {
+      at = cg.commit(at.snapshot, [edit]);
+      made.push(at.snapshot);
+    } catch (x) {
+      assert.ok(x.kind && x.name !== "RequestError", `${describeEdit(e)}: ${x}`);
+      refused.push(i);
+    }
+  });
+  return { at, made, refused };
+};
+check("staged edits have the result of applying them one by one, whichever are taken out again", () => {
+  const next = random(11);
+  const pick = (list) => list[next(list.length)];
+  const [ids, keys, names] = [["a", "b", "c", "n"], ["rail", "", "0", "1", "2", "3"], ["fare", "x y", "__proto__"]];
+  const values = [1, float(1), 2n ** 60n, NaN, Float64.fromBits("0xfff8000000000001"), -Infinity, "1", [null, { a: -0 }], {}, true];
+  const weights = [0, 1, 4, 2n ** 53n + 1n, 2n ** 64n - 1n];
+  const attrs = () => Object.fromEntries(names.filter(() => next(3) === 0).map((name) => [name, pick(values)]));
+  const seen = { applied: 0, dependent: 0, refused: 0 };
+  for (let run = 0; run < 160; run++) {
+    const [directed, multigraph] = [run % 2 === 0, run % 8 < 6];
+    const version = cg.create({ directed, multigraph, edits: ["a", "b", "c"].map((id) => ({ op: "add_node", id })) });
+    const first = (multigraph ? [["a", "b", "rail"], ["a", "b", "0"], ["b", "a", "1"], ["c", "c", "rail"]] : [["a", "b"], ["c", "c"]])
+      .map(([u, v, key]) => (multigraph ? { op: "add_parallel_edge", u, v, key: directed || u < v ? key : `${key}*`, weight: 10, attrs: attrs() } : { op: "add_edge", u, v, weight: 10, attrs: attrs() }));
+    const head = cg.commit(version.snapshot, first);
+    const content = cg.call("content", { snapshot: head.snapshot, typed: true });
+    const handles = [version.snapshot, head.snapshot];
+    let staged = [];
+    for (let step = 0; step < 18; step++) {
+      const now = replay(head, content, staged);
+      const [id, u, v, name, value] = [pick(ids), pick(ids.slice(0, 3)), pick(ids.slice(0, 3)), pick(names), pick(values)];
+      const present = now.edges(u, v);
+      const key = present.size && next(4) ? pick([...present.keys()]) : pick(keys);
+      const edge = present.get(key);
+      const edit = [
+        () => ({ op: "add_node", id, attrs: attrs() }),
+        () => ({ op: "remove_node", id }),
+        () => (next(2) ? { op: "set_node_attr", id, key: name, value } : { op: "remove_node_attr", id, key: name }),
+        ...(multigraph ? [
+          () => ({ op: "add_parallel_edge", u, v, key: next(2) ? freeKey(present) : key, weight: pick(weights), attrs: attrs() }),
+          () => ({ op: "remove_parallel_edge", u, v, key }),
+          () => ({ op: "set_parallel_edge_attr", u, v, key, attr: name, value }),
+          () => ({ op: "remove_parallel_edge_attr", u, v, key, attr: name }),
+          // The edge form: only what differs from the edge is staged.
+          () => edge && changeOf({ u, v, key }, edge, { weight: next(3) ? pick(weights) : edge.weight, attrs: next(3) ? { ...edge.attrs, ...attrs() } : attrs() }),
+        ] : [
+          () => ({ op: "add_edge", u, v, weight: pick(weights), attrs: attrs() }),
+          () => ({ op: "remove_edge", u, v }),
+          () => ({ op: "set_weight", u, v, weight: pick(weights) }),
+          () => (next(2) ? { op: "set_edge_attr", u, v, key: name, value } : { op: "remove_edge_attr", u, v, key: name }),
+        ]),
+      ][next(multigraph ? 8 : 7)]();
+      if (next(4) === 0 && staged.length) staged = staged.filter((_, i, { length }) => i !== step % length);
+      else if (edit) staged = [...staged, edit];
+
+      const { steps, edges, nodes } = replay(head, content, staged);
+      const { at, made, refused } = oneByOne(head, staged);
+      const label = `${directed ? "directed" : "undirected"} ${JSON.stringify(staged.map(describeEdit))}`;
+      const problems = steps.flatMap((s, i) => (s.problem ? [i] : []));
+      // The first edit whose fault only the engine sees; what follows may depend on it.
+      const unseen = refused.find((i) => !steps[i].problem) ?? staged.length;
+      assert.deepEqual(problems.filter((i) => i < unseen), refused.filter((i) => i < unseen), label);
+      assert.ok(unseen === staged.length || !/^(change|set|remove)_parallel_edge/.test(staged[unseen].op), label);
+      if (refused.length === 0) {
+        const all = cg.commit(head.snapshot, steps.map((s) => s.edit));
+        assert.equal(all.digest, at.digest, label);
+        handles.push(all.snapshot);
+        seen.applied += 1;
+      } else if (problems.length === 0) {
+        assert.throws(() => cg.commit(head.snapshot, steps.map((s) => s.edit)), (e) => e.details.index === unseen, label);
+        seen.refused += 1;
+      }
+      if (unseen === staged.length) {
+        const after = cg.call("content", { snapshot: at.snapshot, typed: true });
+        const text = (list) => list.map((e) => formatValue([e.key ?? null, e.weight, Object.entries(e.attrs).sort(([p], [q]) => (p < q ? -1 : 1))])).sort();
+        for (const [p, q] of ["a", "b", "c"].flatMap((x) => ["a", "b", "c"].map((y) => [x, y]))) {
+          const there = (multigraph ? after.parallel : after.edges).filter((e) => edgeKey(e.u, e.v, directed) === edgeKey(p, q, directed));
+          assert.deepEqual(text([...edges(p, q)].map(([k, e]) => ({ key: k, ...e }))), text(there), `${p}-${q} of ${label}`);
+        }
+        for (const [added, held] of nodes) assert.ok(sameValue(held, after.nodes.find((n) => n.id === added)?.attrs), `${added} of ${label}`);
+        for (const n of after.nodes) assert.ok(nodes.has(n.id) || content.nodes.some((m) => m.id === n.id), label);
+        // The engine chooses the same key for an edge that has none.
+        if (multigraph && [u, v].every((x) => after.nodes.some((n) => n.id === x))) {
+          const more = cg.commit(at.snapshot, [{ op: "add_parallel_edge", u, v, weight: 1 }]);
+          const between = cg.content(more.snapshot).parallel.filter((e) => edgeKey(e.u, e.v, directed) === edgeKey(u, v, directed)).map((e) => e.key);
+          assert.deepEqual(between.filter((k) => !edges(u, v).has(k)), [freeKey(edges(u, v))], label);
+          made.push(more.snapshot);
+        }
+        if (problems.length) seen.dependent += 1;
+      }
+      handles.push(...made);
+    }
+    cg.release(handles);
+  }
+  // Every kind of outcome came up often enough to mean something.
+  assert.ok(Object.values(seen).every((n) => n > 200), JSON.stringify(seen));
+});
+check("an edit holds what the user changed, and says so in a line", () => {
+  const version = cg.create({ multigraph: true, edits: [{ op: "add_node", id: "a" }, { op: "add_node", id: "b c" }, { op: "add_parallel_edge", u: "a", v: "b c", key: "rail", weight: 10, attrs: { fare: 11, ratio: float(1) } }] });
+  const content = cg.call("content", { snapshot: version.snapshot, typed: true });
+  const names = { u: "a", v: "b c", key: "rail" };
+  const edge = replay(version, content, []).edges("a", "b c").get("rail");
+  const change = (weight, attrs) => changeOf(names, edge, { weight, attrs });
+  assert.equal(change(10, { ratio: float(1), fare: 11 }), null);
+  const lighter = change(23, edge.attrs);
+  assert.deepEqual(lighter, { op: "change_parallel_edge", ...names, weight: 23, set: {}, unset: [] });
+  const dearer = { op: "set_parallel_edge_attr", ...names, attr: "fare", value: 41 };
+  assert.deepEqual([lighter, dearer, change(10, { fare: 11, ratio: 1 }), change(1, { fare: 12 }), change(10, {}), { ...dearer, op: "remove_parallel_edge_attr" }].map(describeEdit), [
+    '~ weight a \u2192 "b c" [rail] = 23',
+    '~ edge (a \u2192 "b c" [rail]).fare = 41',
+    '~ edge a \u2192 "b c" [rail]: .ratio = 1',
+    '~ weight a \u2192 "b c" [rail] = 1, .fare = 12, \u2212 .ratio',
+    '~ edge a \u2192 "b c" [rail]: \u2212 .fare, \u2212 .ratio',
+    '\u2212 edge (a \u2192 "b c" [rail]).fare',
+  ]);
+  // Two independent edits, one of them taken out: the other one alone is left, in both orders.
+  for (const [staged, weight, fare] of [[[lighter, dearer], 23, 41], [[dearer, lighter], 23, 41], [[dearer], 10, 41], [[lighter], 23, 11]]) {
+    const { steps } = replay(version, content, staged);
+    const made = cg.commit(version.snapshot, steps.map((s) => s.edit));
+    const [{ weight: w, attrs }] = cg.call("content", { snapshot: made.snapshot, typed: true }).parallel;
+    assert.deepEqual([w, attrs], [weight, { fare, ratio: float(1) }]);
+    cg.release([made.snapshot]);
+  }
+  // What an edit depends on may be gone, or never fit: the others go on without it.
+  const added = { op: "add_parallel_edge", u: "a", v: "b c", key: "1", weight: 5, attrs: { x: 1 } };
+  const onAdded = [{ ...dearer, key: "1" }, { ...dearer, op: "remove_parallel_edge_attr", key: "1", attr: "x" }, { op: "remove_parallel_edge", ...names, key: "1" }];
+  const problems = (staged) => replay(version, content, staged).steps.map((s) => s.problem ?? null);
+  assert.deepEqual(problems([added, ...onAdded]), [null, null, null, null]);
+  assert.deepEqual(problems([lighter, ...onAdded]), [null, ...onAdded.map(() => 'no edge with the key 1 connects a and b c')]);
+  assert.deepEqual(problems([added, added, { ...onAdded[1], attr: "" }, { op: "set_weight", u: "a", v: "b c", weight: 1 }]), [null, "an edge with the key 1 connects a and b c already", 'the edge has no attribute ""', "this graph is a multigraph: its edges are changed by their keys"]);
+  const simple = cg.create({ edits: [{ op: "add_node", id: "a" }, { op: "add_node", id: "b c" }, { op: "add_edge", u: "a", v: "b c", weight: 1 }] });
+  assert.deepEqual(replay(simple, cg.call("content", { snapshot: simple.snapshot, typed: true }), [added, lighter]).steps.map((s) => s.problem), Array(2).fill("this graph is no multigraph: its edges have no keys"));
+  cg.release([version.snapshot, simple.snapshot]);
 });
 console.log(`${checks} playground checks passed`);

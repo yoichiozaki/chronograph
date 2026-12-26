@@ -140,7 +140,8 @@
             <div class="row"><button name="commit" class="primary">Commit</button><button name="discard" type="button">Discard</button></div>
           </form>
           <p class="muted small">A commit applies every staged edit atomically on the head of the checked-out
-            branch: if any edit fails, nothing changes and the failing edit is marked.</p>
+            branch: if any edit fails, nothing changes and the failing edit is marked. Each edit holds only what
+            you changed, so the others stay as they are when you unstage one or the head moves.</p>
         </div>
       </section>
 

@@ -78,6 +78,20 @@ export function formatValue(value) {
   }
 }
 
+/** Whether a value is a map, as attributes are. */
+export const isMap = (v) => v !== null && typeof v === "object" && !Array.isArray(v) && !(v instanceof Float64);
+
+/** Whether two values are one to the engine: `1` and `1.0` are not, nor are two NaNs with different
+ * bits, but the order of the keys of a map makes no difference. */
+export function sameValue(a, b) {
+  if (Array.isArray(a) && Array.isArray(b)) return a.length === b.length && a.every((x, i) => sameValue(x, b[i]));
+  if (isMap(a) && isMap(b)) {
+    const keys = Object.keys(a);
+    return keys.length === Object.keys(b).length && keys.every((k) => Object.hasOwn(b, k) && sameValue(a[k], b[k]));
+  }
+  return formatValue(a) === formatValue(b);
+}
+
 /** Like formatValue, on several lines where one would be longer than `width`. */
 export function formatPretty(value, width = 80) {
   const lines = (v, indent, key) => {

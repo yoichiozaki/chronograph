@@ -108,6 +108,7 @@ label { display: block; font-size: .82rem; color: var(--muted); margin: .35rem 0
 .pg-pending ol { margin: .2rem 0 .5rem; padding-left: 1.3rem; font-family: var(--mono); font-size: .78rem; max-height: 9rem; overflow: auto; }
 .pg-pending li { margin: .1rem 0; }
 .pg-pending li.failed { color: var(--bad); font-weight: 700; }
+.pg-pending .why { font-weight: 400; }
 .pg-pending li button { border: none; background: none; color: var(--muted); padding: 0 .3rem; }
 .pg-error { margin: .5rem 0; padding: .45rem .6rem; border-radius: 7px; background: color-mix(in srgb, var(--bad) 10%, transparent); color: var(--bad); font-size: .82rem; white-space: pre-wrap; word-break: break-word; }
 .pg-result { margin-top: .5rem; font-size: .82rem; max-height: 46vh; overflow: auto; }

@@ -470,7 +470,7 @@ await browserChecks(page, async (t) => {
   const staged = await services();
   await evaluate("act.commit()");
   const moved = await services();
-  check("a new weight for the cheapest one moves the smallest weight of the pair", dearer === '~ edge a → b [air] = 40 {"fare": 20, "ratio": 1.0}' && staged.listed[0] === 'air 40 {"fare": 20, "ratio": 1.0}' && staged.drawn === "1 (least of 2)" && moved.drawn === "10 (least of 2)", JSON.stringify([dearer, staged, moved]));
+  check("a new weight for the cheapest one moves the smallest weight of the pair", dearer === "~ weight a → b [air] = 40" && staged.listed[0] === 'air 40 {"fare": 20, "ratio": 1.0}' && staged.drawn === "1 (least of 2)" && moved.drawn === "10 (least of 2)", JSON.stringify([dearer, staged, moved]));
   const unknown = await evaluate(`(() => { act.submit("#form-edge", "set", { key: "ship", weight: "1" }); const one = $("#status").textContent; act.submit("#form-edge", "remove", { key: "" }); return [one, $("#status").textContent, $("#pending").children.length]; })()`);
   check("an unknown or missing key is refused before it is staged", same(unknown, ["no edge with the key ship connects a and b", "enter the key of the edge: air, rail", 0]), JSON.stringify(unknown));
   await evaluate(`act.submit("#form-edge", "add", { key: "", weight: "7", attrs: "" }); act.submit("#form-edge", "add", { key: '""', weight: "8", attrs: '{"fare": 1}' })`);
