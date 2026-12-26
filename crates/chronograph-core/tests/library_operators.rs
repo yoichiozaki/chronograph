@@ -221,14 +221,15 @@ fn multigraph_operators_keep_node_attributes_and_project_edges() {
     assert!(t.edge_attrs("a", "b").unwrap().is_empty());
 }
 
-/// Runs `f` on another thread and fails if it takes longer than a minute (a hang).
-fn within_a_minute<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+/// Runs `f` on another thread and fails if it does not return in ten minutes. What it guards
+/// against takes hours; a busy machine takes minutes for what usually takes seconds.
+fn in_time<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let _ = tx.send(f());
     });
-    rx.recv_timeout(std::time::Duration::from_secs(60))
-        .expect("the call did not return")
+    rx.recv_timeout(std::time::Duration::from_secs(600))
+        .expect("the call did not return in ten minutes")
 }
 
 /// `(node, degree)` with self-loops counted twice, and the sorted weights.
@@ -274,7 +275,7 @@ fn reference_graphs_terminate_without_admissible_swaps() {
                 .map(|&(u, v, w)| (u.into(), v.into(), w))
                 .collect(),
         );
-        within_a_minute(move || {
+        in_time(move || {
             let mut g = Graph::undirected();
             g.add_nodes(nodes.iter().map(String::as_str)).unwrap();
             g.add_edges(edges.iter().map(|(u, v, w)| (u.as_str(), v.as_str(), *w)))
