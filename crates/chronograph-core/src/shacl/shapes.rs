@@ -207,6 +207,8 @@ pub(crate) struct Shape {
     pub(crate) start: u32,
     /// The state at the value nodes (`entry` for node shapes).
     pub(crate) value: u32,
+    /// The cycle of shapes that refer to each other and to themselves, if it is on one.
+    pub(crate) cycle: Option<u32>,
 }
 
 /// What evaluating a shape reads at a node in a state of the access automaton, besides the
@@ -335,24 +337,48 @@ struct Kinds {
 /// Deepest nesting of shapes that refer to each other.
 const MAX_LEVELS: usize = 256;
 
+/// A shape that another one refers to.
+struct Reference {
+    shape: Arc<str>,
+    parameter: &'static str,
+    /// Whether a node can fail the other shape because it conforms to this one.
+    negative: bool,
+}
+
 /// The shapes that validating `node` leads to: those its parameters refer to and, for
 /// `sh:qualifiedValueShapesDisjoint`, their siblings. A deactivated shape leads to none, because
 /// every node conforms to it. (Values that are no shapes are left to [`Compiler::refer`].)
-fn references(g: &Triples, node: &Arc<str>) -> Result<Vec<Arc<str>>> {
+fn references(g: &Triples, node: &Arc<str>) -> Result<Vec<Reference>> {
     if g.objects(node, DEACTIVATED).iter().any(|v| &**v == TRUE) {
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
-    for p in [NOT, NODE, PROPERTY, QUALIFIED_VALUE_SHAPE] {
-        out.extend(g.objects(node, p));
+    let mut add = |shapes: Vec<Arc<str>>, parameter: &'static str, negative: bool| {
+        let shapes = shapes.into_iter().filter(|s| is_resource(s));
+        out.extend(shapes.map(|shape| Reference {
+            shape,
+            parameter,
+            negative,
+        }));
+    };
+    for p in [NODE, PROPERTY, NOT] {
+        add(g.objects(node, p), p, p == NOT);
     }
     for p in [AND, OR, XONE] {
         for list in g.objects(node, p) {
-            out.extend(read_list(g, &list).map_err(|e| invalid(node, e))?);
+            let members = read_list(g, &list).map_err(|e| invalid(node, e))?;
+            add(members, p, p == XONE);
         }
     }
-    out.extend(siblings(g, node));
-    out.retain(|s| is_resource(s));
+    let counted = !g.objects(node, QUALIFIED_MAX_COUNT).is_empty();
+    let parameter = if counted {
+        QUALIFIED_MAX_COUNT
+    } else {
+        QUALIFIED_VALUE_SHAPE
+    };
+    add(g.objects(node, QUALIFIED_VALUE_SHAPE), parameter, counted);
+    let siblings = siblings(g, node).into_iter().collect();
+    add(siblings, QUALIFIED_VALUE_SHAPES_DISJOINT, true);
     Ok(out)
 }
 
@@ -375,68 +401,152 @@ fn siblings(g: &Triples, node: &Arc<str>) -> BTreeSet<Arc<str>> {
     out
 }
 
-/// The shapes that validating `roots` leads to, each after the shapes it refers to. Fails if a
-/// shape refers to itself or nests too deep.
-fn in_order(g: &Triples, roots: &BTreeSet<Arc<str>>) -> Result<Vec<Arc<str>>> {
+/// A shape and, if it refers to itself, the number of its cycle: the shapes that refer to each other
+/// share one.
+struct Ordered {
+    node: Arc<str>,
+    cycle: Option<u32>,
+}
+
+/// The shapes that validating `roots` leads to, each after the shapes it refers to, except those of
+/// its own cycle. Fails if a cycle has a negative reference or if shapes nest too deep.
+fn in_order(g: &Triples, roots: &BTreeSet<Arc<str>>) -> Result<Vec<Ordered>> {
+    // The strongly connected components, by Tarjan's algorithm.
     struct Visit {
         node: Arc<str>,
-        references: std::vec::IntoIter<Arc<str>>,
-        /// Levels of the shapes it refers to, as far as they are known.
+        references: std::vec::IntoIter<Reference>,
+        index: usize,
+        /// The first shape on the way here that it leads back to.
+        low: usize,
+        /// Levels of the cycles that it refers to, as far as they are known.
         below: usize,
     }
-    let visit = |node: &Arc<str>| -> Result<Visit> {
+    let mut out: Vec<Ordered> = Vec::new();
+    let mut cycles = 0;
+    let mut levels: HashMap<Arc<str>, usize> = HashMap::new();
+    let mut indexes: HashMap<Arc<str>, usize> = HashMap::new();
+    // The shapes that are not in a finished component yet, in the order of their visits.
+    let mut open: Vec<Arc<str>> = Vec::new();
+    let visit = |node: &Arc<str>, open: &mut Vec<Arc<str>>| -> Result<Visit> {
+        let index = open.len();
+        open.push(node.clone());
         Ok(Visit {
             node: node.clone(),
             references: references(g, node)?.into_iter(),
+            index,
+            low: index,
             below: 0,
         })
     };
-    let mut out = Vec::new();
-    let mut levels: HashMap<Arc<str>, usize> = HashMap::new();
-    let mut open: HashSet<Arc<str>> = HashSet::new();
     for root in roots {
         if levels.contains_key(root) {
             continue;
         }
-        open.insert(root.clone());
-        let mut stack = vec![visit(root)?];
+        indexes.insert(root.clone(), open.len());
+        let mut stack = vec![visit(root, &mut open)?];
         while let Some(top) = stack.last_mut() {
             if let Some(next) = top.references.next() {
-                if let Some(&l) = levels.get(&next) {
-                    top.below = top.below.max(l);
-                } else if open.insert(next.clone()) {
-                    stack.push(visit(&next)?);
+                if let Some(&level) = levels.get(&next.shape) {
+                    top.below = top.below.max(level);
+                } else if let Some(&index) = indexes.get(&next.shape) {
+                    top.low = top.low.min(index);
                 } else {
-                    let cycle: Vec<&str> = stack
-                        .iter()
-                        .map(|v| &*v.node)
-                        .skip_while(|n| **n != *next)
-                        .chain([&*next])
-                        .collect();
-                    return Err(Error::InvalidArgument(format!(
-                        "the shapes graph is recursive ({}); SHACL leaves the validation of \
-                         recursive shapes undefined, and Chronograph does not support it",
-                        cycle.join(" -> ")
-                    )));
+                    indexes.insert(next.shape.clone(), open.len());
+                    stack.push(visit(&next.shape, &mut open)?);
                 }
                 continue;
             }
             let done = stack.pop().expect("the shape just visited");
-            let level = done.below + 1;
-            if level > MAX_LEVELS {
-                return Err(invalid(
-                    &done.node,
-                    format!("shapes nest more than {MAX_LEVELS} levels deep"),
-                ));
+            let mut below = done.below;
+            if done.low == done.index {
+                let members = open.split_off(done.index);
+                below += 1;
+                if below > MAX_LEVELS {
+                    return Err(invalid(
+                        &done.node,
+                        format!("shapes nest more than {MAX_LEVELS} levels deep"),
+                    ));
+                }
+                let recursive = check_cycle(g, &members)?;
+                let cycle = recursive.then_some(cycles);
+                cycles += u32::from(recursive);
+                for node in members {
+                    levels.insert(node.clone(), below);
+                    out.push(Ordered { node, cycle });
+                }
             }
             if let Some(parent) = stack.last_mut() {
-                parent.below = parent.below.max(level);
+                if done.low < done.index {
+                    parent.low = parent.low.min(done.low);
+                }
+                parent.below = parent.below.max(below);
             }
-            open.remove(&done.node);
-            levels.insert(done.node.clone(), level);
-            out.push(done.node);
         }
     }
+    Ok(out)
+}
+
+/// Whether the shapes `members`, which lead to each other, refer to themselves; an error if one of
+/// these references is negative.
+///
+/// SHACL leaves the validation of recursive shapes undefined. A cycle without a negative reference
+/// has a greatest solution: the largest set of nodes for each shape such that each of them meets the
+/// constraints, given that these nodes conform. So a node fails for a reason that can be shown, and
+/// not because its failure is assumed (ShEx defines the same). With a negative reference, that a
+/// node conforms can follow from its not conforming, and proposals differ in what that means.
+fn check_cycle(g: &Triples, members: &[Arc<str>]) -> Result<bool> {
+    let inside: HashSet<&Arc<str>> = members.iter().collect();
+    let mut recursive = false;
+    for from in members {
+        for r in references(g, from)? {
+            if !inside.contains(&r.shape) {
+                continue;
+            }
+            recursive = true;
+            if r.negative {
+                let mut cycle = vec![&**from];
+                let back = way(g, &inside, &r.shape, from)?;
+                cycle.extend(back.iter().map(|n| &**n));
+                return Err(Error::InvalidArgument(format!(
+                    "the shapes graph is recursive through <{}> ({}): whether a node conforms would \
+                     depend on nodes that do not. SHACL leaves the validation of recursive shapes \
+                     undefined, and Chronograph supports it without sh:not, sh:xone, \
+                     sh:qualifiedMaxCount and sh:qualifiedValueShapesDisjoint on the cycle",
+                    r.parameter,
+                    cycle.join(" -> ")
+                )));
+            }
+        }
+    }
+    Ok(recursive)
+}
+
+/// The shortest way of references from `from` to `to`, both included, among the shapes `inside`.
+fn way(
+    g: &Triples,
+    inside: &HashSet<&Arc<str>>,
+    from: &Arc<str>,
+    to: &Arc<str>,
+) -> Result<Vec<Arc<str>>> {
+    let mut before: HashMap<Arc<str>, Arc<str>> = HashMap::new();
+    let mut queue = VecDeque::from([from.clone()]);
+    let mut seen = HashSet::from([from.clone()]);
+    while let Some(node) = queue.pop_front() {
+        if node == *to {
+            break;
+        }
+        for r in references(g, &node)? {
+            if inside.contains(&r.shape) && seen.insert(r.shape.clone()) {
+                before.insert(r.shape.clone(), node.clone());
+                queue.push_back(r.shape);
+            }
+        }
+    }
+    let mut out = vec![to.clone()];
+    while let Some(node) = before.get(out.last().expect("the end")) {
+        out.push(node.clone());
+    }
+    out.reverse();
     Ok(out)
 }
 
@@ -449,6 +559,8 @@ struct Compiler<'g> {
     checking: bool,
     shapes: Vec<Shape>,
     ids: HashMap<Arc<str>, ShapeId>,
+    /// [`Shape::entry`] of every shape, also of those that are not compiled yet.
+    entries: Vec<u32>,
     access: Automaton,
     reads: Vec<Reads>,
     classes: BTreeSet<Arc<str>>,
@@ -461,7 +573,7 @@ impl<'g> Compiler<'g> {
         g: &'g Triples,
         kinds: &'g Kinds,
         components: &'g [Component],
-        nodes: &[Arc<str>],
+        nodes: &[Ordered],
         checking: bool,
     ) -> Result<Self> {
         let mut c = Compiler {
@@ -471,14 +583,19 @@ impl<'g> Compiler<'g> {
             checking,
             shapes: Vec::with_capacity(nodes.len()),
             ids: HashMap::with_capacity(nodes.len()),
+            entries: Vec::with_capacity(nodes.len()),
             access: Automaton::default(),
             reads: Vec::new(),
             classes: BTreeSet::new(),
             closed: false,
         };
-        for node in nodes {
-            let shape = c.compile(node)?;
-            c.ids.insert(node.clone(), c.shapes.len() as ShapeId);
+        for (id, shape) in nodes.iter().enumerate() {
+            c.ids.insert(shape.node.clone(), id as ShapeId);
+            let entry = c.state();
+            c.entries.push(entry);
+        }
+        for shape in nodes {
+            let shape = c.compile(shape)?;
             c.shapes.push(shape);
         }
         Ok(c)
@@ -542,7 +659,8 @@ impl<'g> Compiler<'g> {
         Ok(())
     }
 
-    fn compile(&mut self, node: &Arc<str>) -> Result<Shape> {
+    /// Compiles the next shape.
+    fn compile(&mut self, Ordered { node, cycle }: &Ordered) -> Result<Shape> {
         let g = self.g;
         self.check_kind(node)?;
         let deactivated = match self.one(node, DEACTIVATED)? {
@@ -575,7 +693,7 @@ impl<'g> Compiler<'g> {
             None => None,
         };
         let targets = targets(g, node)?;
-        let entry = self.state();
+        let entry = self.entries[self.shapes.len()];
         let (mut start, mut value) = (entry, entry);
         if let Some(p) = &path {
             if self.has_queries(node) {
@@ -596,6 +714,7 @@ impl<'g> Compiler<'g> {
             entry,
             start,
             value,
+            cycle: *cycle,
         };
         // Every node conforms to a deactivated shape, but its parameters are checked.
         if !deactivated || self.checking {
@@ -665,8 +784,7 @@ impl<'g> Compiler<'g> {
             return Ok(ShapeId::MAX);
         }
         let id = self.ids[value];
-        let entry = self.shapes[id as usize].entry;
-        self.access.edge(from, Step::Eps, entry);
+        self.access.edge(from, Step::Eps, self.entries[id as usize]);
         Ok(id)
     }
 

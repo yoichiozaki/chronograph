@@ -1063,10 +1063,13 @@ fn unused_definitions_are_checked_but_change_no_validation() {
         vec![(ex("x"), "NodeKindConstraintComponent".into(), Some(ex("x")))]
     );
     for (ttl, needle) in [
-        ("ex:A sh:node ex:A .", "recursive (http://example.org/A -> "),
+        (
+            "ex:A sh:not ex:A .",
+            "#not> (http://example.org/A -> http://example.org/A)",
+        ),
         (
             "ex:A sh:property [ sh:path ex:p ; sh:or ( ex:B ) ] . ex:B sh:not ex:A .",
-            " -> http://example.org/B -> http://example.org/A",
+            "#not> (http://example.org/B -> http://example.org/A -> _:",
         ),
         (
             "ex:A sh:deactivated true ; sh:minCount 1 .",
@@ -1119,13 +1122,27 @@ fn shapes_nest_as_deep_as_the_limit_whatever_their_order() {
 fn ill_formed_shapes_graphs_are_rejected() {
     for (ttl, needle) in [
         (
-            "ex:A a sh:NodeShape ; sh:targetNode ex:x ; sh:node ex:B . ex:B sh:node ex:A .",
-            "recursive",
+            "ex:A a sh:NodeShape ; sh:targetNode ex:x ; sh:not ex:A .",
+            "recursive through <http://www.w3.org/ns/shacl#not> \
+             (http://example.org/A -> http://example.org/A)",
         ),
         (
-            "ex:A a sh:NodeShape ; sh:targetNode ex:x ;
-               sh:property [ sh:path ex:p ; sh:node ex:A ] .",
-            "recursive",
+            "ex:A a sh:NodeShape ; sh:targetNode ex:x ; sh:node ex:B , ex:C . ex:C sh:node ex:B .
+             ex:B sh:or ( ex:D ex:C ) . ex:D sh:xone ( ex:E ex:A ) . ex:E sh:class ex:K .",
+            "recursive through <http://www.w3.org/ns/shacl#xone> (http://example.org/D -> \
+             http://example.org/A -> http://example.org/B -> http://example.org/D)",
+        ),
+        (
+            "ex:A a sh:NodeShape ; sh:property ex:P .
+             ex:P sh:path ex:p ; sh:qualifiedMaxCount 1 ; sh:qualifiedValueShape ex:A .",
+            "recursive through <http://www.w3.org/ns/shacl#qualifiedMaxCount>",
+        ),
+        (
+            "ex:A a sh:NodeShape ; sh:property ex:P , [ sh:path ex:q ; sh:qualifiedMinCount 1 ;
+               sh:qualifiedValueShape ex:A ] .
+             ex:P sh:path ex:p ; sh:qualifiedMinCount 1 ; sh:qualifiedValueShapesDisjoint true ;
+               sh:qualifiedValueShape [ sh:class ex:C ] .",
+            "recursive through <http://www.w3.org/ns/shacl#qualifiedValueShapesDisjoint>",
         ),
         (
             "ex:A sh:targetNode ex:x ; sh:path ex:p ; sh:minCount \"x\" .",
@@ -1596,4 +1613,373 @@ fn queries_read_the_data_graph_and_nothing_else() {
     assert_eq!(subjects(&[None, Some(&g)]), ["a", "c"]);
     assert_eq!(subjects(&[Some(&g), Some(&h)]), ["a", "c", "e"]);
     assert_eq!(subjects(&[None, Some(&g), Some(&h)]), ["a", "c", "e"]);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Recursive shapes.
+
+#[test]
+fn recursive_shapes_reject_nodes_for_a_reason_that_can_be_shown() {
+    let s = shapes(
+        "ex:Person a sh:NodeShape ; sh:targetNode ex:a , ex:c , ex:f , ex:h ; sh:property ex:Name , ex:Knows .
+         ex:Name sh:path ex:name ; sh:minCount 1 .
+         ex:Knows sh:path ex:knows ; sh:minCount 1 ; sh:node ex:Person .",
+    );
+    // a and b know each other. c leads to e, who has no name, and f to h, who knows nobody.
+    let people = "ex:a ex:name 1 ; ex:knows ex:b . ex:b ex:name 1 ; ex:knows ex:a .
+        ex:c ex:name 1 ; ex:knows ex:d , ex:a . ex:d ex:name 1 ; ex:knows ex:e , ex:c . ex:e ex:knows ex:a .
+        ex:f ex:name 1 ; ex:knows ex:g . ex:g ex:name 1 ; ex:knows ex:h . ex:h ex:name 1 .";
+    let mut g = Graph::new_multi(true);
+    load(&mut g, people);
+    let v = Validator::build_with(&g.commit(""), &s, UpdatePolicy::Dynamic, None).unwrap();
+    assert_eq!(
+        rows(&v.results()),
+        [
+            "c <knows> d Node - -",
+            "f <knows> g Node - -",
+            "h <knows> - MinCount - -"
+        ]
+    );
+    // A name for e is found from c, along the shapes that lead there.
+    load(&mut g, &format!("{people} ex:e ex:name 1 ."));
+    let v = v.at(&g.commit("")).unwrap();
+    assert_eq!(
+        rows(&v.results()),
+        ["f <knows> g Node - -", "h <knows> - MinCount - -"]
+    );
+    assert_eq!(
+        (v.mode(), v.stats().validated_focus_nodes),
+        (UpdateMode::Incremental, 1)
+    );
+    // A property shape of itself reports every node on the way, once.
+    let s = shapes(
+        "ex:S a sh:NodeShape ; sh:targetNode ex:f , ex:c ; sh:property ex:P .
+         ex:P sh:path ex:knows ; sh:minCount 1 ; sh:maxCount 1 ; sh:property ex:P , ex:Name .
+         ex:Name sh:path ex:name ; sh:minCount 1 .",
+    );
+    let v = Validator::build(&g.commit(""), &s).unwrap();
+    assert_eq!(
+        rows(&v.results()),
+        [
+            "c <knows> - MaxCount - -",
+            "d <knows> - MaxCount - -",
+            "h <knows> - MinCount - -"
+        ]
+    );
+}
+
+#[test]
+fn long_ways_through_recursive_shapes_need_no_stack() {
+    let mut g = Graph::new_multi(true);
+    let n = 50_000;
+    let chain: String = (0..n)
+        .map(|i| format!("ex:n{i} ex:next ex:n{} . ", i + 1))
+        .collect();
+    load(&mut g, &chain);
+    let data = g.commit("");
+    for (ttl, results) in [
+        (
+            "ex:S sh:targetNode ex:n0 ; sh:property [ sh:path ex:next ; sh:node ex:S ] .",
+            0,
+        ),
+        // The last node has no next one: n0 fails because of all that follow.
+        (
+            "ex:S sh:targetNode ex:n0 ; sh:property [ sh:path ex:next ; sh:minCount 1 ; sh:node ex:S ] .",
+            1,
+        ),
+        (
+            "ex:S sh:targetNode ex:n0 ; sh:path ex:next ; sh:minCount 1 ; sh:property ex:S .",
+            1,
+        ),
+        (
+            "ex:S sh:targetNode ex:n0 ; sh:not ex:T . ex:T sh:path ex:next ; sh:property ex:T .",
+            1,
+        ),
+    ] {
+        let v = Validator::build(&data, &shapes(ttl)).unwrap();
+        assert_eq!(v.result_count(), results, "{ttl}");
+    }
+}
+
+#[test]
+fn a_node_with_many_values_is_not_evaluated_for_each_one_that_fails() {
+    // Nobody has an endless way, but the hub finds out only when all of its values have. They fail one
+    // after the other, from the end of the way: the first or the last ones that the hub reads.
+    let s = shapes(
+        "ex:S sh:targetNode ex:start ; sh:property [ sh:path ex:next ;
+           sh:qualifiedMinCount 1 ; sh:qualifiedValueShape ex:S ] .",
+    );
+    let work = |n: usize, ascending: bool| {
+        let mut g = Graph::new_multi(true);
+        let node = |i: usize| format!("ex:n{:05}", if ascending { i } else { n - i });
+        let ways: String = (0..n)
+            .map(|i| {
+                format!(
+                    "ex:hub ex:next {0} . {0} ex:next {1} . ",
+                    node(i),
+                    node(i + 1)
+                )
+            })
+            .collect();
+        load(
+            &mut g,
+            &format!(
+                "ex:start ex:next ex:hub . {ways} ex:hub ex:next {} .",
+                node(n)
+            ),
+        );
+        let v = Validator::build(&g.commit(""), &s).unwrap();
+        assert_eq!(v.result_count(), 1);
+        v.stats().work
+    };
+    for ascending in [true, false] {
+        let (small, large) = (work(1000, ascending), work(4000, ascending));
+        assert!(
+            large < 5 * small,
+            "{small} for 1000 values, {large} for 4000"
+        );
+    }
+}
+
+#[test]
+fn recursive_property_shapes_report_a_node_once() {
+    const NODES: usize = 8;
+    let mut rng = Rng(0x0DD5_EED6);
+    let (mut found, mut most) = (0, 0);
+    for case in 0..60 {
+        // Property shapes in a ring with further references, so that all are on one cycle.
+        let n = 1 + rng.below(4);
+        let made: Vec<(char, usize, usize, BTreeSet<usize>)> = (0..n)
+            .map(|i| {
+                let mut next = BTreeSet::from([(i + 1) % n]);
+                next.extend((0..rng.below(3)).map(|_| rng.below(n)));
+                (
+                    ['p', 'q'][rng.below(2)],
+                    rng.below(2),
+                    1 + rng.below(2),
+                    next,
+                )
+            })
+            .collect();
+        let mut ttl = String::new();
+        for (i, (p, min, max, next)) in made.iter().enumerate() {
+            ttl.push_str(&format!(
+                "ex:P{i} sh:path ex:{p} ; sh:minCount {min} ; sh:maxCount {max} . "
+            ));
+            for j in next {
+                ttl.push_str(&format!("ex:P{i} sh:property ex:P{j} . "));
+            }
+        }
+        // Two shapes lead to the ring: a node shape, and the first of the ring itself.
+        let last = n - 1;
+        ttl.push_str(&format!(
+            "ex:S a sh:NodeShape ; sh:targetClass ex:C ; sh:property ex:P{last} . "
+        ));
+        ttl.push_str("ex:P0 sh:targetClass ex:C .");
+        let s = shapes(&ttl);
+        let mut edges: BTreeSet<(usize, char, usize)> = BTreeSet::new();
+        let mut g = Graph::new_multi(true);
+        let mut v = Validator::build_with(&g.commit(""), &s, UpdatePolicy::Dynamic, None).unwrap();
+        for step in 0..5 {
+            for _ in 0..if step == 0 { 14 } else { 2 } {
+                let edge = (rng.below(NODES), ['p', 'q'][rng.below(2)], rng.below(NODES));
+                if !edges.remove(&edge) {
+                    edges.insert(edge);
+                }
+            }
+            let mut data = String::from("ex:n0 a ex:C . ex:n1 a ex:C . ");
+            for (x, p, y) in &edges {
+                data.push_str(&format!("ex:n{x} ex:{p} ex:n{y} . "));
+            }
+            load(&mut g, &data);
+            v = v.at(&g.commit("")).unwrap();
+            let mut expected = Vec::new();
+            for (start, focus) in [(last, 0), (last, 1), (0, 0), (0, 1)] {
+                let mut seen = BTreeSet::from([(start, focus)]);
+                let mut queue = vec![(start, focus)];
+                while let Some((i, x)) = queue.pop() {
+                    let (p, min, max, next) = &made[i];
+                    let of = edges.iter().filter(|(s, q, _)| (*s, q) == (x, p));
+                    let values: Vec<usize> = of.map(|(_, _, o)| *o).collect();
+                    if values.len() < *min {
+                        expected.push(format!("P{i} n{x} MinCount"));
+                    }
+                    if values.len() > *max {
+                        expected.push(format!("P{i} n{x} MaxCount"));
+                    }
+                    for (&j, &y) in next.iter().flat_map(|j| values.iter().map(move |y| (j, y))) {
+                        if seen.insert((j, y)) {
+                            queue.push((j, y));
+                        }
+                    }
+                }
+            }
+            let mut results: Vec<String> = (v.results().iter())
+                .map(|r| {
+                    let of = [r.source_shape(), r.focus_node(), r.constraint_component()].join(" ");
+                    let of = of.replace(EX, "").replace(SH, "");
+                    of.replace("ConstraintComponent", "")
+                })
+                .collect();
+            expected.sort();
+            results.sort();
+            assert_eq!(results, expected, "case {case}, step {step}: {ttl}\n{data}");
+            check_equal_to_fresh(&v, &format!("case {case}, step {step}"));
+            found += results.len();
+            most = most.max(results.len());
+        }
+    }
+    assert!(found > 1000 && most > 15, "{found}, {most}");
+}
+
+/// A constraint of the shapes that [`recursive_shapes_have_their_greatest_solution`] makes; numbers
+/// are shapes, letters predicates.
+#[derive(Clone, Copy, Debug)]
+enum Part {
+    /// A property shape with a count.
+    Min(char, usize),
+    /// A property shape with `sh:node`: every value conforms.
+    All(char, usize),
+    /// A property shape with `sh:qualifiedMinCount 1`: some value conforms.
+    Some(char, usize),
+    Node(usize),
+    Or(usize, usize),
+    And(usize, usize),
+    Not(usize),
+}
+
+/// Shapes by their definition: `conforms[shape][node]` is the largest solution, found by assuming all
+/// of it and striking out what is wrong until nothing is. Shapes below `lower` do not refer to others
+/// above, so theirs come first.
+fn greatest_solution(
+    shapes: &[Vec<Part>],
+    lower: usize,
+    edges: &BTreeSet<(usize, char, usize)>,
+    nodes: usize,
+) -> Vec<Vec<bool>> {
+    let mut conforms = vec![vec![true; nodes]; shapes.len()];
+    let values = |x: usize, p: char| -> Vec<usize> {
+        let of = edges.iter().filter(|(s, q, _)| (*s, *q) == (x, p));
+        of.map(|(_, _, o)| *o).collect()
+    };
+    for stratum in [0..lower, lower..shapes.len()] {
+        loop {
+            let before = conforms.clone();
+            for s in stratum.clone() {
+                for x in 0..nodes {
+                    let holds = |part: &Part| match *part {
+                        Part::Min(p, n) => values(x, p).len() >= n,
+                        Part::All(p, t) => values(x, p).iter().all(|&y| before[t][y]),
+                        Part::Some(p, t) => values(x, p).iter().any(|&y| before[t][y]),
+                        Part::Node(t) => before[t][x],
+                        Part::Or(t, u) => before[t][x] || before[u][x],
+                        Part::And(t, u) => before[t][x] && before[u][x],
+                        Part::Not(t) => !before[t][x],
+                    };
+                    conforms[s][x] = shapes[s].iter().all(holds);
+                }
+            }
+            if conforms == before {
+                break;
+            }
+        }
+    }
+    conforms
+}
+
+#[test]
+fn recursive_shapes_have_their_greatest_solution() {
+    const NODES: usize = 7;
+    let mut rng = Rng(0x0DD5_EED5);
+    let (mut failed, mut incremental, mut recursive) = (0, 0, 0);
+    for case in 0..150 {
+        // Two shapes that refer to each other, and three that refer to all of them.
+        let (lower, all) = (2, 5);
+        let mut made: Vec<Vec<Part>> = Vec::new();
+        for s in 0..all {
+            let below = if s < lower { lower } else { all };
+            let mut parts = Vec::new();
+            for _ in 0..1 + rng.below(3) {
+                let p = ['p', 'q'][rng.below(2)];
+                let (t, u) = (rng.below(below), rng.below(below));
+                parts.push(match rng.below(8) {
+                    0 | 1 => Part::Min(p, 1 + rng.below(2)),
+                    2 | 3 => Part::All(p, t),
+                    4 => Part::Some(p, t),
+                    5 => Part::Node(t),
+                    6 if s >= lower => Part::Not(rng.below(lower)),
+                    6 => Part::And(t, u),
+                    _ => Part::Or(t, u),
+                });
+            }
+            made.push(parts);
+        }
+        let mut ttl = String::new();
+        for (s, parts) in made.iter().enumerate() {
+            ttl.push_str(&format!(
+                "ex:S{s} a sh:NodeShape . ex:Check{s} sh:node ex:S{s} . "
+            ));
+            for x in 0..NODES {
+                ttl.push_str(&format!("ex:Check{s} sh:targetNode ex:n{x} . "));
+            }
+            for part in parts {
+                let constraint = match part {
+                    Part::Min(p, n) => format!("sh:property [ sh:path ex:{p} ; sh:minCount {n} ]"),
+                    Part::All(p, t) => format!("sh:property [ sh:path ex:{p} ; sh:node ex:S{t} ]"),
+                    Part::Some(p, t) => format!(
+                        "sh:property [ sh:path ex:{p} ; sh:qualifiedMinCount 1 ; sh:qualifiedValueShape ex:S{t} ]"
+                    ),
+                    Part::Node(t) => format!("sh:node ex:S{t}"),
+                    Part::Or(t, u) => format!("sh:or ( ex:S{t} ex:S{u} )"),
+                    Part::And(t, u) => format!("sh:and ( ex:S{t} ex:S{u} )"),
+                    Part::Not(t) => format!("sh:not ex:S{t}"),
+                };
+                ttl.push_str(&format!("ex:S{s} {constraint} . "));
+            }
+        }
+        let s = shapes(&ttl);
+        recursive += usize::from(ttl.contains("sh:node ex:S"));
+        let mut edges: BTreeSet<(usize, char, usize)> = BTreeSet::new();
+        let mut g = Graph::new_multi(true);
+        let mut v = Validator::build_with(&g.commit(""), &s, UpdatePolicy::Dynamic, None).unwrap();
+        for step in 0..6 {
+            for _ in 0..if step == 0 { 12 } else { 1 + rng.below(3) } {
+                let edge = (rng.below(NODES), ['p', 'q'][rng.below(2)], rng.below(NODES));
+                if !edges.remove(&edge) {
+                    edges.insert(edge);
+                }
+            }
+            let data: String = edges
+                .iter()
+                .map(|(x, p, y)| format!("ex:n{x} ex:{p} ex:n{y} . "))
+                .collect();
+            load(&mut g, &data);
+            v = v.at(&g.commit("")).unwrap();
+            incremental += usize::from(v.mode() == UpdateMode::Incremental);
+            let conforms = greatest_solution(&made, lower, &edges, NODES);
+            let found: BTreeSet<(String, String)> = (v.results().iter())
+                .map(|r| {
+                    (
+                        r.source_shape().replace(EX, ""),
+                        r.focus_node().replace(EX, ""),
+                    )
+                })
+                .collect();
+            let expected: BTreeSet<(String, String)> = (0..all)
+                .flat_map(|s| (0..NODES).map(move |x| (s, x)))
+                .filter(|&(s, x)| !conforms[s][x])
+                .map(|(s, x)| (format!("Check{s}"), format!("n{x}")))
+                .collect();
+            failed += expected.len();
+            assert_eq!(
+                found, expected,
+                "case {case}, step {step}: {made:?}\n{data}"
+            );
+            check_equal_to_fresh(&v, &format!("case {case}, step {step}"));
+        }
+    }
+    assert!(
+        failed > 5000 && incremental > 500 && recursive > 100,
+        "{failed}, {incremental}, {recursive}"
+    );
 }
