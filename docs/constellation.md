@@ -52,17 +52,17 @@ Tokyo to the other 119 cities, sampled four times per second:
 
 A city is cut off when a link on its route has disappeared since the table was computed.
 
-In that mode the page computes a table from scratch at every multiple of 15 seconds of the network's
+This is what staleness costs when the changes are not known in advance. The orbits are: an operator
+can compute tomorrow's tables today and switch to them in time. Failures, weather and load are not,
+and they are the reason to follow a graph change by change.
+
+In its third mode the page computes a table from scratch at every multiple of 15 seconds of the network's
 time and uses it until the next one. What it is worth in between follows from its routes and the
 changes since: which links of them are gone, and how long the others take now. That is a matter of the
 version alone. So the counter, the routes, the globe and the timeline say the same about a moment,
 whether one watched it, goes back to it, or chooses the mode only then, and a branch goes on with the
 table that is in use where it begins. The exact table follows underneath all the while; back in the
 first mode, nothing is missing.
-
-This is what staleness costs when the changes are not known in advance. The orbits are: an operator
-can compute tomorrow's tables today and switch to them in time. Failures, weather and load are not,
-and they are the reason to follow a graph change by change.
 
 ## How many satellites can fail
 
@@ -156,8 +156,8 @@ assert cg.sssp(storm.commit(), "Tokyo").distance_to("London") == 2_420 + 4 * 6_6
 - **Bounded memory.** A snapshot keeps the changes of all commits before it. Every seven and a half
   seconds of network time the worker starts a new history from the same content
   ([`without_history`](semantics.md#endless-histories-without_history)) and keeps the last version of
-  the finished stretch. From those, every version in between can be opened. What is older than five
-  minutes, and than the refresh of the table before that, is freed: memory stops growing.
+  the finished stretch. From those, every version in between can be opened. What is older than the
+  table that was in use five minutes ago is freed, and memory stops growing.
 - **Rewinding** is [`as_of`](semantics.md#timestamps-and-time-travel) on the stretch that contains
   the moment, and a new index for the version it returns.
 - **Single versions.** The model computes times to the microsecond, and changes share one now and then:
@@ -177,9 +177,9 @@ assert cg.sssp(storm.commit(), "Tokyo").distance_to("London") == 2_420 + 4 * 6_6
 
 ## Measurements
 
-Windows 11, Intel Core i7-12700K, one thread, 2026-12-25. This processor has performance cores and
-efficiency cores, and which of the two a background program gets decides about a factor of two. The
-figures are for performance cores.
+Windows 11, Intel Core i7-12700K, one thread, 2026-12-25; the memory on 2026-12-26. This processor has
+performance cores and efficiency cores, and which of the two a background program gets decides about a
+factor of two. The figures are for performance cores.
 
 | | per version, exact routes included | versions per second | routes of one version from scratch |
 |---|---|---|---|

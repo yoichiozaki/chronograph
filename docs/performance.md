@@ -2961,6 +2961,11 @@ the ignored `build/bench-constellation/`.
 | open it and compute its routes (median of 60) | 2.86 ms | 2.79–2.99 |
 
 - A table that follows costs a hundredth of one that is computed anew.
+- Since 2026-12-26 a stretch of the history that is kept lasts 7.5 s instead of 10, and a log says what
+  made each version. The memory in the table is measured with that, the times are older: the machine
+  was busy with other builds, which allows comparisons only. In three runs, each with both programs
+  in turn in one process (30 times 10 s of network time and 240 moments of the past for each), the
+  medians per version were 1 to 4% higher and those of opening a version 22 to 28% lower.
 - One request for a list of commits takes a quarter of the time that three requests per commit take.
 - In Python, `examples/constellation.py --seconds 60` took 5.3 µs per version, and the same loop in
   Rust 3.1 µs, of which the edit takes 1.2, the commit 0.3 and the index 1.6 (346 µs from scratch).
