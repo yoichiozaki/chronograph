@@ -269,8 +269,9 @@ everywhere else integral floats are plain numbers.
 ## Algorithms and generators
 
 `run` exposes 163 functions of the [algorithm library](library.md) with the argument names and
-defaults of the Python bindings (`version` lists the names, not their signatures; the
-[Python API](python-api.md) and its stubs give the arguments): centralities and PageRank,
+defaults of the Python bindings (`version` lists the names, not their signatures; the API reference
+of the [algorithms](https://yoichiozaki.github.io/chronograph/docs/reference/algorithms.html) and
+[generators](https://yoichiozaki.github.io/chronograph/docs/reference/generators.html) gives the arguments): centralities and PageRank,
 components and structure, communities (Louvain, Leiden, label propagation, Girvan–Newman, …),
 clustering and cores, cliques, coloring and covers, shortest paths (integer weights, or Dijkstra
 and Bellman–Ford on an attribute), distances, traversals and random walks, cycles and DAGs, flows

@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import html
 import io
 import json
+import posixpath
 import re
 import shutil
 import struct
@@ -242,6 +244,128 @@ class SiteBuild(unittest.TestCase):
         self.assertIn("ontology_studio_data.py", err)
         self.assertIn("cases.ttl", err)
         self.assertFalse((self.out / "demo" / "ontology").exists())
+
+
+class Pages(unittest.TestCase):
+    """One site, built once with a stand-in engine and stand-in Rust API pages."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        (ROOT / "build").mkdir(exist_ok=True)
+        tmp = Path(tempfile.mkdtemp(prefix="test-pages-", dir=ROOT / "build"))
+        cls.addClassCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        cls.out = tmp / "site"
+        for data in ("demo/data.json", "demo/resilience/data.json"):
+            (cls.out / data).parent.mkdir(parents=True, exist_ok=True)
+            (cls.out / data).write_text("{}", encoding="utf-8")
+        engine = tmp / "chronograph_wasm.wasm"
+        engine.write_bytes(ENGINE)
+        icon = f'<img src="{build_site.SITE}/assets/icon.svg">'
+        for page in ("chronograph_core/index.html", "chronograph_core/algorithms/index.html", "help.html"):
+            (tmp / "doc" / page).parent.mkdir(parents=True, exist_ok=True)
+            (tmp / "doc" / page).write_text(f"<html><head></head><body>{icon}</body></html>", encoding="utf-8")
+        with (
+            mock.patch.object(build_site, "ENGINE", engine),
+            mock.patch.object(build_site, "RUSTDOC", tmp / "doc"),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            code = build_site.main(["--out", str(cls.out)])
+        assert code == 0
+        cls.pages = {p.relative_to(cls.out).as_posix(): p.read_text(encoding="utf-8") for p in cls.out.rglob("*.html")}
+
+    def links(self, page: str) -> set[tuple[str, str]]:
+        """The pages of this site that a page links to, as (path, fragment)."""
+        out = set()
+        for href in re.findall(r'<a [^>]*?href="([^"]*)"', self.pages[page]):
+            path, _, fragment = html.unescape(href).partition("#")
+            if not re.match(r"[a-z]+:", path):
+                target = posixpath.normpath(posixpath.join(posixpath.dirname(page), path)) if path else page
+                out.add((target, fragment))
+        return out
+
+    def test_every_link_leads_somewhere(self) -> None:
+        ids = {name: set(re.findall(r' id="([^"]+)"', text)) for name, text in self.pages.items()}
+        self.assertGreater(len(self.pages), 40)
+        for page in self.pages:
+            for target, fragment in self.links(page):
+                # The stand-in for the Rust API has three pages.
+                if target.startswith("rustdoc/") and target not in self.pages:
+                    continue
+                with self.subTest(page=page, target=target, fragment=fragment):
+                    self.assertTrue((self.out / target).is_file(), "no such file")
+                    if fragment:
+                        self.assertIn(fragment, ids[target])
+
+    def test_every_page_can_be_reached_and_every_source_has_a_place(self) -> None:
+        seen = {"index.html"}
+        queue = ["index.html"]
+        while queue:
+            found = {target for target, _ in self.links(queue.pop()) if target in self.pages} - seen
+            seen |= found
+            queue += sorted(found)
+        self.assertEqual(set(self.pages) - seen - {n for n in self.pages if n.startswith("rustdoc/")}, set())
+        listed = [item for _, items in build_site.GROUPS for item, _ in items]
+        self.assertEqual(len(listed), len(set(listed)))
+        self.assertEqual(set(build_site.PAGES) - set(listed), set())
+        sources = {p.relative_to(ROOT).as_posix() for p in (ROOT / "docs").glob("*.md")}
+        self.assertEqual(sources - set(build_site.PAGES), set())
+
+    def test_the_search_knows_every_section_and_every_name(self) -> None:
+        entries = json.loads((self.out / "assets" / "search.json").read_text(encoding="utf-8"))
+        ids = {name: set(re.findall(r' id="([^"]+)"', text)) for name, text in self.pages.items()}
+        for url, page, _, _ in entries:
+            path, _, fragment = url.partition("#")
+            self.assertTrue(page and path in ids and (not fragment or fragment in ids[path]), url)
+        urls = {url for url, *_ in entries}
+        for source, page in build_site.PAGES.items():
+            headings = {f"{page}#{i}" for i in re.findall(r'<h[1-6] id="([^"]+)"', self.pages[page])}
+            self.assertEqual(headings - urls, set(), source)
+        named = {heading: (url, text) for url, _, heading, text in entries if url.startswith("docs/reference/")}
+        url, text = named["stochastic_block_model"]
+        self.assertEqual(url, "docs/reference/generators.html#generators.stochastic_block_model")
+        self.assertIn(
+            "sizes: Iterable[int], p: Iterable[Iterable[float]], *, seed: int = 0, directed: bool = False", text
+        )
+        self.assertIn("Snapshot.branch", named)
+
+    def test_the_reference_shows_signatures_with_method_and_cost(self) -> None:
+        page = self.pages["docs/reference/algorithms.html"]
+        start = page.index('id="algorithms.node2vec_walks"')
+        entry = page[start : page.index("</section>", start)]
+        for part in (
+            "walk_length: int",
+            "walks_per_node: int = 1",
+            "<dt>Method</dt>",
+            "<dt>Cost</dt><dd><code>O(n + m",
+        ):
+            self.assertIn(part, entry)
+        self.assertIn('href="chronograph.html#Snapshot"', entry)
+        # Every function of the catalogue is on the page, and the catalogue leads there.
+        library = self.pages["docs/library.html"]
+        for name in re.findall(r"^\| `(\w+)`", (ROOT / "docs" / "library.md").read_text(encoding="utf-8"), re.M):
+            self.assertRegex(library, rf'href="../docs/reference/algorithms.html#algorithms.{name}"')
+
+    def test_the_rust_api_uses_the_icon_of_this_site(self) -> None:
+        for page, text in self.pages.items():
+            if page.startswith("rustdoc/chronograph_core/") or page == "rustdoc/help.html":
+                up = "../" * page.count("/")
+                self.assertIn(f'<img src="{up}assets/icon.svg">', text)
+        self.assertIn('href="chronograph_core/index.html"', self.pages["rustdoc/index.html"])
+
+    def test_the_pages_share_one_header(self) -> None:
+        for page, text in self.pages.items():
+            if page.startswith("rustdoc/") and page != "rustdoc/index.html":
+                continue
+            with self.subTest(page):
+                self.assertEqual(text.count('<header class="top">'), 1)
+                skip = re.search(r'<a class="skip" href="#([^"]+)"', text)
+                assert skip is not None
+                self.assertRegex(text, rf'<\w+[^>]* id="{skip[1]}"')
+                for target, _ in build_site.DEMOS:
+                    self.assertIn((target, ""), self.links(page))
+                current = re.findall(r'<a href="([^"]*)" aria-current="page"', text)
+                resolved = {posixpath.normpath(posixpath.join(posixpath.dirname(page), c)) for c in current}
+                self.assertEqual(resolved, {page} if page != "rustdoc/index.html" else set())
 
 
 if __name__ == "__main__":

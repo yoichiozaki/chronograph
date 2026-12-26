@@ -1261,3 +1261,21 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     - Rejected: a generated painting (no vector, no small sizes, and nobody can correct a line of it);
       nodes at four and eight o'clock (the feet of an alarm clock); a node under the crown (a head with
       a hat); hands at ten past ten (a face); a web app manifest (the pages are not an app to install).
+78. **The documentation site is generated from the repository alone.** Thirty links in one row had grown
+    into a header that covered the text, nobody could search 27 pages, and the parameters of 380
+    functions were only in the stubs.
+    - **The API reference is made from the sources**, not from an installed package: signatures from the
+      stubs, which stubtest compares with the compiled module, and descriptions from the doc comments of
+      the bindings, which become the docstrings. The site builder therefore needs no wheel, and a test
+      compares the result with the installed package. The method and cost of an algorithm come from the
+      tables of the library page, so there is one place to correct.
+    - **The guide stays a guide.** `docs/python-api.md` explains the members by subject and runs as a
+      test; the reference lists them. Generating Markdown into the repository would have put 380
+      functions into every review.
+    - **The search is a file and 200 lines of JavaScript.** The index (every section and every public
+      name) is fetched when somebody uses the field, and nothing leaves the site. A hosted search would
+      see what readers look for, and a library would be the site's first dependency.
+    - **One header for the documentation and the demos**, put in by the builder where a page says
+      `<!-- header -->`: the hand-copied ones had drifted apart.
+    - Rejected: a documentation framework (its build tools and theme for what 300 lines do), and
+      collapsing the thirty links behind a button (still no groups and no search).

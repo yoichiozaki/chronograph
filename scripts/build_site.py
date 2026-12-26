@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Builds the static documentation site into ``build/site`` (used by the Pages workflow).
 
-Requires the ``markdown`` package (pinned in requirements-dev.txt). Inputs: README.md, docs/*.md,
-site/ (assets, the demo pages and the playground), target/doc (rustdoc, optional), the playground
-engine (target/wasm32-unknown-unknown/wasm/chronograph_wasm.wasm, built with
+Requires the ``markdown`` package (pinned in requirements-dev.txt). Inputs: README.md, CHANGELOG.md,
+SECURITY.md, CONTRIBUTING.md, docs/*.md, the Python sources (scripts/api_reference.py makes the
+reference of the Python API from them), site/ (assets, the demo pages and the playground),
+target/doc (rustdoc, optional), the playground engine
+(target/wasm32-unknown-unknown/wasm/chronograph_wasm.wasm, built with
 ``cargo build --profile wasm --target wasm32-unknown-unknown -p chronograph-wasm``),
 build/site/demo/data.json (written by scripts/demo_data.py) and
 build/site/demo/resilience/data.json (written by scripts/resilience_data.py), both with the
@@ -14,6 +16,9 @@ earlier build. The engine ships with LICENSE-MIT, LICENSE-APACHE and its own
 THIRD-PARTY-NOTICES.txt (the Rust standard library code it links) in playground/, next to it and
 its JavaScript wrapper; the Ontology Studio and Constellation load the same engine from there.
 
+Every page gets the same header, the documentation also the list of all pages (GROUPS) and of its own
+sections. The search (site/assets/site.js) works without a server, from assets/search.json.
+
     python scripts/build_site.py [--out build/site]
 """
 
@@ -21,14 +26,17 @@ from __future__ import annotations
 
 import argparse
 import html
+import json
 import re
 import shutil
 import sys
 from pathlib import Path
+from typing import Any, NamedTuple
 
 import markdown
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import api_reference
 import ontology_studio_data
 import third_party_notices as notices
 
@@ -40,41 +48,87 @@ LICENSES = ("LICENSE-MIT", "LICENSE-APACHE")
 REPO = "https://github.com/yoichiozaki/chronograph"
 SITE = "https://yoichiozaki.github.io/chronograph"
 TAGLINE = "Chronograph: versioned graphs for what-if questions"
-NAV = [
-    ("Overview", "index.html"),
-    ("Playground", "playground/index.html"),
-    ("Demo", "demo/index.html"),
-    ("Constellation", "demo/constellation/index.html"),
-    ("Resilience Lab", "demo/resilience/index.html"),
-    ("Ontology Studio", "demo/ontology/index.html"),
-    ("Python API", "docs/python-api.html"),
-    ("Library", "docs/library.html"),
-    ("Linear programs", "docs/linear-programming.html"),
-    ("Query", "docs/query.html"),
-    ("Standing queries", "docs/standing-queries.html"),
-    ("RDF", "docs/rdf.html"),
-    ("SPARQL", "docs/sparql.html"),
-    ("Datalog", "docs/datalog.html"),
-    ("SHACL", "docs/shacl.html"),
-    ("Ontologies", "docs/ontology.html"),
-    ("WebAssembly", "docs/wasm.html"),
-    ("GPU", "docs/gpu.html"),
-    ("Recipes", "docs/recipes.html"),
-    ("Semantics", "docs/semantics.html"),
-    ("Algorithms", "docs/algorithms.html"),
-    ("Format", "docs/format.html"),
-    ("Extension API", "docs/extension.html"),
-    ("Performance", "docs/performance.html"),
-    ("Research", "docs/research.html"),
-    ("Verification", "docs/verification.html"),
-    ("Stability", "docs/stability.html"),
-    ("FAQ", "docs/faq.html"),
-    ("Rust API", "rustdoc/chronograph_core/index.html"),
-    ("GitHub", REPO),
+RUST_API = "rustdoc/chronograph_core/index.html"
+# The documentation by topic, as the sidebar of every page lists it: Markdown sources, modules of the
+# Python API reference (scripts/api_reference.py) and other pages, each with the name it goes by.
+GROUPS = [
+    ("Start", [("README.md", "Overview"), ("docs/recipes.md", "Recipes"), ("docs/faq.md", "FAQ")]),
+    (
+        "Python",
+        [("docs/python-api.md", "Guide"), *((f"module:{m}", m) for m in api_reference.MODULES)],
+    ),
+    (
+        "Graphs and algorithms",
+        [
+            ("docs/library.md", "Algorithm library"),
+            ("docs/algorithms.md", "Incremental indexes"),
+            ("docs/linear-programming.md", "Linear programs"),
+            ("docs/gpu.md", "GPU"),
+        ],
+    ),
+    (
+        "Queries",
+        [
+            ("docs/query.md", "Cypher"),
+            ("docs/standing-queries.md", "Standing queries"),
+            ("docs/datalog.md", "Datalog"),
+        ],
+    ),
+    (
+        "Knowledge graphs",
+        [
+            ("docs/rdf.md", "RDF"),
+            ("docs/sparql.md", "SPARQL"),
+            ("docs/shacl.md", "SHACL"),
+            ("docs/ontology.md", "Ontologies"),
+        ],
+    ),
+    (
+        "Demos explained",
+        [
+            ("docs/constellation.md", "Constellation"),
+            ("docs/resilience-lab.md", "Resilience Lab"),
+            ("docs/ontology-studio.md", "Ontology Studio"),
+        ],
+    ),
+    (
+        "Rust and JavaScript",
+        [(RUST_API, "Rust API"), ("docs/extension.md", "Extension API"), ("docs/wasm.md", "WebAssembly")],
+    ),
+    (
+        "Specification",
+        [("docs/semantics.md", "Semantics"), ("docs/format.md", "File formats"), ("docs/stability.md", "Stability")],
+    ),
+    (
+        "Evidence",
+        [
+            ("docs/performance.md", "Performance"),
+            ("docs/verification.md", "Verification"),
+            ("docs/research.md", "Research"),
+            ("docs/decisions.md", "Decisions"),
+        ],
+    ),
+    (
+        "Project",
+        [
+            ("CHANGELOG.md", "Changelog"),
+            ("SECURITY.md", "Security"),
+            ("CONTRIBUTING.md", "Contributing"),
+            ("docs/release-checklist.md", "Release checklist"),
+        ],
+    ),
+]
+DEMOS = [
+    ("demo/index.html", "Interactive demo"),
+    ("demo/constellation/index.html", "Constellation"),
+    ("demo/resilience/index.html", "Resilience Lab"),
+    ("demo/ontology/index.html", "Ontology Studio"),
 ]
 PAGES = {
     "README.md": "index.html",
     "CHANGELOG.md": "changelog.html",
+    "SECURITY.md": "security.html",
+    "CONTRIBUTING.md": "contributing.html",
     "docs/python-api.md": "docs/python-api.html",
     "docs/library.md": "docs/library.html",
     "docs/linear-programming.md": "docs/linear-programming.html",
@@ -210,6 +264,11 @@ def project_version() -> str:
 
 
 def rewrite_link(target: str, source: str) -> str:
+    if target.startswith(f"{SITE}/"):
+        # The source names a page that only the site has: as a relative link it also works offline.
+        path, _, anchor = target.removeprefix(f"{SITE}/").partition("#")
+        up = "../" * len(Path(PAGES[source]).parent.parts)
+        return up + path + ("index.html" if path.endswith("/") else "") + (f"#{anchor}" if anchor else "")
     if re.match(r"^[a-z]+:", target) or target.startswith("#"):
         return target
     path, _, anchor = target.partition("#")
@@ -236,36 +295,283 @@ def icons(up: str) -> str:
 <link rel="apple-touch-icon" href="{up}assets/icon-180.png">"""
 
 
-def render(source: str, out_root: Path) -> None:
-    text = (ROOT / source).read_text(encoding="utf-8")
-    text = re.sub(r"\]\(([^)\s]+)\)", lambda m: f"]({rewrite_link(m.group(1), source)})", text)
-    text = re.sub(r'(<img src=")([^"]+)', lambda m: m.group(1) + rewrite_link(m.group(2), source), text)
-    body = markdown.markdown(text, extensions=["fenced_code", "tables", "toc", "sane_lists"])
-    out = out_root / PAGES[source]
-    depth = len(Path(PAGES[source]).parent.parts)
-    up = "../" * depth
-    nav = "".join(
-        f'<a href="{href if href.startswith("http") else up + href}">{html.escape(name)}</a>' for name, href in NAV
-    )
-    heading = re.search(r"^#\s+(.+)$", text, re.M)
-    title = f"{heading.group(1)} — Chronograph" if heading and source != "README.md" else TAGLINE
-    brand = f'<img src="{up}assets/icon.svg" alt="" width="24" height="24">'
-    version = project_version()
-    source_link = f'<a href="{REPO}/blob/main/{source}">{source}</a>'
-    page = f"""<!doctype html>
+def target_of(item: str) -> str:
+    """The page of an entry of GROUPS."""
+    if item.startswith("module:"):
+        return api_reference.page_of(item.removeprefix("module:"))
+    return PAGES.get(item, item)
+
+
+def header(up: str, current: str, skip: str = "main", how: str = "") -> str:
+    """The top of every page, demos included: one line, or two on a phone."""
+    demos = "".join(link(up, target, name, current) for target, name in DEMOS)
+    links = [
+        f'<a href="{up}index.html">Docs</a>',
+        link(up, "playground/index.html", "Playground", current),
+        f'<details class="menu"><summary>Demos</summary><div>{demos}</div></details>',
+        link(up, how, "How it works", current) if how else link(up, "docs/python-api.html", "Python", current),
+        f'<a href="{REPO}">GitHub</a>',
+    ]
+    field = "Search the documentation"
+    return f"""<a class="skip" href="#{skip}">Skip to the content</a>
+<header class="top">
+  <a class="brand" href="{up}index.html"><img src="{up}assets/icon.svg" alt="" width="24" height="24">Chronograph</a>
+  <nav aria-label="Site">{"".join(links)}</nav>
+  <form class="search" role="search" data-root="{up}">
+    <input id="search" type="search" placeholder="{field}" aria-label="{field}" autocomplete="off" spellcheck="false">
+  </form>
+</header>"""
+
+
+HEADER = re.compile(r"<!-- header((?: \w+=\S+)*) -->")
+
+
+def static_page(file: Path, out_root: Path) -> None:
+    """Puts the common header into a handwritten page (its place is ``<!-- header skip=... how=... -->``)."""
+    text = file.read_text(encoding="utf-8")
+    current = file.relative_to(out_root).as_posix()
+    up = "../" * (len(file.relative_to(out_root).parts) - 1)
+    found = HEADER.search(text)
+    if found is None:
+        raise ValueError(f"{current} has no place for the header")
+    options = dict(pair.split("=", 1) for pair in found[1].split())
+    text = text.replace(found[0], header(up, current, options.get("skip", "main"), options.get("how", "")))
+    file.write_text(text.replace("</head>", f"{script(up)}\n</head>", 1), encoding="utf-8", newline="\n")
+
+
+def script(up: str) -> str:
+    return f'<script type="module" src="{up}assets/site.js"></script>'
+
+
+def link(up: str, target: str, name: str, current: str) -> str:
+    here = ' aria-current="page"' if target == current else ""
+    return f'<a href="{up}{target}"{here}>{html.escape(name)}</a>'
+
+
+def sidebar(up: str, current: str) -> str:
+    out = []
+    for title, items in GROUPS:
+        links = "".join(f"<li>{link(up, target_of(item), name, current)}</li>" for item, name in items)
+        out.append(f"<h2>{html.escape(title)}</h2><ul>{links}</ul>")
+    return "".join(out)
+
+
+def contents(tokens: list[dict[str, Any]]) -> str:
+    """ "On this page": the sections, and their subsections unless there are very many."""
+    sections = [s for t in tokens for s in (t["children"] if t["level"] == 1 else [t])]
+    deep = sum(1 + len(s["children"]) for s in sections) <= 40
+
+    def item(s: dict[str, Any], children: bool) -> str:
+        below = "".join(item(c, False) for c in s["children"]) if children else ""
+        return f'<li><a href="#{s["id"]}">{s["name"]}</a>{f"<ul>{below}</ul>" if below else ""}</li>'
+
+    return "".join(item(s, deep) for s in sections)
+
+
+# The foldable lists are open in the HTML, for wide screens and without scripts; on a narrow screen
+# they are closed before the browser shows the page.
+FOLD = (
+    "<script>if(matchMedia('(max-width:899px)').matches)"
+    "document.currentScript.previousElementSibling.open=false</script>"
+)
+FOLD_TOC = FOLD.replace("899", "1279")
+
+
+def folding(kind: str, title: str, label: str, content: str, script: str) -> str:
+    nav = f'<nav aria-label="{label}">{content}</nav>'
+    return f'<details class="{kind}" open><summary>{title}</summary>{nav}</details>{script}'
+
+
+def page_html(current: str, title: str, body: str, toc: str, footer: str) -> str:
+    up = "../" * (len(Path(current).parts) - 1)
+    pages = folding("side", "All pages", "Documentation", sidebar(up, current), FOLD)
+    on_page = folding("toc", "On this page", "On this page", f"<ul>{toc}</ul>", FOLD_TOC) if toc else ""
+    return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{html.escape(title)}</title>
 <meta property="og:title" content="{html.escape(title)}">
 <meta property="og:image" content="{SITE}/assets/card.jpg">
 <meta name="twitter:card" content="summary_large_image">
 {icons(up)}
-<link rel="stylesheet" href="{up}assets/style.css"></head>
-<body><header class="top"><a class="brand" href="{up}index.html">{brand}Chronograph</a><nav>{nav}</nav></header>
-<main class="doc">{body}</main>
-<footer class="foot">Chronograph {version} (unreleased) · MIT OR Apache-2.0. Source: {source_link}.</footer>
+<link rel="stylesheet" href="{up}assets/style.css">
+{script(up)}</head>
+<body>{header(up, current)}
+<div class="shell">
+{pages}
+{on_page}
+<main class="doc" id="main">{body}</main>
+</div>
+<footer class="foot">Chronograph {project_version()} (unreleased) · MIT OR Apache-2.0. {footer}</footer>
 </body></html>"""
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(page, encoding="utf-8")
+
+
+CODE = re.compile(r"(<pre>.*?</pre>|<a\b.*?</a>|<h[1-6]\b.*?</h[1-6]>)|<code>([\w.]+)(\(\))?</code>", re.DOTALL)
+# Pages whose text is about certain modules: there, a bare name in code font means theirs, the first one's
+# if several have it.
+SUBJECTS = {
+    "docs/library.md": ("algorithms", "generators", "chronograph"),
+    "docs/linear-programming.md": ("algorithms",),
+    "docs/wasm.md": ("algorithms", "generators"),
+    "docs/rdf.md": ("rdf",),
+    "docs/sparql.md": ("sparql",),
+    "docs/shacl.md": ("shacl",),
+    "docs/ontology.md": ("ontology",),
+    "docs/python-api.md": ("chronograph",),
+}
+
+
+def link_names(body: str, source: str, modules: list[api_reference.Module]) -> str:
+    """Links names in code font to the API reference: dotted ones (``rdf.parse``, ``alg.bfs_tree``)
+    everywhere, bare ones on the pages about their module. Code blocks and headings stay as they are."""
+    up = "../" * len(Path(PAGES[source]).parent.parts)
+    targets: dict[str, str] = {}
+    subjects = SUBJECTS.get(source, ())
+    for module in sorted(modules, key=lambda m: subjects.index(m.name) if m.name in subjects else len(subjects)):
+        short = {"algorithms": "alg", "generators": "gen", "chronograph": "cg"}.get(module.name, module.name)
+        for e in module.entries:
+            url = f"{up}{api_reference.page_of(module.name)}#{api_reference.anchor(module.name, e.name)}"
+            for prefix in {f"{module.name}.", f"{short}.", f"chronograph.{module.name}."}:
+                targets[prefix + e.name] = url
+            if module.name in subjects and len(e.name) > 1:
+                targets.setdefault(e.name, url)
+
+    def replace(m: re.Match[str]) -> str:
+        if m[1] or m[2] not in targets:
+            return m[0]
+        return f'<a class="api-link" href="{targets[m[2]]}">{m[0]}</a>'
+
+    return CODE.sub(replace, body)
+
+
+def render(source: str, out_root: Path, modules: list[api_reference.Module]) -> list[Section]:
+    """Writes the page of a Markdown file and returns its sections for the search."""
+    text = (ROOT / source).read_text(encoding="utf-8")
+    text = re.sub(r"\]\(([^)\s]+)\)", lambda m: f"]({rewrite_link(m.group(1), source)})", text)
+    text = re.sub(r'(<img src=")([^"]+)', lambda m: m.group(1) + rewrite_link(m.group(2), source), text)
+    md = markdown.Markdown(extensions=["fenced_code", "tables", "toc", "sane_lists"])
+    body = md.convert(text)
+    current = PAGES[source]
+    heading = re.search(r"^#\s+(.+)$", text, re.M)
+    name = heading.group(1) if heading else source
+    title = TAGLINE if source == "README.md" else f"{name} — Chronograph"
+    footer = f'Source: <a href="{REPO}/blob/main/{source}">{source}</a>.'
+    toc = contents(md.toc_tokens)  # type: ignore[attr-defined]
+    write(out_root / current, page_html(current, title, link_names(body, source, modules), toc, footer))
+    return sections(current, "Chronograph" if source == "README.md" else name, body)
+
+
+def write(file: Path, text: str) -> None:
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text(text, encoding="utf-8", newline="\n")
+
+
+# --- the Python API reference -----------------------------------------------------------------------
+
+
+def library_tables() -> tuple[dict[str, str], dict[str, str]]:
+    """What docs/library.md says about each function: its method and cost as HTML, and its section."""
+    notes: dict[str, str] = {}
+    section_of: dict[str, str] = {}
+    section = ""
+    header_seen = False
+    for line in (ROOT / "docs" / "library.md").read_text(encoding="utf-8").splitlines():
+        if line.startswith("## "):
+            section, header_seen = line[3:].strip(), False
+        elif line.startswith("| Function |"):
+            header_seen = True
+        elif header_seen and line.startswith("| `"):
+            cells = [c.strip().replace("\\|", "|") for c in re.split(r"(?<!\\)\|", line)[1:-1]]
+            shown = [markdown.markdown(c).removeprefix("<p>").removesuffix("</p>") for c in cells]
+            shown = [re.sub(r'href="([^"]+)"', lambda m: f'href="{reference_link(m[1])}"', c) for c in shown]
+            for name in re.findall(r"`(\w+)`", cells[0]):
+                notes[name] = (
+                    f'<dl class="api-notes"><dt>Method</dt><dd>{shown[1]}</dd><dt>Cost</dt><dd>{shown[2]}</dd></dl>'
+                )
+                section_of[name] = section
+    return notes, section_of
+
+
+def reference_link(target: str) -> str:
+    """A link of docs/library.md on a page of the reference, which is one directory below."""
+    if re.match(r"^[a-z]+:", target):
+        return target
+    if target.startswith("#"):
+        return "../library.html" + target
+    return "../" + rewrite_link(target, "docs/library.md")
+
+
+def render_reference(
+    module: api_reference.Module, modules: list[api_reference.Module], out_root: Path
+) -> list[Section]:
+    current = api_reference.page_of(module.name)
+    notes, section_of = library_tables() if module.name == "algorithms" else ({}, {})
+    body, toc = api_reference.render(module, modules, notes, section_of)
+    full = "chronograph" if module.name == "chronograph" else f"chronograph.{module.name}"
+    footer = "Signatures and descriptions of the installed package, generated with this site."
+    write(out_root / current, page_html(current, f"{full} — Python API — Chronograph", body, contents(toc), footer))
+    found = [Section(current, f"{full} (Python API)", "", api_reference.first_sentence(module.doc))]
+    for e in module.entries:
+        text = f"{one_line(e.signatures[0])} {api_reference.plain(e.doc)}"
+        found.append(Section(f"{current}#{api_reference.anchor(module.name, e.name)}", full, e.name, text))
+        for m in e.members:
+            text = f"{one_line(m.signatures[0])} {api_reference.plain(m.doc)}"
+            url = f"{current}#{api_reference.anchor(module.name, e.name)}.{m.name}"
+            found.append(Section(url, full, f"{e.name}.{m.name}", text))
+    return found
+
+
+def one_line(signature: str) -> str:
+    return re.sub(r",\s*\n\)", ")", signature).replace("(\n    ", "(").replace("\n    ", " ")
+
+
+# --- the search ---------------------------------------------------------------------------------------
+
+
+class Section(NamedTuple):
+    """One entry of the search index (assets/search.json): where it is, its page, its heading, its text."""
+
+    url: str
+    page: str
+    heading: str
+    text: str
+
+
+def sections(current: str, page: str, body: str) -> list[Section]:
+    """A page in pieces, one for each heading with an address."""
+    out = []
+    pieces = re.split(r'<h[1-6] id="([^"]+)">(.*?)</h[1-6]>', body, flags=re.DOTALL)
+    if pieces[0].strip():
+        out.append(Section(current, page, "", text_of(pieces[0])))
+    for name, heading, content in zip(pieces[1::3], pieces[2::3], pieces[3::3], strict=True):
+        shown = text_of(heading)
+        out.append(Section(f"{current}#{name}", page, "" if shown == page else shown, text_of(content)))
+    return out
+
+
+def text_of(fragment: str) -> str:
+    return " ".join(html.unescape(re.sub(r"<[^>]*>", " ", fragment)).split())
+
+
+# --- the Rust API ---------------------------------------------------------------------------------------
+
+
+def copy_rustdoc(out: Path) -> None:
+    """The Rust API pages, with the project's icon from this site and a first page, which rustdoc's own
+    help and settings pages link to."""
+    root = out / "rustdoc"
+    shutil.copytree(RUSTDOC, root, dirs_exist_ok=True)
+    for page in root.rglob("*.html"):
+        text = page.read_text(encoding="utf-8")
+        up = "../" * len(page.relative_to(out).parent.parts)
+        local = text.replace(f"{SITE}/assets/icon.svg", f"{up}assets/icon.svg")
+        if local != text:
+            page.write_text(local, encoding="utf-8", newline="\n")
+    crates = [
+        d.name for d in sorted(root.iterdir()) if (d / "index.html").is_file() and d.name.startswith("chronograph")
+    ]
+    links = "".join(f'<li><a href="{c}/index.html"><code>{c}</code></a></li>' for c in crates)
+    body = f"<h1>Rust API</h1><p>The documentation of the crates, written by rustdoc:</p><ul>{links}</ul>"
+    write(root / "index.html", page_html("rustdoc/index.html", "Rust API — Chronograph", body, "", ""))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -309,10 +615,14 @@ def main(argv: list[str] | None = None) -> int:
     out.mkdir(parents=True, exist_ok=True)
     for sub in ("assets", "demo", "playground"):
         shutil.copytree(ROOT / "site" / sub, out / sub, dirs_exist_ok=True)
-    for source in PAGES:
-        render(source, out)
+        for file in (ROOT / "site" / sub).rglob("*.html"):
+            static_page(out / file.relative_to(ROOT / "site"), out)
+    modules = api_reference.collect()
+    index = [entry for source in PAGES for entry in render(source, out, modules)]
+    index += [entry for module in modules for entry in render_reference(module, modules, out)]
+    write(out / "assets" / "search.json", json.dumps(index, ensure_ascii=False, separators=(",", ":")))
     if RUSTDOC.exists():
-        shutil.copytree(RUSTDOC, out / "rustdoc", dirs_exist_ok=True)
+        copy_rustdoc(out)
     else:
         print("warning: target/doc missing; run `cargo doc --no-deps -p chronograph-core` first", file=sys.stderr)
     playground = out / "playground"

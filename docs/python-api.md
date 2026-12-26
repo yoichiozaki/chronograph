@@ -1,4 +1,4 @@
-# Python API reference
+# Python API guide
 
 ```python
 import chronograph as cg
@@ -6,8 +6,16 @@ import chronograph as cg
 
 Everything below is importable from `chronograph`. Type information ships with the package
 (`py.typed`, stubs for the native module), and `mypy --strict` checks the examples and tests
-against the installed wheel. Behaviour is specified in [semantics](semantics.md); this page lists
-the members. Every code block on this page runs in the test suite (`tests/python/test_docs.py`).
+against the installed wheel. Behaviour is specified in [semantics](semantics.md); this page goes
+through the members by subject. The API reference on the documentation site has the signature, types,
+defaults and description of every public name:
+[chronograph](https://yoichiozaki.github.io/chronograph/docs/reference/chronograph.html),
+[algorithms](https://yoichiozaki.github.io/chronograph/docs/reference/algorithms.html),
+[generators](https://yoichiozaki.github.io/chronograph/docs/reference/generators.html),
+[rdf](https://yoichiozaki.github.io/chronograph/docs/reference/rdf.html),
+[sparql](https://yoichiozaki.github.io/chronograph/docs/reference/sparql.html),
+[shacl](https://yoichiozaki.github.io/chronograph/docs/reference/shacl.html) and
+[ontology](https://yoichiozaki.github.io/chronograph/docs/reference/ontology.html). Every code block on this page runs in the test suite (`tests/python/test_docs.py`).
 
 ## Building and editing: `Graph`
 

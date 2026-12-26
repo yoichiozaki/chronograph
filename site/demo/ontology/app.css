@@ -8,9 +8,6 @@
 }
 
 main.studio { max-width: 1320px; padding-top: 1rem; }
-.top nav a[aria-current="page"] { font-weight: 700; text-decoration: underline; text-underline-offset: 4px; }
-.skip { position: absolute; left: -999px; top: .5rem; z-index: 20; background: var(--panel); padding: .4rem .8rem; border-radius: 8px; }
-.skip:focus { left: .5rem; }
 
 /* hero */
 .hero { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 1.5rem; align-items: start; }

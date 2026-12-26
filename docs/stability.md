@@ -9,7 +9,8 @@ wheels also carry the notices of the Rust code compiled into them
 ([THIRD-PARTY-NOTICES.txt](../THIRD-PARTY-NOTICES.txt)). When published, the registry names will
 be `chronograph-vg` on PyPI (import name `chronograph`) and `chronograph-core` on crates.io; the
 registries' `chronograph` packages are unrelated projects ([decisions](decisions.md), items 36 and
-37). Everything below describes the engineering policy that applies once releases are published.
+37). What is left to do before a release is on the [release checklist](release-checklist.md).
+Everything below describes the engineering policy that applies once releases are published.
 
 ## Versioning
 
