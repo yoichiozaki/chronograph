@@ -41,8 +41,7 @@ Versioned knowledge graphs, live queries and exact optimization
   `Update`, `QueryOptions`, `UpdateOptions`, `QueryResult`, `Solutions`, `UpdateStats`).
   Python: `chronograph.sparql` (`query`, `update`, `to_json`, `Solutions`, `Triples`,
   `UpdateResult`). WebAssembly: `sparql_query` and `sparql_update`. The W3C SPARQL 1.1 query and
-  update tests are vendored with their license (520 of 524 pass; the 4 CSV results tests are
-  excluded), rdflib's SPARQL engine is the oracle of generated queries and updates, and
+  update tests are vendored with their license (all 524 pass), rdflib's SPARQL engine is the oracle of generated queries and updates, and
   `chronograph-bench sparql` measures basic graph patterns, property paths and updates on
   1,090,000 generated triples.
 - **Incremental Datalog** ([docs/datalog.md](docs/datalog.md); [decision 65](docs/decisions.md)):
@@ -211,6 +210,9 @@ Versioned knowledge graphs, live queries and exact optimization
 - **An icon** ([`site/assets/icon.svg`](site/assets/icon.svg); [decision 77](docs/decisions.md)):
   a stopwatch that is a graph. It stands in the README, on every page of the documentation site
   and the Rust API, in browser tabs and on home screens, and on the card that shared links show.
+- **SPARQL results as XML, CSV and TSV** ([docs](docs/sparql.md#results-formats)): `to_xml`, `to_csv`
+  and `to_tsv` beside `to_json` in Rust and Python, `format` of `sparql_query` in WebAssembly. All
+  524 vendored W3C tests pass now, those of the CSV format included.
 - **Verification in 0.5**: 64 new mutation controls (116 in all), each caught by a named test, and
   a check in the quick profile that every one of them still applies to the sources;
   the W3C RDF, RDFC-1.0, SHACL and SPARQL test suites and an openCypher TCK subset vendored with

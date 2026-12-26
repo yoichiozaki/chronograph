@@ -1,16 +1,16 @@
 //! The W3C SPARQL 1.1 test suite (the vendored subset in `tests/data/w3c-sparql`): syntax tests
 //! for queries and updates, query evaluation tests (results in the XML, JSON and TSV results
-//! formats, graphs in Turtle) and update evaluation tests.
+//! formats, graphs in Turtle), update evaluation tests and tests of the CSV results format.
 //!
-//! Every test listed in a manifest runs. The tests in `EXCLUDED` are expected to fail, each for
-//! the reason given; the run fails if any other test fails, if an excluded test passes (the
-//! list must stay exact), or if the numbers of tests of each kind change.
+//! Every test listed in a manifest runs, and the run fails if one fails or if the numbers of
+//! tests of each kind change. The result of every query evaluation test is also written in the
+//! XML, JSON and TSV formats and read back.
 //!
 //! The harness reads manifests and data with Chronograph's own RDF parsers (verified by the
 //! W3C RDF suites), and the results formats with small readers below. Solutions are compared
 //! as multisets, up to a renaming of blank nodes; graphs by RDFC-1.0 isomorphism.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use chronograph_core::rdf::{
@@ -59,16 +59,6 @@ const SUITES: &[&str] = &[
     "drop",
     "move",
     "update-silent",
-];
-
-const CSV: &str = "the CSV results format is not implemented (results are typed rows and JSON)";
-
-/// Tests expected to fail, by `directory/name`, with the reason.
-const EXCLUDED: &[(&str, &str)] = &[
-    ("csv-tsv-res/csv01", CSV),
-    ("csv-tsv-res/csv02", CSV),
-    ("csv-tsv-res/csv03", CSV),
-    ("csv-tsv-res/csv04", CSV),
 ];
 
 fn data_dir() -> PathBuf {
@@ -543,7 +533,8 @@ fn tsv(text: &str) -> Expected {
         .collect();
     let mut rows = Vec::new();
     for line in lines {
-        if line.is_empty() {
+        // With one variable an empty line is a solution that leaves it unbound.
+        if line.is_empty() && header.len() != 1 {
             continue;
         }
         let mut row = Row::new();
@@ -555,6 +546,84 @@ fn tsv(text: &str) -> Expected {
         rows.push(row);
     }
     Expected::Solutions(rows)
+}
+
+/// The lines of a CSV document (RFC 4180, with LF or CRLF).
+fn csv(text: &str) -> Vec<Vec<String>> {
+    let mut lines = vec![vec![String::new()]];
+    let mut chars = text.chars().peekable();
+    let mut quoted = false;
+    while let Some(c) = chars.next() {
+        let line = lines.last_mut().unwrap();
+        match c {
+            '"' if quoted && chars.peek() == Some(&'"') => {
+                chars.next();
+                line.last_mut().unwrap().push('"');
+            }
+            '"' => quoted = !quoted,
+            c if quoted => line.last_mut().unwrap().push(c),
+            ',' => line.push(String::new()),
+            '\r' if chars.peek() == Some(&'\n') => {}
+            '\n' => lines.push(vec![String::new()]),
+            c => line.last_mut().unwrap().push(c),
+        }
+    }
+    assert_eq!(
+        lines.pop(),
+        Some(vec![String::new()]),
+        "no line break at the end"
+    );
+    lines
+}
+
+/// Whether two CSV documents are equal up to a renaming of blank nodes.
+fn same_csv(a: &str, b: &str) -> bool {
+    let (a, b) = (csv(a), csv(b));
+    let (mut map, mut rev) = (HashMap::new(), HashMap::new());
+    a.len() == b.len()
+        && a.iter().zip(&b).all(|(x, y)| {
+            x.len() == y.len()
+                && x.iter().zip(y).all(|(x, y)| {
+                    if x.starts_with("_:") && y.starts_with("_:") {
+                        map.entry(x.clone()).or_insert_with(|| y.clone()) == y
+                            && rev.entry(y.clone()).or_insert_with(|| x.clone()) == x
+                    } else {
+                        x == y
+                    }
+                })
+        })
+}
+
+/// Writes a result in every format that can hold it and reads it back.
+fn formats_round_trip(result: &QueryResult) -> Result<(), String> {
+    let text = |r: chronograph_core::Result<String>| r.map_err(|e| format!("not written: {e}"));
+    let xml = srx(&text(result.to_xml())?);
+    let json = srj(&text(result.to_json())?);
+    if let Some(b) = result.boolean() {
+        let same = |e: &Expected| matches!(e, Expected::Boolean(x) if *x == b);
+        return if same(&xml) && same(&json) {
+            Ok(())
+        } else {
+            Err(format!("{b} came back as {xml:?} and {json:?}"))
+        };
+    }
+    let rows = rows_of(result).expect("solutions");
+    let tsv = tsv(&text(result.to_tsv())?);
+    for (format, read) in [("XML", xml), ("JSON", json), ("TSV", tsv)] {
+        match read {
+            Expected::Solutions(got) if got == rows => {}
+            got => return Err(format!("{format}: wrote {rows:?}\n read {got:?}")),
+        }
+    }
+    let lines = csv(&text(result.to_csv())?);
+    if lines.len() != rows.len() + 1 {
+        return Err(format!(
+            "CSV: {} lines for {} rows",
+            lines.len(),
+            rows.len()
+        ));
+    }
+    Ok(())
 }
 
 fn expected(iri: &str) -> Expected {
@@ -841,7 +910,6 @@ fn result_graph(result: &QueryResult) -> Option<Dataset> {
 struct Report {
     counts: BTreeMap<String, (usize, usize)>,
     failures: Vec<(String, String)>,
-    passed_excluded: Vec<String>,
 }
 
 fn options(base: &str) -> QueryOptions {
@@ -896,7 +964,7 @@ fn run_test(m: &Manifest, kind: &str, action: &Term, result: Option<&Term>) -> R
                 _ => Ok(()),
             }
         }
-        "QueryEvaluationTest" => {
+        "QueryEvaluationTest" | "CSVResultFormatTest" => {
             let q = m.object(action, &format!("{QT}query")).expect("qt:query");
             let qi = iri_of(&q);
             let data = graph_data(
@@ -911,8 +979,25 @@ fn run_test(m: &Manifest, kind: &str, action: &Term, result: Option<&Term>) -> R
             let actual = query
                 .run(&snapshot, &options(qi))
                 .map_err(|e| format!("run: {e}"))?;
-            let want = expected(iri_of(result.expect("mf:result")));
-            match want {
+            let want = iri_of(result.expect("mf:result"));
+            if kind == "CSVResultFormatTest" {
+                let (want, got) = (read(want), actual.to_csv().map_err(|e| e.to_string())?);
+                // The last test asks for CRLF, the others accept it.
+                let same = if want.contains('\r') {
+                    want == got
+                } else {
+                    same_csv(&want, &got)
+                };
+                return if same {
+                    Ok(())
+                } else {
+                    Err(format!("expected {want:?}\n got {got:?}"))
+                };
+            }
+            if actual.triples().is_none() {
+                formats_round_trip(&actual)?;
+            }
+            match expected(want) {
                 Expected::Boolean(b) => {
                     if actual.boolean() == Some(b) {
                         Ok(())
@@ -993,16 +1078,13 @@ fn run_test(m: &Manifest, kind: &str, action: &Term, result: Option<&Term>) -> R
                 ))
             }
         }
-        "CSVResultFormatTest" => Err("the CSV results format is not implemented".into()),
         other => Err(format!("unknown test type {other}")),
     }
 }
 
 #[test]
 fn w3c_sparql11_suite() {
-    let excluded: HashMap<&str, &str> = EXCLUDED.iter().copied().collect();
     let mut report = Report::default();
-    let mut seen_excluded = HashSet::new();
     for dir in SUITES {
         let (m, manifest_iri) = Manifest::load(dir);
         let manifest = Term::iri(&manifest_iri).unwrap();
@@ -1034,46 +1116,25 @@ fn w3c_sparql11_suite() {
             });
             let entry = report.counts.entry(kind.clone()).or_default();
             entry.0 += 1;
-            match (outcome, excluded.get(name.as_str())) {
-                (Ok(()), None) => entry.1 += 1,
-                (Ok(()), Some(_)) => report.passed_excluded.push(name.clone()),
-                (Err(_), Some(_)) => {
-                    seen_excluded.insert(name.clone());
-                }
-                (Err(e), None) => report.failures.push((name.clone(), e)),
+            match outcome {
+                Ok(()) => entry.1 += 1,
+                Err(e) => report.failures.push((name.clone(), e)),
             }
         }
     }
     let total: usize = report.counts.values().map(|c| c.0).sum();
     let passed: usize = report.counts.values().map(|c| c.1).sum();
-    eprintln!(
-        "W3C SPARQL 1.1: {passed} of {total} tests pass, {} excluded",
-        seen_excluded.len()
-    );
+    eprintln!("W3C SPARQL 1.1: {passed} of {total} tests pass");
     for (k, (n, p)) in &report.counts {
         eprintln!("  {k}: {p} of {n}");
     }
     for (name, why) in &report.failures {
         eprintln!("FAIL {name}: {why}");
     }
-    for name in &report.passed_excluded {
-        eprintln!("PASSES BUT EXCLUDED {name}");
-    }
-    for (name, _) in EXCLUDED {
-        if !seen_excluded.contains(*name) && !report.passed_excluded.contains(&name.to_string()) {
-            eprintln!("EXCLUDED BUT NOT FOUND {name}");
-        }
-    }
     assert!(
         report.failures.is_empty(),
         "{} tests fail",
         report.failures.len()
-    );
-    assert!(report.passed_excluded.is_empty(), "excluded tests pass");
-    assert_eq!(
-        seen_excluded.len(),
-        EXCLUDED.len(),
-        "excluded tests not found"
     );
     // The numbers of tests of each kind, also counted independently with rdflib (see
     // tests/python/test_sparql.py).
@@ -1094,5 +1155,5 @@ fn w3c_sparql11_suite() {
             ("UpdateEvaluationTest", 94),
         ]
     );
-    assert_eq!((total, passed), (524, 520));
+    assert_eq!((total, passed), (524, 524));
 }

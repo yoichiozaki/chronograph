@@ -47,8 +47,10 @@ comparisons, checked against the specification and pinned by
 from __future__ import annotations
 
 import collections
+import csv
 import datetime
 import decimal
+import io
 import itertools
 import json
 import logging
@@ -59,6 +61,7 @@ import threading
 import unittest
 from collections.abc import Callable, Iterable
 from typing import Any
+from xml.etree import ElementTree
 
 import chronograph as cg
 from chronograph import rdf, sparql
@@ -73,6 +76,7 @@ except ImportError:  # pragma: no cover - requirements-test.txt installs rdflib
 
 EX = "http://example.org/"
 XSD = rdf.XSD
+RESULTS = "{http://www.w3.org/2005/sparql-results#}"
 UTC = datetime.UTC
 W3C = (
     pathlib.Path(__file__).resolve().parents[2]
@@ -196,6 +200,81 @@ class Queries(unittest.TestCase):
         self.assertEqual(json.loads(sparql.to_json(True)), {"head": {}, "boolean": True})
         with self.assertRaises(cg.InvalidValueError):
             sparql.to_json(sparql.query(s, "CONSTRUCT WHERE { ?s ?p ?o }"))  # type: ignore[arg-type]
+
+    def test_csv_tsv_and_xml_formats_read_back(self) -> None:
+        texts = ["", "plain", "a,b", 'say "hi"', "two\nlines\r\n", "tab\there", "<&>]]>", "=1+1", "ü 猫 \U0001f600"]
+        lines = [f"<{EX}s{i}> <{EX}text> {rdf.literal(t)} .\n" for i, t in enumerate(texts)]
+        lines += [f'<{EX}s{i}> <{EX}text> "chat"@fr .\n' for i in range(3)]
+        numbers = [("7", "integer"), ("-1.50", "decimal"), ("5.", "decimal"), ("1E3", "double"), ("INF", "double")]
+        lines += [f'<{EX}s{i}> <{EX}n> "{n}"^^<{XSD}{kind}> .\n' for i, (n, kind) in enumerate(numbers)]
+        lines += [f"<{EX}s0> <{EX}to> _:b .\n"]
+        s = rdf.parse("".join(lines), "nt")
+        q = f"SELECT ?s ?t ?n ?b {{ ?s <{EX}text> ?t OPTIONAL {{ ?s <{EX}n> ?n }} OPTIONAL {{ ?s <{EX}to> ?b }} }}"
+        rows = sparql.query(s, q)
+        assert isinstance(rows, sparql.Solutions)
+        self.assertEqual(len(rows), 12)
+
+        header, *body = csv.reader(io.StringIO(rows.to_csv(), newline=""))
+        self.assertEqual(header, ["s", "t", "n", "b"])
+        self.assertTrue(rows.to_csv().endswith("\r\n"))
+
+        def plain(node: str | None) -> str:
+            if node is None:
+                return ""
+            t = rdf.term(node)
+            return t.value if t.kind == "literal" else node
+
+        self.assertEqual(body, [[plain(t) for t in row] for row in rows.rows])
+
+        # TSV: every cell is a term of Turtle, on one line.
+        first, *cells = rows.to_tsv().removesuffix("\n").split("\n")
+        self.assertEqual(first, "?s\t?t\t?n\t?b")
+        for line, row in zip(cells, rows.rows, strict=True):
+            for cell, node in zip(line.split("\t"), row, strict=True):
+                if node is None or node.startswith("_:"):
+                    self.assertEqual(cell, node or "")
+                    continue
+                back = sparql.query(rdf.parse(f"<{EX}x> <{EX}y> {cell} .", "turtle"), "SELECT ?o { ?s ?p ?o }")
+                assert isinstance(back, sparql.Solutions)
+                self.assertEqual(back.value(), node)
+
+        def value(e: ElementTree.Element) -> str:
+            kind = e.tag.removeprefix(RESULTS)
+            text = e.text or ""
+            if kind == "literal":
+                lang = e.get("{http://www.w3.org/XML/1998/namespace}lang")
+                return rdf.literal(text, language=lang, datatype=e.get("datatype"))
+            return {"uri": "", "bnode": "_:"}[kind] + text
+
+        root = ElementTree.fromstring(rows.to_xml())
+        self.assertEqual([v.get("name") for v in root.iter(RESULTS + "variable")], ["s", "t", "n", "b"])
+        read = [{str(b.get("name")): value(b[0]) for b in r} for r in root.iter(RESULTS + "result")]
+        self.assertEqual(read, list(rows))
+        self.assertEqual(sparql.to_xml(rows), rows.to_xml())
+
+        yes = ElementTree.fromstring(sparql.to_xml(True)).find(RESULTS + "boolean")
+        assert yes is not None
+        self.assertEqual(yes.text, "true")
+        with self.assertRaises(cg.InvalidValueError):
+            sparql.to_xml(sparql.query(s, "CONSTRUCT WHERE { ?s ?p ?o }"))  # type: ignore[arg-type]
+        control = sparql.Solutions(("x",), ((rdf.literal("bell\x07"),),))
+        with self.assertRaisesRegex(cg.InvalidValueError, r"U\+0007"):
+            control.to_xml()
+        self.assertEqual(control.to_csv(), "x\r\nbell\x07\r\n")
+
+    @unittest.skipIf(rdflib is None, "rdflib is not installed")
+    def test_rdflib_reads_the_formats(self) -> None:
+        s = _snapshot()
+        rows = sparql.query(s, "SELECT ?s ?p ?o ?none { ?s ?p ?o }")
+        assert isinstance(rows, sparql.Solutions)
+        want = [tuple(_rdflib_term(t) for t in row) for row in rows.rows]
+        for format, text in (("xml", rows.to_xml()), ("tsv", rows.to_tsv()), ("json", rows.to_json())):
+            with self.subTest(format):
+                got: Any = rdflib.query.Result.parse(io.BytesIO(text.encode()), format=format)
+                self.assertEqual([str(v) for v in got.vars], list(rows.variables))
+                # rdflib renames blank nodes when it reads TSV.
+                keep = [[None if isinstance(t, rdflib.BNode) else t for t in row] for row in (list(b) for b in got)]
+                self.assertEqual(keep, [[None if isinstance(t, rdflib.BNode) else t for t in row] for row in want])
 
     def test_order_without_order_by_depends_only_on_content(self) -> None:
         lines = [f"<{EX}n{i % 7}> <{EX}p{i % 3}> <{EX}n{(i * 5) % 11}> .\n" for i in range(60)]

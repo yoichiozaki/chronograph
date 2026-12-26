@@ -1,5 +1,5 @@
 //! Query results: solutions as typed rows of RDF terms, booleans and graphs, and the SPARQL 1.1
-//! Query Results JSON Format.
+//! Query Results JSON Format (the other formats are in `formats`).
 
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
@@ -94,11 +94,7 @@ impl QueryResult {
         match self {
             QueryResult::Solutions(s) => Ok(s.to_json()),
             QueryResult::Boolean(b) => Ok(format!("{{\"head\":{{}},\"boolean\":{b}}}")),
-            QueryResult::Graph(_) => Err(Error::InvalidArgument(
-                "CONSTRUCT and DESCRIBE results are graphs, not result sets: write them with \
-                 rdf::write or make a snapshot with to_snapshot"
-                    .into(),
-            )),
+            QueryResult::Graph(_) => Err(not_a_result_set()),
         }
     }
 
@@ -146,6 +142,15 @@ impl QueryResult {
     pub fn to_snapshot(&self, message: &str) -> Result<Snapshot> {
         rdf::from_dataset(&self.to_dataset()?, None, message)
     }
+}
+
+/// Why a graph has no results format.
+pub(super) fn not_a_result_set() -> Error {
+    Error::InvalidArgument(
+        "CONSTRUCT and DESCRIBE results are graphs, not result sets: write them with \
+         rdf::write or make a snapshot with to_snapshot"
+            .into(),
+    )
 }
 
 pub(crate) fn json_string(out: &mut String, s: &str) {
