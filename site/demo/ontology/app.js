@@ -3,7 +3,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { ChronographError, load } from "../../playground/chronograph.js";
+import { ChronographError, Float64, load } from "../../playground/chronograph.js";
 import { formatValue } from "../../playground/values.js";
 import { FRAMES, watchFrames } from "../frames.js";
 import { curie, EQUIVALENT_CLASS, exactText, literalTag, MAIN, numeric, parseLiteral, parseParams, SH, SHOWN, Studio } from "./studio.js";
@@ -895,7 +895,7 @@ function cell(x, { literals, rdf = false }) {
     return x === "" ? h("span", { class: "muted" }, "(no text)") : h("span", { class: "literal" }, x);
   }
   if (typeof x === "bigint" || Number.isSafeInteger(x)) return Object.is(x, -0) ? "-0.0" : fmt(x);
-  if (typeof x === "object") return h("span", { class: "mono small" }, formatValue(x));
+  if (typeof x === "object" && !(x instanceof Float64)) return h("span", { class: "mono small" }, formatValue(x));
   return formatValue(x);
 }
 
