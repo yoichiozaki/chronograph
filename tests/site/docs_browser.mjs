@@ -43,6 +43,17 @@ await browserChecks(
       t.check(`the header takes ${size[0] > 760 ? "one line" : "two lines"} at ${size[0]} pixels`, tall.length === 0, tall.join(", "));
     }
 
+    // Systems differ in their fonts: a wide one must not break the header into more lines.
+    for (const path of ["docs/library.html", "demo/constellation/index.html", "playground/index.html"]) {
+      await t.emulate({ size: [360, 740] });
+      await go(path);
+      const height = await t.evaluate(`(() => {
+        document.head.append(Object.assign(document.createElement("style"), { textContent: "body, .top * { font-family: Verdana, 'DejaVu Sans', sans-serif !important }" }));
+        return document.querySelector(".top").getBoundingClientRect().height;
+      })()`);
+      t.check(`the header of ${path} takes two lines on a phone in a wide font`, height <= 100, `${height}`);
+    }
+
     // 2. A link to a section shows its heading.
     for (const size of [[1440, 900], [667, 375], [390, 844]]) {
       await t.emulate({ size });

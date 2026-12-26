@@ -112,9 +112,15 @@ a.api-link:hover code { text-decoration: underline; }
   html { scroll-padding-top: .5rem; }
   .top { position: static; padding: .5rem 1rem; }
   .top nav { order: 3; width: 100%; gap: .2rem clamp(.5rem, 3vw, 1.1rem); font-size: .9rem; }
-  .search { flex: 1 1 10rem; }
+  .search { flex: 1 1 6rem; min-width: 0; }
   .shell, .foot { padding-left: 1rem; padding-right: 1rem; }
   .doc img[align=right] { width: 5rem; margin: 0 0 .4rem 1rem; }
+}
+@media (max-width: 480px) {
+  /* The name beside the icon leads to the same page as the first link: with a wide font there is no
+     room for both. */
+  .top nav > a:first-child { display: none; }
+  .top nav { font-size: .86rem; }
 }
 @media print {
   .top, .side, .toc, .skip { display: none; }
