@@ -569,6 +569,9 @@ Versioned knowledge graphs, live queries and exact optimization
   `LimitExceededError` that names the argument, in the library, the generators, `datalog`, RDF,
   SPARQL, the ontology toolkit and `Repository.transaction` as in `commit`; most were a plain
   `OverflowError`. `True` and `False` are no numbers: `TypeError` (#384).
+- **Python: an instance of a subclass of `int`** is the number it stores. Weights and the values of an
+  A* heuristic were read through methods that a subclass can override. `max_iterations` of `pagerank`
+  and `label_propagation` takes NumPy's integers, as the other parameters do (#502).
 - **Python: results and alignments.** `Correspondence.triple` turned an unknown relation such as
   `"=="` into an inverted subclass axiom; it is an `InvalidValueError` now, like an unknown kind or
   vocabulary and a confidence that is no finite number. `column()`, `value()` and `score()` of

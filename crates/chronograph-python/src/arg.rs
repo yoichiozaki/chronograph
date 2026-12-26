@@ -10,7 +10,8 @@ use std::fmt::Display;
 
 use pyo3::exceptions::{PyOverflowError, PyTypeError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyInt};
+use pyo3::sync::PyOnceLock;
+use pyo3::types::{PyBool, PyInt, PyType};
 
 use crate::{exc, type_name};
 
@@ -33,34 +34,54 @@ fn out_of_range(name: &dyn Display, range: &str) -> PyErr {
     exc::LimitExceededError::new_err((format!("{name} must be in {range}"),))
 }
 
+/// The int that Python takes `obj` for (``operator.index``): what an int stores, whatever a subclass of
+/// ``int`` overrides, or what ``__index__`` of the type returns, whose exceptions come through. No
+/// method of the result is a caller's.
+pub(crate) fn index<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyInt>> {
+    static INDEX: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    if let Ok(int) = obj.cast_exact::<PyInt>() {
+        return Ok(int.clone());
+    }
+    let int = INDEX.import(obj.py(), "operator", "index")?.call1((obj,))?;
+    Ok(int.cast_into()?)
+}
+
+/// The class that defines the special method `method` of `obj`. Python looks for it in the type and
+/// its bases, not in the object.
+fn definer<'py>(obj: &Bound<'py, PyAny>, method: &str) -> PyResult<Option<Bound<'py, PyType>>> {
+    for class in obj.get_type().mro() {
+        if class.getattr("__dict__")?.contains(method)? {
+            return Ok(Some(class.cast_into()?));
+        }
+    }
+    Ok(None)
+}
+
+/// [`index`] of an argument that must be `kind` (an int or a number), which ``True`` is not.
+fn to_int<'py>(
+    obj: &Bound<'py, PyAny>,
+    name: &dyn Display,
+    kind: &str,
+) -> PyResult<Bound<'py, PyInt>> {
+    if obj.is_instance_of::<PyBool>() {
+        return Err(wrong_type(obj, name, kind));
+    }
+    index(obj).map_err(|e| match definer(obj, "__index__") {
+        Ok(None) => wrong_type(obj, name, kind),
+        _ => e,
+    })
+}
+
 /// Reads an int, or an object that stands for one (``__index__``, which NumPy's integers have).
 fn integer<'py, T>(obj: &Bound<'py, PyAny>, name: &dyn Display, range: &str) -> PyResult<T>
 where
     T: for<'a> FromPyObject<'a, 'py, Error = PyErr>,
 {
-    let wrong_type = || wrong_type(obj, name, "an int");
-    if obj.is_instance_of::<PyBool>() {
-        return Err(wrong_type());
-    }
-    let int = if obj.is_instance_of::<PyInt>() {
-        obj.clone()
-    } else {
-        let index = obj.getattr("__index__").map_err(|_| wrong_type())?;
-        let int = index.call0().map_err(|e| {
-            if e.is_instance_of::<PyTypeError>(obj.py()) {
-                wrong_type()
-            } else {
-                e
-            }
-        })?;
-        if !int.is_instance_of::<PyInt>() {
-            return Err(wrong_type());
-        }
-        int
-    };
-    // Nothing but the conversion runs from here on, so a failure means the range, whatever its class:
-    // for a negative number in 128 unsigned bits that depends on the ABI of the build.
-    int.extract::<T>().map_err(|_| out_of_range(name, range))
+    // The conversion of a plain int fails for its size only, whatever the class of the exception: for a
+    // negative number in 128 unsigned bits that depends on the ABI of the build.
+    to_int(obj, name, "an int")?
+        .extract::<T>()
+        .map_err(|_| out_of_range(name, range))
 }
 
 macro_rules! integers {

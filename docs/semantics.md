@@ -1201,7 +1201,13 @@ below, is a `ChronographError` and also an instance of the built-in exception in
 code written against the built-ins keeps working. Two kinds of exceptions are not
 `ChronographError`s: arguments of the wrong type raise the built-in `TypeError` (the first rows),
 and exceptions raised by your own code that Chronograph runs (an iterable being consumed, the
-function of `local_index`, the `edit` function of `Repository.update`) propagate unchanged.
+function of `local_index`, the `edit` function of `Repository.update`, `__index__` of a number)
+propagate unchanged.
+
+An `int` parameter such as a size, a limit, a seed or a timestamp also takes an object that Python
+takes for an int (`operator.index`): one whose type has `__index__`, as NumPy's integers do. An
+attribute of the object with that name does not count. The numbers in a graph, a query or a program
+(weights, attribute values, parameters, facts) must be `int` or `float` objects themselves.
 
 | Situation | Rust `Error` | Python |
 |---|---|---|

@@ -63,7 +63,8 @@ fn to_term(obj: &Bound<'_, PyAny>) -> PyResult<Term> {
         return Ok(Term::Bool(b.is_true()));
     }
     if obj.is_instance_of::<PyInt>() {
-        return obj.extract::<i128>().map(Term::Int).map_err(|_| {
+        let int = arg::index(obj)?.extract::<i128>();
+        return int.map(Term::Int).map_err(|_| {
             exc::LimitExceededError::new_err(("Datalog integers must fit in 128 bits",))
         });
     }

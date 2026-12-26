@@ -16,14 +16,16 @@ use pyo3::types::{
     PyBool, PyBytes, PyDict, PyFloat, PyInt, PyIterator, PyList, PyMapping, PyString, PyTuple,
 };
 
-use crate::{IntoPyResult, PySnapshot, check_id, exc, quoted, type_name};
+use crate::{IntoPyResult, PySnapshot, arg, check_id, exc, quoted, type_name};
 
+/// The number that `obj`, an ``int`` or an instance of a subclass, stores.
 fn int_to_big(obj: &Bound<'_, PyAny>) -> PyResult<BigInt> {
-    if let Ok(v) = obj.extract::<i64>() {
+    let int = arg::index(obj)?;
+    if let Ok(v) = int.extract::<i64>() {
         return Ok(BigInt::from(v));
     }
-    let negative = obj.lt(0)?;
-    let magnitude = obj.call_method0("__abs__")?;
+    let negative = int.lt(0)?;
+    let magnitude = int.call_method0("__abs__")?;
     let bits: u64 = magnitude.call_method0("bit_length")?.extract()?;
     let bytes = magnitude.call_method1("to_bytes", (bits.div_ceil(8), "little"))?;
     Ok(BigInt::from_le_bytes(
