@@ -1371,3 +1371,34 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       the mappings and their order are the same as before.
     - **Sizes are checked before the work**, for operators as for generators, and layouts return finite
       coordinates or an error, whatever the graph.
+80. **Documents and patterns that somebody else wrote (0.5, #343, #345, #360, #361, #367, #368,
+    #428–#431).** RDF documents and regular expressions come from strangers. What they contain must
+    not end the process or take its memory, and must not be confused with what is there already.
+    - **The pattern compiler has no tree.** It emits the program as it reads, with the open groups on
+      a stack of its own, so nothing recurses and the limit of 128 levels does not depend on the stack
+      of a thread or of WebAssembly. A counter in the recursive parser came first, and a debug build
+      still overflowed 1 MiB at 128 levels.
+    - **A replacement pays for the groups it uses.** The matcher finds all matches in one pass and
+      carries only the positions that the replacement names, at most 16 MiB of them. Positions of all
+      groups for every instruction, the usual way for such an engine, let 48 KB of pattern ask for
+      37 GB. Rejected: a limit on the number of groups (it would refuse harmless patterns).
+    - **The text of the Recommendation decides about `$01`.** It takes all digits after the `$` as one
+      number, so this is group 1. Saxon reads it so only for patterns with more than nine groups;
+      following it would have made the meaning depend on the pattern.
+    - **What is written can be read.** The parser counts brackets and triple terms together, and the
+      writer now asks how deep the parser will find itself: a blank node that would nest too deep
+      gets its label. For the same reason `rdf:reifies` is no attribute key: the annotation would come
+      back as something else. Rejected: a higher limit for the reader (documents that other programs
+      write would still end somewhere, and the writer would have to know where).
+    - **An append is the RDF merge.** `append_into` gives the document's blank nodes new labels and
+      brings the merged dataset under the mapping as a whole, with the code of `load_into`: the result
+      depends on the statements, not on the way they came. Two annotations of one triple stay two
+      reifiers, because uniting their attributes would invent a statement and choosing one would lose
+      the other. The price is one pass over the workspace. Rejected: adding edges in place (whether
+      an annotation folds, and which copy a blank node is, depends on the rest of the dataset; ground
+      triples have SPARQL's `INSERT DATA`), and leaving out blank nodes that seem to say nothing new
+      (nobody can tell from outside whether two persons with one name are one).
+    - **A new blank node has a label that occurs nowhere**: reifiers, `BNODE()`, templates and SHACL
+      reports ask about nodes, the inside of triple terms and names of graphs. The first query that
+      creates a blank node on a version therefore reads its edges once. Rejected: random labels
+      (results would differ between runs) and a reserved prefix (documents may use any label).

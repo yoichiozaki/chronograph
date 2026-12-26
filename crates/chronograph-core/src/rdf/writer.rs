@@ -9,8 +9,8 @@ use std::fmt::Write as _;
 use super::dataset::Dataset;
 use super::iri::Prefixes;
 use super::term::{
-    BaseDirection, Literal, Quad, RDF_FIRST, RDF_NIL, RDF_REIFIES, RDF_REST, RDF_TYPE, Term,
-    write_escaped,
+    BaseDirection, Literal, MAX_NESTING, Quad, RDF_FIRST, RDF_NIL, RDF_REIFIES, RDF_REST, RDF_TYPE,
+    Term, write_escaped,
 };
 use super::xsd;
 use crate::error::{Error, Result};
@@ -25,8 +25,9 @@ pub(crate) fn ntriples(dataset: &Dataset) -> Result<String> {
     Ok(dataset.to_nquads())
 }
 
-/// Deepest nesting of `[ ... ]`, `( ... )` and `{| ... |}` the Turtle writer produces; deeper
-/// blank nodes are written with their labels.
+/// Deepest nesting of `[ ... ]`, `( ... )` and `{| ... |}` the Turtle writer produces, for the
+/// sake of its readers; deeper blank nodes are written with their labels. So are those whose
+/// brackets would take the triple terms inside them beyond [`MAX_NESTING`], which counts both.
 const MAX_INLINE: usize = 32;
 
 fn integer_syntax(s: &str) -> bool {
@@ -237,6 +238,9 @@ impl<'d> Writer<'d> {
             self.rdf12 = true;
             let mut bare = 0;
             for r in reifiers {
+                if !self.annotates(r) {
+                    continue;
+                }
                 let rows = self.usage[r]
                     .subject_of
                     .iter()
@@ -501,20 +505,26 @@ fn analyse<'d>(writer: &mut Writer<'d>) {
     bound_nesting(writer, &labels);
 }
 
-/// Blank nodes written in place (inline, collections, annotations) whose nesting would exceed
-/// [`MAX_INLINE`], or that only nest in each other (a cycle), get their labels instead.
+/// Blank nodes written in place (inline, collections, annotations) that would nest too deep (see
+/// [`MAX_INLINE`]), or that only nest in each other (a cycle), get their labels instead.
 fn bound_nesting<'d>(w: &mut Writer<'d>, labels: &[&'d str]) {
     let quads = w.quads;
     let all: Vec<usize> = (0..quads.len()).collect();
     let mut depth: HashMap<&'d str, usize> = HashMap::new();
     let mut stack: Vec<(&'d str, usize)> = Vec::new();
     for rows in all.chunk_by(|&a, &b| quads[a].subject == quads[b].subject) {
-        if matches!(
-            w.shape(&quads[rows[0]].subject),
-            Shape::Labelled | Shape::Free
-        ) {
-            stack.extend(w.nested(rows).into_iter().map(|c| (c, 1)));
-        }
+        let subject = &quads[rows[0]].subject;
+        // The brackets of a free blank node are a level of their own.
+        let level = match (w.shape(subject), blank(subject)) {
+            (Shape::Labelled, _) => 0,
+            (Shape::Free, Some(b)) if w.term_levels(b) < MAX_NESTING => 1,
+            (Shape::Free, Some(b)) => {
+                w.shapes.insert(b, Shape::Labelled);
+                0
+            }
+            _ => continue,
+        };
+        stack.extend(w.nested(rows).into_iter().map(|c| (c, level + 1)));
     }
     explore(w, &mut stack, &mut depth);
     // Nodes never reached nest only in each other: label the first of each such group.
@@ -544,7 +554,7 @@ fn explore<'d>(
         if depth.contains_key(b) {
             continue;
         }
-        if d > MAX_INLINE {
+        if d > MAX_INLINE || d + w.term_levels(b) > MAX_NESTING {
             // Too deep: written with its label at the top level instead.
             for top in w.demote(b) {
                 depth.insert(top, 0);
@@ -586,43 +596,54 @@ impl<'d> Writer<'d> {
                 out.push(b);
             }
             if let Some(rs) = self.annotations.get(&i) {
-                out.extend(rs.iter().copied());
+                out.extend(rs.iter().copied().filter(|r| self.annotates(r)));
             }
         }
         out
+    }
+
+    /// Whether the reifier `b` is written as an annotation, and has not got its label instead.
+    fn annotates(&self, b: &str) -> bool {
+        self.shapes.get(b) == Some(&Shape::Annotation)
+    }
+
+    /// The levels of the deepest triple term written directly inside the brackets of `b`.
+    fn term_levels(&self, b: &'d str) -> usize {
+        if self.shapes.get(b) == Some(&Shape::ListHead) {
+            let items = self.lists[b].iter();
+            return items.map(|t| t.nesting()).max().unwrap_or(0);
+        }
+        let annotates = self.annotates(b);
+        let rows = self.usage[b].subject_of.iter().map(|&i| &self.quads[i]);
+        rows.filter(|q| !(annotates && q.predicate.as_str() == RDF_REIFIES))
+            .map(|q| q.object.nesting())
+            .max()
+            .unwrap_or(0)
     }
 
     /// Writes `b` with its label at the top level from now on, with the cells of the
     /// collection it headed, if any; returns the nodes that are now top-level subjects.
     fn demote(&mut self, b: &'d str) -> Vec<&'d str> {
         let mut top = vec![b];
-        match self.shapes.get(b) {
-            Some(Shape::ListHead) => {
-                let mut cur = b;
-                loop {
-                    let rest = self.usage[cur]
-                        .subject_of
-                        .iter()
-                        .map(|&i| &self.quads[i])
-                        .find(|q| q.predicate.as_str() == RDF_REST)
-                        .and_then(|q| blank(&q.object));
-                    match rest {
-                        Some(next) if self.shapes.get(next) == Some(&Shape::ListCell) => {
-                            self.shapes.insert(next, Shape::Labelled);
-                            top.push(next);
-                            cur = next;
-                        }
-                        _ => break,
+        if self.shapes.get(b) == Some(&Shape::ListHead) {
+            let mut cur = b;
+            loop {
+                let rest = self.usage[cur]
+                    .subject_of
+                    .iter()
+                    .map(|&i| &self.quads[i])
+                    .find(|q| q.predicate.as_str() == RDF_REST)
+                    .and_then(|q| blank(&q.object));
+                match rest {
+                    Some(next) if self.shapes.get(next) == Some(&Shape::ListCell) => {
+                        self.shapes.insert(next, Shape::Labelled);
+                        top.push(next);
+                        cur = next;
                     }
-                }
-                self.lists.remove(b);
-            }
-            Some(Shape::Annotation) => {
-                for list in self.annotations.values_mut() {
-                    list.retain(|r| *r != b);
+                    _ => break,
                 }
             }
-            _ => {}
+            self.lists.remove(b);
         }
         self.shapes.insert(b, Shape::Labelled);
         top

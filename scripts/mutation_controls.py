@@ -86,6 +86,8 @@ RDF_TERM = "crates/chronograph-core/src/rdf/term.rs"
 RDF_LEX = "crates/chronograph-core/src/rdf/lex.rs"
 RDF_IRI = "crates/chronograph-core/src/rdf/iri.rs"
 RDF_XSD = "crates/chronograph-core/src/rdf/xsd.rs"
+RDF_WRITER = "crates/chronograph-core/src/rdf/writer.rs"
+RDF_TURTLE = "crates/chronograph-core/src/rdf/turtle.rs"
 STANDING = "crates/chronograph-core/src/query/standing/search.rs"
 STANDING_API = "crates/chronograph-core/src/query/standing/mod.rs"
 STANDING_STATE = "crates/chronograph-core/src/query/standing/state.rs"
@@ -790,11 +792,35 @@ MUTATIONS = [
         target="lib",
     ),
     Mutation(
+        "an attribute with the key rdf:reifies is written, and read back as triples",
+        RDF_MAPPING,
+        "    if key == RDF_REIFIES {",
+        "    if false {",
+        "rdf::tests::attributes_that_would_not_fold_back_are_rejected",
+        target="lib",
+    ),
+    Mutation(
+        "the reifier of an annotation gets the label of a blank node inside a triple term",
+        RDF_MAPPING,
+        "        mark_blanks(&term, &mut labels);",
+        "        if term.is_resource() {\n            mark_blanks(&term, &mut labels);\n        }",
+        "rdf::tests::reifier_labels_avoid_blank_nodes_inside_triple_terms",
+        target="lib",
+    ),
+    Mutation(
         "a re-import keeps the triples a release dropped between nodes that stay",
         RDF_MAPPING,
         "removed_records.push((u, v, k.clone()));",
         "let _ = (u, v, k);",
         "rdf::tests::reimports_remove_dropped_triples_between_kept_nodes",
+        target="lib",
+    ),
+    Mutation(
+        "an appended document shares the blank nodes of the workspace that have its labels",
+        RDF_DATASET,
+        "        if !clashes.is_empty() {",
+        "        if false {",
+        "rdf::tests::appended_blank_nodes_are_new_ones",
         target="lib",
     ),
     Mutation(
@@ -827,6 +853,22 @@ MUTATIONS = [
         "const H14: i128 = 14 * 3600;",
         "const H14: i128 = 0;",
         "rdf::xsd::tests::dates_and_times_follow_the_partial_order",
+        target="lib",
+    ),
+    Mutation(
+        "the Turtle writer nests brackets and triple terms deeper together than the parser reads",
+        RDF_WRITER,
+        "        if d > MAX_INLINE || d + w.term_levels(b) > MAX_NESTING {",
+        "        if d > MAX_INLINE {",
+        "rdf::tests::documents_at_the_nesting_limit_can_be_read_back",
+        target="lib",
+    ),
+    Mutation(
+        "a blank node without a label takes one that the document uses further on",
+        RDF_TURTLE,
+        "        let reserved = self.reserved.get_or_insert_with(|| numbered_labels(text));",
+        "        let reserved = self.reserved.insert(numbered_labels(&text[..self.lx.pos]));",
+        "rdf::tests::generated_labels_leave_out_those_of_the_document",
         target="lib",
     ),
     Mutation(
@@ -993,6 +1035,22 @@ MUTATIONS = [
         "                range.with_case_variants()",
         "                range",
         "regex::tests::case_insensitivity_follows_case_variants",
+        target="lib",
+    ),
+    Mutation(
+        "regular expressions nest without a limit",
+        REGEX_PARSE,
+        "        if levels < MAX_NESTING {",
+        "        if true || levels < MAX_NESTING {",
+        "regex::tests::nesting_is_limited_and_needs_no_stack",
+        target="lib",
+    ),
+    Mutation(
+        "a replacement keeps the matches that a better one voids",
+        REGEX_VM,
+        "                    open = rank - certain;\n                    captured.truncate(open * width);\n",
+        "                    let _ = rank;\n",
+        "regex::tests::replacing_in_one_pass_equals_a_search_after_every_match",
         target="lib",
     ),
     Mutation(

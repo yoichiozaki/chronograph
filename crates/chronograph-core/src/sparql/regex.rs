@@ -19,7 +19,13 @@ use crate::regex::Regex;
 #[derive(Default)]
 pub(crate) struct Patterns {
     compiled: HashMap<(String, String), Option<Arc<Regex>>>,
+    /// Instructions and pattern bytes of `compiled`.
+    size: usize,
 }
+
+/// The most `Patterns::size` may be. A query can compute a pattern of 100,000 instructions for
+/// every solution; it forgets the patterns so far when they get too large together.
+const MAX_SIZE: usize = 1_000_000;
 
 impl Patterns {
     /// The compiled pattern, or `None` if the pattern or the flags are invalid.
@@ -29,7 +35,30 @@ impl Patterns {
             return re.clone();
         }
         let re = Regex::new(pattern, flags).ok().map(Arc::new);
+        let size = pattern.len() + re.as_ref().map_or(0, |re| re.size());
+        if self.size + size > MAX_SIZE {
+            self.compiled.clear();
+            self.size = 0;
+        }
+        self.size += size;
         self.compiled.insert(key, re.clone());
         re
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn computed_patterns_do_not_pile_up() {
+        let mut patterns = Patterns::default();
+        let first = patterns.get("a", "").unwrap();
+        assert!(Arc::ptr_eq(&first, &patterns.get("a", "").unwrap()));
+        for i in 0..30 {
+            let re = patterns.get(&format!("(a{{1000}}){{90}}{i}"), "").unwrap();
+            assert!(re.size() > 90_000 && patterns.compiled.len() <= 12);
+        }
+        assert!(patterns.get("a", "").unwrap().is_match("cat") && patterns.get("(", "").is_none());
     }
 }

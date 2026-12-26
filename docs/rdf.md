@@ -61,8 +61,8 @@ assert rdf.parse(turtle, "turtle").content_digest() == v2.content_digest()
 ## The mapping
 
 A snapshot holds RDF as a **directed multigraph**. The mapping is lossless in both directions:
-`parse(serialize(s))` gives `s` back for every snapshot that `parse` or `load_into` made, and a
-snapshot that RDF cannot represent is rejected with an error that says why.
+`parse(serialize(s))` gives `s` back for every snapshot that `parse`, `load_into` or `append_into`
+made, and a snapshot that RDF cannot represent is rejected with an error that says why.
 
 **Nodes.** Every term that is the subject or the object of a triple is one node. Its node ID is
 the term's *node ID*, and the three kinds of terms cannot collide:
@@ -124,16 +124,21 @@ percent-encoded there, so `attr:with%20space` is the key `with space`). Attribut
 So every literal comes back exactly as it was: `"0.9e0"^^xsd:double` and `1.50` keep their
 lexical forms as value objects. When a snapshot is written, edge attributes become annotations
 again (with reifier labels `r` and 32 hexadecimal digits derived from the triple, so writing is
-deterministic), and the rules above apply in reverse: a key is an absolute IRI or a name for the
+deterministic, and `x` and a number if another blank node has that label, wherever it occurs), and
+the rules above apply in reverse: a key is an absolute IRI or a name for the
 attribute namespace, and a value must be one of the forms in the table. Lists, other maps, NaN
-payloads and values that are not in normal form are rejected.
+payloads and values that are not in normal form are rejected, and so is the key `rdf:reifies`,
+which links the reifier to the triple: to say something else with it, add a reifier with its
+triples instead of the attribute.
 
 **Rejected snapshots.** `serialize` and `canonicalize` reject (`GraphKindError` or
 `InvalidValueError`, with the reason) snapshots that are not directed multigraphs, node
 attributes, isolated nodes, weights other than 1, keys that are not predicate IRIs (or
 `predicate graph` pairs), literal or triple-term subjects, node IDs that are not canonical terms,
-attribute values without a literal form, and named graphs in N-Triples or Turtle. Nothing is ever
-dropped silently.
+attribute values without a literal form, the attribute key `rdf:reifies`, attributes on a triple
+whose object already nests 64 levels of triple terms (the reifier would need one more), and named
+graphs in N-Triples or Turtle.
+Nothing is ever dropped silently.
 
 **Blank nodes.** Blank node labels are local to a document, so the parser replaces them with
 **stable labels**: blank nodes that share a triple form a component, each component is
@@ -154,6 +159,34 @@ workspace is unchanged. In a diff, each triple is a parallel-edge record in `edg
 keyed by its edge key (see [multigraphs](semantics.md#multigraphs)), and `added_edges` /
 `removed_edges` list node pairs that gained their first or lost their last triple.
 
+**Appending.** `append_into(graph, ...)` adds a document to what the workspace holds, for feeds from
+several sources. Concatenating documents would not do: their base IRIs, prefixes and blank node
+labels are local, and `_:person` in two documents names two persons.
+
+```python
+feeds = cg.Graph(directed=True, multigraph=True)
+for feed in ('_:person <http://ex/name> "Ann" .', '_:person <http://ex/name> "Ben" .'):
+    rdf.append_into(feeds, feed, "turtle")
+both = feeds.commit("two feeds")
+assert {t.object for t in rdf.triples(both)} == {'"Ann"', '"Ben"'}
+assert len({t.subject for t in rdf.triples(both)}) == 2  # two persons
+```
+
+The result is the [merge](https://www.w3.org/TR/rdf11-mt/#shared-blank-nodes-unions-and-merges) that
+RDF 1.1 Semantics defines, brought under the mapping as a whole, so it equals `load_into` of one
+document with the statements of both:
+
+- blank nodes of the document are new ones, also those inside triple terms and those that name
+  graphs. Appending a document twice therefore adds its blank nodes twice;
+- a triple without blank nodes that is there already (in the same graph) stays one triple;
+- an annotation becomes the attributes of its edge as [above](#the-mapping). When both sides
+  annotate one triple, there are two reifiers, and both stay ordinary triples.
+
+It is all or nothing, like `load_into`: after an error the workspace and its uncommitted changes are
+as before. The workspace must hold RDF (see the rejected snapshots above). An append reads the
+whole workspace once, whatever the size of the document; to add ground triples to a large
+workspace, SPARQL's [`INSERT DATA`](sparql.md#updates) edits only what it names.
+
 ## Formats
 
 | Format | Names (case-insensitive) | Extension | Named graphs |
@@ -164,7 +197,9 @@ keyed by its edge key (see [multigraphs](semantics.md#multigraphs)), and `added_
 | TriG | `trig`, `application/trig` | `.trig` | yes |
 
 **Reading.** The parsers are streaming (`parse_dataset` / Rust `parse_quads` deliver quads
-without building a snapshot) and accept the full grammars of RDF 1.2:
+without building a snapshot and with the blank node labels of the document, so they can be traced
+back to it; blank nodes without a label get `g0`, `g1`, ..., leaving out the numbers that the
+document uses anywhere) and accept the full grammars of RDF 1.2:
 
 - `@prefix` / `PREFIX`, `@base` / `BASE`, `VERSION` / `@version`, and relative IRIs resolved
   against the base (the `base` argument, then `BASE` directives) per RFC 3986 §5.2; IRIs are
@@ -185,14 +220,16 @@ sorted, so the output is byte-for-byte deterministic. Turtle and TriG are writte
 prefixes compacted (only the prefixes used are declared; `rdf`, `rdfs`, `xsd`, `owl` and `attr`
 are known without being given), triples grouped by subject, `a` for `rdf:type`, numbers and
 booleans as shorthand when their lexical form is canonical (so readers that normalize numerals
-keep them exact), collections, blank nodes inline where they occur once, annotation blocks, and
-`VERSION "1.2"` only when RDF 1.2 features are used.
+keep them exact), collections, blank nodes inline where they occur once (with their label where
+the brackets would nest too deep), annotation blocks, and `VERSION "1.2"` only when RDF 1.2
+features are used.
 
 **Not supported**, each rejected with an error that names it: RDF/XML, JSON-LD and other
 syntaxes; generalized RDF (literals or blank nodes as predicates, literals as subjects); the
 pre-standard RDF-star syntax `<< s p o >>` as a term in N-Triples and N-Quads (RDF 1.2 writes
 triple terms as `<<( s p o )>>`); nesting of triple terms, collections, blank node property
-lists or annotations deeper than 64 levels (`MAX_NESTING`).
+lists or annotations deeper than 64 levels together (`MAX_NESTING`), where the triple term of an
+annotated or reified triple counts too.
 
 ## Canonicalization
 
@@ -205,7 +242,8 @@ object) and the predicates on the way.
 Some datasets need a lot of work: RDFC-1.0 explores the permutations of blank nodes that it cannot
 tell apart by their neighbourhoods, which grows factorially for cliques and quadratically for long
 chains of identical blank nodes. Canonicalization therefore has a **work limit**, also used for
-the stable labels of `parse` and `load_into`. Work is counted in Hash N-Degree Quads calls, the
+the stable labels of `parse`, `load_into` and `append_into` (which labels the blank nodes of the
+workspace too). Work is counted in Hash N-Degree Quads calls, the
 related blank nodes they hash, the permutations they examine and the identifiers they copy; the
 default limit is 1,000,000 units plus 1,000 per blank node, about half a second of the most
 expensive work. Past it, canonicalization stops with `LimitExceededError` (Rust
@@ -262,8 +300,8 @@ let canonical = rdf::canonicalize(&s, &Default::default())?;
 
 `RdfView` gives triple access to a snapshot: all quads, the quads of a subject, an object, a
 predicate (indexed on first use) or a graph, membership tests and annotations. `Dataset` holds
-quads without a snapshot (`parse_dataset`, `canonicalize`, `is_isomorphic`, `to_nquads`), and
-`iri` has RFC 3987 checks, RFC 3986 resolution and `Prefixes` for CURIEs. See the
+quads without a snapshot (`parse_dataset`, `merge`, `canonicalize`, `is_isomorphic`,
+`to_nquads`), and `iri` has RFC 3987 checks, RFC 3986 resolution and `Prefixes` for CURIEs. See the
 [Rust API](https://yoichiozaki.github.io/chronograph/rustdoc/chronograph_core/rdf/index.html).
 
 ## Conformance and verification

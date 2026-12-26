@@ -717,8 +717,9 @@ assert rdf.parse(rdf.serialize(flu, "nquads"), "nquads").content_digest() == flu
 | Member | Description |
 |---|---|
 | `rdf.parse(source, format=None, *, base=None, message="", work_limit=None)` | The snapshot of a document (`str` text, UTF-8 bytes, or an `os.PathLike` path whose extension gives the format): the root of a new lineage. |
-| `rdf.parse_dataset(source, format=None, *, base=None)` | The quads of a document as `Quad(subject, predicate, object, graph)` node IDs, in document order, without a snapshot. |
+| `rdf.parse_dataset(source, format=None, *, base=None)` | The quads of a document as `Quad(subject, predicate, object, graph)` node IDs, in document order, without a snapshot. Blank nodes keep the document's labels; the others are `_:g0`, `_:g1`, ..., without the numbers the document uses. |
 | `rdf.load_into(graph, source, format=None, *, base=None, work_limit=None)` | Replace a directed multigraph workspace's content with a document, changing only what differs (one commit = the triple-level change). |
+| `rdf.append_into(graph, source, format=None, *, base=None, work_limit=None)` | Add a document to a directed multigraph workspace: the RDF merge, in which the document's blank nodes are new ones whatever their labels. All or nothing. |
 | `rdf.serialize(snapshot, format="turtle", *, prefixes=None)` | The document a snapshot holds: canonical N-Triples / N-Quads, or Turtle / TriG with `prefixes` (prefix → namespace) added to `rdf.PREFIXES`. |
 | `rdf.canonicalize(source, format=None, *, base=None, hash="sha256", work_limit=None)` | RDFC-1.0 canonical N-Quads of a snapshot or a document. |
 | `rdf.triples(snapshot, graph=None)`, `rdf.quads(snapshot)`, `rdf.graphs(snapshot)`, `rdf.edge_key(predicate, graph=None)` | Triples of the default or a named graph; all quads; named graph names; the key of a triple's parallel edge. |

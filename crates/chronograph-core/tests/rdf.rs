@@ -364,6 +364,48 @@ fn snapshots_rdf_cannot_represent_are_rejected_with_a_reason() {
 }
 
 #[test]
+fn the_property_of_reifiers_is_no_attribute_key() {
+    let annotated = |key: &str| {
+        let mut g = multigraph();
+        g.add_nodes([ex("a"), ex("b")]).unwrap();
+        g.add_parallel_edge(
+            &ex("a"),
+            &ex("b"),
+            Some(&ex("p")),
+            1,
+            [(key, Value::from("note"))],
+        )
+        .unwrap();
+        g.commit("")
+    };
+    // Every other absolute IRI is the key of an attribute, also in the same namespace.
+    for key in [
+        rdf::RDF_TYPE,
+        "http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies2",
+        "http://www.w3.org/1999/02/22-rdf-syntax-ns#Reifies",
+    ] {
+        assert_round_trips(&annotated(key));
+    }
+    // The reifier would have two values of rdf:reifies, which are not read as an annotation.
+    let s = annotated(RDF_REIFIES);
+    let mut errors: Vec<Error> = [
+        Format::NTriples,
+        Format::NQuads,
+        Format::Turtle,
+        Format::TriG,
+    ]
+    .iter()
+    .map(|&f| rdf::serialize(&s, f, &Prefixes::new()).unwrap_err())
+    .collect();
+    errors.push(rdf::to_dataset(&s).unwrap_err());
+    errors.push(rdf::canonicalize(&s, &CanonicalOptions::default()).unwrap_err());
+    for e in errors {
+        let e = e.to_string();
+        assert!(e.contains(&ex("p")) && e.contains("is reserved"), "{e}");
+    }
+}
+
+#[test]
 fn snapshots_built_with_the_graph_api_round_trip() {
     let mut g = multigraph();
     let (a, b, lit) = (ex("a"), "_:b1", "\"Grüße\\n\"@de");
@@ -399,6 +441,85 @@ fn snapshots_built_with_the_graph_api_round_trip() {
     assert_eq!(attrs["score"], Value::Float(-0.0));
     assert_eq!(attrs["source"], Value::from("api"));
     assert_round_trips(&back);
+}
+
+/// A workspace with these triples of the graph `graph`, whose first one has the attribute
+/// `k = "v"`. Terms are node IDs.
+fn annotated_first(triples: &[(&str, &str, &str)], graph: Option<&str>) -> Snapshot {
+    let mut g = multigraph();
+    for (i, (s, p, o)) in triples.iter().enumerate() {
+        for n in [s, o] {
+            if !g.has_node(n) {
+                g.add_node(n).unwrap();
+            }
+        }
+        let key = graph.map_or(p.to_string(), |g| format!("{p} {g}"));
+        let attrs = (i == 0).then(|| ("k", Value::from("v")));
+        g.add_parallel_edge(s, o, Some(&key), 1, attrs).unwrap();
+    }
+    g.commit("")
+}
+
+#[test]
+fn reifier_labels_are_new_wherever_blank_nodes_occur() {
+    let reifies = format!("<{RDF_REIFIES}>");
+    let note = |graph: &str| {
+        format!(
+            "_:new {reifies} <<( <urn:s> <urn:p> <urn:o> )>>{graph} .\n\
+             _:new <{ATTRIBUTE_NAMESPACE}k> \"v\"{graph} .\n"
+        )
+    };
+    let first = ("urn:s", "urn:p", "urn:o");
+    // The label of the reifier when nothing is in its way.
+    let label = |graph: Option<&str>| {
+        let s = annotated_first(&[first], graph);
+        let nq = rdf::serialize(&s, Format::NQuads, &Prefixes::new()).unwrap();
+        let line = nq.lines().find(|l| l.contains(&reifies)).unwrap();
+        line.split(' ').next().unwrap().to_string()
+    };
+    let plain = label(None);
+    assert!(plain.starts_with("_:r") && plain.len() == 35, "{plain}");
+    for (object, expected) in [
+        (format!("<<( {plain} <urn:q> <urn:z> )>>"), "x1"),
+        (
+            format!("<<( <urn:z> <urn:q> <<( <urn:z> <urn:q> {plain} )>> )>>"),
+            "x1",
+        ),
+        (format!("<<( {plain}x1 <urn:q> {plain} )>>"), "x2"),
+        (format!("<<( {plain}x1 <urn:q> <urn:z> )>>"), ""),
+        (plain.clone(), "x1"),
+    ] {
+        let s = annotated_first(&[first, ("urn:s", "urn:has", &object)], None);
+        let d = rdf::to_dataset(&s).unwrap();
+        let nq = d.to_nquads();
+        assert!(nq.contains(&format!("{plain}{expected} {reifies}")), "{nq}");
+        let doc = format!(
+            "<urn:s> <urn:p> <urn:o> .\n<urn:s> <urn:has> {object} .\n{}",
+            note("")
+        );
+        let wanted = rdf::parse_dataset(&doc, Format::NQuads, None).unwrap();
+        assert!(iso(&d, &wanted), "{nq}");
+        // The annotation folds back into the attribute.
+        let back = parse(&nq, Format::NQuads);
+        assert_eq!(back.parallel_edge_count().unwrap(), 2);
+        let attrs = attrs_of(&back, "urn:s", "urn:o", "urn:p");
+        assert_eq!(attrs, BTreeMap::from([("k".into(), Value::from("v"))]));
+        assert_round_trips(&back);
+    }
+    // The name of a graph is a blank node too, without being a node.
+    let named = label(Some("_:g"));
+    let other = annotated_first(&[first], Some("_:g"));
+    let mut g = other.branch();
+    g.add_parallel_edge(
+        "urn:s",
+        "urn:o",
+        Some(&format!("urn:p {named}")),
+        1,
+        Vec::<(&str, Value)>::new(),
+    )
+    .unwrap();
+    let nq = rdf::to_dataset(&g.commit("")).unwrap().to_nquads();
+    assert!(nq.contains(&format!("{named}x1 {reifies}")), "{nq}");
 }
 
 #[test]
@@ -542,6 +663,179 @@ fn imports_are_all_or_nothing_and_replace_foreign_content() {
     );
 }
 
+fn append(g: &mut Graph, doc: &str, format: Format) {
+    rdf::append_into(g, doc, format, &ParseOptions::default())
+        .unwrap_or_else(|e| panic!("{e}\n{doc}"));
+}
+
+#[test]
+fn appended_documents_keep_their_blank_nodes_apart() {
+    // Every place of a blank node, with the same labels in both documents.
+    let doc = |name: &str| {
+        format!(
+            "_:p <urn:name> \"{name}\" .\n<urn:s> <urn:p> _:p .\n\
+             <urn:s> <urn:says> <<( _:t <urn:q> <<( <urn:s> <urn:q> _:t )>> )>> .\n\
+             <urn:s> <urn:in> <urn:o> _:graph .\n<urn:s> <urn:in> <urn:o> .\n\
+             <urn:s> <urn:in> <urn:o> <urn:graph> .\n"
+        )
+    };
+    let mut g = multigraph();
+    append(&mut g, &doc("Ann"), Format::NQuads);
+    let first = g.commit("first");
+    let alone = parse(&doc("Ann"), Format::NQuads);
+    assert_eq!(first.content_digest(), alone.content_digest());
+    append(&mut g, &doc("Ben"), Format::NQuads);
+    let both = g.commit("both");
+    let apart = |doc: String, mark: &str| doc.replace("_:", &format!("_:{mark}"));
+    let merged = apart(doc("Ann"), "first") + &apart(doc("Ben"), "second");
+    assert_eq!(
+        both.content_digest(),
+        parse(&merged, Format::NQuads).content_digest()
+    );
+    // Four statements with blank nodes per document, and the two ground ones once.
+    assert_eq!(rdf::to_dataset(&both).unwrap().len(), 2 * 4 + 2);
+    assert_eq!(rdf::to_dataset(&both).unwrap().blank_node_count(), 2 * 3);
+    // The first document's content stayed as it was.
+    let change = diff(&first, &both).unwrap();
+    assert!(change.removed_nodes.is_empty() && change.removed_edges.is_empty());
+    let added = change.edge_attr_changes.iter();
+    assert!(added.clone().all(|(_, _, _, before, _)| before.is_none()));
+    assert_eq!(added.count(), 4);
+
+    // Ground statements are a set; a second person with the same properties is another one.
+    append(&mut g, "<urn:s> <urn:in> <urn:o> .", Format::NTriples);
+    let same = g.commit("known");
+    assert!(diff(&both, &same).unwrap().is_empty());
+    append(&mut g, "_:x <urn:name> \"Ann\" .", Format::NTriples);
+    let blank = |s: &Snapshot| s.nodes().iter().filter(|n| n.starts_with("_:")).count();
+    assert_eq!(blank(&g.commit("another Ann")), blank(&same) + 1);
+}
+
+#[test]
+fn appended_documents_have_their_own_base_and_prefixes() {
+    let mut g = multigraph();
+    for (base, prefix) in [
+        ("http://one/", "http://one/ns#"),
+        ("http://two/", "urn:two:"),
+    ] {
+        let options = ParseOptions {
+            base: Some(base.into()),
+            work_limit: None,
+        };
+        let doc = format!("PREFIX : <{prefix}>\n<doc> :p <#x> , _:b .");
+        rdf::append_into(&mut g, &doc, Format::Turtle, &options).unwrap();
+    }
+    let s = g.commit("");
+    for (u, v, key) in [
+        ("http://one/doc", "http://one/#x", "http://one/ns#p"),
+        ("http://two/doc", "http://two/#x", "urn:two:p"),
+    ] {
+        assert!(s.parallel_edge(u, v, key).is_ok(), "{u}");
+    }
+    assert_eq!(s.edge_count(), 4);
+}
+
+#[test]
+fn appended_annotations_follow_the_mapping() {
+    let note = |graph: &str, value: &str| {
+        let triple = format!("<urn:s> <urn:p> <urn:o> {{| <urn:source> \"{value}\" |}} .");
+        match graph {
+            "" => triple,
+            g => format!("{g} {{ {triple} }}"),
+        }
+    };
+    let source = |s: &Snapshot, key: &str| {
+        let e = s.parallel_edge("urn:s", "urn:o", key).unwrap();
+        e.attrs.get("urn:source").cloned()
+    };
+    // Another graph has another annotation.
+    let mut g = multigraph();
+    append(&mut g, &note("", "A"), Format::TriG);
+    append(&mut g, &note("<urn:g>", "B"), Format::TriG);
+    let s = g.commit("two graphs");
+    assert_eq!(source(&s, "urn:p"), Some("A".into()));
+    assert_eq!(source(&s, "urn:p urn:g"), Some("B".into()));
+    // An annotation of a triple that was there without one, and one that waited for its triple.
+    let mut g = multigraph();
+    append(&mut g, "<urn:s> <urn:p> <urn:o> .", Format::TriG);
+    append(&mut g, &note("", "A"), Format::TriG);
+    assert_eq!(source(&g.commit(""), "urn:p"), Some("A".into()));
+    let mut g = multigraph();
+    let reified = "<< <urn:s> <urn:p> <urn:o> >> <urn:source> \"A\" .";
+    append(&mut g, reified, Format::Turtle);
+    assert_eq!(g.commit("").nodes().len(), 3, "a reifier with its triples");
+    append(&mut g, "<urn:s> <urn:p> <urn:o> .", Format::NTriples);
+    assert_eq!(source(&g.commit(""), "urn:p"), Some("A".into()));
+    // Two annotations of one triple are two reifiers, as in one document with both.
+    let mut g = multigraph();
+    append(&mut g, &note("", "A"), Format::TriG);
+    append(&mut g, &note("", "B"), Format::TriG);
+    let s = g.commit("two sources");
+    let one = note("", "A") + &note("", "B");
+    assert_eq!(
+        s.content_digest(),
+        parse(&one, Format::TriG).content_digest()
+    );
+    assert_eq!(source(&s, "urn:p"), None);
+    let view = RdfView::new(&s).unwrap();
+    let sources = view.quads_with_predicate("urn:source");
+    let sources: Vec<&str> = sources.iter().map(|q| q.object()).collect();
+    assert_eq!(sources, ["\"A\"", "\"B\""]);
+}
+
+#[test]
+fn failed_appends_change_nothing() {
+    let base = parse("<urn:a> <urn:p> _:x .", Format::NTriples);
+    // Uncommitted changes, which every failure must keep.
+    let pending = || {
+        let mut g = base.branch();
+        g.add_node("urn:b").unwrap();
+        g.add_parallel_edge("urn:a", "urn:b", Some("urn:q"), 1, [("k", Value::Int(1))])
+            .unwrap();
+        g
+    };
+    let expected = pending().commit("").content_digest();
+    let clique: String = (0..6)
+        .flat_map(|i| (0..6).filter(move |&j| i != j).map(move |j| (i, j)))
+        .map(|(i, j)| format!("_:n{i} <urn:p> _:n{j} .\n"))
+        .collect();
+    let limited = ParseOptions {
+        base: None,
+        work_limit: Some(50),
+    };
+    let mut g = pending();
+    let e = rdf::append_into(&mut g, &clique, Format::NTriples, &limited).unwrap_err();
+    assert!(matches!(e, Error::LimitExceeded { .. }), "{e}");
+    let bad = "<urn:a> <urn:p> <urn:c> .\n<urn:a> <urn:p> .";
+    let e = rdf::append_into(&mut g, bad, Format::NTriples, &limited).unwrap_err();
+    assert_eq!(e.rdf_position().map(|p| p.0), Some(2));
+    assert!(g.has_uncommitted_edits());
+    assert_eq!(g.commit("").content_digest(), expected);
+    // They are part of the next version after a success.
+    let mut g = pending();
+    append(&mut g, "<urn:a> <urn:p> <urn:c> .", Format::NTriples);
+    let s = g.commit("");
+    assert!(s.has_edge("urn:a", "urn:b") && s.has_edge("urn:a", "urn:c"));
+
+    // Something that is not RDF cannot be merged with a document, and is not dropped.
+    let mut g = pending();
+    g.add_node("urn:alone").unwrap();
+    let e = rdf::append_into(&mut g, "", Format::NTriples, &ParseOptions::default());
+    assert!(e.unwrap_err().to_string().contains("no triples"));
+    assert!(g.has_node("urn:alone"));
+    let mut simple = Graph::directed();
+    let e = rdf::append_into(&mut simple, "", Format::NTriples, &ParseOptions::default());
+    assert_eq!(e, Err(Error::RequiresMultigraph));
+    let mut undirected = Graph::new_multi(false);
+    let e = rdf::append_into(
+        &mut undirected,
+        "",
+        Format::NTriples,
+        &ParseOptions::default(),
+    );
+    assert_eq!(e, Err(Error::RequiresDirected));
+}
+
 #[test]
 fn syntax_errors_carry_line_column_and_offset() {
     let cases: [(&str, Format, (usize, usize)); 8] = [
@@ -635,6 +929,130 @@ fn nesting_is_bounded_without_recursion_trouble() {
     );
     let s = parse(&doc, Format::Turtle);
     assert_round_trips(&s);
+}
+
+/// A triple term of `levels` levels in N-Triples (0: an IRI).
+fn nested_term(levels: usize) -> String {
+    format!(
+        "{}<http://ex/o>{}",
+        "<<( <http://ex/s> <http://ex/p> ".repeat(levels),
+        " )>>".repeat(levels)
+    )
+}
+
+#[test]
+fn everything_written_at_the_nesting_limit_can_be_read() {
+    let rdf_ns = |local: &str| format!("<http://www.w3.org/1999/02/22-rdf-syntax-ns#{local}>");
+    let mut documents = 0;
+    for levels in [1, 32, 62, 63, 64] {
+        for brackets in [0, 1, 2, 31, 32, 33] {
+            // The blank nodes on the way to the triple term: property lists, lists, or both.
+            for lists in [[false, false], [true, true], [false, true]] {
+                for start in ["<http://ex/a>", "_:free", "_:annotation"] {
+                    let named = documents % 2 == 1;
+                    let graph = if named { " <http://ex/g>" } else { "" };
+                    let mut doc = String::new();
+                    let mut add = |s: &str, p: &str, o: &str| {
+                        doc.push_str(&format!("{s} {p} {o}{graph} .\n"));
+                    };
+                    if start == "_:annotation" {
+                        add("<http://ex/a>", "<http://ex/b>", "<http://ex/c>");
+                        let triple = "<<( <http://ex/a> <http://ex/b> <http://ex/c> )>>";
+                        add(start, &rdf_ns("reifies"), triple);
+                    }
+                    let (mut node, mut is_list) = (start.to_string(), false);
+                    for i in 0..=brackets {
+                        let object = if i < brackets {
+                            format!("_:n{i}")
+                        } else {
+                            nested_term(levels)
+                        };
+                        if is_list {
+                            // ( "i" object )
+                            let cell = format!("_:c{i}");
+                            add(&node, &rdf_ns("first"), &format!("\"{i}\""));
+                            add(&node, &rdf_ns("rest"), &cell);
+                            add(&cell, &rdf_ns("first"), &object);
+                            add(&cell, &rdf_ns("rest"), &rdf_ns("nil"));
+                        } else {
+                            add(&node, "<http://ex/n>", &format!("\"{i}\""));
+                            add(&node, "<http://ex/q>", &object);
+                        }
+                        (node, is_list) = (object, lists[i % 2]);
+                    }
+                    let format = if named { Format::TriG } else { Format::Turtle };
+                    let s = parse(&doc, Format::NQuads);
+                    let text = rdf::serialize(&s, format, &Prefixes::new()).unwrap();
+                    assert_eq!(
+                        parse(&text, format).content_digest(),
+                        s.content_digest(),
+                        "{text}"
+                    );
+                    documents += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(documents, 5 * 6 * 3 * 3);
+    // A blank node keeps its brackets as long as they fit.
+    let turtle = |levels: usize| {
+        let s = parse(
+            &format!("_:x <http://ex/p> {} .", nested_term(levels)),
+            Format::NTriples,
+        );
+        rdf::serialize(&s, Format::Turtle, &Prefixes::new()).unwrap()
+    };
+    assert!(turtle(63).contains("\n[\n    <http://ex/p> <<( "));
+    assert!(turtle(64).contains("\n_:b") && !turtle(64).contains('['));
+}
+
+#[test]
+fn annotations_count_the_level_of_their_triple_term() {
+    // A reifier relates to `<<( s p o )>>`, which has one level more than `o`.
+    for note in [
+        "{| <http://ex/q> 1 |}",
+        "~",
+        "~ <http://ex/r> {| <http://ex/q> 1 |}",
+    ] {
+        let doc = |levels: usize| {
+            format!(
+                "<http://ex/a>\n<http://ex/b> {}\n  {note} .",
+                nested_term(levels)
+            )
+        };
+        assert_round_trips(&parse(&doc(63), Format::Turtle));
+        let e = rdf::parse_dataset(&doc(64), Format::Turtle, None).unwrap_err();
+        assert!(
+            e.to_string().contains("nesting deeper than 64 levels"),
+            "{e}"
+        );
+        assert_eq!(e.rdf_position().map(|p| (p.0, p.1)), Some((3, 3)), "{note}");
+    }
+    // An annotated edge of the graph API is refused instead of written so that nothing reads it.
+    let annotated = |levels: usize| {
+        let object = nested_term(levels);
+        let mut g = multigraph();
+        g.add_nodes([ex("a"), object.clone()]).unwrap();
+        g.add_parallel_edge(
+            &ex("a"),
+            &object,
+            Some(&ex("p")),
+            1,
+            [("k", Value::from("v"))],
+        )
+        .unwrap();
+        g.commit("")
+    };
+    assert_round_trips(&annotated(63));
+    let s = annotated(64);
+    for f in [Format::NQuads, Format::Turtle] {
+        let e = rdf::serialize(&s, f, &Prefixes::new()).unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("nests 64 levels deep cannot have an annotation"),
+            "{e}"
+        );
+    }
 }
 
 #[test]
@@ -865,34 +1283,38 @@ fn dataset() -> impl Strategy<Value = Dataset> {
         })
 }
 
-fn relabelled(d: &Dataset, salt: u64) -> Dataset {
-    fn term(t: &Term, salt: u64) -> Term {
+/// The quads with `name(label)` for every blank node label.
+fn with_labels(quads: &[Quad], name: &dyn Fn(&str) -> String) -> Vec<Quad> {
+    fn term(t: &Term, name: &dyn Fn(&str) -> String) -> Term {
         match t {
-            Term::BlankNode(b) => Term::blank(&format!("q{salt}_{}", b.label())).unwrap(),
+            Term::BlankNode(b) => Term::blank(&name(b.label())).unwrap(),
             Term::Triple(tr) => Term::from(
                 Triple::new(
-                    term(tr.subject(), salt),
+                    term(tr.subject(), name),
                     tr.predicate().clone(),
-                    term(tr.object(), salt),
+                    term(tr.object(), name),
                 )
                 .unwrap(),
             ),
             other => other.clone(),
         }
     }
-    let mut quads: Vec<Quad> = d
-        .quads()
+    quads
         .iter()
         .map(|q| {
             Quad::new(
-                term(q.subject(), salt),
+                term(q.subject(), name),
                 q.predicate().clone(),
-                term(q.object(), salt),
-                q.graph().map(|g| term(g, salt)),
+                term(q.object(), name),
+                q.graph().map(|g| term(g, name)),
             )
             .unwrap()
         })
-        .collect();
+        .collect()
+}
+
+fn relabelled(d: &Dataset, salt: u64) -> Dataset {
+    let mut quads = with_labels(d.quads(), &|label| format!("q{salt}_{label}"));
     quads.reverse();
     Dataset::from_quads(quads)
 }
@@ -933,6 +1355,36 @@ fn check_dataset(d: &Dataset) -> Result<(), String> {
 }
 
 #[test]
+fn appending_random_datasets_gives_their_merge() {
+    // The labels of the datasets overlap; the expected snapshot is that of the union after
+    // giving them different labels by hand.
+    let mut runner = TestRunner::new(config(367));
+    let three = (dataset(), dataset(), dataset());
+    runner
+        .run(&three, |(a, b, c)| {
+            let sets = [&a, &b, &c];
+            let apart = sets
+                .iter()
+                .zip(["a_", "b_", "c_"])
+                .flat_map(|(d, mark)| with_labels(d.quads(), &|label| format!("{mark}{label}")));
+            let union = Dataset::from_quads(apart);
+            let expected = rdf::from_dataset(&union, None, "").unwrap();
+            let merged = a.clone().merge(b.clone()).merge(c.clone());
+            prop_assert!(iso(&merged, &union), "{}", merged.to_nquads());
+            for order in [[0, 1, 2], [2, 0, 1]] {
+                let mut g = multigraph();
+                for i in order {
+                    append(&mut g, &sets[i].to_nquads(), Format::NQuads);
+                }
+                let s = g.commit("");
+                prop_assert_eq!(s.content_digest(), expected.content_digest());
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
 fn random_datasets_round_trip_through_snapshots_and_every_dataset_format() {
     let mut runner = TestRunner::new(config(20261222));
     runner
@@ -940,6 +1392,139 @@ fn random_datasets_round_trip_through_snapshots_and_every_dataset_format() {
             check_dataset(&d).map_err(TestCaseError::fail)
         })
         .unwrap();
+}
+
+/// Writes a TriG document from a list of choices, with blank nodes everywhere the grammar
+/// allows them: `_:` with the label `{prefix}0` to `{prefix}5`, or without a label.
+struct LabelledDocument<'a> {
+    choices: std::slice::Iter<'a, u8>,
+    prefix: &'a str,
+}
+
+impl LabelledDocument<'_> {
+    fn below(&mut self, n: u8) -> u8 {
+        self.choices.next().unwrap_or(&0) % n
+    }
+
+    fn node(&mut self) -> String {
+        match self.below(5) {
+            0 => "<urn:a>".into(),
+            1 | 2 => "[]".into(),
+            _ => {
+                let n = self.below(6);
+                format!("_:{}{n}", self.prefix)
+            }
+        }
+    }
+
+    fn triple_object(&mut self, depth: u8) -> String {
+        match self.below(3) {
+            0 if depth > 0 => {
+                let (s, o) = (self.node(), self.triple_object(depth - 1));
+                format!("<<( {s} <urn:p> {o} )>>")
+            }
+            _ => self.node(),
+        }
+    }
+
+    fn object(&mut self, depth: u8) -> String {
+        match self.below(8) {
+            0 if depth > 0 => format!("[ <urn:q> {} ]", self.object(depth - 1)),
+            1 if depth > 0 => {
+                let (a, b) = (self.object(depth - 1), self.object(depth - 1));
+                format!("( {a} {b} )")
+            }
+            2 => {
+                let (s, o) = (self.node(), self.triple_object(1));
+                format!("<< {s} <urn:p> {o} >>")
+            }
+            3 => {
+                let (s, o, r) = (self.node(), self.triple_object(1), self.node());
+                format!("<< {s} <urn:p> {o} ~ {r} >>")
+            }
+            _ => self.triple_object(2),
+        }
+    }
+
+    fn statement(&mut self) -> String {
+        let (s, o) = (self.node(), self.object(2));
+        let note = match self.below(6) {
+            0 => "~".into(),
+            1 => format!("~ {}", self.node()),
+            2 => format!("{{| <urn:q> {} |}}", self.object(1)),
+            3 => format!("~ {} {{| <urn:q> {} |}}", self.node(), self.object(1)),
+            _ => String::new(),
+        };
+        let triple = format!("{s} <urn:p> {o} {note} .");
+        match self.below(3) {
+            0 => format!("{} {{ {triple} }}", self.node()),
+            _ => triple,
+        }
+    }
+
+    fn write(choices: &[u8], prefix: &str) -> String {
+        let choices = choices.iter();
+        let mut document = LabelledDocument { choices, prefix };
+        let mut lines = Vec::new();
+        while document.choices.len() > 0 {
+            lines.push(document.statement());
+        }
+        lines.join("\n")
+    }
+}
+
+#[test]
+fn documents_keep_their_blank_node_labels() {
+    let parse = |doc: &str, format: Format| {
+        let mut quads = Vec::new();
+        rdf::parse_quads(doc, format, None, |q| {
+            quads.push(q);
+            Ok(())
+        })
+        .unwrap();
+        quads
+    };
+    // The labels of the subjects, whatever the order of the statements.
+    for (doc, labels) in [
+        ("[] <urn:p> 1 . _:g0 <urn:q> 2 .", ["g1", "g0"]),
+        ("_:g0 <urn:q> 2 . [] <urn:p> 1 .", ["g0", "g1"]),
+        ("[] <urn:p> 1 . _:g1 <urn:q> _:g0.", ["g2", "g1"]),
+        // Labels that only look like a generated one take no number away.
+        ("[] <urn:p> 1 . _:g00 <urn:q> _:g0a .", ["g0", "g00"]),
+        (
+            "[] <urn:p> 1 . _:g18446744073709551616 <urn:q> _:g .",
+            ["g0", "g18446744073709551616"],
+        ),
+    ] {
+        for format in [Format::Turtle, Format::TriG] {
+            let quads = parse(doc, format);
+            let subjects: Vec<String> = quads.iter().map(|q| q.subject().to_node_id()).collect();
+            assert_eq!(subjects, labels.map(|l| format!("_:{l}")), "{doc}");
+        }
+    }
+    // Random documents against the same documents with labels that cannot collide.
+    let collisions = std::cell::Cell::new(0);
+    let mut runner = TestRunner::new(config(343));
+    runner
+        .run(&prop::collection::vec(any::<u8>(), 1..60), |choices| {
+            let doc = LabelledDocument::write(&choices, "g");
+            let free: Vec<String> = (0..500)
+                .map(|n| format!("g{n}"))
+                .filter(|label| !doc.contains(&format!("_:{label}")))
+                .collect();
+            if doc.contains("_:g0") && doc.contains("[]") {
+                collisions.set(collisions.get() + 1);
+            }
+            let apart = parse(&LabelledDocument::write(&choices, "x"), Format::TriG);
+            let expected = with_labels(&apart, &|label| match label.strip_prefix('x') {
+                Some(n) => format!("g{n}"),
+                None => free[label[1..].parse::<usize>().unwrap()].clone(),
+            });
+            prop_assert_eq!(parse(&doc, Format::TriG), expected, "{}", doc);
+            Ok(())
+        })
+        .unwrap();
+    assert!(collisions.get() > 20, "{collisions:?}");
 }
 
 /// Valid documents to corrupt: W3C inputs of every format and a few generated ones.

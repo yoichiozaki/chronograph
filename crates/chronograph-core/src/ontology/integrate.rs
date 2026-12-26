@@ -1,7 +1,7 @@
 //! Integration of two ontologies through an alignment: the union of their triples plus the
 //! correspondences with their provenance, a taxonomy view and a report.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use crate::attrs::{Attrs, Value};
@@ -34,13 +34,14 @@ fn add_records(g: &mut Graph, items: Records) -> Result<usize> {
         }
     }
     let mut fresh: Records = Vec::with_capacity(items.len());
+    let mut seen: HashSet<(Arc<str>, Arc<str>, Arc<str>)> = HashSet::with_capacity(items.len());
     for item in items {
         let (s, o, k) = (&item.0, &item.1, &item.2);
         let exists = g.has_node(s)
             && g.has_node(o)
             && g.has_edge(s, o)
             && g.edge_attrs(s, o)?.contains_key(&**k);
-        if !exists && !fresh.iter().any(|f| f.0 == *s && f.1 == *o && f.2 == *k) {
+        if !exists && seen.insert((s.clone(), o.clone(), k.clone())) {
             fresh.push(item);
         }
     }

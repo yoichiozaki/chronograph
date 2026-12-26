@@ -232,13 +232,15 @@ and Operators 3.1 (`fn:matches`, `fn:replace`), which SPARQL's `REGEX` and `REPL
 
 Back-references are rejected: XML Schema has none, and they would make matching exponential.
 Matching is a Pike VM over Thompson's construction, linear in the length of the text, so no
-pattern can make a validation hang; programs are limited to 100,000 instructions. A pattern
-matches anywhere unless anchored, and among the matches that start leftmost, alternatives and
-quantifiers are preferred as a backtracking engine prefers them, with one exception: an iteration
-of an unbounded loop never starts where the previous one started, so when a loop's body can match
-the empty string the extent of a match and its groups can differ from Perl-style engines (whether
-a pattern matches, and where, cannot). Syntax errors raise `InvalidValueError` with the character
-position.
+pattern can make a validation hang. Groups and class subtractions may nest 128 levels deep, and a
+pattern may have 100,000 instructions once its counted repetitions are expanded (`a{3}` is `aaa`);
+one beyond that is an error. A pattern matches anywhere unless anchored, and among the matches that
+start leftmost, alternatives and quantifiers are preferred as a backtracking engine prefers them,
+with one exception: an iteration of an unbounded loop never starts where the previous one started,
+so when a loop's body can match the empty string the extent of a match and its groups can differ
+from Perl-style engines (whether a pattern matches, and where, cannot). Syntax errors raise
+`InvalidValueError` with the position of the character, counted from 0 in the pattern as it is
+written (also with the `x` flag, which ignores its white space).
 
 ## Conformance and verification
 

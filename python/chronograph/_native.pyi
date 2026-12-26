@@ -86,6 +86,7 @@ __all__ = [
     "_open_repository",
     "_pagerank",
     "_query",
+    "_rdf_append_into",
     "_rdf_blank",
     "_rdf_canonicalize",
     "_rdf_compact",
@@ -1234,6 +1235,9 @@ def _rdf_parse_quads(
     data: str | Buffer, format: str, base: str | None = None
 ) -> list[tuple[str, str, str, str | None]]: ...
 def _rdf_load_into(
+    graph: Graph, data: str | Buffer, format: str, base: str | None = None, work_limit: int | None = None
+) -> None: ...
+def _rdf_append_into(
     graph: Graph, data: str | Buffer, format: str, base: str | None = None, work_limit: int | None = None
 ) -> None: ...
 def _rdf_serialize(snapshot: Snapshot, format: str, prefixes: Sequence[tuple[str, str]]) -> str: ...

@@ -86,6 +86,39 @@ fn annotations_that_would_lose_values_stay_triples() {
 }
 
 #[test]
+fn attributes_that_would_not_fold_back_are_rejected() {
+    // The reifier of the triple would relate to two things.
+    let mut g = Graph::new_multi(true);
+    g.add_nodes(["http://ex/a", "http://ex/b"]).unwrap();
+    let attrs = [(RDF_REIFIES, crate::Value::from("note"))];
+    g.add_parallel_edge("http://ex/a", "http://ex/b", Some("http://ex/p"), 1, attrs)
+        .unwrap();
+    let e = to_dataset(&g.commit("")).unwrap_err();
+    assert!(e.to_string().contains("is reserved"), "{e}");
+}
+
+#[test]
+fn reifier_labels_avoid_blank_nodes_inside_triple_terms() {
+    let (a, b, p) = ("http://ex/a", "http://ex/b", "http://ex/p");
+    let mut g = Graph::new_multi(true);
+    g.add_nodes([a, b]).unwrap();
+    g.add_parallel_edge(a, b, Some(p), 1, [("k", crate::Value::from("v"))])
+        .unwrap();
+    let nq = to_dataset(&g.commit("")).unwrap().to_nquads();
+    let reifier = nq.lines().last().unwrap().split(' ').next().unwrap();
+    // The only mention of another blank node with this label.
+    let term = format!("<<( {reifier} <{p}> <{b}> )>>");
+    g.add_node(&term).unwrap();
+    g.add_parallel_edge(a, &term, Some(p), 1, None::<(&str, crate::Value)>)
+        .unwrap();
+    let nq = to_dataset(&g.commit("")).unwrap().to_nquads();
+    assert!(
+        nq.contains(&format!("\n{reifier}x1 <{RDF_REIFIES}> ")),
+        "{nq}"
+    );
+}
+
+#[test]
 fn reimports_remove_dropped_triples_between_kept_nodes() {
     let v1 = "<http://ex/s> <http://ex/p> <http://ex/o> .\n<http://ex/s> <http://ex/q> <http://ex/o> .\n";
     let v2 = "<http://ex/s> <http://ex/p> <http://ex/o> .\n";
@@ -98,6 +131,19 @@ fn reimports_remove_dropped_triples_between_kept_nodes() {
         s.content_digest(),
         snap(v2, Format::NTriples).content_digest()
     );
+}
+
+#[test]
+fn appended_blank_nodes_are_new_ones() {
+    // The document uses the label that the workspace gave to its blank node.
+    let mut g = Graph::new_multi(true);
+    let mut doc = "_:x <http://ex/name> \"Ann\" .\n".to_string();
+    for copies in 1..4 {
+        append_into(&mut g, &doc, Format::NTriples, &ParseOptions::default()).unwrap();
+        let held = to_dataset(&g.commit("")).unwrap();
+        assert_eq!((held.len(), held.blank_node_count()), (copies, copies));
+        doc = held.to_nquads().lines().next().unwrap().to_string();
+    }
 }
 
 #[test]
@@ -129,6 +175,30 @@ fn language_tags_are_case_insensitive() {
     );
     let nt = serialize(&s, Format::NTriples, &Prefixes::new()).unwrap();
     assert_eq!(nt, "<http://ex/s> <http://ex/p> \"x\"@en-gb .\n");
+}
+
+#[test]
+fn generated_labels_leave_out_those_of_the_document() {
+    // `_:g0` is another node than the ones without a label, also before it occurs.
+    let doc = "[] <http://ex/p> [] . _:g0 <http://ex/q> _:g2 .";
+    let d = parse_dataset(doc, Format::Turtle, None).unwrap();
+    let expected = "_:g0 <http://ex/q> _:g2 .\n_:g1 <http://ex/p> _:g3 .\n";
+    assert_eq!(d.to_nquads(), expected);
+}
+
+#[test]
+fn documents_at_the_nesting_limit_can_be_read_back() {
+    // The parser counts the brackets of a blank node and the triple terms inside them together.
+    let mut object = "<http://ex/o>".to_string();
+    for _ in 0..MAX_NESTING {
+        object = format!("<<( <http://ex/s> <http://ex/p> {object} )>>");
+    }
+    let doc = format!("<http://ex/a> <http://ex/q> _:b .\n_:b <http://ex/q> {object} .\n");
+    let s = snap(&doc, Format::NTriples);
+    for format in [Format::Turtle, Format::TriG] {
+        let text = serialize(&s, format, &Prefixes::new()).unwrap();
+        assert_eq!(snap(&text, format).content_digest(), s.content_digest());
+    }
 }
 
 #[test]

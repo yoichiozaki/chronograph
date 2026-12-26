@@ -123,7 +123,7 @@ fn apply(
                     .map_or("the default graph".into(), |g| format!("<{}>", g.as_str()));
                 Err(Error::InvalidArgument(format!(
                     "LOAD <{}> into {target} is not supported: Chronograph does not fetch \
-                     documents (read it with rdf::parse and insert its triples)",
+                     documents (add it with rdf::append_into)",
                     source.as_str()
                 )))
             }
@@ -296,7 +296,7 @@ fn fresh_label(store: &Store, fresh: &mut u64) -> Arc<str> {
     loop {
         *fresh += 1;
         let label = format!("u{fresh}");
-        if store.find_term(&format!("_:{label}")).is_none() {
+        if !store.uses_label(&label) {
             return label.into();
         }
     }
@@ -577,17 +577,20 @@ fn direct(
         // Additions: nodes, edges, records.
         let mut new_nodes: Vec<&str> = Vec::new();
         let mut new_edges: Vec<(&str, &str)> = Vec::new();
+        let mut seen_nodes: HashSet<&str> = HashSet::new();
+        let mut seen_edges: HashSet<(&str, &str)> = HashSet::new();
         for (s, o, _) in &additions {
             for n in [s.as_str(), o.as_str()] {
-                if !g.has_node(n) && !new_nodes.contains(&n) {
+                if !g.has_node(n) && seen_nodes.insert(n) {
                     new_nodes.push(n);
                 }
             }
         }
         g.add_nodes(new_nodes.iter().copied())?;
         for (s, o, _) in &additions {
-            if !g.has_edge(s, o) && !new_edges.contains(&(s.as_str(), o.as_str())) {
-                new_edges.push((s.as_str(), o.as_str()));
+            let pair = (s.as_str(), o.as_str());
+            if !g.has_edge(s, o) && seen_edges.insert(pair) {
+                new_edges.push(pair);
             }
         }
         g.add_edges(new_edges.iter().map(|&(s, o)| (s, o, 1)))?;

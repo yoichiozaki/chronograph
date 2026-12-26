@@ -81,6 +81,59 @@ fn xpath_replace_examples() {
 }
 
 #[test]
+fn group_numbers_take_all_the_digits_after_the_dollar() {
+    // The rules of fn:replace, word for word (F&O 2.0, 7.6.3 and F&O 3.1, 5.6.4): "S is the number
+    // of parenthesized sub-expressions in the regular expression, and N is the decimal number
+    // formed by taking all the digits that consecutively follow the $ character".
+    fn expand(digits: &str, s: usize, matched: &str) -> String {
+        let n: u128 = digits.parse().unwrap();
+        if n == 0 {
+            // "the variable is replaced by the substring matched by the regular expression as a
+            // whole"
+            matched.to_string()
+        } else if n <= s as u128 {
+            // "... by the substring captured by the Nth parenthesized sub-expression"
+            matched[n as usize - 1..n as usize].to_string()
+        } else if n <= 9 {
+            // "... by the zero-length string"
+            String::new()
+        } else {
+            // "the last digit of N is taken to be a literal character [...], and the rules are
+            // reapplied using the number N formed by stripping off this last digit"
+            let (rest, last) = digits.split_at(digits.len() - 1);
+            expand(rest, s, matched) + last
+        }
+    }
+    let letters = "abcdefghijkl";
+    let short =
+        (1..=3).flat_map(|n| (0..10usize.pow(n)).map(move |i| format!("{i:0n$}", n = n as usize)));
+    let mut numbers: Vec<String> = short.collect();
+    numbers.extend(
+        [
+            "00012",
+            "0000000000000000000000000000001",
+            "123456789012345678901234567890",
+        ]
+        .map(String::from),
+    );
+    assert_eq!(numbers.len(), 1113);
+    for s in 0..=letters.len() {
+        let groups: String = letters[..s].chars().map(|c| format!("({c})")).collect();
+        let re = Regex::new(&format!("{groups}{}", &letters[s..]), "").unwrap();
+        for digits in &numbers {
+            assert_eq!(
+                re.replace(letters, &format!("${digits}")).unwrap(),
+                expand(digits, s, letters),
+                "${digits} with {s} groups"
+            );
+        }
+    }
+    // A digit after the match needs a group: `$00` is `$0`.
+    assert_eq!(replace("ab", "ab", "$00", ""), "ab");
+    assert_eq!(replace("ab", "(ab)", "$10", ""), "ab0");
+}
+
+#[test]
 fn case_insensitivity_follows_case_variants() {
     // A range matches the case variants of its characters, also in subtractions and
     // negations; categories are unaffected.
@@ -167,7 +220,87 @@ fn invalid_patterns_are_rejected_with_positions() {
         let e = rejected(pattern, flags);
         assert!(e.contains(needle), "{pattern:?}: {e}");
     }
-    assert!(rejected("ab(c", "").contains("at character 4"));
+}
+
+#[test]
+fn errors_name_a_character_of_the_pattern_as_written() {
+    // `▸` marks the character (or the end of the pattern).
+    let deep = format!("{}▸(", "( ".repeat(128));
+    for (marked, flags, message) in [
+        ("ab(c▸", "", "unbalanced '('"),
+        ("ab▸)", "", "unbalanced ')'"),
+        ("ab▸)", "x", "unbalanced ')'"),
+        ("a   b ▸)", "x", "unbalanced ')'"),
+        ("a [b ] ▸)", "x", "unbalanced ')'"),
+        ("\t𝒳\r\n [ \t^] \n ▸)", "x", "unbalanced ')'"),
+        ("\t𝒳 [ \t^] ▸)", "", "unbalanced ')'"),
+        (" a * ▸* ", "x", "nothing to repeat"),
+        ("( a  ▸", "x", "unbalanced '('"),
+        (" ▸[ a", "x", "unterminated character class"),
+        (" [ é ▸z-a]", "x", "out of order"),
+        ("a ▸{ 2 , 1 }", "x", "below its minimum"),
+        ("a { ▸1001 }", "x", "at most 1000"),
+        ("( a ) ▸\\ 1", "x", "back-references"),
+        ("a \\p{ ▸Foo }", "x", "unknown character property \"Foo\""),
+        (deep.as_str(), "x", "nested more than 128 levels deep"),
+    ] {
+        let pattern = marked.replace('▸', "");
+        let at = marked.chars().position(|c| c == '▸').unwrap();
+        let e = rejected(&pattern, flags);
+        assert!(
+            e.contains(message) && e.contains(&format!("{pattern:?} at character {at}: ")),
+            "{marked:?}: {e}"
+        );
+    }
+}
+
+#[test]
+fn nesting_is_limited_and_needs_no_stack() {
+    let checks = || {
+        let groups = |n: usize| format!("{}x{}", "(".repeat(n), ")".repeat(n));
+        let loops = |n: usize| format!("{}x{}", "(a|b".repeat(n), ")*c".repeat(n));
+        // `a - (a - ... - (a - b))`, which has an `a` for an odd number of subtractions.
+        let classes = |n: usize| format!("{}[b]{}", "[a-".repeat(n), "]".repeat(n));
+        let class_in_groups = |n: usize| format!("{}[a-[b]]{}", "(?:".repeat(n), ")".repeat(n));
+        assert!(matches("x", &groups(128), ""));
+        assert!(matches("c", &loops(128), "") && !matches("x", &loops(128), ""));
+        assert!(matches("a", &classes(127), "") && !matches("a", &classes(128), ""));
+        assert!(matches("a", &class_in_groups(127), ""));
+        assert!(matches(
+            "a",
+            &class_in_groups(128).replace("a-[b]", "ab"),
+            ""
+        ));
+        for (pattern, open) in [
+            (groups(129), 128),
+            (groups(100_000), 128),
+            ("(".repeat(100_000), 128),
+            (loops(100_000), 4 * 128),
+            (classes(129), 3 * 129),
+            (classes(100_000), 3 * 129),
+            (class_in_groups(128), 3 * 128 + 3),
+        ] {
+            let e = rejected(&pattern, "");
+            assert!(
+                e.ends_with(&format!(
+                    "at character {open}: groups and character class subtractions are nested more \
+                     than 128 levels deep"
+                )),
+                "{open}: {}",
+                &e[e.len() - 120..]
+            );
+        }
+        // Nothing repeated a thousand times, a thousand times over, is still nothing.
+        let nothing = (0..100).fold("(?:)".to_string(), |p, _| format!("(?:{p}){{1000}}"));
+        assert!(matches("", &nothing, ""));
+    };
+    // Far too little for any function that would recurse once per level.
+    std::thread::Builder::new()
+        .stack_size(64 * 1024)
+        .spawn(checks)
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
 #[test]
@@ -177,8 +310,53 @@ fn matching_takes_linear_time() {
     assert!(!matches(&long, "(a*)*b", ""));
     assert!(!matches(&long, "(a|aa)*c", ""));
     assert!(!matches(&long, "^(a?){30}a{30}b$", ""));
+    // Every match is found in one pass, although `a.*b` reads on to the end after each `a`.
+    let long = "a".repeat(100_000);
+    assert_eq!(replace(&long, "a.*b|a", "y", ""), "y".repeat(100_000));
+    assert_eq!(
+        replace(&long, "(a+)b|a(a)", "<$1$2>", ""),
+        "<a>".repeat(50_000)
+    );
     assert!(start.elapsed() < std::time::Duration::from_secs(20));
     assert!(rejected("(((a{100}){100}){100})", "").contains("too large"));
+}
+
+#[test]
+fn hostile_patterns_take_little_time_and_memory() {
+    let start = std::time::Instant::now();
+    // Thousands of groups: a replacement keeps the positions of those it uses.
+    let groups = |n: usize| format!("{}z", "(a)?".repeat(n));
+    assert_eq!(replace("aaz", &groups(12_000), "y", ""), "y");
+    assert_eq!(replace("aaz", &groups(12_000), "$2-$1$12000", ""), "a-a");
+    // One that uses hundreds works, and one that would need gigabytes is an error.
+    let all = |n: usize| (1..=n).map(|g| format!("${g}")).collect::<String>();
+    assert_eq!(replace("aaz-az", &groups(700), &all(700), ""), "aa-a");
+    let e = Regex::new(&groups(12_000), "")
+        .unwrap()
+        .replace("z", &all(12_000));
+    let e = e.unwrap_err().to_string();
+    assert!(e.ends_with("it uses 12000 groups, too many for a pattern of 48004 instructions"));
+    // The copies of a repeated part share their sets, and equal escapes are one set.
+    let words = format!("^{}$", "\\w".repeat(40_000));
+    assert!(matches(&"é".repeat(40_000), &words, "") && !matches("é", &words, ""));
+    assert!(!matches("z", "(\\w{1000}){99}", ""));
+    // A class of many characters is merged once, not once per character; one that would take
+    // hundreds of megabytes is an error.
+    let ideographs: String = (0x4E00..0x9FFF)
+        .step_by(2)
+        .filter_map(char::from_u32)
+        .collect();
+    assert!(
+        matches("一", &format!("[{ideographs}]"), "")
+            && !matches("丁", &format!("[{ideographs}]"), "")
+    );
+    assert!(rejected(&"[\\w-]".repeat(20_000), "").contains("too large"));
+    // Many matches of a large pattern share their memory.
+    assert_eq!(
+        replace(&"a".repeat(20_000), "a|(b{1000}){99}", "y", ""),
+        "y".repeat(20_000)
+    );
+    assert!(start.elapsed() < std::time::Duration::from_secs(20));
 }
 
 #[test]
@@ -228,7 +406,15 @@ mod model {
         }
     }
 
-    pub(super) fn generate(rng: &mut Rng, depth: u32, groups: &mut usize) -> Re {
+    /// A random pattern. Unbounded loops over a body that can match the empty string are where
+    /// Pike VMs and backtracking engines legitimately differ (see the module documentation);
+    /// without `nullable_loops`, they are bounded.
+    pub(super) fn generate(
+        rng: &mut Rng,
+        depth: u32,
+        groups: &mut usize,
+        nullable_loops: bool,
+    ) -> Re {
         let leaf = depth == 0 || rng.below(3) == 0;
         if leaf {
             return match rng.below(8) {
@@ -249,14 +435,21 @@ mod model {
             0 => {
                 *groups += 1;
                 let k = *groups;
-                Re::Group(Box::new(generate(rng, depth - 1, groups)), k)
+                Re::Group(
+                    Box::new(generate(rng, depth - 1, groups, nullable_loops)),
+                    k,
+                )
             }
             1 => Re::Cat(
                 (0..2 + rng.below(2))
-                    .map(|_| generate(rng, depth - 1, groups))
+                    .map(|_| generate(rng, depth - 1, groups, nullable_loops))
                     .collect(),
             ),
-            2 => Re::Alt((0..2).map(|_| generate(rng, depth - 1, groups)).collect()),
+            2 => Re::Alt(
+                (0..2)
+                    .map(|_| generate(rng, depth - 1, groups, nullable_loops))
+                    .collect(),
+            ),
             _ => {
                 let (min, max) = match rng.below(4) {
                     0 => (0, None),
@@ -268,15 +461,14 @@ mod model {
                     }
                 };
                 // Quantified anchors and groups are fine in the syntax; keep the atom grouped.
-                let inner = match generate(rng, depth - 1, groups) {
+                let inner = match generate(rng, depth - 1, groups, nullable_loops) {
                     r @ (Re::Group(..) | Re::Char(_) | Re::Class(..) | Re::Dot) => r,
                     r => Re::Group(Box::new(r), usize::MAX),
                 };
-                // Unbounded loops over a body that can match the empty string are where Pike
-                // VMs and backtracking engines legitimately differ (see the module
-                // documentation); bound them.
                 let max = match max {
-                    None if nullable(&inner) => Some(min + rng.below(3) as usize),
+                    None if !nullable_loops && nullable(&inner) => {
+                        Some(min + rng.below(3) as usize)
+                    }
                     m => m,
                 };
                 Re::Rep(Box::new(inner), min, max, rng.below(3) != 0)
@@ -437,10 +629,16 @@ mod model {
             .any(|iterate| if iterate { more(caps, k) } else { k(i, caps) })
     }
 
-    /// The leftmost-first match: its span and the captures of groups 1.. in order.
-    pub(super) fn find(r: &Re, groups: usize, text: &str) -> Option<((usize, usize), Caps)> {
+    /// The leftmost-first match at or after `from`: its span and the captures of groups 1.. in
+    /// order.
+    pub(super) fn find(
+        r: &Re,
+        groups: usize,
+        text: &str,
+        from: usize,
+    ) -> Option<((usize, usize), Caps)> {
         let s: Vec<char> = text.chars().collect();
-        for start in 0..=s.len() {
+        for start in from..=s.len() {
             let mut caps: Caps = vec![None; groups + 1];
             let mut end = None;
             let mut best: Caps = Vec::new();
@@ -456,54 +654,106 @@ mod model {
     }
 }
 
+fn random_text(rng: &mut model::Rng, alphabet: &[u8], most: u64) -> String {
+    (0..rng.below(most + 1))
+        .map(|_| alphabet[rng.below(alphabet.len() as u64) as usize] as char)
+        .collect()
+}
+
+/// `text` with every match replaced by `<$1><$2>...`: `find` gives the first match at or after an
+/// offset and the spans of its groups.
+fn replaced_one_by_one(
+    text: &str,
+    mut find: impl FnMut(usize) -> Option<((usize, usize), model::Caps)>,
+) -> String {
+    let mut out = String::new();
+    let mut copied = 0;
+    while let Some(((start, end), groups)) = find(copied) {
+        out.push_str(&text[copied..start]);
+        for group in &groups[1..] {
+            out.push_str(&format!("<{}>", group.map_or("", |(a, b)| &text[a..b])));
+        }
+        copied = end;
+    }
+    out + &text[copied..]
+}
+
 #[test]
 fn random_patterns_agree_with_a_backtracking_model() {
     use model::*;
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
-    let mut checked = 0;
+    let (mut checked, mut replaced) = (0, 0);
     for _ in 0..3000 {
         let mut groups = 0;
-        let re = generate(&mut rng, 4, &mut groups);
+        let re = generate(&mut rng, 4, &mut groups, false);
         let mut pattern = String::new();
         render(&re, &mut pattern);
         let compiled = Regex::new(&pattern, "").unwrap_or_else(|e| panic!("{pattern}: {e}"));
         assert_eq!(compiled.group_count(), groups, "{pattern}");
         for _ in 0..8 {
-            let len = rng.below(7) as usize;
-            let text: String = (0..len)
-                .map(|_| b"abc"[rng.below(3) as usize] as char)
-                .collect();
-            let expected = find(&re, groups, &text);
+            let text = random_text(&mut rng, b"abc", 9);
+            let expected = find(&re, groups, &text, 0).map(|(span, _)| span);
             let got = compiled.find(&text).map(|m| (m.start(), m.end()));
-            assert_eq!(
-                got,
-                expected.as_ref().map(|(span, _)| *span),
-                "find {pattern:?} in {text:?}"
-            );
+            assert_eq!(got, expected, "find {pattern:?} in {text:?}");
             assert_eq!(
                 compiled.is_match(&text),
                 expected.is_some(),
                 "{pattern:?} {text:?}"
             );
-            if let Some((span, caps)) = expected
-                && groups > 0
-                && !compiled.is_match("")
-            {
-                // The captures of the first match, read through replace(): its replacement
-                // follows the text before the match.
+            if !compiled.is_match("") {
+                // Every match, with its groups.
                 let template: String = (1..=groups).map(|g| format!("<${g}>")).collect();
-                let replaced = compiled.replace(&text, &template).unwrap();
-                let first: String = caps[1..]
-                    .iter()
-                    .map(|c| format!("<{}>", c.map_or("", |(a, b)| &text[a..b])))
-                    .collect();
-                assert!(
-                    replaced[span.0..].starts_with(&first),
-                    "{pattern:?} on {text:?}: {replaced:?} should continue with {first:?}"
+                assert_eq!(
+                    compiled.replace(&text, &template).unwrap(),
+                    replaced_one_by_one(&text, |from| find(&re, groups, &text, from)),
+                    "replace {pattern:?} in {text:?}"
                 );
+                replaced += 1;
             }
             checked += 1;
         }
     }
     assert_eq!(checked, 24_000);
+    assert!(replaced > 10_000, "{replaced}");
+}
+
+#[test]
+fn replacing_in_one_pass_equals_a_search_after_every_match() {
+    // Also where the model does not follow: loops whose body can match the empty string, and
+    // line anchors.
+    let mut rng = model::Rng(0xD1B5_4A32_D192_ED03);
+    let mut replaced = 0;
+    for _ in 0..3000 {
+        let mut groups = 0;
+        let re = model::generate(&mut rng, 4, &mut groups, true);
+        let mut pattern = String::new();
+        model::render(&re, &mut pattern);
+        let compiled = Regex::new(&pattern, "m").unwrap();
+        if compiled.is_match("") {
+            continue;
+        }
+        let template: String = (1..=groups).map(|g| format!("<${g}>")).collect();
+        let captured: Vec<usize> = (0..=groups).collect();
+        for _ in 0..8 {
+            let text = random_text(&mut rng, b"aabbc\n", 20);
+            let next = |from: usize| {
+                let mut found = None;
+                super::Matcher::new(&compiled.program, &captured)
+                    .unwrap()
+                    .run(&text, from, false, |p| {
+                        let span =
+                            |g: usize| (p[2 * g] <= text.len()).then(|| (p[2 * g], p[2 * g + 1]));
+                        found = Some((span(0).unwrap(), (0..=groups).map(span).collect()));
+                    });
+                found
+            };
+            assert_eq!(
+                compiled.replace(&text, &template).unwrap(),
+                replaced_one_by_one(&text, next),
+                "replace {pattern:?} in {text:?}"
+            );
+            replaced += 1;
+        }
+    }
+    assert!(replaced > 10_000, "{replaced}");
 }

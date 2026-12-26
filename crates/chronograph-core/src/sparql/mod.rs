@@ -337,18 +337,19 @@ fn construct(
 /// of the blank nodes they lead to.
 fn describe(ev: &mut Eval<'_>, rows: &[Row], targets: &[TPos]) -> Result<Vec<Triple>> {
     let mut resources: Vec<Tid> = Vec::new();
+    let mut listed: HashSet<Tid> = HashSet::new();
     for t in targets {
         match t {
             TPos::Const(c) => {
                 let id = ev.store.intern(c);
-                if !resources.contains(&id) {
+                if listed.insert(id) {
                     resources.push(id);
                 }
             }
             TPos::Var(s) => {
                 for row in rows {
                     let v = row[*s];
-                    if v.is_bound() && !resources.contains(&v) {
+                    if v.is_bound() && listed.insert(v) {
                         resources.push(v);
                     }
                 }

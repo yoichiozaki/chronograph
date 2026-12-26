@@ -10,18 +10,20 @@ Versioned knowledge graphs, live queries and exact optimization
 
 ### Added
 
-- **RDF 1.2 interchange** ([RDF](docs/rdf.md); [decision 64](docs/decisions.md)): parsers for
+- **RDF 1.2 interchange** ([RDF](docs/rdf.md); [decisions 64, 80](docs/decisions.md)): parsers for
   N-Triples, N-Quads, Turtle and TriG with triple terms, reifiers, annotations and directional
   language tags (errors with line, column and byte offset); canonical N-Triples / N-Quads and
   readable Turtle / TriG writers; RDFC-1.0 canonicalization with a work limit. A document maps
   losslessly to a directed multigraph snapshot: every term a node, every triple a parallel edge
   keyed by its predicate (graph-qualified in named graphs), literal annotations as edge
   attributes, stable blank node labels from RDFC-1.0 hashes, and imports of new releases as
-  minimal change sets. Rust: `chronograph_core::rdf` (`parse`, `load_into`, `serialize`,
+  minimal change sets. `append_into` adds a document to a workspace, all or nothing: the RDF merge,
+  which keeps the blank nodes of independent documents apart (also Rust `Dataset::merge`).
+  Rust: `chronograph_core::rdf` (`parse`, `load_into`, `append_into`, `serialize`,
   `canonicalize`, `Dataset`, `Term`, `Literal`, `Triple`, `TermRef`, `RdfView`, `Prefixes`, the
   `xsd` value space and `iri` utilities), `Error::RdfSyntax`; canonicalization past its work limit returns `Error::LimitExceeded`.
   Python: `chronograph.rdf` and `RdfSyntaxError`. WebAssembly: `rdf_parse`, `rdf_commit`,
-  `rdf_serialize` and `rdf_canonicalize`. The W3C RDF and RDFC-1.0 test suites are vendored with
+  `rdf_append`, `rdf_serialize` and `rdf_canonicalize`. The W3C RDF and RDFC-1.0 test suites are vendored with
   their licenses (1,233 tests, all passing), rdflib is the Python tests' oracle, and
   `chronograph-bench rdf` measures throughput on 1,090,000 generated triples.
 - **SPARQL 1.1** ([SPARQL](docs/sparql.md); [decision 70](docs/decisions.md)): queries over
@@ -354,6 +356,31 @@ Versioned knowledge graphs, live queries and exact optimization
   `2**32 - 2` nodes, as many as a version holds, and no longer one more.
 - **Layouts** return finite coordinates up to the largest finite `scale` and raise `InvalidValueError`
   for a `scale`, `center`, `rotate` or `aspect_ratio` that is not finite (they returned `NaN`).
+
+### Fixed
+
+- **Regular expressions** (`REGEX` and `REPLACE`, `sh:pattern`, `chronograph_core::regex`) are safe
+  with patterns from untrusted sources. Groups or class subtractions nested thousands of levels deep
+  overflowed the stack and ended the process; more than 128 levels are a syntax error now, and
+  nothing in the engine recurses. Repeating an empty group (`(?:(?:){1000}){1000}`) took time for
+  every repetition. `REPLACE` requested 37 GB for a pattern of 48 KB with 12,000 groups, for every
+  match; it now keeps the positions of the groups that the replacement uses, and finds all matches
+  in one pass (`a.*b|a` read the rest of the text again after each). `(\w{1000}){99}` took 700 MB for
+  copies of one character class. Errors in a pattern with the `x` flag name the right character: the
+  position did not count the white space before it.
+- **RDF round trips.** Every document that Turtle and TriG serialization writes can be read again: a
+  blank node whose brackets would take a triple term beyond the limit of 64 levels gets its label.
+  The level that an annotation adds counts, when reading and when writing. `rdf.parse_dataset` keeps
+  every blank node label of a document: `[]` could take the label `_:g0` before the document used it,
+  and the node that the document called `_:g0` got another one. An edge attribute with the key
+  `rdf:reifies` is refused with the reason: it was written, but read back as separate triples, also by
+  an unrelated SPARQL update. Generated blank nodes (the reifiers of annotations, `BNODE()`, SPARQL
+  templates and SHACL reports) never take the label of a blank node that occurs only inside a triple
+  term or as the name of a graph, which made two nodes one.
+- **Bulk work on RDF.** Ground SPARQL insertions, paths with `?`, `DESCRIBE`, `MINUS` and the union of
+  two ontologies (`ontology.integrate` and `ontology.repair`) compared every item with all those
+  before it. Their time now grows in proportion: 32,000 inserted triples take 0.27 s instead of 5.8 s,
+  and a path with `?` from a node with 32,000 neighbors 23 ms instead of 185 ms.
 
 ## 0.4.0 — unreleased
 

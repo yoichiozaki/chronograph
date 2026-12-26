@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import datetime
 import decimal
+import hashlib
 import logging
 import pathlib
 import pickle
@@ -15,7 +16,7 @@ import unittest
 from typing import Any
 
 import chronograph as cg
-from chronograph import rdf
+from chronograph import rdf, sparql
 
 try:
     import rdflib
@@ -74,6 +75,14 @@ class Parsing(unittest.TestCase):
             with self.subTest(fmt=fmt):
                 text = rdf.serialize(s, fmt)
                 self.assertEqual(rdf.parse(text, fmt).content_digest(), s.content_digest())
+        # Also at the limit of 64 levels, where a blank node cannot be written in brackets.
+        for levels in (63, 64):
+            term = "<<( <urn:s> <urn:p> " * levels + "<urn:o>" + " )>>" * levels
+            deep = rdf.parse(f"_:x <urn:p> {term} .", "ntriples")
+            for fmt in ("ntriples", "nquads", "turtle", "trig"):
+                with self.subTest(fmt=fmt, levels=levels):
+                    text = rdf.serialize(deep, fmt)
+                    self.assertEqual(rdf.parse(text, fmt).content_digest(), deep.content_digest())
         nt = rdf.serialize(s, "ntriples")
         self.assertEqual(nt.splitlines(), sorted(nt.splitlines()))
         self.assertEqual(rdf.serialize(rdf.parse(nt, "ntriples"), "ntriples"), nt)
@@ -112,6 +121,17 @@ class Parsing(unittest.TestCase):
                 rdf.Quad(EX + "s", EX + "p", EX + "o", EX + "g"),
             ],
         )
+        # A label of the document is never given to another blank node, in either order.
+        anonymous = "[] <urn:p> [] ."
+        named = "_:g0 { _:g0 <urn:q> _:g2, _:g0 } _:g2 <urn:q> <<( _:g0 <urn:q> _:g2 )>> ."
+        expected = [
+            rdf.Quad("_:g1", "urn:p", "_:g3", None),
+            rdf.Quad("_:g0", "urn:q", "_:g2", "_:g0"),
+            rdf.Quad("_:g0", "urn:q", "_:g0", "_:g0"),
+            rdf.Quad("_:g2", "urn:q", "<<( _:g0 <urn:q> _:g2 )>>", None),
+        ]
+        self.assertEqual(rdf.parse_dataset(f"{anonymous} {named}", "trig"), expected)
+        self.assertEqual(rdf.parse_dataset(f"{named} {anonymous}", "trig"), expected[1:] + expected[:1])
 
     def test_syntax_errors_have_positions(self) -> None:
         with self.assertRaises(cg.RdfSyntaxError) as ctx:
@@ -192,6 +212,25 @@ class Mapping(unittest.TestCase):
         self.assertIn(":flu :causedBy :virus {| ", text)
         self.assertEqual(rdf.parse(text, "turtle").content_digest(), s.content_digest())
 
+    def test_reifiers_are_new_blank_nodes(self) -> None:
+        # The reifier's label is `r` and 32 digits of the hash of the triple; here another blank
+        # node, which occurs only inside a triple term, has that label already.
+        s, p, o = EX + "s", EX + "p", EX + "o"
+        label = "_:r" + hashlib.sha256(f"<{s}> <{p}> <{o}> .\n".encode()).hexdigest()[:32]
+        term = f"<<( {label} <{p}> <{o}> )>>"
+        g = cg.Graph(directed=True, multigraph=True)
+        g.add_nodes([s, o, term])
+        g.add_parallel_edge(s, o, key=p, attrs={"k": "v"})
+        g.add_parallel_edge(s, term, key=p)
+        snapshot = g.commit()
+        text = rdf.serialize(snapshot, "nquads")
+        self.assertIn(f"\n{label}x1 <{rdf.RDF}reifies>", text)
+        back = rdf.parse(text, "nquads")
+        self.assertEqual(back.parallel_edge_count, 2)
+        self.assertEqual(back.parallel_edge(s, o, p), (1, {"k": "v"}))
+        reifiers = sparql.query(snapshot, f"SELECT ?r {{ ?r <{rdf.RDF}reifies> ?t }}")
+        self.assertEqual(reifiers.rows, ((f"{label}x1",),))
+
     def test_snapshots_of_the_graph_api_round_trip(self) -> None:
         label = rdf.literal("x", language="en")
         g = cg.Graph(directed=True, multigraph=True)
@@ -213,6 +252,8 @@ class Mapping(unittest.TestCase):
         rejected(lambda w: w.set_parallel_edge(EX + "a", EX + "b", EX + "p", weight=2), "weight")
         rejected(lambda w: w.add_parallel_edge(EX + "a", EX + "b", key="no IRI"), "no IRI")
         rejected(lambda w: w.set_parallel_edge(EX + "a", EX + "b", EX + "p", attrs={"tags": ["x"]}), "tags")
+        reifies = rdf.RDF + "reifies"
+        rejected(lambda w: w.set_parallel_edge(EX + "a", EX + "b", EX + "p", attrs={reifies: 1}), "reserved")
         rejected(lambda w: w.add_parallel_edge(label, EX + "b", key=EX + "p"), "subject")
         simple = cg.Graph(directed=True)
         simple.add_nodes(["http://a", "http://b"])
@@ -246,6 +287,57 @@ class Mapping(unittest.TestCase):
         self.assertFalse(g.uncommitted)
         with self.assertRaises(cg.GraphKindError):
             rdf.load_into(cg.Graph(directed=True), release1, "turtle")
+
+    def test_append_into_adds_a_document_with_its_own_blank_nodes(self) -> None:
+        a, b = (f'_:person <urn:{p}> "v" . <urn:lab> <urn:staff> _:person .\n' for p in ("name", "role"))
+        g = cg.Graph(directed=True, multigraph=True)
+        rdf.append_into(g, a, "turtle")
+        v1 = g.commit("name")
+        self.assertEqual(v1.content_digest(), rdf.parse(a, "turtle").content_digest())
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "role.ttl"
+            path.write_text(b, encoding="utf-8")
+            rdf.append_into(g, path)
+        v2 = g.commit("role")
+        self.assertEqual({t.predicate for t in rdf.triples(v2)}, {"urn:name", "urn:role", "urn:staff"})
+        self.assertEqual((len(rdf.triples(v2)), len([n for n in v2 if n.startswith("_:")])), (4, 2))
+        apart = a.replace("person", "p1") + b.replace("person", "p2")
+        self.assertEqual(v2.content_digest(), rdf.parse(apart, "turtle").content_digest())
+        change = cg.diff(v1, v2)
+        self.assertEqual((change.removed_nodes, change.removed_edges), ([], []))
+        self.assertTrue(all(before is None for _, _, _, before, _ in change.edge_attr_changes))
+        # The base is that of the document, and ground triples are a set.
+        rdf.append_into(g, "<doc> <urn:p> <#part> .", "turtle", base="http://one/")
+        rdf.append_into(g, "<http://one/doc> <urn:p> <http://one/#part> .", "nt")
+        rdf.append_into(g, "<doc> <urn:p> <#part> .", "turtle", base="http://two/")
+        v3 = g.commit("bases")
+        self.assertEqual(len(rdf.triples(v3)), 6)
+        self.assertTrue(v3.has_edge("http://two/doc", "http://two/#part"))
+
+    def test_a_failed_append_keeps_the_uncommitted_changes(self) -> None:
+        def pending() -> cg.Graph:
+            g = rdf.parse("<urn:a> <urn:p> _:x .", "nt").branch()
+            g.add_node("urn:b")
+            g.add_parallel_edge("urn:a", "urn:b", key="urn:q", attrs={"k": 1})
+            return g
+
+        expected = pending().commit().content_digest()
+        nodes = [f"_:n{i}" for i in range(6)]
+        clique = "".join(f"{u} <urn:p> {v} .\n" for u in nodes for v in nodes if u != v)
+        g = pending()
+        with self.assertRaises(cg.RdfSyntaxError) as ctx:
+            rdf.append_into(g, "<urn:a> <urn:p> <urn:c> .\n<urn:a> <urn:p> .\n", "nt")
+        self.assertEqual(ctx.exception.line, 2)
+        with self.assertRaisesRegex(cg.LimitExceededError, "work limit"):
+            rdf.append_into(g, clique, "nt", work_limit=10)
+        self.assertTrue(g.uncommitted)
+        self.assertEqual(g.commit().content_digest(), expected)
+        g.add_node("urn:alone")
+        with self.assertRaisesRegex(cg.InvalidValueError, "isolated"):
+            rdf.append_into(g, "", "nt")
+        self.assertIn("urn:alone", g)
+        with self.assertRaises(cg.GraphKindError):
+            rdf.append_into(cg.Graph(directed=True), "", "nt")
 
     def test_canonicalization_identifies_isomorphic_documents(self) -> None:
         a = '_:x <http://ex/p> _:y .\n_:y <http://ex/p> "1" .\n'
@@ -485,6 +577,25 @@ class AgainstRdflib(unittest.TestCase):
                         back = rdflib.Graph()
                         back.parse(data=rdf.serialize(snapshot, out), format=out_fmt)
                         self.assert_isomorphic(_normalized(back), source, f"seed {seed}")
+
+    def test_appended_documents_are_merged_as_rdflib_merges_them(self) -> None:
+        # rdflib gives every document it parses its own blank nodes, so parsing several into one
+        # graph is their RDF merge.
+        for seed in range(60):
+            rng = random.Random(seed)
+            resources = [f"<{EX}n{i}>" for i in range(4)] + [f"_:b{i}" for i in range(4)]
+            objects = [*resources, '"x"', '"x"@en', f'"1"^^<{XSD}integer>']
+            workspace, merged = cg.Graph(directed=True, multigraph=True), rdflib.Graph()
+            for _ in range(3):
+                lines = [
+                    f"{rng.choice(resources)} <{EX}p{rng.randrange(2)}> {rng.choice(objects)} .\n"
+                    for _ in range(rng.randrange(1, 9))
+                ]
+                rdf.append_into(workspace, "".join(lines), "ntriples")
+                merged.parse(data="".join(lines), format="nt")
+            ours = _rdflib_graph(rdf.serialize(workspace.commit(), "ntriples"), "nt")
+            with self.subTest(seed=seed):
+                self.assert_isomorphic(ours, _normalized(merged), f"seed {seed}")
 
     def _manifest_entries(self, suite: str, kind: str) -> list[tuple[str, pathlib.Path, pathlib.Path | None]]:
         base = f"https://w3c.github.io/rdf-tests/{suite}/"

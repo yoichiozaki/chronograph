@@ -4,10 +4,11 @@
 //! through the RDF mapping, must have the same content digest as the updated workspace.
 
 use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
 
 use chronograph_core::rdf::{self, Format, ParseOptions, Quad, Term};
 use chronograph_core::sparql::{self, Query, QueryOptions, QueryResult, Update, UpdateOptions};
-use chronograph_core::{Error, Graph, Snapshot};
+use chronograph_core::{Error, Graph, Snapshot, Value};
 
 const EX: &str = "http://example.org/";
 
@@ -100,6 +101,75 @@ fn annotations_are_queried_as_their_reifier_triples() {
             .is_isomorphic(&expected, &Default::default())
             .unwrap()
     );
+}
+
+#[test]
+fn generated_blank_nodes_are_new() {
+    // Blank nodes that are no nodes of the snapshot, with the labels that queries, updates and
+    // annotations give to new ones.
+    let a = "<http://example.org/a>";
+    let p = "<http://example.org/p>";
+    let annotated = parse(&format!("{a} {p} {a} {{| {p} 1 |}} ."), Format::Turtle);
+    let nq = rdf::serialize(&annotated, Format::NTriples, &Default::default()).unwrap();
+    let reifier = nq
+        .lines()
+        .find(|l| l.contains(reifies()))
+        .map(|l| l[2..].split(' ').next().unwrap())
+        .unwrap();
+    for label in ["sparql1", "u1", reifier] {
+        let hidden = format!("<<( {a} {p} _:{label} )>>");
+        let mut g = annotated.branch();
+        g.add_node(&hidden).unwrap();
+        let plain = || Vec::<(&str, Value)>::new();
+        let (id, key) = (&a[1..a.len() - 1], &p[1..p.len() - 1]);
+        g.add_parallel_edge(id, &hidden, Some(key), 1, plain())
+            .unwrap();
+        let named = format!("{key} _:{label}");
+        g.add_parallel_edge(id, id, Some(&named), 1, plain())
+            .unwrap();
+        let s = g.commit("hidden labels");
+        let quads = rdf::to_dataset(&s).unwrap();
+        // The reifier is new.
+        let q = format!("SELECT ?r {{ ?r {} ?t }}", reifies());
+        let rows = select(&s, &q);
+        assert_eq!(rows.len(), 1);
+        assert_ne!(rows[0][0], format!("_:{label}"));
+        assert!(quads.to_nquads().contains(&format!("{} ", rows[0][0])));
+        // So are the blank nodes of expressions, also when the graph name comes later.
+        let rows = select(
+            &s,
+            "SELECT ?b ?g { BIND(BNODE() AS ?b) GRAPH ?g { ?s ?p ?o } }",
+        );
+        assert_eq!(rows.len(), 1);
+        assert_ne!(rows[0][0], rows[0][1]);
+        // And those of templates.
+        let r = sparql::query(
+            &s,
+            &format!("CONSTRUCT {{ [] {p} ?t }} WHERE {{ {a} {p} ?t FILTER(!ISIRI(?t)) }}"),
+            &QueryOptions::default(),
+        )
+        .unwrap();
+        let expected = format!("_:new {p} <<( {a} {p} _:old )>> .");
+        let expected = rdf::parse_dataset(&expected, Format::NQuads, None).unwrap();
+        let got = r.to_dataset().unwrap();
+        assert!(got.is_isomorphic(&expected, &Default::default()).unwrap());
+        for update in [
+            format!("INSERT DATA {{ [] {p} 2 }}"),
+            format!("INSERT {{ [] {p} 2 }} WHERE {{ {a} {p} {a} }}"),
+        ] {
+            let mut g = s.branch();
+            sparql::update(&mut g, &update, &UpdateOptions::default()).unwrap();
+            let two = "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>";
+            let expected = format!("{}_:new {p} {two} .\n", quads.to_nquads());
+            let expected = rdf::parse_dataset(&expected, Format::NQuads, None).unwrap();
+            let got = rdf::to_dataset(&g.commit("inserted")).unwrap();
+            assert!(
+                got.is_isomorphic(&expected, &Default::default()).unwrap(),
+                "{update}: {}",
+                got.to_nquads()
+            );
+        }
+    }
 }
 
 #[test]
@@ -375,6 +445,14 @@ fn regex_and_replace_are_xpath_functions() {
     assert_eq!(names(r#"REGEX(?n, "a", "g")"#), Vec::<String>::new());
     assert_eq!(names(r#"REGEX(?n, "(o)\\1")"#), Vec::<String>::new());
     assert_eq!(names(r#"!REGEX(?s, "a")"#), Vec::<String>::new());
+    // So is one that nests too deep, in groups or in class subtractions.
+    let deep = |open: &str, inner: &str, close: &str, n: usize| {
+        let pattern = format!("{}{inner}{}", open.repeat(n), close.repeat(n));
+        names(&format!("REGEX(?n, \"{pattern}\")"))
+    };
+    assert_eq!(deep("(", "o", ")", 128), ["a", "b", "c"]);
+    assert_eq!(deep("(", "o", ")", 10_000), Vec::<String>::new());
+    assert_eq!(deep("[o-", "[b]", "]", 20_000), Vec::<String>::new());
     assert_eq!(
         names(r#"!BOUND(?nothing) || REGEX(?n, "(")"#),
         ["a", "b", "c"]
@@ -401,6 +479,12 @@ fn regex_and_replace_are_xpath_functions() {
     assert_eq!(
         replaced(r#"REPLACE(?n, "-", "\\$")"#),
         ["\"Tokyo$2024\"@en"]
+    );
+    // Thousands of groups cost nothing if the replacement does not use them.
+    let many = format!("{}y", "(k)?".repeat(12_000));
+    assert_eq!(
+        replaced(&format!("REPLACE(?n, \"{many}\", \"<$1$2>\")")),
+        ["\"To<k>o-2024\"@en"]
     );
     // A pattern that matches the empty string and an invalid replacement are errors.
     assert_eq!(replaced(r#"REPLACE(?n, "x*", "-")"#), ["-"]);
@@ -693,6 +777,27 @@ fn a_failing_update_changes_nothing() {
         &UpdateOptions::default(),
     )
     .unwrap();
+    // An attribute that no annotation can stand for is refused, not turned into triples.
+    let pending = || {
+        let mut g = base.branch();
+        let (flu, virus) = ("http://example.org/flu", "http://example.org/virus");
+        let attrs = [(rdf::RDF_REIFIES, Value::from("note"))];
+        g.set_parallel_edge(flu, virus, "http://example.org/causedBy", 1, attrs)
+            .unwrap();
+        g
+    };
+    let mut g = pending();
+    let e = sparql::update(
+        &mut g,
+        "INSERT DATA { [] <http://example.org/p> 2 }",
+        &UpdateOptions::default(),
+    );
+    assert!(e.unwrap_err().to_string().contains("is reserved"));
+    let after = g.commit("after");
+    let expected = pending().commit("expected");
+    assert_eq!(after.content_digest(), expected.content_digest());
+    let e = sparql::query(&after, "SELECT * { ?s ?p ?o }", &QueryOptions::default());
+    assert!(e.unwrap_err().to_string().contains("is reserved"));
 }
 
 #[test]
@@ -723,6 +828,199 @@ fn operations_of_a_request_see_each_other() {
         )
         .is_empty()
     );
+}
+
+/// Solutions as variable → number of the node.
+type Solutions = Vec<std::collections::BTreeMap<char, u64>>;
+
+#[test]
+fn minus_follows_its_definition() {
+    // SPARQL 1.1, section 18.5, on every pair of solutions.
+    let compatible = |l: &Solutions, r: &Solutions, i: usize, j: usize| {
+        let mut shared = l[i].iter().filter_map(|(v, x)| r[j].get(v).map(|y| x == y));
+        shared.all(|same| same)
+    };
+    let optional = |l: &Solutions, r: &Solutions| -> Solutions {
+        let mut out = Solutions::new();
+        for (i, a) in l.iter().enumerate() {
+            let matches: Vec<usize> = (0..r.len()).filter(|&j| compatible(l, r, i, j)).collect();
+            if matches.is_empty() {
+                out.push(a.clone());
+            }
+            for j in matches {
+                out.push(a.iter().chain(&r[j]).map(|(v, x)| (*v, *x)).collect());
+            }
+        }
+        out
+    };
+    let minus = |l: &Solutions, r: &Solutions| -> Solutions {
+        let disjoint = |i: usize, j: usize| !l[i].keys().any(|v| r[j].contains_key(v));
+        let kept = |i: &usize| (0..r.len()).all(|j| !compatible(l, r, *i, j) || disjoint(*i, j));
+        (0..l.len()).filter(kept).map(|i| l[i].clone()).collect()
+    };
+    let mut state = 345u64;
+    let mut below = |n: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % n
+    };
+    let mut removed = 0;
+    for _ in 0..150 {
+        // Four relations between five nodes.
+        let edges: Vec<BTreeSet<(u64, u64)>> = (0..4)
+            .map(|_| (0..below(9)).map(|_| (below(5), below(5))).collect())
+            .collect();
+        let doc: String = edges
+            .iter()
+            .enumerate()
+            .flat_map(|(p, pairs)| {
+                let line =
+                    move |&(s, o): &(u64, u64)| format!("<urn:{s}> <urn:p{p}> <urn:{o}> .\n");
+                pairs.iter().map(line)
+            })
+            .collect();
+        let s = parse(&doc, Format::NTriples);
+        // The right side shares variables that are bound always, sometimes, or never.
+        for (left, right) in [
+            (["xy", "yz"], ["xw", "xz"]),
+            (["xy", "yz"], ["vw", "wz"]),
+            (["xy", "yz"], ["yz", "zx"]),
+            (["xy", "xz"], ["xz", "zy"]),
+            (["xy", "yz"], ["uv", "vw"]),
+        ] {
+            let pattern = |k: usize, vars: &str| {
+                let v: Vec<char> = vars.chars().collect();
+                format!("?{} <urn:p{k}> ?{}", v[0], v[1])
+            };
+            let query = format!(
+                "SELECT * {{ {} OPTIONAL {{ {} }} MINUS {{ {} OPTIONAL {{ {} }} }} }}",
+                pattern(0, left[0]),
+                pattern(1, left[1]),
+                pattern(2, right[0]),
+                pattern(3, right[1]),
+            );
+            let matches = |k: usize, vars: &str| -> Solutions {
+                let v: Vec<char> = vars.chars().collect();
+                let pairs = edges[k].iter().filter(|(a, b)| v[0] != v[1] || a == b);
+                pairs.map(|&(a, b)| [(v[0], a), (v[1], b)].into()).collect()
+            };
+            let l = optional(&matches(0, left[0]), &matches(1, left[1]));
+            let r = optional(&matches(2, right[0]), &matches(3, right[1]));
+            let mut expected = minus(&l, &r);
+            removed += l.len() - expected.len();
+            let result = sparql::query(&s, &query, &QueryOptions::default()).unwrap();
+            let result = result.solutions().unwrap();
+            let mut got: Solutions = (0..result.rows().len())
+                .map(|i| {
+                    let value = |v: char| result.get(i, &v.to_string()).map(Term::to_node_id);
+                    let bound = "xyz".chars().filter_map(|v| value(v).map(|id| (v, id)));
+                    bound.map(|(v, id)| (v, id[4..].parse().unwrap())).collect()
+                })
+                .collect();
+            expected.sort();
+            got.sort();
+            assert_eq!(got, expected, "{query}\n{doc}");
+        }
+    }
+    assert!(removed > 500, "{removed}");
+}
+
+/// Whether `run` takes time about linear in the size it is given: eight times the size takes
+/// about 8 times as long, or 64 times if every item is compared with all before it. Other
+/// processes can only slow a run down, so the fastest of up to eight runs counts.
+fn grows_linearly(n: usize, run: &dyn Fn(usize) -> Duration) -> bool {
+    let (mut small, mut large) = (Duration::MAX, Duration::MAX);
+    (0..8).any(|_| {
+        small = small.min(run(n));
+        large = large.min(run(8 * n));
+        large < small * 20
+    })
+}
+
+#[test]
+fn work_is_linear_in_the_items_of_a_request() {
+    const N: usize = 4_000;
+    // Distinct pairs, some with a second predicate, and some statements twice.
+    let empty = parse("", Format::NTriples);
+    let insert = |n: usize| {
+        let mut doc = String::new();
+        for i in 0..n {
+            let pair = |p: &str| format!("<urn:s{i}> <urn:{p}> <urn:o{i}> .\n");
+            doc += &pair("p");
+            if i % 5 == 0 {
+                doc += &pair("q");
+            }
+            if i % 7 == 0 {
+                doc += &pair("p");
+            }
+        }
+        let request = Update::parse(&format!("INSERT DATA {{ {doc} }}"), None).unwrap();
+        let mut g = empty.branch();
+        let start = Instant::now();
+        let stats = request.run(&mut g, &UpdateOptions::default()).unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!((stats.deleted, stats.inserted), (0, n + n.div_ceil(5)));
+        let expected = parse(&doc, Format::NTriples).content_digest();
+        assert_eq!(g.commit("inserted").content_digest(), expected);
+        elapsed
+    };
+    // A star: a hub with a loop and n - 1 leaves, of which every third has a property.
+    let star = |n: usize| {
+        let mut doc = "<urn:hub> <urn:p> <urn:hub> .\n".to_string();
+        for i in 1..n {
+            doc += &format!("<urn:hub> <urn:p> <urn:n{i}> .\n");
+            if i % 3 == 0 {
+                doc += &format!("<urn:n{i}> <urn:q> <urn:marked> .\n");
+            }
+        }
+        parse(&doc, Format::NTriples)
+    };
+    let stars = [star(N), star(8 * N)];
+    let of_size = |n: usize| &stars[usize::from(n > N)];
+    // The hub and the leaves that `keep` admits, once each.
+    let ends = |query: &'static str, keep: fn(usize) -> bool| {
+        move |n: usize| {
+            let start = Instant::now();
+            let rows = select(of_size(n), query);
+            let elapsed = start.elapsed();
+            let leaves = (1..n).filter(|&i| keep(i)).map(|i| format!("<urn:n{i}>"));
+            let expected: BTreeSet<String> = leaves.chain(["<urn:hub>".into()]).collect();
+            assert_eq!(rows.len(), expected.len(), "{query}");
+            assert_eq!(
+                rows.into_iter().flatten().collect::<BTreeSet<_>>(),
+                expected
+            );
+            elapsed
+        }
+    };
+    let forward = ends("SELECT ?x { <urn:hub> <urn:p>? ?x }", |_| true);
+    let backward = ends("SELECT ?x { ?x (^<urn:p>)? <urn:hub> }", |_| true);
+    let minus = ends(
+        "SELECT ?x { <urn:hub> <urn:p> ?x MINUS { ?x <urn:q> ?y } }",
+        |i| i % 3 != 0,
+    );
+    let describe = |n: usize| {
+        let (s, query) = (of_size(n), "DESCRIBE ?x { <urn:hub> <urn:p> ?x }");
+        let start = Instant::now();
+        let r = sparql::query(s, query, &QueryOptions::default()).unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(r.to_dataset().unwrap(), rdf::to_dataset(s).unwrap());
+        elapsed
+    };
+    let operations: [(&str, &dyn Fn(usize) -> Duration); 5] = [
+        ("INSERT DATA", &insert),
+        ("a path with ?", &forward),
+        ("a reversed path with ?", &backward),
+        ("MINUS", &minus),
+        ("DESCRIBE", &describe),
+    ];
+    let quadratic: Vec<&str> = operations
+        .iter()
+        .filter(|(_, run)| !grows_linearly(N, *run))
+        .map(|(name, _)| *name)
+        .collect();
+    assert!(quadratic.is_empty(), "{quadratic:?}");
 }
 
 #[test]

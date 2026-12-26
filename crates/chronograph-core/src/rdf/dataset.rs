@@ -1,7 +1,7 @@
 //! Datasets (sets of quads), canonical N-Quads, RDFC-1.0 canonicalization and the stable blank
 //! node labels of parsed snapshots.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::canon::{self, Budget, HashAlgorithm, default_work_limit};
@@ -29,6 +29,56 @@ impl Dataset {
         quads.sort_unstable();
         quads.dedup();
         Dataset { quads }
+    }
+
+    /// The RDF merge with another dataset: the quads of both. Labels of blank nodes are local to a
+    /// dataset, so a blank node of `other` whose label `self` uses gets another label, also inside
+    /// triple terms and as the name of a graph. Quads without blank nodes that are in both
+    /// become one.
+    ///
+    /// ```
+    /// use chronograph_core::rdf::{Format, parse_dataset};
+    ///
+    /// let of = |name: &str| {
+    ///     let doc = format!("_:x <http://ex/name> \"{name}\" .\n<http://ex/s> <http://ex/p> \"1\" .");
+    ///     parse_dataset(&doc, Format::NTriples, None)
+    /// };
+    /// let both = of("Ann")?.merge(of("Ben")?);
+    /// assert_eq!((both.len(), both.blank_node_count()), (3, 2));
+    /// # Ok::<(), chronograph_core::Error>(())
+    /// ```
+    pub fn merge(self, other: Dataset) -> Dataset {
+        let mut taken: HashSet<Arc<str>> = HashSet::new();
+        for q in &self.quads {
+            for_each_blank(q, &mut |label| {
+                taken.insert(label.clone());
+            });
+        }
+        let mut names: HashMap<Arc<str>, Arc<str>> = HashMap::new();
+        let mut clashes: Vec<Arc<str>> = Vec::new();
+        for q in &other.quads {
+            for_each_blank(q, &mut |label| {
+                if names.insert(label.clone(), label.clone()).is_none() && taken.contains(label) {
+                    clashes.push(label.clone());
+                }
+            });
+        }
+        let mut theirs = other.quads;
+        if !clashes.is_empty() {
+            taken.extend(names.keys().cloned());
+            for label in clashes {
+                let fresh = (1..)
+                    .map(|n| Arc::<str>::from(format!("{label}m{n}")))
+                    .find(|fresh| taken.insert(fresh.clone()))
+                    .expect("an unused label");
+                names.insert(label, fresh);
+            }
+            theirs = theirs.iter().map(|q| relabel_quad(q, &names)).collect();
+            theirs.sort_unstable();
+        }
+        Dataset {
+            quads: union_sorted(self.quads.into_iter(), theirs),
+        }
     }
 
     /// The quads, sorted.
@@ -203,6 +253,30 @@ fn for_each_blank_in_term(t: &Term, f: &mut dyn FnMut(&Arc<str>)) {
     }
 }
 
+/// Calls `f` with the label of every blank node of a quad, also inside triple terms.
+fn for_each_blank(q: &Quad, f: &mut dyn FnMut(&Arc<str>)) {
+    for_each_blank_in_term(&q.subject, f);
+    for_each_blank_in_term(&q.object, f);
+    if let Some(g) = &q.graph {
+        for_each_blank_in_term(g, f);
+    }
+}
+
+/// The union of two sorted lists without duplicates, as such a list.
+fn union_sorted(a: impl Iterator<Item = Quad>, b: Vec<Quad>) -> Vec<Quad> {
+    let mut out = Vec::with_capacity(a.size_hint().0 + b.len());
+    let mut b = b.into_iter().peekable();
+    for q in a {
+        while let Some(r) = b.next_if(|r| *r < q) {
+            out.push(r);
+        }
+        b.next_if_eq(&q);
+        out.push(q);
+    }
+    out.extend(b);
+    out
+}
+
 /// `q` with blank node labels replaced through `names`.
 pub(crate) fn relabel_quad(q: &Quad, names: &HashMap<Arc<str>, Arc<str>>) -> Quad {
     Quad {
@@ -320,7 +394,7 @@ pub(crate) fn stable_labels(
         *n += 1;
     }
     let mut short: HashMap<&str, &str> = HashMap::new();
-    let mut collided: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut collided: HashSet<&str> = HashSet::new();
     for d in &done {
         let key = &d.hash[..32];
         match short.get(key) {
@@ -375,14 +449,6 @@ pub(crate) fn with_stable_labels(quads: Vec<Quad>, work_limit: Option<u64>) -> R
     let names = stable_labels(&blank, work_limit)?;
     let mut relabelled: Vec<Quad> = blank.iter().map(|q| relabel_quad(q, &names)).collect();
     relabelled.sort_unstable();
-    let mut out = Vec::with_capacity(quads.len());
-    let mut fresh = relabelled.into_iter().peekable();
-    for q in quads.into_iter().filter(|q| !quad_has_blank(q)) {
-        while let Some(r) = fresh.next_if(|r| *r < q) {
-            out.push(r);
-        }
-        out.push(q);
-    }
-    out.extend(fresh);
-    Ok(out)
+    let ground = quads.into_iter().filter(|q| !quad_has_blank(q));
+    Ok(union_sorted(ground, relabelled))
 }

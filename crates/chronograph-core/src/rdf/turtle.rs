@@ -19,9 +19,9 @@ use crate::error::Result;
 const LOCAL_ESCAPES: &[u8] = b"_~.-!$&'()*+,;=/?#@%";
 
 /// Parses a Turtle (`trig == false`) or TriG document, calling `sink` with each quad (graph
-/// `None` for the default graph). `base` is the initial base IRI. Labels of blank nodes written
-/// in the document are kept unless they collide with a generated one; generated blank nodes are
-/// labelled `g0`, `g1`, ...
+/// `None` for the default graph). `base` is the initial base IRI. Blank nodes keep the labels
+/// written in the document; the others are labelled `g0`, `g1`, ..., without the numbers of
+/// labels that occur anywhere in the document.
 pub(crate) fn parse<F>(
     text: &str,
     trig: bool,
@@ -37,8 +37,8 @@ where
         trig,
         base: base.map(str::to_string),
         prefixes: HashMap::new(),
-        labels: HashMap::new(),
-        used: HashSet::new(),
+        labels: Interner::default(),
+        reserved: None,
         next: 0,
         graph: None,
         iris,
@@ -52,14 +52,30 @@ struct Parser<'a, 'i, F> {
     trig: bool,
     base: Option<String>,
     prefixes: HashMap<String, String>,
-    /// Document label → label used.
-    labels: HashMap<&'a str, Arc<str>>,
-    /// Every label in use (document labels and generated ones).
-    used: HashSet<Arc<str>>,
+    /// The labels of the document.
+    labels: Interner,
+    /// The numbers `n` of the labels `gn` of the document, also those further on (collected when
+    /// the first blank node needs a label).
+    reserved: Option<HashSet<u64>>,
+    /// The number of the next generated label.
     next: u64,
     graph: Option<Term>,
     iris: &'i mut Interner,
     sink: F,
+}
+
+/// The numbers `n` of the blank node labels `_:gn` in `text`. A label in a string or a comment
+/// counts too, which only leaves out its number.
+fn numbered_labels(text: &str) -> HashSet<u64> {
+    let mut lx = Lexer::new(text);
+    text.match_indices("_:g")
+        .filter_map(|(at, _)| {
+            lx.pos = at;
+            let digits = &lx.blank_node_label().ok()?[1..];
+            let n: u64 = digits.parse().ok()?;
+            (n.to_string() == digits).then_some(n)
+        })
+        .collect()
 }
 
 /// What a bare word at the cursor is.
@@ -131,32 +147,20 @@ where
         Iri::unchecked(self.iris.intern(iri))
     }
 
+    /// A blank node with a label that the document does not use.
     fn fresh(&mut self) -> Term {
-        loop {
-            let label: Arc<str> = format!("g{}", self.next).into();
+        let text = self.lx.text;
+        let reserved = self.reserved.get_or_insert_with(|| numbered_labels(text));
+        while reserved.contains(&self.next) {
             self.next += 1;
-            if self.used.insert(label.clone()) {
-                return Term::blank_unchecked(label);
-            }
         }
+        let label = format!("g{}", self.next);
+        self.next += 1;
+        Term::blank_unchecked(label.into())
     }
 
-    fn labelled(&mut self, label: &'a str) -> Term {
-        if let Some(l) = self.labels.get(label) {
-            return Term::blank_unchecked(l.clone());
-        }
-        let term = if self.used.contains(label) {
-            self.fresh()
-        } else {
-            let l: Arc<str> = label.into();
-            self.used.insert(l.clone());
-            Term::blank_unchecked(l)
-        };
-        let Term::BlankNode(b) = &term else {
-            unreachable!()
-        };
-        self.labels.insert(label, b.label_arc().clone());
-        term
+    fn labelled(&mut self, label: &str) -> Term {
+        Term::blank_unchecked(self.labels.intern(label))
     }
 
     /// Classifies the word at the cursor: a prefix name followed by `:` (a prefixed name) or a
@@ -675,33 +679,36 @@ where
         let mut triple: Option<Term> = None;
         loop {
             self.ws();
-            if self.lx.peek() == Some(b'~') {
+            let bare = self.lx.peek() == Some(b'~');
+            if !bare && !self.lx.starts_with("{|") {
+                return Ok(());
+            }
+            let tt = match &triple {
+                Some(tt) => tt.clone(),
+                None => {
+                    // The triple term of the reifier is one level deeper than the object.
+                    self.deeper(o.nesting())?;
+                    let tt = Term::from(Triple::unchecked(s.clone(), p.clone(), o.clone()));
+                    triple.insert(tt).clone()
+                }
+            };
+            if bare {
                 self.lx.pos += 1;
                 self.ws();
                 let r = match self.iri_or_blank()? {
                     Some(r) => r,
                     None => self.fresh(),
                 };
-                let tt = triple
-                    .get_or_insert_with(|| {
-                        Term::from(Triple::unchecked(s.clone(), p.clone(), o.clone()))
-                    })
-                    .clone();
                 let reifies = self.rdf(RDF_REIFIES);
                 self.emit(r.clone(), reifies, tt)?;
                 reifier = Some(r);
-            } else if self.lx.starts_with("{|") {
+            } else {
                 let d = self.deeper(depth)?;
                 self.lx.pos += 2;
                 let r = match reifier.take() {
                     Some(r) => r,
                     None => {
                         let r = self.fresh();
-                        let tt = triple
-                            .get_or_insert_with(|| {
-                                Term::from(Triple::unchecked(s.clone(), p.clone(), o.clone()))
-                            })
-                            .clone();
                         let reifies = self.rdf(RDF_REIFIES);
                         self.emit(r.clone(), reifies, tt)?;
                         r
@@ -711,8 +718,6 @@ where
                 self.predicate_object_list(&r, d)?;
                 self.ws();
                 self.expect("|}")?;
-            } else {
-                return Ok(());
             }
         }
     }
