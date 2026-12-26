@@ -301,6 +301,7 @@ Versioned knowledge graphs, live queries and exact optimization
   move, and recommends `without_history()` for a history that never ends. The error tables have
   `NotInHistory` and `StandingQuery.changes`, and the README names the Unicode data in the wheels. The
   quick profile compares the version that the documentation names as the current one with the project's.
+  The verification guide lists which interpreter needs which oracle, and what may skip there.
 
 ## 0.4.0 — unreleased
 

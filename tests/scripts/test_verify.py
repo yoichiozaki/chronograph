@@ -142,6 +142,68 @@ class UnittestEvidence(unittest.TestCase):
         self.assertIn("scipy is not installed", verify.python_suite_skips(py))
 
 
+class TestRequirements(unittest.TestCase):
+    """The matrix of docs/verification.md against requirements-test.txt, the skips that the gate accepts
+    and those that the Python tests know."""
+
+    def setUp(self) -> None:
+        guide = (REAL_ROOT / "docs" / "verification.md").read_text(encoding="utf-8")
+        section = guide.split("\n### Test requirements by interpreter\n")[1].split("\n## ")[0]
+        table = [row.strip("|").split("|") for row in section.splitlines() if row.startswith("|")]
+        header, _, *self.rows = [[cell.strip() for cell in row] for row in table]
+        self.columns = {version: i for i, cell in enumerate(header) for version in re.findall(r"3\.\d+t?", cell)}
+
+    def test_every_interpreter_has_its_requirements_and_skips(self) -> None:
+        self.assertEqual(set(self.columns), set(verify.PYTHONS))
+        lines = (REAL_ROOT / "requirements-test.txt").read_text(encoding="utf-8").splitlines()
+        pin = re.compile(r'([\w-]+)==[\w.]+(?:; python_version (==|>=|<) "3\.(\d+)")?')
+        pins = [match.groups() for line in lines if line and not line.startswith("#") if (match := pin.fullmatch(line))]
+        self.assertEqual(len(pins), sum(bool(line) and not line.startswith("#") for line in lines))
+        holds = {"==": int.__eq__, ">=": int.__ge__, "<": int.__lt__}
+        for version, column in self.columns.items():
+            minor = int(version.removesuffix("t").split(".")[1])
+            installed = {name for name, test, bound in pins if test is None or holds[test](minor, int(bound))}
+            for row in self.rows:
+                for package in re.findall(r"\b(NetworkX|rdflib|owlrl|pyshacl|NumPy|SciPy)\b", row[0]):
+                    with self.subTest(version, package=package):
+                        self.assertEqual(row[column] == "required", package.lower() in installed)
+            skips = {reason for row in self.rows for reason in re.findall(r"`([^`]+)`", row[column])}
+            with mock.patch.object(verify, "free_threaded", return_value=version.endswith("t")):
+                allowed = verify.python_suite_skips(Path("python"), numpy=version == verify.NUMPY_PYTHON)
+            self.assertEqual(skips, allowed, version)
+
+    def test_the_python_tests_skip_for_no_other_reason(self) -> None:
+        reasons = set()
+        for file in (REAL_ROOT / "tests" / "python").glob("*.py"):
+            skips = re.findall(r'\bskip(?:Test|If|Unless)?\((?:[^"]*, )?"([^"]+)"\)', file.read_text(encoding="utf-8"))
+            reasons.update(skips)
+        self.assertGreater(len(reasons), 6)
+        packages = {word.lower() for row in self.rows for word in re.findall(r"\w+", row[0])}
+        listed = {reason for row in self.rows for cell in row[1:] for reason in re.findall(r"`([^`]+)`", cell)}
+        for reason in sorted(reasons):
+            # The matrix has every package; where it requires one, its absence is no reason to skip.
+            package = reason.removesuffix(" is not installed")
+            self.assertIn(package, listed if package == reason else packages, reason)
+
+
+class Tables(unittest.TestCase):
+    def test_a_row_with_more_cells_than_its_header_is_reported(self) -> None:
+        table = "| a | b |\n|---|---|\n| 1 | `x \\| y` |\n"
+        for text, problem in (
+            (f"{table}\n```text\n| 1 | 2 | 3 |\n```\n\n| a |\n|---|\n| 1 |\n", "2 tables"),
+            (f"{table}| 1 | 2 | 3 |\n", "page.md:4: 3 cells, the header has 2"),
+            (f"{table}| 1 | |x| |\n", "page.md:4: 4 cells, the header has 2"),
+            (f"{table}| 1 |\n", "page.md:4: 1 cells, the header has 2"),
+        ):
+            with self.subTest(text), tempfile.TemporaryDirectory() as tmp:
+                (Path(tmp) / "page.md").write_text(text, encoding="utf-8")
+                with (
+                    mock.patch.object(verify, "ROOT", Path(tmp)),
+                    mock.patch.object(verify, "MARKDOWN_PAGES", ("page.md",)),
+                ):
+                    self.assertEqual(verify.check_markdown_tables(), (problem == "2 tables", problem))
+
+
 class Interpreters(unittest.TestCase):
     def test_gil_builds_are_requested_explicitly_from_3_14(self) -> None:
         # uv may answer a plain 3.14+ request with a free-threaded build.

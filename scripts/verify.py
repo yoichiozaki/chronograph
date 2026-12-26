@@ -52,7 +52,8 @@ EVIDENCE_ROOT = ROOT / "build" / "evidence"
 PINNED_RUST = "1.100.1"
 # Tested CPython versions: GIL-enabled 3.11-3.15 and the free-threaded builds 3.14t and 3.15t.
 PYTHONS = ("3.11", "3.12", "3.13", "3.14", "3.15", "3.14t", "3.15t")
-# The version whose installed-wheel tests require NumPy (requirements-test.txt installs it there).
+# The version whose installed-wheel tests require NumPy and SciPy (requirements-test.txt installs them
+# there; docs/verification.md, "Test requirements by interpreter").
 NUMPY_PYTHON = "3.13"
 # What the builds and the checks read, for the evidence fingerprint: fingerprint_inputs() adds the
 # Markdown pages and the files that pyproject.toml names. A test (tests/scripts/test_verify.py) knows
@@ -667,6 +668,24 @@ def check_markdown_links() -> tuple[bool, str]:
     return not problems, summary + ("\n" + "\n".join(problems) if problems else "")
 
 
+def check_markdown_tables() -> tuple[bool, str]:
+    """Every row of a table has the cells of its header: a page does not show those beyond."""
+    problems = []
+    tables = 0
+    for page in markdown_pages():
+        text = re.sub(
+            r"```.*?```", lambda m: "\n" * m[0].count("\n"), page.read_text(encoding="utf-8"), flags=re.DOTALL
+        )
+        width = 0
+        for number, line in enumerate(text.splitlines(), 1):
+            cells = len(re.findall(r"(?<!\\)\|", line)) - 1 if line.startswith("|") else 0
+            if cells and width and cells != width:
+                problems.append(f"{page.relative_to(ROOT).as_posix()}:{number}: {cells} cells, the header has {width}")
+            tables += cells > 0 and width == 0
+            width = (width or cells) if cells else 0
+    return not problems, "\n".join(problems) or f"{tables} tables"
+
+
 # How the documentation names the version that it describes. A release changes these statements.
 CURRENT_VERSION = re.compile(
     r"Status: (\d+\.\d+)|Chronograph (\d+\.\d+) is\b|contract of Chronograph (\d+\.\d+)"
@@ -791,6 +810,7 @@ def profile_quick(r: Runner) -> None:
         parse=unittest_counts,
     )
     r.check("documentation links resolve (files and heading anchors)", check_markdown_links)
+    r.check("documentation tables (every row has the cells of its header)", check_markdown_tables)
     r.check("one version (manifests, changelog, documentation)", check_versions)
     r.check("license metadata (every manifest, license files present)", check_license_metadata)
     r.run(

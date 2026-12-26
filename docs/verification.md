@@ -17,9 +17,9 @@ step that prints no recognized summary, executes no test (for example everything
 skipped), skips a test for a reason that is not a known platform condition, runs another number
 of tests than a fixed suite has (the acceptance contract: 8, its oracle alone: 2) or, for the
 property campaign, reports fewer than 1,000 directed or undirected histories is recorded as
-INCOMPLETE and fails the profile. The known skips are the free-threaded-only GIL check on
-GIL-enabled interpreters and the NumPy interop test (NumPy is not a test requirement); the Python
-suite runs verbosely so that every skip reason is in the log, and the GPU tests name their adapter
+INCOMPLETE and fails the profile. What the Python suite needs on each interpreter, and the only
+reasons for which it may skip a test there, are [listed below](#test-requirements-by-interpreter);
+it runs verbosely so that every skip reason is in the log. The GPU tests name their adapter
 or state that none was found (they return without running, which CI forbids with
 `CHRONOGRAPH_REQUIRE_GPU=1`).
 
@@ -48,7 +48,8 @@ on or skip without one); the Rust Tokyo example; `ruff check` and `ruff format -
 (`tests/scripts`, standard library only); the tests of the documentation site generator
 (`tests/site/test_build_site.py`, run with the pinned tool environment because they need
 `markdown`); documentation links; the version (every manifest, the changelog and each place where the
-documentation names the current version agree with `pyproject.toml`); the license metadata (MIT OR
+documentation names the current version agree with `pyproject.toml`) and the tables (a row with more
+cells than its header loses them on the page); the license metadata (MIT OR
 Apache-2.0 in every Cargo manifest and in `pyproject.toml`, license files present);
 `THIRD-PARTY-NOTICES.txt` against Cargo.lock and the vendored test suites, each of which it must list
 (`scripts/third_party_notices.py --check`); the acceptance oracle.
@@ -96,9 +97,8 @@ Then, per version: fresh venv under a temporary path containing spaces,
 wheel install, provenance check (the loaded native module lives in that venv),
 `python -I <absolute path>/acceptance/test_public.py` from outside the checkout, the examples
 (`what_if.py`, `quickstart.py`, `typed_consumer.py`), installation of `requirements-test.txt`, the
-whole Python test suite (`python -I -m unittest discover tests/python`, NetworkX required, and on
-CPython 3.13 NumPy too, so that the NumPy conversions of `from_networkx` run on one version while
-the others test the package without it), and
+whole Python test suite (`python -I -m unittest discover tests/python`, with
+[what it needs on this version](#test-requirements-by-interpreter)), and
 `mypy.stubtest` comparing `_native.pyi` with the compiled module. Finally `mypy --strict` over the
 examples and the Python tests against an installed wheel, and an install from the sdist (compiles the
 extension) followed by acceptance. For Rust, `cargo package` packs `chronograph-core` as for crates.io.
@@ -143,6 +143,23 @@ node tests/site/resilience_lab_browser.mjs build/site
 node tests/site/constellation_browser.mjs build/site
 ```
 
+### Test requirements by interpreter
+
+`requirements-test.txt` pins the independent implementations that the Python suite compares with, and the
+profiles install them next to the wheel. The dist profile fails without one that is required, and for a
+skip that this table does not give for the interpreter.
+
+| | CPython 3.11, 3.12, 3.14, 3.15 | CPython 3.13 | CPython 3.14t, 3.15t |
+|---|---|---|---|
+| NetworkX, rdflib, owlrl, pyshacl | required | required | required |
+| NumPy (values that `from_networkx` converts), SciPy (HiGHS, for the exact solvers) | skipped: `numpy is not installed`, `scipy is not installed` | required | skipped: `numpy is not installed`, `scipy is not installed` |
+| an import leaves the GIL disabled (`test_threads.py`) | skipped: `free-threaded CPython only` | skipped: `free-threaded CPython only` | runs |
+| a membership check of a repository releases the GIL (`test_repository.py`) | runs | runs | skipped: `no GIL to release` |
+
+So one version runs every comparison, and the others show that the package needs neither NumPy nor
+SciPy. The coverage step of the full profile runs the suite on the interpreter that runs the script, and
+lets it skip what needs NumPy and SciPy on every version.
+
 ## Test inventory
 
 | Layer | Location | What it proves |
@@ -178,7 +195,7 @@ node tests/site/constellation_browser.mjs build/site
 | RDF | `tests/rdf_w3c.rs`, `tests/rdf.rs`, `crates/chronograph-core/src/rdf/*.rs` (unit tests), `crates/chronograph-wasm/src/rdf.rs`, `tests/python/test_rdf.py` | the vendored W3C suites (1,233 tests of N-Triples, N-Quads, Turtle, TriG and RDFC-1.0, none excluded, counts pinned and cross-checked with rdflib) with every parsed input round-tripped through snapshots and every writer; random datasets through snapshots in every format (property test); random bytes and corrupted documents fail with positions and never panic; annotations, named graphs, stable blank node labels, minimal re-imports, rejected snapshots, work limits, nesting limits; RFC 3986 §5.4 resolution, BCP 47 tags, XSD values against the XPath rules, SHA-384 against FIPS 180-4; rdflib graph isomorphism as the oracle in Python (W3C expected results, rdflib's own reading, randomized graphs) |
 | SHACL | `tests/shacl_w3c.rs`, `tests/shacl.rs`, `crates/chronograph-wasm/src/shacl.rs`, `tests/python/test_shacl.py` | the vendored W3C SHACL Core tests (98, none excluded, counts pinned and cross-checked with rdflib; report graphs compared by isomorphism after the suite's filtering), each also validated incrementally from an empty version to the full data and back; 24 random branching histories of 30 versions against a fresh validation of every version, moved under both policies and from the root; paths, nested shapes, targets, the class hierarchy, policies, budgets, exact counters, sharing between versions, named graphs, reports and ill-formed shapes graphs; pyshacl as the oracle in Python (60 random graphs, 2,553 results as multisets) and random histories |
 | Regular expressions | `crates/chronograph-core/src/regex/tests.rs` | XPath `fn:matches` and `fn:replace` examples, XML Schema classes, flags (case variants, multi-line anchors), rejected patterns with positions, linear-time matching of adversarial patterns, and random patterns against an independent backtracking matcher (match, extent and groups) |
-| Ontologies | `crates/chronograph-core/src/ontology/tests.rs`, `crates/chronograph-wasm/src/ontology.rs`, `tests/python/test_ontology.py` | every covered RDFS and OWL 2 RL rule on a minimal example and nothing without its premises; excluded rules, named graphs and generalized triples stay out of the results; class-level subsumption and satisfiability case by case; explanations as well-formed derivations naming the rules; incremental reasoning equal to fresh reasoning (every relation, the triples, the unsatisfiable classes and the inconsistencies) at every step of random histories under both policies and profiles, also moved from the root; normalization and ISUB values computed by hand, deterministic tie-breaking, the generator's reference alignments recovered; exact repairs equal to an enumeration of every subset of small alignments, greedy repairs coherent and maximal; provenance through RDF round trips and the taxonomy; owlrl 7.6.2 as the oracle in Python (the RDFS and OWL 2 RL entailments of 150 + 150 generated ontologies, their inconsistencies, and the types of fresh individuals of each class against the class-level reasoning) | commit IDs equal for equal histories and distinct otherwise; store and load of random histories across handles; loaded branches merge; compare-and-swap refs; 6 threads × 15 concurrent publishes and 6 × 12 serializable increments with no lost update; 4 processes × 12 updates and transactions; every corrupted object detected; push, fetch, pull, clone and divergence; stale locks and timeouts |
+| Ontologies | `crates/chronograph-core/src/ontology/tests.rs`, `crates/chronograph-wasm/src/ontology.rs`, `tests/python/test_ontology.py` | every covered RDFS and OWL 2 RL rule on a minimal example and nothing without its premises; excluded rules, named graphs and generalized triples stay out of the results; class-level subsumption and satisfiability case by case; explanations as well-formed derivations naming the rules; incremental reasoning equal to fresh reasoning (every relation, the triples, the unsatisfiable classes and the inconsistencies) at every step of random histories under both policies and profiles, also moved from the root; normalization and ISUB values computed by hand, deterministic tie-breaking, the generator's reference alignments recovered; exact repairs equal to an enumeration of every subset of small alignments, greedy repairs coherent and maximal; provenance through RDF round trips and the taxonomy; owlrl 7.6.2 as the oracle in Python (the RDFS and OWL 2 RL entailments of 150 + 150 generated ontologies, their inconsistencies, and the types of fresh individuals of each class against the class-level reasoning) |
 | SPARQL | `tests/sparql_w3c.rs`, `tests/sparql.rs`, `crates/chronograph-core/src/sparql/*.rs` (unit tests), `crates/chronograph-wasm/src/sparql.rs`, `tests/python/test_sparql.py` | the vendored W3C SPARQL 1.1 query and update tests (524: 520 pass, the 4 CSV results tests are excluded with their reason, the run fails if one starts passing, counts pinned and cross-checked with rdflib): solutions as multisets up to blank node renaming, order under `ORDER BY`, graphs by RDFC-1.0 isomorphism, datasets after updates; equal rows in equal order for equal content built through different histories; annotations as reifier triples, named graphs, `FROM`, paths, `REGEX` and `REPLACE`, options and errors; ground updates against a quad-set model (content digests of the result), blank nodes and annotations in updates against hand-built datasets, atomicity; rdflib's SPARQL engine as the oracle in Python (700 generated queries compared as multisets, 250 generated update requests compared as datasets, each documented rdflib deviation pinned) |
 | Repositories | `tests/repository.rs`, `tests/python/test_repository.py` | commit IDs equal for equal histories and distinct otherwise; store and load of random histories across handles; loaded branches merge; compare-and-swap refs; 6 threads × 15 concurrent publishes and 6 × 12 serializable increments with no lost update; 4 processes × 12 updates and transactions; every corrupted object detected; push, fetch, pull, clone and divergence; stale locks and timeouts |
 | Replication over HTTP | `tests/remote.rs`, `tests/python/test_repository.py` | clone, push, fetch and pull with equal commit IDs; divergence and merge; tokens; 4 threads × 5 pushes and 3 processes × 5 pushes through one server with no lost commit; 16 rounds of 8 simultaneous pushes, each with exactly one winner and `NotFastForward` for the others; objects above 1 MiB through `100 Continue`; a full server (64 idle connections) answering `503 Busy` and a waiting client getting through by retrying; malformed, oversized, unauthenticated and hostile raw requests (bad request lines, header floods, path traversal, forged and orphaned objects, chunked bodies, oversized lists) refused before their bodies are read; a server that lies about a history; scripted servers for early answers, ignored `Expect`, `503 Busy` and dropped connections (retried, given up after five attempts); the command-line server |
