@@ -490,6 +490,14 @@ MUTATIONS = [
         target="lib",
     ),
     Mutation(
+        "a lookup takes a list with a node in it for a value that nothing is ordered with",
+        QUERY_SEEK,
+        "        V::List(_) if range => Value::from(Vec::new()),",
+        "        V::List(_) if range && false => Value::from(Vec::new()),",
+        "query::seek::tests::ranges_of_lists_leave_none_out",
+        target="lib",
+    ),
+    Mutation(
         "the lookup indexes of a workspace miss its writes",
         GRAPH,
         "        if !self.state.lookups.is_empty() {\n            let names",
