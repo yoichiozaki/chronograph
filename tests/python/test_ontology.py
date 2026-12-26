@@ -604,6 +604,48 @@ PREFIX rdfs: <{RDFS}>
         with self.assertRaises(cg.LimitExceededError):
             ontology.reasoner(self.s, max_facts=10)
 
+    def test_ontology_and_data_in_the_graphs_of_a_dataset(self) -> None:
+        def kb(data: str) -> str:
+            prefixes, axioms = self.doc.split(":Cat", 1)
+            onto, _ = axioms.split(":tom")
+            return f"{prefixes} <urn:onto> {{ :Cat{onto} }} <urn:data> {{ {data} }} :rex a :Dog ."
+
+        g = cg.Graph(directed=True, multigraph=True)
+        rdf.load_into(g, kb(":tom a :Cat ."), "trig")
+        v1 = g.commit("v1")
+        rdf.load_into(g, kb(":tom a :Cat . :kitty a :Cat ."), "trig")
+        v2 = g.commit("v2")
+        animal = EX + "Animal"
+        onto = ontology.reasoner(v1, graph="urn:onto")
+        self.assertEqual(onto.graph, "urn:onto")
+        self.assertTrue(onto.is_subclass(EX + "Cat", animal))
+        self.assertNotIn((EX + "tom", TYPE, EX + "Cat"), onto)
+        self.assertEqual(onto.at(v2).stats["changed_facts"], 0)
+        both = ontology.reasoner(v1, graph=["urn:onto", "urn:data"])
+        self.assertEqual(both.graph, ("urn:data", "urn:onto"))
+        self.assertIn((EX + "tom", TYPE, animal), both)
+        self.assertNotIn((EX + "rex", TYPE, EX + "Dog"), both)
+        moved = both.at(v2)
+        self.assertEqual((moved.mode, moved.graph), ("incremental", both.graph))
+        self.assertIn((EX + "kitty", TYPE, animal), moved)
+        self.assertEqual(moved.triples(), ontology.reasoner(v2, graph=both.graph).triples())
+        self.assertIsNone(ontology.reasoner(v1).graph)
+        # Inferred triples go to the graph that is read, or to a given one.
+        made = onto.materialize("closure")
+        self.assertEqual({q.graph for q in rdf.quads(made)}, {None, "urn:onto", "urn:data"})
+        self.assertEqual(rdf.triples(made, "urn:data"), rdf.triples(v1, "urn:data"))
+        self.assertEqual(len(rdf.triples(made, "urn:onto")), len(onto.triples()))
+        with self.assertRaisesRegex(cg.InvalidValueError, "several graphs"):
+            both.materialize()
+        for graph in ("urn:closure", None):
+            made = both.materialize("closure", graph=graph)
+            self.assertEqual({*rdf.triples(v1, graph), *both.inferred()}, {*rdf.triples(made, graph)})
+            self.assertEqual(made.message, "closure")
+        with self.assertRaisesRegex(cg.InvalidValueError, "a graph name must be"):
+            ontology.reasoner(v1, graph=["urn:onto", '"urn:data"'])
+        with self.assertRaisesRegex(cg.InvalidValueError, "at least one graph"):
+            ontology.reasoner(v1, graph=())
+
     def test_incremental_reasoning_equals_fresh_reasoning(self) -> None:
         rnd = random.Random(5)
         pool = sorted(generate(3, "owl-rl") | generate(4, "owl-rl"))

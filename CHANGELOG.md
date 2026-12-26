@@ -60,7 +60,8 @@ Versioned knowledge graphs, live queries and exact optimization
 - **Ontology toolkit** ([ontologies](docs/ontology.md); [decision 68](docs/decisions.md)):
   `chronograph.ontology` reasons over RDF snapshots with RDFS and the OWL 2 RL/RDF rules
   (tables 4–7 and 9; the datatype rules are excluded), shipped as built-in Datalog programs.
-  `reasoner(snapshot, profile, *, policy=…)` returns a `Reasoner` with the entailed triples,
+  `reasoner(snapshot, profile, *, graph=…, policy=…)` returns a `Reasoner` over the default graph,
+  a named graph or a union of graphs, with the entailed triples,
   `is_subclass`, `subsumptions`, `equivalent_classes`, `unsatisfiable_classes` (a fresh
   instance per class), `inconsistencies`, derivations that name the specifications' rules
   (`explain`, `explain_unsatisfiable`, `explain_inconsistency`), `materialize` (inferred
@@ -84,6 +85,8 @@ Versioned knowledge graphs, live queries and exact optimization
   Core constraint component, severities, messages and `sh:deactivated`.
   `shacl.validator(data, shapes, *, policy="conservative", graph=None)` returns a `Validator`
   (`conforms`, `results`, `results_for`, `report()`, `at`, `with_policy`, `mode`, `stats`).
+  `graph` selects the data graph, and that of `shacl.Shapes` the shapes graph: the default graph, a
+  named graph or a union, so ontology, shapes and data can share one versioned dataset.
   `at(target)` equals a fresh validation and validates again only the (shape, focus node) pairs
   whose targets or reads the commits' changes touch, found by a backward search along the
   shapes' paths; class-hierarchy changes that matter and updates over their work budget rebuild

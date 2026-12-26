@@ -25,7 +25,7 @@ import decimal
 import os
 import pathlib
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Literal, NamedTuple, TypeAlias
 
@@ -60,6 +60,7 @@ __all__ = [
     "RDFS",
     "XSD",
     "Format",
+    "GraphSelection",
     "NativeValue",
     "Quad",
     "Source",
@@ -107,6 +108,9 @@ media types ``application/n-triples``, ``application/n-quads``, ``text/turtle`` 
 Source: TypeAlias = "str | bytes | bytearray | memoryview | os.PathLike[str]"
 """A document: its text (``str``), its UTF-8 bytes, or the path of a file (``os.PathLike``,
 for example :class:`pathlib.Path`; a plain ``str`` is always the text itself)."""
+GraphSelection: TypeAlias = str | Iterable[str | None] | None
+"""The graphs of a dataset that are read as one RDF graph: the default graph (``None``), the named
+graph with a node ID, or the union of several of them, with every triple once."""
 NativeValue: TypeAlias = "str | bool | int | decimal.Decimal | float | datetime.date | datetime.datetime"
 """The Python value of a literal (see :func:`value`)."""
 
@@ -155,6 +159,14 @@ class Term:
     """The predicate IRI of a triple term."""
     object: str | None = None
     """The object node ID of a triple term."""
+
+
+def _graph_names(graph: GraphSelection) -> list[str | None]:
+    return [graph] if graph is None or isinstance(graph, str) else list(graph)
+
+
+def _selection(graphs: list[str | None]) -> str | tuple[str | None, ...] | None:
+    return graphs[0] if len(graphs) == 1 else tuple(graphs)
 
 
 def _read(source: Source, format: str | None) -> tuple[str | bytes | bytearray | memoryview, str]:

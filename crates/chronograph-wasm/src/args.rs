@@ -4,6 +4,8 @@
 use std::cell::Cell;
 use std::fmt;
 
+use chronograph_core::rdf::Graphs;
+
 use crate::convert::{ApiError, dict, read_float, read_int, read_u128};
 use crate::json::Json;
 
@@ -130,6 +132,37 @@ impl<'a> Args<'a> {
             Some(Json::Bool(b)) => Ok(Some(*b)),
             Some(other) => Err(mistyped(&self.field(key), "a boolean or null", other)),
         }
+    }
+
+    /// A string or `null`, `None` if there is no such field: for a name whose `null` means
+    /// something else than its absence.
+    pub(crate) fn nullable_str(&self, key: &str) -> Result<Option<Option<&'a str>>, ApiError> {
+        match self.read(key) {
+            None => Ok(None),
+            Some(Json::Null) => Ok(Some(None)),
+            Some(Json::Str(s)) => Ok(Some(Some(s))),
+            Some(other) => Err(mistyped(&self.field(key), "a string or null", other)),
+        }
+    }
+
+    /// A selection of the graphs of a dataset: the node ID of a named graph, `null` (or no such
+    /// field) for the default graph, or an array of them for a union.
+    pub(crate) fn graphs(&self, key: &str) -> Result<Graphs, ApiError> {
+        let name = |j: &'a Json| match j {
+            Json::Null => Ok(None),
+            Json::Str(s) => Ok(Some(s.as_str())),
+            other => Err(mistyped(
+                &self.field(key),
+                "a string, null or an array of them",
+                other,
+            )),
+        };
+        let names = match self.read(key) {
+            None => vec![None],
+            Some(Json::Arr(items)) => items.iter().map(name).collect::<Result<_, _>>()?,
+            Some(one) => vec![name(one)?],
+        };
+        Ok(Graphs::union(names)?)
     }
 
     pub(crate) fn opt_f64(&self, key: &str) -> Result<Option<f64>, ApiError> {

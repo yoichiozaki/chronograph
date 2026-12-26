@@ -64,11 +64,13 @@ assert "sh:conforms false" in report and "sh:focusNode ex:bob" in report
 
 ## Shapes graphs
 
-`shacl.Shapes(source, format=None, *, base=None)` compiles a shapes graph: a document (text,
-UTF-8 bytes or a path, read like [`rdf.parse`](rdf.md); Turtle unless `format` or a path's
-extension says otherwise) or a snapshot that holds RDF, whose default graph is the shapes graph.
-`validator` also takes such a snapshot directly. Compiled shapes are immutable and shared by
-every validator built from them; `owl:imports` is not followed.
+`shacl.Shapes(source, format=None, *, base=None, graph=None)` compiles a shapes graph: a document
+(text, UTF-8 bytes or a path, read like [`rdf.parse`](rdf.md); Turtle unless `format` or a path's
+extension says otherwise) or a snapshot that holds RDF. The shapes graph is the default graph of
+either, or [what `graph` selects](#the-data-graph). `validator` also takes a snapshot whose
+default graph is the shapes graph directly. Compiled shapes are immutable and shared by every
+validator built from them, and they do not follow versions: compile again after a commit that
+changes the shapes. `owl:imports` is not followed.
 
 SHACL Core is implemented in full:
 
@@ -152,14 +154,42 @@ Points where the Recommendation leaves room, or where implementations differ:
 
 ## The data graph
 
-The data graph is the set of triples of one graph of the snapshot (see [the mapping](rdf.md#the-mapping)):
-the default graph, or with `graph=` the named graph whose node ID is given. A graph that the
-snapshot does not hold is empty, and `at` follows what later versions put into it; a string that
-cannot name a graph (a literal, an IRI with a space) raises `InvalidValueError`. Annotations that
-the mapping folds into edge attributes are not triples of the data graph, and neither are the
-triples of other graphs. Validators read the snapshot's persistent adjacency directly, so no
-version needs an index of its own. Validating a snapshot that is not a directed multigraph raises
-`GraphKindError`.
+The data graph is the default graph of the snapshot (see [the mapping](rdf.md#the-mapping)), or
+what `graph=` selects: the named graph whose node ID is given, or the union of several graphs,
+given as an iterable of node IDs in which `None` is the default graph. In a union a triple counts
+once, however many of its graphs hold it, and a blank node that occurs in several of them is one
+node. So the ontology, the shapes and the data can live in graphs of one versioned dataset:
+
+```python
+kb = """
+PREFIX ex: <http://example.org/>
+PREFIX sh: <http://www.w3.org/ns/shacl#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+<urn:onto> { ex:Employee rdfs:subClassOf ex:Person . }
+<urn:shapes> { ex:Named sh:targetClass ex:Person ; sh:property [ sh:path ex:name ; sh:minCount 1 ] . }
+<urn:data> { ex:carol a ex:Employee . }
+"""
+g = cg.Graph(directed=True, multigraph=True)
+rdf.load_into(g, kb, "trig")
+first = g.commit("ontology, shapes and data")
+
+named = shacl.Shapes(first, graph="urn:shapes")
+# Only the ontology says that employees are persons.
+assert shacl.validator(first, named, graph="urn:data").conforms
+check = shacl.validator(first, named, graph=["urn:onto", "urn:data"], policy="dynamic")
+assert [r.focus_node for r in check.results] == [EX + "carol"]
+
+rdf.load_into(g, kb.replace("ex:carol a ex:Employee", 'ex:carol a ex:Employee ; ex:name "Carol"'), "trig")
+check = check.at(g.commit("Carol has a name"))
+assert check.conforms and check.mode == "incremental"
+```
+
+Commits that change other graphs do not touch the validation. A graph that the snapshot does not
+hold is empty, and `at` follows what later versions put into it; a string that cannot name a graph
+(a literal, an IRI with a space) and a selection without any graph raise `InvalidValueError`.
+Annotations that the mapping folds into edge attributes are not triples of the data graph.
+Validators read the snapshot's persistent adjacency directly, so no version needs an index of its
+own. Validating a snapshot that is not a directed multigraph raises `GraphKindError`.
 
 Results are `ValidationResult` named tuples whose terms are node IDs (an IRI, `_:label`, or a
 literal in canonical N-Triples, see [terms](rdf.md#terms-and-values)):
@@ -211,8 +241,8 @@ change can reach an unbounded number of focus nodes:
 - the update's work exceeds half the work of the last full validation in the validator's
   history, and at least 4,096 units ([work budgets](semantics.md#work-budgets));
 - under the `"conservative"` policy (the default), a commit on the way removes a triple whose
-  predicate the shapes read (any triple if a shape is closed). `"dynamic"` maintains insertions
-  and removals alike.
+  predicate the shapes read (any triple if a shape is closed) from a graph of the data graph.
+  `"dynamic"` maintains insertions and removals alike.
 
 ```python
 c = shacl.validator(v1, shapes)                 # conservative
@@ -316,27 +346,31 @@ The [WebAssembly protocol](wasm.md) has an index kind and two operations:
 
 | `op` | Fields | Result |
 |---|---|---|
-| `index` with `kind: "shacl"` | `snapshot`, `shapes` (a snapshot whose default graph is the shapes graph) or `shapes_data` with `shapes_format` ("turtle") and `shapes_base`, `policy` ("conservative"), `graph` | `{index, kind, version, mode, policy, conforms, results, focus_nodes, graph, stats}` (`results` is the number of results) |
+| `index` with `kind: "shacl"` | `snapshot`, `shapes` (a snapshot) or `shapes_data` with `shapes_format` ("turtle") and `shapes_base`, `shapes_graph`, `policy` ("conservative"), `graph` | `{index, kind, version, mode, policy, conforms, results, focus_nodes, graph, stats}` (`results` is the number of results) |
 | `index_at`, `index_read` | `index_read`: `index`, `node` (optional) | `{conforms, results: [{focus_node, path, value, source_shape, constraint_component, severity, messages}]}`, sorted; the results of the focus node `node` only if given |
-| `shacl_validate` | `data` (a snapshot), `shapes` or `shapes_data`, `shapes_format`, `shapes_base`, `graph` | `{conforms, results}`: a one-shot validation |
+| `shacl_validate` | `data` (a snapshot), `shapes` or `shapes_data`, `shapes_format`, `shapes_base`, `shapes_graph`, `graph` | `{conforms, results}`: a one-shot validation |
 | `shacl_report` | `index` | the report graph as a new snapshot (serialize it with `rdf_serialize`) |
 
-Errors in `shapes_data` are `RdfSyntaxError`s with UTF-16 positions; an ill-formed shapes graph is
-an `InvalidValueError`.
+`graph` selects the data graph and `shapes_graph` the shapes graph: the node ID of a named graph,
+`null` (the default) for the default graph, or an array of them for a union. Errors in
+`shapes_data` are `RdfSyntaxError`s with UTF-16 positions; an ill-formed shapes graph is an
+`InvalidValueError`.
 
 ## Rust
 
 ```rust
-use chronograph_core::rdf::Format;
+use chronograph_core::rdf::{Format, Graphs};
 use chronograph_core::regex::Regex;
 use chronograph_core::shacl::{self, Shapes, Validator};
 use chronograph_core::UpdatePolicy;
 
-let shapes = Shapes::parse(turtle, Format::Turtle, None)?;          // or Shapes::from_snapshot
+let shapes = Shapes::parse(turtle, Format::Turtle, None)?;          // or from_snapshot, from_snapshot_graphs
 let v = Validator::build_with(&snapshot, &shapes, UpdatePolicy::Dynamic, None)?;
 for r in v.results().iter() {
     println!("{} {:?} {}", r.focus_node(), r.path(), r.constraint_component());
 }
+let graphs = Graphs::union([Some("urn:onto"), Some("urn:data")])?;   // None: the default graph
+let of_graphs = Validator::build_on(&dataset, &graphs, &shapes, UpdatePolicy::Dynamic)?;
 let moved = v.at(&later)?;                                           // stats(), mode(), results_for()
 let report = moved.report().to_snapshot("report")?;                   // or to_dataset()
 let once = shacl::validate(&snapshot, &shapes)?;                     // a ValidationReport

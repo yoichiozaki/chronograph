@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use chronograph_core::rdf::{self, Dataset, Format, ParseOptions, Quad};
+use chronograph_core::rdf::{self, Dataset, Format, Graphs, ParseOptions, Quad};
 use chronograph_core::shacl::{Path, Shapes, ValidationResult, Validator};
 use chronograph_core::{Error, Graph, Snapshot, UpdateMode, UpdatePolicy};
 
@@ -57,7 +57,7 @@ fn summary(v: &Validator) -> Vec<(String, String, Option<String>)> {
 }
 
 fn check_equal_to_fresh(v: &Validator, what: &str) {
-    let fresh = Validator::build_with(v.snapshot(), v.shapes(), v.policy(), v.graph())
+    let fresh = Validator::build_on(v.snapshot(), v.graphs(), v.shapes(), v.policy())
         .expect("fresh validation");
     assert_eq!(
         v.results(),
@@ -717,7 +717,7 @@ fn named_graphs_are_validated_on_their_own() {
     assert!(default.conforms());
     assert_eq!(default.focus_node_count(), 1);
     let named = Validator::build_with(&v1, &s, UpdatePolicy::Dynamic, Some(&ex("g"))).unwrap();
-    assert_eq!(named.graph(), Some(ex("g").as_str()));
+    assert_eq!(named.graphs(), &Graphs::named(&ex("g")).unwrap());
     assert_eq!(
         summary(&named),
         vec![(ex("a"), "MinCountConstraintComponent".into(), None)]
@@ -762,6 +762,118 @@ fn named_graphs_are_validated_on_their_own() {
             "{wrong}: {e}"
         );
     }
+}
+
+#[test]
+fn selected_graphs_are_validated_as_one_graph() {
+    let shapes = shapes(RICH);
+    let pool = pool();
+    let names = [None, Some(ex("g1")), Some(ex("g2"))];
+    let selections: [&[usize]; 5] = [&[0], &[1], &[1, 0], &[1, 2], &[0, 1, 2]];
+    let policies = [UpdatePolicy::Dynamic, UpdatePolicy::Conservative];
+    let mut rng = Rng(0x0451_0451_0451_0451);
+    let mut modes = [[0; 2]; 2];
+    for history in 0..8 {
+        let mut tip = Graph::new_multi(true).commit("empty");
+        let mut validators = selections.map(|graphs| {
+            let graphs = graphs.iter().map(|&i| names[i].as_deref());
+            let graphs = Graphs::union(graphs).unwrap();
+            policies.map(|p| Validator::build_on(&tip, &graphs, &shapes, p).unwrap())
+        });
+        // The triples of each graph.
+        let mut model: [BTreeSet<Triple>; 3] = Default::default();
+        for step in 0..12 {
+            for _ in 0..1 + rng.below(if step < 4 { 25 } else { 4 }) {
+                let (i, t) = (rng.below(3), &pool[rng.below(pool.len())]);
+                if !model[i].remove(t) {
+                    model[i].insert(t.clone());
+                }
+            }
+            let quads: String = model
+                .iter()
+                .zip(&names)
+                .map(|(triples, name)| match name {
+                    None => ntriples(triples),
+                    Some(g) => ntriples(triples).replace(" .\n", &format!(" <{g}> .\n")),
+                })
+                .collect();
+            let mut g = tip.branch();
+            rdf::load_into(&mut g, &quads, Format::NQuads, &ParseOptions::default()).unwrap();
+            tip = g.commit("step");
+            for (graphs, validators) in selections.iter().zip(&mut validators) {
+                // The same triples as the default graph of another snapshot.
+                let union = graphs.iter().flat_map(|&i| model[i].clone()).collect();
+                let one = commit(&Graph::new_multi(true).commit(""), &union, "");
+                let one = Validator::build(&one, &shapes).unwrap();
+                for (v, modes) in validators.iter_mut().zip(&mut modes) {
+                    let what = format!("history {history} step {step} {:?}", v.graphs());
+                    let moved = v.at(&tip).unwrap();
+                    assert_eq!(moved.results(), one.results(), "{what}");
+                    assert_eq!(moved.focus_node_count(), one.focus_node_count(), "{what}");
+                    check_equal_to_fresh(&moved, &what);
+                    check_counters(v, &moved, &what);
+                    modes[usize::from(moved.mode() == UpdateMode::Rebuild)] += 1;
+                    *v = moved;
+                }
+            }
+        }
+    }
+    let [dynamic, conservative] = modes;
+    assert!(
+        dynamic[0] > 300 && conservative[0] > 300 && conservative[1] > 30,
+        "{modes:?}"
+    );
+}
+
+#[test]
+fn shapes_graphs_are_selected_in_datasets_and_snapshots() {
+    // The triples of a shapes graph in two named graphs, some of them in both, and another
+    // shapes graph in the default graph.
+    let all = rdf::parse_dataset(&format!("{PREFIXES}{RICH}"), Format::Turtle, None).unwrap();
+    let names = ["urn:s1", "urn:s2"].map(|g| rdf::Term::iri(g).unwrap());
+    let split = all.quads().iter().enumerate().flat_map(|(i, q)| {
+        let graphs = [&names[..1], &names[1..], &names[..]][i % 3];
+        let (s, p, o) = (q.subject(), q.predicate(), q.object());
+        let quad = |g: &rdf::Term| Quad::new(s.clone(), p.clone(), o.clone(), Some(g.clone()));
+        graphs.iter().map(move |g| quad(g).unwrap())
+    });
+    let other = format!("{PREFIXES} ex:Other sh:targetNode ex:x ; sh:nodeKind sh:Literal .");
+    let other = rdf::parse_dataset(&other, Format::Turtle, None).unwrap();
+    let dataset = Dataset::from_quads(split.chain(other.into_quads()));
+    let snapshot = rdf::from_dataset(&dataset, None, "").unwrap();
+    let both = Graphs::union([Some("urn:s1"), Some("urn:s2")]).unwrap();
+
+    let model: BTreeSet<Triple> = pool().into_iter().step_by(3).collect();
+    let data = commit(&Graph::new_multi(true).commit(""), &model, "");
+    let whole = Validator::build(&data, &shapes(RICH)).unwrap();
+    assert!(whole.result_count() > 20);
+    let selected = Shapes::from_dataset_graphs(&dataset, &both).unwrap();
+    let v = Validator::build(&data, &selected).unwrap();
+    assert_eq!(v.results(), whole.results());
+    // A snapshot labels its blank nodes anew, which reorders the results.
+    let selected = Shapes::from_snapshot_graphs(&snapshot, &both).unwrap();
+    let v = Validator::build(&data, &selected).unwrap();
+    let [mut found, mut expected] = [summary(&v), summary(&whole)];
+    found.sort();
+    expected.sort();
+    assert_eq!(found, expected);
+    assert_eq!(selected.targeted_shapes().len(), 5);
+
+    let default = [
+        Shapes::from_dataset(&dataset),
+        Shapes::from_snapshot(&snapshot),
+        Shapes::from_dataset_graphs(&dataset, &Graphs::default()),
+        Shapes::from_snapshot_graphs(&snapshot, &Graphs::default()),
+    ];
+    for shapes in default {
+        assert_eq!(shapes.unwrap().targeted_shapes(), [ex("Other").into()]);
+    }
+    // One of the two graphs has half of every shape, and an absent one has none.
+    let half = Graphs::named("urn:s1").unwrap();
+    assert!(Shapes::from_snapshot_graphs(&snapshot, &half).is_err());
+    let absent = Graphs::named("urn:s3").unwrap();
+    let none = Shapes::from_snapshot_graphs(&snapshot, &absent).unwrap();
+    assert_eq!(none.shape_count(), 0);
 }
 
 #[test]

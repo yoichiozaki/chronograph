@@ -2,13 +2,14 @@
 //! `index`, moved with `index_at`, read with `index_read`), the one-shot `shacl_validate`, and
 //! `shacl_report`, the report graph of an index as a snapshot.
 
-use chronograph_core::rdf::Format;
+use chronograph_core::rdf::{self, Format};
 use chronograph_core::shacl::{Shapes, ValidationResult, Validator};
 use chronograph_core::{Snapshot, UpdatePolicy};
 
 use crate::args::Args;
 use crate::convert::{ApiError, uint};
 use crate::json::{Json, obj};
+use crate::rdf::graphs_json;
 
 /// Resolves the snapshot handle in a field of the request.
 pub(crate) type Resolve<'a> = &'a dyn Fn(&str) -> Result<Snapshot, ApiError>;
@@ -24,12 +25,13 @@ fn policy(a: &Args<'_>) -> Result<UpdatePolicy, ApiError> {
     }
 }
 
-/// The shapes of a request: `shapes`, the handle of a snapshot whose default graph is the
-/// shapes graph, or `shapes_data`, a document in `shapes_format` (default `"turtle"`) with an
-/// optional `shapes_base`.
+/// The shapes of a request: `shapes`, the handle of a snapshot, or `shapes_data`, a document in
+/// `shapes_format` (default `"turtle"`) with an optional `shapes_base`. The shapes graph is the
+/// default graph or what `shapes_graph` selects.
 fn shapes(a: &Args<'_>, snapshot: Resolve<'_>) -> Result<Shapes, ApiError> {
+    let graphs = a.graphs("shapes_graph")?;
     match (a.opt("shapes").is_some(), a.opt("shapes_data").is_some()) {
-        (true, false) => Ok(Shapes::from_snapshot(&snapshot("shapes")?)?),
+        (true, false) => Ok(Shapes::from_snapshot_graphs(&snapshot("shapes")?, &graphs)?),
         (false, true) => {
             let text = a.str("shapes_data")?;
             let name = a.str_or("shapes_format", "turtle")?;
@@ -39,7 +41,8 @@ fn shapes(a: &Args<'_>, snapshot: Resolve<'_>) -> Result<Shapes, ApiError> {
                     a.field("shapes_format")
                 ))
             })?;
-            Shapes::parse(text, format, a.opt_str("shapes_base")?)
+            rdf::parse_dataset(text, format, a.opt_str("shapes_base")?)
+                .and_then(|dataset| Shapes::from_dataset_graphs(&dataset, &graphs))
                 .map_err(|e| crate::rdf::rdf_error(text, e))
         }
         (true, true) => Err(ApiError::request(format!(
@@ -88,19 +91,15 @@ fn results_json(results: &[ValidationResult]) -> Json {
 }
 
 /// The `shacl` kind of `index`: `shapes` or `shapes_data` (see [`shapes`]), `policy`
-/// ("conservative") and `graph` (a named graph's node ID; the default graph without it).
+/// ("conservative") and `graph` (the data graph, see [`Args::graphs`]).
 pub(crate) fn build(
     s: &Snapshot,
     a: &Args<'_>,
     snapshot: Resolve<'_>,
 ) -> Result<Validator, ApiError> {
     let shapes = shapes(a, snapshot)?;
-    Ok(Validator::build_with(
-        s,
-        &shapes,
-        policy(a)?,
-        a.opt_str("graph")?,
-    )?)
+    let graphs = a.graphs("graph")?;
+    Ok(Validator::build_on(s, &graphs, &shapes, policy(a)?)?)
 }
 
 /// The index summary of a SHACL validator.
@@ -116,10 +115,7 @@ pub(crate) fn summary(handle: u64, v: &Validator) -> Json {
         ("conforms", Json::Bool(v.conforms())),
         ("results", uint(v.result_count() as u128)),
         ("focus_nodes", n(v.focus_node_count())),
-        (
-            "graph",
-            v.graph().map_or(Json::Null, |g| Json::Str(g.to_string())),
-        ),
+        ("graph", graphs_json(v.graphs())),
         (
             "stats",
             obj([
@@ -156,12 +152,8 @@ pub(crate) fn read(v: &Validator, a: &Args<'_>) -> Result<Json, ApiError> {
 pub(crate) fn validate(a: &Args<'_>, snapshot: Resolve<'_>) -> Result<Json, ApiError> {
     let data = snapshot("data")?;
     let shapes = shapes(a, snapshot)?;
-    let v = Validator::build_with(
-        &data,
-        &shapes,
-        UpdatePolicy::Conservative,
-        a.opt_str("graph")?,
-    )?;
+    let graphs = a.graphs("graph")?;
+    let v = Validator::build_on(&data, &graphs, &shapes, UpdatePolicy::Conservative)?;
     Ok(obj([
         ("conforms", Json::Bool(v.conforms())),
         ("results", results_json(&v.results())),
@@ -260,6 +252,86 @@ mod tests {
         assert_eq!(once.at("conforms"), &Json::Bool(false));
         let once = ok(&mut s, r#"{"op":"shacl_validate","data":3,"shapes":6}"#);
         assert_eq!(once.to_text(), r#"{"conforms":true,"results":[]}"#);
+    }
+
+    #[test]
+    fn graphs_of_a_dataset_are_selected() {
+        let mut s = Session::new();
+        let doc = SHAPES
+            .replace("ex:S sh:", "<urn:shapes> { ex:S sh:")
+            .replace(" ] .", " ] . }");
+        let doc = format!(
+            "{doc} <urn:onto> {{ ex:Q <http://www.w3.org/2000/01/rdf-schema#subClassOf> ex:P . }} \
+             <urn:data> {{ ex:a a ex:Q . }} ex:b a ex:P ."
+        );
+        ok(
+            &mut s,
+            &format!(r#"{{"op":"rdf_parse","format":"trig","data":"{doc}"}}"#),
+        );
+        let focus = |r: &Json| -> Vec<String> {
+            let Json::Arr(results) = r.at("results") else {
+                panic!("results")
+            };
+            let node = |x: &Json| x.at("focus_node").to_text();
+            results.iter().map(node).collect()
+        };
+        let mut validate = |shapes: &str, graph: &str| {
+            let fields = format!(r#""shapes_graph":"urn:shapes",{shapes},"graph":{graph}"#);
+            let once = ok(
+                &mut s,
+                &format!(r#"{{"op":"shacl_validate","data":1,{fields}}}"#),
+            );
+            let index = ok(
+                &mut s,
+                &format!(r#"{{"op":"index","kind":"shacl","snapshot":1,{fields}}}"#),
+            );
+            let read = format!(
+                r#"{{"op":"index_read","index":{}}}"#,
+                index.at("index").to_text()
+            );
+            assert_eq!(ok(&mut s, &read), once);
+            (focus(&once), index.at("graph").to_text())
+        };
+        for shapes in [
+            r#""shapes":1"#.to_string(),
+            format!(r#""shapes_format":"trig","shapes_data":"{doc}""#),
+        ] {
+            // The class of a is one of the targets by the ontology alone.
+            let (a, b) = (
+                r#""http://ex/a""#.to_string(),
+                r#""http://ex/b""#.to_string(),
+            );
+            for (graph, expected, read) in [
+                (r#""urn:data""#, vec![], r#""urn:data""#),
+                (r#"["urn:data"]"#, vec![], r#""urn:data""#),
+                (
+                    r#"["urn:onto","urn:data"]"#,
+                    vec![a.clone()],
+                    r#"["urn:data","urn:onto"]"#,
+                ),
+                (
+                    r#"["urn:onto",null,"urn:data"]"#,
+                    vec![a, b.clone()],
+                    r#"[null,"urn:data","urn:onto"]"#,
+                ),
+                ("null", vec![b.clone()], "null"),
+                ("[null]", vec![b], "null"),
+            ] {
+                assert_eq!(validate(&shapes, graph), (expected, read.to_string()));
+            }
+        }
+        for (graph, name) in [
+            ("[]", "InvalidValueError"),
+            (r#"["urn:data","no graph"]"#, "InvalidValueError"),
+            ("7", "RequestError"),
+            ("[7]", "RequestError"),
+        ] {
+            for field in ["graph", "shapes_graph"] {
+                let request =
+                    format!(r#"{{"op":"shacl_validate","data":1,"shapes":1,"{field}":{graph}}}"#);
+                assert_eq!(err(&mut s, &request).at("name"), &Json::Str(name.into()));
+            }
+        }
     }
 
     #[test]

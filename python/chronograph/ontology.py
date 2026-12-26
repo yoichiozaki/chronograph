@@ -31,6 +31,7 @@ from __future__ import annotations
 import math
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from types import EllipsisType
 from typing import TYPE_CHECKING, Literal, NamedTuple, TypeAlias
 
 from chronograph._native import (
@@ -44,7 +45,7 @@ from chronograph._native import (
     _ontology_rules,
     _Reasoner,
 )
-from chronograph.rdf import OWL, RDFS, Triple
+from chronograph.rdf import OWL, RDFS, GraphSelection, Triple, _graph_names, _selection
 
 if TYPE_CHECKING:
     from chronograph._native import DatalogStats
@@ -158,6 +159,12 @@ class Reasoner:
         return self._native.snapshot
 
     @property
+    def graph(self) -> str | tuple[str | None, ...] | None:
+        """What it reads: ``None`` for the default graph, the node ID of a named graph, or a tuple
+        of them for a union (the default graph first, then the names in order)."""
+        return _selection(self._native.graphs)
+
+    @property
     def version_id(self) -> str:
         """Its version."""
         return self._native.version_id
@@ -190,7 +197,7 @@ class Reasoner:
         return [Triple(*t) for t in self._native.triples()]
 
     def inferred(self) -> list[Triple]:
-        """The entailed RDF triples that the snapshot's default graph does not assert, sorted."""
+        """The entailed RDF triples that no graph it reads asserts, sorted."""
         return [Triple(*t) for t in self._native.inferred()]
 
     def contains(self, triple: tuple[str, str, str] | Triple) -> bool:
@@ -260,12 +267,18 @@ class Reasoner:
         rule, terms = inconsistency
         return _explanation(self._native.explain_inconsistency(rule, list(terms)))
 
-    def materialize(self, message: str = "") -> Snapshot:
-        """The snapshot with every inferred triple added as a parallel edge keyed by its
-        predicate and marked with the attribute ``inferred: True`` (written as the annotation
-        ``attr:inferred true``), committed as a child of :attr:`snapshot`: its diff from
-        :attr:`snapshot` is exactly :meth:`inferred`."""
-        return self._native.materialize(message)
+    def materialize(self, message: str = "", *, graph: str | EllipsisType | None = ...) -> Snapshot:
+        """The snapshot with every inferred triple added to the graph the reasoner reads, marked
+        with the attribute ``inferred: True`` (written as the annotation ``attr:inferred true``),
+        and committed as a child of :attr:`snapshot`: its diff from :attr:`snapshot` is exactly
+        :meth:`inferred`.
+
+        ``graph`` names another graph to write to (``None`` for the default graph), which keeps
+        the triples it has. A reasoner that reads several graphs needs it
+        (:class:`~chronograph.InvalidValueError` otherwise)."""
+        if graph is ...:
+            return self._native.materialize(message)
+        return self._native.materialize_into(graph, message)
 
     def at(self, target: Snapshot) -> Reasoner:
         """The reasoner of ``target``, a descendant of this version (or this version): updated
@@ -289,19 +302,24 @@ def reasoner(
     snapshot: Snapshot,
     profile: Profile = "owl-rl",
     *,
+    graph: GraphSelection = None,
     policy: Literal["conservative", "dynamic"] = "conservative",
     max_facts: int = 10_000_000,
     max_work: int = 1_000_000_000,
 ) -> Reasoner:
     """The entailments of a snapshot that holds RDF under ``profile``: ``"owl-rl"`` (the OWL 2
     RL/RDF rules without the datatype rules) or ``"rdfs"`` (RDFS entailment without datatype
-    entailment and axiomatic triples). Only the default graph is read. ``policy``,
-    ``max_facts`` and ``max_work`` are those of :func:`chronograph.datalog`.
+    entailment and axiomatic triples). It reads the default graph, the named graph whose node ID
+    is ``graph``, or several graphs as one (``None`` for the default graph), for example an
+    ontology together with the data of another graph. ``policy``, ``max_facts`` and ``max_work``
+    are those of :func:`chronograph.datalog`.
 
     :class:`~chronograph.GraphKindError` unless the snapshot is a directed multigraph,
-    :class:`~chronograph.InvalidValueError` for an unknown profile or policy,
+    :class:`~chronograph.InvalidValueError` for an unknown profile or policy, a ``graph`` that is
+    neither an IRI nor a blank node, or no graph at all,
     :class:`~chronograph.LimitExceededError` past the limits."""
-    return Reasoner(_ontology_reasoner(snapshot, profile, policy, max_facts, max_work))
+    graphs = _graph_names(graph)
+    return Reasoner(_ontology_reasoner(snapshot, profile, policy, max_facts, max_work, graphs))
 
 
 def rules(profile: Profile = "owl-rl") -> list[RuleInfo]:

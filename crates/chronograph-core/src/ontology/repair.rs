@@ -6,6 +6,7 @@ use std::collections::{BTreeSet, HashMap};
 use crate::datalog::DatalogOptions;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
+use crate::rdf::RdfView;
 use crate::sssp::UpdatePolicy;
 
 use super::Profile;
@@ -475,8 +476,9 @@ pub fn repair(
         .collect();
     let mut owner = HashMap::new();
     let mut removable = Vec::new();
+    let view = RdfView::new(&base)?;
     for (i, t) in triples.iter().enumerate() {
-        if !r0.snapshot_asserts(t) {
+        if !r0.asserts(&view, t) {
             owner.insert(t.clone(), i);
             removable.push(i);
         }
@@ -667,13 +669,4 @@ fn greedy(s: &mut Session, weight: &[u64]) -> Result<(Vec<usize>, Vec<Conflict>)
         });
     }
     Ok((removed, conflicts))
-}
-
-impl Reasoner {
-    /// Whether the snapshot asserts the triple in its default graph.
-    pub(crate) fn snapshot_asserts(&self, (s, p, o): &TripleIds) -> bool {
-        crate::rdf::RdfView::new(self.snapshot())
-            .map(|v| v.contains(s, p, o, None))
-            .unwrap_or(false)
-    }
 }

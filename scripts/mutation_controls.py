@@ -75,6 +75,7 @@ DATALOG = "crates/chronograph-core/src/datalog/eval.rs"
 DATALOG_API = "crates/chronograph-core/src/datalog/mod.rs"
 RDF_CANON = "crates/chronograph-core/src/rdf/canon.rs"
 RDF_DATASET = "crates/chronograph-core/src/rdf/dataset.rs"
+RDF_GRAPHS = "crates/chronograph-core/src/rdf/graphs.rs"
 RDF_MAPPING = "crates/chronograph-core/src/rdf/mapping.rs"
 RDF_TERM = "crates/chronograph-core/src/rdf/term.rs"
 RDF_LEX = "crates/chronograph-core/src/rdf/lex.rs"
@@ -845,8 +846,8 @@ MUTATIONS = [
     Mutation(
         "the conservative SHACL policy maintains removals without reporting a rebuild",
         SHACL_API,
-        "first_removal(c, target, &path, graph)",
-        "first_removal(c, target, &path, graph).filter(|_| false)",
+        "first_removal(c, target, &path, graphs)",
+        "first_removal(c, target, &path, graphs).filter(|_| false)",
         "shacl_conservative_policy_rebuilds_after_a_removal",
     ),
     Mutation(
@@ -889,10 +890,10 @@ MUTATIONS = [
         target="lib",
     ),
     Mutation(
-        "the reasoner reads the triples of named graphs (keyed by predicate and graph)",
-        ONTOLOGY_RULES,
-        '&["t(S, P, O) :- triple(S, P, O), !contains(P, \\" \\")."],',
-        '&["t(S, P, O) :- triple(S, P, O)."],',
+        "the reasoner reads the triples of graphs that were not selected",
+        RDF_GRAPHS,
+        "        self.contains(graph).then_some(predicate)",
+        "        (self.contains(graph) || true).then_some(predicate)",
         "ontology::tests::named_graphs_are_not_reasoned_over",
         target="lib",
     ),

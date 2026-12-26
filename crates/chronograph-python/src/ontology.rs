@@ -13,6 +13,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use crate::datalog::datalog_stats;
+use crate::rdf::{GraphNames, graph_names, graphs_arg};
 use crate::{IntoPyResult, PySnapshot, exc, parse_policy, to_py_err};
 
 fn profile_arg(name: &str) -> PyResult<Profile> {
@@ -60,6 +61,11 @@ impl PyReasoner {
         PySnapshot {
             inner: self.inner.snapshot().clone(),
         }
+    }
+
+    #[getter]
+    fn graphs(&self) -> GraphNames {
+        graph_names(self.inner.graphs())
     }
 
     #[getter]
@@ -182,6 +188,19 @@ impl PyReasoner {
         Ok(PySnapshot { inner })
     }
 
+    fn materialize_into(
+        &self,
+        py: Python<'_>,
+        graph: Option<String>,
+        message: &str,
+    ) -> PyResult<PySnapshot> {
+        let (me, message) = (self.inner.clone(), message.to_owned());
+        let inner = py
+            .detach(move || me.materialize_into(graph.as_deref(), &message))
+            .py()?;
+        Ok(PySnapshot { inner })
+    }
+
     fn at(&self, py: Python<'_>, target: PyRef<'_, PySnapshot>) -> PyResult<PyReasoner> {
         let (me, snap) = (self.inner.clone(), target.inner.clone());
         let inner = py.detach(move || me.at(&snap)).py()?;
@@ -196,7 +215,7 @@ impl PyReasoner {
 }
 
 #[pyfunction]
-#[pyo3(signature = (snapshot, profile, policy, max_facts, max_work))]
+#[pyo3(signature = (snapshot, profile, policy, max_facts, max_work, graphs))]
 fn _ontology_reasoner(
     py: Python<'_>,
     snapshot: PyRef<'_, PySnapshot>,
@@ -204,15 +223,17 @@ fn _ontology_reasoner(
     policy: &str,
     max_facts: u64,
     max_work: u64,
+    graphs: GraphNames,
 ) -> PyResult<PyReasoner> {
     let profile = profile_arg(profile)?;
+    let graphs = graphs_arg(&graphs)?;
     let options = DatalogOptions::new()
         .with_policy(parse_policy(policy)?)
         .with_max_facts(max_facts)
         .with_max_work(max_work);
     let snap = snapshot.inner.clone();
     let inner = py
-        .detach(move || Reasoner::build_with(&snap, profile, options))
+        .detach(move || Reasoner::build_on(&snap, &graphs, profile, options))
         .map_err(to_py_err)?;
     Ok(PyReasoner { inner })
 }

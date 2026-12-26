@@ -317,6 +317,54 @@ class ShaclApiTests(unittest.TestCase):
             with self.assertRaisesRegex(cg.InvalidValueError, "a graph name must be"):
                 shacl.validator(data, self.shapes, graph=wrong)
 
+    def test_ontology_shapes_and_data_in_the_graphs_of_a_dataset(self) -> None:
+        kb = (
+            PREFIXES
+            + """
+            <urn:onto> { ex:Employee rdfs:subClassOf ex:Person . }
+            <urn:shapes> { ex:S sh:targetClass ex:Person ; sh:property [ sh:path ex:name ; sh:minCount 1 ] . }
+            <urn:data> { ex:a a ex:Employee . }
+            ex:b a ex:Person ."""
+        )
+        g = cg.Graph(directed=True, multigraph=True)
+        rdf.load_into(g, kb, "trig")
+        v1 = g.commit("v1")
+        rdf.load_into(g, kb.replace("ex:a a ex:Employee .", 'ex:a a ex:Employee ; ex:name "A" .'), "trig")
+        v2 = g.commit("a has a name")
+        both = ("urn:data", "urn:onto")
+        selections: list[tuple[rdf.GraphSelection, object, list[str]]] = [
+            ("urn:data", "urn:data", []),  # no triple there says that employees are persons
+            (both[::-1], both, ["a"]),
+            (["urn:onto", None], (None, "urn:onto"), ["b"]),
+            ({None, *both}, (None, *both), ["a", "b"]),
+        ]
+        for shapes in (shacl.Shapes(v1, graph="urn:shapes"), shacl.Shapes(kb, "trig", graph=["urn:shapes"])):
+            self.assertEqual(shapes.targeted_shapes, [EX + "S"])
+            for graph, read, unnamed in selections:
+                v = shacl.validator(v1, shapes, graph=graph, policy="dynamic")
+                self.assertEqual(v.graph, read)
+                self.assertEqual([r.focus_node for r in v.results], [EX + n for n in unnamed])
+                moved = v.at(v2)
+                self.assertEqual(moved.mode, "incremental")
+                self.assertEqual(moved.stats["changed_triples"], "urn:data" in (graph or ()))
+                self.assertEqual([r.focus_node for r in moved.results], [EX + n for n in unnamed if n != "a"])
+                assert_fresh(self, moved, str(read))
+        self.assertEqual(shacl.Shapes(v1).shape_count, 0)
+
+        def shapes_of(graph: rdf.GraphSelection) -> object:
+            return shacl.Shapes(v1, graph=graph)
+
+        def validator_of(graph: rdf.GraphSelection) -> object:
+            return shacl.validator(v1, shapes, graph=graph)
+
+        for call in (shapes_of, validator_of):
+            with self.assertRaisesRegex(cg.InvalidValueError, "at least one graph"):
+                call([])
+            with self.assertRaisesRegex(cg.InvalidValueError, "a graph name must be"):
+                call([None, "no graph"])
+            with self.assertRaises(TypeError):
+                call([1])  # type: ignore[list-item]
+
     def test_validators_are_shared_by_threads(self) -> None:
         g = cg.Graph(directed=True, multigraph=True)
         doc = "".join(f"ex:n{i} a ex:Person .\n" for i in range(200))
@@ -465,9 +513,8 @@ class PyshaclOracleTests(unittest.TestCase):
             graph = rdflib.Graph()
             for triple in case:
                 graph.add(triple)
-            text = graph.serialize(format="nt")
             try:
-                shacl.Shapes(text, "nt")
+                shacl.Shapes(SYNTAX_CASES, graph=str(case.identifier))
                 accepted = True
             except cg.InvalidValueError:
                 accepted = False

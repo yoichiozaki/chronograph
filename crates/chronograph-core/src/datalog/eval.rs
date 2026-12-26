@@ -13,7 +13,7 @@ use super::compile::{
     Arg, Bind, Builtin, Col, Expr, Lit, Program, RelId, RelInfo, RelKind, Step, Stratum,
     StratumKind,
 };
-use super::edb::{self, Cell, TermFact, Used};
+use super::edb::{self, Cell, TermFact};
 use super::syntax::{AggFn, BinOp, CmpOp, Func, TestFn};
 use super::term::{Dict, Id, Term, UNDEFINED};
 use super::tree::Tree;
@@ -751,7 +751,7 @@ fn load(env: &mut Env<'_>, s: &Snapshot, store: &mut Store) -> R<()> {
     if prog.builtins.is_empty() {
         return Ok(());
     }
-    let used = Used::new(prog.builtins.iter().map(|(b, _)| *b));
+    let used = prog.used();
     let rel_of = |b: Builtin| {
         prog.builtins
             .iter()

@@ -6,6 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::attrs::Value;
 use crate::graph::{Graph, Snapshot};
+use crate::rdf::mapping::edge_key;
+use crate::rdf::{Graphs, RdfView};
 
 pub(crate) const EX: &str = "http://ex/";
 const NNI: &str = "http://www.w3.org/2001/XMLSchema#nonNegativeInteger";
@@ -1433,6 +1435,10 @@ fn put(g: &mut Graph, s: &str, p: &str, o: &str) -> bool {
 /// Every relation of the reasoners' Datalog indexes is equal.
 fn assert_same(x: &Reasoner, y: &Reasoner, what: &str) {
     assert_eq!(x.version_id(), y.version_id(), "{what}");
+    assert_same_facts(x, y, what);
+}
+
+fn assert_same_facts(x: &Reasoner, y: &Reasoner, what: &str) {
     for (name, _) in y.datalog().relations() {
         assert_eq!(
             x.datalog().relation(&name).unwrap(),
@@ -1502,6 +1508,140 @@ fn incremental_reasoning_equals_fresh_reasoning_on_random_histories() {
     }
     // The histories exercise incremental updates under both policies and rebuilds.
     assert!(updates.iter().all(|&n| n > 10), "{updates:?}");
+}
+
+/// The names of the graphs in the tests of selections (`None` is the default graph).
+fn graph_name(i: usize) -> Option<String> {
+    [None, Some(id(":g1")), Some(id(":g2")), Some("_:g3".into())][i].clone()
+}
+
+fn selection(graphs: &[usize]) -> Graphs {
+    let names: Vec<_> = graphs.iter().map(|&i| graph_name(i)).collect();
+    Graphs::union(names.iter().map(Option::as_deref)).unwrap()
+}
+
+#[test]
+fn selected_graphs_are_reasoned_over_as_one_graph() {
+    let selections: [&[usize]; 6] = [&[0], &[1], &[3], &[2, 0], &[1, 2, 3], &[0, 1, 2, 3]];
+    let policies = [UpdatePolicy::Dynamic, UpdatePolicy::Conservative];
+    let key = |i: usize, p: &str| edge_key(p, graph_name(i).as_deref());
+    let mut modes = [[0u32; 2]; 2];
+    for seed in 0..8u64 {
+        let profile = [Profile::OwlRl, Profile::Rdfs][usize::from(seed % 4 == 3)];
+        let mut rng = Rng::new(451 + seed);
+        let mut model: Vec<(usize, String, String, String)> = Vec::new();
+        let mut tip = Graph::new_multi(true).commit("root");
+        let mut reasoners = selections.map(|graphs| {
+            policies.map(|policy| {
+                let options = DatalogOptions::new().with_policy(policy);
+                Reasoner::build_on(&tip, &selection(graphs), profile, options).unwrap()
+            })
+        });
+        for step in 0..8 {
+            let mut g = tip.branch();
+            for _ in 0..if step == 0 { 60 } else { 1 + rng.below(4) } {
+                if step == 0 || rng.below(10) < 6 {
+                    let (s, p, o) = random_triple(&mut rng);
+                    let i = rng.below(4) as usize;
+                    if put(&mut g, &s, &key(i, &p), &o) {
+                        model.push((i, s, p, o));
+                    }
+                } else if !model.is_empty() {
+                    let at = rng.below(model.len() as u64) as usize;
+                    let (i, s, p, o) = model.swap_remove(at);
+                    g.remove_parallel_edge(&s, &o, &key(i, &p)).unwrap();
+                }
+            }
+            tip = g.commit("step");
+            for (graphs, reasoners) in selections.iter().zip(&mut reasoners) {
+                // The same triples as the default graph of another snapshot.
+                let mut one = Graph::new_multi(true);
+                for (_, s, p, o) in model.iter().filter(|t| graphs.contains(&t.0)) {
+                    put(&mut one, s, p, o);
+                }
+                let one = reason(&one.commit(""), profile);
+                for (r, modes) in reasoners.iter_mut().zip(&mut modes) {
+                    *r = r.at(&tip).unwrap();
+                    let what = format!("seed {seed} step {step} {:?} {:?}", r.graphs(), r.policy());
+                    assert_same_facts(r, &one, &what);
+                    assert_eq!(r.inferred(), one.inferred(), "{what}");
+                    modes[usize::from(r.mode() == UpdateMode::Rebuild)] += 1;
+                }
+            }
+        }
+        // What is inferred goes to the graph that is read, or to the one that is given.
+        for (graphs, [r, _]) in selections.iter().zip(&reasoners) {
+            let one = graphs.len() == 1;
+            assert_eq!(r.materialize("").is_ok(), one, "{graphs:?}");
+            for target in 0..4 {
+                let name = graph_name(target);
+                let m = r.materialize_into(name.as_deref(), "inferred").unwrap();
+                if one && graphs.contains(&target) {
+                    let same = r.materialize("inferred").unwrap();
+                    assert_eq!(same.content_digest(), m.content_digest());
+                }
+                let (before, after) = (RdfView::new(&tip).unwrap(), RdfView::new(&m).unwrap());
+                let mut expected = before.quads().len();
+                for (s, p, o) in r.inferred() {
+                    let given = before.annotations(&s, &p, &o, name.as_deref());
+                    expected += usize::from(given.is_none());
+                    let now = after.annotations(&s, &p, &o, name.as_deref()).unwrap();
+                    assert_eq!(now.is_empty(), given.is_some());
+                }
+                assert_eq!(after.quads().len(), expected);
+                if graphs.contains(&target) {
+                    assert!(r.at(&m).unwrap().inferred().is_empty());
+                }
+            }
+        }
+    }
+    let [dynamic, conservative] = modes;
+    assert!(
+        dynamic[0] > 200 && conservative[0] > 50 && conservative[1] > 50,
+        "{modes:?}"
+    );
+}
+
+#[test]
+fn commits_to_other_graphs_change_nothing() {
+    let mut g = Graph::new_multi(true);
+    put(
+        &mut g,
+        &id(":A"),
+        &edge_key(&id("rdfs:subClassOf"), Some("urn:onto")),
+        &id(":B"),
+    );
+    put(&mut g, &id(":x"), &id("rdf:type"), &id(":A"));
+    let v1 = g.commit("v1");
+    let onto = Graphs::named("urn:onto").unwrap();
+    let r = Reasoner::build_on(&v1, &onto, Profile::OwlRl, DatalogOptions::new()).unwrap();
+    assert!(r.is_subclass(&id(":A"), &id(":B")));
+    assert!(!holds(&r, (":x", "rdf:type", ":A")));
+    // Not even a removal, under the conservative policy.
+    g.remove_parallel_edge(&id(":x"), &id(":A"), &id("rdf:type"))
+        .unwrap();
+    put(&mut g, &id(":B"), &id("rdfs:subClassOf"), &id(":C"));
+    let r = r.at(&g.commit("v2")).unwrap();
+    assert_eq!(
+        (r.mode(), r.stats().changed_facts),
+        (UpdateMode::Incremental, 0)
+    );
+    assert!(!r.is_subclass(&id(":A"), &id(":C")));
+    // A graph that no version had so far.
+    let later = Graphs::union([Some("urn:onto"), Some("urn:later")]).unwrap();
+    let r = Reasoner::build_on(r.snapshot(), &later, Profile::OwlRl, DatalogOptions::new());
+    let mut g = r.as_ref().unwrap().snapshot().branch();
+    put(
+        &mut g,
+        &id(":B"),
+        &edge_key(&id("rdfs:subClassOf"), Some("urn:later")),
+        &id(":C"),
+    );
+    let r = r.unwrap().at(&g.commit("v3")).unwrap();
+    assert!(r.mode() == UpdateMode::Incremental && r.is_subclass(&id(":A"), &id(":C")));
+    let e = r.materialize("").unwrap_err();
+    assert!(e.to_string().contains("several graphs"), "{e}");
+    assert!(r.materialize_into(Some("no graph"), "").is_err());
 }
 
 #[test]

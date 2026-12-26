@@ -205,16 +205,17 @@ assert [message for _, message in fixed.history()] == [
 
 ## Reasoning
 
-`ontology.reasoner(snapshot, profile="owl-rl", *, policy="conservative", max_facts=10_000_000,
-max_work=1_000_000_000)` returns an immutable, thread-safe `Reasoner` over the **default graph**
-of a snapshot that holds RDF (a directed multigraph, as [`rdf.parse`](rdf.md#the-mapping) makes
-it; named graphs are ignored). `profile` is `"rdfs"` or `"owl-rl"`; `policy`, `max_facts` and
+`ontology.reasoner(snapshot, profile="owl-rl", *, graph=None, policy="conservative",
+max_facts=10_000_000, max_work=1_000_000_000)` returns an immutable, thread-safe `Reasoner` over
+the default graph of a snapshot that holds RDF (a directed multigraph, as
+[`rdf.parse`](rdf.md#the-mapping) makes it), or over the graphs that `graph`
+[selects](#named-graphs). `profile` is `"rdfs"` or `"owl-rl"`; `policy`, `max_facts` and
 `max_work` are those of [`cg.datalog`](datalog.md). The rule sets are Datalog programs over the
-`triple(S, P, O)` relation of the snapshot, and the reasoner is a [Datalog](datalog.md) index:
+triples of these graphs, and the reasoner is a [Datalog](datalog.md) index:
 
 | Member | Result |
 |---|---|
-| `triples()`, `inferred()` | every entailed RDF triple, or those the snapshot does not assert, sorted |
+| `triples()`, `inferred()` | every entailed RDF triple, or those that no graph it reads asserts, sorted |
 | `contains(triple)`, `triple in r` | whether a triple `(subject, predicate, object)` of node IDs is entailed |
 | `classes()` | the named classes: IRIs typed as classes or used in class axioms |
 | `is_subclass(a, b)`, `superclasses(c)`, `subsumptions()` | entailed subsumptions between named classes (below) |
@@ -222,9 +223,10 @@ it; named graphs are ignored). `profile` is `"rdfs"` or `"owl-rl"`; `policy`, `m
 | `unsatisfiable_classes()`, `is_unsatisfiable(c)` | named classes that can have no instance; the list leaves out `owl:Nothing`, which is empty by definition |
 | `inconsistencies()` | violations of the rules that conclude `false`, as `Inconsistency(rule, terms)` |
 | `explain(triple)`, `explain_unsatisfiable(c)`, `explain_inconsistency(i)` | a derivation (below), or `None` |
-| `materialize(message="")` | a child snapshot with every inferred triple added (below) |
+| `materialize(message="", *, graph=...)` | a child snapshot with every inferred triple added (below) |
 | `at(target)`, `with_policy(policy)` | the reasoner of a descendant version; another update policy |
-| `profile`, `snapshot`, `version_id`, `mode`, `policy`, `stats`, `fact_count` | as for a Datalog index |
+| `profile`, `graph` | the rule set; what it reads: `None`, a node ID, or a tuple of them |
+| `snapshot`, `version_id`, `mode`, `policy`, `stats`, `fact_count` | as for a Datalog index |
 
 `ontology.rules(profile)` lists the rules of a profile with their coverage (the tables
 [below](#rule-coverage)).
@@ -288,15 +290,53 @@ specifications; the steps of other relations show how list and class-level rules
 | `inconsistent` | `(rule, terms...)` | an inconsistency, padded with `""` to five values |
 
 **Materialization.** `materialize(message)` commits, as a child of the reasoner's version, the
-snapshot plus every inferred triple as a parallel edge with the attribute `inferred: True`
-(`INFERRED_ATTRIBUTE` in Rust), which RDF serialization writes as the annotation
-`{| attr:inferred true |}`. Its diff from the reasoner's version is exactly `inferred()`.
+snapshot plus every inferred triple, in the graph the reasoner reads, as a parallel edge with the
+attribute `inferred: True` (`INFERRED_ATTRIBUTE` in Rust), which RDF serialization writes as the
+annotation `{| attr:inferred true |}`. Its diff from the reasoner's version is exactly
+`inferred()`. `graph=` names another graph to write to (`None` for the default graph), whose
+triples stay as they are.
 
 **Versions.** `at(target)` moves the reasoner to a descendant version through
 [incremental Datalog maintenance](datalog.md#incremental-maintenance): the `"conservative"`
 policy maintains insertions and rebuilds after deletions (with the reason in `stats`), the
 `"dynamic"` policy maintains both. The result always equals a fresh reasoner on the target;
 [performance](performance.md#ontology-reasoning-alignment-and-repair-05) has measurements.
+
+### Named graphs
+
+A dataset (TriG, N-Quads) keeps the ontology and the data of every source in graphs of their own,
+in one snapshot. `graph=` tells the reasoner what to read: the node ID of a named graph, `None` for
+the default graph, or an iterable of them, whose union is reasoned over as one RDF graph (a triple
+of several graphs counts once, and a blank node of several graphs is one node):
+
+```python
+kb = """
+PREFIX : <http://ex/>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+<urn:onto> { :Cat rdfs:subClassOf :Animal . }
+<urn:data> { :tom a :Cat . }
+"""
+g = cg.Graph(directed=True, multigraph=True)
+rdf.load_into(g, kb, "trig")
+schema = ontology.reasoner(g.commit("first"), graph="urn:onto")
+assert schema.is_subclass("http://ex/Cat", "http://ex/Animal")
+assert ("http://ex/tom", TYPE, "http://ex/Cat") not in schema  # the data is another graph
+
+both = ontology.reasoner(schema.snapshot, graph=["urn:onto", "urn:data"])
+assert ("http://ex/tom", TYPE, "http://ex/Animal") in both
+rdf.load_into(g, kb.replace(":tom a :Cat .", ":tom a :Cat . :kitty a :Cat ."), "trig")
+both = both.at(g.commit("another cat"))
+assert both.mode == "incremental" and ("http://ex/kitty", TYPE, "http://ex/Animal") in both
+assert schema.at(both.snapshot).stats["changed_facts"] == 0  # the ontology did not change
+
+closure = both.materialize("closure", graph="urn:inferred")
+assert set(rdf.triples(closure, "urn:inferred")) == set(both.inferred())
+```
+
+Updates read only the changes to these graphs; a graph that the snapshot does not hold is empty
+until a version adds triples to it. A reasoner over several graphs cannot tell where inferred
+triples belong, so `materialize` needs `graph=` there (`InvalidValueError` otherwise). A string
+that cannot name a graph and a selection without any graph raise `InvalidValueError` too.
 
 ## Rule coverage
 
@@ -678,11 +718,11 @@ The [WebAssembly protocol](wasm.md) has an index kind and seven operations. Snap
 
 | `op` | Fields | Result |
 |---|---|---|
-| `index` with `kind: "reasoner"` | `snapshot`, `profile` ("owl-rl"), `policy` ("conservative"), `max_facts`, `max_work` | `{index, kind, version, mode, policy, profile, facts, triples, inferred, classes, unsatisfiable, inconsistencies, stats}` (counts) |
+| `index` with `kind: "reasoner"` | `snapshot`, `profile` ("owl-rl"), `graph` (what it reads: a node ID, `null` for the default graph, or an array of them), `policy` ("conservative"), `max_facts`, `max_work` | `{index, kind, version, mode, policy, profile, graph, facts, triples, inferred, classes, unsatisfiable, inconsistencies, stats}` (counts) |
 | `index_at` | `index`, `snapshot` | the reasoner of a descendant version |
 | `index_read` | `index`, `query`: `"triples"` (default), `"inferred"`, `"classes"`, `"subsumptions"`, `"equivalent_classes"`, `"unsatisfiable"`, `"inconsistencies"`, `"contains"` (with `triple`), `"is_subclass"` (with `sub`, `sup`), `"superclasses"` (with `class`) | `{triples}`, `{classes}`, `{subsumptions}`, `{groups}`, `{inconsistencies: [{rule, terms}]}`, `{contains}` or `{is_subclass}` |
 | `explain` | `index`, and `triple`, `class` (unsatisfiable) or `inconsistency` (`{rule, terms}`) | `[{relation, fact, rule, kind, premises}]`, or `null` |
-| `ontology_materialize` | `index`, `message` ("materialize") | the summary of the materialized snapshot |
+| `ontology_materialize` | `index`, `message` ("materialize"), `graph` (the graph the reasoner reads; `null` for the default graph) | the summary of the materialized snapshot |
 | `ontology_rules` | `profile` ("owl-rl") | `[{name, table, covered, note}]` |
 | `ontology_align` | `a`, `b`, `threshold` (0.6), `structural` (true), `properties` (true), `subsumptions` (false) | correspondences |
 | `ontology_evaluate` | `found`, `reference` | `{precision, recall, f1, true_positives, false_positives, false_negatives}` |
@@ -706,10 +746,11 @@ export, all on one versioned knowledge graph.
 ## Rust
 
 ```rust
+use chronograph_core::datalog::DatalogOptions;
 use chronograph_core::ontology::{
     align, integrate, repair, AlignOptions, IntegrateOptions, Profile, Reasoner, RepairOptions,
 };
-use chronograph_core::rdf::{self, Format, ParseOptions};
+use chronograph_core::rdf::{self, Format, Graphs, ParseOptions};
 
 let zoo = rdf::parse(zoo_turtle, Format::Turtle, &ParseOptions::default(), "zoo 1.0")?;
 let vet = rdf::parse(vet_turtle, Format::Turtle, &ParseOptions::default(), "vet 1.0")?;
@@ -719,6 +760,10 @@ let found = align(&zoo, &vet, &AlignOptions::new())?;
 let fixed = repair(&zoo, &vet, &found, &RepairOptions::new())?;
 let merged = integrate(&zoo, &vet, &found, &IntegrateOptions::new())?;
 let moved = r.at(&later)?;                                 // incremental, like Datalog::at
+
+let graphs = Graphs::union([Some("urn:onto"), Some("urn:data")])?;   // None: the default graph
+let of_graphs = Reasoner::build_on(&dataset, &graphs, Profile::OwlRl, DatalogOptions::new())?;
+let closure = of_graphs.materialize_into(Some("urn:inferred"), "closure")?;
 ```
 
 ## Verification
@@ -753,7 +798,8 @@ let moved = r.at(&later)?;                                 // incremental, like 
   per class without following its interactions with other individuals (above).
 - The datatype rules are excluded, so literals with equal values and different lexical forms are
   different individuals, and cardinalities must be written in canonical form.
-- The reasoner reads the default graph only.
+- `align`, `repair` and `integrate` read the classes, names and axioms of the default graphs.
+  `integrate` copies the named graphs of `b` as well, but does not reason over them.
 - Alignment compares names and the subclass structure; it does not use instances,
   definitions written as restrictions, or external background knowledge.
 - The exact repair is limited to conflicts over `exact_limit` correspondences; larger ones get

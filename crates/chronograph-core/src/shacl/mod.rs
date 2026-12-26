@@ -5,10 +5,10 @@
 //! subclasses, `sh:targetSubjectsOf`, `sh:targetObjectsOf` and implicit class targets), node
 //! and property shapes with every path form, every constraint component of SHACL Core,
 //! severities, messages and `sh:deactivated`. [`Validator`] validates a snapshot (the data graph
-//! is its default graph, or one named graph) and follows versions with [`Validator::at`]: only
-//! the focus nodes whose results a change can affect are validated again, found by searching the
-//! shapes' paths backwards from the changed triples; the results always equal a fresh
-//! validation of the target version.
+//! is its default graph, or a selection of its graphs) and follows versions with
+//! [`Validator::at`]: only the focus nodes whose results a change can affect are validated again,
+//! found by searching the shapes' paths backwards from the changed triples; the results always
+//! equal a fresh validation of the target version.
 //!
 //! ```
 //! use chronograph_core::rdf::{self, Format, ParseOptions};
@@ -38,17 +38,40 @@
 //!
 //! # The data graph
 //!
-//! The data graph is the set of triples of one graph of the snapshot (see [`crate::rdf`]): the
-//! default graph, or the named graph given to [`Validator::build_with`]. Annotations folded into
-//! edge attributes are not part of it, and neither are the triples of other graphs.
+//! The data graph is the set of triples of the default graph of the snapshot (see
+//! [`crate::rdf`]), of the named graph given to [`Validator::build_with`], or of the graphs given
+//! to [`Validator::build_on`]. Annotations folded into edge attributes are not part of it, and
+//! neither are the triples of other graphs. The shapes graph is selected in the same way
+//! ([`Shapes::from_snapshot_graphs`]), so ontologies, shapes and data can share a snapshot:
+//!
+//! ```
+//! use chronograph_core::UpdatePolicy;
+//! use chronograph_core::rdf::{self, Format, Graphs, ParseOptions};
+//! use chronograph_core::shacl::{Shapes, Validator};
+//!
+//! let kb = rdf::parse(r#"
+//!     PREFIX : <http://example.org/>
+//!     PREFIX sh: <http://www.w3.org/ns/shacl#>
+//!     PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+//!     <urn:onto> { :Cat rdfs:subClassOf :Animal . }
+//!     <urn:shapes> { :Named sh:targetClass :Animal ; sh:property [ sh:path :name ; sh:minCount 1 ] . }
+//!     <urn:data> { :tom a :Cat . }
+//! "#, Format::TriG, &ParseOptions::default(), "")?;
+//! let shapes = Shapes::from_snapshot_graphs(&kb, &Graphs::named("urn:shapes")?)?;
+//! // The class of tom is an animal by the ontology.
+//! let graphs = Graphs::union([Some("urn:onto"), Some("urn:data")])?;
+//! let v = Validator::build_on(&kb, &graphs, &shapes, UpdatePolicy::Dynamic)?;
+//! assert_eq!(v.results()[0].focus_node(), "http://example.org/tom");
+//! # Ok::<(), chronograph_core::Error>(())
+//! ```
 //!
 //! # Limits
 //!
 //! Recursive shapes (a shape that refers to itself through `sh:node`, `sh:property`, `sh:not`,
 //! `sh:and`, `sh:or`, `sh:xone` or `sh:qualifiedValueShape`) are rejected, with or without a
-//! target: SHACL leaves their semantics undefined. SHACL-SPARQL constraints are ignored. `sh:datatype` checks the lexical
-//! forms of the datatypes [`crate::rdf::xsd`] supports; literals of other datatypes are taken as
-//! well-formed. `sh:pattern` uses [`crate::regex`].
+//! target: SHACL leaves their semantics undefined. SHACL-SPARQL constraints are ignored.
+//! `sh:datatype` checks the lexical forms of the datatypes [`crate::rdf::xsd`] supports; literals
+//! of other datatypes are taken as well-formed. `sh:pattern` uses [`crate::regex`].
 
 mod data;
 mod deps;
@@ -67,7 +90,7 @@ use crate::datalog::tree::Tree;
 use crate::diff::compose_all;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
-use crate::rdf::{self, Dataset, Format, RDF_TYPE, RdfView};
+use crate::rdf::{self, Dataset, Format, Graphs, RDF_TYPE, RdfView};
 use crate::sssp::{UpdateMode, UpdatePolicy};
 use crate::symbols::Handle;
 use crate::version::{VersionId, VersionMeta, descendant_path};
@@ -115,11 +138,16 @@ impl Shapes {
     /// `InvalidArgument` for a shapes graph that is not well-formed (with the reason); every shape
     /// is checked, whether or not a target leads to it.
     pub fn from_snapshot(snapshot: &Snapshot) -> Result<Shapes> {
+        Shapes::from_snapshot_graphs(snapshot, &Graphs::default())
+    }
+
+    /// [`Shapes::from_snapshot`] with the shapes graph that `graphs` selects.
+    pub fn from_snapshot_graphs(snapshot: &Snapshot, graphs: &Graphs) -> Result<Shapes> {
         let view = RdfView::new(snapshot)?;
         Shapes::from_triples(Triples::new(
             view.quads()
                 .into_iter()
-                .filter(|q| q.graph().is_none())
+                .filter(|q| graphs.contains(q.graph()))
                 .map(|q| {
                     (
                         Arc::from(q.subject()),
@@ -132,11 +160,16 @@ impl Shapes {
 
     /// The shapes of the default graph of a dataset (blank nodes keep their labels).
     pub fn from_dataset(dataset: &Dataset) -> Result<Shapes> {
+        Shapes::from_dataset_graphs(dataset, &Graphs::default())
+    }
+
+    /// [`Shapes::from_dataset`] with the shapes graph that `graphs` selects.
+    pub fn from_dataset_graphs(dataset: &Dataset, graphs: &Graphs) -> Result<Shapes> {
         Shapes::from_triples(Triples::new(
             dataset
                 .quads()
                 .iter()
-                .filter(|q| q.graph().is_none())
+                .filter(|q| graphs.contains(q.graph().map(rdf::Term::to_node_id).as_deref()))
                 .map(|q| {
                     (
                         Arc::from(q.subject().to_node_id()),
@@ -453,10 +486,10 @@ impl Churn {
 }
 
 /// A fresh validation of `snapshot`: the store and the work.
-fn fresh(shapes: &Shapes, snapshot: &Snapshot, graph: Option<&str>) -> Result<(Store, u64)> {
+fn fresh(shapes: &Shapes, snapshot: &Snapshot, graphs: &Graphs) -> Result<(Store, u64)> {
     RdfView::new(snapshot)?;
     let c = &shapes.inner.compiled;
-    let mut ev = Eval::new(c, Data::new(snapshot, graph));
+    let mut ev = Eval::new(c, Data::new(snapshot, graphs));
     let mut entries: Vec<([u32; 3], Arc<str>, Results)> = Vec::new();
     let mut focus_count = 0u64;
     let mut result_count = 0u64;
@@ -510,7 +543,7 @@ fn changed_triples(
     old: &Snapshot,
     new: &Snapshot,
     path: &[&VersionMeta],
-    graph: Option<&str>,
+    graphs: &Graphs,
 ) -> Vec<Change> {
     let composed = compose_all(path);
     let mut edges: BTreeSet<(Handle, Handle)> = BTreeSet::new();
@@ -525,13 +558,11 @@ fn changed_triples(
         }
     }
     let names = new.names();
-    let (before, after) = (Data::new(old, graph), Data::new(new, graph));
+    let (before, after) = (Data::new(old, graphs), Data::new(new, graphs));
     let mut out = Vec::new();
     for (u, v) in edges {
-        let mut was = before.predicates_between(u, v);
-        let mut is = after.predicates_between(u, v);
-        was.sort();
-        is.sort();
+        let was = before.predicates_between(u, v);
+        let is = after.predicates_between(u, v);
         for p in was.iter().filter(|p| is.binary_search(p).is_err()) {
             out.push(Change {
                 s: names.arc(u),
@@ -557,16 +588,15 @@ fn first_removal(
     c: &Compiled,
     target: &Snapshot,
     path: &[&VersionMeta],
-    graph: Option<&str>,
+    graphs: &Graphs,
 ) -> Option<String> {
     let names = target.names();
-    let data = Data::new(target, graph);
     for meta in path {
         for ch in meta.delta.edge_attrs().iter() {
             if ch.before.is_none() || ch.after.is_some() {
                 continue;
             }
-            let Some(p) = data.predicate_of(&ch.key) else {
+            let Some(p) = graphs.predicate_of(&ch.key) else {
                 continue;
             };
             if c.closed || c.predicates.contains(p) {
@@ -595,7 +625,7 @@ struct Inner {
     shapes: Shapes,
     snapshot: Snapshot,
     policy: UpdatePolicy,
-    graph: Option<Arc<str>>,
+    graphs: Graphs,
     store: Store,
     stats: ShaclStats,
     /// Work of the last full validation in this index's history (the update budget is half).
@@ -631,18 +661,25 @@ impl Validator {
 
     /// [`Validator::build`] with an update policy and a data graph: `graph` is the node ID of a
     /// named graph, `None` for the default graph. `InvalidArgument` unless it is an IRI or a
-    /// blank node. A graph that the snapshot does not hold is empty, and [`Validator::at`] follows
-    /// what later versions put into it.
+    /// blank node.
     pub fn build_with(
         snapshot: &Snapshot,
         shapes: &Shapes,
         policy: UpdatePolicy,
         graph: Option<&str>,
     ) -> Result<Validator> {
-        if let Some(g) = graph {
-            rdf::mapping::graph_name(g)?;
-        }
-        let (store, work) = fresh(shapes, snapshot, graph)?;
+        Validator::build_on(snapshot, &Graphs::union([graph])?, shapes, policy)
+    }
+
+    /// Validates the data graph that `graphs` selects in `snapshot`. A graph that the snapshot
+    /// does not hold is empty, and [`Validator::at`] follows what later versions put into it.
+    pub fn build_on(
+        snapshot: &Snapshot,
+        graphs: &Graphs,
+        shapes: &Shapes,
+        policy: UpdatePolicy,
+    ) -> Result<Validator> {
+        let (store, work) = fresh(shapes, snapshot, graphs)?;
         let mut stats = ShaclStats::new(UpdateMode::Build);
         stats.validated_focus_nodes = store.focus_count;
         stats.inserted_results = store.result_count;
@@ -652,7 +689,7 @@ impl Validator {
                 shapes: shapes.clone(),
                 snapshot: snapshot.clone(),
                 policy,
-                graph: graph.map(Arc::from),
+                graphs: graphs.clone(),
                 store,
                 stats,
                 fresh_work: work,
@@ -674,7 +711,7 @@ impl Validator {
                 shapes: inner.shapes.clone(),
                 snapshot: snapshot.clone(),
                 policy: inner.policy,
-                graph: inner.graph.clone(),
+                graphs: inner.graphs.clone(),
                 store,
                 stats,
                 fresh_work,
@@ -689,7 +726,7 @@ impl Validator {
         mut stats: ShaclStats,
         reason: String,
     ) -> Result<Validator> {
-        let (store, work) = fresh(&self.inner.shapes, target, self.inner.graph.as_deref())?;
+        let (store, work) = fresh(&self.inner.shapes, target, &self.inner.graphs)?;
         stats.mode = UpdateMode::Rebuild;
         stats.reason = Some(reason);
         stats.validated_focus_nodes += store.focus_count;
@@ -703,7 +740,8 @@ impl Validator {
     /// same lineage (`UnrelatedLineage` / `NotDescendant` otherwise; the index is unchanged).
     ///
     /// * `Conservative` (default): incremental unless a commit on the way removes a triple
-    ///   the shapes read (any triple if a shape is closed); then a rebuild with the reason.
+    ///   the shapes read (any triple if a shape is closed) from a graph of the data graph; then
+    ///   a rebuild with the reason.
     /// * `Dynamic`: insertions and removals are incremental (net changes between the versions).
     ///
     /// An update validates again the (shape, focus node) pairs whose targets or reads a
@@ -726,18 +764,18 @@ impl Validator {
             })?;
         let c = &inner.shapes.inner.compiled;
         let ix = &inner.shapes.inner.index;
-        let graph = inner.graph.as_deref();
+        let graphs = &inner.graphs;
         let mut stats = ShaclStats::new(UpdateMode::Incremental);
         stats.version_steps = path.len() as u64;
         if inner.policy == UpdatePolicy::Conservative
-            && let Some(reason) = first_removal(c, target, &path, graph)
+            && let Some(reason) = first_removal(c, target, &path, graphs)
         {
             return self.rebuild(target, stats, reason);
         }
-        let changes = changed_triples(me, target, &path, graph);
+        let changes = changed_triples(me, target, &path, graphs);
         stats.changed_triples = changes.len() as u64;
-        let mut old = Eval::new(c, Data::new(me, graph));
-        let mut new = Eval::new(c, Data::new(target, graph));
+        let mut old = Eval::new(c, Data::new(me, graphs));
+        let mut new = Eval::new(c, Data::new(target, graphs));
         if !c.classes.is_empty() && changes.iter().any(|ch| &*ch.p == vocab::RDFS_SUB_CLASS_OF) {
             for class in &c.classes {
                 if old.subclasses(class) != new.subclasses(class) {
@@ -824,7 +862,7 @@ impl Validator {
                 shapes: inner.shapes.clone(),
                 snapshot: inner.snapshot.clone(),
                 policy,
-                graph: inner.graph.clone(),
+                graphs: inner.graphs.clone(),
                 store: inner.store.clone(),
                 stats: inner.stats.clone(),
                 fresh_work: inner.fresh_work,
@@ -891,9 +929,9 @@ impl Validator {
         &self.inner.shapes
     }
 
-    /// The node ID of the named graph validated, `None` for the default graph.
-    pub fn graph(&self) -> Option<&str> {
-        self.inner.graph.as_deref()
+    /// The graphs of the snapshot that make up the data graph.
+    pub fn graphs(&self) -> &Graphs {
+        &self.inner.graphs
     }
 
     /// Update policy.

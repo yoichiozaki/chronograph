@@ -180,7 +180,7 @@ digest, as the content is the same.
 | `rdf_canonicalize` | `snapshot`, or `data`, `format` and `base`; `hash` ("sha256" or "sha384"), `work_limit` | `{data, work}`: RDFC-1.0 canonical N-Quads and the work it took |
 | `sparql_query` | `snapshot`, `query` ([SPARQL 1.1](sparql.md)), `params` ({variable: node ID}), `base`, `now`, `seed` (0), `max_solutions`, `format` ("json", "csv", "tsv" or "xml"); `graph` ("triples" or "snapshot") and `message` ("") for `CONSTRUCT` and `DESCRIBE` | `SELECT` and `ASK`: the SPARQL 1.1 Query Results JSON Format (`{head, results}`, `{head, boolean}`), or `{text}` with the document in another [results format](sparql.md#results-formats); `CONSTRUCT` and `DESCRIBE`: `{triples: [[s, p, o]]}` (node IDs), or with `graph: "snapshot"` the root snapshot of a new lineage holding them |
 | `sparql_update` | `parent`, `update` (a [SPARQL 1.1 Update](sparql.md#updates) request), `base`, `now`, `seed` (0), `max_solutions`, `message` (""), `timestamp` | child snapshot of `parent` with the request applied: the summary plus `operations`, `deleted` and `inserted` (quads); nothing is registered when it fails |
-| `index` | `snapshot`, `kind`, and per kind: `source`, `direction` ("forward"), `policy` ("conservative") for `shortest_paths`; `weak` (false), `policy` for `components`; `damping` (0.85), `tolerance` (1e-6) for `pagerank`; `program`, `policy`, `max_facts`, `max_work` for `datalog` ([Datalog](datalog.md#webassembly)); `shapes` (a snapshot) or `shapes_data`, `shapes_format` ("turtle") and `shapes_base`, `policy`, `graph` for `shacl` ([SHACL](shacl.md#webassembly)); `profile` ("owl-rl" or "rdfs"), `policy`, `max_facts`, `max_work` for `reasoner` ([ontologies](ontology.md#webassembly)) | index summary `{index, kind, version, mode, stats, ...}` |
+| `index` | `snapshot`, `kind`, and per kind: `source`, `direction` ("forward"), `policy` ("conservative") for `shortest_paths`; `weak` (false), `policy` for `components`; `damping` (0.85), `tolerance` (1e-6) for `pagerank`; `program`, `policy`, `max_facts`, `max_work` for `datalog` ([Datalog](datalog.md#webassembly)); `shapes` (a snapshot) or `shapes_data`, `shapes_format` ("turtle") and `shapes_base`, `shapes_graph`, `policy`, `graph` for `shacl` ([SHACL](shacl.md#webassembly)); `profile` ("owl-rl" or "rdfs"), `graph`, `policy`, `max_facts`, `max_work` for `reasoner` ([ontologies](ontology.md#webassembly)) | index summary `{index, kind, version, mode, stats, ...}` |
 | `index_at` | `index`, `snapshot` | the index moved to a descendant version (`mode` = `incremental` or `rebuild`, with work counters) |
 | `index_read` | `index`, `node` (optional); `relation`, `fact` (optional) for `datalog`; `query` ("triples") and its arguments for `reasoner` | distances and tree, or one `{distance, path}`; components or one `component_size`; PageRank `{scores, error_bound}`; Datalog `{facts}` or `{contains}`; SHACL `{conforms, results}` (of the focus node `node` only if given); the reasoner's answer |
 | `paths_changes` | `index`, `other`: two `shortest_paths` indexes of one source and direction in one lineage | `[[node, distance in index, distance in other], ...]`: the nodes of both versions whose distance differs (`null` = unreachable) |
@@ -189,9 +189,9 @@ digest, as the content is the same.
 | `index` with `kind` `"standing_query"` | `snapshot`, `query`, `params` ({}), `policy` ("conservative") ([standing queries](standing-queries.md#rust-and-webassembly)) | index summary with `maintained`, `columns` and `rows` (the row count); `index_at` moves it, `index_read` returns `{columns, rows}` like `query` |
 | `standing_changes` | `index`, `other`: two `standing_query` indexes of one query in one lineage | `{version, added, removed}`: the rows added and removed from `index`'s result to `other`'s |
 | `standing_timeline` | `index` (a `standing_query` index), `snapshots`: handles of versions, each the same as or a descendant of the one before | `[{version, added, removed}, ...]`, one feed per version |
-| `shacl_validate` | `data` (a snapshot), `shapes` or `shapes_data`, `shapes_format`, `shapes_base`, `graph` | `{conforms, results}` ([SHACL](shacl.md#webassembly)) |
+| `shacl_validate` | `data` (a snapshot), `shapes` or `shapes_data`, `shapes_format`, `shapes_base`, `shapes_graph`, `graph` | `{conforms, results}` ([SHACL](shacl.md#webassembly)) |
 | `shacl_report` | `index` (a `shacl` index) | snapshot of the validation report graph |
-| `ontology_materialize` | `index` (a `reasoner`), `message` ("materialize") | child snapshot with the inferred triples |
+| `ontology_materialize` | `index` (a `reasoner`), `message` ("materialize"), `graph` | child snapshot with the inferred triples, in the graph the reasoner reads or in `graph` |
 | `ontology_rules` | `profile` ("owl-rl") | `[{name, table, covered, note}]` |
 | `ontology_align` | `a`, `b`, `threshold` (0.6), `structural` (true), `properties` (true), `subsumptions` (false) | correspondences `[{source, target, relation, confidence, kind, matcher}]` |
 | `ontology_evaluate` | `found`, `reference` | `{precision, recall, f1, true_positives, false_positives, false_negatives}` |
@@ -312,9 +312,9 @@ differences are structural: the graph argument is the request's `snapshot`;
 `kernighan_lin_bisection` takes the optional initial `side` (one half) instead of Python's
 `partition` pair; `generate`'s `complete_multipartite_graph` takes the list `sizes` instead of
 Python's positional sizes. `transitive_closure` takes `reflexive` as in Python: `false` by
-default (self-loops at the nodes on cycles), `true` (at every node) or `null` (none); it is the
-one argument where an explicit `null` differs from a missing field (elsewhere `null` counts as
-absent). `generate` builds the 38 graphs of the generator module (`karate_club_graph`,
+default (self-loops at the nodes on cycles), `true` (at every node) or `null` (none); here and in
+the `graph` of `ontology_materialize` an explicit `null` differs from a missing field (elsewhere
+`null` counts as absent). `generate` builds the 38 graphs of the generator module (`karate_club_graph`,
 `barabasi_albert_graph`, `stochastic_block_model`, `havel_hakimi_graph` with `degree_sequence`,
 …) with the Python argument names; generated graphs are root snapshots of new lineages.
 

@@ -7,6 +7,7 @@ use core::shacl::{Path, ShaclStats, Shapes, ValidationResult, Validator};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyString};
 
+use crate::rdf::{GraphNames, graph_names, graphs_arg};
 use crate::{IntoPyResult, PySnapshot, buffer_bytes, parse_policy, to_py_err};
 
 mod exc {
@@ -52,18 +53,22 @@ impl PyShapes {
     }
 }
 
-/// The shapes of a snapshot's default graph, or of a document (`str` or UTF-8 bytes) in `format`.
+/// The shapes of the graphs `graphs` of a snapshot, or of a document (`str` or UTF-8 bytes) in
+/// `format`.
 #[pyfunction]
-#[pyo3(signature = (source, format=None, base=None))]
 fn _shacl_shapes(
     py: Python<'_>,
     source: &Bound<'_, PyAny>,
     format: Option<&str>,
     base: Option<String>,
+    graphs: GraphNames,
 ) -> PyResult<PyShapes> {
+    let graphs = graphs_arg(&graphs)?;
     if let Ok(s) = source.cast::<PySnapshot>() {
         let s = s.get().inner.clone();
-        let inner = py.detach(move || Shapes::from_snapshot(&s)).py()?;
+        let inner = py
+            .detach(move || Shapes::from_snapshot_graphs(&s, &graphs))
+            .py()?;
         return Ok(PyShapes { inner });
     }
     let name = format.unwrap_or("turtle");
@@ -80,7 +85,10 @@ fn _shacl_shapes(
             .map_err(|e| shacl_err(rdf::decode(e.as_bytes()).expect_err("invalid UTF-8")))?
     };
     let inner = py
-        .detach(move || Shapes::parse(&text, format, base.as_deref()))
+        .detach(move || {
+            let dataset = rdf::parse_dataset(&text, format, base.as_deref())?;
+            Shapes::from_dataset_graphs(&dataset, &graphs)
+        })
         .map_err(shacl_err)?;
     Ok(PyShapes { inner })
 }
@@ -175,8 +183,8 @@ impl PyValidator {
     }
 
     #[getter]
-    fn graph(&self) -> Option<String> {
-        self.inner.graph().map(str::to_string)
+    fn graphs(&self) -> GraphNames {
+        graph_names(self.inner.graphs())
     }
 
     #[getter]
@@ -231,20 +239,20 @@ impl PyValidator {
     }
 }
 
-/// Validates a snapshot against compiled shapes.
+/// Validates the graphs `graphs` of a snapshot against compiled shapes.
 #[pyfunction]
-#[pyo3(signature = (snapshot, shapes, policy="conservative", graph=None))]
 fn _shacl_validator(
     py: Python<'_>,
     snapshot: PyRef<'_, PySnapshot>,
     shapes: PyRef<'_, PyShapes>,
     policy: &str,
-    graph: Option<String>,
+    graphs: GraphNames,
 ) -> PyResult<PyValidator> {
     let policy = parse_policy(policy)?;
+    let graphs = graphs_arg(&graphs)?;
     let (s, shapes) = (snapshot.inner.clone(), shapes.inner.clone());
     let inner = py
-        .detach(move || Validator::build_with(&s, &shapes, policy, graph.as_deref()))
+        .detach(move || Validator::build_on(&s, &graphs, &shapes, policy))
         .py()?;
     Ok(PyValidator { inner })
 }

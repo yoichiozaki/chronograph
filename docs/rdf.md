@@ -90,7 +90,10 @@ the predicate IRI, a space and the graph name's node ID, for example
 `http://example.org/p http://example.org/g` (`rdf.edge_key(p, g)`). IRIs contain no spaces, so
 keys split unambiguously, and a release of a dataset is still one commit with one diff.
 `rdf.triples(s, graph)` (Rust `RdfView::graph`) reads one graph and `rdf.graphs(s)` lists the
-named graphs, which is what SPARQL's `GRAPH` and `FROM NAMED` need. Graph names are only part of
+named graphs, which is what SPARQL's `GRAPH` and `FROM NAMED` need.
+[SHACL](shacl.md#the-data-graph) and the [reasoner](ontology.md#named-graphs) take the graphs they
+read as `graph=` (type `rdf.GraphSelection`, Rust `rdf::Graphs`): a node ID, `None` for the default
+graph, or an iterable of them for the union. Graph names are only part of
 keys, never nodes, unless they also occur in triples. A dataset is a set of quads, so an empty
 named graph is not represented (as in N-Quads).
 

@@ -6,13 +6,15 @@ use std::sync::Arc;
 
 use crate::attrs::{Attrs, Value};
 use crate::datalog::{Datalog, DatalogOptions, DatalogStats, StepKind, Term};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 use crate::multi::record;
-use crate::rdf::RdfView;
+use crate::rdf::mapping::edge_key;
+use crate::rdf::{Graphs, RdfView};
 use crate::sssp::{UpdateMode, UpdatePolicy};
 use crate::version::VersionId;
 
+use super::repair::TripleIds;
 use super::rules::{self, ASSERTED, RuleInfo};
 use super::{OWL_NOTHING, Profile, is_iri};
 
@@ -124,17 +126,19 @@ fn relation_name(name: &str) -> &'static str {
 
 struct Shared {
     profile: Profile,
+    graphs: Graphs,
     clause_rules: Vec<&'static str>,
 }
 
 /// RDFS or OWL 2 RL/RDF reasoning over one version of a snapshot that holds RDF.
 ///
 /// The reasoner is a [`Datalog`] index of the profile's rules ([`rule_table`](super::rule_table)
-/// lists them) over the triples of the snapshot's default graph, so it follows versions like
-/// the other indexes: [`Reasoner::at`] maintains the entailments incrementally from the
-/// commits' changes, under the conservative policy (insertions; deletions rebuild with the
-/// reason) or the dynamic one (every change), and the result always equals a fresh reasoner on
-/// the target. Cloning is `O(1)`.
+/// lists them) over the triples of the snapshot's default graph, or of the graphs that
+/// [`Reasoner::build_on`] is given. So it follows versions like the other indexes:
+/// [`Reasoner::at`] maintains the entailments incrementally from the commits' changes to these
+/// graphs, under the conservative policy (insertions; deletions rebuild with the reason) or the
+/// dynamic one (every change), and the result always equals a fresh reasoner on the target.
+/// Cloning is `O(1)`.
 ///
 /// Named classes are decided at the class level: a fresh instance of each named class `C` is
 /// typed by the instance rules, so `C ⊑ D` holds when that instance is a member of `D`
@@ -190,13 +194,44 @@ impl Reasoner {
         profile: Profile,
         options: DatalogOptions,
     ) -> Result<Self> {
+        Self::build_on(snapshot, &Graphs::default(), profile, options)
+    }
+
+    /// The entailments of the graphs of `snapshot` that `graphs` selects, read as one RDF graph:
+    /// for example those of an ontology in a named graph, or of an ontology and the data of
+    /// another graph together. A graph that the snapshot does not hold is empty, and
+    /// [`Reasoner::at`] follows what later versions put into it.
+    ///
+    /// ```
+    /// use chronograph_core::datalog::DatalogOptions;
+    /// use chronograph_core::ontology::{Profile, Reasoner};
+    /// use chronograph_core::rdf::{self, Format, Graphs, ParseOptions};
+    ///
+    /// let kb = rdf::parse(r#"
+    ///     PREFIX : <http://ex/>
+    ///     PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+    ///     <urn:onto> { :Cat rdfs:subClassOf :Animal . }
+    ///     <urn:data> { :tom a :Cat . }
+    /// "#, Format::TriG, &ParseOptions::default(), "")?;
+    /// let graphs = Graphs::union([Some("urn:onto"), Some("urn:data")])?;
+    /// let r = Reasoner::build_on(&kb, &graphs, Profile::OwlRl, DatalogOptions::new())?;
+    /// assert!(r.contains("http://ex/tom", rdf::RDF_TYPE, "http://ex/Animal"));
+    /// # Ok::<(), chronograph_core::Error>(())
+    /// ```
+    pub fn build_on(
+        snapshot: &Snapshot,
+        graphs: &Graphs,
+        profile: Profile,
+        options: DatalogOptions,
+    ) -> Result<Self> {
         RdfView::new(snapshot)?;
         let program = rules::program(profile);
-        let index = Datalog::build_with(snapshot, &program.text, options)?;
+        let index = Datalog::build_on(snapshot, graphs, &program.text, options)?;
         Ok(Reasoner {
             index,
             shared: Arc::new(Shared {
                 profile,
+                graphs: graphs.clone(),
                 clause_rules: program.clause_rules,
             }),
         })
@@ -223,6 +258,11 @@ impl Reasoner {
     /// The rule set.
     pub fn profile(&self) -> Profile {
         self.shared.profile
+    }
+
+    /// The graphs of the snapshot that it reads.
+    pub fn graphs(&self) -> &Graphs {
+        &self.shared.graphs
     }
 
     /// The rules of the profile and their coverage.
@@ -285,13 +325,17 @@ impl Reasoner {
         out
     }
 
-    /// The entailed RDF triples that the snapshot's default graph does not assert, sorted.
+    /// The entailed RDF triples that none of the graphs it reads asserts, sorted.
     pub fn inferred(&self) -> Vec<(String, String, String)> {
         let view = RdfView::new(self.snapshot()).expect("checked when built");
-        self.triples()
-            .into_iter()
-            .filter(|(s, p, o)| !view.contains(s, p, o, None))
-            .collect()
+        let mut triples = self.triples();
+        triples.retain(|t| !self.asserts(&view, t));
+        triples
+    }
+
+    /// Whether one of the graphs it reads asserts a triple, in a view of its snapshot.
+    pub(crate) fn asserts(&self, view: &RdfView, (s, p, o): &TripleIds) -> bool {
+        self.graphs().iter().any(|g| view.contains(s, p, o, g))
     }
 
     /// Whether the RDF triple `(s, p, o)` (node IDs) is entailed.
@@ -485,12 +529,32 @@ impl Reasoner {
             .map(|raw| self.convert(raw)))
     }
 
-    /// The snapshot with every inferred triple added as a parallel edge of weight 1 keyed by
-    /// its predicate and marked with the attribute `inferred: true` (the annotation
-    /// `attr:inferred true` when serialized), committed as a child of this reasoner's version
-    /// with `message`. Its diff from that version is exactly the inferred triples.
+    /// The snapshot with every [inferred](Reasoner::inferred) triple added to the graph the
+    /// reasoner reads, as a parallel edge of weight 1 marked with the attribute `inferred: true`
+    /// (the annotation `attr:inferred true` when serialized), committed as a child of this
+    /// reasoner's version with `message`. Its diff from that version is exactly the inferred
+    /// triples. `InvalidArgument` for a reasoner that reads several graphs, which needs
+    /// [`Reasoner::materialize_into`].
     pub fn materialize(&self, message: &str) -> Result<Snapshot> {
-        let inferred = self.inferred();
+        let mut graphs = self.graphs().iter();
+        match (graphs.next(), graphs.next()) {
+            (Some(graph), None) => self.materialize_into(graph, message),
+            _ => Err(Error::InvalidArgument(
+                "the reasoner reads several graphs, so the graph that gets the inferred triples \
+                 must be given"
+                    .into(),
+            )),
+        }
+    }
+
+    /// [`Reasoner::materialize`] into the named graph with node ID `graph`, or into the default
+    /// graph (`None`). It may be any graph, also one that the reasoner does not read, and keeps
+    /// the triples it has. `InvalidArgument` for a name that is no IRI and no blank node.
+    pub fn materialize_into(&self, graph: Option<&str>, message: &str) -> Result<Snapshot> {
+        Graphs::union([graph])?;
+        let view = RdfView::new(self.snapshot())?;
+        let mut inferred = self.inferred();
+        inferred.retain(|(s, p, o)| !view.contains(s, p, o, graph));
         let mut g = self.snapshot().branch();
         let marked: Arc<Attrs> = Arc::new(Attrs::from_iter([(
             Arc::<str>::from(INFERRED_ATTRIBUTE),
@@ -525,7 +589,7 @@ impl Reasoner {
             let mut records: Vec<(&str, &str, Arc<str>, Value)> = Vec::new();
             for ((s, o), ps) in &pairs {
                 for p in ps {
-                    records.push((s, o, Arc::from(*p), rec.clone()));
+                    records.push((s, o, edge_key(p, graph).into(), rec.clone()));
                 }
             }
             g.set_edge_attrs(records)

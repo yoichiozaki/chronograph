@@ -7,6 +7,7 @@ use crate::attrs::{Attrs, Value};
 use crate::diff::compose_all;
 use crate::graph::Snapshot;
 use crate::multi::decode_record;
+use crate::rdf::Graphs;
 use crate::symbols::{Handle, NamesView};
 use crate::version::VersionMeta;
 
@@ -23,25 +24,43 @@ pub(crate) enum Cell {
 /// A snapshot fact under construction.
 pub(crate) type Fact = (Builtin, Vec<Cell>);
 
-/// Which snapshot relations a program reads.
+/// Which snapshot relations a program reads, and of which graphs `triple/3` holds the triples
+/// (see [`Program::graphs`](super::compile::Program::graphs)).
 #[derive(Clone, Copy, Default)]
-pub(crate) struct Used(u16);
+pub(crate) struct Used<'g> {
+    bits: u16,
+    graphs: Option<&'g Graphs>,
+}
 
-impl Used {
-    pub(crate) fn new(builtins: impl IntoIterator<Item = Builtin>) -> Self {
+impl<'g> Used<'g> {
+    pub(crate) fn new(
+        builtins: impl IntoIterator<Item = Builtin>,
+        graphs: Option<&'g Graphs>,
+    ) -> Self {
         let mut bits = 0u16;
         for b in builtins {
             bits |= 1 << b as u16;
         }
-        Used(bits)
+        Used { bits, graphs }
     }
 
     pub(crate) fn has(self, b: Builtin) -> bool {
-        self.0 & (1 << b as u16) != 0
+        self.bits & (1 << b as u16) != 0
     }
 
     fn any(self, bs: &[Builtin]) -> bool {
         bs.iter().any(|b| self.has(*b))
+    }
+
+    /// The predicate that `triple/3` gives the parallel edge with this key, if it holds it.
+    fn predicate(self, key: &Arc<str>) -> Option<Arc<str>> {
+        match self.graphs {
+            None => Some(key.clone()),
+            Some(graphs) => match graphs.predicate_of(key)? {
+                p if p.len() == key.len() => Some(key.clone()),
+                p => Some(p.into()),
+            },
+        }
     }
 }
 
@@ -189,8 +208,11 @@ pub(crate) fn edge_facts(
                     ],
                 ));
             }
-            if used.has(Builtin::Triple) {
-                out.push((Builtin::Triple, vec![na.clone(), k.clone(), nb.clone()]));
+            if used.has(Builtin::Triple)
+                && let Some(p) = used.predicate(key)
+            {
+                let p = Cell::Term(Term::Str(p));
+                out.push((Builtin::Triple, vec![na.clone(), p, nb.clone()]));
             }
             if used.has(Builtin::PAttr) {
                 for (ak, av) in pattrs.iter() {
@@ -387,7 +409,10 @@ pub(crate) fn first_deletion(
         let Some(b) = &c.before else { continue };
         let multi_deletes = multi
             && match (decode_record(b), c.after.as_ref().and_then(decode_record)) {
-                (_, None) => used.any(&EDGE_RELATIONS[3..]),
+                (_, None) => {
+                    used.any(&[Builtin::PEdge, Builtin::WPEdge, Builtin::PAttr])
+                        || used.has(Builtin::Triple) && used.predicate(&c.key).is_some()
+                }
                 (Some((wb, ab)), Some((wa, aa))) => {
                     (wb != wa && used.has(Builtin::WPEdge))
                         || (used.has(Builtin::PAttr)
