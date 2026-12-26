@@ -411,7 +411,10 @@ export const QUERY_BACKENDS = [
       if (typeof out.boolean === "boolean") return { columns: ["ASK"], rows: [[out.boolean]] };
       if (Array.isArray(out.triples)) return { columns: ["subject", "predicate", "object"], rows: out.triples };
       const vars = out.head?.vars ?? [];
-      return { columns: vars, rows: (out.results?.bindings ?? []).map((row) => vars.map((v) => termOfBinding(row[v]))) };
+      // A solution has no member for a variable that it leaves unbound, but every object inherits a
+      // few, and a query can call its variables `constructor` or `toString`.
+      const value = (solution, name) => (Object.hasOwn(solution, name) ? termOfBinding(solution[name]) : null);
+      return { columns: vars, rows: (out.results?.bindings ?? []).map((solution) => vars.map((name) => value(solution, name))) };
     },
     update(cg, parent, text, message) {
       return cg.call("sparql_update", { parent, update: text, message });

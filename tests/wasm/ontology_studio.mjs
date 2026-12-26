@@ -421,6 +421,20 @@ check("SPARQL: JSON bindings become node IDs, and three engines agree on the unc
   assert.throws(() => studio.query("sparql", v, "SELECT ?x WHERE { ?x"), (e) => e.name === "QuerySyntaxError");
 });
 
+check("a SPARQL variable can have any name, bound or not", () => {
+  // Every object of JavaScript has members with these names, the first one aside.
+  for (const name of ["x", "constructor", "toString", "valueOf", "hasOwnProperty", "__proto__"]) {
+    const { columns, rows, rdf } = studio.ask("sparql", main().version, `SELECT ?${name} ?other WHERE { VALUES ?other { 1 } VALUES ?${name} { UNDEF "text"@en <urn:a> } }`);
+    const one = '"1"^^<http://www.w3.org/2001/XMLSchema#integer>';
+    assert.deepEqual([columns, rows], [[name, "other"], [[null, one], ['"text"@en', one], ["urn:a", one]]], name);
+    assert.deepEqual(rows.map(([x]) => exactText(x, rdf)), ["UNDEF", '"text"@en', "<urn:a>"], name);
+    const optional = `SELECT * WHERE { VALUES ?subject { <urn:s> } OPTIONAL { ?subject <urn:no-such> ?${name} } }`;
+    const answer = studio.ask("sparql", main().version, optional);
+    assert.deepEqual(answer.rows, [answer.columns.map((column) => (column === "subject" ? "urn:s" : null))], name);
+  }
+  studio.forget();
+});
+
 check("a SPARQL update is one commit, and the validator re-checks only the cases it touched", () => {
   const sparql = studio.backends().find((b) => b.id === "sparql");
   const fixIds = sparql.examples.find((e) => e.update && e.text.includes("caseId"));

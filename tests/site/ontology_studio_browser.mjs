@@ -164,6 +164,8 @@ await browserChecks(page, async (t) => {
   const literals = await answer("sparql", `SELECT ?value WHERE { VALUES ?value { "test"@en "test"@ja "test" "test"^^<urn:code> "0.50"^^<http://www.w3.org/2001/XMLSchema#decimal> <http://clinic.example/onto#Lung> UNDEF } }`);
   check("literals keep their language and datatype", literals[0] === JSON.stringify([['"test"@en'], ['"test"@ja'], ['"test"'], ['"test"^^<urn:code>'], ['"0.50"^^xsd:decimal'], ["Lung (Clinic)"], ["–"]]), literals[0]);
   check("exact values are RDF terms in full", literals[1] === JSON.stringify([['"test"@en'], ['"test"@ja'], ['"test"'], ['"test"^^<urn:code>'], ['"0.50"^^<http://www.w3.org/2001/XMLSchema#decimal>'], ["<http://clinic.example/onto#Lung>"], ["UNDEF"]]), literals[1]);
+  const names = await answer("sparql", `SELECT ?constructor ?toString ?__proto__ WHERE { VALUES (?constructor ?toString ?__proto__) { (UNDEF "a" UNDEF) ("b" UNDEF <urn:c>) } }`);
+  check("a variable that is not bound is empty, whatever its name", JSON.stringify(names) === JSON.stringify(['[["–","\\"a\\"","–"],["\\"b\\"","–","<urn:c>"]]', '[["UNDEF","\\"a\\"","UNDEF"],["\\"b\\"","UNDEF","<urn:c>"]]']), `${names} ${await alert()}`);
   const values = await answer("cypher", `RETURN 0.0001 AS rate, 0.0 AS zero, 9007199254740993 AS big, '"quoted" text' AS quoted, '"no node"@en' AS like, '' AS none, [9007199254740993, 0.25] AS list, null AS missing`);
   check("numbers keep their digits, and text is not taken for a literal", values[0] === JSON.stringify([["0.0001", "0", "9,007,199,254,740,993", '"quoted" text', '"no node"@en', "(no text)", "[9007199254740993, 0.25]", "–"]]), values[0]);
   check("exact values are JSON in full", values[1] === JSON.stringify([["0.0001", "0", "9007199254740993", '"\\"quoted\\" text"', '"\\"no node\\"@en"', '""', "[9007199254740993, 0.25]", "null"]]), values[1]);
@@ -297,8 +299,8 @@ await browserChecks(page, async (t) => {
   await t.sleep(100);
   const roomy = await frame();
   await t.emulate({ size: [360, 740] });
-  await t.sleep(100);
-  await evaluate(`document.querySelector("#sources [role=region]")?.focus()`);
+  await until(`document.querySelector("#sources [role=region]")`, "a table that scrolls");
+  await evaluate(`document.querySelector("#sources [role=region]").focus()`);
   const cramped = await frame();
   await key("ArrowRight");
   await until(`document.activeElement.scrollLeft > 0`, "the table to scroll", 5000);
