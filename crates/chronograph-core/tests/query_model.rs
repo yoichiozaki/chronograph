@@ -1131,7 +1131,7 @@ fn random_set(
             0 => SetI::Plus(t, vec![(key, random_ex(rng, nodes, ints))]),
             1 => SetI::Replace(t, vec![(*rng.pick(&KEYS), random_ex(rng, nodes, ints))]),
             2 if is_node => SetI::Label(t, rng.pick::<&str>(&LABELS)),
-            3 | 4 => SetI::Copy(t, rng.pick(targets), rng.below(2) == 0),
+            3 | 4 => SetI::Copy(t, rng.pick::<&str>(targets), rng.below(2) == 0),
             _ => SetI::Prop(t, key, random_ex(rng, nodes, ints)),
         });
     }
