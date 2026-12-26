@@ -238,7 +238,7 @@ class Arguments(unittest.TestCase):
             for i, item in enumerate(items) if leaf else ():
                 for bad in self.values(item, leaf, wrong):
                     yield tuple(bad if i == j else self.make(other) for j, other in enumerate(items))
-        elif ast.unparse(node) == "list[str | int]":
+        elif ast.unparse(node) in ("list[str | int]", "list[str | int | Mapping[str, AttrInput] | None]"):
             return  # an edge as a list, which a tuple stands for as well
         elif name in ("Iterable", "Sequence", "list", "tuple", "Iterator"):
             yield from ([item] for item in self.values(items[0], leaf, wrong))
