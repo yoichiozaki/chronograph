@@ -62,7 +62,10 @@ Versioned knowledge graphs, live queries and exact optimization
   `datalog` operations.
 - **Ontology toolkit** ([ontologies](docs/ontology.md); [decision 68](docs/decisions.md)):
   `chronograph.ontology` reasons over RDF snapshots with RDFS and the OWL 2 RL/RDF rules
-  (tables 4–7 and 9; the datatype rules are excluded), shipped as built-in Datalog programs.
+  (tables 4–9), shipped as built-in Datalog programs. Literals stand for their data values: `1`,
+  `"01"^^xsd:int` and `1.0` are the same, cardinalities may have any lexical form, and literals that
+  their datatype or a range excludes are inconsistencies
+  ([decision 99](docs/decisions.md)).
   `reasoner(snapshot, profile, *, graph=…, policy=…)` returns a `Reasoner` over the default graph,
   a named graph or a union of graphs, with the entailed triples,
   `is_subclass`, `subsumptions`, `equivalent_classes`, `unsatisfiable_classes` (a fresh

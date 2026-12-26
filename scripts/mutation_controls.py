@@ -120,6 +120,7 @@ REGEX_VM = "crates/chronograph-core/src/regex/vm.rs"
 REGEX_PARSE = "crates/chronograph-core/src/regex/parse.rs"
 ONTOLOGY_RULES = "crates/chronograph-core/src/ontology/rules.rs"
 ONTOLOGY_REASONER = "crates/chronograph-core/src/ontology/reasoner.rs"
+ONTOLOGY_DATATYPES = "crates/chronograph-core/src/ontology/datatypes.rs"
 ONTOLOGY_ALIGN = "crates/chronograph-core/src/ontology/align.rs"
 ONTOLOGY_REPAIR = "crates/chronograph-core/src/ontology/repair.rs"
 ONTOLOGY_INTEGRATE = "crates/chronograph-core/src/ontology/integrate.rs"
@@ -1360,7 +1361,24 @@ MUTATIONS = [
         ONTOLOGY_REASONER,
         '!s.starts_with(\'"\') && !s.starts_with("<<(") && is_iri(p)',
         '!s.starts_with("<<(") && is_iri(p)',
-        "ontology::tests::datatype_rules_and_axiomatic_triples_are_excluded",
+        "ontology::tests::what_is_left_out_of_the_datatype_rules_makes_no_difference",
+        target="lib",
+    ),
+    Mutation(
+        "the types of literals are not derived where a triple about rdf:type reads them",
+        ONTOLOGY_RULES,
+        '            "typed(D) :- datatype(D), t(rdf:type, P, _), P != owl:sameAs.",\n'
+        '            "typed(D) :- datatype(D), t(_, P, rdf:type), P != owl:sameAs.",\n',
+        "",
+        "ontology::tests::what_is_left_out_of_the_datatype_rules_makes_no_difference",
+        target="lib",
+    ),
+    Mutation(
+        "the zeros of a floating-point type are one value, as for SPARQL",
+        ONTOLOGY_DATATYPES,
+        "value.canonical()).into())",
+        'value.canonical().replace("-0.0E0", "0.0E0")).into())',
+        "ontology::datatypes::tests::values_are_identical_not_equal",
         target="lib",
     ),
     Mutation(

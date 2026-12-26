@@ -319,11 +319,11 @@ def reasoner(
     max_work: int = 1_000_000_000,
 ) -> Reasoner:
     """The entailments of a snapshot that holds RDF under ``profile``: ``"owl-rl"`` (the OWL 2
-    RL/RDF rules without the datatype rules) or ``"rdfs"`` (RDFS entailment without datatype
-    entailment and axiomatic triples). It reads the default graph, the named graph whose node ID
-    is ``graph``, or several graphs as one (``None`` for the default graph), for example an
-    ontology together with the data of another graph. ``policy``, ``max_facts`` and ``max_work``
-    are those of :func:`chronograph.datalog`.
+    RL/RDF rules, for which literals of the same data value are the same) or ``"rdfs"`` (RDFS
+    entailment without datatype entailment and axiomatic triples). It reads the default graph, the
+    named graph whose node ID is ``graph``, or several graphs as one (``None`` for the default
+    graph), for example an ontology together with the data of another graph. ``policy``,
+    ``max_facts`` and ``max_work`` are those of :func:`chronograph.datalog`.
 
     :class:`~chronograph.GraphKindError` unless the snapshot is a directed multigraph,
     :class:`~chronograph.InvalidValueError` for an unknown profile or policy, a ``graph`` that is
