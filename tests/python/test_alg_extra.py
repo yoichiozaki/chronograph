@@ -1260,10 +1260,22 @@ class GeneratorTests(OracleCase):
             lambda: gen.stochastic_block_model([2, 2], [[0.5, 0.1], [0.2, 0.5]]),
             lambda: gen.stochastic_block_model([2, 2], [[0.5]]),
             lambda: gen.random_geometric_graph(5, -1.0),
-            lambda: gen.balanced_tree(10, 100),
         ]
         for call in calls:
             with self.assertRaises(cg.InvalidValueError):
+                call()
+
+    def test_trees_and_cubes_beyond_one_version_raise_the_size_error(self) -> None:
+        calls: list[Callable[[], object]] = [
+            lambda: gen.balanced_tree(2, 31),
+            lambda: gen.balanced_tree(1, 2**32 - 2),
+            lambda: gen.balanced_tree(10, 100),
+            lambda: gen.full_rary_tree(2, 2**32 - 1),
+            lambda: gen.binomial_tree(32),
+            lambda: gen.hypercube_graph(64),
+        ]
+        for call in calls:
+            with self.assertRaises(cg.LimitExceededError):
                 call()
 
 

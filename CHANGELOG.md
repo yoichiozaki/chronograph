@@ -494,7 +494,9 @@ Versioned knowledge graphs, live queries and exact optimization
   and `turan_graph` with few edges.
 - **Sizes**: graph products, `line_graph` and `complement` raise `LimitExceededError` for a result that
   a version or the memory cannot hold, instead of filling the memory. The generators admit
-  `2**32 - 2` nodes, as many as a version holds, and no longer one more.
+  `2**32 - 2` nodes, as many as a version holds, and no longer one more. `balanced_tree`,
+  `binomial_tree` and `hypercube_graph` raise the same error for more, not `InvalidValueError`, and
+  the last two are no longer limited to `2**20` nodes (#534).
 - **Layouts** return finite coordinates up to the largest finite `scale` and raise `InvalidValueError`
   for a `scale`, `center`, `rotate` or `aspect_ratio` that is not finite (they returned `NaN`).
 
