@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::syntax::{Clause, ClauseKind, Expr, Pattern, RemoveItem, SetItem, SingleQuery};
+use super::syntax::{BinOp, Clause, ClauseKind, Expr, Pattern, RemoveItem, SetItem, SingleQuery};
 use super::value::err;
 use crate::attrs::Value;
 use crate::error::Result;
@@ -62,7 +62,10 @@ pub(crate) fn children(e: &Expr) -> Vec<&Expr> {
         | Expr::Not(x)
         | Expr::IsNull(x, _)
         | Expr::HasLabels(x, _) => vec![x],
-        Expr::Index(a, b) | Expr::Binary(_, a, b) => vec![a, b],
+        Expr::Index(a, b) => vec![a, b],
+        Expr::Chain(first, rest) | Expr::Compare(first, rest) => std::iter::once(&**first)
+            .chain(rest.iter().map(|(_, x)| x))
+            .collect(),
         Expr::Slice(x, a, b) => std::iter::once(&**x)
             .chain(a.as_deref())
             .chain(b.as_deref())
@@ -107,27 +110,26 @@ pub(crate) fn subqueries(e: &Expr, out: &mut Vec<usize>) {
     }
 }
 
-/// The variables `e` reads that it does not bind itself (comprehension variables are bound
-/// inside their comprehension), each once, in order of appearance. `imports[k]` lists the
-/// outer variables subquery `k` reads.
-pub(crate) fn free_vars<'e>(e: &'e Expr, imports: &'e [Vec<String>], out: &mut Vec<&'e str>) {
+/// Calls `read` for every variable that `e` reads and does not bind itself (comprehension
+/// variables are bound inside their comprehension), in order of appearance. `imports[k]` lists
+/// the outer variables subquery `k` reads.
+pub(crate) fn free_vars<'e>(
+    e: &'e Expr,
+    imports: &'e [Vec<String>],
+    read: &mut dyn FnMut(&'e str),
+) {
     fn walk<'e>(
         e: &'e Expr,
         imports: &'e [Vec<String>],
         bound: &mut Vec<&'e str>,
-        out: &mut Vec<&'e str>,
+        read: &mut dyn FnMut(&'e str),
     ) {
         match e {
-            Expr::Var(v) => {
-                if !bound.contains(&v.as_str()) && !out.contains(&v.as_str()) {
-                    out.push(v);
-                }
-            }
+            Expr::Var(v) if !bound.contains(&v.as_str()) => read(v),
             Expr::Exists(k) => {
-                for v in imports.get(*k).into_iter().flatten() {
-                    if !bound.contains(&v.as_str()) && !out.contains(&v.as_str()) {
-                        out.push(v);
-                    }
+                let imported = imports.get(*k).into_iter().flatten();
+                for v in imported.filter(|v| !bound.contains(&v.as_str())) {
+                    read(v);
                 }
             }
             Expr::ListComp {
@@ -136,29 +138,29 @@ pub(crate) fn free_vars<'e>(e: &'e Expr, imports: &'e [Vec<String>], out: &mut V
                 filter,
                 map,
             } => {
-                walk(list, imports, bound, out);
+                walk(list, imports, bound, read);
                 bound.push(var);
                 for x in filter.iter().chain(map) {
-                    walk(x, imports, bound, out);
+                    walk(x, imports, bound, read);
                 }
                 bound.pop();
             }
             Expr::Quantified {
                 var, list, pred, ..
             } => {
-                walk(list, imports, bound, out);
+                walk(list, imports, bound, read);
                 bound.push(var);
-                walk(pred, imports, bound, out);
+                walk(pred, imports, bound, read);
                 bound.pop();
             }
             other => {
                 for c in children(other) {
-                    walk(c, imports, bound, out);
+                    walk(c, imports, bound, read);
                 }
             }
         }
     }
-    walk(e, imports, &mut Vec::new(), out);
+    walk(e, imports, &mut Vec::new(), read);
 }
 
 /// Every variable name mentioned anywhere in `query`, its subqueries included: the candidates
@@ -181,6 +183,7 @@ pub(crate) fn mentioned(query: &SingleQuery, subs: &[SingleQuery], out: &mut BTr
             }
         }
     }
+
     fn pattern(p: &Pattern, subs: &[SingleQuery], out: &mut BTreeSet<String>) {
         let nodes = std::iter::once(&p.start).chain(p.steps.iter().map(|(_, n)| n));
         for n in nodes {
@@ -196,6 +199,7 @@ pub(crate) fn mentioned(query: &SingleQuery, subs: &[SingleQuery], out: &mut BTr
             }
         }
     }
+
     fn clause(c: &Clause, subs: &[SingleQuery], out: &mut BTreeSet<String>) {
         match &c.kind {
             ClauseKind::Match {
@@ -251,6 +255,7 @@ pub(crate) fn mentioned(query: &SingleQuery, subs: &[SingleQuery], out: &mut BTr
             }
         }
     }
+
     fn set_item(item: &SetItem, subs: &[SingleQuery], out: &mut BTreeSet<String>) {
         match item {
             SetItem::Property { target, value, .. } => {
@@ -332,6 +337,17 @@ pub(crate) fn check_functions(e: &Expr) -> Result<()> {
     children(e).into_iter().try_for_each(check_functions)
 }
 
+/// How many operators of the chain `first rest...` the chain `e` covers, if the longer one
+/// starts with it: `a + b` covers one of `a + b + c`, which is `(a + b) + c`.
+fn covers(e: &Expr, first: &Expr, rest: &[(BinOp, Expr)]) -> Option<usize> {
+    match e {
+        Expr::Chain(f, r) if r.len() < rest.len() && **f == *first && r[..] == rest[..r.len()] => {
+            Some(r.len())
+        }
+        _ => None,
+    }
+}
+
 /// The first variable that `e` reads outside aggregate calls, outside the subexpressions equal
 /// to one of `keys`, and for which `allowed` is false: a value that one result row cannot
 /// determine after aggregation or `DISTINCT`.
@@ -392,6 +408,14 @@ pub(crate) fn ungrouped<'e>(
                 bound.pop();
                 found
             }),
+            Expr::Chain(first, rest) => {
+                // A key may be the start of the chain; the operands after it remain.
+                let known = keys.iter().filter_map(|k| covers(k, first, rest)).max();
+                let head = known.is_none().then_some(&**first);
+                head.into_iter()
+                    .chain(rest[known.unwrap_or(0)..].iter().map(|(_, x)| x))
+                    .find_map(|x| walk(x, keys, allowed, imports, bound))
+            }
             other => children(other)
                 .into_iter()
                 .find_map(|x| walk(x, keys, allowed, imports, bound)),
@@ -409,6 +433,11 @@ pub(crate) fn to_columns(e: &Expr, items: &[(Expr, String)]) -> Expr {
     }
     let sub = |x: &Expr| Box::new(to_columns(x, items));
     let opt = |x: &Option<Box<Expr>>| x.as_ref().map(|x| sub(x));
+    let operands = |xs: &[(BinOp, Expr)]| -> Vec<(BinOp, Expr)> {
+        xs.iter()
+            .map(|(op, x)| (*op, to_columns(x, items)))
+            .collect()
+    };
     match e {
         Expr::Call {
             name,
@@ -432,7 +461,20 @@ pub(crate) fn to_columns(e: &Expr, items: &[(Expr, String)]) -> Expr {
         ),
         Expr::Neg(x) => Expr::Neg(sub(x)),
         Expr::Not(x) => Expr::Not(sub(x)),
-        Expr::Binary(op, a, b) => Expr::Binary(*op, sub(a), sub(b)),
+        Expr::Chain(first, rest) => {
+            // The longest start of the chain that is an item, as its column.
+            let start = items
+                .iter()
+                .filter_map(|(x, column)| Some((covers(x, first, rest)?, column)))
+                .max_by_key(|(n, _)| *n);
+            match start {
+                Some((n, column)) => {
+                    Expr::Chain(Box::new(Expr::Var(column.clone())), operands(&rest[n..]))
+                }
+                None => Expr::Chain(sub(first), operands(rest)),
+            }
+        }
+        Expr::Compare(first, rest) => Expr::Compare(sub(first), operands(rest)),
         Expr::IsNull(x, negated) => Expr::IsNull(sub(x), *negated),
         Expr::HasLabels(x, labels) => Expr::HasLabels(sub(x), labels.clone()),
         Expr::Case {

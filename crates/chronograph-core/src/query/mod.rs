@@ -160,13 +160,19 @@
 //! between two projections get their slots, and every variable, parameter and call is checked
 //! before anything runs. The pattern matcher (`matcher`) binds one clause's patterns in a row by
 //! a depth-first search that starts from the nodes it is given (or every node) and the edges
-//! next to bound nodes, and hands each complete binding to a continuation; reading operators
-//! stream rows through these continuations, so a `LIMIT` stops the search, while projections
-//! that need every row (`ORDER BY`, `DISTINCT`, aggregates) and the clauses that change the
-//! graph (`update`) collect all rows first. Expressions (`eval`) and the matcher read the graph
-//! only through a small trait (`view`), implemented by a snapshot's dense adjacency and by the
-//! working copy of [`execute`] (`store`), which keeps the created, deleted and changed elements
-//! beside the dense view of the workspace and applies them at the end.
+//! next to bound nodes, and gives one complete binding after the other; reading operators
+//! stream rows, one row through all of them before the next, so a `LIMIT` stops the search,
+//! while projections that need every row (`ORDER BY`, `DISTINCT`, aggregates) and the clauses
+//! that change the graph (`update`) collect all rows first. Expressions (`eval`) and the matcher
+//! read the graph only through a small trait (`view`), implemented by a snapshot's dense
+//! adjacency and by the working copy of [`execute`] (`store`), which keeps the created, deleted
+//! and changed elements beside the dense view of the workspace and applies them at the end.
+//!
+//! **Stack.** Only nesting takes stack: a statement nests at most 128 levels (parentheses,
+//! lists, calls, subqueries, `FOREACH`, `NOT`, signs, `.key` and the like), and so do the lists
+//! and maps it builds. The matcher and the operators keep stacks of their own, and operators of
+//! one precedence form one node of the syntax tree, so the numbers of clauses, of steps in a
+//! pattern and of operands in `a AND b AND ...` are not limited.
 
 mod analysis;
 mod eval;
@@ -231,6 +237,18 @@ pub struct ExecuteResult {
     pub counters: UpdateCounters,
 }
 
+/// Refuses parameters that nest deeper than the lists and maps a statement can build, so that
+/// everything that walks a value has a bounded depth.
+fn check_params(params: &BTreeMap<String, Value>) -> Result<()> {
+    let limit = syntax::MAX_DEPTH;
+    match params.iter().find(|(_, value)| value.depth() > limit) {
+        None => Ok(()),
+        Some((name, _)) => Err(value::err(format!(
+            "parameter ${name} is nested more than {limit} levels deep"
+        ))),
+    }
+}
+
 /// Runs a query (see the [module documentation](self)) on `snapshot` with `params` for
 /// `$name` references. `QuerySyntax` for malformed text, and for clauses that change the graph
 /// (run those with [`execute`]); `InvalidArgument` for errors while running. Reads only
@@ -240,6 +258,7 @@ pub fn query(
     text: &str,
     params: &BTreeMap<String, Value>,
 ) -> Result<QueryResult> {
+    check_params(params)?;
     let parsed = syntax::parse(text, true)?;
     exec::run(snapshot, &parsed, params)
 }
@@ -256,6 +275,7 @@ pub fn execute(
     text: &str,
     params: &BTreeMap<String, Value>,
 ) -> Result<ExecuteResult> {
+    check_params(params)?;
     let parsed = syntax::parse(text, false)?;
     let mut program = exec::plan(&parsed, params)?;
     if graph.is_multigraph() && program.parts.iter().any(update::merges_relationships) {

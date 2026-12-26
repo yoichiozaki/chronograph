@@ -225,6 +225,10 @@ class StandingQueryTest(unittest.TestCase):
         moved = sq.at(w.commit(""))
         self.assertEqual((moved.mode, moved.result.rows), ("rebuild", (("a", "b"),)))
         self.assertIn("variable-length relationship", moved.stats["reason"] or "")
+        # The matcher of standing queries recurses once per step, so long patterns are recomputed.
+        long = cg.standing_query(base, "MATCH (a)" + "-->()" * 5_000 + " RETURN count(*) AS n", policy="dynamic")
+        self.assertFalse(long.maintained)
+        self.assertEqual(long.at(moved.snapshot).result.rows, ((0,),))
 
     def test_errors(self) -> None:
         g = cg.Graph(directed=True)
@@ -236,6 +240,8 @@ class StandingQueryTest(unittest.TestCase):
         self.assertEqual(cm.exception.position, 9)
         with self.assertRaises(cg.QuerySyntaxError):
             cg.standing_query(base, "CREATE (a)")
+        with self.assertRaisesRegex(cg.QuerySyntaxError, "nested more than 128 levels deep"):
+            cg.standing_query(base, "MATCH (a) RETURN " + "(" * 5_000 + "a" + ")" * 5_000)
         with self.assertRaises(cg.InvalidValueError):
             cg.standing_query(base, "RETURN $missing")
         with self.assertRaises(cg.InvalidValueError):

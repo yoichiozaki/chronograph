@@ -10,6 +10,11 @@ use super::super::matcher::Step;
 use super::super::syntax::{ClauseKind, Dir, Expr, Pattern, Statement};
 use crate::attrs::Value;
 
+/// The most steps (nodes and relationships of its patterns) of a maintained query. The standing
+/// matcher recurses once per step, unlike the matcher of queries, so that patterns of any length
+/// would run out of stack.
+const MAX_STEPS: usize = 128;
+
 /// The construct that makes a query unmaintainable, or `None` when standing queries maintain
 /// it: one `RETURN` after one or more `MATCH` clauses of fixed-length patterns, whose
 /// expressions read only the elements they match.
@@ -21,11 +26,13 @@ pub(crate) fn unsupported(stmt: &Statement) -> Option<&'static str> {
         return Some("a pattern predicate or an EXISTS subquery");
     }
     let mut rel_vars = BTreeSet::new();
+    let mut steps = 0;
     for clause in &stmt.parts[0].clauses {
         match &clause.kind {
             ClauseKind::Match { optional: true, .. } => return Some("OPTIONAL MATCH"),
             ClauseKind::Match { patterns, .. } => {
                 for p in patterns {
+                    steps += 1 + p.steps.len();
                     if let Some(what) = pattern_problem(p, &mut rel_vars) {
                         return Some(what);
                     }
@@ -37,7 +44,7 @@ pub(crate) fn unsupported(stmt: &Statement) -> Option<&'static str> {
             _ => return Some("a clause that changes the graph"),
         }
     }
-    None
+    (steps > MAX_STEPS).then_some("more than 128 nodes and relationships in its patterns")
 }
 
 fn pattern_problem(p: &Pattern, rel_vars: &mut BTreeSet<String>) -> Option<&'static str> {

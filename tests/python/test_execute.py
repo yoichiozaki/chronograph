@@ -85,6 +85,18 @@ class Writes(unittest.TestCase):
             cg.execute(g, "RETURN 1", {1: 2})  # type: ignore[dict-item]
         self.assertEqual(g.commit("c", timestamp=2).commit_id, expected.commit("c", timestamp=2).commit_id)
 
+    def test_nesting_is_limited(self) -> None:
+        def nested(levels: int) -> str:
+            return "".join(f"FOREACH (x{i} IN [1] | " for i in range(levels)) + "CREATE (:T)" + ")" * levels
+
+        g = people().branch()
+        self.assertEqual(cg.execute(g, nested(127)).counters.nodes_created, 1)
+        for text in (nested(5_000), "CREATE (:T {k: " + "[" * 5_000 + "]" * 5_000 + "})"):
+            with self.assertRaisesRegex(cg.QuerySyntaxError, "nested more than 128 levels deep"):
+                cg.execute(g, text)
+        self.assertEqual(cg.execute(g, " ".join(f"CREATE (n{i})" for i in range(5_000))).counters.nodes_created, 5_000)
+        self.assertEqual(g.node_count, 5_003)
+
     def test_query_rejects_writes(self) -> None:
         s = people()
         for text, position in [("CREATE (n)", 0), ("MATCH (n) SET n.x = 1", 10), ("MATCH (é) DETACH DELETE é", 10)]:

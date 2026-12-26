@@ -79,9 +79,10 @@ class StandingQuery:
     def maintained(self) -> bool:
         """Whether :meth:`at` maintains the result incrementally: ``False`` for a query that uses
         constructs standing queries evaluate from scratch on every version (``OPTIONAL MATCH``,
-        ``WITH``, ``UNWIND``, ``UNION``, variable-length relationships, pattern predicates and
-        ``EXISTS``), and while a full evaluation raises an error that :func:`~chronograph.query`
-        skips (in a row after its ``SKIP`` and ``LIMIT`` page)."""
+        ``WITH``, ``UNWIND``, ``UNION``, variable-length relationships, pattern predicates,
+        ``EXISTS``, and patterns with more than 128 nodes and relationships), and while a full
+        evaluation raises an error that :func:`~chronograph.query` skips (in a row after its
+        ``SKIP`` and ``LIMIT`` page)."""
         return self._native.maintained
 
     @property

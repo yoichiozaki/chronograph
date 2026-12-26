@@ -6,11 +6,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use super::eval::{Cx, Scope};
-use super::exec::{Op, Plan, Planner, Program, Row, Segment};
-use super::matcher::{ClausePlan, Flow, Matcher, Step};
+use super::exec::{Layout, Names, Op, Plan, Planner, Program, Row, Segment};
+use super::matcher::{ClausePlan, Matcher, Step};
 use super::store::{EdgeState, Store};
 use super::syntax::{Clause, ClauseKind, Dir, Expr, NodePat, Pattern, RemoveItem, SetItem};
-use super::value::{V, err, labels};
+use super::value::{Slots, V, err, labels};
 use super::view::GraphView;
 use crate::attrs::{Attrs, Value, check_value};
 use crate::error::{Error, Result};
@@ -113,29 +113,32 @@ pub(crate) enum RemovePlan<'q> {
     Labels { var: &'q str, labels: &'q [String] },
 }
 
+/// Refuses a variable that is not in scope.
+fn known(layout: &Layout, var: &str) -> Result<()> {
+    if layout.has(var) {
+        Ok(())
+    } else {
+        Err(err(format!("unknown variable `{var}`")))
+    }
+}
+
 fn plan_set_items<'q>(
     planner: &mut Planner<'q, '_>,
-    visible: &[String],
+    layout: &Layout,
     items: &'q [SetItem],
 ) -> Result<Vec<SetPlan<'q>>> {
-    let known = |var: &str| -> Result<()> {
-        if visible.iter().any(|v| v == var) {
-            Ok(())
-        } else {
-            Err(err(format!("unknown variable `{var}`")))
-        }
-    };
+    let visible = Names::of(layout);
     let mut out = Vec::with_capacity(items.len());
     for item in items {
         out.push(match item {
             SetItem::Property { target, key, value } => {
-                planner.check_expr(target, visible, &[])?;
-                planner.check_expr(value, visible, &[])?;
+                planner.check_expr(target, visible)?;
+                planner.check_expr(value, visible)?;
                 SetPlan::Property { target, key, value }
             }
             SetItem::Replace { var, value } | SetItem::Merge { var, value } => {
-                known(var)?;
-                planner.check_expr(value, visible, &[])?;
+                known(layout, var)?;
+                planner.check_expr(value, visible)?;
                 SetPlan::Replace {
                     var,
                     value,
@@ -143,7 +146,7 @@ fn plan_set_items<'q>(
                 }
             }
             SetItem::Labels { var, labels } => {
-                known(var)?;
+                known(layout, var)?;
                 SetPlan::Labels { var, labels }
             }
         });
@@ -151,8 +154,8 @@ fn plan_set_items<'q>(
     Ok(out)
 }
 
-/// Plans the nodes and relationships of a pattern to create. Variables bound before
-/// (`visible`) or earlier in the same clause are reused and cannot take labels or properties;
+/// Plans the nodes and relationships of a pattern to create. Variables bound before or earlier
+/// in the same clause are reused and cannot take labels or properties;
 /// every relationship needs exactly one type, and (`directed`) a direction.
 fn plan_create<'q>(
     planner: &mut Planner<'q, '_>,
@@ -170,12 +173,12 @@ fn plan_create<'q>(
                 pat: &'q NodePat,
                 alone: bool|
      -> Result<NodeSpec<'q>> {
-        let visible = plan.layouts[seg.layout].names.clone();
+        let layout = &plan.layouts[seg.layout];
         for (_, e) in &pat.props {
-            planner.check_expr(e, &visible, &[])?;
+            planner.check_expr(e, Names::of(layout))?;
         }
         if let Some(v) = &pat.var
-            && visible.contains(v)
+            && layout.has(v)
         {
             if alone || !pat.labels.is_empty() || pat.has_props {
                 return Err(err(format!(
@@ -200,9 +203,9 @@ fn plan_create<'q>(
     };
     nodes.push(node(planner, plan, seg, &p.start, p.steps.is_empty())?);
     for (rel, end) in &p.steps {
-        let visible = plan.layouts[seg.layout].names.clone();
+        let layout = &plan.layouts[seg.layout];
         if let Some(v) = &rel.var
-            && visible.contains(v)
+            && layout.has(v)
         {
             return Err(err(format!(
                 "{clause}: variable `{v}` is already bound, so it cannot name a new relationship"
@@ -224,7 +227,7 @@ fn plan_create<'q>(
             )));
         }
         for (_, e) in &rel.props {
-            planner.check_expr(e, &visible, &[])?;
+            planner.check_expr(e, Names::of(layout))?;
         }
         let slot = planner.declare(plan, seg, &rel.var, "relationship")?;
         rels.push(RelSpec {
@@ -238,7 +241,8 @@ fn plan_create<'q>(
     Ok(CreatePlan { nodes, rels })
 }
 
-/// Plans a clause that changes the graph.
+/// Plans a clause that changes the graph. (Every kind of clause has a function of its own, here
+/// and in [`apply`], because `FOREACH` contains others: a level of it takes the stack of one.)
 pub(crate) fn plan_write<'q>(
     planner: &mut Planner<'q, '_>,
     plan: &mut Plan<'q>,
@@ -246,148 +250,183 @@ pub(crate) fn plan_write<'q>(
     clause: &'q Clause,
 ) -> Result<WriteOp<'q>> {
     let layout = seg.layout;
-    let visible = plan.layouts[layout].names.clone();
-    Ok(match &clause.kind {
+    match &clause.kind {
         ClauseKind::Create(patterns) => {
             let mut planned = Vec::with_capacity(patterns.len());
             for p in patterns {
                 planned.push(plan_create(planner, plan, seg, p, "CREATE", true)?);
             }
-            WriteOp::Create {
+            Ok(WriteOp::Create {
                 layout,
                 patterns: planned,
-            }
+            })
         }
         ClauseKind::Merge {
             pattern,
             on_create,
             on_match,
-        } => {
-            if pattern.steps.is_empty()
-                && let Some(v) = &pattern.start.var
-                && visible.contains(v)
-            {
-                return Err(err(format!(
-                    "MERGE: variable `{v}` is already bound, so it cannot be merged again"
-                )));
-            }
-            for (rel, _) in &pattern.steps {
-                if let Some(v) = &rel.var
-                    && visible.contains(v)
-                {
-                    return Err(err(format!(
-                        "MERGE: variable `{v}` is already bound, so it cannot name a merged \
-                         relationship"
-                    )));
-                }
-            }
-            // The pattern is matched like a MATCH clause on the current graph, and created
-            // like a CREATE clause where it has no match; both bind the same slots.
-            let created = plan_create(planner, plan, seg, pattern, "MERGE", false)?;
-            let slots = &plan.layouts[layout].slots;
-            let slot = |v: &Option<String>| v.as_ref().map(|v| slots[v]);
-            let mut steps = vec![Step::Start {
-                pat: &pattern.start,
-                slot: slot(&pattern.start.var),
-            }];
-            for (rel, node) in &pattern.steps {
-                steps.push(Step::Expand {
-                    rel,
-                    node,
-                    rel_slot: slot(&rel.var),
-                    node_slot: slot(&node.var),
-                });
-            }
-            let after = (0..steps.len()).map(|_| Vec::new()).collect();
-            let visible = plan.layouts[layout].names.clone();
-            let on_create = plan_set_items(planner, &visible, on_create)?;
-            let on_match = plan_set_items(planner, &visible, on_match)?;
-            WriteOp::Merge {
-                layout,
-                matcher: ClausePlan {
-                    steps,
-                    before: Vec::new(),
-                    after,
-                },
-                pattern: created,
-                on_create,
-                on_match,
-            }
-        }
-        ClauseKind::Set(items) => WriteOp::Set {
+        } => plan_merge(planner, plan, seg, pattern, on_create, on_match),
+        ClauseKind::Set(items) => Ok(WriteOp::Set {
             layout,
-            items: plan_set_items(planner, &visible, items)?,
-        },
-        ClauseKind::Remove(items) => {
-            let mut planned = Vec::with_capacity(items.len());
-            for item in items {
-                planned.push(match item {
-                    RemoveItem::Property { target, key } => {
-                        planner.check_expr(target, &visible, &[])?;
-                        RemovePlan::Property { target, key }
-                    }
-                    RemoveItem::Labels { var, labels } => {
-                        if !visible.contains(var) {
-                            return Err(err(format!("unknown variable `{var}`")));
-                        }
-                        RemovePlan::Labels { var, labels }
-                    }
-                });
-            }
-            WriteOp::Remove {
-                layout,
-                items: planned,
-            }
-        }
+            items: plan_set_items(planner, &plan.layouts[layout], items)?,
+        }),
+        ClauseKind::Remove(items) => plan_remove(planner, plan, layout, items),
         ClauseKind::Delete { detach, targets } => {
-            for t in targets {
-                planner.check_expr(t, &visible, &[])?;
-                // Expressions that can never be a node or a relationship.
-                if matches!(
-                    t,
-                    Expr::Lit(_)
-                        | Expr::Param(_)
-                        | Expr::Binary(..)
-                        | Expr::Neg(_)
-                        | Expr::Not(_)
-                        | Expr::IsNull(..)
-                        | Expr::HasLabels(..)
-                        | Expr::List(_)
-                        | Expr::Map(_)
-                        | Expr::Slice(..)
-                        | Expr::ListComp { .. }
-                        | Expr::Quantified { .. }
-                        | Expr::Exists(_)
-                ) {
-                    return Err(err(
-                        "DELETE needs nodes or relationships (labels are removed with REMOVE)",
-                    ));
-                }
-            }
-            WriteOp::Delete {
-                layout,
-                detach: *detach,
-                targets: targets.iter().collect(),
-            }
+            plan_delete(planner, plan, layout, *detach, targets)
         }
         ClauseKind::Foreach { var, list, body } => {
-            planner.check_expr(list, &visible, &[])?;
-            if visible.contains(var) {
-                return Err(err(format!(
-                    "FOREACH ({var} IN ...): variable `{var}` is already bound"
-                )));
-            }
-            let mut inner = visible.clone();
-            inner.push(var.clone());
-            let (body, _) = planner.clauses(body, inner)?;
-            WriteOp::Foreach {
-                layout,
-                list,
-                outer: visible.len(),
-                body,
-            }
+            plan_foreach(planner, plan, layout, var, list, body)
         }
         _ => unreachable!("reading clauses are planned elsewhere"),
+    }
+}
+
+fn plan_merge<'q>(
+    planner: &mut Planner<'q, '_>,
+    plan: &mut Plan<'q>,
+    seg: &mut Segment,
+    pattern: &'q Pattern,
+    on_create: &'q [SetItem],
+    on_match: &'q [SetItem],
+) -> Result<WriteOp<'q>> {
+    let layout = seg.layout;
+    let rows = &plan.layouts[layout];
+    if pattern.steps.is_empty()
+        && let Some(v) = &pattern.start.var
+        && rows.has(v)
+    {
+        return Err(err(format!(
+            "MERGE: variable `{v}` is already bound, so it cannot be merged again"
+        )));
+    }
+    for (rel, _) in &pattern.steps {
+        if let Some(v) = &rel.var
+            && rows.has(v)
+        {
+            return Err(err(format!(
+                "MERGE: variable `{v}` is already bound, so it cannot name a merged relationship"
+            )));
+        }
+    }
+    // The pattern is matched like a MATCH clause on the current graph, and created like a CREATE
+    // clause where it has no match; both bind the same slots.
+    let created = plan_create(planner, plan, seg, pattern, "MERGE", false)?;
+    let rows = &plan.layouts[layout];
+    let slot = |v: &Option<String>| v.as_ref().map(|v| rows.slots[v]);
+    let mut steps = vec![Step::Start {
+        pat: &pattern.start,
+        slot: slot(&pattern.start.var),
+    }];
+    for (rel, node) in &pattern.steps {
+        steps.push(Step::Expand {
+            rel,
+            node,
+            rel_slot: slot(&rel.var),
+            node_slot: slot(&node.var),
+        });
+    }
+    let after = (0..steps.len()).map(|_| Vec::new()).collect();
+    Ok(WriteOp::Merge {
+        layout,
+        matcher: ClausePlan {
+            steps,
+            before: Vec::new(),
+            after,
+        },
+        pattern: created,
+        on_create: plan_set_items(planner, rows, on_create)?,
+        on_match: plan_set_items(planner, rows, on_match)?,
+    })
+}
+
+fn plan_remove<'q>(
+    planner: &mut Planner<'q, '_>,
+    plan: &Plan<'q>,
+    layout: usize,
+    items: &'q [RemoveItem],
+) -> Result<WriteOp<'q>> {
+    let rows = &plan.layouts[layout];
+    let mut planned = Vec::with_capacity(items.len());
+    for item in items {
+        planned.push(match item {
+            RemoveItem::Property { target, key } => {
+                planner.check_expr(target, Names::of(rows))?;
+                RemovePlan::Property { target, key }
+            }
+            RemoveItem::Labels { var, labels } => {
+                known(rows, var)?;
+                RemovePlan::Labels { var, labels }
+            }
+        });
+    }
+    Ok(WriteOp::Remove {
+        layout,
+        items: planned,
+    })
+}
+
+fn plan_delete<'q>(
+    planner: &mut Planner<'q, '_>,
+    plan: &Plan<'q>,
+    layout: usize,
+    detach: bool,
+    targets: &'q [Expr],
+) -> Result<WriteOp<'q>> {
+    for t in targets {
+        planner.check_expr(t, Names::of(&plan.layouts[layout]))?;
+        // Expressions that can never be a node or a relationship.
+        if matches!(
+            t,
+            Expr::Lit(_)
+                | Expr::Param(_)
+                | Expr::Chain(..)
+                | Expr::Compare(..)
+                | Expr::Neg(_)
+                | Expr::Not(_)
+                | Expr::IsNull(..)
+                | Expr::HasLabels(..)
+                | Expr::List(_)
+                | Expr::Map(_)
+                | Expr::Slice(..)
+                | Expr::ListComp { .. }
+                | Expr::Quantified { .. }
+                | Expr::Exists(_)
+        ) {
+            return Err(err(
+                "DELETE needs nodes or relationships (labels are removed with REMOVE)",
+            ));
+        }
+    }
+    Ok(WriteOp::Delete {
+        layout,
+        detach,
+        targets: targets.iter().collect(),
+    })
+}
+
+fn plan_foreach<'q>(
+    planner: &mut Planner<'q, '_>,
+    plan: &Plan<'q>,
+    layout: usize,
+    var: &'q str,
+    list: &'q Expr,
+    body: &'q [Clause],
+) -> Result<WriteOp<'q>> {
+    let rows = &plan.layouts[layout];
+    planner.check_expr(list, Names::of(rows))?;
+    if rows.has(var) {
+        return Err(err(format!(
+            "FOREACH ({var} IN ...): variable `{var}` is already bound"
+        )));
+    }
+    let mut inner = rows.names.clone();
+    inner.push(var.to_owned());
+    let (body, _) = planner.clauses(body, inner)?;
+    Ok(WriteOp::Foreach {
+        layout,
+        list,
+        outer: rows.width(),
+        body,
     })
 }
 
@@ -412,16 +451,27 @@ struct Changes {
     remove: BTreeMap<u32, Vec<Arc<str>>>,
 }
 
-/// The evaluation context of a statement on the store.
-fn cx<'a>(
-    store: &'a Store,
-    program: &'a Program<'a>,
-    params: &'a BTreeMap<String, Value>,
-) -> Cx<'a, Store> {
-    Cx {
-        view: store,
-        params,
-        program: Some(program),
+/// The statement that a clause belongs to, and the rows it works on.
+#[derive(Clone, Copy)]
+struct Within<'w> {
+    program: &'w Program<'w>,
+    params: &'w BTreeMap<String, Value>,
+    plan: &'w Plan<'w>,
+    layout: usize,
+}
+
+impl<'w> Within<'w> {
+    /// The evaluation context on the graph as it is in `store`.
+    fn cx(self, store: &'w Store) -> Cx<'w, Store> {
+        Cx {
+            view: store,
+            params: self.params,
+            program: Some(self.program),
+        }
+    }
+
+    fn slots(self) -> &'w Slots {
+        &self.plan.layouts[self.layout].slots
     }
 }
 
@@ -509,7 +559,7 @@ impl Changes {
                 self.assign(store, e, key, value)
             }
             SetPlan::Replace { var, value, merge } => {
-                let Some(e) = element(variable(scope, var)?, "SET")? else {
+                let Some(e) = element(scope.value(var)?.clone(), "SET")? else {
                     return Ok(());
                 };
                 let map: Vec<(Arc<str>, V)> = match cx.eval(value, scope, None)? {
@@ -549,7 +599,7 @@ impl Changes {
                 Ok(())
             }
             SetPlan::Labels { var, labels } => {
-                match element(variable(scope, var)?, "SET")? {
+                match element(scope.value(var)?.clone(), "SET")? {
                     None => {}
                     Some(Elem::Node(n)) => {
                         let list = self.add.entry(n).or_default();
@@ -562,6 +612,43 @@ impl Changes {
                     Some(Elem::Edge(..)) => {
                         return Err(err(format!(
                             "SET {var}:...: labels belong to nodes, and `{var}` is a relationship"
+                        )));
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Records one `REMOVE` item for one row.
+    fn record_removal(
+        &mut self,
+        cx: &Cx<'_, Store>,
+        scope: &Scope<'_>,
+        item: &RemovePlan<'_>,
+    ) -> Result<()> {
+        match item {
+            RemovePlan::Property { target, key } => {
+                let Some(e) = element(cx.eval(target, scope, None)?, "REMOVE")? else {
+                    return Ok(());
+                };
+                self.assign(cx.view, e, key, None)
+            }
+            RemovePlan::Labels { var, labels } => {
+                match element(scope.value(var)?.clone(), "REMOVE")? {
+                    None => {}
+                    Some(Elem::Node(n)) => {
+                        let list = self.remove.entry(n).or_default();
+                        for l in labels.iter() {
+                            if !list.iter().any(|x| **x == **l) {
+                                list.push(Arc::from(l.as_str()));
+                            }
+                        }
+                    }
+                    Some(Elem::Edge(..)) => {
+                        return Err(err(format!(
+                            "REMOVE {var}:...: labels belong to nodes, and `{var}` is a \
+                             relationship"
                         )));
                     }
                 }
@@ -707,34 +794,16 @@ fn element(v: V, clause: &str) -> Result<Option<Elem>> {
     }
 }
 
-fn variable(scope: &Scope<'_>, var: &str) -> Result<V> {
-    scope
-        .lookup(var)?
-        .ok_or_else(|| err(format!("variable `{var}` is used before it is bound")))
-}
-
 /// Applies `items` to `rows` at once (one `SET` clause, `ON CREATE SET` or `ON MATCH SET`).
-fn set_rows(
-    store: &mut Store,
-    program: &Program<'_>,
-    params: &BTreeMap<String, Value>,
-    plan: &Plan<'_>,
-    layout: usize,
-    items: &[SetPlan<'_>],
-    rows: &[Row],
-) -> Result<()> {
+fn set_rows(store: &mut Store, at: Within<'_>, items: &[SetPlan<'_>], rows: &[Row]) -> Result<()> {
     if items.is_empty() {
         return Ok(());
     }
     let mut changes = Changes::default();
-    {
-        let cx = cx(store, program, params);
-        let slots = &plan.layouts[layout].slots;
-        for row in rows {
-            let scope = Scope::new(row, slots);
-            for item in items {
-                changes.record_set(&cx, &scope, item)?;
-            }
+    for row in rows {
+        let scope = Scope::new(row, at.slots());
+        for item in items {
+            changes.record_set(&at.cx(store), &scope, item)?;
         }
     }
     changes.apply(store)
@@ -773,18 +842,14 @@ fn evaluate_props(
 
 /// Creates the elements of `pattern` for one row, binding their variables in `row`: the new
 /// nodes first, in pattern order, then the relationships.
-#[allow(clippy::too_many_arguments)]
 fn create_row(
     store: &mut Store,
-    program: &Program<'_>,
-    params: &BTreeMap<String, Value>,
-    plan: &Plan<'_>,
-    layout: usize,
+    at: Within<'_>,
     pattern: &CreatePlan<'_>,
     row: &mut Row,
     merge: bool,
 ) -> Result<()> {
-    let slots = &plan.layouts[layout].slots;
+    let slots = at.slots();
     let mut ends = Vec::with_capacity(pattern.nodes.len());
     for node in &pattern.nodes {
         if !node.create {
@@ -809,10 +874,8 @@ fn create_row(
             }
             continue;
         }
-        let (mut attrs, _) = {
-            let cx = cx(store, program, params);
-            evaluate_props(&cx, &Scope::new(row, slots), &node.pat.props, merge, false)?
-        };
+        let scope = Scope::new(row, slots);
+        let (mut attrs, _) = evaluate_props(&at.cx(store), &scope, &node.pat.props, merge, false)?;
         let props = attrs.len() as u64;
         let mut wanted: Vec<Arc<str>> = Vec::new();
         for l in &node.pat.labels {
@@ -832,10 +895,8 @@ fn create_row(
     for (i, rel) in pattern.rels.iter().enumerate() {
         let (a, b) = (ends[i], ends[i + 1]);
         let (tail, head) = if rel.dir == Dir::In { (b, a) } else { (a, b) };
-        let (mut attrs, weight) = {
-            let cx = cx(store, program, params);
-            evaluate_props(&cx, &Scope::new(row, slots), rel.props, merge, true)?
-        };
+        let scope = Scope::new(row, slots);
+        let (mut attrs, weight) = evaluate_props(&at.cx(store), &scope, rel.props, merge, true)?;
         let props = attrs.len() as u64 + u64::from(weight.is_some());
         if attrs.contains_key(TYPE) {
             return Err(err(
@@ -884,7 +945,7 @@ fn deleted_in(v: V, nodes: &mut BTreeSet<u32>, edges: &mut BTreeSet<(u32, u32)>)
 }
 
 /// Applies the clause `op` of `plan` to `rows` and returns the rows that leave it.
-pub(crate) fn apply(
+fn apply(
     store: &mut Store,
     program: &Program<'_>,
     params: &BTreeMap<String, Value>,
@@ -892,16 +953,19 @@ pub(crate) fn apply(
     op: &WriteOp<'_>,
     mut rows: Vec<Row>,
 ) -> Result<Vec<Row>> {
-    let layout = op.layout();
-    let slots = &plan.layouts[layout].slots;
+    let at = Within {
+        program,
+        params,
+        plan,
+        layout: op.layout(),
+    };
     match op {
         WriteOp::Create { patterns, .. } => {
             for row in &mut rows {
                 for p in patterns {
-                    create_row(store, program, params, plan, layout, p, row, false)?;
+                    create_row(store, at, p, row, false)?;
                 }
             }
-            Ok(rows)
         }
         WriteOp::Merge {
             matcher,
@@ -909,174 +973,160 @@ pub(crate) fn apply(
             on_create,
             on_match,
             ..
-        } => {
-            if store.multigraph() && !pattern.rels.is_empty() {
-                return Err(Error::RequiresSimpleGraph);
-            }
-            let mut out = Vec::with_capacity(rows.len());
-            // Row by row, in order: each row sees what the rows before it created.
-            for mut row in rows {
-                let mut found: Vec<Row> = Vec::new();
-                {
-                    let cx = cx(store, program, params);
-                    Matcher::new(&cx, matcher, slots, |r: &mut Row| {
-                        found.push(r.clone());
-                        Ok(Flow::Continue)
-                    })
-                    .run(&mut row)?;
-                }
-                if found.is_empty() {
-                    create_row(
-                        store, program, params, plan, layout, pattern, &mut row, true,
-                    )?;
-                    set_rows(
-                        store,
-                        program,
-                        params,
-                        plan,
-                        layout,
-                        on_create,
-                        std::slice::from_ref(&row),
-                    )?;
-                    out.push(row);
-                } else {
-                    set_rows(store, program, params, plan, layout, on_match, &found)?;
-                    out.extend(found);
-                }
-            }
-            Ok(out)
-        }
-        WriteOp::Set { items, .. } => {
-            set_rows(store, program, params, plan, layout, items, &rows)?;
-            Ok(rows)
-        }
-        WriteOp::Remove { items, .. } => {
-            let mut changes = Changes::default();
-            {
-                let cx = cx(store, program, params);
-                for row in &rows {
-                    let scope = Scope::new(row, slots);
-                    for item in items {
-                        match item {
-                            RemovePlan::Property { target, key } => {
-                                if let Some(e) = element(cx.eval(target, &scope, None)?, "REMOVE")?
-                                {
-                                    if matches!(e, Elem::Edge(..)) && *key == WEIGHT {
-                                        weight_of(&None)?;
-                                    }
-                                    changes.assign(store, e, key, None)?;
-                                }
-                            }
-                            RemovePlan::Labels { var, labels } => {
-                                match element(variable(&scope, var)?, "REMOVE")? {
-                                    None => {}
-                                    Some(Elem::Node(n)) => {
-                                        let list = changes.remove.entry(n).or_default();
-                                        for l in labels.iter() {
-                                            if !list.iter().any(|x| **x == **l) {
-                                                list.push(Arc::from(l.as_str()));
-                                            }
-                                        }
-                                    }
-                                    Some(Elem::Edge(..)) => {
-                                        return Err(err(format!(
-                                            "REMOVE {var}:...: labels belong to nodes, and \
-                                             `{var}` is a relationship"
-                                        )));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            changes.apply(store)?;
-            Ok(rows)
-        }
+        } => return merge_rows(store, at, matcher, pattern, on_create, on_match, rows),
+        WriteOp::Set { items, .. } => set_rows(store, at, items, &rows)?,
+        WriteOp::Remove { items, .. } => remove_from_rows(store, at, items, &rows)?,
         WriteOp::Delete {
             detach, targets, ..
-        } => {
-            let (mut nodes, mut edges) = (BTreeSet::new(), BTreeSet::new());
-            {
-                let cx = cx(store, program, params);
-                for row in &rows {
-                    let scope = Scope::new(row, slots);
-                    for t in targets {
-                        deleted_in(cx.eval(t, &scope, None)?, &mut nodes, &mut edges)?;
-                    }
-                }
-            }
-            for &n in &nodes {
-                for e in store.incident(n) {
-                    if *detach {
-                        edges.insert(e);
-                    } else if !edges.contains(&e) {
-                        return Err(err(format!(
-                            "cannot delete node `{}`: it still has relationships; delete them in \
-                             the same clause or use DETACH DELETE",
-                            store.id(n)
-                        )));
-                    }
-                }
-            }
-            for e in edges {
-                if store.edge_alive(e) {
-                    store.delete_edge(e);
-                }
-            }
-            for n in nodes {
-                if store.node_alive(n) {
-                    store.delete_node(n);
-                }
-            }
-            for row in &mut rows {
-                for v in row.iter_mut().flatten() {
-                    forget(v, store);
-                }
-            }
-            Ok(rows)
-        }
+        } => delete_rows(store, at, *detach, targets, &mut rows)?,
         WriteOp::Foreach {
             list, body, outer, ..
-        } => {
-            let width = body.layouts[0].width();
-            for row in &rows {
-                let items = {
-                    let cx = cx(store, program, params);
-                    match cx.eval(list, &Scope::new(row, slots), None)? {
-                        V::Null => Vec::new(),
-                        V::List(items) => items,
-                        other => {
-                            return Err(err(format!(
-                                "FOREACH needs a list, got a {}",
-                                other.type_name()
-                            )));
-                        }
-                    }
-                };
-                for item in items {
-                    // The body sees the variables bound before FOREACH (the first slots of the
-                    // row) and the list element.
-                    let mut inner: Row = row[..*outer].to_vec();
-                    inner.push(Some(item));
-                    inner.resize(width, None);
-                    let mut body_rows = vec![inner];
-                    for op in &body.ops {
-                        let Op::Write(w) = op else {
-                            unreachable!("FOREACH contains only updates")
-                        };
-                        body_rows = apply(store, program, params, body, w, body_rows)?;
-                    }
-                }
+        } => foreach_rows(store, at, list, body, *outer, &mut rows)?,
+    }
+    Ok(rows)
+}
+
+/// `MERGE`, row by row, in order: each row sees what the rows before it created.
+fn merge_rows(
+    store: &mut Store,
+    at: Within<'_>,
+    matcher: &ClausePlan<'_>,
+    pattern: &CreatePlan<'_>,
+    on_create: &[SetPlan<'_>],
+    on_match: &[SetPlan<'_>],
+    rows: Vec<Row>,
+) -> Result<Vec<Row>> {
+    if store.multigraph() && !pattern.rels.is_empty() {
+        return Err(Error::RequiresSimpleGraph);
+    }
+    let mut out = Vec::with_capacity(rows.len());
+    for mut row in rows {
+        let mut found: Vec<Row> = Vec::new();
+        {
+            let cx = at.cx(store);
+            let mut matches = Matcher::new(&cx, matcher, at.slots());
+            while matches.next(&mut row)? {
+                found.push(row.clone());
             }
-            for row in &mut rows {
-                for v in row.iter_mut().flatten() {
-                    forget(v, store);
-                }
-            }
-            Ok(rows)
+        }
+        if found.is_empty() {
+            create_row(store, at, pattern, &mut row, true)?;
+            set_rows(store, at, on_create, std::slice::from_ref(&row))?;
+            out.push(row);
+        } else {
+            set_rows(store, at, on_match, &found)?;
+            out.extend(found);
         }
     }
+    Ok(out)
+}
+
+fn remove_from_rows(
+    store: &mut Store,
+    at: Within<'_>,
+    items: &[RemovePlan<'_>],
+    rows: &[Row],
+) -> Result<()> {
+    let mut changes = Changes::default();
+    for row in rows {
+        let scope = Scope::new(row, at.slots());
+        for item in items {
+            changes.record_removal(&at.cx(store), &scope, item)?;
+        }
+    }
+    changes.apply(store)
+}
+
+fn delete_rows(
+    store: &mut Store,
+    at: Within<'_>,
+    detach: bool,
+    targets: &[&Expr],
+    rows: &mut [Row],
+) -> Result<()> {
+    let (mut nodes, mut edges) = (BTreeSet::new(), BTreeSet::new());
+    for row in &*rows {
+        let scope = Scope::new(row, at.slots());
+        for t in targets {
+            let value = at.cx(store).eval(t, &scope, None)?;
+            deleted_in(value, &mut nodes, &mut edges)?;
+        }
+    }
+    for &n in &nodes {
+        for e in store.incident(n) {
+            if detach {
+                edges.insert(e);
+            } else if !edges.contains(&e) {
+                return Err(err(format!(
+                    "cannot delete node `{}`: it still has relationships; delete them in the same \
+                     clause or use DETACH DELETE",
+                    store.id(n)
+                )));
+            }
+        }
+    }
+    for e in edges {
+        if store.edge_alive(e) {
+            store.delete_edge(e);
+        }
+    }
+    for n in nodes {
+        if store.node_alive(n) {
+            store.delete_node(n);
+        }
+    }
+    for row in rows {
+        for v in row.iter_mut().flatten() {
+            forget(v, store);
+        }
+    }
+    Ok(())
+}
+
+fn foreach_rows(
+    store: &mut Store,
+    at: Within<'_>,
+    list: &Expr,
+    body: &Plan<'_>,
+    outer: usize,
+    rows: &mut [Row],
+) -> Result<()> {
+    let width = body.layouts[0].width();
+    for row in &*rows {
+        let items = match at
+            .cx(store)
+            .eval(list, &Scope::new(row, at.slots()), None)?
+        {
+            V::Null => Vec::new(),
+            V::List(items) => items,
+            other => {
+                return Err(err(format!(
+                    "FOREACH needs a list, got a {}",
+                    other.type_name()
+                )));
+            }
+        };
+        for item in items {
+            // The body sees the variables bound before FOREACH (the first slots of the row) and
+            // the list element.
+            let mut inner: Row = row[..outer].to_vec();
+            inner.push(Some(item));
+            inner.resize(width, None);
+            let mut body_rows = vec![inner];
+            for op in &body.ops {
+                let Op::Write(w) = op else {
+                    unreachable!("FOREACH contains only updates")
+                };
+                body_rows = apply(store, at.program, at.params, body, w, body_rows)?;
+            }
+        }
+    }
+    for row in rows {
+        for v in row.iter_mut().flatten() {
+            forget(v, store);
+        }
+    }
+    Ok(())
 }
 
 /// Runs every part of a planned statement on `store`, clause by clause: the reading clauses of
@@ -1093,10 +1143,13 @@ pub(crate) fn run(
         let mut rows = vec![super::exec::unit_row(part)];
         let mut start = 0;
         loop {
-            let (end, reached) = {
-                let cx = cx(store, program, params);
-                super::exec::run_reads(&cx, part, start, rows, &mut results, false)?
+            let cx = Cx {
+                view: &*store,
+                params,
+                program: Some(program),
             };
+            let (end, reached) =
+                super::exec::run_reads(&cx, part, start, rows, &mut results, false)?;
             let Some(Op::Write(op)) = part.ops.get(end) else {
                 break;
             };

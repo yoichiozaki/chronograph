@@ -259,6 +259,35 @@ class Semantics(unittest.TestCase):
         self.assertEqual(self.rows("RETURN 1 < $v, $v < $v, $v >= 1.5, $v = $v", nan), ((False,) * 4,))
         self.assertEqual(self.rows("RETURN $v < 'a', $v < null", nan), ((None, None),))
 
+    def test_nesting_is_limited(self) -> None:
+        """Text that nests deeply is refused; it used to end the process with a stack overflow."""
+        shapes = [
+            ("(", "1", ")"),
+            ("[", "1", "]"),
+            ("{k: ", "1", "}"),
+            ("NOT ", "true", ""),
+            ("abs(", "1", ")"),
+            ("CASE WHEN true THEN ", "1", " END"),
+            ("EXISTS { RETURN ", "1", " }"),
+        ]
+        for start, middle, end in shapes:
+            with self.subTest(start=start):
+                self.assertEqual(len(self.rows(f"RETURN {start * 128}{middle}{end * 128}")), 1)
+                for levels in (129, 5_000):
+                    with self.assertRaisesRegex(cg.QuerySyntaxError, "nested more than 128 levels deep") as caught:
+                        self.rows(f"RETURN {start * levels}{middle}{end * levels}")
+                    level = len("RETURN ") + len(start) * 129
+                    self.assertLessEqual(abs(caught.exception.position - level), len(start))
+        with self.assertRaisesRegex(cg.QuerySyntaxError, "nested more than 128 levels deep"):
+            self.rows("WITH {} AS m RETURN m" + ".k" * 5_000)
+        with self.assertRaisesRegex(cg.InvalidValueError, "nest at most 128 levels"):
+            self.rows("WITH 1 AS x " + "WITH [x] AS x " * 5_000 + "RETURN x")
+        # Operands and clauses are not nested, however many there are.
+        n = 100_000
+        self.assertEqual(self.rows("RETURN " + " + ".join(["1"] * n)), ((n,),))
+        self.assertEqual(self.rows("RETURN " + " AND ".join(["1 < 2 < 3"] * n)), ((True,),))
+        self.assertEqual(self.rows("WITH 0 AS x " + "WITH x + 1 AS x " * 5_000 + "RETURN x"), ((5_000,),))
+
     def test_averages_are_exact(self) -> None:
         for xs in ([2**62 + 1, -(2**62)], [1e308, 1e308], [2**53, 1, -(2**53)], [2**53, -(2**53), 1]):
             g = cg.Graph()

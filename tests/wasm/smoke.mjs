@@ -203,6 +203,30 @@ check("execute commits a statement on a branch", () => {
   assert.throws(() => cg.query(base.snapshot, "CREATE (n)"), (e) => e.name === "QuerySyntaxError" && /execute/.test(e.message));
 });
 
+check("statements nest up to the limit on the module's 1 MiB stack", () => {
+  const nest = (open, inner, close, n) => open.repeat(n) + inner + close.repeat(n);
+  const value = (text) => cg.query(base.snapshot, text).rows[0][0];
+  // Everything that one level of nesting can hold, and the constructs that take the most stack.
+  assert.equal(value(`RETURN ${nest("(", "1", ")", 128)}`), 1);
+  assert.equal(value(`RETURN ${nest("EXISTS { MATCH (n)-->(m) WHERE ", "true", " }", 128)}`), true);
+  assert.equal(value(`RETURN ${nest("EXISTS { MATCH (n) WITH n ORDER BY n WHERE ", "true", " }", 128)}`), true);
+  const all = "false OR false XOR true AND true = 1 IN [1, 2] + 1 * CASE WHEN ";
+  assert.equal(value(`RETURN ${nest(all, "true", " THEN 1 END", 128)}`), true);
+  const loops = Array.from({ length: 127 }, (_, i) => `FOREACH (x${i} IN [1] | `).join("");
+  assert.equal(cg.execute(base.snapshot, `${loops}CREATE (:T)${")".repeat(127)}`).counters.nodes_created, 1);
+  for (const [open, inner, close] of [["(", "1", ")"], ["[", "1", "]"], ["{k: ", "1", "}"], ["NOT ", "true", ""], [all, "true", " THEN 1 END"]]) {
+    for (const levels of [129, 100_000]) {
+      assert.throws(() => value(`RETURN ${nest(open, inner, close, levels)}`), (e) => e.name === "QuerySyntaxError" && /nested more than 128 levels deep/.test(e.message));
+    }
+  }
+  // Operands, clauses and steps do not nest.
+  assert.equal(value(`RETURN ${Array(100_000).fill("1").join(" + ")}`), 100_000);
+  assert.equal(value(`MATCH (a) ${"MATCH (a) ".repeat(20_000)}RETURN count(*)`), 6);
+  assert.equal(value(`MATCH (a)${"-->()".repeat(20_000)} RETURN count(*)`), 0);
+  // The stack is as it was: the module still works.
+  assert.equal(value("RETURN 1 + 2"), 3);
+});
+
 check("query counts and length bounds at 2^32 do not wrap", () => {
   // usize has 32 bits here; the native query tests expect the same rows.
   const ab = cg.create({

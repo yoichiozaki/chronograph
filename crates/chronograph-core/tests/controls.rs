@@ -877,6 +877,17 @@ fn query_variable_length_reaches_the_maximum() {
     assert_eq!(r.rows, [vec![chronograph_core::Value::Int(3)]]);
 }
 
+/// Text that nests deeper than 128 levels is refused before anything recurses into it.
+#[test]
+fn query_nesting_is_limited() {
+    let s = Graph::directed().commit("");
+    for levels in [128, 129] {
+        let text = format!("RETURN {}1{}", "(".repeat(levels), ")".repeat(levels));
+        let result = chronograph_core::query(&s, &text, &std::collections::BTreeMap::new());
+        assert_eq!(result.is_ok(), levels == 128, "{levels}: {result:?}");
+    }
+}
+
 fn run(g: &mut Graph, text: &str) -> chronograph_core::Result<chronograph_core::ExecuteResult> {
     chronograph_core::execute(g, text, &std::collections::BTreeMap::new())
 }

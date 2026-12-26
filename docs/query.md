@@ -270,6 +270,15 @@ misplaced aggregates are reported whether or not any row matches, so a query tha
 empty snapshot is valid; type errors and overflow are found when a row reaches the expression. Rust returns `Error::QuerySyntax { message, position }` (a byte offset) and
 `Error::InvalidArgument`.
 
+**Limits.** A statement nests at most 128 levels: parentheses, lists, maps, indexes, calls,
+`CASE`, list comprehensions, quantifiers, subqueries, `FOREACH`, `NOT` and signs open a level
+each, and `.key`, `[i]`, `:Label` and `IS NULL` after an expression put it one level deeper.
+Deeper text is a `QuerySyntaxError` ("nested more than 128 levels deep") at the level that is
+too many. The lists and maps that a statement builds nest at most 128 levels, too
+(`InvalidValueError`). What does not nest has no limit: the clauses of a statement, the
+relationships of a pattern, the elements of a list, and operators in a row
+(`a AND b AND ...`, `1 + 2 + ...`).
+
 `SKIP` and `LIMIT` are evaluated before matching. Without `ORDER BY`, `DISTINCT` or aggregates,
 only the rows of the page reach `RETURN` (or `WITH`) and the search stops once the page is
 complete: the skipped rows are found (their `WHERE` conditions are checked) but not kept or

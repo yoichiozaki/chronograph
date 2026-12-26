@@ -64,6 +64,7 @@ QUERY = "crates/chronograph-core/src/query/matcher.rs"
 QUERY_UPDATE = "crates/chronograph-core/src/query/update.rs"
 QUERY_STORE = "crates/chronograph-core/src/query/store.rs"
 QUERY_API = "crates/chronograph-core/src/query/mod.rs"
+QUERY_SYNTAX = "crates/chronograph-core/src/query/syntax.rs"
 INCREMENTAL = "crates/chronograph-core/src/incremental.rs"
 WASM_CONVERT = "crates/chronograph-wasm/src/convert.rs"
 WASM_API = "crates/chronograph-wasm/src/api.rs"
@@ -351,16 +352,19 @@ MUTATIONS = [
     Mutation(
         "a query binds the same edge twice in one MATCH",
         QUERY,
-        "                        if self.used.contains(&(tail, head))\n"
-        "                            || !self.edge_fits(rel, tail, head, row)?",
-        "                        if false\n                            || !self.edge_fits(rel, tail, head, row)?",
+        "                    if self.used.contains(&edge) || !self.edge_fits(rel, edge, row)? {\n"
+        "                        continue;\n                    }\n"
+        "                    let Some(bound) = bind(",
+        "                    if !self.edge_fits(rel, edge, row)? {\n"
+        "                        continue;\n                    }\n"
+        "                    let Some(bound) = bind(",
         "query_relationships_are_used_once",
     ),
     Mutation(
         "variable-length patterns stop at their minimum length",
         QUERY,
-        "            if max.is_none_or(|m| len < m) {",
-        "            if max.is_none_or(|m| len < m) && len < min {",
+        "                if t.max.is_none_or(|max| (t.path.len() as u64) < max) {",
+        "                if t.max.is_none_or(|max| (t.path.len() as u64) < max.min(t.min)) {",
         "query_variable_length_reaches_the_maximum",
     ),
     Mutation(
@@ -373,8 +377,8 @@ MUTATIONS = [
     Mutation(
         "DELETE removes a node that keeps relationships without DETACH",
         QUERY_UPDATE,
-        "                    } else if !edges.contains(&e) {",
-        "                    } else if false && !edges.contains(&e) {",
+        "            } else if !edges.contains(&e) {",
+        "            } else if false && !edges.contains(&e) {",
         "execute_delete_needs_detach_for_connected_nodes",
     ),
     Mutation(
@@ -399,6 +403,13 @@ MUTATIONS = [
         "            if !self.id_taken(&id) {",
         "            if true || !self.id_taken(&id) {",
         "execute_generated_ids_skip_taken_ones",
+    ),
+    Mutation(
+        "a statement may nest deeper than the stack is sure to hold",
+        QUERY_SYNTAX,
+        "        if depth <= MAX_DEPTH {",
+        "        if depth <= 2 * MAX_DEPTH {",
+        "query_nesting_is_limited",
     ),
     Mutation(
         "the PageRank index gives an added node no residual (teleport and dangling share)",

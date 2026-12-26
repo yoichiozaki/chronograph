@@ -278,6 +278,7 @@ mutant and requires its named test to fail:
 | MERGE matches only the nodes that existed before the clause | `execute_merge_sees_the_rows_before` |
 | a failing statement applies the changes made before the error | `execute_errors_leave_the_workspace_unchanged` |
 | generated node IDs do not skip the IDs in use | `execute_generated_ids_skip_taken_ones` |
+| a statement may nest deeper than the stack is sure to hold | `query_nesting_is_limited` |
 | the PageRank index gives an added node no residual (teleport and dangling share) | `pagerank_index_tracks_node_additions` |
 | a local index looks one hop less around every change | `local_index_recomputes_the_whole_radius` |
 | the WebAssembly protocol accepts integral floats as weights | `tests::weights_stay_exact_unsigned_integers` (wasm) |

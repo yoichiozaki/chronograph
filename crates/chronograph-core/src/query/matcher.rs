@@ -1,23 +1,18 @@
 //! The pattern matcher of `MATCH`, `OPTIONAL MATCH`, `MERGE` and `EXISTS`: a depth-first search
-//! over a [`GraphView`] that binds one clause's patterns in a row and hands every complete
-//! binding to a continuation.
+//! over a [`GraphView`] that binds one clause's patterns in a row, one match after the other.
+//!
+//! The search keeps its own stack, a [`Frame`] per step of the patterns, because a statement
+//! may have any number of steps and the thread's stack may be small.
 
 use std::collections::HashSet;
 
 use super::eval::{Cx, Scope};
 use super::exec::Row;
-use super::syntax::{Expr, NodePat, RelPat};
-use super::value::{Slots, V, equal, err, has_label, truth};
+use super::syntax::{BinOp, Expr, NodePat, RelPat};
+use super::value::{Slots, V, equal, err, has_label};
 use super::view::GraphView;
-use crate::attrs::Value;
+use crate::attrs::{Attrs, Value};
 use crate::error::Result;
-
-/// Whether the rows already produced are all that is wanted.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Flow {
-    Continue,
-    Stop,
-}
 
 /// One step of a pattern: the first node, or a relationship and the node after it, with the
 /// slots of their variables.
@@ -34,73 +29,304 @@ pub(crate) enum Step<'q> {
     },
 }
 
-/// The plan of one clause's patterns: steps in order and the `WHERE` conjuncts to check once
-/// the variables bound by step `i` are known (`before`: before the first step).
-pub(crate) struct ClausePlan<'q> {
-    pub(crate) steps: Vec<Step<'q>>,
-    pub(crate) before: Vec<&'q Expr>,
-    pub(crate) after: Vec<Vec<&'q Expr>>,
+/// One of the conditions that a `WHERE` joins with `AND`. A comparison chain gives one for every
+/// pair of neighbors (`a < b < c` is `a < b` and `b < c`), so that each is checked as soon as its
+/// variables are bound.
+pub(crate) enum Condition<'q> {
+    True(&'q Expr),
+    Related(&'q Expr, BinOp, &'q Expr),
 }
 
-/// A depth-first search frame: a node, its neighbors and edges, and the next one to try.
-type Frame = (u32, Vec<(u32, (u32, u32))>, usize);
+/// The plan of one clause's patterns: steps in order and the conditions to check once the
+/// variables bound by step `i` are known (`before`: before the first step).
+pub(crate) struct ClausePlan<'q> {
+    pub(crate) steps: Vec<Step<'q>>,
+    pub(crate) before: Vec<Condition<'q>>,
+    pub(crate) after: Vec<Vec<Condition<'q>>>,
+}
 
-/// Finds the bindings of one clause plan for a row. Every complete binding goes to `emit`, which
-/// may continue with later clauses (so only complete rows are ever kept) and may stop the
-/// search.
-pub(crate) struct Matcher<'c, 'a, 'q, G, F> {
+/// A neighbor and the edge that leads to it.
+type Neighbor = (u32, (u32, u32));
+
+/// The trails of a variable-length relationship from one node (no edge twice, none bound
+/// elsewhere in the clause), depth first. The bounds stay 64-bit: a trail uses each edge at most
+/// once, so a minimum above the number of edges matches nothing and a larger maximum changes
+/// nothing.
+struct Trails {
+    min: u64,
+    max: Option<u64>,
+    /// The trail given last. Its edges are in `Matcher::used` too, so that testing an edge
+    /// against both the trail and the rest of the clause is `O(1)`, and the steps after this
+    /// one see them without a copy.
+    path: Vec<(u32, u32)>,
+    /// The neighbors still to try from the nodes on the trail.
+    open: Vec<std::vec::IntoIter<Neighbor>>,
+    /// Where the trail given last ends, until the search goes on from it.
+    end: Option<u32>,
+    /// Whether the search has not begun: the first trail is the empty one.
+    new: bool,
+}
+
+impl Trails {
+    /// The trail given last, as the value of a relationship variable.
+    fn value(&self) -> V {
+        #[cfg(test)]
+        probes::count_materialized(self.path.len());
+        V::List(self.path.iter().map(|&(a, b)| V::Edge(a, b)).collect())
+    }
+}
+
+/// What a step still has to try.
+enum Candidates<'a, G: GraphView + 'a> {
+    /// The node that is bound already, or nothing.
+    Node(Option<u32>),
+    Nodes(G::Nodes<'a>),
+    Neighbors(std::vec::IntoIter<Neighbor>),
+    Trails(Trails),
+}
+
+/// A step of the search: its candidates, and what the current one binds.
+struct Frame<'a, G: GraphView + 'a> {
+    candidates: Candidates<'a, G>,
+    /// The slots that the current candidate bound.
+    slots: [Option<usize>; 2],
+    /// The edge that the current candidate uses (the edges of a trail are in [`Trails`]).
+    edge: Option<(u32, u32)>,
+}
+
+/// Finds the matches of one clause plan for a row, one per call of [`Matcher::next`].
+pub(crate) struct Matcher<'c, 'a, 'q, G: GraphView + 'a> {
+    search: Search<'c, 'a, 'q, G>,
+    /// The steps being tried.
+    frames: Vec<Frame<'a, G>>,
+    started: bool,
+}
+
+/// What every step of a search needs.
+struct Search<'c, 'a, 'q, G> {
     cx: &'c Cx<'a, G>,
     plan: &'c ClausePlan<'q>,
     slots: &'c Slots,
-    /// The edges bound so far, those of a variable-length trail being extended included
-    /// (relationship uniqueness): `O(1)` to test, add and remove.
+    /// The edges bound so far (relationship uniqueness): `O(1)` to test, add and remove.
     used: HashSet<(u32, u32)>,
-    emit: F,
 }
 
-impl<'c, 'a, 'q, G, F> Matcher<'c, 'a, 'q, G, F>
-where
-    G: GraphView,
-    F: FnMut(&mut Row) -> Result<Flow>,
-{
-    pub(crate) fn new(
-        cx: &'c Cx<'a, G>,
-        plan: &'c ClausePlan<'q>,
-        slots: &'c Slots,
-        emit: F,
-    ) -> Self {
+/// Binds `slot` to `value` in `row`, or checks it against an earlier binding: `None` if that
+/// differs, otherwise the slot if it was unbound.
+fn bind(row: &mut Row, slot: Option<usize>, value: V) -> Option<Option<usize>> {
+    let Some(s) = slot else {
+        return Some(None);
+    };
+    match &row[s] {
+        Some(existing) => (equal(existing, &value) == Some(true)).then_some(None),
+        None => {
+            row[s] = Some(value);
+            Some(slot)
+        }
+    }
+}
+
+impl<'c, 'a, 'q, G: GraphView> Matcher<'c, 'a, 'q, G> {
+    pub(crate) fn new(cx: &'c Cx<'a, G>, plan: &'c ClausePlan<'q>, slots: &'c Slots) -> Self {
         Matcher {
-            cx,
-            plan,
-            slots,
-            used: HashSet::new(),
-            emit,
+            search: Search {
+                cx,
+                plan,
+                slots,
+                used: HashSet::new(),
+            },
+            frames: Vec::new(),
+            started: false,
         }
     }
 
-    /// Matches the clause on `row` (whose slots of this clause's new variables are unbound);
-    /// `row` is restored afterwards.
-    pub(crate) fn run(&mut self, row: &mut Row) -> Result<Flow> {
-        if !self.holds(&self.plan.before, row)? {
-            return Ok(Flow::Continue);
-        }
-        self.step(0, 0, row)
-    }
-
-    fn holds(&self, conditions: &[&Expr], row: &Row) -> Result<bool> {
-        let scope = Scope::new(row, self.slots);
-        for c in conditions {
-            if truth(&self.cx.eval(c, &scope, None)?, "WHERE")? != Some(true) {
-                return Ok(false);
+    /// Binds the next match in `row`, the row of the call before (first a row whose slots of this
+    /// clause's new variables are unbound). Without another match it returns `false`, and `row`
+    /// is as it was at first.
+    pub(crate) fn next(&mut self, row: &mut Row) -> Result<bool> {
+        let search = &mut self.search;
+        if !self.started {
+            self.started = true;
+            if search.cx.holds(&search.plan.before, row, search.slots)? {
+                search.open(0, 0, row, &mut self.frames)?;
             }
         }
-        Ok(true)
+        while let Some(step) = self.frames.len().checked_sub(1) {
+            let frame = &mut self.frames[step];
+            search.undo(frame, row);
+            match search.advance(step, frame, row)? {
+                None => {
+                    self.frames.pop();
+                }
+                Some(_) if step + 1 == search.plan.steps.len() => return Ok(true),
+                Some(node) => search.open(step + 1, node, row, &mut self.frames)?,
+            }
+        }
+        Ok(false)
+    }
+}
+
+impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
+    /// Adds a frame for step `i`, after the step before it reached the node `from`.
+    #[inline(never)]
+    fn open(&self, i: usize, from: u32, row: &Row, frames: &mut Vec<Frame<'a, G>>) -> Result<()> {
+        let view = self.cx.view;
+        let candidates = match &self.plan.steps[i] {
+            Step::Start { pat, slot } => match slot.and_then(|s| row[s].as_ref()) {
+                Some(V::Node(n)) => Candidates::Node(Some(*n)),
+                // A variable that an OPTIONAL MATCH left null matches nothing.
+                Some(V::Null) => Candidates::Node(None),
+                Some(other) => {
+                    return Err(err(format!(
+                        "variable `{}` is a {}, not a node",
+                        pat.var.as_deref().unwrap_or(""),
+                        other.type_name()
+                    )));
+                }
+                None => Candidates::Nodes(view.nodes()),
+            },
+            Step::Expand { rel, .. } => match rel.hops {
+                None => Candidates::Neighbors(view.neighbors(from, rel.dir).into_iter()),
+                Some((min, _)) if min > view.edge_count() as u64 => Candidates::Node(None),
+                Some((min, max)) => Candidates::Trails(Trails {
+                    min,
+                    max,
+                    path: Vec::new(),
+                    open: Vec::new(),
+                    end: Some(from),
+                    new: true,
+                }),
+            },
+        };
+        frames.push(Frame {
+            candidates,
+            slots: [None; 2],
+            edge: None,
+        });
+        Ok(())
+    }
+
+    /// Unbinds what the current candidate of `frame` bound.
+    fn undo(&mut self, frame: &mut Frame<'a, G>, row: &mut Row) {
+        for slot in &mut frame.slots {
+            if let Some(s) = slot.take() {
+                row[s] = None;
+            }
+        }
+        if let Some(edge) = frame.edge.take() {
+            self.used.remove(&edge);
+        }
+    }
+
+    /// Binds the next candidate of step `i` that fits its pattern and conditions; the node it
+    /// reaches, or `None` when there is none left.
+    fn advance(
+        &mut self,
+        i: usize,
+        frame: &mut Frame<'a, G>,
+        row: &mut Row,
+    ) -> Result<Option<u32>> {
+        let (rel, rel_slot, pat, slot) = match &self.plan.steps[i] {
+            Step::Start { pat, slot } => (None, None, *pat, *slot),
+            Step::Expand {
+                rel,
+                node,
+                rel_slot,
+                node_slot,
+            } => (Some(*rel), *rel_slot, *node, *node_slot),
+        };
+        loop {
+            // The next node to try, and the edge to it (those of a trail are used already).
+            let (next, edge) = match (&mut frame.candidates, rel) {
+                (Candidates::Node(n), _) => (n.take(), None),
+                (Candidates::Nodes(nodes), _) => (nodes.next(), None),
+                (Candidates::Neighbors(neighbors), Some(rel)) => {
+                    let Some((next, edge)) = neighbors.next() else {
+                        return Ok(None);
+                    };
+                    if self.used.contains(&edge) || !self.edge_fits(rel, edge, row)? {
+                        continue;
+                    }
+                    let Some(bound) = bind(row, rel_slot, V::Edge(edge.0, edge.1)) else {
+                        continue;
+                    };
+                    frame.slots[0] = bound;
+                    (Some(next), Some(edge))
+                }
+                (Candidates::Trails(trails), Some(rel)) => {
+                    let end = self.next_trail(trails, rel, row)?;
+                    // Only a relationship variable needs the trail as a value.
+                    if end.is_some() && rel_slot.is_some() {
+                        let Some(bound) = bind(row, rel_slot, trails.value()) else {
+                            continue;
+                        };
+                        frame.slots[0] = bound;
+                    }
+                    (end, None)
+                }
+                (_, None) => unreachable!("only relationships have neighbors to try"),
+            };
+            let Some(node) = next else {
+                return Ok(None);
+            };
+            #[cfg(test)]
+            probes::count_tried();
+            if self.node_fits(pat, node, row)?
+                && let Some(bound) = bind(row, slot, V::Node(node))
+            {
+                frame.slots[1] = bound;
+                if self.cx.holds(&self.plan.after[i], row, self.slots)? {
+                    self.used.extend(edge);
+                    frame.edge = edge;
+                    return Ok(Some(node));
+                }
+            }
+            self.undo(frame, row);
+        }
+    }
+
+    /// Goes on to the next trail and returns the node where it ends.
+    fn next_trail(&mut self, t: &mut Trails, rel: &RelPat, row: &Row) -> Result<Option<u32>> {
+        if std::mem::take(&mut t.new) && t.min == 0 {
+            return Ok(t.end);
+        }
+        loop {
+            if let Some(end) = t.end.take() {
+                // Go on from the end of the trail, or give up its last edge if it is as long as
+                // it may be.
+                if t.max.is_none_or(|max| (t.path.len() as u64) < max) {
+                    t.open
+                        .push(self.cx.view.neighbors(end, rel.dir).into_iter());
+                } else if let Some(edge) = t.path.pop() {
+                    self.used.remove(&edge);
+                }
+            }
+            let Some(neighbors) = t.open.last_mut() else {
+                return Ok(None);
+            };
+            let Some((next, edge)) = neighbors.next() else {
+                t.open.pop();
+                if let Some(edge) = t.path.pop() {
+                    self.used.remove(&edge);
+                }
+                continue;
+            };
+            if self.used.contains(&edge) || !self.edge_fits(rel, edge, row)? {
+                continue;
+            }
+            t.path.push(edge);
+            self.used.insert(edge);
+            t.end = Some(next);
+            if t.path.len() as u64 >= t.min {
+                return Ok(Some(next));
+            }
+        }
     }
 
     fn props_fit(
         &self,
         props: &[(String, Expr)],
-        attrs: Option<&crate::attrs::Attrs>,
+        attrs: Option<&Attrs>,
         row: &Row,
     ) -> Result<bool> {
         let scope = Scope::new(row, self.slots);
@@ -117,6 +343,9 @@ where
     }
 
     fn node_fits(&self, pat: &NodePat, v: u32, row: &Row) -> Result<bool> {
+        if pat.labels.is_empty() && pat.props.is_empty() {
+            return Ok(true);
+        }
         let attrs = self.cx.view.node_attrs(v);
         if !pat.labels.iter().all(|l| has_label(attrs, l)) {
             return Ok(false);
@@ -124,7 +353,10 @@ where
         self.props_fit(&pat.props, attrs, row)
     }
 
-    fn edge_fits(&self, pat: &RelPat, tail: u32, head: u32, row: &Row) -> Result<bool> {
+    fn edge_fits(&self, pat: &RelPat, (tail, head): (u32, u32), row: &Row) -> Result<bool> {
+        if pat.types.is_empty() && pat.props.is_empty() {
+            return Ok(true);
+        }
         let attrs = self.cx.view.edge_attrs(tail, head);
         if !pat.types.is_empty() {
             let ok = matches!(attrs.and_then(|m| m.get("type")), Some(Value::Str(t)) if pat.types.iter().any(|x| **x == **t));
@@ -133,205 +365,6 @@ where
             }
         }
         self.props_fit(&pat.props, attrs, row)
-    }
-
-    /// Binds `slot` to `value` in `row`, or checks it against an earlier binding.
-    fn bind(row: &mut Row, slot: Option<usize>, value: V) -> Option<Option<V>> {
-        let Some(s) = slot else {
-            return Some(None);
-        };
-        match &row[s] {
-            Some(existing) => {
-                (equal(existing, &value) == Some(true)).then_some(Some(existing.clone()))
-            }
-            None => {
-                row[s] = Some(value);
-                Some(None)
-            }
-        }
-    }
-
-    /// Continues the clause on `row` at step `i` (`cur` is the node the previous step reached);
-    /// past the last step, the binding is complete.
-    fn step(&mut self, i: usize, cur: u32, row: &mut Row) -> Result<Flow> {
-        let plan = self.plan;
-        if i == plan.steps.len() {
-            return (self.emit)(row);
-        }
-        match &plan.steps[i] {
-            Step::Start { pat, slot } => {
-                let slot = *slot;
-                match slot.and_then(|s| row[s].clone()) {
-                    Some(V::Node(n)) => self.try_node(i, pat, slot, n, row),
-                    // A variable that an OPTIONAL MATCH left null matches nothing.
-                    Some(V::Null) => Ok(Flow::Continue),
-                    Some(other) => Err(err(format!(
-                        "variable `{}` is a {}, not a node",
-                        pat.var.as_deref().unwrap_or(""),
-                        other.type_name()
-                    ))),
-                    None => {
-                        let view = self.cx.view;
-                        for v in view.nodes() {
-                            if self.try_node(i, pat, slot, v, row)? == Flow::Stop {
-                                return Ok(Flow::Stop);
-                            }
-                        }
-                        Ok(Flow::Continue)
-                    }
-                }
-            }
-            Step::Expand {
-                rel,
-                node,
-                rel_slot,
-                node_slot,
-            } => match rel.hops {
-                None => {
-                    for (next, (tail, head)) in self.cx.view.neighbors(cur, rel.dir) {
-                        if self.used.contains(&(tail, head))
-                            || !self.edge_fits(rel, tail, head, row)?
-                        {
-                            continue;
-                        }
-                        let Some(previous) = Self::bind(row, *rel_slot, V::Edge(tail, head)) else {
-                            continue;
-                        };
-                        self.used.insert((tail, head));
-                        let outcome = self.try_node(i, node, *node_slot, next, row);
-                        self.used.remove(&(tail, head));
-                        if let (Some(s), None) = (*rel_slot, previous) {
-                            row[s] = None;
-                        }
-                        if outcome? == Flow::Stop {
-                            return Ok(Flow::Stop);
-                        }
-                    }
-                    Ok(Flow::Continue)
-                }
-                Some((min, max)) => {
-                    self.expand_variable(i, rel, node, *rel_slot, *node_slot, cur, min, max, row)
-                }
-            },
-        }
-    }
-
-    /// Checks node `v` against the pattern, binds it, checks the conditions of step `i` and
-    /// continues with the next step.
-    fn try_node(
-        &mut self,
-        i: usize,
-        pat: &NodePat,
-        slot: Option<usize>,
-        v: u32,
-        row: &mut Row,
-    ) -> Result<Flow> {
-        #[cfg(test)]
-        probes::count_tried();
-        if !self.node_fits(pat, v, row)? {
-            return Ok(Flow::Continue);
-        }
-        let Some(previous) = Self::bind(row, slot, V::Node(v)) else {
-            return Ok(Flow::Continue);
-        };
-        let plan = self.plan;
-        let outcome = if self.holds(&plan.after[i], row)? {
-            self.step(i + 1, v, row)
-        } else {
-            Ok(Flow::Continue)
-        };
-        if let (Some(s), None) = (slot, previous) {
-            row[s] = None;
-        }
-        outcome
-    }
-
-    /// Trails of `min..=max` edges from `start` (no edge twice, none bound elsewhere in the
-    /// clause), depth first with an explicit stack. The bounds stay 64-bit: a trail uses each
-    /// edge at most once, so a minimum above the number of edges matches nothing and a larger
-    /// maximum changes nothing.
-    #[allow(clippy::too_many_arguments)]
-    fn expand_variable(
-        &mut self,
-        i: usize,
-        rel: &RelPat,
-        pat: &NodePat,
-        rel_slot: Option<usize>,
-        node_slot: Option<usize>,
-        start: u32,
-        min: u64,
-        max: Option<u64>,
-        row: &mut Row,
-    ) -> Result<Flow> {
-        if min > self.cx.view.edge_count() as u64 {
-            return Ok(Flow::Continue);
-        }
-        // (node, its neighbors, next neighbor to try)
-        let mut stack: Vec<Frame> = Vec::new();
-        // The trail being extended. Its edges are in `self.used` too while they are on it, so
-        // that testing an edge against both the trail and the rest of the clause is `O(1)`, and
-        // the steps after this one see them without a copy.
-        let mut path: Vec<(u32, u32)> = Vec::new();
-        let visit = |me: &mut Self, path: &[(u32, u32)], end: u32, row: &mut Row| -> Result<Flow> {
-            // Only a relationship variable needs the trail as a value.
-            let previous = match rel_slot {
-                Some(_) => {
-                    #[cfg(test)]
-                    probes::count_materialized(path.len());
-                    let edges = V::List(path.iter().map(|&(a, b)| V::Edge(a, b)).collect());
-                    let Some(previous) = Self::bind(row, rel_slot, edges) else {
-                        return Ok(Flow::Continue);
-                    };
-                    previous
-                }
-                None => None,
-            };
-            let outcome = me.try_node(i, pat, node_slot, end, row);
-            if let (Some(s), None) = (rel_slot, previous) {
-                row[s] = None;
-            }
-            outcome
-        };
-        if min == 0 && visit(self, &path, start, row)? == Flow::Stop {
-            return Ok(Flow::Stop);
-        }
-        if max == Some(0) {
-            return Ok(Flow::Continue);
-        }
-        stack.push((start, self.cx.view.neighbors(start, rel.dir), 0));
-        while let Some(top) = stack.last_mut() {
-            let (_, ref neighbors, ref mut k) = *top;
-            if *k == neighbors.len() {
-                stack.pop();
-                if let Some(edge) = path.pop() {
-                    self.used.remove(&edge);
-                }
-                continue;
-            }
-            let (next, edge) = neighbors[*k];
-            *k += 1;
-            if self.used.contains(&edge) || !self.edge_fits(rel, edge.0, edge.1, row)? {
-                continue;
-            }
-            path.push(edge);
-            self.used.insert(edge);
-            let len = path.len() as u64;
-            if len >= min && visit(self, &path, next, row)? == Flow::Stop {
-                // Every row wanted is found: leave the clause's edges as they were.
-                for edge in &path {
-                    self.used.remove(edge);
-                }
-                return Ok(Flow::Stop);
-            }
-            if max.is_none_or(|m| len < m) {
-                let around = self.cx.view.neighbors(next, rel.dir);
-                stack.push((next, around, 0));
-            } else {
-                path.pop();
-                self.used.remove(&edge);
-            }
-        }
-        Ok(Flow::Continue)
     }
 }
 

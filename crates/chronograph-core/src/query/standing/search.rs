@@ -29,9 +29,9 @@ use std::sync::Arc;
 
 use super::super::eval::{Cx, Scope};
 use super::super::exec::{MatchOp, Row};
-use super::super::matcher::Step;
+use super::super::matcher::{Condition, Step};
 use super::super::syntax::{Dir, Expr, NodePat, RelPat};
-use super::super::value::{Slots, V, equal, err, has_label, truth};
+use super::super::value::{Slots, V, equal, err, has_label};
 use super::super::view::GraphView;
 use super::shape::StepInfo;
 use super::view::HandleView;
@@ -677,14 +677,8 @@ impl<'s, 'a, 'q> Search<'s, 'a, 'q> {
         key.into()
     }
 
-    fn holds(&self, conditions: &[&Expr], row: &Row) -> Res<bool> {
-        let scope = Scope::new(row, self.slots);
-        for c in conditions {
-            if truth(&self.cx.eval(c, &scope, None)?, "WHERE")? != Some(true) {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+    fn holds(&self, conditions: &[Condition<'_>], row: &Row) -> Res<bool> {
+        Ok(self.cx.holds(conditions, row, self.slots)?)
     }
 
     fn props_fit(&self, props: &[(String, Expr)], attrs: Option<&Attrs>, row: &Row) -> Res<bool> {

@@ -52,8 +52,9 @@ def query(snapshot: Snapshot, text: str, params: Mapping[str, AttrInput | None] 
     :class:`~chronograph.QuerySyntaxError`: run them with :func:`~chronograph.execute`. Labels
     are the ``label`` / ``labels`` node attributes, relationship types the ``type`` edge
     attribute, ``id(n)`` the node ID and ``weight(e)`` the edge weight.
-    :class:`~chronograph.QuerySyntaxError` (with ``.position``) for malformed text,
-    :class:`~chronograph.InvalidValueError` for errors while running.
+    :class:`~chronograph.QuerySyntaxError` (with ``.position``) for malformed text and for text
+    nested more than 128 levels deep, :class:`~chronograph.InvalidValueError` for errors while
+    running.
 
     Example::
 

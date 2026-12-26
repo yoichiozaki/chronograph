@@ -273,6 +273,12 @@ Versioned knowledge graphs, live queries and exact optimization
 ### Fixed
 
 - **Query language** ([decision 83](docs/decisions.md)):
+  - Text nested more than 128 levels deep is a `QuerySyntaxError` at the level that is too many;
+    a few thousand parentheses, lists or `NOT`s used to end the process with a stack overflow, in
+    `query`, `execute` and `standing_query`. So did long chains of operators, clauses and
+    relationships, which now have no limit, and lists nested by thousands of clauses, which are
+    an `InvalidValueError` beyond 128 levels. Nested comparisons and maps in parentheses no
+    longer take twice as long with every level.
   - A bare pattern outside `WHERE` is a `QuerySyntaxError` at the pattern, found before anything
     else in the statement is checked, and `CREATE` of a relationship whose variable is bound says
     so even if the type is missing too.

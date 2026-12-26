@@ -879,6 +879,41 @@ fn queries_standing_queries_do_not_maintain_are_recomputed_with_a_reason() {
     }
 }
 
+/// The standing matcher recurses once per step of the patterns, so longer ones are evaluated like
+/// a query, which does not.
+#[test]
+fn patterns_of_more_than_128_steps_are_recomputed() {
+    let steps = 300;
+    let ids: Vec<String> = (0..=steps).map(|i| format!("v{i:03}")).collect();
+    let mut g = Graph::directed();
+    g.add_nodes(&ids).unwrap();
+    for w in ids.windows(2) {
+        g.add_edge(&w[0], &w[1], 1).unwrap();
+    }
+    let base = g.commit("");
+    // A path of n steps after the first node.
+    let path = |n: usize| format!("MATCH (a){} RETURN count(*) AS n", "-->()".repeat(n));
+    for (n, maintained) in [(127, true), (128, false), (300, false)] {
+        let sq = standing(&base, &path(n), UpdatePolicy::Dynamic);
+        assert_eq!(sq.is_maintained(), maintained, "{n}");
+        assert_eq!(rows(&sq), [[Value::Int((steps - n) as i64 + 1)]]);
+        let mut w = base.branch();
+        w.remove_edge(&ids[0], &ids[1]).unwrap();
+        let next = sq.at(&w.commit("")).unwrap();
+        assert_eq!(rows(&next), [[Value::Int((steps - n) as i64)]]);
+        assert_fresh(&next);
+        let why = next.stats().reason.clone().unwrap_or_default();
+        assert_eq!(
+            why.contains("more than 128 nodes and relationships"),
+            !maintained,
+            "{why}"
+        );
+    }
+    // Many patterns and clauses count together.
+    let text = format!("MATCH (a){} RETURN a", " MATCH (a), (a)".repeat(64));
+    assert!(!standing(&base, &text, UpdatePolicy::Dynamic).is_maintained());
+}
+
 #[test]
 fn an_update_beyond_its_budget_rebuilds() {
     let n = 5000;

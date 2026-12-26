@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
 
-use super::syntax::BinOp;
+use super::syntax::{BinOp, MAX_DEPTH};
 use crate::attrs::{Attrs, Value};
 use crate::error::{Error, Result};
 
@@ -91,6 +91,29 @@ impl V {
             V::Int(i) => Some(*i as f64),
             V::Float(x) => Some(*x),
             _ => None,
+        }
+    }
+
+    /// The levels of lists and maps in the value.
+    pub(crate) fn depth(&self) -> usize {
+        let deepest = match self {
+            V::List(items) => items.iter().map(V::depth).max(),
+            V::Map(map) => map.values().map(V::depth).max(),
+            _ => return 0,
+        };
+        1 + deepest.unwrap_or(0)
+    }
+
+    /// The value as an element of a list or a map that a statement builds: an error if it would
+    /// nest more than [`MAX_DEPTH`] levels deep. A statement could otherwise wrap a value once
+    /// per clause (`WITH [x] AS x ...`) until the code that walks values runs out of stack.
+    pub(crate) fn inner(self) -> Result<V> {
+        if self.depth() < MAX_DEPTH {
+            Ok(self)
+        } else {
+            Err(err(format!(
+                "lists and maps may nest at most {MAX_DEPTH} levels deep"
+            )))
         }
     }
 
@@ -297,7 +320,7 @@ pub(crate) fn equal(a: &V, b: &V) -> Option<bool> {
 
 /// The outcome of comparing two values with `<`, `<=`, `>` or `>=` (null aside).
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Order {
+enum Order {
     /// The values are ordered this way.
     Is(Ordering),
     /// Numbers that are not ordered, because one is NaN: every inequality is false.
@@ -309,7 +332,7 @@ pub(crate) enum Order {
 /// element: the first pair that is not equal decides, a pair that cannot be compared makes the
 /// result null, and after an equal prefix the shorter list is smaller (unlike the total order of
 /// `ORDER BY`, where null sorts last and NaN after every number).
-pub(crate) fn compare(a: &V, b: &V) -> Option<Order> {
+fn compare(a: &V, b: &V) -> Option<Order> {
     match (a, b) {
         (V::Int(_) | V::Float(_), V::Int(_) | V::Float(_)) => {
             if matches!(a, V::Float(x) if x.is_nan()) || matches!(b, V::Float(x) if x.is_nan()) {
@@ -330,6 +353,23 @@ pub(crate) fn compare(a: &V, b: &V) -> Option<Order> {
             Some(Order::Is(x.len().cmp(&y.len())))
         }
         _ => None,
+    }
+}
+
+/// `a op b` for a comparison `op`, null (`None`) if it is undecided.
+pub(crate) fn related(op: BinOp, a: &V, b: &V) -> Option<bool> {
+    match op {
+        BinOp::Eq => equal(a, b),
+        BinOp::Ne => equal(a, b).map(|e| !e),
+        _ => compare(a, b).map(|o| match o {
+            Order::Unordered => false,
+            Order::Is(o) => match op {
+                BinOp::Lt => o == Ordering::Less,
+                BinOp::Le => o != Ordering::Greater,
+                BinOp::Gt => o == Ordering::Greater,
+                _ => o != Ordering::Less,
+            },
+        }),
     }
 }
 
@@ -393,7 +433,88 @@ pub(crate) fn attrs_map(attrs: Option<&Attrs>) -> V {
     )
 }
 
-pub(crate) fn arithmetic(op: BinOp, a: V, b: V) -> Result<V> {
+/// Whether `x op ...` has the value `x` whatever comes after: `false AND ...`, `true OR ...`. An
+/// error if a logical operator cannot take `x`.
+pub(crate) fn decides(op: BinOp, x: &V) -> Result<bool> {
+    Ok(match op {
+        BinOp::And => truth(x, "AND")? == Some(false),
+        BinOp::Or => truth(x, "OR")? == Some(true),
+        BinOp::Xor => {
+            truth(x, "XOR")?;
+            false
+        }
+        _ => false,
+    })
+}
+
+/// `x op y`.
+#[inline(never)]
+pub(crate) fn combined(op: BinOp, x: V, y: V) -> Result<V> {
+    match op {
+        // Three-valued logic: null is undecided.
+        BinOp::And => {
+            let (x, y) = (truth(&x, "AND")?, truth(&y, "AND")?);
+            Ok(bool_or_null(match (x, y) {
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                (Some(true), Some(true)) => Some(true),
+                _ => None,
+            }))
+        }
+        BinOp::Or => {
+            let (x, y) = (truth(&x, "OR")?, truth(&y, "OR")?);
+            Ok(bool_or_null(match (x, y) {
+                (Some(true), _) | (_, Some(true)) => Some(true),
+                (Some(false), Some(false)) => Some(false),
+                _ => None,
+            }))
+        }
+        BinOp::Xor => {
+            let (x, y) = (truth(&x, "XOR")?, truth(&y, "XOR")?);
+            Ok(bool_or_null(x.zip(y).map(|(p, q)| p != q)))
+        }
+        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+            Ok(bool_or_null(related(op, &x, &y)))
+        }
+        BinOp::In => match y {
+            V::Null => Ok(V::Null),
+            V::List(items) => {
+                let mut unknown = false;
+                for item in &items {
+                    match equal(&x, item) {
+                        Some(true) => return Ok(V::Bool(true)),
+                        None => unknown = true,
+                        Some(false) => {}
+                    }
+                }
+                Ok(if unknown { V::Null } else { V::Bool(false) })
+            }
+            other => Err(err(format!("IN needs a list, got a {}", other.type_name()))),
+        },
+        BinOp::StartsWith | BinOp::EndsWith | BinOp::Contains => match (x, y) {
+            (V::Str(x), V::Str(y)) => Ok(V::Bool(match op {
+                BinOp::StartsWith => x.starts_with(&*y),
+                BinOp::EndsWith => x.ends_with(&*y),
+                _ => x.contains(&*y),
+            })),
+            _ => Ok(V::Null),
+        },
+        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => arithmetic(op, x, y),
+    }
+}
+
+/// `-x`.
+pub(crate) fn negated(x: &V) -> Result<V> {
+    match x {
+        V::Null => Ok(V::Null),
+        V::Int(i) => Ok(V::Int(
+            i.checked_neg().ok_or_else(|| err("integer overflow"))?,
+        )),
+        V::Float(f) => Ok(V::Float(-f)),
+        other => Err(err(format!("cannot negate a {}", other.type_name()))),
+    }
+}
+
+fn arithmetic(op: BinOp, a: V, b: V) -> Result<V> {
     let overflow = || err("integer overflow");
     Ok(match (op, a, b) {
         (_, V::Null, _) | (_, _, V::Null) => V::Null,
@@ -402,11 +523,11 @@ pub(crate) fn arithmetic(op: BinOp, a: V, b: V) -> Result<V> {
             V::List(x)
         }
         (BinOp::Add, V::List(mut x), y) => {
-            x.push(y);
+            x.push(y.inner()?);
             V::List(x)
         }
         (BinOp::Add, x, V::List(mut y)) => {
-            y.insert(0, x);
+            y.insert(0, x.inner()?);
             V::List(y)
         }
         (BinOp::Add, V::Str(x), V::Str(y)) => V::Str(format!("{x}{y}").into()),

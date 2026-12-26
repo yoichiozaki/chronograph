@@ -1,7 +1,19 @@
 //! Lexer and recursive-descent parser of the query language (see the [module docs](super)).
+//!
+//! **Depth.** The parser recurses once per level of nesting, and so does everything that walks
+//! the tree it builds (planning, evaluation, comparing and dropping expressions). Nesting is
+//! therefore limited to [`MAX_DEPTH`] levels, counted in one place ([`Parser::enter`], and
+//! [`Parser::wrap`] for operators that follow their operand). Nothing else in a text makes the
+//! tree deeper: operators of one precedence form one node however many there are, and items,
+//! clauses, patterns and their steps are lists.
 
 use crate::attrs::Value;
 use crate::error::{Error, Result};
+
+/// The most levels that a statement may nest, and that lists and maps it builds may nest: a
+/// parenthesis, a list, a map, an index, the arguments of a call, `CASE`, a comprehension, a
+/// subquery, a `FOREACH`, `NOT`, a sign, `.key` and `IS NULL` each count one.
+pub(crate) const MAX_DEPTH: usize = 128;
 
 /// A parsed statement: one or more single queries combined with `UNION` or `UNION ALL`.
 #[derive(Debug)]
@@ -43,8 +55,8 @@ pub(crate) enum ClauseKind {
         expr: Expr,
         var: String,
     },
-    With(Projection),
-    Return(Projection),
+    With(Box<Projection>),
+    Return(Box<Projection>),
     Create(Vec<Pattern>),
     Merge {
         pattern: Pattern,
@@ -199,7 +211,11 @@ pub(crate) enum Expr {
     Map(Vec<(String, Expr)>),
     Neg(Box<Expr>),
     Not(Box<Expr>),
-    Binary(BinOp, Box<Expr>, Box<Expr>),
+    /// Operators of one precedence, applied from left to right: `a + b - c`, `a OR b OR c`.
+    Chain(Box<Expr>, Vec<(BinOp, Expr)>),
+    /// Comparisons of neighbors, joined like with `AND`: `a < b <= c` is `a < b AND b <= c`,
+    /// with `b` evaluated once.
+    Compare(Box<Expr>, Vec<(BinOp, Expr)>),
     IsNull(Box<Expr>, bool),
     /// `x:Label:...`: whether a node has every label.
     HasLabels(Box<Expr>, Vec<String>),
@@ -452,25 +468,54 @@ pub(crate) fn parse(text: &str, read_only: bool) -> Result<Statement> {
     let toks = Lexer::tokens(text)?;
     Parser {
         src: text,
+        closing: closing_brackets(&toks),
         toks,
         i: 0,
         read_only,
         in_where: false,
+        depth: 0,
+        deepest: 0,
         subqueries: Vec::new(),
         predicates: Vec::new(),
     }
     .statement()
 }
 
+/// For each opening bracket among `toks`, the token that closes it (elsewhere, and for a bracket
+/// that stays open, the last token). A closing bracket of another kind closes it too: the parser
+/// reports that when it gets there.
+fn closing_brackets(toks: &[(Tok, usize, usize)]) -> Vec<usize> {
+    let mut closing = vec![toks.len() - 1; toks.len()];
+    let mut open = Vec::new();
+    for (i, (tok, ..)) in toks.iter().enumerate() {
+        match tok {
+            Tok::Sym("(" | "[" | "{") => open.push(i),
+            Tok::Sym(")" | "]" | "}") => {
+                if let Some(start) = open.pop() {
+                    closing[start] = i;
+                }
+            }
+            _ => {}
+        }
+    }
+    closing
+}
+
 struct Parser<'a> {
     src: &'a str,
     /// Tokens with their start and end offsets.
     toks: Vec<(Tok, usize, usize)>,
+    /// See [`closing_brackets`].
+    closing: Vec<usize>,
     i: usize,
     read_only: bool,
     /// Whether the expression being parsed belongs to a `WHERE` condition, the only place where
     /// a bare pattern is a predicate.
     in_where: bool,
+    /// The levels of nesting around the current token.
+    depth: usize,
+    /// The deepest level within the operand being parsed, or parsed last.
+    deepest: usize,
     subqueries: Vec<SingleQuery>,
     predicates: Vec<bool>,
 }
@@ -507,7 +552,10 @@ const RESERVED: [&str; 28] = [
     "case",
 ];
 
-/// Keywords of the clauses that change the graph.
+/// Keywords that start the clauses that only read.
+const READ_CLAUSES: [&str; 5] = ["match", "optional", "unwind", "with", "return"];
+
+/// Keywords that start the clauses that change the graph.
 const WRITE_CLAUSES: [&str; 7] = [
     "create", "merge", "set", "remove", "delete", "detach", "foreach",
 ];
@@ -597,15 +645,53 @@ impl Parser<'_> {
         }
     }
 
+    /// Refuses a level of nesting more than [`MAX_DEPTH`] below `depth`.
+    fn check_depth(&self, depth: usize) -> Result<()> {
+        if depth <= MAX_DEPTH {
+            return Ok(());
+        }
+        Err(syntax_error(
+            format!("nested more than {MAX_DEPTH} levels deep"),
+            self.pos(),
+        ))
+    }
+
+    /// Enters a level of nesting; whoever enters one lowers `depth` again behind it (an error
+    /// ends the parse, so then it does not matter). Every recursion of the parser passes here,
+    /// so this bounds its stack and the depth of the tree.
+    fn enter(&mut self) -> Result<()> {
+        self.check_depth(self.depth)?;
+        self.depth += 1;
+        self.deepest = self.deepest.max(self.depth);
+        Ok(())
+    }
+
+    /// Counts an operator that applies to the operand parsed last, all of which comes to lie one
+    /// level deeper: `x.a.b` nests like `b(a(x))`.
+    fn wrap(&mut self) -> Result<()> {
+        self.check_depth(self.deepest)?;
+        self.deepest += 1;
+        Ok(())
+    }
+
+    fn is_name(tok: &Tok) -> bool {
+        match tok {
+            Tok::Quoted(_) => true,
+            Tok::Ident(s) => !RESERVED.iter().any(|r| s.eq_ignore_ascii_case(r)),
+            _ => false,
+        }
+    }
+
     /// A variable or column name: an identifier that is not a reserved word, or a quoted name.
     fn name(&mut self, what: &str) -> Result<String> {
-        let name = match self.tok() {
-            Tok::Quoted(s) => s.clone(),
-            Tok::Ident(s) if !RESERVED.iter().any(|r| s.eq_ignore_ascii_case(r)) => s.clone(),
-            _ => return self.error(what),
-        };
-        self.i += 1;
-        Ok(name)
+        match self.tok() {
+            tok @ (Tok::Quoted(s) | Tok::Ident(s)) if Self::is_name(tok) => {
+                let name = s.clone();
+                self.i += 1;
+                Ok(name)
+            }
+            _ => self.error(what),
+        }
     }
 
     /// A property key, label or type: any identifier (reserved words included) or a quoted name.
@@ -663,200 +749,107 @@ impl Parser<'_> {
     /// Clauses up to `UNION`, the end of the statement or (in a subquery) the closing brace.
     fn single_query(&mut self, context: Context) -> Result<SingleQuery> {
         let mut clauses = Vec::new();
-        while let Some(clause) = self.clause(context)? {
-            let ends = matches!(clause.kind, ClauseKind::Return(_));
-            clauses.push(clause);
-            if ends {
+        while self.clause(context, &mut clauses)? {
+            if matches!(clauses.last(), Some(c) if matches!(c.kind, ClauseKind::Return(_))) {
                 break;
             }
         }
-        let last = clauses.last().map(|c| &c.kind);
-        let complete = match last {
+        self.check_complete(context, &clauses)?;
+        Ok(SingleQuery { clauses })
+    }
+
+    /// Refuses clauses after which a query (or a subquery) cannot end.
+    fn check_complete(&self, context: Context, clauses: &[Clause]) -> Result<()> {
+        let complete = match clauses.last().map(|c| &c.kind) {
             None => false,
             Some(ClauseKind::Return(_)) => true,
             Some(kind) if kind.writes() => true,
             Some(_) => context == Context::Subquery,
         };
-        if !complete {
-            return self.error(if clauses.is_empty() {
-                if self.read_only {
-                    "MATCH, OPTIONAL MATCH, UNWIND, WITH or RETURN"
-                } else {
-                    "a clause (MATCH, UNWIND, WITH, RETURN, CREATE, MERGE, SET, REMOVE, DELETE or \
-                     FOREACH)"
-                }
-            } else if self.read_only {
-                "a clause or RETURN (a query ends with RETURN)"
-            } else {
-                "a clause, RETURN or an update clause (a statement ends with RETURN or a clause \
-                 that changes the graph)"
-            });
+        if complete {
+            return Ok(());
         }
-        Ok(SingleQuery { clauses })
-    }
-
-    /// The next clause, or `None` if the current token does not start one.
-    fn clause(&mut self, context: Context) -> Result<Option<Clause>> {
-        let at = self.pos();
-        let Tok::Ident(word) = self.tok() else {
-            return Ok(None);
-        };
-        let word = word.to_ascii_lowercase();
-        if WRITE_CLAUSES.contains(&word.as_str()) {
-            if context == Context::Subquery {
-                return Err(syntax_error(
-                    format!(
-                        "{} cannot appear in an EXISTS subquery, which only reads the graph",
-                        word.to_ascii_uppercase()
-                    ),
-                    at,
-                ));
-            }
+        self.error(if clauses.is_empty() {
             if self.read_only {
-                return Err(syntax_error(
-                    format!(
-                        "{} changes the graph, but query is read-only: run the statement with \
-                         execute on a workspace (cg.execute in Python)",
-                        if word == "detach" {
-                            "DETACH DELETE".to_owned()
-                        } else {
-                            word.to_ascii_uppercase()
-                        }
-                    ),
-                    at,
-                ));
+                "MATCH, OPTIONAL MATCH, UNWIND, WITH or RETURN"
+            } else {
+                "a clause (MATCH, UNWIND, WITH, RETURN, CREATE, MERGE, SET, REMOVE, DELETE or \
+                 FOREACH)"
             }
-        }
-        let kind = match word.as_str() {
-            "match" => {
-                self.i += 1;
-                self.match_clause(false)?
-            }
-            "optional" => {
-                self.i += 1;
-                self.expect_keyword("match")?;
-                self.match_clause(true)?
-            }
-            "unwind" => {
-                self.i += 1;
-                let expr = self.expr()?;
-                self.expect_keyword("as")?;
-                let var = self.name("a variable")?;
-                ClauseKind::Unwind { expr, var }
-            }
-            "with" => {
-                self.i += 1;
-                ClauseKind::With(self.projection(true)?)
-            }
-            "return" => {
-                self.i += 1;
-                ClauseKind::Return(self.projection(false)?)
-            }
-            "create" => {
-                self.i += 1;
-                ClauseKind::Create(self.patterns()?)
-            }
-            "merge" => {
-                self.i += 1;
-                let pattern = self.pattern()?;
-                let (mut on_create, mut on_match) = (Vec::new(), Vec::new());
-                while self.eat_keyword("on") {
-                    let create = if self.eat_keyword("create") {
-                        true
-                    } else if self.eat_keyword("match") {
-                        false
-                    } else {
-                        return self.error("CREATE or MATCH after ON");
-                    };
-                    self.expect_keyword("set")?;
-                    let items = self.set_items()?;
-                    if create {
-                        on_create.extend(items);
-                    } else {
-                        on_match.extend(items);
-                    }
-                }
-                ClauseKind::Merge {
-                    pattern,
-                    on_create,
-                    on_match,
-                }
-            }
-            "set" => {
-                self.i += 1;
-                ClauseKind::Set(self.set_items()?)
-            }
-            "remove" => {
-                self.i += 1;
-                let mut items = vec![self.remove_item()?];
-                while self.eat(",") {
-                    items.push(self.remove_item()?);
-                }
-                ClauseKind::Remove(items)
-            }
-            "delete" | "detach" => {
-                self.i += 1;
-                let detach = word == "detach";
-                if detach {
-                    self.expect_keyword("delete")?;
-                }
-                let mut targets = vec![self.expr()?];
-                while self.eat(",") {
-                    targets.push(self.expr()?);
-                }
-                ClauseKind::Delete { detach, targets }
-            }
-            "foreach" => {
-                self.i += 1;
-                self.expect("(")?;
-                let var = self.name("a variable")?;
-                self.expect_keyword("in")?;
-                let list = self.expr()?;
-                self.expect("|")?;
-                let mut body = Vec::new();
-                while !self.sym(")") {
-                    let start = self.pos();
-                    match self.clause(context)? {
-                        Some(c) if c.kind.writes() => body.push(c),
-                        Some(_) => {
-                            return Err(syntax_error(
-                                "FOREACH may contain only clauses that change the graph (CREATE, \
-                                 MERGE, SET, REMOVE, DELETE, FOREACH)",
-                                start,
-                            ));
-                        }
-                        None => return self.error("a clause that changes the graph or ')'"),
-                    }
-                }
-                if body.is_empty() {
-                    return self.error("a clause that changes the graph");
-                }
-                self.expect(")")?;
-                ClauseKind::Foreach { var, list, body }
-            }
-            _ => return Ok(None),
+        } else if self.read_only {
+            "a clause or RETURN (a query ends with RETURN)"
+        } else {
+            "a clause, RETURN or an update clause (a statement ends with RETURN or a clause that \
+             changes the graph)"
+        })
+    }
+
+    /// The keyword at the current token that starts a clause, in lowercase.
+    fn clause_word(&self) -> Option<&'static str> {
+        let Tok::Ident(word) = self.tok() else {
+            return None;
         };
-        Ok(Some(Clause { at, kind }))
+        let mut words = READ_CLAUSES.iter().chain(&WRITE_CLAUSES);
+        words.find(|w| word.eq_ignore_ascii_case(w)).copied()
     }
 
-    /// Parses a part of the statement with bare patterns allowed as predicates or not.
-    fn patterns_as_predicates<T>(
-        &mut self,
-        allowed: bool,
-        parse: impl FnOnce(&mut Self) -> Result<T>,
-    ) -> Result<T> {
-        let outer = std::mem::replace(&mut self.in_where, allowed);
-        let parsed = parse(self);
-        self.in_where = outer;
-        parsed
+    /// Refuses the clause `word`, which changes the graph, where it cannot stand.
+    fn check_write(&self, word: &str, context: Context) -> Result<()> {
+        let message = if context == Context::Subquery {
+            format!(
+                "{} cannot appear in an EXISTS subquery, which only reads the graph",
+                word.to_ascii_uppercase()
+            )
+        } else if self.read_only {
+            format!(
+                "{} changes the graph, but query is read-only: run the statement with execute on \
+                 a workspace (cg.execute in Python)",
+                if word == "detach" {
+                    "DETACH DELETE".to_owned()
+                } else {
+                    word.to_ascii_uppercase()
+                }
+            )
+        } else {
+            return Ok(());
+        };
+        Err(syntax_error(message, self.pos()))
     }
 
-    /// `WHERE` and its condition, if they come next.
-    fn where_condition(&mut self) -> Result<Option<Expr>> {
-        if !self.eat_keyword("where") {
-            return Ok(None);
+    /// Adds the next clause to `clauses`; `false` if the current token does not start one.
+    ///
+    /// Clauses and expressions contain each other, so every kind of clause has a function of its
+    /// own: a level of nesting takes the stack of one of them, not of all.
+    fn clause(&mut self, context: Context, clauses: &mut Vec<Clause>) -> Result<bool> {
+        let at = self.pos();
+        let Some(word) = self.clause_word() else {
+            return Ok(false);
+        };
+        if WRITE_CLAUSES.contains(&word) {
+            self.check_write(word, context)?;
         }
-        self.patterns_as_predicates(true, Self::expr).map(Some)
+        self.i += 1;
+        let kind = match word {
+            "match" => self.match_clause(false),
+            "optional" => self.optional_match(),
+            "unwind" => self.unwind(),
+            "with" => self.with(),
+            "return" => self.return_items(),
+            "create" => self.create(),
+            "merge" => self.merge(),
+            "set" => self.set(),
+            "remove" => self.remove(),
+            "delete" => self.delete(false),
+            "detach" => self.detach_delete(),
+            _ => self.foreach(context),
+        }?;
+        clauses.push(Clause { at, kind });
+        Ok(true)
+    }
+
+    fn optional_match(&mut self) -> Result<ClauseKind> {
+        self.expect_keyword("match")?;
+        self.match_clause(true)
     }
 
     fn match_clause(&mut self, optional: bool) -> Result<ClauseKind> {
@@ -869,6 +862,111 @@ impl Parser<'_> {
         })
     }
 
+    /// `WHERE` and its condition, if they come next.
+    fn where_condition(&mut self) -> Result<Option<Expr>> {
+        if !self.eat_keyword("where") {
+            return Ok(None);
+        }
+        let outer = std::mem::replace(&mut self.in_where, true);
+        let condition = self.expr()?;
+        self.in_where = outer;
+        Ok(Some(condition))
+    }
+
+    fn unwind(&mut self) -> Result<ClauseKind> {
+        let expr = self.expr()?;
+        self.expect_keyword("as")?;
+        let var = self.name("a variable")?;
+        Ok(ClauseKind::Unwind { expr, var })
+    }
+
+    fn with(&mut self) -> Result<ClauseKind> {
+        self.projection(true).map(ClauseKind::With)
+    }
+
+    fn return_items(&mut self) -> Result<ClauseKind> {
+        self.projection(false).map(ClauseKind::Return)
+    }
+
+    fn create(&mut self) -> Result<ClauseKind> {
+        self.patterns().map(ClauseKind::Create)
+    }
+
+    fn merge(&mut self) -> Result<ClauseKind> {
+        let pattern = self.pattern()?;
+        let (mut on_create, mut on_match) = (Vec::new(), Vec::new());
+        while self.eat_keyword("on") {
+            let items = if self.eat_keyword("create") {
+                &mut on_create
+            } else if self.eat_keyword("match") {
+                &mut on_match
+            } else {
+                return self.error("CREATE or MATCH after ON");
+            };
+            self.expect_keyword("set")?;
+            items.extend(self.set_items()?);
+        }
+        Ok(ClauseKind::Merge {
+            pattern,
+            on_create,
+            on_match,
+        })
+    }
+
+    fn set(&mut self) -> Result<ClauseKind> {
+        self.set_items().map(ClauseKind::Set)
+    }
+
+    fn remove(&mut self) -> Result<ClauseKind> {
+        let mut items = vec![self.remove_item()?];
+        while self.eat(",") {
+            items.push(self.remove_item()?);
+        }
+        Ok(ClauseKind::Remove(items))
+    }
+
+    fn detach_delete(&mut self) -> Result<ClauseKind> {
+        self.expect_keyword("delete")?;
+        self.delete(true)
+    }
+
+    fn delete(&mut self, detach: bool) -> Result<ClauseKind> {
+        let mut targets = vec![self.expr()?];
+        while self.eat(",") {
+            targets.push(self.expr()?);
+        }
+        Ok(ClauseKind::Delete { detach, targets })
+    }
+
+    /// `(name IN list | clause ...)`, one level of nesting.
+    fn foreach(&mut self, context: Context) -> Result<ClauseKind> {
+        self.enter()?;
+        self.expect("(")?;
+        let var = self.name("a variable")?;
+        self.expect_keyword("in")?;
+        let list = self.expr()?;
+        self.expect("|")?;
+        let mut body = Vec::new();
+        while !self.sym(")") {
+            if !self.clause(context, &mut body)? {
+                return self.error("a clause that changes the graph or ')'");
+            }
+            if let Some(c) = body.last().filter(|c| !c.kind.writes()) {
+                return Err(syntax_error(
+                    "FOREACH may contain only clauses that change the graph (CREATE, MERGE, SET, \
+                     REMOVE, DELETE, FOREACH)",
+                    c.at,
+                ));
+            }
+        }
+        if body.is_empty() {
+            return self.error("a clause that changes the graph");
+        }
+        self.expect(")")?;
+        self.depth -= 1;
+        Ok(ClauseKind::Foreach { var, list, body })
+    }
+
     fn patterns(&mut self) -> Result<Vec<Pattern>> {
         let mut patterns = vec![self.pattern()?];
         while self.eat(",") {
@@ -878,74 +976,82 @@ impl Parser<'_> {
     }
 
     /// The body of `WITH` (`with`) or `RETURN`.
-    fn projection(&mut self, with: bool) -> Result<Projection> {
-        let distinct = self.eat_keyword("distinct");
-        let mut items = Vec::new();
-        let star = self.eat("*");
-        if !star || self.eat(",") {
-            loop {
-                let start = self.pos();
-                let expr = self.expr()?;
-                // The item's own text: no comment or terminator that follows it.
-                let end = self.end_of_last();
-                let column = if self.eat_keyword("as") {
-                    self.name("a column name")?
-                } else if with {
-                    match &expr {
-                        Expr::Var(name) => name.clone(),
-                        _ => {
-                            return Err(syntax_error(
-                                "an expression in WITH needs a name: add AS and a variable",
-                                start,
-                            ));
-                        }
-                    }
-                } else {
-                    self.src[start..end].to_owned()
-                };
-                items.push((expr, column));
-                if !self.eat(",") {
-                    break;
-                }
-            }
+    fn projection(&mut self, with: bool) -> Result<Box<Projection>> {
+        let mut p = Box::new(Projection {
+            distinct: self.eat_keyword("distinct"),
+            star: self.eat("*"),
+            items: Vec::new(),
+            order: Vec::new(),
+            skip: None,
+            limit: None,
+            filter: None,
+        });
+        if !p.star || self.eat(",") {
+            self.items(with, &mut p.items)?;
         }
-        let mut order = Vec::new();
         if self.eat_keyword("order") {
             self.expect_keyword("by")?;
-            loop {
-                let expr = self.expr()?;
-                let desc = if self.eat_keyword("desc") || self.eat_keyword("descending") {
-                    true
-                } else {
-                    let _ = self.eat_keyword("asc") || self.eat_keyword("ascending");
-                    false
-                };
-                order.push((expr, desc));
-                if !self.eat(",") {
-                    break;
-                }
+            self.sort_keys(&mut p.order)?;
+        }
+        p.skip = self.count("skip")?;
+        p.limit = self.count("limit")?;
+        if with {
+            p.filter = self.where_condition()?;
+        }
+        Ok(p)
+    }
+
+    /// `SKIP` or `LIMIT` and its expression, if it comes next.
+    fn count(&mut self, keyword: &str) -> Result<Option<Expr>> {
+        if !self.eat_keyword(keyword) {
+            return Ok(None);
+        }
+        self.expr().map(Some)
+    }
+
+    fn items(&mut self, with: bool, out: &mut Vec<(Expr, String)>) -> Result<()> {
+        loop {
+            out.push(self.item(with)?);
+            if !self.eat(",") {
+                return Ok(());
             }
         }
-        let skip = if self.eat_keyword("skip") {
-            Some(self.expr()?)
+    }
+
+    /// An item of `WITH` or `RETURN` with its column name.
+    fn item(&mut self, with: bool) -> Result<(Expr, String)> {
+        let start = self.pos();
+        let expr = self.expr()?;
+        // The item's own text: no comment or terminator that follows it.
+        let end = self.end_of_last();
+        let column = if self.eat_keyword("as") {
+            self.name("a column name")?
+        } else if !with {
+            self.src[start..end].to_owned()
+        } else if let Expr::Var(name) = &expr {
+            name.clone()
         } else {
-            None
+            return Err(syntax_error(
+                "an expression in WITH needs a name: add AS and a variable",
+                start,
+            ));
         };
-        let limit = if self.eat_keyword("limit") {
-            Some(self.expr()?)
-        } else {
-            None
-        };
-        let filter = if with { self.where_condition()? } else { None };
-        Ok(Projection {
-            distinct,
-            star,
-            items,
-            order,
-            skip,
-            limit,
-            filter,
-        })
+        Ok((expr, column))
+    }
+
+    /// The items of `ORDER BY`, each with `true` for descending.
+    fn sort_keys(&mut self, out: &mut Vec<(Expr, bool)>) -> Result<()> {
+        loop {
+            let expr = self.expr()?;
+            let desc = self.eat_keyword("desc") || self.eat_keyword("descending");
+            if !desc {
+                let _ = self.eat_keyword("asc") || self.eat_keyword("ascending");
+            }
+            out.push((expr, desc));
+            if !self.eat(",") {
+                return Ok(());
+            }
+        }
     }
 
     fn set_items(&mut self) -> Result<Vec<SetItem>> {
@@ -1018,9 +1124,12 @@ impl Parser<'_> {
     /// `expr.key`: an atom followed by at least one property lookup; the last key is returned
     /// separately from the expression of the element it belongs to.
     fn property_target(&mut self) -> Result<(Expr, String)> {
+        self.deepest = self.depth;
         let mut target = self.atom()?;
         let mut key = None;
-        while self.eat(".") {
+        while self.sym(".") {
+            self.wrap()?;
+            self.i += 1;
             let next = self.key("a property key")?;
             if let Some(previous) = key.replace(next) {
                 target = Expr::Prop(Box::new(target), previous);
@@ -1046,6 +1155,14 @@ impl Parser<'_> {
             steps.push((rel, self.node()?));
         }
         Ok(Pattern { start, steps })
+    }
+
+    /// The property map of a pattern. Its values are not conditions, even if the pattern is.
+    fn pattern_props(&mut self) -> Result<Vec<(String, Expr)>> {
+        let outer = std::mem::replace(&mut self.in_where, false);
+        let props = self.props()?;
+        self.in_where = outer;
+        Ok(props)
     }
 
     fn props(&mut self) -> Result<Vec<(String, Expr)>> {
@@ -1076,7 +1193,7 @@ impl Parser<'_> {
             labels.push(self.key("a label")?);
         }
         let has_props = self.sym("{");
-        let props = self.patterns_as_predicates(false, Self::props)?;
+        let props = self.pattern_props()?;
         self.expect(")")?;
         Ok(NodePat {
             var,
@@ -1124,7 +1241,7 @@ impl Parser<'_> {
                 }
                 hops = Some((min, max));
             }
-            props = self.patterns_as_predicates(false, Self::props)?;
+            props = self.pattern_props()?;
             self.expect("]")?;
         }
         self.expect("-")?;
@@ -1149,32 +1266,101 @@ impl Parser<'_> {
         })
     }
 
-    /// A pattern of at least one relationship at the current token, or `None` (consuming
-    /// nothing) if the tokens do not form one: how `(a)-->(b)` in an expression is told apart
-    /// from a parenthesized expression.
-    fn try_relationship_pattern(&mut self) -> Option<Pattern> {
-        let (start, registered) = (self.i, self.subqueries.len());
-        let parsed = (|| -> Result<Option<Pattern>> {
-            let node = self.node()?;
-            if !(self.sym("-") || self.sym("<")) {
-                return Ok(None);
-            }
-            let mut steps = Vec::new();
-            while self.sym("-") || self.sym("<") {
-                let rel = self.rel()?;
-                steps.push((rel, self.node()?));
-            }
-            Ok(Some(Pattern { start: node, steps }))
-        })();
-        match parsed {
-            Ok(Some(pattern)) => Some(pattern),
-            _ => {
-                self.i = start;
-                self.subqueries.truncate(registered);
-                self.predicates.truncate(registered);
-                None
-            }
+    fn sym_at(&self, i: usize, s: &str) -> bool {
+        matches!(self.toks.get(i), Some((Tok::Sym(t), ..)) if *t == s)
+    }
+
+    fn key_at(&self, i: usize) -> bool {
+        matches!(self.toks.get(i), Some((Tok::Ident(_) | Tok::Quoted(_), ..)))
+    }
+
+    fn name_at(&self, i: usize) -> bool {
+        self.toks.get(i).is_some_and(|(tok, ..)| Self::is_name(tok))
+    }
+
+    /// The token after the property map at token `i`, or `i` if there is none. What the map
+    /// holds is not looked at, so that lookahead never walks nested expressions.
+    fn after_props(&self, i: usize) -> usize {
+        if self.sym_at(i, "{") {
+            self.closing[i] + 1
+        } else {
+            i
         }
+    }
+
+    /// The token after the node pattern at token `i` (`(name:Label {...})`), if there is one.
+    fn after_node(&self, mut i: usize) -> Option<usize> {
+        if !self.sym_at(i, "(") {
+            return None;
+        }
+        i += 1;
+        i += usize::from(self.name_at(i));
+        while self.sym_at(i, ":") && self.key_at(i + 1) {
+            i += 2;
+        }
+        i = self.after_props(i);
+        self.sym_at(i, ")").then_some(i + 1)
+    }
+
+    /// The token after the relationship pattern at token `i` (`-->`, `<-[name:TYPE*1..2 {...}]-`),
+    /// if there is one.
+    fn after_rel(&self, mut i: usize) -> Option<usize> {
+        i += usize::from(self.sym_at(i, "<"));
+        if !self.sym_at(i, "-") {
+            return None;
+        }
+        i += 1;
+        if self.sym_at(i, "[") {
+            i += 1;
+            i += usize::from(self.name_at(i));
+            let mut separator = ":";
+            while self.sym_at(i, separator) {
+                i += 1;
+                i += usize::from(separator == "|" && self.sym_at(i, ":"));
+                if !self.key_at(i) {
+                    return None;
+                }
+                i += 1;
+                separator = "|";
+            }
+            let number = |i: usize| matches!(self.toks.get(i), Some((Tok::Int(_), ..)));
+            if self.sym_at(i, "*") {
+                i += 1;
+                i += usize::from(number(i));
+                if self.sym_at(i, "..") {
+                    i += 1;
+                    i += usize::from(number(i));
+                }
+            }
+            i = self.after_props(i);
+            if !self.sym_at(i, "]") {
+                return None;
+            }
+            i += 1;
+        }
+        if !self.sym_at(i, "-") {
+            return None;
+        }
+        i += 1;
+        Some(i + usize::from(self.sym_at(i, ">")))
+    }
+
+    /// The pattern of at least one relationship at the current token, or `None` (consuming
+    /// nothing) if the tokens do not form one: how `(a)-->(b)` in an expression is told apart
+    /// from a parenthesized expression. It is decided by looking ahead: parsing a pattern first
+    /// and an expression after it failed would take twice as long at every level of nesting.
+    fn relationship_pattern(&mut self) -> Result<Option<Pattern>> {
+        let step = |p: &Self, i: usize| p.after_rel(i).and_then(|i| p.after_node(i)).is_some();
+        if !self.after_node(self.i).is_some_and(|i| step(self, i)) {
+            return Ok(None);
+        }
+        let start = self.node()?;
+        let mut steps = Vec::new();
+        while step(self, self.i) {
+            let rel = self.rel()?;
+            steps.push((rel, self.node()?));
+        }
+        Ok(Some(Pattern { start, steps }))
     }
 
     /// Registers a subquery (`pattern`: see [`Statement::predicates`]) and returns the
@@ -1185,202 +1371,250 @@ impl Parser<'_> {
         Expr::Exists(self.subqueries.len() - 1)
     }
 
+    /// The predicate that tests `pattern`.
+    fn pattern_predicate(&mut self, pattern: Pattern) -> Expr {
+        let query = SingleQuery {
+            clauses: vec![Clause {
+                at: self.pos(),
+                kind: ClauseKind::Match {
+                    optional: false,
+                    patterns: vec![pattern],
+                    filter: None,
+                },
+            }],
+        };
+        self.subquery(query, true)
+    }
+
     /// The body of `EXISTS { ... }` after the opening brace, up to and including the closing
     /// one: clauses, or patterns with an optional `WHERE`.
     fn exists_body(&mut self) -> Result<Expr> {
-        let starts_clause = matches!(self.tok(), Tok::Ident(w) if {
-            let w = w.to_ascii_lowercase();
-            ["match", "optional", "unwind", "with", "return"].contains(&w.as_str())
-                || WRITE_CLAUSES.contains(&w.as_str())
-        });
-        let query = self.patterns_as_predicates(false, |p| {
-            if starts_clause {
-                return p.single_query(Context::Subquery);
-            }
-            let at = p.pos();
-            let kind = p.match_clause(false)?;
-            Ok(SingleQuery {
+        let outer = std::mem::replace(&mut self.in_where, false);
+        let query = if self.clause_word().is_some() {
+            self.single_query(Context::Subquery)?
+        } else {
+            let at = self.pos();
+            let kind = self.match_clause(false)?;
+            SingleQuery {
                 clauses: vec![Clause { at, kind }],
-            })
-        })?;
+            }
+        };
         self.expect("}")?;
+        self.in_where = outer;
         Ok(self.subquery(query, false))
     }
 
-    pub(crate) fn expr(&mut self) -> Result<Expr> {
-        self.logical(0)
+    /// An expression, one level of nesting deeper than what surrounds it.
+    fn expr(&mut self) -> Result<Expr> {
+        let around = self.deepest;
+        self.enter()?;
+        let e = self.operators()?;
+        self.depth -= 1;
+        self.deepest = self.deepest.max(around);
+        Ok(e)
     }
 
-    /// `OR`, then `XOR`, then `AND`, each left-associative.
-    fn logical(&mut self, level: usize) -> Result<Expr> {
-        const LEVELS: [(&str, BinOp); 3] =
-            [("or", BinOp::Or), ("xor", BinOp::Xor), ("and", BinOp::And)];
-        if level == LEVELS.len() {
-            return self.not_expr();
-        }
-        let mut left = self.logical(level + 1)?;
-        while self.eat_keyword(LEVELS[level].0) {
-            let right = self.logical(level + 1)?;
-            left = Expr::Binary(LEVELS[level].1, Box::new(left), Box::new(right));
-        }
-        Ok(left)
-    }
-
-    fn not_expr(&mut self) -> Result<Expr> {
-        if self.eat_keyword("not") {
-            return Ok(Expr::Not(Box::new(self.not_expr()?)));
-        }
-        self.comparison()
-    }
-
-    /// Comparisons: `=`, `<>`, `<`, `<=`, `>`, `>=` between predicate expressions; a chain like
-    /// `a < b < c` means `a < b AND b < c`.
-    fn comparison(&mut self) -> Result<Expr> {
-        let mut left = self.predicate()?;
-        let mut chain: Vec<Expr> = Vec::new();
+    /// Operands joined by operators, an operator-precedence parser: the chains of weaker
+    /// operators wait in `open` while their next operand is read, so that neither the levels of
+    /// precedence nor the length of a chain need the stack.
+    fn operators(&mut self) -> Result<Expr> {
+        let mut open: Vec<Open> = Vec::new();
         loop {
-            let op = match self.tok() {
-                Tok::Sym("=") => BinOp::Eq,
-                Tok::Sym("<>") | Tok::Sym("!=") => BinOp::Ne,
-                Tok::Sym("<") => BinOp::Lt,
-                Tok::Sym("<=") => BinOp::Le,
-                Tok::Sym(">") => BinOp::Gt,
-                Tok::Sym(">=") => BinOp::Ge,
-                _ => break,
-            };
-            self.i += 1;
-            let right = self.predicate()?;
-            chain.push(Expr::Binary(op, Box::new(left), Box::new(right.clone())));
-            left = right;
-        }
-        Ok(chain
-            .into_iter()
-            .reduce(|a, b| Expr::Binary(BinOp::And, Box::new(a), Box::new(b)))
-            .unwrap_or(left))
-    }
-
-    /// The string, list and null predicates (`IN`, `STARTS WITH`, `ENDS WITH`, `CONTAINS`,
-    /// `IS [NOT] NULL`), applied left to right and binding tighter than comparisons, as in
-    /// openCypher: `x IN list IS NULL` is `(x IN list) IS NULL`, and `a = x IN list` is
-    /// `a = (x IN list)`.
-    fn predicate(&mut self) -> Result<Expr> {
-        let mut left = self.additive()?;
-        loop {
-            if self.eat_keyword("is") {
-                let negated = self.eat_keyword("not");
-                self.expect_keyword("null")?;
-                left = Expr::IsNull(Box::new(left), negated);
-                continue;
+            // `NOT` stands only where a logical operator (or nothing) comes before it.
+            while open.last().is_none_or(|o| o.level() <= Level::Not) && self.eat_keyword("not") {
+                self.enter()?;
+                open.push(Open::Not);
             }
-            let op = match self.tok() {
-                Tok::Ident(s) if s.eq_ignore_ascii_case("in") => BinOp::In,
-                Tok::Ident(s) if s.eq_ignore_ascii_case("contains") => BinOp::Contains,
-                Tok::Ident(s) if s.eq_ignore_ascii_case("starts") => BinOp::StartsWith,
-                Tok::Ident(s) if s.eq_ignore_ascii_case("ends") => BinOp::EndsWith,
-                _ => return Ok(left),
-            };
-            self.i += 1;
-            if matches!(op, BinOp::StartsWith | BinOp::EndsWith) {
-                self.expect_keyword("with")?;
+            self.deepest = self.depth;
+            let mut operand = self.unary()?;
+            // Arithmetic binds tighter than `IS NULL`, so none can follow it.
+            let mut tightest = Level::Multiplicative;
+            while self.keyword("is") {
+                operand = self.null_test(&mut open, operand)?;
+                tightest = Level::Predicate;
             }
-            let right = self.additive()?;
-            left = Expr::Binary(op, Box::new(left), Box::new(right));
-        }
-    }
-
-    fn additive(&mut self) -> Result<Expr> {
-        let mut left = self.multiplicative()?;
-        loop {
-            let op = if self.eat("+") {
-                BinOp::Add
-            } else if self.eat("-") {
-                BinOp::Sub
-            } else {
-                return Ok(left);
+            let Some((level, op)) = self.operator(tightest)? else {
+                return Ok(self.close(&mut open, None, operand));
             };
-            left = Expr::Binary(op, Box::new(left), Box::new(self.multiplicative()?));
+            self.join(&mut open, level, op, operand);
         }
     }
 
-    fn multiplicative(&mut self) -> Result<Expr> {
-        let mut left = self.unary()?;
-        loop {
-            let op = if self.eat("*") {
-                BinOp::Mul
-            } else if self.eat("/") {
-                BinOp::Div
-            } else if self.eat("%") {
-                BinOp::Mod
-            } else {
-                return Ok(left);
+    /// `IS NULL` or `IS NOT NULL` after an operand.
+    fn null_test(&mut self, open: &mut Vec<Open>, operand: Expr) -> Result<Expr> {
+        let operand = self.close(open, Some(Level::Comparison), operand);
+        self.wrap()?;
+        self.i += 1;
+        let negated = self.eat_keyword("not");
+        self.expect_keyword("null")?;
+        Ok(Expr::IsNull(Box::new(operand), negated))
+    }
+
+    /// Puts `operand` and the operator `op` of level `level` after it on the open chain of that
+    /// level, or on a new one.
+    fn join(&mut self, open: &mut Vec<Open>, level: Level, op: BinOp, operand: Expr) {
+        let operand = self.close(open, Some(level), operand);
+        match open.last_mut() {
+            Some(Open::Chain(chain)) if chain.level == level => {
+                chain.rest.push((chain.op, operand));
+                chain.op = op;
+                chain.deepest = chain.deepest.max(self.deepest);
+            }
+            _ => open.push(Open::Chain(Chain {
+                level,
+                first: operand,
+                rest: Vec::new(),
+                op,
+                deepest: self.deepest,
+            })),
+        }
+    }
+
+    /// Ends the open chains that bind tighter than `level` (all of them for `None`), the last
+    /// operand of the last one being `operand`, and returns what they make.
+    fn close(&mut self, open: &mut Vec<Open>, level: Option<Level>, mut operand: Expr) -> Expr {
+        while open.last().is_some_and(|o| Some(o.level()) > level) {
+            operand = match open.pop() {
+                Some(Open::Chain(mut chain)) => {
+                    self.deepest = self.deepest.max(chain.deepest);
+                    chain.rest.push((chain.op, operand));
+                    let first = Box::new(chain.first);
+                    if chain.level == Level::Comparison {
+                        Expr::Compare(first, chain.rest)
+                    } else {
+                        Expr::Chain(first, chain.rest)
+                    }
+                }
+                _ => {
+                    self.depth -= 1;
+                    Expr::Not(Box::new(operand))
+                }
             };
-            left = Expr::Binary(op, Box::new(left), Box::new(self.unary()?));
         }
+        operand
     }
 
+    /// The next binary operator and how tightly it binds, if one comes next that binds no tighter
+    /// than `tightest`. The string and list predicates bind tighter than comparisons, as in
+    /// openCypher: `a = x IN list` is `a = (x IN list)`; so does `IS NULL`: `x IN list IS NULL`
+    /// is `(x IN list) IS NULL`.
+    fn operator(&mut self, tightest: Level) -> Result<Option<(Level, BinOp)>> {
+        let found = match self.tok() {
+            Tok::Sym(s) => match *s {
+                "=" => (Level::Comparison, BinOp::Eq),
+                "<>" | "!=" => (Level::Comparison, BinOp::Ne),
+                "<" => (Level::Comparison, BinOp::Lt),
+                "<=" => (Level::Comparison, BinOp::Le),
+                ">" => (Level::Comparison, BinOp::Gt),
+                ">=" => (Level::Comparison, BinOp::Ge),
+                "+" => (Level::Additive, BinOp::Add),
+                "-" => (Level::Additive, BinOp::Sub),
+                "*" => (Level::Multiplicative, BinOp::Mul),
+                "/" => (Level::Multiplicative, BinOp::Div),
+                "%" => (Level::Multiplicative, BinOp::Mod),
+                _ => return Ok(None),
+            },
+            Tok::Ident(s) => {
+                let is = |word: &str| s.eq_ignore_ascii_case(word);
+                match () {
+                    () if is("or") => (Level::Or, BinOp::Or),
+                    () if is("xor") => (Level::Xor, BinOp::Xor),
+                    () if is("and") => (Level::And, BinOp::And),
+                    () if is("in") => (Level::Predicate, BinOp::In),
+                    () if is("contains") => (Level::Predicate, BinOp::Contains),
+                    () if is("starts") => (Level::Predicate, BinOp::StartsWith),
+                    () if is("ends") => (Level::Predicate, BinOp::EndsWith),
+                    () => return Ok(None),
+                }
+            }
+            _ => return Ok(None),
+        };
+        if found.0 > tightest {
+            return Ok(None);
+        }
+        self.i += 1;
+        if matches!(found.1, BinOp::StartsWith | BinOp::EndsWith) {
+            self.expect_keyword("with")?;
+        }
+        Ok(Some(found))
+    }
+
+    /// Signs and the operand after them.
     fn unary(&mut self) -> Result<Expr> {
-        if self.eat("-") {
-            // Negative literals fold, so that -9223372036854775808 is representable.
-            if let Tok::MinMagnitude = self.tok() {
-                self.i += 1;
-                return self.postfix_of(Expr::Lit(Value::Int(i64::MIN)));
-            }
-            if let Tok::Int(_) | Tok::Float(_) = self.tok() {
-                if let Tok::Int(n) = *self.tok() {
+        let depth = self.depth;
+        let (negations, literal) = self.signs()?;
+        let atom = match literal {
+            Some(value) => Expr::Lit(value),
+            None => self.atom()?,
+        };
+        let e = self.postfix_of(atom)?;
+        self.depth = depth;
+        Ok((0..negations).fold(e, |e, _| Expr::Neg(Box::new(e))))
+    }
+
+    /// Signs, each a level of nesting: the number of negations, and the literal that the last one
+    /// negates (so that -9223372036854775808 is representable).
+    fn signs(&mut self) -> Result<(usize, Option<Value>)> {
+        let mut negations = 0;
+        loop {
+            if self.eat("-") {
+                let literal = match *self.tok() {
+                    Tok::MinMagnitude => Some(Value::Int(i64::MIN)),
+                    Tok::Int(n) => Some(Value::Int(-n)),
+                    Tok::Float(x) => Some(Value::Float(-x)),
+                    _ => None,
+                };
+                if literal.is_some() {
                     self.i += 1;
-                    return self.postfix_of(Expr::Lit(Value::Int(-n)));
+                    return Ok((negations, literal));
                 }
-                if let Tok::Float(x) = *self.tok() {
-                    self.i += 1;
-                    return self.postfix_of(Expr::Lit(Value::Float(-x)));
-                }
+                negations += 1;
+            } else if !self.eat("+") {
+                return Ok((negations, None));
             }
-            return Ok(Expr::Neg(Box::new(self.unary()?)));
+            self.enter()?;
         }
-        if self.eat("+") {
-            return self.unary();
-        }
-        let atom = self.atom()?;
-        self.postfix_of(atom)
     }
 
     /// Property lookups, indexes, slices and label predicates after an atom.
     fn postfix_of(&mut self, mut e: Expr) -> Result<Expr> {
         loop {
-            if self.eat(".") {
-                let key = self.key("a property key")?;
-                e = Expr::Prop(Box::new(e), key);
-            } else if self.eat("[") {
-                if self.eat("..") {
-                    let to = if self.sym("]") {
-                        None
-                    } else {
-                        Some(Box::new(self.expr()?))
-                    };
-                    self.expect("]")?;
-                    e = Expr::Slice(Box::new(e), None, to);
-                    continue;
-                }
-                let index = self.expr()?;
-                if self.eat("..") {
-                    let to = if self.sym("]") {
-                        None
-                    } else {
-                        Some(Box::new(self.expr()?))
-                    };
-                    self.expect("]")?;
-                    e = Expr::Slice(Box::new(e), Some(Box::new(index)), to);
-                    continue;
-                }
-                self.expect("]")?;
-                e = Expr::Index(Box::new(e), Box::new(index));
-            } else if self.sym(":") && matches!(self.peek_tok(1), Tok::Ident(_) | Tok::Quoted(_)) {
-                let labels = self.labels()?;
-                e = Expr::HasLabels(Box::new(e), labels);
-            } else {
+            let labels = self.sym(":") && self.key_at(self.i + 1);
+            if !labels && !self.sym(".") && !self.sym("[") {
                 return Ok(e);
             }
+            self.wrap()?;
+            e = if labels {
+                Expr::HasLabels(Box::new(e), self.labels()?)
+            } else if self.eat(".") {
+                Expr::Prop(Box::new(e), self.key("a property key")?)
+            } else {
+                self.i += 1;
+                self.subscript(e)?
+            };
         }
+    }
+
+    /// `x[i]` or `x[from..to]` after its opening bracket.
+    fn subscript(&mut self, x: Expr) -> Result<Expr> {
+        let from = if self.sym("..") {
+            None
+        } else {
+            let from = Box::new(self.expr()?);
+            if !self.sym("..") {
+                self.expect("]")?;
+                return Ok(Expr::Index(Box::new(x), from));
+            }
+            Some(from)
+        };
+        self.expect("..")?;
+        let to = if self.sym("]") {
+            None
+        } else {
+            Some(Box::new(self.expr()?))
+        };
+        self.expect("]")?;
+        Ok(Expr::Slice(Box::new(x), from, to))
     }
 
     /// `var IN list` at the start of a comprehension or quantifier.
@@ -1391,196 +1625,161 @@ impl Parser<'_> {
     }
 
     fn atom(&mut self) -> Result<Expr> {
-        let tok = self.tok().clone();
-        match tok {
-            Tok::Int(n) => {
-                self.i += 1;
-                Ok(Expr::Lit(Value::Int(n)))
+        let literal = match self.tok() {
+            Tok::Int(n) => Expr::Lit(Value::Int(*n)),
+            Tok::Float(x) => Expr::Lit(Value::Float(*x)),
+            Tok::Str(s) => Expr::Lit(Value::from(s.as_str())),
+            Tok::Param(name) => Expr::Param(name.clone()),
+            Tok::Ident(s) if s.eq_ignore_ascii_case("true") => Expr::Lit(Value::Bool(true)),
+            Tok::Ident(s) if s.eq_ignore_ascii_case("false") => Expr::Lit(Value::Bool(false)),
+            Tok::Ident(s) if s.eq_ignore_ascii_case("null") => Expr::Null,
+            Tok::MinMagnitude => {
+                return Err(syntax_error(
+                    "integer literal outside the 64-bit range",
+                    self.pos(),
+                ));
             }
-            Tok::Float(x) => {
-                self.i += 1;
-                Ok(Expr::Lit(Value::Float(x)))
-            }
-            Tok::MinMagnitude => Err(syntax_error(
-                "integer literal outside the 64-bit range",
-                self.pos(),
-            )),
-            Tok::Str(s) => {
-                self.i += 1;
-                Ok(Expr::Lit(Value::from(s.as_str())))
-            }
-            Tok::Param(name) => {
-                self.i += 1;
-                Ok(Expr::Param(name))
-            }
-            Tok::Sym("(") => {
-                let start = self.pos();
-                if let Some(pattern) = self.try_relationship_pattern() {
-                    if !self.in_where {
-                        return Err(syntax_error(
-                            "a pattern can be used as a predicate only in WHERE; elsewhere test \
-                             it with EXISTS { MATCH ... }",
-                            start,
-                        ));
-                    }
-                    let at = self.toks[self.i].1;
-                    let query = SingleQuery {
-                        clauses: vec![Clause {
-                            at,
-                            kind: ClauseKind::Match {
-                                optional: false,
-                                patterns: vec![pattern],
-                                filter: None,
-                            },
-                        }],
-                    };
-                    return Ok(self.subquery(query, true));
-                }
-                self.i += 1;
-                let e = self.expr()?;
-                self.expect(")")?;
-                Ok(e)
-            }
-            Tok::Sym("[") => {
-                self.i += 1;
-                // `[x IN list ...]` is a list comprehension, as in openCypher.
-                if matches!(self.tok(), Tok::Ident(_) | Tok::Quoted(_)) && self.keyword_at(1, "in")
-                {
-                    let (var, list) = self.binding_in()?;
-                    let filter = if self.eat_keyword("where") {
-                        Some(Box::new(self.expr()?))
-                    } else {
-                        None
-                    };
-                    let map = if self.eat("|") {
-                        Some(Box::new(self.expr()?))
-                    } else {
-                        None
-                    };
-                    self.expect("]")?;
-                    return Ok(Expr::ListComp {
-                        var,
-                        list: Box::new(list),
-                        filter,
-                        map,
-                    });
-                }
-                let mut items = Vec::new();
-                if !self.eat("]") {
-                    loop {
-                        items.push(self.expr()?);
-                        if self.eat("]") {
-                            break;
-                        }
-                        self.expect(",")?;
-                    }
-                }
-                Ok(Expr::List(items))
-            }
-            Tok::Sym("{") => Ok(Expr::Map(self.props()?)),
-            Tok::Ident(s) if s.eq_ignore_ascii_case("true") => {
-                self.i += 1;
-                Ok(Expr::Lit(Value::Bool(true)))
-            }
-            Tok::Ident(s) if s.eq_ignore_ascii_case("false") => {
-                self.i += 1;
-                Ok(Expr::Lit(Value::Bool(false)))
-            }
-            Tok::Ident(s) if s.eq_ignore_ascii_case("null") => {
-                self.i += 1;
-                Ok(Expr::Null)
-            }
-            Tok::Ident(s) if s.eq_ignore_ascii_case("case") => {
-                self.i += 1;
-                self.case_expr()
-            }
-            Tok::Ident(s)
-                if s.eq_ignore_ascii_case("exists")
-                    && matches!(self.peek_tok(1), Tok::Sym("{")) =>
-            {
+            Tok::Sym("(") => return self.parenthesis(),
+            Tok::Sym("[") => return self.list(),
+            Tok::Sym("{") => return Ok(Expr::Map(self.props()?)),
+            Tok::Ident(s) if s.eq_ignore_ascii_case("case") => return self.case_expr(),
+            Tok::Ident(s) if s.eq_ignore_ascii_case("exists") && self.sym_at(self.i + 1, "{") => {
                 self.i += 2;
-                self.exists_body()
+                return self.exists_body();
             }
-            Tok::Ident(s)
-                if s.eq_ignore_ascii_case("exists")
-                    && matches!(self.peek_tok(1), Tok::Sym("(")) =>
-            {
-                self.i += 2;
-                if let Some(pattern) = self.try_relationship_pattern() {
-                    self.expect(")")?;
-                    let at = self.pos();
-                    let query = SingleQuery {
-                        clauses: vec![Clause {
-                            at,
-                            kind: ClauseKind::Match {
-                                optional: false,
-                                patterns: vec![pattern],
-                                filter: None,
-                            },
-                        }],
-                    };
-                    return Ok(self.subquery(query, true));
-                }
-                // `exists(n.key)`: whether the property is set.
-                let e = self.expr()?;
-                self.expect(")")?;
-                Ok(Expr::IsNull(Box::new(e), true))
+            Tok::Ident(_) if self.sym_at(self.i + 1, "(") => return self.call(),
+            Tok::Ident(_) | Tok::Quoted(_) => {
+                return Ok(Expr::Var(self.name("an expression")?));
             }
-            Tok::Ident(s)
-                if matches!(self.peek_tok(1), Tok::Sym("("))
-                    && matches!(self.peek_tok(2), Tok::Ident(_) | Tok::Quoted(_))
-                    && self.keyword_at(3, "in")
-                    && quantifier(&s).is_some() =>
-            {
-                let kind = quantifier(&s).expect("checked above");
-                self.i += 2;
-                let (var, list) = self.binding_in()?;
-                self.expect_keyword("where")?;
-                let pred = self.expr()?;
-                self.expect(")")?;
-                Ok(Expr::Quantified {
-                    kind,
-                    var,
-                    list: Box::new(list),
-                    pred: Box::new(pred),
-                })
+            _ => return self.error("an expression"),
+        };
+        self.i += 1;
+        Ok(literal)
+    }
+
+    /// A parenthesized expression, or a pattern as a predicate.
+    fn parenthesis(&mut self) -> Result<Expr> {
+        let start = self.pos();
+        if let Some(pattern) = self.relationship_pattern()? {
+            if !self.in_where {
+                return Err(syntax_error(
+                    "a pattern can be used as a predicate only in WHERE; elsewhere test it with \
+                     EXISTS { MATCH ... }",
+                    start,
+                ));
             }
-            Tok::Ident(name) if matches!(self.peek_tok(1), Tok::Sym("(")) => {
-                self.i += 2;
-                let distinct = self.eat_keyword("distinct");
-                let star_at = self.pos();
-                let star = self.eat("*");
-                if distinct && star {
-                    return Err(syntax_error(
-                        "DISTINCT cannot be combined with *: use count(*) or count(DISTINCT x)",
-                        star_at,
-                    ));
-                }
-                let mut args = Vec::new();
-                if !star && !self.sym(")") {
-                    loop {
-                        args.push(self.expr()?);
-                        if !self.eat(",") {
-                            break;
-                        }
-                    }
-                }
-                self.expect(")")?;
-                Ok(Expr::Call {
-                    name: name.to_ascii_lowercase(),
-                    distinct,
-                    star,
-                    args,
-                })
+            return Ok(self.pattern_predicate(pattern));
+        }
+        self.i += 1;
+        let e = self.expr()?;
+        self.expect(")")?;
+        Ok(e)
+    }
+
+    /// A list, or a list comprehension (`[x IN list ...]` is one, as in openCypher).
+    fn list(&mut self) -> Result<Expr> {
+        self.i += 1;
+        if self.key_at(self.i) && self.keyword_at(1, "in") {
+            let (var, list) = self.binding_in()?;
+            let filter = if self.eat_keyword("where") {
+                Some(Box::new(self.expr()?))
+            } else {
+                None
+            };
+            let map = if self.eat("|") {
+                Some(Box::new(self.expr()?))
+            } else {
+                None
+            };
+            self.expect("]")?;
+            return Ok(Expr::ListComp {
+                var,
+                list: Box::new(list),
+                filter,
+                map,
+            });
+        }
+        let mut items = Vec::new();
+        if self.eat("]") {
+            return Ok(Expr::List(items));
+        }
+        loop {
+            items.push(self.expr()?);
+            if self.eat("]") {
+                return Ok(Expr::List(items));
             }
-            Tok::Ident(_) | Tok::Quoted(_) => Ok(Expr::Var(self.name("an expression")?)),
-            _ => self.error("an expression"),
+            self.expect(",")?;
         }
     }
 
-    /// `CASE` after its keyword: simple (`CASE x WHEN value THEN ...`) or searched (`CASE WHEN
-    /// condition THEN ...`).
+    /// `name(...)`: `exists(...)`, a quantifier or a function call.
+    fn call(&mut self) -> Result<Expr> {
+        let Tok::Ident(name) = self.tok() else {
+            return self.error("a function name");
+        };
+        let name = name.to_ascii_lowercase();
+        self.i += 2;
+        if name == "exists" {
+            return self.exists_call();
+        }
+        if let Some(kind) = quantifier(&name)
+            && self.key_at(self.i)
+            && self.keyword_at(1, "in")
+        {
+            let (var, list) = self.binding_in()?;
+            self.expect_keyword("where")?;
+            let pred = self.expr()?;
+            self.expect(")")?;
+            return Ok(Expr::Quantified {
+                kind,
+                var,
+                list: Box::new(list),
+                pred: Box::new(pred),
+            });
+        }
+        let distinct = self.eat_keyword("distinct");
+        let star_at = self.pos();
+        let star = self.eat("*");
+        if distinct && star {
+            return Err(syntax_error(
+                "DISTINCT cannot be combined with *: use count(*) or count(DISTINCT x)",
+                star_at,
+            ));
+        }
+        let mut args = Vec::new();
+        if !star && !self.sym(")") {
+            loop {
+                args.push(self.expr()?);
+                if !self.eat(",") {
+                    break;
+                }
+            }
+        }
+        self.expect(")")?;
+        Ok(Expr::Call {
+            name,
+            distinct,
+            star,
+            args,
+        })
+    }
+
+    /// `exists((a)-->(b))` or `exists(n.key)` (whether the property is set) after the opening
+    /// parenthesis.
+    fn exists_call(&mut self) -> Result<Expr> {
+        if let Some(pattern) = self.relationship_pattern()? {
+            self.expect(")")?;
+            return Ok(self.pattern_predicate(pattern));
+        }
+        let e = self.expr()?;
+        self.expect(")")?;
+        Ok(Expr::IsNull(Box::new(e), true))
+    }
+
+    /// `CASE`: simple (`CASE x WHEN value THEN ...`) or searched (`CASE WHEN condition THEN
+    /// ...`).
     fn case_expr(&mut self) -> Result<Expr> {
+        self.i += 1;
         let operand = if self.keyword("when") {
             None
         } else {
@@ -1606,6 +1805,45 @@ impl Parser<'_> {
             whens,
             default,
         })
+    }
+}
+
+/// How tightly operators bind, the weakest first. Those of one level apply from left to right.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Level {
+    Or,
+    Xor,
+    And,
+    Not,
+    Comparison,
+    Predicate,
+    Additive,
+    Multiplicative,
+}
+
+/// Something whose last operand is still being read (see [`Parser::operators`]).
+enum Open {
+    Not,
+    Chain(Chain),
+}
+
+/// Operators of one level.
+struct Chain {
+    level: Level,
+    first: Expr,
+    rest: Vec<(BinOp, Expr)>,
+    /// The operator before the operand being read.
+    op: BinOp,
+    /// The deepest level of nesting within the operands so far.
+    deepest: usize,
+}
+
+impl Open {
+    fn level(&self) -> Level {
+        match self {
+            Open::Not => Level::Not,
+            Open::Chain(chain) => chain.level,
+        }
     }
 }
 
