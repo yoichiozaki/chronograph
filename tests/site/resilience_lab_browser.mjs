@@ -204,6 +204,36 @@ await browserChecks(page, async (t) => {
   await key("Enter");
   await until(`document.querySelector("#tabs [aria-selected=true]").dataset.tab === "plan"`, "the plan");
   check("a link to another view leads to its heading", (await evaluate(`document.activeElement === document.querySelector("#panel h2")`)) && (await text("#panel h2")).startsWith("Where should"), await text("#panel h2"));
+  // What a click on a row does, the keyboard does with the link or button in it.
+  const mute = [];
+  for (const tab of ["replay", "events", "risk", "annual", "history", "plan", "families", "engine"]) {
+    await press(`#tab-${tab}`);
+    const rows = await evaluate(`[...document.querySelectorAll("#panel tr.clickable")].map((r) => Boolean(r.querySelector("a[href], button")))`);
+    if (!rows.every(Boolean)) mute.push(`${rows.filter((r) => !r).length} of ${rows.length} in ${tab}`);
+    if (["risk", "plan", "families"].includes(tab) && !rows.length) mute.push(`none in ${tab}`);
+  }
+  check("every row that can be clicked has a control", mute.length === 0, mute.join(", "));
+  await press("#tab-risk");
+  await evaluate(`document.querySelector("#panel tr.clickable a").focus()`);
+  const lane = await evaluate(`document.activeElement.dataset.lane`);
+  await key("Enter");
+  check("a lane of the table opens its box", !(await evaluate(`document.getElementById("lane-box").hidden`)) && (await text("#lane-box h3")).startsWith(await text(`#panel tr[data-lane="${lane}"] a`)), await text("#lane-box h3"));
+  await evaluate(`document.getElementById("lane-close").focus()`);
+  await key("Enter");
+  check("and has the focus again afterwards", (await evaluate(`document.activeElement.dataset.lane`)) === lane);
+  await press("#tab-plan");
+  const project = await evaluate(`(() => { const b = document.querySelector("#panel tr.clickable button"); b.focus(); return b.closest("tr").dataset.project; })()`);
+  await key(" ");
+  const shown = await evaluate(`({ hash: location.hash, pressed: document.activeElement.getAttribute("aria-pressed"), row: document.activeElement.closest("tr")?.dataset.project })`);
+  await key(" ");
+  const free = await evaluate(`({ hash: location.hash, pressed: document.activeElement.getAttribute("aria-pressed"), row: document.activeElement.closest("tr")?.dataset.project })`);
+  check("a project of the table goes on the map and off again", JSON.stringify([shown, free]) === JSON.stringify([{ hash: `#plan/${project}`, pressed: "true", row: project }, { hash: "#plan", pressed: "false", row: project }]), JSON.stringify([shown, free]));
+  await press("#tab-families");
+  const linked = await evaluate(`(() => { const a = document.querySelector("#panel tr.clickable a[href^='#events/']"); a.focus(); return a.getAttribute("href"); })()`);
+  await key("Enter");
+  await until(`document.querySelector("#tabs [aria-selected=true]").dataset.tab === "events"`, "the event");
+  const reached = await evaluate(`({ hash: location.hash, focus: document.activeElement.tagName, event: document.querySelector("#event-list .active")?.dataset.event })`);
+  check("an event of the table is replayed", reached.hash === linked && `#events/${reached.event}` === linked && reached.focus === "H2", JSON.stringify([linked, reached]));
   // While the history plays, its panel is drawn anew with every quarter.
   await load("history/2");
   await evaluate(`document.querySelector("#panel a[data-lane]").focus()`);

@@ -286,7 +286,8 @@ Versioned knowledge graphs, live queries and exact optimization
   frames of their own instead of taking the page along (#383).
 - **Resilience Lab.** The 2,000 rows of the Events view are one stop for Tab instead of 2,000, and the
   arrow keys start from the row that has the focus (#399). Filters, links between views and the box
-  of a lane no longer drop the focus (#418). A negative `--budget` and a `--density` that is not a
+  of a lane no longer drop the focus (#418), and rows of tables that only a click could choose have a
+  link or a button. A negative `--budget` and a `--density` that is not a
   positive finite number are usage errors, and `Params` refuses them too; they made reports of plans
   that nobody could build, or tracebacks (#393). Its tables scroll in frames of their own on a phone,
   where they widened the page or stuck out of their boxes, and the labels of the time axis no longer

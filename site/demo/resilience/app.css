@@ -216,6 +216,7 @@ main.lab { max-width: 1480px; padding-top: .7rem; --below: 4.2rem; }
 .panel td, .panel th { padding: .28rem .45rem; }
 .panel td.num, .panel th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .panel tr.clickable { cursor: pointer; }
+.panel button.link { padding: 0; border: 0; background: none; color: var(--accent); font: inherit; text-align: left; text-decoration: underline; cursor: pointer; }
 .panel tr.clickable:hover td { background: var(--softer); }
 .panel tr.active td { background: color-mix(in srgb, var(--accent) 12%, transparent); }
 .mono { font-family: var(--mono); font-size: .8rem; }

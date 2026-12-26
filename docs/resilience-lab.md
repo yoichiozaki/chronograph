@@ -59,7 +59,8 @@ goods back. Dots are the goods on their way, more and bigger ones for more palle
   its day. The 2,000 rows of the *Events* view are one stop for Tab, the selected event; ↑ and ↓,
   Page Up and Page Down, Home and End select another one, and its replay, its details and the address
   of the page go with it. A filter keeps the focus while the list below it changes, a link to another
-  view leads to its heading, and the box of a lane gives the focus back when it is closed.
+  view leads to its heading, and the box of a lane gives the focus back when it is closed. A row of a
+  table that a click can choose has a link or a button that does the same.
 - **Less motion.** Nothing moves while the replay is paused. If the system asks for reduced
   motion, no replay starts by itself and the dots stand still.
 - **Small screens.** On a phone the playback and the panel follow below the map, and a replay waits
