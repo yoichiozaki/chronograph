@@ -186,6 +186,32 @@ class CommunityTests(OracleCase):
                 want = nx.community.modularity(g, [set(p) for p in parts], weight="weight" if weighted else None)
                 self.assertAlmostEqual(got, want, places=12)
 
+    def test_modularity_is_finite_for_every_resolution_and_weight(self) -> None:
+        # Against exact rationals. The resolution once multiplied the raw degrees, which overflowed.
+        rng = random.Random(307)
+        for case in range(40):
+            directed = case % 2 == 0
+            nodes = [f"n{i}" for i in range(rng.randint(2, 7))]
+            pairs = itertools.product(nodes, nodes) if directed else itertools.combinations_with_replacement(nodes, 2)
+            edges = [(u, v, rng.choice([1, 2**64 - 1, rng.getrandbits(64)])) for u, v in pairs if rng.random() < 0.4]
+            if not any(w for _, _, w in edges):
+                continue
+            s = cg.from_edges(edges, nodes=nodes, directed=directed)
+            label = {v: rng.randrange(3) for v in nodes}
+            parts = [part for c in range(3) if (part := [v for v in nodes if label[v] == c])]
+            total = sum(w for _, _, w in edges)
+            shares: list[tuple[Fraction, Fraction]] = []
+            for part in parts:
+                inside = sum(w for u, v, w in edges if u in part and v in part)
+                out = sum(w for u, _, w in edges if u in part)
+                into = sum(w for _, v, w in edges if v in part)
+                expected = Fraction(out * into, total**2) if directed else Fraction(out + into, 2 * total) ** 2
+                shares.append((Fraction(inside, total), expected))
+            for resolution in (1.0, 1e200, 1e280, 1.7e308, -1e280):
+                got = alg.modularity(s, parts, resolution=resolution, weighted=True)
+                want = float(sum(a - Fraction(resolution) * b for a, b in shares))
+                self.assertTrue(math.isclose(got, want, rel_tol=1e-12, abs_tol=1e-12), (case, resolution, got, want))
+
     def test_deterministic_community_methods_match_networkx(self) -> None:
         for s in self.graphs():
             g = nx_of(s)

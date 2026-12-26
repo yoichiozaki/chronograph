@@ -355,7 +355,8 @@ arithmetic before they return; see [linear programs](linear-programming.md).
 
 A non-finite `resolution` (and Louvain's `threshold`) raises `InvalidValueError` in
 `modularity`, `louvain_communities`, `greedy_modularity_communities` and
-`leiden_communities`; Leiden also rejects a negative one.
+`leiden_communities`; Leiden also rejects a negative one. With any finite one `modularity` is
+finite: it multiplies the product of two shares of the total degree, which is at most 1.
 
 ## Isomorphism and hashing
 

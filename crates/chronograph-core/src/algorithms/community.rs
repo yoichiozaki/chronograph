@@ -99,40 +99,38 @@ pub fn is_partition(snapshot: &Snapshot, communities: &[Vec<&str>]) -> Result<bo
     }
 }
 
+/// Modularity of the communities `0..k` of `label` (see [`modularity`]) from exact sums. The
+/// resolution multiplies the product of the degree shares, which is at most 1: the product of
+/// the degrees times a large resolution would overflow where the score is finite.
 fn modularity_of(g: &Frozen, label: &[usize], k: usize, resolution: f64, weighted: bool) -> f64 {
-    let mut internal = vec![0.0f64; k];
-    let mut out_sum = vec![0.0f64; k];
-    let mut in_sum = vec![0.0f64; k];
-    let mut total = 0.0;
+    let mut internal = vec![0u128; k];
+    // Weights out of and into each community; undirected, the degree is their sum.
+    let (mut out_sum, mut in_sum) = (vec![0u128; k], vec![0u128; k]);
+    let mut total = 0u128;
     for (u, v, x) in g.edge_list() {
-        let x = w(weighted, x);
+        let x = if weighted { u128::from(x) } else { 1 };
         total += x;
         if label[u] == label[v] {
             internal[label[u]] += x;
         }
-        if g.directed {
-            out_sum[label[u]] += x;
-            in_sum[label[v]] += x;
-        } else {
-            out_sum[label[u]] += x;
-            out_sum[label[v]] += x;
-        }
+        out_sum[label[u]] += x;
+        in_sum[label[v]] += x;
     }
-    if total == 0.0 {
+    if total == 0 {
         return f64::NAN;
     }
-    if g.directed {
-        let m = total;
-        (0..k)
-            .map(|c| internal[c] / m - resolution * out_sum[c] * in_sum[c] / (m * m))
-            .sum()
-    } else {
-        let m = total;
-        let deg_sum = 2.0 * m;
-        (0..k)
-            .map(|c| internal[c] / m - resolution * out_sum[c] * out_sum[c] / (deg_sum * deg_sum))
-            .sum()
-    }
+    let share = |x: u128, of: u128| x as f64 / of as f64;
+    (0..k)
+        .map(|c| {
+            let expected = if g.directed {
+                share(out_sum[c], total) * share(in_sum[c], total)
+            } else {
+                let degree = share(out_sum[c] + in_sum[c], 2 * total);
+                degree * degree
+            };
+            share(internal[c], total) - resolution * expected
+        })
+        .sum()
 }
 
 /// `InvalidArgument` unless the resolution of a modularity-based function is finite (NaN or an
@@ -344,24 +342,23 @@ fn one_level(level: &Level, m: f64, resolution: f64, rng: &mut Rng) -> (Vec<usiz
                 weights.add(node2com[v], x);
             }
             let to_current = weights.get(current).unwrap_or(0.0);
-            let remove_cost = if level.directed {
+            stot_out[current] -= outd[u];
+            if level.directed {
                 stot_in[current] -= ind[u];
-                stot_out[current] -= outd[u];
-                -to_current / m
-                    + resolution * (outd[u] * stot_in[current] + ind[u] * stot_out[current])
-                        / (m * m)
-            } else {
-                stot_out[current] -= outd[u];
-                -to_current / m + resolution * (stot_out[current] * outd[u]) / (2.0 * m * m)
+            }
+            // The share of the weight that is expected between `u` and community `c`, at most 1:
+            // the resolution multiplies it last, as in `modularity_of`.
+            let expected = |c: usize| {
+                if level.directed {
+                    (outd[u] * stot_in[c] + ind[u] * stot_out[c]) / (m * m)
+                } else {
+                    stot_out[c] * outd[u] / (2.0 * m * m)
+                }
             };
+            let remove_cost = -to_current / m + resolution * expected(current);
             let mut best = (0.0f64, current);
             for &(c, x) in &weights.items {
-                let gain = if level.directed {
-                    remove_cost + x / m
-                        - resolution * (outd[u] * stot_in[c] + ind[u] * stot_out[c]) / (m * m)
-                } else {
-                    remove_cost + x / m - resolution * (stot_out[c] * outd[u]) / (2.0 * m * m)
-                };
+                let gain = remove_cost + x / m - resolution * expected(c);
                 if gain > best.0 {
                     best = (gain, c);
                 }
