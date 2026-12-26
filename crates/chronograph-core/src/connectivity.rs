@@ -12,8 +12,9 @@
 //! changes are ignored. Removals depend on the [`UpdatePolicy`]:
 //!
 //! * `Conservative` (default, the 0.1 contract): any node or edge removal rebuilds with a reason.
-//! * `Dynamic`: for every removed edge the index searches the target version (bidirectional BFS,
-//!   alternately growing the smaller frontier) for another connection between its endpoints;
+//! * `Dynamic`: for every removed edge the index searches the target version from both endpoints
+//!   for another connection between them, always on the side that has read less, so that a hub
+//!   does not make the removal of its edge to a leaf expensive;
 //!   removed nodes must have been isolated (alone in their old component, read from the
 //!   union-find; a self-loop does not count). If every removed edge's endpoints stay connected, the
 //!   components of the target are exactly the old components merged by the inserted edges (any
@@ -21,8 +22,11 @@
 //!   A removal that disconnects a component, a removed node with an edge to another node, or
 //!   searches exceeding their budget rebuild with a reason. The searches of one update share
 //!   `max(1024, (bound + m) / 4)` adjacency entries, `bound` being one past the largest node
-//!   handle the target's history stored and `m` its number of edges.
+//!   handle the target's history stored and `m` its number of edges. Removals are checked, and
+//!   ties broken, in ID order: apart from `bound`, what the searches examine does not depend on
+//!   what other branches of the lineage did.
 
+use std::cmp::Ordering;
 use std::collections::{HashSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
@@ -222,50 +226,73 @@ enum Reach {
     OverBudget,
 }
 
-/// Whether `u` and `v` are connected in `state` (orientation ignored), growing the smaller of
-/// two BFS frontiers one level at a time. Every adjacency entry examined costs one unit of
-/// `budget` and counts in `scanned`, successful or not; the search stops at the first entry
-/// that meets the other side, and as soon as the budget is spent.
+/// One side of a reconnection search: breadth-first from one endpoint.
+struct Side {
+    seen: HashSet<Handle>,
+    /// Nodes whose neighbors were not examined yet.
+    queue: VecDeque<Handle>,
+    /// Adjacency entries examined.
+    read: u64,
+}
+
+/// Whether the nodes `ends` are connected in `state` (orientation ignored), searching from both.
+/// The next node is always one of the side that will have examined fewer entries after it, on a
+/// tie one of the first node's side. So neither side examines more than all entries of the
+/// component of the other one. Every entry examined costs one unit of `budget` and counts in
+/// `scanned`, successful or not; the search stops at the first entry that meets the other side,
+/// and as soon as the budget is spent.
 fn reconnects(
     state: &GraphState,
     directed: bool,
-    u: Handle,
-    v: Handle,
+    ends: [Handle; 2],
     budget: &mut u64,
     scanned: &mut u64,
 ) -> Reach {
-    if u == v {
-        return Reach::Connected;
-    }
-    let mut seen = [HashSet::from([u]), HashSet::from([v])];
-    let mut frontier = [vec![u], vec![v]];
+    let neighbors = |x: Handle| {
+        let inc = if directed {
+            state.inc(x)
+        } else {
+            Neighbors::EMPTY
+        };
+        (state.out(x), inc)
+    };
+    let mut sides = ends.map(|end| Side {
+        seen: HashSet::from([end]),
+        queue: VecDeque::from([end]),
+        read: 0,
+    });
     loop {
-        let side = usize::from(frontier[1].len() < frontier[0].len());
-        if frontier[side].is_empty() {
-            return Reach::Disconnected;
-        }
-        let mut next = Vec::new();
-        for x in std::mem::take(&mut frontier[side]) {
-            let inc = if directed {
-                state.inc(x)
-            } else {
-                Neighbors::EMPTY
+        let mut after = [0; 2];
+        for (side, after) in sides.iter().zip(&mut after) {
+            let Some(&x) = side.queue.front() else {
+                return Reach::Disconnected;
             };
-            for a in state.out(x).iter().chain(inc) {
-                if *budget == 0 {
-                    return Reach::OverBudget;
-                }
-                *budget -= 1;
-                *scanned += 1;
-                if seen[1 - side].contains(&a.node) {
-                    return Reach::Connected;
-                }
-                if seen[side].insert(a.node) {
-                    next.push(a.node);
-                }
+            let (out, inc) = neighbors(x);
+            *after = side.read + (out.len() + inc.len()) as u64;
+        }
+        let next = usize::from(after[1] < after[0]);
+        let [first, second] = &mut sides;
+        let (side, other) = if next == 0 {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        let x = side.queue.pop_front().expect("a node is left");
+        let (out, inc) = neighbors(x);
+        for a in out.iter().chain(inc) {
+            if *budget == 0 {
+                return Reach::OverBudget;
+            }
+            *budget -= 1;
+            *scanned += 1;
+            if other.seen.contains(&a.node) {
+                return Reach::Connected;
+            }
+            if side.seen.insert(a.node) {
+                side.queue.push_back(a.node);
             }
         }
-        frontier[side] = next;
+        side.read = after[next];
     }
 }
 
@@ -406,64 +433,66 @@ impl Components {
                 stats.changed_edges = edges.len() as u64;
                 let names = target.names();
                 let directed = me.is_directed();
-                let mut nodes: Vec<_> = nodes.into_iter().collect();
-                nodes.sort_unstable_by_key(|&(h, _)| h);
+                // Which removal is checked first decides which one spends the budget or is named in
+                // the reason, so they go by ID; handles depend on what other branches interned.
+                let by_id = |a: Handle, b: Handle| names.get(a).cmp(names.get(b));
                 let (mut added, mut removed) = (Vec::new(), Vec::new());
-                for (h, (before, after)) in nodes {
-                    if before && !after {
-                        // A node alone in its old component has no incident edge but a
-                        // possible self-loop (which keeps it isolated); in a larger component
-                        // it has one. The union-find answers without reading the adjacency.
-                        let root = find(&self.inner.dsu, h, &mut stats.find_steps);
-                        let size = self.inner.dsu.get(root as usize).map_or(1, |e| e.size);
-                        if size > 1 {
-                            let reason =
-                                format!("node {:?} with incident edges removed", names.get(h));
-                            return Ok(self.rebuild(target, stats, reason));
-                        }
-                        removed.push(h);
-                    } else if !before && after {
-                        added.push(h);
+                for (h, change) in nodes {
+                    match change {
+                        (false, true) => added.push(h),
+                        (true, false) => removed.push(h),
+                        _ => {}
                     }
                 }
-                let mut edges: Vec<_> = edges.into_iter().collect();
-                edges.sort_unstable_by_key(|&(k, _)| k);
-                let state = target.state();
-                let mut budget = ((state.bound + state.edge_count) / 4).max(1024) as u64;
-                let mut unions = Vec::new();
-                for ((u, v), (before, after)) in edges {
-                    match (before, after) {
+                added.sort_unstable();
+                removed.sort_unstable_by(|&a, &b| by_id(a, b));
+                for &h in &removed {
+                    // A node alone in its old component has no incident edge but a possible
+                    // self-loop (which keeps it isolated); in a larger component it has one. The
+                    // union-find answers without reading the adjacency.
+                    let root = find(&self.inner.dsu, h, &mut stats.find_steps);
+                    let size = self.inner.dsu.get(root as usize).map_or(1, |e| e.size);
+                    if size > 1 {
+                        let reason = format!("node {:?} with incident edges removed", names.get(h));
+                        return Ok(self.rebuild(target, stats, reason));
+                    }
+                }
+                let (mut unions, mut cut) = (Vec::new(), Vec::new());
+                for ((u, v), change) in edges {
+                    match change {
                         (None, Some(_)) => unions.push((u, v)),
                         (Some(_), None) if u != v => {
-                            match reconnects(
-                                state,
-                                directed,
-                                u,
-                                v,
-                                &mut budget,
-                                &mut stats.scanned_edges,
-                            ) {
-                                Reach::Connected => stats.verified_removals += 1,
-                                Reach::Disconnected => {
-                                    let reason = format!(
-                                        "removing edge ({:?}, {:?}) disconnected its component",
-                                        names.get(u),
-                                        names.get(v)
-                                    );
-                                    return Ok(self.rebuild(target, stats, reason));
-                                }
-                                Reach::OverBudget => {
-                                    let reason = format!(
-                                        "reconnection search for edge ({:?}, {:?}) exceeded its \
-                                         budget",
-                                        names.get(u),
-                                        names.get(v)
-                                    );
-                                    return Ok(self.rebuild(target, stats, reason));
-                                }
-                            }
+                            let ends = if by_id(u, v) == Ordering::Greater {
+                                [v, u]
+                            } else {
+                                [u, v]
+                            };
+                            cut.push((ends, if directed { [u, v] } else { ends }));
                         }
                         _ => {}
+                    }
+                }
+                unions.sort_unstable();
+                cut.sort_unstable_by(|(x, _), (y, _)| {
+                    by_id(x[0], y[0]).then_with(|| by_id(x[1], y[1]))
+                });
+                let state = target.state();
+                let mut budget = ((state.bound + state.edge_count) / 4).max(1024) as u64;
+                for (ends, edge) in cut {
+                    let [u, v] = edge.map(|h| names.get(h));
+                    match reconnects(state, directed, ends, &mut budget, &mut stats.scanned_edges) {
+                        Reach::Connected => stats.verified_removals += 1,
+                        Reach::Disconnected => {
+                            let reason =
+                                format!("removing edge ({u:?}, {v:?}) disconnected its component");
+                            return Ok(self.rebuild(target, stats, reason));
+                        }
+                        Reach::OverBudget => {
+                            let reason = format!(
+                                "reconnection search for edge ({u:?}, {v:?}) exceeded its budget"
+                            );
+                            return Ok(self.rebuild(target, stats, reason));
+                        }
                     }
                 }
                 self.advance(target, &added, &removed, unions.into_iter(), stats)

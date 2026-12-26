@@ -615,17 +615,42 @@ fn dominator_insertion_moves_nodes_two_levels_below_the_common_ancestor() {
 }
 
 /// A flow of value 0 has nothing to continue from: once the source reaches the sink the update
-/// is a solve from zero and must say so.
+/// is a solve from zero and must say so, whatever else the commit removes or lowers.
 #[test]
 fn a_zero_flow_reaching_the_sink_reports_a_rebuild() {
-    let mut g = Graph::directed();
-    g.add_nodes(["s", "a", "b", "t"]).unwrap();
-    g.add_edges([("s", "a", 2), ("b", "t", 3)]).unwrap();
-    let index = MaxFlow::build(&g.commit("apart"), "s", "t").unwrap();
-    g.add_edge("a", "b", 1).unwrap();
-    let next = index.at(&g.commit("bridge")).unwrap();
-    assert_eq!((next.mode(), next.value()), (UpdateMode::Rebuild, 1));
-    assert!(next.stats().reason.is_some());
+    for directed in [true, false] {
+        for also in ["nothing", "node", "edge", "capacity"] {
+            let mut g = Graph::new(directed);
+            g.add_nodes(["s", "a", "b", "t", "x", "y", "z"]).unwrap();
+            g.add_edges([("s", "a", 2), ("b", "t", 3), ("x", "y", 4)])
+                .unwrap();
+            let policy = UpdatePolicy::Dynamic;
+            let index = MaxFlow::build_with(&g.commit("apart"), "s", "t", policy).unwrap();
+            g.add_edge("a", "b", 1).unwrap();
+            match also {
+                "node" => g.remove_node("z").unwrap(),
+                "edge" => g.remove_edge("x", "y").unwrap(),
+                "capacity" => g.set_weight("x", "y", 1).unwrap(),
+                _ => {}
+            }
+            let target = g.commit("bridge");
+            let next = index.at(&target).unwrap();
+            let ctx = format!("directed {directed}, {also}");
+            assert_eq!(
+                (next.mode(), next.value()),
+                (UpdateMode::Rebuild, 1),
+                "{ctx}"
+            );
+            let reason = next.stats().reason.as_deref().unwrap();
+            assert!(
+                reason.starts_with("the previous flow was 0 and the source now reaches the sink"),
+                "{ctx}: {reason}"
+            );
+            let fresh = MaxFlow::build(&target, "s", "t").unwrap();
+            assert_eq!(next.source_side(), fresh.source_side(), "{ctx}");
+            assert_eq!(next.cut_edges(), fresh.cut_edges(), "{ctx}");
+        }
+    }
 }
 
 /// The content digest covers weights.
@@ -797,28 +822,26 @@ fn update_reruns_after_a_concurrent_write() {
     assert_eq!(counter(&repo.checkout("c").unwrap()), 2);
 }
 
-/// A multigraph's projected edge has the smallest parallel weight.
+/// A multigraph's projected edge has the smallest parallel weight, also when a batch lowers it
+/// and when the cheapest parallel edge changes or goes.
 #[test]
 fn projection_is_the_cheapest_parallel_edge() {
+    let none = Vec::<(&str, chronograph_core::Value)>::new;
     let mut g = Graph::new_multi(true);
     g.add_nodes(["a", "b"]).unwrap();
-    g.add_parallel_edge(
-        "a",
-        "b",
-        None,
-        7,
-        Vec::<(&str, chronograph_core::Value)>::new(),
-    )
-    .unwrap();
-    g.add_parallel_edge(
-        "a",
-        "b",
-        None,
-        2,
-        Vec::<(&str, chronograph_core::Value)>::new(),
-    )
+    g.add_parallel_edge("a", "b", None, 7, none()).unwrap();
+    assert_eq!(g.commit("").weight("a", "b").unwrap(), 7);
+    g.add_parallel_edges([
+        ("a", "b", Some("4"), 4, none()),
+        ("a", "b", Some("2"), 2, none()),
+        ("a", "b", Some("9"), 9, none()),
+    ])
     .unwrap();
     assert_eq!(g.commit("").weight("a", "b").unwrap(), 2);
+    g.set_parallel_edge("a", "b", "2", 8, none()).unwrap();
+    assert_eq!(g.commit("").weight("a", "b").unwrap(), 4);
+    g.remove_parallel_edge("a", "b", "4").unwrap();
+    assert_eq!(g.commit("").weight("a", "b").unwrap(), 7);
 }
 
 /// Merging multigraph branches applies parallel edges as records and recomputes the projection:

@@ -12,23 +12,25 @@
 //! pointers). Advancing to a descendant starts from the previous flow:
 //!
 //! * insertions and capacity increases keep the previous flow feasible and can only enlarge the
-//!   residual graph, so the previous source side `S` can only grow. When no removal or decrease
-//!   is pending, the index first searches only from the new residual arcs that leave `S`
-//!   (the idea of reusing the previous solution's search trees in dynamic graph cuts, Kohli and
-//!   Torr): if that search misses the sink, the previous flow is still maximum and `S` grows by
-//!   the nodes it reached, at a cost proportional to the growth instead of a search over the
-//!   whole source side ([`FlowStats::reused_cut`]); growing the set path-copies only the trie
-//!   paths to the new members and shares every other block. Otherwise Dinic continues from the previous
-//!   flow (often a few augmenting paths plus one residual search proving maximality). A flow of
-//!   value 0 leaves nothing to continue from: then the search may examine at most an eighth of
-//!   the entries a level search over the old source side would (at least 4,096), and an update
-//!   whose search reaches the sink or spends that budget rebuilds, that is solves from zero,
-//!   with a reason;
+//!   residual graph, so the previous source side `S` can only grow. The index first searches only
+//!   from the new residual arcs that leave `S` (the idea of reusing the previous solution's search
+//!   trees in dynamic graph cuts, Kohli and Torr): if that search misses the sink, the previous
+//!   flow is still maximum and `S` grows by the nodes it reached, at a cost proportional to the
+//!   growth instead of a search over the whole source side ([`FlowStats::reused_cut`]); growing
+//!   the set path-copies only the trie paths to the new members and shares every other block.
+//!   Otherwise Dinic continues from the previous flow (often a few augmenting paths plus one
+//!   residual search proving maximality);
 //! * under the `Conservative` policy (default) any removal or capacity decrease rebuilds with a
-//!   reason; under `Dynamic` the flow on every pair whose new capacity is too small is cut back
-//!   first, then the net surplus of each node is rerouted along residual paths to a node with a
-//!   deficit or to a terminal, the remaining deficits are filled from a terminal, and Dinic
-//!   restores maximality.
+//!   reason; under `Dynamic` those that neither cut the flow nor close a residual arc between two
+//!   nodes of `S` leave the search above possible, `S` losing the removed nodes. Otherwise the
+//!   flow on every pair whose new capacity is too small is cut back first, then the net surplus of
+//!   each node is rerouted along residual paths to a node with a deficit or to a terminal, the
+//!   remaining deficits are filled from a terminal, and Dinic restores maximality;
+//! * a flow of value 0 leaves nothing to continue from, so an update that would run Dinic on one
+//!   rebuilds, that is solves from zero, with a reason: when the previous flow was 0 and the
+//!   search from the new arcs reaches the sink, or spends its budget (an eighth of the entries a
+//!   level search over the old source side would examine, at least 4,096), or `S` may have
+//!   shrunk; and when the repairs leave a flow of 0 and the sink can still be reached.
 //!
 //! The flow value and the cut are unique, so every incremental result equals a fresh build.
 //! Repairs whose rerouting searches exceed `max(4096, 4 (bound + 2m))` adjacency entries
@@ -76,7 +78,8 @@ pub struct FlowStats {
     /// Node pairs whose flow exceeded a reduced capacity and was cut back (dynamic policy).
     pub repaired_pairs: u64,
     /// Whether the previous minimum cut proved maximality after a local search from the new
-    /// residual arcs (insertions and capacity increases only; no Dinic phase ran).
+    /// residual arcs, so that no Dinic phase ran. Removals and decreases allow that if they
+    /// neither cut the flow nor close a residual arc within the source side (dynamic policy).
     pub reused_cut: bool,
     /// Trie nodes newly allocated by the update: copies of shared nodes and new nodes, a grown
     /// root included (incremental only; every other block is shared with the previous index).
@@ -224,7 +227,16 @@ impl Flows<'_> {
 /// Signals that an update exceeded its search budget.
 struct OverBudget;
 
-/// Outcome of the cut-reuse search of an update that only inserts arcs or raises capacities.
+/// A pair `x → y` whose capacity fell, both directions of an undirected edge listed.
+#[derive(Clone, Copy)]
+struct Reduction {
+    x: Handle,
+    y: Handle,
+    before: u64,
+    after: u64,
+}
+
+/// Outcome of the search from the residual arcs that leave the previous source side.
 enum Reuse {
     /// The search missed the sink: the previous flow is still maximum and the source side grows
     /// by these nodes.
@@ -284,13 +296,15 @@ impl<'a> Solver<'a> {
         }
     }
 
-    fn charge(&mut self, cost: usize) -> std::result::Result<(), OverBudget> {
-        self.stats.scanned_edges += cost as u64;
-        if self.stats.scanned_edges > self.budget {
-            Err(OverBudget)
-        } else {
-            Ok(())
+    /// Counts `entries` adjacency entries that the caller examines next. If they do not fit in the
+    /// budget, they are not counted and must not be examined.
+    fn charge(&mut self, entries: usize) -> std::result::Result<(), OverBudget> {
+        let total = self.stats.scanned_edges.saturating_add(entries as u64);
+        if total > self.budget {
+            return Err(OverBudget);
         }
+        self.stats.scanned_edges = total;
+        Ok(())
     }
 
     /// `(neighbor, capacity)` of the arcs leaving `x` (forward) or entering `x` (backward),
@@ -450,11 +464,11 @@ impl<'a> Solver<'a> {
         let mut queue = VecDeque::from([start]);
         let mut found = None;
         'search: while let Some(x) = queue.pop_front() {
-            // Charge every expansion, cached lists included: repairs run one search per
-            // rerouted path and must stay within the update's budget.
             let arcs = self.arcs(x, forward)?;
-            self.charge(arcs.len())?;
             for &(y, cap) in arcs.iter() {
+                // Every entry tested counts, those of cached lists included: repairs run one
+                // search per rerouted path and must stay within the update's budget.
+                self.charge(1)?;
                 // Forward: arc x → y with capacity cap. Backward: arc y → x with capacity cap.
                 let r = if forward {
                     self.residual(x, y, cap)
@@ -503,18 +517,30 @@ impl<'a> Solver<'a> {
         Ok(Some(path))
     }
 
-    /// Cuts the flow on every pair `(x, y, cap)` back to `cap` (the new capacity in that
-    /// direction), then restores conservation along residual paths. Cutting every pair first
-    /// lets the imbalances of one node cancel (a path whose arcs were all removed leaves none),
-    /// and by flow decomposition every remaining surplus has a residual path to a deficit or a
-    /// terminal, and every remaining deficit one from a terminal. `Ok(false)` if an imbalance
-    /// finds no such path.
-    fn repair(&mut self, pairs: &[(Handle, Handle, u64)]) -> std::result::Result<bool, OverBudget> {
+    /// Whether the previous flow stays feasible under `reductions` (no pair carries more than its
+    /// new capacity) and the source still reaches every remaining node of its source side `side`
+    /// (no residual arc from a node of it to a remaining one closes).
+    fn keeps_cut(&self, side: &PVec<Option<()>>, reductions: &[Reduction]) -> bool {
+        let on_side = |h: Handle| side.get(h as usize).is_some();
+        reductions.iter().all(|r| {
+            let after = self.residual(r.x, r.y, r.after);
+            let closes = after == 0 && self.residual(r.x, r.y, r.before) > 0;
+            let within = on_side(r.x) && on_side(r.y) && !self.removed.contains(&r.y);
+            after >= 0 && !(closes && within)
+        })
+    }
+
+    /// Cuts the flow on every reduced pair back to its new capacity, then restores conservation
+    /// along residual paths. Cutting every pair first lets the imbalances of one node cancel (a
+    /// path whose arcs were all removed leaves none), and by flow decomposition every remaining
+    /// surplus has a residual path to a deficit or a terminal, and every remaining deficit one from
+    /// a terminal. `Ok(false)` if an imbalance finds no such path.
+    fn repair(&mut self, reductions: &[Reduction]) -> std::result::Result<bool, OverBudget> {
         let (s, t) = (self.source, self.sink);
         // Net imbalance per node: positive when it now receives more than it sends.
         let mut imbalance: BTreeMap<Handle, i128> = BTreeMap::new();
-        for &(x, y, cap) in pairs {
-            let excess = self.flows.get(x, y) - i128::from(cap);
+        for &Reduction { x, y, after, .. } in reductions {
+            let excess = self.flows.get(x, y) - i128::from(after);
             if excess <= 0 {
                 continue;
             }
@@ -568,8 +594,9 @@ impl<'a> Solver<'a> {
         Ok(true)
     }
 
-    /// Net flow out of the source.
-    fn value(&mut self) -> u128 {
+    /// Net flow out of the source, which repairs can leave negative (flow that went round from the
+    /// sink to the source is all that is left).
+    fn value(&self) -> i128 {
         let s = self.source;
         let mut total: i128 = 0;
         let mut seen = HashSet::new();
@@ -589,7 +616,7 @@ impl<'a> Solver<'a> {
                 }
             }
         }
-        u128::try_from(total).expect("a maximum flow leaves the source")
+        total
     }
 }
 
@@ -634,16 +661,25 @@ impl MaxFlow {
         removed: &[Handle],
     ) -> Self {
         solver.budget = u64::MAX;
+        let nothing_left = solver.value() <= 0;
         let reached = match solver.maximize() {
             Ok(side) => side,
             Err(OverBudget) => unreachable!("Dinic phases run without a budget"),
         };
+        let value = u128::try_from(solver.value()).expect("a maximum flow leaves the source");
+        if solver.stats.mode == UpdateMode::Incremental && nothing_left && value > 0 {
+            solver.stats.mode = UpdateMode::Rebuild;
+            solver.stats.reason = Some(
+                "removals or decreases cut the whole previous flow and the source still reaches \
+                 the sink: solved from zero"
+                    .into(),
+            );
+        }
         let mut copies = CopyStats::default();
         let mut side = PVec::new();
         for h in reached {
             side.set(h as usize, Some(()), &mut copies);
         }
-        let value = solver.value();
         let (s, t) = (solver.source, solver.sink);
         let mut stats = solver.stats;
         let flows = solver.flows.commit(removed, &mut copies);
@@ -706,10 +742,10 @@ impl MaxFlow {
         }
     }
 
-    /// Insertions and capacity increases only (`increased` lists every arc whose residual
-    /// capacity grew, both directions for undirected edges): the previous flow stays feasible
-    /// and the previous source side `side` can only grow, by the nodes reachable from the new
-    /// residual arcs that leave it. Returns those nodes when the search misses the sink (no
+    /// Extends the previous source side `side`, all of which the source still reaches under the
+    /// previous flow ([`Solver::keeps_cut`]): it can only grow, by the nodes reachable from the
+    /// new residual arcs that leave it (`increased` lists every arc whose capacity grew, both
+    /// directions for undirected edges). Returns those nodes when the search misses the sink (no
     /// augmenting path exists, so the previous flow is still maximum). The search stops when it
     /// reaches the sink or when the solver's budget is spent.
     fn extend(
@@ -835,7 +871,7 @@ impl MaxFlow {
         }
         // `edges` is a hash map: sort so the search, and therefore the stats, are deterministic.
         increased.sort_unstable();
-        let mut repairs = Vec::new();
+        let mut reductions = Vec::new();
         let mut removed = Vec::new();
         match self.inner.policy {
             UpdatePolicy::Conservative => {
@@ -852,14 +888,20 @@ impl MaxFlow {
                 removed.sort_unstable();
                 let mut keys: Vec<_> = edges
                     .into_iter()
-                    .filter(|&((u, v), (b, a))| u != v && a.unwrap_or(0) < b.unwrap_or(0))
-                    .map(|((u, v), (_, a))| (u, v, a.unwrap_or(0)))
+                    .map(|((u, v), (b, a))| (u, v, b.unwrap_or(0), a.unwrap_or(0)))
+                    .filter(|&(u, v, before, after)| u != v && after < before)
                     .collect();
                 keys.sort_unstable();
-                for (u, v, cap) in keys {
-                    repairs.push((u, v, cap));
+                for (x, y, before, after) in keys {
+                    let r = Reduction {
+                        x,
+                        y,
+                        before,
+                        after,
+                    };
+                    reductions.push(r);
                     if !directed {
-                        repairs.push((v, u, cap));
+                        reductions.push(Reduction { x: y, y: x, ..r });
                     }
                 }
             }
@@ -868,12 +910,13 @@ impl MaxFlow {
         let inner = &self.inner;
         let terminals = (inner.source, inner.sink);
         let mut solver = Solver::new(target, terminals, &inner.flows, &removed, stats, budget);
-        if repairs.is_empty() && removed.is_empty() {
-            // A zero flow leaves nothing to continue from: once the sink is reachable, the update
-            // is a solve from zero. So its search gets a budget small against that solve (an
-            // eighth of a level search over the old source side) and the index rebuilds as soon
-            // as the search reaches the sink or spends the budget.
-            let zero = inner.value == 0;
+        // A zero flow leaves nothing to continue from: once the sink is reachable, the update is a
+        // solve from zero, and so is computing the source side anew.
+        let zero = inner.value == 0;
+        if solver.keeps_cut(&inner.side, &reductions) {
+            // The search of a zero flow gets a budget small against that solve (an eighth of a
+            // level search over the old source side), and the index rebuilds as soon as the search
+            // reaches the sink or spends the budget.
             if zero {
                 let limit = Self::zero_flow_budget(inner.side.len(), state);
                 solver.budget = solver.stats.scanned_edges.saturating_add(limit);
@@ -887,6 +930,9 @@ impl MaxFlow {
                     // The cut grows in place: only the trie paths to the new members are copied.
                     let mut side = inner.side.clone();
                     let mut copies = CopyStats::default();
+                    for &h in &removed {
+                        side.set(h as usize, None, &mut copies);
+                    }
                     for h in grown {
                         side.set(h as usize, Some(()), &mut copies);
                     }
@@ -924,11 +970,20 @@ impl MaxFlow {
                 }
                 // The sink is reachable: Dinic continues from the previous flow, reusing the
                 // adjacency lists read so far.
-                Reuse::Sink => return Ok(Self::finish(target, inner.policy, solver, &[])),
+                Reuse::Sink => return Ok(Self::finish(target, inner.policy, solver, &removed)),
             }
         }
+        if zero {
+            return self.rebuild(
+                target,
+                solver.stats,
+                "the previous flow was 0 and removals or decreases may have cut nodes off the \
+                 source side: solved from zero"
+                    .into(),
+            );
+        }
         // A failed repair rebuilds with the work it already did in the stats.
-        match solver.repair(&repairs) {
+        match solver.repair(&reductions) {
             Ok(true) => {}
             Ok(false) => {
                 return self.rebuild(

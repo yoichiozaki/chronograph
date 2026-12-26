@@ -547,6 +547,39 @@ fn local_indexes_match_recomputation() {
 }
 
 #[test]
+fn local_index_values_follow_the_rules_of_attributes_except_for_null() {
+    let nested = |levels: usize| (0..levels).fold(Value::Int(1), |v, _| Value::from(vec![v]));
+    let returning = |value: Value| move |_: &Snapshot, _: &str| Ok::<_, Error>(value.clone());
+    let mut g = Graph::directed();
+    g.add_node("a").unwrap();
+    let base = g.commit("one node");
+    assert!(g.set_node_attr("a", "k", nested(33)).is_err());
+    g.add_node("b").unwrap();
+    let next = g.commit("two nodes");
+    for (value, allowed) in [(nested(32), true), (nested(33), false), (Value::Null, true)] {
+        let built = LocalIndex::build(&base, 1, returning(value.clone()));
+        let index = LocalIndex::build(&base, 1, returning(Value::Int(0))).unwrap();
+        let moved = index.at(&next, returning(value.clone()));
+        if allowed {
+            assert_eq!(built.unwrap().value("a"), Some(value.clone()));
+            assert_eq!(moved.unwrap().value("b"), Some(value));
+        } else {
+            for result in [built, moved] {
+                let error = result.unwrap_err();
+                assert!(matches!(&error, Error::InvalidArgument(m) if m.contains("32 levels")));
+            }
+        }
+        // The old index still works.
+        assert_eq!(index.value("a"), Some(Value::Int(0)));
+        let moved = index.at(&next, returning(Value::Int(2))).unwrap();
+        assert_eq!(
+            (moved.value("a"), moved.value("b")),
+            (Some(0.into()), Some(2.into()))
+        );
+    }
+}
+
+#[test]
 fn local_updates_recompute_only_the_neighborhood() {
     let n = 2000;
     let ids: Vec<String> = (0..n).map(|i| format!("v{i:04}")).collect();

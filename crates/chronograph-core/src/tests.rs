@@ -795,6 +795,7 @@ fn a_version_without_history_shares_the_graph_and_releases_the_past() {
     let tip = g.commit("tip");
     let cut = tip.without_history();
     assert!(cut.state().nodes.ptr_eq(&tip.state().nodes));
+    assert!(std::ptr::eq(cut.message(), tip.message()) && cut.message() == "tip");
     paths = paths.at(&tip).unwrap().at(&cut).unwrap();
     drop((root, tip, g));
     assert!(
@@ -847,6 +848,61 @@ fn a_version_without_history_shares_the_graph_and_releases_the_past() {
 }
 
 #[test]
+fn a_cut_off_history_is_not_walked_for_the_versions_after_the_cut() {
+    use crate::graph::work::{LINKS_FOLLOWED as LINKS, PATH_ENTRIES, SORTED_NODE_LISTS, take};
+    let mut g = Graph::undirected();
+    g.add_nodes(["a", "b"]).unwrap();
+    g.add_edge("a", "b", 1).unwrap();
+    let mut old = g.commit("root");
+    for _ in 0..2000 {
+        old = g.commit("");
+    }
+    let one = |_: &Snapshot, _: &str| Ok::<_, Error>(Value::Int(1));
+    let local = LocalIndex::build(&old, 1, one).unwrap();
+    let ranks = PageRankIndex::build(&old, 0.85, 1e-6).unwrap();
+    let cut = old.without_history();
+    let mut w = cut.branch();
+    let [_, _, later] = [2, 3, 4].map(|weight| {
+        w.set_weight("a", "b", weight).unwrap();
+        w.commit("after the cut")
+    });
+    for (target, links) in [(&cut, 0), (&later, 3)] {
+        for (a, b) in [(&old, target), (target, &old)] {
+            take(&SORTED_NODE_LISTS);
+            take(&PATH_ENTRIES);
+            take(&LINKS);
+            let changes = diff(a, b).unwrap();
+            let walked = (take(&LINKS), take(&PATH_ENTRIES));
+            assert_eq!(walked, (links, links));
+            assert_eq!(take(&SORTED_NODE_LISTS), 0, "composed, not compared");
+            assert_eq!(changes.len(), usize::from(links > 0));
+            assert_eq!(changes, diff_by_content(a, b).unwrap());
+        }
+        take(&LINKS);
+        let moved = local.at(target, one).unwrap();
+        assert_eq!(moved.stats().recomputed, 2 * usize::from(links > 0));
+        assert_eq!(take(&LINKS), links);
+        let moved = ranks.at(target).unwrap();
+        assert_eq!(
+            (moved.mode(), moved.stats().pushes),
+            (UpdateMode::Incremental, 0)
+        );
+        assert_eq!(take(&LINKS), links);
+    }
+    // Two histories without a connection: known at the newer root, whichever side is deeper.
+    assert_eq!(common_ancestor(&old, &later), Err(Error::UnrelatedLineage));
+    assert!(diff_since_common_ancestor(&later, &old).is_err());
+    assert_eq!(take(&LINKS), 3 + 3);
+    assert!(!old.is_ancestor_of(&later) && !later.is_ancestor_of(&old));
+    assert_eq!(take(&LINKS), 0);
+    // Siblings at the end of a long history: their own commits only.
+    let (x, y) = (old.branch().commit("x"), old.branch().commit("y"));
+    assert!(diff(&x, &y).unwrap().is_empty());
+    assert_eq!(common_ancestor(&y, &x), Ok(old.version_id()));
+    assert_eq!(take(&LINKS), 2 + 2);
+}
+
+#[test]
 fn a_merge_keeps_the_version_it_merged_alive_until_it_is_dropped() {
     let base = tokyo();
     let mut side = base.branch();
@@ -865,6 +921,41 @@ fn a_merge_keeps_the_version_it_merged_alive_until_it_is_dropped() {
     assert!(ours.inner.meta.merged.is_none() && undone.inner.meta.merged.is_none());
     drop((merged, undone));
     assert!(weak_theirs.upgrade().is_none());
+}
+
+#[test]
+fn storage_footprints_count_merged_histories_once() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b"]).unwrap();
+    g.add_edge("a", "b", 1).unwrap();
+    let start = g.commit("start");
+    let history = |s: &Snapshot, base: &Snapshot| s.storage_footprint(base).history_bytes;
+    // A version merged into the base already, and one more commit on the same branch.
+    let mut early = start.branch();
+    let first = early.commit(&"f".repeat(1000));
+    let base = merge(&start, &first, "").unwrap();
+    let plain = history(&base.branch().commit(""), &base);
+    // The side branch goes on from the merged version: 3 more commits with large messages.
+    let mut side = first.branch();
+    let sides = [2000, 3000, 4000].map(|n| {
+        side.add_node(&n.to_string()).unwrap();
+        side.commit(&"s".repeat(n))
+    });
+    let costs = [&sides[0], &sides[1], &sides[2]].map(|s| history(s, &first));
+    assert!(costs[0] > 2000 && costs[2] > costs[1] + 4000);
+    // One merge keeps the first two of them, the next one the third, and a merge of an old
+    // version nothing new.
+    let one = merge(&base, &sides[1], "").unwrap();
+    let delta = history(&one, &base) - costs[1];
+    assert!((plain..plain + 200).contains(&delta), "{delta}");
+    let two = merge(&one, &sides[2], "").unwrap();
+    let three = merge(&two, &sides[0], "").unwrap();
+    let all = costs[2] + 3 * plain;
+    let kept = history(&three, &base);
+    assert!((all..all + 3 * 200).contains(&kept), "{kept}, {all}");
+    assert_eq!(history(&three, &two), plain);
+    // Not an ancestor: nothing is attributed to the history.
+    assert_eq!(history(&sides[2], &base), 0);
 }
 
 #[test]
@@ -1149,6 +1240,130 @@ fn edge_attribute_batches_rebuild_each_owner_bucket_once() {
     }
 }
 
+/// Edges and weights changed in one batch, and nodes removed in one, rebuild every bucket of a
+/// remaining node once, whatever the number of changes at it.
+#[test]
+fn batches_at_a_hub_rebuild_its_buckets_once() {
+    use crate::graph::work::{EDGE_ATTR_ENTRIES_WRITTEN as WRITTEN, take};
+    let n = 1000usize;
+    for (directed, multi) in [(true, false), (false, false), (true, true), (false, true)] {
+        let ids: Vec<String> = (0..=n).map(|i| format!("leaf{i:04}")).collect();
+        let mut g = if multi {
+            Graph::new_multi(directed)
+        } else {
+            Graph::new(directed)
+        };
+        g.add_node("hub").unwrap();
+        g.add_nodes(&ids).unwrap();
+        // A star with a path through its leaves, every edge with attributes.
+        let spokes = ids.iter().map(|x| ("hub", x.as_str(), 3));
+        let path = ids.windows(2).map(|x| (x[0].as_str(), x[1].as_str(), 1));
+        let edges: Vec<(&str, &str, u64)> = spokes.chain(path).collect();
+        let k = [("k", Value::Int(1))];
+        if multi {
+            g.add_parallel_edges(
+                edges
+                    .iter()
+                    .map(|&(u, v, w)| (u, v, Some("e"), w, k.clone())),
+            )
+            .unwrap();
+        } else {
+            g.add_edges(edges.iter().copied()).unwrap();
+            g.set_edge_attrs(edges.iter().map(|&(u, v, _)| (u, v, "k", Value::Int(1))))
+                .unwrap();
+        }
+        let base = g.commit("base");
+        let written = |w: &Graph| {
+            let s = w.storage_stats();
+            (s.buckets_rebuilt, s.bucket_entries_written)
+        };
+        take(&WRITTEN);
+        let mut w = base.branch();
+        w.remove_nodes(&ids[1..]).unwrap();
+        // The hub keeps its edge to the first leaf, which loses the edge to the second one.
+        assert_eq!(take(&WRITTEN), 1);
+        assert_eq!(written(&w), if directed { (2, 1) } else { (2, 2) });
+        let tip = w.commit("pruned");
+        assert_eq!((tip.node_count(), tip.edge_count()), (2, 1));
+        let removed = diff(&base, &tip).unwrap();
+        assert_eq!(
+            (removed.removed_nodes.len(), removed.removed_edges.len()),
+            (n, 2 * n)
+        );
+        assert_eq!(removed.edge_attr_changes.len(), 2 * n);
+        let mut back = tip.branch();
+        back.apply_diff(&removed.inverse()).unwrap();
+        assert_eq!(back.commit("base").to_bytes(), base.to_bytes());
+        assert_eq!(tip.parent().unwrap().to_bytes(), base.to_bytes());
+        if multi {
+            continue;
+        }
+        // Half of the spokes: the hub's bucket once (its remaining entries), each leaf's once.
+        let half = || ids.iter().step_by(2).map(|x| ("hub", x.as_str()));
+        let leaves = half().count() as u64;
+        let mut w = base.branch();
+        w.remove_edges(half()).unwrap();
+        let (rebuilt, entries) = written(&w);
+        assert_eq!(rebuilt, leaves + 1);
+        assert!(entries <= n as u64 + 2 * leaves, "{entries}");
+        let mut w = base.branch();
+        w.set_weights(half().map(|(u, v)| (u, v, 9))).unwrap();
+        let (rebuilt, entries) = written(&w);
+        assert_eq!(rebuilt, leaves + 1);
+        assert!(entries <= n as u64 + 1 + 3 * leaves, "{entries}");
+    }
+}
+
+#[test]
+fn removed_node_batches_match_a_model() {
+    use std::collections::BTreeSet;
+    let mut rng = 3;
+    for round in 0..60 {
+        let directed = round % 2 == 0;
+        let ids: Vec<String> = (0..12).map(|i| format!("{:02}", i * 5 % 12)).collect();
+        let mut g = Graph::new(directed);
+        g.add_nodes(&ids).unwrap();
+        let mut edges = BTreeMap::new();
+        for _ in 0..50 {
+            let (u, v) = (
+                splitmix(&mut rng) as usize % 12,
+                splitmix(&mut rng) as usize % 12,
+            );
+            let (u, v) = if directed || ids[u] <= ids[v] {
+                (u, v)
+            } else {
+                (v, u)
+            };
+            edges.insert((ids[u].clone(), ids[v].clone()), splitmix(&mut rng) % 9);
+        }
+        g.add_edges(edges.iter().map(|((u, v), &w)| (u.as_str(), v.as_str(), w)))
+            .unwrap();
+        let base = g.commit("base");
+        let doomed: BTreeSet<String> = (0..1 + splitmix(&mut rng) % 8)
+            .map(|_| ids[splitmix(&mut rng) as usize % 12].clone())
+            .collect();
+        let nodes: BTreeSet<String> = ids
+            .iter()
+            .filter(|n| !doomed.contains(*n))
+            .cloned()
+            .collect();
+        g.remove_nodes(doomed.iter().rev()).unwrap();
+        let tip = g.commit("fewer nodes");
+        let mut left = edges.clone();
+        left.retain(|(u, v), _| nodes.contains(u) && nodes.contains(v));
+        assert_matches_model(&tip, &left, &nodes);
+        assert_eq!(
+            diff(&base, &tip).unwrap().removed_edges.len(),
+            edges.len() - left.len()
+        );
+        assert_matches_model(
+            &tip.parent().unwrap(),
+            &edges,
+            &ids.iter().cloned().collect(),
+        );
+    }
+}
+
 #[test]
 fn rebuilding_an_ancestor_rebuilds_each_bucket_once() {
     use crate::graph::work::{EDGE_ATTR_ENTRIES_WRITTEN as WRITTEN, take};
@@ -1236,6 +1451,141 @@ fn sparse_node_insertions_into_an_empty_version_build_no_dense_array() {
     assert_eq!(diff(&full, &two).unwrap().removed_nodes.len(), n - 2);
 }
 
+/// Interns `n` IDs in the lineage of `s` on a branch that is dropped at once.
+fn intern_elsewhere(s: &Snapshot, n: usize) {
+    let mut sibling = s.branch();
+    sibling
+        .add_nodes((0..n).map(|i| format!("{:05}", i * 7919 % 100_003)))
+        .unwrap();
+}
+
+#[test]
+fn ordering_neighbors_ranks_no_handles_that_other_branches_interned() {
+    use crate::graph::work::{RANK_SLOTS, take};
+    let mut g = Graph::directed();
+    g.add_nodes(["b", "a"]).unwrap();
+    let base = g.commit("two nodes");
+    intern_elsewhere(&base, 5000);
+    take(&RANK_SLOTS);
+    let mut w = base.branch();
+    w.add_edges([("a", "b", 1)]).unwrap();
+    assert_eq!(take(&RANK_SLOTS), 2);
+    // The table serves every later computation on versions of these two nodes.
+    let s = w.commit("one edge");
+    w.remove_edge("a", "b").unwrap();
+    w.add_edges([("a", "b", 2), ("b", "b", 3)]).unwrap();
+    assert_eq!(topological_sort(&s).unwrap(), ["a".into(), "b".into()]);
+    assert_eq!(algorithms::compressed_adjacency(&s).out_targets(), [1]);
+    assert_eq!(sssp(&s, "a").unwrap().distance_to("b"), Ok(Some(1)));
+    assert_eq!(take(&RANK_SLOTS), 0);
+}
+
+#[test]
+fn a_small_branch_with_a_late_id_ranks_and_indexes_its_own_nodes_only() {
+    use crate::graph::work::{INDEX_SLOTS, RANK_SLOTS, take};
+    let mut g = Graph::undirected();
+    g.add_nodes(["b", "a"]).unwrap();
+    g.add_edges([("a", "b", 1)]).unwrap();
+    let base = g.commit("two nodes");
+    intern_elsewhere(&base, 5000);
+    let mut w = base.branch();
+    w.add_node("0").unwrap();
+    let s = w.commit("a late one");
+    assert_eq!((s.node_count(), s.state().bound), (3, 5003));
+    take(&RANK_SLOTS);
+    take(&INDEX_SLOTS);
+    let csr = algorithms::compressed_adjacency(&s);
+    assert_eq!(csr.out_targets(), [2, 1]);
+    assert_eq!((take(&RANK_SLOTS), take(&INDEX_SLOTS)), (0, 3));
+    // Where most handles are nodes, the array and the table cover all of them.
+    let full = Snapshot::from_bytes(&s.to_bytes()).unwrap();
+    algorithms::compressed_adjacency(&full);
+    assert_eq!((take(&RANK_SLOTS), take(&INDEX_SLOTS)), (3, 3));
+}
+
+/// Results on a version that uses few of the handles below its bound equal those on a compacted
+/// copy, whether ties and neighbors are ordered by ranks or by comparing IDs.
+#[test]
+fn versions_with_scattered_handles_give_the_results_of_a_compacted_copy() {
+    let mut rng = 11;
+    for round in 0..24 {
+        let directed = round % 2 == 0;
+        let mut g = Graph::new(directed);
+        g.add_nodes(["m", "c", "x"]).unwrap();
+        let root = g.commit("root");
+        let mut w = root.branch();
+        // Two scattered groups of late IDs.
+        intern_elsewhere(&root, 300);
+        w.add_nodes(["z", "B", "k"]).unwrap();
+        intern_elsewhere(&root, 900);
+        w.add_nodes(["é", "a", "mm"]).unwrap();
+        let ids = ["m", "c", "x", "z", "B", "k", "é", "a", "mm"];
+        for _ in 0..16 {
+            let (u, v) = (splitmix(&mut rng) % 9, splitmix(&mut rng) % 9);
+            // Acyclic if directed, for the topological order.
+            let (u, v) = if directed && u >= v { (v, u) } else { (u, v) };
+            let (u, v) = (ids[u as usize], ids[v as usize]);
+            if u != v && !w.has_edge(u, v) {
+                let cost = Value::Float((splitmix(&mut rng) % 4) as f64);
+                w.add_edge_with_attrs(u, v, splitmix(&mut rng) % 3, [("cost", cost)])
+                    .unwrap();
+            }
+        }
+        let s = w.commit("scattered");
+        let compact = Snapshot::from_bytes(&s.to_bytes()).unwrap();
+        assert_eq!((s.state().bound, compact.state().bound), (909, 9));
+        let csr = |s: &Snapshot| {
+            let c = algorithms::compressed_adjacency(s);
+            let out = (c.ids().to_vec(), c.out_offsets().to_vec());
+            let arcs = (c.out_targets().to_vec(), c.out_weights().to_vec());
+            (out, arcs, c.in_sources().to_vec())
+        };
+        assert_eq!(csr(&s), csr(&compact), "round {round}");
+        let paths = |s: &Snapshot| {
+            let p = ShortestPaths::build(s, "m").unwrap();
+            ids.map(|id| (p.distance_to(id).unwrap(), p.path_to(id).unwrap()))
+        };
+        assert_eq!(paths(&s), paths(&compact), "round {round}");
+        assert_eq!(label_propagation(&s, 5), label_propagation(&compact, 5));
+        let scores = |s: &Snapshot| pagerank(s, PageRankOptions::new()).unwrap();
+        assert_eq!(scores(&s), scores(&compact));
+        let costs = |s: &Snapshot| {
+            algorithms::single_source_dijkstra_path_length(s, "m", "cost", None).unwrap()
+        };
+        assert_eq!(costs(&s), costs(&compact));
+        let twice = |s: &Snapshot| algorithms::compose(s, s).unwrap().to_bytes();
+        assert_eq!(twice(&s), twice(&compact));
+        if directed {
+            assert_eq!(topological_sort(&s), topological_sort(&compact));
+        } else {
+            let forest = minimum_spanning_forest(&s).unwrap();
+            assert_eq!(Ok(&forest), minimum_spanning_forest(&compact).as_ref());
+            assert_eq!(spanning_forest(&s).unwrap().edges(), forest);
+        }
+        let text = "MATCH (a)-[e]-(b) RETURN id(a), id(b)";
+        let rows = |s: &Snapshot| query(s, text, &Default::default()).unwrap();
+        assert_eq!(rows(&s), rows(&compact));
+    }
+}
+
+#[test]
+fn a_union_of_rdf_graphs_lists_scattered_nodes_in_id_order() {
+    let root = Graph::new_multi(true).commit("empty");
+    intern_elsewhere(&root, 1000);
+    let mut w = root.branch();
+    let quads = "PREFIX : <http://example.org/>
+                 :g1 { :z :p :b . :a :p :c . :a :p :b } :g2 { :a :p :c . :z :p :a }";
+    rdf::load_into(&mut w, quads, rdf::Format::TriG, &Default::default()).unwrap();
+    let s = w.commit("scattered");
+    assert!(s.tie_ranks(true).is_none());
+    let compact = Snapshot::from_bytes(&s.to_bytes()).unwrap();
+    let text = "PREFIX : <http://example.org/>
+                SELECT ?s ?o FROM :g1 FROM :g2 { ?s :p ?o }";
+    let rows = |s: &Snapshot| sparql::query(s, text, &Default::default()).unwrap();
+    assert_eq!(rows(&s).solutions().unwrap().len(), 4);
+    assert_eq!(rows(&s), rows(&compact));
+}
+
 #[test]
 fn composite_edits_move_only_the_keys_they_touch_into_the_pending_set() {
     use crate::graph::work::{PENDING_ENTRIES_MOVED as MOVED, take};
@@ -1257,20 +1607,85 @@ fn composite_edits_move_only_the_keys_they_touch_into_the_pending_set() {
 
         let mut m = Graph::new_multi(true);
         m.add_nodes((0..k).map(|i| i.to_string())).unwrap();
-        let mbase = m.commit("nodes");
+        for i in 0..k {
+            let n = i.to_string();
+            m.add_parallel_edge(&n, &n, Some("x"), 2, NO_ATTRS).unwrap();
+        }
+        let mbase = m.commit("loops");
         let mut w = mbase.branch();
         take(&MOVED);
         for i in 0..k {
             let n = i.to_string();
-            w.add_parallel_edge(&n, &n, Some("x"), 1, Vec::<(&str, Value)>::new())
-                .unwrap();
+            w.set_parallel_edge(&n, &n, "x", 1, NO_ATTRS).unwrap();
         }
         assert_eq!(take(&MOVED), 2 * k);
-        let tip = w.commit("loops");
+        let tip = w.commit("cheaper loops");
         let d = diff(&mbase, &tip).unwrap();
-        assert_eq!(tip.parallel_edge_count().unwrap(), k);
-        assert_eq!((d.added_edges.len(), d.edge_attr_changes.len()), (k, k));
+        assert_eq!((d.weight_changes.len(), d.edge_attr_changes.len()), (k, k));
     }
+}
+
+const NO_ATTRS: [(&str, Value); 0] = [];
+
+#[test]
+fn a_batch_of_parallel_edges_writes_each_pair_once() {
+    use crate::graph::work::{
+        EDGE_ATTR_ENTRIES_WRITTEN as ENTRIES, EDGE_ATTRS_WRITTEN as RECORDS, RECORD_DECODES, take,
+    };
+    let k = 400usize;
+    for directed in [true, false] {
+        let mut g = Graph::new_multi(directed);
+        g.add_nodes(["a", "b", "c"]).unwrap();
+        g.add_parallel_edge("a", "b", Some("old"), 7, NO_ATTRS)
+            .unwrap();
+        let base = g.commit("base");
+        let mut w = base.branch();
+        for c in [&ENTRIES, &RECORDS, &RECORD_DECODES] {
+            take(c);
+        }
+        // Half of the edges join a pair that has one, half connect a new pair.
+        let keys = w
+            .add_parallel_edges((0..2 * k).map(|i| {
+                let v = if i % 2 == 0 { "b" } else { "c" };
+                ("a", v, None::<&str>, (2 * k - i) as u64, NO_ATTRS)
+            }))
+            .unwrap();
+        assert_eq!((&*keys[2 * k - 2], &*keys[2 * k - 1]), ("400", "399"));
+        let written = |w: &Graph| {
+            let s = w.storage_stats();
+            (s.buckets_rebuilt, s.bucket_entries_written)
+        };
+        // Both pairs belong to `a`: one attribute bucket with two entries, and one record map per
+        // pair. The adjacency buckets change once for the new minimum and once for the new edge.
+        assert_eq!(
+            (take(&RECORDS), take(&ENTRIES), take(&RECORD_DECODES)),
+            (2 * k + 1, 2, 0)
+        );
+        assert_eq!(written(&w), (4, 5));
+        assert_eq!((w.weight("a", "b"), w.weight("a", "c")), (Ok(2), Ok(1)));
+        // More expensive parallel edges leave the projected edge alone.
+        w.add_parallel_edges((0..k).map(|_| ("a", "b", None::<&str>, 9, NO_ATTRS)))
+            .unwrap();
+        assert_eq!(written(&w), (4, 5));
+        assert_eq!((take(&RECORDS), take(&ENTRIES)), (2 * k + 1, 2));
+        let s = w.commit("batch");
+        assert_eq!(s.parallel_edge_count(), Ok(3 * k + 1));
+        assert_eq!(diff(&base, &s).unwrap().edge_attr_changes.len(), 3 * k);
+    }
+}
+
+#[test]
+fn a_statement_that_creates_parallel_edges_writes_their_pair_once() {
+    use crate::graph::work::{EDGE_ATTRS_WRITTEN as RECORDS, take};
+    let mut g = Graph::new_multi(true);
+    g.add_nodes(["a", "b"]).unwrap();
+    g.add_parallel_edge("a", "b", None, 3, NO_ATTRS).unwrap();
+    take(&RECORDS);
+    let text = "MATCH (a), (b) WHERE id(a) = 'a' AND id(b) = 'b' \
+                UNWIND range(1, 50) AS i CREATE (a)-[:R {i: i}]->(b)";
+    crate::execute(&mut g, text, &Default::default()).unwrap();
+    assert_eq!(take(&RECORDS), 51);
+    assert_eq!(g.commit("").parallel_edge_count(), Ok(51));
 }
 
 #[test]
@@ -1315,6 +1730,206 @@ fn transactions_merge_into_or_restore_the_pending_set() {
         (1, 1)
     );
     assert!(base.has_node("a") && !base.has_node("x"));
+}
+
+#[test]
+fn a_failed_transaction_takes_back_only_the_ids_that_nobody_else_interned() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b"]).unwrap();
+    let base = g.commit("base");
+    let symbols = &base.inner.lineage.symbols;
+    let ids = |s: &Snapshot| s.nodes().iter().map(|n| n.to_string()).collect::<Vec<_>>();
+    let (mut w, mut sibling) = (base.branch(), base.branch());
+    w.add_node("pending").unwrap();
+    let failed = w.transaction(|g| {
+        g.add_nodes(["t1", "shared", "t2"])?;
+        sibling.add_nodes(["shared", "own"])?;
+        // A nested failure takes back its own IDs only.
+        let nested = g.transaction(|g| {
+            g.add_nodes(["t3", "t4"])?;
+            g.add_node("t1")
+        });
+        assert_eq!(nested, Err(Error::NodeExists("t1".into())));
+        assert_eq!(
+            (symbols.lookup("t3"), symbols.lookup("t1")),
+            (None, Some(3))
+        );
+        g.add_nodes(["t5"])?;
+        g.add_edges([("a", "t1", 1), ("a", "t5", 1), ("t2", "a", 1)])?;
+        g.add_node("a")
+    });
+    assert_eq!(failed, Err(Error::NodeExists("a".into())));
+    // a, b, pending, shared and own are left.
+    assert_eq!(symbols.len(), 5);
+    assert!(
+        ["t1", "t2", "t3", "t4", "t5"]
+            .iter()
+            .all(|t| symbols.lookup(t).is_none())
+    );
+    // New IDs take the handles that became free; every version keeps its own names.
+    w.transaction(|g| g.add_nodes(["n1", "n2", "n3"])).unwrap();
+    w.add_edges([
+        ("a", "n3", 1),
+        ("a", "n1", 2),
+        ("a", "n2", 3),
+        ("a", "b", 4),
+    ])
+    .unwrap();
+    let (tip, other) = (w.commit("tip"), sibling.commit("sibling"));
+    assert_eq!(ids(&tip), ["a", "b", "n1", "n2", "n3", "pending"]);
+    assert_eq!(ids(&other), ["a", "b", "own", "shared"]);
+    assert_eq!(ids(&base), ["a", "b"]);
+    assert_eq!((symbols.len(), tip.state().bound), (8, 8));
+    let neighbors = |s: &Snapshot| s.neighbors("a").unwrap();
+    let compact = Snapshot::from_bytes(&tip.to_bytes()).unwrap();
+    assert_eq!(neighbors(&tip), neighbors(&compact));
+    assert_eq!(diff(&base, &tip).unwrap().added_nodes.len(), 4);
+}
+
+#[test]
+fn a_failed_update_request_takes_back_every_id_it_interned() {
+    let s = rdf::parse(
+        "<urn:a> <urn:p> <urn:b> .",
+        rdf::Format::NTriples,
+        &Default::default(),
+        "",
+    )
+    .unwrap();
+    let symbols = &s.inner.lineage.symbols;
+    let update = |g: &mut Graph, text: &str| sparql::update(g, text, &Default::default());
+    let pending = "INSERT DATA { <urn:b> <urn:p> <urn:early> . _:x <urn:p> <urn:b> }";
+    let mut twin = s.branch();
+    update(&mut twin, pending).unwrap();
+    let mut w = s.branch();
+    update(&mut w, pending).unwrap();
+    let interned = symbols.len();
+    // Many IDs, one of them a blank node whose label the workspace already uses.
+    let many: String = (0..3000)
+        .map(|i| format!("<urn:z{i}> <urn:p> <urn:b> ."))
+        .collect();
+    let request = format!(
+        "INSERT DATA {{ {many} _:x <urn:q> <urn:b> }} ;
+         INSERT {{ ?s <urn:r> <urn:later> }} WHERE {{ ?s <urn:q> ?o }} ;
+         DROP GRAPH <urn:missing>"
+    );
+    assert!(update(&mut w, &request).is_err());
+    assert_eq!(symbols.len(), interned);
+    // The pending changes are intact, and the next ID gets the handle it would have got.
+    update(&mut w, "INSERT DATA { <urn:b> <urn:p> <urn:c> }").unwrap();
+    let after = w.commit("");
+    assert_eq!(after.state().bound, interned + 1);
+    update(&mut twin, "INSERT DATA { <urn:b> <urn:p> <urn:c> }").unwrap();
+    assert_eq!(after.to_bytes(), twin.commit("").to_bytes());
+    assert_eq!(symbols.len(), interned + 1);
+    // Without the failing operation the request keeps its IDs.
+    let request = request.replace("DROP GRAPH", "DROP SILENT GRAPH");
+    update(&mut w, &request).unwrap();
+    assert!(symbols.lookup("urn:z2999").is_some() && symbols.lookup("urn:later").is_some());
+}
+
+#[test]
+fn a_rejected_amend_takes_back_the_ids_of_its_correction() {
+    let history = || {
+        let mut g = Graph::directed();
+        g.add_nodes(["a", "b"]).unwrap();
+        g.add_edge("a", "b", 1).unwrap();
+        let root = g.commit("root");
+        g.set_weight("a", "b", 2).unwrap();
+        let later = g.commit("later");
+        (g, root, later)
+    };
+    let (mut g, root, later) = history();
+    let symbols = &root.inner.lineage.symbols;
+    let mut correction = GraphDiff {
+        added_nodes: (0..5000).map(|i| format!("new{i}").into()).collect(),
+        weight_changes: vec![("a".into(), "b".into(), 1, 3)],
+        ..GraphDiff::default()
+    };
+    let amended =
+        |tip: &Snapshot, changes: &GraphDiff| amend(tip, root.version_id(), changes, "correction");
+    let failed = amended(&later, &correction);
+    assert!(
+        matches!(failed, Err(Error::ReplayConflict { .. })),
+        "{failed:?}"
+    );
+    assert_eq!(symbols.len(), 2);
+    // The next version has the storage bound and the labels of a lineage without the failure.
+    let (mut control, ..) = history();
+    let paths = sssp(&later, "a").unwrap();
+    let [next, twin] = [&mut g, &mut control].map(|g| {
+        g.add_nodes((0..500).map(|i| i.to_string())).unwrap();
+        g.add_edges((0..500).map(|i| ("a".to_string(), i.to_string(), 1)))
+            .unwrap();
+        g.commit("next")
+    });
+    assert_eq!((next.state().bound, twin.state().bound), (502, 502));
+    assert!(paths.at(&next).unwrap().stats().densified);
+    // A correction that applies interns its IDs once.
+    correction.weight_changes.clear();
+    for _ in 0..2 {
+        let tip = amended(&next, &correction).unwrap();
+        assert_eq!((tip.node_count(), symbols.len()), (5502, 5502));
+    }
+}
+
+/// Threads run transactions, half of which fail, on branches of one lineage and share many IDs.
+/// Every version has the content of a model, and the lineage holds the IDs of successes only.
+#[test]
+fn concurrent_transactions_keep_versions_intact_and_no_id_of_a_failure() {
+    use std::collections::BTreeSet;
+    let mut g = Graph::directed();
+    g.add_node("hub").unwrap();
+    let base = g.commit("base");
+    let work = |thread: u64| {
+        let mut rng = thread;
+        let mut w = base.branch();
+        let mut kept = BTreeSet::from(["hub".to_string()]);
+        for round in 0..150 {
+            let mut fresh = BTreeSet::new();
+            for _ in 0..1 + splitmix(&mut rng) % 12 {
+                let own = splitmix(&mut rng).is_multiple_of(3);
+                let i = splitmix(&mut rng) % 400;
+                fresh.insert(if own {
+                    format!("{i}-of-{thread}")
+                } else {
+                    format!("s{i}")
+                });
+            }
+            let fresh: Vec<String> = fresh.difference(&kept).cloned().collect();
+            let fails = splitmix(&mut rng).is_multiple_of(2);
+            let out = w.transaction(|g| {
+                g.add_nodes(&fresh)?;
+                g.add_edges(fresh.iter().map(|n| ("hub", n.as_str(), 1)))?;
+                if fails { g.add_node("hub") } else { Ok(()) }
+            });
+            assert_eq!(out.is_err(), fails);
+            if !fails {
+                kept.extend(fresh);
+            }
+            if round % 10 == 9 {
+                let s = w.commit("");
+                let nodes: Vec<Arc<str>> = kept.iter().map(|n| n.as_str().into()).collect();
+                assert_eq!(s.nodes(), nodes);
+                let hub: Vec<Arc<str>> = s
+                    .neighbors("hub")
+                    .unwrap()
+                    .into_iter()
+                    .map(|n| n.0)
+                    .collect();
+                assert!(hub.iter().eq(nodes.iter().filter(|n| &***n != "hub")));
+                assert!(algorithms::compressed_adjacency(&s).ids().iter().eq(&nodes));
+            }
+        }
+        kept
+    };
+    let kept: BTreeSet<String> = std::thread::scope(|scope| {
+        let threads: Vec<_> = (1..=6).map(|t| scope.spawn(move || work(t))).collect();
+        let sets = threads.into_iter().map(|t| t.join().unwrap());
+        sets.flatten().collect()
+    });
+    let symbols = &base.inner.lineage.symbols;
+    assert_eq!(symbols.len(), kept.len());
+    assert!(kept.iter().all(|n| symbols.lookup(n).is_some()));
 }
 
 #[test]

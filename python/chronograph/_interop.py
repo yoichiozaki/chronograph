@@ -9,9 +9,10 @@ from __future__ import annotations
 import os
 import secrets
 import types
-from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
+from itertools import islice
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, TypeVar, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, TypeVar, cast, runtime_checkable
 
 from chronograph._errors import DuplicateEdgeError, DuplicateNodeError, EdgeExistsError, InvalidValueError
 from chronograph._native import Graph, Snapshot
@@ -203,11 +204,10 @@ def from_edges(
     graph = Graph(directed=directed, multigraph=multigraph)
     size = _CHUNK
     known: set[str] = set()
-    # The staged chunk: the nodes it introduces, its edges and their attributes (multigraphs:
-    # one entry per edge, None for none; simple graphs: the edges with any).
+    # The staged chunk: the nodes it introduces, its edges (multigraphs: with their attributes, the
+    # keys being automatic) and the attributes of a simple graph's edges.
     new_nodes: list[str] = []
-    triples: list[tuple[Any, Any, Any]] = []
-    extras: list[Any] = []
+    staged: list[tuple[Any, ...]] = []
     attributes: dict[tuple[Any, Any], Any] = {}
 
     def note(node: Any) -> None:
@@ -219,19 +219,17 @@ def from_edges(
         if new_nodes:
             graph.add_nodes(new_nodes)
             new_nodes.clear()
-        if multigraph:
-            for (u, v, w), attrs in zip(triples, extras, strict=True):
-                graph.add_parallel_edge(u, v, w, attrs)
-            extras.clear()
-        elif triples:
+        if multigraph and staged:
+            graph.add_parallel_edges(cast("list[tuple[str, str, None, int, Any]]", staged))
+        elif staged:
             try:
-                graph.add_edges(triples)
+                graph.add_edges(cast("list[tuple[str, str, int]]", staged))
             except EdgeExistsError as exc:
                 raise _repeated(exc) from None
             if attributes:
                 graph.set_edge_attributes(attributes)
                 attributes.clear()
-        triples.clear()
+        staged.clear()
 
     for node in nodes:
         if not isinstance(node, str):
@@ -258,12 +256,13 @@ def from_edges(
         u, v = _exact_id(u), _exact_id(v)
         note(u)
         note(v)
-        triples.append((u, v, w))
         if multigraph:
-            extras.append(attrs)
-        elif attrs is not None:
-            attributes[(u, v)] = attrs
-        if len(triples) >= size:
+            staged.append((u, v, None, w, attrs))
+        else:
+            staged.append((u, v, w))
+            if attrs is not None:
+                attributes[(u, v)] = attrs
+        if len(staged) >= size:
             flush()
     flush()
     return graph.commit(message)
@@ -313,10 +312,17 @@ def from_networkx(
             snapshot_graph.set_node_attributes(
                 {ids[node]: values for node, data in graph.nodes(data=True) if (values := _imported_attrs(data, None))}
             )
-        for u, v, key, data in graph.edges(keys=True, data=True):  # type: ignore[call-overload, unused-ignore]
-            w = _plain(default_weight if weight is None else data.get(weight, default_weight))
-            extra = _imported_attrs(data, weight) if attributes else None
-            snapshot_graph.add_parallel_edge(ids[u], ids[v], w, extra, key=str(key))
+
+        def parallel() -> Iterator[tuple[Any, Any, str, Any, dict[str, Any] | None]]:
+            for u, v, key, data in graph.edges(keys=True, data=True):  # type: ignore[call-overload, unused-ignore]
+                w = _plain(default_weight if weight is None else data.get(weight, default_weight))
+                yield ids[u], ids[v], str(key), w, _imported_attrs(data, weight) if attributes else None
+
+        # The native batches read the generator themselves, so that whichever problem comes first
+        # in the graph's order is reported, one found here or one found there.
+        records = parallel()
+        while snapshot_graph.add_parallel_edges(islice(records, _CHUNK)):
+            pass
         return snapshot_graph.commit(message)
 
     def triples() -> Iterable[tuple[Any, Any, Any]]:

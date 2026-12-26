@@ -79,9 +79,9 @@ assert width >= alg.clique_number(club) - 1
   distance of `tolerance` from the exact scores, reported as `error_bound`
   ([semantics](semantics.md#incremental-pagerank-and-local-measures)).
 - **Cost.** The first call on a snapshot builds a compressed adjacency view in ID order
-  (`O(N + n log n + m)` time and a transient `4N`-byte index, where `N ≥ n` counts the IDs
-  ever interned in the lineage; about `24(n + m)` bytes kept), cached in the snapshot and freed
-  with it ([semantics](semantics.md#algorithm-library-cache)). Native work runs without the GIL.
+  (`O(n log n + m)` time, `O((n + m) log n)` on a version that uses few of its lineage's IDs;
+  about `24(n + m)` bytes kept), cached in the snapshot and freed with it
+  ([semantics](semantics.md#algorithm-library-cache)). Native work runs without the GIL.
 - **Threads.** Closeness, harmonic and betweenness centralities (and the edge betweenness behind
   `girvan_newman`) split their sources into 16 fixed chunks that run on several threads for large
   inputs and are combined in order, so results are bit-identical whatever the thread count. Set
@@ -521,8 +521,8 @@ assert alg.sigma(a, niter=2, nrand=2, seed=1) > 1               # a small world
 Every function above that takes a snapshot runs on a compressed sparse row (CSR) view of it,
 except the versioned-API ones (`bfs`, `dfs`, `dominator_tree`), which read the persistent
 adjacency; `linear_sum_assignment` and the generators take no snapshot. The view is built once
-per snapshot in `O(N + n log n + m)` (`N` the lineage's handle bound, for a transient index)
-and cached. Rust code can read it without copying through
+per snapshot ([cost](semantics.md#algorithm-library-cache)) and cached. Rust code can read it
+without copying through
 `chronograph_core::algorithms::compressed_adjacency(&snapshot)`: `ids()` (node `i` is the `i`-th
 ID in UTF-8 byte order), `node_index(id)`, `out_offsets()`, `out_targets()` and `out_weights()`
 for the outgoing arcs, and `in_offsets()`, `in_sources()` and `in_weights()` for the incoming

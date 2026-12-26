@@ -35,14 +35,20 @@
 //! assert_eq!(v1.parallel_edges_between("Tokyo", "Osaka")?.len(), 2);
 //! # Ok::<(), chronograph_core::Error>(())
 //! ```
+//!
+//! [`Graph::add_parallel_edges`] adds many parallel edges in one atomic step, which costs what
+//! the batch and the records of its pairs cost; adding them one at a time copies all records of
+//! the pair for each.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::attrs::{Attrs, Value, check_value, empty_attrs};
 use crate::diff::GraphDiff;
 use crate::error::{Error, Result};
 use crate::graph::{Graph, Snapshot, edge_target};
+use crate::symbols::{Handle, NamesView};
 use crate::version::{Lineage, VersionId};
 
 /// One parallel edge of a multigraph (see the [module documentation](self)).
@@ -121,6 +127,45 @@ pub(crate) fn fresh_key(records: &Attrs) -> Arc<str> {
             return key.into();
         }
         n += 1;
+    }
+}
+
+/// What a batch of new parallel edges does to one pair of nodes.
+struct PairPlan {
+    /// The endpoints as the batch first named them, and the canonical edge key.
+    ends: (Handle, Handle),
+    edge: (Handle, Handle),
+    /// The projected weight and the records before the batch (`None`: no edge connects the pair).
+    before: Option<(u64, Arc<Attrs>)>,
+    added: Attrs,
+    /// The smallest weight added.
+    least: u64,
+    /// Where the search for the next automatic key goes on.
+    automatic: u64,
+}
+
+impl PairPlan {
+    fn has(&self, key: &str) -> bool {
+        self.added.contains_key(key)
+            || self
+                .before
+                .as_ref()
+                .is_some_and(|(_, records)| records.contains_key(key))
+    }
+
+    /// The key that [`fresh_key`] would pick now. The number of parallel edges and the keys in use
+    /// only grow during a batch: whatever the last search found taken still is, so this one goes
+    /// on where that ended.
+    fn next_key(&mut self) -> Arc<str> {
+        let count = self.before.as_ref().map_or(0, |(_, r)| r.len()) + self.added.len();
+        self.automatic = self.automatic.max(count as u64);
+        loop {
+            let key = self.automatic.to_string();
+            self.automatic += 1;
+            if !self.has(&key) {
+                return key.into();
+            }
+        }
     }
 }
 
@@ -228,7 +273,7 @@ impl Graph {
     /// (increased until unused) in decimal. Errors: `RequiresMultigraph`, `NodeNotFound`,
     /// `ParallelEdgeExists`, and the attribute rules of [`Graph::set_edge_attrs`] (values nest at
     /// most [`crate::MAX_VALUE_DEPTH`]` - 2` levels, because a record holds them); nothing
-    /// changes on error.
+    /// changes on error. To add many, use [`Graph::add_parallel_edges`].
     pub fn add_parallel_edge<I, K>(
         &mut self,
         u: &str,
@@ -241,29 +286,155 @@ impl Graph {
         I: IntoIterator<Item = (K, Value)>,
         K: AsRef<str>,
     {
+        let mut keys = self.add_parallel_edges([(u, v, key, weight, attrs)])?;
+        Ok(keys.pop().expect("one key per parallel edge"))
+    }
+
+    /// Adds parallel edges `(u, v, key, weight, attributes)` atomically and returns their keys in
+    /// input order. The result is that of [`Graph::add_parallel_edge`] for one after the other:
+    /// an edge without a key gets the number of parallel edges its pair has by then, increased
+    /// until unused, and for undirected graphs both orientations name the same pair. The first
+    /// invalid edge in input order decides the error (`NodeNotFound`, `ParallelEdgeExists` also
+    /// for a key that an earlier edge of the batch took, the attribute rules), and then nothing
+    /// changes.
+    ///
+    /// The records and the projected edge of each pair are written once, however many edges the
+    /// batch adds to it: `O(k log k)` for `k` edges, plus the records its pairs already have and
+    /// the adjacency and attribute buckets of their endpoints.
+    ///
+    /// ```
+    /// use chronograph_core::{Error, Graph, Value};
+    ///
+    /// let mut g = Graph::new_multi(true);
+    /// g.add_nodes(["Tokyo", "Osaka"])?;
+    /// let line = |name: &str| [("line", Value::from(name))];
+    /// let keys = g.add_parallel_edges([
+    ///     ("Tokyo", "Osaka", Some("first train"), 150, line("Nozomi")),
+    ///     ("Tokyo", "Osaka", None, 180, line("Hikari")),
+    ///     ("Tokyo", "Osaka", None, 235, line("Kodama")),
+    /// ])?;
+    /// assert_eq!(keys.iter().map(|k| &**k).collect::<Vec<_>>(), ["first train", "1", "2"]);
+    /// assert_eq!(g.weight("Tokyo", "Osaka")?, 150);
+    /// let taken = g.add_parallel_edges([
+    ///     ("Osaka", "Tokyo", None, 150, line("Nozomi")),
+    ///     ("Tokyo", "Osaka", Some("2"), 150, line("Nozomi")),
+    /// ]);
+    /// assert!(matches!(taken, Err(Error::ParallelEdgeExists { .. })));
+    /// assert!(!g.has_edge("Osaka", "Tokyo"));
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub fn add_parallel_edges<I, S, N, A, K>(&mut self, edges: I) -> Result<Vec<Arc<str>>>
+    where
+        I: IntoIterator<Item = (S, S, Option<N>, u64, A)>,
+        S: AsRef<str>,
+        N: AsRef<str>,
+        A: IntoIterator<Item = (K, Value)>,
+        K: AsRef<str>,
+    {
         self.require_multi()?;
-        let records = self.records(u, v)?;
-        let key: Arc<str> = match key {
-            Some(k) if records.contains_key(k) => {
-                return Err(Error::ParallelEdgeExists {
-                    u: u.into(),
-                    v: v.into(),
-                    key: k.into(),
-                });
+        let (owned, rest): (Vec<_>, Vec<_>) = edges
+            .into_iter()
+            .map(|(u, v, key, weight, attrs)| ((u, v), (key, weight, attrs)))
+            .unzip();
+        // Endpoints are converted once, before the symbol table is locked.
+        let ends: Vec<&str> = owned
+            .iter()
+            .flat_map(|(u, v)| [u.as_ref(), v.as_ref()])
+            .collect();
+        let known = self.lineage.symbols.lookup_many(&ends);
+        let names = self.names_view();
+        let mut pairs: Vec<PairPlan> = Vec::new();
+        let mut position: HashMap<(Handle, Handle), usize> = HashMap::new();
+        let mut keys: Vec<Arc<str>> = Vec::with_capacity(rest.len());
+        for (i, (key, weight, attrs)) in rest.into_iter().enumerate() {
+            let (u, v) = (ends[2 * i], ends[2 * i + 1]);
+            let end = |j: usize| {
+                known[j]
+                    .filter(|&h| self.state.contains(h))
+                    .ok_or_else(|| Error::NodeNotFound(ends[j].into()))
+            };
+            let (hu, hv) = (end(2 * i)?, end(2 * i + 1)?);
+            let edge = self.key(hu, hv);
+            let at = match position.entry(edge) {
+                Entry::Occupied(e) => *e.get(),
+                Entry::Vacant(e) => {
+                    let before = self.state.edge_weight(hu, hv, &names).map(|w| {
+                        let records = self.state.edge_attr_map(edge);
+                        (w, records.cloned().unwrap_or_else(empty_attrs))
+                    });
+                    pairs.push(PairPlan {
+                        ends: (hu, hv),
+                        edge,
+                        before,
+                        added: Attrs::new(),
+                        least: u64::MAX,
+                        automatic: 0,
+                    });
+                    *e.insert(pairs.len() - 1)
+                }
+            };
+            let pair = &mut pairs[at];
+            let key: Arc<str> = match key {
+                Some(k) if pair.has(k.as_ref()) => {
+                    return Err(Error::ParallelEdgeExists {
+                        u: u.into(),
+                        v: v.into(),
+                        key: k.as_ref().into(),
+                    });
+                }
+                Some(k) => k.as_ref().into(),
+                None => pair.next_key(),
+            };
+            let value = record(weight, collect_attrs(attrs, u, v)?);
+            check_value(&value)?;
+            pair.least = pair.least.min(weight);
+            pair.added.insert(key.clone(), value);
+            keys.push(key);
+        }
+        self.apply_pairs(pairs, &names);
+        Ok(keys)
+    }
+
+    /// Writes the validated additions of a batch: the projected edges (new ones, and those that
+    /// a cheaper parallel edge lowers; the others keep their weight, which already is the
+    /// smallest), then every pair's records, each owner's attribute bucket once.
+    fn apply_pairs(&mut self, mut pairs: Vec<PairPlan>, names: &NamesView) {
+        let mut new_edges: Vec<(Handle, Handle, u64)> = Vec::new();
+        let mut cheaper: Vec<(Handle, Handle, u64)> = Vec::new();
+        for p in &pairs {
+            match p.before {
+                None => new_edges.push((p.ends.0, p.ends.1, p.least)),
+                Some((w, _)) if p.least < w => {
+                    cheaper.push((p.edge.0, p.edge.1, p.least));
+                    self.note_edge(p.edge, Some(w), Some(p.least));
+                }
+                Some(_) => {}
             }
-            Some(k) => k.into(),
-            None => fresh_key(&records),
-        };
-        let value = record(weight, collect_attrs(attrs, u, v)?);
-        check_value(&value)?;
-        self.unlocked(|g| {
-            if !g.has_edge(u, v) {
-                g.add_edge(u, v, weight)?;
+        }
+        self.reweigh_all(&cheaper);
+        self.insert_edges(&new_edges, names);
+        pairs.sort_unstable_by_key(|p| p.edge);
+        for owner in pairs.chunk_by_mut(|a, b| a.edge.0 == b.edge.0) {
+            let mut maps = Vec::with_capacity(owner.len());
+            for p in &mut *owner {
+                let added = std::mem::take(&mut p.added);
+                for (key, value) in &added {
+                    self.note_edge_attr(p.edge, key.clone(), None, Some(value.clone()));
+                }
+                let records = match p.before.take() {
+                    Some((_, records)) => {
+                        let mut records = Arc::unwrap_or_clone(records);
+                        records.extend(added);
+                        records
+                    }
+                    None => added,
+                };
+                #[cfg(test)]
+                crate::graph::work::add(&crate::graph::work::EDGE_ATTRS_WRITTEN, records.len());
+                maps.push((p.edge.1, Some(Arc::new(records))));
             }
-            g.set_edge_attr(u, v, &key, value)?;
-            g.refresh_projection(u, v)
-        })?;
-        Ok(key)
+            self.write_edge_attrs_of(owner[0].edge.0, &maps);
+        }
     }
 
     /// Replaces the weight and attributes of an existing parallel edge (`ParallelEdgeNotFound`

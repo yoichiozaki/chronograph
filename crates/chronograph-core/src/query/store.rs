@@ -102,14 +102,8 @@ impl Store {
 
     /// The dense view of the workspace at the start, built when first read.
     fn base(&self) -> &Frozen {
-        self.base.get_or_init(|| {
-            Frozen::build_state(
-                &self.state,
-                &self.lineage.symbols.view(),
-                self.lineage.symbols.ranks(self.state.bound, true),
-                self.lineage.directed,
-            )
-        })
+        self.base
+            .get_or_init(|| Frozen::build_state(&self.state, &self.lineage))
     }
 
     pub(crate) fn node_alive(&self, v: u32) -> bool {
@@ -282,24 +276,30 @@ impl Store {
         let alive = self.edge_alive(key);
         let attrs = Arc::new(attrs);
         let state = if self.lineage.multi {
-            let (mut records, least) = if alive {
-                let records = self.edge_attrs(key.0, key.1).cloned().unwrap_or_default();
-                (records, Some(self.weight(key.0, key.1)))
-            } else {
-                (Attrs::new(), None)
+            // The records of the pair are copied from the workspace once per statement, then
+            // extended in place.
+            let mut pair = match self.edges.remove(&key).flatten() {
+                Some(pair) => pair,
+                None if alive => EdgeState {
+                    weight: self.weight(key.0, key.1),
+                    attrs: Arc::new(self.base_edge_attrs(key).cloned().unwrap_or_default()),
+                },
+                None => EdgeState {
+                    weight,
+                    attrs: Arc::default(),
+                },
             };
-            let k = fresh_key(&records);
+            let records = Arc::make_mut(&mut pair.attrs);
+            let k = fresh_key(records);
             records.insert(k.clone(), record(weight, attrs.clone()));
+            pair.weight = pair.weight.min(weight);
             self.parallel.push(ParallelEdge {
                 pair: key,
                 key: k,
                 weight,
                 attrs,
             });
-            EdgeState {
-                weight: least.map_or(weight, |l| l.min(weight)),
-                attrs: Arc::new(records),
-            }
+            pair
         } else {
             if alive {
                 return Err(Error::EdgeExists(
@@ -456,16 +456,11 @@ impl Store {
             g.set_node_attrs(node_sets)?;
             g.remove_node_attrs(node_unsets)?;
             if multi {
-                for p in &self.parallel {
+                g.add_parallel_edges(self.parallel.iter().map(|p| {
+                    let (u, v) = (self.id(p.pair.0), self.id(p.pair.1));
                     let attrs = p.attrs.iter().map(|(k, x)| (k.clone(), x.clone()));
-                    g.add_parallel_edge(
-                        self.id(p.pair.0),
-                        self.id(p.pair.1),
-                        Some(&p.key),
-                        p.weight,
-                        attrs,
-                    )?;
-                }
+                    (u, v, Some(&p.key), p.weight, attrs)
+                }))?;
             } else {
                 g.add_edges(added)?;
                 g.set_weights(reweighted)?;

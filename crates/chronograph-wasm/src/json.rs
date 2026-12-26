@@ -87,7 +87,6 @@ impl Json {
     }
 
     /// The value of `key` in an object.
-    #[cfg(test)]
     pub(crate) fn get(&self, key: &str) -> Option<&Json> {
         match self {
             Json::Obj(entries) => entries.iter().find(|(k, _)| k == key).map(|(_, v)| v),

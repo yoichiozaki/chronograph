@@ -871,6 +871,56 @@ fn multigraphs_keep_parallel_edges() {
 }
 
 #[test]
+fn runs_of_parallel_edges_apply_like_single_edits() {
+    let mut s = Session::new();
+    let nodes = r#"{"op":"add_node","id":"a"},{"op":"add_node","id":"b"}"#;
+    let edge = |u: &str, v: &str, key: &str, weight: u32| {
+        format!(r#"{{"op":"add_parallel_edge","u":"{u}","v":"{v}"{key},"weight":{weight}}}"#)
+    };
+    let run = [
+        edge("a", "b", "", 9),
+        edge("b", "a", r#","key":"1""#, 4),
+        edge("a", "b", "", 6),
+    ];
+    // The run in one piece, and the same edits with an unrelated one between them.
+    let apart = r#",{"op":"set_node_attr","id":"a","key":"k","value":1},"#;
+    let mut contents = Vec::new();
+    for between in [",", apart] {
+        let h = handle(&ok(
+            &mut s,
+            &format!(
+                r#"{{"op":"create","multigraph":true,"directed":false,"edits":[{nodes}{apart}{}]}}"#,
+                run.join(between)
+            ),
+        ));
+        contents.push(ok(&mut s, &format!(r#"{{"op":"content","snapshot":{h}}}"#)));
+    }
+    assert_eq!(contents[0], contents[1]);
+    let parallel = contents[0].at("parallel").to_text();
+    for expected in [
+        r#""key":"0","weight":9"#,
+        r#""key":"1","weight":4"#,
+        r#""key":"2","weight":6"#,
+    ] {
+        assert!(parallel.contains(expected), "{parallel}");
+    }
+    // An invalid edit of a run is named by its index in the whole list.
+    let taken = edge("a", "b", r#","key":"1""#, 1);
+    let unknown = r#"{"op":"add_parallel_edge","u":"a","v":"b","weight":1,"wieght":2}"#;
+    for (bad, expected) in [
+        (taken.as_str(), "ParallelEdgeExistsError"),
+        (unknown, "RequestError"),
+    ] {
+        let edits = [nodes, &run[0], &run[1], bad, &run[2]].join(",");
+        let e = err(
+            &mut s,
+            &format!(r#"{{"op":"create","multigraph":true,"directed":false,"edits":[{edits}]}}"#),
+        );
+        assert_eq!((name(&e), int(e.at("index"))), (expected, 4));
+    }
+}
+
+#[test]
 fn history_rewrites_work_through_the_protocol() {
     let mut s = Session::new();
     let base = create(&mut s, true, &DAG);

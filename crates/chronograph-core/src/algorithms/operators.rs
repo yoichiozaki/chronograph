@@ -19,13 +19,14 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-use super::frozen::{Frozen, NONE};
+use super::frozen::{Frozen, HandleIndex};
 use super::generators::{edges_fit, nodes, nodes_product, nodes_sum, room};
 use super::search::{INF, search};
 use super::{new_snapshot, require_directed, require_undirected};
 use crate::attrs::Attrs;
 use crate::error::{Error, Result};
 use crate::graph::{Graph, Snapshot};
+use crate::symbols::Handle;
 
 type Edges = Vec<(Arc<str>, Arc<str>, u64)>;
 
@@ -43,7 +44,7 @@ struct Attributes {
 }
 
 impl Attributes {
-    /// Reads the attributes in `O(n + bound + attributed edges)`; edge attributes only from a
+    /// Reads the attributes in one pass (see [`HandleIndex`]); edge attributes only from a
     /// simple graph (a multigraph's projected edges stand for several parallel edges).
     fn of(snapshot: &Snapshot, g: &Frozen) -> Attributes {
         let state = snapshot.state();
@@ -54,14 +55,12 @@ impl Attributes {
             .collect();
         let mut edges = HashMap::new();
         if !snapshot.is_multigraph() && state.edge_attrs.len() > 0 {
-            let mut index = vec![NONE; state.bound];
-            for (i, &h) in g.handles.iter().enumerate() {
-                index[h as usize] = i as u32;
-            }
+            let index = HandleIndex::new(&g.handles, g.edges, state.bound);
             for (owner, bucket) in state.edge_attrs.iter() {
                 let Some(bucket) = bucket else { continue };
+                let u = index.get(owner as Handle) as usize;
                 for (other, attrs) in bucket.iter() {
-                    let (u, v) = (index[owner] as usize, index[*other as usize] as usize);
+                    let v = index.get(*other) as usize;
                     edges.insert(Attributes::key(g.directed, u, v), attrs.clone());
                 }
             }

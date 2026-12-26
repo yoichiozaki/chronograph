@@ -266,20 +266,56 @@ pub(crate) fn edit(g: &mut Graph, a: &Args, commit: Option<usize>) -> Result<(),
             edits.type_name()
         )));
     };
-    for (i, item) in items.iter().enumerate() {
-        apply_edit(g, item, What::Edit(commit, i)).map_err(|e| e.with("index", uint(i as u128)))?;
+    let mut done = 0;
+    for run in items.chunk_by(|a, b| adds_parallel_edge(a) && adds_parallel_edge(b)) {
+        if run.len() == 1 || !add_parallel_edges(g, run) {
+            for (i, item) in (done..).zip(run) {
+                apply_edit(g, item, What::Edit(commit, i))
+                    .map_err(|e| e.with("index", uint(i as u128)))?;
+            }
+        }
+        done += run.len();
     }
     Ok(())
 }
 
+fn adds_parallel_edge(item: &Json) -> bool {
+    matches!(item.get("op"), Some(Json::Str(op)) if op == "add_parallel_edge")
+}
+
+/// Applies consecutive `add_parallel_edge` edits as one batch, which writes every pair of nodes
+/// once. `false`, with `g` unchanged, if one of them is invalid: applied one at a time they give
+/// the error and its index.
+fn add_parallel_edges(g: &mut Graph, run: &[Json]) -> bool {
+    let read = |item| {
+        let a = Args::new(item, "edit")?;
+        a.str("op")?;
+        parallel_edge(&a)
+    };
+    let edges: Result<Vec<ParallelEdge<'_>>, ApiError> = run.iter().map(read).collect();
+    edges.is_ok_and(|edges| g.add_parallel_edges(edges).is_ok())
+}
+
+/// `(u, v, key, weight, attributes)` of an `add_parallel_edge` edit.
+type ParallelEdge<'a> = (&'a str, &'a str, Option<&'a str>, u64, Vec<(String, Value)>);
+
+fn parallel_edge<'a>(a: &Args<'a>) -> Result<ParallelEdge<'a>, ApiError> {
+    let (u, v, key) = (a.str("u")?, a.str("v")?, a.opt_str("key")?);
+    let (w, attrs) = (a.u64("weight")?, edit_attrs(a)?);
+    a.finish()?;
+    Ok((u, v, key, w, attrs))
+}
+
+fn edit_attrs(a: &Args) -> Result<Vec<(String, Value)>, ApiError> {
+    a.opt("attrs")
+        .map(|j| read_attrs(j, &a.field("attrs")))
+        .transpose()
+        .map(Option::unwrap_or_default)
+}
+
 fn apply_edit(g: &mut Graph, item: &Json, what: What) -> Result<(), ApiError> {
     let a = Args::new(item, what)?;
-    let attrs = |a: &Args| -> Result<Vec<(String, chronograph_core::Value)>, ApiError> {
-        a.opt("attrs")
-            .map(|j| read_attrs(j, &a.field("attrs")))
-            .transpose()
-            .map(Option::unwrap_or_default)
-    };
+    let attrs = edit_attrs;
     match a.str("op")? {
         "add_node" => {
             let (id, attrs) = (a.str("id")?, attrs(&a)?);
@@ -329,9 +365,7 @@ fn apply_edit(g: &mut Graph, item: &Json, what: What) -> Result<(), ApiError> {
             g.remove_edge_attr(u, v, key)?;
         }
         "add_parallel_edge" => {
-            let (u, v, key) = (a.str("u")?, a.str("v")?, a.opt_str("key")?);
-            let (w, attrs) = (a.u64("weight")?, attrs(&a)?);
-            a.finish()?;
+            let (u, v, key, w, attrs) = parallel_edge(&a)?;
             g.add_parallel_edge(u, v, key, w, attrs)?;
         }
         "set_parallel_edge" => {

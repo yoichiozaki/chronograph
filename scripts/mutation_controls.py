@@ -55,6 +55,7 @@ MSF = "crates/chronograph-core/src/msf.rs"
 DOMINATORS = "crates/chronograph-core/src/dominators.rs"
 GRAPH = "crates/chronograph-core/src/graph.rs"
 ADJACENCY = "crates/chronograph-core/src/adjacency.rs"
+SYMBOLS = "crates/chronograph-core/src/symbols.rs"
 DIFF = "crates/chronograph-core/src/diff.rs"
 REAL = "crates/chronograph-core/src/algorithms/real.rs"
 TEMPORAL = "crates/chronograph-core/src/algorithms/temporal.rs"
@@ -195,11 +196,11 @@ MUTATIONS = [
     Mutation(
         "dynamic connectivity trusts every removal (no reconnection search)",
         CONN,
-        "                                Reach::Connected => stats.verified_removals += 1,\n"
-        "                                Reach::Disconnected => {",
-        "                                Reach::Connected | Reach::Disconnected => stats.verified_removals += 1,\n"
-        "                                #[allow(unreachable_patterns)]\n"
-        "                                Reach::Disconnected => {",
+        "                        Reach::Connected => stats.verified_removals += 1,\n"
+        "                        Reach::Disconnected => {",
+        "                        Reach::Connected | Reach::Disconnected => stats.verified_removals += 1,\n"
+        "                        #[allow(unreachable_patterns)]\n"
+        "                        Reach::Disconnected => {",
         "dynamic_connectivity_detects_a_disconnecting_removal",
     ),
     Mutation(
@@ -348,6 +349,13 @@ MUTATIONS = [
         MULTI,
         "        let least = self.edge_attrs(u, v)?.values().map(weight_of).min();",
         "        let least = self.edge_attrs(u, v)?.values().map(weight_of).max();",
+        "projection_is_the_cheapest_parallel_edge",
+    ),
+    Mutation(
+        "a batch of cheaper parallel edges leaves the projected weight as it was",
+        MULTI,
+        "                Some((w, _)) if p.least < w => {",
+        "                Some((w, _)) if false && p.least < w => {",
         "projection_is_the_cheapest_parallel_edge",
     ),
     Mutation(
@@ -1207,6 +1215,14 @@ MUTATIONS = [
         target="without_history",
     ),
     Mutation(
+        "a diff composes the commits after a cut from any older version",
+        "crates/chronograph-core/src/version.rs",
+        "if root.continues.is_none() || root.continues != start.successor() {",
+        "if root.continues.is_none() {",
+        "tests::a_version_without_history_shares_the_graph_and_releases_the_past",
+        target="lib",
+    ),
+    Mutation(
         "a new history keeps the old one alive (memory of an endless stream grows)",
         GRAPH,
         "            merged: None,\n            continues: old.meta.successor(),\n",
@@ -1222,6 +1238,38 @@ MUTATIONS = [
         "                f.follow(&version, i)?;\n            }\n",
         "stream::tests::advance_equals_one_request_per_commit_and_index",
         package="chronograph-wasm",
+        target="lib",
+    ),
+    Mutation(
+        "a flow whose source side lost an arc keeps its old cut",
+        FLOW,
+        "            after >= 0 && !(closes && within)\n",
+        "            after >= 0 || (closes && within)\n",
+        "reductions_away_from_the_flow_keep_the_cut",
+        target="max_flow",
+    ),
+    Mutation(
+        "a flow cut completely and solved from zero is reported as incremental",
+        FLOW,
+        "        if solver.stats.mode == UpdateMode::Incremental && nothing_left && value > 0 {",
+        "        if false && nothing_left && value > 0 {",
+        "a_flow_that_is_cut_completely_is_solved_from_zero",
+        target="max_flow",
+    ),
+    Mutation(
+        "a failed transaction leaves the IDs it interned in the lineage",
+        GRAPH,
+        "            self.lineage.symbols.release(claims);\n",
+        "            self.lineage.symbols.keep(claims);\n",
+        "tests::a_failed_update_request_takes_back_every_id_it_interned",
+        target="lib",
+    ),
+    Mutation(
+        "the table of ID ranks keeps the place of an ID that was taken back",
+        SYMBOLS,
+        "            self.vacant.insert(h);\n            ranks.change(h);\n",
+        "            self.vacant.insert(h);\n",
+        "symbols::tests::rank_tables_follow_handles_that_change_their_identifier",
         target="lib",
     ),
 ]

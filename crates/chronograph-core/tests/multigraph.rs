@@ -72,6 +72,56 @@ fn check(s: &Snapshot, model: &MultiModel) {
     assert_eq!(back.to_bytes(), s.to_bytes());
 }
 
+/// A parallel edge of a batch: endpoints, key, weight and the integer attribute.
+type NewEdge<'a> = (&'a str, &'a str, Option<&'a str>, u64, i64);
+
+/// The documented meaning of a batch: the edges added one after the other, with the first unused
+/// number from the pair's count on as an automatic key. `None` if a key is taken.
+fn add_all(
+    model: &MultiModel,
+    directed: bool,
+    edges: &[NewEdge<'_>],
+) -> Option<(MultiModel, Vec<String>)> {
+    let (mut out, mut keys) = (model.clone(), Vec::new());
+    for &(u, v, key, w, tag) in edges {
+        let (pu, pv) = pair(directed, u, v);
+        let used: Vec<&String> = out
+            .keys()
+            .filter(|(a, b, _)| (a, b) == (&pu, &pv))
+            .map(|(_, _, k)| k)
+            .collect();
+        let key = match key {
+            Some(k) => k.to_string(),
+            None => (used.len()..)
+                .map(|n| n.to_string())
+                .find(|k| !used.contains(&k))
+                .unwrap(),
+        };
+        if used.contains(&&key) {
+            return None;
+        }
+        out.insert((pu, pv, key.clone()), (w, tag));
+        keys.push(key);
+    }
+    Some((out, keys))
+}
+
+/// An edge of a batch as `add_parallel_edges` takes it.
+type Item<'a> = (
+    &'a str,
+    &'a str,
+    Option<&'a str>,
+    u64,
+    Vec<(&'static str, Value)>,
+);
+
+fn with_attrs<'a>(edges: &[NewEdge<'a>]) -> Vec<Item<'a>> {
+    edges
+        .iter()
+        .map(|&(u, v, k, w, tag)| (u, v, k, w, attrs(tag)))
+        .collect()
+}
+
 /// One random edit of the workspace and the model (edits that fail must change nothing).
 fn random_edit(rng: &mut Rng, g: &mut Graph, model: &mut MultiModel) {
     let directed = g.is_directed();
@@ -81,7 +131,7 @@ fn random_edit(rng: &mut Rng, g: &mut Graph, model: &mut MultiModel) {
     let w = rng.below(6);
     let tag = rng.below(3) as i64;
     let full = (pu.clone(), pv.clone(), key.to_string());
-    match rng.below(5) {
+    match rng.below(7) {
         0 | 1 => {
             let explicit = rng.below(2) == 0;
             let got = g.add_parallel_edge(u, v, explicit.then_some(key), w, attrs(tag));
@@ -112,6 +162,31 @@ fn random_edit(rng: &mut Rng, g: &mut Graph, model: &mut MultiModel) {
             Err(Error::ParallelEdgeNotFound { .. }) => assert!(!model.contains_key(&full)),
             Err(e) => panic!("{e:?}"),
         },
+        4 | 5 => {
+            // Few pairs, so that many edges of a batch share one, in both orientations.
+            let ends = [u, v];
+            let edges: Vec<NewEdge<'_>> = (0..rng.below(8))
+                .map(|_| {
+                    let (a, b) = (*rng.pick(&ends), *rng.pick(&ends));
+                    let key = [None, None, None, None, Some("2"), Some("4"), Some(key)];
+                    let w = if rng.below(9) == 0 {
+                        u64::MAX
+                    } else {
+                        rng.below(6)
+                    };
+                    (a, b, *rng.pick(&key), w, rng.below(3) as i64)
+                })
+                .collect();
+            let got = g.add_parallel_edges(with_attrs(&edges));
+            match add_all(model, directed, &edges) {
+                Some((after, keys)) => {
+                    let got = got.unwrap();
+                    assert_eq!(got.iter().map(|k| &**k).collect::<Vec<_>>(), keys);
+                    *model = after;
+                }
+                None => assert!(matches!(got, Err(Error::ParallelEdgeExists { .. }))),
+            }
+        }
         _ => {
             // Removing a node removes its parallel edges; re-adding it starts without any.
             g.remove_node(u).unwrap();
@@ -212,6 +287,72 @@ fn single_edge_methods_and_kinds_are_checked() {
     assert_eq!(s.parallel_edge("a", "b", "huge").unwrap().weight, u64::MAX);
     assert_eq!(s.weight("a", "b").unwrap(), 3);
     check(&Snapshot::from_bytes(&s.to_bytes()).unwrap(), &observed(&s));
+}
+
+#[test]
+fn a_rejected_batch_reports_its_first_invalid_edge_and_changes_nothing() {
+    let mut deep = Value::Int(0);
+    for _ in 0..31 {
+        deep = Value::from(vec![deep]);
+    }
+    for directed in [true, false] {
+        let mut g = Graph::new_multi(directed);
+        g.add_nodes(["a", "b"]).unwrap();
+        g.add_parallel_edge("a", "b", Some("k"), 3, attrs(0))
+            .unwrap();
+        let base = g.commit("base");
+        let pending = || {
+            let mut w = base.branch();
+            w.add_node("c").unwrap();
+            w.add_parallel_edge("b", "c", None, 5, attrs(1)).unwrap();
+            w.remove_parallel_edge("a", "b", "k").unwrap();
+            w
+        };
+        let expected = pending().commit("").to_bytes();
+        let ok = [
+            ("a", "b", None, 1, attrs(2)),
+            ("c", "a", Some("n"), 1, attrs(2)),
+        ];
+        let bad = [
+            ("c", "a", Some("n"), 9, attrs(2)),
+            ("b", "c", Some("0"), 9, attrs(2)),
+            ("a", "gone", None, 9, attrs(2)),
+            ("gone", "a", None, 9, attrs(2)),
+            ("a", "b", None, 9, vec![("deep", deep.clone())]),
+            ("a", "b", None, 9, vec![("null", Value::Null)]),
+            (
+                "a",
+                "b",
+                None,
+                9,
+                vec![("x", Value::Int(1)), ("x", Value::Int(1))],
+            ),
+        ];
+        for (i, first) in bad.iter().enumerate() {
+            // The error of adding the edges one at a time, whatever follows the first invalid one.
+            let later = &bad[(i + 1) % bad.len()];
+            let batch: Vec<_> = ok.iter().chain([first, later]).cloned().collect();
+            let mut single = pending();
+            let error = batch
+                .iter()
+                .cloned()
+                .find_map(|(u, v, k, w, a)| single.add_parallel_edge(u, v, k, w, a).err())
+                .unwrap();
+            let mut w = pending();
+            assert_eq!(w.add_parallel_edges(batch), Err(error), "{i}");
+            let after = w.commit("");
+            assert_eq!(after.to_bytes(), expected, "{i}");
+            assert_eq!(diff(&base, &after), diff(&base, &pending().commit("")));
+        }
+    }
+    let none: [NewEdge<'_>; 0] = [];
+    let mut g = Graph::new_multi(true);
+    assert_eq!(g.add_parallel_edges(with_attrs(&none)), Ok(Vec::new()));
+    assert!(!g.has_uncommitted_edits());
+    assert_eq!(
+        Graph::directed().add_parallel_edges(with_attrs(&none)),
+        Err(Error::RequiresMultigraph)
+    );
 }
 
 /// Three-way rule per parallel edge; `None` if some parallel edge conflicts.

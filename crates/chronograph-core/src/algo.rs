@@ -204,8 +204,8 @@ impl Dist for u128 {
 pub(crate) type Heap<D, K> = BinaryHeap<Reverse<(D, K, Handle)>>;
 
 /// Full Dijkstra over dense arrays. Stops early once `stop_at` is settled. With
-/// `compute_ranks` the lineage's ID-rank table is built when missing (`O(n log n)`, cached);
-/// otherwise ties fall back to string comparison when no table covers the version. With
+/// `compute_ranks` ties are broken by ranks, computed when missing (`Snapshot::node_ranks`);
+/// otherwise by string comparison when no table of the lineage covers the version. With
 /// `reverse` a directed graph is searched against arc direction (distances *to* `source`).
 pub(crate) fn dijkstra_dense(
     snapshot: &Snapshot,
@@ -218,7 +218,12 @@ pub(crate) fn dijkstra_dense(
     let state = snapshot.state();
     let incoming = reverse && snapshot.is_directed();
     let narrow = state.distances_fit_u64();
-    match snapshot.tie_ranks(compute_ranks) {
+    let ranks = if compute_ranks {
+        Some(snapshot.node_ranks())
+    } else {
+        snapshot.tie_ranks(false)
+    };
+    match ranks {
         Some(ranks) => {
             let tie = ByRank(&ranks);
             if narrow {

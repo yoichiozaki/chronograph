@@ -135,6 +135,39 @@ fn degree_siblings_share_their_untouched_state() {
     }
 }
 
+/// The example of docs/extension.md: every node has another degree, so the histogram is as large as
+/// it can be for the edges, and a commit that moves one node copies it.
+#[test]
+fn one_edge_copies_a_histogram_of_many_degrees() -> Result<()> {
+    let ids: Vec<String> = (0..512).map(|i| i.to_string()).collect();
+    let mut g = Graph::directed();
+    g.add_nodes(&ids)?;
+    for (i, u) in ids.iter().enumerate() {
+        g.add_edges(ids[..i].iter().map(|v| (u, v, 1)))?;
+    }
+    let full = g.commit("one node per degree");
+    let base = Index::build(OutDegreeHistogram, &full)?;
+    let bins = base.state().histogram();
+    assert_eq!(bins.len(), 512);
+    assert!(bins.len() <= 2 * full.edge_count().isqrt() + 1);
+
+    g.set_weight("511", "0", 9)?;
+    let reweighted = base.at(&g.commit("no degree changes"))?;
+    assert!(reweighted.state().shares_histogram_with(base.state()));
+
+    g.add_edge("0", "1", 1)?;
+    let version = g.commit("one edge");
+    let next = reweighted.at(&version)?;
+    assert_eq!(next.mode(), UpdateMode::Incremental);
+    let moved = next.state().histogram();
+    assert_eq!(*moved, reference_histogram(&version));
+    assert_eq!((moved.len(), moved.get(&0), moved[&1]), (511, None, 2));
+    assert!(!next.state().shares_histogram_with(base.state()));
+    let copied = (2..512).filter(|d| !std::ptr::eq(&bins[d], &moved[d]));
+    assert_eq!(copied.count(), 510);
+    Ok(())
+}
+
 /// An algorithm that rejects weight 13 and asks for a rebuild on node removals.
 struct Picky;
 

@@ -6,8 +6,8 @@ use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString, PyTuple};
 
-use crate::attrs::attrs_to_dict;
-use crate::type_name;
+use crate::attrs::{attrs_to_dict, extract_attrs};
+use crate::{check_arities, check_id, check_weight, type_name};
 
 /// A parallel edge key: any `str` (the empty string included).
 pub(crate) fn key(obj: &Bound<'_, PyAny>) -> PyResult<String> {
@@ -18,6 +18,41 @@ pub(crate) fn key(obj: &Bound<'_, PyAny>) -> PyResult<String> {
             type_name(obj)
         ))),
     }
+}
+
+/// A parallel edge of a batch: `(u, v, key, weight, attributes)`, without a key for an automatic
+/// one.
+pub(crate) type Item = (
+    String,
+    String,
+    Option<String>,
+    u64,
+    Vec<(String, core::Value)>,
+);
+
+/// Reads an item of `add_parallel_edges`.
+pub(crate) fn item(obj: &Bound<'_, PyAny>) -> PyResult<Item> {
+    let n = check_arities(
+        obj,
+        4..=5,
+        "parallel edges must be (u, v, key, weight) or (u, v, key, weight, attrs) tuples",
+    )?;
+    let (u, v) = (
+        check_id(&obj.get_item(0)?, "u")?,
+        check_id(&obj.get_item(1)?, "v")?,
+    );
+    let name = obj.get_item(2)?;
+    let name = (!name.is_none()).then(|| key(&name)).transpose()?;
+    let weight = check_weight(&obj.get_item(3)?)?;
+    let attrs = if n == 5 {
+        let attrs = obj.get_item(4)?;
+        (!attrs.is_none())
+            .then(|| extract_attrs(&attrs))
+            .transpose()?
+    } else {
+        None
+    };
+    Ok((u, v, name, weight, attrs.unwrap_or_default()))
 }
 
 /// `(u, v, key, weight)`, or with ``data`` `(u, v, key, weight, attrs)`.

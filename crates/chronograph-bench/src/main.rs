@@ -1292,6 +1292,37 @@ mod tests {
     }
 
     #[test]
+    fn a_merge_retains_what_its_footprint_counts() {
+        let _serial = serial();
+        let mut g = chronograph_core::Graph::directed();
+        g.add_nodes((0..64).map(|i| i.to_string())).unwrap();
+        g.add_edges((1..64).map(|i| ("0".to_string(), i.to_string(), 1)))
+            .unwrap();
+        let base = g.commit("base");
+        let live = memory::live();
+        // Two merges from one side branch, whose own versions are dropped.
+        let merged = {
+            let mut side = base.branch();
+            let mut commit = |hub: u32, message: &str| {
+                side.add_edges((10..64).map(|i| (hub.to_string(), i.to_string(), 1)))
+                    .unwrap();
+                side.commit(message)
+            };
+            let first = commit(1, &"x".repeat(100_000));
+            commit(2, "");
+            let second = commit(3, &"y".repeat(50_000));
+            let one = chronograph_core::merge(&base, &first, "one").unwrap();
+            chronograph_core::merge(&one, &second, "two").unwrap()
+        };
+        let retained = memory::live() - live;
+        let footprint = merged.storage_footprint(&base);
+        assert!(footprint.history_bytes > 150_000);
+        // Beyond the footprint only the snapshot object itself is left.
+        let other = retained as i64 - footprint.total_bytes() as i64;
+        assert!((0..1024).contains(&other), "{other} of {retained}");
+    }
+
+    #[test]
     fn retained_bytes_exclude_the_harness_records() {
         let _serial = serial();
         // Identical retained handles, records of very different sizes allocated in between.

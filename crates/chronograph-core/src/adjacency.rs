@@ -629,7 +629,7 @@ mod tests {
             .map(|h| format!("{:08}", (h as u32).reverse_bits() >> 8))
             .collect();
         let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
-        table.intern_many(&refs).unwrap();
+        table.intern_many(&refs, None).unwrap();
         table.view()
     }
 

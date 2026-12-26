@@ -1560,3 +1560,46 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     - **A multigraph is drawn as the algorithms see it**, one edge per pair with the smallest weight and
       the number of edges behind it; the edges themselves are in the forms and the inspector. Rejected:
       a curve for each (results refer to pairs, so there would be nothing to mark).
+84. **Nothing of a failed operation stays, and work follows the change (0.5 review of the core
+    engine).** Most of its fifteen findings had one pattern: an operation did, kept or reported more
+    than its own change explains, because of what a failed attempt, another branch or an older
+    version had left.
+    - **A failed operation takes its IDs back (#294, #370).** Handles belong to the whole lineage, and
+      edits need them before anyone knows whether the operation succeeds. The IDs that a transaction
+      interns are therefore *tentative*, and it holds a claim on each. Success keeps them. Failure
+      removes those that nobody else claims or has interned for good, and the next new IDs get their
+      handles. No version outside can contain such a handle, because versions get handles only by
+      interning, which would have kept the ID. Rejected: interning at the commit (later operations
+      of a SPARQL request read what earlier ones wrote, so every structure would need two kinds of
+      handles); cutting off the end of the table (another thread may have interned after it);
+      counting the versions that use an ID (a cost for every edit and every dropped version).
+    - **One batch of parallel edges (#302, #390).** `add_parallel_edges` means the calls of
+      `add_parallel_edge` that it replaces: the same keys, edges and first error, but nothing is left
+      after an error. The parallel edges of a pair are one attribute value, so `k` calls write
+      `1 + 2 + … + k` of them and the batch writes `k`. A single call is a batch of one, which leaves
+      one set of rules. Rejected: a persistent map per pair (another storage and file format, for
+      pairs that rarely have more than a few edges); a batch per pair (every importer would have to
+      group its input, and would report the wrong error first).
+    - **Ordering by ID costs a version only its own IDs (#278, #410).** The table of ID ranks is
+      extended to the largest handle of the version that needs it, not to all IDs. A version with
+      fewer nodes than a quarter of that range sorts them itself. Rejected: new handles for small
+      branches (equal handles across a lineage are what diffs, merges and shared storage rely on); a
+      structure that keeps all IDs in order (a cost for each new ID, while most versions never ask).
+    - **Back from the newer version (#273).** A version is newer than its ancestors, so of two
+      versions the walk to their common ancestor always continues from the newer one. It ends where
+      the histories meet or one of them ends. The former walk by depth crossed the whole history
+      before a `without_history` cut, whose root has depth 0. Rejected: links to more distant
+      ancestors (memory in every version, which decision 76 cut down, for walks that read every
+      change on their way anyway).
+    - **A flow solved from zero is a rebuild (#279).** `incremental` tells that the previous result
+      saved work. A solver that starts from a flow of 0, because that was the previous one or removals
+      cut all of it, does what a build does, and the index reports a rebuild with a reason. Value and
+      cut are the same either way. Rejected: a threshold on the part of the flow that was lost (a warm
+      start can need more phases than a build, so no threshold would mean anything).
+    - **From the cheaper end of a removed edge (#295).** The search for another connection expands one
+      node at a time, on the side that will have read less. Removing the only edge to a small part
+      costs at most twice that part. Rejected: the smaller frontier (a hub and a leaf both start as a
+      frontier of one node); one entry from each side in turn (the same bound with more state).
+    - **No public persistent map for extensions (#291).** The example histogram copies one entry per
+      distinct degree when a degree changes. The guide says so, and how to split a larger state. A
+      public map would be an interface to keep for good, for one example of at most `2√m + 1` entries.

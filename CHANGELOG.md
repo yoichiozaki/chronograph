@@ -228,6 +228,13 @@ Versioned knowledge graphs, live queries and exact optimization
 - **SPARQL results as XML, CSV and TSV** ([docs](docs/sparql.md#results-formats)): `to_xml`, `to_csv`
   and `to_tsv` beside `to_json` in Rust and Python, `format` of `sparql_query` in WebAssembly. All
   524 vendored W3C tests pass now, those of the CSV format included.
+- **Batches of parallel edges** ([semantics](docs/semantics.md#multigraphs)):
+  `Graph.add_parallel_edges(edges)` (Rust `Graph::add_parallel_edges`) adds `(u, v, key, weight,
+  attrs)` items to a multigraph atomically and returns their keys in input order, with the
+  edges, keys and errors of adding one after the other. It writes each pair of nodes once; `k`
+  calls of `add_parallel_edge` for one pair copy its parallel edges `k` times. `from_edges(...,
+  multigraph=True)`, `from_networkx` of a multigraph, `CREATE` in Cypher and runs of
+  `add_parallel_edge` edits in WebAssembly use it (#302, #390).
 - **Verification in 0.5**: 64 new mutation controls (116 in all), each caught by a named test, and
   a check in the quick profile that every one of them still applies to the sources;
   the W3C RDF, RDFC-1.0, SHACL and SPARQL test suites and an openCypher TCK subset vendored with
@@ -567,6 +574,46 @@ Versioned knowledge graphs, live queries and exact optimization
 - **Interactive demo.** Versions and shortest paths can be chosen from the keyboard, in the graph or
   from a list, and the page says which version and path it shows (#388).
 - The error for single-edge edits of a multigraph had a line break and spaces in the middle.
+
+### Fixed
+
+- Operations of several steps that fail leave no IDs in the lineage. A SPARQL Update request whose
+  later operation failed kept every ID of the earlier ones, and a rejected `amend` those of its
+  correction, which cost memory and handles for the life of the lineage and changed the work of
+  later index updates ([semantics](docs/semantics.md#memory-retention); #294, #370).
+- Dynamic `connectivity` updates search for another way around a removed edge from the cheaper end.
+  Which end of an edge between a hub and a leaf was searched first depended on the order in which
+  other branches had interned the two, so the same removal cost two adjacency entries or a rebuild
+  (#295).
+- `MaxFlow` says when it solved from zero. An update from a flow of 0 that also removed a node or
+  an edge or lowered a capacity did the work of a fresh build and reported `incremental`, and so did
+  one whose removals cut the whole flow. Both report a rebuild with a reason now. Removals and
+  decreases that neither cut the flow nor close an arc within the source side keep the previous cut
+  (`reused_cut`) without a search of the whole side (#279).
+- `scanned_edges` of `MaxFlow` counts the entries examined, no more. An adjacency list that did not
+  fit in the work budget was counted without being read, and a rerouting search counted a whole
+  list also when it stopped at the first entry, which could spend the budget early. The first
+  applied to `Dominators` too, whose updates could also examine more than their budget (#280).
+- `remove_nodes`, `remove_edges` and `set_weights` rewrite every adjacency list and attribute bucket
+  once per batch, like the other batches. Removing `n` neighbors of a hub copied the attributes of
+  its remaining edges `n` times (#277).
+- `diff` across a `without_history` cut, and `local_index` and `pagerank_index` moved over one, no
+  longer walk the whole history before it. The step from a version to its cut costs the same
+  however long that history is (#273), and the cut shares the message of the version instead of
+  copying it (#274).
+- Rust: `LocalIndex::build` and `at` reject values that nest deeper than an attribute may (32
+  levels, `InvalidArgument`), as Python's `local_index` does (#292).
+- `Snapshot::storage_footprint` (Rust) counts the histories that merge commits keep alive, each
+  version once. A branch that had merged a long side history reported the history bytes of an empty
+  commit (#303).
+- Work on a small version no longer grows with what other branches of its lineage hold. A batch of
+  edges ranks only the IDs up to the version's own largest handle, by extending the cached table;
+  the library's view of a version that uses few of them sorts and indexes its own nodes only
+  ([semantics](docs/semantics.md#algorithm-library-cache); #278, #410).
+- The [extension guide](docs/extension.md#example-crate) promised that the example's degree
+  histogram costs only the change. It says now that a commit which changes a degree copies one
+  entry per distinct degree, with an example, and how to split a state that grows with the graph
+  (#291).
 
 ## 0.4.0 — unreleased
 

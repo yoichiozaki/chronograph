@@ -170,7 +170,8 @@ assert cg.sssp(left, "a").at(tip).mode == "incremental"    # the index comes alo
 ```
 
 **What happens to IDs created in a branch that I drop?** Their interned names stay in the lineage's
-symbol table until every object of that lineage is dropped.
+symbol table until every object of that lineage is dropped. Operations that fail leave no names
+there.
 
 **Can I use Chronograph in a commercial product?** Yes: it is licensed under MIT OR Apache-2.0, at
 your option. Keep the license notice, and when you redistribute the wheels keep

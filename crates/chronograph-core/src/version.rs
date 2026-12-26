@@ -238,6 +238,34 @@ impl CommitDelta {
     }
 }
 
+/// The text of a commit message, shared by the versions that have the same one. The empty message,
+/// which most commits of a stream have, takes no allocation.
+#[derive(Clone)]
+pub(crate) struct Message(Option<Arc<str>>);
+
+impl From<&str> for Message {
+    fn from(text: &str) -> Self {
+        Message((!text.is_empty()).then(|| text.into()))
+    }
+}
+
+impl std::ops::Deref for Message {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.0.as_deref().unwrap_or("")
+    }
+}
+
+impl Message {
+    /// Heap bytes of the text.
+    pub(crate) fn heap_bytes(&self) -> u64 {
+        self.0
+            .as_ref()
+            .map_or(0, |text| crate::pvec::arc_slice_bytes::<u8>(text.len()))
+    }
+}
+
 /// What every version keeps for as long as a descendant is alive. A stream of commits holds one
 /// of these per event, so fields that most commits do not use live behind a pointer.
 pub(crate) struct VersionMeta {
@@ -252,7 +280,7 @@ pub(crate) struct VersionMeta {
     /// For a root made by [`crate::Snapshot::without_history`], the version whose content it
     /// took over ([`VersionMeta::successor`]); that version itself is not kept alive.
     pub(crate) continues: Option<NonZeroU64>,
-    pub(crate) message: Box<str>,
+    pub(crate) message: Message,
     pub(crate) delta: CommitDelta,
     /// Effective time: the timestamp of this commit (`stamped`) or of its nearest timestamped
     /// ancestor. Supplied by the caller, never read from a clock, and never decreasing from a
@@ -327,6 +355,8 @@ pub(crate) fn descendant_path<'a>(
         match cur.parent.as_deref() {
             _ if cur.seq < from.seq => break false,
             Some(parent) => {
+                #[cfg(test)]
+                crate::graph::work::add(&crate::graph::work::LINKS_FOLLOWED, 1);
                 path.push(cur);
                 cur = parent;
             }
@@ -343,68 +373,96 @@ pub(crate) fn descendant_path<'a>(
 }
 
 /// Whether `to` is `from` or a descendant of it, by walking parent links: `O(depth(to) -
-/// depth(from))` time and constant space.
+/// depth(from))` time at most and constant space. Ancestors are older, so the walk also ends at
+/// the first version older than `from`.
 pub(crate) fn is_descendant(from: &VersionMeta, to: &VersionMeta) -> bool {
     let mut cur = to;
-    while cur.depth > from.depth {
-        match cur.parent.as_deref() {
-            Some(parent) => cur = parent,
-            None => return false,
-        }
+    while cur.depth > from.depth && cur.seq > from.seq {
+        let Some(parent) = cur.parent.as_deref() else {
+            return false;
+        };
+        #[cfg(test)]
+        crate::graph::work::add(&crate::graph::work::LINKS_FOLLOWED, 1);
+        cur = parent;
     }
     std::ptr::eq(cur, from)
 }
 
-/// Paths from the lowest common ancestor down to `a` and to `b` (LCA excluded, oldest first).
-/// Cost: `O(depth(a) + depth(b) - 2 * depth(lca))`.
-pub(crate) fn paths_from_lca<'a>(
+/// The lowest common ancestor of `a` and `b` (either one itself when related), `None` if their
+/// histories have none. `passed(of_a, version)` is called for every version on the way, newest
+/// first on each side.
+///
+/// A version is newer than its ancestors, so the newer one of two different versions is not an
+/// ancestor of the other: the walk always continues from that one. It visits the versions of both
+/// sides since the common ancestor, `O(depth(a) + depth(b) - 2 * depth(lca))`. Without one, it
+/// ends at a root and visits none that is older than this root, so the history of a version that
+/// [`crate::Snapshot::without_history`] cut off is not searched for what came after.
+fn walk_back<'a>(
     a: &'a VersionMeta,
     b: &'a VersionMeta,
-) -> Result<(Vec<&'a VersionMeta>, Vec<&'a VersionMeta>)> {
+    mut passed: impl FnMut(bool, &'a VersionMeta),
+) -> Option<&'a VersionMeta> {
     let (mut x, mut y) = (a, b);
-    let (mut pa, mut pb) = (Vec::new(), Vec::new());
-    while x.depth > y.depth {
-        pa.push(x);
-        x = x.parent.as_deref().ok_or(Error::UnrelatedLineage)?;
-    }
-    while y.depth > x.depth {
-        pb.push(y);
-        y = y.parent.as_deref().ok_or(Error::UnrelatedLineage)?;
-    }
     while !std::ptr::eq(x, y) {
-        pa.push(x);
-        pb.push(y);
-        x = x.parent.as_deref().ok_or(Error::UnrelatedLineage)?;
-        y = y.parent.as_deref().ok_or(Error::UnrelatedLineage)?;
+        let of_a = x.seq > y.seq;
+        let newer = if of_a { &mut x } else { &mut y };
+        passed(of_a, newer);
+        *newer = newer.parent.as_deref()?;
+        #[cfg(test)]
+        crate::graph::work::add(&crate::graph::work::LINKS_FOLLOWED, 1);
+    }
+    Some(x)
+}
+
+/// The commits between `a` and `b`: those that lead to each of them from a common starting point,
+/// oldest first. That is their lowest common ancestor or, where the history of one of them starts
+/// from the other ([`crate::Snapshot::without_history`]), that other version, whose content the
+/// new root took over. `None` if they have no such point. The cost is that of the walk to it.
+pub(crate) fn paths_between<'a>(
+    a: &'a VersionMeta,
+    b: &'a VersionMeta,
+) -> Option<(Vec<&'a VersionMeta>, Vec<&'a VersionMeta>)> {
+    let (mut pa, mut pb) = (Vec::new(), Vec::new());
+    let met = walk_back(a, b, |of_a, version| {
+        if of_a {
+            pa.push(version);
+        } else {
+            pb.push(version);
+        }
+    });
+    if met.is_none() {
+        // The walk ended at the root of one side; the other one must not have moved.
+        let (walked, start) = match (pa.is_empty(), pb.is_empty()) {
+            (false, true) => (&mut pa, b),
+            (true, false) => (&mut pb, a),
+            _ => return None,
+        };
+        let root = walked.pop()?;
+        if root.continues.is_none() || root.continues != start.successor() {
+            return None;
+        }
     }
     #[cfg(test)]
     crate::graph::work::add(&crate::graph::work::PATH_ENTRIES, pa.len() + pb.len());
     pa.reverse();
     pb.reverse();
-    Ok((pa, pb))
+    Some((pa, pb))
 }
 
 /// The path from the lowest common ancestor of `other` and `target` down to `target` (LCA
-/// excluded, oldest first), without collecting `other`'s side: the time of
-/// [`paths_from_lca`], space for `target`'s side only.
+/// excluded, oldest first), without collecting `other`'s side: the time of [`paths_between`],
+/// space for `target`'s side only.
 pub(crate) fn path_from_lca<'a>(
     other: &'a VersionMeta,
     target: &'a VersionMeta,
 ) -> Result<Vec<&'a VersionMeta>> {
-    let (mut x, mut y) = (other, target);
     let mut path = Vec::new();
-    while x.depth > y.depth {
-        x = x.parent.as_deref().ok_or(Error::UnrelatedLineage)?;
-    }
-    while y.depth > x.depth {
-        path.push(y);
-        y = y.parent.as_deref().ok_or(Error::UnrelatedLineage)?;
-    }
-    while !std::ptr::eq(x, y) {
-        path.push(y);
-        x = x.parent.as_deref().ok_or(Error::UnrelatedLineage)?;
-        y = y.parent.as_deref().ok_or(Error::UnrelatedLineage)?;
-    }
+    walk_back(other, target, |of_other, version| {
+        if !of_other {
+            path.push(version);
+        }
+    })
+    .ok_or(Error::UnrelatedLineage)?;
     #[cfg(test)]
     crate::graph::work::add(&crate::graph::work::PATH_ENTRIES, path.len());
     path.reverse();
@@ -412,23 +470,12 @@ pub(crate) fn path_from_lca<'a>(
 }
 
 /// The lowest common ancestor of `a` and `b` (either one itself when related), `None` for
-/// unrelated lineages. Cost: `O(depth(a) + depth(b) - 2 * depth(lca))`.
+/// unrelated histories. Cost: `O(depth(a) + depth(b) - 2 * depth(lca))`.
 pub(crate) fn lowest_common_ancestor<'a>(
     a: &'a VersionMeta,
     b: &'a VersionMeta,
 ) -> Option<&'a VersionMeta> {
-    let (mut x, mut y) = (a, b);
-    while x.depth > y.depth {
-        x = x.parent.as_deref()?;
-    }
-    while y.depth > x.depth {
-        y = y.parent.as_deref()?;
-    }
-    while !std::ptr::eq(x, y) {
-        x = x.parent.as_deref()?;
-        y = y.parent.as_deref()?;
-    }
-    Some(x)
+    walk_back(a, b, |_, _| ())
 }
 
 #[cfg(test)]
@@ -479,6 +526,38 @@ pub(crate) fn contained(tip: &VersionMeta, version: VersionId) -> Option<&Versio
         }
         cur = frontier.pop()?.0;
     }
+}
+
+/// The versions that `tip` keeps alive and `base` does not, newest first and each once: those that
+/// parent links and merge records lead to from `tip` but not from `base`. Every link leads to an
+/// older version, so when a version is visited, all links to it have been followed and it is known
+/// whether one of them came from `base`. The walk ends when `base` holds everything left:
+/// `O(r log w)` for the `r` versions visited and a frontier of `w` of them.
+pub(crate) fn kept_beyond<'a>(tip: &'a VersionMeta, base: &'a VersionMeta) -> Vec<&'a VersionMeta> {
+    let mut kept = Vec::new();
+    let mut frontier = BinaryHeap::from([(Newest(tip), false), (Newest(base), true)]);
+    // Entries of the frontier that only links from `tip` led to.
+    let mut open = 1;
+    while open > 0 {
+        let (Newest(version), mut held) = frontier.pop().expect("an open entry is left");
+        open -= usize::from(!held);
+        // Entries for one version come out in a row.
+        while let Some((Newest(next), also)) = frontier.peek()
+            && next.seq == version.seq
+        {
+            held |= *also;
+            open -= usize::from(!*also);
+            frontier.pop();
+        }
+        if !held {
+            kept.push(version);
+        }
+        for older in [&version.parent, &version.merged].into_iter().flatten() {
+            frontier.push((Newest(older), held));
+            open += usize::from(!held);
+        }
+    }
+    kept
 }
 
 /// A version of one lineage ordered by its sequence number, that is by creation order.

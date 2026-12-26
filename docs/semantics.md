@@ -16,8 +16,9 @@ Rust equivalents. The error table at the end maps every core error to its Python
   behave like any unknown ID (membership tests return `False`, lookups raise `NodeNotFoundError`).
 - Nodes are never created implicitly: `add_edge` on a missing endpoint raises `NodeNotFoundError`.
 - Internally every lineage interns IDs to dense handles. A handle always denotes the same ID in
-  every version of the lineage (siblings included) and is never reused, so comparisons between
-  versions are comparisons of external IDs. Handles are not exposed.
+  every version of the lineage (siblings included), so comparisons between versions are
+  comparisons of external IDs. Handles are not exposed. A handle is given to another ID only if
+  no version ever had it: when the edit that interned its ID failed.
 
 ## Graphs, workspaces and snapshots
 
@@ -109,8 +110,8 @@ graph (diffs, merges, histories, serialization and digests include them).
   `NodeNotFoundError` / `EdgeNotFoundError`.
 - **Storage.** Attribute maps are immutable and shared between versions: an edit replaces the map
   of the edited node (or the edge-attribute bucket of one endpoint) and shares everything else, so
-  branching stays `O(1)` and unchanged maps are never copied. A batch (including removing a node,
-  its edges and their attributes, and loading a snapshot) rebuilds each touched edge-attribute
+  branching stays `O(1)` and unchanged maps are never copied. A batch (including removing nodes
+  with their edges and attributes, and loading a snapshot) rebuilds each touched edge-attribute
   bucket once.
 - Weights stay separate from attributes: weights are the exact integers the indexes use;
   attributes hold free-form data such as labels, float costs or timestamps.
@@ -124,8 +125,12 @@ its own attributes. Multigraph-ness is fixed for the lineage like directedness.
 
 - **Editing.** `add_parallel_edge(u, v, weight=1, attrs=None, *, key=None)` returns the key:
   `key`, or if `None` the number of parallel edges of the pair, increased until unused, as a
-  decimal string (NetworkX's rule). `set_parallel_edge(u, v, key, *, weight=None, attrs=None)`
-  replaces the weight and/or the attributes; `remove_parallel_edge(u, v, key)` removes one.
+  decimal string (NetworkX's rule). `add_parallel_edges(edges)` adds `(u, v, key, weight)` or
+  `(u, v, key, weight, attrs)` items atomically and returns their keys in input order: the
+  edges and keys of adding one after the other (a key of `None` is automatic), with the first
+  invalid item in input order as the error. `set_parallel_edge(u, v, key, *, weight=None,
+  attrs=None)` replaces the weight and/or the attributes; `remove_parallel_edge(u, v, key)`
+  removes one.
   Errors: `ParallelEdgeExistsError` (an `EdgeExistsError`, `.key`), `ParallelEdgeNotFoundError`
   (an `EdgeNotFoundError`, `.key`), `NodeNotFoundError`, and the attribute rules (values nest at
   most 30 levels inside a parallel edge). `remove_node` removes the node's parallel edges.
@@ -153,8 +158,12 @@ its own attributes. Multigraph-ness is fixed for the lineage like directedness.
   other side removed (`"node_in_use"`). A change set whose edge changes are not accompanied by
   record changes of the same pair, or whose edge attributes are not records (a record's own
   attributes follow the attribute rules, so none of them is `None`), raises `InvalidValueError`.
+- **Cost.** The parallel edges of a pair are one persistent map, which an edit of the pair copies.
+  A batch copies it once, however many parallel edges it adds; adding `k` of them one at a time
+  copies it `k` times.
 - NetworkX `MultiGraph` / `MultiDiGraph` convert both ways (keys become strings), and
-  `from_edges(..., multigraph=True)` turns every item into a parallel edge.
+  `from_edges(..., multigraph=True)` turns every item into a parallel edge. Both import in batches
+  of up to 1,000,000 parallel edges, with the keys and errors of adding one after the other.
 
 ## Lineage and version history
 
@@ -526,10 +535,13 @@ of guessing between weak and strong connectivity.
   rules as `Paths.at`. Weights never matter.
 - Conservative: any node or edge removal on the way rebuilds with a reason.
 - Dynamic: a removed edge keeps the update incremental if its endpoints are still connected in the
-  target (verified by a bounded search), and a removed node does if it was isolated in the
-  previous version (no edge to another node; a self-loop does not count). A removal that
-  disconnects a component, a removed node with an edge to another node, or searches that exceed
-  their [work budget](#work-budgets) rebuild with a reason.
+  target (verified by a bounded search from both of them, which always continues on the side that
+  has read less, so removing an edge at a hub is no dearer than at its other end), and a removed
+  node does if it was isolated in the previous version (no edge to another node; a self-loop does
+  not count). A removal that disconnects a component, a removed node with an edge to another node,
+  or searches that exceed their [work budget](#work-budgets) rebuild with a reason. Removals are
+  checked in ID order, so apart from `bound` in the budget neither the work nor the reason depends
+  on which IDs other branches of the lineage interned first.
 
 ### Analytics indexes
 
@@ -588,13 +600,16 @@ fresh build's and are not exposed.
   add up to `value`), `source`, `sink`. `source == sink` raises `InvalidValueError`; `at` to a
   version without the source or the sink raises `SourceMissingError` / `SinkMissingError`.
   Insertions and capacity increases are incremental under both policies (`stats["reused_cut"]` is
-  `True` when the previous cut was proved still minimal by a local search), except that a flow of
-  value 0 leaves nothing to continue from: an update whose search reaches the sink, or exceeds its
-  [work budget](#work-budgets), solves from zero and reports a rebuild with a reason. Conservative
-  rebuilds on any removal or capacity decrease, dynamic repairs them by cutting the flow back and
-  rerouting it. Repairs whose rerouting searches exceed their [work budget](#work-budgets) rebuild
-  with a reason; the Dinic phases that follow are not budgeted, and a warm start can need more of
-  them than a fresh solve on the same version.
+  `True` when a local search proved that the previous flow is still maximum). Conservative
+  rebuilds on any removal or capacity decrease. Dynamic keeps the flow and the cut if these neither
+  cut the flow nor close a residual arc within the source side, and otherwise repairs them by
+  cutting the flow back and rerouting it. Repairs whose rerouting searches exceed their
+  [work budget](#work-budgets) rebuild with a reason; the Dinic phases that follow are not
+  budgeted, and a warm start can need more of them than a fresh solve on the same version. A flow
+  of value 0 leaves nothing to continue from, so an update that would have to solve from one says
+  so: it reports a rebuild with a reason if the previous flow was 0 and the search reaches the
+  sink, exceeds its [work budget](#work-budgets) or the source side may have shrunk, and if
+  removals or decreases cut the whole previous flow and the sink can still be reached.
 - **`SpanningForest`** (`spanning_forest(snapshot, *, policy="conservative")`, undirected graphs;
   `GraphKindError` otherwise) holds the forest of `minimum_spanning_forest`, with the members and
   `at(target)` rules above. `edges()` is exactly `minimum_spanning_forest(snapshot)` (`(u, v,
@@ -693,7 +708,7 @@ first). One update rebuilds with a reason as soon as its work would exceed:
 | `Triangles` | entries scanned | `max(4096, 2 (bound + 2m))` |
 | `CoreNumbers` | entries scanned plus k-order positions reassigned | `max(4096, bound + 2m)` |
 | `MaxFlow` (dynamic repairs) | entries examined by the rerouting searches | `max(4096, 4 (bound + 2m))` |
-| `MaxFlow` (previous flow 0, insertions and increases only) | entries examined by the search from the new residual arcs leaving the old source side | `max(4096, ⌊s · m / (2n)⌋)`: an eighth of a level search over the old source side (`s` nodes; `n`: the target's node count) |
+| `MaxFlow` (previous flow 0) | entries examined by the search from the new residual arcs leaving the old source side | `max(4096, ⌊s · m / (2n)⌋)`: an eighth of a level search over the old source side (`s` nodes; `n`: the target's node count) |
 | `SpanningForest` | entries read by the cut rule plus parent links read or rewritten by path searches and re-rootings | `max(4096, bound + 2m)` |
 | `Dominators` | entries examined (depth-based searches, searches for newly reachable nodes, subtree enumerations and local Lengauer–Tarjan runs) plus nodes written | `max(4096, ⌊(bound + 2m) / 4⌋)` |
 | `Datalog` | work units: tuples read by scans, probes of negated atoms and aggregate groups, facts written | `max(4096, ⌊w / 2⌋)`, at most `max_work`, with `w` the work of the last full evaluation (build or rebuild) in the index's history rather than a measure of the target |
@@ -741,8 +756,9 @@ rebuild.
   within `radius` hops of a change (added or removed nodes, endpoints of added, removed or
   reweighted edges, nodes and edge endpoints whose attributes changed) in either version, in ID
   order, and shares every other value; so the values always equal a fresh `local_index` on the
-  target. Values are attribute values (or `None`); the function's exceptions propagate and leave
-  the existing index unchanged.
+  target. Values are attribute values, nested at most 32 levels, or `None`; the function's
+  exceptions, and the one for any other value (`InvalidValueError` or `TypeError`; Rust
+  `InvalidArgument`), propagate and leave the existing index unchanged.
 - Both indexes move to any version of the lineage, not only descendants (`LineageError` for
   another lineage), and store their per-node values in persistent vectors shared between versions.
 
@@ -751,7 +767,8 @@ rebuild.
 `stats` returns a new dict on every access (mutating it does not affect the index). Counters
 describe only the operation that produced that index version and are exact (asserted on small
 graphs in the test suite); when an update falls back to a rebuild, they count the work of the
-abandoned incremental attempt as well as the rebuild's.
+abandoned incremental attempt as well as the rebuild's. Entries that an attempt left unread because
+they did not fit in its work budget are not counted.
 
 | Key | Meaning |
 |---|---|
@@ -1060,6 +1077,16 @@ freed with the snapshot. `copy.copy` and `copy.deepcopy` of a snapshot share it;
 (even `branch().commit()` without edits) and a deserialized snapshot build their own, and
 serialization never stores it.
 
+Building the view needs two things per node: its place in ID order and, for the adjacency, its
+index by handle (the number that stands for an ID in the lineage). Both follow the version, not
+the lineage. The order comes from a table of ID ranks that the lineage caches (4 bytes per
+handle), extended to the version's largest handle by sorting the missing ones only; a version of
+which fewer than a quarter of the handles up to there are nodes, such as a small branch after
+another branch brought in many IDs, sorts its own nodes instead. The index is an array over the
+same handles while that is at most 16 slots per node and edge, and a sorted list with binary
+search beyond, so building a view takes `O((n + m) log n)` time and at most about `64(n + m)`
+bytes of transient memory whatever other branches did.
+
 ## Exact linear programs
 
 `linear_program` and `multicommodity_flow` ([linear programs](linear-programming.md)) compute in
@@ -1087,7 +1114,10 @@ snapshot; there is no incremental index for them.
   a [Datalog](datalog.md#costs-and-limits) index (or a reasoner) keeps those of its version's
   facts, not those that the versions before it had.
 - IDs introduced by dropped branches stay in the lineage symbol table until every object of the
-  lineage is gone. A failed edit interns no ID.
+  lineage is gone. An edit that fails leaves no ID behind: single edits and batches are checked
+  before they intern anything, and an all-or-nothing operation of several steps (a SPARQL Update
+  request, a Cypher statement, loading a document, `amend`) takes the IDs of its first steps back
+  when a later one fails, except those that another branch interned meanwhile.
 - Dropping the last handle frees everything; long histories are released iteratively (no deep
   recursion). The library never compacts a history by itself: it grows until
   [`without_history`](#endless-histories-without_history) starts a new one.

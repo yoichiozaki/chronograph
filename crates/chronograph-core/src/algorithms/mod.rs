@@ -58,6 +58,7 @@ use std::sync::Arc;
 
 use crate::error::{Error, Result};
 use crate::graph::{Graph, Snapshot};
+use crate::symbols::Handle;
 
 mod fixed;
 pub(crate) mod frozen;
@@ -158,7 +159,7 @@ pub use trees::*;
 pub use tsp::*;
 pub use walks::*;
 
-use frozen::Frozen;
+use frozen::{Frozen, HandleIndex};
 
 /// Values keyed by node ID, iterated in UTF-8 byte order of the IDs.
 pub type NodeMap<T> = BTreeMap<Arc<str>, T>;
@@ -188,7 +189,8 @@ pub type RealEdge = (Arc<str>, Arc<str>, f64);
 /// library runs on, for handing a graph to array libraries and accelerators without copying it
 /// edge by edge. Node `i` is the `i`-th ID in UTF-8 byte order; every row lists neighbor
 /// indexes in ascending order with the exact weights alongside. Built once per snapshot in
-/// `O(n log n + m)` and shared by every later call (cloning is `O(1)`).
+/// `O(n log n + m)` (`O((n + m) log n)` on a version that uses few of its lineage's IDs) and
+/// shared by every later call (cloning is `O(1)`).
 ///
 /// Rows of an undirected graph list both directions of every edge (a self-loop once), so the
 /// incoming rows are the outgoing ones.
@@ -380,19 +382,13 @@ pub(crate) fn for_each_attributed_edge(
     if state.edge_attrs.len() == 0 {
         return Ok(());
     }
-    let mut index = vec![frozen::NONE; state.bound];
-    for (i, &h) in g.handles.iter().enumerate() {
-        index[h as usize] = i as u32;
-    }
+    let index = HandleIndex::new(&g.handles, g.edges, state.bound);
     for (owner, bucket) in state.edge_attrs.iter() {
         let Some(bucket) = bucket else { continue };
+        // The bucket owner is the tail of a directed edge.
+        let u = index.get(owner as Handle) as usize;
         for (other, attrs) in bucket.iter() {
-            // The bucket owner is the tail of a directed edge.
-            f(
-                index[owner] as usize,
-                index[*other as usize] as usize,
-                attrs,
-            )?;
+            f(u, index.get(*other) as usize, attrs)?;
         }
     }
     Ok(())
@@ -406,14 +402,12 @@ pub(crate) fn for_each_parallel_edge(
     mut f: impl FnMut(usize, usize, u64, &crate::attrs::Attrs) -> Result<()>,
 ) -> Result<()> {
     let state = snapshot.state();
-    let mut index = vec![frozen::NONE; state.bound];
-    for (i, &h) in g.handles.iter().enumerate() {
-        index[h as usize] = i as u32;
-    }
+    let index = HandleIndex::new(&g.handles, g.edges, state.bound);
     for (owner, bucket) in state.edge_attrs.iter() {
         let Some(bucket) = bucket else { continue };
+        let u = index.get(owner as Handle) as usize;
         for (other, records) in bucket.iter() {
-            let (u, v) = (index[owner] as usize, index[*other as usize] as usize);
+            let v = index.get(*other) as usize;
             for record in records.values() {
                 if let Some((weight, attrs)) = crate::multi::decode_record(record) {
                     f(u, v, weight, &attrs)?;

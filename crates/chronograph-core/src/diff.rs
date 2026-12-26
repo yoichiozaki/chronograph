@@ -15,7 +15,7 @@ use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 use crate::symbols::Handle;
 use crate::version::{
-    VersionId, VersionMeta, descendant_path, lowest_common_ancestor, path_from_lca, paths_from_lca,
+    VersionId, VersionMeta, lowest_common_ancestor, path_from_lca, paths_between,
 };
 
 /// A node attribute change in a [`GraphDiff`]: `(node, key, old, new)`, `None` = not set.
@@ -465,12 +465,7 @@ pub fn diff(old: &Snapshot, new: &Snapshot) -> Result<GraphDiff> {
     if !old.same_lineage(new) {
         return Err(Error::UnrelatedLineage);
     }
-    let (from, to) = (old.meta(), new.meta());
-    let paths = paths_from_lca(from, to)
-        .ok()
-        .or_else(|| descendant_path(from, to).map(|path| (Vec::new(), path)))
-        .or_else(|| descendant_path(to, from).map(|path| (path, Vec::new())));
-    let Some((path_old, path_new)) = paths else {
+    let Some((path_old, path_new)) = paths_between(old.meta(), new.meta()) else {
         return diff_by_content(old, new);
     };
     let a = compose_all(&path_old);
@@ -780,7 +775,8 @@ fn assemble(snapshot: &Snapshot, nets: Nets) -> GraphDiff {
 /// The most recent version that is an ancestor of (or equal to) both snapshots: the branch point
 /// of two siblings, or the older version when one descends from the other. `UnrelatedLineage`
 /// for snapshots of different lineages, and for versions whose histories
-/// [`Snapshot::without_history`] separated. `O(depth(a) + depth(b))` at worst.
+/// [`Snapshot::without_history`] separated. Visits the versions of both since their common
+/// ancestor.
 ///
 /// ```
 /// use chronograph_core::{Graph, common_ancestor};
