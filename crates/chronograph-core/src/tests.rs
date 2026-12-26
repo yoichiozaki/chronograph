@@ -1257,20 +1257,85 @@ fn composite_edits_move_only_the_keys_they_touch_into_the_pending_set() {
 
         let mut m = Graph::new_multi(true);
         m.add_nodes((0..k).map(|i| i.to_string())).unwrap();
-        let mbase = m.commit("nodes");
+        for i in 0..k {
+            let n = i.to_string();
+            m.add_parallel_edge(&n, &n, Some("x"), 2, NO_ATTRS).unwrap();
+        }
+        let mbase = m.commit("loops");
         let mut w = mbase.branch();
         take(&MOVED);
         for i in 0..k {
             let n = i.to_string();
-            w.add_parallel_edge(&n, &n, Some("x"), 1, Vec::<(&str, Value)>::new())
-                .unwrap();
+            w.set_parallel_edge(&n, &n, "x", 1, NO_ATTRS).unwrap();
         }
         assert_eq!(take(&MOVED), 2 * k);
-        let tip = w.commit("loops");
+        let tip = w.commit("cheaper loops");
         let d = diff(&mbase, &tip).unwrap();
-        assert_eq!(tip.parallel_edge_count().unwrap(), k);
-        assert_eq!((d.added_edges.len(), d.edge_attr_changes.len()), (k, k));
+        assert_eq!((d.weight_changes.len(), d.edge_attr_changes.len()), (k, k));
     }
+}
+
+const NO_ATTRS: [(&str, Value); 0] = [];
+
+#[test]
+fn a_batch_of_parallel_edges_writes_each_pair_once() {
+    use crate::graph::work::{
+        EDGE_ATTR_ENTRIES_WRITTEN as ENTRIES, EDGE_ATTRS_WRITTEN as RECORDS, RECORD_DECODES, take,
+    };
+    let k = 400usize;
+    for directed in [true, false] {
+        let mut g = Graph::new_multi(directed);
+        g.add_nodes(["a", "b", "c"]).unwrap();
+        g.add_parallel_edge("a", "b", Some("old"), 7, NO_ATTRS)
+            .unwrap();
+        let base = g.commit("base");
+        let mut w = base.branch();
+        for c in [&ENTRIES, &RECORDS, &RECORD_DECODES] {
+            take(c);
+        }
+        // Half of the edges join a pair that has one, half connect a new pair.
+        let keys = w
+            .add_parallel_edges((0..2 * k).map(|i| {
+                let v = if i % 2 == 0 { "b" } else { "c" };
+                ("a", v, None::<&str>, (2 * k - i) as u64, NO_ATTRS)
+            }))
+            .unwrap();
+        assert_eq!((&*keys[2 * k - 2], &*keys[2 * k - 1]), ("400", "399"));
+        let written = |w: &Graph| {
+            let s = w.storage_stats();
+            (s.buckets_rebuilt, s.bucket_entries_written)
+        };
+        // Both pairs belong to `a`: one attribute bucket with two entries, and one record map per
+        // pair. The adjacency buckets change once for the new minimum and once for the new edge.
+        assert_eq!(
+            (take(&RECORDS), take(&ENTRIES), take(&RECORD_DECODES)),
+            (2 * k + 1, 2, 0)
+        );
+        assert_eq!(written(&w), (4, 5));
+        assert_eq!((w.weight("a", "b"), w.weight("a", "c")), (Ok(2), Ok(1)));
+        // More expensive parallel edges leave the projected edge alone.
+        w.add_parallel_edges((0..k).map(|_| ("a", "b", None::<&str>, 9, NO_ATTRS)))
+            .unwrap();
+        assert_eq!(written(&w), (4, 5));
+        assert_eq!((take(&RECORDS), take(&ENTRIES)), (2 * k + 1, 2));
+        let s = w.commit("batch");
+        assert_eq!(s.parallel_edge_count(), Ok(3 * k + 1));
+        assert_eq!(diff(&base, &s).unwrap().edge_attr_changes.len(), 3 * k);
+    }
+}
+
+#[test]
+fn a_statement_that_creates_parallel_edges_writes_their_pair_once() {
+    use crate::graph::work::{EDGE_ATTRS_WRITTEN as RECORDS, take};
+    let mut g = Graph::new_multi(true);
+    g.add_nodes(["a", "b"]).unwrap();
+    g.add_parallel_edge("a", "b", None, 3, NO_ATTRS).unwrap();
+    take(&RECORDS);
+    let text = "MATCH (a), (b) WHERE id(a) = 'a' AND id(b) = 'b' \
+                UNWIND range(1, 50) AS i CREATE (a)-[:R {i: i}]->(b)";
+    crate::execute(&mut g, text, &Default::default()).unwrap();
+    assert_eq!(take(&RECORDS), 51);
+    assert_eq!(g.commit("").parallel_edge_count(), Ok(51));
 }
 
 #[test]

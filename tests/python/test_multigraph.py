@@ -177,6 +177,74 @@ class Basics(unittest.TestCase):
             list[tuple[str, str, str, int]] | list[tuple[str, str, str, int, dict[str, cg.AttrValue]]],
         )
 
+    def test_batches_equal_one_call_per_edge(self) -> None:
+        for seed in range(30):
+            rng = random.Random(seed)
+            g = cg.Graph(directed=seed % 2 == 0, multigraph=True)
+            g.add_nodes(IDS)
+            g.add_parallel_edges([("a", "b", "3", 4), ("b", "a", None, 2, {"tag": "x"})])
+            base = g.commit()
+            edges: list[Any] = []
+            for _ in range(rng.randrange(1, 25)):
+                key = rng.choice([None, None, None, "3", f"k{rng.randrange(40)}"])
+                edge = (rng.choice("abc"), rng.choice("abc"), key, rng.choice([0, 1, 7, 2**64 - 1]))
+                edges.append(rng.choice([edge, list(edge), (*edge, None), (*edge, {"tag": [rng.random()]})]))
+            single, batch = base.branch(), base.branch()
+            with self.subTest(seed=seed):
+                try:
+                    keys = [single.add_parallel_edge(e[0], e[1], e[3], *e[4:], key=e[2]) for e in edges]
+                except cg.ParallelEdgeExistsError as exc:
+                    with self.assertRaises(cg.ParallelEdgeExistsError) as caught:
+                        batch.add_parallel_edges(iter(edges))
+                    self.assertEqual((caught.exception.edge, caught.exception.key), (exc.edge, exc.key))
+                    self.assertFalse(batch.uncommitted)
+                else:
+                    self.assertEqual(batch.add_parallel_edges(iter(edges)), keys)
+                    self.assertEqual(batch.commit().to_bytes(), single.commit().to_bytes())
+
+    def test_a_rejected_batch_reports_its_first_problem_and_changes_nothing(self) -> None:
+        g = cg.Graph(multigraph=True)
+        g.add_nodes(["a", "b"])
+        g.add_parallel_edge("a", "b", 1, key="k")
+        base = g.commit()
+
+        def failing() -> Any:
+            yield ("a", "b", None, 5)
+            raise RuntimeError("the source failed")
+
+        good = ("a", "b", "new", 5, {"x": 1})
+        cases: list[tuple[Any, type[Exception]]] = [
+            ([good, good], cg.ParallelEdgeExistsError),
+            ([good, ("a", "b", "k", 5), ("a", "gone", None, 5)], cg.ParallelEdgeExistsError),
+            ([good, ("a", "gone", None, 5), ("a", "b", "k", 5)], cg.NodeNotFoundError),
+            ([good, ("a", "gone", None, 5), ("a", "b", None, -1)], cg.NodeNotFoundError),
+            ([good, ("", "b", None, 5), ("a", "b", None, -1)], cg.NodeNotFoundError),
+            ([good, ("a", "b", None, -1), ("a", "gone", None, 5)], cg.InvalidWeightError),
+            ([good, ("a", "b", None, 2**64)], cg.LimitExceededError),
+            ([good, ("a", "b", 7, 5)], TypeError),
+            ([good, ("a", "b", None, True)], TypeError),
+            ([good, ("a", "b", None, 5, {"x": None})], cg.InvalidValueError),
+            ([good, ("a", "b", None, 5, [1])], TypeError),
+            ([good, ("a", "b", 5)], TypeError),
+            ([good, "abcd"], TypeError),
+            (failing(), RuntimeError),
+            (7, TypeError),
+        ]
+        for edges, error in cases:
+            with self.subTest(edges=edges):
+                w = base.branch()
+                w.add_node("c")
+                w.add_parallel_edge("b", "c", 3)
+                with self.assertRaises(error):
+                    w.add_parallel_edges(edges)
+                expected = base.branch()
+                expected.add_node("c")
+                expected.add_parallel_edge("b", "c", 3)
+                self.assertEqual(w.commit().to_bytes(), expected.commit().to_bytes())
+        with self.assertRaises(cg.GraphKindError):
+            cg.Graph().add_parallel_edges([])
+        assert_type(base.branch().add_parallel_edges([]), list[str])
+
     def test_merges_combine_parallel_edges(self) -> None:
         g = cg.Graph(multigraph=True)
         g.add_nodes(["a", "b"])

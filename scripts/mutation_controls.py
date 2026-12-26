@@ -342,6 +342,13 @@ MUTATIONS = [
         "projection_is_the_cheapest_parallel_edge",
     ),
     Mutation(
+        "a batch of cheaper parallel edges leaves the projected weight as it was",
+        MULTI,
+        "                Some((w, _)) if p.least < w => {",
+        "                Some((w, _)) if false && p.least < w => {",
+        "projection_is_the_cheapest_parallel_edge",
+    ),
+    Mutation(
         "multigraph change sets are applied to the projected edges directly",
         MERGE,
         "        if self.lineage.multi && !self.unlocked {",

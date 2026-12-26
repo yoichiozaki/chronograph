@@ -259,6 +259,8 @@ pub(crate) mod work {
     thread_local! {
         /// Entries written into rebuilt edge-attribute buckets.
         pub(crate) static EDGE_ATTR_ENTRIES_WRITTEN: Cell<usize> = const { Cell::new(0) };
+        /// Attributes written into new attribute maps of edges (all entries of each map).
+        pub(crate) static EDGE_ATTRS_WRITTEN: Cell<usize> = const { Cell::new(0) };
         /// Slots of the dense arrays that bulk node insertions build tries from.
         pub(crate) static DENSE_NODE_SLOTS: Cell<usize> = const { Cell::new(0) };
         /// Pending-change entries a transaction moved into its workspace's pending set.
@@ -641,7 +643,12 @@ impl Graph {
         }
     }
 
-    fn note_edge(&mut self, key: (Handle, Handle), before: Option<u64>, after: Option<u64>) {
+    pub(crate) fn note_edge(
+        &mut self,
+        key: (Handle, Handle),
+        before: Option<u64>,
+        after: Option<u64>,
+    ) {
         self.dirty = true;
         if let Some(p) = &mut self.pending {
             p.edge(key, before, after);
@@ -661,7 +668,7 @@ impl Graph {
         }
     }
 
-    fn note_edge_attr(
+    pub(crate) fn note_edge_attr(
         &mut self,
         edge: (Handle, Handle),
         key: Arc<str>,
@@ -687,7 +694,11 @@ impl Graph {
     /// `(second handle, attributes)` sorted by handle, an empty map or `None` removing the
     /// entry. The owner's attribute bucket is rebuilt at most once, in `O(entries of the owner +
     /// changes)`, and every untouched map stays shared.
-    fn write_edge_attrs_of(&mut self, owner: Handle, changes: &[(Handle, Option<Arc<Attrs>>)]) {
+    pub(crate) fn write_edge_attrs_of(
+        &mut self,
+        owner: Handle,
+        changes: &[(Handle, Option<Arc<Attrs>>)],
+    ) {
         debug_assert!(changes.windows(2).all(|w| w[0].0 < w[1].0));
         let mut rest: &[(Handle, Arc<Attrs>)] = self
             .state
@@ -1157,16 +1168,25 @@ impl Graph {
         if let Some(e) = first_error {
             return Err(e);
         }
-        let order = self.neighbor_order(resolved.len());
-        let plan = self.plan_links(&resolved, &order, &names);
-        self.apply_links(&plan, &order, &names);
-        self.state.edge_count += resolved.len();
-        for &(hu, hv, w) in &resolved {
+        self.insert_edges(&resolved, &names);
+        Ok(())
+    }
+
+    /// Inserts validated edges `(u, v, weight)` (new and distinct, between present nodes) and
+    /// records them; every touched bucket is rebuilt once.
+    pub(crate) fn insert_edges(&mut self, edges: &[(Handle, Handle, u64)], names: &NamesView) {
+        if edges.is_empty() {
+            return;
+        }
+        let order = self.neighbor_order(edges.len());
+        let plan = self.plan_links(edges, &order, names);
+        self.apply_links(&plan, &order, names);
+        self.state.edge_count += edges.len();
+        for &(hu, hv, w) in edges {
             self.state.weight_bound = self.state.weight_bound.max(w);
             let key = self.key(hu, hv);
             self.note_edge(key, None, Some(w));
         }
-        Ok(())
     }
 
     /// How a batch of `k` edges orders neighbors: the lineage's ID-rank table when it already
@@ -1316,7 +1336,7 @@ impl Graph {
     }
 
     /// Rewrites the weight of an existing edge in both adjacency directions.
-    fn reweigh(&mut self, hu: Handle, hv: Handle, weight: u64, names: &NamesView) {
+    pub(crate) fn reweigh(&mut self, hu: Handle, hv: Handle, weight: u64, names: &NamesView) {
         self.bucket_reweigh(hu, hv, weight, false, names);
         if self.lineage.directed {
             self.bucket_reweigh(hv, hu, weight, true, names);
@@ -1555,6 +1575,8 @@ impl Graph {
                     let before = map.insert(key.clone(), value.clone());
                     self.note_edge_attr(*edge, key.clone(), before, Some(value.clone()));
                 }
+                #[cfg(test)]
+                work::add(&work::EDGE_ATTRS_WRITTEN, map.len());
                 maps.push((edge.1, Some(Arc::new(map))));
             }
             self.write_edge_attrs_of(group[0].0.0, &maps);

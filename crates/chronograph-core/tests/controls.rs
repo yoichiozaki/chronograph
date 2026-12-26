@@ -797,28 +797,26 @@ fn update_reruns_after_a_concurrent_write() {
     assert_eq!(counter(&repo.checkout("c").unwrap()), 2);
 }
 
-/// A multigraph's projected edge has the smallest parallel weight.
+/// A multigraph's projected edge has the smallest parallel weight, also when a batch lowers it
+/// and when the cheapest parallel edge changes or goes.
 #[test]
 fn projection_is_the_cheapest_parallel_edge() {
+    let none = Vec::<(&str, chronograph_core::Value)>::new;
     let mut g = Graph::new_multi(true);
     g.add_nodes(["a", "b"]).unwrap();
-    g.add_parallel_edge(
-        "a",
-        "b",
-        None,
-        7,
-        Vec::<(&str, chronograph_core::Value)>::new(),
-    )
-    .unwrap();
-    g.add_parallel_edge(
-        "a",
-        "b",
-        None,
-        2,
-        Vec::<(&str, chronograph_core::Value)>::new(),
-    )
+    g.add_parallel_edge("a", "b", None, 7, none()).unwrap();
+    assert_eq!(g.commit("").weight("a", "b").unwrap(), 7);
+    g.add_parallel_edges([
+        ("a", "b", Some("4"), 4, none()),
+        ("a", "b", Some("2"), 2, none()),
+        ("a", "b", Some("9"), 9, none()),
+    ])
     .unwrap();
     assert_eq!(g.commit("").weight("a", "b").unwrap(), 2);
+    g.set_parallel_edge("a", "b", "2", 8, none()).unwrap();
+    assert_eq!(g.commit("").weight("a", "b").unwrap(), 4);
+    g.remove_parallel_edge("a", "b", "4").unwrap();
+    assert_eq!(g.commit("").weight("a", "b").unwrap(), 7);
 }
 
 /// Merging multigraph branches applies parallel edges as records and recomputes the projection:

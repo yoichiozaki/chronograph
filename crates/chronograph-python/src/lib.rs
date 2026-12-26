@@ -6,6 +6,7 @@
 //! native reference it needs has been cloned into owned values. Errors map to the exception
 //! hierarchy defined in pure Python in `chronograph._errors`.
 
+use std::ops::RangeInclusive;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use chronograph_core as core;
@@ -386,9 +387,19 @@ fn check_id(obj: &Bound<'_, PyAny>, what: &str) -> PyResult<String> {
 
 /// Checks that a batch item is a tuple or list of exactly `n` elements.
 fn check_arity(item: &Bound<'_, PyAny>, n: usize, expected: &str) -> PyResult<()> {
+    check_arities(item, n..=n, expected).map(drop)
+}
+
+/// Checks that a batch item is a tuple or list with an allowed number of elements and returns
+/// that number.
+fn check_arities(
+    item: &Bound<'_, PyAny>,
+    allowed: RangeInclusive<usize>,
+    expected: &str,
+) -> PyResult<usize> {
     let sequence = item.is_instance_of::<PyTuple>() || item.is_instance_of::<PyList>();
-    if sequence && item.len()? == n {
-        return Ok(());
+    if sequence && allowed.contains(&item.len()?) {
+        return item.len();
     }
     let got = if sequence {
         format!("a {} of length {}", type_name(item), item.len()?)
@@ -526,14 +537,14 @@ impl PyGraph {
     /// nothing. `names_empty` tells whether an item names the empty ID where `op` resolves
     /// nodes (such an item fails like the sentinel). Graph-kind errors, which do not belong to
     /// any item, do not take precedence over `failure`.
-    fn batch<T: Send>(
+    fn batch<T: Send, R: Send>(
         &self,
         py: Python<'_>,
         (mut items, failure): (Vec<T>, Option<PyErr>),
         sentinel: T,
         names_empty: impl Fn(&T) -> bool,
-        op: impl FnOnce(&mut core::Graph, Vec<T>) -> core::Result<()> + Send,
-    ) -> PyResult<()> {
+        op: impl FnOnce(&mut core::Graph, Vec<T>) -> core::Result<R> + Send,
+    ) -> PyResult<R> {
         let Some(failure) = failure else {
             return self.detached(py, move |g| op(g, items));
         };
@@ -551,7 +562,7 @@ impl PyGraph {
         }
         match py.detach(move || op(graph, items)) {
             Err(core::Error::NodeNotFound(id)) if id.is_empty() && !named_empty => Err(failure),
-            Err(core::Error::RequiresSimpleGraph | core::Error::RequiresMultigraph) | Ok(()) => {
+            Err(core::Error::RequiresSimpleGraph | core::Error::RequiresMultigraph) | Ok(_) => {
                 Err(failure)
             }
             Err(e) => Err(to_py_err(e)),
@@ -659,7 +670,8 @@ impl PyGraph {
     /// returns its key: `key`, or if None the number of parallel edges of the pair (increased
     /// until unused) as a string. GraphKindError for a simple graph, NodeNotFoundError,
     /// ParallelEdgeExistsError, and the attribute rules of `add_edge` (values nest at most 30
-    /// levels); nothing changes on error.
+    /// levels); nothing changes on error. Every call copies the parallel edges that the pair
+    /// already has: to add many, use `add_parallel_edges`.
     #[pyo3(
         signature = (u, v, weight = Weight(1), attrs = None, *, key = None),
         text_signature = "(self, u, v, weight=1, attrs=None, *, key=None)"
@@ -681,6 +693,27 @@ impl PyGraph {
             .add_parallel_edge(&u, &v, key.as_deref(), weight.0, attrs)
             .py()?;
         Ok(added.to_string())
+    }
+
+    /// Adds parallel edges from an iterable of `(u, v, key, weight)` or `(u, v, key, weight,
+    /// attrs)` items, as `parallel_edges()` returns them, to a multigraph atomically, and returns
+    /// their keys in input order. The result is that of `add_parallel_edge` for one after the
+    /// other: a key of None picks the automatic key, attributes may be None. Any error, including
+    /// one raised by the iterable itself, leaves the graph unchanged; the reported error is the
+    /// first one in input order (ParallelEdgeExistsError also for a key that an earlier item
+    /// took). Each pair of nodes is written once, however many parallel edges the batch adds.
+    fn add_parallel_edges<'py>(
+        &self,
+        py: Python<'py>,
+        edges: &Bound<'_, PyAny>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let converted = convert_items(edges, multi::item)?;
+        let sentinel = (String::new(), String::new(), None, 0, Vec::new());
+        let empty = |(u, v, ..): &multi::Item| u.is_empty() || v.is_empty();
+        let keys = self.batch(py, converted, sentinel, empty, |g, b| {
+            g.add_parallel_edges(b)
+        })?;
+        names_to_list(py, &keys)
     }
 
     /// Replaces the weight and/or the attributes of an existing parallel edge (None keeps the

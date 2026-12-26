@@ -636,6 +636,14 @@ class Graph:
     def add_parallel_edge(
         self, u: str, v: str, weight: int = 1, attrs: Mapping[str, AttrInput] | None = None, *, key: str | None = None
     ) -> str: ...
+    def add_parallel_edges(
+        self,
+        edges: Iterable[
+            tuple[str, str, str | None, int]
+            | tuple[str, str, str | None, int, Mapping[str, AttrInput] | None]
+            | list[str | int | Mapping[str, AttrInput] | None]
+        ],
+    ) -> list[str]: ...
     def set_parallel_edge(
         self, u: str, v: str, key: str, *, weight: int | None = None, attrs: Mapping[str, AttrInput] | None = None
     ) -> None: ...

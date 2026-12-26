@@ -142,6 +142,10 @@ assert v1.weight("Tokyo", "Osaka") == 150                                       
 assert v1.parallel_edges() == [("Osaka", "Tokyo", "0", 150), ("Osaka", "Tokyo", "night bus", 480)]
 assert v1.parallel_edge("Tokyo", "Osaka", "0") == (150, {"line": "Nozomi"})
 
+timetable = v1.branch()                                            # many at once: (u, v, key, weight, attrs)
+departures = [("Tokyo", "Osaka", None, 150, {"departs": 360 + 10 * i}) for i in range(100)]
+assert timetable.add_parallel_edges(departures)[:3] == ["2", "3", "4"]             # keys, in input order
+
 closure = v1.branch()
 closure.remove_parallel_edge("Tokyo", "Osaka", "0")
 night = v1.branch()
@@ -154,6 +158,7 @@ assert both.parallel_edges() == [("Osaka", "Tokyo", "night bus", 450)] and both.
 |---|---|
 | `Graph(directed=True, multigraph=False)`, `multigraph` | Start a multigraph lineage; whether a graph or snapshot is one. |
 | `add_parallel_edge(u, v, weight=1, attrs=None, *, key=None)` | Add a parallel edge; returns its key (automatic: the pair's parallel-edge count, increased until unused). |
+| `add_parallel_edges(edges)` | Add `(u, v, key, weight)` or `(u, v, key, weight, attrs)` items atomically (a key of `None` is automatic); returns the keys in input order. Writes each pair of nodes once, where a call per edge copies the pair's parallel edges every time. |
 | `set_parallel_edge(u, v, key, *, weight=None, attrs=None)`, `remove_parallel_edge(u, v, key)` | Replace the weight and/or attributes; remove one. |
 | `parallel_edges(u=None, v=None, *, data=False)` | `(u, v, key, weight)` tuples (with `data=True` also the attributes), sorted; on a `Graph`, `u` and `v` are required. |
 | `parallel_edge(u, v, key)`, `parallel_edge_count`, `parallel_edge_history(u, v, key)` | `(weight, attrs)`; the number of parallel edges; `(version_id, old, new)` changes with `(weight, attrs)` states. |

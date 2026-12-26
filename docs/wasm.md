@@ -220,6 +220,9 @@ committed:
 | `set_parallel_edge` | `u`, `v`, `key`, `weight`, `attrs` |
 | `remove_parallel_edge` | `u`, `v`, `key` |
 
+Consecutive `add_parallel_edge` edits are applied as one batch, which writes the parallel edges of
+each pair of nodes once.
+
 ### Streams of commits
 
 `advance` is `commit` and `index_at` for a whole list of changes in one request. Every entry becomes

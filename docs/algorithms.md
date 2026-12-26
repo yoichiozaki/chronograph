@@ -43,6 +43,12 @@ immutable **blocks** of 16 to 64 entries ([decision 63](decisions.md)).
 - **Batch removals and reweights** (`remove_nodes`, `remove_edges`, `set_weights`) validate the
   whole batch first (lookups, existence, duplicates by radix sort, first error in input order) and
   then apply the single-edit procedure per element.
+- **Batches of parallel edges** (`add_parallel_edges`) validate the edges in input order against a
+  plan per connected pair: the records the pair has, those added so far, their smallest weight
+  and where to go on looking for an unused automatic key. Applying it writes each pair's record
+  map once, the attribute bucket of each owner once and the adjacency entries of the pairs that
+  are new or whose smallest weight falls. The minimum is that of the projected edge and the new
+  weights, so no stored record is decoded.
 - **Pending changes** are a hash map of first-before / last-after values per key; **commit**
   normalizes them into a sorted delta (`O(p log p)` for `p` touched keys) and freezes the trie in
   `O(1)`.
@@ -64,6 +70,7 @@ immutable **blocks** of 16 to 64 entries ([decision 63](decisions.md)).
 | `remove_node(x)` | `O(Σ over incident edges (h + c(neighbor)))` |
 | `add_edges` (`k` edges) | `O(k log k + Σ touched bucket sizes + touched nodes · h)` |
 | `remove_edges` / `set_weights` (`k` edges) | `O(k (h + c))` after `O(k)` validation |
+| `add_parallel_edges` (`k` edges) | `O(k log k + records of the touched pairs + Σ touched bucket sizes)` |
 | `apply_diff` (`K` entries) | `O(K)` validation lookups + incident scans of removed nodes + the batch costs above |
 | `commit` | `O(p log p)` for `p` pending keys |
 | `branch` | `O(1)` |

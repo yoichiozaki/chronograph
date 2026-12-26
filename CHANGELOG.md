@@ -218,6 +218,12 @@ Versioned knowledge graphs, live queries and exact optimization
 - **SPARQL results as XML, CSV and TSV** ([docs](docs/sparql.md#results-formats)): `to_xml`, `to_csv`
   and `to_tsv` beside `to_json` in Rust and Python, `format` of `sparql_query` in WebAssembly. All
   524 vendored W3C tests pass now, those of the CSV format included.
+- **Batches of parallel edges** ([semantics](docs/semantics.md#multigraphs)):
+  `Graph.add_parallel_edges(edges)` (Rust `Graph::add_parallel_edges`) adds `(u, v, key, weight,
+  attrs)` items to a multigraph atomically and returns their keys in input order, with the
+  edges, keys and errors of adding one after the other. It writes each pair of nodes once; `k`
+  calls of `add_parallel_edge` for one pair copy its parallel edges `k` times. `CREATE` in
+  Cypher and runs of `add_parallel_edge` edits in WebAssembly use it (#302).
 - **Verification in 0.5**: 64 new mutation controls (116 in all), each caught by a named test, and
   a check in the quick profile that every one of them still applies to the sources;
   the W3C RDF, RDFC-1.0, SHACL and SPARQL test suites and an openCypher TCK subset vendored with

@@ -118,8 +118,12 @@ its own attributes. Multigraph-ness is fixed for the lineage like directedness.
 
 - **Editing.** `add_parallel_edge(u, v, weight=1, attrs=None, *, key=None)` returns the key:
   `key`, or if `None` the number of parallel edges of the pair, increased until unused, as a
-  decimal string (NetworkX's rule). `set_parallel_edge(u, v, key, *, weight=None, attrs=None)`
-  replaces the weight and/or the attributes; `remove_parallel_edge(u, v, key)` removes one.
+  decimal string (NetworkX's rule). `add_parallel_edges(edges)` adds `(u, v, key, weight)` or
+  `(u, v, key, weight, attrs)` items atomically and returns their keys in input order: the
+  edges and keys of adding one after the other (a key of `None` is automatic), with the first
+  invalid item in input order as the error. `set_parallel_edge(u, v, key, *, weight=None,
+  attrs=None)` replaces the weight and/or the attributes; `remove_parallel_edge(u, v, key)`
+  removes one.
   Errors: `ParallelEdgeExistsError` (an `EdgeExistsError`, `.key`), `ParallelEdgeNotFoundError`
   (an `EdgeNotFoundError`, `.key`), `NodeNotFoundError`, and the attribute rules (values nest at
   most 30 levels inside a parallel edge). `remove_node` removes the node's parallel edges.
@@ -147,6 +151,9 @@ its own attributes. Multigraph-ness is fixed for the lineage like directedness.
   other side removed (`"node_in_use"`). A change set whose edge changes are not accompanied by
   record changes of the same pair, or whose edge attributes are not records (a record's own
   attributes follow the attribute rules, so none of them is `None`), raises `InvalidValueError`.
+- **Cost.** The parallel edges of a pair are one persistent map, which an edit of the pair copies.
+  A batch copies it once, however many parallel edges it adds; adding `k` of them one at a time
+  copies it `k` times.
 - NetworkX `MultiGraph` / `MultiDiGraph` convert both ways (keys become strings), and
   `from_edges(..., multigraph=True)` turns every item into a parallel edge.
 
