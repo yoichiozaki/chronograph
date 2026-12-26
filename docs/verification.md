@@ -444,6 +444,7 @@ applies each mutant and requires its named test to fail:
 | a flow cut completely and solved from zero is reported as incremental | `a_flow_that_is_cut_completely_is_solved_from_zero` (`tests/max_flow.rs`) |
 | a failed transaction leaves the IDs it interned in the lineage | `tests::a_failed_update_request_takes_back_every_id_it_interned` (core unit) |
 | the table of ID ranks keeps the place of an ID that was taken back | `symbols::tests::rank_tables_follow_handles_that_change_their_identifier` (core unit) |
+| the table of ID ranks reaches beyond the handles in use | `symbols::tests::a_rank_table_ends_with_the_handles_in_use` (core unit) |
 
 It also runs the quick property campaign against one mutant and checks that the campaign fails and
 writes minimized reports, and that the promoted reductions fail on that mutant.

@@ -333,6 +333,9 @@ impl Index {
             self.vacant.pop_last();
             self.next -= 1;
         }
+        // Handles from the end on get their next identifiers without notice (see `intern_many`), and
+        // the table may cover vacant ones: another transaction can have ranked them meanwhile.
+        ranks.valid = ranks.valid.min(self.next);
         let chunks = self.next.div_ceil(CHUNK);
         if chunks < dir.len() {
             Arc::make_mut(dir).truncate(chunks);
@@ -551,6 +554,26 @@ mod tests {
         t.intern_many(&["zz", "0"], None).unwrap();
         assert!(t.ranks(3, false).is_none());
         assert_eq!(&t.ranks(5, true).unwrap()[..], &[3, 1, 4, 0, 2]);
+    }
+
+    #[test]
+    fn a_rank_table_ends_with_the_handles_in_use() {
+        let t = SymbolTable::default();
+        let claim = |name: &str| {
+            let mut claims = Claims::default();
+            t.intern_many(&[name], Some(&mut claims)).unwrap();
+            claims
+        };
+        t.intern_many(&["m"], None).unwrap();
+        // Of two transactions, the first fails while the second goes on and orders its neighbors.
+        let (first, second) = (claim("x"), claim("y"));
+        t.release(first);
+        assert_eq!(&t.ranks(3, true).unwrap()[..], &[0, UNRANKED, 1]);
+        // Its failure leaves both handles behind the end, which grows over them again.
+        t.release(second);
+        assert_eq!(t.intern_many(&["b", "a"], None), Ok(vec![1, 2]));
+        assert!(t.ranks(2, false).is_none());
+        assert_eq!(&t.ranks(3, true).unwrap()[..], &[2, 1, 0]);
     }
 
     #[test]

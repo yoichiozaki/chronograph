@@ -1420,6 +1420,14 @@ MUTATIONS = [
         "symbols::tests::rank_tables_follow_handles_that_change_their_identifier",
         target="lib",
     ),
+    Mutation(
+        "the table of ID ranks reaches beyond the handles in use",
+        SYMBOLS,
+        "        ranks.valid = ranks.valid.min(self.next);\n",
+        "",
+        "symbols::tests::a_rank_table_ends_with_the_handles_in_use",
+        target="lib",
+    ),
 ]
 
 CAMPAIGN_MUTANT = 1  # skipped decrease propagation
