@@ -16,10 +16,10 @@ use super::term::{Iri, Literal, MAX_NESTING, Quad, RDF_REIFIES, Term, Triple};
 use super::xsd;
 use crate::attrs::{Attrs, Value};
 use crate::error::{Error, Result};
-use crate::graph::{Graph, Snapshot};
+use crate::graph::{Graph, GraphState, Snapshot};
 use crate::multi::{decode_record, record};
 use crate::sha256::{Sha256, hex};
-use crate::symbols::Handle;
+use crate::symbols::{Handle, NamesView};
 
 fn invalid(msg: String) -> Error {
     Error::InvalidArgument(msg)
@@ -498,12 +498,21 @@ pub(crate) fn replace_content(g: &mut Graph, target: &Content) -> Result<()> {
     })
 }
 
-/// The quads of the dataset a snapshot holds, in no particular order (without duplicates): the
-/// inverse of parsing, with annotations unfolded into blank reifiers.
-pub(crate) fn unfold_quads(snapshot: &Snapshot) -> Result<Vec<Quad>> {
+/// The quads of the dataset a snapshot holds (see [`unfold_quads`]).
+pub(crate) fn snapshot_quads(snapshot: &Snapshot) -> Result<Vec<Quad>> {
     require_rdf_graph(snapshot.is_directed(), snapshot.is_multigraph())?;
-    let names = snapshot.names();
-    let state = snapshot.state();
+    unfold_quads(snapshot.state(), &snapshot.names())
+}
+
+/// The quads of the dataset the working state of a workspace holds (see [`unfold_quads`]).
+pub(crate) fn workspace_quads(g: &Graph) -> Result<Vec<Quad>> {
+    require_rdf_graph(g.is_directed(), g.is_multigraph())?;
+    unfold_quads(&g.state, &g.names_view())
+}
+
+/// The quads of the dataset a directed multigraph holds, in no particular order (without
+/// duplicates): the inverse of parsing, with annotations unfolded into blank reifiers.
+fn unfold_quads(state: &GraphState, names: &NamesView) -> Result<Vec<Quad>> {
     let mut terms: HashMap<Handle, Term> = HashMap::with_capacity(state.node_count());
     let mut handles: Vec<Handle> = Vec::with_capacity(state.node_count());
     state.nodes.for_each(|h, _| handles.push(h as Handle));
@@ -513,7 +522,7 @@ pub(crate) fn unfold_quads(snapshot: &Snapshot) -> Result<Vec<Quad>> {
         let id = names.get(h);
         let term = Term::from_node_id(id).map_err(|e| {
             invalid(format!(
-                "node {id:?} is not an RDF term, so the snapshot cannot be written as RDF: {e}"
+                "node {id:?} is not an RDF term, so this graph cannot be written as RDF: {e}"
             ))
         })?;
         if state.node_attr_map(h).is_some() {
@@ -535,7 +544,7 @@ pub(crate) fn unfold_quads(snapshot: &Snapshot) -> Result<Vec<Quad>> {
         mark_blanks(&term, &mut labels);
         terms.insert(h, term);
     }
-    let mut quads: Vec<Quad> = Vec::with_capacity(snapshot.edge_count());
+    let mut quads: Vec<Quad> = Vec::with_capacity(state.edge_count);
     let mut annotated: Vec<(Quad, Arc<Attrs>)> = Vec::new();
     let mut graphs: HashMap<String, Term> = HashMap::new();
     for &h in &handles {

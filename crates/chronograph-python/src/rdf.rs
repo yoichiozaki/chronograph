@@ -81,22 +81,47 @@ fn _rdf_parse(
     Ok(PySnapshot { inner })
 }
 
+/// Reads a document into a workspace with `import` ([`rdf::load_into`] or
+/// [`rdf::append_into`]).
+fn import_into(
+    graph: PyRef<'_, PyGraph>,
+    data: &Bound<'_, PyAny>,
+    format: &str,
+    options: ParseOptions,
+    import: fn(&mut core::Graph, &str, Format, &ParseOptions) -> core::Result<()>,
+) -> PyResult<()> {
+    let py = data.py();
+    let (text, format) = (text_arg(py, data)?, format_arg(format)?);
+    let mut guard = graph.lock(py)?;
+    let g: &mut core::Graph = &mut guard;
+    py.detach(move || import(g, &text, format, &options))
+        .map_err(rdf_err)
+}
+
 #[pyfunction]
 #[pyo3(signature = (graph, data, format, base=None, work_limit=None))]
 fn _rdf_load_into(
-    py: Python<'_>,
     graph: PyRef<'_, PyGraph>,
     data: &Bound<'_, PyAny>,
     format: &str,
     base: Option<String>,
     work_limit: Option<u64>,
 ) -> PyResult<()> {
-    let (text, format) = (text_arg(py, data)?, format_arg(format)?);
     let options = options(base, work_limit);
-    let mut guard = graph.lock(py)?;
-    let g: &mut core::Graph = &mut guard;
-    py.detach(move || rdf::load_into(g, &text, format, &options))
-        .map_err(rdf_err)
+    import_into(graph, data, format, options, rdf::load_into)
+}
+
+#[pyfunction]
+#[pyo3(signature = (graph, data, format, base=None, work_limit=None))]
+fn _rdf_append_into(
+    graph: PyRef<'_, PyGraph>,
+    data: &Bound<'_, PyAny>,
+    format: &str,
+    base: Option<String>,
+    work_limit: Option<u64>,
+) -> PyResult<()> {
+    let options = options(base, work_limit);
+    import_into(graph, data, format, options, rdf::append_into)
 }
 
 #[pyfunction]
@@ -353,6 +378,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("_RDF_ATTRIBUTE_NAMESPACE", rdf::ATTRIBUTE_NAMESPACE)?;
     m.add_function(wrap_pyfunction!(_rdf_parse, m)?)?;
     m.add_function(wrap_pyfunction!(_rdf_load_into, m)?)?;
+    m.add_function(wrap_pyfunction!(_rdf_append_into, m)?)?;
     m.add_function(wrap_pyfunction!(_rdf_serialize, m)?)?;
     m.add_function(wrap_pyfunction!(_rdf_canonicalize, m)?)?;
     m.add_function(wrap_pyfunction!(_rdf_parse_quads, m)?)?;

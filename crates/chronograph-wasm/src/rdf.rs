@@ -1,5 +1,5 @@
 //! The RDF operations of the protocol (see `docs/wasm.md`): `rdf_parse`, `rdf_commit`,
-//! `rdf_serialize` and `rdf_canonicalize`.
+//! `rdf_append`, `rdf_serialize` and `rdf_canonicalize`.
 
 use chronograph_core::rdf::{
     self, CanonicalOptions, Format, HashAlgorithm, ParseOptions, Prefixes,
@@ -73,10 +73,14 @@ fn parse_options(a: &Args) -> Result<ParseOptions, ApiError> {
     })
 }
 
-/// Replaces the content of `g` with the document of the request and commits it.
-fn load_and_commit(mut g: Graph, a: &Args) -> Result<Snapshot, ApiError> {
+/// Reads the document of the request into `g` with `import` and commits.
+fn import_and_commit(
+    mut g: Graph,
+    a: &Args,
+    import: fn(&mut Graph, &str, Format, &ParseOptions) -> Result<(), Error>,
+) -> Result<Snapshot, ApiError> {
     let (text, format, options) = (a.str("data")?, format(a, None)?, parse_options(a)?);
-    rdf::load_into(&mut g, text, format, &options).map_err(|e| rdf_error(text, e))?;
+    import(&mut g, text, format, &options).map_err(|e| rdf_error(text, e))?;
     let message = a.str_or("message", "")?;
     Ok(match a.opt_i64("timestamp")? {
         Some(t) => g.commit_at(message, t)?,
@@ -91,8 +95,18 @@ pub(crate) fn run(
     snapshot: &dyn Fn(&str) -> Result<Snapshot, ApiError>,
 ) -> Result<Output, ApiError> {
     Ok(match op {
-        "rdf_parse" => Output::Snapshot(load_and_commit(Graph::new_multi(true), a)?),
-        "rdf_commit" => Output::Snapshot(load_and_commit(snapshot("parent")?.branch(), a)?),
+        "rdf_parse" => {
+            let g = Graph::new_multi(true);
+            Output::Snapshot(import_and_commit(g, a, rdf::load_into)?)
+        }
+        "rdf_commit" => {
+            let g = snapshot("parent")?.branch();
+            Output::Snapshot(import_and_commit(g, a, rdf::load_into)?)
+        }
+        "rdf_append" => {
+            let g = snapshot("parent")?.branch();
+            Output::Snapshot(import_and_commit(g, a, rdf::append_into)?)
+        }
         "rdf_serialize" => {
             let (s, format) = (snapshot("snapshot")?, format(a, Some("turtle"))?);
             let mut prefixes = Prefixes::new();
@@ -237,6 +251,34 @@ mod tests {
             text(get(&c2, "data")),
             "<http://ex/a> <http://ex/p> <http://ex/b> .\n"
         );
+    }
+
+    #[test]
+    fn appended_documents_have_their_own_blank_nodes() {
+        let mut s = Session::new();
+        let person = |name: &str| format!(r#"_:p <http://ex/name> \"{name}\" ."#);
+        ok(&mut s, r#"{"op":"rdf_parse","data":"","format":"nt"}"#);
+        for (parent, name, nodes) in [(1, "Ann", 2), (2, "Ben", 4)] {
+            let request = format!(
+                r#"{{"op":"rdf_append","parent":{parent},"data":"{}","format":"nt","message":"{name}","timestamp":{parent}}}"#,
+                person(name)
+            );
+            let child = ok(&mut s, &request);
+            assert_eq!(int(get(&child, "snapshot")), parent + 1);
+            assert_eq!(int(get(&child, "nodes")), nodes);
+            assert_eq!(text(get(&child, "message")), name);
+            assert_eq!(int(get(&child, "timestamp")), parent);
+        }
+        // Errors name the position and register nothing.
+        let e = err(
+            &mut s,
+            r#"{"op":"rdf_append","parent":3,"data":"_:p <http://ex/name> .","format":"nt"}"#,
+        );
+        assert_eq!(text(get(&e, "name")), "RdfSyntaxError");
+        assert_eq!(int(get(&e, "column")), 22);
+        let e = err(&mut s, r#"{"op":"rdf_append","data":"","format":"nt"}"#);
+        assert!(text(get(&e, "message")).contains("parent"));
+        assert_eq!(s.live_handles(), (3, 0));
     }
 
     #[test]

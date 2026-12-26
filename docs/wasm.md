@@ -176,6 +176,7 @@ digest, as the content is the same.
 | `from_bytes` | `data` | snapshot read from base64 bytes |
 | `rdf_parse` | `data` (an [RDF](rdf.md) document), `format` (`ntriples`, `nquads`, `turtle`, `trig`), `base`, `message` (""), `timestamp`, `work_limit` | root snapshot of a new lineage (a directed multigraph) |
 | `rdf_commit` | `parent`, `data`, `format`, `base`, `message` (""), `timestamp`, `work_limit` | child of `parent` holding the document; its diff from `parent` is the triple-level change |
+| `rdf_append` | as for `rdf_commit` | child of `parent` with the document [added](rdf.md#the-mapping): the RDF merge, in which the document's blank nodes are new ones |
 | `rdf_serialize` | `snapshot`, `format` ("turtle"), `prefixes` ({prefix: namespace}) | `{data}`: the document |
 | `rdf_canonicalize` | `snapshot`, or `data`, `format` and `base`; `hash` ("sha256" or "sha384"), `work_limit` | `{data, work}`: RDFC-1.0 canonical N-Quads and the work it took |
 | `sparql_query` | `snapshot`, `query` ([SPARQL 1.1](sparql.md)), `params` ({variable: node ID}), `base`, `now`, `seed` (0), `max_solutions`, `format` ("json", "csv", "tsv" or "xml"); `graph` ("triples" or "snapshot") and `message` ("") for `CONSTRUCT` and `DESCRIBE` | `SELECT` and `ASK`: the SPARQL 1.1 Query Results JSON Format (`{head, results}`, `{head, boolean}`), or `{text}` with the document in another [results format](sparql.md#results-formats); `CONSTRUCT` and `DESCRIBE`: `{triples: [[s, p, o]]}` (node IDs), or with `graph: "snapshot"` the root snapshot of a new lineage holding them |

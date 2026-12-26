@@ -134,6 +134,19 @@ fn reimports_remove_dropped_triples_between_kept_nodes() {
 }
 
 #[test]
+fn appended_blank_nodes_are_new_ones() {
+    // The document uses the label that the workspace gave to its blank node.
+    let mut g = Graph::new_multi(true);
+    let mut doc = "_:x <http://ex/name> \"Ann\" .\n".to_string();
+    for copies in 1..4 {
+        append_into(&mut g, &doc, Format::NTriples, &ParseOptions::default()).unwrap();
+        let held = to_dataset(&g.commit("")).unwrap();
+        assert_eq!((held.len(), held.blank_node_count()), (copies, copies));
+        doc = held.to_nquads().lines().next().unwrap().to_string();
+    }
+}
+
+#[test]
 fn control_characters_round_trip_through_every_format() {
     let s = snap(
         "<http://ex/s> <http://ex/p> \"a\\rb\\u0000c\\td\\u007F\\\"e\\\\\" .\n",

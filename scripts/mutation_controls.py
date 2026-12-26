@@ -709,6 +709,14 @@ MUTATIONS = [
         target="lib",
     ),
     Mutation(
+        "an appended document shares the blank nodes of the workspace that have its labels",
+        RDF_DATASET,
+        "        if !clashes.is_empty() {",
+        "        if false {",
+        "rdf::tests::appended_blank_nodes_are_new_ones",
+        target="lib",
+    ),
+    Mutation(
         "carriage returns in literals are written unescaped",
         RDF_TERM,
         "'\\r' => Some(\"\\\\r\"),",

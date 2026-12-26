@@ -123,7 +123,7 @@ fn apply(
                     .map_or("the default graph".into(), |g| format!("<{}>", g.as_str()));
                 Err(Error::InvalidArgument(format!(
                     "LOAD <{}> into {target} is not supported: Chronograph does not fetch \
-                     documents (read it with rdf::parse and insert its triples)",
+                     documents (add it with rdf::append_into)",
                     source.as_str()
                 )))
             }

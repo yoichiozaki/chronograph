@@ -228,7 +228,8 @@ Supported: `INSERT DATA`, `DELETE DATA`, `DELETE WHERE`, `DELETE` / `INSERT ... 
 `SILENT` where the grammar allows it. Because the mapping has no empty graphs, `CREATE` of a new
 graph changes nothing (and fails for a graph that exists, unless `SILENT`), and `CLEAR`, `DROP`,
 `ADD`, `MOVE` and `COPY` fail for a named graph without triples unless `SILENT`. `LOAD` fails,
-because Chronograph does not fetch documents (`LOAD SILENT` does nothing); use `rdf.load_into`.
+because Chronograph does not fetch documents (`LOAD SILENT` does nothing); fetch them yourself and
+use [`rdf.append_into`](rdf.md#the-mapping).
 
 The workspace stays under the [RDF mapping](rdf.md#the-mapping): every blank node gets the
 label loading the resulting dataset would give it, so equal content has equal snapshots, and

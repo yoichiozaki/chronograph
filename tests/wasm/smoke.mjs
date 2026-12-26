@@ -363,6 +363,21 @@ check("Datalog indexes follow versions and explain their facts", () => {
   cg.release([next.snapshot], [index.index, moved.index]);
 });
 
+check("RDF documents are appended with blank nodes of their own", () => {
+  const person = (name) => `_:person <http://ex/name> "${name}" . <http://ex/lab> <http://ex/staff> _:person .`;
+  const ann = cg.call("rdf_parse", { format: "turtle", data: person("Ann") });
+  const both = cg.call("rdf_append", { parent: ann.snapshot, format: "turtle", data: person("Ben"), message: "Ben joins" });
+  assert.deepEqual([both.message, both.nodes, both.edges], ["Ben joins", ann.nodes + 2, 4]);
+  const change = cg.call("diff", { old: ann.snapshot, new: both.snapshot });
+  assert.deepEqual([change.removed_nodes, change.added_edges.length], [[], 2]);
+  // The same document as a replacement leaves one person.
+  const only = cg.call("rdf_commit", { parent: both.snapshot, format: "turtle", data: person("Ben") });
+  assert.equal(only.nodes, ann.nodes);
+  assert.throws(() => cg.call("rdf_append", { parent: both.snapshot, format: "turtle", data: "_:person <http://ex/name> ." }),
+    (e) => e.name === "RdfSyntaxError" && e.details.column === 27);
+  cg.release([ann.snapshot, both.snapshot, only.snapshot]);
+});
+
 check("SHACL indexes follow RDF versions", () => {
   const shapes = '@prefix sh: <http://www.w3.org/ns/shacl#> . @prefix ex: <http://ex/> . ' +
     'ex:S sh:targetSubjectsOf ex:name ; sh:property [ sh:path ex:name ; sh:pattern "^\\\\p{Lu}" ; sh:maxCount 1 ] .';

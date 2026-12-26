@@ -17,11 +17,13 @@ Versioned knowledge graphs, live queries and exact optimization
   losslessly to a directed multigraph snapshot: every term a node, every triple a parallel edge
   keyed by its predicate (graph-qualified in named graphs), literal annotations as edge
   attributes, stable blank node labels from RDFC-1.0 hashes, and imports of new releases as
-  minimal change sets. Rust: `chronograph_core::rdf` (`parse`, `load_into`, `serialize`,
+  minimal change sets. `append_into` adds a document to a workspace, all or nothing: the RDF merge,
+  which keeps the blank nodes of independent documents apart (also Rust `Dataset::merge`).
+  Rust: `chronograph_core::rdf` (`parse`, `load_into`, `append_into`, `serialize`,
   `canonicalize`, `Dataset`, `Term`, `Literal`, `Triple`, `TermRef`, `RdfView`, `Prefixes`, the
   `xsd` value space and `iri` utilities), `Error::RdfSyntax`; canonicalization past its work limit returns `Error::LimitExceeded`.
   Python: `chronograph.rdf` and `RdfSyntaxError`. WebAssembly: `rdf_parse`, `rdf_commit`,
-  `rdf_serialize` and `rdf_canonicalize`. The W3C RDF and RDFC-1.0 test suites are vendored with
+  `rdf_append`, `rdf_serialize` and `rdf_canonicalize`. The W3C RDF and RDFC-1.0 test suites are vendored with
   their licenses (1,233 tests, all passing), rdflib is the Python tests' oracle, and
   `chronograph-bench rdf` measures throughput on 1,090,000 generated triples.
 - **SPARQL 1.1** ([SPARQL](docs/sparql.md); [decision 70](docs/decisions.md)): queries over

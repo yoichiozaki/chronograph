@@ -316,6 +316,7 @@ mutant and requires its named test to fail:
 | an attribute with the key `rdf:reifies` is written, and read back as triples | `rdf::tests::attributes_that_would_not_fold_back_are_rejected` (core unit) |
 | the reifier of an annotation gets the label of a blank node inside a triple term | `rdf::tests::reifier_labels_avoid_blank_nodes_inside_triple_terms` (core unit) |
 | a re-import keeps the triples a release dropped between nodes that stay | `rdf::tests::reimports_remove_dropped_triples_between_kept_nodes` (core unit) |
+| an appended document shares the blank nodes of the workspace that have its labels | `rdf::tests::appended_blank_nodes_are_new_ones` (core unit) |
 | carriage returns in literals are written unescaped | `rdf::tests::control_characters_round_trip_through_every_format` (core unit) |
 | language tags keep the case they were written in (one literal, two nodes) | `rdf::tests::language_tags_are_case_insensitive` (core unit) |
 | relative references resolve `/../` without removing a segment | `rdf::iri::tests::rfc3986_reference_resolution_examples` (core unit) |

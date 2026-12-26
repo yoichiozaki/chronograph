@@ -23,7 +23,8 @@
 //! isomorphic inputs give equal snapshots (equal [`Snapshot::content_digest`]s) and re-importing
 //! a changed document keeps the labels of every unchanged component. [`load_into`] replaces a
 //! workspace's content with a document, changing only what differs, so the next commit's diff
-//! is exactly the triple-level change between two releases.
+//! is exactly the triple-level change between two releases. [`append_into`] adds a document
+//! instead: the RDF merge, which keeps the blank nodes of the two apart.
 //!
 //! [`serialize`] is the inverse: `parse(serialize(s)) == s` for every snapshot made by
 //! [`parse`] or [`load_into`]. Snapshots that RDF cannot represent are rejected with a clear
@@ -149,7 +150,7 @@ impl Format {
     }
 }
 
-/// Options of [`parse`] and [`load_into`].
+/// Options of [`parse`], [`load_into`] and [`append_into`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ParseOptions {
     /// The base IRI for relative references (Turtle and TriG); `None` for none.
@@ -219,8 +220,13 @@ pub fn parse(
 /// new lineage.
 pub fn from_dataset(dataset: &Dataset, work_limit: Option<u64>, message: &str) -> Result<Snapshot> {
     let mut g = Graph::new_multi(true);
-    mapping::replace_content(&mut g, &content_of(dataset.clone(), work_limit)?)?;
+    replace_dataset(&mut g, dataset.clone(), work_limit)?;
     Ok(g.commit(message))
+}
+
+/// Makes `dataset` the content of a workspace, changing only what differs. All or nothing.
+fn replace_dataset(graph: &mut Graph, dataset: Dataset, work_limit: Option<u64>) -> Result<()> {
+    mapping::replace_content(graph, &content_of(dataset, work_limit)?)
 }
 
 /// Replaces the working state of `graph` (a directed multigraph) with the content of a
@@ -235,14 +241,53 @@ pub fn load_into(
 ) -> Result<()> {
     mapping::require_rdf_graph(graph.is_directed(), graph.is_multigraph())?;
     let dataset = parse_dataset(text, format, options.base.as_deref())?;
-    let content = content_of(dataset, options.work_limit)?;
-    mapping::replace_content(graph, &content)
+    replace_dataset(graph, dataset, options.work_limit)
+}
+
+/// Adds a document to the working state of `graph` (a directed multigraph). The result is the
+/// RDF merge ([`Dataset::merge`]) of the dataset that the workspace holds and the document,
+/// exactly as [`load_into`] of one document with the statements of both gives it:
+///
+/// * blank nodes, base IRI and prefixes are local to the document. Its blank nodes are new ones,
+///   whatever their labels, also inside triple terms and as names of graphs;
+/// * a triple that both have (in the same graph) stays one triple, and one that both annotate
+///   keeps both annotations, as the triples of two reifiers instead of attributes;
+/// * nodes, triples and annotations that the document does not concern are not touched, so
+///   committing gives the triple-level change.
+///
+/// All or nothing: on error the workspace and its uncommitted changes are as before. Errors as for
+/// [`load_into`], and as for [`serialize`] if the workspace holds something that is not RDF.
+/// `options.work_limit` bounds the labelling of all blank nodes, those of the workspace included.
+/// An append reads the whole workspace once.
+///
+/// ```
+/// use chronograph_core::Graph;
+/// use chronograph_core::rdf::{self, Format, ParseOptions};
+///
+/// let mut g = Graph::new_multi(true);
+/// for person in ["_:person <http://ex/name> \"Ann\" .", "_:person <http://ex/name> \"Ben\" ."] {
+///     rdf::append_into(&mut g, person, Format::NTriples, &ParseOptions::default())?;
+/// }
+/// // Two documents, two persons.
+/// assert_eq!(g.commit("feeds").nodes().iter().filter(|n| n.starts_with("_:")).count(), 2);
+/// # Ok::<(), chronograph_core::Error>(())
+/// ```
+pub fn append_into(
+    graph: &mut Graph,
+    text: &str,
+    format: Format,
+    options: &ParseOptions,
+) -> Result<()> {
+    mapping::require_rdf_graph(graph.is_directed(), graph.is_multigraph())?;
+    let document = parse_dataset(text, format, options.base.as_deref())?;
+    let held = Dataset::from_quads(mapping::workspace_quads(graph)?);
+    replace_dataset(graph, held.merge(document), options.work_limit)
 }
 
 /// The dataset a snapshot holds (annotations unfolded into blank reifiers). See the
 /// [module documentation](self) for what is rejected.
 pub fn to_dataset(snapshot: &Snapshot) -> Result<Dataset> {
-    Ok(Dataset::from_quads(mapping::unfold_quads(snapshot)?))
+    Ok(Dataset::from_quads(mapping::snapshot_quads(snapshot)?))
 }
 
 /// The prefixes [`serialize`] uses by default: `rdf`, `rdfs`, `xsd`, `owl` and `attr`
@@ -271,7 +316,7 @@ pub fn write(dataset: &Dataset, format: Format, prefixes: &Prefixes) -> Result<S
 pub fn serialize(snapshot: &Snapshot, format: Format, prefixes: &Prefixes) -> Result<String> {
     if matches!(format, Format::NTriples | Format::NQuads) {
         // Canonical lines need one sort, of the lines themselves.
-        let quads = mapping::unfold_quads(snapshot)?;
+        let quads = mapping::snapshot_quads(snapshot)?;
         if format == Format::NTriples
             && let Some(q) = quads.iter().find(|q| q.graph.is_some())
         {

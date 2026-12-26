@@ -663,6 +663,179 @@ fn imports_are_all_or_nothing_and_replace_foreign_content() {
     );
 }
 
+fn append(g: &mut Graph, doc: &str, format: Format) {
+    rdf::append_into(g, doc, format, &ParseOptions::default())
+        .unwrap_or_else(|e| panic!("{e}\n{doc}"));
+}
+
+#[test]
+fn appended_documents_keep_their_blank_nodes_apart() {
+    // Every place of a blank node, with the same labels in both documents.
+    let doc = |name: &str| {
+        format!(
+            "_:p <urn:name> \"{name}\" .\n<urn:s> <urn:p> _:p .\n\
+             <urn:s> <urn:says> <<( _:t <urn:q> <<( <urn:s> <urn:q> _:t )>> )>> .\n\
+             <urn:s> <urn:in> <urn:o> _:graph .\n<urn:s> <urn:in> <urn:o> .\n\
+             <urn:s> <urn:in> <urn:o> <urn:graph> .\n"
+        )
+    };
+    let mut g = multigraph();
+    append(&mut g, &doc("Ann"), Format::NQuads);
+    let first = g.commit("first");
+    let alone = parse(&doc("Ann"), Format::NQuads);
+    assert_eq!(first.content_digest(), alone.content_digest());
+    append(&mut g, &doc("Ben"), Format::NQuads);
+    let both = g.commit("both");
+    let apart = |doc: String, mark: &str| doc.replace("_:", &format!("_:{mark}"));
+    let merged = apart(doc("Ann"), "first") + &apart(doc("Ben"), "second");
+    assert_eq!(
+        both.content_digest(),
+        parse(&merged, Format::NQuads).content_digest()
+    );
+    // Four statements with blank nodes per document, and the two ground ones once.
+    assert_eq!(rdf::to_dataset(&both).unwrap().len(), 2 * 4 + 2);
+    assert_eq!(rdf::to_dataset(&both).unwrap().blank_node_count(), 2 * 3);
+    // The first document's content stayed as it was.
+    let change = diff(&first, &both).unwrap();
+    assert!(change.removed_nodes.is_empty() && change.removed_edges.is_empty());
+    let added = change.edge_attr_changes.iter();
+    assert!(added.clone().all(|(_, _, _, before, _)| before.is_none()));
+    assert_eq!(added.count(), 4);
+
+    // Ground statements are a set; a second person with the same properties is another one.
+    append(&mut g, "<urn:s> <urn:in> <urn:o> .", Format::NTriples);
+    let same = g.commit("known");
+    assert!(diff(&both, &same).unwrap().is_empty());
+    append(&mut g, "_:x <urn:name> \"Ann\" .", Format::NTriples);
+    let blank = |s: &Snapshot| s.nodes().iter().filter(|n| n.starts_with("_:")).count();
+    assert_eq!(blank(&g.commit("another Ann")), blank(&same) + 1);
+}
+
+#[test]
+fn appended_documents_have_their_own_base_and_prefixes() {
+    let mut g = multigraph();
+    for (base, prefix) in [
+        ("http://one/", "http://one/ns#"),
+        ("http://two/", "urn:two:"),
+    ] {
+        let options = ParseOptions {
+            base: Some(base.into()),
+            work_limit: None,
+        };
+        let doc = format!("PREFIX : <{prefix}>\n<doc> :p <#x> , _:b .");
+        rdf::append_into(&mut g, &doc, Format::Turtle, &options).unwrap();
+    }
+    let s = g.commit("");
+    for (u, v, key) in [
+        ("http://one/doc", "http://one/#x", "http://one/ns#p"),
+        ("http://two/doc", "http://two/#x", "urn:two:p"),
+    ] {
+        assert!(s.parallel_edge(u, v, key).is_ok(), "{u}");
+    }
+    assert_eq!(s.edge_count(), 4);
+}
+
+#[test]
+fn appended_annotations_follow_the_mapping() {
+    let note = |graph: &str, value: &str| {
+        let triple = format!("<urn:s> <urn:p> <urn:o> {{| <urn:source> \"{value}\" |}} .");
+        match graph {
+            "" => triple,
+            g => format!("{g} {{ {triple} }}"),
+        }
+    };
+    let source = |s: &Snapshot, key: &str| {
+        let e = s.parallel_edge("urn:s", "urn:o", key).unwrap();
+        e.attrs.get("urn:source").cloned()
+    };
+    // Another graph has another annotation.
+    let mut g = multigraph();
+    append(&mut g, &note("", "A"), Format::TriG);
+    append(&mut g, &note("<urn:g>", "B"), Format::TriG);
+    let s = g.commit("two graphs");
+    assert_eq!(source(&s, "urn:p"), Some("A".into()));
+    assert_eq!(source(&s, "urn:p urn:g"), Some("B".into()));
+    // An annotation of a triple that was there without one, and one that waited for its triple.
+    let mut g = multigraph();
+    append(&mut g, "<urn:s> <urn:p> <urn:o> .", Format::TriG);
+    append(&mut g, &note("", "A"), Format::TriG);
+    assert_eq!(source(&g.commit(""), "urn:p"), Some("A".into()));
+    let mut g = multigraph();
+    let reified = "<< <urn:s> <urn:p> <urn:o> >> <urn:source> \"A\" .";
+    append(&mut g, reified, Format::Turtle);
+    assert_eq!(g.commit("").nodes().len(), 3, "a reifier with its triples");
+    append(&mut g, "<urn:s> <urn:p> <urn:o> .", Format::NTriples);
+    assert_eq!(source(&g.commit(""), "urn:p"), Some("A".into()));
+    // Two annotations of one triple are two reifiers, as in one document with both.
+    let mut g = multigraph();
+    append(&mut g, &note("", "A"), Format::TriG);
+    append(&mut g, &note("", "B"), Format::TriG);
+    let s = g.commit("two sources");
+    let one = note("", "A") + &note("", "B");
+    assert_eq!(
+        s.content_digest(),
+        parse(&one, Format::TriG).content_digest()
+    );
+    assert_eq!(source(&s, "urn:p"), None);
+    let view = RdfView::new(&s).unwrap();
+    let sources = view.quads_with_predicate("urn:source");
+    let sources: Vec<&str> = sources.iter().map(|q| q.object()).collect();
+    assert_eq!(sources, ["\"A\"", "\"B\""]);
+}
+
+#[test]
+fn failed_appends_change_nothing() {
+    let base = parse("<urn:a> <urn:p> _:x .", Format::NTriples);
+    // Uncommitted changes, which every failure must keep.
+    let pending = || {
+        let mut g = base.branch();
+        g.add_node("urn:b").unwrap();
+        g.add_parallel_edge("urn:a", "urn:b", Some("urn:q"), 1, [("k", Value::Int(1))])
+            .unwrap();
+        g
+    };
+    let expected = pending().commit("").content_digest();
+    let clique: String = (0..6)
+        .flat_map(|i| (0..6).filter(move |&j| i != j).map(move |j| (i, j)))
+        .map(|(i, j)| format!("_:n{i} <urn:p> _:n{j} .\n"))
+        .collect();
+    let limited = ParseOptions {
+        base: None,
+        work_limit: Some(50),
+    };
+    let mut g = pending();
+    let e = rdf::append_into(&mut g, &clique, Format::NTriples, &limited).unwrap_err();
+    assert!(matches!(e, Error::LimitExceeded { .. }), "{e}");
+    let bad = "<urn:a> <urn:p> <urn:c> .\n<urn:a> <urn:p> .";
+    let e = rdf::append_into(&mut g, bad, Format::NTriples, &limited).unwrap_err();
+    assert_eq!(e.rdf_position().map(|p| p.0), Some(2));
+    assert!(g.has_uncommitted_edits());
+    assert_eq!(g.commit("").content_digest(), expected);
+    // They are part of the next version after a success.
+    let mut g = pending();
+    append(&mut g, "<urn:a> <urn:p> <urn:c> .", Format::NTriples);
+    let s = g.commit("");
+    assert!(s.has_edge("urn:a", "urn:b") && s.has_edge("urn:a", "urn:c"));
+
+    // Something that is not RDF cannot be merged with a document, and is not dropped.
+    let mut g = pending();
+    g.add_node("urn:alone").unwrap();
+    let e = rdf::append_into(&mut g, "", Format::NTriples, &ParseOptions::default());
+    assert!(e.unwrap_err().to_string().contains("no triples"));
+    assert!(g.has_node("urn:alone"));
+    let mut simple = Graph::directed();
+    let e = rdf::append_into(&mut simple, "", Format::NTriples, &ParseOptions::default());
+    assert_eq!(e, Err(Error::RequiresMultigraph));
+    let mut undirected = Graph::new_multi(false);
+    let e = rdf::append_into(
+        &mut undirected,
+        "",
+        Format::NTriples,
+        &ParseOptions::default(),
+    );
+    assert_eq!(e, Err(Error::RequiresDirected));
+}
+
 #[test]
 fn syntax_errors_carry_line_column_and_offset() {
     let cases: [(&str, Format, (usize, usize)); 8] = [
@@ -1179,6 +1352,36 @@ fn check_dataset(d: &Dataset) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn appending_random_datasets_gives_their_merge() {
+    // The labels of the datasets overlap; the expected snapshot is that of the union after
+    // giving them different labels by hand.
+    let mut runner = TestRunner::new(config(367));
+    let three = (dataset(), dataset(), dataset());
+    runner
+        .run(&three, |(a, b, c)| {
+            let sets = [&a, &b, &c];
+            let apart = sets
+                .iter()
+                .zip(["a_", "b_", "c_"])
+                .flat_map(|(d, mark)| with_labels(d.quads(), &|label| format!("{mark}{label}")));
+            let union = Dataset::from_quads(apart);
+            let expected = rdf::from_dataset(&union, None, "").unwrap();
+            let merged = a.clone().merge(b.clone()).merge(c.clone());
+            prop_assert!(iso(&merged, &union), "{}", merged.to_nquads());
+            for order in [[0, 1, 2], [2, 0, 1]] {
+                let mut g = multigraph();
+                for i in order {
+                    append(&mut g, &sets[i].to_nquads(), Format::NQuads);
+                }
+                let s = g.commit("");
+                prop_assert_eq!(s.content_digest(), expected.content_digest());
+            }
+            Ok(())
+        })
+        .unwrap();
 }
 
 #[test]

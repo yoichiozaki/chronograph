@@ -34,6 +34,7 @@ from chronograph._native import (
     _RDF_ATTRIBUTE_NAMESPACE,
     Graph,
     Snapshot,
+    _rdf_append_into,
     _rdf_blank,
     _rdf_canonicalize,
     _rdf_compact,
@@ -65,6 +66,7 @@ __all__ = [
     "Source",
     "Term",
     "Triple",
+    "append_into",
     "blank",
     "canonicalize",
     "compact",
@@ -217,6 +219,30 @@ def load_into(
     :class:`~chronograph.GraphKindError` if ``graph`` is not a directed multigraph."""
     data, fmt = _read(source, format)
     _rdf_load_into(graph, data, fmt, base, work_limit)
+
+
+def append_into(
+    graph: Graph,
+    source: Source,
+    format: Format | str | None = None,
+    *,
+    base: str | None = None,
+    work_limit: int | None = None,
+) -> None:
+    """Adds a document to the content of ``graph`` (a directed multigraph workspace). The result is
+    the RDF merge of the two: blank nodes, ``base`` and prefixes are local to a document, so its
+    blank nodes are new ones whatever their labels (also inside triple terms and as names of
+    graphs), and a triple that ``graph`` has already stays one triple. ``graph`` then holds exactly
+    what :func:`load_into` of one document with the statements of both would give it; in
+    particular, a triple annotated by both keeps the two annotations as the triples of two
+    reifiers, not as attributes.
+
+    All or nothing: on error ``graph`` and its uncommitted changes are as before. An append reads
+    the whole workspace once, and ``work_limit`` covers its blank nodes too. Arguments and
+    errors as for :func:`load_into`, and :class:`~chronograph.InvalidValueError` if ``graph``
+    holds something that is not RDF (see :func:`serialize`)."""
+    data, fmt = _read(source, format)
+    _rdf_append_into(graph, data, fmt, base, work_limit)
 
 
 def _prefix_pairs(prefixes: Mapping[str, str] | None) -> list[tuple[str, str]]:
